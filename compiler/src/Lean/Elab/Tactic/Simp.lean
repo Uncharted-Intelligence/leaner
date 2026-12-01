@@ -2,6 +2,7 @@
 Copyright (c) 2020 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 
@@ -375,6 +376,7 @@ private def elabSimpArg (indexConfig : Meta.ConfigWithKey) (eraseLocal : Bool) (
   catch ex =>
     if (← read).recover then
       logException ex
+      Term.stopAfterLoggedError
       return .none
     else
       throw ex

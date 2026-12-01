@@ -2,6 +2,7 @@
 Copyright (c) 2017 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Gabriel Ebner, Sebastian Ullrich, Mac Malone
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 
@@ -58,6 +59,7 @@ BASIC OPTIONS:
   --reconfigure, -R     elaborate configuration files instead of using OLeans
   --keep-toolchain      do not update toolchain on workspace update
   --allow-empty         accept bare builds with no default targets configured
+  --turbo, --fresh       require resident or ordinary per-module compilation (build only)
   --no-build            exit immediately if a build target is not up-to-date
   --fail-fast           stop scheduling new build jobs after the first required failure
   --no-cache            build packages locally; do not download build caches
@@ -119,6 +121,17 @@ def helpBuild :=
 
 USAGE:
   lake build [<targets>...] [-o <mappings>] [--package <name>]
+
+RESIDENT LEANER OPTIONS:
+  --turbo               Require the installed resident compiler helpers
+  --fresh               Start an ordinary Lean compiler for each module
+  --warm-import <mods>  Reuse an exact ordered list of comma-separated imports
+  --warm-prefix <mod>   Reuse the first import for modules with different suffix imports (default: Mathlib)
+  --workers <n>         Maximum concurrent resident compilations (default: 2)
+  --separate-parents    Use independent worker parents for parallel compilations
+
+Lake automatically uses resident compilation when its Leaner helpers are installed.
+These build options may appear before or after the build command.
 
 A target is specified with a string of the form:
 

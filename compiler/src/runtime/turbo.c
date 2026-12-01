@@ -1,0 +1,674 @@
+/*
+Copyright (c) 2026 Uncharted Intelligence. All rights reserved.
+Released under Apache 2.0 license as described in the file LICENSE.
+*/
+#ifdef _WIN32
+#include <lean/lean.h>
+#include "runtime/turbo_compat.h"
+#include <stdlib.h>
+LEAN_EXPORT lean_obj_res lean_turbo_reset_task_manager(uint32_t cap, lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
+LEAN_EXPORT lean_obj_res lean_turbo_isolated_fork(uint32_t drain_secs, lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
+LEAN_EXPORT lean_obj_res lean_turbo_fork(lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
+LEAN_EXPORT lean_obj_res lean_turbo_owner_pipe(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box_uint32(0xFFFFFFFFu)); }
+LEAN_EXPORT lean_obj_res lean_turbo_end_with(uint32_t end, lean_obj_arg w) { (void)end; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
+LEAN_EXPORT lean_obj_res lean_turbo_wait_any(lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
+LEAN_EXPORT lean_obj_res lean_turbo_try_wait_any(lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
+LEAN_EXPORT lean_obj_res lean_turbo_exit_now(uint32_t code, lean_obj_arg w) { exit((int)code); }
+LEAN_EXPORT lean_obj_res lean_turbo_reap_orphans(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
+LEAN_EXPORT lean_obj_res lean_turbo_set_limits(uint64_t mem_bytes, uint32_t cpu_secs, lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
+LEAN_EXPORT lean_obj_res lean_turbo_set_alarm(uint32_t secs, lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
+LEAN_EXPORT lean_obj_res lean_turbo_getpid(lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
+LEAN_EXPORT lean_obj_res lean_turbo_mkfifo(b_lean_obj_arg path, lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
+LEAN_EXPORT lean_obj_res lean_turbo_detach_handle(b_lean_obj_arg h, lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
+LEAN_EXPORT lean_obj_res lean_turbo_keep_streams(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
+LEAN_EXPORT lean_obj_res lean_turbo_pin_cpu(uint32_t cpu, lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
+LEAN_EXPORT lean_obj_res lean_turbo_single_threaded(uint8_t on, lean_obj_arg w) { (void)on; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
+LEAN_EXPORT uint8_t lean_turbo_interrupted_raw(void) { return 0; }
+LEAN_EXPORT lean_obj_res lean_turbo_hold(uint8_t on) { (void)on; return lean_box(0); }
+/* `BaseIO` externs returning scalars are called as plain C functions: no world, no result object. */
+LEAN_EXPORT uint8_t lean_turbo_interrupted(void) { return 0; }
+LEAN_EXPORT uint8_t lean_turbo_cancel_requested(void) { return 0; }
+LEAN_EXPORT uint64_t lean_turbo_clock_ns(void) { return 0; }
+LEAN_EXPORT uint64_t lean_turbo_get_deadline(void) { return 0; }
+LEAN_EXPORT lean_obj_res lean_turbo_set_deadline(uint64_t ns) { (void)ns; return lean_box(0); }
+LEAN_EXPORT uint8_t lean_turbo_deadline_passed(void) { return 0; }
+LEAN_EXPORT uint8_t lean_turbo_stop_mode(void) { return 0; }
+LEAN_EXPORT lean_obj_res lean_turbo_set_stop_mode(uint8_t on) { (void)on; return lean_box(0); }
+LEAN_EXPORT uint64_t lean_turbo_saved_states(void) { return 0; }
+LEAN_EXPORT lean_obj_res lean_turbo_set_saved_states(uint64_t n) { (void)n; return lean_box(0); }
+LEAN_EXPORT uint64_t lean_turbo_tactic_base(void) { return 0; }
+LEAN_EXPORT lean_obj_res lean_turbo_set_tactic_base(uint64_t n) { (void)n; return lean_box(0); }
+LEAN_EXPORT lean_obj_res lean_turbo_install_cancel_handler(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
+LEAN_EXPORT lean_obj_res lean_turbo_cancel_reset(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
+LEAN_EXPORT lean_obj_res lean_turbo_signal_cancel(uint32_t pid, lean_obj_arg w) { (void)pid; (void)w; return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo cancellation requires POSIX"))); }
+LEAN_EXPORT lean_obj_res lean_turbo_claims_reset(uint32_t level, lean_obj_arg w) { (void)level; (void)w; return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo parallel blocks require POSIX"))); }
+LEAN_EXPORT lean_obj_res lean_turbo_claim(uint32_t level, uint32_t j, lean_obj_arg w) { (void)level; (void)j; (void)w; return lean_io_result_mk_ok(lean_box(1)); }
+LEAN_EXPORT lean_obj_res lean_turbo_claims_map(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
+LEAN_EXPORT lean_obj_res lean_turbo_wait_pid(uint32_t pid, uint8_t block, lean_obj_arg w) { (void)pid; (void)block; (void)w; return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo parallel blocks require POSIX"))); }
+LEAN_EXPORT lean_obj_res lean_turbo_kill(uint32_t pid, lean_obj_arg w) { (void)pid; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
+LEAN_EXPORT lean_obj_res lean_turbo_exit_quick(uint32_t code, lean_obj_arg w) { (void)w; exit((int)code); }
+LEAN_EXPORT lean_obj_res lean_turbo_getppid(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box_uint32(0)); }
+LEAN_EXPORT lean_obj_res lean_turbo_load_init(uint32_t cores, lean_obj_arg w) { (void)cores; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
+LEAN_EXPORT lean_obj_res lean_turbo_load_add(uint32_t slot, uint32_t add, uint32_t sub, lean_obj_arg w) { (void)slot; (void)add; (void)sub; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
+LEAN_EXPORT lean_obj_res lean_turbo_load_free(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box_uint32(0xFFFFFFFFu)); }
+LEAN_EXPORT lean_obj_res lean_turbo_load_clear(uint32_t slot, lean_obj_arg w) { (void)slot; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
+#else
+// Low-level process primitives for the fork server of `lean --turbo`.
+// The parent imports Mathlib once; every proof check runs in a forked child so
+// it inherits the warm environment through copy-on-write instead of paying the
+// import cost, and so a crash or runaway proof cannot damage the parent.
+#define _GNU_SOURCE
+#include <lean/lean.h>
+#include "runtime/turbo_compat.h"
+#include <unistd.h>
+#include <sys/wait.h>
+#include <sys/resource.h>
+#include <sys/time.h>
+#include <time.h>
+#include <signal.h>
+#include <pthread.h>
+#include <stdint.h>
+#ifdef __linux__
+#include <sched.h>
+#include <sys/prctl.h>
+#endif
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdbool.h>
+#include <stdatomic.h>
+#include <sys/mman.h>
+#ifndef MAP_ANONYMOUS
+#define MAP_ANONYMOUS MAP_ANON
+#endif
+
+static void lean_turbo_task_drain_timeout(int sig) {
+  (void)sig;
+  static const char message[] =
+    "[leaner] timed out draining background Lean tasks before an isolated fork; exiting with status 124\n";
+  (void)write(STDERR_FILENO, message, sizeof(message) - 1);
+  _exit(124);
+}
+
+/* Drain and join the task manager's workers, then start an empty manager:
+   with Lean's usual number of worker threads (LEAN_NUM_THREADS, else one per
+   hardware thread) when `cap` is 0, and at most `cap` otherwise.
+   For the pool parent after it has run tasks of its own (the library-search
+   prebuild builds its index with parallel tasks) and before it forks workers:
+   a fork copies the manager's bookkeeping but not its threads, so a worker
+   that later queued a task -- constant realization does even with
+   Elab.async=false -- would wait for a thread that does not exist. The new
+   manager has no threads until a task is queued, in whichever process. Only
+   call with no long-lived task running: the finalizer waits for every task. */
+LEAN_EXPORT lean_obj_res lean_turbo_reset_task_manager(uint32_t cap, lean_obj_arg w) {
+  (void)w;
+  lean_finalize_task_manager();
+  if (cap == 0) {
+    lean_init_task_manager();
+  } else {
+    /* Digits by hand, not strtoul: newer glibc headers rename strtoul to a
+       C23 symbol (__isoc23_strtoul) that Lean's bundled toolchain cannot
+       link on Linux. */
+    const char *env = getenv("LEAN_NUM_THREADS");
+    unsigned n = 0;
+    for (const char *p = env; p != NULL && *p >= '0' && *p <= '9' && n < 100000; p++)
+      n = n * 10 + (unsigned)(*p - '0');
+    if (n == 0) {
+      long online = sysconf(_SC_NPROCESSORS_ONLN);
+      n = online > 0 ? (unsigned)online : 1;
+    }
+    lean_init_task_manager_using(n < cap ? n : cap);
+  }
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* The holds on interruptions (`lean_turbo_hold`), counted for the process. A forked child begins with
+   none: the threads that held are not in it. */
+static _Atomic unsigned g_turbo_hold = 0;
+
+/* A process that works for another must not outlive it, whatever ended that one. The owner holds the only
+   write end of a pipe and writes nothing, so the end of file at the read end is its death. */
+static int g_turbo_owned[2] = {-1, -1};
+
+/* In a forked child: the threads that held are not in it, and the write end is its parent's alone. */
+static void lean_turbo_forked(void) {
+  atomic_store(&g_turbo_hold, 0);
+  if (g_turbo_owned[1] >= 0) close(g_turbo_owned[1]);
+  g_turbo_owned[1] = -1;
+}
+
+/* Only for the serial tactic server, with no watchdog/lane tasks running.
+   Elab.async=false does not prevent Lean's constant-realization code from
+   starting kernel replay tasks. A raw fork inherits the manager's idle worker
+   count, but not its threads: newly queued work then waits forever.
+
+   Drain and join in the PARENT before fork, while its workers still exist.
+   Reinitialize in both processes (also on fork failure), honoring the normal
+   LEAN_NUM_THREADS setting. Never finalize the inherited manager in a child:
+   joining the vanished workers would itself hang. Other fork modes retain the
+   ordinary primitive below; their caller/thread lifetimes differ. */
+LEAN_EXPORT lean_obj_res lean_turbo_isolated_fork(uint32_t drain_secs, lean_obj_arg w) {
+  (void)w;
+  struct sigaction previous_action;
+  if (drain_secs > 0) {
+    struct sigaction action;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = lean_turbo_task_drain_timeout;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGALRM, &action, &previous_action) != 0)
+      return lean_io_result_mk_error(
+        lean_mk_io_user_error(lean_mk_string(strerror(errno))));
+    /* Checked metaprogramming can start a long-lived task of its own. There
+       is no safe way to resume a half-finalized manager, so bound this wait
+       by terminating the server, like the ordinary watchdog's hard stop. */
+    alarm(drain_secs);
+  }
+  lean_finalize_task_manager();
+  if (drain_secs > 0) {
+    alarm(0);
+    sigaction(SIGALRM, &previous_action, NULL);
+  }
+  pid_t p = fork();
+  if (p == 0) lean_turbo_forked();
+  lean_init_task_manager();
+  return lean_io_result_mk_ok(lean_box_uint32((uint32_t)(int32_t)p));
+}
+
+/* Make this process the parent of every descendant whose own parent exits (Linux child subreaper), so
+   a worker leaves as soon as it is done and the pool reaps its subtree. True when that is in effect. */
+LEAN_EXPORT lean_obj_res lean_turbo_reap_orphans(lean_obj_arg w) {
+  (void)w;
+#ifdef __linux__
+  return lean_io_result_mk_ok(lean_box(prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0));
+#else
+  return lean_io_result_mk_ok(lean_box(0));
+#endif
+}
+
+/* fork(2). Returns 0 in the child, the child pid in the parent, 0xFFFFFFFF on error. */
+LEAN_EXPORT lean_obj_res lean_turbo_fork(lean_obj_arg w) {
+  (void)w;
+  pid_t p = fork();
+  if (p == 0) lean_turbo_forked();
+  return lean_io_result_mk_ok(lean_box_uint32((uint32_t)(int32_t)p));
+}
+
+/* The read end of the calling process's pipe, made on its first call: what ends a process it forks or
+   spawns (`lean_turbo_end_with`), which inherits it. `0xFFFFFFFF` when no pipe could be made. */
+LEAN_EXPORT lean_obj_res lean_turbo_owner_pipe(lean_obj_arg w) {
+  (void)w;
+  if (g_turbo_owned[1] < 0 && pipe(g_turbo_owned) == 0) fcntl(g_turbo_owned[1], F_SETFD, FD_CLOEXEC);
+  uint32_t mine = g_turbo_owned[1] < 0 ? 0xFFFFFFFFu : (uint32_t)g_turbo_owned[0];
+  return lean_io_result_mk_ok(lean_box_uint32(mine));
+}
+
+static void *lean_turbo_watch_owner(void *end) {
+  char byte;
+  ssize_t n;
+  do n = read((int)(intptr_t)end, &byte, 1); while (n > 0 || (n < 0 && errno == EINTR));
+  if (n == 0) _exit(1);
+  return NULL;
+}
+
+/* Ends the calling process once the owner of the pipe read at `end` is gone. A thread of its own waits
+   for that, since the process may be in a check that never looks; it takes no signal, so each still
+   reaches the thread it did. Without one, the process is ended as before: by nothing. */
+LEAN_EXPORT lean_obj_res lean_turbo_end_with(uint32_t end, lean_obj_arg w) {
+  (void)w;
+  pthread_t watcher;
+  sigset_t all, before;
+  if (end == 0xFFFFFFFFu) return lean_io_result_mk_ok(lean_box(0));
+  fcntl((int)end, F_SETFD, FD_CLOEXEC);
+  sigfillset(&all);
+  pthread_sigmask(SIG_SETMASK, &all, &before);
+  if (pthread_create(&watcher, NULL, lean_turbo_watch_owner, (void *)(intptr_t)end) == 0) pthread_detach(watcher);
+  pthread_sigmask(SIG_SETMASK, &before, NULL);
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* Parallel tactic blocks (`Lean.Turbo.ParallelBlocks`). The helpers a worker forks share these pages with
+   it, one per nesting level: block `j` of the session at `level` belongs to the first process that sets
+   slot `j`. Each worker maps its own (one inherited from the process that forked this one would be
+   shared with its other descendants); the helpers forked after a reset share the page it reset. */
+#define LEANER_CLAIM_SLOTS 4096
+#define LEANER_CLAIM_LEVELS 4
+static _Atomic uint32_t *g_turbo_claims[LEANER_CLAIM_LEVELS];
+static pid_t g_turbo_claims_pid[LEANER_CLAIM_LEVELS];
+
+/* The page of `level`, mapped by this process itself; NULL when it cannot be mapped. */
+static _Atomic uint32_t *lean_turbo_claims_own(uint32_t level) {
+  if (!g_turbo_claims[level] || g_turbo_claims_pid[level] != getpid()) {
+    void *p = mmap(NULL, LEANER_CLAIM_SLOTS * sizeof(uint32_t), PROT_READ | PROT_WRITE,
+                   MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return NULL;
+    g_turbo_claims_pid[level] = getpid();
+    g_turbo_claims[level] = (_Atomic uint32_t *)p;
+  }
+  return g_turbo_claims[level];
+}
+
+LEAN_EXPORT lean_obj_res lean_turbo_claims_reset(uint32_t level, lean_obj_arg w) {
+  (void)w;
+  if (level >= LEANER_CLAIM_LEVELS) return lean_io_result_mk_ok(lean_box(0));
+  _Atomic uint32_t *page = lean_turbo_claims_own(level);
+  if (!page) return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(strerror(errno))));
+  for (size_t i = 0; i < LEANER_CLAIM_SLOTS; i++) atomic_store(&page[i], 0);
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* Maps every level's page in this process, before it forks helpers: they share the pages mapped by then, and
+   the page of a later session, mapped at its reset, would be the parent's alone. */
+LEAN_EXPORT lean_obj_res lean_turbo_claims_map(lean_obj_arg w) {
+  (void)w;
+  for (uint32_t level = 0; level < LEANER_CLAIM_LEVELS; level++)
+    if (!lean_turbo_claims_own(level))
+      return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(strerror(errno))));
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* Whether this process is the first to claim block `j` at `level`. Without the page, or past it, every
+   process claims: the caller keeps such blocks in the parent. */
+LEAN_EXPORT lean_obj_res lean_turbo_claim(uint32_t level, uint32_t j, lean_obj_arg w) {
+  (void)w;
+  if (level >= LEANER_CLAIM_LEVELS || !g_turbo_claims[level] || j >= LEANER_CLAIM_SLOTS)
+    return lean_io_result_mk_ok(lean_box(1));
+  uint32_t expected = 0;
+  bool won = atomic_compare_exchange_strong(&g_turbo_claims[level][j], &expected, 1);
+  return lean_io_result_mk_ok(lean_box(won ? 1 : 0));
+}
+
+/* waitpid(2) for one child: 0 while it runs (only without `block`), else 1 in the high 32 bits over
+   its wait status. */
+LEAN_EXPORT lean_obj_res lean_turbo_wait_pid(uint32_t pid, uint8_t block, lean_obj_arg w) {
+  (void)w;
+  int status = 0;
+  pid_t r = waitpid((pid_t)pid, &status, block ? 0 : WNOHANG);
+  if (r < 0) return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(strerror(errno))));
+  uint64_t packed = r == 0 ? 0 : (((uint64_t)1 << 32) | (uint32_t)status);
+  return lean_io_result_mk_ok(lean_box_uint64(packed));
+}
+
+LEAN_EXPORT lean_obj_res lean_turbo_kill(uint32_t pid, lean_obj_arg w) {
+  (void)w;
+  if (kill((pid_t)pid, SIGKILL) < 0 && errno != ESRCH)
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(strerror(errno))));
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res lean_turbo_getppid(lean_obj_arg w) {
+  (void)w;
+  return lean_io_result_mk_ok(lean_box_uint32((uint32_t)getppid()));
+}
+
+/* The pool's load, on a page the engine maps before forking its workers and so shares with them:
+   requests in flight (kept by the engine), block helpers alive (kept by the workers) and the cores
+   they share. A worker forks helpers only into the cores left. A worker counts its helpers in a slot
+   of its own, from LEANER_LOAD_WORKERS on: one that dies with helpers alive cannot take them off,
+   so the engine clears its slot. */
+#define LEANER_LOAD_SLOTS 1024
+#define LEANER_LOAD_WORKERS 8
+static _Atomic int32_t *g_turbo_load = NULL;
+
+LEAN_EXPORT lean_obj_res lean_turbo_load_init(uint32_t cores, lean_obj_arg w) {
+  (void)w;
+  void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  if (p == MAP_FAILED) return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(strerror(errno))));
+  g_turbo_load = (_Atomic int32_t *)p;
+  long n = cores ? (long)cores : sysconf(_SC_NPROCESSORS_ONLN);
+  atomic_store(&g_turbo_load[2], (int32_t)(n > 0 ? n : 1));
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* Slot 0: requests in flight; slot 1 and the workers' slots: helpers alive. */
+LEAN_EXPORT lean_obj_res lean_turbo_load_add(uint32_t slot, uint32_t add, uint32_t sub, lean_obj_arg w) {
+  (void)w;
+  if (g_turbo_load && slot < LEANER_LOAD_SLOTS && slot != 2)
+    atomic_fetch_add(&g_turbo_load[slot], (int32_t)add - (int32_t)sub);
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* Empties a worker's slot: its helpers no longer count. */
+LEAN_EXPORT lean_obj_res lean_turbo_load_clear(uint32_t slot, lean_obj_arg w) {
+  (void)w;
+  if (g_turbo_load && slot >= LEANER_LOAD_WORKERS && slot < LEANER_LOAD_SLOTS)
+    atomic_store(&g_turbo_load[slot], 0);
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* Cores no request in flight or helper takes; 0xFFFFFFFF without a pool page. */
+LEAN_EXPORT lean_obj_res lean_turbo_load_free(lean_obj_arg w) {
+  (void)w;
+  if (!g_turbo_load) return lean_io_result_mk_ok(lean_box_uint32(0xFFFFFFFFu));
+  int32_t f = atomic_load(&g_turbo_load[2]) - atomic_load(&g_turbo_load[0]) - atomic_load(&g_turbo_load[1]);
+  for (size_t i = LEANER_LOAD_WORKERS; i < LEANER_LOAD_SLOTS; i++) f -= atomic_load(&g_turbo_load[i]);
+  return lean_io_result_mk_ok(lean_box_uint32((uint32_t)(f > 0 ? f : 0)));
+}
+
+/* `_exit(2)`: a helper leaves without flushing the buffers it inherited, which the parent still owns. */
+LEAN_EXPORT lean_obj_res lean_turbo_exit_quick(uint32_t code, lean_obj_arg w) {
+  (void)w;
+  _exit((int)code);
+}
+
+/* The engine's descriptor on `/dev/null`, opened when it starts (`lean_turbo_keep_streams`). */
+static int g_turbo_null = -1;
+
+/* Point a handle inherited across `fork` at `/dev/null`, so the child holds no end of the parent's
+   pipes: a writer it kept open would hide the parent's death from the reader. `dup2` keeps the
+   descriptor number and the `FILE *` valid, so the handle's own close later is harmless. The engine's
+   own descriptor on `/dev/null` takes the handle's place: a process at its limit of open files has none
+   to spare for another, and the handle stayed on its pipe. */
+LEAN_EXPORT lean_obj_res lean_turbo_detach_handle(b_lean_obj_arg h, lean_obj_arg w) {
+  (void)w;
+  int fd = fileno((FILE *)lean_get_external_data(h));
+  int nul = g_turbo_null >= 0 ? g_turbo_null : open("/dev/null", O_RDWR);
+  int failed = fd < 0 || nul < 0 || dup2(nul, fd) < 0;
+  int why = errno;
+  if (nul >= 0 && nul != g_turbo_null) close(nul);
+  if (failed) return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(strerror(why))));
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* The requests and the verdicts are the engine's alone. A process forked by one that called this, to go
+   on as one of its own or to run a program a candidate names, begins with no input and with its standard
+   output on the engine's standard error; a program given pipes of its own is given them after that. */
+static void lean_turbo_child_streams(void) {
+  dup2(g_turbo_null, STDIN_FILENO);
+  dup2(STDERR_FILENO, STDOUT_FILENO);
+}
+
+/* Programs are then started by forking (`IO.Process.spawn`), which runs `lean_turbo_child_streams`. */
+LEAN_EXPORT void lean_spawn_by_fork(void);
+
+LEAN_EXPORT lean_obj_res lean_turbo_keep_streams(lean_obj_arg w) {
+  (void)w;
+  if (g_turbo_null < 0) {
+    g_turbo_null = open("/dev/null", O_RDWR | O_CLOEXEC);
+    if (g_turbo_null >= 0) pthread_atfork(NULL, NULL, lean_turbo_child_streams);
+  }
+  lean_spawn_by_fork();
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* A forked worker is the only thread of its process. Without thread-shared marking its objects
+   keep non-atomic counts, and its tasks run inline, so it stays single-threaded. */
+LEAN_EXPORT void lean_set_single_threaded(bool on);
+LEAN_EXPORT lean_obj_res lean_turbo_single_threaded(uint8_t on, lean_obj_arg w) {
+  (void)w;
+  lean_set_single_threaded(on != 0);
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* Blocking wait for any child. Packs pid in the high 32 bits, wait status in the low 32. */
+LEAN_EXPORT lean_obj_res lean_turbo_wait_any(lean_obj_arg w) {
+  (void)w;
+  int status = 0;
+  pid_t p = waitpid(-1, &status, 0);
+  uint64_t r = ((uint64_t)(uint32_t)(int32_t)p << 32) | (uint32_t)status;
+  return lean_io_result_mk_ok(lean_box_uint64(r));
+}
+
+/* Non-blocking reap; returns 0 in the high bits when no child has exited yet. */
+LEAN_EXPORT lean_obj_res lean_turbo_try_wait_any(lean_obj_arg w) {
+  (void)w;
+  int status = 0;
+  pid_t p = waitpid(-1, &status, WNOHANG);
+  uint64_t r = ((uint64_t)(uint32_t)(int32_t)p << 32) | (uint32_t)status;
+  return lean_io_result_mk_ok(lean_box_uint64(r));
+}
+
+/* _exit(2): leave immediately without running atexit handlers or flushing the
+   parent's inherited buffers, which would duplicate output. */
+LEAN_EXPORT lean_obj_res lean_turbo_exit_now(uint32_t code, lean_obj_arg w) {
+  (void)w;
+  _exit((int)code);
+  return lean_io_result_mk_ok(lean_box(0)); /* unreachable */
+}
+
+#ifdef SIGXCPU
+static void lean_turbo_on_xcpu(int sig) {
+  (void)sig;
+  /* Default SIGXCPU dumps core, which stalls Ubuntu's apport/coredump reporter
+     on a multi-GB Lean process. Exit immediately without generating a core. */
+  _exit(128 + SIGXCPU);
+}
+#endif
+
+/* Sandbox a child: cap address space and CPU seconds, and arm SIGALRM as a
+   wall-clock backstop for proofs that block rather than spin. */
+LEAN_EXPORT lean_obj_res lean_turbo_set_limits(uint64_t mem_bytes, uint32_t cpu_secs, lean_obj_arg w) {
+  (void)w;
+  if (mem_bytes > 0) {
+    struct rlimit rl;
+    rl.rlim_cur = (rlim_t)mem_bytes;
+    rl.rlim_max = (rlim_t)mem_bytes;
+    setrlimit(RLIMIT_AS, &rl);
+  }
+  if (cpu_secs > 0) {
+#ifdef SIGXCPU
+    struct sigaction xcpu;
+    memset(&xcpu, 0, sizeof(xcpu));
+    xcpu.sa_handler = lean_turbo_on_xcpu;
+    sigemptyset(&xcpu.sa_mask);
+    sigaction(SIGXCPU, &xcpu, NULL);
+#endif
+    /* RLIMIT_CPU counts CPU consumed by the process since it started, not since
+       this call. Setting it to `cpu_secs` made it a budget for the worker's
+       whole lifetime: every worker died once it had done that much work in
+       total, a spare replaced it, and a long batch eventually exhausted the
+       spares and reported the rest as "not attempted". Offset from what has
+       already been used (rounded up so fractional seconds do not shorten the
+       budget ahead of `alarm`) so this check gets at least `cpu_secs`. */
+    struct rusage ru;
+    struct rlimit rc;
+    getrlimit(RLIMIT_CPU, &rc);
+    rlim_t used = 0;
+    if (getrusage(RUSAGE_SELF, &ru) == 0) {
+      used = (rlim_t)ru.ru_utime.tv_sec + (rlim_t)ru.ru_stime.tv_sec;
+      if (ru.ru_utime.tv_usec > 0) used++;
+      if (ru.ru_stime.tv_usec > 0) used++;
+    }
+    rc.rlim_cur = used + (rlim_t)cpu_secs;
+    /* Leave rlim_max alone: a hard limit can only ever be lowered, so writing
+       one here would cap every later check at this value for good. */
+    setrlimit(RLIMIT_CPU, &rc);
+    alarm(cpu_secs);
+  } else {
+    /* Disarm: `setLimits 0 0` is the call the worker loop makes before blocking
+       on the request pipe, and an alarm left running would kill a worker that
+       is merely waiting for work. */
+    alarm(0);
+    struct rlimit rc;
+    if (getrlimit(RLIMIT_CPU, &rc) == 0) {
+      rc.rlim_cur = rc.rlim_max;
+      setrlimit(RLIMIT_CPU, &rc);
+    }
+  }
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* Wall-clock-only timeout for a disposable child. Unlike lean_turbo_set_limits this
+   does not arm RLIMIT_CPU first, so Ubuntu does not launch a core reporter for
+   SIGXCPU while the parent is merely waiting for the child to disappear. */
+LEAN_EXPORT lean_obj_res lean_turbo_set_alarm(uint32_t secs, lean_obj_arg w) {
+  (void)w;
+  alarm(secs);
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res lean_turbo_getpid(lean_obj_arg w) {
+  (void)w;
+  return lean_io_result_mk_ok(lean_box_uint32((uint32_t)getpid()));
+}
+
+/* Cooperative cancellation and wall-clock deadlines for a worker.
+
+   A pool or resident worker is the only thread of its process while it checks, so a signal
+   reaches that thread: SIGUSR1 raises a flag, and a deadline is an instant of CLOCK_MONOTONIC.
+   `lean_turbo_interrupted_raw` reads both; Lean's `Core.checkInterrupted` and the kernel's
+   `check_interrupted` call it where they already test cancel tokens and heartbeats, so a check
+   stops within milliseconds and the worker lives on with its caches, instead of being killed and
+   forked again. The clock is read on one call in 64; a deadline, once seen, stays seen until the
+   deadline is changed. The handler restarts interrupted system calls: a worker idle in `read` on
+   its request pipe must keep reading. */
+static volatile sig_atomic_t g_turbo_cancel = 0;
+static uint64_t g_turbo_deadline_ns = 0;
+static unsigned g_turbo_ticks = 0;
+static int g_turbo_deadline_hit = 0;
+/* Set by `lean_turbo_install_cancel_handler`, which only a worker calls: the deadline is one per
+   process, so in a multi-threaded `lean` a `turbo_time_limit` on one thread must not stop another.
+   Unarmed, nothing here interrupts and the tactic simply runs its argument. */
+static int g_turbo_armed = 0;
+
+static uint64_t lean_turbo_now_ns(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static void lean_turbo_on_cancel(int sig) { (void)sig; g_turbo_cancel = 1; }
+
+/* 0: not interrupted; 1: cancelled by signal; 2: the deadline has passed. */
+/* Work whose outcome is kept for later requests must not be interrupted, or they are handed the
+   interruption: while a hold is in force, no thread of the process is told of a cancellation or a
+   deadline, the tasks the held work runs on other threads included. Both take effect once every hold
+   is let go. */
+LEAN_EXPORT lean_obj_res lean_turbo_hold(uint8_t on) {
+  unsigned held = atomic_load(&g_turbo_hold);
+  if (on) atomic_fetch_add(&g_turbo_hold, 1);
+  else while (held > 0 && !atomic_compare_exchange_weak(&g_turbo_hold, &held, held - 1)) {}
+  return lean_box(0);
+}
+
+/* The interruption in force: 1 a cancellation, 2 a deadline that has passed, by the rationed reading. */
+static uint8_t lean_turbo_pending(void) {
+  if (!g_turbo_armed) return 0;
+  if (g_turbo_cancel) return 1;
+  if (g_turbo_deadline_ns == 0) return 0;
+  if (g_turbo_deadline_hit) return 2;
+  if ((++g_turbo_ticks & 63) != 0) return 0;
+  if (lean_turbo_now_ns() >= g_turbo_deadline_ns) { g_turbo_deadline_hit = 1; return 2; }
+  return 0;
+}
+
+/* Under a hold the answer is that nothing is pending; the look still counts towards the next reading of
+   the clock and notes a deadline that has passed. */
+LEAN_EXPORT uint8_t lean_turbo_interrupted_raw(void) {
+  uint8_t pending = lean_turbo_pending();
+  return atomic_load(&g_turbo_hold) > 0 ? 0 : pending;
+}
+
+/* The `BaseIO` externs of `Lean.Turbo` in `CoreM.lean` return scalars, which the compiler calls
+   as plain C functions: no world argument and no result object (see the generated `CoreM.c`). */
+LEAN_EXPORT uint8_t lean_turbo_interrupted(void) { return lean_turbo_interrupted_raw(); }
+
+LEAN_EXPORT uint8_t lean_turbo_cancel_requested(void) { return g_turbo_cancel ? 1 : 0; }
+
+LEAN_EXPORT uint64_t lean_turbo_clock_ns(void) { return lean_turbo_now_ns(); }
+
+LEAN_EXPORT uint64_t lean_turbo_get_deadline(void) { return g_turbo_deadline_ns; }
+
+/* An instant of `lean_turbo_clock_ns`, or 0 for no deadline. */
+LEAN_EXPORT lean_obj_res lean_turbo_set_deadline(uint64_t ns) {
+  g_turbo_deadline_ns = ns;
+  g_turbo_deadline_hit = 0;
+  g_turbo_ticks = 0;
+  return lean_box(0);
+}
+
+/* The current deadline against the clock now, not the rationed reading. */
+LEAN_EXPORT uint8_t lean_turbo_deadline_passed(void) {
+  return (g_turbo_armed && g_turbo_deadline_ns != 0 && lean_turbo_now_ns() >= g_turbo_deadline_ns) ? 1 : 0;
+}
+
+/* A command that ends at its first error (`Lean.Turbo.stopMode` in `CoreM.lean`), the states saved while
+   it is on that may still be restored, and that count when the tactic being evaluated began. The one
+   thread elaborating the command sets and reads them; elsewhere the mode is off and nothing counts. */
+static uint8_t g_turbo_stop_mode = 0;
+static uint64_t g_turbo_saved_states = 0;
+static uint64_t g_turbo_tactic_base = 0;
+
+LEAN_EXPORT uint8_t lean_turbo_stop_mode(void) { return g_turbo_stop_mode; }
+
+LEAN_EXPORT lean_obj_res lean_turbo_set_stop_mode(uint8_t on) { g_turbo_stop_mode = on; return lean_box(0); }
+
+LEAN_EXPORT uint64_t lean_turbo_saved_states(void) { return g_turbo_saved_states; }
+
+LEAN_EXPORT lean_obj_res lean_turbo_set_saved_states(uint64_t n) { g_turbo_saved_states = n; return lean_box(0); }
+
+LEAN_EXPORT uint64_t lean_turbo_tactic_base(void) { return g_turbo_tactic_base; }
+
+LEAN_EXPORT lean_obj_res lean_turbo_set_tactic_base(uint64_t n) { g_turbo_tactic_base = n; return lean_box(0); }
+
+LEAN_EXPORT lean_obj_res lean_turbo_install_cancel_handler(lean_obj_arg w) {
+  (void)w;
+  struct sigaction action;
+  memset(&action, 0, sizeof(action));
+  action.sa_handler = lean_turbo_on_cancel;
+  action.sa_flags = SA_RESTART;
+  sigemptyset(&action.sa_mask);
+  if (sigaction(SIGUSR1, &action, NULL) != 0)
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(strerror(errno))));
+  g_turbo_armed = 1;
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* Before a request: a signal meant for the previous one must not stop this one. */
+LEAN_EXPORT lean_obj_res lean_turbo_cancel_reset(lean_obj_arg w) {
+  (void)w;
+  g_turbo_cancel = 0;
+  g_turbo_deadline_hit = 0;
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res lean_turbo_signal_cancel(uint32_t pid, lean_obj_arg w) {
+  (void)w;
+  if (kill((pid_t)pid, SIGUSR1) != 0)
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(strerror(errno))));
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* mkfifo(3), replacing any existing entry at `path`.
+
+   A syscall rather than running `mkfifo`: each subprocess would be a fork and
+   exec of a process holding the ~7 GB warm Mathlib environment. */
+LEAN_EXPORT lean_obj_res lean_turbo_mkfifo(b_lean_obj_arg path, lean_obj_arg w) {
+  (void)w;
+  const char * p = lean_string_cstr(path);
+  /* Not an error if it was not there; anything else is reported below. */
+  if (unlink(p) != 0 && errno != ENOENT) {
+    return lean_io_result_mk_error(
+      lean_mk_io_user_error(lean_mk_string(strerror(errno))));
+  }
+  if (mkfifo(p, 0600) != 0) {
+    return lean_io_result_mk_error(
+      lean_mk_io_user_error(lean_mk_string(strerror(errno))));
+  }
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* Pin the calling process to one CPU. The GB10 is heterogeneous -- Cortex-X925
+   cores run at 3.9 GHz and Cortex-A725 cores at 2.8 GHz -- so leaving placement
+   to the scheduler makes the workers on the slow cores into stragglers. */
+LEAN_EXPORT lean_obj_res lean_turbo_pin_cpu(uint32_t cpu, lean_obj_arg w) {
+  (void)w;
+#ifdef __linux__
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  CPU_SET((int)cpu, &set);
+  /* Fails (EINVAL) for a CPU outside this process's cgroup cpuset: say so
+     rather than leave the worker floating unnoticed. A `taskset` affinity mask
+     does not stop it; `cpusBySpeed` keeps the order inside that mask. */
+  if (sched_setaffinity(0, sizeof(set), &set) != 0)
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(strerror(errno))));
+#else
+  /* CPU affinity is an optimization, not a correctness requirement. */
+  (void)cpu;
+#endif
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+#endif

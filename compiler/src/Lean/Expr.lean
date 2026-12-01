@@ -2,6 +2,7 @@
 Copyright (c) 2018 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 
@@ -1589,10 +1590,15 @@ and `betaRev (fun x y => t x y) #[d, c, b, a]` is `t a b c d`.
 If `useZeta` is true, the function also performs zeta-reduction (reduction of let binders) to create further
 opportunities for beta reduction.
 -/
-partial def betaRev (f : Expr) (revArgs : Array Expr) (useZeta := false) (preserveMData := false) : Expr :=
+partial def betaRev (f : Expr) (revArgs : @& Array Expr) (useZeta := false) (preserveMData := false) : Expr :=
   if revArgs.size == 0 then f
   else
     let sz := revArgs.size
+    -- Keep pending lambda variables; `go` substitutes them after the let block.
+    let rec expandLets (e : Expr) (values : Array Expr) : Expr :=
+      match e with
+      | .letE _ _ v b _ => expandLets b (values.push (v.instantiateRev values))
+      | _ => e.instantiateRev values
     let rec go (e : Expr) (i : Nat) : Expr :=
       let done (_ : Unit) : Expr :=
         let n := sz - i
@@ -1605,7 +1611,12 @@ partial def betaRev (f : Expr) (revArgs : Array Expr) (useZeta := false) (preser
           b.instantiate revArgs
       | .letE _ _ v b _ =>
         if useZeta && i < sz then
-          go (b.instantiate1 v) i
+          if !b.hasLooseBVars then
+            go b i
+          else if b.isLet then
+            go (expandLets b #[v]) i
+          else
+            go (b.instantiate1 v) i
         else
           done ()
       | .mdata _ b =>

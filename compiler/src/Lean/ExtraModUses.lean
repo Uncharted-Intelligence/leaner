@@ -2,6 +2,7 @@
 Copyright (c) 2025 Lean FRO. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Sebastian Ullrich
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 
@@ -16,6 +17,11 @@ the benefit of `shake`.
 -/
 
 namespace Lean
+
+register_builtin_option extraModUses.record : Bool := {
+  defValue := true
+  descr := "record the extra import dependencies of the current module for `shake`; a checker that never writes the module can turn this off"
+}
 
 public structure IndirectModUse where
   kind : String
@@ -100,6 +106,7 @@ NOTE: Directly recording a module name does not trigger including indirect depen
 `recordIndirectModUse`, prefer `recordExtraModUseFromDecl` instead.
 -/
 public def recordExtraModUse (modName : Name) (isMeta : Bool) : m Unit := do
+  unless extraModUses.record.get (← getOptions) do return
   if modName != (← getEnv).mainModule then
     recordExtraModUseCore modName isMeta
 
@@ -109,6 +116,7 @@ module, using `Environment.isExporting` as the visibility level. If the declarat
 already `meta`, the module dependency is recorded as a non-`meta` dependency.
 -/
 public def recordExtraModUseFromDecl (declName : Name) (isMeta : Bool) : m Unit := do
+  unless extraModUses.record.get (← getOptions) do return
   let env ← getEnv
   if let some mod := env.getModuleIdxFor? declName |>.bind (env.header.modules[·]?) then
     -- If the declaration itself is already `meta`, no need to mark the import.

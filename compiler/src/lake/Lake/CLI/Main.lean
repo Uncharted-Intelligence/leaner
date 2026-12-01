@@ -2,6 +2,7 @@
 Copyright (c) 2021 Mac Malone. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Mac Malone
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 
@@ -13,6 +14,8 @@ public import Lake.CLI.Shake
 public import Lake.CLI.Check
 import Lake.Version
 import Lake.Build.Run
+import Lake.Build.Module
+import Std.Sync.Mutex
 import Lake.Build.Infos
 import Lake.Build.Targets
 import Lake.Build.Target.Fetch
@@ -42,7 +45,18 @@ namespace Lake
 
 /-! ## General options for top-level `lake` -/
 
+public structure ResidentBuildOptions where
+  turbo : Bool := false
+  fresh : Bool := false
+  /-- A user-selected group paired with whether it is a prefix. -/
+  group? : Option (String × Bool) := none
+  workers? : Option Nat := none
+  separateParents : Bool := false
+  deriving Inhabited, BEq
+
 public structure LakeOptions where
+  resident : ResidentBuildOptions := {}
+  command? : Option String := none
   args : List String := []
   rootDir : FilePath := "."
   configFile : FilePath := defaultConfigFile
@@ -288,6 +302,21 @@ def parseLintersSpec (spec : String) : CliM PUnit := do
     { opts with runBuiltinLint := true, builtinLint.linterOverrides :=
         opts.builtinLint.linterOverrides ++ entries }
 
+private def onBuildOption (flag : String) (f : ResidentBuildOptions → ResidentBuildOptions) : CliM PUnit := do
+  let opts ← getThe LakeOptions
+  if let some cmd := opts.command? then
+    unless cmd == "build" do error s!"{flag} is only supported by lake build"
+  let resident := f opts.resident
+  if resident.turbo && resident.fresh then error "--turbo and --fresh cannot be combined"
+  modifyThe LakeOptions ({· with resident})
+
+private def parseResidentGroup (group : String) (isPrefix : Bool) : Except String String := do
+  let names := group.splitOn "," |>.map (·.trimAscii.toString)
+  if names.any String.isEmpty then throw "expected a comma-separated list of module names"
+  if isPrefix && (names.length != 1 || names == ["Init"]) then
+    throw "--warm-prefix requires one non-Init module"
+  return String.intercalate "," names
+
 def lakeLongOption : (opt : String) → CliM PUnit
 | "--quiet"       => modifyThe LakeOptions ({· with verbosity := .quiet})
 | "--verbose"     => modifyThe LakeOptions ({· with verbosity := .verbose})
@@ -298,6 +327,17 @@ def lakeLongOption : (opt : String) → CliM PUnit
 | "--text"        => modifyThe LakeOptions ({· with outFormat := .text})
 | "--json"        => modifyThe LakeOptions ({· with outFormat := .json})
 | "--allow-empty" => modifyThe LakeOptions ({· with allowEmpty := true})
+| "--turbo" => onBuildOption "--turbo" ({· with turbo := true})
+| "--fresh" => onBuildOption "--fresh" ({· with fresh := true})
+| "--separate-parents" => onBuildOption "--separate-parents" ({· with separateParents := true})
+| "--workers" => do
+  let n ← takeOptArg' "--workers" "positive worker count" fun s => s.toNat?.filter (· > 0)
+  onBuildOption "--workers" ({· with workers? := some n})
+| flag@"--warm-prefix" | flag@"--warm-import" => do
+  let isPrefix := flag == "--warm-prefix"
+  let group ← takeOptArg flag "module name"
+  let .ok group := parseResidentGroup group isPrefix | error s!"invalid module group for {flag}: {group}"
+  onBuildOption flag ({· with group? := some (group, isPrefix)})
 | "--no-build"    => modifyThe LakeOptions ({· with noBuild := true})
 | "--fail-fast"   => modifyThe LakeOptions ({· with failFast := true})
 | "--no-cache"    => modifyThe LakeOptions ({· with noCache := true})
@@ -959,6 +999,95 @@ protected def init : CliM PUnit := do
   let (tmp, lang) ← parseTemplateLangSpec <| ← takeArgD ""
   noArgsRem do init name tmp lang (← opts.computeEnv) opts.rootDir opts.offline
 
+/-- Wait for the private broker to bind its socket before scheduling any source jobs. -/
+private def readResidentEndpoint (out : IO.FS.Handle) : IO String := do
+  let ready ← IO.asTask out.getLine (prio := .dedicated)
+  for _ in [:1000] do
+    if ← IO.hasFinished ready then
+      let line ← IO.ofExcept ready.get
+      let value := (line.dropEnd 1).toString
+      unless line.endsWith "\n" && (FilePath.mk value).isAbsolute do
+        throw <| IO.userError "resident build broker did not return an absolute socket path"
+      return value
+    IO.sleep 10
+  throw <| IO.userError "timed out waiting for the resident build broker"
+
+private inductive ResidentBrokerState where
+  | idle
+  | running (socket : String) (close : IO Unit)
+  | failed (error : IO.Error)
+  | closed
+
+private def startResidentBroker (args : Array String) : IO (String × IO Unit) := do
+  let child ← IO.Process.spawn {cmd := "python3", args, stdin := .piped, stdout := .piped}
+  let socket ← try readResidentEndpoint child.stdout catch e =>
+    -- No source was dispatched. Reap even a helper that never completed its handshake.
+    try child.kill catch _ => pure ()
+    discard child.wait
+    throw e
+  let close : IO Unit := do
+    -- The kernel also closes this pipe if Lake dies, including on SIGKILL.
+    try child.stdin.putStrLn "stop"; child.stdin.flush catch _ => pure ()
+    let code ← child.wait
+    unless code == 0 do throw <| IO.userError s!"resident build broker exited with code {code}"
+  return (socket, close)
+
+private def getResidentSocket (state : Std.Mutex ResidentBrokerState) (args : Array String) : IO String :=
+  state.atomically do
+    match ← get with
+    | .running socket _ => return socket
+    | .closed => throw <| IO.userError "resident build has ended"
+    | .failed e => throw e
+    | .idle =>
+      try
+        let (socket, close) ← startResidentBroker args
+        set (ResidentBrokerState.running socket close)
+        return socket
+      catch e =>
+        set (ResidentBrokerState.failed e)
+        throw e
+
+private def closeResidentBroker (state : Std.Mutex ResidentBrokerState) : IO Unit := do
+  let previous ← state.atomically <| modifyGet fun s => (s, .closed)
+  if let .running _ close := previous then close
+
+private def runResidentBuild (opts : ResidentBuildOptions) (install : LeanInstall)
+    (build : FetchM (Job Unit)) (ws : Workspace) (config : BuildConfig) : IO Unit := do
+  if opts.fresh then return ← ws.runBuild build config
+  let dir := install.sysroot / "libexec" / "leaner" / "lake"
+  let broker := dir / "broker.py"
+  let client := dir / "client"
+  let worker := dir / "worker"
+  if !(← broker.pathExists) && !(← client.pathExists) && !(← worker.pathExists) && opts == {} then
+    return ← ws.runBuild build config
+  for path in #[broker, client, worker] do
+    unless ← path.pathExists do
+      throw <| IO.userError s!"missing resident build helper: {path}; install the Leaner helpers or use --fresh"
+  let (group, isPrefix) ← do
+    if let some group := opts.group? then pure group
+    else if let some value ← IO.getEnv "LEANKER_WARM_PREFIX" then pure (value, true)
+    else if let some value ← IO.getEnv "LEANKER_WARM_IMPORT" then pure (value, false)
+    else pure ("Mathlib", true)
+  let group ← IO.ofExcept <| parseResidentGroup group isPrefix
+  let workers ← do
+    if let some n := opts.workers? then pure n
+    else
+      let value := (← IO.getEnv "LEANKER_WORKERS").getD "2"
+      let some n := value.toNat?.filter (· > 0) | throw <| IO.userError "LEANKER_WORKERS must be positive"
+      pure n
+  let mut args := #[broker.toString, "--lean", install.lean.toString, "--warm-import", group,
+    "--workers", toString workers]
+  if isPrefix then args := args.push "--prefix"
+  if opts.separateParents then args := args.push "--separate-parents"
+  let state ← Std.Mutex.new ResidentBrokerState.idle
+  let session := {client, group, isPrefix, getSocket := getResidentSocket state args}
+  try
+    ws.runBuild (withResidentBuildSession session build) config
+  catch e =>
+    discard <| (closeResidentBroker state).toBaseIO
+    throw e
+  closeResidentBroker state
+
 protected def build : CliM PUnit := do
   processOptions lakeOption
   let opts ← getThe LakeOptions
@@ -982,7 +1111,7 @@ protected def build : CliM PUnit := do
     | none, some _ => error "`--package` requires `-o`"
     | none, none => return none
   let buildConfig := mkBuildConfig opts (out := .stdout) (showSuccess := true) outputsPackage?
-  ws.runBuild (buildSpecs specs) buildConfig
+  runResidentBuild opts.resident (← opts.getLeanInstall) (buildSpecs specs) ws buildConfig
 
 protected def checkBuild : CliM PUnit := do
   processOptions lakeOption
@@ -1422,6 +1551,9 @@ def lake : CliM PUnit := do
   | _ => -- normal CLI
     processLeadingOptions lakeOption -- between `lake` and command
     if let some cmd ← takeArg? then
+      modifyThe LakeOptions ({· with command? := some cmd})
+      if cmd != "build" && (← getThe LakeOptions).resident != {} then
+        error "resident compiler options are only supported by lake build"
       processLeadingOptions lakeOption -- between `lake <cmd>` and args
       if (← getWantsHelp) then
         IO.println <| help cmd

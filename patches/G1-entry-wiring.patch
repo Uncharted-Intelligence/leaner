@@ -1,0 +1,222 @@
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 855b2a8..988ed5b 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -1,3 +1,4 @@
++# Modified by Uncharted Intelligence for Leaner (see NOTICE).
+ cmake_minimum_required(VERSION 3.21)
+ if(NOT CMAKE_GENERATOR MATCHES "Unix Makefiles")
+   message(FATAL_ERROR "The only supported CMake generator at the moment is 'Unix Makefiles'")
+@@ -1152,7 +1153,35 @@ if(STAGE GREATER 0 AND NOT CMAKE_SYSTEM_NAME MATCHES "Emscripten")
+   )
+ endif()
+ 
++# Lake starts these private helpers for native source builds on supported hosts.
++if(STAGE GREATER 0 AND CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin)$" AND NOT CMAKE_CROSSCOMPILING)
++  find_package(Python3 REQUIRED COMPONENTS Interpreter)
++  set(resident_source "${LEAN_SOURCE_DIR}/lake/resident")
++  set(resident_dest "${CMAKE_BINARY_DIR}/libexec/leaner/lake")
++  file(MAKE_DIRECTORY "${resident_dest}")
++  foreach(helper broker.py client)
++    configure_file("${resident_source}/${helper}" "${resident_dest}/${helper}" COPYONLY)
++  endforeach()
++  add_custom_command(
++    OUTPUT "${resident_dest}/worker"
++    COMMAND "${Python3_EXECUTABLE}" "${resident_source}/build-worker.py"
++            --in-tree --stage "${CMAKE_BINARY_DIR}" --output "${resident_dest}/worker"
++            "--linker-flags=${LEAN_EXTRA_LINKER_FLAGS}"
++    DEPENDS "${resident_source}/build-worker.py" "${resident_source}/Worker.lean" "${resident_source}/io.c"
++            "${CMAKE_BINARY_DIR}/lib/lean/libLean.a" "${CMAKE_BINARY_DIR}/bin/lean"
++            "${CMAKE_BINARY_DIR}/bin/leanc" "${CMAKE_BINARY_DIR}/lib/lean/libleancpp.a"
++            "${CMAKE_BINARY_DIR}/lib/lean/libleanrt.a" "${CMAKE_BINARY_DIR}/lib/lean/libInit.a"
++            "${CMAKE_BINARY_DIR}/lib/lean/libStd.a"
++    VERBATIM
++  )
++  add_custom_target(lake-resident-worker DEPENDS "${resident_dest}/worker")
++  add_dependencies(lake-resident-worker lean leanc)
++  add_dependencies(lake lake-resident-worker)
++  install(DIRECTORY "${resident_dest}/" DESTINATION libexec/leaner/lake USE_SOURCE_PERMISSIONS)
++endif()
++
+ file(COPY ${LEAN_SOURCE_DIR}/bin/leanmake DESTINATION ${CMAKE_BINARY_DIR}/bin)
++file(COPY ${LEAN_SOURCE_DIR}/bin/leaner DESTINATION ${CMAKE_BINARY_DIR}/bin)
+ 
+ install(DIRECTORY "${CMAKE_BINARY_DIR}/bin/" USE_SOURCE_PERMISSIONS DESTINATION bin)
+ 
+diff --git a/src/Lean/Shell.lean b/src/Lean/Shell.lean
+index 192d972..76fd3b1 100644
+--- a/src/Lean/Shell.lean
++++ b/src/Lean/Shell.lean
+@@ -2,6 +2,7 @@
+ Copyright (c) 2025 Lean FRO. All rights reserved.
+ Released under Apache 2.0 license as described in the file LICENSE.
+ Authors: Leonardo de Moura, Mac Malone
++Modified by Uncharted Intelligence for Leaner (see NOTICE).
+ -/
+ module
+ 
+@@ -151,6 +152,7 @@ def displayHelp (useStderr : Bool) : IO Unit := do
+   out.putStrLn    "  -i, --i=iname          create ilean file"
+   out.putStrLn    "  -c, --c=fname          name of the C output file"
+   out.putStrLn    "  -b, --bc=fname         name of the LLVM bitcode file"
++  out.putStrLn    "      --turbo            start resident batch checking (--turbo --help for options)"
+   out.putStrLn    "      --stdin            take input from stdin"
+   out.putStrLn    "  -R, --root=dir         set package root directory from which the module name\n"
+   out.putStrLn    "                         of the input file is calculated\n"
+@@ -188,6 +190,7 @@ def displayHelp (useStderr : Bool) : IO Unit := do
+ 
+ inductive ShellComponent
+ | frontend
++| turbo
+ | watchdog
+ | worker
+ 
+@@ -255,7 +258,7 @@ def mkShellOptions (_ : Unit) : ShellOptions := {}
+ 
+ @[export lean_shell_options_get_run]
+ def ShellOptions.getRun (opts : ShellOptions) : Bool :=
+-  opts.run
++  opts.run || (match opts.component with | .turbo => true | _ => false)
+ 
+ @[export lean_shell_options_get_profiler]
+ def ShellOptions.getProfiler (opts : ShellOptions) : Bool :=
+@@ -399,6 +402,8 @@ def ShellOptions.process (opts : ShellOptions)
+     let leanOpts ← setConfigOption opts.leanOpts arg
+     let forwardedArgs := opts.forwardedArgs.push s!"-D{arg}"
+     return {opts with forwardedArgs, leanOpts}
++  | 'U' => -- `--turbo`
++    return {opts with component := .turbo}
+   | 'S' => -- `--server`
+     return {opts with component := .watchdog}
+   | 'W' => -- `--worker`
+@@ -465,6 +470,10 @@ where
+     eprint s!"error: argument value for '-{opt}' is too large\n"
+     throw 1
+ 
++-- C++ initializes the native entry point without adding Turbo to Lean's import closure.
++@[extern "lean_turbo_main"]
++private opaque turboMain (args : List String) (opts : Options) (forwarded : Array String) : IO UInt32
++
+ @[export lean_shell_main]
+ def shellMain (args : List String) (opts : ShellOptions) : IO UInt32 := do
+   let opts := { opts with leanOpts := opts.leanOpts.mergeBy (fun _ _ v => v) (Internal.getOptionOverrides ()) }
+@@ -483,6 +492,8 @@ def shellMain (args : List String) (opts : ShellOptions) : IO UInt32 := do
+   match opts.component with
+   | .frontend =>
+     pure ()
++  | .turbo =>
++    return ← turboMain args opts.leanOpts opts.forwardedArgs
+   | .watchdog =>
+     return ← Server.Watchdog.watchdogMain opts.forwardedArgs.toList
+   | .worker =>
+diff --git a/src/initialize/init.cpp b/src/initialize/init.cpp
+index 3e6e015..bf32f06 100644
+--- a/src/initialize/init.cpp
++++ b/src/initialize/init.cpp
+@@ -3,6 +3,7 @@ Copyright (c) 2014 Microsoft Corporation. All rights reserved.
+ Released under Apache 2.0 license as described in the file LICENSE.
+ 
+ Author: Leonardo de Moura
++Modified by Uncharted Intelligence for Leaner (see NOTICE).
+ */
+ #include "runtime/stackinfo.h"
+ #include "runtime/thread.h"
+@@ -19,6 +20,7 @@ namespace lean {
+ extern "C" object* initialize_Init(uint8_t);
+ extern "C" object* initialize_Std(uint8_t);
+ extern "C" object* initialize_Lean(uint8_t);
++extern "C" object* initialize_Lean_Turbo_Main(uint8_t);
+ #ifdef LEAN_MINIMAL_CORE_INIT
+ extern "C" object* initialize_Lean_Compiler_ExportAttr(uint8_t);
+ extern "C" object* initialize_Lean_Compiler_IR_CompilerM(uint8_t);
+@@ -108,6 +110,9 @@ extern "C" LEAN_EXPORT void lean_initialize() {
+        for them of resolving the above issues to allow for leaner linking and so we make an
+        exception only for the separately linked, never-elaborating paranoid build as above. */
+     consume_io_result(initialize_Lean(builtin));
++    // Turbo helpers can be imported by ordinary Lean code. Their native constants must be
++    // initialized even though the optional modules are outside Lean's import closure.
++    consume_io_result(initialize_Lean_Turbo_Main(builtin));
+ #endif
+     initialize_kernel_module();
+     init_default_print_fn();
+diff --git a/src/library/CMakeLists.txt b/src/library/CMakeLists.txt
+index bd2109a..a7eba01 100644
+--- a/src/library/CMakeLists.txt
++++ b/src/library/CMakeLists.txt
+@@ -1,3 +1,4 @@
++# Modified by Uncharted Intelligence for Leaner (see NOTICE).
+ add_library(
+   library
+   OBJECT
+@@ -18,4 +19,5 @@ add_library(
+   llvm.cpp
+   ir_interpreter.cpp
+   instantiate_mvars.cpp
++  used_constants.cpp
+ )
+diff --git a/src/library/init_module.cpp b/src/library/init_module.cpp
+index 0d6f958..8c76381 100644
+--- a/src/library/init_module.cpp
++++ b/src/library/init_module.cpp
+@@ -3,6 +3,7 @@ Copyright (c) 2014 Microsoft Corporation. All rights reserved.
+ Released under Apache 2.0 license as described in the file LICENSE.
+ 
+ Author: Leonardo de Moura
++Modified by Uncharted Intelligence for Leaner (see NOTICE).
+ */
+ #include "library/init_module.h"
+ #include "library/constants.h"
+@@ -16,6 +17,8 @@ Author: Leonardo de Moura
+ #include "library/ir_interpreter.h"
+ 
+ namespace lean {
++void initialize_defeq_failure_memo();
++
+ void initialize_library_core_module() {
+     initialize_formatter();
+     initialize_constants();
+@@ -35,6 +38,7 @@ void initialize_library_module() {
+     initialize_time_task();
+     initialize_dynlib();
+     initialize_ir_interpreter();
++    initialize_defeq_failure_memo();
+ }
+ 
+ void finalize_library_module() {
+diff --git a/src/runtime/CMakeLists.txt b/src/runtime/CMakeLists.txt
+index 1081927..eb9e340 100644
+--- a/src/runtime/CMakeLists.txt
++++ b/src/runtime/CMakeLists.txt
+@@ -1,3 +1,4 @@
++# Modified by Uncharted Intelligence for Leaner (see NOTICE).
+ if(USE_MIMALLOC)
+   # `mimalloc.cpp` #includes all of mimalloc (`static.c`, compiled as C++ like everything else)
+   # together with the runtime's fused allocation entry point so mimalloc's fast path inlines into
+@@ -60,6 +61,7 @@ endif()
+ set(
+   RUNTIME_OBJS
+   debug.cpp
++  turbo.c
+   thread.cpp
+   mpz.cpp
+   utf8.cpp
+diff --git a/src/util/shell.cpp b/src/util/shell.cpp
+index 29b8598..e6f1ae9 100644
+--- a/src/util/shell.cpp
++++ b/src/util/shell.cpp
+@@ -3,6 +3,7 @@ Copyright (c) 2013 Microsoft Corporation. All rights reserved.
+ Released under Apache 2.0 license as described in the file LICENSE.
+ 
+ Author: Leonardo de Moura
++Modified by Uncharted Intelligence for Leaner (see NOTICE).
+ */
+ #include <iostream>
+ #include <fstream>
+@@ -160,6 +161,7 @@ static struct option g_long_options[] = {
+     {"help",         no_argument,       0, 'h'},
+     {"githash",      no_argument,       0, 'g'},
+     {"short-version", no_argument,      0, 'V'},
++    {"turbo",        no_argument,       0, 'U'},
+     {"run",          no_argument,       0, 'r'},
+     {"o",            optional_argument, 0, 'o'},
+     {"i",            optional_argument, 0, 'i'},

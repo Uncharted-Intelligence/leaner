@@ -1,0 +1,10 @@
+{
+  "min_version": "v4.33.0",
+  "default_version": "v4.35.0",
+  "versions": [
+    "v4.33.0",
+    "v4.34.0",
+    "v4.35.0"
+  ],
+  "upstream_repo": "https://github.com/leanprover/lean4.git"
+}

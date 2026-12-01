@@ -474,12 +474,12 @@ return v_dummy_160_;
 LEAN_EXPORT lean_object* l_Lean_Meta_Grind_propagateProjEq(lean_object* v_parent_163_, lean_object* v_a_164_, lean_object* v_a_165_, lean_object* v_a_166_, lean_object* v_a_167_, lean_object* v_a_168_, lean_object* v_a_169_, lean_object* v_a_170_, lean_object* v_a_171_, lean_object* v_a_172_, lean_object* v_a_173_){
 _start:
 {
-lean_object* v_projFn_175_; 
-v_projFn_175_ = l_Lean_Expr_getAppFn(v_parent_163_);
-if (lean_obj_tag(v_projFn_175_) == 4)
+lean_object* v___x_175_; 
+v___x_175_ = l_Lean_Expr_getAppFn(v_parent_163_);
+if (lean_obj_tag(v___x_175_) == 4)
 {
 lean_object* v_declName_176_; lean_object* v___x_177_; lean_object* v_a_178_; lean_object* v___x_180_; uint8_t v_isShared_181_; uint8_t v_isSharedCheck_362_; 
-v_declName_176_ = lean_ctor_get(v_projFn_175_, 0);
+v_declName_176_ = lean_ctor_get(v___x_175_, 0);
 lean_inc(v_declName_176_);
 v___x_177_ = l_Lean_getProjectionFnInfo_x3f___at___00Lean_Meta_Grind_propagateProjEq_spec__0___redArg(v_declName_176_, v_a_173_);
 v_a_178_ = lean_ctor_get(v___x_177_, 0);
@@ -525,7 +525,7 @@ lean_object* v___x_190_; lean_object* v___x_192_;
 lean_dec(v_i_185_);
 lean_dec(v_numParams_184_);
 lean_dec(v_ctorName_183_);
-lean_dec_ref_known(v_projFn_175_, 2);
+lean_dec_ref_known(v___x_175_, 2);
 lean_dec_ref(v_parent_163_);
 v___x_190_ = lean_box(0);
 if (v_isShared_181_ == 0)
@@ -583,7 +583,7 @@ lean_object* v___x_200_; lean_object* v___x_202_;
 lean_dec(v_i_185_);
 lean_dec(v_numParams_184_);
 lean_dec(v_ctorName_183_);
-lean_dec_ref_known(v_projFn_175_, 2);
+lean_dec_ref_known(v___x_175_, 2);
 lean_dec_ref(v_parent_163_);
 v___x_200_ = lean_box(0);
 if (v_isShared_198_ == 0)
@@ -647,7 +647,7 @@ lean_del_object(v___x_208_);
 lean_dec_ref(v___x_204_);
 lean_dec(v_i_185_);
 lean_dec(v_numParams_184_);
-lean_dec_ref_known(v_projFn_175_, 2);
+lean_dec_ref_known(v___x_175_, 2);
 lean_dec_ref(v_parent_163_);
 v___x_300_ = lean_box(0);
 if (v_isShared_198_ == 0)
@@ -682,7 +682,7 @@ if (v___x_306_ == 0)
 if (v_heqProofs_211_ == 0)
 {
 lean_object* v___x_307_; lean_object* v___x_308_; lean_object* v___x_309_; 
-lean_dec_ref_known(v_projFn_175_, 2);
+lean_dec_ref_known(v___x_175_, 2);
 v___x_307_ = l_Lean_Expr_appFn_x21(v_parent_163_);
 lean_inc_ref(v_self_210_);
 v___x_308_ = l_Lean_Expr_app___override(v___x_307_, v_self_210_);
@@ -769,7 +769,7 @@ lean_inc(v_numParams_184_);
 v___x_325_ = l_Array_toSubarray___redArg(v___x_323_, v___x_324_, v_numParams_184_);
 v___x_326_ = ((lean_object*)(l_Lean_Meta_Grind_propagateProjEq___closed__8));
 v___x_327_ = l___private_Init_WFExtrinsicFix_0__WellFounded_opaqueFix_u2082___at___00Lean_Meta_Grind_propagateProjEq_spec__2___redArg(v___x_325_, v___x_326_);
-v___x_328_ = l_Lean_mkAppN(v_projFn_175_, v___x_327_);
+v___x_328_ = l_Lean_mkAppN(v___x_175_, v___x_327_);
 lean_dec_ref(v___x_327_);
 v___x_329_ = l_Lean_Expr_app___override(v___x_328_, v_self_210_);
 v___x_330_ = l_Lean_Meta_Sym_shareCommon(v___x_329_, v_a_168_, v_a_169_, v_a_170_, v_a_171_, v_a_172_, v_a_173_);
@@ -842,7 +842,7 @@ return v___x_337_;
 }
 else
 {
-lean_dec_ref_known(v_projFn_175_, 2);
+lean_dec_ref_known(v___x_175_, 2);
 v_parentNew_254_ = v_parent_163_;
 v___y_255_ = v_a_164_;
 v___y_256_ = v_a_165_;
@@ -1202,7 +1202,7 @@ lean_del_object(v___x_197_);
 lean_dec(v_i_185_);
 lean_dec(v_numParams_184_);
 lean_dec(v_ctorName_183_);
-lean_dec_ref_known(v_projFn_175_, 2);
+lean_dec_ref_known(v___x_175_, 2);
 lean_dec_ref(v_parent_163_);
 v_a_341_ = lean_ctor_get(v___x_205_, 0);
 v_isSharedCheck_348_ = !lean_is_exclusive(v___x_205_);
@@ -1251,7 +1251,7 @@ lean_object* v_a_350_; lean_object* v___x_352_; uint8_t v_isShared_353_; uint8_t
 lean_dec(v_i_185_);
 lean_dec(v_numParams_184_);
 lean_dec(v_ctorName_183_);
-lean_dec_ref_known(v_projFn_175_, 2);
+lean_dec_ref_known(v___x_175_, 2);
 lean_dec_ref(v_parent_163_);
 v_a_350_ = lean_ctor_get(v___x_194_, 0);
 v_isSharedCheck_357_ = !lean_is_exclusive(v___x_194_);
@@ -1297,7 +1297,7 @@ else
 {
 lean_object* v___x_358_; lean_object* v___x_360_; 
 lean_dec(v_a_178_);
-lean_dec_ref_known(v_projFn_175_, 2);
+lean_dec_ref_known(v___x_175_, 2);
 lean_dec_ref(v_parent_163_);
 v___x_358_ = lean_box(0);
 if (v_isShared_181_ == 0)
@@ -1324,7 +1324,7 @@ return v___x_360_;
 else
 {
 lean_object* v___x_363_; lean_object* v___x_364_; 
-lean_dec_ref(v_projFn_175_);
+lean_dec_ref(v___x_175_);
 lean_dec_ref(v_parent_163_);
 v___x_363_ = lean_box(0);
 v___x_364_ = lean_alloc_ctor(0, 1, 0);

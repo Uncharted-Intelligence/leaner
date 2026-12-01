@@ -4,6 +4,8 @@ Released under Apache 2.0 license as described in the file LICENSE.
 
 Author: Leonardo de Moura
 */
+#include <unordered_set>
+#include <mutex>
 #include <utility>
 #include <vector>
 #include <limits>
@@ -141,11 +143,35 @@ static void check_constant_val(environment const & env, constant_val const & v, 
     check_constant_val(env, v, diag, safe_only ? definition_safety::safe : definition_safety::unsafe);
 }
 
+/* The names of the constants added since the kernel started sharing reductions across
+   declarations (`type_checker.cpp`). Writes take a lock, since an elaborator may add constants
+   from several threads; reads happen in a single-threaded process only. */
+static std::unordered_set<name, name_hash_fn> * g_added_names = nullptr;
+static std::mutex g_added_names_mutex;
+
+void shared_reductions_start() {
+    std::lock_guard<std::mutex> lock(g_added_names_mutex);
+    if (!g_added_names) g_added_names = new std::unordered_set<name, name_hash_fn>();
+    else g_added_names->clear();
+}
+
+bool shared_reductions_added(name const & n) {
+    return g_added_names != nullptr && g_added_names->count(n) != 0;
+}
+
+static void shared_reductions_note(name const & n) {
+    if (!g_added_names) return;
+    std::lock_guard<std::mutex> lock(g_added_names_mutex);
+    g_added_names->insert(n);
+}
+
 void environment::add_core(constant_info const & info) {
+    shared_reductions_note(info.get_name());
     m_obj = lean_environment_add(m_obj, info.to_obj_arg());
 }
 
 environment environment::add(constant_info const & info) const {
+    shared_reductions_note(info.get_name());
     return environment(lean_environment_add(to_obj_arg(), info.to_obj_arg()));
 }
 

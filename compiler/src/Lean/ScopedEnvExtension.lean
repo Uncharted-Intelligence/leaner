@@ -2,6 +2,7 @@
 Copyright (c) 2020 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 
@@ -208,6 +209,34 @@ def ScopedEnvExtension.getState [Inhabited σ] (ext : ScopedEnvExtension α β �
   | top :: _ => top.state
   | _        => unreachable!
 
+/-- Activations of namespaces with scoped entries, by the addresses of the state they started from
+and of the entries added, holding both and the result. -/
+private builtin_initialize activationsRef :
+    IO.Ref (Std.HashMap (USize × USize) (NonScalar × NonScalar × NonScalar)) ← IO.mkRef {}
+
+private def findActivation (key : USize × USize) : BaseIO (Option (NonScalar × NonScalar × NonScalar)) :=
+  return (← activationsRef.get)[key]?
+
+private def storeActivation (key : USize × USize) (value : NonScalar × NonScalar × NonScalar) : BaseIO Unit :=
+  activationsRef.modify fun m => (if m.size < 1024 then m else {}).insert key value
+
+private unsafe def addScopedEntriesUnsafe {σ β : Type} (addEntry : σ → β → σ) (state : σ) (bs : PArray β) : σ :=
+  let key := (ptrAddrUnsafe state, ptrAddrUnsafe bs)
+  match unsafeBaseIO (findActivation key) with
+  | some (_, _, result) => unsafeCast result
+  | none =>
+    let result := bs.foldl addEntry state
+    unsafeBaseIO do
+      storeActivation key (unsafeCast state, unsafeCast bs, unsafeCast result)
+      return result
+
+/-- `state` with the scoped entries `bs` of a namespace added. Activating the same namespace in the
+same state gives the same state object again, so that consumers telling extension states apart by
+address, such as batch checkers sharing instance answers between runs, see the same `open` alike. -/
+@[implemented_by addScopedEntriesUnsafe]
+private def addScopedEntries {σ β : Type} (addEntry : σ → β → σ) (state : σ) (bs : PArray β) : σ :=
+  bs.foldl addEntry state
+
 def ScopedEnvExtension.activateScoped (ext : ScopedEnvExtension α β σ) (env : Environment) (namespaceName : Name) : Environment :=
   ext.ext.modifyState (asyncMode := .local) env fun s =>
     match s.stateStack with
@@ -220,11 +249,8 @@ def ScopedEnvExtension.activateScoped (ext : ScopedEnvExtension α β σ) (env :
           match s.scopedEntries.map.find? namespaceName with
           | none =>
             { top with activeScopes := activeScopes }
-          | some bs => Id.run do
-            let mut state := top.state
-            for b in bs do
-              state := ext.descr.addEntry state b
-            { state := state, activeScopes := activeScopes }
+          | some bs =>
+            { state := addScopedEntries ext.descr.addEntry top.state bs, activeScopes := activeScopes }
         { s with stateStack := top :: stack }
     | _ => s
 

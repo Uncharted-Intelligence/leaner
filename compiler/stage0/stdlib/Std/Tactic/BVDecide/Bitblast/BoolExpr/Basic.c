@@ -412,11 +412,11 @@ return v_a_89_;
 LEAN_EXPORT lean_object* l_Std_Tactic_BVDecide_Gate_eval___boxed(lean_object* v_x_93_, lean_object* v_a_94_, lean_object* v_a_95_){
 _start:
 {
-uint8_t v_x_212__boxed_96_; uint8_t v_a_213__boxed_97_; uint8_t v_a_214__boxed_98_; uint8_t v_res_99_; lean_object* v_r_100_; 
-v_x_212__boxed_96_ = lean_unbox(v_x_93_);
-v_a_213__boxed_97_ = lean_unbox(v_a_94_);
-v_a_214__boxed_98_ = lean_unbox(v_a_95_);
-v_res_99_ = l_Std_Tactic_BVDecide_Gate_eval(v_x_212__boxed_96_, v_a_213__boxed_97_, v_a_214__boxed_98_);
+uint8_t v_x_179__boxed_96_; uint8_t v_a_180__boxed_97_; uint8_t v_a_181__boxed_98_; uint8_t v_res_99_; lean_object* v_r_100_; 
+v_x_179__boxed_96_ = lean_unbox(v_x_93_);
+v_a_180__boxed_97_ = lean_unbox(v_a_94_);
+v_a_181__boxed_98_ = lean_unbox(v_a_95_);
+v_res_99_ = l_Std_Tactic_BVDecide_Gate_eval(v_x_179__boxed_96_, v_a_180__boxed_97_, v_a_181__boxed_98_);
 v_r_100_ = lean_box(v_res_99_);
 return v_r_100_;
 }

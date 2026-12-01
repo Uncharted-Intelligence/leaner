@@ -1445,8 +1445,8 @@ goto v___jp_306_;
 }
 else
 {
-lean_dec(v_pre_326_);
 lean_dec_ref_known(v_pre_325_, 2);
+lean_dec(v_pre_326_);
 lean_dec_ref_known(v_pre_324_, 2);
 lean_dec_ref_known(v_declName_323_, 2);
 lean_dec_ref_known(v_fn_321_, 2);

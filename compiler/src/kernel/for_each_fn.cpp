@@ -3,9 +3,8 @@ Copyright (c) 2013 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 
 Author: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 */
-#include <vector>
-#include <unordered_map>
 #include <utility>
 #include "runtime/memory.h"
 #include "runtime/interrupt.h"
@@ -14,157 +13,55 @@ Author: Leonardo de Moura
 
 namespace lean {
 
-/*
-If `partial_apps = true`, then given a term `g a b`, we also apply the function `m_f` to `g a`,
-and not only to `g`, `a`, and `b`.
-*/
-template<bool partial_apps> class for_each_fn {
-    lean::unordered_set<lean_object *> m_cache;
-    std::function<bool(expr const &)> m_f; // NOLINT
-
-    bool visited(expr const & e) {
-        if (is_likely_unshared(e)) return false;
-        if (m_cache.find(e.raw()) != m_cache.end()) return true;
-        m_cache.insert(e.raw());
-        return false;
-    }
-
-    void apply_fn(expr const & e) {
-        if (is_app(e)) {
-            apply_fn(app_fn(e));
-            apply(app_arg(e));
-        } else {
-            apply(e);
-        }
-    }
-
-    void apply(expr const & e) {
+/* Check the local-variable leaves of an expression DAG. All nodes are borrowed from
+   the root; the pure callback cannot invalidate them. Traverse function prefixes too. */
+extern "C" LEAN_EXPORT uint8_t lean_expr_all_assignment_leaves(b_obj_arg p, b_obj_arg root) {
+    visited_set visited;
+    buffer<lean_object *, 32> pending;
+    pending.push_back(root);
+    while (!pending.empty()) {
+        lean_object * current = pending.back();
+        pending.pop_back();
+        expr const & e = TO_REF(expr, current);
+        if (!has_expr_mvar(e) && !has_fvar(e)) continue;
+        if (visited.insert(current, 0)) continue;
+        inc_heartbeat();
         switch (e.kind()) {
-        case expr_kind::Const: case expr_kind::BVar: case expr_kind::Sort:
-            m_f(e);
-            return;
-        default:
+        case expr_kind::FVar: case expr_kind::MVar:
+            lean_inc(p);
+            lean_inc(current);
+            if (!lean_unbox(lean_apply_1(p, current))) return 0;
             break;
-        }
-
-        if (visited(e))
-            return;
-
-        if (!m_f(e))
-            return;
-
-        switch (e.kind()) {
-        case expr_kind::Const: case expr_kind::BVar:
-        case expr_kind::Sort:  case expr_kind::Lit:
-        case expr_kind::MVar:  case expr_kind::FVar:
-            return;
         case expr_kind::MData:
-            apply(mdata_expr(e));
-            return;
-        case expr_kind::Proj:
-            apply(proj_expr(e));
-            return;
-        case expr_kind::App:
-            if (partial_apps)
-                apply(app_fn(e));
-            else
-                apply_fn(app_fn(e));
-            apply(app_arg(e));
-            return;
-        case expr_kind::Lambda: case expr_kind::Pi:
-            apply(binding_domain(e));
-            apply(binding_body(e));
-            return;
-        case expr_kind::Let:
-            apply(let_type(e));
-            apply(let_value(e));
-            apply(let_body(e));
-            return;
-        }
-    }
-
-public:
-    for_each_fn(std::function<bool(expr const &)> && f):m_f(f) {}        // NOLINT
-    for_each_fn(std::function<bool(expr const &)> const & f):m_f(f) {}   // NOLINT
-    void operator()(expr const & e) { apply(e); }
-};
-
-class for_each_offset_fn {
-    struct key_hasher {
-        std::size_t operator()(std::pair<lean_object *, unsigned> const & p) const {
-            return hash((size_t)p.first, p.second);
-        }
-    };
-    lean::unordered_set<std::pair<lean_object *, unsigned>, key_hasher> m_cache;
-    std::function<bool(expr const &, unsigned)> m_f; // NOLINT
-
-    bool visited(expr const & e, unsigned offset) {
-        if (is_likely_unshared(e)) return false;
-        if (m_cache.find(std::make_pair(e.raw(), offset)) != m_cache.end()) return true;
-        m_cache.insert(std::make_pair(e.raw(), offset));
-        return false;
-    }
-
-    void apply(expr const & e, unsigned offset) {
-        switch (e.kind()) {
-        case expr_kind::Const: case expr_kind::BVar: case expr_kind::Sort:
-            m_f(e, offset);
-            return;
-        default:
+            pending.push_back(mdata_expr(e).raw());
             break;
-        }
-
-        if (visited(e, offset))
-            return;
-
-        if (!m_f(e, offset))
-            return;
-
-        switch (e.kind()) {
-        case expr_kind::Const: case expr_kind::BVar:
-        case expr_kind::Sort:  case expr_kind::Lit:
-        case expr_kind::MVar:  case expr_kind::FVar:
-            return;
-        case expr_kind::MData:
-            apply(mdata_expr(e), offset);
-            return;
         case expr_kind::Proj:
-            apply(proj_expr(e), offset);
-            return;
+            pending.push_back(proj_expr(e).raw());
+            break;
         case expr_kind::App:
-            apply(app_fn(e), offset);
-            apply(app_arg(e), offset);
-            return;
+            pending.push_back(app_arg(e).raw());
+            pending.push_back(app_fn(e).raw());
+            break;
         case expr_kind::Lambda: case expr_kind::Pi:
-            apply(binding_domain(e), offset);
-            apply(binding_body(e), offset+1);
-            return;
+            pending.push_back(binding_body(e).raw());
+            pending.push_back(binding_domain(e).raw());
+            break;
         case expr_kind::Let:
-            apply(let_type(e), offset);
-            apply(let_value(e), offset);
-            apply(let_body(e), offset+1);
-            return;
+            pending.push_back(let_body(e).raw());
+            pending.push_back(let_value(e).raw());
+            pending.push_back(let_type(e).raw());
+            break;
+        case expr_kind::BVar: case expr_kind::Sort: case expr_kind::Const: case expr_kind::Lit:
+            lean_unreachable();
         }
     }
-
-public:
-    for_each_offset_fn(std::function<bool(expr const &, unsigned)> && f):m_f(f) {}        // NOLINT
-    for_each_offset_fn(std::function<bool(expr const &, unsigned)> const & f):m_f(f) {}   // NOLINT
-    void operator()(expr const & e) { apply(e, 0); }
-};
-
-void for_each(expr const & e, std::function<bool(expr const &)> && f) { // NOLINT
-    return for_each_fn<true>(f)(e);
-}
-
-void for_each(expr const & e, std::function<bool(expr const &, unsigned)> && f) { // NOLINT
-    return for_each_offset_fn(f)(e);
+    return 1;
 }
 
 extern "C" LEAN_EXPORT obj_res lean_find_expr(b_obj_arg p, b_obj_arg e_) {
     lean_object * found = nullptr;
     expr const & e = TO_REF(expr, e_);
-    for_each_fn<true>([&](expr const & e) {
+    auto visit = [&](expr const & e) {
         if (found != nullptr) return false;
         lean_inc(p);
         lean_inc(e.raw());
@@ -173,7 +70,9 @@ extern "C" LEAN_EXPORT obj_res lean_find_expr(b_obj_arg p, b_obj_arg e_) {
             return false;
         }
         return true;
-    })(e);
+    };
+    for_each_fn<true, decltype(visit)> walk(visit);
+    walk(e);
     if (found) {
         lean_inc(found);
         lean_object * r = lean_alloc_ctor(1, 1, 0);
@@ -197,7 +96,7 @@ extern "C" LEAN_EXPORT obj_res lean_find_ext_expr(b_obj_arg p, b_obj_arg e_) {
     lean_object * found = nullptr;
     expr const & e = TO_REF(expr, e_);
     // Recall that `findExt?` skips partial applications.
-    for_each_fn<false>([&](expr const & e) {
+    auto visit = [&](expr const & e) {
         if (found != nullptr) return false;
         lean_inc(p);
         lean_inc(e.raw());
@@ -212,7 +111,9 @@ extern "C" LEAN_EXPORT obj_res lean_find_ext_expr(b_obj_arg p, b_obj_arg e_) {
         default:
             lean_unreachable();
         }
-    })(e);
+    };
+    for_each_fn<false, decltype(visit)> walk(visit);
+    walk(e);
     if (found) {
         lean_inc(found);
         lean_object * r = lean_alloc_ctor(1, 1, 0);

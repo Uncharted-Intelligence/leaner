@@ -2,6 +2,7 @@
 Copyright (c) 2020 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 prelude
@@ -488,6 +489,12 @@ where
         modify (·.add ldecl.fvarId)
   getFVars (e : Expr) : MetaM (Array FVarId) :=
     (·.2.fvarIds) <$> e.collectFVars.run {}
+
+/-- Runs `k` with the section variables Lean gives a theorem of type `type`; see `withHeaderSecVars`. A
+variable that is both omitted and referenced is kept. -/
+def withTheoremSecVars {α} (vars : Array Expr) (sc : Command.Scope) (type : Expr) (k : Array Expr → TermElabM α) :
+    TermElabM α :=
+  withHeaderSecVars vars sc #[{ (default : DefViewElabHeader) with type }] k (check := false)
 
 register_builtin_option deprecated.oldSectionVars : Bool := {
   defValue := false
@@ -1515,6 +1522,24 @@ private def logGoalsAccomplishedSnapshotTask (views : Array DefView)
 end Term
 namespace Command
 
+/-- Section variables and their reader contexts must travel with a reused elaboration state.
+Reelaboration may allocate different free variable and metavariable identifiers. -/
+private structure SectionContextSnapshot where
+  vars : Array Expr
+  metaContext : Meta.Context
+  termContext : Term.Context
+  state : Term.SavedState
+
+/-- `DefsParsedSnapshot` paired with the section context task, kept private to `MutualDef` so
+`DefsParsedSnapshot` keeps its upstream layout and hygiene numbering. -/
+private structure DefsParsedWithSectionSnapshot where
+  base : DefsParsedSnapshot
+  sectionContext : Task (Option SectionContextSnapshot) := .pure none
+deriving Nonempty, TypeName
+
+private instance : Language.ToSnapshotTree DefsParsedWithSectionSnapshot where
+  toSnapshotTreeM s := Language.toSnapshotTreeM s.base
+
 def elabMutualDef (ds : Array Syntax) : CommandElabM Unit := do
   let opts ← getOptions
   let headerPromises ← ds.mapM fun _ => IO.Promise.new
@@ -1543,7 +1568,8 @@ def elabMutualDef (ds : Array Syntax) : CommandElabM Unit := do
           guard reusedAllHeaders
           let old ← snap.old?
           -- blocking wait, `HeadersParsedSnapshot` (and hopefully others) should be quick
-          let old ← old.val.get.toTyped? DefsParsedSnapshot
+          let old ← (old.val.get.toTyped? DefsParsedWithSectionSnapshot).map (·.base) <|>
+            old.val.get.toTyped? DefsParsedSnapshot
           let oldParsed ← old.defs[i]?
           guard <| fullHeaderRef.eqWithInfoAndTraceReuse opts oldParsed.fullHeaderRef
           -- no syntax guard to store, we already did the necessary checks
@@ -1559,16 +1585,46 @@ def elabMutualDef (ds : Array Syntax) : CommandElabM Unit := do
       }
       reusedAllHeaders := reusedAllHeaders && view.headerSnap?.any (·.old?.isSome)
     views := views.push view
-  let defsParsedSnap := { defs, diagnostics := .empty : DefsParsedSnapshot }
+  let sc ← getScope
+  let sectionPromise ← IO.Promise.new
+  let oldSection? := do
+    guard reusedAllHeaders
+    let old ← snap?.bind (·.old?)
+    let old ← old.val.get.toTyped? DefsParsedWithSectionSnapshot
+    old.sectionContext.get
+  -- Fresh section variables cannot accompany an old header state. With no section variables,
+  -- preserve partial header reuse when another header in the mutual block changes.
+  if oldSection?.isNone && !sc.varDecls.isEmpty then
+    views := views.map fun v => { v with headerSnap? := v.headerSnap?.map fun s => { s with old? := none } }
+  let defsParsedSnap : DefsParsedSnapshot := {
+    defs
+    diagnostics := .empty }
   if let some snap := snap? then
     -- no non-fatal diagnostics at this point
-    snap.new.resolve <| .ofTyped defsParsedSnap
-  let sc ← getScope
+    snap.new.resolve <| .ofTyped ({
+      base := defsParsedSnap
+      sectionContext := sectionPromise.resultD none } : DefsParsedWithSectionSnapshot)
   -- use hash of all names as stable quot context
   withInitQuotContext (some (hash (views.map (·.declId[0].getId)))) do
-  runTermElabM fun vars => do
+  let elaborate (vars : Array Expr) : TermElabM Unit := do
     Term.elabMutualDef vars sc views
     Term.logGoalsAccomplishedSnapshotTask views defsParsedSnap
+  if let some sectionCtx := oldSection? then
+    liftTermElabM do
+      withTheReader Meta.Context (fun (_ : Meta.Context) => sectionCtx.metaContext) do
+      withTheReader Term.Context (fun (_ : Term.Context) => sectionCtx.termContext) do
+        let (vars, _) ← Term.withRestoreOrSaveFull (some (sectionCtx.vars, sectionCtx.state)) none (pure #[])
+        sectionPromise.resolve (some sectionCtx)
+        elaborate vars
+  else
+    let startHeartbeats ← IO.getNumHeartbeats
+    runTermElabM fun vars => do
+      let state ← Turbo.scopeSavedStates Term.saveState
+      let passedHeartbeats := (← IO.getNumHeartbeats) - startHeartbeats
+      let state := { state with «meta».core.passedHeartbeats := passedHeartbeats }
+      sectionPromise.resolve <| some {
+        vars, state, metaContext := ← readThe Meta.Context, termContext := ← readThe Term.Context }
+      elaborate vars
 
 builtin_initialize
   registerTraceClass `Elab.definition.mkClosure

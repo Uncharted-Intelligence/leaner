@@ -3,15 +3,19 @@ Copyright (c) 2018 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 
 Author: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 */
 #include <atomic>
+#include <cstring>
 #include <string>
 #include <algorithm>
+#include <numeric>
 #include <vector>
 #include <deque>
 #include <cmath>
 #include <lean/lean.h>
 #include "runtime/object.h"
+#include "runtime/object_ref.h"
 #include "runtime/thread.h"
 #include "runtime/utf8.h"
 #include "runtime/alloc.h"
@@ -21,6 +25,7 @@ Author: Leonardo de Moura
 #include "runtime/interrupt.h"
 #include "runtime/buffer.h"
 #include "runtime/io.h"
+#include "runtime/compact.h"
 #include "runtime/hash.h"
 
 #if defined(__GLIBC__) || defined(__APPLE__)
@@ -565,12 +570,26 @@ static obj_res mark_persistent_fn(obj_arg o) {
 #endif
 
 extern "C" LEAN_EXPORT void lean_mark_persistent(object * o) {
+    // Objects in compacted regions have no reference counts; skipping them by address avoids
+    // reading one scattered header per imported object. Children are checked before they are queued,
+    // and the last persistent object met first: the arrays of an imported environment point to one
+    // shared object, such as an empty array, from most of their slots.
+    compacted_region_lookup regions;
+    object * last_persistent = nullptr;
+    auto unmarked = [&](object * c) {
+        if (lean_is_scalar(c) || c == last_persistent || regions.contains(c)) return false;
+        if (lean_has_rc(c)) return true;
+        last_persistent = c;
+        return false;
+    };
     buffer<object*> todo;
-    todo.push_back(o);
+    auto push = [&](object * c) { if (unmarked(c)) todo.push_back(c); };
+    push(o);
     while (!todo.empty()) {
         object * o = todo.back();
         todo.pop_back();
-        if (!lean_is_scalar(o) && lean_has_rc(o)) {
+        // It may have been reached and marked since it was queued.
+        if (lean_has_rc(o)) {
             lean_internal_set_rc(o, 0);
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer)
@@ -586,7 +605,7 @@ extern "C" LEAN_EXPORT void lean_mark_persistent(object * o) {
             if (tag <= LeanMaxCtorTag) {
                 object ** it  = lean_ctor_obj_cptr(o);
                 object ** end = it + lean_ctor_num_objs(o);
-                for (; it != end; ++it) todo.push_back(*it);
+                for (; it != end; ++it) push(*it);
             } else {
                 switch (tag) {
                 case LeanScalarArray:
@@ -600,29 +619,29 @@ extern "C" LEAN_EXPORT void lean_mark_persistent(object * o) {
                     break;
                 }
                 case LeanTask:
-                    todo.push_back(lean_task_get(o));
+                    push(lean_task_get(o));
                     break;
                 case LeanPromise:
-                    todo.push_back((lean_object *)lean_to_promise(o)->m_result);
+                    push((lean_object *)lean_to_promise(o)->m_result);
                     break;
                 case LeanClosure: {
                     object ** it  = lean_closure_arg_cptr(o);
                     object ** end = it + lean_closure_num_fixed(o);
-                    for (; it != end; ++it) todo.push_back(*it);
+                    for (; it != end; ++it) push(*it);
                     break;
                 }
                 case LeanArray: {
                     object ** it  = lean_array_cptr(o);
                     object ** end = it + lean_array_size(o);
-                    for (; it != end; ++it) todo.push_back(*it);
+                    for (; it != end; ++it) push(*it);
                     break;
                 }
                 case LeanThunk:
-                    if (object * c = lean_to_thunk(o)->m_closure) todo.push_back(c);
-                    if (object * v = lean_to_thunk(o)->m_value) todo.push_back(v);
+                    if (object * c = lean_to_thunk(o)->m_closure) push(c);
+                    if (object * v = lean_to_thunk(o)->m_value) push(v);
                     break;
                 case LeanRef:
-                    if (object * v = lean_to_ref(o)->m_value) todo.push_back(v);
+                    if (object * v = lean_to_ref(o)->m_value) push(v);
                     break;
                 default:
                     lean_unreachable();
@@ -651,11 +670,19 @@ static inline bool is_unshared(object * o) {
     return rc > 0 || rc <= LEAN_RC_STUCK_ST;
 }
 
+/* Single-threaded mode, for a process that will never run a second thread (a forked worker):
+   objects are no longer marked thread-shared, so their counts stay non-atomic, and every task runs
+   on the calling thread, at `Task.spawn` or when the task it depends on is resolved. */
+static bool g_single_threaded = false;
+
+extern "C" LEAN_EXPORT void lean_set_single_threaded(bool on) { g_single_threaded = on; }
+extern "C" LEAN_EXPORT bool lean_is_single_threaded() { return g_single_threaded; }
+
 extern "C" LEAN_EXPORT void lean_mark_mt(object * o) {
 #ifndef LEAN_MULTI_THREAD
     return;
 #endif
-    if (lean_is_scalar(o) || !is_unshared(o)) return;
+    if (g_single_threaded || lean_is_scalar(o) || !is_unshared(o)) return;
 
     buffer<object*> todo;
     todo.push_back(o);
@@ -922,7 +949,7 @@ class task_manager {
     void resolve_core(unique_lock<mutex> & lock, lean_task_object * t, object * v) {
         mark_mt(v);
         t->m_value = v;
-        lean_task_imp * imp = t->m_imp.exchange(nullptr, std::memory_order_relaxed);
+        lean_task_imp * imp = t->m_imp.exchange(nullptr, std::memory_order_release);
         handle_finished(lock, t, imp);
         /* After the task has been finished and we propagated
            dependencies, we can release `imp` and keep just the value */
@@ -1053,6 +1080,16 @@ public:
     }
 
     void deactivate_task(lean_task_object * t) {
+        // A finished task's value is final and the manager holds nothing of it, so its last
+        // reference frees it without the lock: a process with many threads freeing pure or
+        // finished tasks otherwise serializes on the lock. `resolve_core` clears `m_imp` with
+        // release ordering after storing the value.
+        if (t->m_imp.load(std::memory_order_acquire) == nullptr) {
+            lean_assert(t->m_value);
+            lean_dec(t->m_value);
+            free_task(t);
+            return;
+        }
         unique_lock<mutex> lock(m_mutex);
         if (object * v = t->m_value) {
             lean_assert(t->m_imp.load(std::memory_order_relaxed) == nullptr);
@@ -1182,7 +1219,7 @@ static lean_task_object * alloc_task(obj_arg v) {
 
 
 extern "C" LEAN_EXPORT obj_res lean_task_spawn_core(obj_arg c, unsigned prio, bool keep_alive) {
-    if (!g_task_manager) {
+    if (!g_task_manager || g_single_threaded) {
         return lean_task_pure(apply_1(c, box(0)));
     } else {
         lean_task_object * new_task = alloc_task(c, prio, keep_alive);
@@ -1205,10 +1242,11 @@ static obj_res task_map_fn(obj_arg f, obj_arg t, obj_arg w) {
 
 extern "C" LEAN_EXPORT obj_res lean_task_map_core(obj_arg f, obj_arg t, unsigned prio,
       bool sync, bool keep_alive) {
-    if (!g_task_manager || (sync && lean_to_task(t)->m_value)) {
+    if (!g_task_manager || ((sync || g_single_threaded) && lean_to_task(t)->m_value)) {
         return lean_task_pure(apply_1(f, lean_task_get_own(t)));
     } else {
-        lean_task_object * new_task = alloc_task(mk_closure_3_2(task_map_fn, f, t), sync ? LEAN_SYNC_PRIO : prio, keep_alive);
+        // Single-threaded: the dependent runs on the thread resolving `t`, as a sync task does.
+        lean_task_object * new_task = alloc_task(mk_closure_3_2(task_map_fn, f, t), sync || g_single_threaded ? LEAN_SYNC_PRIO : prio, keep_alive);
         g_task_manager->add_dep(lean_to_task(t), new_task);
         return (lean_object*)new_task;
     }
@@ -1267,10 +1305,10 @@ static obj_res task_bind_fn1(obj_arg x, obj_arg f, obj_arg) {
 
 extern "C" LEAN_EXPORT obj_res lean_task_bind_core(obj_arg x, obj_arg f, unsigned prio,
       bool sync, bool keep_alive) {
-    if (!g_task_manager || (sync && lean_to_task(x)->m_value)) {
+    if (!g_task_manager || ((sync || g_single_threaded) && lean_to_task(x)->m_value)) {
         return apply_1(f, lean_task_get_own(x));
     } else {
-        lean_task_object * new_task = alloc_task(mk_closure_3_2(task_bind_fn1, x, f), sync ? LEAN_SYNC_PRIO : prio, keep_alive);
+        lean_task_object * new_task = alloc_task(mk_closure_3_2(task_bind_fn1, x, f), sync || g_single_threaded ? LEAN_SYNC_PRIO : prio, keep_alive);
         g_task_manager->add_dep(lean_to_task(x), new_task);
         return (lean_object*)new_task;
     }
@@ -1643,7 +1681,8 @@ extern "C" LEAN_EXPORT lean_obj_res lean_nat_powmod(b_lean_obj_arg b, b_lean_obj
 extern "C" LEAN_EXPORT lean_obj_res lean_nat_gcd(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     if (lean_is_scalar(a1)) {
       if (lean_is_scalar(a2))
-        return mpz_to_nat(gcd(mpz::of_size_t(lean_unbox(a1)), mpz::of_size_t(lean_unbox(a2))));
+        // The result fits in a scalar too; no multiprecision temporaries are needed.
+        return lean_box(std::gcd(lean_unbox(a1), lean_unbox(a2)));
       else
         return mpz_to_nat(gcd(mpz::of_size_t(lean_unbox(a1)), mpz_value(a2)));
     } else {
@@ -1652,6 +1691,235 @@ extern "C" LEAN_EXPORT lean_obj_res lean_nat_gcd(b_lean_obj_arg a1, b_lean_obj_a
       else
         return mpz_to_nat(gcd(mpz_value(a1), mpz_value(a2)));
     }
+}
+
+// Compiled `Rat.add`, `Rat.sub` and `Rat.mul`, under the names compiled code already calls. The definitions stay in
+// `Init/Data/Rat/Basic.lean` for the kernel and for proofs. The simplex algorithm of `linarith` does this arithmetic
+// by the hundred million, on small values, where a gcd of a denominator of 1 and a new cell per result are avoidable.
+namespace {
+struct small_rat {
+    int64_t num;
+    size_t den;
+};
+
+// With a numerator in the range of a small `Int` and a denominator below this, no sum of products overflows.
+constexpr size_t small_rat_den_limit = size_t(1) << 31;
+
+inline b_obj_arg rat_num(b_obj_arg r) { return lean_ctor_get(r, 0); }
+inline b_obj_arg rat_den(b_obj_arg r) { return lean_ctor_get(r, 1); }
+
+inline bool is_small_rat(b_obj_arg r) {
+    return lean_is_scalar(rat_num(r)) && lean_is_scalar(rat_den(r)) && lean_unbox(rat_den(r)) < small_rat_den_limit;
+}
+
+inline small_rat get_small_rat(b_obj_arg r) { return { lean_scalar_to_int64(rat_num(r)), lean_unbox(rat_den(r)) }; }
+
+inline int64_t gcd_abs(int64_t a, size_t b) {
+    return static_cast<int64_t>(std::gcd(static_cast<uint64_t>(a < 0 ? -a : a), static_cast<uint64_t>(b)));
+}
+
+inline small_rat small_rat_add(small_rat a, small_rat b) {
+    if (a.den == 1 && b.den == 1) return { a.num + b.num, 1 };
+    size_t g = (a.den == 1 || b.den == 1) ? 1 : std::gcd(a.den, b.den);
+    if (g == 1)
+        return { a.num * static_cast<int64_t>(b.den) + b.num * static_cast<int64_t>(a.den), a.den * b.den };
+    int64_t num = a.num * static_cast<int64_t>(b.den / g) + b.num * static_cast<int64_t>(a.den / g);
+    int64_t g1 = gcd_abs(num, g);
+    return { num / g1, (a.den / g) * b.den / static_cast<size_t>(g1) };
+}
+
+// Mostly a denominator is 1 or the two share no factor, where a division is a waste.
+inline small_rat small_rat_mul(small_rat a, small_rat b) {
+    if (a.den == 1 && b.den == 1) return { a.num * b.num, 1 };
+    int64_t g1 = b.den == 1 ? 1 : gcd_abs(a.num, b.den);
+    int64_t g2 = a.den == 1 ? 1 : gcd_abs(b.num, a.den);
+    if (g1 == 1 && g2 == 1) return { a.num * b.num, a.den * b.den };
+    return { (a.num / g1) * (b.num / g2), (a.den / static_cast<size_t>(g2)) * (b.den / static_cast<size_t>(g1)) };
+}
+
+inline obj_res mk_rat(obj_arg num, obj_arg den) {
+    object * r = lean_alloc_ctor(0, 2, 0);
+    lean_ctor_set(r, 0, num);
+    lean_ctor_set(r, 1, den);
+    return r;
+}
+
+// The result in the cell of `cell`, consumed, which holds a small rational: no field needs releasing.
+inline obj_res small_rat_in(obj_arg cell, small_rat r) {
+    if (!lean_is_exclusive(cell)) {
+        lean_dec_ref(cell);
+        return mk_rat(lean_int64_to_int(r.num), lean_box(r.den));
+    }
+    lean_ctor_set(cell, 0, lean_int64_to_int(r.num));
+    lean_ctor_set(cell, 1, lean_box(r.den));
+    return cell;
+}
+
+// A rational whose numerator's magnitude and whose denominator are below 2^63. `Int` keeps only 32 bits inline,
+// so many of these hold a big number that fits a machine word.
+struct word_rat {
+    int64_t num;
+    uint64_t den;
+};
+
+constexpr uint64_t word_limit = uint64_t(1) << 63;
+
+inline bool word_magnitude(b_obj_arg n, uint64_t & out) {
+    mpz const & v = mpz_value(n);
+    out = v.get_size_t();
+    return v.is_word() && out < word_limit;
+}
+
+inline bool int_word(b_obj_arg n, int64_t & out) {
+    if (lean_is_scalar(n)) { out = lean_scalar_to_int64(n); return true; }
+    uint64_t magnitude;
+    if (!word_magnitude(n, magnitude)) return false;
+    out = mpz_value(n).is_neg() ? -static_cast<int64_t>(magnitude) : static_cast<int64_t>(magnitude);
+    return true;
+}
+
+inline bool get_word_rat(b_obj_arg r, word_rat & out) {
+    if (!lean_is_scalar(rat_den(r))) return false;  // a denominator that is no scalar is at least 2^63
+    out.den = lean_unbox(rat_den(r));
+    return int_word(rat_num(r), out.num);
+}
+
+inline bool to_word_rat(__int128 num, unsigned __int128 den, word_rat & out) {
+    __int128 limit = static_cast<__int128>(word_limit);
+    if (num <= -limit || num >= limit || den >= word_limit) return false;
+    out = { static_cast<int64_t>(num), static_cast<uint64_t>(den) };
+    return true;
+}
+
+// `Rat.add` on words with 128-bit intermediates; false when the result leaves the range.
+inline bool word_rat_add(word_rat a, word_rat b, word_rat & out) {
+    uint64_t g = std::gcd(a.den, b.den);
+    __int128 num = static_cast<__int128>(a.num) * (b.den / g) + static_cast<__int128>(b.num) * (a.den / g);
+    unsigned __int128 den = static_cast<unsigned __int128>(a.den / g) * b.den;
+    if (g != 1) {
+        unsigned __int128 magnitude = num < 0 ? -num : num;
+        uint64_t g1 = std::gcd(static_cast<uint64_t>(magnitude % g), g);
+        num /= g1;
+        den /= g1;
+    }
+    return to_word_rat(num, den, out);
+}
+
+inline bool word_rat_mul(word_rat a, word_rat b, word_rat & out) {
+    int64_t g1 = gcd_abs(a.num, b.den);
+    int64_t g2 = gcd_abs(b.num, a.den);
+    __int128 num = static_cast<__int128>(a.num / g1) * (b.num / g2);
+    unsigned __int128 den = static_cast<unsigned __int128>(a.den / g2) * (b.den / g1);
+    return to_word_rat(num, den, out);
+}
+
+// The result in the cell of `cell`, consumed, whose fields may be big numbers.
+inline obj_res word_rat_in(obj_arg cell, word_rat r) {
+    obj_res num = lean_int64_to_int(r.num);
+    obj_res den = lean_usize_to_nat(r.den);
+    if (!lean_is_exclusive(cell)) {
+        lean_dec_ref(cell);
+        return mk_rat(num, den);
+    }
+    lean_dec(rat_num(cell));
+    lean_dec(rat_den(cell));
+    lean_ctor_set(cell, 0, num);
+    lean_ctor_set(cell, 1, den);
+    return cell;
+}
+
+inline object_ref nat_as_int(b_obj_arg n) {
+    lean_inc(n);
+    return object_ref(lean_nat_to_int(n));
+}
+
+// `n` times the natural number `d`.
+inline object_ref int_mul_nat(b_obj_arg n, b_obj_arg d) {
+    object_ref i = nat_as_int(d);
+    return object_ref(lean_int_mul(n, i.raw()));
+}
+
+obj_res rat_add_big(b_obj_arg a, b_obj_arg b, bool subtract) {
+    object_ref g(lean_nat_gcd(rat_den(a), rat_den(b)));
+    object_ref a_den(lean_nat_div(rat_den(a), g.raw()));
+    object_ref b_den(lean_nat_div(rat_den(b), g.raw()));
+    object_ref left = int_mul_nat(rat_num(a), b_den.raw());
+    object_ref right = int_mul_nat(rat_num(b), a_den.raw());
+    object_ref num(subtract ? lean_int_sub(left.raw(), right.raw()) : lean_int_add(left.raw(), right.raw()));
+    object_ref den(lean_nat_mul(a_den.raw(), rat_den(b)));
+    object_ref abs(lean_nat_abs(num.raw()));
+    object_ref g1(lean_nat_gcd(abs.raw(), g.raw()));
+    object_ref g1_int = nat_as_int(g1.raw());
+    return mk_rat(lean_int_div_exact(num.raw(), g1_int.raw()), lean_nat_div_exact(den.raw(), g1.raw()));
+}
+
+obj_res rat_mul_big(b_obj_arg a, b_obj_arg b) {
+    object_ref a_abs(lean_nat_abs(rat_num(a)));
+    object_ref b_abs(lean_nat_abs(rat_num(b)));
+    object_ref g1(lean_nat_gcd(a_abs.raw(), rat_den(b)));
+    object_ref g2(lean_nat_gcd(b_abs.raw(), rat_den(a)));
+    object_ref g1_int = nat_as_int(g1.raw());
+    object_ref g2_int = nat_as_int(g2.raw());
+    object_ref a_num(lean_int_div_exact(rat_num(a), g1_int.raw()));
+    object_ref b_num(lean_int_div_exact(rat_num(b), g2_int.raw()));
+    object_ref a_den(lean_nat_div_exact(rat_den(a), g2.raw()));
+    object_ref b_den(lean_nat_div_exact(rat_den(b), g1.raw()));
+    return mk_rat(lean_int_mul(a_num.raw(), b_num.raw()), lean_nat_mul(a_den.raw(), b_den.raw()));
+}
+
+obj_res rat_add_owned(obj_arg a, obj_arg b, bool subtract) {
+    if (LEAN_LIKELY(is_small_rat(a) && is_small_rat(b))) {
+        small_rat x = get_small_rat(a);
+        small_rat y = get_small_rat(b);
+        if (subtract) y.num = -y.num;
+        lean_dec_ref(b);
+        return small_rat_in(a, small_rat_add(x, y));
+    }
+    word_rat x, y, sum;
+    if (get_word_rat(a, x) && get_word_rat(b, y) && word_rat_add(x, { subtract ? -y.num : y.num, y.den }, sum)) {
+        lean_dec_ref(b);
+        return word_rat_in(a, sum);
+    }
+    obj_res r = rat_add_big(a, b, subtract);
+    lean_dec_ref(a);
+    lean_dec_ref(b);
+    return r;
+}
+}
+
+extern "C" LEAN_EXPORT obj_res l_Rat_add(obj_arg a, obj_arg b) { return rat_add_owned(a, b, false); }
+
+extern "C" LEAN_EXPORT obj_res l_Rat_sub(obj_arg a, obj_arg b) { return rat_add_owned(a, b, true); }
+
+extern "C" LEAN_EXPORT obj_res l_Rat_mul(b_obj_arg a, obj_arg b) {
+    if (LEAN_LIKELY(is_small_rat(a) && is_small_rat(b)))
+        return small_rat_in(b, small_rat_mul(get_small_rat(a), get_small_rat(b)));
+    word_rat x, y, product;
+    if (get_word_rat(a, x) && get_word_rat(b, y) && word_rat_mul(x, y, product))
+        return word_rat_in(b, product);
+    obj_res r = rat_mul_big(a, b);
+    lean_dec_ref(b);
+    return r;
+}
+
+// Whether `r` is a small rational: a numerator that is a small `Int` and a denominator below the limit.
+inline bool fits_small_rat(small_rat r) {
+    return LEAN_MIN_SMALL_INT <= r.num && r.num <= LEAN_MAX_SMALL_INT && r.den < small_rat_den_limit;
+}
+
+// `a - c * b` in one step, consuming `a` only. The product is never put in a cell; with small values it is formed
+// and taken away in machine words, with larger ones in 128-bit intermediates, and otherwise by the two operations.
+extern "C" LEAN_EXPORT obj_res lean_turbo_rat_sub_mul(obj_arg a, b_obj_arg c, b_obj_arg b) {
+    if (LEAN_LIKELY(is_small_rat(a) && is_small_rat(c) && is_small_rat(b))) {
+        small_rat product = small_rat_mul(get_small_rat(c), get_small_rat(b));
+        small_rat negated = { -product.num, product.den };
+        if (fits_small_rat(negated)) return small_rat_in(a, small_rat_add(get_small_rat(a), negated));
+        small_rat x = get_small_rat(a);
+        word_rat difference;
+        if (word_rat_add({x.num, x.den}, {negated.num, negated.den}, difference)) return word_rat_in(a, difference);
+    }
+    lean_inc(b);
+    return l_Rat_sub(a, l_Rat_mul(c, b));
 }
 
 extern "C" LEAN_EXPORT lean_obj_res lean_nat_log2(b_lean_obj_arg a) {
@@ -2820,11 +3088,27 @@ extern "C" LEAN_EXPORT object * lean_array_push(obj_arg a, obj_arg v) {
 // =======================================
 // Name primitives
 
-extern "C" LEAN_EXPORT uint8 lean_name_eq(b_lean_obj_arg n1, b_lean_obj_arg n2) {
-    if (n1 == n2)
-        return true;
-    if (lean_is_scalar(n1) != lean_is_scalar(n2) || lean_name_hash_ptr(n1) != lean_name_hash_ptr(n2))
-        return false;
+namespace {
+/* Pairs of distinct name objects found equal by a structural comparison. Both must be persistent
+   (reference count 0): such objects are only ever freed together with the compacted region that
+   holds them, which bumps `g_name_eq_generation` and thereby empties every thread's table. Names
+   of imported constants are compared against the (structurally equal) name objects the importing
+   modules carry for them on every environment lookup, so the same pairs recur. */
+struct name_eq_cache {
+    static constexpr size_t SIZE = 4096;
+    struct entry { lean_object * m_a; lean_object * m_b; };
+    entry    m_table[SIZE];
+    uint64_t m_generation;
+};
+std::atomic<uint64_t> g_name_eq_generation{0};
+LEAN_THREAD_VALUE(name_eq_cache, g_name_eq_cache, {});
+
+inline size_t name_eq_slot(lean_object * a, lean_object * b) {
+    size_t h = (reinterpret_cast<size_t>(a) >> 4) * 0x9E3779B97F4A7C15ull ^ (reinterpret_cast<size_t>(b) >> 4);
+    return (h >> 12) & (name_eq_cache::SIZE - 1);
+}
+
+bool name_eq_core(b_lean_obj_arg n1, b_lean_obj_arg n2) {
     while (true) {
         lean_assert(!lean_is_scalar(n1));
         lean_assert(!lean_is_scalar(n2));
@@ -2850,6 +3134,41 @@ extern "C" LEAN_EXPORT uint8 lean_name_eq(b_lean_obj_arg n1, b_lean_obj_arg n2) 
             return false;
         */
     }
+}
+}
+
+void invalidate_name_eq_cache() {
+    g_name_eq_generation.fetch_add(1, std::memory_order_relaxed);
+}
+
+uint64_t compacted_region_generation() {
+    return g_name_eq_generation.load(std::memory_order_relaxed);
+}
+
+extern "C" LEAN_EXPORT uint8 lean_name_eq(b_lean_obj_arg n1, b_lean_obj_arg n2) {
+    if (n1 == n2)
+        return true;
+    if (lean_is_scalar(n1) != lean_is_scalar(n2) || lean_name_hash_ptr(n1) != lean_name_hash_ptr(n2))
+        return false;
+    // both are non-scalar here: the only scalar name is `anonymous`, and two of it are pointer-equal
+    bool cacheable = lean_is_persistent(n1) && lean_is_persistent(n2);
+    name_eq_cache & cache = g_name_eq_cache;
+    size_t slot = name_eq_slot(n1, n2);
+    uint64_t generation = g_name_eq_generation.load(std::memory_order_relaxed);
+    if (cacheable && cache.m_generation == generation) {
+        name_eq_cache::entry const & e = cache.m_table[slot];
+        if (e.m_a == n1 && e.m_b == n2)
+            return true;
+    }
+    bool r = name_eq_core(n1, n2);
+    if (r && cacheable) {
+        if (cache.m_generation != generation) {
+            memset(cache.m_table, 0, sizeof(cache.m_table));
+            cache.m_generation = generation;
+        }
+        cache.m_table[slot] = name_eq_cache::entry { n1, n2 };
+    }
+    return r;
 }
 
 // =======================================

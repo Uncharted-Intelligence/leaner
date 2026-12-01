@@ -2038,7 +2038,7 @@ return v_res_770_;
 LEAN_EXPORT lean_object* l_Lean_Elab_Do_getExprPatternVarsEx___redArg(lean_object* v_exprPattern_777_){
 _start:
 {
-lean_object* v___y_780_; size_t v___y_786_; lean_object* v___y_787_; lean_object* v___y_788_; lean_object* v___x_793_; uint8_t v___x_794_; 
+lean_object* v___y_780_; lean_object* v___y_786_; size_t v___y_787_; lean_object* v___y_788_; lean_object* v___x_793_; uint8_t v___x_794_; 
 v___x_793_ = ((lean_object*)(l_Lean_Elab_Do_getExprPatternVarsEx___redArg___closed__1));
 lean_inc(v_exprPattern_777_);
 v___x_794_ = l_Lean_Syntax_isOfKind(v_exprPattern_777_, v___x_793_);
@@ -2175,8 +2175,8 @@ v___x_825_ = lean_nat_dec_lt(v___x_796_, v___x_823_);
 if (v___x_825_ == 0)
 {
 lean_dec_ref(v_pvars_806_);
-v___y_786_ = v___x_821_;
-v___y_787_ = v___x_822_;
+v___y_786_ = v___x_822_;
+v___y_787_ = v___x_821_;
 v___y_788_ = v___x_824_;
 goto v___jp_785_;
 }
@@ -2189,8 +2189,8 @@ if (v___x_826_ == 0)
 if (v___x_825_ == 0)
 {
 lean_dec_ref(v_pvars_806_);
-v___y_786_ = v___x_821_;
-v___y_787_ = v___x_822_;
+v___y_786_ = v___x_822_;
+v___y_787_ = v___x_821_;
 v___y_788_ = v___x_824_;
 goto v___jp_785_;
 }
@@ -2200,8 +2200,8 @@ size_t v___x_827_; lean_object* v___x_828_;
 v___x_827_ = lean_usize_of_nat(v___x_823_);
 v___x_828_ = l___private_Init_Data_Array_Basic_0__Array_foldlMUnsafe_fold___at___00Lean_Elab_Do_getExprPatternVarsEx_spec__1(v_pvars_806_, v___x_821_, v___x_827_, v___x_824_);
 lean_dec_ref(v_pvars_806_);
-v___y_786_ = v___x_821_;
-v___y_787_ = v___x_822_;
+v___y_786_ = v___x_822_;
+v___y_787_ = v___x_821_;
 v___y_788_ = v___x_828_;
 goto v___jp_785_;
 }
@@ -2212,8 +2212,8 @@ size_t v___x_829_; lean_object* v___x_830_;
 v___x_829_ = lean_usize_of_nat(v___x_823_);
 v___x_830_ = l___private_Init_Data_Array_Basic_0__Array_foldlMUnsafe_fold___at___00Lean_Elab_Do_getExprPatternVarsEx_spec__1(v_pvars_806_, v___x_821_, v___x_829_, v___x_824_);
 lean_dec_ref(v_pvars_806_);
-v___y_786_ = v___x_821_;
-v___y_787_ = v___x_822_;
+v___y_786_ = v___x_822_;
+v___y_787_ = v___x_821_;
 v___y_788_ = v___x_830_;
 goto v___jp_785_;
 }
@@ -2235,10 +2235,10 @@ return v___x_784_;
 v___jp_785_:
 {
 lean_object* v___x_789_; size_t v_sz_790_; lean_object* v___x_791_; lean_object* v___x_792_; 
-v___x_789_ = l_Array_append___redArg(v___y_787_, v___y_788_);
+v___x_789_ = l_Array_append___redArg(v___y_786_, v___y_788_);
 lean_dec_ref(v___y_788_);
 v_sz_790_ = lean_array_size(v___x_789_);
-v___x_791_ = l___private_Init_Data_Array_Basic_0__Array_mapMUnsafe_map___at___00Lean_Elab_Do_getExprPatternVarsEx_spec__0(v_sz_790_, v___y_786_, v___x_789_);
+v___x_791_ = l___private_Init_Data_Array_Basic_0__Array_mapMUnsafe_map___at___00Lean_Elab_Do_getExprPatternVarsEx_spec__0(v_sz_790_, v___y_787_, v___x_789_);
 v___x_792_ = lean_alloc_ctor(0, 1, 0);
 lean_ctor_set(v___x_792_, 0, v___x_791_);
 return v___x_792_;

@@ -1,0 +1,158 @@
+# Running Leaner fast
+
+None of the settings here changes a verdict: every accepted candidate is still
+checked by the kernel, bound to its trusted statement, and has its axioms
+checked. They change how much work the engine repeats.
+
+This page runs Leaner's checking engine, `lean --turbo`, directly, as
+[checking proofs from programs](checking.md) describes, because most of these
+settings are the engine's own. `leaner serve --strict` starts much the same
+command as the first one below, in its streaming form.
+
+## The command to start from
+
+The commands below use these names:
+
+```sh
+LEAN=~/.leaner/toolchains/v4.35.0/bin/lean   # matching toolchain's lean (or ~/.leaner/current/bin/lean for the newest)
+MATHLIB=/path/to/mathlib4                    # built for the matching Lean version (>= v4.33.0, e.g. v4.35.0)
+MATHLIB_PATHS=$(cd $MATHLIB && lake env printenv LEAN_PATH)
+CORES=8                                      # physical cores to use
+```
+
+```sh
+LEAN_PATH=$MATHLIB_PATHS \
+$LEAN --turbo --mode pool --jobs $CORES --imports Mathlib \
+     --deadline-ms 60000 --timeout 180 --strict \
+     < requests.jsonl > verdicts.jsonl
+```
+
+| part | what it does | when to change it |
+|---|---|---|
+| `--mode pool --jobs N` | N workers forked from one process that imported once | `N` is the number of physical cores; hyperthreads do not add |
+| `--deadline-ms N` | stops a check after N ms; the worker keeps its caches | set one for any input you did not write |
+| `--timeout S` | replaces a worker whose check outlives S seconds, for code that never yields | keep it well above the deadline |
+| `--strict` | the strict policy, for proofs you do not trust | drop it for trusted, hand-written Lean |
+| `--stream` | one pool for many batches; answers as requests arrive | for a loop that sends batch after batch |
+
+For a long-running training or search loop, keep one streaming pool up (the
+Python client's `ResidentChecker` does this) rather than starting a process per
+batch, which pays the import, the fork and the preparation of every statement
+each time.
+
+## Faster rejection
+
+`--stop-at-first-error` ends a candidate at its first error instead of
+elaborating the rest of it, as Lean does to report more. The verdicts are the
+same; a rejected candidate reports only its first error. On batches where many
+candidates fail, this saves a large share of their time. Do not use it where the
+later errors are wanted.
+
+Lean discards some errors on purpose, as `first`, `try` and overload resolution
+do. The engine stops only at an error nothing can discard any more, so a
+candidate that recovers from an error is still accepted.
+
+## Long proofs
+
+`--block-helpers N` lets a worker that proves a candidate with at least four
+`have … := by` or `calc` blocks fork up to `N` helpers, into cores the pool has
+free, which prove blocks in parallel. The kernel checks every block's proof as
+before. It costs nothing when every core is busy, because no helper is forked
+then.
+
+## Repeated work
+
+Candidates for the same statement share work automatically:
+
+- the statement's trusted context (header and statement) is elaborated once per
+  worker and kept;
+- closed typeclass problems solved for one candidate are answered for the next
+  (`--no-shared-instances` turns this off for comparisons);
+- the elaboration of a candidate's leading commands or tactics that are
+  identical to a recent candidate's is reused, under Lean's own incremental rules
+  (`--candidate-snapshots N`, default 4 per statement);
+- the kernel shares the reductions and types of closed terms of the imported
+  library across a worker's checks.
+
+`--header-cache N` keeps the elaboration of up to N identical trusted headers
+across different statements; it helps when many statements share one large
+header, and it means a cached header's own side effects do not run again.
+
+## Faster start
+
+```sh
+leaner snapshot mathlib.snap --imports Mathlib
+leaner serve --snapshot mathlib.snap --imports Mathlib ...
+```
+
+(Or with the engine directly: `$LEAN --turbo --mode pool --imports Mathlib --save-snapshot mathlib.snap`
+and `--snapshot mathlib.snap`.)
+
+A snapshot image holds the imported environment and the regions of every module
+it depends on in one file that maps with a single `mmap`: starting a pool with
+Mathlib takes a fraction of a second instead of seconds. `--snapshot-in-memory`
+copies the image into memory first, for a long-lived pool on a machine with the
+memory to spare. `--multi-file-snapshot` writes a much smaller form that maps the
+library's own `.olean` files, for machines that cannot hold the image.
+`--prebuild-search` also saves the `exact?`/`apply?`/`rw?` indexes beside the
+image.
+
+An image is tied to the compiler and the library it was saved with: one whose
+dependencies changed, or that was cut short, is refused. Save it again after
+rebuilding either.
+
+## Compiled tactics
+
+```sh
+python3 scripts/build-linarith-overlay.py --lean $LEAN --mathlib $MATHLIB --output $OVERLAY
+LEAN_PATH=$OVERLAY/lean:$MATHLIB_PATHS python3 scripts/build-native-tactics.py \
+    --lean $LEAN --output $BUNDLE --preset core-plus --overlay $OVERLAY --jobs 8
+LEAN_PATH=$OVERLAY/lean:$MATHLIB_PATHS $LEAN --turbo --mode pool --native-tactics $BUNDLE ...
+```
+
+Mathlib's tactics run in Lean's interpreter unless their code is compiled. A
+native tactic bundle compiles the hot ones (`linarith`, `ring`, `norm_num`,
+`positivity`, Aesop and their dependencies in the `core-plus` preset) from
+Mathlib's generated C, so that proofs using them spend less time in the
+interpreter. `OVERLAY` and `BUNDLE` are directories the scripts create. The
+[linarith overlay](../overlays/linarith/README.md) recompiles `linarith` modules
+so that they remember their preprocessing across the calls of a proof.
+
+A bundle is built for one exact `lean` binary. With another, it refuses to load:
+the engine writes `native tactics disabled` on standard error and runs the
+interpreter. Check for `native tactics loaded` before trusting a timing, and
+build the bundle again whenever the compiler changes.
+
+Compiled native tactic bundles and the Mathlib overlays
+(`scripts/build-native-tactics.py`, `scripts/build-linarith-overlay.py`, and
+`scripts/build-funprop-overlay.py`) currently target Lean `4.35.0`. On earlier
+supported Lean releases (`v4.33.0`, `v4.34.0`), passing `--native-tactics DIR`
+logs `[leaner] native tactics disabled: ...` to standard error and falls back
+cleanly to interpreted checking with identical verdicts.
+
+## Proof search
+
+- Send a statement's alternative closers as one `race`: the first to pass wins
+  and the others are cancelled where they run.
+- `set_option librarySearch.shards n in set_option librarySearch.shard i in exact?`
+  searches only shard `i` of `n` of the library's lemmas; a race over the `n`
+  shards searches all of it in a fraction of the time. `--strict` refuses
+  `exact?` and the other search tactics in candidate text, so this is for search
+  code you trust, run without it.
+- In the tactic server, `apply_many` applies every candidate of a node in one
+  round trip, and `--tactic-lanes N` runs them concurrently.
+
+## Measuring
+
+The pool writes `N checks in T ms (import excluded)` on standard error. Compare
+that with the same figure of another configuration, report imports separately,
+interleave the configurations you compare and take medians: a busy machine moves
+single runs a lot. Verdicts must agree exactly between configurations, except
+the error lists of rejected candidates under `--stop-at-first-error`.
+
+## Switches for comparisons
+
+`--mt-workers`, `--no-shared-instances`, `--no-shared-reductions`,
+`--no-affinity` and `--candidate-snapshots 0` turn off what is on by default, for
+measuring what each brings. `--window N` fixes how many requests a worker is sent
+ahead, which is otherwise adaptive.

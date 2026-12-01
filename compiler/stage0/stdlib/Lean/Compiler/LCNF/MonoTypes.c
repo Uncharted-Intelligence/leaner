@@ -540,12 +540,12 @@ return v___x_162_;
 LEAN_EXPORT lean_object* l_panic___at___00__private_Lean_Compiler_LCNF_MonoTypes_0__Lean_Compiler_LCNF_toMonoType_visitApp_spec__0(lean_object* v_msg_164_, lean_object* v___y_165_, lean_object* v___y_166_){
 _start:
 {
-lean_object* v___f_168_; lean_object* v___x_2989__overap_169_; lean_object* v___x_170_; 
+lean_object* v___f_168_; lean_object* v___x_2863__overap_169_; lean_object* v___x_170_; 
 v___f_168_ = ((lean_object*)(l_panic___at___00__private_Lean_Compiler_LCNF_MonoTypes_0__Lean_Compiler_LCNF_toMonoType_visitApp_spec__0___closed__0));
-v___x_2989__overap_169_ = lean_panic_fn_borrowed(v___f_168_, v_msg_164_);
+v___x_2863__overap_169_ = lean_panic_fn_borrowed(v___f_168_, v_msg_164_);
 lean_inc(v___y_166_);
 lean_inc_ref(v___y_165_);
-v___x_170_ = lean_apply_3(v___x_2989__overap_169_, v___y_165_, v___y_166_, lean_box(0));
+v___x_170_ = lean_apply_3(v___x_2863__overap_169_, v___y_165_, v___y_166_, lean_box(0));
 return v___x_170_;
 }
 }
@@ -1569,13 +1569,13 @@ return v_res_424_;
 LEAN_EXPORT lean_object* l___private_Init_Data_Array_Basic_0__Array_forIn_x27Unsafe_loop___at___00__private_Lean_Compiler_LCNF_MonoTypes_0__Lean_Compiler_LCNF_toMonoType_visitApp_spec__1___boxed(lean_object* v___x_425_, lean_object* v_as_426_, lean_object* v_sz_427_, lean_object* v_i_428_, lean_object* v_b_429_, lean_object* v___y_430_, lean_object* v___y_431_, lean_object* v___y_432_){
 _start:
 {
-uint8_t v___x_3465__boxed_433_; size_t v_sz_boxed_434_; size_t v_i_boxed_435_; lean_object* v_res_436_; 
-v___x_3465__boxed_433_ = lean_unbox(v___x_425_);
+uint8_t v___x_3339__boxed_433_; size_t v_sz_boxed_434_; size_t v_i_boxed_435_; lean_object* v_res_436_; 
+v___x_3339__boxed_433_ = lean_unbox(v___x_425_);
 v_sz_boxed_434_ = lean_unbox_usize(v_sz_427_);
 lean_dec(v_sz_427_);
 v_i_boxed_435_ = lean_unbox_usize(v_i_428_);
 lean_dec(v_i_428_);
-v_res_436_ = l___private_Init_Data_Array_Basic_0__Array_forIn_x27Unsafe_loop___at___00__private_Lean_Compiler_LCNF_MonoTypes_0__Lean_Compiler_LCNF_toMonoType_visitApp_spec__1(v___x_3465__boxed_433_, v_as_426_, v_sz_boxed_434_, v_i_boxed_435_, v_b_429_, v___y_430_, v___y_431_);
+v_res_436_ = l___private_Init_Data_Array_Basic_0__Array_forIn_x27Unsafe_loop___at___00__private_Lean_Compiler_LCNF_MonoTypes_0__Lean_Compiler_LCNF_toMonoType_visitApp_spec__1(v___x_3339__boxed_433_, v_as_426_, v_sz_boxed_434_, v_i_boxed_435_, v_b_429_, v___y_430_, v___y_431_);
 lean_dec(v___y_431_);
 lean_dec_ref(v___y_430_);
 lean_dec_ref(v_as_426_);

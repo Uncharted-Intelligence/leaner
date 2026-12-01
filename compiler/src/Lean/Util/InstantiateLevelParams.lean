@@ -2,6 +2,7 @@
 Copyright (c) 2022 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 
@@ -28,13 +29,22 @@ private def getParamSubst : List Name → List Level → Name → Option Level
   | p::ps, u::us, p' => if p == p' then some u else getParamSubst ps us p'
   | _,     _,     _  => none
 
+@[export lean_level_instantiate_params]
+private def levelInstantiateParams (u : Level) (paramNames : List Name) (lvls : List Level) : Level :=
+  u.substParams (getParamSubst paramNames lvls)
+
+/-- `instantiateLevelParamsCore (getParamSubst paramNames lvls) e`, traversed natively; levels are
+substituted by `levelInstantiateParams`. -/
+@[extern "lean_expr_instantiate_level_params"]
+private opaque instantiateLevelParamsNative (e : @& Expr) (paramNames : List Name) (lvls : List Level) : Expr
+
 /--
 Instantiate universe level parameters names `paramNames` with `lvls` in `e`.
 If the two lists have different length, the smallest one is used.
 -/
 def instantiateLevelParams (e : Expr) (paramNames : List Name) (lvls : List Level) : Expr :=
   if paramNames.isEmpty || lvls.isEmpty then e else
-    instantiateLevelParamsCore (getParamSubst paramNames lvls) e
+    instantiateLevelParamsNative e paramNames lvls
 
 /--
 Instantiate universe level parameters names `paramNames` with `lvls` in `e`.

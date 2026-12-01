@@ -27,3 +27,20 @@ open Lean
   let _ ← Core.CoreM.toIO (ctx := { fileName := "module.lean", fileMap := default }) (s := { env }) do
     assert! (← findDeclarationRanges? ``f).isSome
     assert! (getModuleDoc? (← getEnv) `Module.Basic).any (·.size >= 1)
+
+/-! Reusing imported extension tables must preserve private data and isolate import levels. -/
+
+#eval show IO Unit from do
+  for level in [OLeanLevel.private, .exported, .server, .exported] do
+    let env ← importModules (level := level) #[`Module.Basic] {}
+    let _ ← Core.CoreM.toIO (ctx := { fileName := "module.lean", fileMap := default }) (s := { env }) do
+      assert! (← findDeclarationRanges? ``f).isSome == (level != .exported)
+      assert! (getModuleDoc? (← getEnv) `Module.Basic).any
+        (fun docs => (docs.size > 0) == (level != .exported))
+
+#eval show IO Unit from do
+  for level in [OLeanLevel.exported, .server] do
+    let env ← importModules (level := level) #[{ module := `Module.Basic, importAll := true }] {}
+    let _ ← Core.CoreM.toIO (ctx := { fileName := "module.lean", fileMap := default }) (s := { env }) do
+      assert! (← findDeclarationRanges? ``f).isSome
+      assert! (getModuleDoc? (← getEnv) `Module.Basic).any (·.size >= 1)

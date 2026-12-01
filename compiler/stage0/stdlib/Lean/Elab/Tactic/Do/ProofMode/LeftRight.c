@@ -1459,8 +1459,8 @@ goto v___jp_313_;
 }
 else
 {
-lean_dec_ref_known(v_declName_330_, 2);
 lean_dec(v_pre_331_);
+lean_dec_ref_known(v_declName_330_, 2);
 lean_dec_ref_known(v_fn_328_, 2);
 lean_dec_ref_known(v_fn_327_, 2);
 lean_dec_ref_known(v_target_326_, 2);
@@ -1504,8 +1504,8 @@ goto v___jp_313_;
 }
 else
 {
-lean_dec_ref_known(v_fn_327_, 2);
 lean_dec_ref(v_fn_328_);
+lean_dec_ref_known(v_fn_327_, 2);
 lean_dec_ref_known(v_target_326_, 2);
 lean_dec(v_val_325_);
 lean_dec(v_mvar_307_);
@@ -1518,8 +1518,8 @@ goto v___jp_313_;
 }
 else
 {
-lean_dec_ref(v_fn_327_);
 lean_dec_ref_known(v_target_326_, 2);
+lean_dec_ref(v_fn_327_);
 lean_dec(v_val_325_);
 lean_dec(v_mvar_307_);
 v___y_314_ = v_a_308_;
@@ -1909,9 +1909,9 @@ return v___x_593_;
 LEAN_EXPORT lean_object* l_Lean_Elab_Tactic_Do_ProofMode_elabMLeft___redArg___lam__0___boxed(lean_object* v___x_596_, lean_object* v_a_597_, lean_object* v___y_598_, lean_object* v___y_599_, lean_object* v___y_600_, lean_object* v___y_601_, lean_object* v___y_602_, lean_object* v___y_603_, lean_object* v___y_604_, lean_object* v___y_605_, lean_object* v___y_606_){
 _start:
 {
-uint8_t v___x_1890__boxed_607_; lean_object* v_res_608_; 
-v___x_1890__boxed_607_ = lean_unbox(v___x_596_);
-v_res_608_ = l_Lean_Elab_Tactic_Do_ProofMode_elabMLeft___redArg___lam__0(v___x_1890__boxed_607_, v_a_597_, v___y_598_, v___y_599_, v___y_600_, v___y_601_, v___y_602_, v___y_603_, v___y_604_, v___y_605_);
+uint8_t v___x_1868__boxed_607_; lean_object* v_res_608_; 
+v___x_1868__boxed_607_ = lean_unbox(v___x_596_);
+v_res_608_ = l_Lean_Elab_Tactic_Do_ProofMode_elabMLeft___redArg___lam__0(v___x_1868__boxed_607_, v_a_597_, v___y_598_, v___y_599_, v___y_600_, v___y_601_, v___y_602_, v___y_603_, v___y_604_, v___y_605_);
 lean_dec(v___y_605_);
 lean_dec_ref(v___y_604_);
 lean_dec(v___y_603_);

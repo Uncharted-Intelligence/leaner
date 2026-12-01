@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""The `leaner` command: `check` on files, directories and proof lists, `serve`, `build`, and usage errors."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+LEAN = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 else Path("lean")
+LEANER = LEAN.with_name("leaner")
+ENV = {k: v for k, v in os.environ.items() if k not in ("LEAN_PATH", "LEAN_SYSROOT")}
+
+FILES = {
+    "good.lean": "theorem two : 2 + 2 = 4 := by decide\n",
+    "bad.lean": "import Lean\n\n-- the error is on line 4\ntheorem five : 2 + 2 = 5 := by decide\n",
+    "stub.lean": "theorem later : 1 + 1 = 2 := by sorry\n",
+    "nested/examples.lean": "example : 3 = 3 := rfl\nexample (n : Nat) : n + 0 = n := rfl\n",
+    "nested/wrong_example.lean": "example : 3 = 4 := rfl\n",
+    ".lake/ignored.lean": "this is not Lean\n",
+    "notes.txt": "not a proof\n",
+}
+
+
+def leaner(*args, cwd=None, stdin=None, timeout=120):
+    return subprocess.run([str(LEANER), *args], cwd=cwd, input=stdin, text=True, capture_output=True,
+                          env=ENV, timeout=timeout)
+
+
+class LeanerCheck(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="leaner-command-"))
+        self.addCleanup(subprocess.run, ["rm", "-rf", str(self.dir)])
+        for name, text in FILES.items():
+            (self.dir / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.dir / name).write_text(text)
+
+    def test_a_directory_is_checked_file_by_file(self):
+        done = leaner("check", ".", "--jobs", "2", cwd=self.dir)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        lines = done.stdout.splitlines()
+        self.assertIn("! stub.lean: uses sorry", lines)
+        wrong = [line for line in lines if line.startswith("✗")]
+        self.assertEqual(sorted(line.split(":")[0] for line in wrong), ["✗ bad.lean", "✗ nested/wrong_example.lean"])
+        # The line of the error is the line in the file, imports included.
+        self.assertTrue(any(line.startswith("✗ bad.lean:4:") for line in wrong), wrong)
+        # A message of several lines is reported whole, its later lines indented under the first.
+        first = next(i for i, line in enumerate(lines) if line.startswith("✗ bad.lean:4:"))
+        self.assertTrue(lines[first + 1].startswith("  "), lines[first:first + 3])
+        self.assertTrue(lines[-1].startswith("2 of 5 correct, 2 wrong, 1 incomplete ("), lines[-1])
+
+    def test_a_correct_file_exits_with_zero(self):
+        done = leaner("check", "good.lean", "nested/examples.lean", cwd=self.dir)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertTrue(done.stdout.startswith("2 of 2 correct ("), done.stdout)
+
+    def test_json_gives_one_verdict_per_file(self):
+        done = leaner("check", ".", "--json", cwd=self.dir)
+        verdicts = {v["id"]: v for v in map(json.loads, done.stdout.splitlines())}
+        self.assertEqual(set(verdicts), {"bad.lean", "good.lean", "stub.lean", "nested/examples.lean",
+                                         "nested/wrong_example.lean"})
+        self.assertEqual((verdicts["good.lean"]["ok"], verdicts["stub.lean"]["used_sorry"]), (True, True))
+
+    def test_strict_refuses_native_evaluation(self):
+        (self.dir / "native.lean").write_text("theorem big : 2 ^ 10 = 1024 := by native_decide\n")
+        self.assertEqual(leaner("check", "native.lean", cwd=self.dir).returncode, 0)
+        strict = leaner("check", "native.lean", "--strict", cwd=self.dir)
+        self.assertEqual(strict.returncode, 1)
+        self.assertIn("✗ native.lean: refused by --strict: `native_decide`", strict.stdout)
+
+    def test_a_proof_past_its_time_is_wrong(self):
+        (self.dir / "slow.lean").write_text(
+            "import Lean\ntheorem slow : True := by\n  run_tac (do for _ in [0:100] do IO.sleep 100; Lean.Core.checkSystem \"slow\""
+            " : Lean.Elab.Tactic.TacticM Unit)\n  trivial\n")
+        done = leaner("check", "slow.lean", "--timeout", "1", cwd=self.dir)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("✗ slow.lean: took longer than 1 s", done.stdout)
+
+    def test_a_proof_list_is_bound_to_its_statements(self):
+        rows = [dict(id="right", target="t", statement="2 + 2 = 4", cmd="theorem t : 2 + 2 = 4 := by decide"),
+                dict(id="other", target="t", statement="2 + 2 = 4", cmd="theorem t : 3 = 3 := rfl")]
+        (self.dir / "proofs.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        done = leaner("check", "proofs.jsonl", "--imports", "Lean", cwd=self.dir)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertTrue(any(line.startswith("✗ other: ") for line in done.stdout.splitlines()), done.stdout)
+        self.assertTrue(done.stdout.splitlines()[-1].startswith("1 of 2 correct, 1 wrong"))
+
+    def test_imports_that_cannot_be_loaded_are_a_setup_error(self):
+        (self.dir / "proofs.jsonl").write_text(json.dumps(dict(id="a", target="t", statement="True",
+                                                                cmd="theorem t : True := trivial")) + "\n")
+        done = leaner("check", "proofs.jsonl", "--imports", "NoSuchModule", cwd=self.dir)
+        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+        self.assertIn("cannot import NoSuchModule", done.stderr)
+        self.assertNotIn("✗", done.stdout)
+
+    def test_inputs_that_cannot_be_checked_are_reported(self):
+        done = leaner("check", "missing.lean", "notes.txt", cwd=self.dir)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("✗ missing.lean: no such file or directory", done.stdout)
+        self.assertIn("✗ notes.txt: not a .lean file, a directory or a .jsonl list", done.stdout)
+
+
+class LeanerCommands(unittest.TestCase):
+    def test_usage_errors_exit_with_two(self):
+        for args in (["check"], ["check", "--jobs", "0", "x.lean"], ["check", "--colour", "x.lean"], ["frobnicate"]):
+            with self.subTest(args=args):
+                self.assertEqual(leaner(*args).returncode, 2)
+
+    def test_version_and_help(self):
+        self.assertTrue(leaner("version").stdout.startswith("Leaner "))
+        self.assertIn("leaner check FILE...", leaner("help").stdout)
+
+    def test_serve_answers_a_request(self):
+        request = dict(id="a", target="t", statement="1 + 1 = 2", cmd="theorem t : 1 + 1 = 2 := rfl")
+        done = leaner("serve", "--imports", "Lean", "--jobs", "1", stdin=json.dumps(request) + "\n")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue(json.loads(done.stdout)["ok"], done.stdout)
+
+    def test_build_runs_lake_and_check_imports_the_project_from_a_subfolder(self):
+        with tempfile.TemporaryDirectory(prefix="leaner-build-") as project:
+            Path(project, "lakefile.toml").write_text('name = "demo"\ndefaultTargets = ["Demo"]\n\n[[lean_lib]]\nname = "Demo"\n')
+            Path(project, "Demo.lean").write_text("theorem demo : 1 = 1 := rfl\n")
+            done = leaner("build", cwd=project, timeout=300)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            Path(project, "Exercises").mkdir()
+            Path(project, "Exercises", "Use.lean").write_text("import Demo\n\nexample : 1 = 1 := demo\n")
+            done = leaner("check", "Use.lean", cwd=Path(project, "Exercises"))
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+
+    def test_a_malformed_proof_list_is_a_usage_error(self):
+        with tempfile.TemporaryDirectory(prefix="leaner-list-") as work:
+            Path(work, "broken.jsonl").write_text('{"id": "a", "cmd": "theorem a : True := trivial"}\nnot json\n')
+            done = leaner("check", "broken.jsonl", cwd=work)
+            self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+            self.assertIn("broken.jsonl:2: not a JSON object", done.stderr)
+
+    def test_module_system_files_are_checked(self):
+        with tempfile.TemporaryDirectory(prefix="leaner-mod-") as work:
+            Path(work, "good_mod.lean").write_text(
+                "module\n\npublic def double (n : Nat) : Nat := n + n\n"
+                "theorem double_two : double 2 = 4 := rfl\n")
+            Path(work, "prelude_mod.lean").write_text(
+                "module\n\nprelude\npublic import Init.Data.Nat.Basic\n\n"
+                "theorem zero_add (n : Nat) : 0 + n = n := Nat.zero_add n\n")
+            Path(work, "bad_mod.lean").write_text(
+                "module\n\n-- line 3\ntheorem wrong : 1 = 2 := rfl\n")
+            done = leaner("check", "good_mod.lean", "prelude_mod.lean", cwd=work)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertTrue(done.stdout.startswith("2 of 2 correct ("), done.stdout)
+            bad = leaner("check", "bad_mod.lean", cwd=work)
+            self.assertEqual(bad.returncode, 1, bad.stdout + bad.stderr)
+            self.assertIn("✗ bad_mod.lean:4:", bad.stdout)
+
+    def test_snapshot_and_reuse(self):
+        with tempfile.TemporaryDirectory(prefix="leaner-snap-") as work:
+            snap = Path(work, "init.snap")
+            saved = leaner("snapshot", str(snap), "--imports", "Init", cwd=work)
+            self.assertEqual(saved.returncode, 0, saved.stdout + saved.stderr)
+            self.assertTrue(snap.is_file())
+            req = dict(id="a", target="t", statement="1 + 1 = 2", cmd="theorem t : 1 + 1 = 2 := rfl")
+            served = leaner("serve", "--imports", "Init", "--snapshot", str(snap), "--jobs", "1",
+                            "--stop-at-first-error", "--deadline-ms", "15000", "--spares", "1",
+                            stdin=json.dumps(req) + "\n")
+            self.assertEqual(served.returncode, 0, served.stderr)
+            self.assertTrue(json.loads(served.stdout)["ok"], served.stdout)
+
+    def test_doctor_reports_setup(self):
+        done = leaner("doctor")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("✓ Leaner ", done.stdout)
+        self.assertIn("✓ Checking engine (`lean --turbo`) initialized `Init`", done.stdout)
+
+    def test_pool_warns_once_on_unknown_fields_and_allows_metadata(self):
+        rows = [
+            dict(id="a", target="t", statement="True", cmd="theorem t : True := trivial",
+                 deadlines_ms=100, metadata={"split": "dev"}),
+            dict(id="b", target="t", statement="True", cmd="theorem t : True := trivial",
+                 deadlines_ms=200),
+        ]
+        done = leaner("serve", "--imports", "Init", "--jobs", "1",
+                      stdin="".join(json.dumps(r) + "\n" for r in rows))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stderr.count("ignoring unknown request field 'deadlines_ms'"), 1, done.stderr)
+        self.assertNotIn("ignoring unknown request field 'metadata'", done.stderr)
+
+    def test_anonymous_example_sorry_and_strict_axioms(self):
+        with tempfile.TemporaryDirectory(prefix="leaner-example-") as work:
+            Path(work, "ex_sorry.lean").write_text("example : False := by sorry\n")
+            Path(work, "ex_nosorrywarn.lean").write_text(
+                "set_option warn.sorry false\nexample : False := by sorry\n")
+            Path(work, "ex_ok.lean").write_text("example : [1, 2, 3].length = 3 := rfl\n")
+
+            done = leaner("check", "ex_sorry.lean", "ex_nosorrywarn.lean", cwd=work)
+            self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+            self.assertIn("! ex_sorry.lean: uses sorry", done.stdout)
+            self.assertIn("! ex_nosorrywarn.lean: uses sorry", done.stdout)
+
+            j = leaner("check", "--json", "ex_sorry.lean", "ex_nosorrywarn.lean", cwd=work)
+            self.assertEqual(j.returncode, 1, j.stdout + j.stderr)
+            verdicts = {v["id"]: v for v in map(json.loads, j.stdout.splitlines())}
+            self.assertTrue(verdicts["ex_sorry.lean"]["used_sorry"], verdicts)
+            self.assertTrue(verdicts["ex_nosorrywarn.lean"]["used_sorry"], verdicts)
+
+            strict_ok = leaner("check", "--strict", "ex_ok.lean", cwd=work)
+            self.assertEqual(strict_ok.returncode, 0, strict_ok.stdout + strict_ok.stderr)
+
+            # Build a tiny module exporting a custom axiom, then use it in an anonymous `example`
+            # under `--strict` file mode: the transitive axiom check must catch and reject it.
+            Path(work, "BadAx.lean").write_text("axiom secretBoom : False\n")
+            lean_bin = Path(LEANER).with_name("lean")
+            comp = subprocess.run([str(lean_bin), "-o", str(Path(work, "BadAx.olean")),
+                                   str(Path(work, "BadAx.lean"))], cwd=work, capture_output=True, text=True)
+            self.assertEqual(comp.returncode, 0, comp.stdout + comp.stderr)
+            Path(work, "ex_badax.lean").write_text("import BadAx\nexample : False := secretBoom\n")
+            env = dict(os.environ, LEAN_PATH=work)
+            strict_bad = subprocess.run([str(LEANER), "check", "--strict", "--json", "ex_badax.lean"],
+                                        cwd=work, env=env, capture_output=True, text=True)
+            self.assertEqual(strict_bad.returncode, 1, strict_bad.stdout + strict_bad.stderr)
+            bad_v = json.loads(strict_bad.stdout.strip())
+            self.assertFalse(bad_v["ok"], bad_v)
+            self.assertIn("secretBoom", bad_v["bad_axioms"], bad_v)
+
+
+if __name__ == "__main__":
+    unittest.main()

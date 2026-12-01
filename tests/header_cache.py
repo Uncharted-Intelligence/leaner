@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""Exercise exact trusted-header reuse without weakening candidate validation."""
+import json
+from pathlib import Path
+import tempfile
+import unittest
+import subprocess
+
+from resident import ENV, LEAN, Resident, request
+
+
+class HeaderCacheTests(unittest.TestCase):
+    def server(self, capacity=8, *args):
+        server = Resident("--header-cache", str(capacity), *args)
+        self.addCleanup(server.close)
+        return server
+
+    def probe(self, path, suffix=""):
+        return f'''open Lean Elab Command
+run_cmd do
+  let old ← IO.FS.readFile {json.dumps(str(path))}
+  IO.FS.writeFile {json.dumps(str(path))} (old ++ "x")
+def base : Nat := 7
+{suffix}'''
+
+    def check(self, server, header, n, ok=True, command=None):
+        row = request(command or f"theorem t : base + {n} = {7+n} := by decide",
+                      f"base + {n} = {7+n}", header=header)
+        result = server.send(row)
+        self.assertEqual(result["ok"], ok, result)
+        if ok:
+            self.assertFalse(result["used_sorry"], result)
+            self.assertEqual(result["bad_axioms"], [], result)
+        return result
+
+    def test_distinct_statements_share_only_when_enabled(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for capacity, expected in ((0, "xxx"), (8, "x")):
+                path = Path(directory) / str(capacity)
+                path.write_text("")
+                server = self.server(capacity)
+                for n in range(3):
+                    self.check(server, self.probe(path), n)
+                self.assertEqual(path.read_text(), expected)
+
+    def test_preparations_share_header_but_keep_fixed_statements(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "probe"
+            path.write_text("")
+            server = self.server()
+            for n in range(3):
+                prepared = server.send(dict(id="p", op="prepare", target="t",
+                                            statement=f"base + {n} = {7+n}", header=self.probe(path)))
+                self.assertTrue(prepared["ok"], prepared)
+                result = server.send(dict(id="c", op="check-proof", handle=prepared["handle"], proof="by decide"))
+                self.assertTrue(result["ok"], result)
+                wrong = server.send(dict(id="c", op="check-prepared", handle=prepared["handle"],
+                                         cmd="theorem t : True := by trivial"))
+                self.assertFalse(wrong["ok"], wrong)
+            self.assertEqual(path.read_text(), "x")
+
+    def test_exact_text_capacity_and_reset(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "probe"
+            path.write_text("")
+            server = self.server(1)
+            first = self.probe(path)
+            second = self.probe(path, "-- distinct source")
+            self.check(server, first, 0)
+            self.check(server, second, 1)
+            self.check(server, first, 2)
+            self.assertEqual(path.read_text(), "xxx")
+            self.assertTrue(server.send(dict(id="r", op="reset"))["ok"])
+            self.check(server, first, 3)
+            self.assertEqual(path.read_text(), "xxxx")
+
+    def test_failed_header_is_not_cached(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "probe"
+            path.write_text("")
+            server = self.server()
+            header = self.probe(path, "def broken : Nat := True")
+            for n in range(2):
+                self.check(server, header, n, False)
+            self.assertEqual(path.read_text(), "xx")
+
+    def test_candidate_state_does_not_enter_header_checkpoint(self):
+        server = self.server()
+        header = "def base : Nat := 7"
+        self.check(server, header, 0, command="def leaked : Nat := 99\ntheorem t : base + 0 = 7 := rfl")
+        self.check(server, header, 1, False,
+                   "theorem t : base + 1 = 8 := by have := leaked; decide")
+        self.check(server, header, 2)
+        self.check(server, "def base : Nat := 8", 3, False)
+
+    def test_header_variables_are_checked_with_the_statement(self):
+        for capacity in (0, 8):
+            server = self.server(capacity)
+            header = 'def base : Nat := 7\nvariable (n : Nat)\nvariable (h : n = "zero")'
+            for n in range(2):
+                result = self.check(server, header, n, False)
+                self.assertIn("String", str(result["errors"]), result)
+            self.check(server, "def base : Nat := 7\nvariable (n : Nat)\nvariable (h : n = n)", 2)
+
+    def test_candidate_variables_are_still_checked(self):
+        server = self.server()
+        command = 'variable (h : base = "seven")\ntheorem t : base + 3 = 10 := by decide'
+        result = self.check(server, "def base : Nat := 7\nvariable (n : Nat)", 3, False, command)
+        self.assertIn("String", str(result["errors"]), result)
+
+    def test_invalid_header_proof_is_replayed_on_every_hit(self):
+        header = '''open Lean Elab Command
+run_cmd do
+  let d : Declaration := .thmDecl {
+    name := `badHeader, levelParams := [], type := Lean.mkConst ``False,
+    value := Lean.mkConst ``True.intro }
+  match (← Lean.getEnv).addDeclCore 0 1000 d none false with
+  | .ok env => Lean.setEnv env
+  | .error _ => throwError "fixture insertion failed"
+def base : Nat := 7
+'''
+        server = self.server()
+        for n in range(3):
+            result = self.check(server, header, n, False)
+            self.assertIn("kernel", str(result["errors"]))
+
+    def test_warnings_axioms_and_strict_refusals_match_uncached(self):
+        cases = [
+            ("def base : Nat := 7", True),
+            ("axiom assumed : False\ndef base : Nat := 7", True),
+            ("theorem helper : True := by sorry\ndef base : Nat := 7", True),
+            ('open Lean Elab Command\nrun_cmd logWarning "header warning"\ndef base : Nat := 7', True),
+        ]
+        for flags in ((), ("--strict",)):
+            old, new = self.server(0, *flags), self.server(8, *flags)
+            for header, _ in cases:
+                for n in range(2):
+                    row = request(f"theorem t : base + {n} = {7+n} := by decide",
+                                  f"base + {n} = {7+n}", header=header)
+                    a, b = old.send(row), new.send(row)
+                    for field in ("ok", "status", "errors", "warnings", "decls", "axioms", "bad_axioms", "used_sorry"):
+                        self.assertEqual(a[field], b[field], (field, a, b))
+
+    def test_pool_and_parallel_prewarming_keep_verdicts(self):
+        rows = [dict(request(f"theorem t : base + {n} = {7+n} := by decide",
+                             f"base + {n} = {7+n}", header="def base : Nat := 7"), id=str(n))
+                for n in range(24)]
+        rows += [dict(request(statement="False", header="def base : Nat := 7"), id="wrong")]
+        for prewarm in ([], ["--warm-contexts"]):
+            with tempfile.TemporaryDirectory() as scratch:
+                run = subprocess.run([LEAN, "-j2", "--turbo", "--mode", "pool", "--imports", "Lean",
+                                      "--jobs", "2", "--spares", "0", "--no-pin", "--header-cache", "8",
+                                      "--scratch", scratch, *prewarm],
+                                     input="".join(json.dumps(r)+"\n" for r in rows),
+                                     capture_output=True, text=True, env=ENV, timeout=90)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                answers = [json.loads(line) for line in run.stdout.splitlines()]
+                self.assertEqual(len(answers), len(rows), answers)
+                self.assertEqual({r["id"]: r["ok"] for r in answers},
+                                 {r["id"]: r["id"] != "wrong" for r in rows})
+
+    def test_input_command_state_identity(self):
+        run = subprocess.run([LEAN, "--run", str(Path(__file__).with_suffix(".lean"))],
+                             capture_output=True, text=True, env=ENV, timeout=90)
+        self.assertEqual(run.returncode, 0, run.stdout+run.stderr)
+        self.assertIn("header state identity: passed", run.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

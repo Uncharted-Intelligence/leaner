@@ -18254,8 +18254,8 @@ goto v___jp_7060_;
 v___jp_7003_:
 {
 lean_object* v___x_7007_; 
-lean_inc(v___y_7005_);
-v___x_7007_ = l___private_Lean_Util_Trace_0__Lean_addTraceNode___at___00__private_Lean_Util_Trace_0__Lean_withTraceNode_postCallback___at___00Lean_mkNoConfusion_spec__2_spec__3(v_oldTraces_6993_, v_data_7006_, v___y_7005_, v___y_7004_, v___y_6996_, v___y_6997_, v___y_6998_, v___y_6999_);
+lean_inc(v___y_7004_);
+v___x_7007_ = l___private_Lean_Util_Trace_0__Lean_addTraceNode___at___00__private_Lean_Util_Trace_0__Lean_withTraceNode_postCallback___at___00Lean_mkNoConfusion_spec__2_spec__3(v_oldTraces_6993_, v_data_7006_, v___y_7004_, v___y_7005_, v___y_6996_, v___y_6997_, v___y_6998_, v___y_6999_);
 if (lean_obj_tag(v___x_7007_) == 0)
 {
 lean_object* v___x_7008_; 
@@ -18294,8 +18294,8 @@ lean_dec(v_snd_7010_);
 lean_dec(v_fst_7009_);
 lean_dec_ref(v_tag_6990_);
 lean_dec(v_cls_6988_);
-v___y_7004_ = v_a_7015_;
-v___y_7005_ = v___y_7014_;
+v___y_7004_ = v___y_7014_;
+v___y_7005_ = v_a_7015_;
 v_data_7006_ = v_data_7020_;
 goto v___jp_7003_;
 }
@@ -18314,8 +18314,8 @@ v___x_7023_ = lean_unbox_float(v_snd_7010_);
 lean_dec(v_snd_7010_);
 lean_ctor_set_float(v_data_7021_, sizeof(void*)*3 + 8, v___x_7023_);
 lean_ctor_set_uint8(v_data_7021_, sizeof(void*)*3 + 16, v_collapsed_6989_);
-v___y_7004_ = v_a_7015_;
-v___y_7005_ = v___y_7014_;
+v___y_7004_ = v___y_7014_;
+v___y_7005_ = v_a_7015_;
 v_data_7006_ = v_data_7021_;
 goto v___jp_7003_;
 }

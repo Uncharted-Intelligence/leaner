@@ -4847,8 +4847,7 @@ return v_res_1377_;
 LEAN_EXPORT lean_object* l_Lake_parseTargetSpec(lean_object* v_ws_1380_, lean_object* v_spec_1381_){
 _start:
 {
-uint32_t v___x_1383_; lean_object* v___x_1387_; lean_object* v___x_1388_; lean_object* v___x_1389_; lean_object* v___x_1390_; lean_object* v___x_1391_; lean_object* v___x_1392_; lean_object* v___x_1393_; 
-v___x_1383_ = 58;
+lean_object* v___x_1387_; lean_object* v___x_1388_; lean_object* v___x_1389_; lean_object* v___x_1390_; lean_object* v___x_1391_; lean_object* v___x_1392_; lean_object* v___x_1393_; 
 v___x_1387_ = lean_unsigned_to_nat(0u);
 v___x_1388_ = lean_string_utf8_byte_size(v_spec_1381_);
 lean_inc_ref_n(v_spec_1381_, 2);
@@ -4899,21 +4898,22 @@ else
 {
 lean_dec_ref_known(v_tail_1394_, 2);
 lean_dec_ref_known(v___x_1393_, 2);
-goto v___jp_1384_;
+goto v___jp_1383_;
 }
 }
 }
 else
 {
 lean_dec(v___x_1393_);
-goto v___jp_1384_;
+goto v___jp_1383_;
 }
-v___jp_1384_:
+v___jp_1383_:
 {
-lean_object* v___x_1385_; lean_object* v___x_1386_; 
+uint32_t v___x_1384_; lean_object* v___x_1385_; lean_object* v___x_1386_; 
+v___x_1384_ = 58;
 v___x_1385_ = lean_alloc_ctor(19, 1, 4);
 lean_ctor_set(v___x_1385_, 0, v_spec_1381_);
-lean_ctor_set_uint32(v___x_1385_, sizeof(void*)*1, v___x_1383_);
+lean_ctor_set_uint32(v___x_1385_, sizeof(void*)*1, v___x_1384_);
 v___x_1386_ = lean_alloc_ctor(1, 1, 0);
 lean_ctor_set(v___x_1386_, 0, v___x_1385_);
 return v___x_1386_;

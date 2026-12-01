@@ -2,6 +2,7 @@
 Copyright (c) 2019 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Leonardo de Moura, Sebastian Ullrich
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 
@@ -138,6 +139,26 @@ where
       go parent messages
     | .num parent _, messages => go parent messages
 
+/-- An import environment inherited by an isolated leanker compiler child. The
+worker owns one import group for the lifetime of a single Lake build. -/
+structure LeankerImports where
+  imports : Array Import
+  opts : Options
+  level : OLeanLevel
+  trustLevel : UInt32
+  artifacts : NameMap ImportArtifacts
+  finish : IO Environment
+  onReuse : IO Unit := pure ()
+
+def LeankerImports.matches (warm : LeankerImports) (imports : Array Import)
+    (opts : Options) (level : OLeanLevel) (trustLevel : UInt32)
+    (arts : NameMap ImportArtifacts) : Bool :=
+  warm.imports == imports && warm.opts == opts && warm.level == level &&
+    warm.trustLevel == trustLevel && warm.artifacts.size == arts.size &&
+    arts.all fun n a => (warm.artifacts.find? n).any (·.toArrays == a.toArrays)
+
+builtin_initialize leankerImports : IO.Ref (Option LeankerImports) ← IO.mkRef none
+
 def processHeaderCore
     (startPos : String.Pos.Raw) (imports : Array Import) (isModule : Bool)
     (opts : Options) (messages : MessageLog) (inputCtx : Parser.InputContext)
@@ -155,7 +176,17 @@ def processHeaderCore
   else
     .private
   let (env, messages) ← try
-    let env ←
+    let warm? ← leankerImports.get
+    if warm?.isSome then
+      -- Reentrant frontends started by a source command must do their own import.
+      leankerImports.set none
+    let env ← if let some warm := warm?.filter (fun w =>
+        plugins.isEmpty && w.matches imports opts level trustLevel arts) then do
+      warm.onReuse
+      warm.finish
+    else
+      -- A file or its setup may have changed since the parent inspected it.
+      -- The child still holds the current header and can import it normally.
       importModules (leakEnv := leakEnv) (loadExts := true) (level := level)
         imports opts trustLevel plugins arts
     pure (env, messages)

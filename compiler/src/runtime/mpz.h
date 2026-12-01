@@ -3,6 +3,7 @@ Copyright (c) 2013 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 
 Author: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 */
 #pragma once
 #include <cstddef>
@@ -135,6 +136,8 @@ public:
     bool is_int() const;
     bool is_unsigned_int() const;
     bool is_size_t() const;
+    /** Whether the magnitude fits a machine word, which `get_size_t` then returns. */
+    bool is_word() const;
 
     int get_int() const;
     unsigned int get_unsigned_int() const;

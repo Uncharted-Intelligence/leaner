@@ -1,0 +1,351 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Elan-style multi-version dispatcher for Leaner (>= v4.33.0).
+set -eu
+
+if [ -n "${ZSH_VERSION:-}" ]; then
+  setopt SH_WORD_SPLIT NO_NOMATCH 2>/dev/null || :
+fi
+
+fail() {
+  printf 'leaner: %s\n' "$*" >&2
+  exit 2
+}
+
+if [ -n "${LEANER_HOME:-}" ]; then
+  home=$LEANER_HOME
+elif [ -n "${HOME:-}" ]; then
+  home="$HOME/.leaner"
+else
+  fail "neither LEANER_HOME nor HOME is set; set LEANER_HOME to your Leaner installation directory."
+fi
+
+_cr=$(printf '\r')
+_tab=$(printf '\t')
+_nl='
+'
+
+# Trim leading/trailing ASCII whitespace (space, tab, CR, LF) into $_trimmed.
+# Does not strip quotes or other punctuation.
+trim_ws() {
+  _t=$1
+  while [ -n "$_t" ]; do
+    case $_t in
+      ' '*|"${_tab}"*|"${_cr}"*|"${_nl}"*) _t=${_t#?} ;;
+      *) break ;;
+    esac
+  done
+  while [ -n "$_t" ]; do
+    case $_t in
+      *' '|*"${_tab}"|*"${_cr}"|*"${_nl}") _t=${_t%?} ;;
+      *) break ;;
+    esac
+  done
+  _trimmed=$_t
+}
+
+is_digits() {
+  case $1 in
+    ''|*[!0123456789]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+strip_zeros() {
+  _n=$1
+  while :; do
+    case $_n in
+      0[0123456789]*) _n=${_n#0} ;;
+      *) break ;;
+    esac
+  done
+  _stripped=$_n
+}
+
+# Parse raw version string. Sets globals:
+#   _ver_norm, _ver_maj, _ver_min, _ver_pat, _ver_suf
+# Returns 0 on valid >= v4.33.0; returns 1 and sets _ver_err on invalid/<v4.33.0.
+parse_version() {
+  _raw=$1
+  _source=$2
+  trim_ws "$_raw"
+  _s=$_trimmed
+  if [ -z "$_s" ]; then
+    _ver_err="empty toolchain specification in ${_source} (Leaner requires Lean >= v4.33.0, e.g. v4.35.0)"
+    return 1
+  fi
+
+  case $_s in
+    leanprover/lean4:*) _s=${_s#leanprover/lean4:} ;;
+  esac
+
+  case $_s in
+    nightly-*|leanprover/lean4-nightly:*|pr-release-*|leanprover/lean4-pr-releases:*)
+      _ver_err="unsupported toolchain channel '${_raw}' (from ${_source}): Leaner requires a released Lean version >= v4.33.0"
+      return 1
+      ;;
+  esac
+
+  case $_s in
+    v*) _body=${_s#v} ;;
+    *)  _body=$_s ;;
+  esac
+
+  case $_body in
+    *-*)
+      _core=${_body%%-*}
+      _suf=${_body#*-}
+      _has_suf=1
+      ;;
+    *)
+      _core=$_body
+      _suf=''
+      _has_suf=0
+      ;;
+  esac
+
+  case $_core in
+    *.*.*) ;;
+    *)
+      _ver_err="malformed Lean toolchain '${_raw}' (from ${_source}): expected a version like v4.35.0 (minimum supported is v4.33.0)"
+      return 1
+      ;;
+  esac
+
+  _maj=${_core%%.*}
+  _rest=${_core#*.}
+  _min=${_rest%%.*}
+  _pat=${_rest#*.}
+  case $_pat in
+    *.*)
+      _ver_err="malformed Lean toolchain '${_raw}' (from ${_source}): expected a version like v4.35.0 (minimum supported is v4.33.0)"
+      return 1
+      ;;
+  esac
+
+  if ! is_digits "$_maj" || ! is_digits "$_min" || ! is_digits "$_pat"; then
+    _ver_err="malformed Lean toolchain '${_raw}' (from ${_source}): expected a version like v4.35.0 (minimum supported is v4.33.0)"
+    return 1
+  fi
+
+  if [ "$_has_suf" -eq 1 ]; then
+    case $_suf in
+      ''|.*|*.|*..*|*[!A-Za-z0-9._-]*)
+        _ver_err="malformed Lean toolchain '${_raw}' (from ${_source}): invalid pre-release suffix (minimum supported is v4.33.0)"
+        return 1
+        ;;
+    esac
+  fi
+
+  strip_zeros "$_maj"; _maj=$_stripped
+  strip_zeros "$_min"; _min=$_stripped
+  strip_zeros "$_pat"; _pat=$_stripped
+
+  if [ "${#_maj}" -gt 18 ] || [ "${#_min}" -gt 18 ] || [ "${#_pat}" -gt 18 ]; then
+    _ver_err="malformed Lean toolchain '${_raw}' (from ${_source}): version number component exceeds 18 digits"
+    return 1
+  fi
+
+  if [ "$_has_suf" -eq 1 ]; then
+    _ver_norm="v${_maj}.${_min}.${_pat}-${_suf}"
+  else
+    _ver_norm="v${_maj}.${_min}.${_pat}"
+  fi
+
+  if [ "$_maj" -lt 4 ] ||
+     { [ "$_maj" -eq 4 ] && [ "$_min" -lt 33 ]; } ||
+     { [ "$_maj" -eq 4 ] && [ "$_min" -eq 33 ] && [ "$_pat" -eq 0 ] && [ "$_has_suf" -eq 1 ]; }; then
+    _ver_err="Lean version '${_ver_norm}' (from ${_source}) is below the minimum supported version v4.33.0"
+    return 1
+  fi
+
+  _ver_maj=$_maj
+  _ver_min=$_min
+  _ver_pat=$_pat
+  _ver_suf=$_suf
+  return 0
+}
+
+# Compare parsed version A ($1..$4) > parsed version B ($5..$8).
+semver_gt() {
+  if [ "$1" -ne "$5" ]; then [ "$1" -gt "$5" ]; return $?; fi
+  if [ "$2" -ne "$6" ]; then [ "$2" -gt "$6" ]; return $?; fi
+  if [ "$3" -ne "$7" ]; then [ "$3" -gt "$7" ]; return $?; fi
+  if [ -z "$4" ] && [ -n "$8" ]; then return 0; fi
+  if [ -n "$4" ] && [ -z "$8" ]; then return 1; fi
+  if [ -z "$4" ] && [ -z "$8" ]; then return 1; fi
+  LC_ALL=C awk -v a="$4" -v b="$8" '
+    BEGIN {
+      na = split(a, pa, "."); nb = split(b, pb, ".");
+      n = (na < nb) ? na : nb;
+      for (i = 1; i <= n; i++) {
+        ia = pa[i]; ib = pb[i];
+        da = (ia ~ /^[0-9]+$/); db = (ib ~ /^[0-9]+$/);
+        if (da && db) {
+          sub(/^0+/, "", ia); if (ia == "") ia = "0";
+          sub(/^0+/, "", ib); if (ib == "") ib = "0";
+          if (length(ia) != length(ib)) exit ((length(ia) > length(ib)) ? 0 : 1);
+          if (("_" ia) != ("_" ib)) exit ((("_" ia) > ("_" ib)) ? 0 : 1);
+        } else if (da != db) {
+          exit (da ? 1 : 0);
+        } else {
+          if (("_" ia) != ("_" ib)) exit ((("_" ia) > ("_" ib)) ? 0 : 1);
+        }
+      }
+      exit ((na > nb) ? 0 : 1);
+    }
+  '
+}
+
+list_installed_toolchains() {
+  _list=''
+  if [ -d "$home/toolchains" ]; then
+    for _entry in "$home/toolchains"/*; do
+      [ -d "$_entry" ] || continue
+      [ -f "$_entry/bin/leaner" ] && [ -x "$_entry/bin/leaner" ] || continue
+      _name=${_entry##*/}
+      if [ -z "$_list" ]; then _list=$_name; else _list="${_list}, ${_name}"; fi
+    done
+  fi
+  if [ -n "$_list" ]; then printf '%s' "$_list"; else printf '(none)'; fi
+}
+
+_tc_file=''
+find_lean_toolchain() {
+  _dir=$(pwd -P)
+  while :; do
+    if [ "$_dir" = "/" ]; then
+      _cand="/lean-toolchain"
+    else
+      _cand="$_dir/lean-toolchain"
+    fi
+    if [ -f "$_cand" ]; then
+      _tc_file=$_cand
+      return 0
+    fi
+    case $_dir in
+      /|'') return 1 ;;
+    esac
+    _parent=${_dir%/*}
+    [ -n "$_parent" ] || _parent='/'
+    _dir=$_parent
+  done
+}
+
+_resolved_target=''
+resolve_explicit_version() {
+  _raw_spec=$1
+  _src_label=$2
+  if ! parse_version "$_raw_spec" "$_src_label"; then
+    fail "$_ver_err"
+  fi
+  _candidate="$home/toolchains/$_ver_norm/bin/leaner"
+  if [ -f "$_candidate" ] && [ -x "$_candidate" ]; then
+    _resolved_target=$_candidate
+    return 0
+  fi
+  _installed=$(list_installed_toolchains)
+  printf 'leaner: toolchain %s (requested by %s) is not installed at %s\n' \
+    "$_ver_norm" "$_src_label" "$_candidate" >&2
+  printf 'Installed toolchains in %s/toolchains: %s\n' "$home" "$_installed" >&2
+  printf 'Install %s with:\n  curl -fsSL https://raw.githubusercontent.com/Uncharted-Intelligence/leaner/main/install.sh | LEANER_TOOLCHAIN=%s sh\n' \
+    "$_ver_norm" "$_ver_norm" >&2
+  exit 2
+}
+
+target=''
+
+# 1. Explicit +<version> first CLI argument
+case ${1-} in
+  +*)
+    _plus_ver=${1#+}
+    shift
+    if [ -z "$_plus_ver" ]; then
+      fail "empty '+' toolchain override (expected e.g. +v4.35.0; minimum supported is v4.33.0)"
+    fi
+    resolve_explicit_version "$_plus_ver" "+${_plus_ver}"
+    target=$_resolved_target
+    ;;
+esac
+
+# 2. $LEANER_TOOLCHAIN if non-empty
+if [ -z "$target" ] && [ -n "${LEANER_TOOLCHAIN:-}" ]; then
+  resolve_explicit_version "$LEANER_TOOLCHAIN" '$LEANER_TOOLCHAIN'
+  target=$_resolved_target
+fi
+
+# 3. Nearest lean-toolchain walking upward from $PWD
+if [ -z "$target" ]; then
+  if find_lean_toolchain; then
+    if [ ! -r "$_tc_file" ]; then
+      fail "cannot read toolchain file $_tc_file"
+    fi
+    tc_raw=$(cat "$_tc_file")
+    resolve_explicit_version "$tc_raw" "$_tc_file"
+    target=$_resolved_target
+  fi
+fi
+
+# 4. Fallback: $LEANER_HOME/current/bin/leaner (if >= v4.33.0), else highest installed >= v4.33.0
+if [ -z "$target" ]; then
+  if [ -f "$home/current/bin/leaner" ] && [ -x "$home/current/bin/leaner" ]; then
+    if _cur_dir=$(cd -P "$home/current" 2>/dev/null && pwd -P); then
+      _cur_name=${_cur_dir##*/}
+      _cur_ok=1
+      case $_cur_name in
+        v[0-9]*|[0-9]*|nightly-*|pr-release-*)
+          if ! parse_version "$_cur_name" "$home/current"; then
+            _cur_ok=0
+          fi
+          ;;
+      esac
+      if [ "$_cur_ok" -eq 1 ] && [ -f "$_cur_dir/manifest.json" ]; then
+        _cur_mv=$(tr '\n\r' '  ' < "$_cur_dir/manifest.json" | sed -n 's/.*"lean_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+        if [ -n "$_cur_mv" ] && ! parse_version "$_cur_mv" "$_cur_dir/manifest.json"; then
+          _cur_ok=0
+        fi
+      fi
+      if [ "$_cur_ok" -eq 1 ]; then
+        target="$home/current/bin/leaner"
+      fi
+    fi
+  fi
+  if [ -z "$target" ] && [ -d "$home/toolchains" ]; then
+    best_ver=''
+    best_maj=0 best_min=0 best_pat=0 best_suf=''
+    for entry in "$home/toolchains"/*; do
+      [ -d "$entry" ] || continue
+      [ -f "$entry/bin/leaner" ] && [ -x "$entry/bin/leaner" ] || continue
+      ver_name=${entry##*/}
+      case $ver_name in
+        v*) ;;
+        *) continue ;;
+      esac
+      if ! parse_version "$ver_name" "$entry"; then
+        continue
+      fi
+      [ "$ver_name" = "$_ver_norm" ] || continue
+      if [ -z "$best_ver" ] || semver_gt "$_ver_maj" "$_ver_min" "$_ver_pat" "$_ver_suf" "$best_maj" "$best_min" "$best_pat" "$best_suf"; then
+        best_ver=$ver_name
+        best_maj=$_ver_maj best_min=$_ver_min best_pat=$_ver_pat best_suf=$_ver_suf
+      fi
+    done
+    if [ -n "$best_ver" ]; then
+      target="$home/toolchains/$best_ver/bin/leaner"
+    fi
+  fi
+fi
+
+if [ -z "$target" ]; then
+  printf 'leaner: no Leaner toolchain installed in %s/toolchains (and no lean-toolchain found).\n' "$home" >&2
+  printf 'Install a supported toolchain (>= v4.33.0) with:\n' >&2
+  printf '  curl -fsSL https://raw.githubusercontent.com/Uncharted-Intelligence/leaner/main/install.sh | sh\n' >&2
+  printf 'or set LEANER_HOME to your Leaner installation directory.\n' >&2
+  exit 2
+fi
+
+if [ "$#" -gt 0 ]; then
+  exec "$target" "$@"
+else
+  exec "$target"
+fi

@@ -3694,12 +3694,12 @@ goto v_reusejp_1053_;
 }
 v_reusejp_1053_:
 {
-lean_object* v___x_1055_; lean_object* v___x_1056_; lean_object* v___x_1057_; lean_object* v___x_1058_; lean_object* v___x_49652__overap_1059_; lean_object* v___x_1060_; 
+lean_object* v___x_1055_; lean_object* v___x_1056_; lean_object* v___x_1057_; lean_object* v___x_1058_; lean_object* v___x_49314__overap_1059_; lean_object* v___x_1060_; 
 v___x_1055_ = l_StateRefT_x27_instMonad___redArg(v___x_1054_);
 v___x_1056_ = l_StateRefT_x27_instMonad___redArg(v___x_1055_);
 v___x_1057_ = l_Lean_Meta_Match_instInhabitedAltParamInfo_default;
 v___x_1058_ = l_instInhabitedOfMonad___redArg(v___x_1056_, v___x_1057_);
-v___x_49652__overap_1059_ = lean_panic_fn_borrowed(v___x_1058_, v_msg_972_);
+v___x_49314__overap_1059_ = lean_panic_fn_borrowed(v___x_1058_, v_msg_972_);
 lean_dec(v___x_1058_);
 lean_inc(v___y_980_);
 lean_inc_ref(v___y_979_);
@@ -3709,7 +3709,7 @@ lean_inc(v___y_976_);
 lean_inc_ref(v___y_975_);
 lean_inc(v___y_974_);
 lean_inc(v___y_973_);
-v___x_1060_ = lean_apply_9(v___x_49652__overap_1059_, v___y_973_, v___y_974_, v___y_975_, v___y_976_, v___y_977_, v___y_978_, v___y_979_, v___y_980_, lean_box(0));
+v___x_1060_ = lean_apply_9(v___x_49314__overap_1059_, v___y_973_, v___y_974_, v___y_975_, v___y_976_, v___y_977_, v___y_978_, v___y_979_, v___y_980_, lean_box(0));
 return v___x_1060_;
 }
 }
@@ -6165,9 +6165,9 @@ lean_object* v___y_2096_ = _args[17];
 lean_object* v___y_2097_ = _args[18];
 _start:
 {
-uint8_t v___x_57604__boxed_2098_; lean_object* v_res_2099_; 
-v___x_57604__boxed_2098_ = lean_unbox(v___x_2083_);
-v_res_2099_ = l_Array_zipWithMAux___at___00__private_Lean_Elab_PreDefinition_WF_Fix_0__Lean_Elab_WF_replaceRecApps_loopGo_spec__14___lam__0(v___x_2079_, v_b_2080_, v_recFnName_2081_, v_fixedPrefixSize_2082_, v___x_57604__boxed_2098_, v___x_2084_, v_a_2085_, v_e_2086_, v_xs_2087_, v_altBody_2088_, v___y_2089_, v___y_2090_, v___y_2091_, v___y_2092_, v___y_2093_, v___y_2094_, v___y_2095_, v___y_2096_);
+uint8_t v___x_57266__boxed_2098_; lean_object* v_res_2099_; 
+v___x_57266__boxed_2098_ = lean_unbox(v___x_2083_);
+v_res_2099_ = l_Array_zipWithMAux___at___00__private_Lean_Elab_PreDefinition_WF_Fix_0__Lean_Elab_WF_replaceRecApps_loopGo_spec__14___lam__0(v___x_2079_, v_b_2080_, v_recFnName_2081_, v_fixedPrefixSize_2082_, v___x_57266__boxed_2098_, v___x_2084_, v_a_2085_, v_e_2086_, v_xs_2087_, v_altBody_2088_, v___y_2089_, v___y_2090_, v___y_2091_, v___y_2092_, v___y_2093_, v___y_2094_, v___y_2095_, v___y_2096_);
 lean_dec(v___y_2096_);
 lean_dec_ref(v___y_2095_);
 lean_dec(v___y_2094_);

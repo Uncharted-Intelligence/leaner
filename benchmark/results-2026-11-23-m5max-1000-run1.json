@@ -1,0 +1,20 @@
+{
+  "proofs": 1000,
+  "jobs": 10,
+  "machine": "arm64",
+  "system": "Darwin",
+  "processor": "arm",
+  "accepted_by_stock": 1000,
+  "verdicts_differ": [],
+  "stock": {
+    "wall_s": 1080.92,
+    "import_s_concurrent": 16.46,
+    "wall_without_imports_s_estimate": 15.64
+  },
+  "leaner": {
+    "wall_s": 8.32,
+    "import_s": 6.018
+  },
+  "speedup": 129.9,
+  "speedup_without_imports": 6.8
+}

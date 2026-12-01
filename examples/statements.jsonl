@@ -1,0 +1,3 @@
+{"id": "add_zero", "target": "add_zero", "statement": "∀ n : Nat, n + 0 = n", "cmd": "theorem add_zero (n : Nat) : n + 0 = n := rfl"}
+{"id": "swap", "target": "swap", "statement": "∀ a b : Nat, a + b = b + a", "cmd": "theorem swap (a b : Nat) : a + b = b + a := Nat.add_comm a b"}
+{"id": "changed_statement", "target": "swap", "statement": "∀ a b : Nat, a + b = b + a", "cmd": "theorem swap (a b : Nat) : a + b = a + b := rfl"}

@@ -1,0 +1,12 @@
+{"id": "norm_num", "target": "proof", "statement": "(3 : Rat) / 4 + 1 / 4 = 1", "cmd": "theorem proof : (3 : Rat) / 4 + 1 / 4 = 1 := by norm_num", "ok": true}
+{"id": "ring", "target": "proof", "statement": "\u2200 a b : Int, (a+b)^2 = a^2+2*a*b+b^2", "cmd": "theorem proof (a b : Int) : (a+b)^2 = a^2+2*a*b+b^2 := by ring", "ok": true}
+{"id": "linarith", "target": "proof", "statement": "\u2200 a b : Rat, a < b \u2192 a+1 < b+1", "cmd": "theorem proof (a b : Rat) (h : a < b) : a+1 < b+1 := by linarith", "ok": true}
+{"id": "nlinarith", "target": "proof", "statement": "\u2200 x : Real, 0 \u2264 x^2", "cmd": "theorem proof (x : Real) : 0 \u2264 x^2 := by nlinarith [sq_nonneg x]", "ok": true}
+{"id": "aesop", "target": "proof", "statement": "\u2200 p q : Prop, p \u2192 (p \u2192 q) \u2192 q", "cmd": "theorem proof (p q : Prop) (hp : p) (h : p \u2192 q) : q := by aesop", "ok": true}
+{"id": "simp", "target": "proof", "statement": "\u2200 xs : List Nat, xs.map id = xs", "cmd": "theorem proof (xs : List Nat) : xs.map id = xs := by simp", "ok": true}
+{"id": "omega", "target": "proof", "statement": "\u2200 n m : Nat, n+3 \u2264 m+3 \u2192 n \u2264 m", "cmd": "theorem proof (n m : Nat) (h : n+3 \u2264 m+3) : n \u2264 m := by omega", "ok": true}
+{"id": "positivity", "target": "proof", "statement": "(0 : Real) < 2", "cmd": "theorem proof : (0 : Real) < 2 := by positivity", "ok": true}
+{"id": "tauto", "target": "proof", "statement": "\u2200 p q : Prop, (p \u2227 q) \u2192 (q \u2227 p)", "cmd": "theorem proof (p q : Prop) : (p \u2227 q) \u2192 (q \u2227 p) := by tauto", "ok": true}
+{"id": "decide", "target": "proof", "statement": "(List.range 20).length = 20", "cmd": "theorem proof : (List.range 20).length = 20 := by decide", "ok": true}
+{"id": "sorry", "target": "proof", "statement": "False", "cmd": "theorem proof : False := by sorry", "ok": true}
+{"id": "wrong", "target": "proof", "statement": "(4 : Nat) = 5", "cmd": "theorem proof : (4 : Nat) = 5 := by norm_num", "ok": false}

@@ -2,6 +2,7 @@
 Copyright (c) 2023 Lean FRO, LLC. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Joe Hendrix, Kim Morrison
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 
@@ -910,7 +911,7 @@ def createImportedEnvironmentSeq (cctx : Core.Context) (ngen : NameGenerator) (e
       go (← ImportData.new) cacheRef {} start stop
     where go d cacheRef (tree : PreDiscrTree α) (start stop : Nat) : BaseIO _ := do
             if start < stop then
-              let mname := env.header.moduleNames[start]!
+              let mname := env.header.modules[start]!.module
               let mdata := env.header.moduleData[start]!
               let tree ← loadImportedModule cctx env act d cacheRef tree mname mdata
               go d cacheRef tree (start+1) stop

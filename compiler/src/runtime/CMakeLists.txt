@@ -1,3 +1,4 @@
+# Modified by Uncharted Intelligence for Leaner (see NOTICE).
 if(USE_MIMALLOC)
   # `mimalloc.cpp` #includes all of mimalloc (`static.c`, compiled as C++ like everything else)
   # together with the runtime's fused allocation entry point so mimalloc's fast path inlines into
@@ -60,6 +61,7 @@ endif()
 set(
   RUNTIME_OBJS
   debug.cpp
+  turbo.c
   thread.cpp
   mpz.cpp
   utf8.cpp

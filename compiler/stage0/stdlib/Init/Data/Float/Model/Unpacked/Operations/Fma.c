@@ -762,18 +762,18 @@ goto v___jp_129_;
 v___jp_115_:
 {
 lean_object* v___x_120_; lean_object* v___x_121_; lean_object* v___x_122_; lean_object* v___x_123_; lean_object* v_mantissa_124_; uint8_t v___x_125_; lean_object* v___x_126_; 
-v___x_120_ = lean_nat_to_int(v___y_118_);
+v___x_120_ = lean_nat_to_int(v___y_117_);
 v___x_121_ = l_Float_Model_UnpackedFloat_Sign_apply(v___y_119_, v___x_120_);
 lean_dec(v___x_120_);
-v___x_122_ = lean_nat_to_int(v___y_117_);
+v___x_122_ = lean_nat_to_int(v___y_116_);
 v___x_123_ = l_Float_Model_UnpackedFloat_Sign_apply(v_sign_112_, v___x_122_);
 lean_dec(v___x_122_);
 v_mantissa_124_ = lean_int_add(v___x_121_, v___x_123_);
 lean_dec(v___x_123_);
 lean_dec(v___x_121_);
 v___x_125_ = 1;
-v___x_126_ = l_Float_Model_UnpackedFloat_normalize(v_spec_7_, v_mantissa_124_, v___y_116_, v___x_125_);
-lean_dec(v___y_116_);
+v___x_126_ = l_Float_Model_UnpackedFloat_normalize(v_spec_7_, v_mantissa_124_, v___y_118_, v___x_125_);
+lean_dec(v___y_118_);
 lean_dec(v_mantissa_124_);
 return v___x_126_;
 }
@@ -798,9 +798,9 @@ v_fst_134_ = lean_ctor_get(v___x_133_, 0);
 lean_inc(v_fst_134_);
 lean_dec_ref(v___x_133_);
 v___x_135_ = 1;
-v___y_116_ = v___y_130_;
-v___y_117_ = v_fst_134_;
-v___y_118_ = v_fst_132_;
+v___y_116_ = v_fst_134_;
+v___y_117_ = v_fst_132_;
+v___y_118_ = v___y_130_;
 v___y_119_ = v___x_135_;
 goto v___jp_115_;
 }
@@ -810,9 +810,9 @@ lean_object* v_fst_136_;
 v_fst_136_ = lean_ctor_get(v___x_133_, 0);
 lean_inc(v_fst_136_);
 lean_dec_ref(v___x_133_);
-v___y_116_ = v___y_130_;
-v___y_117_ = v_fst_136_;
-v___y_118_ = v_fst_132_;
+v___y_116_ = v_fst_136_;
+v___y_117_ = v_fst_132_;
+v___y_118_ = v___y_130_;
 v___y_119_ = v_sign_99_;
 goto v___jp_115_;
 }
@@ -823,9 +823,9 @@ lean_object* v_fst_137_;
 v_fst_137_ = lean_ctor_get(v___x_133_, 0);
 lean_inc(v_fst_137_);
 lean_dec_ref(v___x_133_);
-v___y_116_ = v___y_130_;
-v___y_117_ = v_fst_137_;
-v___y_118_ = v_fst_132_;
+v___y_116_ = v_fst_137_;
+v___y_117_ = v_fst_132_;
+v___y_118_ = v___y_130_;
 v___y_119_ = v_sign_102_;
 goto v___jp_115_;
 }

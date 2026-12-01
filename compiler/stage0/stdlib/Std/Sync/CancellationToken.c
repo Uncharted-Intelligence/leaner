@@ -907,9 +907,9 @@ return v___x_236_;
 LEAN_EXPORT lean_object* l_Std_CancellationToken_Consumer_resolve___lam__0___boxed(lean_object* v___x_238_, lean_object* v___y_239_){
 _start:
 {
-uint8_t v___x_414__boxed_240_; uint8_t v_res_241_; lean_object* v_r_242_; 
-v___x_414__boxed_240_ = lean_unbox(v___x_238_);
-v_res_241_ = l_Std_CancellationToken_Consumer_resolve___lam__0(v___x_414__boxed_240_);
+uint8_t v___x_380__boxed_240_; uint8_t v_res_241_; lean_object* v_r_242_; 
+v___x_380__boxed_240_ = lean_unbox(v___x_238_);
+v_res_241_ = l_Std_CancellationToken_Consumer_resolve___lam__0(v___x_380__boxed_240_);
 v_r_242_ = lean_box(v_res_241_);
 return v_r_242_;
 }

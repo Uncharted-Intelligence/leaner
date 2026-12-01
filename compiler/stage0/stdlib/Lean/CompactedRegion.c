@@ -16,10 +16,12 @@ extern "C" {
 LEAN_EXPORT lean_object* l___private_Lean_CompactedRegion_0__Lean_CompactorSpec;
 lean_object* lean_compacted_region_free(lean_object*);
 LEAN_EXPORT lean_object* l_Lean_CompactedRegion_free___boxed(lean_object*, lean_object*);
-lean_object* lean_compacted_region_save(lean_object*, lean_object*, lean_object*, lean_object*, lean_object*, uint8_t);
-LEAN_EXPORT lean_object* l_Lean_CompactedRegion_save___boxed(lean_object*, lean_object*, lean_object*, lean_object*, lean_object*, lean_object*, lean_object*, lean_object*);
+lean_object* lean_compacted_region_save(lean_object*, lean_object*, lean_object*, lean_object*, lean_object*, uint8_t, lean_object*);
+LEAN_EXPORT lean_object* l_Lean_CompactedRegion_save___boxed(lean_object*, lean_object*, lean_object*, lean_object*, lean_object*, lean_object*, lean_object*, lean_object*, lean_object*);
 lean_object* lean_compacted_region_read(lean_object*, lean_object*);
 LEAN_EXPORT lean_object* l_Lean_CompactedRegion_read___boxed(lean_object*, lean_object*, lean_object*, lean_object*);
+lean_object* lean_compacted_region_read_in_memory(lean_object*, lean_object*);
+LEAN_EXPORT lean_object* l_Lean_CompactedRegion_readInMemory___boxed(lean_object*, lean_object*, lean_object*, lean_object*);
 static lean_object* _init_l___private_Lean_CompactedRegion_0__Lean_CompactorSpec(void){
 _start:
 {
@@ -36,27 +38,37 @@ v_res_6_ = lean_compacted_region_free(v_region_4_);
 return v_res_6_;
 }
 }
-LEAN_EXPORT lean_object* l_Lean_CompactedRegion_save___boxed(lean_object* v_00_u03b1_15_, lean_object* v_fname_16_, lean_object* v_key_17_, lean_object* v_data_18_, lean_object* v_depRegions_19_, lean_object* v_prev_20_, lean_object* v_allowClosures_21_, lean_object* v_a_00___x40___internal___hyg_22_){
+LEAN_EXPORT lean_object* l_Lean_CompactedRegion_save___boxed(lean_object* v_00_u03b1_16_, lean_object* v_fname_17_, lean_object* v_key_18_, lean_object* v_data_19_, lean_object* v_depRegions_20_, lean_object* v_prev_21_, lean_object* v_allowClosures_22_, lean_object* v_first_23_, lean_object* v_a_00___x40___internal___hyg_24_){
 _start:
 {
-uint8_t v_allowClosures_boxed_23_; lean_object* v_res_24_; 
-v_allowClosures_boxed_23_ = lean_unbox(v_allowClosures_21_);
-v_res_24_ = lean_compacted_region_save(v_fname_16_, v_key_17_, v_data_18_, v_depRegions_19_, v_prev_20_, v_allowClosures_boxed_23_);
-lean_dec_ref(v_depRegions_19_);
-lean_dec(v_data_18_);
-lean_dec(v_key_17_);
-lean_dec_ref(v_fname_16_);
-return v_res_24_;
+uint8_t v_allowClosures_boxed_25_; lean_object* v_res_26_; 
+v_allowClosures_boxed_25_ = lean_unbox(v_allowClosures_22_);
+v_res_26_ = lean_compacted_region_save(v_fname_17_, v_key_18_, v_data_19_, v_depRegions_20_, v_prev_21_, v_allowClosures_boxed_25_, v_first_23_);
+lean_dec_ref(v_depRegions_20_);
+lean_dec(v_data_19_);
+lean_dec(v_key_18_);
+lean_dec_ref(v_fname_17_);
+return v_res_26_;
 }
 }
-LEAN_EXPORT lean_object* l_Lean_CompactedRegion_read___boxed(lean_object* v_00_u03b1_29_, lean_object* v_fname_30_, lean_object* v_depRegions_31_, lean_object* v_a_00___x40___internal___hyg_32_){
+LEAN_EXPORT lean_object* l_Lean_CompactedRegion_read___boxed(lean_object* v_00_u03b1_31_, lean_object* v_fname_32_, lean_object* v_depRegions_33_, lean_object* v_a_00___x40___internal___hyg_34_){
 _start:
 {
-lean_object* v_res_33_; 
-v_res_33_ = lean_compacted_region_read(v_fname_30_, v_depRegions_31_);
-lean_dec_ref(v_depRegions_31_);
-lean_dec_ref(v_fname_30_);
-return v_res_33_;
+lean_object* v_res_35_; 
+v_res_35_ = lean_compacted_region_read(v_fname_32_, v_depRegions_33_);
+lean_dec_ref(v_depRegions_33_);
+lean_dec_ref(v_fname_32_);
+return v_res_35_;
+}
+}
+LEAN_EXPORT lean_object* l_Lean_CompactedRegion_readInMemory___boxed(lean_object* v_00_u03b1_40_, lean_object* v_fname_41_, lean_object* v_depRegions_42_, lean_object* v_a_00___x40___internal___hyg_43_){
+_start:
+{
+lean_object* v_res_44_; 
+v_res_44_ = lean_compacted_region_read_in_memory(v_fname_41_, v_depRegions_42_);
+lean_dec_ref(v_depRegions_42_);
+lean_dec_ref(v_fname_41_);
+return v_res_44_;
 }
 }
 lean_object* runtime_initialize_Init_System_IO(uint8_t builtin);

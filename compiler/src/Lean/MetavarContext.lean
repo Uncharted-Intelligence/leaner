@@ -2,6 +2,7 @@
 Copyright (c) 2019 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 
@@ -611,10 +612,27 @@ instance : MonadMCtx (StateRefT MetavarContext (ST ω)) where
   getMCtx    := get
   modifyMCtx := modify
 
-def instantiateMVarsCore (mctx : MetavarContext) (e : Expr) : Expr × MetavarContext :=
+private def instantiateMVarsCoreBaseline (mctx : MetavarContext) (e : Expr) : Expr × MetavarContext :=
   let instantiate {ω} (e : Expr) : (MonadCacheT ExprStructEq Expr <| StateRefT MetavarContext (ST ω)) Expr :=
     instantiateExprMVars e
   runST fun _ => instantiate e |>.run |>.run mctx
+
+private builtin_initialize instantiateMVarsDirectEnabled : Bool ←
+  return (← IO.getEnv "LEANER_DISABLE_DIRECT_MVARS") != some "1"
+
+private def instantiateMVarsCoreFast (mctx : MetavarContext) (e : Expr) : Expr × MetavarContext :=
+  if instantiateMVarsDirectEnabled then
+    let (mctx, e) := instantiateExprMVarsImp mctx e
+    (e, mctx)
+  else
+    instantiateMVarsCoreBaseline mctx e
+
+@[implemented_by instantiateMVarsCoreFast]
+private def instantiateMVarsCoreImpl (mctx : MetavarContext) (e : Expr) : Expr × MetavarContext :=
+  instantiateMVarsCoreBaseline mctx e
+
+def instantiateMVarsCore (mctx : MetavarContext) (e : Expr) : Expr × MetavarContext :=
+  instantiateMVarsCoreImpl mctx e
 
 /--
 Substitutes assigned metavariables in `e` with their assigned value according to the
@@ -670,6 +688,11 @@ def instantiateLCtxMVars [Monad m] [MonadMCtx m] (lctx : LocalContext) : m Local
 
 def instantiateMVarDeclMVars [Monad m] [MonadMCtx m] (mvarId : MVarId) : m Unit := do
   let mvarDecl     := (← getMCtx).getDecl mvarId
+  -- Entering a tactic on a closed goal needs no assignment substitution. Rebuilding and
+  -- maximally sharing its entire local context would only copy unchanged declarations.
+  unless mvarDecl.type.hasMVar || mvarDecl.lctx.any (fun d =>
+      d.type.hasMVar || (d.value? true).any (·.hasMVar)) do
+    return
   let lctx ← instantiateLCtxMVars mvarDecl.lctx
   let type ← instantiateMVars mvarDecl.type
   let (lctx, type) := ShareCommon.shareCommon' (lctx, type)
@@ -1075,6 +1098,20 @@ def collectForwardDeps (lctx : LocalContext) (toRevert : Array Expr) (generalize
     let newToRevert      := if (← preserveOrder) then toRevert else Array.mkEmpty toRevert.size
     let firstDeclToVisit := getLocalDeclWithSmallestIdx lctx toRevert
     let initSize         := newToRevert.size
+    if lctx.numIndices - firstDeclToVisit.index >= 64 then
+      let requested := toRevert.foldl (init := ({} : Std.HashSet FVarId)) fun s x => s.insert x.fvarId!
+      let initial := if initSize == 0 then {} else requested
+      let (result, _) ← lctx.foldlM (init := (newToRevert, initial))
+          (start := firstDeclToVisit.index) fun (result, selected) decl => do
+        let explicitlyRequested := requested.contains decl.fvarId
+        if initSize != 0 && explicitlyRequested then
+          return (result, selected)
+        else if explicitlyRequested ||
+            (← findLocalDeclDependsOn decl selected.contains (generalizeNondepLet := generalizeNondepLet)) then
+          return (result.push decl.toExpr, selected.insert decl.fvarId)
+        else
+          return (result, selected)
+      return result
     lctx.foldlM (init := newToRevert) (start := firstDeclToVisit.index) fun (newToRevert : Array Expr) decl => do
       if initSize.any fun i _ => decl.fvarId == newToRevert[i]!.fvarId! then
         return newToRevert

@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Use the existing sync/async Python clients with the integrated compiler."""
+import asyncio
+import os
+from pathlib import Path
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "python/src"))
+from leaner import BatchChecker, LeanerError, ResidentChecker, TacticServer, build, check_files, lake
+from leaner.aio import AsyncTacticServer
+
+
+def commands():
+    """`check_files`, `build` and `lake`: the `leaner` command's `check` and `build`, and Lake, from Python."""
+    ids = lambda results: [r.id for r in results]
+    with tempfile.TemporaryDirectory(prefix="leaner-python-") as work:
+        work = Path(work).resolve()
+        files = {
+            "good.lean": "theorem two : 2 + 2 = 4 := by decide\n",
+            "bad.lean": "import Lean\n\n-- the error is on line 4\ntheorem five : 2 + 2 = 5 := by decide\n",
+            "stub.lean": "theorem later : 1 + 1 = 2 := by sorry\n",
+            "native.lean": "theorem big : 2 ^ 10 = 1024 := by native_decide\n",
+            "nested/examples.lean": "example : 3 = 3 := rfl\n",
+            ".lake/ignored.lean": "this is not Lean\n",
+        }
+        for name, text in files.items():
+            (work / "files" / name).parent.mkdir(parents=True, exist_ok=True)
+            (work / "files" / name).write_text(text)
+        os.chdir(work / "files")
+        report = check_files(".", jobs=2)
+        assert ids(report.correct) == ["good.lean", "native.lean", "nested/examples.lean"], report
+        assert (ids(report.incomplete), ids(report.wrong)) == (["stub.lean"], ["bad.lean"]), report
+        assert report.wrong[0].failure_reason.startswith("4:"), report.wrong[0]
+        assert report.summary == "3 of 5 correct, 1 wrong, 1 incomplete" and not report.all_correct
+        assert check_files([Path("good.lean"), "nested"]).all_correct
+        strict = check_files(["native.lean", "stub.lean"], strict=True)
+        assert ids(strict.wrong) == ["native.lean", "stub.lean"], strict
+        (work / "proofs.jsonl").write_text(
+            '{"id": "right", "target": "t", "statement": "2 + 2 = 4", "cmd": "theorem t : 2 + 2 = 4 := by decide"}\n'
+            '{"id": "other", "target": "t", "statement": "2 + 2 = 4", "cmd": "theorem t : 3 = 3 := rfl"}\n')
+        listed = check_files(work / "proofs.jsonl", imports="Lean")
+        assert (ids(listed.correct), ids(listed.wrong)) == (["right"], ["other"]), listed
+        try:
+            check_files(work / "proofs.jsonl", imports="NoSuchModule")
+            raise AssertionError("imports that cannot be loaded were not reported")
+        except LeanerError as error:
+            assert "cannot import NoSuchModule" in str(error), error
+
+        # A project built with `build` gives its modules to files checked from anywhere.
+        project = work / "demo"
+        project.mkdir()
+        (project / "lakefile.toml").write_text('name = "demo"\ndefaultTargets = ["Demo"]\n\n[[lean_lib]]\nname = "Demo"\n')
+        (project / "Demo.lean").write_text("theorem demo : 1 = 1 := rfl\n")
+        (work / "files" / "use.lean").write_text("import Demo\n\nexample : 1 = 1 := demo\n")
+        try:
+            check_files("use.lean")
+            raise AssertionError("a module of a project that was not named was imported")
+        except LeanerError as error:
+            assert "cannot import Demo" in str(error), error
+        built = build(project=project, capture=True)
+        assert built.returncode == 0, built.stdout + built.stderr
+        assert check_files("use.lean", project=project).all_correct
+        # Lake needs its project's folder; from a folder inside it, `lake` finds it.
+        (project / "Exercises").mkdir()
+        os.chdir(project / "Exercises")
+        found = lake("env", "printenv", "LEAN_PATH", capture=True)
+        assert found.returncode == 0 and str(project / ".lake") in found.stdout, found
+        assert build("NoSuchTarget", capture=True).returncode != 0
+        os.chdir(ROOT)
+
+
+def main():
+    # The engine is the `lean` that $LEANER_LEAN names, as scripts/check.sh sets it.
+    common = dict(imports="Std", use_lake_env=False)
+    row = dict(id="client", cmd="theorem clientProof : True := by trivial",
+               target="clientProof", statement="True")
+    checker = BatchChecker(**common, jobs=1, spares=0)
+    assert checker.check([row])[0].ok
+    assert not checker.check([dict(row, statement="False")])[0].ok
+    with ResidentChecker(**common, jobs=1, spares=0) as checker:
+        assert checker.check([row])[0].ok
+        assert checker.check([row])[0].ok
+        assert checker.check_one(row["cmd"], target=row["target"], statement="True").ok
+        # A batch that is not read to its end leaves no verdict for the next batch to take by its id.
+        for first in checker.check_unordered([dict(row, id=str(i)) for i in range(4)]):
+            break
+        assert first.ok
+        assert not any(r.ok for r in checker.check([dict(row, id=str(i), statement="False") for i in range(4)]))
+    with TacticServer(**common) as server:
+        state = server.init("theorem clientState : True := by")
+        steps = server.apply_many(state, ["trivial", "trivial", "sorry"])
+        assert [s.closed_the_proof for s in steps] == [True, True, True]
+        assert steps[-1].state.used_sorry
+    # By default a stub is reported as using sorry; only `strict=True` refuses it.
+    stub = dict(row, cmd="theorem clientProof : True := by sorry")
+    assert BatchChecker(**common, jobs=1, spares=0).check([stub])[0].used_sorry
+    refused = BatchChecker(**common, jobs=1, spares=0, strict=True).check([stub])[0]
+    assert (refused.ok, refused.policy) == (False, "unsound")
+    with TacticServer(**common, strict=True) as server:
+        state = server.init("theorem clientState : True := by")
+        assert server.try_apply(state, "sorry").policy == "unsound"
+        assert server.try_apply(state, "trivial").closed_the_proof
+
+    async def check_async():
+        async with AsyncTacticServer(**common) as server:
+            state = await server.init("theorem asyncState : True := by")
+            steps = await server.apply_many(state, ["trivial", "sorry"])
+            assert [s.closed_the_proof for s in steps] == [True, True]
+            assert steps[-1].state.used_sorry
+        async with AsyncTacticServer(**common, strict=True) as server:
+            state = await server.init("theorem asyncState : True := by")
+            assert (await server.try_apply(state, "sorry")).policy == "unsound"
+
+    asyncio.run(check_async())
+    commands()
+    print("PASS: batch, resident pool, sync and async tactic clients; trusted statement preserved; "
+          "files, folders and lists checked, a project built and imported")
+
+
+if __name__ == "__main__":
+    main()

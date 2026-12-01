@@ -2,6 +2,7 @@
 Copyright (c) 2021 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 prelude
@@ -233,7 +234,7 @@ def elabSetOption : Tactic := fun stx => do
   for mvarId in mvarIds do
     unless (← mvarId.isAssigned) do
       setGoals [mvarId]
-      let saved ← saveState
+      let saved ← Turbo.scopeSavedStates saveState
       abort ← Tactic.tryCatch
         (do
           evalTactic stx[1]
@@ -241,6 +242,7 @@ def elabSetOption : Tactic := fun stx => do
         (fun ex => do
           if (← read).recover then
             logException ex
+            Term.stopAfterLoggedError
             let msgLog ← Core.getMessageLog
             saved.restore
             Core.setMessageLog msgLog
@@ -592,6 +594,14 @@ where
         toCodeActionTitle? := some fun s => s!"Change case name: {s}"
         preInfo? := if names.size == 1 then none else s!"`{name}`: " : Hint.Suggestion }
 
+/-- Installed around a `case` block's tactics by a checker that runs some blocks elsewhere (Leaner's
+parallel blocks, for the blocks `have h : t := by tac` expands to); nothing by default. `run goal stx core`
+either runs `core`, which proves `goal` or admits it, or assigns `goal` itself. -/
+structure CaseBlockHook where
+  run : MVarId → Syntax → TacticM Unit → TacticM Unit
+
+builtin_initialize caseBlockHookRef : IO.Ref (Option CaseBlockHook) ← IO.mkRef none
+
 @[builtin_tactic «case», builtin_incremental]
 def evalCase : Tactic
   | stx@`(tactic| case%$caseTk $[$tag $hs*]|* =>%$arr $tac:tacticSeq1Indented) =>
@@ -602,8 +612,11 @@ def evalCase : Tactic
         let g ← renameInaccessibles g hs
         setGoals [g]
         g.setTag Name.anonymous
-        withCaseRef arr tac <| closeUsingOrAdmit <| withTacticInfoContext (mkNullNode #[caseTk, arr]) <|
+        let core := withCaseRef arr tac <| closeUsingOrAdmit <| withTacticInfoContext (mkNullNode #[caseTk, arr]) <|
           Term.withNarrowedArgTacticReuse (argIdx := 3) (evalTactic ·) stx
+        match ← caseBlockHookRef.get with
+        | none => core
+        | some hook => hook.run g stx core
         setGoals gs
   | _ => throwUnsupportedSyntax
 

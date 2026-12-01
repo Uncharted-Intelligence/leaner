@@ -1,3 +1,4 @@
+# Modified by Uncharted Intelligence for Leaner (see NOTICE).
 add_library(
   library
   OBJECT
@@ -18,4 +19,5 @@ add_library(
   llvm.cpp
   ir_interpreter.cpp
   instantiate_mvars.cpp
+  used_constants.cpp
 )

@@ -3593,10 +3593,10 @@ v_fvarId_1301_ = lean_ctor_get(v_localDecl_1295_, 1);
 lean_inc_ref(v_localDecl_1295_);
 lean_inc(v_fvarId_1301_);
 v___x_1302_ = l_Lean_PersistentHashMap_insert___at___00Lean_Meta_AbstractNestedProofs_visit_spec__1___redArg(v_fvarIdToDecl_1296_, v_fvarId_1301_, v_localDecl_1295_);
-v___y_1282_ = v_localDecl_1295_;
-v___y_1283_ = v_auxDeclToFullName_1298_;
-v___y_1284_ = v_decls_1297_;
-v___y_1285_ = v___x_1302_;
+v___y_1282_ = v___x_1302_;
+v___y_1283_ = v_decls_1297_;
+v___y_1284_ = v_auxDeclToFullName_1298_;
+v___y_1285_ = v_localDecl_1295_;
 v___y_1286_ = v_index_1300_;
 goto v___jp_1281_;
 }
@@ -3615,13 +3615,13 @@ v___jp_1281_:
 {
 lean_object* v___x_1287_; lean_object* v___x_1288_; lean_object* v___x_1289_; 
 v___x_1287_ = lean_alloc_ctor(1, 1, 0);
-lean_ctor_set(v___x_1287_, 0, v___y_1282_);
-v___x_1288_ = l_Lean_PersistentArray_set___redArg(v___y_1284_, v___y_1286_, v___x_1287_);
+lean_ctor_set(v___x_1287_, 0, v___y_1285_);
+v___x_1288_ = l_Lean_PersistentArray_set___redArg(v___y_1283_, v___y_1286_, v___x_1287_);
 lean_dec(v___y_1286_);
 v___x_1289_ = lean_alloc_ctor(0, 3, 0);
-lean_ctor_set(v___x_1289_, 0, v___y_1285_);
+lean_ctor_set(v___x_1289_, 0, v___y_1282_);
 lean_ctor_set(v___x_1289_, 1, v___x_1288_);
-lean_ctor_set(v___x_1289_, 2, v___y_1283_);
+lean_ctor_set(v___x_1289_, 2, v___y_1284_);
 v_a_1277_ = v___x_1289_;
 goto v___jp_1276_;
 }

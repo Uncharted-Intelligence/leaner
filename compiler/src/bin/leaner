@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# The leaner command: Leaner's lean, beside this script, runs it (`lean --turbo leaner ...`).
+set -euo pipefail
+source=${BASH_SOURCE[0]}
+while [[ -L $source ]]; do
+  dir=$(cd -P "$(dirname "$source")" && pwd)
+  source=$(readlink "$source")
+  [[ $source == /* ]] || source=$dir/$source
+done
+bin=$(cd -P "$(dirname "$source")" && pwd)
+exec "$bin/lean" --turbo leaner "$@"

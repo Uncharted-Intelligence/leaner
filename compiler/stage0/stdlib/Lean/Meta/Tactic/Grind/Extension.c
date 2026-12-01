@@ -6897,8 +6897,8 @@ return v___x_2137_;
 }
 else
 {
-lean_dec_ref_known(v_symbols_2091_, 2);
 lean_dec(v_head_2092_);
+lean_dec_ref_known(v_symbols_2091_, 2);
 lean_dec_ref(v_thm_2087_);
 lean_dec_ref(v_s_2086_);
 goto v___jp_2088_;

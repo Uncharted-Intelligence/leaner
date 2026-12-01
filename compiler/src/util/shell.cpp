@@ -3,6 +3,7 @@ Copyright (c) 2013 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 
 Author: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 */
 #include <iostream>
 #include <fstream>
@@ -160,6 +161,7 @@ static struct option g_long_options[] = {
     {"help",         no_argument,       0, 'h'},
     {"githash",      no_argument,       0, 'g'},
     {"short-version", no_argument,      0, 'V'},
+    {"turbo",        no_argument,       0, 'U'},
     {"run",          no_argument,       0, 'r'},
     {"o",            optional_argument, 0, 'o'},
     {"i",            optional_argument, 0, 'i'},

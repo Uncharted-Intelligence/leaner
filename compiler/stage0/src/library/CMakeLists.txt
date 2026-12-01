@@ -18,4 +18,5 @@ add_library(
   llvm.cpp
   ir_interpreter.cpp
   instantiate_mvars.cpp
+  used_constants.cpp
 )

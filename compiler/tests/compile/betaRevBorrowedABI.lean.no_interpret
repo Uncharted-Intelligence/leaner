@@ -1,0 +1,1 @@
+# This test calls the exported C symbol using its precompiled calling convention.

@@ -477,8 +477,8 @@ return v___x_156_;
 else
 {
 lean_object* v___x_158_; lean_object* v___x_159_; lean_object* v___x_160_; lean_object* v___x_161_; 
-lean_dec_ref_known(v___x_156_, 1);
 lean_dec(v_a_157_);
+lean_dec_ref_known(v___x_156_, 1);
 v___x_158_ = lean_obj_once(&l_Lean_Meta_Grind_mkIsPreorderInst_x3f___redArg___closed__3, &l_Lean_Meta_Grind_mkIsPreorderInst_x3f___redArg___closed__3_once, _init_l_Lean_Meta_Grind_mkIsPreorderInst_x3f___redArg___closed__3);
 v___x_159_ = l_Lean_indentExpr(v_isPreorderType_154_);
 v___x_160_ = lean_alloc_ctor(7, 2, 0);

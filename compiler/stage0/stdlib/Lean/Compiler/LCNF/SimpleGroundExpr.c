@@ -5075,8 +5075,8 @@ goto _start;
 else
 {
 lean_object* v___x_1665_; lean_object* v___x_1666_; 
-lean_dec_ref_known(v_x_1645_, 2);
 lean_dec(v_head_1651_);
+lean_dec_ref_known(v_x_1645_, 2);
 lean_dec(v_x_1646_);
 v___x_1665_ = lean_box(0);
 v___x_1666_ = lean_alloc_ctor(0, 1, 0);

@@ -2707,8 +2707,8 @@ return v___x_856_;
 }
 default: 
 {
-lean_dec_ref_known(v___x_808_, 1);
 lean_dec(v_val_809_);
+lean_dec_ref_known(v___x_808_, 1);
 lean_dec(v_constName_796_);
 goto v___jp_802_;
 }

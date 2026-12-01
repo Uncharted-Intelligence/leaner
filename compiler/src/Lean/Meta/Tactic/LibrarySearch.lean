@@ -2,6 +2,7 @@
 Copyright (c) 2021-2023 Gabriel Ebner and Lean FRO. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Gabriel Ebner, Joe Hendrix, Kim Morrison
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 
@@ -93,16 +94,10 @@ def tryDischarger (mvarId : MVarId) : MetaM (Option (List MVarId)) := do
   catch _ =>
     return none
 
-/--
-Wrapper for calling `Lean.Meta.SolveByElim.solveByElim with
-appropriate arguments for library search.
-
-If `grind` is true, `grind` will be used as a fallback discharger for subgoals
-that cannot be closed by other means.
-If `try?` is true, `try?` will be used as a fallback discharger (via grind internally).
--/
-def solveByElim (required : List Expr) (exfalso : Bool) (goals : List MVarId)
-    (maxDepth : Nat) (grind : Bool := false) (try? : Bool := false) := do
+/-- `solveByElim` with the lemma sets of `cache?`, shared between the searches of one library
+search, whose candidates all pose their subgoals in the goal's local context. -/
+def solveByElimWith (cache? : Option SolveByElim.ContextCache) (required : List Expr) (exfalso : Bool)
+    (goals : List MVarId) (maxDepth : Nat) (grind : Bool := false) (try? : Bool := false) := do
   let cfg : SolveByElimConfig :=
     { maxDepth, exfalso := exfalso, symm := true, commitIndependentGoals := true,
       transparency := ← getTransparency,
@@ -114,7 +109,21 @@ def solveByElim (required : List Expr) (exfalso : Bool) (goals : List MVarId)
              else cfg
   let ⟨lemmas, ctx⟩ ← SolveByElim.mkAssumptionSet false false [] [] #[]
   let cfg := if !required.isEmpty then cfg.requireUsingAll required else cfg
-  SolveByElim.solveByElim cfg lemmas ctx goals
+  match cache? with
+  | some cache => SolveByElim.solveByElimWith cache cfg lemmas ctx goals
+  | none => SolveByElim.solveByElim cfg lemmas ctx goals
+
+/--
+Wrapper for calling `Lean.Meta.SolveByElim.solveByElim with
+appropriate arguments for library search.
+
+If `grind` is true, `grind` will be used as a fallback discharger for subgoals
+that cannot be closed by other means.
+If `try?` is true, `try?` will be used as a fallback discharger (via grind internally).
+-/
+def solveByElim (required : List Expr) (exfalso : Bool) (goals : List MVarId)
+    (maxDepth : Nat) (grind : Bool := false) (try? : Bool := false) :=
+  solveByElimWith none required exfalso goals maxDepth grind try?
 
 /--
 A "modifier" for a declaration.
@@ -181,6 +190,18 @@ private def constantsPerImportTask : Nat := 6500
     finds nothing for fvar-headed goals. -/
 private builtin_initialize starLemmasExt : IO.Ref (Option (Array (Name × DeclMod))) ←
   IO.mkRef .none
+
+/-- The process-global import search caches (the import discrimination tree and the star-indexed
+lemmas), for carrying them to another process over the same imports, e.g. beside a snapshot image. -/
+def getImportCaches :
+    IO (Option (LazyDiscrTree (Name × DeclMod)) × Option (Array (Name × DeclMod))) :=
+  return (← ext.get, ← starLemmasExt.get)
+
+/-- Installs import search caches from `getImportCaches` in a process over the same imports. -/
+def setImportCaches (tree? : Option (LazyDiscrTree (Name × DeclMod)))
+    (starLemmas? : Option (Array (Name × DeclMod))) : IO Unit := do
+  ext.set tree?
+  starLemmasExt.set starLemmas?
 
 /-- Create function for finding relevant declarations.
     Also captures dropped entries in starLemmasExt for fallback search. -/
@@ -262,6 +283,25 @@ context for that goal, and the name and orientation of a rule to try using with 
 -/
 @[reducible, expose] def Candidate :=  (MVarId × MetavarContext) × (Name × DeclMod)
 
+register_builtin_option librarySearch.shards : Nat := {
+  defValue := 1
+  descr := "split the candidate lemmas of a library search into this many shards by lemma name, so that several checkers can search one goal at once; see `librarySearch.shard`"
+}
+
+register_builtin_option librarySearch.shard : Nat := {
+  defValue := 0
+  descr := "which of the `librarySearch.shards` shards of candidate lemmas this search tries"
+}
+
+/-- With `librarySearch.shards` above one, the candidates whose lemma falls in this search's
+shard. The shards partition the lemmas, so searches over all of them together try every lemma. -/
+def shardCandidates (cs : Array Candidate) : MetaM (Array Candidate) := do
+  let opts ← getOptions
+  let n := librarySearch.shards.get opts
+  if n ≤ 1 then return cs
+  let i := librarySearch.shard.get opts % n
+  return cs.filter fun c => (hash c.2.1).toNat % n == i
+
 /--
 Run `searchFn` on both the goal and `symm` applied to the goal.
 -/
@@ -309,9 +349,9 @@ private def librarySearchLemma (cfg : ApplyConfig) (act : List MVarId → MetaM 
   withTraceNode `Tactic.librarySearch (fun _ => return m!"trying {name}{ppMod mod} ") do
     setMCtx mctx
     let lem ← mkLibrarySearchLemma name mod
-    let newGoals ← goal.apply lem cfg
+    let newGoals ← profileitM Exception "librarySearch: apply" (← getOptions) do goal.apply lem cfg
     try
-      act newGoals
+      profileitM Exception "librarySearch: solve_by_elim" (← getOptions) do act newGoals
     catch _ =>
       if ← allowFailure goal then
         pure newGoals
@@ -351,6 +391,43 @@ def tryOnEach
       a := a.push (remaining, ctx)
   return (.some a)
 
+/-- The head constant of a hypothesis or conclusion, as it is written. -/
+private def headConst? (e : Expr) : Option Name :=
+  match e.getForallBody.getAppFn with
+  | .const n _ => some n
+  | _ => none
+
+/--
+The star-indexed lemmas, those whose conclusion is a variable or an equation between variables, are
+thousands, tried in the order they were imported, and none of them is matched to the goal by the
+discrimination tree. This puts first the lemmas whose explicit hypotheses are headed by the same
+constants as the goal's local hypotheses (`a ≠ 0` and `a * b = a * c` for `mul_left_cancel₀`), by
+the number of such hypotheses, keeping the import order among equals. Every lemma is still tried;
+only the order in which a passing search meets its lemma changes.
+-/
+private def orderByHypotheses (goal : MVarId) (cands : Array Candidate) : MetaM (Array Candidate) :=
+  goal.withContext do
+    let mut heads : NameSet := {}
+    for h in ← getLocalHyps do
+      if let some n := headConst? (← instantiateMVars (← inferType h)) then heads := heads.insert n
+    if heads.isEmpty then return cands
+    let env ← getEnv
+    let score (c : Candidate) : Nat := Id.run do
+      let some info := env.find? c.2.1 | return 0
+      let mut type := info.type
+      let mut n := 0
+      while type.isForall do
+        if type.bindingInfo!.isExplicit then
+          if let some h := headConst? type.bindingDomain! then
+            if heads.contains h then n := n + 1
+        type := type.bindingBody!
+      return n
+    let scored := cands.map fun c => (score c, c)
+    -- `qsort` is not stable; the index breaks ties by import order.
+    let indexed := scored.mapIdx fun i (s, c) => (s, i, c)
+    let sorted := indexed.qsort fun (s₁, i₁, _) (s₂, i₂, _) => s₁ > s₂ || (s₁ == s₂ && i₁ < i₂)
+    return sorted.map (·.2.2)
+
 private def librarySearch' (goal : MVarId)
     (tactic : List MVarId → MetaM (List MVarId))
     (allowFailure : MVarId → MetaM Bool)
@@ -367,7 +444,7 @@ private def librarySearch' (goal : MVarId)
           abortSpeculation
         librarySearchLemma cfg tactic allowFailure cand
     -- First pass: search with droppedKeys (excludes star-indexed lemmas)
-    let candidates ← librarySearchSymm libSearchFindDecls goal
+    let candidates ← shardCandidates (← librarySearchSymm libSearchFindDecls goal)
     match ← tryOnEach act candidates collectAll with
     | none => return none  -- Found a complete solution (only when collectAll = false)
     | some results =>
@@ -384,7 +461,8 @@ private def librarySearch' (goal : MVarId)
       let starLemmas ← getStarLemmas
       if starLemmas.isEmpty then return some results
       let mctx ← getMCtx
-      let starCandidates := starLemmas.map ((goal, mctx), ·)
+      let starCandidates ← shardCandidates (starLemmas.map ((goal, mctx), ·))
+      let starCandidates ← orderByHypotheses goal starCandidates
       match ← tryOnEach act starCandidates collectAll with
       | none => return none  -- Found complete solution from star lemmas
       | some starResults => return some (results ++ starResults)

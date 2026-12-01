@@ -622,8 +622,8 @@ lean_ctor_set(v___x_209_, 0, v___x_208_);
 lean_ctor_set(v___x_209_, 1, v___x_202_);
 v___x_210_ = lean_alloc_ctor(7, 2, 0);
 lean_ctor_set(v___x_210_, 0, v___x_209_);
-lean_ctor_set(v___x_210_, 1, v___y_196_);
-v___x_211_ = l_Lean_Linter_logLintIf___redArg(v_inst_179_, v_inst_180_, v_inst_181_, v_inst_182_, v_inst_183_, v___x_198_, v___y_194_, v___x_210_);
+lean_ctor_set(v___x_210_, 1, v___y_194_);
+v___x_211_ = l_Lean_Linter_logLintIf___redArg(v_inst_179_, v_inst_180_, v_inst_181_, v_inst_182_, v_inst_183_, v___x_198_, v___y_196_, v___x_210_);
 return v___x_211_;
 }
 v___jp_212_:
@@ -888,9 +888,9 @@ goto v_reusejp_277_;
 }
 v_reusejp_277_:
 {
-v___y_194_ = v_before_264_;
+v___y_194_ = v___y_213_;
 v___y_195_ = v___x_270_;
-v___y_196_ = v___y_213_;
+v___y_196_ = v_before_264_;
 v___y_197_ = v___x_278_;
 goto v___jp_193_;
 }
@@ -903,9 +903,9 @@ lean_dec(v___x_269_);
 lean_del_object(v___x_267_);
 lean_del_object(v___x_262_);
 v___x_281_ = lean_obj_once(&l_Lean_Elab_checkDeprecatedSyntax___redArg___lam__1___closed__17, &l_Lean_Elab_checkDeprecatedSyntax___redArg___lam__1___closed__17_once, _init_l_Lean_Elab_checkDeprecatedSyntax___redArg___lam__1___closed__17);
-v___y_194_ = v_before_264_;
+v___y_194_ = v___y_213_;
 v___y_195_ = v___x_270_;
-v___y_196_ = v___y_213_;
+v___y_196_ = v_before_264_;
 v___y_197_ = v___x_281_;
 goto v___jp_193_;
 }

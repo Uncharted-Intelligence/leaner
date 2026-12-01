@@ -2,6 +2,7 @@
 Copyright (c) 2020 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 prelude
@@ -25,11 +26,16 @@ inductive DischargeResult where
   | failedAssign
   deriving DecidableEq
 
+/-- Counts the side goals `simp` had to discharge: a discharger may read anything, so an attempt to apply a
+lemma is a function of its term and lemma only if it asked for none. -/
+builtin_initialize dischargeCallsRef : IO.Ref Nat ← IO.mkRef 0
+
 /--
 Wrapper for invoking `discharge?` method. It checks for maximum discharge depth, create trace nodes, and ensure
 the generated proof was successfully assigned to `x`.
 -/
 def discharge?' (thmId : Origin) (x : Expr) (type : Expr) : SimpM Bool := do
+  dischargeCallsRef.modify (· + 1)
   let r : DischargeResult ← withTraceNode `Meta.Tactic.simp.discharge (fun
       | .ok .proved       => return m!"{← ppOrigin thmId} discharge {checkEmoji}{indentExpr type}"
       | .ok .notProved    => return m!"{← ppOrigin thmId} discharge {crossEmoji}{indentExpr type}"
@@ -175,7 +181,7 @@ private def tryTheoremCore (lhs : Expr) (xs : Array Expr) (bis : Array BinderInf
       return none
     r.addExtraArgs extraArgs
 
-def tryTheoremWithExtraArgs? (e : Expr) (thm : SimpTheorem) (numExtraArgs : Nat) : SimpM (Option Result) :=
+private def tryTheoremWithExtraArgsCore (e : Expr) (thm : SimpTheorem) (numExtraArgs : Nat) : SimpM (Option Result) :=
   withNewMCtxDepth do
     let val  ← thm.getValue
     let type ← inferType val
@@ -183,6 +189,88 @@ def tryTheoremWithExtraArgs? (e : Expr) (thm : SimpTheorem) (numExtraArgs : Nat)
     let type ← whnf (← instantiateMVars type)
     let lhs := type.appFn!.appArg!
     tryTheoremCore lhs xs bis val type e thm numExtraArgs
+
+/-- What an attempt to apply a lemma to a term reads besides the two, the local declarations and the
+environment: the fields of the lemma that say how to apply it, and the configurations of `simp` and of the
+unifier around it. -/
+private structure RewriteSetting where
+  levelParams : Array Name
+  numExtraArgs : Nat
+  simpConfig : UInt64
+  extra : UInt64
+  rfl : Bool
+  backwardRfl : Bool
+  perm : Bool
+  implicitDefEqProofs : Bool
+  deriving BEq, Hashable
+
+/-- What applying a lemma to a term came to, `none` if it did not apply, with what the attempt read. -/
+private structure RememberedRewrite where
+  setting : RewriteSetting
+  reads : ObjectReads
+  result? : Option Result
+
+@[extern "lean_turbo_rewrite_memo_find"]
+private opaque rewriteMemoFind (e proof : @& Expr) (config extra : UInt64) (insts : @& LocalInstances)
+    (env : @& Environment) (opts : @& Options) : BaseIO (Option RememberedRewrite)
+
+@[extern "lean_turbo_rewrite_memo_store"]
+private opaque rewriteMemoStore (e proof : @& Expr) (config extra : UInt64) (insts : @& LocalInstances)
+    (env : @& Environment) (opts : @& Options) (value : @& RememberedRewrite) : BaseIO Bool
+
+private unsafe def sameEnvironmentUnsafe (a b : @& Environment) : Bool := ptrEq a b
+
+@[implemented_by sameEnvironmentUnsafe]
+private def sameEnvironment (_a _b : @& Environment) : Bool := false
+
+/-- Whether attempts are remembered: in a checked run that reports to no trace or diagnostics, where the
+unifier holds no closure and records nothing it unfolds. The options are read first: the bootstrap compiler
+interprets `simp`, and has none of the memo's natives. -/
+private def remembersRewrites : SimpM Bool := do
+  let opts ← getOptions
+  unless opts.get `synthInstance.sharedScope (0 : Nat) != 0 do return false
+  return !opts.hasTrace && (← readThe Meta.Context).keepsDefEqFailures && !(← isDiagnosticsEnabled)
+
+private def rewriteSetting (thm : SimpTheorem) (numExtraArgs : Nat) : SimpM RewriteSetting := do
+  let ctx ← readThe Simp.Context
+  return { levelParams := thm.levelParams, numExtraArgs, simpConfig := ctx.metaConfig.key,
+           extra := (← readThe Meta.Context).defEqFailureExtra, rfl := thm.rfl, backwardRfl := thm.backwardRfl,
+           perm := thm.perm, implicitDefEqProofs := ctx.config.implicitDefEqProofs }
+
+/-- What applying `thm` to `e` came to before, if everything the attempt read is still the same object. -/
+private def rememberedRewrite? (e : Expr) (thm : SimpTheorem) (setting : RewriteSetting) :
+    SimpM (Option (Option Result)) := do
+  let ctx ← readThe Meta.Context
+  let some memo ← rewriteMemoFind e thm.proof ctx.configKey (hash setting) ctx.localInstances (← getEnv) (← getOptions)
+    | return none
+  unless memo.setting == setting && memo.reads.holds ctx.lctx (← getMCtx) do return none
+  return some memo.result?
+
+/-- Remembers what applying `thm` to `e` came to, if the attempt asked no discharger and left the environment as
+it was. It then read the term, the lemma, the local instances, what these depend on, and `setting`, and a result
+is built from these alone. Nothing is kept if one of them holds a metavariable without an assignment, which
+could be assigned later. -/
+private def rememberRewrite (e : Expr) (thm : SimpTheorem) (setting : RewriteSetting) (env : Environment)
+    (discharges : Nat) (result? : Option Result) : SimpM Unit := do
+  unless discharges == (← dischargeCallsRef.get) && sameEnvironment env (← getEnv) do return
+  let ctx ← readThe Meta.Context
+  let seeds := #[e, thm.proof] ++ ctx.localInstances.map (·.fvar)
+  let some reads := readsOf? ctx.lctx (← getMCtx) seeds | return
+  discard <| rewriteMemoStore e thm.proof ctx.configKey (hash setting) ctx.localInstances env (← getOptions)
+    { setting, reads, result? }
+
+def tryTheoremWithExtraArgs? (e : Expr) (thm : SimpTheorem) (numExtraArgs : Nat) : SimpM (Option Result) := do
+  unless ← remembersRewrites do return ← tryTheoremWithExtraArgsCore e thm numExtraArgs
+  let setting ← rewriteSetting thm numExtraArgs
+  if let some remembered ← rememberedRewrite? e thm setting then
+    -- An attempt that applies the lemma records its use, and nothing else outside its result.
+    if remembered.isSome then recordSimpTheorem thm.origin
+    return remembered
+  let env ← getEnv
+  let discharges ← dischargeCallsRef.get
+  let r ← tryTheoremWithExtraArgsCore e thm numExtraArgs
+  rememberRewrite e thm setting env discharges r
+  return r
 
 def tryTheorem? (e : Expr) (thm : SimpTheorem) : SimpM (Option Result) := do
   withNewMCtxDepth do
@@ -573,7 +661,12 @@ where
     | .forallE _ d b _ => (d.isEq || d.isHEq || b.hasLooseBVar 0) && go b
     | _ => e.isFalse
 
+/-- Counts the times `simp` read hypotheses it was not given: the one way the outcome of `simp` depends on
+local declarations other than those of its terms and local instances. -/
+builtin_initialize simpLCtxReadsRef : IO.Ref Nat ← IO.mkRef 0
+
 private def dischargeUsingAssumption? (e : Expr) : SimpM (Option Expr) := do
+  simpLCtxReadsRef.modify (· + 1)
   let lctxInitIndices := (← readThe Simp.Context).lctxInitIndices
   let contextual := (← getConfig).contextual
   (← getLCtx).findDeclRevM? fun localDecl => do

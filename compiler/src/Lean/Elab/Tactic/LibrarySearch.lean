@@ -2,6 +2,7 @@
 Copyright (c) 2021-2024 Gabriel Ebner and Lean FRO. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Gabriel Ebner, Joe Hendrix, Kim Morrison
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 
@@ -37,8 +38,9 @@ def exact? (ref : Syntax) (config : Parser.Tactic.LibrarySearchConfig)
   let (_, goal) ← (← getMainGoal).intros
   goal.withContext do
     let required := (← (required.getD #[]).mapM getFVarId).toList.map .fvar
+    let cache : SolveByElim.ContextCache ← IO.mkRef #[]
     let tactic := fun goals =>
-      solveByElim required (exfalso := false) goals (maxDepth := 6) (grind := config.grind) (try? := config.try?)
+      solveByElimWith (some cache) required (exfalso := false) goals (maxDepth := 6) (grind := config.grind) (try? := config.try?)
     let allowFailure := fun g => do
       let g ← g.withContext (instantiateMVars (.mvar g))
       return required.all fun e => e.occurs g

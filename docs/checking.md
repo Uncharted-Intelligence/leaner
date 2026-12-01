@@ -1,0 +1,264 @@
+# Checking proofs from programs
+
+A program that checks proofs, such as a grader, a proof search or a training
+loop, talks to Leaner in JSON lines: it writes one request per line on Leaner's
+standard input and reads one verdict per line from its standard output. Leaner
+loads the imports once and checks every request against them, each in
+isolation. Its log goes to standard error.
+
+| command | for |
+|---|---|
+| `leaner serve` | checking proofs as they come, many at a time |
+| `leaner tactics` | proof search, one tactic at a time |
+| `leaner check --json` | a list of proofs, checked once |
+
+The [Python package](../python/README.md) runs these for you.
+
+These commands run Leaner's checking engine, `lean --turbo`, with the settings
+most uses need. The engine has more: a checker with prepared statements,
+snapshots of loaded imports, exported proof terms, and options for each part.
+This page describes the engine, so its examples call it directly: `leaner serve`
+is `lean --turbo --mode pool --stream`, `leaner tactics` is `lean --turbo --mode
+tactic`, and both take `--strict`. `lean --turbo --help` lists the options of the resident checker
+(described below), and `lean --turbo help` those of the pool, the tactic server
+and the other modes. Run the engine (`lean --turbo`, from the matching toolchain
+under `~/.leaner/toolchains/<version>/bin/lean` or `~/.leaner/current/bin/lean`)
+where `leaner` finds the imports, or set `LEAN_PATH` yourself
+(`lake env printenv LEAN_PATH` in a Mathlib project prints it).
+
+There are three ways to run the engine:
+
+| interface | command | for |
+|---|---|---|
+| resident checker | `lean --turbo --imports Mathlib` | a long-lived service with prepared statements; one supervised worker |
+| pool | `lean --turbo --mode pool --jobs N --imports Mathlib` | many proofs in parallel, as a batch or a stream |
+| tactic server | `lean --turbo --mode tactic --imports Mathlib` | proof search one tactic at a time |
+
+## Requests
+
+```json
+{"id": "p1", "target": "answer", "statement": "∀ n : Nat, n + 0 = n",
+ "cmd": "theorem answer (n : Nat) : n + 0 = n := by rfl"}
+```
+
+| field | | meaning |
+|---|---|---|
+| `id` | required | the request's name; its verdict carries it |
+| `cmd` | required | the candidate: Lean commands that should declare `target` |
+| `target` | required | the name of the theorem the candidate must declare |
+| `statement` | required | the type `target` must have, as a closed Lean term |
+| `header` | optional | trusted commands elaborated before the statement: `open`, `set_option`, `variable`, helper definitions |
+| `deadline_ms` | optional | stop the check after this much wall-clock time |
+| `metadata` | optional | caller-owned data ignored by the pool |
+
+The `header`, `statement` and `target` come from your dataset and are trusted.
+Only `cmd` is candidate text. Imports in a header must already be among the
+engine's `--imports`.
+
+The resident checker refuses unknown fields, so that a misspelled field cannot
+change what is checked. The pool ignores unknown top-level fields and logs a
+warning once per field name on standard error; put extra row data under
+`metadata` to keep stderr clean and catch typos like `deadlines_ms`.
+A pool request without an `id` is named `req-N` after its position.
+
+## Verdicts
+
+A verdict has `ok`, `errors`, `warnings`, the declarations the candidate added
+(`decls`), their axiom closure (`axioms`), `bad_axioms`, `used_sorry`, `canceled`,
+`timeout` and the time it took in milliseconds (`ms`). A pool's verdict also has
+`declared_axiom` and the time split into `t_setup`, `t_elab`, `t_decls` and
+`t_axioms`; the resident checker's has a `status` (`checked`, `timeout`,
+`canceled`, `worker-exited`, `invalid-request`, ...) and the `worker_pid`.
+
+`ok` is true when all of these hold:
+
+- the candidate parsed and elaborated without errors;
+- it declared `target`, which neither the imports nor the header had;
+- every declaration it added passed a fresh kernel check, its auxiliary
+  declarations included;
+- the target's type is the trusted statement, up to definitional equality and
+  the naming of universe parameters. Under a header with `variable`s, the
+  statement is closed over the variables it uses, as Lean closes a theorem
+  stated there;
+- under `--strict`, the candidate passed the strict policy and its axioms
+  are among `propext`, `Classical.choice` and `Quot.sound`.
+
+Without `--strict`, Leaner accepts what Lean accepts: `sorry` (reported as
+`used_sorry`), axioms the candidate declares (`declared_axiom`), and
+`native_decide`. A rejected verdict may have empty `decls` and `axioms`; that does
+not certify anything about a proof that was never completed.
+
+The engine writes exactly one verdict per request, also when a candidate
+crashes or hangs the worker that checks it: that request fails, and a spare takes
+the worker's place. Its exit status says whether the
+service ran to the end of its input, not whether the proofs passed.
+
+## The strict policy
+
+`--strict` restricts what candidate text may say to theorem statements and
+proofs. Refused, anywhere in the text, before anything of it runs:
+
+- commands other than `theorem`, `lemma`, `example`, plain `def` and `abbrev`,
+  `open`, `namespace`, `section`, `end`, `variable`, `universe` and comments:
+  `#eval`, `set_option`, `axiom`, `instance`, `macro`, `syntax`, attributes,
+  imports;
+- code execution (`run_tac`, `by_elab`, `include_str`, `unsafe`, `bv_decide`
+  and the like), budget changes (`set_option … in`, `sleep`), `sorry`, `admit`,
+  `stop`, `native_decide`, network tactics (`polyrith`, the `#search` family)
+  and search tactics (`exact?`, `apply?`, `rw?`, `hint` and every tactic ending
+  in `?`);
+- tactic options whose value Lean evaluates natively, unless the value is a
+  literal or a name the candidate did not declare.
+
+A refusal names its rule in the verdict's `policy` field: `command`,
+`attribute`, `code-execution`, `budget`, `unsound`, `network`, `search` or
+`option-value`. The header and a tactic server's `init` are trusted and not
+filtered.
+
+The policy is a syntax filter. It is not an operating-system sandbox: run text
+you do not trust inside one as well ([examples/sandbox/](../examples/sandbox/README.md)).
+
+## The resident checker
+
+```sh
+lean --turbo --imports Mathlib
+```
+
+prints `{"event":"ready",...}` once its imports are loaded, then answers each
+request as it comes. A supervisor process keeps one worker; a worker that crashes
+or does not stop in time is replaced, and the request it was checking is
+answered with `status: "worker-exited"` or `"timeout"`.
+
+Besides plain checks it keeps prepared statements:
+
+```json
+{"id":"goal","op":"prepare","target":"answer","statement":"base = 4","header":"def base : Nat := 4"}
+{"id":"try1","op":"check-prepared","handle":"<handle>","cmd":"theorem answer : base = 4 := rfl"}
+{"id":"try2","op":"check-proof","handle":"<handle>","proof":"by decide"}
+{"id":"done","op":"drop","handle":"<handle>"}
+{"id":"clear","op":"reset"}
+```
+
+`prepare` elaborates the header and statement once and returns a `handle`.
+`check-prepared` checks a whole candidate command against it; `check-proof`
+checks a single proof term or tactic block against the statement, which must then
+prove the statement in full, introducing its variables itself. A candidate
+already checked against a handle is answered from a cache (`cached: true`).
+Handles belong to one worker: a replaced worker answers `invalid-handle` for the
+old ones. `--max-prepared N` (default 64) bounds how many are kept.
+
+| flag | default | meaning |
+|---|---|---|
+| `--timeout-ms N` | 60000 | per-request limit; past it the worker is asked to stop the check |
+| `--cancel-grace-ms N` | 3000 | how long a worker may take to stop before it is killed and replaced |
+| `--deadline-ms N` | none | default `deadline_ms` for every request |
+| `--heartbeats N` | 200000 | elaboration budget per command |
+
+## The pool
+
+```sh
+lean --turbo --mode pool --jobs 16 --imports Mathlib < requests.jsonl > verdicts.jsonl
+```
+
+The pool imports once, then forks `--jobs` workers that share the imported
+state, and answers in completion order. Without `--stream` it reads the whole
+input first and plans the batch: identical requests are checked once, and the
+largest requests go first. With `--stream` it dispatches each request as it
+arrives and stays up until its input ends.
+
+A worker that crashes or exceeds `--timeout` seconds is replaced by a spare;
+`--spares N` (default `max(2, jobs / 2)`) is how many replacements a run may use,
+and spares beyond the first round are forked only when needed. Once the spares
+are used up, a worker that dies is not replaced: the requests queued for it fail,
+and when no worker is left the pool answers the rest with `not attempted (all
+workers exhausted)` and exits with status 1. For a long stream of untrusted
+candidates, give a generous `--spares`, and prefer `deadline_ms`, which stops a
+check without losing its worker, to `--timeout`. A request whose
+worker died is answered with an error, not retried. Requests of one statement
+queue with the same worker, which keeps the statement prepared; idle workers take
+work from the others.
+
+A streaming pool also takes:
+
+```json
+{"id":"r","op":"race","alternatives":["theorem t : ... := by simp", "theorem t : ... := by omega"],
+ "target":"t","statement":"...","deadline_ms":5000}
+{"op":"cancel","id":"r"}
+```
+
+A race checks its alternatives on different workers at once; the first to pass
+is its verdict (`alternative` names it), and the others are cancelled. `cancel`
+stops a queued or running request, which is answered with `canceled: true`.
+
+| flag | default | meaning |
+|---|---|---|
+| `--jobs N` | 2 | workers |
+| `--spares N` | `max(2, jobs / 2)` | replacements for workers that die |
+| `--timeout S` | 60 | hard wall-clock limit per check, in seconds; the worker is replaced; 0 for none |
+| `--deadline-ms N` | none | default `deadline_ms`; the worker stops the check and goes on |
+| `--heartbeats N` | 200000 | elaboration budget per command; 0 for none |
+| `--mem-mb N` | none | address-space limit per worker; not enforced on macOS |
+| `--stream` | off | dispatch requests as they arrive |
+| `--strict` | off | the strict policy |
+
+`--mode fork` forks a fresh process per request and `--mode inline` checks in the
+engine's own process; both answer in request order and exist for comparison and
+diagnosis.
+
+## Deadlines and cancellation
+
+A deadline or a cancellation stops a check at its next interruption point, the
+places where Lean already checks for heartbeats, usually within milliseconds. The
+worker answers with `timeout: true` or `canceled: true` and keeps its prepared
+statements and caches. A check that never reaches an interruption point, such as
+native code in a loop, is stopped by `--timeout`, which replaces the worker.
+
+Time the worker spends building something it keeps for later requests, such as a
+statement's trusted context or the library-search index, is not charged to the
+request that needed it.
+
+`turbo_time_limit ms tac` is a tactic that fails once `ms` milliseconds have
+passed, so that `first | turbo_time_limit 2000 nlinarith | linarith` moves on.
+
+## The tactic server
+
+```sh
+lean --turbo --mode tactic --imports Mathlib
+```
+
+```json
+{"id":"1","op":"init","decl":"theorem t (a b : Nat) (h : a ≤ b) : a + 1 ≤ b + 1 := by","preamble":"open Nat"}
+{"id":"2","op":"apply","state":0,"tactic":"omega","timeout_ms":2000}
+{"id":"3","op":"apply_many","state":0,"tactics":["simp","omega","exact succ_le_succ h"]}
+{"id":"4","op":"drop","state":0}
+```
+
+`init` opens a proof state from a trusted declaration and `preamble`; `apply`
+and `apply_many` apply candidate tactics to a state and return new states, which
+are immutable, so a search can come back to any of them. A state's answer has
+`goals`, `n_goals` and `done`, and once no goals are left, `proved`: the finished
+term passed the kernel and its axioms satisfy the policy. Count `proved`, not
+`done`: `sorry` closes every goal. Without `--strict` a proof by `sorry` is
+reported as `proved` with `used_sorry: true`, as Lean compiles it with a warning;
+under `--strict` the step is refused.
+
+A step may carry its own `heartbeats` and `timeout_ms`. A step that does not stop
+within a second of its timeout ends the server with exit status 124, and its
+states are lost; the Python client restarts it. `--isolate-tactics` runs each
+candidate in a forked process, so that a crash costs the candidate and not the
+server's states. `--tactic-lanes N` (up to 4) runs the candidates of
+`apply_many` concurrently. `drop` releases a state, `reset` all of them, and
+`stats` reports the server's counters.
+
+## Other modes
+
+- `--mode kernel` checks pre-elaborated terms in a JSON wire format against a
+  trusted expected type, without the elaborator; `--mode encode` produces that
+  format.
+- `--export-terms DIR` writes each accepted request's declarations, and
+  `--mode replay --export-terms DIR` checks them again with the kernel alone.
+- `--export-delta DIR --delta-base-id ID` writes each accepted request's
+  declarations in the `lean4export` format for an independent kernel, and
+  `--export-statements DIR` the trusted statements to check them against.
+- `lean --turbo regular`, `elaborated` and `graph` validate a single file or
+  term from the command line and exit 0 only if every declaration validated.

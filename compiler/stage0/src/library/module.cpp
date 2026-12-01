@@ -8,6 +8,8 @@ Authors: Leonardo de Moura, Gabriel Ebner, Sebastian Ullrich
 */
 #include <unordered_map>
 #include <vector>
+#include <thread>
+#include <atomic>
 #include <utility>
 #include <string>
 #include <sstream>
@@ -255,9 +257,16 @@ static std::vector<std::pair<size_t, ptrdiff_t>> read_lib_table_from_buffer(char
                 break;
             }
         }
-        if (!found)
+        if (!found) {
+            std::string path = id.substr(0, id.find('|'));
+            for (lib_info const & lib : current_libs) {
+                if (lib.id.substr(0, lib.id.find('|')) == path)
+                    throw exception((sstream() << "library '" << path
+                                               << "' changed since the snapshot was saved").str());
+            }
             throw exception((sstream() << "library required for closure relocation is not loaded "
                                           "in this process: '" << id << "'").str());
+        }
         ptrdiff_t delta = static_cast<ptrdiff_t>(new_base) - static_cast<ptrdiff_t>(old_base);
         relocs.push_back({old_base, delta});
     }
@@ -265,9 +274,27 @@ static std::vector<std::pair<size_t, ptrdiff_t>> read_lib_table_from_buffer(char
     return relocs;
 }
 
+// Parses a v3 trailer at `p` (`num_closure_offsets` first): data-relative closure `m_fun` offsets
+// and the library relocations against this process.
+static void read_v3_trailer(char const * p, std::vector<size_t> & closure_offsets,
+                            std::vector<std::pair<size_t, ptrdiff_t>> & lib_relocs) {
+    uint32_t num_closure_offsets;
+    memcpy(&num_closure_offsets, p, sizeof(num_closure_offsets));
+    p += sizeof(num_closure_offsets);
+    if (num_closure_offsets == 0) return;
+    closure_offsets.reserve(num_closure_offsets);
+    for (uint32_t i = 0; i < num_closure_offsets; i++) {
+        uint64_t off;
+        memcpy(&off, p, sizeof(off));
+        p += sizeof(off);
+        closure_offsets.push_back(static_cast<size_t>(off));
+    }
+    lib_relocs = read_lib_table_from_buffer(p);
+}
+
 extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_obj_arg mod, b_obj_arg odata,
                                                            b_obj_arg odep_regions, obj_arg oprev,
-                                                           uint8 allow_closures_u8, object *) {
+                                                           uint8 allow_closures_u8, b_obj_arg ofirst, object *) {
     // `mmap` addresses must be page-aligned. The default (non-huge) page size on x86-64 is 4KB;
     // `MapViewOfFileEx` addresses must be aligned to the "memory allocation granularity" (64KB).
     const size_t ALIGN = 1LL<<16;
@@ -287,10 +314,12 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
         // 64-bit output.
         size_t base_addr = name(mod, true).hash();
         // x86-64 user space is currently limited to the lower 47 bits
-        // (https://en.wikipedia.org/wiki/X86-64#Virtual_address_space_details).
-        // On Linux at least, the stack grows down from ~0x7fff... followed by shared libraries,
-        // so reserve a bit of space for them (0x7fff...-0x7f00... = 1TB).
-        base_addr = base_addr % 0x7f0000000000;
+        // (https://en.wikipedia.org/wiki/X86-64#Virtual_address_space_details). Keep out of the
+        // ranges other allocators hand out, where a region could not be mapped in place: mimalloc
+        // hints its arenas into [2 TiB, 30 TiB), PIE executables and `brk` heaps land around 85 to
+        // 101 TiB, and with full ASLR Linux places thread stacks and libraries top-down from as low
+        // as 112 TiB. [32 TiB, 80 TiB) is free of all three.
+        base_addr = 0x200000000000 + base_addr % 0x300000000000;
         base_addr = base_addr & ~(ALIGN - 1);
         std::vector<region_view> dep_regions = extract_dep_regions(odep_regions);
         cs_obj = object_ref(mk_compactor(reinterpret_cast<void *>(base_addr),
@@ -331,7 +360,7 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
             strncpy(header.githash, LEAN_GITHASH, sizeof(header.githash));
             out.write(reinterpret_cast<char *>(&header), sizeof(header));
 
-            compactor(odata);
+            compactor(odata, ofirst);
             out.write(static_cast<char const *>(compactor.data()) + file_offset + sizeof(olean_header),
                       compactor.size() - file_offset - sizeof(olean_header));
         } else {
@@ -357,7 +386,7 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
             // serialized, so it is written just below.
             compactor.alloc(sizeof(size_t));
 
-            compactor(odata);
+            compactor(odata, ofirst);
 
             size_t data_offset = file_offset + sizeof(olean_header) + sizeof(size_t);
             size_t data_size = compactor.size() - data_offset;
@@ -449,7 +478,32 @@ static object * mk_compacted_region(b_obj_arg ofname, object * root,
 // root to be interpreted as — the C side does no type checking and the caller is responsible for
 // using a type compatible with what was saved (see `CompactedRegion.read`).
 // Supports both `v2` and `v3` formats.
-extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_obj_arg odep_regions, object *) {
+#if !defined(LEAN_WINDOWS)
+/* Reads `size` bytes at offset 0 of `fd` into `buffer` on up to eight threads: a multi-gigabyte
+   image comes out of the page cache several times faster than one `read` loop manages. */
+static bool read_parallel(int fd, char * buffer, size_t size) {
+    const size_t MIN_CHUNK = 64 << 20;
+    size_t threads = std::max<size_t>(1, std::min<size_t>(8, size / MIN_CHUNK));
+    std::vector<std::thread> workers;
+    std::atomic<bool> ok(true);
+    size_t chunk = (size + threads - 1) / threads;
+    for (size_t t = 0; t < threads; t++) {
+        workers.emplace_back([&, t]() {
+            size_t begin = t * chunk, end = std::min(size, begin + chunk);
+            while (begin < end) {
+                ssize_t n = pread(fd, buffer + begin, end - begin, begin);
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) { ok = false; return; }
+                begin += n;
+            }
+        });
+    }
+    for (std::thread & w : workers) w.join();
+    return ok;
+}
+#endif
+
+static object * compacted_region_read(b_obj_arg ofname, b_obj_arg odep_regions, bool in_memory) {
     std::string olean_fn(lean_string_cstr(ofname));
     try {
         std::vector<region_view> dep_regions = extract_dep_regions(odep_regions);
@@ -467,6 +521,10 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
 #else
         file_descriptor fd(open(olean_fn.c_str(), O_RDONLY));
         if (!fd) {
+            // A missing file is a typed error so callers can probe optional artifacts with the
+            // read itself instead of a separate existence check.
+            if (errno == ENOENT)
+                return io_result_mk_error(decode_io_error(errno, ofname));
             return io_result_mk_error((sstream() << "failed to open file '" << olean_fn << "': " << strerror(errno)).str());
         }
 #endif
@@ -538,6 +596,24 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
             if (buffer != MAP_FAILED) munmap(buffer, size);
             buffer = nullptr;
         }
+        // `in_memory`: the region's bytes are read into anonymous memory at the saved address
+        // instead of mapping the file. Every page is then resident and private before any worker
+        // forks, and on Linux the range is advised for transparent huge pages: no first-touch
+        // faults and far fewer TLB misses while checking, for a load that reads the whole file.
+        if (is_mmap && in_memory) {
+            munmap(buffer, size);
+            buffer = static_cast<char *>(mmap(base_addr, size, PROT_READ | PROT_WRITE,
+                mmap_flags | MAP_ANONYMOUS, -1, 0));
+            if (buffer == MAP_FAILED || buffer != base_addr) {
+                return io_result_mk_error((sstream() << "failed to reserve memory for '" << olean_fn << "'").str());
+            }
+#ifdef MADV_HUGEPAGE
+            madvise(buffer, size, MADV_HUGEPAGE);
+#endif
+            if (!read_parallel(fd.get(), buffer, size)) {
+                return io_result_mk_error((sstream() << "failed to read '" << olean_fn << "'").str());
+            }
+        }
 #endif
 #endif
 
@@ -584,22 +660,11 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
             memcpy(&data_size, buffer + sizeof(olean_header), sizeof(data_size));
             data_section_off = sizeof(olean_header) + sizeof(size_t);
             data_section_sz = data_size;
-            char const * p = buffer + data_section_off + data_size;
-            uint32_t num_closure_offsets;
-            memcpy(&num_closure_offsets, p, sizeof(num_closure_offsets));
-            p += sizeof(num_closure_offsets);
-            if (num_closure_offsets > 0) {
-                closure_offsets.reserve(num_closure_offsets);
-                for (uint32_t i = 0; i < num_closure_offsets; i++) {
-                    uint64_t off;
-                    memcpy(&off, p, sizeof(off));
-                    p += sizeof(off);
-                    closure_offsets.push_back(static_cast<size_t>(off));
-                }
-                lib_relocs = read_lib_table_from_buffer(p);
-            }
+            read_v3_trailer(buffer + data_section_off + data_size, closure_offsets, lib_relocs);
         }
 
+        // Prefetching only pays off for mapped files: a read-in buffer is already resident.
+        register_compacted_region(buffer, size, is_mmap);
         region_reader reader(
             data_section_sz, buffer + data_section_off,
             base_addr + data_section_off,
@@ -618,6 +683,20 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
     }
 }
 
+extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_obj_arg odep_regions, object *) {
+    return compacted_region_read(ofname, odep_regions, false);
+}
+
+// Implements `Lean.CompactedRegion.readInMemory`: like `read`, with the region copied into
+// anonymous memory at its saved address (see `in_memory` above).
+extern "C" LEAN_EXPORT object * lean_compacted_region_read_in_memory(b_obj_arg ofname, b_obj_arg odep_regions, object *) {
+#if defined(LEAN_WINDOWS)
+    return compacted_region_read(ofname, odep_regions, false);
+#else
+    return compacted_region_read(ofname, odep_regions, true);
+#endif
+}
+
 extern "C" LEAN_EXPORT obj_res lean_compacted_region_free(obj_arg region, object *) {
     char * buffer = region_buffer(region);
     size_t full_sz = region_size(region);
@@ -628,6 +707,7 @@ extern "C" LEAN_EXPORT obj_res lean_compacted_region_free(obj_arg region, object
     // refcount-free buffer object, so it needs no decrement.
     lean_ctor_set(region, 1, lean_box(0));
     lean_dec_ref(region);
+    unregister_compacted_region(buffer, full_sz);
     if (is_mmap) {
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer)
@@ -644,5 +724,188 @@ extern "C" LEAN_EXPORT obj_res lean_compacted_region_free(obj_arg region, object
     }
     return lean_io_result_mk_ok(lean_box(0));
 }
+
+#if !defined(LEAN_WINDOWS)
+namespace {
+/* One region file of a snapshot image: a dependency `.olean` part or the snapshot itself. */
+struct image_part {
+    std::string path;
+    uint8_t     version = 2;
+    size_t      base_addr = 0;  // saved address of the file start
+    size_t      data_off = 0;   // file offset of the data section; its first word is the root
+    size_t      data_size = 0;
+    size_t      image_off = 0;  // offset of the data section's copy within the image data
+    std::vector<size_t> closure_offsets;
+    std::vector<std::pair<size_t, ptrdiff_t>> lib_relocs;
+};
+
+/* Reads `p.path`'s header and, for a v3 file, its trailer. */
+static void read_image_part_header(image_part & p) {
+    file_descriptor fd(open(p.path.c_str(), O_RDONLY));
+    if (!fd) throw exception((sstream() << "failed to open '" << p.path << "': " << strerror(errno)).str());
+    struct stat st;
+    if (fstat(fd.get(), &st) == -1) throw exception((sstream() << "failed to stat '" << p.path << "'").str());
+    olean_header default_header = {}, header;
+    if (readn(fd.get(), &header, sizeof(header)) != static_cast<ssize_t>(sizeof(header))
+        || memcmp(header.marker, default_header.marker, sizeof(header.marker)) != 0
+        || (header.version != 2 && header.version != 3))
+        throw exception((sstream() << "'" << p.path << "' is not a compacted region file").str());
+    p.version = header.version;
+    p.base_addr = header.base_addr;
+    size_t size = st.st_size;
+    if (header.version == 2) {
+        p.data_off = sizeof(olean_header);
+        p.data_size = size - p.data_off;
+        return;
+    }
+    size_t data_size;
+    if (readn(fd.get(), &data_size, sizeof(data_size)) != static_cast<ssize_t>(sizeof(data_size)))
+        throw exception((sstream() << "failed to read '" << p.path << "'").str());
+    p.data_off = sizeof(olean_header) + sizeof(size_t);
+    p.data_size = data_size;
+    size_t trailer_off = p.data_off + data_size;
+    std::vector<char> trailer(size - trailer_off);
+    if (lseek(fd.get(), trailer_off, SEEK_SET) == -1
+        || readn(fd.get(), trailer.data(), trailer.size()) != static_cast<ssize_t>(trailer.size()))
+        throw exception((sstream() << "failed to read '" << p.path << "'").str());
+    read_v3_trailer(trailer.data(), p.closure_offsets, p.lib_relocs);
+}
+
+/* Copies `p`'s data section to `dst` and relocates it there, resolving pointers into `deps`.
+   Returns the relocated root. */
+static object * place_image_part(image_part const & p, char * dst, std::vector<region_view> const & deps) {
+    file_descriptor fd(open(p.path.c_str(), O_RDONLY));
+    if (!fd || lseek(fd.get(), p.data_off, SEEK_SET) == -1
+        || readn(fd.get(), dst, p.data_size) != static_cast<ssize_t>(p.data_size))
+        throw exception((sstream() << "failed to read '" << p.path << "'").str());
+    region_reader reader(p.data_size, dst, reinterpret_cast<void *>(p.base_addr + p.data_off),
+                         deps, p.lib_relocs, p.closure_offsets);
+    object * root = reader.read();
+    // The part's root word is not an object; an empty constructor keeps the data a plain object
+    // sequence, which the reader's relocation walk needs.
+    lean_set_non_heap_header(reinterpret_cast<lean_object *>(dst), sizeof(lean_object), 0, 0);
+    return root;
+}
+
+/* Reserves `size` bytes at a fixed address derived from `seed`, in the band no allocator uses
+   (see `lean_compacted_region_save`). */
+static char * reserve_image_arena(size_t seed, size_t size) {
+    const size_t ALIGN = 1ULL << 16;
+    size_t base = 0x200000000000ULL + (seed % 0x300000000000ULL) / ALIGN * ALIGN;
+    for (unsigned attempt = 0; attempt < 64; attempt++, base += 0x10000000000ULL) {
+        int flags = MAP_PRIVATE | MAP_ANONYMOUS
+#ifdef MAP_FIXED_NOREPLACE
+            | MAP_FIXED_NOREPLACE
+#endif
+            ;
+        void * r = mmap(reinterpret_cast<void *>(base), size, PROT_READ | PROT_WRITE, flags, -1, 0);
+        if (r == reinterpret_cast<void *>(base)) return static_cast<char *>(r);
+        if (r != MAP_FAILED) munmap(r, size);
+    }
+    throw exception("could not reserve an address range for the snapshot image");
+}
+}
+
+/* Implements `Lean.Elab.packSnapshotImage`: rebases every region file of `ogroups` (each inner
+   array a dependency chain, in load order) and then the snapshot `osnapshot`, which depends on all
+   of them, into one v3 region file at `oimage`. The image maps with a single `mmap` and, at its
+   saved address, without a fixup walk. Its data stays a valid object sequence, so the ordinary
+   reader can still relocate it when that address is taken. */
+extern "C" LEAN_EXPORT object * lean_pack_snapshot_image(b_obj_arg oimage, b_obj_arg osnapshot,
+                                                         b_obj_arg ogroups, object *) {
+    std::string image_fn(lean_string_cstr(oimage));
+    try {
+        std::vector<std::vector<image_part>> groups;
+        for (size_t g = 0; g < lean_array_size(ogroups); g++) {
+            b_obj_arg og = lean_array_get_core(ogroups, g);
+            groups.emplace_back();
+            for (size_t i = 0; i < lean_array_size(og); i++) {
+                image_part p;
+                p.path = lean_string_cstr(lean_array_get_core(og, i));
+                read_image_part_header(p);
+                groups.back().push_back(std::move(p));
+            }
+        }
+        image_part snapshot;
+        snapshot.path = lean_string_cstr(osnapshot);
+        read_image_part_header(snapshot);
+        // Layout: the image root word, then every data section at an 8-byte boundary.
+        size_t data_total = sizeof(object *);
+        auto place = [&](image_part & p) {
+            data_total = (data_total + 7) & ~size_t(7);
+            p.image_off = data_total;
+            data_total += p.data_size;
+        };
+        for (auto & g : groups) for (auto & p : g) place(p);
+        place(snapshot);
+        const size_t header_size = sizeof(olean_header) + sizeof(size_t);
+        size_t map_size = (header_size + data_total + 0xffff) & ~size_t(0xffff);
+        char * arena = reserve_image_arena(hash_str(image_fn.size(), reinterpret_cast<unsigned char const *>(image_fn.data()), 11), map_size);
+        char * data = arena + header_size;
+        std::vector<region_view> all_views;
+        for (auto & g : groups) {
+            std::vector<region_view> deps;
+            for (auto & p : g) {
+                place_image_part(p, data + p.image_off, deps);
+                region_view v{data + p.image_off, p.data_size,
+                              reinterpret_cast<void *>(p.base_addr + p.data_off)};
+                deps.push_back(v);
+                all_views.push_back(v);
+            }
+        }
+        object * root = place_image_part(snapshot, data + snapshot.image_off, all_views);
+        *reinterpret_cast<object **>(data) = root;
+        std::vector<uint64_t> closure_offsets;
+        for (auto & g : groups)
+            for (auto & p : g)
+                for (size_t off : p.closure_offsets) closure_offsets.push_back(p.image_off + off);
+        for (size_t off : snapshot.closure_offsets) closure_offsets.push_back(snapshot.image_off + off);
+        // The libraries whose code the image's closures point into, at this process's addresses.
+        std::vector<lib_info> libs = get_loaded_libs(), used;
+        std::vector<bool> is_used(libs.size(), false);
+        for (uint64_t off : closure_offsets) {
+            size_t fn = reinterpret_cast<size_t>(*reinterpret_cast<void **>(data + off));
+            std::vector<lib_info>::iterator it = std::upper_bound(libs.begin(), libs.end(), fn,
+                [](size_t a, lib_info const & l) { return a < l.base_addr; });
+            if (it == libs.begin()) throw exception("closure function pointer does not belong to any loaded library");
+            is_used[(it - 1) - libs.begin()] = true;
+        }
+        for (size_t i = 0; i < libs.size(); i++) if (is_used[i]) used.push_back(libs[i]);
+
+        std::string tmp_fn = image_fn + ".tmp." + std::to_string(getpid());
+        {
+            std::ofstream out(tmp_fn, std::ios_base::binary);
+            olean_header header = {};
+            header.version = 3;
+            header.base_addr = reinterpret_cast<size_t>(arena);
+            strncpy(header.lean_version, get_short_version_string().c_str(), sizeof(header.lean_version));
+            strncpy(header.githash, LEAN_GITHASH, sizeof(header.githash));
+            out.write(reinterpret_cast<char *>(&header), sizeof(header));
+            out.write(reinterpret_cast<char const *>(&data_total), sizeof(data_total));
+            out.write(data, data_total);
+            uint32_t n = closure_offsets.size();
+            out.write(reinterpret_cast<char const *>(&n), sizeof(n));
+            if (n) out.write(reinterpret_cast<char const *>(closure_offsets.data()), n * sizeof(uint64_t));
+            write_lib_table(out, used);
+            out.close();
+            if (out.fail()) {
+                std::remove(tmp_fn.c_str());
+                throw exception("failed to write the image file");
+            }
+        }
+        munmap(arena, map_size);
+        if (std::rename(tmp_fn.c_str(), image_fn.c_str()) != 0)
+            throw exception((sstream() << "failed to rename '" << tmp_fn << "': " << strerror(errno)).str());
+        return io_result_mk_ok(box(0));
+    } catch (exception & ex) {
+        return io_result_mk_error((sstream() << "failed to pack '" << image_fn << "': " << ex.what()).str());
+    }
+}
+#else
+extern "C" LEAN_EXPORT object * lean_pack_snapshot_image(b_obj_arg oimage, b_obj_arg, b_obj_arg, object *) {
+    return io_result_mk_error((sstream() << "failed to pack '" << lean_string_cstr(oimage)
+                                         << "': snapshot images are not supported on Windows").str());
+}
+#endif
 
 }

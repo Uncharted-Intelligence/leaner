@@ -2,6 +2,7 @@
 Copyright (c) 2019 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 
@@ -851,7 +852,8 @@ mutual
           let unfoldDefault (_ : Unit) : MetaM (Option Expr) :=
             unfoldDefault fInfo fLvls e
           if smartUnfolding.get (← getOptions) then
-            match ((← getEnv).find? (skipRealize := true) (mkSmartUnfoldingNameFor fInfo.name)) with
+            match ← findRemembered? smartUnfoldingLookup fInfo.name
+                (·.find? (skipRealize := true) (mkSmartUnfoldingNameFor fInfo.name)) with
             | some fAuxInfo@(.defnInfo _) =>
               -- We use `preserveMData := true` to make sure the smart unfolding annotation are not erased in an over-application.
               deltaBetaDefinition fAuxInfo fLvls e.getAppRevArgs (preserveMData := true) (fun _ => pure none) fun e₁ => do
@@ -1055,23 +1057,98 @@ private def cache (useCache : Bool) (e r : Expr) : MetaM Expr := do
     modify fun s => { s with cache.whnf := s.cache.whnf.insert key r }
   return r
 
+private unsafe def sameObjectUnsafe {α : Type} (a b : α) : Bool := ptrEq a b
+
+@[implemented_by sameObjectUnsafe]
+private def sameObject {α : Type} (_a _b : α) : Bool := false
+
+/-- Retaining every context object makes identity comparisons valid across backtracking,
+concurrent elaboration, and allocator address reuse. No field is added to `Meta.Cache`, whose
+layout is shared with separately compiled metaprograms. -/
+private structure OpenWhnfCache where
+  lctx : LocalContext
+  mctx : MetavarContext
+  env : Environment
+  options : Options
+  localInstances : LocalInstances
+  configKey : UInt64
+  synthPendingDepth : Nat
+  univApprox : Bool
+  inTypeClassResolution : Bool
+  entries : WhnfCache := {}
+  size : Nat := 0
+
+private builtin_initialize openWhnfCacheRef : IO.Ref (Option OpenWhnfCache) ← IO.mkRef none
+
+register_builtin_option whnf.openTermCache : Bool := {
+  defValue := false
+  descr := "cache pure weak-head reductions of open terms in their exact elaboration context"
+}
+
+private def useOpenWhnfCache (e : Expr) : MetaM Bool := do
+  let ctx ← read
+  return e.hasFVar && !e.hasExprMVar && !ctx.trackZetaDelta && ctx.zetaDeltaSet.isEmpty &&
+    !ctx.hasCustomCanUnfoldPredicate && (← getPostponed).isEmpty &&
+    whnf.openTermCache.get (← getOptions)
+
+private def openWhnfContext : MetaM OpenWhnfCache := do
+  let ctx ← read
+  return {
+    lctx := ctx.lctx, mctx := ← getMCtx, env := ← getEnv, options := ← getOptions,
+    localInstances := ctx.localInstances, configKey := ctx.configKey,
+    synthPendingDepth := ctx.synthPendingDepth, univApprox := ctx.univApprox,
+    inTypeClassResolution := ctx.inTypeClassResolution }
+
+private def OpenWhnfCache.sameContext (a b : OpenWhnfCache) : Bool :=
+  sameObject a.lctx b.lctx && sameObject a.mctx b.mctx && sameObject a.env b.env &&
+  sameObject a.options b.options && sameObject a.localInstances b.localInstances &&
+  a.configKey == b.configKey && a.synthPendingDepth == b.synthPendingDepth &&
+  a.univApprox == b.univApprox && a.inTypeClassResolution == b.inTypeClassResolution
+
+private def OpenWhnfCache.matchesCurrent (a : OpenWhnfCache) : MetaM Bool := do
+  let ctx ← read
+  return sameObject a.lctx ctx.lctx && sameObject a.mctx (← getMCtx) &&
+    sameObject a.env (← getEnv) && sameObject a.options (← getOptions) &&
+    sameObject a.localInstances ctx.localInstances && a.configKey == ctx.configKey &&
+    a.synthPendingDepth == ctx.synthPendingDepth && a.univApprox == ctx.univApprox &&
+    a.inTypeClassResolution == ctx.inTypeClassResolution
+
+private def withWhnfCache (e : Expr) (k : MetaM Expr) : MetaM Expr := do
+  let useCache ← useWHNFCache e
+  if useCache then
+    if let some r ← cached? true e then return r
+    return ← cache true e (← k)
+  unless ← useOpenWhnfCache e do return ← k
+  let key ← mkExprConfigCacheKey e
+  if let some c ← openWhnfCacheRef.get then
+    if ← c.matchesCurrent then
+      if let some r := c.entries.find? key then return r
+  let context ← openWhnfContext
+  let r ← k
+  -- Reduction may synthesize instances, compress assignments, or postpone constraints.
+  -- Only pure reductions can be reused without replaying those effects.
+  if (← useOpenWhnfCache e) && (← context.matchesCurrent) then
+    openWhnfCacheRef.modify fun cached =>
+      let table := match cached with
+        | some table => if table.sameContext context && table.size < 1024 then table else context
+        | none => context
+      some { table with entries := table.entries.insert key r, size := table.size + 1 }
+  return r
+
 set_option compiler.ignoreBorrowAnnotation true in
 @[export lean_whnf]
 partial def whnfImp (e : Expr) : MetaM Expr :=
   withIncRecDepth <| whnfEasyCases e fun e => do
-    let useCache ← useWHNFCache e
-    match (← cached? useCache e) with
-    | some e' => pure e'
-    | none    =>
+    withWhnfCache e do
       withTraceNode `Meta.whnf (fun _ => return m!"Non-easy whnf: {e}") do
         checkSystem "whnf"
         let e' ← whnfCore e
         match (← reduceNat? e') with
-        | some v => cache useCache e v
+        | some v => pure v
         | none   =>
           match (← unfoldDefinition? e') with
-          | some e'' => cache useCache e (← whnfImp e'')
-          | none => cache useCache e e'
+          | some e'' => whnfImp e''
+          | none => pure e'
 
 /-- If `e` is a projection function that satisfies `p`, then reduce it -/
 def reduceProjOf? (e : Expr) (p : Name → Bool) : MetaM (Option Expr) := do

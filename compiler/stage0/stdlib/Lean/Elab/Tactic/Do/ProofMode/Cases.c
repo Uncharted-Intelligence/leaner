@@ -2002,9 +2002,9 @@ lean_object* v___y_541_ = _args[15];
 lean_object* v___y_542_ = _args[16];
 _start:
 {
-uint8_t v___x_2309__boxed_543_; lean_object* v_res_544_; 
-v___x_2309__boxed_543_ = lean_unbox(v___x_529_);
-v_res_544_ = l_Lean_Elab_Tactic_Do_ProofMode_mCasesExists___redArg___lam__0(v___x_526_, v_snd_527_, v_k_528_, v___x_2309__boxed_543_, v___x_530_, v___x_531_, v___x_532_, v___x_533_, v___x_534_, v___x_535_, v_H_536_, v_x_537_, v___y_538_, v___y_539_, v___y_540_, v___y_541_);
+uint8_t v___x_2258__boxed_543_; lean_object* v_res_544_; 
+v___x_2258__boxed_543_ = lean_unbox(v___x_529_);
+v_res_544_ = l_Lean_Elab_Tactic_Do_ProofMode_mCasesExists___redArg___lam__0(v___x_526_, v_snd_527_, v_k_528_, v___x_2258__boxed_543_, v___x_530_, v___x_531_, v___x_532_, v___x_533_, v___x_534_, v___x_535_, v_H_536_, v_x_537_, v___y_538_, v___y_539_, v___y_540_, v___y_541_);
 lean_dec(v___y_541_);
 lean_dec_ref(v___y_540_);
 lean_dec(v___y_539_);

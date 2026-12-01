@@ -2,6 +2,7 @@
 Copyright (c) 2017 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Gabriel Ebner, Sebastian Ullrich, Mac Malone, Siddharth Bhat
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 
@@ -26,9 +27,10 @@ open Lean hiding SearchPath
 
 namespace Lake
 
-public def compileLeanModule
+public def compileLeanModuleWithSetupJson
   (leanFile relLeanFile : FilePath)
   (setup : ModuleSetup) (setupFile : FilePath)
+  (setupJson? : Option String)
   (arts : ModuleArtifacts)
   (leanArgs : Array String := #[])
   (leanPath : SearchPath := [])
@@ -52,7 +54,10 @@ public def compileLeanModule
     createParentDirs bcFile
     args := args ++ #["-b", bcFile.toString]
   createParentDirs setupFile
-  IO.FS.writeFile setupFile (toJson setup).pretty
+  let setupJson := match setupJson? with
+    | some encoded => encoded
+    | none => (toJson setup).compress
+  IO.FS.writeFile setupFile setupJson
   args := args ++ #["--setup", setupFile.toString]
   args := args.push "--json"
   withLogErrorPos do
@@ -107,6 +112,17 @@ public def compileLeanModule
         if let some oleanFile := arts.olean? then
           removeFileIfExists oleanFile
         throw e
+
+public def compileLeanModule
+  (leanFile relLeanFile : FilePath)
+  (setup : ModuleSetup) (setupFile : FilePath)
+  (arts : ModuleArtifacts)
+  (leanArgs : Array String := #[])
+  (leanPath : SearchPath := [])
+  (lean : FilePath := "lean")
+  (leanir : FilePath := "leanir")
+: LogIO Unit :=
+  compileLeanModuleWithSetupJson leanFile relLeanFile setup setupFile none arts leanArgs leanPath lean leanir
 
 public def compileO
   (oFile srcFile : FilePath)

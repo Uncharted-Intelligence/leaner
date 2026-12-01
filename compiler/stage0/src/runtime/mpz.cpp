@@ -38,23 +38,29 @@ mpz::mpz(int v) {
     mpz_init_set_si(m_val, v);
 }
 
-mpz::mpz(uint64 v):
-    mpz(static_cast<unsigned>(v)) {
-    mpz tmp(static_cast<unsigned>(v >> 32));
-    mpz_mul_2exp(tmp.m_val, tmp.m_val, 32);
-    mpz_add(m_val, m_val, tmp.m_val);
+mpz::mpz(uint64 v) {
+    if constexpr (sizeof(unsigned long) >= sizeof(uint64)) {
+        mpz_init_set_ui(m_val, static_cast<unsigned long>(v));
+    } else {
+        mpz_init_set_ui(m_val, static_cast<unsigned>(v));
+        mpz tmp(static_cast<unsigned>(v >> 32));
+        mpz_mul_2exp(tmp.m_val, tmp.m_val, 32);
+        mpz_add(m_val, m_val, tmp.m_val);
+    }
 }
 
 mpz::mpz(int64 v) {
-    uint64 w;
-    if (v < 0) w = -static_cast<uint64>(v);
-    else w = v;
-    mpz_init_set_ui(m_val, static_cast<unsigned>(w));
-    mpz tmp(static_cast<unsigned>(w >> 32));
-    mpz_mul_2exp(tmp.m_val, tmp.m_val, 32);
-    mpz_add(m_val, m_val, tmp.m_val);
-    if (v < 0)
-        mpz_neg(m_val, m_val);
+    if constexpr (sizeof(long) >= sizeof(int64)) {
+        mpz_init_set_si(m_val, static_cast<long>(v));
+    } else {
+        uint64 w = v < 0 ? -static_cast<uint64>(v) : static_cast<uint64>(v);
+        mpz_init_set_ui(m_val, static_cast<unsigned>(w));
+        mpz tmp(static_cast<unsigned>(w >> 32));
+        mpz_mul_2exp(tmp.m_val, tmp.m_val, 32);
+        mpz_add(m_val, m_val, tmp.m_val);
+        if (v < 0)
+            mpz_neg(m_val, m_val);
+    }
 }
 
 mpz::mpz(mpz const & s) {

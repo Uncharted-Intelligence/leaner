@@ -1,0 +1,30 @@
+diff --git a/src/initialize/init.cpp b/src/initialize/init.cpp
+index 1ae974d..2997ea7 100644
+--- a/src/initialize/init.cpp
++++ b/src/initialize/init.cpp
+@@ -3,6 +3,7 @@ Copyright (c) 2014 Microsoft Corporation. All rights reserved.
+ Released under Apache 2.0 license as described in the file LICENSE.
+ 
+ Author: Leonardo de Moura
++Modified by Uncharted Intelligence for Leaner (see NOTICE).
+ */
+ #include "runtime/stackinfo.h"
+ #include "runtime/thread.h"
+@@ -19,6 +20,7 @@ namespace lean {
+ extern "C" object* initialize_Init(uint8_t);
+ extern "C" object* initialize_Std(uint8_t);
+ extern "C" object* initialize_Lean(uint8_t);
++extern "C" object* initialize_Lean_Turbo_Main(uint8_t);
+ 
+ /* Initializes the Lean runtime. Before executing any code which uses the Lean package,
+ you must first call this function, and then `lean::io_mark_end_initialization`. In between
+@@ -35,6 +37,9 @@ extern "C" LEAN_EXPORT void lean_initialize() {
+     consume_io_result(initialize_Init(builtin));
+     consume_io_result(initialize_Std(builtin));
+     consume_io_result(initialize_Lean(builtin));
++    // Turbo helpers can be imported by ordinary Lean code. Their native constants must be
++    // initialized even though the optional modules are outside Lean's import closure.
++    consume_io_result(initialize_Lean_Turbo_Main(builtin));
+     initialize_kernel_module();
+     init_default_print_fn();
+     initialize_library_core_module();

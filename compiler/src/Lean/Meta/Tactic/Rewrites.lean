@@ -2,6 +2,7 @@
 Copyright (c) 2023 Kim Morrison. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Kim Morrison
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 
@@ -98,6 +99,13 @@ an environment extension: the snapshot used by `--incr-load` compacts the whole 
 region is unsound to read or write. A process-global ref is rebuilt per process instead. -/
 private builtin_initialize ext : IO.Ref (Option (LazyDiscrTree (Name × RwDirection))) ←
   IO.mkRef .none
+
+/-- The process-global import rewrite-lemma tree, for carrying it to another process over the same
+imports, e.g. beside a snapshot image. -/
+def getImportCache : IO (Option (LazyDiscrTree (Name × RwDirection))) := ext.get
+
+/-- Installs an import rewrite-lemma tree from `getImportCache` in a process over the same imports. -/
+def setImportCache (tree? : Option (LazyDiscrTree (Name × RwDirection))) : IO Unit := ext.set tree?
 
 /--
 The maximum number of constants an individual task may perform.

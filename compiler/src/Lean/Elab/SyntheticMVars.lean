@@ -2,6 +2,7 @@
 Copyright (c) 2020 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Leonardo de Moura, Sebastian Ullrich
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 
@@ -29,7 +30,7 @@ private def resumeElabTerm (stx : Syntax) (expectedType? : Option Expr) (errToSo
   Try to elaborate `stx` that was postponed by an elaboration method using `Exception.postpone`.
   It returns `true` if it succeeded, and `false` otherwise.
   It is used to implement `synthesizeSyntheticMVars`. -/
-private def resumePostponed (savedContext : SavedContext) (stx : Syntax) (mvarId : MVarId) (postponeOnError : Bool) : TermElabM Bool :=
+private def resumePostponedCore (savedContext : SavedContext) (stx : Syntax) (mvarId : MVarId) (postponeOnError : Bool) : TermElabM Bool :=
   withRef stx <| mvarId.withContext do
     let s ← saveState
     try
@@ -73,6 +74,13 @@ private def resumePostponed (savedContext : SavedContext) (stx : Syntax) (mvarId
          logException ex
          return true
 
+/-- `resumePostponedCore` as the life of the state it saves, which it restores, with what the attempt logged,
+to postpone again. -/
+private def resumePostponed (savedContext : SavedContext) (stx : Syntax) (mvarId : MVarId) (postponeOnError : Bool) : TermElabM Bool := do
+  let done ← Turbo.scopeSavedStates (resumePostponedCore savedContext stx mvarId postponeOnError)
+  stopAfterLoggedError
+  return done
+
 /--
   Similar to `synthesizeInstMVarCore`, but makes sure that `instMVar` local context and instances
   are used. It also logs any error message produced. -/
@@ -81,7 +89,7 @@ private def synthesizePendingInstMVar (instMVar : MVarId) (extraErrorMsg? : Opti
     try
       synthesizeInstMVarCore instMVar (extraErrorMsg? := extraErrorMsg?)
     catch
-      | ex@(.error ..) => logException ex; return true
+      | ex@(.error ..) => logException ex; stopAfterLoggedError; return true
       | _              => unreachable!
 
 /--
@@ -212,7 +220,7 @@ private def synthesizeSomeUsingDefaultPrio (prio : Nat) : TermElabM Bool := do
 /--
   Apply default value to any pending synthetic metavariable of kind `SyntheticMVarKind.withDefault`
   Return true if something was synthesized. -/
-private def synthesizeUsingDefault : TermElabM Bool := do
+private def synthesizeUsingDefault : TermElabM Bool := Turbo.scopeSavedStates do
   let prioSet ← getDefaultInstancesPriorities
   /- Recall that `prioSet` is stored in descending order -/
   for prio in prioSet do
@@ -462,6 +470,14 @@ register_builtin_option backward.proofsInPublic : Bool := {
     its `warn` sub-option are enabled, additional warnings from private accesses."
 }
 
+/-- Installed around every tactic block by a checker that runs some blocks elsewhere (Leaner's parallel
+blocks); nothing by default. `run mvarId code kind report core` either calls `core` on a metavariable with
+`mvarId`'s declaration, or assigns `mvarId` itself. -/
+structure TacticBlockHook where
+  run : MVarId → Syntax → TacticMVarKind → Bool → (MVarId → TermElabM Unit) → TermElabM Unit
+
+builtin_initialize tacticBlockHookRef : IO.Ref (Option TacticBlockHook) ← IO.mkRef none
+
 mutual
 
   /--
@@ -471,7 +487,12 @@ mutual
 
   If `report := false`, then `runTactic` will not capture exceptions nor will report unsolved goals. Unsolved goals become exceptions.
   -/
-  partial def runTactic (mvarId : MVarId) (tacticCode : Syntax) (kind : TacticMVarKind) (report := true) : TermElabM Unit := withoutAutoBoundImplicit do
+  partial def runTactic (mvarId : MVarId) (tacticCode : Syntax) (kind : TacticMVarKind) (report := true) : TermElabM Unit := do
+    match ← tacticBlockHookRef.get with
+    | none => runTacticCore mvarId tacticCode kind report
+    | some hook => hook.run mvarId tacticCode kind report (runTacticCore · tacticCode kind report)
+
+  partial def runTacticCore (mvarId : MVarId) (tacticCode : Syntax) (kind : TacticMVarKind) (report := true) : TermElabM Unit := withoutAutoBoundImplicit do
     let wasExporting := (← getEnv).isExporting
     -- exit exporting context if entering proof
     let isNoLongerExporting ← pure (wasExporting && !(← backward.proofsInPublic.getM)) <&&> do
@@ -515,6 +536,7 @@ mutual
             if report then
               kind.logError tacticCode
               reportUnsolvedGoals remainingGoals
+              stopAfterLoggedError
             else
               throwError "unsolved goals\n{goalsToMessageData remainingGoals}"
           if isNoLongerExporting then
@@ -533,6 +555,7 @@ mutual
           for mvarId in (← getMVars (mkMVar mvarId')) do
             mvarId.admit
           logException ex
+          stopAfterLoggedError
         else
           throw ex
 
@@ -585,7 +608,8 @@ mutual
        checkSystem "synthesize pending MVars"
        -- We use `traceM` because we want to make sure the metavar local context is used to trace the message
        traceM `Elab.postpone (mvarId.withContext do addMessageContext m!"resuming {mkMVar mvarId}")
-       let succeeded ← synthesizeSyntheticMVar mvarId postponeOnError runTactics
+       -- What one metavariable's synthesis saved is not restored during the next one's, a tactic block's included.
+       let succeeded ← Turbo.scopeSavedStates (synthesizeSyntheticMVar mvarId postponeOnError runTactics)
        if succeeded then markAsResolved mvarId
        trace[Elab.postpone] if succeeded then format "succeeded" else format "not ready yet"
        pure !succeeded

@@ -4262,8 +4262,8 @@ return v___x_1111_;
 else
 {
 lean_object* v___x_1114_; 
-lean_dec(v_a_1087_);
 lean_dec_ref_known(v_a_1085_, 1);
+lean_dec(v_a_1087_);
 v___x_1114_ = l___private_Lean_Meta_Tactic_UnifyEq_0__Lean_Meta_unifyEq_x3f_substEq(v_mvarId_1059_, v_eqFVarId_1058_, v_subst_1060_, v_acyclic_1061_, v_a_1069_, v___x_1082_, v___x_1083_, v___x_1071_, v___y_1063_, v___y_1064_, v___y_1065_, v___y_1066_);
 lean_dec(v_a_1069_);
 return v___x_1114_;

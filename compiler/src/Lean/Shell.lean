@@ -2,6 +2,7 @@
 Copyright (c) 2025 Lean FRO. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Leonardo de Moura, Mac Malone
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 
@@ -151,6 +152,7 @@ def displayHelp (useStderr : Bool) : IO Unit := do
   out.putStrLn    "  -i, --i=iname          create ilean file"
   out.putStrLn    "  -c, --c=fname          name of the C output file"
   out.putStrLn    "  -b, --bc=fname         name of the LLVM bitcode file"
+  out.putStrLn    "      --turbo            start resident batch checking (--turbo --help for options)"
   out.putStrLn    "      --stdin            take input from stdin"
   out.putStrLn    "  -R, --root=dir         set package root directory from which the module name\n"
   out.putStrLn    "                         of the input file is calculated\n"
@@ -188,6 +190,7 @@ def displayHelp (useStderr : Bool) : IO Unit := do
 
 inductive ShellComponent
 | frontend
+| turbo
 | watchdog
 | worker
 
@@ -255,7 +258,7 @@ def mkShellOptions (_ : Unit) : ShellOptions := {}
 
 @[export lean_shell_options_get_run]
 def ShellOptions.getRun (opts : ShellOptions) : Bool :=
-  opts.run
+  opts.run || (match opts.component with | .turbo => true | _ => false)
 
 @[export lean_shell_options_get_profiler]
 def ShellOptions.getProfiler (opts : ShellOptions) : Bool :=
@@ -399,6 +402,8 @@ def ShellOptions.process (opts : ShellOptions)
     let leanOpts ← setConfigOption opts.leanOpts arg
     let forwardedArgs := opts.forwardedArgs.push s!"-D{arg}"
     return {opts with forwardedArgs, leanOpts}
+  | 'U' => -- `--turbo`
+    return {opts with component := .turbo}
   | 'S' => -- `--server`
     return {opts with component := .watchdog}
   | 'W' => -- `--worker`
@@ -465,6 +470,10 @@ where
     eprint s!"error: argument value for '-{opt}' is too large\n"
     throw 1
 
+-- C++ initializes the native entry point without adding Turbo to Lean's import closure.
+@[extern "lean_turbo_main"]
+private opaque turboMain (args : List String) (opts : Options) (forwarded : Array String) : IO UInt32
+
 @[export lean_shell_main]
 def shellMain (args : List String) (opts : ShellOptions) : IO UInt32 := do
   let opts := { opts with leanOpts := opts.leanOpts.mergeBy (fun _ _ v => v) (Internal.getOptionOverrides ()) }
@@ -483,6 +492,8 @@ def shellMain (args : List String) (opts : ShellOptions) : IO UInt32 := do
   match opts.component with
   | .frontend =>
     pure ()
+  | .turbo =>
+    return ← turboMain args opts.leanOpts opts.forwardedArgs
   | .watchdog =>
     return ← Server.Watchdog.watchdogMain opts.forwardedArgs.toList
   | .worker =>

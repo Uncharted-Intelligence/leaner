@@ -5,8 +5,10 @@ Released under Apache 2.0 license as described in the file LICENSE.
 Author: Leonardo de Moura
 */
 #include <atomic>
+#include <cstring>
 #include <string>
 #include <algorithm>
+#include <numeric>
 #include <vector>
 #include <deque>
 #include <cmath>
@@ -21,6 +23,7 @@ Author: Leonardo de Moura
 #include "runtime/interrupt.h"
 #include "runtime/buffer.h"
 #include "runtime/io.h"
+#include "runtime/compact.h"
 #include "runtime/hash.h"
 
 #if defined(__GLIBC__) || defined(__APPLE__)
@@ -565,12 +568,17 @@ static obj_res mark_persistent_fn(obj_arg o) {
 #endif
 
 extern "C" LEAN_EXPORT void lean_mark_persistent(object * o) {
+    // Objects in compacted regions have no reference counts; skipping them by address avoids
+    // reading one scattered header per imported object.
+    compacted_region_lookup regions;
     buffer<object*> todo;
     todo.push_back(o);
     while (!todo.empty()) {
         object * o = todo.back();
         todo.pop_back();
-        if (!lean_is_scalar(o) && lean_has_rc(o)) {
+        if (lean_is_scalar(o) || regions.contains(o))
+            continue;
+        if (lean_has_rc(o)) {
             lean_internal_set_rc(o, 0);
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer)
@@ -651,11 +659,19 @@ static inline bool is_unshared(object * o) {
     return rc > 0 || rc <= LEAN_RC_STUCK_ST;
 }
 
+/* Single-threaded mode, for a process that will never run a second thread (a forked worker):
+   objects are no longer marked thread-shared, so their counts stay non-atomic, and every task runs
+   on the calling thread, at `Task.spawn` or when the task it depends on is resolved. */
+static bool g_single_threaded = false;
+
+extern "C" LEAN_EXPORT void lean_set_single_threaded(bool on) { g_single_threaded = on; }
+extern "C" LEAN_EXPORT bool lean_is_single_threaded() { return g_single_threaded; }
+
 extern "C" LEAN_EXPORT void lean_mark_mt(object * o) {
 #ifndef LEAN_MULTI_THREAD
     return;
 #endif
-    if (lean_is_scalar(o) || !is_unshared(o)) return;
+    if (g_single_threaded || lean_is_scalar(o) || !is_unshared(o)) return;
 
     buffer<object*> todo;
     todo.push_back(o);
@@ -922,7 +938,7 @@ class task_manager {
     void resolve_core(unique_lock<mutex> & lock, lean_task_object * t, object * v) {
         mark_mt(v);
         t->m_value = v;
-        lean_task_imp * imp = t->m_imp.exchange(nullptr, std::memory_order_relaxed);
+        lean_task_imp * imp = t->m_imp.exchange(nullptr, std::memory_order_release);
         handle_finished(lock, t, imp);
         /* After the task has been finished and we propagated
            dependencies, we can release `imp` and keep just the value */
@@ -1053,6 +1069,16 @@ public:
     }
 
     void deactivate_task(lean_task_object * t) {
+        // A finished task's value is final and the manager holds nothing of it, so its last
+        // reference frees it without the lock: a process with many threads freeing pure or
+        // finished tasks otherwise serializes on the lock. `resolve_core` clears `m_imp` with
+        // release ordering after storing the value.
+        if (t->m_imp.load(std::memory_order_acquire) == nullptr) {
+            lean_assert(t->m_value);
+            lean_dec(t->m_value);
+            free_task(t);
+            return;
+        }
         unique_lock<mutex> lock(m_mutex);
         if (object * v = t->m_value) {
             lean_assert(t->m_imp.load(std::memory_order_relaxed) == nullptr);
@@ -1182,7 +1208,7 @@ static lean_task_object * alloc_task(obj_arg v) {
 
 
 extern "C" LEAN_EXPORT obj_res lean_task_spawn_core(obj_arg c, unsigned prio, bool keep_alive) {
-    if (!g_task_manager) {
+    if (!g_task_manager || g_single_threaded) {
         return lean_task_pure(apply_1(c, box(0)));
     } else {
         lean_task_object * new_task = alloc_task(c, prio, keep_alive);
@@ -1205,10 +1231,11 @@ static obj_res task_map_fn(obj_arg f, obj_arg t, obj_arg w) {
 
 extern "C" LEAN_EXPORT obj_res lean_task_map_core(obj_arg f, obj_arg t, unsigned prio,
       bool sync, bool keep_alive) {
-    if (!g_task_manager || (sync && lean_to_task(t)->m_value)) {
+    if (!g_task_manager || ((sync || g_single_threaded) && lean_to_task(t)->m_value)) {
         return lean_task_pure(apply_1(f, lean_task_get_own(t)));
     } else {
-        lean_task_object * new_task = alloc_task(mk_closure_3_2(task_map_fn, f, t), sync ? LEAN_SYNC_PRIO : prio, keep_alive);
+        // Single-threaded: the dependent runs on the thread resolving `t`, as a sync task does.
+        lean_task_object * new_task = alloc_task(mk_closure_3_2(task_map_fn, f, t), sync || g_single_threaded ? LEAN_SYNC_PRIO : prio, keep_alive);
         g_task_manager->add_dep(lean_to_task(t), new_task);
         return (lean_object*)new_task;
     }
@@ -1267,10 +1294,10 @@ static obj_res task_bind_fn1(obj_arg x, obj_arg f, obj_arg) {
 
 extern "C" LEAN_EXPORT obj_res lean_task_bind_core(obj_arg x, obj_arg f, unsigned prio,
       bool sync, bool keep_alive) {
-    if (!g_task_manager || (sync && lean_to_task(x)->m_value)) {
+    if (!g_task_manager || ((sync || g_single_threaded) && lean_to_task(x)->m_value)) {
         return apply_1(f, lean_task_get_own(x));
     } else {
-        lean_task_object * new_task = alloc_task(mk_closure_3_2(task_bind_fn1, x, f), sync ? LEAN_SYNC_PRIO : prio, keep_alive);
+        lean_task_object * new_task = alloc_task(mk_closure_3_2(task_bind_fn1, x, f), sync || g_single_threaded ? LEAN_SYNC_PRIO : prio, keep_alive);
         g_task_manager->add_dep(lean_to_task(x), new_task);
         return (lean_object*)new_task;
     }
@@ -1643,7 +1670,8 @@ extern "C" LEAN_EXPORT lean_obj_res lean_nat_powmod(b_lean_obj_arg b, b_lean_obj
 extern "C" LEAN_EXPORT lean_obj_res lean_nat_gcd(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     if (lean_is_scalar(a1)) {
       if (lean_is_scalar(a2))
-        return mpz_to_nat(gcd(mpz::of_size_t(lean_unbox(a1)), mpz::of_size_t(lean_unbox(a2))));
+        // The result fits in a scalar too; no multiprecision temporaries are needed.
+        return lean_box(std::gcd(lean_unbox(a1), lean_unbox(a2)));
       else
         return mpz_to_nat(gcd(mpz::of_size_t(lean_unbox(a1)), mpz_value(a2)));
     } else {
@@ -2820,11 +2848,27 @@ extern "C" LEAN_EXPORT object * lean_array_push(obj_arg a, obj_arg v) {
 // =======================================
 // Name primitives
 
-extern "C" LEAN_EXPORT uint8 lean_name_eq(b_lean_obj_arg n1, b_lean_obj_arg n2) {
-    if (n1 == n2)
-        return true;
-    if (lean_is_scalar(n1) != lean_is_scalar(n2) || lean_name_hash_ptr(n1) != lean_name_hash_ptr(n2))
-        return false;
+namespace {
+/* Pairs of distinct name objects found equal by a structural comparison. Both must be persistent
+   (reference count 0): such objects are only ever freed together with the compacted region that
+   holds them, which bumps `g_name_eq_generation` and thereby empties every thread's table. Names
+   of imported constants are compared against the (structurally equal) name objects the importing
+   modules carry for them on every environment lookup, so the same pairs recur. */
+struct name_eq_cache {
+    static constexpr size_t SIZE = 4096;
+    struct entry { lean_object * m_a; lean_object * m_b; };
+    entry    m_table[SIZE];
+    uint64_t m_generation;
+};
+std::atomic<uint64_t> g_name_eq_generation{0};
+LEAN_THREAD_VALUE(name_eq_cache, g_name_eq_cache, {});
+
+inline size_t name_eq_slot(lean_object * a, lean_object * b) {
+    size_t h = (reinterpret_cast<size_t>(a) >> 4) * 0x9E3779B97F4A7C15ull ^ (reinterpret_cast<size_t>(b) >> 4);
+    return (h >> 12) & (name_eq_cache::SIZE - 1);
+}
+
+bool name_eq_core(b_lean_obj_arg n1, b_lean_obj_arg n2) {
     while (true) {
         lean_assert(!lean_is_scalar(n1));
         lean_assert(!lean_is_scalar(n2));
@@ -2850,6 +2894,37 @@ extern "C" LEAN_EXPORT uint8 lean_name_eq(b_lean_obj_arg n1, b_lean_obj_arg n2) 
             return false;
         */
     }
+}
+}
+
+void invalidate_name_eq_cache() {
+    g_name_eq_generation.fetch_add(1, std::memory_order_relaxed);
+}
+
+extern "C" LEAN_EXPORT uint8 lean_name_eq(b_lean_obj_arg n1, b_lean_obj_arg n2) {
+    if (n1 == n2)
+        return true;
+    if (lean_is_scalar(n1) != lean_is_scalar(n2) || lean_name_hash_ptr(n1) != lean_name_hash_ptr(n2))
+        return false;
+    // both are non-scalar here: the only scalar name is `anonymous`, and two of it are pointer-equal
+    bool cacheable = lean_is_persistent(n1) && lean_is_persistent(n2);
+    name_eq_cache & cache = g_name_eq_cache;
+    size_t slot = name_eq_slot(n1, n2);
+    uint64_t generation = g_name_eq_generation.load(std::memory_order_relaxed);
+    if (cacheable && cache.m_generation == generation) {
+        name_eq_cache::entry const & e = cache.m_table[slot];
+        if (e.m_a == n1 && e.m_b == n2)
+            return true;
+    }
+    bool r = name_eq_core(n1, n2);
+    if (r && cacheable) {
+        if (cache.m_generation != generation) {
+            memset(cache.m_table, 0, sizeof(cache.m_table));
+            cache.m_generation = generation;
+        }
+        cache.m_table[slot] = name_eq_cache::entry { n1, n2 };
+    }
+    return r;
 }
 
 // =======================================

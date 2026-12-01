@@ -4974,14 +4974,14 @@ if (lean_obj_tag(v___y_1590_) == 0)
 {
 lean_object* v_toCold_1591_; lean_object* v_options_1592_; uint8_t v_hasTrace_1593_; 
 lean_dec_ref_known(v___y_1590_, 1);
-v_toCold_1591_ = lean_ctor_get(v___y_1589_, 0);
+v_toCold_1591_ = lean_ctor_get(v___y_1588_, 0);
 v_options_1592_ = lean_ctor_get(v_toCold_1591_, 2);
 v_hasTrace_1593_ = lean_ctor_get_uint8(v_options_1592_, sizeof(void*)*1);
 if (v_hasTrace_1593_ == 0)
 {
 lean_object* v___x_1594_; 
 lean_dec(v___x_1574_);
-v___x_1594_ = l_Lean_instantiateMVars___at___00__private_Lean_Elab_PreDefinition_PartialFixpoint_Eqns_0__Lean_Elab_PartialFixpoint_mkUnfoldEq_doRealize_spec__1___redArg(v_a_1573_, v___y_1588_);
+v___x_1594_ = l_Lean_instantiateMVars___at___00__private_Lean_Elab_PreDefinition_PartialFixpoint_Eqns_0__Lean_Elab_PartialFixpoint_mkUnfoldEq_doRealize_spec__1___redArg(v_a_1573_, v___y_1586_);
 return v___x_1594_;
 }
 else
@@ -4997,19 +4997,19 @@ if (v___x_1598_ == 0)
 {
 lean_object* v___x_1599_; 
 lean_dec(v___x_1574_);
-v___x_1599_ = l_Lean_instantiateMVars___at___00__private_Lean_Elab_PreDefinition_PartialFixpoint_Eqns_0__Lean_Elab_PartialFixpoint_mkUnfoldEq_doRealize_spec__1___redArg(v_a_1573_, v___y_1588_);
+v___x_1599_ = l_Lean_instantiateMVars___at___00__private_Lean_Elab_PreDefinition_PartialFixpoint_Eqns_0__Lean_Elab_PartialFixpoint_mkUnfoldEq_doRealize_spec__1___redArg(v_a_1573_, v___y_1586_);
 return v___x_1599_;
 }
 else
 {
 lean_object* v___x_1600_; lean_object* v___x_1601_; 
 v___x_1600_ = lean_obj_once(&l___private_Lean_Elab_PreDefinition_PartialFixpoint_Eqns_0__Lean_Elab_PartialFixpoint_mkUnfoldEq_doRealize___lam__2___closed__1, &l___private_Lean_Elab_PreDefinition_PartialFixpoint_Eqns_0__Lean_Elab_PartialFixpoint_mkUnfoldEq_doRealize___lam__2___closed__1_once, _init_l___private_Lean_Elab_PreDefinition_PartialFixpoint_Eqns_0__Lean_Elab_PartialFixpoint_mkUnfoldEq_doRealize___lam__2___closed__1);
-v___x_1601_ = l_Lean_addTrace___at___00__private_Lean_Elab_PreDefinition_PartialFixpoint_Eqns_0__Lean_Elab_PartialFixpoint_mkUnfoldEq_doRealize_spec__2(v___x_1574_, v___x_1600_, v___y_1586_, v___y_1588_, v___y_1589_, v___y_1587_);
+v___x_1601_ = l_Lean_addTrace___at___00__private_Lean_Elab_PreDefinition_PartialFixpoint_Eqns_0__Lean_Elab_PartialFixpoint_mkUnfoldEq_doRealize_spec__2(v___x_1574_, v___x_1600_, v___y_1589_, v___y_1586_, v___y_1588_, v___y_1587_);
 if (lean_obj_tag(v___x_1601_) == 0)
 {
 lean_object* v___x_1602_; 
 lean_dec_ref_known(v___x_1601_, 1);
-v___x_1602_ = l_Lean_instantiateMVars___at___00__private_Lean_Elab_PreDefinition_PartialFixpoint_Eqns_0__Lean_Elab_PartialFixpoint_mkUnfoldEq_doRealize_spec__1___redArg(v_a_1573_, v___y_1588_);
+v___x_1602_ = l_Lean_instantiateMVars___at___00__private_Lean_Elab_PreDefinition_PartialFixpoint_Eqns_0__Lean_Elab_PartialFixpoint_mkUnfoldEq_doRealize_spec__1___redArg(v_a_1573_, v___y_1586_);
 return v___x_1602_;
 }
 else
@@ -5114,10 +5114,10 @@ if (v___x_1629_ == 0)
 {
 lean_object* v___x_1630_; 
 v___x_1630_ = l___private_Lean_Elab_PreDefinition_PartialFixpoint_Eqns_0__Lean_Elab_PartialFixpoint_mkUnfoldEq_doRealize___lam__1(v___y_1620_, v___x_1628_, v___y_1621_, v___y_1622_, v___y_1623_, v___y_1624_);
-v___y_1586_ = v___y_1621_;
+v___y_1586_ = v___y_1622_;
 v___y_1587_ = v___y_1624_;
-v___y_1588_ = v___y_1622_;
-v___y_1589_ = v___y_1623_;
+v___y_1588_ = v___y_1623_;
+v___y_1589_ = v___y_1621_;
 v___y_1590_ = v___x_1630_;
 goto v___jp_1585_;
 }
@@ -5157,10 +5157,10 @@ lean_ctor_set_uint8(v___x_1643_, sizeof(void*)*7 + 2, v_inTypeClassResolution_16
 lean_ctor_set_uint8(v___x_1643_, sizeof(void*)*7 + 3, v_cacheInferType_1641_);
 v___x_1644_ = l___private_Lean_Elab_PreDefinition_PartialFixpoint_Eqns_0__Lean_Elab_PartialFixpoint_mkUnfoldEq_doRealize___lam__1(v___y_1620_, v___x_1628_, v___x_1643_, v___y_1622_, v___y_1623_, v___y_1624_);
 lean_dec_ref_known(v___x_1643_, 7);
-v___y_1586_ = v___y_1621_;
+v___y_1586_ = v___y_1622_;
 v___y_1587_ = v___y_1624_;
-v___y_1588_ = v___y_1622_;
-v___y_1589_ = v___y_1623_;
+v___y_1588_ = v___y_1623_;
+v___y_1589_ = v___y_1621_;
 v___y_1590_ = v___x_1644_;
 goto v___jp_1585_;
 }

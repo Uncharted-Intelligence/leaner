@@ -2,6 +2,7 @@
 Copyright (c) 2019 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 
@@ -619,6 +620,11 @@ instance : AddMessageContext MetaM where
 
 protected def saveState : MetaM SavedState :=
   return { core := (← Core.saveState), «meta» := (← get) }
+
+/-- `saveState` outside the count a command that stops at its first error keeps (`Core.saveStateUncounted`):
+for unification, which logs no message a restore would discard. -/
+def saveStateUncounted : MetaM SavedState :=
+  return { core := (← Core.saveStateUncounted), «meta» := (← get) }
 
 /-- Restore backtrackable parts of the state. -/
 def SavedState.restore (b : SavedState) : MetaM Unit := do
@@ -2173,27 +2179,35 @@ def setInlineAttribute (declName : Name) (kind := Compiler.InlineAttributeKind.i
   | .ok env    => setEnv env
   | .error msg => throwError msg
 
-private partial def instantiateForallAux (ps : Array Expr) (i : Nat) (e : Expr) : MetaM Expr := do
-  if h : i < ps.size then
-    let p := ps[i]
-    match (← whnf e) with
-    | .forallE _ _ b _ => instantiateForallAux ps (i+1) (b.instantiate1 p)
-    | _                => throwError "invalid instantiateForall, too many parameters"
-  else
-    return e
+private def instantiateForallAux (ps : Array Expr) (i : Nat) (e : Expr) : MetaM Expr := do
+  let mut e := e
+  -- Reduction needs the substituted head; consecutive binders can share one substitution.
+  let mut start := i
+  for j in [i:ps.size] do
+    unless e.isForall do
+      e ← whnf (e.instantiateRevRange start j ps)
+      start := j
+    match e with
+    | .forallE _ _ b _ => e := b
+    | _ => throwError "invalid instantiateForall, too many parameters"
+  return e.instantiateRevRange start ps.size ps
 
 /-- Given `e` of the form `forall (a_1 : A_1) ... (a_n : A_n), B[a_1, ..., a_n]` and `p_1 : A_1, ... p_n : A_n`, return `B[p_1, ..., p_n]`. -/
 def instantiateForall (e : Expr) (ps : Array Expr) : MetaM Expr :=
   instantiateForallAux ps 0 e
 
-private partial def instantiateLambdaAux (ps : Array Expr) (i : Nat) (e : Expr) : MetaM Expr := do
-  if h : i < ps.size then
-    let p := ps[i]
-    match (← whnf e) with
-    | .lam _ _ b _ => instantiateLambdaAux ps (i+1) (b.instantiate1 p)
-    | _            => throwError "invalid instantiateLambda, too many parameters"
-  else
-    return e
+private def instantiateLambdaAux (ps : Array Expr) (i : Nat) (e : Expr) : MetaM Expr := do
+  let mut e := e
+  -- Flush pending substitutions before reducing a head that may expose another lambda.
+  let mut start := i
+  for j in [i:ps.size] do
+    unless e.isLambda do
+      e ← whnf (e.instantiateRevRange start j ps)
+      start := j
+    match e with
+    | .lam _ _ b _ => e := b
+    | _ => throwError "invalid instantiateLambda, too many parameters"
+  return e.instantiateRevRange start ps.size ps
 
 /-- Given `e` of the form `fun (a_1 : A_1) ... (a_n : A_n) => t[a_1, ..., a_n]` and `p_1 : A_1, ... p_n : A_n`, return `t[p_1, ..., p_n]`.
    It uses `whnf` to reduce `e` if it is not a lambda -/
@@ -2282,7 +2296,7 @@ def ppExprWithInfos (e : Expr) : MetaM FormatWithInfos := do
 /-- Pretty-print the given expression. -/
 def ppExpr (e : Expr) : MetaM Format := (·.fmt) <$> ppExprWithInfos e
 
-@[inline] protected def orElse (x : MetaM α) (y : Unit → MetaM α) : MetaM α := do
+@[inline] protected def orElse (x : MetaM α) (y : Unit → MetaM α) : MetaM α := Turbo.scopeSavedStates do
   let s ← saveState
   try x catch _ => s.restore; y ()
 
@@ -2470,7 +2484,7 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
   are not sure whether `x` really succeeded or not.
 -/
 @[specialize] def checkpointDefEq (x : MetaM Bool) (mayPostpone : Bool := true) : MetaM Bool := do
-  let s ← saveState
+  let s ← saveStateUncounted
   /-
     It is not safe to use the `isDefEq` cache between different `isDefEq` calls.
     Reason: different configuration settings, and result depends on the state of the `MetavarContext`
@@ -2504,9 +2518,90 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
 def isLevelDefEq (u v : Level) : MetaM Bool :=
   checkpointDefEq (mayPostpone := true) <| Meta.isLevelDefEqAux u v
 
+@[extern "lean_turbo_defeq_failure_find"]
+private opaque defEqFailureFind (t s : @& Expr) (config extra : UInt64) (mctx : @& MetavarContext)
+    (lctx : @& LocalContext) (insts : @& LocalInstances) (env : @& Environment) (opts : @& Options) : BaseIO Bool
+
+@[extern "lean_turbo_defeq_failure_store"]
+private opaque defEqFailureStore (t s : @& Expr) (config extra : UInt64) (mctx : @& MetavarContext)
+    (lctx : @& LocalContext) (insts : @& LocalInstances) (env : @& Environment) (opts : @& Options)
+    (onRepeat : Bool) : BaseIO Bool
+
+/-- Releases this thread's remembered failures. They hold objects of the run that made them, and no other
+run has these objects to find them with. -/
+@[extern "lean_turbo_defeq_failures_release"]
+opaque releaseDefEqFailures : BaseIO Bool
+
+private unsafe def sameFailureStateUnsafe {α : Type} (a b : @& α) : Bool := ptrEq a b
+
+@[implemented_by sameFailureStateUnsafe]
+private def sameFailureState {α : Type} (_a _b : @& α) : Bool := false
+
+/-- Cross-version helper: whether a custom unfolding predicate is active in `ctx`. -/
+@[inline] def Context.hasCustomCanUnfoldPredicate (ctx : Context) : Bool :=
+  ctx.customCanUnfoldPredicate?.isSome
+
+/-- Cross-version helper: packed transparency and unfolding predicate bits for `getUnfoldableConst?`. -/
+@[inline] def Context.unfoldableSettingBits (ctx : Context) : UInt64 :=
+  (ctx.config.transparency.toUInt64 <<< 1) ||| ctx.config.canUnfoldPredicateConfig.toBool.toUInt64
+
+/-- Everything a unification reads besides its terms. A failure is found again in a per-thread table
+while the very same objects are in place, on which it was a function of its terms. This repeats:
+nested `checkpointDefEq`s empty the transient cache, so lazy unfolding compares the same terms again
+after a failed attempt is rolled back, and metaprograms compare terms with whole lists of atoms. -/
+structure DefEqFailureKey where
+  config : UInt64
+  extra : UInt64
+  mctx : MetavarContext
+  lctx : LocalContext
+  insts : LocalInstances
+  env : Environment
+  opts : Options
+
+/-- Whether the outcome of a unification in this context can be remembered: it holds no closure, and
+nothing it records or unfolds by name. -/
+@[inline] def Context.keepsDefEqFailures (ctx : Context) : Bool :=
+  !ctx.hasCustomCanUnfoldPredicate && !ctx.trackZetaDelta && ctx.zetaDeltaSet.isEmpty
+
+@[inline] def Context.defEqFailureExtra (ctx : Context) : UInt64 :=
+  let flags := (ctx.univApprox.toUInt64 <<< 2) ||| (ctx.inTypeClassResolution.toUInt64 <<< 1) ||| ctx.cacheInferType.toUInt64
+  (ctx.synthPendingDepth.toUInt64 <<< 3) ||| flags
+
+/-- The key of a unification in this context, if its failure can be remembered. -/
+def defEqFailureKey? : MetaM (Option DefEqFailureKey) := do
+  let ctx ← read
+  unless ctx.keepsDefEqFailures do return none
+  return some { config := ctx.configKey, extra := ctx.defEqFailureExtra, mctx := ← getMCtx, lctx := ctx.lctx,
+                insts := ctx.localInstances, env := ← getEnv, opts := ← getOptions }
+
+def DefEqFailureKey.find (key : DefEqFailureKey) (t s : Expr) : BaseIO Bool :=
+  defEqFailureFind t s key.config key.extra key.mctx key.lctx key.insts key.env key.opts
+
+/-- Remembers a failure in a checked run: one that took work, and left the state as it found it, as a hit
+will. The options of a trace or of diagnostics, which hits would not report to, are never remembered.
+With `onRepeat`, the table takes it only when it is seen again. -/
+def DefEqFailureKey.note (key : DefEqFailureKey) (t s : Expr) (numPostponed work minWork : Nat)
+    (onRepeat := false) : MetaM Unit := do
+  unless work >= minWork && numPostponed == (← getNumPostponed) do return
+  unless key.opts.get `synthInstance.sharedScope (0 : Nat) != 0 && !key.opts.hasTrace && !(← isDiagnosticsEnabled) do return
+  unless sameFailureState key.mctx (← getMCtx) && sameFailureState key.env (← getEnv) do return
+  discard <| defEqFailureStore t s key.config key.extra key.mctx key.lctx key.insts key.env key.opts onRepeat
+
+/-- Whether a failure of `t =?= s` is remembered in this state, without building a key: metaprograms pose
+millions of these. -/
+private def remembersDefEqFailure (t s : Expr) : MetaM Bool := do
+  let ctx ← read
+  unless ctx.keepsDefEqFailures do return false
+  defEqFailureFind t s ctx.configKey ctx.defEqFailureExtra (← getMCtx) ctx.lctx ctx.localInstances (← getEnv) (← getOptions)
+
 /-- See `isDefEq`. -/
-def isExprDefEq (t s : Expr) : MetaM Bool :=
-  withReader (fun ctx => { ctx with defEqCtx? := some { lhs := t, rhs := s, lctx := ctx.lctx, localInstances := ctx.localInstances } }) do
+def isExprDefEq (t s : Expr) : MetaM Bool := do
+  -- The memo's natives are read only in checked runs: the bootstrap compiler interprets this function.
+  let checked := (← getOptions).get `synthInstance.sharedScope (0 : Nat) != 0
+  if checked then
+    if ← remembersDefEqFailure t s then return false
+  let start ← IO.getNumHeartbeats
+  let result ← withReader (fun ctx => { ctx with defEqCtx? := some { lhs := t, rhs := s, lctx := ctx.lctx, localInstances := ctx.localInstances } }) do
     /-
     The following `resetDefEqPermCaches` is a workaround. Without it the test suite fails, and we probably cannot compile complex libraries such as Mathlib.
     TODO: investigate why we need this reset.
@@ -2528,6 +2623,11 @@ def isExprDefEq (t s : Expr) : MetaM Bool :=
     -/
     resetDefEqPermCaches
     checkpointDefEq (mayPostpone := true) <| Meta.isExprDefEqAux t s
+  if checked && !result then
+    -- A failure restores the state of `checkpointDefEq`, the state the search started from.
+    if let some key ← defEqFailureKey? then
+      key.note t s (← getNumPostponed) ((← IO.getNumHeartbeats) - start) (minWork := 64) (onRepeat := true)
+  return result
 
 /--
   Determines whether two expressions are definitionally equal to each other.

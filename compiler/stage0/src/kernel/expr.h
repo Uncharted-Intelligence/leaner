@@ -156,6 +156,8 @@ inline bool has_fvar(expr const & e) {
 }
 bool has_univ_param(expr const & e);
 unsigned get_loose_bvar_range(expr const & e);
+/* Saturating depth estimate maintained by `Expr.mkData`; leaves have depth 0. */
+inline unsigned get_approx_depth(expr const & e) { return static_cast<unsigned>((get_data(e) >> 32) & 255); }
 
 struct expr_hash { unsigned operator()(expr const & e) const { return hash(e); } };
 struct expr_pair_hash {

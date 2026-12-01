@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""A process the engine started for its own work ends when the one it works for is killed.
+
+Each test leaves such a process in a check that never looks up, kills the process it works for, and waits
+for it to be gone: nothing else would end it.
+"""
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+LEAN = str(Path(sys.argv.pop(1)).resolve()) if len(sys.argv) > 1 else "lean"
+ENV = {k: v for k, v in os.environ.items() if k not in ("LEAN_PATH", "LEAN_SYSROOT")}
+
+
+def loop(indent=2):
+    """A tactic that never ends and never looks up, for a tactic block indented by `indent`."""
+    pad = " " * indent
+    return f"run_tac do\n{pad}  let mut i := 0\n{pad}  while true do\n{pad}    i := i + 1"
+
+
+def stuck(i=0):
+    return dict(id=f"stuck{i}", cmd=f"theorem t : {i} = {i} := by\n  {loop()}\n  rfl", target="t", statement=f"{i} = {i}")
+
+
+def descendants(pid):
+    found, parents = [], [pid]
+    while parents:
+        parents = [int(child) for parent in parents
+                   for child in subprocess.run(["pgrep", "-P", str(parent)], text=True, capture_output=True).stdout.split()]
+        found += parents
+    return found
+
+
+def named(marker):
+    """The live processes with `marker` in their command line. A pool's workers have its scratch directory
+    there, and are found by it once the worker that forked them is gone."""
+    return [int(pid) for pid in subprocess.run(["pgrep", "-f", marker], text=True, capture_output=True).stdout.split()]
+
+
+def running(pids):
+    listed = subprocess.run(["ps", "-o", "pid=", "-p", ",".join(map(str, pids))], text=True, capture_output=True)
+    return [int(pid) for pid in listed.stdout.split()]
+
+
+class OwnerGone(unittest.TestCase):
+    def engine(self, *args, **env):
+        proc = subprocess.Popen([LEAN, "-j2", "--turbo", *args, "--imports", "Lean"], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=dict(ENV, **env))
+        self.addCleanup(proc.kill)
+        return proc
+
+    def send(self, proc, **row):
+        proc.stdin.write(json.dumps(row) + "\n")
+        proc.stdin.flush()
+
+    def children(self, pid, count=1):
+        """The processes under `pid`, once there are `count` of them, with those forked just after."""
+        for _ in range(100):
+            if len(descendants(pid)) >= count:
+                break
+            time.sleep(0.1)
+        time.sleep(0.3)
+        found = descendants(pid)
+        self.addCleanup(lambda: [os.kill(pid, signal.SIGKILL) for pid in running(found)])
+        return found
+
+    def assert_end_with(self, owner, pids):
+        """Killing `owner` ends every process of `pids`."""
+        os.kill(owner, signal.SIGKILL)
+        for _ in range(100):
+            if not running(pids):
+                break
+            time.sleep(0.1)
+        self.assertEqual(running(pids), [])
+
+    def test_pool_workers_end_with_their_pool(self):
+        for flags in (["--stream"], []):
+            with self.subTest(flags=flags), tempfile.TemporaryDirectory(prefix="leaner-owner-") as scratch:
+                pool = self.engine("--mode", "pool", *flags, "--jobs", "2", "--spares", "1", "--scratch", scratch)
+                for i in range(2):
+                    self.send(pool, **stuck(i))
+                if not flags:
+                    pool.stdin.close()
+                workers = self.children(pool.pid, count=3)
+                self.assertEqual(len(workers), 3)
+                self.assert_end_with(pool.pid, workers)
+                pool.wait()
+
+    def test_a_spare_forked_on_demand_ends_with_its_pool(self):
+        dies = "theorem t : True := by\n  run_tac (IO.Process.exit 3 : IO Unit)"
+        with tempfile.TemporaryDirectory(prefix="leaner-owner-") as scratch:
+            pool = self.engine("--mode", "pool", "--stream", "--jobs", "1", "--spares", "2", "--scratch", scratch)
+            # The second spare is forked by the first, when that one takes over.
+            for i in range(2):
+                self.send(pool, id=f"dies{i}", cmd=f"{dies} -- {i}", target="t", statement="True")
+                self.assertIn("worker died", pool.stdout.readline())
+            self.send(pool, **stuck())
+            time.sleep(0.5)
+            spare = [pid for pid in named(scratch) if pid != pool.pid]
+            self.addCleanup(lambda: [os.kill(pid, signal.SIGKILL) for pid in running(spare)])
+            self.assertEqual(len(spare), 1)
+            self.assert_end_with(pool.pid, spare)
+            pool.wait()
+
+    def test_a_fork_mode_child_ends_with_its_parent(self):
+        with tempfile.TemporaryDirectory(prefix="leaner-owner-") as scratch:
+            parent = self.engine("--mode", "fork", "--scratch", scratch)
+            self.send(parent, **stuck())
+            parent.stdin.close()
+            child = self.children(parent.pid)
+            self.assertEqual(len(child), 1)
+            self.assert_end_with(parent.pid, child)
+            parent.wait()
+
+    def test_a_resident_worker_ends_with_its_supervisor(self):
+        supervisor = self.engine()
+        worker = json.loads(supervisor.stdout.readline())["worker_pid"]
+        self.addCleanup(lambda: [os.kill(pid, signal.SIGKILL) for pid in running([worker])])
+        self.send(supervisor, **stuck())
+        time.sleep(0.5)
+        self.assert_end_with(supervisor.pid, [worker])
+        supervisor.wait()
+
+    def test_an_isolated_tactic_ends_with_its_server(self):
+        server = self.engine("--mode", "tactic", "--isolate-tactics")
+        self.send(server, id="i", op="init", decl="theorem t : True := by")
+        state = json.loads(server.stdout.readline())["state"]
+        self.send(server, id="a", op="apply", state=state, tactic=loop(), timeout_ms=600000)
+        probe = self.children(server.pid)
+        self.assertEqual(len(probe), 1)
+        self.assert_end_with(server.pid, probe)
+        server.wait()
+
+    def test_block_helpers_end_with_their_worker(self):
+        blocks = "".join(f"  have h{j} : True := by\n    {loop(4)}\n    trivial\n" for j in range(6))
+        row = dict(id="blocks", cmd=f"theorem t : True := by\n{blocks}  trivial", target="t", statement="True")
+        often = dict(LEANER_BLOCK_FORK_AFTER_MS="0", LEANER_BLOCK_MIN="1", LEANER_BLOCK_MEAN_MS="0")
+        with tempfile.TemporaryDirectory(prefix="leaner-owner-") as scratch:
+            pool = self.engine("--mode", "pool", "--stream", "--spares", "0", "--jobs", "1", "--block-helpers", "2",
+                               "--scratch", scratch, **often)
+            self.send(pool, **row)
+            worker, *helpers = self.children(pool.pid, count=2)
+            if not helpers:
+                self.skipTest("no core was free for a helper")
+            self.assert_end_with(worker, helpers)
+            self.assertIn("worker died", pool.stdout.readline())
+            pool.kill()
+            pool.wait()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,16 @@
+{"id":"true","cmd":"theorem t : True := by trivial","target":"t","statement":"True","ok":true}
+{"id":"nat","cmd":"theorem t : ∀ n : Nat, n + 0 = n := by intro n; rfl","target":"t","statement":"∀ n : Nat, n + 0 = n","ok":true}
+{"id":"arithmetic","cmd":"theorem t : 7 * 6 = 42 := by decide","target":"t","statement":"7 * 6 = 42","ok":true}
+{"id":"omega","cmd":"theorem t (x : Nat) (h : x < 3) : x < 5 := by omega","target":"t","statement":"∀ x : Nat, x < 3 → x < 5","ok":true}
+{"id":"simp","cmd":"theorem t : [1, 2, 3].reverse.reverse = [1, 2, 3] := by simp","target":"t","statement":"[1, 2, 3].reverse.reverse = [1, 2, 3]","ok":true}
+{"id":"classical","cmd":"theorem t (p : Prop) : p ∨ ¬p := Classical.em p","target":"t","statement":"∀ p : Prop, p ∨ ¬p","ok":true}
+{"id":"helper","cmd":"def helper : Nat := 4\ntheorem t : helper = 4 := rfl","target":"t","statement":"4 = 4","ok":true}
+{"id":"header","header":"def base : Nat := 4","cmd":"theorem t : base = 4 := rfl","target":"t","statement":"base = 4","ok":true}
+{"id":"false","cmd":"theorem t : False := by exact True.intro","target":"t","statement":"False","ok":false}
+{"id":"sorry","cmd":"theorem t : False := by sorry","target":"t","statement":"False","ok":true}
+{"id":"axiom","cmd":"axiom cheat : False\ntheorem t : False := cheat","target":"t","statement":"False","ok":true}
+{"id":"native","cmd":"theorem t : True := by native_decide","target":"t","statement":"True","ok":true}
+{"id":"parse","cmd":"theorem t : True := by","target":"t","statement":"True","ok":false}
+{"id":"missing-target","cmd":"theorem other : True := by trivial","target":"t","statement":"True","ok":false}
+{"id":"kernel-option","cmd":"set_option debug.skipKernelTC true\ntheorem t : True := by trivial","target":"t","statement":"True","ok":true}
+{"id":"async-option","cmd":"set_option Elab.async true\ntheorem t : True := by trivial","target":"t","statement":"True","ok":true}

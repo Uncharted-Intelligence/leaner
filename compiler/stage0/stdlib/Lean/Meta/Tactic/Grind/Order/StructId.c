@@ -1888,8 +1888,8 @@ else
 lean_object* v_a_542_; lean_object* v___x_544_; uint8_t v_isShared_545_; uint8_t v_isSharedCheck_549_; 
 lean_del_object(v___x_327_);
 lean_dec(v_val_325_);
-lean_dec(v_val_319_);
 lean_dec_ref_known(v_a_315_, 1);
+lean_dec(v_val_319_);
 lean_del_object(v___x_311_);
 lean_dec(v_val_309_);
 lean_dec_ref(v_type_292_);

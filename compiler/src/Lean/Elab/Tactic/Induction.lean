@@ -2,6 +2,7 @@
 Copyright (c) 2020 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Leonardo de Moura, Sebastian Ullrich
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 
@@ -102,7 +103,7 @@ def evalAlt (mvarId : MVarId) (alt : Syntax) (addInfo : TermElabM Unit) : Tactic
         else
           -- Admit remaining goals outside the TacticInfo so that the infoview
           -- won't report "no goals" in incomplete proofs.
-          closeUsingOrAdmit <| withInfo <| evalTactic rhs
+          Turbo.asTacticBlock <| closeUsingOrAdmit <| withInfo <| evalTactic rhs
       finally
         pushGoals goals
 
@@ -395,7 +396,7 @@ where
         }
         finished.resolve {
           diagnostics := .empty
-          state? := (← saveState)
+          state? := (← Turbo.scopeSavedStates saveState)
           moreSnaps := (← Core.getAndEmptySnapshotTasks)
         }
         return toAdmit
@@ -564,9 +565,10 @@ where
       Term.withoutTacticIncrementality true do
         let go := evalTacticAt optPreTac[0] mvarId
         if (← read).recover then
-          let saved ← saveState
+          let saved ← Turbo.scopeSavedStates saveState
           Tactic.tryCatch go fun ex => do
             logException ex
+            Term.stopAfterLoggedError
             let msgLog ← Core.getMessageLog
             saved.restore (restoreInfo := false)
             Core.setMessageLog msgLog

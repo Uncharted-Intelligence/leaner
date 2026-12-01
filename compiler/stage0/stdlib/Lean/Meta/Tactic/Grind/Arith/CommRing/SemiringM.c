@@ -5315,11 +5315,11 @@ return v___x_1998_;
 LEAN_EXPORT lean_object* l_panic___at___00__private_Lean_Meta_Tactic_Grind_Arith_CommRing_SemiringM_0__Lean_Grind_CommRing_Expr_denoteAsRingExpr_go_spec__5(lean_object* v_msg_1999_, lean_object* v___y_2000_, lean_object* v___y_2001_, lean_object* v___y_2002_, lean_object* v___y_2003_, lean_object* v___y_2004_, lean_object* v___y_2005_, lean_object* v___y_2006_, lean_object* v___y_2007_, lean_object* v___y_2008_, lean_object* v___y_2009_, lean_object* v___y_2010_){
 _start:
 {
-lean_object* v___x_2012_; lean_object* v___f_2013_; lean_object* v___x_40259__overap_2014_; lean_object* v___x_2015_; 
+lean_object* v___x_2012_; lean_object* v___f_2013_; lean_object* v___x_39811__overap_2014_; lean_object* v___x_2015_; 
 v___x_2012_ = lean_obj_once(&l_panic___at___00__private_Lean_Meta_Tactic_Grind_Arith_CommRing_SemiringM_0__Lean_Grind_CommRing_Expr_denoteAsRingExpr_go_spec__5___closed__0, &l_panic___at___00__private_Lean_Meta_Tactic_Grind_Arith_CommRing_SemiringM_0__Lean_Grind_CommRing_Expr_denoteAsRingExpr_go_spec__5___closed__0_once, _init_l_panic___at___00__private_Lean_Meta_Tactic_Grind_Arith_CommRing_SemiringM_0__Lean_Grind_CommRing_Expr_denoteAsRingExpr_go_spec__5___closed__0);
 v___f_2013_ = lean_alloc_closure((void*)(l_instInhabitedForall___redArg___lam__0___boxed), 2, 1);
 lean_closure_set(v___f_2013_, 0, v___x_2012_);
-v___x_40259__overap_2014_ = lean_panic_fn_borrowed(v___f_2013_, v_msg_1999_);
+v___x_39811__overap_2014_ = lean_panic_fn_borrowed(v___f_2013_, v_msg_1999_);
 lean_dec_ref(v___f_2013_);
 lean_inc(v___y_2010_);
 lean_inc_ref(v___y_2009_);
@@ -5332,7 +5332,7 @@ lean_inc_ref(v___y_2003_);
 lean_inc(v___y_2002_);
 lean_inc(v___y_2001_);
 lean_inc(v___y_2000_);
-v___x_2015_ = lean_apply_12(v___x_40259__overap_2014_, v___y_2000_, v___y_2001_, v___y_2002_, v___y_2003_, v___y_2004_, v___y_2005_, v___y_2006_, v___y_2007_, v___y_2008_, v___y_2009_, v___y_2010_, lean_box(0));
+v___x_2015_ = lean_apply_12(v___x_39811__overap_2014_, v___y_2000_, v___y_2001_, v___y_2002_, v___y_2003_, v___y_2004_, v___y_2005_, v___y_2006_, v___y_2007_, v___y_2008_, v___y_2009_, v___y_2010_, lean_box(0));
 return v___x_2015_;
 }
 }

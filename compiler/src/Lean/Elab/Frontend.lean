@@ -2,6 +2,7 @@
 Copyright (c) 2019 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Leonardo de Moura, Sebastian Ullrich
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 
@@ -147,14 +148,73 @@ private partial def collectCommandLints (t : Language.SnapshotTree) (cmdStx? : O
   t.children.foldl (init := acc) fun acc child =>
     collectCommandLints child.get (child.stx? <|> cmdStx?) acc
 
+/-- Size and modification time of one snapshot dependency file, checked when it is mapped again. -/
+private structure ArtifactStamp where
+  size : Nat
+  sec  : Int
+  nsec : Nat
+  deriving ToJson, FromJson
+
+/--
+Contents of the `<snapshot>.deps` helper file: the dep regions grouped per module, and one stamp per
+file of each module's `oleanParts ++ irParts`. Files written before stamps existed are a bare array
+of artifacts and load without the check.
+-/
+private structure IncrDeps where
+  artifacts : Array ModuleArtifacts := #[]
+  stamps    : Array (Array ArtifactStamp) := #[]
+  /-- The snapshot file is an image packed by `packIncrSnapshot`: it holds every dependency region
+  itself, so none is mapped separately, and its stamps are read from the image's `IncrSnapshot`. -/
+  image     : Bool := false
+  deriving ToJson, FromJson
+
 /--
 On-disk wrapper for `--incr-(header-)save`: bundles the snapshot with the indices
 `runInitAttrsForModules` walks on load so we skip page-faulting dep-region `Name`s for modules
-without `[init]` work.
+without `[init]` work, and with the dependency stamps, so an image needs no `.deps` parsing.
 -/
 private structure IncrSnapshot where
   snap        : Language.Lean.InitialSnapshot
   initModIdxs : Array Nat
+  deps        : IncrDeps := {}
+
+@[extern "lean_pack_snapshot_image"]
+private opaque packSnapshotImage (image snapshot : @& String) (groups : @& Array (Array String)) :
+    IO Unit
+
+private def stampArtifacts (arts : ModuleArtifacts) : IO (Array ArtifactStamp) :=
+  (arts.oleanParts ++ arts.irParts).mapM fun path => do
+    let md ← path.metadata
+    return { size := md.byteSize.toNat, sec := md.modified.sec, nsec := md.modified.nsec.toNat }
+
+private def checkArtifactStamps (arts : ModuleArtifacts) (stamps : Array ArtifactStamp) :
+    IO Unit := do
+  for path in arts.oleanParts ++ arts.irParts, stamp in stamps do
+    let md ← path.metadata
+    if md.byteSize.toNat != stamp.size || md.modified.sec != stamp.sec
+        || md.modified.nsec.toNat != stamp.nsec then
+      throw <| IO.userError s!"snapshot dependency '{path}' changed since the snapshot was saved"
+
+/-- Checks every dependency stamp of `deps`, striped over up to eight threads. -/
+private def checkIncrDeps (deps : IncrDeps) : IO Unit := do
+  let numWorkers := max 1 (min (System.Platform.Internal.getHardwareConcurrency ()).toNat 8)
+  let tasks ← (List.range numWorkers).toArray.mapM fun w => IO.asTask do
+    let mut i := w
+    while i < deps.artifacts.size do
+      if let some stamps := deps.stamps[i]? then
+        checkArtifactStamps deps.artifacts[i]! stamps
+      i := i + numWorkers
+  for t in tasks do
+    IO.ofExcept (← IO.wait t)
+
+private def parseIncrDeps (depsFile : System.FilePath) : IO IncrDeps := do
+  let json ← IO.ofExcept <| Json.parse (← IO.FS.readFile depsFile)
+  match (fromJson? json : Except String IncrDeps) with
+  | .ok deps => return deps
+  | .error e =>
+    match (fromJson? json : Except String (Array ModuleArtifacts)) with
+    | .ok artifacts => return { artifacts }
+    | .error _ => throw <| IO.userError s!"failed to parse snapshot deps file {depsFile}: {e}"
 
 /--
 Assembles `ModuleArtifacts`, the `--incr-save` helper file's format, from flat regions so that
@@ -193,14 +253,19 @@ private unsafe def readModuleArtifactRegions (arts : ModuleArtifacts) :
     irRegions := irRegions.push region
   return oleanRegions ++ irRegions
 
-/-- Loads a snapshot saved by `--incr-(header-)save`. -/
-private unsafe def loadIncrSnapshot (fname : System.FilePath) :
-    IO IncrSnapshot := do
-  let depsFile := fname.addExtension "deps"
-  let moduleArts : Array ModuleArtifacts ←
-    match Json.parse (← IO.FS.readFile depsFile) >>= fromJson? with
-    | .ok arts => pure arts
-    | .error e => throw <| IO.userError s!"failed to parse snapshot deps file {depsFile}: {e}"
+/--
+Loads a snapshot saved by `--incr-(header-)save`, or an image packed by `packIncrSnapshot`; with
+`inMemory`, an image is copied into memory (`CompactedRegion.readInMemory`) rather than mapped.
+-/
+private unsafe def loadIncrSnapshot (fname : System.FilePath) (inMemory := false) :
+    IO (IncrSnapshot × Option CompactedRegion) := do
+  let deps ← parseIncrDeps (fname.addExtension "deps")
+  if deps.image then
+    let (data, region) ← if inMemory then CompactedRegion.readInMemory (α := IncrSnapshot) fname #[]
+      else CompactedRegion.read (α := IncrSnapshot) fname #[]
+    checkIncrDeps data.deps
+    return (data, some region)
+  let moduleArts := deps.artifacts
   -- Modules are mutually independent (cross-module references go through the constant map, not
   -- region pointers), so read them in parallel. Spawn exactly `numWorkers` striped tasks.
   -- Parallelism overlaps each region's cold root-page fault I/O: for an `import Mathlib` snapshot,
@@ -218,6 +283,8 @@ private unsafe def loadIncrSnapshot (fname : System.FilePath) :
       let mut regions : Array CompactedRegion := #[]
       let mut i := w
       while i < moduleArts.size do
+        if let some stamps := deps.stamps[i]? then
+          checkArtifactStamps moduleArts[i]! stamps
         regions := regions ++ (← readModuleArtifactRegions moduleArts[i]!)
         i := i + numWorkers
       return regions))
@@ -226,7 +293,56 @@ private unsafe def loadIncrSnapshot (fname : System.FilePath) :
     depRegions := depRegions ++ (← IO.ofExcept t.get)
   -- The snapshot region itself references every loaded dep region.
   let (data, _region) ← CompactedRegion.read (α := IncrSnapshot) fname depRegions
-  return data
+  return (data, none)
+
+/--
+Packs a snapshot written by `--incr-header-save` together with every dependency region it maps
+into one image file: each region is rebased into a single address range, so loading the image is
+one `mmap` instead of one per region file, and no region can land away from its saved address
+(which would force a pointer-fixup walk over the whole snapshot). The multi-file snapshot is
+removed; the dependency stamps travel inside the image and are checked on load as before.
+-/
+def packIncrSnapshot (snapshot image : System.FilePath) : IO Unit := do
+  let deps ← parseIncrDeps (snapshot.addExtension "deps")
+  -- Dependency chains as the loader maps them: a module's `.olean` parts, and its IR parts.
+  let groups := deps.artifacts.flatMap fun a =>
+    #[a.oleanParts.map (·.toString), a.irParts.map (·.toString)].filter (!·.isEmpty)
+  packSnapshotImage image.toString snapshot.toString groups
+  IO.FS.writeFile (image.addExtension "deps") (toJson { image := true : IncrDeps }).compress
+  IO.FS.removeFile snapshot
+  IO.FS.removeFile (snapshot.addExtension "deps")
+
+/--
+Runs the `[init]` declarations of a loaded snapshot's imported modules.
+
+Initializers roughly perform one of two functions: initializing their own variable, or contributing
+to some `IO.Ref` whose value will likely end up in the environment. Any environment changes are
+already in the loaded env, but global variables are used even after the environment is assembled,
+so all initializers run. This works in practice but could in theory diverge in behavior when
+strange initializers are involved.
+-/
+private unsafe def runSnapshotInitializers (incr : IncrSnapshot) (opts : Options) : IO Unit := do
+  let some res := incr.snap.processedResult.get | return
+  withImporting do
+    Lean.runInitAttrsForModules res.cmdState.env incr.initModIdxs opts
+  -- `withImporting` resets the initializer-execution flag in `finally`; a caller that goes on to
+  -- `importModules` (the slow path in `Language.Lean.process`, taken when the loaded header doesn't
+  -- match the new file's imports) needs it set.
+  enableInitializersExecution
+
+/--
+The post-import environment of a header snapshot written by `--incr-header-save`, with the imported
+modules' `[init]` declarations run as `--incr-load` runs them, paired with the mapped region when
+the snapshot is an image. The snapshot's dependencies must be unchanged since it was saved;
+`enableInitializersExecution` must have been called.
+-/
+unsafe def loadIncrHeaderEnv (fname : System.FilePath) (opts : Options) (inMemory := false) :
+    IO (Environment × Option CompactedRegion) := do
+  let (incr, region?) ← loadIncrSnapshot fname inMemory
+  let some res := incr.snap.processedResult.get
+    | throw <| IO.userError s!"snapshot '{fname}' holds no processed header"
+  runSnapshotInitializers incr opts
+  return (res.cmdState.env, region?)
 
 /--
 Resolves every `SnapshotTask.cancelTk?` reachable from the given snapshot tree so that the
@@ -312,26 +428,12 @@ def runFrontend
         mainModuleName, opts, trustLevel, plugins
       }
   let old? ← incrLoadFileName?.mapM fun incrFile => do
-    let incr ← unsafe loadIncrSnapshot incrFile
+    let (incr, _) ← unsafe loadIncrSnapshot incrFile
+    unsafe runSnapshotInitializers incr opts
     -- A loaded snapshot may have been saved from a different file (e.g. via `--incr-header-save`
     -- on stdin) and so bake in a different `mainModule`. Patch it to match this invocation
     -- so generated names like `_private.<mainModule>.<hash>...` stay consistent.
-    let snap := setMainModule incr.snap mainModuleName
-    if let some res := snap.processedResult.get then
-      withImporting do
-        -- The central incr HACK:
-        -- Initializers roughly perform one of two functions: initializing their own variable, or
-        -- contributing to some IO.Ref whose value will likely end up in the environment. Any
-        -- environment changes should already be available in the loaded env, but we still need to
-        -- initialize global vars used even after the environment is assembled, so we run all
-        -- initializers. This works in practice but at least in theory, it could lead to some
-        -- divergence in behavior when strange initializers are involved.
-        unsafe Lean.runInitAttrsForModules res.cmdState.env incr.initModIdxs opts
-      -- `withImporting` resets the initializer-execution flag in `finally`, but the slow path in
-      -- `Language.Lean.process` (taken when the loaded header doesn't match the new file's
-      -- imports) calls `importModules`, which in turn requires the flag to be set. Restore it.
-      unsafe enableInitializersExecution
-    return snap
+    return setMainModule incr.snap mainModuleName
   let processor := Language.Lean.process
   let snap ← processor setup old? ctx
   let snaps := Language.toSnapshotTree snap
@@ -354,12 +456,13 @@ def runFrontend
   -- `regionsToModuleArtifacts`), needed to map the snapshot back in before we can access `env`.
   let saveSnap (incrFile : System.FilePath) (snapToSave : Language.Lean.InitialSnapshot) :
       IO Unit := do
+    let artifacts := regionsToModuleArtifacts env.header.regions
+    let deps : IncrDeps := { artifacts, stamps := ← artifacts.mapM stampArtifacts }
     let toSave : IncrSnapshot :=
-      { snap := snapToSave, initModIdxs := getRegularInitAttrModIdxs env }
+      { snap := snapToSave, initModIdxs := getRegularInitAttrModIdxs env, deps }
     let compactor ← (unsafe CompactedRegion.save incrFile `_snap toSave
       env.header.regions none (allowClosures := true))
-    let moduleArts := regionsToModuleArtifacts env.header.regions
-    IO.FS.writeFile (incrFile.addExtension "deps") (toJson moduleArts).compress
+    IO.FS.writeFile (incrFile.addExtension "deps") (toJson deps).compress
     Runtime.forget compactor
 
   -- save full incremental snapshot for next invocation

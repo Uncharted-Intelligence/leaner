@@ -2,6 +2,7 @@
 Copyright (c) 2022 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Leonardo de Moura, Mario Carneiro
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 prelude
@@ -405,6 +406,15 @@ syntax (name := withReducible) "with_reducible " tacticSeq : tactic
 In this setting only definitions tagged as `[reducible]` or type class instances are unfolded.
 -/
 syntax (name := withReducibleAndInstances) "with_reducible_and_instances " tacticSeq : tactic
+
+/--
+`turbo_time_limit ms tacs` runs `tacs` and fails once `ms` milliseconds of wall-clock time have
+passed, at the next point where elaboration checks for interruption, so that
+`first | turbo_time_limit 2000 nlinarith | ...` moves on instead of spending the whole heartbeat
+budget. A checker's own deadline or cancellation stays an interruption and is not caught here.
+Available in `lean --turbo` workers; elsewhere the clock is never consulted and `tacs` simply runs.
+-/
+syntax (name := turboTimeLimit) "turbo_time_limit " num ppSpace tacticSeq : tactic
 
 /--
 `withImplicit tacs` executes `tacs` using the `.implicit` transparency setting.

@@ -1622,9 +1622,9 @@ return v___x_249_;
 LEAN_EXPORT lean_object* l___private_Std_Sync_Channel_0__Std_CloseableChannel_Consumer_resolve___redArg___lam__0___boxed(lean_object* v___x_251_, lean_object* v___y_252_){
 _start:
 {
-uint8_t v___x_406__boxed_253_; uint8_t v_res_254_; lean_object* v_r_255_; 
-v___x_406__boxed_253_ = lean_unbox(v___x_251_);
-v_res_254_ = l___private_Std_Sync_Channel_0__Std_CloseableChannel_Consumer_resolve___redArg___lam__0(v___x_406__boxed_253_);
+uint8_t v___x_372__boxed_253_; uint8_t v_res_254_; lean_object* v_r_255_; 
+v___x_372__boxed_253_ = lean_unbox(v___x_251_);
+v_res_254_ = l___private_Std_Sync_Channel_0__Std_CloseableChannel_Consumer_resolve___redArg___lam__0(v___x_372__boxed_253_);
 v_r_255_ = lean_box(v_res_254_);
 return v_r_255_;
 }

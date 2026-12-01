@@ -2,6 +2,7 @@
 Copyright (c) 2020 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 prelude
@@ -259,8 +260,10 @@ partial def lambdaTelescopeDSimp (e : Expr) (k : Array Expr → Expr → SimpM �
 where
   go (xs : Array Expr) (e : Expr) : SimpM α := do
     match e with
-    | .lam n d b c => withLocalDecl n c (← dsimp d) fun x => go (xs.push x) (b.instantiate1 x)
-    | e => k xs e
+    | .lam n d b c =>
+      withLocalDecl n c (← dsimp (d.instantiateRev xs)) fun x => go (xs.push x) b
+    -- Substitute the opened binders once, rather than rebuilding every remaining body.
+    | e => k xs (e.instantiateRev xs)
 
 /--
 We use `withNewLemmas` whenever updating the local context.
@@ -768,10 +771,108 @@ def simpCore (e : Expr) (ctx : Simp.Context) (simprocs : SimprocsArray := #[]) (
   | none   => Simp.mainCore e ctx s (methods := Simp.mkDefaultMethodsCore simprocs)
   | some d => Simp.mainCore e ctx s (methods := Simp.mkMethods simprocs d (wellBehavedDischarge := false))
 
+@[extern "lean_turbo_same_structure"]
+private opaque sameStructure {α : Type} (a b : @& α) : Bool
+
+@[extern "lean_turbo_structure_hash"]
+private opaque structureHash {α : Type} (a : @& α) : UInt64
+
+/-- What `simp` returned, with what it read: `ctx` without its local context indices. -/
+private structure SimpMemo where
+  ctx : Simp.Context
+  insts : LocalInstances
+  opts : Options
+  reads : ObjectReads
+  result : Simp.Result
+  used : Simp.UsedSimps
+
+@[extern "lean_turbo_app_memo_find"]
+private opaque simpMemoFind (t : @& Expr) (config extra : UInt64) (insts : @& LocalInstances)
+    (env : @& Environment) (opts : @& Options) : BaseIO (Option SimpMemo)
+
+@[extern "lean_turbo_app_memo_store"]
+private opaque simpMemoStore (t : @& Expr) (config extra : UInt64) (insts : @& LocalInstances)
+    (env : @& Environment) (opts : @& Options) (value : @& SimpMemo) : BaseIO Bool
+
+/-- The fixed key parts of the table, which `SimpMemo.holds` compares by data instead. -/
+private def simpMemoInsts : LocalInstances := #[]
+private def simpMemoOpts : Options := {}
+
+/-- The number in the key: fresh simp sets of equal data have equal hashes. The top bit keeps these entries
+apart from those of `mkAppM`, in the same table. -/
+private def simpMemoExtra (ctx : Simp.Context) (mcfg : Context) : UInt64 :=
+  mixHash mcfg.defEqFailureExtra (structureHash ctx) ||| ((1 : UInt64) <<< 63)
+
+private def SimpMemo.holds (memo : SimpMemo) (ctx : Simp.Context) (mcfg : Context) (opts : Options)
+    (mctx : MetavarContext) : Bool :=
+  sameStructure memo.ctx ctx && sameStructure memo.insts mcfg.localInstances && sameStructure memo.opts opts &&
+    memo.reads.holds mcfg.lctx mctx
+
+/-- Whether all lemmas of `ctx` are global: a local one could read any local declaration. -/
+private def globalLemmasOnly (ctx : Simp.Context) : Bool :=
+  ctx.simpTheorems.all fun thms => thms.lemmaNames.fold (init := true) fun ok o =>
+    ok && o matches .decl ..
+
+/-- Keeps what `simp` returned for a term without metavariables. -/
+private def rememberSimp (e : Expr) (ctx : Simp.Context) (env : Environment) (numPostponed lctxReads : Nat)
+    (r : Simp.Result) (used : Simp.UsedSimps) : MetaM Unit := do
+  let opts ← getOptions
+  if r.expr.hasMVar || (r.proof?.any (·.hasMVar)) || numPostponed != (← getNumPostponed) then return
+  if opts.hasTrace || (unsafe !ptrEq env (← getEnv)) then return
+  if lctxReads != (← Simp.simpLCtxReadsRef.get) then return
+  unless globalLemmasOnly ctx do return
+  let mcfg ← read
+  let seeds := #[e, r.expr] ++ r.proof?.toArray ++ mcfg.localInstances.map (·.fvar)
+  let some reads := readsOf? mcfg.lctx (← getMCtx) seeds | return
+  let memo : SimpMemo := { ctx, insts := mcfg.localInstances, opts, reads, result := r, used }
+  discard <| simpMemoStore e mcfg.configKey (simpMemoExtra ctx mcfg) simpMemoInsts env simpMemoOpts memo
+
+/-- What `simp` returned for `e` if all it read is unchanged. -/
+private def rememberedSimp? (e : Expr) (ctx : Simp.Context) : MetaM (Option SimpMemo) := do
+  let mcfg ← read
+  let some memo ← simpMemoFind e mcfg.configKey (simpMemoExtra ctx mcfg) simpMemoInsts (← getEnv) simpMemoOpts
+    | return none
+  return if memo.holds ctx mcfg (← getOptions) (← getMCtx) then some memo else none
+
+/-- Whether this call of `simp` may be remembered: in a checked run, on a term without metavariables, with no
+simproc to run (`simp only` passes an empty set) and no discharger, which could read anything. The options are
+read first: the bootstrap compiler interprets `simp`, and has none of the memo's natives. -/
+private def simpMemoApplies (e : Expr) (simprocs : SimprocsArray) (discharge? : Option Simp.Discharge) : MetaM Bool := do
+  unless (← getOptions).get `synthInstance.sharedScope (0 : Nat) != 0 do return false
+  unless simprocs.all (fun s => s.pre.root.isEmpty && s.post.root.isEmpty) do return false
+  return discharge?.isNone && !e.hasMVar && (← read).keepsDefEqFailures && !(← isDiagnosticsEnabled)
+
+/-- `simpCore` starting from no used lemmas, finding or keeping its outcome. -/
+private def simpRemembering (e : Expr) (ctx : Simp.Context) (simprocs : SimprocsArray) (discharge? : Option Simp.Discharge)
+    (diag : Simp.Diagnostics) : MetaM (Simp.Result × Stats) := do
+  let keyCtx := ctx.withoutLctxInitIndices
+  if let some memo ← rememberedSimp? e keyCtx then return (memo.result, { usedTheorems := memo.used, diag })
+  let env ← getEnv
+  let numPostponed ← getNumPostponed
+  let lctxReads ← Simp.simpLCtxReadsRef.get
+  let (r, s) ← simpCore e ctx simprocs discharge? { diag }
+  rememberSimp e keyCtx env numPostponed lctxReads r s.usedTheorems
+  return (r, { s with })
+
+/-- `init` with the lemmas of `stats` after its own, as recording them along the way would have it. Lemmas used
+are only reported, so a run does not depend on those it starts from. -/
+private def addUsed (init : Simp.State) (stats : Stats) : MetaM Stats := do
+  if init.usedTheorems.size == 0 then return stats
+  let usedTheorems := stats.usedTheorems.toArray.foldl Simp.UsedSimps.insert init.usedTheorems
+  Simp.recordSimpUses { usedTheorems }
+  return { stats with usedTheorems }
+
+private def simpMemoizing (e : Expr) (ctx : Simp.Context) (simprocs : SimprocsArray) (discharge? : Option Simp.Discharge)
+    (init : Simp.State) : MetaM (Simp.Result × Stats) := do
+  unless ← simpMemoApplies e simprocs discharge? do
+    let (r, s) ← simpCore e ctx simprocs discharge? init
+    return (r, { s with })
+  let (r, stats) ← simpRemembering e ctx simprocs discharge? init.diag
+  return (r, ← addUsed init stats)
+
 def simp (e : Expr) (ctx : Simp.Context) (simprocs : SimprocsArray := #[]) (discharge? : Option Simp.Discharge := none)
     (stats : Stats := {}) : MetaM (Simp.Result × Stats) := do profileitM Exception "simp" (← getOptions) do
-  let (r, s) ← simpCore e ctx simprocs discharge? { stats with }
-  return (r, { s with })
+  simpMemoizing e ctx simprocs discharge? { stats with }
 
 def dsimp (e : Expr) (ctx : Simp.Context) (simprocs : SimprocsArray := #[])
     (stats : Stats := {}) : MetaM (Expr × Stats) := do profileitM Exception "dsimp" (← getOptions) do

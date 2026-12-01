@@ -1,0 +1,218 @@
+# `leaner`: Leaner from Python
+
+The Python package `leaner` checks Lean proofs with Leaner from a Python
+program: many proofs at a time against their statements, with a checker that
+keeps its imports loaded between calls, and a tactic server for proof search,
+in synchronous and asyncio forms. It also checks files and folders as `leaner
+check` does, and builds Lake projects. It needs Python 3.11 or later and nothing
+else from Python.
+
+```bash
+pip install "leaner @ git+https://github.com/Uncharted-Intelligence/leaner#subdirectory=python"
+```
+
+> Note: Install from the Git URL above (not bare `pip install leaner`, which
+> resolves to an unrelated package on PyPI).
+
+The package runs Leaner, which you [install](../README.md#install) separately.
+It locates the engine in this order:
+
+1. the `binary=` argument (`explicit`);
+2. `$LEANER_LEAN` (path to Leaner's `lean`);
+3. `$LEANER_TOOLCHAIN` (a version `>= v4.33.0`, such as `v4.34.0` or
+   `leanprover/lean4:v4.34.0`, resolved in a checkout's `build/versions/<ver>/`
+   or matching `compiler/build/release/stage1`, or
+   `$LEANER_HOME/toolchains/<version>/bin/lean`);
+4. the nearest `lean-toolchain` file walking upward from `project=` (or the
+   current directory when `project=` is omitted; passing `project=` isolates
+   lookup to that project so another directory's `lean-toolchain` or checkout
+   build is not used);
+5. a local Leaner checkout build (`compiler/build/release/stage1/bin/lean` or
+   the highest `build/versions/*/build/release/stage1/bin/lean`);
+6. an installed toolchain: `lean` beside `leaner` on `PATH` (skipped when
+   `leaner` is the standalone `~/.leaner/bin/leaner` dispatcher),
+   `$LEANER_HOME/current/bin/lean`, or the highest installed `>= v4.33.0`
+   toolchain under `$LEANER_HOME/toolchains/<version>/bin/lean` (`$LEANER_HOME`
+   defaults to `~/.leaner`).
+
+If `$LEANER_TOOLCHAIN` or `lean-toolchain` names an unsupported channel, a
+version below `v4.33.0`, or a version that is not installed, `find_binary` raises
+`LeanerNotFound` rather than falling back to another toolchain. `lake()`,
+`build()`, `snapshot()`, and `doctor()` follow the same project-scoped
+resolution and run the `lake` belonging to the resolved toolchain.
+
+For Mathlib, run your program inside a Lake project that depends on Mathlib, as
+for the `leaner` command, or pass `project=` with the project's folder; the
+package asks the project's `lake env` for Mathlib's location once. With
+`use_lake_env=False` it uses no project, for proofs that import only Lean's own
+library (`imports="Lean"`).
+
+## What a verdict means
+
+Each request holds a proof to check (`cmd`, Lean text that declares a theorem),
+the name of the theorem it must declare (`target`) and the type that theorem
+must have (`statement`). A verdict's `ok` says that the proof elaborated without
+errors, declared `target`, and that its type is `statement`, up to Lean's
+definitional equality. By default that is all it says, as for an ordinary Lean
+file: a proof may use `sorry`, an axiom of its own or `native_decide`, and the
+verdict reports each (`used_sorry`, `declared_axiom`, `axioms`). Count a proof as
+correct when `ok` is true and `used_sorry` is not.
+
+`verdict.is_complete` is `True` when `ok` is true and neither `used_sorry`,
+`timeout`, nor `canceled` is set—use it (or `strict=True`) when you want a
+single boolean for a finished proof.
+
+For proofs you do not trust, such as a model's, pass `strict=True`. A proof may
+then only state and prove theorems: `sorry`, `native_decide`, code that runs
+while it is checked (`#eval`, `run_tac`), option changes, network access and
+search tactics are refused before anything runs, and an accepted proof's axioms
+stay inside `propext`, `Classical.choice` and `Quot.sound`. A refused proof's
+verdict names the rule in `policy`.
+
+```python
+checker = ResidentChecker(strict=True)
+```
+
+A request may also have a `header`: commands such as `open` or `variable` that
+come before the statement. The `header`, `statement` and `target` are trusted and
+never filtered; only `cmd` is. So never put text you do not trust in a header.
+
+## Checking proofs
+
+```python
+from leaner import CheckRequest, ResidentChecker
+
+requests = [
+    CheckRequest(id="a", cmd="theorem t : 2 + 2 = 4 := by decide", target="t", statement="2 + 2 = 4"),
+    CheckRequest(id="b", cmd="theorem t : 2 + 2 = 5 := by decide", target="t", statement="2 + 2 = 5"),
+]
+with ResidentChecker(imports="Lean", use_lake_env=False, jobs=4) as checker:
+    for verdict in checker.check(requests):
+        print(verdict.id, verdict.ok, verdict.failure_reason)
+```
+
+`check` returns one verdict per request, in request order, and raises if the
+engine breaks that guarantee. `check_unordered` yields verdicts as they finish;
+a batch you stop reading is cancelled before the next one is sent. Request ids
+must be unique within a batch. A request may carry `deadline_ms`, which stops
+its check after that many milliseconds and answers with `timeout=True`.
+
+`ResidentChecker` keeps one Leaner process, with its imports loaded, for the
+life of the object, and checks each batch of requests in its worker processes,
+as `leaner serve` does. `BatchChecker` starts a process per call and pays for
+the imports each time. `race` checks several proofs of one statement at once and
+returns the first that passes, and `cancel` stops a request from another thread.
+
+A verdict carries `ok`, `failure_reason`, `errors`, `warnings`, `decls`,
+`axioms`, `bad_axioms`, `declared_axiom`, `used_sorry`, `canceled`, `timeout`,
+timings, and `raw`, the engine's answer as it came.
+
+| argument | default | meaning |
+|---|---|---|
+| `jobs` | 8 | worker processes, each checking one proof at a time; more than the number of physical cores does not help |
+| `spares` | `max(2, jobs // 2)` | how many workers may be replaced, after a proof crashes or hangs one, before the run gives up |
+| `heartbeats` | 200000 | elaboration budget per check; 0 is unlimited |
+| `timeout_s` | 60 | wall-clock cap per check; a worker past it is replaced |
+| `strict` | `False` | `True` for the strict verdict above |
+| `deadline_ms` | `None` | cooperative wall-clock deadline per check in ms (worker keeps caches) |
+| `stop_at_first_error` | `False` | stop checking a proof on its first error |
+| `block_helpers` | `0` | fork up to N helpers for long proofs' `have`/`calc` blocks |
+| `header_cache` | `None` | cache up to N elaborated trusted headers across statements |
+| `snapshot` | `None` | pre-saved header snapshot file (from `leaner.snapshot(...)`) |
+| `prebuild_search` | `False` | build the `exact?`/`apply?`/`rw?` indexes once before the workers start |
+
+## Searching one tactic at a time
+
+```python
+from leaner import TacticServer
+
+with TacticServer(imports="Lean", use_lake_env=False, timeout_s=30) as server:
+    state = server.init("theorem t (a b : Nat) (h : a <= b) : a + 1 <= b + 1 := by")
+    for step in server.apply_many(state, ["omega", "simp", "exact Nat.succ_le_succ h"]):
+        if step.closed_the_proof:
+            print("closed by", step.tactic, "proved:", step.state.proved)
+            break
+```
+
+The server holds proof states between calls. `apply` raises when a tactic
+fails; `try_apply` and `apply_many` return a `StepResult` instead. Each step may
+carry its own `heartbeats` and `timeout_ms`. A step that does not stop in time
+restarts the server, and states of the old process are refused afterwards.
+
+`done` means that no goals are left; `proved` means that the finished proof also
+passed Lean's kernel. Neither excludes `sorry`, which closes every goal: count a
+step as a proof when `proved` is true and `used_sorry` is not, or open the server
+with `strict=True`, which refuses `sorry`.
+
+`TacticServerPool` shares a few server processes among many searches, and
+`leaner.aio` has `AsyncTacticServer` and `AsyncTacticServerPool` for asyncio.
+
+## Checking files and folders
+
+`check_files` checks what [`leaner check`](../docs/cli.md#leaner-check) checks:
+Lean files, folders of them, and proof lists (`.jsonl`). It runs that command,
+so each file is checked on its own, with its own `import` lines, and the files
+that share their imports load them once.
+
+```python
+from leaner import check_files
+
+report = check_files("examples/first-steps")
+print(report.summary)                    # 2 of 4 correct, 1 wrong, 1 incomplete
+for verdict in report.wrong:
+    print(verdict.id, verdict.failure_reason)
+```
+
+The report sorts the verdicts into `correct`, `incomplete` (Lean accepts the
+proof, which uses `sorry`) and `wrong`, and `all_correct` is true when nothing is
+wrong or incomplete, which is when `leaner check` exits with 0. `results` holds
+every verdict, sorted by `id`: the file's path as you gave it, or the proof's
+`id` in its list.
+
+`check_files` takes one path or several, and `jobs`, `timeout_s`, `strict` and
+`imports`, which are the command's `--jobs`, `--timeout`, `--strict` and
+`--imports`. A file that imports Mathlib, or a module of your project, needs
+that project: run your program inside it, or pass `project=`. When the files
+cannot be checked at all, for example because Mathlib cannot be imported,
+`check_files` raises `LeanerError` instead of reporting the proofs as wrong.
+
+## Building a project, snapshots, and diagnostics
+
+```python
+from leaner import build, doctor, lake, snapshot
+
+doctor(project="~/my-project")                           # check toolchain, PATH, Lake env
+lake("exe", "cache", "get", project="~/my-project")      # any Lake command
+done = build(project="~/my-project")                     # lake build, as `leaner build`
+snapshot("mathlib.snap", project="~/my-project")         # save a fast-start snapshot
+print(done.returncode)
+```
+
+`lake` runs the `lake` of the Leaner toolchain with the arguments you give, and
+`build` runs its `lake build`, which [shares the loading of
+imports](../leanker/README.md) between files; `build("--fresh")` builds as Lean's
+Lake does. Both run in `project`, or else in the Lake project the current
+directory is in, even from one of its subfolders. They return the finished
+process: a build that fails is not an error in Python, so read `returncode`.
+Lake writes to the terminal; pass `capture=True` to get its output as text
+instead, in the result's `stdout` and `stderr`.
+
+## Errors
+
+Every error derives from `LeanerError`: `LeanerUsageError` for a wrong
+argument, `LeanerNotFound` when Leaner is not found, `LeanerTimeout`,
+`LeanerProtocolError` for a broken stream (the process is restarted), and
+`LeanerRequestError` for a step the engine refused.
+
+## Tests
+
+```bash
+pip install -e 'python/[dev]'
+python -m pytest python/tests -q
+```
+
+Most of them run against a stand-in for the engine, and those in
+`tests/test_commands.py` against a stand-in for the toolchain. Those in
+`tests/test_real_binary.py` run Leaner and Mathlib, and are skipped unless both
+are found; `tests/python_client.py` at the root of the repository runs the
+package against a built Leaner without Mathlib.

@@ -1,0 +1,11 @@
+;; macOS sandbox-exec profile for running `leaner --strict` on untrusted proofs.
+;; Denies all network access and restricts filesystem writes to temporary directories.
+(version 1)
+(allow default)
+(deny network*)
+(deny file-write*)
+(allow file-write*
+  (subpath "/tmp")
+  (subpath "/private/tmp")
+  (subpath "/private/var/folders")
+  (literal "/dev/null"))

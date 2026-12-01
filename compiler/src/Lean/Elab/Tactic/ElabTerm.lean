@@ -2,6 +2,7 @@
 Copyright (c) 2020 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 
@@ -38,7 +39,7 @@ def runTermElab (k : TermElabM α) (mayPostpone := false) : TacticM α :=
     else
       Term.withoutErrToSorry go
 where
-  go := k <* Term.synthesizeSyntheticMVars (postpone := .ofBool mayPostpone)
+  go := Turbo.scopeSavedStates k <* Term.synthesizeSyntheticMVars (postpone := .ofBool mayPostpone)
 
 /-- Elaborate `stx` in the current `MVarContext`. If given, the `expectedType` will be used to help
 elaboration but not enforced (use `elabTermEnsuringType` to enforce an expected type). -/
@@ -334,6 +335,26 @@ private def evalConstructorCore (stx : Syntax) (cfg : Parser.Tactic.ConstructorC
 
 @[builtin_tactic Lean.Parser.Tactic.withImplicit] def evalWithImplicit : Tactic := fun stx =>
   withImplicit <| evalTactic stx[1]
+
+/-- `tryCatch` that also catches interruptions, which the `CoreM` instances never do: the time
+limit has to turn its own interruption into an ordinary failure. -/
+private def catchInterrupt (x : TacticM α) (h : Exception → TacticM α) : TacticM α :=
+  controlAt CoreM fun runInBase => fun ctx sref =>
+    tryCatch (runInBase x ctx sref) fun ex => runInBase (h ex) ctx sref
+
+@[builtin_tactic Lean.Parser.Tactic.turboTimeLimit] def evalTurboTimeLimit : Tactic := fun stx => do
+  let some ms := stx[1].isNatLit? | throwUnsupportedSyntax
+  let outer ← Turbo.getDeadline
+  let mine ← Turbo.instantAfterMs ms
+  Turbo.setDeadline (if outer == 0 then mine else min outer mine)
+  catchInterrupt (do evalTactic stx[2]; Turbo.setDeadline outer) fun ex => do
+    Turbo.setDeadline outer
+    -- Only this limit's interruption becomes a failure; a cancellation or an enclosing deadline
+    -- stays an interruption, which no tactic combinator catches.
+    if ex.isInterrupt && !(← Turbo.cancelRequested) && !(← Turbo.deadlinePassed) &&
+        (← Turbo.clockNs) ≥ mine then
+      throwError "turbo_time_limit: {ms} ms exceeded"
+    throw ex
 
 @[builtin_tactic Lean.Parser.Tactic.withUnfoldingAll] def evalWithUnfoldingAll : Tactic := fun stx =>
   withTransparency TransparencyMode.all <| evalTactic stx[1]

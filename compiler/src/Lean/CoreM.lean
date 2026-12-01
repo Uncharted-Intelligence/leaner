@@ -2,6 +2,7 @@
 Copyright (c) 2020 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 
@@ -15,6 +16,94 @@ import Lean.Compiler.NoncomputableAttr
 public section
 
 namespace Lean
+
+namespace Turbo
+/-!
+A checker worker's interruption, kept by the runtime (`runtime/turbo.c`): a cancellation signal
+sent by its supervisor, or a wall-clock deadline for the request or a `turbo_time_limit` tactic.
+`Core.checkInterrupted` and the kernel's `check_interrupted` read it where they already test cancel
+tokens, so a check stops at the next such point and the worker keeps its process and its caches.
+Plain `lean` never sets either, and reads a zero.
+-/
+
+/-- `0`: not interrupted; `1`: cancelled by signal; `2`: the deadline has passed. -/
+@[extern "lean_turbo_interrupted"] opaque interrupted : BaseIO UInt8
+@[extern "lean_turbo_cancel_requested"] opaque cancelRequested : BaseIO Bool
+/-- The monotonic clock the deadlines are instants of, in nanoseconds. -/
+@[extern "lean_turbo_clock_ns"] opaque clockNs : BaseIO UInt64
+/-- The instant `ms` milliseconds from now on the clock of `clockNs`. A span that clock's 64 bits cannot hold
+ends at their last instant: taken modulo 2^64 it may end in the past, as `2^63 - 1` ms does. -/
+def instantAfterMs (ms : Nat) : BaseIO UInt64 := do
+  let now ← clockNs
+  return now + UInt64.ofNat (min (ms * 1000000) (2 ^ 64 - 1 - now.toNat))
+/-- The deadline in force, as an instant of `clockNs`; `0` for none. -/
+@[extern "lean_turbo_get_deadline"] opaque getDeadline : BaseIO UInt64
+@[extern "lean_turbo_set_deadline"] opaque setDeadline : UInt64 → BaseIO Unit
+/-- Whether the deadline in force has passed, read from the clock now. -/
+@[extern "lean_turbo_deadline_passed"] opaque deadlinePassed : BaseIO Bool
+
+/-!
+A command that ends at its first error, for a run that only needs a verdict. An error logged with recovery
+on is not final while a state saved before it can still be restored: a tactic's `try` restores its state
+when the body throws, and a term that postpones restores the state saved at its start, either discarding the
+messages logged since. So the runtime counts the states saved in such a command, a scope forgets those it
+saved when it ends, and the command stops at an error only while the count is zero
+(`Elab.Term.stopAfterLoggedError`). Plain `lean` never sets the mode, and nothing is counted.
+-/
+
+/-- Whether the command being elaborated ends at its first error that nothing can discard. -/
+@[extern "lean_turbo_stop_mode"] opaque stopMode : BaseIO Bool
+@[extern "lean_turbo_set_stop_mode"] opaque setStopMode : Bool → BaseIO Unit
+/-- In stop mode, how many states `Core.saveState` took that may still be restored. -/
+@[extern "lean_turbo_saved_states"] opaque savedStates : BaseIO UInt64
+@[extern "lean_turbo_set_saved_states"] opaque setSavedStates : UInt64 → BaseIO Unit
+/-- `savedStates` when the tactic being evaluated began (`tacticScope`). -/
+@[extern "lean_turbo_tactic_base"] opaque tacticBase : BaseIO UInt64
+@[extern "lean_turbo_set_tactic_base"] opaque setTacticBase : UInt64 → BaseIO Unit
+
+/-- Counts a state saved in stop mode. -/
+@[inline] def noteSavedState : BaseIO Unit := do
+  if ← stopMode then setSavedStates ((← savedStates) + 1)
+
+/-- Forgets one state `noteSavedState` counted, once nothing can restore it. -/
+@[inline] def dropSavedState : BaseIO Unit := do
+  if ← stopMode then
+    let n ← savedStates
+    if n > 0 then setSavedStates (n - 1)
+
+/-- Runs `x` as the whole life of the states it saves: nothing saved in it is restored after it ends, so
+they count no more. -/
+@[inline] def scopeSavedStates [Monad m] [MonadLiftT BaseIO m] [MonadFinally m] (x : m α) : m α := do
+  if ← (stopMode : BaseIO Bool) then
+    let before ← (savedStates : BaseIO UInt64)
+    try x finally (setSavedStates before : BaseIO Unit)
+  else x
+
+/-- `scopeSavedStates` for the evaluation `x` of one tactic, which `asTacticBlock` refers to. -/
+@[inline] def tacticScope [Monad m] [MonadLiftT BaseIO m] [MonadFinally m] (x : m α) : m α := do
+  if ← (stopMode : BaseIO Bool) then
+    let before ← (savedStates : BaseIO UInt64)
+    let base ← (tacticBase : BaseIO UInt64)
+    (setTacticBase before : BaseIO Unit)
+    try x finally (do setSavedStates before; setTacticBase base : BaseIO Unit)
+  else x
+
+/-- Runs `x`, a block the tactic being evaluated runs once nothing it saved so far can be restored: those
+states count no more while `x` runs. For a tactic that works on the goal, then hands each case to a block. -/
+@[inline] def asTacticBlock [Monad m] [MonadLiftT BaseIO m] [MonadFinally m] (x : m α) : m α := do
+  if ← (stopMode : BaseIO Bool) then
+    let own ← (savedStates : BaseIO UInt64)
+    (do setSavedStates (← tacticBase) : BaseIO Unit)
+    try x finally (setSavedStates own : BaseIO Unit)
+  else x
+
+/-- Runs `x` as an attempt whose caller may discard what it logged, as if a state saved before it could be
+restored until it ends. -/
+@[inline] def asAttempt [Monad m] [MonadLiftT BaseIO m] [MonadFinally m] (x : m α) : m α :=
+  scopeSavedStates do
+    (noteSavedState : BaseIO Unit)
+    x
+end Turbo
 register_builtin_option diagnostics : Bool := {
   defValue := false
   descr    := "collect diagnostic information"
@@ -386,9 +475,15 @@ structure SavedState extends State where
   passedHeartbeats : Nat
 deriving Nonempty
 
-def saveState : CoreM SavedState := do
+/-- `saveState` for a state whose restoring discards no message, which a command that stops at its first error
+does not count (`Turbo.savedStates`). -/
+def saveStateUncounted : CoreM SavedState := do
   let s ← get
   return { toState := s, passedHeartbeats := 0 }
+
+def saveState : CoreM SavedState := do
+  Turbo.noteSavedState
+  saveStateUncounted
 
 /--
 Incremental reuse primitive: if `reusableResult?` is `none`, runs `act` and returns its result
@@ -478,6 +573,8 @@ heartbeat tracking (e.g. `SynthInstance`).
   if let some tk := (← read).cancelTk? then
     if (← tk.isSet) then
       throwInterruptException
+  if (← Turbo.interrupted) != 0 then
+    throwInterruptException
 
 /-- withIncRecDepth for a monad `m` such that `[MonadControlT CoreM n]`.
 Also checks for cancellation, so that recursive elaboration functions

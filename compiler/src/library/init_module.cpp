@@ -3,6 +3,7 @@ Copyright (c) 2014 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 
 Author: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 */
 #include "library/init_module.h"
 #include "library/constants.h"
@@ -16,6 +17,8 @@ Author: Leonardo de Moura
 #include "library/ir_interpreter.h"
 
 namespace lean {
+void initialize_defeq_failure_memo();
+
 void initialize_library_core_module() {
     initialize_formatter();
     initialize_constants();
@@ -35,6 +38,7 @@ void initialize_library_module() {
     initialize_time_task();
     initialize_dynlib();
     initialize_ir_interpreter();
+    initialize_defeq_failure_memo();
 }
 
 void finalize_library_module() {

@@ -2,6 +2,7 @@
 Copyright (c) 2021 Mac Malone. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Mac Malone
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 
@@ -153,7 +154,7 @@ public def ofDecimal? (s : String) : Option Hash :=
 
 /-- Load a hash from a `.hash` file. -/
 public def load? (hashFile : FilePath) : BaseIO (Option Hash) :=
-  ofString? <$> IO.FS.readFile hashFile |>.catchExceptions fun _ => pure none
+  ofString? <$> IO.FS.withFile hashFile .read (·.readToEnd) |>.catchExceptions fun _ => pure none
 
 @[inline] public def mix (h1 h2 : Hash) : Hash :=
   mk <| mixHash h1.val h2.val

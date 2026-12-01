@@ -1,0 +1,374 @@
+diff --git a/src/lake/Lake/Build/Module.lean b/src/lake/Lake/Build/Module.lean
+index 1266fd0..f2d2ec8 100644
+--- a/src/lake/Lake/Build/Module.lean
++++ b/src/lake/Lake/Build/Module.lean
+@@ -2,6 +2,7 @@
+ Copyright (c) 2021 Microsoft Corporation. All rights reserved.
+ Released under Apache 2.0 license as described in the file LICENSE.
+ Authors: Sebastian Ullrich, Mac Malone, Siddharth Bhat
++Modified by Uncharted Intelligence for Leaner (see NOTICE).
+ -/
+ module
+ 
+@@ -15,6 +16,7 @@ import Lake.Build.Job.Register
+ import Lake.Build.Common
+ import Lake.Build.Target
+ import Init.Omega
++import Init.Data.String.Search
+ 
+ /-! # Module Build Definitions -/
+ 
+@@ -376,6 +378,9 @@ def Package.discriminant (self : Package) :=
+   else
+     s!"{self.prettyName}@{self.version}"
+ 
++/-- The modules that another module of the builds in this process imports, and so waits for. -/
++private builtin_initialize importedModules : IO.Ref NameSet ← IO.mkRef {}
++
+ set_option linter.unusedVariables.funArgs false in
+ def fetchImportInfo
+   (fileName : String) (pkgName modName : Name) (header : ModuleHeader)
+@@ -403,6 +408,7 @@ def fetchImportInfo
+       return s
+     else if n = 1 then -- common fast path
+       let mod := mods[0]
++      importedModules.modify (·.insert mod.name)
+       -- Remark: We've decided to disable this check for now
+       -- if imp.importAll && !mod.allowImportAll && pkgName != mod.pkg.keyName then
+       --   logError s!"{fileName}: cannot `import all` \
+@@ -632,10 +638,8 @@ public def Module.depHashFacetConfig : ModuleFacetConfig depHashFacet :=
+ public def Module.depsFacetConfig : ModuleFacetConfig depsFacet :=
+   mkFacetJobConfig fun mod => (·.toOpaque) <$> mod.presetup.fetch
+ 
+-def mkModuleSetup (mod : Module) (presetup : ModulePreSetup) : FetchM ModuleSetup := do
+-  let importArts ← fetchTransImportArts
+-    presetup.directImports presetup.directImportArts !presetup.isModule
+-  return {
++private def moduleSetupWithArts (mod : Module) (presetup : ModulePreSetup)
++    (importArts : NameMap ImportArtifacts) : ModuleSetup := {
+     name := mod.name
+     isModule := presetup.isModule
+     package? := mod.pkg.id?
+@@ -646,6 +650,151 @@ def mkModuleSetup (mod : Module) (presetup : ModulePreSetup) : FetchM ModuleSetu
+     options := presetup.leanOptions
+   }
+ 
++def mkModuleSetup (mod : Module) (presetup : ModulePreSetup) : FetchM ModuleSetup := do
++  let importArts ← fetchTransImportArts
++    presetup.directImports presetup.directImportArts !presetup.isModule
++  return moduleSetupWithArts mod presetup importArts
++
++/-- The complete private import closure of one selected module. The facet is local to
++Lake's current build store, where its input and export jobs have already been resolved. -/
++public structure SharedImportArts where
++  arts : NameMap ImportArtifacts
++  fields : String
++  offsets : Array (String × String.Pos.Raw)
++  deriving Inhabited
++
++builtin_facet leankerPrivateImportClosure : Module => Option SharedImportArts
++
++private def sharedImportArtsFacetConfig : ModuleFacetConfig Module.leankerPrivateImportClosureFacet :=
++  mkFacetJobConfig (buildable := false) fun mod => Job.async do
++    let info ← (← mod.exportInfo.fetch).await
++    let imp : ModuleImport := { module := mod.name, module? := some mod }
++    let direct := ({} : NameMap ImportArtifacts).insert mod.name info.allArts
++    let arts ← fetchTransImportArts #[imp] direct true
++    -- The regular traversal can resolve equivalent providers by workspace order.
++    -- Keep that traversal authoritative if any name has more than one provider.
++    for (name, _) in arts do
++      if (← findModules name).size != 1 then return none
++    let .obj obj := toJson arts | unreachable!
++    let mut fields := ""
++    let mut offsets := #[]
++    for (k, v) in obj do
++      offsets := offsets.push (k, fields.rawEndPos)
++      fields := fields ++ "," ++ (Json.str k).compress ++ ":" ++ v.compress
++    return some {arts, fields, offsets}
++
++/-- Extend a complete private closure with the remaining imports. For a legacy file
++every edge is reachable at full visibility. Module-system files retain the ordinary
++walk, including its separate public, meta, and private visibility rules. -/
++private def legacyImportDelta (shared : SharedImportArts) (presetup : ModulePreSetup)
++    : FetchM (Option (NameMap ImportArtifacts)) := do
++  let mut delta : NameMap ImportArtifacts := {}
++  for (name, value) in presetup.directImportArts do
++    if let some known := shared.arts.find? name then
++      if known.toArrays != value.toArrays then return none
++    else
++      delta := delta.insert name value
++  let mut pending := presetup.directImports.foldr (init := #[]) fun imp rest =>
++    if let some mod := imp.module? then rest.push mod else rest
++  let mut seen : NameSet := {}
++  while let some mod := pending.back? do
++    pending := pending.pop
++    unless shared.arts.contains mod.name || seen.contains mod.name do
++      if (← findModules mod.name).size != 1 then return none
++      seen := seen.insert mod.name
++      unless delta.contains mod.name do
++        let info ← (← mod.exportInfo.fetch).await
++        delta := delta.insert mod.name info.allArts
++      let input ← (← mod.input.fetch).await
++      pending := input.imports.foldr (init := pending) fun imp rest =>
++        if let some child := imp.module? then rest.push child else rest
++  return some delta
++
++/-- Insert new keys in the same lexical order as Json.compress. Offsets point to
++the comma preceding each encoded field, including the first, in a shared string. -/
++private def SharedImportArts.encode? (shared : SharedImportArts)
++    (delta : NameMap ImportArtifacts) : Option String := Id.run do
++  let .obj extra := toJson delta | return none
++  let mut out := ""
++  let mut start : String.Pos.Raw := 0
++  let mut i := 0
++  for (key, value) in extra do
++    while (shared.offsets[i]?).any (fun field => field.1 < key) do i := i + 1
++    let next := shared.offsets[i]?
++    if next.any (fun field => field.1 == key) then return none
++    let stop := next.map (·.2) |>.getD shared.fields.rawEndPos
++    out := out ++ String.Pos.Raw.extract shared.fields start stop
++    out := out ++ "," ++ (Json.str key).compress ++ ":" ++ value.compress
++    start := stop
++  out := out ++ String.Pos.Raw.extract shared.fields start shared.fields.rawEndPos
++  return some ("{" ++ (out.drop 1).toString ++ "}")
++
++private def encodeModuleSetup (setup : ModuleSetup) (imports : String) : String := Id.run do
++  let .obj fields := toJson {setup with importArts := {}} | unreachable!
++  let mut out := "{"
++  for (key, value) in fields do
++    if out != "{" then out := out.push ','
++    out := out ++ (Json.str key).compress ++ ":" ++ (if key == "importArts" then imports else value.compress)
++  return out.push '}'
++
++/-- Connection to the worker broker owned by this specific Lake build. -/
++public structure ResidentBuildSession where
++  client : FilePath
++  getSocket : IO String
++  group : String
++  isPrefix : Bool
++
++builtin_facet residentBuildSession : Package => ResidentBuildSession
++
++private abbrev residentKey : BuildKey := .packageFacet .anonymous Package.residentBuildSessionFacet
++
++/-- Seed the current build's store before any targets are scheduled. It is not inherited by
++independent runs in this process or by compilers and nested Lake subprocesses. -/
++public def withResidentBuildSession (session : ResidentBuildSession) (build : FetchM α) : FetchM α := do
++  let job : Job (BuildData residentKey) := by
++    simpa [residentKey, BuildData] using Job.pure session
++  modifyThe BuildStore (·.insert residentKey job)
++  build
++
++private def getResidentBuildSession? : FetchM (Option ResidentBuildSession) := do
++  let some job := (← getThe BuildStore).get? residentKey | return none
++  let job : Job ResidentBuildSession := by simpa [residentKey, BuildData] using job
++  return some (← job.await)
++
++/-- The import of `group` that importing `imp` right after `Init` leads to before anything else: `imp`
++itself, or the first import after `Init` of the legacy workspace module it names, and so on. A file
++that starts with such an import gets the modules of `group` right after those of `Init`, in the
++order in which importing `group` itself brings them: the prefix a resident compiler shares. -/
++private def leankerPrefixImport? (group : Name) (imp : ModuleImport) : FetchM (Option ModuleImport) := do
++  let mut imp := imp
++  for _ in [:256] do
++    if imp.isMeta || imp.importAll || !imp.isExported then return none
++    if imp.module == group then return some imp
++    let some mod := imp.module? | return none
++    let input ← (← mod.input.fetch).await
++    if input.header.isModule then return none
++    let some next := input.imports.find? (·.module != `Init) | return none
++    imp := next
++  return none
++
++private def sharedModuleSetup? (mod : Module) (presetup : ModulePreSetup)
++    (resident? : Option ResidentBuildSession)
++    : FetchM (Option (ModuleSetup × String)) := do
++  if presetup.isModule || presetup.directImports.any (fun imp => imp.module == `Init && imp.module?.isSome) then
++    return none
++  let some resident := resident? | return none
++  let group := resident.group
++  let some first := presetup.directImports.find? (·.module != `Init) | return none
++  let some first ← (if resident.isPrefix then leankerPrefixImport? group.toName first
++    else pure (if first.module == group.toName then some first else none)) | return none
++  let #[root] := (← findModules first.module) | return none
++  let some shared ← (← (root.facetCore Module.leankerPrivateImportClosureFacet).fetch).await | return none
++  let some delta ← legacyImportDelta shared presetup | return none
++  let some encoded := shared.encode? delta | return none
++  let arts := delta.foldl (init := shared.arts) fun (map : NameMap ImportArtifacts) k v => map.insert k v
++  let setup := moduleSetupWithArts mod presetup arts
++  return some (setup, encodeModuleSetup setup encoded)
++
+ /-- Recursively compute the contents of a `setup.json` for the module. -/
+ def Module.recFetchSetup (mod : Module) : FetchM (Job ModuleSetup) := ensureJob do
+   withRegisterJob s!"{mod.name}:setup" do
+@@ -966,16 +1115,66 @@ def Module.recBuildLtar (self : Module) : FetchM (Job FilePath) := do
+ public def Module.ltarFacetConfig : ModuleFacetConfig ltarFacet :=
+   mkFacetJobConfig recBuildLtar
+ 
++private def leankerPrefixHash? (imp : ModuleImport) : FetchM (Option Hash) := do
++  let #[mod] := (← findModules imp.module) | return none
++  let exportInfo ← (← mod.exportInfo.fetch).await
++  return some (exportInfo.disambiguationHash true imp.toImport)
++
+ def Module.buildLean
+   (mod : Module) (presetup : ModulePreSetup)
+ : JobM ModuleOutputArtifacts := do buildAction (← getTrace) mod.traceFile do
+   let args := mod.weakLeanArgs ++ mod.leanArgs
+   let relSrcFile := relPathFrom mod.pkg.dir presetup.srcFile
+-  let setup ← mkModuleSetup mod presetup
++  let resident? ← getResidentBuildSession?
++  let (setup, encoded?) ← do
++    if let some (setup, json) ← sharedModuleSetup? mod presetup resident? then pure (setup, some json)
++    else pure (← mkModuleSetup mod presetup, none)
+   let arts := mod.mkArtifacts presetup.srcFile presetup.isModule
+   mod.clearOutputArtifacts
+-  compileLeanModule presetup.srcFile relSrcFile setup mod.setupFile arts args
+-    (← getLeanPath) (← getLean) (← getLeanir)
++  let lean ← getLean
++  let (compiler, compilerArgs) ← do
++    let some resident := resident? | pure (lean, args)
++    let imports := presetup.directImports.filter (·.module != `Init)
++    let supportedArgs := match args.toList with
++      | [] => true
++      | [arg] => ((arg.dropPrefix? "--tstack=").bind (·.toString.toNat?)).any fun kb =>
++        kb ≥ 4 && kb / 4 * 4 * 1024 < USize.size
++      | _ => false
++    let enabled (name : Name) := setup.options.values.find? name matches some (.ofBool true)
++    -- Import profiling and trace files include time spent in this file's own compiler process.
++    let profiling := enabled `profiler || enabled `trace.profiler || enabled `trace.profiler.serve ||
++      setup.options.values.contains `trace.profiler.output
++    let true := supportedArgs && !profiling && setup.plugins.isEmpty && setup.dynlibs.isEmpty
++      | pure (lean, args)
++    let keys? : Option (Hash × Array ModuleImport) ← do
++      if resident.isPrefix then
++        let some imp := imports[0]? | pure none
++        if presetup.isModule ||
++            presetup.directImports.any (fun i => i.module == `Init && i.module?.isSome) ||
++            imports.any (fun i => i.isMeta || i.importAll || !i.isExported) then
++          pure none
++        else
++          -- The key is the group's, however the file comes to import it first: files that reach
++          -- it through other modules compile in the same resident parent as those that name it.
++          let some imp ← leankerPrefixImport? resident.group.toName imp | pure none
++          let throughPrefix := presetup.directImports.takeWhile (·.module == `Init) |>.push imp
++          let hash? ← leankerPrefixHash? imp
++          pure <| hash?.map fun h => (h, throughPrefix)
++      else
++        let group := (resident.group.split ',').map (·.toString.toName) |>.toArray
++        if imports.map (·.module) != group then
++          pure none
++        else
++          -- An exact worker reuses the entire header and its transitive dependency trace.
++          let deps? := presetup.trace.inputs.find? (·.caption == "deps")
++          pure <| deps?.map fun d => (d.hash, presetup.directImports)
++    let some (deps, header) := keys? | pure (lean, args)
++    let config := (toJson (header.map (·.toImport), setup.options, setup.isModule, setup.package?)).compress
++    let socket ← resident.getSocket
++    pure (resident.client, #["--socket", socket, lean.toString, deps.hex,
++      (Hash.ofString config).hex] ++ args)
++  compileLeanModuleWithSetupJson presetup.srcFile relSrcFile setup mod.setupFile encoded? arts compilerArgs
++    (← getLeanPath) compiler (← getLeanir)
+   mod.clearOutputHashes
+   mod.computeArtifacts setup.isModule
+ 
+@@ -992,13 +1191,23 @@ def Module.recBuildLean (mod : Module) : FetchM (Job ModuleOutputArtifacts) := d
+   -/
+   withRegisterJob mod.name.toString do
+   let presetupJob ← mod.presetup.fetch
+-  presetupJob.mapM fun presetup => do
++  presetupJob.bindM fun presetup => do
+     setTrace presetup.trace
+-    let arts ← fetchCore presetup
+-    let arts ← trackOutputsIfEnabled arts
+-    let arts ← adjustMTime arts
+-    return arts
++    if let some arts ← fetchCore presetup (deferBuild := true) then
++      return .ofTask <| .pure <| .ok (← finish arts) {trace := ← getTrace}
++    -- The compiler holds a thread of the pool until it exits: queue it after Lake's own tasks
++    -- (`Job.taskPrio`), which check the modules that it and other compilers wait for. A module that
++    -- another one imports goes before one that nothing waits for.
++    let waitedFor := (← importedModules.get).contains mod.name
++    return ← Job.async (prio := if waitedFor then 1 else .default) do
++      setTrace presetup.trace
++      let some arts ← fetchCore presetup (deferBuild := false)
++        | error s!"{mod.name}: no artifacts after its build"
++      finish arts
+ where
++  finish arts : JobM ModuleOutputArtifacts := do
++    let arts ← trackOutputsIfEnabled arts
++    adjustMTime arts
+   fetchFromCache? presetup savedTrace restoreAll : JobM (ModuleOutputArtifacts ⊕ SavedTrace) := do
+     let inputHash := (← getTrace).hash
+     let some ltarOrArts ← getArtifacts? inputHash savedTrace mod.pkg
+@@ -1036,7 +1245,9 @@ where
+         else
+           mod.restoreNeededArtifacts arts
+       return .inl arts
+-  fetchCore (presetup : ModulePreSetup) : JobM ModuleOutputArtifacts := do
++  /- With `deferBuild`, stops with `none` where the module has to be compiled, having done nothing
++  that a second call repeats; a second call without it compiles it. -/
++  fetchCore (presetup : ModulePreSetup) (deferBuild : Bool) : JobM (Option ModuleOutputArtifacts) := do
+     let depTrace ← getTrace
+     have : GetMTime Module := ⟨Module.getMTime (isModule := presetup.isModule)⟩
+     have : CheckExists Module := ⟨Module.checkExists (isModule := presetup.isModule)⟩
+@@ -1045,7 +1256,7 @@ where
+       let restore ← mod.pkg.restoreAllArtifacts
+       match (← fetchFromCache? presetup savedTrace restore) with
+       | .inl arts =>
+-        return arts
++        return some arts
+       | .inr savedTrace =>
+         let status ← savedTrace.replayIfUpToDate' (oldTrace := presetup.srcMTime) mod depTrace
+         if status.isUpToDate then
+@@ -1058,13 +1269,14 @@ where
+             else
+               discard <| mod.buildLean presetup
+         else
++          if deferBuild then return none
+           discard <| mod.buildLean presetup
+         if status.isCacheable then
+           let arts ← mod.cacheOutputArtifacts presetup.isModule restore
+           (← getLakeCache).writeOutputs mod.pkg.cacheScope depTrace.hash arts.descrs
+-          return arts
++          return some arts
+         else
+-          mod.computeArtifacts presetup.isModule
++          some <$> mod.computeArtifacts presetup.isModule
+     else
+       let status ← savedTrace.replayIfUpToDate' (oldTrace := presetup.srcMTime) mod depTrace
+       if status.isUpToDate then
+@@ -1075,19 +1287,21 @@ where
+             mod.unpackLtar mod.ltarFile depTrace.hash
+           else
+             discard <| mod.buildLean presetup
+-        mod.computeArtifacts presetup.isModule
++        some <$> mod.computeArtifacts presetup.isModule
+       else
+         if (← mod.pkg.isArtifactCacheReadable) then
+           match (← fetchFromCache? presetup savedTrace true) with
+           | .inl arts =>
+-              return arts
++              return some arts
+           | .inr savedTrace =>
+             if (← savedTrace.replayIfUpToDate (oldTrace := presetup.srcMTime) mod depTrace) then
+-              mod.computeArtifacts presetup.isModule
++              some <$> mod.computeArtifacts presetup.isModule
+             else
+-              mod.buildLean presetup
++              if deferBuild then return none
++              some <$> mod.buildLean presetup
+         else
+-          mod.buildLean presetup
++          if deferBuild then return none
++          some <$> mod.buildLean presetup
+   trackOutputsIfEnabled arts : JobM ModuleOutputArtifacts := do
+     if mod.pkg.isRoot then
+       if let some ref := (← getBuildContext).outputsRef? then
+@@ -1364,6 +1578,7 @@ public def Module.initFacetConfigs : DNameMap ModuleFacetConfig :=
+   |>.insert depsFacet depsFacetConfig
+   |>.insert leanArtsFacet leanArtsFacetConfig
+   |>.insert importArtsFacet importArtsFacetConfig
++  |>.insert leankerPrivateImportClosureFacet sharedImportArtsFacetConfig
+   |>.insert importAllArtsFacet importAllArtsFacetConfig
+   |>.insert exportInfoFacet exportInfoFacetConfig
+   |>.insert ltarFacet ltarFacetConfig

@@ -1,0 +1,1926 @@
+/-
+Copyright (c) 2026 Uncharted Intelligence. All rights reserved.
+Released under Apache 2.0 license as described in the file LICENSE.
+-/
+module
+
+prelude
+public import Lean.Turbo.Engine.Cli
+public import Lean.Turbo.Engine.Ffi
+public import Lean.Turbo.Engine.Check
+public import Lean.Turbo.Engine.Term
+public import Lean.Turbo.Engine.Dag
+public import Lean.Turbo.Engine.Tactic
+public import Lean.Turbo.Engine.Sync
+public import Lean.Turbo.Engine.Native
+import Lean.Turbo.ParallelBlocks
+
+public section
+namespace Lean.Turbo.Engine
+
+/-!
+# Lean.Turbo.Engine
+
+A batch proof checker for Lean + Mathlib, built for reinforcement-learning and
+dataset-generation loops that must verify very large numbers of candidate proofs.
+
+Reads newline-delimited JSON on stdin, writes newline-delimited JSON on stdout:
+
+    {"id": "t1", "cmd": "theorem t : 1 + 1 = 2 := by norm_num"}
+    -> {"id":"t1","ok":true,"ms":3,...}
+
+## Why a persistent worker pool
+
+`import Mathlib` costs ~2 s and several GB, so a training loop cannot pay it per
+proof. The obvious fix -- import once in a parent and `fork` per check -- is far
+worse than it looks: measured on a GB10, a fork costs **~300 ms** even for an
+empty command. Lean bumps a refcount on every object it reads, and each bump is
+a *write*, so copy-on-write copies page after page of the ~7 GB environment.
+Reference counting defeats CoW.
+
+So we fork exactly once, into long-lived workers, and each worker then checks
+many proofs in-process at full speed. Isolation survives because every check
+re-elaborates against the same pristine warm `Command.State`, which is never
+mutated: a proof cannot leak state into the next one.
+
+Two guarantees the pool makes:
+
+* **Exactly one result per request.** Workers crash on pathological input; a
+  spare takes over, the crashed request is reported failed, and anything still
+  unattempted is reported failed at the end rather than silently dropped.
+* **Never a false accept.** See `Lean.Turbo.Engine.Check`.
+-/
+
+open Lean Elab Lean.Turbo.Engine
+
+inductive Mode where
+  | pool   -- fork workers once and reuse them (default)
+  | fork   -- fork per check (slow; kept for benchmarking)
+  | inline -- no fork at all (no isolation; diagnostic)
+  | replay -- kernel-only re-verification of previously exported terms
+  | kernel -- pre-elaborated terms in, kernel type checking only, no elaborator
+  | encode -- dump Mathlib declarations in kernel-mode wire format
+  | consts -- dump the constant table the GPU validator resolves against
+  | dag    -- hash-cons declarations into one shared, cached Expr DAG
+  | types  -- dump name + pretty-printed type, for premise retrieval
+  | tactic -- stepwise tactic server: apply a tactic, return the resulting state
+  deriving BEq, Inhabited
+
+def Mode.name : Mode → String
+  | .pool => "pool"
+  | .fork => "fork"
+  | .inline => "inline"
+  | .replay => "replay"
+  | .kernel => "kernel"
+  | .encode => "encode"
+  | .consts => "consts"
+  | .dag => "dag"
+  | .types => "types"
+  | .tactic => "tactic"
+
+structure Config where
+  imports    : String := "Std"
+  jobs       : Nat := 2
+  mode       : Mode := .pool
+  /-- Address-space cap per worker, in MiB. `0` disables. -/
+  memLimitMb : Nat := 0
+  /-- Wall-clock cap per check, in seconds. `0` disables. -/
+  timeoutS   : Nat := 60
+  /-- Verify the axiom closure of each new declaration. -/
+  axioms     : Bool := true
+  /-- Let Lean invent implicit binders for unknown names in a signature.
+
+      Lean's own default is `true`, and Mathlib turns it off for every file it
+      builds. Leaner defaults to Mathlib's setting, not Lean's, because the
+      difference is a false accept: `theorem t : undefinedThing = undefinedThing
+      := rfl` is *accepted* with it on, having quietly become a statement about
+      an arbitrary variable rather than about whatever the author meant. A
+      checker whose verdict is a reward signal cannot afford to silently agree
+      to a different theorem, so the batch engine refuses `--auto-implicit`; the
+      validators (`regular`) still take it. -/
+  autoImplicit : Bool := false
+  /-- Extra workers held in reserve to replace any that crash. `none` means
+      "pick a default from `--jobs`"; `some 0` means none at all. Kept an
+      `Option` because `--spares 0` and an absent flag have to differ. -/
+  spares     : Option Nat := none
+  /-- Pin each worker to its own CPU, fastest cores first. -/
+  pin        : Bool := true
+  /-- Requests a pool lane hands its worker before the first is answered. A
+      round trip costs about 1 ms, which rivals a trivial proof, so queueing the
+      next request behind the current one hides it. But a request queued behind
+      a slow proof waits for it while other workers go idle, and on proofs of
+      tens of milliseconds or more the round trip hardly matters. `none` means
+      4 in kernel mode, whose checks take a fraction of a millisecond, and for
+      the elaborating pool a window that follows the batch: 4 while most recent
+      checks took under 20 ms, 1 otherwise; see `Config.fixedWindow?`. -/
+  window     : Option Nat := none
+  /-- Also time a pure-kernel recheck of each elaborated proof term. -/
+  kernelBench : Bool := false
+  /-- Directory to write elaborated proof terms to, for later kernel replay. -/
+  exportDir  : Option String := none
+  /-- Directory to write each accepted request's added declarations to, as a
+      lean4export NDJSON delta for an independent kernel. -/
+  deltaDir   : Option String := none
+  /-- Identifies the base environment a delta is relative to; written into each
+      delta's header so a consumer can refuse one built against another base. -/
+  deltaBaseId : Option String := none
+  /-- Directory to write each request's target statement to, as the challenge a
+      candidate is matched against. For trusted statements (a `sorry` proof is
+      fine); needs `--delta-base-id`. -/
+  statementDir : Option String := none
+  /-- Elaboration budget per check, in Lean heartbeats (0 = unlimited). Lean's
+      default is 200000. This aborts a runaway proof inside the worker, which is
+      far cheaper than the SIGALRM path that kills the worker outright. -/
+  heartbeats : Nat := 200000
+  /-- Run every tactic in a disposable fork before replaying successful ones in
+      the state-owning process. This preserves the complete search frontier when
+      native code crashes or ignores cooperative cancellation. Tactic mode only. -/
+  isolateTactics : Bool := false
+  /-- Independent candidates per apply_many; 1 preserves serial execution. -/
+  tacticLanes : Nat := 1
+  /-- Validated native tactic bundle directory; absent keeps interpreted tactics. -/
+  nativeTactics : Option String := none
+  /-- Share the answers to closed instance problems between a statement's candidates
+      (`Lean.Turbo.Check.ReuseConfig`). -/
+  sharedInstances : Bool := true
+  /-- Recent candidates' snapshots kept per statement for elaboration reuse. -/
+  candidateSnapshots : Nat := 4
+  stopAtFirstError : Bool := false
+  /-- Processes forked per candidate to prove its `have … := by` blocks alongside the worker
+      (`Lean.Turbo.ParallelBlocks`); `0` proves them in order. -/
+  blockHelpers : Nat := 0
+  /-- Exact trusted header checkpoints across statements; disabled by default. -/
+  headerCache : Nat := 0
+  /-- Parsed command checkpoints per cached header; disabled by default. -/
+  headerPrefixes : Nat := 0
+  /-- Forked workers run in the runtime's single-threaded mode: no thread-shared marking, so
+      reference counts stay non-atomic, and tasks run inline (`Ffi.setSingleThreaded`). -/
+  singleThreadedWorkers : Bool := true
+  /-- The kernel shares the reductions and types of closed terms of the warm environment across
+      the declarations a worker checks (`Lean.Turbo.setSharedReductionEnv`). -/
+  sharedReductions : Bool := true
+  /-- Queue each request with the worker its header and statement hash to, so one worker prepares
+      a statement and keeps its candidates' snapshots; an idle worker takes from another's queue. -/
+  affinity : Bool := true
+  /-- Prepare the batch's distinct headers and statements on `--jobs` threads before the workers
+      fork (`warmTrustedContexts`). Off by default: with affinity each worker prepares the
+      statements it is sent, once each, interleaved with checking instead of serialized before it,
+      which was faster on every corpus measured. -/
+  warmContexts : Bool := false
+  /-- `--files`: every request is a whole file after its imports, checked as `lean` checks a file, with
+      no target or statement (`checkWholeFile`). -/
+  files : Bool := false
+  /-- `--header-file FILE`: read the Lean import header (including `module` / `prelude` / `public import`
+      headers) from `FILE` instead of building one from `--imports`. -/
+  headerFile : Option String := none
+  /-- Set at run time: the pool's pipe (`ownerPipe`), by which its workers end when it is gone. -/
+  owner : UInt32 := 0xFFFFFFFF
+  /-- Set at run time: the pool reaps its workers' subtrees, so a worker exits without waiting for
+  the workers it forked (`spawnWorkers`); 100 ms of teardown chained up the fork tree otherwise. -/
+  orphansReaped : Bool := false
+  /-- Whether `scratch` is a directory this run made for itself, to remove when it ends. -/
+  ownScratch : Bool := false
+  /-- Run Lean's linters on checked commands. Off by default: linters are advice
+      for a person editing a file, nobody reads them here, and
+      `elabCommandTopLevel` runs every registered one (Lean's and Mathlib's,
+      plus its tactic analysis) on every checked command. Measured at about
+      1% of a batch check. -/
+  linters    : Bool := false
+  /-- Build the library-search indexes (`exact?`/`apply?`, `rw?`) before
+      forking or serving, even when no request is known to need them. The batch
+      engine already does this by itself when a request in the batch uses one of
+      those tactics. This flag is for `--stream` and `--mode tactic`, which do
+      not see their requests in advance. -/
+  prebuildSearch : Bool := false
+  /-- Map the warm environment from a header snapshot instead of importing
+      `--imports`; see `Lean.Turbo.Engine.Cli.warmEnv`. -/
+  snapshot : Option String := none
+  /-- Copy the snapshot image into anonymous (huge-page) memory instead of mapping the file: a
+      load that reads the whole image, for a pool whose workers then check without first-touch
+      page faults and with fewer TLB misses. -/
+  snapshotInMemory : Bool := false
+  /-- Write the header snapshot of `--imports` to this file and exit. -/
+  saveSnapshot : Option String := none
+  /-- `--save-snapshot` writes the multi-file form (see `Cli.saveHeaderSnapshot`). -/
+  multiFileSnapshot : Bool := false
+  /-- Dispatch requests as they arrive on stdin and write each verdict as it
+      lands, instead of reading the whole batch first. The process stays up
+      until stdin closes, so one resident pool can serve many small batches
+      without paying the Mathlib import and the worker forks for each. Pool
+      (and kernel) mode only. -/
+  stream     : Bool := false
+  /-- `--deadline-ms N`: a check stops once `N` ms of wall-clock time have passed, unless its
+      request names its own `deadline_ms`; `0` for none. The worker stops at the next point where
+      elaboration checks for interruption, answers `"timeout": true` and keeps its process. -/
+  deadlineMs : Nat := 0
+  /-- `--strict`: the text a model wrote may only state and prove theorems.
+      What it refuses, and why, is in `Lean.Turbo.Policy`; the trusted part of a
+      request is its `header` (pool, fork, inline) or the tactic server's `init`.
+      Off by default, so verification and evaluation keep matching real Lean. -/
+  strict   : Bool := false
+  /-- Where workers' FIFOs (pool), per-request files (fork) and tactic probes go.
+      Empty means a directory of this process's own, made in the system's
+      temporary directory for this user alone and removed at exit. A directory
+      shared between processes is unsafe: pool
+      mode names its FIFOs `w<i>.req` and `w<i>.res` and replaces whatever is
+      there, so two pools starting together cross-wire their workers, and each
+      can receive verdicts the other's workers computed, under the other's
+      imports and options. -/
+  scratch    : String := ""
+
+/-- Parse a `Nat`-valued flag.
+
+`String.toNat!` is not usable here. It does not throw on bad input, it *panics
+to zero*, so `--jobs eight` silently ran one job and `--timeout abc` silently
+disabled the timeout. A flag the caller got wrong has to say so. -/
+private def natArg (flag v : String) : Except String Nat :=
+  match v.toNat? with
+  | some n => .ok n
+  | none   => .error s!"{flag}: expected a number, got '{v}'"
+
+private def modeArg : String → Except String Mode
+  | "pool"   => .ok .pool
+  | "fork"   => .ok .fork
+  | "inline" => .ok .inline
+  | "replay" => .ok .replay
+  | "kernel" => .ok .kernel
+  | "encode" => .ok .encode
+  | "consts" => .ok .consts
+  | "dag"    => .ok .dag
+  | "types"  => .ok .types
+  | "tactic" => .ok .tactic
+  | v => .error s!"--mode: unknown mode '{v}' (pool, fork, inline, replay, kernel, encode, consts, dag, types, tactic)"
+
+/-- Flags that take a value, so a trailing one can say "missing value" rather
+than "unknown argument". -/
+private def valueFlags : List String :=
+  ["--imports", "--jobs", "--mem-mb", "--timeout", "--scratch", "--spares",
+   "--window", "--export-terms", "--heartbeats", "--mode", "--tactic-lanes", "--native-tactics",
+   "--export-delta", "--delta-base-id", "--export-statements", "--snapshot",
+   "--save-snapshot", "--candidate-snapshots", "--header-cache", "--header-prefixes", "--deadline-ms",
+   "--block-helpers", "--header-file"]
+
+/--
+Parse the batch engine's arguments, rejecting anything it does not understand.
+
+An unrecognised argument or `--mode` is an error, not skipped or defaulted: either
+would fail silently in the direction that matters, a typo in `--mode kernel`
+running the *elaborator* instead of the kernel, and a typo'd flag running with
+the default the caller meant to change.
+-/
+def parseArgs (args : List String) : Except String Config := do
+  let mut c : Config := {}
+  let mut rest := args
+  while true do
+    match rest with
+    | [] => break
+    | "--imports" :: v :: t => c := { c with imports := v }; rest := t
+    | "--jobs" :: v :: t    => c := { c with jobs := (← natArg "--jobs" v).max 1 }; rest := t
+    | "--mem-mb" :: v :: t  => c := { c with memLimitMb := ← natArg "--mem-mb" v }; rest := t
+    | "--timeout" :: v :: t => c := { c with timeoutS := ← natArg "--timeout" v }; rest := t
+    | "--scratch" :: v :: t => c := { c with scratch := v }; rest := t
+    | "--spares" :: v :: t  => c := { c with spares := some (← natArg "--spares" v) }; rest := t
+    | "--no-axioms" :: t    => c := { c with axioms := false }; rest := t
+    | "--auto-implicit" :: _ => throw "--auto-implicit is incompatible with trusted statement binding"
+    | "--no-pin" :: t       => c := { c with pin := false }; rest := t
+    | "--window" :: v :: t  => c := { c with window := some ((← natArg "--window" v).max 1) }; rest := t
+    | "--kernel-bench" :: t => c := { c with kernelBench := true }; rest := t
+    | "--export-terms" :: v :: t => c := { c with exportDir := some v }; rest := t
+    | "--export-delta" :: v :: t => c := { c with deltaDir := some v }; rest := t
+    | "--delta-base-id" :: v :: t => c := { c with deltaBaseId := some v }; rest := t
+    | "--export-statements" :: v :: t => c := { c with statementDir := some v }; rest := t
+    | "--heartbeats" :: v :: t => c := { c with heartbeats := ← natArg "--heartbeats" v }; rest := t
+    | "--isolate-tactics" :: t => c := { c with isolateTactics := true }; rest := t
+    | "--native-tactics" :: v :: t =>
+      -- A flag is not a directory: `--native-tactics --no-pin` has no value.
+      if v.startsWith "--" then throw s!"--native-tactics: missing value"
+      c := { c with nativeTactics := some v }; rest := t
+    | "--tactic-lanes" :: v :: t => c := { c with tacticLanes := ← natArg "--tactic-lanes" v }; rest := t
+    | "--stream" :: t       => c := { c with stream := true }; rest := t
+    | "--linters" :: t      => c := { c with linters := true }; rest := t
+    | "--no-shared-instances" :: t => c := { c with sharedInstances := false }; rest := t
+    | "--stop-at-first-error" :: t => c := { c with stopAtFirstError := true }; rest := t
+    | "--block-helpers" :: v :: t => c := { c with blockHelpers := ← natArg "--block-helpers" v }; rest := t
+    | "--mt-workers" :: t   => c := { c with singleThreadedWorkers := false }; rest := t
+    | "--no-shared-reductions" :: t => c := { c with sharedReductions := false }; rest := t
+    | "--no-affinity" :: t  => c := { c with affinity := false }; rest := t
+    | "--warm-contexts" :: t => c := { c with warmContexts := true }; rest := t
+    | "--files" :: t => c := { c with files := true }; rest := t
+    | "--header-file" :: v :: t => c := { c with headerFile := some v }; rest := t
+    | "--header-prefixes" :: v :: t =>
+      c := { c with headerPrefixes := ← natArg "--header-prefixes" v }; rest := t
+    | "--header-cache" :: v :: t =>
+      c := { c with headerCache := ← natArg "--header-cache" v }; rest := t
+    | "--candidate-snapshots" :: v :: t =>
+      c := { c with candidateSnapshots := ← natArg "--candidate-snapshots" v }; rest := t
+    | "--deadline-ms" :: v :: t => c := { c with deadlineMs := ← natArg "--deadline-ms" v }; rest := t
+    | "--prebuild-search" :: t => c := { c with prebuildSearch := true }; rest := t
+    | "--snapshot" :: v :: t => c := { c with snapshot := some v }; rest := t
+    | "--snapshot-in-memory" :: t => c := { c with snapshotInMemory := true }; rest := t
+    | "--save-snapshot" :: v :: t => c := { c with saveSnapshot := some v }; rest := t
+    | "--multi-file-snapshot" :: t => c := { c with multiFileSnapshot := true }; rest := t
+    | "--mode" :: v :: t    => c := { c with mode := ← modeArg v }; rest := t
+    | "--strict" :: t => c := { c with strict := true }; rest := t
+    | f :: _ =>
+      if valueFlags.contains f then .error s!"{f}: missing value"
+      else .error s!"unknown argument '{f}'"
+  -- `--mem-mb` is an address-space cap applied to the process that runs a
+  -- check, and it is only meaningful when that process is forked per check --
+  -- a pool worker or a `--mode fork` child, where it is armed before any work
+  -- and breaching it costs one check. Applying it to a mode that elaborates in
+  -- this process would set the limit *after* Mathlib is mapped, which reclaims
+  -- nothing and makes some arbitrary later allocation fail instead. It used to
+  -- be accepted and silently ignored by those modes; say so instead.
+  -- `kernel` counts as forking: it is dispatched to the pool below, so its
+  -- checks run in forked workers where the cap is armed. Leaving it out of this
+  -- list refused `--mode kernel --mem-mb N`, which does work.
+  if c.memLimitMb > 0 && c.mode != .pool && c.mode != .fork && c.mode != .kernel then
+    .error s!"--mem-mb has no effect in --mode {c.mode.name}: it caps a process forked per check, and this mode elaborates in the main process. Use --mode pool, fork or kernel, or cap the whole process with `ulimit -v` before starting it."
+  if c.isolateTactics && c.mode != .tactic then
+    .error "--isolate-tactics is only valid with --mode tactic"
+  if c.tacticLanes < 1 || c.tacticLanes > 4 then
+    .error "--tactic-lanes must be between 1 and 4"
+  if c.tacticLanes > 1 && c.mode != .tactic then
+    .error "--tactic-lanes > 1 is only valid with --mode tactic"
+  if c.tacticLanes > 1 && c.isolateTactics then
+    .error "--tactic-lanes > 1 cannot be combined with --isolate-tactics"
+  -- The strict policy must inspect the axiom closure; stock callers may omit the reported metadata.
+  if c.strict && !c.axioms then
+    .error s!"--no-axioms is incompatible with --strict"
+  if c.statementDir.isSome && c.deltaBaseId.isNone then
+    .error "--export-statements needs --delta-base-id: a statement only means something relative to the base its checker holds"
+  if c.statementDir.isSome && ![Mode.pool, Mode.fork, Mode.inline].contains c.mode then
+    .error s!"--export-statements is only valid with --mode pool, fork or inline, not {c.mode.name}"
+  if c.deltaDir.isSome && c.deltaBaseId.isNone then
+    .error "--export-delta needs --delta-base-id: a delta only means something relative to the base environment its consumer holds"
+  if c.deltaDir.isSome && ![Mode.pool, Mode.fork, Mode.inline].contains c.mode then
+    .error s!"--export-delta is only valid with --mode pool, fork or inline, not {c.mode.name}"
+  -- Source modes apply the full policy; replay and kernel modes apply its axiom allowlist.
+  if c.strict && ![Mode.pool, Mode.fork, Mode.inline, Mode.tactic, Mode.kernel, Mode.replay].contains c.mode then
+    .error s!"--strict is only valid with checking modes, not {c.mode.name}"
+  if c.files && ![Mode.pool, Mode.fork, Mode.inline].contains c.mode then
+    .error s!"--files is only valid with --mode pool, fork or inline, not {c.mode.name}"
+  if c.stream && c.mode != .pool && c.mode != .kernel then
+    .error s!"--stream is only valid with --mode pool or kernel: {c.mode.name} answers in request order from a batch read up front"
+  -- These wrote to, and replay read from, a fixed name in `/tmp`: on a shared host, another user's file. The
+  -- defaults the modes still name are never reached.
+  if [Mode.types, Mode.consts, Mode.dag, Mode.replay].contains c.mode && c.exportDir.isNone then
+    .error s!"--mode {c.mode.name} needs --export-terms: where it {if c.mode == .replay then "reads" else "writes"}"
+  return c
+
+/-- The pool's window when it is fixed: `--window` if given, else 4 in kernel
+mode. `none` for the elaborating pool without `--window`, whose window adapts to
+how long recent checks took (see `windowNow` in `runBatch`). -/
+def Config.fixedWindow? (c : Config) : Option Nat :=
+  c.window <|> (if c.mode == .kernel then some 4 else none)
+
+structure Req where
+  id  : String
+  cmd : String
+  /-- The dataset's part of the request -- its `open`s, `set_option`s and helper
+      declarations -- elaborated before `cmd` and trusted by `--strict`. -/
+  header : Option String := none
+  /-- The theorem the caller asked for, if it named one. -/
+  target : Option String := none
+  statement : Option String := none
+  /-- `deadline_ms`: this request's wall-clock budget, over the pool's `--deadline-ms`. -/
+  deadlineMs : Option Nat := none
+  /-- The original line. Kernel mode decodes its own schema from this. -/
+  raw : String := ""
+  /-- `estimateCost cmd`, when the batch is dispatched expensive-first. -/
+  cost : Nat := 0
+  deriving Inhabited
+
+/-- A streamed `race`: alternatives for one statement checked at once on different workers; the
+first to pass wins, the rest are cancelled, and the client gets one verdict under the race's id. -/
+structure RaceGroup where
+  id : String
+  /-- The alternatives' request indices, in the order given. -/
+  members : Array Nat
+  /-- Members without a verdict yet. -/
+  pending : Nat
+  winner : Option Nat := none
+  cancelled : Bool := false
+  /-- One line per failed alternative, for the verdict when none passes. -/
+  failures : Array String := #[]
+  deriving Inhabited
+
+/-- A verdict line with its `id` replaced: a representative's verdict reported for a duplicate
+request under the duplicate's own id. -/
+def withId (text id : String) : String :=
+  match Json.parse text with
+  | .ok j => (j.setObjVal! "id" (.str id)).compress
+  | .error _ => text
+
+/-- Streamed verdicts kept for repeats; the cache starts over when it is full. -/
+def streamCacheCapacity : Nat := 100000
+
+/-- What the pool knows of streamed requests by content: the verdicts of answered ones, the index
+of the representative of each one being checked, and the repeats waiting on that verdict. The maps are
+persistent: the state lives in a reference the lanes share, where a hash map's array is never updated
+in place, and was copied whole for every request. -/
+structure StreamState where
+  answered : PersistentHashMap (String × String × String × String) String := {}
+  /-- How many verdicts `answered` holds. -/
+  kept : Nat := 0
+  inflight : PersistentHashMap (String × String × String × String) Nat := {}
+  waiting : PersistentHashMap Nat (Array Nat) := {}
+
+/-- The state once request `k`, of content `key`, has the verdict `text`, with the repeats that take that
+verdict. A check that a deadline or a cancellation stopped says nothing of a repeat (`conclusive` false): its
+verdict is not kept, and the first repeat waiting on it, returned last, is to be checked in its place while
+the others wait on that one. -/
+def StreamState.settle (s : StreamState) (key : String × String × String × String) (k : Nat) (text : String)
+    (conclusive : Bool) : StreamState × Array Nat × Option Nat :=
+  let dups := s.waiting.findD k #[]
+  let waiting := s.waiting.erase k
+  let inflight := if s.inflight.find? key == some k then s.inflight.erase key else s.inflight
+  if conclusive then
+    let (answered, kept) := if s.kept ≥ streamCacheCapacity then ({}, 0) else (s.answered, s.kept)
+    let kept := if answered.contains key then kept else kept + 1
+    ({ answered := answered.insert key text, kept, inflight, waiting }, dups, none)
+  else match dups[0]? with
+    | none => ({ s with inflight, waiting }, #[], none)
+    | some d =>
+      ({ s with inflight := inflight.insert key d, waiting := waiting.insert d (dups.extract 1 dups.size) }, #[], some d)
+
+/-- A request's dispatch weight: its `estimateCost` (when the batch was costed), then its size. -/
+def Req.weight (r : Req) : Nat :=
+  r.cost * 1000 + r.cmd.utf8ByteSize + (r.header.getD "").utf8ByteSize + (r.statement.getD "").utf8ByteSize + 1
+
+/-- `lists` with `k` added to the list under `key`. The list leaves the map for the step: read with
+`getD` it stays shared with the map, and was copied whole for every index added to it. -/
+private def pushUnder [BEq α] [Hashable α] (lists : Std.HashMap α (Array Nat)) (key : α) (k : Nat) :
+    Std.HashMap α (Array Nat) :=
+  lists.alter key fun list? => some ((list?.getD #[]).push k)
+
+/-- The lane each request of a batch queues with, when the batch is known up front. A statement's
+candidates share a lane, assigned heaviest statement first to the lane with the least weight so
+far (weight: the requests' sizes, as `batchOrder` orders them); a statement heavier than a lane's
+average share would hold the batch's end on its lane, so its candidates spread over all lanes in
+the batch's order. Returns `none` to queue by hash instead. -/
+def batchHomes (reqs : Array Req) (order : Array Nat) (lanes : Nat) (byHeader := false)
+    : Option (Array Nat) := Id.run do
+  if lanes ≤ 1 || order.isEmpty then return none
+  let size := Req.weight
+  let mut groups : Std.HashMap (String × String) (Array Nat) := {}
+  for k in order do
+    let r := reqs[k]!
+    -- With a header cache, a header's requests share a lane so its worker elaborates it once.
+    let key := (r.header.getD "", if byHeader then "" else r.statement.getD "")
+    groups := pushUnder groups key k
+  let weighed := groups.toArray.map fun (_, ks) => (ks.foldl (fun w k => w + size reqs[k]!) 0, ks)
+  let total := weighed.foldl (fun t (w, _) => t + w) 0
+  let share := total / lanes
+  -- Heaviest first, and groups of one weight by their first request: left without an order between
+  -- them, the sort took time by the square of their number.
+  let weighed := weighed.qsort fun a b => a.1 > b.1 || (a.1 == b.1 && a.2[0]! < b.2[0]!)
+  let mut load := Array.replicate lanes 0
+  let mut homes := Array.replicate reqs.size 0
+  let mut spread := 0
+  for (w, ks) in weighed do
+    if w > share then
+      for k in ks do
+        homes := homes.set! k (spread % lanes)
+        load := load.modify (spread % lanes) (· + size reqs[k]!)
+        spread := spread + 1
+    else
+      let mut best := 0
+      for i in [1:lanes] do
+        if load[i]! < load[best]! then best := i
+      load := load.modify best (· + w)
+      for k in ks do homes := homes.set! k best
+  return some homes
+
+/-- Dispatch the heavier independent proofs first (`Req.weight`) to reduce the batch's final idle
+workers. Keep original indices for IDs, retries, kernel input, and completion tracking. -/
+def batchOrder (cfg : Config) (reqs : Array Req) : Array Nat :=
+  let indices := (List.range reqs.size).toArray
+  if cfg.mode != .pool || cfg.stream || cfg.jobs ≤ 1 then indices else
+    let sizes := reqs.map Req.weight
+    indices.qsort fun i j =>
+      if sizes[i]! == sizes[j]! then i < j else sizes[i]! > sizes[j]!
+
+/-- The id a request is answered under and, for an `id` that is not a string, the reason it cannot be read. A
+request without one is `req-N`; one with a number is answered under the number's text, so that its sender finds
+the answer. -/
+private def requestId (j : Json) (n : Nat) : String × Option String :=
+  match j.getObjVal? "id" with
+  | .ok (.str id) => (id, none)
+  | .error _ | .ok .null => (s!"req-{n}", none)
+  | .ok other => (other.compress, some "`id` must be a string")
+
+def parseReq (line : String) (n : Nat) : Req :=
+  match Json.parse line with
+  | .error e => { id := s!"parse-error-{n}", cmd := s!"{unreadableMark}not JSON: {e}", raw := line }
+  | .ok j =>
+    let (id, badId) := requestId j n
+    match (badId.map Except.error).getD (budgetField? j "deadline_ms") with
+    | .error e => { id, cmd := unreadableMark ++ e, raw := line }
+    | .ok deadlineMs =>
+      { id, deadlineMs
+        cmd := (j.getObjValAs? String "cmd").toOption.getD ""
+        header := (j.getObjValAs? String "header").toOption
+        statement := (j.getObjValAs? String "statement").toOption
+        target := (j.getObjValAs? String "target").toOption
+        raw := line }
+
+/--
+A file name derived from a request id, safe to join onto a directory.
+
+`--export-terms` wrote `{dir}/{id}.olean` with `id` taken verbatim from the
+request, and `--mode fork` did the same for its scratch file. An id of
+`../outside/x` therefore wrote outside the directory -- measured, not
+hypothesised. Ids come from whatever produced the batch, which for this tool is
+a model or a dataset pipeline, so the directory has to be a boundary rather than
+a suggestion.
+
+Every character outside `[A-Za-z0-9._-]` becomes `_`, so no separator and no
+`..` survives; the stem is truncated; and the id's hash is appended so that two
+ids which sanitise to the same stem still get their own file rather than
+silently overwriting one another.
+-/
+def safeFileName (id : String) : String :=
+  let safe := fun (c : Char) => c.isAlphanum || c == '.' || c == '_' || c == '-'
+  let cleaned := String.ofList (id.toList.map (fun c => if safe c then c else '_'))
+  -- A leading `.` would make the export a hidden file, and `..` a confusing
+  -- one, so prefix it away. It is already harmless -- `_` has replaced every
+  -- separator by here -- but a directory listing should show what was written.
+  let truncated := String.ofList (cleaned.toList.take 80)
+  let stem := if truncated.startsWith "." then "_" ++ truncated else truncated
+  -- Masked in `UInt64` before `toNat`: a value above `2^63` would otherwise
+  -- allocate a bignum just to be printed.
+  let h := ((hash id) &&& 0xFFFFFFFF).toNat
+  if stem.isEmpty then s!"id-{h}" else s!"{stem}-{h}"
+
+/-- Where `--export-delta` writes a request's declarations. Ids are not unique in
+practice (several corpora reuse problem names), and a shared name would let one
+request's file overwrite another's while the first verdict still points at it.
+The process id separates pool workers and the monotonic clock separates one
+worker's requests. -/
+def deltaFileFor (dir id : String) (ext : String := "ndjson") : IO String := do
+  let pid ← IO.Process.getPID
+  let t ← IO.monoNanosNow
+  return s!"{dir}/{safeFileName id}-{pid}-{t}.{ext}"
+
+/-- Where `--export-terms` writes what the request `id` added, in every mode that checks. -/
+def termFileFor (cfg : Config) (id : String) : Option String :=
+  cfg.exportDir.map fun dir => s!"{dir}/{safeFileName id}.olean"
+
+/-- One request's check, with the exports it asks for: a whole file under `--files`, otherwise a candidate
+bound to its trusted statement. The same in a pool's worker, inline and in a forked child. -/
+def checkRequest (cfg : Config) (warm : Command.State) (r : Req) : IO CheckResult := do
+  if cfg.files then
+    if r.target.isSome || r.statement.isSome then
+      return { ok := false, errors := #["under --files a request is a whole file, without a target or statement"] }
+    return ← checkWholeFile warm r.cmd cfg.strict
+  let dp ← cfg.deltaDir.mapM (fun d => deltaFileFor d r.id)
+  let sp ← cfg.statementDir.mapM (fun d => deltaFileFor d r.id "challenge.ndjson")
+  checkAgainst warm r.cmd (collectAx := cfg.axioms) (kernelBench := cfg.kernelBench)
+    (autoImplicit := cfg.autoImplicit) (target := r.target) (statement := r.statement)
+    (exportPath := termFileFor cfg r.id) (deltaPath := dp) (statementPath := sp)
+    (deltaBaseId := cfg.deltaBaseId.getD "") (header := r.header) (strict := cfg.strict)
+
+def failJson (id reason : String) (canceled := false) : String :=
+  (Json.mkObj [
+    ("id", .str id), ("ok", .bool false), ("ms", .num 0),
+    ("used_sorry", .bool false),
+    ("errors", .arr #[.str reason]),
+    ("warnings", .arr #[]), ("decls", .arr #[]), ("axioms", .arr #[]),
+    ("canceled", .bool canceled), ("timeout", .bool false),
+    ("t_setup", .num 0), ("t_elab", .num 0), ("t_decls", .num 0), ("t_axioms", .num 0)
+  ]).compress
+
+/-- A kernel-mode verdict under the id the pool gave its request. The worker reads the id off the term's own line
+and writes `?` where it finds no string, so several such requests could not be told apart; a request the pool
+could not read is answered with the reason. -/
+private def kernelVerdict (r : Req) (text : String) : String :=
+  match unreadable? r.cmd with
+  | some why => ({ id := r.id, ok := false, error := some why : TermResult }).toJson.compress
+  | none => if (text.splitOn "\"id\":\"?\"").length == 1 then text else withId text r.id
+
+/-- Build Lean's library-search indexes in this process, now.
+
+`exact?`/`apply?` and `rw?` each search a discrimination tree over every
+imported declaration, built on first use and kept in a process-global `IO.Ref`
+(`Lean.Meta.Tactic.LibrarySearch`, `Lean.Meta.Tactic.Rewrites`). The build is
+parallel, but a pool worker is pinned to one CPU, so each worker that meets its
+first search builds the whole tree alone: on the 96-core Xeon, the four of the
+1,988 public prover proofs whose search builds it took a median 89–106 s each
+(46 runs), against 4–17 s with the tree already built, and every worker paid it
+again. Built here, before the fork, it costs the parent a few seconds with all
+its threads and every worker inherits the finished tree.
+
+Done by elaborating a search against the warm state rather than by naming the
+indexes, which are private to Lean and differ across releases; the resulting
+environment and messages are discarded, so nothing about any checked proof
+changes except when its search index was built. The `exact?` goal is one that
+`solve_by_elim` cannot close, because `exact?` tries that first and only consults
+the index when it fails.
+
+The build runs on Lean's task manager, which leaves worker threads in this
+process. A fork copies the manager but not its threads, so the manager is
+drained and restarted empty before anything forks; without that a worker that
+later queues a task waits forever (reproduced: a proof that awaits an
+`IO.asTask` lost its worker to the timeout after a prebuild, and passed
+without one).
+
+The build gets at most 16 threads. More only burn CPU: on the Xeon, with one
+`exact?` index, 8 to 64 threads all took 5.6–6.9 s while the CPU grew with the
+thread count (34 CPU-seconds at 8, 157 at 64), and the default 192 took 6.6–10.1 s
+and 341–583 CPU-seconds. A pinned worker is the extreme case: its threads all
+share one CPU. -/
+def prebuildSearchIndexes (warm : Command.State) (exact rw : Bool := true) : IO Unit := do
+  let t0 ← IO.monoMsNow
+  -- Indexes loaded from beside a snapshot image are already built.
+  let exact := exact && (← Lean.Meta.LibrarySearch.getImportCaches).1.isNone
+  let rw := rw && (← Lean.Meta.Rewrites.getImportCache).isNone
+  if !exact && !rw then return
+  -- Up to 16 threads, as measured above; the cap of 2 the forks need comes back before any fork.
+  resetTaskManager 16
+  try Lean.Turbo.buildSearchIndexes warm.env exact rw catch e =>
+    -- The search tactics themselves, as before this build existed: slower, but they cannot be wrong.
+    IO.eprintln s!"[leaner] building the search indexes directly failed ({e}); searching instead"
+    if exact then
+      let _ ← try checkAgainst warm "theorem searchWarmup (n : Nat) : 0 < n.succ := by exact?" (target := some "searchWarmup") (statement := some "∀ n : Nat, 0 < n.succ") catch _ => pure default
+    if rw then
+      let _ ← try checkAgainst warm "theorem searchWarmup (n : Nat) : n + 0 = n := by rw?" (target := some "searchWarmup") (statement := some "∀ n : Nat, n + 0 = n") catch _ => pure default
+  resetTaskManager 0
+  IO.eprintln s!"[leaner] built the library-search indexes (exact?: {exact}, rw?: {rw}) in {(← IO.monoMsNow) - t0} ms"
+
+private def waitChildren : IO Unit := do
+  repeat
+    let result ← waitAny
+    if (result >>> 32).toUInt32 == 0xFFFFFFFF then break
+
+/-- Elaborate the distinct trusted contexts (header and statement) of `reqs` into the checker's
+cache before the workers are forked, on `cfg.jobs` dedicated threads; every worker inherits the
+cache. Each worker would otherwise elaborate every statement it meets, and a statement with many
+hypotheses costs as much as its proof. -/
+def warmTrustedContexts (warm : Command.State) (reqs : Array Req) (cfg : Config) : IO Unit := do
+  let mut seen : Std.HashSet (String × String) := {}
+  let mut distinct : Array Req := #[]
+  for r in reqs do
+    let some statement := r.statement | continue
+    let key := (r.header.getD "", statement)
+    unless seen.contains key do
+      seen := seen.insert key
+      distinct := distinct.push r
+  if distinct.isEmpty then return
+  let t0 ← IO.monoMsNow
+  let lanes := (min cfg.jobs distinct.size).max 1
+  let tasks ← (List.range lanes).toArray.mapM fun lane => IO.asTask (prio := .dedicated) do
+    let mut reqs : Array Lean.Turbo.Request := #[]
+    let mut i := lane
+    while i < distinct.size do
+      let r := distinct[i]!
+      i := i + lanes
+      reqs := reqs.push {
+        id := r.id, cmd := r.cmd, target := r.target.getD "", statement := r.statement.getD "",
+        header := r.header }
+    Lean.Turbo.prepareTrustedMany warm reqs cfg.strict
+  for t in tasks do
+    discard <| IO.wait t
+  IO.eprintln s!"[leaner] prepared {distinct.size} trusted contexts on {lanes} threads in {(← IO.monoMsNow) - t0} ms"
+
+/-- The loop a forked worker runs: read a request, check it, write the result. A spare that is taken over
+first reads `#spawn JSON`: having run no task yet, it forks the next spare as safely as the parent
+forked it, answers `spawned PID` and only then takes requests; the child becomes the worker on those fifos. -/
+partial def workerLoop (cfg : Config) (warm : Command.State) (reqs : Array Req)
+    (reqPath resPath : String) (cpu : Option UInt32) : IO Unit := do
+  if cfg.singleThreadedWorkers then setSingleThreaded true
+  if let some c := cpu then
+    try pinCpu c catch e =>
+      IO.eprintln s!"[leaner] WARNING: could not pin a worker to CPU {c} ({e}); it runs unpinned"
+  -- The parent cancels a check by signal, so it needs the pid: the first line on the result pipe.
+  try installCancelHandler catch e =>
+    IO.eprintln s!"[leaner] WARNING: a worker cannot be cancelled ({e})"
+  endWith cfg.owner
+  -- Open order must mirror the parent's, or both sides block on the FIFO.
+  let hIn  ← IO.FS.Handle.mk reqPath IO.FS.Mode.read
+  let hOut ← IO.FS.Handle.mk resPath IO.FS.Mode.write
+  hOut.putStr s!"{← getPid}\n"
+  hOut.flush
+  if cfg.memLimitMb > 0 then
+    setLimits (UInt64.ofNat (cfg.memLimitMb * 1024 * 1024)) 0
+  repeat
+    let line ← hIn.getLine
+    if line.isEmpty then break          -- parent closed the pipe: shut down
+    let t := line.trimAscii.toString
+    if t.isEmpty then continue
+    if let some rest := t.dropPrefix? "#spawn " then
+      let pid ← forkProcess
+      if pid == 0 then
+        detachHandle hIn
+        detachHandle hOut
+        let .ok j := Json.parse rest.toString | exitNow 1
+        let .ok rp := j.getObjValAs? String "req" | exitNow 1
+        let .ok sp := j.getObjValAs? String "res" | exitNow 1
+        let .ok index := j.getObjValAs? Nat "index" | exitNow 1
+        let cpu := (j.getObjValAs? Nat "cpu").toOption.map (·.toUInt32)
+        Lean.Turbo.ParallelBlocks.helperSlotRef.set (Lean.Turbo.ParallelBlocks.workerSlot index)
+        workerLoop cfg warm reqs rp sp cpu
+      hOut.putStr s!"spawned {if pid == 0xFFFFFFFF then 0 else pid}\n"
+      hOut.flush
+      continue
+    -- A search's index is built before the request's time limit starts. The limit is for the check: a worker
+    -- killed in the build leaves it to the next one to begin again, and to be killed in.
+    if cfg.mode != .kernel && t.any (· == '?') then Lean.Turbo.ensureSearchIndexes warm.env (parseReq t 0).cmd
+    if cfg.timeoutS > 0 then setLimits 0 (UInt32.ofNat cfg.timeoutS)
+    -- A kernel-mode verdict cannot say it was cancelled, so there a signal left from before is dropped.
+    if cfg.mode == .kernel then cancelReset
+    let outLine ←
+      if cfg.mode == .kernel then
+        -- Kernel mode: the parent sends only an index. The whole input was read
+        -- before the fork, so every worker already shares it copy-on-write --
+        -- sending 83 KB terms over the pipe made the transport the bottleneck
+        -- and parallelism actively counterproductive.
+        let raw := match t.toNat? with
+          | some i => (reqs[i]?).map (·.raw) |>.getD ""
+          | none   => t
+        -- Nothing in this path parses Lean syntax or runs the elaborator.
+        let res ← try checkTerm warm.env raw (checkAxioms := cfg.axioms) (rl := cfg.strict)
+                  catch e => pure { id := "?", ok := false, error := some e.toString : TermResult }
+        pure res.toJson.compress
+      else
+        let req := parseReq t 0
+        setDeadlineMs (req.deadlineMs.getD cfg.deadlineMs)
+        let res ← try checkRequest cfg warm req
+                  catch e => pure { ok := false, errors := #[e.toString] : CheckResult }
+        setDeadlineMs 0
+        pure (res.toJson req.id).compress
+    if cfg.timeoutS > 0 then setLimits 0 0   -- disarm before blocking on read
+    -- A cancellation of this request is spent. Cleared before the answer and not before the next request:
+    -- the pool signals for a request once it has read the answer to the one before, which can be before the
+    -- worker has begun it, and the signal must still stop it. One that comes after this stops the next
+    -- request instead, which the pool, having asked no such thing, checks again.
+    cancelReset
+    hOut.putStr (outLine ++ "\n")
+    hOut.flush
+  unless cfg.orphansReaped do waitChildren
+  exitNow 0
+
+/--
+Fork workers `[base, base + count)`, as a tree rather than a chain.
+
+Forking is not cheap here. The parent holds the whole warm Mathlib environment,
+so every `fork(2)` copies the page tables for a ~7 GB address space -- measured
+at ~20 ms per worker on a Xeon 8581C, and the batch is charged for all of it
+before the first proof is checked. A serial loop therefore costs `O(n)`
+sequential forks: at `--jobs 128` (192 processes, spares included) that was
+13 s of startup on a 500-proof batch whose checking takes 2.5 s.
+
+The work is the same `n` forks either way, but they do not have to be
+sequential. Each newly forked process forks the rest of its own subtree before
+becoming a worker, so the number of forks on the critical path is `O(log n)`
+and the rest overlap.
+
+Returns `none` in the process that should carry on as the parent, and
+`some i` in each child, naming the worker it has become.
+-/
+partial def spawnWorkers (base count : Nat) : IO (Option Nat) := do
+  if count == 0 then return none
+  let pid ← forkProcess
+  if pid == 0xFFFFFFFF then
+    throw (IO.userError s!"fork failed while spawning worker {base}")
+  if pid != 0 then
+    return none
+  -- Child: it owns `base`, and splits the remaining indices into two subtrees
+  -- it forks itself. Both recursive calls return `none` here, in the forking
+  -- process; the processes they create return their own index up through them.
+  let rest := count - 1
+  let half := rest / 2
+  match ← spawnWorkers (base + 1 + half) (rest - half) with
+  | some i => return some i
+  | none =>
+    match ← spawnWorkers (base + 1) half with
+    | some i => return some i
+    | none   => return some base
+
+/-- Have the spare behind `hw`/`hr`, taken over and still pristine, fork worker `j` on fresh fifos: its
+handles and pid, or `none` when the fork failed. The spare's reply comes before the fifos are opened, in
+the order the worker opens them. -/
+def forkSpareFrom (cfg : Config) (hw hr : IO.FS.Handle) (j : Nat) (cpu : Option UInt32)
+    : IO (Option (IO.FS.Handle × IO.FS.Handle × UInt32)) := do
+  let rp := s!"{cfg.scratch}/w{j}.req"
+  let sp := s!"{cfg.scratch}/w{j}.res"
+  -- A pool that runs for days outlives its directory where old temporary files are cleared.
+  IO.FS.createDirAll cfg.scratch
+  mkFifo rp
+  mkFifo sp
+  let payload := Json.mkObj [
+    ("req", .str rp),
+    ("res", .str sp),
+    ("cpu", (cpu.map (fun c => .num c.toNat)).getD .null),
+    ("index", .num j)
+  ]
+  hw.putStr s!"#spawn {payload.compress}\n"
+  hw.flush
+  let reply := (← hr.getLine).trimAscii.toString
+  unless reply.startsWith "spawned " && reply != "spawned 0" do return none
+  let hw' ← IO.FS.Handle.mk rp IO.FS.Mode.write
+  let hr' ← IO.FS.Handle.mk sp IO.FS.Mode.read
+  let pid := ((← hr'.getLine).trimAscii.toString.toNat?.getD 0).toUInt32
+  return some (hw', hr', pid)
+
+/-- A pool that cannot open the fifos of a worker it forked says so and ends, and its workers with it.
+The worker waits in its own open for ever, so the pool waited for it at its end: with too few file
+descriptors for two per worker, a pool answered nothing and stayed. -/
+def unreachableWorker (cfg : Config) (e : IO.Error) : IO α := do
+  IO.eprintln s!"[leaner] could not open a worker's fifos ({e}): each worker takes two file descriptors of the pool; raise the limit (`ulimit -n`) or lower --jobs"
+  if cfg.ownScratch then try IO.FS.removeDirAll cfg.scratch catch _ => pure ()
+  exitNow 1
+  throw e
+
+/-- Tactics by about the milliseconds each costs in a Mathlib proof. -/
+def tacticCosts : Std.HashMap String Nat := Std.HashMap.ofList
+  [("aesop", 100), ("aesop_cat", 100), ("fin_cases", 80), ("module", 40), ("grind", 36),
+   ("nlinarith", 34), ("simp_all", 34), ("abel", 30), ("polyrith", 30), ("interval_cases", 20),
+   ("linear_combination", 15), ("field_simp", 14), ("norm_num", 12), ("ext", 12), ("linarith", 11),
+   ("norm_cast", 10), ("ring", 10), ("ring_nf", 10), ("continuity", 10), ("measurability", 10),
+   ("bound", 10), ("omega", 5), ("fun_prop", 5), ("gcongr", 5), ("calc", 5), ("induction", 5),
+   ("positivity", 3), ("push_cast", 3), ("simp", 2), ("decide", 2), ("tauto", 2), ("rcases", 2),
+   ("obtain", 2), ("refine", 2), ("cases", 2), ("exact?", 1000), ("apply?", 1000), ("rw?", 1000)]
+
+private def tokenChar (c : Char) : Bool := c.isAlphanum || c == '_' || c == '?' || c == '!'
+
+/-- A rough cost of `cmd`: one per hundred characters plus `tacticCosts` of every word in it. The
+pool dispatches the expensive requests first (`batchOrder`), which shortens a batch's tail: the
+last long proof then begins early instead of after the queue has emptied around it. -/
+def estimateCost (cmd : String) : Nat :=
+  let (cost, tok) := cmd.foldl (init := (cmd.length / 100, "")) fun (cost, tok) c =>
+    if tokenChar c then (cost, tok.push c)
+    else if tok.isEmpty then (cost, tok)
+    else (cost + tacticCosts.getD tok 0, "")
+  cost + tacticCosts.getD tok 0
+
+/-- `reqs` with their costs, estimated on 16 threads. -/
+def withCosts (reqs : Array Req) : IO (Array Req) := do
+  let chunk := reqs.size / 16 + 1
+  let tasks ← (List.range 16).mapM fun i => IO.asTask (prio := Task.Priority.dedicated) do
+    return (reqs.extract (i * chunk) ((i + 1) * chunk)).map fun r => { r with cost := estimateCost r.cmd }
+  let mut out := #[]
+  for t in tasks do
+    out := out ++ (← IO.ofExcept (← IO.wait t))
+  return out
+
+private def knownRequestFields : List String :=
+  ["id", "cmd", "header", "statement", "target", "deadline_ms", "metadata", "op", "alternatives"]
+
+private def warnUnknownFields (line : String) (seen : IO.Ref (Std.HashSet String)) : IO Unit := do
+  let .ok (.obj kvs) := Json.parse line | return
+  for (k, _) in kvs.toList do
+    unless knownRequestFields.contains k do
+      let already ← seen.modifyGet fun s => (s.contains k, s.insert k)
+      unless already do
+        IO.eprintln s!"[leaner] warning: ignoring unknown request field '{k}' (put extra data under 'metadata')"
+
+/-- Every non-empty line of stdin as a request, in order, costed for the pool's dispatch order. -/
+def readBatch (costed : Bool) (warnUnknown : Bool := false) : IO (Array Req) := do
+  let stdin ← IO.getStdin
+  let seenUnknown ← IO.mkRef ({} : Std.HashSet String)
+  let mut reqs : Array Req := #[]
+  repeat
+    let line ← stdin.getLine
+    if line.isEmpty then break
+    let t := line.trimAscii.toString
+    if !t.isEmpty then
+      if warnUnknown then warnUnknownFields t seenUnknown
+      reqs := reqs.push (parseReq t reqs.size)
+  if costed then withCosts reqs else return reqs
+
+/-- A batch's dispatch, planned while the imports load: the duplicates' representatives (`firstOf`,
+`dupsOf`, `dup`), the dispatch order and each request's lane. -/
+structure BatchPlan where
+  firstOf : Std.HashMap (String × String × String × String × Option Nat) Nat := {}
+  dupsOf : Std.HashMap Nat (Array Nat) := {}
+  dup : Array Bool := #[]
+  order : Array Nat := #[]
+  homesOf : Option (Array Nat) := none
+
+/-- Streaming does not know the batch size, so it takes `--jobs` as given. -/
+def poolLanes (cfg : Config) (streaming : Bool) (size : Nat) : Nat :=
+  if streaming then cfg.jobs else min cfg.jobs (max 1 size)
+
+/-- Identical requests (candidate, header, statement, target and deadline) get one check: the first is
+dispatched and its verdict is reported for each of them under their own ids. Only for a batch read
+up front; a streamed request cannot wait for one still in flight. -/
+def planBatch (cfg : Config) (reqs : Array Req) (lanes : Nat) (dedupe : Bool) : BatchPlan := Id.run do
+  let mut plan : BatchPlan := { dup := Array.replicate reqs.size false }
+  if dedupe then
+    for k in [0:reqs.size] do
+      let r := reqs[k]!
+      let key := (r.cmd, r.header.getD "", r.statement.getD "", r.target.getD "", r.deadlineMs)
+      match plan.firstOf[key]? with
+      | some j =>
+        plan := { plan with dupsOf := pushUnder plan.dupsOf j k, dup := plan.dup.set! k true }
+      | none => plan := { plan with firstOf := plan.firstOf.insert key k }
+  let order := (batchOrder cfg reqs).filter fun k => !plan.dup[k]!
+  let homes := if cfg.affinity then lanes else 1
+  let homesOf := if cfg.affinity then batchHomes reqs order homes (cfg.headerCache > 0) else none
+  return { plan with order, homesOf }
+
+/-- The batch and, for the pool, its plan. -/
+def readPlanned (cfg : Config) (streaming : Bool) : IO (Array Req × BatchPlan) := do
+  let pool := cfg.mode == .pool || cfg.mode == .kernel
+  let reqs ← readBatch (costed := cfg.mode == .pool) (warnUnknown := cfg.mode != .kernel)
+  if !pool || streaming then return (reqs, {})
+  return (reqs, planBatch cfg reqs (poolLanes cfg streaming reqs.size) (cfg.mode == .pool))
+
+/-- Set by a pool that streams once its last worker is gone while its input is still open. Nothing answers
+what such a pool is sent next, so its process ends then and there: a client that sees it end starts another. -/
+builtin_initialize streamExhaustedRef : IO.Ref Bool ← IO.mkRef false
+
+private def runBatchCore (cfg0 : Config) : IO Unit := do
+  -- The tactic server resolves `turbo_capture` out of the imported environment, so tactic mode
+  -- imports the module that defines it, once, whatever the caller's list says.
+  let imports := String.intercalate "," <| (cfg0.imports.splitOn ",").filter
+    (fun m => m.trimAscii != "Lean.Turbo.Engine.Capture")
+  let cfg := if cfg0.mode == .tactic then
+    { cfg0 with imports := imports ++ ",Lean.Turbo.Engine.Capture" } else cfg0
+  IO.FS.createDirAll cfg.scratch
+  Lean.Turbo.setReuseConfig
+    { sharedInstances := cfg.sharedInstances, candidateSnapshots := cfg.candidateSnapshots, stopAtFirstError := cfg.stopAtFirstError, headerCache := cfg.headerCache, headerPrefixes := cfg.headerPrefixes, linters := cfg.linters }
+  Lean.Turbo.ParallelBlocks.install cfg.blockHelpers (cfg.scratch ++ "/blocks")
+  if let some d := cfg.exportDir then
+    if cfg.mode != .types && cfg.mode != .consts then IO.FS.createDirAll d
+  if let some d := cfg.deltaDir then IO.FS.createDirAll d
+  if let some d := cfg.statementDir then IO.FS.createDirAll d
+
+  -- The batch is parsed while the import runs: 10,000 requests took 100 ms after the import.
+  let streaming := cfg.stream && (cfg.mode == .pool || cfg.mode == .kernel)
+  let readsBatch := cfg.mode != .tactic && !streaming && cfg.saveSnapshot.isNone
+  let batchTask? ← if readsBatch then some <$> IO.asTask (prio := .dedicated) (readPlanned cfg streaming)
+    else pure none
+
+  -- ---- Phase 1: import once. Everything expensive happens here. ----
+  let t0 ← IO.monoMsNow
+  let bundle? ← match cfg.nativeTactics with
+    | some directory => Lean.Turbo.Engine.Native.load directory
+    | none => pure none
+  if let some file := cfg.snapshot then Lean.Turbo.Engine.Native.checkSnapshotBundle file bundle?
+  unsafe enableInitializersExecution
+  if let some file := cfg.saveSnapshot then
+    Cli.saveHeaderSnapshot cfg.imports file cfg.multiFileSnapshot
+    Lean.Turbo.Engine.Native.recordSnapshotBundle file bundle?
+    IO.eprintln s!"[leaner] saved snapshot of '{cfg.imports}' to {file} in {(← IO.monoMsNow) - t0} ms"
+    -- With `--prebuild-search`, the image is loaded below, the indexes are built against it and
+    -- saved beside it.
+    unless cfg.prebuildSearch do return
+  let snapshot? := cfg.saveSnapshot <|> cfg.snapshot
+  -- `leakEnv`: mark the imported environment persistent, as `lean` itself and
+  -- the language server do when they import. Reading a persistent object does
+  -- not update its reference count, and every reference-count update is a
+  -- write -- which, once the workers below are forked, is a copy of the page
+  -- it lands on. Without this the shared Mathlib is copied page by page into
+  -- each worker as the worker reads it. The environment outlives the process
+  -- either way, so nothing is given up.
+  let headerSource? ← cfg.headerFile.mapM IO.FS.readFile
+  let warmEnv ← Cli.warmEnv cfg.imports snapshot? (leakEnv := true)
+    (snapshotInMemory := cfg.snapshotInMemory) (headerSource? := headerSource?)
+  let env := warmEnv.env
+  let messages := warmEnv.messages
+  -- Bake the elaboration budget into the warm state's scope, so every check
+  -- inherits it without the worker having to rebuild options per request.
+  -- `autoImplicit` and its relaxed form both have to be set: the relaxed one
+  -- governs whether an *applied* unknown name is invented too, and leaving it
+  -- alone would close half the hole.
+  let baseOpts : Options := ({} : Options).set `maxHeartbeats cfg.heartbeats
+  let baseOpts : Options := baseOpts.set `autoImplicit cfg.autoImplicit
+  let baseOpts : Options := baseOpts.set `relaxedAutoImplicit cfg.autoImplicit
+  -- Off explicitly, not by default: with it on, a declaration's body and its
+  -- kernel check run in a task the batch path never waits for, so a bad proof's
+  -- error would arrive after its verdict. See `Lean.Turbo.Engine.Gate`.
+  let baseOpts : Options := baseOpts.set `Elab.async false
+  -- `checkAgainst` replays every added declaration through the kernel; the elaborator's own
+  -- kernel pass would check each proof and auxiliary lemma a second time.
+  let baseOpts : Options := baseOpts.set `debug.skipKernelTC true
+  -- `linter.all false` is the documented master switch: a linter not set
+  -- explicitly takes its value from it.
+  let baseOpts : Options :=
+    if cfg.linters then baseOpts else baseOpts.set `linter.all false
+  let warm0 := Command.mkState env messages baseOpts
+  let warm := { warm0 with
+    scopes := warm0.scopes.map (fun sc => { sc with opts := baseOpts }) }
+  let t1 ← IO.monoMsNow
+  let source := match snapshot? with
+    | some file => s!"snapshot {file}"
+    | none => s!"'{cfg.imports}'"
+  IO.eprintln s!"[leaner] imported {source} in {t1 - t0} ms ({env.header.moduleNames.size} modules), mode={cfg.mode.name}, jobs={cfg.jobs}, scratch={cfg.scratch}"
+
+  if let some file := cfg.saveSnapshot then
+    let some region := warmEnv.image?
+      | throw <| IO.userError s!"'{file}' is not a snapshot image; its indexes cannot be saved"
+    prebuildSearchIndexes warm
+    Cli.saveSearchIndexes file region
+    IO.eprintln s!"[leaner] saved the library-search indexes beside {file}"
+    return
+
+  -- The tactic server is interactive: each request depends on the answer to the
+  -- previous one, so it must not read the batch up front like the other modes.
+  if cfg.mode == .tactic then
+    if cfg.prebuildSearch then prebuildSearchIndexes warm
+    -- `--timeout` used not to be armed here at all: the pool arms RLIMIT_CPU and
+    -- alarm(2) inside `workerLoop`, and this path returns before any of that, so
+    -- the flag was parsed and then ignored. It is enforced cooperatively now --
+    -- see `Lean.Turbo.Engine.Watchdog` for why not by signal.
+    IO.eprintln s!"[leaner] tactic server ready (heartbeats={cfg.heartbeats}, timeout={cfg.timeoutS}s, isolated={cfg.isolateTactics})"
+    Lean.Turbo.Engine.serverLoop warm (cfg.timeoutS * 1000) cfg.isolateTactics cfg.scratch cfg.tacticLanes
+      cfg.strict
+    return
+
+  -- ---- Read the batch up front, unless streaming. ----
+  -- Streaming (`--stream`) leaves stdin to a reader task inside the pool, so
+  -- that dispatch starts on the first line and verdicts flow back while input
+  -- is still arriving. `reqsRef` is the one place requests live either way:
+  -- the pool reads it, and so does the final one-result-per-request sweep.
+  -- A persistent array: the reference is shared with the dispatch tasks, where an ordinary
+  -- array could not be extended in place and would be copied for every streamed request.
+  let reqsRef ← IO.mkRef ({} : PersistentArray Req)
+  let (batch, plan) ← if streaming then pure (#[], {}) else
+    match batchTask? with
+    | some t => IO.ofExcept (← IO.wait t)
+    | none => readPlanned cfg streaming
+  if !streaming then
+    let reqs := batch
+    reqsRef.set reqs.toPArray'
+    IO.eprintln s!"[leaner] {reqs.size} requests"
+  let reqs := (← reqsRef.get).toArray
+  -- The clock starts before the prebuild, so the reported time includes it.
+  let tStart ← IO.monoMsNow
+  -- Before any fork: see `prebuildSearchIndexes`. Only the modes that fork
+  -- gain from it, and only when something will search; then always, pinned or
+  -- not. A worker builds an index alone, single-threaded (4 to 5 s on the Mac,
+  -- 90–105 s pinned to one CPU of the Xeon), and every worker that searches
+  -- builds its own; the direct build here costs about 2.5 s per index with the
+  -- parent's threads and every worker inherits it (two workers, two `exact?`:
+  -- 17–20 s each building their own, against a 3–8 s prebuild and searches of
+  -- about a second, on a loaded Mac).
+  if cfg.mode == .pool || cfg.mode == .fork then
+    let used := reqs.foldl (fun (e, r) q => let (e', r') := Lean.Turbo.searchIndexesUsed q.cmd; (e || e', r || r'))
+      (cfg.prebuildSearch, cfg.prebuildSearch)
+    if used.1 || used.2 then
+      prebuildSearchIndexes warm used.1 used.2
+
+  if cfg.sharedReductions then Lean.Turbo.setSharedReductionEnv warm.env
+  -- Before any fork: see `warmTrustedContexts`. Streamed requests are not known yet.
+  if (cfg.mode == .pool || cfg.mode == .fork) && !streaming then
+    if cfg.warmContexts then
+      warmTrustedContexts warm reqs cfg
+    else
+      IO.eprintln "[leaner] trusted contexts prepared in workers"
+
+  match (if cfg.mode == .kernel then Mode.pool else cfg.mode) with
+  | .inline =>
+    -- A deadline stops a check only in a process that takes them, as a pool's workers do.
+    try installCancelHandler catch _ => pure ()
+    for r in reqs do
+      if cfg.timeoutS > 0 then setLimits 0 (UInt32.ofNat cfg.timeoutS)
+      setDeadlineMs (r.deadlineMs.getD cfg.deadlineMs)
+      let res ← try checkRequest cfg warm r
+                catch e => pure { ok := false, errors := #[e.toString] : CheckResult }
+      setDeadlineMs 0
+      if cfg.timeoutS > 0 then setLimits 0 0
+      IO.println ((res.toJson r.id).compress)
+      -- A later request that ends the process, at its time limit or in a crash, leaves this verdict given.
+      (← IO.getStdout).flush
+
+  | .types =>
+    let out := cfg.exportDir.getD "/tmp/leaner-types.tsv"
+    let names := reqs.map (fun r => nameOfString (if r.cmd.isEmpty then r.id else r.cmd).trimAscii.toString)
+    let t0 ← IO.monoMsNow
+    let n ← IO.FS.withFile out .write fun h => dumpTypes warm.env names h
+    let t1 ← IO.monoMsNow
+    IO.eprintln s!"[leaner] rendered {n}/{names.size} types in {t1 - t0} ms -> {out}"
+
+  | .dag =>
+    -- Intern every subterm of every requested declaration into one shared DAG.
+    -- The dedup ratio is the headline number: it is how much repeated structure
+    -- a batch contains, and therefore how much downstream work disappears.
+    let dir := cfg.exportDir.getD "/tmp/leaner-dag"
+    let names := reqs.map (fun r => nameOfString (if r.cmd.isEmpty then r.id else r.cmd).trimAscii.toString)
+    let t0 ← IO.monoMsNow
+    let (decls, st) := (internDecls warm.env names).run {}
+    let t1 ← IO.monoMsNow
+    writeDag st decls dir
+    let t2 ← IO.monoMsNow
+    let ratio := if st.nodes.size == 0 then 0 else (st.seen * 100) / st.nodes.size
+    IO.eprintln s!"[leaner] interned {decls.size} declarations in {t1 - t0} ms, wrote in {t2 - t1} ms"
+    IO.eprintln s!"[leaner] tree nodes {st.seen} -> unique nodes {st.nodes.size}  (dedup {ratio}%, i.e. {ratio / 100}.{(ratio % 100) / 10}x)"
+    IO.eprintln s!"[leaner] names {st.names.size}, levels {st.levels.size}, level args {st.levelArgs.size}"
+
+  | .consts =>
+    let out := cfg.exportDir.getD "/tmp/leaner-consts.tsv"
+    IO.FS.withFile out .write fun h => do
+      let n ← dumpConstantTable warm.env h
+      IO.eprintln s!"[leaner] wrote {n} constants to {out}"
+
+  | .encode =>
+    -- Read declaration names, emit their elaborated terms in wire format. This
+    -- is the reference encoder: it defines exactly what kernel mode accepts.
+    let mut n := 0
+    for r in reqs do
+      let nm := nameOfString (if r.cmd.isEmpty then r.id else r.cmd).trimAscii.toString
+      match encodeDecl warm.env nm with
+      | some j => IO.println j.compress; n := n + 1
+      | none   => IO.eprintln s!"[leaner] no encodable declaration named '{nm}'"
+    IO.eprintln s!"[leaner] encoded {n}/{reqs.size} declarations"
+    -- With --export-terms, also emit the same declarations in Lean's binary
+    -- module format, so the two encodings can be compared on identical input.
+    if let some d := cfg.exportDir then
+      IO.FS.createDirAll d
+      let names := reqs.map (fun r => nameOfString (if r.cmd.isEmpty then r.id else r.cmd).trimAscii.toString)
+      let k ← exportRenamed warm.env names "_kchk" s!"{d}/terms.olean"
+      IO.eprintln s!"[leaner] wrote {k} declarations to {d}/terms.olean"
+
+  | .kernel =>
+    -- Unreachable: kernel mode is redirected to the pool above, which dispatches
+    -- on `cfg.mode` inside the worker. The case exists only for totality.
+    pure ()
+
+  | .tactic =>
+    -- Unreachable: tactic mode is interactive and returns above, before the
+    -- batch read. The case exists only for totality.
+    pure ()
+
+  | .replay =>
+    -- Kernel-only re-verification of proofs exported by an earlier run. No
+    -- parsing, no elaboration: `readModuleData` mmaps a compacted region and
+    -- the kernel type checks an already-explicit term.
+    let dir := cfg.exportDir.getD "/tmp/leaner-terms"
+    let files ← (do
+      let es ← System.FilePath.readDir dir
+      pure (es.map (·.path.toString) |>.filter (·.endsWith ".olean"))) <|> pure #[]
+    IO.eprintln s!"[leaner] replaying {files.size} exported files from {dir}"
+    let mut okN := 0
+    let mut badN := 0
+    let mut us := 0
+    for f in files.qsort (· < ·) do
+      -- Keep the reason. This used to bind `e` and drop it, so a file that
+      -- could not be read came back as "1 rejected" with nothing saying why --
+      -- indistinguishable from a term the kernel refused.
+      let mut failure : Option String := none
+      let r ← try replayFile warm.env f cfg.strict
+              catch e => do
+                failure := some e.toString
+                pure { file := f, rejected := 1, micros := 0,
+                       checked := 0 : ReplayResult }
+      okN := okN + r.checked
+      badN := badN + r.rejected
+      us := us + r.micros
+      IO.println (Json.mkObj [
+        ("file", .str f), ("checked", .num r.checked),
+        ("rejected", .num r.rejected), ("micros", .num r.micros),
+        ("error", match failure with | some e => .str e | none => .null)]).compress
+    IO.eprintln s!"[leaner] kernel replay: {okN} accepted, {badN} rejected, {us} us total kernel time"
+
+  | .fork =>
+    resetTaskManager 2
+    let owner ← ownerPipe
+    -- One fork per check. Kept only to quantify what the pool avoids.
+    for r in reqs do
+      let out := s!"{cfg.scratch}/f-{safeFileName r.id}.json"
+      -- A child that dies writes no verdict: the file an earlier request of this id left must not be read
+      -- for it. And a child that leaves through `exit` writes out what it inherited unwritten.
+      try IO.FS.removeFile out catch _ => pure ()
+      (← IO.getStdout).flush
+      let pid ← forkProcess
+      if pid == 0xFFFFFFFF then
+        -- Without this the `else` branch below calls `waitAny`, which blocks
+        -- forever when there is no child to reap.
+        IO.println (failJson r.id "fork failed")
+      else if pid == 0 then
+        endWith owner
+        if cfg.singleThreadedWorkers then setSingleThreaded true
+        -- Both caps in the child, before it starts: this is the one place
+        -- besides a pool worker where breaching them costs a single check.
+        if cfg.memLimitMb > 0 then
+          setLimits (UInt64.ofNat (cfg.memLimitMb * 1024 * 1024)) 0
+        if cfg.timeoutS > 0 then setLimits 0 (UInt32.ofNat cfg.timeoutS)
+        try installCancelHandler catch _ => pure ()
+        setDeadlineMs (r.deadlineMs.getD cfg.deadlineMs)
+        let res ← try checkRequest cfg warm r
+                  catch e => pure { ok := false, errors := #[e.toString] : CheckResult }
+        IO.FS.writeFile out ((res.toJson r.id).compress ++ "\n")
+        exitNow 0
+        return
+      else
+        let _ ← waitAny
+        let s ← try IO.FS.readFile out catch _ => pure ""
+        try IO.FS.removeFile out catch _ => pure ()
+        IO.println (if s.trimAscii.toString.isEmpty then failJson r.id "child produced no result" else s.trimAscii.toString)
+
+  | .pool =>
+    let n := poolLanes cfg streaming reqs.size
+    -- Spares replace workers lost to a crash or timeout, so one bad proof costs
+    -- a single request rather than the rest of the batch.
+    let spares := cfg.spares.getD (max 2 (n / 2))
+    -- As many spares resident as there are workers; the rest are forked on demand by a spare taken
+    -- over, so `--spares 60` on a small host no longer holds 60 copies of the page tables.
+    let resident := min spares n
+    let total := n + resident
+    let cpus ← if cfg.pin then cpusBySpeed else pure #[]
+    -- Before the workers fork, so they share it: the load their block helpers fit into.
+    if cfg.blockHelpers > 0 then Lean.Turbo.ParallelBlocks.loadInit 0
+
+    let tFifo0 ← IO.monoMsNow
+    let mut paths : Array (String × String) := #[]
+    for i in [0:total] do
+      let rp := s!"{cfg.scratch}/w{i}.req"
+      let sp := s!"{cfg.scratch}/w{i}.res"
+      -- `mkFifo`, not `IO.Process.run "mkfifo"`: the latter is a fork+exec of
+      -- this ~7 GB process, twice per worker, and dominated pool startup.
+      mkFifo rp
+      mkFifo sp
+      paths := paths.push (rp, sp)
+    let tFifo1 ← IO.monoMsNow
+
+    -- Fork every worker while the parent is still single-threaded: forking once
+    -- tasks exist could copy a heap whose locks are held by a thread that does
+    -- not survive into the child. `spawnWorkers` keeps that property -- every
+    -- process that forks is single-threaded when it does.
+    resetTaskManager 2
+    let cfg := { cfg with orphansReaped := ← reapOrphans, owner := ← ownerPipe }
+    match ← spawnWorkers 0 total with
+    | some i =>
+      let (rp, sp) := paths[i]!
+      let cpu := if cpus.isEmpty then none else some cpus[i % cpus.size]!
+      Lean.Turbo.ParallelBlocks.helperSlotRef.set (Lean.Turbo.ParallelBlocks.workerSlot i)
+      workerLoop cfg warm reqs rp sp cpu
+      exitNow 0
+      return
+    | none => pure ()
+    let tFork ← IO.monoMsNow
+    IO.eprintln s!"[leaner] forked {total} workers ({n} active, {resident} spare, {spares - resident} more on demand) in {tFork - tFifo1} ms, {total * 2} fifos in {tFifo1 - tFifo0} ms, pin={cfg.pin}{if cpus.isEmpty then "" else s!" (first cpus {cpus.toList.take 8})"}"
+
+    -- Open the parent ends in the same order the workers do, or both block. One thread per
+    -- worker: 96 rendezvous in sequence with freshly forked workers took 165 ms.
+    -- Each worker's first line is its pid, which cancellation signals go to.
+    let opens ← paths.mapM fun (rp, sp) => IO.asTask (prio := Task.Priority.dedicated) do
+      let hw ← IO.FS.Handle.mk rp IO.FS.Mode.write
+      let hr ← IO.FS.Handle.mk sp IO.FS.Mode.read
+      let line ← hr.getLine
+      return (hw, hr, (line.trimAscii.toString.toNat?.getD 0).toUInt32, (← IO.monoMsNow) - tFork)
+    let mut hs : Array (IO.FS.Handle × IO.FS.Handle) := #[]
+    let mut pids : Array UInt32 := #[]
+    let mut readyAt : Array Nat := #[]
+    for t in opens do
+      let (hw, hr, pid, ready) ← match ← IO.wait t with
+        | .ok opened => pure opened
+        | .error e => unreachableWorker cfg e
+      hs := hs.push (hw, hr)
+      pids := pids.push pid
+      readyAt := readyAt.push ready
+    let sortedReady := readyAt.qsort (· < ·)
+    IO.eprintln s!"[leaner] workers ready {(← IO.monoMsNow) - tFork} ms after the fork (first {sortedReady[0]?.getD 0}, median {sortedReady[sortedReady.size / 2]?.getD 0}, last {sortedReady.back?.getD 0} ms)"
+    -- Grown by the spares forked on demand; indexed by worker number.
+    let hsRef ← IO.mkRef (Std.HashMap.ofList (hs.toList.zipIdx.map fun (h, i) => (i, h)))
+    let pidsRef ← IO.mkRef (Std.HashMap.ofList (pids.toList.zipIdx.map fun (p, i) => (i, p)))
+
+    -- The work queue is a channel of request indices plus a retry list: indices
+    -- a lane claimed but whose worker died before answering them. Retries come
+    -- out first, so a request orphaned by a crash is re-dispatched immediately
+    -- rather than queueing behind the rest of the batch. The channel is fed
+    -- from the batch read up front, or -- streaming -- by a reader task as
+    -- lines arrive, and closed at end of input; a lane blocks on it while the
+    -- input is still open, and leaves once it is closed and drained.
+    --
+    -- Duplicates and the dispatch order were planned with the batch (`planBatch`).
+    let dedupe := cfg.mode == .pool && !streaming
+    let firstOf := plan.firstOf
+    let dupsOf := plan.dupsOf
+    let retryRef ← Lean.Turbo.Engine.Mutex.new ([] : List Nat)
+    -- Answered request indices. Persistent, for the same reason as `reqsRef`: an array held
+    -- in a shared reference was copied and re-marked for sharing once per answer.
+    let doneRef ← Lean.Turbo.Engine.Mutex.new ({} : PersistentHashSet Nat)
+    let outLock ← Lean.Turbo.Engine.Mutex.new ()
+    -- Streamed requests cannot be deduplicated up front, so the verdicts of the last
+    -- `streamCacheCapacity` distinct streamed requests are kept, and a repeat is answered from
+    -- them under its own id, with the representative's timings, as a batch duplicate is; a repeat
+    -- of a request still being checked waits for that verdict.
+    let streamState ← Lean.Turbo.Engine.Mutex.new ({} : StreamState)
+    let streamHits ← IO.mkRef 0
+    -- Whether a stream's input has ended: a pool whose lanes end before it has no worker left.
+    let inputEnded ← IO.mkRef false
+    let streamKey : Req → String × String × String × String := fun r =>
+      (r.cmd, r.header.getD "", r.statement.getD "", r.target.getD "")
+    -- A queue per lane: a request goes to the lane its header and statement hash to, so one
+    -- worker prepares the statement and keeps its candidates' snapshots, and a lane whose queue
+    -- is empty takes from the others. `tickets` holds one unit per request queued anywhere; a
+    -- lane waits on it before it looks, and a ticket guarantees a request somewhere.
+    let homes := if cfg.affinity then n else 1
+    let queues : Array (Lean.Turbo.Engine.Chan Nat) ←
+      (Array.range homes).mapM fun _ => Lean.Turbo.Engine.Chan.new 0
+    let tickets : Lean.Turbo.Engine.Chan Unit ← Lean.Turbo.Engine.Chan.new 0
+    let homeOf : Req → Nat := fun r =>
+      (mixHash (hash (r.header.getD "")) (hash (r.statement.getD ""))).toNat % homes
+    let feed : Nat → Nat → IO Unit := fun k home => do
+      if let some q := queues[home % homes]? then
+        match (← q.send k).get with
+        | .ok _ => pure ()
+        | .error e => IO.eprintln s!"[leaner] feed channel error: {e}"
+      let _ := (← tickets.send ()).get
+    -- Races and cancellations (streaming): the groups, each member's group, the ids of groups and
+    -- of plain requests, the indices the pool cancelled, those cancelled before a worker took them,
+    -- the request each lane's worker is checking, and the worker each lane drives.
+    -- Persistent, as `reqsRef` is: they grow with the requests, in references the lanes share.
+    let groupsRef ← Lean.Turbo.Engine.Mutex.new ({} : PersistentArray RaceGroup)
+    let raceOf ← IO.mkRef ({} : PersistentHashMap Nat Nat)
+    let raceIds ← IO.mkRef ({} : PersistentHashMap String Nat)
+    let idIndex ← IO.mkRef ({} : PersistentHashMap String Nat)
+    let cancelledRef ← Lean.Turbo.Engine.Mutex.new ({} : PersistentHashSet Nat)
+    let droppedRef ← Lean.Turbo.Engine.Mutex.new ({} : PersistentHashSet Nat)
+    let laneCurrent ← IO.mkRef (Array.replicate n (none : Option Nat))
+    let laneWorker ← IO.mkRef (Array.range n)
+    -- A pool whose output cannot be written answers nobody, and ends, its workers with it. A lane that
+    -- failed in such a write left its other half waiting and the pool never ended: `... | head -2`, or a
+    -- client that went away, left the pool and every worker behind.
+    let outputGone : IO.Error → IO Unit := fun e => do
+      IO.eprintln s!"[leaner] the output cannot be written ({e}): the pool ends"
+      for (_, pid) in (← pidsRef.get) do try Lean.Turbo.ParallelBlocks.killProcess pid catch _ => pure ()
+      if cfg.ownScratch then try IO.FS.removeDirAll cfg.scratch catch _ => pure ()
+      exitNow 1
+    let printLine : String → IO Unit := fun text => outLock.atomically do
+      try
+        let h ← IO.getStdout
+        h.putStrLn text
+        h.flush
+      catch e => outputGone e
+    -- What the reader of the requests has to say waits in a queue for a task of its own to write: the
+    -- reader goes on reading while the client is not. A client that writes a batch before it reads an
+    -- answer otherwise waits on the pool for ever, and the pool on it.
+    let said : Lean.Turbo.Engine.Chan String ← Lean.Turbo.Engine.Chan.new 0
+    let sayer ← IO.asTask (prio := Task.Priority.dedicated) do
+      repeat
+        let some line := (← said.recv).get | break
+        printLine line
+    let say : String → IO Unit := fun line => discard <| said.send line
+    -- Stop a request: a signal to the worker checking it, or a mark that keeps a queued one from
+    -- being taken; one sent to a worker and not yet taken up by its lane's reader is signalled then.
+    let cancelRequest : Nat → IO Unit := fun k => do
+      -- One step with the look at the lanes: a reader that takes `k` up after it sees the mark and signals.
+      let lane? ← cancelledRef.atomically (do
+        modify (·.insert k)
+        return (← laneCurrent.get).findIdx? (· == some k) : Lean.Turbo.Engine.AtomicT (PersistentHashSet Nat) IO (Option Nat))
+      match lane? with
+      | some lane =>
+        let wi := (← laneWorker.get).getD lane lane
+        if let some pid := (← pidsRef.get)[wi]? then
+          try signalCancel pid catch e => IO.eprintln s!"[leaner] could not signal worker {wi}: {e}"
+      | none => droppedRef.atomically (modify (·.insert k) : Lean.Turbo.Engine.AtomicT (PersistentHashSet Nat) IO Unit)
+    let isDropped : Nat → IO Bool := fun k =>
+      droppedRef.atomically (do return (← get).contains k : Lean.Turbo.Engine.AtomicT (PersistentHashSet Nat) IO Bool)
+    if streaming then
+      let stdin ← IO.getStdin
+      let seenUnknown ← IO.mkRef ({} : Std.HashSet String)
+      -- `.dedicated`: it spends its life blocked on stdin.
+      let _ ← IO.asTask (prio := Task.Priority.dedicated) do
+        repeat
+          let line ← stdin.getLine
+          if line.isEmpty then break
+          let t := line.trimAscii.toString
+          if t.isEmpty then continue
+          let json? := (Json.parse t).toOption
+          let op? := json?.bind fun j => (j.getObjValAs? String "op").toOption
+          if op? == some "cancel" then
+            let id := (json?.bind fun j => (j.getObjValAs? String "id").toOption).getD ""
+            match (← raceIds.get).find? id with
+            | some g =>
+              let members ← groupsRef.atomically (do
+                let gs ← get
+                let grp := gs.get! g
+                if grp.winner.isSome || grp.cancelled || grp.pending == 0 then return #[]
+                set (gs.set g { grp with cancelled := true })
+                return grp.members : Lean.Turbo.Engine.AtomicT (PersistentArray RaceGroup) IO (Array Nat))
+              if !members.isEmpty then
+                say (failJson id "canceled" (canceled := true))
+                for m in members do cancelRequest m
+            | none =>
+              if let some k := (← idIndex.get).find? id then cancelRequest k
+            continue
+          if op? == some "race" then
+            let j := json?.get!
+            let id := (j.getObjValAs? String "id").toOption.getD s!"race-{(← reqsRef.get).size}"
+            let alts := (j.getObjValAs? (Array String) "alternatives").toOption.getD #[]
+            if alts.isEmpty then
+              say (failJson id "race without alternatives")
+              continue
+            let header := (j.getObjValAs? String "header").toOption
+            let statement := (j.getObjValAs? String "statement").toOption
+            let target := (j.getObjValAs? String "target").toOption
+            let .ok deadlineMs := budgetField? j "deadline_ms"
+              | say (failJson id "`deadline_ms` must be a natural number"); continue
+            let mut members := #[]
+            for i in [0:alts.size] do
+              let member : Req := { id := s!"{id}#{i}", cmd := alts[i]!, header, statement, target, deadlineMs }
+              members := members.push (← reqsRef.modifyGet fun a => (a.size, a.push member))
+            let g ← groupsRef.atomically (do
+              let gs ← get
+              set (gs.push { id, members, pending := members.size })
+              return gs.size : Lean.Turbo.Engine.AtomicT (PersistentArray RaceGroup) IO Nat)
+            raceOf.modify fun m => members.foldl (fun m k => m.insert k g) m
+            raceIds.modify (·.insert id g)
+            -- A race exists for parallelism, so the statement's affinity does not apply: the
+            -- alternatives go to consecutive lanes.
+            let mut i := 0
+            for k in members do
+              feed k ((g + i) % homes)
+              i := i + 1
+            continue
+          if cfg.mode != .kernel then warnUnknownFields t seenUnknown
+          let k ← reqsRef.modifyGet fun a => (a.size, a.push (parseReq t a.size))
+          let r := (← reqsRef.get).get! k
+          idIndex.modify (·.insert r.id k)
+          -- `some (some text)`: answered before; `some none`: waits on the one being checked;
+          -- `none`: this one is checked, as the representative of any repeat.
+          let known ← if cfg.mode != .pool then pure none else
+            streamState.atomically (do
+              let key := streamKey r
+              let s ← get
+              match s.answered.find? key with
+              | some text => return some (some text)
+              | none =>
+                match s.inflight.find? key with
+                | some j =>
+                  set { s with waiting := s.waiting.insert j ((s.waiting.findD j #[]).push k) }
+                  return some none
+                | none =>
+                  set { s with inflight := s.inflight.insert key k }
+                  return none
+              : Lean.Turbo.Engine.AtomicT StreamState IO (Option (Option String)))
+          match known with
+          | some (some text) =>
+            streamHits.modify (· + 1)
+            say (withId text r.id)
+            doneRef.atomically do modify (·.insert k)
+            reqsRef.modify (·.set k { id := "", cmd := "" })
+          | some none => streamHits.modify (· + 1)
+          | none => feed k (homeOf r)
+        inputEnded.set true
+        try tickets.close catch _ => pure ()
+    else
+      for k in plan.order do
+        feed k (match plan.homesOf with | some hs => hs[k]! | none => homeOf reqs[k]!)
+      try tickets.close catch _ => pure ()
+    let stolen ← IO.mkRef 0
+    -- Grown as requests arrive, so it serves streaming and batch alike.
+    -- Workers that were forked but are not dispatching. A lane claims one when
+    -- its own worker dies. This is what `--spares` has always promised.
+    let freeRef ← Lean.Turbo.Engine.Mutex.new ((List.range total).drop n)
+
+    -- `stop` is the lane's own death flag: a writer waiting on an open but
+    -- empty feed leaves as soon as its reader raises it. See `Chan.recvUnless`.
+    let claim : Nat → IO.Ref Bool → IO (Option Nat) := fun lane stop => do
+      let retried ← retryRef.atomically do
+        match ← get with
+        | k :: rest => set rest; pure (some k)
+        | [] => pure none
+      match retried with
+      | some k => pure (some k)
+      | none =>
+        match (← tickets.recvUnless stop).get with
+        | none => pure none
+        | some () =>
+          -- The lane's own queue first, then the others from the next one on. The ticket says a
+          -- request is queued somewhere; another lane's take between two looks only moves it.
+          let mut found := none
+          repeat
+            for i in [0:homes] do
+              if found.isNone then
+                if let some q := queues[(lane + i) % homes]? then
+                  if let some k ← q.tryRecv then
+                    found := some k
+                    if i > 0 then stolen.modify (· + 1)
+            if found.isSome then break
+          pure found
+
+    -- Requests to check again. While the input is open each is queued as a request just read, so that a
+    -- lane asleep on the queue wakes for it; once it has ended they are left for the next lane that looks.
+    let requeue : Array Nat → IO Unit := fun ks => do
+      let mut left := #[]
+      for k in ks do
+        match (← tickets.send ()).get with
+        | .ok _ => if let some q := queues[homeOf ((← reqsRef.get).get! k) % homes]? then discard <| q.send k
+        | .error _ => left := left.push k
+      unless left.isEmpty do
+        retryRef.atomically (modify (left.toList ++ ·) : Lean.Turbo.Engine.AtomicT (List Nat) IO Unit)
+
+    -- Spares still to fork and forks under way: a lane finding no spare waits for one in flight.
+    let demandRef ← Lean.Turbo.Engine.Mutex.new (total, spares - resident, 0)
+    let takeSpare : IO (Option Nat) := do
+      repeat
+        let taken ← freeRef.atomically do
+          match ← get with
+          | []      => pure none
+          | w :: ws => set ws; pure (some w)
+        if taken.isSome then return taken
+        let pending ← demandRef.atomically (do return (← get).2.2 > 0 : Lean.Turbo.Engine.AtomicT (Nat × Nat × Nat) IO Bool)
+        unless pending do return none
+        IO.sleep 5
+      return none
+    let replenish : Nat → IO Unit := fun wi' => do
+      let claimIndex : Lean.Turbo.Engine.AtomicT (Nat × Nat × Nat) IO (Option Nat) := do
+        let (j, left, busy) ← get
+        if left == 0 then return none
+        set (j + 1, left - 1, busy + 1)
+        return some j
+      let some j ← demandRef.atomically claimIndex | return
+      let some (hw, hr) := (← hsRef.get)[wi']? | return
+      let cpu := if cpus.isEmpty then none else some cpus[j % cpus.size]!
+      -- A spare that died meanwhile fails the write or answers nothing: no replacement, not a dead lane.
+      match ← (try forkSpareFrom cfg hw hr j cpu catch _ => pure none) with
+      | some (hw', hr', pid) =>
+        hsRef.modify (·.insert j (hw', hr'))
+        pidsRef.modify (·.insert j pid)
+        freeRef.atomically (modify (· ++ [j]) : Lean.Turbo.Engine.AtomicT (List Nat) IO Unit)
+      | none => IO.eprintln s!"[leaner] spare {wi'} could not fork a replacement"
+      demandRef.atomically (modify (fun (j, left, busy) => (j, left, busy - 1)) : Lean.Turbo.Engine.AtomicT (Nat × Nat × Nat) IO Unit)
+
+    -- A verdict's bookkeeping: the stream cache, the duplicates waiting on it, and the done set.
+    -- `print`: whether the request's own line is written; a race member's is not. `conclusive`:
+    -- whether the verdict holds for a repeat of the request (`StreamState.settle`).
+    let emitLine : Nat → String → Bool → Bool → IO Unit := fun k text print conclusive => do
+      -- Batch duplicates were paired up front; streamed ones waited on this verdict. The requests
+      -- are read after the waiting ones are taken: a repeat is in `reqsRef` before it waits.
+      let (streamed, next?) ← if !(streaming && cfg.mode == .pool) then pure (#[], none) else
+        streamState.atomically (do
+          let (s, dups, next?) := (← get).settle (streamKey ((← reqsRef.get).get! k)) k text conclusive
+          set s
+          return (dups, next?) : Lean.Turbo.Engine.AtomicT StreamState IO (Array Nat × Option Nat))
+      let all ← reqsRef.get
+      if let some d := next? then
+        -- Queued like a request just read; once the input has ended, left for the next lane that looks.
+        match (← tickets.send ()).get with
+        | .ok _ => if let some q := queues[homeOf (all.get! d) % homes]? then discard <| q.send d
+        | .error _ => requeue #[d]
+      let dups := (dupsOf.getD k #[]) ++ streamed
+      outLock.atomically do
+        try
+          let h ← IO.getStdout
+          if print then h.putStrLn text
+          for d in dups do h.putStrLn (withId text (all.get! d).id)
+          h.flush
+        catch e => outputGone e
+      doneRef.atomically do
+        modify fun d => dups.foldl (·.insert ·) (d.insert k)
+      -- An answered request is not read again, and a stream has no end: its text is let go here, or the
+      -- pool holds every request it was ever sent.
+      if streaming then
+        reqsRef.modify fun reqs => (dups.push k).foldl (·.set · { id := "", cmd := "" }) reqs
+    -- A race member's verdict: the first to pass is the race's verdict and cancels the rest; when
+    -- every alternative failed, the failures are the verdict.
+    let emitRace : Nat → Nat → String → Option Json → Bool → IO Unit := fun g k text verdict? conclusive => do
+      let ok := (verdict?.bind fun j => (j.getObjValAs? Bool "ok").toOption).getD false
+      let (line?, losers) ← groupsRef.atomically (do
+        let gs ← get
+        let grp := gs.get! g
+        if grp.winner.isSome || grp.cancelled then return (none, #[])
+        let pos := (grp.members.findIdx? (· == k)).getD 0
+        if ok then
+          set (gs.set g { grp with winner := some k, pending := grp.pending - 1 })
+          let line := match verdict? with
+            | some j => (((j.setObjVal! "id" (.str grp.id)).setObjVal! "alternative" (.num pos)).setObjVal!
+                "alternatives" (.num grp.members.size)).compress
+            | none => text
+          return (some line, grp.members.filter (· != k))
+        let error := ((verdict?.bind fun j => (j.getObjValAs? (Array String) "errors").toOption).bind (·[0]?)).getD "failed"
+        let grp := { grp with pending := grp.pending - 1,
+                              failures := grp.failures.push s!"alternative {pos}: {error}" }
+        set (gs.set g grp)
+        if grp.pending != 0 then return (none, #[])
+        let line := (Json.mkObj [("id", .str grp.id), ("ok", .bool false), ("ms", .num 0),
+          ("alternative", .null), ("alternatives", .num grp.members.size), ("used_sorry", .bool false),
+          ("errors", .arr (grp.failures.map .str)), ("warnings", .arr #[]), ("decls", .arr #[]),
+          ("axioms", .arr #[]), ("canceled", .bool false), ("timeout", .bool false)]).compress
+        return (some line, #[]) : Lean.Turbo.Engine.AtomicT (PersistentArray RaceGroup) IO (Option String × Array Nat))
+      emitLine k text false conclusive
+      if let some line := line? then printLine line
+      for m in losers do cancelRequest m
+    let emit : Nat → String → IO Unit := fun k text => do
+      let mut text := text
+      if cfg.mode == .kernel then text := kernelVerdict ((← reqsRef.get).get! k) text
+      let verdict? := (Json.parse text).toOption
+      let flag := fun name => (verdict?.bind fun j => (j.getObjValAs? Bool name).toOption).getD false
+      let canceled := flag "canceled"
+      if canceled then
+        let ours ← cancelledRef.atomically (do return (← get).contains k : Lean.Turbo.Engine.AtomicT (PersistentHashSet Nat) IO Bool)
+        -- A signal meant for the worker's previous request stopped this one: it is checked again.
+        unless ours do
+          requeue #[k]
+          return
+      -- A check stopped by a cancellation or a deadline says nothing of the same text sent again.
+      let conclusive := !(canceled || flag "timeout")
+      match (← raceOf.get).find? k with
+      | some g => emitRace g k text verdict? conclusive
+      | none => emitLine k text true conclusive
+
+    -- The adaptive window's evidence: one answer in eight (by request index)
+    -- and how many of those took under 20 ms by the worker's own clock, halved
+    -- every 64 so they follow the batch as it changes. Pipelining pays only
+    -- while proofs are near-instant (on 20,000 trivial 3.3 ms proofs a window of
+    -- 1 lost 6.7%); on longer proofs a request queued behind a slow one waits
+    -- for it (on the 1,988 public prover proofs a window of 1 was 41% faster at
+    -- 48 workers). Before about a round of answers, or while most checks are
+    -- slower, a worker gets its next request only when it is free. A sample
+    -- keeps this lock off most answers, which arrive 10,000 a second on
+    -- trivial proofs.
+    let checkStats ← Lean.Turbo.Engine.Mutex.new ((0, 0) : Nat × Nat)
+    let claimStats ← Lean.Turbo.Engine.Mutex.new ((0, 0) : Nat × Nat)   -- (pipelined, one at a time)
+    let windowNow : IO Nat := do
+      match cfg.fixedWindow? with
+      | some w => return w
+      | none =>
+        let (all, fast) ← checkStats.atomically (get : Lean.Turbo.Engine.AtomicT (Nat × Nat) IO (Nat × Nat))
+        -- At least 4 samples: with a few workers a round of answers is one sample.
+        return if all ≥ 4 && 8 * all ≥ n && 2 * fast > all then 4 else 1
+
+    -- One pass of one lane over one worker.
+    --
+    -- Two tasks, because keeping the reader independent of the writer is what
+    -- makes pipelining safe: the reader always drains the response pipe, so the
+    -- worker can never block writing while the writer blocks writing requests.
+    --
+    -- Returns whether the worker died, and the indices this lane claimed but
+    -- could not get an answer for, which are still owed a result by someone.
+    -- A death need not leave any: with a window of 1 the request that killed
+    -- the worker was its only one, and that one is already reported failed.
+    let runLane : Nat → Nat → IO (Bool × Array Nat) := fun lane wi => do
+      -- `hs[wi]?`, not `hs[wi]!`: `IO.FS.Handle` has no `Inhabited` instance,
+      -- so there is no panic value to fall back on.
+      let some (hw, hr) := (← hsRef.get)[wi]? | return (false, #[])
+      -- Bounded: `send` blocks once `window` requests are outstanding.
+      let inflight ← Lean.Turbo.Engine.Chan.new (cfg.fixedWindow?.getD 4)
+      let orphans ← IO.mkRef (#[] : Array Nat)
+      -- Raised by the reader when the worker's pipe closes; read by the writer
+      -- both in `claim` and before every send, so a request claimed in the
+      -- moment of death is handed back rather than written to a dead pipe.
+      let stop ← IO.mkRef false
+      -- Requests sent to this lane's worker and not yet answered.
+      let outstanding ← Lean.Turbo.Engine.Counter.new
+
+      -- `.dedicated`, not the default priority: both of these tasks spend
+      -- their lives blocked on a pipe or on the bounded channel, and a
+      -- default-priority task holds a slot in Lean's fixed task thread pool
+      -- while it blocks. With `2 * jobs` such tasks the pool has to be at
+      -- least that large or dispatch serialises -- which is why this used to
+      -- need `LEAN_NUM_THREADS > 2 * --jobs` set by hand, worth 8.5x at
+      -- `--jobs 32`. A dedicated task gets its own thread, so the sizing
+      -- relationship disappears instead of having to be documented.
+      let writer ← IO.asTask (prio := Task.Priority.dedicated) do
+        -- The window this lane last read and the claims since: while it is
+        -- above 1 it is read again every 8 claims rather than for each one.
+        let mut w := 1
+        let mut sinceRead := 0
+        let mut piped := 0
+        let mut single := 0
+        repeat
+          -- Pipelining (`--window`) hides a ~1 ms round trip per request, which
+          -- only matters while there is plenty of work left. Once fewer requests
+          -- are queued than the workers could take between them, piling more
+          -- onto a busy worker just parks them behind whatever it is running
+          -- while other workers go idle: with heavy-tailed proofs that set the
+          -- batch's end. So a lane holds at most `window` requests for its
+          -- worker, sent and not yet answered, and waits for room before it
+          -- claims the next one; near the end of the queue it takes the next
+          -- request only when its own worker has nothing outstanding.
+          let queued ← tickets.size
+          let retried ← retryRef.atomically
+            (do return (← get).length : Lean.Turbo.Engine.AtomicT (List Nat) IO Nat)
+          if w == 1 || sinceRead ≥ 8 then
+            w ← windowNow
+            sinceRead := 0
+          sinceRead := sinceRead + 1
+          let limit := if queued + retried < n * w then 1 else w
+          outstanding.waitBelowUnless limit stop
+          match ← claim lane stop with
+          | none => break
+          | some k =>
+            if ← stop.get then
+              requeue #[k]
+              break
+            if ← isDropped k then
+              emit k (failJson ((← reqsRef.get).get! k).id "canceled" (canceled := true))
+              continue
+            -- Counted once claimed and kept, by the limit it was claimed under.
+            if limit > 1 then piped := piped + 1 else single := single + 1
+            -- Announce the index before sending, so the reader can pair
+            -- responses with requests in order.
+            -- The `.get` must be forced. Binding it with `let _ :=` lets the
+            -- compiler drop it as dead pure code, so the writer never waits on
+            -- the bounded channel and in-flight indices race with the reader.
+            match (← inflight.send k).get with
+            | .ok _ => pure ()
+            | .error e => IO.eprintln s!"[leaner] in-flight channel error: {e}"
+            outstanding.inc
+            Lean.Turbo.ParallelBlocks.loadAdd 0 1 0
+            let r := (← reqsRef.get).get! k
+            -- Kernel mode sends an index into the batch the workers were forked
+            -- with; a streamed request arrived after the fork, so it travels
+            -- whole, which the worker already accepts.
+            let line := if cfg.mode == .kernel && !streaming then toString k
+                        else if cfg.mode == .kernel then r.raw
+                        else (Json.mkObj ([("id", .str r.id), ("cmd", .str r.cmd)] ++
+                                (match r.header with
+                                  | some h => [("header", .str h)]
+                                  | none => []) ++
+                                (match r.statement with
+                                  | some t => [("statement", Json.str t)]
+                                  | none => []) ++
+                                (match r.target with
+                                 | some t => [("target", Json.str t)]
+                                 | none => []) ++
+                                (match r.deadlineMs with
+                                 | some d => [("deadline_ms", Json.num d)]
+                                 | none => []))).compress
+            let ok ← try hw.putStr (line ++ "\n"); hw.flush; pure true
+                     catch _ => pure false
+            if !ok then break
+        -- Nothing more will be sent: end the worker's input now, so that a worker idle in the
+        -- batch's tail tears itself down while the last proofs run, not after them.
+        try detachHandle hw catch _ => pure ()
+        claimStats.atomically (modify fun (p, s) => (p + piped, s + single)
+          : Lean.Turbo.Engine.AtomicT (Nat × Nat) IO Unit)
+        try inflight.close catch _ => pure ()
+
+      let reader ← IO.asTask (prio := Task.Priority.dedicated) do
+        let mut dead := false
+        repeat
+          match (← inflight.recv).get with
+          | none => break
+          | some k =>
+            let mut answer : Option String := none
+            if dead then
+              -- Claimed, possibly sent, never answered. Nothing about this
+              -- request is known to be wrong, so it is handed back to the queue
+              -- rather than reported failed.
+              orphans.modify (·.push k)
+            else
+              -- A cancel that came once the request was sent and before this found no worker to signal.
+              let cancelled ← cancelledRef.atomically (do
+                laneCurrent.modify (·.set! lane (some k))
+                return (← get).contains k : Lean.Turbo.Engine.AtomicT (PersistentHashSet Nat) IO Bool)
+              if cancelled then
+                if let some pid := (← pidsRef.get)[wi]? then try signalCancel pid catch _ => pure ()
+              let resp ← try hr.getLine catch _ => pure ""
+              laneCurrent.modify (·.set! lane none)
+              if resp.trimAscii.toString.isEmpty then
+                dead := true
+                stop.set true
+                -- The helpers it had alive are no longer the pool's load: it cannot take them off itself.
+                Lean.Turbo.ParallelBlocks.loadClear (Lean.Turbo.ParallelBlocks.workerSlot wi)
+                tickets.poke
+                outstanding.poke
+                -- A worker answers in the order it was sent, so the request the
+                -- reader is waiting on when the pipe closes is the one that
+                -- killed it. That one is reported failed; the requests still
+                -- outstanding behind it are not, and are retried elsewhere.
+                emit k (failJson ((← reqsRef.get).get! k).id "worker died (crash, timeout, or memory limit)")
+              else
+                emit k resp.trimAscii.toString
+                answer := some resp
+            -- Only now: the reader takes `k` off the channel before its answer
+            -- arrives, and the worker is busy with it until then.
+            outstanding.dec
+            Lean.Turbo.ParallelBlocks.loadAdd 0 0 1
+            -- After the decrement, so the writer can already send the worker its
+            -- next request: the worker's own check time (`"ms":` in its verdict).
+            if let some resp := answer then
+              if cfg.fixedWindow?.isNone && k % 8 == 0 then
+                let fast : Bool := match (resp.splitOn "\"ms\":")[1]? with
+                  | some rest => decide ((rest.takeWhile Char.isDigit).toNat?.getD 20 < 20)
+                  | none => false
+                checkStats.atomically (modify fun (all, f) =>
+                    let all := all + 1
+                    let f := bif fast then f + 1 else f
+                    if all ≥ 64 then (all / 2, f / 2) else (all, f)
+                  : Lean.Turbo.Engine.AtomicT (Nat × Nat) IO Unit)
+
+      for t in [writer, reader] do
+        match ← IO.wait t with
+        | .ok _ => pure ()
+        | .error e => IO.eprintln s!"[leaner] dispatch task failed: {e}"
+      return (← stop.get, ← orphans.get)
+
+    -- One supervisor task per active worker. It runs its lane, and if the lane's
+    -- worker died it pulls a spare out of reserve, hands any orphans back to the
+    -- queue and carries on. Whether it died, not whether it left orphans: it
+    -- used to take a spare only for orphans, so a death under a window of 1
+    -- ended the lane, and with one worker the rest of the batch went unanswered.
+    -- Each death permanently resolves at least the request that caused it, and
+    -- each takeover consumes a spare, so this terminates.
+    let mut lanes := #[]
+    for i in [0:n] do
+      let lane ← IO.asTask (prio := Task.Priority.dedicated) do
+        let mut wi := i
+        repeat
+          laneWorker.modify (·.set! i wi)
+          let (died, orphaned) ← runLane i wi
+          if !died then break
+          match ← takeSpare with
+          | some wi' =>
+            IO.eprintln s!"[leaner] worker {wi} died; spare {wi'} takes over, {orphaned.size} requests requeued"
+            requeue orphaned
+            replenish wi'
+            wi := wi'
+          | none =>
+            -- Reserve exhausted. Report them rather than dropping them; the
+            -- sweep below would otherwise call them "not attempted", which is
+            -- true but says less about why.
+            IO.eprintln s!"[leaner] worker {wi} died with no spare left; {orphaned.size} requests failed"
+            for k in orphaned do
+              emit k (failJson ((← reqsRef.get).get! k).id "worker died and no spare was available")
+            break
+      lanes := lanes.push lane
+
+    for t in lanes do
+      match ← IO.wait t with
+      | .ok _ => pure ()
+      | .error e => IO.eprintln s!"[leaner] dispatch task failed: {e}"
+    -- The reader ended before the lanes did: what it said is written before the pool goes on.
+    said.close
+    discard <| IO.wait sayer
+
+    if cfg.fixedWindow?.isNone then
+      let (p, s) ← claimStats.atomically (get : Lean.Turbo.Engine.AtomicT (Nat × Nat) IO (Nat × Nat))
+      IO.eprintln s!"[leaner] adaptive window: {p} requests claimed pipelined (window 4), {s} one at a time, {← stolen.get} taken from another worker's queue"
+
+    if dedupe && firstOf.size < reqs.size then
+      IO.eprintln s!"[leaner] {reqs.size - firstOf.size} duplicate requests share the verdicts of {dupsOf.size} representatives"
+    if (← streamHits.get) > 0 then
+      IO.eprintln s!"[leaner] {← streamHits.get} streamed requests repeated an answered one and got its verdict"
+
+    -- Guarantee one result per request even if every worker died. Through `emit`: a race whose alternatives
+    -- were never attempted is answered under its own id, and a repeat waiting on such a request with it.
+    let reqs := (← reqsRef.get).toArray
+    let mut dropped := 0
+    for k in [0:reqs.size] do
+      let done ← doneRef.atomically get
+      unless done.contains k do
+        dropped := dropped + 1
+        emit k (failJson reqs[k]!.id "not attempted (all workers exhausted)")
+    if dropped > 0 then
+      IO.eprintln s!"[leaner] WARNING: {dropped} requests never attempted"
+    if streaming && !(← inputEnded.get) then
+      IO.eprintln "[leaner] every worker is gone and no spare is left: the pool ends with its input still open"
+      streamExhaustedRef.set true
+    for (_, (hw, _)) in (← hsRef.get) do
+      try hw.flush catch _ => pure ()
+
+  let tEnd ← IO.monoMsNow
+  let elapsed := tEnd - tStart
+  let reqs := (← reqsRef.get).toArray
+  let rate := if elapsed == 0 then 0 else (reqs.size * 1000) / elapsed
+  IO.eprintln s!"[leaner] {reqs.size} checks in {elapsed} ms = {rate} checks/s (import excluded)"
+
+/-- Prewarmed contexts are scoped to this batch, including its forked workers. -/
+def runBatch (cfg : Config) : IO Unit := do
+  -- `--mem-mb` is an address-space limit, which macOS takes and does not enforce.
+  if cfg.memLimitMb > 0 && System.Platform.isOSX then
+    IO.eprintln "[leaner] WARNING: --mem-mb is not enforced on macOS; a check can take any amount of memory"
+  if cfg.warmContexts && !cfg.stream && (cfg.mode == .pool || cfg.mode == .fork) then
+    Lean.Turbo.withTrustedBatch (runBatchCore cfg)
+  else runBatchCore cfg
+
+/--
+Dispatch.
+
+A leading subcommand selects one of the three validators; anything else is the
+batch engine, whose interface is unchanged. The validators live in
+`Lean.Turbo.Engine.Cli`, shared with the three standalone binaries, so a subcommand and
+its binary cannot answer differently.
+-/
+def main (args : List String) : IO UInt32 := do
+  match args with
+  | "regular" :: rest    => Lean.Turbo.Engine.Cli.runRegular rest
+  | "elaborated" :: rest => Lean.Turbo.Engine.Cli.runElaborated rest
+  | "graph" :: rest      => Lean.Turbo.Engine.Cli.runGraph rest
+  | "help" :: _ | "--help" :: _ | "-h" :: _ =>
+    IO.print Lean.Turbo.Engine.Cli.usage
+    return 0
+  | _ =>
+    -- Usage errors exit 2 and say what was wrong.
+    match parseArgs args with
+    | .error e =>
+      IO.eprintln s!"leaner: {e}"
+      IO.eprintln "run `lean --turbo help` for usage"
+      return 2
+    | .ok cfg0 =>
+      let own := cfg0.scratch.isEmpty
+      -- Made for this user alone, under a name nobody can guess: a fixed directory in `/tmp` belongs to
+      -- whoever ran first on the host, and the next user cannot write there.
+      let scratch ← if own then toString <$> IO.FS.createTempDir else pure cfg0.scratch
+      let cfg := { cfg0 with scratch, ownScratch := own }
+      -- Forked workers leave through `exitNow`, so only this process removes it.
+      try runBatch cfg
+      finally
+        let tWait ← IO.monoMsNow
+        waitChildren
+        IO.eprintln s!"[leaner] workers exited {(← IO.monoMsNow) - tWait} ms after the batch"
+        if own then try IO.FS.removeDirAll cfg.scratch catch _ => pure ()
+      if ← streamExhaustedRef.get then
+        -- Not through `exit`, which waits for the read of the input the reader is in.
+        (← IO.getStdout).flush
+        exitNow 1
+      return 0
+
+end Lean.Turbo.Engine

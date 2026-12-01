@@ -2,6 +2,7 @@
 Copyright (c) 2026 Lean FRO, LLC. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Sebastian Ullrich
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 
@@ -96,6 +97,16 @@ public unsafe opaque CompactedRegion.save {α : Type} (fname : @& System.FilePat
     (allowClosures := false) : IO Compactor
 
 /--
+Like `CompactedRegion.save`, except objects in `first` are compacted before `data`, which controls
+the file layout: objects reachable from `data` that were already written through `first` are not
+written again.
+-/
+@[extern "lean_compacted_region_save_ordered"]
+public unsafe opaque CompactedRegion.saveOrdered {α : Type} (fname : @& System.FilePath) (key : @& Name)
+    (data : @& α) (depRegions : @& Array CompactedRegion) (prev : Option Compactor)
+    (allowClosures := false) (first : @& Array NonScalar := #[]) : IO Compactor
+
+/--
 Reads a compacted region from disk.
 
 `depRegions` are existing compacted regions whose address ranges are needed for cross-region
@@ -106,6 +117,16 @@ undefined behavior on use.
 -/
 @[extern "lean_compacted_region_read"]
 public unsafe opaque CompactedRegion.read {α : Type} (fname : @& System.FilePath)
+    (depRegions : @& Array CompactedRegion) : IO (α × CompactedRegion)
+
+/--
+`CompactedRegion.read` with the region's bytes copied into anonymous memory at the saved address
+instead of mapping the file (on Linux, advised for transparent huge pages). Loading reads the whole
+file, in exchange for no first-touch page faults and fewer TLB misses while the region is used;
+meant for a long-lived process whose working set is a large snapshot image.
+-/
+@[extern "lean_compacted_region_read_in_memory"]
+public unsafe opaque CompactedRegion.readInMemory {α : Type} (fname : @& System.FilePath)
     (depRegions : @& Array CompactedRegion) : IO (α × CompactedRegion)
 
 end Lean

@@ -2,6 +2,7 @@
 Copyright (c) 2019 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 prelude
@@ -67,6 +68,35 @@ def canUnfold (info : ConstantInfo) : MetaM Bool := do
     | .default => canUnfoldDefault cfg info
     | .atMatcher => canUnfoldAtMatcher cfg info
 
+private def getUnfoldableConstCore? (constName : Name) : MetaM (Option ConstantInfo) := do
+  let some ainfo := (← getEnv).findAsync? constName | throwUnknownConstantAt (← getRef) constName
+  match ainfo.kind with
+  | .thm => return none
+  | .defn => if (← canUnfold ainfo.toConstantInfo) then return ainfo.toConstantInfo else return none
+  | _ => return none
+
+/-- What `getUnfoldableConst?` answered for this constant in this very environment under this setting, wrapped in
+`some`, if the thread remembers it. `whnf` and the unifier ask for the constant at the head of every term they
+look at, and an answer takes a search of the environment, of its asynchronous constants and of the reducibility
+attributes. -/
+@[extern "lean_turbo_unfoldable_find"]
+private opaque unfoldableFind (constName : @& Name) (env : @& Environment) (setting : UInt64) :
+    BaseIO (Option (Option ConstantInfo))
+
+@[extern "lean_turbo_unfoldable_store"]
+private opaque unfoldableStore (constName : @& Name) (env : @& Environment) (setting : UInt64)
+    (answer : @& Option ConstantInfo) : BaseIO Bool
+
+/-- What an answer of `getUnfoldableConst?` depends on besides the constant and the environment: the transparency
+and which of the two predicates decides. Zero if the answer is not to be remembered: outside a checked run, or
+where the caller supplies the predicate. -/
+@[inline] private def unfoldableSetting : MetaM UInt64 := do
+  -- The memo's natives are read only in checked runs: the bootstrap compiler interprets this function.
+  unless (← getOptions).get `synthInstance.sharedScope (0 : Nat) != 0 do return 0
+  let ctx ← read
+  if ctx.hasCustomCanUnfoldPredicate then return 0
+  return (1 : UInt64) + ctx.unfoldableSettingBits
+
 /--
 Look up a constant name, returning the `ConstantInfo`
 if it is a def/theorem that should be unfolded at the current reducibility settings,
@@ -76,11 +106,30 @@ This is part of the implementation of `whnf`.
 External users wanting to look up names should be using `Lean.getConstInfo`.
 -/
 def getUnfoldableConst? (constName : Name) : MetaM (Option ConstantInfo) := do
-  let some ainfo := (← getEnv).findAsync? constName | throwUnknownConstantAt (← getRef) constName
-  match ainfo.kind with
-  | .thm => return none
-  | .defn => if (← canUnfold ainfo.toConstantInfo) then return ainfo.toConstantInfo else return none
-  | _ => return none
+  let setting ← unfoldableSetting
+  if setting == 0 then return ← getUnfoldableConstCore? constName
+  let env ← getEnv
+  if let some answer ← unfoldableFind constName env setting then return answer
+  let answer ← getUnfoldableConstCore? constName
+  discard <| unfoldableStore constName env setting answer
+  return answer
+
+/-- The setting under which the memo keeps the smart unfolding definition of a constant. The settings of
+`getUnfoldableConst?` are below it. -/
+def smartUnfoldingLookup : UInt64 := 32
+
+/-- `find (← getEnv)`, a question about `declName`. A checked run remembers the answer for the very environment
+under `lookup`, which tells the questions about one constant apart; `find` must read nothing but the environment.
+A constant that is not there takes the longest search, through the asynchronous constants, each time. -/
+@[inline] def findRemembered? (lookup : UInt64) (declName : Name) (find : Environment → Option ConstantInfo) :
+    MetaM (Option ConstantInfo) := do
+  let env ← getEnv
+  -- The memo's natives are read only in checked runs: the bootstrap compiler interprets this function.
+  unless (← getOptions).get `synthInstance.sharedScope (0 : Nat) != 0 do return find env
+  if let some answer ← unfoldableFind declName env lookup then return answer
+  let answer := find env
+  discard <| unfoldableStore declName env lookup answer
+  return answer
 
 /--
 As with `getUnfoldableConst?` but return `none` instead of failing if the constant is not found.

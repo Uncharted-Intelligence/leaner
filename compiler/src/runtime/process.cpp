@@ -3,6 +3,7 @@ Copyright (c) 2017 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 
 Author: Jared Roesch
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 */
 #include <string>
 #include <fstream>
@@ -10,6 +11,7 @@ Author: Jared Roesch
 #include <iomanip>
 #include <utility>
 #include <system_error>
+#include <atomic>
 
 #if defined(LEAN_WINDOWS)
 #include <unordered_map>
@@ -31,6 +33,13 @@ Author: Jared Roesch
 #include <sys/syscall.h>
 #endif
 
+#if defined(__linux__) && defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 29))
+#include <spawn.h>
+#include <cstring>
+#include <vector>
+#define LEAN_SPAWN_IN_SHARED_MEMORY
+#endif
+
 #include "runtime/object.h"
 #include "runtime/io.h"
 #include "runtime/array_ref.h"
@@ -40,6 +49,15 @@ Author: Jared Roesch
 #include "runtime/buffer.h"
 
 namespace lean {
+
+/* Set by a process that arranges the streams of its forked children in a `pthread_atfork` handler, as
+   the checking engine does so that no program a candidate starts can write its responses
+   (`lean_turbo_keep_streams`). Such a process starts programs by forking, which runs the handler. */
+static std::atomic<bool> g_spawn_by_fork{false};
+
+extern "C" LEAN_EXPORT void lean_spawn_by_fork() {
+    g_spawn_by_fork.store(true);
+}
 
 enum stdio {
     PIPED,
@@ -431,8 +449,83 @@ static optional<pipe> setup_stdio(stdio cfg) {
     lean_unreachable();
 }
 
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(LEAN_SPAWN_IN_SHARED_MEMORY)
 extern "C" char **environ;
+#endif
+
+#ifdef LEAN_SPAWN_IN_SHARED_MEMORY
+/*
+`fork` copies the page tables of the whole process, and write-protects every private page it has
+written: after it, each page either process writes first is copied on a fault that flushes the TLB
+of every CPU running one of its threads. In a process with many threads and a large heap, such as
+Lake starting compilers for a build, that costs far more than the child does, and holds up every
+thread that touches memory meanwhile.
+
+`posix_spawn` starts the child in the parent's memory instead, until it executes the program. It is
+used only where the child gets exactly what `fork` and `execvp` below give it: the inherited
+environment with the given changes, searched for the program by the same `PATH`, since `posix_spawnp`
+searches by the parent's, from a process that sets up no streams of its children when it forks
+(`lean_spawn_by_fork`), since `posix_spawn` runs no `pthread_atfork` handler. Anything it does not do
+the same way, and any failure, which leaves nothing behind, goes the ordinary way below, which
+reports it as it always has.
+*/
+static bool spawn_in_shared_memory(char * const * argv, optional<pipe> const & stdin_pipe,
+  optional<pipe> const & stdout_pipe, optional<pipe> const & stderr_pipe, stdio stdin_mode,
+  stdio stdout_mode, stdio stderr_mode, option_ref<string_ref> const & cwd,
+  array_ref<pair_ref<string_ref, option_ref<string_ref>>> const & env, bool inherit_env,
+  bool do_setsid, int & pid) {
+    if (!inherit_env || g_spawn_by_fork.load()) return false;
+    // `dup2` of a descriptor onto itself keeps its close-on-exec flag after `fork`.
+    for (auto const * p : {&stdin_pipe, &stdout_pipe, &stderr_pipe})
+        if (*p && ((*p)->m_read_fd <= STDERR_FILENO || (*p)->m_write_fd <= STDERR_FILENO)) return false;
+    // The environment `setenv` and `unsetenv` would leave, in order: the last change to a name wins.
+    std::vector<std::pair<std::string, char const *>> changes;
+    for (auto & entry : env) {
+        char const * name = entry.fst().data();
+        if (*name == 0 || strchr(name, '=') || strcmp(name, "PATH") == 0) return false;
+        char const * value = entry.snd() ? entry.snd().get()->data() : nullptr;
+        bool known = false;
+        for (auto & change : changes)
+            if (change.first == name) { change.second = value; known = true; }
+        if (!known) changes.emplace_back(name, value);
+    }
+    std::vector<std::string> added;
+    std::vector<char *> envp;
+    for (char ** var = environ; var && *var; var++) {
+        char const * eq = strchr(*var, '=');
+        size_t len = eq ? static_cast<size_t>(eq - *var) : strlen(*var);
+        bool changed = false;
+        for (auto & change : changes)
+            if (change.first.size() == len && strncmp(change.first.data(), *var, len) == 0) changed = true;
+        if (!changed) envp.push_back(*var);
+    }
+    for (auto & change : changes)
+        if (change.second) added.push_back(change.first + "=" + change.second);
+    for (auto & var : added) envp.push_back(const_cast<char *>(var.c_str()));
+    envp.push_back(nullptr);
+
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attr;
+    if (posix_spawn_file_actions_init(&actions) != 0) return false;
+    if (posix_spawnattr_init(&attr) != 0) { posix_spawn_file_actions_destroy(&actions); return false; }
+    bool ready = true;
+    auto redirect = [&](optional<pipe> const & p, stdio mode, int fd, bool reads) {
+        if (p) ready = ready && posix_spawn_file_actions_adddup2(&actions, reads ? p->m_read_fd : p->m_write_fd, fd) == 0;
+        else if (mode == stdio::NUL)
+            ready = ready && posix_spawn_file_actions_addopen(&actions, fd, "/dev/null", reads ? O_RDONLY : O_WRONLY, 0) == 0;
+    };
+    redirect(stdin_pipe, stdin_mode, STDIN_FILENO, true);
+    redirect(stdout_pipe, stdout_mode, STDOUT_FILENO, false);
+    redirect(stderr_pipe, stderr_mode, STDERR_FILENO, false);
+    if (cwd) ready = ready && posix_spawn_file_actions_addchdir_np(&actions, cwd.get()->data()) == 0;
+    if (do_setsid) ready = ready && posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID) == 0;
+    pid_t child = 0;
+    bool spawned = ready && posix_spawnp(&child, argv[0], &actions, &attr, argv, envp.data()) == 0;
+    posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&actions);
+    if (spawned) pid = child;
+    return spawned;
+}
 #endif
 
 static obj_res spawn(string_ref const & proc_name, array_ref<string_ref> const & args, stdio stdin_mode, stdio stdout_mode,
@@ -450,7 +543,14 @@ static obj_res spawn(string_ref const & proc_name, array_ref<string_ref> const &
         pargs.push_back(strdup(arg.data()));
     pargs.push_back(NULL);
 
-    int pid = fork();
+    int pid = -1;
+#ifdef LEAN_SPAWN_IN_SHARED_MEMORY
+    bool spawned = spawn_in_shared_memory(pargs.data(), stdin_pipe, stdout_pipe, stderr_pipe, stdin_mode,
+        stdout_mode, stderr_mode, cwd, env, inherit_env, do_setsid, pid);
+#else
+    bool spawned = false;
+#endif
+    if (!spawned) pid = fork();
 
     if (pid == 0) {
         if (!inherit_env) {

@@ -3,6 +3,7 @@ Copyright (c) 2013-14 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 
 Author: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 */
 #include <utility>
 #include <vector>
@@ -16,6 +17,59 @@ Author: Leonardo de Moura
 #include "kernel/type_checker.h"
 #include "kernel/expr_maps.h"
 #include "kernel/instantiate.h"
+#include "kernel/for_each_fn.h"
+#include "kernel/closure_reduce.h"
+
+extern "C" bool lean_is_single_threaded();
+
+namespace lean {
+/* Reductions shared across declarations.
+
+   A type checker's caches die with the declaration it checks. A process checking many candidate
+   proofs of one statement against one environment reduces the same closed terms in every one:
+   measured on candidate corpora, nine in ten closed `whnf` and `infer_type` calls that miss a
+   declaration's own cache were computed for an earlier declaration. A shared environment, set by
+   `lean_kernel_set_shared_reduction_env`, enables process-wide caches of the reductions and types
+   of the terms every environment extending it agrees on: closed, without universe parameters or
+   metavariables, and with every constant in the shared environment, so nothing a later
+   declaration adds can be unfolded or typed through them: `environment.cpp` records the name of
+   every constant added once the sharing starts, and a term mentioning one is not shared. The
+   caches serve only a single-threaded process (`lean_set_single_threaded`), such as a forked
+   checker worker. */
+void shared_reductions_start();
+bool shared_reductions_added(name const & n);
+
+static bool g_shared_on = false;
+static expr_map<expr> * g_shared_whnf = nullptr;
+static expr_map<expr> * g_shared_infer[2] = {nullptr, nullptr};
+static size_t const g_shared_capacity = 1 << 19;
+
+static bool shared_reductions_on() { return g_shared_on && lean_is_single_threaded(); }
+
+/* Terms larger than this, as trees, are not shared: a whole proof term is mostly unique to its
+   declaration, and its reductions cost less than the lookups, while the closed types and
+   subterms that repeat across declarations stay well below it. */
+static unsigned const g_shared_max_nodes = 1 << 16;
+
+static bool shareable(unsigned size) { return size != 0 && size <= g_shared_max_nodes; }
+
+static void shared_insert(expr_map<expr> * m, expr const & e, expr const & r) {
+    if (m->size() >= g_shared_capacity) m->clear();
+    (*m)[e] = r;
+}
+
+extern "C" LEAN_EXPORT lean_object * lean_kernel_set_shared_reduction_env(lean_object *, lean_object *) {
+    if (!g_shared_whnf) {
+        g_shared_whnf = new expr_map<expr>();
+        g_shared_infer[0] = new expr_map<expr>();
+        g_shared_infer[1] = new expr_map<expr>();
+    }
+    g_shared_whnf->clear(); g_shared_infer[0]->clear(); g_shared_infer[1]->clear();
+    shared_reductions_start();
+    g_shared_on = true;
+    return lean_io_result_mk_ok(lean_box(0));
+}
+}
 #include "kernel/kernel_exception.h"
 #include "kernel/abstract.h"
 #include "kernel/replace_fn.h"
@@ -53,6 +107,56 @@ static expr * g_nat_shiftRight = nullptr;
 
 type_checker::state::state(environment const & env):
     m_env(env), m_ngen(*g_kernel_fresh) {}
+
+static bool reuse_binders_enabled() {
+    static bool enabled = std::getenv("LEANER_DISABLE_BINDER_REUSE") == nullptr;
+    return enabled;
+}
+
+bool type_checker::prepare_binder_reuse(expr const & e) {
+    // Closed inputs cannot refer to internal names recycled from an earlier binder scope.
+    bool enabled = reuse_binders_enabled() && m_lctx.empty() && !has_fvar(e);
+    bool checking_universes = m_lparams != nullptr;
+    names lparams = m_lparams ? *m_lparams : names();
+    if (!enabled || checking_universes != m_binder_checking_universes || lparams != m_binder_lparams) {
+        m_binder_names.clear();
+        m_binder_names_size = 0;
+    }
+    m_binder_checking_universes = checking_universes;
+    m_binder_lparams = lparams;
+    return enabled;
+}
+
+expr type_checker::mk_local(name const & user_name, expr const & type, binder_info bi) {
+    if (!m_reuse_binders)
+        return m_lctx.mk_local_decl(m_st->m_ngen, user_name, type, bi);
+    unsigned kind = static_cast<unsigned>(bi);
+    auto it = m_binder_names.find(type);
+    if (it != m_binder_names.end()) {
+        auto & pool = it->second;
+        pool.set_scope(m_binder_scope);
+        // Earlier matching names remain active until the local-context scope changes.
+        unsigned start = kind < binder_name_pool::num_kinds ? pool.m_next[kind] : 0;
+        for (unsigned i = start; i < pool.m_names.size(); i++) {
+            auto const & candidate = pool.m_names[i];
+            // Each name keeps one type and annotation; simultaneously active binders stay distinct.
+            if (candidate.second == bi && !m_lctx.find_local_decl(candidate.first)) {
+                if (kind < binder_name_pool::num_kinds) pool.m_next[kind] = i + 1;
+                return m_lctx.mk_local_decl(candidate.first, user_name, type, bi).mk_ref();
+            }
+        }
+        if (kind < binder_name_pool::num_kinds) pool.m_next[kind] = pool.m_names.size();
+    }
+    expr result = m_lctx.mk_local_decl(m_st->m_ngen, user_name, type, bi);
+    if (m_binder_names_size < 4096) {
+        auto & pool = m_binder_names[type];
+        pool.set_scope(m_binder_scope);
+        pool.m_names.push_back(std::make_pair(fvar_name(result), bi));
+        if (kind < binder_name_pool::num_kinds) pool.m_next[kind] = pool.m_names.size();
+        m_binder_names_size++;
+    }
+    return result;
+}
 
 /** \brief Make sure \c e "is" a sort, and return the corresponding sort.
     If \c e is not a sort, then the whnf procedure is invoked.
@@ -123,6 +227,7 @@ expr type_checker::infer_constant(expr const & e, bool infer_only) {
 }
 
 expr type_checker::infer_lambda(expr const & _e, bool infer_only) {
+    flet<uint64_t> save_binder_scope(m_binder_scope, ++m_next_binder_scope);
     flet<local_ctx> save_lctx(m_lctx, m_lctx);
     buffer<expr> fvars;
     expr e = _e;
@@ -132,7 +237,7 @@ expr type_checker::infer_lambda(expr const & _e, bool infer_only) {
             ensure_sort_core(infer_type_core(d, infer_only), d);
         }
         /* Extend the local context only after `d` has been checked, as `infer_pi` does. */
-        expr fvar = m_lctx.mk_local_decl(m_st->m_ngen, binding_name(e), d, binding_info(e));
+        expr fvar = mk_local(binding_name(e), d, binding_info(e));
         fvars.push_back(fvar);
         e = binding_body(e);
     }
@@ -142,6 +247,7 @@ expr type_checker::infer_lambda(expr const & _e, bool infer_only) {
 }
 
 expr type_checker::infer_pi(expr const & _e, bool infer_only) {
+    flet<uint64_t> save_binder_scope(m_binder_scope, ++m_next_binder_scope);
     flet<local_ctx> save_lctx(m_lctx, m_lctx);
     buffer<expr> fvars;
     buffer<level> us;
@@ -150,7 +256,7 @@ expr type_checker::infer_pi(expr const & _e, bool infer_only) {
         expr d  = instantiate_rev(binding_domain(e), fvars.size(), fvars.data());
         expr t1 = ensure_sort_core(infer_type_core(d, infer_only), d);
         us.push_back(sort_level(t1));
-        expr fvar  = m_lctx.mk_local_decl(m_st->m_ngen, binding_name(e), d, binding_info(e));
+        expr fvar  = mk_local(binding_name(e), d, binding_info(e));
         fvars.push_back(fvar);
         e = binding_body(e);
     }
@@ -167,24 +273,54 @@ expr type_checker::infer_pi(expr const & _e, bool infer_only) {
 
 /* Returns `true` if `e` is of the form `eagerReduce _ _` */
 static bool is_eager_reduce(expr const & e) {
-    return is_const(get_app_fn(e), *g_eager_reduce) && get_app_num_args(e) == 2;
+    return is_app(e) && is_app(app_fn(e)) && is_const(app_fn(app_fn(e)), *g_eager_reduce);
 }
 
 expr type_checker::infer_app(expr const & e, bool infer_only) {
     if (!infer_only) {
-        expr f_type = ensure_pi_core(infer_type_core(app_fn(e), infer_only), e);
-        expr a_type = infer_type_core(app_arg(e), infer_only);
-        expr d_type = binding_domain(f_type);
-        if (is_eager_reduce(app_arg(e))) {
-            // If argument is of the form `eagerReduce`, set m_eager_reduction mode
-            flet<bool> scope(m_eager_reduce, true);
-            if (!is_def_eq(a_type, d_type)) {
-                throw app_type_mismatch_exception(env(), m_lctx, e, f_type, a_type);
-            }
-        } else if (!is_def_eq(a_type, d_type)) {
-            throw app_type_mismatch_exception(env(), m_lctx, e, f_type, a_type);
+        /* Keep the telescope open while checking its arguments. Substituting into the whole
+           remaining telescope after each argument makes wide dependent applications quadratic.
+           Borrow spine nodes so their reference counts still identify shared prefixes. */
+        buffer<expr const *> apps;
+        expr const * f = &e;
+        while (is_app(*f)) {
+            check_system("type checker", /* do_check_interrupted */ true);
+            apps.push_back(f);
+            f = &app_fn(*f);
+            if (!is_app(*f) || m_st->m_infer_type[false].find(*f)) break;
         }
-        return instantiate(binding_body(f_type), app_arg(e));
+        buffer<expr> args;
+        for (unsigned i = apps.size(); i > 0; --i)
+            args.push_back(app_arg(*apps[i - 1]));
+        expr f_type = infer_type_core(*f, false);
+        unsigned j = 0;
+        for (unsigned i = 0; i < args.size(); ++i) {
+            expr const & app = *apps[args.size() - i - 1];
+            if (!is_pi(f_type)) {
+                f_type = instantiate_rev(f_type, i - j, args.data() + j);
+                f_type = ensure_pi_core(f_type, app);
+                j = i;
+            }
+            expr d_type = instantiate_rev(binding_domain(f_type), i - j, args.data() + j);
+            expr a_type = infer_type_core(args[i], false);
+            bool eq;
+            if (is_eager_reduce(args[i])) {
+                flet<bool> scope(m_eager_reduce, true);
+                eq = is_def_eq(a_type, d_type);
+            } else {
+                eq = is_def_eq(a_type, d_type);
+            }
+            if (!eq)
+                throw app_type_mismatch_exception(env(), m_lctx, app,
+                    instantiate_rev(f_type, i - j, args.data() + j), a_type);
+            f_type = binding_body(f_type);
+            if (i + 1 < args.size() && is_shared(app)) {
+                f_type = instantiate_rev(f_type, i + 1 - j, args.data() + j);
+                m_st->m_infer_type[false].insert(app, f_type);
+                j = i + 1;
+            }
+        }
+        return instantiate_rev(f_type, args.size() - j, args.data() + j);
     } else {
         buffer<expr> args;
         expr const & f = get_app_args(e, args);
@@ -206,6 +342,7 @@ expr type_checker::infer_app(expr const & e, bool infer_only) {
 }
 
 expr type_checker::infer_let(expr const & _e, bool infer_only) {
+    flet<uint64_t> save_binder_scope(m_binder_scope, ++m_next_binder_scope);
     flet<local_ctx> save_lctx(m_lctx, m_lctx);
     buffer<expr> fvars;
     expr e = _e;
@@ -265,13 +402,47 @@ expr type_checker::infer_proj(expr const & e, bool infer_only) {
 
     constant_info c_info = env().get(head(I_val.get_cnstrs()));
     expr r = instantiate_type_lparams(c_info, const_levels(I));
-    for (unsigned i = 0; i < I_val.get_nparams(); i++) {
-        lean_assert(i < args.size());
+    unsigned nparams = I_val.get_nparams();
+    if (nparams == 1) {
         r = whnf(r);
         if (!is_pi(r)) throw invalid_proj_exception(env(), m_lctx, e);
-        r = instantiate(binding_body(r), args[i]);
+        r = instantiate(binding_body(r), args[0]);
+    } else if (nparams > 1) {
+        unsigned first_pending = 0;
+        for (unsigned i = 0; i < nparams; i++) {
+            check_system("type checker", /* do_check_interrupted */ true);
+            lean_assert(i < args.size());
+            if (!is_pi(r)) {
+                r = whnf(instantiate_rev(r, i - first_pending, args.data() + first_pending));
+                first_pending = i;
+                if (!is_pi(r)) throw invalid_proj_exception(env(), m_lctx, e);
+            }
+            r = binding_body(r);
+        }
+        r = instantiate_rev(r, nparams - first_pending, args.data() + first_pending);
     }
     bool is_prop_type = is_prop(type);
+    // Keep wide dependent telescopes open until a reduction boundary or the selected domain.
+    // Proposition projections retain their dependency-sensitive elimination checks below.
+    if (!is_prop_type && idx >= 8 && is_pi(r) && has_loose_bvars(binding_body(r))) {
+        buffer<expr> fields;
+        for (unsigned i = 0; i < idx; i++) {
+            check_system("type checker", /* do_check_interrupted */ true);
+            if (!is_pi(r)) {
+                r = whnf(instantiate_rev(r, fields.size(), fields.data()));
+                fields.clear();
+                if (!is_pi(r)) throw invalid_proj_exception(env(), m_lctx, e);
+            }
+            fields.push_back(mk_proj(I_name, i, proj_expr(e)));
+            r = binding_body(r);
+        }
+        if (!is_pi(r)) {
+            r = whnf(instantiate_rev(r, fields.size(), fields.data()));
+            fields.clear();
+            if (!is_pi(r)) throw invalid_proj_exception(env(), m_lctx, e);
+        }
+        return instantiate_rev(binding_domain(r), fields.size(), fields.data());
+    }
     for (unsigned i = 0; i < idx; i++) {
         r = whnf(r);
         if (!is_pi(r)) throw invalid_proj_exception(env(), m_lctx, e);
@@ -329,9 +500,20 @@ expr type_checker::infer_type_core(expr const & e, bool infer_only) {
     scope_rec_depth guard;
     check_system("type checker", /* do_check_interrupted */ true);
 
-    auto it = m_st->m_infer_type[infer_only].find(e);
-    if (it != m_st->m_infer_type[infer_only].end())
-        return it->second;
+    // Literal types are fixed; retain numeral-size validation without populating caches.
+    if (is_lit(e)) return infer_lit(e);
+
+    if (lean_object * cached = m_st->m_infer_type[infer_only].find(e))
+        return expr(cached, true);
+
+    bool share = shared_reductions_on() && shareable(shareable_size(e));
+    if (share) {
+        auto it = g_shared_infer[infer_only]->find(e);
+        if (it != g_shared_infer[infer_only]->end()) {
+            m_st->m_infer_type[infer_only].insert(e, it->second);
+            return it->second;
+        }
+    }
 
     expr r;
     switch (e.kind()) {
@@ -353,7 +535,10 @@ expr type_checker::infer_type_core(expr const & e, bool infer_only) {
     case expr_kind::Let:      r = infer_let(e, infer_only);            break;
     }
 
-    m_st->m_infer_type[infer_only].insert(mk_pair(e, r));
+    m_st->m_infer_type[infer_only].insert(e, r);
+    // A check made for an unsafe or partial definition admits constants a safe one must refuse.
+    if (share && (infer_only || m_definition_safety == definition_safety::safe))
+        shared_insert(g_shared_infer[infer_only], e, r);
     return r;
 }
 
@@ -363,11 +548,13 @@ expr type_checker::infer_type(expr const & e) {
 
 expr type_checker::check(expr const & e, names const & lps) {
     flet<names const *> updt(m_lparams, &lps);
+    flet<bool> reuse(m_reuse_binders, prepare_binder_reuse(e));
     return infer_type_core(e, false);
 }
 
 expr type_checker::check_ignore_undefined_universes(expr const & e) {
     flet<names const *> updt(m_lparams, nullptr);
+    flet<bool> reuse(m_reuse_binders, prepare_binder_reuse(e));
     return infer_type_core(e, false);
 }
 
@@ -420,8 +607,13 @@ expr type_checker::whnf_fvar(expr const & e, bool cheap_rec, bool cheap_proj) {
 optional<expr> type_checker::reduce_proj_core(expr c, name const & sname, unsigned idx) {
     if (is_string_lit(c))
         c = whnf(string_lit_to_constructor(c));
-    buffer<expr> args;
-    expr const & mk = get_app_args(c, args);
+    unsigned num_args = 0;
+    expr const * head = &c;
+    while (is_app(*head)) {
+        num_args++;
+        head = &app_fn(*head);
+    }
+    expr const & mk = *head;
     if (!is_constant(mk))
         return none_expr();
     constant_info mk_info = env().get(const_name(mk));
@@ -434,10 +626,13 @@ optional<expr> type_checker::reduce_proj_core(expr c, name const & sname, unsign
     if (mk_val.get_induct() != sname)
         return none_expr();
     unsigned nparams = mk_val.get_nparams();
-    if (nparams + idx < args.size())
-        return some_expr(args[nparams + idx]);
-    else
+    // Subtract after checking the parameter count to avoid an overflowing field offset.
+    if (nparams >= num_args || idx >= num_args - nparams)
         return none_expr();
+    expr const * field = &c;
+    for (unsigned i = num_args - nparams - idx - 1; i > 0; i--)
+        field = &app_fn(*field);
+    return some_expr(app_arg(*field));
 }
 
 /* If `cheap == true`, then we don't perform delta-reduction when reducing major premise. */
@@ -488,12 +683,19 @@ expr type_checker::whnf_core(expr const & e, bool cheap_rec, bool cheap_proj) {
     }
 
     // check cache
-    auto it = m_st->m_whnf_core.find(e);
-    if (it != m_st->m_whnf_core.end())
-        return it->second;
+    if (lean_object * cached = m_st->m_whnf_core.find(e))
+        return expr(cached, true);
 
     // do the actual work
     expr r;
+    static bool const closures = std::getenv("LEANER_DISABLE_CLOSURES") == nullptr;
+    if (closures && is_let(e) && (is_let(let_body(e)) || is_app(let_body(e)))) {
+        if (auto reduced = closure_reducer()(e)) {
+            r = whnf_core(*reduced, cheap_rec, cheap_proj);
+            if (!cheap_rec && !cheap_proj) m_st->m_whnf_core.insert(e, r);
+            return r;
+        }
+    }
     switch (e.kind()) {
     case expr_kind::BVar:  case expr_kind::Sort:  case expr_kind::MVar:
     case expr_kind::Pi:    case expr_kind::Const: case expr_kind::Lambda:
@@ -509,12 +711,25 @@ expr type_checker::whnf_core(expr const & e, bool cheap_rec, bool cheap_proj) {
         break;
     }
     case expr_kind::App: {
-        buffer<expr> args;
-        expr f0 = get_app_rev_args(e, args);
+        unsigned num_args = 0;
+        expr const * head = &e;
+        while (is_app(*head)) {
+            num_args++;
+            head = &app_fn(*head);
+        }
+        expr const & f0 = *head;
+        if (closures && is_lambda(f0) && is_let(binding_body(f0))) {
+            if (auto reduced = closure_reducer()(e)) {
+                r = whnf_core(*reduced, cheap_rec, cheap_proj);
+                break;
+            }
+        }
         expr f = whnf_core(f0, cheap_rec, cheap_proj);
         if (is_lambda(f)) {
+            buffer<expr> args;
+            args.ensure_capacity(num_args);
+            get_app_rev_args(e, args);
             unsigned m = 1;
-            unsigned num_args = args.size();
             while (is_lambda(binding_body(f)) && m < num_args) {
                 f = binding_body(f);
                 m++;
@@ -535,17 +750,34 @@ expr type_checker::whnf_core(expr const & e, bool cheap_rec, bool cheap_proj) {
                 return e;
             }
         } else {
+            buffer<expr> args;
+            args.ensure_capacity(num_args);
+            get_app_rev_args(e, args);
             r = whnf_core(mk_rev_app(f, args.size(), args.data()), cheap_rec, cheap_proj);
         }
         break;
     }
-    case expr_kind::Let:
-        r = whnf_core(instantiate(let_body(e), let_value(e)), cheap_rec, cheap_proj);
+    case expr_kind::Let: {
+        if (!is_let(let_body(e))) {
+            r = whnf_core(instantiate(let_body(e), let_value(e)), cheap_rec, cheap_proj);
+            break;
+        }
+        // Instantiate the final body once: substituting each let separately repeatedly walks
+        // that body when it refers to many of the preceding bindings.
+        buffer<expr> values;
+        expr const * body = &e;
+        do {
+            check_system("type checker: let expansion", /* do_check_interrupted */ true);
+            values.push_back(instantiate_rev(let_value(*body), values.size(), values.data()));
+            body = &let_body(*body);
+        } while (is_let(*body));
+        r = whnf_core(instantiate_rev(*body, values.size(), values.data()), cheap_rec, cheap_proj);
         break;
+    }
     }
 
     if (!cheap_rec && !cheap_proj) {
-        m_st->m_whnf_core.insert(mk_pair(e, r));
+        m_st->m_whnf_core.insert(e, r);
     }
     return r;
 }
@@ -571,11 +803,10 @@ optional<expr> type_checker::unfold_definition_core(expr const & e) {
                 m_diag->record_unfold(d->get_name());
             }
             if (len > 0) {
-                auto it = m_st->m_unfold.find(e);
-                if (it != m_st->m_unfold.end())
-                    return some_expr(it->second);
+                if (lean_object * cached = m_st->m_unfold.find(e))
+                    return some_expr(expr(cached, true));
                 expr result = instantiate_value_lparams(*d, us);
-                m_st->m_unfold.insert(mk_pair(e, result));
+                m_st->m_unfold.insert(e, result);
                 return some_expr(result);
             } else {
                 return some_expr(instantiate_value_lparams(*d, us));
@@ -587,11 +818,30 @@ optional<expr> type_checker::unfold_definition_core(expr const & e) {
 
 /* Unfold head(e) if it is a constant */
 optional<expr> type_checker::unfold_definition(expr const & e) {
+    return unfold_definition(e, false);
+}
+
+optional<expr> type_checker::unfold_definition(expr const & e, bool beta) {
     if (is_app(e)) {
         expr f0 = get_app_fn(e);
         if (auto f  = unfold_definition_core(f0)) {
             buffer<expr> args;
             get_app_rev_args(e, args);
+            // Normalizing callers consume these lambdas immediately; avoid rebuilding their application.
+            if (beta && is_lambda(*f)) {
+                static bool const rules = [] {
+                    char const * value = std::getenv("LEANER_REDUCTION_RULES");
+                    return value && value[0] == '1' && value[1] == '\0';
+                }();
+                if (rules && args.size() >= 8) {
+                    auto it = m_st->m_reduction_rules.find(f0);
+                    if (it == m_st->m_reduction_rules.end() && m_st->m_reduction_rules.size() < 256)
+                        it = m_st->m_reduction_rules.emplace(f0, reduction_rule()).first;
+                    if (it != m_st->m_reduction_rules.end())
+                        if (auto result = it->second.apply(*f, args.size(), args.data())) return result;
+                }
+                return some_expr(apply_beta(*f, args.size(), args.data(), true, false));
+            }
             return some_expr(mk_rev_app(*f, args));
         } else {
             return none_expr();
@@ -670,9 +920,10 @@ template<typename F> optional<expr> type_checker::reduce_bin_nat_pred(F const & 
 }
 
 optional<expr> type_checker::reduce_nat(expr const & e) {
-    unsigned nargs = get_app_num_args(e);
-    if (nargs == 1) {
-        expr const & f = app_fn(e);
+    if (!is_app(e)) return none_expr();
+    expr const & fn = app_fn(e);
+    if (!is_app(fn)) {
+        expr const & f = fn;
         if (f == *g_nat_succ) {
             expr arg = whnf(app_arg(e));
             if (!is_nat_lit_ext(arg)) return none_expr();
@@ -681,8 +932,8 @@ optional<expr> type_checker::reduce_nat(expr const & e) {
             check_nat_size(env(), nat_size_in_bytes(v));
             return some_expr(mk_lit(literal(v)));
         }
-    } else if (nargs == 2) {
-        expr const & f = app_fn(app_fn(e));
+    } else {
+        expr const & f = app_fn(fn);
         if (!is_constant(f)) return none_expr();
         if (f == *g_nat_add) return reduce_bin_nat_op(nat_add, e, /* check_size */ true);
         if (f == *g_nat_sub) return reduce_bin_nat_op(nat_sub, e, /* check_size */ true);
@@ -700,6 +951,62 @@ optional<expr> type_checker::reduce_nat(expr const & e) {
         if (f == *g_nat_shiftRight) return reduce_bin_nat_op(lean_nat_shiftr, e);
     }
     return none_expr();
+}
+
+/* Subterms shallower than this are walked again by each ancestor's `shareable_size` instead of
+   being memoized: most nodes of a term are near its leaves, so this keeps the memo to a fraction
+   of the nodes while the extra walking stays within a few levels. */
+static unsigned const g_share_memo_depth = 4;
+
+/* The node count of a term the shared reduction caches may hold, or 0 if they may not: a term
+   with free variables, metavariables or universe parameters, or mentioning a constant added since
+   the sharing started, or larger than `g_shared_max_nodes`. Bottom-up and memoized by object for
+   the declaration, so inferring the types of every subterm of a large term stays linear. */
+unsigned type_checker::shareable_size(expr const & e) {
+    if (has_fvar(e) || has_mvar(e) || has_param_univ(e)) return 0;
+    bool memo = get_approx_depth(e) >= g_share_memo_depth;
+    if (memo) {
+        auto it = m_st->m_share.find(e.raw());
+        if (it != m_st->m_share.end()) return it->second;
+    }
+    unsigned n = shareable_size_core(e);
+    if (memo) m_st->m_share.emplace(e.raw(), n);
+    return n;
+}
+
+unsigned type_checker::shareable_size_core(expr const & e) {
+    unsigned const over = g_shared_max_nodes + 1;
+    auto join = [&](unsigned a, unsigned b) -> unsigned {
+        if (a == 0 || b == 0) return 0;
+        unsigned n = a + b + 1;
+        return n > over ? over : n;
+    };
+    unsigned n = 1;
+    switch (e.kind()) {
+    case expr_kind::Const:
+        if (shared_reductions_added(const_name(e))) n = 0;
+        break;
+    case expr_kind::App:
+        n = join(shareable_size(app_fn(e)), shareable_size(app_arg(e)));
+        break;
+    case expr_kind::Lambda: case expr_kind::Pi:
+        n = join(shareable_size(binding_domain(e)), shareable_size(binding_body(e)));
+        break;
+    case expr_kind::Let:
+        n = join(join(shareable_size(let_type(e)), shareable_size(let_value(e))), shareable_size(let_body(e)));
+        break;
+    case expr_kind::MData:
+        n = shareable_size(mdata_expr(e));
+        if (n != 0 && n < over) n++;
+        break;
+    case expr_kind::Proj:
+        n = shareable_size(proj_expr(e));
+        if (n != 0 && n < over) n++;
+        break;
+    default:
+        break;
+    }
+    return n;
 }
 
 /** \brief Put expression \c t in weak head normal form */
@@ -722,24 +1029,35 @@ expr type_checker::whnf(expr const & e) {
     }
 
     // check cache
-    auto it = m_st->m_whnf.find(e);
-    if (it != m_st->m_whnf.end())
-        return it->second;
+    if (lean_object * cached = m_st->m_whnf.find(e))
+        return expr(cached, true);
 
+    bool share = shared_reductions_on() && shareable(shareable_size(e));
+    if (share) {
+        auto it = g_shared_whnf->find(e);
+        if (it != g_shared_whnf->end()) {
+            m_st->m_whnf.insert(e, it->second);
+            return it->second;
+        }
+    }
+
+    expr r = e;
     expr t = e;
     while (true) {
         expr t1 = whnf_core(t);
         if (auto v = reduce_nat(t1)) {
-            m_st->m_whnf.insert(mk_pair(e, *v));
-            return *v;
-        } else if (auto next_t = unfold_definition(t1)) {
+            r = *v;
+            break;
+        } else if (auto next_t = unfold_definition(t1, true)) {
             t = *next_t;
         } else {
-            auto r = t1;
-            m_st->m_whnf.insert(mk_pair(e, r));
-            return r;
+            r = t1;
+            break;
         }
     }
+    m_st->m_whnf.insert(e, r);
+    if (share) shared_insert(g_shared_whnf, e, r);
+    return r;
 }
 
 /** \brief Given lambda/Pi expressions \c t and \c s, return true iff \c t is def eq to \c s.
@@ -752,6 +1070,7 @@ expr type_checker::whnf(expr const & e) {
 bool type_checker::is_def_eq_binding(expr t, expr s) {
     lean_assert(t.kind() == s.kind());
     lean_assert(is_binding(t));
+    flet<uint64_t> save_binder_scope(m_binder_scope, ++m_next_binder_scope);
     flet<local_ctx> save_lctx(m_lctx, m_lctx);
     expr_kind k = t.kind();
     buffer<expr> subst;
@@ -767,7 +1086,7 @@ bool type_checker::is_def_eq_binding(expr t, expr s) {
             // free variable is used inside t or s
             if (!var_s_type)
                 var_s_type = instantiate_rev(binding_domain(s), subst.size(), subst.data());
-            subst.push_back(m_lctx.mk_local_decl(m_st->m_ngen, binding_name(s), *var_s_type, binding_info(s)));
+            subst.push_back(mk_local(binding_name(s), *var_s_type, binding_info(s)));
         } else {
             subst.push_back(*g_dont_care); // don't care
         }
@@ -825,12 +1144,110 @@ lbool type_checker::quick_is_def_eq(expr const & t, expr const & s) {
     return l_undef; // This is not an "easy case"
 }
 
-/** \brief Return true if arguments of \c t are definitionally equal to arguments of \c s.
-    This method is used to implement an optimization in the method \c is_def_eq. */
-bool type_checker::is_def_eq_args(expr t, expr s) {
+/* Conservative support of the first 64 explicit parameters. Unknown or over-budget
+   syntax retains every argument; domains are included for partial applications. */
+static uint64_t compute_unused_arguments(definition_val const & d) {
+    struct item { expr const * m_expr; unsigned m_depth; };
+    buffer<item, 128> pending;
+    expr const * value = &d.get_value();
+    expr const * type = &d.get_type();
+    unsigned arity = 0;
+    while (arity < 64 && is_lambda(*value) && is_pi(*type)) {
+        pending.push_back({&binding_domain(*value), arity});
+        pending.push_back({&binding_domain(*type), arity});
+        value = &binding_body(*value);
+        type = &binding_body(*type);
+        arity++;
+    }
+    if (arity == 0) return 0;
+    pending.push_back({value, arity});
+    pending.push_back({type, arity});
+    uint64_t used = 0;
+    uint64_t all = arity == 64 ? ~uint64_t(0) : (uint64_t(1) << arity) - 1;
+    visited_set visited;
+    unsigned budget = 256;
+    while (!pending.empty()) {
+        if (budget-- == 0) return 0;
+        item current = pending.back();
+        pending.pop_back();
+        expr const & e = *current.m_expr;
+        unsigned depth = current.m_depth;
+        if (!has_loose_bvars(e)) continue;
+        if (!is_likely_unshared(e) && visited.insert(e.raw(), depth)) continue;
+        switch (e.kind()) {
+        case expr_kind::BVar: {
+            nat const & index = bvar_idx(e);
+            if (!index.is_small() || index.get_small_value() >= depth) return 0;
+            unsigned idx = static_cast<unsigned>(index.get_small_value());
+            unsigned parameter = depth - idx - 1;
+            if (parameter < arity) used |= uint64_t(1) << parameter;
+            if (used == all) return 0;
+            break;
+        }
+        case expr_kind::App:
+            pending.push_back({&app_fn(e), depth});
+            pending.push_back({&app_arg(e), depth});
+            break;
+        case expr_kind::Lambda: case expr_kind::Pi:
+            if (depth == UINT_MAX) return 0;
+            pending.push_back({&binding_domain(e), depth});
+            pending.push_back({&binding_body(e), depth + 1});
+            break;
+        case expr_kind::Let:
+            if (depth == UINT_MAX) return 0;
+            pending.push_back({&let_type(e), depth});
+            pending.push_back({&let_value(e), depth});
+            pending.push_back({&let_body(e), depth + 1});
+            break;
+        case expr_kind::MData:
+            pending.push_back({&mdata_expr(e), depth});
+            break;
+        case expr_kind::Proj:
+            pending.push_back({&proj_expr(e), depth});
+            break;
+        default:
+            return 0;
+        }
+    }
+    return all & ~used;
+}
+
+uint64_t type_checker::unused_arguments(definition_val const & d) {
+    expr const & value = d.get_value();
+    if (is_lambda(value) && is_bvar(binding_body(value)) && bvar_idx(binding_body(value)) == 0u)
+        return 0;
+    auto found = m_st->m_unused_args.find(d.get_name());
+    if (found != m_st->m_unused_args.end()) return found->second;
+    uint64_t result = compute_unused_arguments(d);
+    if (m_st->m_unused_args.size() < 1024)
+        m_st->m_unused_args.emplace(d.get_name(), result);
+    return result;
+}
+
+/** Compare arguments of the same regular definition at equal universe instances. */
+bool type_checker::is_def_eq_args(expr t, expr s, definition_val const & d) {
+    uint64_t unused = 0;
+    bool counted = false;
+    bool classified = false;
+    unsigned remaining = 0;
     while (is_app(t) && is_app(s)) {
-        if (!is_def_eq(app_arg(t), app_arg(s)))
-            return false;
+        if (is_eqp(t, s)) return true;
+        if (app_arg(t) != app_arg(s)) {
+            if (!counted) {
+                remaining = get_app_num_args(t);
+                if (remaining != get_app_num_args(s)) return false;
+                counted = true;
+            }
+            unsigned index = remaining - 1;
+            if (index < 64 && !classified) {
+                unused = unused_arguments(d);
+                classified = true;
+            }
+            if ((index >= 64 || !(unused & (uint64_t(1) << index))) &&
+                !is_def_eq(app_arg(t), app_arg(s)))
+                return false;
+        }
+        if (counted) remaining--;
         t = app_fn(t);
         s = app_fn(s);
     }
@@ -907,40 +1324,36 @@ lbool type_checker::is_def_eq_proof_irrel(expr const & t, expr const & s) {
 
 bool type_checker::failed_before(expr const & t, expr const & s) const {
     if (hash(t) < hash(s)) {
-        return m_st->m_failure.find(mk_pair(t, s)) != m_st->m_failure.end();
+        return m_st->m_failure.contains(t, s);
     } else if (hash(t) > hash(s)) {
-        return m_st->m_failure.find(mk_pair(s, t)) != m_st->m_failure.end();
+        return m_st->m_failure.contains(s, t);
     } else {
-        return
-            m_st->m_failure.find(mk_pair(t, s)) != m_st->m_failure.end() ||
-            m_st->m_failure.find(mk_pair(s, t)) != m_st->m_failure.end();
+        return m_st->m_failure.contains(t, s) || m_st->m_failure.contains(s, t);
     }
 }
 
 void type_checker::cache_failure(expr const & t, expr const & s) {
     if (hash(t) <= hash(s))
-        m_st->m_failure.insert(mk_pair(t, s));
+        m_st->m_failure.insert(t, s);
     else
-        m_st->m_failure.insert(mk_pair(s, t));
+        m_st->m_failure.insert(s, t);
 }
 
 bool type_checker::succeeded_before(expr const & t, expr const & s) const {
     if (hash(t) < hash(s)) {
-        return m_st->m_success.find(mk_pair(t, s)) != m_st->m_success.end();
+        return m_st->m_success.contains(t, s);
     } else if (hash(t) > hash(s)) {
-        return m_st->m_success.find(mk_pair(s, t)) != m_st->m_success.end();
+        return m_st->m_success.contains(s, t);
     } else {
-        return
-            m_st->m_success.find(mk_pair(t, s)) != m_st->m_success.end() ||
-            m_st->m_success.find(mk_pair(s, t)) != m_st->m_success.end();
+        return m_st->m_success.contains(t, s) || m_st->m_success.contains(s, t);
     }
 }
 
 void type_checker::cache_success(expr const & t, expr const & s) {
     if (hash(t) <= hash(s))
-        m_st->m_success.insert(mk_pair(t, s));
+        m_st->m_success.insert(t, s);
     else
-        m_st->m_success.insert(mk_pair(s, t));
+        m_st->m_success.insert(s, t);
 }
 
 /**
@@ -980,21 +1393,21 @@ auto type_checker::lazy_delta_reduction_step(expr & t_n, expr & s_n) -> reductio
         if (auto s_n_new = try_unfold_proj_app(s_n)) {
             s_n = *s_n_new;
         } else {
-            t_n = whnf_core(*unfold_definition(t_n), false, true);
+            t_n = whnf_core(*unfold_definition(t_n, true), false, true);
         }
     } else if (!d_t && d_s) {
         /* If `t_n` is a projection application, we try to unfold it instead. See comment above. */
         if (auto t_n_new = try_unfold_proj_app(t_n)) {
             t_n = *t_n_new;
         } else {
-            s_n = whnf_core(*unfold_definition(s_n), false, true);
+            s_n = whnf_core(*unfold_definition(s_n, true), false, true);
         }
     } else {
         int c = compare(d_t->get_hints(), d_s->get_hints());
         if (c < 0) {
-            t_n = whnf_core(*unfold_definition(t_n), false, true);
+            t_n = whnf_core(*unfold_definition(t_n, true), false, true);
         } else if (c > 0) {
-            s_n = whnf_core(*unfold_definition(s_n), false, true);
+            s_n = whnf_core(*unfold_definition(s_n, true), false, true);
         } else {
             if (is_app(t_n) && is_app(s_n) && is_eqp(*d_t, *d_s) && d_t->get_hints().is_regular()) {
                 // Optimization:
@@ -1003,15 +1416,15 @@ auto type_checker::lazy_delta_reduction_step(expr & t_n, expr & s_n) -> reductio
                 // skip the delta-reduction step.
                 if (!failed_before(t_n, s_n)) {
                     if (is_def_eq(const_levels(get_app_fn(t_n)), const_levels(get_app_fn(s_n))) &&
-                        is_def_eq_args(t_n, s_n)) {
+                        is_def_eq_args(t_n, s_n, d_t->to_definition_val())) {
                         return reduction_status::DefEqual;
                     } else {
                         cache_failure(t_n, s_n);
                     }
                 }
             }
-            t_n = whnf_core(*unfold_definition(t_n), false, true);
-            s_n = whnf_core(*unfold_definition(s_n), false, true);
+            t_n = whnf_core(*unfold_definition(t_n, true), false, true);
+            s_n = whnf_core(*unfold_definition(s_n, true), false, true);
         }
     }
     switch (quick_is_def_eq(t_n, s_n)) {
@@ -1034,7 +1447,7 @@ inline optional<expr> is_nat_succ(expr const & t) {
         }
     }
 
-    if (get_app_fn(t) == *g_nat_succ && get_app_num_args(t) == 1) {
+    if (is_app(t) && app_fn(t) == *g_nat_succ) {
         return some_expr(app_arg(t));
     }
     return none_expr();
@@ -1215,11 +1628,12 @@ bool type_checker::is_def_eq(expr const & t, expr const & s) {
 
 expr type_checker::eta_expand(expr const & e) {
     buffer<expr> fvars;
+    flet<uint64_t> save_binder_scope(m_binder_scope, ++m_next_binder_scope);
     flet<local_ctx> save_lctx(m_lctx, m_lctx);
     expr it = e;
     while (is_lambda(it)) {
         expr d = instantiate_rev(binding_domain(it), fvars.size(), fvars.data());
-        fvars.push_back(m_lctx.mk_local_decl(m_st->m_ngen, binding_name(it), d, binding_info(it)));
+        fvars.push_back(mk_local(binding_name(it), d, binding_info(it)));
         it     = binding_body(it);
     }
     it = instantiate_rev(it, fvars.size(), fvars.data());
@@ -1227,7 +1641,7 @@ expr type_checker::eta_expand(expr const & e) {
     if (!is_pi(it_type)) return e;
     buffer<expr> args;
     while (is_pi(it_type)) {
-        expr arg = m_lctx.mk_local_decl(m_st->m_ngen, binding_name(it_type), binding_domain(it_type), binding_info(it_type));
+        expr arg = mk_local(binding_name(it_type), binding_domain(it_type), binding_info(it_type));
         args.push_back(arg);
         fvars.push_back(arg);
         it_type  = whnf(instantiate(binding_body(it_type), arg));
@@ -1248,7 +1662,12 @@ type_checker::type_checker(state & st, local_ctx const & lctx, definition_safety
 
 type_checker::type_checker(type_checker && src) noexcept:
     m_st_owner(src.m_st_owner), m_st(src.m_st), m_diag(src.m_diag), m_lctx(std::move(src.m_lctx)),
-    m_definition_safety(src.m_definition_safety), m_lparams(src.m_lparams) {
+    m_definition_safety(src.m_definition_safety), m_lparams(src.m_lparams),
+    m_reuse_binders(src.m_reuse_binders), m_binder_names_size(src.m_binder_names_size),
+    m_binder_checking_universes(src.m_binder_checking_universes),
+    m_binder_lparams(std::move(src.m_binder_lparams)),
+    m_binder_scope(src.m_binder_scope), m_next_binder_scope(src.m_next_binder_scope),
+    m_binder_names(std::move(src.m_binder_names)) {
     src.m_st_owner = false;
 }
 

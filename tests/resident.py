@@ -1,0 +1,483 @@
+#!/usr/bin/env python3
+"""End-to-end tests of the compiled resident CLI; no mocks or external packages."""
+import json
+import os
+from pathlib import Path
+import selectors
+import subprocess
+import sys
+import tempfile
+import unittest
+
+LEAN = str(Path(sys.argv.pop(1)).resolve()) if len(sys.argv) > 1 else "lean"
+ENV = {k: v for k, v in os.environ.items() if k not in ("LEAN_PATH", "LEAN_SYSROOT")}
+
+
+def request(cmd="theorem t : True := by trivial", statement="True", **extra):
+    return dict(id="test", cmd=cmd, target="t", statement=statement, **extra)
+
+
+class Resident:
+    def __init__(self, *args):
+        self.proc = subprocess.Popen(
+            [LEAN, "-j1", "--turbo", "--imports", "Lean", *args],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, env=ENV,
+        )
+        self.selector = selectors.DefaultSelector()
+        self.selector.register(self.proc.stdout, selectors.EVENT_READ)
+        self.workers = set()
+        self.ready = self.read()
+        assert self.ready["event"] == "ready", self.ready
+
+    def read(self):
+        assert self.selector.select(30), "resident response timed out"
+        line = self.proc.stdout.readline()
+        assert line, f"resident exited: {self.proc.poll()}"
+        value = json.loads(line)
+        if "worker_pid" in value:
+            self.workers.add(value["worker_pid"])
+        return value
+
+    def send(self, value):
+        self.proc.stdin.write((value if isinstance(value, str) else json.dumps(value)) + "\n")
+        self.proc.stdin.flush()
+        return self.read()
+
+    def close(self):
+        self.proc.stdin.close()
+        try:
+            code = self.proc.wait(timeout=10)
+        finally:
+            if self.proc.poll() is None:
+                self.proc.kill()
+                self.proc.wait()
+            self.proc.stdout.close()
+            self.selector.close()
+        assert code == 0, code
+        for pid in self.workers:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                continue
+            raise AssertionError(f"worker {pid} survived shutdown")
+
+
+class BatchTests(unittest.TestCase):
+    def setUp(self):
+        self.server = Resident()
+        self.addCleanup(self.server.close)
+
+    def test_snapshot_warm_start(self):
+        with tempfile.TemporaryDirectory(prefix="turbo-snapshot-") as directory:
+            snap = os.path.join(directory, "lean.snap")
+            saved = subprocess.run([LEAN, "-j1", "--turbo", "--imports", "Lean", "--mode", "pool",
+                                    "--save-snapshot", snap], input="", text=True,
+                                   capture_output=True, env=ENV, timeout=300)
+            self.assertEqual(saved.returncode, 0, saved.stderr)
+            server = Resident("--snapshot", snap)
+            self.addCleanup(server.close)
+            result = server.send(request("theorem t : 7 * 6 = 42 := by decide", "7 * 6 = 42"))
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["axioms"], [], result)
+            self.assertFalse(server.send(request(statement="False"))["ok"])
+
+    def check(self, value, expected):
+        result = self.server.send(value)
+        self.assertEqual(result["ok"], expected, result)
+        self.assertEqual(result["id"], value.get("id"), result)
+        return result
+
+    def test_streams_before_eof_and_reuses_worker(self):
+        for i in range(3):
+            value = request()
+            value["id"] = str(i)
+            result = self.check(value, True)
+            self.assertEqual(result["worker_pid"], self.server.ready["worker_pid"])
+
+    def test_verdicts_and_axioms(self):
+        cases = [
+            ("theorem t : ∀ n : Nat, n + 0 = n := by intro n; rfl", "∀ n : Nat, n + 0 = n", True),
+            ("theorem t : 7 * 6 = 42 := by decide", "7 * 6 = 42", True),
+            ("theorem t (p : Prop) : p ∨ ¬p := Classical.em p", "∀ p : Prop, p ∨ ¬p", True),
+            ("theorem t : False := by exact True.intro", "False", False),
+            ("theorem t : False := by sorry", "False", True),
+            ("axiom cheat : False\ntheorem t : False := cheat", "False", True),
+            ("theorem t : True := by native_decide", "True", True),
+            ("theorem t : True := by", "True", False),
+            ("theorem t : True := by trivial\nthis is not Lean", "True", False),
+            ("#exit\ntheorem t : True := by trivial", "True", False),
+            ("theorem t : True := by trivial\n#exit\ngarbage", "True", True),
+            ("set_option debug.skipKernelTC true in theorem t : True := by trivial", "True", True),
+            ("set_option Elab.async true\ntheorem t : True := by trivial", "True", True),
+        ]
+        for cmd, statement, ok in cases:
+            with self.subTest(cmd=cmd):
+                self.check(request(cmd, statement), ok)
+
+    def test_candidates_reuse_previous_elaboration(self):
+        head = "theorem t (n : Nat) : n + 0 = n := by\n"
+        statement = "∀ n : Nat, n + 0 = n"
+        for body, ok in [("  rfl", True), ("  exact Nat.succ_ne_zero n", False), ("  rfl", True),
+                         ("  skip\n  rfl", True), ("  skip\n  exact Nat.succ_ne_zero n", False),
+                         ("  simp", True), ("  exact Nat.succ_ne_zero n", False), ("  rfl", True)]:
+            result = self.check(request(head + body, statement), ok)
+            self.assertEqual(result["decls"], ["t"] if ok else result["decls"], result)
+        self.check(request("theorem t (n : Nat) : n + 0 = n := Nat.add_zero n", statement), True)
+        self.check(request("theorem t (n : Nat) : n = n := by\n  rfl", "∀ n : Nat, n = n"), True)
+
+    def test_statement_binding(self):
+        self.check(request(statement="False"), False)
+        self.check(request("theorem other : True := by trivial"), False)
+        self.check(request("def t : Nat := 1", "Nat"), False)
+        self.check(request(statement="True\naxiom injected : False"), False)
+        self.check(request("theorem t : ∀ n : Nat, n = n := by intro n; rfl",
+                           "∀ m : Nat, m = m"), True)
+        self.check(request("abbrev Goal := True\ntheorem t : Goal := by trivial", "Goal"), False)
+
+    def test_a_recursive_function_is_checked_as_lean_compiles_it(self):
+        fib = "def fib : Nat → Nat\n  | 0 => 0\n  | 1 => 1\n  | n + 2 => fib n + fib (n + 1)"
+        tree = ("inductive Tree where\n  | leaf : Tree\n  | node : Tree → Tree → Tree\n"
+                "def Tree.size : Tree → Nat\n  | .leaf => 1\n  | .node l r => l.size + r.size")
+        # In the trusted header, in the candidate, and beside an inductive type, which is replayed another way.
+        for row in (dict(header=fib, statement="fib 5 = 5", cmd="theorem t : fib 5 = 5 := by decide"),
+                    dict(statement="(5 : Nat) = 5", cmd=fib + "\ntheorem t : fib 5 = 5 := by decide"),
+                    dict(header=tree, statement="Tree.leaf.size = 1", cmd="theorem t : Tree.leaf.size = 1 := rfl")):
+            result = self.server.send(dict(row, id="recursive", target="t"))
+            self.assertTrue(result["ok"], result)
+        # A theorem still cannot lean on what such a definition computes without terminating.
+        result = self.server.send(request("unsafe def bad (n : Nat) : False := bad (n + 1)\ntheorem t : False := bad 0", "False"))
+        self.assertFalse(result["ok"], result)
+
+    def test_header_cannot_supply_the_candidate_proof(self):
+        self.check(request("", header="theorem t : True := by trivial"), False)
+        self.check(request("theorem other : True := by trivial",
+                           header="theorem t : True := by trivial"), False)
+
+    def test_state_and_options_do_not_leak(self):
+        self.check(request("def secret := 7\ntheorem t : secret = 7 := rfl", "7 = 7"), True)
+        self.check(request("theorem t : secret = 7 := rfl", "7 = 7"), False)
+        self.check(request("set_option maxRecDepth 1\ntheorem t : True := by trivial"), False)
+        self.check(request(), True)
+        self.check(request("namespace Hidden\ntheorem t : True := by trivial"), False)
+        self.check(request(), True)
+
+    def test_trusted_header(self):
+        self.check(request("theorem t : base = 4 := rfl", "base = 4",
+                           header="import Lean\ndef base : Nat := 4"), True)
+        self.check(request("theorem t : base = 4 := rfl", "base = 4"), False)
+        self.check(request(header="import MissingModule"), False)
+        self.check(request(header="axiom bad : False"), True)
+        self.check(request(header="def broken :="), False)
+
+    def test_statement_syntax_and_empty_header(self):
+        self.check(request(header=""), True)
+        self.check(request(header=" \n-- empty header\n"), True)
+        self.check(request(statement="True -- statement comment"), True)
+        self.check(request(statement="Goal", header='local notation "Goal" => True'), True)
+        self.check(request(statement="True\naxiom injected : False"), False)
+        self.check(request(statement="True\ntheorem injected : True := by trivial"), False)
+        self.check(request(statement="(by exact True : Prop)"), True)
+        self.check(request(statement="(by exact False : Prop)"), False)
+        self.check(request("theorem t (h : p) : p := h", "p → p",
+                           header="variable (p : Prop)"), True)
+        self.check(request("theorem t : (default : α) = default := rfl",
+                           "(default : α) = default",
+                           header="universe u\nvariable {α : Type u} [Inhabited α]"), True)
+        self.check(request("theorem t {α : Type u} {β : Type v} (a : α) (b : β) : (a,b) = (a,b) := rfl",
+                           "∀ {A : Type u} {B : Type v} (a : A) (b : B), (a,b) = (a,b)",
+                           header="universe u v"), True)
+        self.check(request(statement="unknownStatement"), False)
+        self.check(request(statement="(True : Nat)"), False)
+        self.check(request(statement="_"), False)
+
+    def test_statement_takes_the_section_variables_a_theorem_takes(self):
+        unused = "variable {α : Type} [Inhabited α]"
+        # Lean gives a theorem the instance although its statement does not use it, and the
+        # variables an `include` names.
+        self.check(request("theorem t (a : α) : a = a := rfl", "∀ a : α, a = a", header=unused), True)
+        self.check(request("omit [Inhabited α] in\ntheorem t (a : α) : a = a := rfl", "∀ a : α, a = a",
+                           header=unused), True)
+        self.check(request("theorem t : True := trivial", "True", header="variable (n : Nat)\ninclude n"), True)
+        self.check(request("theorem t : n + 0 = 0 := by simp [h]", "n + 0 = 0",
+                           header="variable {n : Nat} (h : n = 0)\ninclude h"), True)
+        self.check(request("theorem t (a : α) : a = a ∨ True := .inl rfl", "∀ a : α, a = a", header=unused), False)
+        # Lean names the open universes of the statement before those of the variables.
+        self.check(request("theorem t (β : Sort _) (a : α) (b : β) : True := trivial",
+                           "∀ (β : Sort _) (a : α) (b : β), True", header="variable (α : Sort _)"), True)
+
+    def test_statement_keeps_what_its_elaboration_declares(self):
+        # A pattern-matching function makes Lean declare a matcher, which the statement's type names.
+        pairs = "∀ p : Nat × Nat, (fun (a, b) => a + b = b + a) p"
+        self.check(request(f"theorem t : {pairs} := fun (a, b) => Nat.add_comm a b", pairs), True)
+        self.check(request("theorem t (p : Nat × Nat) : p.1 + p.2 = p.2 + p.1 := Nat.add_comm p.1 p.2", pairs), True)
+        self.check(request("theorem t (p : Nat × Nat) : (fun (a, b) => a = a) p := rfl",
+                           "∀ p : Nat × Nat, (fun (a, b) => a = b) p"), False)
+        # The matcher is the statement's: a candidate cannot declare it.
+        self.check(request(f"def _turbo_expected.match_1 : Nat := 0\ntheorem t : {pairs} := fun (a, b) => Nat.add_comm a b",
+                           pairs), False)
+        # An auto-param binder declares its tactic under the name the candidate's own would get.
+        self.check(request("theorem t (n : Nat) (h : n = n := by rfl) : n + 0 = n := rfl",
+                           "∀ (n : Nat) (h : n = n := by rfl), n + 0 = n"), True)
+        # Lean orders the universes a statement introduces as its list of level names has them.
+        sorts = " ".join(f"(a{i} : Sort _)" for i in range(1, 12))
+        self.check(request(f"theorem t {sorts} : True := trivial", f"∀ {sorts}, True"), True)
+
+    def test_candidate_may_state_its_universes_another_way(self):
+        one = "∀ {α β : Type u} (a : α) (b : β), (a, b).1 = a"
+        two = "∀ (α : Type _) (β : Type _) (a : α) (b : β), (a, b).1 = a"
+        # More general than the statement: a universe for each type, where the statement has one.
+        self.check(request("theorem t.{v, w} {α : Type v} {β : Type w} (a : α) (b : β) : (a, b).1 = a := rfl",
+                           one, header="universe u"), True)
+        # The statement's universes, named in the other order.
+        self.check(request("theorem t.{v, w} (α : Type w) (β : Type v) (a : α) (b : β) : (a, b).1 = a := rfl", two), True)
+        # Less general than the statement, and another statement.
+        self.check(request("theorem t.{v} (α : Type v) (β : Type v) (a : α) (b : β) : (a, b).1 = a := rfl", two), False)
+        self.check(request("theorem t.{v, w} {α : Type v} {β : Type w} (a : α) (b : β) : (a, b).2 = b := rfl",
+                           one, header="universe u"), False)
+
+    def test_an_elaboration_that_gives_up_reports_its_errors(self):
+        # Lean logs the error and gives up with an exception that says nothing: `internal exception #3`.
+        for statement, reason in (("x = x", "`x`"), ("∀ n, n = n", "type"), ("_ = 1", "placeholder")):
+            result = self.server.send(request(statement=statement))
+            self.assertEqual((result["ok"], "internal exception" in result["errors"][0]), (False, False), result)
+            self.assertIn(reason, result["errors"][0], statement)
+        prepared = self.server.send(dict(id="p", op="prepare", target="t", statement="∀ n : Nat, n + 0 = n"))
+        for proof in ("_", "fun n => _", "?x"):
+            result = self.server.send(dict(id="c", op="check-proof", handle=prepared["handle"], proof=proof))
+            self.assertEqual((result["ok"], "internal exception" in result["errors"][0]), (False, False), result)
+        self.assertTrue(self.server.send(dict(id="c", op="check-proof", handle=prepared["handle"], proof="fun _ => rfl"))["ok"])
+
+    def test_a_proof_may_use_the_instance_variables_a_theorem_takes(self):
+        # Lean gives a theorem the instance variables that depend only on variables it takes, also when its
+        # statement does not mention them: the proof of `check-proof` may need one, as a candidate's may.
+        header = "variable {α : Type} [Inhabited α]"
+        prepared = self.server.send(dict(id="p", op="prepare", target="t", header=header,
+                                         statement="∀ xs : List α, xs.length = xs.length"))
+        self.assertEqual(prepared["status"], "prepared", prepared)
+        for proof, ok in (("fun {α} [Inhabited α] xs => (fun (_ : α) => rfl) default", True), ("fun xs => rfl", True),
+                          ("by\n  intro α inst xs\n  have x : α := default\n  rfl", True),
+                          ("fun {α} [Inhabited α] xs => (fun (_ : α) => rfl) (0 : Nat)", False)):
+            result = self.server.send(dict(id="c", op="check-proof", handle=prepared["handle"], proof=proof))
+            self.assertEqual(result["ok"], ok, (proof, result))
+
+    def test_a_wrong_proof_that_uses_an_instance_variable_reports_what_is_wrong(self):
+        # Against the statement closed over `α` alone this proof fails for want of `Inhabited α`, which says
+        # nothing about it. The closure of a theorem has the instance, and its errors are what is wrong.
+        header = "variable {α : Type} [Inhabited α]"
+        prepared = self.server.send(dict(id="p", op="prepare", target="t", header=header,
+                                         statement="∀ xs : List α, xs.length = xs.length"))
+        proof = "by\n  intro α\n  intros\n  have x : α := default"
+        result = self.server.send(dict(id="c", op="check-proof", handle=prepared["handle"], proof=proof))
+        self.assertFalse(result["ok"], result)
+        self.assertTrue(result["errors"][0].startswith("unsolved goals"), result)
+        self.assertFalse([e for e in result["errors"] if "failed to synthesize" in e], result)
+
+    def test_malformed_requests_recover(self):
+        for value in ["{", "null", "[]", "{}", '{"id":"x","cmd":42}',
+                      json.dumps(dict(request(), typo=True))]:
+            self.assertFalse(self.server.send(value)["ok"])
+        value = request()
+        del value["statement"]
+        self.check(value, False)
+        self.check(request(), True)
+
+    def test_import_in_a_candidate_is_the_error_lean_gives(self):
+        server = Resident()
+        self.addCleanup(server.close)
+        proof = "theorem t : True := by trivial"
+        # A model's habit: the checker used to stop reading there and report a missing target.
+        got = server.send(request("import Lean\n" + proof))
+        self.assertEqual((got["ok"], got["errors"]), (False, ["invalid 'import' command, it must be used in the beginning of the file"]))
+        # After a proof it is an error too, where the text used to end silently; `#exit` does end it.
+        self.assertFalse(server.send(request(proof + "\nimport Lean"))["ok"])
+        self.assertTrue(server.send(request(proof + "\n#exit\ntheorem later : False := trivial"))["ok"])
+
+    def test_diagnostics_stay_off_protocol(self):
+        self.check(request('#eval IO.println "noise"\ntheorem t : True := by trivial'), True)
+        self.check(request(), True)
+
+    def test_disabled_options_and_universes(self):
+        self.check(request("set_option Elab.async false\ntheorem t : True := by trivial"), True)
+        self.check(request("theorem t {α : Type u} (x : α) : x = x := rfl",
+                           "∀ {α : Type u} (x : α), x = x", header="universe u"), True)
+
+    def test_crash_recovers(self):
+        result = self.check(request(
+            "run_cmd do Lean.Elab.Command.liftIO (IO.Process.exit (α := Unit) 42)\ntheorem t : True := by trivial"
+        ), False)
+        self.assertEqual(result["status"], "worker-exited", result)
+        recovered = self.check(request(), True)
+        self.assertNotEqual(result["worker_pid"], recovered["worker_pid"])
+
+
+class LimitsAndPolicyTests(unittest.TestCase):
+    def test_final_line_without_newline(self):
+        run = subprocess.run([LEAN, "-j1", "--turbo"], input=json.dumps(request()),
+                             text=True, capture_output=True, timeout=30, env=ENV)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertTrue(json.loads(run.stdout.splitlines()[1])["ok"])
+
+    def test_timeout_recovers(self):
+        server = Resident("--timeout-ms", "500")
+        self.addCleanup(server.close)
+        result = server.send(request(
+            "run_cmd do Lean.Elab.Command.liftIO (IO.sleep 5000)\ntheorem t : True := by trivial"
+        ))
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["status"], "timeout", result)
+        recovered = server.send(request())
+        self.assertTrue(recovered["ok"], recovered)
+        self.assertNotEqual(result["worker_pid"], recovered["worker_pid"])
+
+    def test_timeout_cancels_the_check_and_keeps_the_worker(self):
+        busy = ("theorem t : True := by\n  run_tac do\n    let mut i := 0\n"
+                "    while i < 200000000 do\n      Lean.Core.checkSystem \"busy\"\n      i := i + 1\n  trivial")
+        server = Resident("--timeout-ms", "500")
+        self.addCleanup(server.close)
+        result = server.send(request(busy))
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["status"], "canceled", result)
+        self.assertTrue(result["canceled"], result)
+        recovered = server.send(request())
+        self.assertTrue(recovered["ok"], recovered)
+        self.assertEqual(result["worker_pid"], recovered["worker_pid"], "the worker was replaced")
+        # A request's own deadline stops it from inside, before the supervisor's timeout.
+        result = server.send(request(busy, deadline_ms=200))
+        self.assertEqual((result["ok"], result["status"], result["timeout"]), (False, "timeout", True), result)
+        self.assertEqual(result["worker_pid"], recovered["worker_pid"])
+        # The time limit tactic fails on its own and lets `first` move on.
+        limited = busy.replace("  run_tac do", "  first\n  | turbo_time_limit 200\n    run_tac do") \
+            .replace("\n  trivial", "\n  | trivial")
+        result = server.send(request(limited))
+        self.assertTrue(result["ok"], result)
+
+    def test_a_search_has_its_index_built_outside_its_deadline(self):
+        # The first `exact?` of a process builds the library's index, which takes longer than this deadline.
+        # The deadline cut the build short and it was dropped, so every search under a deadline was stopped by
+        # it; a prepared statement's checks built no index beforehand at all.
+        statement = "∀ (n : Nat), 0 < n.succ"
+        search = "theorem t (n : Nat) : 0 < n.succ := by exact?"
+        server = Resident()
+        self.addCleanup(server.close)
+        for i in range(2):
+            got = server.send(request(search + f" -- {i}", statement, deadline_ms=150))
+            self.assertEqual((got["ok"], got["timeout"]), (True, False), got)
+        other = Resident()
+        self.addCleanup(other.close)
+        handle = other.send(dict(id="p", op="prepare", target="t", statement=statement))["handle"]
+        for i in range(2):
+            got = other.send(dict(id="c", op="check-prepared", handle=handle, cmd=search + f" -- {i}", deadline_ms=150))
+            self.assertEqual((got["ok"], got["timeout"]), (True, False), got)
+        third = Resident()
+        self.addCleanup(third.close)
+        handle = third.send(dict(id="p", op="prepare", target="t", statement=statement))["handle"]
+        proved = third.send(dict(id="q", op="check-proof", handle=handle, proof="by intro n; exact?", deadline_ms=150))
+        self.assertEqual((proved["ok"], proved["timeout"]), (True, False), proved)
+
+    def test_a_deadline_that_is_no_number_is_refused(self):
+        server = Resident()
+        self.addCleanup(server.close)
+        for bad in ("100", -1, 1.5, [100], True):
+            got = server.send(dict(request(), deadline_ms=bad))
+            self.assertEqual((got["ok"], got["status"]), (False, "invalid-request"), (bad, got))
+            self.assertIn("deadline_ms", got["errors"][0])
+        for fine in (5000, 5000.0, None):
+            self.assertTrue(server.send(dict(request(), deadline_ms=fine))["ok"], fine)
+
+    def test_prepared_verdicts_are_cached(self):
+        server = Resident()
+        self.addCleanup(server.close)
+        prepared = server.send(dict(id="g", op="prepare", target="answer", statement="base = 4",
+                                    header="def base : Nat := 4"))
+        self.assertEqual(prepared["status"], "prepared", prepared)
+        handle = prepared["handle"]
+        first = server.send(dict(id="t1", op="check-prepared", handle=handle,
+                                 cmd="theorem answer : base = 4 := by decide"))
+        self.assertTrue(first["ok"], first)
+        self.assertNotIn("cached", first)
+        again = server.send(dict(id="t2", op="check-prepared", handle=handle,
+                                 cmd="theorem answer : base = 4 := by decide"))
+        self.assertEqual((again["id"], again["ok"], again.get("cached")), ("t2", True, True), again)
+        self.assertEqual(again["decls"], first["decls"])
+        other = server.send(dict(id="t3", op="check-prepared", handle=handle,
+                                 cmd="theorem answer : base = 4 := rfl"))
+        self.assertTrue(other["ok"] and "cached" not in other, other)
+        server.send(dict(id="d", op="drop", handle=handle))
+        gone = server.send(dict(id="t4", op="check-prepared", handle=handle,
+                                cmd="theorem answer : base = 4 := by decide"))
+        self.assertEqual(gone["status"], "invalid-handle", gone)
+
+    def test_strict_is_opt_in(self):
+        server = Resident("--strict")
+        self.addCleanup(server.close)
+        for cmd in ["#eval IO.println 1\ntheorem t : True := by trivial",
+                    "theorem t : True := by exact?", "theorem t : True := by sorry",
+                    "set_option maxHeartbeats 0\ntheorem t : True := by trivial"]:
+            result = server.send(request(cmd))
+            self.assertFalse(result["ok"], result)
+            self.assertIn("policy", result, result)
+        self.assertTrue(server.send(request())["ok"])
+        self.assertTrue(server.send(request(header="set_option maxRecDepth 1000"))["ok"])
+
+    def test_strict_refuses_other_spellings_of_search_and_native_evaluation(self):
+        """Spellings that reach library search or native evaluation without a keyword the strict policy names are
+        refused before anything runs; their harmless neighbours still pass."""
+        server = Resident("--strict")
+        self.addCleanup(server.close)
+        four = "theorem t : (2 : Nat) + 2 = 4 := by decide (config := {})"
+        alias = ("namespace N\ndef c : Lean.Parser.Tactic.DecideConfig := {{ native := true }}\nend N\n"
+                 "open N renaming c → d\n" + four.format("d"))
+        refused = [("theorem t : True := exact?%", "True", "search"),
+                   ("theorem t : True := by grind +suggestions", "True", "search"),
+                   (four.format("⟨false, true, true, false⟩"), "(2 : Nat) + 2 = 4", "option-value"),
+                   (alias, "(2 : Nat) + 2 = 4", "option-value")]
+        for cmd, statement, rule in refused:
+            result = server.send(request(cmd, statement))
+            self.assertFalse(result["ok"], result)
+            self.assertEqual(result.get("policy"), rule, result)
+        allowed = [("theorem t : True := by grind -suggestions", "True"),
+                   ("open Nat renaming succ_pos → sp in\ntheorem t : True := by\n  have := sp 0\n  trivial", "True"),
+                   ("theorem t : True := by\n  have : ∃ n : Nat, n = 2 := ⟨2, rfl⟩\n  trivial", "True"),
+                   (four.format("{}"), "(2 : Nat) + 2 = 4")]
+        for cmd, statement in allowed:
+            result = server.send(request(cmd, statement))
+            self.assertTrue(result["ok"], result)
+
+    def test_native_bundle_flag_falls_back_without_a_bundle(self):
+        # A missing or invalid bundle directory leaves interpreted tactics in place, as in the pool.
+        with tempfile.TemporaryDirectory() as empty:
+            r = Resident("--native-tactics", empty)
+            try:
+                verdict = r.send(request())
+                self.assertTrue(verdict["ok"], verdict)
+            finally:
+                r.close()
+
+    def test_block_helpers_keep_their_files_in_a_directory_of_the_supervisor(self):
+        with tempfile.TemporaryDirectory(prefix="turbo-tmp-") as tmp:
+            proc = subprocess.Popen([LEAN, "-j1", "--turbo", "--imports", "Lean", "--block-helpers", "2"],
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    text=True, env=dict(ENV, TMPDIR=tmp))
+            self.assertEqual(json.loads(proc.stdout.readline())["event"], "ready")
+            # One directory, made for this user alone, where a fixed one in `/tmp` was shared by every user.
+            self.assertEqual(len(os.listdir(tmp)), 1)
+            proc.stdin.write(json.dumps(request()) + "\n")
+            proc.stdin.flush()
+            self.assertTrue(json.loads(proc.stdout.readline())["ok"])
+            proc.stdin.close()
+            self.assertEqual(proc.wait(timeout=30), 0)
+            proc.stdout.close()
+            self.assertEqual(os.listdir(tmp), [])
+
+    def test_cli_errors_and_missing_import(self):
+        for args in [("--timeout-ms", "no"), ("--policy", "rl"), ("--rl",), ("--blacklist",), ("--wat",),
+                     ("--imports", "MissingModule"), ("--imports", ""),
+                     ("--heartbeats", "0"), ("--timeout-ms", "0")]:
+            run = subprocess.run([LEAN, "-j1", "--turbo", *args], input="", text=True,
+                                 capture_output=True, timeout=30, env=ENV)
+            self.assertNotEqual(run.returncode, 0, (args, run.stdout, run.stderr))
+
+
+if __name__ == "__main__":
+    unittest.main()

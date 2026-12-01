@@ -1,0 +1,260 @@
+/-
+Copyright (c) 2026 Uncharted Intelligence. All rights reserved.
+Released under Apache 2.0 license as described in the file LICENSE.
+-/
+module
+
+prelude
+public import Lean.Turbo.Engine.Prelude
+
+public section
+
+/-!
+# Process primitives
+
+Thin bindings over `ffi.c`. These exist because the whole point of Lean.Turbo.Engine is
+controlling *when* we fork: the parent must be quiescent (no elaboration tasks
+in flight) at fork time, which no higher-level process API lets us express.
+-/
+
+namespace Lean.Turbo.Engine
+
+/-- `fork(2)`. `0` in the child, the child pid in the parent, `0xFFFFFFFF` on failure. -/
+@[extern "lean_turbo_fork"] opaque forkProcess : IO UInt32
+
+/-- The read end of this process's pipe, which a process it forks or spawns inherits and is ended by
+(`endWith`) when this one is gone; `0xFFFFFFFF` when there is none to be had. -/
+@[extern "lean_turbo_owner_pipe"] opaque ownerPipe : IO UInt32
+
+/-- End this process once the owner of `pipe` is gone, whatever it is doing then: one killed stops none
+of the processes that work for it, and a check that never ends would go on for nobody. -/
+@[extern "lean_turbo_end_with"] opaque endWith (pipe : UInt32) : IO Unit
+
+/-- Reparent every orphaned descendant to this process (Linux); `false` where that is not possible. -/
+@[extern "lean_turbo_reap_orphans"] opaque reapOrphans : IO Bool
+
+/-- Drain Lean's task manager before forking, then restart it in both processes.
+Only call on the main thread of the serial isolated tactic server, with no
+watchdog or lane tasks running. Constant realization can start kernel replay
+tasks even when `Elab.async` is false. The argument bounds the drain in whole
+seconds: expiry exits the server with status 124; zero means unlimited. -/
+@[extern "lean_turbo_isolated_fork"] opaque forkIsolated : UInt32 → IO UInt32
+
+/-- Drain and join Lean's task-manager threads and start an empty manager, with
+at most `cap` worker threads (0: Lean's usual number). Call before forking after
+this process has run tasks, with none still running; see
+`lt_reset_task_manager` in ffi.c. -/
+@[extern "lean_turbo_reset_task_manager"] opaque resetTaskManager (cap : UInt32) : IO Unit
+
+/-- Blocking wait for any child: pid in the high 32 bits, wait status in the low 32. -/
+@[extern "lean_turbo_wait_any"] opaque waitAny : IO UInt64
+
+/-- Non-blocking reap. High 32 bits are `0` when no child has exited. -/
+@[extern "lean_turbo_try_wait_any"] opaque tryWaitAny : IO UInt64
+
+/-- `_exit(2)`: never returns, and never flushes buffers inherited from the parent. -/
+@[extern "lean_turbo_exit_now"] opaque exitNow : UInt32 → IO Unit
+
+/-- Cap a child's address space (bytes) and CPU seconds. `0` disables either limit. -/
+@[extern "lean_turbo_set_limits"] opaque setLimits : UInt64 → UInt32 → IO Unit
+
+/-- Arm only the wall-clock alarm, without an `RLIMIT_CPU` soft signal.
+
+Disposable tactic children need a wall backstop but should not produce a core
+report through `SIGXCPU` on their way out. `0` disarms. -/
+@[extern "lean_turbo_set_alarm"] opaque setAlarm : UInt32 → IO Unit
+
+@[extern "lean_turbo_getpid"] opaque getPid : IO UInt32
+
+/-- `mkfifo(3)` at `path`, replacing anything already there.
+
+Calling the syscall rather than spawning `mkfifo(1)`: each spawn is a fork+exec
+of a process holding the whole warm environment, and the pool needs two FIFOs
+per worker. -/
+@[extern "lean_turbo_mkfifo"] opaque mkFifo : String → IO Unit
+
+/-- Point a handle inherited across `forkProcess` at `/dev/null`: the child then holds no end of the
+pipes the forking process reads and writes, whose closing the parent takes as its death. -/
+@[extern "lean_turbo_detach_handle"] opaque detachHandle : IO.FS.Handle → IO Unit
+
+/-- From here on a process this one forks, to go on as one of the engine's or to run a program a candidate
+names, begins with no standard input and with its standard output on this process's standard error: it
+reads no request and writes no line where the verdicts are read. -/
+@[extern "lean_turbo_keep_streams"] opaque keepStreams : IO Unit
+
+/-- Pin the current process to a single CPU. Throws when the kernel refuses, as
+it does for a CPU outside this process's cgroup cpuset (a `taskset` mask does
+not refuse it); a no-op off Linux. -/
+@[extern "lean_turbo_pin_cpu"] opaque pinCpu : UInt32 → IO Unit
+
+/-- Single-threaded mode for a process that is its only thread, such as a forked worker: objects
+are no longer marked thread-shared, so their reference counts stay non-atomic, and every task runs
+on this thread (`lean_set_single_threaded`). Never set in a process with other threads. -/
+@[extern "lean_turbo_single_threaded"] opaque setSingleThreaded : Bool → IO Unit
+
+/-- Make `SIGUSR1` request cancellation of the check in progress (`Lean.Turbo.interrupted`), for a
+worker that is the only thread of its process. -/
+@[extern "lean_turbo_install_cancel_handler"] opaque installCancelHandler : IO Unit
+
+/-- Forget a cancellation or deadline seen so far; called before each request, since a signal meant
+for the previous one may arrive late. -/
+@[extern "lean_turbo_cancel_reset"] opaque cancelReset : IO Unit
+
+/-- Send a worker the cancellation signal. -/
+@[extern "lean_turbo_signal_cancel"] opaque signalCancel : UInt32 → IO Unit
+
+/-- The budget a request gives under `key`: a natural number, also when written with a zero fraction, as
+`1500.0`. An absent field or `null` gives none. Anything else is an error, not an absent field: read as absent, it
+leaves the request without the limit its caller set. -/
+def budgetField? (j : Json) (key : String) : Except String (Option Nat) :=
+  match j.getObjVal? key with
+  | .error _ | .ok .null => pure none
+  | .ok (.num ⟨mantissa, exponent⟩) =>
+    if 0 ≤ mantissa && exponent ≤ 20 && mantissa.toNat % 10 ^ exponent == 0 then
+      pure (some (mantissa.toNat / 10 ^ exponent))
+    else throw s!"`{key}` must be a natural number"
+  | .ok _ => throw s!"`{key}` must be a natural number"
+
+/-- Stop the check in progress once `ms` milliseconds have passed; `0` clears the deadline. -/
+def setDeadlineMs (ms : Nat) : IO Unit := do
+  if ms == 0 then Lean.Turbo.setDeadline 0
+  else Lean.Turbo.setDeadline (← Lean.Turbo.instantAfterMs ms)
+
+/-- Parse a sysfs CPU list such as `0-23,96-119` (or `5`). Anything unreadable
+parses as empty, which callers treat as "no information". -/
+def parseCpuList (s : String) : Array Nat := Id.run do
+  let mut out := #[]
+  for part in s.trimAscii.toString.splitOn "," do
+    match part.trimAscii.toString.splitOn "-" with
+    | [a] => if let some x := a.trimAscii.toString.toNat? then out := out.push x
+    | [a, b] =>
+      if let (some x, some y) := (a.trimAscii.toString.toNat?, b.trimAscii.toString.toNat?) then
+        for i in [x:y+1] do out := out.push i
+    | _ => pure ()
+  return out
+
+/-- Read a sysfs file, or `""` if it is not there (macOS, containers, VMs). -/
+private def readSys (path : String) : IO String :=
+  try IO.FS.readFile path catch _ => pure ""
+
+/-- The order in which pool workers are pinned to CPUs, best first. The CPUs
+come in CPU-number order as `(cpu, speed, node, rank)`: maximum frequency (0 if
+unknown), NUMA node, and place among its core's hardware threads (0 for the
+first).
+
+1. Fastest cores first (`cpuinfo_max_freq`; the GB10 mixes Cortex-X925 and
+   A725 cores). Missing on most VMs, where every CPU ties.
+2. One hardware thread per physical core before any SMT sibling: two workers
+   on one core run at about two-thirds speed each (measured on the 96-core
+   Xeon: 24 workers on 12 cores took 408 ms per check against 275 ms on 24).
+3. Round-robin across NUMA nodes within each of those tiers: workers packed
+   into one node share its L3 and memory controllers (24 workers: 253 ms per
+   check spread over four nodes against 275 ms in one).
+
+Ties are broken by CPU number, so the order is deterministic -- `Array.qsort`
+is not stable, and on a VM, where every speed reads 0, the previous version
+produced a rotated order. -/
+def pinOrder (cpus : Array (Nat × Nat × Nat × Nat)) : Array Nat := Id.run do
+  -- Each CPU's place among the CPUs of its speed, node and rank, in CPU order:
+  -- the round-robin key. The speed belongs in it: counted per node alone, a
+  -- node's slow cores would push its fast ones behind another node's.
+  let mut seen : Array ((Nat × Nat × Nat) × Nat) := #[]
+  let mut keyed : Array (Nat × Nat × Nat × Nat × Nat) := #[]   -- (speed, rank, pos, node, cpu)
+  for (cpu, speed, node, rank) in cpus do
+    let key := (speed, node, rank)
+    let pos := ((seen.find? (·.1 == key)).map (·.2)).getD 0
+    seen := (seen.filter (·.1 != key)).push (key, pos + 1)
+    keyed := keyed.push (speed, rank, pos, node, cpu)
+  -- A strict total order on distinct keys: fastest, then first threads, then
+  -- round-robin position, then node, then CPU number.
+  let before := fun (a b : Nat × Nat × Nat × Nat × Nat) => Id.run do
+    if a.1 != b.1 then return decide (a.1 > b.1)
+    if a.2.1 != b.2.1 then return decide (a.2.1 < b.2.1)
+    if a.2.2.1 != b.2.2.1 then return decide (a.2.2.1 < b.2.2.1)
+    if a.2.2.2.1 != b.2.2.2.1 then return decide (a.2.2.2.1 < b.2.2.2.1)
+    return decide (a.2.2.2.2 < b.2.2.2.2)
+  return (keyed.qsort before).map (·.2.2.2.2)
+
+/-- A CPU's place among its core's hardware threads that this process may use:
+0 for the first. Threads outside `allowed` (empty: no restriction known) do not
+count, so a core whose first thread is masked off still offers its second as a
+first choice. Counted against every sibling, that thread ranked behind all the
+cores' first threads, and two workers shared a core while another stood idle. -/
+def threadRank (cpu : Nat) (siblings allowed : Array Nat) : Nat :=
+  (siblings.toList.filter fun s => decide (s < cpu) && (allowed.isEmpty || allowed.contains s)).length
+
+-- Checked whenever this file is built, on every supported toolchain: orders
+-- for topologies no test machine has (`tests/pin_order.py` checks real ones).
+#eval show IO Unit from do
+  let check (name : String) (got want : Array Nat) : IO Unit :=
+    unless got == want do throw <| IO.userError s!"pinOrder {name}: {got}, expected {want}"
+  -- Hybrid over two nodes: node 0 = CPUs 0, 1 slow and 2 fast; node 1 = CPUs 3, 4 fast.
+  check "hybrid" (pinOrder #[(0, 1, 0, 0), (1, 1, 0, 0), (2, 2, 0, 0), (3, 2, 1, 0), (4, 2, 1, 0)])
+    #[2, 3, 4, 0, 1]
+  -- Two nodes of two cores, SMT siblings numbered +4, one speed (a VM).
+  check "smt" (pinOrder #[(0, 0, 0, 0), (1, 0, 0, 0), (2, 0, 1, 0), (3, 0, 1, 0),
+      (4, 0, 0, 1), (5, 0, 0, 1), (6, 0, 1, 1), (7, 0, 1, 1)])
+    #[0, 2, 1, 3, 4, 6, 5, 7]
+  -- Nothing known: the CPUs' own numbering.
+  check "flat" (pinOrder #[(0, 0, 0, 0), (1, 0, 0, 0), (2, 0, 0, 0)]) #[0, 1, 2]
+  -- A mask that leaves out a core's first thread: allowed {48, 144, 145}, where
+  -- 48/144 are one core and 49/145 another. 145 is core 49's first usable thread,
+  -- so it comes before 144, which shares core 48.
+  let allowed := #[48, 144, 145]
+  check "partial SMT mask" (pinOrder #[(48, 0, 0, threadRank 48 #[48, 144] allowed),
+      (144, 0, 0, threadRank 144 #[48, 144] allowed), (145, 0, 0, threadRank 145 #[49, 145] allowed)])
+    #[48, 145, 144]
+
+/-- `pinOrder` for the CPUs this process may run on, read from sysfs and
+`/proc/self/status`. Every input is optional; with none of it the order is the
+CPUs' own numbering. -/
+def cpusBySpeed : IO (Array UInt32) := do
+  let n := match (← readSys "/sys/devices/system/cpu/present").trimAscii.toString.splitOn "-" with
+    | [_, hi] => (hi.trimAscii.toString.toNat?).map Nat.succ |>.getD 0
+    | _ => 0
+  if n == 0 then return #[]
+  -- Only CPUs this process may run on. A cgroup cpuset (a container, or a
+  -- user's share of a shared machine) refuses a pin to any other CPU (EINVAL),
+  -- and that worker floated over the CPUs the rest were pinned to. A `taskset`
+  -- affinity mask does not refuse it, and the worker left the mask. Without a
+  -- CPU limit every CPU is allowed and the order is the same as before. Empty
+  -- (no /proc) means no restriction is known.
+  let mut allowed : Array Nat := #[]
+  for line in (← readSys "/proc/self/status").splitOn "\n" do
+    if let [_, list] := line.splitOn "Cpus_allowed_list:" then
+      allowed := parseCpuList list
+  -- NUMA node of each CPU (0 if unknown).
+  let mut node : Array Nat := (List.replicate n 0).toArray
+  for k in [0:n] do
+    for c in parseCpuList (← readSys s!"/sys/devices/system/node/node{k}/cpulist") do
+      if c < n then node := node.set! c k
+  let mut cpus := #[]
+  for i in [0:n] do
+    if !allowed.isEmpty && !allowed.contains i then continue
+    let khz := ((← readSys s!"/sys/devices/system/cpu/cpu{i}/cpufreq/cpuinfo_max_freq").trimAscii.toString.toNat?).getD 0
+    let sibs := parseCpuList (← readSys s!"/sys/devices/system/cpu/cpu{i}/topology/thread_siblings_list")
+    cpus := cpus.push (i, khz, node[i]!, threadRank i sibs allowed)
+  return (pinOrder cpus).map UInt32.ofNat
+
+/-- Decoded result of reaping a child. -/
+structure ChildExit where
+  pid      : UInt32
+  /-- Exit code, or `none` if the child died on a signal. -/
+  code     : Option UInt32
+  /-- Terminating signal, if any. `SIGALRM`/`SIGKILL` here means we hit a limit. -/
+  signal   : Option UInt32
+  deriving Repr
+
+def decodeWait (packed : UInt64) : Option ChildExit :=
+  let pid := (packed >>> 32).toUInt32
+  if pid == 0 || pid == 0xFFFFFFFF then none
+  else
+    let status := (packed &&& 0xFFFFFFFF).toUInt32
+    -- Mirrors the WIFEXITED / WIFSIGNALED macros.
+    let termSig := status &&& 0x7F
+    if termSig == 0 then
+      some { pid, code := some ((status >>> 8) &&& 0xFF), signal := none }
+    else
+      some { pid, code := none, signal := some termSig }
+
+end Lean.Turbo.Engine

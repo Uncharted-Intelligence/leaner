@@ -2,6 +2,7 @@
 Copyright (c) 2020 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Leonardo de Moura, Sebastian Ullrich
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 
@@ -62,6 +63,20 @@ inductive OLeanEntry where
   | kind      (val : SyntaxNodeKind) : OLeanEntry
   | category  (catName : Name) (declName : Name) (behavior : LeadingIdentBehavior)
   | parser    (catName : Name) (declName : Name) (prio : Nat) : OLeanEntry
+  /--
+  A parser whose declaration is evaluated only when its category is first parsed. `leading` and
+  `firstTokens` are recorded at declaration time so that the parsing tables can be built on import
+  without evaluating the declaration. Written by earlier versions; `lazyParserInfo` supersedes it.
+  -/
+  | lazyParser (catName : Name) (declName : Name) (leading : Bool) (firstTokens : FirstTokens)
+      (prio : Nat) : OLeanEntry
+  /--
+  `lazyParser` with the parser's tokens and syntax node kinds recorded as well, so that the lazy
+  parser's `ParserInfo` reports them the way the evaluated parser's does (tactic documentation
+  reads them off the parsing tables).
+  -/
+  | lazyParserInfo (catName : Name) (declName : Name) (leading : Bool) (firstTokens : FirstTokens)
+      (tokens : List Token) (kinds : List SyntaxNodeKind) (prio : Nat) : OLeanEntry
   deriving Inhabited
 
 inductive Entry where
@@ -75,7 +90,9 @@ def Entry.toOLeanEntry : Entry → OLeanEntry
   | token v             => OLeanEntry.token v
   | kind v              => OLeanEntry.kind v
   | category c d b      => OLeanEntry.category c d b
-  | parser c d _ _ prio => OLeanEntry.parser c d prio
+  | parser c d leading p prio =>
+    OLeanEntry.lazyParserInfo c d leading p.info.firstTokens (p.info.collectTokens [])
+      ((p.info.collectKinds {}).toList.map (·.1)) prio
 
 structure State where
   tokens      : TokenTable := {}
@@ -337,6 +354,32 @@ builtin_initialize
       runParserAttributeHooks Name.anonymous decl (builtin := false)
   }
 
+/--
+Evaluates the parser declaration on first use. Imported parsers are numerous and mostly unused by
+any given file, and evaluating interpreted parser descriptions eagerly dominated the import cost of
+large libraries. The parsing tables only need the recorded first tokens.
+-/
+private unsafe def mkLazyParserUnsafe (ctx : ImportM.Context) (categories : ParserCategories)
+    (declName : Name) (firstTokens : FirstTokens) (tokens : List Token)
+    (kinds : List SyntaxNodeKind) : Parser :=
+  let parser : Thunk (Except String Parser) := Thunk.mk fun _ => unsafeBaseIO do
+    match ← (mkParserOfConstant categories declName ctx).toBaseIO with
+    | .ok (_, p) => return .ok p
+    | .error e => return .error s!"failed to initialize parser `{declName}`: {e}"
+  { info := {
+      firstTokens
+      collectTokens := fun tks => tokens ++ tks
+      collectKinds := fun s => kinds.foldl (fun s k => s.insert k) s }
+    fn := fun c s =>
+      match parser.get with
+      | .ok p => p.fn c s
+      | .error msg => s.mkUnexpectedError msg }
+
+@[implemented_by mkLazyParserUnsafe]
+private opaque mkLazyParser (ctx : ImportM.Context) (categories : ParserCategories)
+    (declName : Name) (firstTokens : FirstTokens) (tokens : List Token)
+    (kinds : List SyntaxNodeKind) : Parser
+
 private def ParserExtension.OLeanEntry.toEntry (s : State) : OLeanEntry → ImportM Entry
   | token tk       => return Entry.token tk
   | kind k         => return Entry.kind k
@@ -344,6 +387,12 @@ private def ParserExtension.OLeanEntry.toEntry (s : State) : OLeanEntry → Impo
   | parser catName declName prio => do
     let (leading, p) ← mkParserOfConstant s.categories declName
     return Entry.parser catName declName leading p prio
+  | lazyParser catName declName leading firstTokens prio => do
+    return Entry.parser catName declName leading
+      (mkLazyParser (← read) s.categories declName firstTokens [] []) prio
+  | lazyParserInfo catName declName leading firstTokens tokens kinds prio => do
+    return Entry.parser catName declName leading
+      (mkLazyParser (← read) s.categories declName firstTokens tokens kinds) prio
 
 builtin_initialize parserExtension : ParserExtension ←
   registerScopedEnvExtension {

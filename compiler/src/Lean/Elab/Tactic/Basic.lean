@@ -2,6 +2,7 @@
 Copyright (c) 2020 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Leonardo de Moura, Sebastian Ullrich
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 
@@ -188,6 +189,10 @@ structure EvalTacticFailure where
   exception : Exception
   state : SavedState
 
+/-- An attempt of `evalTactic` that another macro or elaborator takes over from when it fails. -/
+@[inline] private def fallbackIf (more : Bool) (x : TacticM Unit) : TacticM Unit :=
+  if more then Turbo.asAttempt x else x
+
 partial def evalTactic (stx : Syntax) : TacticM Unit := do
   checkSystem "tactic execution"
   profileitM Exception "tactic execution" (decl := stx.getKind) (← getOptions) <|
@@ -208,8 +213,10 @@ partial def evalTactic (stx : Syntax) : TacticM Unit := do
         let macros  := macroAttribute.getEntries (← getEnv) stx.getKind
         if evalFns.isEmpty && macros.isEmpty then
           throwErrorAt stx "Tactic `{stx.getKind}` has not been implemented"
-        let s ← Tactic.saveState
-        expandEval s macros evalFns #[]
+        -- `s` is restored only for another macro or elaborator to take over, which `fallbackIf` accounts for.
+        let s ← Turbo.scopeSavedStates Tactic.saveState
+        Turbo.tacticScope (expandEval s macros evalFns #[])
+        Term.stopAfterLoggedError
     | .missing => pure ()
     | _ => throwError m!"Unexpected tactic{indentD stx}"
 where
@@ -250,7 +257,7 @@ where
       | [] => eval s evalFns failures
       | m :: ms =>
         try
-          withReader ({ · with elaborator := m.declName }) do
+          fallbackIf (!ms.isEmpty || !evalFns.isEmpty) <| withReader ({ · with elaborator := m.declName }) do
             withTacticInfoContext stx do
               let stx' ← adaptMacro m.value stx
               recordExtraModUseFromDecl (isMeta := true) m.declName
@@ -283,7 +290,7 @@ where
                       inner? := none
                       finished := .finished stx' {
                         diagnostics := .empty
-                        state? := (← Tactic.saveState)
+                        state? := (← Turbo.scopeSavedStates Tactic.saveState)
                         moreSnaps := #[]
                       }
                     }
@@ -308,7 +315,7 @@ where
       | evalFn::evalFns => do
         try
           -- prevent unsupported tactics from accidentally accessing `Term.Context.tacSnap?`
-          Term.withoutTacticIncrementality (!(← isIncrementalElab evalFn.declName)) do
+          fallbackIf (!evalFns.isEmpty) <| Term.withoutTacticIncrementality (!(← isIncrementalElab evalFn.declName)) do
           withReader ({ · with elaborator := evalFn.declName }) do
           withTacticInfoContext stx do
             evalFn.value stx
@@ -357,6 +364,7 @@ def closeUsingOrAdmit (tac : TacticM Unit) : TacticM Unit := do
     fun ex => do
       if (← read).recover then
         logException ex
+        Term.stopAfterLoggedError
         admitGoal mvarId
         setGoals mvarIds
       else
@@ -399,7 +407,7 @@ def withRecover (recover : Bool) (x : TacticM α) : TacticM α :=
 def withSuppressedMessages (action : TacticM α) : TacticM α := do
   let initialLog ← Core.getMessageLog
   try
-    action
+    Turbo.asAttempt action
   finally
     Core.setMessageLog initialLog
 
@@ -409,7 +417,7 @@ def withSuppressedMessages (action : TacticM α) : TacticM α := do
 def withCapturedMessages (action : TacticM α) : TacticM (α × List Message) := do
   let initialLog ← Core.getMessageLog
   let initialMsgCount := initialLog.toList.length
-  let result ← action
+  let result ← Turbo.asAttempt action
   let newMsgs := (← Core.getMessageLog).toList.drop initialMsgCount
   Core.setMessageLog initialLog
   return (result, newMsgs)

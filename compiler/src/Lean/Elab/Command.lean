@@ -2,6 +2,7 @@
 Copyright (c) 2019 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Leonardo de Moura, Gabriel Ebner
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 
@@ -1001,7 +1002,8 @@ Execute the monadic action `elabFn xs` as a `CommandElabM` monadic action, where
 corresponding to all active scoped variables declared using the `variable` command.
 
 This method is similar to `liftTermElabM`, but it elaborates all scoped variables declared using the `variable`
-command.
+command. Their messages are dropped, as the `variable` commands reported them, unless
+`reportVariableErrors` is set for variables declared without that check (see `checkVariableBinders`).
 
 Example:
 ```
@@ -1020,11 +1022,12 @@ variable (n : Nat)
       IO.println s!"{← ppExpr x} : {← ppExpr (← inferType x)}"
 ```
 -/
-def runTermElabM (elabFn : Array Expr → TermElabM α) : CommandElabM α := do
+def runTermElabMCore (elabFn : Array Expr → TermElabM α) (reportVariableErrors : Bool) : CommandElabM α := do
   let scope ← getScope
   liftTermElabM <|
     Term.withAutoBoundImplicit <|
-      Term.elabBinders scope.varDecls fun xs => do
+      -- Until the log is reset below, an error of the binders is one a later step discards (`Turbo.savedStates`).
+      (do unless reportVariableErrors do Turbo.noteSavedState) *> Term.elabBinders scope.varDecls fun xs => do
         -- We need to synthesize postponed terms because this is a checkpoint for the auto-bound implicit feature
         -- If we don't use this checkpoint here, then auto-bound implicits in the postponed terms will not be handled correctly.
         Term.synthesizeSyntheticMVarsNoPostponing
@@ -1034,7 +1037,9 @@ def runTermElabM (elabFn : Array Expr → TermElabM α) : CommandElabM α := do
         withReader ({ · with sectionFVars := sectionFVars }) do
           -- We don't want to store messages produced when elaborating `(getVarDecls s)` because they have already been saved when we elaborated the `variable`(s) command.
           -- So, we use `Core.resetMessageLog`.
-          Core.resetMessageLog
+          unless reportVariableErrors do
+            Core.resetMessageLog
+            Turbo.dropSavedState
           let xs ← Term.addAutoBoundImplicits xs none
           if xs.all (·.isFVar) then
             Term.withoutAutoBoundImplicit <| elabFn xs
@@ -1045,6 +1050,10 @@ def runTermElabM (elabFn : Array Expr → TermElabM α) : CommandElabM α := do
             let ctxType ← Meta.mkForallFVars' xs (mkSort Level.zero)
             Meta.withLCtx {} {} <| Meta.forallBoundedTelescope ctxType xs.size fun xs _ =>
               Term.withoutAutoBoundImplicit <| elabFn xs
+
+/-- `runTermElabMCore` for variables that their `variable` commands have checked. -/
+def runTermElabM (elabFn : Array Expr → TermElabM α) : CommandElabM α :=
+  runTermElabMCore elabFn false
 
 private def liftAttrM {α} (x : AttrM α) : CommandElabM α := do
   liftCoreM x

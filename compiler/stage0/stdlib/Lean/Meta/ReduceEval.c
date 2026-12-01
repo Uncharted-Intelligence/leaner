@@ -4727,8 +4727,8 @@ return v___x_1310_;
 else
 {
 lean_object* v___x_1311_; 
-lean_dec_ref_known(v_pre_1269_, 2);
 lean_dec(v_pre_1270_);
+lean_dec_ref_known(v_pre_1269_, 2);
 lean_dec_ref_known(v_val_1268_, 2);
 lean_del_object(v___x_1265_);
 v___x_1311_ = l___private_Lean_Meta_ReduceEval_0__Lean_Meta_throwFailedToEval___redArg(v_e_1256_, v_a_1257_, v_a_1258_, v_a_1259_, v_a_1260_);

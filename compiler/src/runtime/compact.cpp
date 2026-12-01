@@ -3,6 +3,7 @@ Copyright (c) 2018 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 
 Author: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 */
 #include <algorithm>
 #include <string>
@@ -19,6 +20,7 @@ Author: Leonardo de Moura
 #include <psapi.h>
 #else
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <dlfcn.h>
 #endif
 
@@ -28,6 +30,16 @@ Author: Leonardo de Moura
 #elif !defined(LEAN_WINDOWS)
 #include <link.h>
 #endif
+#ifndef LEAN_WINDOWS
+#include <pthread.h>
+#include <unistd.h>
+#endif
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <shared_mutex>
+#include <thread>
 
 #define LEAN_COMPACTOR_INIT_SZ 1024*1024
 #define LEAN_MAX_SHARING_TABLE_INITIAL_SIZE 1024*1024
@@ -67,6 +79,17 @@ struct object_compactor::max_sharing_table {
         m_table(LEAN_MAX_SHARING_TABLE_INITIAL_SIZE, max_sharing_hash(manager), max_sharing_eq(manager)) {
     }
 };
+
+#if !defined(LEAN_WINDOWS)
+// A library's path extended with its file size and modification time: a process running another
+// build of the library at the same path then refuses a snapshot's closures instead of calling into
+// the wrong code.
+static std::string stamp_lib_id(std::string const & path) {
+    struct stat st;
+    if (path.empty() || stat(path.c_str(), &st) != 0) return path;
+    return path + "|" + std::to_string(st.st_size) + "|" + std::to_string(st.st_mtime);
+}
+#endif
 
 LEAN_EXPORT std::vector<lib_info> get_loaded_libs() {
     std::vector<lib_info> libs;
@@ -108,6 +131,9 @@ LEAN_EXPORT std::vector<lib_info> get_loaded_libs() {
         libs->push_back({info->dlpi_addr, name ? name : ""});
         return 0;
     }, &libs);
+#endif
+#if !defined(LEAN_WINDOWS)
+    for (lib_info & lib : libs) lib.id = stamp_lib_id(lib.id);
 #endif
     std::sort(libs.begin(), libs.end(), [](lib_info const & a, lib_info const & b) { return a.base_addr < b.base_addr; });
     return libs;
@@ -458,12 +484,17 @@ tag_counter_manager g_tag_counter_manager;
 
 #endif
 
-void object_compactor::operator()(object * o) {
+void object_compactor::operator()(object * o, object * first) {
     lean_assert(m_tmp.empty());
     // Allocate the root-address slot first (see below). We store an offset rather
     // than a pointer because `m_begin` may be reallocated while compacting `o`.
     size_t root_offset =
       static_cast<char *>(alloc(sizeof(object_offset))) - static_cast<char *>(m_begin);
+    if (first != nullptr) {
+        size_t n = lean_array_size(first);
+        for (size_t i = 0; i < n; i++)
+            to_offset(lean_array_get_core(first, i));
+    }
     object_offset off = to_offset(o);
     object_offset * root = reinterpret_cast<object_offset *>(static_cast<char *>(m_begin) + root_offset);
     *root = off;
@@ -685,4 +716,242 @@ object * region_reader::read() {
     return root;
 }
 
+
+// =======================================
+// Compacted region registry and page prefetcher
+
+namespace {
+/* Loaded regions indexed by 64KB chunk (`.olean` regions are mapped at 64KB-aligned addresses).
+   Every chunk a region intersects gets an entry, so a lookup probes one chunk and compares the
+   exact range. Open addressing with tombstones; a rehash drops the tombstones. */
+class region_table {
+    struct entry { uintptr_t m_chunk; uintptr_t m_begin; uintptr_t m_end; };
+    static constexpr unsigned CHUNK_BITS = 16;
+    std::vector<entry> m_table;
+    size_t m_used = 0;  // live entries plus tombstones
+    size_t m_live = 0;
+
+    static uintptr_t chunk_key(uintptr_t addr) { return (addr >> CHUNK_BITS) + 1; }
+    static size_t slot(uintptr_t key, size_t mask) { return (key * 0x9E3779B97F4A7C15ull >> 20) & mask; }
+    void insert_entry(entry const & e) {
+        size_t mask = m_table.size() - 1;
+        size_t i = slot(e.m_chunk, mask);
+        while (m_table[i].m_chunk != 0 && m_table[i].m_begin != m_table[i].m_end) i = (i + 1) & mask;
+        if (m_table[i].m_chunk == 0) m_used++;
+        m_table[i] = e;
+        m_live++;
+    }
+    void rehash(size_t capacity) {
+        std::vector<entry> old;
+        old.swap(m_table);
+        m_table.assign(capacity, entry{0, 0, 0});
+        m_used = 0;
+        m_live = 0;
+        for (entry const & e : old)
+            if (e.m_chunk != 0 && e.m_begin != e.m_end) insert_entry(e);
+    }
+    void reserve(size_t extra) {
+        if (m_table.empty()) rehash(1024);
+        if ((m_used + extra) * 2 > m_table.size()) {
+            size_t capacity = m_table.size();
+            while ((m_live + extra) * 2 > capacity) capacity *= 2;
+            rehash(capacity);
+        }
+    }
+public:
+    void insert(uintptr_t begin, uintptr_t end) {
+        if (begin >= end) return;
+        uintptr_t first = chunk_key(begin), last = chunk_key(end - 1);
+        reserve(last - first + 1);
+        for (uintptr_t c = first; c <= last; c++) insert_entry(entry{c, begin, end});
+    }
+    void erase(uintptr_t begin, uintptr_t end) {
+        if (m_table.empty() || begin >= end) return;
+        size_t mask = m_table.size() - 1;
+        for (uintptr_t c = chunk_key(begin); c <= chunk_key(end - 1); c++) {
+            size_t i = slot(c, mask);
+            while (m_table[i].m_chunk != 0) {
+                if (m_table[i].m_chunk == c && m_table[i].m_begin == begin && m_table[i].m_end == end) {
+                    m_table[i].m_end = m_table[i].m_begin;  // tombstone
+                    m_live--;
+                    break;
+                }
+                i = (i + 1) & mask;
+            }
+        }
+    }
+    bool contains(uintptr_t p) const {
+        if (m_live == 0) return false;
+        size_t mask = m_table.size() - 1;
+        uintptr_t c = chunk_key(p);
+        size_t i = slot(c, mask);
+        while (m_table[i].m_chunk != 0) {
+            if (m_table[i].m_chunk == c && m_table[i].m_begin <= p && p < m_table[i].m_end) return true;
+            i = (i + 1) & mask;
+        }
+        return false;
+    }
+};
+
+struct region_registry {
+    std::shared_mutex m_mutex;
+    region_table      m_table;
+};
+
+region_registry & registry() {
+    static region_registry * r = new region_registry();
+    return *r;
+}
+
+thread_local unsigned g_lookup_depth = 0;
+
+#ifndef LEAN_WINDOWS
+struct region_range { uintptr_t m_begin; uintptr_t m_end; };
+
+/* Populates region pages on a background thread so that the importing thread does not take the
+   page faults itself. Enabled by `LEAN_OLEAN_PREFETCH=1`; see `prefetch_enabled`. */
+class region_prefetcher {
+    std::mutex              m_mutex;
+    std::condition_variable m_cv;
+    std::deque<region_range> m_queue;
+    uintptr_t               m_current_begin = 0;
+    uintptr_t               m_current_end   = 0;
+    std::atomic<bool>       m_cancel{false};
+    bool                    m_started = false;
+
+    static region_prefetcher & get() {
+        static region_prefetcher * p = new region_prefetcher();
+        return *p;
+    }
+    static void atfork_prepare() { get().m_mutex.lock(); }
+    static void atfork_parent() { get().m_mutex.unlock(); }
+    static void atfork_child() {
+        region_prefetcher & p = get();
+        // The child has no prefetch thread; drop the inherited work.
+        p.m_queue.clear();
+        p.m_current_begin = p.m_current_end = 0;
+        p.m_started = false;
+        p.m_mutex.unlock();
+    }
+    void touch(region_range const & r) {
+#ifdef MADV_POPULATE_READ
+        if (madvise(reinterpret_cast<void *>(r.m_begin), r.m_end - r.m_begin, MADV_POPULATE_READ) == 0)
+            return;
+#endif
+        static size_t const page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+        volatile char const * p = reinterpret_cast<volatile char const *>(r.m_begin);
+        size_t n = 0;
+        for (uintptr_t a = r.m_begin; a < r.m_end; a += page, p += page) {
+            (void)*p;
+            if ((++n & 255) == 0 && m_cancel.load(std::memory_order_relaxed)) return;
+        }
+    }
+    void loop() {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        while (true) {
+            m_cv.wait(lock, [&] { return !m_queue.empty(); });
+            region_range r = m_queue.front();
+            m_queue.pop_front();
+            m_current_begin = r.m_begin;
+            m_current_end   = r.m_end;
+            m_cancel.store(false, std::memory_order_relaxed);
+            lock.unlock();
+            touch(r);
+            lock.lock();
+            m_current_begin = m_current_end = 0;
+            m_cv.notify_all();
+        }
+    }
+public:
+    static void enqueue(uintptr_t begin, uintptr_t end) {
+        region_prefetcher & p = get();
+        std::lock_guard<std::mutex> lock(p.m_mutex);
+        p.m_queue.push_back(region_range{begin, end});
+        if (!p.m_started) {
+            static bool atfork_registered = false;
+            if (!atfork_registered) {
+                pthread_atfork(atfork_prepare, atfork_parent, atfork_child);
+                atfork_registered = true;
+            }
+            std::thread(&region_prefetcher::loop, &p).detach();
+            p.m_started = true;
+        }
+        p.m_cv.notify_all();
+    }
+    static void forget(uintptr_t begin, uintptr_t end) {
+        region_prefetcher & p = get();
+        std::unique_lock<std::mutex> lock(p.m_mutex);
+        for (auto it = p.m_queue.begin(); it != p.m_queue.end(); ++it) {
+            if (it->m_begin == begin && it->m_end == end) { p.m_queue.erase(it); break; }
+        }
+        if (p.m_current_begin == begin && p.m_current_end == end) {
+            p.m_cancel.store(true, std::memory_order_relaxed);
+            p.m_cv.wait(lock, [&] { return p.m_current_begin != begin || p.m_current_end != end; });
+        }
+    }
+};
+
+/* Opt-in: on macOS the background faults contend with the importing thread's `mmap` calls for
+   the address-space lock and slow the import down; it only pays off where page population is
+   cheap relative to the import's own work. */
+bool prefetch_enabled() {
+    static bool const enabled = [] {
+        char const * v = getenv("LEAN_OLEAN_PREFETCH");
+        return v != nullptr && strcmp(v, "0") != 0 && strcmp(v, "false") != 0;
+    }();
+    return enabled;
+}
+#endif
+}
+
+void register_compacted_region(void * begin, size_t size, bool prefetch) {
+    uintptr_t b = reinterpret_cast<uintptr_t>(begin), e = b + size;
+    {
+        region_registry & r = registry();
+        std::unique_lock<std::shared_mutex> lock(r.m_mutex);
+        r.m_table.insert(b, e);
+    }
+#ifndef LEAN_WINDOWS
+    if (prefetch && size > 0 && prefetch_enabled())
+        region_prefetcher::enqueue(b, e);
+#else
+    (void)prefetch;
+#endif
+}
+
+static void (*g_region_free_hooks[4])() = {};
+
+void register_region_free_hook(void (*hook)()) {
+    for (auto & h : g_region_free_hooks) {
+        if (!h) { h = hook; return; }
+    }
+    lean_unreachable();
+}
+
+void unregister_compacted_region(void * begin, size_t size) {
+    for (auto h : g_region_free_hooks) {
+        if (h) h();
+    }
+    uintptr_t b = reinterpret_cast<uintptr_t>(begin), e = b + size;
+#ifndef LEAN_WINDOWS
+    region_prefetcher::forget(b, e);
+#endif
+    region_registry & r = registry();
+    std::unique_lock<std::shared_mutex> lock(r.m_mutex);
+    r.m_table.erase(b, e);
+    invalidate_name_eq_cache();
+}
+
+compacted_region_lookup::compacted_region_lookup():m_locked(g_lookup_depth++ == 0) {
+    if (m_locked) registry().m_mutex.lock_shared();
+}
+
+compacted_region_lookup::~compacted_region_lookup() {
+    g_lookup_depth--;
+    if (m_locked) registry().m_mutex.unlock_shared();
+}
+
+bool compacted_region_lookup::contains(void const * p) const {
+    return registry().m_table.contains(reinterpret_cast<uintptr_t>(p));
+}
 }

@@ -2,12 +2,15 @@
 Copyright (c) 2021 Kim Morrison. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Kim Morrison, David Renshaw
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 
 prelude
 public import Init.Data.Sum
 public import Lean.LabelAttribute
+public import Lean.Meta.AbstractMVars
+public import Lean.Meta.CollectMVars
 public import Lean.Meta.Tactic.Backtrack
 public import Lean.Meta.Tactic.Constructor
 public import Lean.Meta.Tactic.Repeat
@@ -61,7 +64,11 @@ def applyTactics (cfg : ApplyConfig := {}) (transparency : TransparencyMode := .
         -- `Lean.Elab.Term.synthesizeSyntheticMVarsNoPostponing`.
         -- It seems we can't reuse that machinery down here in `MetaM`,
         -- so we just settle for trying to close each subgoal using `inferInstance`.
-        goals.filterM fun g => try g.inferInstance; pure false catch _ => pure true)
+        goals.filterM fun g => do
+          -- Only a goal whose type is a class can be an instance; the check is far cheaper than
+          -- the search that would fail.
+          if (← g.withContext do isClass? (← g.getType)).isNone then return true
+          try g.inferInstance; pure false catch _ => pure true)
 
 /--
 `applyFirst lemmas goal` applies the first of the `lemmas`
@@ -218,6 +225,67 @@ def elabContextLemmas (cfg : SolveByElimConfig) (g : MVarId)
     MetaM (List Expr) := do
   g.withContext (Elab.Term.TermElabM.run' do pure ((← ctx cfg) ++ (← lemmas.mapM id)))
 
+/--
+What `solveByElim` applies at the goals of one local context, elaborated once rather than at every
+node of the search: each lemma with its metavariables abstracted, to be opened at a goal with fresh
+ones as a new elaboration would create them, or `none` for a lemma that has to be elaborated at
+every goal, and the hypotheses when they mention no metavariable.
+-/
+structure ContextLemmas where
+  lemmas : Array (Option AbstractMVarsResult)
+  hyps : Option (List Expr)
+
+/-- The lemma sets of one `solveByElim` run, by the free variables of their local contexts. -/
+abbrev ContextCache := IO.Ref (Array (Array FVarId × ContextLemmas))
+
+/-- A lemma whose metavariables are all natural is abstracted; a synthetic one keeps its kind only
+when elaborated again. -/
+private def prepareLemma (e : Expr) : MetaM (Option AbstractMVarsResult) := do
+  let e ← instantiateMVars e
+  unless (← (← getMVars e).allM fun m => return (← m.getKind).isNatural) do return none
+  return some (← abstractMVars e)
+
+private def prepareContextLemmas (cfg : SolveByElimConfig) (g : MVarId)
+    (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr)) :
+    MetaM ContextLemmas := g.withContext <| Elab.Term.TermElabM.run' do
+  let hyps ← (← ctx cfg).mapM instantiateMVars
+  let lemmas ← lemmas.toArray.mapM fun l => do prepareLemma (← l)
+  return { lemmas, hyps := if hyps.any (·.hasMVar) then none else some hyps }
+
+/-- The lemmas and hypotheses to apply at `g`: those prepared for its local context, or prepared
+now. Keyed by the context's free variables, which are unique to their declarations in a run. -/
+private def contextLemmas (cache : ContextCache) (cfg : SolveByElimConfig) (g : MVarId)
+    (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr)) :
+    MetaM (List Expr) := g.withContext do
+  let key := (← getLCtx).getFVarIds
+  let prepared ← match (← cache.get).find? (·.1 == key) with
+    | some (_, prepared) => pure prepared
+    | none =>
+      let prepared ← prepareContextLemmas cfg g lemmas ctx
+      cache.modify (·.push (key, prepared))
+      pure prepared
+  let hyps ← match prepared.hyps with
+    | some hyps => pure hyps
+    | none => Elab.Term.TermElabM.run' (ctx cfg)
+  let es ← (prepared.lemmas.zip lemmas.toArray).mapM fun
+    | (some a, _) => return (← openAbstractMVarsResult a).2.2
+    | (none, l) => Elab.Term.TermElabM.run' l
+  return hyps ++ es.toList
+
+/-- `applyLemmas` with the lemma set from `cache`. -/
+private def applyLemmasCached (cache : ContextCache) (cfg : SolveByElimConfig)
+    (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr))
+    (g : MVarId) : MetaM (Meta.Iterator (List MVarId)) := do
+  let es ← contextLemmas cache cfg g lemmas ctx
+  applyTactics cfg.toApplyConfig cfg.transparency es g
+
+/-- `applyFirstLemma` with the lemma set from `cache`. -/
+private def applyFirstLemmaCached (cache : ContextCache) (cfg : SolveByElimConfig)
+    (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr))
+    (g : MVarId) : MetaM (List MVarId) := do
+  let es ← contextLemmas cache cfg g lemmas ctx
+  applyFirst cfg.toApplyConfig cfg.transparency es g
+
 /-- Returns the list of tactics corresponding to applying the available lemmas to the goal. -/
 def applyLemmas (cfg : SolveByElimConfig)
     (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr))
@@ -231,6 +299,31 @@ def applyFirstLemma (cfg : SolveByElimConfig)
     (g : MVarId) : MetaM (List MVarId) := do
   let es ← elabContextLemmas cfg g lemmas ctx
   applyFirst cfg.toApplyConfig cfg.transparency es g
+
+/-- `solveByElim` with the lemma sets of `cache`, which a caller running many searches over one
+local context, such as a library search over its candidates, shares between them. -/
+def solveByElimWith (cache : ContextCache) (cfg : SolveByElimConfig)
+    (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr))
+    (goals : List MVarId) : MetaM (List MVarId) := do
+  let cfg := cfg.processOptions
+  try
+    run cache cfg goals
+  catch e => do
+    -- Implementation note: as with `cfg.symm`, this is different from the mathlib3 approach,
+    -- for (not as severe) performance reasons.
+    match goals, cfg.exfalso with
+    | [g], true =>
+      withTraceNode `Meta.Tactic.solveByElim
+          (fun _ => return m!"⏮️ starting over using `exfalso`") do
+        run cache cfg [← g.exfalso]
+    | _, _ => throw e
+where
+  /-- Run either backtracking search, or repeated application, on the list of goals. -/
+  run (cache : ContextCache) (cfg : SolveByElimConfig) : List MVarId → MetaM (List MVarId) :=
+    if cfg.backtracking then
+      backtrack cfg `Meta.Tactic.solveByElim (applyLemmasCached cache cfg lemmas ctx)
+    else
+      Lean.Meta.repeat1' (maxIters := cfg.maxDepth) (applyFirstLemmaCached cache cfg lemmas ctx)
 
 /--
 Solve a collection of goals by repeatedly applying lemmas, backtracking as necessary.
@@ -251,25 +344,7 @@ Custom wrappers (e.g. `apply_assumption` and `apply_rules`) may modify this beha
 def solveByElim (cfg : SolveByElimConfig)
     (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr))
     (goals : List MVarId) : MetaM (List MVarId) := do
-  let cfg := cfg.processOptions
-  try
-    run cfg goals
-  catch e => do
-    -- Implementation note: as with `cfg.symm`, this is different from the mathlib3 approach,
-    -- for (not as severe) performance reasons.
-    match goals, cfg.exfalso with
-    | [g], true =>
-      withTraceNode `Meta.Tactic.solveByElim
-          (fun _ => return m!"⏮️ starting over using `exfalso`") do
-        run cfg [← g.exfalso]
-    | _, _ => throw e
-where
-  /-- Run either backtracking search, or repeated application, on the list of goals. -/
-  run (cfg : SolveByElimConfig) : List MVarId → MetaM (List MVarId) :=
-    if cfg.backtracking then
-      backtrack cfg `Meta.Tactic.solveByElim (applyLemmas cfg lemmas ctx)
-    else
-      Lean.Meta.repeat1' (maxIters := cfg.maxDepth) (applyFirstLemma cfg lemmas ctx)
+  solveByElimWith (← IO.mkRef #[]) cfg lemmas ctx goals
 
 /--
 If `symm` is `true`, then adds in symmetric versions of each hypothesis.

@@ -10,6 +10,8 @@ Author: Leonardo de Moura
 #include "runtime/mpz.h"
 
 namespace lean {
+/* Empty every thread's cache of equal name pairs; called when a compacted region is freed. */
+LEAN_EXPORT void invalidate_name_eq_cache();
 
 typedef lean_object object;
 typedef object * obj_arg;

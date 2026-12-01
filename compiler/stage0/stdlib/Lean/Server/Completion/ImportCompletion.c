@@ -1378,13 +1378,13 @@ goto _start;
 LEAN_EXPORT lean_object* l___private_Init_Data_Array_Basic_0__Array_foldlMUnsafe_fold___at___00Lean_Lsp_ImportCompletion_computePartialImportCompletions_spec__5___boxed(lean_object* v___x_370_, lean_object* v_snd_371_, lean_object* v_as_372_, lean_object* v_i_373_, lean_object* v_stop_374_, lean_object* v_b_375_){
 _start:
 {
-uint8_t v___x_3421__boxed_376_; size_t v_i_boxed_377_; size_t v_stop_boxed_378_; lean_object* v_res_379_; 
-v___x_3421__boxed_376_ = lean_unbox(v___x_370_);
+uint8_t v___x_3415__boxed_376_; size_t v_i_boxed_377_; size_t v_stop_boxed_378_; lean_object* v_res_379_; 
+v___x_3415__boxed_376_ = lean_unbox(v___x_370_);
 v_i_boxed_377_ = lean_unbox_usize(v_i_373_);
 lean_dec(v_i_373_);
 v_stop_boxed_378_ = lean_unbox_usize(v_stop_374_);
 lean_dec(v_stop_374_);
-v_res_379_ = l___private_Init_Data_Array_Basic_0__Array_foldlMUnsafe_fold___at___00Lean_Lsp_ImportCompletion_computePartialImportCompletions_spec__5(v___x_3421__boxed_376_, v_snd_371_, v_as_372_, v_i_boxed_377_, v_stop_boxed_378_, v_b_375_);
+v_res_379_ = l___private_Init_Data_Array_Basic_0__Array_foldlMUnsafe_fold___at___00Lean_Lsp_ImportCompletion_computePartialImportCompletions_spec__5(v___x_3415__boxed_376_, v_snd_371_, v_as_372_, v_i_boxed_377_, v_stop_boxed_378_, v_b_375_);
 lean_dec_ref(v_as_372_);
 lean_dec_ref(v_snd_371_);
 return v_res_379_;
@@ -1934,13 +1934,13 @@ goto _start;
 LEAN_EXPORT lean_object* l___private_Init_Data_Array_Basic_0__Array_foldlMUnsafe_fold___at___00Lean_Lsp_ImportCompletion_computePartialImportCompletions_spec__1___boxed(lean_object* v___x_574_, lean_object* v_as_575_, lean_object* v_i_576_, lean_object* v_stop_577_, lean_object* v_b_578_){
 _start:
 {
-uint8_t v___x_3837__boxed_579_; size_t v_i_boxed_580_; size_t v_stop_boxed_581_; lean_object* v_res_582_; 
-v___x_3837__boxed_579_ = lean_unbox(v___x_574_);
+uint8_t v___x_3831__boxed_579_; size_t v_i_boxed_580_; size_t v_stop_boxed_581_; lean_object* v_res_582_; 
+v___x_3831__boxed_579_ = lean_unbox(v___x_574_);
 v_i_boxed_580_ = lean_unbox_usize(v_i_576_);
 lean_dec(v_i_576_);
 v_stop_boxed_581_ = lean_unbox_usize(v_stop_577_);
 lean_dec(v_stop_577_);
-v_res_582_ = l___private_Init_Data_Array_Basic_0__Array_foldlMUnsafe_fold___at___00Lean_Lsp_ImportCompletion_computePartialImportCompletions_spec__1(v___x_3837__boxed_579_, v_as_575_, v_i_boxed_580_, v_stop_boxed_581_, v_b_578_);
+v_res_582_ = l___private_Init_Data_Array_Basic_0__Array_foldlMUnsafe_fold___at___00Lean_Lsp_ImportCompletion_computePartialImportCompletions_spec__1(v___x_3831__boxed_579_, v_as_575_, v_i_boxed_580_, v_stop_boxed_581_, v_b_578_);
 lean_dec_ref(v_as_575_);
 return v_res_582_;
 }

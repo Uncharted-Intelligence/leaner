@@ -1,0 +1,11 @@
+{"id": "true", "target": "t", "statement": "True", "proof": "by trivial", "cmd": "theorem t : True := by trivial", "ok": true}
+{"id": "nat", "target": "t", "statement": "∀ n : Nat, n + 0 = n", "proof": "by intro n; rfl", "cmd": "theorem t : ∀ n : Nat, n + 0 = n := by intro n; rfl", "ok": true}
+{"id": "arithmetic", "target": "t", "statement": "7 * 6 = 42", "proof": "by decide", "cmd": "theorem t : 7 * 6 = 42 := by decide", "ok": true}
+{"id": "omega", "target": "t", "statement": "∀ x : Nat, x < 3 → x < 5", "proof": "by intro x h; omega", "cmd": "theorem t : ∀ x : Nat, x < 3 → x < 5 := by intro x h; omega", "ok": true}
+{"id": "simp", "target": "t", "statement": "[1, 2, 3].reverse.reverse = [1, 2, 3]", "proof": "by simp", "cmd": "theorem t : [1, 2, 3].reverse.reverse = [1, 2, 3] := by simp", "ok": true}
+{"id": "classical", "target": "t", "statement": "∀ p : Prop, p ∨ ¬p", "proof": "fun p => Classical.em p", "cmd": "theorem t : ∀ p : Prop, p ∨ ¬p := fun p => Classical.em p", "ok": true}
+{"id": "helper", "target": "t", "statement": "4 = 4", "proof": "by let helper : Nat := 4; rfl", "cmd": "theorem t : 4 = 4 := by let helper : Nat := 4; rfl", "ok": true}
+{"id": "header", "target": "t", "statement": "base = 4", "proof": "rfl", "cmd": "theorem t : base = 4 := rfl", "ok": true, "header": "def base : Nat := 4"}
+{"id": "false", "target": "t", "statement": "False", "proof": "by exact True.intro", "cmd": "theorem t : False := by exact True.intro", "ok": false}
+{"id": "sorry", "target": "t", "statement": "False", "proof": "by sorry", "cmd": "theorem t : False := by sorry", "ok": true}
+{"id": "native", "target": "t", "statement": "True", "proof": "by native_decide", "cmd": "theorem t : True := by native_decide", "ok": true}

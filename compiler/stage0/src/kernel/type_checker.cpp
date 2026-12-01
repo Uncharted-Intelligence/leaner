@@ -16,6 +16,58 @@ Author: Leonardo de Moura
 #include "kernel/type_checker.h"
 #include "kernel/expr_maps.h"
 #include "kernel/instantiate.h"
+#include "kernel/for_each_fn.h"
+
+extern "C" bool lean_is_single_threaded();
+
+namespace lean {
+/* Reductions shared across declarations.
+
+   A type checker's caches die with the declaration it checks. A process checking many candidate
+   proofs of one statement against one environment reduces the same closed terms in every one:
+   measured on candidate corpora, nine in ten closed `whnf` and `infer_type` calls that miss a
+   declaration's own cache were computed for an earlier declaration. A shared environment, set by
+   `lean_kernel_set_shared_reduction_env`, enables process-wide caches of the reductions and types
+   of the terms every environment extending it agrees on: closed, without universe parameters or
+   metavariables, and with every constant in the shared environment, so nothing a later
+   declaration adds can be unfolded or typed through them: `environment.cpp` records the name of
+   every constant added once the sharing starts, and a term mentioning one is not shared. The
+   caches serve only a single-threaded process (`lean_set_single_threaded`), such as a forked
+   checker worker. */
+void shared_reductions_start();
+bool shared_reductions_added(name const & n);
+
+static bool g_shared_on = false;
+static expr_map<expr> * g_shared_whnf = nullptr;
+static expr_map<expr> * g_shared_infer[2] = {nullptr, nullptr};
+static size_t const g_shared_capacity = 1 << 19;
+
+static bool shared_reductions_on() { return g_shared_on && lean_is_single_threaded(); }
+
+/* Terms larger than this, as trees, are not shared: a whole proof term is mostly unique to its
+   declaration, and its reductions cost less than the lookups, while the closed types and
+   subterms that repeat across declarations stay well below it. */
+static unsigned const g_shared_max_nodes = 1 << 16;
+
+static bool shareable(unsigned size) { return size != 0 && size <= g_shared_max_nodes; }
+
+static void shared_insert(expr_map<expr> * m, expr const & e, expr const & r) {
+    if (m->size() >= g_shared_capacity) m->clear();
+    (*m)[e] = r;
+}
+
+extern "C" LEAN_EXPORT lean_object * lean_kernel_set_shared_reduction_env(lean_object *, lean_object *) {
+    if (!g_shared_whnf) {
+        g_shared_whnf = new expr_map<expr>();
+        g_shared_infer[0] = new expr_map<expr>();
+        g_shared_infer[1] = new expr_map<expr>();
+    }
+    g_shared_whnf->clear(); g_shared_infer[0]->clear(); g_shared_infer[1]->clear();
+    shared_reductions_start();
+    g_shared_on = true;
+    return lean_io_result_mk_ok(lean_box(0));
+}
+}
 #include "kernel/kernel_exception.h"
 #include "kernel/abstract.h"
 #include "kernel/replace_fn.h"
@@ -329,9 +381,17 @@ expr type_checker::infer_type_core(expr const & e, bool infer_only) {
     scope_rec_depth guard;
     check_system("type checker", /* do_check_interrupted */ true);
 
-    auto it = m_st->m_infer_type[infer_only].find(e);
-    if (it != m_st->m_infer_type[infer_only].end())
-        return it->second;
+    if (lean_object * cached = m_st->m_infer_type[infer_only].find(e))
+        return expr(cached, true);
+
+    bool share = shared_reductions_on() && shareable(shareable_size(e));
+    if (share) {
+        auto it = g_shared_infer[infer_only]->find(e);
+        if (it != g_shared_infer[infer_only]->end()) {
+            m_st->m_infer_type[infer_only].insert(e, it->second);
+            return it->second;
+        }
+    }
 
     expr r;
     switch (e.kind()) {
@@ -353,7 +413,8 @@ expr type_checker::infer_type_core(expr const & e, bool infer_only) {
     case expr_kind::Let:      r = infer_let(e, infer_only);            break;
     }
 
-    m_st->m_infer_type[infer_only].insert(mk_pair(e, r));
+    m_st->m_infer_type[infer_only].insert(e, r);
+    if (share) shared_insert(g_shared_infer[infer_only], e, r);
     return r;
 }
 
@@ -488,9 +549,8 @@ expr type_checker::whnf_core(expr const & e, bool cheap_rec, bool cheap_proj) {
     }
 
     // check cache
-    auto it = m_st->m_whnf_core.find(e);
-    if (it != m_st->m_whnf_core.end())
-        return it->second;
+    if (lean_object * cached = m_st->m_whnf_core.find(e))
+        return expr(cached, true);
 
     // do the actual work
     expr r;
@@ -545,7 +605,7 @@ expr type_checker::whnf_core(expr const & e, bool cheap_rec, bool cheap_proj) {
     }
 
     if (!cheap_rec && !cheap_proj) {
-        m_st->m_whnf_core.insert(mk_pair(e, r));
+        m_st->m_whnf_core.insert(e, r);
     }
     return r;
 }
@@ -571,11 +631,10 @@ optional<expr> type_checker::unfold_definition_core(expr const & e) {
                 m_diag->record_unfold(d->get_name());
             }
             if (len > 0) {
-                auto it = m_st->m_unfold.find(e);
-                if (it != m_st->m_unfold.end())
-                    return some_expr(it->second);
+                if (lean_object * cached = m_st->m_unfold.find(e))
+                    return some_expr(expr(cached, true));
                 expr result = instantiate_value_lparams(*d, us);
-                m_st->m_unfold.insert(mk_pair(e, result));
+                m_st->m_unfold.insert(e, result);
                 return some_expr(result);
             } else {
                 return some_expr(instantiate_value_lparams(*d, us));
@@ -703,6 +762,49 @@ optional<expr> type_checker::reduce_nat(expr const & e) {
 }
 
 /** \brief Put expression \c t in weak head normal form */
+/* The node count of a term the shared reduction caches may hold, or 0 if they may not: a term
+   with free variables, metavariables or universe parameters, or mentioning a constant added since
+   the sharing started, or larger than `g_shared_max_nodes`. Bottom-up and memoized by object for
+   the declaration, so inferring the types of every subterm of a large term stays linear. */
+unsigned type_checker::shareable_size(expr const & e) {
+    if (has_fvar(e) || has_mvar(e) || has_param_univ(e)) return 0;
+    auto it = m_st->m_share.find(e.raw());
+    if (it != m_st->m_share.end()) return it->second;
+    unsigned const over = g_shared_max_nodes + 1;
+    auto join = [&](unsigned a, unsigned b) -> unsigned {
+        if (a == 0 || b == 0) return 0;
+        unsigned n = a + b + 1;
+        return n > over ? over : n;
+    };
+    unsigned n = 1;
+    switch (e.kind()) {
+    case expr_kind::Const:
+        if (shared_reductions_added(const_name(e))) n = 0;
+        break;
+    case expr_kind::App:
+        n = join(shareable_size(app_fn(e)), shareable_size(app_arg(e)));
+        break;
+    case expr_kind::Lambda: case expr_kind::Pi:
+        n = join(shareable_size(binding_domain(e)), shareable_size(binding_body(e)));
+        break;
+    case expr_kind::Let:
+        n = join(join(shareable_size(let_type(e)), shareable_size(let_value(e))), shareable_size(let_body(e)));
+        break;
+    case expr_kind::MData:
+        n = shareable_size(mdata_expr(e));
+        if (n != 0 && n < over) n++;
+        break;
+    case expr_kind::Proj:
+        n = shareable_size(proj_expr(e));
+        if (n != 0 && n < over) n++;
+        break;
+    default:
+        break;
+    }
+    m_st->m_share.emplace(e.raw(), n);
+    return n;
+}
+
 expr type_checker::whnf(expr const & e) {
     // Do not cache easy cases
     switch (e.kind()) {
@@ -722,24 +824,35 @@ expr type_checker::whnf(expr const & e) {
     }
 
     // check cache
-    auto it = m_st->m_whnf.find(e);
-    if (it != m_st->m_whnf.end())
-        return it->second;
+    if (lean_object * cached = m_st->m_whnf.find(e))
+        return expr(cached, true);
 
+    bool share = shared_reductions_on() && shareable(shareable_size(e));
+    if (share) {
+        auto it = g_shared_whnf->find(e);
+        if (it != g_shared_whnf->end()) {
+            m_st->m_whnf.insert(e, it->second);
+            return it->second;
+        }
+    }
+
+    expr r = e;
     expr t = e;
     while (true) {
         expr t1 = whnf_core(t);
         if (auto v = reduce_nat(t1)) {
-            m_st->m_whnf.insert(mk_pair(e, *v));
-            return *v;
+            r = *v;
+            break;
         } else if (auto next_t = unfold_definition(t1)) {
             t = *next_t;
         } else {
-            auto r = t1;
-            m_st->m_whnf.insert(mk_pair(e, r));
-            return r;
+            r = t1;
+            break;
         }
     }
+    m_st->m_whnf.insert(e, r);
+    if (share) shared_insert(g_shared_whnf, e, r);
+    return r;
 }
 
 /** \brief Given lambda/Pi expressions \c t and \c s, return true iff \c t is def eq to \c s.
@@ -907,40 +1020,36 @@ lbool type_checker::is_def_eq_proof_irrel(expr const & t, expr const & s) {
 
 bool type_checker::failed_before(expr const & t, expr const & s) const {
     if (hash(t) < hash(s)) {
-        return m_st->m_failure.find(mk_pair(t, s)) != m_st->m_failure.end();
+        return m_st->m_failure.contains(t, s);
     } else if (hash(t) > hash(s)) {
-        return m_st->m_failure.find(mk_pair(s, t)) != m_st->m_failure.end();
+        return m_st->m_failure.contains(s, t);
     } else {
-        return
-            m_st->m_failure.find(mk_pair(t, s)) != m_st->m_failure.end() ||
-            m_st->m_failure.find(mk_pair(s, t)) != m_st->m_failure.end();
+        return m_st->m_failure.contains(t, s) || m_st->m_failure.contains(s, t);
     }
 }
 
 void type_checker::cache_failure(expr const & t, expr const & s) {
     if (hash(t) <= hash(s))
-        m_st->m_failure.insert(mk_pair(t, s));
+        m_st->m_failure.insert(t, s);
     else
-        m_st->m_failure.insert(mk_pair(s, t));
+        m_st->m_failure.insert(s, t);
 }
 
 bool type_checker::succeeded_before(expr const & t, expr const & s) const {
     if (hash(t) < hash(s)) {
-        return m_st->m_success.find(mk_pair(t, s)) != m_st->m_success.end();
+        return m_st->m_success.contains(t, s);
     } else if (hash(t) > hash(s)) {
-        return m_st->m_success.find(mk_pair(s, t)) != m_st->m_success.end();
+        return m_st->m_success.contains(s, t);
     } else {
-        return
-            m_st->m_success.find(mk_pair(t, s)) != m_st->m_success.end() ||
-            m_st->m_success.find(mk_pair(s, t)) != m_st->m_success.end();
+        return m_st->m_success.contains(t, s) || m_st->m_success.contains(s, t);
     }
 }
 
 void type_checker::cache_success(expr const & t, expr const & s) {
     if (hash(t) <= hash(s))
-        m_st->m_success.insert(mk_pair(t, s));
+        m_st->m_success.insert(t, s);
     else
-        m_st->m_success.insert(mk_pair(s, t));
+        m_st->m_success.insert(s, t);
 }
 
 /**

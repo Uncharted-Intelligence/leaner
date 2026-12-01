@@ -60,6 +60,7 @@ endif()
 set(
   RUNTIME_OBJS
   debug.cpp
+  turbo.c
   thread.cpp
   mpz.cpp
   utf8.cpp

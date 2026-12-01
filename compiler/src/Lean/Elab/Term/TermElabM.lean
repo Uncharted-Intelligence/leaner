@@ -2,6 +2,7 @@
 Copyright (c) 2019-2025 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Leonardo de Moura, Sebastian Ullrich
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 
@@ -762,7 +763,7 @@ def withoutModifyingElabMetaStateWithInfo (x : TermElabM α) : TermElabM α := d
   Execute `x` but discard changes performed to the state.
   However, the info trees and messages are not discarded. -/
 private def withoutModifyingStateWithInfoAndMessagesImpl (x : TermElabM α) : TermElabM α := do
-  let saved ← saveState
+  let saved ← Turbo.scopeSavedStates saveState
   try
     withSaveInfoContext x
   finally
@@ -1218,6 +1219,63 @@ Returns whether `className` has a `deriving` handler installed.
 def hasDerivingHandler (className : Name) : IO Bool := do
   return (← derivableRef.get).contains className
 
+/-- Instance problems whose last attempt was stuck, by metavariable id: the metavariable context
+depth and the instantiated type of that attempt. One bounded table per process, used with
+`synthInstance.stuckMemo`. -/
+builtin_initialize stuckInstancesRef : IO.Ref (MVarIdMap (Nat × Expr)) ← IO.mkRef {}
+
+/-- The free variables of `e` appended to `acc`, each once. -/
+private partial def fvarsOf (e : Expr) (acc : Array FVarId) : Array FVarId :=
+  if !e.hasFVar then acc else
+  match e with
+  | .fvar f => if acc.contains f then acc else acc.push f
+  | .app fn a => fvarsOf a (fvarsOf fn acc)
+  | .lam _ d b _ | .forallE _ d b _ => fvarsOf b (fvarsOf d acc)
+  | .letE _ t v b _ => fvarsOf b (fvarsOf v (fvarsOf t acc))
+  | .mdata _ b | .proj _ _ b => fvarsOf b acc
+  | _ => acc
+
+/-- Whether the local declarations an instance search for `type` can read mention no metavariable:
+those of the free variables of `type` and of the local instances, and transitively of their types
+and values. The other declarations of the context do not take part in the search. A declaration
+keeps the metavariables of its elaboration (the universe of `[CommRing R]`, assigned long ago), so
+they are instantiated first. -/
+private def dependenciesWithoutMVars (decl : MetavarDecl) (type : Expr) : TermElabM Bool := do
+  let mut todo := decl.localInstances.foldl (fun acc li => fvarsOf li.fvar acc) (fvarsOf type #[])
+  let mut i := 0
+  while h : i < todo.size do
+    let f := todo[i]
+    i := i + 1
+    let some d := decl.lctx.find? f | return false
+    let dType ← instantiateDeclExpr d.type
+    let dValue? ← d.value?.mapM fun v => instantiateDeclExpr v
+    if dType.hasMVar || dValue?.any (·.hasMVar) then return false
+    todo := fvarsOf dType todo
+    if let some v := dValue? then todo := fvarsOf v todo
+  return true
+
+/-- With `synthInstance.stuckMemo`, whether `instMVar : type` was already stuck at this depth with
+this very type, so that attempting it again cannot help.
+
+Every round of `synthesizeSyntheticMVars` retries each pending instance problem; in a long arithmetic
+expression every numeral's `OfNat ?α n` is attempted again and again while nothing it depends on has
+changed. A search gets stuck when it would have to assign a metavariable of an outer depth, which no
+local declaration it reads can spare it while none of them mentions a metavariable; the outcome is
+then a function of the instantiated type and the depth alone, so `rememberStuck` records such
+attempts and this skips their repetitions. Metavariable ids are only unique within a run, but a stale
+entry with the same type and depth describes an attempt that would be stuck as well. -/
+private def stuckUnchanged (instMVar : MVarId) (type : Expr) : TermElabM Bool := do
+  unless synthInstance.stuckMemo.get (← getOptions) do return false
+  let some (depth, prev) := (← stuckInstancesRef.get).get? instMVar | return false
+  unless depth == (← getMCtx).depth && prev == type do return false
+  dependenciesWithoutMVars (← instMVar.getDecl) type
+
+private def rememberStuck (instMVar : MVarId) (type : Expr) : TermElabM Unit := do
+  unless synthInstance.stuckMemo.get (← getOptions) do return
+  unless ← dependenciesWithoutMVars (← instMVar.getDecl) type do return
+  let depth := (← getMCtx).depth
+  stuckInstancesRef.modify fun m => (if m.size < 4096 then m else {}).insert instMVar (depth, type)
+
 /--
   Try to synthesize metavariable using type class resolution.
   This method assumes the local context and local instances of `instMVar` coincide
@@ -1234,6 +1292,7 @@ def synthesizeInstMVarCore (instMVar : MVarId) (maxResultSize? : Option Nat := n
   let instMVarDecl ← getMVarDecl instMVar
   let type := instMVarDecl.type
   let type ← instantiateMVars type
+  if ← stuckUnchanged instMVar type then return false
   let result ← trySynthInstance type maxResultSize?
   match result with
   | LOption.some val =>
@@ -1271,7 +1330,9 @@ def synthesizeInstMVarCore (instMVar : MVarId) (maxResultSize? : Option Nat := n
       unless (← isDefEq (mkMVar instMVar) val) do
         throwError "failed to assign synthesized type class instance{indentExpr val}{extraErrorMsg}"
     return true
-  | .undef => return false -- we will try later
+  | .undef =>
+    rememberStuck instMVar type
+    return false -- we will try later
   | .none  =>
     if (← read).ignoreTCFailures then
       return false
@@ -1358,12 +1419,35 @@ private def mkSyntheticSorryFor (expectedType? : Option Expr) : TermElabM Expr :
     | some expectedType => pure expectedType
   mkLabeledSorry expectedType (synthetic := true) (unique := false)
 
+/-- The messages of the command `stopAfterLoggedError` stopped. -/
+builtin_initialize stoppedMessagesRef : IO.Ref (Option MessageLog) ← IO.mkRef none
+
+/-- `log` up to its first error, which is what a command stopped there reports. -/
+def throughFirstError (log : MessageLog) : MessageLog :=
+  let all := log.reported.toArray ++ log.unreported.toArray
+  match all.findIdx? (·.severity == .error) with
+  | some i => { log with reported := {}, unreported := (all.extract 0 (i + 1)).foldl (·.push ·) {} }
+  | none => log
+
+/--
+Ends a command in stop mode (`Turbo.stopMode`) once an error is logged that nothing can discard: no state saved
+before it is left to restore (`Turbo.savedStates`), so the candidate is rejected whatever follows. Called where
+an error has just been logged with recovery on, and where a scope of saved states ends. An interrupt passes
+through every handler, which do not run on it.
+-/
+def stopAfterLoggedError : TermElabM Unit := do
+  unless ← Turbo.stopMode do return
+  unless (← Turbo.savedStates) == 0 && (← MonadLog.hasErrors) do return
+  stoppedMessagesRef.set (some (throughFirstError (← Core.getMessageLog)))
+  throw <| .internal interruptExceptionId
+
 /--
   Log the given exception, and create a synthetic sorry for representing the failed
   elaboration step with exception `ex`.
 -/
 def exceptionToSorry (ex : Exception) (expectedType? : Option Expr) : TermElabM Expr := do
   logException ex
+  stopAfterLoggedError
   mkSyntheticSorryFor expectedType?
 
 /-- If `mayPostpone == true`, throw `Exception.postpone`. -/
@@ -1689,11 +1773,15 @@ private def elabUsingElabFnsAux (s : SavedState) (stx : Syntax) (expectedType? :
       | _ => throw ex
 
 private def elabUsingElabFns (stx : Syntax) (expectedType? : Option Expr) (catchExPostpone : Bool) : TermElabM Expr := do
-  let s ← saveState
-  let k := stx.getKind
-  match termElabAttribute.getEntries (← getEnv) k with
-  | []      => throwError "elaboration function for `{k}` has not been implemented{indentD stx}"
-  | elabFns => elabUsingElabFnsAux s stx expectedType? catchExPostpone elabFns
+  -- `s` is restored when the term postpones or another elaborator takes over, with what its subterms logged.
+  let e ← Turbo.scopeSavedStates do
+    let s ← saveState
+    let k := stx.getKind
+    match termElabAttribute.getEntries (← getEnv) k with
+    | []      => throwError "elaboration function for `{k}` has not been implemented{indentD stx}"
+    | elabFns => elabUsingElabFnsAux s stx expectedType? catchExPostpone elabFns
+  stopAfterLoggedError
+  return e
 
 instance : MonadMacroAdapter TermElabM where
   getNextMacroScope := return (← getThe Core.State).nextMacroScope

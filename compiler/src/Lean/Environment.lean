@@ -2,10 +2,12 @@
 Copyright (c) 2019 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 
 prelude
+import all Std.Data.DHashMap.Internal.Defs
 public import Init.Data.Array.BinSearch
 public import Init.Data.Stream
 public import Init.System.Promise
@@ -1765,6 +1767,30 @@ unsafe def registerPersistentEnvExtensionUnsafe {α β σ : Type} [Inhabited σ]
 opaque registerPersistentEnvExtension {α β σ : Type} [Inhabited σ] (descr : PersistentEnvExtensionDescr α β σ) : IO (PersistentEnvExtension α β σ)
 
 /--
+Objects to compact before the module data itself, in this order: the constant names, the types and
+values of all constants, and the payloads of the extension entries. The names, the `ConstantInfo`
+objects and the extension entry tables then each end up contiguous in the file instead of
+interleaved with expression trees, so importing the module touches few of its pages while indexing
+the constants and distributing the entries.
+-/
+private unsafe def compactionPreludeUnsafe (data : ModuleData) : Array NonScalar := Id.run do
+  let mut objs : Array NonScalar :=
+    Array.emptyWithCapacity (3 * data.constants.size + data.entries.size)
+  for n in data.constNames do
+    objs := objs.push (unsafeCast n)
+  for c in data.constants do
+    objs := objs.push (unsafeCast c.type)
+    if let some v := c.value? (allowOpaque := true) then
+      objs := objs.push (unsafeCast v)
+  for (_, entries) in data.entries do
+    for e in entries do
+      objs := objs.push (unsafeCast e)
+  return objs
+
+@[implemented_by compactionPreludeUnsafe]
+private opaque compactionPrelude (data : ModuleData) : Array NonScalar
+
+/--
 Stores each given module data in the respective file name. Objects shared with prior parts are not
 duplicated. Thus the data cannot be loaded with individual `readModuleData` calls but must loaded by
 passing (a prefix of) the file names to `readModuleDataParts`. `mod` is used to determine an
@@ -1774,7 +1800,7 @@ def saveModuleDataParts (mod : Name) (parts : Array (System.FilePath × ModuleDa
   let mut cs : Option Compactor := none
   for h : i in [:parts.size] do
     let (fname, data) := parts[i]
-    cs := some (← unsafe CompactedRegion.save fname mod data #[] cs)
+    cs := some (← unsafe CompactedRegion.saveOrdered fname mod data #[] cs (first := compactionPrelude data))
 
 /--
 Loads the module data from the given file names. The files must be (a prefix of) the result of a
@@ -1791,7 +1817,7 @@ def readModuleDataParts (fnames : Array System.FilePath) :
   return result
 
 def saveModuleData (fname : System.FilePath) (mod : Name) (data : ModuleData) : IO Unit := do
-  let _ ← unsafe CompactedRegion.save fname mod data #[] none
+  let _ ← unsafe CompactedRegion.saveOrdered fname mod data #[] none (first := compactionPrelude data)
 
 def readModuleData (fname : @& System.FilePath) : IO (ModuleData × CompactedRegion) :=
   unsafe CompactedRegion.read fname #[]
@@ -1923,30 +1949,32 @@ We only consider extensions starting with index `>= startingAt`.
 -/
 def mkExtNameMap (startingAt : Nat) : IO (Std.HashMap Name Nat) := do
   let descrs ← persistentEnvExtensionsRef.get
-  let mut result := {}
+  if startingAt ≥ descrs.size then return {}
+  let mut result := Std.HashMap.emptyWithCapacity (descrs.size - startingAt)
   for h : i in startingAt...descrs.size do
     let descr := descrs[i]
     result := result.insert descr.name i
   return result
 
 private def setImportedEntries (states : Array EnvExtensionState) (mods : Array ModuleData)
-    (startingAt : Nat := 0) : IO (Array EnvExtensionState) := do
-  let mut states := states
+    (startingAt : Nat := 0) (extNameIdx? : Option (Std.HashMap Name Nat) := none) :
+    IO (Array EnvExtensionState) := do
   let extDescrs ← persistentEnvExtensionsRef.get
-  /- For extensions starting at `startingAt`, ensure their `importedEntries` array have size `mods.size`. -/
-  for extDescr in extDescrs[startingAt...*] do
-    -- safety: as in `modifyState`
-    states := unsafe extDescr.toEnvExtension.modifyStateImpl states fun s =>
-      { s with importedEntries := .replicate mods.size #[] }
-  /- For each module `mod`, and `mod.entries`, if the extension name is one of the extensions after `startingAt`, set `entries` -/
-  let extNameIdx ← mkExtNameMap startingAt
+  if startingAt ≥ extDescrs.size then return states
+  let emptyEntries := Array.replicate mods.size (#[] : Array EnvExtensionEntry)
+  let mut imported := Array.replicate extDescrs.size emptyEntries
+  let extNameIdx ← match extNameIdx? with
+    | some idx => pure idx
+    | none => mkExtNameMap startingAt
   for h : modIdx in *...mods.size do
-    let mod := mods[modIdx]
-    for (extName, entries) in mod.entries do
+    for (extName, entries) in mods[modIdx].entries do
       if let some entryIdx := extNameIdx[extName]? then
-        -- safety: as in `modifyState`
-        states := unsafe extDescrs[entryIdx]!.toEnvExtension.modifyStateImpl states fun s =>
-          { s with importedEntries := s.importedEntries.set! modIdx entries }
+        imported := imported.modify entryIdx (·.set! modIdx entries)
+  let mut states := states
+  for h : idx in startingAt...extDescrs.size do
+    -- safety: as in `modifyState`
+    states := unsafe extDescrs[idx].toEnvExtension.modifyStateImpl states fun s =>
+      { s with importedEntries := imported[idx]! }
   return states
 
 set_option compiler.ignoreBorrowAnnotation true in
@@ -2076,11 +2104,22 @@ abbrev ImportStateM := StateRefT ImportState IO
 @[inline] nonrec def ImportStateM.run (x : ImportStateM α) (s : ImportState := default) : IO (α × ImportState) :=
   x.run s
 
-private def readModuleDataPartsOfMod (mod : Name) : IO (Array (ModuleData × CompactedRegion)) := do
-  let mFile ← findOLean mod
-  unless (← mFile.pathExists) do
-    throw <| IO.userError s!"object file '{mFile}' of module {mod} does not exist"
-  let main ← unsafe CompactedRegion.read (α := ModuleData) mFile #[]
+/--
+Reads a compacted region, returning `none` if the file does not exist. Probing with the read itself
+saves one filesystem lookup per artifact compared to a separate existence check.
+-/
+private def readRegionIfExists (fname : System.FilePath) (deps : Array CompactedRegion) :
+    IO (Option (ModuleData × CompactedRegion)) := do
+  try
+    return some (← unsafe CompactedRegion.read (α := ModuleData) fname deps)
+  catch
+    | .noFileOrDirectory .. => return none
+    | e => throw e
+
+private def readModuleDataPartsOfMod (mod : Name) (mFile : System.FilePath) :
+    IO (Array (ModuleData × CompactedRegion)) := do
+  let some main ← readRegionIfExists mFile #[]
+    | throw <| IO.userError s!"object file '{mFile}' of module {mod} does not exist"
   if !main.1.isModule then
     return #[main]
   -- Opportunistically load all available parts.
@@ -2091,19 +2130,28 @@ private def readModuleDataPartsOfMod (mod : Name) : IO (Array (ModuleData × Com
   let priv ← unsafe CompactedRegion.read (α := ModuleData) pFile #[main.2, server.2]
   return #[main, server, priv]
 
-private def readIRPartsOfMod (mod : Name) : IO (Array (ModuleData × CompactedRegion)) := do
-  let mFile ← findOLean mod
+private def readIRPartsOfMod (mFile : System.FilePath) : IO (Array (ModuleData × CompactedRegion)) := do
   let irSigFile := mFile.withExtension "ir.sig"
   -- TODO: we don't (necessarily) know whether the module is a `module` or not, but file existence
   -- checks are not great in the face of module-ness changes
-  unless (← irSigFile.pathExists) do
-    return #[]
-  let irSig ← unsafe CompactedRegion.read (α := ModuleData) irSigFile #[]
+  let some irSig ← readRegionIfExists irSigFile #[] | return #[]
   -- Opportunistically load all available parts.
   -- Necessary because the import level may be upgraded a later import.
   let irFile := mFile.withExtension "ir"
   let ir ← unsafe CompactedRegion.read (α := ModuleData) irFile #[irSig.2]
   return #[irSig, ir]
+
+-- Package selection is stable during one import traversal; keep the cache local so later
+-- imports see changes to the search path or package directories.
+private def findOLeanCached (roots : IO.Ref (Std.HashMap Name System.FilePath))
+    (mod : Name) : IO System.FilePath := do
+  let pkg := mod.getRoot
+  let suffix := mod.replacePrefix pkg .anonymous
+  if let some root := (← roots.get)[pkg]? then
+    return modToFilePath root suffix "olean"
+  let root := (← findOLean pkg).withExtension ""
+  roots.modify (·.insert pkg root)
+  return modToFilePath root suffix "olean"
 
 partial def importModulesCore
     (imports : Array Import) (globalLevel : OLeanLevel := .private)
@@ -2112,7 +2160,9 @@ partial def importModulesCore
     -- on imports
     (loadIRSig : Bool := false) :
     ImportStateM Unit := do
-  go imports (importAll := true) (isExported := isExported) (needsData := true) (needsIRTrans := false)
+  let roots ← IO.mkRef ({} : Std.HashMap Name System.FilePath)
+  go (findOLeanCached roots) imports (importAll := true) (isExported := isExported)
+    (needsData := true) (needsIRTrans := false)
   if globalLevel < .private then
     for i in imports do
       if let some mod := (← get).moduleNameMap[i.module]?.bind (·.mainModule?) then
@@ -2175,7 +2225,8 @@ When neither `needsIR(A)` nor `A != none` is true, the module is not visited at 
 the module map.
 -/
 where
-  go (imports : Array Import) (importAll isExported needsData needsIRTrans : Bool) := do
+  go (resolve : Name → IO System.FilePath) (imports : Array Import)
+      (importAll isExported needsData needsIRTrans : Bool) := do
     for i in imports do
       -- `B > none`?
       let needsData := needsData && (i.isExported || importAll)
@@ -2199,7 +2250,7 @@ where
 
       let goRec mod := do
         if let some mod := mod.mainModule? then
-          go (importAll := importAll) (isExported := isExported) (needsData := needsData) (needsIRTrans := needsIRTrans) mod.imports
+          go resolve (importAll := importAll) (isExported := isExported) (needsData := needsData) (needsIRTrans := needsIRTrans) mod.imports
 
       if let some mod := (← get).moduleNameMap[i.module]? then
         -- when module is already imported, bump flags
@@ -2209,8 +2260,8 @@ where
         let needsIRTrans := needsIRTrans || mod.needsIRTrans
         let needsIR := needsIRTrans || importAll || (loadIRSig && needsData)
         let irPhases := if irPhases == mod.irPhases then irPhases else .all
-        let parts ← if needsData && mod.parts.isEmpty then loadData i else pure mod.parts
-        let irParts ← if needsIR && mod.irParts.isEmpty then loadIR i else pure mod.irParts
+        let parts ← if needsData && mod.parts.isEmpty then loadData resolve i else pure mod.parts
+        let irParts ← if needsIR && mod.irParts.isEmpty then loadIR resolve i else pure mod.irParts
         if importAll != mod.importAll || isExported != mod.isExported ||
             needsIRTrans != mod.needsIRTrans || needsData != mod.hasData || irPhases != mod.irPhases then
           modify fun s => { s with moduleNameMap := s.moduleNameMap.insert i.module { mod with
@@ -2220,8 +2271,8 @@ where
         continue
 
       -- newly discovered module
-      let parts ← if needsData then loadData i else pure #[]
-      let irParts ← if needsIR then loadIR i else pure #[]
+      let parts ← if needsData then loadData resolve i else pure #[]
+      let irParts ← if needsIR then loadIR resolve i else pure #[]
       let mod := { i with importAll, isExported, irPhases, parts, irParts, needsIRTrans, hasData := needsData }
       goRec mod
       modify fun s => { s with
@@ -2229,22 +2280,22 @@ where
         moduleNames := s.moduleNames.push i.module
       }
   -- .olean + .olean.server (optional) + .olean.private (optional)
-  loadData i := do
+  loadData resolve i := do
     if let some arts := arts.find? i.module then
       -- Opportunistically load all available parts.
       -- Producer (e.g., Lake) should limit parts to the proper import level.
       let fnames := arts.oleanParts (inServer := globalLevel ≥ .server)
       readModuleDataParts fnames
     else
-      readModuleDataPartsOfMod i.module
+      readModuleDataPartsOfMod i.module (← resolve i.module)
   -- .ir.sig + .ir (optional)
-  loadIR i := do
+  loadIR resolve i := do
     if let some arts := arts.find? i.module then
       -- Opportunistically load all available parts.
       -- Producer (e.g., Lake) should limit parts to the proper import level.
       readModuleDataParts arts.irParts
     else
-      readIRPartsOfMod i.module
+      readIRPartsOfMod (← resolve i.module)
 
 /--
 Returns `true` if `cinfo₁` and `cinfo₂` represent the same theorem/axiom, with `cinfo₁` potentially
@@ -2300,17 +2351,12 @@ where
       p := body
     p.isProp
 
-/--
-Constructs environment from `importModulesCore` results.
+private structure ImportConstantMaps where
+  indices : Std.HashMap Name ModuleIdx
+  constants : Std.HashMap Name ConstantInfo
 
-See also `importModules` for parameter documentation.
--/
-def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (trustLevel : UInt32 := 0)
-    (leakEnv loadExts : Bool) (level := OLeanLevel.private) (isModule := level != .private)
-    -- If true, prefer loading `.ir.sig` over `.ir` unless `import all`ed; used by leanir
-    (loadIRSig := false) :
-    IO Environment := do
-  let modules := s.moduleNames.filterMap (s.moduleNameMap[·]?)
+private def importDataArrays (modules : Array ImportedModule) (loadIRSig : Bool) :
+    IO (Array ModuleData × Array ModuleData) := do
   let moduleData ← modules.mapM fun mod => do
     let some data := mod.mainModule? |
       throw <| IO.userError s!"missing data file for module {mod.module}"
@@ -2319,45 +2365,112 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
     let some data := mod.irData? loadIRSig |
       throw <| IO.userError s!"missing IR data file for module {mod.module}"
     return data
+  return (moduleData, irData)
+
+private def importConstantCounts (moduleData irData : Array ModuleData) : Nat × Nat := Id.run do
   let numPrivateConsts := moduleData.foldl (init := 0) fun numPrivateConsts data =>
     numPrivateConsts + data.constants.size
   let numExtraConsts := irData.foldl (init := 0) fun numExtraConsts data =>
     numExtraConsts + data.extraConstNames.size
-  let numPublicConsts := modules.foldl (init := 0) fun numPublicConsts mod => Id.run do
-    if !mod.isExported then numPublicConsts else
-      let some data := mod.publicModule? | numPublicConsts
-      numPublicConsts + data.constants.size
-  let mut const2ModIdx : Std.HashMap Name ModuleIdx := Std.HashMap.emptyWithCapacity (capacity := numPrivateConsts + numExtraConsts)
-  let mut privateConstantMap : Std.HashMap Name ConstantInfo := Std.HashMap.emptyWithCapacity (capacity := numPrivateConsts)
-  let mut publicConstantMap : Std.HashMap Name ConstantInfo := Std.HashMap.emptyWithCapacity (capacity := numPublicConsts)
-  for h : modIdx in *...moduleData.size do
+  return (numPrivateConsts, numExtraConsts)
+
+private def emptyImportConstantMaps (numPrivateConsts numExtraConsts : Nat) : ImportConstantMaps :=
+  { indices := Std.HashMap.emptyWithCapacity (capacity := numPrivateConsts + numExtraConsts)
+    constants := Std.HashMap.emptyWithCapacity (capacity := numPrivateConsts) }
+
+/-- Insert in ordinary module order, preserving the first declaring module index and
+Lean's duplicate theorem/axiom resolution. Both complete and incremental imports use this loop. -/
+private def appendImportConstants (s : ImportState) (moduleData irData : Array ModuleData)
+    (start : Nat) (maps : ImportConstantMaps) : IO ImportConstantMaps := do
+  let mut const2ModIdx := maps.indices
+  let mut privateConstantMap := maps.constants
+  for h : modIdx in start...moduleData.size do
     let data := moduleData[modIdx]
     for cname in data.constNames, cinfo in data.constants do
-      match privateConstantMap.getThenInsertIfNew? cname cinfo with
-      | (cinfoPrev?, constantMap') =>
-        privateConstantMap := constantMap'
-        if let some cinfoPrev := cinfoPrev? then
-          -- Recall that the map has not been modified when `cinfoPrev? = some _`.
-          if subsumesInfo privateConstantMap cinfo cinfoPrev then
-            privateConstantMap := privateConstantMap.insert cname cinfo
-          else if !subsumesInfo privateConstantMap cinfoPrev cinfo then
-            throwAlreadyImported s const2ModIdx modIdx cname
+      -- Duplicates are rare; detecting them through the size avoids allocating a result pair
+      -- for every imported constant.
+      let numConsts := privateConstantMap.size
+      privateConstantMap := privateConstantMap.insertIfNew cname cinfo
+      if privateConstantMap.size == numConsts then
+        -- Recall that the map has not been modified in this case.
+        let some cinfoPrev := privateConstantMap[cname]?
+          | throw <| IO.userError s!"import {s.moduleNames[modIdx]!} failed, lost constant '{cname}'"
+        if subsumesInfo privateConstantMap cinfo cinfoPrev then
+          privateConstantMap := privateConstantMap.insert cname cinfo
+        else if !subsumesInfo privateConstantMap cinfoPrev cinfo then
+          throwAlreadyImported s const2ModIdx modIdx cname
       const2ModIdx := const2ModIdx.insertIfNew cname modIdx
     if let some data := irData[modIdx]? then
       for cname in data.extraConstNames do
         const2ModIdx := const2ModIdx.insertIfNew cname modIdx
 
+  return { indices := const2ModIdx, constants := privateConstantMap }
+
+/-- Imported constants for an ordered prefix of a legacy source header. The captured
+module records also keep their mapped regions alive through the retained traversal. -/
+structure ImportPrefixAssembly where
+  private mk ::
+  private traversal : ImportState
+  private moduleData : Array ModuleData
+  private irData : Array ModuleData
+  private maps : ImportConstantMaps
+
+/-- Assemble the legacy prefix's constant tables before forking. Extension state and
+user initializers remain per-file operations in `finalizeImport`. -/
+def prepareImportPrefixAssembly (s : ImportState) : IO ImportPrefixAssembly := do
+  let modules : Array ImportedModule := s.moduleNames.filterMap (s.moduleNameMap[·]?)
+  let (moduleData, irData) ← importDataArrays modules false
+  let (numConsts, numExtra) := importConstantCounts moduleData irData
+  let maps ← appendImportConstants s moduleData irData 0 (emptyImportConstantMaps numConsts numExtra)
+  return ⟨s, moduleData, irData, maps⟩
+
+private def ImportPrefixAssembly.matches (self : ImportPrefixAssembly) (s : ImportState)
+    (moduleData irData : Array ModuleData) (numConsts numExtra : Nat) : Bool := Id.run do
+  -- Environment consumers can observe hash-table iteration order. Require the
+  -- same initial bucket counts a full import would have used; growing the table
+  -- would reinsert the old buckets, changing iteration order for collisions.
+  let buckets := fun n => (Std.DHashMap.Internal.numBucketsForCapacity n).nextPowerOfTwo
+  unless self.maps.constants.inner.inner.buckets.size == buckets numConsts &&
+      self.maps.indices.inner.inner.buckets.size == buckets (numConsts + numExtra) do return false
+  let n := self.traversal.moduleNames.size
+  unless n ≤ s.moduleNames.size && n ≤ moduleData.size && n ≤ irData.size do return false
+  for i in [:n] do
+    -- The same loaded records guarantee identical constant values and IR extra names.
+    -- A visibility promotion, changed module order, or reload falls back to full assembly.
+    unless self.traversal.moduleNames[i]! == s.moduleNames[i]! &&
+        (unsafe ptrEq self.moduleData[i]! moduleData[i]!) &&
+        (unsafe ptrEq self.irData[i]! irData[i]!) do return false
+  return true
+
+private def finalizeImportCore (s : ImportState) (imports : Array Import) (opts : Options) (trustLevel : UInt32)
+    (leakEnv loadExts : Bool) (level : OLeanLevel) (isModule loadIRSig : Bool)
+    (assembly? : Option ImportPrefixAssembly) (onReuse : IO Unit) : IO Environment := do
+  let modules : Array ImportedModule := s.moduleNames.filterMap (s.moduleNameMap[·]?)
+  let (moduleData, irData) ← importDataArrays modules loadIRSig
+  let (numConsts, numExtra) := importConstantCounts moduleData irData
+  let assembly? := assembly?.filter fun a => level == OLeanLevel.private && !isModule &&
+    !loadIRSig && a.matches s moduleData irData numConsts numExtra
+  let (start, initialMaps) ← match assembly? with
+    | some a => do onReuse; pure (a.traversal.moduleNames.size, a.maps)
+    | none => pure (0, emptyImportConstantMaps numConsts numExtra)
+  let ⟨const2ModIdx, privateConstantMap⟩ ← appendImportConstants s moduleData irData start initialMaps
+  let numPublicConsts := modules.foldl (init := 0) fun numPublicConsts mod => Id.run do
+    if !mod.isExported then numPublicConsts else
+      let some data := mod.publicModule? | numPublicConsts
+      numPublicConsts + data.constants.size
+  let mut publicConstantMap : Std.HashMap Name ConstantInfo := Std.HashMap.emptyWithCapacity (capacity := numPublicConsts)
   if isModule then
     for mod in modules.filter (·.isExported) do
       let some data := mod.publicModule? | continue
       for cname in data.constNames, cinfo in data.constants do
-        match publicConstantMap.getThenInsertIfNew? cname cinfo with
-        | (cinfoPrev?, constantMap') =>
-          publicConstantMap := constantMap'
-          if let some cinfoPrev := cinfoPrev? then
-            if subsumesInfo publicConstantMap cinfo cinfoPrev then
-              publicConstantMap := publicConstantMap.insert cname cinfo
-            -- no need to check for duplicates again, `privateConstMap` should be a superset
+        let numConsts := publicConstantMap.size
+        publicConstantMap := publicConstantMap.insertIfNew cname cinfo
+        if publicConstantMap.size == numConsts then
+          let some cinfoPrev := publicConstantMap[cname]?
+            | throw <| IO.userError s!"import {mod.module} failed, lost constant '{cname}'"
+          if subsumesInfo publicConstantMap cinfo cinfoPrev then
+            publicConstantMap := publicConstantMap.insert cname cinfo
+          -- no need to check for duplicates again, `privateConstMap` should be a superset
 
   let exts ← mkInitialExtensionStates
   let privateConstants : ConstMap := SMap.fromHashMap privateConstantMap false
@@ -2374,18 +2487,27 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
   }
   let publicConstants : ConstMap := SMap.fromHashMap publicConstantMap false
   let publicBase := { privateBase with constants := publicConstants, header.regions := #[] }
-  let extensions ← setImportedEntries privateBase.extensions moduleData
-  -- fall back to basic data when not in server
-  let serverData := modules.mapIdx (fun idx mod => mod.serverData? level |>.getD moduleData[idx]!)
+  -- No extension initializers run between these three table constructions. Keep the map local
+  -- to this import; finalization may register more extensions and must build a fresh suffix map.
+  let extNameIdx ← mkExtNameMap 0
+  let extensions ← setImportedEntries privateBase.extensions moduleData (extNameIdx? := some extNameIdx)
+  let serverBaseExts ←
+    -- These import modes select the same data in `mainModule?` and `serverData?`.
+    if modules.all (fun mod =>
+        if mod.hasData then level == .exported || mod.importAll else mod.parts.isEmpty) then
+      pure extensions
+    else
+      let serverData := modules.mapIdx (fun idx mod => mod.serverData? level |>.getD moduleData[idx]!)
+      setImportedEntries extensions serverData (extNameIdx? := some extNameIdx)
   let privateBase := { privateBase with
     extensions
-    irBaseExts := (← setImportedEntries privateBase.extensions irData)
+    irBaseExts := (← setImportedEntries privateBase.extensions irData (extNameIdx? := some extNameIdx))
   }
   let mut env : Environment := {
     base.private := privateBase
     base.public  := publicBase
     importRealizationCtx? := none
-    serverBaseExts := (← setImportedEntries privateBase.extensions serverData)
+    serverBaseExts
   }
   if leakEnv then
     /- Mark persistent a first time before `finalizePersistentExtensions`, which
@@ -2418,6 +2540,25 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
   } }
 
 /--
+Constructs environment from `importModulesCore` results.
+
+See also `importModules` for parameter documentation.
+-/
+def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (trustLevel : UInt32 := 0)
+    (leakEnv loadExts : Bool) (level := OLeanLevel.private) (isModule := level != .private)
+    -- If true, prefer loading `.ir.sig` over `.ir` unless `import all`ed; used by leanir
+    (loadIRSig := false) :
+    IO Environment :=
+  finalizeImportCore s imports opts trustLevel leakEnv loadExts level isModule loadIRSig none (pure ())
+
+/-- Finalize a legacy source file after extending its import traversal from an assembled
+prefix. All environment extension tables and initializers are built for the complete file. -/
+def finalizeImportWithPrefix (assembly : ImportPrefixAssembly) (s : ImportState)
+    (imports : Array Import) (opts : Options) (trustLevel : UInt32)
+    (onReuse : IO Unit := pure ()) : IO Environment :=
+  finalizeImportCore s imports opts trustLevel true true .private false false (some assembly) onReuse
+
+/--
 Creates environment object from given imports.
 
 If `leakEnv` is true, we mark the environment as persistent, which means it will not be freed. We
@@ -2445,8 +2586,9 @@ def importModules (imports : Array Import) (opts : Options) (trustLevel : UInt32
       throw <| IO.userError "import failed, trying to import module with anonymous name"
   withImporting do
     plugins.forM fun {path, initFn?} => Lean.loadPlugin path initFn?
-    let (_, s) ← importModulesCore (globalLevel := level) imports arts |>.run
-    finalizeImport (leakEnv := leakEnv) (loadExts := loadExts) (level := level)
+    let (_, s) ← profileitIO "import traversal" opts <|
+      importModulesCore (globalLevel := level) imports arts |>.run
+    profileitIO "import finalization" opts <| finalizeImport (leakEnv := leakEnv) (loadExts := loadExts) (level := level)
       s imports opts trustLevel
 
 /--
@@ -2640,6 +2782,10 @@ def hasUnsafe (env : Environment) (e : Expr) : Bool :=
     | _ => false;
   c?.isSome
 
+/-- While held, this thread does not see a `--turbo` worker's cancellation or deadline; plain `lean` has
+neither. -/
+@[extern "lean_turbo_hold"] private opaque turboHold (on : Bool) : BaseIO Unit
+
 /-- Plumbing function for `Lean.Meta.realizeValue`; see documentation there. -/
 def realizeValue [BEq α] [Hashable α] [TypeName α] (env : Environment) (forConst : Name) (key : α)
     (realize : Environment → Options → BaseIO Dynamic) : IO Dynamic := do
@@ -2689,7 +2835,11 @@ def realizeValue [BEq α] [Hashable α] [TypeName α] (env : Environment) (forCo
         localRealizationCtxMap := realizeEnv.localRealizationCtxMap.insert forConst ctx
         importRealizationCtx? := env.importRealizationCtx?
       }
+      -- The outcome is kept for every later use in the process, an exception included: a worker's
+      -- cancellation or deadline, which stops one request, must not become the outcome.
+      turboHold true
       let res ← realize realizeEnv ctx.opts
+      turboHold false
       prom.resolve res
       pure res)
   IO.setNumHeartbeats heartbeats

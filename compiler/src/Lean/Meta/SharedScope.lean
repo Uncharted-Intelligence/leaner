@@ -1,0 +1,378 @@
+/-
+Copyright (c) 2026 Uncharted Intelligence. All rights reserved.
+Released under Apache 2.0 license as described in the file LICENSE.
+-/
+module
+
+prelude
+public import Lean.Meta.Basic
+public import Lean.Meta.AbstractMVars
+import Init.While
+
+public section
+
+/-!
+# Shared scopes
+
+A `MetaM` run's caches die with it. A batch checker that elaborates many candidate proofs against one
+environment poses the same closed instance problems and checks the same closed definitional
+equalities in every run. A shared scope keeps, for the process, the answers every run over the
+scope's environment agrees on, keyed by the problem with the free variables of its support
+abstracted positionally, so that runs over the same binders share whatever free variable ids their
+binders got. The scope's guards watch the environment states the answers depend on; a run whose
+states differ, having added an instance or changed what unfolds, is on its own.
+`Lean.Meta.SynthInstance` shares instance answers and `Lean.Meta.ExprDefEq` definitional equalities
+through it; the checker registers one scope per warm environment.
+-/
+
+namespace Lean.Meta
+
+register_builtin_option synthInstance.sharedScope : Nat := {
+  defValue := 0
+  descr := "id of a shared instance-problem scope (`Lean.Meta.registerSharedSynthInstanceScope`), 0 for none; runs in one scope share the answers to the closed instance problems they pose"
+}
+
+register_builtin_option synthInstance.sharedDefEqWorkAdmission : Bool := {
+  defValue := false
+  descr := "only prepare shared definitional equality keys for comparisons observed to be expensive"
+}
+
+/-- The address of an environment extension's state object, which only changes when the state
+does: the scope holding `env` keeps every state of `env` alive, so an address is never reused
+while it is compared. -/
+private unsafe def stateAddrUnsafe {σ : Type} (s : σ) : USize := ptrAddrUnsafe s
+
+@[implemented_by stateAddrUnsafe]
+def stateAddr {σ : Type} (s : σ) : USize := 0
+
+@[extern "lean_turbo_expr_scope_fvars"]
+private opaque collectScopeFVars (e : @& Expr) (acc : Array FVarId) : Array FVarId
+
+/-- The free variables of `e` appended to `acc`, each once, in traversal order. -/
+def fvarsOf (e : Expr) (acc : Array FVarId) : Array FVarId :=
+  if !e.hasFVar then acc else
+  match e with
+  | .fvar f => if acc.contains f then acc else acc.push f
+  | _ => collectScopeFVars e acc
+
+/-- Options held by a shared answer. Equal option objects take a constant-time identity path;
+otherwise compare every option. Options are deliberately omitted from hashing: their equality
+still separates entries, without traversing the option map on each lookup. Holding the values in
+the key keeps their addresses valid for the identity shortcut. -/
+structure SharedCacheOptions where
+  value : Options
+
+private unsafe def sharedCacheOptionsBEqFast (a b : @& SharedCacheOptions) : Bool :=
+  ptrEq a.value b.value || a.value == b.value
+
+@[implemented_by sharedCacheOptionsBEqFast]
+def sharedCacheOptionsBEq (a b : @& SharedCacheOptions) : Bool :=
+  a.value == b.value
+
+instance : BEq SharedCacheOptions := ⟨sharedCacheOptionsBEq⟩
+
+instance : Hashable SharedCacheOptions where
+  hash _ := 0
+
+/-- The last options asked for and their representative, and all representatives so far. Runs commonly
+build equal options separately: giving keys the same object keeps comparing them to the identity
+path. Holding the options keeps their addresses valid. -/
+private builtin_initialize sharedOptionsRef : IO.Ref (Options × Options × Array Options) ← IO.mkRef ({}, {}, #[{}])
+
+/-- The options to key shared answers with: an object equal to `opts`, the same for all equal options. -/
+def sharedCacheOptions (opts : Options) : BaseIO SharedCacheOptions := do
+  let (last, repr, reprs) ← sharedOptionsRef.get
+  if stateAddr last == stateAddr opts then return ⟨repr⟩
+  -- Sets of options stay few: runs differ by the options their commands set.
+  let repr := (reprs.find? (· == opts)).getD opts
+  let reprs := if reprs.any (stateAddr · == stateAddr repr) || reprs.size ≥ 64 then reprs else reprs.push repr
+  sharedOptionsRef.set (opts, repr, reprs)
+  return ⟨repr⟩
+
+/-- The semantic support of a local variable. `value?` hides nondependent let values, as
+`LocalDecl.value?` does. The declaration kind matters because implementation-detail lets unfold
+even when `Config.zetaDelta` is false. -/
+structure SharedDecl where
+  type : Expr
+  value? : Option Expr
+  kind : LocalDeclKind
+  deriving BEq, Hashable
+
+/--
+A shared key: the maximum result size, the `synthPending` depth, the problem and the local instances
+with the declarations they depend on. The free variables of the problem's support are abstracted
+positionally, in the canonical order of `sharedDecls?`, so two runs over the same binders share
+whatever free variable ids their binders got; the answers are abstracted and instantiated alike.
+-/
+structure SharedSynthInstanceKey where
+  options : SharedCacheOptions
+  /-- TC search replaces only part of `Meta.Config`; inherited reduction settings still matter. -/
+  configKey : UInt64
+  /-- The reader's universe approximation mode is separate from `Config.univApprox`. -/
+  univApprox : Bool
+  maxResultSize : Nat
+  synthPendingDepth : Nat
+  type : Expr
+  /-- The class of each local instance and the position of its variable in the support. -/
+  localInsts : Array (Name × Nat)
+  decls : Array SharedDecl
+  deriving BEq, Hashable
+
+/-- A shared answer. `depthFree` answers were found without a nested `synthPending` call, the only
+place a search reads its depth, so they hold at every depth and are stored at depth 0. -/
+structure SharedSynthInstanceAnswer where
+  result? : Option AbstractMVarsResult
+  depthFree : Bool
+  /-- For the answer of a subgoal, the type (abstracted like the result) and size a search needs to
+  use it without a generator. -/
+  subgoal? : Option (Expr × Nat) := none
+  /-- The classes whose local instances the search read, for an outcome shared under those instances;
+  for the entry indexing a problem's outcomes, the class sets of the searches recorded for it. -/
+  classSets : Array (Array Name) := #[]
+
+/-- Instantiated declaration types and values for one exact metavariable context. Holding both the
+context and original expressions keeps their addresses valid; changing or restoring assignments
+requires a fresh cache, even when a previous instantiation contained no metavariables. -/
+builtin_initialize instantiatedDeclsRef :
+    IO.Ref (Option (MetavarContext × Std.HashMap USize (Expr × Expr))) ← IO.mkRef none
+
+def instantiateDeclExpr (e : Expr) : MetaM Expr := do
+  unless e.hasMVar do return e
+  let addr := stateAddr e
+  let mctx ← getMCtx
+  if let some (cachedMctx, entries) ← instantiatedDeclsRef.get then
+    if stateAddr cachedMctx == stateAddr mctx then
+      if let some (orig, inst) := entries[addr]? then
+        if stateAddr orig == addr then return inst
+  let inst ← instantiateMVars e
+  unless inst.hasMVar do
+    -- Instantiation can compress assignments, so associate the answer with its resulting context.
+    let mctx ← getMCtx
+    instantiatedDeclsRef.modify fun cached =>
+      let entries := match cached with
+        | some (cachedMctx, entries) =>
+          if stateAddr cachedMctx == stateAddr mctx && entries.size < 4096 then entries else {}
+        | none => {}
+      some (mctx, entries.insert addr (e, inst))
+  return inst
+
+/-- A shared key of a definitional equality: the two sides, with the free variables of their support
+abstracted positionally and ordered by `Expr.quickLt`, the configuration and the support's
+declarations. -/
+structure SharedDefEqKey where
+  lhs : Expr
+  rhs : Expr
+  configKey : UInt64
+  options : SharedCacheOptions
+  inTypeClassResolution : Bool
+  univApprox : Bool
+  synthPendingDepth : Nat
+  /-- Unification hints may synthesize instances absent from the compared expressions. -/
+  localInsts : Array (Name × Nat)
+  decls : Array SharedDecl
+  deriving BEq, Hashable
+
+/-- A scope registered with `registerSharedSynthInstanceScope`. -/
+structure SharedSynthInstanceScope where
+  env : Environment
+  /-- What the search's answers depend on, as the states of `env`. -/
+  guards : Array (Environment → USize)
+  /-- The guards' values for `env`; a run whose values differ cannot share. -/
+  guardValues : Array USize
+  /-- Answers keyed by the maximum result size and the problem, with their count, in shards by
+  the key's hash: the threads of a process elaborating many runs at once then rarely touch the
+  same reference, whose `modify` would otherwise make every other reader and writer spin. -/
+  shards : Array (IO.Ref (Nat × PersistentHashMap SharedSynthInstanceKey SharedSynthInstanceAnswer))
+  /-- Definitional equalities of closed terms, as `shards`; see `Lean.Meta.ExprDefEq`. -/
+  defEqShards : Array (IO.Ref (Nat × PersistentHashMap SharedDefEqKey Bool))
+  /-- The outcomes of subgoals under the local instances they read, as `shards`; see
+  `Lean.Meta.SynthInstance`. -/
+  outcomeShards : Array (IO.Ref (Nat × PersistentHashMap SharedSynthInstanceKey SharedSynthInstanceAnswer))
+  /-- The `FunInfo` of constants, by name, universe arguments up to renaming (`Lean.Meta.FunInfo`), maximal
+  number of arguments and configuration. Shared with the scope's variants: it does not read the guards'
+  states of a run, being realized in the environment of the constant. -/
+  funInfos : IO.Ref (Std.HashMap (Name × List Level × Option Nat × UInt64) FunInfo)
+
+/-- The live scopes and the last id handed out. Ids are never reused. -/
+builtin_initialize sharedSynthInstanceScopesRef :
+    IO.Ref (Nat × PersistentHashMap Nat SharedSynthInstanceScope) ← IO.mkRef (0, {})
+
+/-- Shards per scope; each holds at most `sharedSynthInstanceShardCapacity` answers. -/
+def sharedSynthInstanceShards : Nat := 256
+def sharedSynthInstanceShardCapacity : Nat := 1024
+
+/-- Registers a scope for runs against `env` and returns the id to set as
+`synthInstance.sharedScope`; `guards` are all the states of `env` the shared answers depend on.
+The scope holds `env` until it is unregistered. -/
+def registerSharedScope (env : Environment) (guards : Array (Environment → USize)) : IO Nat := do
+  let shards ← (Array.range sharedSynthInstanceShards).mapM fun _ => IO.mkRef (0, {})
+  let defEqShards ← (Array.range sharedSynthInstanceShards).mapM fun _ => IO.mkRef (0, {})
+  let outcomeShards ← (Array.range sharedSynthInstanceShards).mapM fun _ => IO.mkRef (0, {})
+  let funInfos ← IO.mkRef {}
+  let scope : SharedSynthInstanceScope :=
+    { env, guards, guardValues := guards.map (· env), shards, defEqShards, outcomeShards, funInfos }
+  sharedSynthInstanceScopesRef.modifyGet fun (last, scopes) =>
+    (last + 1, (last + 1, scopes.insert (last + 1) scope))
+
+/-- Drops a scope and its answers. -/
+def unregisterSharedSynthInstanceScope (id : Nat) : IO Unit :=
+  sharedSynthInstanceScopesRef.modify fun (last, scopes) => (last, scopes.erase id)
+
+@[extern "lean_turbo_shared_guards_match"]
+private def sharedGuardsMatch (guards : @& Array (Environment → USize)) (values : @& Array USize)
+    (env : @& Environment) : Bool :=
+  guards.size == values.size && (guards.zip values).all (fun (guard, expected) => guard env == expected)
+
+/-- Scopes for the runs of a registered scope whose guard states differ from those of its
+environment, by the scope id and the guard values, with the environment of the run that created
+each: holding it keeps the states the values are the addresses of alive. A process meets few such
+states (headers opening namespaces with scoped instances, which `ScopedEnvExtension.activateScoped`
+makes the same object for the same `open`s), so the variants are few and start over when full. -/
+builtin_initialize sharedScopeVariantsRef :
+    IO.Ref (Std.HashMap (Nat × Array USize) (Environment × SharedSynthInstanceScope)) ← IO.mkRef {}
+
+def sharedScopeVariantCapacity : Nat := 32
+
+private builtin_initialize sharedScopeVariantsEnabled : Bool ←
+  return (← IO.getEnv "LEANER_DISABLE_SCOPE_VARIANTS") != some "1"
+
+/-- The variant of `scope` for the guard states of `env`. Its answers depend on those states, and
+it checks constants against `scope.env` as `scope` does. -/
+private def variantScope (id : Nat) (scope : SharedSynthInstanceScope) (env : Environment) :
+    BaseIO SharedSynthInstanceScope := do
+  let values := scope.guards.map (· env)
+  if let some (_, variant) := (← sharedScopeVariantsRef.get)[(id, values)]? then return variant
+  let shards ← (Array.range sharedSynthInstanceShards).mapM fun _ => IO.mkRef (0, {})
+  let defEqShards ← (Array.range sharedSynthInstanceShards).mapM fun _ => IO.mkRef (0, {})
+  let outcomeShards ← (Array.range sharedSynthInstanceShards).mapM fun _ => IO.mkRef (0, {})
+  let variant := { scope with guardValues := values, shards, defEqShards, outcomeShards }
+  sharedScopeVariantsRef.modify fun m =>
+    (if m.size < sharedScopeVariantCapacity then m else {}).insert (id, values) (env, variant)
+  return variant
+
+/-- The run's scope: the registered one when its guards hold for the run's environment, otherwise
+the variant for the run's guard states. -/
+def sharedScope? : MetaM (Option SharedSynthInstanceScope) := do
+  let id := synthInstance.sharedScope.get (← getOptions)
+  if id == 0 then return none
+  let ctx ← read
+  -- Local caches are reset for these modes. Shared answers must respect the same boundary,
+  -- including custom unfolding predicates that cannot be represented by a stable cache key.
+  if ctx.trackZetaDelta || !ctx.zetaDeltaSet.isEmpty || ctx.hasCustomCanUnfoldPredicate then
+    return none
+  let some scope := (← sharedSynthInstanceScopesRef.get).2.find? id | return none
+  let env ← getEnv
+  -- Exporting mode hides private declarations/instances without changing extension states.
+  unless env.isExporting == scope.env.isExporting do return none
+  if sharedGuardsMatch scope.guards scope.guardValues env then return some scope
+  unless sharedScopeVariantsEnabled do return none
+  return some (← variantScope id scope env)
+
+@[export lean_turbo_env_contains]
+private def envContains (env : Environment) (name : Name) : Bool :=
+  env.contains name
+
+@[extern "lean_turbo_expr_constants_in"]
+private opaque allConstantsIn (env : @& Environment) (e : @& Expr) : Bool
+
+/-- Test constant nodes against this environment, visiting shared subterms and names once. -/
+def constantsIn (env : Environment) : Expr → Bool
+  | .bvar .. | .fvar .. | .mvar .. | .sort .. | .lit .. => true
+  | e => allConstantsIn env e
+
+private structure SharedSupportEntry where
+  originals : Array LocalDecl
+  mctx? : Option MetavarContext
+  resolved : Array (LocalDecl × Expr × Option Expr) := #[]
+  support : Array FVarId
+  decls : Array SharedDecl
+  /-- Own the environment so the identity key cannot be recycled. -/
+  constants? : Option (Environment × Bool) := none
+
+private builtin_initialize sharedSupportRef :
+    IO.Ref (Std.HashMap (Array FVarId) SharedSupportEntry) ← IO.mkRef {}
+
+private def SharedSupportEntry.valid (entry : SharedSupportEntry)
+    (lctx : LocalContext) (mctx : MetavarContext) : MetaM Bool := do
+  unless entry.originals.all (fun old =>
+      (lctx.find? old.fvarId).any fun current => stateAddr old == stateAddr current) do
+    return false
+  if entry.mctx?.all (fun old => stateAddr old == stateAddr mctx) then return true
+  -- Unrelated assignments need not rebuild closed declaration support.
+  for (original, type, value?) in entry.resolved do
+    unless (← instantiateDeclExpr original.type).equal type do return false
+    match (← original.value?.mapM instantiateDeclExpr), value? with
+    | none, none => pure ()
+    | some value, some old => unless value.equal old do return false
+    | _, _ => return false
+  return true
+
+private def storeSharedSupport (seeds : Array FVarId) (entry : SharedSupportEntry)
+    (env? : Option Environment) : BaseIO SharedSupportEntry := do
+  let entry := match env? with
+    | none => entry
+    | some env => { entry with constants? := some (env, entry.decls.all fun d =>
+        constantsIn env d.type && d.value?.all (constantsIn env)) }
+  sharedSupportRef.modify fun entries =>
+    let entries := if entries.size < 1024 then entries else {}
+    entries.insert seeds entry
+  return entry
+
+private def sharedSupportEntry? (seeds : Array FVarId) (env? : Option Environment) :
+    MetaM (Option SharedSupportEntry) := do
+  let lctx ← getLCtx
+  if let some entry := (← sharedSupportRef.get)[seeds]? then
+    if ← entry.valid lctx (← getMCtx) then
+      let mctx ← getMCtx
+      let entry ← if entry.mctx?.any (fun old => stateAddr old != stateAddr mctx) then
+        storeSharedSupport seeds { entry with mctx? := some mctx } none
+      else pure entry
+      if env?.all (fun env => entry.constants?.any fun (old, _) => stateAddr old == stateAddr env) then
+        return some entry
+      return some (← storeSharedSupport seeds entry env?)
+  let mut support := seeds
+  let mut decls : Array SharedDecl := #[]
+  let mut originals : Array LocalDecl := #[]
+  let mut resolved : Array (LocalDecl × Expr × Option Expr) := #[]
+  let mut needsMCtx := false
+  let mut i := 0
+  while h : i < support.size do
+    let f := support[i]
+    i := i + 1
+    let some d := lctx.find? f | return none
+    originals := originals.push d
+    needsMCtx := needsMCtx || d.type.hasMVar || d.value?.any (·.hasMVar)
+    let type ← instantiateDeclExpr d.type
+    let value? ← d.value?.mapM instantiateDeclExpr
+    if type.hasMVar || value?.any (·.hasMVar) then return none
+    if d.type.hasMVar || d.value?.any (·.hasMVar) then
+      resolved := resolved.push (d, type, value?)
+    decls := decls.push { type, value?, kind := d.kind }
+    support := fvarsOf type support
+    if let some v := value? then support := fvarsOf v support
+  let fvars := support.map mkFVar
+  decls := decls.map fun d =>
+    { d with type := d.type.abstract fvars, value? := d.value?.map (·.abstract fvars) }
+  -- Owned originals protect identity checks. After a context change, metavariable-bearing
+  -- declarations must still resolve to the saved types and values before support can be reused.
+  let mctx? ← if needsMCtx then some <$> getMCtx else pure none
+  return some (← storeSharedSupport seeds { originals, mctx?, resolved, support, decls } env?)
+
+/-- The support of `seeds`: their declarations and, transitively, those of the free variables of
+their types and values, in a canonical order, with the types and values abstracted over the support;
+`none` when a declaration is missing from the context or mentions a metavariable. -/
+def sharedSupport? (seeds : Array FVarId) : MetaM (Option (Array FVarId × Array SharedDecl)) := do
+  if seeds.isEmpty then return some (#[], #[])
+  let some entry ← sharedSupportEntry? seeds none | return none
+  return some (entry.support, entry.decls)
+
+/-- As `sharedSupport?`, requiring all support constants in `env`. Membership is memoized in the
+existing support entry for the exact owned environment, after local/metavariable validation. -/
+def sharedSupportIn? (env : Environment) (seeds : Array FVarId) :
+    MetaM (Option (Array FVarId × Array SharedDecl)) := do
+  if seeds.isEmpty then return some (#[], #[])
+  let some entry ← sharedSupportEntry? seeds (some env) | return none
+  unless entry.constants?.any (·.2) do return none
+  return some (entry.support, entry.decls)
+
+end Lean.Meta

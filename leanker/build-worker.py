@@ -1,0 +1,1 @@
+../compiler/src/lake/resident/build-worker.py

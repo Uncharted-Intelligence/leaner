@@ -2,6 +2,7 @@
 Copyright (c) 2022 Mario Carneiro. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Mario Carneiro
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 
@@ -165,7 +166,7 @@ instance : Max Rat := maxOfLe
 
 /-- Multiplication of rational numbers. (This definition is `@[irreducible]` because you don't
 want to unfold it. Use `Rat.mul_def` instead.) -/
-@[irreducible] protected def mul (a b : Rat) : Rat :=
+@[irreducible, extern "l_Rat_mul"] protected def mul (a : @& Rat) (b : Rat) : Rat :=
   let g1 := Nat.gcd a.num.natAbs b.den
   let g2 := Nat.gcd b.num.natAbs a.den
   { num := a.num.divExact g1 (normalize.dvd_num rfl) * b.num.divExact g2 (normalize.dvd_num rfl)
@@ -256,7 +257,7 @@ theorem add.aux (a b : Rat) {g ad bd} (hg : g = a.den.gcd b.den)
 Addition of rational numbers. (This definition is `@[irreducible]` because you don't want to
 unfold it. Use `Rat.add_def` instead.)
 -/
-@[irreducible] protected def add (a b : Rat) : Rat :=
+@[irreducible, extern "l_Rat_add"] protected def add (a b : Rat) : Rat :=
   let g := a.den.gcd b.den
   if hg : g = 1 then
     have den_nz := Nat.ne_of_gt <| Nat.mul_pos a.den_pos b.den_pos
@@ -292,7 +293,7 @@ theorem sub.aux (a b : Rat) {g ad bd} (hg : g = a.den.gcd b.den)
 /-- Subtraction of rational numbers. (This definition is `@[irreducible]` because you don't want to
 unfold it. Use `Rat.sub_def` instead.)
 -/
-@[irreducible] protected def sub (a b : Rat) : Rat :=
+@[irreducible, extern "l_Rat_sub"] protected def sub (a b : Rat) : Rat :=
   let g := a.den.gcd b.den
   if hg : g = 1 then
     have den_nz := Nat.ne_of_gt <| Nat.mul_pos a.den_pos b.den_pos
@@ -309,6 +310,10 @@ unfold it. Use `Rat.sub_def` instead.)
       (normalize.den_nz den_nz e) (normalize.reduced den_nz e)
 
 instance : Sub Rat := ⟨Rat.sub⟩
+
+/-- `a - c * b` in one step. The simplex algorithm of `linarith` does this to every coefficient of a row at every
+pivot; natively the product gets no cell of its own. -/
+@[extern "lean_turbo_rat_sub_mul"] protected def subMul (a : Rat) (c b : @& Rat) : Rat := a - c * b
 
 /-- The floor of a rational number `a` is the largest integer less than or equal to `a`. -/
 protected def floor (a : Rat) : Int :=

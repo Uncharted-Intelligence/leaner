@@ -2,6 +2,7 @@
 Copyright (c) 2019 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 
@@ -152,6 +153,31 @@ private def findInterpDecl (env : Environment) (declName : Name) : Option Decl :
     -- (closure of) `meta def`; will report `.extern`s for other `def`s so needs to come second
     findAtSorted? (declMapExt.getModuleEntries env modIdx) declName
   | none => declMapExt.getState env |>.find? declName
+
+/-- `findInterpDecl` for a declaration of an imported module, `none` otherwise. What it finds is
+fixed by the environment's imported modules (`importedEnvHeader`), so the interpreter keeps it across the
+interpreter instances that native code entering interpreted code creates. -/
+@[export lean_ir_find_imported_env_decl]
+private def findImportedInterpDecl (env : Environment) (declName : Name) : Option Decl := do
+  let modIdx ← env.getModuleIdxFor? declName
+  findAtSorted? (declMapExt.getModuleIREntries env modIdx) declName <|>
+    findAtSorted? (declMapExt.getModuleEntries env modIdx) declName
+
+/-- The data of the environment's imported modules; environments sharing it share their imported IR
+(`setMainModule` replaces the header but keeps it). -/
+@[export lean_ir_imported_env_header]
+private def importedEnvHeader (env : Environment) : Array ModuleData :=
+  env.header.moduleData
+
+/-- The initializers the native code of the imported module of `declName` would export, one per
+initialization phase; empty for a declaration of the current module. Natively compiled modules export
+them, so the interpreter can tell a module without native code from one of its functions. -/
+@[export lean_ir_imported_module_init_symbols]
+private def importedModuleInitSymbols (env : Environment) (declName : Name) : Array String := Id.run do
+  let some idx := env.getModuleIdxFor? declName | return #[]
+  let some mod := env.header.modules[idx]?.map (·.module) | return #[]
+  let pkg? := env.getModulePackageByIdx? idx
+  return #[.all, .runtime, .comptime].map (mkModuleInitializationFunctionName mod pkg? ·)
 
 /-- Like ``findInterpDecl env (declName ++ `_boxed)`` but with optimized negative lookup. -/
 @[export lean_ir_find_env_decl_boxed]

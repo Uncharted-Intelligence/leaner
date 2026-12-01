@@ -94,7 +94,12 @@ static bool cancel_tk_is_set(lean_object * tk) {
     return lean_unbox(lean_to_ref(setRef)->m_value) != 0;
 }
 
+extern "C" uint8_t lean_turbo_interrupted_raw(void);
+
 void check_interrupted() {
+    // A worker's cancellation signal or wall-clock deadline (`runtime/turbo.c`).
+    if (lean_turbo_interrupted_raw() != 0 && !std::uncaught_exceptions())
+        throw interrupted();
     if (g_cancel_tk) {
         // `g_cancel_tk` is owned by the enclosing `scope_cancel_tk`, so it stays alive for the
         // duration of this call without an explicit `inc_ref`.

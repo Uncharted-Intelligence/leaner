@@ -2,6 +2,7 @@
 Copyright (c) 2022 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 prelude
@@ -17,20 +18,49 @@ import Init.Omega
 namespace Lean.Compiler.LCNF
 namespace Specialize
 
-public abbrev Cache := SMap Expr Name
-
 public structure CacheEntry where
   key : Expr
   declName : Name
   deriving Inhabited
 
+/--
+Specialization cache. The imported entries are indexed on first lookup rather than at import time:
+indexing them eagerly was the largest single `finalizeImport` cost for `import Lean`, and only
+compilations that specialize ever consult the cache.
+-/
+public structure Cache where
+  /-- Index of all imported entries, built by the first lookup. -/
+  imported : Thunk (Std.HashMap Expr Name)
+  /-- Entries added in the current module; they take precedence over imported ones. -/
+  current : PHashMap Expr Name
+
+instance : Inhabited Cache := ⟨{ imported := .pure {}, current := {} }⟩
+
+namespace Cache
+
+public def find? (c : Cache) (key : Expr) : Option Name :=
+  c.current.find? key |>.orElse fun _ => c.imported.get[key]?
+
+public def contains (c : Cache) (key : Expr) : Bool :=
+  c.current.contains key || c.imported.get.contains key
+
+public def insert (c : Cache) (key : Expr) (declName : Name) : Cache :=
+  { c with current := c.current.insert key declName }
+
+end Cache
+
 public def addEntry (cache : Cache) (e : CacheEntry) : Cache :=
   cache.insert e.key e.declName
+
+private def indexImported (es : Array (Array CacheEntry)) : Std.HashMap Expr Name :=
+  let size := es.foldl (init := 0) fun n entries => n + entries.size
+  es.foldl (init := Std.HashMap.emptyWithCapacity size) fun m entries =>
+    entries.foldl (init := m) fun m e => m.insert e.key e.declName
 
 builtin_initialize specCacheExt : SimplePersistentEnvExtension CacheEntry Cache ←
   registerSimplePersistentEnvExtension {
     addEntryFn    := addEntry
-    addImportedFn := fun es => (mkStateFromImportedEntries addEntry {} es).switch
+    addImportedFn := fun es => { imported := Thunk.mk fun _ => indexImported es, current := {} }
     exportEntriesFnEx? := some fun _ _ entries =>
       { exported := #[], server := #[], «private» := entries.toArray }
     asyncMode     := .sync

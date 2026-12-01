@@ -2,11 +2,14 @@
 Copyright (c) 2019 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 
 prelude
 public import Lean.Meta.InferType
+import Lean.Meta.SharedScope
+import Lean.Util.CollectFVars
 import Init.Data.Range.Polymorphic.Iterators
 
 public section
@@ -19,6 +22,53 @@ private structure FunInfoEnvCacheKey where
   maxArgs? : Option Nat
 deriving BEq, Hashable, TypeName
 
+/-- `u` with its universe parameters and metavariables named by position in `atoms`. -/
+private def canonLevel (u : Level) (atoms : Array Level) : Level × Array Level :=
+  match u with
+  | .zero => (u, atoms)
+  | .succ v =>
+    let (v, atoms) := canonLevel v atoms
+    (mkLevelSucc v, atoms)
+  | .max v w =>
+    let (v, atoms) := canonLevel v atoms
+    let (w, atoms) := canonLevel w atoms
+    (mkLevelMax v w, atoms)
+  | .imax v w =>
+    let (v, atoms) := canonLevel v atoms
+    let (w, atoms) := canonLevel w atoms
+    (mkLevelIMax v w, atoms)
+  | _ =>
+    let i := atoms.idxOf u
+    (mkLevelParam (Name.mkNum `_funInfo i), if i < atoms.size then atoms else atoms.push u)
+
+private builtin_initialize funInfoSharingEnabled : Bool ←
+  return (← IO.getEnv "LEANER_DISABLE_FUN_INFO_SHARING") != some "1"
+
+/-- `fn` with the universe arguments of a constant named by position. A `FunInfo` holds no terms and does
+not read which parameter or unassigned metavariable a universe is, only whether it is zero; and
+elaboration keeps making constants with fresh universe metavariables, each a miss by its own name. -/
+private def canonFn (fn : Expr) : MetaM Expr := do
+  let .const c ls := fn | return fn
+  unless funInfoSharingEnabled && (fn.hasLevelParam || fn.hasLevelMVar) do return fn
+  let mut atoms := #[]
+  let mut canon := #[]
+  for u in ls do
+    let (u, atoms') := canonLevel (← instantiateLevelMVars u) atoms
+    atoms := atoms'
+    canon := canon.push u
+  return .const c canon.toList
+
+/-- The `FunInfo` of the constant `c` kept by the run's shared scope, computed by `k` if it has none. `k`
+realizes it in the environment of `c`, the same for all runs of the scope. -/
+private def sharedFunInfo (c : Name) (ls : List Level) (maxArgs? : Option Nat) (k : MetaM FunInfo) : MetaM FunInfo := do
+  let some scope ← sharedScope? | k
+  unless scope.env.contains c do return ← k
+  let key := (c, ls, maxArgs?, (← read).configKey)
+  if let some info := (← scope.funInfos.get)[key]? then return info
+  let info ← k
+  scope.funInfos.modify fun m => (if m.size < 65536 then m else {}).insert key info
+  return info
+
 @[inline] private def checkFunInfoCache (fn : Expr) (maxArgs? : Option Nat) (k : MetaM FunInfo) : MetaM FunInfo := do
   let key ← mkInfoCacheKey fn maxArgs?
   match (← get).cache.funInfo.find? key with
@@ -30,59 +80,59 @@ deriving BEq, Hashable, TypeName
         -- as well.
         if ls.any (·.hasMVar) then
           -- However, if any level mvars are present, other threads should not be able to encounter
-          -- the same `fn` and sharing would just waste time.
+          -- the same `fn` and sharing would just waste time. (`canonFn` leaves none when sharing.)
           k
+        else if funInfoSharingEnabled then
+          sharedFunInfo c ls maxArgs? (realizeValue c { c, ls, maxArgs? : FunInfoEnvCacheKey } k)
         else
           realizeValue c { c, ls, maxArgs? : FunInfoEnvCacheKey } k
       | _ => k
     modify fun s => { s with cache := { s.cache with funInfo := s.cache.funInfo.insert key finfo } }
     return finfo
 
-@[inline] private def whenHasVar {α} (e : Expr) (deps : α) (k : α → α) : α :=
-  if e.hasFVar then k deps else deps
+private def indexFVars (fvars : Array Expr) : Std.HashMap FVarId Nat := Id.run do
+  let mut indices : Std.HashMap FVarId Nat := {}
+  for h : i in [:fvars.size] do
+    indices := indices.insert fvars[i].fvarId! i
+  return indices
 
-private def collectDeps (fvars : Array Expr) (e : Expr) : Array Nat :=
-  let rec visit (e : Expr) (deps : Array Nat) : Array Nat :=
-    match e with
-    | .app f a         => whenHasVar e deps (visit a ∘ visit f)
-    | .forallE _ d b _ => whenHasVar e deps (visit b ∘ visit d)
-    | .lam _ d b _     => whenHasVar e deps (visit b ∘ visit d)
-    | .letE _ t v b _  => whenHasVar e deps (visit b ∘ visit v ∘ visit t)
-    | .proj _ _ e      => visit e deps
-    | .mdata _ e       => visit e deps
-    | .fvar ..         =>
-      match fvars.idxOf? e with
-      | none   => deps
-      | some i => if deps.contains i then deps else deps.push i
-    | _ => deps
-  let deps := visit e #[]
-  deps.qsort (fun i j => i < j)
+@[inline] private def findParamIndex (fvars : Array Expr)
+    (indices : Thunk (Std.HashMap FVarId Nat)) (fvarId : FVarId) : Option Nat :=
+  if fvars.size <= 8 then fvars.idxOf? (mkFVar fvarId) else indices.get[fvarId]?
+
+private def collectDeps (fvars : Array Expr) (indices : Thunk (Std.HashMap FVarId Nat))
+    (e : Expr) : Array Nat := Id.run do
+  if !e.hasFVar then return #[]
+  if let .fvar fvarId := e then
+    return match findParamIndex fvars indices fvarId with
+      | some i => #[i]
+      | none => #[]
+  let used := collectFVars {} e
+  let mut deps := #[]
+  for fvarId in used.fvarIds do
+    if let some i := findParamIndex fvars indices fvarId then
+      deps := deps.push i
+  return deps.qsort (· < ·)
 
 /-- Update `hasFwdDeps` fields using new `backDeps` -/
 private def updateHasFwdDeps (pinfo : Array ParamInfo) (backDeps : Array Nat) : Array ParamInfo :=
-  if backDeps.size == 0 then
-    pinfo
-  else
-    -- update hasFwdDeps fields
-    pinfo.mapIdx fun i info =>
-      if info.hasFwdDeps then
-        info
-      else if backDeps.contains i then
-        { info with hasFwdDeps := true }
-      else
-        info
+  backDeps.foldl (init := pinfo) fun pinfo i =>
+    pinfo.modify i fun info =>
+      if info.hasFwdDeps then info else { info with hasFwdDeps := true }
 
-private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
+private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo := do
+  let fn ← canonFn fn
   checkFunInfoCache fn maxArgs? do
     let fnType ← inferType fn
     withAtLeastTransparency TransparencyMode.default do
       forallBoundedTelescope fnType maxArgs? fun fvars type => do
         let mut paramInfo := #[]
+        let fvarIndices := Thunk.mk fun _ => indexFVars fvars
         let mut higherOrderOutParams : FVarIdSet := {}
         for h : i in *...fvars.size do
           let fvar := fvars[i]
           let decl ← getFVarLocalDecl fvar
-          let backDeps := collectDeps fvars decl.type
+          let backDeps := collectDeps fvars fvarIndices decl.type
           let dependsOnHigherOrderOutParam :=
             !higherOrderOutParams.isEmpty
             && Option.isSome (decl.type.find? fun e => e.isFVar && higherOrderOutParams.contains e.fvarId!)
@@ -130,7 +180,7 @@ private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
                       if (← whnf (← inferType arg)).isForall then
                         paramInfo := paramInfo.modify idx fun info => { info with higherOrderOutParam := true }
                         higherOrderOutParams := higherOrderOutParams.insert arg.fvarId!
-        let resultDeps := collectDeps fvars type
+        let resultDeps := collectDeps fvars fvarIndices type
         paramInfo := updateHasFwdDeps paramInfo resultDeps
         return { resultDeps, paramInfo }
 

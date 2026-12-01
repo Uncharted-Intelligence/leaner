@@ -2,6 +2,7 @@
 Copyright (c) 2021 Mac Malone. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Mac Malone
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 
@@ -150,6 +151,13 @@ public protected def cast (self : Job α) (h : ¬ self.kind.isAnonymous) : Job (
       rw [wf h]
   cast h self
 
+/--
+The priority of Lake's own tasks, above those that run a module's compiler (`Module.recBuildLean`).
+A compiler holds its thread for as long as it runs, so a free thread takes the checks first, which
+take moments and make further modules ready to build.
+-/
+public def taskPrio : Task.Priority := 2
+
 @[inline] public def ofTask [OptDataKind α] (task : JobTask α) (caption := "") : Job α :=
   {task, caption}
 
@@ -188,12 +196,12 @@ Useful if the job is already known to be completed.
 
 @[inline] public def mapResult
   [OptDataKind β] (f : JobResult α → JobResult β) (self : Job α)
-  (prio := Task.Priority.default) (sync := false)
+  (prio := taskPrio) (sync := false)
 : Job β := {self with task := self.task.map f prio sync, kind := inferInstance}
 
 @[inline] public def mapOk
   [OptDataKind β] (f : α → JobState → JobResult β) (self : Job α)
-  (prio := Task.Priority.default) (sync := false)
+  (prio := taskPrio) (sync := false)
 : Job β :=
   self.mapResult (prio := prio) (sync := sync) fun
     | .ok a s => f a s
@@ -201,7 +209,7 @@ Useful if the job is already known to be completed.
 
 @[inline] public protected def map
   [OptDataKind β] (f : α → β) (self : Job α)
-  (prio := Task.Priority.default) (sync := false)
+  (prio := taskPrio) (sync := false)
 : Job β := self.mapResult (·.map f) prio sync
 
 public instance : Functor Job where map := Job.map

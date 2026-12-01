@@ -1,0 +1,164 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  python-client:
+    name: Python client
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          sparse-checkout: python
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --quiet pytest pytest-asyncio
+      - run: python -m pytest python/tests -q
+
+  versions:
+    name: Resolve Lean versions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      versions: ${{ steps.load.outputs.versions }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          sparse-checkout: lean-versions.json
+          sparse-checkout-cone-mode: false
+      - id: load
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib
+          cfg = json.loads(pathlib.Path("lean-versions.json").read_text(encoding="utf-8"))
+          versions = cfg["versions"]
+          assert isinstance(versions, list) and versions
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"versions={json.dumps(versions)}\n")
+          PY
+
+  build:
+    name: Build and check (${{ matrix.target.platform }}, ${{ matrix.lean_version }})
+    needs: [versions]
+    strategy:
+      fail-fast: false
+      matrix:
+        lean_version: ${{ fromJSON(needs.versions.outputs.versions) }}
+        target:
+          - runner: ubuntu-24.04
+            platform: linux-x86_64
+          - runner: ubuntu-24.04-arm
+            platform: linux-aarch64
+          - runner: macos-15
+            platform: darwin-arm64
+    runs-on: ${{ matrix.target.runner }}
+    timeout-minutes: 180
+    env:
+      JOBS: '4'
+      CC: clang
+      CXX: clang++
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_COMPILERCHECK: content
+      CCACHE_MAXSIZE: 3G
+      LEANER_STAGE: ${{ github.workspace }}/build/versions/${{ matrix.lean_version }}/build/release/stage1
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Free disk space
+        if: runner.os == 'Linux'
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - name: Install build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y clang lld cmake make ccache pkg-config libgmp-dev libuv1-dev libssl-dev patch zstd
+      - name: Install build dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: brew install cmake ccache pkg-config gmp libuv openssl@3 zstd
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Install Python test dependencies
+        run: python -m pip install --quiet pytest pytest-asyncio
+      - name: Restore compiler cache
+        id: ccache
+        uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-v1-${{ matrix.target.platform }}-${{ matrix.lean_version }}-${{ github.sha }}
+          restore-keys: ccache-v1-${{ matrix.target.platform }}-${{ matrix.lean_version }}-
+      - name: Build and verify IR ABI
+        timeout-minutes: 120
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/ccache
+        run: bash scripts/build-version.sh --jobs "${JOBS:-4}" "${{ matrix.lean_version }}"
+      - name: Save compiler cache
+        if: always() && steps.ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0400d5f644dc74513175e3cd8d07132dd4860809
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-v1-${{ matrix.target.platform }}-${{ matrix.lean_version }}-${{ github.sha }}
+      - name: Run Leaner and upstream checks
+        run: bash scripts/check.sh all
+      - name: Run Python client tests against built Leaner
+        env:
+          LEANER_LEAN: ${{ github.workspace }}/build/versions/${{ matrix.lean_version }}/build/release/stage1/bin/lean
+        run: python -m pytest python/tests -q
+      - name: Package the toolchain
+        run: bash scripts/package.sh "$RUNNER_TEMP/package"
+      - name: Install the package the way a user would, and use it
+        run: bash scripts/check.sh install "$RUNNER_TEMP/package/leaner-${{ matrix.lean_version }}.tar.gz"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: github.event_name != 'pull_request'
+        with:
+          name: leaner-${{ matrix.lean_version }}-${{ matrix.target.platform }}-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/package
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish a release
+    needs: [build, python-client]
+    # Only for main, and only after every check passed on every platform.
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/publish-release.sh
+            lean-versions.json
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: leaner-*-${{ github.sha }}-*
+          path: ${{ runner.temp }}/toolchains
+      - name: Publish the toolchains as the release of this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          LEANER_RELEASE_PLATFORMS: linux-x86_64,linux-aarch64,darwin-arm64
+        run: bash scripts/publish-release.sh "$RUNNER_TEMP/toolchains"

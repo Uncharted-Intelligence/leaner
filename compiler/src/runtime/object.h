@@ -3,6 +3,7 @@ Copyright (c) 2018 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 
 Author: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 */
 #pragma once
 #include <string>
@@ -10,6 +11,10 @@ Author: Leonardo de Moura
 #include "runtime/mpz.h"
 
 namespace lean {
+/* Empty every thread's cache of equal name pairs; called when a compacted region is freed. */
+LEAN_EXPORT void invalidate_name_eq_cache();
+/* Bumped whenever a compacted region is freed; caches holding persistent objects check it. */
+LEAN_EXPORT uint64_t compacted_region_generation();
 
 typedef lean_object object;
 typedef object * obj_arg;

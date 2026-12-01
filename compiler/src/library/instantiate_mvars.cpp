@@ -3,6 +3,7 @@ Copyright (c) 2026 Lean FRO, LLC. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 
 Authors: Joachim Breitner
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 */
 #include <vector>
 #include <unordered_map>
@@ -246,6 +247,8 @@ class instantiate_direct_fn {
     }
 
     expr visit_app(expr const & e) {
+        if (!has_mvar(app_fn(e)))
+            return update_app(e, app_fn(e), visit(app_arg(e)));
         expr const & f = get_app_fn(e);
         if (!is_mvar(f)) {
             return visit_nonmvar_app(e);

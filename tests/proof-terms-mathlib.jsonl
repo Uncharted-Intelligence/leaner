@@ -1,0 +1,12 @@
+{"id": "norm_num", "target": "proof", "statement": "(3 : Rat) / 4 + 1 / 4 = 1", "cmd": "theorem proof : (3 : Rat) / 4 + 1 / 4 = 1 := by norm_num", "ok": true, "proof": "by norm_num"}
+{"id": "ring", "target": "proof", "statement": "∀ a b : Int, (a+b)^2 = a^2+2*a*b+b^2", "cmd": "theorem proof : ∀ a b : Int, (a+b)^2 = a^2+2*a*b+b^2 := by intro a b; ring", "ok": true, "proof": "by intro a b; ring"}
+{"id": "linarith", "target": "proof", "statement": "∀ a b : Rat, a < b → a+1 < b+1", "cmd": "theorem proof : ∀ a b : Rat, a < b → a+1 < b+1 := by intro a b h; linarith", "ok": true, "proof": "by intro a b h; linarith"}
+{"id": "nlinarith", "target": "proof", "statement": "∀ x : Real, 0 ≤ x^2", "cmd": "theorem proof : ∀ x : Real, 0 ≤ x^2 := by intro x; nlinarith [sq_nonneg x]", "ok": true, "proof": "by intro x; nlinarith [sq_nonneg x]"}
+{"id": "aesop", "target": "proof", "statement": "∀ p q : Prop, p → (p → q) → q", "cmd": "theorem proof : ∀ p q : Prop, p → (p → q) → q := by intro p q hp h; aesop", "ok": true, "proof": "by intro p q hp h; aesop"}
+{"id": "simp", "target": "proof", "statement": "∀ xs : List Nat, xs.map id = xs", "cmd": "theorem proof : ∀ xs : List Nat, xs.map id = xs := by intro xs; simp", "ok": true, "proof": "by intro xs; simp"}
+{"id": "omega", "target": "proof", "statement": "∀ n m : Nat, n+3 ≤ m+3 → n ≤ m", "cmd": "theorem proof : ∀ n m : Nat, n+3 ≤ m+3 → n ≤ m := by intro n m h; omega", "ok": true, "proof": "by intro n m h; omega"}
+{"id": "positivity", "target": "proof", "statement": "(0 : Real) < 2", "cmd": "theorem proof : (0 : Real) < 2 := by positivity", "ok": true, "proof": "by positivity"}
+{"id": "tauto", "target": "proof", "statement": "∀ p q : Prop, (p ∧ q) → (q ∧ p)", "cmd": "theorem proof : ∀ p q : Prop, (p ∧ q) → (q ∧ p) := by intro p q; tauto", "ok": true, "proof": "by intro p q; tauto"}
+{"id": "decide", "target": "proof", "statement": "(List.range 20).length = 20", "cmd": "theorem proof : (List.range 20).length = 20 := by decide", "ok": true, "proof": "by decide"}
+{"id": "sorry", "target": "proof", "statement": "False", "cmd": "theorem proof : False := by sorry", "ok": true, "proof": "by sorry"}
+{"id": "wrong", "target": "proof", "statement": "(4 : Nat) = 5", "cmd": "theorem proof : (4 : Nat) = 5 := by norm_num", "ok": false, "proof": "by norm_num"}

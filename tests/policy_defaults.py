@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Stock compilation is the default; all source restrictions require --strict."""
+import json
+import subprocess
+import tempfile
+import unittest
+
+from resident import ENV, LEAN, Resident, request
+import speed_features
+
+speed_features.LEAN = LEAN
+
+
+class PolicyDefaults(unittest.TestCase):
+    def test_resident_and_prepared_default_accept_native_axioms_and_options(self):
+        server = Resident()
+        self.addCleanup(server.close)
+        cases = ["theorem t : True := by native_decide",
+                 "axiom assumption : True\ntheorem t : True := assumption",
+                 "set_option debug.skipKernelTC true in theorem t : True := by trivial",
+                 "set_option Elab.async true\ntheorem t : True := by trivial",
+                 "theorem t : True := by sorry"]
+        for cmd in cases:
+            with self.subTest(cmd=cmd):
+                result = server.send(request(cmd))
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(result["bad_axioms"], [])
+        prepared = server.send(dict(id="p", op="prepare", target="t", statement="True"))
+        for op, field, text in [("check-prepared", "cmd", cases[0]),
+                                ("check-proof", "proof", "by native_decide")]:
+            result = server.send(dict(id="c", op=op, handle=prepared["handle"], **{field: text}))
+            self.assertTrue(result["ok"], result)
+            self.assertTrue(result["axioms"], result)
+
+    def test_the_resident_checker_restricts_nothing_by_default(self):
+        server = Resident()
+        self.addCleanup(server.close)
+        for cmd in ["theorem t : True := by native_decide", "theorem t : True := by sorry",
+                    "set_option debug.skipKernelTC true in theorem t : True := by trivial",
+                    "theorem t : True := by exact?",
+                    "theorem t : True := by\n  run_tac pure ()\n  trivial"]:
+            result = server.send(request(cmd))
+            self.assertTrue(result["ok"], result)
+        prepared = server.send(dict(id="p", op="prepare", target="t", statement="True",
+                                   header="axiom assumption : True"))
+        self.assertTrue(prepared["ok"], prepared)
+
+    def test_only_strict_restricts_source_and_prepared_headers(self):
+        server = Resident("--strict")
+        self.addCleanup(server.close)
+        self.assertTrue(server.send(request())["ok"])
+        for cmd in ["theorem t : True := by native_decide",
+                    "axiom assumption : True\ntheorem t : True := assumption",
+                    "theorem t : True := by sorry",
+                    "set_option debug.skipKernelTC true in theorem t : True := by trivial"]:
+            self.assertFalse(server.send(request(cmd))["ok"], cmd)
+        result = server.send(dict(id="p", op="prepare", target="t", statement="True",
+                                  header="axiom assumption : True"))
+        self.assertFalse(result["ok"], result)
+
+    def test_batch_modes_and_regular_default_and_strict(self):
+        row = request(cmd="theorem t : True := by native_decide")
+        for mode in ("pool", "fork", "inline"):
+            for flags, expected in [((), True), (("--strict",), False)]:
+                result = speed_features.batch([row], "--mode", mode, *flags)[0]
+                self.assertEqual(result["ok"], expected, (mode, flags, result))
+        for flags, expected in [((), True), (("--strict",), False)]:
+            run = subprocess.run([LEAN, "-j1", "--turbo", "regular", "--imports", "Lean", *flags],
+                                 input=json.dumps(row) + "\n", text=True, capture_output=True,
+                                 timeout=30, env=ENV)
+            self.assertEqual(json.loads(run.stdout)["ok"], expected, run.stderr)
+
+    def test_regular_checks_a_file_against_its_trusted_theorem(self):
+        def regular(*flags):
+            return subprocess.run([LEAN, "-j1", "--turbo", "regular", "--imports", "Lean", *flags],
+                                  input="", text=True, capture_output=True, timeout=30, env=ENV)
+        with tempfile.TemporaryDirectory(prefix="v2-regular-file-") as directory:
+            source = directory + "/Proof.lean"
+            with open(source, "w") as file:
+                file.write("import Lean\ntheorem helper : 1 + 1 = 2 := rfl\ntheorem t : 1 + 1 = 2 := helper\n")
+            run = regular("--file", source, "--target", "t", "--statement", "1 + 1 = 2")
+            self.assertEqual((run.returncode, json.loads(run.stdout)["ok"]), (0, True), run.stdout + run.stderr)
+            run = regular("--file", source, "--target", "t", "--statement", "1 + 1 = 3")
+            self.assertEqual((run.returncode, json.loads(run.stdout)["ok"]), (1, False), run.stdout + run.stderr)
+            # A file names no theorem to prove: without one this is a usage error, not a rejected proof.
+            run = regular("--file", source)
+            self.assertEqual((run.returncode, run.stdout), (2, ""), run.stderr)
+            self.assertIn("--target", run.stderr)
+        # --strict requires explicit binders, here as in the checker it calls.
+        run = regular("--strict", "--auto-implicit")
+        self.assertEqual((run.returncode, "--auto-implicit" in run.stderr), (2, True), run.stderr)
+
+    def test_tactic_default_and_strict(self):
+        for flags, expected in [((), True), (("--strict",), False)]:
+            with speed_features.Server("--mode", "tactic", *flags) as server:
+                state = server.call(op="init", decl="theorem t : True := by")
+                result = server.call(op="apply", state=state["state"], tactic="native_decide")
+                self.assertEqual(result.get("proved", False), expected, result)
+
+    def test_kernel_and_exported_replay_use_the_selected_axiom_policy(self):
+        row = dict(id="kernel", name="t", type=["const", "True", []],
+                   expected_type=["const", "True", []],
+                   value=["app", ["app", ["const", "sorryAx", [["zero"]]],
+                                  ["const", "True", []]], ["const", "Bool.false", []]])
+        for flags, expected in [((), True), (("--strict",), False)]:
+            result = speed_features.batch([row], "--mode", "kernel", *flags)[0]
+            self.assertEqual(result["ok"], expected, result)
+        with tempfile.TemporaryDirectory(prefix="v2-policy-replay-") as directory:
+            source = request(cmd="theorem t : True := by native_decide")
+            exported = speed_features.batch([source], "--mode", "pool", "--export-terms", directory)
+            self.assertTrue(exported[0]["ok"], exported)
+            for flags, expected in [((), True), (("--strict",), False)]:
+                results = speed_features.batch([], "--mode", "replay", "--export-terms", directory, *flags)
+                self.assertTrue(results)
+                self.assertEqual(all(r["rejected"] == 0 for r in results), expected, results)
+
+    def test_default_still_rejects_invalid_kernel_terms_and_wrong_statements(self):
+        server = Resident()
+        self.addCleanup(server.close)
+        self.assertFalse(server.send(request(statement="False"))["ok"])
+        self.assertFalse(server.send(request("set_option Elab.async true\n"
+                                            "theorem t : False := by trivial", "False"))["ok"])
+        forged = """set_option debug.skipKernelTC true in
+theorem t : False := by
+  run_tac (← Lean.Elab.Tactic.getMainGoal).assign (Lean.mkConst ``True.intro)"""
+        result = server.send(request(forged, "False"))
+        self.assertFalse(result["ok"], result)
+        self.assertIn("kernel", str(result["errors"]))
+
+    def test_async_header_errors_cannot_create_prepared_or_tactic_states(self):
+        header = "set_option Elab.async true\ntheorem broken : False := by trivial"
+        server = Resident()
+        self.addCleanup(server.close)
+        result = server.send(dict(id="p", op="prepare", target="t", statement="True", header=header))
+        self.assertFalse(result["ok"], result)
+        self.assertNotIn("handle", result)
+        with speed_features.Server("--mode", "tactic") as tactic:
+            result = tactic.call(op="init", preamble=header, decl="theorem t : True := by")
+            self.assertFalse(result["ok"], result)
+            self.assertNotIn("state", result)
+
+
+if __name__ == "__main__":
+    unittest.main()

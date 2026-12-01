@@ -1,0 +1,158 @@
+# Building and testing Leaner
+
+## Requirements
+
+CMake 3.28 or later, Make, a C/C++ compiler (Clang is what CI uses), pkg-config,
+GMP 6.3 or later, libuv, OpenSSL and Python 3.11 or later. On Linux, install `lld` as well:
+the default build links the runtime with ThinLTO, which GNU ld cannot read.
+Multi-version builds with `scripts/build-version.sh` also need `patch`, `zstd`,
+`curl`, and `git`.
+
+```sh
+# Ubuntu 24.04
+sudo apt-get install clang lld cmake make ccache pkg-config libgmp-dev libuv1-dev libssl-dev python3 patch zstd curl
+# macOS
+brew install cmake ccache gmp libuv openssl@3 pkg-config zstd
+```
+
+Upstream Lean's [setup guide](../compiler/doc/make/index.md) covers other
+platforms. The first configure downloads the dependencies upstream pins
+(mimalloc, CaDiCaL, leantar).
+
+## Build
+
+```sh
+JOBS=8 scripts/build.sh
+```
+
+The toolchain is then in `compiler/build/release/stage1`: `bin/leaner` is the
+command, beside `bin/lean`, `bin/lake` and `bin/leanc`; add that `bin` folder to
+your `PATH` to use it. `scripts/package.sh OUT` packs a toolchain (`LEANER_STAGE`,
+defaulting to `compiler/build/release/stage1`) into `OUT/leaner-<lean_version>.tar.gz`
+(with `manifest.json` and `share/leaner/leaner-dispatch`) and `OUT/archive.json`.
+`scripts/check.sh install ARCHIVE` installs such an archive with `install.sh`
+into `$LEANER_HOME/toolchains/<version>`, `$LEANER_HOME/current`, and
+`$LEANER_HOME/bin/leaner`, as a user would, and verifies multi-version dispatch.
+`JOBS` defaults to 2; `CMAKE` may name the CMake to use, and arguments are
+passed on to CMake. On macOS the script finds Homebrew's dependencies itself. If
+`ccache` is installed, the build uses it.
+
+### Building across Lean versions
+
+`lean-versions.json` lists the supported Lean releases (`min_version` `v4.33.0`,
+`default_version` `v4.35.0`, and `versions`: `v4.33.0`, `v4.34.0`, `v4.35.0`).
+`scripts/build-version.sh` builds full Leaner `stage1` toolchains for any of
+those versions (or future `>= v4.33.0` releases):
+
+```sh
+scripts/build-version.sh --jobs 8 --all          # build every version in lean-versions.json
+scripts/build-version.sh --jobs 8 v4.34.0        # build a single version
+scripts/build-version.sh --dry-run v4.34.0       # validate upstream availability and patches only
+```
+
+Each built toolchain lands in `build/versions/<version>/build/release/stage1`.
+For each version, `scripts/build-version.sh` obtains stock upstream Lean (from
+`build/upstream/<version>`, `$ELAN_HOME`, or upstream GitHub release archives,
+bypassing `elan` when `LEANER_NO_ELAN` is non-empty), checks out the upstream
+tag via `build/cache/lean4.git`, overlays Leaner's additive files from `patches/manifest.json` (`additive_paths`,
+including `Lean.Turbo.Compat` and `turbo_compat.h`), applies the eight modular
+patch groups (`G1`–`G8` and any version-scoped patches under
+`patches/overrides/`; see [patches/README.md](../patches/README.md)), builds
+`stage1`, and verifies `scripts/check-ir-abi.py` against stock upstream Lean of
+that exact version. Useful flags: `--jobs N` / `-j N`, `--dry-run`,
+`--skip-abi`, and `--clean`.
+
+Link-time optimization is chosen by `LEANER_LTO`:
+
+| value | effect |
+|---|---|
+| unset or `thin-cxx` | ThinLTO over the C++ runtime and kernel (default) |
+| `thin` | ThinLTO over Lean's generated C as well; a long link on a small machine |
+| `off` | the upstream preset as it is |
+
+The script checks that the toolchain can link ThinLTO objects and builds without
+it, with a message, when it cannot.
+
+### Profile-guided builds
+
+`scripts/pgo-cxx.py` trains a profile for the C++ runtime and kernel on a corpus
+of Mathlib proofs and rebuilds those objects with it; `LEANER_PGO_PROFILE=FILE
+scripts/build.sh` uses such a profile. `scripts/build-pgo.py --lto` builds a
+fully profile-guided compiler, Lean's generated C included. Both write fresh
+build directories and leave the normal build alone. `profiles/` holds the
+training sets: 400 Mathlib proofs and 38 tactic-heavy proofs.
+
+Qualify an optimized build before using it: train on half of a corpus and compare
+on the other half against a normal build of the same commit, with
+`scripts/bench-resident-paired.py`, which requires every verdict to agree.
+
+## Checks
+
+```sh
+scripts/check.sh smoke      # the toolchain builds, runs and compiles; Lake builds a project
+scripts/check.sh resident   # the resident checker, prepared statements, replay, proof terms
+scripts/check.sh features   # the leaner command and the documentation's examples, pools, races, deadlines,
+                            # the tactic server, native bundles, the Python package
+scripts/check.sh upstream   # upstream Lean's tests for the parts Leaner changes
+scripts/check.sh all
+```
+
+`LEANER_STAGE` runs them against any built toolchain stage directory (for
+example `LEANER_STAGE=build/versions/v4.34.0/build/release/stage1
+scripts/check.sh all`, and `LEANER_LEAN=... python3 -m pytest python/tests -q`
+for the Python suite). CI reads `lean-versions.json` and runs all four check
+groups plus `python/tests` across a `(platform, lean_version)` matrix (`linux-x86_64`,
+`linux-aarch64`, and `darwin-arm64` for every supported Lean version), then packs
+each toolchain with `scripts/package.sh`, tests it with `scripts/check.sh
+install`, and on `main` publishes all `<tag>-<lean_version>-<platform>.tar.gz`
+archives and `SHA256SUMS` via `scripts/publish-release.sh`. The suites in
+`tests/` that need Mathlib (`mathlib_parity.py`, `linarith_overlay.py` and
+others) take its `LEAN_PATH` and are not part of CI.
+
+Upstream Lean's full test suite runs as upstream documents it:
+
+```sh
+CTEST_PARALLEL_LEVEL=8 make -C compiler/build/release -j8 test
+```
+
+### Compiled code and signatures
+
+Mathlib's compiled code and the native tactic bundles were compiled against the
+arity, types and ownership of every function they call. A change to the
+signature of a function in Lean's core, or to the ownership the compiler infers
+for one of its parameters, is no compile error but a crash at run time, and only
+for the requests that reach that code. For a change to the compiler's Lean or
+runtime sources, compare the compiled signatures against both stock upstream
+Lean of the same version (checked automatically by `scripts/build-version.sh`)
+and the previous build:
+
+```sh
+python3 scripts/check-ir-abi.py --base build/upstream/v4.35.0/bin/lean --head build/versions/v4.35.0/build/release/stage1/bin/lean
+python3 scripts/check-ir-abi.py --base /path/to/old/bin/lean --head compiler/build/release/stage1/bin/lean
+```
+
+## Updating upstream Lean
+
+`compiler/` is the in-tree default (`v4.35.0`), imported as a Git subtree. Move
+it to a new upstream release with
+
+```sh
+git subtree pull --prefix=compiler https://github.com/leanprover/lean4.git <release-tag> --squash
+```
+
+in a change of its own, and record the new upstream commit and tree in
+[UPSTREAM.json](../UPSTREAM.json). Native bundles, overlays and snapshot images
+are built for one exact compiler and must be built again after any update.
+
+### Supporting a new Lean release (`>= v4.33.0`)
+
+1. Add the release tag (for example `v4.36.0`) to `lean-versions.json`.
+2. Run `scripts/build-version.sh --dry-run <version>` to verify upstream
+   fetching and whether the base patch groups (`G1`–`G8` in `patches/manifest.json`)
+   apply cleanly.
+3. If upstream APIs or patch hunks changed, extend `compiler/src/Lean/Turbo/Compat.lean`
+   or `compiler/src/runtime/turbo_compat.h`, or add version-range patch files
+   under `patches/overrides/` and register them in `patches/manifest.json`.
+4. Build and verify with `scripts/build-version.sh <version>` (including
+   `check-ir-abi.py`) and
+   `LEANER_STAGE=build/versions/<version>/build/release/stage1 scripts/check.sh all`.

@@ -7098,8 +7098,8 @@ else
 lean_object* v_a_2666_; lean_object* v___x_2668_; uint8_t v_isShared_2669_; uint8_t v_isSharedCheck_2673_; 
 lean_dec(v___x_2647_);
 lean_dec(v___x_2646_);
-lean_dec(v_tail_2645_);
 lean_dec_ref_known(v___x_2644_, 2);
+lean_dec(v_tail_2645_);
 lean_del_object(v___x_2641_);
 lean_dec_ref(v_val_2635_);
 lean_dec(v_indName_2627_);

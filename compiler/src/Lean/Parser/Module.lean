@@ -2,6 +2,7 @@
 Copyright (c) 2019 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Leonardo de Moura, Sebastian Ullrich
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 
@@ -72,8 +73,19 @@ private def setStartOfFileLeading (stx : Syntax) : Syntax × Bool := Id.run do
   let info := .original { leading with startPos := 0 } pos trailing endPos
   return (stx.setHeadInfo info, true)
 
+/-- The environment `parseHeader` parses with. It only provides the module header's tokens, so it is
+made once per process: a batch checker parses a header per request, and every
+`mkEmptyEnvironment` builds the initial state of every environment extension. -/
+private builtin_initialize headerParseEnvRef : IO.Ref (Option Environment) ← IO.mkRef none
+
+private def headerParseEnv : IO Environment := do
+  if let some env ← headerParseEnvRef.get then return env
+  let env ← mkEmptyEnvironment
+  headerParseEnvRef.set (some env)
+  return env
+
 def parseHeader (inputCtx : InputContext) : IO (TSyntax ``Module.header × ModuleParserState × MessageLog) := do
-  let dummyEnv ← mkEmptyEnvironment
+  let dummyEnv ← headerParseEnv
   let p   := andthenFn whitespace Module.header.fn
   let tokens := Module.updateTokens (getTokenTable dummyEnv)
   let s   := p.run inputCtx { env := dummyEnv, options := {} } tokens (mkParserState inputCtx.inputString)

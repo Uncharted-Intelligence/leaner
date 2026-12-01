@@ -1,3 +1,4 @@
+# Modified by Uncharted Intelligence for Leaner (see NOTICE).
 cmake_minimum_required(VERSION 3.21)
 if(NOT CMAKE_GENERATOR MATCHES "Unix Makefiles")
   message(FATAL_ERROR "The only supported CMake generator at the moment is 'Unix Makefiles'")
@@ -1152,7 +1153,35 @@ if(STAGE GREATER 0 AND NOT CMAKE_SYSTEM_NAME MATCHES "Emscripten")
   )
 endif()
 
+# Lake starts these private helpers for native source builds on supported hosts.
+if(STAGE GREATER 0 AND CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin)$" AND NOT CMAKE_CROSSCOMPILING)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  set(resident_source "${LEAN_SOURCE_DIR}/lake/resident")
+  set(resident_dest "${CMAKE_BINARY_DIR}/libexec/leaner/lake")
+  file(MAKE_DIRECTORY "${resident_dest}")
+  foreach(helper broker.py client)
+    configure_file("${resident_source}/${helper}" "${resident_dest}/${helper}" COPYONLY)
+  endforeach()
+  add_custom_command(
+    OUTPUT "${resident_dest}/worker"
+    COMMAND "${Python3_EXECUTABLE}" "${resident_source}/build-worker.py"
+            --in-tree --stage "${CMAKE_BINARY_DIR}" --output "${resident_dest}/worker"
+            "--linker-flags=${LEAN_EXTRA_LINKER_FLAGS}"
+    DEPENDS "${resident_source}/build-worker.py" "${resident_source}/Worker.lean" "${resident_source}/io.c"
+            "${CMAKE_BINARY_DIR}/lib/lean/libLean.a" "${CMAKE_BINARY_DIR}/bin/lean"
+            "${CMAKE_BINARY_DIR}/bin/leanc" "${CMAKE_BINARY_DIR}/lib/lean/libleancpp.a"
+            "${CMAKE_BINARY_DIR}/lib/lean/libleanrt.a" "${CMAKE_BINARY_DIR}/lib/lean/libInit.a"
+            "${CMAKE_BINARY_DIR}/lib/lean/libStd.a"
+    VERBATIM
+  )
+  add_custom_target(lake-resident-worker DEPENDS "${resident_dest}/worker")
+  add_dependencies(lake-resident-worker lean leanc)
+  add_dependencies(lake lake-resident-worker)
+  install(DIRECTORY "${resident_dest}/" DESTINATION libexec/leaner/lake USE_SOURCE_PERMISSIONS)
+endif()
+
 file(COPY ${LEAN_SOURCE_DIR}/bin/leanmake DESTINATION ${CMAKE_BINARY_DIR}/bin)
+file(COPY ${LEAN_SOURCE_DIR}/bin/leaner DESTINATION ${CMAKE_BINARY_DIR}/bin)
 
 install(DIRECTORY "${CMAKE_BINARY_DIR}/bin/" USE_SOURCE_PERMISSIONS DESTINATION bin)
 

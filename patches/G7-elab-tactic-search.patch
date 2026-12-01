@@ -1,0 +1,644 @@
+diff --git a/src/Lean/Elab/BuiltinCommand.lean b/src/Lean/Elab/BuiltinCommand.lean
+index a996313..821ec7f 100644
+--- a/src/Lean/Elab/BuiltinCommand.lean
++++ b/src/Lean/Elab/BuiltinCommand.lean
+@@ -2,6 +2,7 @@
+ Copyright (c) 2021 Microsoft Corporation. All rights reserved.
+ Released under Apache 2.0 license as described in the file LICENSE.
+ Authors: Leonardo de Moura
++Modified by Uncharted Intelligence for Leaner (see NOTICE).
+ -/
+ module
+ 
+@@ -412,17 +413,23 @@ private def replaceBinderAnnotation (binder : TSyntax ``Parser.Term.bracketedBin
+   else
+     return #[binder]
+ 
++register_builtin_option checkVariableBinders : Bool := {
++  defValue := true
++  descr := "elaborate the binders of a `variable` command, with all earlier section variables, when it is declared; when false, their errors are only reported by `Command.runTermElabM (reportVariableErrors := true)`"
++}
++
+ @[builtin_command_elab «variable»] def elabVariable : CommandElab
+   | `(variable%$tk $binders*) => do
+     let binders ← binders.flatMapM replaceBinderAnnotation
+     -- Try to elaborate `binders` for sanity checking
+-    runTermElabM fun _ => Term.withSynthesize <| Term.withAutoBoundImplicit <|
+-      Term.elabBinders binders fun xs => do
+-        -- Determine the set of auto-implicits for this variable command and add an inlay hint
+-        -- for them. We will only actually add the auto-implicits to a type when the variables
+-        -- declared here are used in some other declaration, but this is nonetheless the right
+-        -- place to display the inlay hint.
+-        let _ ← Term.addAutoBoundImplicits xs (tk.getTailPos? (canonicalOnly := true))
++    if checkVariableBinders.get (← getOptions) then
++      runTermElabM fun _ => Term.withSynthesize <| Term.withAutoBoundImplicit <|
++        Term.elabBinders binders fun xs => do
++          -- Determine the set of auto-implicits for this variable command and add an inlay hint
++          -- for them. We will only actually add the auto-implicits to a type when the variables
++          -- declared here are used in some other declaration, but this is nonetheless the right
++          -- place to display the inlay hint.
++          let _ ← Term.addAutoBoundImplicits xs (tk.getTailPos? (canonicalOnly := true))
+     -- Remark: if we want to produce error messages when variables shadow existing ones, here is the place to do it.
+     for binder in binders do
+       let varUIds ← (← getBracketedBinderIds binder) |>.mapM (withFreshMacroScope ∘ MonadQuotation.addMacroScope)
+diff --git a/src/Lean/Elab/MutualDef.lean b/src/Lean/Elab/MutualDef.lean
+index 81f3d84..fc05faa 100644
+--- a/src/Lean/Elab/MutualDef.lean
++++ b/src/Lean/Elab/MutualDef.lean
+@@ -2,6 +2,7 @@
+ Copyright (c) 2020 Microsoft Corporation. All rights reserved.
+ Released under Apache 2.0 license as described in the file LICENSE.
+ Authors: Leonardo de Moura
++Modified by Uncharted Intelligence for Leaner (see NOTICE).
+ -/
+ module
+ prelude
+@@ -489,6 +490,12 @@ where
+   getFVars (e : Expr) : MetaM (Array FVarId) :=
+     (·.2.fvarIds) <$> e.collectFVars.run {}
+ 
++/-- Runs `k` with the section variables Lean gives a theorem of type `type`; see `withHeaderSecVars`. A
++variable that is both omitted and referenced is kept. -/
++def withTheoremSecVars {α} (vars : Array Expr) (sc : Command.Scope) (type : Expr) (k : Array Expr → TermElabM α) :
++    TermElabM α :=
++  withHeaderSecVars vars sc #[{ (default : DefViewElabHeader) with type }] k (check := false)
++
+ register_builtin_option deprecated.oldSectionVars : Bool := {
+   defValue := false
+   descr    := "re-enable deprecated behavior of including exactly the section variables used in a declaration"
+@@ -1515,6 +1522,24 @@ private def logGoalsAccomplishedSnapshotTask (views : Array DefView)
+ end Term
+ namespace Command
+ 
++/-- Section variables and their reader contexts must travel with a reused elaboration state.
++Reelaboration may allocate different free variable and metavariable identifiers. -/
++private structure SectionContextSnapshot where
++  vars : Array Expr
++  metaContext : Meta.Context
++  termContext : Term.Context
++  state : Term.SavedState
++
++/-- `DefsParsedSnapshot` paired with the section context task, kept private to `MutualDef` so
++`DefsParsedSnapshot` keeps its upstream layout and hygiene numbering. -/
++private structure DefsParsedWithSectionSnapshot where
++  base : DefsParsedSnapshot
++  sectionContext : Task (Option SectionContextSnapshot) := .pure none
++deriving Nonempty, TypeName
++
++private instance : Language.ToSnapshotTree DefsParsedWithSectionSnapshot where
++  toSnapshotTreeM s := Language.toSnapshotTreeM s.base
++
+ def elabMutualDef (ds : Array Syntax) : CommandElabM Unit := do
+   let opts ← getOptions
+   let headerPromises ← ds.mapM fun _ => IO.Promise.new
+@@ -1543,7 +1568,8 @@ def elabMutualDef (ds : Array Syntax) : CommandElabM Unit := do
+           guard reusedAllHeaders
+           let old ← snap.old?
+           -- blocking wait, `HeadersParsedSnapshot` (and hopefully others) should be quick
+-          let old ← old.val.get.toTyped? DefsParsedSnapshot
++          let old ← (old.val.get.toTyped? DefsParsedWithSectionSnapshot).map (·.base) <|>
++            old.val.get.toTyped? DefsParsedSnapshot
+           let oldParsed ← old.defs[i]?
+           guard <| fullHeaderRef.eqWithInfoAndTraceReuse opts oldParsed.fullHeaderRef
+           -- no syntax guard to store, we already did the necessary checks
+@@ -1559,16 +1585,46 @@ def elabMutualDef (ds : Array Syntax) : CommandElabM Unit := do
+       }
+       reusedAllHeaders := reusedAllHeaders && view.headerSnap?.any (·.old?.isSome)
+     views := views.push view
+-  let defsParsedSnap := { defs, diagnostics := .empty : DefsParsedSnapshot }
++  let sc ← getScope
++  let sectionPromise ← IO.Promise.new
++  let oldSection? := do
++    guard reusedAllHeaders
++    let old ← snap?.bind (·.old?)
++    let old ← old.val.get.toTyped? DefsParsedWithSectionSnapshot
++    old.sectionContext.get
++  -- Fresh section variables cannot accompany an old header state. With no section variables,
++  -- preserve partial header reuse when another header in the mutual block changes.
++  if oldSection?.isNone && !sc.varDecls.isEmpty then
++    views := views.map fun v => { v with headerSnap? := v.headerSnap?.map fun s => { s with old? := none } }
++  let defsParsedSnap : DefsParsedSnapshot := {
++    defs
++    diagnostics := .empty }
+   if let some snap := snap? then
+     -- no non-fatal diagnostics at this point
+-    snap.new.resolve <| .ofTyped defsParsedSnap
+-  let sc ← getScope
++    snap.new.resolve <| .ofTyped ({
++      base := defsParsedSnap
++      sectionContext := sectionPromise.resultD none } : DefsParsedWithSectionSnapshot)
+   -- use hash of all names as stable quot context
+   withInitQuotContext (some (hash (views.map (·.declId[0].getId)))) do
+-  runTermElabM fun vars => do
++  let elaborate (vars : Array Expr) : TermElabM Unit := do
+     Term.elabMutualDef vars sc views
+     Term.logGoalsAccomplishedSnapshotTask views defsParsedSnap
++  if let some sectionCtx := oldSection? then
++    liftTermElabM do
++      withTheReader Meta.Context (fun (_ : Meta.Context) => sectionCtx.metaContext) do
++      withTheReader Term.Context (fun (_ : Term.Context) => sectionCtx.termContext) do
++        let (vars, _) ← Term.withRestoreOrSaveFull (some (sectionCtx.vars, sectionCtx.state)) none (pure #[])
++        sectionPromise.resolve (some sectionCtx)
++        elaborate vars
++  else
++    let startHeartbeats ← IO.getNumHeartbeats
++    runTermElabM fun vars => do
++      let state ← Turbo.scopeSavedStates Term.saveState
++      let passedHeartbeats := (← IO.getNumHeartbeats) - startHeartbeats
++      let state := { state with «meta».core.passedHeartbeats := passedHeartbeats }
++      sectionPromise.resolve <| some {
++        vars, state, metaContext := ← readThe Meta.Context, termContext := ← readThe Term.Context }
++      elaborate vars
+ 
+ builtin_initialize
+   registerTraceClass `Elab.definition.mkClosure
+diff --git a/src/Lean/Elab/Tactic/LibrarySearch.lean b/src/Lean/Elab/Tactic/LibrarySearch.lean
+index 17e947a..dcbe1eb 100644
+--- a/src/Lean/Elab/Tactic/LibrarySearch.lean
++++ b/src/Lean/Elab/Tactic/LibrarySearch.lean
+@@ -2,6 +2,7 @@
+ Copyright (c) 2021-2024 Gabriel Ebner and Lean FRO. All rights reserved.
+ Released under Apache 2.0 license as described in the file LICENSE.
+ Authors: Gabriel Ebner, Joe Hendrix, Kim Morrison
++Modified by Uncharted Intelligence for Leaner (see NOTICE).
+ -/
+ module
+ 
+@@ -37,8 +38,9 @@ def exact? (ref : Syntax) (config : Parser.Tactic.LibrarySearchConfig)
+   let (_, goal) ← (← getMainGoal).intros
+   goal.withContext do
+     let required := (← (required.getD #[]).mapM getFVarId).toList.map .fvar
++    let cache : SolveByElim.ContextCache ← IO.mkRef #[]
+     let tactic := fun goals =>
+-      solveByElim required (exfalso := false) goals (maxDepth := 6) (grind := config.grind) (try? := config.try?)
++      solveByElimWith (some cache) required (exfalso := false) goals (maxDepth := 6) (grind := config.grind) (try? := config.try?)
+     let allowFailure := fun g => do
+       let g ← g.withContext (instantiateMVars (.mvar g))
+       return required.all fun e => e.occurs g
+diff --git a/src/Lean/Elab/Tactic/Omega/Frontend.lean b/src/Lean/Elab/Tactic/Omega/Frontend.lean
+index 3c1a7aa..e56babf 100644
+--- a/src/Lean/Elab/Tactic/Omega/Frontend.lean
++++ b/src/Lean/Elab/Tactic/Omega/Frontend.lean
+@@ -2,6 +2,7 @@
+ Copyright (c) 2023 Lean FRO, LLC. All rights reserved.
+ Released under Apache 2.0 license as described in the file LICENSE.
+ Authors: Kim Morrison
++Modified by Uncharted Intelligence for Leaner (see NOTICE).
+ -/
+ module
+ 
+@@ -92,6 +93,21 @@ def mkAtomLinearCombo (e : Expr) : OmegaM (LinearCombo × OmegaM Expr × List Ex
+   let (n, facts) ← lookup e
+   return ⟨LinearCombo.coordinate n, mkCoordinateEvalAtomsEq e n, facts.getD ∅⟩
+ 
++/-- The sides of the equation `h` proves, as `mkEqTrans` and `mkEqSymm` read them. -/
++private def eqSides (h : Expr) : MetaM (Expr × Expr) := do
++  let some (_, a, b) := (← whnfD (← inferType h)).eq? | throwError "omega: equation expected, got{indentExpr h}"
++  return (a, b)
++
++/-- `mkEqTrans (← mkAppM thm hyps) (← mkEqSymm eval)` for a congruence theorem over `Int` whose implicit arguments
++are the sides of its hypotheses, which are `Eq` proofs: `sides` are those, read off the hypotheses' types rather
++than found by unification, and the terms are the ones `mkAppM`, `mkEqTrans` and `mkEqSymm` build. -/
++private def mkCongrTrans (thm : Name) (sides hyps : Array Expr) (eval : Expr) : MetaM Expr := do
++  let congr := mkAppN (.const thm []) (sides ++ hyps)
++  let (a, b) ← eqSides congr
++  let (c, d) ← eqSides eval
++  let symm := mkApp4 (.const ``Eq.symm [Level.one]) (.const ``Int []) c d eval
++  return mkApp6 (.const ``Eq.trans [Level.one]) (.const ``Int []) a b c congr symm
++
+ mutual
+ 
+ /--
+@@ -147,9 +163,9 @@ partial def asLinearComboImpl (e : Expr) : OmegaM (LinearCombo × OmegaM Expr ×
+     let prf : OmegaM Expr := do
+       let add_eval :=
+         mkApp3 (.const ``LinearCombo.add_eval []) (toExpr l₁) (toExpr l₂) (← atomsCoeffs)
+-      mkEqTrans
+-        (← mkAppM ``Int.add_congr #[← prf₁, ← prf₂])
+-        (← mkEqSymm add_eval)
++      let (h₁, h₂) := (← prf₁, ← prf₂)
++      let ((a, b), (c, d)) := (← eqSides h₁, ← eqSides h₂)
++      mkCongrTrans ``Int.add_congr #[a, b, c, d] #[h₁, h₂] add_eval
+     pure (l₁ + l₂, prf, facts₁ ++ facts₂)
+   | (``HSub.hSub, #[_, _, _, _, e₁, e₂]) => do
+     let (l₁, prf₁, facts₁) ← asLinearCombo e₁
+@@ -157,17 +173,17 @@ partial def asLinearComboImpl (e : Expr) : OmegaM (LinearCombo × OmegaM Expr ×
+     let prf : OmegaM Expr := do
+       let sub_eval :=
+         mkApp3 (.const ``LinearCombo.sub_eval []) (toExpr l₁) (toExpr l₂) (← atomsCoeffs)
+-      mkEqTrans
+-        (← mkAppM ``Int.sub_congr #[← prf₁, ← prf₂])
+-        (← mkEqSymm sub_eval)
++      let (h₁, h₂) := (← prf₁, ← prf₂)
++      let ((a, b), (c, d)) := (← eqSides h₁, ← eqSides h₂)
++      mkCongrTrans ``Int.sub_congr #[a, b, c, d] #[h₁, h₂] sub_eval
+     pure (l₁ - l₂, prf, facts₁ ++ facts₂)
+   | (``Neg.neg, #[_, _, e']) => do
+     let (l, prf, facts) ← asLinearCombo e'
+     let prf' : OmegaM Expr := do
+       let neg_eval := mkApp2 (.const ``LinearCombo.neg_eval []) (toExpr l) (← atomsCoeffs)
+-      mkEqTrans
+-        (← mkAppM ``Int.neg_congr #[← prf])
+-        (← mkEqSymm neg_eval)
++      let h ← prf
++      let (a, b) ← eqSides h
++      mkCongrTrans ``Int.neg_congr #[a, b] #[h] neg_eval
+     pure (-l, prf', facts)
+   | (``HMul.hMul, #[_, _, _, _, x, y]) =>
+     -- If we decide not to expand out the multiplication,
+@@ -183,9 +199,9 @@ partial def asLinearComboImpl (e : Expr) : OmegaM (LinearCombo × OmegaM Expr ×
+             (.app (.const ``Coeffs.isZero []) (toExpr yl.coeffs)))
+           let mul_eval :=
+             mkApp4 (.const ``LinearCombo.mul_eval []) (toExpr xl) (toExpr yl) (← atomsCoeffs) h
+-          mkEqTrans
+-            (← mkAppM ``Int.mul_congr #[← xprf, ← yprf])
+-            (← mkEqSymm mul_eval)
++          let (h₁, h₂) := (← xprf, ← yprf)
++          let ((a, b), (c, d)) := (← eqSides h₁, ← eqSides h₂)
++          mkCongrTrans ``Int.mul_congr #[a, b, c, d] #[h₁, h₂] mul_eval
+         pure (some (LinearCombo.mul xl yl, prf, xfacts ++ yfacts), true)
+       else
+         pure (none, false)
+diff --git a/src/Lean/Meta/LazyDiscrTree.lean b/src/Lean/Meta/LazyDiscrTree.lean
+index 54e08e1..dcf9696 100644
+--- a/src/Lean/Meta/LazyDiscrTree.lean
++++ b/src/Lean/Meta/LazyDiscrTree.lean
+@@ -2,6 +2,7 @@
+ Copyright (c) 2023 Lean FRO, LLC. All rights reserved.
+ Released under Apache 2.0 license as described in the file LICENSE.
+ Authors: Joe Hendrix, Kim Morrison
++Modified by Uncharted Intelligence for Leaner (see NOTICE).
+ -/
+ module
+ 
+@@ -910,7 +911,7 @@ def createImportedEnvironmentSeq (cctx : Core.Context) (ngen : NameGenerator) (e
+       go (← ImportData.new) cacheRef {} start stop
+     where go d cacheRef (tree : PreDiscrTree α) (start stop : Nat) : BaseIO _ := do
+             if start < stop then
+-              let mname := env.header.moduleNames[start]!
++              let mname := env.header.modules[start]!.module
+               let mdata := env.header.moduleData[start]!
+               let tree ← loadImportedModule cctx env act d cacheRef tree mname mdata
+               go d cacheRef tree (start+1) stop
+diff --git a/src/Lean/Meta/Tactic/LibrarySearch.lean b/src/Lean/Meta/Tactic/LibrarySearch.lean
+index 2296198..052cb30 100644
+--- a/src/Lean/Meta/Tactic/LibrarySearch.lean
++++ b/src/Lean/Meta/Tactic/LibrarySearch.lean
+@@ -2,6 +2,7 @@
+ Copyright (c) 2021-2023 Gabriel Ebner and Lean FRO. All rights reserved.
+ Released under Apache 2.0 license as described in the file LICENSE.
+ Authors: Gabriel Ebner, Joe Hendrix, Kim Morrison
++Modified by Uncharted Intelligence for Leaner (see NOTICE).
+ -/
+ module
+ 
+@@ -93,16 +94,10 @@ def tryDischarger (mvarId : MVarId) : MetaM (Option (List MVarId)) := do
+   catch _ =>
+     return none
+ 
+-/--
+-Wrapper for calling `Lean.Meta.SolveByElim.solveByElim with
+-appropriate arguments for library search.
+-
+-If `grind` is true, `grind` will be used as a fallback discharger for subgoals
+-that cannot be closed by other means.
+-If `try?` is true, `try?` will be used as a fallback discharger (via grind internally).
+--/
+-def solveByElim (required : List Expr) (exfalso : Bool) (goals : List MVarId)
+-    (maxDepth : Nat) (grind : Bool := false) (try? : Bool := false) := do
++/-- `solveByElim` with the lemma sets of `cache?`, shared between the searches of one library
++search, whose candidates all pose their subgoals in the goal's local context. -/
++def solveByElimWith (cache? : Option SolveByElim.ContextCache) (required : List Expr) (exfalso : Bool)
++    (goals : List MVarId) (maxDepth : Nat) (grind : Bool := false) (try? : Bool := false) := do
+   let cfg : SolveByElimConfig :=
+     { maxDepth, exfalso := exfalso, symm := true, commitIndependentGoals := true,
+       transparency := ← getTransparency,
+@@ -114,7 +109,21 @@ def solveByElim (required : List Expr) (exfalso : Bool) (goals : List MVarId)
+              else cfg
+   let ⟨lemmas, ctx⟩ ← SolveByElim.mkAssumptionSet false false [] [] #[]
+   let cfg := if !required.isEmpty then cfg.requireUsingAll required else cfg
+-  SolveByElim.solveByElim cfg lemmas ctx goals
++  match cache? with
++  | some cache => SolveByElim.solveByElimWith cache cfg lemmas ctx goals
++  | none => SolveByElim.solveByElim cfg lemmas ctx goals
++
++/--
++Wrapper for calling `Lean.Meta.SolveByElim.solveByElim with
++appropriate arguments for library search.
++
++If `grind` is true, `grind` will be used as a fallback discharger for subgoals
++that cannot be closed by other means.
++If `try?` is true, `try?` will be used as a fallback discharger (via grind internally).
++-/
++def solveByElim (required : List Expr) (exfalso : Bool) (goals : List MVarId)
++    (maxDepth : Nat) (grind : Bool := false) (try? : Bool := false) :=
++  solveByElimWith none required exfalso goals maxDepth grind try?
+ 
+ /--
+ A "modifier" for a declaration.
+@@ -182,6 +191,18 @@ private def constantsPerImportTask : Nat := 6500
+ private builtin_initialize starLemmasExt : IO.Ref (Option (Array (Name × DeclMod))) ←
+   IO.mkRef .none
+ 
++/-- The process-global import search caches (the import discrimination tree and the star-indexed
++lemmas), for carrying them to another process over the same imports, e.g. beside a snapshot image. -/
++def getImportCaches :
++    IO (Option (LazyDiscrTree (Name × DeclMod)) × Option (Array (Name × DeclMod))) :=
++  return (← ext.get, ← starLemmasExt.get)
++
++/-- Installs import search caches from `getImportCaches` in a process over the same imports. -/
++def setImportCaches (tree? : Option (LazyDiscrTree (Name × DeclMod)))
++    (starLemmas? : Option (Array (Name × DeclMod))) : IO Unit := do
++  ext.set tree?
++  starLemmasExt.set starLemmas?
++
+ /-- Create function for finding relevant declarations.
+     Also captures dropped entries in starLemmasExt for fallback search. -/
+ def libSearchFindDecls (ty : Expr) : MetaM (Array (Name × DeclMod)) := do
+@@ -262,6 +283,25 @@ context for that goal, and the name and orientation of a rule to try using with
+ -/
+ @[reducible, expose] def Candidate :=  (MVarId × MetavarContext) × (Name × DeclMod)
+ 
++register_builtin_option librarySearch.shards : Nat := {
++  defValue := 1
++  descr := "split the candidate lemmas of a library search into this many shards by lemma name, so that several checkers can search one goal at once; see `librarySearch.shard`"
++}
++
++register_builtin_option librarySearch.shard : Nat := {
++  defValue := 0
++  descr := "which of the `librarySearch.shards` shards of candidate lemmas this search tries"
++}
++
++/-- With `librarySearch.shards` above one, the candidates whose lemma falls in this search's
++shard. The shards partition the lemmas, so searches over all of them together try every lemma. -/
++def shardCandidates (cs : Array Candidate) : MetaM (Array Candidate) := do
++  let opts ← getOptions
++  let n := librarySearch.shards.get opts
++  if n ≤ 1 then return cs
++  let i := librarySearch.shard.get opts % n
++  return cs.filter fun c => (hash c.2.1).toNat % n == i
++
+ /--
+ Run `searchFn` on both the goal and `symm` applied to the goal.
+ -/
+@@ -309,9 +349,9 @@ private def librarySearchLemma (cfg : ApplyConfig) (act : List MVarId → MetaM
+   withTraceNode `Tactic.librarySearch (fun _ => return m!"trying {name}{ppMod mod} ") do
+     setMCtx mctx
+     let lem ← mkLibrarySearchLemma name mod
+-    let newGoals ← goal.apply lem cfg
++    let newGoals ← profileitM Exception "librarySearch: apply" (← getOptions) do goal.apply lem cfg
+     try
+-      act newGoals
++      profileitM Exception "librarySearch: solve_by_elim" (← getOptions) do act newGoals
+     catch _ =>
+       if ← allowFailure goal then
+         pure newGoals
+@@ -351,6 +391,43 @@ def tryOnEach
+       a := a.push (remaining, ctx)
+   return (.some a)
+ 
++/-- The head constant of a hypothesis or conclusion, as it is written. -/
++private def headConst? (e : Expr) : Option Name :=
++  match e.getForallBody.getAppFn with
++  | .const n _ => some n
++  | _ => none
++
++/--
++The star-indexed lemmas, those whose conclusion is a variable or an equation between variables, are
++thousands, tried in the order they were imported, and none of them is matched to the goal by the
++discrimination tree. This puts first the lemmas whose explicit hypotheses are headed by the same
++constants as the goal's local hypotheses (`a ≠ 0` and `a * b = a * c` for `mul_left_cancel₀`), by
++the number of such hypotheses, keeping the import order among equals. Every lemma is still tried;
++only the order in which a passing search meets its lemma changes.
++-/
++private def orderByHypotheses (goal : MVarId) (cands : Array Candidate) : MetaM (Array Candidate) :=
++  goal.withContext do
++    let mut heads : NameSet := {}
++    for h in ← getLocalHyps do
++      if let some n := headConst? (← instantiateMVars (← inferType h)) then heads := heads.insert n
++    if heads.isEmpty then return cands
++    let env ← getEnv
++    let score (c : Candidate) : Nat := Id.run do
++      let some info := env.find? c.2.1 | return 0
++      let mut type := info.type
++      let mut n := 0
++      while type.isForall do
++        if type.bindingInfo!.isExplicit then
++          if let some h := headConst? type.bindingDomain! then
++            if heads.contains h then n := n + 1
++        type := type.bindingBody!
++      return n
++    let scored := cands.map fun c => (score c, c)
++    -- `qsort` is not stable; the index breaks ties by import order.
++    let indexed := scored.mapIdx fun i (s, c) => (s, i, c)
++    let sorted := indexed.qsort fun (s₁, i₁, _) (s₂, i₂, _) => s₁ > s₂ || (s₁ == s₂ && i₁ < i₂)
++    return sorted.map (·.2.2)
++
+ private def librarySearch' (goal : MVarId)
+     (tactic : List MVarId → MetaM (List MVarId))
+     (allowFailure : MVarId → MetaM Bool)
+@@ -367,7 +444,7 @@ private def librarySearch' (goal : MVarId)
+           abortSpeculation
+         librarySearchLemma cfg tactic allowFailure cand
+     -- First pass: search with droppedKeys (excludes star-indexed lemmas)
+-    let candidates ← librarySearchSymm libSearchFindDecls goal
++    let candidates ← shardCandidates (← librarySearchSymm libSearchFindDecls goal)
+     match ← tryOnEach act candidates collectAll with
+     | none => return none  -- Found a complete solution (only when collectAll = false)
+     | some results =>
+@@ -384,7 +461,8 @@ private def librarySearch' (goal : MVarId)
+       let starLemmas ← getStarLemmas
+       if starLemmas.isEmpty then return some results
+       let mctx ← getMCtx
+-      let starCandidates := starLemmas.map ((goal, mctx), ·)
++      let starCandidates ← shardCandidates (starLemmas.map ((goal, mctx), ·))
++      let starCandidates ← orderByHypotheses goal starCandidates
+       match ← tryOnEach act starCandidates collectAll with
+       | none => return none  -- Found complete solution from star lemmas
+       | some starResults => return some (results ++ starResults)
+diff --git a/src/Lean/Meta/Tactic/Rewrites.lean b/src/Lean/Meta/Tactic/Rewrites.lean
+index e0d86f6..5cf23f2 100644
+--- a/src/Lean/Meta/Tactic/Rewrites.lean
++++ b/src/Lean/Meta/Tactic/Rewrites.lean
+@@ -2,6 +2,7 @@
+ Copyright (c) 2023 Kim Morrison. All rights reserved.
+ Released under Apache 2.0 license as described in the file LICENSE.
+ Authors: Kim Morrison
++Modified by Uncharted Intelligence for Leaner (see NOTICE).
+ -/
+ module
+ 
+@@ -99,6 +100,13 @@ region is unsound to read or write. A process-global ref is rebuilt per process
+ private builtin_initialize ext : IO.Ref (Option (LazyDiscrTree (Name × RwDirection))) ←
+   IO.mkRef .none
+ 
++/-- The process-global import rewrite-lemma tree, for carrying it to another process over the same
++imports, e.g. beside a snapshot image. -/
++def getImportCache : IO (Option (LazyDiscrTree (Name × RwDirection))) := ext.get
++
++/-- Installs an import rewrite-lemma tree from `getImportCache` in a process over the same imports. -/
++def setImportCache (tree? : Option (LazyDiscrTree (Name × RwDirection))) : IO Unit := ext.set tree?
++
+ /--
+ The maximum number of constants an individual task may perform.
+ 
+diff --git a/src/Lean/Meta/Tactic/SolveByElim.lean b/src/Lean/Meta/Tactic/SolveByElim.lean
+index 0eb142e..a655967 100644
+--- a/src/Lean/Meta/Tactic/SolveByElim.lean
++++ b/src/Lean/Meta/Tactic/SolveByElim.lean
+@@ -2,12 +2,15 @@
+ Copyright (c) 2021 Kim Morrison. All rights reserved.
+ Released under Apache 2.0 license as described in the file LICENSE.
+ Authors: Kim Morrison, David Renshaw
++Modified by Uncharted Intelligence for Leaner (see NOTICE).
+ -/
+ module
+ 
+ prelude
+ public import Init.Data.Sum
+ public import Lean.LabelAttribute
++public import Lean.Meta.AbstractMVars
++public import Lean.Meta.CollectMVars
+ public import Lean.Meta.Tactic.Backtrack
+ public import Lean.Meta.Tactic.Constructor
+ public import Lean.Meta.Tactic.Repeat
+@@ -61,7 +64,11 @@ def applyTactics (cfg : ApplyConfig := {}) (transparency : TransparencyMode := .
+         -- `Lean.Elab.Term.synthesizeSyntheticMVarsNoPostponing`.
+         -- It seems we can't reuse that machinery down here in `MetaM`,
+         -- so we just settle for trying to close each subgoal using `inferInstance`.
+-        goals.filterM fun g => try g.inferInstance; pure false catch _ => pure true)
++        goals.filterM fun g => do
++          -- Only a goal whose type is a class can be an instance; the check is far cheaper than
++          -- the search that would fail.
++          if (← g.withContext do isClass? (← g.getType)).isNone then return true
++          try g.inferInstance; pure false catch _ => pure true)
+ 
+ /--
+ `applyFirst lemmas goal` applies the first of the `lemmas`
+@@ -218,6 +225,67 @@ def elabContextLemmas (cfg : SolveByElimConfig) (g : MVarId)
+     MetaM (List Expr) := do
+   g.withContext (Elab.Term.TermElabM.run' do pure ((← ctx cfg) ++ (← lemmas.mapM id)))
+ 
++/--
++What `solveByElim` applies at the goals of one local context, elaborated once rather than at every
++node of the search: each lemma with its metavariables abstracted, to be opened at a goal with fresh
++ones as a new elaboration would create them, or `none` for a lemma that has to be elaborated at
++every goal, and the hypotheses when they mention no metavariable.
++-/
++structure ContextLemmas where
++  lemmas : Array (Option AbstractMVarsResult)
++  hyps : Option (List Expr)
++
++/-- The lemma sets of one `solveByElim` run, by the free variables of their local contexts. -/
++abbrev ContextCache := IO.Ref (Array (Array FVarId × ContextLemmas))
++
++/-- A lemma whose metavariables are all natural is abstracted; a synthetic one keeps its kind only
++when elaborated again. -/
++private def prepareLemma (e : Expr) : MetaM (Option AbstractMVarsResult) := do
++  let e ← instantiateMVars e
++  unless (← (← getMVars e).allM fun m => return (← m.getKind).isNatural) do return none
++  return some (← abstractMVars e)
++
++private def prepareContextLemmas (cfg : SolveByElimConfig) (g : MVarId)
++    (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr)) :
++    MetaM ContextLemmas := g.withContext <| Elab.Term.TermElabM.run' do
++  let hyps ← (← ctx cfg).mapM instantiateMVars
++  let lemmas ← lemmas.toArray.mapM fun l => do prepareLemma (← l)
++  return { lemmas, hyps := if hyps.any (·.hasMVar) then none else some hyps }
++
++/-- The lemmas and hypotheses to apply at `g`: those prepared for its local context, or prepared
++now. Keyed by the context's free variables, which are unique to their declarations in a run. -/
++private def contextLemmas (cache : ContextCache) (cfg : SolveByElimConfig) (g : MVarId)
++    (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr)) :
++    MetaM (List Expr) := g.withContext do
++  let key := (← getLCtx).getFVarIds
++  let prepared ← match (← cache.get).find? (·.1 == key) with
++    | some (_, prepared) => pure prepared
++    | none =>
++      let prepared ← prepareContextLemmas cfg g lemmas ctx
++      cache.modify (·.push (key, prepared))
++      pure prepared
++  let hyps ← match prepared.hyps with
++    | some hyps => pure hyps
++    | none => Elab.Term.TermElabM.run' (ctx cfg)
++  let es ← (prepared.lemmas.zip lemmas.toArray).mapM fun
++    | (some a, _) => return (← openAbstractMVarsResult a).2.2
++    | (none, l) => Elab.Term.TermElabM.run' l
++  return hyps ++ es.toList
++
++/-- `applyLemmas` with the lemma set from `cache`. -/
++private def applyLemmasCached (cache : ContextCache) (cfg : SolveByElimConfig)
++    (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr))
++    (g : MVarId) : MetaM (Meta.Iterator (List MVarId)) := do
++  let es ← contextLemmas cache cfg g lemmas ctx
++  applyTactics cfg.toApplyConfig cfg.transparency es g
++
++/-- `applyFirstLemma` with the lemma set from `cache`. -/
++private def applyFirstLemmaCached (cache : ContextCache) (cfg : SolveByElimConfig)
++    (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr))
++    (g : MVarId) : MetaM (List MVarId) := do
++  let es ← contextLemmas cache cfg g lemmas ctx
++  applyFirst cfg.toApplyConfig cfg.transparency es g
++
+ /-- Returns the list of tactics corresponding to applying the available lemmas to the goal. -/
+ def applyLemmas (cfg : SolveByElimConfig)
+     (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr))
+@@ -232,6 +300,31 @@ def applyFirstLemma (cfg : SolveByElimConfig)
+   let es ← elabContextLemmas cfg g lemmas ctx
+   applyFirst cfg.toApplyConfig cfg.transparency es g
+ 
++/-- `solveByElim` with the lemma sets of `cache`, which a caller running many searches over one
++local context, such as a library search over its candidates, shares between them. -/
++def solveByElimWith (cache : ContextCache) (cfg : SolveByElimConfig)
++    (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr))
++    (goals : List MVarId) : MetaM (List MVarId) := do
++  let cfg := cfg.processOptions
++  try
++    run cache cfg goals
++  catch e => do
++    -- Implementation note: as with `cfg.symm`, this is different from the mathlib3 approach,
++    -- for (not as severe) performance reasons.
++    match goals, cfg.exfalso with
++    | [g], true =>
++      withTraceNode `Meta.Tactic.solveByElim
++          (fun _ => return m!"⏮️ starting over using `exfalso`") do
++        run cache cfg [← g.exfalso]
++    | _, _ => throw e
++where
++  /-- Run either backtracking search, or repeated application, on the list of goals. -/
++  run (cache : ContextCache) (cfg : SolveByElimConfig) : List MVarId → MetaM (List MVarId) :=
++    if cfg.backtracking then
++      backtrack cfg `Meta.Tactic.solveByElim (applyLemmasCached cache cfg lemmas ctx)
++    else
++      Lean.Meta.repeat1' (maxIters := cfg.maxDepth) (applyFirstLemmaCached cache cfg lemmas ctx)
++
+ /--
+ Solve a collection of goals by repeatedly applying lemmas, backtracking as necessary.
+ 
+@@ -251,25 +344,7 @@ Custom wrappers (e.g. `apply_assumption` and `apply_rules`) may modify this beha
+ def solveByElim (cfg : SolveByElimConfig)
+     (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr))
+     (goals : List MVarId) : MetaM (List MVarId) := do
+-  let cfg := cfg.processOptions
+-  try
+-    run cfg goals
+-  catch e => do
+-    -- Implementation note: as with `cfg.symm`, this is different from the mathlib3 approach,
+-    -- for (not as severe) performance reasons.
+-    match goals, cfg.exfalso with
+-    | [g], true =>
+-      withTraceNode `Meta.Tactic.solveByElim
+-          (fun _ => return m!"⏮️ starting over using `exfalso`") do
+-        run cfg [← g.exfalso]
+-    | _, _ => throw e
+-where
+-  /-- Run either backtracking search, or repeated application, on the list of goals. -/
+-  run (cfg : SolveByElimConfig) : List MVarId → MetaM (List MVarId) :=
+-    if cfg.backtracking then
+-      backtrack cfg `Meta.Tactic.solveByElim (applyLemmas cfg lemmas ctx)
+-    else
+-      Lean.Meta.repeat1' (maxIters := cfg.maxDepth) (applyFirstLemma cfg lemmas ctx)
++  solveByElimWith (← IO.mkRef #[]) cfg lemmas ctx goals
+ 
+ /--
+ If `symm` is `true`, then adds in symmetric versions of each hypothesis.

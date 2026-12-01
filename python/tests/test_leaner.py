@@ -1,0 +1,701 @@
+"""Tests for the Python client, run against a fake binary.
+
+No Lean toolchain and no Mathlib: `fake_lean_turbo.py` speaks the same wire
+protocol, so these cover the parts that are the client's own responsibility --
+ordering, state affinity, restart-on-desync, and refusing arguments the binary
+would refuse.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import sys
+from contextlib import AsyncExitStack
+from pathlib import Path
+
+import pytest
+
+from leaner import (
+    BatchChecker,
+    BatchOptions,
+    LeanerError,
+    LeanerLeaseError,
+    LeanerProtocolError,
+    LeanerRequestError,
+    LeanerStateAffinityError,
+    LeanerTimeout,
+    LeanerUsageError,
+    ResidentChecker,
+    TacticServer,
+    TacticServerPool,
+)
+from leaner.aio import AsyncTacticServerPool, SubprocessJsonlTransport
+
+FAKE = Path(__file__).with_name("fake_lean_turbo.py")
+
+
+@pytest.fixture
+def fake(tmp_path: Path) -> Path:
+    """A launcher-wrapped fake binary, executable and on a real path."""
+    target = tmp_path / "fake-engine"
+    target.write_text(FAKE.read_text())
+    target.chmod(0o755)
+    return target
+
+
+def checker(fake: Path, **kw) -> BatchChecker:
+    # `launcher` puts the interpreter in front, so the fake needs no shebang
+    # resolution and the test works wherever python lives.
+    return BatchChecker(
+        binary=fake, launcher=(sys.executable,), use_lake_env=False, **kw
+    )
+
+
+def resident(fake: Path, **kw) -> ResidentChecker:
+    return ResidentChecker(
+        binary=fake, launcher=(sys.executable,), use_lake_env=False, **kw
+    )
+
+
+def server(fake: Path, **kw) -> TacticServer:
+    return TacticServer(
+        binary=fake, launcher=(sys.executable,), use_lake_env=False, **kw
+    )
+
+
+# ---------------------------------------------------------------- resident --
+def test_resident_checker_keeps_one_process_across_batches(fake: Path) -> None:
+    with resident(fake) as rc:
+        first = rc.check([("a", "theorem a : 1 = 1 := rfl"), ("b", "BOOM")])
+        pid = rc._proc.pid
+        second = rc.check([("c", "theorem c : 2 = 2 := rfl")])
+        assert [r.id for r in first] == ["a", "b"]
+        assert [r.ok for r in first] == [True, False]
+        assert first[1].failure_reason
+        assert [r.id for r in second] == ["c"] and second[0].ok
+        assert rc.running and rc._proc.pid == pid
+        assert rc.batches == 2 and rc.verdicts == 3
+    assert not rc.running
+
+
+def test_resident_checker_keeps_an_unread_verdict_out_of_the_next_batch(fake: Path) -> None:
+    # "First proof that passes wins": the rest of the batch is left unread. Its verdicts stayed in the
+    # pipe and were taken, by id, for the verdicts of the next batch: three wrong proofs came back passed.
+    with resident(fake) as rc:
+        passing = ["theorem a : 1 = 1 := rfl"] * 3
+        for first in rc.check_unordered([{"cmd": cmd} for cmd in passing]):
+            break
+        assert first.ok
+        second = rc.check([{"cmd": "BOOM"}] * 3)
+        assert [(r.id, r.ok) for r in second] == [("req-0", False), ("req-1", False), ("req-2", False)]
+        assert [r.ok for r in rc.check([{"cmd": cmd} for cmd in passing])] == [True, True, True]
+
+
+def test_resident_checker_restarts_after_the_engine_exits(fake: Path) -> None:
+    rc = resident(fake)
+    try:
+        assert rc.check([("a", "theorem a : 1 = 1 := rfl")])[0].ok
+        pid = rc._proc.pid
+        with pytest.raises(LeanerError, match="outstanding"):
+            rc.check([("x", "DIE"), ("y", "theorem y : 1 = 1 := rfl")])
+        assert not rc.running
+        again = rc.check([("z", "theorem z : 1 = 1 := rfl")])
+        assert again[0].ok and rc.running and rc._proc.pid != pid
+    finally:
+        rc.close()
+
+
+def test_resident_checker_refuses_duplicate_ids_and_ordered_modes(fake: Path) -> None:
+    with resident(fake) as rc:
+        with pytest.raises(LeanerUsageError, match="unique"):
+            rc.check([("a", "x"), ("a", "y")])
+    with pytest.raises(LeanerUsageError, match="mode"):
+        resident(fake, mode="inline")
+
+
+def test_resident_checker_empty_batch_is_free(fake: Path) -> None:
+    rc = resident(fake)
+    assert rc.check([]) == []
+    assert not rc.running
+
+
+# ------------------------------------------------------------------- batch --
+def test_check_returns_request_order(fake: Path) -> None:
+    """The engine answers in completion order; the client restores request order."""
+    reqs = [(f"t{i}", f"theorem t{i} : True := trivial") for i in range(10)]
+    results = checker(fake).check(reqs)
+    assert [r.id for r in results] == [i for i, _ in reqs]
+    assert all(r.ok for r in results)
+
+
+def test_check_reports_failures_with_a_reason(fake: Path) -> None:
+    results = checker(fake).check([("bad", "BOOM"), ("good", "theorem g : True := trivial")])
+    by_id = {r.id: r for r in results}
+    assert by_id["bad"].ok is False
+    assert by_id["bad"].failure_reason == "fake failure"
+    assert by_id["good"].ok is True
+    assert by_id["good"].failure_reason is None
+
+
+def test_duplicate_ids_are_refused(fake: Path) -> None:
+    """Verdicts are matched to requests by id, so duplicates cannot be matched."""
+    with pytest.raises(LeanerUsageError, match="unique"):
+        checker(fake).check([("same", "a"), ("same", "b")])
+
+
+def test_missing_verdict_is_an_error_not_a_short_list(fake: Path) -> None:
+    """One result per request is the engine's guarantee; a gap must not be
+    silently returned as a shorter list a caller might zip against inputs."""
+    from leaner.errors import LeanerError
+
+    with pytest.raises(LeanerError, match="one-result-per-request"):
+        checker(fake).check([("a", "DROPME"), ("b", "theorem b : True := trivial")])
+
+
+def test_non_json_output_is_an_error(fake: Path) -> None:
+    """A line that is not JSON means the stream cannot be trusted to be
+    verdicts, so it is reported rather than skipped."""
+    from leaner.errors import LeanerError
+
+    with pytest.raises(LeanerError, match="non-JSON"):
+        checker(fake).check([("a", "GARBAGE"), ("b", "theorem b : True := trivial")])
+
+
+def test_empty_batch_is_not_a_subprocess(fake: Path) -> None:
+    assert checker(fake).check([]) == []
+
+
+def test_mem_mb_refused_where_it_cannot_work() -> None:
+    """Mirrors the binary: RLIMIT_AS applied to a process that already mapped
+    Mathlib reclaims nothing, so the flag is refused rather than ignored."""
+    opts = BatchOptions(mode="inline", mem_mb=512)
+    with pytest.raises(LeanerUsageError, match="forked per check"):
+        opts.validate()
+    BatchOptions(mode="pool", mem_mb=512).validate()
+    BatchOptions(mode="fork", mem_mb=512).validate()
+    # `kernel` is dispatched to the pool by the binary, so it forks per check
+    # and the cap is armed. Refusing it here was a regression.
+    BatchOptions(mode="kernel", mem_mb=512).validate()
+
+
+def test_no_axioms_is_refused() -> None:
+    """Mirrors the binary: without the axiom walk a `sorry` or `native_decide`
+    proof comes back `ok`, so the option is refused rather than honoured."""
+    with pytest.raises(LeanerUsageError, match="axiom"):
+        BatchOptions(mode="pool", axioms=False).validate()
+    with pytest.raises(LeanerUsageError, match="axiom"):
+        BatchOptions(mode="inline", axioms=False).to_args()
+
+
+def test_target_travels_with_the_request() -> None:
+    from leaner.batch import CheckRequest, _coerce
+
+    req = CheckRequest(id="t", cmd="theorem t : True := trivial", target="t")
+    assert req.to_json() == {"id": "t", "cmd": "theorem t : True := trivial", "target": "t"}
+    assert CheckRequest(id="u", cmd="x").to_json() == {"id": "u", "cmd": "x"}
+    coerced = _coerce({"id": "v", "cmd": "y", "target": "v"}, 0)
+    assert coerced.target == "v"
+    assert _coerce({"id": "w", "cmd": "z"}, 1).target is None
+
+
+def test_export_delta_needs_a_base_and_reaches_the_binary() -> None:
+    with pytest.raises(LeanerUsageError, match="delta_base_id"):
+        BatchOptions(export_delta="/tmp/d").validate()
+    with pytest.raises(LeanerUsageError, match="pool, fork or inline"):
+        BatchOptions(mode="kernel", export_delta="/tmp/d", delta_base_id="b").validate()
+    args = BatchOptions(export_delta="/tmp/d", delta_base_id="mathlib-v4.34.1").to_args()
+    assert args[args.index("--export-delta") + 1] == "/tmp/d"
+    assert args[args.index("--delta-base-id") + 1] == "mathlib-v4.34.1"
+
+
+def test_export_statements_needs_a_base_and_reaches_the_binary() -> None:
+    with pytest.raises(LeanerUsageError, match="delta_base_id"):
+        BatchOptions(export_statements="/tmp/s").validate()
+    args = BatchOptions(export_statements="/tmp/s", delta_base_id="b").to_args()
+    assert args[args.index("--export-statements") + 1] == "/tmp/s"
+    assert args[args.index("--delta-base-id") + 1] == "b"
+    from leaner.results import CheckResult
+    assert CheckResult.from_json({"id": "c", "ok": False, "statement": "/s/c-1.challenge.ndjson"}).statement == "/s/c-1.challenge.ndjson"
+
+
+def test_result_carries_the_delta_path() -> None:
+    from leaner.results import CheckResult
+
+    assert CheckResult.from_json({"id": "a", "ok": True, "delta": "/d/a-1.ndjson"}).delta == "/d/a-1.ndjson"
+    assert CheckResult.from_json({"id": "b", "ok": False}).delta is None
+
+
+def test_non_batch_mode_is_refused() -> None:
+    with pytest.raises(LeanerUsageError, match="does not read a batch"):
+        BatchOptions(mode="tactic").validate()
+    with pytest.raises(LeanerUsageError, match="unknown mode"):
+        BatchOptions(mode="taktik").validate()
+
+
+def test_bad_option_values_are_refused_before_spawning() -> None:
+    for opts in (
+        BatchOptions(jobs=0),
+        BatchOptions(window=0),
+        BatchOptions(heartbeats=-1),
+        BatchOptions(timeout_s=-1),
+        BatchOptions(spares=-1),
+    ):
+        with pytest.raises(LeanerUsageError):
+            opts.validate()
+
+
+def test_unknown_option_name_is_refused(fake: Path) -> None:
+    with pytest.raises(LeanerUsageError, match="unknown option"):
+        checker(fake, jbs=4)
+
+
+# ------------------------------------------------------------------ tactic --
+def test_init_apply_and_close(fake: Path) -> None:
+    with server(fake) as s:
+        state = s.init("theorem t : True := by")
+        assert state.n_goals == 1 and not state.done
+        closed = s.apply(state, "close it")
+        assert closed.done and closed.n_goals == 0
+
+
+def test_isolated_tactic_flag_reaches_the_server_command(fake: Path) -> None:
+    # The fake rejects every unknown flag, so successfully starting it confirms
+    # the opt-in is represented in the shared client's argv.
+    with server(fake, isolate_tactics=True) as s:
+        assert s.apply(s.init("theorem t : True := by"), "close it").proved
+
+
+def test_failing_tactic_raises_but_try_apply_does_not(fake: Path) -> None:
+    with server(fake) as s:
+        state = s.init("theorem t : True := by")
+        with pytest.raises(LeanerRequestError):
+            s.apply(state, "BOOM")
+        step = s.try_apply(state, "BOOM")
+        assert step.ok is False and step.error == "fake tactic failure"
+
+
+def test_apply_many_returns_one_result_per_tactic(fake: Path) -> None:
+    with server(fake) as s:
+        state = s.init("theorem t : True := by")
+        tactics = ["simp", "BOOM", "close it"]
+        steps = s.apply_many(state, tactics)
+        assert [x.tactic for x in steps] == tactics
+        assert [x.ok for x in steps] == [True, False, True]
+        assert steps[2].closed_the_proof
+        # Each success gets its own state id, so the search can expand any child.
+        ids = [x.state.state_id for x in steps if x.state is not None]
+        assert len(ids) == len(set(ids))
+
+
+def test_done_and_proved_are_different_questions(fake: Path) -> None:
+    """`closed_the_proof` must mean proved, not out of goals.
+
+    A tactic that closes the goals with a hole in the term is `done` and not
+    `proved`. When this meant `done`, a search reading it recorded a solve on a
+    statement it had not proved.
+    """
+    with server(fake) as s:
+        state = s.init("theorem t : True := by")
+
+        honest = s.apply(state, "close it")
+        assert honest.done and honest.proved
+        assert honest.bad_axioms == () and not honest.used_sorry
+
+        cheat = s.apply(state, "cheat")
+        assert cheat.done, "the goals are gone either way"
+        assert not cheat.proved
+        assert cheat.used_sorry and "sorryAx" in cheat.bad_axioms
+
+        steps = s.apply_many(state, ["close it", "cheat"])
+        assert [x.out_of_goals for x in steps] == [True, True]
+        assert [x.closed_the_proof for x in steps] == [True, False]
+
+
+def test_a_proved_flag_that_contradicts_itself_is_refused(fake: Path) -> None:
+    """`proved` is the field a reward reads, so it is not taken on trust.
+
+    A response claiming `proved` alongside untrusted axioms, or alongside goals
+    still remaining, is a desynchronised or wrong server, and the desync must
+    surface rather than being read as a solve.
+    """
+    from leaner.tactic import TacticServer as _TS
+
+    with server(fake) as s:
+        state = s.init("theorem t : True := by")
+        with pytest.raises(LeanerProtocolError):
+            _TS._decode_state(
+                s,
+                {"state": 1, "goals": "no goals", "n_goals": 0, "done": True,
+                 "proved": True, "bad_axioms": ["sorryAx"]},
+                state.epoch,
+            )
+        with pytest.raises(LeanerProtocolError):
+            _TS._decode_state(
+                s,
+                {"state": 1, "goals": "|- True", "n_goals": 1, "done": False,
+                 "proved": True},
+                state.epoch,
+            )
+
+
+def test_a_server_with_no_verdict_is_read_as_unproved(fake: Path) -> None:
+    """Silence is not consent.
+
+    A binary predating the axiom gate sends no `proved` field. Defaulting it to
+    true would turn every such server back into the false accept this exists to
+    stop, so the absent value rejects.
+    """
+    from leaner.tactic import TacticServer as _TS
+
+    with server(fake) as s:
+        state = s.init("theorem t : True := by")
+        old = _TS._decode_state(
+            s,
+            {"state": 1, "goals": "no goals", "n_goals": 0, "done": True},
+            state.epoch,
+        )
+        assert old.done and not old.proved
+
+
+def test_state_from_another_server_is_refused(fake: Path) -> None:
+    with server(fake, server_id=0) as a, server(fake, server_id=1) as b:
+        state = a.init("theorem t : True := by")
+        with pytest.raises(LeanerStateAffinityError, match="belongs to server"):
+            b.apply(state, "simp")
+
+
+def test_state_from_a_previous_epoch_is_refused(fake: Path) -> None:
+    """A restart invalidates every handle: an MVarId means nothing in the
+    replacement process."""
+    with server(fake) as s:
+        state = s.init("theorem t : True := by")
+        s.restart()
+        with pytest.raises(LeanerStateAffinityError, match="epoch"):
+            s.apply(state, "simp")
+
+
+def test_desync_restarts_and_raises(fake: Path) -> None:
+    with server(fake) as s:
+        state = s.init("theorem t : True := by")
+        epoch_before = s.epoch
+        with pytest.raises(LeanerProtocolError):
+            s.apply(state, "GARBAGE")
+        assert s.epoch > epoch_before
+        # Still usable afterwards.
+        assert s.init("theorem t2 : True := by").n_goals == 1
+
+
+def test_client_timeout_restarts_the_process(fake: Path) -> None:
+    with server(fake, request_timeout_s=1.0) as s:
+        state = s.init("theorem t : True := by")
+        with pytest.raises(LeanerTimeout):
+            s.apply(state, "HANG")
+        assert s.init("theorem t3 : True := by").n_goals == 1
+
+
+def test_server_hard_timeout_is_classified_and_restarted(fake: Path) -> None:
+    with server(fake, request_timeout_s=10.0) as s:
+        state = s.init("theorem t : True := by")
+        epoch_before = s.epoch
+        with pytest.raises(LeanerTimeout, match="hard deadline"):
+            s.apply(state, "HARD_EXIT")
+        assert s.epoch > epoch_before
+        assert s.init("theorem t4 : True := by").n_goals == 1
+
+
+def test_stats_and_drop(fake: Path) -> None:
+    with server(fake) as s:
+        state = s.init("theorem t : True := by")
+        assert s.stats().live == 1
+        s.drop(state)
+        assert s.stats().live == 0
+
+
+def test_pool_leases_are_exclusive(fake: Path) -> None:
+    with TacticServerPool(
+        size=2, binary=fake, launcher=(sys.executable,), use_lake_env=False
+    ) as pool:
+        with pool.lease() as one, pool.lease() as two:
+            assert one.server_id != two.server_id
+
+
+# ------------------------------------------------------------------- async --
+def test_async_pool_round_trip(fake: Path) -> None:
+    async def go() -> None:
+        def factory(server_id: int):
+            return SubprocessJsonlTransport(
+                (sys.executable, str(fake), "--mode", "tactic"),
+                env=dict(os.environ),
+            )
+
+        async with AsyncTacticServerPool(size=2, transport_factory=factory) as pool:
+            async with pool.session() as s:
+                state = await s.init("theorem t : True := by")
+                steps = await s.apply_many(state, ["simp", "close it"])
+                assert [x.ok for x in steps] == [True, True]
+                assert steps[1].closed_the_proof
+                assert (await s.stats()).live >= 1
+
+    asyncio.run(go())
+
+
+def test_async_server_hard_timeout_is_classified_and_restarted(fake: Path) -> None:
+    async def go() -> None:
+        def factory(server_id: int):
+            return SubprocessJsonlTransport(
+                (sys.executable, str(fake), "--mode", "tactic"),
+                env=dict(os.environ),
+            )
+
+        async with AsyncTacticServerPool(size=1, transport_factory=factory) as pool:
+            async with pool.session() as s:
+                state = await s.init("theorem t : True := by")
+                with pytest.raises(LeanerTimeout, match="timed out"):
+                    await s.apply(state, "HARD_EXIT")
+                with pytest.raises(LeanerStateAffinityError, match="epoch"):
+                    await s.apply(state, "simp")
+                assert (await s.init("theorem t4 : True := by")).n_goals == 1
+
+    asyncio.run(go())
+
+
+def test_async_searches_share_servers_and_release_their_states(fake: Path) -> None:
+    """Capacity comes from searches, not processes.
+
+    `session()` takes a whole server, so N concurrent searches would need N
+    processes. `search()` shares one, which is what makes thousands of them
+    affordable -- ~60 KiB against ~470 MiB. This checks the properties that
+    make sharing safe: each search stays on one server, work interleaves
+    without cross-talk, and closing a search releases the states it allocated
+    rather than leaving them on a server that outlives it.
+    """
+
+    async def go() -> None:
+        def factory(server_id: int):
+            return SubprocessJsonlTransport(
+                (sys.executable, str(fake), "--mode", "tactic"),
+                env=dict(os.environ),
+            )
+
+        async with AsyncTacticServerPool(size=2, transport_factory=factory) as pool:
+            async with AsyncExitStack() as stack:
+                searches = [
+                    await stack.enter_async_context(pool.search()) for _ in range(8)
+                ]
+                assert pool.live_searches == 8
+                # Least-loaded assignment spreads them evenly over the pool.
+                assert sorted(s.server_id for s in searches) == [0, 0, 0, 0, 1, 1, 1, 1]
+
+                states = [await s.init(f"theorem t{i} : True := by")
+                          for i, s in enumerate(searches)]
+                # A state belongs to the server its search is on.
+                for s, st in zip(searches, states):
+                    assert st.server_id == s.server_id
+
+                # Interleaved, so a leak would land mid-flight.
+                for s, st in zip(searches, states):
+                    step = await s.try_apply(st, "close it")
+                    assert step.closed_the_proof
+
+                # The states are really there before anyone closes.
+                assert (await searches[0].stats()).live > 0
+
+            # Every search closed with the stack; nothing is still counted.
+            assert pool.live_searches == 0
+
+            # And the states they allocated were released, not orphaned on a
+            # server that outlives them.
+            async with pool.search() as s:
+                assert (await s.stats()).live == 0
+
+    asyncio.run(go())
+
+
+def test_searches_per_server_bounds_concurrency(fake: Path) -> None:
+    """Sharing must not quietly remove the bound `session()` provided.
+
+    A lease bounded concurrency as a side effect: callers waited for a free
+    server. Sharing removes that, so a pool that wants a bound sets one
+    explicitly -- and it is no longer tied to the process count.
+    """
+
+    async def go() -> None:
+        def factory(server_id: int):
+            return SubprocessJsonlTransport(
+                (sys.executable, str(fake), "--mode", "tactic"),
+                env=dict(os.environ),
+            )
+
+        async with AsyncTacticServerPool(
+            size=1, searches_per_server=2, transport_factory=factory
+        ) as pool:
+            async with AsyncExitStack() as stack:
+                await stack.enter_async_context(pool.search())
+                await stack.enter_async_context(pool.search())
+                assert pool.live_searches == 2
+
+                # The third has to wait for room.
+                third = asyncio.create_task(
+                    stack.enter_async_context(pool.search())
+                )
+                await asyncio.sleep(0)
+                assert not third.done(), "the cap did not hold"
+
+                # Closing one lets it in.
+                await stack.aclose()
+                await asyncio.wait_for(third, timeout=5)
+
+    asyncio.run(go())
+
+
+def test_a_closed_async_search_is_refused(fake: Path) -> None:
+    async def go() -> None:
+        def factory(server_id: int):
+            return SubprocessJsonlTransport(
+                (sys.executable, str(fake), "--mode", "tactic"),
+                env=dict(os.environ),
+            )
+
+        async with AsyncTacticServerPool(size=1, transport_factory=factory) as pool:
+            async with pool.search() as s:
+                await s.init("theorem t : True := by")
+            with pytest.raises(LeanerLeaseError):
+                await s.init("theorem t2 : True := by")
+
+    asyncio.run(go())
+
+
+def test_async_transport_owns_and_kills_the_launcher_process_group(monkeypatch) -> None:
+    observed: dict[str, object] = {}
+
+    class Stdin:
+        closed = False
+
+        def is_closing(self) -> bool:
+            return self.closed
+
+        def close(self) -> None:
+            self.closed = True
+
+        async def wait_closed(self) -> None:
+            return None
+
+    class Process:
+        pid = 31415
+        returncode = None
+        stdin = Stdin()
+
+        async def communicate(self):
+            self.returncode = -9
+            return b"", b""
+
+        async def wait(self):
+            self.returncode = -9
+            return self.returncode
+
+        def kill(self):
+            observed["fallback_kill"] = True
+
+    process = Process()
+
+    async def create(*command, **kwargs):
+        observed["command"] = command
+        observed["kwargs"] = kwargs
+        return process
+
+    monkeypatch.setattr("leaner.aio.asyncio.create_subprocess_exec", create)
+    monkeypatch.setattr(
+        "leaner.aio.os.killpg",
+        lambda pid, sig: observed.update(killpg=(pid, sig)),
+    )
+
+    async def go() -> None:
+        transport = SubprocessJsonlTransport(("lake", "env", "fake-engine"))
+        await transport.start()
+        await transport.close()
+
+    asyncio.run(go())
+
+    assert observed["kwargs"]["start_new_session"] is (os.name == "posix")  # type: ignore[index]
+    if os.name == "posix":
+        assert observed["killpg"] == (process.pid, 9)
+        assert "fallback_kill" not in observed
+
+
+def test_async_state_affinity(fake: Path) -> None:
+    async def go() -> None:
+        def factory(server_id: int):
+            return SubprocessJsonlTransport(
+                (sys.executable, str(fake), "--mode", "tactic"), env=dict(os.environ)
+            )
+
+        async with AsyncTacticServerPool(size=2, transport_factory=factory) as pool:
+            async with pool.session() as a:
+                state = await a.init("theorem t : True := by")
+            async with pool.session() as b:
+                if b.server_id != state.server_id:
+                    with pytest.raises(LeanerStateAffinityError):
+                        await b.apply(state, "simp")
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize('width', [0, 5, -1, 1.5, True])
+def test_bad_tactic_lanes(fake: Path, width) -> None:
+    from leaner.tactic import tactic_server_command
+    for make in (
+        lambda: server(fake, tactic_lanes=width),
+        lambda: AsyncTacticServerPool(size=1, binary=fake, use_lake_env=False, tactic_lanes=width),
+        lambda: tactic_server_command('checker', heartbeats=0, imports=None, tactic_lanes=width),
+    ):
+        with pytest.raises(LeanerUsageError, match='tactic_lanes'):
+            make()
+
+
+def test_tactic_lane_commands(fake: Path) -> None:
+    from leaner.tactic import tactic_server_command
+    assert '--tactic-lanes' not in server(fake)._argv()
+    for width in (2, 4):
+        argv = server(fake, tactic_lanes=width)._argv()
+        assert argv[argv.index('--tactic-lanes') + 1] == str(width)
+        assert tactic_server_command('checker', heartbeats=0, imports=None,
+                                     tactic_lanes=width)[-2:] == ('--tactic-lanes', str(width))
+    with pytest.raises(LeanerUsageError, match='isolate_tactics'):
+        server(fake, tactic_lanes=2, isolate_tactics=True)
+    with pytest.raises(LeanerUsageError, match='isolate_tactics'):
+        AsyncTacticServerPool(size=1, binary=fake, use_lake_env=False,
+                              tactic_lanes=2, isolate_tactics=True)
+
+
+def test_native_tactic_commands(fake: Path, tmp_path: Path) -> None:
+    from leaner.tactic import tactic_server_command
+    bundle = tmp_path / 'bundle with spaces'
+    assert '--native-tactics' not in server(fake)._argv()
+    argv = server(fake, native_tactics=bundle)._argv()
+    assert argv[argv.index('--native-tactics') + 1] == str(bundle)
+    assert tactic_server_command('checker', heartbeats=0, imports=None,
+                                 native_tactics=bundle)[-2:] == ('--native-tactics', str(bundle))
+    assert BatchOptions(native_tactics=bundle).to_args()[-2:] == ['--native-tactics', str(bundle)]
+    assert '--native-tactics' not in BatchOptions().to_args()
+
+
+def test_prebuild_search_commands(fake: Path) -> None:
+    from leaner.tactic import tactic_server_command
+    assert '--prebuild-search' not in server(fake)._argv()
+    assert server(fake, prebuild_search=True)._argv()[-1] == '--prebuild-search'
+    assert '--prebuild-search' not in tactic_server_command('checker', heartbeats=0, imports=None)
+    assert tactic_server_command('checker', heartbeats=0, imports=None,
+                                 prebuild_search=True)[-1] == '--prebuild-search'
+    assert '--prebuild-search' not in BatchOptions().to_args()
+    assert BatchOptions(prebuild_search=True).to_args()[-1] == '--prebuild-search'
+    pool = AsyncTacticServerPool(size=1, binary=fake, use_lake_env=False, prebuild_search=True)
+    assert pool._servers[0]._transport.command[-1] == '--prebuild-search'
+    pool = AsyncTacticServerPool(size=1, binary=fake, use_lake_env=False)
+    assert '--prebuild-search' not in pool._servers[0]._transport.command
+
+
+def test_window_is_left_to_the_binary_unless_set() -> None:
+    assert '--window' not in BatchOptions().to_args()
+    args = BatchOptions(window=4).to_args()
+    assert args[args.index('--window') + 1] == '4'

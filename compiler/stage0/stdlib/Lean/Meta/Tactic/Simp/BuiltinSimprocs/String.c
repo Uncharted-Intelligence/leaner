@@ -2192,8 +2192,8 @@ return v___x_721_;
 }
 else
 {
-lean_dec(v_tail_709_);
 lean_dec_ref_known(v___x_708_, 2);
+lean_dec(v_tail_709_);
 lean_del_object(v___x_706_);
 lean_del_object(v___x_702_);
 goto v___jp_696_;

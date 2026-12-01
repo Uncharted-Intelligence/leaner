@@ -1,0 +1,27 @@
+Leaner
+Copyright (c) 2026 Uncharted Intelligence
+
+This product is licensed under the Apache License 2.0 (see LICENSE).
+
+compiler/ contains Lean 4, version 4.35.0 (https://github.com/leanprover/lean4,
+commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc), copyright Microsoft Corporation,
+the Lean FRO and the Lean contributors, released under the Apache License 2.0,
+with third-party components listed in compiler/LICENSES (and mimalloc, copyright
+Microsoft Corporation and Daan Leijen, under the MIT License). Uncharted
+Intelligence has modified many of its files (including compiler/stage0/
+regenerated from those modifications). The first commit of this repository's
+history is the unmodified upstream tree, so `git diff` against it shows every
+modification.
+
+compiler/src/Lean/Turbo/Engine/ExportDelta.lean adapts term-export code from
+lean4export (https://github.com/leanprover/lean4export), copyright the Lean FRO
+and contributors, released under the Apache License 2.0.
+
+overlays/ contains files of Mathlib (https://github.com/leanprover-community/mathlib4,
+revision 56a005855ea17e0b0958f73ec801ae140b0a1679), copyright their authors as
+stated in each file, released under the Apache License 2.0, modified by
+Uncharted Intelligence as described in the README of each overlay.
+
+benchmark/mathlib-10000.jsonl.gz and profiles/training-mathlib.jsonl contain
+theorems and proofs taken from the same revision of Mathlib, under the same
+license.

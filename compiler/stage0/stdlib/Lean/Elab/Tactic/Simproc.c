@@ -1834,8 +1834,8 @@ goto v___jp_454_;
 }
 else
 {
-lean_dec_ref_known(v_declName_467_, 2);
 lean_dec(v_pre_468_);
+lean_dec_ref_known(v_declName_467_, 2);
 lean_del_object(v___x_452_);
 v___y_455_ = v_a_446_;
 v___y_456_ = v_a_447_;

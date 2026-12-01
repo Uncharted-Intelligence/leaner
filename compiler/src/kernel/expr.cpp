@@ -4,6 +4,7 @@ Released under Apache 2.0 license as described in the file LICENSE.
 
 Author: Leonardo de Moura
         Soonho Kong
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 */
 #include <vector>
 #include <sstream>
@@ -418,6 +419,8 @@ expr lower_loose_bvars(expr const & e, unsigned s, unsigned d) {
     if (d == 0 || s >= get_loose_bvar_range(e))
         return e;
     lean_assert(s >= d);
+    if (is_bvar(e))
+        return mk_bvar(bvar_idx(e) - nat(d));
     return replace(e, [=](expr const & e, unsigned offset) -> optional<expr> {
             unsigned s1 = s + offset;
             if (s1 < s)
@@ -448,6 +451,8 @@ extern "C" LEAN_EXPORT object * lean_expr_lower_loose_bvars(b_obj_arg e, b_obj_a
 expr lift_loose_bvars(expr const & e, unsigned s, unsigned d) {
     if (d == 0 || s >= get_loose_bvar_range(e))
         return e;
+    if (is_bvar(e))
+        return mk_bvar(bvar_idx(e) + nat(d));
     return replace(e, [=](expr const & e, unsigned offset) -> optional<expr> {
             unsigned s1 = s + offset;
             if (s1 < s)

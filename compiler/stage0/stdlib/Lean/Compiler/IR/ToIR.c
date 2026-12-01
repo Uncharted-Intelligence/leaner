@@ -1893,16 +1893,16 @@ goto v_reusejp_610_;
 }
 v_reusejp_610_:
 {
-lean_object* v___x_612_; lean_object* v___x_613_; lean_object* v___x_614_; lean_object* v___x_8394__overap_615_; lean_object* v___x_616_; 
+lean_object* v___x_612_; lean_object* v___x_613_; lean_object* v___x_614_; lean_object* v___x_7937__overap_615_; lean_object* v___x_616_; 
 v___x_612_ = l_StateRefT_x27_instMonad___redArg(v___x_611_);
 v___x_613_ = l_Lean_IR_instInhabitedFnBody_default__1;
 v___x_614_ = l_instInhabitedOfMonad___redArg(v___x_612_, v___x_613_);
-v___x_8394__overap_615_ = lean_panic_fn_borrowed(v___x_614_, v_msg_582_);
+v___x_7937__overap_615_ = lean_panic_fn_borrowed(v___x_614_, v_msg_582_);
 lean_dec(v___x_614_);
 lean_inc(v___y_585_);
 lean_inc_ref(v___y_584_);
 lean_inc(v___y_583_);
-v___x_616_ = lean_apply_4(v___x_8394__overap_615_, v___y_583_, v___y_584_, v___y_585_, lean_box(0));
+v___x_616_ = lean_apply_4(v___x_7937__overap_615_, v___y_583_, v___y_584_, v___y_585_, lean_box(0));
 return v___x_616_;
 }
 }
@@ -2376,9 +2376,9 @@ return v___x_828_;
 LEAN_EXPORT lean_object* l_Lean_IR_ToIR_lowerLet___lam__6___boxed(lean_object* v_args_831_, lean_object* v_i_832_, lean_object* v_updateHeader_833_, lean_object* v_continueLet_834_, lean_object* v_var_835_, lean_object* v___y_836_, lean_object* v___y_837_, lean_object* v___y_838_, lean_object* v___y_839_){
 _start:
 {
-uint8_t v_updateHeader_9451__boxed_840_; lean_object* v_res_841_; 
-v_updateHeader_9451__boxed_840_ = lean_unbox(v_updateHeader_833_);
-v_res_841_ = l_Lean_IR_ToIR_lowerLet___lam__6(v_args_831_, v_i_832_, v_updateHeader_9451__boxed_840_, v_continueLet_834_, v_var_835_, v___y_836_, v___y_837_, v___y_838_);
+uint8_t v_updateHeader_8994__boxed_840_; lean_object* v_res_841_; 
+v_updateHeader_8994__boxed_840_ = lean_unbox(v_updateHeader_833_);
+v_res_841_ = l_Lean_IR_ToIR_lowerLet___lam__6(v_args_831_, v_i_832_, v_updateHeader_8994__boxed_840_, v_continueLet_834_, v_var_835_, v___y_836_, v___y_837_, v___y_838_);
 lean_dec(v___y_838_);
 lean_dec_ref(v___y_837_);
 lean_dec(v___y_836_);

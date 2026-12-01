@@ -5,6 +5,7 @@ Released under Apache 2.0 license as described in the file LICENSE.
 Author: Leonardo de Moura
 */
 #pragma once
+#include <unordered_map>
 #include <unordered_set>
 #include <memory>
 #include <utility>
@@ -16,6 +17,7 @@ Author: Leonardo de Moura
 #include "kernel/environment.h"
 #include "kernel/local_ctx.h"
 #include "kernel/expr_maps.h"
+#include "kernel/flat_expr_map.h"
 
 namespace lean {
 /** \brief Lean Type Checker. It can also be used to infer types, check whether a
@@ -23,13 +25,16 @@ namespace lean {
 class type_checker {
 public:
     class state {
-        typedef expr_map<expr> infer_cache;
-        typedef lean::unordered_set<expr_pair, expr_pair_hash, expr_pair_eq> expr_pair_set;
+        typedef flat_expr_map infer_cache;
+        typedef flat_expr_pair_set expr_pair_set;
         environment               m_env;
         name_generator            m_ngen;
         infer_cache               m_infer_type[2];
-        expr_map<expr>            m_whnf_core;
-        expr_map<expr>            m_whnf;
+        flat_expr_map             m_whnf_core;
+        flat_expr_map             m_whnf;
+        /* Node counts of the terms the shared reduction caches may hold (0: may not), by object,
+           for this declaration; see `shareable_size`. */
+        std::unordered_map<lean_object *, unsigned> m_share;
         /* Positive and negative caches for `is_def_eq`. Since kernel expressions contain no
            metavariables and free variables are globally unique with fixed types, the result of
            `is_def_eq` is a function of its two arguments, so both results can be cached and shared
@@ -39,7 +44,7 @@ public:
            depend on evaluation order. */
         expr_pair_set             m_success;
         expr_pair_set             m_failure;
-        expr_map<expr>            m_unfold;
+        flat_expr_map             m_unfold;
         friend type_checker;
     public:
         state(environment const & env);
@@ -173,6 +178,7 @@ public:
        If `cheap_proj = true`, then it uses `whnf_core` at `s` when trying to reduce projections `s.i` instead of `whnf`.
     */
     expr whnf_core(expr const & e, bool cheap_rec = false, bool cheap_proj = false);
+    unsigned shareable_size(expr const & e);
     expr whnf_core_cheap(expr const & e) {
         return whnf_core(e, true, true);
     }

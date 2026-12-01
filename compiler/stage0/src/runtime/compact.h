@@ -86,7 +86,9 @@ public:
     ~object_compactor();
     object_compactor operator=(object_compactor const &) = delete;
     object_compactor operator=(object_compactor &&) = delete;
-    void operator()(object * o);
+    /* Compacts `o` as the region root. The objects of the Lean array `first`, when given, are
+       compacted before `o` so that they, and whatever they reference, precede the rest. */
+    void operator()(object * o, object * first = nullptr);
     size_t size() const { return static_cast<char*>(m_end) - static_cast<char*>(m_begin); }
     void const * data() const { return m_begin; }
     // Allocate `sz` bytes of zeroed memory.
@@ -144,5 +146,26 @@ public:
     region_reader operator=(region_reader const &) = delete;
     region_reader operator=(region_reader &&) = delete;
     object * read();
+};
+
+/**
+\brief Registers the address range of a loaded compacted region.
+
+Objects inside compacted regions carry no reference counts, so `lean_mark_persistent` can skip
+them without reading their headers. When `prefetch` is set and `LEAN_OLEAN_PREFETCH=1` is in the
+environment, a background thread populates the region's pages.
+*/
+LEAN_EXPORT void register_compacted_region(void * begin, size_t size, bool prefetch);
+/** Removes a range registered with `register_compacted_region`; waits for any prefetch of it. */
+LEAN_EXPORT void unregister_compacted_region(void * begin, size_t size);
+
+/** Scoped read access to the compacted region registry. */
+class LEAN_EXPORT compacted_region_lookup {
+    bool m_locked;
+public:
+    compacted_region_lookup();
+    ~compacted_region_lookup();
+    /** Returns true if `p` points into a registered compacted region. */
+    bool contains(void const * p) const;
 };
 }

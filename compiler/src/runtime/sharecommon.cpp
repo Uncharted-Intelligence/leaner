@@ -3,6 +3,7 @@ Copyright (c) 2020 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 
 Author: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 */
 #include <cstring>
 #include "runtime/sharecommon.h"
@@ -352,15 +353,14 @@ lean_object * sharecommon_quick_fn::check_cache(lean_object * a) {
 lean_object * sharecommon_quick_fn::save(lean_object * a, lean_object * new_a) {
     lean_assert(lean_is_st(new_a));
     lean_assert(lean_internal_get_rc(new_a) == 1);
-    auto it = m_set.find(new_a);
+    auto insertion = m_set.insert(new_a);
     lean_object * result;
-    if (it == m_set.end()) {
+    if (insertion.second) {
         // `new_a` is a new object
-        m_set.insert(new_a);
         result = new_a;
     } else {
         // We already have a maximally shared object that is equal to `new_a`
-        result = *it;
+        result = *insertion.first;
         DEBUG_CODE({
                 if (lean_is_ctor(new_a)) {
                     lean_assert(lean_is_ctor(result));
@@ -388,12 +388,7 @@ lean_object * sharecommon_quick_fn::save(lean_object * a, lean_object * new_a) {
 
 // `sarray` and `string`
 lean_object * sharecommon_quick_fn::visit_terminal(lean_object * a) {
-    auto it = m_set.find(a);
-    if (it == m_set.end()) {
-        m_set.insert(a);
-    } else {
-        a = *it;
-    }
+    a = *m_set.insert(a).first;
     lean_inc_ref(a);
     return a;
 }

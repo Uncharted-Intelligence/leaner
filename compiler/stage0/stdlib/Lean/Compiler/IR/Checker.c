@@ -695,9 +695,9 @@ goto v___jp_177_;
 v___jp_166_:
 {
 lean_object* v___x_170_; lean_object* v___x_172_; 
-v___x_170_ = lean_nat_add(v___y_168_, v___y_169_);
+v___x_170_ = lean_nat_add(v___y_167_, v___y_169_);
 lean_dec(v___y_169_);
-lean_dec(v___y_168_);
+lean_dec(v___y_167_);
 if (v_isShared_163_ == 0)
 {
 lean_ctor_set(v___x_162_, 4, v_r_140_);
@@ -726,7 +726,7 @@ lean_object* v___x_174_;
 if (v_isShared_151_ == 0)
 {
 lean_ctor_set(v___x_150_, 4, v___x_172_);
-lean_ctor_set(v___x_150_, 3, v___y_167_);
+lean_ctor_set(v___x_150_, 3, v___y_168_);
 lean_ctor_set(v___x_150_, 2, v_v_154_);
 lean_ctor_set(v___x_150_, 1, v_k_153_);
 lean_ctor_set(v___x_150_, 0, v___x_165_);
@@ -740,7 +740,7 @@ v_reuseFailAlloc_175_ = lean_alloc_ctor(0, 5, 0);
 lean_ctor_set(v_reuseFailAlloc_175_, 0, v___x_165_);
 lean_ctor_set(v_reuseFailAlloc_175_, 1, v_k_153_);
 lean_ctor_set(v_reuseFailAlloc_175_, 2, v_v_154_);
-lean_ctor_set(v_reuseFailAlloc_175_, 3, v___y_167_);
+lean_ctor_set(v_reuseFailAlloc_175_, 3, v___y_168_);
 lean_ctor_set(v_reuseFailAlloc_175_, 4, v___x_172_);
 v___x_174_ = v_reuseFailAlloc_175_;
 goto v_reusejp_173_;
@@ -785,8 +785,8 @@ if (lean_obj_tag(v_r_156_) == 0)
 lean_object* v_size_183_; 
 v_size_183_ = lean_ctor_get(v_r_156_, 0);
 lean_inc(v_size_183_);
-v___y_167_ = v___x_181_;
-v___y_168_ = v___x_182_;
+v___y_167_ = v___x_182_;
+v___y_168_ = v___x_181_;
 v___y_169_ = v_size_183_;
 goto v___jp_166_;
 }
@@ -794,8 +794,8 @@ else
 {
 lean_object* v___x_184_; 
 v___x_184_ = lean_unsigned_to_nat(0u);
-v___y_167_ = v___x_181_;
-v___y_168_ = v___x_182_;
+v___y_167_ = v___x_182_;
+v___y_168_ = v___x_181_;
 v___y_169_ = v___x_184_;
 goto v___jp_166_;
 }
@@ -1921,9 +1921,9 @@ return v___x_452_;
 v___jp_433_:
 {
 lean_object* v___x_437_; lean_object* v___x_438_; 
-v___x_437_ = lean_st_ref_put(v___y_434_, v___y_436_);
+v___x_437_ = lean_st_ref_put(v___y_435_, v___y_436_);
 v___x_438_ = lean_alloc_ctor(0, 1, 0);
-lean_ctor_set(v___x_438_, 0, v___y_435_);
+lean_ctor_set(v___x_438_, 0, v___y_434_);
 return v___x_438_;
 }
 v___jp_439_:
@@ -1936,16 +1936,16 @@ if (v___x_443_ == 0)
 {
 lean_object* v___x_444_; 
 v___x_444_ = l_Std_DTreeMap_Internal_Impl_insert___at___00Lean_IR_Checker_markIndex_spec__1___redArg(v_i_427_, v___x_442_, v___x_441_);
-v___y_434_ = v___y_440_;
-v___y_435_ = v___x_442_;
+v___y_434_ = v___x_442_;
+v___y_435_ = v___y_440_;
 v___y_436_ = v___x_444_;
 goto v___jp_433_;
 }
 else
 {
 lean_dec(v_i_427_);
-v___y_434_ = v___y_440_;
-v___y_435_ = v___x_442_;
+v___y_434_ = v___x_442_;
+v___y_435_ = v___y_440_;
 v___y_436_ = v___x_441_;
 goto v___jp_433_;
 }

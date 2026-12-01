@@ -3,6 +3,7 @@ Copyright (c) 2014 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 
 Author: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 */
 #include "runtime/stackinfo.h"
 #include "runtime/thread.h"
@@ -19,6 +20,7 @@ namespace lean {
 extern "C" object* initialize_Init(uint8_t);
 extern "C" object* initialize_Std(uint8_t);
 extern "C" object* initialize_Lean(uint8_t);
+extern "C" object* initialize_Lean_Turbo_Main(uint8_t);
 #ifdef LEAN_MINIMAL_CORE_INIT
 extern "C" object* initialize_Lean_Compiler_ExportAttr(uint8_t);
 extern "C" object* initialize_Lean_Compiler_IR_CompilerM(uint8_t);
@@ -108,6 +110,9 @@ extern "C" LEAN_EXPORT void lean_initialize() {
        for them of resolving the above issues to allow for leaner linking and so we make an
        exception only for the separately linked, never-elaborating paranoid build as above. */
     consume_io_result(initialize_Lean(builtin));
+    // Turbo helpers can be imported by ordinary Lean code. Their native constants must be
+    // initialized even though the optional modules are outside Lean's import closure.
+    consume_io_result(initialize_Lean_Turbo_Main(builtin));
 #endif
     initialize_kernel_module();
     init_default_print_fn();

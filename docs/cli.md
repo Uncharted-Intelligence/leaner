@@ -1,0 +1,198 @@
+# The `leaner` command
+
+```
+leaner check FILE...      check Lean files, folders of them, or proof lists, and report which are correct
+leaner serve              check proofs sent as JSON lines on standard input, for programs
+leaner tactics            apply tactics to proof states one at a time, for proof search
+leaner snapshot FILE      save a header snapshot of --imports for fast startup
+leaner build [ARGS]       build a Lake project, sharing loaded imports between its files
+leaner doctor             check the toolchain, PATH, Lake project and engine setup
+leaner version            print Leaner's version and the Lean version it is
+leaner help               print a summary of the commands and options
+```
+
+## `leaner check`
+
+```console
+$ leaner check examples/first-steps
+! examples/first-steps/unfinished.lean: uses sorry
+✗ examples/first-steps/wrong.lean:3:47: Tactic `decide` proved that the proposition
+    2 + 2 = 5
+  is false
+2 of 4 correct, 1 wrong, 1 incomplete (0.2 s)
+```
+
+Each argument is one of:
+
+- **a `.lean` file**, with its `import` lines at the top, as Lean reads it. It
+  is correct when Lean accepts it without errors and without `sorry`, and every
+  declaration and `example` in it passes Lean's kernel.
+- **a folder**: every `.lean` file in it and in its subfolders, in name order.
+  Folders whose name starts with a dot, such as `.lake` and `.git`, are skipped.
+- **a `.jsonl` file**: a list of proofs, one JSON object per line, each with the
+  statement it must prove (see below).
+
+Each file is checked on its own, so a file cannot use what another file
+declares unless it imports it as a module, which must be built first (`lake
+build`). Files that share their imports load them once and are checked in
+parallel, including files written with Lean's `module` system. Leaner reports a file as soon as its check ends, so the order of the
+entries can differ from run to run; the summary comes last.
+
+An entry starts with `✗` for a wrong proof and `!` for an incomplete one, that
+is a proof with `sorry`. Correct files are not listed. When the error has a
+place, the entry gives the file's line and column, counting the import lines,
+as `lean` prints them.
+
+### Proof lists
+
+A proof list holds one JSON object per line:
+
+| field | | meaning |
+|---|---|---|
+| `id` | optional | the proof's name in the report; the line number when it is missing |
+| `cmd` | required | the proof: Lean commands that declare `target` |
+| `target` | required | the name of the theorem `cmd` must declare |
+| `statement` | required | the type the theorem must have, as a Lean term |
+| `header` | optional | commands to run before the statement, such as `open` or `variable` |
+
+A proof is correct when `cmd` declares `target`, whose type must be `statement`
+up to Lean's definitional equality, as for `theorem target : statement := ...`;
+every declaration it adds passes Lean's kernel; and it does not use `sorry`. The `statement`, `target` and `header` are trusted; only `cmd` is not.
+
+```console
+$ leaner check examples/statements.jsonl --imports Init
+✗ changed_statement: target proof does not prove the expected statement
+2 of 3 correct, 1 wrong (0.2 s)
+```
+
+The proofs of a list are checked against `--imports`, Mathlib by default. When
+you give several lists, each proof's name in the report is prefixed with its
+list's path as you gave it, as in `proofs/a.jsonl:swap`.
+
+### Options
+
+| option | default | meaning |
+|---|---|---|
+| `--jobs N` | the number of hardware threads | how many proofs are checked at a time |
+| `--timeout S` | 60 | the seconds a proof may take; a proof that takes longer is wrong |
+| `--deadline-ms N` | `timeout * 1000` | cooperative wall-clock limit per proof in milliseconds (`check`, `serve`) |
+| `--spares N` | `max(2, jobs / 2)` | replacement workers on crash or hard timeout (`check`, `serve`) |
+| `--strict` | off | accept only proofs that depend on Lean's three standard axioms and only state and prove theorems: `sorry`, `native_decide`, `#eval`, `run_tac`, `set_option`, search tactics such as `exact?`, and commands other than `theorem`, `lemma`, `example`, `def`, `abbrev`, `open`, `namespace`, `section`, `variable` and `universe` are refused ([the strict policy](checking.md#the-strict-policy)) |
+| `--stop-at-first-error` | off | stop checking a proof on its first error (`check`, `serve`) |
+| `--block-helpers N` | 0 | fork up to `N` helpers for long proofs' `have`/`calc` blocks (`check`, `serve`) |
+| `--header-cache N` | 0 | cache up to `N` elaborated trusted headers across statements (`check`, `serve`) |
+| `--snapshot FILE` | none | load a pre-saved header snapshot instead of importing (`check`, `serve`, `tactics`) |
+| `--snapshot-in-memory` | off | copy the snapshot image into RAM on load (`check`, `serve`, `tactics`) |
+| `--native-tactics DIR` | none | load a compiled native tactic bundle (`check`, `serve`, `tactics`, `snapshot`; supported on Lean `4.35.0`, falls back to the interpreter on `< 4.35.0`) |
+| `--prebuild-search` | off | prebuild `exact?`/`apply?`/`rw?` indexes before serving, or save them with `snapshot` |
+| `--tactic-lanes N` | 1 | concurrent candidates for `apply_many`, 1..4 (`tactics`) |
+| `--isolate-tactics` | off | run each tactic candidate in a forked process (`tactics`) |
+| `--imports M,...` | `Mathlib` | the modules proof lists and snapshots use; files use their own `import` lines |
+| `--json` | off | write one JSON verdict per proof instead of the report, as [checking.md](checking.md#verdicts) describes; `ok` is Lean's verdict, so a proof with `sorry` has `ok` and `used_sorry` both true |
+| `--quiet` | off | write only the summary |
+
+`leaner check` exits with 0 when every proof is correct, 1 when one is not, and
+2 when it cannot check them: an unknown option, a proof list with a line that is
+not JSON, or imports that cannot be loaded, such as Mathlib outside a project
+that has it.
+
+### Finding the imports
+
+Leaner finds imports where Lean finds them. When `LEAN_PATH` is set, it uses
+that. Otherwise, inside a Lake project, in any folder of it, it asks the
+project's `lake env`, so a project that depends on Mathlib has Mathlib; and
+elsewhere it has Lean's own library (`Init`, `Std` and `Lean`). A Mathlib project
+must use a supported Lean release (`>= v4.33.0`, such as `v4.33.0`, `v4.34.0`,
+or `v4.35.0`) with the matching Mathlib tag, and be built or fetched with
+`lake exe cache get`; [the README](../README.md#check-files) shows the quickest
+way.
+
+## `leaner serve`
+
+Starts a checker that keeps the imports loaded: write one JSON request per line
+on its standard input, and read one JSON verdict per line on its standard
+output, in the order the checks end. Requests have the fields of a proof list,
+plus `deadline_ms`, and the checker stops when its input closes.
+
+```sh
+echo '{"id": "a", "target": "t", "statement": "1 + 1 = 2", "cmd": "theorem t : 1 + 1 = 2 := rfl"}' |
+  leaner serve --imports Init
+```
+
+It takes `--jobs`, `--timeout`, `--strict` and `--imports`. [Checking proofs
+from programs](checking.md) describes the requests, verdicts, cancellation and
+races, and the [Python package](../python/README.md) drives it for you.
+
+## `leaner tactics`
+
+Starts a server that holds proof states and applies tactics to them, one step
+at a time, for proof search. It takes `--imports`, `--timeout` (per tactic),
+`--strict`, `--snapshot`, `--snapshot-in-memory`, `--native-tactics`,
+`--prebuild-search`, `--tactic-lanes` and `--isolate-tactics`. See [the tactic
+server](checking.md#the-tactic-server).
+
+## `leaner snapshot`
+
+Saves a pre-loaded header snapshot of `--imports` (default `Mathlib`) so later
+`leaner check`, `leaner serve` and `leaner tactics` runs start in a fraction of
+a second with `--snapshot FILE`:
+
+```sh
+leaner snapshot mathlib.snap --imports Mathlib
+leaner serve --snapshot mathlib.snap --imports Mathlib
+```
+
+Pass `--multi-file` for the smaller form that maps existing `.olean` files, or
+`--prebuild-search` to save the `exact?`/`apply?`/`rw?` indexes beside the image.
+
+## `leaner build`
+
+Runs `lake build` with Leaner's Lake: files that start with `import Mathlib`
+(or reach `Mathlib` through their first import) are compiled in processes that
+loaded Mathlib once, instead of one fresh `lean` per file. Every argument is
+passed on to Lake. Plain `lake build`, with Leaner's `lake`, does the same, and
+`lake build --fresh` compiles every file in a fresh `lean`, as Lean's Lake
+does. It needs Python 3. See [building Lake projects](../leanker/README.md).
+
+## `leaner doctor`
+
+Checks the active Leaner toolchain, `PATH` (including whether `elan` shadows
+Leaner's `lean` or `lake`), Python 3, resident Lake helpers, the current Lake
+project's `lean-toolchain` against the active toolchain's Lean version, `lake
+env`, and that the checking engine can import `Init`.
+
+## Choosing a Lean version
+
+When installed with `install.sh`, `~/.leaner/bin/leaner` (from
+`scripts/leaner-dispatch`; `$LEANER_HOME/bin/leaner` when `LEANER_HOME` is set)
+is a multi-version dispatcher that routes each command to the matching toolchain
+under `~/.leaner/toolchains/<version>`. It chooses the version in this order:
+
+1. A leading `+<version>` argument, stripped before forwarding the command (for
+   example `leaner +v4.34.0 check ...`).
+2. `$LEANER_TOOLCHAIN`, if set and non-empty.
+3. The nearest `lean-toolchain` file found by walking upward from the current
+   directory.
+4. `$LEANER_HOME/current/bin/leaner`, or otherwise the highest installed
+   toolchain `>= v4.33.0` under `$LEANER_HOME/toolchains/`.
+
+Version strings accept `v4.34.0`, `4.34.0`, or `leanprover/lean4:v4.34.0`
+(whitespace is trimmed and normalized to `vX.Y.Z`). None of the invalid or
+missing-toolchain cases fall back to another version; all exit with status `2`:
+if an explicit version or `lean-toolchain` specifies a version below `v4.33.0`
+(including `v4.33.0-rc1`), an unsupported channel such as `nightly-*` or
+`pr-release-*`, or a malformed string, `leaner` exits `2` with an error
+explaining why the version or channel is rejected. If a requested version
+`>= v4.33.0` is not installed in `$LEANER_HOME/toolchains/`, `leaner` exits `2`,
+lists installed toolchains if any, and prints how to install the requested
+version.
+
+Toolchain-local binaries (`~/.leaner/toolchains/<version>/bin/leaner`, or
+`stage1/bin/leaner` in a source build) always invoke their sibling `lean`
+directly and do not accept `+version`.
+
+```sh
+leaner +v4.34.0 version                 # run a specific installed toolchain
+LEANER_TOOLCHAIN=v4.33.0 leaner version # override via environment variable
+cd ~/my-lean-4.34-project && leaner check .  # uses the project's lean-toolchain
+```
