@@ -778,8 +778,15 @@ sequential forks: at `--jobs 128` (192 processes, spares included) that was
 
 The work is the same `n` forks either way, but they do not have to be
 sequential. Each newly forked process forks the rest of its own subtree before
-becoming a worker, so the number of forks on the critical path is `O(log n)`
-and the rest overlap.
+becoming a worker: it hands the upper half of the indices it owns to a child,
+then the upper half of what is left to the next child, and so on, so every
+process that exists is forking at once and the last one exists after
+`⌈log₂ n⌉` forks. Splitting the indices in two and forking both halves from the
+same process, as this did before, put about twice that on the critical path:
+the second subtree started one fork after the first at every level. For 96
+workers (64 active, 32 spares) with Mathlib imported on a 64-core EPYC 9V45, at
+about 40 ms a fork, the last worker was ready 557 ms after the first fork that
+way (the median 390 ms), and 335 ms after it this way (the median 334 ms).
 
 Returns `none` in the process that should carry on as the parent, and
 `some i` in each child, naming the worker it has become.
@@ -791,17 +798,16 @@ partial def spawnWorkers (base count : Nat) : IO (Option Nat) := do
     throw (IO.userError s!"fork failed while spawning worker {base}")
   if pid != 0 then
     return none
-  -- Child: it owns `base`, and splits the remaining indices into two subtrees
-  -- it forks itself. Both recursive calls return `none` here, in the forking
-  -- process; the processes they create return their own index up through them.
-  let rest := count - 1
-  let half := rest / 2
-  match ← spawnWorkers (base + 1 + half) (rest - half) with
-  | some i => return some i
-  | none =>
-    match ← spawnWorkers (base + 1) half with
-    | some i => return some i
-    | none   => return some base
+  -- Child: it owns `[base, base + count)`. While it owns more than itself, it forks the upper half
+  -- of what it owns as a subtree of its own. Each recursive call returns `none` here, in the forking
+  -- process; the processes it creates return their own index up through it.
+  let mut owned := count
+  while owned > 1 do
+    let half := owned / 2
+    owned := owned - half
+    if let some i := (← spawnWorkers (base + owned) half) then
+      return some i
+  return some base
 
 /-- Have the spare behind `hw`/`hr`, taken over and still pristine, fork worker `j` on fresh fifos: its
 handles and pid, or `none` when the fork failed. The spare's reply comes before the fifos are opened, in
@@ -1247,7 +1253,12 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     -- process that forks is single-threaded when it does.
     resetTaskManager 2
     let cfg := { cfg with orphansReaped := ← reapOrphans, owner := ← ownerPipe }
-    match ← spawnWorkers 0 total with
+    -- The active workers, then the spares as a tree of their own: half as many, one fork fewer deep, so
+    -- they are ready about when the active ones are, and no active worker waits for a spare's fork.
+    let worker? ← match ← spawnWorkers 0 n with
+      | some i => pure (some i)
+      | none => spawnWorkers n resident
+    match worker? with
     | some i =>
       let (rp, sp) := paths[i]!
       let cpu := if cpus.isEmpty then none else some cpus[i % cpus.size]!
