@@ -581,6 +581,27 @@ def test_f2_resident_worker_links_like_leans_own_executables(repo_root: Path) ->
     assert re.search(r'"--linker-flags=[^"]*\$\{LEANC_OPTS\}', rule), rule
 
 
+def test_f2_runtime_c_is_compiled_like_its_cxx_for_leanshared(repo_root: Path) -> None:
+    # On Linux the runtime goes into libleanshared.so, so its C++ is compiled with `-fPIC -ftls-model=initial-exec`.
+    # Its C (runtime/turbo.c) was compiled as the compiler's default position-independent executable code. With
+    # LEANER_LTO=thin, ThinLTO imported turbo.c's functions into interrupt.cpp's module with that PIE flag, its
+    # initial-exec thread-locals became local-exec, and the link of libleanshared.so failed
+    # (`relocation R_X86_64_TPOFF32 against lean::g_rec_depth cannot be used with -shared`).
+    src = repo_root / "compiler" / "src"
+    runtime = (src / "runtime" / "CMakeLists.txt").read_text(encoding="utf-8")
+    objs = runtime[runtime.index("RUNTIME_OBJS"):]
+    objs = objs[: objs.index(")")]
+    assert re.search(r"^\s*\w+\.c\s*$", objs, re.M), "the runtime has no C source any more; drop this test"
+    text = (src / "CMakeLists.txt").read_text(encoding="utf-8")
+    linux = text[text.index('if(CMAKE_SYSTEM_NAME MATCHES "Linux")\n  if(BSYMBOLIC)'):]
+    linux = linux[: linux.index('elseif(CMAKE_SYSTEM_NAME MATCHES "Darwin")')]
+    cxx = re.search(r'string\(APPEND CMAKE_CXX_FLAGS "([^"]*)"\)', linux)
+    c = re.search(r'string\(APPEND CMAKE_C_FLAGS "([^"]*)"\)', linux)
+    assert cxx and "-fPIC" in cxx.group(1), linux
+    assert c is not None, "the runtime's C gets no Linux flags"
+    assert set(cxx.group(1).split()) <= set(c.group(1).split()), (cxx.group(1), c.group(1))
+
+
 def test_f2_build_version_rejects_unsupported_and_unknown_versions(
     repo_root: Path, hermetic_env: HermeticEnv, request: pytest.FixtureRequest
 ) -> None:

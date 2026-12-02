@@ -600,6 +600,11 @@ if(CMAKE_SYSTEM_NAME MATCHES "Linux")
     string(APPEND LEANC_SHARED_LINKER_FLAGS " -Wl,-Bsymbolic")
     string(APPEND TOOLCHAIN_SHARED_LINKER_FLAGS " -Wl,-Bsymbolic")
   endif()
+  # The runtime's C (`runtime/turbo.c`) goes into `leanshared` with the C++, so it is compiled the same way. Built
+  # as the compiler's default position-independent executable code instead, it is still linked, but with
+  # `LEANER_LTO=thin` ThinLTO imports its functions into the C++ runtime's modules together with its PIE flag, and
+  # their initial-exec thread-locals become local-exec, which a shared library cannot hold.
+  string(APPEND CMAKE_C_FLAGS " -fPIC -ftls-model=initial-exec")
   string(APPEND CMAKE_CXX_FLAGS " -fPIC -ftls-model=initial-exec")
   string(APPEND LEANC_EXTRA_CC_FLAGS " -fPIC")
   string(APPEND TOOLCHAIN_SHARED_LINKER_FLAGS " -Wl,-rpath=\\$$ORIGIN/..:\\$$ORIGIN")
