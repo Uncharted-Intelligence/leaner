@@ -171,6 +171,17 @@ class LeanerCommands(unittest.TestCase):
         self.assertIn("✓ Leaner ", done.stdout)
         self.assertIn("✓ Checking engine (`lean --turbo`) initialized `Init`", done.stdout)
 
+    def test_doctor_says_whether_executables_can_be_linked(self):
+        # Lean's releases bundle a C compiler and linker for Lake to build executables with; Leaner's use the
+        # system's, which also needs lld and the development files of GMP, libuv and OpenSSL. Without them
+        # `lake build` of an executable failed and nothing had said what was missing.
+        done = subprocess.run([str(LEANER), "doctor"], text=True, capture_output=True, timeout=120,
+                              env=dict(ENV, LEAN_CC="/nonexistent/cc"))
+        self.assertIn("! `/nonexistent/cc` cannot link executables against this toolchain", done.stdout)
+        self.assertIn("✓ Checking engine", done.stdout)
+        # This host builds Leaner, so it has what linking needs.
+        self.assertIn("links executables against this toolchain", leaner("doctor").stdout)
+
     def test_pool_warns_once_on_unknown_fields_and_allows_metadata(self):
         rows = [
             dict(id="a", target="t", statement="True", cmd="theorem t : True := trivial",

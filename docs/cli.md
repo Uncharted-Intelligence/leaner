@@ -161,9 +161,11 @@ does. It needs Python 3. See [building Lake projects](../leanker/README.md).
 ## `leaner doctor`
 
 Checks the active Leaner toolchain, `PATH` (including whether `elan` shadows
-Leaner's `lean` or `lake`), Python 3, resident Lake helpers, the current Lake
-project's `lean-toolchain` against the active toolchain's Lean version, `lake
-env`, and that the checking engine can import `Init`.
+Leaner's `lean` or `lake`), Python 3, resident Lake helpers, whether the system's
+C compiler links executables against the toolchain (which `lake build` of an
+executable needs), the current Lake project's `lean-toolchain` against the active
+toolchain's Lean version, `lake env`, and that the checking engine can import
+`Init`.
 
 ## Choosing a Lean version
 

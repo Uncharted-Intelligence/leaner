@@ -10,6 +10,7 @@ public import Lean.Data.Json
 import Init.Data.String.Legacy
 import Init.Data.String.Modify
 public import Init.System.Platform
+import Lean.Compiler.FFI
 
 /-!
 # The `leaner` command
@@ -471,6 +472,32 @@ def doctor : IO UInt32 := do
     IO.println s!"✓ Resident build helpers installed in {helperDir}"
   else
     IO.println s!"! Resident build helpers missing in {helperDir}: {", ".intercalate missingHelpers.toList} (`leaner build` will fall back to fresh `lean`)"
+  -- Lake compiles an executable's C and links it with a C compiler, `LEAN_CC` or one the toolchain bundles, as
+  -- Lean's releases do and Leaner's do not, or else `CC` or `cc`: the system's, which also needs the linker and the
+  -- libraries' development files this toolchain was built with. A program that only returns links the same way.
+  let cc ← do
+    if let some cc ← IO.getEnv "LEAN_CC" then pure cc
+    else if ← (sysroot / "bin" / "clang").pathExists then pure (sysroot / "bin" / "clang").toString
+    else pure ((← IO.getEnv "CC").getD "cc")
+  let linkError? ← try
+      let dir ← IO.FS.createTempDir
+      try
+        IO.FS.writeFile (dir / "probe.c") "int main(void) { return 0; }\n"
+        let out ← IO.Process.output {
+          cmd := cc, args := #[(dir / "probe.c").toString, "-o", (dir / "probe").toString] ++
+            Lean.Compiler.FFI.getLinkerFlags sysroot }
+        pure (if out.exitCode == 0 then none else some (lastLogLine out.stderr))
+      finally
+        IO.FS.removeDirAll dir
+    catch e => pure (some (toString e))
+  match linkError? with
+  | none => IO.println s!"✓ `{cc}` links executables against this toolchain (`lake build` of an executable)"
+  | some e =>
+    IO.println s!"! `{cc}` cannot link executables against this toolchain, which `lake build` of an executable needs: {e}"
+    if System.Platform.isOSX then
+      IO.println "  Install Xcode's command line tools (xcode-select --install) and: brew install gmp libuv openssl@3"
+    else
+      IO.println "  On Ubuntu: sudo apt install clang lld libgmp-dev libuv1-dev libssl-dev"
   -- Check Lake project, lean-toolchain, and LEAN_PATH.
   let cwd ← IO.currentDir
   if let some lp ← IO.getEnv "LEAN_PATH" then

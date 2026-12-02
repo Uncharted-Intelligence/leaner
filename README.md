@@ -80,6 +80,12 @@ sudo apt install libgmp10 libuv1t64 libssl3t64   # Ubuntu
 brew install gmp libuv openssl@3                 # macOS
 ```
 
+Checking proofs needs nothing more. Building an executable with Leaner's `lake`
+does: Lean's releases bundle a C compiler and linker for that, and Leaner's use
+the system's, so install Clang, lld and the libraries' development files
+(`sudo apt install clang lld libgmp-dev libuv1-dev libssl-dev`), or Xcode's
+command line tools on macOS. `leaner doctor` says whether linking works.
+
 For other systems, or to change Leaner, [build it from source](docs/building.md).
 
 ## Check files
