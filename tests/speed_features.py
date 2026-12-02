@@ -66,14 +66,14 @@ class Server:
         return self.receive()
 
 
-def batch(rows, *args, env=None):
+def batch(rows, *args, env=None, status=0):
     with tempfile.TemporaryDirectory(prefix="leaner-batch-") as scratch:
         p = subprocess.run([LEAN, "-j2", "--turbo", "--imports", "Lean",
                             "--jobs", "2", "--scratch", scratch, *args],
                            input="".join(json.dumps(r) + "\n" for r in rows),
                            text=True, capture_output=True, timeout=60,
                            env=dict(os.environ, LEAN_NUM_THREADS="2", **(env or {})))
-        assert p.returncode == 0, p.stderr + p.stdout
+        assert p.returncode == status, p.stderr + p.stdout
         return [json.loads(line) for line in p.stdout.splitlines()]
 
 
@@ -253,6 +253,20 @@ class SpeedFeatures(unittest.TestCase):
                 died = server.call(cmd=f"{dies} -- {i}", **proof)
                 self.assertIn("worker died", died["errors"][0], died)
                 self.assertTrue(server.call(cmd=f"theorem proof : True := trivial -- {i}", **proof)["ok"])
+
+    def test_a_batch_left_without_workers_exits_with_status_1(self):
+        # Once no worker is left, the pool answers the rest with "not attempted (all workers exhausted)" and
+        # exits with status 1 (docs/checking.md). Only a stream whose input was still open did: a batch exited
+        # 0, so a script that goes by the status took a run that checked nothing for a finished one.
+        dies = "theorem proof : True := by\n  run_tac (IO.Process.exit 3 : IO Unit)"
+        rows = [request(f"r{i}", f"{dies} -- {i}") for i in range(6)]
+        got = batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "0", "--window", "1", status=1)
+        self.assertEqual(sorted(r["id"] for r in got), sorted(r["id"] for r in rows), got)
+        self.assertFalse(any(r["ok"] for r in got), got)
+        self.assertTrue(any("not attempted" in " ".join(r["errors"]) for r in got), got)
+        # A batch whose dead worker was replaced checked everything: status 0.
+        got = batch([request("a", f"{dies} -- a"), request("b")], "--mode", "pool", "--spares", "1")
+        self.assertEqual(sorted((r["id"], r["ok"]) for r in got), [("a", False), ("b", True)], got)
 
     def test_a_streamed_repeat_of_a_request_whose_worker_died_is_checked_again(self):
         # A stream keeps verdicts for repeats, but not one that says nothing of the same text sent again, as a
@@ -1677,7 +1691,7 @@ class CancellationTests(unittest.TestCase):
                 dict(op="race", id="race", alternatives=["theorem proof : True := by trivial", "theorem proof : True := True.intro"],
                      target="proof", statement="True"),
                 request("after")]
-        got = batch(rows, "--mode", "pool", "--stream", "--jobs", "1", "--spares", "0")
+        got = batch(rows, "--mode", "pool", "--stream", "--jobs", "1", "--spares", "0", status=1)
         self.assertEqual(sorted(r["id"] for r in got), ["after", "crash", "race"], got)
         race = next(r for r in got if r["id"] == "race")
         self.assertEqual((race["ok"], len(race["errors"])), (False, 2), race)

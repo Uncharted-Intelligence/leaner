@@ -942,9 +942,10 @@ def readPlanned (cfg : Config) (streaming : Bool) : IO (Array Req × BatchPlan) 
   if !pool || streaming then return (reqs, {})
   return (reqs, planBatch cfg reqs (poolLanes cfg streaming reqs.size) (cfg.mode == .pool))
 
-/-- Set by a pool that streams once its last worker is gone while its input is still open. Nothing answers
-what such a pool is sent next, so its process ends then and there: a client that sees it end starts another. -/
-builtin_initialize streamExhaustedRef : IO.Ref Bool ← IO.mkRef false
+/-- Set by a pool whose last worker is gone while it still had requests to check: a batch's requests no worker
+took, or a stream's input, still open. Its process then exits with status 1, a stream's then and there, since
+nothing answers what it is sent next: a client that sees it end starts another. -/
+builtin_initialize exhaustedRef : IO.Ref Bool ← IO.mkRef false
 
 private def runBatchCore (cfg0 : Config) : IO Unit := do
   -- The tactic server resolves `turbo_capture` out of the imported environment, so tactic mode
@@ -1903,9 +1904,13 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
         emit k (failJson reqs[k]!.id "not attempted (all workers exhausted)") false
     if dropped > 0 then
       IO.eprintln s!"[leaner] WARNING: {dropped} requests never attempted"
-    if streaming && !(← inputEnded.get) then
+    let inputOpen := streaming && !(← inputEnded.get)
+    if inputOpen then
       IO.eprintln "[leaner] every worker is gone and no spare is left: the pool ends with its input still open"
-      streamExhaustedRef.set true
+    -- Either way the pool did not check what it was given, and its exit status says so: a batch too, whose
+    -- other answers are all there.
+    if dropped > 0 || inputOpen then
+      exhaustedRef.set true
     for (_, (hw, _)) in (← hsRef.get) do
       try hw.flush catch _ => pure ()
 
@@ -1960,8 +1965,8 @@ def main (args : List String) : IO UInt32 := do
         waitChildren
         IO.eprintln s!"[leaner] workers exited {(← IO.monoMsNow) - tWait} ms after the batch"
         if own then try IO.FS.removeDirAll cfg.scratch catch _ => pure ()
-      if ← streamExhaustedRef.get then
-        -- Not through `exit`, which waits for the read of the input the reader is in.
+      if ← exhaustedRef.get then
+        -- Not through `exit`, which waits for the read of the input a stream's reader is in.
         (← IO.getStdout).flush
         exitNow 1
       return 0
