@@ -83,6 +83,30 @@ changes no verdict.
 python3 benchmark/negatives.py --corpus benchmark/mathlib-10000.jsonl.gz --output negatives.jsonl.gz
 ```
 
+Verdicts compare what each side decided, not what Leaner's kernel was shown.
+`stock_replay.lean` checks that with standard Lean: a pool run with
+`--export-terms DIR` writes, for every proof it accepts, the declarations the
+proof and its header added, and the script, run by standard Lean, adds them to
+Mathlib through its own kernel. Given the requests, it also elaborates each
+statement after its header, as Lean states a theorem there, and has its kernel
+check that the exported target proves it. So neither Leaner's kernel nor its
+elaboration of the statement is trusted for what it accepts.
+
+```sh
+MATHLIB_PATHS=$(cd "$MATHLIB" && lake env printenv LEAN_PATH)
+LEAN_PATH=$MATHLIB_PATHS $LEANER -j2 --turbo --mode pool --imports Mathlib --jobs 64 \
+  --export-terms exports < requests.jsonl > verdicts.jsonl
+LEAN_PATH=$MATHLIB_PATHS PATH=$(dirname $STOCK):$PATH lean --run benchmark/stock_replay.lean exports requests.jsonl
+```
+
+`requests.jsonl` holds the rows as the pool reads them (`id`, `cmd`, `target`,
+`statement`, `header`). It prints a line for each export refused or whose
+statement standard Lean does not elaborate, then a summary, and exits 1 if any
+export was refused. On December 2, 2026, with Leaner at `73098b0e`: all 10,000
+proofs of the corpus (14,905 declarations) and the 943 rows of the negative
+corpus Leaner reports `ok` were added and bound, none refused; the requests
+split in 32 parts took 16 s on 64 cores.
+
 ## The corpus
 
 `mathlib-10000.jsonl.gz` holds 10,000 theorems of Mathlib (revision
