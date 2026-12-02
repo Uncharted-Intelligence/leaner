@@ -452,6 +452,24 @@ def test_pool_leases_are_exclusive(fake: Path) -> None:
             assert one.server_id != two.server_id
 
 
+def test_pool_leases_and_searches_exclude_each_other(fake: Path) -> None:
+    """A lease is exclusive: no search goes to the server it holds, and it does not take a
+    server a search is on."""
+    import queue
+
+    with TacticServerPool(
+        size=2, binary=fake, launcher=(sys.executable,), use_lake_env=False
+    ) as pool:
+        with pool.lease() as leased:
+            with pool.search() as s:
+                assert s.server_id != leased.server_id
+        with pool.search() as s:
+            with pool.lease() as leased:
+                assert leased.server_id != s.server_id
+                with pytest.raises(queue.Empty):
+                    pool.lease(timeout=0.2)
+
+
 # ------------------------------------------------------------------- async --
 def test_async_pool_round_trip(fake: Path) -> None:
     async def go() -> None:
@@ -577,6 +595,37 @@ def test_searches_per_server_bounds_concurrency(fake: Path) -> None:
                 # Closing one lets it in.
                 await stack.aclose()
                 await asyncio.wait_for(third, timeout=5)
+
+    asyncio.run(go())
+
+
+def test_async_sessions_and_searches_exclude_each_other(fake: Path) -> None:
+    """`session()` takes a whole server: no search goes to the server it holds, and it does not
+    take a server a search is on, but waits for one."""
+
+    async def go() -> None:
+        def factory(server_id: int):
+            return SubprocessJsonlTransport(
+                (sys.executable, str(fake), "--mode", "tactic"),
+                env=dict(os.environ),
+            )
+
+        async with AsyncTacticServerPool(size=2, transport_factory=factory) as pool:
+            async with pool.session() as held:
+                async with pool.search() as s:
+                    assert s.server_id != held.server_id
+            async def take_session() -> int:
+                async with pool.session() as held:
+                    return held.server_id
+
+            async with AsyncExitStack() as stack:
+                first = await stack.enter_async_context(pool.search())
+                second = await stack.enter_async_context(pool.search())
+                assert {first.server_id, second.server_id} == {0, 1}
+                waiting = asyncio.create_task(take_session())
+                await asyncio.sleep(0.05)
+                assert not waiting.done(), "a session took a server a search is on"
+            assert await asyncio.wait_for(waiting, timeout=5) in (0, 1)
 
     asyncio.run(go())
 

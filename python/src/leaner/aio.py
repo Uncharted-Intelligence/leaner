@@ -828,17 +828,16 @@ class AsyncTacticServerPool:
             AsyncTacticServer(i, factory, request_timeout_s=request_timeout_s)
             for i in range(size)
         )
-        self._available: asyncio.Queue[AsyncTacticServer] = asyncio.Queue(maxsize=size)
-        for server in self._servers:
-            self._available.put_nowait(server)
         self._lifecycle_lock = asyncio.Lock()
         self._started = False
         self._closed = False
         self._active_leases = 0
-        # Searches per server, so `search()` can assign the least-loaded one.
-        # No lock: asyncio runs one task at a time between awaits, and every
+        # Searches per server, so `search()` can assign the least-loaded one, and the servers
+        # sessions hold: a session takes a server no search is on, and a search goes to a server
+        # no session holds. No lock: asyncio runs one task at a time between awaits, and every
         # mutation here is between them.
         self._counts = [0] * size
+        self._leased = [False] * size
         self._search_room = asyncio.Condition()
 
     @property
@@ -869,19 +868,42 @@ class AsyncTacticServerPool:
                 raise
             self._started = True
 
+    def _idle_server(self) -> int | None:
+        """A server no session holds and no search is on, for a session."""
+        return next((k for k in range(len(self._servers)) if not self._leased[k] and not self._counts[k]), None)
+
+    def _search_server(self) -> int | None:
+        """The least-loaded server no session holds, if it has room for one more search."""
+        shared = [k for k in range(len(self._servers)) if not self._leased[k]]
+        if not shared:
+            return None
+        i = min(shared, key=lambda k: self._counts[k])
+        if self.searches_per_server and self._counts[i] >= self.searches_per_server:
+            return None
+        return i
+
     @asynccontextmanager
     async def session(self) -> AsyncIterator[AsyncTacticSession]:
+        """Take a whole server: one no search is on, and on which none starts while the
+        session lasts. Waits for one."""
         await self.start()
-        server = await self._available.get()
-        lease = AsyncTacticSession(server)
+        async with self._search_room:
+            await self._search_room.wait_for(lambda: self._closed or self._idle_server() is not None)
+            if self._closed:
+                raise LeanerError("pool is closed")
+            i = self._idle_server()
+            assert i is not None
+            self._leased[i] = True
+        lease = AsyncTacticSession(self._servers[i])
         self._active_leases += 1
         try:
             yield lease
         finally:
             lease._deactivate()
             self._active_leases -= 1
-            if not self._closed:
-                self._available.put_nowait(server)
+            self._leased[i] = False
+            async with self._search_room:
+                self._search_room.notify_all()
 
     @asynccontextmanager
     async def search(self) -> AsyncIterator[AsyncSearch]:
@@ -891,15 +913,16 @@ class AsyncTacticServerPool:
         is a process-local `MVarId` and cannot move. It does not exclude other
         searches from the same server: that is the point, and it is what makes
         thousands of concurrent searches cost processes-worth of memory rather
-        than searches-worth. See :class:`AsyncSearch`.
+        than searches-worth. It does not go to a server a session holds. See
+        :class:`AsyncSearch`.
         """
         await self.start()
         async with self._search_room:
-            if self.searches_per_server:
-                await self._search_room.wait_for(
-                    lambda: min(self._counts) < self.searches_per_server
-                )
-            i = min(range(len(self._servers)), key=lambda k: self._counts[k])
+            await self._search_room.wait_for(lambda: self._closed or self._search_server() is not None)
+            if self._closed:
+                raise LeanerError("pool is closed")
+            i = self._search_server()
+            assert i is not None
             self._counts[i] += 1
         s = AsyncSearch(self._servers[i])
         try:
@@ -921,6 +944,8 @@ class AsyncTacticServerPool:
                 return
             self._closed = True
             self._started = False
+            async with self._search_room:
+                self._search_room.notify_all()
             await asyncio.gather(
                 *(s.close() for s in self._servers), return_exceptions=True
             )

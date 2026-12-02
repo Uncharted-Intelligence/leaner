@@ -36,6 +36,7 @@ import os
 import signal
 import subprocess
 import threading
+import time
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from types import TracebackType
@@ -708,18 +709,15 @@ class TacticServerPool:
     def __init__(self, *, size: int, **server_kwargs: Any) -> None:
         if size <= 0:
             raise LeanerUsageError("pool size must be positive")
-        import queue
-
         self.size = size
         self._servers = [
             TacticServer(server_id=i, **server_kwargs) for i in range(size)
         ]
-        self._free: queue.Queue[TacticServer] = queue.Queue()
-        for server in self._servers:
-            self._free.put(server)
-        # Live searches per server, for `search()`'s least-loaded assignment.
+        # Live searches per server, for `search()`'s least-loaded assignment, and the servers leases
+        # hold: a lease takes a server no search is on, and a search goes to a server no lease holds.
         self._counts = [0] * size
-        self._counts_lock = threading.Lock()
+        self._leased = [False] * size
+        self._room = threading.Condition()
         self._closed = False
 
     def start(self) -> None:
@@ -727,15 +725,30 @@ class TacticServerPool:
             server.start()
 
     def lease(self, timeout: float | None = None) -> _Lease:
-        """Take a server for exclusive use.
+        """Take a server for exclusive use: one no search is on, and on which none
+        starts while the lease lasts. Waits up to `timeout` seconds for one, then
+        raises `queue.Empty`.
 
         Use this when a search must not share a process -- a benchmark timing
         one search at a time, say. For ordinary concurrency prefer
         :meth:`search`, which does not spend a process per search.
         """
-        if self._closed:
-            raise LeanerError("pool is closed")
-        return _Lease(self, self._free.get(timeout=timeout))
+        import queue
+
+        deadline = None if timeout is None else time.monotonic() + timeout
+        with self._room:
+            while True:
+                if self._closed:
+                    raise LeanerError("pool is closed")
+                idle = [i for i in range(self.size) if not self._leased[i] and self._counts[i] == 0]
+                if idle:
+                    i = idle[0]
+                    self._leased[i] = True
+                    return _Lease(self, i, self._servers[i])
+                left = None if deadline is None else deadline - time.monotonic()
+                if left is not None and left <= 0:
+                    raise queue.Empty
+                self._room.wait(left)
 
     def search(self) -> Search:
         """Start a logical search, sharing a server with other searches.
@@ -751,31 +764,41 @@ class TacticServerPool:
                     state = s.init(decl, preamble=opens)
                     steps = s.apply_many(state, candidates)
 
-        Closing the search releases its states.
+        Closing the search releases its states. A search does not go to a server
+        a lease holds; while leases hold every server, it waits for one.
         """
-        if self._closed:
-            raise LeanerError("pool is closed")
-        with self._counts_lock:
-            i = min(range(len(self._servers)), key=lambda k: self._counts[k])
+        with self._room:
+            while True:
+                if self._closed:
+                    raise LeanerError("pool is closed")
+                shared = [k for k in range(self.size) if not self._leased[k]]
+                if shared:
+                    break
+                self._room.wait()
+            i = min(shared, key=lambda k: self._counts[k])
             self._counts[i] += 1
             server = self._servers[i]
         return _CountedSearch(self, i, server)
 
     def _release_search(self, index: int) -> None:
-        with self._counts_lock:
+        with self._room:
             self._counts[index] = max(0, self._counts[index] - 1)
+            self._room.notify_all()
 
     @property
     def live_searches(self) -> int:
-        with self._counts_lock:
+        with self._room:
             return sum(self._counts)
 
-    def _release(self, server: TacticServer) -> None:
-        if not self._closed:
-            self._free.put(server)
+    def _release(self, index: int) -> None:
+        with self._room:
+            self._leased[index] = False
+            self._room.notify_all()
 
     def close(self) -> None:
-        self._closed = True
+        with self._room:
+            self._closed = True
+            self._room.notify_all()
         for server in self._servers:
             server.close()
 
@@ -811,12 +834,13 @@ class _CountedSearch(Search):
 class _Lease:
     """Exclusive use of one server, returned to the pool on exit."""
 
-    def __init__(self, pool: TacticServerPool, server: TacticServer) -> None:
+    def __init__(self, pool: TacticServerPool, index: int, server: TacticServer) -> None:
         self._pool = pool
+        self._index = index
         self._server = server
 
     def __enter__(self) -> TacticServer:
         return self._server
 
     def __exit__(self, *_exc: object) -> None:
-        self._pool._release(self._server)
+        self._pool._release(self._index)
