@@ -109,11 +109,11 @@ proofs. Refused, anywhere in the text, before anything of it runs:
   `open`, `namespace`, `section`, `end`, `variable`, `universe` and comments:
   `#eval`, `set_option`, `axiom`, `instance`, `macro`, `syntax`, attributes,
   imports;
-- code execution (`run_tac`, `by_elab`, `include_str`, `unsafe`, `bv_decide`
-  and the like), budget changes (`set_option … in`, `sleep`), `sorry`, `admit`,
-  `stop`, `native_decide`, network tactics (`polyrith`, the `#search` family)
-  and search tactics (`exact?`, `apply?`, `rw?`, `hint` and every tactic ending
-  in `?`);
+- code execution (`run_tac`, `by_elab`, Qq's `run_tacq` and `by_elabq`,
+  `include_str`, `unsafe`, `bv_decide` and the like), budget changes
+  (`set_option … in`, `sleep`), `sorry`, `admit`, `stop`, `native_decide`,
+  network tactics (`polyrith`, the `#search` family) and search tactics
+  (`exact?`, `apply?`, `rw?`, `hint` and every tactic ending in `?`);
 - tactic options whose value Lean evaluates natively, unless the value is a
   literal or a name the candidate did not declare.
 

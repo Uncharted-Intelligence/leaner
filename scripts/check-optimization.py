@@ -36,6 +36,7 @@ def main():
         mathlib = dict(env, **json.loads(args.mathlib_env.read_text()))
         checks.append(("proof_terms_mathlib", [sys.executable, "tests/proof_terms_mathlib.py", str(stage/"bin/lean")], mathlib))
         checks.append(("mathlib_commands", [sys.executable, "tests/mathlib_commands.py", str(stage/"bin/lean")], mathlib))
+        checks.append(("mathlib_policy", [sys.executable, "tests/mathlib_policy.py", str(stage/"bin/lean")], mathlib))
         checks.append(("linarith_overlay", [sys.executable, "tests/linarith_overlay.py", str(stage/"bin/lean")], mathlib))
     if args.only:
         selected = set(args.only.split(","))

@@ -93,6 +93,12 @@ private def deniedKinds : List (Name × Rule × String) := [
   (`Lean.Parser.Term.elabToSyntax, .codeExecution, "`elabToSyntax%`"),
   (`Mathlib.Meta.eval_expr, .codeExecution, "`eval%`"),
   (`Mathlib.Tactic.Conv.convRun_conv_, .codeExecution, "`run_conv`"),
+  -- Qq's `by_elab` and `run_tac`, which `open Qq in` makes available: they run a `TermElabM` or `TacticM`
+  -- program the candidate writes, with that monad's access to files and processes.
+  (`Qq.termBy_elabq_, .codeExecution, "`by_elabq`"),
+  (`Qq.«tacticRun_tacq_=>_», .codeExecution, "`run_tacq`"),
+  -- Evaluates the widget instances it is given, props included, natively.
+  (`ProofWidgets.withPanelWidgetsTacticStx, .codeExecution, "`with_panel_widgets`"),
   -- Mathlib's `trace e` evaluates `toString e` natively; core's `trace "msg"`
   -- (`traceMessage`) takes a string literal and stays allowed.
   (`Lean.Parser.Tactic.trace, .codeExecution, "`trace` with a term"),
