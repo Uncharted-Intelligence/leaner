@@ -40,6 +40,14 @@ Python client's `ResidentChecker` does this) rather than starting a process per
 batch, which pays the import, the fork and the preparation of every statement
 each time.
 
+Such a pool's workers keep more memory as their caches fill, by less with each
+batch. Sent the 10,000 Mathlib proofs of `benchmark/mathlib-10000.jsonl.gz`
+twenty times, as new candidates each time, the workers of a 64-worker pool
+grew from 15 GB to 38 GB in all, most of it in the first four passes, while the
+recent candidates of each statement were kept (`--candidate-snapshots`, 4 by
+default). With `--candidate-snapshots 0` they grew from 9 GB to 12 GB over six
+passes, and each pass took 4.3 s instead of 3.4 s.
+
 ## Workers
 
 Workers are pinned to CPUs: one per physical core first, spread over the NUMA
