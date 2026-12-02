@@ -66,8 +66,9 @@ the file ran, the build fails, so that a file is never compiled twice.
 
 ## For contributors
 
-The code is here, in `leanker/` (the worker Lake starts, and a broker and client
-in Python), and in Lake itself, under `compiler/src/lake/resident/`.
+The code is in `compiler/src/lake/resident/` (the worker Lake starts, and a
+broker and client in Python) and in Lake itself, under `compiler/src/lake/`;
+`leanker/` holds the scripts that build and install these parts, and their tests.
 `lake build --separate-parents` gives each child its own shared process, to
 compare against. `leanker/install.py --stage DIR --output DIR` adds these parts
 to a copy of any built toolchain stage (`>= v4.33.0`, for example

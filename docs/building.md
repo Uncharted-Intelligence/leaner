@@ -10,7 +10,7 @@ Multi-version builds with `scripts/build-version.sh` also need `patch`, `zstd`,
 
 ```sh
 # Ubuntu 24.04
-sudo apt-get install clang lld cmake make ccache pkg-config libgmp-dev libuv1-dev libssl-dev python3 patch zstd curl
+sudo apt-get install clang lld cmake make ccache pkg-config libgmp-dev libuv1-dev libssl-dev python3 patch zstd curl git
 # macOS
 brew install cmake ccache gmp libuv openssl@3 pkg-config zstd
 ```

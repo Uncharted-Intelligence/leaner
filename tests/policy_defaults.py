@@ -125,6 +125,18 @@ class PolicyDefaults(unittest.TestCase):
                 result = server.call(op="apply", state=state["state"], tactic="native_decide")
                 self.assertEqual(result.get("proved", False), expected, result)
 
+    def test_strict_checks_the_options_a_tactic_server_init_sets(self):
+        # The `init` of a strict server is trusted, but may not set the options a candidate may not
+        # (docs/checking.md, which said `init` was not filtered at all).
+        for flags, expected in [((), True), (("--strict",), False)]:
+            with speed_features.Server("--mode", "tactic", *flags) as server:
+                result = server.call(op="init", preamble="set_option debug.skipKernelTC true",
+                                     decl="theorem t : True := by")
+                self.assertEqual(result["ok"], expected, result)
+                result = server.call(op="init", preamble="set_option maxHeartbeats 400000",
+                                     decl="theorem t : True := by")
+                self.assertTrue(result["ok"], result)
+
     def test_kernel_and_exported_replay_use_the_selected_axiom_policy(self):
         row = dict(id="kernel", name="t", type=["const", "True", []],
                    expected_type=["const", "True", []],

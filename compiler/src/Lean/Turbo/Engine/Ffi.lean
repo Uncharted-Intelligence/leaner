@@ -12,7 +12,7 @@ public section
 /-!
 # Process primitives
 
-Thin bindings over `ffi.c`. These exist because the whole point of Lean.Turbo.Engine is
+Thin bindings over `runtime/turbo.c`. These exist because the whole point of Lean.Turbo.Engine is
 controlling *when* we fork: the parent must be quiescent (no elaboration tasks
 in flight) at fork time, which no higher-level process API lets us express.
 -/
@@ -43,7 +43,7 @@ seconds: expiry exits the server with status 124; zero means unlimited. -/
 /-- Drain and join Lean's task-manager threads and start an empty manager, with
 at most `cap` worker threads (0: Lean's usual number). Call before forking after
 this process has run tasks, with none still running; see
-`lt_reset_task_manager` in ffi.c. -/
+`lean_turbo_reset_task_manager` in `runtime/turbo.c`. -/
 @[extern "lean_turbo_reset_task_manager"] opaque resetTaskManager (cap : UInt32) : IO Unit
 
 /-- Blocking wait for any child: pid in the high 32 bits, wait status in the low 32. -/

@@ -130,7 +130,9 @@ proofs. Refused, anywhere in the text, before anything of it runs:
 A refusal names its rule in the verdict's `policy` field: `command`,
 `attribute`, `code-execution`, `budget`, `unsound`, `network`, `search` or
 `option-value`. The header and a tactic server's `init` are trusted and not
-filtered.
+filtered, except that under `--strict` an `init`, like a candidate, may set
+`debug.*`, `Elab.async`, `autoImplicit` and `relaxedAutoImplicit` only to
+`false`.
 
 The policy is a syntax filter. It is not an operating-system sandbox: run text
 you do not trust inside one as well ([examples/sandbox/](../examples/sandbox/README.md)).
