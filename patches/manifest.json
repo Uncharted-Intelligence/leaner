@@ -42,7 +42,10 @@
     "compiler/tests/elab/instantiateMVarsAppPrefix.lean",
     "compiler/tests/elab/interpCacheFreedRegions.lean",
     "compiler/tests/elab/interpreterPrimitives.lean",
-    "compiler/tests/elab/isDefEqCheckAssignmentBug.lean.out.expected",
+    {
+      "path": "compiler/tests/elab/isDefEqCheckAssignmentBug.lean.out.expected",
+      "match": ">=4.35.0"
+    },
     "compiler/tests/elab/isDefEqClosedArgs.lean",
     "compiler/tests/elab/kernelAppSpine.lean",
     "compiler/tests/elab/kernelArgumentPruning.lean",
@@ -97,6 +100,10 @@
     "compiler/tests/elab/turbo_replay_dependencies.lean",
     "compiler/tests/elab/turbo_used_constants.lean",
     "compiler/tests/elab/unfoldableMemo.lean",
+    {
+      "path": "compiler/tests/elab/unfoldableMemoMatcher.lean",
+      "match": ">=4.34.0"
+    },
     "compiler/tests/elab/whnfOpenCache.lean",
     "compiler/tests/pkg/module/Module.lean"
   ],

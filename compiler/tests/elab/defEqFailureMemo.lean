@@ -131,9 +131,9 @@ def customPredicate : MetaM Unit := do
   let (t, s) := forgetTerms
   let predicate (unfold : Bool) (_ : Config) (info : ConstantInfo) : CoreM Bool :=
     return unfold && info.name == ``forget
-  withReader (fun ctx => { ctx with customCanUnfoldPredicate? := some (predicate false) }) do
+  withCanUnfoldPred (predicate false) do
     expectFailure "unfolding nothing" t s
-  withReader (fun ctx => { ctx with customCanUnfoldPredicate? := some (predicate true) }) do
+  withCanUnfoldPred (predicate true) do
     expectDefEq "unfolding it" t s true
 
 #eval show CoreM Unit from runChecked customPredicate
