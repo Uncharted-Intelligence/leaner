@@ -153,6 +153,19 @@ def test_missing_verdict_is_an_error_not_a_short_list(fake: Path) -> None:
         checker(fake).check([("a", "DROPME"), ("b", "theorem b : True := trivial")])
 
 
+def test_unordered_checks_keep_the_same_guarantees(fake: Path) -> None:
+    """`check_unordered` matches verdicts to requests by id as `check` does: it refuses repeated ids,
+    and a request without a verdict is an error, not a shorter stream."""
+    from leaner.errors import LeanerError
+
+    with pytest.raises(LeanerUsageError, match="unique"):
+        list(checker(fake).check_unordered([("same", "a"), ("same", "b")]))
+    with pytest.raises(LeanerError, match="one-result-per-request"):
+        list(checker(fake).check_unordered([("a", "DROPME"), ("b", "theorem b : True := trivial")]))
+    results = list(checker(fake).check_unordered([("x", "theorem x : True := trivial"), ("y", "BOOM")]))
+    assert sorted(r.id for r in results) == ["x", "y"]
+
+
 def test_non_json_output_is_an_error(fake: Path) -> None:
     """A line that is not JSON means the stream cannot be trusted to be
     verdicts, so it is reported rather than skipped."""

@@ -188,15 +188,13 @@ class BatchChecker:
         return rows
 
     # ------------------------------------------------------------- checking --
-    def check(self, requests: Iterable[RequestLike]) -> list[CheckResult]:
-        """Check every fragment and return the verdicts in request order.
+    def _check_rows(self, reqs: list[CheckRequest]) -> dict[str, dict[str, Any]]:
+        """Run a batch and return its verdicts by request id: one per request, or an error.
 
-        Raises if the one-result-per-request guarantee is not met, rather than
-        returning a short list a caller might zip against their inputs.
+        Verdicts are matched to requests by id, so ids must be unique; and a request without a
+        verdict breaks the one-result-per-request guarantee, which is reported rather than
+        returned as a short list a caller might zip against their inputs.
         """
-        reqs = [_coerce(r, i) for i, r in enumerate(requests)]
-        if not reqs:
-            return []
         ids = [r.id for r in reqs]
         if len(set(ids)) != len(ids):
             dupes = sorted({i for i in ids if ids.count(i) > 1})
@@ -213,15 +211,30 @@ class BatchChecker:
                 f"Leaner returned no verdict for {len(missing)} request(s), which breaks its "
                 f"one-result-per-request guarantee; first missing: {missing[0]!r}"
             )
-        return [CheckResult.from_json(by_id[i]) for i in ids]
+        return by_id
+
+    def check(self, requests: Iterable[RequestLike]) -> list[CheckResult]:
+        """Check every fragment and return the verdicts in request order.
+
+        Raises if the one-result-per-request guarantee is not met, rather than
+        returning a short list a caller might zip against their inputs.
+        """
+        reqs = [_coerce(r, i) for i, r in enumerate(requests)]
+        if not reqs:
+            return []
+        by_id = self._check_rows(reqs)
+        return [CheckResult.from_json(by_id[r.id]) for r in reqs]
 
     def check_unordered(self, requests: Iterable[RequestLike]) -> Iterator[CheckResult]:
-        """Verdicts as they arrive, which in `pool` mode is completion order."""
+        """The verdicts in the order the engine wrote them, which in `pool` mode is completion
+        order. The batch runs to its end first, and the same guarantees as :meth:`check` hold:
+        unique ids, and one verdict per request."""
         reqs = [_coerce(r, i) for i, r in enumerate(requests)]
         if not reqs:
             return iter(())
-        payload = "".join(json.dumps(r.to_json(), ensure_ascii=False) + "\n" for r in reqs)
-        return iter([CheckResult.from_json(row) for row in self._run(payload)])
+        by_id = self._check_rows(reqs)
+        asked = {r.id for r in reqs}
+        return iter([CheckResult.from_json(row) for rid, row in by_id.items() if rid in asked])
 
     def check_one(self, cmd: str, *, id: str = "check", target: str | None = None,
                   header: str | None = None, statement: str | None = None) -> CheckResult:
