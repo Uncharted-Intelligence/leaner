@@ -39,7 +39,10 @@ verification by stock Lean), and each installed toolchain is binary-compatible
 with its upstream Lean 4 release (`>= v4.33.0`): `lean` works as Lean's does,
 and so does `lake`, except that `lake build` compiles files that share `Mathlib`
 as their leading import in processes that loaded it once (`lake build --fresh`
-builds as Lean's Lake does).
+builds as Lean's Lake does), and each reads the `.olean` files the other writes.
+Stock Lean can crash importing a module with `syntax`, `notation` or `macro`
+declarations that Leaner 0.7.0 or earlier built: run `lake clean` before
+building such a project with stock Lean.
 
 > Leaner is an independent open-source project by Uncharted Intelligence and is
 > not affiliated with or endorsed by the Lean FRO. This describes version 0.7.0.

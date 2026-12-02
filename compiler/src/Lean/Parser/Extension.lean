@@ -64,16 +64,18 @@ inductive OLeanEntry where
   | category  (catName : Name) (declName : Name) (behavior : LeadingIdentBehavior)
   | parser    (catName : Name) (declName : Name) (prio : Nat) : OLeanEntry
   /--
-  A parser whose declaration is evaluated only when its category is first parsed. `leading` and
-  `firstTokens` are recorded at declaration time so that the parsing tables can be built on import
-  without evaluating the declaration. Written by earlier versions; `lazyParserInfo` supersedes it.
+  A parser whose declaration is evaluated only when its category is first parsed, with `leading`
+  and `firstTokens` recorded at declaration time. Only read: Leaner 0.7.0 and earlier wrote it and
+  `lazyParserInfo`, which stock Lean, not knowing them, misreads as `parser` entries, with another
+  field taken for the priority. Leaner now writes `parser`, and what importing the parser without
+  evaluating it needs goes to `lazyParserInfoExt`.
   -/
   | lazyParser (catName : Name) (declName : Name) (leading : Bool) (firstTokens : FirstTokens)
       (prio : Nat) : OLeanEntry
   /--
   `lazyParser` with the parser's tokens and syntax node kinds recorded as well, so that the lazy
   parser's `ParserInfo` reports them the way the evaluated parser's does (tactic documentation
-  reads them off the parsing tables).
+  reads them off the parsing tables). Only read, like `lazyParser`.
   -/
   | lazyParserInfo (catName : Name) (declName : Name) (leading : Bool) (firstTokens : FirstTokens)
       (tokens : List Token) (kinds : List SyntaxNodeKind) (prio : Nat) : OLeanEntry
@@ -90,9 +92,7 @@ def Entry.toOLeanEntry : Entry → OLeanEntry
   | token v             => OLeanEntry.token v
   | kind v              => OLeanEntry.kind v
   | category c d b      => OLeanEntry.category c d b
-  | parser c d leading p prio =>
-    OLeanEntry.lazyParserInfo c d leading p.info.firstTokens (p.info.collectTokens [])
-      ((p.info.collectKinds {}).toList.map (·.1)) prio
+  | parser c d _ _ prio => OLeanEntry.parser c d prio
 
 structure State where
   tokens      : TokenTable := {}
@@ -355,6 +355,39 @@ builtin_initialize
   }
 
 /--
+What importing a parser declaration without evaluating it needs (see `mkLazyParser`): whether the
+parser is leading, its first tokens, and the tokens and syntax node kinds its `ParserInfo` reports.
+-/
+structure LazyParserInfo where
+  declName    : Name
+  leading     : Bool
+  firstTokens : FirstTokens
+  tokens      : List Token
+  kinds       : List SyntaxNodeKind
+  deriving Inhabited
+
+/--
+The `LazyParserInfo` of the parsers a module registers, sorted by declaration name. It is kept apart
+from the parser extension, whose entries stay those of upstream Lean: stock Lean skips the entries
+of an extension it does not know, and so imports the modules Leaner writes, while it misreads a
+parser extension entry of a kind it does not know.
+-/
+builtin_initialize lazyParserInfoExt :
+    PersistentEnvExtension LazyParserInfo LazyParserInfo (Array LazyParserInfo) ←
+  registerPersistentEnvExtension {
+    mkInitial       := pure #[]
+    addImportedFn   := fun _ => pure #[]
+    addEntryFn      := Array.push
+    exportEntriesFn := fun infos => infos.qsort (Name.quickLt ·.declName ·.declName)
+  }
+
+/-- What the module declaring `declName` recorded about it with `lazyParserInfoExt`. -/
+def findLazyParserInfo? (env : Environment) (declName : Name) : Option LazyParserInfo := do
+  let modIdx ← env.getModuleIdxFor? declName
+  (lazyParserInfoExt.getModuleEntries env modIdx).binSearch { (default : LazyParserInfo) with declName }
+    (Name.quickLt ·.declName ·.declName)
+
+/--
 Evaluates the parser declaration on first use. Imported parsers are numerous and mostly unused by
 any given file, and evaluating interpreted parser descriptions eagerly dominated the import cost of
 large libraries. The parsing tables only need the recorded first tokens.
@@ -385,6 +418,11 @@ private def ParserExtension.OLeanEntry.toEntry (s : State) : OLeanEntry → Impo
   | kind k         => return Entry.kind k
   | category c d l => return Entry.category c d l
   | parser catName declName prio => do
+    -- A module Leaner wrote recorded what the parser needs to be imported without evaluating it;
+    -- one stock Lean wrote did not.
+    if let some info := findLazyParserInfo? (← read).env declName then
+      return Entry.parser catName declName info.leading
+        (mkLazyParser (← read) s.categories declName info.firstTokens info.tokens info.kinds) prio
     let (leading, p) ← mkParserOfConstant s.categories declName
     return Entry.parser catName declName leading p prio
   | lazyParser catName declName leading firstTokens prio => do
@@ -612,7 +650,12 @@ private def ParserAttribute.add (_attrName : Name) (catName : Name) (declName : 
   let entry := ParserExtension.Entry.parser catName declName leading parser prio
   match addParser categories catName declName leading parser prio with
   | Except.error ex => throwError ex
-  | Except.ok _     => parserExtension.add entry attrKind
+  | Except.ok _     =>
+    parserExtension.add entry attrKind
+    modifyEnv (lazyParserInfoExt.addEntry · {
+      declName, leading, tokens
+      firstTokens := parser.info.firstTokens
+      kinds := kinds.toList.map (·.1) })
   runParserAttributeHooks catName declName (builtin := false)
 
 def mkParserAttributeImpl (attrName catName : Name) (ref : Name := by exact decl_name%) : AttributeImpl where
