@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """--strict refuses the elaborators of Mathlib's dependencies that run code the candidate writes: Qq's `by_elabq`
 and `run_tacq` run a `TermElabM` or `TacticM` program, as `by_elab` and `run_tac` do, and ProofWidgets'
-`with_panel_widgets` evaluates the widget instances it is given natively. Needs Mathlib on LEAN_PATH, as
+`with_panel_widgets` evaluates the widget instances it is given natively; and every syntax kind the policy
+matches exists with Mathlib (tests/policy_kinds.py checks Lean's own). Needs Mathlib on LEAN_PATH, as
 tests/mathlib_commands.py does."""
 import json
 import os
@@ -11,6 +12,8 @@ import sys
 import unittest
 
 LEAN = str(Path(sys.argv.pop(1)).resolve()) if len(sys.argv) > 1 else "lean"
+import policy_kinds  # noqa: E402
+policy_kinds.LEAN = LEAN
 RAN = "the candidate's code ran"
 PROBES = {
     "by_elabq": f'open Qq in\ntheorem t : True := by_elabq do\n  Lean.logInfo "{RAN}"\n  return q(trivial)',
@@ -42,6 +45,10 @@ class MathlibPolicy(unittest.TestCase):
             self.assertIn(f"refused by --strict: `{name}`", json.dumps(answer), (name, answer))
             self.assertNotIn(RAN, json.dumps(answer), (name, answer))
         self.assertTrue(answers["plain"]["ok"], answers["plain"])
+
+    def test_every_kind_the_policy_matches_exists_with_mathlib(self):
+        """A kind renamed or missing would match nothing: what the deny table refuses would pass."""
+        self.assertEqual(policy_kinds.missing(policy_kinds.policy_kinds(), "Mathlib"), [])
 
     def test_without_strict_the_code_runs(self):
         """The probes are live: without --strict, Lean accepts them and the candidate's code runs."""

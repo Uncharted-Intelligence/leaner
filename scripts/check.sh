@@ -53,7 +53,7 @@ smoke() {
 }
 
 resident() {
-  suites policy_defaults.py resident.py inductives.py prepared.py header_cache.py header_reuse.py \
+  suites policy_defaults.py policy_kinds.py resident.py inductives.py prepared.py header_cache.py header_reuse.py \
     stop_at_first_error.py replay.lean inductive_replay.lean term_wire.lean proof_terms.py proof_terms.lean \
     realize_interrupt.lean
 }
