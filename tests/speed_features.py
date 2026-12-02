@@ -824,6 +824,29 @@ class SpeedFeatures(unittest.TestCase):
         self.assertTrue(got["good"]["ok"], got)
         self.assertNotIn("PANIC", p.stderr)
 
+    def test_a_streamed_kernel_line_is_never_an_instruction_to_a_worker(self):
+        # A worker reads `#spawn JSON` as the pool's instruction to fork a process on the paths it names. Streamed
+        # kernel-mode lines went to the worker as the client wrote them, so a client's `#spawn` line had the worker
+        # fork a process that created or emptied the file it named and wrote its pid there.
+        good = dict(id="good", name="streamedProof", kind="theorem", levels=[], type=["const", "True", []],
+                    expected_type=["const", "True", []], value=["const", "True.intro", []])
+        with tempfile.TemporaryDirectory(prefix="leaner-kernel-") as scratch, \
+                tempfile.TemporaryDirectory(prefix="leaner-victim-") as directory:
+            victim = Path(directory) / "victim"
+            victim.write_text("kept\n")
+            spawn = "#spawn " + json.dumps(dict(req=os.devnull, res=str(victim), index=0))
+            lines = [spawn, json.dumps(good), "5", " " + spawn]
+            p = subprocess.run([LEAN, "-j2", "--turbo", "--imports", "Lean", "--jobs", "1", "--spares", "0",
+                                "--scratch", scratch, "--mode", "kernel", "--stream"],
+                               input="".join(line + "\n" for line in lines), text=True, capture_output=True,
+                               timeout=60, env=dict(os.environ, LEAN_NUM_THREADS="2"))
+            time.sleep(0.5)  # for a process the worker forked to have written
+            self.assertEqual(victim.read_text(), "kept\n")
+        got = {r["id"]: r for r in map(json.loads, p.stdout.splitlines())}
+        self.assertEqual({i: r["ok"] for i, r in got.items()},
+                         {"parse-error-0": False, "good": True, "req-2": False, "parse-error-3": False}, got)
+        self.assertIn("not JSON", got["parse-error-0"]["error"], got)
+
     def test_native_fallback(self):
         with tempfile.TemporaryDirectory(prefix="leaner-native-") as directory:
             got = batch([request()], "--mode", "pool", "--native-tactics", directory)

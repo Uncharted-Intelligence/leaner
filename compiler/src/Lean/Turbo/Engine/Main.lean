@@ -691,7 +691,8 @@ def warmTrustedContexts (warm : Command.State) (reqs : Array Req) (cfg : Config)
 
 /-- The loop a forked worker runs: read a request, check it, write the result. A spare that is taken over
 first reads `#spawn JSON`: having run no task yet, it forks the next spare as safely as the parent
-forked it, answers `spawned PID` and only then takes requests; the child becomes the worker on those fifos. -/
+forked it, answers `spawned PID` and only then takes requests; the child becomes the worker on those fifos.
+`#spawn` is read only before the first request: a line that comes after one is a request. -/
 partial def workerLoop (cfg : Config) (warm : Command.State) (reqs : Array Req)
     (reqPath resPath : String) (cpu : Option UInt32) : IO Unit := do
   if cfg.singleThreadedWorkers then setSingleThreaded true
@@ -709,12 +710,13 @@ partial def workerLoop (cfg : Config) (warm : Command.State) (reqs : Array Req)
   hOut.flush
   if cfg.memLimitMb > 0 then
     setLimits (UInt64.ofNat (cfg.memLimitMb * 1024 * 1024)) 0
+  let mut served := false
   repeat
     let line ← hIn.getLine
     if line.isEmpty then break          -- parent closed the pipe: shut down
     let t := line.trimAscii.toString
     if t.isEmpty then continue
-    if let some rest := t.dropPrefix? "#spawn " then
+    if let some rest := if served then none else t.dropPrefix? "#spawn " then
       let pid ← forkProcess
       if pid == 0 then
         detachHandle hIn
@@ -732,6 +734,7 @@ partial def workerLoop (cfg : Config) (warm : Command.State) (reqs : Array Req)
     -- A search's index is built before the request's time limit starts. The limit is for the check: a worker
     -- killed in the build leaves it to the next one to begin again, and to be killed in.
     if cfg.mode != .kernel && t.any (· == '?') then Lean.Turbo.ensureSearchIndexes warm.env (parseReq t 0).cmd
+    served := true
     if cfg.timeoutS > 0 then setLimits 0 (UInt32.ofNat cfg.timeoutS)
     -- A kernel-mode verdict cannot say it was cancelled, so there a signal left from before is dropped.
     if cfg.mode == .kernel then cancelReset
@@ -1733,9 +1736,15 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
             let r := (← reqsRef.get).get! k
             -- Kernel mode sends an index into the batch the workers were forked
             -- with; a streamed request arrived after the fork, so it travels
-            -- whole, which the worker already accepts.
+            -- whole, which the worker already accepts. Only a JSON object travels
+            -- so: the client wrote the line, and a worker reads one that starts
+            -- with `#spawn ` as the pool's instruction to fork a process on the
+            -- paths it names. Any other line is answered from what the pool read
+            -- of it (`kernelVerdict`); its worker is sent an empty object.
             let line := if cfg.mode == .kernel && !streaming then toString k
-                        else if cfg.mode == .kernel then r.raw
+                        else if cfg.mode == .kernel then
+                          if (unreadable? r.cmd).isNone && r.raw.trimAscii.toString.startsWith "{" then r.raw
+                          else "{}"
                         else (Json.mkObj ([("id", .str r.id), ("cmd", .str r.cmd)] ++
                                 (match r.header with
                                   | some h => [("header", .str h)]
