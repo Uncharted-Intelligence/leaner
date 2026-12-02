@@ -26,7 +26,11 @@ Each argument is one of:
 
 - **a `.lean` file**, with its `import` lines at the top, as Lean reads it. It
   is correct when Lean accepts it without errors and without `sorry`, and every
-  declaration and `example` in it passes Lean's kernel.
+  declaration and `example` in it passes Lean's kernel. As in `lean`, the file's
+  own commands and metaprograms run with full power, so a file that turns the
+  kernel's check off (`set_option debug.skipKernelTC true`) or adds a
+  declaration through a metaprogram without it is still reported correct, as
+  Lean accepts it. `--strict` refuses both: use it for files you did not write.
 - **a folder**: every `.lean` file in it and in its subfolders, in name order.
   Folders whose name starts with a dot, such as `.lake` and `.git`, are skipped.
 - **a `.jsonl` file**: a list of proofs, one JSON object per line, each with the
