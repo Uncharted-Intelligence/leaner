@@ -12,7 +12,7 @@ verify IR ABI compatibility against stock upstream Lean of the same version.
 Options:
   --all           Build every version listed in lean-versions.json
   --jobs N, -j N  Parallelism for make (default: ${JOBS:-2})
-  --dry-run       Validate versions, upstream availability, and patches only
+  --dry-run       Fetch each version's upstream tag and check that every patch applies, without building
   --skip-abi      Skip scripts/check-ir-abi.py verification after building
   --clean         Remove existing build/versions/<version> before building
   -h, --help      Show this help message and exit
@@ -415,11 +415,14 @@ print(h.hexdigest())
 PY
 }
 
+# dry-run: every chunk applied, as a build applies it, to a scratch copy of the upstream files it touches, which
+# come from the bare mirror $4 at the version's tag. apply: the additive files and the chunks, into $3.
 resolve_and_apply_patches() {
   local mode=$1   # dry-run | apply
   local ver=$2
   local ver_dir=$3
-  "$python_bin" - "$mode" "$ver" "$root" "$manifest" "$ver_dir" <<'PY'
+  local cache_git=${4:-}
+  "$python_bin" - "$mode" "$ver" "$root" "$manifest" "$ver_dir" "$cache_git" <<'PY'
 import json
 import os
 import re
@@ -427,7 +430,7 @@ import shutil
 import subprocess
 import sys
 
-mode, ver, root, manifest_path, ver_dir = sys.argv[1:6]
+mode, ver, root, manifest_path, ver_dir, cache_git = sys.argv[1:7]
 patches_dir = os.path.dirname(manifest_path)
 
 with open(manifest_path, encoding="utf-8") as f:
@@ -531,6 +534,28 @@ if mode == "dry-run":
         if ovs:
             ov_list = ", ".join(f"{k} -> {v}" for k, v in sorted(ovs.items()))
             print(f"      {gid} ({gname}): {ov_list}")
+    import tempfile
+    failures = []
+    with tempfile.TemporaryDirectory(prefix="leaner-dry-run-") as scratch:
+        for gid, gname, _, chunks in resolved_groups:
+            for rel, diff_text, source_patch in chunks:
+                dst = os.path.join(scratch, rel)
+                if not os.path.exists(dst):
+                    show = subprocess.run(["git", "-C", cache_git, "show", f"refs/tags/{ver}:{rel}"], capture_output=True)
+                    if show.returncode == 0:
+                        os.makedirs(os.path.dirname(dst), exist_ok=True)
+                        with open(dst, "wb") as f:
+                            f.write(show.stdout)
+                proc = subprocess.run(
+                    ["patch", "-d", scratch, "-p1", "--fuzz=0", "--batch", "--no-backup-if-mismatch"],
+                    input=diff_text, text=True, capture_output=True)
+                if proc.returncode != 0:
+                    failures.append(f"{gid}/{gname}, {rel} from {source_patch}:\n{proc.stdout}{proc.stderr}")
+    if failures:
+        sys.stderr.write(f"patches that do not apply to upstream {ver} with --fuzz=0:\n" + "".join(failures))
+        sys.exit(1)
+    count = sum(len(chunks) for *_, chunks in resolved_groups)
+    print(f"    patches: all {count} file sections apply to upstream {ver} with --fuzz=0")
     sys.exit(0)
 
 # Overlay additive_paths cleanly.
@@ -677,6 +702,51 @@ if ver_tuple == parse_ver(manifest["base_upstream_version"]):
 PY
 }
 
+# The base version's assembled src/ must be compiler/src file for file: a change made in compiler/src but not in a
+# patch group or an additive path would be neither shipped nor tested, since CI builds the versioned trees.
+check_base_tree() {
+  local ver=$1
+  local ver_dir=$2
+  "$python_bin" - "$ver" "$root" "$manifest" "$ver_dir" <<'PY'
+import json
+import os
+import subprocess
+import sys
+
+ver, root, manifest_path, ver_dir = sys.argv[1:5]
+with open(manifest_path, encoding="utf-8") as f:
+    manifest = json.load(f)
+if ver.lstrip("v") != manifest["base_upstream_version"].lstrip("v"):
+    sys.exit(0)
+prefix = manifest.get("compiler_prefix", "compiler").rstrip("/") + "/"
+
+def listed(repo, path, *flags):
+    run = subprocess.run(["git", "-C", repo, "ls-files", "-z", *flags, "--", path], capture_output=True, text=True)
+    return None if run.returncode else {p for p in run.stdout.split("\0") if p}
+
+ours = listed(root, prefix + "src")
+tracked, added = listed(ver_dir, "src"), listed(ver_dir, "src", "--others", "--exclude-standard")
+if ours is None or tracked is None or added is None:
+    print(f"    {ver} src/ not compared with {prefix}src: not a Git checkout")
+    sys.exit(0)
+ours = {p[len(prefix):] for p in ours}
+theirs = {p for p in tracked | added if os.path.lexists(os.path.join(ver_dir, p))}
+
+def same(rel):
+    a, b = os.path.join(root, prefix + rel), os.path.join(ver_dir, rel)
+    if os.path.islink(a) or os.path.islink(b):
+        return os.path.islink(a) and os.path.islink(b) and os.readlink(a) == os.readlink(b)
+    with open(a, "rb") as fa, open(b, "rb") as fb:
+        return fa.read() == fb.read()
+
+differ = sorted((ours ^ theirs) | {rel for rel in ours & theirs if not same(rel)})
+if differ:
+    sys.exit(f"{ver}'s assembled src/ differs from {prefix}src in {len(differ)} file(s); regenerate the patch group "
+             "(patches/README.md) or list the file in additive_paths:\n  " + "\n  ".join(differ[:40]))
+print(f"    src/ is {prefix}src, file for file ({len(ours)} files)")
+PY
+}
+
 seed_mimalloc() {
   local ver_dir=$1
   local cache_mimalloc=$root/build/cache/mimalloc
@@ -776,7 +846,9 @@ for ver in "${versions[@]}"; do
     else
       printf '    stock upstream: would install via elan or download release tarball\n'
     fi
-    resolve_and_apply_patches dry-run "$ver" "$ver_dir"
+    cache_git=$(ensure_bare_mirror)
+    ensure_version_tag_in_mirror "$cache_git" "$ver"
+    resolve_and_apply_patches dry-run "$ver" "$ver_dir" "$cache_git"
     if [[ $skip_abi -eq 1 ]]; then
       printf '    IR ABI check: skipped (--skip-abi)\n'
     else
@@ -820,6 +892,7 @@ for ver in "${versions[@]}"; do
     printf '== [%s] Leaner additive files and patches up to date\n' "$ver"
   fi
   overlay_tests "$ver" "$ver_dir"
+  check_base_tree "$ver" "$ver_dir"
 
   dep_args=("-DSTAGE1_PREV_STAGE=$stock_root")
   if cadical_bin=$(resolve_cadical "$stock_root"); then

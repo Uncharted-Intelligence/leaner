@@ -98,7 +98,7 @@ of patches). For the base version (`v4.35.0`), the assembled tree
 4. **Build, check IR ABI, and test every supported version:**
    ```sh
    scripts/build-version.sh --jobs 8 --all
-   diff -rq compiler/src build/versions/v4.35.0/src   # must be empty
+   diff -rq compiler/src build/versions/v4.35.0/src   # must be empty (the build stops when it is not)
    for v in v4.33.0 v4.34.0 v4.35.0; do
      LEANER_STAGE="$PWD/build/versions/$v/build/release/stage1" scripts/check.sh all
    done

@@ -47,7 +47,7 @@ those versions (or future `>= v4.33.0` releases):
 ```sh
 scripts/build-version.sh --jobs 8 --all          # build every version in lean-versions.json
 scripts/build-version.sh --jobs 8 v4.34.0        # build a single version
-scripts/build-version.sh --dry-run v4.34.0       # validate upstream availability and patches only
+scripts/build-version.sh --dry-run v4.34.0       # fetch the upstream tag and check that every patch applies, without building
 ```
 
 Each built toolchain lands in `build/versions/<version>/build/release/stage1`.
@@ -58,9 +58,14 @@ tag via `build/cache/lean4.git`, overlays Leaner's additive files from `patches/
 including `Lean.Turbo.Compat` and `turbo_compat.h`), applies the eight modular
 patch groups (`G1`–`G8` and any version-scoped patches under
 `patches/overrides/`; see [patches/README.md](../patches/README.md)), copies
-Leaner's own compiler tests (`test_paths`) into its `tests/`, builds `stage1`, and verifies `scripts/check-ir-abi.py` against stock upstream Lean of
-that exact version. Useful flags: `--jobs N` / `-j N`, `--dry-run`,
-`--skip-abi`, and `--clean`.
+Leaner's own compiler tests (`test_paths`) into its `tests/`, builds `stage1`, and
+verifies `scripts/check-ir-abi.py` against stock upstream Lean of that exact
+version. For `v4.35.0`, the base of the patches, it also checks that the
+assembled `src/` is `compiler/src` file for file, and stops if it is not: a change
+made in `compiler/src` alone would be neither shipped nor tested. `--dry-run`
+fetches the upstream tag and applies every patch section, with `--fuzz=0`, to a
+scratch copy of the upstream files it changes, without building. Useful flags:
+`--jobs N` / `-j N`, `--dry-run`, `--skip-abi`, and `--clean`.
 
 Link-time optimization is chosen by `LEANER_LTO`:
 
