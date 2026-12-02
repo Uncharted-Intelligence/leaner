@@ -17,7 +17,8 @@ project's `lean-toolchain` and runs the matching
 `~/.leaner/toolchains/<version>/bin/lake`—or run that version's `lake`
 directly (`~/.leaner/toolchains/<version>/bin/lake`, or
 `~/.leaner/current/bin/lake` for the newest installed version `>= v4.33.0`). It
-needs Python 3.
+needs Python 3 to share imports; without it, Lake says so and compiles every
+file in its own `lean` process, unless you pass `--turbo`.
 
 ## Which files share their imports
 

@@ -218,7 +218,7 @@ index 0c43490..9c57a77 100644
    self.zipResultWith (other := other) (prio := prio) (sync := sync) fun
    | .ok a sa, .ok b sb => .ok (f a b) (sa.merge sb)
 diff --git a/src/lake/Lake/Build/Module.lean b/src/lake/Lake/Build/Module.lean
-index 2c82aef..78f71cb 100644
+index 2c82aef..2841428 100644
 --- a/src/lake/Lake/Build/Module.lean
 +++ b/src/lake/Lake/Build/Module.lean
 @@ -2,6 +2,7 @@
@@ -268,7 +268,7 @@ index 2c82aef..78f71cb 100644
      name := mod.name
      isModule := presetup.isModule
      package? := mod.pkg.id?
-@@ -670,6 +674,151 @@ def mkModuleSetup (mod : Module) (presetup : ModulePreSetup) : FetchM ModuleSetu
+@@ -670,6 +674,153 @@ def mkModuleSetup (mod : Module) (presetup : ModulePreSetup) : FetchM ModuleSetu
      options := presetup.leanOptions
    }
  
@@ -362,7 +362,9 @@ index 2c82aef..78f71cb 100644
 +/-- Connection to the worker broker owned by this specific Lake build. -/
 +public structure ResidentBuildSession where
 +  client : FilePath
-+  getSocket : IO String
++  /-- The broker's socket, which starts it the first time; `none` once it failed to start and the build goes
++  on without sharing imports. -/
++  getSocket : IO (Option String)
 +  group : String
 +  isPrefix : Bool
 +
@@ -420,7 +422,7 @@ index 2c82aef..78f71cb 100644
  /-- Recursively compute the contents of a `setup.json` for the module. -/
  def Module.recFetchSetup (mod : Module) : FetchM (Job ModuleSetup) := ensureJob do
    withRegisterJob s!"{mod.name}:setup" do
-@@ -990,16 +1139,66 @@ def Module.recBuildLtar (self : Module) : FetchM (Job FilePath) := do
+@@ -990,16 +1141,66 @@ def Module.recBuildLtar (self : Module) : FetchM (Job FilePath) := do
  public def Module.ltarFacetConfig : ModuleFacetConfig ltarFacet :=
    mkFacetJobConfig recBuildLtar
  
@@ -482,7 +484,7 @@ index 2c82aef..78f71cb 100644
 +          pure <| deps?.map fun d => (d.hash, presetup.directImports)
 +    let some (deps, header) := keys? | pure (lean, args)
 +    let config := (toJson (header.map (·.toImport), setup.options, setup.isModule, setup.package?)).compress
-+    let socket ← resident.getSocket
++    let some socket ← resident.getSocket | pure (lean, args)
 +    pure (resident.client, #["--socket", socket, lean.toString, deps.hex,
 +      (Hash.ofString config).hex] ++ args)
 +  compileLeanModuleWithSetupJson presetup.srcFile relSrcFile setup mod.setupFile encoded? arts compilerArgs
@@ -490,7 +492,7 @@ index 2c82aef..78f71cb 100644
    mod.clearOutputHashes
    mod.computeArtifacts setup.isModule
  
-@@ -1016,13 +1215,23 @@ def Module.recBuildLean (mod : Module) : FetchM (Job ModuleOutputArtifacts) := d
+@@ -1016,13 +1217,23 @@ def Module.recBuildLean (mod : Module) : FetchM (Job ModuleOutputArtifacts) := d
    -/
    withRegisterJob mod.name.toString do
    let presetupJob ← mod.presetup.fetch
@@ -519,7 +521,7 @@ index 2c82aef..78f71cb 100644
    fetchFromCache? presetup savedTrace restoreAll : JobM (ModuleOutputArtifacts ⊕ SavedTrace) := do
      let inputHash := (← getTrace).hash
      let some ltarOrArts ← getArtifacts? inputHash savedTrace mod.pkg
-@@ -1060,7 +1269,9 @@ where
+@@ -1060,7 +1271,9 @@ where
          else
            mod.restoreNeededArtifacts arts
        return .inl arts
@@ -530,7 +532,7 @@ index 2c82aef..78f71cb 100644
      let depTrace ← getTrace
      have : GetMTime Module := ⟨Module.getMTime (isModule := presetup.isModule)⟩
      have : CheckExists Module := ⟨Module.checkExists (isModule := presetup.isModule)⟩
-@@ -1069,7 +1280,7 @@ where
+@@ -1069,7 +1282,7 @@ where
        let restore ← mod.pkg.restoreAllArtifacts
        match (← fetchFromCache? presetup savedTrace restore) with
        | .inl arts =>
@@ -539,7 +541,7 @@ index 2c82aef..78f71cb 100644
        | .inr savedTrace =>
          let status ← savedTrace.replayIfUpToDate' (oldTrace := presetup.srcMTime) mod depTrace
          if status.isUpToDate then
-@@ -1082,13 +1293,14 @@ where
+@@ -1082,13 +1295,14 @@ where
              else
                discard <| mod.buildLean presetup
          else
@@ -556,7 +558,7 @@ index 2c82aef..78f71cb 100644
      else
        let status ← savedTrace.replayIfUpToDate' (oldTrace := presetup.srcMTime) mod depTrace
        if status.isUpToDate then
-@@ -1099,19 +1311,21 @@ where
+@@ -1099,19 +1313,21 @@ where
              mod.unpackLtar mod.ltarFile depTrace.hash
            else
              discard <| mod.buildLean presetup
@@ -583,7 +585,7 @@ index 2c82aef..78f71cb 100644
    trackOutputsIfEnabled arts : JobM ModuleOutputArtifacts := do
      if let some ref ← Internal.getOutputsRef? mod.pkg then
        let inputHash := (← getTrace).hash
-@@ -1395,6 +1609,7 @@ public def Module.initFacetConfigs : DNameMap ModuleFacetConfig :=
+@@ -1395,6 +1611,7 @@ public def Module.initFacetConfigs : DNameMap ModuleFacetConfig :=
    |>.insert depsFacet depsFacetConfig
    |>.insert leanArtsFacet leanArtsFacetConfig
    |>.insert importArtsFacet importArtsFacetConfig
@@ -651,7 +653,7 @@ index 30af835..d8d09b6 100644
  
    [@[<package>]/][<target>|[+]<module>][:<facet>]
 diff --git a/src/lake/Lake/CLI/Main.lean b/src/lake/Lake/CLI/Main.lean
-index e5aa137..56c347a 100644
+index e5aa137..0c52fa7 100644
 --- a/src/lake/Lake/CLI/Main.lean
 +++ b/src/lake/Lake/CLI/Main.lean
 @@ -2,6 +2,7 @@
@@ -730,7 +732,7 @@ index e5aa137..56c347a 100644
  | "--no-build"    => modifyThe LakeOptions ({· with noBuild := true})
  | "--fail-fast"   => modifyThe LakeOptions ({· with failFast := true})
  | "--no-cache"    => modifyThe LakeOptions ({· with noCache := true})
-@@ -959,6 +999,95 @@ protected def init : CliM PUnit := do
+@@ -959,6 +999,102 @@ protected def init : CliM PUnit := do
    let (tmp, lang) ← parseTemplateLangSpec <| ← takeArgD ""
    noArgsRem do init name tmp lang (← opts.computeEnv) opts.rootDir opts.offline
  
@@ -767,20 +769,27 @@ index e5aa137..56c347a 100644
 +    unless code == 0 do throw <| IO.userError s!"resident build broker exited with code {code}"
 +  return (socket, close)
 +
-+private def getResidentSocket (state : Std.Mutex ResidentBrokerState) (args : Array String) : IO String :=
++/-- The broker's socket, starting the broker the first time. A broker that cannot start (no Python 3, say)
++costs the build its sharing, not its files: they compile in plain `lean` processes, as with `--fresh`, unless
++`required` (`--turbo`), which makes it an error for every file that would have shared. -/
++private def getResidentSocket (state : Std.Mutex ResidentBrokerState) (args : Array String) (required : Bool) :
++    IO (Option String) :=
 +  state.atomically do
 +    match ← get with
-+    | .running socket _ => return socket
++    | .running socket _ => return some socket
 +    | .closed => throw <| IO.userError "resident build has ended"
-+    | .failed e => throw e
++    | .failed e => if required then throw e else return none
 +    | .idle =>
 +      try
 +        let (socket, close) ← startResidentBroker args
 +        set (ResidentBrokerState.running socket close)
-+        return socket
++        return some socket
 +      catch e =>
 +        set (ResidentBrokerState.failed e)
-+        throw e
++        if required then throw e
++        IO.eprintln s!"warning: the resident build broker did not start ({e}); files compile in their own \
++          `lean` processes, without shared imports (`lake build --turbo` makes this an error)"
++        return none
 +
 +private def closeResidentBroker (state : Std.Mutex ResidentBrokerState) : IO Unit := do
 +  let previous ← state.atomically <| modifyGet fun s => (s, .closed)
@@ -815,7 +824,7 @@ index e5aa137..56c347a 100644
 +  if isPrefix then args := args.push "--prefix"
 +  if opts.separateParents then args := args.push "--separate-parents"
 +  let state ← Std.Mutex.new ResidentBrokerState.idle
-+  let session := {client, group, isPrefix, getSocket := getResidentSocket state args}
++  let session := {client, group, isPrefix, getSocket := getResidentSocket state args opts.turbo}
 +  try
 +    ws.runBuild (withResidentBuildSession session build) config
 +  catch e =>
@@ -826,7 +835,7 @@ index e5aa137..56c347a 100644
  protected def build : CliM PUnit := do
    processOptions lakeOption
    let opts ← getThe LakeOptions
-@@ -982,7 +1111,7 @@ protected def build : CliM PUnit := do
+@@ -982,7 +1118,7 @@ protected def build : CliM PUnit := do
      | none, some _ => error "`--package` requires `-o`"
      | none, none => return none
    let buildConfig := mkBuildConfig opts (out := .stdout) (showSuccess := true) outputsPackage?
@@ -835,7 +844,7 @@ index e5aa137..56c347a 100644
  
  protected def checkBuild : CliM PUnit := do
    processOptions lakeOption
-@@ -1422,6 +1551,9 @@ def lake : CliM PUnit := do
+@@ -1422,6 +1558,9 @@ def lake : CliM PUnit := do
    | _ => -- normal CLI
      processLeadingOptions lakeOption -- between `lake` and command
      if let some cmd ← takeArg? then

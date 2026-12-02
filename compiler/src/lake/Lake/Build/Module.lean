@@ -764,7 +764,9 @@ private def encodeModuleSetup (setup : ModuleSetup) (imports : String) : String 
 /-- Connection to the worker broker owned by this specific Lake build. -/
 public structure ResidentBuildSession where
   client : FilePath
-  getSocket : IO String
+  /-- The broker's socket, which starts it the first time; `none` once it failed to start and the build goes
+  on without sharing imports. -/
+  getSocket : IO (Option String)
   group : String
   isPrefix : Bool
 
@@ -1194,7 +1196,7 @@ def Module.buildLean
           pure <| deps?.map fun d => (d.hash, presetup.directImports)
     let some (deps, header) := keys? | pure (lean, args)
     let config := (toJson (header.map (·.toImport), setup.options, setup.isModule, setup.package?)).compress
-    let socket ← resident.getSocket
+    let some socket ← resident.getSocket | pure (lean, args)
     pure (resident.client, #["--socket", socket, lean.toString, deps.hex,
       (Hash.ofString config).hex] ++ args)
   compileLeanModuleWithSetupJson presetup.srcFile relSrcFile setup mod.setupFile encoded? arts compilerArgs
