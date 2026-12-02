@@ -819,6 +819,29 @@ class SpeedFeatures(unittest.TestCase):
             ended = p.call(op="apply", state=root["state"], tactic="run_tac IO.sleep 300\ntrivial", timeout_ms=20)
             self.assertEqual((ended["ok"], "20 ms" in ended.get("error", "")), (False, True), ended)
 
+    def test_an_isolated_step_is_replayed_within_its_budget(self):
+        # A step its isolated child completes is replayed in the server, from the same state. Here the child
+        # leaves a file that the replay finds, and the replay then runs on: it is stopped at the step's budget,
+        # as the child would be, and the server answers and goes on, for `apply` and for `apply_many`.
+        with tempfile.TemporaryDirectory(prefix="leaner-replay-") as directory:
+            marker = os.path.join(directory, "probed")
+            tactic = ("run_tac do\n"
+                      f"  if ← System.FilePath.pathExists \"{marker}\" then\n"
+                      "    for _ in [0:100000] do\n"
+                      "      IO.sleep 10\n"
+                      "      Lean.Core.checkSystem \"replay\"\n"
+                      f"  else IO.FS.writeFile \"{marker}\" \"\"\n"
+                      "trivial")
+            with Server("--mode", "tactic", "--isolate-tactics") as p:
+                root = p.call(op="init", decl="theorem replayed : True := by")
+                late = p.call(op="apply", state=root["state"], tactic=tactic, timeout_ms=1000)
+                self.assertEqual((late["ok"], "1000 ms" in late.get("error", "")), (False, True), late)
+                os.remove(marker)
+                many = p.call(op="apply_many", state=root["state"], tactics=[tactic, "trivial"], timeout_ms=1000)
+                self.assertEqual([r["ok"] for r in many["results"]], [False, True], many)
+                self.assertIn("1000 ms", many["results"][0].get("error", ""), many)
+                self.assertTrue(p.call(op="apply", state=root["state"], tactic="trivial")["proved"])
+
     def test_prebuilt_search(self):
         row = dict(id="search", target="proof", statement="∀ n : Nat, 0 < n.succ",
                    cmd="theorem proof (n : Nat) : 0 < n.succ := by exact?")

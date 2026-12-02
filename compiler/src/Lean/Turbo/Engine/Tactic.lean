@@ -810,6 +810,28 @@ private def probeTacticsBounded (warm : Command.State) (fresh : Fresh) (ps : Pro
     offset := stop
   return results
 
+/-- Replay in the server a step its isolated child completed, under a budget of its own of `timeoutMs`.
+
+The probe and the replay begin with byte-for-byte equivalent persistent state, and ordinary Lean tactic
+evaluation is deterministic, so the replay follows the successful path while allocating its result in the
+server. Nothing makes it take the child's time, though: a tactic that reads the clock or the file system can
+take another path, and a replay without a limit would hold the server, which isolation is there to prevent.
+No watchdog thread runs in this mode (see `probeTactics`), so the limit is the cooperative deadline, which the
+server's one thread reads at its interruption points; it is cleared again before the next request. -/
+private def replayIsolated (timeoutMs : Nat) (replay : IO (Except String (ProofState × String × Verdict))) :
+    IO (Except String (ProofState × String × Verdict)) := do
+  if timeoutMs == 0 then return ← replay
+  try installCancelHandler catch _ => return ← replay
+  cancelReset
+  setDeadlineMs timeoutMs
+  try
+    let r ← replay
+    if ← Lean.Turbo.deadlinePassed then
+      return .error s!"tactic exceeded its {timeoutMs} ms deadline"
+    return r
+  finally
+    setDeadlineMs 0
+
 private def isolatedStep (warm : Command.State) (fresh : Fresh) (ps : ProofState)
     (tacticSrc : String) (heartbeats timeoutMs : Nat) (scratch : String)
     (prepared? : Option PreparedTactic := none) :
@@ -818,11 +840,7 @@ private def isolatedStep (warm : Command.State) (fresh : Fresh) (ps : ProofState
   | none => return .error "isolated tactic probe returned no result"
   | some probe => match probe with
     | .error e => return .error e
-    | .ok _ =>
-      -- The probe and replay begin with byte-for-byte equivalent persistent
-      -- state. Ordinary Lean tactic evaluation is deterministic, so the replay
-      -- follows the successful path while allocating its result in the parent.
-      stepTacticCore warm fresh ps tacticSrc heartbeats none prepared?
+    | .ok _ => replayIsolated timeoutMs (stepTacticCore warm fresh ps tacticSrc heartbeats none prepared?)
 
 private abbrev CandidateOutcome := Except String (ProofState × String × Verdict) × Nat
 
@@ -1083,7 +1101,7 @@ def handle (warm : Command.State) (fresh : Fresh) (wd : Watchdog)
                 | none => pure (.error "isolated tactic probe returned no result")
                 | some probe => match probe with
                   | .error e => pure (.error e)
-                  | .ok _ => stepTacticCore warm fresh ps tac hb none (prepared.getD i none)
+                  | .ok _ => replayIsolated timeoutMs (stepTacticCore warm fresh ps tac hb none (prepared.getD i none))
               else
                 stepped ps tac hb (prepared.getD i none)
             outcomes := outcomes.push (outcome, (← IO.monoMsNow) - ts)
