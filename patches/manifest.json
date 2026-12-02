@@ -115,7 +115,13 @@
     "compiler/tests/pkg/parser_entries/ParserEntries/Syntax.lean",
     "compiler/tests/pkg/parser_entries/lakefile.toml",
     "compiler/tests/pkg/parser_entries/lean-toolchain",
-    "compiler/tests/pkg/parser_entries/run_test.sh"
+    "compiler/tests/pkg/parser_entries/run_test.sh",
+    "compiler/tests/pkg/olean_ltar/OleanLtar.lean",
+    "compiler/tests/pkg/olean_ltar/OleanLtar/Basic.lean",
+    "compiler/tests/pkg/olean_ltar/OleanLtar/Public.lean",
+    "compiler/tests/pkg/olean_ltar/lakefile.toml",
+    "compiler/tests/pkg/olean_ltar/lean-toolchain",
+    "compiler/tests/pkg/olean_ltar/run_test.sh"
   ],
   "groups": [
     {

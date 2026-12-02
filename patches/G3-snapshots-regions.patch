@@ -1,5 +1,5 @@
 diff --git a/src/Lean/CompactedRegion.lean b/src/Lean/CompactedRegion.lean
-index 4fc00fa..830d361 100644
+index 4fc00fa..cb1d7ba 100644
 --- a/src/Lean/CompactedRegion.lean
 +++ b/src/Lean/CompactedRegion.lean
 @@ -2,6 +2,7 @@
@@ -10,14 +10,16 @@ index 4fc00fa..830d361 100644
  -/
  module
  
-@@ -95,6 +96,16 @@ public unsafe opaque CompactedRegion.save {α : Type} (fname : @& System.FilePat
+@@ -95,6 +96,18 @@ public unsafe opaque CompactedRegion.save {α : Type} (fname : @& System.FilePat
      (data : @& α) (depRegions : @& Array CompactedRegion) (prev : Option Compactor)
      (allowClosures := false) : IO Compactor
  
 +/--
 +Like `CompactedRegion.save`, except objects in `first` are compacted before `data`, which controls
 +the file layout: objects reachable from `data` that were already written through `first` are not
-+written again.
++written again. Not for `.olean` files: `leantar`, with which Lake's artifact cache and Mathlib's
++`cache` archive them, writes a file back in `save`'s order, so a file written in another order
++comes back from a cache with other bytes, and so under another hash.
 +-/
 +@[extern "lean_compacted_region_save_ordered"]
 +public unsafe opaque CompactedRegion.saveOrdered {α : Type} (fname : @& System.FilePath) (key : @& Name)
@@ -27,7 +29,7 @@ index 4fc00fa..830d361 100644
  /--
  Reads a compacted region from disk.
  
-@@ -108,4 +119,14 @@ undefined behavior on use.
+@@ -108,4 +121,14 @@ undefined behavior on use.
  public unsafe opaque CompactedRegion.read {α : Type} (fname : @& System.FilePath)
      (depRegions : @& Array CompactedRegion) : IO (α × CompactedRegion)
  
@@ -337,7 +339,7 @@ index 8ec4fec..d6ff221 100644
  
    -- save full incremental snapshot for next invocation
 diff --git a/src/Lean/Environment.lean b/src/Lean/Environment.lean
-index ee36b8e..1217860 100644
+index ee36b8e..bc5d658 100644
 --- a/src/Lean/Environment.lean
 +++ b/src/Lean/Environment.lean
 @@ -2,10 +2,12 @@
@@ -353,56 +355,7 @@ index ee36b8e..1217860 100644
  public import Init.Data.Array.BinSearch
  public import Init.Data.Stream
  public import Init.System.Promise
-@@ -1764,6 +1766,30 @@ unsafe def registerPersistentEnvExtensionUnsafe {α β σ : Type} [Inhabited σ]
- @[implemented_by registerPersistentEnvExtensionUnsafe]
- opaque registerPersistentEnvExtension {α β σ : Type} [Inhabited σ] (descr : PersistentEnvExtensionDescr α β σ) : IO (PersistentEnvExtension α β σ)
- 
-+/--
-+Objects to compact before the module data itself, in this order: the constant names, the types and
-+values of all constants, and the payloads of the extension entries. The names, the `ConstantInfo`
-+objects and the extension entry tables then each end up contiguous in the file instead of
-+interleaved with expression trees, so importing the module touches few of its pages while indexing
-+the constants and distributing the entries.
-+-/
-+private unsafe def compactionPreludeUnsafe (data : ModuleData) : Array NonScalar := Id.run do
-+  let mut objs : Array NonScalar :=
-+    Array.emptyWithCapacity (3 * data.constants.size + data.entries.size)
-+  for n in data.constNames do
-+    objs := objs.push (unsafeCast n)
-+  for c in data.constants do
-+    objs := objs.push (unsafeCast c.type)
-+    if let some v := c.value? (allowOpaque := true) then
-+      objs := objs.push (unsafeCast v)
-+  for (_, entries) in data.entries do
-+    for e in entries do
-+      objs := objs.push (unsafeCast e)
-+  return objs
-+
-+@[implemented_by compactionPreludeUnsafe]
-+private opaque compactionPrelude (data : ModuleData) : Array NonScalar
-+
- /--
- Stores each given module data in the respective file name. Objects shared with prior parts are not
- duplicated. Thus the data cannot be loaded with individual `readModuleData` calls but must loaded by
-@@ -1774,7 +1800,7 @@ def saveModuleDataParts (mod : Name) (parts : Array (System.FilePath × ModuleDa
-   let mut cs : Option Compactor := none
-   for h : i in [:parts.size] do
-     let (fname, data) := parts[i]
--    cs := some (← unsafe CompactedRegion.save fname mod data #[] cs)
-+    cs := some (← unsafe CompactedRegion.saveOrdered fname mod data #[] cs (first := compactionPrelude data))
- 
- /--
- Loads the module data from the given file names. The files must be (a prefix of) the result of a
-@@ -1791,7 +1817,7 @@ def readModuleDataParts (fnames : Array System.FilePath) :
-   return result
- 
- def saveModuleData (fname : System.FilePath) (mod : Name) (data : ModuleData) : IO Unit := do
--  let _ ← unsafe CompactedRegion.save fname mod data #[] none
-+  let _ ← unsafe CompactedRegion.saveOrdered fname mod data #[] none (first := compactionPrelude data)
- 
- def readModuleData (fname : @& System.FilePath) : IO (ModuleData × CompactedRegion) :=
-   unsafe CompactedRegion.read fname #[]
-@@ -1923,30 +1949,32 @@ We only consider extensions starting with index `>= startingAt`.
+@@ -1923,30 +1925,32 @@ We only consider extensions starting with index `>= startingAt`.
  -/
  def mkExtNameMap (startingAt : Nat) : IO (Std.HashMap Name Nat) := do
    let descrs ← persistentEnvExtensionsRef.get
@@ -450,7 +403,7 @@ index ee36b8e..1217860 100644
    return states
  
  set_option compiler.ignoreBorrowAnnotation true in
-@@ -2076,11 +2104,22 @@ abbrev ImportStateM := StateRefT ImportState IO
+@@ -2076,11 +2080,22 @@ abbrev ImportStateM := StateRefT ImportState IO
  @[inline] nonrec def ImportStateM.run (x : ImportStateM α) (s : ImportState := default) : IO (α × ImportState) :=
    x.run s
  
@@ -478,7 +431,7 @@ index ee36b8e..1217860 100644
    if !main.1.isModule then
      return #[main]
    -- Opportunistically load all available parts.
-@@ -2091,20 +2130,29 @@ private def readModuleDataPartsOfMod (mod : Name) : IO (Array (ModuleData × Com
+@@ -2091,20 +2106,29 @@ private def readModuleDataPartsOfMod (mod : Name) : IO (Array (ModuleData × Com
    let priv ← unsafe CompactedRegion.read (α := ModuleData) pFile #[main.2, server.2]
    return #[main, server, priv]
  
@@ -513,7 +466,7 @@ index ee36b8e..1217860 100644
  partial def importModulesCore
      (imports : Array Import) (globalLevel : OLeanLevel := .private)
      (arts : NameMap ImportArtifacts := {}) (isExported : Bool := globalLevel < .private)
-@@ -2112,7 +2160,9 @@ partial def importModulesCore
+@@ -2112,7 +2136,9 @@ partial def importModulesCore
      -- on imports
      (loadIRSig : Bool := false) :
      ImportStateM Unit := do
@@ -524,7 +477,7 @@ index ee36b8e..1217860 100644
    if globalLevel < .private then
      for i in imports do
        if let some mod := (← get).moduleNameMap[i.module]?.bind (·.mainModule?) then
-@@ -2175,7 +2225,8 @@ When neither `needsIR(A)` nor `A != none` is true, the module is not visited at
+@@ -2175,7 +2201,8 @@ When neither `needsIR(A)` nor `A != none` is true, the module is not visited at
  the module map.
  -/
  where
@@ -534,7 +487,7 @@ index ee36b8e..1217860 100644
      for i in imports do
        -- `B > none`?
        let needsData := needsData && (i.isExported || importAll)
-@@ -2199,7 +2250,7 @@ where
+@@ -2199,7 +2226,7 @@ where
  
        let goRec mod := do
          if let some mod := mod.mainModule? then
@@ -543,7 +496,7 @@ index ee36b8e..1217860 100644
  
        if let some mod := (← get).moduleNameMap[i.module]? then
          -- when module is already imported, bump flags
-@@ -2209,8 +2260,8 @@ where
+@@ -2209,8 +2236,8 @@ where
          let needsIRTrans := needsIRTrans || mod.needsIRTrans
          let needsIR := needsIRTrans || importAll || (loadIRSig && needsData)
          let irPhases := if irPhases == mod.irPhases then irPhases else .all
@@ -554,7 +507,7 @@ index ee36b8e..1217860 100644
          if importAll != mod.importAll || isExported != mod.isExported ||
              needsIRTrans != mod.needsIRTrans || needsData != mod.hasData || irPhases != mod.irPhases then
            modify fun s => { s with moduleNameMap := s.moduleNameMap.insert i.module { mod with
-@@ -2220,8 +2271,8 @@ where
+@@ -2220,8 +2247,8 @@ where
          continue
  
        -- newly discovered module
@@ -565,7 +518,7 @@ index ee36b8e..1217860 100644
        let mod := { i with importAll, isExported, irPhases, parts, irParts, needsIRTrans, hasData := needsData }
        goRec mod
        modify fun s => { s with
-@@ -2229,22 +2280,22 @@ where
+@@ -2229,22 +2256,22 @@ where
          moduleNames := s.moduleNames.push i.module
        }
    -- .olean + .olean.server (optional) + .olean.private (optional)
@@ -592,7 +545,7 @@ index ee36b8e..1217860 100644
  
  /--
  Returns `true` if `cinfo₁` and `cinfo₂` represent the same theorem/axiom, with `cinfo₁` potentially
-@@ -2300,17 +2351,12 @@ where
+@@ -2300,17 +2327,12 @@ where
        p := body
      p.isProp
  
@@ -615,7 +568,7 @@ index ee36b8e..1217860 100644
    let moduleData ← modules.mapM fun mod => do
      let some data := mod.mainModule? |
        throw <| IO.userError s!"missing data file for module {mod.module}"
-@@ -2319,45 +2365,112 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
+@@ -2319,45 +2341,112 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
      let some data := mod.irData? loadIRSig |
        throw <| IO.userError s!"missing IR data file for module {mod.module}"
      return data
@@ -752,7 +705,7 @@ index ee36b8e..1217860 100644
  
    let exts ← mkInitialExtensionStates
    let privateConstants : ConstMap := SMap.fromHashMap privateConstantMap false
-@@ -2374,18 +2487,27 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
+@@ -2374,18 +2463,27 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
    }
    let publicConstants : ConstMap := SMap.fromHashMap publicConstantMap false
    let publicBase := { privateBase with constants := publicConstants, header.regions := #[] }
@@ -785,7 +738,7 @@ index ee36b8e..1217860 100644
    }
    if leakEnv then
      /- Mark persistent a first time before `finalizePersistentExtensions`, which
-@@ -2417,6 +2539,25 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
+@@ -2417,6 +2515,25 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
      realizeMapRef := (← IO.mkRef {})
    } }
  
@@ -811,7 +764,7 @@ index ee36b8e..1217860 100644
  /--
  Creates environment object from given imports.
  
-@@ -2445,8 +2586,9 @@ def importModules (imports : Array Import) (opts : Options) (trustLevel : UInt32
+@@ -2445,8 +2562,9 @@ def importModules (imports : Array Import) (opts : Options) (trustLevel : UInt32
        throw <| IO.userError "import failed, trying to import module with anonymous name"
    withImporting do
      plugins.forM fun {path, initFn?} => Lean.loadPlugin path initFn?
@@ -823,7 +776,7 @@ index ee36b8e..1217860 100644
        s imports opts trustLevel
  
  /--
-@@ -2640,6 +2782,10 @@ def hasUnsafe (env : Environment) (e : Expr) : Bool :=
+@@ -2640,6 +2758,10 @@ def hasUnsafe (env : Environment) (e : Expr) : Bool :=
      | _ => false;
    c?.isSome
  
@@ -834,7 +787,7 @@ index ee36b8e..1217860 100644
  /-- Plumbing function for `Lean.Meta.realizeValue`; see documentation there. -/
  def realizeValue [BEq α] [Hashable α] [TypeName α] (env : Environment) (forConst : Name) (key : α)
      (realize : Environment → Options → BaseIO Dynamic) : IO Dynamic := do
-@@ -2689,7 +2835,11 @@ def realizeValue [BEq α] [Hashable α] [TypeName α] (env : Environment) (forCo
+@@ -2689,7 +2811,11 @@ def realizeValue [BEq α] [Hashable α] [TypeName α] (env : Environment) (forCo
          localRealizationCtxMap := realizeEnv.localRealizationCtxMap.insert forConst ctx
          importRealizationCtx? := env.importRealizationCtx?
        }

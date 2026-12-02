@@ -1767,30 +1767,6 @@ unsafe def registerPersistentEnvExtensionUnsafe {α β σ : Type} [Inhabited σ]
 opaque registerPersistentEnvExtension {α β σ : Type} [Inhabited σ] (descr : PersistentEnvExtensionDescr α β σ) : IO (PersistentEnvExtension α β σ)
 
 /--
-Objects to compact before the module data itself, in this order: the constant names, the types and
-values of all constants, and the payloads of the extension entries. The names, the `ConstantInfo`
-objects and the extension entry tables then each end up contiguous in the file instead of
-interleaved with expression trees, so importing the module touches few of its pages while indexing
-the constants and distributing the entries.
--/
-private unsafe def compactionPreludeUnsafe (data : ModuleData) : Array NonScalar := Id.run do
-  let mut objs : Array NonScalar :=
-    Array.emptyWithCapacity (3 * data.constants.size + data.entries.size)
-  for n in data.constNames do
-    objs := objs.push (unsafeCast n)
-  for c in data.constants do
-    objs := objs.push (unsafeCast c.type)
-    if let some v := c.value? (allowOpaque := true) then
-      objs := objs.push (unsafeCast v)
-  for (_, entries) in data.entries do
-    for e in entries do
-      objs := objs.push (unsafeCast e)
-  return objs
-
-@[implemented_by compactionPreludeUnsafe]
-private opaque compactionPrelude (data : ModuleData) : Array NonScalar
-
-/--
 Stores each given module data in the respective file name. Objects shared with prior parts are not
 duplicated. Thus the data cannot be loaded with individual `readModuleData` calls but must loaded by
 passing (a prefix of) the file names to `readModuleDataParts`. `mod` is used to determine an
@@ -1800,7 +1776,7 @@ def saveModuleDataParts (mod : Name) (parts : Array (System.FilePath × ModuleDa
   let mut cs : Option Compactor := none
   for h : i in [:parts.size] do
     let (fname, data) := parts[i]
-    cs := some (← unsafe CompactedRegion.saveOrdered fname mod data #[] cs (first := compactionPrelude data))
+    cs := some (← unsafe CompactedRegion.save fname mod data #[] cs)
 
 /--
 Loads the module data from the given file names. The files must be (a prefix of) the result of a
@@ -1817,7 +1793,7 @@ def readModuleDataParts (fnames : Array System.FilePath) :
   return result
 
 def saveModuleData (fname : System.FilePath) (mod : Name) (data : ModuleData) : IO Unit := do
-  let _ ← unsafe CompactedRegion.saveOrdered fname mod data #[] none (first := compactionPrelude data)
+  let _ ← unsafe CompactedRegion.save fname mod data #[] none
 
 def readModuleData (fname : @& System.FilePath) : IO (ModuleData × CompactedRegion) :=
   unsafe CompactedRegion.read fname #[]
