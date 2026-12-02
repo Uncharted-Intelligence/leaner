@@ -95,6 +95,14 @@ Qualify an optimized build before using it: train on half of a corpus and compar
 on the other half against a normal build of the same commit, with
 `scripts/bench-resident-paired.py`, which requires every verdict to agree.
 
+On the 9,603 proofs of `benchmark/mathlib-10000.jsonl.gz` that `profiles/`
+does not contain, timed with `benchmark/paired.py` (five interleaved rounds
+against a normal build of the same commit, 64 workers on a 64-core AMD EPYC
+9V45, Azure `Standard_D128as_v7`, Clang 18), checking took 13.7% less time with
+`build-pgo.py --lto` (5,834 to 5,033 ms, import excluded) and 4.4% less with
+`LEANER_LTO=thin` alone (5,844 to 5,589 ms), with identical verdicts. The PGO
+build took ten minutes on that machine, training included.
+
 ## Checks
 
 ```sh

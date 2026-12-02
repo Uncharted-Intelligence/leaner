@@ -17,19 +17,19 @@ The commands below use these names:
 LEAN=~/.leaner/toolchains/v4.35.0/bin/lean   # matching toolchain's lean (or ~/.leaner/current/bin/lean for the newest)
 MATHLIB=/path/to/mathlib4                    # built for the matching Lean version (>= v4.33.0, e.g. v4.35.0)
 MATHLIB_PATHS=$(cd $MATHLIB && lake env printenv LEAN_PATH)
-CORES=8                                      # physical cores to use
+JOBS=16                                      # workers: up to the number of hardware threads
 ```
 
 ```sh
 LEAN_PATH=$MATHLIB_PATHS \
-$LEAN --turbo --mode pool --jobs $CORES --imports Mathlib \
+$LEAN --turbo --mode pool --jobs $JOBS --imports Mathlib \
      --deadline-ms 60000 --timeout 180 --strict \
      < requests.jsonl > verdicts.jsonl
 ```
 
 | part | what it does | when to change it |
 |---|---|---|
-| `--mode pool --jobs N` | N workers forked from one process that imported once | `N` is the number of physical cores; hyperthreads do not add |
+| `--mode pool --jobs N` | N workers forked from one process that imported once | up to the number of hardware threads; see [workers](#workers) |
 | `--deadline-ms N` | stops a check after N ms; the worker keeps its caches | set one for any input you did not write |
 | `--timeout S` | replaces a worker whose check outlives S seconds, for code that never yields | keep it well above the deadline |
 | `--strict` | the strict policy, for proofs you do not trust | drop it for trusted, hand-written Lean |
@@ -39,6 +39,18 @@ For a long-running training or search loop, keep one streaming pool up (the
 Python client's `ResidentChecker` does this) rather than starting a process per
 batch, which pays the import, the fork and the preparation of every statement
 each time.
+
+## Workers
+
+Workers are pinned to CPUs: one per physical core first, spread over the NUMA
+nodes, then on the cores' second hardware threads. A second worker on a core
+runs slower than the first, but it still adds. On a 64-core AMD EPYC 9V45 with
+two threads per core (Azure `Standard_D128as_v7`), checking the 10,000 Mathlib
+proofs of `benchmark/mathlib-10000.jsonl.gz` took 6,037 ms with 64 workers and
+5,532 ms with 128 (8% less; medians of six interleaved runs, import excluded),
+at a peak of 32 GB of memory instead of 21 GB. Unpinned (`--no-pin`), 64
+workers took 7,052 ms: the operating system put some of them on one core while
+other cores stood idle.
 
 ## Faster rejection
 
@@ -55,10 +67,13 @@ candidate that recovers from an error is still accepted.
 ## Long proofs
 
 `--block-helpers N` lets a worker that proves a candidate with at least four
-`have … := by` or `calc` blocks fork up to `N` helpers, into cores the pool has
-free, which prove blocks in parallel. The kernel checks every block's proof as
-before. It costs nothing when every core is busy, because no helper is forked
-then. Helpers are forked only while a candidate (a statement's, a prepared
+`have … := by` or `calc` blocks fork up to `N` helpers, into hardware threads
+no worker is using, which prove blocks in parallel. The kernel checks every
+block's proof as before. No helper is forked while every hardware thread is
+busy. With fewer workers it can cost time: with 64 workers on the 64 cores
+above, `--block-helpers 4` made the 300 slowest of the 10,000 Mathlib proofs
+39% slower to check and all of them 4% slower, its helpers sharing cores with
+workers. Helpers are forked only while a candidate (a statement's, a prepared
 one, a proof or a whole file) is elaborated, and are gone when that ends:
 never for a trusted header, nor in the tactic server.
 
@@ -92,7 +107,13 @@ and `--snapshot mathlib.snap`.)
 
 A snapshot image holds the imported environment and the regions of every module
 it depends on in one file that maps with a single `mmap`: starting a pool with
-Mathlib takes a fraction of a second instead of seconds. `--snapshot-in-memory`
+Mathlib takes a fraction of a second instead of seconds. Checking is faster too,
+because each forked worker sets up and faults in that one mapping instead of one
+for each of the library's files. On the machine of [workers](#workers), with 64
+workers, the 10,000 Mathlib proofs took 5,288 ms to check with `--snapshot` and
+6,039 ms without (12% less; medians of five and ten interleaved runs, import
+excluded), the pool started in 0.1 s instead of 2.0 s, and at most 14 GB of
+memory was in use instead of 22 GB. `--snapshot-in-memory`
 copies the image into memory first, for a long-lived pool on a machine with the
 memory to spare. `--multi-file-snapshot` writes a much smaller form that maps the
 library's own `.olean` files, for machines that cannot hold the image.
