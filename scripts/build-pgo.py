@@ -2,6 +2,7 @@
 """Build and train an opt-in Clang PGO compiler in fresh output directories."""
 import argparse
 from collections import Counter
+import contextlib
 import hashlib
 import json
 import os
@@ -38,6 +39,24 @@ def build(args, phase, flags, bootstrap, env):
     run(["make", "-j" + str(args.jobs), "-C", directory],
         args.output / f"{phase}-build.log", env=env)
     return directory / "stage1"
+
+
+@contextlib.contextmanager
+def tests_kept(source):
+    """Upstream's tests run through `tests/with_stage1_test_env.sh` (and its bench twin), which CMake writes into the
+    source tree, naming the binaries of the build directory configured last from it. These builds configure two more
+    from the same source, so the scripts are put back afterwards: the normal build's tests keep running its own
+    binaries."""
+    tests = source / "tests"
+    saved = {path: path.read_bytes() for path in tests.glob("with_stage*_env.sh")}
+    try:
+        yield
+    finally:
+        for path in tests.glob("with_stage*_env.sh"):
+            if path not in saved:
+                path.unlink()
+        for path, data in saved.items():
+            path.write_bytes(data)
 
 
 UNPROFILED_CC = """#!/bin/sh
@@ -159,23 +178,24 @@ def main():
         metadata["source_commit"] = None
         metadata["source_status"] = None
     (args.output / "build.json").write_text(json.dumps(metadata, indent=2) + "\n")
-    # IR-level instrumentation: measured well ahead of the front-end form (`-fprofile-instr-generate`).
-    # Closures make indirect calls common, and the default counters per call site overflow on them.
-    instrumented = build(args, "instrumented", f"-fprofile-generate={profiles} -mllvm -vp-counters-per-site=8",
-                         args.bootstrap, env)
-    training_env = dict(env, LLVM_PROFILE_FILE=str(profiles / "%m-%p.profraw"))
-    if args.mathlib_env:
-        training_env.update(json.loads(args.mathlib_env.read_text()))
-    metadata["training"] = train(args, instrumented, training_env)
-    raw = sorted(profiles.glob("*.profraw"))
-    if not raw:
-        raise RuntimeError("training produced no profiles")
-    profile = profiles / "lean.profdata"
-    run([args.profdata, "merge", "-o", profile, *raw], args.output / "merge.log")
-    run([args.profdata, "show", "--all-functions", "--counts", profile], args.output / "profile-summary.log")
-    bootstrap = args.bootstrap or instrumented.parent / "stage0"
-    flags = "-fprofile-use=" + str(profile)
-    optimized = build(args, "optimized", flags + " -flto=thin" if args.lto else flags, bootstrap, env)
+    with tests_kept(args.source):
+        # IR-level instrumentation: measured well ahead of the front-end form (`-fprofile-instr-generate`).
+        # Closures make indirect calls common, and the default counters per call site overflow on them.
+        instrumented = build(args, "instrumented", f"-fprofile-generate={profiles} -mllvm -vp-counters-per-site=8",
+                             args.bootstrap, env)
+        training_env = dict(env, LLVM_PROFILE_FILE=str(profiles / "%m-%p.profraw"))
+        if args.mathlib_env:
+            training_env.update(json.loads(args.mathlib_env.read_text()))
+        metadata["training"] = train(args, instrumented, training_env)
+        raw = sorted(profiles.glob("*.profraw"))
+        if not raw:
+            raise RuntimeError("training produced no profiles")
+        profile = profiles / "lean.profdata"
+        run([args.profdata, "merge", "-o", profile, *raw], args.output / "merge.log")
+        run([args.profdata, "show", "--all-functions", "--counts", profile], args.output / "profile-summary.log")
+        bootstrap = args.bootstrap or instrumented.parent / "stage0"
+        flags = "-fprofile-use=" + str(profile)
+        optimized = build(args, "optimized", flags + " -flto=thin" if args.lto else flags, bootstrap, env)
     metadata.update(toolchain=str(optimized), seconds=time.time() - started,
                     profile_sha256=digest(profile), version=subprocess.check_output(
                         [optimized / "bin" / "lean", "--version"], text=True).strip())

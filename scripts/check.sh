@@ -88,6 +88,28 @@ print("|".join(sorted(name.replace(".", "\\.") for name in names)))
 PY
 }
 
+# Upstream's tests run through `tests/with_stage1_test_env.sh`, which CMake writes into the source tree with the
+# binaries of the build directory configured last from that source. Once another build directory has been
+# configured from the same source, they run its `lean`, so configure STAGE again first when they name another.
+tests_run_with() {
+  local dir=$1 cache=$1/CMakeCache.txt src number file named cmake
+  [[ -f $cache ]] || return 0
+  src=$(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "$cache")
+  number=$(sed -n 's/^STAGE:[A-Z]*=//p' "$cache")
+  file=$src/../tests/with_stage${number:-1}_test_env.sh
+  [[ -n $src && -f $file ]] || return 0
+  named=$(sed -n "s/.*BUILD_DIR='\([^']*\)'.*/\1/p" "$file")
+  [[ -d $named && $(cd "$named" && pwd -P) == "$(cd "$dir" && pwd -P)" ]] && return 0
+  cmake=$(sed -n 's/^CMAKE_COMMAND:INTERNAL=//p' "$cache")
+  printf '%s\n' "upstream: the tests ran the binaries of ${named:-no build}; configuring $dir again" >&2
+  "${cmake:-cmake}" "$dir" >/dev/null
+  named=$(sed -n "s/.*BUILD_DIR='\([^']*\)'.*/\1/p" "$file")
+  [[ -d $named && $(cd "$named" && pwd -P) == "$(cd "$dir" && pwd -P)" ]] || {
+    printf '%s\n' "upstream: $file still names ${named:-no build}, not $dir" >&2
+    return 1
+  }
+}
+
 # Upstream Lean's own tests for the parts Leaner changes: the kernel, the collections and the module system,
 # with Leaner's own tests beside them.
 upstream() {
@@ -103,6 +125,7 @@ upstream() {
     printf '%s\n' "upstream: no CMake/CTest build directory found for LEANER_STAGE=$stage" >&2
     return 1
   fi
+  tests_run_with "$stage" || return 1
   local areas ours
   areas='^elab/kernel|^elab/(instantiateMVars(Sharing|Shadow|CrossScope)|synthPendingClassMVars|synthOrderRegression|nat_size_limit)\.lean|^elab_fail/kernel|^elab/sorry|^misc/lean_help|treemap|phashmap|^pkg/module|^pkg/exe_private_lean_import|^compile/module'
   ours=$(leaner_test_names)

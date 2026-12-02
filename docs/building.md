@@ -83,12 +83,13 @@ since `cc` is usually gcc.
 
 ### Profile-guided builds
 
-`scripts/pgo-cxx.py` trains a profile for the C++ runtime and kernel on a corpus
-of Mathlib proofs and rebuilds those objects with it; `LEANER_PGO_PROFILE=FILE
-scripts/build.sh` uses such a profile. `scripts/build-pgo.py --lto` builds a
-fully profile-guided compiler, Lean's generated C included. Both write fresh
-build directories and leave the normal build alone. `profiles/` holds the
-training sets: 400 Mathlib proofs and 38 tactic-heavy proofs.
+`scripts/pgo-cxx.py --build DIR` trains a profile for the C++ runtime and kernel
+on a corpus of Mathlib proofs and rebuilds those objects with it, in place in the
+stage1 build directory `DIR`; `LEANER_PGO_PROFILE=FILE scripts/build.sh` uses
+such a profile. `scripts/build-pgo.py --lto` builds a fully profile-guided
+compiler, Lean's generated C included, in fresh build directories of its own,
+and leaves the normal build alone. `profiles/` holds the training sets: 400
+Mathlib proofs and 38 tactic-heavy proofs.
 
 Qualify an optimized build before using it: train on half of a corpus and compare
 on the other half against a normal build of the same commit, with
@@ -123,6 +124,11 @@ Upstream Lean's full test suite runs as upstream documents it:
 ```sh
 CTEST_PARALLEL_LEVEL=8 make -C compiler/build/release -j8 test
 ```
+
+Its tests run the binaries of the build directory configured last from their
+source tree, as upstream's do: configuring a second one from `compiler/`
+points them at that one. `scripts/check.sh upstream` configures the stage it
+checks again when they name another.
 
 ### Compiled code and signatures
 

@@ -605,6 +605,118 @@ def test_f2_runtime_c_is_compiled_like_its_cxx_for_leanshared(repo_root: Path) -
     assert set(cxx.group(1).split()) <= set(c.group(1).split()), (cxx.group(1), c.group(1))
 
 
+# A stand-in for configuring a stage1 build as upstream's tests/CMakeLists.txt does: it writes the script the tests
+# run through into the source tree, naming the binaries of the build directory being configured.
+_CONFIGURE_TESTS = """
+write_test_env() {{
+  printf "export  STAGE='1' BUILD_DIR='%s' PATH='%s/bin':\\"\\$PATH\\"\\n" "$2" "$2" > "$1/with_stage1_test_env.sh"
+  printf '%s\\n' "$2" >> "{log}"
+}}
+"""
+
+
+def test_f2_build_pgo_leaves_the_normal_builds_tests_alone(
+    repo_root: Path, hermetic_env: HermeticEnv, tmp_path: Path
+) -> None:
+    # CMake writes `tests/with_stage1_test_env.sh` into the source tree for the build directory configured last.
+    # build-pgo.py configures two more from the normal build's source, and the normal build's upstream tests
+    # then ran the optimized build's `lean` (or, after a failed build, a `lean` that does not exist).
+    source = tmp_path / "compiler"
+    (source / "tests").mkdir(parents=True)
+    env_script = source / "tests" / "with_stage1_test_env.sh"
+    normal = "export  STAGE='1' BUILD_DIR='/normal/build/release/stage1'\n"
+    env_script.write_text(normal, encoding="utf-8")
+    stub_bin = tmp_path / "stub_bin"
+    stub_bin.mkdir()
+    log = tmp_path / "configured"
+    lean = (
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "if sys.argv[1:] == ['--version']:\n"
+        "    print('Lean (version 4.35.0, stub)'); sys.exit()\n"
+        "profile = os.environ['LLVM_PROFILE_FILE'].replace('%m', 'm').replace('%p', str(os.getpid()))\n"
+        "open(profile, 'w').write('profile')\n"
+        "for line in sys.stdin:\n"
+        "    print(json.dumps({'id': json.loads(line)['id'], 'ok': True}))\n"
+    )
+    stubs = {
+        # `cmake --preset release -B DIR ...`, run in the source directory
+        "cmake": "#!/bin/bash\n" + _CONFIGURE_TESTS.format(log=log) + (
+            'while [ $# -gt 0 ]; do [ "$1" = -B ] && dir=$2; shift; done\n'
+            'mkdir -p "$dir/stage1/bin"\n'
+            f'cp "{stub_bin}/lean.py" "$dir/stage1/bin/lean"\n'
+            'write_test_env "$PWD/tests" "$dir/stage1"\n'
+        ),
+        "make": "#!/bin/sh\nexit 0\n",
+        "cc": "#!/bin/sh\necho 'clang version 18 (stub)'\n",
+        "profdata": '#!/bin/sh\n[ "$1" = merge ] && : > "$3"\nexit 0\n',
+        "lean.py": lean,
+    }
+    for name, text in stubs.items():
+        (stub_bin / name).write_text(text, encoding="utf-8")
+        (stub_bin / name).chmod(0o755)
+    train = tmp_path / "train.jsonl"
+    train.write_text(json.dumps({"id": "a", "cmd": "theorem a : True := trivial", "target": "a",
+                                 "statement": "True"}) + "\n", encoding="utf-8")
+    proc = run_cmd(
+        [sys.executable, str(repo_root / "scripts" / "build-pgo.py"), "--output", str(tmp_path / "pgo"),
+         "--train", str(train), "--source", str(source), "--cmake", str(stub_bin / "cmake"),
+         "--cc", str(stub_bin / "cc"), "--cxx", str(stub_bin / "cc"), "--profdata", str(stub_bin / "profdata")],
+        env=hermetic_env.clean_env(path_prefix=[stub_bin]),
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    configured = log.read_text(encoding="utf-8").split()
+    assert [Path(d).parent.parent.parent.name for d in configured] == ["instrumented", "optimized"], configured
+    assert env_script.read_text(encoding="utf-8") == normal
+
+
+def test_f2_check_sh_upstream_runs_the_tests_with_the_stage_it_checks(
+    repo_root: Path, hermetic_env: HermeticEnv, tmp_path: Path
+) -> None:
+    # With two build directories configured from one source, upstream's tests run the binaries of the one
+    # configured last, whatever LEANER_STAGE says: `check.sh upstream` configures the stage it checks again.
+    source = tmp_path / "compiler"
+    (source / "tests").mkdir(parents=True)
+    (source / "src").mkdir()
+    env_script = source / "tests" / "with_stage1_test_env.sh"
+    stage = tmp_path / "build" / "release" / "stage1"
+    other = tmp_path / "pgo" / "build" / "release" / "stage1"
+    for directory in (stage, other):
+        (directory / "bin").mkdir(parents=True)
+        (directory / "bin" / "lean").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (directory / "bin" / "lean").chmod(0o755)
+    stub_bin = tmp_path / "stub_bin"
+    stub_bin.mkdir()
+    log = tmp_path / "configured"
+    seen = tmp_path / "tested-with"
+    stubs = {
+        # `cmake STAGE`: configures an existing build directory again
+        "cmake": "#!/bin/bash\n" + _CONFIGURE_TESTS.format(log=log) + f'write_test_env "{source}/tests" "$1"\n',
+        # `make -C STAGE test`: records the build the tests would run
+        "make": f"#!/bin/sh\nsed -n \"s/.*BUILD_DIR='\\([^']*\\)'.*/\\1/p\" \"{env_script}\" > \"{seen}\"\n",
+    }
+    for name, text in stubs.items():
+        (stub_bin / name).write_text(text, encoding="utf-8")
+        (stub_bin / name).chmod(0o755)
+    (stage / "CTestTestfile.cmake").write_text("", encoding="utf-8")
+    (stage / "Makefile").write_text("", encoding="utf-8")
+    (stage / "CMakeCache.txt").write_text(
+        f"STAGE:UNINITIALIZED=1\nCMAKE_COMMAND:INTERNAL={stub_bin / 'cmake'}\n"
+        f"CMAKE_HOME_DIRECTORY:INTERNAL={source / 'src'}\n", encoding="utf-8")
+    env = hermetic_env.clean_env({"LEANER_STAGE": str(stage)}, path_prefix=[stub_bin])
+    check = ["bash", str(repo_root / "scripts" / "check.sh"), "upstream"]
+    env_script.write_text(f"export  STAGE='1' BUILD_DIR='{other}'\n", encoding="utf-8")
+    proc = run_cmd(check, cwd=repo_root, env=env)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert seen.read_text(encoding="utf-8").strip() == str(stage), proc.stderr
+    # Already its own: not configured again.
+    log.unlink()
+    proc = run_cmd(check, cwd=repo_root, env=env)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert seen.read_text(encoding="utf-8").strip() == str(stage)
+    assert not log.exists()
+
+
 def test_f2_build_version_rejects_unsupported_and_unknown_versions(
     repo_root: Path, hermetic_env: HermeticEnv, request: pytest.FixtureRequest
 ) -> None:
