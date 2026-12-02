@@ -114,6 +114,25 @@ def test_resident_checker_refuses_duplicate_ids_and_ordered_modes(fake: Path) ->
         resident(fake, mode="inline")
 
 
+def test_warm_up_stops_waiting_at_its_timeout(fake: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`warm_up(timeout_s)` bounds the wait: an engine that has not answered in time is stopped
+    rather than waited for, and the next call starts a fresh one."""
+    import time
+
+    monkeypatch.setenv("FAKE_LEANER_STARTUP_S", "20")
+    rc = resident(fake)
+    try:
+        t0 = time.monotonic()
+        with pytest.raises(LeanerTimeout, match="warm-up"):
+            rc.warm_up(timeout_s=1)
+        assert time.monotonic() - t0 < 10
+        assert not rc.running
+        monkeypatch.delenv("FAKE_LEANER_STARTUP_S")
+        assert rc.warm_up(timeout_s=60) < 60 and rc.running
+    finally:
+        rc.close()
+
+
 def test_resident_checker_empty_batch_is_free(fake: Path) -> None:
     rc = resident(fake)
     assert rc.check([]) == []

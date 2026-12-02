@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import Any
 
 from .binary import LeanerEnv
-from .errors import LeanerError, LeanerUsageError
+from .errors import LeanerError, LeanerTimeout, LeanerUsageError
 from .options import BatchOptions
 from .results import CheckResult, TermResult
 
@@ -511,12 +511,32 @@ class ResidentChecker:
 
     def warm_up(self, timeout_s: float = 600.0) -> float:
         """Start the engine and run one trivial check through it, so the first
-        real batch meets warm workers. Returns the seconds it took."""
+        real batch meets warm workers. Returns the seconds it took.
+
+        An engine that has not answered after `timeout_s` seconds, still importing, say, is
+        stopped and `LeanerTimeout` raised; the next call starts a fresh one."""
         t0 = time.monotonic()
         self.start()
-        self.check([CheckRequest(id="__warm_up__", cmd="theorem leaner_warm_up : 1 + 1 = 2 := by decide",
-                                 target="leaner_warm_up", statement="1 + 1 = 2")])
-        dt = time.monotonic() - t0
-        if dt > timeout_s:
-            raise LeanerError(f"warm-up took {dt:.0f} s, over the {timeout_s:.0f} s allowed")
-        return dt
+        proc = self._proc
+        expired = threading.Event()
+
+        def expire() -> None:
+            expired.set()
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+
+        timer = threading.Timer(timeout_s, expire)
+        timer.daemon = True
+        timer.start()
+        try:
+            self.check([CheckRequest(id="__warm_up__", cmd="theorem leaner_warm_up : 1 + 1 = 2 := by decide",
+                                     target="leaner_warm_up", statement="1 + 1 = 2")])
+        except LeanerError:
+            if not expired.is_set():
+                raise
+        finally:
+            timer.cancel()
+        if expired.is_set():
+            self.close()
+            raise LeanerTimeout(f"warm-up took over the {timeout_s:g} s allowed; the engine was stopped")
+        return time.monotonic() - t0

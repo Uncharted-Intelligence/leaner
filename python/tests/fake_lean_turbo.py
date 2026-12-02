@@ -15,7 +15,9 @@ client actually depends on, and nothing about Lean:
   and the process stays up until stdin closes; a `cmd` containing `DIE` makes
   it exit mid-batch, which is what a pool that has lost every worker does.
 
-It also refuses bad arguments with exit 2, like the real binary.
+It also refuses bad arguments with exit 2, like the real binary. With
+`FAKE_LEANER_STARTUP_S` set, batch and pool modes wait that many seconds before
+reading their input, as the real engine does while it imports.
 
 As `leaner check --json FILE...` it answers one verdict per `.lean` file, or per
 line of a `.jsonl` list, and exits as the command does: 0 when every proof is
@@ -94,6 +96,7 @@ def parse_args(argv: list[str]) -> dict[str, object]:
 
 
 def run_batch(stream: bool = False) -> None:
+    time.sleep(float(os.environ.get("FAKE_LEANER_STARTUP_S", "0")))
     out = []
     for line in sys.stdin:
         line = line.strip()
