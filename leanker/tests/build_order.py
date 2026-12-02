@@ -2,7 +2,9 @@
 
 With one thread, the leaves requested first start compiling while Lake still reads `Top`. Once it
 knows that `Top` waits for `Base`, it compiles `Base` before the leaves still waiting, where it used
-to compile them all first."""
+to compile them all first. How many leaves come before `Base` depends on timing: between 2 and 8 of
+the 12 over 35 runs on a busy 128-thread machine, against all 12 in 12 runs with stock Lake, so the
+check is that some leaf comes after it."""
 import argparse
 import os
 from pathlib import Path
@@ -31,8 +33,8 @@ def main():
         if proc.returncode:
             raise RuntimeError(proc.stdout)
         built = re.findall(r"Built Example\.(\w+)", proc.stdout)
-        if sorted(built) != sorted(leaves + ["Base", "Top"]) or built.index("Base") >= len(leaves) // 2:
-            raise RuntimeError(f"expected Base among the first half, got {built}\n{proc.stdout}")
+        if sorted(built) != sorted(leaves + ["Base", "Top"]) or built.index("Base") >= len(leaves):
+            raise RuntimeError(f"expected Base before the last leaf, got {built}\n{proc.stdout}")
         print(f"Compiled in the order {built}.")
 
 
