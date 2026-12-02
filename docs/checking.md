@@ -88,6 +88,13 @@ Without `--strict`, Leaner accepts what Lean accepts: `sorry` (reported as
 `native_decide`. A rejected verdict may have empty `decls` and `axioms`; that does
 not certify anything about a proof that was never completed.
 
+Leaner elaborates a theorem's statement and proof together, as
+`lean -DElab.async=false` does. `lean`'s default elaborates the proof after the
+statement is fixed, so the two can differ on a proof that fixes a universe its
+statement leaves open, such as one of a `variable`: Leaner accepts it, and so
+does `lean -DElab.async=false`, where `lean` with its default rejects it. One
+proof of the 10,000 in the [benchmark](../benchmark/README.md) does this.
+
 The engine writes exactly one verdict per request, also when a candidate
 crashes or hangs the worker that checks it: that request fails, and a spare takes
 the worker's place. Its exit status says whether the

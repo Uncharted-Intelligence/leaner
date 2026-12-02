@@ -57,6 +57,11 @@ python3 benchmark/compare.py --stock "$STOCK" --mathlib "$MATHLIB" \
   --leaner "$LEANER" --expect-leaner base.json.gz --output result.json
 ```
 
+One proof's verdicts differ for a reason that is Lean's own: `KNOWN_DIFFERENCES`
+in `compare.py` lists it with the reason, and the comparison reports it apart.
+Standard Lean rejects it with its default asynchronous elaboration and accepts it
+with `-DElab.async=false`, the way Leaner elaborates.
+
 `paired.py` times two builds against each other on the same proofs, in rounds
 whose order rotates, with the first build run twice per round as an A/A control:
 a change counts only when its median check time beats the baseline's by more

@@ -49,6 +49,14 @@ END_LINE = re.compile(r"^end(\s+\S+)?\s*$")
 CACHE_FORMAT = 1
 # The parts of a verdict that two Leaner runs must agree on; messages and times may differ.
 VERDICT_KEYS = ("ok", "used_sorry", "declared_axiom", "timeout", "canceled")
+# Proofs whose verdicts differ for a known reason that is not Leaner's: reported, and left out of the
+# comparison. Lean elaborates a theorem's proof after its statement only when `Elab.async` is on, as it is by
+# default in `lean`; Leaner elaborates them together, as `lean -DElab.async=false` does. A universe that only
+# the proof fixes then makes the difference. Standard Lean accepts each of these with `-DElab.async=false`.
+KNOWN_DIFFERENCES = {
+    "mathlib435_decl_24286": "a universe of a `variable` that only the proof fixes: standard Lean rejects it "
+                             "with `Elab.async` on, and accepts it, as Leaner does, with it off",
+}
 
 
 def corpus(path: Path, offset: int, count: int) -> list[dict]:
@@ -301,7 +309,9 @@ def main() -> None:
         leaner = leaner_run(rows, args.leaner, env, args.jobs, args.timeout, args.leaner_arg)
         verdicts = leaner["verdicts"]
         differ = sorted(i for i in ids if i not in timeouts and outcomes[i]["ok"] != accepted(verdicts.get(i)))
-        result.update({"verdicts_differ": differ,
+        known = {i: KNOWN_DIFFERENCES[i] for i in differ if i in KNOWN_DIFFERENCES}
+        differ = [i for i in differ if i not in known]
+        result.update({"verdicts_differ": differ, "known_differences": known,
                        "leaner": {"args": args.leaner_arg, "wall_s": round(leaner["wall_s"], 2),
                                   "import_s": leaner["import_s"], "check_ms": leaner["check_ms"],
                                   "missing_verdicts": sorted(i for i in ids if i not in verdicts)}})

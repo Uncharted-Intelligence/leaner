@@ -73,6 +73,7 @@ def main() -> None:
                 reference = verdicts
                 if stock is not None:
                     differ = sorted(i for i in ids if stock[i]["status"] != "timeout"
+                                    and i not in compare.KNOWN_DIFFERENCES
                                     and stock[i]["ok"] != compare.accepted(verdicts.get(i)))
                     if differ:
                         problems.append(f"{label} round {round_}: {len(differ)} verdicts differ from standard "
