@@ -57,8 +57,8 @@ bypassing `elan` when `LEANER_NO_ELAN` is non-empty), checks out the upstream
 tag via `build/cache/lean4.git`, overlays Leaner's additive files from `patches/manifest.json` (`additive_paths`,
 including `Lean.Turbo.Compat` and `turbo_compat.h`), applies the eight modular
 patch groups (`G1`–`G8` and any version-scoped patches under
-`patches/overrides/`; see [patches/README.md](../patches/README.md)), builds
-`stage1`, and verifies `scripts/check-ir-abi.py` against stock upstream Lean of
+`patches/overrides/`; see [patches/README.md](../patches/README.md)), copies
+Leaner's own compiler tests (`test_paths`) into its `tests/`, builds `stage1`, and verifies `scripts/check-ir-abi.py` against stock upstream Lean of
 that exact version. Useful flags: `--jobs N` / `-j N`, `--dry-run`,
 `--skip-abi`, and `--clean`.
 
@@ -96,7 +96,8 @@ scripts/check.sh smoke      # the toolchain builds, runs and compiles; Lake buil
 scripts/check.sh resident   # the resident checker, prepared statements, replay, proof terms
 scripts/check.sh features   # the leaner command and the documentation's examples, pools, races, deadlines,
                             # the tactic server, native bundles, the Python package
-scripts/check.sh upstream   # upstream Lean's tests for the parts Leaner changes
+scripts/check.sh upstream   # upstream Lean's tests for the parts Leaner changes, and Leaner's own
+                            # compiler tests (`test_paths` in patches/manifest.json)
 scripts/check.sh all
 ```
 

@@ -68,8 +68,28 @@ features() {
   LEANER_STAGE=$stage python3 tests/release_packaging.py
 }
 
+# The CTest names of Leaner's own compiler tests, `test_paths` in patches/manifest.json, which build-version.sh
+# copies into every versioned tree: `elab/foo.lean` for a test file (or the file whose expected output it is), and
+# `pkg/foo` for a file of a test directory.
+leaner_test_names() {
+  python3 - "$root/patches/manifest.json" <<'PY'
+import json
+import sys
+
+names = set()
+for entry in json.load(open(sys.argv[1], encoding="utf-8")).get("test_paths", []):
+    path = (entry if isinstance(entry, str) else entry["path"]).split("/tests/", 1)[1]
+    parts = path.split("/")
+    if len(parts) > 2:
+        names.add("/".join(parts[:2]))
+    elif ".lean" in path:
+        names.add(path[: path.index(".lean") + len(".lean")])
+print("|".join(sorted(name.replace(".", "\\.") for name in names)))
+PY
+}
+
 # Upstream Lean's own tests for the parts Leaner changes: the kernel, the collections and the module system,
-# with the regression tests Leaner added beside them.
+# with Leaner's own tests beside them.
 upstream() {
   local build="" parent
   parent=$(dirname "$stage")
@@ -83,7 +103,10 @@ upstream() {
     printf '%s\n' "upstream: no CMake/CTest build directory found for LEANER_STAGE=$stage" >&2
     return 1
   fi
-  CTEST_PARALLEL_LEVEL=${JOBS:-4} CTEST_OUTPUT_ON_FAILURE=1 make -C "$build" -j"${JOBS:-4}" test ARGS="-R '(^elab/kernel|^elab/(expr_substitution_fastpaths|betaLetSpine|instantiateMVars(Sharing|Shadow|CrossScope)|expr_scalar_rewrites|expr_abstraction_index|synthInstanceCandidates|synthInstanceEmptyGoals|synthInstanceMemoContext|synthInstanceStuckProblem|processSpawnSharedMemory|nativeAssignmentTraversal|rigidApplicationUnification|synthInstanceGoalSupport|instantiateClosedGoal|whnfOpenCache|sharedScopeTraversal|sharedSupportConstants|sharedScopeAssignments|sharedScopeVisibility|synthInstanceSharedScope|sharedDefEq|synthPendingClassMVars|synthOrderRegression|nat_size_limit|turbo_used_constants|turbo_replay_dependencies|turbo_axiom_closure|import_table_layout)\.lean|^elab_fail/kernel|^elab/sorry|^misc/lean_help|treemap|phashmap|^pkg/module|^pkg/exe_private_lean_import|^compile/(module|betaRevBorrowedABI))'"
+  local areas ours
+  areas='^elab/kernel|^elab/(instantiateMVars(Sharing|Shadow|CrossScope)|synthPendingClassMVars|synthOrderRegression|nat_size_limit)\.lean|^elab_fail/kernel|^elab/sorry|^misc/lean_help|treemap|phashmap|^pkg/module|^pkg/exe_private_lean_import|^compile/module'
+  ours=$(leaner_test_names)
+  CTEST_PARALLEL_LEVEL=${JOBS:-4} CTEST_OUTPUT_ON_FAILURE=1 make -C "$build" -j"${JOBS:-4}" test ARGS="-R '($areas|^($ours))'"
 }
 
 # Install ARCHIVE in a fresh home the way a user would, and check a correct and a wrong file with it.

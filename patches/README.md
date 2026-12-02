@@ -55,6 +55,16 @@ of patches). For the base version (`v4.35.0`), the assembled tree
      changes are needed — `scripts/build-version.sh` copies `additive_paths`
      automatically. If you created a new file outside those entries, add its
      repo-relative path to `additive_paths` in [manifest.json](manifest.json).
+   - **Added or changed a compiler test** under `compiler/tests/`: add its
+     repo-relative path, and those of its companion files (`.out.expected`,
+     `.init.sh`, …), to `test_paths` in [manifest.json](manifest.json).
+     `scripts/build-version.sh` copies them into every version's `tests/` on
+     each build, outside the patch stamp, so a test change rebuilds nothing,
+     and `scripts/check.sh upstream` runs them; an entry
+     `{"path": …, "match": ">=4.34.0"}` limits a test to some versions. When it
+     builds `v4.35.0`, `build-version.sh` refuses a file under `compiler/tests/`
+     that differs from upstream's and is not listed, since no versioned tree,
+     and so no CI run, would test it.
    - **Edited an upstream Lean file**: add the file path (relative to
      `compiler/`, e.g. `src/kernel/expr.cpp`) to the appropriate group's `files`
      list in [manifest.json](manifest.json) (if not already present) and

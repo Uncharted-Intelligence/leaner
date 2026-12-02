@@ -230,6 +230,35 @@ def test_f1_additive_paths_have_no_unlisted_upstream_edits_and_no_patch_conflict
                 ), f"unlisted untracked file in compiler/src/: {path}"
 
 
+def test_f1_test_paths_list_every_changed_compiler_test(
+    repo_root: Path, hermetic_env: HermeticEnv, request: pytest.FixtureRequest
+) -> None:
+    # Leaner's own compiler tests reach the versioned trees, and so CI, only through `test_paths`
+    # (scripts/build-version.sh copies them): a test added or changed under compiler/tests/ that is not listed
+    # there runs in-tree only.
+    manifest = json.loads((repo_root / "patches" / "manifest.json").read_text(encoding="utf-8"))
+    listed = {entry if isinstance(entry, str) else entry["path"] for entry in manifest.get("test_paths", [])}
+    for path in listed:
+        assert path.startswith("compiler/tests/"), path
+        assert (repo_root / path).is_file(), f"missing test path: {path}"
+    env = hermetic_env.clean_env()
+    probe = run_cmd(["git", "-C", str(repo_root), "cat-file", "-e", "1d90654e^{commit}"], env=env)
+    strict_or_skip(request.config, probe.returncode == 0, "base upstream commit 1d90654e not in git history")
+    changed = run_cmd(
+        ["git", "-C", str(repo_root), "diff", "--name-only", "--no-renames", "--diff-filter=AM", "1d90654e",
+         "--", "compiler/tests/"],
+        env=env,
+    )
+    assert changed.returncode == 0, changed.stderr
+    untracked = run_cmd(
+        ["git", "-C", str(repo_root), "ls-files", "--others", "--exclude-standard", "--", "compiler/tests/"],
+        env=env,
+    )
+    assert untracked.returncode == 0, untracked.stderr
+    unlisted = sorted(set(changed.stdout.split() + untracked.stdout.split()) - listed)
+    assert not unlisted, f"compiler tests missing from test_paths in patches/manifest.json: {unlisted}"
+
+
 def test_f1_patches_reject_corrupted_upstream_file(
     repo_root: Path,
     hermetic_env: HermeticEnv,

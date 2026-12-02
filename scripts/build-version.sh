@@ -379,7 +379,11 @@ def feed_file(rel, full):
             h.update(chunk)
     h.update(b"\0")
 
-feed_file("patches/manifest.json", manifest_path)
+# The manifest without `test_paths`: tests are copied on every build (overlay_tests) and rebuild nothing.
+with open(manifest_path, encoding="utf-8") as f:
+    stamped = json.load(f)
+stamped.pop("test_paths", None)
+h.update(b"patches/manifest.json\0" + json.dumps(stamped, sort_keys=True).encode() + b"\0")
 patches_dir = os.path.join(root, "patches")
 for dirpath, dirnames, filenames in os.walk(patches_dir):
     dirnames.sort()
@@ -566,6 +570,113 @@ for gid, gname, _, chunks in resolved_groups:
 PY
 }
 
+# Leaner's own compiler tests (`test_paths`, files under compiler/tests/) are copied into the version's tests/ on
+# every build, outside the patch stamp, so that a test change rebuilds nothing. An entry is a path, or
+# {"path": ..., "match": ">=4.35.0"} for a test of some versions only. Upstream's tests/CMakeLists.txt globs the
+# test files only when stage1 is configured, so a change to the copied set touches it, and the build that follows
+# configures stage1 again. For the base version every file under compiler/tests that differs from upstream's must
+# be listed: one that is not would run in-tree only, never in a versioned tree, which is what CI checks.
+overlay_tests() {
+  local ver=$1
+  local ver_dir=$2
+  "$python_bin" - "$ver" "$root" "$manifest" "$ver_dir" <<'PY'
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+ver, root, manifest_path, ver_dir = sys.argv[1:5]
+with open(manifest_path, encoding="utf-8") as f:
+    manifest = json.load(f)
+prefix = manifest.get("compiler_prefix", "compiler").rstrip("/") + "/"
+tests_prefix = prefix + "tests/"
+
+def parse_ver(s):
+    m = re.match(r"^v?(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$", s.strip())
+    if not m:
+        raise SystemExit(f"invalid version: {s}")
+    return tuple(int(g) for g in m.groups())
+
+ver_tuple = parse_ver(ver)
+ops = {">=": lambda a, b: a >= b, "<=": lambda a, b: a <= b, "==": lambda a, b: a == b,
+       ">": lambda a, b: a > b, "<": lambda a, b: a < b}
+
+def matches(expr):
+    for part in expr.split(","):
+        op = next((o for o in (">=", "<=", "==", ">", "<") if part.strip().startswith(o)), None)
+        if op is None:
+            raise SystemExit(f"unsupported constraint: {part!r}")
+        if not ops[op](ver_tuple, parse_ver(part.strip()[len(op):])):
+            return False
+    return True
+
+listed, selected = set(), []
+for entry in manifest.get("test_paths", []):
+    path, match = (entry, None) if isinstance(entry, str) else (entry["path"], entry.get("match"))
+    if not path.startswith(tests_prefix):
+        raise SystemExit(f"test path {path!r} does not start with {tests_prefix!r}")
+    if not os.path.isfile(os.path.join(root, path)):
+        raise SystemExit(f"missing test path: {path}")
+    listed.add(path)
+    if match is None or matches(match):
+        selected.append(path[len(prefix):])
+
+def digest(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+record_path = os.path.join(ver_dir, ".leaner-test-overlay")
+try:
+    with open(record_path, encoding="utf-8") as f:
+        previous = json.load(f)
+except (OSError, ValueError):
+    previous = None
+
+# What an earlier build copied and this one does not: upstream's file again, or none.
+for rel in previous or {}:
+    if rel in selected:
+        continue
+    tracked = subprocess.run(["git", "-C", ver_dir, "ls-files", "--error-unmatch", "--", rel],
+                             capture_output=True).returncode == 0
+    if tracked:
+        subprocess.run(["git", "-C", ver_dir, "checkout", "--", rel], check=True)
+    elif os.path.exists(os.path.join(ver_dir, rel)):
+        os.remove(os.path.join(ver_dir, rel))
+
+current = {}
+for rel in selected:
+    src, dst = os.path.join(root, prefix + rel), os.path.join(ver_dir, rel)
+    current[rel] = digest(src)
+    if not os.path.isfile(dst) or digest(dst) != current[rel]:
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copy2(src, dst)
+
+if current != previous:
+    os.utime(os.path.join(ver_dir, "tests", "CMakeLists.txt"))
+    with open(record_path, "w", encoding="utf-8") as f:
+        json.dump(current, f, indent=1, sort_keys=True)
+print(f"    tests: {len(current)} of Leaner's test files in tests/")
+
+def blobs(repo, path):
+    """Path -> blob id of the files Git tracks under `path` in `repo`, or None outside a repository."""
+    run = subprocess.run(["git", "-C", repo, "ls-files", "-s", "-z", "--", path], capture_output=True, text=True)
+    if run.returncode != 0:
+        return None
+    return {line.split("\t", 1)[1]: line.split()[1] for line in run.stdout.split("\0") if line}
+
+if ver_tuple == parse_ver(manifest["base_upstream_version"]):
+    ours, stock = blobs(root, tests_prefix), blobs(ver_dir, "tests/")
+    if ours and stock:
+        unlisted = sorted(p for p, blob in ours.items() if stock.get(p[len(prefix):]) != blob and p not in listed)
+        if unlisted:
+            raise SystemExit("these differ from upstream's tests but are not in test_paths in patches/manifest.json, "
+                             "so no versioned tree runs them:\n  " + "\n  ".join(unlisted))
+PY
+}
+
 seed_mimalloc() {
   local ver_dir=$1
   local cache_mimalloc=$root/build/cache/mimalloc
@@ -708,6 +819,7 @@ for ver in "${versions[@]}"; do
   else
     printf '== [%s] Leaner additive files and patches up to date\n' "$ver"
   fi
+  overlay_tests "$ver" "$ver_dir"
 
   dep_args=("-DSTAGE1_PREV_STAGE=$stock_root")
   if cadical_bin=$(resolve_cadical "$stock_root"); then
