@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Stock compilation is the default; all source restrictions require --strict."""
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -89,6 +90,33 @@ class PolicyDefaults(unittest.TestCase):
         # --strict requires explicit binders, here as in the checker it calls.
         run = regular("--strict", "--auto-implicit")
         self.assertEqual((run.returncode, "--auto-implicit" in run.stderr), (2, True), run.stderr)
+
+    def test_strict_refuses_a_syntax_constant_run_as_a_tactic(self):
+        # For `autoParam α stx` the elaborator evaluates the constant `stx` and runs the tactic it evaluates
+        # to. A candidate's own `def stx : Syntax` builds that tactic from names it only quotes, which the scan
+        # reads as text: under --strict, `run_tac IO.FS.writeFile …` built so wrote a file on the host.
+        def tactic(node):
+            return ("open Lean in\ndef myTac : Syntax :=\n  " + node +
+                    "\ndef f (h : autoParam True myTac) : True := h\ntheorem t : True := f")
+        trivial = tactic('mkNode `Lean.Parser.Tactic.tacticTrivial #[mkAtom "trivial"]')
+        with tempfile.TemporaryDirectory(prefix="leaner-autoparam-") as directory:
+            written = os.path.join(directory, "written")
+            write = tactic(
+                'mkNode `Lean.Parser.Tactic.runTac #[mkAtom "run_tac",\n'
+                '    mkNode `Lean.Parser.Term.doSeqIndent #[mkNullNode #[mkNode `Lean.Parser.Term.doSeqItem #[\n'
+                '      mkNode `Lean.Parser.Term.doExpr #[mkNode `Lean.Parser.Term.app #[mkIdent `IO.FS.writeFile,\n'
+                f'        mkNullNode #[Syntax.mkStrLit {json.dumps(written)}, Syntax.mkStrLit "x"]]], mkNullNode]]]]')
+            # The mechanism, without --strict: the candidate's syntax constant is what proves `True`.
+            server = Resident()
+            self.addCleanup(server.close)
+            self.assertTrue(server.send(request(trivial))["ok"])
+            server = Resident("--strict")
+            self.addCleanup(server.close)
+            for cmd in (trivial, write, "theorem t : True := @id (autoParam True `x) trivial"):
+                result = server.send(request(cmd))
+                self.assertFalse(result["ok"], result)
+                self.assertEqual(result.get("policy"), "code-execution", result)
+            self.assertFalse(os.path.exists(written))
 
     def test_tactic_default_and_strict(self):
         for flags, expected in [((), True), (("--strict",), False)]:

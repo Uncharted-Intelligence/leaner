@@ -213,6 +213,11 @@ def identRefusal? (n : Name) : Option Refusal :=
     some { rule := .unsound, construct := s!"`{n}` (native evaluation)" }
   else if last == "sorryAx" then
     some { rule := .unsound, construct := s!"`{n}`" }
+  -- For `autoParam α stx` the elaborator evaluates the constant `stx` and runs the tactic it evaluates to,
+  -- and a candidate's own `def stx : Syntax` can build any tactic out of names it only quotes, which this
+  -- scan reads as text. A binder's `:= by tac` makes its own constant, of the `tac` scanned here.
+  else if last == "autoParam" then
+    some { rule := .codeExecution, construct := s!"`{n}` (runs the tactic a syntax constant evaluates to)" }
   else if ["unsafeBaseIO", "unsafeIO", "unsafeEIO", "unsafePerformIO", "unsafeCast",
            "ptrAddrUnsafe", "withPtrAddrUnsafe"].contains last
        || n.components.any (fun c => c == `IO || c == `EIO || c == `BaseIO) then
