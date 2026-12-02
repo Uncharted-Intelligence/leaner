@@ -1616,7 +1616,9 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
       emitLine k text false conclusive
       if let some line := line? then printLine line
       for m in losers do cancelRequest m
-    let emit : Nat → String → IO Unit := fun k text => do
+    -- `checked`: whether the verdict is a check's. One the pool made for a request whose worker died, or that
+    -- no worker took, says nothing of the same text sent again, as a deadline's does not.
+    let emit : Nat → String → Bool → IO Unit := fun k text checked => do
       let mut text := text
       if cfg.mode == .kernel then text := kernelVerdict ((← reqsRef.get).get! k) text
       let verdict? := (Json.parse text).toOption
@@ -1629,7 +1631,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
           requeue #[k]
           return
       -- A check stopped by a cancellation or a deadline says nothing of the same text sent again.
-      let conclusive := !(canceled || flag "timeout")
+      let conclusive := checked && !(canceled || flag "timeout")
       match (← raceOf.get).find? k with
       | some g => emitRace g k text verdict? conclusive
       | none => emitLine k text true conclusive
@@ -1719,7 +1721,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
               requeue #[k]
               break
             if ← isDropped k then
-              emit k (failJson ((← reqsRef.get).get! k).id "canceled" (canceled := true))
+              emit k (failJson ((← reqsRef.get).get! k).id "canceled" (canceled := true)) false
               continue
             -- Counted once claimed and kept, by the limit it was claimed under.
             if limit > 1 then piped := piped + 1 else single := single + 1
@@ -1815,9 +1817,9 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
                 -- reader is waiting on when the pipe closes is the one that
                 -- killed it. That one is reported failed; the requests still
                 -- outstanding behind it are not, and are retried elsewhere.
-                emit k (failJson ((← reqsRef.get).get! k).id "worker died (crash, timeout, or memory limit)")
+                emit k (failJson ((← reqsRef.get).get! k).id "worker died (crash, timeout, or memory limit)") false
               else
-                emit k resp.trimAscii.toString
+                emit k resp.trimAscii.toString true
                 answer := some resp
             -- Only now: the reader takes `k` off the channel before its answer
             -- arrives, and the worker is busy with it until then.
@@ -1869,7 +1871,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
             -- true but says less about why.
             IO.eprintln s!"[leaner] worker {wi} died with no spare left; {orphaned.size} requests failed"
             for k in orphaned do
-              emit k (failJson ((← reqsRef.get).get! k).id "worker died and no spare was available")
+              emit k (failJson ((← reqsRef.get).get! k).id "worker died and no spare was available") false
             break
       lanes := lanes.push lane
 
@@ -1898,7 +1900,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
       let done ← doneRef.atomically get
       unless done.contains k do
         dropped := dropped + 1
-        emit k (failJson reqs[k]!.id "not attempted (all workers exhausted)")
+        emit k (failJson reqs[k]!.id "not attempted (all workers exhausted)") false
     if dropped > 0 then
       IO.eprintln s!"[leaner] WARNING: {dropped} requests never attempted"
     if streaming && !(← inputEnded.get) then

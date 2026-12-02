@@ -254,6 +254,24 @@ class SpeedFeatures(unittest.TestCase):
                 self.assertIn("worker died", died["errors"][0], died)
                 self.assertTrue(server.call(cmd=f"theorem proof : True := trivial -- {i}", **proof)["ok"])
 
+    def test_a_streamed_repeat_of_a_request_whose_worker_died_is_checked_again(self):
+        # A stream keeps verdicts for repeats, but not one that says nothing of the same text sent again, as a
+        # deadline's does not. The pool's own verdicts were kept: "worker died" (a crash, `--timeout`, the memory
+        # limit) and those of requests no worker was left to take, so every repeat got them without a check.
+        dies = "theorem proof : True := by\n  run_tac (IO.Process.exit 3 : IO Unit)"
+        with Server("--mode", "pool", "--stream", "--spares", "2") as server:
+            proof = dict(target="proof", statement="True")
+            for _ in range(2):
+                died = server.call(cmd=dies, **proof)
+                self.assertIn("worker died", died["errors"][0], died)
+            self.assertTrue(server.call(cmd="theorem proof : True := trivial", **proof)["ok"])
+            server.proc.stdin.close()
+            server.proc.wait(timeout=30)
+            server.log.seek(0)
+            log = server.log.read()
+        self.assertEqual(log.count(" died; spare "), 2, log)
+        self.assertNotIn("repeated an answered one", log)
+
     def test_fork_mode_answers_for_a_child_that_died(self):
         # The child of a request writes its verdict to a file named for the request's id. One that dies writes
         # none, and the file an earlier request of that id had left was read for it: a proof of `False` came
