@@ -160,9 +160,11 @@ trusts](#what-leaner-trusts).
 
 - `leaner check --json` writes one JSON verdict per proof, for programs. Its
   `ok` is Lean's verdict, so a proof with `sorry` has `ok` true and `used_sorry`
-  true (and a proof declaring its own axiom without `--strict` sets
-  `declared_axiom` true); count a proof as correct when `ok` is true and
-  neither `used_sorry` nor `declared_axiom` is set (or pass `--strict`).
+  true. `leaner check` counts a proof as correct when `ok` is true and
+  `used_sorry` is not, as Lean does, and so does the Python package's
+  `is_complete`: a proof that declares an axiom of its own and uses it is
+  correct in that sense, with `declared_axiom` true. Refuse those yourself, or
+  pass `--strict`, for proofs you did not write.
 - `leaner serve` keeps the imports loaded and checks proofs sent to it as JSON
   lines, for a program that sends them over time.
 - `leaner tactics` lets a program search for a proof: it holds the proof states
