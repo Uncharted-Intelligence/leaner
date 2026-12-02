@@ -95,6 +95,16 @@ statement leaves open, such as one of a `variable`: Leaner accepts it, and so
 does `lean -DElab.async=false`, where `lean` with its default rejects it. One
 proof of the 10,000 in the [benchmark](../benchmark/README.md) does this.
 
+Leaner's kernel reaches some judgments by a shorter path than Lean's: for
+example, it does not compare the arguments of a definition's parameter that its
+value and type never use, and unfolds instead. A declaration that Lean's kernel
+refuses only because its longer path runs into a resource limit (its
+heartbeats, its recursion depth, or its refusal to evaluate `Nat.pow` with an
+exponent of 2^32 or more) can therefore pass in Leaner, as
+`theorem t : ignoreSnd 0 (2 ^ 2 ^ 40) = ignoreSnd 0 (2 ^ 2 ^ 40 + 1) := rfl` does
+for `def ignoreSnd (x _y : Nat) : Nat := x`. Every such judgment holds; no
+statement passes that Lean's kernel would reject on its merits.
+
 The engine writes exactly one verdict per request, also when a candidate
 crashes or hangs the worker that checks it: that request fails, and a spare takes
 the worker's place. Its exit status says whether the
