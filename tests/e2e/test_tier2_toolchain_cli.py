@@ -241,6 +241,9 @@ def test_f1_test_paths_list_every_changed_compiler_test(
     for path in listed:
         assert path.startswith("compiler/tests/"), path
         assert (repo_root / path).is_file(), f"missing test path: {path}"
+    for entry in manifest.get("test_paths", []):
+        if isinstance(entry, dict) and "from" in entry:
+            assert (repo_root / entry["from"]).is_file(), f"missing test source: {entry['from']}"
     env = hermetic_env.clean_env()
     probe = run_cmd(["git", "-C", str(repo_root), "cat-file", "-e", "1d90654e^{commit}"], env=env)
     strict_or_skip(request.config, probe.returncode == 0, "base upstream commit 1d90654e not in git history")

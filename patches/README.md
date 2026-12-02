@@ -61,7 +61,9 @@ of patches). For the base version (`v4.35.0`), the assembled tree
      `scripts/build-version.sh` copies them into every version's `tests/` on
      each build, outside the patch stamp, so a test change rebuilds nothing,
      and `scripts/check.sh upstream` runs them; an entry
-     `{"path": …, "match": ">=4.34.0"}` limits a test to some versions. When it
+     `{"path": …, "match": ">=4.34.0"}` limits a test to some versions, and
+     `"from": …` gives those versions another file in its place (an expected
+     output that differs between versions, kept under `overrides/`). When it
      builds `v4.35.0`, `build-version.sh` refuses a file under `compiler/tests/`
      that differs from upstream's and is not listed, since no versioned tree,
      and so no CI run, would test it.

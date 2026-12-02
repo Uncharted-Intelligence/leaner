@@ -638,16 +638,22 @@ def matches(expr):
             return False
     return True
 
-listed, selected = set(), []
+# Test file in a versioned tree -> the repository file it is copied from: its own path, or `from`, a version's
+# variant kept elsewhere (an expected output that differs between Lean versions, say).
+listed, selected = set(), {}
 for entry in manifest.get("test_paths", []):
     path, match = (entry, None) if isinstance(entry, str) else (entry["path"], entry.get("match"))
+    source = path if isinstance(entry, str) else entry.get("from", path)
     if not path.startswith(tests_prefix):
         raise SystemExit(f"test path {path!r} does not start with {tests_prefix!r}")
-    if not os.path.isfile(os.path.join(root, path)):
-        raise SystemExit(f"missing test path: {path}")
+    if not os.path.isfile(os.path.join(root, source)):
+        raise SystemExit(f"missing test path: {source}")
     listed.add(path)
     if match is None or matches(match):
-        selected.append(path[len(prefix):])
+        rel = path[len(prefix):]
+        if rel in selected:
+            raise SystemExit(f"two test_paths entries give {path} for {ver}")
+        selected[rel] = source
 
 def digest(path):
     with open(path, "rb") as f:
@@ -672,8 +678,8 @@ for rel in previous or {}:
         os.remove(os.path.join(ver_dir, rel))
 
 current = {}
-for rel in selected:
-    src, dst = os.path.join(root, prefix + rel), os.path.join(ver_dir, rel)
+for rel, source in selected.items():
+    src, dst = os.path.join(root, source), os.path.join(ver_dir, rel)
     current[rel] = digest(src)
     if not os.path.isfile(dst) or digest(dst) != current[rel]:
         os.makedirs(os.path.dirname(dst), exist_ok=True)

@@ -46,6 +46,11 @@
       "path": "compiler/tests/elab/isDefEqCheckAssignmentBug.lean.out.expected",
       "match": ">=4.35.0"
     },
+    {
+      "path": "compiler/tests/elab/isDefEqCheckAssignmentBug.lean.out.expected",
+      "from": "patches/overrides/4.33-4.34/tests/elab/isDefEqCheckAssignmentBug.lean.out.expected",
+      "match": ">=4.33.0,<4.35.0"
+    },
     "compiler/tests/elab/isDefEqClosedArgs.lean",
     "compiler/tests/elab/kernelAppSpine.lean",
     "compiler/tests/elab/kernelArgumentPruning.lean",
