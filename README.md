@@ -40,7 +40,9 @@ with its upstream Lean 4 release (`>= v4.33.0`): `lean` works as Lean's does,
 and so does `lake`, except that `lake build` compiles files that share `Mathlib`
 as their leading import in processes that loaded it once (`lake build --fresh`
 builds as Lean's Lake does), and each reads the `.olean` files the other writes.
-Stock Lean can crash importing a module with `syntax`, `notation` or `macro`
+Some of what they show differs, such as traces and how far a `maxHeartbeats`
+limit lets elaboration go: [building Leaner](docs/building.md#how-lean-and-lake-differ-from-leans)
+lists it. Stock Lean can crash importing a module with `syntax`, `notation` or `macro`
 declarations that Leaner 0.7.0 or earlier built: run `lake clean` before
 building such a project with stock Lean.
 

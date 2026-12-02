@@ -110,8 +110,9 @@ tests_run_with() {
   }
 }
 
-# Upstream Lean's own tests for the parts Leaner changes: the kernel, the collections and the module system,
-# with Leaner's own tests beside them.
+# Upstream Lean's own tests for the parts Leaner changes: the kernel, the collections, the module system and
+# Lake's module builds, archives and caches, with Leaner's own tests beside them. Lake's `query` test is left
+# out: it expects `setup.json` pretty-printed, and Leaner's Lake writes it compact.
 upstream() {
   local build="" parent
   parent=$(dirname "$stage")
@@ -128,6 +129,7 @@ upstream() {
   tests_run_with "$stage" || return 1
   local areas ours
   areas='^elab/kernel|^elab/(instantiateMVars(Sharing|Shadow|CrossScope)|synthPendingClassMVars|synthOrderRegression|nat_size_limit)\.lean|^elab_fail/kernel|^elab/sorry|^misc/lean_help|treemap|phashmap|^pkg/module|^pkg/exe_private_lean_import|^compile/module'
+  areas+='|^tests/lake/tests/(cache|cacheTransfer|ltar|ltarStable|setupFile|module|rebuild|order|noBuild|trace|srcHash|emptyBuild)/'
   ours=$(leaner_test_names)
   CTEST_PARALLEL_LEVEL=${JOBS:-4} CTEST_OUTPUT_ON_FAILURE=1 make -C "$build" -j"${JOBS:-4}" test ARGS="-R '($areas|^($ours))'"
 }

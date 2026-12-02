@@ -130,6 +130,51 @@ source tree, as upstream's do: configuring a second one from `compiler/`
 points them at that one. `scripts/check.sh upstream` configures the stage it
 checks again when they name another.
 
+### How `lean` and `lake` differ from Lean's
+
+Leaner's `lean` accepts and rejects what Lean's does, but some of what it shows
+along the way differs, and upstream's full test suite says so: on `v4.35.0`,
+4,290 of the 4,296 tests in `compiler/tests`, Leaner's own among them, pass, and
+the other six show these differences.
+
+- **Heartbeats.** `maxHeartbeats` counts allocations, and Leaner's unifier and
+  `instantiateMVars` allocate less, so a limit is reached later: elaboration
+  that runs out of heartbeats in Lean can finish in Leaner
+  (`elab/try_heartbeats`).
+- **Internal names.** Leaner's elaborator draws fewer fresh names, so the
+  `_uniq.N` names in info trees and in the language server's completion data
+  are numbered differently (`elab/info_trees`,
+  `server_interactive/completionPrefixIssue`).
+- **Kernel diagnostics.** The unfolding counts that `set_option diagnostics
+  true` reports for the kernel differ, because Leaner's kernel takes other
+  steps (`elab/structuralNamedF`).
+- **Traces.** Where both sides apply the same inductive type, constructor or
+  axiom, which cannot unfold, `trace.Meta.isDefEq` shows a step
+  `Meta.isDefEq.rigidApp` that compares their arguments, and none of the steps
+  that cannot apply there, such as eta, projections or unfolding.
+- **Lake.** `lake` writes each module's `setup.json` compact, not pretty-printed
+  (`tests/lake/tests/query`).
+- **Modules.** Leaner's own modules (`Lean.Turbo.*`) are not imported by the
+  `Lean` module (`elab/importStructure`).
+
+To compare with Lean's behavior, each shortcut can be turned off by setting an
+environment variable to `1`:
+
+| variable | turns off |
+|---|---|
+| `LEANER_DISABLE_RIGID_APPLICATIONS` | the unifier's shortcut for two applications of the same constant |
+| `LEANER_DISABLE_NATIVE_ASSIGNMENT` | the native check of a metavariable's assignment |
+| `LEANER_DISABLE_DIRECT_MVARS` | the native `instantiateMVars` |
+| `LEANER_DISABLE_EMPTY_INSTANCE_GOALS` | closing at once an instance subgoal that no instance matches |
+| `LEANER_DISABLE_FUN_INFO_SHARING` | one function information per constant for all its universe levels |
+| `LEANER_DISABLE_DEFEQ_FAILURE_MEMO`, `LEANER_DISABLE_APP_MEMO`, `LEANER_DISABLE_REWRITE_MEMO`, `LEANER_DISABLE_UNFOLDABLE_MEMO`, `LEANER_DISABLE_SHARED_TERMS` | the elaborator's memo tables and shared terms |
+| `LEANER_DISABLE_BINDER_REUSE`, `LEANER_DISABLE_CLOSURES` | the kernel's reuse of binders and its reduction of closures |
+| `LEANER_DISABLE_SCOPE_VARIANTS`, `LEANER_DISABLE_GOAL_SUPPORT`, `LEANER_DISABLE_SHARED_OUTCOMES` | the instance answers the engine shares between requests (`lean --turbo` only) |
+
+None of them changed a verdict on the 10,000 Mathlib proofs of
+`benchmark/mathlib-10000.jsonl.gz`, and turning one off cost up to 9% more time
+per proof there.
+
 ### Compiled code and signatures
 
 Mathlib's compiled code and the native tactic bundles were compiled against the
