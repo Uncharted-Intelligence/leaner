@@ -20,6 +20,7 @@
     "compiler/tests/compile/betaRevBorrowedABI.lean.no_interpret",
     "compiler/tests/compile/sharedDefEqAdmissionABI.lean",
     "compiler/tests/compile/sharedDefEqAdmissionABI.lean.no_interpret",
+    "compiler/tests/elab/abstractNonVariables.lean",
     "compiler/tests/elab/betaLetSpine.lean",
     "compiler/tests/elab/checkVariableBinders.lean",
     "compiler/tests/elab/defEqFailureMemo.lean",
