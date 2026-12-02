@@ -58,7 +58,9 @@ candidate that recovers from an error is still accepted.
 `have … := by` or `calc` blocks fork up to `N` helpers, into cores the pool has
 free, which prove blocks in parallel. The kernel checks every block's proof as
 before. It costs nothing when every core is busy, because no helper is forked
-then.
+then. Helpers are forked only while a candidate (a statement's, a prepared
+one, a proof or a whole file) is elaborated, and are gone when that ends:
+never for a trusted header, nor in the tactic server.
 
 ## Repeated work
 

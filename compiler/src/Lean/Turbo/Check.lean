@@ -986,7 +986,7 @@ def checkPrepared (prepared : PreparedTheorem) (cmd : String)
     (onAccepted : Environment → Array Name → IO Unit := fun _ _ => pure ()) : IO Result := do
   let start ← IO.monoMsNow
   let result ← try
-    let run ← runText prepared.state cmd false prepared.rl (snaps? := some prepared.snaps)
+    let run ← ParallelBlocks.request <| runText prepared.state cmd false prepared.rl (snaps? := some prepared.snaps)
     let result ← diagnostics run
     if !result.errors.isEmpty then pure result else do
       let checked ← validate prepared.checked run.state.env prepared.expected prepared.target prepared.rl
@@ -1051,7 +1051,8 @@ private def checkProofOfMentioned (prepared : PreparedTheorem) (proof : String)
     let ctx := Parser.mkInputContext proof "<proof>"
     let context : Command.Context := {
       fileName := ctx.fileName, fileMap := ctx.fileMap, snap? := none, cancelTk? := none }
-    match ← ((elaborateProof prepared stx).run context |>.run prepared.state).toIO' with
+    let elaborated ← ParallelBlocks.request ((elaborateProof prepared stx).run context |>.run prepared.state).toIO'
+    match elaborated with
     | .error e => pure { errors := #[← exceptionText e] }
     | .ok (value, state) =>
       let result ← diagnostics { state, messages := completedMessages state }
@@ -1285,9 +1286,9 @@ def check (base : Command.State) (req : Request) (rl : Bool)
           cacheTrusted key { header, headerResult, expected, snaps }
           pure (header, expected, snaps)
       let (run, result) ← timed (some elabMs) fun _ => do
-        let run ← runText (expected.after header.state) req.cmd false rl (snaps? := some snaps)
-        -- Elaboration is over: a block helper leaves here, before the validation it has no part in.
-        ParallelBlocks.requestDone
+        -- When the elaboration is over a block helper leaves, before the validation it has no part in.
+        let run ← ParallelBlocks.request <|
+          runText (expected.after header.state) req.cmd false rl (snaps? := some snaps)
         pure (run, ← diagnostics run)
       if !result.errors.isEmpty then pure result else do
         let checked ← validate base.env run.state.env expected req.target.toName rl (some declsMs) (some axiomsMs)
@@ -1326,7 +1327,7 @@ when it has no errors and, under `rl`, its declarations' and `example`s' axioms 
 def checkFile (base : Command.State) (src : String) (rl : Bool) : IO Result := do
   let start ← IO.monoMsNow
   let result ← try
-    let run ← runText (withKernelChecks base) src false rl (captureExamples := true)
+    let run ← ParallelBlocks.request <| runText (withKernelChecks base) src false rl (captureExamples := true)
     let result ← fileMessages run
     if !result.errors.isEmpty then pure result else
     let names := addedNames base.env run.state.env

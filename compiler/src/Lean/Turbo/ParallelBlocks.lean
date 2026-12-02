@@ -339,6 +339,10 @@ builtin_initialize forkedRef : IO.Ref Bool ← IO.mkRef false
 builtin_initialize helpersRef : IO.Ref (Array UInt32) ← IO.mkRef #[]
 /-- Whether this process is a helper. -/
 builtin_initialize isChildRef : IO.Ref Bool ← IO.mkRef false
+/-- Whether a request's elaboration is under way (`request`): helpers fork only then, since only its end lets
+them go. A helper forked anywhere else would outlive the code that forked it, and go on as its parent would:
+answering the request a second time and taking the next ones. -/
+builtin_initialize requestRef : IO.Ref Bool ← IO.mkRef false
 /-- The slot of the load page this process counts its helpers in: a pool worker's own (`workerSlot`). -/
 builtin_initialize helperSlotRef : IO.Ref UInt32 ← IO.mkRef 1
 builtin_initialize parentPidRef : IO.Ref UInt32 ← IO.mkRef 0
@@ -467,7 +471,8 @@ def auxName (s : Session) (j : Nat) : TermElabM Name := do
 the worker has spent enough in blocks and while this session has blocks left. -/
 def helpersAllowed (s : Session) (cfg : Config) : IO Nat := do
   let count := (← helpersRef.get).size
-  if (← isChildRef.get) || cfg.helpers == 0 || s.haveBlocks.size < cfg.minBlocks then return count
+  if (← isChildRef.get) || cfg.helpers == 0 || !(← requestRef.get) || s.haveBlocks.size < cfg.minBlocks then
+    return count
   let spent ← spentRef.get
   if spent < cfg.forkAfterMs || spent < cfg.meanBlockMs * (← provedRef.get) then return count
   if s.next + 1 ≥ s.haveBlocks.size then return count
@@ -921,6 +926,15 @@ def requestDone : IO Unit := do
     try removeFiles (← configRef.get).dir s!"pb-{← getPid}-" catch _ => pure ()
   spentRef.set 0
   provedRef.set 0
+
+/-- Runs `x`, a request's elaboration, as the only code whose blocks may have helpers. However it ends, a
+helper leaves at its end and the worker lets its helpers go (`requestDone`), so nothing that comes after it
+(the validation, the answer, the next request) ever runs in a helper. -/
+def request [Monad m] [MonadLiftT IO m] [MonadFinally m] (x : m α) : m α := do
+  (requestRef.set true : IO Unit)
+  try x finally
+    (requestRef.set false : IO Unit)
+    (requestDone : IO Unit)
 
 /-- A session: the blocks under `code` are claimed at depth one while `core` runs, and settled when it ends.
 `mainMVar?` is a main block's goal, whose final term is checked for theorems to restore. -/

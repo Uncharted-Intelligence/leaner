@@ -1302,6 +1302,36 @@ class SpeedFeatures(unittest.TestCase):
                           "universe": True, "polymorphic": True, "goaluniverse": True}, plain)
         self.assertEqual(run("--stop-at-first-error"), run("--stop-at-first-error", "--block-helpers", "2"))
 
+    def test_block_helpers_of_a_whole_file_end_with_its_request(self):
+        # Only a statement's check let its helpers go. A whole file's (`--files`) went on as the worker they were
+        # forked from: each answered the file again on the worker's pipe, where answers are paired with requests
+        # by order, and took the worker's next requests, which it checked missing the blocks it had left to the
+        # others. Correct files were refused, under the ids of others, and the pool never ended.
+        blocks = "".join(f"  have h{i} : True := by\n    run_tac (IO.sleep 40 : IO Unit)\n    trivial\n" for i in range(6))
+        rows = [dict(id=f"f{k}", cmd=f"theorem t{k} : True := by\n{blocks}  trivial\n") for k in range(3)]
+        rows.append(dict(id="bad", cmd="theorem bad : False := by\n  trivial\n"))
+        rows += [dict(id=f"f{k}", cmd=f"theorem t{k} : True := by\n{blocks}  trivial\n") for k in range(3, 5)]
+        eager = dict(LEANER_BLOCK_FORK_AFTER_MS="0", LEANER_BLOCK_MIN="1", LEANER_BLOCK_MEAN_MS="0")
+        for flags in ((), ("--block-helpers", "3")):
+            got = batch(rows, "--mode", "pool", "--files", "--jobs", "1", *flags, env=eager)
+            self.assertEqual(sorted(r["id"] for r in got), sorted(r["id"] for r in rows), (flags, got))
+            self.assertEqual({r["id"]: r["ok"] for r in got}, {r["id"]: r["id"] != "bad" for r in rows}, (flags, got))
+
+    def test_the_tactic_server_forks_no_block_helpers(self):
+        # Nothing ends a tactic request's helpers: those a `by` block forked went on as the server, answered on
+        # its standard error, and stayed behind blocked once it had none to read, so that the server never ended.
+        blocks = "".join(f"  have h{i} : True := by\n    run_tac (IO.sleep 40 : IO Unit)\n    trivial\n" for i in range(6))
+        eager = dict(LEANER_BLOCK_FORK_AFTER_MS="0", LEANER_BLOCK_MIN="1", LEANER_BLOCK_MEAN_MS="0",
+                     LEANER_PB_TRACE="1")
+        from unittest import mock
+        with mock.patch.dict(os.environ, eager), Server("--mode", "tactic", "--block-helpers", "3") as server:
+            state = server.call(op="init", preamble="", decl="theorem t : True := by")["state"]
+            got = server.call(op="apply", state=state, tactic=f"exact (by\n{blocks}  trivial)")
+            self.assertTrue(got["ok"] and got.get("proved"), got)
+            server.log.seek(0)
+            self.assertNotIn("forked helper", server.log.read())
+            self.assertEqual(descendants(server.proc.pid), [])
+
 
 BUSY = ("theorem proof : True := by\n"
         "  run_tac do\n"

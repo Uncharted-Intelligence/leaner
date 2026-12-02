@@ -591,6 +591,12 @@ def failJson (id reason : String) (canceled := false) : String :=
     ("t_setup", .num 0), ("t_elab", .num 0), ("t_decls", .num 0), ("t_axioms", .num 0)
   ]).compress
 
+/-- The id an answer from a worker carries: every answer outside kernel mode is a JSON object with its request's. -/
+def answerId (text : String) : Option String :=
+  match Json.parse text with
+  | .ok j => (j.getObjValAs? String "id").toOption
+  | .error _ => none
+
 /-- A kernel-mode verdict under the id the pool gave its request. The worker reads the id off the term's own line
 and writes `?` where it finds no string, so several such requests could not be told apart; a request the pool
 could not read is answered with the reason. -/
@@ -1763,7 +1769,22 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
                 if let some pid := (← pidsRef.get)[wi]? then try signalCancel pid catch _ => pure ()
               let resp ← try hr.getLine catch _ => pure ""
               laneCurrent.modify (·.set! lane none)
-              if resp.trimAscii.toString.isEmpty then
+              let sent := ((← reqsRef.get).get! k).id
+              if !resp.trimAscii.toString.isEmpty && cfg.mode != .kernel && answerId resp.trimAscii.toString != some sent then
+                -- An answer under another request's id: something besides the worker answers on its pipe, or the
+                -- worker skipped a request. Answers are paired with requests by order, so nothing more from this
+                -- worker can be paired with its request: it is stopped, and this request and those behind it go to
+                -- another worker, as when a worker dies with requests outstanding.
+                IO.eprintln s!"[leaner] worker {wi} answered another request in place of {sent}; it is stopped"
+                dead := true
+                stop.set true
+                if let some pid := (← pidsRef.get)[wi]? then
+                  try Lean.Turbo.ParallelBlocks.killProcess pid catch _ => pure ()
+                Lean.Turbo.ParallelBlocks.loadClear (Lean.Turbo.ParallelBlocks.workerSlot wi)
+                tickets.poke
+                outstanding.poke
+                orphans.modify (·.push k)
+              else if resp.trimAscii.toString.isEmpty then
                 dead := true
                 stop.set true
                 -- The helpers it had alive are no longer the pool's load: it cannot take them off itself.

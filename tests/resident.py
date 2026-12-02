@@ -470,6 +470,40 @@ class LimitsAndPolicyTests(unittest.TestCase):
             proc.stdout.close()
             self.assertEqual(os.listdir(tmp), [])
 
+    def test_block_helpers_end_with_their_request(self):
+        # Only a statement's check let its block helpers go. Those forked for a prepared candidate or proof went
+        # on as the worker past the elaboration they had a part in: each checked the candidate again, without the
+        # blocks it had left to the others, and answered on the worker's standard error.
+        blocks = "".join(f"  have h{i} : True := by\n    run_tac (IO.sleep 40 : IO Unit)\n    trivial\n" for i in range(6))
+        eager = dict(LEANER_BLOCK_FORK_AFTER_MS="0", LEANER_BLOCK_MIN="1", LEANER_BLOCK_MEAN_MS="0",
+                     LEANER_PB_TRACE="1")
+        with tempfile.TemporaryFile(mode="w+t") as log:
+            proc = subprocess.Popen([LEAN, "-j1", "--turbo", "--imports", "Lean", "--block-helpers", "3"],
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True,
+                                    env=dict(ENV, **eager))
+            try:
+                def send(value):
+                    proc.stdin.write(json.dumps(value) + "\n")
+                    proc.stdin.flush()
+                    return json.loads(proc.stdout.readline())
+                self.assertEqual(json.loads(proc.stdout.readline())["event"], "ready")
+                handle = send(dict(id="p", op="prepare", target="t", statement="True"))["handle"]
+                for i in range(2):
+                    got = send(dict(id=f"c{i}", op="check-prepared", handle=handle,
+                                    cmd=f"theorem t : True := by\n{blocks}  trivial"))
+                    self.assertTrue(got["ok"] and got["id"] == f"c{i}", got)
+                    got = send(dict(id=f"q{i}", op="check-proof", handle=handle, proof=f"by\n{blocks}  trivial"))
+                    self.assertTrue(got["ok"] and got["id"] == f"q{i}", got)
+            finally:
+                proc.stdin.close()
+                self.assertEqual(proc.wait(timeout=30), 0)
+                proc.stdout.close()
+            log.seek(0)
+            text = log.read()
+        if "forked helper" not in text:
+            self.skipTest("no core to spare for a helper")
+        self.assertEqual([line for line in text.splitlines() if line.startswith("{")], [])
+
     def test_cli_errors_and_missing_import(self):
         for args in [("--timeout-ms", "no"), ("--policy", "rl"), ("--rl",), ("--blacklist",), ("--wat",),
                      ("--imports", "MissingModule"), ("--imports", ""),
