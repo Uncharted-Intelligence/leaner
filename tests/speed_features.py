@@ -338,6 +338,44 @@ class SpeedFeatures(unittest.TestCase):
             kept = sorted(path.name for folder in (terms, delta, statements) for path in folder.iterdir())
             self.assertEqual(([name for name in kept if not name.startswith("plain")], len(kept)), ([], 4), kept)
 
+    def test_exports_state_the_trusted_statement(self):
+        # The challenge `--mode replay` checks a target against, and the statement `--export-statements` writes for
+        # an independent kernel, were the target's own type, so checking them never checked that the target proves
+        # the trusted statement. They are the statement: replay binds the target to it at the universes the check
+        # did, and the statement export is over the target's universes, which a target more general than its
+        # statement does not have one to one, so that target has none.
+        restated = dict(id="restated", target="proof", statement="2 + 2 = 4", cmd="theorem proof : 4 = 4 := rfl")
+        reordered = dict(id="reordered", target="proof", header="universe u v",
+                         statement="∀ {α : Type u} {β : Type v} (x : α) (y : β), x = x ∧ y = y",
+                         cmd="theorem proof.{a, b} {α : Type b} {β : Type a} (x : α) (y : β) : x = x ∧ y = y :=\n"
+                             "  ⟨rfl, rfl⟩")
+        general = dict(id="general", target="proof", header="universe u v w",
+                       statement="∀ {α β : Type w} (x : α) (y : β), x = x ∧ y = y",
+                       cmd="theorem proof {α : Type u} {β : Type v} (x : α) (y : β) : x = x ∧ y = y := ⟨rfl, rfl⟩")
+        rows = [restated, reordered, general]
+        with tempfile.TemporaryDirectory(prefix="leaner-export-") as directory:
+            terms, delta, statements = (Path(directory, name) for name in ("terms", "delta", "statements"))
+            got = batch(rows, "--mode", "pool", "--export-terms", str(terms))
+            self.assertEqual({row["id"]: row["ok"] for row in got}, dict(restated=True, reordered=True, general=True))
+            challenges = {row["id"]: json.loads(next(terms.glob(row["id"] + "-*.olean.challenge.json")).read_text())
+                          for row in rows}
+            self.assertIn('"HAdd.hAdd"', json.dumps(challenges["restated"]["type"]))
+            self.assertEqual((challenges["general"]["levels"], challenges["general"]["instance"]),
+                             (["w"], [["param", "w"], ["param", "w"]]))
+            replayed = batch([], "--mode", "replay", "--export-terms", str(terms))
+            self.assertEqual(len(replayed), 3, replayed)
+            self.assertTrue(all(r["rejected"] == 0 and r["checked"] > 0 for r in replayed), replayed)
+            got = {row["id"]: row for row in batch(rows, "--mode", "pool", "--export-delta", str(delta),
+                                                   "--export-statements", str(statements), "--delta-base-id", "base")}
+            self.assertEqual({i: row["ok"] for i, row in got.items()}, dict(restated=True, reordered=True, general=False))
+            self.assertIn("do not stand one to one", "".join(got["general"]["errors"]))
+            written = {path.name.split("-")[0]: path.read_text() for path in statements.iterdir()}
+            self.assertEqual(sorted(written), ["reordered", "restated"])
+            self.assertIn('"HAdd"', written["restated"])
+            # Over the target's universes, `a` and `b`, and as the target states it: `α` in `b`, `β` in `a`.
+            self.assertNotIn('"u"', written["reordered"])
+            self.assertNotIn('"v"', written["reordered"])
+
     def test_exports_follow_the_verdict_of_a_check_that_ran_past_its_deadline(self):
         # Such a check has exported by the time its deadline is looked at, and where its interruption points
         # fall decides whether it is stopped. Stopped, it named its exports and left them for a replay to count.

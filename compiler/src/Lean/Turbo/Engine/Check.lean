@@ -188,14 +188,20 @@ def replayFile (base : Environment) (path : String) (rl := false) : IO ReplayRes
   let target ← IO.ofExcept (challenge.getObjValAs? String "target")
   let expected ← IO.ofExcept (challenge.getObjVal? "type" >>= decodeExpr)
   let levels ← IO.ofExcept (challenge.getObjValAs? (Array String) "levels")
+  -- As `decodeLevel` reads the universe names in `expected`.
+  let params := levels.toList.map Name.mkSimple
+  -- The target's universes, as the statement's: what the check bound it at. A challenge without them names the
+  -- target's own universes in `levels`.
+  let inst ← match challenge.getObjVal? "instance" with
+    | .ok (.arr ls) => some <$> IO.ofExcept (ls.toList.mapM decodeLevel)
+    | _ => pure none
   let target := nameOfString target
   match env.toKernelEnv.find? target with
   | some (.thmInfo actual) =>
-    if base.contains target || actual.levelParams.length != levels.size then badN := badN + 1
+    let inst := inst.getD (params.map mkLevelParam)
+    if base.contains target || actual.levelParams.length != inst.length then badN := badN + 1
     else
-      -- As `decodeLevel` reads the universe names in `expected`.
-      let params := levels.toList.map Name.mkSimple
-      let value := actual.value.instantiateLevelParams actual.levelParams (params.map mkLevelParam)
+      let value := actual.value.instantiateLevelParams actual.levelParams inst
       let boundName := target.appendAfter "_turbo_replay_bound"
       let bound : Declaration := .thmDecl { name := boundName, levelParams := params, type := expected, value }
       match kernelAdd env bound with
@@ -235,7 +241,7 @@ def checkAgainst (cmdState : Command.State) (src : String) (_fileName : String :
   let accepted ← IO.mkRef false
   let declared ← IO.mkRef false
   let result ← Lean.Turbo.withCandidateStreams <| Lean.Turbo.check cmdState { id := "", cmd := src, target, statement, header } strict
-    fun env names => do
+    fun env names binding => do
       declared.set (names.any fun name => (env.find? name).any (· matches .axiomInfo _))
       if kernelBench then
         let start ← IO.monoNanosNow
@@ -246,16 +252,21 @@ def checkAgainst (cmdState : Command.State) (src : String) (_fileName : String :
           if let some ci := env.find? name then
             if let some value := ci.value? then nodes.modify (· + exprSize value)
       accepted.set true
+      -- The exports state what the target was checked to prove, the trusted statement, not the target's own type:
+      -- the kernel took the two to be the same, and a check of the exports checks that again.
       if let some path := exportPath then
-        let some ci := env.find? target.toName | throw <| IO.userError "missing export target"
-        let challenge := Json.mkObj [("target", toJson target), ("type", encodeExpr ci.type),
-          ("levels", toJson (ci.levelParams.map toString))]
+        let challenge := Json.mkObj [("target", toJson target), ("type", encodeExpr binding.type),
+          ("levels", toJson (binding.levelParams.map toString)),
+          ("instance", .arr (binding.levels.toArray.map encodeLevel))]
         exportTerms env names path
         IO.FS.writeFile (path ++ ".challenge.json") challenge.compress
       if let some path := deltaPath then
         ExportDelta.exportDelta cmdState.env env names deltaBaseId path
       if let some path := statementPath then
-        ExportDelta.exportStatement cmdState.env env target.toName deltaBaseId path
+        let some ci := env.find? target.toName | throw <| IO.userError "missing export target"
+        let some type := binding.over ci.levelParams | throw (IO.userError
+          "the target's universe parameters do not stand one to one for the statement's: no statement export states it")
+        ExportDelta.exportStatement cmdState.env env target.toName type deltaBaseId path
   let exported := result.ok && (← accepted.get)
   if (← accepted.get) && !exported then
     retractExports [exportPath, exportPath.map (· ++ ".challenge.json"), deltaPath, statementPath]

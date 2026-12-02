@@ -262,10 +262,14 @@ server's states. `--tactic-lanes N` (up to 4) runs the candidates of
 - `--mode kernel` checks pre-elaborated terms in a JSON wire format against a
   trusted expected type, without the elaborator; `--mode encode` produces that
   format.
-- `--export-terms DIR` writes each accepted request's declarations, and
-  `--mode replay --export-terms DIR` checks them again with the kernel alone.
+- `--export-terms DIR` writes each accepted request's declarations and the
+  trusted statement its target was bound to, and `--mode replay --export-terms
+  DIR` checks them again with the kernel alone, the binding included.
 - `--export-delta DIR --delta-base-id ID` writes each accepted request's
   declarations in the `lean4export` format for an independent kernel, and
-  `--export-statements DIR` the trusted statements to check them against.
+  `--export-statements DIR` the trusted statements to check them against, each
+  over its target's universe parameters. A target more general than its
+  statement, whose universes do not stand one to one for the statement's, has
+  no such statement, and `--export-statements` refuses it.
 - `lean --turbo regular`, `elaborated` and `graph` validate a single file or
   term from the command line and exit 0 only if every declaration validated.

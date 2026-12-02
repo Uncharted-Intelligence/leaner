@@ -824,22 +824,41 @@ private def universesFor (actual : TheoremVal) (expected : AxiomVal) : Option (L
   let found := ((matchLevels actual.type expected.type).run ({}, 100000)).2.1
   actual.levelParams.mapM found.find?
 
+/-- The trusted statement a check bound its target to: the kernel checked that `@target.{levels}` has type `type`,
+a closure of the statement over the universes `levelParams`. -/
+structure Binding where
+  levelParams : List Name
+  type : Expr
+  levels : List Level
+
+/-- The statement over the target's own universe parameters `params`, for an export that pairs the two by name. `none`
+when those parameters do not stand one to one for the statement's, as when the target is more general than the
+statement asks: no type over them is the statement then. -/
+def Binding.over (b : Binding) (params : List Name) : Option Expr := do
+  guard (params.length == b.levels.length && params.length == b.levelParams.length)
+  let mut renamed : List Name := []
+  for l in b.levels do
+    let .param p := l | none
+    guard (b.levelParams.contains p && !renamed.contains p)
+    renamed := renamed ++ [p]
+  return b.type.instantiateLevelParams renamed (params.map mkLevelParam)
+
 /-- Kernel-check that `target`, at the universes `levels`, has the statement's type. `env` is reconstructed by
 `replay`: the target's body has passed the kernel, and only its type is compared here. -/
 private def bindWith (env : Environment) (target : Name) (expected : AxiomVal) (levels : List Level) :
-    Except String (Environment × Name) := do
+    Except String (Environment × Name × Binding) := do
   let fresh := `_turbo_bound
   if env.toKernelEnv.constants.contains fresh then throw "reserved binding-check name is already defined"
   let decl : Declaration := .thmDecl {
     name := fresh, levelParams := expected.levelParams, type := expected.type, value := mkConst target levels }
   let bound ← kernelAdd env decl |>.mapError fun _ => "target proof does not prove the expected statement"
-  return (bound, fresh)
+  return (bound, fresh, { levelParams := expected.levelParams, type := expected.type, levels })
 
 /-- Bind the target to one closure of the statement: at the statement's universes in order, which is how both
 name them when the candidate states the theorem as the statement does, and otherwise at the universes read off
 the two types. The error is the first attempt's. -/
 private def bindTo (env : Environment) (target : Name) (actual : TheoremVal) (expected : AxiomVal) :
-    Except String (Environment × Name) :=
+    Except String (Environment × Name × Binding) :=
   let inOrder := if actual.levelParams.length == expected.levelParams.length
     then bindWith env target expected (expected.levelParams.map mkLevelParam)
     else throw "target universe parameters differ from expected statement"
@@ -849,7 +868,7 @@ private def bindTo (env : Environment) (target : Name) (actual : TheoremVal) (ex
 
 /-- Bind the target to the statement under either closure; when neither fits, the error is the first one's. -/
 private def bindStatement (env : Environment) (target : Name) (expected : Statement) :
-    Except String (Environment × Name) := do
+    Except String (Environment × Name × Binding) := do
   let some (.thmInfo actual) := env.toKernelEnv.find? target | throw "target is not a theorem"
   match bindTo env target actual expected.mentioned, expected.inContext? with
   | .error e, some inContext => (bindTo env target actual inContext).mapError fun _ => e
@@ -920,23 +939,23 @@ private def markInterrupted (r : Result) : IO Result := do
   | _ => return r
 
 private def validate (base env : Environment) (expected : Statement) (target : Name) (rl : Bool)
-    (declsMs : Option (IO.Ref Nat) := none) (axiomsMs : Option (IO.Ref Nat) := none) : IO Result := do
-  let (checked, bound, names) ← timed declsMs fun _ => do
+    (declsMs : Option (IO.Ref Nat) := none) (axiomsMs : Option (IO.Ref Nat) := none) : IO (Result × Binding) := do
+  let (checked, bound, binding, names) ← timed declsMs fun _ => do
     let names := addedNames base env
     unless names.contains target do throw <| IO.userError "target is not among the declarations added"
     ParallelBlocks.note s!"validate: added {names}"
     let checked ← replayAll base env names rl
-    let (checked, bound) ← IO.ofExcept <| bindStatement checked target expected
-    pure (checked, bound, names)
+    let (checked, bound, binding) ← IO.ofExcept <| bindStatement checked target expected
+    pure (checked, bound, binding, names)
   timed axiomsMs fun _ => do
     let axioms := axiomClosure checked (names.push bound)
     let bad := if rl then axioms.filter (fun n => ![``propext, ``Classical.choice, ``Quot.sound].contains n) else #[]
-    return {
+    return ({
       ok := bad.isEmpty
       decls := expected.reported names
       axioms := axioms.map toString
       badAxioms := bad.map toString
-      errors := if bad.isEmpty then #[] else #["proof depends on untrusted axioms"] }
+      errors := if bad.isEmpty then #[] else #["proof depends on untrusted axioms"] }, binding)
 
 /-- A preparation owns its exact command state, checked header, fixed target/type and policy.
 It is not a cache key: preparations from different contexts are never interchangeable. -/
@@ -989,7 +1008,7 @@ def checkPrepared (prepared : PreparedTheorem) (cmd : String)
     let run ← ParallelBlocks.request <| runText prepared.state cmd false prepared.rl (snaps? := some prepared.snaps)
     let result ← diagnostics run
     if !result.errors.isEmpty then pure result else do
-      let checked ← validate prepared.checked run.state.env prepared.expected prepared.target prepared.rl
+      let (checked, _) ← validate prepared.checked run.state.env prepared.expected prepared.target prepared.rl
       let header := prepared.headerResult
       let axioms := ((header.axioms ++ checked.axioms).toList.eraseDups.toArray).qsort
         (fun a b => Name.lt a.toName b.toName)
@@ -1257,9 +1276,11 @@ def ensureSearchIndexes (env : Environment) (cmd : String) (step := false) : IO 
       IO.eprintln s!"[leaner] built the library-search indexes for this request (exact?: {exact}, rw?: {rw}) in {(← IO.monoMsNow) - t0} ms"
     catch e => IO.eprintln s!"[leaner] WARNING: could not build the library-search indexes ({e}); the search builds them"
 
-/-- `header` and `statement` must come from the trusted harness; only `cmd` is candidate text. -/
+/-- `header` and `statement` must come from the trusted harness; only `cmd` is candidate text. `onAccepted` gets an
+accepted candidate's environment, the declarations it added with the header's, and the statement its target was
+bound to. -/
 def check (base : Command.State) (req : Request) (rl : Bool)
-    (onAccepted : Environment → Array Name → IO Unit := fun _ _ => pure ()) : IO Result := do
+    (onAccepted : Environment → Array Name → Binding → IO Unit := fun _ _ _ => pure ()) : IO Result := do
   let start ← IO.monoMsNow
   ensureSearchIndexes base.env req.cmd
   let elabMs ← IO.mkRef 0
@@ -1291,9 +1312,10 @@ def check (base : Command.State) (req : Request) (rl : Bool)
           runText (expected.after header.state) req.cmd false rl (snaps? := some snaps)
         pure (run, ← diagnostics run)
       if !result.errors.isEmpty then pure result else do
-        let checked ← validate base.env run.state.env expected req.target.toName rl (some declsMs) (some axiomsMs)
+        let (checked, binding) ←
+          validate base.env run.state.env expected req.target.toName rl (some declsMs) (some axiomsMs)
         if checked.ok then
-          timed (some axiomsMs) fun _ => onAccepted run.state.env (addedNames base.env run.state.env)
+          timed (some axiomsMs) fun _ => onAccepted run.state.env (addedNames base.env run.state.env) binding
         pure { checked with warnings := result.warnings ++ headerResult.warnings }
   catch e => pure { errors := #[e.toString] }
   ParallelBlocks.requestDone
