@@ -444,9 +444,11 @@ class SpeedFeatures(unittest.TestCase):
         rows = [request("crash1", crash[0]), request("crash2", crash[1]), request("after")]
         got = batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "2", "--window", "1")
         self.assertEqual({r["id"]: r["ok"] for r in got}, {"crash1": False, "crash2": False, "after": True})
+        # A third crash takes the last worker: the request after it is never attempted, so the batch exits 1.
         rows.insert(2, request("crash3", crash[2]))
-        got = batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "2", "--window", "1")
+        got = batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "2", "--window", "1", status=1)
         self.assertEqual({r["id"]: r["ok"] for r in got}, {r["id"]: False for r in rows})
+        self.assertIn("not attempted", " ".join(got[-1]["errors"]), got)
 
     def test_workers_that_die_with_helpers_leave_their_cores_to_the_pool(self):
         # A worker counts the block helpers it has alive against the pool's cores and takes them off when its
