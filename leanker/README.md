@@ -49,9 +49,9 @@ lake build --warm-prefix Mathlib --workers 4
 
 `--workers` and `LEAN_NUM_THREADS` are different limits: the first is how many
 files compile at once, the second how many threads each of them may use. Each
-child that imports Mathlib can take several GB of memory. With more than 32
-workers, several shared processes load the same imports, one per 32 workers,
-since each starts its children one at a time.
+child that imports Mathlib can take several GB of memory. With 64 workers or
+more, several shared processes load the same imports, one per 32 workers
+(rounded down), since each starts its children one at a time.
 
 ## Checking that files share their imports
 
