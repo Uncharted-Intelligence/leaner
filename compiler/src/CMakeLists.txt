@@ -1162,11 +1162,12 @@ if(STAGE GREATER 0 AND CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin)$" AND NOT CMAK
   foreach(helper broker.py client)
     configure_file("${resident_source}/${helper}" "${resident_dest}/${helper}" COPYONLY)
   endforeach()
+  # Linked like Lean's own executables, with `LEANC_OPTS`: a profiling or LTO build's flags reach this link too.
   add_custom_command(
     OUTPUT "${resident_dest}/worker"
     COMMAND "${Python3_EXECUTABLE}" "${resident_source}/build-worker.py"
             --in-tree --stage "${CMAKE_BINARY_DIR}" --output "${resident_dest}/worker"
-            "--linker-flags=${LEAN_EXTRA_LINKER_FLAGS}"
+            "--linker-flags=${LEAN_EXTRA_LINKER_FLAGS} ${LEANC_OPTS}"
     DEPENDS "${resident_source}/build-worker.py" "${resident_source}/Worker.lean" "${resident_source}/io.c"
             "${CMAKE_BINARY_DIR}/lib/lean/libLean.a" "${CMAKE_BINARY_DIR}/bin/lean"
             "${CMAKE_BINARY_DIR}/bin/leanc" "${CMAKE_BINARY_DIR}/lib/lean/libleancpp.a"

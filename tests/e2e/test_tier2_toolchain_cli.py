@@ -541,6 +541,17 @@ def test_f2_build_sh_probes_the_compiler_its_build_directory_uses(
     assert "cannot link with ThinLTO" in proc.stderr
 
 
+def test_f2_resident_worker_links_like_leans_own_executables(repo_root: Path) -> None:
+    # Lean's own executables link with `LEANC_OPTS`, which carries a profiling or LTO build's flags
+    # (scripts/build-pgo.py sets STAGE1_LEANC_OPTS). The Lake resident worker linked without them, so the
+    # instrumented build of build-pgo.py failed: its libleancpp.a needs the profile runtime
+    # (`undefined symbol: __llvm_profile_instrument_target`).
+    text = (repo_root / "compiler" / "src" / "CMakeLists.txt").read_text(encoding="utf-8")
+    rule = text[text.index('build-worker.py"'):]
+    rule = rule[: rule.index("VERBATIM")]
+    assert re.search(r'"--linker-flags=[^"]*\$\{LEANC_OPTS\}', rule), rule
+
+
 def test_f2_build_version_rejects_unsupported_and_unknown_versions(
     repo_root: Path, hermetic_env: HermeticEnv, request: pytest.FixtureRequest
 ) -> None:
