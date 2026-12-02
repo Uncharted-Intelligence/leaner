@@ -501,6 +501,46 @@ def test_f2_build_sh_rejects_invalid_jobs_lto_and_missing_pgo(
         assert proc.stderr.strip()
 
 
+def test_f2_build_sh_probes_the_compiler_its_build_directory_uses(
+    repo_root: Path, hermetic_env: HermeticEnv, tmp_path: Path
+) -> None:
+    # A build directory configured with clang keeps clang in its CMake cache, whatever CC says later. The ThinLTO
+    # probe ran `${CC:-cc}`: built again without CC exported, gcc failed the probe and the build went on without
+    # ThinLTO, with only a message saying the toolchain could not link it.
+    tool = tmp_path / "tool"
+    (tool / "scripts").mkdir(parents=True)
+    shutil.copy(repo_root / "scripts" / "build.sh", tool / "scripts" / "build.sh")
+    stub_bin = tmp_path / "stub_bin"
+    stub_bin.mkdir()
+    args_file = tmp_path / "cmake-args"
+    stubs = {
+        "brew": "#!/bin/sh\nprintf '%s\\n' /nonexistent\n",
+        # A compiler that links ThinLTO objects: it writes the output it is asked for.
+        "lto-cc": '#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = -o ] && : > "$2"; shift; done\n',
+        "cc": "#!/bin/sh\nexit 1\n",
+        "lld": "#!/bin/sh\nexit 0\n",
+        "cmake": f'#!/bin/sh\nprintf "%s\\n" "$@" > "{args_file}"\n',
+        "make": "#!/bin/sh\nexit 0\n",
+    }
+    for name, text in stubs.items():
+        (stub_bin / name).write_text(text, encoding="utf-8")
+        (stub_bin / name).chmod(0o755)
+    cache = tool / "compiler" / "build" / "release" / "CMakeCache.txt"
+    cache.parent.mkdir(parents=True)
+    cache.write_text(f"CMAKE_C_COMPILER:FILEPATH={stub_bin / 'lto-cc'}\n", encoding="utf-8")
+    env = hermetic_env.clean_env({"CC": None, "CXX": None, "LEANER_LTO": None, "LEANER_PGO_PROFILE": None,
+                                  "CMAKE": None}, path_prefix=[stub_bin])
+    proc = run_cmd(["bash", str(tool / "scripts" / "build.sh")], cwd=tool, env=env)
+    assert proc.returncode == 0, proc.stderr
+    assert "-DSTAGE1_LEAN_EXTRA_CXX_FLAGS=-flto=thin" in args_file.read_text().splitlines(), proc.stderr
+    # A directory not configured yet builds with CC, or `cc`, which cannot link ThinLTO here.
+    cache.unlink()
+    proc = run_cmd(["bash", str(tool / "scripts" / "build.sh")], cwd=tool, env=env)
+    assert proc.returncode == 0, proc.stderr
+    assert "-DSTAGE1_LEAN_EXTRA_CXX_FLAGS=" in args_file.read_text().splitlines(), proc.stderr
+    assert "cannot link with ThinLTO" in proc.stderr
+
+
 def test_f2_build_version_rejects_unsupported_and_unknown_versions(
     repo_root: Path, hermetic_env: HermeticEnv, request: pytest.FixtureRequest
 ) -> None:

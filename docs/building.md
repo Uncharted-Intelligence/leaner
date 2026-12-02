@@ -70,8 +70,11 @@ Link-time optimization is chosen by `LEANER_LTO`:
 | `thin` | ThinLTO over Lean's generated C as well; a long link on a small machine |
 | `off` | the upstream preset as it is |
 
-The script checks that the toolchain can link ThinLTO objects and builds without
-it, with a message, when it cannot.
+The script checks that the compiler the build uses can link ThinLTO objects and
+builds without it, with a message, when it cannot. That compiler is the one a
+configured build directory keeps in its CMake cache, and `CC` (otherwise `cc`)
+for a new one: on Linux, export `CC=clang CXX=clang++` before the first build,
+since `cc` is usually gcc.
 
 ### Profile-guided builds
 

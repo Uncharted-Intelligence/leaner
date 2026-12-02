@@ -188,8 +188,17 @@ if [[ $(uname -s) == Darwin ]] && command -v brew >/dev/null 2>&1; then
   done
 fi
 
+# The compiler probed is the one the build uses: a configured build directory keeps its compiler in the CMake cache,
+# whatever CC says now, and a new one takes CC, or `cc`.
+build_cc() {
+  local cached=
+  [[ -f $1/CMakeCache.txt ]] && cached=$(sed -n 's/^CMAKE_C_COMPILER:[A-Z]*=//p' "$1/CMakeCache.txt")
+  printf '%s\n' "${cached:-${CC:-cc}}"
+}
+
 lto_links() {
-  local ld=()
+  local cc ld=()
+  cc=$(build_cc "$1")
   if [[ $(uname -s) != Darwin ]]; then
     command -v lld >/dev/null 2>&1 || return 1
     ld=(-fuse-ld=lld)
@@ -197,32 +206,40 @@ lto_links() {
   local probe status
   probe=$(mktemp -d)
   printf 'int main(void) { return 0; }\n' > "$probe/probe.c"
-  "${CC:-cc}" -flto=thin -c "$probe/probe.c" -o "$probe/probe.o" >/dev/null 2>&1 &&
-    "${CC:-cc}" ${ld[@]+"${ld[@]}"} "$probe/probe.o" -o "$probe/probe" >/dev/null 2>&1
+  "$cc" -flto=thin -c "$probe/probe.c" -o "$probe/probe.o" >/dev/null 2>&1 &&
+    "$cc" ${ld[@]+"${ld[@]}"} "$probe/probe.o" -o "$probe/probe" >/dev/null 2>&1
   status=$?
   rm -rf "$probe"
   return $status
 }
 
-lto_args=(-DSTAGE1_LEAN_EXTRA_CXX_FLAGS=-flto=thin)
+requested_lto_args=(-DSTAGE1_LEAN_EXTRA_CXX_FLAGS=-flto=thin)
 case "${LEANER_LTO:-thin-cxx}" in
   thin-cxx) ;;
-  thin) lto_args=(-DSTAGE1_LEAN_EXTRA_CXX_FLAGS=-flto=thin -DSTAGE1_CMAKE_C_FLAGS=-flto=thin -DSTAGE1_LEANC_OPTS=-flto=thin) ;;
-  off) lto_args=(-DSTAGE1_LEAN_EXTRA_CXX_FLAGS= ) ;;
+  thin) requested_lto_args=(-DSTAGE1_LEAN_EXTRA_CXX_FLAGS=-flto=thin -DSTAGE1_CMAKE_C_FLAGS=-flto=thin -DSTAGE1_LEANC_OPTS=-flto=thin) ;;
+  off) requested_lto_args=(-DSTAGE1_LEAN_EXTRA_CXX_FLAGS= ) ;;
   *) die_usage "LEANER_LTO must be unset, 'thin-cxx', 'thin' or 'off'" ;;
 esac
-if [[ ${LEANER_LTO:-thin-cxx} != off ]]; then
-  if ! lto_links; then
-    printf '%s\n' "the toolchain cannot link with ThinLTO (it needs lld outside macOS); building the preset as it is" >&2
-    lto_args=(-DSTAGE1_LEAN_EXTRA_CXX_FLAGS= )
-  elif [[ $(uname -s) != Darwin ]]; then
-    lto_args+=(-DSTAGE1_LEAN_EXTRA_LINKER_FLAGS=-fuse-ld=lld)
-  fi
-fi
 if [[ -n ${LEANER_PGO_PROFILE:-} ]]; then
   [[ -f $LEANER_PGO_PROFILE ]] || die_usage "LEANER_PGO_PROFILE is not a file: $LEANER_PGO_PROFILE"
-  lto_args[0]+=" -fprofile-use=$LEANER_PGO_PROFILE"
 fi
+
+# `lto_args`: the link-time flags for the build directory $1, as `LEANER_LTO` asks when its compiler links ThinLTO
+# objects, otherwise the preset's.
+set_lto_args() {
+  lto_args=("${requested_lto_args[@]}")
+  if [[ ${LEANER_LTO:-thin-cxx} != off ]]; then
+    if ! lto_links "$1"; then
+      printf '%s\n' "$(build_cc "$1") cannot link with ThinLTO (it needs lld outside macOS); building the preset as it is" >&2
+      lto_args=(-DSTAGE1_LEAN_EXTRA_CXX_FLAGS= )
+    elif [[ $(uname -s) != Darwin ]]; then
+      lto_args+=(-DSTAGE1_LEAN_EXTRA_LINKER_FLAGS=-fuse-ld=lld)
+    fi
+  fi
+  if [[ -n ${LEANER_PGO_PROFILE:-} ]]; then
+    lto_args[0]+=" -fprofile-use=$LEANER_PGO_PROFILE"
+  fi
+}
 
 upstream_platform() {
   local os arch
@@ -704,6 +721,7 @@ for ver in "${versions[@]}"; do
   fi
 
   printf '== [%s] configuring and building stage1 (jobs=%s)\n' "$ver" "$jobs"
+  set_lto_args "$ver_dir/build/release"
   (
     cd "$ver_dir"
     "$cmake_bin" --preset release -DUSE_LAKE=OFF -DCHECK_OLEAN_VERSION=ON "${dep_args[@]}" ${lto_args[@]+"${lto_args[@]}"}
