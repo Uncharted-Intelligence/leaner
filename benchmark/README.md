@@ -32,6 +32,52 @@ python3 benchmark/compare.py \
 The result gives both wall times and their ratio, and standard Lean's import
 time, measured with as many imports at a time as the run uses.
 
+## Checking a change without running standard Lean again
+
+Standard Lean's verdicts depend only on the corpus, its `lean`, the Mathlib build
+and the flags, so they are computed once and kept:
+
+- `--save-stock FILE` runs standard Lean and keeps, for every proof, its verdict,
+  exit status, elapsed time and first error, with a fingerprint of those inputs.
+  A proof that timed out or died by a signal is run once more, with twice the
+  time and a quarter of the jobs, before it is kept; a timeout that remains is
+  kept as one and left out of every comparison. Saving into an existing file with
+  the same fingerprint adds to it, so a corpus can be done in parts (`--offset`).
+- `--stock-cache FILE` reads those verdicts instead of running standard Lean, and
+  refuses a file whose fingerprint differs from the current inputs.
+- `--save-leaner FILE` keeps Leaner's verdicts, and `--expect-leaner FILE` requires
+  the same verdicts as kept ones, for example those of the build a change is made
+  to. `--leaner-arg ARG` passes `ARG` to Leaner's pool (`--strict`, for one).
+
+```sh
+python3 benchmark/compare.py --stock "$STOCK" --mathlib "$MATHLIB" \
+  --corpus benchmark/mathlib-10000.jsonl.gz --count 10000 --jobs 64 --save-stock stock.json.gz
+python3 benchmark/compare.py --stock "$STOCK" --mathlib "$MATHLIB" \
+  --corpus benchmark/mathlib-10000.jsonl.gz --count 10000 --jobs 64 --stock-cache stock.json.gz \
+  --leaner "$LEANER" --expect-leaner base.json.gz --output result.json
+```
+
+`paired.py` times two builds against each other on the same proofs, in rounds
+whose order rotates, with the first build run twice per round as an A/A control:
+a change counts only when its median check time beats the baseline's by more
+than the A/A difference (and by 2% at least). Every run must give the same
+verdicts as the first, and, with `--stock-cache`, the same as standard Lean.
+
+The corpus holds only correct proofs, so on its own it shows that a checker
+accepts what it should, never that it rejects what it should. `negatives.py`
+derives from it, deterministically for a seed, about 2,350 rows that must not be
+accepted (another theorem's statement or proof, a truncated proof, `sorry`) or
+that `--strict` must refuse (`native_decide`, a declared axiom, `run_tac`,
+`debug.skipKernelTC`, `#eval`), plus unchanged rows. Each row carries a
+`stock_suffix`, a theorem stating that the target has the trusted statement's
+type, which `compare.py` puts after the proof, in the header's scopes, so that
+standard Lean judges what Leaner judges; the unchanged rows show that the suffix
+changes no verdict.
+
+```sh
+python3 benchmark/negatives.py --corpus benchmark/mathlib-10000.jsonl.gz --output negatives.jsonl.gz
+```
+
 ## The corpus
 
 `mathlib-10000.jsonl.gz` holds 10,000 theorems of Mathlib (revision
