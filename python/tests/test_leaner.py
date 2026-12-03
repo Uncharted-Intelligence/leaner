@@ -407,6 +407,35 @@ def test_state_from_a_previous_epoch_is_refused(fake: Path) -> None:
             s.apply(state, "simp")
 
 
+def test_a_state_from_a_process_that_died_is_refused(fake: Path) -> None:
+    """Every server process numbers its states from 0, so a handle from a process that died between
+    two requests (the OOM killer, say) names another proof's state in the process that replaces it.
+    It must be refused, not applied there: here that would report a proof of `False`."""
+    with server(fake) as s:
+        unprovable = s.init("theorem a : False := by")
+        s._proc.kill()
+        s._proc.wait()
+        provable = s.init("theorem b : True := by")
+        assert provable.state_id == unprovable.state_id
+        with pytest.raises(LeanerStateAffinityError, match="epoch"):
+            s.apply(unprovable, "close")
+        with pytest.raises(LeanerStateAffinityError, match="epoch"):
+            s.apply_many(unprovable, ["close"])
+        assert s.apply(provable, "close").proved
+
+
+def test_a_state_from_before_close_is_refused_after_a_new_start(fake: Path) -> None:
+    """`close` ends the process that issued the handles; starting the server again must not
+    revive them."""
+    s = server(fake)
+    with s:
+        unprovable = s.init("theorem a : False := by")
+    with s:
+        s.init("theorem b : True := by")
+        with pytest.raises(LeanerStateAffinityError, match="epoch"):
+            s.apply(unprovable, "close")
+
+
 def test_desync_restarts_and_raises(fake: Path) -> None:
     with server(fake) as s:
         state = s.init("theorem t : True := by")

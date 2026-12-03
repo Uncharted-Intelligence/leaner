@@ -137,7 +137,9 @@ with TacticServer(imports="Lean", use_lake_env=False, timeout_s=30) as server:
 The server holds proof states between calls. `apply` raises when a tactic
 fails; `try_apply` and `apply_many` return a `StepResult` instead. Each step may
 carry its own `heartbeats` and `timeout_ms`. A step that does not stop in time
-restarts the server, and states of the old process are refused afterwards.
+restarts the server. Whenever a server process ends (a timeout, a crash, or
+`close`), the states it issued are refused afterwards, never sent to the
+process that replaces it.
 
 `done` means that no goals are left; `proved` means that the finished proof also
 passed Lean's kernel. Neither excludes `sorry`, which closes every goal: count a

@@ -220,7 +220,8 @@ class TacticServer:
     # ------------------------------------------------------------ lifecycle --
     @property
     def epoch(self) -> int:
-        """Bumped on every restart. Handles from an older epoch are invalid."""
+        """Bumped whenever a process stops: a restart, a reset after a failure, `close`, or a
+        process found dead before a request. Handles from an older epoch are invalid."""
         return self._epoch
 
     def _argv(self) -> tuple[str, ...]:
@@ -275,6 +276,10 @@ class TacticServer:
     def _stop_locked(self) -> None:
         proc, self._proc = self._proc, None
         if proc is not None:
+            # Every process numbers its states from 0, so the handles this one issued would name
+            # other proofs' states in its replacement. Whatever stops it -- `close`, `restart`, a
+            # desynchronised stream, or finding it dead before the next request -- ends its epoch.
+            self._epoch += 1
             # Kill *before* touching the pipes. A request that timed out leaves
             # the reader thread blocked inside `readline`, holding the buffer
             # lock; `close` wants that same lock, so closing first deadlocks the
@@ -307,7 +312,6 @@ class TacticServer:
         """Kill and replace the process, invalidating every handle it issued."""
         with self._lock:
             self._stop_locked()
-            self._epoch += 1
             self._start_locked()
 
     def __enter__(self) -> TacticServer:
@@ -329,9 +333,15 @@ class TacticServer:
                 f"(it restarted, so every earlier state is gone)"
             )
 
-    def _request(self, payload: Mapping[str, Any]) -> tuple[dict[str, Any], int]:
+    def _request(
+        self, payload: Mapping[str, Any], state: ProofState | None = None
+    ) -> tuple[dict[str, Any], int]:
         with self._lock:
+            # Start (or replace a dead process) first, then check the handle: a process found dead
+            # here ends its epoch, and its handles must not reach the one that replaces it.
             self._start_locked()
+            if state is not None:
+                self._check_affinity(state)
             proc = self._proc
             if proc is None or proc.stdin is None or proc.stdout is None:
                 raise LeanerProtocolError("tactic server has no pipes")
@@ -405,7 +415,6 @@ class TacticServer:
 
     def _hard_reset(self) -> None:
         self._stop_locked()
-        self._epoch += 1
 
     @staticmethod
     def _require_ok(response: Mapping[str, Any], op: str) -> None:
@@ -509,15 +518,13 @@ class TacticServer:
         `heartbeats` and `timeout_ms` override the server's budgets for this one
         step; `0` means unlimited and omitting `timeout_ms` inherits `timeout_s`.
         """
-        with self._lock:
-            self._check_affinity(state)
-            payload: dict[str, Any] = {
-                "op": "apply", "state": state.state_id, "tactic": tactic,
-                "heartbeats": heartbeats,
-            }
-            if timeout_ms is not None:
-                payload["timeout_ms"] = timeout_ms
-            response, epoch = self._request(payload)
+        payload: dict[str, Any] = {
+            "op": "apply", "state": state.state_id, "tactic": tactic,
+            "heartbeats": heartbeats,
+        }
+        if timeout_ms is not None:
+            payload["timeout_ms"] = timeout_ms
+        response, epoch = self._request(payload, state)
         self._require_ok(response, "apply")
         return self._decode_state(response, epoch)
 
@@ -560,15 +567,13 @@ class TacticServer:
         """
         if not tactics:
             return []
-        with self._lock:
-            self._check_affinity(state)
-            payload: dict[str, Any] = {
-                "op": "apply_many", "state": state.state_id,
-                "tactics": list(tactics), "heartbeats": heartbeats,
-            }
-            if timeout_ms is not None:
-                payload["timeout_ms"] = timeout_ms
-            response, epoch = self._request(payload)
+        payload: dict[str, Any] = {
+            "op": "apply_many", "state": state.state_id,
+            "tactics": list(tactics), "heartbeats": heartbeats,
+        }
+        if timeout_ms is not None:
+            payload["timeout_ms"] = timeout_ms
+        response, epoch = self._request(payload, state)
         self._require_ok(response, "apply_many")
         rows = response.get("results")
         if not isinstance(rows, list) or len(rows) != len(tactics):
@@ -596,9 +601,7 @@ class TacticServer:
 
     def drop(self, state: ProofState) -> None:
         """Release a state the search will not revisit."""
-        with self._lock:
-            self._check_affinity(state)
-            response, _ = self._request({"op": "drop", "state": state.state_id})
+        response, _ = self._request({"op": "drop", "state": state.state_id}, state)
         self._require_ok(response, "drop")
 
     def drop_all(self, states: Iterable[ProofState]) -> None:
