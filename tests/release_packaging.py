@@ -690,6 +690,20 @@ class InstallShTests(unittest.TestCase):
         )
         self.assertIn("v4.34.0", v_proc.stdout)
 
+    def test_current_stays_on_the_newest_installed_version(self) -> None:
+        # The README says `current` points at the newest installed version, which the dispatcher's fallback
+        # and the Python package use. It pointed at the newest version of the last run's archives instead, so
+        # installing v4.34.0 after v4.35.0 moved it back to v4.34.0.
+        stub_bin = self.root / "stub_bin"
+        install_linux_stubs(stub_bin)
+        home = self.root / "leaner_home"
+        for ver in ("v4.35.0", "v4.34.0"):
+            arc = make_mock_archive(self.root / f"arc_{ver}", ver, "linux-x86_64")
+            proc = self._run_install(home, stub_bin, {"LEANER_ARCHIVE": str(arc["archive_path"])})
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertTrue((home / "toolchains" / ver / "bin" / "leaner").is_file())
+        self.assertEqual((home / "current").resolve(), (home / "toolchains" / "v4.35.0").resolve())
+
     def test_release_install_all_selective_and_sha256_abort(self) -> None:
         tag = "leaner-2026-11-29-1234567"
         assets = self.root / "assets"
