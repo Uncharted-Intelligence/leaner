@@ -107,15 +107,20 @@ Candidates for the same statement share work automatically:
 - the kernel shares the reductions and types of closed terms of the imported
   library across a worker's checks.
 
-Sharing saves time, not heartbeats: a candidate is charged the heartbeats it
-would use on a fresh worker, so whether its `maxHeartbeats` lets it finish does
-not depend on what its worker checked before it. A typeclass answer found for an
-earlier candidate is charged what finding it cost, once per candidate, and the
-unifier's memos start empty for each candidate. What a worker keeps for
-whichever candidate needs it next costs no heartbeats to make, as it costs none
-to find: the interpreter's copies of imported code and constants and the native
-functions it looked up, the `exact?`/`rw?` index and the parts of it searches
-expanded, and the scoped entries of namespaces opened.
+Sharing saves time, not heartbeats: a candidate is charged about the heartbeats
+it would use on a fresh worker. A typeclass answer found for an earlier
+candidate is charged what finding it cost, once per candidate, and the unifier's
+memos start empty for each candidate. The charge is close but not exact, because
+an answer taken from an earlier search does not fill the candidate's own caches
+the way searching would have. On 240 Mathlib proofs, each counted alone and
+after the others on one worker, nine counts in ten moved by less than 1%, and
+none by more than 10%. With `--no-shared-instances`, the largest change on the
+same proofs was 0.6%: use it when counts should stay as close as possible to a
+fresh worker's. What a worker keeps for whichever candidate needs it next costs
+no heartbeats to make, as it costs none to find: the interpreter's copies of
+imported code and constants and the native functions it looked up, the
+`exact?`/`rw?` index and the parts of it searches expanded, and the scoped
+entries of namespaces opened.
 
 `--header-cache N` keeps the elaboration of up to N identical trusted headers of
 any kind across different statements; it helps when many statements share one
