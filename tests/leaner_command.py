@@ -146,6 +146,14 @@ class LeanerCommands(unittest.TestCase):
             done = leaner("check", "huge.jsonl", cwd=work)
             self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
             self.assertIn("huge.jsonl:2: not a JSON object: a number too large to read", done.stderr)
+            # JSON that is not an object is refused the same way: setting its `id` panicked, and its verdict was
+            # printed under `req-1`, with line 2 answered by an unrelated error.
+            for other in ("[1]", "3", '"text"', "null"):
+                Path(work, "other.jsonl").write_text('{"id": "a", "cmd": "theorem a : True := trivial"}\n' + other + "\n")
+                done = leaner("check", "other.jsonl", cwd=work)
+                self.assertEqual(done.returncode, 2, (other, done.stdout + done.stderr))
+                self.assertIn("other.jsonl:2: not a JSON object", done.stderr, other)
+                self.assertNotIn("PANIC", done.stderr, other)
 
     def test_a_proof_without_an_id_is_named_by_its_line(self):
         with tempfile.TemporaryDirectory(prefix="leaner-list-") as work:

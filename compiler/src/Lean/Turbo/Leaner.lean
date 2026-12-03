@@ -165,6 +165,8 @@ def jsonlJobs (path : String) (qualify : Bool) : IO (Array Job) := do
     if lines[i].trimAscii.isEmpty then continue
     let request ← IO.ofExcept <| parseJson lines[i]
       |>.mapError (s!"{path}:{i + 1}: not a JSON object: " ++ ·)
+    -- Other JSON (`[1]`, `3`) is no proof either; giving it an `id` panicked, and its verdict went astray.
+    unless request matches .obj _ do throw <| IO.userError s!"{path}:{i + 1}: not a JSON object"
     let id := (request.getObjValAs? String "id").toOption.getD s!"{i + 1}"
     let id := if qualify then s!"{path}:{id}" else id
     jobs := jobs.push { id, request := request.setObjVal! "id" (.str id) }
