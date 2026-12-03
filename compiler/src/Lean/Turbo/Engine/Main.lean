@@ -607,8 +607,8 @@ def failJson (id reason : String) (canceled := false) : String :=
     ("id", .str id), ("ok", .bool false), ("ms", .num 0),
     ("used_sorry", .bool false),
     ("errors", .arr #[.str reason]),
-    ("warnings", .arr #[]), ("decls", .arr #[]), ("axioms", .arr #[]),
-    ("canceled", .bool canceled), ("timeout", .bool false),
+    ("warnings", .arr #[]), ("decls", .arr #[]), ("axioms", .arr #[]), ("bad_axioms", .arr #[]),
+    ("declared_axiom", .bool false), ("canceled", .bool canceled), ("timeout", .bool false),
     ("t_setup", .num 0), ("t_elab", .num 0), ("t_decls", .num 0), ("t_axioms", .num 0)
   ]).compress
 
@@ -1644,7 +1644,9 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
         let line := (Json.mkObj [("id", .str grp.id), ("ok", .bool false), ("ms", .num 0),
           ("alternative", .null), ("alternatives", .num grp.members.size), ("used_sorry", .bool false),
           ("errors", .arr (grp.failures.map .str)), ("warnings", .arr #[]), ("decls", .arr #[]),
-          ("axioms", .arr #[]), ("canceled", .bool false), ("timeout", .bool false)]).compress
+          ("axioms", .arr #[]), ("bad_axioms", .arr #[]), ("declared_axiom", .bool false),
+          ("canceled", .bool false), ("timeout", .bool false),
+          ("t_setup", .num 0), ("t_elab", .num 0), ("t_decls", .num 0), ("t_axioms", .num 0)]).compress
         return (some line, #[]) : Lean.Turbo.Engine.AtomicT (PersistentArray RaceGroup) IO (Option String × Array Nat))
       emitLine k text false conclusive
       if let some line := line? then printLine line

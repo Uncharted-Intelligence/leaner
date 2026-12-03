@@ -1608,6 +1608,29 @@ class CancellationTests(unittest.TestCase):
             server.send(request("after"))
             self.assertTrue(server.receive()["ok"])
 
+    def test_every_verdict_has_the_documented_fields(self):
+        # docs/checking.md lists a pool verdict's fields. The verdicts the pool writes itself, for a request
+        # cancelled while queued and for a race whose alternatives all fail, have them as a check's does.
+        fields = {"id", "ok", "errors", "warnings", "decls", "axioms", "bad_axioms", "used_sorry", "canceled",
+                  "timeout", "ms", "declared_axiom", "t_setup", "t_elab", "t_decls", "t_axioms"}
+        with Server("--mode", "pool", "--stream", "--spares", "0", "--jobs", "1") as server:
+            server.send(request("slow", BUSY))
+            server.send(request("queued"))
+            time.sleep(0.5)
+            server.send(dict(op="cancel", id="queued"))
+            server.send(dict(op="cancel", id="slow"))
+            got = {v["id"]: v for v in (server.receive(), server.receive())}
+            server.send(dict(id="race", op="race", target="proof", statement="True",
+                             alternatives=["theorem proof : True := by exact False.elim",
+                                           "theorem proof : True := by exact Nat.zero"]))
+            got["race"] = server.receive()
+            got["checked"] = server.call(**{k: v for k, v in request().items() if k != "id"})
+        self.assertEqual({i: (v["ok"], v["canceled"]) for i, v in got.items()},
+                         {"slow": (False, True), "queued": (False, True), "race": (False, False),
+                          "checked": (True, False)}, got)
+        self.assertEqual({i: sorted(fields - v.keys()) for i, v in got.items()},
+                         {i: [] for i in got}, got)
+
     def test_a_cancel_that_comes_before_the_worker_begins_still_stops_the_check(self):
         # The pool signals the worker of a request as soon as it awaits that request's answer, which can be
         # before the worker has read it. The worker used to clear the signal as it began: the check ran to

@@ -472,6 +472,12 @@ def usage : String :=
   "BATCH ENGINE\n" ++
   "  lean --turbo [--mode pool|fork|inline|kernel|replay|encode|dag|types|consts|tactic]\n" ++
   "               [--jobs N] [--window N] [--heartbeats N] [--export-terms DIR]\n" ++
+  "               [--timeout S]        # hard limit per check in seconds; the worker is replaced\n" ++
+  "                                    # (default 60; 0 for none)\n" ++
+  "               [--spares N]         # replacements for workers that die (default max(2, jobs/2))\n" ++
+  "               [--mem-mb N]         # address-space limit per worker (pool/fork/kernel; not\n" ++
+  "                                    # enforced on macOS)\n" ++
+  "               [--no-pin]           # do not pin workers to CPUs\n" ++
   "               [--stream]           # pool/kernel: dispatch as lines arrive, stay up to EOF\n" ++
   "               [--export-delta DIR --delta-base-id ID] # pool/fork/inline: write each accepted\n" ++
   "                                    # request's declarations for an independent kernel\n" ++
