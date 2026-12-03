@@ -60,6 +60,31 @@ def block_depth(line: str, depth: int) -> int:
     return depth
 
 
+def only_prefix(body: str) -> bool:
+    """Whether `body` is nothing but a doc comment `/-- … -/` or an attribute list `@[…]`, which belongs to
+    the command after it. A command that begins with one and ends in `-/` or `]` is more than that."""
+    if body.startswith("/--"):
+        depth, i = 0, 0
+        while i < len(body):
+            if body.startswith("/-", i):
+                depth, i = depth + 1, i + 2
+            elif body.startswith("-/", i):
+                depth, i = depth - 1, i + 2
+                if depth == 0:
+                    return i == len(body)
+            else:
+                i += 1
+        return False
+    if body.startswith("@["):
+        depth = 0
+        for i in range(1, len(body)):
+            depth += body[i] == "["
+            depth -= body[i] == "]"
+            if depth == 0:
+                return i == len(body) - 1
+    return False
+
+
 def chunks(text: str) -> list[tuple[int, int]]:
     """The top-level commands of a Lean file, as line spans: each starts at a line that begins in column 0
     outside a comment; a doc comment or an attribute line is joined to the command it precedes."""
@@ -75,7 +100,7 @@ def chunks(text: str) -> list[tuple[int, int]]:
     for a, b in spans:
         body = "\n".join(lines[a:b]).strip()
         lead = pending if pending is not None else a
-        if (body.startswith("/--") and body.endswith("-/")) or re.fullmatch(r"@\[.*\]", body, re.S):
+        if only_prefix(body):
             pending = lead
             continue
         merged.append((lead, b))
