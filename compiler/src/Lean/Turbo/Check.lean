@@ -610,6 +610,18 @@ private def addedNames (base env : Environment) : Array Name := Id.run do
     unless base.constants.contains n do names := names.push n
   return names
 
+/-- The target as Lean resolves its name in the candidate's text: the name as written or, for a target declared
+`private`, the name under the text's private prefix (`private theorem t` adds `_private.….t`, which `t` names in
+the same file). -/
+def boundTarget (env : Environment) (target : Name) : Name :=
+  if env.contains target then target else
+    let p := mkPrivateName env target
+    if env.contains p then p else target
+
+/-- Whether the trusted context already holds the target, under either name `boundTarget` resolves it to. -/
+private def holdsTarget (env : Environment) (target : Name) : Bool :=
+  env.contains target || env.contains (mkPrivateName env target)
+
 private def declaration? (rl : Bool) : ConstantInfo → Option Declaration
   | .axiomInfo v => if rl then none else some (.axiomDecl v)
   | .thmInfo v => some (.thmDecl v)
@@ -1000,6 +1012,7 @@ private def validate (base env : Environment) (expected : Statement) (target : N
     (declsMs : Option (IO.Ref Nat) := none) (axiomsMs : Option (IO.Ref Nat) := none) : IO (Result × Binding) := do
   let (checked, bound, binding, names) ← timed declsMs fun _ => do
     let names := addedNames base env
+    let target := boundTarget env target
     unless names.contains target do throw <| IO.userError "target is not among the declarations added"
     ParallelBlocks.note s!"validate: added {names}"
     let checked ← replayAll base env names rl
@@ -1037,7 +1050,7 @@ def prepare (base : Command.State) (target statement : String) (header := "") (r
     if !result.errors.isEmpty then pure (result, none) else do
       if target.isEmpty || statement.trimAscii.isEmpty then
         throw <| IO.userError "target and statement must be nonempty"
-      if run.state.env.contains target.toName then
+      if holdsTarget run.state.env target.toName then
         throw <| IO.userError "target already exists in the trusted context; the candidate must add it"
       let expected ← expectedType run.state statement rl
       let names := addedNames base.env expected.env
@@ -1359,7 +1372,7 @@ def check (base : Command.State) (req : Request) (rl : Bool)
       | some ctx => pure (ctx.header, ctx.headerResult)
       | none => outsideTheRequest (runTrustedHeader base headerText rl)
     if !headerResult.errors.isEmpty then pure headerResult else do
-      if header.state.env.contains req.target.toName then
+      if holdsTarget header.state.env req.target.toName then
         throw <| IO.userError "target already exists in the trusted context; the candidate must add it"
       let (header, expected, snaps) ← match cached with
         | some ctx => pure (ctx.header, ctx.expected, ctx.snaps)

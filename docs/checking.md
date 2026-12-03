@@ -75,7 +75,8 @@ A verdict has `ok`, `errors`, `warnings`, the declarations the candidate added
 `ok` is true when all of these hold:
 
 - the candidate parsed and elaborated without errors;
-- it declared `target`, which neither the imports nor the header had;
+- it declared `target`, which neither the imports nor the header had (a
+  `private theorem` counts: Lean resolves its name in the same text);
 - every declaration it added passed a fresh kernel check, its auxiliary
   declarations included;
 - the target's type is the trusted statement, up to definitional equality and

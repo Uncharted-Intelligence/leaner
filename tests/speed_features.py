@@ -343,6 +343,30 @@ class SpeedFeatures(unittest.TestCase):
             got = batch([wrong, missing, header_target], "--mode", mode)
             self.assertEqual([r["ok"] for r in got], [False] * 3)
 
+    def test_a_private_target_is_bound_as_lean_binds_it(self):
+        # `private theorem proof` adds `proof` under the text's private prefix, and in the same file Lean resolves
+        # `proof` to it (`example : True := @proof` passes, so standard Lean accepts the proof). The pool looked
+        # the name up as written and refused it. A trusted header's private theorem is still no target.
+        good = request("private", "private theorem proof : True := by trivial")
+        nested = dict(request("nested", "namespace N\nprivate theorem proof : True := by trivial\nend N"),
+                      target="N.proof")
+        wrong = request("wrong", "private theorem proof : 1 = 1 := rfl")
+        held = request("held", "theorem other : True := by trivial", header="private theorem proof : True := by trivial")
+        for mode in ("pool", "inline", "fork"):
+            got = {r["id"]: r for r in batch([good, nested, wrong, held], "--mode", mode)}
+            self.assertEqual({i: r["ok"] for i, r in got.items()},
+                             {"private": True, "nested": True, "wrong": False, "held": False}, (mode, got))
+            self.assertIn("already exists", got["held"]["errors"][0], (mode, got["held"]))
+        with tempfile.TemporaryDirectory(prefix="leaner-export-") as directory:
+            terms, delta, statements = (Path(directory, name) for name in ("terms", "delta", "statements"))
+            self.assertTrue(batch([good], "--mode", "pool", "--export-terms", str(terms))[0]["ok"])
+            replayed = batch([], "--mode", "replay", "--export-terms", str(terms))
+            self.assertTrue(replayed and all(r["rejected"] == 0 and r["checked"] > 0 for r in replayed), replayed)
+            got = batch([good], "--mode", "pool", "--export-delta", str(delta), "--export-statements", str(statements),
+                        "--delta-base-id", "base")
+            self.assertTrue(got[0]["ok"], got)
+            self.assertEqual(len(list(statements.iterdir())), 1)
+
     def test_batch_metadata_and_diagnostics(self):
         header = '''run_cmd do
   if (← Lean.Elab.getInfoState).enabled then

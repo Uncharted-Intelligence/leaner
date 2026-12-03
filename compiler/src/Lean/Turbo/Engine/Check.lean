@@ -195,7 +195,7 @@ def replayFile (base : Environment) (path : String) (rl := false) : IO ReplayRes
   let inst ← match challenge.getObjVal? "instance" with
     | .ok (.arr ls) => some <$> IO.ofExcept (ls.toList.mapM decodeLevel)
     | _ => pure none
-  let target := nameOfString target
+  let target := Lean.Turbo.boundTarget env (nameOfString target)
   match env.toKernelEnv.find? target with
   | some (.thmInfo actual) =>
     let inst := inst.getD (params.map mkLevelParam)
@@ -263,10 +263,11 @@ def checkAgainst (cmdState : Command.State) (src : String) (_fileName : String :
       if let some path := deltaPath then
         ExportDelta.exportDelta cmdState.env env names deltaBaseId path
       if let some path := statementPath then
-        let some ci := env.find? target.toName | throw <| IO.userError "missing export target"
+        let bound := Lean.Turbo.boundTarget env target.toName
+        let some ci := env.find? bound | throw <| IO.userError "missing export target"
         let some type := binding.over ci.levelParams | throw (IO.userError
           "the target's universe parameters do not stand one to one for the statement's: no statement export states it")
-        ExportDelta.exportStatement cmdState.env env target.toName type deltaBaseId path
+        ExportDelta.exportStatement cmdState.env env bound type deltaBaseId path
   let exported := result.ok && (← accepted.get)
   if (← accepted.get) && !exported then
     retractExports [exportPath, exportPath.map (· ++ ".challenge.json"), deltaPath, statementPath]
