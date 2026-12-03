@@ -20,8 +20,10 @@ class Server:
     def __init__(self, *args):
         self.scratch = tempfile.TemporaryDirectory(prefix="leaner-speed-")
         self.log = tempfile.TemporaryFile(mode="w+t")
+        # Two workers unless the test asks for another number: the last `--jobs` is the one the pool takes.
+        jobs = [] if "--jobs" in args else ["--jobs", "2"]
         self.proc = subprocess.Popen(
-            [LEAN, "-j2", "--turbo", *args, "--imports", "Lean", "--jobs", "2",
+            [LEAN, "-j2", "--turbo", *args, "--imports", "Lean", *jobs,
              "--scratch", self.scratch.name], stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=self.log, text=True, bufsize=1,
             env=dict(os.environ, LEAN_NUM_THREADS="2"))
