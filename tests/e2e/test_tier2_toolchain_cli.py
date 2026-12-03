@@ -739,6 +739,58 @@ def test_f2_build_version_rejects_unsupported_and_unknown_versions(
         )
 
 
+def test_f2_build_version_dry_run_refuses_a_patch_that_does_not_apply(
+    repo_root: Path, hermetic_env: HermeticEnv, tmp_path: Path, request: pytest.FixtureRequest
+) -> None:
+    # `--dry-run` says whether every patch section applies to the upstream tag. It used to apply nothing and succeed,
+    # so a patch that no longer applied passed it. Upstream's files come from a bare mirror of Lean's tags, as
+    # build-version.sh keeps one in build/cache/lean4.git: this checkout's, or --lean4-mirror's.
+    mirror = Path(request.config.getoption("--lean4-mirror") or repo_root / "build" / "cache" / "lean4.git")
+    has_tag = mirror.is_dir() and subprocess.run(
+        ["git", "-C", str(mirror), "rev-parse", "--verify", "--quiet", "refs/tags/v4.35.0^{commit}"],
+        capture_output=True,
+    ).returncode == 0
+    strict_or_skip(request.config, has_tag, f"no Lean mirror with tag v4.35.0 at {mirror}")
+    root = tmp_path / "repo"
+    (root / "scripts").mkdir(parents=True)
+    shutil.copy2(repo_root / "scripts" / "build-version.sh", root / "scripts")
+    shutil.copy2(repo_root / "lean-versions.json", root)
+    shutil.copytree(repo_root / "patches", root / "patches")
+    manifest = json.loads((root / "patches" / "manifest.json").read_text(encoding="utf-8"))
+    for rel in manifest["additive_paths"]:
+        src, dst = repo_root / rel, root / rel
+        if src.is_dir():
+            shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        else:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+    (root / "build" / "cache").mkdir(parents=True)
+    (root / "build" / "cache" / "lean4.git").symlink_to(mirror.resolve())
+    # The script looks for CMake before anything else; a dry run never runs it.
+    env = hermetic_env.clean_env({"CMAKE": shutil.which("true") or "/usr/bin/true"})
+
+    def dry_run() -> subprocess.CompletedProcess[str]:
+        command = ["bash", str(root / "scripts" / "build-version.sh"), "--dry-run", "--skip-abi", "v4.35.0"]
+        return run_cmd(command, cwd=root, env=env, timeout=300)
+
+    clean = dry_run()
+    assert clean.returncode == 0, clean.stdout + clean.stderr
+    assert "apply to upstream v4.35.0 with --fuzz=0" in clean.stdout, clean.stdout
+
+    # One context line of the first group's patch no longer matches upstream.
+    patch = root / "patches" / manifest["groups"][0]["patch"]
+    lines = patch.read_text(encoding="utf-8").split("\n")
+    target = next(i for i, line in enumerate(lines) if line.startswith(" ") and line.strip())
+    header = next(line for line in reversed(lines[:target]) if line.startswith("diff --git "))
+    rel = header.split()[2].removeprefix("a/")
+    lines[target] += " -- not upstream"
+    patch.write_text("\n".join(lines), encoding="utf-8")
+    broken = dry_run()
+    assert broken.returncode != 0, broken.stdout + broken.stderr
+    assert "do not apply to upstream v4.35.0" in broken.stderr, broken.stderr
+    assert rel in broken.stderr, (rel, broken.stderr)
+
+
 def test_f2_check_sh_rejects_bad_subcommands_and_missing_install_arg(
     repo_root: Path, hermetic_env: HermeticEnv
 ) -> None:
