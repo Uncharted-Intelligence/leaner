@@ -101,7 +101,7 @@ structure Job where
   request : Json
 
 /-- The `.lean` files at `path`: the file itself, or those of a directory and its subdirectories, in
-name order. Directories whose names start with `.`, such as Lake's `.lake`, are skipped. -/
+name order. Files and directories whose names start with `.`, such as Lake's `.lake`, are skipped. -/
 partial def leanFiles (path : System.FilePath) : IO (Array System.FilePath) := do
   unless ← path.isDir do
     return if path.extension == some "lean" then #[path] else #[]

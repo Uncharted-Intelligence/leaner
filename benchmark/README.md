@@ -70,10 +70,10 @@ verdicts as the first, and, with `--stock-cache`, the same as standard Lean.
 
 The corpus holds only correct proofs, so on its own it shows that a checker
 accepts what it should, never that it rejects what it should. `negatives.py`
-derives from it, deterministically for a seed, about 2,350 rows that must not be
-accepted (another theorem's statement or proof, a truncated proof, `sorry`) or
-that `--strict` must refuse (`native_decide`, a declared axiom, `run_tac`,
-`debug.skipKernelTC`, `#eval`), plus unchanged rows. Each row carries a
+derives from it, deterministically for a seed, 2,350 rows: 2,050 that must not
+be accepted (another theorem's statement or proof, a truncated proof, `sorry`)
+or that `--strict` must refuse (`native_decide`, a declared axiom, `run_tac`,
+`debug.skipKernelTC`, `#eval`), and 300 unchanged ones. Each row carries a
 `stock_suffix`, a theorem stating that the target has the trusted statement's
 type, which `compare.py` puts after the proof, in the header's scopes, so that
 standard Lean judges what Leaner judges; the unchanged rows show that the suffix
@@ -83,13 +83,13 @@ changes no verdict.
 python3 benchmark/negatives.py --corpus benchmark/mathlib-10000.jsonl.gz --output negatives.jsonl.gz
 ```
 
-`--set subtle` writes 2,250 rows whose statements differ from the theorem's own
-only slightly, while the proof stays: one more hypothesis, a universe made
-concrete, a numeral or a `<`/`≤` changed, another theorem of the same file's
-statement, a renamed target. They test the statement check where the proof
-still elaborates. It also writes rows that change only binder kinds (explicit to
-implicit, an instance binder to a named implicit one), which state the same
-theorem, so both checkers should accept them.
+`--set subtle` writes 2,250 rows. In 1,650 the statement differs from the
+theorem's own only slightly, while the proof stays: one more hypothesis, a
+universe made concrete, a numeral or a `<`/`≤` changed, another theorem of the
+same file's statement, a renamed target. They test the statement check where the
+proof still elaborates. 500 change only binder kinds (explicit to implicit, an
+instance binder to a named implicit one), which state the same theorem, so both
+checkers should accept them, and 100 are unchanged.
 
 The corpus's rows have been checked by both checkers many times. `neighbors.py`
 derives rows that have not: the theorems Mathlib states next to a corpus row,

@@ -109,7 +109,7 @@ timings, and `raw`, the engine's answer as it came.
 
 | argument | default | meaning |
 |---|---|---|
-| `jobs` | 8 | worker processes, each checking one proof at a time; more than the number of physical cores does not help |
+| `jobs` | 8 | worker processes, each checking one proof at a time; more help up to the number of hardware threads ([running Leaner fast](../docs/performance.md#workers)) |
 | `spares` | `max(2, jobs // 2)` | how many workers may be replaced, after a proof crashes or hangs one, before the run gives up |
 | `heartbeats` | 200000 | elaboration budget per check; 0 is unlimited |
 | `timeout_s` | 60 | wall-clock cap per check; a worker past it is replaced |

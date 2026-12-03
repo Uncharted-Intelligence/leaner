@@ -32,7 +32,8 @@ Each argument is one of:
   declaration through a metaprogram without it is still reported correct, as
   Lean accepts it. `--strict` refuses both: use it for files you did not write.
 - **a folder**: every `.lean` file in it and in its subfolders, in name order.
-  Folders whose name starts with a dot, such as `.lake` and `.git`, are skipped.
+  Files and folders whose names start with a dot, such as `.lake` and `.git`,
+  are skipped.
 - **a `.jsonl` file**: a list of proofs, one JSON object per line, each with the
   statement it must prove (see below).
 
@@ -89,16 +90,17 @@ list's path as you gave it, as in `proofs/a.jsonl:swap`.
 | `--snapshot-in-memory` | off | copy the snapshot image into RAM on load (`check`, `serve`, `tactics`) |
 | `--native-tactics DIR` | none | load a compiled native tactic bundle (`check`, `serve`, `tactics`, `snapshot`; supported on Lean `4.35.0`, falls back to the interpreter on `< 4.35.0`) |
 | `--prebuild-search` | off | prebuild `exact?`/`apply?`/`rw?` indexes before serving, or save them with `snapshot` |
-| `--tactic-lanes N` | 1 | concurrent candidates for `apply_many`, 1..4 (`tactics`) |
+| `--tactic-lanes N` | 1 | concurrent candidates for `apply_many`, 1..4 (`tactics`); more than 1 cannot be combined with `--isolate-tactics` |
 | `--isolate-tactics` | off | run each tactic candidate in a forked process (`tactics`) |
 | `--imports M,...` | `Mathlib` | the modules proof lists and snapshots use; files use their own `import` lines |
 | `--json` | off | write one JSON verdict per proof instead of the report, as [checking.md](checking.md#verdicts) describes; `ok` is Lean's verdict, so a proof with `sorry` has `ok` and `used_sorry` both true |
 | `--quiet` | off | write only the summary |
 
 `leaner check` exits with 0 when every proof is correct, 1 when one is not, and
-2 when it cannot check them: an unknown option, a proof list with a line that is
-not JSON, or imports that cannot be loaded, such as Mathlib outside a project
-that has it.
+2 when it cannot check them: an unknown option, a proof list that does not exist
+or has a line that is not JSON, or imports that cannot be loaded, such as
+Mathlib outside a project that has it. A `.lean` file or folder that does not
+exist is reported as a wrong proof.
 
 ### Finding the imports
 

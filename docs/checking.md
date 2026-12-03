@@ -23,8 +23,10 @@ tactic`, and both take `--strict`. `lean --turbo --help` lists the options of th
 (described below), and `lean --turbo help` those of the pool, the tactic server
 and the other modes. Run the engine (`lean --turbo`, from the matching toolchain
 under `~/.leaner/toolchains/<version>/bin/lean` or `~/.leaner/current/bin/lean`)
-where `leaner` finds the imports, or set `LEAN_PATH` yourself
-(`lake env printenv LEAN_PATH` in a Mathlib project prints it).
+with `LEAN_PATH` set to where the imports are built (`lake env printenv
+LEAN_PATH` in a Mathlib project prints it). Unlike `leaner`, the engine does not
+ask Lake: without `LEAN_PATH` it finds only the toolchain's own modules, such as
+`Lean` and `Std`.
 
 There are three ways to run the engine:
 
@@ -274,7 +276,8 @@ within a second of its timeout ends the server with exit status 124, and its
 states are lost; the Python client restarts it. `--isolate-tactics` runs each
 candidate in a forked process, so that a crash costs the candidate and not the
 server's states. `--tactic-lanes N` (up to 4) runs the candidates of
-`apply_many` concurrently. `drop` releases a state, `reset` all of them, and
+`apply_many` concurrently; more than one lane cannot be combined with
+`--isolate-tactics`. `drop` releases a state, `reset` all of them, and
 `stats` reports the server's counters.
 
 ## Other modes
@@ -291,5 +294,10 @@ server's states. `--tactic-lanes N` (up to 4) runs the candidates of
   over its target's universe parameters. A target more general than its
   statement, whose universes do not stand one to one for the statement's, has
   no such statement, and `--export-statements` refuses it.
-- `lean --turbo regular`, `elaborated` and `graph` validate a single file or
-  term from the command line and exit 0 only if every declaration validated.
+- `lean --turbo regular`, `elaborated` and `graph` validate proofs in three
+  forms: source with tactic proofs, terms in the wire format `--mode encode`
+  writes, and the expression graphs `--mode dag` writes. `regular` and
+  `elaborated` read JSON lines on standard input (`regular --file F --target T
+  --statement S` checks one file against the theorem it must prove), and `graph
+  --graph DIR` reads one graph. Each exits 0 only if every declaration
+  validated.
