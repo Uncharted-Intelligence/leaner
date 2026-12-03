@@ -172,6 +172,41 @@ class SpeedFeatures(unittest.TestCase):
             server.send(request("read"))
             self.assertTrue(server.receive()["ok"])
 
+    def test_a_header_that_does_not_parse_is_refused_without_a_panic(self):
+        # A trusted header is read as the start of a file, imports first. One that does not parse there (a tab
+        # where its first command begins) is refused with Lean's message. Reading the imports of the broken
+        # syntax panicked, and under LEAN_ABORT_ON_PANIC the worker died and left the rest unanswered.
+        rows = [request("tab", header="\topen Nat"), request("spaced", header=" \t-- a note\nopen Nat"),
+                request("plain", header="open Nat")]
+        with tempfile.TemporaryDirectory(prefix="leaner-batch-") as scratch:
+            p = subprocess.run([LEAN, "-j2", "--turbo", "--mode", "pool", "--imports", "Lean", "--jobs", "1",
+                                "--spares", "0", "--scratch", scratch], input="".join(json.dumps(r) + "\n" for r in rows),
+                               text=True, capture_output=True, timeout=60,
+                               env=dict(os.environ, LEAN_NUM_THREADS="2", LEAN_ABORT_ON_PANIC="1"))
+        self.assertNotIn("PANIC", p.stderr)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        got = {r["id"]: r for r in map(json.loads, p.stdout.splitlines())}
+        for i in ("tab", "spaced"):
+            self.assertFalse(got[i]["ok"], got[i])
+            self.assertTrue(any("tabs are not allowed" in e for e in got[i]["errors"]), got[i])
+        self.assertTrue(got["plain"]["ok"], got["plain"])
+
+    def test_imports_that_do_not_parse_are_refused_before_anything_runs(self):
+        # `--imports` names modules separated by commas. A value Lean cannot read as imports panicked before
+        # the refusal, and text after a name was dropped: `Init Lean` imported Init alone and checked.
+        for imports in ("Init.", ".Init", "123", "import", "Init Lean", "Init;Lean"):
+            for mode in (["--mode", "pool", "--jobs", "1", "--spares", "0"], ["elaborated"]):
+                with tempfile.TemporaryDirectory(prefix="leaner-imports-") as scratch:
+                    scratch_arg = ["--scratch", scratch] if mode[0] == "--mode" else []
+                    p = subprocess.run([LEAN, "-j2", "--turbo", *mode, "--imports", imports, *scratch_arg],
+                                       input=json.dumps(request()) + "\n", text=True, capture_output=True,
+                                       timeout=60, env=dict(os.environ, LEAN_NUM_THREADS="2"))
+                where = (imports, mode, p.stderr[-600:])
+                self.assertNotIn("PANIC", p.stderr, where)
+                self.assertNotEqual(p.returncode, 0, where)
+                self.assertIn("failed to import requested modules", p.stderr, where)
+                self.assertEqual(p.stdout.strip(), "", where)
+
     def test_kernel_mode_names_a_verdict_as_the_pool_names_its_request(self):
         term = dict(name="named", kind="theorem", levels=[], type=["const", "True", []],
                     expected_type=["const", "True", []], value=["const", "True.intro", []])

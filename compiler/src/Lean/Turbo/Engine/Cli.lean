@@ -111,6 +111,19 @@ def headerSource (imports : String) : String :=
   let modules := (imports.splitOn ",").map (·.trimAscii.toString) |>.filter (!·.isEmpty)
   (modules.map (fun m => s!"import {m}") |> String.intercalate "\n") ++ "\n"
 
+/-- The header of an import list (`headerSource`, or a module's own header), refused before anything is
+imported when Lean cannot read it, as Lean refuses a file whose header does not parse. Text after the
+last import is refused too: the header ends there, so `--imports "A B"` would import `A` alone. -/
+def readImportHeader (ctx : Parser.InputContext) : IO (HeaderSyntax × MessageLog) := do
+  let (hdr, ps, messages) ← Parser.parseHeader ctx
+  if messages.hasErrors then
+    for m in messages.toList do IO.eprintln (← m.data.toString)
+    throw (IO.userError "failed to import requested modules")
+  let rest := (String.Pos.Raw.extract ctx.inputString ps.pos ctx.endPos).trimAscii.toString
+  unless rest.isEmpty do
+    throw (IO.userError s!"failed to import requested modules: cannot read `{rest}`; separate modules with commas")
+  return (hdr, messages)
+
 /-- The warm imported environment, with the snapshot image it was mapped from, if any. -/
 structure WarmEnv where
   env : Environment
@@ -183,10 +196,12 @@ states. Library-search indexes saved beside an image are installed as well.
 -/
 def warmEnv (imports : String) (snapshot? : Option String := none) (opts : Options := {})
     (leakEnv := true) (snapshotInMemory := false) (headerSource? : Option String := none) : IO WarmEnv := do
+  let inputCtx := Parser.mkInputContext (headerSource?.getD (headerSource imports)) "<header>"
+  let (hdr, messages) ← readImportHeader inputCtx
   if let some file := snapshot? then
     let (env, image?) ← unsafe Lean.Elab.loadIncrHeaderEnv file opts snapshotInMemory
     -- The imports `processHeader` would import for this header, `Init` first.
-    let (requested, _, _) ← Lean.Elab.parseImports (headerSource?.getD (headerSource imports))
+    let requested := headerToImports hdr
     for i in requested do
       if (env.getModuleIdx? i.module).isNone then
         let hint := if i.module == `Lean.Turbo.Engine.Capture then
@@ -197,8 +212,6 @@ def warmEnv (imports : String) (snapshot? : Option String := none) (opts : Optio
       throw <| IO.userError s!"snapshot '{file}' was saved for the imports {importList saved}, not {importList requested}"
     if let some region := image? then loadSearchIndexes file region
     return { env := env.setMainModule .anonymous, image? }
-  let inputCtx := Parser.mkInputContext (headerSource?.getD (headerSource imports)) "<header>"
-  let (hdr, _, messages) ← Parser.parseHeader inputCtx
   let (env, messages) ← processHeader hdr opts messages inputCtx (leakEnv := leakEnv)
   if messages.hasErrors then
     for m in messages.toList do IO.eprintln (← m.data.toString)
@@ -330,7 +343,7 @@ def runElaborated (args : List String) : IO UInt32 := do
   let headerSrc := (cfg.imports.splitOn "," |>.map (fun m => s!"import {m.trimAscii.toString}")
                     |> String.intercalate "\n") ++ "\n"
   let inputCtx := Parser.mkInputContext headerSrc "<header>"
-  let (hdr, _, messages) ← Parser.parseHeader inputCtx
+  let (hdr, messages) ← readImportHeader inputCtx
   let (env, messages) ← Elab.processHeader hdr {} messages inputCtx
   if messages.hasErrors then
     for m in messages.toList do IO.eprintln (← m.data.toString)
@@ -408,7 +421,7 @@ def runGraph (args : List String) : IO UInt32 := do
   let headerSrc := (cfg.imports.splitOn "," |>.map (fun m => s!"import {m.trimAscii.toString}")
                     |> String.intercalate "\n") ++ "\n"
   let inputCtx := Parser.mkInputContext headerSrc "<header>"
-  let (hdr, _, messages) ← Parser.parseHeader inputCtx
+  let (hdr, messages) ← readImportHeader inputCtx
   let (env, messages) ← Elab.processHeader hdr {} messages inputCtx
   if messages.hasErrors then
     for m in messages.toList do IO.eprintln (← m.data.toString)

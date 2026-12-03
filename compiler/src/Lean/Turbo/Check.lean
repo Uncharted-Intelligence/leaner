@@ -271,9 +271,12 @@ private def parseNext (cs : Command.State) (ctx : Parser.InputContext)
 private def headerStart (cs : Command.State) (ctx : Parser.InputContext) :
     IO (Parser.ModuleParserState × MessageLog) := do
   let (header, ps, messages) ← Parser.parseHeader ctx
-  for imp in headerToImports header do
-    unless (cs.env.getModuleIdx? imp.module).isSome do
-      throw <| IO.userError s!"header import `{imp.module}` is not preloaded"
+  -- A header that does not parse (a tab where its first command begins) has no imports to read: Lean
+  -- reports the parse error and reads none, and `headerToImports` panics on syntax that is no header.
+  unless messages.hasErrors do
+    for imp in headerToImports header do
+      unless (cs.env.getModuleIdx? imp.module).isSome do
+        throw <| IO.userError s!"header import `{imp.module}` is not preloaded"
   return (ps, messages)
 
 /-- Lean's message for an `import` that is not at the start of a file. -/
