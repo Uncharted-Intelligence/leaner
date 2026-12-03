@@ -17,12 +17,11 @@ if [[ $(uname -s) == Darwin ]] && command -v brew >/dev/null; then
   done
 fi
 
-# `LEANER_LTO=thin` links the compiler with ThinLTO: 3.1% less checking time on the CI and Mathlib proofs
-# built this way, with no training; the flags reach Lean's own compilation and linking and nothing users
-# compile with it.
 # ThinLTO over the C++ runtime and kernel is the default: 3.1% fewer instructions on the CI proofs for about
-# 30 s more of link work when a C++ file changes. 'thin' extends it to Lean's generated C (another percent, and
-# a link that is long on a small host); 'off' builds as the preset says.
+# 30 s more of link work when a C++ file changes. `LEANER_LTO=thin` extends it to Lean's generated C, with no
+# training: 4.4% less checking time than the default on the Mathlib proofs docs/building.md measures, and a
+# link that is long on a small host. The flags reach Lean's own compilation and linking and nothing users
+# compile with it. 'off' builds as the preset says.
 # Whether this toolchain links ThinLTO objects the way the build does. The C++ objects are LLVM bitcode and
 # Lean links them without `-flto`, so the linker has to read bitcode itself: ld64 on macOS, lld elsewhere.
 # GNU ld refuses them ("member ... in archive is not an object"): without `-flto` clang loads no LLVM plugin.
