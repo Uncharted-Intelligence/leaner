@@ -92,6 +92,31 @@ def test_resident_checker_keeps_an_unread_verdict_out_of_the_next_batch(fake: Pa
         assert [r.ok for r in rc.check([{"cmd": cmd} for cmd in passing])] == [True, True, True]
 
 
+def test_a_cancel_before_the_batch_is_written_still_cancels(fake: Path) -> None:
+    """`cancel` from another thread while `check_unordered` is consumed: the batch is written only after the
+    one before it, left unread, has been read off. A cancel that came first went to the engine, which did not
+    know the id yet and ignored it, and the request ran to its end."""
+    import threading
+    import time
+
+    with resident(fake) as rc:
+        # A batch read halfway: its slow request is still being answered when the next batch is consumed.
+        unread = rc.check_unordered([("fast", "theorem a : 1 = 1 := rfl"), ("slow", "SLOW")])
+        next(unread)
+        del unread
+        verdicts = []
+        consumer = threading.Thread(
+            target=lambda: verdicts.extend(rc.check_unordered([("x", "HOLD")])), daemon=True)
+        consumer.start()
+        time.sleep(0.3)
+        rc.cancel("x")
+        consumer.join(timeout=15)
+        alive = consumer.is_alive()
+    consumer.join(timeout=15)
+    assert not alive, "the cancel was lost: the request was still being checked"
+    assert [(v.id, v.canceled) for v in verdicts] == [("x", True)]
+
+
 def test_resident_checker_restarts_after_the_engine_exits(fake: Path) -> None:
     rc = resident(fake)
     try:

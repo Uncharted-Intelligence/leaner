@@ -308,6 +308,11 @@ class ResidentChecker:
         #: Ids of the last batch sent whose verdicts have not been read. A batch that is not read to its
         #: end leaves them here, and their verdicts in the pipe.
         self._unread: set[str] = set()
+        #: Ids of the batch asked for and not written yet (a batch is written once the one before it, if left
+        #: unread, has been read off), and those of them `cancel` was called for meanwhile: the engine does not
+        #: know them yet, so their cancels are sent right after the batch. Both under `_write_lock`.
+        self._announced: set[str] = set()
+        self._cancel_after_write: set[str] = set()
         #: Batches checked and verdicts returned by this object, for monitoring.
         self.batches = 0
         self.verdicts = 0
@@ -397,9 +402,10 @@ class ResidentChecker:
                 continue
 
     def _exchange_rows(self, rows: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
-        """Send request rows (checks, races) and yield the verdicts, one per row id."""
+        """Send request rows (checks, races) and yield the verdicts, one per row id. The ids are announced
+        at once, before the batch is written, so that a `cancel` of one of them meanwhile is not lost."""
         if not rows:
-            return
+            return iter(())
         ids = [str(r["id"]) for r in rows]
         if len(set(ids)) != len(ids):
             dupes = sorted({i for i in ids if ids.count(i) > 1})
@@ -407,13 +413,24 @@ class ResidentChecker:
                 f"request ids must be unique to match verdicts to requests; repeated: "
                 f"{', '.join(dupes[:5])}"
             )
+        with self._write_lock:
+            self._announced, self._cancel_after_write = set(ids), set()
+        return self._send_and_read(rows, ids)
+
+    def _send_and_read(self, rows: list[dict[str, Any]], ids: list[str]) -> Iterator[dict[str, Any]]:
         self._drain()
         self.start()
         proc = self._proc
         assert proc is not None and proc.stdin is not None and proc.stdout is not None
         payload = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
         try:
-            self._write(payload)
+            with self._write_lock:
+                # Cancels asked for before the engine knew these ids go right after them.
+                payload += "".join(json.dumps({"op": "cancel", "id": rid}) + "\n"
+                                   for rid in ids if rid in self._cancel_after_write)
+                self._announced, self._cancel_after_write = set(), set()
+                proc.stdin.write(payload)
+                proc.stdin.flush()
         except (BrokenPipeError, OSError) as exc:
             self.close()
             raise LeanerError(
@@ -504,10 +521,15 @@ class ResidentChecker:
     def cancel(self, id: str) -> None:
         """Ask the engine to stop the check or race with this id. Its verdict still arrives,
         with `canceled=True`, to whoever is consuming the batch it belongs to; safe to call from
-        another thread while `check_unordered` is being consumed."""
+        another thread while `check_unordered` is being consumed, also before its batch is written."""
+        rid = str(id)
+        with self._write_lock:
+            if rid in self._announced:
+                self._cancel_after_write.add(rid)
+                return
         if not self.running:
             return
-        self._write(json.dumps({"op": "cancel", "id": str(id)}) + "\n")
+        self._write(json.dumps({"op": "cancel", "id": rid}) + "\n")
 
     def warm_up(self, timeout_s: float = 600.0) -> float:
         """Start the engine and run one trivial check through it, so the first

@@ -13,7 +13,11 @@ client actually depends on, and nothing about Lean:
   is not JSON -- the ways the real thing goes wrong;
 * with `--stream` (pool mode) each verdict is written as its request is read,
   and the process stays up until stdin closes; a `cmd` containing `DIE` makes
-  it exit mid-batch, which is what a pool that has lost every worker does.
+  it exit mid-batch, which is what a pool that has lost every worker does. A
+  `cmd` containing `SLOW` is answered after a second, the time a long check
+  takes, and nothing else is read meanwhile; one containing `HOLD` is answered
+  only when a cancel names it (`canceled`), or when stdin closes. A cancel for
+  an id it has not read is ignored, as the engine ignores it.
 
 It also refuses bad arguments with exit 2, like the real binary. With
 `FAKE_LEANER_STARTUP_S` set, batch, pool and tactic modes wait that many seconds
@@ -98,15 +102,28 @@ def parse_args(argv: list[str]) -> dict[str, object]:
 def run_batch(stream: bool = False) -> None:
     time.sleep(float(os.environ.get("FAKE_LEANER_STARTUP_S", "0")))
     out = []
+    held: dict[str, dict[str, object]] = {}
     for line in sys.stdin:
         line = line.strip()
         if not line:
             continue
         req = json.loads(line)
         if stream and req.get("op") == "cancel":
-            continue    # as the engine: stops the request if it is still running, and answers nothing
+            # As the engine: a request still being checked stops and is answered as canceled; the cancel itself
+            # answers nothing.
+            rid = str(req.get("id", "?"))
+            if rid in held:
+                del held[rid]
+                print(json.dumps({"id": rid, "ok": False, "canceled": True, "errors": ["canceled"], "ms": 1}),
+                      flush=True)
+            continue
         cmd = str(req.get("cmd", ""))
         rid = str(req.get("id", "?"))
+        if stream and "HOLD" in cmd:
+            held[rid] = req
+            continue
+        if stream and "SLOW" in cmd:
+            time.sleep(1.0)
         if "GARBAGE" in cmd:
             print("this is not json", flush=True)
             continue
@@ -132,6 +149,9 @@ def run_batch(stream: bool = False) -> None:
             print(json.dumps(row), flush=True)
         else:
             out.append(row)
+    for rid in held:
+        print(json.dumps({"id": rid, "ok": False, "canceled": False, "errors": ["never canceled"], "ms": 1}),
+              flush=True)
     # Completion order, not request order: the client must restore it.
     for row in reversed(out):
         print(json.dumps(row))
