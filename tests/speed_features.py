@@ -390,6 +390,30 @@ class SpeedFeatures(unittest.TestCase):
             self.assertNotIn('"u"', written["reordered"])
             self.assertNotIn('"v"', written["reordered"])
 
+    def test_every_accepted_request_has_exports_of_its_own(self):
+        # Identical requests get one check, and the verdict of the first is reported for the others, but not when
+        # the pool exports: a repeat's verdict then named the first request's files and none were written for it,
+        # so a client that removes an export once it has read the verdict naming it found nothing for the repeat.
+        rows = [request("a"), request("b"), dict(request("c", "theorem proof : 1 = 1 := rfl"), statement="1 = 1")]
+        with tempfile.TemporaryDirectory(prefix="leaner-export-") as directory:
+            terms, delta, statements = (Path(directory, name) for name in ("terms", "delta", "statements"))
+            got = batch(rows, "--mode", "pool", "--export-terms", str(terms), "--export-delta", str(delta),
+                        "--export-statements", str(statements), "--delta-base-id", "base")
+            self.assertEqual({row["id"]: row["ok"] for row in got}, dict(a=True, b=True, c=True), got)
+            for folder in (terms, delta, statements):
+                self.assertEqual(sorted({path.name.split("-")[0] for path in folder.iterdir()}), ["a", "b", "c"])
+            self.assertEqual({row["id"]: Path(row["delta"]).name.split("-")[0] for row in got},
+                             dict(a="a", b="b", c="c"))
+            with Server("--mode", "pool", "--stream", "--export-delta", str(delta), "--delta-base-id",
+                        "base") as server:
+                server.send(request("first"))
+                first = server.receive()
+                Path(first["delta"]).unlink()
+                server.send(request("again"))
+                again = server.receive()
+            self.assertTrue(again["ok"] and Path(again["delta"]).is_file(), again)
+            self.assertTrue(Path(again["delta"]).name.startswith("again-"), again)
+
     def test_exports_follow_the_verdict_of_a_check_that_ran_past_its_deadline(self):
         # Such a check has exported by the time its deadline is looked at, and where its interruption points
         # fall decides whether it is stopped. Stopped, it named its exports and left them for a replay to count.

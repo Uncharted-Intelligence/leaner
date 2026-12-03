@@ -913,6 +913,13 @@ structure BatchPlan where
   order : Array Nat := #[]
   homesOf : Option (Array Nat) := none
 
+/-- Whether the pool writes accepted requests' exports (`--export-terms`, `--export-delta`,
+`--export-statements`). Each request is then checked itself, never given the verdict of an identical one,
+so that its files are its own and are written for it: a client may remove an export once it has read the
+verdict that names it, before a repeat of the same text arrives. -/
+def Config.exports (c : Config) : Bool :=
+  c.mode == .pool && (c.exportDir.isSome || c.deltaDir.isSome || c.statementDir.isSome)
+
 /-- Streaming does not know the batch size, so it takes `--jobs` as given. -/
 def poolLanes (cfg : Config) (streaming : Bool) (size : Nat) : Nat :=
   if streaming then cfg.jobs else min cfg.jobs (max 1 size)
@@ -940,7 +947,7 @@ def readPlanned (cfg : Config) (streaming : Bool) : IO (Array Req × BatchPlan) 
   let pool := cfg.mode == .pool || cfg.mode == .kernel
   let reqs ← readBatch (costed := cfg.mode == .pool) (warnUnknown := cfg.mode != .kernel)
   if !pool || streaming then return (reqs, {})
-  return (reqs, planBatch cfg reqs (poolLanes cfg streaming reqs.size) (cfg.mode == .pool))
+  return (reqs, planBatch cfg reqs (poolLanes cfg streaming reqs.size) (cfg.mode == .pool && !cfg.exports))
 
 /-- Set by a pool whose last worker is gone while it still had requests to check: a batch's requests no worker
 took, or a stream's input, still open. Its process then exits with status 1, a stream's then and there, since
@@ -1307,7 +1314,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     -- input is still open, and leaves once it is closed and drained.
     --
     -- Duplicates and the dispatch order were planned with the batch (`planBatch`).
-    let dedupe := cfg.mode == .pool && !streaming
+    let dedupe := cfg.mode == .pool && !streaming && !cfg.exports
     let firstOf := plan.firstOf
     let dupsOf := plan.dupsOf
     let retryRef ← Lean.Turbo.Engine.Mutex.new ([] : List Nat)
@@ -1454,7 +1461,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
           idIndex.modify (·.insert r.id k)
           -- `some (some text)`: answered before; `some none`: waits on the one being checked;
           -- `none`: this one is checked, as the representative of any repeat.
-          let known ← if cfg.mode != .pool then pure none else
+          let known ← if cfg.mode != .pool || cfg.exports then pure none else
             streamState.atomically (do
               let key := streamKey r
               let s ← get

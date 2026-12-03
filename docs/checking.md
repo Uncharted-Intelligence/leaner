@@ -182,8 +182,11 @@ lean --turbo --mode pool --jobs 16 --imports Mathlib < requests.jsonl > verdicts
 The pool imports once, then forks `--jobs` workers that share the imported
 state, and answers in completion order. Without `--stream` it reads the whole
 input first and plans the batch: identical requests are checked once, and the
-largest requests go first. With `--stream` it dispatches each request as it
-arrives and stays up until its input ends.
+largest requests go first. A pool that writes exports (`--export-terms`,
+`--export-delta`, `--export-statements`) checks every request itself instead,
+batched or streamed, so that each accepted request has export files of its own.
+With `--stream` it dispatches each request as it arrives and stays up until its
+input ends.
 
 A worker that crashes or exceeds `--timeout` seconds is replaced by a spare;
 `--spares N` (default `max(2, jobs / 2)`) is how many replacements a run may use,
