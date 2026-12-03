@@ -477,6 +477,29 @@ class SpeedFeatures(unittest.TestCase):
             self.assertTrue(first["ok"] and first["warnings"], first)
             self.assertEqual(second["warnings"], first["warnings"], kind)
 
+    def test_a_request_that_traces_prints_what_lean_prints(self):
+        # Within one run, an instance search remembers the subproblems that failed, which Lean does not: posed
+        # again on its own, a problem that had failed as a subgoal printed `result none (failed as a subgoal)`
+        # where Lean traces the search, and diagnostics counted the instances it tried once where Lean counts
+        # them twice. A run with a trace or diagnostics on searches again where Lean does.
+        classes = ("class A (α : Type) : Prop\nclass B (α : Type) : Prop\nclass C (α : Type) : Prop\n"
+                   "instance {α : Type} [A α] : B α := ⟨⟩\ninstance {α : Type} [B α] : C α := ⟨⟩\n")
+        search = ("example : True := by\n  first | (have : C Nat := inferInstance; trivial) | skip\n"
+                  "  first | (have : B Nat := inferInstance; trivial) | trivial\n")
+        for options in ("set_option trace.Meta.synthInstance true in\n",
+                        "set_option diagnostics true in\nset_option diagnostics.threshold 0 in\n"):
+            cmd = classes + options + search + "theorem proof : True := trivial\n"
+            got, = batch([request(cmd=cmd)], "--mode", "pool", "--jobs", "1", "--spares", "0")
+            with tempfile.TemporaryDirectory(prefix="leaner-lean-") as scratch:
+                path = Path(scratch, "Probe.lean")
+                path.write_text("import Lean\n" + cmd)
+                p = subprocess.run([LEAN, "--json", str(path)], text=True, capture_output=True, timeout=60)
+            with self.subTest(options=options):
+                self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+                lean = [json.loads(line)["data"] for line in p.stdout.splitlines()]
+                self.assertTrue(got["ok"] and lean, got)
+                self.assertEqual(got["warnings"], lean)
+
     def test_a_library_search_finds_what_it_finds_alone(self):
         # A worker keeps `exact?`'s import tree, which each search expands lazily under its own reducibility
         # settings. A search under `attribute [local irreducible] Ne` stored expansions that hid the lemma from a

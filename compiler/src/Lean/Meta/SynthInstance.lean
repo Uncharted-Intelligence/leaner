@@ -1549,6 +1549,9 @@ free variable or a metavariable in the type of one was assigned since: it rememb
 private def memoContext? (maxResultSize : Nat) : MetaM (Option UInt64) := do
   let opts ← getOptions
   if synthInstance.sharedScope.get opts == 0 then return none
+  -- A remembered failure skips the search that a trace or diagnostics report on, as a shared answer
+  -- does (`sharedScope?`): such a run searches again where Lean does.
+  if opts.hasTrace || (← isDiagnosticsEnabled) then return none
   let ctx ← read
   if ctx.trackZetaDelta || !ctx.zetaDeltaSet.isEmpty || ctx.hasCustomCanUnfoldPredicate then return none
   let options := stateAddr (← sharedCacheOptions opts).value

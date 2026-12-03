@@ -1069,7 +1069,7 @@ index 0e3d57a..b276362 100644
    | .mvar mvarId      => do let mvarType  ← inferMVarType mvarId;  isArrowType mvarType 0
    | .app f ..         => isTypeQuickApp f 1
 diff --git a/src/Lean/Meta/SynthInstance.lean b/src/Lean/Meta/SynthInstance.lean
-index 6a03f99..713b6a0 100644
+index 6a03f99..74cbbd5 100644
 --- a/src/Lean/Meta/SynthInstance.lean
 +++ b/src/Lean/Meta/SynthInstance.lean
 @@ -4,15 +4,22 @@ Released under Apache 2.0 license as described in the file LICENSE.
@@ -1674,7 +1674,7 @@ index 6a03f99..713b6a0 100644
    let some abstResult := abstResult? | return none
    if abstResult.numMVars == 0 && abstResult.paramNames.isEmpty then
      /-
-@@ -937,29 +1258,416 @@ private def applyCachedAbstractResult? (type : Expr) (abstResult? : Option Abstr
+@@ -937,29 +1258,419 @@ private def applyCachedAbstractResult? (type : Expr) (abstResult? : Option Abstr
      the `check` at `applyAbstractResult?`.
      This is an optimization.
      -/
@@ -1985,6 +1985,9 @@ index 6a03f99..713b6a0 100644
 +private def memoContext? (maxResultSize : Nat) : MetaM (Option UInt64) := do
 +  let opts ← getOptions
 +  if synthInstance.sharedScope.get opts == 0 then return none
++  -- A remembered failure skips the search that a trace or diagnostics report on, as a shared answer
++  -- does (`sharedScope?`): such a run searches again where Lean does.
++  if opts.hasTrace || (← isDiagnosticsEnabled) then return none
 +  let ctx ← read
 +  if ctx.trackZetaDelta || !ctx.zetaDeltaSet.isEmpty || ctx.hasCustomCanUnfoldPredicate then return none
 +  let options := stateAddr (← sharedCacheOptions opts).value
@@ -2107,7 +2110,7 @@ index 6a03f99..713b6a0 100644
    let opts ← getOptions
    let maxResultSize := maxResultSize?.getD (synthInstance.maxSize.get opts)
    withTraceNode `Meta.synthInstance
-@@ -974,12 +1682,43 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
+@@ -974,12 +1685,43 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
      match (← get).cache.synthInstance.find? cacheKey with
      | some abstResult? =>
        trace[Meta.synthInstance.cache] "cached: {type}"
@@ -2153,7 +2156,7 @@ index 6a03f99..713b6a0 100644
          match kind with
          | .noMVars =>
            /-
-@@ -1001,14 +1740,37 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
+@@ -1001,14 +1743,37 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
            **Note**: We should remove `preprocessOutParam` from the following line as soon as
            Mathlib refactors `OrderDual`.
            -/
@@ -2195,7 +2198,7 @@ index 6a03f99..713b6a0 100644
  def synthInstance? (type : Expr) (maxResultSize? : Option Nat := none) : MetaM (Option Expr) := do profileitM Exception "typeclass inference" (← getOptions) (decl := type.getAppFn.constName?.getD .anonymous) do
    synthInstanceCore? type maxResultSize?
  
-@@ -1035,6 +1797,7 @@ def synthInstance (type : Expr) (maxResultSize? : Option Nat := none) : MetaM Ex
+@@ -1035,6 +1800,7 @@ def synthInstance (type : Expr) (maxResultSize? : Option Nat := none) : MetaM Ex
  set_option compiler.ignoreBorrowAnnotation true in
  @[export lean_synth_pending]
  private def synthPendingImp (mvarId : MVarId) : MetaM Bool := withIncRecDepth <| mvarId.withContext do
@@ -2203,7 +2206,7 @@ index 6a03f99..713b6a0 100644
    let mvarDecl ← mvarId.getDecl
    match mvarDecl.kind with
    | .syntheticOpaque => return false
-@@ -1079,5 +1842,6 @@ builtin_initialize
+@@ -1079,5 +1845,6 @@ builtin_initialize
    registerTraceClass `Meta.synthInstance.unusedArgs
    registerTraceClass `Meta.synthInstance.newAnswer
    registerTraceClass `Meta.synthInstance.cache
