@@ -216,6 +216,10 @@ class TacticServer:
         self._epoch = 0
         self._seq = 0
         self._lock = threading.RLock()
+        #: Set when the pool that owns this server closes. A standalone server may be closed and
+        #: started again; a pool's server is not, or a search or lease outliving its pool would
+        #: start a process that nothing ever stops.
+        self._retired = False
 
     # ------------------------------------------------------------ lifecycle --
     @property
@@ -252,6 +256,8 @@ class TacticServer:
             self._start_locked()
 
     def _start_locked(self) -> None:
+        if self._retired:
+            raise LeanerError("tactic server pool is closed")
         if self._proc is not None and self._proc.poll() is None:
             return
         if self._proc is not None:
@@ -306,6 +312,12 @@ class TacticServer:
 
     def close(self) -> None:
         with self._lock:
+            self._stop_locked()
+
+    def _retire(self) -> None:
+        """Close for good, because the pool that owns this server has closed."""
+        with self._lock:
+            self._retired = True
             self._stop_locked()
 
     def restart(self) -> None:
@@ -611,6 +623,11 @@ class TacticServer:
             except (LeanerStateAffinityError, LeanerRequestError):
                 # Already gone, or from a dead epoch. Either way, released.
                 pass
+            except LeanerError:
+                if not self._retired:
+                    raise
+                # The pool closed: its processes, and every state in them, are gone.
+                return
 
     def stats(self) -> ServerStats:
         """How many proof states this server has allocated and still holds."""
@@ -803,7 +820,7 @@ class TacticServerPool:
             self._closed = True
             self._room.notify_all()
         for server in self._servers:
-            server.close()
+            server._retire()
 
     def __enter__(self) -> TacticServerPool:
         self.start()

@@ -307,6 +307,10 @@ class AsyncTacticServer:
     def epoch(self) -> int:
         return self._epoch
 
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
     async def start(self) -> None:
         async with self._lock:
             if self._closed:
@@ -323,7 +327,19 @@ class AsyncTacticServer:
 
     async def restart(self) -> None:
         async with self._lock:
+            if self._closed:
+                # A process started now would never be stopped: `close` has already run.
+                raise LeanerError("tactic server is closed")
             await self._hard_restart_unlocked()
+
+    async def _discard(self, epoch: int) -> None:
+        """Replace the process that sent a response the client cannot use. Nothing to do once the
+        server has closed, or once that process is gone already: replacing its successor would
+        throw away other searches' states, and replacing a closed server's would start a process
+        nothing stops."""
+        async with self._lock:
+            if not self._closed and self._epoch == epoch:
+                await self._hard_restart_unlocked()
 
     # ----------------------------------------------------------- operations --
     async def init(self, decl: str, *, preamble: str = "") -> ProofState:
@@ -390,14 +406,14 @@ class AsyncTacticServer:
         response, epoch = await self._call(payload, state=state)
         rows = response.get("results")
         if not isinstance(rows, list) or len(rows) != len(tactics):
-            await self.restart()
+            await self._discard(epoch)
             raise LeanerProtocolError(
                 "apply_many returned the wrong number of results; process restarted"
             )
         out: list[StepResult] = []
         for tactic, row in zip(tactics, rows):
             if not isinstance(row, dict):
-                await self.restart()
+                await self._discard(epoch)
                 raise LeanerProtocolError("apply_many result is not an object")
             if row.get("ok") is True:
                 out.append(StepResult(
@@ -526,12 +542,12 @@ class AsyncTacticServer:
             if not isinstance(reason, str):
                 raise LeanerProtocolError("response has an invalid reason")
         except KeyError as exc:
-            await self.restart()
+            await self._discard(epoch)
             raise LeanerProtocolError(
                 f"state response is missing {exc.args[0]!r}; process restarted"
             ) from exc
         except LeanerProtocolError:
-            await self.restart()
+            await self._discard(epoch)
             raise
         return ProofState(
             server_id=self.server_id,
@@ -721,6 +737,12 @@ class AsyncSearch:
             except (LeanerStateAffinityError, LeanerRequestError,
                     LeanerProtocolError, LeanerTimeout):
                 pass
+            except LeanerError:
+                if not self._server.closed:
+                    raise
+                # The server closed (its pool did) while this search was finishing: its process,
+                # and every state in it, is gone.
+                return
 
     async def __aenter__(self) -> AsyncSearch:
         return self

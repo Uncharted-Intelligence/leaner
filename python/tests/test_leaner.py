@@ -499,7 +499,101 @@ def test_pool_leases_and_searches_exclude_each_other(fake: Path) -> None:
                     pool.lease(timeout=0.2)
 
 
+def test_a_search_or_lease_outliving_its_pool_starts_no_process(fake: Path) -> None:
+    """Closing a pool ends its processes for good. A search closed afterwards has nothing to drop
+    (its states went with the processes), and a lease's server refuses requests: neither may start
+    a process -- with Mathlib, seconds of import and gigabytes -- that nothing would ever stop."""
+    with TacticServerPool(
+        size=2, binary=fake, launcher=(sys.executable,), use_lake_env=False
+    ) as pool:
+        search = pool.search()
+        search.init("theorem t : True := by")
+        leased = pool.lease().__enter__()
+    search.close()
+    with pytest.raises(LeanerError, match="closed"):
+        leased.init("theorem u : True := by")
+    assert [s._proc for s in pool._servers] == [None, None]
+
+
 # ------------------------------------------------------------------- async --
+def test_async_search_finishing_while_its_pool_closes_exits_cleanly(fake: Path) -> None:
+    """A search drops its states as it exits. If the pool closes meanwhile, the states are gone with
+    the process, and leaving `async with pool.search()` must not raise for it."""
+
+    async def go() -> None:
+        def factory(server_id: int):
+            return SubprocessJsonlTransport(
+                (sys.executable, str(fake), "--mode", "tactic"), env=dict(os.environ)
+            )
+
+        pool = AsyncTacticServerPool(size=1, transport_factory=factory)
+        await pool.start()
+        leaving = asyncio.Event()
+
+        async def searcher() -> str:
+            async with pool.search() as s:
+                state = await s.init("theorem t : True := by")
+                await s.apply(state, "simp")
+                await s.apply(state, "simp")
+                leaving.set()
+            return "exited"
+
+        task = asyncio.create_task(searcher())
+        await leaving.wait()
+        await pool.close()
+        assert await task == "exited"
+
+    asyncio.run(go())
+
+
+def test_async_server_closed_during_a_bad_response_starts_no_process() -> None:
+    """A response the client cannot decode makes it replace the process that sent it -- but not
+    after `close`, which has already run and will not run again for a process started now."""
+    from leaner.aio import AsyncTacticServer
+
+    transports: list = []
+
+    class Held:
+        """Answers each request once released, with an envelope but no state."""
+
+        def __init__(self, release: asyncio.Event) -> None:
+            self.release, self.running = release, False
+
+        async def start(self) -> None:
+            self.running = True
+
+        async def request(self, payload, *, timeout_s: float):
+            await self.release.wait()
+            return {"id": payload["id"], "ok": True}
+
+        async def close(self) -> None:
+            self.running = False
+
+    async def go() -> None:
+        release = asyncio.Event()
+
+        def factory(server_id: int) -> Held:
+            transports.append(Held(release))
+            return transports[-1]
+
+        server = AsyncTacticServer(0, factory)
+        await server.start()
+        init = asyncio.create_task(server.init("theorem t : True := by"))
+        await asyncio.sleep(0)  # `init` holds the server, waiting for its response
+        closing = asyncio.create_task(server.close())
+        await asyncio.sleep(0)  # `close` waits for it
+        release.set()
+        with pytest.raises(LeanerProtocolError):
+            await init
+        await closing
+        assert [t.running for t in transports] == [False] * len(transports)
+        with pytest.raises(LeanerError, match="closed"):
+            await server.restart()
+        assert [t.running for t in transports] == [False] * len(transports)
+
+    asyncio.run(go())
+
+
 def test_async_pool_round_trip(fake: Path) -> None:
     async def go() -> None:
         def factory(server_id: int):
