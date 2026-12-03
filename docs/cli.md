@@ -85,7 +85,7 @@ list's path as you gave it, as in `proofs/a.jsonl:swap`.
 | `--stop-at-first-error` | off | stop checking a proof on its first error (`check`, `serve`) |
 | `--block-helpers N` | 0 | fork up to `N` helpers for long proofs' `have`/`calc` blocks (`check`, `serve`) |
 | `--header-cache N` | 0 | cache up to `N` elaborated trusted headers across statements (`check`, `serve`) |
-| `--snapshot FILE` | none | load a pre-saved header snapshot instead of importing (`check`, `serve`, `tactics`) |
+| `--snapshot FILE` | none | load a header snapshot saved for the same imports instead of importing (`check`, `serve`, `tactics`); `check` checks a file or list whose imports differ without it |
 | `--snapshot-in-memory` | off | copy the snapshot image into RAM on load (`check`, `serve`, `tactics`) |
 | `--native-tactics DIR` | none | load a compiled native tactic bundle (`check`, `serve`, `tactics`, `snapshot`; supported on Lean `4.35.0`, falls back to the interpreter on `< 4.35.0`) |
 | `--prebuild-search` | off | prebuild `exact?`/`apply?`/`rw?` indexes before serving, or save them with `snapshot` |
@@ -138,14 +138,19 @@ server](checking.md#the-tactic-server).
 ## `leaner snapshot`
 
 Saves a pre-loaded header snapshot of `--imports` (default `Mathlib`) so later
-`leaner check`, `leaner serve` and `leaner tactics` runs start in a fraction of
-a second with `--snapshot FILE`:
+`leaner check` and `leaner serve` runs with the same imports start in a fraction
+of a second with `--snapshot FILE`:
 
 ```sh
 leaner snapshot mathlib.snap --imports Mathlib
 leaner serve --snapshot mathlib.snap --imports Mathlib
 ```
 
+A snapshot serves only the imports it was saved for: a proof must not see
+modules its imports do not provide. `serve` and `tactics` refuse a snapshot of
+other imports, and `check` checks the files and lists whose imports differ
+without it. The tactic server imports a module of its own as well, so save its
+snapshot with `--tactics` (`leaner snapshot mathlib-tactics.snap --tactics`).
 Pass `--multi-file` for the smaller form that maps existing `.olean` files, or
 `--prebuild-search` to save the `exact?`/`apply?`/`rw?` indexes beside the image.
 

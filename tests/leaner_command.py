@@ -165,6 +165,52 @@ class LeanerCommands(unittest.TestCase):
             self.assertEqual(served.returncode, 0, served.stderr)
             self.assertTrue(json.loads(served.stdout)["ok"], served.stdout)
 
+    def test_a_snapshot_never_widens_the_imports(self):
+        # A snapshot is only a faster way to the imports it was saved for. A file or a proof list whose
+        # imports differ is checked with its own imports: it must not use what they do not provide, and
+        # imports the snapshot lacks still load.
+        with tempfile.TemporaryDirectory(prefix="leaner-snap-") as work:
+            snap = Path(work, "lean.snap")
+            saved = leaner("snapshot", str(snap), "--imports", "Lean", "--multi-file", cwd=work)
+            self.assertEqual(saved.returncode, 0, saved.stdout + saved.stderr)
+            files = {"no_imports.lean": "example : Lean.Json := Lean.Json.null\n",
+                     "init_only.lean": "import Init\nexample : Lean.Json := Lean.Json.null\n",
+                     "with_lean.lean": "import Lean\nexample : Lean.Json := Lean.Json.null\n",
+                     "with_lake.lean": "import Lake\ntheorem z : 1 = 1 := rfl\n"}
+            Path(work, "files").mkdir()
+            for name, text in files.items():
+                Path(work, "files", name).write_text(text)
+            want = {"files/no_imports.lean": False, "files/init_only.lean": False,
+                    "files/with_lean.lean": True, "files/with_lake.lean": True}
+            for extra in ((), ("--snapshot", str(snap))):
+                done = leaner("check", "files", "--json", "--jobs", "2", *extra, cwd=work)
+                got = {v["id"]: v["ok"] for v in map(json.loads, done.stdout.splitlines())}
+                self.assertEqual(got, want, (extra, done.stdout + done.stderr))
+                self.assertEqual(done.returncode, 1, (extra, done.stderr))
+            row = dict(id="json", target="t", statement="1 = 1",
+                       cmd="def x : Lean.Json := .null\ntheorem t : 1 = 1 := rfl")
+            Path(work, "list.jsonl").write_text(json.dumps(row) + "\n")
+            for imports, ok in (("Init", False), ("Lean", True)):
+                done = leaner("check", "list.jsonl", "--imports", imports, "--snapshot", str(snap), "--json",
+                              "--jobs", "1", cwd=work)
+                self.assertEqual([v["ok"] for v in map(json.loads, done.stdout.splitlines())], [ok],
+                                 (imports, done.stdout + done.stderr))
+
+    def test_tactics_take_a_snapshot_saved_for_them(self):
+        # The tactic server imports its own module on top of `--imports`; `leaner snapshot --tactics`
+        # saves a snapshot of both, and one saved for proofs is refused with a hint.
+        with tempfile.TemporaryDirectory(prefix="leaner-snap-") as work:
+            request = json.dumps(dict(id="1", op="init", decl="theorem t : 1 + 1 = 2 := by")) + "\n"
+            for name, extra in (("tactics.snap", ("--tactics",)), ("proofs.snap", ())):
+                saved = leaner("snapshot", name, "--imports", "Init", *extra, cwd=work)
+                self.assertEqual(saved.returncode, 0, saved.stdout + saved.stderr)
+            served = leaner("tactics", "--imports", "Init", "--snapshot", "tactics.snap", cwd=work, stdin=request)
+            self.assertEqual(served.returncode, 0, served.stderr)
+            self.assertIn("goals", json.loads(served.stdout.splitlines()[0]), served.stdout)
+            refused = leaner("tactics", "--imports", "Init", "--snapshot", "proofs.snap", cwd=work, stdin=request)
+            self.assertNotEqual(refused.returncode, 0, refused.stdout)
+            self.assertIn("leaner snapshot FILE --tactics", refused.stderr)
+
     def test_doctor_reports_setup(self):
         done = leaner("doctor")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)

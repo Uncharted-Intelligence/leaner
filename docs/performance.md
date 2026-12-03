@@ -139,7 +139,9 @@ image.
 
 An image is tied to the compiler and the library it was saved with: one whose
 dependencies changed, or that was cut short, is refused. Save it again after
-rebuilding either.
+rebuilding either. It is also tied to its imports: it serves only the imports it
+was saved for, so that a proof sees exactly the modules its imports provide
+(`leaner check` checks files with other imports without it).
 
 ## Compiled tactics
 

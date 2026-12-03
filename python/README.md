@@ -118,7 +118,7 @@ timings, and `raw`, the engine's answer as it came.
 | `stop_at_first_error` | `False` | stop checking a proof on its first error |
 | `block_helpers` | `0` | fork up to N helpers for long proofs' `have`/`calc` blocks |
 | `header_cache` | `None` | cache up to N elaborated trusted headers across statements |
-| `snapshot` | `None` | pre-saved header snapshot file (from `leaner.snapshot(...)`) |
+| `snapshot` | `None` | header snapshot file saved for the same `imports` (from `leaner.snapshot(...)`; a tactic server's with `tactics=True`) |
 | `prebuild_search` | `False` | build the `exact?`/`apply?`/`rw?` indexes once before the workers start |
 
 ## Searching one tactic at a time
@@ -191,7 +191,8 @@ from leaner import build, doctor, lake, snapshot
 doctor(project="~/my-project")                           # check toolchain, PATH, Lake env
 lake("exe", "cache", "get", project="~/my-project")      # any Lake command
 done = build(project="~/my-project")                     # lake build, as `leaner build`
-snapshot("mathlib.snap", project="~/my-project")         # save a fast-start snapshot
+snapshot("mathlib.snap", project="~/my-project")         # save a fast-start snapshot for checks
+snapshot("tactics.snap", tactics=True, project="~/my-project")  # and one for tactic servers
 print(done.returncode)
 ```
 

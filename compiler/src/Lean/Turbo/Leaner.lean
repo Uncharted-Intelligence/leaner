@@ -40,6 +40,7 @@ structure Settings where
   snapshot : Option String := none
   snapshotInMemory : Bool := false
   multiFileSnapshot : Bool := false
+  tacticsSnapshot : Bool := false
   nativeTactics : Option String := none
   prebuildSearch : Bool := false
   tacticLanes : Option Nat := none
@@ -69,6 +70,7 @@ private def parseSettings : List String → Settings → Except String Settings
   | "--stop-at-first-error" :: rest, s => parseSettings rest { s with stopAtFirstError := true }
   | "--snapshot-in-memory" :: rest, s => parseSettings rest { s with snapshotInMemory := true }
   | "--multi-file" :: rest, s => parseSettings rest { s with multiFileSnapshot := true }
+  | "--tactics" :: rest, s => parseSettings rest { s with tacticsSnapshot := true }
   | "--prebuild-search" :: rest, s => parseSettings rest { s with prebuildSearch := true }
   | "--isolate-tactics" :: rest, s => parseSettings rest { s with isolateTactics := true }
   | "--json" :: rest, s => parseSettings rest { s with json := true }
@@ -286,9 +288,9 @@ private def withTempHeaderFile (spec : HeaderSpec) (k : Option System.FilePath �
     finally try IO.FS.removeFile path catch _ => pure ()
 
 /-- Checks `jobs` in one engine pool and passes each verdict, with the engine's line, to `report` as it
-comes; a proof the engine did not answer is reported as wrong, with the engine's last log line. -/
-def runGroup (s : Settings) (spec : HeaderSpec) (files : Bool) (jobs : Array Job)
-    (report : Verdict → String → IO Unit) : IO Unit := do
+comes; returns the ids answered and the engine's last log line. -/
+private def runPool (s : Settings) (spec : HeaderSpec) (files : Bool) (jobs : Array Job)
+    (report : Verdict → String → IO Unit) : IO (Std.HashSet String × String) := do
   withTempHeaderFile spec fun headerFile? => do
     let child ← IO.Process.spawn {
       cmd := (← IO.appPath).toString, args := poolArgs s spec headerFile? files, env := (← environment)
@@ -298,9 +300,23 @@ def runGroup (s : Settings) (spec : HeaderSpec) (files : Bool) (jobs : Array Job
     send stdin jobs
     let seen ← readVerdicts child.stdout s.timeoutS report
     discard child.wait
-    let why := lastLogLine ((← IO.wait log).toOption.getD "")
-    for job in jobs.filter (!seen.contains ·.id) do
-      report { id := job.id, outcome := .wrong, reason := why } ""
+    return (seen, lastLogLine ((← IO.wait log).toOption.getD ""))
+
+/-- Checks `jobs` in one engine pool and passes each verdict, with the engine's line, to `report` as it
+comes; a proof the engine did not answer is reported as wrong, with the engine's last log line.
+
+A snapshot is only a faster way to the imports it was saved for: the engine refuses one saved for other
+imports than the group's, since the proofs would see modules their imports do not provide, and the group
+is then checked without it, as it is when the snapshot cannot be loaded at all. -/
+def runGroup (s : Settings) (spec : HeaderSpec) (files : Bool) (jobs : Array Job)
+    (report : Verdict → String → IO Unit) : IO Unit := do
+  let (seen, why) ← runPool s spec files jobs report
+  let (seen, why) ← if seen.isEmpty && !jobs.isEmpty && s.snapshot.isSome && spec matches .imports _ then do
+      IO.eprintln s!"leaner check: {why}: checking without it"
+      runPool { s with snapshot := none, snapshotInMemory := false } spec files jobs report
+    else pure (seen, why)
+  for job in jobs.filter (!seen.contains ·.id) do
+    report { id := job.id, outcome := .wrong, reason := why } ""
 
 /-! ## `leaner check` -/
 
@@ -408,11 +424,12 @@ def tactics (s : Settings) : IO UInt32 := do
 
 def snapshot (s : Settings) : IO UInt32 := do
   let some file := s.inputs[0]?
-    | do IO.eprintln "leaner snapshot: missing output file\n\nUsage: leaner snapshot FILE [--imports M,...] [--multi-file] [--prebuild-search]"; return 2
+    | do IO.eprintln "leaner snapshot: missing output file\n\nUsage: leaner snapshot FILE [--imports M,...] [--tactics] [--multi-file] [--prebuild-search]"; return 2
   if s.inputs.size > 1 then
     IO.eprintln "leaner snapshot: expected a single output file"; return 2
-  let args := #["-j2", "--turbo", "--mode", "pool", "--imports", s.imports.getD "Mathlib",
-    "--save-snapshot", file]
+  -- The tactic server imports its own module on top of `--imports`, so it needs a snapshot of both.
+  let args := #["-j2", "--turbo", "--mode", if s.tacticsSnapshot then "tactic" else "pool",
+    "--imports", s.imports.getD "Mathlib", "--save-snapshot", file]
     ++ (if s.multiFileSnapshot then #["--multi-file-snapshot"] else #[])
     ++ (if s.prebuildSearch then #["--prebuild-search"] else #[])
     ++ (match s.nativeTactics with | some d => #["--native-tactics", d] | none => #[])
@@ -555,9 +572,11 @@ Options of check, serve, tactics and snapshot:
   --stop-at-first-error   stop checking a proof on its first error (check, serve)
   --block-helpers N       fork up to N helpers for long proofs' have/calc blocks (check, serve)
   --header-cache N        cache up to N elaborated trusted headers across statements (check, serve)
-  --snapshot FILE         load pre-saved header snapshot instead of importing (check, serve, tactics)
+  --snapshot FILE         load a header snapshot saved for the same imports, instead of importing
+                          (check, serve, tactics; check checks other imports without it)
   --snapshot-in-memory    copy snapshot into RAM on load (check, serve, tactics)
   --multi-file            write the smaller multi-file snapshot form (snapshot)
+  --tactics               save the snapshot for `leaner tactics` (snapshot)
   --native-tactics DIR    load a compiled native tactic bundle
   --prebuild-search       prebuild exact?/apply?/rw? indexes before serving (or save with snapshot)
   --tactic-lanes N        concurrent candidates for apply_many, 1..4 (tactics)

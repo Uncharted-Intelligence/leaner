@@ -245,6 +245,7 @@ def snapshot(
     output: str | Path,
     *,
     imports: str = "Mathlib",
+    tactics: bool = False,
     multi_file: bool = False,
     prebuild_search: bool = False,
     native_tactics: str | Path | None = None,
@@ -253,8 +254,13 @@ def snapshot(
     launcher: tuple[str, ...] = (),
     capture: bool = False,
 ) -> subprocess.CompletedProcess[str]:
-    """`leaner snapshot`: save a header snapshot of `imports` to `output` for fast startup."""
+    """`leaner snapshot`: save a header snapshot of `imports` to `output` for fast startup.
+
+    A snapshot serves checks with the same `imports`; with `tactics`, it is saved for tactic servers,
+    which import a module of their own as well."""
     args = ["leaner", "snapshot", os.path.expanduser(os.fspath(output)), "--imports", imports]
+    if tactics:
+        args.append("--tactics")
     if multi_file:
         args.append("--multi-file")
     if prebuild_search:

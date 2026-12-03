@@ -1023,6 +1023,12 @@ class SpeedFeatures(unittest.TestCase):
             missing = self.failed_batch("--imports", "Lean,Lean.Turbo.Engine.Capture",
                                         "--mode", "pool", "--snapshot", snap)
             self.assertIn("does not import Lean.Turbo.Engine.Capture", missing)
+            # And none beyond them: a snapshot of Lean does not serve `--imports Init`, whose proofs
+            # cannot use Lean's declarations.
+            wider = self.failed_batch("--imports", "Init", "--mode", "pool", "--snapshot", snap)
+            self.assertIn("was saved for the imports Init, Lean, not Init", wider)
+            # The same imports in another spelling are the same: a repeated module imports nothing new.
+            self.assertEqual(len(batch(rows, "--imports", "Lean,Init,Lean", "--mode", "pool", "--snapshot", snap)), 3)
             # A dependency rebuilt since the save is refused; its stamps live in the image.
             prelude = Path(LEAN).parent.parent / "lib" / "lean" / "Init" / "Prelude.olean"
             stat = prelude.stat()

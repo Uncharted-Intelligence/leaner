@@ -163,21 +163,38 @@ def loadSearchIndexes (image : String) (region : CompactedRegion) : IO Unit := d
   Lean.Meta.Rewrites.setImportCache indexes.rw?
   IO.eprintln s!"[leaner] loaded the library-search indexes from {file}"
 
+/-- `imports` without repeats, the first of each kept: importing a module again changes nothing. -/
+private def distinctImports (imports : Array Import) : Array Import :=
+  imports.foldl (fun kept i => if kept.contains i then kept else kept.push i) #[]
+
+/-- The modules of `imports`, each once (Lean imports `Init` twice, the second time for `meta` code). -/
+private def importList (imports : Array Import) : String :=
+  ", ".intercalate (imports.foldl (fun ms i => if ms.contains i.module then ms else ms.push i.module) #[]
+    |>.toList.map toString)
+
 /--
 The warm imported environment: the modules of `imports` (comma-separated) through `importModules`,
 or, with `snapshot?`, the environment a header snapshot holds (`--save-snapshot`, or `lean
---incr-header-save`). A snapshot must import every module of `imports`. It is mapped from the
-`.olean` files and Lean libraries it was saved against, which must be unchanged, in a fraction of
-the import time: one `mmap` brings back the module data together with the finished constant maps
-and extension states. Library-search indexes saved beside an image are installed as well.
+--incr-header-save`). A snapshot must have been saved for exactly these imports: one of more
+modules would let a proof use what its imports do not provide. It is mapped from the `.olean` files
+and Lean libraries it was saved against, which must be unchanged, in a fraction of the import time:
+one `mmap` brings back the module data together with the finished constant maps and extension
+states. Library-search indexes saved beside an image are installed as well.
 -/
 def warmEnv (imports : String) (snapshot? : Option String := none) (opts : Options := {})
     (leakEnv := true) (snapshotInMemory := false) (headerSource? : Option String := none) : IO WarmEnv := do
   if let some file := snapshot? then
     let (env, image?) ← unsafe Lean.Elab.loadIncrHeaderEnv file opts snapshotInMemory
-    for m in (imports.splitOn ",").map (·.trimAscii.toString) do
-      if !m.isEmpty && (env.getModuleIdx? m.toName).isNone then
-        throw <| IO.userError s!"snapshot '{file}' does not import {m}"
+    -- The imports `processHeader` would import for this header, `Init` first.
+    let (requested, _, _) ← Lean.Elab.parseImports (headerSource?.getD (headerSource imports))
+    for i in requested do
+      if (env.getModuleIdx? i.module).isNone then
+        let hint := if i.module == `Lean.Turbo.Engine.Capture then
+          ", which the tactic server needs: save one for it with `leaner snapshot FILE --tactics`" else ""
+        throw <| IO.userError s!"snapshot '{file}' does not import {i.module}{hint}"
+    let (saved, requested) := (distinctImports env.header.imports, distinctImports requested)
+    unless saved == requested do
+      throw <| IO.userError s!"snapshot '{file}' was saved for the imports {importList saved}, not {importList requested}"
     if let some region := image? then loadSearchIndexes file region
     return { env := env.setMainModule .anonymous, image? }
   let inputCtx := Parser.mkInputContext (headerSource?.getD (headerSource imports)) "<header>"
