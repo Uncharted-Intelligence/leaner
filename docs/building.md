@@ -165,6 +165,12 @@ the other six show these differences.
 - **Modules.** Leaner's own modules (`Lean.Turbo.*`) are not imported by the
   `Lean` module (`elab/importStructure`).
 
+Build outputs differ in their bytes too: Leaner's `lean` maps each module's
+`.olean` data at other addresses than Lean's, clear of the ranges its memory
+allocator uses, so its `.olean` files differ from Lean's byte for byte, as do
+the hashes Lake records for them. Each toolchain reads the other's files. Within
+Leaner, `lake build` and `lake build --fresh` write the same bytes.
+
 To compare with Lean's behavior, each shortcut can be turned off by setting an
 environment variable to `1`:
 
