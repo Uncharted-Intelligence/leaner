@@ -1649,6 +1649,26 @@ class CancellationTests(unittest.TestCase):
             server.send(request("c"))
             self.assertTrue(server.receive()["ok"])
 
+    def test_a_cancel_reaches_the_latest_request_under_its_id(self):
+        # A cancel looked for its id among the races first, and a race kept its id after it was answered: a
+        # request sent later under the same id could not be cancelled and ran to its end.
+        slow = BUSY.replace("200000000", "30000000")
+        with Server("--mode", "pool", "--stream", "--spares", "0") as server:
+            server.send(dict(id="d", op="race", target="proof", statement="True",
+                             alternatives=["theorem proof : True := by trivial"]))
+            self.assertTrue(server.receive()["ok"])
+            server.send(request("d", slow))
+            time.sleep(0.5)
+            server.send(dict(op="cancel", id="d"))
+            got = server.receive()
+            self.assertEqual((got["id"], got["ok"], got["canceled"]), ("d", False, True), got)
+            # A race sent after that request under the same id is the one a cancel reaches.
+            server.send(dict(id="d", op="race", target="proof", statement="True", alternatives=[slow, slow + " "]))
+            time.sleep(0.5)
+            server.send(dict(op="cancel", id="d"))
+            got = server.receive()
+            self.assertEqual((got["id"], got["canceled"]), ("d", True), got)
+
     def test_a_stopped_check_is_no_answer_for_a_repeat(self):
         """A check that a cancellation or a deadline stopped says nothing of the same request sent again: the
         repeat is checked, whether it comes later, was waiting on the stopped one, or repeats a race's loser."""

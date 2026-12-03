@@ -1447,7 +1447,10 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
               set (gs.push { id, members, pending := members.size })
               return gs.size : Lean.Turbo.Engine.AtomicT (PersistentArray RaceGroup) IO Nat)
             raceOf.modify fun m => members.foldl (fun m k => m.insert k g) m
+            -- An id names its latest race or request: a cancel looks for races first, so each
+            -- registration takes the id from the other map.
             raceIds.modify (·.insert id g)
+            idIndex.modify (·.erase id)
             -- A race exists for parallelism, so the statement's affinity does not apply: the
             -- alternatives go to consecutive lanes.
             let mut i := 0
@@ -1459,6 +1462,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
           let k ← reqsRef.modifyGet fun a => (a.size, a.push (parseReq t a.size))
           let r := (← reqsRef.get).get! k
           idIndex.modify (·.insert r.id k)
+          raceIds.modify (·.erase r.id)
           -- `some (some text)`: answered before; `some none`: waits on the one being checked;
           -- `none`: this one is checked, as the representative of any repeat.
           let known ← if cfg.mode != .pool || cfg.exports then pure none else

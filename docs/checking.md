@@ -210,7 +210,8 @@ A streaming pool also takes:
 
 A race checks its alternatives on different workers at once; the first to pass
 is its verdict (`alternative` names it), and the others are cancelled. `cancel`
-stops a queued or running request, which is answered with `canceled: true`.
+stops a queued or running request, which is answered with `canceled: true`. An
+id sent more than once names the latest request or race sent under it.
 
 | flag | default | meaning |
 |---|---|---|
