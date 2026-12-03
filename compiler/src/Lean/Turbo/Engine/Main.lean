@@ -1452,8 +1452,22 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
             continue
           if op? == some "race" then
             let j := json?.get!
+            -- An `id` that is no string is refused as a plain request's is (`requestId`), under its own text, rather
+            -- than the race being checked and answered under a name the client never sent.
+            if let .ok other := j.getObjVal? "id" then
+              unless (other matches .str _ | .null) do
+                say (failJson other.compress "`id` must be a string")
+                continue
             let id := (j.getObjValAs? String "id").toOption.getD s!"race-{(← reqsRef.get).size}"
-            let alts := (j.getObjValAs? (Array String) "alternatives").toOption.getD #[]
+            -- Kernel mode's lines are terms, and a race's alternatives are proof texts.
+            if cfg.mode == .kernel then
+              say ({ id, ok := false, error := some "`race` takes proof texts: in kernel mode, send each term as a line of its own" : TermResult }).toJson.compress
+              continue
+            let alts? := (j.getObjValAs? (Array String) "alternatives").toOption
+            if alts?.isNone && (j.getObjVal? "alternatives").toOption.isSome then
+              say (failJson id "`alternatives` must be a list of strings")
+              continue
+            let alts := alts?.getD #[]
             if alts.isEmpty then
               say (failJson id "race without alternatives")
               continue

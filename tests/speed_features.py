@@ -2032,6 +2032,35 @@ class CancellationTests(unittest.TestCase):
             server.send(request("c"))
             self.assertTrue(server.receive()["ok"])
 
+    def test_a_race_it_cannot_run_is_refused_under_its_own_id(self):
+        # A race whose `id` was no string was checked and answered as `race-N`, a name the client never sent, where a
+        # plain request is refused under its id's text; a race with an alternative that was no string said it had
+        # none; and in kernel mode, whose lines are terms, every race failed as 'alternative 0: failed'.
+        race = dict(op="race", target="proof", statement="True", alternatives=["theorem proof : True := by trivial"])
+        with Server("--mode", "pool", "--stream", "--spares", "0", "--jobs", "1") as server:
+            server.send(dict(race, id=7))
+            got = server.receive()
+            self.assertEqual((got["id"], got["ok"]), ("7", False), got)
+            self.assertIn("`id` must be a string", got["errors"][0], got)
+            server.send(dict(race, id="mixed", alternatives=["theorem proof : True := by trivial", 5]))
+            got = server.receive()
+            self.assertEqual((got["id"], got["ok"]), ("mixed", False), got)
+            self.assertIn("`alternatives` must be a list of strings", got["errors"][0], got)
+            server.send(dict(race, id="fine"))
+            got = server.receive()
+            self.assertEqual((got["id"], got["ok"], got["alternative"]), ("fine", True, 0), got)
+        good = dict(id="term", name="racedProof", kind="theorem", levels=[], type=["const", "True", []],
+                    expected_type=["const", "True", []], value=["const", "True.intro", []])
+        with tempfile.TemporaryDirectory(prefix="leaner-kernel-") as scratch:
+            p = subprocess.run([LEAN, "-j2", "--turbo", "--imports", "Lean", "--jobs", "1", "--spares", "0",
+                                "--scratch", scratch, "--mode", "kernel", "--stream"],
+                               input=json.dumps(dict(op="race", id="kr", alternatives=[json.dumps(good)])) + "\n"
+                               + json.dumps(good) + "\n", text=True, capture_output=True, timeout=60,
+                               env=dict(os.environ, LEAN_NUM_THREADS="2"))
+        got = {r["id"]: r for r in map(json.loads, p.stdout.splitlines())}
+        self.assertEqual({i: r["ok"] for i, r in got.items()}, {"kr": False, "term": True}, got)
+        self.assertIn("kernel mode", got["kr"]["error"], got)
+
     def test_a_cancel_reaches_the_latest_request_under_its_id(self):
         # A cancel looked for its id among the races first, and a race kept its id after it was answered: a
         # request sent later under the same id could not be cancelled and ran to its end.
