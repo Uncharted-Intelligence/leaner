@@ -107,6 +107,12 @@ Candidates for the same statement share work automatically:
 - the kernel shares the reductions and types of closed terms of the imported
   library across a worker's checks.
 
+Sharing saves time, not heartbeats: a candidate is charged the heartbeats it
+would use on a fresh worker, so whether its `maxHeartbeats` lets it finish does
+not depend on what its worker checked before it. A typeclass answer found for an
+earlier candidate is charged what finding it cost, once per candidate, and the
+unifier's memos start empty for each candidate.
+
 `--header-cache N` keeps the elaboration of up to N identical trusted headers of
 any kind across different statements; it helps when many statements share one
 large header with other commands, and it means a cached header's own side

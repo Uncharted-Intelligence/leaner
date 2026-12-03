@@ -1060,6 +1060,8 @@ def checkPrepared (prepared : PreparedTheorem) (cmd : String)
     (onAccepted : Environment → Array Name → IO Unit := fun _ _ => pure ()) : IO Result := do
   let start ← IO.monoMsNow
   let result ← try
+    -- The candidate starts with the thread's memos empty (see `check`).
+    discard Meta.releaseDefEqFailures
     let run ← ParallelBlocks.request <| runText prepared.state cmd false prepared.rl (snaps? := some prepared.snaps)
     let result ← diagnostics run
     if !result.errors.isEmpty then pure result else do
@@ -1126,6 +1128,8 @@ private def checkProofOfMentioned (prepared : PreparedTheorem) (proof : String)
     let ctx := Parser.mkInputContext proof "<proof>"
     let context : Command.Context := {
       fileName := ctx.fileName, fileMap := ctx.fileMap, snap? := none, cancelTk? := none }
+    -- The proof starts with the thread's memos empty (see `check`).
+    discard Meta.releaseDefEqFailures
     let elaborated ← ParallelBlocks.request ((elaborateProof prepared stx).run context |>.run prepared.state).toIO'
     match elaborated with
     | .error e => pure { errors := #[← exceptionText e] }
@@ -1363,6 +1367,10 @@ def check (base : Command.State) (req : Request) (rl : Bool)
           cacheTrusted key { header, headerResult, expected, snaps }
           pure (header, expected, snaps)
       let (run, result) ← timed (some elabMs) fun _ => do
+        -- The candidate starts with the thread's memos empty, whether its trusted context was elaborated
+        -- just now or kept from an earlier request: what they hold decides how much work, and so how many
+        -- heartbeats, the candidate's elaboration takes.
+        discard Meta.releaseDefEqFailures
         -- When the elaboration is over a block helper leaves, before the validation it has no part in.
         let run ← ParallelBlocks.request <|
           runText (expected.after header.state) req.cmd false rl (snaps? := some snaps)

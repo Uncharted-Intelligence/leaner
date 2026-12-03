@@ -500,6 +500,54 @@ class SpeedFeatures(unittest.TestCase):
                 self.assertTrue(got["ok"] and lean, got)
                 self.assertEqual(got["warnings"], lean)
 
+    def test_a_requests_heartbeats_do_not_depend_on_the_requests_before_it(self):
+        # Requests on one worker share instance answers, and `maxHeartbeats` limits what a command allocates. A
+        # shared answer skipped its search and the search's heartbeats, and keying, finding and keeping answers
+        # cost heartbeats that depend on what the requests before had stored: a theorem rejected alone at its
+        # limit was accepted after a request that had searched one of its problems, and one accepted alone was
+        # rejected after requests with other options, whose answers it keyed and missed. Now the sharing is not
+        # charged, and a request is charged for an answer another request found as for the searches it would
+        # have made alone, once; an answer it found itself costs nothing again, as in Lean's own cache.
+        count = ('open Lean Elab Command in\nelab "hb_count " c:command : command => do\n'
+                 '  let h0 ← IO.getNumHeartbeats\n  elabCommand c\n'
+                 '  logInfo m!"hb {(← IO.getNumHeartbeats) - h0}"\n')
+
+        def theorem(types, limit=None):
+            option = f"set_option maxHeartbeats {limit} in\n" if limit is not None else ""
+            haves = "".join(f"  have : Inhabited ({' × '.join([t] * 40)}) := inferInstance\n" for t in types)
+            return f"{option}theorem proof : True := by\n{haves}  trivial\n"
+
+        def run(*cmds):
+            # One worker answers the requests in order. Distinct texts: the pool answers a repeated request
+            # from its first verdict.
+            rows = [request(str(i), f"-- {i}\n{cmd}") for i, cmd in enumerate(cmds)]
+            got = {r["id"]: r for r in batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "0")}
+            return got[str(len(cmds) - 1)]
+
+        def heartbeats(*before):
+            last = run(*before, count + "hb_count " + theorem(["Nat", "Int"]))
+            self.assertTrue(last["ok"], last)
+            return next(int(w.split()[1]) for w in last["warnings"] if w.startswith("hb "))
+
+        alone = heartbeats()
+        # The first request before stores answers to the theorem's problems; the others, with other options,
+        # store answers that the theorem keys and does not find.
+        afters = {"after a search of its problem": heartbeats(theorem(["Nat"])),
+                  "after other options": heartbeats(theorem(["Nat", "Int"], 1000), theorem(["Nat", "Int"], 2000))}
+        for name, after in afters.items():
+            with self.subTest(name):
+                self.assertLess(abs(after - alone), alone / 50, (alone, after))
+        # And the verdicts at a limit 12% below the theorem's heartbeats, and 4% above.
+        low, high = alone * 88 // 100_000, alone * 104 // 100_000 + 1
+        cases = {"rejected": (low, [theorem(["Nat"], low)]),
+                 "accepted": (high, [theorem(["Nat", "Int"], 1000), theorem(["Nat", "Int"], 2000)])}
+        for name, (limit, before) in cases.items():
+            with self.subTest(name):
+                by_itself = run(theorem(["Nat", "Int"], limit))
+                after = run(*before, theorem(["Nat", "Int"], limit))
+                self.assertEqual(by_itself["ok"], name == "accepted", by_itself)
+                self.assertEqual(after["ok"], by_itself["ok"], after)
+
     def test_a_library_search_finds_what_it_finds_alone(self):
         # A worker keeps `exact?`'s import tree, which each search expands lazily under its own reducibility
         # settings. A search under `attribute [local irreducible] Ne` stored expansions that hid the lemma from a

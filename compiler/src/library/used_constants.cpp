@@ -186,11 +186,24 @@ extern "C" LEAN_EXPORT uint8 lean_turbo_expr_constants_in(b_obj_arg env, b_obj_a
 }
 
 /* Fingerprints are admission hints only. Collisions never supply an equality result;
-   every reused result still passes the full shared-scope key and guards. */
+   every reused result still passes the full shared-scope key and guards.
+
+   The history is the current check's own: which path a comparison takes decides the heartbeats it is
+   charged (a shared result is charged the work stored with it, a comparison run is charged what it does),
+   so a history kept from earlier checks made a check's heartbeats, and whether it stays within
+   `maxHeartbeats`, depend on what the worker checked before it. */
 class defeq_admission_history {
     struct entry { uint64_t fingerprint = 0; uint8_t advice = 0; uint8_t cheap_uses = 0; };
     static constexpr size_t CAPACITY = 8192;
     entry m_entries[CAPACITY];
+    // Set by `lean_turbo_defeq_failures_release`, which runs on the thread before and after each of its
+    // checks: the entries are cleared when the next check first uses them.
+    bool m_stale = false;
+    void sync() {
+        if (LEAN_LIKELY(!m_stale)) return;
+        for (entry & item : m_entries) item = entry();
+        m_stale = false;
+    }
     static constexpr uint64_t MIN_WORK = 1024; // Raw small-allocation heartbeats.
     static uint64_t shape(expr const & e) {
         if (!has_fvar(e)) return hash(e);
@@ -214,7 +227,9 @@ class defeq_admission_history {
         return lean_uint64_mix_hash(lean_uint64_mix_hash(a, b), config) | 1;
     }
 public:
+    void release() { m_stale = true; }
     uint8_t probe(b_obj_arg t, b_obj_arg s, uint64_t config) {
+        sync();
         uint64_t h = fingerprint(t, s, config);
         entry & item = m_entries[(h >> 1) % CAPACITY];
         if (item.fingerprint != h) item = { h, 0, 0 };
@@ -222,6 +237,7 @@ public:
         return item.advice;
     }
     bool note(b_obj_arg t, b_obj_arg s, uint64_t config, uint64_t work) {
+        sync();
         uint64_t h = fingerprint(t, s, config);
         bool worth = work >= MIN_WORK;
         m_entries[(h >> 1) % CAPACITY] = { h, static_cast<uint8_t>(worth ? 2 : 1), 0 };
@@ -269,6 +285,10 @@ private:
     std::vector<entry> m_entries;
     // Fingerprints of the failures seen once. A collision only admits an entry early.
     std::vector<uint64_t> m_seen;
+    // The checks released so far, mixed into the fingerprints: a failure seen in an earlier check is not
+    // admitted at its first sight in this one, which would make what a check stores and is charged for
+    // depend on the checks before it.
+    uint64_t m_epoch = 0;
     // The slots in use, to release them without visiting the whole table.
     std::vector<uint32_t> m_used;
     uint64_t m_generation = compacted_region_generation();
@@ -297,6 +317,7 @@ private:
         uint64_t h = lean_uint64_mix_hash(hash(TO_REF(expr, k.m_t)), hash(TO_REF(expr, k.m_s)));
         h = lean_uint64_mix_hash(h, k.m_config ^ k.m_extra);
         for (object * o : k.m_state) h = lean_uint64_mix_hash(h, reinterpret_cast<uint64_t>(o));
+        h = lean_uint64_mix_hash(h, m_epoch);
         uint64_t & seen = m_seen[h % m_capacity];
         if (seen == h) return true;
         seen = h;
@@ -316,6 +337,7 @@ public:
     void release() {
         for (uint32_t i : m_used) drop(m_entries[i]);
         m_used.clear();
+        m_epoch++;
     }
     bool find(key const & k) {
         abandon_if_regions_freed();
@@ -634,6 +656,8 @@ struct unfoldable_memo {
     void release() {
         for (uint32_t i : m_used) drop(m_entries[i]);
         m_used.clear();
+        // Which neighbour is replaced next is the check's own too.
+        m_next.assign(m_next.size(), 0);
         m_expected = nullptr;
     }
 };
@@ -776,7 +800,8 @@ void initialize_defeq_failure_memo() {
 }
 
 extern "C" LEAN_EXPORT uint8_t lean_turbo_defeq_failures_release() {
-    if (g_defeq_failure_memo_enabled) release_defeq_failure_memo();
+    if (get_defeq_admission_history_tlocal) get_defeq_admission_history_tlocal->release();
+    release_defeq_failure_memo();
     release_shared_terms();
     release_unfoldable_memo();
     return true;

@@ -45,6 +45,28 @@ private unsafe def stateAddrUnsafe {σ : Type} (s : σ) : USize := ptrAddrUnsafe
 @[implemented_by stateAddrUnsafe]
 def stateAddr {σ : Type} (s : σ) : USize := 0
 
+/--
+Runs `x` without counting its allocations as heartbeats, which `maxHeartbeats` limits. How much work
+the sharing machinery does to key, find and keep an answer depends on what the runs before stored,
+so it is not charged; a run that uses an answer another run shared is charged the heartbeats of the
+searches that found it instead, once (`SharedCost`). A run's heartbeats then do not depend on the
+runs before it in the process, as Lean's own `Environment.realizeValue` keeps them from depending on
+which thread realized a value first, and as its incremental elaboration charges a reused step the
+heartbeats it took (`Core.withRestoreOrSaveFull`).
+-/
+@[inline] def withoutHeartbeats {m : Type → Type} {α : Type} [Monad m] [MonadLiftT BaseIO m]
+    [MonadFinally m] (x : m α) : m α := do
+  let start ← (IO.getNumHeartbeats : BaseIO Nat)
+  try x finally (IO.setNumHeartbeats start : BaseIO Unit)
+
+/-- `withoutHeartbeats` for an action that cannot throw, without the closures of `try … finally`: the
+lookups and stores of the sharing machinery run on every comparison and instance problem. -/
+@[inline] def withoutHeartbeatsIO {α : Type} (x : BaseIO α) : BaseIO α := do
+  let start ← IO.getNumHeartbeats
+  let a ← x
+  IO.setNumHeartbeats start
+  return a
+
 @[extern "lean_turbo_expr_scope_fvars"]
 private opaque collectScopeFVars (e : @& Expr) (acc : Array FVarId) : Array FVarId
 
@@ -80,7 +102,7 @@ path. Holding the options keeps their addresses valid. -/
 private builtin_initialize sharedOptionsRef : IO.Ref (Options × Options × Array Options) ← IO.mkRef ({}, {}, #[{}])
 
 /-- The options to key shared answers with: an object equal to `opts`, the same for all equal options. -/
-def sharedCacheOptions (opts : Options) : BaseIO SharedCacheOptions := do
+def sharedCacheOptions (opts : Options) : BaseIO SharedCacheOptions := withoutHeartbeats do
   let (last, repr, reprs) ← sharedOptionsRef.get
   if stateAddr last == stateAddr opts then return ⟨repr⟩
   -- Sets of options stay few: runs differ by the options their commands set.
@@ -118,6 +140,22 @@ structure SharedSynthInstanceKey where
   decls : Array SharedDecl
   deriving BEq, Hashable
 
+/--
+What a run that uses a shared answer is charged, in heartbeats. A search's own steps are counted
+per problem it poses; a problem with metavariables is posed again by every search that needs it,
+while one without is searched once per run, which then finds its outcome kept. So the cost lists
+each problem without metavariables that the search for the answer searched, or used the outcome
+of, directly or through the problems it depended on, with the heartbeats of its own steps and of
+those of the problems with metavariables reached from it; the problem of the answer comes first. A
+run is charged for each problem it has not yet searched or been charged for, as alone it would
+have searched those and found the others kept.
+-/
+structure SharedCost where
+  /-- Each problem's identity (the hash of its key) and its heartbeats, alternating:
+  `#[id₀, h₀, id₁, h₁, …]`. -/
+  members : Array Nat := #[]
+  deriving Inhabited
+
 /-- A shared answer. `depthFree` answers were found without a nested `synthPending` call, the only
 place a search reads its depth, so they hold at every depth and are stored at depth 0. -/
 structure SharedSynthInstanceAnswer where
@@ -129,6 +167,8 @@ structure SharedSynthInstanceAnswer where
   /-- The classes whose local instances the search read, for an outcome shared under those instances;
   for the entry indexing a problem's outcomes, the class sets of the searches recorded for it. -/
   classSets : Array (Array Name) := #[]
+  /-- What a run that uses it is charged. -/
+  cost : SharedCost := {}
 
 /-- Instantiated declaration types and values for one exact metavariable context. Holding both the
 context and original expressions keeps their addresses valid; changing or restoring assignments
@@ -183,8 +223,9 @@ structure SharedSynthInstanceScope where
   the key's hash: the threads of a process elaborating many runs at once then rarely touch the
   same reference, whose `modify` would otherwise make every other reader and writer spin. -/
   shards : Array (IO.Ref (Nat × PersistentHashMap SharedSynthInstanceKey SharedSynthInstanceAnswer))
-  /-- Definitional equalities of closed terms, as `shards`; see `Lean.Meta.ExprDefEq`. -/
-  defEqShards : Array (IO.Ref (Nat × PersistentHashMap SharedDefEqKey Bool))
+  /-- Definitional equalities of closed terms, as `shards`, with the heartbeats of the check that
+  settled each (see `withoutHeartbeats`); see `Lean.Meta.ExprDefEq`. -/
+  defEqShards : Array (IO.Ref (Nat × PersistentHashMap SharedDefEqKey (Bool × Nat)))
   /-- The outcomes of subgoals under the local instances they read, as `shards`; see
   `Lean.Meta.SynthInstance`. -/
   outcomeShards : Array (IO.Ref (Nat × PersistentHashMap SharedSynthInstanceKey SharedSynthInstanceAnswer))
@@ -252,7 +293,7 @@ private def variantScope (id : Nat) (scope : SharedSynthInstanceScope) (env : En
 
 /-- The run's scope: the registered one when its guards hold for the run's environment, otherwise
 the variant for the run's guard states. -/
-def sharedScope? : MetaM (Option SharedSynthInstanceScope) := do
+def sharedScope? : MetaM (Option SharedSynthInstanceScope) := withoutHeartbeats do
   let opts ← getOptions
   let id := synthInstance.sharedScope.get opts
   if id == 0 then return none
@@ -365,7 +406,7 @@ private def sharedSupportEntry? (seeds : Array FVarId) (env? : Option Environmen
 /-- The support of `seeds`: their declarations and, transitively, those of the free variables of
 their types and values, in a canonical order, with the types and values abstracted over the support;
 `none` when a declaration is missing from the context or mentions a metavariable. -/
-def sharedSupport? (seeds : Array FVarId) : MetaM (Option (Array FVarId × Array SharedDecl)) := do
+def sharedSupport? (seeds : Array FVarId) : MetaM (Option (Array FVarId × Array SharedDecl)) := withoutHeartbeats do
   if seeds.isEmpty then return some (#[], #[])
   let some entry ← sharedSupportEntry? seeds none | return none
   return some (entry.support, entry.decls)
@@ -373,7 +414,7 @@ def sharedSupport? (seeds : Array FVarId) : MetaM (Option (Array FVarId × Array
 /-- As `sharedSupport?`, requiring all support constants in `env`. Membership is memoized in the
 existing support entry for the exact owned environment, after local/metavariable validation. -/
 def sharedSupportIn? (env : Environment) (seeds : Array FVarId) :
-    MetaM (Option (Array FVarId × Array SharedDecl)) := do
+    MetaM (Option (Array FVarId × Array SharedDecl)) := withoutHeartbeats do
   if seeds.isEmpty then return some (#[], #[])
   let some entry ← sharedSupportEntry? seeds (some env) | return none
   unless entry.constants?.any (·.2) do return none

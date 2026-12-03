@@ -63,11 +63,14 @@ realizes it in the environment of `c`, the same for all runs of the scope. -/
 private def sharedFunInfo (c : Name) (ls : List Level) (maxArgs? : Option Nat) (k : MetaM FunInfo) : MetaM FunInfo := do
   let some scope ← sharedScope? | k
   unless scope.env.contains c do return ← k
-  let key := (c, ls, maxArgs?, (← read).configKey)
-  if let some info := (← scope.funInfos.get)[key]? then return info
-  let info ← k
-  scope.funInfos.modify fun m => (if m.size < 65536 then m else {}).insert key info
-  return info
+  -- `k` realizes the `FunInfo` in the environment of `c` for no heartbeats (`Environment.realizeValue`),
+  -- so finding it here or keeping it is not charged either (`withoutHeartbeats`).
+  withoutHeartbeats do
+    let key := (c, ls, maxArgs?, (← read).configKey)
+    if let some info := (← scope.funInfos.get)[key]? then return info
+    let info ← k
+    scope.funInfos.modify fun m => (if m.size < 65536 then m else {}).insert key info
+    return info
 
 @[inline] private def checkFunInfoCache (fn : Expr) (maxArgs? : Option Nat) (k : MetaM FunInfo) : MetaM FunInfo := do
   let key ← mkInfoCacheKey fn maxArgs?
