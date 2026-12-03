@@ -253,8 +253,12 @@ private def variantScope (id : Nat) (scope : SharedSynthInstanceScope) (env : En
 /-- The run's scope: the registered one when its guards hold for the run's environment, otherwise
 the variant for the run's guard states. -/
 def sharedScope? : MetaM (Option SharedSynthInstanceScope) := do
-  let id := synthInstance.sharedScope.get (← getOptions)
+  let opts ← getOptions
+  let id := synthInstance.sharedScope.get opts
   if id == 0 then return none
+  -- A shared answer skips the work that a trace or diagnostics report on, so a run with either set
+  -- neither reads nor stores one: it prints what it prints alone, as `#guard_msgs` expects.
+  if opts.hasTrace || (← isDiagnosticsEnabled) then return none
   let ctx ← read
   -- Local caches are reset for these modes. Shared answers must respect the same boundary,
   -- including custom unfolding predicates that cannot be represented by a stable cache key.

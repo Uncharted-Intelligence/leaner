@@ -460,6 +460,23 @@ class SpeedFeatures(unittest.TestCase):
         self.assertIn("stuck problems:", seen)
         self.assertNotIn("LeakProbe", seen)
 
+    def test_a_request_that_traces_prints_what_it_prints_alone(self):
+        # Requests on one worker share the answers to instance problems, and a shared answer skips the search.
+        # A request that traced the search after another one with the same options printed `result … (shared)`
+        # in place of the search, and one with diagnostics on printed no counts: a `#guard_msgs` of either
+        # failed after another request and passed alone. Runs with a trace or diagnostics on share nothing.
+        search = "example : Inhabited (Nat × List Nat) := inferInstance\n"
+        kinds = {"trace": "set_option trace.Meta.synthInstance true in\n" + search,
+                 "diagnostics": "set_option diagnostics true in\nset_option diagnostics.threshold 0 in\n" + search}
+        # Distinct texts: the pool answers a repeated request from its first verdict.
+        rows = [dict(id=f"{kind} {i}", cmd=f"-- {i}\n{body}theorem proof : True := trivial\n",
+                     target="proof", statement="True") for kind, body in kinds.items() for i in ("first", "second")]
+        got = {r["id"]: r for r in batch(rows, "--mode", "pool", "--stream", "--jobs", "1", "--spares", "0")}
+        for kind in kinds:
+            first, second = got[f"{kind} first"], got[f"{kind} second"]
+            self.assertTrue(first["ok"] and first["warnings"], first)
+            self.assertEqual(second["warnings"], first["warnings"], kind)
+
     def test_a_pool_without_a_scratch_directory_makes_its_own(self):
         # In the temporary directory of its user and removed at exit, not under a fixed path in `/tmp`, which
         # belongs to whoever ran first on a shared host.
