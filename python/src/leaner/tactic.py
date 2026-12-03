@@ -620,8 +620,9 @@ class TacticServer:
         for state in states:
             try:
                 self.drop(state)
-            except (LeanerStateAffinityError, LeanerRequestError):
-                # Already gone, or from a dead epoch. Either way, released.
+            except (LeanerStateAffinityError, LeanerRequestError, LeanerProtocolError):
+                # Already gone, from a dead epoch, or the process failed (timed out, died, desynchronised)
+                # and was reset, taking its states with it. Either way, released.
                 pass
             except LeanerError:
                 if not self._retired:
@@ -846,9 +847,13 @@ class _CountedSearch(Search):
 
     def close(self) -> None:
         already = not self._open
-        super().close()
-        if not already:
-            self._pool._release_search(self._index)
+        try:
+            super().close()
+        finally:
+            # Whatever dropping the states did, the search is over: a slot kept here would keep
+            # its server from ever being leased again.
+            if not already:
+                self._pool._release_search(self._index)
 
 
 class _Lease:

@@ -515,6 +515,28 @@ def test_a_search_or_lease_outliving_its_pool_starts_no_process(fake: Path) -> N
     assert [s._proc for s in pool._servers] == [None, None]
 
 
+def test_a_search_whose_server_fails_while_it_closes_is_still_released(fake: Path) -> None:
+    """Closing a search drops its states, best effort: a server that times out or dies meanwhile has
+    lost them anyway. The search must still be released, or its server could never be leased again."""
+    import queue
+    import signal
+
+    with TacticServerPool(
+        size=1, binary=fake, launcher=(sys.executable,), use_lake_env=False, request_timeout_s=0.5
+    ) as pool:
+        search = pool.search()
+        state = search.init("theorem t : True := by")
+        search.apply(state, "simp")
+        os.kill(pool._servers[0]._proc.pid, signal.SIGSTOP)  # the drop will time out
+        search.close()
+        assert pool.live_searches == 0
+        with pool.lease(timeout=5) as server:
+            assert server.init("theorem u : True := by").n_goals == 1
+        with pytest.raises(queue.Empty):
+            with pool.search(), pool.lease(timeout=0.2):
+                pass
+
+
 # ------------------------------------------------------------------- async --
 def test_async_search_finishing_while_its_pool_closes_exits_cleanly(fake: Path) -> None:
     """A search drops its states as it exits. If the pool closes meanwhile, the states are gone with
