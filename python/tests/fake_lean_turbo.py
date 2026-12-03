@@ -322,8 +322,10 @@ def run_leaner(argv: list[str]) -> None:
                 if not importable(module):
                     cannot_import(module)
             with open(path) as handle:
-                lines = [line for line in handle.read().splitlines() if line.strip()]
+                lines = handle.read().splitlines()
             for number, line in enumerate(lines, 1):
+                if not line.strip():
+                    continue
                 try:
                     request = json.loads(line)
                 except json.JSONDecodeError:

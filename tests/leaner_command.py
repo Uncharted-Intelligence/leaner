@@ -134,6 +134,19 @@ class LeanerCommands(unittest.TestCase):
             done = leaner("check", "broken.jsonl", cwd=work)
             self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
             self.assertIn("broken.jsonl:2: not a JSON object", done.stderr)
+            # Lines are numbered as in an editor: blank lines count.
+            Path(work, "spaced.jsonl").write_text('\n\n{"id": "a", "cmd": "theorem a : True := trivial"}\n\nnot json\n')
+            done = leaner("check", "spaced.jsonl", cwd=work)
+            self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+            self.assertIn("spaced.jsonl:5: not a JSON object", done.stderr)
+
+    def test_a_proof_without_an_id_is_named_by_its_line(self):
+        with tempfile.TemporaryDirectory(prefix="leaner-list-") as work:
+            rows = [dict(target="t", statement=s, cmd=f"theorem t : {s} := by decide") for s in ("1 = 1", "2 = 3")]
+            Path(work, "spaced.jsonl").write_text("\n\n" + json.dumps(rows[0]) + "\n\n" + json.dumps(rows[1]) + "\n")
+            done = leaner("check", "spaced.jsonl", "--imports", "Init", "--json", "--jobs", "1", cwd=work)
+            self.assertEqual({v["id"]: v["ok"] for v in map(json.loads, done.stdout.splitlines())},
+                             {"3": True, "5": False}, done.stdout + done.stderr)
 
     def test_module_system_files_are_checked(self):
         with tempfile.TemporaryDirectory(prefix="leaner-mod-") as work:

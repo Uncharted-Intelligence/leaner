@@ -155,12 +155,13 @@ def splitHeader (path text : String) : IO (Except String (HeaderSpec × String))
   let imports := if names.isEmpty then "Init" else ",".intercalate names.toList
   return .ok (.imports imports, blank ++ rest)
 
-/-- The proofs of a `.jsonl` list, under their own ids, or the file's name and line when there are
-several lists. -/
+/-- The proofs of a `.jsonl` list, under their own ids or their line numbers (blank lines count, as in
+an editor), prefixed with the file's name when there are several lists. -/
 def jsonlJobs (path : String) (qualify : Bool) : IO (Array Job) := do
-  let lines := (← IO.FS.lines path).filter (!·.trimAscii.isEmpty)
+  let lines ← IO.FS.lines path
   let mut jobs := #[]
   for h : i in [0:lines.size] do
+    if lines[i].trimAscii.isEmpty then continue
     let request ← IO.ofExcept <| Json.parse lines[i]
       |>.mapError (s!"{path}:{i + 1}: not a JSON object: " ++ ·)
     let id := (request.getObjValAs? String "id").toOption.getD s!"{i + 1}"
