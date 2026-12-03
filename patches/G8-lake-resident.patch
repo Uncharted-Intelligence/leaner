@@ -57,7 +57,7 @@ index 1335a89..6a6cca7 100644
          imports opts trustLevel plugins arts
      pure (env, messages)
 diff --git a/src/lake/Lake/Build/Actions.lean b/src/lake/Lake/Build/Actions.lean
-index 88a4677..574990c 100644
+index 88a4677..4ce1af5 100644
 --- a/src/lake/Lake/Build/Actions.lean
 +++ b/src/lake/Lake/Build/Actions.lean
 @@ -2,6 +2,7 @@
@@ -110,6 +110,37 @@ index 88a4677..574990c 100644
  public def compileO
    (oFile srcFile : FilePath)
    (moreArgs : Array String := #[]) (compiler : FilePath := "cc")
+@@ -134,6 +150,12 @@ public def mkArgs (basePath : FilePath) (args : Array String) : LogIO (Array Str
+     h.putStr s!"\"{arg}\"\n"
+   return #[s!"@{rspFile}"]
+ 
++/-- Whether `ar` is LLVM's archiver, which reads the response files of `mkArgs`. Lean's releases bundle it;
++a toolchain without it leaves Lake the system's `ar`, and the `ar` of macOS takes `@file` for the name of a
++member. -/
++private def isLlvmAr (ar : FilePath) : Bool :=
++  ar.fileStem.any (·.startsWith "llvm-ar")
++
+ public def compileStaticLib
+   (libFile : FilePath) (oFiles : Array FilePath)
+   (ar : FilePath := "ar") (thin := false)
+@@ -141,6 +163,17 @@ public def compileStaticLib
+   createParentDirs libFile
+   -- `ar rcs` does not remove old files from the archive, so it must be deleted first
+   removeFileIfExists libFile
++  if Platform.isOSX && !thin && !isLlvmAr ar then
++    -- As Lake's bootstrap build does (`Lake.Build.Library`): `libtool` reads the files from a list.
++    -- Without dates, the archive is the same bytes on every build, as `llvm-ar` writes it.
++    let filelistPath := libFile.addExtension "filelist"
++    IO.FS.writeFile filelistPath <| oFiles.foldl (fun list file => list ++ file.toString ++ "\n") ""
++    proc {
++      cmd := "libtool"
++      args := #["-static", "-o", libFile.toString, "-filelist", filelistPath.toString]
++      env := #[("ZERO_AR_DATE", some "1")]
++    }
++    return
+   let args := #["rcs"]
+   let args := if thin then args.push "--thin" else args
+   let args := args.push libFile.toString ++ (← mkArgs libFile <| oFiles.map toString)
 diff --git a/src/lake/Lake/Build/Job/Basic.lean b/src/lake/Lake/Build/Job/Basic.lean
 index ec9922e..30f02a6 100644
 --- a/src/lake/Lake/Build/Job/Basic.lean
