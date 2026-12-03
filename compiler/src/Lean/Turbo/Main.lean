@@ -37,6 +37,8 @@ private structure Config where
   candidateSnapshots : Nat := 4
   stopAtFirstError : Bool := false
   headerCache : Nat := 0
+  /-- Share the trusted headers made only of scope commands across statements (`ReuseConfig.scopeHeaders`). -/
+  scopeHeaders : Bool := true
   headerPrefixes : Nat := 0
   singleThreaded : Bool := true
   sharedReductions : Bool := true
@@ -95,6 +97,7 @@ private def parseArgs : List String → Config → Except String Config
   | "--worker" :: rest, cfg => parseArgs rest { cfg with worker := true }
   | "--snapshot-in-memory" :: rest, cfg => parseArgs rest { cfg with snapshotInMemory := true }
   | "--no-shared-instances" :: rest, cfg => parseArgs rest { cfg with sharedInstances := false }
+  | "--no-scope-header-cache" :: rest, cfg => parseArgs rest { cfg with scopeHeaders := false }
   | "--mt-worker" :: rest, cfg => parseArgs rest { cfg with singleThreaded := false }
   | "--no-shared-reductions" :: rest, cfg => parseArgs rest { cfg with sharedReductions := false }
   | flag :: value :: rest, cfg => do parseArgs rest (← option cfg flag value)
@@ -113,6 +116,8 @@ private def help : String :=
   --candidate-snapshots N    recent candidates kept per statement (default 4; 0 disables reuse)\n\
   --header-prefixes N        parsed command checkpoints per cached header (default 0)\n\
   --header-cache N           identical trusted headers retained across statements (default 0)\n\
+  --no-scope-header-cache    elaborate even a header of scope commands (namespace, section, end, open,\n\
+                             variable, universe, set_option) again for each statement\n\
   --block-helpers N          processes forked per candidate to prove its have-blocks alongside the\n\
                              worker (default 0: in order)\n\
   --mt-worker                keep the worker in multi-threaded mode (atomic reference counts)\n\
@@ -254,7 +259,7 @@ private def blocksDir (cfg : Config) : IO System.FilePath :=
   | none => if cfg.blockHelpers > 0 then IO.FS.createTempDir else pure "/tmp"
 
 private def warmState (cfg : Config) (opts : Options) : IO Elab.Command.State := do
-  setReuseConfig { sharedInstances := cfg.sharedInstances, candidateSnapshots := cfg.candidateSnapshots, stopAtFirstError := cfg.stopAtFirstError, headerCache := cfg.headerCache, headerPrefixes := cfg.headerPrefixes }
+  setReuseConfig { sharedInstances := cfg.sharedInstances, candidateSnapshots := cfg.candidateSnapshots, stopAtFirstError := cfg.stopAtFirstError, headerCache := cfg.headerCache, scopeHeaders := cfg.scopeHeaders, headerPrefixes := cfg.headerPrefixes }
   ParallelBlocks.install cfg.blockHelpers (← blocksDir cfg)
   let bundle? ← match cfg.nativeTactics with
     | some directory => Engine.Native.load directory

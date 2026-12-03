@@ -66,6 +66,20 @@ structure Run where
   error : Option String := none
   policy : Option String := none
   exampleEnvs : Array (Environment × Environment) := #[]
+  /-- Every command of the run is a scope command (`isScopeCommand`); read for trusted headers. -/
+  scopeOnly : Bool := true
+
+/-- The commands that change only the scope they are elaborated in: `namespace`, `section`, `end`,
+`open`, `variable`, `universe` and `set_option` (with the same syntax kinds on every supported Lean).
+A trusted header made of them leaves nothing but its state, so elaborating it again from the same state
+gives the same state: the header can be elaborated once for all its statements. Its `variable` binders are
+recorded, not elaborated (`headerBase`), except where Lean elaborates them as the header runs (`variable
+[x]` making an existing variable instance-implicit, or binders checked after the header sets
+`checkVariableBinders`): such trusted binder code then runs once per worker instead of once per statement. -/
+private def isScopeCommand (stx : Syntax) : Bool :=
+  [``Parser.Command.«namespace», ``Parser.Command.«section», ``Parser.Command.«end»,
+   ``Parser.Command.«open», ``Parser.Command.«variable», ``Parser.Command.«universe»,
+   ``Parser.Command.«set_option»].any stx.isOfKind
 
 private def optionName? (stx : Syntax) : Option Name := do
   let .node _ kind args := stx | none
@@ -150,6 +164,10 @@ structure ReuseConfig where
   stopAtFirstError : Bool := false
   /-- Exact trusted headers retained across statements; zero preserves per-statement elaboration. -/
   headerCache : Nat := 0
+  /-- Without `headerCache`, still share the trusted headers made only of scope commands
+  (`isScopeCommand`) across statements: such a header leaves nothing but the state it elaborates
+  to, so sharing it changes nothing a check can observe. -/
+  scopeHeaders : Bool := true
   /-- Parsed command checkpoints kept per cached header; zero disables partial-header reuse. -/
   headerPrefixes : Nat := 0
   /-- Run Lean's linters on every checked command, as `lean` does on a file, and report their warnings. -/
@@ -373,7 +391,8 @@ where
         saved.push { start := ps, stop := next, stx, run := result } else saved
     result := { result with
       messages := run.messages ++ result.messages,
-      exampleEnvs := newExampleEnvs }
+      exampleEnvs := newExampleEnvs
+      scopeOnly := run.scopeOnly && (!header || isScopeCommand stx) }
     if result.error.isSome || (stop && result.messages.hasErrors) then return result
     loop ctx locals next result (index + 1) old?.isSome
 
@@ -414,6 +433,9 @@ private builtin_initialize headerCacheRef : IO.Ref HeaderCache ← IO.mkRef {}
 /-- Release elaborated header checkpoints. Existing prepared theorem handles own their states. -/
 def clearHeaderCache : IO Unit := headerCacheRef.modify fun cache =>
   { generation := cache.generation + 1 }
+
+/-- How many elaborated headers the process keeps for reuse, for tests and diagnostics. -/
+def headerCacheEntries : IO Nat := return (← headerCacheRef.get).entries.size
 
 private unsafe def headerKeyUnsafe (base : Command.State) (text : String) (rl : Bool) : HeaderKey :=
   (ptrAddrUnsafe base, text, rl)
@@ -476,6 +498,10 @@ private def sharingInstances (state : Command.State) (scope? : Option Nat) : Com
     { s with opts }
   { state with scopes }
 
+/-- How many headers of scope commands a process keeps without `--header-cache`. Each holds the state
+after its header, most of it shared with the imports'. -/
+private def scopeHeaderCapacity : Nat := 1024
+
 private builtin_initialize checkHeaderVariables : Bool ←
   return (← IO.getEnv "LEANER_CHECK_HEADER_VARIABLES") == some "1"
 
@@ -519,13 +545,22 @@ private def elaborateTrustedHeader (base : Command.State) (text : String) (rl : 
   return { base, run, result := ← diagnostics run, steps := ← steps.get }
 
 /-- Reuse trusted elaboration in the identical input command state and policy, never proof
-acceptance. Concurrent misses share a promise without holding the cache lock during elaboration. -/
+acceptance. Concurrent misses share a promise without holding the cache lock during elaboration.
+With `--header-cache` any header is kept; without it, only a header of scope commands
+(`ReuseConfig.scopeHeaders`), which leaves nothing but its state, and a request waiting on another's
+elaboration of a header that turns out to be more elaborates its own. -/
 private def runTrustedHeader (base : Command.State) (text : String) (rl : Bool) : IO (Run × Result) := do
   let config ← reuseConfigRef.get
-  let capacity := config.headerCache
-  if capacity == 0 || text.isEmpty then
+  -- With the checks of `LEANER_CHECK_HEADER_VARIABLES`, a header's `variable` binders are
+  -- elaborated, which may run code: no header is shared unless asked for.
+  let automatic := config.headerCache == 0 && config.scopeHeaders && !checkHeaderVariables
+  let capacity := if automatic then scopeHeaderCapacity else config.headerCache
+  let shared (entry : HeaderCheckpoint) := !automatic || entry.run.scopeOnly
+  let alone : IO (Run × Result) := do
     let run := afterHeader (← runText (← headerBase base) text true false rl) config.linters
     return (run, ← diagnostics run)
+  if capacity == 0 || text.isEmpty then
+    return ← alone
   let key := headerKey base text rl
   if let some entry := (← headerCacheRef.get).entries[key]? then
     return (entry.run, entry.result)
@@ -539,8 +574,9 @@ private def runTrustedHeader (base : Command.State) (text : String) (rl : Bool) 
   | .wait pending =>
     let some outcome ← IO.wait pending.result?
       | throw <| IO.userError "header elaboration was abandoned"
-    let entry ← IO.ofExcept outcome
-    return (entry.run, entry.result)
+    match outcome with
+    | .ok entry => if shared entry then return (entry.run, entry.result) else alone
+    | .error e => if automatic then alone else throw e
   | .owner generation =>
     let outcome ← try
       pure (.ok (← elaborateTrustedHeader base text rl key config.headerPrefixes))
@@ -550,7 +586,7 @@ private def runTrustedHeader (base : Command.State) (text : String) (rl : Bool) 
       if cache.generation != generation then return cache
       let cache := { cache with pending := cache.pending.erase key }
       match outcome with
-      | .ok entry => return if entry.result.errors.isEmpty then cache.insert key entry capacity else cache
+      | .ok entry => return if entry.result.errors.isEmpty && shared entry then cache.insert key entry capacity else cache
       | .error _ => return cache
     promise.resolve outcome
     let entry ← IO.ofExcept outcome

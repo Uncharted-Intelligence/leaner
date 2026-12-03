@@ -91,6 +91,14 @@ Candidates for the same statement share work automatically:
 
 - the statement's trusted context (header and statement) is elaborated once per
   worker and kept;
+- a trusted header made only of scope commands (`namespace`, `section`, `end`,
+  `open`, `variable`, `universe`, `set_option`), as every header of the 10,000
+  Mathlib proofs is, is elaborated once per worker for all the statements under
+  it, and a batch sends a header's statements to one worker while they fit in
+  its share of the batch. Such a header leaves nothing but the state it
+  elaborates to, so sharing it changes no answer. On those proofs it saves about
+  3% of the workers' instructions (`--no-scope-header-cache` turns it off for
+  comparisons);
 - closed typeclass problems solved for one candidate are answered for the next
   (`--no-shared-instances` turns this off for comparisons);
 - the elaboration of a candidate's leading commands or tactics that are
@@ -99,9 +107,10 @@ Candidates for the same statement share work automatically:
 - the kernel shares the reductions and types of closed terms of the imported
   library across a worker's checks.
 
-`--header-cache N` keeps the elaboration of up to N identical trusted headers
-across different statements; it helps when many statements share one large
-header, and it means a cached header's own side effects do not run again.
+`--header-cache N` keeps the elaboration of up to N identical trusted headers of
+any kind across different statements; it helps when many statements share one
+large header with other commands, and it means a cached header's own side
+effects do not run again.
 
 ## Faster start
 
@@ -184,6 +193,6 @@ the error lists of rejected candidates under `--stop-at-first-error`.
 ## Switches for comparisons
 
 `--mt-workers`, `--no-shared-instances`, `--no-shared-reductions`,
-`--no-affinity` and `--candidate-snapshots 0` turn off what is on by default, for
-measuring what each brings. `--window N` fixes how many requests a worker is sent
-ahead, which is otherwise adaptive.
+`--no-affinity`, `--no-scope-header-cache` and `--candidate-snapshots 0` turn off
+what is on by default, for measuring what each brings. `--window N` fixes how
+many requests a worker is sent ahead, which is otherwise adaptive.

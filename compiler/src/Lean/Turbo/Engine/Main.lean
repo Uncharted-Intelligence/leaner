@@ -151,6 +151,9 @@ structure Config where
   blockHelpers : Nat := 0
   /-- Exact trusted header checkpoints across statements; disabled by default. -/
   headerCache : Nat := 0
+  /-- Without `headerCache`, still share the trusted headers made only of scope commands across a
+      worker's statements (`Lean.Turbo.ReuseConfig.scopeHeaders`); `--no-scope-header-cache` turns it off. -/
+  scopeHeaders : Bool := true
   /-- Parsed command checkpoints per cached header; disabled by default. -/
   headerPrefixes : Nat := 0
   /-- Forked workers run in the runtime's single-threaded mode: no thread-shared marking, so
@@ -299,6 +302,7 @@ def parseArgs (args : List String) : Except String Config := do
     | "--stream" :: t       => c := { c with stream := true }; rest := t
     | "--linters" :: t      => c := { c with linters := true }; rest := t
     | "--no-shared-instances" :: t => c := { c with sharedInstances := false }; rest := t
+    | "--no-scope-header-cache" :: t => c := { c with scopeHeaders := false }; rest := t
     | "--stop-at-first-error" :: t => c := { c with stopAtFirstError := true }; rest := t
     | "--block-helpers" :: v :: t => c := { c with blockHelpers := ← natArg "--block-helpers" v }; rest := t
     | "--mt-workers" :: t   => c := { c with singleThreadedWorkers := false }; rest := t
@@ -458,7 +462,10 @@ private def pushUnder [BEq α] [Hashable α] (lists : Std.HashMap α (Array Nat)
 candidates share a lane, assigned heaviest statement first to the lane with the least weight so
 far (weight: the requests' sizes, as `batchOrder` orders them); a statement heavier than a lane's
 average share would hold the batch's end on its lane, so its candidates spread over all lanes in
-the batch's order. Returns `none` to queue by hash instead. -/
+the batch's order. With `byHeader` (headers shared between statements), the statements under one
+header share a lane too, so that its worker elaborates the header once, as long as together they fit
+in a lane's share; otherwise each of them is placed on its own. Requests without a header share
+nothing, so they are grouped by statement alone. Returns `none` to queue by hash instead. -/
 def batchHomes (reqs : Array Req) (order : Array Nat) (lanes : Nat) (byHeader := false)
     : Option (Array Nat) := Id.run do
   if lanes ≤ 1 || order.isEmpty then return none
@@ -466,15 +473,29 @@ def batchHomes (reqs : Array Req) (order : Array Nat) (lanes : Nat) (byHeader :=
   let mut groups : Std.HashMap (String × String) (Array Nat) := {}
   for k in order do
     let r := reqs[k]!
-    -- With a header cache, a header's requests share a lane so its worker elaborates it once.
-    let key := (r.header.getD "", if byHeader then "" else r.statement.getD "")
-    groups := pushUnder groups key k
-  let weighed := groups.toArray.map fun (_, ks) => (ks.foldl (fun w k => w + size reqs[k]!) 0, ks)
-  let total := weighed.foldl (fun t (w, _) => t + w) 0
+    groups := pushUnder groups (r.header.getD "", r.statement.getD "") k
+  let statements := groups.toArray.map fun ((header, _), ks) => (header, ks.foldl (fun w k => w + size reqs[k]!) 0, ks)
+  let total := statements.foldl (fun t (_, w, _) => t + w) 0
   let share := total / lanes
+  -- A header's statements as one unit when they fit in a share. Grouped by header alone, a batch without
+  -- a header, or with one header for all its statements, was one group heavier than a share, dealt out
+  -- request by request: each statement's candidates lost their lane.
+  let mut units : Array (Nat × Array Nat) := #[]
+  if byHeader then
+    let mut headers : Std.HashMap String (Nat × Array (Nat × Array Nat)) := {}
+    for (header, w, ks) in statements do
+      if header.isEmpty then units := units.push (w, ks)
+      else headers := headers.alter header fun entry? =>
+        let (hw, members) := entry?.getD (0, #[])
+        some (hw + w, members.push (w, ks))
+    for (_, hw, members) in headers do
+      if hw ≤ share then units := units.push (hw, members.foldl (fun all (_, ks) => all ++ ks) #[])
+      else units := units ++ members
+  else
+    units := statements.map fun (_, w, ks) => (w, ks)
   -- Heaviest first, and groups of one weight by their first request: left without an order between
   -- them, the sort took time by the square of their number.
-  let weighed := weighed.qsort fun a b => a.1 > b.1 || (a.1 == b.1 && a.2[0]! < b.2[0]!)
+  let weighed := units.qsort fun a b => a.1 > b.1 || (a.1 == b.1 && a.2[0]! < b.2[0]!)
   let mut load := Array.replicate lanes 0
   let mut homes := Array.replicate reqs.size 0
   let mut spread := 0
@@ -939,7 +960,7 @@ def planBatch (cfg : Config) (reqs : Array Req) (lanes : Nat) (dedupe : Bool) : 
       | none => plan := { plan with firstOf := plan.firstOf.insert key k }
   let order := (batchOrder cfg reqs).filter fun k => !plan.dup[k]!
   let homes := if cfg.affinity then lanes else 1
-  let homesOf := if cfg.affinity then batchHomes reqs order homes (cfg.headerCache > 0) else none
+  let homesOf := if cfg.affinity then batchHomes reqs order homes (cfg.headerCache > 0 || cfg.scopeHeaders) else none
   return { plan with order, homesOf }
 
 /-- The batch and, for the pool, its plan. -/
@@ -963,7 +984,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     { cfg0 with imports := imports ++ ",Lean.Turbo.Engine.Capture" } else cfg0
   IO.FS.createDirAll cfg.scratch
   Lean.Turbo.setReuseConfig
-    { sharedInstances := cfg.sharedInstances, candidateSnapshots := cfg.candidateSnapshots, stopAtFirstError := cfg.stopAtFirstError, headerCache := cfg.headerCache, headerPrefixes := cfg.headerPrefixes, linters := cfg.linters }
+    { sharedInstances := cfg.sharedInstances, candidateSnapshots := cfg.candidateSnapshots, stopAtFirstError := cfg.stopAtFirstError, headerCache := cfg.headerCache, scopeHeaders := cfg.scopeHeaders, headerPrefixes := cfg.headerPrefixes, linters := cfg.linters }
   Lean.Turbo.ParallelBlocks.install cfg.blockHelpers (cfg.scratch ++ "/blocks")
   if let some d := cfg.exportDir then
     if cfg.mode != .types && cfg.mode != .consts then IO.FS.createDirAll d

@@ -474,6 +474,9 @@ def usage : String :=
   "               [--no-shared-instances] # do not share closed instance answers between a\n" ++
   "                                    # statement's candidates\n" ++
   "               [--header-cache N] # exact trusted headers reused across statements; default 0\n" ++
+  "               [--no-scope-header-cache] # elaborate even a header of scope commands (namespace,\n" ++
+  "                                    # section, end, open, variable, universe, set_option) again\n" ++
+  "                                    # for each statement; by default a worker elaborates it once\n" ++
   "               [--header-prefixes N] # parsed checkpoints per cached header; default 0\n" ++
   "               [--candidate-snapshots N] # recent candidates kept per statement for\n" ++
   "                                    # elaboration reuse (default 4; 0 disables reuse)\n" ++

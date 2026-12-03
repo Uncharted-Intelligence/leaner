@@ -159,6 +159,68 @@ def base : Nat := 7
                 self.assertEqual({r["id"]: r["ok"] for r in answers},
                                  {r["id"]: r["id"] != "wrong" for r in rows})
 
+    SCOPE_HEADERS = [
+        ("namespace Scoped\nuniverse u\nvariable {α : Type u} (xs : List α)\nopen Nat\nsection\nvariable (n : Nat)",
+         "Scoped.t"),
+        ("open Nat\nset_option maxRecDepth 600\nnamespace A\nend A\nnoncomputable section", "t"),
+        ("open NoSuchNamespace", "t"),
+        ('variable (n : Nat)\nvariable (h : n = "zero")', "t"),
+    ]
+    SCOPE_PROOFS = [
+        ("theorem t : 1 + 1 = 2 := by decide", "1 + 1 = 2"),
+        ("theorem t : 1 + 1 = 3 := by decide", "1 + 1 = 3"),
+        ("theorem t (m : Nat) : m + 0 = m := by omega", "∀ m : Nat, m + 0 = m"),
+        ("theorem t : 2 + 2 = 4 := by sorry", "2 + 2 = 4"),
+        ("theorem t : 2 + 2 = 4 := by\n  set_option maxHeartbeats 1000 in decide", "2 + 2 = 4"),
+    ]
+
+    def test_headers_of_scope_commands_are_shared_without_changing_answers(self):
+        # Without --header-cache a worker elaborates a header made only of scope commands once for
+        # all its statements; `--no-scope-header-cache` elaborates it for each, as before. A header
+        # with an error is never kept, and one with a variable's error reports it with each statement.
+        for flags in ((), ("--strict",)):
+            shared, alone = self.server(0, *flags), self.server(0, "--no-scope-header-cache", *flags)
+            for _ in range(2):
+                for header, target in self.SCOPE_HEADERS:
+                    for command, statement in self.SCOPE_PROOFS:
+                        row = {**request(command, statement, header=header), "target": target}
+                        a, b = alone.send(row), shared.send(row)
+                        for field in ("ok", "status", "errors", "warnings", "decls", "axioms", "bad_axioms",
+                                      "used_sorry"):
+                            self.assertEqual(a[field], b[field], (flags, header, command, field, a, b))
+
+    def test_a_header_with_other_commands_still_runs_for_each_statement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "probe"
+            path.write_text("")
+            server = self.server(0)
+            # Scope commands first, then one that has an effect: the header is not shared.
+            header = "open Nat\nnamespace A\nend A\n" + self.probe(path)
+            for n in range(3):
+                self.check(server, header, n)
+            self.assertEqual(path.read_text(), "xxx")
+
+    def test_pool_shares_headers_of_scope_commands_with_the_same_verdicts(self):
+        rows = []
+        for i, (header, target) in enumerate(self.SCOPE_HEADERS):
+            for j, (command, statement) in enumerate(self.SCOPE_PROOFS):
+                for k in range(2):
+                    rows.append({**request(command, statement, header=header), "target": target,
+                                 "id": f"{i}-{j}-{k}"})
+        verdicts = []
+        for flags in ([], ["--no-scope-header-cache"]):
+            with tempfile.TemporaryDirectory() as scratch:
+                run = subprocess.run([LEAN, "-j2", "--turbo", "--mode", "pool", "--imports", "Lean",
+                                      "--jobs", "2", "--spares", "0", "--no-pin", "--scratch", scratch, *flags],
+                                     input="".join(json.dumps(r) + "\n" for r in rows),
+                                     capture_output=True, text=True, env=ENV, timeout=120)
+                self.assertIn(run.returncode, (0, 1), run.stderr)
+                answers = {a["id"]: a for a in map(json.loads, run.stdout.splitlines())}
+                self.assertEqual(set(answers), {r["id"] for r in rows})
+                verdicts.append({i: (a["ok"], a["errors"], a["used_sorry"]) for i, a in answers.items()})
+        self.assertEqual(verdicts[0], verdicts[1])
+        self.assertTrue(verdicts[0]["0-0-0"][0] and not verdicts[0]["0-1-0"][0], verdicts[0])
+
     def test_input_command_state_identity(self):
         run = subprocess.run([LEAN, "--run", str(Path(__file__).with_suffix(".lean"))],
                              capture_output=True, text=True, env=ENV, timeout=90)
