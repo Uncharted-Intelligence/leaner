@@ -214,14 +214,6 @@ def replayFile (base : Environment) (path : String) (rl := false) : IO ReplayRes
   let t1 ← IO.monoNanosNow
   return { file := path, checked := okN, rejected := badN, micros := (t1 - t0) / 1000 }
 
-/-- What `cmd` is for a request that could not be read: a comment starting with this, then the reason. A
-comment, so that the request shares no check and no kept verdict with a readable one of the same text. -/
-def unreadableMark : String := "-- unreadable request: "
-
-/-- Why the request `cmd` stands for could not be read, when it could not. -/
-def unreadable? (cmd : String) : Option String :=
-  if cmd.startsWith unreadableMark then some (cmd.drop unreadableMark.length).toString else none
-
 /-- Whole-proof fast modes share the resident mode's mandatory validation. -/
 def checkAgainst (cmdState : Command.State) (src : String) (_fileName : String := "<check>")
     (collectAx : Bool := true) (kernelBench : Bool := false)
@@ -232,7 +224,6 @@ def checkAgainst (cmdState : Command.State) (src : String) (_fileName : String :
     (header : Option String := none) (strict : Bool := false) : IO CheckResult := do
   if strict && (!collectAx || autoImplicit) then
     return { ok := false, errors := #["--strict requires axiom checking and explicit binders"] }
-  if let some why := unreadable? src then return { ok := false, errors := #[why] }
   let some target := target | return { ok := false, errors := #["missing trusted target"] }
   let some statement := statement | return { ok := false, errors := #["missing trusted statement"] }
   if target.isEmpty || statement.trimAscii.isEmpty then
@@ -287,7 +278,6 @@ def checkAgainst (cmdState : Command.State) (src : String) (_fileName : String :
 /-- A whole file, after its imports, checked as `lean` checks it (`Lean.Turbo.checkFile`): there is no
 target or statement to bind, and a `sorry` anywhere in it, an `example`'s included, is reported. -/
 def checkWholeFile (cmdState : Command.State) (src : String) (strict : Bool) : IO CheckResult := do
-  if let some why := unreadable? src then return { ok := false, errors := #[why] }
   let r ← Lean.Turbo.withCandidateStreams <| Lean.Turbo.checkFile cmdState src strict
   let stub := r.usedSorry || r.axioms.contains "sorryAx"
     || r.warnings.any (fun w => w.endsWith "declaration uses `sorry`" || w.endsWith "declaration uses 'sorry'")

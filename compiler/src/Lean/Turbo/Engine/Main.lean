@@ -392,6 +392,9 @@ structure Req where
   deadlineMs : Option Nat := none
   /-- The original line. Kernel mode decodes its own schema from this. -/
   raw : String := ""
+  /-- Why the pool could not read the request, when it could not: it is answered with this, unchecked. Kept
+  apart from `cmd`, which is candidate text: a candidate may begin with any comment. -/
+  unreadable : Option String := none
   /-- `estimateCost cmd`, when the batch is dispatched expensive-first. -/
   cost : Nat := 0
   deriving Inhabited
@@ -420,22 +423,26 @@ def withId (text id : String) : String :=
 /-- Streamed verdicts kept for repeats; the cache starts over when it is full. -/
 def streamCacheCapacity : Nat := 100000
 
+/-- What makes two streamed requests the same check: candidate, header, statement, target, and, for one the
+pool could not read, why. -/
+abbrev StreamKey := String × String × String × String × Option String
+
 /-- What the pool knows of streamed requests by content: the verdicts of answered ones, the index
 of the representative of each one being checked, and the repeats waiting on that verdict. The maps are
 persistent: the state lives in a reference the lanes share, where a hash map's array is never updated
 in place, and was copied whole for every request. -/
 structure StreamState where
-  answered : PersistentHashMap (String × String × String × String) String := {}
+  answered : PersistentHashMap StreamKey String := {}
   /-- How many verdicts `answered` holds. -/
   kept : Nat := 0
-  inflight : PersistentHashMap (String × String × String × String) Nat := {}
+  inflight : PersistentHashMap StreamKey Nat := {}
   waiting : PersistentHashMap Nat (Array Nat) := {}
 
 /-- The state once request `k`, of content `key`, has the verdict `text`, with the repeats that take that
 verdict. A check that a deadline or a cancellation stopped says nothing of a repeat (`conclusive` false): its
 verdict is not kept, and the first repeat waiting on it, returned last, is to be checked in its place while
 the others wait on that one. -/
-def StreamState.settle (s : StreamState) (key : String × String × String × String) (k : Nat) (text : String)
+def StreamState.settle (s : StreamState) (key : StreamKey) (k : Nat) (text : String)
     (conclusive : Bool) : StreamState × Array Nat × Option Nat :=
   let dups := s.waiting.findD k #[]
   let waiting := s.waiting.erase k
@@ -532,17 +539,19 @@ private def requestId (j : Json) (n : Nat) : String × Option String :=
   | .error _ | .ok .null => (s!"req-{n}", none)
   | .ok other => (other.compress, some "`id` must be a string")
 
-def parseReq (line : String) (n : Nat) : Req :=
+def parseReq (line : String) (n : Nat) (fromPool := false) : Req :=
   -- A number too large to read is refused before Lean's parser reads it (`Lean.Turbo.parseJson`).
-  if let some why := oversizedJsonNumber? line then { id := s!"parse-error-{n}", cmd := unreadableMark ++ why, raw := line } else
+  if let some why := oversizedJsonNumber? line then { id := s!"parse-error-{n}", cmd := "", unreadable := some why, raw := line } else
   match Json.parse line with
-  | .error e => { id := s!"parse-error-{n}", cmd := s!"{unreadableMark}not JSON: {e}", raw := line }
+  | .error e => { id := s!"parse-error-{n}", cmd := "", unreadable := some s!"not JSON: {e}", raw := line }
   | .ok j =>
     let (id, badId) := requestId j n
     match (badId.map Except.error).getD (budgetField? j "deadline_ms") with
-    | .error e => { id, cmd := unreadableMark ++ e, raw := line }
+    | .error e => { id, cmd := "", unreadable := some e, raw := line }
     | .ok deadlineMs =>
       { id, deadlineMs
+        -- Only the pool's own lines to its workers say that a request could not be read.
+        unreadable := if fromPool then (j.getObjValAs? String "unreadable").toOption else none
         cmd := (j.getObjValAs? String "cmd").toOption.getD ""
         header := (j.getObjValAs? String "header").toOption
         statement := (j.getObjValAs? String "statement").toOption
@@ -594,6 +603,7 @@ def termFileFor (cfg : Config) (id : String) : Option String :=
 /-- One request's check, with the exports it asks for: a whole file under `--files`, otherwise a candidate
 bound to its trusted statement. The same in a pool's worker, inline and in a forked child. -/
 def checkRequest (cfg : Config) (warm : Command.State) (r : Req) : IO CheckResult := do
+  if let some why := r.unreadable then return { ok := false, errors := #[why] }
   if cfg.files then
     if r.target.isSome || r.statement.isSome then
       return { ok := false, errors := #["under --files a request is a whole file, without a target or statement"] }
@@ -625,7 +635,7 @@ def answerId (text : String) : Option String :=
 and writes `?` where it finds no string, so several such requests could not be told apart; a request the pool
 could not read is answered with the reason. -/
 private def kernelVerdict (r : Req) (text : String) : String :=
-  match unreadable? r.cmd with
+  match r.unreadable with
   | some why => ({ id := r.id, ok := false, error := some why : TermResult }).toJson.compress
   | none => if (text.splitOn "\"id\":\"?\"").length == 1 then text else withId text r.id
 
@@ -776,7 +786,7 @@ partial def workerLoop (cfg : Config) (warm : Command.State) (reqs : Array Req)
                   catch e => pure { id := "?", ok := false, error := some e.toString : TermResult }
         pure res.toJson.compress
       else
-        let req := parseReq t 0
+        let req := parseReq t 0 (fromPool := true)
         setDeadlineMs (req.deadlineMs.getD cfg.deadlineMs)
         let res ← try checkRequest cfg warm req
                   catch e => pure { ok := false, errors := #[e.toString] : CheckResult }
@@ -931,7 +941,7 @@ def readBatch (costed : Bool) (warnUnknown : Bool := false) : IO (Array Req) := 
 /-- A batch's dispatch, planned while the imports load: the duplicates' representatives (`firstOf`,
 `dupsOf`, `dup`), the dispatch order and each request's lane. -/
 structure BatchPlan where
-  firstOf : Std.HashMap (String × String × String × String × Option Nat) Nat := {}
+  firstOf : Std.HashMap (String × String × String × String × Option Nat × Option String) Nat := {}
   dupsOf : Std.HashMap Nat (Array Nat) := {}
   dup : Array Bool := #[]
   order : Array Nat := #[]
@@ -956,7 +966,7 @@ def planBatch (cfg : Config) (reqs : Array Req) (lanes : Nat) (dedupe : Bool) : 
   if dedupe then
     for k in [0:reqs.size] do
       let r := reqs[k]!
-      let key := (r.cmd, r.header.getD "", r.statement.getD "", r.target.getD "", r.deadlineMs)
+      let key := (r.cmd, r.header.getD "", r.statement.getD "", r.target.getD "", r.deadlineMs, r.unreadable)
       match plan.firstOf[key]? with
       | some j =>
         plan := { plan with dupsOf := pushUnder plan.dupsOf j k, dup := plan.dup.set! k true }
@@ -1354,8 +1364,8 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     let streamHits ← IO.mkRef 0
     -- Whether a stream's input has ended: a pool whose lanes end before it has no worker left.
     let inputEnded ← IO.mkRef false
-    let streamKey : Req → String × String × String × String := fun r =>
-      (r.cmd, r.header.getD "", r.statement.getD "", r.target.getD "")
+    let streamKey : Req → StreamKey := fun r =>
+      (r.cmd, r.header.getD "", r.statement.getD "", r.target.getD "", r.unreadable)
     -- A queue per lane: a request goes to the lane its header and statement hash to, so one
     -- worker prepares the statement and keeps its candidates' snapshots, and a lane whose queue
     -- is empty takes from the others. `tickets` holds one unit per request queued anywhere; a
@@ -1797,7 +1807,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
             -- of it (`kernelVerdict`); its worker is sent an empty object.
             let line := if cfg.mode == .kernel && !streaming then toString k
                         else if cfg.mode == .kernel then
-                          if (unreadable? r.cmd).isNone && r.raw.trimAscii.toString.startsWith "{" then r.raw
+                          if r.unreadable.isNone && r.raw.trimAscii.toString.startsWith "{" then r.raw
                           else "{}"
                         else (Json.mkObj ([("id", .str r.id), ("cmd", .str r.cmd)] ++
                                 (match r.header with
@@ -1811,6 +1821,9 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
                                  | none => []) ++
                                 (match r.deadlineMs with
                                  | some d => [("deadline_ms", Json.num d)]
+                                 | none => []) ++
+                                (match r.unreadable with
+                                 | some why => [("unreadable", Json.str why)]
                                  | none => []))).compress
             let ok ← try hw.putStr (line ++ "\n"); hw.flush; pure true
                      catch _ => pure false

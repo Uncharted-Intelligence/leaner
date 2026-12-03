@@ -172,6 +172,32 @@ class SpeedFeatures(unittest.TestCase):
             server.send(request("read"))
             self.assertTrue(server.receive()["ok"])
 
+    def test_a_candidate_may_begin_with_any_comment(self):
+        # The pool marked a request it could not read by a comment at the start of its `cmd`, and refused any
+        # request whose `cmd` began so: a candidate that begins with that comment was refused unchecked, where
+        # `lean` accepts the file. The reason now travels apart from the candidate's text.
+        cmd = "-- unreadable request: a note\ntheorem proof : True := trivial"
+        rows = [request("noted", cmd), request("plain")]
+        for mode in ("pool", "inline", "fork"):
+            got = {r["id"]: r for r in batch(rows, "--mode", mode)}
+            self.assertEqual({i: r["ok"] for i, r in got.items()}, {"noted": True, "plain": True}, (mode, got))
+        with Server("--mode", "pool", "--stream", "--spares", "0", "--jobs", "1") as server:
+            server.send(request("noted", cmd))
+            self.assertTrue(server.receive()["ok"])
+            # An unreadable line and a readable request with an empty candidate are different checks.
+            server.proc.stdin.write("{not json\n")
+            server.proc.stdin.flush()
+            got = server.receive()
+            self.assertFalse(got["ok"], got)
+            self.assertIn("not JSON", got["errors"][0], got)
+            server.send(dict(id="empty", cmd="", target="proof", statement="True"))
+            got = server.receive()
+            self.assertEqual(got["id"], "empty", got)
+            self.assertNotIn("not JSON", " ".join(got["errors"]), got)
+        with Server("--mode", "pool", "--stream", "--spares", "0", "--jobs", "1", "--files") as server:
+            server.send(dict(id="file", cmd=cmd))
+            self.assertTrue(server.receive()["ok"])
+
     def test_a_number_too_large_to_read_is_refused_and_ends_nothing(self):
         # Lean's JSON parser multiplies a number's exponent out: `1e5000000000` ended the process with an internal panic
         # (`Nat.pow exponent is too big`), so one such number, in any field of one line, ended a pool with every request
