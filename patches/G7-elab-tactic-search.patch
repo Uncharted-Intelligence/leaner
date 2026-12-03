@@ -260,7 +260,7 @@ index 3c1a7aa..e56babf 100644
        else
          pure (none, false)
 diff --git a/src/Lean/Meta/LazyDiscrTree.lean b/src/Lean/Meta/LazyDiscrTree.lean
-index 54e08e1..dcf9696 100644
+index 54e08e1..1e9d74a 100644
 --- a/src/Lean/Meta/LazyDiscrTree.lean
 +++ b/src/Lean/Meta/LazyDiscrTree.lean
 @@ -2,6 +2,7 @@
@@ -280,8 +280,99 @@ index 54e08e1..dcf9696 100644
                let mdata := env.header.moduleData[start]!
                let tree ← loadImportedModule cctx env act d cacheRef tree mname mdata
                go d cacheRef tree (start+1) stop
+@@ -1046,6 +1047,90 @@ def createTreeCtx (ctx : Core.Context) : Core.Context := {
+     diag := getDiag ctx.options
+   }
+ 
++/-! Leaner: import trees in a process that checks many requests. -/
++
++/-- Leaner: set by a process that checks many independent requests against one environment (`lean --turbo`). Lean
++keeps the import tree of `exact?` and `rw?` in a process-global ref, built at the first search and expanded lazily by
++every later search under that search's own settings; in such a process `searchRefs` keeps one request's settings out
++of the tree another request searches. -/
++builtin_initialize sharedImportTreesRef : IO.Ref Bool ← IO.mkRef false
++
++/-- Leaner: whether this process's import trees serve many requests (`sharedImportTreesRef`). -/
++def sharedImportTrees : BaseIO Bool := sharedImportTreesRef.get
++
++/-- Leaner: declares that this process's import trees serve many requests (`sharedImportTreesRef`). -/
++def setSharedImportTrees (on : Bool) : BaseIO Unit := sharedImportTreesRef.set on
++
++/-- Leaner: the bits of a configuration key (`Config.toKey`) that `whnfCore` and unfolding read: `isDefEqStuckEx` (7),
++`iota`, `beta`, `zeta`, `zetaDelta` (12–15), `etaStruct` (17–18), `proj` (19–20), `zetaHave` (21), `zetaUnused` (22) and
++`canUnfoldPredicateConfig` (23). The transparency is the search's own, reducible, and the approximation flags, which
++the elaborator sets, are unification's. -/
++def searchConfigBits (key : UInt64) : UInt64 := key &&& 0xFEF080
++
++/-- Leaner: what the keys of an import tree depend on besides the imported declarations themselves. Building a tree and
++expanding its lazy entries reduce each lemma's statement with `whnfCore` and reducible unfolding, so a key depends on
++the reducibility and class attributes of imported declarations, which a request may change (`attribute [local
++irreducible] f`, `seal f`, a scoped attribute that `open` brings in, `attribute [class] S`), and on the options and
++configuration fields that reduction reads. The recursion limit is left out: Mathlib's whole tree builds without a
++failure at `maxRecDepth 64`. -/
++structure SearchContext where
++  /-- The imported declarations whose reducibility this environment changed, with their status, sorted by name. -/
++  reducibility : Array (Name × ReducibilityStatus) := #[]
++  /-- The imported declarations this environment made classes or gave output parameters, sorted. -/
++  classes : Array Name := #[]
++  smartUnfolding : Bool := smartUnfolding.defValue
++  reducibleClassField : Bool := backward.whnf.reducibleClassField.defValue
++  config : UInt64 := searchConfigBits (Config.toConfigWithKey {}).key
++  /-- A custom unfolding predicate is a function: no two contexts that have one are known to agree. -/
++  custom : Bool := false
++  deriving BEq, Inhabited
++
++/-- Leaner: the context of a search (`SearchContext`), or `none` for the imports' own, in which the engine builds its
++shared trees and in which any request finds in them what a tree of its own would give it. -/
++def searchContext? : MetaM (Option SearchContext) := do
++  let env ← getEnv
++  let imported (n : Name) := (env.getModuleIdxFor? n).isSome
++  let reducibility : Array (Name × ReducibilityStatus) :=
++    SMap.foldStage2 (fun acc n s => if imported n then acc.push (n, s) else acc) #[]
++      (reducibilityExtraExt.getState env)
++  let classState := classExtension.getState env
++  let classes : Array Name :=
++    SMap.foldStage2 (fun acc n _ => if imported n then acc.push n else acc) #[] classState.outParamMap
++  let classes : Array Name := SMap.foldStage2 (fun acc n _ => if imported n && !acc.contains n then acc.push n else acc)
++    classes classState.outLevelParamMap
++  let opts ← getOptions
++  let ctx ← read
++  let context : SearchContext := {
++    reducibility := reducibility.qsort (fun a b => Name.quickLt a.1 b.1)
++    classes := classes.qsort Name.quickLt
++    smartUnfolding := smartUnfolding.get opts
++    reducibleClassField := backward.whnf.reducibleClassField.get opts
++    config := searchConfigBits ctx.configKey
++    custom := ctx.hasCustomCanUnfoldPredicate }
++  return if context == {} then none else some context
++
++/-- Leaner: an import tree and its dropped entries, for searches in one context other than the imports' own. -/
++structure ContextTrees (α : Type) where
++  context : SearchContext
++  tree : IO.Ref (Option (LazyDiscrTree α))
++  dropped : IO.Ref (Option (Array α))
++
++/-- Leaner: the import tree and dropped-entries refs a search uses, given its tactic's process-global ones and a slot
++for other contexts. Outside a process that serves many requests, or in the imports' own context, those are the
++process-global ones, as in Lean. In another context they are the slot's, made anew (and so built by the search, as Lean
++builds a file's tree at its first search) unless the slot holds that context already: a tree that only searches in one
++context ever built and expanded is the tree a fresh search in that context builds. -/
++def searchRefs (tree : IO.Ref (Option (LazyDiscrTree α))) (dropped : IO.Ref (Option (Array α)))
++    (slot : IO.Ref (Option (ContextTrees α))) :
++    MetaM (IO.Ref (Option (LazyDiscrTree α)) × IO.Ref (Option (Array α))) := do
++  unless ← sharedImportTrees do return (tree, dropped)
++  let some context ← searchContext? | return (tree, dropped)
++  if let some s ← slot.get then
++    if s.context == context && !context.custom then return (s.tree, s.dropped)
++  let s : ContextTrees α := { context, tree := ← IO.mkRef none, dropped := ← IO.mkRef none }
++  slot.set (some s)
++  return (s.tree, s.dropped)
++
+ def findImportMatches
+       (ref : IO.Ref (Option (LazyDiscrTree α)))
+       (addEntry : Name → AsyncConstantInfo → MetaM (Array (InitEntry α)))
 diff --git a/src/Lean/Meta/Tactic/LibrarySearch.lean b/src/Lean/Meta/Tactic/LibrarySearch.lean
-index 2296198..052cb30 100644
+index 2296198..216d8b0 100644
 --- a/src/Lean/Meta/Tactic/LibrarySearch.lean
 +++ b/src/Lean/Meta/Tactic/LibrarySearch.lean
 @@ -2,6 +2,7 @@
@@ -336,7 +427,7 @@ index 2296198..052cb30 100644
  
  /--
  A "modifier" for a declaration.
-@@ -182,6 +191,18 @@ private def constantsPerImportTask : Nat := 6500
+@@ -182,9 +191,33 @@ private def constantsPerImportTask : Nat := 6500
  private builtin_initialize starLemmasExt : IO.Ref (Option (Array (Name × DeclMod))) ←
    IO.mkRef .none
  
@@ -352,10 +443,49 @@ index 2296198..052cb30 100644
 +  ext.set tree?
 +  starLemmasExt.set starLemmas?
 +
++/-- Leaner: the import tree and star-indexed lemmas of searches in another context than the imports' own, in a process
++whose import trees serve many requests (`LazyDiscrTree.searchRefs`). -/
++private builtin_initialize contextTrees : IO.Ref (Option (LazyDiscrTree.ContextTrees (Name × DeclMod))) ←
++  IO.mkRef .none
++
  /-- Create function for finding relevant declarations.
      Also captures dropped entries in starLemmasExt for fallback search. -/
  def libSearchFindDecls (ty : Expr) : MetaM (Array (Name × DeclMod)) := do
-@@ -262,6 +283,25 @@ context for that goal, and the name and orientation of a rule to try using with
++  if ← LazyDiscrTree.sharedImportTrees then
++    -- Leaner: the search's context picks the tree, and this module's star-indexed lemmas, which Lean adds to the
++    -- process-global list at every search, are left out of it: `getStarLemmas` adds them for the search.
++    let (tree, stars) ← LazyDiscrTree.searchRefs ext starLemmasExt contextTrees
++    let moduleTreeRef ← LazyDiscrTree.createModuleTreeRef addImport droppedKeys
++    return ← LazyDiscrTree.findMatchesExt moduleTreeRef tree addImport droppedKeys constantsPerImportTask (some stars)
++      (fun _ v => v) ty
+   let droppedRef := starLemmasExt
+   findMatches ext addImport
+       (droppedKeys := droppedKeys)
+@@ -194,14 +227,20 @@ def libSearchFindDecls (ty : Expr) : MetaM (Array (Name × DeclMod)) := do
+ 
+ /-- Get star-indexed lemmas (lazily computed during tree initialization). -/
+ def getStarLemmas : MetaM (Array (Name × DeclMod)) := do
+-  let ref := starLemmasExt
+-  match ←ref.get with
+-  | some lemmas => return lemmas
++  let shared ← LazyDiscrTree.sharedImportTrees
++  let ref ← if shared then pure (← LazyDiscrTree.searchRefs ext starLemmasExt contextTrees).2 else pure starLemmasExt
++  let lemmas ← match ←ref.get with
++  | some lemmas => pure lemmas
+   | none =>
+     -- If star lemmas aren't cached yet, trigger tree initialization by searching for a dummy type
+     -- This will populate starLemmasExt as a side effect
+     let _ ← libSearchFindDecls (mkConst ``True)
+     pure ((←ref.get).getD #[])
++  if !shared then return lemmas
++  -- Leaner: the imports' star-indexed lemmas, then this module's own.
++  let moduleStars ← IO.mkRef none
++  discard <| LazyDiscrTree.createModuleTreeRef addImport droppedKeys (some moduleStars)
++  return lemmas ++ (← moduleStars.get).getD #[]
+ 
+ /--
+ Return an action that returns true when the remaining heartbeats is less
+@@ -262,6 +301,25 @@ context for that goal, and the name and orientation of a rule to try using with
  -/
  @[reducible, expose] def Candidate :=  (MVarId × MetavarContext) × (Name × DeclMod)
  
@@ -381,7 +511,7 @@ index 2296198..052cb30 100644
  /--
  Run `searchFn` on both the goal and `symm` applied to the goal.
  -/
-@@ -309,9 +349,9 @@ private def librarySearchLemma (cfg : ApplyConfig) (act : List MVarId → MetaM
+@@ -309,9 +367,9 @@ private def librarySearchLemma (cfg : ApplyConfig) (act : List MVarId → MetaM
    withTraceNode `Tactic.librarySearch (fun _ => return m!"trying {name}{ppMod mod} ") do
      setMCtx mctx
      let lem ← mkLibrarySearchLemma name mod
@@ -393,7 +523,7 @@ index 2296198..052cb30 100644
      catch _ =>
        if ← allowFailure goal then
          pure newGoals
-@@ -351,6 +391,43 @@ def tryOnEach
+@@ -351,6 +409,43 @@ def tryOnEach
        a := a.push (remaining, ctx)
    return (.some a)
  
@@ -437,7 +567,7 @@ index 2296198..052cb30 100644
  private def librarySearch' (goal : MVarId)
      (tactic : List MVarId → MetaM (List MVarId))
      (allowFailure : MVarId → MetaM Bool)
-@@ -367,7 +444,7 @@ private def librarySearch' (goal : MVarId)
+@@ -367,7 +462,7 @@ private def librarySearch' (goal : MVarId)
            abortSpeculation
          librarySearchLemma cfg tactic allowFailure cand
      -- First pass: search with droppedKeys (excludes star-indexed lemmas)
@@ -446,7 +576,7 @@ index 2296198..052cb30 100644
      match ← tryOnEach act candidates collectAll with
      | none => return none  -- Found a complete solution (only when collectAll = false)
      | some results =>
-@@ -384,7 +461,8 @@ private def librarySearch' (goal : MVarId)
+@@ -384,7 +479,8 @@ private def librarySearch' (goal : MVarId)
        let starLemmas ← getStarLemmas
        if starLemmas.isEmpty then return some results
        let mctx ← getMCtx
@@ -457,7 +587,7 @@ index 2296198..052cb30 100644
        | none => return none  -- Found complete solution from star lemmas
        | some starResults => return some (results ++ starResults)
 diff --git a/src/Lean/Meta/Tactic/Rewrites.lean b/src/Lean/Meta/Tactic/Rewrites.lean
-index e0d86f6..5cf23f2 100644
+index e0d86f6..01913ab 100644
 --- a/src/Lean/Meta/Tactic/Rewrites.lean
 +++ b/src/Lean/Meta/Tactic/Rewrites.lean
 @@ -2,6 +2,7 @@
@@ -482,6 +612,32 @@ index e0d86f6..5cf23f2 100644
  /--
  The maximum number of constants an individual task may perform.
  
+@@ -115,12 +123,23 @@ def incPrio : Nat → Name × RwDirection → Name × Bool × Nat
+   | .forward => (nm, false, 2 * q)
+   | .backward => (nm, true, q)
+ 
++/-- Leaner: the import tree of searches in another context than the imports' own, in a process whose import trees
++serve many requests (`LazyDiscrTree.searchRefs`). -/
++private builtin_initialize contextTrees : IO.Ref (Option (LazyDiscrTree.ContextTrees (Name × RwDirection))) ←
++  IO.mkRef .none
++
++/-- Leaner: `rw?` keeps no dropped entries; `searchRefs` takes a ref for them all the same. -/
++private builtin_initialize noDropped : IO.Ref (Option (Array (Name × RwDirection))) ← IO.mkRef .none
++
+ /-- Create function for finding relevant declarations. -/
+ def rwFindDecls (moduleRef : LazyDiscrTree.ModuleDiscrTreeRef (Name × RwDirection)) : Expr → MetaM (Array (Name × Bool × Nat)) :=
+-  LazyDiscrTree.findMatchesExt moduleRef ext addImport
++  fun ty => do
++  -- Leaner: the search's context picks the tree.
++  let (tree, _) ← LazyDiscrTree.searchRefs ext noDropped contextTrees
++  LazyDiscrTree.findMatchesExt moduleRef tree addImport
+       (droppedKeys := droppedKeys)
+       (constantsPerTask := constantsPerImportTask)
+-      (adjustResult := incPrio)
++      (adjustResult := incPrio) (ty := ty)
+ 
+ /-- Data structure recording a potential rewrite to report from the `rw?` tactic. -/
+ structure RewriteResult where
 diff --git a/src/Lean/Meta/Tactic/SolveByElim.lean b/src/Lean/Meta/Tactic/SolveByElim.lean
 index 0eb142e..a655967 100644
 --- a/src/Lean/Meta/Tactic/SolveByElim.lean

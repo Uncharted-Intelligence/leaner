@@ -477,6 +477,34 @@ class SpeedFeatures(unittest.TestCase):
             self.assertTrue(first["ok"] and first["warnings"], first)
             self.assertEqual(second["warnings"], first["warnings"], kind)
 
+    def test_a_library_search_finds_what_it_finds_alone(self):
+        # A worker keeps `exact?`'s import tree, which each search expands lazily under its own reducibility
+        # settings. A search under `attribute [local irreducible] Ne` stored expansions that hid the lemma from a
+        # later plain search, and the other way round; alone both find one. Each search now finds what a tree of
+        # its own would give it.
+        poison = ("section\nset_option allowUnsafeReducibility true in\nattribute [local irreducible] Ne\n"
+                  "example (n : Nat) : 0 < n ↔ n ≠ 0 := by exact?\nend\n")
+        plain = "example (n : Nat) : 0 < n ↔ n ≠ 0 := by exact?\n"
+        def run(*cmds):
+            rows = [dict(id=str(i), cmd=f"-- {i}\n{cmd}theorem proof : True := trivial\n", target="proof",
+                         statement="True") for i, cmd in enumerate(cmds)]
+            return [r for r in sorted(batch(rows, "--mode", "pool", "--stream", "--jobs", "1", "--spares", "0"),
+                                      key=lambda r: int(r["id"]))]
+        for order in ((poison, plain), (plain, poison)):
+            for got in run(*order):
+                self.assertTrue(got["ok"], got)
+        # Each search also put its own file's star-indexed lemmas (those whose conclusion is a variable) on the
+        # worker's list of them, which a later search's fallback tries by name: there `leakStar` names an axiom
+        # that closes any goal by unfolding, and the search succeeded where alone it fails.
+        star = "theorem leakStar {P : Prop} (h : P) : P := h\nexample (n : Nat) : n = n := by exact?\n"
+        victim = ("def Wrapped (P : Prop) : Prop := P\naxiom leakStar {P : Prop} : Wrapped P\n"
+                  "example (Q : Prop) : Q := by exact?\n")
+        alone, = run(victim)
+        self.assertFalse(alone["ok"], alone)
+        first, after = run(star, victim)
+        self.assertTrue(first["ok"], first)
+        self.assertEqual(after["errors"], alone["errors"], after)
+
     def test_a_pool_without_a_scratch_directory_makes_its_own(self):
         # In the temporary directory of its user and removed at exit, not under a fixed path in `/tmp`, which
         # belongs to whoever ran first on a shared host.

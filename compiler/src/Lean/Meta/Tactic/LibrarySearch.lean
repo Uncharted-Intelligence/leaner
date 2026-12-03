@@ -203,9 +203,21 @@ def setImportCaches (tree? : Option (LazyDiscrTree (Name × DeclMod)))
   ext.set tree?
   starLemmasExt.set starLemmas?
 
+/-- Leaner: the import tree and star-indexed lemmas of searches in another context than the imports' own, in a process
+whose import trees serve many requests (`LazyDiscrTree.searchRefs`). -/
+private builtin_initialize contextTrees : IO.Ref (Option (LazyDiscrTree.ContextTrees (Name × DeclMod))) ←
+  IO.mkRef .none
+
 /-- Create function for finding relevant declarations.
     Also captures dropped entries in starLemmasExt for fallback search. -/
 def libSearchFindDecls (ty : Expr) : MetaM (Array (Name × DeclMod)) := do
+  if ← LazyDiscrTree.sharedImportTrees then
+    -- Leaner: the search's context picks the tree, and this module's star-indexed lemmas, which Lean adds to the
+    -- process-global list at every search, are left out of it: `getStarLemmas` adds them for the search.
+    let (tree, stars) ← LazyDiscrTree.searchRefs ext starLemmasExt contextTrees
+    let moduleTreeRef ← LazyDiscrTree.createModuleTreeRef addImport droppedKeys
+    return ← LazyDiscrTree.findMatchesExt moduleTreeRef tree addImport droppedKeys constantsPerImportTask (some stars)
+      (fun _ v => v) ty
   let droppedRef := starLemmasExt
   findMatches ext addImport
       (droppedKeys := droppedKeys)
@@ -215,14 +227,20 @@ def libSearchFindDecls (ty : Expr) : MetaM (Array (Name × DeclMod)) := do
 
 /-- Get star-indexed lemmas (lazily computed during tree initialization). -/
 def getStarLemmas : MetaM (Array (Name × DeclMod)) := do
-  let ref := starLemmasExt
-  match ←ref.get with
-  | some lemmas => return lemmas
+  let shared ← LazyDiscrTree.sharedImportTrees
+  let ref ← if shared then pure (← LazyDiscrTree.searchRefs ext starLemmasExt contextTrees).2 else pure starLemmasExt
+  let lemmas ← match ←ref.get with
+  | some lemmas => pure lemmas
   | none =>
     -- If star lemmas aren't cached yet, trigger tree initialization by searching for a dummy type
     -- This will populate starLemmasExt as a side effect
     let _ ← libSearchFindDecls (mkConst ``True)
     pure ((←ref.get).getD #[])
+  if !shared then return lemmas
+  -- Leaner: the imports' star-indexed lemmas, then this module's own.
+  let moduleStars ← IO.mkRef none
+  discard <| LazyDiscrTree.createModuleTreeRef addImport droppedKeys (some moduleStars)
+  return lemmas ++ (← moduleStars.get).getD #[]
 
 /--
 Return an action that returns true when the remaining heartbeats is less

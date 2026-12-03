@@ -238,7 +238,11 @@ native code in a loop, is stopped by `--timeout`, which replaces the worker.
 
 Time the worker spends building something it keeps for later requests, such as a
 statement's trusted context or the library-search index, is not charged to the
-request that needed it.
+request that needed it. The exception is a search that runs after its request changed
+how imported declarations unfold, for example with `attribute [local irreducible]`,
+`seal`, `attribute [class]` or `set_option smartUnfolding false`: the shared index
+does not serve it, so it builds an index of its own, as Lean does at a file's first
+search, and that time is the request's.
 
 `turbo_time_limit ms tac` is a tactic that fails once `ms` milliseconds have
 passed, so that `first | turbo_time_limit 2000 nlinarith | linarith` moves on.

@@ -457,6 +457,9 @@ def main (args : List String) (opts : Options) (forwarded : Array String) : IO U
   -- The `leaner` command runs no checked code itself, and hands the terminal to what it starts.
   if args.head? == some "leaner" then return ← Leaner.main args.tail
   Engine.keepStreams
+  -- Every mode checks many requests in one process: the search tactics' import trees must serve each of them as a
+  -- tree of its own would.
+  Lean.Meta.LazyDiscrTree.setSharedImportTrees true
   if args == ["--help"] then
     IO.println (help ++ "\nUse --mode pool|tactic|kernel|replay|encode|dag for the migrated engine; `help` lists its flags.")
     return 0

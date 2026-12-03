@@ -1047,6 +1047,90 @@ def createTreeCtx (ctx : Core.Context) : Core.Context := {
     diag := getDiag ctx.options
   }
 
+/-! Leaner: import trees in a process that checks many requests. -/
+
+/-- Leaner: set by a process that checks many independent requests against one environment (`lean --turbo`). Lean
+keeps the import tree of `exact?` and `rw?` in a process-global ref, built at the first search and expanded lazily by
+every later search under that search's own settings; in such a process `searchRefs` keeps one request's settings out
+of the tree another request searches. -/
+builtin_initialize sharedImportTreesRef : IO.Ref Bool ← IO.mkRef false
+
+/-- Leaner: whether this process's import trees serve many requests (`sharedImportTreesRef`). -/
+def sharedImportTrees : BaseIO Bool := sharedImportTreesRef.get
+
+/-- Leaner: declares that this process's import trees serve many requests (`sharedImportTreesRef`). -/
+def setSharedImportTrees (on : Bool) : BaseIO Unit := sharedImportTreesRef.set on
+
+/-- Leaner: the bits of a configuration key (`Config.toKey`) that `whnfCore` and unfolding read: `isDefEqStuckEx` (7),
+`iota`, `beta`, `zeta`, `zetaDelta` (12–15), `etaStruct` (17–18), `proj` (19–20), `zetaHave` (21), `zetaUnused` (22) and
+`canUnfoldPredicateConfig` (23). The transparency is the search's own, reducible, and the approximation flags, which
+the elaborator sets, are unification's. -/
+def searchConfigBits (key : UInt64) : UInt64 := key &&& 0xFEF080
+
+/-- Leaner: what the keys of an import tree depend on besides the imported declarations themselves. Building a tree and
+expanding its lazy entries reduce each lemma's statement with `whnfCore` and reducible unfolding, so a key depends on
+the reducibility and class attributes of imported declarations, which a request may change (`attribute [local
+irreducible] f`, `seal f`, a scoped attribute that `open` brings in, `attribute [class] S`), and on the options and
+configuration fields that reduction reads. The recursion limit is left out: Mathlib's whole tree builds without a
+failure at `maxRecDepth 64`. -/
+structure SearchContext where
+  /-- The imported declarations whose reducibility this environment changed, with their status, sorted by name. -/
+  reducibility : Array (Name × ReducibilityStatus) := #[]
+  /-- The imported declarations this environment made classes or gave output parameters, sorted. -/
+  classes : Array Name := #[]
+  smartUnfolding : Bool := smartUnfolding.defValue
+  reducibleClassField : Bool := backward.whnf.reducibleClassField.defValue
+  config : UInt64 := searchConfigBits (Config.toConfigWithKey {}).key
+  /-- A custom unfolding predicate is a function: no two contexts that have one are known to agree. -/
+  custom : Bool := false
+  deriving BEq, Inhabited
+
+/-- Leaner: the context of a search (`SearchContext`), or `none` for the imports' own, in which the engine builds its
+shared trees and in which any request finds in them what a tree of its own would give it. -/
+def searchContext? : MetaM (Option SearchContext) := do
+  let env ← getEnv
+  let imported (n : Name) := (env.getModuleIdxFor? n).isSome
+  let reducibility : Array (Name × ReducibilityStatus) :=
+    SMap.foldStage2 (fun acc n s => if imported n then acc.push (n, s) else acc) #[]
+      (reducibilityExtraExt.getState env)
+  let classState := classExtension.getState env
+  let classes : Array Name :=
+    SMap.foldStage2 (fun acc n _ => if imported n then acc.push n else acc) #[] classState.outParamMap
+  let classes : Array Name := SMap.foldStage2 (fun acc n _ => if imported n && !acc.contains n then acc.push n else acc)
+    classes classState.outLevelParamMap
+  let opts ← getOptions
+  let ctx ← read
+  let context : SearchContext := {
+    reducibility := reducibility.qsort (fun a b => Name.quickLt a.1 b.1)
+    classes := classes.qsort Name.quickLt
+    smartUnfolding := smartUnfolding.get opts
+    reducibleClassField := backward.whnf.reducibleClassField.get opts
+    config := searchConfigBits ctx.configKey
+    custom := ctx.hasCustomCanUnfoldPredicate }
+  return if context == {} then none else some context
+
+/-- Leaner: an import tree and its dropped entries, for searches in one context other than the imports' own. -/
+structure ContextTrees (α : Type) where
+  context : SearchContext
+  tree : IO.Ref (Option (LazyDiscrTree α))
+  dropped : IO.Ref (Option (Array α))
+
+/-- Leaner: the import tree and dropped-entries refs a search uses, given its tactic's process-global ones and a slot
+for other contexts. Outside a process that serves many requests, or in the imports' own context, those are the
+process-global ones, as in Lean. In another context they are the slot's, made anew (and so built by the search, as Lean
+builds a file's tree at its first search) unless the slot holds that context already: a tree that only searches in one
+context ever built and expanded is the tree a fresh search in that context builds. -/
+def searchRefs (tree : IO.Ref (Option (LazyDiscrTree α))) (dropped : IO.Ref (Option (Array α)))
+    (slot : IO.Ref (Option (ContextTrees α))) :
+    MetaM (IO.Ref (Option (LazyDiscrTree α)) × IO.Ref (Option (Array α))) := do
+  unless ← sharedImportTrees do return (tree, dropped)
+  let some context ← searchContext? | return (tree, dropped)
+  if let some s ← slot.get then
+    if s.context == context && !context.custom then return (s.tree, s.dropped)
+  let s : ContextTrees α := { context, tree := ← IO.mkRef none, dropped := ← IO.mkRef none }
+  slot.set (some s)
+  return (s.tree, s.dropped)
+
 def findImportMatches
       (ref : IO.Ref (Option (LazyDiscrTree α)))
       (addEntry : Name → AsyncConstantInfo → MetaM (Array (InitEntry α)))
