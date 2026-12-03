@@ -81,6 +81,21 @@ def check(lean, root, env):
     assert verdicts(lean, root, disabled, shared)[0] == [False, True], "the environment turns sharing off"
 
 
+def refused_without_native_tactics(lean, root, env):
+    """Native bundles are built for Lean 4.35.0 only: on another version the builder refuses and writes nothing."""
+    version = subprocess.run([str(lean), "--version"], capture_output=True, text=True, timeout=30).stdout
+    if version.startswith("Lean (version 4.35.0,"):
+        return False
+    tool = Path(__file__).resolve().parents[1]
+    refused = subprocess.run(["python3", str(tool / "scripts/build-native-tactics.py"), "--lean", str(lean),
+                              "--root", "TurboSharedFixture", "--ir-dir", str(root), "--output", str(root / "shared")],
+                             cwd=root, env=env, capture_output=True, text=True, timeout=180)
+    assert refused.returncode != 0 and "requires this fork of Lean 4.35.0" in refused.stderr, refused.stderr
+    assert not (root / "shared").exists()
+    print(f"PASS: native tactic bundles need Lean 4.35.0; the builder refuses {version.split(',')[0]}) and writes nothing")
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("lean", type=Path)
@@ -88,6 +103,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="leaner-shared-terms-") as directory:
         root = Path(directory)
         env = dict(os.environ, LEAN_PATH=str(root), PATH=str(lean.parent) + os.pathsep + os.environ["PATH"])
+        if refused_without_native_tactics(lean, root, env):
+            return
         build_fixture(lean, root, env)
         check(lean, root, env)
     print("PASS: a bundle shares the terms built through every redirected constructor; --no-shared-terms and "
