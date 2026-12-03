@@ -14,6 +14,7 @@ public import Lean.Turbo.Engine.Gate
 public import Lean.Turbo.Policy
 public import Lean.Turbo.Engine.Sync
 import Lean.Turbo.Check
+import Lean.Turbo.Json
 
 public section
 
@@ -991,7 +992,7 @@ def handle (warm : Command.State) (fresh : Fresh) (wd : Watchdog)
     (defaultTimeoutMs : Nat) (isolateTactics : Bool) (scratch : String)
     (states : IO.Ref (Array (Option ProofState))) (line : String)
     (laneWatchdogs : Array Watchdog := #[]) (strict : Bool := false) : IO Json := do
-  match Json.parse line with
+  match parseJson line with
   | .error e => return errJson "parse-error" e
   | .ok j =>
     let id := getStr j "id" "?"

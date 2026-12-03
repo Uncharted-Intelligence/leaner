@@ -11,6 +11,7 @@ import Lean.Turbo.ParallelBlocks
 import Lean.Turbo.Leaner
 import Init.Data.String.Legacy
 import Std.Sync.Channel
+import Lean.Turbo.Json
 
 /-! JSONL batch mode compiled into Lean. A supervisor owns the protocol and a
 replaceable worker owns the warm imports. Hard deadlines cover
@@ -293,7 +294,7 @@ private def workerMain (cfg : Config) (opts : Options) : IO UInt32 := do
     let line ← input.getLine
     if line.isEmpty then break
     let response ← withCandidateStreams do
-      match Json.parse line with
+      match parseJson line with
       | .error e => pure <| resultJson .null { errors := #[e] } "invalid-request"
       | .ok json =>
         match decodeOperation json with
@@ -431,7 +432,7 @@ private def serve (cfg : Config) (args : List String) (forwarded : Array String)
       let line ← input.getLine
       if line.isEmpty then break
       if line.trimAscii.isEmpty then continue
-      match Json.parse line with
+      match parseJson line with
       | .error e => writeJson output <| resultJson .null { errors := #[e] } "invalid-request"
       | .ok req =>
         let worker ← current.get

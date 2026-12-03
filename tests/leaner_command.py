@@ -139,6 +139,13 @@ class LeanerCommands(unittest.TestCase):
             done = leaner("check", "spaced.jsonl", cwd=work)
             self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
             self.assertIn("spaced.jsonl:5: not a JSON object", done.stderr)
+            # A number too large to read is refused with its line: Lean's parser multiplies the exponent out, and
+            # ended the process with an internal panic at 2^32.
+            Path(work, "huge.jsonl").write_text('{"id": "a", "cmd": "theorem a : True := trivial"}\n'
+                                                '{"id": "b", "cmd": "theorem b : True := trivial", "n": 1e5000000000}\n')
+            done = leaner("check", "huge.jsonl", cwd=work)
+            self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+            self.assertIn("huge.jsonl:2: not a JSON object: a number too large to read", done.stderr)
 
     def test_a_proof_without_an_id_is_named_by_its_line(self):
         with tempfile.TemporaryDirectory(prefix="leaner-list-") as work:

@@ -277,6 +277,11 @@ class BatchTests(unittest.TestCase):
         for value in ["{", "null", "[]", "{}", '{"id":"x","cmd":42}',
                       json.dumps(dict(request(), typo=True))]:
             self.assertFalse(self.server.send(value)["ok"])
+        # Lean's JSON parser multiplies a number's exponent out, and ended the process with an internal panic at 2^32.
+        for number in ("1e5000000000", "1" + "0" * 20000):
+            got = self.server.send(json.dumps(request())[:-1] + f', "metadata": {number}}}')
+            self.assertEqual((got["ok"], got["status"]), (False, "invalid-request"), got)
+            self.assertIn("too large to read", got["errors"][0], got)
         value = request()
         del value["statement"]
         self.check(value, False)

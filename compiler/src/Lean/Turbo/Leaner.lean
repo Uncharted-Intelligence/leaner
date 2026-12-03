@@ -11,6 +11,7 @@ import Init.Data.String.Legacy
 import Init.Data.String.Modify
 public import Init.System.Platform
 import Lean.Compiler.FFI
+import Lean.Turbo.Json
 
 /-!
 # The `leaner` command
@@ -162,7 +163,7 @@ def jsonlJobs (path : String) (qualify : Bool) : IO (Array Job) := do
   let mut jobs := #[]
   for h : i in [0:lines.size] do
     if lines[i].trimAscii.isEmpty then continue
-    let request ← IO.ofExcept <| Json.parse lines[i]
+    let request ← IO.ofExcept <| parseJson lines[i]
       |>.mapError (s!"{path}:{i + 1}: not a JSON object: " ++ ·)
     let id := (request.getObjValAs? String "id").toOption.getD s!"{i + 1}"
     let id := if qualify then s!"{path}:{id}" else id

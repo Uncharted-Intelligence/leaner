@@ -14,6 +14,7 @@ public import Lean.Turbo.Engine.Tactic
 public import Lean.Turbo.Engine.Sync
 public import Lean.Turbo.Engine.Native
 import Lean.Turbo.ParallelBlocks
+import Lean.Turbo.Json
 
 public section
 namespace Lean.Turbo.Engine
@@ -532,6 +533,8 @@ private def requestId (j : Json) (n : Nat) : String × Option String :=
   | .ok other => (other.compress, some "`id` must be a string")
 
 def parseReq (line : String) (n : Nat) : Req :=
+  -- A number too large to read is refused before Lean's parser reads it (`Lean.Turbo.parseJson`).
+  if let some why := oversizedJsonNumber? line then { id := s!"parse-error-{n}", cmd := unreadableMark ++ why, raw := line } else
   match Json.parse line with
   | .error e => { id := s!"parse-error-{n}", cmd := s!"{unreadableMark}not JSON: {e}", raw := line }
   | .ok j =>
@@ -904,7 +907,7 @@ private def knownRequestFields : List String :=
   ["id", "cmd", "header", "statement", "target", "deadline_ms", "metadata", "op", "alternatives"]
 
 private def warnUnknownFields (line : String) (seen : IO.Ref (Std.HashSet String)) : IO Unit := do
-  let .ok (.obj kvs) := Json.parse line | return
+  let .ok (.obj kvs) := parseJson line | return
   for (k, _) in kvs.toList do
     unless knownRequestFields.contains k do
       let already ← seen.modifyGet fun s => (s.contains k, s.insert k)
@@ -1429,7 +1432,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
           if line.isEmpty then break
           let t := line.trimAscii.toString
           if t.isEmpty then continue
-          let json? := (Json.parse t).toOption
+          let json? := (parseJson t).toOption
           let op? := json?.bind fun j => (j.getObjValAs? String "op").toOption
           if op? == some "cancel" then
             let id := (json?.bind fun j => (j.getObjValAs? String "id").toOption).getD ""

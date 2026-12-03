@@ -13,6 +13,7 @@ public import Lean.Turbo.Engine.GraphIn
 public import Lean.Elab.Frontend
 public import Lean.Meta.Tactic.LibrarySearch
 public import Lean.Meta.Tactic.Rewrites
+import Lean.Turbo.Json
 
 public section
 
@@ -274,7 +275,7 @@ def runRegular (args : List String) : IO UInt32 := do
       if line.isEmpty then break
       let t := line.trimAscii.toString
       if t.isEmpty then continue
-      match Json.parse t with
+      match parseJson t with
       | .error e => frags := frags.push (s!"parse-error-{frags.size}", s!"-- {e}", none, none, none)
       | .ok j =>
         let id := (j.getObjValAs? String "id").toOption.getD s!"req-{frags.size}"

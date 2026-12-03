@@ -14,6 +14,7 @@ public import Lean.Turbo.Engine.Axioms
 public import Lean.Turbo.Engine.Gate
 public import Lean.Turbo.Policy
 public import Lean.Turbo.Engine.ExportDelta
+import Lean.Turbo.Json
 
 public section
 
@@ -184,7 +185,7 @@ def replayFile (base : Environment) (path : String) (rl := false) : IO ReplayRes
     | .error _ => pure (0, base)
   let mut badN := if okN == 0 then max md.constants.size 1 else 0
   if rl && okN != 0 then badN := badN + (← untrustedCount env md.constants)
-  let challenge ← IO.ofExcept (Json.parse (← IO.FS.readFile (path ++ ".challenge.json")))
+  let challenge ← IO.ofExcept (parseJson (← IO.FS.readFile (path ++ ".challenge.json")))
   let target ← IO.ofExcept (challenge.getObjValAs? String "target")
   let expected ← IO.ofExcept (challenge.getObjVal? "type" >>= decodeExpr)
   let levels ← IO.ofExcept (challenge.getObjValAs? (Array String) "levels")

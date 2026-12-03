@@ -11,6 +11,7 @@ public import Lean.PrettyPrinter
 public import Lean.CoreM
 public import Lean.Turbo.Engine.Axioms
 public import Lean.Data.Json
+import Lean.Turbo.Json
 
 public section
 
@@ -174,7 +175,7 @@ def checkTerm (env : Environment) (line : String) (checkAxioms : Bool := true) (
   let fail (id : String) (m : String) : IO TermResult := do
     let t1 ← IO.monoNanosNow
     return { id, ok := false, error := some m, micros := (t1 - t0) / 1000 }
-  match Json.parse line with
+  match parseJson line with
   | .error e => fail "?" s!"malformed json: {e}"
   | .ok j =>
     let id := (j.getObjValAs? String "id").toOption.getD "?"

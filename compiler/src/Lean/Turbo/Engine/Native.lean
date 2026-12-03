@@ -7,6 +7,7 @@ module
 prelude
 public import Lean.Turbo.Compat
 public import Lean.Turbo.Engine.Prelude
+import Lean.Turbo.Json
 
 public section
 
@@ -74,7 +75,7 @@ def makeManifest (directory : System.FilePath) (modules : Array String) : IO Man
 private def validate (directory : System.FilePath) : IO System.FilePath := do
   unless supported do throw (IO.userError s!"unsupported Lean {Lean.versionString}; native tactics require 4.35.0")
   let raw ← IO.FS.readFile (directory / "manifest.json")
-  let parsed ← IO.ofExcept (Json.parse raw)
+  let parsed ← IO.ofExcept (parseJson raw)
   let manifest : Manifest ← IO.ofExcept (fromJson? parsed)
   unless manifest.format == 1 && manifest.leanVersion == Lean.versionString &&
       manifest.leanCommit == Lean.githash && manifest.target == System.Platform.target &&

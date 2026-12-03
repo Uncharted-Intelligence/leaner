@@ -172,6 +172,77 @@ class SpeedFeatures(unittest.TestCase):
             server.send(request("read"))
             self.assertTrue(server.receive()["ok"])
 
+    def test_a_number_too_large_to_read_is_refused_and_ends_nothing(self):
+        # Lean's JSON parser multiplies a number's exponent out: `1e5000000000` ended the process with an internal panic
+        # (`Nat.pow exponent is too big`), so one such number, in any field of one line, ended a pool with every request
+        # in it, a tactic server with its states, and the validators. Such a line, like one with a number of more digits
+        # than Leaner reads, is refused as unreadable, and every other line is answered.
+        huge, long = "1e5000000000", "1" + "0" * 20000
+
+        def line(row, number):
+            return json.dumps(row)[:-1] + f', "metadata": {number}}}'
+        rows = [line(request("first"), 1), line(request("huge"), huge), line(request("long"), long),
+                line(request("fine"), "1e300"), line(request("last"), 1)]
+        for mode in ("pool", "inline", "fork"):
+            with tempfile.TemporaryDirectory(prefix="leaner-batch-") as scratch:
+                p = subprocess.run([LEAN, "-j2", "--turbo", "--imports", "Lean", "--jobs", "1", "--spares", "0",
+                                    "--scratch", scratch, "--mode", mode], input="".join(r + "\n" for r in rows),
+                                   text=True, capture_output=True, timeout=60, env=dict(os.environ, LEAN_NUM_THREADS="2"))
+            self.assertNotIn("PANIC", p.stderr, mode)
+            self.assertEqual(p.returncode, 0, (mode, p.stderr[-600:]))
+            got = {r["id"]: r for r in map(json.loads, p.stdout.splitlines())}
+            self.assertEqual({i: r["ok"] for i, r in got.items()}, {"first": True, "parse-error-1": False,
+                             "parse-error-2": False, "fine": True, "last": True}, mode)
+            for i in ("parse-error-1", "parse-error-2"):
+                self.assertIn("too large to read", got[i]["errors"][0], (mode, got[i]))
+        with Server("--mode", "pool", "--stream", "--spares", "0", "--jobs", "1") as server:
+            server.send(request("before"))
+            self.assertTrue(server.receive()["ok"])
+            for number in (huge, long):
+                for row in (request("refused"), dict(op="cancel", id="refused"), dict(request("race"), op="race",
+                                                                                     alternatives=["by trivial"])):
+                    server.proc.stdin.write(line(row, number) + "\n")
+                    server.proc.stdin.flush()
+                    got = server.receive()
+                    self.assertFalse(got["ok"], got)
+                    self.assertIn("too large to read", got["errors"][0], got)
+            server.send(request("after"))
+            self.assertTrue(server.receive()["ok"])
+        with Server("--mode", "tactic") as p:
+            root = p.call(op="init", decl="theorem kept : (1 : Nat) = 1 := by")
+            self.assertTrue(root["ok"], root)
+            for number in (huge, long):
+                p.proc.stdin.write(line(dict(id="refused", op="apply", state=root["state"], tactic="rfl"), number) + "\n")
+                p.proc.stdin.flush()
+                got = p.receive()
+                self.assertFalse(got["ok"], got)
+                self.assertIn("too large to read", json.dumps(got), got)
+            self.assertTrue(p.call(op="apply", state=root["state"], tactic="rfl")["proved"])
+        good = dict(id="good", name="readProof", kind="theorem", levels=[], type=["const", "True", []],
+                    expected_type=["const", "True", []], value=["const", "True.intro", []])
+        kernel_lines = [line(dict(good, id="huge"), huge), line(dict(good, id="long"), long), json.dumps(good)]
+        for stream in ([], ["--stream"]):
+            with tempfile.TemporaryDirectory(prefix="leaner-kernel-") as scratch:
+                p = subprocess.run([LEAN, "-j2", "--turbo", "--imports", "Lean", "--jobs", "1", "--spares", "0",
+                                    "--scratch", scratch, "--mode", "kernel", *stream],
+                                   input="".join(r + "\n" for r in kernel_lines), text=True, capture_output=True,
+                                   timeout=60, env=dict(os.environ, LEAN_NUM_THREADS="2"))
+            self.assertNotIn("PANIC", p.stderr, stream)
+            got = {r["id"]: r for r in map(json.loads, p.stdout.splitlines())}
+            self.assertEqual({i: r["ok"] for i, r in got.items()},
+                             {"parse-error-0": False, "parse-error-1": False, "good": True}, (stream, got))
+            for i in ("parse-error-0", "parse-error-1"):
+                self.assertIn("too large to read", got[i]["error"], (stream, got))
+        # The validators read their own lines, and exit 1 when one does not validate.
+        for validator, ok_lines in (("regular", [line(request(i), 1) for i in ("one", "two")]),
+                                    ("elaborated", [json.dumps(dict(good, id=i, name=i)) for i in ("one", "two")])):
+            p = subprocess.run([LEAN, "-j2", "--turbo", validator, "--imports", "Lean"],
+                               input="".join(r + "\n" for r in (ok_lines[0], line(request("huge"), huge), ok_lines[1])),
+                               text=True, capture_output=True, timeout=60, env=dict(os.environ, LEAN_NUM_THREADS="2"))
+            self.assertNotIn("PANIC", p.stderr, validator)
+            self.assertEqual(p.returncode, 1, (validator, p.stderr[-600:]))
+            self.assertEqual([r["ok"] for r in map(json.loads, p.stdout.splitlines())], [True, False, True], validator)
+
     def test_a_header_that_does_not_parse_is_refused_without_a_panic(self):
         # A trusted header is read as the start of a file, imports first. One that does not parse there (a tab
         # where its first command begins) is refused with Lean's message. Reading the imports of the broken
