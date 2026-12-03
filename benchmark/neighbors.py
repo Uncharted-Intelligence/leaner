@@ -8,10 +8,13 @@ neighbor that is not in the corpus becomes a row here, as the corpus's own rows 
 
 - the header is the corpus row's, with `universe benchmarkLevel…` declared for as many universes as the
   neighbor has;
-- `cmd` is the neighbor as Mathlib writes it, without its doc comment, attributes and `protected`, renamed
-  `bench_near_N` (also where its proof refers to itself), followed by the `end` lines of the corpus row;
+- `cmd` is the neighbor as Mathlib writes it, with the `… in` commands before it (`omit [DecidableEq l] in`)
+  and without its doc comment, attributes and `protected`, renamed `bench_near_N` (also where its proof
+  refers to itself), followed by the `end` lines of the corpus row;
 - `statement` is the type of the Mathlib declaration (`type_of% @_root_.Name.{levels}`), so a proof is
   accepted only if it proves the theorem Mathlib states;
+- `stock_suffix` states that the target has that type: `compare.py` has standard Lean check it after the
+  proof, so that standard Lean judges what Leaner judges, as for the rows of `negatives.py`;
 - `name`, `origin` and `domain` are the neighbor's, and `near` is the corpus row it was found next to.
 
 Only `theorem`s and `lemma`s whose name is a single component are taken: a dotted name or `_root_` would
@@ -36,6 +39,8 @@ import tempfile
 END = re.compile(r"^end(\s+\S+)?\s*$")
 DECL = ("theorem", "lemma")
 MODIFIERS = ("protected", "noncomputable", "nonrec")
+# Commands that, followed by `in`, apply to the one command after them (`omit [DecidableEq l] in`).
+IN_COMMANDS = ("omit", "include", "open", "set_option", "variable", "attribute", "unseal", "seal")
 UNIVERSE_LINE = re.compile(r"^universe\s+(benchmarkLevel\d+(\s+benchmarkLevel\d+)*)\s*$")
 
 
@@ -85,9 +90,27 @@ def only_prefix(body: str) -> bool:
     return False
 
 
+def in_prefix(body: str) -> bool:
+    """Whether `body` is a command such as `omit [DecidableEq l] in`, which applies to the command after it."""
+    words = body.split()
+    return len(words) > 1 and words[0] in IN_COMMANDS and words[-1] == "in"
+
+
+def split_in_prefix(text: str) -> tuple[str, str]:
+    """`text` without the `… in` commands it begins with, and those commands, one per line."""
+    prefix, rest = [], text.lstrip()
+    while True:
+        first, _, after = rest.partition("\n")
+        if not in_prefix(first):
+            return rest, "".join(line.strip() + "\n" for line in prefix)
+        prefix.append(first)
+        rest = after.lstrip()
+
+
 def chunks(text: str) -> list[tuple[int, int]]:
     """The top-level commands of a Lean file, as line spans: each starts at a line that begins in column 0
-    outside a comment; a doc comment or an attribute line is joined to the command it precedes."""
+    outside a comment; a doc comment, an attribute line or a `… in` command is joined to the command it
+    precedes."""
     lines = text.split("\n")
     starts, depth = [], 0
     for i, line in enumerate(lines):
@@ -100,7 +123,7 @@ def chunks(text: str) -> list[tuple[int, int]]:
     for a, b in spans:
         body = "\n".join(lines[a:b]).strip()
         lead = pending if pending is not None else a
-        if only_prefix(body):
+        if only_prefix(body) or in_prefix(body):
             pending = lead
             continue
         merged.append((lead, b))
@@ -132,20 +155,22 @@ def strip_prefix(text: str) -> tuple[str, str]:
             return rest, word
 
 
-def declared(lines: list[str], span: tuple[int, int]) -> tuple[str, str, str, str]:
+def declared(lines: list[str], span: tuple[int, int]) -> tuple[str, str, str, str, str]:
     """What a command is ("decl" for a theorem or lemma, "private" for a private one, "comment", or its
-    first word), and for a declaration its name, keyword and the text after its name."""
+    first word), and for a declaration its name, keyword, the text after its name and the `… in` commands
+    before it."""
     text = "\n".join(lines[span[0]:span[1]])
     stripped = text.lstrip()
     if stripped.startswith("/-") and not stripped.startswith("/--"):
-        return "comment", "", "", ""
+        return "comment", "", "", "", ""
+    text, ins = split_in_prefix(text)
     body, word = strip_prefix(text)
     if word == "private":
-        return "private", "", "", ""
+        return "private", "", "", "", ""
     parts = body.split(None, 2)
     if word not in DECL or len(parts) < 3:
-        return word, "", "", ""
-    return "decl", parts[1], word, parts[2]
+        return word, "", "", "", ""
+    return "decl", parts[1], word, parts[2], ins
 
 
 def ends_of(cmd: str) -> str:
@@ -221,7 +246,7 @@ def main() -> None:
         for step in (-1, 1):
             k = k0 + step
             while 0 <= k < len(spans):
-                what, name, keyword, rest = declared(lines, spans[k])
+                what, name, keyword, rest, ins = declared(lines, spans[k])
                 k += step
                 if what in ("comment", "private"):
                     continue
@@ -231,7 +256,7 @@ def main() -> None:
                 if ("." not in name and "«" not in name and name != "_root_" and full not in taken
                         and (path, spans[k - step][0]) not in candidates):
                     candidates[(path, spans[k - step][0])] = {
-                        "full": full, "short": name, "keyword": keyword, "rest": rest.rstrip(),
+                        "full": full, "short": name, "keyword": keyword, "rest": rest.rstrip(), "ins": ins,
                         "near": row, "origin": f"{path}:{spans[k - step][0] + 1}"}
 
     found = levels_of(sorted({c["full"] for c in candidates.values()}), args.lean, args.mathlib)
@@ -244,7 +269,7 @@ def main() -> None:
         new = f"bench_near_{n}"
         rest = re.sub(r"(?<![\w.'])" + re.escape(c["short"]) + r"(?![\w'])", new, c["rest"])
         ends = ends_of(near["cmd"])
-        cmd = f"{c['keyword']} {new} {rest}" + (f"\n{ends}" if ends else "")
+        cmd = f"{c['ins']}{c['keyword']} {new} {rest}" + (f"\n{ends}" if ends else "")
         names = [f"benchmarkLevel{i}" for i in range(levels)]
         header_lines = near["header"].split("\n")
         universes = UNIVERSE_LINE.match(header_lines[0])
@@ -254,9 +279,10 @@ def main() -> None:
         header = "\n".join(([f"universe {' '.join(wanted)}"] if wanted else []) + body)
         statement = f"type_of% @_root_.{c['full']}" + (f".{{{', '.join(names)}}}" if names else "")
         namespace = near["target"].rpartition(".")[0]
-        out.append({"id": f"near_{n}", "target": f"{namespace}.{new}" if namespace else new, "cmd": cmd,
-                    "statement": statement, "header": header, "name": c["full"], "origin": c["origin"],
-                    "domain": near.get("domain", ""), "near": near["id"]})
+        target = f"{namespace}.{new}" if namespace else new
+        out.append({"id": f"near_{n}", "target": target, "cmd": cmd, "statement": statement, "header": header,
+                    "name": c["full"], "origin": c["origin"], "domain": near.get("domain", ""), "near": near["id"],
+                    "stock_suffix": f"theorem benchNearStatementCheck : {statement} := @_root_.{target}\n"})
     data = "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in out).encode("utf-8")
     args.output.write_bytes(gzip.compress(data, mtime=0) if args.output.suffix == ".gz" else data)
     print(f"{len(candidates)} neighbors, {len(usable)} theorems in Mathlib, {len(out)} rows written")
