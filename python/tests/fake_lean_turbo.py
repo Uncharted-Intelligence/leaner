@@ -16,8 +16,8 @@ client actually depends on, and nothing about Lean:
   it exit mid-batch, which is what a pool that has lost every worker does.
 
 It also refuses bad arguments with exit 2, like the real binary. With
-`FAKE_LEANER_STARTUP_S` set, batch and pool modes wait that many seconds before
-reading their input, as the real engine does while it imports.
+`FAKE_LEANER_STARTUP_S` set, batch, pool and tactic modes wait that many seconds
+before reading their input, as the real engine does while it imports.
 
 As `leaner check --json FILE...` it answers one verdict per `.lean` file, or per
 line of a `.jsonl` list, and exits as the command does: 0 when every proof is
@@ -138,6 +138,7 @@ def run_batch(stream: bool = False) -> None:
 
 
 def run_tactic() -> None:
+    time.sleep(float(os.environ.get("FAKE_LEANER_STARTUP_S", "0")))
     states: list[dict | None] = []
 
     def alloc(n_goals: int) -> int:

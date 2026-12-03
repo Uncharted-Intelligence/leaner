@@ -254,6 +254,7 @@ class AsyncTacticServer:
         transport_factory: TransportFactory | None = None,
         *,
         request_timeout_s: float = 120.0,
+        start_timeout_s: float = 600.0,
         strict: bool = False,
         binary: str | Path | None = None,
         project: str | Path | None = None,
@@ -284,15 +285,20 @@ class AsyncTacticServer:
                     command, cwd=env.cwd, env=env.environ(), stderr_path=stderr_path
                 )
 
-        if request_timeout_s < 0:
-            raise LeanerUsageError("request_timeout_s must be non-negative")
+        if request_timeout_s < 0 or start_timeout_s < 0:
+            raise LeanerUsageError("request_timeout_s and start_timeout_s must be non-negative")
         self.server_id = server_id
         self.request_timeout_s = request_timeout_s
+        #: How long a new process may take to answer at all (its import): the first request after
+        #: a start waits for that under this limit, not under `request_timeout_s`; 0 means no limit.
+        self.start_timeout_s = start_timeout_s
         self._transport_factory = transport_factory
         self._transport = transport_factory(server_id)
         self._epoch = 0
         self._seq = 0
         self._started = False
+        #: Whether the process has answered since it started, so that its import is done.
+        self._ready = False
         self._closed = False
         self._lock = asyncio.Lock()
 
@@ -464,8 +470,21 @@ class AsyncTacticServer:
             self._seq += 1
             request_id = f"lt-{self.server_id}-{self._seq}"
             request = {"id": request_id, **payload}
+            starting = False
             try:
                 await self._ensure_started_unlocked()
+                if not self._ready:
+                    # A new process reads nothing before its import is done, which can take longer
+                    # than any one request should: wait for that under its own limit, so that
+                    # `request_timeout_s` bounds the request alone (see `TacticServer._request`).
+                    starting = True
+                    probe_id = f"{request_id}-start"
+                    probe = await self._transport.request(
+                        {"id": probe_id, "op": "stats"}, timeout_s=self.start_timeout_s
+                    )
+                    self._validate_envelope(probe, probe_id)
+                    self._ready = True
+                    starting = False
                 response = await self._transport.request(
                     request, timeout_s=self.request_timeout_s
                 )
@@ -477,6 +496,12 @@ class AsyncTacticServer:
                 raise
             except TimeoutError as exc:
                 await self._restart_after_failure(exc)
+                if starting:
+                    raise LeanerTimeout(
+                        f"tactic server {self.server_id} did not start within "
+                        f"{self.start_timeout_s}s; process restarted. If its import is that slow, "
+                        f"raise start_timeout_s."
+                    ) from exc
                 raise LeanerTimeout(
                     f"tactic server {self.server_id} timed out; process restarted"
                 ) from exc
@@ -571,6 +596,7 @@ class AsyncTacticServer:
 
     async def _ensure_started_unlocked(self) -> None:
         if not self._started:
+            self._ready = False
             await self._transport.start()
             self._started = True
 
@@ -794,6 +820,7 @@ class AsyncTacticServerPool:
         prebuild_search: bool = False,
         strict: bool = False,
         request_timeout_s: float = 120.0,
+        start_timeout_s: float = 600.0,
         searches_per_server: int = 0,
         stderr_base: str | Path | None = None,
         stream_limit: int = DEFAULT_STREAM_LIMIT,
@@ -847,7 +874,8 @@ class AsyncTacticServerPool:
                 )
 
         self._servers = tuple(
-            AsyncTacticServer(i, factory, request_timeout_s=request_timeout_s)
+            AsyncTacticServer(i, factory, request_timeout_s=request_timeout_s,
+                              start_timeout_s=start_timeout_s)
             for i in range(size)
         )
         self._lifecycle_lock = asyncio.Lock()

@@ -141,6 +141,11 @@ restarts the server. Whenever a server process ends (a timeout, a crash, or
 `close`), the states it issued are refused afterwards, never sent to the
 process that replaces it.
 
+The client waits `request_timeout_s` (120 s) for each answer; keep it above the
+server's own `timeout_s`. A new process answers nothing until its imports are
+loaded, so the first request after a start waits for that under
+`start_timeout_s` (600 s) instead.
+
 `done` means that no goals are left; `proved` means that the finished proof also
 passed Lean's kernel. Neither excludes `sorry`, which closes every goal: count a
 step as a proof when `proved` is true and `used_sorry` is not, or open the server

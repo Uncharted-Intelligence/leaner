@@ -174,6 +174,7 @@ class TacticServer:
         prebuild_search: bool = False,
         strict: bool = False,
         request_timeout_s: float = 120.0,
+        start_timeout_s: float = 600.0,
         stderr_path: str | Path | None = None,
         server_id: int = 0,
         use_lake_env: bool = True,
@@ -182,8 +183,8 @@ class TacticServer:
         _validate_tactic_lanes(tactic_lanes, isolate_tactics)
         if heartbeats < 0 or timeout_s < 0:
             raise LeanerUsageError("heartbeats and timeout_s must not be negative")
-        if request_timeout_s < 0:
-            raise LeanerUsageError("request_timeout_s must not be negative")
+        if request_timeout_s < 0 or start_timeout_s < 0:
+            raise LeanerUsageError("request_timeout_s and start_timeout_s must not be negative")
         self.env = LeanerEnv.locate(
             binary, project=project, launcher=launcher, use_lake_env=use_lake_env
         )
@@ -206,9 +207,15 @@ class TacticServer:
         #: `timeout_s` or a tactic the server would have failed cleanly instead
         #: kills the process.
         self.request_timeout_s = request_timeout_s
+        #: How long a new process may take to start (its import, and `prebuild_search`'s indexes)
+        #: before it answers. Its first request waits for that under this limit, not under
+        #: `request_timeout_s`, which bounds each request once the process is up; 0 means no limit.
+        self.start_timeout_s = start_timeout_s
         self.imports = imports
         self.stderr_path = Path(stderr_path) if stderr_path is not None else None
         self._proc: subprocess.Popen[str] | None = None
+        #: Whether the process has answered since it started, so that its import is done.
+        self._ready = False
         self._stderr_handle: Any = None
         #: The thread currently blocked reading a response, if any. Kept so a
         #: reset can wait for it instead of closing the pipe underneath it.
@@ -267,6 +274,7 @@ class TacticServer:
             self.stderr_path.parent.mkdir(parents=True, exist_ok=True)
             self._stderr_handle = self.stderr_path.open("ab", buffering=0)
             stderr = self._stderr_handle
+        self._ready = False
         self._proc = subprocess.Popen(
             self._argv(),
             stdin=subprocess.PIPE,
@@ -354,76 +362,96 @@ class TacticServer:
             self._start_locked()
             if state is not None:
                 self._check_affinity(state)
-            proc = self._proc
-            if proc is None or proc.stdin is None or proc.stdout is None:
-                raise LeanerProtocolError("tactic server has no pipes")
-            self._seq += 1
-            request_id = f"lt-{self.server_id}-{self._seq}"
-            wire = json.dumps({"id": request_id, **dict(payload)}, ensure_ascii=False) + "\n"
+            if not self._ready:
+                # A new process reads nothing before its import is done, which can take longer than
+                # any one request should (a cold cache, a loaded machine). Wait for that under its
+                # own limit: charged to the request, it timed the request out, and the replacement
+                # imported again, so a server whose import outlasted `request_timeout_s` never
+                # became usable.
+                self._exchange({"op": "stats"}, self.start_timeout_s, starting=True)
+                self._ready = True
+            return self._exchange(payload, self.request_timeout_s), self._epoch
 
-            result: dict[str, Any] = {}
-            failure: list[BaseException] = []
+    def _exchange(
+        self, payload: Mapping[str, Any], timeout_s: float, *, starting: bool = False
+    ) -> dict[str, Any]:
+        """Send one request to the running process and read its response, waiting `timeout_s`
+        seconds at most (0: no limit). Called with the lock held."""
+        proc = self._proc
+        if proc is None or proc.stdin is None or proc.stdout is None:
+            raise LeanerProtocolError("tactic server has no pipes")
+        self._seq += 1
+        request_id = f"lt-{self.server_id}-{self._seq}"
+        wire = json.dumps({"id": request_id, **dict(payload)}, ensure_ascii=False) + "\n"
 
-            def transact() -> None:
-                try:
-                    proc.stdin.write(wire)
-                    proc.stdin.flush()
-                    line = proc.stdout.readline()
-                    if not line:
-                        raise LeanerProtocolError("tactic server closed stdout")
-                    result["response"] = json.loads(line)
-                except BaseException as exc:  # noqa: BLE001 - re-raised below
-                    failure.append(exc)
+        result: dict[str, Any] = {}
+        failure: list[BaseException] = []
 
-            worker = threading.Thread(target=transact, daemon=True)
-            self._reader = worker
-            worker.start()
-            worker.join(self.request_timeout_s if self.request_timeout_s > 0 else None)
-            if worker.is_alive():
-                self._hard_reset()
+        def transact() -> None:
+            try:
+                proc.stdin.write(wire)
+                proc.stdin.flush()
+                line = proc.stdout.readline()
+                if not line:
+                    raise LeanerProtocolError("tactic server closed stdout")
+                result["response"] = json.loads(line)
+            except BaseException as exc:  # noqa: BLE001 - re-raised below
+                failure.append(exc)
+
+        worker = threading.Thread(target=transact, daemon=True)
+        self._reader = worker
+        worker.start()
+        worker.join(timeout_s if timeout_s > 0 else None)
+        if worker.is_alive():
+            self._hard_reset()
+            if starting:
                 raise LeanerTimeout(
-                    f"tactic server {self.server_id} did not answer within "
-                    f"{self.request_timeout_s}s; process restarted. If the tactic itself is "
-                    f"slow, lower timeout_s so the server fails it cleanly instead."
+                    f"tactic server {self.server_id} did not start within {timeout_s}s; process "
+                    f"stopped. If its import is that slow, raise start_timeout_s."
                 )
-            self._reader = None
-            if failure:
-                exc = failure[0]
-                exit_code = proc.poll()
-                if exit_code is None:
-                    try:
-                        exit_code = proc.wait(timeout=0.1)
-                    except subprocess.TimeoutExpired:
-                        pass
-                self._hard_reset()
-                if exit_code == _HARD_TIMEOUT_EXIT_CODE:
-                    raise LeanerTimeout(
-                        f"tactic server {self.server_id} hit a non-cooperative tactic; "
-                        "hard deadline enforced and process restarted"
-                    ) from exc
-                if isinstance(exc, json.JSONDecodeError):
-                    raise LeanerProtocolError(
-                        "tactic server returned a line that is not JSON; process restarted"
-                    ) from exc
-                if isinstance(exc, LeanerProtocolError):
-                    # `raise` bare would look for an active exception, and there
-                    # is none: this was caught on the reader thread and carried
-                    # here in a list.
-                    raise exc
-                raise LeanerProtocolError(
-                    f"tactic server {self.server_id} failed: {exc}; process restarted"
+            raise LeanerTimeout(
+                f"tactic server {self.server_id} did not answer within "
+                f"{timeout_s}s; process restarted. If the tactic itself is "
+                f"slow, lower timeout_s so the server fails it cleanly instead."
+            )
+        self._reader = None
+        if failure:
+            exc = failure[0]
+            exit_code = proc.poll()
+            if exit_code is None:
+                try:
+                    exit_code = proc.wait(timeout=0.1)
+                except subprocess.TimeoutExpired:
+                    pass
+            self._hard_reset()
+            if exit_code == _HARD_TIMEOUT_EXIT_CODE:
+                raise LeanerTimeout(
+                    f"tactic server {self.server_id} hit a non-cooperative tactic; "
+                    "hard deadline enforced and process restarted"
                 ) from exc
-
-            response = result.get("response")
-            if not isinstance(response, dict):
-                self._hard_reset()
-                raise LeanerProtocolError("tactic server response is not a JSON object")
-            if response.get("id") != request_id:
-                self._hard_reset()
+            if isinstance(exc, json.JSONDecodeError):
                 raise LeanerProtocolError(
-                    "tactic server response id does not match the request; process restarted"
-                )
-            return response, self._epoch
+                    "tactic server returned a line that is not JSON; process restarted"
+                ) from exc
+            if isinstance(exc, LeanerProtocolError):
+                # `raise` bare would look for an active exception, and there
+                # is none: this was caught on the reader thread and carried
+                # here in a list.
+                raise exc
+            raise LeanerProtocolError(
+                f"tactic server {self.server_id} failed: {exc}; process restarted"
+            ) from exc
+
+        response = result.get("response")
+        if not isinstance(response, dict):
+            self._hard_reset()
+            raise LeanerProtocolError("tactic server response is not a JSON object")
+        if response.get("id") != request_id:
+            self._hard_reset()
+            raise LeanerProtocolError(
+                "tactic server response id does not match the request; process restarted"
+            )
+        return response
 
     def _hard_reset(self) -> None:
         self._stop_locked()

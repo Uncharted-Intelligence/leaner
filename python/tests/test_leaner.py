@@ -455,6 +455,70 @@ def test_client_timeout_restarts_the_process(fake: Path) -> None:
         assert s.init("theorem t3 : True := by").n_goals == 1
 
 
+def test_a_slow_start_is_not_charged_to_the_first_request(fake: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A server reads no request before its import is done, which can take longer than any one
+    request should (a cold cache, a loaded machine). The first request after a start waits for the
+    start under `start_timeout_s`; `request_timeout_s` bounds each request once the server is up.
+    Charged to the first request, the import timed it out, and the replacement imported again:
+    the server never became usable."""
+    import time
+
+    monkeypatch.setenv("FAKE_LEANER_STARTUP_S", "3")
+    with server(fake, request_timeout_s=1.0) as s:
+        state = s.init("theorem t : True := by")
+        assert state.n_goals == 1
+        t0 = time.monotonic()
+        with pytest.raises(LeanerTimeout, match="did not answer"):
+            s.apply(state, "HANG")
+        assert time.monotonic() - t0 < 2.5
+        # The replacement imports again, and its first request waits for that too.
+        assert s.init("theorem t2 : True := by").n_goals == 1
+
+
+def test_a_start_past_start_timeout_s_is_stopped(fake: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+
+    monkeypatch.setenv("FAKE_LEANER_STARTUP_S", "20")
+    s = server(fake, start_timeout_s=1.0)
+    try:
+        t0 = time.monotonic()
+        with pytest.raises(LeanerTimeout, match="did not start"):
+            s.init("theorem t : True := by")
+        assert time.monotonic() - t0 < 10
+        assert s._proc is None
+    finally:
+        s.close()
+
+
+def test_async_a_slow_start_is_not_charged_to_the_first_request(fake: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+
+    from leaner.aio import AsyncTacticServer
+
+    monkeypatch.setenv("FAKE_LEANER_STARTUP_S", "3")
+
+    async def go() -> None:
+        async with AsyncTacticServer(0, binary=fake, launcher=(sys.executable,), use_lake_env=False,
+                                     request_timeout_s=1.0) as s:
+            state = await s.init("theorem t : True := by")
+            assert state.n_goals == 1
+            t0 = time.monotonic()
+            with pytest.raises(LeanerTimeout, match="timed out"):
+                await s.apply(state, "HANG")
+            assert time.monotonic() - t0 < 2.5
+            assert (await s.init("theorem t2 : True := by")).n_goals == 1
+        async with AsyncTacticServer(0, binary=fake, launcher=(sys.executable,), use_lake_env=False,
+                                     start_timeout_s=0.5) as s:
+            monkeypatch.setenv("FAKE_LEANER_STARTUP_S", "20")
+            await s.restart()
+            t0 = time.monotonic()
+            with pytest.raises(LeanerTimeout, match="did not start"):
+                await s.init("theorem t : True := by")
+            assert time.monotonic() - t0 < 10
+
+    asyncio.run(go())
+
+
 def test_server_hard_timeout_is_classified_and_restarted(fake: Path) -> None:
     with server(fake, request_timeout_s=10.0) as s:
         state = s.init("theorem t : True := by")
