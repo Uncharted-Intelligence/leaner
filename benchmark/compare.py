@@ -46,6 +46,8 @@ STOCK_TEMPLATE = "import Mathlib\n{header}{cmd}\n"
 # header's scopes, before the `end` lines that close them at the end of the proof.
 SUFFIX_PLACE = "before the trailing `end` lines of cmd"
 END_LINE = re.compile(r"^end(\s+\S+)?\s*$")
+# An error as Lean prints it, `error:` or, for a named error, `error(lean.unknownIdentifier):`.
+ERROR = re.compile(r"\berror(\([^()\s]*\))?:")
 CACHE_FORMAT = 1
 # The parts of a verdict that two Leaner runs must agree on; messages and times may differ.
 VERDICT_KEYS = ("ok", "used_sorry", "declared_axiom", "timeout", "canceled")
@@ -135,10 +137,10 @@ def stock_check(lean: Path, path: Path, env: dict, timeout: float) -> dict:
         return {"ok": False, "status": "timeout", "returncode": None,
                 "elapsed_s": round(time.monotonic() - begin, 3), "first_error": None}
     output = done.stdout + done.stderr
-    ok = (done.returncode == 0 and "error:" not in output
+    ok = (done.returncode == 0 and not ERROR.search(output)
           and "declaration uses `sorry`" not in output and "declaration uses 'sorry'" not in output)
     status = "accepted" if ok else "signal" if done.returncode < 0 else "rejected"
-    first_error = next((line.strip()[:300] for line in output.splitlines() if "error:" in line), None)
+    first_error = next((line.strip()[:300] for line in output.splitlines() if ERROR.search(line)), None)
     return {"ok": ok, "status": status, "returncode": done.returncode,
             "elapsed_s": round(time.monotonic() - begin, 3), "first_error": first_error}
 
