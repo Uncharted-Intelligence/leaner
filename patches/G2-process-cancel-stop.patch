@@ -522,7 +522,7 @@ index bf73811..9ba7161 100644
    withTransparency TransparencyMode.all <| evalTactic stx[1]
  
 diff --git a/src/Lean/Elab/Tactic/Induction.lean b/src/Lean/Elab/Tactic/Induction.lean
-index 4b8b54b..b1a44f3 100644
+index 4b8b54b..baa17bd 100644
 --- a/src/Lean/Elab/Tactic/Induction.lean
 +++ b/src/Lean/Elab/Tactic/Induction.lean
 @@ -2,6 +2,7 @@
@@ -542,7 +542,39 @@ index 4b8b54b..b1a44f3 100644
        finally
          pushGoals goals
  
-@@ -395,7 +396,7 @@ where
+@@ -363,10 +364,20 @@ where
+         let finished ← IO.Promise.new
+         let altPromises ← altStxs.mapM fun _ => IO.Promise.new
+         let cancelTk? := (← readThe Core.Context).cancelTk?
++        -- The goals of the alternatives and the variables generalized, cleared and tagged were made
++        -- by elaborating this tactic afresh, and a reused alternative restores the state the old
++        -- version reached, whose metavariable context names the goals and variables of its own
++        -- elaboration. The two agree only when both elaborations made the same ones: a checker that
++        -- answers an instance problem from an earlier run instead of searching again draws fewer
++        -- fresh names, and its goals would then name other metavariables of the restored context.
++        let ngen ← getNGen
++        let split := mkAtom <| toString (alts.map (·.mvarId.name), generalized.map (·.name),
++          toClear.map (·.name), toTag.map (·.2.name), numEqs, ngen.namePrefix, ngen.idx)
+         tacSnap.new.resolve {
+           transformed.raw := {
+-            -- save all relevant syntax here for comparison with next document version
+-            stx := mkNullNode altStxs
++            -- save all relevant syntax here for comparison with next document version; the split
++            -- follows the alternatives, which `withNarrowedArgTacticReuse` compares up to their index
++            stx := mkNullNode (altStxs.push split)
+             diagnostics := .empty
+             inner? := none
+             finished := {
+@@ -388,6 +399,8 @@ where
+             -- (access to `raw` is fine here as there should be no transformation in this case
+             -- anyway, see `resolve` above)
+             let oldParsed := old.val.get.transformed.raw
++            -- reuse an alternative only after the same split (see `split` above)
++            guard <| oldParsed.stx.getArgs.back?.map (·.getAtomVal) == some split.getAtomVal
+             -- use old version of `mkNullNode altsSyntax` as guard, will be compared with new
+             -- version and picked apart in `applyAltStx`
+             return ⟨oldParsed.stx, (← old.val.get.next[i]?)⟩
+@@ -395,7 +408,7 @@ where
          }
          finished.resolve {
            diagnostics := .empty
@@ -551,7 +583,7 @@ index 4b8b54b..b1a44f3 100644
            moreSnaps := (← Core.getAndEmptySnapshotTasks)
          }
          return toAdmit
-@@ -564,9 +565,10 @@ where
+@@ -564,9 +577,10 @@ where
        Term.withoutTacticIncrementality true do
          let go := evalTacticAt optPreTac[0] mvarId
          if (← read).recover then

@@ -3,10 +3,11 @@
 import json
 from contextlib import contextmanager
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 
-from resident import Resident, request
+from resident import LEAN, Resident, request
 
 
 class CandidateSnapshotTests(unittest.TestCase):
@@ -95,6 +96,48 @@ def elabAssertSnapshot : CommandElab := fun _ => do
                             result = server.send({**request(command), "id": str(i)})
                             self.assertTrue(result["ok"], result)
                     self.assertEqual(path.read_text(), expected)
+
+    def test_an_alternative_is_reused_only_after_the_same_case_split(self):
+        # `cases` elaborates its target afresh, then restores the states the earlier candidate reached in
+        # the alternatives that did not change. A shared instance answer let the later candidate's
+        # elaboration of `Decidable.em (a ≤ b)` draw fewer fresh names than the earlier one's search, so
+        # its goals for the alternatives had other names than the restored states expected: a correct
+        # proof was rejected ("The metavariable below has already been assigned").
+        statement = "∀ a b : Nat, a ≤ b ∨ ¬ a ≤ b"
+        proof = ("theorem t (a b : Nat) : a ≤ b ∨ ¬ a ≤ b := by\n  cases Decidable.em (a ≤ b) with\n"
+                 "  | inl h => exact Or.inl h\n  | inr h =>\n    exact Or.inr h")
+        commands = [proof, proof + "\n    skip", proof.replace("exact Or.inr h", "exact Or.inl h"), proof + "\n    done"]
+        for count in (0, 4):
+            with self.server(count) as server:
+                got = [server.send(request(command, statement))["ok"] for command in commands]
+                self.assertEqual(got, [True, True, False, True], count)
+        rows = [{**request(command, statement), "id": str(i)} for i, command in enumerate(commands)]
+        proc = subprocess.run([LEAN, "-j2", "--turbo", "--mode", "pool", "--stream", "--imports", "Lean", "--jobs", "1"],
+                              input="".join(json.dumps(row) + "\n" for row in rows), capture_output=True, text=True,
+                              timeout=300)
+        got = {verdict["id"]: verdict["ok"] for verdict in map(json.loads, proc.stdout.splitlines())}
+        self.assertEqual(got, {"0": True, "1": True, "2": False, "3": True}, proc.stdout)
+
+    def test_an_unchanged_alternative_is_reused_after_the_same_split(self):
+        # The guard against another split must not cost the reuse it protects: a split on a hypothesis is
+        # the same in every candidate, and one on `Decidable.em p` is the same from the second candidate
+        # on, once the instance problem is answered from the shared cache in each.
+        with tempfile.TemporaryDirectory(prefix="turbo-alternative-reuse-") as directory:
+            for split, runs in (("cases h with", 1), ("cases Decidable.em p with", 2)):
+                path = Path(directory) / "runs"
+                path.write_text("")
+                literal = json.dumps(str(path))
+
+                def command(last):
+                    return (f"theorem t (p q : Prop) [Decidable p] (h : p ∨ ¬ p) (hq : q) : q := by\n  {split}\n"
+                            f"  | inl h =>\n    run_tac do\n      let text ← IO.FS.readFile {literal}\n"
+                            f"      IO.FS.writeFile {literal} (text ++ \"x\")\n    exact hq\n  | inr h =>\n    {last}")
+                statement = "∀ (p q : Prop) [Decidable p], (p ∨ ¬ p) → q → q"
+                with self.server(4) as server:
+                    for last in ("exact hq", "exact hq\n    skip", "skip\n    exact hq"):
+                        result = server.send(request(command(last), statement))
+                        self.assertTrue(result["ok"], (split, last, result))
+                self.assertEqual(len(path.read_text()), runs, split)
 
     def test_verdicts_and_diagnostics_match(self):
         prefix = "theorem t (n : Nat) : n + 0 = n := by\n  have h : n + 0 = n := by rfl\n  "
