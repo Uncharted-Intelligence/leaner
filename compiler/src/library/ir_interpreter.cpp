@@ -50,6 +50,7 @@ Modified by Uncharted Intelligence for Leaner (see NOTICE).
 #include "runtime/option_ref.h"
 #include "runtime/array_ref.h"
 #include "runtime/compact.h"
+#include "runtime/alloc.h"
 #include "kernel/trace.h"
 #include "library/constants.h"
 #include "library/time_task.h"
@@ -673,7 +674,11 @@ class interpreter {
         imported_interp_cache & c = imported_cache();
         auto it = c.m_decls->find(fn);
         if (it != c.m_decls->end()) return optional<decl>(it->second);
+        // Kept for the thread's later instances, which find it for no heartbeats, so finding it costs none
+        // either (see `load`).
+        uint64_t heartbeats = get_num_heartbeats();
         option_ref<decl> d(lean_ir_find_imported_env_decl(m_env.to_obj_arg(), fn.to_obj_arg()));
+        set_heartbeats(heartbeats);
         if (!d) return optional<decl>();
         decl r = d.get().value();
         c.m_decls->insert({ fn, r });
@@ -1144,6 +1149,9 @@ private:
             return m_symbol_cache.insert({ fn, e_new }).first->second;
         }
         symbol_cache_entry e_new { get_decl(fn), {nullptr, false} };
+        // Kept for the process's later lookups, which find it for no heartbeats, so resolving it costs none either
+        // (see `load`); `get_decl` is charged on both paths.
+        uint64_t heartbeats = get_num_heartbeats();
         if (decl_tag(e_new.m_decl) == decl_kind::Extern || has_init_attribute(m_env, fn) ||
                 (m_prefer_native && module_may_be_native(fn))) {
             string_ref mangled = get_symbol_stem(m_env, fn);
@@ -1166,6 +1174,7 @@ private:
         if (e_new.m_native.m_boxed && decl_tag(e_new.m_decl) == decl_kind::Extern)
             e_new.m_native.m_primitive = find_primitive(e_new.m_decl);
         g_native_symbol_cache->insert({ fn, e_new.m_native });
+        set_heartbeats(heartbeats);
         return m_symbol_cache.insert({ fn, e_new }).first->second;
     }
 
@@ -1237,12 +1246,18 @@ private:
         // initializer, suggesting some incorrect `meta` phase setup. Let's make sure we give a
         // better signal than a segfault in that case.
         lean_always_assert(fn_body_tag(decl_fun_body(e.m_decl)) != fn_body_kind::Unreachable);
+        uint64_t heartbeats = get_num_heartbeats();
         value r = eval_body(decl_fun_body(e.m_decl));
         pop_frame(r, decl_type(e.m_decl));
         m_constant_cache.insert({ fn, constant_cache_entry { type_is_scalar(t), r } });
         if (!type_is_scalar(t) && imported_decl(fn) && is_plain_value(r.m_obj)) {
             inc(r.m_obj);
             imported_cache().m_values->insert({ fn, r.m_obj });
+            /* The thread's later instances find the value for no heartbeats, so making it costs none
+               either: `maxHeartbeats` limits what a command allocates, and a command's count must not depend
+               on which commands the thread ran before (as `Environment.realizeValue` keeps it from
+               depending on which thread realized a value first). */
+            set_heartbeats(heartbeats);
         }
         return r;
     }

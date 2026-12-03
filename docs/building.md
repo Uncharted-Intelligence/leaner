@@ -146,9 +146,11 @@ along the way differs, and upstream's full test suite says so: on `v4.35.0`,
 the other six show these differences.
 
 - **Heartbeats.** `maxHeartbeats` counts allocations, and Leaner's unifier and
-  `instantiateMVars` allocate less, so a limit is reached later: elaboration
-  that runs out of heartbeats in Lean can finish in Leaner
-  (`elab/try_heartbeats`).
+  `instantiateMVars` allocate less, and what Leaner keeps from one command for
+  the next costs no heartbeats to make (the interpreter's copies of imported
+  code and constants and the native functions it looked up), so a limit is
+  reached later: elaboration that runs out of heartbeats in Lean can finish in
+  Leaner (`elab/try_heartbeats`).
 - **Internal names.** Leaner's elaborator draws fewer fresh names, so the
   `_uniq.N` names in info trees and in the language server's completion data
   are numbered differently (`elab/info_trees`,

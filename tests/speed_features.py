@@ -548,6 +548,39 @@ class SpeedFeatures(unittest.TestCase):
                 self.assertEqual(by_itself["ok"], name == "accepted", by_itself)
                 self.assertEqual(after["ok"], by_itself["ok"], after)
 
+    def test_a_requests_heartbeats_do_not_depend_on_interpreted_code_run_before_it(self):
+        # Code of a module without native code runs in the interpreter, which keeps the IR it looks up and the
+        # values of the constants it evaluates for the worker's later interpreter instances, and the native
+        # functions it resolves for the whole process. The first request to use one paid for it, and a later
+        # one found it kept: a proof using an imported table took 19,323 heartbeats alone and 3,054 after
+        # another request had used it. What a worker keeps now costs no heartbeats to make either.
+        count = ('open Lean Elab Command in\nelab "hb_count " c:command : command => do\n'
+                 '  let h0 ← IO.getNumHeartbeats\n  elabCommand c\n'
+                 '  logInfo m!"hb {(← IO.getNumHeartbeats) - h0}"\n')
+        proof = "theorem proof : True := by\n  use_interp_table\n  trivial\n"
+        with tempfile.TemporaryDirectory(prefix="leaner-interpreted-") as directory:
+            Path(directory, "InterpTable.lean").write_text(
+                "import Lean\nopen Lean Elab Tactic\n"
+                "def interpTable : Array Nat := (List.range 4000).toArray.map (· * 7)\n"
+                'elab "use_interp_table" : tactic => do\n'
+                '  unless interpTable.size == 4000 do throwError "table"\n')
+            env = dict(os.environ, LEAN_PATH=directory, LEAN_NUM_THREADS="2")
+            built = subprocess.run([LEAN, "-o", "InterpTable.olean", "InterpTable.lean"], cwd=directory,
+                                   text=True, capture_output=True, timeout=120, env=env)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+
+            def heartbeats(*before):
+                cmds = [*before, count + "hb_count " + proof]
+                rows = [request(str(i), f"-- {i}\n{cmd}") for i, cmd in enumerate(cmds)]
+                got = {r["id"]: r for r in batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "0",
+                                                 "--imports", "Lean,InterpTable", env={"LEAN_PATH": directory})}
+                last = got[str(len(cmds) - 1)]
+                self.assertTrue(last["ok"], last)
+                return next(int(w.split()[1]) for w in last["warnings"] if w.startswith("hb "))
+
+            alone, after = heartbeats(), heartbeats(proof)
+            self.assertLess(abs(after - alone), alone / 50, (alone, after))
+
     def test_a_library_search_finds_what_it_finds_alone(self):
         # A worker keeps `exact?`'s import tree, which each search expands lazily under its own reducibility
         # settings. A search under `attribute [local irreducible] Ne` stored expansions that hid the lemma from a

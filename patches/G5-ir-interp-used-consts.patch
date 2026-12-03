@@ -43,7 +43,7 @@ index 228b06a..ad561b7 100644
  @[export lean_ir_find_env_decl_boxed]
  private def findInterpDeclBoxed (env : Environment) (declName : Name) : Option Decl :=
 diff --git a/src/library/ir_interpreter.cpp b/src/library/ir_interpreter.cpp
-index c1912d9..b661ccf 100644
+index c1912d9..32276ff 100644
 --- a/src/library/ir_interpreter.cpp
 +++ b/src/library/ir_interpreter.cpp
 @@ -25,10 +25,17 @@ code by checking for the mangled symbol via dlsym/GetProcAddress, which is also
@@ -64,15 +64,16 @@ index c1912d9..b661ccf 100644
  #ifdef LEAN_WINDOWS
  #include <windows.h>
  #include <psapi.h>
-@@ -42,6 +49,7 @@ functions, which have a (relatively) homogeneous ABI that we can use without run
+@@ -42,6 +49,8 @@ functions, which have a (relatively) homogeneous ABI that we can use without run
  #include "runtime/io.h"
  #include "runtime/option_ref.h"
  #include "runtime/array_ref.h"
 +#include "runtime/compact.h"
++#include "runtime/alloc.h"
  #include "kernel/trace.h"
  #include "library/constants.h"
  #include "library/time_task.h"
-@@ -365,11 +373,23 @@ void * lookup_symbol_in_cur_exe(char const * sym) {
+@@ -365,11 +374,23 @@ void * lookup_symbol_in_cur_exe(char const * sym) {
  class interpreter;
  LEAN_THREAD_PTR(interpreter, g_interpreter);
  
@@ -96,7 +97,7 @@ index c1912d9..b661ccf 100644
  };
  
  // Caches native symbol lookup successes _and_ failures; we assume no native code is loaded or
-@@ -377,20 +397,247 @@ struct native_symbol_cache_entry {
+@@ -377,20 +398,247 @@ struct native_symbol_cache_entry {
  name_hash_map<native_symbol_cache_entry> * g_native_symbol_cache;
  std::shared_mutex * g_native_symbol_cache_mutex;
  
@@ -347,7 +348,7 @@ index c1912d9..b661ccf 100644
      elab_environment const & m_env;
      options const & m_opts;
      // if `false`, use IR code where possible
-@@ -409,6 +656,29 @@ class interpreter {
+@@ -409,6 +657,33 @@ class interpreter {
      };
      // caches symbol lookup successes _and_ failures
      name_hash_map<symbol_cache_entry> m_symbol_cache;
@@ -368,7 +369,11 @@ index c1912d9..b661ccf 100644
 +        imported_interp_cache & c = imported_cache();
 +        auto it = c.m_decls->find(fn);
 +        if (it != c.m_decls->end()) return optional<decl>(it->second);
++        // Kept for the thread's later instances, which find it for no heartbeats, so finding it costs none
++        // either (see `load`).
++        uint64_t heartbeats = get_num_heartbeats();
 +        option_ref<decl> d(lean_ir_find_imported_env_decl(m_env.to_obj_arg(), fn.to_obj_arg()));
++        set_heartbeats(heartbeats);
 +        if (!d) return optional<decl>();
 +        decl r = d.get().value();
 +        c.m_decls->insert({ fn, r });
@@ -377,7 +382,7 @@ index c1912d9..b661ccf 100644
  
      /** \brief Get current stack frame */
      inline frame & get_frame() {
-@@ -418,7 +688,7 @@ class interpreter {
+@@ -418,7 +693,7 @@ class interpreter {
      /** \brief Get reference to stack slot of IR variable */
      inline value & var(var_id const & v) {
          // variables are 1-indexed
@@ -386,7 +391,7 @@ index c1912d9..b661ccf 100644
          // we don't know the frame size (unless we do an additional IR pass), so we extend it dynamically
          if (i >= m_arg_stack.size()) {
              m_arg_stack.resize(i + 1);
-@@ -443,7 +713,7 @@ public:
+@@ -443,7 +718,7 @@ public:
      }
  
  private:
@@ -395,7 +400,7 @@ index c1912d9..b661ccf 100644
          // an "irrelevant" argument is type- or proof-erased; we can use an arbitrary value for it
          return arg_is_irrelevant(a) ? box(0) : var(arg_var_id(a));
      }
-@@ -632,7 +902,7 @@ private:
+@@ -632,7 +907,7 @@ private:
              ss << ex.what() << "\n";
              ss << "interpreter stacktrace:\n";
              for (unsigned i = 0; i < m_call_stack.size(); i++) {
@@ -404,7 +409,7 @@ index c1912d9..b661ccf 100644
              }
              throw throwable(ss);
          }
-@@ -651,9 +921,10 @@ private:
+@@ -651,9 +926,10 @@ private:
                      expr const & e = fn_body_vdecl_expr(b);
                      fn_body const & cont = fn_body_vdecl_cont(b);
                      // tail recursion?
@@ -417,7 +422,7 @@ index c1912d9..b661ccf 100644
                          // tail recursion! copy argument values to parameter slots and reset `b`
                          array_ref<arg> const & args = expr_fap_args(e);
                          // argument and parameter slots may overlap, so first copy arguments to end of stack
-@@ -808,12 +1079,14 @@ private:
+@@ -808,12 +1084,14 @@ private:
                         tout() << "\n";);
          });
          m_call_stack.emplace_back(decl_fun_id(d), arg_bp, m_jp_stack.size());
@@ -433,7 +438,7 @@ index c1912d9..b661ccf 100644
          DEBUG_CODE({
              lean_trace(*g_interpreter_call,
                         tout() << std::string(m_call_stack.size(), ' ')
-@@ -823,8 +1096,36 @@ private:
+@@ -823,8 +1101,36 @@ private:
         });
      }
  
@@ -471,7 +476,7 @@ index c1912d9..b661ccf 100644
          auto e = m_symbol_cache.find(fn);
          if (e != m_symbol_cache.end()) {
              return e->second;
-@@ -833,19 +1134,18 @@ private:
+@@ -833,19 +1139,21 @@ private:
          auto ne = g_native_symbol_cache->find(fn);
          if (ne != g_native_symbol_cache->end()) {
              symbol_cache_entry e_new { get_decl(fn), ne->second };
@@ -490,12 +495,15 @@ index c1912d9..b661ccf 100644
          }
          symbol_cache_entry e_new { get_decl(fn), {nullptr, false} };
 -        if (m_prefer_native || decl_tag(e_new.m_decl) == decl_kind::Extern || has_init_attribute(m_env, fn)) {
++        // Kept for the process's later lookups, which find it for no heartbeats, so resolving it costs none either
++        // (see `load`); `get_decl` is charged on both paths.
++        uint64_t heartbeats = get_num_heartbeats();
 +        if (decl_tag(e_new.m_decl) == decl_kind::Extern || has_init_attribute(m_env, fn) ||
 +                (m_prefer_native && module_may_be_native(fn))) {
              string_ref mangled = get_symbol_stem(m_env, fn);
              string_ref boxed_mangled = mk_mangled_boxed_name(mangled);
              // check for boxed version first
-@@ -863,13 +1163,15 @@ private:
+@@ -863,13 +1171,16 @@ private:
                  }
              }
          }
@@ -504,6 +512,7 @@ index c1912d9..b661ccf 100644
          g_native_symbol_cache->insert({ fn, e_new.m_native });
 -        m_symbol_cache.insert({ fn, e_new });
 -        return e_new;
++        set_heartbeats(heartbeats);
 +        return m_symbol_cache.insert({ fn, e_new }).first->second;
      }
  
@@ -513,7 +522,7 @@ index c1912d9..b661ccf 100644
          option_ref<decl> d = find_ir_decl(m_env, fn);
          if (!d) {
              throw exception(sstream() << "(interpreter) unknown declaration '" << fn << "'");
-@@ -890,6 +1192,15 @@ private:
+@@ -890,6 +1201,15 @@ private:
              auto o = o_entry->second;
              return type_is_scalar(t) ? unbox_t(o, t) : o;
          }
@@ -529,13 +538,22 @@ index c1912d9..b661ccf 100644
  
          symbol_cache_entry e = lookup_symbol(fn);
          if (e.m_native.m_addr) {
-@@ -929,16 +1240,27 @@ private:
+@@ -926,19 +1246,36 @@ private:
+         // initializer, suggesting some incorrect `meta` phase setup. Let's make sure we give a
+         // better signal than a segfault in that case.
+         lean_always_assert(fn_body_tag(decl_fun_body(e.m_decl)) != fn_body_kind::Unreachable);
++        uint64_t heartbeats = get_num_heartbeats();
          value r = eval_body(decl_fun_body(e.m_decl));
          pop_frame(r, decl_type(e.m_decl));
          m_constant_cache.insert({ fn, constant_cache_entry { type_is_scalar(t), r } });
 +        if (!type_is_scalar(t) && imported_decl(fn) && is_plain_value(r.m_obj)) {
 +            inc(r.m_obj);
 +            imported_cache().m_values->insert({ fn, r.m_obj });
++            /* The thread's later instances find the value for no heartbeats, so making it costs none
++               either: `maxHeartbeats` limits what a command allocates, and a command's count must not depend
++               on which commands the thread ran before (as `Environment.realizeValue` keeps it from
++               depending on which thread realized a value first). */
++            set_heartbeats(heartbeats);
 +        }
          return r;
      }
@@ -559,7 +577,7 @@ index c1912d9..b661ccf 100644
                  type t = param_type(decl_params(e.m_decl)[i]);
                  args2[i] = box_t(eval_arg(args[i]), t);
                  if (e.m_native.m_boxed && param_borrow(decl_params(e.m_decl)[i])) {
-@@ -1053,6 +1375,7 @@ public:
+@@ -1053,6 +1390,7 @@ public:
      interpreter(interpreter const &) = delete;
  
      ~interpreter() {
@@ -567,7 +585,7 @@ index c1912d9..b661ccf 100644
          for (auto& it: m_constant_cache) {
              auto e = it.second;
              if (!e.m_is_scalar) {
-@@ -1208,6 +1531,7 @@ extern "C" LEAN_EXPORT object * lean_run_init(object * env, object * opts, objec
+@@ -1208,6 +1546,7 @@ extern "C" LEAN_EXPORT object * lean_run_init(object * env, object * opts, objec
  }
  
  void initialize_ir_interpreter() {
@@ -575,7 +593,7 @@ index c1912d9..b661ccf 100644
      ir::g_interpreter_prefer_native = new name({"interpreter", "prefer_native"});
      ir::g_init_globals = new name_hash_map<object *>();
      register_bool_option(*ir::g_interpreter_prefer_native, LEAN_DEFAULT_INTERPRETER_PREFER_NATIVE, "(interpreter) whether to use precompiled code where available");
-@@ -1219,11 +1543,13 @@ void initialize_ir_interpreter() {
+@@ -1219,11 +1558,13 @@ void initialize_ir_interpreter() {
      });
      ir::g_native_symbol_cache = new name_hash_map<ir::native_symbol_cache_entry>();
      ir::g_native_symbol_cache_mutex = new std::shared_mutex();
