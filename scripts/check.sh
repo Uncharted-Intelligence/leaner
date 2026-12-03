@@ -54,12 +54,18 @@ smoke() {
 
 resident() {
   suites policy_defaults.py policy_kinds.py resident.py inductives.py prepared.py header_cache.py header_reuse.py \
-    stop_at_first_error.py replay.lean inductive_replay.lean term_wire.lean proof_terms.py proof_terms.lean \
+    candidate_snapshots.py stop_at_first_error.py replay.lean inductive_replay.lean term_wire.lean proof_terms.py proof_terms.lean \
     realize_interrupt.lean
 }
 
 features() {
-  suites speed_features.py owner_gone.py candidate_streams.py native_bundle.py leaner_command.py docs_examples.py
+  suites speed_features.py owner_gone.py candidate_streams.py native_bundle.py native_overlay_runtime.py \
+    native_shared_terms.py kernel_binders.py kernel_evaluator.py leaner_command.py docs_examples.py
+  # Fixture-only tests of the native-bundle builder: they take no `lean`.
+  printf '== %s\n' native_overlay.py
+  python3 tests/native_overlay.py
+  printf '== %s\n' native_presets.py
+  python3 tests/native_presets.py
   printf '== %s\n' python_client.py
   LEANER_LEAN=$lean python3 tests/python_client.py
   printf '== %s\n' leaner_dispatch.py
