@@ -620,8 +620,16 @@ private unsafe def kernelErrorTextUnsafe (e : Kernel.Exception) : String :=
 /-- The kernel's own words, for the verdict's error. -/
 @[implemented_by kernelErrorTextUnsafe] private opaque kernelErrorText (e : Kernel.Exception) : String
 
+/-- A kernel check stopped by a cancellation or a deadline fails as `interruptedText`, which `markInterrupted`
+replaces by what stopped it: the kernel found nothing wrong with the declaration. -/
 private def kernelAdd (env : Environment) (d : Declaration) : Except String Environment :=
-  (env.addDeclCore 0 1000 d none).mapError fun e => s!"kernel rejected `{d.getNames}`: {kernelErrorText e}"
+  (env.addDeclCore 0 1000 d none).mapError fun
+    | .interrupted => interruptedText
+    | e => s!"kernel rejected `{d.getNames}`: {kernelErrorText e}"
+
+/-- The error of a first attempt, unless a later attempt was interrupted: that one says nothing yet. -/
+private def firstUnlessInterrupted (first later : String) : String :=
+  if later == interruptedText then later else first
 
 private def replayDependencies (ci : ConstantInfo) (index : Std.HashMap Name Nat) : Std.HashSet Nat :=
   let visit n deps := match index[n]? with
@@ -897,7 +905,8 @@ private def bindWith (env : Environment) (target : Name) (expected : AxiomVal) (
   if env.toKernelEnv.constants.contains fresh then throw "reserved binding-check name is already defined"
   let decl : Declaration := .thmDecl {
     name := fresh, levelParams := expected.levelParams, type := expected.type, value := mkConst target levels }
-  let bound ← kernelAdd env decl |>.mapError fun _ => "target proof does not prove the expected statement"
+  let bound ← kernelAdd env decl |>.mapError
+    (firstUnlessInterrupted "target proof does not prove the expected statement")
   return (bound, fresh, { levelParams := expected.levelParams, type := expected.type, levels })
 
 /-- Bind the target to one closure of the statement: at the statement's universes in order, which is how both
@@ -909,7 +918,7 @@ private def bindTo (env : Environment) (target : Name) (actual : TheoremVal) (ex
     then bindWith env target expected (expected.levelParams.map mkLevelParam)
     else throw "target universe parameters differ from expected statement"
   match inOrder, universesFor actual expected with
-  | .error e, some levels => (bindWith env target expected levels).mapError fun _ => e
+  | .error e, some levels => (bindWith env target expected levels).mapError (firstUnlessInterrupted e)
   | result, _ => result
 
 /-- Bind the target to the statement under either closure; when neither fits, the error is the first one's. -/
@@ -917,7 +926,7 @@ private def bindStatement (env : Environment) (target : Name) (expected : Statem
     Except String (Environment × Name × Binding) := do
   let some (.thmInfo actual) := env.toKernelEnv.find? target | throw "target is not a theorem"
   match bindTo env target actual expected.mentioned, expected.inContext? with
-  | .error e, some inContext => (bindTo env target actual inContext).mapError fun _ => e
+  | .error e, some inContext => (bindTo env target actual inContext).mapError (firstUnlessInterrupted e)
   | result, _ => result
 
 private instance : MonadEnv (StateM Environment) where

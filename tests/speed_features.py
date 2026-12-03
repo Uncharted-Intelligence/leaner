@@ -1758,6 +1758,22 @@ class CancellationTests(unittest.TestCase):
         got = {r["id"]: r for r in batch(rows, "--mode", "pool", "--jobs", "1")}
         self.assertEqual((got["short"]["timeout"], got["long"]["ok"]), (True, True), got)
 
+    def test_a_binding_check_that_is_stopped_is_reported_as_stopped(self):
+        """A deadline or a cancellation that stops the kernel while it binds the target to the statement is
+        what the verdict reports: the kernel found nothing wrong with the proof, so no other error goes with it."""
+        # The kernel takes seconds to see that `slowCount 2000000` is `2000000`; the candidate itself is instant.
+        slow = dict(header="def slowCount (n : Nat) : Nat := Nat.rec 0 (fun _ acc => acc + 1) n\n",
+                    target="proof", statement="slowCount 2000000 = 2000000",
+                    cmd="theorem proof : 2000000 = 2000000 := rfl")
+        got = batch([dict(slow, id="deadline", deadline_ms=300)], "--mode", "pool", "--jobs", "1")[0]
+        self.assertEqual((got["ok"], got["timeout"], got["errors"]), (False, True, ["deadline exceeded"]), got)
+        with Server("--mode", "pool", "--stream", "--spares", "0") as server:
+            server.send(dict(slow, id="cancel"))
+            time.sleep(1.0)
+            server.send(dict(op="cancel", id="cancel"))
+            got = server.receive()
+            self.assertEqual((got["ok"], got["canceled"], got["errors"]), (False, True, ["canceled"]), got)
+
     def test_time_limit_bounds_one_tactic(self):
         limited = ("theorem proof : True := by\n"
                    "  first\n"
