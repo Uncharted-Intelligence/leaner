@@ -116,7 +116,10 @@ the way searching would have. On 240 Mathlib proofs, each counted alone and
 after the others on one worker, nine counts in ten moved by less than 1%, and
 none by more than 10%. With `--no-shared-instances`, the largest change on the
 same proofs was 0.6%: use it when counts should stay as close as possible to a
-fresh worker's. What a worker keeps for whichever candidate needs it next costs
+fresh worker's. Near a heartbeat limit, such a change can turn a verdict: at
+`--heartbeats 200`, which about half of the 10,000 Mathlib proofs exceed,
+checking them on one worker in their order and in reverse gave different
+verdicts for 21 proofs, and for 1 with `--no-shared-instances`. What a worker keeps for whichever candidate needs it next costs
 no heartbeats to make, as it costs none to find: the interpreter's copies of
 imported code and constants and the native functions it looked up, the
 `exact?`/`rw?` index and the parts of it searches expanded, and the scoped
