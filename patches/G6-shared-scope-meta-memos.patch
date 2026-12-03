@@ -2968,7 +2968,7 @@ index 4a11d8b..feaa7df 100644
        if initSize.any fun i _ => decl.fvarId == newToRevert[i]!.fvarId! then
          return newToRevert
 diff --git a/src/Lean/ScopedEnvExtension.lean b/src/Lean/ScopedEnvExtension.lean
-index 69a91df..ba4c150 100644
+index 69a91df..da0b246 100644
 --- a/src/Lean/ScopedEnvExtension.lean
 +++ b/src/Lean/ScopedEnvExtension.lean
 @@ -2,6 +2,7 @@
@@ -2979,7 +2979,7 @@ index 69a91df..ba4c150 100644
  -/
  module
  
-@@ -208,6 +209,34 @@ def ScopedEnvExtension.getState [Inhabited σ] (ext : ScopedEnvExtension α β 
+@@ -208,6 +209,40 @@ def ScopedEnvExtension.getState [Inhabited σ] (ext : ScopedEnvExtension α β 
    | top :: _ => top.state
    | _        => unreachable!
  
@@ -2995,14 +2995,20 @@ index 69a91df..ba4c150 100644
 +  activationsRef.modify fun m => (if m.size < 1024 then m else {}).insert key value
 +
 +private unsafe def addScopedEntriesUnsafe {σ β : Type} (addEntry : σ → β → σ) (state : σ) (bs : PArray β) : σ :=
-+  let key := (ptrAddrUnsafe state, ptrAddrUnsafe bs)
-+  match unsafeBaseIO (findActivation key) with
-+  | some (_, _, result) => unsafeCast result
-+  | none =>
-+    let result := bs.foldl addEntry state
-+    unsafeBaseIO do
-+      storeActivation key (unsafeCast state, unsafeCast bs, unsafeCast result)
-+      return result
++  unsafeBaseIO do
++    -- A kept activation is found for no heartbeats by later requests that open the namespace in the same state,
++    -- so making it costs none either: a request's heartbeats do not depend on what the requests before it opened
++    -- (as `Environment.realizeValue` keeps a realization's from depending on which thread made it first).
++    let start ← IO.getNumHeartbeats
++    let key := (ptrAddrUnsafe state, ptrAddrUnsafe bs)
++    let result : σ ← match ← findActivation key with
++      | some (_, _, result) => pure (unsafeCast result)
++      | none =>
++        let result := bs.foldl addEntry state
++        storeActivation key (unsafeCast state, unsafeCast bs, unsafeCast result)
++        pure result
++    IO.setNumHeartbeats start
++    return result
 +
 +/-- `state` with the scoped entries `bs` of a namespace added. Activating the same namespace in the
 +same state gives the same state object again, so that consumers telling extension states apart by
@@ -3014,7 +3020,7 @@ index 69a91df..ba4c150 100644
  def ScopedEnvExtension.activateScoped (ext : ScopedEnvExtension α β σ) (env : Environment) (namespaceName : Name) : Environment :=
    ext.ext.modifyState (asyncMode := .local) env fun s =>
      match s.stateStack with
-@@ -220,11 +249,8 @@ def ScopedEnvExtension.activateScoped (ext : ScopedEnvExtension α β σ) (env :
+@@ -220,11 +255,8 @@ def ScopedEnvExtension.activateScoped (ext : ScopedEnvExtension α β σ) (env :
            match s.scopedEntries.map.find? namespaceName with
            | none =>
              { top with activeScopes := activeScopes }

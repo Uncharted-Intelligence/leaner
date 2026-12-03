@@ -221,14 +221,20 @@ private def storeActivation (key : USize × USize) (value : NonScalar × NonScal
   activationsRef.modify fun m => (if m.size < 1024 then m else {}).insert key value
 
 private unsafe def addScopedEntriesUnsafe {σ β : Type} (addEntry : σ → β → σ) (state : σ) (bs : PArray β) : σ :=
-  let key := (ptrAddrUnsafe state, ptrAddrUnsafe bs)
-  match unsafeBaseIO (findActivation key) with
-  | some (_, _, result) => unsafeCast result
-  | none =>
-    let result := bs.foldl addEntry state
-    unsafeBaseIO do
-      storeActivation key (unsafeCast state, unsafeCast bs, unsafeCast result)
-      return result
+  unsafeBaseIO do
+    -- A kept activation is found for no heartbeats by later requests that open the namespace in the same state,
+    -- so making it costs none either: a request's heartbeats do not depend on what the requests before it opened
+    -- (as `Environment.realizeValue` keeps a realization's from depending on which thread made it first).
+    let start ← IO.getNumHeartbeats
+    let key := (ptrAddrUnsafe state, ptrAddrUnsafe bs)
+    let result : σ ← match ← findActivation key with
+      | some (_, _, result) => pure (unsafeCast result)
+      | none =>
+        let result := bs.foldl addEntry state
+        storeActivation key (unsafeCast state, unsafeCast bs, unsafeCast result)
+        pure result
+    IO.setNumHeartbeats start
+    return result
 
 /-- `state` with the scoped entries `bs` of a namespace added. Activating the same namespace in the
 same state gives the same state object again, so that consumers telling extension states apart by

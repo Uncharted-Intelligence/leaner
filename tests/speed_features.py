@@ -609,6 +609,30 @@ class SpeedFeatures(unittest.TestCase):
         limited = "set_option maxHeartbeats 100 in\n" + search
         self.assertEqual(run(limited)["ok"], run(search, limited)["ok"])
 
+    def test_a_requests_heartbeats_do_not_depend_on_the_namespaces_opened_before_it(self):
+        # A worker keeps the activations of namespaces with scoped entries, by the extension states they started
+        # from, and a candidate that opens a namespace in the same state as an earlier one (a candidate for the
+        # same statement) finds it kept. Making it was charged to the first: a candidate opening a namespace of
+        # 200 scoped instances took 5,018 heartbeats alone and 2,673 after another candidate for its statement.
+        # Making a kept activation now costs none.
+        count = ('open Lean Elab Command in\nelab "hb_count " c:command : command => do\n'
+                 '  let h0 ← IO.getNumHeartbeats\n  elabCommand c\n'
+                 '  logInfo m!"hb {(← IO.getNumHeartbeats) - h0}"\n')
+        header = ("namespace ScopedMany\nstructure S (n : Nat) where\n  x : Nat\n" +
+                  "".join(f"scoped instance i{k} : Inhabited (S {k}) := ⟨⟨{k}⟩⟩\n" for k in range(200)) +
+                  "end ScopedMany\n")
+
+        def heartbeats(before):
+            rows = [request(str(i), f"-- {i}\n{count}hb_count open ScopedMany in\ntheorem proof : True := trivial\n",
+                            header=header) for i in range(before + 1)]
+            got = {r["id"]: r for r in batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "0")}
+            last = got[str(before)]
+            self.assertTrue(last["ok"], last)
+            return next(int(w.split()[1]) for w in last["warnings"] if w.startswith("hb "))
+
+        alone, after = heartbeats(0), heartbeats(1)
+        self.assertLess(abs(after - alone), alone / 50, (alone, after))
+
     def test_a_library_search_finds_what_it_finds_alone(self):
         # A worker keeps `exact?`'s import tree, which each search expands lazily under its own reducibility
         # settings. A search under `attribute [local irreducible] Ne` stored expansions that hid the lemma from a
