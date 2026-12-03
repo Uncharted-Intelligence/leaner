@@ -91,6 +91,19 @@ still elaborates. It also writes rows that change only binder kinds (explicit to
 implicit, an instance binder to a named implicit one), which state the same
 theorem, so both checkers should accept them.
 
+The corpus's rows have been checked by both checkers many times. `neighbors.py`
+derives rows that have not: the theorems Mathlib states next to a corpus row,
+with no command between them that changes the scope, become rows under that
+row's header, with Mathlib's own proofs and statements (`type_of%` of the
+Mathlib declaration). The rows are the same for the same corpus, Mathlib and
+seed; standard Lean's verdicts on them are kept like the corpus's
+(`--save-stock`).
+
+```sh
+python3 benchmark/neighbors.py --corpus benchmark/mathlib-10000.jsonl.gz --mathlib "$MATHLIB" \
+  --lean "$STOCK" --count 3000 --output near.jsonl.gz
+```
+
 Verdicts compare what each side decided, not what Leaner's kernel was shown.
 `stock_replay.lean` checks that with standard Lean: a pool run with
 `--export-terms DIR` writes, for every proof it accepts, the declarations the
