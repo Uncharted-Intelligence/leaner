@@ -581,6 +581,34 @@ class SpeedFeatures(unittest.TestCase):
             alone, after = heartbeats(), heartbeats(proof)
             self.assertLess(abs(after - alone), alone / 50, (alone, after))
 
+    def test_a_library_searchs_heartbeats_do_not_depend_on_the_searches_before_it(self):
+        # A worker keeps `exact?`'s import tree, and the nodes searches expand in it, for later requests. Expanding
+        # the nodes along a goal's path was charged to the first request that searched there, and later requests
+        # found them for nothing: an `exact?` took 348,179 heartbeats alone and 11,644 after another request had
+        # made the same search, so a limit between the two rejected it alone and accepted it after. Building and
+        # expanding the kept tree now costs no heartbeats, and `maxHeartbeats` does not stop it.
+        count = ('open Lean Elab Command in\nelab "hb_count " c:command : command => do\n'
+                 '  let h0 ← IO.getNumHeartbeats\n  elabCommand c\n'
+                 '  logInfo m!"hb {(← IO.getNumHeartbeats) - h0}"\n')
+        search = "example (n : Nat) : 0 < n ↔ n ≠ 0 := by exact?\n"
+
+        def run(*cmds):
+            rows = [dict(id=str(i), cmd=f"-- {i}\n{cmd}theorem proof : True := trivial\n", target="proof",
+                         statement="True") for i, cmd in enumerate(cmds)]
+            got = {r["id"]: r for r in batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "0")}
+            return got[str(len(cmds) - 1)]
+
+        def heartbeats(*before):
+            last = run(*before, count + "hb_count " + search)
+            self.assertTrue(last["ok"], last)
+            return next(int(w.split()[1]) for w in last["warnings"] if w.startswith("hb "))
+
+        alone, after = heartbeats(), heartbeats(search)
+        self.assertLess(abs(after - alone), alone / 50, (alone, after))
+        # The verdict at a limit between the two counts measured before the fix.
+        limited = "set_option maxHeartbeats 100 in\n" + search
+        self.assertEqual(run(limited)["ok"], run(search, limited)["ok"])
+
     def test_a_library_search_finds_what_it_finds_alone(self):
         # A worker keeps `exact?`'s import tree, which each search expands lazily under its own reducibility
         # settings. A search under `attribute [local irreducible] Ne` stored expansions that hid the lemma from a

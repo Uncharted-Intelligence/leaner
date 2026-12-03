@@ -114,7 +114,8 @@ earlier candidate is charged what finding it cost, once per candidate, and the
 unifier's memos start empty for each candidate. What a worker keeps for
 whichever candidate needs it next costs no heartbeats to make, as it costs none
 to find: the interpreter's copies of imported code and constants and the native
-functions it looked up.
+functions it looked up, and the `exact?`/`rw?` index and the parts of it
+searches expanded.
 
 `--header-cache N` keeps the elaboration of up to N identical trusted headers of
 any kind across different statements; it helps when many statements share one

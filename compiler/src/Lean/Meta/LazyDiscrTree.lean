@@ -1142,22 +1142,32 @@ def findImportMatches
   let ngen ← getNGen
   let (cNGen, ngen) := ngen.mkChild
   setNGen ngen
-  let importTree ← (←ref.get).getDM $ do
-    profileitM Exception  "lazy discriminator import initialization" (←getOptions) $ do
-      let t ← createImportedDiscrTree (createTreeCtx cctx) cNGen (←getEnv) addEntry
-                (constantsPerTask := constantsPerTask)
-      -- If a reference is provided, extract and append dropped entries
-      if let some droppedRef := droppedEntriesRef then
-        let (extracted, t) ← extractKeys t droppedKeys
-        -- Append to existing dropped entries (e.g., from module tree)
-        let existing := (← droppedRef.get).getD #[]
-        droppedRef.set (some (existing ++ extracted))
-        pure t
-      else
-        dropKeys t droppedKeys
-  let (importCandidates, importTree) ← importTree.getMatch ty
-  ref.set (some importTree)
-  pure importCandidates
+  let search : MetaM (MatchResult α) := do
+    let importTree ← (←ref.get).getDM $ do
+      profileitM Exception  "lazy discriminator import initialization" (←getOptions) $ do
+        let t ← createImportedDiscrTree (createTreeCtx cctx) cNGen (←getEnv) addEntry
+                  (constantsPerTask := constantsPerTask)
+        -- If a reference is provided, extract and append dropped entries
+        if let some droppedRef := droppedEntriesRef then
+          let (extracted, t) ← extractKeys t droppedKeys
+          -- Append to existing dropped entries (e.g., from module tree)
+          let existing := (← droppedRef.get).getD #[]
+          droppedRef.set (some (existing ++ extracted))
+          pure t
+        else
+          dropKeys t droppedKeys
+    let (importCandidates, importTree) ← importTree.getMatch ty
+    ref.set (some importTree)
+    pure importCandidates
+  unless ← sharedImportTrees do return ← search
+  /- Leaner: a process that serves many requests keeps the tree, and the nodes searches expand in it, for the searches
+  of later requests, which find them for no heartbeats. So building and expanding it costs none either, and
+  `maxHeartbeats` does not stop it: a request's heartbeats, and the candidates a search with a heartbeat threshold
+  tries, do not depend on the requests before it (as `Environment.realizeValue` keeps a realization's heartbeats from
+  depending on which thread made it first). -/
+  let start ← IO.getNumHeartbeats
+  try withTheReader Core.Context (fun ctx => { ctx with maxHeartbeats := 0 }) search
+  finally IO.setNumHeartbeats start
 
 /--
 A discriminator tree for the current module's declarations only.
