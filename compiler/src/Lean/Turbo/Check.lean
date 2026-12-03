@@ -178,8 +178,17 @@ builtin_initialize reuseConfigRef : IO.Ref ReuseConfig ← IO.mkRef {}
 
 def setReuseConfig (config : ReuseConfig) : IO Unit := reuseConfigRef.set config
 
+/-- Forgets the instance problems that earlier elaborations found stuck (`synthInstance.stuckMemo`, which
+checked runs turn on). The table is one per process and keyed by metavariable ids, which are unique only
+within a run: every run starts from its warm state's name generator, so a later request's problem can
+have an earlier request's id and type while other instances are in scope, and a restored candidate
+snapshot reuses an earlier candidate's ids. An entry spares only the rounds of one elaboration from
+retrying a problem nothing has changed, so every command, statement and proof starts without one. -/
+private def forgetStuckInstances : IO Unit := Term.stuckInstancesRef.set {}
+
 /-- One checked command: through Lean's top-level elaborator, which runs the linters, when they are asked for. -/
 private def elabCheckedCommand (stx : Syntax) : Command.CommandElabM Unit := do
+  forgetStuckInstances
   if (← reuseConfigRef.get).linters then Command.elabCommandTopLevel stx else elabCommandUnlinted stx
 
 /-- The recent snapshot sharing the longest source prefix with `text`, among those whose source
@@ -798,6 +807,7 @@ private def orLoggedErrors [Inhabited α] (x : Command.CommandElabM α) : Comman
 -- from the same starting state, as the candidate's own elaboration does, and orders the universes the
 -- statement introduced as Lean's list of level names has them, where `Category*` puts `v` before `u`.
 private def elaborateExpected (stx : Syntax) : Command.CommandElabM (AxiomVal × Option AxiomVal) := orLoggedErrors do
+  forgetStuckInstances
   let scope ← Command.getScope
   Command.runTermElabMCore (reportVariableErrors := true) fun vars => Term.withDeclName `_turbo_expected do
     let scopeLevels ← Term.getLevelNames
@@ -1058,7 +1068,8 @@ def checkPrepared (prepared : PreparedTheorem) (cmd : String)
 /-- Elaborate against the already closed trusted type without registering the target.
 Section variables are binders in that type; the proof must introduce them itself. -/
 private def elaborateProof (prepared : PreparedTheorem) (stx : Syntax) :
-    Command.CommandElabM Expr := orLoggedErrors <|
+    Command.CommandElabM Expr := orLoggedErrors do
+  forgetStuckInstances
   Command.liftTermElabM <| Term.withDeclName prepared.target <|
     Term.withLevelNames prepared.expected.mentioned.levelParams <| withRef stx do
       let value ← Term.elabTermEnsuringType stx prepared.expected.mentioned.type

@@ -437,6 +437,27 @@ class SpeedFeatures(unittest.TestCase):
             self.assertFalse(p.call(cmd="theorem proof : True := previous", target="proof", statement="True")["ok"])
             self.assertTrue(p.call(cmd="theorem proof : True := by trivial", target="proof", statement="True")["ok"])
 
+    def test_no_request_inherits_another_requests_stuck_instance_problems(self):
+        # Checked runs remember the instance problems they found stuck (`synthInstance.stuckMemo`) in a
+        # table keyed by metavariable ids, which every run draws from the same starting point: a later
+        # request skipped its own attempt at a problem with an earlier request's id and type, whatever
+        # instances it had in scope. The second request reads the table where its own command runs.
+        stuck = ("class LeakProbe (α : Type) (β : outParam Type) where\n  f : α → β\n"
+                 "instance : LeakProbe Nat Nat := ⟨id⟩\n"
+                 "theorem proof : True := by\n  have h : Prop := LeakProbe.f 0 ∧ True\n  trivial\n")
+        probe = ("open Lean Elab Command in\nrun_cmd do\n"
+                 "  let table ← (Term.stuckInstancesRef.get : IO _)\n"
+                 "  let types := table.toList.map fun (_, _, type) => toString type\n"
+                 "  (throwError m!\"stuck problems: {types}\" : CommandElabM Unit)\n"
+                 "theorem proof : True := trivial\n")
+        rows = [dict(id="stuck", cmd=stuck, target="proof", statement="True"),
+                dict(id="probe", cmd=probe, target="proof", statement="True")]
+        got = {r["id"]: r for r in batch(rows, "--mode", "pool", "--stream", "--jobs", "1", "--spares", "0")}
+        self.assertFalse(got["stuck"]["ok"], got["stuck"])
+        seen = " ".join(got["probe"]["errors"])
+        self.assertIn("stuck problems:", seen)
+        self.assertNotIn("LeakProbe", seen)
+
     def test_a_pool_without_a_scratch_directory_makes_its_own(self):
         # In the temporary directory of its user and removed at exit, not under a fixed path in `/tmp`, which
         # belongs to whoever ran first on a shared host.
