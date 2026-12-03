@@ -83,6 +83,14 @@ changes no verdict.
 python3 benchmark/negatives.py --corpus benchmark/mathlib-10000.jsonl.gz --output negatives.jsonl.gz
 ```
 
+`--set subtle` writes 2,250 rows whose statements differ from the theorem's own
+only slightly, while the proof stays: one more hypothesis, a universe made
+concrete, a numeral or a `<`/`≤` changed, another theorem of the same file's
+statement, a renamed target. They test the statement check where the proof
+still elaborates. It also writes rows that change only binder kinds (explicit to
+implicit, an instance binder to a named implicit one), which state the same
+theorem, so both checkers should accept them.
+
 Verdicts compare what each side decided, not what Leaner's kernel was shown.
 `stock_replay.lean` checks that with standard Lean: a pool run with
 `--export-terms DIR` writes, for every proof it accepts, the declarations the

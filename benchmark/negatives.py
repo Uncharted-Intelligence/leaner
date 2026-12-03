@@ -16,6 +16,19 @@ accepted, at least under `--strict`; its `kind` says how:
 - `eval`: the proof after an `#eval` (correct without `--strict`);
 - `positive`: the row unchanged, to show that the statement check below accepts what it should.
 
+`--set subtle` writes another set instead, whose rows change the theorem's own statement only slightly and keep
+its proof, so that the proof still elaborates as often as possible and the statement check has to tell:
+
+- `add_hyp`: the theorem takes one more hypothesis, `(benchExtraHyp : True)`;
+- `universe`: one `Type*`, `Type _`, `Sort*` or `Type u` of the theorem's own binders becomes `Type`/`Sort 1`;
+- `numeral`: one numeral of the theorem's statement grows by one;
+- `lt_le`: one `<` becomes `≤` or the other way round (`>`/`≥` likewise);
+- `restate_near`: the proof is kept, but the statement is that of another theorem from the same Mathlib file;
+- `rename`: the theorem is declared under another name, so the target does not exist;
+- `binder`, `inst_binder`: an explicit binder becomes implicit, or an instance binder a named implicit one;
+  these state the same theorem up to binder kinds, which do not change a type, so both checkers should accept;
+- `positive`: the row unchanged.
+
 Every row has a `stock_suffix`, a theorem standard Lean checks after the proof, which states that the target
 has the trusted statement's type: Leaner makes that check itself, and with it standard Lean judges the same
 thing (benchmark/compare.py puts the suffix after the proof, before the `end` lines that close the header's
@@ -32,6 +45,8 @@ from pathlib import Path
 import random
 import re
 
+SUBTLE_KINDS = {"add_hyp": 300, "universe": 300, "numeral": 300, "lt_le": 300, "restate_near": 400, "rename": 50,
+                "binder": 300, "inst_binder": 200, "positive": 100}
 KINDS = {"restate": 600, "truncate": 400, "swap": 300, "sorry": 200, "native_decide": 100, "run_tac": 50,
          "axiom": 150, "skip_kernel": 150, "eval": 100, "positive": 300}
 END = re.compile(r"^end(\s+\S+)?\s*$")
@@ -83,6 +98,77 @@ def universes(header: str) -> set[str]:
     return names
 
 
+def binders(signature: str) -> list[tuple[int, int]]:
+    """The spans of the leading binder groups of a theorem's signature, up to its type's top-level `:`."""
+    spans, i = [], 0
+    while True:
+        while i < len(signature) and signature[i].isspace():
+            i += 1
+        if i >= len(signature) or signature[i] not in "([{⦃":
+            return spans
+        depth, j = 0, i
+        while j < len(signature):
+            if signature[j] in OPEN:
+                depth += 1
+            elif signature[j] in CLOSE:
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        if j >= len(signature):
+            return spans
+        spans.append((i, j + 1))
+        i = j + 1
+
+
+NUMERAL = re.compile(r"(?<![\w.'])(\d+)(?![\w.])")
+ORDER = re.compile(r" (≤|<|≥|>) ")
+UNIVERSE = re.compile(r"\b(Type\s*\*|Type\s+_|Sort\s*\*|Sort\s+_)")
+
+
+def subtle(kind: str, row: dict, declaration: str, rng: random.Random) -> str | None:
+    """`declaration` changed as `kind` says, or None when this row offers nothing to change."""
+    name = row["target"].rsplit(".", 1)[-1]
+    found = re.search(r"\b(?:theorem|lemma)\s+\S*?" + re.escape(name) + r"(\.\{[^}]*\})?", declaration)
+    if found is None:
+        return None
+    head, signature = declaration[:found.end()], declaration[found.end():]
+    if kind == "rename":
+        return head.replace(name, name + "Renamed", 1) + signature
+    if kind == "add_hyp":
+        return head + " (benchExtraHyp : True)" + signature
+    if kind in ("binder", "inst_binder"):
+        if kind == "binder":
+            spans = [(a, b) for a, b in binders(signature) if signature[a] == "(" and " : " in signature[a:b]
+                     and ":=" not in signature[a:b]]
+        else:
+            spans = [(a, b) for a, b in binders(signature) if signature[a] == "[" and ":=" not in signature[a:b]]
+        if not spans:
+            return None
+        a, b = spans[rng.randrange(len(spans))]
+        inner = signature[a + 1:b - 1]
+        if kind == "inst_binder" and not re.match(r"\s*[^\s:]+\s+:\s", inner):
+            inner = f"benchInst : {inner}"
+        return head + signature[:a] + "{" + inner + "}" + signature[b:]
+    if kind == "universe":
+        declared = universes(row["header"])
+        choices = [(m.start(), m.end(), "Sort 1" if m.group(1).startswith("Sort") else "Type")
+                   for m in UNIVERSE.finditer(signature)]
+        choices += [(m.start(), m.end(), "Type") for m in re.finditer(r"\bType\s+([A-Za-z_][\w']*)", signature)
+                    if m.group(1) in declared]
+    elif kind == "numeral":
+        choices = [(m.start(), m.end(), str(int(m.group(1)) + 1)) for m in NUMERAL.finditer(signature)]
+    elif kind == "lt_le":
+        swap = {"≤": "<", "<": "≤", "≥": ">", ">": "≥"}
+        choices = [(m.start(), m.end(), f" {swap[m.group(1)]} ") for m in ORDER.finditer(signature)]
+    else:
+        raise ValueError(kind)
+    if not choices:
+        return None
+    a, b, text = choices[rng.randrange(len(choices))]
+    return head + signature[:a] + text + signature[b:]
+
+
 def suffix(statement: str, target: str) -> str:
     return f"theorem benchNegativeStatementCheck : {statement} := @_root_.{target}\n"
 
@@ -92,7 +178,11 @@ def main() -> None:
     parser.add_argument("--corpus", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--set", choices=("default", "subtle"), default="default",
+                        help="which rows to write (see above)")
     args = parser.parse_args()
+    kinds = SUBTLE_KINDS if args.set == "subtle" else KINDS
+    prefix = "sub" if args.set == "subtle" else "neg"
 
     opener = gzip.open if args.corpus.suffix == ".gz" else open
     with opener(args.corpus, "rt", encoding="utf-8") as stream:
@@ -110,7 +200,7 @@ def main() -> None:
     def emit(kind: str, i: int, cmd: str, statement: str | None = None, other: int | None = None) -> None:
         row = rows[i]
         statement = statement or row["statement"]
-        item = {"id": f"neg-{kind}-{row['id']}", "kind": kind, "source": row["id"], "target": row["target"],
+        item = {"id": f"{prefix}-{kind}-{row['id']}", "kind": kind, "source": row["id"], "target": row["target"],
                 "statement": statement, "header": row["header"], "cmd": cmd,
                 "stock_suffix": suffix(statement, row["target"])}
         if other is not None:
@@ -118,7 +208,7 @@ def main() -> None:
         out.append(item)
         used.add(i)
 
-    for kind, wanted in KINDS.items():
+    for kind, wanted in kinds.items():
         made = 0
         for i in order:
             if made == wanted:
@@ -164,6 +254,21 @@ def main() -> None:
                 emit(kind, i, "#eval (1 + 1 : Nat)\n" + row["cmd"])
             elif kind == "positive":
                 emit(kind, i, row["cmd"])
+            elif kind == "restate_near":
+                declared = universes(row["header"])
+                home = row.get("origin", "").rsplit(":", 1)[0]
+                near = [j for j in order if j != i and rows[j].get("origin", "").rsplit(":", 1)[0] == home
+                        and rows[j]["statement"] != row["statement"]
+                        and set(LEVEL.findall(rows[j]["statement"])) <= declared]
+                if not home or not near:
+                    continue
+                j = near[rng.randrange(len(near))]
+                emit(kind, i, row["cmd"], statement=rows[j]["statement"], other=j)
+            else:
+                changed = subtle(kind, row, declaration, rng)
+                if changed is None or changed == declaration:
+                    continue
+                emit(kind, i, joined(changed, proof, ends))
             made += 1
         if made < wanted:
             raise SystemExit(f"only {made} of {wanted} rows of kind {kind}")
@@ -172,7 +277,7 @@ def main() -> None:
     # kept verdicts are fingerprinted with it.
     data = "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in out).encode("utf-8")
     args.output.write_bytes(gzip.compress(data, mtime=0) if args.output.suffix == ".gz" else data)
-    print(f"{len(out)} rows: " + ", ".join(f"{kind} {count}" for kind, count in KINDS.items()))
+    print(f"{len(out)} rows: " + ", ".join(f"{kind} {count}" for kind, count in kinds.items()))
 
 
 if __name__ == "__main__":
