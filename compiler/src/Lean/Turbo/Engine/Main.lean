@@ -997,7 +997,9 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     { cfg0 with imports := imports ++ ",Lean.Turbo.Engine.Capture" } else cfg0
   IO.FS.createDirAll cfg.scratch
   Lean.Turbo.setReuseConfig
-    { sharedInstances := cfg.sharedInstances, candidateSnapshots := cfg.candidateSnapshots, stopAtFirstError := cfg.stopAtFirstError, headerCache := cfg.headerCache, scopeHeaders := cfg.scopeHeaders, headerPrefixes := cfg.headerPrefixes, linters := cfg.linters }
+    { sharedInstances := cfg.sharedInstances, candidateSnapshots := cfg.candidateSnapshots, stopAtFirstError := cfg.stopAtFirstError, headerCache := cfg.headerCache, scopeHeaders := cfg.scopeHeaders, headerPrefixes := cfg.headerPrefixes,
+      -- A whole file is elaborated as `lean` elaborates it, its linters included (see `asLean` below).
+      linters := cfg.linters || (cfg.files && !cfg.strict) }
   Lean.Turbo.ParallelBlocks.install cfg.blockHelpers (cfg.scratch ++ "/blocks")
   if let some d := cfg.exportDir then
     if cfg.mode != .types && cfg.mode != .consts then IO.FS.createDirAll d
@@ -1043,8 +1045,13 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
   -- governs whether an *applied* unknown name is invented too, and leaving it
   -- alone would close half the hole.
   let baseOpts : Options := ({} : Options).set `maxHeartbeats cfg.heartbeats
-  let baseOpts : Options := baseOpts.set `autoImplicit cfg.autoImplicit
-  let baseOpts : Options := baseOpts.set `relaxedAutoImplicit cfg.autoImplicit
+  -- A whole file (`--files`) is checked as `lean` reads it: it has no trusted statement that an invented
+  -- variable could change, so it keeps Lean's own `autoImplicit` and linters, on which a file's verdict
+  -- can depend (`#guard_msgs` over a linter's warning, `warningAsError`). `--strict` still asks for
+  -- explicit binders, and leaves the linters off.
+  let asLean := cfg.files && !cfg.strict
+  let baseOpts : Options := if asLean then baseOpts else baseOpts.set `autoImplicit cfg.autoImplicit
+  let baseOpts : Options := if asLean then baseOpts else baseOpts.set `relaxedAutoImplicit cfg.autoImplicit
   -- Off explicitly, not by default: with it on, a declaration's body and its
   -- kernel check run in a task the batch path never waits for, so a bad proof's
   -- error would arrive after its verdict. See `Lean.Turbo.Engine.Gate`.
@@ -1055,7 +1062,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
   -- `linter.all false` is the documented master switch: a linter not set
   -- explicitly takes its value from it.
   let baseOpts : Options :=
-    if cfg.linters then baseOpts else baseOpts.set `linter.all false
+    if cfg.linters || asLean then baseOpts else baseOpts.set `linter.all false
   let warm0 := Command.mkState env messages baseOpts
   let warm := { warm0 with
     scopes := warm0.scopes.map (fun sc => { sc with opts := baseOpts }) }

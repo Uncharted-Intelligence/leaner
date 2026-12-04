@@ -174,6 +174,29 @@ class LeanerCheck(unittest.TestCase):
             self.assertEqual(subprocess.run([str(LEAN), name], cwd=self.dir, capture_output=True,
                                             env=ENV).returncode, status, name)
 
+    def test_a_file_is_elaborated_with_leans_options_and_linters(self):
+        # A file has no trusted statement, so it is read with Lean's own options: `autoImplicit` as in `lean`
+        # (`--strict` still asks for explicit binders), and Lean's linters, whose warnings `warningAsError`
+        # turns into errors.
+        (self.dir / "auto.lean").write_text("def twice (f : α → α) (x : α) : α := f (f x)\n"
+                                             "theorem twice_id (x : Nat) : twice id x = x := rfl\n")
+        unused = "theorem t (n : Nat) (h : n = n) : True := trivial\n"
+        (self.dir / "unused.lean").write_text(unused)
+        (self.dir / "unused_error.lean").write_text("set_option warningAsError true\n\n" + unused)
+        done = leaner("check", "auto.lean", "unused.lean", "unused_error.lean", cwd=self.dir)
+        wrong = [line.split(":")[0] for line in done.stdout.splitlines() if line.startswith("✗")]
+        self.assertEqual(wrong, ["✗ unused_error.lean"], done.stdout + done.stderr)
+        # The linter's warning is the one `lean` prints.
+        lean = subprocess.run([str(LEAN), "--json", "unused.lean"], cwd=self.dir, capture_output=True, text=True,
+                              env=ENV)
+        expected = [m["data"] for m in map(json.loads, lean.stdout.splitlines()) if m["severity"] == "warning"]
+        verdict = json.loads(leaner("check", "unused.lean", "--json", cwd=self.dir).stdout)
+        self.assertTrue(expected and len(verdict["warnings"]) == len(expected), (expected, verdict["warnings"]))
+        self.assertTrue(all(w.endswith(e) for w, e in zip(verdict["warnings"], expected)), (expected, verdict))
+        strict = leaner("check", "auto.lean", "--strict", cwd=self.dir)
+        self.assertEqual(strict.returncode, 1, strict.stdout)
+        self.assertIn("Unknown identifier `α`", strict.stdout)
+
 
 class LeanerCommands(unittest.TestCase):
     def test_usage_errors_exit_with_two(self):

@@ -31,8 +31,11 @@ Each argument is one of:
   kernel's check off (`set_option debug.skipKernelTC true`) or adds a
   declaration through a metaprogram without it is still reported correct, as
   Lean accepts it. `--strict` refuses both: use it for files you did not write.
-  A file is read as `lean` reads it: a `prelude` file imports only what it
-  names, and bytes that are not UTF-8 read as `�`.
+  A file is read with Lean's own settings, as `lean` reads it: `autoImplicit`
+  is on, Lean's linters run (so `set_option warningAsError true` and
+  `#guard_msgs` see their warnings), a `prelude` file imports only what it
+  names, and bytes that are not UTF-8 read as `�`. Under `--strict` a file
+  must bind its variables (`autoImplicit` off), and linters do not run.
 - **a folder**: every `.lean` file in it and in its subfolders, in name order.
   Files and folders whose names start with a dot, such as `.lake` and `.git`,
   are skipped, and a folder that a link leads back to is read once.
