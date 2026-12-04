@@ -128,7 +128,7 @@ private def help : String :=
                              to stop the check and keeps its state (status timeout or canceled)\n\
   --cancel-grace-ms N        how long to wait for that before killing the worker (default 3000)\n\
   --deadline-ms N            every check's own wall-clock budget, unless the request names\n\
-                             deadline_ms (default none)\n\
+                             deadline_ms (default none); a prepare takes only its own\n\
   --startup-timeout-ms N     import/restart deadline (default 120000)\n\
   --max-prepared N           retained theorem limit (default 64); drop/reset release them\n\
   --stop-at-first-error      end a candidate at its first error; reports only that one\n\
@@ -301,7 +301,10 @@ private def workerMain (cfg : Config) (opts : Options) : IO UInt32 := do
         | .error e => pure <| resultJson .null { errors := #[e] } "invalid-request"
         | .ok op =>
           Engine.cancelReset
-          Engine.setDeadlineMs ((Engine.budgetField? json "deadline_ms").toOption.join.getD cfg.deadlineMs)
+          -- `--deadline-ms` is each check's budget. A `prepare` builds what later checks use, which is not
+          -- charged to them, so it takes only a deadline it names itself.
+          let deadline? := (Engine.budgetField? json "deadline_ms").toOption.join
+          Engine.setDeadlineMs (if op matches .prepare .. then deadline?.getD 0 else deadline?.getD cfg.deadlineMs)
           let response ← execute base cfg store op
           Engine.setDeadlineMs 0
           pure response

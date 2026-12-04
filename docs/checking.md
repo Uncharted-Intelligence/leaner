@@ -180,7 +180,7 @@ old ones. `--max-prepared N` (default 64) bounds how many are kept.
 |---|---|---|
 | `--timeout-ms N` | 60000 | per-request limit; past it the worker is asked to stop the check |
 | `--cancel-grace-ms N` | 3000 | how long a worker may take to stop before it is killed and replaced |
-| `--deadline-ms N` | none | default `deadline_ms` for every request |
+| `--deadline-ms N` | none | default `deadline_ms` for every check; a `prepare` takes only its own |
 | `--heartbeats N` | 200000 | elaboration budget per command |
 
 ## The pool

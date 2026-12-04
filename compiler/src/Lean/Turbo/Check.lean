@@ -1068,7 +1068,10 @@ def prepare (base : Command.State) (target statement : String) (header := "") (r
         headerNames := names, snaps : PreparedTheorem } else none
       pure (result, prepared)
   catch e => pure ({ errors := #[e.toString] }, none)
-  return ({ result with elapsedMs := (← IO.monoMsNow) - start }, prepared)
+  let result := { result with elapsedMs := (← IO.monoMsNow) - start }
+  -- A preparation that a deadline or a cancellation stopped says so, as a check does; one that finished
+  -- is kept, whatever the clock says now.
+  return (← if prepared.isNone then markInterrupted result else pure result, prepared)
 
 /-- Check a fresh candidate against a preparation's fixed statement. Candidate declarations are
 independently replayed through the kernel; no candidate state is saved in the preparation. -/
