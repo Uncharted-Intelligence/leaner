@@ -286,6 +286,26 @@ class LeanerCheck(unittest.TestCase):
             self.assertEqual(subprocess.run([str(LEAN), name], cwd=self.dir, capture_output=True,
                                             env=ENV).returncode, status, name)
 
+    def test_a_file_is_named_after_its_path_as_lean_names_it(self):
+        # `lean FILE` names the file's main module after its path from the working directory, or `_stdin`
+        # outside it; private names, `getMainModule` and the linters that look at it see that name. Every file
+        # was elaborated as `[anonymous]`.
+        check = ("import Lean\n\nopen Lean Elab Command in\nrun_cmd do\n"
+                 "  unless (← getMainModule) == `{module} do throwError \"main module {{← getMainModule}}\"\n"
+                 "  unless (← getFileName).endsWith \"{file}\" do throwError \"file name {{← getFileName}}\"\n")
+        (self.dir / "Pkg").mkdir()
+        (self.dir / "Pkg" / "Mod.lean").write_text(check.format(module="Pkg.Mod", file="Pkg/Mod.lean"))
+        outside = Path(tempfile.mkdtemp(prefix="leaner-outside-"))
+        self.addCleanup(subprocess.run, ["rm", "-rf", str(outside)])
+        (outside / "Away.lean").write_text(check.format(module="_stdin", file="Away.lean"))
+        files = ["Pkg/Mod.lean", str(outside / "Away.lean")]
+        done = leaner("check", *files, cwd=self.dir)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertTrue(done.stdout.splitlines()[-1].startswith("2 of 2 correct ("), done.stdout)
+        for name in files:
+            lean = subprocess.run([str(LEAN), name], cwd=self.dir, capture_output=True, text=True, env=ENV)
+            self.assertEqual(lean.returncode, 0, lean.stdout + lean.stderr)
+
 
 class LeanerCommands(unittest.TestCase):
     def test_usage_errors_exit_with_two(self):

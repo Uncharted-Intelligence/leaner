@@ -340,9 +340,9 @@ private partial def runText (cs : Command.State) (src : String) (header := false
     (rl := false) (restrictOptions := rl) (snaps? : Option CandidateSnaps := none)
     (prefix? : Option (Nat × Array HeaderStep) := none)
     (record? : Option (Nat × IO.Ref (Array HeaderStep)) := none)
-    (captureExamples := false) : IO Run := do
+    (captureExamples := false) (fileName := "<check>") : IO Run := do
   if src.isEmpty then return { state := cs }
-  let ctx := Parser.mkInputContext (src ++ "\n") (if header then "<header>" else "<check>")
+  let ctx := Parser.mkInputContext (src ++ "\n") (if header then "<header>" else fileName)
   let (refusal, locals) ← if rl then prepass cs ctx else pure (none, {})
   if let some r := refusal then
     return { state := cs, error := r.message, policy := r.rule.name }
@@ -1438,12 +1438,14 @@ def holdsNoCommand (env : Environment) (src : String) : Bool :=
 
 /-- Checks a whole file, after its imports, as `lean` checks it: every declaration and `example` is
 elaborated and checked by Lean's kernel, and there is no statement to bind. The file is accepted
-when it has no errors and, under `rl`, its declarations' and `example`s' axioms are the trusted ones. -/
-def checkFile (base : Command.State) (src : String) (rl : Bool) : IO Result := do
+when it has no errors and, under `rl`, its declarations' and `example`s' axioms are the trusted ones.
+`fileName` is the name its messages and `getFileName` give, as `lean FILE` gives the path. -/
+def checkFile (base : Command.State) (src : String) (rl : Bool) (fileName := "<check>") : IO Result := do
   let start ← IO.monoMsNow
   let result ← try
     let src := if holdsNoCommand base.env src then "" else src
-    let run ← ParallelBlocks.request <| runText (withKernelChecks base) src false rl (captureExamples := true)
+    let run ← ParallelBlocks.request <|
+      runText (withKernelChecks base) src false rl (captureExamples := true) (fileName := fileName)
     let result ← fileMessages run
     if !result.errors.isEmpty then pure result else
     let names := addedNames base.env run.state.env

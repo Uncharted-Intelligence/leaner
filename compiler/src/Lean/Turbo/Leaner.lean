@@ -425,7 +425,9 @@ def fileJobs (input : String) : IO (Array (HeaderSpec × Job) × Array Verdict) 
   for file in files do
     let id := if file.toString.startsWith "./" then file.toString.drop 2 |>.toString else file.toString
     match ← splitHeader id (decodeLossyUTF8 (← IO.FS.readBinFile file)) with
-    | .ok (spec, body) => jobs := jobs.push (spec, { id, request := Json.mkObj [("id", .str id), ("cmd", .str body)] })
+    -- The path names the file's main module as `lean FILE` names it, run from this directory.
+    | .ok (spec, body) =>
+      jobs := jobs.push (spec, { id, request := Json.mkObj [("id", .str id), ("cmd", .str body), ("file", .str file.toString)] })
     | .error why => failed := failed.push { id, outcome := .wrong, reason := why }
   return (jobs, failed)
 

@@ -173,7 +173,8 @@ structure Config where
       which was faster on every corpus measured. -/
   warmContexts : Bool := false
   /-- `--files`: every request is a whole file after its imports, checked as `lean` checks a file, with
-      no target or statement (`checkWholeFile`). -/
+      no target or statement (`checkWholeFile`). A request's `file`, the file's path, gives it the main
+      module and the file name that `lean FILE` gives it, run from the same directory. -/
   files : Bool := false
   /-- `--header-file FILE`: read the Lean import header (including `module` / `prelude` / `public import`
       headers) from `FILE` instead of building one from `--imports`. -/
@@ -404,6 +405,9 @@ structure Req where
   statement : Option String := none
   /-- `deadline_ms`: this request's wall-clock budget, over the pool's `--deadline-ms`. -/
   deadlineMs : Option Nat := none
+  /-- `file`, under `--files`: the path of the file the request is, which names its main module as `lean`
+      names it (`checkWholeFile`). -/
+  file : Option String := none
   /-- The original line. Kernel mode decodes its own schema from this. -/
   raw : String := ""
   /-- Why the pool could not read the request, when it could not: it is answered with this, unchecked. Kept
@@ -441,9 +445,9 @@ def withId (text id : String) : String :=
 /-- Streamed verdicts kept for repeats; the cache starts over when it is full. -/
 def streamCacheCapacity : Nat := 100000
 
-/-- What makes two streamed requests the same check: candidate, header, statement, target, and, for one the
-pool could not read, why. -/
-abbrev StreamKey := String × String × String × String × Option String
+/-- What makes two streamed requests the same check: candidate, header, statement, target, file, and, for one
+the pool could not read, why. -/
+abbrev StreamKey := String × String × String × String × Option String × Option String
 
 /-- What the pool knows of streamed requests by content: the verdicts of answered ones, the index
 of the representative of each one being checked, and the repeats waiting on that verdict. The maps are
@@ -574,6 +578,7 @@ def parseReq (line : String) (n : Nat) (fromPool := false) : Req :=
         header := (j.getObjValAs? String "header").toOption
         statement := (j.getObjValAs? String "statement").toOption
         target := (j.getObjValAs? String "target").toOption
+        file := (j.getObjValAs? String "file").toOption
         raw := line }
 
 /--
@@ -626,7 +631,7 @@ def checkRequest (cfg : Config) (warm : Command.State) (r : Req) : IO CheckResul
   if cfg.files then
     if r.target.isSome || r.statement.isSome then
       return { ok := false, errors := #["under --files a request is a whole file, without a target or statement"] }
-    return ← checkWholeFile warm r.cmd cfg.strict
+    return ← checkWholeFile warm r.cmd cfg.strict (file := r.file)
   let dp ← cfg.deltaDir.mapM (fun d => deltaFileFor d r.id)
   let sp ← cfg.statementDir.mapM (fun d => deltaFileFor d r.id "challenge.ndjson")
   checkAgainst warm r.cmd (collectAx := cfg.axioms) (kernelBench := cfg.kernelBench)
@@ -963,13 +968,15 @@ def withCosts (reqs : Array Req) : IO (Array Req) := do
     out := out ++ (← IO.ofExcept (← IO.wait t))
   return out
 
-private def knownRequestFields : List String :=
+/-- The request fields the pool reads; `file` only under `--files`. -/
+private def knownRequestFields (files : Bool) : List String :=
   ["id", "cmd", "header", "statement", "target", "deadline_ms", "metadata", "op", "alternatives"]
+    ++ (if files then ["file"] else [])
 
-private def warnUnknownFields (line : String) (seen : IO.Ref (Std.HashSet String)) : IO Unit := do
+private def warnUnknownFields (line : String) (seen : IO.Ref (Std.HashSet String)) (files : Bool) : IO Unit := do
   let .ok (.obj kvs) := parseJson line | return
   for (k, _) in kvs.toList do
-    unless knownRequestFields.contains k do
+    unless (knownRequestFields files).contains k do
       let already ← seen.modifyGet fun s => (s.contains k, s.insert k)
       unless already do
         IO.eprintln s!"[leaner] warning: ignoring unknown request field '{k}' (put extra data under 'metadata')"
@@ -984,7 +991,7 @@ private def warnUnknownOp (op : String) (seen : IO.Ref (Std.HashSet String)) : I
 /-- Every non-empty line of stdin as a request, in order, costed for the pool's dispatch order. `race` and
 `cancel` are a stream's: with `warnUnknown` (every mode but kernel's), a race line is answered with the reason, and
 a cancel line, which names another request, is left out. -/
-def readBatch (costed : Bool) (warnUnknown : Bool := false) : IO (Array Req) := do
+def readBatch (costed : Bool) (warnUnknown : Bool := false) (files := false) : IO (Array Req) := do
   let stdin ← IO.getStdin
   let seenUnknown ← IO.mkRef ({} : Std.HashSet String)
   let mut reqs : Array Req := #[]
@@ -997,7 +1004,7 @@ def readBatch (costed : Bool) (warnUnknown : Bool := false) : IO (Array Req) := 
       let r := parseReq t n
       n := n + 1
       if warnUnknown then
-        warnUnknownFields t seenUnknown
+        warnUnknownFields t seenUnknown files
         let json? := (parseJson t).toOption
         match json?.bind fun j => (j.getObjValAs? String "op").toOption with
         | some "cancel" =>
@@ -1018,7 +1025,7 @@ def readBatch (costed : Bool) (warnUnknown : Bool := false) : IO (Array Req) := 
 /-- A batch's dispatch, planned while the imports load: the duplicates' representatives (`firstOf`,
 `dupsOf`, `dup`), the dispatch order and each request's lane. -/
 structure BatchPlan where
-  firstOf : Std.HashMap (String × String × String × String × Option Nat × Option String) Nat := {}
+  firstOf : Std.HashMap (String × String × String × String × Option Nat × Option String × Option String) Nat := {}
   dupsOf : Std.HashMap Nat (Array Nat) := {}
   dup : Array Bool := #[]
   order : Array Nat := #[]
@@ -1035,7 +1042,7 @@ def Config.exports (c : Config) : Bool :=
 def poolLanes (cfg : Config) (streaming : Bool) (size : Nat) : Nat :=
   if streaming then cfg.jobs else min cfg.jobs (max 1 size)
 
-/-- Identical requests (candidate, header, statement, target and deadline) get one check: the first is
+/-- Identical requests (candidate, header, statement, target, deadline and file) get one check: the first is
 dispatched and its verdict is reported for each of them under their own ids. Only for a batch read
 up front; a streamed request cannot wait for one still in flight. -/
 def planBatch (cfg : Config) (reqs : Array Req) (lanes : Nat) (dedupe : Bool) : BatchPlan := Id.run do
@@ -1043,7 +1050,7 @@ def planBatch (cfg : Config) (reqs : Array Req) (lanes : Nat) (dedupe : Bool) : 
   if dedupe then
     for k in [0:reqs.size] do
       let r := reqs[k]!
-      let key := (r.cmd, r.header.getD "", r.statement.getD "", r.target.getD "", r.deadlineMs, r.unreadable)
+      let key := (r.cmd, r.header.getD "", r.statement.getD "", r.target.getD "", r.deadlineMs, r.file, r.unreadable)
       match plan.firstOf[key]? with
       | some j =>
         plan := { plan with dupsOf := pushUnder plan.dupsOf j k, dup := plan.dup.set! k true }
@@ -1056,7 +1063,7 @@ def planBatch (cfg : Config) (reqs : Array Req) (lanes : Nat) (dedupe : Bool) : 
 /-- The batch and, for the pool, its plan. -/
 def readPlanned (cfg : Config) (streaming : Bool) : IO (Array Req × BatchPlan) := do
   let pool := cfg.mode == .pool || cfg.mode == .kernel
-  let reqs ← readBatch (costed := cfg.mode == .pool) (warnUnknown := cfg.mode != .kernel)
+  let reqs ← readBatch (costed := cfg.mode == .pool) (warnUnknown := cfg.mode != .kernel) (files := cfg.files)
   if !pool || streaming then return (reqs, {})
   return (reqs, planBatch cfg reqs (poolLanes cfg streaming reqs.size) (cfg.mode == .pool && !cfg.exports))
 
@@ -1452,7 +1459,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     -- Whether a stream's input has ended: a pool whose lanes end before it has no worker left.
     let inputEnded ← IO.mkRef false
     let streamKey : Req → StreamKey := fun r =>
-      (r.cmd, r.header.getD "", r.statement.getD "", r.target.getD "", r.unreadable)
+      (r.cmd, r.header.getD "", r.statement.getD "", r.target.getD "", r.file, r.unreadable)
     -- A queue per lane: a request goes to the lane its header and statement hash to, so one
     -- worker prepares the statement and keeps its candidates' snapshots, and a lane whose queue
     -- is empty takes from the others. `tickets` holds one unit per request queued anywhere; a
@@ -1598,7 +1605,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
               i := i + 1
             continue
           if cfg.mode != .kernel then
-            warnUnknownFields t seenUnknown
+            warnUnknownFields t seenUnknown cfg.files
             if let some op := op? then warnUnknownOp op seenUnknown
           let k ← reqsRef.modifyGet fun a => (a.size, a.push (parseReq t n))
           let r := (← reqsRef.get).get! k
@@ -1927,6 +1934,9 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
                                  | none => []) ++
                                 (match r.deadlineMs with
                                  | some d => [("deadline_ms", Json.num d)]
+                                 | none => []) ++
+                                (match r.file with
+                                 | some f => [("file", Json.str f)]
                                  | none => []) ++
                                 (match r.unreadable with
                                  | some why => [("unreadable", Json.str why)]

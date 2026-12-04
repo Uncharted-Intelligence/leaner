@@ -265,7 +265,9 @@ whose code needs two tasks at once, such as a watchdog that sleeps and then
 cancels the tactic it watches, therefore behaves differently than in `lean`, and
 may run until `--timeout`. Whole files (`--files`, which `leaner check` uses for
 `.lean` files) run in multi-threaded workers instead, their tasks alongside their
-code as in `lean`, unless `--strict` is given.
+code as in `lean`, unless `--strict` is given. Such a request is a file after its
+imports (`id`, `cmd`), and its `file`, the file's path, gives it the main module
+and the file name that `lean FILE` gives it, run from the same folder.
 
 Time the worker spends building something it keeps for later requests, such as a
 statement's trusted context or the library-search index, is not charged to the

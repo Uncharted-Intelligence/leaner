@@ -278,10 +278,27 @@ def checkAgainst (cmdState : Command.State) (src : String) (_fileName : String :
     deltaFile := if exported then deltaPath else none,
     statementFile := if exported then statementPath else none }
 
+/-- The main module `lean FILE` gives a file (`Lean.Shell`): its path relative to the working directory, read
+as a module name, or `_stdin` when the file is outside that directory. -/
+def mainModuleOfFile (path : String) : IO Name := do
+  try moduleNameOfFileName path none catch _ => pure `_stdin
+
+/-- `cs` with `m` as its main module, as `lean` starts a file's commands (`Command.mkState`): private names
+and auxiliary declarations are then named under `m`, and `getMainModule` answers `m`. -/
+def withMainModule (cs : Command.State) (m : Name) : Command.State :=
+  let env := cs.env.setMainModule m
+  { cs with env, auxDeclNGen := .ofPrefix (mkPrivateName env .anonymous) }
+
 /-- A whole file, after its imports, checked as `lean` checks it (`Lean.Turbo.checkFile`): there is no
-target or statement to bind, and a `sorry` anywhere in it, an `example`'s included, is reported. -/
-def checkWholeFile (cmdState : Command.State) (src : String) (strict : Bool) : IO CheckResult := do
-  let r ← Lean.Turbo.withCandidateStreams <| Lean.Turbo.checkFile cmdState src strict
+target or statement to bind, and a `sorry` anywhere in it, an `example`'s included, is reported. With its
+path (`file`), it gets the main module and the file name `lean FILE` gives it, run from the same directory. -/
+def checkWholeFile (cmdState : Command.State) (src : String) (strict : Bool) (file : Option String := none) :
+    IO CheckResult := do
+  let cmdState ← match file with
+    | some path => pure (withMainModule cmdState (← mainModuleOfFile path))
+    | none => pure cmdState
+  let r ← Lean.Turbo.withCandidateStreams <|
+    Lean.Turbo.checkFile cmdState src strict (fileName := file.getD "<check>")
   let stub := r.usedSorry || r.axioms.contains "sorryAx"
     || r.warnings.any (fun w => w.endsWith "declaration uses `sorry`" || w.endsWith "declaration uses 'sorry'")
   return { ok := r.ok, errors := r.errors, warnings := r.warnings, decls := r.decls, axioms := r.axioms,
