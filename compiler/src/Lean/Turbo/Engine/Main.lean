@@ -1055,7 +1055,10 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
 
   -- The batch is parsed while the import runs: 10,000 requests took 100 ms after the import.
   let streaming := cfg.stream && (cfg.mode == .pool || cfg.mode == .kernel)
-  let readsBatch := cfg.mode != .tactic && !streaming && cfg.saveSnapshot.isNone
+  -- Replay and the constant table take no requests, and so do not wait for the end of an input nobody gives
+  -- them: from a terminal, they waited for a Ctrl-D.
+  let takesInput := cfg.mode != .replay && cfg.mode != .consts
+  let readsBatch := takesInput && cfg.mode != .tactic && !streaming && cfg.saveSnapshot.isNone
   let batchTask? ← if readsBatch then some <$> IO.asTask (prio := .dedicated) (readPlanned cfg streaming)
     else pure none
 
@@ -1148,7 +1151,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
   -- A persistent array: the reference is shared with the dispatch tasks, where an ordinary
   -- array could not be extended in place and would be copied for every streamed request.
   let reqsRef ← IO.mkRef ({} : PersistentArray Req)
-  let (batch, plan) ← if streaming then pure (#[], {}) else
+  let (batch, plan) ← if streaming || !takesInput then pure (#[], {}) else
     match batchTask? with
     | some t => IO.ofExcept (← IO.wait t)
     | none => readPlanned cfg streaming

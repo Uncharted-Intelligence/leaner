@@ -1299,6 +1299,27 @@ class SpeedFeatures(unittest.TestCase):
             replayed = batch([], "--mode", "replay", "--export-terms", directory)
             self.assertGreater(replayed[0]["rejected"], 0, replayed)
 
+    def test_replay_and_the_constant_table_read_no_input(self):
+        # Neither takes requests, yet each read its input to the end before it began: run from a terminal, each
+        # waited for a Ctrl-D. Here the input stays open.
+        with tempfile.TemporaryDirectory(prefix="leaner-export-") as directory:
+            self.assertTrue(batch([request()], "--mode", "pool", "--export-terms", directory)[0]["ok"])
+            table = Path(directory, "consts.tsv")
+            for mode, imports, target in (("replay", "Lean", directory), ("consts", "Init", str(table))):
+                with self.subTest(mode=mode):
+                    proc = subprocess.Popen([LEAN, "-j2", "--turbo", "--imports", imports, "--mode", mode,
+                                             "--export-terms", target], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                            stderr=subprocess.DEVNULL, text=True)
+                    self.addCleanup(proc.stdin.close)
+                    self.addCleanup(proc.kill)
+                    self.assertEqual(proc.wait(timeout=30), 0)
+                    out = proc.stdout.read()
+                    proc.stdout.close()
+                    if mode == "replay":
+                        self.assertTrue(out and all(json.loads(line)["rejected"] == 0 for line in out.splitlines()), out)
+                    else:
+                        self.assertGreater(table.stat().st_size, 0)
+
     def test_fork_and_inline_mode_export_terms(self):
         # They took `--export-terms`, made the directory and wrote nothing into it.
         for mode in ("fork", "inline"):
