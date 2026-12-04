@@ -308,6 +308,7 @@ server's states. `--tactic-lanes N` (up to 4) runs the candidates of
   forms: source with tactic proofs, terms in the wire format `--mode encode`
   writes, and the expression graphs `--mode dag` writes. `regular` and
   `elaborated` read JSON lines on standard input (`regular --file F --target T
-  --statement S` checks one file against the theorem it must prove), and `graph
-  --graph DIR` reads one graph. Each exits 0 only if every declaration
-  validated.
+  --statement S` checks one file against the theorem it must prove: `--imports`
+  stands for the file's header, and the rest of the file is checked as `lean`
+  reads it), and `graph --graph DIR` reads one graph. Each exits 0 only if every
+  declaration validated.

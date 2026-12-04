@@ -91,6 +91,36 @@ class PolicyDefaults(unittest.TestCase):
         run = regular("--strict", "--auto-implicit")
         self.assertEqual((run.returncode, "--auto-implicit" in run.stderr), (2, True), run.stderr)
 
+    def test_regular_checks_a_file_as_lean_reads_it(self):
+        # `--file` drops the file's header, whose imports `--imports` stands for, and checks the rest as
+        # written. It dropped every line that began with `import `, wherever it stood, and so judged
+        # another file than `lean` does: a line inside a string, an `import` after the header, and a header
+        # that does not parse went unseen.
+        def regular(source):
+            return subprocess.run([LEAN, "-j1", "--turbo", "regular", "--imports", "Lean", "--file", source,
+                                   "--target", "t", "--statement", "1 = 1"],
+                                  input="", text=True, capture_output=True, timeout=30, env=ENV)
+        string = 'import Lean\ndef s : String := "\nimport z\n"\ntheorem t : 1 = 1 := by\n  have : s.length = {} := by decide\n  rfl\n'
+        cases = {
+            # The string's middle line is part of it: `s` has 10 characters.
+            "string_wrong": (string.replace("{}", "1"), False),
+            "string_right": (string.replace("{}", "10"), True),
+            # `lean`: "invalid 'import' command, it must be used in the beginning of the file".
+            "late_import": ("theorem t : 1 = 1 := rfl\nimport Lean\n", False),
+            "bad_header": ("import 5\ntheorem t : 1 = 1 := rfl\n", False),
+            # Comments between the imports belong to the header; a doc comment after it does not.
+            "comments": ("import Lean\n-- a comment\nimport Lean.Elab\n/-- doc -/\ntheorem t : 1 = 1 := rfl\n", True),
+        }
+        got = {}
+        with tempfile.TemporaryDirectory(prefix="v2-regular-header-") as directory:
+            for name, (text, _) in cases.items():
+                source = f"{directory}/{name}.lean"
+                with open(source, "w") as file:
+                    file.write(text)
+                run = regular(source)
+                got[name] = (run.returncode, json.loads(run.stdout)["ok"] if run.stdout.strip() else run.stderr[-300:])
+        self.assertEqual(got, {name: (0 if ok else 1, ok) for name, (_, ok) in cases.items()})
+
     def test_strict_refuses_a_syntax_constant_run_as_a_tactic(self):
         # For `autoParam α stx` the elaborator evaluates the constant `stx` and runs the tactic it evaluates
         # to. A candidate's own `def stx : Syntax` builds that tactic from names it only quotes, which the scan

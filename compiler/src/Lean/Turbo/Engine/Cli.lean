@@ -235,11 +235,18 @@ def saveHeaderSnapshot (imports : String) (file : String) (multiFile := false) :
   unsafe enableInitializersExecution
   unless multiFile do Lean.Elab.packIncrSnapshot parts file
 
-/-- A source file names its own imports, but the environment is already built
-and cannot absorb another one. Drop those lines and check the rest. -/
-private def stripImports (src : String) : String :=
-  String.intercalate "\n"
-    ((src.splitOn "\n").filter (fun l => !(l.trimAscii.toString.startsWith "import ")))
+/-- A source file names its own imports, but the environment is already built and cannot absorb
+another one. So the file's header, as Lean's own parser reads it (`module`, `prelude` and the
+`import` lines), is blanked, as `leaner check` blanks it (`splitHeader`), which keeps every later
+position where `lean` reports it, and the rest is checked as written: an `import` inside a string
+or a comment is text there, and one after the header is the error it is for `lean`. A header that
+does not parse is kept, so that the file is refused as `lean` refuses it. -/
+private def withoutHeader (src : String) (path : String) : IO String := do
+  let ctx := Parser.mkInputContext src path
+  let (_, ps, messages) ← Parser.parseHeader ctx
+  if messages.hasErrors then return src
+  let blank := String.map (fun c => if c == '\n' then c else ' ') (String.Pos.Raw.extract src ⟨0⟩ ps.pos)
+  return blank ++ String.Pos.Raw.extract src ps.pos ctx.endPos
 
 def runRegular (args : List String) : IO UInt32 := do
   let cfg ← match parseRegularArgs args with
@@ -267,7 +274,8 @@ def runRegular (args : List String) : IO UInt32 := do
     let src ← IO.FS.readFile path
     -- With the strict policy, the entire file is model text. Only an explicit JSON header
     -- is trusted, so the stock file convenience must not strip its imports.
-    frags := #[(path, (if cfg.strict then src else stripImports src), cfg.target, none, cfg.statement)]
+    let text ← if cfg.strict then pure src else withoutHeader src path
+    frags := #[(path, text, cfg.target, none, cfg.statement)]
   | none =>
     let stdin ← IO.getStdin
     repeat
