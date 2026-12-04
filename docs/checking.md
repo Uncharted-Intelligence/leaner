@@ -314,8 +314,9 @@ server's states. `--tactic-lanes N` (up to 4) runs the candidates of
   pretty printer, which assumes well-typed terms. The `elaborated` and `graph`
   validators below answer the same way.
 - `--export-terms DIR` writes each accepted request's declarations and the
-  trusted statement its target was bound to, and `--mode replay --export-terms
-  DIR` checks them again with the kernel alone, the binding included.
+  trusted statement its target was bound to, in files of its own that its
+  verdict names (`terms`), and `--mode replay --export-terms DIR` checks them
+  again with the kernel alone, the binding included.
 - `--export-delta DIR --delta-base-id ID` writes each accepted request's
   declarations in the `lean4export` format for an independent kernel, and
   `--export-statements DIR` the trusted statements to check them against, each

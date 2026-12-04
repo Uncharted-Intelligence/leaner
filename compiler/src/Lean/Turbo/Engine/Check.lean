@@ -61,6 +61,8 @@ structure CheckResult where
   badAxioms : Array String := #[]
   /-- An accepted request added an `axiom` of its own to the warm environment, in its header or its candidate. -/
   declaredAxiom : Bool := false
+  /-- Where `--export-terms` wrote this request's declarations and challenge, if it did. -/
+  termsFile : Option String := none
   /-- Where `--export-delta` wrote this request's declarations, if it did. -/
   deltaFile : Option String := none
   /-- Where `--export-statements` wrote this request's target statement, if it did. -/
@@ -272,6 +274,7 @@ def checkAgainst (cmdState : Command.State) (src : String) (_fileName : String :
     msDecls := result.msDecls, msAxioms := result.msAxioms,
     msKernel := ← kernelUs.get, nKernel := if kernelBench then result.decls.size else 0,
     srcChars := src.length, termNodes := ← nodes.get,
+    termsFile := if exported then exportPath else none,
     deltaFile := if exported then deltaPath else none,
     statementFile := if exported then statementPath else none }
 
@@ -302,7 +305,10 @@ def CheckResult.toJson (r : CheckResult) (id : String) : Lean.Json :=
     ("bad_axioms", .arr (r.badAxioms.map .str)),
     ("declared_axiom", .bool r.declaredAxiom),
     ("canceled", .bool r.canceled), ("timeout", .bool r.timedOut)
-  ] ++ (match r.deltaFile with
+  ] ++ (match r.termsFile with
+        | some path => [("terms", .str path)]
+        | none => [])
+    ++ (match r.deltaFile with
         | some path => [("delta", .str path)]
         | none => [])
     ++ (match r.statementFile with

@@ -614,9 +614,10 @@ def deltaFileFor (dir id : String) (ext : String := "ndjson") : IO String := do
   let t ← IO.monoNanosNow
   return s!"{dir}/{safeFileName id}-{pid}-{t}.{ext}"
 
-/-- Where `--export-terms` writes what the request `id` added, in every mode that checks. -/
-def termFileFor (cfg : Config) (id : String) : Option String :=
-  cfg.exportDir.map fun dir => s!"{dir}/{safeFileName id}.olean"
+/-- Where `--export-terms` writes what the request `id` added, in every mode that checks: a name of its own, as
+a delta's (`deltaFileFor`), so that a request sent again under the same id does not overwrite the first one's. -/
+def termFileFor (cfg : Config) (id : String) : IO (Option String) :=
+  cfg.exportDir.mapM fun dir => deltaFileFor dir id "olean"
 
 /-- One request's check, with the exports it asks for: a whole file under `--files`, otherwise a candidate
 bound to its trusted statement. The same in a pool's worker, inline and in a forked child. -/
@@ -630,7 +631,7 @@ def checkRequest (cfg : Config) (warm : Command.State) (r : Req) : IO CheckResul
   let sp ← cfg.statementDir.mapM (fun d => deltaFileFor d r.id "challenge.ndjson")
   checkAgainst warm r.cmd (collectAx := cfg.axioms) (kernelBench := cfg.kernelBench)
     (autoImplicit := cfg.autoImplicit) (target := r.target) (statement := r.statement)
-    (exportPath := termFileFor cfg r.id) (deltaPath := dp) (statementPath := sp)
+    (exportPath := ← termFileFor cfg r.id) (deltaPath := dp) (statementPath := sp)
     (deltaBaseId := cfg.deltaBaseId.getD "") (header := r.header) (strict := cfg.strict)
 
 def failJson (id reason : String) (canceled := false) : String :=

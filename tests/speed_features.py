@@ -719,6 +719,24 @@ class SpeedFeatures(unittest.TestCase):
             self.assertTrue(again["ok"] and Path(again["delta"]).is_file(), again)
             self.assertTrue(Path(again["delta"]).name.startswith("again-"), again)
 
+    def test_requests_with_one_id_have_term_exports_of_their_own(self):
+        # `--export-terms` named a request's file after its id alone, so a request sent again under the same id, as a
+        # stream allows, overwrote the first one's: "each accepted request has export files of its own" held for
+        # every export but that one. Each now has a name of its own, which its verdict gives (`terms`).
+        with tempfile.TemporaryDirectory(prefix="leaner-export-") as directory:
+            with Server("--mode", "pool", "--stream", "--export-terms", directory) as server:
+                server.send(request("same"))
+                first = server.receive()
+                server.send(request("same", "theorem proof : True := by exact trivial"))
+                again = server.receive()
+            self.assertTrue(first["ok"] and again["ok"], (first, again))
+            self.assertEqual(len(list(Path(directory).glob("*.olean"))), 2)
+            self.assertNotEqual(first["terms"], again["terms"])
+            self.assertTrue(Path(first["terms"]).is_file() and Path(again["terms"]).is_file(), (first, again))
+            replayed = batch([], "--mode", "replay", "--export-terms", directory)
+            self.assertEqual(len(replayed), 2, replayed)
+            self.assertTrue(all(r["rejected"] == 0 and r["checked"] > 0 for r in replayed), replayed)
+
     def test_exports_follow_the_verdict_of_a_check_that_ran_past_its_deadline(self):
         # Such a check has exported by the time its deadline is looked at, and where its interruption points
         # fall decides whether it is stopped. Stopped, it named its exports and left them for a replay to count.
