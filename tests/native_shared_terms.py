@@ -29,6 +29,21 @@ elab "all_shared" : tactic => do
 elab "none_shared" : tactic => do
   unless sharedCount.1 == 0 do throwError "shared {sharedCount.1} of {sharedCount.2}"
   evalTactic (← `(tactic| exact True.intro))
+
+/-- The applications of `f` to each of `args`, built anew. `k` keeps two calls apart. -/
+@[noinline] def appsOf (f : Expr) (args : Array Expr) (k : Nat) : Array Expr :=
+  if k > 9 then #[] else args.map fun a => .app f a
+
+/-- How many of `n` applications, built twice from the same parts, are one object: those the second pass still
+found in the table, where the terms of the first push each other out of their slots. -/
+def sharedOfMany (n : Nat) : Nat :=
+  let f := mkConst `f
+  let args := (List.range n).toArray.map mkRawNatLit
+  ((appsOf f args 0).zip (appsOf f args 1)).countP fun (x, y) => unsafe ptrEq x y
+
+elab "count_shared" : tactic => do
+  logInfo m!"shared {sharedOfMany 200000}"
+  evalTactic (← `(tactic| exact True.intro))
 '''
 ROWS = [dict(id=tactic, cmd=f"theorem proof : True := by {tactic}", target="proof", statement="True")
         for tactic in ("all_shared", "none_shared")]
@@ -63,6 +78,21 @@ def verdicts(lean, root, env, bundle=None):
     return [answers["all_shared"], answers["none_shared"]], got.stderr
 
 
+def same_in_every_run(lean, root, env, bundle):
+    """The table took the slot of an application from its parts' addresses, which differ from run to run, so the
+    terms a request found again, and what it allocated and was charged, differed between identical runs; the slot is
+    now the parts' structural hash. Three pools give the same request the same count."""
+    row = dict(id="many", cmd="theorem proof : True := by count_shared", target="proof", statement="True")
+    counts = []
+    for _ in range(3):
+        command = [lean, "-j1", "--turbo", "--mode", "pool", "--jobs", "1", "--spares", "0",
+                   "--imports", "TurboSharedFixture", "--scratch", root / "scratch", "--native-tactics", bundle]
+        answer = json.loads(run(command, input=json.dumps(row) + "\n", env=env).stdout.splitlines()[0])
+        assert answer["ok"], answer
+        counts.append([w for w in answer.get("warnings", []) if w.startswith("shared ")])
+    assert len(counts[0]) == 1 and all(c == counts[0] for c in counts), counts
+
+
 def redirects(bundle):
     flags = json.loads((bundle / "build.json").read_text())["flags"]
     return [flag for flag in flags if "lean_turbo_shared_" in flag]
@@ -75,6 +105,7 @@ def check(lean, root, env):
     assert verdicts(lean, root, env)[0] == [False, True], "interpreted code builds each term anew"
     got, log = verdicts(lean, root, env, shared)
     assert got == [True, False] and "native tactics loaded" in log, (got, log)
+    same_in_every_run(lean, root, env, shared)
     got, log = verdicts(lean, root, env, anew)
     assert got == [False, True] and "native tactics loaded" in log, (got, log)
     disabled = dict(env, LEANER_DISABLE_SHARED_TERMS="1")
@@ -107,8 +138,8 @@ def main():
             return
         build_fixture(lean, root, env)
         check(lean, root, env)
-    print("PASS: a bundle shares the terms built through every redirected constructor; --no-shared-terms and "
-          "LEANER_DISABLE_SHARED_TERMS build each anew; interpreted code is unchanged")
+    print("PASS: a bundle shares the terms built through every redirected constructor, the same in every run; "
+          "--no-shared-terms and LEANER_DISABLE_SHARED_TERMS build each anew; interpreted code is unchanged")
 
 
 if __name__ == "__main__":

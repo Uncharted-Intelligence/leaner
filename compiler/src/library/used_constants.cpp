@@ -439,10 +439,11 @@ struct shared_terms {
     void abandon_if_regions_freed() {
         if (compacted_region_generation() != m_generation) clear();
     }
+    // The slot of a term with the parts `a` and `b`, from their structural hashes, which each term caches: the same
+    // in every run of the same requests. (Their addresses, which differ from run to run, made which terms were found
+    // again, and so what a run allocated and was charged, differ between identical runs.)
     static size_t mix(object * a, object * b) {
-        uint64_t x = (reinterpret_cast<uintptr_t>(a) >> 3) * 0x9E3779B97F4A7C15ull;
-        uint64_t y = (reinterpret_cast<uintptr_t>(b) >> 3) * 0xC2B2AE3D27D4EB4Full;
-        return static_cast<size_t>((x ^ (y >> 7) ^ (x >> 29)) >> 16);
+        return static_cast<size_t>(lean_uint64_mix_hash(hash(TO_REF(expr, a)), hash(TO_REF(expr, b))));
     }
     object *& app_slot(object * f, object * a) { return m_apps[mix(f, a) & (g_apps - 1)]; }
     object *& const_slot(object * n) { return m_consts[name::hash(n) & (g_others - 1)]; }
