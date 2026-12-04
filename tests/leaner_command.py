@@ -233,6 +233,23 @@ class LeanerCheck(unittest.TestCase):
         self.assertTrue(any(line.startswith("✗ std.lean:2:") for line in lines), done.stdout)
         self.assertTrue(lines[-1].startswith("0 of 2 correct, 1 wrong, 1 not checked ("), done.stdout)
 
+    def test_a_file_runs_its_tasks_alongside_it(self):
+        # In `lean`, a task that a file starts runs on a thread of its own, alongside the code that started it.
+        # The engine's single-threaded workers ran it to its end there and then: a watcher that sleeps and then
+        # cancels fired before the tactic it watched, and Mathlib's TacticTimeout.lean ran until --timeout.
+        (self.dir / "task.lean").write_text(
+            "import Lean\n\n"
+            "open Lean Elab Tactic in\n"
+            "example : True := by\n"
+            "  run_tac do\n"
+            "    let fired ← IO.mkRef false\n"
+            "    let watcher ← IO.asTask (do IO.sleep 2000; fired.set true)\n"
+            "    if ← fired.get then throwError \"the task ran to its end before the tactic went on\"\n"
+            "    discard <| IO.wait watcher\n"
+            "  trivial\n")
+        done = leaner("check", "task.lean", cwd=self.dir)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+
 
 class LeanerCommands(unittest.TestCase):
     def test_usage_errors_exit_with_two(self):

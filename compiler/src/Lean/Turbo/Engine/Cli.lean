@@ -536,7 +536,8 @@ def usage : String :=
   "               [--candidate-snapshots N] # recent candidates kept per statement for\n" ++
   "                                    # elaboration reuse (default 4; 0 disables reuse)\n" ++
   "               [--mt-workers]       # keep forked workers in multi-threaded mode (atomic\n" ++
-  "                                    # reference counts, tasks on threads)\n" ++
+  "                                    # reference counts, tasks on threads), as whole files\n" ++
+  "                                    # without --strict always are\n" ++
   "               [--no-shared-reductions] # do not let the kernel share closed-term reductions\n" ++
   "                                    # of the warm environment across a worker's checks\n" ++
   "               [--no-affinity]      # one request queue for all workers instead of one per\n" ++

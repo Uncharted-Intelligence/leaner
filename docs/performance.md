@@ -84,7 +84,8 @@ above, `--block-helpers 4` made the 300 slowest of the 10,000 Mathlib proofs
 workers. Helpers are forked only while a candidate (a statement's, a prepared
 one, a proof or a whole file) is elaborated, and are gone when that ends:
 never for a trusted header, nor in the tactic server. Only a single-threaded
-worker forks them, so not under `--mt-workers`.
+worker forks them, so not under `--mt-workers`, nor for a whole file without
+`--strict`, which runs multi-threaded as in `lean`.
 
 ## Repeated work
 
@@ -215,5 +216,6 @@ the error lists of rejected candidates under `--stop-at-first-error`.
 
 `--mt-workers`, `--no-shared-instances`, `--no-shared-reductions`,
 `--no-affinity`, `--no-scope-header-cache` and `--candidate-snapshots 0` turn off
-what is on by default, for measuring what each brings. `--window N` fixes how
+what is on by default, for measuring what each brings. (Whole files without
+`--strict` always run in multi-threaded workers.) `--window N` fixes how
 many requests a worker is sent ahead, which is otherwise adaptive.

@@ -248,6 +248,14 @@ worker answers with `timeout: true` or `canceled: true` and keeps its prepared
 statements and caches. A check that never reaches an interruption point, such as
 native code in a loop, is stopped by `--timeout`, which replaces the worker.
 
+A worker is single-threaded: a task that a candidate starts (`IO.asTask`) runs to
+its end there and then, before the code that started it goes on. A candidate
+whose code needs two tasks at once, such as a watchdog that sleeps and then
+cancels the tactic it watches, therefore behaves differently than in `lean`, and
+may run until `--timeout`. Whole files (`--files`, which `leaner check` uses for
+`.lean` files) run in multi-threaded workers instead, their tasks alongside their
+code as in `lean`, unless `--strict` is given.
+
 Time the worker spends building something it keeps for later requests, such as a
 statement's trusted context or the library-search index, is not charged to the
 request that needed it. The exception is a search that runs after its request changed

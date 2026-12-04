@@ -158,7 +158,8 @@ structure Config where
   /-- Parsed command checkpoints per cached header; disabled by default. -/
   headerPrefixes : Nat := 0
   /-- Forked workers run in the runtime's single-threaded mode: no thread-shared marking, so
-      reference counts stay non-atomic, and tasks run inline (`Ffi.setSingleThreaded`). -/
+      reference counts stay non-atomic, and tasks run inline (`Ffi.setSingleThreaded`). `--mt-workers`
+      turns it off, and so does a whole file without `--strict` (`Config.singleThreaded`). -/
   singleThreadedWorkers : Bool := true
   /-- The kernel shares the reductions and types of closed terms of the warm environment across
       the declarations a worker checks (`Lean.Turbo.setSharedReductionEnv`). -/
@@ -382,6 +383,15 @@ mode. `none` for the elaborating pool without `--window`, whose window adapts to
 how long recent checks took (see `windowNow` in `runBatch`). -/
 def Config.fixedWindow? (c : Config) : Option Nat :=
   c.window <|> (if c.mode == .kernel then some 4 else none)
+
+/-- Whether whole files are checked as `lean` checks them, with Lean's own settings and threads: under
+`--files`, unless `--strict` asks for its own rules. -/
+def Config.asLean (c : Config) : Bool := c.files && !c.strict
+
+/-- Whether forked workers run single-threaded, their tasks inline. A file that `lean` checks runs the tasks
+it starts on threads of their own, alongside its code: run to its end when started, a watchdog that sleeps
+and then cancels fired before the tactic it watched, and Mathlib's `TacticTimeout.lean` never ended. -/
+def Config.singleThreaded (c : Config) : Bool := c.singleThreadedWorkers && !c.asLean
 
 structure Req where
   id  : String
@@ -733,7 +743,7 @@ forked it, answers `spawned PID` and only then takes requests; the child becomes
 `#spawn` is read only before the first request: a line that comes after one is a request. -/
 partial def workerLoop (cfg : Config) (warm : Command.State) (reqs : Array Req)
     (reqPath resPath : String) (cpu : Option UInt32) : IO Unit := do
-  if cfg.singleThreadedWorkers then setSingleThreaded true
+  if cfg.singleThreaded then setSingleThreaded true
   if let some c := cpu then
     try pinCpu c catch e =>
       IO.eprintln s!"[leaner] WARNING: could not pin a worker to CPU {c} ({e}); it runs unpinned"
@@ -1003,7 +1013,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
   Lean.Turbo.setReuseConfig
     { sharedInstances := cfg.sharedInstances, candidateSnapshots := cfg.candidateSnapshots, stopAtFirstError := cfg.stopAtFirstError, headerCache := cfg.headerCache, scopeHeaders := cfg.scopeHeaders, headerPrefixes := cfg.headerPrefixes,
       -- A whole file is elaborated as `lean` elaborates it, its linters included (see `asLean` below).
-      linters := cfg.linters || (cfg.files && !cfg.strict) }
+      linters := cfg.linters || cfg.asLean }
   Lean.Turbo.ParallelBlocks.install cfg.blockHelpers (cfg.scratch ++ "/blocks")
   if let some d := cfg.exportDir then
     if cfg.mode != .types && cfg.mode != .consts then IO.FS.createDirAll d
@@ -1053,7 +1063,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
   -- variable could change, so it keeps Lean's own `autoImplicit` and linters, on which a file's verdict
   -- can depend (`#guard_msgs` over a linter's warning, `warningAsError`). `--strict` still asks for
   -- explicit binders, and leaves the linters off.
-  let asLean := cfg.files && !cfg.strict
+  let asLean := cfg.asLean
   let baseOpts : Options := if asLean then baseOpts else baseOpts.set `autoImplicit cfg.autoImplicit
   let baseOpts : Options := if asLean then baseOpts else baseOpts.set `relaxedAutoImplicit cfg.autoImplicit
   -- Off explicitly, not by default: with it on, a declaration's body and its
@@ -1259,7 +1269,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
         IO.println (failJson r.id "fork failed")
       else if pid == 0 then
         endWith owner
-        if cfg.singleThreadedWorkers then setSingleThreaded true
+        if cfg.singleThreaded then setSingleThreaded true
         -- Both caps in the child, before it starts: this is the one place
         -- besides a pool worker where breaching them costs a single check.
         if cfg.memLimitMb > 0 then
