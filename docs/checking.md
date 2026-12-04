@@ -319,9 +319,16 @@ server's states. `--tactic-lanes N` (up to 4) runs the candidates of
 - `--export-delta DIR --delta-base-id ID` writes each accepted request's
   declarations in the `lean4export` format for an independent kernel, and
   `--export-statements DIR` the trusted statements to check them against, each
-  over its target's universe parameters. A target more general than its
-  statement, whose universes do not stand one to one for the statement's, has
-  no such statement, and `--export-statements` refuses it.
+  over its target's universe parameters. A request whose exports cannot be
+  written is answered `ok: false` with the reason, and lists no declarations or
+  axioms. A delta carries no axiom of the request's own, so `--export-delta`
+  refuses a proof that declares one, or that uses `native_decide`, which
+  declares one. A statement may mention only constants of the base, so
+  `--export-statements` refuses one that mentions a constant its header or its
+  own elaboration added, such as a header's definition or a `match`'s auxiliary
+  function. And a target more general than its statement, whose universes do
+  not stand one to one for the statement's, has no such statement, and
+  `--export-statements` refuses it too.
 - `lean --turbo regular`, `elaborated` and `graph` validate proofs in three
   forms: source with tactic proofs, terms in the wire format `--mode encode`
   writes, and the expression graphs `--mode dag` writes. `regular` and
