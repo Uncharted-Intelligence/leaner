@@ -160,6 +160,20 @@ class LeanerCheck(unittest.TestCase):
         self.assertEqual(wrong, ["✗ bytes/b.lean"], done.stdout)
         self.assertTrue(done.stdout.splitlines()[-1].startswith("2 of 3 correct, 1 wrong ("), done.stdout)
 
+    def test_a_prelude_file_imports_only_what_it_names(self):
+        # `prelude` leaves `Init` out, as in `lean`: the file may declare `True` itself, and with only
+        # `Init.Prelude` there is no `+` notation. The header was dropped, so `Init` came in.
+        (self.dir / "own.lean").write_text("prelude\ninductive True : Prop where\n  | intro\n"
+                                            "theorem t : True := True.intro\n")
+        (self.dir / "bare.lean").write_text("prelude\nimport Init.Prelude\ntheorem t : 2 + 2 = 4 := by decide\n")
+        done = leaner("check", "own.lean", "bare.lean", cwd=self.dir)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        wrong = [line.split(":")[0] for line in done.stdout.splitlines() if line.startswith("✗")]
+        self.assertEqual(wrong, ["✗ bare.lean"], done.stdout)
+        for name, status in (("own.lean", 0), ("bare.lean", 1)):
+            self.assertEqual(subprocess.run([str(LEAN), name], cwd=self.dir, capture_output=True,
+                                            env=ENV).returncode, status, name)
+
 
 class LeanerCommands(unittest.TestCase):
     def test_usage_errors_exit_with_two(self):

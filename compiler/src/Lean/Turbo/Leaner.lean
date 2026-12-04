@@ -123,7 +123,8 @@ def leanFiles (path : System.FilePath) : IO (Array System.FilePath) := do
   leanFilesIn (← IO.mkRef {}) path
 
 /-- How a group of files or proof lists imports its environment: either a comma-separated list of
-modules (legacy files and proof lists) or a canonical Lean `module` header. -/
+modules (legacy files and proof lists) or a header in canonical form, which the engine reads as Lean
+reads a file's: `module` files, and `prelude` files, which import only what they name. -/
 inductive HeaderSpec where
   | imports (list : String)
   | moduleHeader (source : String)
@@ -145,10 +146,15 @@ private def formatModuleImport (imp : Import) : String :=
   let all := if imp.importAll then "all " else ""
   s!"{pub}{m}import {all}{imp.module}"
 
-private def moduleHeaderSource (header : Elab.HeaderSyntax) : String :=
-  let hasPrelude := !header.raw[1].isNone
-  let imps := (Elab.HeaderSyntax.imports header (includeInit := false)).toList.map formatModuleImport
-  let lines := ["module"] ++ (if hasPrelude then ["prelude"] else []) ++ imps
+private def hasPrelude (header : Elab.HeaderSyntax) : Bool :=
+  !header.raw[1].isNone
+
+/-- The header in canonical form: `module` for a module file, `prelude`, then the imports. -/
+private def headerSource (header : Elab.HeaderSyntax) : String :=
+  let isModule := Elab.HeaderSyntax.isModule header
+  let imps := (Elab.HeaderSyntax.imports header (includeInit := false)).toList.map fun imp =>
+    if isModule then formatModuleImport imp else s!"import {imp.module}"
+  let lines := (if isModule then ["module"] else []) ++ (if hasPrelude header then ["prelude"] else []) ++ imps
   "\n".intercalate lines ++ "\n"
 
 /-- A file split into its import specification and the rest of it. The header is blanked rather than
@@ -159,8 +165,10 @@ def splitHeader (path text : String) : IO (Except String (HeaderSpec × String))
   if messages.hasErrors then return .error "its imports cannot be read"
   let blank := String.map (fun c => if c == '\n' then c else ' ') (String.Pos.Raw.extract text 0 state.pos)
   let rest := String.Pos.Raw.extract text state.pos ⟨text.utf8ByteSize⟩
-  if Elab.HeaderSyntax.isModule header then
-    return .ok (.moduleHeader (moduleHeaderSource header), blank ++ rest)
+  -- A `prelude` file imports only the modules it names, not `Init`: its header goes to the engine whole,
+  -- as a module's does. Its imports alone gave the file all of `Init`.
+  if Elab.HeaderSyntax.isModule header || hasPrelude header then
+    return .ok (.moduleHeader (headerSource header), blank ++ rest)
   let names := (Elab.headerToImports header (includeInit := false)).map (·.module.toString)
   let imports := if names.isEmpty then "Init" else ",".intercalate names.toList
   return .ok (.imports imports, blank ++ rest)
