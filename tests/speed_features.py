@@ -257,6 +257,22 @@ class SpeedFeatures(unittest.TestCase):
             server.send(dict(id="file", cmd=cmd))
             self.assertTrue(server.receive()["ok"])
 
+    def test_blank_lines_get_no_answer_and_numbers_count_the_others(self):
+        # docs/checking.md: a line of spaces and tabs only, or none, gets no answer, and `req-N` and
+        # `parse-error-N` give a line's position among the other lines, from 0.
+        good = json.dumps({"cmd": "theorem t : True := trivial", "target": "t", "statement": "True"})
+        lines = [good, "", "  \t ", "not json", good, "\r", good]
+        for stream in ([], ["--stream"]):
+            with tempfile.TemporaryDirectory(prefix="leaner-batch-") as scratch:
+                p = subprocess.run([LEAN, "-j2", "--turbo", "--imports", "Lean", "--jobs", "1", "--spares", "0",
+                                    "--scratch", scratch, "--mode", "pool", *stream],
+                                   input="".join(line + "\n" for line in lines), text=True, capture_output=True,
+                                   timeout=60, env=dict(os.environ, LEAN_NUM_THREADS="2"))
+            self.assertEqual(p.returncode, 0, (stream, p.stderr[-600:]))
+            got = [json.loads(line) for line in p.stdout.splitlines()]
+            got = {v["id"]: v["ok"] for v in got if "id" in v}
+            self.assertEqual(got, {"req-0": True, "parse-error-1": False, "req-2": True, "req-3": True}, stream)
+
     def test_a_number_too_large_to_read_is_refused_and_ends_nothing(self):
         # Lean's JSON parser multiplies a number's exponent out: `1e5000000000` ended the process with an internal panic
         # (`Nat.pow exponent is too big`), so one such number, in any field of one line, ended a pool with every request
