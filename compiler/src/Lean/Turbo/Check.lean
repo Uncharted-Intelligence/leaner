@@ -1371,10 +1371,12 @@ def check (base : Command.State) (req : Request) (rl : Bool)
     elapsedMs := elapsed, msElab := elaboration, msDecls := decls, msAxioms := axioms,
     msSetup := elapsed - elaboration - decls - axioms }
 
-/-- `cs` with Lean's own kernel check of every declaration on, as `lean` runs it on a file. -/
+/-- `cs` as `lean` runs a file: with Lean's own kernel check of every declaration on, and `Elab.async` set only
+where the file sets it. Unset, every reader of the option takes it as off and elaborates in order, while a
+theorem is elaborated as `lean` elaborates it with the option on (`Lean.Turbo.inOrderAsync`). -/
 private def withKernelChecks (cs : Command.State) : Command.State :=
   { cs with scopes := cs.scopes.modifyHead fun scope =>
-      { scope with opts := scope.opts.setBool `debug.skipKernelTC false } }
+      { scope with opts := scope.opts.setBool `debug.skipKernelTC false |>.erase `Elab.async } }
 
 /-- Runs `act` and returns the `example`s it elaborated, each with the environment before it and the one it
 was added to (`Lean.Turbo.fileExamples`), whatever command elaborated them: `example` discards its

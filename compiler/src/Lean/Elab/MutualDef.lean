@@ -1244,7 +1244,7 @@ where
             setReducibilityStatus header.declName .instanceReducible
 
     if let (#[view], #[declId]) := (views, expandedDeclIds) then
-      if Elab.async.get (← getOptions) && view.kind.isTheorem &&
+      if (Elab.async.get (← getOptions) || (← Turbo.inOrderAsync (← getOptions))) && view.kind.isTheorem &&
           !deprecated.oldSectionVars.get (← getOptions) &&
           -- holes in theorem types is not a fatal error, but it does make parallelism impossible
           !headers[0]!.type.hasMVar then
@@ -1320,6 +1320,12 @@ this warning can be disabled with `set_option warn.classDefReducibility false`."
       lazyAssignment := s.lazyAssignment.insert infoHole <| infoPromise.resultD default
     }
 
+    -- Leaner: how the proof ended, for `Turbo.inOrderAsync`: it `finished`, or the exception in `failure` ended
+    -- it, which the task logs, or neither, when an interruption ended it, which the task drops.
+    let finished ← IO.mkRef false
+    let failure ← IO.mkRef (none : Option Exception)
+    let recordEnd (x : TermElabM Unit) : TermElabM Unit :=
+      tryCatchRuntimeEx (do x; finished.set true) fun e => do failure.set (some e); throw e
     -- now start new thread for body elaboration, then nested thread for kernel checking
     let cancelTk ← IO.CancelToken.new
     let act ←
@@ -1328,7 +1334,7 @@ this warning can be disabled with `set_option warn.classDefReducibility false`."
       withDeprecationContextFromAttrs oldAttrs do
       withDeclName header.declName do
       wrapAsyncAsSnapshot (desc := s!"elaborating proof of {declId.declName}")
-        (cancelTk? := cancelTk) fun _ => do profileitM Exception "elaboration" (← getOptions) do
+        (cancelTk? := cancelTk) fun _ => recordEnd do profileitM Exception "elaboration" (← getOptions) do
       setEnv async.asyncEnv
       try
         finishElab #[header]
@@ -1341,6 +1347,28 @@ this warning can be disabled with `set_option warn.classDefReducibility false`."
       async.commitConst (← getEnv)
       processDeriving #[header]
       async.commitCheckEnv (← getEnv)
+    if !Elab.async.get (← getOptions) then
+      -- Leaner: `Turbo.inOrderAsync`. The task runs here, before the attributes: it elaborates the proof in a copy
+      -- of the command's state and logs the exception that ends it. An interruption, which the task drops, ends
+      -- the command. The proof's info trees then take the place of their hole, and its messages are the task's
+      -- snapshot, as in `lean`: they come after all of the command's own (`Command.elabCommandTopLevel`). The
+      -- attributes are charged only the heartbeats the command spent before the proof, as on the main thread.
+      let before ← IO.getNumHeartbeats
+      let tree ← act ()
+      let spent := (← IO.getNumHeartbeats) - before
+      if !(← finished.get) && (← failure.get).isNone then
+        throwInterruptException
+      if ← infoPromise.isResolved then
+        if let some info := infoPromise.result?.get then
+          modifyInfoState fun s => { s with
+            trees := s.trees.map (·.substitute (({} : PersistentHashMap MVarId InfoTree).insert infoHole info))
+            lazyAssignment := s.lazyAssignment.erase infoHole }
+      Core.logSnapshotTask { stx? := none, task := .pure tree, cancelTk? := cancelTk }
+      withTheReader Core.Context (fun ctx => { ctx with initHeartbeats := ctx.initHeartbeats + spent }) do
+        withDeprecationContextFromAttrs view.modifiers.attrs do
+          applyAttributesAt declId.declName view.modifiers.attrs .afterTypeChecking
+          applyAttributesAt declId.declName view.modifiers.attrs .afterCompilation
+      return
     Core.logSnapshotTask { stx? := none, task := (← BaseIO.asTask (act ())), cancelTk? := cancelTk }
     -- Also add explicit snapshot task for showing progress of kernel checking; `addDecl` does not
     -- do this by default

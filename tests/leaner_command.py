@@ -355,6 +355,137 @@ class LeanerCheck(unittest.TestCase):
                          {name: name == "fine.lean" for name in files}, verdicts)
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
 
+    def check_as_lean(self, files):
+        """Writes `files` ({name: (text, whether `lean` accepts it)}), checks that plain `lean` gives each its
+        verdict, then that `leaner check` gives each the same one."""
+        for name, (text, accepted) in files.items():
+            (self.dir / name).write_text(text)
+            done = subprocess.run([str(LEAN), name], cwd=self.dir, capture_output=True, text=True, env=ENV)
+            self.assertEqual(done.returncode, 0 if accepted else 1, (name, done.stdout + done.stderr))
+        done = leaner("check", "--json", *files, cwd=self.dir)
+        verdicts = {v["id"]: v["ok"] for v in map(json.loads, done.stdout.splitlines())}
+        self.assertEqual(verdicts, {name: accepted for name, (_, accepted) in files.items()},
+                         done.stdout + done.stderr)
+
+    def test_a_private_theorem_is_exported_as_lean_exports_it(self):
+        # Mathlib's `module` files use a private theorem under `backward.privateInPublic` in the public definitions
+        # after it. `lean` elaborates a theorem asynchronously and decides its export under the command's options;
+        # the checker elaborates with `Elab.async` off, where Lean added the theorem with the option off, as it
+        # elaborates its body, and so did not export it: such files were reported wrong. A file that turns
+        # `Elab.async` off itself is still refused, as `lean` refuses it.
+        private = ("set_option backward.privateInPublic true in\nprivate theorem Foo.inj : True := trivial\n\n"
+                   "set_option backward.privateInPublic true in\nset_option backward.privateInPublic.warn false in\n"
+                   "def Foo.bar : PLift True := ⟨inj⟩\n")
+        start = "module\n\n@[expose] public section\n\n"
+        self.check_as_lean({
+            "private_in_public.lean": (start + private, True),
+            "async_off.lean": (start + "set_option Elab.async false\n\n" + private, False),
+            "async_off_in.lean": (start + "set_option Elab.async false in\n" + private, False),
+        })
+        # Plain `lean` keeps upstream's behavior: with `Elab.async` off it does not export the theorem.
+        sync = subprocess.run([str(LEAN), "-DElab.async=false", "private_in_public.lean"], cwd=self.dir,
+                              capture_output=True, text=True, env=ENV)
+        self.assertEqual(sync.returncode, 1, sync.stdout + sync.stderr)
+
+    def test_a_theorems_universe_levels_are_fixed_before_its_proof(self):
+        # `lean` fixes a theorem's signature before elaborating its proof, so a proof cannot choose the universe of a
+        # variable whose `Sort _` the statement left open; with `Elab.async` off it can (Mathlib turns the option
+        # off for such proofs). The checker accepted the first file, which `lean` refuses.
+        theorem = ("theorem foo (x : α) : True := by\n"
+                   "  have h : (α : Type) = α := rfl\n"
+                   "  trivial\n")
+        self.check_as_lean({
+            "universe.lean": ("variable (α : Type _)\n\n" + theorem, False),
+            "universe_sync.lean": ("variable (α : Type _)\n\nset_option Elab.async false in\n" + theorem, True),
+        })
+
+    def test_a_theorem_whose_proof_fails_is_reported_as_lean_reports_it(self):
+        # `lean` elaborates a theorem's proof in a task that logs the exception that ends it, even an abort, which the
+        # elaborator does not report elsewhere, or a recursion depth reached; whatever the proof does, the theorem's
+        # attributes are applied and the command's other messages kept. The checker let such an exception end the
+        # command: these three files were reported correct, the first with `bad : False` left out unnoticed.
+        depth = ("/--\nerror: maximum recursion depth has been reached\n"
+                 "use `set_option maxRecDepth <num>` to increase limit\n"
+                 "use `set_option diagnostics true` to get diagnostic information\n-/\n#guard_msgs in\n")
+        unfold = "@[reducible] def D : Nat → Prop\n  | 0 => False\n  | k+1 => D k\n\n"
+        self.check_as_lean({
+            "abort.lean": ("import Lean\nopen Lean Elab Tactic\n\nelab \"abort_term\" : tactic => throwAbortTerm\n\n"
+                           "theorem bad : False := ?h\nwhere\nfinally\n  abort_term\n", False),
+            "attribute.lean": (unfold + depth + "@[instance] theorem bad : D 2000 := (trivial : True)\n", False),
+            "deprecated.lean": (unfold + "set_option warningAsError true\n"
+                                "@[deprecated D (since := \"2024-01-01\")] abbrev oldD := D\n\n" + depth +
+                                "theorem bad : oldD 2000 := (trivial : True)\n", False),
+        })
+        # A tactic that throws Lean's interruption ends the proof too: `lean` leaves the theorem out and goes on,
+        # while the checker, stricter, reports the file wrong.
+        (self.dir / "interrupt.lean").write_text(
+            "import Lean\n\nelab \"intr\" : tactic => throw (.internal Lean.interruptExceptionId)\n\n"
+            "theorem bad : False := by intr\n")
+        done = subprocess.run([str(LEAN), "interrupt.lean"], cwd=self.dir, capture_output=True, text=True, env=ENV)
+        self.assertEqual((done.returncode, done.stdout), (0, ""), done.stdout + done.stderr)
+        done = leaner("check", "--json", "interrupt.lean", cwd=self.dir)
+        self.assertFalse(json.loads(done.stdout.splitlines()[0])["ok"], done.stdout + done.stderr)
+
+    def test_the_linters_see_a_theorems_proof(self):
+        # `lean`'s linters run once a theorem's proof task has ended, and see the proof's info trees. A theorem
+        # elaborated in order must give them its proof's trees too, not leave them in the task's hole, which the
+        # linters of a command elaborated in order do not fill: an unused `let` or `where` argument in a proof would
+        # go unreported, and these files, which `lean` rejects under `warningAsError`, would be reported correct.
+        self.check_as_lean({
+            "unused_let.lean": ("set_option warningAsError true\ntheorem t : True := let x := 5; trivial\n", False),
+            "unused_where.lean": ("set_option warningAsError true\ntheorem t : True := aux 0\nwhere\n"
+                                  "  aux (k : Nat) : True := trivial\n", False),
+        })
+
+    def test_a_theorems_proof_messages_follow_the_commands_own_as_in_lean(self):
+        # `lean` keeps a theorem's proof messages in its task's snapshot, which every reader takes after the command's
+        # own messages: the statement's traces, the error that ends the command after the proof (here the attribute's),
+        # and the messages of a command that elaborates two theorems and then logs one. Logged where the proof ended,
+        # they came first, so a `#guard_msgs` written in that order was accepted, which `lean` rejects, and each file
+        # written from `lean`'s output was rejected. The linters still see the proof's error, as `lean`'s do, and
+        # report no unused variable after it.
+        def guarded(messages, command, spec=""):
+            return "/--\n" + "\n---\n".join(messages) + f"\n-/\n#guard_msgs{spec} in\n" + command
+        traced = ("import Lean\nopen Lean Elab\n\nelab \"traced\" : term => do\n  trace[debug] \"statement\"\n"
+                  "  return mkConst ``True\n\n")
+        theorem = "set_option trace.debug true in\ntheorem t : traced := by trace \"proof\"; trivial\n"
+        two = ("import Lean\nopen Lean Elab Command\n\nelab \"two_theorems\" : command => do\n"
+               "  elabCommand (← `(theorem t1 : True := by trace \"first\"; trivial))\n"
+               "  elabCommand (← `(theorem t2 : True := by trace \"second\"; trivial))\n  logInfo \"after\"\n\n")
+        depth = ("error: maximum recursion depth has been reached\nuse `set_option maxRecDepth <num>` to increase limit\n"
+                 "use `set_option diagnostics true` to get diagnostic information")
+        unfold = "@[reducible] def D : Nat → Prop\n  | 0 => False\n  | k+1 => D k\n\n"
+        attribute = "@[instance] theorem bad : D 2000 := (trivial : True)\n"
+        files = {
+            "statement_trace": (traced, ["trace: [debug] statement", "trace: proof"], theorem, ""),
+            "two_theorems": (two, ["info: after", "trace: first", "trace: second"], "two_theorems\n", ""),
+            "attribute_error": (unfold, ["@ +1:2...10\n" + depth, "@ +1:0...52\n" + depth], attribute,
+                                " (positions := true)"),
+        }
+        cases = {}
+        for name, (start, messages, command, spec) in files.items():
+            cases[name + ".lean"] = (start + guarded(messages, command, spec), True)
+            proof_first = messages[1:] + messages[:1] if name == "two_theorems" else messages[::-1]
+            cases[name + "_proof_first.lean"] = (start + guarded(proof_first, command, spec), False)
+        cases["proof_error.lean"] = (guarded(["error: Unknown identifier `missing`"],
+                                             "theorem t (x : Nat) : False := by exact missing\n"), True)
+        self.check_as_lean(cases)
+
+    def test_the_linters_wait_for_a_proof_the_file_elaborates_asynchronously(self):
+        # A file may turn `Elab.async` on for one theorem. `lean` runs the command's linters once the proof's task has
+        # ended, and they see its info trees and messages; the checker ran them at once, without either, so a
+        # hypothesis that the proof uses was reported unused, and the proof's error did not keep the linters from
+        # reporting an unused variable after it: the checker rejected the first and third files, which `lean` accepts.
+        start = "set_option Elab.async true in\ntheorem t "
+        self.check_as_lean({
+            "used.lean": ("set_option warningAsError true\n" + start +
+                          "(n : Nat) (h : n = n) : True := by\n  have := h\n  trivial\n", True),
+            "unused.lean": ("set_option warningAsError true\n" + start + "(n : Nat) (h : n = n) : True := by\n"
+                            "  trivial\n", False),
+            "error.lean": ("/-- error: Unknown identifier `missing` -/\n#guard_msgs in\n" + start +
+                           "(x : Nat) : False := by exact missing\n", True),
+        })
+
 
 class LeanerCommands(unittest.TestCase):
     def test_usage_errors_exit_with_two(self):

@@ -56,12 +56,18 @@ its own, with at most `--jobs` files checked at once in all. Leaner reports a fi
 entries can differ from run to run; the summary comes last.
 
 Two things still differ from `lean`. Leaner elaborates a file's commands one
-after another (`Elab.async false`), as `lean -DElab.async=false` does, so the
-names Lean gives auxiliary declarations (`foo._proof_1` against
-`foo._proof_1_1`) and the order of some messages can differ from what `lean`
-prints by default, which a `#guard_msgs` notices. A declaration or `example`
-that Lean adds with `sorry` after an error, even one that a `#guard_msgs`
-expects or a macro writes, makes the file incomplete, though `lean` exits 0.
+after another, as `lean -DElab.async=false` does, though it elaborates a theorem
+as `lean` does by default: the theorem's statement, universe levels included,
+is fixed before its proof, so a proof cannot choose a universe that the
+statement leaves open, and a `private` theorem under `set_option
+backward.privateInPublic true` in a `module` file can be used by the public
+definitions after it. `lean -DElab.async=false` allows the first and refuses the
+second. Still, the names Lean gives some auxiliary declarations and the order of
+some messages can differ from what `lean` prints, which a `#guard_msgs` notices,
+and a proof that a tactic ends by throwing Lean's interruption makes the file
+wrong, where `lean` leaves the theorem out and goes on. A declaration or `example` that Lean adds with `sorry` after an error, even one
+that a `#guard_msgs` expects or a macro writes, makes the file incomplete,
+though `lean` exits 0.
 
 An entry starts with `✗` for a wrong proof and `!` for an incomplete one, that
 is a proof with `sorry`. Correct files are not listed. When the error has a

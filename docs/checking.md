@@ -104,7 +104,9 @@ Leaner elaborates a theorem's statement and proof together, as
 statement is fixed, so the two can differ on a proof that fixes a universe its
 statement leaves open, such as one of a `variable`: Leaner accepts it, and so
 does `lean -DElab.async=false`, where `lean` with its default rejects it. One
-proof of the 10,000 in the [benchmark](../benchmark/README.md) does this.
+proof of the 10,000 in the [benchmark](../benchmark/README.md) does this. Whole
+files (`--files`) are the exception: there a theorem is elaborated as `lean`
+elaborates it by default, so such a proof is rejected.
 
 Leaner's kernel reaches some judgments by a shorter path than Lean's: for
 example, it does not compare the arguments of a definition's parameter that its

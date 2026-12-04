@@ -905,6 +905,17 @@ def elabCommandTopLevel (stx : Syntax) (cmds : Array Syntax := #[]) : CommandEla
     -- be the caller of this function and add new messages and info trees
     if let some snap := (← read).snap? then
       snap.new.resolve default
+  -- Leaner: `Turbo.inOrderAsync`. There `lean` runs the linters below in a task that waits for the command's
+  -- snapshot tasks, such as a theorem's proof, and sees their messages and info trees; the checker runs them in
+  -- order, so it waits for those tasks here and moves their messages into the log, after the command's own,
+  -- where `lean` reports them as well.
+  if ← Turbo.inOrderAsync (← getOptions) then
+    let tree : Language.SnapshotTree := .mk { diagnostics := .empty } (← get).snapshotTasks
+    let infoState := (← getInfoState).substituteLazy.get
+    modify fun st => { st with
+      messages := tree.getAll.foldl (fun log snap => log ++ snap.diagnostics.msgLog) st.messages
+      snapshotTasks := #[]
+      infoState }
 
   -- Run the linters, unless `#guard_msgs` is present, which is special and runs `elabCommandTopLevel` itself,
   -- so it is a "super-top-level" command. This is the only command that does this, so we just special case it here

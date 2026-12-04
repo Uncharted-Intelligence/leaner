@@ -111,6 +111,24 @@ their axioms, as it reads those of the file's declarations, whatever command ela
 a macro). Plain `lean` never sets it.
 -/
 builtin_initialize fileExamples : IO.Ref (Option (Array (Environment × Environment))) ← IO.mkRef none
+
+/--
+Whether a theorem is elaborated as `lean` elaborates it with `Elab.async` on (`elabAsync`), though in order, and
+a command's linters run as `lean` runs them then. That is so while the checker checks a whole file
+(`fileExamples` is set) and `opts` do not set `Elab.async`: the checker leaves the option unset there, which
+every reader of it takes as off, while `lean` turns it on wherever a file does not set it (`runFrontend`). On
+that path a theorem's signature, universe levels included, is fixed before its proof, and a private theorem is
+exported under the command's `backward.privateInPublic`. Its proof is elaborated by the task `lean` would start,
+run on this thread before the theorem's attributes are applied: in a copy of the command's state, with the
+exception that ends the proof logged as `lean` logs it, except an interruption, which ends the command. The
+proof's info trees then take the place of their hole, and its messages are the task's snapshot, as in `lean`.
+The attributes are not charged the proof's heartbeats. Where `lean` would run a command's linters in a task
+that waits for its snapshot tasks, the checker runs them in order once it has waited for those tasks and moved
+their messages into the command's log, after its own (`Elab.Command.elabCommandTopLevel`): the linters and
+the reports see what they see in `lean`, in its order.
+-/
+def inOrderAsync (opts : Options) : IO Bool :=
+  return !opts.contains `Elab.async && (← fileExamples.get).isSome
 end Turbo
 register_builtin_option diagnostics : Bool := {
   defValue := false
