@@ -113,30 +113,32 @@ a macro). Plain `lean` never sets it.
 builtin_initialize fileExamples : IO.Ref (Option (Array (Environment × Environment))) ← IO.mkRef none
 
 /--
-Whether a theorem is elaborated as `lean` elaborates it with `Elab.async` on (`elabAsync`), though in order, and
-a command's linters run as `lean` runs them then. That is so while the checker checks a whole file
-(`fileExamples` is set), in the file's own options: `internal.cmdlineSnapshots` on, as `lean` and the checker set
-it for a file, and `Elab.async` not set. The checker leaves `Elab.async` unset there, which every reader of it
-takes as off, while `lean` turns it on wherever a file does not set it (`runFrontend`). Options a metaprogram
-builds for itself (`CoreM.toIO` with `{}`) have neither, and run synchronously, as they do in `lean`, where their
-`Elab.async` is off too: a kernel error there is the exception it is in `lean`, not a task's message that the
-metaprogram's state discards. On that path a theorem's signature, universe levels included, is fixed before its
-proof, and a private theorem is exported under the command's `backward.privateInPublic`. Its proof is elaborated
+Whether a theorem is elaborated as `lean` elaborates it with `Elab.async` on (`elabAsync`), though in order, and a
+command's linters run as `lean` runs them then. That is so while the checker checks a whole file (`fileExamples` is
+set), in the file's own options: `internal.cmdlineSnapshots` set, as `lean` and the checker set it for a file,
+whatever value the file then gives it (it can turn the option off, which in `lean` changes only what its snapshots
+keep, but no `set_option` unsets it), and `Elab.async` not set. The checker leaves `Elab.async` unset there, which
+every reader of it takes as off, while `lean` turns it on wherever a file does not set it (`runFrontend`). Options a
+metaprogram builds for itself (`CoreM.toIO` with `{}`) have neither, and run synchronously, as they do in `lean`,
+where their `Elab.async` is off too: a kernel error there is the exception it is in `lean`, not a task's message
+that the metaprogram's state discards. On that path a theorem's signature, universe levels included, is fixed before
+its proof, and a private theorem is exported under the command's `backward.privateInPublic`. Its proof is elaborated
 by the task `lean` would start, run on this thread before the theorem's attributes are applied: in a copy of the
-command's state, with the exception that ends the proof logged as `lean` logs it; an interruption that the
-checker made (`Turbo.interrupted`) ends the command, one that the proof's own code threw is dropped there, as in
-`lean`. The proof's info trees then take the place of their hole, and its messages are the task's snapshot, as in
-`lean`. The attributes are not charged the proof's heartbeats. Every declaration is added and compiled by the
-task `lean` starts for it (`addDecl`, `compileDecls`), run at once: the name generators fork for it, so the names
-generated after it are `lean`'s, and its messages, an error that ends it included, are its snapshot, as in
-`lean`. A command's linters run in the task `lean` would start for them, run here when the command's snapshot
-tasks have ended (`Elab.Command.elabCommandTopLevel`, `runLintersAsync`): on a copy of its state whose log holds
-its messages and its tasks', marked reported, so the linters see what they see in `lean`, cannot erase it, and
-report only their own messages, after the command's. Snapshot tasks keep their messages, as in `lean`, so a
-command that elaborates others (`elabCommandTopLevel` twice) cannot erase a proof's.
+command's state, with the exception that ends the proof logged as `lean` logs it; an interruption that the checker
+made (`Turbo.interrupted`) ends the command, one that the proof's own code threw is dropped there, as in `lean`. The
+proof's info trees then take the place of their hole, and its messages are the task's snapshot, as in `lean`. The
+attributes are not charged the proof's heartbeats. Every declaration is added and compiled by the task `lean` starts
+for it (`addDecl`, `compileDecls`), run at once: the name generators fork for it, so the names generated after it
+are `lean`'s, and its messages, an error that ends it included, are its snapshot, as in `lean`. A command's linters
+run in the task `lean` starts for them, run here at once when the command's snapshot tasks have ended
+(`Elab.Command.elabCommandTopLevel`, `runLintersAsync`), and as `lean` runs it while one of them has not, such as a
+task of an enclosing command, which may end only after this one: on a copy of its state whose log holds its messages
+and its tasks', marked reported, so the linters see what they see in `lean`, cannot erase it, and report only their
+own messages, after the command's. Snapshot tasks keep their messages, as in `lean`, so a command that elaborates
+others (`elabCommandTopLevel` twice) cannot erase a proof's.
 -/
 def inOrderAsync (opts : Options) : IO Bool :=
-  return !opts.contains `Elab.async && opts.getBool `internal.cmdlineSnapshots && (← fileExamples.get).isSome
+  return !opts.contains `Elab.async && opts.contains `internal.cmdlineSnapshots && (← fileExamples.get).isSome
 end Turbo
 register_builtin_option diagnostics : Bool := {
   defValue := false

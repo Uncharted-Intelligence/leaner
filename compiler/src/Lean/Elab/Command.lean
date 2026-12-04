@@ -556,6 +556,11 @@ private partial def Turbo.endedMessages (tree : Language.SnapshotTree) : BaseIO 
       log := log ++ (← Turbo.endedMessages child.task.get)
   return log
 
+/-- Leaner: whether every task of `tree` and of its descendants has ended. -/
+private partial def Turbo.allEnded (tree : Language.SnapshotTree) : BaseIO Bool :=
+  tree.children.allM fun child => do
+    if ← IO.hasFinished child.task then Turbo.allEnded child.task.get else return false
+
 /-- Leaner: `Turbo.inOrderAsync`. The messages that `lean`'s linter tasks (`runLintersAsync`) add to their log: those
 of the command's snapshot tasks, here those that have ended (the command's own have: `elabCommandTopLevel` waited
 for them), marked reported. The task's log already holds the command's own messages, which `wrapAsyncAsSnapshot`
@@ -575,11 +580,20 @@ private def Turbo.runLinterTask (act : InfoState → BaseIO Language.SnapshotTre
   IO.setNumHeartbeats heartbeats
   logSnapshotTask { stx? := none, task := .pure tree, cancelTk? := none }
 
+/-- Leaner: `Turbo.inOrderAsync`, while a snapshot task of the command has not ended, such as one that an enclosing
+command logged before it elaborated this one (`elabCommandTopLevel`) and may end only after this one returns. The
+linters then run in the task that `lean` starts for them, which waits for every snapshot task of the command, and
+the outermost `elabCommandTopLevel` waits for that task: run at once, they would miss the messages of the task that
+has not ended, as they would never end if they waited for it. -/
+private def Turbo.lintLater : CommandElabM Bool := do
+  if Elab.async.get (← getOptions) || !(← Turbo.inOrderAsync (← getOptions)) then return false
+  return !(← Turbo.allEnded (.mk { diagnostics := .empty } (← get).snapshotTasks))
+
 open Language in
 def runLintersAsync (stx : Syntax) (cmds : Array Syntax) : CommandElabM Unit := do
   let lintersCodeQualityEntriesPromise ← IO.Promise.new (α := Array Linter.CodeQualityLogEntry)
   let moduleLintersCodeQualityEntriesPromise ← IO.Promise.new (α := Array Linter.CodeQualityLogEntry)
-  if !Elab.async.get (← getOptions) then
+  if !Elab.async.get (← getOptions) && !(← Turbo.lintLater) then
     if ← Turbo.inOrderAsync (← getOptions) then
       -- Leaner: the task below, run at once: the linters run on a copy of the command's state whose log is
       -- `Turbo.linterLog`, and only what they log, and their traces, is reported, after the command's messages.
@@ -653,11 +667,18 @@ def runLintersAsync (stx : Syntax) (cmds : Array Syntax) : CommandElabM Unit := 
       |>.insert infoHole (lintersInfoPromise.resultD default)
   }
 
+/-- Leaner: `Turbo.lintLater`, or the stateful linters of an earlier command still run in the task that `lean`
+starts for them: their states are the input of this command's, which then wait for them in that task too. -/
+private def Turbo.lintStatefulLater : CommandElabM Bool := do
+  if ← Turbo.lintLater then return true
+  if Elab.async.get (← getOptions) || !(← Turbo.inOrderAsync (← getOptions)) then return false
+  return !(← IO.hasFinished (← prevLinterStatesTask (← get).prevLinterStates))
+
 open Language in
 def runStatefulLintersAsync (stx : Syntax) : CommandElabM Unit := do
   if (← statefulLintersRef.get).isEmpty then return
   let statefulLintersCodeQualityEntriesPromise ← IO.Promise.new (α := Array Linter.CodeQualityLogEntry)
-  if !Elab.async.get (← getOptions) then
+  if !Elab.async.get (← getOptions) && !(← Turbo.lintStatefulLater) then
     -- We only block when switching the `Elab.async` in the middle of elaborating a file.
     let prev := (← prevLinterStatesTask (← get).prevLinterStates).get
     if ← Turbo.inOrderAsync (← getOptions) then
@@ -1000,13 +1021,16 @@ def elabCommandTopLevel (stx : Syntax) (cmds : Array Syntax := #[]) : CommandEla
   -- at once (`runLintersAsync`), so it waits here for the tasks this command logged and puts their info trees in
   -- their holes. Their messages stay in them, as in `lean`: they are reported after all of the command's own, and a
   -- later `elabCommandTopLevel` of an enclosing command, which empties the log, leaves them alone. The tasks the
-  -- enclosing command logged before this call are its own: it may end them only after this call returns.
+  -- enclosing command logged before this call are its own: it may end them only after this call returns, so while
+  -- one of them has not ended, this call waits for none, and its linters wait for them all in `lean`'s task
+  -- (`Turbo.lintLater`), which the outermost call waits for.
   if ← Turbo.inOrderAsync (← getOptions) then
     let tasks := (← get).snapshotTasks
-    let tree : Language.SnapshotTree := .mk { diagnostics := .empty } (tasks.extract tasksBefore tasks.size)
-    IO.wait (← tree.waitAll)
-    let infoState := (← getInfoState).substituteLazy.get
-    modify fun st => { st with infoState }
+    if ← Turbo.allEnded (.mk { diagnostics := .empty } (tasks.extract 0 tasksBefore)) then
+      let tree : Language.SnapshotTree := .mk { diagnostics := .empty } (tasks.extract tasksBefore tasks.size)
+      IO.wait (← tree.waitAll)
+      let infoState := (← getInfoState).substituteLazy.get
+      modify fun st => { st with infoState }
 
   -- Run the linters, unless `#guard_msgs` is present, which is special and runs `elabCommandTopLevel` itself,
   -- so it is a "super-top-level" command. This is the only command that does this, so we just special case it here

@@ -82,10 +82,14 @@ These things still differ from `lean`:
   keeps a file's `#allow_unused_tactic` there, for one). Other global state
   that a file's own code changes, Lean's own included, carries over to the
   next file.
-- Leaner's Lean has two modules that stock Lean lacks, `Lean.Meta.SharedScope`
-  and the `Lean.Meta.AbstractMVars` it imports, and nearly every file imports
-  both, so a message that counts or lists the modules a file imports, directly
-  or not, differs from what `lean` prints.
+- Leaner's Lean has a module that stock Lean lacks, `Lean.Meta.SharedScope`,
+  which nearly every file imports and which imports `Lean.Meta.AbstractMVars`,
+  and it declares names of its own, such as `Lean.Turbo.interrupted`, in
+  modules that stock Lean has too. So a file can use names that `lean` does not
+  know there: Leaner's own, and those of `Lean.Meta.AbstractMVars` where the
+  file's imports do not bring that module in stock Lean. And a message that
+  counts or lists the modules a file imports, directly or not, differs from
+  what `lean` prints.
 
 An entry starts with `✗` for a wrong proof and `!` for an incomplete one, that
 is a proof with `sorry`. Correct files are not listed. When the error has a

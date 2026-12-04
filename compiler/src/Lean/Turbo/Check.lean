@@ -1424,9 +1424,10 @@ def check (base : Command.State) (req : Request) (rl : Bool)
     msSetup := elapsed - elaboration - decls - axioms }
 
 /-- `cs` as `lean` runs a file: with Lean's own kernel check of every declaration on, `Elab.async` set only
-where the file sets it, and `internal.cmdlineSnapshots` on, as `lean` sets it for a file (`runFrontend`; only
-`#where` reads it here). Unset, every reader of `Elab.async` takes it as off and elaborates in order, while a
-theorem is elaborated as `lean` elaborates it with the option on (`Lean.Turbo.inOrderAsync`). -/
+where the file sets it, and `internal.cmdlineSnapshots` on, as `lean` sets it for a file (`runFrontend`), which
+`#where` shows. Unset, every reader of `Elab.async` takes it as off and elaborates in order, while a theorem is
+elaborated as `lean` elaborates it with the option on (`Lean.Turbo.inOrderAsync`, which needs
+`internal.cmdlineSnapshots` set, whatever value the file then gives it). -/
 private def withKernelChecks (cs : Command.State) : Command.State :=
   { cs with scopes := cs.scopes.modifyHead fun scope =>
       { scope with opts := scope.opts.setBool `debug.skipKernelTC false |>.erase `Elab.async

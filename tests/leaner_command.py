@@ -711,6 +711,107 @@ class LeanerCheck(unittest.TestCase):
         verdicts = {v["id"]: v["ok"] for v in map(json.loads, done.stdout.splitlines())}
         self.assertEqual(verdicts, {"a.lean": True, "b.lean": True}, done.stdout + done.stderr)
 
+    def test_a_file_that_turns_off_leans_snapshot_option_is_checked_as_lean_checks_it(self):
+        # The checker elaborated a whole file as `lean` does (linters on a copy of the command's state, a theorem's
+        # messages kept in its task) only in options with `internal.cmdlineSnapshots` on, which it sets for a file as
+        # `lean` does. A file can turn that option off, which in `lean` changes only what its snapshots keep: the
+        # checker then ran the linters on the command's own state and lost a nested theorem's errors, and accepted
+        # these files, which `lean` rejects. It now takes that path wherever the option is set, whatever its value: a
+        # file can turn it off but not unset it, and `#where` then shows what it shows in `lean`.
+        head = "import Lean\nopen Lean Elab Command Tactic\n\n"
+        off = "set_option internal.cmdlineSnapshots false\n\n"
+        wipe = ("def wipe : Linter where\n  name := `wipe\n"
+                "  run := fun _ => modify fun s => { s with messages := {} }\n\n#eval addLinter wipe\n\n")
+        quiet = ("def quiet : Linter where\n  name := `quiet\n  run := fun stx => do\n"
+                 "    if (← get).messages.unreported.isEmpty then\n      logWarningAt stx \"quiet\"\n\n"
+                 "#eval addLinter quiet\n\n")
+        err = ("elab \"err_then_trivial\" : tactic => do\n  logError \"bad step\"\n"
+               "  evalTactic (← `(tactic| trivial))\n\n")
+        two = ("elab \"two_thms\" : command => do\n"
+               "  elabCommandTopLevel (← `(theorem t1 : True := by err_then_trivial))\n"
+               "  elabCommandTopLevel (← `(theorem t2 : True := trivial))\n\n")
+        self.check_as_lean({
+            "wipe_check.lean": (head + off + wipe + "#check (1 : String)\n", False),
+            "wipe_proof.lean": (head + off + wipe + err + "theorem t : True := by err_then_trivial\n", False),
+            "two_theorems.lean": (head + off + err + two + "two_thms\n", False),
+            "two_theorems_in.lean": (head + err + two + "set_option internal.cmdlineSnapshots false in\ntwo_thms\n",
+                                     False),
+            "quiet.lean": (head + off + quiet + "/-- trace: proof -/\n#guard_msgs in\n"
+                           "theorem t : True := by\n  trace \"proof\"\n  trivial\n", False),
+            "where_off.lean": (off + "/-- info: -- In root namespace with initial scope -/\n#guard_msgs in #where\n\n"
+                               "theorem t : True := trivial\n", True),
+        })
+
+    LATE = ("elab \"outer\" : command => do\n  let p ← IO.Promise.new (α := Unit)\n"
+            "  let log := MessageLog.empty.add\n"
+            "    { fileName := ← getFileName, pos := ⟨1, 0⟩, severity := .warning, data := \"late warning\" }\n"
+            "  let diagnostics ← Language.Snapshot.Diagnostics.ofMessageLog log\n"
+            "  logSnapshotTask { stx? := none, cancelTk? := none, "
+            "task := p.result?.map fun _ => .mk { diagnostics } #[] }\n")
+
+    def test_a_nested_commands_linters_wait_for_the_enclosing_commands_tasks_as_in_lean(self):
+        # `lean` runs the linters of a command that another one elaborates (`elabCommandTopLevel`) in a task that waits
+        # for every snapshot task of the command, the enclosing one's included, which may end only after the nested
+        # command returns. The checker ran them at once, so they missed the warning of such a task (`late`, accepted
+        # where `lean` rejects it, and `late_guarded`, which expects `lean`'s messages, rejected), and waited for the
+        # nested command's own task, which waited for the enclosing one's, so the worker never ended (`follows`).
+        echo = ("import Lean\nopen Lean Elab Command\n\ndef warnEcho : Linter where\n  name := `warnEcho\n"
+                "  run := fun stx => do\n    if stx.isOfKind ``Lean.Parser.Command.declaration then\n"
+                "      if (← get).messages.reportedPlusUnreported.any (·.severity == .warning) then\n"
+                "        logErrorAt stx \"a warning came before this declaration's linters\"\n\n"
+                "#eval addLinter warnEcho\n\n" + self.LATE +
+                "  elabCommandTopLevel (← `(theorem t : True := trivial))\n  p.resolve ()\n\n")
+        self.check_as_lean({
+            "late.lean": (echo + "outer\n", False),
+            "late_guarded.lean": (echo + "/--\nwarning: late warning\n---\n"
+                                  "error: a warning came before this declaration's linters\n-/\n"
+                                  "#guard_msgs in\nouter\n", True),
+            "late_guarded_without_error.lean": (echo + "/-- warning: late warning -/\n#guard_msgs in\nouter\n", False),
+            "follows.lean": ("import Lean\nopen Lean Elab Command\n\nelab \"inner_follows\" : command => do\n"
+                             "  let some first := (← get).snapshotTasks[0]? | throwError \"no task\"\n"
+                             "  logSnapshotTask { stx? := none, cancelTk? := none, "
+                             "task := first.task.map fun t => t }\n\n"
+                             "elab \"outer\" : command => do\n  let p ← IO.Promise.new (α := Unit)\n"
+                             "  logSnapshotTask { stx? := none, cancelTk? := none, "
+                             "task := p.result?.map fun _ => default }\n"
+                             "  elabCommandTopLevel (← `(inner_follows))\n  p.resolve ()\n\nouter\n\n"
+                             "theorem after : True := trivial\n", True),
+        }, "--timeout", "30")
+
+    def test_a_nested_commands_stateful_linters_wait_for_the_enclosing_commands_tasks_as_in_lean(self):
+        # The same for stateful linters, whose states pass from one command to the next: the second nested command's
+        # take those that the first one's give once they have run. Lean 4.33 has no stateful linters.
+        version = subprocess.run([str(LEAN), "--version"], capture_output=True, text=True, env=ENV).stdout
+        if version.startswith("Lean (version 4.33."):
+            self.skipTest("Lean 4.33 has no stateful linters")
+        lib = ("import Lean\nopen Lean Elab Command\n\ninitialize warnCount : StatefulLinter Nat Unit ←\n"
+               "  registerStatefulLinter 0 (post := fun stx n _ _ _ => do\n"
+               "    unless stx.isOfKind ``Lean.Parser.Command.declaration do return n\n"
+               "    if (← get).messages.reportedPlusUnreported.any (·.severity == .warning) then\n"
+               "      logErrorAt stx m!\"a warning came before declaration {n + 1}'s stateful linters\"\n"
+               "    return n + 1)\n")
+        (self.dir / "Stateful.lean").write_text(lib)
+        comp = subprocess.run([str(LEAN), "-o", "Stateful.olean", "Stateful.lean"], cwd=self.dir, capture_output=True,
+                              text=True, env=ENV)
+        self.assertEqual(comp.returncode, 0, comp.stdout + comp.stderr)
+        env = dict(ENV, LEAN_PATH=str(self.dir))
+        late = ("import Stateful\nopen Lean Elab Command\n\n" + self.LATE +
+                "  elabCommandTopLevel (← `(theorem t1 : True := trivial))\n"
+                "  elabCommandTopLevel (← `(theorem t2 : True := trivial))\n  p.resolve ()\n\n")
+        files = {"late.lean": (late + "outer\n", False),
+                 "late_guarded.lean": (late + "/--\nwarning: late warning\n---\n"
+                                       "error: a warning came before declaration 1's stateful linters\n---\n"
+                                       "error: a warning came before declaration 2's stateful linters\n-/\n"
+                                       "#guard_msgs in\nouter\n", True)}
+        for name, (text, accepted) in files.items():
+            (self.dir / name).write_text(text)
+            done = subprocess.run([str(LEAN), name], cwd=self.dir, capture_output=True, text=True, env=env)
+            self.assertEqual(done.returncode, 0 if accepted else 1, (name, done.stdout + done.stderr))
+        done = subprocess.run([str(LEANER), "check", "--json", "--timeout", "30", *files], cwd=self.dir,
+                              capture_output=True, text=True, env=env, timeout=120)
+        verdicts = {v["id"]: v["ok"] for v in map(json.loads, done.stdout.splitlines())}
+        self.assertEqual(verdicts, {name: accepted for name, (_, accepted) in files.items()}, done.stdout + done.stderr)
+
 
 class LeanerCommands(unittest.TestCase):
     def test_usage_errors_exit_with_two(self):
