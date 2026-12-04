@@ -111,8 +111,8 @@ class BatchOptions:
     strict: bool = False
 
     def validate(self) -> None:
-        if self.strict and self.mode not in ("pool", "fork", "inline"):
-            raise LeanerUsageError("strict is only valid for source-checking modes")
+        if self.strict and self.mode not in ("pool", "fork", "inline", "kernel"):
+            raise LeanerUsageError("strict is only valid for the modes that check proofs")
         if self.export_delta and not self.delta_base_id:
             raise LeanerUsageError(
                 "export_delta needs delta_base_id: a delta only means something relative "

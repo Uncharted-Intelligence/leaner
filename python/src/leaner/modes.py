@@ -5,8 +5,11 @@ rendering types for premise retrieval, hash-consing declarations into a shared
 `Expr` DAG -- plus the three standalone validators, which each answer whether one
 input form validates.
 
-All of them mean the same thing by "validates": the term is accepted *and* its
-axiom closure stays inside {propext, Classical.choice, Quot.sound}.
+All of them mean what Lean means by "accepted": a proof by `sorry`, an axiom
+the input declares or `native_decide` is accepted, and reported in the verdict
+(`used_sorry`, `declared_axiom`, `axioms`). With `strict=True` a proof validates
+only when its axiom closure stays inside {propext, Classical.choice, Quot.sound},
+which is what proof search and training data usually want.
 """
 
 from __future__ import annotations
@@ -220,15 +223,22 @@ class LeanToolbox:
 
     # ----------------------------------------------------------- validators --
     def validate_graph(
-        self, directory: str | Path, *, suffix: str = "_chk", quiet: bool = False
+        self,
+        directory: str | Path,
+        *,
+        suffix: str = "_chk",
+        quiet: bool = False,
+        strict: bool = False,
     ) -> list[GraphVerdict]:
-        """Read a hash-consed DAG back and kernel-check every declaration.
+        """Read a hash-consed DAG back and kernel-check every declaration, against
+        the toolbox's `imports`.
 
         `suffix` is renaming, not decoration: re-validating Mathlib's own
         declarations without it makes the kernel reject each as already
         declared, which says nothing about whether the term is valid.
         """
-        args = ["graph", "--graph", str(directory), "--suffix", suffix]
+        args = ["graph", "--graph", str(directory), "--suffix", suffix, "--imports", self.imports]
+        args += strict_args(strict)
         if quiet:
             args.append("--quiet")
         out = self._run(args, allow_nonzero=True)

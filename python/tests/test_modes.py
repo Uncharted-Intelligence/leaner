@@ -63,6 +63,16 @@ print("failed to import requested modules", file=sys.stderr)
 sys.exit(1)
 """
 
+#: `graph`: records its arguments, then validates one declaration.
+RECORD_GRAPH = """#!/usr/bin/env python3
+import json, os, sys
+argv = [a for a in sys.argv[1:] if a != "--turbo" and not (a.startswith("-j") and a[2:].isdigit())]
+with open(os.environ["RECORD_CALL_PATH"], "w", encoding="utf-8") as fh:
+    json.dump({"argv": argv}, fh)
+print(json.dumps({"name": "x_chk", "ok": True, "error": None, "axioms": [], "us": 1}))
+print("[lean-graph-turbo] 1 validated, 0 rejected in 0 ms", file=sys.stderr)
+"""
+
 
 def _fake_toolbox(tmp_path: Path, name: str, text: str, imports: str = "Init") -> LeanToolbox:
     fake = tmp_path / name
@@ -242,3 +252,19 @@ def test_validate_source_raises_when_the_validator_stops_before_it_is_done(tmp_p
         _fake_toolbox(tmp_path, "stopped", STOPPED_REGULAR).validate_source(fragments)
     with pytest.raises(LeanerError, match="(?s)stopped after 0 of 2 verdicts.*failed to import"):
         _fake_toolbox(tmp_path, "unimportable", UNIMPORTABLE_REGULAR).validate_source(fragments)
+
+
+def test_validate_graph_checks_against_the_toolbox_imports_and_strict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The graph validator was run without `--imports`, so against the engine's default (`Std`) whatever the
+    # toolbox's imports, and `strict` could not be asked for.
+    record_path = tmp_path / "call.json"
+    monkeypatch.setenv("RECORD_CALL_PATH", str(record_path))
+    tb = _fake_toolbox(tmp_path, "graph", RECORD_GRAPH, imports="Mathlib")
+    verdicts = tb.validate_graph(tmp_path / "dag")
+    assert [(v.name, v.ok) for v in verdicts] == [("x_chk", True)]
+    argv = json.loads(record_path.read_text(encoding="utf-8"))["argv"]
+    assert argv[argv.index("--imports") + 1] == "Mathlib" and "--strict" not in argv
+    tb.validate_graph(tmp_path / "dag", strict=True)
+    assert "--strict" in json.loads(record_path.read_text(encoding="utf-8"))["argv"]

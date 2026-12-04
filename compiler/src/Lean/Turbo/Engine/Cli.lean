@@ -34,8 +34,9 @@ They differ only in what they must do to answer:
 | `runElaborated` | core `Expr`          | no  -- straight to the kernel |
 | `runGraph`      | hash-consed DAG      | no  -- rebuild, then the kernel |
 
-All three answer the same question, and it is the repo's standing definition of
-a valid proof: the term is accepted, and its axiom closure stays within
+All three answer the question Lean answers: the kernel accepts the term, and the
+verdict lists its axioms, `sorryAx` and declared axioms included. With
+`--strict`, a term validates only when its axiom closure stays within
 `{propext, Classical.choice, Quot.sound}`.
 -/
 
@@ -549,7 +550,8 @@ def usage : String :=
   "               [--strict]           # pool/fork/inline/tactic: model-written text may only\n" ++
   "                                    # state and prove theorems (no code execution, budget\n" ++
   "                                    # changes, network, sorry/native_decide or search tactics);\n" ++
-  "                                    # a request's `header` and tactic `init` are trusted\n" ++
+  "                                    # a request's `header` and tactic `init` are trusted;\n" ++
+  "                                    # kernel/replay: Lean's three standard axioms only\n" ++
   "        Forks isolated workers and checks a batch, guaranteeing exactly one\n" ++
   "        result per request. Use this, not `regular`, for untrusted input at\n" ++
   "        scale: a worker that dies is replaced, where `regular` elaborates\n" ++

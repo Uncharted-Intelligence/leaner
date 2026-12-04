@@ -316,3 +316,5 @@ server's states. `--tactic-lanes N` (up to 4) runs the candidates of
   reads it), and `graph --graph DIR` reads one graph. Each exits 0 only if every
   declaration validated. Each writes a verdict as soon as it has it, so when
   `--timeout` ends a run during one check, the verdicts before it are kept.
+  Like the pool, they accept what Lean accepts unless `--strict` is given, which
+  accepts only terms whose axioms are Lean's three standard ones.
