@@ -220,6 +220,19 @@ class LeanerCheck(unittest.TestCase):
         self.assertEqual(sorted((v["id"], v["ok"]) for v in map(json.loads, done.stdout.splitlines())),
                          [("1", True), ("2", False)], done.stdout + done.stderr)
 
+    def test_every_group_whose_imports_load_is_checked(self):
+        # Imports that cannot be loaded are a setup error (exit 2), but the files whose imports load are checked
+        # all the same: the run stopped at the first group that could not import, and the groups after it, here
+        # `std.lean`'s, got no verdict.
+        (self.dir / "missing.lean").write_text("import NoSuchModule\ntheorem m : 1 = 1 := rfl\n")
+        (self.dir / "std.lean").write_text("import Std\ntheorem s : 1 = 2 := rfl\n")
+        done = leaner("check", "missing.lean", "std.lean", cwd=self.dir)
+        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+        self.assertIn("cannot import NoSuchModule", done.stderr)
+        lines = done.stdout.splitlines()
+        self.assertTrue(any(line.startswith("✗ std.lean:2:") for line in lines), done.stdout)
+        self.assertTrue(lines[-1].startswith("0 of 2 correct, 1 wrong, 1 not checked ("), done.stdout)
+
 
 class LeanerCommands(unittest.TestCase):
     def test_usage_errors_exit_with_two(self):

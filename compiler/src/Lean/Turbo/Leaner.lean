@@ -384,6 +384,8 @@ structure Tally where
   correct : Nat := 0
   incomplete : Nat := 0
   wrong : Nat := 0
+  /-- Proofs whose imports could not be loaded. -/
+  unchecked : Nat := 0
 
 def Tally.add (t : Tally) (v : Verdict) : Tally :=
   match v.outcome with
@@ -392,10 +394,11 @@ def Tally.add (t : Tally) (v : Verdict) : Tally :=
   | .wrong => { t with wrong := t.wrong + 1 }
 
 def Tally.summary (t : Tally) (ms : Nat) : String :=
-  let total := t.correct + t.incomplete + t.wrong
+  let total := t.correct + t.incomplete + t.wrong + t.unchecked
   let parts := [s!"{t.correct} of {total} correct"]
     ++ (if t.wrong > 0 then [s!"{t.wrong} wrong"] else [])
     ++ (if t.incomplete > 0 then [s!"{t.incomplete} incomplete"] else [])
+    ++ (if t.unchecked > 0 then [s!"{t.unchecked} not checked"] else [])
   s!"{", ".intercalate parts} ({ms / 1000}.{ms % 1000 / 100} s)"
 
 /-- A proof the engine never saw, such as a file whose imports cannot be read, as its JSON verdict. -/
@@ -451,18 +454,26 @@ def check (s : Settings) : IO UInt32 := do
   let start ← IO.monoMsNow
   let (groups, failed) ← try collect s catch e => IO.eprintln s!"leaner check: {e}"; return 2
   let tally ← IO.mkRef ({} : Tally)
-  let unimportable ← IO.mkRef false
   let report := fun (v : Verdict) (line : String) => do tally.modify (·.add v); output s v line
   for v in failed do report v ""
+  -- Imports that cannot be loaded are a setup error (exit 2), but the groups whose imports load are still
+  -- checked and reported: the run stopped at the first group that could not import, without the verdicts
+  -- of the groups after it.
+  let mut unimportable := false
   for (spec, files, jobs) in groups do
+    let unchecked ← IO.mkRef 0
     runGroup s spec files jobs fun v line =>
       -- Only a proof that the engine left unanswered, which comes without a line of the engine's, can say
       -- that the imports did not load: an answer's error is the proof's own text, which can read the same.
-      if line.isEmpty && v.reason.startsWith "failed to import" then unimportable.set true else report v line
-    if ← unimportable.get then IO.eprintln (importHelp spec); return 2
+      if line.isEmpty && v.reason.startsWith "failed to import" then unchecked.modify (· + 1) else report v line
+    let n ← unchecked.get
+    if n > 0 then
+      tally.modify fun t => { t with unchecked := t.unchecked + n }
+      IO.eprintln (importHelp spec)
+      unimportable := true
   let t ← tally.get
   unless s.json do IO.println (t.summary ((← IO.monoMsNow) - start))
-  return if t.wrong + t.incomplete == 0 then 0 else 1
+  return if unimportable then 2 else if t.wrong + t.incomplete == 0 then 0 else 1
 
 /-! ## The other commands -/
 

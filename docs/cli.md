@@ -107,8 +107,9 @@ list's path as you gave it, as in `proofs/a.jsonl:swap`.
 `leaner check` exits with 0 when every proof is correct, 1 when one is not, and
 2 when it cannot check them: an unknown option, a proof list that does not exist
 or has a line that is not a JSON object it can read, or imports that cannot be
-loaded, such as Mathlib outside a project that has it. A `.lean` file or folder
-that does not exist is reported as a wrong proof.
+loaded, such as Mathlib outside a project that has it (the files and lists whose
+imports do load are still checked). A `.lean` file or folder that does not exist
+is reported as a wrong proof.
 
 ### Finding the imports
 
