@@ -299,6 +299,13 @@ private def headerStart (cs : Command.State) (ctx : Parser.InputContext) (whole 
       unless isModule == pool.isModule && distinctImports imports == distinctImports pool.imports do
         throw <| IO.userError s!"the file's header is not the pool's, which a file is checked in: \
           the file's is `{describeHeader isModule imports}`, the pool's `{describeHeader pool.isModule pool.imports}`"
+  if whole && !messages.hasErrors then
+    -- `lean FILE` adds these to its header's messages (`Elab.processHeaderCore`): a warning for each deprecated
+    -- module the file imports, and an error when the name of its main module is not portable (`aux`, `nul`, a `!`).
+    let startPos := Elab.HeaderSyntax.startPos header
+    let messages := Elab.checkDeprecatedImports cs.env (headerToImports header) {} ctx startPos messages
+      (headerStx? := header)
+    return (ps, Elab.checkModuleNamePortability cs.env.mainModule ctx startPos messages)
   return (ps, messages)
 
 /-- Lean's message for an `import` that is not at the start of a file. -/

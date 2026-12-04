@@ -525,6 +525,20 @@ class LeanerCheck(unittest.TestCase):
                                    "example : d = Classical.choice ⟨1⟩ := by simp\n", True),
         })
 
+    def test_a_file_whose_module_name_is_not_portable_is_refused_as_lean_refuses_it(self):
+        # `lean FILE` names the file's main module after its path and refuses a name that is not portable: a
+        # reserved file name (`aux`, `nul`, in any case) or a character such as `!` or `<` in any of its components.
+        # The checker gave a whole file `lean`'s main module but did not check its name, and accepted these files.
+        (self.dir / "d<x").mkdir(exist_ok=True)
+        theorem = "theorem t : True := trivial\n"
+        self.check_as_lean({
+            "aux.lean": (theorem, False),
+            "Nul.lean": (theorem, False),
+            "a!b.lean": (theorem, False),
+            "d<x/t.lean": (theorem, False),
+            "portable.lean": (theorem, True),
+        })
+
 
 class LeanerCommands(unittest.TestCase):
     def test_usage_errors_exit_with_two(self):
