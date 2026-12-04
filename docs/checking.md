@@ -227,7 +227,10 @@ alternative, in the order given, that was `ok` only with `sorry`, and otherwise
 stops a queued or running request, which is answered with `canceled: true`. An
 id sent more than once names the latest request or race sent under it. A race's
 `id`, like a request's, must be a string, and its alternatives are proof texts:
-kernel mode, whose lines are terms, refuses `race`.
+kernel mode, whose lines are terms, refuses `race`. Only a stream takes `race` and
+`cancel`: a batch answers a `race` line `ok: false` with the reason, and leaves a
+`cancel` line out, with a warning. A line with an `op` the pool does not know is
+checked as a request, with a warning, as one with an unknown field is.
 
 | flag | default | meaning |
 |---|---|---|

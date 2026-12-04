@@ -943,18 +943,45 @@ private def warnUnknownFields (line : String) (seen : IO.Ref (Std.HashSet String
       unless already do
         IO.eprintln s!"[leaner] warning: ignoring unknown request field '{k}' (put extra data under 'metadata')"
 
-/-- Every non-empty line of stdin as a request, in order, costed for the pool's dispatch order. -/
+/-- A line whose `op` the pool does not know is checked as a request, as one with an unknown field is; said
+once per `op`. -/
+private def warnUnknownOp (op : String) (seen : IO.Ref (Std.HashSet String)) : IO Unit := do
+  let already ← seen.modifyGet fun s => (s.contains s!"op {op}", s.insert s!"op {op}")
+  unless already do
+    IO.eprintln s!"[leaner] warning: unknown op '{op}': the line is checked as a request (a stream takes `race` and `cancel`)"
+
+/-- Every non-empty line of stdin as a request, in order, costed for the pool's dispatch order. `race` and
+`cancel` are a stream's: with `warnUnknown` (every mode but kernel's), a race line is answered with the reason, and
+a cancel line, which names another request, is left out. -/
 def readBatch (costed : Bool) (warnUnknown : Bool := false) : IO (Array Req) := do
   let stdin ← IO.getStdin
   let seenUnknown ← IO.mkRef ({} : Std.HashSet String)
   let mut reqs : Array Req := #[]
+  let mut n := 0
   repeat
     let line ← stdin.getLine
     if line.isEmpty then break
     let t := line.trimAscii.toString
     if !t.isEmpty then
-      if warnUnknown then warnUnknownFields t seenUnknown
-      reqs := reqs.push (parseReq t reqs.size)
+      let r := parseReq t n
+      n := n + 1
+      if warnUnknown then
+        warnUnknownFields t seenUnknown
+        let json? := (parseJson t).toOption
+        match json?.bind fun j => (j.getObjValAs? String "op").toOption with
+        | some "cancel" =>
+          let already ← seenUnknown.modifyGet fun s => (s.contains "op cancel", s.insert "op cancel")
+          unless already do
+            IO.eprintln "[leaner] warning: `cancel` is taken only with --stream; a batch leaves its cancel lines out"
+          continue
+        | some "race" =>
+          let named := (json?.bind fun j => (j.getObjVal? "id").toOption).any (!· matches .null)
+          reqs := reqs.push { r with id := if named then r.id else s!"race-{n - 1}", cmd := "",
+                                     unreadable := r.unreadable <|> some "`race` is taken only with --stream" }
+          continue
+        | some op => warnUnknownOp op seenUnknown
+        | none => pure ()
+      reqs := reqs.push r
   if costed then withCosts reqs else return reqs
 
 /-- A batch's dispatch, planned while the imports load: the duplicates' representatives (`firstOf`,
@@ -1536,7 +1563,9 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
               feed k ((g + i) % homes)
               i := i + 1
             continue
-          if cfg.mode != .kernel then warnUnknownFields t seenUnknown
+          if cfg.mode != .kernel then
+            warnUnknownFields t seenUnknown
+            if let some op := op? then warnUnknownOp op seenUnknown
           let k ← reqsRef.modifyGet fun a => (a.size, a.push (parseReq t n))
           let r := (← reqsRef.get).get! k
           idIndex.modify (·.insert r.id k)

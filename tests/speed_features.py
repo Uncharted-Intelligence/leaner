@@ -2264,6 +2264,28 @@ class CancellationTests(unittest.TestCase):
             got = sorted(server.receive()["id"] for _ in range(3))
         self.assertEqual(got, ["parse-error-3", "race-0", "req-2"])
 
+    def test_a_batch_refuses_a_race_and_leaves_a_cancel_out(self):
+        # Only a stream takes `race` and `cancel`. A batch checked a race line as a request without `cmd`, and a
+        # cancel line as one more request under the id it cancels, which then had two verdicts; and a line with an
+        # `op` nobody knows was checked as a request without a word.
+        proof = "theorem proof : True := trivial"
+        rows = [request("a", proof), dict(op="cancel", id="a"),
+                dict(request("r"), op="race", alternatives=[proof]), dict(request("x", proof), op="frobnicate")]
+        with tempfile.TemporaryDirectory(prefix="leaner-batch-") as scratch:
+            run = subprocess.run([LEAN, "-j2", "--turbo", "--mode", "pool", "--imports", "Lean", "--jobs", "2",
+                                  "--scratch", scratch], input="".join(json.dumps(r) + "\n" for r in rows),
+                                 text=True, capture_output=True, timeout=60, env=dict(os.environ, LEAN_NUM_THREADS="2"))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        got = sorted((v["id"], v["ok"], v["errors"][:1]) for v in map(json.loads, run.stdout.splitlines()))
+        self.assertEqual(got, [("a", True, []), ("r", False, ["`race` is taken only with --stream"]), ("x", True, [])])
+        self.assertIn("`cancel` is taken only with --stream", run.stderr)
+        self.assertIn("unknown op 'frobnicate'", run.stderr)
+        with Server("--mode", "pool", "--stream", "--spares", "0") as server:
+            server.send(dict(request("y", proof), op="frobnicate"))
+            self.assertEqual(server.receive()["id"], "y")
+            server.log.seek(0)
+            self.assertIn("unknown op 'frobnicate'", server.log.read())
+
     def test_a_race_it_cannot_run_is_refused_under_its_own_id(self):
         # A race whose `id` was no string was checked and answered as `race-N`, a name the client never sent, where a
         # plain request is refused under its id's text; a race with an alternative that was no string said it had
