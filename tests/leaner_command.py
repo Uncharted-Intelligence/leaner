@@ -100,6 +100,23 @@ class LeanerCheck(unittest.TestCase):
         self.assertIn("✗ missing.lean: no such file or directory", done.stdout)
         self.assertIn("✗ notes.txt: not a .lean file, a directory or a .jsonl list", done.stdout)
 
+    def test_a_proof_whose_error_mentions_imports_is_judged_as_a_proof(self):
+        # Only imports that did not load are a setup error. A proof whose own error reads "failed to import"
+        # (an `#eval` that throws it, a `fail` that says it) is a wrong proof, not a run that cannot be checked.
+        rows = [dict(id="good", target="t", statement="1 = 1", cmd="theorem t : 1 = 1 := rfl"),
+                dict(id="said", target="t", statement="1 = 1",
+                     cmd='#eval (throw (IO.userError "failed to import requested modules") : IO Unit)\n'
+                         'theorem t : 1 = 1 := rfl'),
+                dict(id="tactic", target="t", statement="1 = 1",
+                     cmd='theorem t : 1 = 1 := by\n  fail "failed to import requested modules"')]
+        (self.dir / "proofs.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+        done = leaner("check", "proofs.jsonl", "--imports", "Init", cwd=self.dir)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertNotIn("cannot import", done.stderr)
+        wrong = sorted(line.split(":")[0] for line in done.stdout.splitlines() if line.startswith("✗"))
+        self.assertEqual(wrong, ["✗ said", "✗ tactic"], done.stdout)
+        self.assertTrue(done.stdout.splitlines()[-1].startswith("1 of 3 correct, 2 wrong ("), done.stdout)
+
 
 class LeanerCommands(unittest.TestCase):
     def test_usage_errors_exit_with_two(self):

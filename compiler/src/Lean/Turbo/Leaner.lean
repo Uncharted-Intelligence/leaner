@@ -396,7 +396,9 @@ def check (s : Settings) : IO UInt32 := do
   for v in failed do report v ""
   for (spec, files, jobs) in groups do
     runGroup s spec files jobs fun v line =>
-      if v.reason.startsWith "failed to import" then unimportable.set true else report v line
+      -- Only a proof that the engine left unanswered, which comes without a line of the engine's, can say
+      -- that the imports did not load: an answer's error is the proof's own text, which can read the same.
+      if line.isEmpty && v.reason.startsWith "failed to import" then unimportable.set true else report v line
     if ← unimportable.get then IO.eprintln (importHelp spec); return 2
   let t ← tally.get
   unless s.json do IO.println (t.summary ((← IO.monoMsNow) - start))
