@@ -161,24 +161,20 @@ private def headerSource (header : Elab.HeaderSyntax) : String :=
   let lines := (if isModule then ["module"] else []) ++ (if hasPrelude header then ["prelude"] else []) ++ imps
   "\n".intercalate lines ++ "\n"
 
-/-- A file split into its import specification and the rest of it. The header is blanked rather than
-cut, so that the engine's line and column numbers are those of the file. -/
+/-- A file's import specification, and the text the engine is given for it: the whole file. The engine
+reads its header again, as `lean` does, in a pool that has loaded its imports, so its line and column
+numbers are the file's, and a command or linter that reads the file's text, such as Mathlib's header
+linter, sees its header. -/
 def splitHeader (path text : String) : IO (Except String (HeaderSpec × String)) := do
-  let ctx := Parser.mkInputContext text path
-  -- Lean reads `\r\n` as `\n`, and so does the engine: the parser's positions are positions in that text,
-  -- which is one byte shorter per `\r\n` than the file.
-  let text := ctx.inputString
-  let (header, state, messages) ← Parser.parseHeader ctx
+  let (header, _, messages) ← Parser.parseHeader (Parser.mkInputContext text path)
   if messages.hasErrors then return .error "its imports cannot be read"
-  let blank := String.map (fun c => if c == '\n' then c else ' ') (String.Pos.Raw.extract text 0 state.pos)
-  let rest := String.Pos.Raw.extract text state.pos ⟨text.utf8ByteSize⟩
   -- A `prelude` file imports only the modules it names, not `Init`: its header goes to the engine whole,
   -- as a module's does. Its imports alone gave the file all of `Init`.
   if Elab.HeaderSyntax.isModule header || hasPrelude header then
-    return .ok (.moduleHeader (headerSource header), blank ++ rest)
+    return .ok (.moduleHeader (headerSource header), text)
   let names := (Elab.headerToImports header (includeInit := false)).map (·.module.toString)
   let imports := if names.isEmpty then "Init" else ",".intercalate names.toList
-  return .ok (.imports imports, blank ++ rest)
+  return .ok (.imports imports, text)
 
 /-- The fields of a proof-list line that the engine reads, besides `id`. -/
 private def engineFields : List String :=

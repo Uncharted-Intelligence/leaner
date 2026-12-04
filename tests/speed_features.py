@@ -257,6 +257,17 @@ class SpeedFeatures(unittest.TestCase):
             server.send(dict(id="file", cmd=cmd))
             self.assertTrue(server.receive()["ok"])
 
+    def test_a_whole_file_is_read_with_its_header(self):
+        # `--files`: a request is a whole file, whose header the worker reads as `lean` does, and which may import
+        # only what the pool has loaded. A header was read as commands: `import` there was Lean's error for an
+        # import after a file's start.
+        rows = [dict(id="whole", cmd="import Lean\n\ntheorem t : True := trivial\n"),
+                dict(id="body", cmd="theorem t : True := trivial\n"),
+                dict(id="unloaded", cmd="import Lake\n\ntheorem t : True := trivial\n")]
+        got = {r["id"]: r for r in batch(rows, "--mode", "pool", "--files", "--jobs", "1")}
+        self.assertEqual({i: r["ok"] for i, r in got.items()}, {"whole": True, "body": True, "unloaded": False}, got)
+        self.assertIn("header import `Lake` is not preloaded", " ".join(got["unloaded"]["errors"]), got)
+
     def test_blank_lines_get_no_answer_and_numbers_count_the_others(self):
         # docs/checking.md: a line of spaces and tabs only, or none, gets no answer, and `req-N` and
         # `parse-error-N` give a line's position among the other lines, from 0.

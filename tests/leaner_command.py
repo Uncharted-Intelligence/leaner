@@ -286,6 +286,18 @@ class LeanerCheck(unittest.TestCase):
             self.assertEqual(subprocess.run([str(LEAN), name], cwd=self.dir, capture_output=True,
                                             env=ENV).returncode, status, name)
 
+    def test_a_files_commands_see_its_whole_text(self):
+        # Mathlib's header linter reads a file's imports and copyright line from its text (`getFileMap`), as any
+        # command may. `leaner check` gave the engine the file with its header blanked, so they read spaces.
+        (self.dir / "whole.lean").write_text(
+            "/- the file's first line -/\nimport Lean\n\nopen Lean Elab Command in\nrun_cmd do\n"
+            "  unless (← getFileMap).source.startsWith \"/- the file's first line -/\\nimport Lean\\n\" do\n"
+            "    throwError \"the file's text lacks its header\"\n")
+        done = leaner("check", "whole.lean", cwd=self.dir)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        lean = subprocess.run([str(LEAN), "whole.lean"], cwd=self.dir, capture_output=True, text=True, env=ENV)
+        self.assertEqual(lean.returncode, 0, lean.stdout + lean.stderr)
+
     def test_a_file_is_named_after_its_path_as_lean_names_it(self):
         # `lean FILE` names the file's main module after its path from the working directory, or `_stdin`
         # outside it; private names, `getMainModule` and the linters that look at it see that name. Every file

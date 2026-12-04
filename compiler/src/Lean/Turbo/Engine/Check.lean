@@ -289,7 +289,7 @@ def withMainModule (cs : Command.State) (m : Name) : Command.State :=
   let env := cs.env.setMainModule m
   { cs with env, auxDeclNGen := .ofPrefix (mkPrivateName env .anonymous) }
 
-/-- A whole file, after its imports, checked as `lean` checks it (`Lean.Turbo.checkFile`): there is no
+/-- A whole file checked as `lean` checks it, its header included (`Lean.Turbo.checkFile`): there is no
 target or statement to bind, and a `sorry` anywhere in it, an `example`'s included, is reported. With its
 path (`file`), it gets the main module and the file name `lean FILE` gives it, run from the same directory. -/
 def checkWholeFile (cmdState : Command.State) (src : String) (strict : Bool) (file : Option String := none) :

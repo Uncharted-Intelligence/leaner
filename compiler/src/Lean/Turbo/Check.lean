@@ -283,10 +283,10 @@ private def headerStart (cs : Command.State) (ctx : Parser.InputContext) :
 private def lateImport : String := "invalid 'import' command, it must be used in the beginning of the file"
 
 /-- Parse all candidate commands for the opt-in policy before executing any of them. -/
-private def prepass (cs : Command.State) (ctx : Parser.InputContext) :
+private def prepass (cs : Command.State) (ctx : Parser.InputContext) (start : Parser.ModuleParserState := {}) :
     IO (Option Policy.Refusal × NameSet) := do
   let mut scratch := cs
-  let mut ps : Parser.ModuleParserState := {}
+  let mut ps := start
   let mut commands := #[]
   repeat
     let pos := ps.pos
@@ -340,13 +340,16 @@ private partial def runText (cs : Command.State) (src : String) (header := false
     (rl := false) (restrictOptions := rl) (snaps? : Option CandidateSnaps := none)
     (prefix? : Option (Nat × Array HeaderStep) := none)
     (record? : Option (Nat × IO.Ref (Array HeaderStep)) := none)
-    (captureExamples := false) (fileName := "<check>") : IO Run := do
+    (captureExamples := false) (fileName := "<check>") (fileHeader := false) : IO Run := do
   if src.isEmpty then return { state := cs }
   let ctx := Parser.mkInputContext (src ++ "\n") (if header then "<header>" else fileName)
-  let (refusal, locals) ← if rl then prepass cs ctx else pure (none, {})
+  -- A whole file's commands start after its header, which is read as `lean` reads it: the text that
+  -- `getFileMap` gives its commands and linters is the file's, its header's lines included.
+  let (start, startMessages) ← if fileHeader then headerStart cs ctx else pure ({}, {})
+  let (refusal, locals) ← if rl then prepass cs ctx start else pure (none, {})
   if let some r := refusal then
     return { state := cs, error := r.message, policy := r.rule.name }
-  let (ps, messages) ← if header then headerStart cs ctx else pure ({}, {})
+  let (ps, messages) ← if header then headerStart cs ctx else pure (start, startMessages)
   loop ctx locals ps { state := cs, messages } 0 true
 where
   loop (ctx : Parser.InputContext) (locals : NameSet) (ps : Parser.ModuleParserState) (run : Run)
@@ -1426,26 +1429,18 @@ private def fileMessages (run : Run) : IO Result := do
   if let some error := run.error then result := { result with errors := result.errors.push error }
   return result
 
-/-- Whether `src` holds no command: only whitespace and comments. `lean` reads such a rest of a file, after
-its header, as no commands at all, while Lean's command parser started at its first position reports an
-unexpected end of input. A tab or a stray carriage return is not whitespace here either, as in Lean, which
-reads `\r\n` as `\n` (`ctx.inputString`). -/
-def holdsNoCommand (env : Environment) (src : String) : Bool :=
-  let ctx := Parser.mkInputContext src "<check>"
-  let s := Parser.whitespace.run ctx { env, options := {} } (Parser.getTokenTable env)
-    (Parser.mkParserState ctx.inputString)
-  s.allErrors.isEmpty && s.pos.byteIdx ≥ ctx.inputString.utf8ByteSize
-
-/-- Checks a whole file, after its imports, as `lean` checks it: every declaration and `example` is
-elaborated and checked by Lean's kernel, and there is no statement to bind. The file is accepted
-when it has no errors and, under `rl`, its declarations' and `example`s' axioms are the trusted ones.
-`fileName` is the name its messages and `getFileName` give, as `lean FILE` gives the path. -/
+/-- Checks a whole file as `lean` checks it: its header is read as `lean` reads it, and must import only
+modules `base` has loaded; every declaration and `example` after it is elaborated and checked by Lean's
+kernel, and there is no statement to bind. A file with no command after its header, only whitespace and
+comments, has nothing to check, as in `lean`. The file is accepted when it has no errors and, under `rl`,
+its declarations' and `example`s' axioms are the trusted ones. `fileName` is the name its messages and
+`getFileName` give, as `lean FILE` gives the path. -/
 def checkFile (base : Command.State) (src : String) (rl : Bool) (fileName := "<check>") : IO Result := do
   let start ← IO.monoMsNow
   let result ← try
-    let src := if holdsNoCommand base.env src then "" else src
     let run ← ParallelBlocks.request <|
       runText (withKernelChecks base) src false rl (captureExamples := true) (fileName := fileName)
+        (fileHeader := true)
     let result ← fileMessages run
     if !result.errors.isEmpty then pure result else
     let names := addedNames base.env run.state.env

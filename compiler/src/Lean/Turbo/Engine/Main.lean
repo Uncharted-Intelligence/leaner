@@ -172,8 +172,9 @@ structure Config where
       statements it is sent, once each, interleaved with checking instead of serialized before it,
       which was faster on every corpus measured. -/
   warmContexts : Bool := false
-  /-- `--files`: every request is a whole file after its imports, checked as `lean` checks a file, with
-      no target or statement (`checkWholeFile`). A request's `file`, the file's path, gives it the main
+  /-- `--files`: every request is a whole file, checked as `lean` checks a file, with no target or
+      statement (`checkWholeFile`); its header is read as `lean` reads it and may import only what the
+      pool has loaded. A request's `file`, the file's path, gives it the main
       module and the file name that `lean FILE` gives it, run from the same directory. -/
   files : Bool := false
   /-- `--header-file FILE`: read the Lean import header (including `module` / `prelude` / `public import`
