@@ -2251,6 +2251,19 @@ class CancellationTests(unittest.TestCase):
         self.assertEqual((got["first"]["ok"], got["first"]["canceled"]), (True, False), got)
         self.assertEqual((got["repeat"]["ok"], got["repeat"]["canceled"]), (False, True), got)
 
+    def test_a_stream_names_a_line_without_an_id_by_its_position(self):
+        # `req-N` and `parse-error-N` name a line by its position among the lines, counting from 0. A stream counted
+        # the requests it had made instead: each alternative of a race, and no `cancel` line.
+        with Server("--mode", "pool", "--stream", "--spares", "0") as server:
+            server.send(dict(op="race", target="proof", statement="True",
+                             alternatives=["theorem proof : True := trivial"] * 3))
+            server.send(dict(op="cancel", id="nothing"))
+            server.send(dict(cmd="theorem proof : True := trivial", target="proof", statement="True"))
+            server.proc.stdin.write("not json\n")
+            server.proc.stdin.flush()
+            got = sorted(server.receive()["id"] for _ in range(3))
+        self.assertEqual(got, ["parse-error-3", "race-0", "req-2"])
+
     def test_a_race_it_cannot_run_is_refused_under_its_own_id(self):
         # A race whose `id` was no string was checked and answered as `race-N`, a name the client never sent, where a
         # plain request is refused under its id's text; a race with an alternative that was no string said it had

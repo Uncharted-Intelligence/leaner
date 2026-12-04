@@ -1461,6 +1461,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     if streaming then
       let stdin ← IO.getStdin
       let seenUnknown ← IO.mkRef ({} : Std.HashSet String)
+      let lineNo ← IO.mkRef 0
       -- `.dedicated`: it spends its life blocked on stdin.
       let _ ← IO.asTask (prio := Task.Priority.dedicated) do
         repeat
@@ -1468,6 +1469,9 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
           if line.isEmpty then break
           let t := line.trimAscii.toString
           if t.isEmpty then continue
+          -- What names a line without an `id` (`req-N`, `parse-error-N`, `race-N`): its position among the lines,
+          -- as in a batch, where races and cancels count as one line each.
+          let n ← lineNo.modifyGet fun i => (i, i + 1)
           let json? := (parseJson t).toOption
           let op? := json?.bind fun j => (j.getObjValAs? String "op").toOption
           if op? == some "cancel" then
@@ -1494,7 +1498,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
               unless (other matches .str _ | .null) do
                 say (failJson other.compress "`id` must be a string")
                 continue
-            let id := (j.getObjValAs? String "id").toOption.getD s!"race-{(← reqsRef.get).size}"
+            let id := (j.getObjValAs? String "id").toOption.getD s!"race-{n}"
             -- Kernel mode's lines are terms, and a race's alternatives are proof texts.
             if cfg.mode == .kernel then
               say ({ id, ok := false, error := some "`race` takes proof texts: in kernel mode, send each term as a line of its own" : TermResult }).toJson.compress
@@ -1533,7 +1537,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
               i := i + 1
             continue
           if cfg.mode != .kernel then warnUnknownFields t seenUnknown
-          let k ← reqsRef.modifyGet fun a => (a.size, a.push (parseReq t a.size))
+          let k ← reqsRef.modifyGet fun a => (a.size, a.push (parseReq t n))
           let r := (← reqsRef.get).get! k
           idIndex.modify (·.insert r.id k)
           raceIds.modify (·.erase r.id)

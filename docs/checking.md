@@ -63,7 +63,8 @@ warning once per field name on standard error; put extra row data under
 `metadata` to keep stderr clean and catch typos like `deadlines_ms`.
 The pool skips a line that is empty or holds only spaces, tabs and carriage
 returns, and does not answer it. A pool request without an `id` is named
-`req-N`, where N is its position among the other lines, counting from 0. A line
+`req-N`, where N is its position among the other lines, counting from 0 (in a
+stream, `race` and `cancel` lines count too, and a race without one is `race-N`). A line
 the pool cannot read is answered `ok: false` under `parse-error-N`, numbered the
 same way, with the reason:
 one that is not JSON, or that holds, anywhere (`metadata` too), a number with more
