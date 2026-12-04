@@ -283,7 +283,14 @@ private:
         object * m_value = nullptr;
     };
     std::vector<entry> m_entries;
-    // Fingerprints of the failures seen once. A collision only admits an entry early.
+    // Fingerprints of the keys seen once, `WAYS` to a slot, the newest first: a key is admitted when its fingerprint
+    // is still in its slot the next time it is seen. The slot is the key's structural one (`slot`), so which keys share
+    // a slot, and which fingerprint a new one pushes out, are the same in every run of the same requests; the
+    // fingerprint mixes in the addresses of the state objects only to tell states apart. (A slot taken from the
+    // addresses, which differ from run to run, made the admissions, and so what a check was charged, differ between
+    // identical runs.) A fingerprint that is not the key's own admits an entry early. Allocated at the first
+    // `seen_before`.
+    static constexpr size_t WAYS = 4;
     std::vector<uint64_t> m_seen;
     // The checks released so far, mixed into the fingerprints: a failure seen in an earlier check is not
     // admitted at its first sight in this one, which would make what a check stores and is charged for
@@ -314,13 +321,17 @@ private:
         return lean_uint64_mix_hash(h, k.m_config) % m_capacity;
     }
     bool seen_before(key const & k) {
+        if (m_seen.empty()) m_seen.resize(m_capacity * WAYS);
         uint64_t h = lean_uint64_mix_hash(hash(TO_REF(expr, k.m_t)), hash(TO_REF(expr, k.m_s)));
         h = lean_uint64_mix_hash(h, k.m_config ^ k.m_extra);
         for (object * o : k.m_state) h = lean_uint64_mix_hash(h, reinterpret_cast<uint64_t>(o));
         h = lean_uint64_mix_hash(h, m_epoch);
-        uint64_t & seen = m_seen[h % m_capacity];
-        if (seen == h) return true;
-        seen = h;
+        uint64_t * ways = m_seen.data() + slot(k) * WAYS;
+        for (size_t i = 0; i < WAYS; i++)
+            if (ways[i] == h) return true;
+        // The newest fingerprint goes first, and the oldest drops out.
+        for (size_t i = WAYS - 1; i > 0; i--) ways[i] = ways[i - 1];
+        ways[0] = h;
         return false;
     }
     static bool matches(entry const & e, key const & k) {
@@ -353,10 +364,7 @@ public:
     /* Whether a key with this fingerprint was seen before, noting it. */
     bool note_seen(key const & k) {
         abandon_if_regions_freed();
-        if (m_entries.empty()) {
-            m_entries.resize(m_capacity);
-            m_seen.resize(m_capacity);
-        }
+        if (m_entries.empty()) m_entries.resize(m_capacity);
         return seen_before(k);
     }
     void store_value(key const & k, object * value) {
@@ -366,10 +374,7 @@ public:
     }
     void store(key const & k, bool on_repeat) {
         abandon_if_regions_freed();
-        if (m_entries.empty()) {
-            m_entries.resize(m_capacity);
-            m_seen.resize(m_capacity);
-        }
+        if (m_entries.empty()) m_entries.resize(m_capacity);
         if (on_repeat && !seen_before(k)) return;
         size_t index = slot(k);
         entry & e = m_entries[index];

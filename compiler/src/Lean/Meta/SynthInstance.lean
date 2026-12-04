@@ -1715,7 +1715,8 @@ private def memoContext? (maxResultSize : Nat) : MetaM (Option UInt64) := do
   if opts.hasTrace || (← isDiagnosticsEnabled) then return none
   let ctx ← read
   if ctx.trackZetaDelta || !ctx.zetaDeltaSet.isEmpty || ctx.hasCustomCanUnfoldPredicate then return none
-  let options := stateAddr (← sharedCacheOptions opts).value
+  -- The options' number, not their address: what is keyed by it is then the same in every run of the same requests.
+  let options := (← sharedCacheOptionsNumbered opts).2
   return some <| mixHash ctx.configKey <| mixHash (hash maxResultSize) options.toUInt64
 
 /--

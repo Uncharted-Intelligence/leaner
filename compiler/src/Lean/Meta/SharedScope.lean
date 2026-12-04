@@ -96,20 +96,39 @@ instance : BEq SharedCacheOptions := ⟨sharedCacheOptionsBEq⟩
 instance : Hashable SharedCacheOptions where
   hash _ := 0
 
-/-- The last options asked for and their representative, and all representatives so far. Runs commonly
-build equal options separately: giving keys the same object keeps comparing them to the identity
-path. Holding the options keeps their addresses valid. -/
-private builtin_initialize sharedOptionsRef : IO.Ref (Options × Options × Array Options) ← IO.mkRef ({}, {}, #[{}])
+/-- The last options asked for, their representative and its number (`sharedCacheOptionsNumbered`), the
+representatives kept so far, and how many were numbered without being kept. Runs commonly build equal options
+separately: giving keys the same object keeps comparing them to the identity path. Holding the options keeps their
+addresses valid. -/
+private builtin_initialize sharedOptionsRef : IO.Ref (Options × Options × Nat × Array Options × Nat) ←
+  IO.mkRef ({}, {}, 0, #[{}], 0)
+
+/-- `sharedCacheOptionsNumbered`'s step on `sharedOptionsRef`'s state: the representative of `opts` and its number,
+and the new state. -/
+private def numberOptions (opts : Options) (state : Options × Options × Nat × Array Options × Nat) :
+    (SharedCacheOptions × Nat) × (Options × Options × Nat × Array Options × Nat) := Id.run do
+  let (last, repr, number, reprs, unkept) := state
+  if stateAddr last == stateAddr opts then return ((⟨repr⟩, number), state)
+  -- Sets of options stay few: runs differ by the options their commands set.
+  let (repr, number, reprs, unkept) := match reprs.findIdx? (· == opts) with
+    | some i => (reprs[i]!, i, reprs, unkept)
+    | none => if reprs.size < 64 then (opts, reprs.size, reprs.push opts, unkept)
+      else (opts, 64 + unkept, reprs, unkept + 1)
+  return ((⟨repr⟩, number), (opts, repr, number, reprs, unkept))
+
+/-- The options to key shared answers with, an object equal to `opts` and the same for all equal options, and its
+number: its position among the representatives kept, or, once 64 are kept, a new number after theirs each time it is
+asked for anew. Unlike the representative's address, the number is the same in every run of the same requests, so
+the keys made from it (`memoContext?`) and what keeping them allocates are too; and no two representatives get the
+same number while the process lives, where an address is reused once its object is freed. -/
+def sharedCacheOptionsNumbered (opts : Options) : BaseIO (SharedCacheOptions × Nat) := withoutHeartbeats do
+  -- One atomic step (`modifyGet`): threads that number new sets at once (`--warm-contexts` with several jobs,
+  -- `--mt-workers`, `--block-helpers`) would otherwise read the same count and give two sets one number.
+  sharedOptionsRef.modifyGet (numberOptions opts)
 
 /-- The options to key shared answers with: an object equal to `opts`, the same for all equal options. -/
-def sharedCacheOptions (opts : Options) : BaseIO SharedCacheOptions := withoutHeartbeats do
-  let (last, repr, reprs) ← sharedOptionsRef.get
-  if stateAddr last == stateAddr opts then return ⟨repr⟩
-  -- Sets of options stay few: runs differ by the options their commands set.
-  let repr := (reprs.find? (· == opts)).getD opts
-  let reprs := if reprs.any (stateAddr · == stateAddr repr) || reprs.size ≥ 64 then reprs else reprs.push repr
-  sharedOptionsRef.set (opts, repr, reprs)
-  return ⟨repr⟩
+def sharedCacheOptions (opts : Options) : BaseIO SharedCacheOptions :=
+  return (← sharedCacheOptionsNumbered opts).1
 
 /-- The semantic support of a local variable. `value?` hides nondependent let values, as
 `LocalDecl.value?` does. The declaration kind matters because implementation-detail lets unfold

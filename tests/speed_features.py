@@ -523,9 +523,10 @@ class SpeedFeatures(unittest.TestCase):
     def test_a_request_reports_the_heartbeats_it_was_charged_when_asked(self):
         # With `LEANER_ROW_HEARTBEATS` set, each answer gives the heartbeats its candidate's elaboration was charged,
         # what `maxHeartbeats` limits (`hb`), so two builds or two orders of the same requests can be compared one
-        # request at a time. It holds the theorem's own count, and the same requests in a new pool that shares no
-        # instance answers get the same counts: shared answers can move them by a few heartbeats from one run to the
-        # next. Without the variable an answer has no such field.
+        # request at a time. It holds the theorem's own count, and the same requests in a new pool get the same
+        # counts, with shared instance answers or without (`--no-shared-instances`): the runs' remembered failures
+        # were numbered by an address, which differs from run to run, and the counts of the runs that shared answers
+        # differed by a few heartbeats. Without the variable an answer has no such field.
         count = ('open Lean Elab Command in\nelab "hb_count " c:command : command => do\n'
                  '  let h0 ← IO.getNumHeartbeats\n  elabCommand c\n'
                  '  logInfo m!"hb {(← IO.getNumHeartbeats) - h0}"\n')
@@ -534,14 +535,63 @@ class SpeedFeatures(unittest.TestCase):
         args = ("--mode", "pool", "--jobs", "1", "--spares", "0")
         self.assertEqual([r for r in batch(rows, *args) if "hb" in r], [])
         runs = [{r["id"]: r for r in batch(rows, *args, *more, env={"LEANER_ROW_HEARTBEATS": "1"})}
-                for more in ((), ("--no-shared-instances",), ("--no-shared-instances",))]
+                for more in ((), (), (), ("--no-shared-instances",), ("--no-shared-instances",))]
         for got in runs:
             self.assertTrue(all(r["ok"] for r in got.values()), got)
             inner = next(int(w.split()[1]) for w in got["counted"]["warnings"] if w.startswith("hb "))
             self.assertGreater(inner, 0, got)
             self.assertGreaterEqual(got["counted"]["hb"], inner, got)
             self.assertGreater(got["plain"]["hb"], 0, got)
-        self.assertEqual(*[{i: r["hb"] for i, r in got.items()} for got in runs[1:]])
+        for same in (runs[:3], runs[3:]):
+            counts = [{i: r["hb"] for i, r in got.items()} for got in same]
+            self.assertTrue(all(c == counts[0] for c in counts), counts)
+
+    def test_a_pool_charges_work_in_alternating_states_the_same_in_every_run(self):
+        # The unifier's failure memo and the `mkAppM` memo admit a key the second time it is seen. They kept the keys
+        # seen once in slots taken from the addresses of the keys' states (contexts, local instances), which differ
+        # from run to run, so keys of two states that alternate pushed each other out in some runs and not in
+        # others, and each new pool charged these requests other counts (review-b148's two-context probes: 6 pools,
+        # 6 counts). The slot is now the key's structural one, the same in every run.
+        defeq = ('open Lean Elab Command Meta in\n'
+                 'elab "probe_defeq2 " n:num : command => liftTermElabM do\n'
+                 '  let n := n.getNat\n  let nat := mkConst ``Nat\n'
+                 '  let len (x : Expr) := mkApp2 (mkConst ``List.length [levelZero]) nat\n'
+                 '      (mkApp3 (mkConst ``List.replicate [levelZero]) nat (mkRawNatLit 12) x)\n'
+                 '  withLocalDeclD `x nat fun x => do\n    let lctx1 ← getLCtx\n    let insts ← getLocalInstances\n'
+                 '    withLocalDeclD `y nat fun y => do\n      let lctx2 ← getLCtx\n'
+                 '      let lx := len x\n      let ly := len y\n'
+                 '      let lits := (List.range n).toArray.map fun i => mkRawNatLit (100 + i)\n'
+                 '      let h0 ← IO.getNumHeartbeats\n      let mut rounds : Array Nat := #[]\n'
+                 '      for _ in [0:3] do\n        let r0 ← IO.getNumHeartbeats\n        for i in [0:n] do\n'
+                 '          discard <| withLCtx lctx1 insts <| isDefEq lx lits[i]!\n'
+                 '          discard <| withLCtx lctx2 insts <| isDefEq ly lits[i]!\n'
+                 '        rounds := rounds.push ((← IO.getNumHeartbeats) - r0)\n'
+                 '      logInfo m!"probe {(← IO.getNumHeartbeats) - h0} rounds {rounds}"\n'
+                 'probe_defeq2 600\ntheorem proof : True := trivial')
+        appm = ('open Lean Elab Command Meta in\n'
+                'elab "probe_appm2 " n:num : command => liftTermElabM do\n'
+                '  let n := n.getNat\n  let nat := mkConst ``Nat\n'
+                '  withLocalDeclD `x nat fun x => do\n    let lctx1 ← getLCtx\n    let insts1 ← getLocalInstances\n'
+                '    withLocalDecl `inst .instImplicit (mkApp (mkConst ``Inhabited [levelOne]) nat) fun _ => do\n'
+                '      let lctx2 ← getLCtx\n      let insts2 ← getLocalInstances\n'
+                '      let lits := (List.range n).toArray.map fun i => mkRawNatLit i\n'
+                '      let h0 ← IO.getNumHeartbeats\n      let mut rounds : Array Nat := #[]\n'
+                '      for _ in [0:3] do\n        let r0 ← IO.getNumHeartbeats\n        for i in [0:n] do\n'
+                '          discard <| withLCtx lctx1 insts1 <| mkAppM ``Prod.mk #[x, lits[i]!]\n'
+                '          discard <| withLCtx lctx2 insts2 <| mkAppM ``Prod.mk #[x, lits[i]!]\n'
+                '        rounds := rounds.push ((← IO.getNumHeartbeats) - r0)\n'
+                '      logInfo m!"probe {(← IO.getNumHeartbeats) - h0} rounds {rounds} '
+                'insts {insts1.size} {insts2.size}"\n'
+                'probe_appm2 3000\ntheorem proof : True := trivial')
+        rows = [request("defeq", defeq), request("appm", appm)]
+        args = ("--mode", "pool", "--jobs", "1", "--spares", "0")
+        counts = []
+        for _ in range(4):
+            got = {r["id"]: r for r in batch(rows, *args, env={"LEANER_ROW_HEARTBEATS": "1"})}
+            self.assertTrue(all(r["ok"] for r in got.values()), got)
+            counts.append({i: (r["hb"], [w for w in r["warnings"] if w.startswith("probe ")]) for i, r in got.items()})
+            self.assertTrue(all(len(c[1]) == 1 for c in counts[-1].values()), got)
+        self.assertTrue(all(c == counts[0] for c in counts), counts)
 
     def test_a_pool_short_of_file_descriptors_answers_or_says_so(self):
         # Each worker takes two descriptors of the pool. With too few for all of them the pool stayed without
