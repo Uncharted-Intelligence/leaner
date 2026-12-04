@@ -174,7 +174,18 @@
         "src/Lean/Elab/Tactic/Simp.lean",
         "src/Lean/Elab/Term/TermElabM.lean"
       ],
-      "overrides": []
+      "overrides": [
+        {
+          "match": ">=4.33.0,<4.34.0",
+          "file": "src/Lean/Elab/Command.lean",
+          "patch": "overrides/4.33/G2-Command.lean.patch"
+        },
+        {
+          "match": ">=4.34.0,<4.35.0",
+          "file": "src/Lean/Elab/Command.lean",
+          "patch": "overrides/4.34/G2-Command.lean.patch"
+        }
+      ]
     },
     {
       "id": "G3",

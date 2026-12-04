@@ -185,10 +185,21 @@ snapshot reuses an earlier candidate's ids. An entry spares only the rounds of o
 retrying a problem nothing has changed, so every command, statement and proof starts without one. -/
 private def forgetStuckInstances : IO Unit := Term.stuckInstancesRef.set {}
 
-/-- One checked command: through Lean's top-level elaborator, which runs the linters, when they are asked for. -/
-private def elabCheckedCommand (stx : Syntax) : Command.CommandElabM Unit := do
+/-- One checked command: through Lean's top-level elaborator, which runs the linters, when they are asked for,
+given `cmds`, the commands before it, as `lean` gives them (a terminal command's module linters read them). In a
+whole file (`Lean.Turbo.fileExamples`), an interruption that neither the checker's deadline or cancellation
+(`Lean.Turbo.interrupted`) nor its stop mode (`Term.stoppedMessagesRef`) made, which the file's own code threw,
+is dropped, as `lean`'s `withLoggingExceptions` drops it: the command ends there with what it did, and the file
+goes on. -/
+private def elabCheckedCommand (stx : Syntax) (cmds : Array Syntax := #[]) : Command.CommandElabM Unit := do
   forgetStuckInstances
-  if (← reuseConfigRef.get).linters then Command.elabCommandTopLevel stx else elabCommandUnlinted stx
+  let act : Command.CommandElabM Unit :=
+    if (← reuseConfigRef.get).linters then Command.elabCommandTopLevel stx cmds else elabCommandUnlinted stx
+  if (← fileExamples.get).isNone then act else
+  fun ctx ref => do
+    try act ctx ref
+    catch e =>
+      unless e.isInterrupt && (← Turbo.interrupted) == 0 && (← Term.stoppedMessagesRef.get).isNone do throw e
 
 /-- The recent snapshot sharing the longest source prefix with `text`, among those whose source
 agrees with it up to `pos`, the command's start: the elaborator reuses a snapshot assuming the
@@ -217,7 +228,7 @@ private def exceptionText (e : Exception) : IO String :=
   if e.isInterrupt then pure interruptedText else e.toMessageData.toString
 
 private def elaborate (cs : Command.State) (stx : Syntax) (ctx : Parser.InputContext)
-    (pos : String.Pos.Raw) (snaps? : Option CandidateSnaps := none) : IO Run := do
+    (pos : String.Pos.Raw) (snaps? : Option CandidateSnaps := none) (cmds : Array Syntax := #[]) : IO Run := do
   let keep := (← reuseConfigRef.get).candidateSnapshots
   let snaps? := if keep == 0 then none else snaps?
   let snap? ← snaps?.mapM fun snaps => do
@@ -226,7 +237,7 @@ private def elaborate (cs : Command.State) (stx : Syntax) (ctx : Parser.InputCon
     return { old?, new := ← IO.Promise.new : Language.SnapshotBundle Language.DynamicSnapshot }
   let context : Command.Context := {
     fileName := ctx.fileName, fileMap := ctx.fileMap, cmdPos := pos, snap?, cancelTk? := none }
-  let outcome ← ((elabCheckedCommand stx).run context |>.run cs).toIO'
+  let outcome ← ((elabCheckedCommand stx cmds).run context |>.run cs).toIO'
   let mut moved : MessageLog := {}
   if let (some snaps, some snap) := (snaps?, snap?) then
     -- Declaration elaborators resolve the promise; other commands leave it pending. The messages
@@ -251,11 +262,11 @@ private partial def isDeclarationCommand (stx : Syntax) : Bool :=
 
 /-- `elaborate` for a run that stops at its first error: the messages of a command stopped there. -/
 private def elaborateStopping (cs : Command.State) (stx : Syntax) (ctx : Parser.InputContext)
-    (pos : String.Pos.Raw) (snaps? : Option CandidateSnaps) : IO Run := do
+    (pos : String.Pos.Raw) (snaps? : Option CandidateSnaps) (cmds : Array Syntax := #[]) : IO Run := do
   Turbo.setSavedStates 0
   Turbo.setTacticBase 0
   Turbo.setStopMode (isDeclarationCommand stx)
-  let run ← try elaborate cs stx ctx pos snaps? finally Turbo.setStopMode false
+  let run ← try elaborate cs stx ctx pos snaps? cmds finally Turbo.setStopMode false
   match ← Term.stoppedMessagesRef.swap none with
   | some messages => return { state := cs, messages }
   | none => return run
@@ -364,20 +375,25 @@ private partial def runText (cs : Command.State) (src : String) (header := false
   if let some r := refusal then
     return { state := cs, error := r.message, policy := r.rule.name }
   let (ps, messages) ← if header then headerStart cs ctx else pure (start, startMessages)
-  loop ctx locals ps { state := cs, messages } 0 true
+  loop ctx locals ps { state := cs, messages } 0 true #[]
 where
+  /-- `cmds` are the commands before `ps`, which `lean` gives each command's elaboration (`elabCheckedCommand`). -/
   loop (ctx : Parser.InputContext) (locals : NameSet) (ps : Parser.ModuleParserState) (run : Run)
-      (index : Nat) (reuse : Bool) : IO Run := do
+      (index : Nat) (reuse : Bool) (cmds : Array Syntax) : IO Run := do
     let stop := !header && (← reuseConfigRef.get).stopAtFirstError
     let (stx, next, messages) := parseNext run.state ctx ps
     let run := { run with messages := run.messages ++ messages }
-    if stx.isOfKind ``Parser.Command.eoi then return run
+    if stx.isOfKind ``Parser.Command.eoi then
+      -- A whole file's end of input is a command, as in `lean`: its linters, a module linter among them, run there.
+      unless fileHeader do return run
+      let result ← elaborate run.state stx ctx ps.pos (cmds := cmds)
+      return { result with messages := run.messages ++ result.messages, scopeOnly := run.scopeOnly }
     if !rl && Parser.isTerminalCommand stx then
       -- An `import` after the file's start is Lean's error. `#exit` ends the text, as in a file, with Lean's
       -- warning, which `warningAsError` makes an error; a trusted header's ends without one.
       if stx.isOfKind ``Parser.Command.import then return { run with error := lateImport }
       if header then return run
-      let result ← elaborate run.state stx ctx ps.pos snaps?
+      let result ← elaborate run.state stx ctx ps.pos snaps? cmds
       return { result with messages := run.messages ++ result.messages, scopeOnly := run.scopeOnly }
     if rl then
       if let some r := Policy.checkCommand locals stx then
@@ -392,8 +408,8 @@ where
     let result ← match old? with
       | some step => pure step.run
       | none =>
-        if stop then elaborateStopping run.state stx ctx ps.pos snaps?
-        else elaborate run.state stx ctx ps.pos snaps?
+        if stop then elaborateStopping run.state stx ctx ps.pos snaps? cmds
+        else elaborate run.state stx ctx ps.pos snaps? cmds
     if let some (limit, steps) := record? then
       steps.modify fun saved => if saved.size < limit then
         saved.push { start := ps, stop := next, stx, run := result } else saved
@@ -401,7 +417,7 @@ where
       messages := run.messages ++ result.messages,
       scopeOnly := run.scopeOnly && (!header || isScopeCommand stx) }
     if result.error.isSome || (stop && result.messages.hasErrors) then return result
-    loop ctx locals next result (index + 1) old?.isSome
+    loop ctx locals next result (index + 1) old?.isSome (cmds.push stx)
 
 private def diagnostics (run : Run) : IO Result := do
   let mut result : Result := { policy := run.policy }
@@ -1436,19 +1452,52 @@ private def fileMessages (run : Run) : IO Result := do
   if let some error := run.error then result := { result with errors := result.errors.push error }
   return result
 
+/-- What Lean's kernel did not accept of the constants that elaborating a file added to `env`, those added since
+`before?` when it is given (an `example`'s): a constant the kernel environment lacks, or holds only as an axiom
+when it was added as something else. `addDecl` adds a declaration that the kernel rejects as an axiom
+(`addAsAxiom`) and reports the kernel's error, which a file can keep from being reported: `#guard_msgs` takes it,
+or a metaprogram catches it. A theorem whose elaboration ends in an exception that Lean does not turn into a
+`sorry` (an interruption that the file's own code throws, or the maximum recursion depth or the heartbeat limit
+reached) never reaches the kernel: Lean leaves it out, and `#guard_msgs` can take the errors it logs. Every
+declaration and `example` of a checked file passed Lean's kernel, so a file with any of these is wrong, whatever
+`lean` reports for it, as a `sorry` that `#guard_msgs` takes leaves a file incomplete. -/
+private def kernelMisses (env : Environment) (before? : Option Environment := none) : BaseIO (Array String) := do
+  let kernel := env.toKernelEnv
+  let before? := before?.map (·.setExporting false)
+  let mut misses := #[]
+  for c in ← (env.setExporting false).getLocalConstantInfos do
+    if before?.any (·.containsOnBranch c.name) then continue
+    match kernel.find? c.name with
+    | none =>
+      misses := misses.push
+        s!"`{c.name}` is not in Lean's kernel environment: its elaboration or its kernel check did not complete"
+    | some ci =>
+      if c.kind != .axiom && ci matches .axiomInfo _ then
+        misses := misses.push s!"Lean's kernel rejected `{c.name}`, an error the file does not report: \
+          `{c.name}` is an axiom there"
+  return misses
+
 /-- Checks a whole file as `lean` checks it: its header is read as `lean` reads it, and a file with a header
 must have `base`'s, whose environment it is checked in (`headerStart`); every declaration and `example`
 after it is elaborated and checked by Lean's kernel, and there is no statement to bind. A file with no
 command after its header, only whitespace and comments, has nothing to check, as in `lean`. The file is
-accepted when it has no errors and, under `rl`, its declarations' and `example`s' axioms are the trusted
-ones. `fileName` is the name its messages and `getFileName` give, as `lean FILE` gives the path. -/
+accepted when it has no errors, Lean's kernel accepted all of it (`kernelMisses`) and, under `rl`, its
+declarations' and `example`s' axioms are the trusted ones. `fileName` is the name its messages and `getFileName`
+give, as `lean FILE` gives the path. The linters a file registers are dropped before the next file of the
+process (`Command.Turbo.resetLinters`), as each `lean FILE` starts with its imports' linters; other state a
+library keeps in its own references carries over from file to file. -/
 def checkFile (base : Command.State) (src : String) (rl : Bool) (fileName := "<check>") : IO Result := do
   let start ← IO.monoMsNow
   let result ← try
+    Command.Turbo.resetLinters
     let (run, examples) ← withFileExamples <| ParallelBlocks.request <|
       runText (withKernelChecks base) src false rl (fileName := fileName) (fileHeader := true)
     let result ← fileMessages run
     if !result.errors.isEmpty then pure result else
+    let mut misses ← kernelMisses run.state.env
+    for (beforeEnv, exEnv) in examples do
+      misses := misses ++ (← kernelMisses exEnv beforeEnv)
+    if !misses.isEmpty then pure { result with errors := misses } else
     let names := addedNames base.env run.state.env
     let mut allAxioms : NameSet := {}
     for a in axiomClosure run.state.env names do

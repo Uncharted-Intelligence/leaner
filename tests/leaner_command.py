@@ -355,17 +355,29 @@ class LeanerCheck(unittest.TestCase):
                          {name: name == "fine.lean" for name in files}, verdicts)
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
 
-    def check_as_lean(self, files):
+    def check_as_lean(self, files, *args):
         """Writes `files` ({name: (text, whether `lean` accepts it)}), checks that plain `lean` gives each its
-        verdict, then that `leaner check` gives each the same one."""
+        verdict, then that `leaner check` (with `args`) gives each the same one."""
         for name, (text, accepted) in files.items():
             (self.dir / name).write_text(text)
             done = subprocess.run([str(LEAN), name], cwd=self.dir, capture_output=True, text=True, env=ENV)
             self.assertEqual(done.returncode, 0 if accepted else 1, (name, done.stdout + done.stderr))
-        done = leaner("check", "--json", *files, cwd=self.dir)
+        done = leaner("check", "--json", *args, *files, cwd=self.dir)
         verdicts = {v["id"]: v["ok"] for v in map(json.loads, done.stdout.splitlines())}
         self.assertEqual(verdicts, {name: accepted for name, (_, accepted) in files.items()},
                          done.stdout + done.stderr)
+
+    def check_left_out(self, name, text, constant):
+        """Writes `name` (`text`), checks that plain `lean` accepts it and prints nothing, and that `leaner check`
+        reports it wrong with one error, the kernel rule's: Lean left `constant` out of its kernel environment."""
+        (self.dir / name).write_text(text)
+        done = subprocess.run([str(LEAN), name], cwd=self.dir, capture_output=True, text=True, env=ENV)
+        self.assertEqual((done.returncode, done.stdout), (0, ""), done.stdout + done.stderr)
+        done = leaner("check", "--json", name, cwd=self.dir)
+        verdict = json.loads(done.stdout)
+        self.assertFalse(verdict["ok"], verdict)
+        self.assertEqual(len(verdict["errors"]), 1, verdict)
+        self.assertIn(f"`{constant}` is not in Lean's kernel environment", verdict["errors"][0], verdict)
 
     def test_a_private_theorem_is_exported_as_lean_exports_it(self):
         # Mathlib's `module` files use a private theorem under `backward.privateInPublic` in the public definitions
@@ -477,7 +489,12 @@ class LeanerCheck(unittest.TestCase):
             cases[name + "_proof_first.lean"] = (start + guarded(proof_first, command, spec), False)
         cases["proof_error.lean"] = (guarded(["error: Unknown identifier `missing`"],
                                              "theorem t (x : Nat) : False := by exact missing\n"), True)
+        # The recursion depth ends `bad`'s elaboration, so `lean` leaves `bad` out of its kernel environment and the
+        # kernel rule makes that file wrong; the rule's error is its only one, so its `#guard_msgs`, in `lean`'s
+        # order, holds.
+        attribute_error, _ = cases.pop("attribute_error.lean")
         self.check_as_lean(cases)
+        self.check_left_out("attribute_error.lean", attribute_error, "bad")
 
     def test_the_linters_wait_for_a_proof_the_file_elaborates_asynchronously(self):
         # A file may turn `Elab.async` on for one theorem. `lean` runs the command's linters once the proof's task has
@@ -538,6 +555,138 @@ class LeanerCheck(unittest.TestCase):
             "d<x/t.lean": (theorem, False),
             "portable.lean": (theorem, True),
         })
+
+    CHEAT = ("import Lean\nopen Lean Elab Command Tactic\n\n"
+             "elab \"cheat\" : tactic => do\n  let g ← getMainGoal\n  g.assign (mkConst ``True.intro)\n"
+             "  replaceMainGoal []\n\n")
+
+    def test_linters_see_a_commands_messages_and_keep_them_as_in_lean(self):
+        # `lean` runs a command's linters in a task, on a copy of its state whose log holds the command's messages and
+        # those of its tasks (a theorem's proof, its kernel check) marked reported, and reports only what the linters
+        # add, after the command's own; the tasks keep their messages. The checker ran the linters on the command's own
+        # state: a linter could erase the command's errors (`wipe`), took a proof's messages for new ones (`quiet`,
+        # `noisy`), and a command that elaborates theorems with `elabCommandTopLevel` lost the first one's kernel error
+        # (`two_thms`), reported a theorem's messages before its caller's later ones (`wrap_thm`), or waited for a
+        # task its caller had not resolved yet (`wait_then_thm`). Each file got another verdict than `lean`'s.
+        linter = "import Lean\nopen Lean Elab Command\n\n"
+        quiet = (linter + "def quiet : Linter where\n  name := `quiet\n  run := fun stx => do\n"
+                 "    if (← get).messages.unreported.isEmpty then\n      logWarningAt stx \"quiet\"\n\n"
+                 "#eval addLinter quiet\n\n")
+        noisy = (linter + "def noisy : Linter where\n  name := `noisy\n  run := fun stx => do\n"
+                 "    unless (← get).messages.unreported.isEmpty do\n      logWarningAt stx \"noisy\"\n\n"
+                 "#eval addLinter noisy\n\nset_option warningAsError true\n\n")
+        traced = "theorem t : True := by\n  trace \"proof\"\n  trivial\n"
+        wrap = (linter + "elab \"wrap_thm\" : command => do\n"
+                "  elabCommandTopLevel (← `(theorem t : True := by trace \"proof\"; trivial))\n  logInfo \"after\"\n\n")
+        self.check_as_lean({
+            "wipe.lean": (self.CHEAT + "def wipe : Linter where\n  name := `wipe\n"
+                          "  run := fun _ => modify fun s => { s with messages := {} }\n\n#eval addLinter wipe\n\n"
+                          "theorem t : False := by cheat\n", False),
+            "quiet.lean": (quiet + "/-- trace: proof -/\n#guard_msgs in\n" + traced, False),
+            "noisy.lean": (noisy + traced, True),
+            "two_theorems.lean": (self.CHEAT + "elab \"two_thms\" : command => do\n"
+                                  "  elabCommandTopLevel (← `(theorem t1 : False := by cheat))\n"
+                                  "  elabCommandTopLevel (← `(theorem t2 : True := trivial))\n\ntwo_thms\n", False),
+            "nested.lean": (wrap + "/--\ninfo: after\n---\ntrace: proof\n-/\n#guard_msgs in\nwrap_thm\n", True),
+            "nested_in_order.lean": (wrap + "/--\ntrace: proof\n---\ninfo: after\n-/\n#guard_msgs in\nwrap_thm\n",
+                                     False),
+            "nested_waiting.lean": (linter + "elab \"wait_then_thm\" : command => do\n"
+                                    "  let p ← IO.Promise.new (α := Unit)\n"
+                                    "  logSnapshotTask { stx? := none, cancelTk? := none, "
+                                    "task := p.result?.map fun _ => default }\n"
+                                    "  elabCommandTopLevel (← `(theorem t : True := trivial))\n  p.resolve ()\n\n"
+                                    "wait_then_thm\n\ntheorem after : True := trivial\n", True),
+        }, "--timeout", "30")
+
+    def test_the_end_of_a_file_runs_its_module_linters_as_lean_runs_them(self):
+        # `lean` elaborates the end of a file, and `#exit`, as commands, given the commands before them, and runs the
+        # module linters there (Mathlib's `longFile` and `missingEnd` are such linters). The checker did not
+        # elaborate the end of a file and gave `#exit` no commands, so the error here went unreported.
+        module_linter = ("import Lean\nopen Lean Elab Command\n\ndef counted : ModuleLinter where\n"
+                         "  name := `counted\n  run := fun cmds => unless cmds.isEmpty do "
+                         "logError m!\"module linter saw {cmds.size} commands\"\n\n"
+                         "#eval addModuleLinter counted\n\ntheorem t : True := trivial\n")
+        self.check_as_lean({
+            "end.lean": (module_linter, False),
+            "exit.lean": (module_linter + "#exit\n", False),
+        })
+
+    def test_an_interruption_that_a_files_code_throws_is_dropped_as_lean_drops_it(self):
+        # `lean` drops an interruption that ends a proof's task, or a command (`withLoggingExceptions`), keeps what was
+        # logged before it, and goes on with the file. The checker reported such a file interrupted, whatever `lean`
+        # reports for it. The checker's own deadline still stops a check (`test_a_proof_past_its_time_is_wrong`).
+        tactic = ("import Lean\nopen Lean Elab Tactic\n\nelab \"log_then_interrupt\" : tactic => do\n"
+                  "  logError \"proof failed\"\n  throwInterruptException\n\n")
+        command = "import Lean\nopen Lean Elab Command\n\nrun_cmd (throwInterruptException : CommandElabM Unit)\n\n"
+        self.check_as_lean({
+            "proof.lean": (tactic + "theorem t : False := by log_then_interrupt\n", False),
+            "command.lean": (command + "theorem t : True := trivial\n", True),
+            "command_then_error.lean": (command + "theorem t : False := trivial\n", False),
+            "command_logged.lean": ("import Lean\nopen Lean Elab Command\n\nrun_cmd do\n"
+                                    "  logError \"before the interruption\"\n"
+                                    "  (throwInterruptException : CommandElabM Unit)\n\n"
+                                    "theorem t : True := trivial\n", False),
+        })
+        # Where a `#guard_msgs` takes the proof's error, `lean` leaves the theorem out and exits 0; the theorem never
+        # reached Lean's kernel, so the file is wrong, as one whose declaration the kernel rejected.
+        self.check_left_out("proof_guarded.lean", tactic + "/-- error: proof failed -/\n#guard_msgs in\n"
+                            "theorem t : False := by log_then_interrupt\n", "t")
+
+    def test_a_core_context_of_a_metaprograms_own_adds_declarations_as_lean_adds_them(self):
+        # Options a metaprogram makes for a `CoreM` run of its own (`CoreM.toIO`) set neither `Elab.async` nor
+        # `internal.cmdlineSnapshots`: `lean` adds and compiles there in order, and the kernel's or the compiler's
+        # error is the exception. The checker added in a task whose messages that context drops, and accepted these
+        # files, the first of which proves `False`.
+        fresh = "{ fileName := \"<fresh>\", fileMap := default } { env := ← getEnv }"
+        self.check_as_lean({
+            "fresh_kernel.lean": ("import Lean\nopen Lean Elab Command\n\nrun_cmd do\n"
+                                  "  let decl := Declaration.thmDecl { name := `bad, levelParams := [], "
+                                  "type := mkConst ``False, value := mkConst ``True.intro }\n"
+                                  f"  let (_, st) ← (addDecl decl : CoreM Unit).toIO {fresh}\n  setEnv st.env\n\n"
+                                  "theorem uses_bad : False := bad\n", False),
+            "fresh_compiler.lean": ("import Lean\nopen Lean Elab Command\n\nrun_cmd do\n"
+                                    "  let v := mkApp2 (mkConst ``Classical.choice [1]) (mkConst ``Nat) "
+                                    "(mkApp2 (mkConst ``Nonempty.intro [1]) (mkConst ``Nat) (mkNatLit 1))\n"
+                                    "  let decl := Declaration.defnDecl { name := `d, levelParams := [], "
+                                    "type := mkConst ``Nat, value := v, hints := .abbrev, safety := .safe }\n"
+                                    f"  match ← ((addAndCompile decl : CoreM Unit).toIO {fresh}).toBaseIO with\n"
+                                    "  | .ok (_, st) => setEnv st.env\n"
+                                    "  | .error e => throwError \"refused: {e}\"\n", False),
+        })
+
+    def test_a_declaration_the_kernel_rejects_makes_a_file_wrong_where_lean_reports_no_error(self):
+        # `addDecl` adds a declaration that Lean's kernel rejects as an axiom and reports the kernel's error, which
+        # `#guard_msgs` can take and a metaprogram can catch: `lean` then accepts these files, the first of which
+        # proves `False`. A file that `leaner check` accepts passed Lean's kernel in full, so these are wrong.
+        files = {
+            "guarded.lean": self.CHEAT + "/--\nerror: (kernel) declaration type mismatch, 't' has type\n  True\n"
+                            "but it is expected to have type\n  False\n-/\n#guard_msgs in\n"
+                            "theorem t : False := by cheat\n\ntheorem u : False := t\n",
+            "guarded_example.lean": self.CHEAT + "#guard_msgs (drop error) in\nexample : False := by cheat\n",
+            "caught.lean": "import Lean\nopen Lean Elab Command\n\nrun_cmd liftCoreM <| withOptions (fun _ => {}) do\n"
+                           "  try\n    addDecl <| .thmDecl { name := `bad, levelParams := [], type := mkConst ``False, "
+                           "value := mkConst ``True.intro }\n  catch _ => pure ()\n",
+        }
+        for name, text in files.items():
+            (self.dir / name).write_text(text)
+            done = subprocess.run([str(LEAN), name], cwd=self.dir, capture_output=True, text=True, env=ENV)
+            self.assertEqual(done.returncode, 0, (name, done.stdout + done.stderr))
+        done = leaner("check", "--json", *files, cwd=self.dir)
+        verdicts = {v["id"]: v for v in map(json.loads, done.stdout.splitlines())}
+        self.assertEqual(set(verdicts), set(files), done.stdout + done.stderr)
+        for name, verdict in verdicts.items():
+            self.assertFalse(verdict["ok"], (name, verdict))
+            self.assertIn("Lean's kernel rejected `", verdict["errors"][0], (name, verdict))
+
+    def test_a_linter_that_a_file_registers_does_not_run_on_the_files_after_it(self):
+        # Linters are registered in the process (`addLinter`), and a worker checks one file after another: a linter
+        # that one file registered ran on the files the same worker checked after it, and made the second file here
+        # wrong. Each file now starts with its imports' linters, as each `lean FILE` does.
+        self.check_as_lean({
+            "a_registers.lean": ("import Lean\nopen Lean Elab Command\n\ndef loud : Linter where\n  name := `loud\n"
+                                 "  run := fun stx => logErrorAt stx \"linted\"\n\n#eval addLinter loud\n", False),
+            "b_plain.lean": ("import Lean\n\ntheorem t : True := trivial\n", True),
+        }, "--jobs", "1")
 
 
 class LeanerCommands(unittest.TestCase):

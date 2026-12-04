@@ -55,19 +55,35 @@ imports are checked at the same time, each set of imports loaded by a process of
 its own, with at most `--jobs` files checked at once in all. Leaner reports a file as soon as its check ends, so the order of the
 entries can differ from run to run; the summary comes last.
 
-Two things still differ from `lean`. Leaner elaborates a file's commands one
-after another, as `lean -DElab.async=false` does, though it elaborates a theorem
-as `lean` does by default: the theorem's statement, universe levels included,
-is fixed before its proof, so a proof cannot choose a universe that the
-statement leaves open, and a `private` theorem under `set_option
-backward.privateInPublic true` in a `module` file can be used by the public
-definitions after it. `lean -DElab.async=false` allows the first and refuses the
-second. Still, the names Lean gives some auxiliary declarations and the order of
-some messages can differ from what `lean` prints, which a `#guard_msgs` notices,
-and a proof that a tactic ends by throwing Lean's interruption makes the file
-wrong, where `lean` leaves the theorem out and goes on. A declaration or `example` that Lean adds with `sorry` after an error, even one
-that a `#guard_msgs` expects or a macro writes, makes the file incomplete,
-though `lean` exits 0.
+These things still differ from `lean`:
+
+- Leaner elaborates a file's commands one after another, as `lean
+  -DElab.async=false` does, though it elaborates a theorem as `lean` does by
+  default: the theorem's statement, universe levels included, is fixed before
+  its proof, so a proof cannot choose a universe that the statement leaves
+  open, and a `private` theorem under `set_option backward.privateInPublic
+  true` in a `module` file can be used by the public definitions after it.
+  `lean -DElab.async=false` allows the first and refuses the second. Still, the
+  names Lean gives some auxiliary declarations and the order of some messages
+  can differ from what `lean` prints, which a `#guard_msgs` notices.
+- A declaration or `example` that Lean adds with `sorry` after an error, even
+  one that a `#guard_msgs` expects or a macro writes, makes the file
+  incomplete, though `lean` exits 0. One that Lean's kernel rejects makes the
+  file wrong, even when a `#guard_msgs` expects the kernel's error or a
+  metaprogram catches it: Lean then keeps the declaration as an axiom, which
+  the proofs after it can use, and `lean` exits 0. So does a theorem that Lean
+  leaves out because an exception ended its elaboration: an interruption that
+  the file's own code throws, or the maximum recursion depth or the heartbeat
+  limit reached.
+- A process checks the files given to it one after another. Each file starts
+  with the linters that its imports register, as under `lean`, but what a
+  library keeps in a reference of its own, outside Lean's environment, carries
+  over from one file to the next: Mathlib's `linter.minImports`, for one,
+  counts the imports that the files before it needed.
+- Leaner's Lean has two modules that stock Lean lacks, `Lean.Meta.SharedScope`
+  and the `Lean.Meta.AbstractMVars` it imports, and nearly every file imports
+  both, so a message that counts or lists the modules a file imports, directly
+  or not, differs from what `lean` prints.
 
 An entry starts with `✗` for a wrong proof and `!` for an incomplete one, that
 is a proof with `sorry`. Correct files are not listed. When the error has a

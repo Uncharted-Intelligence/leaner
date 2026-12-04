@@ -1127,6 +1127,8 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     (snapshotInMemory := cfg.snapshotInMemory) (headerSource? := headerSource?)
   let env := warmEnv.env
   let messages := warmEnv.messages
+  -- The linter registries as the imports left them, which `Lean.Turbo.checkFile` puts back before each file.
+  Lean.Elab.Command.Turbo.resetLinters
   -- Bake the elaboration budget into the warm state's scope, so every check
   -- inherits it without the worker having to rebuild options per request.
   -- `autoImplicit` and its relaxed form both have to be set: the relaxed one

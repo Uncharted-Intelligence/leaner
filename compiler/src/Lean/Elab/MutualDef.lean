@@ -1350,13 +1350,16 @@ this warning can be disabled with `set_option warn.classDefReducibility false`."
     if !Elab.async.get (← getOptions) then
       -- Leaner: `Turbo.inOrderAsync`. The task runs here, before the attributes: it elaborates the proof in a copy
       -- of the command's state and logs the exception that ends it. An interruption, which the task drops, ends
-      -- the command. The proof's info trees then take the place of their hole, and its messages are the task's
+      -- the command when the checker made it (its deadline or a cancellation, `Turbo.interrupted`, or its stop
+      -- mode, `stoppedMessagesRef`); one that the proof's own code threw is dropped, as `lean` drops it, and the
+      -- command goes on. The proof's info trees then take the place of their hole, and its messages are the task's
       -- snapshot, as in `lean`: they come after all of the command's own (`Command.elabCommandTopLevel`). The
       -- attributes are charged only the heartbeats the command spent before the proof, as on the main thread.
       let before ← IO.getNumHeartbeats
       let tree ← act ()
       let spent := (← IO.getNumHeartbeats) - before
-      if !(← finished.get) && (← failure.get).isNone then
+      if !(← finished.get) && (← failure.get).isNone &&
+          ((← Turbo.interrupted) != 0 || (← stoppedMessagesRef.get).isSome) then
         throwInterruptException
       if ← infoPromise.isResolved then
         if let some info := infoPromise.result?.get then
