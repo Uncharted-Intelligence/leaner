@@ -197,6 +197,19 @@ class LeanerCheck(unittest.TestCase):
         self.assertEqual(strict.returncode, 1, strict.stdout)
         self.assertIn("Unknown identifier `α`", strict.stdout)
 
+    def test_a_proof_past_its_deadline_is_reported_with_that_deadline(self):
+        # A proof stopped at its deadline was reported as taking longer than `--timeout` (60 s by default), whatever
+        # `--deadline-ms` or the proof's own `deadline_ms` had been.
+        slow = ("theorem t : True := by\n  run_tac (do for _ in [0:100] do IO.sleep 100; Lean.Core.checkSystem \"slow\""
+                " : Lean.Elab.Tactic.TacticM Unit)\n  trivial")
+        rows = [dict(id="flag", target="t", statement="True", cmd=slow),
+                dict(id="own", target="t", statement="True", cmd=slow, deadline_ms=300)]
+        (self.dir / "slow.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        done = leaner("check", "slow.jsonl", "--imports", "Lean", "--deadline-ms", "500", "--jobs", "2", cwd=self.dir)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("✗ flag: took longer than 500 ms", done.stdout)
+        self.assertIn("✗ own: took longer than 300 ms", done.stdout)
+
 
 class LeanerCommands(unittest.TestCase):
     def test_usage_errors_exit_with_two(self):

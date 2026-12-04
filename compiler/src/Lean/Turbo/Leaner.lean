@@ -100,6 +100,9 @@ private def parseSettings : List String → Settings → Except String Settings
 structure Job where
   id : String
   request : Json
+  /-- The proof's own deadline in ms (a list's `deadline_ms`), which the engine applies instead of
+  `--deadline-ms`. -/
+  deadlineMs : Option Nat := none
 
 private partial def leanFilesIn (read : IO.Ref (Std.HashSet String)) (path : System.FilePath) :
     IO (Array System.FilePath) := do
@@ -197,7 +200,7 @@ def jsonlJobs (path : String) (qualify : Bool) : IO (Array Job) := do
     let line := Json.mkObj (("id", .str id) :: fields)
     if let some why := oversizedJsonNumber? line.compress then
       throw <| IO.userError s!"{path}:{i + 1}: {why}"
-    jobs := jobs.push { id, request := line }
+    jobs := jobs.push { id, request := line, deadlineMs := (request.getObjValAs? Nat "deadline_ms").toOption }
   return jobs
 
 /-! ## Verdicts -/
@@ -219,11 +222,18 @@ private def firstError (v : Json) : String :=
   | some e => e.trimAscii.toString
   | none => "rejected"
 
-def readVerdict (line : String) (timeoutS : Nat) : Except String Verdict := do
+/-- A time limit as the report gives it: in seconds when it is whole seconds, else in milliseconds. -/
+def limitText (ms : Nat) : String :=
+  if ms % 1000 == 0 then s!"{ms / 1000} s" else s!"{ms} ms"
+
+/-- The verdict of an engine line. The engine answers `timeout` only for a proof it stopped at its deadline,
+which `deadlineMs` gives for each id: the report said `--timeout`'s seconds instead, whatever `--deadline-ms`
+or the proof's own `deadline_ms` had been. -/
+def readVerdict (line : String) (deadlineMs : String → Nat) : Except String Verdict := do
   let v ← Json.parse line
   let id ← v.getObjValAs? String "id"
   let get (key : String) := (v.getObjValAs? Bool key).toOption.getD false
-  if get "timeout" then return { id, outcome := .wrong, reason := s!"took longer than {timeoutS} s" }
+  if get "timeout" then return { id, outcome := .wrong, reason := s!"took longer than {limitText (deadlineMs id)}" }
   if !get "ok" then return { id, outcome := .wrong, reason := firstError v }
   if get "used_sorry" then return { id, outcome := .incomplete, reason := "uses sorry" }
   return { id, outcome := .correct }
@@ -266,9 +276,11 @@ def environment : IO (Array (String × Option String)) := do
     | some path => #[("LEAN_PATH", some path)]
     | none => #[]
 
+/-- A proof's deadline in ms, unless it gives its own: `--deadline-ms`, else `--timeout`. -/
+def Settings.deadline (s : Settings) : Nat := s.deadlineMs.getD (s.timeoutS * 1000)
+
 def budgetArgs (s : Settings) : Array String :=
-  let deadline := s.deadlineMs.getD (s.timeoutS * 1000)
-  #["--deadline-ms", toString deadline, "--timeout", toString (s.timeoutS + 30)]
+  #["--deadline-ms", toString s.deadline, "--timeout", toString (s.timeoutS + 30)]
     ++ (if s.strict then #["--strict"] else #[])
     ++ (if s.stopAtFirstError then #["--stop-at-first-error"] else #[])
     ++ (match s.spares with | some n => #["--spares", toString n] | none => #[])
@@ -299,13 +311,13 @@ private def lastLogLine (log : String) : String :=
   ((log.splitOn "\n").filter (!·.trimAscii.isEmpty)).getLast?.getD "the engine stopped" |>.trimAscii.toString
 
 /-- Passes each verdict on `stdout` to `report` until the engine ends, and returns the ids answered. -/
-private partial def readVerdicts (stdout : IO.FS.Handle) (timeoutS : Nat) (report : Verdict → String → IO Unit)
-    (seen : Std.HashSet String := {}) : IO (Std.HashSet String) := do
+private partial def readVerdicts (stdout : IO.FS.Handle) (deadlineMs : String → Nat)
+    (report : Verdict → String → IO Unit) (seen : Std.HashSet String := {}) : IO (Std.HashSet String) := do
   let line ← stdout.getLine
   if line.isEmpty then return seen
-  match readVerdict line timeoutS with
-  | .ok v => report v line; readVerdicts stdout timeoutS report (seen.insert v.id)
-  | .error _ => readVerdicts stdout timeoutS report seen
+  match readVerdict line deadlineMs with
+  | .ok v => report v line; readVerdicts stdout deadlineMs report (seen.insert v.id)
+  | .error _ => readVerdicts stdout deadlineMs report seen
 
 private def withTempHeaderFile (spec : HeaderSpec) (k : Option System.FilePath → IO α) : IO α := do
   match spec with
@@ -330,7 +342,9 @@ private def runPool (s : Settings) (spec : HeaderSpec) (files : Bool) (jobs : Ar
     let log ← IO.asTask child.stderr.readToEnd
     let (stdin, child) ← child.takeStdin
     send stdin jobs
-    let seen ← readVerdicts child.stdout s.timeoutS report
+    let own : Std.HashMap String Nat := jobs.foldl (init := {}) fun m j =>
+      match j.deadlineMs with | some d => m.insert j.id d | none => m
+    let seen ← readVerdicts child.stdout (fun id => own.getD id s.deadline) report
     discard child.wait
     return (seen, lastLogLine ((← IO.wait log).toOption.getD ""))
 

@@ -64,6 +64,7 @@ A proof list holds one JSON object per line:
 | `target` | required | the name of the theorem `cmd` must declare |
 | `statement` | required | the type the theorem must have, as a Lean term |
 | `header` | optional | commands to run before the statement, such as `open` or `variable` |
+| `deadline_ms` | optional | this proof's deadline in milliseconds, instead of `--deadline-ms`; `0` for none |
 
 Any other field, such as a `metadata` field of your own, is allowed and left out of the check.
 
@@ -87,7 +88,7 @@ list's path as you gave it, as in `proofs/a.jsonl:swap`.
 |---|---|---|
 | `--jobs N` | the number of hardware threads | how many proofs are checked at a time |
 | `--timeout S` | 60 | the seconds a proof may take; a proof that takes longer is wrong |
-| `--deadline-ms N` | `timeout * 1000` | cooperative wall-clock limit per proof in milliseconds (`check`, `serve`) |
+| `--deadline-ms N` | `timeout * 1000` | cooperative wall-clock limit per proof in milliseconds, unless the proof gives its own `deadline_ms`; a proof past it is wrong (`check`, `serve`) |
 | `--spares N` | `max(2, jobs / 2)` | replacement workers on crash or hard timeout (`check`, `serve`) |
 | `--strict` | off | accept only proofs that depend on Lean's three standard axioms and only state and prove theorems: `sorry`, `native_decide`, `#eval`, `run_tac`, `set_option`, search tactics such as `exact?`, and commands other than `theorem`, `lemma`, `example`, `def`, `abbrev`, `open`, `namespace`, `section`, `variable` and `universe` are refused ([the strict policy](checking.md#the-strict-policy)) |
 | `--stop-at-first-error` | off | stop checking a proof on its first error (`check`, `serve`) |
@@ -125,7 +126,7 @@ way.
 Starts a checker that keeps the imports loaded: write one JSON request per line
 on its standard input, and read one JSON verdict per line on its standard
 output, in the order the checks end. Requests have the fields of a proof list,
-plus `deadline_ms`, and the checker stops when its input closes.
+and the checker stops when its input closes.
 
 ```sh
 echo '{"id": "a", "target": "t", "statement": "1 + 1 = 2", "cmd": "theorem t : 1 + 1 = 2 := rfl"}' |
