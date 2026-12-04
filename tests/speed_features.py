@@ -2239,6 +2239,18 @@ class CancellationTests(unittest.TestCase):
             got = server.receive()
             self.assertEqual((got["id"], got["ok"], got["alternative"], len(got["errors"])), ("none", False, None, 2), got)
 
+    def test_a_cancelled_repeat_of_a_request_in_flight_is_answered_cancelled(self):
+        # A repeat of a request being checked waits for that request's verdict. Cancelled meanwhile, it was still
+        # given that verdict, `ok` and not `canceled`, though a cancelled request is answered `canceled: true`.
+        slow = "theorem proof : True := by\n  run_tac (IO.sleep 1500 : IO Unit)\n  trivial"
+        with Server("--mode", "pool", "--stream", "--spares", "0", "--jobs", "1") as server:
+            server.send(request("first", slow))
+            server.send(request("repeat", slow))
+            server.send(dict(op="cancel", id="repeat"))
+            got = {r["id"]: r for r in (server.receive(), server.receive())}
+        self.assertEqual((got["first"]["ok"], got["first"]["canceled"]), (True, False), got)
+        self.assertEqual((got["repeat"]["ok"], got["repeat"]["canceled"]), (False, True), got)
+
     def test_a_race_it_cannot_run_is_refused_under_its_own_id(self):
         # A race whose `id` was no string was checked and answered as `race-N`, a name the client never sent, where a
         # plain request is refused under its id's text; a race with an alternative that was no string said it had

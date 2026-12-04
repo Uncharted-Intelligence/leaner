@@ -1660,11 +1660,16 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
         | .ok _ => if let some q := queues[homeOf (all.get! d) % homes]? then discard <| q.send d
         | .error _ => requeue #[d]
       let dups := (dupsOf.getD k #[]) ++ streamed
+      -- A repeat cancelled while it waited is answered as cancelled, as a queued request is.
+      let mut lines := #[]
+      for d in dups do
+        let id := (all.get! d).id
+        lines := lines.push (if ← isDropped d then failJson id "canceled" (canceled := true) else withId text id)
       outLock.atomically do
         try
           let h ← IO.getStdout
           if print then h.putStrLn text
-          for d in dups do h.putStrLn (withId text (all.get! d).id)
+          for line in lines do h.putStrLn line
           h.flush
         catch e => outputGone e
       doneRef.atomically do
