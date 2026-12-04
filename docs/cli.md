@@ -65,7 +65,9 @@ These things still differ from `lean`:
   true` in a `module` file can be used by the public definitions after it.
   `lean -DElab.async=false` allows the first and refuses the second. Still, the
   names Lean gives some auxiliary declarations and the order of some messages
-  can differ from what `lean` prints, which a `#guard_msgs` notices.
+  can differ from what `lean` prints, which a `#guard_msgs` notices, and a
+  file's own code that reads the option `Elab.async` finds it off, where `lean`
+  turns it on for a file.
 - A declaration or `example` that Lean adds with `sorry` after an error, even
   one that a `#guard_msgs` expects or a macro writes, makes the file
   incomplete, though `lean` exits 0. One that Lean's kernel rejects makes the

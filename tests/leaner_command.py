@@ -812,6 +812,24 @@ class LeanerCheck(unittest.TestCase):
         verdicts = {v["id"]: v["ok"] for v in map(json.loads, done.stdout.splitlines())}
         self.assertEqual(verdicts, {name: accepted for name, (_, accepted) in files.items()}, done.stdout + done.stderr)
 
+    def test_a_files_commands_have_cancellation_tokens_of_their_own_as_in_lean(self):
+        # `lean` gives each command a cancellation token of its own (`doElab`); the checker gave none, so a command
+        # that sets its token was not interrupted, and its `#guard_msgs` took an error that `lean` reports
+        # (`guarded`), and code that looks for the token found none (`present`). A token is the command's own: the
+        # next command's is not set (`fresh`).
+        head = "import Lean\nopen Lean Elab Command\n\n"
+        self.check_as_lean({
+            "guarded.lean": (head + "/-- error: boom -/\n#guard_msgs in\nrun_cmd do\n  logError \"boom\"\n"
+                             "  if let some tk := (← read).cancelTk? then tk.set\n"
+                             "  liftCoreM Core.checkInterrupted\n", False),
+            "present.lean": (head + "run_cmd do\n  if (← read).cancelTk?.isSome then\n"
+                             "    logError \"this command has a cancellation token\"\n", False),
+            "fresh.lean": (head + "run_cmd do\n  if let some tk := (← read).cancelTk? then tk.set\n\n"
+                           "theorem t : True := trivial\n\n"
+                           "run_cmd do\n  if let some tk := (← read).cancelTk? then\n"
+                           "    if ← tk.isSet then logError \"another command set this command's token\"\n", True),
+        })
+
 
 class LeanerCommands(unittest.TestCase):
     def test_usage_errors_exit_with_two(self):

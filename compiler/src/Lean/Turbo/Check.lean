@@ -239,8 +239,11 @@ private def elaborate (cs : Command.State) (stx : Syntax) (ctx : Parser.InputCon
     let old? := (← snaps.get)[pos.byteIdx]?.bind (closestSnapshot? · ctx.inputString pos) |>.map fun dyn =>
       ⟨.missing, { stx? := none, task := .pure dyn, cancelTk? := none }⟩
     return { old?, new := ← IO.Promise.new : Language.SnapshotBundle Language.DynamicSnapshot }
+  -- A whole file's command gets a cancellation token of its own, as `lean` gives each command one (`doElab`), which
+  -- the file's code can read and set; the checker's own deadline and cancellation do not use it.
+  let cancelTk? ← if (← fileExamples.get).isSome then some <$> IO.CancelToken.new else pure none
   let context : Command.Context := {
-    fileName := ctx.fileName, fileMap := ctx.fileMap, cmdPos := pos, snap?, cancelTk? := none }
+    fileName := ctx.fileName, fileMap := ctx.fileMap, cmdPos := pos, snap?, cancelTk? }
   let outcome ← ((elabCheckedCommand stx cmds).run context |>.run cs).toIO'
   let mut moved : MessageLog := {}
   if let (some snaps, some snap) := (snaps?, snap?) then
