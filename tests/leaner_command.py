@@ -146,6 +146,20 @@ class LeanerCheck(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertEqual([json.loads(line)["id"] for line in done.stdout.splitlines()], ["linked/a.lean"])
 
+    def test_a_file_that_is_not_utf8_is_read_as_lean_reads_it(self):
+        # `lean` reads bytes that are not UTF-8 as U+FFFD; here they stand in a comment, so the file is correct.
+        # Such a file stopped the whole run (exit 2, no verdicts for the others).
+        folder = self.dir / "bytes"
+        folder.mkdir()
+        (folder / "a.lean").write_text("theorem ok1 : 1 = 1 := rfl\n")
+        (folder / "b.lean").write_text("theorem bad : 1 = 2 := rfl\n")
+        (folder / "c.lean").write_bytes(b"theorem t : 1 = 1 := rfl -- \xff\xfe are not UTF-8\n")
+        done = leaner("check", "bytes", cwd=self.dir)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        wrong = [line.split(":")[0] for line in done.stdout.splitlines() if line.startswith("✗")]
+        self.assertEqual(wrong, ["✗ bytes/b.lean"], done.stdout)
+        self.assertTrue(done.stdout.splitlines()[-1].startswith("2 of 3 correct, 1 wrong ("), done.stdout)
+
 
 class LeanerCommands(unittest.TestCase):
     def test_usage_errors_exit_with_two(self):

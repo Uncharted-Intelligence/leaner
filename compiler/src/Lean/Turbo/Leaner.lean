@@ -370,6 +370,10 @@ def output (s : Settings) (v : Verdict) (line : String) : IO Unit := do
   if s.json then IO.println (if line.isEmpty then verdictJson v else line.trimAscii.toString)
   else if v.outcome != .correct && !s.quiet then IO.println (describe v)
 
+/-- A source file's text as `lean` reads it (`Lean.Shell` decodes files the same way): bytes that are not
+UTF-8 become U+FFFD, so that a stray byte, say in a comment, does not end the whole run. -/
+@[extern "lean_decode_lossy_utf8"] private opaque decodeLossyUTF8 (a : @& ByteArray) : String
+
 /-- The `.lean` files of one input, as requests grouped by their imports, and the files that cannot be. -/
 def fileJobs (input : String) : IO (Array (HeaderSpec × Job) × Array Verdict) := do
   unless ← System.FilePath.pathExists input do
@@ -381,7 +385,7 @@ def fileJobs (input : String) : IO (Array (HeaderSpec × Job) × Array Verdict) 
   let mut failed := #[]
   for file in files do
     let id := if file.toString.startsWith "./" then file.toString.drop 2 |>.toString else file.toString
-    match ← splitHeader id (← IO.FS.readFile file) with
+    match ← splitHeader id (decodeLossyUTF8 (← IO.FS.readBinFile file)) with
     | .ok (spec, body) => jobs := jobs.push (spec, { id, request := Json.mkObj [("id", .str id), ("cmd", .str body)] })
     | .error why => failed := failed.push { id, outcome := .wrong, reason := why }
   return (jobs, failed)
