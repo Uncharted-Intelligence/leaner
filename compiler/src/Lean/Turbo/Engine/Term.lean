@@ -205,8 +205,8 @@ def checkTerm (env : Environment) (line : String) (checkAxioms : Bool := true) (
       let tK0 ← IO.monoNanosNow
       match kernelAdd env decl with
       | .error ex =>
-        let msg ← (ex.toMessageData {}).toString
-        fail id s!"kernel rejected: {msg}"
+        -- In the kernel's words, without the pretty printer: the term is the client's, and may be ill-typed.
+        fail id s!"kernel rejected: {kernelRejection ex}"
       | .ok env' =>
         let boundName := name.appendAfter "_turbo_expected"
         let bound : Declaration := if kind == "def" then

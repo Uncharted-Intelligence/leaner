@@ -291,7 +291,10 @@ server's states. `--tactic-lanes N` (up to 4) runs the candidates of
 
 - `--mode kernel` checks pre-elaborated terms in a JSON wire format against a
   trusted expected type, without the elaborator; `--mode encode` produces that
-  format.
+  format. A term the kernel rejects is answered with the kernel's reason and
+  the terms it names printed raw, at most 200 nodes each, never by Lean's
+  pretty printer, which assumes well-typed terms. The `elaborated` and `graph`
+  validators below answer the same way.
 - `--export-terms DIR` writes each accepted request's declarations and the
   trusted statement its target was bound to, and `--mode replay --export-terms
   DIR` checks them again with the kernel alone, the binding included.

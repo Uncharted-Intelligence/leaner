@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import select
 import shutil
+import struct
 import subprocess
 import tempfile
 import time
@@ -77,6 +78,64 @@ def batch(rows, *args, env=None, status=0):
                            env=dict(os.environ, LEAN_NUM_THREADS="2", **(env or {})))
         assert p.returncode == status, p.stderr + p.stdout
         return [json.loads(line) for line in p.stdout.splitlines()]
+
+
+def write_graph(directory, decls):
+    """Writes the files `--mode dag` writes (Engine/Dag.lean) for declarations given as (name, kind, levels, type,
+    value), the terms in kernel mode's wire format; only the forms the tests use."""
+    nodes, memo, names, levels, level_args = [], {}, {}, {}, []
+
+    def name(text, simple=False):
+        parts = [text] if simple else text.split(".")
+        escaped = ["".join({"\\": "\\\\", "|": "\\p", "\n": "\\n", "\r": "\\r", "\t": "\\t"}.get(c, c) for c in p)
+                   for p in parts]
+        return names.setdefault("A" + "".join("|s" + p for p in escaped), len(names))
+
+    def level(l):
+        def text(l):
+            return {"zero": lambda: "0", "succ": lambda: f"S({text(l[1])})",
+                    "param": lambda: f"Q({name(l[1], simple=True)})"}[l[0]]()
+        return levels.setdefault(text(l), len(levels))
+
+    def node(tag, a=0, b=0, ival=0, name_=0, lofs=0, lcnt=0, bi=0):
+        nodes.append((tag, a, b, 0, ival, name_, lofs, lcnt, bi, 0))
+        return len(nodes) - 1
+
+    def term(e):
+        key = json.dumps(e)
+        if key not in memo:
+            tag = e[0]
+            if tag == "bvar":
+                memo[key] = node(0, ival=e[1])
+            elif tag == "sort":
+                memo[key] = node(1, ival=level(e[1]))
+            elif tag == "const":
+                args = [level(l) for l in e[2]]
+                level_args.extend(args)
+                memo[key] = node(2, name_=name(e[1]), lofs=len(level_args) - len(args), lcnt=len(args))
+            elif tag == "app":
+                memo[key] = node(3, a=term(e[1]), b=term(e[2]))
+            elif tag in ("lam", "forall"):
+                binder = {"default": 0, "implicit": 1, "strictImplicit": 2, "instImplicit": 3}[e[4]]
+                memo[key] = node(4 if tag == "lam" else 5, a=term(e[2]), b=term(e[3]), name_=name(e[1], simple=True),
+                                 bi=binder)
+            else:
+                assert e[:2] == ["lit", "str"], e
+                memo[key] = node(7, ival=-2, name_=name(e[2], simple=True))
+        return memo[key]
+
+    rows = []
+    for decl_name, kind, decl_levels, type_, value in decls:
+        t, v = term(type_), term(value)
+        level_names = ",".join(str(name(l, simple=True)) for l in decl_levels)
+        rows.append(f"{decl_name}\t{kind}\t{','.join(decl_levels)}\t{t}\t{v}\t{name(decl_name)}\t{level_names}\n")
+    path = Path(directory)
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "nodes.bin").write_bytes(b"".join(struct.pack("<10i", *n) for n in nodes))
+    (path / "names.enc.tsv").write_text("".join(n + "\n" for n in names))
+    (path / "levels.tsv").write_text("".join(l + "\n" for l in levels))
+    (path / "levelargs.tsv").write_text("".join(f"{a}\n" for a in level_args))
+    (path / "decls.tsv").write_text("".join(rows))
 
 
 class SpeedFeatures(unittest.TestCase):
@@ -314,6 +373,78 @@ class SpeedFeatures(unittest.TestCase):
             self.assertEqual({i: r["ok"] for i, r in got.items()},
                              {"given": True, "req-1": True, "req-2": True, "7": False}, flags)
             self.assertIn("`id`", got["7"]["error"], (flags, got["7"]))
+
+    def test_a_term_the_kernel_rejects_is_described_without_the_pretty_printer(self):
+        # Kernel mode, the `elaborated` validator and graph replay check terms a client wrote. A rejection named
+        # its terms with Lean's pretty printer, which assumes well-typed terms: on this one, a `match` application
+        # whose last alternative is a string, it panicked (index out of bounds), and under LEAN_ABORT_ON_PANIC the
+        # validator ended and the pool's worker died, so the valid term after it went unanswered.
+        u = ["param", "u"]
+
+        def const(name, *levels):
+            return ["const", name, list(levels)]
+
+        def app(f, *args):
+            for a in args:
+                f = ["app", f, a]
+            return f
+
+        def option(t):
+            return app(const("Option", u), t)
+
+        def list_of(t):
+            return app(const("List", u), t)
+
+        sort = ["sort", ["succ", u]]
+        type_ = ["forall", "α", sort, ["forall", "x", option(["bvar", 0]), list_of(["bvar", 1]), "default"], "implicit"]
+        value = ["lam", "α", sort, ["lam", "x", option(["bvar", 0]), app(
+            const("Option.instDecidableEq.match_1", u, ["succ", u]), ["bvar", 1],
+            ["lam", "y", option(["bvar", 1]), list_of(["bvar", 2]), "default"], ["bvar", 0],
+            ["lam", "_", const("Unit"), app(const("List.nil", u), ["bvar", 2]), "default"],
+            ["lit", "str", "s"]), "default"], "implicit"]
+        good = dict(kind="theorem", levels=[], type=const("True"), value=const("True.intro"), expected_type=const("True"))
+        rows = [dict(good, id="before", name="before"),
+                dict(id="bad", name="bad", kind="def", levels=["u"], type=type_, value=value, expected_type=type_),
+                dict(good, id="after", name="after")]
+        lines = "".join(json.dumps(r) + "\n" for r in rows)
+        env = dict(os.environ, LEAN_NUM_THREADS="2", LEAN_ABORT_ON_PANIC="1")
+
+        def described(error, where):
+            # The kernel's words, with the terms printed raw: the string stands where an alternative belongs.
+            self.assertIn("(kernel) application type mismatch", error, where)
+            self.assertIn('"s"', error, where)
+            self.assertIn("argument has type\n  String", error, where)
+            self.assertNotIn("failed to pretty print", error, where)
+
+        # One worker and no spare: a worker that dies leaves the requests after it unanswered.
+        for flags in ((), ("--stream",)):
+            with tempfile.TemporaryDirectory(prefix="leaner-kernel-") as scratch:
+                p = subprocess.run([LEAN, "-j2", "--turbo", "--mode", "kernel", "--imports", "Lean", "--jobs", "1",
+                                    "--spares", "0", "--scratch", scratch, *flags], input=lines, text=True,
+                                   capture_output=True, timeout=60, env=env)
+            where = (flags, p.stderr[-800:])
+            self.assertNotIn("index out of bounds", p.stderr, where)
+            self.assertEqual(p.returncode, 0, where)
+            got = {r["id"]: r for r in map(json.loads, p.stdout.splitlines())}
+            self.assertEqual({i: r["ok"] for i, r in got.items()}, {"before": True, "bad": False, "after": True}, where)
+            described(got["bad"]["error"], where)
+        p = subprocess.run([LEAN, "-j2", "--turbo", "elaborated", "--imports", "Lean"], input=lines, text=True,
+                           capture_output=True, timeout=60, env=env)
+        self.assertNotIn("index out of bounds", p.stderr, "elaborated")
+        self.assertEqual(p.returncode, 1, p.stderr[-800:])
+        got = [json.loads(line) for line in p.stdout.splitlines()]
+        self.assertEqual([r["ok"] for r in got], [True, False, True], got)
+        described(got[1]["error"], "elaborated")
+        # Graph replay rebuilds the same term from a graph, as a value for `Option.toList`.
+        with tempfile.TemporaryDirectory(prefix="leaner-graph-") as directory:
+            write_graph(directory, [("Option.toList", "def", ["u"], type_, value)])
+            p = subprocess.run([LEAN, "--turbo", "graph", "--imports", "Lean", "--graph", directory,
+                                "--suffix", "_turbo_test"], capture_output=True, text=True, timeout=60, env=env)
+        self.assertNotIn("index out of bounds", p.stderr, "graph")
+        self.assertEqual(p.returncode, 1, p.stderr[-800:])
+        got = [json.loads(line) for line in p.stdout.splitlines()]
+        self.assertEqual([r["ok"] for r in got], [False], got)
+        described(got[0]["error"], "graph")
 
     def test_phase_timings_measure_header_and_candidate_separately(self):
         sleep = "run_cmd do Lean.Elab.Command.liftIO (IO.sleep 40)\n"
