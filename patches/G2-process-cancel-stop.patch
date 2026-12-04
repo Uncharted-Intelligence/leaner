@@ -26,8 +26,29 @@ index 4cd586b..f3c1f27 100644
  /--
  `withImplicit tacs` executes `tacs` using the `.implicit` transparency setting.
  In this setting only definitions tagged as `[reducible]`, `[instance_reducible]` or
+diff --git a/src/Lean/AddDecl.lean b/src/Lean/AddDecl.lean
+index 512ba0f..cdca835 100644
+--- a/src/Lean/AddDecl.lean
++++ b/src/Lean/AddDecl.lean
+@@ -174,6 +174,16 @@ private def addDeclCore (decl : Declaration) (forceExpose : Bool) : CoreM Unit :
+     -- users should not worry about and other callers can add a separate task with ranges
+     -- themselves, see `MutualDef`.
+     Core.logSnapshotTask { stx? := none, reportingRange := .skip, task := t, cancelTk? := cancelTk }
++  else if ← Turbo.inOrderAsync (← getOptions) then
++    -- Leaner: `Turbo.inOrderAsync`. The task above, run here at once: the name generators fork for it, its
++    -- messages are its snapshot, after the command's own, an exception in it is logged there and does not end the
++    -- command, and its heartbeats are not the command's, as on `lean`'s main thread.
++    let cancelTk ← IO.CancelToken.new
++    let checkAct ← Core.wrapAsyncAsSnapshot (cancelTk? := cancelTk) fun _ => doAddAndCommit
++    let heartbeats ← IO.getNumHeartbeats
++    let tree ← checkAct env.checked.get
++    IO.setNumHeartbeats heartbeats
++    Core.logSnapshotTask { stx? := none, reportingRange := .skip, task := .pure tree, cancelTk? := cancelTk }
+   else
+     try
+       doAddAndCommit
 diff --git a/src/Lean/CoreM.lean b/src/Lean/CoreM.lean
-index ce7c637..4a0a009 100644
+index ce7c637..45642d3 100644
 --- a/src/Lean/CoreM.lean
 +++ b/src/Lean/CoreM.lean
 @@ -2,6 +2,7 @@
@@ -38,7 +59,7 @@ index ce7c637..4a0a009 100644
  -/
  module
  
-@@ -15,6 +16,120 @@ import Lean.Compiler.NoncomputableAttr
+@@ -15,6 +16,123 @@ import Lean.Compiler.NoncomputableAttr
  public section
  
  namespace Lean
@@ -148,10 +169,13 @@ index ce7c637..4a0a009 100644
 +run on this thread before the theorem's attributes are applied: in a copy of the command's state, with the
 +exception that ends the proof logged as `lean` logs it, except an interruption, which ends the command. The
 +proof's info trees then take the place of their hole, and its messages are the task's snapshot, as in `lean`.
-+The attributes are not charged the proof's heartbeats. Where `lean` would run a command's linters in a task
-+that waits for its snapshot tasks, the checker runs them in order once it has waited for those tasks and moved
-+their messages into the command's log, after its own (`Elab.Command.elabCommandTopLevel`): the linters and
-+the reports see what they see in `lean`, in its order.
++The attributes are not charged the proof's heartbeats. Every declaration is added and compiled by the task
++`lean` starts for it (`addDecl`, `compileDecls`), run at once: the name generators fork for it, so the names
++generated after it are `lean`'s, and its messages, an error that ends it included, are its snapshot, as in
++`lean`. Where `lean` would run a command's linters in a task that waits for its snapshot tasks, the checker
++runs them in order once it has waited for those tasks and moved their messages into the command's log, after
++its own (`Elab.Command.elabCommandTopLevel`): the linters and the reports see what they see in `lean`, in its
++order.
 +-/
 +def inOrderAsync (opts : Options) : IO Bool :=
 +  return !opts.contains `Elab.async && (← fileExamples.get).isSome
@@ -159,7 +183,7 @@ index ce7c637..4a0a009 100644
  register_builtin_option diagnostics : Bool := {
    defValue := false
    descr    := "collect diagnostic information"
-@@ -386,10 +501,16 @@ structure SavedState extends State where
+@@ -386,10 +504,16 @@ structure SavedState extends State where
    passedHeartbeats : Nat
  deriving Nonempty
  
@@ -177,7 +201,7 @@ index ce7c637..4a0a009 100644
  /--
  Incremental reuse primitive: if `reusableResult?` is `none`, runs `act` and returns its result
  together with the saved monadic state after `act` including the heartbeats used by it. If
-@@ -478,6 +599,8 @@ heartbeat tracking (e.g. `SynthInstance`).
+@@ -478,6 +602,8 @@ heartbeat tracking (e.g. `SynthInstance`).
    if let some tk := (← read).cancelTk? then
      if (← tk.isSet) then
        throwInterruptException
@@ -186,6 +210,30 @@ index ce7c637..4a0a009 100644
  
  /-- withIncRecDepth for a monad `m` such that `[MonadControlT CoreM n]`.
  Also checks for cancellation, so that recursive elaboration functions
+@@ -743,7 +869,9 @@ private def compileDeclsImpl (declNames : Array Name) : CoreM Unit := do
+ -- `ref?` is used for error reporting if available
+ def compileDecls (decls : Array Name) (logErrors := true) : CoreM Unit := do
+   let env ← getEnv
+-  if !Elab.async.get (← getOptions) then
++  -- Leaner: `Turbo.inOrderAsync`: the task below, run at once, as in `addDecl`.
++  let inOrder ← if Elab.async.get (← getOptions) then pure false else Turbo.inOrderAsync (← getOptions)
++  if !Elab.async.get (← getOptions) && !inOrder then
+     let _ ← traceBlock "compiler env" (← getEnv).checked
+     doCompile
+     return
+@@ -757,6 +885,12 @@ def compileDecls (decls : Array Name) (logErrors := true) : CoreM Unit := do
+       doCompile
+     finally
+       res.commitChecked (← getEnv)
++  if inOrder then
++    let heartbeats ← IO.getNumHeartbeats
++    let tree ← checkAct env.checked.get
++    IO.setNumHeartbeats heartbeats
++    Core.logSnapshotTask { stx? := none, reportingRange := .skip, task := .pure tree, cancelTk? := cancelTk }
++    return
+   let t ← BaseIO.mapTask checkAct env.checked
+   -- Do not display reporting range; most uses of `addDecl` are for registering auxiliary decls
+   -- users should not worry about and other callers can add a separate task with ranges
 diff --git a/src/Lean/Elab/Command.lean b/src/Lean/Elab/Command.lean
 index d1bb776..10a9d28 100644
 --- a/src/Lean/Elab/Command.lean

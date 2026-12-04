@@ -174,6 +174,16 @@ private def addDeclCore (decl : Declaration) (forceExpose : Bool) : CoreM Unit :
     -- users should not worry about and other callers can add a separate task with ranges
     -- themselves, see `MutualDef`.
     Core.logSnapshotTask { stx? := none, reportingRange := .skip, task := t, cancelTk? := cancelTk }
+  else if ← Turbo.inOrderAsync (← getOptions) then
+    -- Leaner: `Turbo.inOrderAsync`. The task above, run here at once: the name generators fork for it, its
+    -- messages are its snapshot, after the command's own, an exception in it is logged there and does not end the
+    -- command, and its heartbeats are not the command's, as on `lean`'s main thread.
+    let cancelTk ← IO.CancelToken.new
+    let checkAct ← Core.wrapAsyncAsSnapshot (cancelTk? := cancelTk) fun _ => doAddAndCommit
+    let heartbeats ← IO.getNumHeartbeats
+    let tree ← checkAct env.checked.get
+    IO.setNumHeartbeats heartbeats
+    Core.logSnapshotTask { stx? := none, reportingRange := .skip, task := .pure tree, cancelTk? := cancelTk }
   else
     try
       doAddAndCommit

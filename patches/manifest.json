@@ -163,6 +163,7 @@
         "src/runtime/interrupt.cpp",
         "src/runtime/process.cpp",
         "src/Init/Tactics.lean",
+        "src/Lean/AddDecl.lean",
         "src/Lean/CoreM.lean",
         "src/Lean/Elab/Command.lean",
         "src/Lean/Elab/SyntheticMVars.lean",

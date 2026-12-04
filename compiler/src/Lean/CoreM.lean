@@ -122,10 +122,13 @@ exported under the command's `backward.privateInPublic`. Its proof is elaborated
 run on this thread before the theorem's attributes are applied: in a copy of the command's state, with the
 exception that ends the proof logged as `lean` logs it, except an interruption, which ends the command. The
 proof's info trees then take the place of their hole, and its messages are the task's snapshot, as in `lean`.
-The attributes are not charged the proof's heartbeats. Where `lean` would run a command's linters in a task
-that waits for its snapshot tasks, the checker runs them in order once it has waited for those tasks and moved
-their messages into the command's log, after its own (`Elab.Command.elabCommandTopLevel`): the linters and
-the reports see what they see in `lean`, in its order.
+The attributes are not charged the proof's heartbeats. Every declaration is added and compiled by the task
+`lean` starts for it (`addDecl`, `compileDecls`), run at once: the name generators fork for it, so the names
+generated after it are `lean`'s, and its messages, an error that ends it included, are its snapshot, as in
+`lean`. Where `lean` would run a command's linters in a task that waits for its snapshot tasks, the checker
+runs them in order once it has waited for those tasks and moved their messages into the command's log, after
+its own (`Elab.Command.elabCommandTopLevel`): the linters and the reports see what they see in `lean`, in its
+order.
 -/
 def inOrderAsync (opts : Options) : IO Bool :=
   return !opts.contains `Elab.async && (← fileExamples.get).isSome
@@ -866,7 +869,9 @@ private def compileDeclsImpl (declNames : Array Name) : CoreM Unit := do
 -- `ref?` is used for error reporting if available
 def compileDecls (decls : Array Name) (logErrors := true) : CoreM Unit := do
   let env ← getEnv
-  if !Elab.async.get (← getOptions) then
+  -- Leaner: `Turbo.inOrderAsync`: the task below, run at once, as in `addDecl`.
+  let inOrder ← if Elab.async.get (← getOptions) then pure false else Turbo.inOrderAsync (← getOptions)
+  if !Elab.async.get (← getOptions) && !inOrder then
     let _ ← traceBlock "compiler env" (← getEnv).checked
     doCompile
     return
@@ -880,6 +885,12 @@ def compileDecls (decls : Array Name) (logErrors := true) : CoreM Unit := do
       doCompile
     finally
       res.commitChecked (← getEnv)
+  if inOrder then
+    let heartbeats ← IO.getNumHeartbeats
+    let tree ← checkAct env.checked.get
+    IO.setNumHeartbeats heartbeats
+    Core.logSnapshotTask { stx? := none, reportingRange := .skip, task := .pure tree, cancelTk? := cancelTk }
+    return
   let t ← BaseIO.mapTask checkAct env.checked
   -- Do not display reporting range; most uses of `addDecl` are for registering auxiliary decls
   -- users should not worry about and other callers can add a separate task with ranges

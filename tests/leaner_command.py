@@ -494,6 +494,37 @@ class LeanerCheck(unittest.TestCase):
                            "(x : Nat) : False := by exact missing\n", True),
         })
 
+    def test_declarations_are_added_and_compiled_as_lean_adds_them(self):
+        # `lean` adds and compiles each declaration in a task (`addDecl`, `compileDecls`), which forks the name
+        # generators and keeps its messages in its snapshot, after the command's own; an error in it is logged there
+        # and does not end the command. The checker added and compiled in order, with neither: an `#eval!` printed
+        # its value after the warning about `sorry`, names generated after a declaration was added got other numbers,
+        # and a definition that cannot be compiled lost its `@[simp]` attribute. Each file here got the other
+        # verdict from `lean`'s.
+        def guarded(messages, command):
+            return "/--\n" + "\n---\n".join(messages) + "\n-/\n#guard_msgs in\n" + command
+        evaluated = "def f (n : Nat) (_h : n > 0) : Nat := n\n\n"
+        names = ("import Lean\nopen Lean Elab Tactic\n\n"
+                 "elab \"aux_name\" : tactic => do\n  let n ← mkAuxDeclName `extracted\n"
+                 "  withoutModifyingEnv <| withoutModifyingState do\n"
+                 "    addAndCompile <| .axiomDecl { name := n, levelParams := [], type := mkConst ``True, "
+                 "isUnsafe := false }\n  logInfo m!\"{n}\"\n\n")
+        theorem = ("theorem t : True ∧ True := by\n  have h1 : True := by\n    aux_name\n    trivial\n"
+                   "  have h2 : True := by\n    aux_name\n    trivial\n  exact ⟨h1, h2⟩\n")
+        self.check_as_lean({
+            "eval_sorry.lean": (evaluated + guarded(["info: 1", "warning: declaration uses `sorry`"],
+                                                    "#eval! f 1 sorry\n"), True),
+            "eval_sorry_first.lean": (evaluated + guarded(["warning: declaration uses `sorry`", "info: 1"],
+                                                          "#eval! f 1 sorry\n"), False),
+            "names.lean": (names + guarded(["info: t.extracted_1_1", "info: t.extracted_1_3"], theorem), True),
+            "names_in_order.lean": (names + guarded(["info: t.extracted_1_1", "info: t.extracted_1_1"], theorem),
+                                    False),
+            "compile_error.lean": (guarded(["error: `Classical.choice` not supported by code generator; consider "
+                                            "marking definition as `noncomputable`"],
+                                           "@[simp] def d : Nat := Classical.choice ⟨1⟩\n\n") +
+                                   "example : d = Classical.choice ⟨1⟩ := by simp\n", True),
+        })
+
 
 class LeanerCommands(unittest.TestCase):
     def test_usage_errors_exit_with_two(self):
