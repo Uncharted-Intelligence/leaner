@@ -33,7 +33,7 @@ Each argument is one of:
   Lean accepts it. `--strict` refuses both: use it for files you did not write.
 - **a folder**: every `.lean` file in it and in its subfolders, in name order.
   Files and folders whose names start with a dot, such as `.lake` and `.git`,
-  are skipped.
+  are skipped, and a folder that a link leads back to is read once.
 - **a `.jsonl` file**: a list of proofs, one JSON object per line, each with the
   statement it must prove (see below).
 

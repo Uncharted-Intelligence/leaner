@@ -134,6 +134,18 @@ class LeanerCheck(unittest.TestCase):
         self.assertEqual((refused.returncode, refused.stdout), (2, ""), refused.stdout + refused.stderr)
         self.assertIn("deadline.jsonl:1:", refused.stderr)
 
+    def test_a_folder_reached_again_through_a_link_is_read_once(self):
+        # A link back to a folder already being read (`self` -> `.`, `sub/back` -> `..`) listed its files again
+        # under every path that reaches them: one loop gave the same file dozens of times, two never ended.
+        folder = self.dir / "linked"
+        (folder / "sub").mkdir(parents=True)
+        (folder / "a.lean").write_text("theorem t : 1 = 1 := rfl\n")
+        os.symlink(".", folder / "self")
+        os.symlink("..", folder / "sub" / "back")
+        done = leaner("check", "linked", "--json", cwd=self.dir, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual([json.loads(line)["id"] for line in done.stdout.splitlines()], ["linked/a.lean"])
+
 
 class LeanerCommands(unittest.TestCase):
     def test_usage_errors_exit_with_two(self):

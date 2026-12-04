@@ -101,17 +101,26 @@ structure Job where
   id : String
   request : Json
 
-/-- The `.lean` files at `path`: the file itself, or those of a directory and its subdirectories, in
-name order. Files and directories whose names start with `.`, such as Lake's `.lake`, are skipped. -/
-partial def leanFiles (path : System.FilePath) : IO (Array System.FilePath) := do
+private partial def leanFilesIn (read : IO.Ref (Std.HashSet String)) (path : System.FilePath) :
+    IO (Array System.FilePath) := do
   unless ← path.isDir do
     return if path.extension == some "lean" then #[path] else #[]
+  let real := (← IO.FS.realPath path).toString
+  if (← read.get).contains real then return #[]
+  read.modify (·.insert real)
   let entries := (← path.readDir).qsort (·.fileName < ·.fileName)
   let mut found := #[]
   for entry in entries do
     unless entry.fileName.startsWith "." do
-      found := found ++ (← leanFiles entry.path)
+      found := found ++ (← leanFilesIn read entry.path)
   return found
+
+/-- The `.lean` files at `path`: the file itself, or those of a directory and its subdirectories, in
+name order. Files and directories whose names start with `.`, such as Lake's `.lake`, are skipped. A
+directory is read once, however many paths lead to it: a symbolic link to the directory itself or to one
+above it listed every file again on each turn of the loop, and two such links never ended. -/
+def leanFiles (path : System.FilePath) : IO (Array System.FilePath) := do
+  leanFilesIn (← IO.mkRef {}) path
 
 /-- How a group of files or proof lists imports its environment: either a comma-separated list of
 modules (legacy files and proof lists) or a canonical Lean `module` header. -/
