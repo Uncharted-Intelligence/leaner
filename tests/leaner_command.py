@@ -714,10 +714,9 @@ class LeanerCheck(unittest.TestCase):
     def test_a_file_that_turns_off_leans_snapshot_option_is_checked_as_lean_checks_it(self):
         # The checker elaborated a whole file as `lean` does (linters on a copy of the command's state, a theorem's
         # messages kept in its task) only in options with `internal.cmdlineSnapshots` on, which it sets for a file as
-        # `lean` does. A file can turn that option off, which in `lean` changes only what its snapshots keep: the
-        # checker then ran the linters on the command's own state and lost a nested theorem's errors, and accepted
-        # these files, which `lean` rejects. It now takes that path wherever the option is set, whatever its value: a
-        # file can turn it off but not unset it, and `#where` then shows what it shows in `lean`.
+        # `lean` does. A file can turn that option off: the checker then ran the linters on the command's own state
+        # and lost a nested theorem's errors, and accepted these files, which `lean` rejects. It now takes that path
+        # wherever `Elab.async` is on, as `lean` does, and `#where` shows what it shows in `lean`.
         head = "import Lean\nopen Lean Elab Command Tactic\n\n"
         off = "set_option internal.cmdlineSnapshots false\n\n"
         wipe = ("def wipe : Linter where\n  name := `wipe\n"
@@ -740,6 +739,46 @@ class LeanerCheck(unittest.TestCase):
                            "theorem t : True := by\n  trace \"proof\"\n  trivial\n", False),
             "where_off.lean": (off + "/-- info: -- In root namespace with initial scope -/\n#guard_msgs in #where\n\n"
                                "theorem t : True := trivial\n", True),
+        })
+
+    def test_a_file_that_erases_leans_options_is_checked_as_lean_checks_it(self):
+        # The checker took `lean`'s path where a file's options held `internal.cmdlineSnapshots` and not
+        # `Elab.async`, which it erased itself. A file can erase an option from its scope (a metaprogram, Mathlib's
+        # `unset_option`): erasing `internal.cmdlineSnapshots` took the checker off that path, where `lean` stays
+        # on it, and erasing `Elab.async` makes `lean` elaborate synchronously while the checker stayed on it. It
+        # accepted the files that `lean` rejects here and rejected `async_wipe.lean`. It now turns `Elab.async` on
+        # for a file, as `lean` does, takes that path wherever the option is on, and a file's code that reads the
+        # option finds it on, as in `lean` (`async_read.lean`).
+        head = "import Lean\nopen Lean Elab Command Tactic\n\n"
+        unset = ("elab \"unset_option \" opt:ident : command => do\n"
+                 "  modifyScope fun scope => { scope with opts := scope.opts.erase opt.getId.eraseMacroScopes }\n\n")
+        wipe = ("def wipe : Linter where\n  name := `wipe\n"
+                "  run := fun _ => modify fun s => { s with messages := {} }\n\n#eval addLinter wipe\n\n")
+        universe = ("variable (α : Type _)\n\ntheorem foo (x : α) : True := by\n"
+                    "  have h : (α : Type) = α := rfl\n  trivial\n")
+        compile = ("import Lean\nopen Lean Elab Command Term Meta\n\n"
+                   "elab \"add_quietly\" : command => liftTermElabM do\n"
+                   "  withOptions (fun o => o.erase `internal.cmdlineSnapshots) do\n"
+                   "    let value := mkApp2 (mkConst ``Classical.choice [1]) (mkConst ``Nat)\n"
+                   "      (mkApp2 (mkConst ``Nonempty.intro [1]) (mkConst ``Nat) (mkNatLit 0))\n"
+                   "    let decl := Declaration.defnDecl {\n"
+                   "      name := `f, levelParams := [], type := mkConst ``Nat, value, hints := .abbrev, "
+                   "safety := .safe }\n"
+                   "    try addAndCompile decl catch _ => pure ()\n\nadd_quietly\n")
+        private = ("module\n\npublic meta import Lean\n\nopen Lean Elab Command\n\n" + unset +
+                   "unset_option Elab.async\n\n@[expose] public section\n\n"
+                   "set_option backward.privateInPublic true in\nprivate theorem Foo.inj : True := trivial\n\n"
+                   "set_option backward.privateInPublic true in\nset_option backward.privateInPublic.warn false in\n"
+                   "def Foo.bar : PLift True := ⟨inj⟩\n")
+        self.check_as_lean({
+            "cmdline_wipe.lean": (head + unset + wipe + "unset_option internal.cmdlineSnapshots\n\n#check (1 : String)\n",
+                                  False),
+            "cmdline_universe.lean": (head + unset + "unset_option internal.cmdlineSnapshots\n\n" + universe, False),
+            "cmdline_compile.lean": (compile, False),
+            "async_wipe.lean": (head + unset + wipe + "unset_option Elab.async\n\n#check (1 : String)\n", True),
+            "async_private.lean": (private, False),
+            "async_read.lean": (head + "run_cmd do\n  unless Elab.async.get (← getOptions) do\n"
+                                "    logError \"Elab.async is off\"\n", True),
         })
 
     LATE = ("elab \"outer\" : command => do\n  let p ← IO.Promise.new (α := Unit)\n"

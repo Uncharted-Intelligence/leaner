@@ -42,7 +42,7 @@ index a996313..821ec7f 100644
      for binder in binders do
        let varUIds ← (← getBracketedBinderIds binder) |>.mapM (withFreshMacroScope ∘ MonadQuotation.addMacroScope)
 diff --git a/src/Lean/Elab/MutualDef.lean b/src/Lean/Elab/MutualDef.lean
-index 81f3d84..34369ed 100644
+index 81f3d84..6a086e7 100644
 --- a/src/Lean/Elab/MutualDef.lean
 +++ b/src/Lean/Elab/MutualDef.lean
 @@ -2,6 +2,7 @@
@@ -82,15 +82,6 @@ index 81f3d84..34369ed 100644
    else
      go
  where
-@@ -1234,7 +1244,7 @@ where
-             setReducibilityStatus header.declName .instanceReducible
- 
-     if let (#[view], #[declId]) := (views, expandedDeclIds) then
--      if Elab.async.get (← getOptions) && view.kind.isTheorem &&
-+      if (Elab.async.get (← getOptions) || (← Turbo.inOrderAsync (← getOptions))) && view.kind.isTheorem &&
-           !deprecated.oldSectionVars.get (← getOptions) &&
-           -- holes in theorem types is not a fatal error, but it does make parallelism impossible
-           !headers[0]!.type.hasMVar then
 @@ -1310,6 +1320,12 @@ this warning can be disabled with `set_option warn.classDefReducibility false`."
        lazyAssignment := s.lazyAssignment.insert infoHole <| infoPromise.resultD default
      }
@@ -117,7 +108,7 @@ index 81f3d84..34369ed 100644
        async.commitConst (← getEnv)
        processDeriving #[header]
        async.commitCheckEnv (← getEnv)
-+    if !Elab.async.get (← getOptions) then
++    if ← Turbo.inOrderAsync (← getOptions) then
 +      -- Leaner: `Turbo.inOrderAsync`. The task runs here, before the attributes: it elaborates the proof in a copy
 +      -- of the command's state and logs the exception that ends it. An interruption, which the task drops, ends
 +      -- the command when the checker made it (its deadline or a cancellation, `Turbo.interrupted`, or its stop

@@ -1,5 +1,5 @@
 diff --git a/src/Lean/Elab/Command.lean b/src/Lean/Elab/Command.lean
-index 112bf06..245ab3d 100644
+index 112bf06..870a71c 100644
 --- a/src/Lean/Elab/Command.lean
 +++ b/src/Lean/Elab/Command.lean
 @@ -2,6 +2,7 @@
@@ -73,13 +73,13 @@ index 112bf06..245ab3d 100644
 +the outermost `elabCommandTopLevel` waits for that task: run at once, they would miss the messages of the task that
 +has not ended, as they would never end if they waited for it. -/
 +private def Turbo.lintLater : CommandElabM Bool := do
-+  if Elab.async.get (← getOptions) || !(← Turbo.inOrderAsync (← getOptions)) then return false
++  if !(← Turbo.inOrderAsync (← getOptions)) then return false
 +  return !(← Turbo.allEnded (.mk { diagnostics := .empty } (← get).snapshotTasks))
 +
  open Language in
  def runLintersAsync (stx : Syntax) (cmds : Array Syntax) : CommandElabM Unit := do
 -  if !Elab.async.get (← getOptions) then
-+  if !Elab.async.get (← getOptions) && !(← Turbo.lintLater) then
++  if (!Elab.async.get (← getOptions) || (← Turbo.inOrderAsync (← getOptions))) && !(← Turbo.lintLater) then
 +    if ← Turbo.inOrderAsync (← getOptions) then
 +      -- Leaner: the task below, run at once: the linters run on a copy of the command's state whose log is
 +      -- `Turbo.linterLog`, and only what they log, and their traces, is reported, after the command's messages.

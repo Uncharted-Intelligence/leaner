@@ -1244,7 +1244,7 @@ where
             setReducibilityStatus header.declName .instanceReducible
 
     if let (#[view], #[declId]) := (views, expandedDeclIds) then
-      if (Elab.async.get (← getOptions) || (← Turbo.inOrderAsync (← getOptions))) && view.kind.isTheorem &&
+      if Elab.async.get (← getOptions) && view.kind.isTheorem &&
           !deprecated.oldSectionVars.get (← getOptions) &&
           -- holes in theorem types is not a fatal error, but it does make parallelism impossible
           !headers[0]!.type.hasMVar then
@@ -1347,7 +1347,7 @@ this warning can be disabled with `set_option warn.classDefReducibility false`."
       async.commitConst (← getEnv)
       processDeriving #[header]
       async.commitCheckEnv (← getEnv)
-    if !Elab.async.get (← getOptions) then
+    if ← Turbo.inOrderAsync (← getOptions) then
       -- Leaner: `Turbo.inOrderAsync`. The task runs here, before the attributes: it elaborates the proof in a copy
       -- of the command's state and logs the exception that ends it. An interruption, which the task drops, ends
       -- the command when the checker made it (its deadline or a cancellation, `Turbo.interrupted`, or its stop

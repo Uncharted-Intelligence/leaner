@@ -1435,14 +1435,14 @@ def check (base : Command.State) (req : Request) (rl : Bool)
     elapsedMs := elapsed, msElab := elaboration, msDecls := decls, msAxioms := axioms,
     msSetup := elapsed - elaboration - decls - axioms, heartbeats := ← charged.get }
 
-/-- `cs` as `lean` runs a file: with Lean's own kernel check of every declaration on, `Elab.async` set only
-where the file sets it, and `internal.cmdlineSnapshots` on, as `lean` sets it for a file (`runFrontend`), which
-`#where` shows. Unset, every reader of `Elab.async` takes it as off and elaborates in order, while a theorem is
-elaborated as `lean` elaborates it with the option on (`Lean.Turbo.inOrderAsync`, which needs
-`internal.cmdlineSnapshots` set, whatever value the file then gives it). -/
+/-- `cs` as `lean` runs a file: with Lean's own kernel check of every declaration on, and `Elab.async` and
+`internal.cmdlineSnapshots` on, as `lean` turns them on for a file (`runFrontend`), so that the file's code reads
+them as there and `#where` shows what it shows there. Where `Elab.async` is on, the checker elaborates as `lean` does
+with it on, in order (`Lean.Turbo.inOrderAsync`); a file that turns it off or erases it is elaborated synchronously
+from there on, as in `lean`. -/
 private def withKernelChecks (cs : Command.State) : Command.State :=
   { cs with scopes := cs.scopes.modifyHead fun scope =>
-      { scope with opts := scope.opts.setBool `debug.skipKernelTC false |>.erase `Elab.async
+      { scope with opts := scope.opts.setBool `debug.skipKernelTC false |>.setBool `Elab.async true
                       |>.setBool `internal.cmdlineSnapshots true } }
 
 /-- Runs `act` and returns the `example`s it elaborated, each with the environment before it and the one it

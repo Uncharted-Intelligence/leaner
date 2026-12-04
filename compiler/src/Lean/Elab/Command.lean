@@ -586,14 +586,14 @@ linters then run in the task that `lean` starts for them, which waits for every 
 the outermost `elabCommandTopLevel` waits for that task: run at once, they would miss the messages of the task that
 has not ended, as they would never end if they waited for it. -/
 private def Turbo.lintLater : CommandElabM Bool := do
-  if Elab.async.get (← getOptions) || !(← Turbo.inOrderAsync (← getOptions)) then return false
+  if !(← Turbo.inOrderAsync (← getOptions)) then return false
   return !(← Turbo.allEnded (.mk { diagnostics := .empty } (← get).snapshotTasks))
 
 open Language in
 def runLintersAsync (stx : Syntax) (cmds : Array Syntax) : CommandElabM Unit := do
   let lintersCodeQualityEntriesPromise ← IO.Promise.new (α := Array Linter.CodeQualityLogEntry)
   let moduleLintersCodeQualityEntriesPromise ← IO.Promise.new (α := Array Linter.CodeQualityLogEntry)
-  if !Elab.async.get (← getOptions) && !(← Turbo.lintLater) then
+  if (!Elab.async.get (← getOptions) || (← Turbo.inOrderAsync (← getOptions))) && !(← Turbo.lintLater) then
     if ← Turbo.inOrderAsync (← getOptions) then
       -- Leaner: the task below, run at once: the linters run on a copy of the command's state whose log is
       -- `Turbo.linterLog`, and only what they log, and their traces, is reported, after the command's messages.
@@ -671,14 +671,15 @@ def runLintersAsync (stx : Syntax) (cmds : Array Syntax) : CommandElabM Unit := 
 starts for them: their states are the input of this command's, which then wait for them in that task too. -/
 private def Turbo.lintStatefulLater : CommandElabM Bool := do
   if ← Turbo.lintLater then return true
-  if Elab.async.get (← getOptions) || !(← Turbo.inOrderAsync (← getOptions)) then return false
+  if !(← Turbo.inOrderAsync (← getOptions)) then return false
   return !(← IO.hasFinished (← prevLinterStatesTask (← get).prevLinterStates))
 
 open Language in
 def runStatefulLintersAsync (stx : Syntax) : CommandElabM Unit := do
   if (← statefulLintersRef.get).isEmpty then return
   let statefulLintersCodeQualityEntriesPromise ← IO.Promise.new (α := Array Linter.CodeQualityLogEntry)
-  if !Elab.async.get (← getOptions) && !(← Turbo.lintStatefulLater) then
+  if (!Elab.async.get (← getOptions) || (← Turbo.inOrderAsync (← getOptions))) &&
+      !(← Turbo.lintStatefulLater) then
     -- We only block when switching the `Elab.async` in the middle of elaborating a file.
     let prev := (← prevLinterStatesTask (← get).prevLinterStates).get
     if ← Turbo.inOrderAsync (← getOptions) then

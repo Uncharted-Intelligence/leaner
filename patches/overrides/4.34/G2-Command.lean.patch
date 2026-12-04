@@ -1,5 +1,5 @@
 diff --git a/src/Lean/Elab/Command.lean b/src/Lean/Elab/Command.lean
-index 998561d..5c10ac5 100644
+index 998561d..e024e5e 100644
 --- a/src/Lean/Elab/Command.lean
 +++ b/src/Lean/Elab/Command.lean
 @@ -2,6 +2,7 @@
@@ -75,13 +75,13 @@ index 998561d..5c10ac5 100644
 +the outermost `elabCommandTopLevel` waits for that task: run at once, they would miss the messages of the task that
 +has not ended, as they would never end if they waited for it. -/
 +private def Turbo.lintLater : CommandElabM Bool := do
-+  if Elab.async.get (← getOptions) || !(← Turbo.inOrderAsync (← getOptions)) then return false
++  if !(← Turbo.inOrderAsync (← getOptions)) then return false
 +  return !(← Turbo.allEnded (.mk { diagnostics := .empty } (← get).snapshotTasks))
 +
  open Language in
  def runLintersAsync (stx : Syntax) (cmds : Array Syntax) : CommandElabM Unit := do
 -  if !Elab.async.get (← getOptions) then
-+  if !Elab.async.get (← getOptions) && !(← Turbo.lintLater) then
++  if (!Elab.async.get (← getOptions) || (← Turbo.inOrderAsync (← getOptions))) && !(← Turbo.lintLater) then
 +    if ← Turbo.inOrderAsync (← getOptions) then
 +      -- Leaner: the task below, run at once: the linters run on a copy of the command's state whose log is
 +      -- `Turbo.linterLog`, and only what they log, and their traces, is reported, after the command's messages.
@@ -103,7 +103,7 @@ index 998561d..5c10ac5 100644
      withoutModifyingEnv do
        runLinters stx
        if Parser.isTerminalCommand stx then
-@@ -551,12 +627,39 @@ def runLintersAsync (stx : Syntax) (cmds : Array Syntax) : CommandElabM Unit :=
+@@ -551,12 +627,40 @@ def runLintersAsync (stx : Syntax) (cmds : Array Syntax) : CommandElabM Unit :=
        |>.insert infoHole (lintersInfoPromise.resultD default)
    }
  
@@ -111,14 +111,15 @@ index 998561d..5c10ac5 100644
 +starts for them: their states are the input of this command's, which then wait for them in that task too. -/
 +private def Turbo.lintStatefulLater : CommandElabM Bool := do
 +  if ← Turbo.lintLater then return true
-+  if Elab.async.get (← getOptions) || !(← Turbo.inOrderAsync (← getOptions)) then return false
++  if !(← Turbo.inOrderAsync (← getOptions)) then return false
 +  return !(← IO.hasFinished (← prevLinterStatesTask (← get).prevLinterStates))
 +
  open Language in
  def runStatefulLintersAsync (stx : Syntax) : CommandElabM Unit := do
    if (← statefulLintersRef.get).isEmpty then return
 -  if !Elab.async.get (← getOptions) then
-+  if !Elab.async.get (← getOptions) && !(← Turbo.lintStatefulLater) then
++  if (!Elab.async.get (← getOptions) || (← Turbo.inOrderAsync (← getOptions))) &&
++      !(← Turbo.lintStatefulLater) then
      -- We only block when switching the `Elab.async` in the middle of elaborating a file.
      let prev := (← prevLinterStatesTask (← get).prevLinterStates).get
 +    if ← Turbo.inOrderAsync (← getOptions) then
@@ -144,7 +145,7 @@ index 998561d..5c10ac5 100644
      let postSt ← withoutModifyingEnv <| runStatefulLinters stx prev
      modify fun s => { s with prevLinterStates := some (.pure postSt) }
      return
-@@ -844,6 +947,8 @@ def elabCommandTopLevel (stx : Syntax) (cmds : Array Syntax := #[]) : CommandEla
+@@ -844,6 +948,8 @@ def elabCommandTopLevel (stx : Syntax) (cmds : Array Syntax := #[]) : CommandEla
    -- initialize quotation context using hash of input string
    let ss? := stx.getSubstring? (withLeading := false) (withTrailing := false)
    withInitQuotContext (ss?.map (hash ·.toString.trimAscii.copy)) do
@@ -153,7 +154,7 @@ index 998561d..5c10ac5 100644
    -- Reset messages and info state, which are both per-command
    modify fun st => { st with messages := {}, infoState := { enabled := st.infoState.enabled } }
    try
-@@ -861,6 +966,21 @@ def elabCommandTopLevel (stx : Syntax) (cmds : Array Syntax := #[]) : CommandEla
+@@ -861,6 +967,21 @@ def elabCommandTopLevel (stx : Syntax) (cmds : Array Syntax := #[]) : CommandEla
      -- be the caller of this function and add new messages and info trees
      if let some snap := (← read).snap? then
        snap.new.resolve default
@@ -175,7 +176,7 @@ index 998561d..5c10ac5 100644
  
    -- Run the linters, unless `#guard_msgs` is present, which is special and runs `elabCommandTopLevel` itself,
    -- so it is a "super-top-level" command. This is the only command that does this, so we just special case it here
-@@ -958,7 +1078,8 @@ Execute the monadic action `elabFn xs` as a `CommandElabM` monadic action, where
+@@ -958,7 +1079,8 @@ Execute the monadic action `elabFn xs` as a `CommandElabM` monadic action, where
  corresponding to all active scoped variables declared using the `variable` command.
  
  This method is similar to `liftTermElabM`, but it elaborates all scoped variables declared using the `variable`
@@ -185,7 +186,7 @@ index 998561d..5c10ac5 100644
  
  Example:
  ```
-@@ -977,11 +1098,12 @@ variable (n : Nat)
+@@ -977,11 +1099,12 @@ variable (n : Nat)
        IO.println s!"{← ppExpr x} : {← ppExpr (← inferType x)}"
  ```
  -/
@@ -200,7 +201,7 @@ index 998561d..5c10ac5 100644
          -- We need to synthesize postponed terms because this is a checkpoint for the auto-bound implicit feature
          -- If we don't use this checkpoint here, then auto-bound implicits in the postponed terms will not be handled correctly.
          Term.synthesizeSyntheticMVarsNoPostponing
-@@ -991,7 +1113,9 @@ def runTermElabM (elabFn : Array Expr → TermElabM α) : CommandElabM α := do
+@@ -991,7 +1114,9 @@ def runTermElabM (elabFn : Array Expr → TermElabM α) : CommandElabM α := do
          withReader ({ · with sectionFVars := sectionFVars }) do
            -- We don't want to store messages produced when elaborating `(getVarDecls s)` because they have already been saved when we elaborated the `variable`(s) command.
            -- So, we use `Core.resetMessageLog`.
@@ -211,7 +212,7 @@ index 998561d..5c10ac5 100644
            let xs ← Term.addAutoBoundImplicits xs none
            if xs.all (·.isFVar) then
              Term.withoutAutoBoundImplicit <| elabFn xs
-@@ -1003,6 +1127,10 @@ def runTermElabM (elabFn : Array Expr → TermElabM α) : CommandElabM α := do
+@@ -1003,6 +1128,10 @@ def runTermElabM (elabFn : Array Expr → TermElabM α) : CommandElabM α := do
              Meta.withLCtx {} {} <| Meta.forallBoundedTelescope ctxType xs.size fun xs _ =>
                Term.withoutAutoBoundImplicit <| elabFn xs
  
