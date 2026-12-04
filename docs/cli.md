@@ -59,9 +59,9 @@ Two things still differ from `lean`. Leaner elaborates a file's commands one
 after another (`Elab.async false`), as `lean -DElab.async=false` does, so the
 names Lean gives auxiliary declarations (`foo._proof_1` against
 `foo._proof_1_1`) and the order of some messages can differ from what `lean`
-prints by default, which a `#guard_msgs` notices. A declaration that Lean adds
-with `sorry` after an error, even one that a `#guard_msgs` expects, makes the
-file incomplete, though `lean` exits 0.
+prints by default, which a `#guard_msgs` notices. A declaration or `example`
+that Lean adds with `sorry` after an error, even one that a `#guard_msgs`
+expects or a macro writes, makes the file incomplete, though `lean` exits 0.
 
 An entry starts with `✗` for a wrong proof and `!` for an incomplete one, that
 is a proof with `sorry`. Correct files are not listed. When the error has a

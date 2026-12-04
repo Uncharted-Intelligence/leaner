@@ -27,7 +27,7 @@ index 4cd586b..f3c1f27 100644
  `withImplicit tacs` executes `tacs` using the `.implicit` transparency setting.
  In this setting only definitions tagged as `[reducible]`, `[instance_reducible]` or
 diff --git a/src/Lean/CoreM.lean b/src/Lean/CoreM.lean
-index ce7c637..e442368 100644
+index ce7c637..f30c39c 100644
 --- a/src/Lean/CoreM.lean
 +++ b/src/Lean/CoreM.lean
 @@ -2,6 +2,7 @@
@@ -38,7 +38,7 @@ index ce7c637..e442368 100644
  -/
  module
  
-@@ -15,6 +16,94 @@ import Lean.Compiler.NoncomputableAttr
+@@ -15,6 +16,102 @@ import Lean.Compiler.NoncomputableAttr
  public section
  
  namespace Lean
@@ -129,11 +129,19 @@ index ce7c637..e442368 100644
 +  scopeSavedStates do
 +    (noteSavedState : BaseIO Unit)
 +    x
++
++/--
++`some` while the checker checks a whole file (`Lean.Turbo.checkFile`): the `example`s elaborated so far, each
++with the environment before it and the one it was added to, which `example` then discards. The checker reads
++their axioms, as it reads those of the file's declarations, whatever command elaborated them (`#guard_msgs in`,
++a macro). Plain `lean` never sets it.
++-/
++builtin_initialize fileExamples : IO.Ref (Option (Array (Environment × Environment))) ← IO.mkRef none
 +end Turbo
  register_builtin_option diagnostics : Bool := {
    defValue := false
    descr    := "collect diagnostic information"
-@@ -386,10 +475,16 @@ structure SavedState extends State where
+@@ -386,10 +483,16 @@ structure SavedState extends State where
    passedHeartbeats : Nat
  deriving Nonempty
  
@@ -151,7 +159,7 @@ index ce7c637..e442368 100644
  /--
  Incremental reuse primitive: if `reusableResult?` is `none`, runs `act` and returns its result
  together with the saved monadic state after `act` including the heartbeats used by it. If
-@@ -478,6 +573,8 @@ heartbeat tracking (e.g. `SynthInstance`).
+@@ -478,6 +581,8 @@ heartbeat tracking (e.g. `SynthInstance`).
    if let some tk := (← read).cancelTk? then
      if (← tk.isSet) then
        throwInterruptException

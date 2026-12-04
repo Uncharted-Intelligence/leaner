@@ -334,6 +334,27 @@ class LeanerCheck(unittest.TestCase):
             self.assertEqual(subprocess.run([str(LEAN), name], cwd=self.dir, capture_output=True,
                                             env=ENV).returncode, status, name)
 
+    def test_an_example_with_sorry_is_found_whatever_command_elaborates_it(self):
+        # docs/cli.md: a file is correct when Lean accepts it without `sorry`, and an `example` that Lean adds with
+        # `sorry`, even one that a `#guard_msgs` expects or a macro writes, makes it incomplete. Only an `example`
+        # written as a command of its own (or under `… in`) was read: these three were reported correct.
+        files = {
+            "expected_warning.lean": "/-- warning: declaration uses `sorry` -/\n#guard_msgs in\nexample : 2 + 2 = 5 := sorry\n",
+            "from_a_macro.lean": "set_option warn.sorry false\nmacro \"myex\" : command => `(example : False := sorry)\nmyex\n",
+            "expected_error.lean": "/-- error: unsolved goals\n⊢ 2 + 2 = 5 -/\n#guard_msgs in\nexample : 2 + 2 = 5 := by skip\n",
+            "fine.lean": "/-- info: 4 -/\n#guard_msgs in\n#eval 2 + 2\n\n#guard_msgs in\nexample : 2 + 2 = 4 := rfl\n",
+        }
+        for name, text in files.items():
+            (self.dir / name).write_text(text)
+            # `lean` accepts each, with no message: the `sorry` is only a warning, which `#guard_msgs` takes.
+            done = subprocess.run([str(LEAN), name], cwd=self.dir, capture_output=True, text=True, env=ENV)
+            self.assertEqual((done.returncode, done.stdout), (0, ""), (name, done.stdout + done.stderr))
+        done = leaner("check", "--json", *files, cwd=self.dir)
+        verdicts = {v["id"]: v for v in map(json.loads, done.stdout.splitlines())}
+        self.assertEqual({name: (v["ok"] and not v["used_sorry"]) for name, v in verdicts.items()},
+                         {name: name == "fine.lean" for name in files}, verdicts)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+
 
 class LeanerCommands(unittest.TestCase):
     def test_usage_errors_exit_with_two(self):

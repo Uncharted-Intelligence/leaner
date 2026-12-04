@@ -42,7 +42,7 @@ index a996313..821ec7f 100644
      for binder in binders do
        let varUIds ← (← getBracketedBinderIds binder) |>.mapM (withFreshMacroScope ∘ MonadQuotation.addMacroScope)
 diff --git a/src/Lean/Elab/MutualDef.lean b/src/Lean/Elab/MutualDef.lean
-index 81f3d84..fc05faa 100644
+index 81f3d84..adba877 100644
 --- a/src/Lean/Elab/MutualDef.lean
 +++ b/src/Lean/Elab/MutualDef.lean
 @@ -2,6 +2,7 @@
@@ -66,7 +66,23 @@ index 81f3d84..fc05faa 100644
  register_builtin_option deprecated.oldSectionVars : Bool := {
    defValue := false
    descr    := "re-enable deprecated behavior of including exactly the section variables used in a declaration"
-@@ -1515,6 +1522,24 @@ private def logGoalsAccomplishedSnapshotTask (views : Array DefView)
+@@ -1195,12 +1202,15 @@ register_builtin_option warn.redundantExpose : Bool := {
+ def elabMutualDef (vars : Array Expr) (sc : Command.Scope) (views : Array DefView) : TermElabM Unit :=
+   if isExample views then
+     withoutModifyingEnv do
++      let before ← getEnv
+       -- save correct environment in info tree
+       withSaveInfoContext do
+         try
+           go
+         finally
+           reportDiag -- else wouldn't survive `withoutModifyingEnv`
++      let after ← getEnv
++      Turbo.fileExamples.modify (·.map (·.push (before, after)))
+   else
+     go
+ where
+@@ -1515,6 +1525,24 @@ private def logGoalsAccomplishedSnapshotTask (views : Array DefView)
  end Term
  namespace Command
  
@@ -91,7 +107,7 @@ index 81f3d84..fc05faa 100644
  def elabMutualDef (ds : Array Syntax) : CommandElabM Unit := do
    let opts ← getOptions
    let headerPromises ← ds.mapM fun _ => IO.Promise.new
-@@ -1543,7 +1568,8 @@ def elabMutualDef (ds : Array Syntax) : CommandElabM Unit := do
+@@ -1543,7 +1571,8 @@ def elabMutualDef (ds : Array Syntax) : CommandElabM Unit := do
            guard reusedAllHeaders
            let old ← snap.old?
            -- blocking wait, `HeadersParsedSnapshot` (and hopefully others) should be quick
@@ -101,7 +117,7 @@ index 81f3d84..fc05faa 100644
            let oldParsed ← old.defs[i]?
            guard <| fullHeaderRef.eqWithInfoAndTraceReuse opts oldParsed.fullHeaderRef
            -- no syntax guard to store, we already did the necessary checks
-@@ -1559,16 +1585,46 @@ def elabMutualDef (ds : Array Syntax) : CommandElabM Unit := do
+@@ -1559,16 +1588,46 @@ def elabMutualDef (ds : Array Syntax) : CommandElabM Unit := do
        }
        reusedAllHeaders := reusedAllHeaders && view.headerSnap?.any (·.old?.isSome)
      views := views.push view

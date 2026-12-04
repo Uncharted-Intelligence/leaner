@@ -1202,12 +1202,15 @@ register_builtin_option warn.redundantExpose : Bool := {
 def elabMutualDef (vars : Array Expr) (sc : Command.Scope) (views : Array DefView) : TermElabM Unit :=
   if isExample views then
     withoutModifyingEnv do
+      let before ← getEnv
       -- save correct environment in info tree
       withSaveInfoContext do
         try
           go
         finally
           reportDiag -- else wouldn't survive `withoutModifyingEnv`
+      let after ← getEnv
+      Turbo.fileExamples.modify (·.map (·.push (before, after)))
   else
     go
 where

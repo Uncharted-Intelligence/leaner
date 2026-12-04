@@ -103,6 +103,14 @@ restored until it ends. -/
   scopeSavedStates do
     (noteSavedState : BaseIO Unit)
     x
+
+/--
+`some` while the checker checks a whole file (`Lean.Turbo.checkFile`): the `example`s elaborated so far, each
+with the environment before it and the one it was added to, which `example` then discards. The checker reads
+their axioms, as it reads those of the file's declarations, whatever command elaborated them (`#guard_msgs in`,
+a macro). Plain `lean` never sets it.
+-/
+builtin_initialize fileExamples : IO.Ref (Option (Array (Environment × Environment))) ← IO.mkRef none
 end Turbo
 register_builtin_option diagnostics : Bool := {
   defValue := false

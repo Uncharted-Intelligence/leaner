@@ -65,7 +65,6 @@ structure Run where
   messages : MessageLog := {}
   error : Option String := none
   policy : Option String := none
-  exampleEnvs : Array (Environment × Environment) := #[]
   /-- Every command of the run is a scope command (`isScopeCommand`); read for trusted headers. -/
   scopeOnly : Bool := true
 
@@ -321,26 +320,11 @@ private structure HeaderStep where
 private def sameParserState (a b : Parser.ModuleParserState) : Bool :=
   a.pos == b.pos && a.recovering == b.recovering && a.hasLeading == b.hasLeading
 
-/-- Whether `stx` is an anonymous `example` declaration (possibly wrapped in `… in`). -/
-private partial def isExampleCommand (stx : Syntax) : Bool :=
-  (stx.isOfKind ``Parser.Command.declaration && (stx.getArg 1).isOfKind ``Parser.Command.example)
-    || (stx.isOfKind ``Parser.Command.in && isExampleCommand (stx.getArg 2))
-
-/-- Collect every `CommandContextInfo.env` saved inside an `InfoTree`. `elabMutualDef` wraps
-`example` elaboration in `withoutModifyingEnv (withSaveInfoContext go)`, so the saved context
-holds the post-elaboration environment containing `_example` before it is discarded. -/
-private partial def collectInfoTreeEnvs (t : InfoTree) (acc : Array Environment) : Array Environment :=
-  match t with
-  | .context (.commandCtx info) child => collectInfoTreeEnvs child (acc.push info.env)
-  | .context _ child => collectInfoTreeEnvs child acc
-  | .node _ children => children.toArray.foldl (fun a c => collectInfoTreeEnvs c a) acc
-  | .hole _ => acc
-
 private partial def runText (cs : Command.State) (src : String) (header := false)
     (rl := false) (restrictOptions := rl) (snaps? : Option CandidateSnaps := none)
     (prefix? : Option (Nat × Array HeaderStep) := none)
     (record? : Option (Nat × IO.Ref (Array HeaderStep)) := none)
-    (captureExamples := false) (fileName := "<check>") (fileHeader := false) : IO Run := do
+    (fileName := "<check>") (fileHeader := false) : IO Run := do
   if src.isEmpty then return { state := cs }
   let ctx := Parser.mkInputContext (src ++ "\n") (if header then "<header>" else fileName)
   -- A whole file's commands start after its header, which is read as `lean` reads it: the text that
@@ -371,42 +355,16 @@ where
       steps[index]?.filter fun step => next.pos.byteIdx ≤ shared &&
         sameParserState ps step.start && sameParserState next step.stop && stx == step.stx
       else none
-    let trackExample := captureExamples && isExampleCommand stx
-    let beforeEnv := run.state.env
-    let prevInfoEnabled := run.state.infoState.enabled
-    let prevAsync? := run.state.scopes.head?.bind fun sc => sc.opts.find? `Elab.async
-    let elabState := if trackExample then
-        { run.state with
-          infoState := { enabled := true },
-          scopes := run.state.scopes.modifyHead fun sc =>
-            { sc with opts := sc.opts.setBool `Elab.async false } }
-      else run.state
-    let rawResult ← match old? with
+    let result ← match old? with
       | some step => pure step.run
       | none =>
-        if stop then elaborateStopping elabState stx ctx ps.pos snaps?
-        else elaborate elabState stx ctx ps.pos snaps?
-    let mut newExampleEnvs := run.exampleEnvs
-    let mut result := rawResult
-    if trackExample then
-      let captured := rawResult.state.infoState.trees.toArray.foldl (fun a t => collectInfoTreeEnvs t a) #[]
-      for env in captured do
-        newExampleEnvs := newExampleEnvs.push (beforeEnv, env)
-      let restoredScopes := rawResult.state.scopes.modifyHead fun sc =>
-        let opts := match prevAsync? with
-          | some v => sc.opts.insert `Elab.async v
-          | none => sc.opts.erase `Elab.async
-        { sc with opts }
-      result := { rawResult with
-        state := { rawResult.state with
-          infoState := { enabled := prevInfoEnabled },
-          scopes := restoredScopes } }
+        if stop then elaborateStopping run.state stx ctx ps.pos snaps?
+        else elaborate run.state stx ctx ps.pos snaps?
     if let some (limit, steps) := record? then
       steps.modify fun saved => if saved.size < limit then
         saved.push { start := ps, stop := next, stx, run := result } else saved
-    result := { result with
+    let result := { result with
       messages := run.messages ++ result.messages,
-      exampleEnvs := newExampleEnvs
       scopeOnly := run.scopeOnly && (!header || isScopeCommand stx) }
     if result.error.isSome || (stop && result.messages.hasErrors) then return result
     loop ctx locals next result (index + 1) old?.isSome
@@ -1418,6 +1376,17 @@ private def withKernelChecks (cs : Command.State) : Command.State :=
   { cs with scopes := cs.scopes.modifyHead fun scope =>
       { scope with opts := scope.opts.setBool `debug.skipKernelTC false } }
 
+/-- Runs `act` and returns the `example`s it elaborated, each with the environment before it and the one it
+was added to (`Lean.Turbo.fileExamples`), whatever command elaborated them: `example` discards its
+environment, so its axioms are read there. -/
+private def withFileExamples (act : IO α) : IO (α × Array (Environment × Environment)) := do
+  fileExamples.set (some #[])
+  try
+    let a ← act
+    return (a, (← fileExamples.get).getD #[])
+  finally
+    fileExamples.set none
+
 /-- The messages of a file, each with its line and column. -/
 private def fileMessages (run : Run) : IO Result := do
   let mut result : Result := { policy := run.policy }
@@ -1438,16 +1407,15 @@ its declarations' and `example`s' axioms are the trusted ones. `fileName` is the
 def checkFile (base : Command.State) (src : String) (rl : Bool) (fileName := "<check>") : IO Result := do
   let start ← IO.monoMsNow
   let result ← try
-    let run ← ParallelBlocks.request <|
-      runText (withKernelChecks base) src false rl (captureExamples := true) (fileName := fileName)
-        (fileHeader := true)
+    let (run, examples) ← withFileExamples <| ParallelBlocks.request <|
+      runText (withKernelChecks base) src false rl (fileName := fileName) (fileHeader := true)
     let result ← fileMessages run
     if !result.errors.isEmpty then pure result else
     let names := addedNames base.env run.state.env
     let mut allAxioms : NameSet := {}
     for a in axiomClosure run.state.env names do
       allAxioms := allAxioms.insert a
-    for (beforeEnv, exEnv) in run.exampleEnvs do
+    for (beforeEnv, exEnv) in examples do
       let exNames := addedNames beforeEnv exEnv
       if !exNames.isEmpty then
         for a in axiomClosure exEnv exNames do
