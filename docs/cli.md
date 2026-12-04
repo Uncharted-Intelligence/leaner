@@ -126,11 +126,12 @@ list's path as you gave it, as in `proofs/a.jsonl:swap`.
 | `--quiet` | off | write only the summary |
 
 `leaner check` exits with 0 when every proof is correct, 1 when one is not, and
-2 when it cannot check them: an unknown option, a proof list that does not exist
-or has a line that is not a JSON object it can read, or imports that cannot be
-loaded, such as Mathlib outside a project that has it (the files and lists whose
-imports do load are still checked). A `.lean` file or folder that does not exist
-is reported as a wrong proof.
+2 when it cannot check them: an unknown option, a proof list that does not exist,
+has a line that is not a JSON object it can read, or gives two proofs one name
+(an `id` that another proof's `id` or line number already is), or imports that
+cannot be loaded, such as Mathlib outside a project that has it (the files and
+lists whose imports do load are still checked). A `.lean` file or folder that
+does not exist is reported as a wrong proof.
 
 ### Finding the imports
 
@@ -148,7 +149,9 @@ way.
 Starts a checker that keeps the imports loaded: write one JSON request per line
 on its standard input, and read one JSON verdict per line on its standard
 output, in the order the checks end. Requests have the fields of a proof list,
-and the checker stops when its input closes.
+except that an `id` must be a string, as in the pool's requests, and may be sent
+again, naming the latest request sent under it (see
+[checking.md](checking.md)); the checker stops when its input closes.
 
 ```sh
 echo '{"id": "a", "target": "t", "statement": "1 + 1 = 2", "cmd": "theorem t : 1 + 1 = 2 := rfl"}' |

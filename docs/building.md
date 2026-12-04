@@ -154,7 +154,11 @@ the other six show these differences.
 - **Internal names.** Leaner's elaborator draws fewer fresh names, so the
   `_uniq.N` names in info trees and in the language server's completion data
   are numbered differently (`elab/info_trees`,
-  `server_interactive/completionPrefixIssue`).
+  `server_interactive/completionPrefixIssue`). What a tactic orders by those
+  names can come out in another order too, such as the steps `aesop?`
+  suggests, so a `#guard_msgs` that expects Lean's order can fail (Aesop's
+  own test `AesopTest/205.lean`). Lean's order there is no more stable: an
+  unrelated declaration added before the proof changes it as well.
 - **Kernel diagnostics.** The unfolding counts that `set_option diagnostics
   true` reports for the kernel differ, because Leaner's kernel takes other
   steps (`elab/structuralNamedF`).

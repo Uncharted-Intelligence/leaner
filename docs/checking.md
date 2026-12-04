@@ -63,8 +63,9 @@ warning once per field name on standard error; put extra row data under
 `metadata` to keep stderr clean and catch typos like `deadlines_ms`.
 The pool skips a line that is empty or holds only spaces, tabs and carriage
 returns, and does not answer it. A pool request without an `id` is named
-`req-N`, where N is its position among the other lines, counting from 0 (in a
-stream, `race` and `cancel` lines count too, and a race without one is `race-N`). A line
+`req-N`, where N is its position among the other lines, counting from 0 (`race`
+and `cancel` lines count too, in a batch as in a stream, and a race without one
+is `race-N`). A line
 the pool cannot read is answered `ok: false` under `parse-error-N`, numbered the
 same way, with the reason:
 one that is not JSON, or that holds, anywhere (`metadata` too), a number with more
@@ -352,7 +353,10 @@ server's states. `--tactic-lanes N` (up to 4) runs the candidates of
   `elaborated` read JSON lines on standard input (`regular --file F --target T
   --statement S` checks one file against the theorem it must prove: `--imports`
   stands for the file's header, and the rest of the file is checked as `lean`
-  reads it), and `graph --graph DIR` reads one graph. Each exits 0 only if every
+  reads it, except that, as in the pool, Lean's linters do not run, so a
+  linter's warning is neither reported nor an error under `warningAsError` or
+  a `#guard_msgs`, and `autoImplicit` is off unless `--auto-implicit` is
+  given), and `graph --graph DIR` reads one graph. Each exits 0 only if every
   declaration validated. Each writes a verdict as soon as it has it, so when
   `--timeout` ends a run during one check, the verdicts before it are kept.
   Like the pool, they accept what Lean accepts unless `--strict` is given, which
