@@ -306,6 +306,22 @@ class LeanerCheck(unittest.TestCase):
             lean = subprocess.run([str(LEAN), name], cwd=self.dir, capture_output=True, text=True, env=ENV)
             self.assertEqual(lean.returncode, 0, lean.stdout + lean.stderr)
 
+    def test_a_file_with_windows_line_endings_is_read_as_lean_reads_it(self):
+        # Lean reads `\r\n` as `\n`, so the header's end that its parser gives is a position in that text. The
+        # header was cut from the file as written, one byte short per line, and the end of the last import
+        # was left to the engine as commands: "3:25: unexpected identifier; expected command".
+        header = "import Init.Prelude\r\nimport Init.Core\r\nimport Init.Data.Nat.Basic\r\n"
+        (self.dir / "crlf.lean").write_bytes((header + "theorem t : 2 + 2 = 4 := by decide\r\n").encode())
+        (self.dir / "crlf_false.lean").write_bytes((header + "theorem t : 2 + 2 = 5 := by decide\r\n").encode())
+        done = leaner("check", "crlf.lean", "crlf_false.lean", cwd=self.dir)
+        wrong = [line for line in done.stdout.splitlines() if line.startswith("✗")]
+        self.assertEqual(len(wrong), 1, done.stdout + done.stderr)
+        # The error is where `lean` puts it.
+        self.assertTrue(wrong[0].startswith("✗ crlf_false.lean:4:28: Tactic `decide` proved"), done.stdout)
+        for name, status in (("crlf.lean", 0), ("crlf_false.lean", 1)):
+            self.assertEqual(subprocess.run([str(LEAN), name], cwd=self.dir, capture_output=True,
+                                            env=ENV).returncode, status, name)
+
 
 class LeanerCommands(unittest.TestCase):
     def test_usage_errors_exit_with_two(self):

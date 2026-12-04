@@ -121,6 +121,29 @@ class PolicyDefaults(unittest.TestCase):
                 got[name] = (run.returncode, json.loads(run.stdout)["ok"] if run.stdout.strip() else run.stderr[-300:])
         self.assertEqual(got, {name: (0 if ok else 1, ok) for name, (_, ok) in cases.items()})
 
+    def test_regular_reads_windows_line_endings_as_lean_does(self):
+        # Lean reads `\r\n` as `\n`. `--file` blanked the header and ended the text at positions in that text,
+        # applied to the file as written, one byte short per line: the end of the file was lost, so a false
+        # `example` on its last line went unchecked, and the end of the last import was left as text.
+        def regular(source):
+            return subprocess.run([LEAN, "-j1", "--turbo", "regular", "--imports", "Lean", "--file", source,
+                                   "--target", "t", "--statement", "1 = 1"],
+                                  input="", text=True, capture_output=True, timeout=30, env=ENV)
+        cases = {
+            # 30 line ends, and a last line of 30 bytes that `lean` rejects.
+            "tail": ("import Lean\r\ntheorem t : 1 = 1 := rfl\r\n" + "\r\n" * 27 + "example : 1 = 2 := by decide\r\n", False),
+            "imports": ("import Lean\r\nimport Lean.Elab\r\ntheorem t : 1 = 1 := rfl\r\n", True),
+        }
+        got = {}
+        with tempfile.TemporaryDirectory(prefix="v2-regular-crlf-") as directory:
+            for name, (text, _) in cases.items():
+                source = f"{directory}/{name}.lean"
+                with open(source, "wb") as file:
+                    file.write(text.encode())
+                run = regular(source)
+                got[name] = (run.returncode, json.loads(run.stdout)["ok"] if run.stdout.strip() else run.stderr[-300:])
+        self.assertEqual(got, {name: (0 if ok else 1, ok) for name, (_, ok) in cases.items()})
+
     def test_regular_keeps_the_verdicts_it_gave_when_its_timeout_ends_it(self):
         # `--timeout` ends the validator (SIGALRM) inside the check that runs over. The verdicts of the
         # checks before it were printed but still buffered, and were lost with the process.

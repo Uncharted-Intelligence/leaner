@@ -165,6 +165,9 @@ private def headerSource (header : Elab.HeaderSyntax) : String :=
 cut, so that the engine's line and column numbers are those of the file. -/
 def splitHeader (path text : String) : IO (Except String (HeaderSpec × String)) := do
   let ctx := Parser.mkInputContext text path
+  -- Lean reads `\r\n` as `\n`, and so does the engine: the parser's positions are positions in that text,
+  -- which is one byte shorter per `\r\n` than the file.
+  let text := ctx.inputString
   let (header, state, messages) ← Parser.parseHeader ctx
   if messages.hasErrors then return .error "its imports cannot be read"
   let blank := String.map (fun c => if c == '\n' then c else ' ') (String.Pos.Raw.extract text 0 state.pos)

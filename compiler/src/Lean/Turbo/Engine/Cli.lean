@@ -246,8 +246,10 @@ private def withoutHeader (src : String) (path : String) : IO String := do
   let ctx := Parser.mkInputContext src path
   let (_, ps, messages) ← Parser.parseHeader ctx
   if messages.hasErrors then return src
-  let blank := String.map (fun c => if c == '\n' then c else ' ') (String.Pos.Raw.extract src ⟨0⟩ ps.pos)
-  return blank ++ String.Pos.Raw.extract src ps.pos ctx.endPos
+  -- The parser's positions are positions in the text Lean reads, where `\r\n` is `\n`, not in `src`.
+  let text := ctx.inputString
+  let blank := String.map (fun c => if c == '\n' then c else ' ') (String.Pos.Raw.extract text ⟨0⟩ ps.pos)
+  return blank ++ String.Pos.Raw.extract text ps.pos ctx.endPos
 
 def runRegular (args : List String) : IO UInt32 := do
   let cfg ← match parseRegularArgs args with
