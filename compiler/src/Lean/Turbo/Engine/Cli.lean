@@ -524,7 +524,8 @@ def usage : String :=
   "               [--linters]          # run Lean's linters on checked commands (off by default)\n" ++
   "               [--stop-at-first-error] # end a candidate at its first error, reporting only it\n" ++
   "               [--block-helpers N]  # processes forked per candidate to prove its have-blocks\n" ++
-  "                                    # alongside the worker (default 0: in order)\n" ++
+  "                                    # alongside the worker (default 0: in order); only by a\n" ++
+  "                                    # single-threaded worker\n" ++
   "               [--no-shared-instances] # do not share closed instance answers between a\n" ++
   "                                    # statement's candidates\n" ++
   "               [--header-cache N] # exact trusted headers reused across statements; default 0\n" ++

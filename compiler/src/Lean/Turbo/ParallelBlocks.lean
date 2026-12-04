@@ -34,6 +34,8 @@ namespace Lean.Turbo.ParallelBlocks
 open Lean Elab Term Meta
 
 @[extern "lean_turbo_fork"] opaque forkProcess : IO UInt32
+/-- Whether this process runs single-threaded (`lean_set_single_threaded`), the only kind that forks helpers. -/
+@[extern "lean_turbo_is_single_threaded"] opaque isSingleThreaded : BaseIO Bool
 /-- This process's pipe, by which a process forked from it ends (`endWith`) when this one is gone. -/
 @[extern "lean_turbo_owner_pipe"] opaque ownerPipe : IO UInt32
 @[extern "lean_turbo_end_with"] opaque endWith (pipe : UInt32) : IO Unit
@@ -473,6 +475,10 @@ def helpersAllowed (s : Session) (cfg : Config) : IO Nat := do
   let count := (← helpersRef.get).size
   if (← isChildRef.get) || cfg.helpers == 0 || !(← requestRef.get) || s.haveBlocks.size < cfg.minBlocks then
     return count
+  -- A multi-threaded process (`--mt-workers`, a whole file, `--mode inline`) keeps its task threads, which a
+  -- fork does not copy while the child's task manager still counts them: a helper's task then waited for a
+  -- thread that was not there, and the request for the blocks the helper had claimed, until `--timeout`.
+  unless ← isSingleThreaded do return count
   let spent ← spentRef.get
   if spent < cfg.forkAfterMs || spent < cfg.meanBlockMs * (← provedRef.get) then return count
   if s.next + 1 ≥ s.haveBlocks.size then return count

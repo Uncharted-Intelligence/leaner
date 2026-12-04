@@ -83,7 +83,8 @@ above, `--block-helpers 4` made the 300 slowest of the 10,000 Mathlib proofs
 39% slower to check and all of them 4% slower, its helpers sharing cores with
 workers. Helpers are forked only while a candidate (a statement's, a prepared
 one, a proof or a whole file) is elaborated, and are gone when that ends:
-never for a trusted header, nor in the tactic server.
+never for a trusted header, nor in the tactic server. Only a single-threaded
+worker forks them, so not under `--mt-workers`.
 
 ## Repeated work
 

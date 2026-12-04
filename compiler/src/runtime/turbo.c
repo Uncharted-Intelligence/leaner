@@ -52,6 +52,7 @@ LEAN_EXPORT lean_obj_res lean_turbo_load_init(uint32_t cores, lean_obj_arg w) { 
 LEAN_EXPORT lean_obj_res lean_turbo_load_add(uint32_t slot, uint32_t add, uint32_t sub, lean_obj_arg w) { (void)slot; (void)add; (void)sub; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_load_free(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box_uint32(0xFFFFFFFFu)); }
 LEAN_EXPORT lean_obj_res lean_turbo_load_clear(uint32_t slot, lean_obj_arg w) { (void)slot; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
+LEAN_EXPORT uint8_t lean_turbo_is_single_threaded(void) { return 0; }
 #else
 // Low-level process primitives for the fork server of `lean --turbo`.
 // The parent imports Mathlib once; every proof check runs in a forked child so
@@ -396,6 +397,10 @@ LEAN_EXPORT lean_obj_res lean_turbo_keep_streams(lean_obj_arg w) {
 /* A forked worker is the only thread of its process. Without thread-shared marking its objects
    keep non-atomic counts, and its tasks run inline, so it stays single-threaded. */
 LEAN_EXPORT void lean_set_single_threaded(bool on);
+LEAN_EXPORT bool lean_is_single_threaded(void);
+
+/* Whether this process runs single-threaded: block helpers are forked only then (`ParallelBlocks`). */
+LEAN_EXPORT uint8_t lean_turbo_is_single_threaded(void) { return lean_is_single_threaded(); }
 LEAN_EXPORT lean_obj_res lean_turbo_single_threaded(uint8_t on, lean_obj_arg w) {
   (void)w;
   lean_set_single_threaded(on != 0);

@@ -1044,6 +1044,20 @@ class SpeedFeatures(unittest.TestCase):
         self.assertEqual(sorted(plain["warnings"]), [f"note {i}" for i in range(6)])
         self.assertEqual(sorted(helped["warnings"]), sorted(plain["warnings"]))
 
+    def test_a_multi_threaded_worker_forks_no_block_helpers(self):
+        # A task run before the blocks leaves the worker's task manager a thread, which a forked helper does not
+        # get while its manager still counts it. A helper's own task then waited forever, and so did the request,
+        # for the blocks the helper had claimed, until --timeout ended the worker ("worker died").
+        start = "  run_tac (do let t ← IO.asTask (pure ()); discard <| IO.wait t)\n"
+        blocks = "".join(f"  have h{i} : True := by\n    run_tac (IO.sleep 100 : IO Unit)\n"
+                         f"    run_tac (do let t ← IO.asTask (pure ({i} : Nat)); discard <| IO.wait t)\n    trivial\n"
+                         for i in range(8))
+        row = request(cmd=f"theorem proof : True := by\n{start}{blocks}  trivial")
+        eager = dict(LEANER_BLOCK_FORK_AFTER_MS="0", LEANER_BLOCK_MIN="1", LEANER_BLOCK_MEAN_MS="0")
+        got = batch([row], "--mode", "pool", "--jobs", "1", "--mt-workers", "--block-helpers", "3", "--timeout", "20",
+                    env=eager)[0]
+        self.assertTrue(got["ok"], got)
+
     def test_reordered_pool_crash_requeues_original_indices(self):
         rows = [request(str(i)) for i in range(8)]
         rows[5] = request("crash", "-- " + "padding " * 100 + "\n#eval IO.Process.exit (α := Unit) 17")
