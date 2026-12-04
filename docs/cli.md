@@ -35,7 +35,8 @@ Each argument is one of:
   A file is read with Lean's own settings, as `lean` reads it: `autoImplicit`
   is on, Lean's linters run (so `set_option warningAsError true` and
   `#guard_msgs` see their warnings), a `prelude` file imports only what it
-  names, and bytes that are not UTF-8 read as `�`. Under `--strict` a file
+  names, and bytes that are not UTF-8 read as `�`. A file with no command
+  after its imports, only comments, is correct. Under `--strict` a file
   must bind its variables (`autoImplicit` off), and linters do not run.
 - **a folder**: every `.lean` file in it and in its subfolders, in name order.
   Files and folders whose names start with a dot, such as `.lake` and `.git`,

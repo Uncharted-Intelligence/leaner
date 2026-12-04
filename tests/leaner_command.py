@@ -267,6 +267,25 @@ class LeanerCheck(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertTrue(done.stdout.splitlines()[-1].startswith("2 of 2 correct ("), done.stdout)
 
+    def test_a_file_without_commands_is_correct(self):
+        # After its header such a file holds only whitespace and comments, and `lean` accepts it. The engine
+        # parsed that text from its first position and reported "unexpected end of input". A doc comment
+        # with nothing after it is still an error, in both.
+        files = {"imports.lean": "import Init\n", "comment.lean": "-- nothing to check\n",
+                 "module.lean": "module\n", "module_imports.lean": "module\n\nimport Init\n",
+                 "module_comment.lean": "module\n/- a block comment -/\n",
+                 "crlf_comment.lean": "import Init\r\n-- written on Windows\r\n"}
+        for name, text in files.items():
+            (self.dir / name).write_text(text)
+        (self.dir / "doc.lean").write_text("import Init\n\n/-- a doc comment of nothing -/\n")
+        done = leaner("check", *files, "doc.lean", cwd=self.dir)
+        wrong = [line.split(":")[0] for line in done.stdout.splitlines() if line.startswith("✗")]
+        self.assertEqual(wrong, ["✗ doc.lean"], done.stdout + done.stderr)
+        self.assertTrue(done.stdout.splitlines()[-1].startswith("6 of 7 correct, 1 wrong ("), done.stdout)
+        for name, status in [(name, 0) for name in files] + [("doc.lean", 1)]:
+            self.assertEqual(subprocess.run([str(LEAN), name], cwd=self.dir, capture_output=True,
+                                            env=ENV).returncode, status, name)
+
 
 class LeanerCommands(unittest.TestCase):
     def test_usage_errors_exit_with_two(self):

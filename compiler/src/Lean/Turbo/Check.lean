@@ -1426,12 +1426,23 @@ private def fileMessages (run : Run) : IO Result := do
   if let some error := run.error then result := { result with errors := result.errors.push error }
   return result
 
+/-- Whether `src` holds no command: only whitespace and comments. `lean` reads such a rest of a file, after
+its header, as no commands at all, while Lean's command parser started at its first position reports an
+unexpected end of input. A tab or a stray carriage return is not whitespace here either, as in Lean, which
+reads `\r\n` as `\n` (`ctx.inputString`). -/
+def holdsNoCommand (env : Environment) (src : String) : Bool :=
+  let ctx := Parser.mkInputContext src "<check>"
+  let s := Parser.whitespace.run ctx { env, options := {} } (Parser.getTokenTable env)
+    (Parser.mkParserState ctx.inputString)
+  s.allErrors.isEmpty && s.pos.byteIdx ≥ ctx.inputString.utf8ByteSize
+
 /-- Checks a whole file, after its imports, as `lean` checks it: every declaration and `example` is
 elaborated and checked by Lean's kernel, and there is no statement to bind. The file is accepted
 when it has no errors and, under `rl`, its declarations' and `example`s' axioms are the trusted ones. -/
 def checkFile (base : Command.State) (src : String) (rl : Bool) : IO Result := do
   let start ← IO.monoMsNow
   let result ← try
+    let src := if holdsNoCommand base.env src then "" else src
     let run ← ParallelBlocks.request <| runText (withKernelChecks base) src false rl (captureExamples := true)
     let result ← fileMessages run
     if !result.errors.isEmpty then pure result else
