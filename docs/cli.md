@@ -60,6 +60,8 @@ A proof list holds one JSON object per line:
 | `statement` | required | the type the theorem must have, as a Lean term |
 | `header` | optional | commands to run before the statement, such as `open` or `variable` |
 
+Any other field, such as a `metadata` field of your own, is allowed and left out of the check.
+
 A proof is correct when `cmd` declares `target`, whose type must be `statement`
 up to Lean's definitional equality, as for `theorem target : statement := ...`;
 every declaration it adds passes Lean's kernel; and it does not use `sorry`. The `statement`, `target` and `header` are trusted; only `cmd` is not.

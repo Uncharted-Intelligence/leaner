@@ -117,6 +117,23 @@ class LeanerCheck(unittest.TestCase):
         self.assertEqual(wrong, ["✗ said", "✗ tactic"], done.stdout)
         self.assertTrue(done.stdout.splitlines()[-1].startswith("1 of 3 correct, 2 wrong ("), done.stdout)
 
+    def test_a_proof_list_sends_the_engine_only_the_fields_it_reads(self):
+        # `metadata` is the caller's. A number Lean's reader takes (9,500 digits, exponent 1000) was written out
+        # digit by digit for the engine, past the engine's limit, which refused the line: its verdict was lost.
+        big = "1" * 9500 + "e1000"
+        (self.dir / "proofs.jsonl").write_text(
+            '{"id":"p1","target":"t","statement":"1 = 1","cmd":"theorem t : 1 = 1 := rfl","metadata":%s}\n' % big
+            + json.dumps(dict(id="p2", target="t", statement="1 = 1", cmd="theorem t : 1 = 1 := rfl")) + "\n")
+        done = leaner("check", "proofs.jsonl", "--imports", "Init", cwd=self.dir)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertTrue(done.stdout.startswith("2 of 2 correct ("), done.stdout)
+        # Such a number in a field the engine does read is refused before anything runs, at its line.
+        (self.dir / "deadline.jsonl").write_text(
+            '{"id":"p1","target":"t","statement":"1 = 1","cmd":"theorem t : 1 = 1 := rfl","deadline_ms":%s}\n' % big)
+        refused = leaner("check", "deadline.jsonl", "--imports", "Init", cwd=self.dir)
+        self.assertEqual((refused.returncode, refused.stdout), (2, ""), refused.stdout + refused.stderr)
+        self.assertIn("deadline.jsonl:1:", refused.stderr)
+
 
 class LeanerCommands(unittest.TestCase):
     def test_usage_errors_exit_with_two(self):

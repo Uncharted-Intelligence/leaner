@@ -156,6 +156,10 @@ def splitHeader (path text : String) : IO (Except String (HeaderSpec × String))
   let imports := if names.isEmpty then "Init" else ",".intercalate names.toList
   return .ok (.imports imports, blank ++ rest)
 
+/-- The fields of a proof-list line that the engine reads, besides `id`. -/
+private def engineFields : List String :=
+  ["cmd", "target", "statement", "header", "deadline_ms", "op", "alternatives"]
+
 /-- The proofs of a `.jsonl` list, under their own ids or their line numbers (blank lines count, as in
 an editor), prefixed with the file's name when there are several lists. -/
 def jsonlJobs (path : String) (qualify : Bool) : IO (Array Job) := do
@@ -169,7 +173,14 @@ def jsonlJobs (path : String) (qualify : Bool) : IO (Array Job) := do
     unless request matches .obj _ do throw <| IO.userError s!"{path}:{i + 1}: not a JSON object"
     let id := (request.getObjValAs? String "id").toOption.getD s!"{i + 1}"
     let id := if qualify then s!"{path}:{id}" else id
-    jobs := jobs.push { id, request := request.setObjVal! "id" (.str id) }
+    -- The engine is sent the fields it reads and none that it ignores (`metadata`, unknown ones): Lean's
+    -- JSON writer spells a positive exponent out in digits, so a number that this reader takes could come
+    -- back longer than the engine reads, which then answered for the line it could not read, not the proof.
+    let fields := engineFields.filterMap fun k => (request.getObjVal? k).toOption.map (k, ·)
+    let line := Json.mkObj (("id", .str id) :: fields)
+    if let some why := oversizedJsonNumber? line.compress then
+      throw <| IO.userError s!"{path}:{i + 1}: {why}"
+    jobs := jobs.push { id, request := line }
   return jobs
 
 /-! ## Verdicts -/
