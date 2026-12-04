@@ -118,7 +118,8 @@ statement passes that Lean's kernel would reject on its merits.
 
 The engine writes exactly one verdict per request, also when a candidate
 crashes or hangs the worker that checks it: that request fails, and a spare takes
-the worker's place. Its exit status says whether the
+the worker's place (`--mode inline`, which has no workers, is the exception; see
+below). Its exit status says whether the
 service ran to the end of its input, not whether the proofs passed.
 
 ## The strict policy
@@ -245,7 +246,8 @@ checked as a request, with a warning, as one with an unknown field is.
 
 `--mode fork` forks a fresh process per request and `--mode inline` checks in the
 engine's own process; both answer in request order and exist for comparison and
-diagnosis.
+diagnosis. Inline mode has no worker to lose: a request that crashes the engine,
+or runs past `--timeout`, ends the run, and the requests after it get no verdict.
 
 ## Deadlines and cancellation
 
