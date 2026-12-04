@@ -688,6 +688,29 @@ class LeanerCheck(unittest.TestCase):
             "b_plain.lean": ("import Lean\n\ntheorem t : True := trivial\n", True),
         }, "--jobs", "1")
 
+    def test_a_file_starts_with_what_its_imports_left_in_a_librarys_references(self):
+        # A library keeps some state of a file in references of its own (Mathlib: `#allow_unused_tactic`, the
+        # `linter.minImports` linter), which each `lean FILE` starts with as the imports left them. A worker checks
+        # one file after another, and such a reference kept what the file before had put there: `b.lean`'s
+        # `#guard_msgs` saw the count that `a.lean` had raised, and the file was wrong.
+        lib = ("import Lean\nopen Lean Elab Command\n\ninitialize counter : IO.Ref Nat ← IO.mkRef 0\n\n"
+               "elab \"bump\" : command => do\n  counter.modify (· + 1)\n  logInfo m!\"{← counter.get}\"\n")
+        (self.dir / "Counter.lean").write_text(lib)
+        comp = subprocess.run([str(LEAN), "-o", "Counter.olean", "Counter.lean"], cwd=self.dir, capture_output=True,
+                              text=True, env=ENV)
+        self.assertEqual(comp.returncode, 0, comp.stdout + comp.stderr)
+        env = dict(ENV, LEAN_PATH=str(self.dir))
+        files = {"a.lean": "import Counter\n\nbump\n",
+                 "b.lean": "import Counter\n\n/-- info: 1 -/\n#guard_msgs in\nbump\n"}
+        for name, text in files.items():
+            (self.dir / name).write_text(text)
+            done = subprocess.run([str(LEAN), name], cwd=self.dir, capture_output=True, text=True, env=env)
+            self.assertEqual(done.returncode, 0, (name, done.stdout + done.stderr))
+        done = subprocess.run([str(LEANER), "check", "--json", "--jobs", "1", *files], cwd=self.dir,
+                              capture_output=True, text=True, env=env, timeout=120)
+        verdicts = {v["id"]: v["ok"] for v in map(json.loads, done.stdout.splitlines())}
+        self.assertEqual(verdicts, {"a.lean": True, "b.lean": True}, done.stdout + done.stderr)
+
 
 class LeanerCommands(unittest.TestCase):
     def test_usage_errors_exit_with_two(self):

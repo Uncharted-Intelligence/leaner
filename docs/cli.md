@@ -76,10 +76,12 @@ These things still differ from `lean`:
   the file's own code throws, or the maximum recursion depth or the heartbeat
   limit reached.
 - A process checks the files given to it one after another. Each file starts
-  with the linters that its imports register, as under `lean`, but what a
-  library keeps in a reference of its own, outside Lean's environment, carries
-  over from one file to the next: Mathlib's `linter.minImports`, for one,
-  counts the imports that the files before it needed.
+  as `lean FILE` starts, with the linters that its imports register and with
+  the values that the imported libraries' `initialize` references held once
+  the imports were loaded, whatever the files before it did with them (Mathlib
+  keeps a file's `#allow_unused_tactic` there, for one). Other global state
+  that a file's own code changes, Lean's own included, carries over to the
+  next file.
 - Leaner's Lean has two modules that stock Lean lacks, `Lean.Meta.SharedScope`
   and the `Lean.Meta.AbstractMVars` it imports, and nearly every file imports
   both, so a message that counts or lists the modules a file imports, directly

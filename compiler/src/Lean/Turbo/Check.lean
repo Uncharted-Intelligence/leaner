@@ -18,6 +18,8 @@ import Lean.Meta.Tactic.LibrarySearch
 import Lean.Meta.Tactic.Rewrites
 import Init.Data.String.Legacy
 import Lean.Turbo.ParallelBlocks
+import Lean.Compiler.InitAttr
+import Lean.Compiler.MetaAttr
 
 /-! Resident checking. Each call starts from the warm
 command state. All new declarations are replayed through the kernel, and the
@@ -1452,6 +1454,41 @@ private def fileMessages (run : Run) : IO Result := do
   if let some error := run.error then result := { result with errors := result.errors.push error }
   return result
 
+/-- The references that the imported libraries made with `initialize` (an `[init]` declaration of type `IO.Ref` or
+`ST.Ref`, in a module outside `Init`, `Std`, `Lean` and `Lake`), each with the value it held once the imports were
+loaded, which every `lean FILE` starts with: Mathlib keeps a file's own state in some (`#allow_unused_tactic`, the
+`linter.minImports` linter). Recorded by the first `resetLibraryRefs`. A value is held as a `Nat`, a type whose
+values may be scalars, and is only put back, never read. -/
+private builtin_initialize libraryRefs : IO.Ref (Option (Array (IO.Ref Nat × Nat))) ← IO.mkRef none
+
+private unsafe def importedLibraryRefsUnsafe (env : Environment) : IO (Array (IO.Ref Nat × Nat)) := do
+  let env' := env.setExporting false
+  let mut refs := #[]
+  for mod in env.header.modules, modIdx in 0...env.header.modules.size do
+    if [`Init, `Std, `Lean, `Lake].any (·.isPrefixOf mod.module) then continue
+    -- The declarations whose initializers the import ran (`runInitAttrForMod`), and only those.
+    let entries := regularInitAttr.ext.getModuleEntries env modIdx
+    let entries := entries ++ (regularInitAttr.ext.getModuleIREntries env modIdx).filter (!entries.contains ·)
+    for (decl, initDecl) in entries do
+      if initDecl.isAnonymous then continue
+      if mod.irPhases == .runtime && getIRPhases env decl == .runtime then continue
+      let some ci := env'.find? decl | continue
+      unless ci.type.isAppOf ``IO.Ref || ci.type.isAppOf ``ST.Ref do continue
+      if let .ok ref := env.evalConst (checkMeta := false) (IO.Ref Nat) {} decl then
+        refs := refs.push (ref, ← ref.get)
+  return refs
+
+@[implemented_by importedLibraryRefsUnsafe]
+private opaque importedLibraryRefs (env : Environment) : IO (Array (IO.Ref Nat × Nat))
+
+/-- Puts back the values that the imported libraries' references held once the imports were loaded (`libraryRefs`),
+which the first call, made before any file is checked, records from `env`: so each file starts with them, as each
+`lean FILE` does, whatever the files that the process checked before it put there. -/
+def resetLibraryRefs (env : Environment) : IO Unit := do
+  match ← libraryRefs.get with
+  | some refs => for (ref, value) in refs do ref.set value
+  | none => libraryRefs.set (some (← importedLibraryRefs env))
+
 /-- What Lean's kernel did not accept of the constants that elaborating a file added to `env`, those added since
 `before?` when it is given (an `example`'s): a constant the kernel environment lacks, or holds only as an axiom
 when it was added as something else. `addDecl` adds a declaration that the kernel rejects as an axiom
@@ -1484,12 +1521,13 @@ command after its header, only whitespace and comments, has nothing to check, as
 accepted when it has no errors, Lean's kernel accepted all of it (`kernelMisses`) and, under `rl`, its
 declarations' and `example`s' axioms are the trusted ones. `fileName` is the name its messages and `getFileName`
 give, as `lean FILE` gives the path. The linters a file registers are dropped before the next file of the
-process (`Command.Turbo.resetLinters`), as each `lean FILE` starts with its imports' linters; other state a
-library keeps in its own references carries over from file to file. -/
+process (`Command.Turbo.resetLinters`), as each `lean FILE` starts with its imports' linters, and so are the
+values a file leaves in the references of the imported libraries (`resetLibraryRefs`). -/
 def checkFile (base : Command.State) (src : String) (rl : Bool) (fileName := "<check>") : IO Result := do
   let start ← IO.monoMsNow
   let result ← try
     Command.Turbo.resetLinters
+    resetLibraryRefs base.env
     let (run, examples) ← withFileExamples <| ParallelBlocks.request <|
       runText (withKernelChecks base) src false rl (fileName := fileName) (fileHeader := true)
     let result ← fileMessages run
