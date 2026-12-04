@@ -314,4 +314,5 @@ server's states. `--tactic-lanes N` (up to 4) runs the candidates of
   --statement S` checks one file against the theorem it must prove: `--imports`
   stands for the file's header, and the rest of the file is checked as `lean`
   reads it), and `graph --graph DIR` reads one graph. Each exits 0 only if every
-  declaration validated.
+  declaration validated. Each writes a verdict as soon as it has it, so when
+  `--timeout` ends a run during one check, the verdicts before it are kept.

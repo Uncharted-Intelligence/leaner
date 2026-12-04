@@ -29,6 +29,8 @@ _INTERNED = re.compile(r"interned (\d+) declarations in (\d+) ms, wrote in (\d+)
 _NODES = re.compile(r"tree nodes (\d+) -> unique nodes (\d+)")
 _WROTE_N = re.compile(r"wrote (\d+) constants")
 _RENDERED = re.compile(r"rendered (\d+)/(\d+) types")
+#: The summary a validator prints when it has checked everything it was given.
+_FINISHED = re.compile(r"\] \d+ validated, \d+ rejected")
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,11 +103,24 @@ class LeanToolbox:
         if proc.returncode == 2:
             first = self.last_stderr.strip().splitlines()
             raise LeanerUsageError(first[0] if first else "Leaner refused its arguments")
-        if proc.returncode != 0 and not allow_nonzero:
+        # A validator exits 1 when it rejected something; any other status (a signal such as its own
+        # `--timeout`, an abort) means it stopped before it was done.
+        if proc.returncode != 0 and not (allow_nonzero and proc.returncode == 1):
             raise LeanerError(
                 f"Leaner exited {proc.returncode}: {self.last_stderr.strip()[:500]}"
             )
         return proc.stdout or ""
+
+    def _finished(self, what: str, answered: int, expected: int | None = None) -> None:
+        """Raise unless the validator's last run checked everything: it printed its summary and, when
+        the count is known, a verdict for each input. A run that stopped early (imports that would not
+        load, a crash) must not read as a list of verdicts with nothing in it."""
+        if _FINISHED.search(self.last_stderr) and (expected is None or answered == expected):
+            return
+        of = "" if expected is None else f" of {expected}"
+        raise LeanerError(
+            f"{what} stopped after {answered}{of} verdicts: {self.last_stderr.strip()[-500:]}"
+        )
 
     @staticmethod
     def _names_payload(names: Iterable[str]) -> str:
@@ -227,6 +242,7 @@ class LeanToolbox:
             elif d.get("ok") is False:
                 # A graph that cannot be rebuilt gets one verdict for the file.
                 raise LeanerError(f"graph could not be rebuilt: {d.get('error')}")
+        self._finished("the graph validator", len(verdicts))
         return verdicts
 
     def validate_source(
@@ -287,7 +303,9 @@ class LeanToolbox:
                 rows.append(json.dumps(row, ensure_ascii=False) + "\n")
             payload = "".join(rows)
         out = self._run(args, payload, allow_nonzero=True)
-        return [
+        results = [
             CheckResult.from_json(json.loads(line))
             for line in out.splitlines() if line.strip()
         ]
+        self._finished("the regular validator", len(results), 1 if file is not None else len(rows))
+        return results

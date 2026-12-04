@@ -303,7 +303,11 @@ def runRegular (args : List String) : IO UInt32 := do
               catch e => pure { ok := false, errors := #[e.toString] : CheckResult }
     if cfg.timeoutS > 0 then setLimits 0 0
     if res.ok then okN := okN + 1 else badN := badN + 1
-    if !cfg.quiet then IO.println (res.toJson id).compress
+    -- Each verdict is out before the next check, whose `--timeout` ends the process (SIGALRM) without
+    -- flushing what is buffered: the verdicts already given were lost with it.
+    if !cfg.quiet then
+      IO.println (res.toJson id).compress
+      (← IO.getStdout).flush
   let t2 ← IO.monoMsNow
   let rate := if t2 == t1 then 0 else (frags.size * 1000) / (t2 - t1)
   IO.eprintln s!"[lean-regular-turbo] {okN} validated, {badN} rejected in {t2 - t1} ms ({rate} checks/s)"
@@ -373,7 +377,10 @@ def runElaborated (args : List String) : IO UInt32 := do
             catch e => pure { id := "?", ok := false, error := some e.toString : TermResult }
     if cfg.timeoutS > 0 then setLimits 0 0
     if r.ok then okN := okN + 1 else badN := badN + 1
-    if !cfg.quiet then IO.println r.toJson.compress
+    -- Out before the next check, which `--timeout` can end (see `runRegular`).
+    if !cfg.quiet then
+      IO.println r.toJson.compress
+      (← IO.getStdout).flush
   let t2 ← IO.monoMsNow
   IO.eprintln s!"[lean-elaborated-turbo] {okN} validated, {badN} rejected in {t2 - t1} ms"
   IO.eprintln (if badN == 0 then "[lean-elaborated-turbo] YES" else "[lean-elaborated-turbo] NO")
@@ -454,7 +461,10 @@ def runGraph (args : List String) : IO UInt32 := do
       let v ← GraphIn.validateDecl env cfg.suffix d exprs cfg.strict
       if cfg.timeoutS > 0 then setLimits 0 0
       if v.ok then okN := okN + 1 else badN := badN + 1
-      if !cfg.quiet then IO.println v.toJson.compress
+      -- Out before the next check, which `--timeout` can end (see `runRegular`).
+      if !cfg.quiet then
+        IO.println v.toJson.compress
+        (← IO.getStdout).flush
     let tEnd ← IO.monoMsNow
     IO.eprintln s!"[lean-graph-turbo] {okN} validated, {badN} rejected in {tEnd - tBuild} ms"
     IO.eprintln (if badN == 0 then "[lean-graph-turbo] YES" else "[lean-graph-turbo] NO")

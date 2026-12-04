@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from leaner import CheckRequest, LeanToolbox, LeanerUsageError
+from leaner import CheckRequest, LeanToolbox, LeanerError, LeanerUsageError
 
 RECORD_REGULAR = """#!/usr/bin/env python3
 import json
@@ -26,6 +26,7 @@ if "--file" in argv:
     idx = argv.index("--file")
     fid = argv[idx + 1]
     print(json.dumps({"id": fid, "ok": True, "errors": [], "decls": []}))
+    print("[lean-regular-turbo] 1 validated, 0 rejected in 0 ms (0 checks/s)", file=sys.stderr)
 else:
     for line in stdin_text.splitlines():
         if not line.strip():
@@ -42,7 +43,32 @@ else:
                 }
             )
         )
+    print("[lean-regular-turbo] 0 validated, 0 rejected in 0 ms (0 checks/s)", file=sys.stderr)
 """
+
+#: `regular` ended by its own `--timeout` (SIGALRM) in its second check, after printing the first verdict.
+STOPPED_REGULAR = """#!/usr/bin/env python3
+import json, os, signal, sys
+rows = [json.loads(line) for line in sys.stdin.read().splitlines() if line.strip()]
+print(json.dumps({"id": rows[0]["id"], "ok": True, "errors": [], "decls": [rows[0]["target"]]}), flush=True)
+os.kill(os.getpid(), signal.SIGALRM)
+"""
+
+#: `regular` whose imports do not load: messages on stderr, status 1, no verdict.
+UNIMPORTABLE_REGULAR = """#!/usr/bin/env python3
+import sys
+sys.stdin.read()
+print("unknown module prefix 'No'", file=sys.stderr)
+print("failed to import requested modules", file=sys.stderr)
+sys.exit(1)
+"""
+
+
+def _fake_toolbox(tmp_path: Path, name: str, text: str, imports: str = "Init") -> LeanToolbox:
+    fake = tmp_path / name
+    fake.write_text(text, encoding="utf-8")
+    fake.chmod(0o755)
+    return LeanToolbox(binary=fake, launcher=(sys.executable,), imports=imports, use_lake_env=False)
 
 
 @pytest.fixture
@@ -203,3 +229,16 @@ def test_validate_source_refuses_invalid_flag_combinations(
         tb.validate_source([("a", "b")], axioms=False)
     with pytest.raises(LeanerUsageError, match="--auto-implicit is incompatible with --strict"):
         tb.validate_source([("a", "b")], auto_implicit=True, strict=True)
+
+
+def test_validate_source_raises_when_the_validator_stops_before_it_is_done(tmp_path: Path) -> None:
+    # A validator that its `--timeout` ended, or whose imports did not load, gave fewer verdicts than it was
+    # given fragments (none at all for imports): that read as a shorter list, or an empty one, not an error.
+    fragments = [
+        CheckRequest(id="first", cmd="theorem t1 : 1 = 1 := rfl", target="t1", statement="1 = 1"),
+        CheckRequest(id="slow", cmd="theorem t2 : 1 = 1 := rfl", target="t2", statement="1 = 1"),
+    ]
+    with pytest.raises(LeanerError):
+        _fake_toolbox(tmp_path, "stopped", STOPPED_REGULAR).validate_source(fragments)
+    with pytest.raises(LeanerError, match="(?s)stopped after 0 of 2 verdicts.*failed to import"):
+        _fake_toolbox(tmp_path, "unimportable", UNIMPORTABLE_REGULAR).validate_source(fragments)

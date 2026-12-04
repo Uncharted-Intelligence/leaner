@@ -121,6 +121,19 @@ class PolicyDefaults(unittest.TestCase):
                 got[name] = (run.returncode, json.loads(run.stdout)["ok"] if run.stdout.strip() else run.stderr[-300:])
         self.assertEqual(got, {name: (0 if ok else 1, ok) for name, (_, ok) in cases.items()})
 
+    def test_regular_keeps_the_verdicts_it_gave_when_its_timeout_ends_it(self):
+        # `--timeout` ends the validator (SIGALRM) inside the check that runs over. The verdicts of the
+        # checks before it were printed but still buffered, and were lost with the process.
+        rows = [dict(id="first", target="t1", statement="1 = 1", cmd="theorem t1 : 1 = 1 := rfl"),
+                dict(id="slow", target="t2", statement="1 = 1", cmd="#eval IO.sleep 3000\ntheorem t2 : 1 = 1 := rfl"),
+                dict(id="third", target="t3", statement="2 = 2", cmd="theorem t3 : 2 = 2 := rfl")]
+        run = subprocess.run([LEAN, "-j1", "--turbo", "regular", "--imports", "Init", "--timeout", "1"],
+                             input="".join(json.dumps(row) + "\n" for row in rows), text=True,
+                             capture_output=True, timeout=60, env=ENV)
+        self.assertNotEqual(run.returncode, 0, run.stdout)
+        verdicts = [json.loads(line) for line in run.stdout.splitlines() if line.strip()]
+        self.assertEqual([(v["id"], v["ok"]) for v in verdicts], [("first", True)], run.stderr[-300:])
+
     def test_strict_refuses_a_syntax_constant_run_as_a_tactic(self):
         # For `autoParam α stx` the elaborator evaluates the constant `stx` and runs the tactic it evaluates
         # to. A candidate's own `def stx : Syntax` builds that tactic from names it only quotes, which the scan
