@@ -134,6 +134,17 @@ class PolicyDefaults(unittest.TestCase):
         verdicts = [json.loads(line) for line in run.stdout.splitlines() if line.strip()]
         self.assertEqual([(v["id"], v["ok"]) for v in verdicts], [("first", True)], run.stderr[-300:])
 
+    def test_a_trailing_comma_in_the_imports_changes_no_validator(self):
+        # `regular` reads `--imports "Init,"` as `Init`. `elaborated` and `graph` wrote an `import` line for the
+        # empty name after the comma, and failed to import.
+        with tempfile.TemporaryDirectory(prefix="leaner-graph-") as graph:
+            for validator, extra in (("regular", ()), ("elaborated", ()), ("graph", ("--graph", graph))):
+                runs = [subprocess.run([LEAN, "-j1", "--turbo", validator, "--imports", imports, *extra], input="",
+                                       text=True, capture_output=True, timeout=60, env=ENV)
+                        for imports in ("Init", "Init,")]
+                self.assertNotIn("failed to import", runs[1].stderr, validator)
+                self.assertEqual(runs[1].returncode, runs[0].returncode, (validator, runs[1].stderr[-600:]))
+
     def test_strict_refuses_a_syntax_constant_run_as_a_tactic(self):
         # For `autoParam α stx` the elaborator evaluates the constant `stx` and runs the tactic it evaluates
         # to. A candidate's own `def stx : Syntax` builds that tactic from names it only quotes, which the scan

@@ -354,8 +354,7 @@ def runElaborated (args : List String) : IO UInt32 := do
     | .error e => return ← usageError "lean-elaborated-turbo" e
     | .ok c => pure c
   let t0 ← IO.monoMsNow
-  let headerSrc := (cfg.imports.splitOn "," |>.map (fun m => s!"import {m.trimAscii.toString}")
-                    |> String.intercalate "\n") ++ "\n"
+  let headerSrc := headerSource cfg.imports
   let inputCtx := Parser.mkInputContext headerSrc "<header>"
   let (hdr, messages) ← readImportHeader inputCtx
   let (env, messages) ← Elab.processHeader hdr {} messages inputCtx
@@ -435,8 +434,7 @@ def runGraph (args : List String) : IO UInt32 := do
     return 2
 
   let t0 ← IO.monoMsNow
-  let headerSrc := (cfg.imports.splitOn "," |>.map (fun m => s!"import {m.trimAscii.toString}")
-                    |> String.intercalate "\n") ++ "\n"
+  let headerSrc := headerSource cfg.imports
   let inputCtx := Parser.mkInputContext headerSrc "<header>"
   let (hdr, messages) ← readImportHeader inputCtx
   let (env, messages) ← Elab.processHeader hdr {} messages inputCtx
@@ -493,7 +491,7 @@ def usage : String :=
   "        A Lean graph: the hash-consed Expr DAG written by --mode dag.\n" ++
   "\n" ++
   "  Checking modes take --strict for opt-in syntax/option/axiom restrictions.\n" ++
-  "  Common: --imports M1,M2 (default Std), --quiet,\n" ++
+  "  Common: --imports M1,M2 (default Std), --quiet. regular also takes\n" ++
   "          --auto-implicit (let Lean invent binders for unknown names;\n" ++
   "          off by default, as in Mathlib, because leaving it on accepts\n" ++
   "          statements about invented variables).\n" ++
