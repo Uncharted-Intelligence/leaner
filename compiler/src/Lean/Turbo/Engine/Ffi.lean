@@ -52,6 +52,11 @@ this process has run tasks, with none still running; see
 /-- Non-blocking reap. High 32 bits are `0` when no child has exited. -/
 @[extern "lean_turbo_try_wait_any"] opaque tryWaitAny : IO UInt64
 
+/-- Open the FIFO at `path` for writing without blocking, and close it: its reader, if it has no other writer,
+sees the end of its input again. A FIFO with another writer or no reader, or a path that is no FIFO, is left as it
+was (`lean_turbo_kick_fifo` in `runtime/turbo.c`). -/
+@[extern "lean_turbo_kick_fifo"] opaque kickFifo (path : @& String) : IO Unit
+
 /-- `_exit(2)`: never returns, and never flushes buffers inherited from the parent. -/
 @[extern "lean_turbo_exit_now"] opaque exitNow : UInt32 → IO Unit
 

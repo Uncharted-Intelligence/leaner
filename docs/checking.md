@@ -198,7 +198,9 @@ largest requests go first. A pool that writes exports (`--export-terms`,
 `--export-delta`, `--export-statements`) checks every request itself instead,
 batched or streamed, so that each accepted request has export files of its own.
 With `--stream` it dispatches each request as it arrives and stays up until its
-input ends.
+input ends. Once every request is answered, the pool waits for its workers to
+leave, at most 10 seconds; a worker still running then, for example one waiting
+for a program a candidate started, ends with the pool.
 
 A worker that crashes or exceeds `--timeout` seconds is replaced by a spare;
 `--spares N` (default `max(2, jobs / 2)`) is how many replacements a run may use,

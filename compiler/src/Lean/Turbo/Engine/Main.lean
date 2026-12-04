@@ -712,6 +712,36 @@ private def waitChildren : IO Unit := do
     let result ← waitAny
     if (result >>> 32).toUInt32 == 0xFFFFFFFF then break
 
+/-- The wait for the workers once the batch is done: whether they all left within `limitMs`. A worker leaves when
+its request FIFO ends, and macOS now and then loses that end: a reader blocked in `read` on a FIFO whose last
+writer closes stays blocked, though nothing writes to the FIFO any more (a model of the pool in C saw it about
+once in 5,000 closes on a loaded Mac, and a `leaner check` waited on such a worker for 17 minutes). So once a
+second while it waits, the pool ends each request FIFO of its scratch directory again (`kickFifo`), which wakes
+such a worker and leaves every other as it is. A worker still running after `limitMs`, for example one waiting
+for a program a candidate started, ends with the pool (`endWith`). -/
+private def waitWorkers (scratch : String) (limitMs : Nat := 10000) : IO Bool := do
+  let start ← IO.monoMsNow
+  let mut kicked := start
+  let mut pause : UInt32 := 1
+  repeat
+    let pid := ((← tryWaitAny) >>> 32).toUInt32
+    -- No child left; or one has just left, and the next may follow at once.
+    if pid == 0xFFFFFFFF then return true
+    if pid != 0 then
+      pause := 1
+      continue
+    let now ← IO.monoMsNow
+    if now - start ≥ limitMs then
+      IO.eprintln s!"[leaner] WARNING: a worker was still running {now - start} ms after the batch; the pool ends without it"
+      return false
+    if now - kicked ≥ 1000 then
+      kicked := now
+      for entry in (← try System.FilePath.readDir scratch catch _ => pure #[]) do
+        if entry.fileName.endsWith ".req" then kickFifo entry.path.toString
+    IO.sleep pause
+    pause := min (pause * 2) 50
+  return true
+
 /-- Elaborate the distinct trusted contexts (header and statement) of `reqs` into the checker's
 cache before the workers are forked, on `cfg.jobs` dedicated threads; every worker inherits the
 cache. Each worker would otherwise elaborate every statement it meets, and a statement with many
@@ -2102,8 +2132,8 @@ def main (args : List String) : IO UInt32 := do
       try runBatch cfg
       finally
         let tWait ← IO.monoMsNow
-        waitChildren
-        IO.eprintln s!"[leaner] workers exited {(← IO.monoMsNow) - tWait} ms after the batch"
+        if ← waitWorkers cfg.scratch then
+          IO.eprintln s!"[leaner] workers exited {(← IO.monoMsNow) - tWait} ms after the batch"
         if own then try IO.FS.removeDirAll cfg.scratch catch _ => pure ()
       if ← exhaustedRef.get then
         -- Not through `exit`, which waits for the read of the input a stream's reader is in.

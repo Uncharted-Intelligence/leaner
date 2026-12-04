@@ -13,6 +13,7 @@ LEAN_EXPORT lean_obj_res lean_turbo_owner_pipe(lean_obj_arg w) { (void)w; return
 LEAN_EXPORT lean_obj_res lean_turbo_end_with(uint32_t end, lean_obj_arg w) { (void)end; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_wait_any(lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
 LEAN_EXPORT lean_obj_res lean_turbo_try_wait_any(lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
+LEAN_EXPORT lean_obj_res lean_turbo_kick_fifo(b_lean_obj_arg path, lean_obj_arg w) { (void)path; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_exit_now(uint32_t code, lean_obj_arg w) { exit((int)code); }
 LEAN_EXPORT lean_obj_res lean_turbo_reap_orphans(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_set_limits(uint64_t mem_bytes, uint32_t cpu_secs, lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
@@ -423,6 +424,22 @@ LEAN_EXPORT lean_obj_res lean_turbo_try_wait_any(lean_obj_arg w) {
   pid_t p = waitpid(-1, &status, WNOHANG);
   uint64_t r = ((uint64_t)(uint32_t)(int32_t)p << 32) | (uint32_t)status;
   return lean_io_result_mk_ok(lean_box_uint64(r));
+}
+
+/* End the FIFO at `path` once more: open it for writing without blocking, and close it. Its reader, if it has no
+   other writer, sees the end of its input again; a FIFO that still has a writer, or that has no reader, is left as
+   it was, and so is a path that is no FIFO. macOS now and then loses the wakeup of a reader blocked in read(2) on a
+   FIFO whose last writer closes it: the reader stays blocked though nothing writes to it any more, until the FIFO
+   is closed again. */
+LEAN_EXPORT lean_obj_res lean_turbo_kick_fifo(b_lean_obj_arg path, lean_obj_arg w) {
+  (void)w;
+  struct stat st;
+  const char *p = lean_string_cstr(path);
+  if (stat(p, &st) == 0 && S_ISFIFO(st.st_mode)) {
+    int fd = open(p, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd >= 0) close(fd);
+  }
+  return lean_io_result_mk_ok(lean_box(0));
 }
 
 /* _exit(2): leave immediately without running atexit handlers or flushing the
