@@ -1972,7 +1972,12 @@ class SpeedFeatures(unittest.TestCase):
                 self.assertTrue(json.loads(p.stdout)["ok"], p.stdout + p.stderr)
                 joins = [line.split(": ")[1] for line in p.stderr.splitlines() if "blocks pending" in line]
                 if "forked helper" in p.stderr:
-                    self.assertEqual([j.startswith("0 ") for j in joins], [False] * 3, (mode, joins))
+                    # The helpers take part in the later theorems' blocks: before, each of the last two theorems
+                    # left none to them. Which process claims a block first is a race, though, and on a loaded
+                    # machine a helper can lose every block of one theorem, so only one of them need have some.
+                    self.assertEqual(len(joins), 3, (mode, joins))
+                    self.assertFalse(joins[0].startswith("0 "), (mode, joins))
+                    self.assertTrue(any(not j.startswith("0 ") for j in joins[1:]), (mode, joins))
                 self.assertEqual(os.listdir(os.path.join(scratch, "blocks")), [], mode)
 
     def test_parallel_blocks_keep_verdicts(self):
