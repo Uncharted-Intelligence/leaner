@@ -6,7 +6,8 @@ without a Lean toolchain or a 7 GB Mathlib. It implements the protocol the
 client actually depends on, and nothing about Lean:
 
 * batch mode reads `{"id","cmd"}` lines and answers one verdict each, in a
-  deliberately shuffled order so the client's re-ordering is exercised;
+  deliberately shuffled order so the client's re-ordering is exercised; in
+  kernel mode a term's `value` stands in for `cmd`;
 * tactic mode answers `init`, `apply`, `apply_many`, `drop` and `stats`;
 * a `cmd` or tactic containing `BOOM` fails, `HANG` never answers, `HARD_EXIT`
   exits with the server's hard-timeout status, and `GARBAGE` emits a line that
@@ -99,14 +100,16 @@ def parse_args(argv: list[str]) -> dict[str, object]:
     return opts
 
 
-def run_batch(stream: bool = False) -> None:
+def run_batch(stream: bool = False, kernel: bool = False) -> None:
     time.sleep(float(os.environ.get("FAKE_LEANER_STARTUP_S", "0")))
     out = []
     held: dict[str, dict[str, object]] = {}
+    n = -1
     for line in sys.stdin:
         line = line.strip()
         if not line:
             continue
+        n += 1
         req = json.loads(line)
         if stream and req.get("op") == "cancel":
             # As the engine: a request still being checked stops and is answered as canceled; the cancel itself
@@ -117,8 +120,10 @@ def run_batch(stream: bool = False) -> None:
                 print(json.dumps({"id": rid, "ok": False, "canceled": True, "errors": ["canceled"], "ms": 1}),
                       flush=True)
             continue
-        cmd = str(req.get("cmd", ""))
-        rid = str(req.get("id", "?"))
+        # A term line (kernel mode) has no `cmd`: its value stands in for it. A line without an `id` is named by
+        # its position, as the engine names it.
+        cmd = json.dumps(req.get("value", "")) if kernel else str(req.get("cmd", ""))
+        rid = str(req.get("id", f"req-{n}" if kernel else "?"))
         if stream and "HOLD" in cmd:
             held[rid] = req
             continue
@@ -369,7 +374,7 @@ def main() -> None:
     else:
         if opts["stream"] and opts["mode"] not in ("pool", "kernel"):
             die(f"--stream is only valid with --mode pool or kernel: {opts['mode']} answers in request order from a batch read up front")
-        run_batch(stream=bool(opts["stream"]))
+        run_batch(stream=bool(opts["stream"]), kernel=opts["mode"] == "kernel")
 
 
 if __name__ == "__main__":

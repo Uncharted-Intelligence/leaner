@@ -173,6 +173,30 @@ def test_check_returns_request_order(fake: Path) -> None:
     assert all(r.ok for r in results)
 
 
+def test_check_terms_returns_the_order_of_the_lines(fake: Path) -> None:
+    """`check_terms` returned the verdicts in the engine's completion order: a caller pairing them with its
+    lines, as `check` allows, gave wrong terms other terms' verdicts. They come in the order of the lines now,
+    matched by id, with the same guarantees as `check`."""
+    import json
+
+    from leaner.errors import LeanerError
+
+    lines = [json.dumps({"id": f"t{i}", "name": f"t{i}", "value": "BOOM" if i % 2 else ["const", "True.intro", []]})
+             for i in range(10)]
+    lines.append(json.dumps({"name": "anonymous", "value": ["const", "True.intro", []]}))
+    results = checker(fake).check_terms(lines)
+    assert [r.id for r in results] == [f"t{i}" for i in range(10)] + ["req-10"]
+    assert [r.ok for r in results] == [i % 2 == 0 for i in range(10)] + [True]
+    with pytest.raises(LeanerUsageError, match="unique"):
+        checker(fake).check_terms([json.dumps({"id": "same"}), json.dumps({"id": "same"})])
+    with pytest.raises(LeanerUsageError, match="must be a string"):
+        checker(fake).check_terms([json.dumps({"id": 7})])
+    with pytest.raises(LeanerUsageError, match="not JSON"):
+        checker(fake).check_terms(["{not json"])
+    with pytest.raises(LeanerError, match="one-result-per-request"):
+        checker(fake).check_terms([json.dumps({"id": "gone", "value": "DROPME"}), json.dumps({"id": "kept"})])
+
+
 def test_check_reports_failures_with_a_reason(fake: Path) -> None:
     results = checker(fake).check([("bad", "BOOM"), ("good", "theorem g : True := trivial")])
     by_id = {r.id: r for r in results}

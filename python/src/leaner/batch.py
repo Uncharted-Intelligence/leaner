@@ -32,8 +32,10 @@ import json
 import subprocess
 import threading
 import time
+from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -244,16 +246,55 @@ class BatchChecker:
     # -------------------------------------------------------- kernel replay --
     def check_terms(self, lines: Iterable[str]) -> list[TermResult]:
         """Kernel-check pre-elaborated terms in the wire format `--mode encode`
-        produces. No parser and no elaborator are involved."""
-        payload = "".join(l if l.endswith("\n") else l + "\n" for l in lines)
-        if not payload:
+        produces, and return the verdicts in the order of `lines`. No parser and no
+        elaborator are involved.
+
+        The engine answers in completion order, so verdicts are matched to lines by id, as
+        :meth:`check` matches them to requests: each line is one JSON object, whose `id`, when it
+        has one, is a string that no other line has. A line without an `id` is named `req-N`, N its
+        position in `lines`, as the engine names it.
+        """
+        texts: list[str] = []
+        ids: list[str] = []
+        for i, line in enumerate(lines):
+            text = line.strip()
+            try:
+                # Numbers as `Decimal`: a literal of more than 4,300 digits is a valid term, which `int` refuses.
+                term = json.loads(text, parse_int=Decimal, parse_float=Decimal)
+            except ValueError as exc:
+                raise LeanerUsageError(f"term {i} is not JSON: {exc}") from exc
+            if not isinstance(term, dict):
+                raise LeanerUsageError(f"term {i} is not a JSON object")
+            tid = term.get("id")
+            if tid is not None and not isinstance(tid, str):
+                raise LeanerUsageError(f"term {i}: `id` must be a string")
+            if "\n" in text or "\r" in text:
+                raise LeanerUsageError(f"term {i} spans several lines; send each term as one line")
+            texts.append(text)
+            ids.append(f"req-{i}" if tid is None else tid)
+        if not texts:
             return []
+        asked = set(ids)
+        if len(asked) != len(ids):
+            dupes = sorted(i for i, n in Counter(ids).items() if n > 1)
+            raise LeanerUsageError(
+                f"term ids must be unique to match verdicts to terms; repeated: {', '.join(dupes[:5])}"
+            )
         saved, self.options.mode = self.options.mode, "kernel"
         try:
-            rows = self._run(payload)
+            rows = self._run("".join(t + "\n" for t in texts))
         finally:
             self.options.mode = saved
-        return [TermResult.from_json(row) for row in rows]
+        by_id = {str(row.get("id")): row for row in rows}
+        missing = [i for i in ids if i not in by_id]
+        if missing:
+            extra = [f"{k}: {row.get('error')}" for k, row in by_id.items() if k not in asked]
+            raise LeanerError(
+                f"Leaner returned no verdict for {len(missing)} term(s), which breaks its "
+                f"one-result-per-request guarantee; first missing: {missing[0]!r}"
+                + (f"; verdicts for no term: {'; '.join(extra[:3])}" if extra else "")
+            )
+        return [TermResult.from_json(by_id[i]) for i in ids]
 
 
 class ResidentChecker:
