@@ -125,7 +125,12 @@ verdicts for 21 proofs, and for 1 with `--no-shared-instances`. What a worker ke
 no heartbeats to make, as it costs none to find: the interpreter's copies of
 imported code and constants and the native functions it looked up, the
 `exact?`/`rw?` index and the parts of it searches expanded, and the scoped
-entries of namespaces opened.
+entries of namespaces opened. With `LEANER_ROW_HEARTBEATS=1` in the environment,
+each answer gives the heartbeats its candidate's elaboration was charged
+(`hb`), so two builds, or two orders of the same requests, can be compared one
+request at a time. Shared typeclass answers can move a count by a few heartbeats
+from one run to the next; with `--no-shared-instances` two runs give the same
+counts.
 
 `--header-cache N` keeps the elaboration of up to N identical trusted headers of
 any kind across different statements; it helps when many statements share one

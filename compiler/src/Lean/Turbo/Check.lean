@@ -61,6 +61,8 @@ structure Result where
   msElab : Nat := 0
   msDecls : Nat := 0
   msAxioms : Nat := 0
+  /-- The heartbeats that the candidate's elaboration was charged, when `LEANER_ROW_HEARTBEATS` is set. -/
+  heartbeats : Option Nat := none
 
 structure Run where
   state : Command.State
@@ -1368,6 +1370,10 @@ def ensureSearchIndexes (env : Environment) (cmd : String) (step := false) : IO 
       IO.eprintln s!"[leaner] built the library-search indexes for this request (exact?: {exact}, rw?: {rw}) in {(← IO.monoMsNow) - t0} ms"
     catch e => IO.eprintln s!"[leaner] WARNING: could not build the library-search indexes ({e}); the search builds them"
 
+/-- Whether each request reports the heartbeats its candidate's elaboration was charged (`LEANER_ROW_HEARTBEATS`, read
+once): two builds, or two orders of the same requests, can then be compared request by request. -/
+private builtin_initialize rowHeartbeats : Bool ← return (← IO.getEnv "LEANER_ROW_HEARTBEATS").isSome
+
 /-- `header` and `statement` must come from the trusted harness; only `cmd` is candidate text. `onAccepted` gets an
 accepted candidate's environment, the declarations it added with the header's, and the statement its target was
 bound to. -/
@@ -1378,6 +1384,7 @@ def check (base : Command.State) (req : Request) (rl : Bool)
   let elabMs ← IO.mkRef 0
   let declsMs ← IO.mkRef 0
   let axiomsMs ← IO.mkRef 0
+  let charged ← IO.mkRef none
   let result ← try
     let headerText := req.header.getD ""
     let key := trustedKey base headerText req.statement rl
@@ -1403,9 +1410,11 @@ def check (base : Command.State) (req : Request) (rl : Bool)
         -- just now or kept from an earlier request: what they hold decides how much work, and so how many
         -- heartbeats, the candidate's elaboration takes.
         discard Meta.releaseDefEqFailures
+        let hb0 ← IO.getNumHeartbeats
         -- When the elaboration is over a block helper leaves, before the validation it has no part in.
         let run ← ParallelBlocks.request <|
           runText (expected.after header.state) req.cmd false rl (snaps? := some snaps)
+        if rowHeartbeats then charged.set (some ((← IO.getNumHeartbeats) - hb0))
         pure (run, ← diagnostics run)
       if !result.errors.isEmpty then pure result else do
         let (checked, binding) ←
@@ -1421,7 +1430,7 @@ def check (base : Command.State) (req : Request) (rl : Bool)
   let axioms ← axiomsMs.get
   markInterrupted { result with
     elapsedMs := elapsed, msElab := elaboration, msDecls := decls, msAxioms := axioms,
-    msSetup := elapsed - elaboration - decls - axioms }
+    msSetup := elapsed - elaboration - decls - axioms, heartbeats := ← charged.get }
 
 /-- `cs` as `lean` runs a file: with Lean's own kernel check of every declaration on, `Elab.async` set only
 where the file sets it, and `internal.cmdlineSnapshots` on, as `lean` sets it for a file (`runFrontend`), which

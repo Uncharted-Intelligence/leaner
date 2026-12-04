@@ -520,6 +520,29 @@ class SpeedFeatures(unittest.TestCase):
             if "--warm-contexts" in flags:
                 self.assertLessEqual(max(r["t_setup"] for r in rows), 5, rows)
 
+    def test_a_request_reports_the_heartbeats_it_was_charged_when_asked(self):
+        # With `LEANER_ROW_HEARTBEATS` set, each answer gives the heartbeats its candidate's elaboration was charged,
+        # what `maxHeartbeats` limits (`hb`), so two builds or two orders of the same requests can be compared one
+        # request at a time. It holds the theorem's own count, and the same requests in a new pool that shares no
+        # instance answers get the same counts: shared answers can move them by a few heartbeats from one run to the
+        # next. Without the variable an answer has no such field.
+        count = ('open Lean Elab Command in\nelab "hb_count " c:command : command => do\n'
+                 '  let h0 ← IO.getNumHeartbeats\n  elabCommand c\n'
+                 '  logInfo m!"hb {(← IO.getNumHeartbeats) - h0}"\n')
+        rows = [request("counted", count + "hb_count theorem proof : True := by simp"),
+                request("plain", "theorem proof : True := by decide")]
+        args = ("--mode", "pool", "--jobs", "1", "--spares", "0")
+        self.assertEqual([r for r in batch(rows, *args) if "hb" in r], [])
+        runs = [{r["id"]: r for r in batch(rows, *args, *more, env={"LEANER_ROW_HEARTBEATS": "1"})}
+                for more in ((), ("--no-shared-instances",), ("--no-shared-instances",))]
+        for got in runs:
+            self.assertTrue(all(r["ok"] for r in got.values()), got)
+            inner = next(int(w.split()[1]) for w in got["counted"]["warnings"] if w.startswith("hb "))
+            self.assertGreater(inner, 0, got)
+            self.assertGreaterEqual(got["counted"]["hb"], inner, got)
+            self.assertGreater(got["plain"]["hb"], 0, got)
+        self.assertEqual(*[{i: r["hb"] for i, r in got.items()} for got in runs[1:]])
+
     def test_a_pool_short_of_file_descriptors_answers_or_says_so(self):
         # Each worker takes two descriptors of the pool. With too few for all of them the pool stayed without
         # a word, and with just enough it answered and then stayed: to let go of a worker's fifo it opened

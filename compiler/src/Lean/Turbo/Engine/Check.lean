@@ -89,6 +89,8 @@ structure CheckResult where
   /-- Nodes in the elaborated proof term, i.e. the size of the `Expr` a model
       would have to emit instead of the tactic script. -/
   termNodes : Nat := 0
+  /-- The heartbeats that the candidate's elaboration was charged (`LEANER_ROW_HEARTBEATS`). -/
+  heartbeats : Option Nat := none
   deriving Inhabited
 
 private abbrev SizeM := StateM (Std.HashMap Expr Nat)
@@ -273,7 +275,7 @@ def checkAgainst (cmdState : Command.State) (src : String) (_fileName : String :
     elapsedMs := result.elapsedMs, msSetup := result.msSetup, msElab := result.msElab,
     msDecls := result.msDecls, msAxioms := result.msAxioms,
     msKernel := ← kernelUs.get, nKernel := if kernelBench then result.decls.size else 0,
-    srcChars := src.length, termNodes := ← nodes.get,
+    srcChars := src.length, termNodes := ← nodes.get, heartbeats := result.heartbeats,
     termsFile := if exported then exportPath else none,
     deltaFile := if exported then deltaPath else none,
     statementFile := if exported then statementPath else none }
@@ -330,6 +332,9 @@ def CheckResult.toJson (r : CheckResult) (id : String) : Lean.Json :=
         | none => [])
     ++ (match r.statementFile with
         | some path => [("statement", .str path)]
+        | none => [])
+    ++ (match r.heartbeats with
+        | some n => [("hb", .num n)]
         | none => [])
     ++ (match r.policy with
         | some rule => [("policy", .str rule)]
