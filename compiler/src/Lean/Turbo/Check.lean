@@ -366,8 +366,12 @@ where
     let run := { run with messages := run.messages ++ messages }
     if stx.isOfKind ``Parser.Command.eoi then return run
     if !rl && Parser.isTerminalCommand stx then
-      -- `#exit` ends the text, as in a file; an `import` after the file's start is Lean's error.
-      return if stx.isOfKind ``Parser.Command.import then { run with error := lateImport } else run
+      -- An `import` after the file's start is Lean's error. `#exit` ends the text, as in a file, with Lean's
+      -- warning, which `warningAsError` makes an error; a trusted header's ends without one.
+      if stx.isOfKind ``Parser.Command.import then return { run with error := lateImport }
+      if header then return run
+      let result ← elaborate run.state stx ctx ps.pos snaps?
+      return { result with messages := run.messages ++ result.messages, scopeOnly := run.scopeOnly }
     if rl then
       if let some r := Policy.checkCommand locals stx then
         return { run with error := r.message, policy := r.rule.name }

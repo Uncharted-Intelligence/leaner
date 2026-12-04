@@ -97,7 +97,10 @@ A verdict has `ok`, `errors`, `warnings`, the declarations the candidate added
 Without `--strict`, Leaner accepts what Lean accepts: `sorry` (reported as
 `used_sorry`), axioms the candidate declares (`declared_axiom`), and
 `native_decide`. A rejected verdict may have empty `decls` and `axioms`; that does
-not certify anything about a proof that was never completed.
+not certify anything about a proof that was never completed. The pool does not run
+Lean's linters unless `--linters` is given, so their warnings, which `set_option
+warningAsError true` would make errors in `lean`, are neither reported nor errors.
+Whole files (`--files`) run them, as `lean` does, unless `--strict` is given.
 
 Leaner elaborates a theorem's statement and proof together, as
 `lean -DElab.async=false` does. `lean`'s default elaborates the proof after the

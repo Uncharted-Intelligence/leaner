@@ -285,6 +285,19 @@ class SpeedFeatures(unittest.TestCase):
             for i in ("prelude", "fewer", "module"):
                 self.assertIn("the file's header is not the pool's", " ".join(got[i]["errors"]), (flags, got[i]))
 
+    def test_exit_gives_leans_warning(self):
+        # `#exit` ends a text as it ends a file, with Lean's warning, which `warningAsError` makes an error. The text
+        # ended without it: under `set_option warningAsError true` the pool accepted what `lean` rejects.
+        rows = [request("warns", "theorem proof : True := trivial\n#exit\n"),
+                request("error", "set_option warningAsError true\ntheorem proof : True := trivial\n#exit\n")]
+        for flags in ((), ("--files",)):
+            if flags:
+                rows = [dict(id=r["id"], cmd=r["cmd"]) for r in rows]
+            got = {r["id"]: r for r in batch(rows, "--mode", "pool", "--jobs", "1", *flags)}
+            self.assertEqual({i: r["ok"] for i, r in got.items()}, {"warns": True, "error": False}, (flags, got))
+            self.assertIn("using 'exit' to interrupt Lean", " ".join(got["warns"]["warnings"]), (flags, got))
+            self.assertIn("using 'exit' to interrupt Lean", " ".join(got["error"]["errors"]), (flags, got))
+
     def test_blank_lines_get_no_answer_and_numbers_count_the_others(self):
         # docs/checking.md: a line of spaces and tabs only, or none, gets no answer, and `req-N` and
         # `parse-error-N` give a line's position among the other lines, from 0.
