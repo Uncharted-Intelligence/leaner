@@ -250,6 +250,23 @@ class LeanerCheck(unittest.TestCase):
         done = leaner("check", "task.lean", cwd=self.dir)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
+    def test_files_with_other_imports_are_checked_side_by_side(self):
+        # Each file says it has started, then waits for the other to start. Checked one group of imports after
+        # another, as they were, the first file waited in vain; groups are checked side by side within --jobs.
+        for name, other, imports in (("a", "b", "Init"), ("b", "a", "Std")):
+            started, waited = json.dumps(str(self.dir / f"{name}.started")), json.dumps(str(self.dir / f"{other}.started"))
+            (self.dir / f"{name}.lean").write_text(
+                f"import {imports}\n\n"
+                "#eval show IO Unit from do\n"
+                f"  IO.FS.writeFile {started} \"\"\n"
+                "  for _ in [0:600] do\n"
+                f"    if ← System.FilePath.pathExists {waited} then return\n"
+                "    IO.sleep 50\n"
+                f"  throw (IO.userError \"{other}.lean was not checked alongside {name}.lean\")\n")
+        done = leaner("check", "--jobs", "2", "a.lean", "b.lean", cwd=self.dir)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertTrue(done.stdout.splitlines()[-1].startswith("2 of 2 correct ("), done.stdout)
+
 
 class LeanerCommands(unittest.TestCase):
     def test_usage_errors_exit_with_two(self):

@@ -46,7 +46,9 @@ Each argument is one of:
 Each file is checked on its own, so a file cannot use what another file
 declares unless it imports it as a module, which must be built first (`lake
 build`). Files that share their imports load them once and are checked in
-parallel, including files written with Lean's `module` system. Leaner reports a file as soon as its check ends, so the order of the
+parallel, including files written with Lean's `module` system. Files with other
+imports are checked at the same time, each set of imports loaded by a process of
+its own, with at most `--jobs` files checked at once in all. Leaner reports a file as soon as its check ends, so the order of the
 entries can differ from run to run; the summary comes last.
 
 An entry starts with `✗` for a wrong proof and `!` for an incomplete one, that

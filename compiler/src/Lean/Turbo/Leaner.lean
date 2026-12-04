@@ -18,8 +18,9 @@ import Lean.Turbo.Json
 
 `leaner check`, `serve`, `tactics` and `build` in front of the checking engine (`lean --turbo`) and Lake.
 `check` reads `.lean` files, directories and `.jsonl` proof lists, groups the files that share their
-imports, and runs one engine pool per group: the imports are loaded once and the files are checked in
-parallel, each in isolation. It reports each proof that is not correct and a summary. The other commands
+imports, and runs one engine pool per group, several groups at once within `--jobs` workers: the imports
+are loaded once and the files are checked in parallel, each in isolation. It reports each proof that is
+not correct and a summary. The other commands
 start the engine or Lake with the user's arguments and pass their exit status on.
 -/
 
@@ -337,13 +338,11 @@ private def withTempHeaderFile (spec : HeaderSpec) (k : Option System.FilePath �
   match spec with
   | .imports _ => k none
   | .moduleHeader src =>
-    let tmpDir := (← IO.getEnv "TMPDIR").getD "/tmp"
-    let pid ← IO.Process.getPID
-    let stamp ← IO.monoNanosNow
-    let path : System.FilePath := System.FilePath.mk tmpDir / s!"leaner-hdr-{pid}-{stamp}.lean"
-    IO.FS.writeFile path src
-    try k (some path)
-    finally try IO.FS.removeFile path catch _ => pure ()
+    -- A file of its own, which no group checked at the same time can take.
+    IO.FS.withTempFile fun handle path => do
+      handle.putStr src
+      handle.flush
+      k (some path)
 
 /-- Checks `jobs` in one engine pool and passes each verdict, with the engine's line, to `report` as it
 comes; returns the ids answered and the engine's last log line. -/
@@ -353,7 +352,8 @@ private def runPool (s : Settings) (spec : HeaderSpec) (files : Bool) (jobs : Ar
     let child ← IO.Process.spawn {
       cmd := (← IO.appPath).toString, args := poolArgs s spec headerFile? files, env := (← environment)
       stdin := .piped, stdout := .piped, stderr := .piped }
-    let log ← IO.asTask child.stderr.readToEnd
+    -- A thread of its own: the reads of pools checked side by side must not wait for each other.
+    let log ← IO.asTask (prio := .dedicated) child.stderr.readToEnd
     let (stdin, child) ← child.takeStdin
     send stdin jobs
     let own : Std.HashMap String Nat := jobs.foldl (init := {}) fun m j =>
@@ -450,30 +450,63 @@ def importHelp (spec : HeaderSpec) : String :=
   s!"leaner check: cannot import {spec.describe}. Run Leaner inside a Lake project that provides it, after \
   `lake exe cache get` or `lake build`, or set LEAN_PATH to where it is built."
 
+/-- Checks one group and reports its verdicts. Returns whether its imports loaded: the proofs it could not
+check because they did not are counted as not checked, and the problem is explained on standard error. -/
+def checkGroup (s : Settings) (tally : IO.Ref Tally) (report : Verdict → String → IO Unit)
+    (spec : HeaderSpec) (files : Bool) (jobs : Array Job) : IO Bool := do
+  let unchecked ← IO.mkRef 0
+  runGroup s spec files jobs fun v line =>
+    -- Only a proof that the engine left unanswered, which comes without a line of the engine's, can say
+    -- that the imports did not load: an answer's error is the proof's own text, which can read the same.
+    if line.isEmpty && v.reason.startsWith "failed to import" then unchecked.modify (· + 1) else report v line
+  let n ← unchecked.get
+  if n == 0 then return true
+  tally.modify fun t => { t with unchecked := t.unchecked + n }
+  IO.eprintln (importHelp spec)
+  return false
+
+/-- The workers of a group of `n` proofs: one per proof, up to `--jobs`. -/
+def Settings.workersFor (s : Settings) (n : Nat) : Nat := max 1 (min n s.jobs)
+
 def check (s : Settings) : IO UInt32 := do
   let start ← IO.monoMsNow
   let (groups, failed) ← try collect s catch e => IO.eprintln s!"leaner check: {e}"; return 2
   let tally ← IO.mkRef ({} : Tally)
   let report := fun (v : Verdict) (line : String) => do tally.modify (·.add v); output s v line
   for v in failed do report v ""
+  -- The groups are checked side by side, each by a pool of its own with a worker per proof, as long as
+  -- their workers add up to at most `--jobs`; the largest start first. One group at a time, files with
+  -- other imports each waited for their own imports to load, one after another, with the other workers idle.
   -- Imports that cannot be loaded are a setup error (exit 2), but the groups whose imports load are still
-  -- checked and reported: the run stopped at the first group that could not import, without the verdicts
-  -- of the groups after it.
-  let mut unimportable := false
-  for (spec, files, jobs) in groups do
-    let unchecked ← IO.mkRef 0
-    runGroup s spec files jobs fun v line =>
-      -- Only a proof that the engine left unanswered, which comes without a line of the engine's, can say
-      -- that the imports did not load: an answer's error is the proof's own text, which can read the same.
-      if line.isEmpty && v.reason.startsWith "failed to import" then unchecked.modify (· + 1) else report v line
-    let n ← unchecked.get
-    if n > 0 then
-      tally.modify fun t => { t with unchecked := t.unchecked + n }
-      IO.eprintln (importHelp spec)
-      unimportable := true
+  -- checked and reported.
+  let order := groups.qsort fun (a, _, x) (b, _, y) =>
+    x.size > y.size || (x.size == y.size && a.sortKey < b.sortKey)
+  let mut running : List (Task (Nat × Except IO.Error Bool)) := []
+  let mut free := s.jobs
+  let mut loaded := true
+  let mut error? : Option IO.Error := none
+  for (spec, files, jobs) in order do
+    let workers := s.workersFor jobs.size
+    while free < workers do
+      if h : 0 < running.length then
+        let ((n, r), rest) ← IO.waitAny' running h
+        running := rest
+        free := free + n
+        match r with
+        | .ok ok => loaded := loaded && ok
+        | .error e => error? := error? <|> some e
+      else break
+    free := free - workers
+    let group := checkGroup { s with jobs := workers } tally report spec files jobs
+    running := (← BaseIO.asTask (prio := .dedicated) do return (workers, ← group.toBaseIO)) :: running
+  for t in running do
+    match (← IO.wait t).2 with
+    | .ok ok => loaded := loaded && ok
+    | .error e => error? := error? <|> some e
+  if let some e := error? then throw e
   let t ← tally.get
   unless s.json do IO.println (t.summary ((← IO.monoMsNow) - start))
-  return if unimportable then 2 else if t.wrong + t.incomplete == 0 then 0 else 1
+  return if !loaded then 2 else if t.wrong + t.incomplete == 0 then 0 else 1
 
 /-! ## The other commands -/
 

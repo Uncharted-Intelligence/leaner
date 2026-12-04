@@ -110,7 +110,8 @@ CI job.
 Each file is checked on its own: a file cannot use what another file declares
 unless it imports it as a module, which must then be built first (`lake build`).
 Files that share their imports load them once and are checked in parallel,
-including files written with Lean's `module` system.
+including files written with Lean's `module` system. Files with other imports
+are checked at the same time, with at most `--jobs` files checked at once.
 
 **With Mathlib**, run Leaner inside a Lake project that depends on Mathlib for
 any supported Lean release (`>= v4.33.0`, such as `v4.33.0`, `v4.34.0`, or
