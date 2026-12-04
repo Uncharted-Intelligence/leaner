@@ -49,7 +49,7 @@ def stateAddr {σ : Type} (s : σ) : USize := 0
 Runs `x` without counting its allocations as heartbeats, which `maxHeartbeats` limits. How much work
 the sharing machinery does to key, find and keep an answer depends on what the runs before stored,
 so it is not charged; a run that uses an answer another run shared is charged the heartbeats of the
-searches that found it instead, once (`SharedCost`). A run's heartbeats then do not depend on the
+searches that found it instead, as often as Lean would search (`SharedCost`). A run's heartbeats then do not depend on the
 runs before it in the process, as Lean's own `Environment.realizeValue` keeps them from depending on
 which thread realized a value first, and as its incremental elaboration charges a reused step the
 heartbeats it took (`Core.withRestoreOrSaveFull`).
@@ -162,12 +162,14 @@ structure SharedSynthInstanceKey where
 /--
 What a run that uses a shared answer is charged, in heartbeats. A search's own steps are counted
 per problem it poses; a problem with metavariables is posed again by every search that needs it,
-while one without is searched once per run, which then finds its outcome kept. So the cost lists
+while one without is searched once per search, whose table then holds its outcome. So the cost lists
 each problem without metavariables that the search for the answer searched, or used the outcome
 of, directly or through the problems it depended on, with the heartbeats of its own steps and of
-those of the problems with metavariables reached from it; the problem of the answer comes first. A
-run is charged for each problem it has not yet searched or been charged for, as alone it would
-have searched those and found the others kept.
+those of the problems with metavariables reached from it; the problem of the answer comes first.
+Lean's cache keeps only the outcome of the problem a search was for, under its local instances and
+`synthPending` depth, and every search starts with an empty table: an answer used at the top level
+is charged in full, and one used within a search for each problem the search has not yet searched
+or been charged for, as alone it would have searched those and found the others in its table.
 -/
 structure SharedCost where
   /-- Each problem's identity (the hash of its key) and its heartbeats, alternating:

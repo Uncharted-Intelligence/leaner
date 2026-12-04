@@ -970,6 +970,71 @@ class SpeedFeatures(unittest.TestCase):
                 self.assertTrue(got["ok"] and lean, got)
                 self.assertEqual(got["warnings"], lean)
 
+    def test_a_request_is_charged_for_every_instance_search_lean_would_make(self):
+        # Lean keeps the outcome of an instance problem only under its local instances and `synthPending` depth, and
+        # every search starts with an empty table. With shared instances, a request was charged nothing for a closed
+        # problem it had searched once already: posed again under a local instance its search does not read, at
+        # another depth, as a subgoal of a later search, or after it failed, where Lean searches again. The pool then
+        # accepted proofs that `lean` (v4.33.0-v4.35.0) and `--no-shared-instances` reject for heartbeats (b150:
+        # 3 rows, 5 pools each). Now each such use is charged as the search it stands for: in full at the top level,
+        # and within a search for the problems the search has not yet derived or been charged for.
+        def nest(base, depth=100):
+            return "List (" * depth + base + ")" * depth
+
+        def pose(tag, base, depth=100, fallible=False):
+            t = f"([] : {nest(base, depth)})"
+            return f"  have _{tag} : Std.Format := " + (f"by first | exact repr {t} | exact .nil" if fallible else f"repr {t}") + "\n"
+
+        twice = ('open Lean Meta Elab Command in\nelab "pose_twice " t:term : command => liftTermElabM do\n'
+                 '  let ty ← Term.elabType t\n  discard <| synthInstance? ty\n'
+                 '  let m ← mkFreshExprMVar ty (kind := .synthetic)\n  discard <| Meta.synthPending m.mvarId!\n')
+        bases = ["Nat", "Int", "Bool", "String"]
+        rows = {
+            # Four closed problems, then the same four under a local instance that their searches do not read.
+            "insts": "theorem proof : True :=\n" + "".join(pose(f"a{i}", b) for i, b in enumerate(bases))
+                     + "  have inst : Hashable Empty := ⟨fun _ => 0⟩\n"
+                     + "".join(pose(f"b{i}", b) for i, b in enumerate(bases)) + "  trivial",
+            # A closed problem, then a problem whose search has it as a subgoal.
+            "subgoal": "theorem proof : True :=\n" + pose("a", "UInt8") + pose("b", "UInt8", 101) + "  trivial",
+            # A problem that fails, then one that failed as its subgoal.
+            "failure": "theorem proof : True :=\n" + pose("a", "(Char → Char)", fallible=True)
+                       + pose("b", "(Char → Char)", 99, fallible=True) + "  trivial",
+            # A problem at depth 0, then the same at depth 1, as the unifier poses a pending instance argument.
+            "depth": twice + "{limit}pose_twice Repr (" + nest("UInt16") + ")\ntheorem proof : True := trivial",
+        }
+
+        def cmd(name, limit=None):
+            option = f"set_option maxHeartbeats {limit} in\n" if limit is not None else ""
+            text = rows[name]
+            return text.replace("{limit}", option) if "{limit}" in text else option + text
+
+        def run(limits=None, *more):
+            got = batch([request(name, cmd(name, (limits or {}).get(name))) for name in rows],
+                        "--mode", "pool", "--jobs", "1", "--spares", "0", *more, env={"LEANER_ROW_HEARTBEATS": "1"})
+            return {r["id"]: r for r in got}
+
+        shared, alone = run(), run(None, "--no-shared-instances")
+        for name in rows:
+            with self.subTest(name):
+                self.assertTrue(shared[name]["ok"] and alone[name]["ok"], (shared[name], alone[name]))
+                # A subgoal answered from an earlier search is charged what deriving it cost there. Lean derives it
+                # again, and a search allocates more once the run's caches have grown: stock v4.35.0 counts 169,017
+                # for the search of `Repr` over 101 nested lists alone, 248,599 after the search over 100, and
+                # 175,557 when its `inferType` cache is emptied in between. That row is held to 80% (57% before).
+                floor = 80 if name == "subgoal" else 95
+                self.assertGreaterEqual(shared[name]["hb"], alone[name]["hb"] * floor // 100, (shared[name], alone[name]))
+        # At a limit of 72% of what each proof uses alone, the pool rejects it with shared instances as without
+        # (b150's scans: without sharing these proofs need 87-93% of it; the sharing that charged them nothing for
+        # the searches they repeat accepted them from 47-55%). A timeout counts only outside the searches, which
+        # have heartbeats of their own (`withCurrHeartbeats`), so the depth probe has no such limit.
+        limits = {name: alone[name]["hb"] * 72 // 100_000 for name in rows if name != "depth"}
+        for more in ((), ("--no-shared-instances",)):
+            got = run(limits, *more)
+            for name in limits:
+                with self.subTest(name, more=more):
+                    self.assertFalse(got[name]["ok"], (limits[name], got[name]))
+                    self.assertTrue(any("maximum number of heartbeats" in e for e in got[name]["errors"]), got[name])
+
     def test_a_requests_heartbeats_do_not_depend_on_the_requests_before_it(self):
         # Requests on one worker share instance answers, and `maxHeartbeats` limits what a command allocates. A
         # shared answer skipped its search and the search's heartbeats, and keying, finding and keeping answers
@@ -977,7 +1042,7 @@ class SpeedFeatures(unittest.TestCase):
         # limit was accepted after a request that had searched one of its problems, and one accepted alone was
         # rejected after requests with other options, whose answers it keyed and missed. Now the sharing is not
         # charged, and a request is charged for an answer another request found as for the searches it would
-        # have made alone, once; an answer it found itself costs nothing again, as in Lean's own cache.
+        # have made alone; one in Lean's own cache costs nothing again, as in Lean.
         count = ('open Lean Elab Command in\nelab "hb_count " c:command : command => do\n'
                  '  let h0 ← IO.getNumHeartbeats\n  elabCommand c\n'
                  '  logInfo m!"hb {(← IO.getNumHeartbeats) - h0}"\n')

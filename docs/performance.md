@@ -110,9 +110,11 @@ Candidates for the same statement share work automatically:
   library across a worker's checks.
 
 Sharing saves time, not heartbeats: a candidate is charged about the heartbeats
-it would use on a fresh worker. A typeclass answer found for an earlier
-candidate is charged what finding it cost, once per candidate, and the unifier's
-memos start empty for each candidate. The charge is close but not exact, because
+it would use on a fresh worker. A typeclass answer found by an earlier search is
+charged what finding it cost wherever Lean would search for it again: Lean keeps
+an answer only under the local instances and depth it was found at, and each of
+its searches derives its subproblems anew. The unifier's memos start empty for
+each candidate. The charge is close but not exact, because
 an answer taken from an earlier search does not fill the candidate's own caches
 the way searching would have. On 240 Mathlib proofs, each counted alone and
 after the others on one worker, nine counts in ten moved by less than 1%, and
