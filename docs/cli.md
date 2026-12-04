@@ -163,7 +163,8 @@ other imports, and `check` checks the files and lists whose imports differ
 without it. The tactic server imports a module of its own as well, so save its
 snapshot with `--tactics` (`leaner snapshot mathlib-tactics.snap --tactics`).
 Pass `--multi-file` for the smaller form that maps existing `.olean` files, or
-`--prebuild-search` to save the `exact?`/`apply?`/`rw?` indexes beside the image.
+`--prebuild-search` to save the `exact?`/`apply?`/`rw?` indexes beside the image;
+the smaller form is no image to save them beside, so the two are refused together.
 
 ## `leaner build`
 

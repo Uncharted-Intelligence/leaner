@@ -349,6 +349,10 @@ def parseArgs (args : List String) : Except String Config := do
     .error "--tactic-lanes > 1 is only valid with --mode tactic"
   if c.tacticLanes > 1 && c.isolateTactics then
     .error "--tactic-lanes > 1 cannot be combined with --isolate-tactics"
+  -- The search indexes are saved beside a snapshot image, which a multi-file snapshot is not: the snapshot was
+  -- written, and the run then failed for want of the image.
+  if c.saveSnapshot.isSome && c.multiFileSnapshot && c.prebuildSearch then
+    .error "--prebuild-search saves its indexes beside a snapshot image, which --multi-file-snapshot does not write"
   -- The strict policy must inspect the axiom closure; stock callers may omit the reported metadata.
   if c.strict && !c.axioms then
     .error s!"--no-axioms is incompatible with --strict"

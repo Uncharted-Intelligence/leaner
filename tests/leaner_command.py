@@ -296,6 +296,15 @@ class LeanerCommands(unittest.TestCase):
             self.assertEqual({v["id"]: v["ok"] for v in map(json.loads, done.stdout.splitlines())},
                              {"3": True, "5": False}, done.stdout + done.stderr)
 
+    def test_search_indexes_are_not_saved_with_a_multi_file_snapshot(self):
+        # The indexes are saved beside a snapshot image, which `--multi-file` does not write: the snapshot was
+        # saved, and the run then failed ('is not a snapshot image') with status 1.
+        with tempfile.TemporaryDirectory(prefix="leaner-snap-") as work:
+            done = leaner("snapshot", "init.snap", "--imports", "Init", "--multi-file", "--prebuild-search", cwd=work)
+            self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+            self.assertIn("--prebuild-search saves its indexes beside a snapshot image", done.stderr)
+            self.assertFalse(Path(work, "init.snap").exists())
+
     def test_commands_refuse_arguments_they_do_not_take(self):
         # `serve` and `tactics` read their requests on standard input: a file named on the command line was
         # ignored, and they answered what came on standard input instead.

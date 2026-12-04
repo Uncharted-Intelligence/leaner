@@ -153,7 +153,7 @@ copies the image into memory first, for a long-lived pool on a machine with the
 memory to spare. `--multi-file-snapshot` writes a much smaller form that maps the
 library's own `.olean` files, for machines that cannot hold the image.
 `--prebuild-search` also saves the `exact?`/`apply?`/`rw?` indexes beside the
-image.
+image (not with `--multi-file-snapshot`, which writes no image).
 
 An image is tied to the compiler and the library it was saved with: one whose
 dependencies changed, or that was cut short, is refused. Save it again after
