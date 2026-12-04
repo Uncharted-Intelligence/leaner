@@ -210,6 +210,16 @@ class LeanerCheck(unittest.TestCase):
         self.assertIn("✗ flag: took longer than 500 ms", done.stdout)
         self.assertIn("✗ own: took longer than 300 ms", done.stdout)
 
+    def test_a_proof_is_named_by_its_own_id_a_number_too(self):
+        # A number as `id` was replaced by the line number, which can be another proof's id: line 1's wrong proof
+        # was reported as `1`, the id of line 2's correct one, and no verdict was named `2`.
+        rows = [dict(id=2, target="t", statement="1 = 2", cmd="theorem t : 1 = 2 := rfl"),
+                dict(id="1", target="t", statement="1 = 1", cmd="theorem t : 1 = 1 := rfl")]
+        (self.dir / "ids.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        done = leaner("check", "ids.jsonl", "--imports", "Init", "--json", cwd=self.dir)
+        self.assertEqual(sorted((v["id"], v["ok"]) for v in map(json.loads, done.stdout.splitlines())),
+                         [("1", True), ("2", False)], done.stdout + done.stderr)
+
 
 class LeanerCommands(unittest.TestCase):
     def test_usage_errors_exit_with_two(self):
@@ -272,6 +282,19 @@ class LeanerCommands(unittest.TestCase):
             done = leaner("check", "spaced.jsonl", "--imports", "Init", "--json", "--jobs", "1", cwd=work)
             self.assertEqual({v["id"]: v["ok"] for v in map(json.loads, done.stdout.splitlines())},
                              {"3": True, "5": False}, done.stdout + done.stderr)
+
+    def test_the_proofs_of_a_list_have_names_of_their_own(self):
+        # Two proofs of one name could not be told apart: the report named both alike, and `check`, which
+        # reports a proof the engine left unanswered, could not tell which of the two had been answered.
+        with tempfile.TemporaryDirectory(prefix="leaner-list-") as work:
+            row = dict(target="t", statement="1 = 1", cmd="theorem t : 1 = 1 := rfl")
+            for name, rows, line in (("same.jsonl", [dict(row, id="a"), dict(row, id="b"), dict(row, id="a")], 3),
+                                     ("numbered.jsonl", [dict(row, id="2"), row], 2),
+                                     ("bool.jsonl", [dict(row, id=True)], 1)):
+                Path(work, name).write_text("".join(json.dumps(r) + "\n" for r in rows))
+                done = leaner("check", name, "--imports", "Init", cwd=work)
+                self.assertEqual(done.returncode, 2, (name, done.stdout + done.stderr))
+                self.assertIn(f"{name}:{line}: ", done.stderr)
 
     def test_module_system_files_are_checked(self):
         with tempfile.TemporaryDirectory(prefix="leaner-mod-") as work:

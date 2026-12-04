@@ -181,17 +181,31 @@ private def engineFields : List String :=
   ["cmd", "target", "statement", "header", "deadline_ms", "op", "alternatives"]
 
 /-- The proofs of a `.jsonl` list, under their own ids or their line numbers (blank lines count, as in
-an editor), prefixed with the file's name when there are several lists. -/
+an editor), prefixed with the file's name when there are several lists. An id is a string, or a number
+named by its text, and no two proofs of a list have the same name: a verdict is matched to its proof by it. -/
 def jsonlJobs (path : String) (qualify : Bool) : IO (Array Job) := do
   let lines ← IO.FS.lines path
   let mut jobs := #[]
+  let mut named : Std.HashMap String Nat := {}
   for h : i in [0:lines.size] do
     if lines[i].trimAscii.isEmpty then continue
     let request ← IO.ofExcept <| parseJson lines[i]
       |>.mapError (s!"{path}:{i + 1}: not a JSON object: " ++ ·)
     -- Other JSON (`[1]`, `3`) is no proof either; giving it an `id` panicked, and its verdict went astray.
     unless request matches .obj _ do throw <| IO.userError s!"{path}:{i + 1}: not a JSON object"
-    let id := (request.getObjValAs? String "id").toOption.getD s!"{i + 1}"
+    -- A number names the proof by its text, as the engine and the Python package name it. It was replaced by
+    -- the line number, which can be another proof's id, and the two verdicts were then reported under one name.
+    let (id, own) ← match request.getObjVal? "id" with
+      | .ok (.str id) => pure (id, true)
+      | .ok (.num n) => pure ((Json.num n).compress, true)
+      | .ok .null | .error _ => pure (s!"{i + 1}", false)
+      | .ok _ => throw <| IO.userError s!"{path}:{i + 1}: `id` must be a string or a number"
+    if let some first := named[id]? then
+      throw <| IO.userError <| if own then
+        s!"{path}:{i + 1}: the id `{id}` already names line {first}; each proof needs a name of its own"
+      else
+        s!"{path}:{i + 1}: a proof without an `id` is named by its line number, `{id}`, which already names line {first}; give it an id"
+    named := named.insert id (i + 1)
     let id := if qualify then s!"{path}:{id}" else id
     -- The engine is sent the fields it reads and none that it ignores (`metadata`, unknown ones): Lean's
     -- JSON writer spells a positive exponent out in digits, so a number that this reader takes could come

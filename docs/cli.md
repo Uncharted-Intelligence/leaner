@@ -59,7 +59,7 @@ A proof list holds one JSON object per line:
 
 | field | | meaning |
 |---|---|---|
-| `id` | optional | the proof's name in the report; the line number when it is missing |
+| `id` | optional | the proof's name in the report, a string or a number, which no other proof of the list has; the line number when it is missing |
 | `cmd` | required | the proof: Lean commands that declare `target` |
 | `target` | required | the name of the theorem `cmd` must declare |
 | `statement` | required | the type the theorem must have, as a Lean term |
