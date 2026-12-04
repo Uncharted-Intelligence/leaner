@@ -399,6 +399,14 @@ class LeanerCheck(unittest.TestCase):
             "universe_sync.lean": ("variable (α : Type _)\n\nset_option Elab.async false in\n" + theorem, True),
         })
 
+    def test_where_shows_the_options_lean_sets_for_a_file(self):
+        # `lean` turns `internal.cmdlineSnapshots` on for a file it runs, and `#where` lists it among the options set;
+        # the checker left it off, so a `#guard_msgs` over `#where` got the other verdict from `lean`'s.
+        self.check_as_lean({
+            "where_lean.lean": ("/-- info: set_option internal.cmdlineSnapshots true -/\n#guard_msgs in #where\n", True),
+            "where_bare.lean": ("/-- info: -- In root namespace with initial scope -/\n#guard_msgs in #where\n", False),
+        })
+
     def test_a_theorem_whose_proof_fails_is_reported_as_lean_reports_it(self):
         # `lean` elaborates a theorem's proof in a task that logs the exception that ends it, even an abort, which the
         # elaborator does not report elsewhere, or a recursion depth reached; whatever the proof does, the theorem's
