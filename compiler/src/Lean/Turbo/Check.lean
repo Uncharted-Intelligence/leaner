@@ -71,6 +71,9 @@ structure Run where
   policy : Option String := none
   /-- Every command of the run is a scope command (`isScopeCommand`); read for trusted headers. -/
   scopeOnly : Bool := true
+  /-- The command set its own cancellation token: `lean` then elaborates no further command, not even the end of
+  input (`parseCmd`), so the run ends there. -/
+  ended : Bool := false
 
 /-- The commands that change only the scope they are elaborated in: `namespace`, `section`, `end`,
 `open`, `variable`, `universe` and `set_option` (with the same syntax kinds on every supported Lean).
@@ -108,6 +111,17 @@ def completedMessages (state : Command.State) : MessageLog :=
   if state.snapshotTasks.isEmpty then state.messages else
     let tree : Language.SnapshotTree := .mk { diagnostics := .empty } state.snapshotTasks
     tree.getAll.foldl (fun messages snap => messages ++ snap.diagnostics.msgLog) state.messages
+
+/-- Whether every task of `tree` has ended, waiting for them until the check's deadline or cancellation
+(`Turbo.waitEnded`). A task may never end, and `getAll`, which `completedMessages` and the snapshots' messages read,
+would wait for it until the worker was killed: a check ends at its deadline instead. -/
+private def treeEnded (tree : Language.SnapshotTree) : BaseIO Bool := do
+  Turbo.waitEnded (← tree.waitAll)
+
+/-- `treeEnded` for the snapshot tasks that `state` logged, which `completedMessages` reads. -/
+private def tasksEnded (state : Command.State) : BaseIO Bool :=
+  if state.snapshotTasks.isEmpty then return true
+  else treeEnded (.mk { diagnostics := .empty } state.snapshotTasks)
 
 /-- The standard error as a stream that takes what it is given and does not fail. It is the engine's log,
 whose reader may be gone, and nothing written there is a verdict: a write that fails must not fail the
@@ -194,8 +208,12 @@ given `cmds`, the commands before it, as `lean` gives them (a terminal command's
 whole file (`Lean.Turbo.fileExamples`), an interruption that neither the checker's deadline or cancellation
 (`Lean.Turbo.interrupted`) nor its stop mode (`Term.stoppedMessagesRef`) made, which the file's own code threw,
 is dropped, as `lean`'s `withLoggingExceptions` drops it: the command ends there with what it did, and the file
-goes on. -/
-private def elabCheckedCommand (stx : Syntax) (cmds : Array Syntax := #[]) : Command.CommandElabM Unit := do
+goes on. Unless the command's cancellation token was set first by something other than the command's own code on its
+thread (`setElsewhere`): code that `lean` runs in a task, such as a theorem's proof or the linters, which the checker
+runs at once (`Turbo.runEmulated`), or another thread. `lean`'s command may then have gone on past the point where the
+checker's was interrupted, and logged more, so the check fails. -/
+private def elabCheckedCommand (stx : Syntax) (cmds : Array Syntax := #[]) (setElsewhere : BaseIO Bool := pure false) :
+    Command.CommandElabM Unit := do
   forgetStuckInstances
   let act : Command.CommandElabM Unit :=
     if (← reuseConfigRef.get).linters then Command.elabCommandTopLevel stx cmds else elabCommandUnlinted stx
@@ -204,6 +222,9 @@ private def elabCheckedCommand (stx : Syntax) (cmds : Array Syntax := #[]) : Com
     try act ctx ref
     catch e =>
       unless e.isInterrupt && (← Turbo.interrupted) == 0 && (← Term.stoppedMessagesRef.get).isNone do throw e
+      if ← setElsewhere then
+        throw <| .error stx m!"interrupted through its cancellation token, which code that `lean` runs later (a \
+          theorem's proof, a linter, a task) set first: `lean` may have finished the command"
 
 /-- The recent snapshot sharing the longest source prefix with `text`, among those whose source
 agrees with it up to `pos`, the command's start: the elaborator reuses a snapshot assuming the
@@ -239,12 +260,35 @@ private def elaborate (cs : Command.State) (stx : Syntax) (ctx : Parser.InputCon
     let old? := (← snaps.get)[pos.byteIdx]?.bind (closestSnapshot? · ctx.inputString pos) |>.map fun dyn =>
       ⟨.missing, { stx? := none, task := .pure dyn, cancelTk? := none }⟩
     return { old?, new := ← IO.Promise.new : Language.SnapshotBundle Language.DynamicSnapshot }
+  -- A whole file's command gets the snapshot `lean` gives it where the file has `internal.cmdlineSnapshots` off when
+  -- the command starts (`doElab`): a declaration's header, body and tactics then move their messages into it, out of
+  -- the log that a later tactic or a linter reads, and `lean` reports them first, before the command's own.
+  let fileSnap? ← if snaps?.isNone && (← fileExamples.get).isSome &&
+      !internal.cmdlineSnapshots.get cs.scopes.head!.opts then do
+    let new ← IO.Promise.new
+    pure (some ({ old? := none, new } : Language.SnapshotBundle Language.DynamicSnapshot))
+  else pure none
+  let snap? := snap? <|> fileSnap?
   -- A whole file's command gets a cancellation token of its own, as `lean` gives each command one (`doElab`), which
   -- the file's code can read and set; the checker's own deadline and cancellation do not use it.
   let cancelTk? ← if (← fileExamples.get).isSome then some <$> IO.CancelToken.new else pure none
+  -- `lean` reads the token as soon as the command returns (`parseCmd`), before the command's tasks have run: a set
+  -- that ends the file is one the command's own code makes on its thread, not one made by what `lean` runs in a task,
+  -- which the checker runs at once on this thread (`Turbo.runEmulated`), nor one made on another thread.
+  let setByCommand ← IO.mkRef false
+  if let some tk := cancelTk? then
+    let thread ← IO.getTID
+    tk.onSet do
+      if (← IO.getTID) == thread && !(← Turbo.inEmulated) then setByCommand.set true
+  -- A token set, but not first by the command's own code on its thread: an interruption it causes fails the check.
+  let setElsewhere : BaseIO Bool := match cancelTk? with
+    | some tk => return (← tk.isSet) && !(← setByCommand.get)
+    | none => return false
   let context : Command.Context := {
     fileName := ctx.fileName, fileMap := ctx.fileMap, cmdPos := pos, snap?, cancelTk? }
-  let outcome ← ((elabCheckedCommand stx cmds).run context |>.run cs).toIO'
+  let outcome ← ((elabCheckedCommand stx cmds setElsewhere).run context |>.run cs).toIO'
+  -- Tasks of the command that had not ended by its deadline (`treeEnded`).
+  let mut pending := false
   let mut moved : MessageLog := {}
   if let (some snaps, some snap) := (snaps?, snap?) then
     -- Declaration elaborators resolve the promise; other commands leave it pending. The messages
@@ -252,13 +296,30 @@ private def elaborate (cs : Command.State) (stx : Syntax) (ctx : Parser.InputCon
     -- resolved for it, where the language server reports them from, so they are collected here.
     if ← IO.hasFinished snap.new.result? then
       if let some dyn := snap.new.result?.get then
-        snaps.modify fun m =>
-          m.insert pos.byteIdx (rememberSnapshot (m.getD pos.byteIdx #[]) ctx.inputString dyn keep)
-        moved := (Language.toSnapshotTree dyn).getAll.foldl (fun log s => log ++ s.diagnostics.msgLog) {}
+        -- A snapshot whose tasks have not ended is not kept for later requests.
+        if ← treeEnded (Language.toSnapshotTree dyn) then
+          snaps.modify fun m =>
+            m.insert pos.byteIdx (rememberSnapshot (m.getD pos.byteIdx #[]) ctx.inputString dyn keep)
+          moved := (Language.toSnapshotTree dyn).getAll.foldl (fun log s => log ++ s.diagnostics.msgLog) {}
+        else pending := true
+  -- `lean` resolves the file's snapshot once the command returns, if the command did not (`doElab`).
+  let mut early : MessageLog := {}
+  if let some snap := fileSnap? then
+    snap.new.resolve (.ofTyped ({ diagnostics := .empty } : Language.SnapshotLeaf))
+    if let some dyn := snap.new.result?.get then
+      if ← treeEnded (Language.toSnapshotTree dyn) then
+        early := (Language.toSnapshotTree dyn).getAll.foldl (fun log s => log ++ s.diagnostics.msgLog) {}
+      else pending := true
+  -- `lean` elaborates no further command after one that set its own token (`setByCommand`).
+  let mut ended := false
+  if let some tk := cancelTk? then ended := (← tk.isSet) && (← setByCommand.get)
   match outcome with
-  | .ok (_, state) => return {
+  | .ok (_, state) =>
+    -- A command whose tasks have not ended by the check's deadline ends the check there, as interrupted.
+    if pending || !(← tasksEnded state) then return { state := cs, error := some interruptedText }
+    return {
       state := { state with messages := {}, snapshotTasks := #[] },
-      messages := completedMessages state ++ moved }
+      messages := early ++ completedMessages state ++ moved, ended }
   | .error e => return { state := cs, error := some (← exceptionText e) }
 
 /-- Whether the errors this command logs stay logged: `#guard_msgs` and others examine theirs. Mathlib's `lemma`
@@ -423,7 +484,7 @@ where
     let result := { result with
       messages := run.messages ++ result.messages,
       scopeOnly := run.scopeOnly && (!header || isScopeCommand stx) }
-    if result.error.isSome || (stop && result.messages.hasErrors) then return result
+    if result.error.isSome || result.ended || (stop && result.messages.hasErrors) then return result
     loop ctx locals next result (index + 1) old?.isSome (cmds.push stx)
 
 private def diagnostics (run : Run) : IO Result := do
@@ -1171,7 +1232,9 @@ private def checkProofOfMentioned (prepared : PreparedTheorem) (proof : String)
     match elaborated with
     | .error e => pure { errors := #[← exceptionText e] }
     | .ok (value, state) =>
-      let result ← diagnostics { state, messages := completedMessages state }
+      -- Until the check's deadline or cancellation (`tasksEnded`).
+      let result ← if ← tasksEnded state then diagnostics { state, messages := completedMessages state }
+        else pure { errors := #[interruptedText] }
       if !result.errors.isEmpty then pure result else
         match validateProof prepared state.env value with
         | .error error => pure { result with errors := #[error] }

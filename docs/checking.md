@@ -139,7 +139,9 @@ proofs. Refused, anywhere in the text, before anything of it runs:
   imports;
 - code execution (`run_tac`, `by_elab`, Qq's `run_tacq` and `by_elabq`,
   `include_str`, `unsafe`, `bv_decide` and the like), budget changes
-  (`set_option … in`, `sleep`), `sorry`, `admit`, `stop`, `native_decide`,
+  (`set_option … in`, `sleep`, and the test tactics of `Lean.Server.Test.Cancel`,
+  such as `wait_for_unblock_async`, which wait for an editor without end),
+  `sorry`, `admit`, `stop`, `native_decide`,
   network tactics (`polyrith`, the `#search` family) and search tactics
   (`exact?`, `apply?`, `rw?`, `hint` and every tactic ending in `?`);
 - tactic options whose value Lean evaluates natively, unless the value is a
@@ -262,8 +264,14 @@ or runs past `--timeout`, ends the run, and the requests after it get no verdict
 A deadline or a cancellation stops a check at its next interruption point, the
 places where Lean already checks for heartbeats, usually within milliseconds. The
 worker answers with `timeout: true` or `canceled: true` and keeps its prepared
-statements and caches. A check that never reaches an interruption point, such as
-native code in a loop, is stopped by `--timeout`, which replaces the worker.
+statements and caches. So does a check that the checker makes wait for a task
+the check started, to read the task's messages: it stops at its deadline though
+the task has not ended, and the task runs on, in a whole file's worker on a
+thread of its own, until it ends or the worker does, alongside the files the
+worker checks next, whose time it can take. A check that never reaches an
+interruption point, such as native code in a loop, or that waits where there is
+none, as `IO.wait` does and as `#guard_msgs` does for the tasks of the command
+it runs, is stopped by `--timeout`, which replaces the worker.
 
 A worker is single-threaded: a task that a candidate starts (`IO.asTask`) runs to
 its end there and then, before the code that started it goes on. A candidate

@@ -139,6 +139,64 @@ messages, as in `lean`, so a command that elaborates others (`elabCommandTopLeve
 -/
 def inOrderAsync (opts : Options) : IO Bool :=
   return opts.getBool `Elab.async && (← fileExamples.get).isSome
+
+/--
+Whether `t` has ended, waiting for it until it does or the check is interrupted (`interrupted`: its deadline or a
+cancellation). `IO.wait` and `Task.get` cannot be interrupted, and a task may never end, such as one that waits for
+what a later command does: a check that waits for its tasks (`Lean.Elab.Command.elabCommandTopLevel`,
+`Lean.Turbo.checkFile`) would wait past its deadline until its worker was killed. Not charged as heartbeats: polling
+is no work of `lean`'s.
+-/
+def waitEnded (t : Task α) : BaseIO Bool := do
+  if ← IO.hasFinished t then return true
+  let heartbeats ← IO.getNumHeartbeats
+  let mut ended := false
+  repeat
+    if ← IO.hasFinished t then
+      ended := true
+      break
+    if (← interrupted) != 0 then break
+    IO.sleep 1
+  IO.setNumHeartbeats heartbeats
+  return ended
+
+/--
+How many runs of the code of a task that `lean` starts each thread (by `IO.getTID`) is in, run at once
+(`inOrderAsync`, `runEmulated`). A cancellation token set by such a run is set in `lean` by the task, on another
+thread, after the command has returned and `lean` has read the token (`Lean.Turbo.checkFile` ends a file at a
+command that sets its own token, as `lean` does).
+-/
+builtin_initialize emulatedDepthsRef : IO.Ref (Array (UInt64 × Nat)) ← IO.mkRef #[]
+
+/-- Counts this thread into a run of `runEmulated` (`up`) or out of one. Not charged as heartbeats: it is no work of
+`lean`'s. -/
+private def changeEmulatedDepth (up : Bool) : BaseIO Unit := do
+  let heartbeats ← IO.getNumHeartbeats
+  let tid ← IO.getTID
+  emulatedDepthsRef.modify fun depths =>
+    match depths.findIdx? (·.1 == tid), up with
+    | some i, true => depths.set! i (tid, depths[i]!.2 + 1)
+    | some i, false => if depths[i]!.2 ≤ 1 then depths.eraseIdx! i else depths.set! i (tid, depths[i]!.2 - 1)
+    | none, true => depths.push (tid, 1)
+    | none, false => depths
+  IO.setNumHeartbeats heartbeats
+
+/-- Runs `act`, the code of a task that `lean` starts, at once on this thread (`inOrderAsync`), counted in
+`emulatedDepthsRef`. -/
+def runEmulated (act : BaseIO α) : BaseIO α := do
+  changeEmulatedDepth true
+  let a ← act
+  changeEmulatedDepth false
+  return a
+
+/-- Whether this thread is running the code of a task that `lean` starts (`runEmulated`). Not charged as
+heartbeats. -/
+def inEmulated : BaseIO Bool := do
+  let heartbeats ← IO.getNumHeartbeats
+  let tid ← IO.getTID
+  let inside := (← emulatedDepthsRef.get).any (·.1 == tid)
+  IO.setNumHeartbeats heartbeats
+  return inside
 end Turbo
 register_builtin_option diagnostics : Bool := {
   defValue := false
@@ -894,7 +952,7 @@ def compileDecls (decls : Array Name) (logErrors := true) : CoreM Unit := do
       res.commitChecked (← getEnv)
   if inOrder then
     let heartbeats ← IO.getNumHeartbeats
-    let tree ← checkAct env.checked.get
+    let tree ← Turbo.runEmulated (checkAct env.checked.get)
     IO.setNumHeartbeats heartbeats
     Core.logSnapshotTask { stx? := none, reportingRange := .skip, task := .pure tree, cancelTk? := cancelTk }
     return

@@ -173,7 +173,7 @@ private def addDeclCore (decl : Declaration) (forceExpose : Bool) : CoreM Unit :
     let cancelTk ← IO.CancelToken.new
     let checkAct ← Core.wrapAsyncAsSnapshot (cancelTk? := cancelTk) fun _ => doAddAndCommit
     let heartbeats ← IO.getNumHeartbeats
-    let tree ← checkAct env.checked.get
+    let tree ← Turbo.runEmulated (checkAct env.checked.get)
     IO.setNumHeartbeats heartbeats
     Core.logSnapshotTask { stx? := none, reportingRange := .skip, task := .pure tree, cancelTk? := cancelTk }
   else if Elab.async.get (← getOptions) then

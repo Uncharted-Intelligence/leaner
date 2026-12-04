@@ -85,6 +85,19 @@ These things still differ from `lean`:
   keeps a file's `#allow_unused_tactic` there, for one). Other global state
   that a file's own code changes, Lean's own included, carries over to the
   next file.
+- A command's tasks run to their end before the next command is elaborated, and
+  what `lean` runs in a task for a theorem's proof or for the linters runs before
+  the command goes on. So a task that waits for what its command does after
+  starting it, or for what a later command does, never ends: the file then takes
+  longer than `--timeout`, where `lean` may accept it, and the task runs on until
+  the process ends. A wait with no interruption point, such as `IO.wait`, holds
+  the worker until the pool replaces it.
+- Each command has a cancellation token of its own, as in `lean`, and a command
+  whose own code sets it ends the file there, as in `lean`. A token set first by
+  code that `lean` runs in a task, such as a theorem's proof, a linter or a task
+  of the command's, ends nothing, though `lean` stops after a command that waited
+  for that code; and where such a set interrupts the rest of the command, the
+  file is wrong, as `lean` may have finished the command first.
 - Leaner's Lean has a module that stock Lean lacks, `Lean.Meta.SharedScope`,
   which nearly every file imports and which imports `Lean.Meta.AbstractMVars`,
   and it declares names of its own, such as `Lean.Turbo.interrupted`, in

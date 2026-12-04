@@ -868,6 +868,41 @@ class SpeedFeatures(unittest.TestCase):
             left = [path.name for folder in (terms, delta) for path in folder.iterdir() if path.name.startswith("late")]
             self.assertEqual(("delta" in got, len(left)), (True, 3) if got["ok"] else (False, 0), (got, left))
 
+    def test_a_check_ends_at_its_deadline_while_a_task_it_logged_has_not(self):
+        # A check reads the messages of the tasks a candidate logs (`logSnapshotTask`), and waited for them past its
+        # deadline: a task that never ends (here one that waits for a promise nobody resolves) held the worker until
+        # the pool's `--timeout` killed it, and with no spare the next request was not attempted. The check now ends
+        # at its deadline, and the worker goes on.
+        hang = ('open Lean Elab Command in\nelab "hang_on_promise" : command => do\n'
+                '  let p ← Lean.Server.Test.Cancel.getSyncPromise "never"\n'
+                "  logSnapshotTask { stx? := none, cancelTk? := none, task := p.result?.map fun _ => default }\n\n"
+                "hang_on_promise\n\ntheorem proof : True := trivial")
+        start = time.monotonic()
+        got = {r["id"]: r for r in batch([request("hang", hang, deadline_ms=2000), request("after")],
+                                         "--mode", "pool", "--jobs", "1", "--spares", "0", "--timeout", "40")}
+        self.assertLess(time.monotonic() - start, 30, got)
+        self.assertEqual((got["hang"]["ok"], got["hang"]["timeout"], got["hang"]["errors"][:1]),
+                         (False, True, ["deadline exceeded"]), got["hang"])
+        self.assertTrue(got["after"]["ok"], got["after"])
+
+    def test_strict_refuses_leans_server_test_tactics(self):
+        # A worker runs a candidate's tasks at once where they start, so `wait_for_unblock_async` (Lean's server
+        # test tactic, which `import Lean` brings in) loops in the tactic, with no interruption point, waiting for an
+        # editor's next version: a one-line `--strict` proof held its worker past its deadline until the pool's
+        # `--timeout` killed it. `--strict` refuses these tactics, as it refuses `sleep`.
+        proofs = {"async": "theorem proof : True := by\n  wait_for_unblock_async\n  trivial",
+                  "scoped": 'open Lean.Server.Test.Cancel\n\ntheorem proof : True := by\n  wait_for_sync "never"\n'
+                            "  trivial"}
+        start = time.monotonic()
+        got = {r["id"]: r for r in batch([request(i, p, deadline_ms=2000) for i, p in proofs.items()]
+                                         + [request("after")],
+                                         "--mode", "pool", "--strict", "--jobs", "1", "--spares", "0", "--timeout",
+                                         "40")}
+        self.assertLess(time.monotonic() - start, 30, got)
+        for i in proofs:
+            self.assertEqual((got[i]["ok"], got[i].get("policy")), (False, "budget"), got[i])
+        self.assertTrue(got["after"]["ok"], got["after"])
+
     def test_pool_stream_and_isolation(self):
         with Server("--mode", "pool", "--stream", "--spares", "1") as p:
             self.assertTrue(p.call(**{k: v for k, v in request().items() if k != "id"})["ok"])

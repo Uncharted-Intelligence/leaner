@@ -42,7 +42,7 @@ index a996313..821ec7f 100644
      for binder in binders do
        let varUIds ← (← getBracketedBinderIds binder) |>.mapM (withFreshMacroScope ∘ MonadQuotation.addMacroScope)
 diff --git a/src/Lean/Elab/MutualDef.lean b/src/Lean/Elab/MutualDef.lean
-index 81f3d84..6a086e7 100644
+index 81f3d84..8c7d178 100644
 --- a/src/Lean/Elab/MutualDef.lean
 +++ b/src/Lean/Elab/MutualDef.lean
 @@ -2,6 +2,7 @@
@@ -117,7 +117,7 @@ index 81f3d84..6a086e7 100644
 +      -- snapshot, as in `lean`: they come after all of the command's own (`Command.elabCommandTopLevel`). The
 +      -- attributes are charged only the heartbeats the command spent before the proof, as on the main thread.
 +      let before ← IO.getNumHeartbeats
-+      let tree ← act ()
++      let tree ← Turbo.runEmulated (act ())
 +      let spent := (← IO.getNumHeartbeats) - before
 +      if !(← finished.get) && (← failure.get).isNone &&
 +          ((← Turbo.interrupted) != 0 || (← stoppedMessagesRef.get).isSome) then

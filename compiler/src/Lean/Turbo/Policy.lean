@@ -127,6 +127,17 @@ private def deniedKinds : List (Name × Rule × String) := [
   (`Lean.Parser.Command.unlock_limits, .budget, "`unlock_limits`"),
   (`Lean.Parser.Tactic.sleep, .budget, "`sleep`"),
   (`tacticSleep_heartbeats_, .budget, "`sleep_heartbeats`"),
+  -- Lean's server test tactics (`Lean.Server.Test.Cancel`, which `import Lean` brings in): each waits, without an
+  -- interruption point, for an editor's next version to unblock or cancel it, which a check never has. A worker that
+  -- runs one is held past the check's deadline until `--timeout` ends it.
+  (`Lean.Server.Test.Cancel.tacticWait_for_unblock_async, .budget, "`wait_for_unblock_async`"),
+  (`Lean.Server.Test.Cancel.tacticWait_for_unblock, .budget, "`wait_for_unblock`"),
+  (`Lean.Server.Test.Cancel.tacticWait_for_cancel_once, .budget, "`wait_for_cancel_once`"),
+  (`Lean.Server.Test.Cancel.tacticWait_for_cancel_once_async, .budget, "`wait_for_cancel_once_async`"),
+  (`Lean.Server.Test.Cancel.tacticWait_for_main_cancel_once_async, .budget, "`wait_for_main_cancel_once_async`"),
+  (`Lean.Server.Test.Cancel.tacticWait_for_test_task_, .budget, "`wait_for_test_task`"),
+  (`Lean.Server.Test.Cancel.tacticWait_for_sync_, .budget, "`wait_for_sync`"),
+  (`Lean.Server.Test.Cancel.tacticBlock_until_cancelled_, .budget, "`block_until_cancelled`"),
   -- Give up, or prove by native evaluation.
   (`Lean.Parser.Tactic.tacticSorry, .unsound, "`sorry`"),
   (`Lean.Parser.Term.sorry, .unsound, "`sorry`"),

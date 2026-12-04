@@ -1356,7 +1356,7 @@ this warning can be disabled with `set_option warn.classDefReducibility false`."
       -- snapshot, as in `lean`: they come after all of the command's own (`Command.elabCommandTopLevel`). The
       -- attributes are charged only the heartbeats the command spent before the proof, as on the main thread.
       let before ← IO.getNumHeartbeats
-      let tree ← act ()
+      let tree ← Turbo.runEmulated (act ())
       let spent := (← IO.getNumHeartbeats) - before
       if !(← finished.get) && (← failure.get).isNone &&
           ((← Turbo.interrupted) != 0 || (← stoppedMessagesRef.get).isSome) then

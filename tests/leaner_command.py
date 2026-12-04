@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 LEAN = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 else Path("lean")
@@ -76,6 +77,26 @@ class LeanerCheck(unittest.TestCase):
         done = leaner("check", "slow.lean", "--timeout", "1", cwd=self.dir)
         self.assertEqual(done.returncode, 1)
         self.assertIn("✗ slow.lean: took longer than 1 s", done.stdout)
+
+    def test_a_files_task_that_never_ends_ends_its_check_at_the_deadline(self):
+        # The checker waits for a command's tasks before the next command, to report their messages in `lean`'s
+        # order, and that wait could not be interrupted: a task that never ends, here one that waits for a later
+        # command to run `unblock`, held the worker past the file's time until its `--timeout` killed it ('worker
+        # died', half a minute later). The wait now ends at the file's deadline, and the worker checks the next
+        # file. (`lean` runs the later command at once and accepts waits.lean.)
+        cancel = "import Lean.Server.Test.Cancel\nopen Lean Elab Command Lean.Server.Test.Cancel\n\n"
+        (self.dir / "waits.lean").write_text(
+            cancel + 'elab "wait_quietly" : command => do\n  let t ← IO.asTask (prio := .dedicated) do\n'
+            "    while true do\n      if let some tk ← unblockedCancelTkRef.get then\n"
+            "        if ← tk.isSet then break\n      IO.sleep 30\n"
+            "  logSnapshotTask { stx? := none, cancelTk? := none, task := t.map fun _ => default }\n\n"
+            "wait_quietly\n\ntheorem t2 : True := by\n  unblock\n  trivial\n")
+        (self.dir / "z_after.lean").write_text(cancel + "theorem after : True := trivial\n")
+        start = time.monotonic()
+        done = leaner("check", "waits.lean", "z_after.lean", "--jobs", "1", "--timeout", "5", cwd=self.dir)
+        self.assertLess(time.monotonic() - start, 30, done.stdout + done.stderr)
+        self.assertIn("✗ waits.lean: took longer than 5 s", done.stdout)
+        self.assertTrue(done.stdout.splitlines()[-1].startswith("1 of 2 correct, 1 wrong"), done.stdout)
 
     def test_a_proof_list_is_bound_to_its_statements(self):
         rows = [dict(id="right", target="t", statement="2 + 2 = 4", cmd="theorem t : 2 + 2 = 4 := by decide"),
@@ -781,6 +802,86 @@ class LeanerCheck(unittest.TestCase):
                                 "    logError \"Elab.async is off\"\n", True),
         })
 
+    def test_a_files_linters_have_a_cancellation_token_as_in_lean(self):
+        # `lean` runs a command's linters, stateful ones too, in a task with a cancellation token of its own
+        # (`runLintersAsync`, `runStatefulLintersAsync`). The checker ran that task at once with no token, so a linter
+        # that reads its token found none: it accepted tokens.lean and stateful_tokens.lean, which `lean` rejects.
+        # Lean 4.33 has no stateful linters.
+        self.check_as_lean({"tokens.lean": (
+            "import Lean\nopen Lean Elab Command\n\n"
+            "def tokenEcho : Linter where\n  name := `tokenEcho\n  run := fun stx => do\n"
+            "    if stx.isOfKind ``Lean.Parser.Command.declaration then\n"
+            "      if (← read).cancelTk?.isSome then\n"
+            "        logErrorAt stx \"this declaration's linters have a cancellation token\"\n\n"
+            "#eval addLinter tokenEcho\n\ntheorem t : True := trivial\n", False)})
+        version = subprocess.run([str(LEAN), "--version"], capture_output=True, text=True, env=ENV).stdout
+        if version.startswith("Lean (version 4.33."):
+            return
+        lib = ("import Lean\nopen Lean Elab Command\n\ninitialize tokenCount : StatefulLinter Nat Unit ←\n"
+               "  registerStatefulLinter 0 (post := fun stx n _ _ _ => do\n"
+               "    unless stx.isOfKind ``Lean.Parser.Command.declaration do return n\n"
+               "    if (← read).cancelTk?.isSome then\n"
+               "      logErrorAt stx \"this declaration's stateful linters have a cancellation token\"\n"
+               "    return n + 1)\n")
+        (self.dir / "TokenStateful.lean").write_text(lib)
+        comp = subprocess.run([str(LEAN), "-o", "TokenStateful.olean", "TokenStateful.lean"], cwd=self.dir,
+                              capture_output=True, text=True, env=ENV)
+        self.assertEqual(comp.returncode, 0, comp.stdout + comp.stderr)
+        env = dict(ENV, LEAN_PATH=str(self.dir))
+        (self.dir / "stateful_tokens.lean").write_text("import TokenStateful\n\ntheorem t : True := trivial\n")
+        done = subprocess.run([str(LEAN), "stateful_tokens.lean"], cwd=self.dir, capture_output=True, text=True,
+                              env=env)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        done = subprocess.run([str(LEANER), "check", "--json", "--timeout", "30", "stateful_tokens.lean"],
+                              cwd=self.dir, capture_output=True, text=True, env=env, timeout=120)
+        self.assertEqual([v["ok"] for v in map(json.loads, done.stdout.splitlines())], [False],
+                         done.stdout + done.stderr)
+
+    def test_a_file_that_turns_on_leans_incremental_snapshots_is_checked_as_lean_checks_it(self):
+        # `lean` gives a command an incremental snapshot where the file has `internal.cmdlineSnapshots` off when the
+        # command starts (`doElab`): a declaration's header, body and tactics then move their messages into it, out
+        # of the log that a later tactic or a linter reads, and `lean` reports them. The checker gave a whole file's
+        # commands none, so a tactic that clears the log erased an earlier tactic's error: it accepted
+        # forget_off.lean and forget_erased.lean, which `lean` rejects. The linters see those messages, marked
+        # reported, as in `lean` (linter_sees_off.lean).
+        head = "import Lean\nopen Lean Elab Command Tactic\n\n"
+        tactics = ('elab "err" : tactic => logError "bad step"\n'
+                   'elab "forget" : tactic => modifyThe Core.State fun s => { s with messages := {} }\n\n')
+        unset = ("elab \"unset_option \" opt:ident : command => do\n"
+                 "  modifyScope fun scope => { scope with opts := scope.opts.erase opt.getId.eraseMacroScopes }\n\n")
+        proof = "theorem t : True := by\n  err\n  forget\n  trivial\n"
+        linter = ('elab "warn" : tactic => logWarning "a warning"\n\n'
+                  "def seesWarning : Linter where\n  name := `seesWarning\n  run := fun stx => do\n"
+                  "    if stx.isOfKind ``Lean.Parser.Command.declaration then\n"
+                  "      unless (← get).messages.reportedPlusUnreported.any (·.severity matches .warning) do\n"
+                  "        logError \"the linter sees no warning\"\n\n#eval addLinter seesWarning\n\n")
+        warned = "theorem t : True := by\n  warn\n  trivial\n"
+        off = "set_option internal.cmdlineSnapshots false\n\n"
+        # The linters wait for the tasks that a declaration moves into that snapshot, as `lean`'s linter task does: the
+        # linter below sees the warning that the task of `late_zero` logs a second later (linter_waits_*).
+        late = ("def lateEcho : Linter where\n  name := `lateEcho\n  run := fun stx => do\n"
+                "    if stx.isOfKind ``Lean.Parser.Command.declaration then\n"
+                "      for m in (← get).messages.reportedPlusUnreported do\n"
+                "        if (← m.data.toString) == \"late\" then\n"
+                "          logErrorAt stx \"the linters saw the late warning\"\n\n#eval addLinter lateEcho\n\n"
+                "elab \"late_zero\" : term => do\n  let t ← IO.asTask (prio := .dedicated) (IO.sleep 1000)\n"
+                "  let act ← Core.wrapAsyncAsSnapshot (cancelTk? := none)\n"
+                "    fun (_ : Except IO.Error Unit) => logWarning \"late\"\n"
+                "  Core.logSnapshotTask { stx? := none, cancelTk? := none, task := ← BaseIO.mapTask act t }\n"
+                "  return mkConst ``Nat.zero\n\n")
+        self.check_as_lean({
+            "forget_off.lean": (head + tactics + off + proof, False),
+            "forget_off_in.lean": (head + tactics + "set_option internal.cmdlineSnapshots false in\n" + proof, True),
+            "forget_on.lean": (head + tactics + proof, True),
+            "forget_erased.lean": (head + unset + tactics + "unset_option internal.cmdlineSnapshots\n\n" + proof,
+                                   False),
+            "linter_sees_off.lean": (head + linter + off + warned, True),
+            "linter_sees_on.lean": (head + linter + warned, True),
+            "linter_waits_off.lean": (head + late + off + "def x : Nat := late_zero\n", False),
+            "linter_waits_off_proof.lean": (
+                head + late + off + "theorem x : True := by\n  exact (fun _ => trivial) late_zero\n", False),
+        })
+
     LATE = ("elab \"outer\" : command => do\n  let p ← IO.Promise.new (α := Unit)\n"
             "  let log := MessageLog.empty.add\n"
             "    { fileName := ← getFileName, pos := ⟨1, 0⟩, severity := .warning, data := \"late warning\" }\n"
@@ -816,6 +917,25 @@ class LeanerCheck(unittest.TestCase):
                              "  elabCommandTopLevel (← `(inner_follows))\n  p.resolve ()\n\nouter\n\n"
                              "theorem after : True := trivial\n", True),
         }, "--timeout", "30")
+
+    def test_a_nested_command_does_not_wait_for_a_task_that_the_enclosing_command_ends_after_it(self):
+        # `lean` never waits for a command's tasks before the next command. The checker waits for them, to report
+        # their messages in order, and did so in a command that another elaborates (`elabCommandTopLevel`) too, but
+        # the enclosing command may end such a task only once the nested call has returned: here it sets the token it
+        # gave the nested command after the call, and the worker waited for ever ('worker died'). Only the outermost
+        # call waits now.
+        outer = ("import Lean\nopen Lean Elab Command\n\nelab \"inner_waits\" : command => do\n"
+                 "  let some tk := (← read).cancelTk? | throwError \"no token\"\n"
+                 "  let t ← IO.asTask (prio := .dedicated) do\n    while !(← tk.isSet) do IO.sleep 10\n"
+                 "  logSnapshotTask { stx? := none, cancelTk? := none, task := t.map fun _ => default }\n\n"
+                 "elab \"outer\" : command => do\n  let tk ← IO.CancelToken.new\n"
+                 "  withReader ({ · with cancelTk? := some tk }) do\n"
+                 "    elabCommandTopLevel (← `(inner_waits))\n  tk.set\n\n")
+        self.check_as_lean({
+            "ends_after.lean": (outer + "outer\n\ntheorem after : True := trivial\n", True),
+            "ends_after_guarded.lean": (outer + "#guard_msgs in\nouter\n\ntheorem after : True := trivial\n", True),
+            "ends_after_then_error.lean": (outer + "outer\n\ntheorem bad : 1 = 2 := rfl\n", False),
+        }, "--timeout", "20")
 
     def test_a_nested_commands_stateful_linters_wait_for_the_enclosing_commands_tasks_as_in_lean(self):
         # The same for stateful linters, whose states pass from one command to the next: the second nested command's
@@ -854,8 +974,8 @@ class LeanerCheck(unittest.TestCase):
     def test_a_files_commands_have_cancellation_tokens_of_their_own_as_in_lean(self):
         # `lean` gives each command a cancellation token of its own (`doElab`); the checker gave none, so a command
         # that sets its token was not interrupted, and its `#guard_msgs` took an error that `lean` reports
-        # (`guarded`), and code that looks for the token found none (`present`). A token is the command's own: the
-        # next command's is not set (`fresh`).
+        # (`guarded`), and code that looks for the token found none (`present`). A command that sets its token ends
+        # the file, so nothing after it is elaborated (`fresh`).
         head = "import Lean\nopen Lean Elab Command\n\n"
         self.check_as_lean({
             "guarded.lean": (head + "/-- error: boom -/\n#guard_msgs in\nrun_cmd do\n  logError \"boom\"\n"
@@ -868,6 +988,61 @@ class LeanerCheck(unittest.TestCase):
                            "run_cmd do\n  if let some tk := (← read).cancelTk? then\n"
                            "    if ← tk.isSet then logError \"another command set this command's token\"\n", True),
         })
+
+    def test_a_command_that_sets_its_cancellation_token_ends_the_file_as_in_lean(self):
+        # `lean` checks the previous command's token before it elaborates a command (`parseCmd`): once a command has
+        # set its token, no further command is elaborated, the end of input included. The checker went on and
+        # reported the errors of the commands after it, which `lean` never elaborates: it rejected ended.lean and
+        # ended_guarded.lean, which `lean` accepts. A command's own errors still count (ended_after_error.lean).
+        # `lean` reads the token as soon as the command returns, before its tasks run: a token that the command's
+        # task sets (set_by_task.lean), or a theorem's proof, which `lean` elaborates in a task and the checker at
+        # once (set_by_proof.lean), ends nothing, and the error after it counts.
+        head = "import Lean\nopen Lean Elab Command\n\n"
+        stop = "run_cmd do\n  if let some tk := (← read).cancelTk? then tk.set\n\n"
+        by_task = ("run_cmd do\n  let some tk := (← read).cancelTk? | return\n"
+                   "  let t ← IO.asTask (prio := .dedicated) do\n    IO.sleep 1000\n    tk.set\n"
+                   "  logSnapshotTask { stx? := none, cancelTk? := none, task := t.map fun _ => default }\n\n")
+        by_proof = ('elab "set_stored_token" : tactic => do\n'
+                    "  let some tk ← Lean.Server.Test.Cancel.unblockedCancelTkRef.get | return\n"
+                    "  IO.sleep 1000\n  tk.set\n\n"
+                    'elab "store_token_then " cmd:command : command => do\n'
+                    "  Lean.Server.Test.Cancel.unblockedCancelTkRef.set (← read).cancelTk?\n  elabCommand cmd\n\n"
+                    "store_token_then theorem t : True := by\n  set_stored_token\n  trivial\n\n")
+        self.check_as_lean({
+            "ended.lean": (head + stop + "#check (1 : String)\n", True),
+            "ended_guarded.lean": (head + "/-- -/\n#guard_msgs in\n" + stop + "theorem bad : 1 = 2 := rfl\n", True),
+            "ended_after_error.lean": (head + "theorem bad : 1 = 2 := rfl\n\n" + stop + "#check (1 : String)\n", False),
+            "not_ended.lean": (head + "run_cmd do\n  if let some tk := (← read).cancelTk? then\n"
+                               "    if ← tk.isSet then logError \"set\"\n\n#check (1 : String)\n", False),
+            "set_by_task.lean": (head + by_task + "#check (1 : String)\n", False),
+            "set_by_proof.lean": (head + by_proof + "#check (1 : String)\n", False),
+        })
+
+    def test_a_commands_token_set_first_by_what_lean_runs_later_fails_the_check(self):
+        # `lean` runs a theorem's proof and the linters in tasks, and the command goes on while they run; the checker
+        # runs them at once, on the command's thread. Where they set the command's cancellation token, the rest of the
+        # command was interrupted in the checker but not in `lean`, and the checker dropped the interruption as one
+        # the file's own code threw: what the command logged after it was lost, and it accepted proof.lean and
+        # linter.lean, which `lean` rejects. Now such an interruption fails the check. A command whose own code sets
+        # its token and is interrupted by it ends there, and the file with it, as in `lean` (own.lean).
+        later = ("  let some tk ← Lean.Server.Test.Cancel.unblockedCancelTkRef.get | return\n"
+                 "  IO.sleep 1000\n  tk.set\n\n")
+        store = ('elab "store_token_then " cmd:command : command => do\n'
+                 "  Lean.Server.Test.Cancel.unblockedCancelTkRef.set (← read).cancelTk?\n")
+        proof = ("import Lean.Server.Test.Cancel\nopen Lean Elab Command Tactic\n\n"
+                 'elab "set_stored_token_later" : tactic => do\n' + later + store + "  elabCommand cmd\n"
+                 "  liftCoreM Core.checkInterrupted\n  logError \"the command went on after the theorem\"\n\n"
+                 "store_token_then theorem t : True := by\n  set_stored_token_later\n  trivial\n")
+        linter = ("import Lean.Server.Test.Cancel\nopen Lean Elab Command\n\n"
+                  "def setStoredTokenLater : Linter where\n  name := `setStoredTokenLater\n  run := fun _ => do\n"
+                  + "".join("  " + line + "\n" for line in later.rstrip("\n").split("\n")) + "\n"
+                  "#eval addLinter setStoredTokenLater\n\n" + store + "  elabCommandTopLevel cmd\n"
+                  "  liftCoreM Core.checkInterrupted\n  logError \"the command went on after the nested command\"\n\n"
+                  "store_token_then def x : Nat := 1\n")
+        own = ("import Lean\nopen Lean Elab Command\n\nrun_cmd do\n  if let some tk := (← read).cancelTk? then tk.set\n"
+               "  liftCoreM Core.checkInterrupted\n  logError \"the command went on after its own set\"\n\n"
+               "#check (1 : String)\n")
+        self.check_as_lean({"proof.lean": (proof, False), "linter.lean": (linter, False), "own.lean": (own, True)})
 
 
 class LeanerCommands(unittest.TestCase):
