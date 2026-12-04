@@ -86,8 +86,8 @@ list's path as you gave it, as in `proofs/a.jsonl:swap`.
 
 | option | default | meaning |
 |---|---|---|
-| `--jobs N` | the number of hardware threads | how many proofs are checked at a time |
-| `--timeout S` | 60 | the seconds a proof may take; a proof that takes longer is wrong |
+| `--jobs N` | the number of hardware threads | how many proofs are checked at a time (`check`, `serve`) |
+| `--timeout S` | 60 | the seconds a proof may take; a proof that takes longer is wrong (`check`, `serve`; in `tactics`, a tactic step) |
 | `--deadline-ms N` | `timeout * 1000` | cooperative wall-clock limit per proof in milliseconds, unless the proof gives its own `deadline_ms`; a proof past it is wrong (`check`, `serve`) |
 | `--spares N` | `max(2, jobs / 2)` | replacement workers on crash or hard timeout (`check`, `serve`) |
 | `--strict` | off | accept only proofs that depend on Lean's three standard axioms and only state and prove theorems: `sorry`, `native_decide`, `#eval`, `run_tac`, `set_option`, search tactics such as `exact?`, and commands other than `theorem`, `lemma`, `example`, `def`, `abbrev`, `open`, `namespace`, `section`, `variable` and `universe` are refused ([the strict policy](checking.md#the-strict-policy)) |

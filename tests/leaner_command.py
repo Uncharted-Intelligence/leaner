@@ -296,6 +296,19 @@ class LeanerCommands(unittest.TestCase):
             self.assertEqual({v["id"]: v["ok"] for v in map(json.loads, done.stdout.splitlines())},
                              {"3": True, "5": False}, done.stdout + done.stderr)
 
+    def test_commands_refuse_arguments_they_do_not_take(self):
+        # `serve` and `tactics` read their requests on standard input: a file named on the command line was
+        # ignored, and they answered what came on standard input instead.
+        request = dict(id="a", target="t", statement="1 + 1 = 2", cmd="theorem t : 1 + 1 = 2 := rfl")
+        for command in ("serve", "tactics"):
+            done = leaner(command, "proofs.jsonl", "--imports", "Init", stdin=json.dumps(request) + "\n")
+            self.assertEqual(done.returncode, 2, (command, done.stdout + done.stderr))
+            self.assertIn(f"leaner {command}: unexpected argument `proofs.jsonl`", done.stderr)
+        # `version` with an argument was refused as an unknown command, `version`.
+        done = leaner("version", "extra")
+        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+        self.assertIn("leaner version: unexpected argument `extra`", done.stderr)
+
     def test_the_proofs_of_a_list_have_names_of_their_own(self):
         # Two proofs of one name could not be told apart: the report named both alike, and `check`, which
         # reports a proof the engine left unanswered, could not tell which of the two had been answered.

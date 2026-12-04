@@ -641,11 +641,11 @@ Usage:
   leaner version
 
 Options of check, serve, tactics and snapshot:
-  --jobs N                proofs checked at a time (default: the number of hardware threads)
-  --timeout S             seconds a proof, or a tactic step, may take (default 60)
+  --jobs N                proofs checked at a time (default: the number of hardware threads; check, serve)
+  --timeout S             seconds a proof, or a tactic step, may take (default 60; check, serve, tactics)
   --deadline-ms N         cooperative wall-clock limit per proof in ms (check, serve)
   --spares N              replacement workers on crash/timeout (check, serve)
-  --strict                accept only proofs from Lean's standard axioms that run no code
+  --strict                accept only proofs from Lean's standard axioms that run no code (check, serve, tactics)
   --stop-at-first-error   stop checking a proof on its first error (check, serve)
   --block-helpers N       fork up to N helpers for long proofs' have/calc blocks (check, serve)
   --header-cache N        cache up to N elaborated trusted headers across statements (check, serve)
@@ -671,18 +671,30 @@ def withSettings (args : List String) (run : Settings → IO UInt32) : IO UInt32
   | .ok s => run s
   | .error e => IO.eprintln s!"leaner: {e}\n\n{help}"; return 2
 
+/-- A usage error for an argument that `command` does not take. -/
+def unexpected (command arg : String) (why := "") : IO UInt32 := do
+  IO.eprintln s!"leaner {command}: unexpected argument `{arg}`{why}\n\n{help}"; return 2
+
+/-- Runs `run`, unless `command`, which reads its requests on standard input, was given a file: it was ignored,
+and the command waited for input instead. -/
+def noInputs (command : String) (s : Settings) (run : IO UInt32) : IO UInt32 :=
+  match s.inputs[0]? with
+  | some arg => unexpected command arg " (it reads its requests on standard input)"
+  | none => run
+
 def main (args : List String) : IO UInt32 := do
   match args with
   | "check" :: rest => withSettings rest fun s => do
       if s.inputs.isEmpty then IO.eprintln s!"leaner check: no file given\n\n{help}"; return 2
       check s
-  | "serve" :: rest => withSettings rest serve
-  | "tactics" :: rest => withSettings rest tactics
+  | "serve" :: rest => withSettings rest fun s => noInputs "serve" s (serve s)
+  | "tactics" :: rest => withSettings rest fun s => noInputs "tactics" s (tactics s)
   | "snapshot" :: rest => withSettings rest snapshot
   | "doctor" :: [] => doctor
-  | "doctor" :: other :: _ => do IO.eprintln s!"leaner doctor: unexpected argument `{other}`\n\n{help}"; return 2
+  | "doctor" :: other :: _ => unexpected "doctor" other
   | "build" :: rest => do passThrough ((← binDir) / "lake").toString ("build" :: rest).toArray
   | ["version"] | ["--version"] => do IO.println s!"Leaner {version} (Lean {Lean.versionString})"; return 0
+  | "version" :: other :: _ | "--version" :: other :: _ => unexpected "version" other
   | [] | ["help"] | ["--help"] | ["-h"] => do IO.println help; return 0
   | other :: _ => do IO.eprintln s!"leaner: unknown command `{other}`\n\n{help}"; return 2
 
