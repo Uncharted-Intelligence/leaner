@@ -414,7 +414,8 @@ structure Req where
   deriving Inhabited
 
 /-- A streamed `race`: alternatives for one statement checked at once on different workers; the
-first to pass wins, the rest are cancelled, and the client gets one verdict under the race's id. -/
+first to pass (`ok` without `sorry`) wins, the rest are cancelled, and the client gets one verdict under the
+race's id. -/
 structure RaceGroup where
   id : String
   /-- The alternatives' request indices, in the order given. -/
@@ -425,6 +426,9 @@ structure RaceGroup where
   cancelled : Bool := false
   /-- One line per failed alternative, for the verdict when none passes. -/
   failures : Array String := #[]
+  /-- The first alternative, in the order given, that was `ok` only with `sorry`, and its verdict line: the
+  race's verdict when none passes. -/
+  fallback : Option (Nat × String) := none
   deriving Inhabited
 
 /-- A verdict line with its `id` replaced: a representative's verdict reported for a duplicate
@@ -1668,27 +1672,35 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
       -- pool holds every request it was ever sent.
       if streaming then
         reqsRef.modify fun reqs => (dups.push k).foldl (·.set · { id := "", cmd := "" }) reqs
-    -- A race member's verdict: the first to pass is the race's verdict and cancels the rest; when
-    -- every alternative failed, the failures are the verdict.
+    -- A race member's verdict. The first to pass, `ok` without `sorry` (what `leaner check` counts as
+    -- correct), is the race's verdict and cancels the rest: a `sorry` is quick and would otherwise beat
+    -- every proof that takes longer. When none passes, the verdict is that of the first alternative, in the
+    -- order given, that was `ok` only with `sorry`, and otherwise the failures.
     let emitRace : Nat → Nat → String → Option Json → Bool → IO Unit := fun g k text verdict? conclusive => do
-      let ok := (verdict?.bind fun j => (j.getObjValAs? Bool "ok").toOption).getD false
+      let flag := fun name => (verdict?.bind fun j => (j.getObjValAs? Bool name).toOption).getD false
+      let ok := flag "ok"
+      let passed := ok && !flag "used_sorry"
       let (line?, losers) ← groupsRef.atomically (do
         let gs ← get
         let grp := gs.get! g
         if grp.winner.isSome || grp.cancelled then return (none, #[])
         let pos := (grp.members.findIdx? (· == k)).getD 0
-        if ok then
+        let line := match verdict? with
+          | some j => (((j.setObjVal! "id" (.str grp.id)).setObjVal! "alternative" (.num pos)).setObjVal!
+              "alternatives" (.num grp.members.size)).compress
+          | none => text
+        if passed then
           set (gs.set g { grp with winner := some k, pending := grp.pending - 1 })
-          let line := match verdict? with
-            | some j => (((j.setObjVal! "id" (.str grp.id)).setObjVal! "alternative" (.num pos)).setObjVal!
-                "alternatives" (.num grp.members.size)).compress
-            | none => text
           return (some line, grp.members.filter (· != k))
-        let error := ((verdict?.bind fun j => (j.getObjValAs? (Array String) "errors").toOption).bind (·[0]?)).getD "failed"
-        let grp := { grp with pending := grp.pending - 1,
-                              failures := grp.failures.push s!"alternative {pos}: {error}" }
+        let grp := { grp with pending := grp.pending - 1 }
+        let grp := if ok then
+            if grp.fallback.any (·.1 < pos) then grp else { grp with fallback := some (pos, line) }
+          else
+            let error := ((verdict?.bind fun j => (j.getObjValAs? (Array String) "errors").toOption).bind (·[0]?)).getD "failed"
+            { grp with failures := grp.failures.push s!"alternative {pos}: {error}" }
         set (gs.set g grp)
         if grp.pending != 0 then return (none, #[])
+        if let some (_, line) := grp.fallback then return (some line, #[])
         let line := (Json.mkObj [("id", .str grp.id), ("ok", .bool false), ("ms", .num 0),
           ("alternative", .null), ("alternatives", .num grp.members.size), ("used_sorry", .bool false),
           ("errors", .arr (grp.failures.map .str)), ("warnings", .arr #[]), ("decls", .arr #[]),

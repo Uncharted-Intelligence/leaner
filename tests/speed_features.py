@@ -2219,6 +2219,26 @@ class CancellationTests(unittest.TestCase):
             server.send(request("c"))
             self.assertTrue(server.receive()["ok"])
 
+    def test_a_race_is_won_by_a_proof_not_by_sorry(self):
+        # A race took the first alternative with `ok` as its verdict and cancelled the rest. A `sorry` is `ok`, with
+        # `used_sorry`, and quick: it beat every real proof that took longer. It is the verdict now only when no
+        # alternative passes.
+        slow = "theorem proof : True := by\n  run_tac (IO.sleep 1500 : IO Unit)\n  trivial"
+        sorry = "theorem proof : True := by sorry"
+        failing = "theorem proof : True := by exact Nat.zero"
+        race = dict(op="race", target="proof", statement="True")
+        with Server("--mode", "pool", "--stream", "--spares", "0", "--jobs", "2") as server:
+            server.send(dict(race, id="real", alternatives=[slow, sorry]))
+            got = server.receive()
+            self.assertEqual((got["id"], got["ok"], got["used_sorry"], got["alternative"]), ("real", True, False, 0), got)
+            server.send(dict(race, id="fallback", alternatives=[failing, sorry, sorry]))
+            got = server.receive()
+            self.assertEqual((got["id"], got["ok"], got["used_sorry"], got["alternative"]), ("fallback", True, True, 1),
+                             got)
+            server.send(dict(race, id="none", alternatives=[failing, failing]))
+            got = server.receive()
+            self.assertEqual((got["id"], got["ok"], got["alternative"], len(got["errors"])), ("none", False, None, 2), got)
+
     def test_a_race_it_cannot_run_is_refused_under_its_own_id(self):
         # A race whose `id` was no string was checked and answered as `race-N`, a name the client never sent, where a
         # plain request is refused under its id's text; a race with an alternative that was no string said it had

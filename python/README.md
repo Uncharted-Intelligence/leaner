@@ -101,7 +101,8 @@ its check after that many milliseconds and answers with `timeout=True`.
 life of the object, and checks each batch of requests in its worker processes,
 as `leaner serve` does. `BatchChecker` starts a process per call and pays for
 the imports each time. `race` checks several proofs of one statement at once and
-returns the first that passes, and `cancel` stops a request from another thread.
+returns the first that passes without `sorry`, and `cancel` stops a request from
+another thread.
 
 A verdict carries `ok`, `failure_reason`, `errors`, `warnings`, `decls`,
 `axioms`, `bad_axioms`, `declared_axiom`, `used_sorry`, `canceled`, `timeout`,

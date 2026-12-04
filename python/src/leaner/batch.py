@@ -491,9 +491,11 @@ class ResidentChecker:
              header: str | None = None, statement: str | None = None,
              deadline_ms: int | None = None) -> CheckResult:
         """Check several candidate proofs of one statement at once, on different workers, and
-        return the first passing verdict; the other alternatives are cancelled. When none passes,
-        the verdict is `ok=False` with one error per alternative. `result.alternative` is the index
-        of the winning alternative. Each alternative is a whole command, like `cmd` in a check."""
+        return the first verdict that passes, `ok` without `sorry`; the other alternatives are
+        cancelled. When none passes, the verdict is that of the first alternative, in the order
+        given, that was `ok` only with `sorry`, and otherwise `ok=False` with one error per
+        alternative. `result.alternative` is the index of the alternative whose verdict it is. Each
+        alternative is a whole command, like `cmd` in a check."""
         return self.races([dict(id=id, alternatives=list(alternatives), target=target, header=header,
                                 statement=statement, deadline_ms=deadline_ms)])[0]
 
