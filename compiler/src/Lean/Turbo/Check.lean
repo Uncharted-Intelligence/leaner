@@ -267,15 +267,38 @@ private def parseNext (cs : Command.State) (ctx : Parser.InputContext)
     env := cs.env, options := scope.opts,
     currNamespace := scope.currNamespace, openDecls := scope.openDecls } ps {}
 
-private def headerStart (cs : Command.State) (ctx : Parser.InputContext) :
+/-- `imports` without repeats, the first of each kept: importing a module again changes nothing. -/
+private def distinctImports (imports : Array Import) : Array Import :=
+  imports.foldl (fun kept i => if kept.contains i then kept else kept.push i) #[]
+
+/-- A header as its `module` keyword and imports give it, `Init`'s included unless it is a `prelude`. -/
+private def describeHeader (isModule : Bool) (imports : Array Import) : String :=
+  let imports := distinctImports imports |>.toList.map fun i =>
+    s!"{if isModule && i.isExported then "public " else ""}{if i.isMeta then "meta " else ""}import \
+      {if i.importAll then "all " else ""}{i.module}"
+  ", ".intercalate ((if isModule then ["module"] else []) ++ imports)
+
+/-- Reads a header and checks its imports against the pool's. A trusted header may import any module the pool
+has loaded. A whole file (`whole`) with a header (`module`, `prelude` or an `import`) is checked in the pool's
+environment, so its header must be the pool's: what the file sees is then what its header gives it in `lean`.
+A whole file without a header is checked in the pool's environment, as if it had the pool's header. -/
+private def headerStart (cs : Command.State) (ctx : Parser.InputContext) (whole := false) :
     IO (Parser.ModuleParserState × MessageLog) := do
   let (header, ps, messages) ← Parser.parseHeader ctx
   -- A header that does not parse (a tab where its first command begins) has no imports to read: Lean
   -- reports the parse error and reads none, and `headerToImports` panics on syntax that is no header.
   unless messages.hasErrors do
-    for imp in headerToImports header do
+    let imports := headerToImports header
+    for imp in imports do
       unless (cs.env.getModuleIdx? imp.module).isSome do
         throw <| IO.userError s!"header import `{imp.module}` is not preloaded"
+    let isModule := Elab.HeaderSyntax.isModule header
+    let hasHeader := isModule || !header.raw[1].isNone || !(headerToImports header (includeInit := false)).isEmpty
+    if whole && hasHeader then
+      let pool := cs.env.header
+      unless isModule == pool.isModule && distinctImports imports == distinctImports pool.imports do
+        throw <| IO.userError s!"the file's header is not the pool's, which a file is checked in: \
+          the file's is `{describeHeader isModule imports}`, the pool's `{describeHeader pool.isModule pool.imports}`"
   return (ps, messages)
 
 /-- Lean's message for an `import` that is not at the start of a file. -/
@@ -329,7 +352,7 @@ private partial def runText (cs : Command.State) (src : String) (header := false
   let ctx := Parser.mkInputContext (src ++ "\n") (if header then "<header>" else fileName)
   -- A whole file's commands start after its header, which is read as `lean` reads it: the text that
   -- `getFileMap` gives its commands and linters is the file's, its header's lines included.
-  let (start, startMessages) ← if fileHeader then headerStart cs ctx else pure ({}, {})
+  let (start, startMessages) ← if fileHeader then headerStart cs ctx (whole := true) else pure ({}, {})
   let (refusal, locals) ← if rl then prepass cs ctx start else pure (none, {})
   if let some r := refusal then
     return { state := cs, error := r.message, policy := r.rule.name }
@@ -1400,12 +1423,12 @@ private def fileMessages (run : Run) : IO Result := do
   if let some error := run.error then result := { result with errors := result.errors.push error }
   return result
 
-/-- Checks a whole file as `lean` checks it: its header is read as `lean` reads it, and must import only
-modules `base` has loaded; every declaration and `example` after it is elaborated and checked by Lean's
-kernel, and there is no statement to bind. A file with no command after its header, only whitespace and
-comments, has nothing to check, as in `lean`. The file is accepted when it has no errors and, under `rl`,
-its declarations' and `example`s' axioms are the trusted ones. `fileName` is the name its messages and
-`getFileName` give, as `lean FILE` gives the path. -/
+/-- Checks a whole file as `lean` checks it: its header is read as `lean` reads it, and a file with a header
+must have `base`'s, whose environment it is checked in (`headerStart`); every declaration and `example`
+after it is elaborated and checked by Lean's kernel, and there is no statement to bind. A file with no
+command after its header, only whitespace and comments, has nothing to check, as in `lean`. The file is
+accepted when it has no errors and, under `rl`, its declarations' and `example`s' axioms are the trusted
+ones. `fileName` is the name its messages and `getFileName` give, as `lean FILE` gives the path. -/
 def checkFile (base : Command.State) (src : String) (rl : Bool) (fileName := "<check>") : IO Result := do
   let start ← IO.monoMsNow
   let result ← try

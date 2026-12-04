@@ -268,6 +268,23 @@ class SpeedFeatures(unittest.TestCase):
         self.assertEqual({i: r["ok"] for i, r in got.items()}, {"whole": True, "body": True, "unloaded": False}, got)
         self.assertIn("header import `Lake` is not preloaded", " ".join(got["unloaded"]["errors"]), got)
 
+    def test_a_whole_file_with_another_header_than_the_pools_is_refused(self):
+        # docs/checking.md: a whole file is checked in the pool's environment, so a file with a header must have the
+        # pool's. Only its imports' being loaded was checked: a `prelude` file, one importing less than the pool, and
+        # a `module` file were checked against everything the pool had loaded, outside the module system, and were
+        # accepted where `lean` rejects each (`Lean.Expr` is not in `Init`; `foo` is private to the module).
+        rows = [dict(id="prelude", cmd="prelude\ntheorem t : True := True.intro\n"),
+                dict(id="fewer", cmd="import Init\ndef x : Lean.Expr := .bvar 0\ntheorem t : x = .bvar 0 := rfl\n"),
+                dict(id="module", cmd="module\nimport Lean\ndef foo : Nat := 5\npublic theorem t : foo = 5 := rfl\n"),
+                dict(id="same", cmd="import Lean\ndef x : Lean.Expr := .bvar 0\ntheorem t : x = .bvar 0 := rfl\n"),
+                dict(id="none", cmd="def x : Lean.Expr := .bvar 0\ntheorem t : x = .bvar 0 := rfl\n")]
+        for flags in ((), ("--strict",)):
+            got = {r["id"]: r for r in batch(rows, "--mode", "pool", "--files", "--jobs", "1", *flags)}
+            self.assertEqual({i: r["ok"] for i, r in got.items()},
+                             {"prelude": False, "fewer": False, "module": False, "same": True, "none": True}, (flags, got))
+            for i in ("prelude", "fewer", "module"):
+                self.assertIn("the file's header is not the pool's", " ".join(got[i]["errors"]), (flags, got[i]))
+
     def test_blank_lines_get_no_answer_and_numbers_count_the_others(self):
         # docs/checking.md: a line of spaces and tabs only, or none, gets no answer, and `req-N` and
         # `parse-error-N` give a line's position among the other lines, from 0.

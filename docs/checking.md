@@ -268,9 +268,13 @@ cancels the tactic it watches, therefore behaves differently than in `lean`, and
 may run until `--timeout`. Whole files (`--files`, which `leaner check` uses for
 `.lean` files) run in multi-threaded workers instead, their tasks alongside their
 code as in `lean`, unless `--strict` is given. Such a request is a whole file
-(`id`, `cmd`), whose header the worker reads as `lean` does; it may import only
-what the pool has loaded. Its `file`, the file's path, gives it the main module
-and the file name that `lean FILE` gives it, run from the same folder.
+(`id`, `cmd`), whose header the worker reads as `lean` does. It is checked in the
+pool's environment, so a file with a header (`module`, `prelude` or an `import`)
+must have the pool's, the one that `--imports` or `--header-file` gave it, with
+the same imports in the same order; a file with another header is refused, since
+it would see what its own header does not give it. A file without a header is
+checked as if it had the pool's. Its `file`, the file's path, gives it the main
+module and the file name that `lean FILE` gives it, run from the same folder.
 
 Time the worker spends building something it keeps for later requests, such as a
 statement's trusted context or the library-search index, is not charged to the
