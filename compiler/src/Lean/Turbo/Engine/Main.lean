@@ -714,7 +714,8 @@ private def waitChildren : IO Unit := do
 /-- Elaborate the distinct trusted contexts (header and statement) of `reqs` into the checker's
 cache before the workers are forked, on `cfg.jobs` dedicated threads; every worker inherits the
 cache. Each worker would otherwise elaborate every statement it meets, and a statement with many
-hypotheses costs as much as its proof. -/
+hypotheses costs as much as its proof. The standard output here is the verdict stream, so what a header
+prints goes to the log, as it does in a worker. -/
 def warmTrustedContexts (warm : Command.State) (reqs : Array Req) (cfg : Config) : IO Unit := do
   let mut seen : Std.HashSet (String × String) := {}
   let mut distinct : Array Req := #[]
@@ -736,7 +737,7 @@ def warmTrustedContexts (warm : Command.State) (reqs : Array Req) (cfg : Config)
       reqs := reqs.push {
         id := r.id, cmd := r.cmd, target := r.target.getD "", statement := r.statement.getD "",
         header := r.header }
-    Lean.Turbo.prepareTrustedMany warm reqs cfg.strict
+    Lean.Turbo.withCandidateStreams <| Lean.Turbo.prepareTrustedMany warm reqs cfg.strict
   for t in tasks do
     discard <| IO.wait t
   IO.eprintln s!"[leaner] prepared {distinct.size} trusted contexts on {lanes} threads in {(← IO.monoMsNow) - t0} ms"

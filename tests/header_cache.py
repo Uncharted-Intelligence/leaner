@@ -159,6 +159,25 @@ def base : Nat := 7
                 self.assertEqual({r["id"]: r["ok"] for r in answers},
                                  {r["id"]: r["id"] != "wrong" for r in rows})
 
+    def test_prewarming_keeps_what_a_header_prints_out_of_the_verdicts(self):
+        # `--warm-contexts` elaborates the trusted headers in the pool before it forks, where the standard output
+        # is the verdict stream: what a header printed came out among the verdicts. A worker, which elaborates
+        # them otherwise, sends it to the log, and so does the pool now.
+        header = 'open Lean Elab Command in\nelab "hello" : command => do IO.println "HEADER-OUTPUT"\nhello'
+        rows = [dict(request(f"theorem t : {n} = {n} := rfl", f"{n} = {n}", header=header), id=str(n))
+                for n in range(3)]
+        for prewarm in ([], ["--warm-contexts"]):
+            with tempfile.TemporaryDirectory() as scratch:
+                run = subprocess.run([LEAN, "-j2", "--turbo", "--mode", "pool", "--imports", "Lean",
+                                      "--jobs", "2", "--spares", "0", "--no-pin", "--scratch", scratch, *prewarm],
+                                     input="".join(json.dumps(r)+"\n" for r in rows),
+                                     capture_output=True, text=True, env=ENV, timeout=90)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertNotIn("HEADER-OUTPUT", run.stdout, prewarm)
+                self.assertEqual(sorted((json.loads(line)["id"], json.loads(line)["ok"]) for line in run.stdout.splitlines()),
+                                 [("0", True), ("1", True), ("2", True)], prewarm)
+                self.assertIn("HEADER-OUTPUT", run.stderr, prewarm)
+
     SCOPE_HEADERS = [
         ("namespace Scoped\nuniverse u\nvariable {α : Type u} (xs : List α)\nopen Nat\nsection\nvariable (n : Nat)",
          "Scoped.t"),
