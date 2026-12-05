@@ -671,7 +671,7 @@ index 3bc3e69..7393473 100644
  
  end Lean.Meta
 diff --git a/src/Lean/Meta/FunInfo.lean b/src/Lean/Meta/FunInfo.lean
-index 44ee46c..c76823e 100644
+index 44ee46c..dc24d72 100644
 --- a/src/Lean/Meta/FunInfo.lean
 +++ b/src/Lean/Meta/FunInfo.lean
 @@ -2,11 +2,14 @@
@@ -689,7 +689,7 @@ index 44ee46c..c76823e 100644
  import Init.Data.Range.Polymorphic.Iterators
  
  public section
-@@ -19,7 +22,82 @@ private structure FunInfoEnvCacheKey where
+@@ -19,7 +22,99 @@ private structure FunInfoEnvCacheKey where
    maxArgs? : Option Nat
  deriving BEq, Hashable, TypeName
  
@@ -742,6 +742,21 @@ index 44ee46c..c76823e 100644
 +    scope.funInfos.modify fun m => (if m.size < 65536 then m else {}).insert key info
 +    return info
 +
++/-- The bits of `Meta.Config`'s key (`Config.toKey`) that `whnf` reads besides the transparency, and that the
++computation of a `FunInfo` can meet in a constant's type: `iota`, `beta` and `zeta` (bits 12–14), `etaStruct`
++(17–18), `proj` (19–20), `zetaHave`, `zetaUnused` and the unfolding predicate (21–23). It reads neither the
++unifier's settings nor `zetaDelta`: a constant's type mentions no local definition. -/
++private def whnfConfigBits : UInt64 := 0xFE7000
++
++/-- Whether `getFunInfoAux` computes here what it computes when `realizeValue` realizes it, in a fresh `MetaM`
++with the default configuration, outside the exported scope: at transparency `default` (it raises any lower one
++to `default`, so only `all` differs), with `whnf`'s default settings, no custom unfolding predicate, and
++outside a module's public scope, where definitions that are not exposed do not unfold (B236). -/
++private def realizedHere : MetaM Bool := do
++  let ctx ← read
++  return ctx.config.transparency != .all && !ctx.hasCustomCanUnfoldPredicate && !(← getEnv).isExporting &&
++    (ctx.configKey &&& whnfConfigBits) == ((default : ConfigWithKey).key &&& whnfConfigBits)
++
 +/-- The `FunInfo` of `fn`, the constant `c` at the universe arguments `ls`, which have metavariables. Lean
 +computes it in the run, counted, and elaboration keeps making constants with fresh universe metavariables,
 +each a miss by its own name. Leaner looks it up by `c` with its universes named by position
@@ -750,11 +765,13 @@ index 44ee46c..c76823e 100644
 +metavariables, and keeps it under that key too. When that environment cannot realize values for `c` (a
 +recursor of a local inductive type, say), `realizeValue` would compute in the run, counted, and the naming
 +and the second key would be charged on top of Lean's work, so `fn` is computed as Lean computes it, as it
-+is when sharing is off. Inlined, so that `getFunInfoAux` does not build `k` as a closure on every query,
-+hits included. -/
++is when sharing is off; and so it is where the run would compute another `FunInfo` than the realization
++(`realizedHere`). Inlined, so that `getFunInfoAux` does not build `k` as a closure on every query, hits
++included. -/
 +@[inline] private def canonFunInfo (fn : Expr) (c : Name) (ls : List Level) (maxArgs? : Option Nat)
 +    (k : Expr → MetaM FunInfo) : MetaM FunInfo := do
-+  unless funInfoSharingEnabled && (← getEnv).areRealizationsEnabledForConst c do return ← k fn
++  unless funInfoSharingEnabled && (← getEnv).areRealizationsEnabledForConst c && (← realizedHere) do
++    return ← k fn
 +  let ls ← canonLevels ls
 +  let fn := mkConst c ls
 +  let key ← mkInfoCacheKey fn maxArgs?
@@ -773,7 +790,7 @@ index 44ee46c..c76823e 100644
    let key ← mkInfoCacheKey fn maxArgs?
    match (← get).cache.funInfo.find? key with
    | some finfo => return finfo
-@@ -30,59 +108,57 @@ deriving BEq, Hashable, TypeName
+@@ -30,59 +125,57 @@ deriving BEq, Hashable, TypeName
          -- as well.
          if ls.any (·.hasMVar) then
            -- However, if any level mvars are present, other threads should not be able to encounter
@@ -867,7 +884,7 @@ index 44ee46c..c76823e 100644
            let dependsOnHigherOrderOutParam :=
              !higherOrderOutParams.isEmpty
              && Option.isSome (decl.type.find? fun e => e.isFVar && higherOrderOutParams.contains e.fvarId!)
-@@ -130,7 +206,7 @@ private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
+@@ -130,7 +223,7 @@ private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
                        if (← whnf (← inferType arg)).isForall then
                          paramInfo := paramInfo.modify idx fun info => { info with higherOrderOutParam := true }
                          higherOrderOutParams := higherOrderOutParams.insert arg.fvarId!

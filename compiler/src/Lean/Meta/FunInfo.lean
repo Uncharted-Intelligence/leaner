@@ -70,6 +70,21 @@ private def sharedFunInfo (c : Name) (ls : List Level) (maxArgs? : Option Nat) (
     scope.funInfos.modify fun m => (if m.size < 65536 then m else {}).insert key info
     return info
 
+/-- The bits of `Meta.Config`'s key (`Config.toKey`) that `whnf` reads besides the transparency, and that the
+computation of a `FunInfo` can meet in a constant's type: `iota`, `beta` and `zeta` (bits 12–14), `etaStruct`
+(17–18), `proj` (19–20), `zetaHave`, `zetaUnused` and the unfolding predicate (21–23). It reads neither the
+unifier's settings nor `zetaDelta`: a constant's type mentions no local definition. -/
+private def whnfConfigBits : UInt64 := 0xFE7000
+
+/-- Whether `getFunInfoAux` computes here what it computes when `realizeValue` realizes it, in a fresh `MetaM`
+with the default configuration, outside the exported scope: at transparency `default` (it raises any lower one
+to `default`, so only `all` differs), with `whnf`'s default settings, no custom unfolding predicate, and
+outside a module's public scope, where definitions that are not exposed do not unfold (B236). -/
+private def realizedHere : MetaM Bool := do
+  let ctx ← read
+  return ctx.config.transparency != .all && !ctx.hasCustomCanUnfoldPredicate && !(← getEnv).isExporting &&
+    (ctx.configKey &&& whnfConfigBits) == ((default : ConfigWithKey).key &&& whnfConfigBits)
+
 /-- The `FunInfo` of `fn`, the constant `c` at the universe arguments `ls`, which have metavariables. Lean
 computes it in the run, counted, and elaboration keeps making constants with fresh universe metavariables,
 each a miss by its own name. Leaner looks it up by `c` with its universes named by position
@@ -78,11 +93,13 @@ in the environment of `c` for no heartbeats, as Lean realizes the `FunInfo` of a
 metavariables, and keeps it under that key too. When that environment cannot realize values for `c` (a
 recursor of a local inductive type, say), `realizeValue` would compute in the run, counted, and the naming
 and the second key would be charged on top of Lean's work, so `fn` is computed as Lean computes it, as it
-is when sharing is off. Inlined, so that `getFunInfoAux` does not build `k` as a closure on every query,
-hits included. -/
+is when sharing is off; and so it is where the run would compute another `FunInfo` than the realization
+(`realizedHere`). Inlined, so that `getFunInfoAux` does not build `k` as a closure on every query, hits
+included. -/
 @[inline] private def canonFunInfo (fn : Expr) (c : Name) (ls : List Level) (maxArgs? : Option Nat)
     (k : Expr → MetaM FunInfo) : MetaM FunInfo := do
-  unless funInfoSharingEnabled && (← getEnv).areRealizationsEnabledForConst c do return ← k fn
+  unless funInfoSharingEnabled && (← getEnv).areRealizationsEnabledForConst c && (← realizedHere) do
+    return ← k fn
   let ls ← canonLevels ls
   let fn := mkConst c ls
   let key ← mkInfoCacheKey fn maxArgs?
