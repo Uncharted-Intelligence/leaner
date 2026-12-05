@@ -8,6 +8,8 @@ module
 
 prelude
 public import Lean.Meta.InferType
+-- Leaner: the run's own constants (`Environment.asyncConsts`), for `declaresImportedSmartUnfolding`
+import all Lean.Environment
 import Lean.Meta.SharedScope
 import Lean.Util.CollectFVars
 import Init.Data.Range.Polymorphic.Iterators
@@ -90,12 +92,14 @@ realized, on what computing it reads that a run can change: the reducibility of 
 `attribute [local irreducible] f`, `seal f` or a scoped attribute that `open` brings in change (the run's own
 entries of `reducibilityExtraExt`), which of them are classes and their output parameters (`attribute [class] S`),
 and the options `smartUnfolding` and `backward.whnf.reducibleClassField`, which a realization reads at their
-defaults. The test of `LazyDiscrTree.searchContext?`. -/
+defaults. The test of `LazyDiscrTree.searchContext?`. Also no trace class set: the computation traces in the run,
+and a realization's traces are not the run's (B249). The run's own smart-unfolding definitions of imported
+constants are `declaresImportedSmartUnfolding`'s. -/
 private def agreesWithImports (env : Environment) (opts : Options) : Bool :=
   let imported (n : Name) := (env.getModuleIdxFor? n).isSome
   let changes {β : Type} (m : SMap Name β) : Bool := SMap.foldStage2 (fun acc n _ => acc || imported n) false m
   let classes := classExtension.getState env
-  opts.getBool `smartUnfolding true && opts.getBool `backward.whnf.reducibleClassField true &&
+  !opts.hasTrace && opts.getBool `smartUnfolding true && opts.getBool `backward.whnf.reducibleClassField true &&
     !changes (reducibilityExtraExt.getState env) && !changes classes.outParamMap && !changes classes.outLevelParamMap
 
 /-- The objects `agreesWithImports` read last, with its answer: it folds over the run's own attribute entries, and is
@@ -119,18 +123,60 @@ private unsafe def agreesWithImportsCachedUnsafe (env : Environment) (opts : Opt
 private def agreesWithImportsCached (env : Environment) (opts : Options) : BaseIO Bool :=
   return agreesWithImports env opts
 
+/-- Whether `n` is `c._sunfold` for an imported `c` (`mkSmartUnfoldingNameFor c`), a smart-unfolding definition whose
+presence makes `whnf` leave `c` folded where the imports alone unfold it (`unfoldDefinition?`). -/
+private def isImportedSmartUnfolding (env : Environment) (n : Name) : Bool :=
+  match n with
+  | .str c s => s == "_sunfold" && (env.getModuleIdxFor? c).isSome
+  | _ => false
+
+/-- Whether the run declares the smart-unfolding definition `c._sunfold` of an imported `c` (`def MySort._sunfold`),
+which the imports' environment, where the `FunInfo` of an imported constant is realized, lacks: Lean's `whnf` then
+leaves `c` folded in the run, and a parameter whose type unfolds through `c` to a proposition is not one there (B246).
+Structural recursion declares `f._sunfold` only for its own `f`. Every constant the run declares is in its
+`asyncConsts` (`Lean.addDecl` puts there even those it adds synchronously; after importing, `base` holds none of the
+run's), and one that a nested branch declares bears that branch's declaration as a prefix (`addConstAsync`), so
+cannot be an imported constant's. -/
+private def declaresImportedSmartUnfolding (env : Environment) : Bool :=
+  env.asyncConsts.revList.any fun c => isImportedSmartUnfolding env c.constInfo.name
+
+/-- The run's own constants, newest first, that `declaresImportedSmartUnfolding` read last, with its answer: a run only
+adds constants, so the next list extends this one, and only the constants before it are read. Held, so that its
+address is not reused while compared. -/
+private builtin_initialize smartUnfoldingRef : IO.Ref (List AsyncConst × Bool) ← IO.mkRef ([], false)
+
+private unsafe def declaresImportedSmartUnfoldingCachedUnsafe (env : Environment) : BaseIO Bool := do
+  let cs := env.asyncConsts.revList
+  let (last, lastAnswer) ← smartUnfoldingRef.get
+  let rec go : List AsyncConst → Bool
+    | [] => false
+    | l@(c :: rest) =>
+      if ptrAddrUnsafe l == ptrAddrUnsafe last then lastAnswer
+      else isImportedSmartUnfolding env c.constInfo.name || go rest
+  let answer := go cs
+  smartUnfoldingRef.set (cs, answer)
+  return answer
+
+@[implemented_by declaresImportedSmartUnfoldingCachedUnsafe]
+private def declaresImportedSmartUnfoldingCached (env : Environment) : BaseIO Bool :=
+  return declaresImportedSmartUnfolding env
+
 /-- Whether the `FunInfo` of `c` that `realizeValue` realizes is the one the run would compute: `c` is imported, so
 that it is realized in the imports' environment, which agrees with the run's on what the computation reads
 (`agreesWithImports`), and the run's configuration is the realization's (`realizedHere`). A constant declared in the
 run's environment is realized in the environment right after its declaration, which later attributes can change
 (`attribute [irreducible] D` makes a parameter of type `D` no longer a proposition), and a realization in the
 imports' environment ignores the run's own attributes, so in either case the run computes the `FunInfo`, as Lean
-computes it at universe metavariables (B238). -/
+computes it at universe metavariables (B238). So it does where the run declares a smart-unfolding definition of an
+imported constant (`declaresImportedSmartUnfolding`, B246), and with diagnostics on, which count the computation's
+unfoldings in the run (B249). -/
 private def realizedAsHere (c : Name) : MetaM Bool := do
   let env ← getEnv
   unless (env.getModuleIdxFor? c).isSome && env.areRealizationsEnabledForConst c && (← realizedHere) do
     return false
-  agreesWithImportsCached env (← getOptions)
+  if (← isDiagnosticsEnabled) then return false
+  unless (← agreesWithImportsCached env (← getOptions)) do return false
+  return !(← declaresImportedSmartUnfoldingCached env)
 
 /-- The `FunInfo` of `fn`, the constant `c` at the universe arguments `ls`, which have metavariables. Lean
 computes it in the run, counted, and elaboration keeps making constants with fresh universe metavariables,

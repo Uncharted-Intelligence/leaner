@@ -164,8 +164,12 @@ Lean's releases reports `library not found for -lBogus`.
   universe metavariables, which Lean computes in each command that asks and
   Leaner realizes once, outside the count, as Lean realizes it at universe
   parameters, unless the command changed the reducibility or the class of an
-  imported declaration), so a limit is reached later: elaboration that runs out of
-  heartbeats in Lean can finish in Leaner (`elab/try_heartbeats`).
+  imported declaration, declared the smart-unfolding definition `c._sunfold` of
+  an imported `c`, or turned on a trace class or `diagnostics`), so a limit is
+  reached later: elaboration that runs out of heartbeats in Lean can finish in
+  Leaner (`elab/try_heartbeats`). A realization does not count toward the
+  command's recursion depth either, so elaboration that reaches `maxRecDepth` in
+  Lean only while computing such function information can finish in Leaner.
 - **Internal names.** Leaner's elaborator draws fewer fresh names, so the
   `_uniq.N` names in info trees and in the language server's completion data
   are numbered differently (`elab/info_trees`,
