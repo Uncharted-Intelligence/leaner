@@ -115,6 +115,7 @@
     "compiler/tests/elab/synthInstanceCandidates.lean",
     "compiler/tests/elab/synthInstanceEmptyGoals.lean",
     "compiler/tests/elab/synthInstanceGoalSupport.lean",
+    "compiler/tests/elab/synthInstanceMVarMemo.lean",
     "compiler/tests/elab/synthInstanceMemoContext.lean",
     "compiler/tests/elab/synthInstanceSharedOutcomes.lean",
     "compiler/tests/elab/synthInstanceSharedScope.lean",

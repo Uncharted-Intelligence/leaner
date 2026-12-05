@@ -1770,6 +1770,31 @@ private def rememberMemo (key : SynthInstanceCacheKey) (value : Expr → Abstrac
   let some decls ← memoDecls? key | return
   modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert key (some (value decls)) }
 
+/-- What a search reads of the metavariables that `abstractMVars` keeps as they are in the abstracted problem `e`,
+those of lower depths, beyond their identity: their instantiated types, which assignments change while the problem
+stays the same term, with those of the metavariables they mention; and, where a universe metavariable stays, the
+depth from which the search may assign universe metavariables, which it keeps from its caller
+(`withNewMCtxDepth (allowLevelAssignments := true)`), so that it assigns one of a lower depth for some callers
+only. `none` when one of them is not `plain` (`stuckProblemKey?`). -/
+private def lowerDepthReads? (e : Expr) (plain : MVarId → MetaM Bool) : MetaM (Option Expr) := do
+  unless e.hasMVar do return some (mkConst `_noLowerMVars)
+  let mut todo ← getMVars e
+  let mut seen : Std.HashSet MVarId := {}
+  let mut types : Array Expr := #[]
+  while !todo.isEmpty do
+    let m := todo.back!
+    todo := todo.pop
+    if seen.contains m then continue
+    seen := seen.insert m
+    unless ← plain m do return none
+    let type ← instantiateMVars (← m.getDecl).type
+    types := types.push type
+    todo := todo ++ (← getMVars type)
+  let levels := e.hasLevelMVar || types.any (·.hasLevelMVar)
+  let assignDepth := (← getMCtx).levelAssignDepth
+  let depth := if levels then assignDepth else 0
+  return some (mkApp2 (mkConst `_lowerMVars) (mkRawNatLit depth) (mkAppN (mkConst `_types) types))
+
 /--
 The key under which the run's cache remembers that a problem with metavariables failed or got stuck:
 the problem abstracted over its metavariables and universe metavariables, under a marker head with
@@ -1780,7 +1805,8 @@ that are undetermined natural ones of the current context with its local instanc
 such a problem, an instance argument the conclusion leaves undetermined, for every lemma it tries,
 while the local declarations the search can read are the same (`memoDecls?`). `none` when a
 metavariable of the problem, or one in the type of one (`abstractMVars` abstracts those too), is not
-such a one, or when the run remembers nothing here.
+such a one, or when the run remembers nothing here. `abstractMVars` abstracts the metavariables of the current
+depth only: the key keeps the others as they are, with what the search reads of them (`lowerDepthReads?`).
 -/
 private def stuckProblemKey? (type : Expr) (localInsts : LocalInstances) (maxResultSize : Nat) :
     MetaM (Option SynthInstanceCacheKey) := do
@@ -1797,15 +1823,18 @@ private def stuckProblemKey? (type : Expr) (localInsts : LocalInstances) (maxRes
   let ngen ← getNGen
   let mctx ← getMCtx
   let a ← abstractMVars type
+  let lower? ← lowerDepthReads? a.expr plain
   setNGen ngen
   setMCtx mctx
+  let some lower := lower? | return none
   for e in a.mvars do
     let m := e.mvarId!
     unless ← plain m do return none
     let insts := (← m.getDecl).localInstances
     if stateAddr insts != stateAddr localInsts && insts != localInsts then return none
-  -- `a.expr` binds the abstracted metavariables with their types: their free variables count too (`memoDecls?`).
-  let type := mkApp2 (mkConst `_stuckProblem) (mkRawNatLit memo.toNat) a.expr
+  -- `a.expr` binds the abstracted metavariables with their types, and `lower` holds the others': their free variables
+  -- count too (`memoDecls?`).
+  let type := mkApp3 (mkConst `_stuckProblem) (mkRawNatLit memo.toNat) a.expr lower
   return some { localInsts, type, synthPendingDepth := (← read).synthPendingDepth }
 
 /-- The cache value under a `stuckProblemKey?`: whether the search got stuck or failed, under the declarations
