@@ -1,14 +1,15 @@
 import Lean
 open Lean Elab Tactic
 
-/-! `solve_by_elim` elaborates the lemmas of a local context once and serves them at the goals after (B219), when info
-trees are off, as in a checked run (`noinfo`, under a checked run's options). It keeps a lemma only if elaborating it
-left nothing else (B230): a failed search is undone, the elaboration's effects included, and the `exfalso` retry,
-served from the cache, would lack the matcher that a `match` in the lemma added and the warning that a deprecated
-constant logged, which Lean, elaborating the lemma again, has. A lemma that reaches a metavariable of the goal is
-elaborated at every goal too, so that it settles that metavariable, whether the lemma mentions it (`?w = ?w`,
-B231) or its elaboration assigned it (`(baz _ : Q ?w)` assigns `?w := ?b`, B240). With info trees on, the lemmas
-are elaborated at every goal, as in Lean. -/
+/-! Lean elaborates `solve_by_elim`'s lemmas at every goal of its search. Leaner's lemma cache elaborated them once per
+local context in a checked run (info trees off, as `noinfo` makes them, under a checked run's options) and served
+them at the goals after (B219); since S59 it serves only library search's default lemmas, and `solve_by_elim` with
+lemmas of its own elaborates them at every goal, as Lean does. Below, what the cache got wrong with such lemmas: a
+failed search is undone, the elaboration's effects included, and the `exfalso` retry, served from the cache, lacked
+the matcher that a `match` in the lemma added and the warning that a deprecated constant logged, which Lean,
+elaborating the lemma again, has (B230); and a lemma that reaches a metavariable of the goal settles that
+metavariable, whether the lemma mentions it (`?w = ?w`, B231) or its elaboration assigned it (`(baz _ : Q ?w)` assigns
+`?w := ?b`, B240). -/
 
 elab "noinfo " t:tactic : tactic => withEnableInfoTree false (evalTactic t)
 

@@ -1,13 +1,12 @@
 import Lean
 open Lean Elab Tactic Meta SolveByElim
 
-/-! `solve_by_elim` in Leaner elaborates its lemmas and the local hypotheses once per local context, rather
-than at every goal of its search as Lean does. A goal served from them is charged the heartbeats of the
-elaboration it skips, so the search saves time, not heartbeats, and a heartbeat limit that stops Lean's
-search stops it too, in plain and in checked runs. Uncharged, the search below took 61% of the heartbeats
-of Lean's (1,082,322 against 1,765,472), and a proof that stock Lean rejects at `maxHeartbeats 1600` was
-accepted. The searches run with info trees off, as in a checked run: with them on, the lemmas are elaborated at
-every goal, as in Lean. -/
+/-! Lean elaborates `solve_by_elim`'s lemmas and the local hypotheses at every goal of its search, and a heartbeat
+limit that stops Lean's search must stop Leaner's, in plain and in checked runs. Leaner's lemma cache elaborated them
+once per local context (since S59 only for library search's default lemmas, charging a served goal what the
+elaboration it skips took); uncharged, the search below took 61% of the heartbeats of Lean's (1,082,322 against
+1,765,472), and a proof that stock Lean rejects at `maxHeartbeats 1600` was accepted. The searches run with info
+trees off, as in a checked run. -/
 
 /-- Runs `x` with the shared instance scope of a Leaner checked run set (`Lean.Turbo.Check.sharingInstances`);
 stock Lean ignores it. -/

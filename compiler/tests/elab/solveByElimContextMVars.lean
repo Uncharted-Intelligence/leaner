@@ -1,15 +1,15 @@
 import Lean
 open Lean Meta Elab
 
-/-! `solve_by_elim`'s lemma cache (`contextLemmas` in `Lean/Meta/Tactic/SolveByElim.lean`, on in every
-Leaner run) elaborates the lemmas once per local context instead of at every goal, as Lean does. It
+/-! `solveByElimWith`'s lemma cache (`contextLemmas` in `Lean/Meta/Tactic/SolveByElim.lean`, which library
+search uses in a checked run) elaborates the lemmas once per local context instead of at every goal, as Lean does. It
 kept a lemma with all its metavariables abstracted and opened it with fresh ones at every goal, also
 metavariables that were there before the lemma was elaborated, such as one in a hypothesis's type;
 and it kept the assignments of the moment, which a restore can undo. It now elaborates the lemmas
 at every goal when the context's declarations have metavariables, keeps a set only while they
 instantiate to what they were, and does not keep a lemma that mentions a metavariable that was there
-before it was elaborated (B219, B220). The searches below run with info trees off, as in a checked run, where the
-cache serves; with them on, the lemmas are elaborated at every goal, as in Lean. -/
+before it was elaborated (B219, B220). The searches below run with info trees off and a checked run's shared scope,
+where the cache serves (B254: without the scope, which B248 requires, it never served here). -/
 
 inductive P : Nat → Prop
   | mk (b : Nat) : P b
@@ -32,10 +32,12 @@ def attempt (cache : SolveByElim.ContextCache) (lemma : TermElabM Expr) : MetaM 
   let g ← mkFreshExprMVar (mkApp (mkConst ``Q) (mkNatLit 5))
   let cfg : SolveByElim.SolveByElimConfig :=
     { constructor := false, intro := false, symm := false, exfalso := false }
-  try
-    discard <| SolveByElim.solveByElimWith cache cfg [lemma] (fun _ => pure []) [g.mvarId!]
-    return "closed"
-  catch _ => return "failed"
+  -- A checked run's shared scope (`Lean.Turbo.Check.sharingInstances`), without which the cache never serves.
+  withTheReader Core.Context (fun ctx => { ctx with options := ctx.options.set `synthInstance.sharedScope (1 : Nat) }) do
+    try
+      discard <| SolveByElim.solveByElimWith cache cfg [lemma] (fun _ => pure []) [g.mvarId!]
+      return "closed"
+    catch _ => return "failed"
 
 -- A lemma prepared while `?w := 6` is `@foo 6 h`; after a restore undoes the assignment, a search in
 -- the same context gets `@foo ?w h`, as elaborating it again does, and closes `Q 5`.

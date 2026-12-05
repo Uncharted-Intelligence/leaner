@@ -4,9 +4,10 @@ open Lean Elab Tactic
 /-! Lean elaborates `solve_by_elim`'s lemmas at every goal in one `TermElabM.run'`, so the elaboration of a lemma
 can synthesize what an earlier one left pending: the `match` below synthesizes the pending problems with default
 instances (`elabMatchAux`), which makes the `5` of `p247All 5`, elaborated before it, a `Nat`, and
-`p247All (5 : Nat)` does not prove `P247 (5 : Int)`. At a goal served from its context cache, Leaner elaborated
-each lemma it had not kept in a `TermElabM.run'` of its own, `5` stayed of unknown type, and the search succeeded
-where Lean's fails (B247). With info trees off and a checked run's shared scope, as in a checked run. -/
+`p247All (5 : Nat)` does not prove `P247 (5 : Int)`. At a goal served from its lemma cache (which since S59 serves
+only library search's default lemmas), Leaner elaborated each lemma the cache had not kept in a `TermElabM.run'` of
+its own, `5` stayed of unknown type, and the search succeeded where Lean's fails (B247). With info trees off and a
+checked run's shared scope, as in a checked run. -/
 
 elab "noinfo " t:tactic : tactic => withEnableInfoTree false (evalTactic t)
 

@@ -94,8 +94,18 @@ def tryDischarger (mvarId : MVarId) : MetaM (Option (List MVarId)) := do
   catch _ =>
     return none
 
+/-- Whether identifiers elaborate as Lean elaborates them: every term elaborator and macro for `ident` is one of
+Lean's own, none that a command registered. The default lemmas of `solveByElim` (`rfl`, `trivial`, `congrFun`,
+`congrArg`) are identifiers, and an elaborator that a command registers can read other state than the environment,
+the local context and the options, which the lemma cache of `SolveByElim.solveByElimWith` assumes. -/
+private def identsElaborateAsLean : MetaM Bool := do
+  let env ← getEnv
+  return (Elab.Term.termElabAttribute.getEntries env identKind).all (·.isBuiltin) &&
+    (Elab.macroAttribute.getEntries env identKind).all (·.isBuiltin)
+
 /-- `solveByElim` with the lemma sets of `cache?`, shared between the searches of one library
-search, whose candidates all pose their subgoals in the goal's local context. -/
+search, whose candidates all pose their subgoals in the goal's local context. Its lemmas are the default ones,
+served from the cache only while identifiers elaborate as in Lean (`identsElaborateAsLean`). -/
 def solveByElimWith (cache? : Option SolveByElim.ContextCache) (required : List Expr) (exfalso : Bool)
     (goals : List MVarId) (maxDepth : Nat) (grind : Bool := false) (try? : Bool := false) := do
   let cfg : SolveByElimConfig :=
@@ -110,7 +120,9 @@ def solveByElimWith (cache? : Option SolveByElim.ContextCache) (required : List 
   let ⟨lemmas, ctx⟩ ← SolveByElim.mkAssumptionSet false false [] [] #[]
   let cfg := if !required.isEmpty then cfg.requireUsingAll required else cfg
   match cache? with
-  | some cache => SolveByElim.solveByElimWith cache cfg lemmas ctx goals
+  | some cache =>
+    if ← identsElaborateAsLean then SolveByElim.solveByElimWith cache cfg lemmas ctx goals
+    else SolveByElim.solveByElim cfg lemmas ctx goals
   | none => SolveByElim.solveByElim cfg lemmas ctx goals
 
 /--

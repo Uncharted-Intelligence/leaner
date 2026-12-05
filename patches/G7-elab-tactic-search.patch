@@ -491,7 +491,7 @@ index 54e08e1..efd271f 100644
  /--
  A discriminator tree for the current module's declarations only.
 diff --git a/src/Lean/Meta/Tactic/LibrarySearch.lean b/src/Lean/Meta/Tactic/LibrarySearch.lean
-index 2296198..b912294 100644
+index 2296198..f7a0973 100644
 --- a/src/Lean/Meta/Tactic/LibrarySearch.lean
 +++ b/src/Lean/Meta/Tactic/LibrarySearch.lean
 @@ -2,6 +2,7 @@
@@ -502,7 +502,7 @@ index 2296198..b912294 100644
  -/
  module
  
-@@ -93,16 +94,10 @@ def tryDischarger (mvarId : MVarId) : MetaM (Option (List MVarId)) := do
+@@ -93,16 +94,20 @@ def tryDischarger (mvarId : MVarId) : MetaM (Option (List MVarId)) := do
    catch _ =>
      return none
  
@@ -516,20 +516,32 @@ index 2296198..b912294 100644
 --/
 -def solveByElim (required : List Expr) (exfalso : Bool) (goals : List MVarId)
 -    (maxDepth : Nat) (grind : Bool := false) (try? : Bool := false) := do
++/-- Whether identifiers elaborate as Lean elaborates them: every term elaborator and macro for `ident` is one of
++Lean's own, none that a command registered. The default lemmas of `solveByElim` (`rfl`, `trivial`, `congrFun`,
++`congrArg`) are identifiers, and an elaborator that a command registers can read other state than the environment,
++the local context and the options, which the lemma cache of `SolveByElim.solveByElimWith` assumes. -/
++private def identsElaborateAsLean : MetaM Bool := do
++  let env ← getEnv
++  return (Elab.Term.termElabAttribute.getEntries env identKind).all (·.isBuiltin) &&
++    (Elab.macroAttribute.getEntries env identKind).all (·.isBuiltin)
++
 +/-- `solveByElim` with the lemma sets of `cache?`, shared between the searches of one library
-+search, whose candidates all pose their subgoals in the goal's local context. -/
++search, whose candidates all pose their subgoals in the goal's local context. Its lemmas are the default ones,
++served from the cache only while identifiers elaborate as in Lean (`identsElaborateAsLean`). -/
 +def solveByElimWith (cache? : Option SolveByElim.ContextCache) (required : List Expr) (exfalso : Bool)
 +    (goals : List MVarId) (maxDepth : Nat) (grind : Bool := false) (try? : Bool := false) := do
    let cfg : SolveByElimConfig :=
      { maxDepth, exfalso := exfalso, symm := true, commitIndependentGoals := true,
        transparency := ← getTransparency,
-@@ -114,7 +109,21 @@ def solveByElim (required : List Expr) (exfalso : Bool) (goals : List MVarId)
+@@ -114,7 +119,23 @@ def solveByElim (required : List Expr) (exfalso : Bool) (goals : List MVarId)
               else cfg
    let ⟨lemmas, ctx⟩ ← SolveByElim.mkAssumptionSet false false [] [] #[]
    let cfg := if !required.isEmpty then cfg.requireUsingAll required else cfg
 -  SolveByElim.solveByElim cfg lemmas ctx goals
 +  match cache? with
-+  | some cache => SolveByElim.solveByElimWith cache cfg lemmas ctx goals
++  | some cache =>
++    if ← identsElaborateAsLean then SolveByElim.solveByElimWith cache cfg lemmas ctx goals
++    else SolveByElim.solveByElim cfg lemmas ctx goals
 +  | none => SolveByElim.solveByElim cfg lemmas ctx goals
 +
 +/--
@@ -546,7 +558,7 @@ index 2296198..b912294 100644
  
  /--
  A "modifier" for a declaration.
-@@ -182,9 +191,33 @@ private def constantsPerImportTask : Nat := 6500
+@@ -182,9 +203,33 @@ private def constantsPerImportTask : Nat := 6500
  private builtin_initialize starLemmasExt : IO.Ref (Option (Array (Name × DeclMod))) ←
    IO.mkRef .none
  
@@ -580,7 +592,7 @@ index 2296198..b912294 100644
    let droppedRef := starLemmasExt
    findMatches ext addImport
        (droppedKeys := droppedKeys)
-@@ -194,14 +227,20 @@ def libSearchFindDecls (ty : Expr) : MetaM (Array (Name × DeclMod)) := do
+@@ -194,14 +239,20 @@ def libSearchFindDecls (ty : Expr) : MetaM (Array (Name × DeclMod)) := do
  
  /-- Get star-indexed lemmas (lazily computed during tree initialization). -/
  def getStarLemmas : MetaM (Array (Name × DeclMod)) := do
@@ -604,7 +616,7 @@ index 2296198..b912294 100644
  
  /--
  Return an action that returns true when the remaining heartbeats is less
-@@ -262,6 +301,30 @@ context for that goal, and the name and orientation of a rule to try using with
+@@ -262,6 +313,30 @@ context for that goal, and the name and orientation of a rule to try using with
  -/
  @[reducible, expose] def Candidate :=  (MVarId × MetavarContext) × (Name × DeclMod)
  
@@ -635,7 +647,7 @@ index 2296198..b912294 100644
  /--
  Run `searchFn` on both the goal and `symm` applied to the goal.
  -/
-@@ -309,9 +372,9 @@ private def librarySearchLemma (cfg : ApplyConfig) (act : List MVarId → MetaM
+@@ -309,9 +384,9 @@ private def librarySearchLemma (cfg : ApplyConfig) (act : List MVarId → MetaM
    withTraceNode `Tactic.librarySearch (fun _ => return m!"trying {name}{ppMod mod} ") do
      setMCtx mctx
      let lem ← mkLibrarySearchLemma name mod
@@ -647,7 +659,7 @@ index 2296198..b912294 100644
      catch _ =>
        if ← allowFailure goal then
          pure newGoals
-@@ -351,6 +414,45 @@ def tryOnEach
+@@ -351,6 +426,45 @@ def tryOnEach
        a := a.push (remaining, ctx)
    return (.some a)
  
@@ -693,7 +705,7 @@ index 2296198..b912294 100644
  private def librarySearch' (goal : MVarId)
      (tactic : List MVarId → MetaM (List MVarId))
      (allowFailure : MVarId → MetaM Bool)
-@@ -367,7 +469,7 @@ private def librarySearch' (goal : MVarId)
+@@ -367,7 +481,7 @@ private def librarySearch' (goal : MVarId)
            abortSpeculation
          librarySearchLemma cfg tactic allowFailure cand
      -- First pass: search with droppedKeys (excludes star-indexed lemmas)
@@ -702,7 +714,7 @@ index 2296198..b912294 100644
      match ← tryOnEach act candidates collectAll with
      | none => return none  -- Found a complete solution (only when collectAll = false)
      | some results =>
-@@ -384,7 +486,8 @@ private def librarySearch' (goal : MVarId)
+@@ -384,7 +498,8 @@ private def librarySearch' (goal : MVarId)
        let starLemmas ← getStarLemmas
        if starLemmas.isEmpty then return some results
        let mctx ← getMCtx
@@ -765,7 +777,7 @@ index e0d86f6..01913ab 100644
  /-- Data structure recording a potential rewrite to report from the `rw?` tactic. -/
  structure RewriteResult where
 diff --git a/src/Lean/Meta/Tactic/SolveByElim.lean b/src/Lean/Meta/Tactic/SolveByElim.lean
-index 0eb142e..3e30e6c 100644
+index 0eb142e..568b2f3 100644
 --- a/src/Lean/Meta/Tactic/SolveByElim.lean
 +++ b/src/Lean/Meta/Tactic/SolveByElim.lean
 @@ -2,17 +2,21 @@
@@ -795,7 +807,7 @@ index 0eb142e..3e30e6c 100644
    g.withContext (Elab.Term.TermElabM.run' do pure ((← ctx cfg) ++ (← lemmas.mapM id)))
  
 +/--
-+What `solveByElim` applies at the goals of one local context, elaborated once rather than at every
++What `solveByElimWith` applies at the goals of one local context, elaborated once rather than at every
 +node of the search: the lemmas with their metavariables abstracted, to be opened at a goal with fresh
 +ones as a new elaboration would create them, or `none` when they have to be elaborated at every goal,
 +together as Lean elaborates them (`servable`), the hypotheses when they mention no metavariable and
@@ -809,7 +821,7 @@ index 0eb142e..3e30e6c 100644
 +  /-- The context's declarations they were elaborated under (`contextDecls?`). -/
 +  decls : Array Expr
 +
-+/-- The lemma sets of one `solveByElim` run, by the free variables of their local contexts. -/
++/-- The lemma sets of one library search (`solveByElimWith`), by the free variables of their local contexts. -/
 +abbrev ContextCache := IO.Ref (Array (Array FVarId × ContextLemmas))
 +
 +/-- Whether `LEANER_DISABLE_SOLVE_BY_ELIM_CACHE` is set: the lemmas are then elaborated at every goal, as
@@ -1057,14 +1069,19 @@ index 0eb142e..3e30e6c 100644
  /-- Returns the list of tactics corresponding to applying the available lemmas to the goal. -/
  def applyLemmas (cfg : SolveByElimConfig)
      (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr))
-@@ -232,6 +496,38 @@ def applyFirstLemma (cfg : SolveByElimConfig)
+@@ -232,6 +496,43 @@ def applyFirstLemma (cfg : SolveByElimConfig)
    let es ← elabContextLemmas cfg g lemmas ctx
    applyFirst cfg.toApplyConfig cfg.transparency es g
  
-+/-- `solveByElim` with the lemma sets of `cache`, which a caller running many searches over one
-+local context, such as a library search over its candidates, shares between them. A goal served from
-+them is charged the heartbeats of the elaboration it skips, so the search saves time, not heartbeats;
-+`LEANER_DISABLE_SOLVE_BY_ELIM_CACHE` turns them off. -/
++/-- `solveByElim` with the lemma sets of `cache`, which a library search shares between the searches of its
++candidates, all in the goal's local context: the lemmas are elaborated once for each local context and served at
++the goals after (`contextLemmas`). Lean elaborates them again at every goal, so this computes what Lean computes
++only for lemmas whose elaboration reads nothing but the environment, the local context and the options: library
++search's default lemmas, while identifiers elaborate as Lean elaborates them (`LibrarySearch.solveByElimWith`).
++`solveByElim`, which the tactics call with lemma terms of their own, elaborates them at every goal, as Lean does: a
++term elaborator can read other state (B251). A goal served from the cache is charged the heartbeats of the
++elaboration it skips, so the search saves time, not heartbeats; `LEANER_DISABLE_SOLVE_BY_ELIM_CACHE` turns it
++off. -/
 +def solveByElimWith (cache : ContextCache) (cfg : SolveByElimConfig)
 +    (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr))
 +    (goals : List MVarId) : MetaM (List MVarId) := do
@@ -1096,30 +1113,3 @@ index 0eb142e..3e30e6c 100644
  /--
  Solve a collection of goals by repeatedly applying lemmas, backtracking as necessary.
  
-@@ -251,25 +547,7 @@ Custom wrappers (e.g. `apply_assumption` and `apply_rules`) may modify this beha
- def solveByElim (cfg : SolveByElimConfig)
-     (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr))
-     (goals : List MVarId) : MetaM (List MVarId) := do
--  let cfg := cfg.processOptions
--  try
--    run cfg goals
--  catch e => do
--    -- Implementation note: as with `cfg.symm`, this is different from the mathlib3 approach,
--    -- for (not as severe) performance reasons.
--    match goals, cfg.exfalso with
--    | [g], true =>
--      withTraceNode `Meta.Tactic.solveByElim
--          (fun _ => return m!"⏮️ starting over using `exfalso`") do
--        run cfg [← g.exfalso]
--    | _, _ => throw e
--where
--  /-- Run either backtracking search, or repeated application, on the list of goals. -/
--  run (cfg : SolveByElimConfig) : List MVarId → MetaM (List MVarId) :=
--    if cfg.backtracking then
--      backtrack cfg `Meta.Tactic.solveByElim (applyLemmas cfg lemmas ctx)
--    else
--      Lean.Meta.repeat1' (maxIters := cfg.maxDepth) (applyFirstLemma cfg lemmas ctx)
-+  solveByElimWith (← IO.mkRef #[]) cfg lemmas ctx goals
- 
- /--
- If `symm` is `true`, then adds in symmetric versions of each hypothesis.

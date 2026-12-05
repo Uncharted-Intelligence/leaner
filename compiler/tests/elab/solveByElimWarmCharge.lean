@@ -1,14 +1,14 @@
 import Lean
 open Lean Elab Tactic
 
-/-! `solve_by_elim` in a checked run elaborates the lemmas of a local context once and charges each goal it serves
-from them that first elaboration, which can cost far more than Lean's later ones: here it runs a 60-step instance
-search (about 52,000 heartbeats), which Lean's elaborations after the first find in the run's cache (about 2,100
-each), so the search costs Lean about 70,000 heartbeats and was charged about 367,000. A candidate those charges
-push over its budget is elaborated again without the shared scope (`elaborateDoingTheWork`), which must then do what
-Lean does; that elaboration kept the cache, and the proof Lean accepts at `maxHeartbeats 150` was rejected (B248).
-Below, the options of that second elaboration (no shared scope, no stuck memo), with info trees off as in a checked
-run. -/
+/-! Leaner's `solve_by_elim` lemma cache (since S59 only for library search's default lemmas) elaborated the lemmas of
+a local context once in a checked run and charged each goal it served from them that first elaboration, which can cost
+far more than Lean's later ones: here a 60-step instance search (about 52,000 heartbeats), which Lean's elaborations
+after the first find in the run's cache (about 2,100 each), so the search costs Lean about 70,000 heartbeats and was
+charged about 367,000. A candidate those charges push over its budget is elaborated again without the shared scope
+(`elaborateDoingTheWork`), which must do what Lean does; that elaboration kept the cache, and the proof Lean accepts
+at `maxHeartbeats 150` was rejected (B248). Below, the options of that second elaboration (no shared scope, no stuck
+memo), with info trees off as in a checked run. -/
 
 elab "noinfo " t:tactic : tactic => withEnableInfoTree false (evalTactic t)
 

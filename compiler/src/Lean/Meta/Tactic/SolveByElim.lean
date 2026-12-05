@@ -223,7 +223,7 @@ def elabContextLemmas (cfg : SolveByElimConfig) (g : MVarId)
   g.withContext (Elab.Term.TermElabM.run' do pure ((← ctx cfg) ++ (← lemmas.mapM id)))
 
 /--
-What `solveByElim` applies at the goals of one local context, elaborated once rather than at every
+What `solveByElimWith` applies at the goals of one local context, elaborated once rather than at every
 node of the search: the lemmas with their metavariables abstracted, to be opened at a goal with fresh
 ones as a new elaboration would create them, or `none` when they have to be elaborated at every goal,
 together as Lean elaborates them (`servable`), the hypotheses when they mention no metavariable and
@@ -237,7 +237,7 @@ structure ContextLemmas where
   /-- The context's declarations they were elaborated under (`contextDecls?`). -/
   decls : Array Expr
 
-/-- The lemma sets of one `solveByElim` run, by the free variables of their local contexts. -/
+/-- The lemma sets of one library search (`solveByElimWith`), by the free variables of their local contexts. -/
 abbrev ContextCache := IO.Ref (Array (Array FVarId × ContextLemmas))
 
 /-- Whether `LEANER_DISABLE_SOLVE_BY_ELIM_CACHE` is set: the lemmas are then elaborated at every goal, as
@@ -496,10 +496,15 @@ def applyFirstLemma (cfg : SolveByElimConfig)
   let es ← elabContextLemmas cfg g lemmas ctx
   applyFirst cfg.toApplyConfig cfg.transparency es g
 
-/-- `solveByElim` with the lemma sets of `cache`, which a caller running many searches over one
-local context, such as a library search over its candidates, shares between them. A goal served from
-them is charged the heartbeats of the elaboration it skips, so the search saves time, not heartbeats;
-`LEANER_DISABLE_SOLVE_BY_ELIM_CACHE` turns them off. -/
+/-- `solveByElim` with the lemma sets of `cache`, which a library search shares between the searches of its
+candidates, all in the goal's local context: the lemmas are elaborated once for each local context and served at
+the goals after (`contextLemmas`). Lean elaborates them again at every goal, so this computes what Lean computes
+only for lemmas whose elaboration reads nothing but the environment, the local context and the options: library
+search's default lemmas, while identifiers elaborate as Lean elaborates them (`LibrarySearch.solveByElimWith`).
+`solveByElim`, which the tactics call with lemma terms of their own, elaborates them at every goal, as Lean does: a
+term elaborator can read other state (B251). A goal served from the cache is charged the heartbeats of the
+elaboration it skips, so the search saves time, not heartbeats; `LEANER_DISABLE_SOLVE_BY_ELIM_CACHE` turns it
+off. -/
 def solveByElimWith (cache : ContextCache) (cfg : SolveByElimConfig)
     (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr))
     (goals : List MVarId) : MetaM (List MVarId) := do
@@ -547,7 +552,25 @@ Custom wrappers (e.g. `apply_assumption` and `apply_rules`) may modify this beha
 def solveByElim (cfg : SolveByElimConfig)
     (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr))
     (goals : List MVarId) : MetaM (List MVarId) := do
-  solveByElimWith (← IO.mkRef #[]) cfg lemmas ctx goals
+  let cfg := cfg.processOptions
+  try
+    run cfg goals
+  catch e => do
+    -- Implementation note: as with `cfg.symm`, this is different from the mathlib3 approach,
+    -- for (not as severe) performance reasons.
+    match goals, cfg.exfalso with
+    | [g], true =>
+      withTraceNode `Meta.Tactic.solveByElim
+          (fun _ => return m!"⏮️ starting over using `exfalso`") do
+        run cfg [← g.exfalso]
+    | _, _ => throw e
+where
+  /-- Run either backtracking search, or repeated application, on the list of goals. -/
+  run (cfg : SolveByElimConfig) : List MVarId → MetaM (List MVarId) :=
+    if cfg.backtracking then
+      backtrack cfg `Meta.Tactic.solveByElim (applyLemmas cfg lemmas ctx)
+    else
+      Lean.Meta.repeat1' (maxIters := cfg.maxDepth) (applyFirstLemma cfg lemmas ctx)
 
 /--
 If `symm` is `true`, then adds in symmetric versions of each hypothesis.
