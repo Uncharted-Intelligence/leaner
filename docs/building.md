@@ -159,9 +159,12 @@ Lean's releases reports `library not found for -lBogus`.
 - **Heartbeats.** `maxHeartbeats` counts allocations, and Leaner's unifier and
   `instantiateMVars` allocate less, and what Leaner keeps from one command for
   the next costs no heartbeats to make (the interpreter's copies of imported
-  code and constants and the native functions it looked up, and the scoped
-  entries of namespaces opened), so a limit is reached later: elaboration that
-  runs out of heartbeats in Lean can finish in Leaner (`elab/try_heartbeats`).
+  code and constants and the native functions it looked up, the scoped entries
+  of namespaces opened, and the function information of a constant at universe
+  metavariables, which Lean computes in each command that asks and Leaner
+  realizes once, outside the count, as Lean realizes it at universe
+  parameters), so a limit is reached later: elaboration that runs out of
+  heartbeats in Lean can finish in Leaner (`elab/try_heartbeats`).
 - **Internal names.** Leaner's elaborator draws fewer fresh names, so the
   `_uniq.N` names in info trees and in the language server's completion data
   are numbered differently (`elab/info_trees`,
@@ -214,7 +217,7 @@ environment variable to `1`:
 | `LEANER_DISABLE_NATIVE_ASSIGNMENT` | the native check of a metavariable's assignment |
 | `LEANER_DISABLE_DIRECT_MVARS` | the native `instantiateMVars` |
 | `LEANER_DISABLE_EMPTY_INSTANCE_GOALS` | closing at once an instance subgoal that no instance matches |
-| `LEANER_DISABLE_FUN_INFO_SHARING` | one function information per constant for all its universe levels |
+| `LEANER_DISABLE_FUN_INFO_SHARING` | one function information per constant for all its universe levels, realized outside the heartbeat count |
 | `LEANER_DISABLE_SOLVE_BY_ELIM_CACHE` | `solve_by_elim` elaborating its lemmas once for each local context |
 | `LEANER_DISABLE_DEFEQ_FAILURE_MEMO`, `LEANER_DISABLE_APP_MEMO`, `LEANER_DISABLE_REWRITE_MEMO`, `LEANER_DISABLE_UNFOLDABLE_MEMO`, `LEANER_DISABLE_SHARED_TERMS` | the elaborator's memo tables and shared terms |
 | `LEANER_DISABLE_BINDER_REUSE`, `LEANER_DISABLE_CLOSURES` | the kernel's reuse of binders and its reduction of closures |
