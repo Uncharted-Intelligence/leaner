@@ -547,11 +547,11 @@ class SpeedFeatures(unittest.TestCase):
             self.assertTrue(all(c == counts[0] for c in counts), counts)
 
     def test_a_pool_charges_work_in_alternating_states_the_same_in_every_run(self):
-        # The unifier's failure memo and the `mkAppM` memo admit a key the second time it is seen. They kept the keys
-        # seen once in slots taken from the addresses of the keys' states (contexts, local instances), which differ
-        # from run to run, so keys of two states that alternate pushed each other out in some runs and not in
-        # others, and each new pool charged these requests other counts (review-b148's two-context probes: 6 pools,
-        # 6 counts). The slot is now the key's structural one, the same in every run.
+        # The unifier's failure memo and the `mkAppM` memo (removed in S55; its probe stays) admit a key the second time
+        # it is seen. They kept the keys seen once in slots taken from the addresses of the keys' states (contexts,
+        # local instances), which differ from run to run, so keys of two states that alternate pushed each other out in
+        # some runs and not in others, and each new pool charged these requests other counts (review-b148's two-context
+        # probes: 6 pools, 6 counts). The slot is now the key's structural one, the same in every run.
         defeq = ('open Lean Elab Command Meta in\n'
                  'elab "probe_defeq2 " n:num : command => liftTermElabM do\n'
                  '  let n := n.getNat\n  let nat := mkConst ``Nat\n'
@@ -1148,10 +1148,10 @@ class SpeedFeatures(unittest.TestCase):
             self.assertGreater(recorded - skipped, recorded // 500, (recorded, skipped, more))
 
     def test_a_memo_answer_is_charged_what_its_attempt_cost(self):
-        # With shared instances, the unifier, `mkAppM`, `simp` and `whnf` remember within a candidate the unifications
-        # that failed, the applications and rewrites they built and the constants that unfold, and answered a repeat
-        # for no heartbeats, where `lean` takes the step again: the `defeq` row below was charged 6.0M with sharing,
-        # 15.2M with its memo off and 16.0M without sharing, the `simp` row 0.57M and 0.85M, and such rows were
+        # With shared instances, the unifier, `mkAppM` (until S55), `simp` and `whnf` remember within a candidate the
+        # unifications that failed, the applications and rewrites they built and the constants that unfold, and answered
+        # a repeat for no heartbeats, where `lean` takes the step again: the `defeq` row below was charged 6.0M with
+        # sharing, 15.2M with its memo off and 16.0M without sharing, the `simp` row 0.57M and 0.85M, and such rows were
         # accepted at limits that `lean` (v4.33.0-v4.35.0) and `--no-shared-instances` reject. Now a repeat is charged
         # what the attempt it repeats took, so turning a memo off changes a candidate's count little, and the limit is
         # checked right after the charge: Lean checks a limit only as it goes, not at the end of a command, so a run of
@@ -1173,8 +1173,8 @@ class SpeedFeatures(unittest.TestCase):
             return limit + simp if name == "simp" else probe.format(name=name, limit=limit, **probes[name])
 
         rows = {name: text(name) for name in ("defeq", "appm", "simp")}
-        memos = {"defeq": "LEANER_DISABLE_DEFEQ_FAILURE_MEMO", "appm": "LEANER_DISABLE_APP_MEMO",
-                 "simp": "LEANER_DISABLE_REWRITE_MEMO", "unfold": "LEANER_DISABLE_UNFOLDABLE_MEMO"}
+        memos = {"defeq": "LEANER_DISABLE_DEFEQ_FAILURE_MEMO", "simp": "LEANER_DISABLE_REWRITE_MEMO",
+                 "unfold": "LEANER_DISABLE_UNFOLDABLE_MEMO"}
 
         def run(env, *more):
             got = {r["id"]: r for r in batch([request(name, text) for name, text in rows.items()],

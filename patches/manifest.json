@@ -21,7 +21,6 @@
     "compiler/tests/compile/sharedDefEqAdmissionABI.lean",
     "compiler/tests/compile/sharedDefEqAdmissionABI.lean.no_interpret",
     "compiler/tests/elab/abstractNonVariables.lean",
-    "compiler/tests/elab/appMemoKeyCompare.lean",
     "compiler/tests/elab/betaLetSpine.lean",
     "compiler/tests/elab/checkVariableBinders.lean",
     "compiler/tests/elab/defEqFailureMemo.lean",
@@ -84,7 +83,6 @@
     "compiler/tests/elab/kernel_wide_parameters.lean",
     "compiler/tests/elab/memoBinderInfo.lean",
     "compiler/tests/elab/memoEnvAlias.lean",
-    "compiler/tests/elab/mkAppMMemo.lean",
     "compiler/tests/elab/nativeAssignmentTraversal.lean",
     "compiler/tests/elab/processSpawnSharedMemory.lean",
     "compiler/tests/elab/quickPredicateLevels.lean",
@@ -107,7 +105,6 @@
     "compiler/tests/elab/simpFailedRewriteMemo.lean",
     "compiler/tests/elab/simpLambdaTelescope.lean",
     "compiler/tests/elab/simpMemo.lean",
-    "compiler/tests/elab/simpMemoCharge.lean",
     "compiler/tests/elab/solveByElimCacheEffects.lean",
     "compiler/tests/elab/solveByElimCharge.lean",
     "compiler/tests/elab/solveByElimFirstGoal.lean",
@@ -334,8 +331,7 @@
         "src/Lean/Meta/SynthInstance.lean",
         "src/Lean/Meta/WHNF.lean",
         "src/Lean/Meta/Tactic/Simp/Main.lean",
-        "src/Lean/Meta/Tactic/Simp/Rewrite.lean",
-        "src/Lean/Meta/Tactic/Simp/Types.lean"
+        "src/Lean/Meta/Tactic/Simp/Rewrite.lean"
       ],
       "overrides": [
         {

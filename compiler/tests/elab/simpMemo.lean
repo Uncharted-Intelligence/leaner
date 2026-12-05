@@ -1,8 +1,8 @@
 import Lean
 
-/-! In a checked run `simp` finds again what it returned for a term without metavariables, under a simp
-context of equal data, as long as everything it read is the same object. These tests change each of these
-while the term stays equal, and expect the result to change with them. -/
+/-! In a checked run `simp` remembers what applying a lemma to a term came to (`Simp/Rewrite.lean`), as long as
+everything the attempt read is the same object; until S55 it also remembered whole calls of `simp`. These tests
+change each input of a call while the term stays equal, and expect the result to change with it. -/
 
 open Lean Meta
 
@@ -91,7 +91,7 @@ def otherAssignment : MetaM Unit := do
 #eval show MetaM Unit from inScope otherAssignment
 
 /-- The one way `simp` reads hypotheses it was not given, discharging by assumption: a hypothesis unrelated
-to the declarations of the term decides the outcome, so an outcome that looked is not remembered. -/
+to the declarations of the term decides the outcome. -/
 def assumptionsAreRead : MetaM Unit := do
   withLocalDeclD `y natE fun y => do
     let e := mkApp (mkConst ``hOf) y
@@ -112,7 +112,7 @@ def otherEnvironment : MetaM Unit := do
 
 #eval show MetaM Unit from inScope otherEnvironment
 
-/-- A local hypothesis among the lemmas is not remembered: it reads a local declaration. -/
+/-- A local hypothesis among the lemmas: the outcome follows its type. -/
 def localLemmas : MetaM Unit := do
   let e := fApp (mkNatLit 0)
   let eqOne ← mkEq e (mkNatLit 1)
@@ -152,7 +152,7 @@ def localLemmaNotApplied : MetaM Unit := do
 
 #eval show MetaM Unit from inScope localLemmaNotApplied
 
-/-- `simp only` passes an empty set of simprocs, which is remembered; a set with simprocs in it is not. -/
+/-- `simp only` passes an empty set of simprocs, which runs nothing; a set with simprocs in it runs them. -/
 def otherSimprocs : MetaM Unit := do
   let e ← mkAppM ``HAdd.hAdd #[mkNatLit 2, mkNatLit 3]
   let reduced ← Simp.getSimprocs
@@ -168,7 +168,7 @@ def otherSimprocs : MetaM Unit := do
 def usedNames (stats : Simp.Stats) : Array Name :=
   stats.usedTheorems.toArray.map (·.key)
 
-/-- A remembered outcome reports the lemmas it used, as the computation does. -/
+/-- Every call reports the lemmas it used, the first and those after. -/
 def usedTheorems : MetaM Unit := do
   let e := fApp (mkNatLit 0)
   for _ in [0:3] do
@@ -189,27 +189,3 @@ def usedTheoremsAccumulate : MetaM Unit := do
     unless usedNames again == #[``hOfZero, ``toOne] do throwError "again: got {usedNames again}"
 
 #eval show MetaM Unit from inScope usedTheoremsAccumulate
-
-/-- Fresh simp sets of equal data find the outcome in far less work, and are charged what the calls took
-(`Lean.Turbo.charge`), so that the count stays about what `lean` counts. Runs `x` with this thread's log of recorded
-charges on, and returns the heartbeats it counted and whether its work alone, the count less the charges, was at most
-`max`: an overflow noted at the limit `max` sets the log's flag when the work alone is within it. -/
-def withWork (max : Nat) (x : MetaM Unit) : MetaM (Nat × Bool) := do
-  discard <| Lean.Turbo.setChargeLog true
-  let start ← IO.getNumHeartbeats
-  x
-  let count := (← IO.getNumHeartbeats) - start
-  Lean.Turbo.noteOverflow start (start + count) max
-  return (count, ← Lean.Turbo.setChargeLog false)
-
-def repeatedSimp : MetaM Unit := do
-  let e := (List.range 40).foldl (fun e _ => fApp e) (fApp (mkNatLit 0))
-  let ctx ← contextOf #[``toOne]
-  for _ in [0:200] do
-    discard <| simp e ctx
-
-#eval show MetaM Unit from do
-  let (plain, _) ← withWork 0 repeatedSimp
-  let (checked, lessWork) ← withWork (plain / 2) (inScope repeatedSimp)
-  unless lessWork do throwError "expected far less work: more than half of {plain} without the charges"
-  unless checked * 10 ≥ plain * 9 do throwError "expected about the count of doing the work: {checked} against {plain}"

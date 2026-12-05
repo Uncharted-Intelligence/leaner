@@ -1,11 +1,11 @@
 import Lean
 open Lean Meta Elab Command
 
-/-! The memos of a checked run that return terms (`simp`'s whole-call memo, `mkAppM`'s, and the memo of `simp`'s
-rewrites) compare their key terms with binder annotations, as Lean's `Expr.equal` does (B229). A term that differs
-from a remembered one only in a binder annotation gets its own result, with its own binders, as in Lean: a second
-`simp` on `∀ x, P (x + 0)` was handed the result for `∀ {x}, P (x + 0)`, and `exact h` with `h : ∀ {x}, P x` then
-closed a goal that Lean rejects. -/
+/-! The memos of a checked run that return terms (the memo of `simp`'s rewrites, and until S55 `simp`'s whole-call
+memo and `mkAppM`'s) compare their key terms with binder annotations, as Lean's `Expr.equal` does (B229). A term that
+differs from a remembered one only in a binder annotation gets its own result, with its own binders, as in Lean: a
+second `simp` on `∀ x, P (x + 0)` was handed the result for `∀ {x}, P (x + 0)`, and `exact h` with `h : ∀ {x}, P x`
+then closed a goal that Lean rejects. -/
 
 axiom memoBinderInfoP : Nat → Prop
 

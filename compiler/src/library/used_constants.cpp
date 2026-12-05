@@ -434,9 +434,7 @@ private:
         if (!e.m_t || e.m_config != k.m_config || e.m_extra != k.m_extra) return false;
         for (size_t i = 0; i < STATE; i++)
             if (e.m_state[i] != k.m_state[i]) return false;
-        if (!same_term(k.m_t, e.m_t)) return false;
-        // A key holding one term twice, as the app memo's do, compares it once: each comparison is charged.
-        return (k.m_s == k.m_t && e.m_s == e.m_t) || same_term(k.m_s, e.m_s);
+        return same_term(k.m_t, e.m_t) && same_term(k.m_s, e.m_s);
     }
 public:
     explicit defeq_failure_memo(size_t capacity = 8192, bool binders = false) :
@@ -498,13 +496,6 @@ public:
     }
 };
 MK_THREAD_LOCAL_GET_DEF(defeq_failure_memo, get_defeq_failure_memo);
-
-/* Applications built by `mkAppM`. `nlinarith` multiplies all pairs of hypotheses, so one proof asks for tens
-   of thousands of them, again in each of its calls. */
-struct app_memo : public defeq_failure_memo {
-    app_memo() : defeq_failure_memo(65536, true) {}
-};
-MK_THREAD_LOCAL_GET_DEF(app_memo, get_app_memo);
 
 /* Lemmas that `simp` could not apply to a term. Each of its calls starts without what the calls before it
    found, and a proof calls it on the same hypotheses again and again. */
@@ -693,13 +684,10 @@ extern "C" LEAN_EXPORT obj_res lean_turbo_shared_forall(obj_arg n, obj_arg t, ob
 
 static bool g_defeq_failure_memo_enabled = true;
 
-static bool g_app_memo_enabled = true;
-
 static bool g_rewrite_memo_enabled = true;
 
 static void release_defeq_failure_memo() {
     get_defeq_failure_memo().release();
-    get_app_memo().release();
     get_rewrite_memo().release();
 }
 
@@ -864,34 +852,6 @@ static void release_run_tables() {
     release_env_aliases();
 }
 
-static defeq_failure_memo::key app_memo_key(b_obj_arg t, uint64_t config, uint64_t extra, b_obj_arg insts,
-                                            b_obj_arg env, b_obj_arg opts) {
-    return {t, t, config, extra, {lean_box(0), lean_box(0), insts, memo_env(env), opts}};
-}
-
-extern "C" LEAN_EXPORT obj_res lean_turbo_app_memo_find(
-        b_obj_arg t, uint64_t config, uint64_t extra, b_obj_arg insts, b_obj_arg env, b_obj_arg opts) {
-    if (!g_app_memo_enabled) return lean_box(0);
-    object * value = get_app_memo().find_value(app_memo_key(t, config, extra, insts, env, opts));
-    if (!value) return lean_box(0);
-    lean_inc(value);
-    object * some = lean_alloc_ctor(1, 1, 0);
-    lean_ctor_set(some, 0, value);
-    return some;
-}
-
-extern "C" LEAN_EXPORT uint8_t lean_turbo_app_memo_seen(
-        b_obj_arg t, uint64_t config, uint64_t extra, b_obj_arg insts, b_obj_arg env, b_obj_arg opts) {
-    if (!g_app_memo_enabled) return false;
-    return get_app_memo().note_seen(app_memo_key(t, config, extra, insts, env, opts));
-}
-
-extern "C" LEAN_EXPORT uint8_t lean_turbo_app_memo_store(
-        b_obj_arg t, uint64_t config, uint64_t extra, b_obj_arg insts, b_obj_arg env, b_obj_arg opts, b_obj_arg value) {
-    get_app_memo().store_value(app_memo_key(t, config, extra, insts, env, opts), value);
-    return true;
-}
-
 static defeq_failure_memo::key rewrite_memo_key(b_obj_arg e, b_obj_arg proof, uint64_t config, uint64_t extra,
                                                 b_obj_arg insts, b_obj_arg env, b_obj_arg opts) {
     return {e, proof, config, extra, {lean_box(0), lean_box(0), insts, memo_env(env), opts}};
@@ -919,7 +879,6 @@ extern "C" LEAN_EXPORT uint8_t lean_turbo_rewrite_memo_store(
 
 void initialize_defeq_failure_memo() {
     g_defeq_failure_memo_enabled = !std::getenv("LEANER_DISABLE_DEFEQ_FAILURE_MEMO");
-    g_app_memo_enabled = !std::getenv("LEANER_DISABLE_APP_MEMO");
     g_rewrite_memo_enabled = !std::getenv("LEANER_DISABLE_REWRITE_MEMO");
     g_shared_terms_enabled = !std::getenv("LEANER_DISABLE_SHARED_TERMS");
     g_unfoldable_memo_enabled = !std::getenv("LEANER_DISABLE_UNFOLDABLE_MEMO");
@@ -954,78 +913,6 @@ extern "C" LEAN_EXPORT uint8_t lean_turbo_defeq_failure_store(
     if (g_defeq_failure_memo_enabled)
         get_defeq_failure_memo().store({t, s, config, extra, {mctx, lctx, insts, memo_env(env), opts}}, on_repeat, work);
     return true;
-}
-
-/* Whether two objects have equal data, up to a number of nodes: closures, tasks, references and other
-   objects without comparable data are equal only if they are the same object. */
-extern "C" LEAN_EXPORT uint8_t lean_turbo_same_structure(b_obj_arg a0, b_obj_arg b0) {
-    size_t budget = 1 << 16;
-    buffer<std::pair<object *, object *>> todo;
-    todo.push_back(std::make_pair(a0, b0));
-    while (!todo.empty()) {
-        object * a = todo.back().first;
-        object * b = todo.back().second;
-        todo.pop_back();
-        if (a == b) continue;
-        if (lean_is_scalar(a) || lean_is_scalar(b) || budget == 0) return false;
-        budget--;
-        unsigned tag = lean_ptr_tag(a);
-        if (tag != lean_ptr_tag(b)) return false;
-        if (tag <= LeanMaxCtorTag) {
-            unsigned n = lean_ctor_num_objs(a);
-            size_t size = lean_object_data_byte_size(a);
-            if (n != lean_ctor_num_objs(b) || size != lean_object_data_byte_size(b)) return false;
-            size_t scalars = size - sizeof(lean_object) - n * sizeof(object *);
-            if (memcmp(lean_ctor_scalar_cptr(a), lean_ctor_scalar_cptr(b), scalars) != 0) return false;
-            for (unsigned i = 0; i < n; i++)
-                todo.push_back(std::make_pair(lean_ctor_get(a, i), lean_ctor_get(b, i)));
-        } else if (tag == LeanArray) {
-            size_t n = lean_array_size(a);
-            if (n != lean_array_size(b)) return false;
-            for (size_t i = 0; i < n; i++)
-                todo.push_back(std::make_pair(lean_array_get_core(a, i), lean_array_get_core(b, i)));
-        } else if (tag == LeanString) {
-            if (!lean_string_eq(a, b)) return false;
-        } else if (tag == LeanMPZ) {
-            if (!lean_nat_eq(a, b)) return false;
-        } else {
-            return false;
-        }
-    }
-    return true;
-}
-
-/* A hash of the first nodes of an object's data, the same for objects of equal data. */
-extern "C" LEAN_EXPORT uint64_t lean_turbo_structure_hash(b_obj_arg o0) {
-    size_t budget = 256;
-    uint64_t h = 7;
-    buffer<object *> todo;
-    todo.push_back(o0);
-    while (!todo.empty() && budget > 0) {
-        object * o = todo.back();
-        todo.pop_back();
-        if (lean_is_scalar(o)) {
-            h = lean_uint64_mix_hash(h, lean_unbox(o));
-            continue;
-        }
-        budget--;
-        unsigned tag = lean_ptr_tag(o);
-        h = lean_uint64_mix_hash(h, tag);
-        if (tag <= LeanMaxCtorTag) {
-            unsigned n = lean_ctor_num_objs(o);
-            if (lean_object_data_byte_size(o) - sizeof(lean_object) - n * sizeof(object *) >= sizeof(uint64_t)) {
-                uint64_t scalars;
-                memcpy(&scalars, lean_ctor_scalar_cptr(o), sizeof(uint64_t));
-                h = lean_uint64_mix_hash(h, scalars);
-            }
-            for (unsigned i = n; i > 0; i--) todo.push_back(lean_ctor_get(o, i - 1));
-        } else if (tag == LeanArray) {
-            size_t n = lean_array_size(o);
-            h = lean_uint64_mix_hash(h, n);
-            for (size_t i = n; i > 0; i--) todo.push_back(lean_array_get_core(o, i - 1));
-        }
-    }
-    return h;
 }
 
 /* Names remain owned by the borrowed expression or the growing result array. Seed entries,

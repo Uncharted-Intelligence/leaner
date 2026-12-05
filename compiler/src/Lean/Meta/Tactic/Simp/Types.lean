@@ -2,7 +2,6 @@
 Copyright (c) 2020 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Leonardo de Moura
-Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 prelude
@@ -195,10 +194,6 @@ def Context.setSimpTheorems (c : Context) (simpTheorems : SimpTheoremsArray) : C
 
 def Context.setLctxInitIndices (c : Context) : MetaM Context :=
   return { c with lctxInitIndices := (← getLCtx).numIndices }
-
-/-- `c` without what only discharging by assumption reads (see `simpLCtxReadsRef`). -/
-def Context.withoutLctxInitIndices (c : Context) : Context :=
-  { c with lctxInitIndices := 0 }
 
 def Context.setAutoUnfold (c : Context) : Context :=
   { c with config.autoUnfold := true }

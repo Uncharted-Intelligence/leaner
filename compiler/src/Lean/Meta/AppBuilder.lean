@@ -336,11 +336,6 @@ private def withAppBuilderTrace [ToMessageData α] [ToMessageData β]
       trace[Meta.appBuilder.error] ex.toMessageData
       throw ex
 
-private def mkAppMCore (constName : Name) (xs : Array Expr) : MetaM Expr :=
-  withAppBuilderTrace constName xs do withNewMCtxDepth do
-    let (f, fType) ← mkFun constName
-    mkAppMArgs f fType xs
-
 /-- What a computation read outside its arguments: local declarations, and the assignments of the
 metavariables these hold. -/
 structure ObjectReads where
@@ -348,24 +343,6 @@ structure ObjectReads where
   exprs : Array (MVarId × Expr) := #[]
   levels : Array (LMVarId × Level) := #[]
   deriving Inhabited
-
-/-- What `mkAppM` built, with what it read and the heartbeats building it took, which a repeat is charged. -/
-private structure MkAppMMemo where
-  reads : ObjectReads
-  result : Expr
-  work : Nat
-
-@[extern "lean_turbo_app_memo_find"]
-private opaque appMemoFind (t : @& Expr) (config extra : UInt64) (insts : @& LocalInstances)
-    (env : @& Environment) (opts : @& Options) : BaseIO (Option MkAppMMemo)
-
-@[extern "lean_turbo_app_memo_seen"]
-private opaque appMemoSeen (t : @& Expr) (config extra : UInt64) (insts : @& LocalInstances)
-    (env : @& Environment) (opts : @& Options) : BaseIO Bool
-
-@[extern "lean_turbo_app_memo_store"]
-private opaque appMemoStore (t : @& Expr) (config extra : UInt64) (insts : @& LocalInstances)
-    (env : @& Environment) (opts : @& Options) (value : @& MkAppMMemo) : BaseIO Bool
 
 private unsafe def sameObjectUnsafe {α : Type} (a b : @& α) : Bool := ptrEq a b
 
@@ -428,37 +405,6 @@ where
     else
       return r
 
-/-- Keeps what `mkAppM` built from arguments without metavariables, once it is asked for again. The result,
-without metavariables, then depends on the arguments, what they and the local instances read, the
-environment, options and configuration. -/
-private def rememberMkAppM (key : Expr) (ctx : Context) (env : Environment) (opts : Options) (numPostponed : Nat)
-    (xs : Array Expr) (result : Expr) (work : Nat) : MetaM Unit := do
-  if result.hasMVar || numPostponed != (← getNumPostponed) || opts.hasTrace || (← isDiagnosticsEnabled) then return
-  unless ← appMemoSeen key ctx.configKey ctx.defEqFailureExtra ctx.localInstances env opts do return
-  let seeds := xs.push result ++ ctx.localInstances.map (·.fvar)
-  let some reads := readsOf? ctx.lctx (← getMCtx) seeds | return
-  discard <| appMemoStore key ctx.configKey ctx.defEqFailureExtra ctx.localInstances env opts { reads, result, work }
-
-/-- `build`, the application of `constName` to `xs`, found again if all it read is unchanged. -/
-private def memoizingMkAppM (constName : Name) (xs : Array Expr) (build : MetaM Expr) : MetaM Expr := do
-  let ctx ← read
-  if xs.any (·.hasMVar) || !ctx.keepsDefEqFailures then return ← build
-  let key := mkAppN (mkConst constName) xs
-  let env ← getEnv
-  let opts ← getOptions
-  if let some memo ← appMemoFind key ctx.configKey ctx.defEqFailureExtra ctx.localInstances env opts then
-    if memo.reads.holds ctx.lctx (← getMCtx) then
-      -- `lean` builds the application again: the repeat is charged what building it took (a recorded charge), and the
-      -- heartbeat limit is checked, as building it checks it.
-      Lean.Turbo.charge memo.work
-      checkSystem "mkAppM"
-      return memo.result
-  let numPostponed ← getNumPostponed
-  let start ← IO.getNumHeartbeats
-  let result ← build
-  rememberMkAppM key ctx env opts numPostponed xs result ((← IO.getNumHeartbeats) - start)
-  return result
-
 /--
   Returns the application `constName xs`.
   It tries to fill the implicit arguments before the last element in `xs`.
@@ -470,9 +416,9 @@ private def memoizingMkAppM (constName : Name) (xs : Array Expr) (build : MetaM 
   returns `@Prod.fst ([Decidable p] → Bool) Nat x`.
 -/
 def mkAppM (constName : Name) (xs : Array Expr) : MetaM Expr := do
-  -- The memo's natives are read only in checked runs: the bootstrap compiler interprets this function.
-  unless (← getOptions).get `synthInstance.sharedScope (0 : Nat) != 0 do return ← mkAppMCore constName xs
-  memoizingMkAppM constName xs (mkAppMCore constName xs)
+  withAppBuilderTrace constName xs do withNewMCtxDepth do
+    let (f, fType) ← mkFun constName
+    mkAppMArgs f fType xs
 
 /-- Similar to `mkAppM`, but takes an `Expr` instead of a constant name. -/
 def mkAppM' (f : Expr) (xs : Array Expr) : MetaM Expr := do

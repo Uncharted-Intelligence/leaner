@@ -1,5 +1,5 @@
 diff --git a/src/Lean/Meta/AppBuilder.lean b/src/Lean/Meta/AppBuilder.lean
-index 25d2835..a0056a3 100644
+index 25d2835..d7a29b5 100644
 --- a/src/Lean/Meta/AppBuilder.lean
 +++ b/src/Lean/Meta/AppBuilder.lean
 @@ -2,11 +2,15 @@
@@ -18,15 +18,10 @@ index 25d2835..a0056a3 100644
  import Lean.Meta.CtorRecognizer
  public import Lean.Meta.HasAssignableMVar
  import Lean.Structure
-@@ -332,6 +336,129 @@ private def withAppBuilderTrace [ToMessageData α] [ToMessageData β]
+@@ -332,6 +336,75 @@ private def withAppBuilderTrace [ToMessageData α] [ToMessageData β]
        trace[Meta.appBuilder.error] ex.toMessageData
        throw ex
  
-+private def mkAppMCore (constName : Name) (xs : Array Expr) : MetaM Expr :=
-+  withAppBuilderTrace constName xs do withNewMCtxDepth do
-+    let (f, fType) ← mkFun constName
-+    mkAppMArgs f fType xs
-+
 +/-- What a computation read outside its arguments: local declarations, and the assignments of the
 +metavariables these hold. -/
 +structure ObjectReads where
@@ -34,24 +29,6 @@ index 25d2835..a0056a3 100644
 +  exprs : Array (MVarId × Expr) := #[]
 +  levels : Array (LMVarId × Level) := #[]
 +  deriving Inhabited
-+
-+/-- What `mkAppM` built, with what it read and the heartbeats building it took, which a repeat is charged. -/
-+private structure MkAppMMemo where
-+  reads : ObjectReads
-+  result : Expr
-+  work : Nat
-+
-+@[extern "lean_turbo_app_memo_find"]
-+private opaque appMemoFind (t : @& Expr) (config extra : UInt64) (insts : @& LocalInstances)
-+    (env : @& Environment) (opts : @& Options) : BaseIO (Option MkAppMMemo)
-+
-+@[extern "lean_turbo_app_memo_seen"]
-+private opaque appMemoSeen (t : @& Expr) (config extra : UInt64) (insts : @& LocalInstances)
-+    (env : @& Environment) (opts : @& Options) : BaseIO Bool
-+
-+@[extern "lean_turbo_app_memo_store"]
-+private opaque appMemoStore (t : @& Expr) (config extra : UInt64) (insts : @& LocalInstances)
-+    (env : @& Environment) (opts : @& Options) (value : @& MkAppMMemo) : BaseIO Bool
 +
 +private unsafe def sameObjectUnsafe {α : Type} (a b : @& α) : Bool := ptrEq a b
 +
@@ -114,53 +91,9 @@ index 25d2835..a0056a3 100644
 +    else
 +      return r
 +
-+/-- Keeps what `mkAppM` built from arguments without metavariables, once it is asked for again. The result,
-+without metavariables, then depends on the arguments, what they and the local instances read, the
-+environment, options and configuration. -/
-+private def rememberMkAppM (key : Expr) (ctx : Context) (env : Environment) (opts : Options) (numPostponed : Nat)
-+    (xs : Array Expr) (result : Expr) (work : Nat) : MetaM Unit := do
-+  if result.hasMVar || numPostponed != (← getNumPostponed) || opts.hasTrace || (← isDiagnosticsEnabled) then return
-+  unless ← appMemoSeen key ctx.configKey ctx.defEqFailureExtra ctx.localInstances env opts do return
-+  let seeds := xs.push result ++ ctx.localInstances.map (·.fvar)
-+  let some reads := readsOf? ctx.lctx (← getMCtx) seeds | return
-+  discard <| appMemoStore key ctx.configKey ctx.defEqFailureExtra ctx.localInstances env opts { reads, result, work }
-+
-+/-- `build`, the application of `constName` to `xs`, found again if all it read is unchanged. -/
-+private def memoizingMkAppM (constName : Name) (xs : Array Expr) (build : MetaM Expr) : MetaM Expr := do
-+  let ctx ← read
-+  if xs.any (·.hasMVar) || !ctx.keepsDefEqFailures then return ← build
-+  let key := mkAppN (mkConst constName) xs
-+  let env ← getEnv
-+  let opts ← getOptions
-+  if let some memo ← appMemoFind key ctx.configKey ctx.defEqFailureExtra ctx.localInstances env opts then
-+    if memo.reads.holds ctx.lctx (← getMCtx) then
-+      -- `lean` builds the application again: the repeat is charged what building it took (a recorded charge), and the
-+      -- heartbeat limit is checked, as building it checks it.
-+      Lean.Turbo.charge memo.work
-+      checkSystem "mkAppM"
-+      return memo.result
-+  let numPostponed ← getNumPostponed
-+  let start ← IO.getNumHeartbeats
-+  let result ← build
-+  rememberMkAppM key ctx env opts numPostponed xs result ((← IO.getNumHeartbeats) - start)
-+  return result
-+
  /--
    Returns the application `constName xs`.
    It tries to fill the implicit arguments before the last element in `xs`.
-@@ -343,9 +470,9 @@ private def withAppBuilderTrace [ToMessageData α] [ToMessageData β]
-   returns `@Prod.fst ([Decidable p] → Bool) Nat x`.
- -/
- def mkAppM (constName : Name) (xs : Array Expr) : MetaM Expr := do
--  withAppBuilderTrace constName xs do withNewMCtxDepth do
--    let (f, fType) ← mkFun constName
--    mkAppMArgs f fType xs
-+  -- The memo's natives are read only in checked runs: the bootstrap compiler interprets this function.
-+  unless (← getOptions).get `synthInstance.sharedScope (0 : Nat) != 0 do return ← mkAppMCore constName xs
-+  memoizingMkAppM constName xs (mkAppMCore constName xs)
- 
- /-- Similar to `mkAppM`, but takes an `Expr` instead of a constant name. -/
- def mkAppM' (f : Expr) (xs : Array Expr) : MetaM Expr := do
 diff --git a/src/Lean/Meta/Basic.lean b/src/Lean/Meta/Basic.lean
 index 1791b62..eddba47 100644
 --- a/src/Lean/Meta/Basic.lean
@@ -2733,7 +2666,7 @@ index 6a03f99..4088ec3 100644
  
  end Lean.Meta
 diff --git a/src/Lean/Meta/Tactic/Simp/Main.lean b/src/Lean/Meta/Tactic/Simp/Main.lean
-index b648566..d5243c2 100644
+index b648566..4ad7461 100644
 --- a/src/Lean/Meta/Tactic/Simp/Main.lean
 +++ b/src/Lean/Meta/Tactic/Simp/Main.lean
 @@ -2,6 +2,7 @@
@@ -2757,133 +2690,6 @@ index b648566..d5243c2 100644
  
  /--
  We use `withNewLemmas` whenever updating the local context.
-@@ -768,10 +771,124 @@ def simpCore (e : Expr) (ctx : Simp.Context) (simprocs : SimprocsArray := #[]) (
-   | none   => Simp.mainCore e ctx s (methods := Simp.mkDefaultMethodsCore simprocs)
-   | some d => Simp.mainCore e ctx s (methods := Simp.mkMethods simprocs d (wellBehavedDischarge := false))
- 
-+@[extern "lean_turbo_same_structure"]
-+private opaque sameStructure {α : Type} (a b : @& α) : Bool
-+
-+@[extern "lean_turbo_structure_hash"]
-+private opaque structureHash {α : Type} (a : @& α) : UInt64
-+
-+/-- What `simp` returned, with what it read: `ctx` without its local context indices, and the heartbeats it took,
-+which a repeat is charged. -/
-+private structure SimpMemo where
-+  ctx : Simp.Context
-+  insts : LocalInstances
-+  opts : Options
-+  reads : ObjectReads
-+  result : Simp.Result
-+  used : Simp.UsedSimps
-+  work : Nat
-+
-+@[extern "lean_turbo_app_memo_find"]
-+private opaque simpMemoFind (t : @& Expr) (config extra : UInt64) (insts : @& LocalInstances)
-+    (env : @& Environment) (opts : @& Options) : BaseIO (Option SimpMemo)
-+
-+@[extern "lean_turbo_app_memo_store"]
-+private opaque simpMemoStore (t : @& Expr) (config extra : UInt64) (insts : @& LocalInstances)
-+    (env : @& Environment) (opts : @& Options) (value : @& SimpMemo) : BaseIO Bool
-+
-+/-- Whether the memos key `a` and `b` as one environment: the same object, or two that differ only in the extra
-+module uses recorded in a checked run (`recordExtraModUseCore`), which `simp` records at the end of every call. -/
-+@[extern "lean_turbo_same_memo_env"]
-+private opaque sameMemoEnv (a b : @& Environment) : Bool
-+
-+/-- The fixed key parts of the table, which `SimpMemo.holds` compares by data instead. -/
-+private def simpMemoInsts : LocalInstances := #[]
-+private def simpMemoOpts : Options := {}
-+
-+/-- The number in the key: fresh simp sets of equal data have equal hashes. The top bit keeps these entries
-+apart from those of `mkAppM`, in the same table. -/
-+private def simpMemoExtra (ctx : Simp.Context) (mcfg : Context) : UInt64 :=
-+  mixHash mcfg.defEqFailureExtra (structureHash ctx) ||| ((1 : UInt64) <<< 63)
-+
-+private def SimpMemo.holds (memo : SimpMemo) (ctx : Simp.Context) (mcfg : Context) (opts : Options)
-+    (mctx : MetavarContext) : Bool :=
-+  sameStructure memo.ctx ctx && sameStructure memo.insts mcfg.localInstances && sameStructure memo.opts opts &&
-+    memo.reads.holds mcfg.lctx mctx
-+
-+/-- Whether all lemmas of `ctx` are global: a local one could read any local declaration. -/
-+private def globalLemmasOnly (ctx : Simp.Context) : Bool :=
-+  ctx.simpTheorems.all fun thms => thms.lemmaNames.fold (init := true) fun ok o =>
-+    ok && o matches .decl ..
-+
-+/-- Keeps what `simp` returned for a term without metavariables. -/
-+private def rememberSimp (e : Expr) (ctx : Simp.Context) (env : Environment) (numPostponed lctxReads : Nat)
-+    (r : Simp.Result) (used : Simp.UsedSimps) (work : Nat) : MetaM Unit := do
-+  let opts ← getOptions
-+  if r.expr.hasMVar || (r.proof?.any (·.hasMVar)) || numPostponed != (← getNumPostponed) then return
-+  if opts.hasTrace || !sameMemoEnv env (← getEnv) then return
-+  if lctxReads != (← Simp.simpLCtxReadsRef.get) then return
-+  unless globalLemmasOnly ctx do return
-+  let mcfg ← read
-+  let seeds := #[e, r.expr] ++ r.proof?.toArray ++ mcfg.localInstances.map (·.fvar)
-+  let some reads := readsOf? mcfg.lctx (← getMCtx) seeds | return
-+  let memo : SimpMemo := { ctx, insts := mcfg.localInstances, opts, reads, result := r, used, work }
-+  discard <| simpMemoStore e mcfg.configKey (simpMemoExtra ctx mcfg) simpMemoInsts env simpMemoOpts memo
-+
-+/-- What `simp` returned for `e` if all it read is unchanged. -/
-+private def rememberedSimp? (e : Expr) (ctx : Simp.Context) : MetaM (Option SimpMemo) := do
-+  let mcfg ← read
-+  let some memo ← simpMemoFind e mcfg.configKey (simpMemoExtra ctx mcfg) simpMemoInsts (← getEnv) simpMemoOpts
-+    | return none
-+  return if memo.holds ctx mcfg (← getOptions) (← getMCtx) then some memo else none
-+
-+/-- Whether this call of `simp` may be remembered: in a checked run, on a term without metavariables, with no
-+simproc to run (`simp only` passes an empty set) and no discharger, which could read anything. The options are
-+read first: the bootstrap compiler interprets `simp`, and has none of the memo's natives. -/
-+private def simpMemoApplies (e : Expr) (simprocs : SimprocsArray) (discharge? : Option Simp.Discharge) : MetaM Bool := do
-+  unless (← getOptions).get `synthInstance.sharedScope (0 : Nat) != 0 do return false
-+  unless simprocs.all (fun s => s.pre.root.isEmpty && s.post.root.isEmpty) do return false
-+  return discharge?.isNone && !e.hasMVar && (← read).keepsDefEqFailures && !(← isDiagnosticsEnabled)
-+
-+/-- `simpCore` starting from no used lemmas, finding or keeping its outcome. -/
-+private def simpRemembering (e : Expr) (ctx : Simp.Context) (simprocs : SimprocsArray) (discharge? : Option Simp.Discharge)
-+    (diag : Simp.Diagnostics) : MetaM (Simp.Result × Stats) := do
-+  let keyCtx := ctx.withoutLctxInitIndices
-+  if let some memo ← rememberedSimp? e keyCtx then
-+    -- `lean` simplifies the term again: the repeat is charged what the call took (a recorded charge), and the
-+    -- heartbeat limit is checked, as `simp` checks it.
-+    Lean.Turbo.charge memo.work
-+    checkSystem "simp"
-+    -- Its call also records the uses of the lemmas it applies (`recordSimpUses`), which an environment rolled back
-+    -- since the first call may not hold.
-+    Simp.recordSimpUses { usedTheorems := memo.used }
-+    return (memo.result, { usedTheorems := memo.used, diag })
-+  let env ← getEnv
-+  let numPostponed ← getNumPostponed
-+  let lctxReads ← Simp.simpLCtxReadsRef.get
-+  let start ← IO.getNumHeartbeats
-+  let (r, s) ← simpCore e ctx simprocs discharge? { diag }
-+  rememberSimp e keyCtx env numPostponed lctxReads r s.usedTheorems ((← IO.getNumHeartbeats) - start)
-+  return (r, { s with })
-+
-+/-- `init` with the lemmas of `stats` after its own, as recording them along the way would have it. Lemmas used
-+are only reported, so a run does not depend on those it starts from. -/
-+private def addUsed (init : Simp.State) (stats : Stats) : MetaM Stats := do
-+  if init.usedTheorems.size == 0 then return stats
-+  let usedTheorems := stats.usedTheorems.toArray.foldl Simp.UsedSimps.insert init.usedTheorems
-+  Simp.recordSimpUses { usedTheorems }
-+  return { stats with usedTheorems }
-+
-+private def simpMemoizing (e : Expr) (ctx : Simp.Context) (simprocs : SimprocsArray) (discharge? : Option Simp.Discharge)
-+    (init : Simp.State) : MetaM (Simp.Result × Stats) := do
-+  unless ← simpMemoApplies e simprocs discharge? do
-+    let (r, s) ← simpCore e ctx simprocs discharge? init
-+    return (r, { s with })
-+  let (r, stats) ← simpRemembering e ctx simprocs discharge? init.diag
-+  return (r, ← addUsed init stats)
-+
- def simp (e : Expr) (ctx : Simp.Context) (simprocs : SimprocsArray := #[]) (discharge? : Option Simp.Discharge := none)
-     (stats : Stats := {}) : MetaM (Simp.Result × Stats) := do profileitM Exception "simp" (← getOptions) do
--  let (r, s) ← simpCore e ctx simprocs discharge? { stats with }
--  return (r, { s with })
-+  simpMemoizing e ctx simprocs discharge? { stats with }
- 
- def dsimp (e : Expr) (ctx : Simp.Context) (simprocs : SimprocsArray := #[])
-     (stats : Stats := {}) : MetaM (Expr × Stats) := do profileitM Exception "dsimp" (← getOptions) do
 diff --git a/src/Lean/Meta/Tactic/Simp/Rewrite.lean b/src/Lean/Meta/Tactic/Simp/Rewrite.lean
 index 8512275..ff591f1 100644
 --- a/src/Lean/Meta/Tactic/Simp/Rewrite.lean
@@ -3031,29 +2837,6 @@ index 8512275..ff591f1 100644
    let lctxInitIndices := (← readThe Simp.Context).lctxInitIndices
    let contextual := (← getConfig).contextual
    (← getLCtx).findDeclRevM? fun localDecl => do
-diff --git a/src/Lean/Meta/Tactic/Simp/Types.lean b/src/Lean/Meta/Tactic/Simp/Types.lean
-index 478b7f8..bc436d1 100644
---- a/src/Lean/Meta/Tactic/Simp/Types.lean
-+++ b/src/Lean/Meta/Tactic/Simp/Types.lean
-@@ -2,6 +2,7 @@
- Copyright (c) 2020 Microsoft Corporation. All rights reserved.
- Released under Apache 2.0 license as described in the file LICENSE.
- Authors: Leonardo de Moura
-+Modified by Uncharted Intelligence for Leaner (see NOTICE).
- -/
- module
- prelude
-@@ -195,6 +196,10 @@ def Context.setSimpTheorems (c : Context) (simpTheorems : SimpTheoremsArray) : C
- def Context.setLctxInitIndices (c : Context) : MetaM Context :=
-   return { c with lctxInitIndices := (← getLCtx).numIndices }
- 
-+/-- `c` without what only discharging by assumption reads (see `simpLCtxReadsRef`). -/
-+def Context.withoutLctxInitIndices (c : Context) : Context :=
-+  { c with lctxInitIndices := 0 }
-+
- def Context.setAutoUnfold (c : Context) : Context :=
-   { c with config.autoUnfold := true }
- 
 diff --git a/src/Lean/Meta/WHNF.lean b/src/Lean/Meta/WHNF.lean
 index a395af2..7a4da77 100644
 --- a/src/Lean/Meta/WHNF.lean
