@@ -2,6 +2,7 @@
 """Stock compilation is the default; all source restrictions require --strict."""
 import json
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -194,6 +195,44 @@ class PolicyDefaults(unittest.TestCase):
                 self.assertFalse(result["ok"], result)
                 self.assertEqual(result.get("policy"), "code-execution", result)
             self.assertFalse(os.path.exists(written))
+
+    def test_strict_refuses_grind_mode_options_and_escapes(self):
+        # `grind =>` and `sym =>` blocks read a tactic language of their own, whose `set_option … in`, `sorry`,
+        # `admit`, `show_term`, `bv_decide` and `bv_check` are syntax kinds of their own. The deny table named only
+        # the tactic- and term-level ones, so under --strict a candidate raised its own recursion and heartbeat
+        # limits inside `sym =>`, and was accepted (B245).
+        total = "(List.replicate 3000 1).sum = 3000"
+        raised = (f"theorem t : {total} := by\n"
+                  "  sym => set_option maxRecDepth 100000 in set_option maxHeartbeats 0 in cbv")
+        # The mechanism, without --strict: `cbv` alone runs out of recursion depth, and the raised limits let it end.
+        server = Resident()
+        self.addCleanup(server.close)
+        self.assertFalse(server.send(request(f"theorem t : {total} := by\n  sym => cbv", total))["ok"])
+        self.assertTrue(server.send(request(raised, total))["ok"])
+        goal = "∀ (xs : List Nat), xs.reverse.reverse = xs"
+        grind = "theorem t (xs : List Nat) : xs.reverse.reverse = xs := by\n  grind => "
+        cases = [(raised, total, "budget"),
+                 (grind + "set_option maxHeartbeats 0 in finish", goal, "budget"),
+                 (grind + "sorry", goal, "unsound"),
+                 (grind + "admit", goal, "unsound"),
+                 ("theorem t : True := by\n  sym => sorry", "True", "unsound"),
+                 (grind + "show_term finish", goal, "search")]
+        version = subprocess.run([LEAN, "--version"], capture_output=True, text=True, timeout=60).stdout
+        if not re.search(r"version 4\.33\.", version):
+            # `bv_decide` and `bv_check` in these blocks came with v4.34.0.
+            bits = "theorem t (x : BitVec 2) : x + 0#2 = x := by\n  sym => "
+            cases += [(bits + "bv_decide", "∀ (x : BitVec 2), x + 0#2 = x", "code-execution"),
+                      (bits + 'bv_check "t.lrat"', "∀ (x : BitVec 2), x + 0#2 = x", "code-execution")]
+        strict = Resident("--strict")
+        self.addCleanup(strict.close)
+        for cmd, statement, rule in cases:
+            with self.subTest(cmd=cmd):
+                result = strict.send(request(cmd, statement))
+                self.assertFalse(result["ok"], result)
+                self.assertEqual(result.get("policy"), rule, result)
+        # What these blocks may still say: `grind => finish` passes the policy and is accepted.
+        result = strict.send(request(grind + "finish", goal))
+        self.assertTrue(result["ok"], result)
 
     def test_tactic_default_and_strict(self):
         for flags, expected in [((), True), (("--strict",), False)]:

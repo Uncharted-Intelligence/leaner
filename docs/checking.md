@@ -131,7 +131,8 @@ service ran to the end of its input, not whether the proofs passed.
 ## The strict policy
 
 `--strict` restricts what candidate text may say to theorem statements and
-proofs. Refused, anywhere in the text, before anything of it runs:
+proofs. Refused, anywhere in the text (inside `grind =>` and `sym =>` blocks
+too), before anything of it runs:
 
 - commands other than `theorem`, `lemma`, `example`, plain `def` and `abbrev`,
   `open`, `namespace`, `section`, `end`, `variable`, `universe` and comments:

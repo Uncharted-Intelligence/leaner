@@ -83,7 +83,9 @@ def Refusal.message (r : Refusal) : String :=
   s!"refused by --strict: {r.construct}"
 
 /-- Syntax kinds refused wherever they occur. The names are Lean's and Mathlib's;
-each line says why. -/
+each line says why. `grind =>` and `sym =>` blocks read a tactic language of their own (the `grind` syntax
+category), whose `set_option … in`, `sorry`, `admit`, `show_term`, `bv_decide` and `bv_check` are kinds of their
+own (`Grind.setOption` and so on), listed next to the tactic-level ones (B245). -/
 private def deniedKinds : List (Name × Rule × String) := [
   -- Run code at elaboration time, read host files or start processes.
   (`Lean.Parser.Tactic.runTac, .codeExecution, "`run_tac`"),
@@ -113,6 +115,9 @@ private def deniedKinds : List (Name × Rule × String) := [
   (`Lean.Parser.Tactic.bvDecide, .codeExecution, "`bv_decide`"),
   -- Reads an LRAT proof from a file on the host.
   (`Lean.Parser.Tactic.bvCheck, .codeExecution, "`bv_check`"),
+  -- The same in `grind =>` and `sym =>` blocks (Lean v4.34.0 and later).
+  (`Lean.Parser.Tactic.Grind.bvDecide, .codeExecution, "`bv_decide`"),
+  (`Lean.Parser.Tactic.Grind.bvCheck, .codeExecution, "`bv_check`"),
   (`Lean.Parser.Term.idbg, .codeExecution, "`idbg`"),
   (`Lean.Parser.Term.doIdbg, .codeExecution, "`idbg`"),
   (`Lean.Parser.Tactic.dbgTrace, .codeExecution, "`dbg_trace`"),
@@ -122,6 +127,7 @@ private def deniedKinds : List (Name × Rule × String) := [
   (`Lean.Parser.Command.set_option, .budget, "`set_option`"),
   (`Lean.Parser.Tactic.set_option, .budget, "`set_option … in`"),
   (`Lean.Parser.Term.set_option, .budget, "`set_option … in`"),
+  (`Lean.Parser.Tactic.Grind.setOption, .budget, "`set_option … in`"),
   (`termSudoSet_option___In_, .budget, "`sudo set_option`"),
   (`commandSudoSet_option___, .budget, "`sudo set_option`"),
   (`Lean.Parser.Command.unlock_limits, .budget, "`unlock_limits`"),
@@ -142,6 +148,8 @@ private def deniedKinds : List (Name × Rule × String) := [
   (`Lean.Parser.Tactic.tacticSorry, .unsound, "`sorry`"),
   (`Lean.Parser.Term.sorry, .unsound, "`sorry`"),
   (`Lean.Parser.Tactic.tacticAdmit, .unsound, "`admit`"),
+  (`Lean.Parser.Tactic.Grind.sorry, .unsound, "`sorry`"),
+  (`Lean.Parser.Tactic.Grind.grindAdmit, .unsound, "`admit`"),
   (`Lean.Parser.Tactic.tacticStop_, .unsound, "`stop`"),
   (`CategoryTheory.sorryIfSorry, .unsound, "`sorry_if_sorry`"),
   (`Lean.Parser.Tactic.nativeDecide, .unsound, "`native_decide`"),
@@ -162,6 +170,7 @@ private def deniedKinds : List (Name × Rule × String) := [
   (`Mathlib.Tactic.Hint.hintStx, .search, "`hint`"),
   (`Lean.Parser.Tactic.showTerm, .search, "`show_term`"),
   (`Lean.Parser.Tactic.showTermElab, .search, "`show_term`"),
+  (`Lean.Parser.Tactic.Grind.showTerm, .search, "`show_term`"),
   (`Lean.Parser.Term.showTermElabImpl, .search, "`show_term_elab`"),
   (`Mathlib.Tactic.ExtractGoal.extractGoal, .search, "`extract_goal`"),
   -- Lists the library's lemmas that apply to the goal, as messages.

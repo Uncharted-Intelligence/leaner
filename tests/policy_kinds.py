@@ -5,8 +5,8 @@
 Mathlib renamed, or never had, silently stops matching: a construct the deny table refuses would then pass under
 --strict, and one the allowlist names would be refused. This test reads the names from `Policy.lean` and asks the
 compiler whether each is a syntax kind or the parser that makes one. With `import Lean`, on any version, every name
-must exist except those Mathlib or its dependencies define (`LIBRARY_KINDS`); tests/mathlib_policy.py checks those
-with Mathlib."""
+must exist except those Mathlib or its dependencies define (`LIBRARY_KINDS`), which tests/mathlib_policy.py checks
+with Mathlib, and those a later Lean version added (`SINCE`), which must exist from that version on."""
 import os
 from pathlib import Path
 import re
@@ -33,6 +33,20 @@ LIBRARY_KINDS = {
     "Real.«tacticPi_upper_bound[_,,]»", "commandSudoSet_option___", "lemma", "plausibleSyntax",
     "tacticSleep_heartbeats_", "termSudoSet_option___In_",
 }
+
+# Kinds Lean added after the oldest supported version, with the version from which each must exist: `bv_decide` and
+# `bv_check` in `grind =>` and `sym =>` blocks came with v4.34.0.
+SINCE = {
+    "Lean.Parser.Tactic.Grind.bvCheck": (4, 34, 0), "Lean.Parser.Tactic.Grind.bvDecide": (4, 34, 0),
+}
+
+
+def lean_version():
+    """The (major, minor, patch) that `LEAN --version` names."""
+    run = subprocess.run([LEAN, "--version"], capture_output=True, text=True, timeout=60)
+    found = re.search(r"version (\d+)\.(\d+)\.(\d+)", run.stdout)
+    assert found, run.stdout + run.stderr
+    return tuple(int(part) for part in found.groups())
 
 
 def policy_kinds():
@@ -71,7 +85,17 @@ class PolicyKinds(unittest.TestCase):
 
     def test_every_core_kind_exists(self):
         names = policy_kinds()
-        self.assertEqual([name for name in missing(names, "Lean") if name not in LIBRARY_KINDS], [])
+        version = lean_version()
+        absent = [name for name in missing(names, "Lean")
+                  if name not in LIBRARY_KINDS and version >= SINCE.get(name, (0, 0, 0))]
+        self.assertEqual(absent, [])
+
+    def test_the_grind_mode_kinds_are_read(self):
+        # `grind =>` and `sym =>` blocks have their own kinds for what the tactic-level table refuses (B245).
+        names = policy_kinds()
+        for kind in ("setOption", "sorry", "grindAdmit", "showTerm", "bvDecide", "bvCheck"):
+            self.assertIn("Lean.Parser.Tactic.Grind." + kind, names)
+        self.assertLessEqual(set(SINCE), set(names))
 
 
 if __name__ == "__main__":
