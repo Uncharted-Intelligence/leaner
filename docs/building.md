@@ -166,6 +166,14 @@ the other six show these differences.
   axiom, which cannot unfold, `trace.Meta.isDefEq` shows a step
   `Meta.isDefEq.rigidApp` that compares their arguments, and none of the steps
   that cannot apply there, such as eta, projections or unfolding.
+- **Tasks.** Lean starts a thread for a task it queues only when no thread is
+  idle, and a thread woken for one task counts as idle until it takes it, so
+  two tasks queued together while one thread is idle, such as the dependents of
+  one promise, run one after the other. Leaner starts a thread for each task
+  the idle ones leave, up to the same number of threads, so they run at once.
+  A thread that cannot start, its stack not fitting under an address-space
+  limit, leaves the task to the threads there are instead of ending the
+  process, unless there are none.
 - **Lake.** `lake` writes each module's `setup.json` compact, not pretty-printed
   (`tests/lake/tests/query`).
 - **Modules.** Leaner's own modules (`Lean.Turbo.*`) are not imported by the

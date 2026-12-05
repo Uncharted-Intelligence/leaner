@@ -3049,7 +3049,7 @@ index d3c3330..7116b52 100644
      int get_int() const;
      unsigned int get_unsigned_int() const;
 diff --git a/src/runtime/object.cpp b/src/runtime/object.cpp
-index 9ed9039..7a1a5bb 100644
+index 9ed9039..fbe33f2 100644
 --- a/src/runtime/object.cpp
 +++ b/src/runtime/object.cpp
 @@ -3,15 +3,19 @@ Copyright (c) 2018 Microsoft Corporation. All rights reserved.
@@ -3176,7 +3176,35 @@ index 9ed9039..7a1a5bb 100644
  
      buffer<object*> todo;
      todo.push_back(o);
-@@ -922,7 +949,7 @@ class task_manager {
+@@ -797,10 +824,24 @@ class task_manager {
+             m_max_prio = prio;
+         m_queues[prio].push_back(t);
+         m_queues_size++;
+-        if (!m_idle_std_workers && m_std_workers.size() < m_max_std_workers)
+-            spawn_worker();
+-        else
++        // A worker for each queued task that the idle workers leave, up to the limit. Starting one only when no
++        // worker was idle let a task queued before the one idle worker took the previous one (a promise's
++        // dependents are queued together) go to that worker too: the two ran one after the other, the limit unmet.
++        if (m_queues_size > m_idle_std_workers && m_std_workers.size() < m_max_std_workers) {
++            if (m_std_workers.empty()) {
++                spawn_worker();
++            } else {
++                // A worker that cannot start (its stack does not fit under an address-space limit) leaves the task
++                // to the workers there are, as when the limit is met.
++                try {
++                    spawn_worker();
++                } catch (std::exception &) {
++                    m_queue_cv.notify_one();
++                }
++            }
++        } else {
+             m_queue_cv.notify_one();
++        }
+     }
+ 
+     void deactivate_task_core(unique_lock<mutex> & lock, lean_task_object * t) {
+@@ -922,7 +963,7 @@ class task_manager {
      void resolve_core(unique_lock<mutex> & lock, lean_task_object * t, object * v) {
          mark_mt(v);
          t->m_value = v;
@@ -3185,7 +3213,7 @@ index 9ed9039..7a1a5bb 100644
          handle_finished(lock, t, imp);
          /* After the task has been finished and we propagated
             dependencies, we can release `imp` and keep just the value */
-@@ -1053,6 +1080,16 @@ public:
+@@ -1053,6 +1094,16 @@ public:
      }
  
      void deactivate_task(lean_task_object * t) {
@@ -3202,7 +3230,7 @@ index 9ed9039..7a1a5bb 100644
          unique_lock<mutex> lock(m_mutex);
          if (object * v = t->m_value) {
              lean_assert(t->m_imp.load(std::memory_order_relaxed) == nullptr);
-@@ -1182,7 +1219,7 @@ static lean_task_object * alloc_task(obj_arg v) {
+@@ -1182,7 +1233,7 @@ static lean_task_object * alloc_task(obj_arg v) {
  
  
  extern "C" LEAN_EXPORT obj_res lean_task_spawn_core(obj_arg c, unsigned prio, bool keep_alive) {
@@ -3211,7 +3239,7 @@ index 9ed9039..7a1a5bb 100644
          return lean_task_pure(apply_1(c, box(0)));
      } else {
          lean_task_object * new_task = alloc_task(c, prio, keep_alive);
-@@ -1205,10 +1242,11 @@ static obj_res task_map_fn(obj_arg f, obj_arg t, obj_arg w) {
+@@ -1205,10 +1256,11 @@ static obj_res task_map_fn(obj_arg f, obj_arg t, obj_arg w) {
  
  extern "C" LEAN_EXPORT obj_res lean_task_map_core(obj_arg f, obj_arg t, unsigned prio,
        bool sync, bool keep_alive) {
@@ -3225,7 +3253,7 @@ index 9ed9039..7a1a5bb 100644
          g_task_manager->add_dep(lean_to_task(t), new_task);
          return (lean_object*)new_task;
      }
-@@ -1267,10 +1305,10 @@ static obj_res task_bind_fn1(obj_arg x, obj_arg f, obj_arg) {
+@@ -1267,10 +1319,10 @@ static obj_res task_bind_fn1(obj_arg x, obj_arg f, obj_arg) {
  
  extern "C" LEAN_EXPORT obj_res lean_task_bind_core(obj_arg x, obj_arg f, unsigned prio,
        bool sync, bool keep_alive) {
@@ -3238,7 +3266,7 @@ index 9ed9039..7a1a5bb 100644
          g_task_manager->add_dep(lean_to_task(x), new_task);
          return (lean_object*)new_task;
      }
-@@ -1643,7 +1681,8 @@ extern "C" LEAN_EXPORT lean_obj_res lean_nat_powmod(b_lean_obj_arg b, b_lean_obj
+@@ -1643,7 +1695,8 @@ extern "C" LEAN_EXPORT lean_obj_res lean_nat_powmod(b_lean_obj_arg b, b_lean_obj
  extern "C" LEAN_EXPORT lean_obj_res lean_nat_gcd(b_lean_obj_arg a1, b_lean_obj_arg a2) {
      if (lean_is_scalar(a1)) {
        if (lean_is_scalar(a2))
@@ -3248,7 +3276,7 @@ index 9ed9039..7a1a5bb 100644
        else
          return mpz_to_nat(gcd(mpz::of_size_t(lean_unbox(a1)), mpz_value(a2)));
      } else {
-@@ -1654,6 +1693,235 @@ extern "C" LEAN_EXPORT lean_obj_res lean_nat_gcd(b_lean_obj_arg a1, b_lean_obj_a
+@@ -1654,6 +1707,235 @@ extern "C" LEAN_EXPORT lean_obj_res lean_nat_gcd(b_lean_obj_arg a1, b_lean_obj_a
      }
  }
  
@@ -3484,7 +3512,7 @@ index 9ed9039..7a1a5bb 100644
  extern "C" LEAN_EXPORT lean_obj_res lean_nat_log2(b_lean_obj_arg a) {
      if (lean_is_scalar(a)) {
        unsigned res = 0;
-@@ -2820,11 +3088,27 @@ extern "C" LEAN_EXPORT object * lean_array_push(obj_arg a, obj_arg v) {
+@@ -2820,11 +3102,27 @@ extern "C" LEAN_EXPORT object * lean_array_push(obj_arg a, obj_arg v) {
  // =======================================
  // Name primitives
  
@@ -3517,7 +3545,7 @@ index 9ed9039..7a1a5bb 100644
      while (true) {
          lean_assert(!lean_is_scalar(n1));
          lean_assert(!lean_is_scalar(n2));
-@@ -2851,6 +3135,41 @@ extern "C" LEAN_EXPORT uint8 lean_name_eq(b_lean_obj_arg n1, b_lean_obj_arg n2)
+@@ -2851,6 +3149,41 @@ extern "C" LEAN_EXPORT uint8 lean_name_eq(b_lean_obj_arg n1, b_lean_obj_arg n2)
          */
      }
  }

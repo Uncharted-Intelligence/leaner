@@ -824,10 +824,24 @@ class task_manager {
             m_max_prio = prio;
         m_queues[prio].push_back(t);
         m_queues_size++;
-        if (!m_idle_std_workers && m_std_workers.size() < m_max_std_workers)
-            spawn_worker();
-        else
+        // A worker for each queued task that the idle workers leave, up to the limit. Starting one only when no
+        // worker was idle let a task queued before the one idle worker took the previous one (a promise's
+        // dependents are queued together) go to that worker too: the two ran one after the other, the limit unmet.
+        if (m_queues_size > m_idle_std_workers && m_std_workers.size() < m_max_std_workers) {
+            if (m_std_workers.empty()) {
+                spawn_worker();
+            } else {
+                // A worker that cannot start (its stack does not fit under an address-space limit) leaves the task
+                // to the workers there are, as when the limit is met.
+                try {
+                    spawn_worker();
+                } catch (std::exception &) {
+                    m_queue_cv.notify_one();
+                }
+            }
+        } else {
             m_queue_cv.notify_one();
+        }
     }
 
     void deactivate_task_core(unique_lock<mutex> & lock, lean_task_object * t) {

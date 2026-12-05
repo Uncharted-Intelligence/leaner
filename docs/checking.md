@@ -250,7 +250,7 @@ checked as a request, with a warning, as one with an unknown field is.
 | `--timeout S` | 60 | hard wall-clock limit per check, in seconds; the worker is replaced; 0 for none |
 | `--deadline-ms N` | none | default `deadline_ms`; the worker stops the check and goes on |
 | `--heartbeats N` | 200000 | elaboration budget per command; 0 for none |
-| `--mem-mb N` | none | address-space limit per worker; not enforced on macOS |
+| `--mem-mb N` | none | address-space limit per worker, which the stack of each of its task threads counts against (1 GB each, `LEAN_STACK_SIZE_KB` to change); not enforced on macOS |
 | `--stream` | off | dispatch requests as they arrive |
 | `--strict` | off | the strict policy |
 
@@ -286,10 +286,12 @@ pool and `worker-exited` by the resident checker, which starts another worker.
 `--mt-workers` keeps a pool's workers multi-threaded, and `--mt-worker` the
 resident checker's. Whole files (`--files`, which `leaner check` uses for
 `.lean` files) run in multi-threaded workers instead, their tasks alongside their
-code and libuv's loop on its own thread, as in `lean`, unless `--strict` is
-given. What a file leaves running on the loop, such as a timer, a socket or a
-signal watcher, stays with the worker for the files it checks next, as its tasks
-do. A signal watcher takes its signal over while it watches, and one for
+code on one thread per hardware thread, as `lean` gives a file
+(`LEAN_NUM_THREADS` sets another number; `lean` does not read it), and libuv's
+loop on its own thread, as in `lean`, unless `--strict` is given. What a file
+leaves running on the loop, such as a timer, a socket or a signal watcher, stays
+with the worker for the files it checks next, as its tasks do. A signal watcher
+takes its signal over while it watches, and one for
 `SIGUSR1`, `SIGALRM` or `SIGXCPU`, the signals by which a worker is canceled and
 held to `--timeout`, keeps them from stopping the check; the worker takes them
 back after each request. Such a request is a whole file

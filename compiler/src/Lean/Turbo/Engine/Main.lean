@@ -395,6 +395,13 @@ it starts on threads of their own, alongside its code: run to its end when start
 and then cancels fired before the tactic it watched, and Mathlib's `TacticTimeout.lean` never ended. -/
 def Config.singleThreaded (c : Config) : Bool := c.singleThreadedWorkers && !c.asLean
 
+/-- The task threads a forked worker starts at most (`resetTaskManager`'s cap). A whole file checked as `lean`
+checks it gets as many as `lean` gives a file, one per hardware thread (0; `LEAN_NUM_THREADS` sets another number,
+which `lean` itself does not read): with two, the tasks a file starts together beside one that an earlier command
+left running ran one after the other, where `lean` runs them at once. Other workers run their tasks inline, or under
+`--mt-workers` on two threads. -/
+def Config.workerTaskThreads (c : Config) : UInt32 := if c.asLean then 0 else 2
+
 structure Req where
   id  : String
   cmd : String
@@ -1331,7 +1338,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     IO.eprintln s!"[leaner] kernel replay: {okN} accepted, {badN} rejected, {us} us total kernel time"
 
   | .fork =>
-    resetTaskManager 2
+    resetTaskManager cfg.workerTaskThreads
     let owner ← ownerPipe
     -- One fork per check. Kept only to quantify what the pool avoids.
     for r in reqs do
@@ -1395,7 +1402,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     -- tasks exist could copy a heap whose locks are held by a thread that does
     -- not survive into the child. `spawnWorkers` keeps that property -- every
     -- process that forks is single-threaded when it does.
-    resetTaskManager 2
+    resetTaskManager cfg.workerTaskThreads
     let cfg := { cfg with orphansReaped := ← reapOrphans, owner := ← ownerPipe }
     -- The active workers, then the spares as a tree of their own: half as many, one fork fewer deep, so
     -- they are ready about when the active ones are, and no active worker waits for a spare's fork.

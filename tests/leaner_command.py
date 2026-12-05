@@ -106,6 +106,49 @@ class LeanerCheck(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertTrue(done.stdout.startswith("1 of 1 correct ("), done.stdout + done.stderr)
 
+    def check_tasks_at_once(self, n, threads="4"):
+        # n tasks queued at once (the dependents of one promise), each waiting up to 5 s for all n to start. Four
+        # threads wherever it runs (`LEAN_NUM_THREADS`, which Leaner reads for a whole file's worker; `lean` gives a
+        # file one per hardware thread and does not read it). The worker has one idle task thread when the promise
+        # resolves (its warm-up task's): that is what made the dependents run one after the other.
+        (self.dir / "at_once.lean").write_text(
+            "def allAtOnce (n : Nat) : IO Bool := do\n"
+            "  let _ ← IO.wait (← IO.asTask (pure ()))\n"
+            "  let go ← IO.Promise.new (α := Unit)\n"
+            "  let started ← (List.range n).mapM fun _ => IO.Promise.new (α := Unit)\n"
+            "  let allStarted : IO Bool := do\n"
+            "    for _ in [0:500] do\n"
+            "      if ← started.allM fun p => do return (← p.isResolved) then return true\n"
+            "      IO.sleep 10\n"
+            "    return false\n"
+            "  let tasks ← started.mapM fun p => IO.mapTask (fun _ => do p.resolve (); allStarted) go.result?\n"
+            "  go.resolve ()\n"
+            "  tasks.allM fun t => do return match ← IO.wait t with | .ok r => r | .error _ => false\n\n"
+            f"/-- info: true -/\n#guard_msgs in\n#eval allAtOnce {n}\n")
+        done = subprocess.run([str(LEANER), "check", "at_once.lean", "--jobs", "1", "--timeout", "60"], cwd=self.dir,
+                              capture_output=True, text=True, env=dict(ENV, LEAN_NUM_THREADS=threads), timeout=120)
+        self.assertEqual(done.returncode, 0, (threads, done.stdout + done.stderr))
+        self.assertTrue(done.stdout.startswith("1 of 1 correct ("), (threads, done.stdout + done.stderr))
+
+    def test_tasks_queued_together_run_together(self):
+        # Lean's task manager started a thread for a queued task only when no thread was idle, and a thread woken for
+        # one task counts as idle until it takes it: two tasks queued together while one thread was idle, as a whole
+        # file's worker had, ran one after the other (Lean's `elab/task_iterators` failed under `leaner check`).
+        self.check_tasks_at_once(2)
+
+    def test_a_whole_file_has_leans_task_threads(self):
+        # A whole file's worker had at most two task threads where `lean` has one per hardware thread: three tasks
+        # that must run at once ran two at a time (Lean's `elab/async_base_functions`, whose earlier commands leave
+        # tasks running, failed under `leaner check`).
+        self.check_tasks_at_once(3)
+
+    def test_a_whole_file_has_task_threads_whatever_lean_num_threads_says(self):
+        # Lean's task manager starts no thread at all for a count of 0, which `LEAN_NUM_THREADS` of 0, nothing or
+        # anything but digits gave a reset to Lean's own number: a whole file's first promise or cancellation token
+        # then ended its worker. Such a value means one thread per hardware thread, as in `lean`.
+        for threads in ("0", "", "many"):
+            self.check_tasks_at_once(2, threads=threads)
+
     def test_a_proof_past_its_time_is_wrong(self):
         (self.dir / "slow.lean").write_text(
             "import Lean\ntheorem slow : True := by\n  run_tac (do for _ in [0:100] do IO.sleep 100; Lean.Core.checkSystem \"slow\""
