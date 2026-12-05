@@ -434,7 +434,9 @@ private:
         if (!e.m_t || e.m_config != k.m_config || e.m_extra != k.m_extra) return false;
         for (size_t i = 0; i < STATE; i++)
             if (e.m_state[i] != k.m_state[i]) return false;
-        return same_term(k.m_t, e.m_t) && same_term(k.m_s, e.m_s);
+        if (!same_term(k.m_t, e.m_t)) return false;
+        // A key holding one term twice, as the app memo's do, compares it once: each comparison is charged.
+        return (k.m_s == k.m_t && e.m_s == e.m_t) || same_term(k.m_s, e.m_s);
     }
 public:
     explicit defeq_failure_memo(size_t capacity = 8192, bool binders = false) :
