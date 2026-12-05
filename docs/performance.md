@@ -167,12 +167,15 @@ entries of namespaces opened. With `LEANER_ROW_HEARTBEATS=1` in the environment,
 each pool answer to a candidate gives the heartbeats its elaboration was charged
 (`hb`, and `hb_rechecked` when it was elaborated again without sharing), so two
 builds, or two orders of the same requests, can be compared one request at a
-time. Two runs of the same requests can still be charged slightly
-different counts: `grind` keys its tables by the addresses of terms, which
-change from run to run, so `lean` itself charges a `grind` proof differently
-from run to run. In two runs of the 10,000 Mathlib proofs on one worker, 318 of
-the 330 proofs that use `grind` or `lia` were charged differently, by a median
-of 53 heartbeats, and 118 others by a median of 3.
+time. These are single heartbeats (allocations), as `IO.getNumHeartbeats`
+counts them, where `maxHeartbeats` and `--heartbeats` count thousands. Two runs
+of the same requests can still be charged slightly different counts, because
+`lean` itself charges the same proof slightly differently from run to run:
+three Mathlib proofs, each run six times as one file by stock `lean`, varied by
+26 to 105 heartbeats, and `grind`, which keys its tables by the addresses of
+terms, varies more. In two runs of the 10,000 Mathlib proofs on one worker, 318
+of the 330 proofs that use `grind` or `lia` were charged differently, by a
+median of 53 heartbeats, and 118 others by a median of 3.
 
 `--header-cache N` keeps the elaboration of up to N identical trusted headers of
 any kind across different statements; it helps when many statements share one
