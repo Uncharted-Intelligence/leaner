@@ -65,11 +65,7 @@ def applyTactics (cfg : ApplyConfig := {}) (transparency : TransparencyMode := .
         -- `Lean.Elab.Term.synthesizeSyntheticMVarsNoPostponing`.
         -- It seems we can't reuse that machinery down here in `MetaM`,
         -- so we just settle for trying to close each subgoal using `inferInstance`.
-        goals.filterM fun g => do
-          -- Only a goal whose type is a class can be an instance; the check is far cheaper than
-          -- the search that would fail.
-          if (← g.withContext do isClass? (← g.getType)).isNone then return true
-          try g.inferInstance; pure false catch _ => pure true)
+        goals.filterM fun g => try g.inferInstance; pure false catch _ => pure true)
 
 /--
 `applyFirst lemmas goal` applies the first of the `lemmas`

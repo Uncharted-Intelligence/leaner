@@ -765,7 +765,7 @@ index e0d86f6..01913ab 100644
  /-- Data structure recording a potential rewrite to report from the `rw?` tactic. -/
  structure RewriteResult where
 diff --git a/src/Lean/Meta/Tactic/SolveByElim.lean b/src/Lean/Meta/Tactic/SolveByElim.lean
-index 0eb142e..e4e8fd3 100644
+index 0eb142e..3e30e6c 100644
 --- a/src/Lean/Meta/Tactic/SolveByElim.lean
 +++ b/src/Lean/Meta/Tactic/SolveByElim.lean
 @@ -2,17 +2,21 @@
@@ -790,20 +790,7 @@ index 0eb142e..e4e8fd3 100644
  
  public section
  
-@@ -61,7 +65,11 @@ def applyTactics (cfg : ApplyConfig := {}) (transparency : TransparencyMode := .
-         -- `Lean.Elab.Term.synthesizeSyntheticMVarsNoPostponing`.
-         -- It seems we can't reuse that machinery down here in `MetaM`,
-         -- so we just settle for trying to close each subgoal using `inferInstance`.
--        goals.filterM fun g => try g.inferInstance; pure false catch _ => pure true)
-+        goals.filterM fun g => do
-+          -- Only a goal whose type is a class can be an instance; the check is far cheaper than
-+          -- the search that would fail.
-+          if (← g.withContext do isClass? (← g.getType)).isNone then return true
-+          try g.inferInstance; pure false catch _ => pure true)
- 
- /--
- `applyFirst lemmas goal` applies the first of the `lemmas`
-@@ -218,6 +226,266 @@ def elabContextLemmas (cfg : SolveByElimConfig) (g : MVarId)
+@@ -218,6 +222,266 @@ def elabContextLemmas (cfg : SolveByElimConfig) (g : MVarId)
      MetaM (List Expr) := do
    g.withContext (Elab.Term.TermElabM.run' do pure ((← ctx cfg) ++ (← lemmas.mapM id)))
  
@@ -1070,7 +1057,7 @@ index 0eb142e..e4e8fd3 100644
  /-- Returns the list of tactics corresponding to applying the available lemmas to the goal. -/
  def applyLemmas (cfg : SolveByElimConfig)
      (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr))
-@@ -232,6 +500,38 @@ def applyFirstLemma (cfg : SolveByElimConfig)
+@@ -232,6 +496,38 @@ def applyFirstLemma (cfg : SolveByElimConfig)
    let es ← elabContextLemmas cfg g lemmas ctx
    applyFirst cfg.toApplyConfig cfg.transparency es g
  
@@ -1109,7 +1096,7 @@ index 0eb142e..e4e8fd3 100644
  /--
  Solve a collection of goals by repeatedly applying lemmas, backtracking as necessary.
  
-@@ -251,25 +551,7 @@ Custom wrappers (e.g. `apply_assumption` and `apply_rules`) may modify this beha
+@@ -251,25 +547,7 @@ Custom wrappers (e.g. `apply_assumption` and `apply_rules`) may modify this beha
  def solveByElim (cfg : SolveByElimConfig)
      (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr))
      (goals : List MVarId) : MetaM (List MVarId) := do

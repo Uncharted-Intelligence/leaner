@@ -109,6 +109,7 @@
     "compiler/tests/elab/solveByElimCacheEffects.lean",
     "compiler/tests/elab/solveByElimCharge.lean",
     "compiler/tests/elab/solveByElimFirstGoal.lean",
+    "compiler/tests/elab/solveByElimInstanceTrace.lean",
     "compiler/tests/elab/solveByElimRunSplit.lean",
     "compiler/tests/elab/solveByElimWarmCharge.lean",
     "compiler/tests/elab/specializeIndexCharge.lean",
