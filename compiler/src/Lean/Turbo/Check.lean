@@ -578,19 +578,20 @@ private def instanceScope? (base : Command.State) : IO (Option Nat) := do
   instanceScopesRef.modify (·.insert addr scope)
   return some scope
 
+/-- `opts` set for the runs elaborated in a scope (`sharingInstances`). -/
+private def sharingOpts (opts : Options) (scope? : Option Nat) : Options :=
+  let opts := opts.set `synthInstance.stuckMemo true
+  match scope? with
+  | some scope => (opts.set `synthInstance.sharedDefEqWorkAdmission true).set `synthInstance.sharedScope scope
+  | none => opts
+
 /-- `state` with the options of its current scope set for the runs elaborated in it: the shared
 instance scope `scope?`, if any, and the stuck-problem memo, without which a run's stuck instance
 problems are retried in every elaboration round. A run records the extra module uses that `shake`
 reads, as `lean` does, although no module is written: skipping that work would charge a run fewer
 heartbeats than `lean` charges it. -/
 private def sharingInstances (state : Command.State) (scope? : Option Nat) : Command.State :=
-  let scopes := state.scopes.modifyHead fun s =>
-    let opts := s.opts.set `synthInstance.stuckMemo true
-    let opts := match scope? with
-      | some scope => (opts.set `synthInstance.sharedDefEqWorkAdmission true).set `synthInstance.sharedScope scope
-      | none => opts
-    { s with opts }
-  { state with scopes }
+  { state with scopes := state.scopes.modifyHead fun s => { s with opts := sharingOpts s.opts scope? } }
 
 /-- How many headers of scope commands a process keeps without `--header-cache`. Each holds the state
 after its header, most of it shared with the imports'. -/
@@ -626,6 +627,98 @@ private def afterHeader (run : Run) (linters : Bool) : Run :=
     { s with opts := s.opts.erase `checkVariableBinders,
              varDecls := if linters then s.varDecls.map (⟨foreignSyntax ·⟩) else s.varDecls } }
 
+/-- `cs` without the shared instance scope in any of its scopes, nor the memos that run only with it (what a candidate
+is elaborated in with `--no-shared-instances`), nor the stuck memo (`synthInstance.stuckMemo`): a run that does the
+work these skip and charge. -/
+private def withoutSharedScope (cs : Command.State) : Command.State :=
+  { cs with scopes := cs.scopes.map fun s =>
+      { s with opts := ((s.opts.erase `synthInstance.sharedScope).setBool `synthInstance.sharedDefEqWorkAdmission false)
+        |>.setBool `synthInstance.stuckMemo false } }
+
+/-- The time left before the worker's alarm (`--timeout`, which ends the process), by the wall clock or by CPU seconds,
+whichever is nearer, in nanoseconds; `0` when no alarm is armed (`runtime/turbo.c`). -/
+@[extern "lean_turbo_time_left_ns"] private opaque timeLeftNs : BaseIO UInt64
+
+/-- The instant, on the clock of `Lean.Turbo.clockNs`, by which a second elaboration (`elaborateDoingTheWork`) must
+end: an eighth of the time left, and at least half a second, before the worker's alarm, and an eighth of the time left,
+and at least 20 ms, before the request's deadline. `some 0` when neither is set; `none` when too little time is left. -/
+private def againBound? : IO (Option UInt64) := do
+  let now ← Lean.Turbo.clockNs
+  let within (left least : UInt64) : Option UInt64 :=
+    let margin := max least (left / 8)
+    if left ≤ margin then none else some (now + (left - margin))
+  let mut bound : UInt64 := 0
+  let alarmLeft ← timeLeftNs
+  if alarmLeft != 0 then
+    let some b := within alarmLeft 500000000 | return none
+    bound := b
+  let deadline ← Lean.Turbo.getDeadline
+  if deadline != 0 then
+    let some b := (if deadline ≤ now then none else within (deadline - now) 20000000) | return none
+    bound := if bound == 0 || b < bound then b else bound
+  return some bound
+
+/-- Elaborates with `elaborate false cs`; returns the value, the heartbeats it was charged, and whether it was
+elaborated again. A recorded charge (`Lean.Turbo.charge`: a shared answer charged what its search cost where it was
+found, a reused snapshot what its elaboration cost, a stuck instance problem skipped what its last attempt cost) stands
+for work the elaboration does not do here, and can be more than doing it would cost: `lean` checks a definitional
+equality again with its caches warm. An elaboration that is `rejected` after overflowing a heartbeat limit only because
+of such charges, one its own work does not reach (`Lean.Turbo.noteOverflow`), is made again doing that work, with
+`elaborate true` in `withoutSharedScope cs` (without the shared scope and the stuck memo; the caller gives it an empty
+store of candidate snapshots, so that it reuses no other candidate's elaboration and makes its snapshots as a first
+elaboration does), and that one decides. A limit is checked soon after the count passes it, so a charge recorded
+since the limit started nearly always leaves the work alone within it: in practice, a rejection at a limit after any
+recorded charge is elaborated twice. An accepted elaboration stands, whatever it noted (a typeclass search's own limit,
+overflowed and caught). The second elaboration takes as long as doing the work, and must end before the worker's alarm
+and the request's deadline (`againBound?`): when it cannot start or finish in time, the first rejection stands, so it
+neither ends the worker nor turns a heartbeat error into a missed deadline. -/
+private def elaborateDoingTheWork {α : Type} (cs : Command.State) (rejected : α → Bool)
+    (elaborate : Bool → Command.State → IO α) : IO (α × Nat × Bool) := do
+  let hb0 ← IO.getNumHeartbeats
+  discard <| Lean.Turbo.setChargeLog true
+  let first ← try
+      elaborate false cs
+    catch e =>
+      discard <| Lean.Turbo.setChargeLog false
+      throw e
+  let spent := (← IO.getNumHeartbeats) - hb0
+  let overflowed ← Lean.Turbo.setChargeLog false
+  unless overflowed && rejected first && (← Lean.Turbo.interrupted) == 0 do return (first, spent, false)
+  let some bound ← againBound? | return (first, spent, false)
+  let deadline ← Lean.Turbo.getDeadline
+  if bound != 0 then Lean.Turbo.setDeadline bound
+  discard Meta.releaseDefEqFailures
+  let hb1 ← IO.getNumHeartbeats
+  let again ← try
+      elaborate true (withoutSharedScope cs)
+    catch e =>
+      if bound != 0 then Lean.Turbo.setDeadline deadline
+      throw e
+  -- Stopped at the bound, not by a cancellation (which the caller reports): the first rejection stands.
+  let stopped := bound != 0 && (← Lean.Turbo.interrupted) == 2
+  if bound != 0 then Lean.Turbo.setDeadline deadline
+  if stopped then return (first, spent, false)
+  return (again, (← IO.getNumHeartbeats) - hb1, true)
+
+/-- The trusted header `text` elaborated in `headerBase base`, which shares instance answers like the candidates after
+it and so charges what the answers cost where they were found: like a candidate (`elaborateDoingTheWork`), a header
+rejected only because of such charges is elaborated again without the shared scope, which decides, and Lean, which does
+the work, accepts what that run accepts (B162). The scopes of a header elaborated again then share as `headerBase`
+makes them, for what follows it. A first elaboration may start from the steps of another header (`prefix?`) and
+record its own (`record?`); a second does neither, and leaves no steps recorded. -/
+private def runHeaderText (base : Command.State) (text : String) (rl : Bool)
+    (prefix? : Option (Nat × Array HeaderStep) := none)
+    (record? : Option (Nat × IO.Ref (Array HeaderStep)) := none) : IO Run := do
+  let (run, _, again) ← elaborateDoingTheWork (← headerBase base) (fun run => run.error.isSome || run.messages.hasErrors)
+    fun again cs =>
+      if again then do
+        if let some (_, steps) := record? then steps.set #[]
+        runText cs text true false rl
+      else runText cs text true false rl (prefix? := prefix?) (record? := record?)
+  if !again then return run
+  let scope? ← instanceScope? base
+  return { run with state.scopes := run.state.scopes.map fun s => { s with opts := sharingOpts s.opts scope? } }
+
 private def elaborateTrustedHeader (base : Command.State) (text : String) (rl : Bool)
     (key : HeaderKey) (prefixes : Nat) : IO HeaderCheckpoint := do
   let prefix? : Option (Nat × Array HeaderStep) ←
@@ -634,8 +727,8 @@ private def elaborateTrustedHeader (base : Command.State) (text : String) (rl : 
       pure (closestHeaderPrefix cache key)
   let steps ← IO.mkRef #[]
   let record? := if prefixes == 0 then none else some (prefixes, steps)
-  let run := afterHeader (← runText (← headerBase base) text true false rl
-    (prefix? := prefix?) (record? := record?)) (← reuseConfigRef.get).linters
+  let run := afterHeader (← runHeaderText base text rl (prefix? := prefix?) (record? := record?))
+    (← reuseConfigRef.get).linters
   return { base, run, result := ← diagnostics run, steps := ← steps.get }
 
 /-- Reuse trusted elaboration in the identical input command state and policy, never proof
@@ -651,7 +744,7 @@ private def runTrustedHeader (base : Command.State) (text : String) (rl : Bool) 
   let capacity := if automatic then scopeHeaderCapacity else config.headerCache
   let shared (entry : HeaderCheckpoint) := !automatic || entry.run.scopeOnly
   let alone : IO (Run × Result) := do
-    let run := afterHeader (← runText (← headerBase base) text true false rl) config.linters
+    let run := afterHeader (← runHeaderText base text rl) config.linters
     return (run, ← diagnostics run)
   if capacity == 0 || text.isEmpty then
     return ← alone
@@ -936,7 +1029,14 @@ private def expectedType (cs : Command.State) (statement : String) (rl := false)
   let ctx := Parser.mkInputContext statement "<statement>"
   let context : Command.Context := {
     fileName := ctx.fileName, fileMap := ctx.fileMap, snap? := none, cancelTk? := none }
-  match ← ((elaborateExpected type).run context |>.run cs).toIO' with
+  -- In the header's scope, which shares instance answers: a statement rejected only because of the charges for them is
+  -- elaborated again without it, as a header is (`runHeaderText`), and that elaboration decides (B162).
+  let rejected : Except Exception ((AxiomVal × Option AxiomVal) × Command.State) → Bool
+    | .error _ => true
+    | .ok (_, state) => (completedMessages state).hasErrors
+  let (outcome, _, _) ← elaborateDoingTheWork cs rejected fun _ cs =>
+    ((elaborateExpected type).run context |>.run cs).toIO'
+  match outcome with
   | .error e => throw <| IO.userError (← exceptionText e)
   | .ok (value, state) =>
     let result ← diagnostics { state, messages := completedMessages state }
@@ -1154,79 +1254,6 @@ def prepare (base : Command.State) (target statement : String) (header := "") (r
   -- A preparation that a deadline or a cancellation stopped says so, as a check does; one that finished
   -- is kept, whatever the clock says now.
   return (← if prepared.isNone then markInterrupted result else pure result, prepared)
-
-/-- `cs` without the shared instance scope in any of its scopes, nor the memos that run only with it (what a candidate
-is elaborated in with `--no-shared-instances`), nor the stuck memo (`synthInstance.stuckMemo`): a run that does the
-work these skip and charge. -/
-private def withoutSharedScope (cs : Command.State) : Command.State :=
-  { cs with scopes := cs.scopes.map fun s =>
-      { s with opts := ((s.opts.erase `synthInstance.sharedScope).setBool `synthInstance.sharedDefEqWorkAdmission false)
-        |>.setBool `synthInstance.stuckMemo false } }
-
-/-- The time left before the worker's alarm (`--timeout`, which ends the process), by the wall clock or by CPU seconds,
-whichever is nearer, in nanoseconds; `0` when no alarm is armed (`runtime/turbo.c`). -/
-@[extern "lean_turbo_time_left_ns"] private opaque timeLeftNs : BaseIO UInt64
-
-/-- The instant, on the clock of `Lean.Turbo.clockNs`, by which a second elaboration (`elaborateDoingTheWork`) must
-end: an eighth of the time left, and at least half a second, before the worker's alarm, and an eighth of the time left,
-and at least 20 ms, before the request's deadline. `some 0` when neither is set; `none` when too little time is left. -/
-private def againBound? : IO (Option UInt64) := do
-  let now ← Lean.Turbo.clockNs
-  let within (left least : UInt64) : Option UInt64 :=
-    let margin := max least (left / 8)
-    if left ≤ margin then none else some (now + (left - margin))
-  let mut bound : UInt64 := 0
-  let alarmLeft ← timeLeftNs
-  if alarmLeft != 0 then
-    let some b := within alarmLeft 500000000 | return none
-    bound := b
-  let deadline ← Lean.Turbo.getDeadline
-  if deadline != 0 then
-    let some b := (if deadline ≤ now then none else within (deadline - now) 20000000) | return none
-    bound := if bound == 0 || b < bound then b else bound
-  return some bound
-
-/-- Elaborates with `elaborate false cs`; returns the value, the heartbeats it was charged, and whether it was
-elaborated again. A recorded charge (`Lean.Turbo.charge`: a shared answer charged what its search cost where it was
-found, a reused snapshot what its elaboration cost, a stuck instance problem skipped what its last attempt cost) stands
-for work the elaboration does not do here, and can be more than doing it would cost: `lean` checks a definitional
-equality again with its caches warm. An elaboration that is `rejected` after overflowing a heartbeat limit only because
-of such charges, one its own work does not reach (`Lean.Turbo.noteOverflow`), is made again doing that work, with
-`elaborate true` in `withoutSharedScope cs` (without the shared scope and the stuck memo; the caller gives it an empty
-store of candidate snapshots, so that it reuses no other candidate's elaboration and makes its snapshots as a first
-elaboration does), and that one decides. A limit is checked soon after the count passes it, so a charge recorded
-since the limit started nearly always leaves the work alone within it: in practice, a rejection at a limit after any
-recorded charge is elaborated twice. An accepted elaboration stands, whatever it noted (a typeclass search's own limit,
-overflowed and caught). The second elaboration takes as long as doing the work, and must end before the worker's alarm
-and the request's deadline (`againBound?`): when it cannot start or finish in time, the first rejection stands, so it
-neither ends the worker nor turns a heartbeat error into a missed deadline. -/
-private def elaborateDoingTheWork {α : Type} (cs : Command.State) (rejected : α → Bool)
-    (elaborate : Bool → Command.State → IO α) : IO (α × Nat × Bool) := do
-  let hb0 ← IO.getNumHeartbeats
-  discard <| Lean.Turbo.setChargeLog true
-  let first ← try
-      elaborate false cs
-    catch e =>
-      discard <| Lean.Turbo.setChargeLog false
-      throw e
-  let spent := (← IO.getNumHeartbeats) - hb0
-  let overflowed ← Lean.Turbo.setChargeLog false
-  unless overflowed && rejected first && (← Lean.Turbo.interrupted) == 0 do return (first, spent, false)
-  let some bound ← againBound? | return (first, spent, false)
-  let deadline ← Lean.Turbo.getDeadline
-  if bound != 0 then Lean.Turbo.setDeadline bound
-  discard Meta.releaseDefEqFailures
-  let hb1 ← IO.getNumHeartbeats
-  let again ← try
-      elaborate true (withoutSharedScope cs)
-    catch e =>
-      if bound != 0 then Lean.Turbo.setDeadline deadline
-      throw e
-  -- Stopped at the bound, not by a cancellation (which the caller reports): the first rejection stands.
-  let stopped := bound != 0 && (← Lean.Turbo.interrupted) == 2
-  if bound != 0 then Lean.Turbo.setDeadline deadline
-  if stopped then return (first, spent, false)
-  return (again, (← IO.getNumHeartbeats) - hb1, true)
 
 /-- Elaborates the candidate `cmd` in `cs` as `elaborateDoingTheWork` does, reusing recent candidates' snapshots
 (`snaps`) the first time only; returns its run, the heartbeats it was charged, and whether it was elaborated again. The

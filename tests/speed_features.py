@@ -1104,6 +1104,28 @@ class SpeedFeatures(unittest.TestCase):
         self.assertTrue(any("maximum number of heartbeats" in e for e in got["long"]["errors"]), got["long"])
         self.assertTrue(got["after"]["ok"], got["after"])
 
+    def test_a_trusted_header_or_statement_that_only_recorded_charges_overflow_is_not_rejected(self):
+        # The trusted header and the statement are elaborated sharing instance answers, as the candidates are, and so
+        # are charged what an answer cost where it was found, which can be more than doing the work costs there (see
+        # the test above). A candidate rejected only because of such charges is elaborated again without them, and that
+        # run decides; a header or a statement was not, so the pool rejected ("maximum number of heartbeats (260)") a
+        # header and a statement that `lean` (v4.33.0-v4.35.0) and `--no-shared-instances` accept (B162). Now they are
+        # elaborated again as a candidate is; a header whose own work overflows its limit is still rejected.
+        e = "(List.replicate 150 0).length = 150"
+        proof = f"theorem hdr : True := by\n  have _h : {e} := rfl\n  trivial\n"
+        rows = [request("header", header=f"set_option maxHeartbeats 260 in\n{proof}"),
+                request("work", header=f"set_option maxHeartbeats 100 in\n{proof}"),
+                dict(request("statement", header="set_option maxHeartbeats 260\n"),
+                     statement=f"(by have _h : {e} := rfl; exact True : Prop)")]
+        for more in ((), ("--no-shared-instances",)):
+            got = {r["id"]: r for r in batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "0", *more)}
+            for name in ("header", "statement"):
+                with self.subTest(name, more=more):
+                    self.assertTrue(got[name]["ok"], got[name])
+            with self.subTest("work", more=more):
+                self.assertFalse(got["work"]["ok"], got["work"])
+                self.assertTrue(any("maximum number of heartbeats" in x for x in got["work"]["errors"]), got["work"])
+
     def test_a_stuck_instance_problem_skipped_is_charged_what_its_attempt_cost(self):
         # Every checked run skips an instance problem stuck exactly as at its last attempt (`synthInstance.stuckMemo`),
         # which `lean` attempts again in every round. The skips were charged nothing, so a proof whose stuck problem

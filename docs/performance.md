@@ -143,8 +143,8 @@ after the count passes it, so a rejection at a limit after any recorded charge
 is charged) is in practice elaborated twice, the second time at the cost of
 doing the work. That second elaboration must end before the request's deadline
 and the worker's `--timeout`, with a margin, and when it cannot, the first
-one's rejection stands. Trusted headers and statements, and the blocks of
-`--block-helpers`, are not elaborated again. With shared instances, the
+one's rejection stands. A trusted header or statement is elaborated again in
+the same way; the blocks of `--block-helpers` are not. With shared instances, the
 unifier and `simp` also remember within a candidate the unifications that
 failed, what applying a lemma to a term came to, and the constants that unfold
 (`--no-shared-instances` turns these memos off too). A repeat is charged
