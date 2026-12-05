@@ -122,9 +122,21 @@ LEAN_PATH=$MATHLIB_PATHS PATH=$(dirname $STOCK):$PATH lean --run benchmark/stock
 ```
 
 `requests.jsonl` holds the rows as the pool reads them (`id`, `cmd`, `target`,
-`statement`, `header`). It prints a line for each export refused or whose
-statement standard Lean does not elaborate, then a summary, and exits 1 if any
-export was refused. On December 2, 2026, with Leaner at `73098b0e`: all 10,000
+`statement`, `header`). Each export is named after its request's id, the worker
+and the time (`<id>-<pid>-<time>.olean`, the id made a safe file name), one for
+every time the pool accepted the id. The script pairs the exports of an id with
+its rows one to one, each with a row whose statement it proves, so two exports
+of one id cannot pass for two rows when they prove only one row's statement;
+the rows of an id must all be in the same file. It prints a line for each
+export refused, or paired with a row whose statement standard Lean does not
+elaborate (`unbound`), then a summary: the exports checked (`files`), `bound`,
+`unbound`, `refused`, the rows read, the rows no export is paired with, and the
+exports named for no row, which are not checked. `files` should equal the
+number of verdicts that are `ok`. It exits 1 if an export was refused, or if
+nothing was checked: the directory holds no export, or none named for a row.
+The pool must import what the script imports: `Mathlib`, or the modules
+`STOCK_REPLAY_IMPORTS` names. On December 2, 2026,
+with Leaner at `73098b0e`: all 10,000
 proofs of the corpus (14,905 declarations) and the 943 rows of the negative
 corpus Leaner reports `ok` were added and bound, none refused; the requests
 split in 32 parts took 16 s on 64 cores.
