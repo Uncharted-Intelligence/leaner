@@ -1791,10 +1791,14 @@ private def stuckProblemKey? (type : Expr) (localInsts : LocalInstances) (maxRes
     return d.kind matches .natural && stateAddr d.lctx == lctx && (← getDelayedMVarAssignment? m).isNone
   for m in ← getMVars type do
     unless ← plain m do return none
-  -- The names `abstractMVars` draws are bound inside the key, so a run draws no more names than Lean's.
+  -- The names `abstractMVars` draws are bound inside the key, so a run draws no more names than Lean's. It
+  -- instantiates the metavariables' types too, and the context in which that compresses chains of assignments is
+  -- dropped: Lean's own later work would read the chains cheaper than without it (`instantiateDeclExpr`).
   let ngen ← getNGen
+  let mctx ← getMCtx
   let a ← abstractMVars type
   setNGen ngen
+  setMCtx mctx
   for e in a.mvars do
     let m := e.mvarId!
     unless ← plain m do return none

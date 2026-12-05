@@ -205,10 +205,10 @@ def instantiateDeclExpr (e : Expr) : MetaM Expr := do
     if stateAddr cachedMctx == stateAddr mctx then
       if let some (orig, inst) := entries[addr]? then
         if stateAddr orig == addr then return inst
-  let inst ← instantiateMVars e
+  -- The context in which instantiation compresses chains of assignments is dropped: this work is not charged
+  -- (`withoutHeartbeats`), and Lean's own later work would read the chains cheaper than without it.
+  let inst := (instantiateMVarsCore mctx e).1
   unless inst.hasMVar do
-    -- Instantiation can compress assignments, so associate the answer with its resulting context.
-    let mctx ← getMCtx
     instantiatedDeclsRef.modify fun cached =>
       let entries := match cached with
         | some (cachedMctx, entries) =>
