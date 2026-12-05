@@ -75,9 +75,11 @@ These things still differ from `lean`:
   file wrong, even when a `#guard_msgs` expects the kernel's error or a
   metaprogram catches it: Lean then keeps the declaration as an axiom, which
   the proofs after it can use, and `lean` exits 0. So does a theorem that Lean
-  leaves out because an exception ended its elaboration: an interruption that
-  the file's own code throws, or the maximum recursion depth or the heartbeat
-  limit reached.
+  leaves out because an exception ended the elaboration of its proof: an
+  interruption that the file's own code throws, or the maximum recursion depth
+  or the heartbeat limit reached. An exception that ends the elaboration of a
+  theorem's statement leaves nothing of the theorem, and a file whose
+  `#guard_msgs` takes its error is correct, as `lean` finds it.
 - A process checks the files given to it one after another. Each file starts
   as `lean FILE` starts, with the linters that its imports register and with
   the values that the imported libraries' `initialize` references held once

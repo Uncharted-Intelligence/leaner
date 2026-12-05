@@ -743,6 +743,28 @@ class LeanerCheck(unittest.TestCase):
         self.check_left_out("proof_guarded.lean", tactic + "/-- error: proof failed -/\n#guard_msgs in\n"
                             "theorem t : False := by log_then_interrupt\n", "t")
 
+    def test_an_exception_in_a_theorems_statement_leaves_nothing_of_it_as_in_lean(self):
+        # docs/cli.md: an exception that ends the elaboration of a theorem's proof leaves the file incomplete (Lean
+        # adds the theorem with `sorry`) or wrong (Lean leaves it out), whatever `lean` reports for it; one that ends
+        # the elaboration of its statement leaves nothing of the theorem, so a file whose `#guard_msgs` takes the
+        # error is correct, as `lean` finds it. Here each reaches the heartbeat limit.
+        loop = ('  run_tac (do let mut x : Array String := #[]; for i in [0:200000] do '
+                '{ x := x.push (toString i); Lean.Core.checkSystem "loop" } : Lean.Elab.Tactic.TacticM Unit)\n')
+        files = {
+            "in_statement.lean": "#guard_msgs (drop error) in\nset_option maxHeartbeats 1 in\n"
+                                 "theorem t : 2 + 2 = 4 := by decide\n\ntheorem u : True := trivial\n",
+            "in_proof.lean": "import Lean\n\n#guard_msgs (drop error) in\nset_option maxHeartbeats 1 in\n"
+                             "theorem t : True := by\n" + loop + "  trivial\n\ntheorem u : True := trivial\n",
+        }
+        for name, text in files.items():
+            (self.dir / name).write_text(text)
+            done = subprocess.run([str(LEAN), name], cwd=self.dir, capture_output=True, text=True, env=ENV)
+            self.assertEqual((done.returncode, done.stdout), (0, ""), (name, done.stdout + done.stderr))
+        done = leaner("check", "--json", *files, cwd=self.dir)
+        verdicts = {v["id"]: v for v in map(json.loads, done.stdout.splitlines())}
+        self.assertEqual({name: (v["ok"], v["used_sorry"], "t" in v["decls"]) for name, v in verdicts.items()},
+                         {"in_statement.lean": (True, False, False), "in_proof.lean": (True, True, True)}, verdicts)
+
     def test_a_core_context_of_a_metaprograms_own_adds_declarations_as_lean_adds_them(self):
         # Options a metaprogram makes for a `CoreM` run of its own (`CoreM.toIO`) set neither `Elab.async` nor
         # `internal.cmdlineSnapshots`: `lean` adds and compiles there in order, and the kernel's or the compiler's
