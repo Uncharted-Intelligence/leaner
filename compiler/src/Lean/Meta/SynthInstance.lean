@@ -1731,22 +1731,32 @@ private def memoContext? (maxResultSize : Nat) : MetaM (Option UInt64) := do
 /--
 The key under which the run's cache remembers that a problem with metavariables failed or got stuck:
 the problem abstracted over its metavariables and universe metavariables, under a marker head with
-the context's number (`memoContext?`). The search cannot assign a metavariable of an outer depth, so
-it treats every one alike and its outcome is the same for any metavariables of the same types;
-`apply` poses such a problem, an instance argument the conclusion leaves undetermined, for every
-lemma it tries. `none` when a metavariable is not plainly an undetermined natural one of the current
-context, or when the run remembers nothing here.
+the context's number (`memoContext?`). The search cannot assign a metavariable of an outer depth, and
+what it does with one of the current depth depends on its kind, its context and its local instances
+(`synthPending`, `checkAssignment`), so its outcome is the same for any metavariables of the same types
+that are undetermined natural ones of the current context with its local instances; `apply` poses
+such a problem, an instance argument the conclusion leaves undetermined, for every lemma it tries.
+`none` when a metavariable of the problem, or one in the type of one (`abstractMVars` abstracts those
+too), is not such a one, or when the run remembers nothing here.
 -/
 private def stuckProblemKey? (type : Expr) (localInsts : LocalInstances) (maxResultSize : Nat) :
     MetaM (Option SynthInstanceCacheKey) := do
   let some memo ← memoContext? maxResultSize | return none
   let lctx := stateAddr (← getLCtx)
-  for m in ← getMVars type do
+  let plain (m : MVarId) : MetaM Bool := do
     let d ← m.getDecl
-    unless d.kind matches .natural do return none
-    if stateAddr d.lctx != lctx then return none
-    if (← getDelayedMVarAssignment? m).isSome then return none
+    return d.kind matches .natural && stateAddr d.lctx == lctx && (← getDelayedMVarAssignment? m).isNone
+  for m in ← getMVars type do
+    unless ← plain m do return none
+  -- The names `abstractMVars` draws are bound inside the key, so a run draws no more names than Lean's.
+  let ngen ← getNGen
   let a ← abstractMVars type
+  setNGen ngen
+  for e in a.mvars do
+    let m := e.mvarId!
+    unless ← plain m do return none
+    let insts := (← m.getDecl).localInstances
+    if stateAddr insts != stateAddr localInsts && insts != localInsts then return none
   let type := mkApp2 (mkConst `_stuckProblem) (mkRawNatLit memo.toNat) a.expr
   return some { localInsts, type, synthPendingDepth := (← read).synthPendingDepth }
 

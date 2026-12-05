@@ -1103,7 +1103,7 @@ index 0e3d57a..b276362 100644
    | .mvar mvarId      => do let mvarType  ← inferMVarType mvarId;  isArrowType mvarType 0
    | .app f ..         => isTypeQuickApp f 1
 diff --git a/src/Lean/Meta/SynthInstance.lean b/src/Lean/Meta/SynthInstance.lean
-index 6a03f99..f2d7b76 100644
+index 6a03f99..e4e82bd 100644
 --- a/src/Lean/Meta/SynthInstance.lean
 +++ b/src/Lean/Meta/SynthInstance.lean
 @@ -4,15 +4,22 @@ Released under Apache 2.0 license as described in the file LICENSE.
@@ -1876,7 +1876,7 @@ index 6a03f99..f2d7b76 100644
    let some abstResult := abstResult? | return none
    if abstResult.numMVars == 0 && abstResult.paramNames.isEmpty then
      /-
-@@ -937,29 +1426,484 @@ private def applyCachedAbstractResult? (type : Expr) (abstResult? : Option Abstr
+@@ -937,29 +1426,494 @@ private def applyCachedAbstractResult? (type : Expr) (abstResult? : Option Abstr
      the `check` at `applyAbstractResult?`.
      This is an optimization.
      -/
@@ -2201,22 +2201,32 @@ index 6a03f99..f2d7b76 100644
 +/--
 +The key under which the run's cache remembers that a problem with metavariables failed or got stuck:
 +the problem abstracted over its metavariables and universe metavariables, under a marker head with
-+the context's number (`memoContext?`). The search cannot assign a metavariable of an outer depth, so
-+it treats every one alike and its outcome is the same for any metavariables of the same types;
-+`apply` poses such a problem, an instance argument the conclusion leaves undetermined, for every
-+lemma it tries. `none` when a metavariable is not plainly an undetermined natural one of the current
-+context, or when the run remembers nothing here.
++the context's number (`memoContext?`). The search cannot assign a metavariable of an outer depth, and
++what it does with one of the current depth depends on its kind, its context and its local instances
++(`synthPending`, `checkAssignment`), so its outcome is the same for any metavariables of the same types
++that are undetermined natural ones of the current context with its local instances; `apply` poses
++such a problem, an instance argument the conclusion leaves undetermined, for every lemma it tries.
++`none` when a metavariable of the problem, or one in the type of one (`abstractMVars` abstracts those
++too), is not such a one, or when the run remembers nothing here.
 +-/
 +private def stuckProblemKey? (type : Expr) (localInsts : LocalInstances) (maxResultSize : Nat) :
 +    MetaM (Option SynthInstanceCacheKey) := do
 +  let some memo ← memoContext? maxResultSize | return none
 +  let lctx := stateAddr (← getLCtx)
-+  for m in ← getMVars type do
++  let plain (m : MVarId) : MetaM Bool := do
 +    let d ← m.getDecl
-+    unless d.kind matches .natural do return none
-+    if stateAddr d.lctx != lctx then return none
-+    if (← getDelayedMVarAssignment? m).isSome then return none
++    return d.kind matches .natural && stateAddr d.lctx == lctx && (← getDelayedMVarAssignment? m).isNone
++  for m in ← getMVars type do
++    unless ← plain m do return none
++  -- The names `abstractMVars` draws are bound inside the key, so a run draws no more names than Lean's.
++  let ngen ← getNGen
 +  let a ← abstractMVars type
++  setNGen ngen
++  for e in a.mvars do
++    let m := e.mvarId!
++    unless ← plain m do return none
++    let insts := (← m.getDecl).localInstances
++    if stateAddr insts != stateAddr localInsts && insts != localInsts then return none
 +  let type := mkApp2 (mkConst `_stuckProblem) (mkRawNatLit memo.toNat) a.expr
 +  return some { localInsts, type, synthPendingDepth := (← read).synthPendingDepth }
 +
@@ -2377,7 +2387,7 @@ index 6a03f99..f2d7b76 100644
    let opts ← getOptions
    let maxResultSize := maxResultSize?.getD (synthInstance.maxSize.get opts)
    withTraceNode `Meta.synthInstance
-@@ -974,12 +1918,62 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
+@@ -974,12 +1928,62 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
      match (← get).cache.synthInstance.find? cacheKey with
      | some abstResult? =>
        trace[Meta.synthInstance.cache] "cached: {type}"
@@ -2442,7 +2452,7 @@ index 6a03f99..f2d7b76 100644
          match kind with
          | .noMVars =>
            /-
-@@ -1001,14 +1995,47 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
+@@ -1001,14 +2005,47 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
            **Note**: We should remove `preprocessOutParam` from the following line as soon as
            Mathlib refactors `OrderDual`.
            -/
@@ -2494,7 +2504,7 @@ index 6a03f99..f2d7b76 100644
  def synthInstance? (type : Expr) (maxResultSize? : Option Nat := none) : MetaM (Option Expr) := do profileitM Exception "typeclass inference" (← getOptions) (decl := type.getAppFn.constName?.getD .anonymous) do
    synthInstanceCore? type maxResultSize?
  
-@@ -1035,6 +2062,7 @@ def synthInstance (type : Expr) (maxResultSize? : Option Nat := none) : MetaM Ex
+@@ -1035,6 +2072,7 @@ def synthInstance (type : Expr) (maxResultSize? : Option Nat := none) : MetaM Ex
  set_option compiler.ignoreBorrowAnnotation true in
  @[export lean_synth_pending]
  private def synthPendingImp (mvarId : MVarId) : MetaM Bool := withIncRecDepth <| mvarId.withContext do
@@ -2502,7 +2512,7 @@ index 6a03f99..f2d7b76 100644
    let mvarDecl ← mvarId.getDecl
    match mvarDecl.kind with
    | .syntheticOpaque => return false
-@@ -1079,5 +2107,6 @@ builtin_initialize
+@@ -1079,5 +2117,6 @@ builtin_initialize
    registerTraceClass `Meta.synthInstance.unusedArgs
    registerTraceClass `Meta.synthInstance.newAnswer
    registerTraceClass `Meta.synthInstance.cache
