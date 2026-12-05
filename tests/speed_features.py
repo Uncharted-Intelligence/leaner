@@ -18,7 +18,7 @@ def request(i="proof", cmd="theorem proof : True := by trivial", **kw):
 
 
 class Server:
-    def __init__(self, *args):
+    def __init__(self, *args, env=None):
         self.scratch = tempfile.TemporaryDirectory(prefix="leaner-speed-")
         self.log = tempfile.TemporaryFile(mode="w+t")
         # Two workers unless the test asks for another number: the last `--jobs` is the one the pool takes.
@@ -27,7 +27,7 @@ class Server:
             [LEAN, "-j2", "--turbo", *args, "--imports", "Lean", *jobs,
              "--scratch", self.scratch.name], stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=self.log, text=True, bufsize=1,
-            env=dict(os.environ, LEAN_NUM_THREADS="2"))
+            env={**os.environ, "LEAN_NUM_THREADS": "2", **(env or {})})
         self._buf, self._lines = b"", []
 
     def __enter__(self):
@@ -1815,6 +1815,16 @@ class SpeedFeatures(unittest.TestCase):
                    cmd="theorem proof (n : Nat) : 0 < n.succ := by exact?")
         got = batch([row], "--mode", "pool", "--prebuild-search")
         self.assertTrue(got[0]["ok"], got)
+
+    def test_the_tactic_server_answers_after_building_the_search_indexes_whatever_lean_num_threads_says(self):
+        # After `--prebuild-search` the server's task manager is reset to Lean's own number of threads, which Lean
+        # takes from `LEAN_NUM_THREADS` as it is: for 0, nothing or anything but digits it started no thread, and the
+        # server never answered. Such a value now means one thread per hardware thread, as in `lean`.
+        for threads in ("0", "", "many"):
+            with Server("--mode", "tactic", "--prebuild-search", env={"LEAN_NUM_THREADS": threads}) as p:
+                root = p.call(op="init", decl="theorem t : True := by")
+                self.assertIn("state", root, (threads, root))
+                self.assertTrue(p.call(op="apply", state=root["state"], tactic="trivial")["proved"], threads)
 
     def test_tactic_kernel_check_closes_the_universes_of_hypotheses(self):
         # A `variable` can leave its universe to the theorem that includes it: the proof may settle

@@ -99,9 +99,25 @@ static void lean_turbo_task_drain_timeout(int sig) {
   _exit(124);
 }
 
+/* LEAN_NUM_THREADS when it is a positive number, else one per hardware thread, as `lean` has (it reads `-j N`, not
+   the variable). Lean's own `lean_init_task_manager` takes the variable as it is, and starts no thread at all for 0, an
+   empty value or anything but digits: every task, promise and cancellation token of the process then fails or runs
+   inline. Digits by hand, not strtoul: newer glibc headers rename strtoul to a C23 symbol (__isoc23_strtoul) that
+   Lean's bundled toolchain cannot link on Linux. */
+static unsigned lean_turbo_task_threads(void) {
+  const char *env = getenv("LEAN_NUM_THREADS");
+  unsigned n = 0;
+  for (const char *p = env; p != NULL && *p >= '0' && *p <= '9' && n < 100000; p++)
+    n = n * 10 + (unsigned)(*p - '0');
+  if (n == 0) {
+    long online = sysconf(_SC_NPROCESSORS_ONLN);
+    n = online > 0 ? (unsigned)online : 1;
+  }
+  return n;
+}
+
 /* Drain and join the task manager's workers, then start an empty manager:
-   with Lean's usual number of worker threads (LEAN_NUM_THREADS, else one per
-   hardware thread) when `cap` is 0, and at most `cap` otherwise.
+   with `lean_turbo_task_threads()` threads when `cap` is 0, and at most `cap` otherwise.
    For the pool parent after it has run tasks of its own (the library-search
    prebuild builds its index with parallel tasks) and before it forks workers:
    a fork copies the manager's bookkeeping but not its threads, so a worker
@@ -112,22 +128,8 @@ static void lean_turbo_task_drain_timeout(int sig) {
 LEAN_EXPORT lean_obj_res lean_turbo_reset_task_manager(uint32_t cap, lean_obj_arg w) {
   (void)w;
   lean_finalize_task_manager();
-  if (cap == 0) {
-    lean_init_task_manager();
-  } else {
-    /* Digits by hand, not strtoul: newer glibc headers rename strtoul to a
-       C23 symbol (__isoc23_strtoul) that Lean's bundled toolchain cannot
-       link on Linux. */
-    const char *env = getenv("LEAN_NUM_THREADS");
-    unsigned n = 0;
-    for (const char *p = env; p != NULL && *p >= '0' && *p <= '9' && n < 100000; p++)
-      n = n * 10 + (unsigned)(*p - '0');
-    if (n == 0) {
-      long online = sysconf(_SC_NPROCESSORS_ONLN);
-      n = online > 0 ? (unsigned)online : 1;
-    }
-    lean_init_task_manager_using(n < cap ? n : cap);
-  }
+  unsigned n = lean_turbo_task_threads();
+  lean_init_task_manager_using(cap == 0 || n < cap ? n : cap);
   return lean_io_result_mk_ok(lean_box(0));
 }
 
