@@ -690,8 +690,12 @@ def instantiateMVarDeclMVars [Monad m] [MonadMCtx m] (mvarId : MVarId) : m Unit 
   let mvarDecl     := (← getMCtx).getDecl mvarId
   -- Entering a tactic on a closed goal needs no assignment substitution. Rebuilding and
   -- maximally sharing its entire local context would only copy unchanged declarations.
-  unless mvarDecl.type.hasMVar || mvarDecl.lctx.any (fun d =>
-      d.type.hasMVar || (d.value? true).any (·.hasMVar)) do
+  -- A context with holes (erased declarations, such as unused section variables) is
+  -- rebuilt all the same: the rebuild compacts it, and tactics count on a tactic block's
+  -- goal having no holes (`grind` indexes hypotheses by their position in `decls`).
+  unless mvarDecl.type.hasMVar || mvarDecl.lctx.decls.any (fun
+      | none => true
+      | some d => d.type.hasMVar || (d.value? true).any (·.hasMVar)) do
     return
   let lctx ← instantiateLCtxMVars mvarDecl.lctx
   let type ← instantiateMVars mvarDecl.type

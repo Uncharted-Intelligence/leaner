@@ -2944,7 +2944,7 @@ index a395af2..7a4da77 100644
  /-- If `e` is a projection function that satisfies `p`, then reduce it -/
  def reduceProjOf? (e : Expr) (p : Name → Bool) : MetaM (Option Expr) := do
 diff --git a/src/Lean/MetavarContext.lean b/src/Lean/MetavarContext.lean
-index 4a11d8b..feaa7df 100644
+index 4a11d8b..3b607f0 100644
 --- a/src/Lean/MetavarContext.lean
 +++ b/src/Lean/MetavarContext.lean
 @@ -2,6 +2,7 @@
@@ -2985,19 +2985,23 @@ index 4a11d8b..feaa7df 100644
  /--
  Substitutes assigned metavariables in `e` with their assigned value according to the
  `MetavarContext`, recursively.
-@@ -670,6 +688,11 @@ def instantiateLCtxMVars [Monad m] [MonadMCtx m] (lctx : LocalContext) : m Local
+@@ -670,6 +688,15 @@ def instantiateLCtxMVars [Monad m] [MonadMCtx m] (lctx : LocalContext) : m Local
  
  def instantiateMVarDeclMVars [Monad m] [MonadMCtx m] (mvarId : MVarId) : m Unit := do
    let mvarDecl     := (← getMCtx).getDecl mvarId
 +  -- Entering a tactic on a closed goal needs no assignment substitution. Rebuilding and
 +  -- maximally sharing its entire local context would only copy unchanged declarations.
-+  unless mvarDecl.type.hasMVar || mvarDecl.lctx.any (fun d =>
-+      d.type.hasMVar || (d.value? true).any (·.hasMVar)) do
++  -- A context with holes (erased declarations, such as unused section variables) is
++  -- rebuilt all the same: the rebuild compacts it, and tactics count on a tactic block's
++  -- goal having no holes (`grind` indexes hypotheses by their position in `decls`).
++  unless mvarDecl.type.hasMVar || mvarDecl.lctx.decls.any (fun
++      | none => true
++      | some d => d.type.hasMVar || (d.value? true).any (·.hasMVar)) do
 +    return
    let lctx ← instantiateLCtxMVars mvarDecl.lctx
    let type ← instantiateMVars mvarDecl.type
    let (lctx, type) := ShareCommon.shareCommon' (lctx, type)
-@@ -1075,6 +1098,20 @@ def collectForwardDeps (lctx : LocalContext) (toRevert : Array Expr) (generalize
+@@ -1075,6 +1102,20 @@ def collectForwardDeps (lctx : LocalContext) (toRevert : Array Expr) (generalize
      let newToRevert      := if (← preserveOrder) then toRevert else Array.mkEmpty toRevert.size
      let firstDeclToVisit := getLocalDeclWithSmallestIdx lctx toRevert
      let initSize         := newToRevert.size
