@@ -8,7 +8,8 @@ metavariables that were there before the lemma was elaborated, such as one in a 
 and it kept the assignments of the moment, which a restore can undo. It now elaborates the lemmas
 at every goal when the context's declarations have metavariables, keeps a set only while they
 instantiate to what they were, and does not keep a lemma that mentions a metavariable that was there
-before it was elaborated (B219, B220). -/
+before it was elaborated (B219, B220). The searches below run with info trees off, as in a checked run, where the
+cache serves; with them on, the lemmas are elaborated at every goal, as in Lean. -/
 
 inductive P : Nat → Prop
   | mk (b : Nat) : P b
@@ -38,7 +39,7 @@ def attempt (cache : SolveByElim.ContextCache) (lemma : TermElabM Expr) : MetaM 
 
 -- A lemma prepared while `?w := 6` is `@foo 6 h`; after a restore undoes the assignment, a search in
 -- the same context gets `@foo ?w h`, as elaborating it again does, and closes `Q 5`.
-run_meta do
+run_meta withEnableInfoTree false do
   let w ← mkFreshExprMVar (mkConst ``Nat)
   withLocalDeclD `h (mkApp (mkConst ``P) w) fun h => do
     let cache : SolveByElim.ContextCache ← IO.mkRef #[]
@@ -54,7 +55,7 @@ run_meta do
 
 -- A lemma that mentions a metavariable from before its elaboration, in a context without any:
 -- applying `baz ?w` to `Q 5` assigns that `?w`.
-run_meta do
+run_meta withEnableInfoTree false do
   let w ← mkFreshExprMVar (mkConst ``Nat)
   let cache : SolveByElim.ContextCache ← IO.mkRef #[]
   let r ← attempt cache (pure (mkApp (mkConst ``baz) w))

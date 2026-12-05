@@ -6,7 +6,8 @@ than at every goal of its search as Lean does. A goal served from them is charge
 elaboration it skips, so the search saves time, not heartbeats, and a heartbeat limit that stops Lean's
 search stops it too, in plain and in checked runs. Uncharged, the search below took 61% of the heartbeats
 of Lean's (1,082,322 against 1,765,472), and a proof that stock Lean rejects at `maxHeartbeats 1600` was
-accepted. -/
+accepted. The searches run with info trees off, as in a checked run: with them on, the lemmas are elaborated at
+every goal, as in Lean. -/
 
 /-- Runs `x` with the shared instance scope of a Leaner checked run set (`Lean.Turbo.Check.sharingInstances`);
 stock Lean ignores it. -/
@@ -38,7 +39,7 @@ def stopsAt (max : Nat) (x : TacticM Unit) : TacticM Bool := do
 /-- Runs `solveByElim` and Lean's search (`backtrack` with `applyLemmas`, which elaborates the lemmas at
 every goal) with the given lemmas on the main goal, and fails unless `solveByElim` is charged the heartbeats
 Lean's search takes to within a quarter, and a limit of three quarters of them stops both. -/
-elab "solve_by_elim_charged " "[" ts:term,* "]" : tactic => do
+elab "solve_by_elim_charged " "[" ts:term,* "]" : tactic => withEnableInfoTree false do
   let g ← getMainGoal
   let (lemmas, ctx) ← mkAssumptionSet false false ts.getElems.toList [] #[]
   let cfg : SolveByElimConfig := {}
