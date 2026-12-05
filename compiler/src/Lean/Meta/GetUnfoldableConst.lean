@@ -78,14 +78,15 @@ private def getUnfoldableConstCore? (constName : Name) : MetaM (Option ConstantI
 /-- What `getUnfoldableConst?` answered for this constant in this very environment under this setting, wrapped in
 `some`, if the thread remembers it. `whnf` and the unifier ask for the constant at the head of every term they
 look at, and an answer takes a search of the environment, of its asynchronous constants and of the reducibility
-attributes. -/
+attributes. An answer found is charged the heartbeats finding it took (as a recorded charge, `Lean.Turbo.charge`), as
+`lean` searches again. -/
 @[extern "lean_turbo_unfoldable_find"]
 private opaque unfoldableFind (constName : @& Name) (env : @& Environment) (setting : UInt64) :
     BaseIO (Option (Option ConstantInfo))
 
 @[extern "lean_turbo_unfoldable_store"]
 private opaque unfoldableStore (constName : @& Name) (env : @& Environment) (setting : UInt64)
-    (answer : @& Option ConstantInfo) : BaseIO Bool
+    (answer : @& Option ConstantInfo) (work : UInt64) : BaseIO Bool
 
 /-- What an answer of `getUnfoldableConst?` depends on besides the constant and the environment: the transparency
 and which of the two predicates decides. Zero if the answer is not to be remembered: outside a checked run, or
@@ -110,8 +111,9 @@ def getUnfoldableConst? (constName : Name) : MetaM (Option ConstantInfo) := do
   if setting == 0 then return ← getUnfoldableConstCore? constName
   let env ← getEnv
   if let some answer ← unfoldableFind constName env setting then return answer
+  let start ← IO.getNumHeartbeats
   let answer ← getUnfoldableConstCore? constName
-  discard <| unfoldableStore constName env setting answer
+  discard <| unfoldableStore constName env setting answer ((← IO.getNumHeartbeats) - start).toUInt64
   return answer
 
 /-- The setting under which the memo keeps the smart unfolding definition of a constant. The settings of
@@ -127,8 +129,9 @@ A constant that is not there takes the longest search, through the asynchronous 
   -- The memo's natives are read only in checked runs: the bootstrap compiler interprets this function.
   unless (← getOptions).get `synthInstance.sharedScope (0 : Nat) != 0 do return find env
   if let some answer ← unfoldableFind declName env lookup then return answer
+  let start ← IO.getNumHeartbeats
   let answer := find env
-  discard <| unfoldableStore declName env lookup answer
+  discard <| unfoldableStore declName env lookup answer ((← IO.getNumHeartbeats) - start).toUInt64
   return answer
 
 /--

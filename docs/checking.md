@@ -23,8 +23,10 @@ tactic`, and both take `--strict`. `lean --turbo --help` lists the options of th
 (described below), and `lean --turbo help` those of the pool, the tactic server
 and the other modes. Run the engine (`lean --turbo`, from the matching toolchain
 under `~/.leaner/toolchains/<version>/bin/lean` or `~/.leaner/current/bin/lean`)
-where `leaner` finds the imports, or set `LEAN_PATH` yourself
-(`lake env printenv LEAN_PATH` in a Mathlib project prints it).
+with `LEAN_PATH` set to where the imports are built (`lake env printenv
+LEAN_PATH` in a Mathlib project prints it). Unlike `leaner`, the engine does not
+ask Lake: without `LEAN_PATH` it finds only the toolchain's own modules, such as
+`Lean` and `Std`.
 
 There are three ways to run the engine:
 
@@ -59,7 +61,16 @@ The resident checker refuses unknown fields, so that a misspelled field cannot
 change what is checked. The pool ignores unknown top-level fields and logs a
 warning once per field name on standard error; put extra row data under
 `metadata` to keep stderr clean and catch typos like `deadlines_ms`.
-A pool request without an `id` is named `req-N` after its position.
+The pool skips a line that is empty or holds only spaces, tabs and carriage
+returns, and does not answer it. A pool request without an `id` is named
+`req-N`, where N is its position among the other lines, counting from 0 (`race`
+and `cancel` lines count too, in a batch as in a stream, and a race without one
+is `race-N`). A line
+the pool cannot read is answered `ok: false` under `parse-error-N`, numbered the
+same way, with the reason:
+one that is not JSON, or that holds, anywhere (`metadata` too), a number with more
+than 10,000 digits or an exponent beyond ±1,000, which Lean's JSON reader would
+multiply out. The tactic server and the resident checker refuse such a line too.
 
 ## Verdicts
 
@@ -73,7 +84,8 @@ A verdict has `ok`, `errors`, `warnings`, the declarations the candidate added
 `ok` is true when all of these hold:
 
 - the candidate parsed and elaborated without errors;
-- it declared `target`, which neither the imports nor the header had;
+- it declared `target`, which neither the imports nor the header had (a
+  `private theorem` counts: Lean resolves its name in the same text);
 - every declaration it added passed a fresh kernel check, its auxiliary
   declarations included;
 - the target's type is the trusted statement, up to definitional equality and
@@ -86,34 +98,62 @@ A verdict has `ok`, `errors`, `warnings`, the declarations the candidate added
 Without `--strict`, Leaner accepts what Lean accepts: `sorry` (reported as
 `used_sorry`), axioms the candidate declares (`declared_axiom`), and
 `native_decide`. A rejected verdict may have empty `decls` and `axioms`; that does
-not certify anything about a proof that was never completed.
+not certify anything about a proof that was never completed. The pool does not run
+Lean's linters unless `--linters` is given, so their warnings, which `set_option
+warningAsError true` would make errors in `lean`, are neither reported nor errors.
+Whole files (`--files`) run them, as `lean` does, unless `--strict` is given.
+
+Leaner elaborates a theorem's statement and proof together, as
+`lean -DElab.async=false` does. `lean`'s default elaborates the proof after the
+statement is fixed, so the two can differ on a proof that fixes a universe its
+statement leaves open, such as one of a `variable`: Leaner accepts it, and so
+does `lean -DElab.async=false`, where `lean` with its default rejects it. One
+proof of the 10,000 in the [benchmark](../benchmark/README.md) does this. Whole
+files (`--files`) are the exception: there a theorem is elaborated as `lean`
+elaborates it by default, so such a proof is rejected.
+
+Leaner's kernel reaches some judgments by a shorter path than Lean's: for
+example, it does not compare the arguments of a definition's parameter that its
+value and type never use, and unfolds instead. A declaration that Lean's kernel
+refuses only because its longer path runs into a resource limit (its
+heartbeats, its recursion depth, or its refusal to evaluate `Nat.pow` with an
+exponent of 2^32 or more) can therefore pass in Leaner, as
+`theorem t : ignoreSnd 0 (2 ^ 2 ^ 40) = ignoreSnd 0 (2 ^ 2 ^ 40 + 1) := rfl` does
+for `def ignoreSnd (x _y : Nat) : Nat := x`. Every such judgment holds; no
+statement passes that Lean's kernel would reject on its merits.
 
 The engine writes exactly one verdict per request, also when a candidate
 crashes or hangs the worker that checks it: that request fails, and a spare takes
-the worker's place. Its exit status says whether the
+the worker's place (`--mode inline`, which has no workers, is the exception; see
+below). Its exit status says whether the
 service ran to the end of its input, not whether the proofs passed.
 
 ## The strict policy
 
 `--strict` restricts what candidate text may say to theorem statements and
-proofs. Refused, anywhere in the text, before anything of it runs:
+proofs. Refused, anywhere in the text (inside `grind =>` and `sym =>` blocks
+too), before anything of it runs:
 
 - commands other than `theorem`, `lemma`, `example`, plain `def` and `abbrev`,
   `open`, `namespace`, `section`, `end`, `variable`, `universe` and comments:
   `#eval`, `set_option`, `axiom`, `instance`, `macro`, `syntax`, attributes,
   imports;
-- code execution (`run_tac`, `by_elab`, `include_str`, `unsafe`, `bv_decide`
-  and the like), budget changes (`set_option … in`, `sleep`), `sorry`, `admit`,
-  `stop`, `native_decide`, network tactics (`polyrith`, the `#search` family)
-  and search tactics (`exact?`, `apply?`, `rw?`, `hint` and every tactic ending
-  in `?`);
+- code execution (`run_tac`, `by_elab`, Qq's `run_tacq` and `by_elabq`,
+  `include_str`, `unsafe`, `bv_decide` and the like), budget changes
+  (`set_option … in`, `sleep`, and the test tactics of `Lean.Server.Test.Cancel`,
+  such as `wait_for_unblock_async`, which wait for an editor without end),
+  `sorry`, `admit`, `stop`, `native_decide`,
+  network tactics (`polyrith`, the `#search` family) and search tactics
+  (`exact?`, `apply?`, `rw?`, `hint` and every tactic ending in `?`);
 - tactic options whose value Lean evaluates natively, unless the value is a
   literal or a name the candidate did not declare.
 
 A refusal names its rule in the verdict's `policy` field: `command`,
 `attribute`, `code-execution`, `budget`, `unsound`, `network`, `search` or
 `option-value`. The header and a tactic server's `init` are trusted and not
-filtered.
+filtered, except that under `--strict` they, like a candidate, may set
+`debug.*`, `Elab.async`, `autoImplicit` and `relaxedAutoImplicit` only to
+`false`.
 
 The policy is a syntax filter. It is not an operating-system sandbox: run text
 you do not trust inside one as well ([examples/sandbox/](../examples/sandbox/README.md)).
@@ -151,7 +191,7 @@ old ones. `--max-prepared N` (default 64) bounds how many are kept.
 |---|---|---|
 | `--timeout-ms N` | 60000 | per-request limit; past it the worker is asked to stop the check |
 | `--cancel-grace-ms N` | 3000 | how long a worker may take to stop before it is killed and replaced |
-| `--deadline-ms N` | none | default `deadline_ms` for every request |
+| `--deadline-ms N` | none | default `deadline_ms` for every check; a `prepare` takes only its own |
 | `--heartbeats N` | 200000 | elaboration budget per command |
 
 ## The pool
@@ -163,8 +203,13 @@ lean --turbo --mode pool --jobs 16 --imports Mathlib < requests.jsonl > verdicts
 The pool imports once, then forks `--jobs` workers that share the imported
 state, and answers in completion order. Without `--stream` it reads the whole
 input first and plans the batch: identical requests are checked once, and the
-largest requests go first. With `--stream` it dispatches each request as it
-arrives and stays up until its input ends.
+largest requests go first. A pool that writes exports (`--export-terms`,
+`--export-delta`, `--export-statements`) checks every request itself instead,
+batched or streamed, so that each accepted request has export files of its own.
+With `--stream` it dispatches each request as it arrives and stays up until its
+input ends. Once every request is answered, the pool waits for its workers to
+leave, at most 10 seconds; a worker still running then, for example one waiting
+for a program a candidate started, ends with the pool.
 
 A worker that crashes or exceeds `--timeout` seconds is replaced by a spare;
 `--spares N` (default `max(2, jobs / 2)`) is how many replacements a run may use,
@@ -186,9 +231,18 @@ A streaming pool also takes:
 {"op":"cancel","id":"r"}
 ```
 
-A race checks its alternatives on different workers at once; the first to pass
-is its verdict (`alternative` names it), and the others are cancelled. `cancel`
-stops a queued or running request, which is answered with `canceled: true`.
+A race checks its alternatives on different workers at once; the first to pass,
+with `ok` true and `used_sorry` false, is its verdict (`alternative` names it),
+and the others are cancelled. When none passes, the verdict is that of the first
+alternative, in the order given, that was `ok` only with `sorry`, and otherwise
+`ok: false` with one error per alternative. `cancel`
+stops a queued or running request, which is answered with `canceled: true`. An
+id sent more than once names the latest request or race sent under it. A race's
+`id`, like a request's, must be a string, and its alternatives are proof texts:
+kernel mode, whose lines are terms, refuses `race`. Only a stream takes `race` and
+`cancel`: a batch answers a `race` line `ok: false` with the reason, and leaves a
+`cancel` line out, with a warning. A line with an `op` the pool does not know is
+checked as a request, with a warning, as one with an unknown field is.
 
 | flag | default | meaning |
 |---|---|---|
@@ -197,25 +251,66 @@ stops a queued or running request, which is answered with `canceled: true`.
 | `--timeout S` | 60 | hard wall-clock limit per check, in seconds; the worker is replaced; 0 for none |
 | `--deadline-ms N` | none | default `deadline_ms`; the worker stops the check and goes on |
 | `--heartbeats N` | 200000 | elaboration budget per command; 0 for none |
-| `--mem-mb N` | none | address-space limit per worker; not enforced on macOS |
+| `--mem-mb N` | none | address-space limit per worker, which the stack of each of its task threads counts against (1 GB each, `LEAN_STACK_SIZE_KB` to change); not enforced on macOS |
 | `--stream` | off | dispatch requests as they arrive |
 | `--strict` | off | the strict policy |
 
 `--mode fork` forks a fresh process per request and `--mode inline` checks in the
 engine's own process; both answer in request order and exist for comparison and
-diagnosis.
+diagnosis. Inline mode has no worker to lose: a request that crashes the engine,
+or runs past `--timeout`, ends the run, and the requests after it get no verdict.
 
 ## Deadlines and cancellation
 
 A deadline or a cancellation stops a check at its next interruption point, the
 places where Lean already checks for heartbeats, usually within milliseconds. The
 worker answers with `timeout: true` or `canceled: true` and keeps its prepared
-statements and caches. A check that never reaches an interruption point, such as
-native code in a loop, is stopped by `--timeout`, which replaces the worker.
+statements and caches. So does a check that the checker makes wait for a task
+the check started, to read the task's messages: it stops at its deadline though
+the task has not ended, and the task runs on, in a whole file's worker on a
+thread of its own, until it ends or the worker does, alongside the files the
+worker checks next, whose time it can take. A check that never reaches an
+interruption point, such as native code in a loop, or that waits where there is
+none, as `IO.wait` does and as `#guard_msgs` does for the tasks of the command
+it runs, is stopped by `--timeout`, which replaces the worker.
+
+A worker is single-threaded: a task that a candidate starts (`IO.asTask`) runs to
+its end there and then, before the code that started it goes on. A candidate
+whose code needs two tasks at once, such as a watchdog that sleeps and then
+cancels the tactic it watches, therefore behaves differently than in `lean`, and
+may run until `--timeout`. Nor can it use libuv's event loop (`Std.Async`'s
+timers, sockets, DNS and signals, and their `Std.Internal.UV` counterparts),
+which resolves promises on a thread of its own: a single-threaded worker ends at
+its first such call, saying why on its standard error (the pool's, which
+`leaner check` does not show), and its request is answered `worker died` by a
+pool and `worker-exited` by the resident checker, which starts another worker.
+`--mt-workers` keeps a pool's workers multi-threaded, and `--mt-worker` the
+resident checker's. Whole files (`--files`, which `leaner check` uses for
+`.lean` files) run in multi-threaded workers instead, their tasks alongside their
+code on one thread per hardware thread, as `lean` gives a file
+(`LEAN_NUM_THREADS` sets another number; `lean` does not read it), and libuv's
+loop on its own thread, as in `lean`, unless `--strict` is given. What a file
+leaves running on the loop, such as a timer, a socket or a signal watcher, stays
+with the worker for the files it checks next, as its tasks do. A signal watcher
+takes its signal over while it watches, and one for
+`SIGUSR1`, `SIGALRM` or `SIGXCPU`, the signals by which a worker is canceled and
+held to `--timeout`, keeps them from stopping the check; the worker takes them
+back after each request. Such a request is a whole file
+(`id`, `cmd`), whose header the worker reads as `lean` does. It is checked in the
+pool's environment, so a file with a header (`module`, `prelude` or an `import`)
+must have the pool's, the one that `--imports` or `--header-file` gave it, with
+the same imports in the same order; a file with another header is refused, since
+it would see what its own header does not give it. A file without a header is
+checked as if it had the pool's. Its `file`, the file's path, gives it the main
+module and the file name that `lean FILE` gives it, run from the same folder.
 
 Time the worker spends building something it keeps for later requests, such as a
 statement's trusted context or the library-search index, is not charged to the
-request that needed it.
+request that needed it. The exception is a search that runs after its request changed
+how imported declarations unfold, for example with `attribute [local irreducible]`,
+`seal`, `attribute [class]` or `set_option smartUnfolding false`: the shared index
+does not serve it, so it builds an index of its own, as Lean does at a file's first
+search, and that time is the request's.
 
 `turbo_time_limit ms tac` is a tactic that fails once `ms` milliseconds have
 passed, so that `first | turbo_time_limit 2000 nlinarith | linarith` moves on.
@@ -247,18 +342,48 @@ within a second of its timeout ends the server with exit status 124, and its
 states are lost; the Python client restarts it. `--isolate-tactics` runs each
 candidate in a forked process, so that a crash costs the candidate and not the
 server's states. `--tactic-lanes N` (up to 4) runs the candidates of
-`apply_many` concurrently. `drop` releases a state, `reset` all of them, and
+`apply_many` concurrently; more than one lane cannot be combined with
+`--isolate-tactics`. `drop` releases a state, `reset` all of them, and
 `stats` reports the server's counters.
 
 ## Other modes
 
 - `--mode kernel` checks pre-elaborated terms in a JSON wire format against a
   trusted expected type, without the elaborator; `--mode encode` produces that
-  format.
-- `--export-terms DIR` writes each accepted request's declarations, and
-  `--mode replay --export-terms DIR` checks them again with the kernel alone.
+  format. A term the kernel rejects is answered with the kernel's reason and
+  the terms it names printed raw, at most 200 nodes each, never by Lean's
+  pretty printer, which assumes well-typed terms. The `elaborated` and `graph`
+  validators below answer the same way.
+- `--export-terms DIR` writes each accepted request's declarations and the
+  trusted statement its target was bound to, in files of its own that its
+  verdict names (`terms`), and `--mode replay --export-terms DIR` checks them
+  again with the kernel alone, the binding included.
 - `--export-delta DIR --delta-base-id ID` writes each accepted request's
   declarations in the `lean4export` format for an independent kernel, and
-  `--export-statements DIR` the trusted statements to check them against.
-- `lean --turbo regular`, `elaborated` and `graph` validate a single file or
-  term from the command line and exit 0 only if every declaration validated.
+  `--export-statements DIR` the trusted statements to check them against, each
+  over its target's universe parameters. A request whose exports cannot be
+  written is answered `ok: false` with the reason, and lists no declarations or
+  axioms. A delta carries no axiom of the request's own, so `--export-delta`
+  refuses a proof that declares one, or that uses `native_decide`, which
+  declares one. A statement may mention only constants of the base, so
+  `--export-statements` refuses one that mentions a constant its header or its
+  own elaboration added, such as a header's definition or a `match`'s auxiliary
+  function. And a target more general than its statement, whose universes do
+  not stand one to one for the statement's, has no such statement, and
+  `--export-statements` refuses it too.
+- `lean --turbo regular`, `elaborated` and `graph` validate proofs in three
+  forms: source with tactic proofs, terms in the wire format `--mode encode`
+  writes, and the expression graphs `--mode dag` writes. `regular` and
+  `elaborated` read JSON lines on standard input (`regular --file F --target T
+  --statement S` checks one file against the theorem it must prove: `--imports`
+  stands for the file's header, and the rest of the file is checked as `lean`
+  reads it, except that, as in the pool, Lean's linters do not run, so a
+  linter's warning is neither reported nor an error under `warningAsError` or
+  a `#guard_msgs`, and `autoImplicit` is off unless `--auto-implicit` is
+  given; under `--strict` the whole file is candidate text, its header
+  included, so a file with an `import` is refused), and `graph --graph DIR`
+  reads one graph. Each exits 0 only if every
+  declaration validated. Each writes a verdict as soon as it has it, so when
+  `--timeout` ends a run during one check, the verdicts before it are kept.
+  Like the pool, they accept what Lean accepts unless `--strict` is given, which
+  accepts only terms whose axioms are Lean's three standard ones.

@@ -777,7 +777,8 @@ private opaque sameStructure {α : Type} (a b : @& α) : Bool
 @[extern "lean_turbo_structure_hash"]
 private opaque structureHash {α : Type} (a : @& α) : UInt64
 
-/-- What `simp` returned, with what it read: `ctx` without its local context indices. -/
+/-- What `simp` returned, with what it read: `ctx` without its local context indices, and the heartbeats it took,
+which a repeat is charged. -/
 private structure SimpMemo where
   ctx : Simp.Context
   insts : LocalInstances
@@ -785,6 +786,7 @@ private structure SimpMemo where
   reads : ObjectReads
   result : Simp.Result
   used : Simp.UsedSimps
+  work : Nat
 
 @[extern "lean_turbo_app_memo_find"]
 private opaque simpMemoFind (t : @& Expr) (config extra : UInt64) (insts : @& LocalInstances)
@@ -793,6 +795,11 @@ private opaque simpMemoFind (t : @& Expr) (config extra : UInt64) (insts : @& Lo
 @[extern "lean_turbo_app_memo_store"]
 private opaque simpMemoStore (t : @& Expr) (config extra : UInt64) (insts : @& LocalInstances)
     (env : @& Environment) (opts : @& Options) (value : @& SimpMemo) : BaseIO Bool
+
+/-- Whether the memos key `a` and `b` as one environment: the same object, or two that differ only in the extra
+module uses recorded in a checked run (`recordExtraModUseCore`), which `simp` records at the end of every call. -/
+@[extern "lean_turbo_same_memo_env"]
+private opaque sameMemoEnv (a b : @& Environment) : Bool
 
 /-- The fixed key parts of the table, which `SimpMemo.holds` compares by data instead. -/
 private def simpMemoInsts : LocalInstances := #[]
@@ -815,16 +822,16 @@ private def globalLemmasOnly (ctx : Simp.Context) : Bool :=
 
 /-- Keeps what `simp` returned for a term without metavariables. -/
 private def rememberSimp (e : Expr) (ctx : Simp.Context) (env : Environment) (numPostponed lctxReads : Nat)
-    (r : Simp.Result) (used : Simp.UsedSimps) : MetaM Unit := do
+    (r : Simp.Result) (used : Simp.UsedSimps) (work : Nat) : MetaM Unit := do
   let opts ← getOptions
   if r.expr.hasMVar || (r.proof?.any (·.hasMVar)) || numPostponed != (← getNumPostponed) then return
-  if opts.hasTrace || (unsafe !ptrEq env (← getEnv)) then return
+  if opts.hasTrace || !sameMemoEnv env (← getEnv) then return
   if lctxReads != (← Simp.simpLCtxReadsRef.get) then return
   unless globalLemmasOnly ctx do return
   let mcfg ← read
   let seeds := #[e, r.expr] ++ r.proof?.toArray ++ mcfg.localInstances.map (·.fvar)
   let some reads := readsOf? mcfg.lctx (← getMCtx) seeds | return
-  let memo : SimpMemo := { ctx, insts := mcfg.localInstances, opts, reads, result := r, used }
+  let memo : SimpMemo := { ctx, insts := mcfg.localInstances, opts, reads, result := r, used, work }
   discard <| simpMemoStore e mcfg.configKey (simpMemoExtra ctx mcfg) simpMemoInsts env simpMemoOpts memo
 
 /-- What `simp` returned for `e` if all it read is unchanged. -/
@@ -846,12 +853,21 @@ private def simpMemoApplies (e : Expr) (simprocs : SimprocsArray) (discharge? : 
 private def simpRemembering (e : Expr) (ctx : Simp.Context) (simprocs : SimprocsArray) (discharge? : Option Simp.Discharge)
     (diag : Simp.Diagnostics) : MetaM (Simp.Result × Stats) := do
   let keyCtx := ctx.withoutLctxInitIndices
-  if let some memo ← rememberedSimp? e keyCtx then return (memo.result, { usedTheorems := memo.used, diag })
+  if let some memo ← rememberedSimp? e keyCtx then
+    -- `lean` simplifies the term again: the repeat is charged what the call took (a recorded charge), and the
+    -- heartbeat limit is checked, as `simp` checks it.
+    Lean.Turbo.charge memo.work
+    checkSystem "simp"
+    -- Its call also records the uses of the lemmas it applies (`recordSimpUses`), which an environment rolled back
+    -- since the first call may not hold.
+    Simp.recordSimpUses { usedTheorems := memo.used }
+    return (memo.result, { usedTheorems := memo.used, diag })
   let env ← getEnv
   let numPostponed ← getNumPostponed
   let lctxReads ← Simp.simpLCtxReadsRef.get
+  let start ← IO.getNumHeartbeats
   let (r, s) ← simpCore e ctx simprocs discharge? { diag }
-  rememberSimp e keyCtx env numPostponed lctxReads r s.usedTheorems
+  rememberSimp e keyCtx env numPostponed lctxReads r s.usedTheorems ((← IO.getNumHeartbeats) - start)
   return (r, { s with })
 
 /-- `init` with the lemmas of `stats` after its own, as recording them along the way would have it. Lemmas used

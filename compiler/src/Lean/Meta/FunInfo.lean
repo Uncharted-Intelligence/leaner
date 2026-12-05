@@ -8,6 +8,8 @@ module
 
 prelude
 public import Lean.Meta.InferType
+-- Leaner: the run's own constants (`Environment.asyncConsts`), for `declaresImportedSmartUnfolding`
+import all Lean.Environment
 import Lean.Meta.SharedScope
 import Lean.Util.CollectFVars
 import Init.Data.Range.Polymorphic.Iterators
@@ -44,32 +46,166 @@ private def canonLevel (u : Level) (atoms : Array Level) : Level × Array Level 
 private builtin_initialize funInfoSharingEnabled : Bool ←
   return (← IO.getEnv "LEANER_DISABLE_FUN_INFO_SHARING") != some "1"
 
-/-- `fn` with the universe arguments of a constant named by position. A `FunInfo` holds no terms and does
-not read which parameter or unassigned metavariable a universe is, only whether it is zero; and
-elaboration keeps making constants with fresh universe metavariables, each a miss by its own name. -/
-private def canonFn (fn : Expr) : MetaM Expr := do
-  let .const c ls := fn | return fn
-  unless funInfoSharingEnabled && (fn.hasLevelParam || fn.hasLevelMVar) do return fn
+/-- The universe arguments `ls` of a constant, with their assigned metavariables instantiated, named by
+position. A `FunInfo` holds no terms and does not read which parameter or unassigned metavariable a universe
+is, only whether it is zero. -/
+private def canonLevels (ls : List Level) : MetaM (List Level) := do
   let mut atoms := #[]
   let mut canon := #[]
   for u in ls do
     let (u, atoms') := canonLevel (← instantiateLevelMVars u) atoms
     atoms := atoms'
     canon := canon.push u
-  return .const c canon.toList
+  return canon.toList
 
 /-- The `FunInfo` of the constant `c` kept by the run's shared scope, computed by `k` if it has none. `k`
 realizes it in the environment of `c`, the same for all runs of the scope. -/
 private def sharedFunInfo (c : Name) (ls : List Level) (maxArgs? : Option Nat) (k : MetaM FunInfo) : MetaM FunInfo := do
   let some scope ← sharedScope? | k
   unless scope.env.contains c do return ← k
-  let key := (c, ls, maxArgs?, (← read).configKey)
-  if let some info := (← scope.funInfos.get)[key]? then return info
-  let info ← k
-  scope.funInfos.modify fun m => (if m.size < 65536 then m else {}).insert key info
-  return info
+  -- `k` realizes the `FunInfo` in the environment of `c` for no heartbeats (`Environment.realizeValue`),
+  -- so finding it here or keeping it is not charged either (`withoutHeartbeats`).
+  withoutHeartbeats do
+    let key := (c, ls, maxArgs?, (← read).configKey)
+    if let some info := (← scope.funInfos.get)[key]? then return info
+    let info ← k
+    scope.funInfos.modify fun m => (if m.size < 65536 then m else {}).insert key info
+    return info
 
-@[inline] private def checkFunInfoCache (fn : Expr) (maxArgs? : Option Nat) (k : MetaM FunInfo) : MetaM FunInfo := do
+/-- The bits of `Meta.Config`'s key (`Config.toKey`) that `whnf` reads besides the transparency, and that the
+computation of a `FunInfo` can meet in a constant's type: `iota`, `beta` and `zeta` (bits 12–14), `etaStruct`
+(17–18), `proj` (19–20), `zetaHave`, `zetaUnused` and the unfolding predicate (21–23). It reads neither the
+unifier's settings nor `zetaDelta`: a constant's type mentions no local definition. -/
+private def whnfConfigBits : UInt64 := 0xFE7000
+
+/-- Whether `getFunInfoAux` computes here what it computes when `realizeValue` realizes it, in a fresh `MetaM`
+with the default configuration, outside the exported scope: at transparency `default` (it raises any lower one
+to `default`, so only `all` differs), with `whnf`'s default settings, no custom unfolding predicate, and
+outside a module's public scope, where definitions that are not exposed do not unfold (B236). -/
+private def realizedHere : MetaM Bool := do
+  let ctx ← read
+  return ctx.config.transparency != .all && !ctx.hasCustomCanUnfoldPredicate && !(← getEnv).isExporting &&
+    (ctx.configKey &&& whnfConfigBits) == ((default : ConfigWithKey).key &&& whnfConfigBits)
+
+/-- Whether `env` and `opts` agree with the imports' environment, in which the `FunInfo` of an imported constant is
+realized, on what computing it reads that a run can change: the reducibility of imported declarations, which
+`attribute [local irreducible] f`, `seal f` or a scoped attribute that `open` brings in change (the run's own
+entries of `reducibilityExtraExt`), which of them are classes and their output parameters (`attribute [class] S`),
+and the options `smartUnfolding` and `backward.whnf.reducibleClassField`, which a realization reads at their
+defaults. The test of `LazyDiscrTree.searchContext?`. Also no trace class set: the computation traces in the run,
+and a realization's traces are not the run's (B249). The run's own smart-unfolding definitions of imported
+constants are `declaresImportedSmartUnfolding`'s. -/
+private def agreesWithImports (env : Environment) (opts : Options) : Bool :=
+  let imported (n : Name) := (env.getModuleIdxFor? n).isSome
+  let changes {β : Type} (m : SMap Name β) : Bool := SMap.foldStage2 (fun acc n _ => acc || imported n) false m
+  let classes := classExtension.getState env
+  !opts.hasTrace && opts.getBool `smartUnfolding true && opts.getBool `backward.whnf.reducibleClassField true &&
+    !changes (reducibilityExtraExt.getState env) && !changes classes.outParamMap && !changes classes.outLevelParamMap
+
+/-- The objects `agreesWithImports` read last, with its answer: it folds over the run's own attribute entries, and is
+asked at every `FunInfo` of an imported constant at universe metavariables that misses the run's cache. Held, so
+that their addresses are not reused while compared. -/
+private builtin_initialize agreesWithImportsRef :
+    IO.Ref (Option (SMap Name ReducibilityStatus × ClassState × Options × Bool)) ← IO.mkRef none
+
+private unsafe def agreesWithImportsCachedUnsafe (env : Environment) (opts : Options) : BaseIO Bool := do
+  let reducibility := reducibilityExtraExt.getState env
+  let classes := classExtension.getState env
+  if let some (r, c, o, agrees) ← agreesWithImportsRef.get then
+    if ptrAddrUnsafe r == ptrAddrUnsafe reducibility && ptrAddrUnsafe c == ptrAddrUnsafe classes &&
+        ptrAddrUnsafe o == ptrAddrUnsafe opts then
+      return agrees
+  let agrees := agreesWithImports env opts
+  agreesWithImportsRef.set (some (reducibility, classes, opts, agrees))
+  return agrees
+
+@[implemented_by agreesWithImportsCachedUnsafe]
+private def agreesWithImportsCached (env : Environment) (opts : Options) : BaseIO Bool :=
+  return agreesWithImports env opts
+
+/-- Whether `n` is `c._sunfold` for an imported `c` (`mkSmartUnfoldingNameFor c`), a smart-unfolding definition whose
+presence makes `whnf` leave `c` folded where the imports alone unfold it (`unfoldDefinition?`). -/
+private def isImportedSmartUnfolding (env : Environment) (n : Name) : Bool :=
+  match n with
+  | .str c s => s == "_sunfold" && (env.getModuleIdxFor? c).isSome
+  | _ => false
+
+/-- Whether the run declares the smart-unfolding definition `c._sunfold` of an imported `c` (`def MySort._sunfold`),
+which the imports' environment, where the `FunInfo` of an imported constant is realized, lacks: Lean's `whnf` then
+leaves `c` folded in the run, and a parameter whose type unfolds through `c` to a proposition is not one there (B246).
+Structural recursion declares `f._sunfold` only for its own `f`. Every constant the run declares is in its
+`asyncConsts` (`Lean.addDecl` puts there even those it adds synchronously; after importing, `base` holds none of the
+run's), and one that a nested branch declares bears that branch's declaration as a prefix (`addConstAsync`), so
+cannot be an imported constant's. -/
+private def declaresImportedSmartUnfolding (env : Environment) : Bool :=
+  env.asyncConsts.revList.any fun c => isImportedSmartUnfolding env c.constInfo.name
+
+/-- The run's own constants, newest first, that `declaresImportedSmartUnfolding` read last, with its answer: a run only
+adds constants, so the next list extends this one, and only the constants before it are read. Held, so that its
+address is not reused while compared. -/
+private builtin_initialize smartUnfoldingRef : IO.Ref (List AsyncConst × Bool) ← IO.mkRef ([], false)
+
+private unsafe def declaresImportedSmartUnfoldingCachedUnsafe (env : Environment) : BaseIO Bool := do
+  let cs := env.asyncConsts.revList
+  let (last, lastAnswer) ← smartUnfoldingRef.get
+  let rec go : List AsyncConst → Bool
+    | [] => false
+    | l@(c :: rest) =>
+      if ptrAddrUnsafe l == ptrAddrUnsafe last then lastAnswer
+      else isImportedSmartUnfolding env c.constInfo.name || go rest
+  let answer := go cs
+  smartUnfoldingRef.set (cs, answer)
+  return answer
+
+@[implemented_by declaresImportedSmartUnfoldingCachedUnsafe]
+private def declaresImportedSmartUnfoldingCached (env : Environment) : BaseIO Bool :=
+  return declaresImportedSmartUnfolding env
+
+/-- Whether the `FunInfo` of `c` that `realizeValue` realizes is the one the run would compute: `c` is imported, so
+that it is realized in the imports' environment, which agrees with the run's on what the computation reads
+(`agreesWithImports`), and the run's configuration is the realization's (`realizedHere`). A constant declared in the
+run's environment is realized in the environment right after its declaration, which later attributes can change
+(`attribute [irreducible] D` makes a parameter of type `D` no longer a proposition), and a realization in the
+imports' environment ignores the run's own attributes, so in either case the run computes the `FunInfo`, as Lean
+computes it at universe metavariables (B238). So it does where the run declares a smart-unfolding definition of an
+imported constant (`declaresImportedSmartUnfolding`, B246), and with diagnostics on, which count the computation's
+unfoldings in the run (B249). -/
+private def realizedAsHere (c : Name) : MetaM Bool := do
+  let env ← getEnv
+  unless (env.getModuleIdxFor? c).isSome && env.areRealizationsEnabledForConst c && (← realizedHere) do
+    return false
+  if (← isDiagnosticsEnabled) then return false
+  unless (← agreesWithImportsCached env (← getOptions)) do return false
+  return !(← declaresImportedSmartUnfoldingCached env)
+
+/-- The `FunInfo` of `fn`, the constant `c` at the universe arguments `ls`, which have metavariables. Lean
+computes it in the run, counted, and elaboration keeps making constants with fresh universe metavariables,
+each a miss by its own name. Leaner looks it up by `c` with its universes named by position
+(`canonLevels`), which a query at other metavariables may have answered already, and otherwise realizes it
+in the environment of `c` for no heartbeats, as Lean realizes the `FunInfo` of a constant without universe
+metavariables, and keeps it under that key too. Only where the realization computes what the run would
+(`realizedAsHere`): otherwise, as for a constant whose environment cannot realize values (a recursor of a
+local inductive type, say), `fn` is computed as Lean computes it, as it is when sharing is off. Inlined, so
+that `getFunInfoAux` does not build `k` as a closure on every query, hits included. -/
+@[inline] private def canonFunInfo (fn : Expr) (c : Name) (ls : List Level) (maxArgs? : Option Nat)
+    (k : Expr → MetaM FunInfo) : MetaM FunInfo := do
+  unless funInfoSharingEnabled && (← realizedAsHere c) do
+    return ← k fn
+  let ls ← canonLevels ls
+  let fn := mkConst c ls
+  let key ← mkInfoCacheKey fn maxArgs?
+  if let some finfo := (← get).cache.funInfo.find? key then return finfo
+  let finfo ← sharedFunInfo c ls maxArgs? (realizeValue c { c, ls, maxArgs? : FunInfoEnvCacheKey } (k fn))
+  modify fun s => { s with cache := { s.cache with funInfo := s.cache.funInfo.insert key finfo } }
+  return finfo
+
+/-- Lean's lookup, by the function itself. A hit costs what it costs in Lean (B198), and so does a miss on a
+function without universe metavariables, which takes Lean's path, keys included: naming the universes of
+every miss by position and keeping its answer under a second key as well cost a first query at universe
+parameters 6 heartbeats per universe and 8 more than Lean's, and any other first query 1 or 2 more (B208).
+Only a constant with universe metavariables, whose `FunInfo` Lean computes in the run, takes
+`canonFunInfo`. -/
+@[inline] private def checkFunInfoCache (fn : Expr) (maxArgs? : Option Nat) (k : Expr → MetaM FunInfo) : MetaM FunInfo := do
   let key ← mkInfoCacheKey fn maxArgs?
   match (← get).cache.funInfo.find? key with
   | some finfo => return finfo
@@ -80,13 +216,12 @@ private def sharedFunInfo (c : Name) (ls : List Level) (maxArgs? : Option Nat) (
         -- as well.
         if ls.any (·.hasMVar) then
           -- However, if any level mvars are present, other threads should not be able to encounter
-          -- the same `fn` and sharing would just waste time. (`canonFn` leaves none when sharing.)
-          k
-        else if funInfoSharingEnabled then
-          sharedFunInfo c ls maxArgs? (realizeValue c { c, ls, maxArgs? : FunInfoEnvCacheKey } k)
+          -- the same `fn` and sharing would just waste time. (Leaner shares `c` with its universes named
+          -- by position instead.)
+          canonFunInfo fn c ls maxArgs? k
         else
-          realizeValue c { c, ls, maxArgs? : FunInfoEnvCacheKey } k
-      | _ => k
+          realizeValue c { c, ls, maxArgs? : FunInfoEnvCacheKey } (k fn)
+      | _ => k fn
     modify fun s => { s with cache := { s.cache with funInfo := s.cache.funInfo.insert key finfo } }
     return finfo
 
@@ -120,9 +255,8 @@ private def updateHasFwdDeps (pinfo : Array ParamInfo) (backDeps : Array Nat) : 
     pinfo.modify i fun info =>
       if info.hasFwdDeps then info else { info with hasFwdDeps := true }
 
-private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo := do
-  let fn ← canonFn fn
-  checkFunInfoCache fn maxArgs? do
+private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
+  checkFunInfoCache fn maxArgs? fun fn => do
     let fnType ← inferType fn
     withAtLeastTransparency TransparencyMode.default do
       forallBoundedTelescope fnType maxArgs? fun fvars type => do

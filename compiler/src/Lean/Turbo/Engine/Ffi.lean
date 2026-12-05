@@ -12,7 +12,7 @@ public section
 /-!
 # Process primitives
 
-Thin bindings over `ffi.c`. These exist because the whole point of Lean.Turbo.Engine is
+Thin bindings over `runtime/turbo.c`. These exist because the whole point of Lean.Turbo.Engine is
 controlling *when* we fork: the parent must be quiescent (no elaboration tasks
 in flight) at fork time, which no higher-level process API lets us express.
 -/
@@ -43,7 +43,7 @@ seconds: expiry exits the server with status 124; zero means unlimited. -/
 /-- Drain and join Lean's task-manager threads and start an empty manager, with
 at most `cap` worker threads (0: Lean's usual number). Call before forking after
 this process has run tasks, with none still running; see
-`lt_reset_task_manager` in ffi.c. -/
+`lean_turbo_reset_task_manager` in `runtime/turbo.c`. -/
 @[extern "lean_turbo_reset_task_manager"] opaque resetTaskManager (cap : UInt32) : IO Unit
 
 /-- Blocking wait for any child: pid in the high 32 bits, wait status in the low 32. -/
@@ -51,6 +51,11 @@ this process has run tasks, with none still running; see
 
 /-- Non-blocking reap. High 32 bits are `0` when no child has exited. -/
 @[extern "lean_turbo_try_wait_any"] opaque tryWaitAny : IO UInt64
+
+/-- Open the FIFO at `path` for writing without blocking, and close it: its reader, if it has no other writer,
+sees the end of its input again. A FIFO with another writer or no reader, or a path that is no FIFO, is left as it
+was (`lean_turbo_kick_fifo` in `runtime/turbo.c`). -/
+@[extern "lean_turbo_kick_fifo"] opaque kickFifo (path : @& String) : IO Unit
 
 /-- `_exit(2)`: never returns, and never flushes buffers inherited from the parent. -/
 @[extern "lean_turbo_exit_now"] opaque exitNow : UInt32 → IO Unit

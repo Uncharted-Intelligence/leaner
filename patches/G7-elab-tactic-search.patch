@@ -42,7 +42,7 @@ index a996313..821ec7f 100644
      for binder in binders do
        let varUIds ← (← getBracketedBinderIds binder) |>.mapM (withFreshMacroScope ∘ MonadQuotation.addMacroScope)
 diff --git a/src/Lean/Elab/MutualDef.lean b/src/Lean/Elab/MutualDef.lean
-index 81f3d84..fc05faa 100644
+index 81f3d84..8c7d178 100644
 --- a/src/Lean/Elab/MutualDef.lean
 +++ b/src/Lean/Elab/MutualDef.lean
 @@ -2,6 +2,7 @@
@@ -66,7 +66,77 @@ index 81f3d84..fc05faa 100644
  register_builtin_option deprecated.oldSectionVars : Bool := {
    defValue := false
    descr    := "re-enable deprecated behavior of including exactly the section variables used in a declaration"
-@@ -1515,6 +1522,24 @@ private def logGoalsAccomplishedSnapshotTask (views : Array DefView)
+@@ -1195,12 +1202,15 @@ register_builtin_option warn.redundantExpose : Bool := {
+ def elabMutualDef (vars : Array Expr) (sc : Command.Scope) (views : Array DefView) : TermElabM Unit :=
+   if isExample views then
+     withoutModifyingEnv do
++      let before ← getEnv
+       -- save correct environment in info tree
+       withSaveInfoContext do
+         try
+           go
+         finally
+           reportDiag -- else wouldn't survive `withoutModifyingEnv`
++      let after ← getEnv
++      Turbo.fileExamples.modify (·.map (·.push (before, after)))
+   else
+     go
+ where
+@@ -1310,6 +1320,12 @@ this warning can be disabled with `set_option warn.classDefReducibility false`."
+       lazyAssignment := s.lazyAssignment.insert infoHole <| infoPromise.resultD default
+     }
+ 
++    -- Leaner: how the proof ended, for `Turbo.inOrderAsync`: it `finished`, or the exception in `failure` ended
++    -- it, which the task logs, or neither, when an interruption ended it, which the task drops.
++    let finished ← IO.mkRef false
++    let failure ← IO.mkRef (none : Option Exception)
++    let recordEnd (x : TermElabM Unit) : TermElabM Unit :=
++      tryCatchRuntimeEx (do x; finished.set true) fun e => do failure.set (some e); throw e
+     -- now start new thread for body elaboration, then nested thread for kernel checking
+     let cancelTk ← IO.CancelToken.new
+     let act ←
+@@ -1318,7 +1334,7 @@ this warning can be disabled with `set_option warn.classDefReducibility false`."
+       withDeprecationContextFromAttrs oldAttrs do
+       withDeclName header.declName do
+       wrapAsyncAsSnapshot (desc := s!"elaborating proof of {declId.declName}")
+-        (cancelTk? := cancelTk) fun _ => do profileitM Exception "elaboration" (← getOptions) do
++        (cancelTk? := cancelTk) fun _ => recordEnd do profileitM Exception "elaboration" (← getOptions) do
+       setEnv async.asyncEnv
+       try
+         finishElab #[header]
+@@ -1331,6 +1347,31 @@ this warning can be disabled with `set_option warn.classDefReducibility false`."
+       async.commitConst (← getEnv)
+       processDeriving #[header]
+       async.commitCheckEnv (← getEnv)
++    if ← Turbo.inOrderAsync (← getOptions) then
++      -- Leaner: `Turbo.inOrderAsync`. The task runs here, before the attributes: it elaborates the proof in a copy
++      -- of the command's state and logs the exception that ends it. An interruption, which the task drops, ends
++      -- the command when the checker made it (its deadline or a cancellation, `Turbo.interrupted`, or its stop
++      -- mode, `stoppedMessagesRef`); one that the proof's own code threw is dropped, as `lean` drops it, and the
++      -- command goes on. The proof's info trees then take the place of their hole, and its messages are the task's
++      -- snapshot, as in `lean`: they come after all of the command's own (`Command.elabCommandTopLevel`). The
++      -- attributes are charged only the heartbeats the command spent before the proof, as on the main thread.
++      let before ← IO.getNumHeartbeats
++      let tree ← Turbo.runEmulated (act ())
++      let spent := (← IO.getNumHeartbeats) - before
++      if !(← finished.get) && (← failure.get).isNone &&
++          ((← Turbo.interrupted) != 0 || (← stoppedMessagesRef.get).isSome) then
++        throwInterruptException
++      if ← infoPromise.isResolved then
++        if let some info := infoPromise.result?.get then
++          modifyInfoState fun s => { s with
++            trees := s.trees.map (·.substitute (({} : PersistentHashMap MVarId InfoTree).insert infoHole info))
++            lazyAssignment := s.lazyAssignment.erase infoHole }
++      Core.logSnapshotTask { stx? := none, task := .pure tree, cancelTk? := cancelTk }
++      withTheReader Core.Context (fun ctx => { ctx with initHeartbeats := ctx.initHeartbeats + spent }) do
++        withDeprecationContextFromAttrs view.modifiers.attrs do
++          applyAttributesAt declId.declName view.modifiers.attrs .afterTypeChecking
++          applyAttributesAt declId.declName view.modifiers.attrs .afterCompilation
++      return
+     Core.logSnapshotTask { stx? := none, task := (← BaseIO.asTask (act ())), cancelTk? := cancelTk }
+     -- Also add explicit snapshot task for showing progress of kernel checking; `addDecl` does not
+     -- do this by default
+@@ -1515,6 +1556,24 @@ private def logGoalsAccomplishedSnapshotTask (views : Array DefView)
  end Term
  namespace Command
  
@@ -91,7 +161,7 @@ index 81f3d84..fc05faa 100644
  def elabMutualDef (ds : Array Syntax) : CommandElabM Unit := do
    let opts ← getOptions
    let headerPromises ← ds.mapM fun _ => IO.Promise.new
-@@ -1543,7 +1568,8 @@ def elabMutualDef (ds : Array Syntax) : CommandElabM Unit := do
+@@ -1543,7 +1602,8 @@ def elabMutualDef (ds : Array Syntax) : CommandElabM Unit := do
            guard reusedAllHeaders
            let old ← snap.old?
            -- blocking wait, `HeadersParsedSnapshot` (and hopefully others) should be quick
@@ -101,7 +171,7 @@ index 81f3d84..fc05faa 100644
            let oldParsed ← old.defs[i]?
            guard <| fullHeaderRef.eqWithInfoAndTraceReuse opts oldParsed.fullHeaderRef
            -- no syntax guard to store, we already did the necessary checks
-@@ -1559,16 +1585,46 @@ def elabMutualDef (ds : Array Syntax) : CommandElabM Unit := do
+@@ -1559,16 +1619,46 @@ def elabMutualDef (ds : Array Syntax) : CommandElabM Unit := do
        }
        reusedAllHeaders := reusedAllHeaders && view.headerSnap?.any (·.old?.isSome)
      views := views.push view
@@ -260,7 +330,7 @@ index 3c1a7aa..e56babf 100644
        else
          pure (none, false)
 diff --git a/src/Lean/Meta/LazyDiscrTree.lean b/src/Lean/Meta/LazyDiscrTree.lean
-index 54e08e1..dcf9696 100644
+index 54e08e1..efd271f 100644
 --- a/src/Lean/Meta/LazyDiscrTree.lean
 +++ b/src/Lean/Meta/LazyDiscrTree.lean
 @@ -2,6 +2,7 @@
@@ -280,8 +350,148 @@ index 54e08e1..dcf9696 100644
                let mdata := env.header.moduleData[start]!
                let tree ← loadImportedModule cctx env act d cacheRef tree mname mdata
                go d cacheRef tree (start+1) stop
+@@ -1046,6 +1047,90 @@ def createTreeCtx (ctx : Core.Context) : Core.Context := {
+     diag := getDiag ctx.options
+   }
+ 
++/-! Leaner: import trees in a process that checks many requests. -/
++
++/-- Leaner: set by a process that checks many independent requests against one environment (`lean --turbo`). Lean
++keeps the import tree of `exact?` and `rw?` in a process-global ref, built at the first search and expanded lazily by
++every later search under that search's own settings; in such a process `searchRefs` keeps one request's settings out
++of the tree another request searches. -/
++builtin_initialize sharedImportTreesRef : IO.Ref Bool ← IO.mkRef false
++
++/-- Leaner: whether this process's import trees serve many requests (`sharedImportTreesRef`). -/
++def sharedImportTrees : BaseIO Bool := sharedImportTreesRef.get
++
++/-- Leaner: declares that this process's import trees serve many requests (`sharedImportTreesRef`). -/
++def setSharedImportTrees (on : Bool) : BaseIO Unit := sharedImportTreesRef.set on
++
++/-- Leaner: the bits of a configuration key (`Config.toKey`) that `whnfCore` and unfolding read: `isDefEqStuckEx` (7),
++`iota`, `beta`, `zeta`, `zetaDelta` (12–15), `etaStruct` (17–18), `proj` (19–20), `zetaHave` (21), `zetaUnused` (22) and
++`canUnfoldPredicateConfig` (23). The transparency is the search's own, reducible, and the approximation flags, which
++the elaborator sets, are unification's. -/
++def searchConfigBits (key : UInt64) : UInt64 := key &&& 0xFEF080
++
++/-- Leaner: what the keys of an import tree depend on besides the imported declarations themselves. Building a tree and
++expanding its lazy entries reduce each lemma's statement with `whnfCore` and reducible unfolding, so a key depends on
++the reducibility and class attributes of imported declarations, which a request may change (`attribute [local
++irreducible] f`, `seal f`, a scoped attribute that `open` brings in, `attribute [class] S`), and on the options and
++configuration fields that reduction reads. The recursion limit is left out: Mathlib's whole tree builds without a
++failure at `maxRecDepth 64`. -/
++structure SearchContext where
++  /-- The imported declarations whose reducibility this environment changed, with their status, sorted by name. -/
++  reducibility : Array (Name × ReducibilityStatus) := #[]
++  /-- The imported declarations this environment made classes or gave output parameters, sorted. -/
++  classes : Array Name := #[]
++  smartUnfolding : Bool := smartUnfolding.defValue
++  reducibleClassField : Bool := backward.whnf.reducibleClassField.defValue
++  config : UInt64 := searchConfigBits (Config.toConfigWithKey {}).key
++  /-- A custom unfolding predicate is a function: no two contexts that have one are known to agree. -/
++  custom : Bool := false
++  deriving BEq, Inhabited
++
++/-- Leaner: the context of a search (`SearchContext`), or `none` for the imports' own, in which the engine builds its
++shared trees and in which any request finds in them what a tree of its own would give it. -/
++def searchContext? : MetaM (Option SearchContext) := do
++  let env ← getEnv
++  let imported (n : Name) := (env.getModuleIdxFor? n).isSome
++  let reducibility : Array (Name × ReducibilityStatus) :=
++    SMap.foldStage2 (fun acc n s => if imported n then acc.push (n, s) else acc) #[]
++      (reducibilityExtraExt.getState env)
++  let classState := classExtension.getState env
++  let classes : Array Name :=
++    SMap.foldStage2 (fun acc n _ => if imported n then acc.push n else acc) #[] classState.outParamMap
++  let classes : Array Name := SMap.foldStage2 (fun acc n _ => if imported n && !acc.contains n then acc.push n else acc)
++    classes classState.outLevelParamMap
++  let opts ← getOptions
++  let ctx ← read
++  let context : SearchContext := {
++    reducibility := reducibility.qsort (fun a b => Name.quickLt a.1 b.1)
++    classes := classes.qsort Name.quickLt
++    smartUnfolding := smartUnfolding.get opts
++    reducibleClassField := backward.whnf.reducibleClassField.get opts
++    config := searchConfigBits ctx.configKey
++    custom := ctx.hasCustomCanUnfoldPredicate }
++  return if context == {} then none else some context
++
++/-- Leaner: an import tree and its dropped entries, for searches in one context other than the imports' own. -/
++structure ContextTrees (α : Type) where
++  context : SearchContext
++  tree : IO.Ref (Option (LazyDiscrTree α))
++  dropped : IO.Ref (Option (Array α))
++
++/-- Leaner: the import tree and dropped-entries refs a search uses, given its tactic's process-global ones and a slot
++for other contexts. Outside a process that serves many requests, or in the imports' own context, those are the
++process-global ones, as in Lean. In another context they are the slot's, made anew (and so built by the search, as Lean
++builds a file's tree at its first search) unless the slot holds that context already: a tree that only searches in one
++context ever built and expanded is the tree a fresh search in that context builds. -/
++def searchRefs (tree : IO.Ref (Option (LazyDiscrTree α))) (dropped : IO.Ref (Option (Array α)))
++    (slot : IO.Ref (Option (ContextTrees α))) :
++    MetaM (IO.Ref (Option (LazyDiscrTree α)) × IO.Ref (Option (Array α))) := do
++  unless ← sharedImportTrees do return (tree, dropped)
++  let some context ← searchContext? | return (tree, dropped)
++  if let some s ← slot.get then
++    if s.context == context && !context.custom then return (s.tree, s.dropped)
++  let s : ContextTrees α := { context, tree := ← IO.mkRef none, dropped := ← IO.mkRef none }
++  slot.set (some s)
++  return (s.tree, s.dropped)
++
+ def findImportMatches
+       (ref : IO.Ref (Option (LazyDiscrTree α)))
+       (addEntry : Name → AsyncConstantInfo → MetaM (Array (InitEntry α)))
+@@ -1057,22 +1142,32 @@ def findImportMatches
+   let ngen ← getNGen
+   let (cNGen, ngen) := ngen.mkChild
+   setNGen ngen
+-  let importTree ← (←ref.get).getDM $ do
+-    profileitM Exception  "lazy discriminator import initialization" (←getOptions) $ do
+-      let t ← createImportedDiscrTree (createTreeCtx cctx) cNGen (←getEnv) addEntry
+-                (constantsPerTask := constantsPerTask)
+-      -- If a reference is provided, extract and append dropped entries
+-      if let some droppedRef := droppedEntriesRef then
+-        let (extracted, t) ← extractKeys t droppedKeys
+-        -- Append to existing dropped entries (e.g., from module tree)
+-        let existing := (← droppedRef.get).getD #[]
+-        droppedRef.set (some (existing ++ extracted))
+-        pure t
+-      else
+-        dropKeys t droppedKeys
+-  let (importCandidates, importTree) ← importTree.getMatch ty
+-  ref.set (some importTree)
+-  pure importCandidates
++  let search : MetaM (MatchResult α) := do
++    let importTree ← (←ref.get).getDM $ do
++      profileitM Exception  "lazy discriminator import initialization" (←getOptions) $ do
++        let t ← createImportedDiscrTree (createTreeCtx cctx) cNGen (←getEnv) addEntry
++                  (constantsPerTask := constantsPerTask)
++        -- If a reference is provided, extract and append dropped entries
++        if let some droppedRef := droppedEntriesRef then
++          let (extracted, t) ← extractKeys t droppedKeys
++          -- Append to existing dropped entries (e.g., from module tree)
++          let existing := (← droppedRef.get).getD #[]
++          droppedRef.set (some (existing ++ extracted))
++          pure t
++        else
++          dropKeys t droppedKeys
++    let (importCandidates, importTree) ← importTree.getMatch ty
++    ref.set (some importTree)
++    pure importCandidates
++  unless ← sharedImportTrees do return ← search
++  /- Leaner: a process that serves many requests keeps the tree, and the nodes searches expand in it, for the searches
++  of later requests, which find them for no heartbeats. So building and expanding it costs none either, and
++  `maxHeartbeats` does not stop it: a request's heartbeats, and the candidates a search with a heartbeat threshold
++  tries, do not depend on the requests before it (as `Environment.realizeValue` keeps a realization's heartbeats from
++  depending on which thread made it first). -/
++  let start ← IO.getNumHeartbeats
++  try withTheReader Core.Context (fun ctx => { ctx with maxHeartbeats := 0 }) search
++  finally IO.setNumHeartbeats start
+ 
+ /--
+ A discriminator tree for the current module's declarations only.
 diff --git a/src/Lean/Meta/Tactic/LibrarySearch.lean b/src/Lean/Meta/Tactic/LibrarySearch.lean
-index 2296198..052cb30 100644
+index 2296198..b912294 100644
 --- a/src/Lean/Meta/Tactic/LibrarySearch.lean
 +++ b/src/Lean/Meta/Tactic/LibrarySearch.lean
 @@ -2,6 +2,7 @@
@@ -336,7 +546,7 @@ index 2296198..052cb30 100644
  
  /--
  A "modifier" for a declaration.
-@@ -182,6 +191,18 @@ private def constantsPerImportTask : Nat := 6500
+@@ -182,9 +191,33 @@ private def constantsPerImportTask : Nat := 6500
  private builtin_initialize starLemmasExt : IO.Ref (Option (Array (Name × DeclMod))) ←
    IO.mkRef .none
  
@@ -352,10 +562,49 @@ index 2296198..052cb30 100644
 +  ext.set tree?
 +  starLemmasExt.set starLemmas?
 +
++/-- Leaner: the import tree and star-indexed lemmas of searches in another context than the imports' own, in a process
++whose import trees serve many requests (`LazyDiscrTree.searchRefs`). -/
++private builtin_initialize contextTrees : IO.Ref (Option (LazyDiscrTree.ContextTrees (Name × DeclMod))) ←
++  IO.mkRef .none
++
  /-- Create function for finding relevant declarations.
      Also captures dropped entries in starLemmasExt for fallback search. -/
  def libSearchFindDecls (ty : Expr) : MetaM (Array (Name × DeclMod)) := do
-@@ -262,6 +283,25 @@ context for that goal, and the name and orientation of a rule to try using with
++  if ← LazyDiscrTree.sharedImportTrees then
++    -- Leaner: the search's context picks the tree, and this module's star-indexed lemmas, which Lean adds to the
++    -- process-global list at every search, are left out of it: `getStarLemmas` adds them for the search.
++    let (tree, stars) ← LazyDiscrTree.searchRefs ext starLemmasExt contextTrees
++    let moduleTreeRef ← LazyDiscrTree.createModuleTreeRef addImport droppedKeys
++    return ← LazyDiscrTree.findMatchesExt moduleTreeRef tree addImport droppedKeys constantsPerImportTask (some stars)
++      (fun _ v => v) ty
+   let droppedRef := starLemmasExt
+   findMatches ext addImport
+       (droppedKeys := droppedKeys)
+@@ -194,14 +227,20 @@ def libSearchFindDecls (ty : Expr) : MetaM (Array (Name × DeclMod)) := do
+ 
+ /-- Get star-indexed lemmas (lazily computed during tree initialization). -/
+ def getStarLemmas : MetaM (Array (Name × DeclMod)) := do
+-  let ref := starLemmasExt
+-  match ←ref.get with
+-  | some lemmas => return lemmas
++  let shared ← LazyDiscrTree.sharedImportTrees
++  let ref ← if shared then pure (← LazyDiscrTree.searchRefs ext starLemmasExt contextTrees).2 else pure starLemmasExt
++  let lemmas ← match ←ref.get with
++  | some lemmas => pure lemmas
+   | none =>
+     -- If star lemmas aren't cached yet, trigger tree initialization by searching for a dummy type
+     -- This will populate starLemmasExt as a side effect
+     let _ ← libSearchFindDecls (mkConst ``True)
+     pure ((←ref.get).getD #[])
++  if !shared then return lemmas
++  -- Leaner: the imports' star-indexed lemmas, then this module's own.
++  let moduleStars ← IO.mkRef none
++  discard <| LazyDiscrTree.createModuleTreeRef addImport droppedKeys (some moduleStars)
++  return lemmas ++ (← moduleStars.get).getD #[]
+ 
+ /--
+ Return an action that returns true when the remaining heartbeats is less
+@@ -262,6 +301,30 @@ context for that goal, and the name and orientation of a rule to try using with
  -/
  @[reducible, expose] def Candidate :=  (MVarId × MetavarContext) × (Name × DeclMod)
  
@@ -367,6 +616,11 @@ index 2296198..052cb30 100644
 +register_builtin_option librarySearch.shard : Nat := {
 +  defValue := 0
 +  descr := "which of the `librarySearch.shards` shards of candidate lemmas this search tries"
++}
++
++register_builtin_option librarySearch.hypothesesFirst : Bool := {
++  defValue := false
++  descr := "try first the star-indexed lemmas whose explicit hypotheses are headed by the same constants as the goal's local hypotheses; off, they are tried in Lean's order, and the search reports the lemma Lean reports"
 +}
 +
 +/-- With `librarySearch.shards` above one, the candidates whose lemma falls in this search's
@@ -381,7 +635,7 @@ index 2296198..052cb30 100644
  /--
  Run `searchFn` on both the goal and `symm` applied to the goal.
  -/
-@@ -309,9 +349,9 @@ private def librarySearchLemma (cfg : ApplyConfig) (act : List MVarId → MetaM
+@@ -309,9 +372,9 @@ private def librarySearchLemma (cfg : ApplyConfig) (act : List MVarId → MetaM
    withTraceNode `Tactic.librarySearch (fun _ => return m!"trying {name}{ppMod mod} ") do
      setMCtx mctx
      let lem ← mkLibrarySearchLemma name mod
@@ -393,7 +647,7 @@ index 2296198..052cb30 100644
      catch _ =>
        if ← allowFailure goal then
          pure newGoals
-@@ -351,6 +391,43 @@ def tryOnEach
+@@ -351,6 +414,45 @@ def tryOnEach
        a := a.push (remaining, ctx)
    return (.some a)
  
@@ -406,12 +660,14 @@ index 2296198..052cb30 100644
 +/--
 +The star-indexed lemmas, those whose conclusion is a variable or an equation between variables, are
 +thousands, tried in the order they were imported, and none of them is matched to the goal by the
-+discrimination tree. This puts first the lemmas whose explicit hypotheses are headed by the same
-+constants as the goal's local hypotheses (`a ≠ 0` and `a * b = a * c` for `mul_left_cancel₀`), by
-+the number of such hypotheses, keeping the import order among equals. Every lemma is still tried;
-+only the order in which a passing search meets its lemma changes.
++discrimination tree. With `librarySearch.hypothesesFirst`, this puts first the lemmas whose explicit
++hypotheses are headed by the same constants as the goal's local hypotheses (`a ≠ 0` and
++`a * b = a * c` for `mul_left_cancel₀`), by the number of such hypotheses, keeping the import order
++among equals. Every lemma is still tried; only the order in which a passing search meets its lemma
++changes, and so which lemma it reports: off by default, so that a search reports what Lean reports.
 +-/
-+private def orderByHypotheses (goal : MVarId) (cands : Array Candidate) : MetaM (Array Candidate) :=
++private def orderByHypotheses (goal : MVarId) (cands : Array Candidate) : MetaM (Array Candidate) := do
++  unless librarySearch.hypothesesFirst.get (← getOptions) do return cands
 +  goal.withContext do
 +    let mut heads : NameSet := {}
 +    for h in ← getLocalHyps do
@@ -437,7 +693,7 @@ index 2296198..052cb30 100644
  private def librarySearch' (goal : MVarId)
      (tactic : List MVarId → MetaM (List MVarId))
      (allowFailure : MVarId → MetaM Bool)
-@@ -367,7 +444,7 @@ private def librarySearch' (goal : MVarId)
+@@ -367,7 +469,7 @@ private def librarySearch' (goal : MVarId)
            abortSpeculation
          librarySearchLemma cfg tactic allowFailure cand
      -- First pass: search with droppedKeys (excludes star-indexed lemmas)
@@ -446,7 +702,7 @@ index 2296198..052cb30 100644
      match ← tryOnEach act candidates collectAll with
      | none => return none  -- Found a complete solution (only when collectAll = false)
      | some results =>
-@@ -384,7 +461,8 @@ private def librarySearch' (goal : MVarId)
+@@ -384,7 +486,8 @@ private def librarySearch' (goal : MVarId)
        let starLemmas ← getStarLemmas
        if starLemmas.isEmpty then return some results
        let mctx ← getMCtx
@@ -457,7 +713,7 @@ index 2296198..052cb30 100644
        | none => return none  -- Found complete solution from star lemmas
        | some starResults => return some (results ++ starResults)
 diff --git a/src/Lean/Meta/Tactic/Rewrites.lean b/src/Lean/Meta/Tactic/Rewrites.lean
-index e0d86f6..5cf23f2 100644
+index e0d86f6..01913ab 100644
 --- a/src/Lean/Meta/Tactic/Rewrites.lean
 +++ b/src/Lean/Meta/Tactic/Rewrites.lean
 @@ -2,6 +2,7 @@
@@ -482,11 +738,37 @@ index e0d86f6..5cf23f2 100644
  /--
  The maximum number of constants an individual task may perform.
  
+@@ -115,12 +123,23 @@ def incPrio : Nat → Name × RwDirection → Name × Bool × Nat
+   | .forward => (nm, false, 2 * q)
+   | .backward => (nm, true, q)
+ 
++/-- Leaner: the import tree of searches in another context than the imports' own, in a process whose import trees
++serve many requests (`LazyDiscrTree.searchRefs`). -/
++private builtin_initialize contextTrees : IO.Ref (Option (LazyDiscrTree.ContextTrees (Name × RwDirection))) ←
++  IO.mkRef .none
++
++/-- Leaner: `rw?` keeps no dropped entries; `searchRefs` takes a ref for them all the same. -/
++private builtin_initialize noDropped : IO.Ref (Option (Array (Name × RwDirection))) ← IO.mkRef .none
++
+ /-- Create function for finding relevant declarations. -/
+ def rwFindDecls (moduleRef : LazyDiscrTree.ModuleDiscrTreeRef (Name × RwDirection)) : Expr → MetaM (Array (Name × Bool × Nat)) :=
+-  LazyDiscrTree.findMatchesExt moduleRef ext addImport
++  fun ty => do
++  -- Leaner: the search's context picks the tree.
++  let (tree, _) ← LazyDiscrTree.searchRefs ext noDropped contextTrees
++  LazyDiscrTree.findMatchesExt moduleRef tree addImport
+       (droppedKeys := droppedKeys)
+       (constantsPerTask := constantsPerImportTask)
+-      (adjustResult := incPrio)
++      (adjustResult := incPrio) (ty := ty)
+ 
+ /-- Data structure recording a potential rewrite to report from the `rw?` tactic. -/
+ structure RewriteResult where
 diff --git a/src/Lean/Meta/Tactic/SolveByElim.lean b/src/Lean/Meta/Tactic/SolveByElim.lean
-index 0eb142e..a655967 100644
+index 0eb142e..e4e8fd3 100644
 --- a/src/Lean/Meta/Tactic/SolveByElim.lean
 +++ b/src/Lean/Meta/Tactic/SolveByElim.lean
-@@ -2,12 +2,15 @@
+@@ -2,17 +2,21 @@
  Copyright (c) 2021 Kim Morrison. All rights reserved.
  Released under Apache 2.0 license as described in the file LICENSE.
  Authors: Kim Morrison, David Renshaw
@@ -502,7 +784,13 @@ index 0eb142e..a655967 100644
  public import Lean.Meta.Tactic.Backtrack
  public import Lean.Meta.Tactic.Constructor
  public import Lean.Meta.Tactic.Repeat
-@@ -61,7 +64,11 @@ def applyTactics (cfg : ApplyConfig := {}) (transparency : TransparencyMode := .
+ public import Lean.Meta.Tactic.Symm
+ public import Lean.Elab.Term
++import Lean.Util.CollectLevelMVars
+ 
+ public section
+ 
+@@ -61,7 +65,11 @@ def applyTactics (cfg : ApplyConfig := {}) (transparency : TransparencyMode := .
          -- `Lean.Elab.Term.synthesizeSyntheticMVarsNoPostponing`.
          -- It seems we can't reuse that machinery down here in `MetaM`,
          -- so we just settle for trying to close each subgoal using `inferInstance`.
@@ -515,55 +803,254 @@ index 0eb142e..a655967 100644
  
  /--
  `applyFirst lemmas goal` applies the first of the `lemmas`
-@@ -218,6 +225,67 @@ def elabContextLemmas (cfg : SolveByElimConfig) (g : MVarId)
+@@ -218,6 +226,266 @@ def elabContextLemmas (cfg : SolveByElimConfig) (g : MVarId)
      MetaM (List Expr) := do
    g.withContext (Elab.Term.TermElabM.run' do pure ((← ctx cfg) ++ (← lemmas.mapM id)))
  
 +/--
 +What `solveByElim` applies at the goals of one local context, elaborated once rather than at every
-+node of the search: each lemma with its metavariables abstracted, to be opened at a goal with fresh
-+ones as a new elaboration would create them, or `none` for a lemma that has to be elaborated at
-+every goal, and the hypotheses when they mention no metavariable.
++node of the search: the lemmas with their metavariables abstracted, to be opened at a goal with fresh
++ones as a new elaboration would create them, or `none` when they have to be elaborated at every goal,
++together as Lean elaborates them (`servable`), the hypotheses when they mention no metavariable and
++gathering them left the state as it was, and the heartbeats elaborating them took, which a goal served
++from them is charged, as Lean elaborates them at every goal.
 +-/
 +structure ContextLemmas where
-+  lemmas : Array (Option AbstractMVarsResult)
++  lemmas : Option (Array AbstractMVarsResult)
 +  hyps : Option (List Expr)
++  work : Nat
++  /-- The context's declarations they were elaborated under (`contextDecls?`). -/
++  decls : Array Expr
 +
 +/-- The lemma sets of one `solveByElim` run, by the free variables of their local contexts. -/
 +abbrev ContextCache := IO.Ref (Array (Array FVarId × ContextLemmas))
 +
-+/-- A lemma whose metavariables are all natural is abstracted; a synthetic one keeps its kind only
-+when elaborated again. -/
-+private def prepareLemma (e : Expr) : MetaM (Option AbstractMVarsResult) := do
++/-- Whether `LEANER_DISABLE_SOLVE_BY_ELIM_CACHE` is set: the lemmas are then elaborated at every goal, as
++Lean does, for comparing with it. -/
++builtin_initialize contextCacheDisabled : Bool ← return (← IO.getEnv "LEANER_DISABLE_SOLVE_BY_ELIM_CACHE").isSome
++
++/-- The types and the values of the local context's declarations with the assignments of the moment
++substituted: what elaborating the lemmas and the hypotheses reads of the context besides its free
++variables. `none` when one of them still has a metavariable: the search can assign it, and a restore
++undo the assignment, so the lemmas of such a context are elaborated at every goal, as Lean does. Not
++charged: Lean does not compute it. -/
++private def contextDecls? : MetaM (Option (Array Expr)) := withoutHeartbeats do
++  let mctx ← getMCtx
++  let mut decls := #[]
++  for d in ← getLCtx do
++    let type := (instantiateMVarsCore mctx d.type).1
++    if type.hasMVar then return none
++    decls := decls.push type
++    if let some value := d.value? then
++      let value := (instantiateMVarsCore mctx value).1
++      if value.hasMVar then return none
++      decls := decls.push value
++  return some decls
++
++/-- Whether `e`, with the assignments of the moment, mentions a metavariable or a universe metavariable that
++`before` declares, itself or through the type or the delayed assignment of a metavariable it mentions, as
++`abstractMVars` visits them: the elaboration of `baz ?w` gives a term that mentions the goal's `?w`. Reads the
++assignments without compressing them. -/
++private partial def mentionsOlderMVars (before : MetavarContext) (todo : List Expr) (seen : MVarIdSet) : MetaM Bool := do
++  match todo with
++  | [] => return false
++  | e :: todo =>
++    let e := (instantiateMVarsCore (← getMCtx) e).1
++    if e.hasLevelMVar && (collectLevelMVars {} e).result.any (before.findLevelDepth? · |>.isSome) then return true
++    let mut todo := todo
++    let mut seen := seen
++    for m in (e.collectMVars {}).result do
++      if before.decls.contains m then return true
++      unless seen.contains m do
++        seen := seen.insert m
++        todo := (← m.getType) :: todo
++        if let some d ← getDelayedMVarAssignment? m then todo := mkMVar d.mvarIdPending :: todo
++    mentionsOlderMVars before todo seen
++
++/-- The keys of the entries of `n`, appended to `acc`. -/
++private partial def nodeKeys {α β : Type} (n : PersistentHashMap.Node α β) (acc : Array α) : Array α :=
++  match n with
++  | .entries es => es.foldl (init := acc) fun acc e => match e with
++    | .entry k _ => acc.push k
++    | .ref n => nodeKeys n acc
++    | .null => acc
++  | .collision ks _ _ => acc ++ ks
++
++private unsafe def changedKeysUnsafe {α β : Type} (a b : PersistentHashMap.Node α β) (acc : Array α) : Array α :=
++  if ptrAddrUnsafe a == ptrAddrUnsafe b then acc else
++  match a, b with
++  | .entries as, .entries bs => Id.run do
++    let mut acc := acc
++    for h : i in [0:bs.size] do
++      let eb := bs[i]
++      let ea := as.getD i .null
++      unless ptrAddrUnsafe ea == ptrAddrUnsafe eb do
++        acc := match ea, eb with
++          | .ref na, .ref nb => changedKeysUnsafe na nb acc
++          | _, .ref nb => nodeKeys nb acc
++          | _, .entry k _ => acc.push k
++          | _, .null => acc
++    return acc
++  | _, b => nodeKeys b acc
++
++/-- The keys of `b`'s entries that `a` does not hold as the same objects, appended to `acc`. When `b` was made from
++`a` by insertions while something held `a`, these are the keys inserted since, and a few more: an insertion copies
++the nodes on its path and shares the others. Every key of `b` where nodes cannot be compared. -/
++@[implemented_by changedKeysUnsafe]
++private def changedKeys {α β : Type} (_a b : PersistentHashMap.Node α β) (acc : Array α) : Array α :=
++  nodeKeys b acc
++
++/-- Whether elaborating from `before` to `now` assigned (or delayed-assigned) a metavariable, or assigned a universe
++metavariable, that `before` declares and leaves unassigned. Elaborating `(baz _ : Q ?w)` assigns the goal's
++`?w := ?b`, and the lemma, `baz ?b`, then mentions no metavariable of `before`; served at the goals after with a
++fresh `?b`, it would leave `?w` bound to the first. -/
++private def assignsOlderMVars (before now : MetavarContext) : Bool :=
++  let unassigned (m : MVarId) : Bool :=
++    before.decls.contains m && !before.eAssignment.contains m && !before.dAssignment.contains m
++  (changedKeys before.eAssignment.root now.eAssignment.root #[]).any unassigned ||
++  (changedKeys before.dAssignment.root now.dAssignment.root #[]).any unassigned ||
++  (changedKeys before.lAssignment.root now.lAssignment.root #[]).any fun l =>
++    before.lDecls.contains l && !before.lAssignment.contains l
++
++/-- A lemma whose metavariables are all natural and were all created by its elaboration (none of them
++declared in `before`, the metavariable context it was elaborated from, once its assignments are
++substituted), and whose elaboration assigned none that `before` declares, is abstracted. A synthetic one
++keeps its kind only when elaborated again, and one that was there before, such as a goal named by `?x`,
++stays the one metavariable it is and keeps the assignment of the moment, so such a lemma is elaborated at
++every goal. -/
++private def prepareLemma (before : MetavarContext) (e : Expr) : MetaM (Option AbstractMVarsResult) := do
++  if assignsOlderMVars before (← getMCtx) then return none
++  if ← mentionsOlderMVars before [e] {} then return none
 +  let e ← instantiateMVars e
 +  unless (← (← getMVars e).allM fun m => return (← m.getKind).isNatural) do return none
 +  return some (← abstractMVars e)
 +
++/-- Runs `x`, which prepares what elaboration gave for the goals after, without charging it, and puts the
++metavariable context and the name generator back as they were: Lean does none of it, and the goal whose
++elaboration is prepared goes on in the state the elaboration left, as in Lean. What `x` returns mentions
++none of the metavariables it makes. -/
++private def aside (x : MetaM α) : MetaM α := withoutHeartbeats do
++  let mctx ← getMCtx
++  let ngen ← getNGen
++  try x
++  finally
++    setMCtx mctx
++    setNGen ngen
++
++/-- What elaborating lemmas can leave besides their terms, which a restore takes back
++(`Core.SavedState.restore`, `Meta.SavedState.restore`): the environment (a `match` adds its matcher), the
++messages (a deprecation warning), the info trees, the snapshot tasks, and the Meta state's postponed universe
++constraints and zeta-delta set. -/
++private structure ElabEffects where
++  env : Environment
++  messages : MessageLog
++  infoState : Elab.InfoState
++  snapshotTasks : Array (Language.SnapshotTask Language.SnapshotTree)
++  postponed : PersistentArray PostponedEntry
++  zetaDeltaFVarIds : FVarIdSet
++
++private def elabEffects : MetaM ElabEffects := do
++  let core ← getThe Core.State
++  let s ← get
++  return { env := core.env, messages := core.messages, infoState := core.infoState,
++           snapshotTasks := core.snapshotTasks, postponed := s.postponed, zetaDeltaFVarIds := s.zetaDeltaFVarIds }
++
++private unsafe def sameEffectObjectsUnsafe (a b : @& ElabEffects) : Bool :=
++  ptrEq a.env b.env && ptrEq a.messages b.messages && ptrEq a.infoState b.infoState &&
++    ptrEq a.snapshotTasks b.snapshotTasks && ptrEq a.postponed b.postponed && ptrEq a.zetaDeltaFVarIds b.zetaDeltaFVarIds
++
++@[implemented_by sameEffectObjectsUnsafe]
++private def sameEffectObjects (_a _b : @& ElabEffects) : Bool := false
++
++/-- Whether the memos key `a` and `b` as one environment (Leaner, `library/used_constants.cpp`): the same
++object, or two that differ only in the extra module uses recorded in a checked run, which only `shake` reads. -/
++@[extern "lean_turbo_same_memo_env"]
++private opaque sameMemoEnv (a b : @& Environment) : Bool
++
++/-- Whether an elaboration that started at `before` left the state as it was, but for its terms and the
++metavariables they hold. One that did not is done at every goal, as Lean does: a search that fails is
++undone (`<|>` restores the state), and a goal served from the cache after that, in the `exfalso` retry or a
++library search's next candidate, would lack what the restore took back. In a checked run an extra module
++use recorded meanwhile does not count. The options are read first: the bootstrap compiler interprets this
++file, and has none of the memo's natives. Not charged: Lean does not compute it. -/
++private def keepsEffects (before : ElabEffects) : MetaM Bool := withoutHeartbeats do
++  let now ← elabEffects
++  if sameEffectObjects before now then return true
++  unless (← getOptions).get `synthInstance.sharedScope (0 : Nat) != 0 do return false
++  return sameEffectObjects { before with env := now.env } now && sameMemoEnv before.env now.env
++
++/-- Whether the elaborations so far in this `TermElabM.run'` left no synthetic metavariable to synthesize and no
++pending one: nothing that the elaboration of a later lemma could synthesize, with default instances, on their behalf
++(`match`, `calc`, an application whose type is an output parameter, field notation on a metavariable's type). -/
++private def nothingPending : TermElabM Bool := do
++  let s ← get
++  return s.syntheticMVars.isEmpty && s.pendingMVars.isEmpty
++
++/-- Elaborates the hypotheses and the lemmas at `g` as Lean does (`elabContextLemmas`), and prepares them for
++the goals after: returns what the goals after are served, and for `g` what elaboration gave. Preparing is not
++charged and leaves the state as elaboration left it (`aside`), so the search goes on at `g` as in Lean, and
++`work` is what elaborating them took, which Lean spends at every goal. The goals after are served only when
++every lemma is kept (`prepareLemma`, `keepsEffects`) and no elaboration, the hypotheses' included, left anything
++pending: Lean elaborates them all in one `TermElabM.run'` at every goal, where a later lemma can default or resume
++what an earlier one left (B247), so otherwise every goal does that. -/
 +private def prepareContextLemmas (cfg : SolveByElimConfig) (g : MVarId)
-+    (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr)) :
-+    MetaM ContextLemmas := g.withContext <| Elab.Term.TermElabM.run' do
-+  let hyps ← (← ctx cfg).mapM instantiateMVars
-+  let lemmas ← lemmas.toArray.mapM fun l => do prepareLemma (← l)
-+  return { lemmas, hyps := if hyps.any (·.hasMVar) then none else some hyps }
++    (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr))
++    (decls : Array Expr) : MetaM (ContextLemmas × List Expr) := do
++  let start ← IO.getNumHeartbeats
++  let (hyps, kept, es, prepared) ← g.withContext <| Elab.Term.TermElabM.run' do
++    let effects ← withoutHeartbeats elabEffects
++    let hyps ← ctx cfg
++    let mut quiet ← withoutHeartbeats nothingPending
++    let kept ← if (← keepsEffects effects) then aside (some <$> hyps.mapM instantiateMVars) else pure none
++    let mut es := #[]
++    let mut prepared := #[]
++    for l in lemmas do
++      let before ← getMCtx
++      let effects ← withoutHeartbeats elabEffects
++      let e ← l
++      es := es.push e
++      quiet := quiet && (← withoutHeartbeats nothingPending)
++      if quiet then
++        prepared := prepared.push (← if (← keepsEffects effects) then aside (prepareLemma before e) else pure none)
++    return (hyps, kept, es, if quiet then prepared.mapM id else none)
++  let work := (← IO.getNumHeartbeats) - start
++  return ({ lemmas := prepared, hyps := kept.bind fun hyps => if hyps.any (·.hasMVar) then none else some hyps,
++            work, decls }, hyps ++ es.toList)
 +
 +/-- The lemmas and hypotheses to apply at `g`: those prepared for its local context, or prepared
-+now. Keyed by the context's free variables, which are unique to their declarations in a run. -/
++now. Keyed by the context's free variables, and kept only while its declarations instantiate to what
++they were prepared under (`contextDecls?`): a free variable can be retyped (`replaceLocalDeclDefEq`),
++and the assignments in the declarations can change. With info trees on, as in a plain `lean` run, every
++elaboration leaves an info node and no lemma would be kept (`keepsEffects`): the lemmas are then
++elaborated at every goal, as Lean does. So they are without a shared scope (`synthInstance.sharedScope`):
++the checker's second elaboration of a candidate that the charges below pushed over its budget erases it, to do
++what Lean does (B248), and so does a run without shared instances. The options are read first, as in
++`keepsEffects`. -/
 +private def contextLemmas (cache : ContextCache) (cfg : SolveByElimConfig) (g : MVarId)
 +    (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr)) :
 +    MetaM (List Expr) := g.withContext do
++  if (← getOptions).get `synthInstance.sharedScope (0 : Nat) == 0 then return ← elabContextLemmas cfg g lemmas ctx
++  if (← getThe Core.State).infoState.enabled then return ← elabContextLemmas cfg g lemmas ctx
++  let some decls ← contextDecls? | elabContextLemmas cfg g lemmas ctx
++  let start ← IO.getNumHeartbeats
 +  let key := (← getLCtx).getFVarIds
-+  let prepared ← match (← cache.get).find? (·.1 == key) with
-+    | some (_, prepared) => pure prepared
-+    | none =>
-+      let prepared ← prepareContextLemmas cfg g lemmas ctx
-+      cache.modify (·.push (key, prepared))
-+      pure prepared
++  let same (p : ContextLemmas) : Bool :=
++    p.decls.size == decls.size && (p.decls.zip decls).all fun (a, b) => a.equal b
++  let some (_, prepared) := (← cache.get).find? (fun (k, p) => k == key && same p) | do
++    -- The goal that prepares them gets what elaborating them gave, as in Lean, which elaborates them once there.
++    let (prepared, es) ← prepareContextLemmas cfg g lemmas ctx decls
++    cache.modify fun c => (c.filter (·.1 != key)).push (key, prepared)
++    return es
++  let some kept := prepared.lemmas | elabContextLemmas cfg g lemmas ctx
 +  let hyps ← match prepared.hyps with
 +    | some hyps => pure hyps
 +    | none => Elab.Term.TermElabM.run' (ctx cfg)
-+  let es ← (prepared.lemmas.zip lemmas.toArray).mapM fun
-+    | (some a, _) => return (← openAbstractMVarsResult a).2.2
-+    | (none, l) => Elab.Term.TermElabM.run' l
++  let es ← kept.mapM fun a => return (← openAbstractMVarsResult a).2.2
++  -- Lean elaborates the lemmas again at every goal: a goal served from the cache is charged what elaborating
++  -- them took, less what serving them did, and the heartbeat limit is checked, as elaboration checks it.
++  let spent := (← IO.getNumHeartbeats) - start
++  if spent < prepared.work then Lean.Turbo.charge (prepared.work - spent)
++  checkSystem "solve_by_elim"
 +  return hyps ++ es.toList
 +
 +/-- `applyLemmas` with the lemma set from `cache`. -/
@@ -583,12 +1070,14 @@ index 0eb142e..a655967 100644
  /-- Returns the list of tactics corresponding to applying the available lemmas to the goal. -/
  def applyLemmas (cfg : SolveByElimConfig)
      (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr))
-@@ -232,6 +300,31 @@ def applyFirstLemma (cfg : SolveByElimConfig)
+@@ -232,6 +500,38 @@ def applyFirstLemma (cfg : SolveByElimConfig)
    let es ← elabContextLemmas cfg g lemmas ctx
    applyFirst cfg.toApplyConfig cfg.transparency es g
  
 +/-- `solveByElim` with the lemma sets of `cache`, which a caller running many searches over one
-+local context, such as a library search over its candidates, shares between them. -/
++local context, such as a library search over its candidates, shares between them. A goal served from
++them is charged the heartbeats of the elaboration it skips, so the search saves time, not heartbeats;
++`LEANER_DISABLE_SOLVE_BY_ELIM_CACHE` turns them off. -/
 +def solveByElimWith (cache : ContextCache) (cfg : SolveByElimConfig)
 +    (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr))
 +    (goals : List MVarId) : MetaM (List MVarId) := do
@@ -607,7 +1096,12 @@ index 0eb142e..a655967 100644
 +where
 +  /-- Run either backtracking search, or repeated application, on the list of goals. -/
 +  run (cache : ContextCache) (cfg : SolveByElimConfig) : List MVarId → MetaM (List MVarId) :=
-+    if cfg.backtracking then
++    if contextCacheDisabled then
++      if cfg.backtracking then
++        backtrack cfg `Meta.Tactic.solveByElim (applyLemmas cfg lemmas ctx)
++      else
++        Lean.Meta.repeat1' (maxIters := cfg.maxDepth) (applyFirstLemma cfg lemmas ctx)
++    else if cfg.backtracking then
 +      backtrack cfg `Meta.Tactic.solveByElim (applyLemmasCached cache cfg lemmas ctx)
 +    else
 +      Lean.Meta.repeat1' (maxIters := cfg.maxDepth) (applyFirstLemmaCached cache cfg lemmas ctx)
@@ -615,7 +1109,7 @@ index 0eb142e..a655967 100644
  /--
  Solve a collection of goals by repeatedly applying lemmas, backtracking as necessary.
  
-@@ -251,25 +344,7 @@ Custom wrappers (e.g. `apply_assumption` and `apply_rules`) may modify this beha
+@@ -251,25 +551,7 @@ Custom wrappers (e.g. `apply_assumption` and `apply_rules`) may modify this beha
  def solveByElim (cfg : SolveByElimConfig)
      (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr))
      (goals : List MVarId) : MetaM (List MVarId) := do

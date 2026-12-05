@@ -277,6 +277,11 @@ class BatchTests(unittest.TestCase):
         for value in ["{", "null", "[]", "{}", '{"id":"x","cmd":42}',
                       json.dumps(dict(request(), typo=True))]:
             self.assertFalse(self.server.send(value)["ok"])
+        # Lean's JSON parser multiplies a number's exponent out, and ended the process with an internal panic at 2^32.
+        for number in ("1e5000000000", "1" + "0" * 20000):
+            got = self.server.send(json.dumps(request())[:-1] + f', "metadata": {number}}}')
+            self.assertEqual((got["ok"], got["status"]), (False, "invalid-request"), got)
+            self.assertIn("too large to read", got["errors"][0], got)
         value = request()
         del value["statement"]
         self.check(value, False)
@@ -301,6 +306,42 @@ class BatchTests(unittest.TestCase):
         self.check(request("set_option Elab.async false\ntheorem t : True := by trivial"), True)
         self.check(request("theorem t {α : Type u} (x : α) : x = x := rfl",
                            "∀ {α : Type u} (x : α), x = x", header="universe u"), True)
+
+    def test_a_single_threaded_worker_ends_at_its_first_libuv_call(self):
+        # The worker is single-threaded, and libuv's event loop resolves its promises on a thread of its own, which
+        # ran the timer's code beside the worker's, with reference counts that are not atomic there. Now the worker
+        # ends at its first libuv call, and the supervisor answers 'worker-exited' and starts another. Started
+        # multi-threaded (`--mt-worker`), the worker runs it as `lean` does.
+        timer = ("#eval show IO Unit from do\n  let timer ← Std.Internal.UV.Timer.mk 10 false\n"
+                 "  discard <| IO.wait (← timer.next).result?\n\ntheorem t : True := by trivial")
+        server = Resident("--imports", "Std.Internal.UV.Timer")
+        self.addCleanup(server.close)
+        result = server.send(request(timer))
+        self.assertEqual((result["ok"], result["status"]), (False, "worker-exited"), result)
+        recovered = server.send(request())
+        self.assertTrue(recovered["ok"], recovered)
+        self.assertNotEqual(result["worker_pid"], recovered["worker_pid"])
+        multi = Resident("--imports", "Std.Internal.UV.Timer", "--mt-worker")
+        self.addCleanup(multi.close)
+        result = multi.send(request(timer))
+        self.assertTrue(result["ok"], result)
+
+    def test_a_signal_watcher_leaves_the_worker_cancelable(self):
+        # A multi-threaded worker's candidate can watch a signal with libuv, which takes the signal over while it
+        # watches and leaves it at the default once it stops: the SIGUSR1 by which the supervisor stops an overlong
+        # check then ended the worker, and the supervisor replaced it. The worker takes its signals back between
+        # requests.
+        watch = ("#eval show IO Unit from do\n  let signal ← Std.Internal.UV.Signal.mk 10 false\n"
+                 "  discard signal.next\n  signal.stop\n\ntheorem t : True := by trivial")
+        busy = ("theorem t : True := by\n  run_tac do\n    let mut i := 0\n"
+                "    while i < 200000000 do\n      Lean.Core.checkSystem \"busy\"\n      i := i + 1\n  trivial")
+        server = Resident("--imports", "Lean,Std.Internal.UV.Signal", "--timeout-ms", "500", "--mt-worker")
+        self.addCleanup(server.close)
+        watched = server.send(request(watch))
+        self.assertTrue(watched["ok"], watched)
+        result = server.send(request(busy))
+        self.assertEqual((result["ok"], result["status"]), (False, "canceled"), result)
+        self.assertEqual(result["worker_pid"], watched["worker_pid"], "the worker was replaced")
 
     def test_crash_recovers(self):
         result = self.check(request(
@@ -469,6 +510,40 @@ class LimitsAndPolicyTests(unittest.TestCase):
             self.assertEqual(proc.wait(timeout=30), 0)
             proc.stdout.close()
             self.assertEqual(os.listdir(tmp), [])
+
+    def test_block_helpers_end_with_their_request(self):
+        # Only a statement's check let its block helpers go. Those forked for a prepared candidate or proof went
+        # on as the worker past the elaboration they had a part in: each checked the candidate again, without the
+        # blocks it had left to the others, and answered on the worker's standard error.
+        blocks = "".join(f"  have h{i} : True := by\n    run_tac (IO.sleep 40 : IO Unit)\n    trivial\n" for i in range(6))
+        eager = dict(LEANER_BLOCK_FORK_AFTER_MS="0", LEANER_BLOCK_MIN="1", LEANER_BLOCK_MEAN_MS="0",
+                     LEANER_PB_TRACE="1")
+        with tempfile.TemporaryFile(mode="w+t") as log:
+            proc = subprocess.Popen([LEAN, "-j1", "--turbo", "--imports", "Lean", "--block-helpers", "3"],
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True,
+                                    env=dict(ENV, **eager))
+            try:
+                def send(value):
+                    proc.stdin.write(json.dumps(value) + "\n")
+                    proc.stdin.flush()
+                    return json.loads(proc.stdout.readline())
+                self.assertEqual(json.loads(proc.stdout.readline())["event"], "ready")
+                handle = send(dict(id="p", op="prepare", target="t", statement="True"))["handle"]
+                for i in range(2):
+                    got = send(dict(id=f"c{i}", op="check-prepared", handle=handle,
+                                    cmd=f"theorem t : True := by\n{blocks}  trivial"))
+                    self.assertTrue(got["ok"] and got["id"] == f"c{i}", got)
+                    got = send(dict(id=f"q{i}", op="check-proof", handle=handle, proof=f"by\n{blocks}  trivial"))
+                    self.assertTrue(got["ok"] and got["id"] == f"q{i}", got)
+            finally:
+                proc.stdin.close()
+                self.assertEqual(proc.wait(timeout=30), 0)
+                proc.stdout.close()
+            log.seek(0)
+            text = log.read()
+        if "forked helper" not in text:
+            self.skipTest("no core to spare for a helper")
+        self.assertEqual([line for line in text.splitlines() if line.startswith("{")], [])
 
     def test_cli_errors_and_missing_import(self):
         for args in [("--timeout-ms", "no"), ("--policy", "rl"), ("--rl",), ("--blacklist",), ("--wat",),

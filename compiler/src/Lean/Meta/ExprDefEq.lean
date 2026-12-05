@@ -2559,7 +2559,7 @@ private opaque sharedDefEqAdmissionNote (t s : @& Expr) (config work : UInt64) :
 
 /-- Where a run reads and stores one shared definitional equality (see `Lean.Meta.SharedScope`). -/
 private structure SharedDefEqSlot where
-  shard : IO.Ref (Nat × PersistentHashMap SharedDefEqKey Bool)
+  shard : IO.Ref (Nat × PersistentHashMap SharedDefEqKey (Bool × Nat))
   key : SharedDefEqKey
 
 /--
@@ -2601,13 +2601,14 @@ private def sharedDefEqSlot? (t s : Expr) : MetaM (Option SharedDefEqSlot) := do
   let some shard := scope.defEqShards[(hash key).toNat % scope.defEqShards.size]? | return none
   return some { shard, key }
 
-private def SharedDefEqSlot.find? (slot : SharedDefEqSlot) : BaseIO (Option Bool) :=
+/-- The stored result, with the heartbeats of the check that settled it. -/
+private def SharedDefEqSlot.find? (slot : SharedDefEqSlot) : BaseIO (Option (Bool × Nat)) :=
   return (← slot.shard.get).2.find? slot.key
 
-private def SharedDefEqSlot.store (slot : SharedDefEqSlot) (result : Bool) : BaseIO Unit :=
+private def SharedDefEqSlot.store (slot : SharedDefEqSlot) (result : Bool) (heartbeats : Nat) : BaseIO Unit :=
   slot.shard.modify fun (size, c) =>
-    if size < sharedSynthInstanceShardCapacity then (size + 1, c.insert slot.key result)
-    else (1, ({} : PersistentHashMap _ _).insert slot.key result)
+    if size < sharedSynthInstanceShardCapacity then (size + 1, c.insert slot.key (result, heartbeats))
+    else (1, ({} : PersistentHashMap _ _).insert slot.key (result, heartbeats))
 
 private def whnfCoreAtDefEq (e : Expr) : MetaM Expr := do
   if backward.isDefEq.lazyWhnfCore.get (← getOptions) then
@@ -2689,33 +2690,46 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
       let eligible := (k.kind matches .permanent) && (t.approxDepth >= 4 || s.approxDepth >= 4)
       let config := (← read).configKey
       let opts ← getOptions
+      /- What the shared scope holds depends on the runs before, so finding, keying and keeping a result
+      there is not charged, and a result found is charged the heartbeats of the check that settled it: a
+      run's heartbeats are those of the checks it would make alone (`withoutHeartbeats`). -/
       let advice ← if !eligible then pure 1
         else if synthInstance.sharedDefEqWorkAdmission.get opts &&
             synthInstance.sharedScope.get opts != 0 then
+          -- The probe allocates nothing, so it is not charged either way.
           sharedDefEqAdmissionProbe t s config
         else pure 2
-      let shared? ← if advice == 2 then sharedDefEqSlot? t s else pure none
+      let shared? ← if advice == 2 then withoutHeartbeats (sharedDefEqSlot? t s) else pure none
       if let some slot := shared? then
-        if let some result ← slot.find? then
+        if let some (result, heartbeats) ← withoutHeartbeatsIO slot.find? then
           trace[Meta.isDefEq.cache] "shared {result} for {t} =?= {s}"
+          Lean.Turbo.charge heartbeats
+          -- The check it stands for checks the heartbeat limit as it goes, so the charge is checked too.
+          checkSystem "isDefEq"
           cacheResult k result
           return result
-      let failureKey? ← if t.approxDepth >= 8 || s.approxDepth >= 8 then defEqFailureKey? else pure none
+      -- Where a shared result can stand in for the check, what only the check's path does is not charged.
+      let unshared {β : Type} (x : MetaM β) : MetaM β := if shared?.isSome then withoutHeartbeats x else x
+      let failureKey? ← if t.approxDepth >= 8 || s.approxDepth >= 8 then unshared defEqFailureKey? else pure none
       if let some key := failureKey? then
         if ← key.find t s then
+          -- Charged what the failure took (`key.find`): the heartbeat limit is checked, as checking
+          -- the unification again checks it.
+          checkSystem "isDefEq"
           cacheResult k false
           return false
       -- A first observation may build its key afterward only when mutable key inputs stayed fixed.
       let before? ← if advice == 0 then pure (some ((← getMCtx), (← getEnv))) else pure none
-      let start ← if advice == 0 || failureKey?.isSome then IO.getNumHeartbeats else pure 0
+      let measured := advice == 0 || failureKey?.isSome || shared?.isSome
+      let start ← if measured then IO.getNumHeartbeats else pure 0
       let result ← isExprDefEqExpensive t s
-      let work ← if advice == 0 || failureKey?.isSome then pure ((← IO.getNumHeartbeats) - start) else pure 0
+      let work ← if measured then pure ((← IO.getNumHeartbeats) - start) else pure 0
       if let some key := failureKey? then
-        unless result do key.note t s numPostponed work (minWork := 2048)
+        unless result do unshared (key.note t s numPostponed work (minWork := 2048))
       if numPostponed == (← getNumPostponed) then
         trace[Meta.isDefEq.cache] "cache {result} for {t} =?= {s}"
         cacheResult k result
-        let shared? ← if advice == 0 then do
+        let shared? ← if advice == 0 then withoutHeartbeats do
           if ← sharedDefEqAdmissionNote t s config work.toUInt64 then
             match before? with
             | some (mctx, env) =>
@@ -2725,7 +2739,7 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
             | none => pure none
           else pure none
         else pure shared?
-        if let some slot := shared? then slot.store result
+        if let some slot := shared? then withoutHeartbeatsIO (slot.store result work)
       return result
 
 builtin_initialize

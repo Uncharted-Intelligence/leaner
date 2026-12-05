@@ -371,8 +371,8 @@ def validateDecl (env : Environment) (suffix : String) (d : Decl)
       .thmDecl { name := nm, levelParams := d.levels, type := ty, value := val }
   match kernelAdd env decl with
   | .error ex =>
-    let msg ← (ex.toMessageData {}).toString
-    stamp false (some s!"kernel rejected: {msg}") #[]
+    -- In the kernel's words, without the pretty printer: the graph is the client's, and may be ill-typed.
+    stamp false (some s!"kernel rejected: {kernelRejection ex}") #[]
   | .ok env' =>
     let boundName := nm.appendAfter "_turbo_graph_bound"
     let bound : Declaration := if d.kind == "def" then

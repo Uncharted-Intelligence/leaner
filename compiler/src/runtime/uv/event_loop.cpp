@@ -5,6 +5,11 @@ Released under Apache 2.0 license as described in the file LICENSE.
 Author: Sofia Rodrigues, Henrik Böving
 */
 #include "runtime/uv/event_loop.h"
+#include "runtime/thread.h"
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <thread>
 
 
 /*
@@ -22,6 +27,71 @@ namespace lean {
 using namespace std;
 
 event_loop_t global_ev;
+
+/*
+Leaner: `lean --turbo` forks processes that go on running Lean code (runtime/turbo.c). A fork copies the loop's
+state, but not the thread that runs the loop, which holds `mutex` while it waits in `uv_run`, nor libuv's kernel
+state (its kqueue or epoll and its wakeup pipe): the child's first use of the loop waited for a mutex that no thread
+in it would release, and `uv_mutex_lock` aborted it on macOS. So the parent holds the loop across the fork
+(`lean_uv_event_loop_before_fork`): the loop's thread then waits for the mutex, holding no lock, with the loop at
+rest. The child (`lean_uv_event_loop_after_fork`) makes the loop anew at its first use: `uv_loop_fork`, a fresh mutex
+and condition variable, the loop's clock read again (it is the parent's, as of the fork, and the child's first timers
+would fire early), and a thread to run the loop, so a child that never uses libuv keeps a single thread. The child's
+loop keeps what the parent had started on it, as `uv_loop_fork` does: the processes that Leaner forks have started
+nothing on theirs, except the tactic server, which may hold what a candidate's tactic started.
+
+A single-threaded process (`lean_set_single_threaded`: its objects are not marked thread-shared, and its tasks run
+inline) must not run Lean code on a second thread, which the loop's thread does when it resolves a promise. Such a
+process ends at its first use of the loop, saying why.
+*/
+extern "C" LEAN_EXPORT bool lean_is_single_threaded();
+
+// The loop after a fork: 0 it has its thread; 1 to make anew (a forked child); 2 being made anew; 3 not made anew;
+// 4 to make anew, held by a fork of the process until the fork is done (`lean_uv_event_loop_before_fork`).
+static std::atomic<int> g_loop_after_fork(0);
+
+static void event_loop_end_process(char const * why) {
+    fputs(why, stderr);
+    fflush(stderr);
+    std::_Exit(1);
+}
+
+// Leaner: run first by every use of the loop (`event_loop_lock`); see above.
+static void event_loop_before_use() {
+    if (lean_is_single_threaded())
+        event_loop_end_process("[leaner] a single-threaded worker cannot use libuv's event loop (`Std.Async`'s "
+            "timers, sockets, DNS and signals, and their `Std.Internal.UV` counterparts): the loop's thread would run "
+            "Lean code beside the worker's. Start the worker multi-threaded: `--mt-workers` for a pool (whose workers "
+            "for whole files without `--strict` are), `--mt-worker` for `lean --turbo`.\n");
+    for (;;) {
+        int state = g_loop_after_fork.load(std::memory_order_acquire);
+        if (state == 0) return;
+        if (state == 3) event_loop_end_process("[leaner] libuv's event loop could not be made anew after a fork\n");
+        if (state == 1 && g_loop_after_fork.compare_exchange_strong(state, 2, std::memory_order_acq_rel)) {
+            global_ev.n_waiters = 0;
+            if (uv_mutex_init_recursive(&global_ev.mutex) != 0 || uv_cond_init(&global_ev.cond_var) != 0 ||
+                uv_loop_fork(global_ev.loop) != 0) {
+                g_loop_after_fork.store(3, std::memory_order_release);
+                continue;
+            }
+#if !defined(WIN32) && !defined(_WIN32)
+            // A wakeup that the parent sent and its loop's thread had not taken: some libuv versions keep it across
+            // `uv_loop_fork`, and every later wakeup would then be dropped.
+            global_ev.async.pending = 0;
+#endif
+            uv_update_time(global_ev.loop);
+            try {
+                lthread([]() { event_loop_run_loop(&global_ev); });
+            } catch (...) {
+                g_loop_after_fork.store(3, std::memory_order_release);
+                continue;
+            }
+            g_loop_after_fork.store(0, std::memory_order_release);
+            return;
+        }
+        std::this_thread::yield();
+    }
+}
 
 // Helpers
 
@@ -65,6 +135,7 @@ void event_loop_init(event_loop_t * event_loop) {
 
 // Locks the event loop for the side of the requesters.
 void event_loop_lock(event_loop_t * event_loop) {
+    event_loop_before_use();
     if (uv_mutex_trylock(&event_loop->mutex) != 0) {
         event_loop->n_waiters++;
         event_loop_interrupt(event_loop);
@@ -99,6 +170,34 @@ void event_loop_run_loop(event_loop_t * event_loop) {
 
         uv_mutex_unlock(&event_loop->mutex);
     }
+}
+
+/* Leaner: before a fork whose child goes on running Lean code (see above). Holds the loop: its mutex, or, in a forked
+   child that has not made it anew, its making anew. Returns which, for `lean_uv_event_loop_after_fork`: 1 the mutex,
+   2 the making anew, 0 neither (a loop that could not be made anew). */
+extern "C" LEAN_EXPORT int lean_uv_event_loop_before_fork() {
+    for (;;) {
+        int state = g_loop_after_fork.load(std::memory_order_acquire);
+        if (state == 0) break;
+        if (state == 3) return 0;
+        if (state == 1 && g_loop_after_fork.compare_exchange_strong(state, 4, std::memory_order_acq_rel)) return 2;
+        std::this_thread::yield();
+    }
+    if (uv_mutex_trylock(&global_ev.mutex) != 0) {
+        global_ev.n_waiters++;
+        event_loop_interrupt(&global_ev);
+        uv_mutex_lock(&global_ev.mutex);
+        global_ev.n_waiters--;
+    }
+    return 1;
+}
+
+/* Leaner: after that fork. The parent lets the loop go on; the child's loop is made anew at its first use. */
+extern "C" LEAN_EXPORT void lean_uv_event_loop_after_fork(int in_child, int held) {
+    if (in_child || held == 2)
+        g_loop_after_fork.store(1, std::memory_order_release);
+    else if (held == 1)
+        event_loop_unlock(&global_ev);
 }
 
 /* Std.Internal.UV.Loop.configure (options : Loop.Options) : BaseIO Unit */

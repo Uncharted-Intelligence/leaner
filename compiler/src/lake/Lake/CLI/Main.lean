@@ -1032,20 +1032,27 @@ private def startResidentBroker (args : Array String) : IO (String × IO Unit) :
     unless code == 0 do throw <| IO.userError s!"resident build broker exited with code {code}"
   return (socket, close)
 
-private def getResidentSocket (state : Std.Mutex ResidentBrokerState) (args : Array String) : IO String :=
+/-- The broker's socket, starting the broker the first time. A broker that cannot start (no Python 3, say)
+costs the build its sharing, not its files: they compile in plain `lean` processes, as with `--fresh`, unless
+`required` (`--turbo`), which makes it an error for every file that would have shared. -/
+private def getResidentSocket (state : Std.Mutex ResidentBrokerState) (args : Array String) (required : Bool) :
+    IO (Option String) :=
   state.atomically do
     match ← get with
-    | .running socket _ => return socket
+    | .running socket _ => return some socket
     | .closed => throw <| IO.userError "resident build has ended"
-    | .failed e => throw e
+    | .failed e => if required then throw e else return none
     | .idle =>
       try
         let (socket, close) ← startResidentBroker args
         set (ResidentBrokerState.running socket close)
-        return socket
+        return some socket
       catch e =>
         set (ResidentBrokerState.failed e)
-        throw e
+        if required then throw e
+        IO.eprintln s!"warning: the resident build broker did not start ({e}); files compile in their own \
+          `lean` processes, without shared imports (`lake build --turbo` makes this an error)"
+        return none
 
 private def closeResidentBroker (state : Std.Mutex ResidentBrokerState) : IO Unit := do
   let previous ← state.atomically <| modifyGet fun s => (s, .closed)
@@ -1080,7 +1087,7 @@ private def runResidentBuild (opts : ResidentBuildOptions) (install : LeanInstal
   if isPrefix then args := args.push "--prefix"
   if opts.separateParents then args := args.push "--separate-parents"
   let state ← Std.Mutex.new ResidentBrokerState.idle
-  let session := {client, group, isPrefix, getSocket := getResidentSocket state args}
+  let session := {client, group, isPrefix, getSocket := getResidentSocket state args opts.turbo}
   try
     ws.runBuild (withResidentBuildSession session build) config
   catch e =>

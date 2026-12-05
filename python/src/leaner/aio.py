@@ -254,6 +254,7 @@ class AsyncTacticServer:
         transport_factory: TransportFactory | None = None,
         *,
         request_timeout_s: float = 120.0,
+        start_timeout_s: float = 600.0,
         strict: bool = False,
         binary: str | Path | None = None,
         project: str | Path | None = None,
@@ -284,15 +285,20 @@ class AsyncTacticServer:
                     command, cwd=env.cwd, env=env.environ(), stderr_path=stderr_path
                 )
 
-        if request_timeout_s < 0:
-            raise LeanerUsageError("request_timeout_s must be non-negative")
+        if request_timeout_s < 0 or start_timeout_s < 0:
+            raise LeanerUsageError("request_timeout_s and start_timeout_s must be non-negative")
         self.server_id = server_id
         self.request_timeout_s = request_timeout_s
+        #: How long a new process may take to answer at all (its import): the first request after
+        #: a start waits for that under this limit, not under `request_timeout_s`; 0 means no limit.
+        self.start_timeout_s = start_timeout_s
         self._transport_factory = transport_factory
         self._transport = transport_factory(server_id)
         self._epoch = 0
         self._seq = 0
         self._started = False
+        #: Whether the process has answered since it started, so that its import is done.
+        self._ready = False
         self._closed = False
         self._lock = asyncio.Lock()
 
@@ -306,6 +312,10 @@ class AsyncTacticServer:
     @property
     def epoch(self) -> int:
         return self._epoch
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
 
     async def start(self) -> None:
         async with self._lock:
@@ -323,7 +333,19 @@ class AsyncTacticServer:
 
     async def restart(self) -> None:
         async with self._lock:
+            if self._closed:
+                # A process started now would never be stopped: `close` has already run.
+                raise LeanerError("tactic server is closed")
             await self._hard_restart_unlocked()
+
+    async def _discard(self, epoch: int) -> None:
+        """Replace the process that sent a response the client cannot use. Nothing to do once the
+        server has closed, or once that process is gone already: replacing its successor would
+        throw away other searches' states, and replacing a closed server's would start a process
+        nothing stops."""
+        async with self._lock:
+            if not self._closed and self._epoch == epoch:
+                await self._hard_restart_unlocked()
 
     # ----------------------------------------------------------- operations --
     async def init(self, decl: str, *, preamble: str = "") -> ProofState:
@@ -390,14 +412,14 @@ class AsyncTacticServer:
         response, epoch = await self._call(payload, state=state)
         rows = response.get("results")
         if not isinstance(rows, list) or len(rows) != len(tactics):
-            await self.restart()
+            await self._discard(epoch)
             raise LeanerProtocolError(
                 "apply_many returned the wrong number of results; process restarted"
             )
         out: list[StepResult] = []
         for tactic, row in zip(tactics, rows):
             if not isinstance(row, dict):
-                await self.restart()
+                await self._discard(epoch)
                 raise LeanerProtocolError("apply_many result is not an object")
             if row.get("ok") is True:
                 out.append(StepResult(
@@ -448,8 +470,21 @@ class AsyncTacticServer:
             self._seq += 1
             request_id = f"lt-{self.server_id}-{self._seq}"
             request = {"id": request_id, **payload}
+            starting = False
             try:
                 await self._ensure_started_unlocked()
+                if not self._ready:
+                    # A new process reads nothing before its import is done, which can take longer
+                    # than any one request should: wait for that under its own limit, so that
+                    # `request_timeout_s` bounds the request alone (see `TacticServer._request`).
+                    starting = True
+                    probe_id = f"{request_id}-start"
+                    probe = await self._transport.request(
+                        {"id": probe_id, "op": "stats"}, timeout_s=self.start_timeout_s
+                    )
+                    self._validate_envelope(probe, probe_id)
+                    self._ready = True
+                    starting = False
                 response = await self._transport.request(
                     request, timeout_s=self.request_timeout_s
                 )
@@ -461,6 +496,12 @@ class AsyncTacticServer:
                 raise
             except TimeoutError as exc:
                 await self._restart_after_failure(exc)
+                if starting:
+                    raise LeanerTimeout(
+                        f"tactic server {self.server_id} did not start within "
+                        f"{self.start_timeout_s}s; process restarted. If its import is that slow, "
+                        f"raise start_timeout_s."
+                    ) from exc
                 raise LeanerTimeout(
                     f"tactic server {self.server_id} timed out; process restarted"
                 ) from exc
@@ -526,12 +567,12 @@ class AsyncTacticServer:
             if not isinstance(reason, str):
                 raise LeanerProtocolError("response has an invalid reason")
         except KeyError as exc:
-            await self.restart()
+            await self._discard(epoch)
             raise LeanerProtocolError(
                 f"state response is missing {exc.args[0]!r}; process restarted"
             ) from exc
         except LeanerProtocolError:
-            await self.restart()
+            await self._discard(epoch)
             raise
         return ProofState(
             server_id=self.server_id,
@@ -555,6 +596,7 @@ class AsyncTacticServer:
 
     async def _ensure_started_unlocked(self) -> None:
         if not self._started:
+            self._ready = False
             await self._transport.start()
             self._started = True
 
@@ -721,6 +763,12 @@ class AsyncSearch:
             except (LeanerStateAffinityError, LeanerRequestError,
                     LeanerProtocolError, LeanerTimeout):
                 pass
+            except LeanerError:
+                if not self._server.closed:
+                    raise
+                # The server closed (its pool did) while this search was finishing: its process,
+                # and every state in it, is gone.
+                return
 
     async def __aenter__(self) -> AsyncSearch:
         return self
@@ -772,6 +820,7 @@ class AsyncTacticServerPool:
         prebuild_search: bool = False,
         strict: bool = False,
         request_timeout_s: float = 120.0,
+        start_timeout_s: float = 600.0,
         searches_per_server: int = 0,
         stderr_base: str | Path | None = None,
         stream_limit: int = DEFAULT_STREAM_LIMIT,
@@ -825,20 +874,20 @@ class AsyncTacticServerPool:
                 )
 
         self._servers = tuple(
-            AsyncTacticServer(i, factory, request_timeout_s=request_timeout_s)
+            AsyncTacticServer(i, factory, request_timeout_s=request_timeout_s,
+                              start_timeout_s=start_timeout_s)
             for i in range(size)
         )
-        self._available: asyncio.Queue[AsyncTacticServer] = asyncio.Queue(maxsize=size)
-        for server in self._servers:
-            self._available.put_nowait(server)
         self._lifecycle_lock = asyncio.Lock()
         self._started = False
         self._closed = False
         self._active_leases = 0
-        # Searches per server, so `search()` can assign the least-loaded one.
-        # No lock: asyncio runs one task at a time between awaits, and every
+        # Searches per server, so `search()` can assign the least-loaded one, and the servers
+        # sessions hold: a session takes a server no search is on, and a search goes to a server
+        # no session holds. No lock: asyncio runs one task at a time between awaits, and every
         # mutation here is between them.
         self._counts = [0] * size
+        self._leased = [False] * size
         self._search_room = asyncio.Condition()
 
     @property
@@ -869,19 +918,42 @@ class AsyncTacticServerPool:
                 raise
             self._started = True
 
+    def _idle_server(self) -> int | None:
+        """A server no session holds and no search is on, for a session."""
+        return next((k for k in range(len(self._servers)) if not self._leased[k] and not self._counts[k]), None)
+
+    def _search_server(self) -> int | None:
+        """The least-loaded server no session holds, if it has room for one more search."""
+        shared = [k for k in range(len(self._servers)) if not self._leased[k]]
+        if not shared:
+            return None
+        i = min(shared, key=lambda k: self._counts[k])
+        if self.searches_per_server and self._counts[i] >= self.searches_per_server:
+            return None
+        return i
+
     @asynccontextmanager
     async def session(self) -> AsyncIterator[AsyncTacticSession]:
+        """Take a whole server: one no search is on, and on which none starts while the
+        session lasts. Waits for one."""
         await self.start()
-        server = await self._available.get()
-        lease = AsyncTacticSession(server)
+        async with self._search_room:
+            await self._search_room.wait_for(lambda: self._closed or self._idle_server() is not None)
+            if self._closed:
+                raise LeanerError("pool is closed")
+            i = self._idle_server()
+            assert i is not None
+            self._leased[i] = True
+        lease = AsyncTacticSession(self._servers[i])
         self._active_leases += 1
         try:
             yield lease
         finally:
             lease._deactivate()
             self._active_leases -= 1
-            if not self._closed:
-                self._available.put_nowait(server)
+            self._leased[i] = False
+            async with self._search_room:
+                self._search_room.notify_all()
 
     @asynccontextmanager
     async def search(self) -> AsyncIterator[AsyncSearch]:
@@ -891,15 +963,16 @@ class AsyncTacticServerPool:
         is a process-local `MVarId` and cannot move. It does not exclude other
         searches from the same server: that is the point, and it is what makes
         thousands of concurrent searches cost processes-worth of memory rather
-        than searches-worth. See :class:`AsyncSearch`.
+        than searches-worth. It does not go to a server a session holds. See
+        :class:`AsyncSearch`.
         """
         await self.start()
         async with self._search_room:
-            if self.searches_per_server:
-                await self._search_room.wait_for(
-                    lambda: min(self._counts) < self.searches_per_server
-                )
-            i = min(range(len(self._servers)), key=lambda k: self._counts[k])
+            await self._search_room.wait_for(lambda: self._closed or self._search_server() is not None)
+            if self._closed:
+                raise LeanerError("pool is closed")
+            i = self._search_server()
+            assert i is not None
             self._counts[i] += 1
         s = AsyncSearch(self._servers[i])
         try:
@@ -921,6 +994,8 @@ class AsyncTacticServerPool:
                 return
             self._closed = True
             self._started = False
+            async with self._search_room:
+                self._search_room.notify_all()
             await asyncio.gather(
                 *(s.close() for s in self._servers), return_exceptions=True
             )

@@ -26,7 +26,8 @@ public structure CacheEntry where
 /--
 Specialization cache. The imported entries are indexed on first lookup rather than at import time:
 indexing them eagerly was the largest single `finalizeImport` cost for `import Lean`, and only
-compilations that specialize ever consult the cache.
+compilations that specialize ever consult the cache. Making the index costs no heartbeats, as Lean
+makes it at import, before any command counts them (`indexImportedUncounted`).
 -/
 public structure Cache where
   /-- Index of all imported entries, built by the first lookup. -/
@@ -57,10 +58,26 @@ private def indexImported (es : Array (Array CacheEntry)) : Std.HashMap Expr Nam
   es.foldl (init := Std.HashMap.emptyWithCapacity size) fun m entries =>
     entries.foldl (init := m) fun m e => m.insert e.key e.declName
 
+private unsafe def indexImportedUncountedUnsafe (es : Array (Array CacheEntry)) : Std.HashMap Expr Name :=
+  unsafeBaseIO do
+    let start ← IO.getNumHeartbeats
+    -- The index is made as `IO.mkRef`'s argument, so before the count is set back.
+    let index ← (← IO.mkRef (indexImported es)).get
+    IO.setNumHeartbeats start
+    return index
+
+/-- `indexImported es`, without counting its allocations as heartbeats: Lean indexes the imported
+entries at import, before any command counts heartbeats, so the command whose lookup makes the index
+here is not charged for it either, and a command's count does not depend on whether a command before
+it looked up the cache. -/
+@[implemented_by indexImportedUncountedUnsafe]
+private def indexImportedUncounted (es : Array (Array CacheEntry)) : Std.HashMap Expr Name :=
+  indexImported es
+
 builtin_initialize specCacheExt : SimplePersistentEnvExtension CacheEntry Cache ←
   registerSimplePersistentEnvExtension {
     addEntryFn    := addEntry
-    addImportedFn := fun es => { imported := Thunk.mk fun _ => indexImported es, current := {} }
+    addImportedFn := fun es => { imported := Thunk.mk fun _ => indexImportedUncounted es, current := {} }
     exportEntriesFnEx? := some fun _ _ entries =>
       { exported := #[], server := #[], «private» := entries.toArray }
     asyncMode     := .sync

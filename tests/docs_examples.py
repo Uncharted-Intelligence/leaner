@@ -4,8 +4,10 @@
 Every ```console block in README.md and docs/ whose commands are `$ leaner ...` on files under examples/ is run
 from the repository's root; its output must match the block's, apart from the time in the summary, and with
 the proofs in any order, since they are reported as their checks finish. Every relative link in the Markdown
-pages of the repository must name a file or folder that exists, and a `#section` one of its headings.
+pages of the repository, Lean's own under compiler/ and build output aside, must name a file or folder that
+exists, and a `#section` one of its headings.
 """
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -14,9 +16,20 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 LEANER = Path(sys.argv[1]).resolve().with_name("leaner") if len(sys.argv) > 1 else Path("leaner")
 DOCS = [ROOT / "README.md", *sorted((ROOT / "docs").glob("*.md"))]
-PAGES = [ROOT / name for name in ("README.md", "CONTRIBUTING.md", "SECURITY.md", "python/README.md",
-                                  "leanker/README.md", "benchmark/README.md", "scripts/README.md",
-                                  "patches/README.md")] + sorted((ROOT / "docs").glob("*.md"))
+
+
+def markdown_pages() -> list[Path]:
+    """The repository's Markdown pages: all but Lean's own (compiler/), build output (build/) and hidden folders."""
+    pages = []
+    for top, folders, files in os.walk(ROOT):
+        here = Path(top)
+        folders[:] = sorted(f for f in folders
+                            if not f.startswith(".") and not (here == ROOT and f in ("compiler", "build")))
+        pages += [here / f for f in sorted(files) if f.endswith(".md")]
+    return pages
+
+
+PAGES = markdown_pages()
 LINK = re.compile(r"\]\(([^)\s]+)\)")
 TIME = re.compile(r" \(\d+(\.\d+)? s\)$")
 

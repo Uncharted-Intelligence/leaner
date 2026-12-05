@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Stock compilation is the default; all source restrictions require --strict."""
 import json
+import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -90,12 +92,166 @@ class PolicyDefaults(unittest.TestCase):
         run = regular("--strict", "--auto-implicit")
         self.assertEqual((run.returncode, "--auto-implicit" in run.stderr), (2, True), run.stderr)
 
+    def test_regular_checks_a_file_as_lean_reads_it(self):
+        # `--file` drops the file's header, whose imports `--imports` stands for, and checks the rest as
+        # written. It dropped every line that began with `import `, wherever it stood, and so judged
+        # another file than `lean` does: a line inside a string, an `import` after the header, and a header
+        # that does not parse went unseen.
+        def regular(source):
+            return subprocess.run([LEAN, "-j1", "--turbo", "regular", "--imports", "Lean", "--file", source,
+                                   "--target", "t", "--statement", "1 = 1"],
+                                  input="", text=True, capture_output=True, timeout=30, env=ENV)
+        string = 'import Lean\ndef s : String := "\nimport z\n"\ntheorem t : 1 = 1 := by\n  have : s.length = {} := by decide\n  rfl\n'
+        cases = {
+            # The string's middle line is part of it: `s` has 10 characters.
+            "string_wrong": (string.replace("{}", "1"), False),
+            "string_right": (string.replace("{}", "10"), True),
+            # `lean`: "invalid 'import' command, it must be used in the beginning of the file".
+            "late_import": ("theorem t : 1 = 1 := rfl\nimport Lean\n", False),
+            "bad_header": ("import 5\ntheorem t : 1 = 1 := rfl\n", False),
+            # Comments between the imports belong to the header; a doc comment after it does not.
+            "comments": ("import Lean\n-- a comment\nimport Lean.Elab\n/-- doc -/\ntheorem t : 1 = 1 := rfl\n", True),
+        }
+        got = {}
+        with tempfile.TemporaryDirectory(prefix="v2-regular-header-") as directory:
+            for name, (text, _) in cases.items():
+                source = f"{directory}/{name}.lean"
+                with open(source, "w") as file:
+                    file.write(text)
+                run = regular(source)
+                got[name] = (run.returncode, json.loads(run.stdout)["ok"] if run.stdout.strip() else run.stderr[-300:])
+        self.assertEqual(got, {name: (0 if ok else 1, ok) for name, (_, ok) in cases.items()})
+
+    def test_regular_reads_windows_line_endings_as_lean_does(self):
+        # Lean reads `\r\n` as `\n`. `--file` blanked the header and ended the text at positions in that text,
+        # applied to the file as written, one byte short per line: the end of the file was lost, so a false
+        # `example` on its last line went unchecked, and the end of the last import was left as text.
+        def regular(source):
+            return subprocess.run([LEAN, "-j1", "--turbo", "regular", "--imports", "Lean", "--file", source,
+                                   "--target", "t", "--statement", "1 = 1"],
+                                  input="", text=True, capture_output=True, timeout=30, env=ENV)
+        cases = {
+            # 30 line ends, and a last line of 30 bytes that `lean` rejects.
+            "tail": ("import Lean\r\ntheorem t : 1 = 1 := rfl\r\n" + "\r\n" * 27 + "example : 1 = 2 := by decide\r\n", False),
+            "imports": ("import Lean\r\nimport Lean.Elab\r\ntheorem t : 1 = 1 := rfl\r\n", True),
+        }
+        got = {}
+        with tempfile.TemporaryDirectory(prefix="v2-regular-crlf-") as directory:
+            for name, (text, _) in cases.items():
+                source = f"{directory}/{name}.lean"
+                with open(source, "wb") as file:
+                    file.write(text.encode())
+                run = regular(source)
+                got[name] = (run.returncode, json.loads(run.stdout)["ok"] if run.stdout.strip() else run.stderr[-300:])
+        self.assertEqual(got, {name: (0 if ok else 1, ok) for name, (_, ok) in cases.items()})
+
+    def test_regular_keeps_the_verdicts_it_gave_when_its_timeout_ends_it(self):
+        # `--timeout` ends the validator (SIGALRM) inside the check that runs over. The verdicts of the
+        # checks before it were printed but still buffered, and were lost with the process.
+        rows = [dict(id="first", target="t1", statement="1 = 1", cmd="theorem t1 : 1 = 1 := rfl"),
+                dict(id="slow", target="t2", statement="1 = 1", cmd="#eval IO.sleep 3000\ntheorem t2 : 1 = 1 := rfl"),
+                dict(id="third", target="t3", statement="2 = 2", cmd="theorem t3 : 2 = 2 := rfl")]
+        run = subprocess.run([LEAN, "-j1", "--turbo", "regular", "--imports", "Init", "--timeout", "1"],
+                             input="".join(json.dumps(row) + "\n" for row in rows), text=True,
+                             capture_output=True, timeout=60, env=ENV)
+        self.assertNotEqual(run.returncode, 0, run.stdout)
+        verdicts = [json.loads(line) for line in run.stdout.splitlines() if line.strip()]
+        self.assertEqual([(v["id"], v["ok"]) for v in verdicts], [("first", True)], run.stderr[-300:])
+
+    def test_a_trailing_comma_in_the_imports_changes_no_validator(self):
+        # `regular` reads `--imports "Init,"` as `Init`. `elaborated` and `graph` wrote an `import` line for the
+        # empty name after the comma, and failed to import.
+        with tempfile.TemporaryDirectory(prefix="leaner-graph-") as graph:
+            for validator, extra in (("regular", ()), ("elaborated", ()), ("graph", ("--graph", graph))):
+                runs = [subprocess.run([LEAN, "-j1", "--turbo", validator, "--imports", imports, *extra], input="",
+                                       text=True, capture_output=True, timeout=60, env=ENV)
+                        for imports in ("Init", "Init,")]
+                self.assertNotIn("failed to import", runs[1].stderr, validator)
+                self.assertEqual(runs[1].returncode, runs[0].returncode, (validator, runs[1].stderr[-600:]))
+
+    def test_strict_refuses_a_syntax_constant_run_as_a_tactic(self):
+        # For `autoParam α stx` the elaborator evaluates the constant `stx` and runs the tactic it evaluates
+        # to. A candidate's own `def stx : Syntax` builds that tactic from names it only quotes, which the scan
+        # reads as text: under --strict, `run_tac IO.FS.writeFile …` built so wrote a file on the host.
+        def tactic(node):
+            return ("open Lean in\ndef myTac : Syntax :=\n  " + node +
+                    "\ndef f (h : autoParam True myTac) : True := h\ntheorem t : True := f")
+        trivial = tactic('mkNode `Lean.Parser.Tactic.tacticTrivial #[mkAtom "trivial"]')
+        with tempfile.TemporaryDirectory(prefix="leaner-autoparam-") as directory:
+            written = os.path.join(directory, "written")
+            write = tactic(
+                'mkNode `Lean.Parser.Tactic.runTac #[mkAtom "run_tac",\n'
+                '    mkNode `Lean.Parser.Term.doSeqIndent #[mkNullNode #[mkNode `Lean.Parser.Term.doSeqItem #[\n'
+                '      mkNode `Lean.Parser.Term.doExpr #[mkNode `Lean.Parser.Term.app #[mkIdent `IO.FS.writeFile,\n'
+                f'        mkNullNode #[Syntax.mkStrLit {json.dumps(written)}, Syntax.mkStrLit "x"]]], mkNullNode]]]]')
+            # The mechanism, without --strict: the candidate's syntax constant is what proves `True`.
+            server = Resident()
+            self.addCleanup(server.close)
+            self.assertTrue(server.send(request(trivial))["ok"])
+            server = Resident("--strict")
+            self.addCleanup(server.close)
+            for cmd in (trivial, write, "theorem t : True := @id (autoParam True `x) trivial"):
+                result = server.send(request(cmd))
+                self.assertFalse(result["ok"], result)
+                self.assertEqual(result.get("policy"), "code-execution", result)
+            self.assertFalse(os.path.exists(written))
+
+    def test_strict_refuses_grind_mode_options_and_escapes(self):
+        # `grind =>` and `sym =>` blocks read a tactic language of their own, whose `set_option … in`, `sorry`,
+        # `admit`, `show_term`, `bv_decide` and `bv_check` are syntax kinds of their own. The deny table named only
+        # the tactic- and term-level ones, so under --strict a candidate raised its own recursion and heartbeat
+        # limits inside `sym =>`, and was accepted (B245).
+        total = "(List.replicate 3000 1).sum = 3000"
+        raised = (f"theorem t : {total} := by\n"
+                  "  sym => set_option maxRecDepth 100000 in set_option maxHeartbeats 0 in cbv")
+        # The mechanism, without --strict: `cbv` alone runs out of recursion depth, and the raised limits let it end.
+        server = Resident()
+        self.addCleanup(server.close)
+        self.assertFalse(server.send(request(f"theorem t : {total} := by\n  sym => cbv", total))["ok"])
+        self.assertTrue(server.send(request(raised, total))["ok"])
+        goal = "∀ (xs : List Nat), xs.reverse.reverse = xs"
+        grind = "theorem t (xs : List Nat) : xs.reverse.reverse = xs := by\n  grind => "
+        cases = [(raised, total, "budget"),
+                 (grind + "set_option maxHeartbeats 0 in finish", goal, "budget"),
+                 (grind + "sorry", goal, "unsound"),
+                 (grind + "admit", goal, "unsound"),
+                 ("theorem t : True := by\n  sym => sorry", "True", "unsound"),
+                 (grind + "show_term finish", goal, "search")]
+        version = subprocess.run([LEAN, "--version"], capture_output=True, text=True, timeout=60).stdout
+        if not re.search(r"version 4\.33\.", version):
+            # `bv_decide` and `bv_check` in these blocks came with v4.34.0.
+            bits = "theorem t (x : BitVec 2) : x + 0#2 = x := by\n  sym => "
+            cases += [(bits + "bv_decide", "∀ (x : BitVec 2), x + 0#2 = x", "code-execution"),
+                      (bits + 'bv_check "t.lrat"', "∀ (x : BitVec 2), x + 0#2 = x", "code-execution")]
+        strict = Resident("--strict")
+        self.addCleanup(strict.close)
+        for cmd, statement, rule in cases:
+            with self.subTest(cmd=cmd):
+                result = strict.send(request(cmd, statement))
+                self.assertFalse(result["ok"], result)
+                self.assertEqual(result.get("policy"), rule, result)
+        # What these blocks may still say: `grind => finish` passes the policy and is accepted.
+        result = strict.send(request(grind + "finish", goal))
+        self.assertTrue(result["ok"], result)
+
     def test_tactic_default_and_strict(self):
         for flags, expected in [((), True), (("--strict",), False)]:
             with speed_features.Server("--mode", "tactic", *flags) as server:
                 state = server.call(op="init", decl="theorem t : True := by")
                 result = server.call(op="apply", state=state["state"], tactic="native_decide")
                 self.assertEqual(result.get("proved", False), expected, result)
+
+    def test_strict_checks_the_options_a_tactic_server_init_sets(self):
+        # The `init` of a strict server is trusted, but may not set the options a candidate may not
+        # (docs/checking.md, which said `init` was not filtered at all).
+        for flags, expected in [((), True), (("--strict",), False)]:
+            with speed_features.Server("--mode", "tactic", *flags) as server:
+                result = server.call(op="init", preamble="set_option debug.skipKernelTC true",
+                                     decl="theorem t : True := by")
+                self.assertEqual(result["ok"], expected, result)
+                result = server.call(op="init", preamble="set_option maxHeartbeats 400000",
+                                     decl="theorem t : True := by")
+                self.assertTrue(result["ok"], result)
 
     def test_kernel_and_exported_replay_use_the_selected_axiom_policy(self):
         row = dict(id="kernel", name="t", type=["const", "True", []],

@@ -62,7 +62,8 @@ def rewrite (heap : ByteArray) (pages : Nat) (v : UInt8) : ByteArray := Id.run d
   return heap
 
 #eval show IO Unit from do
-  unless System.Platform.isLinux do return
+  -- Linux, whose `/proc` these checks read. (`System.Platform.isLinux` is newer than some versions Leaner supports.)
+  unless (← System.FilePath.pathExists "/proc/self/stat") do return
   -- (A cleared environment crashes the child on macOS, before and after.)
   expect "cleared environment" (← shell "printf '%s|%s' \"${HOME-unset}\" \"$LEAN_A\""
       { cmd := "sh", inheritEnv := false, env := #[("LEAN_A", "kept")] })
@@ -75,14 +76,17 @@ def rewrite (heap : ByteArray) (pages : Nat) (v : UInt8) : ByteArray := Id.run d
   -- With huge pages everywhere, `fork` write-protects 2 MB at a time: too few faults to tell.
   if (← IO.FS.readFile "/sys/kernel/mm/transparent_hugepage/enabled").contains "[always]" then return
   -- 64 MB written, then written again after a spawn. `fork` leaves at least one fault per folio of
-  -- at most 2 MB, so 32 or more; a child that shares the memory leaves none.
+  -- at most 2 MB, so 32 or more every time; a child that shares the memory leaves none. Other work on a
+  -- busy machine adds some now and then (24 seen once), so the fewest of three tries counts.
   let pages := 16384
-  let heap ← (← IO.FS.Handle.mk "/dev/zero" .read).read (pages * 4096).toUSize
-  let heap := rewrite heap pages 1
-  discard <| output { cmd := "true" }
-  let before ← minorFaults
-  let heap := rewrite heap pages 2
-  let faults := (← minorFaults) - before
-  unless faults < 16 do
-    throw <| .userError s!"spawning write-protected the parent's memory: {faults} faults rewriting 64 MB"
-  unless heap[4096]! == 2 do throw <| .userError "the heap was not rewritten"
+  let mut heap ← (← IO.FS.Handle.mk "/dev/zero" .read).read (pages * 4096).toUSize
+  heap := rewrite heap pages 1
+  let mut fewest := pages
+  for round in [0:3] do
+    discard <| output { cmd := "true" }
+    let before ← minorFaults
+    heap := rewrite heap pages (round + 2).toUInt8
+    fewest := min fewest ((← minorFaults) - before)
+  unless fewest < 16 do
+    throw <| .userError s!"spawning write-protected the parent's memory: {fewest} faults rewriting 64 MB"
+  unless heap[4096]! == 4 do throw <| .userError "the heap was not rewritten"

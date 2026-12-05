@@ -203,9 +203,21 @@ def setImportCaches (tree? : Option (LazyDiscrTree (Name × DeclMod)))
   ext.set tree?
   starLemmasExt.set starLemmas?
 
+/-- Leaner: the import tree and star-indexed lemmas of searches in another context than the imports' own, in a process
+whose import trees serve many requests (`LazyDiscrTree.searchRefs`). -/
+private builtin_initialize contextTrees : IO.Ref (Option (LazyDiscrTree.ContextTrees (Name × DeclMod))) ←
+  IO.mkRef .none
+
 /-- Create function for finding relevant declarations.
     Also captures dropped entries in starLemmasExt for fallback search. -/
 def libSearchFindDecls (ty : Expr) : MetaM (Array (Name × DeclMod)) := do
+  if ← LazyDiscrTree.sharedImportTrees then
+    -- Leaner: the search's context picks the tree, and this module's star-indexed lemmas, which Lean adds to the
+    -- process-global list at every search, are left out of it: `getStarLemmas` adds them for the search.
+    let (tree, stars) ← LazyDiscrTree.searchRefs ext starLemmasExt contextTrees
+    let moduleTreeRef ← LazyDiscrTree.createModuleTreeRef addImport droppedKeys
+    return ← LazyDiscrTree.findMatchesExt moduleTreeRef tree addImport droppedKeys constantsPerImportTask (some stars)
+      (fun _ v => v) ty
   let droppedRef := starLemmasExt
   findMatches ext addImport
       (droppedKeys := droppedKeys)
@@ -215,14 +227,20 @@ def libSearchFindDecls (ty : Expr) : MetaM (Array (Name × DeclMod)) := do
 
 /-- Get star-indexed lemmas (lazily computed during tree initialization). -/
 def getStarLemmas : MetaM (Array (Name × DeclMod)) := do
-  let ref := starLemmasExt
-  match ←ref.get with
-  | some lemmas => return lemmas
+  let shared ← LazyDiscrTree.sharedImportTrees
+  let ref ← if shared then pure (← LazyDiscrTree.searchRefs ext starLemmasExt contextTrees).2 else pure starLemmasExt
+  let lemmas ← match ←ref.get with
+  | some lemmas => pure lemmas
   | none =>
     -- If star lemmas aren't cached yet, trigger tree initialization by searching for a dummy type
     -- This will populate starLemmasExt as a side effect
     let _ ← libSearchFindDecls (mkConst ``True)
     pure ((←ref.get).getD #[])
+  if !shared then return lemmas
+  -- Leaner: the imports' star-indexed lemmas, then this module's own.
+  let moduleStars ← IO.mkRef none
+  discard <| LazyDiscrTree.createModuleTreeRef addImport droppedKeys (some moduleStars)
+  return lemmas ++ (← moduleStars.get).getD #[]
 
 /--
 Return an action that returns true when the remaining heartbeats is less
@@ -291,6 +309,11 @@ register_builtin_option librarySearch.shards : Nat := {
 register_builtin_option librarySearch.shard : Nat := {
   defValue := 0
   descr := "which of the `librarySearch.shards` shards of candidate lemmas this search tries"
+}
+
+register_builtin_option librarySearch.hypothesesFirst : Bool := {
+  defValue := false
+  descr := "try first the star-indexed lemmas whose explicit hypotheses are headed by the same constants as the goal's local hypotheses; off, they are tried in Lean's order, and the search reports the lemma Lean reports"
 }
 
 /-- With `librarySearch.shards` above one, the candidates whose lemma falls in this search's
@@ -400,12 +423,14 @@ private def headConst? (e : Expr) : Option Name :=
 /--
 The star-indexed lemmas, those whose conclusion is a variable or an equation between variables, are
 thousands, tried in the order they were imported, and none of them is matched to the goal by the
-discrimination tree. This puts first the lemmas whose explicit hypotheses are headed by the same
-constants as the goal's local hypotheses (`a ≠ 0` and `a * b = a * c` for `mul_left_cancel₀`), by
-the number of such hypotheses, keeping the import order among equals. Every lemma is still tried;
-only the order in which a passing search meets its lemma changes.
+discrimination tree. With `librarySearch.hypothesesFirst`, this puts first the lemmas whose explicit
+hypotheses are headed by the same constants as the goal's local hypotheses (`a ≠ 0` and
+`a * b = a * c` for `mul_left_cancel₀`), by the number of such hypotheses, keeping the import order
+among equals. Every lemma is still tried; only the order in which a passing search meets its lemma
+changes, and so which lemma it reports: off by default, so that a search reports what Lean reports.
 -/
-private def orderByHypotheses (goal : MVarId) (cands : Array Candidate) : MetaM (Array Candidate) :=
+private def orderByHypotheses (goal : MVarId) (cands : Array Candidate) : MetaM (Array Candidate) := do
+  unless librarySearch.hypothesesFirst.get (← getOptions) do return cands
   goal.withContext do
     let mut heads : NameSet := {}
     for h in ← getLocalHyps do

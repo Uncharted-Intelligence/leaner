@@ -190,11 +190,17 @@ def usedTheoremsAccumulate : MetaM Unit := do
 
 #eval show MetaM Unit from inScope usedTheoremsAccumulate
 
-/-- Fresh simp sets of equal data find the outcome, in far less work. -/
-def work (x : MetaM Unit) : MetaM Nat := do
+/-- Fresh simp sets of equal data find the outcome in far less work, and are charged what the calls took
+(`Lean.Turbo.charge`), so that the count stays about what `lean` counts. Runs `x` with this thread's log of recorded
+charges on, and returns the heartbeats it counted and whether its work alone, the count less the charges, was at most
+`max`: an overflow noted at the limit `max` sets the log's flag when the work alone is within it. -/
+def withWork (max : Nat) (x : MetaM Unit) : MetaM (Nat × Bool) := do
+  discard <| Lean.Turbo.setChargeLog true
   let start ← IO.getNumHeartbeats
   x
-  return (← IO.getNumHeartbeats) - start
+  let count := (← IO.getNumHeartbeats) - start
+  Lean.Turbo.noteOverflow start (start + count) max
+  return (count, ← Lean.Turbo.setChargeLog false)
 
 def repeatedSimp : MetaM Unit := do
   let e := (List.range 40).foldl (fun e _ => fApp e) (fApp (mkNatLit 0))
@@ -203,6 +209,7 @@ def repeatedSimp : MetaM Unit := do
     discard <| simp e ctx
 
 #eval show MetaM Unit from do
-  let plain ← work repeatedSimp
-  let checked ← work (inScope repeatedSimp)
-  unless checked * 2 < plain do throwError "expected far less work: {checked} against {plain}"
+  let (plain, _) ← withWork 0 repeatedSimp
+  let (checked, lessWork) ← withWork (plain / 2) (inScope repeatedSimp)
+  unless lessWork do throwError "expected far less work: more than half of {plain} without the charges"
+  unless checked * 10 ≥ plain * 9 do throwError "expected about the count of doing the work: {checked} against {plain}"

@@ -58,9 +58,12 @@ public:
             m_table = m_heap.data();
         }
         m_mask = capacity - 1;
-        // Later variables take precedence, as in the linear scan from the end.
+        // Later variables take precedence, as in the linear scan from the end. An entry that is not a variable
+        // matches nothing there, so it is left out: its first field is not a variable's name.
         for (size_t i = 0; i < n; i++) {
             object * v = get(i);
+            if (!is_fvar_core(v) && !is_mvar_core(v))
+                continue;
             size_t j = lean_name_hash(var_name(v)) & m_mask;
             while (m_table[j].m_var != nullptr &&
                    !(is_fvar_core(m_table[j].m_var) == is_fvar_core(v) &&

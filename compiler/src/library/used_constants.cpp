@@ -6,12 +6,14 @@ Released under Apache 2.0 license as described in the file LICENSE.
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#include <unordered_map>
 #include <utility>
 #include "runtime/object.h"
 #include "runtime/turbo_compat.h"
 #include "runtime/thread.h"
 #include "runtime/buffer.h"
 #include "runtime/compact.h"
+#include "runtime/alloc.h"
 #include "util/name.h"
 #include "kernel/expr.h"
 #include "kernel/declaration.h"
@@ -132,6 +134,86 @@ extern "C" LEAN_EXPORT uint8 lean_turbo_shared_guards_match(
     return true;
 }
 
+/* Environments that differ only in the extra module uses recorded for `shake`. A checked run records them as `lean`
+   does (`recordExtraModUseCore`, ExtraModUses.lean), at tactic steps, macros and the end of a `simp` call, and each
+   recording makes a new environment. The memos below key their entries by the environment's address, so a recording
+   hid all they held: milestone 20's checked runs, which began recording, were about 5% slower on the 10k (B211). None
+   of the memos reads these entries, and neither does anything they remember (only `shake` and the recording itself
+   do), so a recording in a checked run lists the environment it makes as an alias of the one it was made from, and
+   the memos key both by the first of them, the canonical one. The table holds a reference to each environment it
+   lists, so that no address in it is reused while it is listed, and it is emptied with the memos. */
+class env_aliases {
+    std::unordered_map<object *, object *> m_canonical;
+    // The environment looked up last, and its canonical one. An environment that is not listed is not held: if its
+    // address is reused, the new environment is not listed either, and listing one clears this.
+    object * m_last = nullptr;
+    object * m_last_canonical = nullptr;
+    uint64_t m_generation = compacted_region_generation();
+    // Another thread unloaded a region: the environments may hold its objects, and are left alone.
+    void abandon_if_regions_freed() {
+        uint64_t generation = compacted_region_generation();
+        if (generation == m_generation) return;
+        m_canonical = std::unordered_map<object *, object *>();
+        m_last = m_last_canonical = nullptr;
+        m_generation = generation;
+    }
+public:
+    ~env_aliases() {
+        if (compacted_region_generation() == m_generation) release();
+    }
+    object * canonical(object * env) {
+        if (m_canonical.empty()) return env;
+        abandon_if_regions_freed();
+        if (env == m_last) return m_last_canonical;
+        auto it = m_canonical.find(env);
+        object * c = it == m_canonical.end() ? env : it->second;
+        m_last = env;
+        m_last_canonical = c;
+        return c;
+    }
+    // Lists `to`, which recording extra module uses made from `from`, with `from`'s canonical environment.
+    void add(object * from, object * to) {
+        abandon_if_regions_freed();
+        if (from == to || m_canonical.find(to) != m_canonical.end()) return;
+        object * c = canonical(from);
+        if (c == from && m_canonical.find(from) == m_canonical.end()) {
+            lean_inc(from);
+            m_canonical.emplace(from, from);
+        }
+        lean_inc(to);
+        m_canonical.emplace(to, c);
+        m_last = m_last_canonical = nullptr;
+    }
+    void release() {
+        abandon_if_regions_freed();
+        for (auto & listed : m_canonical) lean_dec(listed.first);
+        m_canonical.clear();
+        m_last = m_last_canonical = nullptr;
+    }
+};
+MK_THREAD_LOCAL_GET_DEF(env_aliases, get_env_aliases);
+
+// The environment that keys the memos for `env`: `env` itself, unless recordings of extra module uses made it.
+static object * memo_env(object * env) {
+    return get_env_aliases().canonical(env);
+}
+
+static void release_env_aliases() {
+    if (get_env_aliases_tlocal) get_env_aliases_tlocal->release();
+}
+
+/* `to`, which a checked run's recording of an extra module use made from `from`, listed as the same environment for
+   the memos (ExtraModUses.lean). */
+extern "C" LEAN_EXPORT obj_res lean_turbo_env_alias(b_obj_arg from, obj_arg to) {
+    get_env_aliases().add(from, to);
+    return to;
+}
+
+// Whether the memos key the environments `a` and `b` as one.
+extern "C" LEAN_EXPORT uint8_t lean_turbo_same_memo_env(b_obj_arg a, b_obj_arg b) {
+    return a == b || memo_env(a) == memo_env(b);
+}
+
 extern "C" uint8 lean_turbo_env_contains(obj_arg env, obj_arg name);
 
 static bool env_contains(b_obj_arg env, b_obj_arg name) {
@@ -157,11 +239,12 @@ public:
             m_generation = 1;
         }
     }
-    bool contains(object * env, object * n) {
+    // `key` is `env`'s environment for the memos, whose constants are `env`'s.
+    bool contains(object * env, object * key, object * n) {
         entry & item = m_entries[lean_name_hash(n) % CAPACITY];
         if (item.generation == m_generation && lean_name_eq(item.name.raw(), n)) return true;
         if (!env_contains(env, n)) return false;
-        select_env(env);
+        select_env(key);
         item.name = object_ref(n, true);
         item.generation = m_generation;
         return true;
@@ -172,25 +255,39 @@ MK_THREAD_LOCAL_GET_DEF(environment_constant_cache, get_environment_constant_cac
 extern "C" LEAN_EXPORT uint8 lean_turbo_expr_constants_in(b_obj_arg env, b_obj_arg e_) {
     expr const & e = TO_REF(expr, e_);
     auto & cache = get_environment_constant_cache();
-    cache.select_env(env);
-    if (is_const(e)) return cache.contains(env, const_name(e).raw());
+    object * key = memo_env(env);
+    cache.select_env(key);
+    if (is_const(e)) return cache.contains(env, key, const_name(e).raw());
     used_name_set seen;
     bool valid = true;
     for_each(e, [&](expr const & s) {
         if (!valid) return false;
         if (is_const(s) && seen.insert(const_name(s).raw()))
-            valid = cache.contains(env, const_name(s).raw());
+            valid = cache.contains(env, key, const_name(s).raw());
         return valid;
     });
     return valid;
 }
 
 /* Fingerprints are admission hints only. Collisions never supply an equality result;
-   every reused result still passes the full shared-scope key and guards. */
+   every reused result still passes the full shared-scope key and guards.
+
+   The history is the current check's own: which path a comparison takes decides the heartbeats it is
+   charged (a shared result is charged the work stored with it, a comparison run is charged what it does),
+   so a history kept from earlier checks made a check's heartbeats, and whether it stays within
+   `maxHeartbeats`, depend on what the worker checked before it. */
 class defeq_admission_history {
     struct entry { uint64_t fingerprint = 0; uint8_t advice = 0; uint8_t cheap_uses = 0; };
     static constexpr size_t CAPACITY = 8192;
     entry m_entries[CAPACITY];
+    // Set by `lean_turbo_defeq_failures_release`, which runs on the thread before and after each of its
+    // checks: the entries are cleared when the next check first uses them.
+    bool m_stale = false;
+    void sync() {
+        if (LEAN_LIKELY(!m_stale)) return;
+        for (entry & item : m_entries) item = entry();
+        m_stale = false;
+    }
     static constexpr uint64_t MIN_WORK = 1024; // Raw small-allocation heartbeats.
     static uint64_t shape(expr const & e) {
         if (!has_fvar(e)) return hash(e);
@@ -214,7 +311,9 @@ class defeq_admission_history {
         return lean_uint64_mix_hash(lean_uint64_mix_hash(a, b), config) | 1;
     }
 public:
+    void release() { m_stale = true; }
     uint8_t probe(b_obj_arg t, b_obj_arg s, uint64_t config) {
+        sync();
         uint64_t h = fingerprint(t, s, config);
         entry & item = m_entries[(h >> 1) % CAPACITY];
         if (item.fingerprint != h) item = { h, 0, 0 };
@@ -222,6 +321,7 @@ public:
         return item.advice;
     }
     bool note(b_obj_arg t, b_obj_arg s, uint64_t config, uint64_t work) {
+        sync();
         uint64_t h = fingerprint(t, s, config);
         bool worth = work >= MIN_WORK;
         m_entries[(h >> 1) % CAPACITY] = { h, static_cast<uint8_t>(worth ? 2 : 1), 0 };
@@ -244,7 +344,12 @@ extern "C" LEAN_EXPORT uint8_t lean_turbo_defeq_admission_note(
    exactly, and the metavariable context, local context, local instances, environment and options by
    address. An entry holds all of them, so their addresses cannot be reused and they cannot be updated
    in place. The objects may reach compacted regions: the thread freeing a region releases its entries
-   first, and other threads abandon theirs without touching them once the region generation changes. */
+   first, and other threads abandon theirs without touching them once the region generation changes. An entry
+   keeps the heartbeats its failure took, which a check that finds it is charged (`find`): `lean` checks the
+   unification again. A unification does not read binder annotations, and a failure returns no term, so its terms
+   compare without them; a table of values compares them too (`m_binders`), since what it returns was built from the
+   stored terms, and the binder annotations of a term change what elaborating it gives (`exact h` with
+   `h : ∀ {x}, P x` closes `∀ {x}, P x` and not `∀ x, P x`), as Lean's `Expr.equal` compares them. */
 class defeq_failure_memo {
 public:
     static constexpr size_t STATE = 5;
@@ -257,6 +362,8 @@ public:
     };
 private:
     size_t m_capacity;
+    // Whether the terms of a key must have the same binder annotations as the entry's (`is_bi_equal`).
+    bool m_binders;
     struct entry {
         object * m_t = nullptr;
         object * m_s = nullptr;
@@ -265,10 +372,23 @@ private:
         object * m_state[STATE] = {};
         // what the key maps to, in a table of values
         object * m_value = nullptr;
+        // the heartbeats the failure took
+        uint64_t m_work = 0;
     };
     std::vector<entry> m_entries;
-    // Fingerprints of the failures seen once. A collision only admits an entry early.
+    // Fingerprints of the keys seen once, `WAYS` to a slot, the newest first: a key is admitted when its fingerprint
+    // is still in its slot the next time it is seen. The slot is the key's structural one (`slot`), so which keys share
+    // a slot, and which fingerprint a new one pushes out, are the same in every run of the same requests; the
+    // fingerprint mixes in the addresses of the state objects only to tell states apart. (A slot taken from the
+    // addresses, which differ from run to run, made the admissions, and so what a check was charged, differ between
+    // identical runs.) A fingerprint that is not the key's own admits an entry early. Allocated at the first
+    // `seen_before`.
+    static constexpr size_t WAYS = 4;
     std::vector<uint64_t> m_seen;
+    // The checks released so far, mixed into the fingerprints: a failure seen in an earlier check is not
+    // admitted at its first sight in this one, which would make what a check stores and is charged for
+    // depend on the checks before it.
+    uint64_t m_epoch = 0;
     // The slots in use, to release them without visiting the whole table.
     std::vector<uint32_t> m_used;
     uint64_t m_generation = compacted_region_generation();
@@ -294,32 +414,49 @@ private:
         return lean_uint64_mix_hash(h, k.m_config) % m_capacity;
     }
     bool seen_before(key const & k) {
+        if (m_seen.empty()) m_seen.resize(m_capacity * WAYS);
         uint64_t h = lean_uint64_mix_hash(hash(TO_REF(expr, k.m_t)), hash(TO_REF(expr, k.m_s)));
         h = lean_uint64_mix_hash(h, k.m_config ^ k.m_extra);
         for (object * o : k.m_state) h = lean_uint64_mix_hash(h, reinterpret_cast<uint64_t>(o));
-        uint64_t & seen = m_seen[h % m_capacity];
-        if (seen == h) return true;
-        seen = h;
+        h = lean_uint64_mix_hash(h, m_epoch);
+        uint64_t * ways = m_seen.data() + slot(k) * WAYS;
+        for (size_t i = 0; i < WAYS; i++)
+            if (ways[i] == h) return true;
+        // The newest fingerprint goes first, and the oldest drops out.
+        for (size_t i = WAYS - 1; i > 0; i--) ways[i] = ways[i - 1];
+        ways[0] = h;
         return false;
     }
-    static bool matches(entry const & e, key const & k) {
+    bool same_term(object * a, object * b) const {
+        return m_binders ? is_bi_equal(TO_REF(expr, a), TO_REF(expr, b)) : TO_REF(expr, a) == TO_REF(expr, b);
+    }
+    bool matches(entry const & e, key const & k) const {
         if (!e.m_t || e.m_config != k.m_config || e.m_extra != k.m_extra) return false;
         for (size_t i = 0; i < STATE; i++)
             if (e.m_state[i] != k.m_state[i]) return false;
-        return TO_REF(expr, k.m_t) == TO_REF(expr, e.m_t) && TO_REF(expr, k.m_s) == TO_REF(expr, e.m_s);
+        if (!same_term(k.m_t, e.m_t)) return false;
+        // A key holding one term twice, as the app memo's do, compares it once: each comparison is charged.
+        return (k.m_s == k.m_t && e.m_s == e.m_t) || same_term(k.m_s, e.m_s);
     }
 public:
-    explicit defeq_failure_memo(size_t capacity = 8192) : m_capacity(capacity) {}
+    explicit defeq_failure_memo(size_t capacity = 8192, bool binders = false) :
+        m_capacity(capacity), m_binders(binders) {}
     ~defeq_failure_memo() {
         if (compacted_region_generation() == m_generation) release();
     }
     void release() {
         for (uint32_t i : m_used) drop(m_entries[i]);
         m_used.clear();
+        m_epoch++;
     }
-    bool find(key const & k) {
+    /* Whether `k` is remembered, with the heartbeats its failure took in `work`. */
+    bool find(key const & k, uint64_t & work) {
         abandon_if_regions_freed();
-        return !m_entries.empty() && matches(m_entries[slot(k)], k);
+        if (m_entries.empty()) return false;
+        entry const & e = m_entries[slot(k)];
+        if (!matches(e, k)) return false;
+        work = e.m_work;
+        return true;
     }
     /* The value of `k`, borrowed, or `nullptr`. */
     object * find_value(key const & k) {
@@ -331,10 +468,7 @@ public:
     /* Whether a key with this fingerprint was seen before, noting it. */
     bool note_seen(key const & k) {
         abandon_if_regions_freed();
-        if (m_entries.empty()) {
-            m_entries.resize(m_capacity);
-            m_seen.resize(m_capacity);
-        }
+        if (m_entries.empty()) m_entries.resize(m_capacity);
         return seen_before(k);
     }
     void store_value(key const & k, object * value) {
@@ -342,12 +476,9 @@ public:
         lean_inc(value);
         m_entries[slot(k)].m_value = value;
     }
-    void store(key const & k, bool on_repeat) {
+    void store(key const & k, bool on_repeat, uint64_t work = 0) {
         abandon_if_regions_freed();
-        if (m_entries.empty()) {
-            m_entries.resize(m_capacity);
-            m_seen.resize(m_capacity);
-        }
+        if (m_entries.empty()) m_entries.resize(m_capacity);
         if (on_repeat && !seen_before(k)) return;
         size_t index = slot(k);
         entry & e = m_entries[index];
@@ -359,6 +490,7 @@ public:
         e.m_s = k.m_s;
         e.m_config = k.m_config;
         e.m_extra = k.m_extra;
+        e.m_work = work;
         for (size_t i = 0; i < STATE; i++) {
             lean_inc(k.m_state[i]);
             e.m_state[i] = k.m_state[i];
@@ -370,14 +502,14 @@ MK_THREAD_LOCAL_GET_DEF(defeq_failure_memo, get_defeq_failure_memo);
 /* Applications built by `mkAppM`. `nlinarith` multiplies all pairs of hypotheses, so one proof asks for tens
    of thousands of them, again in each of its calls. */
 struct app_memo : public defeq_failure_memo {
-    app_memo() : defeq_failure_memo(65536) {}
+    app_memo() : defeq_failure_memo(65536, true) {}
 };
 MK_THREAD_LOCAL_GET_DEF(app_memo, get_app_memo);
 
 /* Lemmas that `simp` could not apply to a term. Each of its calls starts without what the calls before it
    found, and a proof calls it on the same hypotheses again and again. */
 struct rewrite_memo : public defeq_failure_memo {
-    rewrite_memo() : defeq_failure_memo(131072) {}
+    rewrite_memo() : defeq_failure_memo(131072, true) {}
 };
 MK_THREAD_LOCAL_GET_DEF(rewrite_memo, get_rewrite_memo);
 
@@ -412,10 +544,11 @@ struct shared_terms {
     void abandon_if_regions_freed() {
         if (compacted_region_generation() != m_generation) clear();
     }
+    // The slot of a term with the parts `a` and `b`, from their structural hashes, which each term caches: the same
+    // in every run of the same requests. (Their addresses, which differ from run to run, made which terms were found
+    // again, and so what a run allocated and was charged, differ between identical runs.)
     static size_t mix(object * a, object * b) {
-        uint64_t x = (reinterpret_cast<uintptr_t>(a) >> 3) * 0x9E3779B97F4A7C15ull;
-        uint64_t y = (reinterpret_cast<uintptr_t>(b) >> 3) * 0xC2B2AE3D27D4EB4Full;
-        return static_cast<size_t>((x ^ (y >> 7) ^ (x >> 29)) >> 16);
+        return static_cast<size_t>(lean_uint64_mix_hash(hash(TO_REF(expr, a)), hash(TO_REF(expr, b))));
     }
     object *& app_slot(object * f, object * a) { return m_apps[mix(f, a) & (g_apps - 1)]; }
     object *& const_slot(object * n) { return m_consts[name::hash(n) & (g_others - 1)]; }
@@ -571,14 +704,16 @@ static void release_defeq_failure_memo() {
 }
 
 /* Whether a constant is unfolded, as `getUnfoldableConst?` answered for an environment and a setting. An entry
-   holds the name, the environment, whose address is its identity, and the answer wrapped in `some`. The entries
-   of a name are four neighbours: one constant is asked about under several settings in turn. */
+   holds the name, the environment, whose address is its identity, the answer wrapped in `some`, and the heartbeats
+   finding the answer took, which a question that finds it is charged. The entries of a name are four neighbours:
+   one constant is asked about under several settings in turn. */
 struct unfoldable_memo {
     struct entry {
         object * m_name = nullptr;
         object * m_env = nullptr;
         uint64_t m_setting = 0;
         object * m_answer = nullptr;
+        uint64_t m_work = 0;
         bool is(object * n, object * env, uint64_t setting) const {
             return m_env == env && m_setting == setting && m_name != nullptr && lean_name_eq(m_name, n);
         }
@@ -634,6 +769,8 @@ struct unfoldable_memo {
     void release() {
         for (uint32_t i : m_used) drop(m_entries[i]);
         m_used.clear();
+        // Which neighbour is replaced next is the check's own too.
+        m_next.assign(m_next.size(), 0);
         m_expected = nullptr;
     }
 };
@@ -651,13 +788,26 @@ static bool g_unfoldable_memo_enabled = true;
 // one remembered, and a difference is written to the file.
 static char const * g_unfoldable_shadow = nullptr;
 
+extern "C" lean_obj_res lean_turbo_note_charge(uint64_t at, uint64_t amount);
+
+/* Charges `work` heartbeats for a step that a memo answered and `lean` takes again: what the step took when it was
+   taken. As `Lean.Turbo.charge` (CoreM.lean), it is logged as a recorded charge, so that a heartbeat limit that only
+   recorded charges overflow makes the checker elaborate the candidate again, without the memos (`runtime/turbo.c`). */
+static void charge_remembered(uint64_t work) {
+    if (work == 0) return;
+    uint64_t before = get_num_heartbeats();
+    add_heartbeats(work);
+    lean_turbo_note_charge(before, work);
+}
+
 extern "C" LEAN_EXPORT obj_res lean_turbo_unfoldable_find(b_obj_arg n, b_obj_arg env, uint64_t setting) {
     if (!g_unfoldable_memo_enabled) return lean_box(0);
     unfoldable_memo & memo = current_unfoldable_memo();
-    unfoldable_memo::entry * e = memo.find(n, env, setting);
+    unfoldable_memo::entry * e = memo.find(n, memo_env(env), setting);
     memo.m_expected = nullptr;
     if (e == nullptr) return lean_box(0);
     if (LEAN_UNLIKELY(g_unfoldable_shadow != nullptr)) { memo.m_expected = e; return lean_box(0); }
+    charge_remembered(e->m_work);
     lean_inc(e->m_answer);
     return e->m_answer;
 }
@@ -685,7 +835,7 @@ static void shadow_unfoldable(unfoldable_memo & memo, b_obj_arg answer) {
 }
 
 extern "C" LEAN_EXPORT uint8_t lean_turbo_unfoldable_store(b_obj_arg n, b_obj_arg env, uint64_t setting,
-                                                           b_obj_arg answer) {
+                                                           b_obj_arg answer, uint64_t work) {
     if (!g_unfoldable_memo_enabled) return false;
     unfoldable_memo & memo = current_unfoldable_memo();
     if (LEAN_UNLIKELY(memo.m_expected != nullptr)) { shadow_unfoldable(memo, answer); return true; }
@@ -693,10 +843,11 @@ extern "C" LEAN_EXPORT uint8_t lean_turbo_unfoldable_store(b_obj_arg n, b_obj_ar
     object * wrapped = lean_alloc_ctor(1, 1, 0);
     lean_inc(answer);
     lean_ctor_set(wrapped, 0, answer);
+    object * key = memo_env(env);
     lean_inc(n);
-    lean_inc(env);
+    lean_inc(key);
     if (e.m_name != nullptr) { lean_dec(e.m_name); lean_dec(e.m_env); lean_dec(e.m_answer); }
-    e.m_name = n; e.m_env = env; e.m_setting = setting; e.m_answer = wrapped;
+    e.m_name = n; e.m_env = key; e.m_setting = setting; e.m_answer = wrapped; e.m_work = work;
     return true;
 }
 
@@ -710,11 +861,12 @@ static void release_run_tables() {
     release_defeq_failure_memo();
     release_shared_terms();
     release_unfoldable_memo();
+    release_env_aliases();
 }
 
 static defeq_failure_memo::key app_memo_key(b_obj_arg t, uint64_t config, uint64_t extra, b_obj_arg insts,
                                             b_obj_arg env, b_obj_arg opts) {
-    return {t, t, config, extra, {lean_box(0), lean_box(0), insts, env, opts}};
+    return {t, t, config, extra, {lean_box(0), lean_box(0), insts, memo_env(env), opts}};
 }
 
 extern "C" LEAN_EXPORT obj_res lean_turbo_app_memo_find(
@@ -742,7 +894,7 @@ extern "C" LEAN_EXPORT uint8_t lean_turbo_app_memo_store(
 
 static defeq_failure_memo::key rewrite_memo_key(b_obj_arg e, b_obj_arg proof, uint64_t config, uint64_t extra,
                                                 b_obj_arg insts, b_obj_arg env, b_obj_arg opts) {
-    return {e, proof, config, extra, {lean_box(0), lean_box(0), insts, env, opts}};
+    return {e, proof, config, extra, {lean_box(0), lean_box(0), insts, memo_env(env), opts}};
 }
 
 extern "C" LEAN_EXPORT obj_res lean_turbo_rewrite_memo_find(
@@ -776,9 +928,11 @@ void initialize_defeq_failure_memo() {
 }
 
 extern "C" LEAN_EXPORT uint8_t lean_turbo_defeq_failures_release() {
-    if (g_defeq_failure_memo_enabled) release_defeq_failure_memo();
+    if (get_defeq_admission_history_tlocal) get_defeq_admission_history_tlocal->release();
+    release_defeq_failure_memo();
     release_shared_terms();
     release_unfoldable_memo();
+    release_env_aliases();
     return true;
 }
 
@@ -786,14 +940,19 @@ extern "C" LEAN_EXPORT uint8_t lean_turbo_defeq_failure_find(
         b_obj_arg t, b_obj_arg s, uint64_t config, uint64_t extra,
         b_obj_arg mctx, b_obj_arg lctx, b_obj_arg insts, b_obj_arg env, b_obj_arg opts) {
     if (!g_defeq_failure_memo_enabled) return false;
-    return get_defeq_failure_memo().find({t, s, config, extra, {mctx, lctx, insts, env, opts}});
+    uint64_t work = 0;
+    if (!get_defeq_failure_memo().find({t, s, config, extra, {mctx, lctx, insts, memo_env(env), opts}}, work))
+        return false;
+    charge_remembered(work);
+    return true;
 }
 
 extern "C" LEAN_EXPORT uint8_t lean_turbo_defeq_failure_store(
         b_obj_arg t, b_obj_arg s, uint64_t config, uint64_t extra,
-        b_obj_arg mctx, b_obj_arg lctx, b_obj_arg insts, b_obj_arg env, b_obj_arg opts, uint8_t on_repeat) {
+        b_obj_arg mctx, b_obj_arg lctx, b_obj_arg insts, b_obj_arg env, b_obj_arg opts, uint8_t on_repeat,
+        uint64_t work) {
     if (g_defeq_failure_memo_enabled)
-        get_defeq_failure_memo().store({t, s, config, extra, {mctx, lctx, insts, env, opts}}, on_repeat);
+        get_defeq_failure_memo().store({t, s, config, extra, {mctx, lctx, insts, memo_env(env), opts}}, on_repeat, work);
     return true;
 }
 

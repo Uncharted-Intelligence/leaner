@@ -364,10 +364,20 @@ where
         let finished ← IO.Promise.new
         let altPromises ← altStxs.mapM fun _ => IO.Promise.new
         let cancelTk? := (← readThe Core.Context).cancelTk?
+        -- The goals of the alternatives and the variables generalized, cleared and tagged were made
+        -- by elaborating this tactic afresh, and a reused alternative restores the state the old
+        -- version reached, whose metavariable context names the goals and variables of its own
+        -- elaboration. The two agree only when both elaborations made the same ones: a checker that
+        -- answers an instance problem from an earlier run instead of searching again draws fewer
+        -- fresh names, and its goals would then name other metavariables of the restored context.
+        let ngen ← getNGen
+        let split := mkAtom <| toString (alts.map (·.mvarId.name), generalized.map (·.name),
+          toClear.map (·.name), toTag.map (·.2.name), numEqs, ngen.namePrefix, ngen.idx)
         tacSnap.new.resolve {
           transformed.raw := {
-            -- save all relevant syntax here for comparison with next document version
-            stx := mkNullNode altStxs
+            -- save all relevant syntax here for comparison with next document version; the split
+            -- follows the alternatives, which `withNarrowedArgTacticReuse` compares up to their index
+            stx := mkNullNode (altStxs.push split)
             diagnostics := .empty
             inner? := none
             finished := {
@@ -389,6 +399,8 @@ where
             -- (access to `raw` is fine here as there should be no transformation in this case
             -- anyway, see `resolve` above)
             let oldParsed := old.val.get.transformed.raw
+            -- reuse an alternative only after the same split (see `split` above)
+            guard <| oldParsed.stx.getArgs.back?.map (·.getAtomVal) == some split.getAtomVal
             -- use old version of `mkNullNode altsSyntax` as guard, will be compared with new
             -- version and picked apart in `applyAltStx`
             return ⟨oldParsed.stx, (← old.val.get.next[i]?)⟩

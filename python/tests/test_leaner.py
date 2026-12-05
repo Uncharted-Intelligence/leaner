@@ -92,6 +92,31 @@ def test_resident_checker_keeps_an_unread_verdict_out_of_the_next_batch(fake: Pa
         assert [r.ok for r in rc.check([{"cmd": cmd} for cmd in passing])] == [True, True, True]
 
 
+def test_a_cancel_before_the_batch_is_written_still_cancels(fake: Path) -> None:
+    """`cancel` from another thread while `check_unordered` is consumed: the batch is written only after the
+    one before it, left unread, has been read off. A cancel that came first went to the engine, which did not
+    know the id yet and ignored it, and the request ran to its end."""
+    import threading
+    import time
+
+    with resident(fake) as rc:
+        # A batch read halfway: its slow request is still being answered when the next batch is consumed.
+        unread = rc.check_unordered([("fast", "theorem a : 1 = 1 := rfl"), ("slow", "SLOW")])
+        next(unread)
+        del unread
+        verdicts = []
+        consumer = threading.Thread(
+            target=lambda: verdicts.extend(rc.check_unordered([("x", "HOLD")])), daemon=True)
+        consumer.start()
+        time.sleep(0.3)
+        rc.cancel("x")
+        consumer.join(timeout=15)
+        alive = consumer.is_alive()
+    consumer.join(timeout=15)
+    assert not alive, "the cancel was lost: the request was still being checked"
+    assert [(v.id, v.canceled) for v in verdicts] == [("x", True)]
+
+
 def test_resident_checker_restarts_after_the_engine_exits(fake: Path) -> None:
     rc = resident(fake)
     try:
@@ -114,6 +139,25 @@ def test_resident_checker_refuses_duplicate_ids_and_ordered_modes(fake: Path) ->
         resident(fake, mode="inline")
 
 
+def test_warm_up_stops_waiting_at_its_timeout(fake: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`warm_up(timeout_s)` bounds the wait: an engine that has not answered in time is stopped
+    rather than waited for, and the next call starts a fresh one."""
+    import time
+
+    monkeypatch.setenv("FAKE_LEANER_STARTUP_S", "20")
+    rc = resident(fake)
+    try:
+        t0 = time.monotonic()
+        with pytest.raises(LeanerTimeout, match="warm-up"):
+            rc.warm_up(timeout_s=1)
+        assert time.monotonic() - t0 < 10
+        assert not rc.running
+        monkeypatch.delenv("FAKE_LEANER_STARTUP_S")
+        assert rc.warm_up(timeout_s=60) < 60 and rc.running
+    finally:
+        rc.close()
+
+
 def test_resident_checker_empty_batch_is_free(fake: Path) -> None:
     rc = resident(fake)
     assert rc.check([]) == []
@@ -127,6 +171,30 @@ def test_check_returns_request_order(fake: Path) -> None:
     results = checker(fake).check(reqs)
     assert [r.id for r in results] == [i for i, _ in reqs]
     assert all(r.ok for r in results)
+
+
+def test_check_terms_returns_the_order_of_the_lines(fake: Path) -> None:
+    """`check_terms` returned the verdicts in the engine's completion order: a caller pairing them with its
+    lines, as `check` allows, gave wrong terms other terms' verdicts. They come in the order of the lines now,
+    matched by id, with the same guarantees as `check`."""
+    import json
+
+    from leaner.errors import LeanerError
+
+    lines = [json.dumps({"id": f"t{i}", "name": f"t{i}", "value": "BOOM" if i % 2 else ["const", "True.intro", []]})
+             for i in range(10)]
+    lines.append(json.dumps({"name": "anonymous", "value": ["const", "True.intro", []]}))
+    results = checker(fake).check_terms(lines)
+    assert [r.id for r in results] == [f"t{i}" for i in range(10)] + ["req-10"]
+    assert [r.ok for r in results] == [i % 2 == 0 for i in range(10)] + [True]
+    with pytest.raises(LeanerUsageError, match="unique"):
+        checker(fake).check_terms([json.dumps({"id": "same"}), json.dumps({"id": "same"})])
+    with pytest.raises(LeanerUsageError, match="must be a string"):
+        checker(fake).check_terms([json.dumps({"id": 7})])
+    with pytest.raises(LeanerUsageError, match="not JSON"):
+        checker(fake).check_terms(["{not json"])
+    with pytest.raises(LeanerError, match="one-result-per-request"):
+        checker(fake).check_terms([json.dumps({"id": "gone", "value": "DROPME"}), json.dumps({"id": "kept"})])
 
 
 def test_check_reports_failures_with_a_reason(fake: Path) -> None:
@@ -151,6 +219,19 @@ def test_missing_verdict_is_an_error_not_a_short_list(fake: Path) -> None:
 
     with pytest.raises(LeanerError, match="one-result-per-request"):
         checker(fake).check([("a", "DROPME"), ("b", "theorem b : True := trivial")])
+
+
+def test_unordered_checks_keep_the_same_guarantees(fake: Path) -> None:
+    """`check_unordered` matches verdicts to requests by id as `check` does: it refuses repeated ids,
+    and a request without a verdict is an error, not a shorter stream."""
+    from leaner.errors import LeanerError
+
+    with pytest.raises(LeanerUsageError, match="unique"):
+        list(checker(fake).check_unordered([("same", "a"), ("same", "b")]))
+    with pytest.raises(LeanerError, match="one-result-per-request"):
+        list(checker(fake).check_unordered([("a", "DROPME"), ("b", "theorem b : True := trivial")]))
+    results = list(checker(fake).check_unordered([("x", "theorem x : True := trivial"), ("y", "BOOM")]))
+    assert sorted(r.id for r in results) == ["x", "y"]
 
 
 def test_non_json_output_is_an_error(fake: Path) -> None:
@@ -375,6 +456,35 @@ def test_state_from_a_previous_epoch_is_refused(fake: Path) -> None:
             s.apply(state, "simp")
 
 
+def test_a_state_from_a_process_that_died_is_refused(fake: Path) -> None:
+    """Every server process numbers its states from 0, so a handle from a process that died between
+    two requests (the OOM killer, say) names another proof's state in the process that replaces it.
+    It must be refused, not applied there: here that would report a proof of `False`."""
+    with server(fake) as s:
+        unprovable = s.init("theorem a : False := by")
+        s._proc.kill()
+        s._proc.wait()
+        provable = s.init("theorem b : True := by")
+        assert provable.state_id == unprovable.state_id
+        with pytest.raises(LeanerStateAffinityError, match="epoch"):
+            s.apply(unprovable, "close")
+        with pytest.raises(LeanerStateAffinityError, match="epoch"):
+            s.apply_many(unprovable, ["close"])
+        assert s.apply(provable, "close").proved
+
+
+def test_a_state_from_before_close_is_refused_after_a_new_start(fake: Path) -> None:
+    """`close` ends the process that issued the handles; starting the server again must not
+    revive them."""
+    s = server(fake)
+    with s:
+        unprovable = s.init("theorem a : False := by")
+    with s:
+        s.init("theorem b : True := by")
+        with pytest.raises(LeanerStateAffinityError, match="epoch"):
+            s.apply(unprovable, "close")
+
+
 def test_desync_restarts_and_raises(fake: Path) -> None:
     with server(fake) as s:
         state = s.init("theorem t : True := by")
@@ -392,6 +502,70 @@ def test_client_timeout_restarts_the_process(fake: Path) -> None:
         with pytest.raises(LeanerTimeout):
             s.apply(state, "HANG")
         assert s.init("theorem t3 : True := by").n_goals == 1
+
+
+def test_a_slow_start_is_not_charged_to_the_first_request(fake: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A server reads no request before its import is done, which can take longer than any one
+    request should (a cold cache, a loaded machine). The first request after a start waits for the
+    start under `start_timeout_s`; `request_timeout_s` bounds each request once the server is up.
+    Charged to the first request, the import timed it out, and the replacement imported again:
+    the server never became usable."""
+    import time
+
+    monkeypatch.setenv("FAKE_LEANER_STARTUP_S", "3")
+    with server(fake, request_timeout_s=1.0) as s:
+        state = s.init("theorem t : True := by")
+        assert state.n_goals == 1
+        t0 = time.monotonic()
+        with pytest.raises(LeanerTimeout, match="did not answer"):
+            s.apply(state, "HANG")
+        assert time.monotonic() - t0 < 2.5
+        # The replacement imports again, and its first request waits for that too.
+        assert s.init("theorem t2 : True := by").n_goals == 1
+
+
+def test_a_start_past_start_timeout_s_is_stopped(fake: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+
+    monkeypatch.setenv("FAKE_LEANER_STARTUP_S", "20")
+    s = server(fake, start_timeout_s=1.0)
+    try:
+        t0 = time.monotonic()
+        with pytest.raises(LeanerTimeout, match="did not start"):
+            s.init("theorem t : True := by")
+        assert time.monotonic() - t0 < 10
+        assert s._proc is None
+    finally:
+        s.close()
+
+
+def test_async_a_slow_start_is_not_charged_to_the_first_request(fake: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+
+    from leaner.aio import AsyncTacticServer
+
+    monkeypatch.setenv("FAKE_LEANER_STARTUP_S", "3")
+
+    async def go() -> None:
+        async with AsyncTacticServer(0, binary=fake, launcher=(sys.executable,), use_lake_env=False,
+                                     request_timeout_s=1.0) as s:
+            state = await s.init("theorem t : True := by")
+            assert state.n_goals == 1
+            t0 = time.monotonic()
+            with pytest.raises(LeanerTimeout, match="timed out"):
+                await s.apply(state, "HANG")
+            assert time.monotonic() - t0 < 2.5
+            assert (await s.init("theorem t2 : True := by")).n_goals == 1
+        async with AsyncTacticServer(0, binary=fake, launcher=(sys.executable,), use_lake_env=False,
+                                     start_timeout_s=0.5) as s:
+            monkeypatch.setenv("FAKE_LEANER_STARTUP_S", "20")
+            await s.restart()
+            t0 = time.monotonic()
+            with pytest.raises(LeanerTimeout, match="did not start"):
+                await s.init("theorem t : True := by")
+            assert time.monotonic() - t0 < 10
+
+    asyncio.run(go())
 
 
 def test_server_hard_timeout_is_classified_and_restarted(fake: Path) -> None:
@@ -420,7 +594,141 @@ def test_pool_leases_are_exclusive(fake: Path) -> None:
             assert one.server_id != two.server_id
 
 
+def test_pool_leases_and_searches_exclude_each_other(fake: Path) -> None:
+    """A lease is exclusive: no search goes to the server it holds, and it does not take a
+    server a search is on."""
+    import queue
+
+    with TacticServerPool(
+        size=2, binary=fake, launcher=(sys.executable,), use_lake_env=False
+    ) as pool:
+        with pool.lease() as leased:
+            with pool.search() as s:
+                assert s.server_id != leased.server_id
+        with pool.search() as s:
+            with pool.lease() as leased:
+                assert leased.server_id != s.server_id
+                with pytest.raises(queue.Empty):
+                    pool.lease(timeout=0.2)
+
+
+def test_a_search_or_lease_outliving_its_pool_starts_no_process(fake: Path) -> None:
+    """Closing a pool ends its processes for good. A search closed afterwards has nothing to drop
+    (its states went with the processes), and a lease's server refuses requests: neither may start
+    a process -- with Mathlib, seconds of import and gigabytes -- that nothing would ever stop."""
+    with TacticServerPool(
+        size=2, binary=fake, launcher=(sys.executable,), use_lake_env=False
+    ) as pool:
+        search = pool.search()
+        search.init("theorem t : True := by")
+        leased = pool.lease().__enter__()
+    search.close()
+    with pytest.raises(LeanerError, match="closed"):
+        leased.init("theorem u : True := by")
+    assert [s._proc for s in pool._servers] == [None, None]
+
+
+def test_a_search_whose_server_fails_while_it_closes_is_still_released(fake: Path) -> None:
+    """Closing a search drops its states, best effort: a server that times out or dies meanwhile has
+    lost them anyway. The search must still be released, or its server could never be leased again."""
+    import queue
+    import signal
+
+    with TacticServerPool(
+        size=1, binary=fake, launcher=(sys.executable,), use_lake_env=False, request_timeout_s=0.5
+    ) as pool:
+        search = pool.search()
+        state = search.init("theorem t : True := by")
+        search.apply(state, "simp")
+        os.kill(pool._servers[0]._proc.pid, signal.SIGSTOP)  # the drop will time out
+        search.close()
+        assert pool.live_searches == 0
+        with pool.lease(timeout=5) as server:
+            assert server.init("theorem u : True := by").n_goals == 1
+        with pytest.raises(queue.Empty):
+            with pool.search(), pool.lease(timeout=0.2):
+                pass
+
+
 # ------------------------------------------------------------------- async --
+def test_async_search_finishing_while_its_pool_closes_exits_cleanly(fake: Path) -> None:
+    """A search drops its states as it exits. If the pool closes meanwhile, the states are gone with
+    the process, and leaving `async with pool.search()` must not raise for it."""
+
+    async def go() -> None:
+        def factory(server_id: int):
+            return SubprocessJsonlTransport(
+                (sys.executable, str(fake), "--mode", "tactic"), env=dict(os.environ)
+            )
+
+        pool = AsyncTacticServerPool(size=1, transport_factory=factory)
+        await pool.start()
+        leaving = asyncio.Event()
+
+        async def searcher() -> str:
+            async with pool.search() as s:
+                state = await s.init("theorem t : True := by")
+                await s.apply(state, "simp")
+                await s.apply(state, "simp")
+                leaving.set()
+            return "exited"
+
+        task = asyncio.create_task(searcher())
+        await leaving.wait()
+        await pool.close()
+        assert await task == "exited"
+
+    asyncio.run(go())
+
+
+def test_async_server_closed_during_a_bad_response_starts_no_process() -> None:
+    """A response the client cannot decode makes it replace the process that sent it -- but not
+    after `close`, which has already run and will not run again for a process started now."""
+    from leaner.aio import AsyncTacticServer
+
+    transports: list = []
+
+    class Held:
+        """Answers each request once released, with an envelope but no state."""
+
+        def __init__(self, release: asyncio.Event) -> None:
+            self.release, self.running = release, False
+
+        async def start(self) -> None:
+            self.running = True
+
+        async def request(self, payload, *, timeout_s: float):
+            await self.release.wait()
+            return {"id": payload["id"], "ok": True}
+
+        async def close(self) -> None:
+            self.running = False
+
+    async def go() -> None:
+        release = asyncio.Event()
+
+        def factory(server_id: int) -> Held:
+            transports.append(Held(release))
+            return transports[-1]
+
+        server = AsyncTacticServer(0, factory)
+        await server.start()
+        init = asyncio.create_task(server.init("theorem t : True := by"))
+        await asyncio.sleep(0)  # `init` holds the server, waiting for its response
+        closing = asyncio.create_task(server.close())
+        await asyncio.sleep(0)  # `close` waits for it
+        release.set()
+        with pytest.raises(LeanerProtocolError):
+            await init
+        await closing
+        assert [t.running for t in transports] == [False] * len(transports)
+        with pytest.raises(LeanerError, match="closed"):
+            await server.restart()
+        assert [t.running for t in transports] == [False] * len(transports)
+
+    asyncio.run(go())
+
+
 def test_async_pool_round_trip(fake: Path) -> None:
     async def go() -> None:
         def factory(server_id: int):
@@ -545,6 +853,37 @@ def test_searches_per_server_bounds_concurrency(fake: Path) -> None:
                 # Closing one lets it in.
                 await stack.aclose()
                 await asyncio.wait_for(third, timeout=5)
+
+    asyncio.run(go())
+
+
+def test_async_sessions_and_searches_exclude_each_other(fake: Path) -> None:
+    """`session()` takes a whole server: no search goes to the server it holds, and it does not
+    take a server a search is on, but waits for one."""
+
+    async def go() -> None:
+        def factory(server_id: int):
+            return SubprocessJsonlTransport(
+                (sys.executable, str(fake), "--mode", "tactic"),
+                env=dict(os.environ),
+            )
+
+        async with AsyncTacticServerPool(size=2, transport_factory=factory) as pool:
+            async with pool.session() as held:
+                async with pool.search() as s:
+                    assert s.server_id != held.server_id
+            async def take_session() -> int:
+                async with pool.session() as held:
+                    return held.server_id
+
+            async with AsyncExitStack() as stack:
+                first = await stack.enter_async_context(pool.search())
+                second = await stack.enter_async_context(pool.search())
+                assert {first.server_id, second.server_id} == {0, 1}
+                waiting = asyncio.create_task(take_session())
+                await asyncio.sleep(0.05)
+                assert not waiting.done(), "a session took a server a search is on"
+            assert await asyncio.wait_for(waiting, timeout=5) in (0, 1)
 
     asyncio.run(go())
 

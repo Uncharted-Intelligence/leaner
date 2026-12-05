@@ -1,0 +1,299 @@
+diff --git a/src/Lean/Elab/Command.lean b/src/Lean/Elab/Command.lean
+index 998561d..1c78d3c 100644
+--- a/src/Lean/Elab/Command.lean
++++ b/src/Lean/Elab/Command.lean
+@@ -2,6 +2,7 @@
+ Copyright (c) 2019 Microsoft Corporation. All rights reserved.
+ Released under Apache 2.0 license as described in the file LICENSE.
+ Authors: Leonardo de Moura, Gabriel Ebner
++Modified by Uncharted Intelligence for Leaner (see NOTICE).
+ -/
+ module
+ 
+@@ -154,6 +155,22 @@ builtin_initialize moduleLintersRef : IO.Ref (Array ModuleLinter) ← IO.mkRef #
+ builtin_initialize statefulLintersRef : IO.Ref (Array StatefulLinterEntry) ← IO.mkRef #[]
+ builtin_initialize registerTraceClass `Elab.lint
+ 
++/-- Leaner: the linter registries as `Turbo.resetLinters` first found them in this process. -/
++private builtin_initialize Turbo.firstLinters :
++    IO.Ref (Option (Array Linter × Array ModuleLinter × Array StatefulLinterEntry)) ← IO.mkRef none
++
++/-- Leaner: records the linter registries at its first call in the process, after the imports registered theirs,
++and puts them back at every later call. A checker that checks several files in one process calls it before each
++file, so that the linters a file registers (`addLinter` in an `#eval`) do not run on the files after it: each
++`lean FILE` starts with its imports' linters. -/
++def Turbo.resetLinters : IO Unit := do
++  match ← Turbo.firstLinters.get with
++  | some (linters, moduleLinters, statefulLinters) =>
++    lintersRef.set linters
++    moduleLintersRef.set moduleLinters
++    statefulLintersRef.set statefulLinters
++  | none => Turbo.firstLinters.set (some (← lintersRef.get, ← moduleLintersRef.get, ← statefulLintersRef.get))
++
+ def addLinter (l : Linter) : IO Unit := do
+   let ls ← lintersRef.get
+   lintersRef.set (ls.push l)
+@@ -505,9 +522,88 @@ def wrapAsyncAsSnapshot {α : Type} (act : α → CommandElabM Unit) (cancelTk?
+ def logSnapshotTask (task : Language.SnapshotTask Language.SnapshotTree) : CommandElabM Unit :=
+   modify fun s => { s with snapshotTasks := s.snapshotTasks.push task }
+ 
++/-- Leaner: the messages of `tree` and of the descendants of it that have ended, without waiting for the others. -/
++private partial def Turbo.endedMessages (tree : Language.SnapshotTree) : BaseIO MessageLog := do
++  let mut log := tree.element.diagnostics.msgLog
++  for child in tree.children do
++    if ← IO.hasFinished child.task then
++      log := log ++ (← Turbo.endedMessages child.task.get)
++  return log
++
++/-- Leaner: whether every task of `tree` and of its descendants has ended. -/
++private partial def Turbo.allEnded (tree : Language.SnapshotTree) : BaseIO Bool :=
++  tree.children.allM fun child => do
++    if ← IO.hasFinished child.task then Turbo.allEnded child.task.get else return false
++
++/-- Leaner: `Turbo.inOrderAsync`. The tree of the command's incremental snapshot (`snap?`), once it is resolved, as a
++snapshot task: a whole file's command has one where the file turns `internal.cmdlineSnapshots` off, as in `lean`,
++and a declaration's header, body and tactics then move their messages and snapshot tasks into it. `lean`'s linter
++tasks wait for it with the command's snapshot tasks (`runLintersAsync`), so the checker counts it among them. -/
++private def Turbo.snapTasks : CommandElabM (Array (Language.SnapshotTask Language.SnapshotTree)) := do
++  let some snap := (← read).snap? | return #[]
++  if !(← IO.hasFinished snap.new.result?) then return #[]
++  let some dyn := snap.new.result?.get | return #[]
++  return #[{ stx? := none, cancelTk? := none, task := .pure (Language.toSnapshotTree dyn) }]
++
++/-- Leaner: `Turbo.inOrderAsync`. The messages that `lean`'s linter tasks (`runLintersAsync`) add to their log: those
++of the command's snapshot tasks and of its incremental snapshot (`Turbo.snapTasks`), here those that have ended (the
++command's own have: `elabCommandTopLevel` waited for them), marked reported. The task's log already holds the
++command's own messages, which `wrapAsyncAsSnapshot` marks reported, so a linter can neither erase what the command
++reported nor take it for new. -/
++private def Turbo.linterLog : CommandElabM MessageLog := do
++  let tree : Language.SnapshotTree := .mk { diagnostics := .empty } ((← get).snapshotTasks ++ (← Turbo.snapTasks))
++  return (← Turbo.endedMessages tree).markAllReported
++
++/-- Leaner: `Turbo.inOrderAsync`. Runs `act`, a linter task of `wrapAsyncAsSnapshot` with its own cancellation token
++`cancelTk`, as `lean` makes it, at once on the command's info state with its holes filled, as `lean` runs it; logs
++its tree, with that token, as the command's snapshot task, as `lean` logs the task; and puts back the thread's
++heartbeat counter: the linters' heartbeats are not the command's, as on `lean`'s main thread. -/
++private def Turbo.runLinterTask (act : InfoState → BaseIO Language.SnapshotTree) (cancelTk : IO.CancelToken) :
++    CommandElabM Unit := do
++  -- Until the check's deadline or cancellation (`Turbo.waitEnded`).
++  let infoSt := (← getInfoState).substituteLazy
++  unless ← Turbo.waitEnded infoSt do throwInterruptException
++  let infoSt := infoSt.get
++  let heartbeats ← IO.getNumHeartbeats
++  let tree ← Turbo.runEmulated (act infoSt)
++  IO.setNumHeartbeats heartbeats
++  logSnapshotTask { stx? := none, task := .pure tree, cancelTk? := cancelTk }
++
++/-- Leaner: `Turbo.inOrderAsync`, while a snapshot task of the command has not ended, such as one that an enclosing
++command logged before it elaborated this one (`elabCommandTopLevel`) and may end only after this one returns. The
++linters then run in the task that `lean` starts for them, which waits for every snapshot task of the command, and
++the outermost `elabCommandTopLevel` waits for that task: run at once, they would miss the messages of the task that
++has not ended, as they would never end if they waited for it. -/
++private def Turbo.lintLater : CommandElabM Bool := do
++  if !(← Turbo.inOrderAsync (← getOptions)) then return false
++  -- `lean`'s task also waits for the command's incremental snapshot to be resolved, and for its tasks.
++  if let some snap := (← read).snap? then
++    if !(← IO.hasFinished snap.new.result?) then return true
++  return !(← Turbo.allEnded (.mk { diagnostics := .empty } ((← get).snapshotTasks ++ (← Turbo.snapTasks))))
++
+ open Language in
+ def runLintersAsync (stx : Syntax) (cmds : Array Syntax) : CommandElabM Unit := do
+-  if !Elab.async.get (← getOptions) then
++  if (!Elab.async.get (← getOptions) || (← Turbo.inOrderAsync (← getOptions))) && !(← Turbo.lintLater) then
++    if ← Turbo.inOrderAsync (← getOptions) then
++      -- Leaner: the task below, run at once: the linters run on a copy of the command's state whose log is
++      -- `Turbo.linterLog`, and only what they log, and their traces, is reported, after the command's messages.
++      let lintersInfoPromise ← IO.Promise.new (α := InfoTree)
++      let messages ← Turbo.linterLog
++      -- With a cancellation token of their own, as `lean`'s task has.
++      let cancelTk ← IO.CancelToken.new
++      let lintAct ← wrapAsyncAsSnapshot (cancelTk? := cancelTk) fun infoSt => do
++        modify fun st => { st with messages := st.messages ++ messages }
++        modifyInfoState fun _ => infoSt
++        runLinters stx lintersInfoPromise
++        if Parser.isTerminalCommand stx then
++          runModuleLinters cmds
++      Turbo.runLinterTask lintAct cancelTk
++      unless ← lintersInfoPromise.isResolved do lintersInfoPromise.resolve default
++      let infoHole ← liftCoreM mkFreshMVarId
++      modifyInfoState fun s => { s with
++        trees          := s.trees.modify 0 (pushInfoChild · (.hole infoHole))
++        lazyAssignment := s.lazyAssignment.insert infoHole (lintersInfoPromise.resultD default) }
++      return
+     withoutModifyingEnv do
+       runLinters stx
+       if Parser.isTerminalCommand stx then
+@@ -551,12 +647,42 @@ def runLintersAsync (stx : Syntax) (cmds : Array Syntax) : CommandElabM Unit :=
+       |>.insert infoHole (lintersInfoPromise.resultD default)
+   }
+ 
++/-- Leaner: `Turbo.lintLater`, or the stateful linters of an earlier command still run in the task that `lean`
++starts for them: their states are the input of this command's, which then wait for them in that task too. -/
++private def Turbo.lintStatefulLater : CommandElabM Bool := do
++  if ← Turbo.lintLater then return true
++  if !(← Turbo.inOrderAsync (← getOptions)) then return false
++  return !(← IO.hasFinished (← prevLinterStatesTask (← get).prevLinterStates))
++
+ open Language in
+ def runStatefulLintersAsync (stx : Syntax) : CommandElabM Unit := do
+   if (← statefulLintersRef.get).isEmpty then return
+-  if !Elab.async.get (← getOptions) then
++  if (!Elab.async.get (← getOptions) || (← Turbo.inOrderAsync (← getOptions))) &&
++      !(← Turbo.lintStatefulLater) then
+     -- We only block when switching the `Elab.async` in the middle of elaborating a file.
+     let prev := (← prevLinterStatesTask (← get).prevLinterStates).get
++    if ← Turbo.inOrderAsync (← getOptions) then
++      -- Leaner: the task below, run at once, as in `runLintersAsync`.
++      let lintersInfoPromise ← IO.Promise.new (α := InfoTree)
++      let statePromise ← IO.Promise.new (α := Array LinterState)
++      let messages ← Turbo.linterLog
++      -- With a cancellation token of their own, as `lean`'s task has.
++      let cancelTk ← IO.CancelToken.new
++      let lintAct ← wrapAsyncAsSnapshot (cancelTk? := cancelTk) fun infoSt => do
++        modify fun st => { st with messages := st.messages ++ messages }
++        modifyInfoState fun _ => infoSt
++        let postSt ← runStatefulLinters stx prev lintersInfoPromise
++        statePromise.resolve postSt
++      Turbo.runLinterTask lintAct cancelTk
++      unless ← lintersInfoPromise.isResolved do lintersInfoPromise.resolve default
++      let inits ← initialLinterStates
++      unless ← statePromise.isResolved do statePromise.resolve inits
++      modify fun s => { s with prevLinterStates := some (statePromise.resultD inits) }
++      let infoHole ← liftCoreM mkFreshMVarId
++      modifyInfoState fun s => { s with
++        trees          := s.trees.modify 0 (pushInfoChild · (.hole infoHole))
++        lazyAssignment := s.lazyAssignment.insert infoHole (lintersInfoPromise.resultD default) }
++      return
+     let postSt ← withoutModifyingEnv <| runStatefulLinters stx prev
+     modify fun s => { s with prevLinterStates := some (.pure postSt) }
+     return
+@@ -834,6 +960,33 @@ private partial def recordUsedSyntaxKinds (stx : Syntax) : CommandElabM Unit :=
+       recordExtraModUseFromDecl (isMeta := true) k
+   stx.forArgsM recordUsedSyntaxKinds
+ 
++/-- Leaner: how many calls of `elabCommandTopLevel` each thread is in (by `IO.getTID`) while they elaborate their
++commands: a command that another elaborates (`#guard_msgs`, a metaprogram) is nested, and the enclosing command may
++end its tasks only after the nested call returns. -/
++private builtin_initialize Turbo.topLevelDepthsRef : IO.Ref (Array (UInt64 × Nat)) ← IO.mkRef #[]
++
++/-- Leaner: counts this thread into a call of `elabCommandTopLevel` (`up`) or out of one. Not charged as heartbeats:
++it is no work of `lean`'s. -/
++private def Turbo.changeTopLevelDepth (up : Bool) : BaseIO Unit := do
++  let heartbeats ← IO.getNumHeartbeats
++  let tid ← IO.getTID
++  Turbo.topLevelDepthsRef.modify fun depths =>
++    match depths.findIdx? (·.1 == tid), up with
++    | some i, true => depths.set! i (tid, depths[i]!.2 + 1)
++    | some i, false => if depths[i]!.2 ≤ 1 then depths.eraseIdx! i else depths.set! i (tid, depths[i]!.2 - 1)
++    | none, true => depths.push (tid, 1)
++    | none, false => depths
++  IO.setNumHeartbeats heartbeats
++
++/-- Leaner: whether a call of `elabCommandTopLevel` on this thread is elaborating its command, so that a call made now
++is nested in it (`Turbo.topLevelDepthsRef`). -/
++private def Turbo.inTopLevel : BaseIO Bool := do
++  let heartbeats ← IO.getNumHeartbeats
++  let tid ← IO.getTID
++  let inside := (← Turbo.topLevelDepthsRef.get).any (·.1 == tid)
++  IO.setNumHeartbeats heartbeats
++  return inside
++
+ /--
+ `elabCommand` wrapper that should be used for the initial invocation, not for recursive calls after
+ macro expansion etc.
+@@ -844,14 +997,19 @@ def elabCommandTopLevel (stx : Syntax) (cmds : Array Syntax := #[]) : CommandEla
+   -- initialize quotation context using hash of input string
+   let ss? := stx.getSubstring? (withLeading := false) (withTrailing := false)
+   withInitQuotContext (ss?.map (hash ·.toString.trimAscii.copy)) do
++  -- Leaner: the snapshot tasks an enclosing command logged before this call (`Turbo.inOrderAsync` below).
++  let tasksBefore := (← get).snapshotTasks.size
+   -- Reset messages and info state, which are both per-command
+   modify fun st => { st with messages := {}, infoState := { enabled := st.infoState.enabled } }
+   try
++    -- Leaner: the commands that `elabCommand` elaborates are nested in this call (`Turbo.inTopLevel`).
++    Turbo.changeTopLevelDepth true
+     -- We should *not* factor out `elabCommand`'s `withLogging` to here since it would make its error
+     -- recovery more coarse. In particular, if `c` in `set_option ... in $c` fails, the remaining
+     -- `end` command of the `in` macro would be skipped and the option would be leaked to the outside!
+     elabCommand stx
+   finally
++    Turbo.changeTopLevelDepth false
+     -- This call could be placed at a prior point in this function except that it
+     -- would then record uses of `#guard_msgs` before that elaborator is run, which
+     -- would increase noise in related tests. Thus all other things being equal, we
+@@ -861,6 +1019,28 @@ def elabCommandTopLevel (stx : Syntax) (cmds : Array Syntax := #[]) : CommandEla
+     -- be the caller of this function and add new messages and info trees
+     if let some snap := (← read).snap? then
+       snap.new.resolve default
++  -- Leaner: `Turbo.inOrderAsync`. There `lean` runs the linters below in a task that waits for the command's
++  -- snapshot tasks, such as a theorem's proof, and sees their messages and info trees; the checker runs that task
++  -- at once (`runLintersAsync`), so it waits here for the tasks this command logged, and for those its incremental
++  -- snapshot holds (`Turbo.snapTasks`), and puts their info trees in their holes. Their messages stay in them, as in `lean`: they are reported after all of the command's own, and a
++  -- later `elabCommandTopLevel` of an enclosing command, which empties the log, leaves them alone. The tasks the
++  -- enclosing command logged before this call are its own: it may end them only after this call returns, so while
++  -- one of them has not ended, this call waits for none, and its linters wait for them all in `lean`'s task
++  -- (`Turbo.lintLater`), which the outermost call waits for. So may the tasks of this call: an enclosing command
++  -- (`Turbo.inTopLevel`) may end them only after this call returns, so a nested call waits for none either, and
++  -- takes their info trees only once they have all ended.
++  if ← Turbo.inOrderAsync (← getOptions) then
++    let tasks := (← get).snapshotTasks
++    if ← Turbo.allEnded (.mk { diagnostics := .empty } (tasks.extract 0 tasksBefore)) then
++      let tree : Language.SnapshotTree :=
++        .mk { diagnostics := .empty } (tasks.extract tasksBefore tasks.size ++ (← Turbo.snapTasks))
++      if !(← Turbo.inTopLevel) || (← Turbo.allEnded tree) then
++        -- Until the check's deadline or cancellation, which ends the command: a task may never end, such as one
++        -- that waits for what a later command does (`Turbo.waitEnded`).
++        unless ← Turbo.waitEnded (← tree.waitAll) do throwInterruptException
++        let infoState := (← getInfoState).substituteLazy
++        unless ← Turbo.waitEnded infoState do throwInterruptException
++        modify fun st => { st with infoState := infoState.get }
+ 
+   -- Run the linters, unless `#guard_msgs` is present, which is special and runs `elabCommandTopLevel` itself,
+   -- so it is a "super-top-level" command. This is the only command that does this, so we just special case it here
+@@ -958,7 +1138,8 @@ Execute the monadic action `elabFn xs` as a `CommandElabM` monadic action, where
+ corresponding to all active scoped variables declared using the `variable` command.
+ 
+ This method is similar to `liftTermElabM`, but it elaborates all scoped variables declared using the `variable`
+-command.
++command. Their messages are dropped, as the `variable` commands reported them, unless
++`reportVariableErrors` is set for variables declared without that check (see `checkVariableBinders`).
+ 
+ Example:
+ ```
+@@ -977,11 +1158,12 @@ variable (n : Nat)
+       IO.println s!"{← ppExpr x} : {← ppExpr (← inferType x)}"
+ ```
+ -/
+-def runTermElabM (elabFn : Array Expr → TermElabM α) : CommandElabM α := do
++def runTermElabMCore (elabFn : Array Expr → TermElabM α) (reportVariableErrors : Bool) : CommandElabM α := do
+   let scope ← getScope
+   liftTermElabM <|
+     Term.withAutoBoundImplicit <|
+-      Term.elabBinders scope.varDecls fun xs => do
++      -- Until the log is reset below, an error of the binders is one a later step discards (`Turbo.savedStates`).
++      (do unless reportVariableErrors do Turbo.noteSavedState) *> Term.elabBinders scope.varDecls fun xs => do
+         -- We need to synthesize postponed terms because this is a checkpoint for the auto-bound implicit feature
+         -- If we don't use this checkpoint here, then auto-bound implicits in the postponed terms will not be handled correctly.
+         Term.synthesizeSyntheticMVarsNoPostponing
+@@ -991,7 +1173,9 @@ def runTermElabM (elabFn : Array Expr → TermElabM α) : CommandElabM α := do
+         withReader ({ · with sectionFVars := sectionFVars }) do
+           -- We don't want to store messages produced when elaborating `(getVarDecls s)` because they have already been saved when we elaborated the `variable`(s) command.
+           -- So, we use `Core.resetMessageLog`.
+-          Core.resetMessageLog
++          unless reportVariableErrors do
++            Core.resetMessageLog
++            Turbo.dropSavedState
+           let xs ← Term.addAutoBoundImplicits xs none
+           if xs.all (·.isFVar) then
+             Term.withoutAutoBoundImplicit <| elabFn xs
+@@ -1003,6 +1187,10 @@ def runTermElabM (elabFn : Array Expr → TermElabM α) : CommandElabM α := do
+             Meta.withLCtx {} {} <| Meta.forallBoundedTelescope ctxType xs.size fun xs _ =>
+               Term.withoutAutoBoundImplicit <| elabFn xs
+ 
++/-- `runTermElabMCore` for variables that their `variable` commands have checked. -/
++def runTermElabM (elabFn : Array Expr → TermElabM α) : CommandElabM α :=
++  runTermElabMCore elabFn false
++
+ private def liftAttrM {α} (x : AttrM α) : CommandElabM α := do
+   liftCoreM x
+ 

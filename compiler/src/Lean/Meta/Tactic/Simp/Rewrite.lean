@@ -204,11 +204,13 @@ private structure RewriteSetting where
   implicitDefEqProofs : Bool
   deriving BEq, Hashable
 
-/-- What applying a lemma to a term came to, `none` if it did not apply, with what the attempt read. -/
+/-- What applying a lemma to a term came to, `none` if it did not apply, with what the attempt read and the heartbeats
+it took, which a repeat is charged. -/
 private structure RememberedRewrite where
   setting : RewriteSetting
   reads : ObjectReads
   result? : Option Result
+  work : Nat
 
 @[extern "lean_turbo_rewrite_memo_find"]
 private opaque rewriteMemoFind (e proof : @& Expr) (config extra : UInt64) (insts : @& LocalInstances)
@@ -244,6 +246,10 @@ private def rememberedRewrite? (e : Expr) (thm : SimpTheorem) (setting : Rewrite
   let some memo ← rewriteMemoFind e thm.proof ctx.configKey (hash setting) ctx.localInstances (← getEnv) (← getOptions)
     | return none
   unless memo.setting == setting && memo.reads.holds ctx.lctx (← getMCtx) do return none
+  -- `lean` makes the attempt again: the repeat is charged what the attempt took (a recorded charge), and the heartbeat
+  -- limit is checked, as the attempt checks it.
+  Lean.Turbo.charge memo.work
+  checkSystem "simp"
   return some memo.result?
 
 /-- Remembers what applying `thm` to `e` came to, if the attempt asked no discharger and left the environment as
@@ -251,13 +257,13 @@ it was. It then read the term, the lemma, the local instances, what these depend
 is built from these alone. Nothing is kept if one of them holds a metavariable without an assignment, which
 could be assigned later. -/
 private def rememberRewrite (e : Expr) (thm : SimpTheorem) (setting : RewriteSetting) (env : Environment)
-    (discharges : Nat) (result? : Option Result) : SimpM Unit := do
+    (discharges : Nat) (result? : Option Result) (work : Nat) : SimpM Unit := do
   unless discharges == (← dischargeCallsRef.get) && sameEnvironment env (← getEnv) do return
   let ctx ← readThe Meta.Context
   let seeds := #[e, thm.proof] ++ ctx.localInstances.map (·.fvar)
   let some reads := readsOf? ctx.lctx (← getMCtx) seeds | return
   discard <| rewriteMemoStore e thm.proof ctx.configKey (hash setting) ctx.localInstances env (← getOptions)
-    { setting, reads, result? }
+    { setting, reads, result?, work }
 
 def tryTheoremWithExtraArgs? (e : Expr) (thm : SimpTheorem) (numExtraArgs : Nat) : SimpM (Option Result) := do
   unless ← remembersRewrites do return ← tryTheoremWithExtraArgsCore e thm numExtraArgs
@@ -268,8 +274,9 @@ def tryTheoremWithExtraArgs? (e : Expr) (thm : SimpTheorem) (numExtraArgs : Nat)
     return remembered
   let env ← getEnv
   let discharges ← dischargeCallsRef.get
+  let start ← IO.getNumHeartbeats
   let r ← tryTheoremWithExtraArgsCore e thm numExtraArgs
-  rememberRewrite e thm setting env discharges r
+  rememberRewrite e thm setting env discharges r ((← IO.getNumHeartbeats) - start)
   return r
 
 def tryTheorem? (e : Expr) (thm : SimpTheorem) : SimpM (Option Result) := do

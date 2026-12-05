@@ -32,6 +32,115 @@ python3 benchmark/compare.py \
 The result gives both wall times and their ratio, and standard Lean's import
 time, measured with as many imports at a time as the run uses.
 
+## Checking a change without running standard Lean again
+
+Standard Lean's verdicts depend only on the corpus, its `lean`, the Mathlib build
+and the flags, so they are computed once and kept:
+
+- `--save-stock FILE` runs standard Lean and keeps, for every proof, its verdict,
+  exit status, elapsed time and first error, with a fingerprint of those inputs.
+  A proof that timed out or died by a signal is run once more, with twice the
+  time and a quarter of the jobs, before it is kept; a timeout that remains is
+  kept as one and left out of every comparison. Saving into an existing file with
+  the same fingerprint adds to it, so a corpus can be done in parts (`--offset`).
+- `--stock-cache FILE` reads those verdicts instead of running standard Lean, and
+  refuses a file whose fingerprint differs from the current inputs.
+- `--save-leaner FILE` keeps Leaner's verdicts, and `--expect-leaner FILE` requires
+  the same verdicts as kept ones, for example those of the build a change is made
+  to. `--leaner-arg ARG` passes `ARG` to Leaner's pool (`--strict`, for one).
+
+```sh
+python3 benchmark/compare.py --stock "$STOCK" --mathlib "$MATHLIB" \
+  --corpus benchmark/mathlib-10000.jsonl.gz --count 10000 --jobs 64 --save-stock stock.json.gz
+python3 benchmark/compare.py --stock "$STOCK" --mathlib "$MATHLIB" \
+  --corpus benchmark/mathlib-10000.jsonl.gz --count 10000 --jobs 64 --stock-cache stock.json.gz \
+  --leaner "$LEANER" --expect-leaner base.json.gz --output result.json
+```
+
+One proof's verdicts differ for a reason that is Lean's own: `KNOWN_DIFFERENCES`
+in `compare.py` lists it with the reason, and the comparison reports it apart.
+Standard Lean rejects it with its default asynchronous elaboration and accepts it
+with `-DElab.async=false`, the way Leaner elaborates.
+
+`paired.py` times two builds against each other on the same proofs, in rounds
+whose order rotates, with the first build run twice per round as an A/A control:
+a change counts only when its median check time beats the baseline's by more
+than the A/A difference (and by 2% at least). Every run must give the same
+verdicts as the first, and, with `--stock-cache`, the same as standard Lean.
+
+The corpus holds only correct proofs, so on its own it shows that a checker
+accepts what it should, never that it rejects what it should. `negatives.py`
+derives from it, deterministically for a seed, 2,350 rows: 2,050 that must not
+be accepted (another theorem's statement or proof, a truncated proof, `sorry`)
+or that `--strict` must refuse (`native_decide`, a declared axiom, `run_tac`,
+`debug.skipKernelTC`, `#eval`), and 300 unchanged ones. Each row carries a
+`stock_suffix`, a theorem stating that the target has the trusted statement's
+type, which `compare.py` puts after the proof, in the header's scopes, so that
+standard Lean judges what Leaner judges; the unchanged rows show that the suffix
+changes no verdict.
+
+```sh
+python3 benchmark/negatives.py --corpus benchmark/mathlib-10000.jsonl.gz --output negatives.jsonl.gz
+```
+
+`--set subtle` writes 2,250 rows. In 1,650 the statement differs from the
+theorem's own only slightly, while the proof stays: one more hypothesis, a
+universe made concrete, a numeral or a `<`/`≤` changed, another theorem of the
+same file's statement, a renamed target. They test the statement check where the
+proof still elaborates. 500 change only binder kinds (explicit to implicit, an
+instance binder to a named implicit one), which state the same theorem, so both
+checkers should accept them, and 100 are unchanged.
+
+The corpus's rows have been checked by both checkers many times. `neighbors.py`
+derives rows that have not: the theorems Mathlib states next to a corpus row,
+with no command between them that changes the scope, become rows under that
+row's header, with Mathlib's own proofs and statements (`type_of%` of the
+Mathlib declaration), and a `stock_suffix` as the negative rows have, so that
+standard Lean checks the binding too. The rows are the same for the same
+corpus, Mathlib and seed; standard Lean's verdicts on them are kept like the
+corpus's (`--save-stock`).
+
+```sh
+python3 benchmark/neighbors.py --corpus benchmark/mathlib-10000.jsonl.gz --mathlib "$MATHLIB" \
+  --lean "$STOCK" --count 3000 --output near.jsonl.gz
+```
+
+Verdicts compare what each side decided, not what Leaner's kernel was shown.
+`stock_replay.lean` checks that with standard Lean: a pool run with
+`--export-terms DIR` writes, for every proof it accepts, the declarations the
+proof and its header added, and the script, run by standard Lean, adds them to
+Mathlib through its own kernel. Given the requests, it also elaborates each
+statement after its header, as Lean states a theorem there, and has its kernel
+check that the exported target proves it. So neither Leaner's kernel nor its
+elaboration of the statement is trusted for what it accepts.
+
+```sh
+MATHLIB_PATHS=$(cd "$MATHLIB" && lake env printenv LEAN_PATH)
+LEAN_PATH=$MATHLIB_PATHS $LEANER -j2 --turbo --mode pool --imports Mathlib --jobs 64 \
+  --export-terms exports < requests.jsonl > verdicts.jsonl
+LEAN_PATH=$MATHLIB_PATHS PATH=$(dirname $STOCK):$PATH lean --run benchmark/stock_replay.lean exports requests.jsonl
+```
+
+`requests.jsonl` holds the rows as the pool reads them (`id`, `cmd`, `target`,
+`statement`, `header`). Each export is named after its request's id, the worker
+and the time (`<id>-<pid>-<time>.olean`, the id made a safe file name), one for
+every time the pool accepted the id. The script pairs the exports of an id with
+its rows one to one, each with a row whose statement it proves, so two exports
+of one id cannot pass for two rows when they prove only one row's statement;
+the rows of an id must all be in the same file. It prints a line for each
+export refused, or paired with a row whose statement standard Lean does not
+elaborate (`unbound`), then a summary: the exports checked (`files`), `bound`,
+`unbound`, `refused`, the rows read, the rows no export is paired with, and the
+exports named for no row, which are not checked. `files` should equal the
+number of verdicts that are `ok`. It exits 1 if an export was refused, or if
+nothing was checked: the directory holds no export, or none named for a row.
+The pool must import what the script imports: `Mathlib`, or the modules
+`STOCK_REPLAY_IMPORTS` names. On December 2, 2026,
+with Leaner at `73098b0e`: all 10,000
+proofs of the corpus (14,905 declarations) and the 943 rows of the negative
+corpus Leaner reports `ok` were added and bound, none refused; the requests
+split in 32 parts took 16 s on 64 cores.
+
 ## The corpus
 
 `mathlib-10000.jsonl.gz` holds 10,000 theorems of Mathlib (revision

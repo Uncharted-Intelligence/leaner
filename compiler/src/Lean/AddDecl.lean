@@ -166,7 +166,17 @@ private def addDeclCore (decl : Declaration) (forceExpose : Bool) : CoreM Unit :
     finally
       async.commitCheckEnv (← getEnv)
 
-  if Elab.async.get (← getOptions) then
+  if ← Turbo.inOrderAsync (← getOptions) then
+    -- Leaner: `Turbo.inOrderAsync`. The task below, run here at once: the name generators fork for it, its
+    -- messages are its snapshot, after the command's own, an exception in it is logged there and does not end the
+    -- command, and its heartbeats are not the command's, as on `lean`'s main thread.
+    let cancelTk ← IO.CancelToken.new
+    let checkAct ← Core.wrapAsyncAsSnapshot (cancelTk? := cancelTk) fun _ => doAddAndCommit
+    let heartbeats ← IO.getNumHeartbeats
+    let tree ← Turbo.runEmulated (checkAct env.checked.get)
+    IO.setNumHeartbeats heartbeats
+    Core.logSnapshotTask { stx? := none, reportingRange := .skip, task := .pure tree, cancelTk? := cancelTk }
+  else if Elab.async.get (← getOptions) then
     let cancelTk ← IO.CancelToken.new
     let checkAct ← Core.wrapAsyncAsSnapshot (cancelTk? := cancelTk) fun _ => doAddAndCommit
     let t ← BaseIO.mapTask checkAct env.checked

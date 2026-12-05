@@ -202,6 +202,26 @@ class ProofTermTests(unittest.TestCase):
                       "set_option Elab.async true in True.intro"):
             self.proof(self.prepare(), proof)
 
+    def test_a_heartbeat_limit_that_only_recorded_charges_overflow_does_not_reject_a_proof_term(self):
+        # A proof term is elaborated with the shared answers and the stuck memo, whose recorded charges can be more than
+        # the work they stand for: this proof was charged past 260k with sharing and about 238k without, and `lean`
+        # (v4.33.0-v4.35.0) accepts it from `maxHeartbeats 239`. A candidate command that only such charges took past
+        # its limit was elaborated again doing the work (B158), but a `check-proof` term was rejected. Now both are
+        # elaborated again, and that run decides; one whose own work overflows the limit is still rejected.
+        body = "have h : (List.replicate 150 0).length = 150 := rfl\n  trivial"
+        alone = Resident("--no-shared-instances")
+        self.addCleanup(alone.close)
+        for server in (self.server, alone):
+            for limit, ok in ((260, True), (100, False)):
+                handle = self.prepare(header=f"set_option maxHeartbeats {limit}", server=server)
+                term = self.proof(handle, f"by\n  {body}", ok, server)
+                command = server.send(dict(id="command", op="check-prepared", handle=handle,
+                                           cmd=f"theorem t : True := by\n  {body}"))
+                self.assertEqual(command["ok"], ok, command)
+                for result in (term, command):
+                    if not ok:
+                        self.assertTrue(any("maximum number of heartbeats" in e for e in result["errors"]), result)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -17,7 +17,9 @@ def test_strict_is_opt_in_and_validated():
     assert "--strict" in BatchOptions(strict=True).to_args()
     assert tactic_server_command("checker", heartbeats=1, imports=None, strict=True)[-1] == "--strict"
     assert "--strict" not in tactic_server_command("checker", heartbeats=1, imports=None)
-    for make in (lambda: BatchOptions(mode="kernel", strict=True).validate(),
+    # Kernel mode checks terms and honors --strict (only Lean's standard axioms); encode only writes terms.
+    BatchOptions(mode="kernel", strict=True).validate()
+    for make in (lambda: BatchOptions(mode="encode", strict=True).validate(),
                  lambda: AsyncTacticServerPool(size=1, strict=True, transport_factory=lambda _: None)):
         with pytest.raises(LeanerUsageError):
             make()

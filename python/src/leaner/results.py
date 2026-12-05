@@ -45,9 +45,12 @@ class CheckResult:
     decls: list[str] = field(default_factory=list)
     #: Every axiom the new declarations transitively depend on.
     axioms: list[str] = field(default_factory=list)
-    #: Axioms outside the trusted three. Non-empty means unsound as a signal.
+    #: Axioms outside the trusted three (`propext`, `Classical.choice`, `Quot.sound`). Filled only under
+    #: `strict`, which refuses such a proof; without it the list is empty, and `axioms` and
+    #: `declared_axiom` say what the proof rests on.
     bad_axioms: list[str] = field(default_factory=list)
-    #: The fragment declared an `axiom` of its own, which is disqualifying.
+    #: The fragment declared an `axiom` of its own. Lean accepts that, and so does `ok` without
+    #: `strict`, which refuses it: without `strict`, refuse such proofs yourself if you do not trust them.
     declared_axiom: bool = False
     used_sorry: bool = False
     elapsed_ms: int = 0
@@ -112,7 +115,9 @@ class CheckResult:
 
     @property
     def is_complete(self) -> bool:
-        """Accepted by Lean without `sorry`, timeout, or cancellation."""
+        """Accepted by Lean without `sorry`, timeout, or cancellation. Like `ok`, without `strict` it
+        holds for a proof that declares an axiom of its own and uses it (`declared_axiom`), or that
+        uses `native_decide`: pass `strict=True` for proofs you do not trust."""
         return self.ok and not self.used_sorry and not self.timeout and not self.canceled
 
     @property
