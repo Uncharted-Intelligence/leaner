@@ -1290,6 +1290,31 @@ class SpeedFeatures(unittest.TestCase):
             alone, after = heartbeats(plain), heartbeats(proof)
             self.assertLess(abs(after - alone), alone / 50, (alone, after))
 
+    def test_a_function_information_too_deep_for_the_imports_options_is_computed_as_lean_computes_it(self):
+        # The `FunInfo` of an imported constant at universe metavariables is realized in the imports' environment,
+        # under the options the imports were read with: `maxRecDepth` 512 by default, counted from the realization's
+        # start. `DeepPT`'s type unfolds 600 times to `Prop`, so the realization of `fDeep`'s fails, and the file,
+        # which raises `maxRecDepth` as Mathlib's files do, failed with it ('maximum recursion depth has been
+        # reached'), where Lean computes the `FunInfo` in the file, under the file's limit (B252).
+        deep = ("set_option maxRecDepth 20000\n"
+                "def DeepSort : Nat → Type\n  | 0 => Prop\n  | n+1 => DeepSort n\n"
+                "def DeepPT : DeepSort 600 := True\n"
+                "def fDeep.{v} (_h : DeepPT) (n : Nat) (_u : PUnit.{v}) : Nat := n\n"
+                "theorem fDeep_eq.{v} (h : DeepPT) (n : Nat) (u : PUnit.{v}) : fDeep.{v} h n u = n := rfl\n")
+        probe = ("import DeepFunInfo\nset_option maxRecDepth 4000\n"
+                 "theorem probeDeep (h : DeepPT) (x : Nat) : fDeep.{1} h x PUnit.unit = x := by\n"
+                 "  apply fDeep_eq\n")
+        with tempfile.TemporaryDirectory(prefix="leaner-deep-fun-info-") as directory:
+            Path(directory, "DeepFunInfo.lean").write_text(deep)
+            Path(directory, "Probe.lean").write_text(probe)
+            env = dict(os.environ, LEAN_PATH=directory)
+            built = subprocess.run([LEAN, "-o", "DeepFunInfo.olean", "DeepFunInfo.lean"], cwd=directory,
+                                   text=True, capture_output=True, timeout=120, env=env)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            checked = subprocess.run([LEAN, "Probe.lean"], cwd=directory, text=True, capture_output=True,
+                                     timeout=120, env=env)
+            self.assertEqual((checked.returncode, checked.stdout + checked.stderr), (0, ""))
+
     def test_a_library_searchs_heartbeats_do_not_depend_on_the_searches_before_it(self):
         # A worker keeps `exact?`'s import tree, and the nodes searches expand in it, for later requests. Expanding
         # the nodes along a goal's path was charged to the first request that searched there, and later requests

@@ -91,10 +91,11 @@ private def realizedHere : MetaM Bool := do
 realized, on what computing it reads that a run can change: the reducibility of imported declarations, which
 `attribute [local irreducible] f`, `seal f` or a scoped attribute that `open` brings in change (the run's own
 entries of `reducibilityExtraExt`), which of them are classes and their output parameters (`attribute [class] S`),
-and the options `smartUnfolding` and `backward.whnf.reducibleClassField`, which a realization reads at their
-defaults. The test of `LazyDiscrTree.searchContext?`. Also no trace class set: the computation traces in the run,
-and a realization's traces are not the run's (B249). The run's own smart-unfolding definitions of imported
-constants are `declaresImportedSmartUnfolding`'s. -/
+and the options `smartUnfolding` and `backward.whnf.reducibleClassField`, compared with their defaults: a realization
+reads them as the imports were read, with the command line's options, which a checked run leaves at their defaults.
+The test of `LazyDiscrTree.searchContext?`. Also no trace class set: the computation traces in the run, and a
+realization's traces are not the run's (B249). The run's own smart-unfolding definitions of imported constants are
+`declaresImportedSmartUnfolding`'s. -/
 private def agreesWithImports (env : Environment) (opts : Options) : Bool :=
   let imported (n : Name) := (env.getModuleIdxFor? n).isSome
   let changes {β : Type} (m : SMap Name β) : Bool := SMap.foldStage2 (fun acc n _ => acc || imported n) false m
@@ -187,6 +188,15 @@ private def realizedAsHere (c : Name) : MetaM Bool := do
   unless (← agreesWithImportsCached env (← getOptions)) do return false
   return !(← declaresImportedSmartUnfoldingCached env)
 
+/-- The `FunInfo` of `c` at the universes `ls` that `realizeValue` realizes with `k`, kept by the run's shared scope
+(`sharedFunInfo`), or `none` where the realization failed. `realizeValue` keeps the failure and throws it again at every
+later query, which then computes the `FunInfo` in the run too, as Lean does at every query. -/
+private def realizedFunInfo? (c : Name) (ls : List Level) (maxArgs? : Option Nat) (k : MetaM FunInfo) :
+    MetaM (Option FunInfo) :=
+  -- Interrupts are thrown on (`tryCatchRuntimeEx`).
+  tryCatchRuntimeEx (some <$> sharedFunInfo c ls maxArgs? (realizeValue c { c, ls, maxArgs? : FunInfoEnvCacheKey } k))
+    fun _ => return none
+
 /-- The `FunInfo` of `fn`, the constant `c` at the universe arguments `ls`, which have metavariables. Lean
 computes it in the run, counted, and elaboration keeps making constants with fresh universe metavariables,
 each a miss by its own name. Leaner looks it up by `c` with its universes named by position
@@ -194,17 +204,20 @@ each a miss by its own name. Leaner looks it up by `c` with its universes named 
 in the environment of `c` for no heartbeats, as Lean realizes the `FunInfo` of a constant without universe
 metavariables, and keeps it under that key too. Only where the realization computes what the run would
 (`realizedAsHere`): otherwise, as for a constant whose environment cannot realize values (a recursor of a
-local inductive type, say), `fn` is computed as Lean computes it, as it is when sharing is off. Inlined, so
-that `getFunInfoAux` does not build `k` as a closure on every query, hits included. -/
+local inductive type, say), `fn` is computed as Lean computes it, as it is when sharing is off. So it is where
+the realization fails: it runs under the limits of the options the imports were read with, counted from its own
+start, `maxRecDepth` (512 by default) and `maxHeartbeats`, and a file that raises them computes in the run a
+`FunInfo` that Lean finds and the realization does not (B252). Inlined, so that `getFunInfoAux` does not build `k`
+as a closure on every query, hits included. -/
 @[inline] private def canonFunInfo (fn : Expr) (c : Name) (ls : List Level) (maxArgs? : Option Nat)
     (k : Expr → MetaM FunInfo) : MetaM FunInfo := do
   unless funInfoSharingEnabled && (← realizedAsHere c) do
     return ← k fn
   let ls ← canonLevels ls
-  let fn := mkConst c ls
-  let key ← mkInfoCacheKey fn maxArgs?
+  let canonFn := mkConst c ls
+  let key ← mkInfoCacheKey canonFn maxArgs?
   if let some finfo := (← get).cache.funInfo.find? key then return finfo
-  let finfo ← sharedFunInfo c ls maxArgs? (realizeValue c { c, ls, maxArgs? : FunInfoEnvCacheKey } (k fn))
+  let some finfo ← realizedFunInfo? c ls maxArgs? (k canonFn) | k fn
   modify fun s => { s with cache := { s.cache with funInfo := s.cache.funInfo.insert key finfo } }
   return finfo
 

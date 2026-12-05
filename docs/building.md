@@ -171,7 +171,9 @@ Lean's releases reports `library not found for -lBogus`.
   heartbeats in Lean can finish in Leaner (`elab/try_heartbeats`). A realization
   does not count toward the command's recursion depth either, so elaboration
   that reaches `maxRecDepth` in Lean only while computing such function
-  information can finish in Leaner.
+  information can finish in Leaner. A realization runs under the limits the
+  imports were read with instead (`maxRecDepth` 512 by default); where it
+  reaches one, the command computes the function information as Lean does.
 - **Internal names.** Leaner's elaborator draws fewer fresh names, so the
   `_uniq.N` names in info trees and in the language server's completion data
   are numbered differently (`elab/info_trees`,
