@@ -223,7 +223,7 @@ environment variable to `1`:
 | `LEANER_DISABLE_DIRECT_MVARS` | the native `instantiateMVars` |
 | `LEANER_DISABLE_EMPTY_INSTANCE_GOALS` | closing at once an instance subgoal that no instance matches |
 | `LEANER_DISABLE_FUN_INFO_SHARING` | one function information per constant for all its universe levels, realized outside the heartbeat count |
-| `LEANER_DISABLE_SOLVE_BY_ELIM_CACHE` | `solve_by_elim` elaborating its lemmas once for each local context, with info trees off, as in a checked run |
+| `LEANER_DISABLE_SOLVE_BY_ELIM_CACHE` | `solve_by_elim` elaborating its lemmas once for each local context, with info trees off and shared instances, as in a checked run |
 | `LEANER_DISABLE_DEFEQ_FAILURE_MEMO`, `LEANER_DISABLE_APP_MEMO`, `LEANER_DISABLE_REWRITE_MEMO`, `LEANER_DISABLE_UNFOLDABLE_MEMO`, `LEANER_DISABLE_SHARED_TERMS` | the elaborator's memo tables and shared terms |
 | `LEANER_DISABLE_BINDER_REUSE`, `LEANER_DISABLE_CLOSURES` | the kernel's reuse of binders and its reduction of closures |
 | `LEANER_DISABLE_SCOPE_VARIANTS`, `LEANER_DISABLE_GOAL_SUPPORT`, `LEANER_DISABLE_SHARED_OUTCOMES` | the instance answers the engine shares between requests (`lean --turbo` only) |

@@ -765,7 +765,7 @@ index e0d86f6..01913ab 100644
  /-- Data structure recording a potential rewrite to report from the `rw?` tactic. -/
  structure RewriteResult where
 diff --git a/src/Lean/Meta/Tactic/SolveByElim.lean b/src/Lean/Meta/Tactic/SolveByElim.lean
-index 0eb142e..b112203 100644
+index 0eb142e..e4e8fd3 100644
 --- a/src/Lean/Meta/Tactic/SolveByElim.lean
 +++ b/src/Lean/Meta/Tactic/SolveByElim.lean
 @@ -2,17 +2,21 @@
@@ -803,20 +803,20 @@ index 0eb142e..b112203 100644
  
  /--
  `applyFirst lemmas goal` applies the first of the `lemmas`
-@@ -218,6 +226,250 @@ def elabContextLemmas (cfg : SolveByElimConfig) (g : MVarId)
+@@ -218,6 +226,266 @@ def elabContextLemmas (cfg : SolveByElimConfig) (g : MVarId)
      MetaM (List Expr) := do
    g.withContext (Elab.Term.TermElabM.run' do pure ((← ctx cfg) ++ (← lemmas.mapM id)))
  
 +/--
 +What `solveByElim` applies at the goals of one local context, elaborated once rather than at every
-+node of the search: each lemma with its metavariables abstracted, to be opened at a goal with fresh
-+ones as a new elaboration would create them, or `none` for a lemma that has to be elaborated at
-+every goal (`prepareLemma`, `keepsEffects`), the hypotheses when they mention no metavariable and
++node of the search: the lemmas with their metavariables abstracted, to be opened at a goal with fresh
++ones as a new elaboration would create them, or `none` when they have to be elaborated at every goal,
++together as Lean elaborates them (`servable`), the hypotheses when they mention no metavariable and
 +gathering them left the state as it was, and the heartbeats elaborating them took, which a goal served
 +from them is charged, as Lean elaborates them at every goal.
 +-/
 +structure ContextLemmas where
-+  lemmas : Array (Option AbstractMVarsResult)
++  lemmas : Option (Array AbstractMVarsResult)
 +  hyps : Option (List Expr)
 +  work : Nat
 +  /-- The context's declarations they were elaborated under (`contextDecls?`). -/
@@ -979,10 +979,20 @@ index 0eb142e..b112203 100644
 +  unless (← getOptions).get `synthInstance.sharedScope (0 : Nat) != 0 do return false
 +  return sameEffectObjects { before with env := now.env } now && sameMemoEnv before.env now.env
 +
++/-- Whether the elaborations so far in this `TermElabM.run'` left no synthetic metavariable to synthesize and no
++pending one: nothing that the elaboration of a later lemma could synthesize, with default instances, on their behalf
++(`match`, `calc`, an application whose type is an output parameter, field notation on a metavariable's type). -/
++private def nothingPending : TermElabM Bool := do
++  let s ← get
++  return s.syntheticMVars.isEmpty && s.pendingMVars.isEmpty
++
 +/-- Elaborates the hypotheses and the lemmas at `g` as Lean does (`elabContextLemmas`), and prepares them for
 +the goals after: returns what the goals after are served, and for `g` what elaboration gave. Preparing is not
 +charged and leaves the state as elaboration left it (`aside`), so the search goes on at `g` as in Lean, and
-+`work` is what elaborating them took, which Lean spends at every goal. -/
++`work` is what elaborating them took, which Lean spends at every goal. The goals after are served only when
++every lemma is kept (`prepareLemma`, `keepsEffects`) and no elaboration, the hypotheses' included, left anything
++pending: Lean elaborates them all in one `TermElabM.run'` at every goal, where a later lemma can default or resume
++what an earlier one left (B247), so otherwise every goal does that. -/
 +private def prepareContextLemmas (cfg : SolveByElimConfig) (g : MVarId)
 +    (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr))
 +    (decls : Array Expr) : MetaM (ContextLemmas × List Expr) := do
@@ -990,6 +1000,7 @@ index 0eb142e..b112203 100644
 +  let (hyps, kept, es, prepared) ← g.withContext <| Elab.Term.TermElabM.run' do
 +    let effects ← withoutHeartbeats elabEffects
 +    let hyps ← ctx cfg
++    let mut quiet ← withoutHeartbeats nothingPending
 +    let kept ← if (← keepsEffects effects) then aside (some <$> hyps.mapM instantiateMVars) else pure none
 +    let mut es := #[]
 +    let mut prepared := #[]
@@ -998,8 +1009,10 @@ index 0eb142e..b112203 100644
 +      let effects ← withoutHeartbeats elabEffects
 +      let e ← l
 +      es := es.push e
-+      prepared := prepared.push (← if (← keepsEffects effects) then aside (prepareLemma before e) else pure none)
-+    return (hyps, kept, es, prepared)
++      quiet := quiet && (← withoutHeartbeats nothingPending)
++      if quiet then
++        prepared := prepared.push (← if (← keepsEffects effects) then aside (prepareLemma before e) else pure none)
++    return (hyps, kept, es, if quiet then prepared.mapM id else none)
 +  let work := (← IO.getNumHeartbeats) - start
 +  return ({ lemmas := prepared, hyps := kept.bind fun hyps => if hyps.any (·.hasMVar) then none else some hyps,
 +            work, decls }, hyps ++ es.toList)
@@ -1009,10 +1022,14 @@ index 0eb142e..b112203 100644
 +they were prepared under (`contextDecls?`): a free variable can be retyped (`replaceLocalDeclDefEq`),
 +and the assignments in the declarations can change. With info trees on, as in a plain `lean` run, every
 +elaboration leaves an info node and no lemma would be kept (`keepsEffects`): the lemmas are then
-+elaborated at every goal, as Lean does. -/
++elaborated at every goal, as Lean does. So they are without a shared scope (`synthInstance.sharedScope`):
++the checker's second elaboration of a candidate that the charges below pushed over its budget erases it, to do
++what Lean does (B248), and so does a run without shared instances. The options are read first, as in
++`keepsEffects`. -/
 +private def contextLemmas (cache : ContextCache) (cfg : SolveByElimConfig) (g : MVarId)
 +    (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr)) :
 +    MetaM (List Expr) := g.withContext do
++  if (← getOptions).get `synthInstance.sharedScope (0 : Nat) == 0 then return ← elabContextLemmas cfg g lemmas ctx
 +  if (← getThe Core.State).infoState.enabled then return ← elabContextLemmas cfg g lemmas ctx
 +  let some decls ← contextDecls? | elabContextLemmas cfg g lemmas ctx
 +  let start ← IO.getNumHeartbeats
@@ -1024,12 +1041,11 @@ index 0eb142e..b112203 100644
 +    let (prepared, es) ← prepareContextLemmas cfg g lemmas ctx decls
 +    cache.modify fun c => (c.filter (·.1 != key)).push (key, prepared)
 +    return es
++  let some kept := prepared.lemmas | elabContextLemmas cfg g lemmas ctx
 +  let hyps ← match prepared.hyps with
 +    | some hyps => pure hyps
 +    | none => Elab.Term.TermElabM.run' (ctx cfg)
-+  let es ← (prepared.lemmas.zip lemmas.toArray).mapM fun
-+    | (some a, _) => return (← openAbstractMVarsResult a).2.2
-+    | (none, l) => Elab.Term.TermElabM.run' l
++  let es ← kept.mapM fun a => return (← openAbstractMVarsResult a).2.2
 +  -- Lean elaborates the lemmas again at every goal: a goal served from the cache is charged what elaborating
 +  -- them took, less what serving them did, and the heartbeat limit is checked, as elaboration checks it.
 +  let spent := (← IO.getNumHeartbeats) - start
@@ -1054,7 +1070,7 @@ index 0eb142e..b112203 100644
  /-- Returns the list of tactics corresponding to applying the available lemmas to the goal. -/
  def applyLemmas (cfg : SolveByElimConfig)
      (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr))
-@@ -232,6 +484,38 @@ def applyFirstLemma (cfg : SolveByElimConfig)
+@@ -232,6 +500,38 @@ def applyFirstLemma (cfg : SolveByElimConfig)
    let es ← elabContextLemmas cfg g lemmas ctx
    applyFirst cfg.toApplyConfig cfg.transparency es g
  
@@ -1093,7 +1109,7 @@ index 0eb142e..b112203 100644
  /--
  Solve a collection of goals by repeatedly applying lemmas, backtracking as necessary.
  
-@@ -251,25 +535,7 @@ Custom wrappers (e.g. `apply_assumption` and `apply_rules`) may modify this beha
+@@ -251,25 +551,7 @@ Custom wrappers (e.g. `apply_assumption` and `apply_rules`) may modify this beha
  def solveByElim (cfg : SolveByElimConfig)
      (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr))
      (goals : List MVarId) : MetaM (List MVarId) := do

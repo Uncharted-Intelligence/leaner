@@ -111,6 +111,8 @@
     "compiler/tests/elab/solveByElimCacheEffects.lean",
     "compiler/tests/elab/solveByElimCharge.lean",
     "compiler/tests/elab/solveByElimFirstGoal.lean",
+    "compiler/tests/elab/solveByElimRunSplit.lean",
+    "compiler/tests/elab/solveByElimWarmCharge.lean",
     "compiler/tests/elab/specializeIndexCharge.lean",
     "compiler/tests/elab/stuckMemoExporting.lean",
     "compiler/tests/elab/stuckMemoKey.lean",
