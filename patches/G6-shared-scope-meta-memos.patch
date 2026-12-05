@@ -1,3 +1,35 @@
+diff --git a/src/Lean/Data/Options.lean b/src/Lean/Data/Options.lean
+index 875b060..641ccbb 100644
+--- a/src/Lean/Data/Options.lean
++++ b/src/Lean/Data/Options.lean
+@@ -2,6 +2,7 @@
+ Copyright (c) 2018 Microsoft Corporation. All rights reserved.
+ Released under Apache 2.0 license as described in the file LICENSE.
+ Authors: Sebastian Ullrich and Leonardo de Moura
++Modified by Uncharted Intelligence for Leaner (see NOTICE).
+ -/
+ module
+ 
+@@ -61,6 +62,19 @@ def find := find?
+ @[inline] def contains (o : Options) (k : Name) : Bool :=
+   o.map.contains k
+ 
++/-- `o.get k (0 : Nat) != 0` without allocating: `get` wraps a value it finds in `some`, and this lookup takes a
++default made once. For options read on every unification, where `maxHeartbeats` counts allocations. -/
++def natNeZero (o : Options) (k : Name) : Bool :=
++  match o.map.getD k (.ofBool false) with
++  | .ofNat n => n != 0
++  | _ => false
++
++/-- `o.getBool k` without allocating, as `natNeZero`. -/
++def boolTrue (o : Options) (k : Name) : Bool :=
++  match o.map.getD k (.ofNat 0) with
++  | .ofBool b => b
++  | _ => false
++
+ @[inline] def insert (o : Options) (k : Name) (v : DataValue) : Options where
+   map := o.map.insert k v
+   hasTrace := o.hasTrace || (`trace).isPrefixOf k
 diff --git a/src/Lean/Meta/AppBuilder.lean b/src/Lean/Meta/AppBuilder.lean
 index 25d2835..d7a29b5 100644
 --- a/src/Lean/Meta/AppBuilder.lean
@@ -95,7 +127,7 @@ index 25d2835..d7a29b5 100644
    Returns the application `constName xs`.
    It tries to fill the implicit arguments before the last element in `xs`.
 diff --git a/src/Lean/Meta/Basic.lean b/src/Lean/Meta/Basic.lean
-index 1791b62..eddba47 100644
+index 1791b62..cda3596 100644
 --- a/src/Lean/Meta/Basic.lean
 +++ b/src/Lean/Meta/Basic.lean
 @@ -2,6 +2,7 @@
@@ -260,7 +292,7 @@ index 1791b62..eddba47 100644
 +def DefEqFailureKey.note (key : DefEqFailureKey) (t s : Expr) (numPostponed work minWork : Nat)
 +    (onRepeat := false) : MetaM Unit := do
 +  unless work >= minWork && numPostponed == (← getNumPostponed) do return
-+  unless key.opts.get `synthInstance.sharedScope (0 : Nat) != 0 && !key.opts.hasTrace && !(← isDiagnosticsEnabled) do return
++  unless key.opts.natNeZero `synthInstance.sharedScope && !key.opts.hasTrace && !(← isDiagnosticsEnabled) do return
 +  unless sameFailureState key.mctx (← getMCtx) && sameFailureState key.env (← getEnv) do return
 +  discard <| defEqFailureStore t s key.config key.extra key.mctx key.lctx key.insts key.env key.opts onRepeat
 +    work.toUInt64
@@ -277,7 +309,7 @@ index 1791b62..eddba47 100644
 -  withReader (fun ctx => { ctx with defEqCtx? := some { lhs := t, rhs := s, lctx := ctx.lctx, localInstances := ctx.localInstances } }) do
 +def isExprDefEq (t s : Expr) : MetaM Bool := do
 +  -- The memo's natives are read only in checked runs: the bootstrap compiler interprets this function.
-+  let checked := (← getOptions).get `synthInstance.sharedScope (0 : Nat) != 0
++  let checked := (← getOptions).natNeZero `synthInstance.sharedScope
 +  if checked then
 +    if ← remembersDefEqFailure t s then
 +      -- Charged what the failure took: the heartbeat limit is checked, as checking the unification again checks it.
@@ -301,7 +333,7 @@ index 1791b62..eddba47 100644
  /--
    Determines whether two expressions are definitionally equal to each other.
 diff --git a/src/Lean/Meta/ExprDefEq.lean b/src/Lean/Meta/ExprDefEq.lean
-index 3bc3e69..b2d94c0 100644
+index 3bc3e69..9ca5714 100644
 --- a/src/Lean/Meta/ExprDefEq.lean
 +++ b/src/Lean/Meta/ExprDefEq.lean
 @@ -2,10 +2,12 @@
@@ -548,8 +580,8 @@ index 3bc3e69..b2d94c0 100644
 +      there is not charged, and a result found is charged the heartbeats of the check that settled it: a
 +      run's heartbeats are those of the checks it would make alone (`withoutHeartbeats`). -/
 +      let advice ← if !eligible then pure 1
-+        else if synthInstance.sharedDefEqWorkAdmission.get opts &&
-+            synthInstance.sharedScope.get opts != 0 then
++        else if opts.boolTrue `synthInstance.sharedDefEqWorkAdmission &&
++            opts.natNeZero `synthInstance.sharedScope then
 +          -- The probe allocates nothing, so it is not charged either way.
 +          sharedDefEqAdmissionProbe t s config
 +        else pure 2
@@ -962,7 +994,7 @@ index 44ee46c..4d45f54 100644
          return { resultDeps, paramInfo }
  
 diff --git a/src/Lean/Meta/GetUnfoldableConst.lean b/src/Lean/Meta/GetUnfoldableConst.lean
-index 830ee45..bfd688a 100644
+index 830ee45..5ba23b5 100644
 --- a/src/Lean/Meta/GetUnfoldableConst.lean
 +++ b/src/Lean/Meta/GetUnfoldableConst.lean
 @@ -2,6 +2,7 @@
@@ -1002,7 +1034,7 @@ index 830ee45..bfd688a 100644
 +where the caller supplies the predicate. -/
 +@[inline] private def unfoldableSetting : MetaM UInt64 := do
 +  -- The memo's natives are read only in checked runs: the bootstrap compiler interprets this function.
-+  unless (← getOptions).get `synthInstance.sharedScope (0 : Nat) != 0 do return 0
++  unless (← getOptions).natNeZero `synthInstance.sharedScope do return 0
 +  let ctx ← read
 +  if ctx.hasCustomCanUnfoldPredicate then return 0
 +  return (1 : UInt64) + ctx.unfoldableSettingBits
@@ -1039,7 +1071,7 @@ index 830ee45..bfd688a 100644
 +    MetaM (Option ConstantInfo) := do
 +  let env ← getEnv
 +  -- The memo's natives are read only in checked runs: the bootstrap compiler interprets this function.
-+  unless (← getOptions).get `synthInstance.sharedScope (0 : Nat) != 0 do return find env
++  unless (← getOptions).natNeZero `synthInstance.sharedScope do return find env
 +  if let some answer ← unfoldableFind declName env lookup then return answer
 +  let start ← IO.getNumHeartbeats
 +  let answer := find env
@@ -1049,7 +1081,7 @@ index 830ee45..bfd688a 100644
  /--
  As with `getUnfoldableConst?` but return `none` instead of failing if the constant is not found.
 diff --git a/src/Lean/Meta/SynthInstance.lean b/src/Lean/Meta/SynthInstance.lean
-index 6a03f99..4bc7f4f 100644
+index 6a03f99..541d2fc 100644
 --- a/src/Lean/Meta/SynthInstance.lean
 +++ b/src/Lean/Meta/SynthInstance.lean
 @@ -4,15 +4,22 @@ Released under Apache 2.0 license as described in the file LICENSE.
@@ -1802,7 +1834,7 @@ index 6a03f99..4bc7f4f 100644
 +       if (← read).isSome then withoutHeartbeats finish else finish
 +     let saved ← claimedOutcomesRef.swap #[]
 +     let opts ← getOptions
-+     let shares := synthInstance.sharedScope.get opts != 0
++     let shares := opts.natNeZero `synthInstance.sharedScope
 +     let run := do
 +       let share? ← if shares then some <$> IO.mkRef ({} : SharingState) else pure none
 +       tryCatchRuntimeEx
@@ -1916,8 +1948,8 @@ index 6a03f99..4bc7f4f 100644
 +  canonLevels : List Name := []
 +
 +private def sharedSlot? (key : SynthInstanceCacheKey) (maxResultSize : Nat) : MetaM (Option SharedSlot) := do
-+  let id := synthInstance.sharedScope.get (← getOptions)
-+  if id == 0 || key.type.hasMVar then return none
++  unless (← getOptions).natNeZero `synthInstance.sharedScope do return none
++  if key.type.hasMVar then return none
 +  let some scope ← sharedScope?
 +    | trace[Meta.synthInstance.shared] "unshared (guards): {key.type}"; return none
 +  let some (support, decls) ← sharedDecls? scope.env key
@@ -2142,7 +2174,7 @@ index 6a03f99..4bc7f4f 100644
 +-/
 +private def memoContext? (maxResultSize : Nat) : MetaM (Option UInt64) := do
 +  let opts ← getOptions
-+  if synthInstance.sharedScope.get opts == 0 then return none
++  unless opts.natNeZero `synthInstance.sharedScope do return none
 +  -- A remembered failure skips the search that a trace or diagnostics report on, as a shared answer
 +  -- does (`sharedScope?`): such a run searches again where Lean does.
 +  if opts.hasTrace || (← isDiagnosticsEnabled) then return none
@@ -2577,7 +2609,7 @@ index b648566..4ad7461 100644
  /--
  We use `withNewLemmas` whenever updating the local context.
 diff --git a/src/Lean/Meta/Tactic/Simp/Rewrite.lean b/src/Lean/Meta/Tactic/Simp/Rewrite.lean
-index 8512275..ff591f1 100644
+index 8512275..58a3468 100644
 --- a/src/Lean/Meta/Tactic/Simp/Rewrite.lean
 +++ b/src/Lean/Meta/Tactic/Simp/Rewrite.lean
 @@ -2,6 +2,7 @@
@@ -2658,7 +2690,7 @@ index 8512275..ff591f1 100644
 +interprets `simp`, and has none of the memo's natives. -/
 +private def remembersRewrites : SimpM Bool := do
 +  let opts ← getOptions
-+  unless opts.get `synthInstance.sharedScope (0 : Nat) != 0 do return false
++  unless opts.natNeZero `synthInstance.sharedScope do return false
 +  return !opts.hasTrace && (← readThe Meta.Context).keepsDefEqFailures && !(← isDiagnosticsEnabled)
 +
 +private def rewriteSetting (thm : SimpTheorem) (numExtraArgs : Nat) : SimpM RewriteSetting := do

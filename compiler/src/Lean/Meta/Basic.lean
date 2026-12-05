@@ -2586,7 +2586,7 @@ which a check that finds it is charged. -/
 def DefEqFailureKey.note (key : DefEqFailureKey) (t s : Expr) (numPostponed work minWork : Nat)
     (onRepeat := false) : MetaM Unit := do
   unless work >= minWork && numPostponed == (← getNumPostponed) do return
-  unless key.opts.get `synthInstance.sharedScope (0 : Nat) != 0 && !key.opts.hasTrace && !(← isDiagnosticsEnabled) do return
+  unless key.opts.natNeZero `synthInstance.sharedScope && !key.opts.hasTrace && !(← isDiagnosticsEnabled) do return
   unless sameFailureState key.mctx (← getMCtx) && sameFailureState key.env (← getEnv) do return
   discard <| defEqFailureStore t s key.config key.extra key.mctx key.lctx key.insts key.env key.opts onRepeat
     work.toUInt64
@@ -2601,7 +2601,7 @@ private def remembersDefEqFailure (t s : Expr) : MetaM Bool := do
 /-- See `isDefEq`. -/
 def isExprDefEq (t s : Expr) : MetaM Bool := do
   -- The memo's natives are read only in checked runs: the bootstrap compiler interprets this function.
-  let checked := (← getOptions).get `synthInstance.sharedScope (0 : Nat) != 0
+  let checked := (← getOptions).natNeZero `synthInstance.sharedScope
   if checked then
     if ← remembersDefEqFailure t s then
       -- Charged what the failure took: the heartbeat limit is checked, as checking the unification again checks it.

@@ -122,6 +122,7 @@
     "compiler/tests/elab/librarySearchIdentTable.lean",
     "compiler/tests/elab/librarySearchIdentsOfLean.lean",
     "compiler/tests/elab/isProofQuickHeartbeats.lean",
+    "compiler/tests/elab/checkedGateHeartbeats.lean",
     "compiler/tests/elab/defeqClosedArgsTrace.lean",
     "compiler/tests/elab/synthInstanceUniverseTrace.lean",
     "compiler/tests/elab/synthInstanceCachedAnswerTrace.lean",
@@ -340,6 +341,7 @@
       "name": "shared-scope-meta-memos",
       "patch": "G6-shared-scope-meta-memos.patch",
       "files": [
+        "src/Lean/Data/Options.lean",
         "src/Lean/ScopedEnvExtension.lean",
         "src/Lean/MetavarContext.lean",
         "src/Lean/Meta/AppBuilder.lean",

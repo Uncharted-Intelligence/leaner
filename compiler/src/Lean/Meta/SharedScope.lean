@@ -351,27 +351,32 @@ private def variantScope (id : Nat) (scope : SharedSynthInstanceScope) (env : En
     (if m.size < sharedScopeVariantCapacity then m else {}).insert (id, values) (env, variant)
   return variant
 
-/-- The run's scope: the registered one when its guards hold for the run's environment, otherwise
-the variant for the run's guard states. -/
-def sharedScope? : MetaM (Option SharedSynthInstanceScope) := withoutHeartbeats do
-  let opts ← getOptions
+/-- `sharedScope?` for a run with these options, diagnostics setting, context and environment. -/
+private def sharedScopeOf? (opts : Options) (diag : Bool) (ctx : Context) (env : Environment) :
+    BaseIO (Option SharedSynthInstanceScope) := do
   let id := synthInstance.sharedScope.get opts
   if id == 0 then return none
   -- A shared answer skips the work that a trace or diagnostics report on, so a run with either set
   -- neither reads nor stores one: it prints what it prints alone, as `#guard_msgs` expects.
-  if opts.hasTrace || (← isDiagnosticsEnabled) then return none
-  let ctx ← read
+  if opts.hasTrace || diag then return none
   -- Local caches are reset for these modes. Shared answers must respect the same boundary,
   -- including custom unfolding predicates that cannot be represented by a stable cache key.
   if ctx.trackZetaDelta || !ctx.zetaDeltaSet.isEmpty || ctx.hasCustomCanUnfoldPredicate then
     return none
   let some scope := (← sharedSynthInstanceScopesRef.get).2.find? id | return none
-  let env ← getEnv
   -- Exporting mode hides private declarations/instances without changing extension states.
   unless env.isExporting == scope.env.isExporting do return none
   if sharedGuardsMatch scope.guards scope.guardValues env then return some scope
   unless sharedScopeVariantsEnabled do return none
   return some (← variantScope id scope env)
+
+/-- The run's scope: the registered one when its guards hold for the run's environment, otherwise
+the variant for the run's guard states. Costs no heartbeats: the option is read without allocating
+(`Options.natNeZero`), and finding the scope is not charged. -/
+@[inline] def sharedScope? : MetaM (Option SharedSynthInstanceScope) := do
+  let opts ← getOptions
+  unless opts.natNeZero `synthInstance.sharedScope do return none
+  withoutHeartbeatsIO (sharedScopeOf? opts (← readThe Core.Context).diag (← read) (← getEnv))
 
 @[export lean_turbo_env_contains]
 private def envContains (env : Environment) (name : Name) : Bool :=

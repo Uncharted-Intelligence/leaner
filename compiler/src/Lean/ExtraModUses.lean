@@ -103,7 +103,7 @@ def recordExtraModUseCore (mod : Name) (isMeta : Bool) (hint : Name := .anonymou
       {if isMeta then "meta" else "regular"} extra mod use {mod}\
       {if hint.isAnonymous then m!"" else m!" of {hint}"}"
     -- The memos' natives are called only in checked runs: the bootstrap compiler interprets this function.
-    if (← getOptions).get `synthInstance.sharedScope (0 : Nat) != 0 then
+    if (← getOptions).natNeZero `synthInstance.sharedScope then
       modifyEnv fun env => aliasForMemos env (extraModUses.addEntry env entry)
     else
       modifyEnv (extraModUses.addEntry · entry)

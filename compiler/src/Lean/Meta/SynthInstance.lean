@@ -1171,7 +1171,7 @@ def mainWithFailures (type : Expr) (maxResultSize : Nat) : MetaM Outcome :=
        if (← read).isSome then withoutHeartbeats finish else finish
      let saved ← claimedOutcomesRef.swap #[]
      let opts ← getOptions
-     let shares := synthInstance.sharedScope.get opts != 0
+     let shares := opts.natNeZero `synthInstance.sharedScope
      let run := do
        let share? ← if shares then some <$> IO.mkRef ({} : SharingState) else pure none
        tryCatchRuntimeEx
@@ -1500,8 +1500,8 @@ private structure SharedSlot where
   canonLevels : List Name := []
 
 private def sharedSlot? (key : SynthInstanceCacheKey) (maxResultSize : Nat) : MetaM (Option SharedSlot) := do
-  let id := synthInstance.sharedScope.get (← getOptions)
-  if id == 0 || key.type.hasMVar then return none
+  unless (← getOptions).natNeZero `synthInstance.sharedScope do return none
+  if key.type.hasMVar then return none
   let some scope ← sharedScope?
     | trace[Meta.synthInstance.shared] "unshared (guards): {key.type}"; return none
   let some (support, decls) ← sharedDecls? scope.env key
@@ -1726,7 +1726,7 @@ run remembers nothing more.
 -/
 private def memoContext? (maxResultSize : Nat) : MetaM (Option UInt64) := do
   let opts ← getOptions
-  if synthInstance.sharedScope.get opts == 0 then return none
+  unless opts.natNeZero `synthInstance.sharedScope do return none
   -- A remembered failure skips the search that a trace or diagnostics report on, as a shared answer
   -- does (`sharedScope?`): such a run searches again where Lean does.
   if opts.hasTrace || (← isDiagnosticsEnabled) then return none

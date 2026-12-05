@@ -2695,8 +2695,8 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
       there is not charged, and a result found is charged the heartbeats of the check that settled it: a
       run's heartbeats are those of the checks it would make alone (`withoutHeartbeats`). -/
       let advice ← if !eligible then pure 1
-        else if synthInstance.sharedDefEqWorkAdmission.get opts &&
-            synthInstance.sharedScope.get opts != 0 then
+        else if opts.boolTrue `synthInstance.sharedDefEqWorkAdmission &&
+            opts.natNeZero `synthInstance.sharedScope then
           -- The probe allocates nothing, so it is not charged either way.
           sharedDefEqAdmissionProbe t s config
         else pure 2

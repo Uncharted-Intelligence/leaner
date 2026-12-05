@@ -230,7 +230,7 @@ unifier holds no closure and records nothing it unfolds. The options are read fi
 interprets `simp`, and has none of the memo's natives. -/
 private def remembersRewrites : SimpM Bool := do
   let opts ← getOptions
-  unless opts.get `synthInstance.sharedScope (0 : Nat) != 0 do return false
+  unless opts.natNeZero `synthInstance.sharedScope do return false
   return !opts.hasTrace && (← readThe Meta.Context).keepsDefEqFailures && !(← isDiagnosticsEnabled)
 
 private def rewriteSetting (thm : SimpTheorem) (numExtraArgs : Nat) : SimpM RewriteSetting := do

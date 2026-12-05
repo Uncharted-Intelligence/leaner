@@ -391,7 +391,7 @@ file, and has none of the memo's natives. Not charged: Lean does not compute it.
 private def keepsEffects (before : ElabEffects) : MetaM Bool := withoutHeartbeats do
   let now ← elabEffects
   if sameEffectObjects before now then return true
-  unless (← getOptions).get `synthInstance.sharedScope (0 : Nat) != 0 do return false
+  unless (← getOptions).natNeZero `synthInstance.sharedScope do return false
   return sameEffectObjects { before with env := now.env } now && sameMemoEnv before.env now.env
 
 /-- Whether the elaborations so far in this `TermElabM.run'` left no synthetic metavariable to synthesize and no
@@ -445,7 +445,7 @@ what Lean does (B248), and so does a run without shared instances. The options a
 private def contextLemmas (cache : ContextCache) (cfg : SolveByElimConfig) (g : MVarId)
     (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr)) :
     MetaM (List Expr) := g.withContext do
-  if (← getOptions).get `synthInstance.sharedScope (0 : Nat) == 0 then return ← elabContextLemmas cfg g lemmas ctx
+  unless (← getOptions).natNeZero `synthInstance.sharedScope do return ← elabContextLemmas cfg g lemmas ctx
   if (← getThe Core.State).infoState.enabled then return ← elabContextLemmas cfg g lemmas ctx
   -- A goal served from the cache elaborates nothing, and a trace (`Elab.step`) or diagnostics report on the
   -- elaboration: such a run elaborates the lemmas at every goal, as Lean does (B275).
