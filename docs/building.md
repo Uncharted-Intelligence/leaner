@@ -147,9 +147,14 @@ below: elaboration that runs out of heartbeats in Lean can finish in Leaner
 (**Heartbeats**), a check of output ordered by internal names can fail
 (**Internal names**), and a file can use or declare a name that Leaner adds
 (**Names**). Some of what it shows along the way differs too, and upstream's
-full test suite says so: on `v4.35.0`, 4,290 of the 4,296 tests in
-`compiler/tests`, Leaner's own among them, pass, and the other six show these
-differences.
+full test suite says so: on `v4.35.0`, every test in `compiler/tests`, Leaner's
+own among them, passes but six, which show these differences. On macOS two more
+can fail, for reasons outside Leaner's elaborator: `elab/async_systems_info` in
+a sandbox that denies its system queries ('permission denied', with stock
+`lean` too), and `tests/lake/tests/precompileLink`, which expects the linker's
+error to name `-lBogus`: Leaner's toolchain links with the system's linker
+there, which reports `library 'Bogus' not found`, where the LLVM linker in
+Lean's releases reports `library not found for -lBogus`.
 
 - **Heartbeats.** `maxHeartbeats` counts allocations, and Leaner's unifier and
   `instantiateMVars` allocate less, and what Leaner keeps from one command for
