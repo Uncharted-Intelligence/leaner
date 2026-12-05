@@ -277,9 +277,19 @@ A worker is single-threaded: a task that a candidate starts (`IO.asTask`) runs t
 its end there and then, before the code that started it goes on. A candidate
 whose code needs two tasks at once, such as a watchdog that sleeps and then
 cancels the tactic it watches, therefore behaves differently than in `lean`, and
-may run until `--timeout`. Whole files (`--files`, which `leaner check` uses for
+may run until `--timeout`. Nor can it use libuv's event loop (`Std.Async`'s
+timers, sockets, DNS and signals, and their `Std.Internal.UV` counterparts),
+which resolves promises on a thread of its own: a single-threaded worker ends at
+its first such call, saying why on its standard error (the pool's, which
+`leaner check` does not show), and its request is answered `worker died` by a
+pool and `worker-exited` by the resident checker, which starts another worker.
+`--mt-workers` keeps a pool's workers multi-threaded, and `--mt-worker` the
+resident checker's. Whole files (`--files`, which `leaner check` uses for
 `.lean` files) run in multi-threaded workers instead, their tasks alongside their
-code as in `lean`, unless `--strict` is given. Such a request is a whole file
+code and libuv's loop on its own thread, as in `lean`, unless `--strict` is
+given. What a file leaves running on the loop, such as a timer, a socket or a
+signal watcher, stays with the worker for the files it checks next, as its tasks
+do. Such a request is a whole file
 (`id`, `cmd`), whose header the worker reads as `lean` does. It is checked in the
 pool's environment, so a file with a header (`module`, `prelude` or an `import`)
 must have the pool's, the one that `--imports` or `--header-file` gave it, with

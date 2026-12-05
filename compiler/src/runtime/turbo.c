@@ -146,6 +146,21 @@ static void lean_turbo_forked(void) {
   g_turbo_owned[1] = -1;
 }
 
+/* libuv's event loop (runtime/uv/event_loop.cpp) runs on a thread of its own in every Lean process, which holds the
+   loop's mutex while it waits, and a fork copies neither that thread nor libuv's kernel state. The parent holds the
+   loop across the fork; the child makes the loop anew at its first use of it, or, single-threaded, ends there. */
+LEAN_EXPORT int lean_uv_event_loop_before_fork(void);
+LEAN_EXPORT void lean_uv_event_loop_after_fork(int in_child, int held);
+
+/* fork(2) for a child that goes on running Lean code. */
+static pid_t lean_turbo_fork_lean(void) {
+  int held = lean_uv_event_loop_before_fork();
+  pid_t p = fork();
+  lean_uv_event_loop_after_fork(p == 0, held);
+  if (p == 0) lean_turbo_forked();
+  return p;
+}
+
 /* Only for the serial tactic server, with no watchdog/lane tasks running.
    Elab.async=false does not prevent Lean's constant-realization code from
    starting kernel replay tasks. A raw fork inherits the manager's idle worker
@@ -177,8 +192,7 @@ LEAN_EXPORT lean_obj_res lean_turbo_isolated_fork(uint32_t drain_secs, lean_obj_
     alarm(0);
     sigaction(SIGALRM, &previous_action, NULL);
   }
-  pid_t p = fork();
-  if (p == 0) lean_turbo_forked();
+  pid_t p = lean_turbo_fork_lean();
   lean_init_task_manager();
   return lean_io_result_mk_ok(lean_box_uint32((uint32_t)(int32_t)p));
 }
@@ -197,8 +211,7 @@ LEAN_EXPORT lean_obj_res lean_turbo_reap_orphans(lean_obj_arg w) {
 /* fork(2). Returns 0 in the child, the child pid in the parent, 0xFFFFFFFF on error. */
 LEAN_EXPORT lean_obj_res lean_turbo_fork(lean_obj_arg w) {
   (void)w;
-  pid_t p = fork();
-  if (p == 0) lean_turbo_forked();
+  pid_t p = lean_turbo_fork_lean();
   return lean_io_result_mk_ok(lean_box_uint32((uint32_t)(int32_t)p));
 }
 

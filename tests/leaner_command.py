@@ -70,6 +70,42 @@ class LeanerCheck(unittest.TestCase):
         self.assertEqual(strict.returncode, 1)
         self.assertIn("✗ native.lean: refused by --strict: `native_decide`", strict.stdout)
 
+    def test_a_file_whose_code_waits_for_a_libuv_timer_is_correct(self):
+        # libuv's event loop runs on a thread that every Lean process starts, and that holds the loop's mutex while
+        # it waits. A forked worker had the mutex but not the thread, so its first libuv call aborted it on macOS
+        # (and would have waited until its timeout on Linux): 'worker died', where `lean` exits 0. Two files on one
+        # worker: the first makes the worker's loop anew, the second uses it.
+        for name in ("timer.lean", "timer_again.lean"):
+            (self.dir / name).write_text(
+                "import Std.Internal.UV.Timer\n\n"
+                "def fires : IO Bool := do\n"
+                "  let timer ← Std.Internal.UV.Timer.mk 10 false\n"
+                "  let fired ← timer.next\n"
+                "  return (← IO.wait fired.result?).isSome\n\n"
+                "/-- info: true -/\n#guard_msgs in\n#eval fires\n")
+        done = leaner("check", "timer.lean", "timer_again.lean", "--jobs", "1", "--timeout", "60", cwd=self.dir)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertTrue(done.stdout.startswith("2 of 2 correct ("), done.stdout + done.stderr)
+
+    def test_a_libuv_timer_started_long_after_the_fork_takes_its_time(self):
+        # A worker's loop, made anew at its first use, kept its parent's clock as of the fork, and a timer started on
+        # it was due that long before its time: once anything woke the loop, it fired at once.
+        (self.dir / "late_timer.lean").write_text(
+            "import Std.Internal.UV.Timer\n\n"
+            "def waits : IO Bool := do\n"
+            "  IO.sleep 1500\n"
+            "  let start ← IO.monoMsNow\n"
+            "  let timer ← Std.Internal.UV.Timer.mk 1000 false\n"
+            "  let fired ← timer.next\n"
+            "  let other ← Std.Internal.UV.Timer.mk 10 false\n"
+            "  discard <| IO.wait (← other.next).result?\n"
+            "  discard <| IO.wait fired.result?\n"
+            "  return (← IO.monoMsNow) - start ≥ 900\n\n"
+            "/-- info: true -/\n#guard_msgs in\n#eval waits\n")
+        done = leaner("check", "late_timer.lean", "--jobs", "1", "--timeout", "60", cwd=self.dir)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertTrue(done.stdout.startswith("1 of 1 correct ("), done.stdout + done.stderr)
+
     def test_a_proof_past_its_time_is_wrong(self):
         (self.dir / "slow.lean").write_text(
             "import Lean\ntheorem slow : True := by\n  run_tac (do for _ in [0:100] do IO.sleep 100; Lean.Core.checkSystem \"slow\""
@@ -1098,6 +1134,24 @@ class LeanerCommands(unittest.TestCase):
                 self.assertEqual(done.returncode, 2, (other, done.stdout + done.stderr))
                 self.assertIn("other.jsonl:2: not a JSON object", done.stderr, other)
                 self.assertNotIn("PANIC", done.stderr, other)
+
+    def test_a_single_threaded_worker_ends_at_its_first_libuv_call_and_says_why(self):
+        # A proof's worker is single-threaded, and libuv's event loop resolves its promises on a thread of its own,
+        # which would run Lean code beside the worker's: such a worker ends at its first libuv call, saying why on
+        # the pool's standard error (which `leaner check` does not show), and the proof is answered 'worker died'.
+        # It was aborted without a word on macOS, and would have waited until its timeout on Linux.
+        cmd = ("#eval show IO Unit from do\n  let timer ← Std.Internal.UV.Timer.mk 10 false\n"
+               "  discard <| IO.wait (← timer.next).result?\n\ntheorem t : 1 = 1 := rfl")
+        row = json.dumps(dict(id="uv", target="t", statement="1 = 1", cmd=cmd)) + "\n"
+        start = time.monotonic()
+        done = subprocess.run([str(LEAN), "-j2", "--turbo", "--mode", "pool", "--imports", "Std.Internal.UV.Timer",
+                               "--jobs", "1", "--timeout", "120"], input=row, text=True, capture_output=True,
+                              env=ENV, timeout=180)
+        verdicts = [json.loads(line) for line in done.stdout.splitlines() if line.startswith("{")]
+        self.assertEqual([(v["id"], v["ok"]) for v in verdicts], [("uv", False)], done.stdout + done.stderr)
+        self.assertTrue(any("worker died" in e for e in verdicts[0]["errors"]), verdicts)
+        self.assertIn("[leaner] a single-threaded worker cannot use libuv's event loop", done.stderr)
+        self.assertLess(time.monotonic() - start, 60, done.stdout + done.stderr)
 
     def test_a_proof_without_an_id_is_named_by_its_line(self):
         with tempfile.TemporaryDirectory(prefix="leaner-list-") as work:

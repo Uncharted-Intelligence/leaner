@@ -307,6 +307,25 @@ class BatchTests(unittest.TestCase):
         self.check(request("theorem t {α : Type u} (x : α) : x = x := rfl",
                            "∀ {α : Type u} (x : α), x = x", header="universe u"), True)
 
+    def test_a_single_threaded_worker_ends_at_its_first_libuv_call(self):
+        # The worker is single-threaded, and libuv's event loop resolves its promises on a thread of its own, which
+        # ran the timer's code beside the worker's, with reference counts that are not atomic there. Now the worker
+        # ends at its first libuv call, and the supervisor answers 'worker-exited' and starts another. Started
+        # multi-threaded (`--mt-worker`), the worker runs it as `lean` does.
+        timer = ("#eval show IO Unit from do\n  let timer ← Std.Internal.UV.Timer.mk 10 false\n"
+                 "  discard <| IO.wait (← timer.next).result?\n\ntheorem t : True := by trivial")
+        server = Resident("--imports", "Std.Internal.UV.Timer")
+        self.addCleanup(server.close)
+        result = server.send(request(timer))
+        self.assertEqual((result["ok"], result["status"]), (False, "worker-exited"), result)
+        recovered = server.send(request())
+        self.assertTrue(recovered["ok"], recovered)
+        self.assertNotEqual(result["worker_pid"], recovered["worker_pid"])
+        multi = Resident("--imports", "Std.Internal.UV.Timer", "--mt-worker")
+        self.addCleanup(multi.close)
+        result = multi.send(request(timer))
+        self.assertTrue(result["ok"], result)
+
     def test_crash_recovers(self):
         result = self.check(request(
             "run_cmd do Lean.Elab.Command.liftIO (IO.Process.exit (α := Unit) 42)\ntheorem t : True := by trivial"
