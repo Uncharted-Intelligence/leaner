@@ -137,7 +137,18 @@ structure SharedDecl where
   type : Expr
   value? : Option Expr
   kind : LocalDeclKind
-  deriving BEq, Hashable
+  deriving Hashable
+
+/-- Shared keys compare their expressions with `Expr.equal`, binder annotations included: `BEq Expr`
+(`Expr.eqv`) ignores them, but a search reads them. An instance-implicit binder in a local instance's type
+or in the problem makes a subgoal, where an explicit one makes a metavariable for unification to assign,
+so `Bar 3` is found under `inst : ∀ n, [Foo n] → Bar n` and not under `inst : ∀ n, Foo n → Bar n`. Keys
+equal this way still hash alike: `Expr.hash` ignores the annotations. -/
+instance : BEq SharedDecl where
+  beq a b := a.kind == b.kind && a.type.equal b.type && match a.value?, b.value? with
+    | some x, some y => x.equal y
+    | none, none => true
+    | _, _ => false
 
 /--
 A shared key: the maximum result size, the `synthPending` depth, the problem and the local instances
@@ -157,7 +168,13 @@ structure SharedSynthInstanceKey where
   /-- The class of each local instance and the position of its variable in the support. -/
   localInsts : Array (Name × Nat)
   decls : Array SharedDecl
-  deriving BEq, Hashable
+  deriving Hashable
+
+/-- As `SharedDecl`'s: binder annotations included. -/
+instance : BEq SharedSynthInstanceKey where
+  beq a b := a.maxResultSize == b.maxResultSize && a.synthPendingDepth == b.synthPendingDepth &&
+    a.configKey == b.configKey && a.univApprox == b.univApprox && a.options == b.options &&
+    a.localInsts == b.localInsts && a.type.equal b.type && a.decls == b.decls
 
 /--
 What a run that uses a shared answer is charged, in heartbeats. A search's own steps are counted
@@ -231,7 +248,14 @@ structure SharedDefEqKey where
   /-- Unification hints may synthesize instances absent from the compared expressions. -/
   localInsts : Array (Name × Nat)
   decls : Array SharedDecl
-  deriving BEq, Hashable
+  deriving Hashable
+
+/-- As `SharedDecl`'s: binder annotations included. -/
+instance : BEq SharedDefEqKey where
+  beq a b := a.configKey == b.configKey && a.synthPendingDepth == b.synthPendingDepth &&
+    a.inTypeClassResolution == b.inTypeClassResolution && a.univApprox == b.univApprox &&
+    a.options == b.options && a.localInsts == b.localInsts && a.lhs.equal b.lhs && a.rhs.equal b.rhs &&
+    a.decls == b.decls
 
 /-- A scope registered with `registerSharedSynthInstanceScope`. -/
 structure SharedSynthInstanceScope where
