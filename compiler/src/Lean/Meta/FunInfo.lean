@@ -109,7 +109,12 @@ that their addresses are not reused while compared. -/
 private builtin_initialize agreesWithImportsRef :
     IO.Ref (Option (SMap Name ReducibilityStatus × ClassState × Options × Bool)) ← IO.mkRef none
 
-private unsafe def agreesWithImportsCachedUnsafe (env : Environment) (opts : Options) : BaseIO Bool := do
+/-- `agreesWithImports`, answered from `agreesWithImportsRef` when it read the same objects last. Not counted as
+heartbeats: whether it read them last depends on what was asked before, with other options or in another
+environment, in this command, in an earlier one, or on another thread, so that counting the fold that a miss runs
+made a query cost more after a query with other options than after one with the same (B272). -/
+private unsafe def agreesWithImportsCachedUnsafe (env : Environment) (opts : Options) : BaseIO Bool :=
+    withoutHeartbeatsIO do
   let reducibility := reducibilityExtraExt.getState env
   let classes := classExtension.getState env
   if let some (r, c, o, agrees) ← agreesWithImportsRef.get then

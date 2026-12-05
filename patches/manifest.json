@@ -41,6 +41,7 @@
     "compiler/tests/elab/funInfoSunfoldNested.lean",
     "compiler/tests/elab/funInfoSunfoldManyBranches.lean",
     "compiler/tests/elab/funInfoComputeHeartbeats.lean",
+    "compiler/tests/elab/funInfoRealizedHeartbeats.lean",
     "compiler/tests/elab/funInfoTraces.lean",
     "compiler/tests/elab/funInfoTransparency.lean",
     "compiler/tests/elab/import_table_layout.lean",

@@ -598,7 +598,7 @@ index 3bc3e69..b2d94c0 100644
  
  builtin_initialize
 diff --git a/src/Lean/Meta/FunInfo.lean b/src/Lean/Meta/FunInfo.lean
-index 44ee46c..e92eca8 100644
+index 44ee46c..4d45f54 100644
 --- a/src/Lean/Meta/FunInfo.lean
 +++ b/src/Lean/Meta/FunInfo.lean
 @@ -2,11 +2,16 @@
@@ -618,7 +618,7 @@ index 44ee46c..e92eca8 100644
  import Init.Data.Range.Polymorphic.Iterators
  
  public section
-@@ -19,7 +24,234 @@ private structure FunInfoEnvCacheKey where
+@@ -19,7 +24,239 @@ private structure FunInfoEnvCacheKey where
    maxArgs? : Option Nat
  deriving BEq, Hashable, TypeName
  
@@ -708,7 +708,12 @@ index 44ee46c..e92eca8 100644
 +private builtin_initialize agreesWithImportsRef :
 +    IO.Ref (Option (SMap Name ReducibilityStatus × ClassState × Options × Bool)) ← IO.mkRef none
 +
-+private unsafe def agreesWithImportsCachedUnsafe (env : Environment) (opts : Options) : BaseIO Bool := do
++/-- `agreesWithImports`, answered from `agreesWithImportsRef` when it read the same objects last. Not counted as
++heartbeats: whether it read them last depends on what was asked before, with other options or in another
++environment, in this command, in an earlier one, or on another thread, so that counting the fold that a miss runs
++made a query cost more after a query with other options than after one with the same (B272). -/
++private unsafe def agreesWithImportsCachedUnsafe (env : Environment) (opts : Options) : BaseIO Bool :=
++    withoutHeartbeatsIO do
 +  let reducibility := reducibilityExtraExt.getState env
 +  let classes := classExtension.getState env
 +  if let some (r, c, o, agrees) ← agreesWithImportsRef.get then
@@ -854,7 +859,7 @@ index 44ee46c..e92eca8 100644
    let key ← mkInfoCacheKey fn maxArgs?
    match (← get).cache.funInfo.find? key with
    | some finfo => return finfo
-@@ -30,17 +262,20 @@ deriving BEq, Hashable, TypeName
+@@ -30,17 +267,20 @@ deriving BEq, Hashable, TypeName
          -- as well.
          if ls.any (·.hasMVar) then
            -- However, if any level mvars are present, other threads should not be able to encounter
@@ -879,7 +884,7 @@ index 44ee46c..e92eca8 100644
  private def collectDeps (fvars : Array Expr) (e : Expr) : Array Nat :=
    let rec visit (e : Expr) (deps : Array Nat) : Array Nat :=
      match e with
-@@ -58,22 +293,46 @@ private def collectDeps (fvars : Array Expr) (e : Expr) : Array Nat :=
+@@ -58,22 +298,46 @@ private def collectDeps (fvars : Array Expr) (e : Expr) : Array Nat :=
    let deps := visit e #[]
    deps.qsort (fun i j => i < j)
  
@@ -938,7 +943,7 @@ index 44ee46c..e92eca8 100644
      let fnType ← inferType fn
      withAtLeastTransparency TransparencyMode.default do
        forallBoundedTelescope fnType maxArgs? fun fvars type => do
-@@ -82,7 +341,7 @@ private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
+@@ -82,7 +346,7 @@ private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
          for h : i in *...fvars.size do
            let fvar := fvars[i]
            let decl ← getFVarLocalDecl fvar
@@ -947,7 +952,7 @@ index 44ee46c..e92eca8 100644
            let dependsOnHigherOrderOutParam :=
              !higherOrderOutParams.isEmpty
              && Option.isSome (decl.type.find? fun e => e.isFVar && higherOrderOutParams.contains e.fvarId!)
-@@ -130,7 +389,7 @@ private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
+@@ -130,7 +394,7 @@ private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
                        if (← whnf (← inferType arg)).isForall then
                          paramInfo := paramInfo.modify idx fun info => { info with higherOrderOutParam := true }
                          higherOrderOutParams := higherOrderOutParams.insert arg.fvarId!
