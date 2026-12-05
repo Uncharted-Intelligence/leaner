@@ -346,7 +346,10 @@ extern "C" LEAN_EXPORT uint8_t lean_turbo_defeq_admission_note(
    in place. The objects may reach compacted regions: the thread freeing a region releases its entries
    first, and other threads abandon theirs without touching them once the region generation changes. An entry
    keeps the heartbeats its failure took, which a check that finds it is charged (`find`): `lean` checks the
-   unification again. */
+   unification again. A unification does not read binder annotations, and a failure returns no term, so its terms
+   compare without them; a table of values compares them too (`m_binders`), since what it returns was built from the
+   stored terms, and the binder annotations of a term change what elaborating it gives (`exact h` with
+   `h : ∀ {x}, P x` closes `∀ {x}, P x` and not `∀ x, P x`), as Lean's `Expr.equal` compares them. */
 class defeq_failure_memo {
 public:
     static constexpr size_t STATE = 5;
@@ -359,6 +362,8 @@ public:
     };
 private:
     size_t m_capacity;
+    // Whether the terms of a key must have the same binder annotations as the entry's (`is_bi_equal`).
+    bool m_binders;
     struct entry {
         object * m_t = nullptr;
         object * m_s = nullptr;
@@ -422,14 +427,18 @@ private:
         ways[0] = h;
         return false;
     }
-    static bool matches(entry const & e, key const & k) {
+    bool same_term(object * a, object * b) const {
+        return m_binders ? is_bi_equal(TO_REF(expr, a), TO_REF(expr, b)) : TO_REF(expr, a) == TO_REF(expr, b);
+    }
+    bool matches(entry const & e, key const & k) const {
         if (!e.m_t || e.m_config != k.m_config || e.m_extra != k.m_extra) return false;
         for (size_t i = 0; i < STATE; i++)
             if (e.m_state[i] != k.m_state[i]) return false;
-        return TO_REF(expr, k.m_t) == TO_REF(expr, e.m_t) && TO_REF(expr, k.m_s) == TO_REF(expr, e.m_s);
+        return same_term(k.m_t, e.m_t) && same_term(k.m_s, e.m_s);
     }
 public:
-    explicit defeq_failure_memo(size_t capacity = 8192) : m_capacity(capacity) {}
+    explicit defeq_failure_memo(size_t capacity = 8192, bool binders = false) :
+        m_capacity(capacity), m_binders(binders) {}
     ~defeq_failure_memo() {
         if (compacted_region_generation() == m_generation) release();
     }
@@ -491,14 +500,14 @@ MK_THREAD_LOCAL_GET_DEF(defeq_failure_memo, get_defeq_failure_memo);
 /* Applications built by `mkAppM`. `nlinarith` multiplies all pairs of hypotheses, so one proof asks for tens
    of thousands of them, again in each of its calls. */
 struct app_memo : public defeq_failure_memo {
-    app_memo() : defeq_failure_memo(65536) {}
+    app_memo() : defeq_failure_memo(65536, true) {}
 };
 MK_THREAD_LOCAL_GET_DEF(app_memo, get_app_memo);
 
 /* Lemmas that `simp` could not apply to a term. Each of its calls starts without what the calls before it
    found, and a proof calls it on the same hypotheses again and again. */
 struct rewrite_memo : public defeq_failure_memo {
-    rewrite_memo() : defeq_failure_memo(131072) {}
+    rewrite_memo() : defeq_failure_memo(131072, true) {}
 };
 MK_THREAD_LOCAL_GET_DEF(rewrite_memo, get_rewrite_memo);
 
