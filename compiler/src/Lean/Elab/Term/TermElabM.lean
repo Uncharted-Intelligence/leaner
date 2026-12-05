@@ -1238,6 +1238,10 @@ structure StuckAttempt where
   synthPendingDepth : Nat
   univApprox : Bool
   heartbeats : Nat
+  /-- The instantiated types and values of the local declarations the search reads, in the order
+  `dependenciesWithoutMVars` visits them: a restore can undo an assignment inside one (a let value `x := ?v`) and a
+  later step make another, with the free variable and the problem's type unchanged. -/
+  decls : Array Expr
 
 /-- Instance problems whose last attempt was stuck, by metavariable id. One bounded table per
 process, used with `synthInstance.stuckMemo`. -/
@@ -1254,24 +1258,28 @@ private partial def fvarsOf (e : Expr) (acc : Array FVarId) : Array FVarId :=
   | .mdata _ b | .proj _ _ b => fvarsOf b acc
   | _ => acc
 
-/-- Whether the local declarations an instance search for `type` can read mention no metavariable:
-those of the free variables of `type` and of the local instances, and transitively of their types
-and values. The other declarations of the context do not take part in the search. A declaration
-keeps the metavariables of its elaboration (the universe of `[CommRing R]`, assigned long ago), so
-they are instantiated first. -/
-private def dependenciesWithoutMVars (decl : MetavarDecl) (type : Expr) : TermElabM Bool := do
+/-- The local declarations an instance search for `type` can read, instantiated, if none of them mentions a
+metavariable: those of the free variables of `type` and of the local instances, and transitively of their
+types and values, each type followed by its value. The other declarations of the context do not take part in
+the search. A declaration keeps the metavariables of its elaboration (the universe of `[CommRing R]`, assigned
+long ago), so they are instantiated first. -/
+private def dependenciesWithoutMVars (decl : MetavarDecl) (type : Expr) : TermElabM (Option (Array Expr)) := do
   let mut todo := decl.localInstances.foldl (fun acc li => fvarsOf li.fvar acc) (fvarsOf type #[])
+  let mut decls := #[]
   let mut i := 0
   while h : i < todo.size do
     let f := todo[i]
     i := i + 1
-    let some d := decl.lctx.find? f | return false
+    let some d := decl.lctx.find? f | return none
     let dType ← instantiateDeclExpr d.type
     let dValue? ← d.value?.mapM fun v => instantiateDeclExpr v
-    if dType.hasMVar || dValue?.any (·.hasMVar) then return false
+    if dType.hasMVar || dValue?.any (·.hasMVar) then return none
+    decls := decls.push dType
     todo := fvarsOf dType todo
-    if let some v := dValue? then todo := fvarsOf v todo
-  return true
+    if let some v := dValue? then
+      decls := decls.push v
+      todo := fvarsOf v todo
+  return some decls
 
 /-- `type` with its metavariables abstracted, their types included, which a search reads too: a
 metavariable's type can be assigned between two attempts while the type mentioning it stays the same.
@@ -1330,14 +1338,16 @@ private def stuckUnchanged (instMVar : MVarId) (type : Expr) : TermElabM (Option
   unless Meta.stateAddr s.opts == Meta.stateAddr opts || s.opts == opts do return none
   unless sameInstanceStates s.env (← getEnv) do return none
   unless (← stuckClosure type).equal s.closure do return none
-  if ← dependenciesWithoutMVars (← instMVar.getDecl) type then return some s.heartbeats else return none
+  let some decls ← dependenciesWithoutMVars (← instMVar.getDecl) type | return none
+  unless decls.size == s.decls.size && (decls.zip s.decls).all fun (a, b) => a.equal b do return none
+  return some s.heartbeats
 
 private def rememberStuck (instMVar : MVarId) (type : Expr) (heartbeats : Nat) : TermElabM Unit := Meta.withoutHeartbeats do
   let some (opts, configKey, synthPendingDepth, univApprox) ← stuckMemoContext? | return
-  unless ← dependenciesWithoutMVars (← instMVar.getDecl) type do return
+  let some decls ← dependenciesWithoutMVars (← instMVar.getDecl) type | return
   let attempt : StuckAttempt :=
     { depth := (← getMCtx).depth, type, closure := ← stuckClosure type, env := ← getEnv, opts, configKey,
-      synthPendingDepth, univApprox, heartbeats }
+      synthPendingDepth, univApprox, heartbeats, decls }
   stuckInstancesRef.modify fun m =>
     (if m.size < 4096 then m else {}).insert instMVar attempt
 
