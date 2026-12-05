@@ -44,20 +44,17 @@ private def canonLevel (u : Level) (atoms : Array Level) : Level × Array Level 
 private builtin_initialize funInfoSharingEnabled : Bool ←
   return (← IO.getEnv "LEANER_DISABLE_FUN_INFO_SHARING") != some "1"
 
-/-- `fn` with the universe arguments of a constant named by position, if it has any to name. A `FunInfo`
-holds no terms and does not read which parameter or unassigned metavariable a universe is, only whether it
-is zero; and elaboration keeps making constants with fresh universe metavariables, each a miss by its own
-name. -/
-private def canonFn? (fn : Expr) : MetaM (Option Expr) := do
-  let .const c ls := fn | return none
-  unless funInfoSharingEnabled && (fn.hasLevelParam || fn.hasLevelMVar) do return none
+/-- The universe arguments `ls` of a constant, with their assigned metavariables instantiated, named by
+position. A `FunInfo` holds no terms and does not read which parameter or unassigned metavariable a universe
+is, only whether it is zero. -/
+private def canonLevels (ls : List Level) : MetaM (List Level) := do
   let mut atoms := #[]
   let mut canon := #[]
   for u in ls do
     let (u, atoms') := canonLevel (← instantiateLevelMVars u) atoms
     atoms := atoms'
     canon := canon.push u
-  return some (.const c canon.toList)
+  return canon.toList
 
 /-- The `FunInfo` of the constant `c` kept by the run's shared scope, computed by `k` if it has none. `k`
 realizes it in the environment of `c`, the same for all runs of the scope. -/
@@ -73,37 +70,50 @@ private def sharedFunInfo (c : Name) (ls : List Level) (maxArgs? : Option Nat) (
     scope.funInfos.modify fun m => (if m.size < 65536 then m else {}).insert key info
     return info
 
-/-- Looks `fn` up by Lean's key, `fn` itself, so that a hit costs what it costs in Lean: naming the universes
-first (`canonFn?`) allocates, and a search that asks for the same functions many times spent more heartbeats
-than Lean (B198). On a miss, the `FunInfo` of `fn` with its universes named by position, which other
-universe arguments may have computed already, computed by `k` if not, and kept under both keys. -/
+/-- The `FunInfo` of `fn`, the constant `c` at the universe arguments `ls`, which have metavariables. Lean
+computes it in the run, counted, and elaboration keeps making constants with fresh universe metavariables,
+each a miss by its own name. Leaner looks it up by `c` with its universes named by position
+(`canonLevels`), which a query at other metavariables may have answered already, and otherwise realizes it
+in the environment of `c` for no heartbeats, as Lean realizes the `FunInfo` of a constant without universe
+metavariables, and keeps it under that key too. When that environment cannot realize values for `c` (a
+recursor of a local inductive type, say), `realizeValue` would compute in the run, counted, and the naming
+and the second key would be charged on top of Lean's work, so `fn` is computed as Lean computes it, as it
+is when sharing is off. Inlined, so that `getFunInfoAux` does not build `k` as a closure on every query,
+hits included. -/
+@[inline] private def canonFunInfo (fn : Expr) (c : Name) (ls : List Level) (maxArgs? : Option Nat)
+    (k : Expr → MetaM FunInfo) : MetaM FunInfo := do
+  unless funInfoSharingEnabled && (← getEnv).areRealizationsEnabledForConst c do return ← k fn
+  let ls ← canonLevels ls
+  let fn := mkConst c ls
+  let key ← mkInfoCacheKey fn maxArgs?
+  if let some finfo := (← get).cache.funInfo.find? key then return finfo
+  let finfo ← sharedFunInfo c ls maxArgs? (realizeValue c { c, ls, maxArgs? : FunInfoEnvCacheKey } (k fn))
+  modify fun s => { s with cache := { s.cache with funInfo := s.cache.funInfo.insert key finfo } }
+  return finfo
+
+/-- Lean's lookup, by the function itself. A hit costs what it costs in Lean (B198), and so does a miss on a
+function without universe metavariables, which takes Lean's path, keys included: naming the universes of
+every miss by position and keeping its answer under a second key as well cost a first query at universe
+parameters 6 heartbeats per universe and 8 more than Lean's, and any other first query 1 or 2 more (B208).
+Only a constant with universe metavariables, whose `FunInfo` Lean computes in the run, takes
+`canonFunInfo`. -/
 @[inline] private def checkFunInfoCache (fn : Expr) (maxArgs? : Option Nat) (k : Expr → MetaM FunInfo) : MetaM FunInfo := do
   let key ← mkInfoCacheKey fn maxArgs?
   match (← get).cache.funInfo.find? key with
   | some finfo => return finfo
   | none       => do
-    let canon? ← canonFn? fn
-    let canonKey? ← canon?.mapM (mkInfoCacheKey · maxArgs?)
-    let finfo ← match canonKey?.bind ((← get).cache.funInfo.find? ·) with
-      | some finfo => pure finfo
-      | none =>
-        let fn := canon?.getD fn
-        let finfo ← match fn with
-          | .const c ls =>
-            -- If `fn` is only a single constant, we can share the result with any thread that can see `c`
-            -- as well.
-            if ls.any (·.hasMVar) then
-              -- However, if any level mvars are present, other threads should not be able to encounter
-              -- the same `fn` and sharing would just waste time. (`canonFn?` leaves none when sharing.)
-              k fn
-            else if funInfoSharingEnabled then
-              sharedFunInfo c ls maxArgs? (realizeValue c { c, ls, maxArgs? : FunInfoEnvCacheKey } (k fn))
-            else
-              realizeValue c { c, ls, maxArgs? : FunInfoEnvCacheKey } (k fn)
-          | _ => k fn
-        if let some canonKey := canonKey? then
-          modify fun s => { s with cache := { s.cache with funInfo := s.cache.funInfo.insert canonKey finfo } }
-        pure finfo
+    let finfo ← match fn with
+      | .const c ls =>
+        -- If `fn` is only a single constant, we can share the result with any thread that can see `c`
+        -- as well.
+        if ls.any (·.hasMVar) then
+          -- However, if any level mvars are present, other threads should not be able to encounter
+          -- the same `fn` and sharing would just waste time. (Leaner shares `c` with its universes named
+          -- by position instead.)
+          canonFunInfo fn c ls maxArgs? k
+        else
+          realizeValue c { c, ls, maxArgs? : FunInfoEnvCacheKey } (k fn)
+      | _ => k fn
     modify fun s => { s with cache := { s.cache with funInfo := s.cache.funInfo.insert key finfo } }
     return finfo
 

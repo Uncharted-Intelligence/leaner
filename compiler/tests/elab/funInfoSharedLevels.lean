@@ -41,7 +41,7 @@ def checkUniverses : MetaM Unit := do
 #eval show CoreM Unit from do
   let scope ← registerSharedSynthInstanceScope (← getEnv)
   runShared scope checkUniverses
-  -- Metavariables and parameters of any names share one entry per pattern.
+  -- Metavariables of any names share one entry per pattern; parameters take Lean's path and add none.
   let entries ← funInfoEntries scope
   runShared scope do
     discard <| getFunInfo (mkConst ``id [mkLevelParam `w])
