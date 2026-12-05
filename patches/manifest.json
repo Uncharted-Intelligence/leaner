@@ -35,6 +35,7 @@
     "compiler/tests/elab/expr_traversal_pruning.lean",
     "compiler/tests/elab/forwardDepsIndexed.lean",
     "compiler/tests/elab/funInfoDependencies.lean",
+    "compiler/tests/elab/funInfoEnvironment.lean",
     "compiler/tests/elab/funInfoHitCharge.lean",
     "compiler/tests/elab/funInfoSharedLevels.lean",
     "compiler/tests/elab/funInfoTransparency.lean",

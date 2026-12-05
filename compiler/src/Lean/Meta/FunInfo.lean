@@ -85,20 +85,65 @@ private def realizedHere : MetaM Bool := do
   return ctx.config.transparency != .all && !ctx.hasCustomCanUnfoldPredicate && !(← getEnv).isExporting &&
     (ctx.configKey &&& whnfConfigBits) == ((default : ConfigWithKey).key &&& whnfConfigBits)
 
+/-- Whether `env` and `opts` agree with the imports' environment, in which the `FunInfo` of an imported constant is
+realized, on what computing it reads that a run can change: the reducibility of imported declarations, which
+`attribute [local irreducible] f`, `seal f` or a scoped attribute that `open` brings in change (the run's own
+entries of `reducibilityExtraExt`), which of them are classes and their output parameters (`attribute [class] S`),
+and the options `smartUnfolding` and `backward.whnf.reducibleClassField`, which a realization reads at their
+defaults. The test of `LazyDiscrTree.searchContext?`. -/
+private def agreesWithImports (env : Environment) (opts : Options) : Bool :=
+  let imported (n : Name) := (env.getModuleIdxFor? n).isSome
+  let changes {β : Type} (m : SMap Name β) : Bool := SMap.foldStage2 (fun acc n _ => acc || imported n) false m
+  let classes := classExtension.getState env
+  opts.getBool `smartUnfolding true && opts.getBool `backward.whnf.reducibleClassField true &&
+    !changes (reducibilityExtraExt.getState env) && !changes classes.outParamMap && !changes classes.outLevelParamMap
+
+/-- The objects `agreesWithImports` read last, with its answer: it folds over the run's own attribute entries, and is
+asked at every `FunInfo` of an imported constant at universe metavariables that misses the run's cache. Held, so
+that their addresses are not reused while compared. -/
+private builtin_initialize agreesWithImportsRef :
+    IO.Ref (Option (SMap Name ReducibilityStatus × ClassState × Options × Bool)) ← IO.mkRef none
+
+private unsafe def agreesWithImportsCachedUnsafe (env : Environment) (opts : Options) : BaseIO Bool := do
+  let reducibility := reducibilityExtraExt.getState env
+  let classes := classExtension.getState env
+  if let some (r, c, o, agrees) ← agreesWithImportsRef.get then
+    if ptrAddrUnsafe r == ptrAddrUnsafe reducibility && ptrAddrUnsafe c == ptrAddrUnsafe classes &&
+        ptrAddrUnsafe o == ptrAddrUnsafe opts then
+      return agrees
+  let agrees := agreesWithImports env opts
+  agreesWithImportsRef.set (some (reducibility, classes, opts, agrees))
+  return agrees
+
+@[implemented_by agreesWithImportsCachedUnsafe]
+private def agreesWithImportsCached (env : Environment) (opts : Options) : BaseIO Bool :=
+  return agreesWithImports env opts
+
+/-- Whether the `FunInfo` of `c` that `realizeValue` realizes is the one the run would compute: `c` is imported, so
+that it is realized in the imports' environment, which agrees with the run's on what the computation reads
+(`agreesWithImports`), and the run's configuration is the realization's (`realizedHere`). A constant declared in the
+run's environment is realized in the environment right after its declaration, which later attributes can change
+(`attribute [irreducible] D` makes a parameter of type `D` no longer a proposition), and a realization in the
+imports' environment ignores the run's own attributes, so in either case the run computes the `FunInfo`, as Lean
+computes it at universe metavariables (B238). -/
+private def realizedAsHere (c : Name) : MetaM Bool := do
+  let env ← getEnv
+  unless (env.getModuleIdxFor? c).isSome && env.areRealizationsEnabledForConst c && (← realizedHere) do
+    return false
+  agreesWithImportsCached env (← getOptions)
+
 /-- The `FunInfo` of `fn`, the constant `c` at the universe arguments `ls`, which have metavariables. Lean
 computes it in the run, counted, and elaboration keeps making constants with fresh universe metavariables,
 each a miss by its own name. Leaner looks it up by `c` with its universes named by position
 (`canonLevels`), which a query at other metavariables may have answered already, and otherwise realizes it
 in the environment of `c` for no heartbeats, as Lean realizes the `FunInfo` of a constant without universe
-metavariables, and keeps it under that key too. When that environment cannot realize values for `c` (a
-recursor of a local inductive type, say), `realizeValue` would compute in the run, counted, and the naming
-and the second key would be charged on top of Lean's work, so `fn` is computed as Lean computes it, as it
-is when sharing is off; and so it is where the run would compute another `FunInfo` than the realization
-(`realizedHere`). Inlined, so that `getFunInfoAux` does not build `k` as a closure on every query, hits
-included. -/
+metavariables, and keeps it under that key too. Only where the realization computes what the run would
+(`realizedAsHere`): otherwise, as for a constant whose environment cannot realize values (a recursor of a
+local inductive type, say), `fn` is computed as Lean computes it, as it is when sharing is off. Inlined, so
+that `getFunInfoAux` does not build `k` as a closure on every query, hits included. -/
 @[inline] private def canonFunInfo (fn : Expr) (c : Name) (ls : List Level) (maxArgs? : Option Nat)
     (k : Expr → MetaM FunInfo) : MetaM FunInfo := do
-  unless funInfoSharingEnabled && (← getEnv).areRealizationsEnabledForConst c && (← realizedHere) do
+  unless funInfoSharingEnabled && (← realizedAsHere c) do
     return ← k fn
   let ls ← canonLevels ls
   let fn := mkConst c ls

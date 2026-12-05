@@ -160,10 +160,11 @@ Lean's releases reports `library not found for -lBogus`.
   `instantiateMVars` allocate less, and what Leaner keeps from one command for
   the next costs no heartbeats to make (the interpreter's copies of imported
   code and constants and the native functions it looked up, the scoped entries
-  of namespaces opened, and the function information of a constant at universe
-  metavariables, which Lean computes in each command that asks and Leaner
-  realizes once, outside the count, as Lean realizes it at universe
-  parameters), so a limit is reached later: elaboration that runs out of
+  of namespaces opened, and the function information of an imported constant at
+  universe metavariables, which Lean computes in each command that asks and
+  Leaner realizes once, outside the count, as Lean realizes it at universe
+  parameters, unless the command changed the reducibility or the class of an
+  imported declaration), so a limit is reached later: elaboration that runs out of
   heartbeats in Lean can finish in Leaner (`elab/try_heartbeats`).
 - **Internal names.** Leaner's elaborator draws fewer fresh names, so the
   `_uniq.N` names in info trees and in the language server's completion data
