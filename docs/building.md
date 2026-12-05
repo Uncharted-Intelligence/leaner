@@ -143,8 +143,8 @@ checks again when they name another.
 ### How `lean` and `lake` differ from Lean's
 
 Leaner's `lean` accepts and rejects what Lean's does, except in three cases
-below: elaboration that runs out of heartbeats in Lean can finish in Leaner
-(**Heartbeats**), a check of output ordered by internal names can fail
+below: elaboration or a kernel check that runs out of heartbeats in Lean can
+finish in Leaner (**Heartbeats**), a check of output ordered by internal names can fail
 (**Internal names**), and a file can use or declare a name that Leaner adds
 (**Names**). Some of what it shows along the way differs too, and upstream's
 full test suite says so: on `v4.35.0`, every test in `compiler/tests`, Leaner's
@@ -157,7 +157,9 @@ there, which reports `library 'Bogus' not found`, where the LLVM linker in
 Lean's releases reports `library not found for -lBogus`.
 
 - **Heartbeats.** `maxHeartbeats` counts allocations, and Leaner's unifier and
-  `instantiateMVars` allocate less, and what Leaner keeps from one command for
+  `instantiateMVars` allocate less, interpreted code calls the arithmetic and
+  comparisons of `UInt8` to `USize` and of `Nat` without boxing their arguments
+  and results, and what Leaner keeps from one command for
   the next costs no heartbeats to make (the interpreter's copies of imported
   code and constants and the native functions it looked up, the scoped entries
   of namespaces opened, and the function information of an imported constant at
@@ -168,7 +170,11 @@ Lean's releases reports `library not found for -lBogus`.
   an imported `c` or a declaration named like a namespace of the imports, whose
   `where` clauses can declare one, or turned on a trace class or
   `diagnostics`), so a limit is reached later: elaboration that runs out of
-  heartbeats in Lean can finish in Leaner (`elab/try_heartbeats`). A realization
+  heartbeats in Lean can finish in Leaner (`elab/try_heartbeats`). The kernel
+  counts its own steps against the same limit, and Leaner's kernel takes fewer
+  (it reduces an unfolded definition applied to arguments in place, among other
+  shortcuts), so a declaration that Lean's kernel rejects with `(kernel)
+  deterministic timeout` can pass Leaner's. A realization
   does not count toward the command's recursion depth either, so elaboration
   that reaches `maxRecDepth` in Lean only while computing such function
   information can finish in Leaner. A realization runs under the limits the
@@ -200,16 +206,29 @@ Lean's releases reports `library not found for -lBogus`.
 - **Lake.** `lake` writes each module's `setup.json` compact, not pretty-printed
   (`tests/lake/tests/query`).
 - **Modules.** Leaner's own modules (`Lean.Turbo.*`) are not imported by the
-  `Lean` module (`elab/importStructure`).
+  `Lean` module (`elab/importStructure`). One module Leaner adds is:
+  `Lean.Meta.SharedScope`, which declares the options of a checked run's shared
+  scope, and which `Lean.Meta.ExprDefEq`, `Lean.Meta.SynthInstance` and
+  `Lean.Meta.FunInfo` import, so a file can import it only in Leaner.
 - **Names.** Leaner declares names of its own in modules that Lean has too,
   such as `Lean.Turbo.interrupted` and `Lean.Turbo.charge`, and the tactic
   `turbo_time_limit` (`docs/checking.md`). A file that uses one is rejected by
   Lean and accepted by Leaner, and one that declares one of those names is
-  rejected by Leaner ('has already been declared') and accepted by Lean.
+  rejected by Leaner ('has already been declared') and accepted by Lean. Lean
+  rejects as unknown the nine options Leaner adds: `synthInstance.sharedScope`,
+  `synthInstance.sharedDefEqWorkAdmission`, `synthInstance.stuckMemo`,
+  `whnf.openTermCache`, `extraModUses.record`, `checkVariableBinders`,
+  `librarySearch.shards`, `librarySearch.shard` and
+  `librarySearch.hypothesesFirst`. Their defaults keep Lean's behavior; a file
+  that sets `synthInstance.sharedScope` turns on a checked run's shared answers.
+- **Command line.** `lean --help` lists the option `--turbo` (`docs/checking.md`),
+  and `lean --version` and `Lean.githash` give Leaner's commit, not Lean's.
 - **Profiler.** With `-Dprofiler=true`, import is reported in two parts,
   `import traversal` and `import finalization`, instead of one `import took`
   line, and the cumulative profile's `import` line keeps only what is left,
-  well under a millisecond.
+  well under a millisecond. Library search (`exact?`, `apply?`) reports two
+  categories of its own, `librarySearch: apply` and `librarySearch: solve_by_elim`,
+  for the time its candidates take.
 
 Build outputs differ in their bytes too: Leaner's `lean` maps each module's
 `.olean` data at other addresses than Lean's, clear of the ranges its memory
