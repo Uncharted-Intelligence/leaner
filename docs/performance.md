@@ -119,7 +119,9 @@ exactly as at its last attempt is skipped, and charged what that attempt cost,
 as Lean attempts it again. The unifier's memos start empty for each candidate.
 The charge is close but not exact, because
 an answer taken from an earlier search does not fill the candidate's own caches
-the way searching would have. On 240 Mathlib proofs, each counted alone and
+the way searching would have, and a skipped attempt is charged what it cost with
+the caches of its moment, which Lean's attempt may find emptied by a change to
+the environment. On 240 Mathlib proofs, each counted alone and
 after the others on one worker, nine counts in ten moved by less than 1%, and
 none by more than 10%. With `--no-shared-instances`, the largest change on the
 same proofs was 0.5%: use it when counts should stay as close as possible to a
