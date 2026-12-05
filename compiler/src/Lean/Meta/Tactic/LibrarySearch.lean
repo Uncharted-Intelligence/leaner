@@ -97,11 +97,15 @@ def tryDischarger (mvarId : MVarId) : MetaM (Option (List MVarId)) := do
 /-- Whether identifiers elaborate as Lean elaborates them: every term elaborator and macro for `ident` is one of
 Lean's own, none that a command registered. The default lemmas of `solveByElim` (`rfl`, `trivial`, `congrFun`,
 `congrArg`) are identifiers, and an elaborator that a command registers can read other state than the environment,
-the local context and the options, which the lemma cache of `SolveByElim.solveByElimWith` assumes. -/
+the local context and the options, which the lemma cache of `SolveByElim.solveByElimWith` assumes. Lean's own are
+those of the attribute's builtin table: an entry's `isBuiltin` cannot tell, because Lean sets it on the entries that
+the commands of the current module add too, and clears it only on imported ones (B270). -/
 private def identsElaborateAsLean : MetaM Bool := do
   let env ← getEnv
-  return (Elab.Term.termElabAttribute.getEntries env identKind).all (·.isBuiltin) &&
-    (Elab.macroAttribute.getEntries env identKind).all (·.isBuiltin)
+  let elabs := (← Elab.Term.termElabAttribute.tableRef.get).findD identKind []
+  let macros := (← Elab.macroAttribute.tableRef.get).findD identKind []
+  return (Elab.Term.termElabAttribute.getEntries env identKind).all (fun e => elabs.any (·.declName == e.declName)) &&
+    (Elab.macroAttribute.getEntries env identKind).all (fun e => macros.any (·.declName == e.declName))
 
 /-- `solveByElim` with the lemma sets of `cache?`, shared between the searches of one library
 search, whose candidates all pose their subgoals in the goal's local context. Its lemmas are the default ones,

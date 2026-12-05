@@ -7,7 +7,9 @@ elaborates them once per local context, in a checked run (info trees off, a shar
 after. That is what Lean computes only while identifiers elaborate as Lean's own elaborators elaborate them: a
 command can register another elaborator for them, which can read other state. Below, `trivial` elaborates to
 `qAll n` for the least `n` such that an unassigned metavariable has type `Q n`: Lean's search proves `Q 0 ∧ Q 1` with
-`qAll 0` and then `qAll 1`, and a search served from the cache got `qAll 0` at the second goal too, and failed. -/
+`qAll 0` and then `qAll 1`, and a search served from the cache got `qAll 0` at the second goal too, and failed.
+The elaborator is declared in this file, whose attribute entries Lean marks `isBuiltin` as it marks its own, so
+the cache tells Lean's own elaborators by Lean's builtin table instead (B270). -/
 
 elab "noinfo " t:tactic : tactic => withEnableInfoTree false (evalTactic t)
 
