@@ -605,7 +605,7 @@ index 3bc3e69..44f398c 100644
  
  end Lean.Meta
 diff --git a/src/Lean/Meta/FunInfo.lean b/src/Lean/Meta/FunInfo.lean
-index 44ee46c..8040255 100644
+index 44ee46c..6f4506c 100644
 --- a/src/Lean/Meta/FunInfo.lean
 +++ b/src/Lean/Meta/FunInfo.lean
 @@ -2,11 +2,16 @@
@@ -625,7 +625,7 @@ index 44ee46c..8040255 100644
  import Init.Data.Range.Polymorphic.Iterators
  
  public section
-@@ -19,7 +24,210 @@ private structure FunInfoEnvCacheKey where
+@@ -19,7 +24,234 @@ private structure FunInfoEnvCacheKey where
    maxArgs? : Option Nat
  deriving BEq, Hashable, TypeName
  
@@ -730,52 +730,76 @@ index 44ee46c..8040255 100644
 +private def agreesWithImportsCached (env : Environment) (opts : Options) : BaseIO Bool :=
 +  return agreesWithImports env opts
 +
-+/-- Whether the run's constant `n` is `c._sunfold` for an imported `c` (`mkSmartUnfoldingNameFor c`), a
-+smart-unfolding definition whose presence makes `whnf` leave `c` folded where the imports alone unfold it
-+(`unfoldDefinition?`), or can hold one on its nested branch: a constant that the body of a theorem elaborated
-+asynchronously declares (`where`, `let rec`, a metaprogram) is on that theorem's branch, not in the run's own list,
-+and bears the theorem's name as a prefix (`addConstAsync`), which a run's `theorem NS : True := trivial where
-+MySort._sunfold : Type := Nat` names like the imported namespace `NS` (B250). Lean's `whnf` finds such a constant
-+(`Environment.find?` looks in nested branches). An imported `c` registers every namespace of its name
-+(`registerNamePrefixes`, by the name without its private prefix), so a run's constant that is no namespace of the
-+imports cannot be a prefix of `c`. The imports' namespaces, not the run's: the answer for a constant does not change
-+as the run declares more. -/
-+private def mayDeclareImportedSmartUnfolding (env : Environment) (n : Name) : Bool :=
-+  (match n with
-+   | .str c s => s == "_sunfold" && (env.getModuleIdxFor? c).isSome
-+   | _ => false) ||
-+  env.importEnv?.any (·.isNamespace (privateToUserName n))
++/-- Whether `n` is `c._sunfold` for an imported `c` (`mkSmartUnfoldingNameFor c`), a smart-unfolding definition whose
++presence makes `whnf` leave `c` folded where the imports alone unfold it (`unfoldDefinition?`). -/
++private def isImportedSmartUnfolding (env : Environment) (n : Name) : Bool :=
++  match n with
++  | .str c s => s == "_sunfold" && (env.getModuleIdxFor? c).isSome
++  | _ => false
 +
-+/-- Whether the run declares the smart-unfolding definition `c._sunfold` of an imported `c` (`def MySort._sunfold`),
++/-- The run's own constants, newest first, for which `declaresImportedSmartUnfolding` last found an answer that cannot
++change, with that answer: a finished branch's constants do not change, and a run only adds constants, so the next list
++usually extends this one. An answer that a branch not yet finished makes `true` is not kept. Held, so that the
++addresses compared are not reused. -/
++private builtin_initialize smartUnfoldingRef : IO.Ref (List AsyncConst × Bool) ← IO.mkRef ([], false)
++
++/-- `declaresImportedSmartUnfolding`, reading each list of constants once. A branch's list (`commitConst`'s
++`nestedConsts`) is the list it started from, the run's list after its constant, extended by the constants the branch
++declared, so it is read only up to there: reading every branch's list to its end reads the branches of the constants
++before it again, once for each later constant whose branch reaches them, exponentially often in the number of the
++run's theorems (a file of 14 theorems took more than 25 s). A reading also stops at a list it read already, which a
++branch that did not start from its constant's list can reach, and at the list read last (`smartUnfoldingRef`), whose
++answer is known. Not counted as heartbeats: how much it reads depends on what was read before, in this run or in
++another one. -/
++private unsafe def declaresImportedSmartUnfoldingUnsafe (env : Environment) : BaseIO Bool := withoutHeartbeatsIO do
++  let cs := env.asyncConsts.revList
++  let (last, lastAnswer) ← smartUnfoldingRef.get
++  if ptrAddrUnsafe cs == ptrAddrUnsafe last then return lastAnswer
++  -- The lists still to read, each with the list after the constant whose branch it is, where its reading stops.
++  let mut todo : Array (List AsyncConst × List AsyncConst) := #[(cs, [])]
++  let mut seen : Std.HashSet USize := {}
++  repeat
++    let some (l, stop) := todo.back? | break
++    todo := todo.pop
++    let mut l := l
++    repeat
++      let c :: rest := l | break
++      let addr := ptrAddrUnsafe l
++      if addr == ptrAddrUnsafe last then
++        if lastAnswer then
++          smartUnfoldingRef.set (cs, true)
++          return true
++        break
++      if addr == ptrAddrUnsafe stop || seen.contains addr then break
++      seen := seen.insert addr
++      if isImportedSmartUnfolding env c.constInfo.name then
++        smartUnfoldingRef.set (cs, true)
++        return true
++      unless ← IO.hasFinished c.aconstsImpl do return true
++      todo := todo.push (((c.aconstsImpl.get.get? AsyncConsts).getD default).revList, rest)
++      l := rest
++  smartUnfoldingRef.set (cs, false)
++  return false
++
++/-- Whether the run may declare the smart-unfolding definition `c._sunfold` of an imported `c` (`def MySort._sunfold`),
 +which the imports' environment, where the `FunInfo` of an imported constant is realized, lacks: Lean's `whnf` then
 +leaves `c` folded in the run, and a parameter whose type unfolds through `c` to a proposition is not one there (B246).
 +Structural recursion declares `f._sunfold` only for its own `f`. Every constant the run declares is in its
 +`asyncConsts` (`Lean.addDecl` puts there even those it adds synchronously; after importing, `base` holds none of the
-+run's), or on the nested branch of one of them, which `mayDeclareImportedSmartUnfolding` answers for without waiting
-+for the branch. -/
-+private def declaresImportedSmartUnfolding (env : Environment) : Bool :=
-+  env.asyncConsts.revList.any fun c => mayDeclareImportedSmartUnfolding env c.constInfo.name
-+
-+/-- The run's own constants, newest first, that `declaresImportedSmartUnfolding` read last, with its answer: a run only
-+adds constants, so the next list extends this one, and only the constants before it are read. Held, so that its
-+address is not reused while compared. -/
-+private builtin_initialize smartUnfoldingRef : IO.Ref (List AsyncConst × Bool) ← IO.mkRef ([], false)
-+
-+private unsafe def declaresImportedSmartUnfoldingCachedUnsafe (env : Environment) : BaseIO Bool := do
-+  let cs := env.asyncConsts.revList
-+  let (last, lastAnswer) ← smartUnfoldingRef.get
-+  let rec go : List AsyncConst → Bool
-+    | [] => false
-+    | l@(c :: rest) =>
-+      if ptrAddrUnsafe l == ptrAddrUnsafe last then lastAnswer
-+      else mayDeclareImportedSmartUnfolding env c.constInfo.name || go rest
-+  let answer := go cs
-+  smartUnfoldingRef.set (cs, answer)
-+  return answer
-+
-+@[implemented_by declaresImportedSmartUnfoldingCachedUnsafe]
-+private def declaresImportedSmartUnfoldingCached (env : Environment) : BaseIO Bool :=
-+  return declaresImportedSmartUnfolding env
++run's), or on the branch of one of them: a constant that the body of a theorem elaborated asynchronously declares
++(`where`, `let rec`, a metaprogram) is on that theorem's branch, and Lean's `whnf` finds it there (`Environment.find?`
++looks in the branch of the run's constant whose name, without its private prefix, is the longest prefix of the name it
++looks up, and waits for that branch to finish). Which of the run's names may hold one cannot be told from the names
++without reading every imported name (a private imported constant's user name, or a prefix of an imported name that is
++neither a namespace nor a constant: `registerNamePrefixes` registers none for a name whose last component starts with
++`_`, and a theorem's `where` clauses register theirs on its branch only), so the implementation
++(`declaresImportedSmartUnfoldingUnsafe`) reads the constants of every finished branch, its own branches' included
++(B250, B250b), and counts a branch that has not finished as declaring one: the run then computes the `FunInfo`, as
++Lean does, whose `whnf` would wait for the branch. This model says that the run may always declare one, which only
++makes the run compute what Lean computes. -/
++@[implemented_by declaresImportedSmartUnfoldingUnsafe]
++private def declaresImportedSmartUnfolding (_env : Environment) : BaseIO Bool :=
++  return true
 +
 +/-- Whether the `FunInfo` of `c` that `realizeValue` realizes is the one the run would compute: `c` is imported, so
 +that it is realized in the imports' environment, which agrees with the run's on what the computation reads
@@ -792,7 +816,7 @@ index 44ee46c..8040255 100644
 +    return false
 +  if (← isDiagnosticsEnabled) then return false
 +  unless (← agreesWithImportsCached env (← getOptions)) do return false
-+  return !(← declaresImportedSmartUnfoldingCached env)
++  return !(← declaresImportedSmartUnfolding env)
 +
 +/-- The `FunInfo` of `c` at the universes `ls` that `realizeValue` realizes with `k`, kept by the run's shared scope
 +(`sharedFunInfo`), or `none` where the realization failed. `realizeValue` keeps the failure and throws it again at every
@@ -837,7 +861,7 @@ index 44ee46c..8040255 100644
    let key ← mkInfoCacheKey fn maxArgs?
    match (← get).cache.funInfo.find? key with
    | some finfo => return finfo
-@@ -30,59 +238,57 @@ deriving BEq, Hashable, TypeName
+@@ -30,59 +262,57 @@ deriving BEq, Hashable, TypeName
          -- as well.
          if ls.any (·.hasMVar) then
            -- However, if any level mvars are present, other threads should not be able to encounter
@@ -931,7 +955,7 @@ index 44ee46c..8040255 100644
            let dependsOnHigherOrderOutParam :=
              !higherOrderOutParams.isEmpty
              && Option.isSome (decl.type.find? fun e => e.isFVar && higherOrderOutParams.contains e.fvarId!)
-@@ -130,7 +336,7 @@ private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
+@@ -130,7 +360,7 @@ private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
                        if (← whnf (← inferType arg)).isForall then
                          paramInfo := paramInfo.modify idx fun info => { info with higherOrderOutParam := true }
                          higherOrderOutParams := higherOrderOutParams.insert arg.fvarId!

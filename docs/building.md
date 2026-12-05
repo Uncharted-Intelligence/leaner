@@ -159,16 +159,17 @@ Lean's releases reports `library not found for -lBogus`.
 - **Heartbeats.** `maxHeartbeats` counts allocations, and Leaner's unifier and
   `instantiateMVars` allocate less, interpreted code calls the arithmetic and
   comparisons of `UInt8` to `USize` and of `Nat` without boxing their arguments
-  and results, and what Leaner keeps from one command for
-  the next costs no heartbeats to make (the interpreter's copies of imported
-  code and constants and the native functions it looked up, the scoped entries
-  of namespaces opened, and the function information of an imported constant at
-  universe metavariables, which Lean computes in each command that asks and
-  Leaner realizes once, outside the count, as Lean realizes it at universe
-  parameters, unless the command changed the reducibility or the class of an
-  imported declaration, declared the smart-unfolding definition `c._sunfold` of
-  an imported `c` or a declaration named like a namespace of the imports, whose
-  `where` clauses can declare one, or turned on a trace class or
+  and results, and what Leaner keeps from one command for the next costs no
+  heartbeats to make (the interpreter's copies of imported code and constants
+  and the native functions it looked up, the scoped entries of namespaces
+  opened, and the function information of an imported constant at universe
+  metavariables, which Lean computes in each command that asks and Leaner
+  realizes once, outside the count, as Lean realizes it at universe parameters,
+  unless the command changed the reducibility or the class of an imported
+  declaration, the file declared the smart-unfolding definition `c._sunfold` of
+  an imported `c` (a theorem's `where` clauses and the metaprograms of its proof
+  can declare one too, so while a theorem's proof is still being elaborated, it
+  counts as declaring one), or the command turned on a trace class or
   `diagnostics`), so a limit is reached later: elaboration that runs out of
   heartbeats in Lean can finish in Leaner (`elab/try_heartbeats`). A realization
   does not count toward the command's recursion depth either, so elaboration
@@ -176,9 +177,9 @@ Lean's releases reports `library not found for -lBogus`.
   information can finish in Leaner. A realization runs under the `maxRecDepth`
   the imports were read with instead (512 by default) and Lean's default
   `maxHeartbeats` (200000), counted from its own start; where it reaches one,
-  the command computes the function information as Lean does. The kernel
-  counts its own steps against `maxHeartbeats`, and Leaner's kernel takes fewer
-  (it reduces an unfolded definition applied to arguments in place, among other
+  the command computes the function information as Lean does. The kernel counts
+  its own steps against `maxHeartbeats`, and Leaner's kernel takes fewer (it
+  reduces an unfolded definition applied to arguments in place, among other
   shortcuts), so a declaration that Lean's kernel rejects with `(kernel)
   deterministic timeout` can pass Leaner's.
 - **Internal names.** Leaner's elaborator draws fewer fresh names, so the

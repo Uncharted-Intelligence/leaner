@@ -1337,6 +1337,47 @@ class SpeedFeatures(unittest.TestCase):
                                      timeout=120, env=env)
             self.assertEqual((checked.returncode, checked.stdout + checked.stderr), (0, ""))
 
+    def test_a_smart_unfolding_definition_on_a_theorems_branch_keeps_the_function_information_lean_computes(self):
+        # The `FunInfo` of an imported constant at universe metavariables is realized in the imports' environment
+        # unless the run declares the smart-unfolding definition `c._sunfold` of an imported `c`, which makes `whnf`
+        # leave `c` folded in the run. A theorem's `where` clauses and the metaprograms of its proof declare their
+        # constants on the theorem's branch, which Lean's `whnf` finds; Leaner looked there only for a theorem named
+        # like a namespace of the imports, so a theorem named like a prefix of an imported name that is no namespace
+        # (`RvwNoNs` of `RvwNoNs._x`, `rvwT.sub` of a `where` helper `rvwT.sub.helper`) or like a private imported
+        # constant (`rvwHidden`) got the imports' `FunInfo`, with parameters Lean's has not (B250b).
+        families = [
+            ("RvwNA", "theorem rvwT : True := trivial\nwhere sub.helper (α : Type) : Prop := ∀ a b : α, a = b\n"
+                      "theorem rvwUses.{v} (α : Type) [Subsingleton α] (_u : PUnit.{v}) : rvwT.sub.helper α :=\n"
+                      "  fun a b => Subsingleton.elim a b\n",
+             "theorem rvwT.sub : True := trivial\nwhere helper._sunfold (_α : Type) : Prop := True\n", "rvwUses", 3),
+            ("RvwA", "import Lean\nopen Lean Meta\n"
+                     "def rvwHelper.{u} (α : Sort u) : Prop := ∀ a b : α, a = b\n"
+                     "run_meta do\n  let info ← getConstInfoDefn ``rvwHelper\n"
+                     "  addDecl (.defnDecl { info with name := `RvwNoNs._x })\n"
+                     "theorem rvwThm.{u} (α : Sort u) [Subsingleton α] : RvwNoNs._x α := fun a b => Subsingleton.elim a b\n",
+             "theorem RvwNoNs : True := trivial\nwhere «_x»._sunfold (_α : Sort 1) : Prop := True\n", "rvwThm", 2),
+            ("RvwPA", "private def rvwHidden.{u} (α : Sort u) : Prop := ∀ a b : α, a = b\n"
+                      "theorem rvwPubThm.{u} (α : Sort u) [Subsingleton α] : rvwHidden α := fun a b => Subsingleton.elim a b\n",
+             "def rvwSunfoldBody.{u} (_α : Sort u) : Prop := True\n"
+             "theorem rvwHidden : True := by\n  run_tac do\n    let info ← getConstInfoDefn ``rvwSunfoldBody\n"
+             "    addDecl (.defnDecl { info with name := .str (.str (.num (`_private ++ `RvwPA) 0) \"rvwHidden\") \"_sunfold\" })\n"
+             "  trivial\n", "rvwPubThm", 2),
+        ]
+        for module, imports, declares, constant, arity in families:
+            run = (f"import {module}\nimport Lean\nopen Lean Meta Elab\n{declares}"
+                   f"/-- info: {arity} -/\n#guard_msgs in\n"
+                   f"run_meta logInfo m!\"{{(← getFunInfo (mkConst ``{constant} [← mkFreshLevelMVar])).paramInfo.size}}\"\n")
+            with self.subTest(module=module), tempfile.TemporaryDirectory(prefix="leaner-sunfold-branch-") as directory:
+                Path(directory, f"{module}.lean").write_text(imports)
+                Path(directory, "Run.lean").write_text(run)
+                env = dict(os.environ, LEAN_PATH=directory)
+                built = subprocess.run([LEAN, "-o", f"{module}.olean", f"{module}.lean"], cwd=directory,
+                                       text=True, capture_output=True, timeout=120, env=env)
+                self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+                checked = subprocess.run([LEAN, "Run.lean"], cwd=directory, text=True, capture_output=True,
+                                         timeout=120, env=env)
+                self.assertEqual((checked.returncode, checked.stdout + checked.stderr), (0, ""))
+
     def test_a_library_searchs_heartbeats_do_not_depend_on_the_searches_before_it(self):
         # A worker keeps `exact?`'s import tree, and the nodes searches expand in it, for later requests. Expanding
         # the nodes along a goal's path was charged to the first request that searched there, and later requests
