@@ -1227,7 +1227,7 @@ structure StuckAttempt where
   depth : Nat
   /-- The instantiated type. -/
   type : Expr
-  /-- `type` with its metavariables abstracted, their types included (`stuckClosure`). -/
+  /-- `type` with its metavariables abstracted, their types included (`stuckClosure?`). -/
   closure : Expr
   /-- The environment, held so that the states `sameInstanceStates` compares keep their addresses. -/
   env : Environment
@@ -1283,15 +1283,19 @@ private def dependenciesWithoutMVars (decl : MetavarDecl) (type : Expr) : TermEl
 
 /-- `type` with its metavariables abstracted, their types included, which a search reads too: a
 metavariable's type can be assigned between two attempts while the type mentioning it stays the same.
-It draws no names and keeps no compressed assignments, so that the memo leaves Lean's work as it is. -/
-private def stuckClosure (type : Expr) : TermElabM Expr := do
-  unless type.hasMVar do return type
+`none` when `type` mentions a metavariable or universe metavariable of a lower depth than the current one, which
+`abstractMVars` keeps as it is: the search reads its type too, and whether it may assign it
+(`levelAssignDepth`), neither of which the term shows (B244). At depth 0, where elaboration poses its problems,
+there is none. It draws no names and keeps no compressed assignments, so that the memo leaves Lean's work as it
+is. -/
+private def stuckClosure? (type : Expr) : TermElabM (Option Expr) := do
+  unless type.hasMVar do return some type
   let ngen ← getNGen
   let mctx ← getMCtx
   let a ← abstractMVars type
   setNGen ngen
   setMCtx mctx
-  return a.expr
+  return if a.expr.hasMVar then none else some a.expr
 
 /-- Whether a search in `env` reads the same instances, reducibility settings, classes and unification
 hints as one in `old`: the states a shared instance scope guards, which `open … in`, `classical` and
@@ -1324,7 +1328,7 @@ expression every numeral's `OfNat ?α n` is attempted again and again while noth
 changed. A search gets stuck when it would have to assign a metavariable of an outer depth, which no
 local declaration it reads can spare it while none of them mentions a metavariable. Its outcome then
 depends on the instantiated type and the depth, and on what else the search reads: the types of the
-type's metavariables (`stuckClosure`), the instances, reducibility settings, classes and unification
+type's metavariables (`stuckClosure?`), the instances, reducibility settings, classes and unification
 hints of the environment, which `open … in` changes for a part of a term, and the scope of a module
 (`sameInstanceStates`), and the options, the configuration and the `synthPending` depth. `rememberStuck` records such attempts with all of these, and this
 skips a repetition only where all of them are the same. Metavariable ids are only unique within a run,
@@ -1339,7 +1343,8 @@ private def stuckUnchanged (instMVar : MVarId) (type : Expr) : TermElabM (Option
     s.univApprox == univApprox && s.type.equal type do return none
   unless Meta.stateAddr s.opts == Meta.stateAddr opts || s.opts == opts do return none
   unless sameInstanceStates s.env (← getEnv) do return none
-  unless (← stuckClosure type).equal s.closure do return none
+  let some closure ← stuckClosure? type | return none
+  unless closure.equal s.closure do return none
   let some decls ← dependenciesWithoutMVars (← instMVar.getDecl) type | return none
   unless decls.size == s.decls.size && (decls.zip s.decls).all fun (a, b) => a.equal b do return none
   return some s.heartbeats
@@ -1347,8 +1352,9 @@ private def stuckUnchanged (instMVar : MVarId) (type : Expr) : TermElabM (Option
 private def rememberStuck (instMVar : MVarId) (type : Expr) (heartbeats : Nat) : TermElabM Unit := Meta.withoutHeartbeats do
   let some (opts, configKey, synthPendingDepth, univApprox) ← stuckMemoContext? | return
   let some decls ← dependenciesWithoutMVars (← instMVar.getDecl) type | return
+  let some closure ← stuckClosure? type | return
   let attempt : StuckAttempt :=
-    { depth := (← getMCtx).depth, type, closure := ← stuckClosure type, env := ← getEnv, opts, configKey,
+    { depth := (← getMCtx).depth, type, closure, env := ← getEnv, opts, configKey,
       synthPendingDepth, univApprox, heartbeats, decls }
   stuckInstancesRef.modify fun m =>
     (if m.size < 4096 then m else {}).insert instMVar attempt

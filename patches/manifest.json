@@ -44,6 +44,7 @@
     "compiler/tests/elab/instanceMemoLocalDecls.lean",
     "compiler/tests/elab/solveByElimContextMVars.lean",
     "compiler/tests/elab/elabStuckMemoInputs.lean",
+    "compiler/tests/elab/elabStuckMemoLowerDepth.lean",
     "compiler/tests/elab/sharedKeyBinderInfo.lean",
     "compiler/tests/elab/sharedKeyOptions.lean",
     "compiler/tests/elab/funInfoMissCharge.lean",
