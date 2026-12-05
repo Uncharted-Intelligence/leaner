@@ -123,22 +123,31 @@ private unsafe def agreesWithImportsCachedUnsafe (env : Environment) (opts : Opt
 private def agreesWithImportsCached (env : Environment) (opts : Options) : BaseIO Bool :=
   return agreesWithImports env opts
 
-/-- Whether `n` is `c._sunfold` for an imported `c` (`mkSmartUnfoldingNameFor c`), a smart-unfolding definition whose
-presence makes `whnf` leave `c` folded where the imports alone unfold it (`unfoldDefinition?`). -/
-private def isImportedSmartUnfolding (env : Environment) (n : Name) : Bool :=
-  match n with
-  | .str c s => s == "_sunfold" && (env.getModuleIdxFor? c).isSome
-  | _ => false
+/-- Whether the run's constant `n` is `c._sunfold` for an imported `c` (`mkSmartUnfoldingNameFor c`), a
+smart-unfolding definition whose presence makes `whnf` leave `c` folded where the imports alone unfold it
+(`unfoldDefinition?`), or can hold one on its nested branch: a constant that the body of a theorem elaborated
+asynchronously declares (`where`, `let rec`, a metaprogram) is on that theorem's branch, not in the run's own list,
+and bears the theorem's name as a prefix (`addConstAsync`), which a run's `theorem NS : True := trivial where
+MySort._sunfold : Type := Nat` names like the imported namespace `NS` (B250). Lean's `whnf` finds such a constant
+(`Environment.find?` looks in nested branches). An imported `c` registers every namespace of its name
+(`registerNamePrefixes`, by the name without its private prefix), so a run's constant that is no namespace of the
+imports cannot be a prefix of `c`. The imports' namespaces, not the run's: the answer for a constant does not change
+as the run declares more. -/
+private def mayDeclareImportedSmartUnfolding (env : Environment) (n : Name) : Bool :=
+  (match n with
+   | .str c s => s == "_sunfold" && (env.getModuleIdxFor? c).isSome
+   | _ => false) ||
+  env.importEnv?.any (·.isNamespace (privateToUserName n))
 
 /-- Whether the run declares the smart-unfolding definition `c._sunfold` of an imported `c` (`def MySort._sunfold`),
 which the imports' environment, where the `FunInfo` of an imported constant is realized, lacks: Lean's `whnf` then
 leaves `c` folded in the run, and a parameter whose type unfolds through `c` to a proposition is not one there (B246).
 Structural recursion declares `f._sunfold` only for its own `f`. Every constant the run declares is in its
 `asyncConsts` (`Lean.addDecl` puts there even those it adds synchronously; after importing, `base` holds none of the
-run's), and one that a nested branch declares bears that branch's declaration as a prefix (`addConstAsync`), so
-cannot be an imported constant's. -/
+run's), or on the nested branch of one of them, which `mayDeclareImportedSmartUnfolding` answers for without waiting
+for the branch. -/
 private def declaresImportedSmartUnfolding (env : Environment) : Bool :=
-  env.asyncConsts.revList.any fun c => isImportedSmartUnfolding env c.constInfo.name
+  env.asyncConsts.revList.any fun c => mayDeclareImportedSmartUnfolding env c.constInfo.name
 
 /-- The run's own constants, newest first, that `declaresImportedSmartUnfolding` read last, with its answer: a run only
 adds constants, so the next list extends this one, and only the constants before it are read. Held, so that its
@@ -152,7 +161,7 @@ private unsafe def declaresImportedSmartUnfoldingCachedUnsafe (env : Environment
     | [] => false
     | l@(c :: rest) =>
       if ptrAddrUnsafe l == ptrAddrUnsafe last then lastAnswer
-      else isImportedSmartUnfolding env c.constInfo.name || go rest
+      else mayDeclareImportedSmartUnfolding env c.constInfo.name || go rest
   let answer := go cs
   smartUnfoldingRef.set (cs, answer)
   return answer

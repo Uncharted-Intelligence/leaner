@@ -38,6 +38,7 @@
     "compiler/tests/elab/funInfoHitCharge.lean",
     "compiler/tests/elab/funInfoSharedLevels.lean",
     "compiler/tests/elab/funInfoSunfold.lean",
+    "compiler/tests/elab/funInfoSunfoldNested.lean",
     "compiler/tests/elab/funInfoTraces.lean",
     "compiler/tests/elab/funInfoTransparency.lean",
     "compiler/tests/elab/import_table_layout.lean",
