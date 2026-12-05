@@ -24,6 +24,7 @@
     "compiler/tests/elab/betaLetSpine.lean",
     "compiler/tests/elab/checkVariableBinders.lean",
     "compiler/tests/elab/defEqFailureMemo.lean",
+    "compiler/tests/elab/exactStarOrder.lean",
     "compiler/tests/elab/expr_abstraction_index.lean",
     "compiler/tests/elab/expr_eq_shared.lean",
     "compiler/tests/elab/expr_eq_spine.lean",

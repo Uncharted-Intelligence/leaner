@@ -311,6 +311,11 @@ register_builtin_option librarySearch.shard : Nat := {
   descr := "which of the `librarySearch.shards` shards of candidate lemmas this search tries"
 }
 
+register_builtin_option librarySearch.hypothesesFirst : Bool := {
+  defValue := false
+  descr := "try first the star-indexed lemmas whose explicit hypotheses are headed by the same constants as the goal's local hypotheses; off, they are tried in Lean's order, and the search reports the lemma Lean reports"
+}
+
 /-- With `librarySearch.shards` above one, the candidates whose lemma falls in this search's
 shard. The shards partition the lemmas, so searches over all of them together try every lemma. -/
 def shardCandidates (cs : Array Candidate) : MetaM (Array Candidate) := do
@@ -418,12 +423,14 @@ private def headConst? (e : Expr) : Option Name :=
 /--
 The star-indexed lemmas, those whose conclusion is a variable or an equation between variables, are
 thousands, tried in the order they were imported, and none of them is matched to the goal by the
-discrimination tree. This puts first the lemmas whose explicit hypotheses are headed by the same
-constants as the goal's local hypotheses (`a ≠ 0` and `a * b = a * c` for `mul_left_cancel₀`), by
-the number of such hypotheses, keeping the import order among equals. Every lemma is still tried;
-only the order in which a passing search meets its lemma changes.
+discrimination tree. With `librarySearch.hypothesesFirst`, this puts first the lemmas whose explicit
+hypotheses are headed by the same constants as the goal's local hypotheses (`a ≠ 0` and
+`a * b = a * c` for `mul_left_cancel₀`), by the number of such hypotheses, keeping the import order
+among equals. Every lemma is still tried; only the order in which a passing search meets its lemma
+changes, and so which lemma it reports: off by default, so that a search reports what Lean reports.
 -/
-private def orderByHypotheses (goal : MVarId) (cands : Array Candidate) : MetaM (Array Candidate) :=
+private def orderByHypotheses (goal : MVarId) (cands : Array Candidate) : MetaM (Array Candidate) := do
+  unless librarySearch.hypothesesFirst.get (← getOptions) do return cands
   goal.withContext do
     let mut heads : NameSet := {}
     for h in ← getLocalHyps do

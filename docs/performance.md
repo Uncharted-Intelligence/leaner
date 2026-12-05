@@ -251,6 +251,12 @@ cleanly to interpreted checking with identical verdicts.
   shards searches all of it in a fraction of the time. `--strict` refuses
   `exact?` and the other search tactics in candidate text, so this is for search
   code you trust, run without it.
+- `set_option librarySearch.hypothesesFirst true in exact?` tries first, among
+  the lemmas whose conclusion is a variable, those whose explicit hypotheses
+  are headed like the goal's local hypotheses (`a ≠ 0` and `a * b = a * c` for
+  `mul_left_cancel₀`). It can find a lemma sooner, and then reports another
+  lemma than Lean would; off by default, `exact?` tries them in Lean's order
+  and reports what Lean reports.
 - In the tactic server, `apply_many` applies every candidate of a node in one
   round trip, and `--tactic-lanes N` runs them concurrently.
 

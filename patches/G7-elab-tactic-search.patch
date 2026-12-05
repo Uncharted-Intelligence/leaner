@@ -491,7 +491,7 @@ index 54e08e1..efd271f 100644
  /--
  A discriminator tree for the current module's declarations only.
 diff --git a/src/Lean/Meta/Tactic/LibrarySearch.lean b/src/Lean/Meta/Tactic/LibrarySearch.lean
-index 2296198..216d8b0 100644
+index 2296198..b912294 100644
 --- a/src/Lean/Meta/Tactic/LibrarySearch.lean
 +++ b/src/Lean/Meta/Tactic/LibrarySearch.lean
 @@ -2,6 +2,7 @@
@@ -604,7 +604,7 @@ index 2296198..216d8b0 100644
  
  /--
  Return an action that returns true when the remaining heartbeats is less
-@@ -262,6 +301,25 @@ context for that goal, and the name and orientation of a rule to try using with
+@@ -262,6 +301,30 @@ context for that goal, and the name and orientation of a rule to try using with
  -/
  @[reducible, expose] def Candidate :=  (MVarId × MetavarContext) × (Name × DeclMod)
  
@@ -616,6 +616,11 @@ index 2296198..216d8b0 100644
 +register_builtin_option librarySearch.shard : Nat := {
 +  defValue := 0
 +  descr := "which of the `librarySearch.shards` shards of candidate lemmas this search tries"
++}
++
++register_builtin_option librarySearch.hypothesesFirst : Bool := {
++  defValue := false
++  descr := "try first the star-indexed lemmas whose explicit hypotheses are headed by the same constants as the goal's local hypotheses; off, they are tried in Lean's order, and the search reports the lemma Lean reports"
 +}
 +
 +/-- With `librarySearch.shards` above one, the candidates whose lemma falls in this search's
@@ -630,7 +635,7 @@ index 2296198..216d8b0 100644
  /--
  Run `searchFn` on both the goal and `symm` applied to the goal.
  -/
-@@ -309,9 +367,9 @@ private def librarySearchLemma (cfg : ApplyConfig) (act : List MVarId → MetaM
+@@ -309,9 +372,9 @@ private def librarySearchLemma (cfg : ApplyConfig) (act : List MVarId → MetaM
    withTraceNode `Tactic.librarySearch (fun _ => return m!"trying {name}{ppMod mod} ") do
      setMCtx mctx
      let lem ← mkLibrarySearchLemma name mod
@@ -642,7 +647,7 @@ index 2296198..216d8b0 100644
      catch _ =>
        if ← allowFailure goal then
          pure newGoals
-@@ -351,6 +409,43 @@ def tryOnEach
+@@ -351,6 +414,45 @@ def tryOnEach
        a := a.push (remaining, ctx)
    return (.some a)
  
@@ -655,12 +660,14 @@ index 2296198..216d8b0 100644
 +/--
 +The star-indexed lemmas, those whose conclusion is a variable or an equation between variables, are
 +thousands, tried in the order they were imported, and none of them is matched to the goal by the
-+discrimination tree. This puts first the lemmas whose explicit hypotheses are headed by the same
-+constants as the goal's local hypotheses (`a ≠ 0` and `a * b = a * c` for `mul_left_cancel₀`), by
-+the number of such hypotheses, keeping the import order among equals. Every lemma is still tried;
-+only the order in which a passing search meets its lemma changes.
++discrimination tree. With `librarySearch.hypothesesFirst`, this puts first the lemmas whose explicit
++hypotheses are headed by the same constants as the goal's local hypotheses (`a ≠ 0` and
++`a * b = a * c` for `mul_left_cancel₀`), by the number of such hypotheses, keeping the import order
++among equals. Every lemma is still tried; only the order in which a passing search meets its lemma
++changes, and so which lemma it reports: off by default, so that a search reports what Lean reports.
 +-/
-+private def orderByHypotheses (goal : MVarId) (cands : Array Candidate) : MetaM (Array Candidate) :=
++private def orderByHypotheses (goal : MVarId) (cands : Array Candidate) : MetaM (Array Candidate) := do
++  unless librarySearch.hypothesesFirst.get (← getOptions) do return cands
 +  goal.withContext do
 +    let mut heads : NameSet := {}
 +    for h in ← getLocalHyps do
@@ -686,7 +693,7 @@ index 2296198..216d8b0 100644
  private def librarySearch' (goal : MVarId)
      (tactic : List MVarId → MetaM (List MVarId))
      (allowFailure : MVarId → MetaM Bool)
-@@ -367,7 +462,7 @@ private def librarySearch' (goal : MVarId)
+@@ -367,7 +469,7 @@ private def librarySearch' (goal : MVarId)
            abortSpeculation
          librarySearchLemma cfg tactic allowFailure cand
      -- First pass: search with droppedKeys (excludes star-indexed lemmas)
@@ -695,7 +702,7 @@ index 2296198..216d8b0 100644
      match ← tryOnEach act candidates collectAll with
      | none => return none  -- Found a complete solution (only when collectAll = false)
      | some results =>
-@@ -384,7 +479,8 @@ private def librarySearch' (goal : MVarId)
+@@ -384,7 +486,8 @@ private def librarySearch' (goal : MVarId)
        let starLemmas ← getStarLemmas
        if starLemmas.isEmpty then return some results
        let mctx ← getMCtx
