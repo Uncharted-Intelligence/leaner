@@ -176,9 +176,11 @@ def splitHeader (path text : String) : IO (Except String (HeaderSpec × String))
   let imports := if names.isEmpty then "Init" else ",".intercalate names.toList
   return .ok (.imports imports, text)
 
-/-- The fields of a proof-list line that the engine reads, besides `id`. -/
+/-- The fields of a proof-list line that the engine reads for a proof, besides `id`. A list holds proofs, which
+the engine checks as a batch: a stream's `op` and `alternatives` are left out like any other field of the caller's,
+since with them the engine dropped a proof (`"op": "cancel"`) or refused it (`"op": "race"`). -/
 private def engineFields : List String :=
-  ["cmd", "target", "statement", "header", "deadline_ms", "op", "alternatives"]
+  ["cmd", "target", "statement", "header", "deadline_ms"]
 
 /-- The proofs of a `.jsonl` list, under their own ids or their line numbers (blank lines count, as in
 an editor), prefixed with the file's name when there are several lists. An id is a string, or a number

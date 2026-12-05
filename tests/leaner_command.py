@@ -234,6 +234,17 @@ class LeanerCheck(unittest.TestCase):
         self.assertEqual((refused.returncode, refused.stdout), (2, ""), refused.stdout + refused.stderr)
         self.assertIn("deadline.jsonl:1:", refused.stderr)
 
+    def test_a_proof_lists_op_and_alternatives_are_left_out_of_the_check(self):
+        # They are the stream's: sent with a proof of a list, which the engine checks as a batch, `"op": "cancel"`
+        # dropped the proof and `"op": "race"` refused it, and both were reported wrong.
+        proof = dict(target="t", statement="1 = 1", cmd="theorem t : 1 = 1 := rfl")
+        extras = [dict(op="cancel"), dict(op="race", alternatives=["theorem t : 1 = 1 := rfl"]), dict(op="note")]
+        (self.dir / "ops.jsonl").write_text(
+            "".join(json.dumps(dict(proof, id=f"p{i}", **extra)) + "\n" for i, extra in enumerate(extras)))
+        done = leaner("check", "ops.jsonl", "--imports", "Init", cwd=self.dir)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertTrue(done.stdout.startswith("3 of 3 correct ("), done.stdout)
+
     def test_a_folder_reached_again_through_a_link_is_read_once(self):
         # A link back to a folder already being read (`self` -> `.`, `sub/back` -> `..`) listed its files again
         # under every path that reaches them: one loop gave the same file dozens of times, two never ended.
