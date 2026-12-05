@@ -671,7 +671,7 @@ index 3bc3e69..7393473 100644
  
  end Lean.Meta
 diff --git a/src/Lean/Meta/FunInfo.lean b/src/Lean/Meta/FunInfo.lean
-index 44ee46c..ec18b4a 100644
+index 44ee46c..43234a2 100644
 --- a/src/Lean/Meta/FunInfo.lean
 +++ b/src/Lean/Meta/FunInfo.lean
 @@ -2,11 +2,14 @@
@@ -689,10 +689,11 @@ index 44ee46c..ec18b4a 100644
  import Init.Data.Range.Polymorphic.Iterators
  
  public section
-@@ -19,6 +22,56 @@ private structure FunInfoEnvCacheKey where
+@@ -19,70 +22,133 @@ private structure FunInfoEnvCacheKey where
    maxArgs? : Option Nat
  deriving BEq, Hashable, TypeName
  
+-@[inline] private def checkFunInfoCache (fn : Expr) (maxArgs? : Option Nat) (k : MetaM FunInfo) : MetaM FunInfo := do
 +/-- `u` with its universe parameters and metavariables named by position in `atoms`. -/
 +private def canonLevel (u : Level) (atoms : Array Level) : Level × Array Level :=
 +  match u with
@@ -715,19 +716,20 @@ index 44ee46c..ec18b4a 100644
 +private builtin_initialize funInfoSharingEnabled : Bool ←
 +  return (← IO.getEnv "LEANER_DISABLE_FUN_INFO_SHARING") != some "1"
 +
-+/-- `fn` with the universe arguments of a constant named by position. A `FunInfo` holds no terms and does
-+not read which parameter or unassigned metavariable a universe is, only whether it is zero; and
-+elaboration keeps making constants with fresh universe metavariables, each a miss by its own name. -/
-+private def canonFn (fn : Expr) : MetaM Expr := do
-+  let .const c ls := fn | return fn
-+  unless funInfoSharingEnabled && (fn.hasLevelParam || fn.hasLevelMVar) do return fn
++/-- `fn` with the universe arguments of a constant named by position, if it has any to name. A `FunInfo`
++holds no terms and does not read which parameter or unassigned metavariable a universe is, only whether it
++is zero; and elaboration keeps making constants with fresh universe metavariables, each a miss by its own
++name. -/
++private def canonFn? (fn : Expr) : MetaM (Option Expr) := do
++  let .const c ls := fn | return none
++  unless funInfoSharingEnabled && (fn.hasLevelParam || fn.hasLevelMVar) do return none
 +  let mut atoms := #[]
 +  let mut canon := #[]
 +  for u in ls do
 +    let (u, atoms') := canonLevel (← instantiateLevelMVars u) atoms
 +    atoms := atoms'
 +    canon := canon.push u
-+  return .const c canon.toList
++  return some (.const c canon.toList)
 +
 +/-- The `FunInfo` of the constant `c` kept by the run's shared scope, computed by `k` if it has none. `k`
 +realizes it in the environment of `c`, the same for all runs of the scope. -/
@@ -743,21 +745,48 @@ index 44ee46c..ec18b4a 100644
 +    scope.funInfos.modify fun m => (if m.size < 65536 then m else {}).insert key info
 +    return info
 +
- @[inline] private def checkFunInfoCache (fn : Expr) (maxArgs? : Option Nat) (k : MetaM FunInfo) : MetaM FunInfo := do
++/-- Looks `fn` up by Lean's key, `fn` itself, so that a hit costs what it costs in Lean: naming the universes
++first (`canonFn?`) allocates, and a search that asks for the same functions many times spent more heartbeats
++than Lean (B198). On a miss, the `FunInfo` of `fn` with its universes named by position, which other
++universe arguments may have computed already, computed by `k` if not, and kept under both keys. -/
++@[inline] private def checkFunInfoCache (fn : Expr) (maxArgs? : Option Nat) (k : Expr → MetaM FunInfo) : MetaM FunInfo := do
    let key ← mkInfoCacheKey fn maxArgs?
    match (← get).cache.funInfo.find? key with
-@@ -30,59 +83,59 @@ deriving BEq, Hashable, TypeName
-         -- as well.
-         if ls.any (·.hasMVar) then
-           -- However, if any level mvars are present, other threads should not be able to encounter
+   | some finfo => return finfo
+   | none       => do
+-    let finfo ← match fn with
+-      | .const c ls =>
+-        -- If `fn` is only a single constant, we can share the result with any thread that can see `c`
+-        -- as well.
+-        if ls.any (·.hasMVar) then
+-          -- However, if any level mvars are present, other threads should not be able to encounter
 -          -- the same `fn` and sharing would just waste time.
-+          -- the same `fn` and sharing would just waste time. (`canonFn` leaves none when sharing.)
-           k
-+        else if funInfoSharingEnabled then
-+          sharedFunInfo c ls maxArgs? (realizeValue c { c, ls, maxArgs? : FunInfoEnvCacheKey } k)
-         else
-           realizeValue c { c, ls, maxArgs? : FunInfoEnvCacheKey } k
-       | _ => k
+-          k
+-        else
+-          realizeValue c { c, ls, maxArgs? : FunInfoEnvCacheKey } k
+-      | _ => k
++    let canon? ← canonFn? fn
++    let canonKey? ← canon?.mapM (mkInfoCacheKey · maxArgs?)
++    let finfo ← match canonKey?.bind ((← get).cache.funInfo.find? ·) with
++      | some finfo => pure finfo
++      | none =>
++        let fn := canon?.getD fn
++        let finfo ← match fn with
++          | .const c ls =>
++            -- If `fn` is only a single constant, we can share the result with any thread that can see `c`
++            -- as well.
++            if ls.any (·.hasMVar) then
++              -- However, if any level mvars are present, other threads should not be able to encounter
++              -- the same `fn` and sharing would just waste time. (`canonFn?` leaves none when sharing.)
++              k fn
++            else if funInfoSharingEnabled then
++              sharedFunInfo c ls maxArgs? (realizeValue c { c, ls, maxArgs? : FunInfoEnvCacheKey } (k fn))
++            else
++              realizeValue c { c, ls, maxArgs? : FunInfoEnvCacheKey } (k fn)
++          | _ => k fn
++        if let some canonKey := canonKey? then
++          modify fun s => { s with cache := { s.cache with funInfo := s.cache.funInfo.insert canonKey finfo } }
++        pure finfo
      modify fun s => { s with cache := { s.cache with funInfo := s.cache.funInfo.insert key finfo } }
      return finfo
  
@@ -817,15 +846,13 @@ index 44ee46c..ec18b4a 100644
 -        { info with hasFwdDeps := true }
 -      else
 -        info
--
--private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
 +  backDeps.foldl (init := pinfo) fun pinfo i =>
 +    pinfo.modify i fun info =>
 +      if info.hasFwdDeps then info else { info with hasFwdDeps := true }
-+
-+private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo := do
-+  let fn ← canonFn fn
-   checkFunInfoCache fn maxArgs? do
+ 
+ private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
+-  checkFunInfoCache fn maxArgs? do
++  checkFunInfoCache fn maxArgs? fun fn => do
      let fnType ← inferType fn
      withAtLeastTransparency TransparencyMode.default do
        forallBoundedTelescope fnType maxArgs? fun fvars type => do
@@ -840,7 +867,7 @@ index 44ee46c..ec18b4a 100644
            let dependsOnHigherOrderOutParam :=
              !higherOrderOutParams.isEmpty
              && Option.isSome (decl.type.find? fun e => e.isFVar && higherOrderOutParams.contains e.fvarId!)
-@@ -130,7 +183,7 @@ private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
+@@ -130,7 +196,7 @@ private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
                        if (← whnf (← inferType arg)).isForall then
                          paramInfo := paramInfo.modify idx fun info => { info with higherOrderOutParam := true }
                          higherOrderOutParams := higherOrderOutParams.insert arg.fvarId!
