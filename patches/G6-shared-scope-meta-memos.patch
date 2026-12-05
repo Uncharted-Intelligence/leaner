@@ -1130,7 +1130,7 @@ index 0e3d57a..b276362 100644
    | .mvar mvarId      => do let mvarType  ← inferMVarType mvarId;  isArrowType mvarType 0
    | .app f ..         => isTypeQuickApp f 1
 diff --git a/src/Lean/Meta/SynthInstance.lean b/src/Lean/Meta/SynthInstance.lean
-index 6a03f99..e4e82bd 100644
+index 6a03f99..1fe07e6 100644
 --- a/src/Lean/Meta/SynthInstance.lean
 +++ b/src/Lean/Meta/SynthInstance.lean
 @@ -4,15 +4,22 @@ Released under Apache 2.0 license as described in the file LICENSE.
@@ -1273,11 +1273,11 @@ index 6a03f99..e4e82bd 100644
        trace[Meta.synthInstance.instances] result.map (·.val)
 -      return result
 +      return (className, result)
-+
-+private def getInstancesCore (type : Expr) (instantiateUniverses : Bool) : MetaM (Array Instance) :=
-+  (·.2) <$> getInstancesWithClass type instantiateUniverses
  
 -def mkGeneratorNode? (key mvar : Expr) : MetaM (Option GeneratorNode) := do
++private def getInstancesCore (type : Expr) (instantiateUniverses : Bool) : MetaM (Array Instance) :=
++  (·.2) <$> getInstancesWithClass type instantiateUniverses
++
 +/-- Return global and local instances that may unify with `type`, with fresh universes. -/
 +def getInstances (type : Expr) : MetaM (Array Instance) :=
 +  getInstancesCore type true
@@ -1903,7 +1903,7 @@ index 6a03f99..e4e82bd 100644
    let some abstResult := abstResult? | return none
    if abstResult.numMVars == 0 && abstResult.paramNames.isEmpty then
      /-
-@@ -937,29 +1426,494 @@ private def applyCachedAbstractResult? (type : Expr) (abstResult? : Option Abstr
+@@ -937,29 +1426,515 @@ private def applyCachedAbstractResult? (type : Expr) (abstResult? : Option Abstr
      the `check` at `applyAbstractResult?`.
      This is an optimization.
      -/
@@ -2226,6 +2226,22 @@ index 6a03f99..e4e82bd 100644
 +  return some <| mixHash ctx.configKey <| mixHash (hash maxResultSize) options.toUInt64
 +
 +/--
++Whether the local declarations that a search for a problem with the free variables of `e` can read
++under the local instances `localInsts` mention no metavariable: those of these free variables and of
++the local instances and, transitively, those of the free variables of their types and values
++(`sharedSupport?`, which a shared answer needs too). A search reads them: it unifies a subgoal with
++a local instance, infers the type of a free variable, checks the type of an assignment. A
++metavariable in one of them can be assigned after the search, and Lean, which keys its cache by the
++local instances' free variables only, then searches a problem alike again and may find what it did
++not, also where the metavariable made an attempt fail rather than get stuck. So a run remembers
++nothing beyond Lean's cache for a problem unless this holds (the elaborator's `stuckUnchanged`
++checks the same), and once it holds it holds for good: the declarations stay as they are.
++-/
++private def localDeclsResolved (e : Expr) (localInsts : LocalInstances) : MetaM Bool := do
++  let seeds := localInsts.foldl (fun acc li => fvarsOf li.fvar acc) ((fvarsOf e #[]).filter (·.name != `__wild__))
++  return (← sharedSupport? seeds).isSome
++
++/--
 +The key under which the run's cache remembers that a problem with metavariables failed or got stuck:
 +the problem abstracted over its metavariables and universe metavariables, under a marker head with
 +the context's number (`memoContext?`). The search cannot assign a metavariable of an outer depth, and
@@ -2234,7 +2250,8 @@ index 6a03f99..e4e82bd 100644
 +that are undetermined natural ones of the current context with its local instances; `apply` poses
 +such a problem, an instance argument the conclusion leaves undetermined, for every lemma it tries.
 +`none` when a metavariable of the problem, or one in the type of one (`abstractMVars` abstracts those
-+too), is not such a one, or when the run remembers nothing here.
++too), is not such a one, when a local declaration the search can read has a metavariable
++(`localDeclsResolved`), or when the run remembers nothing here.
 +-/
 +private def stuckProblemKey? (type : Expr) (localInsts : LocalInstances) (maxResultSize : Nat) :
 +    MetaM (Option SynthInstanceCacheKey) := do
@@ -2254,6 +2271,8 @@ index 6a03f99..e4e82bd 100644
 +    unless ← plain m do return none
 +    let insts := (← m.getDecl).localInstances
 +    if stateAddr insts != stateAddr localInsts && insts != localInsts then return none
++  -- `a.expr` binds the abstracted metavariables with their types: their free variables count too.
++  unless ← localDeclsResolved a.expr localInsts do return none
 +  let type := mkApp2 (mkConst `_stuckProblem) (mkRawNatLit memo.toNat) a.expr
 +  return some { localInsts, type, synthPendingDepth := (← read).synthPendingDepth }
 +
@@ -2392,7 +2411,8 @@ index 6a03f99..e4e82bd 100644
 +
 +/-- Records the failures of the closed subgoals an exhausted search leaves without an answer, for the
 +current context (`memoContext?`): in the run's cache and, unless outcomes are shared by what they
-+read, in its scope. -/
++read, in its scope; only where the local declarations the search can read have no metavariable
++(`localDeclsResolved`). -/
 +private def rememberFailedSubgoals (failed : Array Expr) (costs : Std.HashMap Expr SharedCost) (maxResultSize : Nat)
 +    (depthFree : Bool) : MetaM Unit := withoutHeartbeats do
 +  let some memo ← memoContext? maxResultSize | return
@@ -2401,6 +2421,7 @@ index 6a03f99..e4e82bd 100644
 +    let cacheKey : SynthInstanceCacheKey := { localInsts, type, synthPendingDepth := (← read).synthPendingDepth }
 +    let key := noInstanceKey memo cacheKey
 +    if (← get).cache.synthInstance.contains key then continue
++    unless ← localDeclsResolved type localInsts do continue
 +    let cost := costs.getD type {}
 +    -- Kept with what its search cost, which a run that the failure answers is charged (`failureValue`).
 +    unless cost.members.isEmpty do
@@ -2414,7 +2435,7 @@ index 6a03f99..e4e82bd 100644
    let opts ← getOptions
    let maxResultSize := maxResultSize?.getD (synthInstance.maxSize.get opts)
    withTraceNode `Meta.synthInstance
-@@ -974,12 +1928,62 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
+@@ -974,12 +1949,62 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
      match (← get).cache.synthInstance.find? cacheKey with
      | some abstResult? =>
        trace[Meta.synthInstance.cache] "cached: {type}"
@@ -2479,7 +2500,7 @@ index 6a03f99..e4e82bd 100644
          match kind with
          | .noMVars =>
            /-
-@@ -1001,14 +2005,47 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
+@@ -1001,14 +2026,48 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
            **Note**: We should remove `preprocessOutParam` from the following line as soon as
            Mathlib refactors `OrderDual`.
            -/
@@ -2513,8 +2534,9 @@ index 6a03f99..e4e82bd 100644
 +      withoutHeartbeats do
 +        if let some memo := memo? then
 +          if abstResult?.isNone && !cacheKey.type.hasMVar then
-+            modify fun s => { s with
-+              cache.synthInstance := s.cache.synthInstance.insert (noInstanceKey memo cacheKey) (failureValue rootCost) }
++            if ← localDeclsResolved type localInsts then
++              modify fun s => { s with
++                cache.synthInstance := s.cache.synthInstance.insert (noInstanceKey memo cacheKey) (failureValue rootCost) }
 +        rememberFailedSubgoals outcome.failed outcome.costs maxResultSize depthFree
 +        shareOutcomes outcome.reusable outcome.costs maxResultSize
 +        rememberReads cacheKey outcome.rootReads?
@@ -2531,7 +2553,7 @@ index 6a03f99..e4e82bd 100644
  def synthInstance? (type : Expr) (maxResultSize? : Option Nat := none) : MetaM (Option Expr) := do profileitM Exception "typeclass inference" (← getOptions) (decl := type.getAppFn.constName?.getD .anonymous) do
    synthInstanceCore? type maxResultSize?
  
-@@ -1035,6 +2072,7 @@ def synthInstance (type : Expr) (maxResultSize? : Option Nat := none) : MetaM Ex
+@@ -1035,6 +2094,7 @@ def synthInstance (type : Expr) (maxResultSize? : Option Nat := none) : MetaM Ex
  set_option compiler.ignoreBorrowAnnotation true in
  @[export lean_synth_pending]
  private def synthPendingImp (mvarId : MVarId) : MetaM Bool := withIncRecDepth <| mvarId.withContext do
@@ -2539,7 +2561,7 @@ index 6a03f99..e4e82bd 100644
    let mvarDecl ← mvarId.getDecl
    match mvarDecl.kind with
    | .syntheticOpaque => return false
-@@ -1079,5 +2117,6 @@ builtin_initialize
+@@ -1079,5 +2139,6 @@ builtin_initialize
    registerTraceClass `Meta.synthInstance.unusedArgs
    registerTraceClass `Meta.synthInstance.newAnswer
    registerTraceClass `Meta.synthInstance.cache

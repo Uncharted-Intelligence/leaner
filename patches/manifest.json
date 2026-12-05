@@ -38,6 +38,7 @@
     "compiler/tests/elab/funInfoSharedLevels.lean",
     "compiler/tests/elab/import_table_layout.lean",
     "compiler/tests/elab/import_table_reuse.lean",
+    "compiler/tests/elab/instanceMemoLocalDecls.lean",
     "compiler/tests/elab/instantiateBinderBatch.lean",
     "compiler/tests/elab/instantiateClosedGoal.lean",
     "compiler/tests/elab/instantiateLevelParamsNative.lean",

@@ -1729,6 +1729,22 @@ private def memoContext? (maxResultSize : Nat) : MetaM (Option UInt64) := do
   return some <| mixHash ctx.configKey <| mixHash (hash maxResultSize) options.toUInt64
 
 /--
+Whether the local declarations that a search for a problem with the free variables of `e` can read
+under the local instances `localInsts` mention no metavariable: those of these free variables and of
+the local instances and, transitively, those of the free variables of their types and values
+(`sharedSupport?`, which a shared answer needs too). A search reads them: it unifies a subgoal with
+a local instance, infers the type of a free variable, checks the type of an assignment. A
+metavariable in one of them can be assigned after the search, and Lean, which keys its cache by the
+local instances' free variables only, then searches a problem alike again and may find what it did
+not, also where the metavariable made an attempt fail rather than get stuck. So a run remembers
+nothing beyond Lean's cache for a problem unless this holds (the elaborator's `stuckUnchanged`
+checks the same), and once it holds it holds for good: the declarations stay as they are.
+-/
+private def localDeclsResolved (e : Expr) (localInsts : LocalInstances) : MetaM Bool := do
+  let seeds := localInsts.foldl (fun acc li => fvarsOf li.fvar acc) ((fvarsOf e #[]).filter (·.name != `__wild__))
+  return (← sharedSupport? seeds).isSome
+
+/--
 The key under which the run's cache remembers that a problem with metavariables failed or got stuck:
 the problem abstracted over its metavariables and universe metavariables, under a marker head with
 the context's number (`memoContext?`). The search cannot assign a metavariable of an outer depth, and
@@ -1737,7 +1753,8 @@ what it does with one of the current depth depends on its kind, its context and 
 that are undetermined natural ones of the current context with its local instances; `apply` poses
 such a problem, an instance argument the conclusion leaves undetermined, for every lemma it tries.
 `none` when a metavariable of the problem, or one in the type of one (`abstractMVars` abstracts those
-too), is not such a one, or when the run remembers nothing here.
+too), is not such a one, when a local declaration the search can read has a metavariable
+(`localDeclsResolved`), or when the run remembers nothing here.
 -/
 private def stuckProblemKey? (type : Expr) (localInsts : LocalInstances) (maxResultSize : Nat) :
     MetaM (Option SynthInstanceCacheKey) := do
@@ -1757,6 +1774,8 @@ private def stuckProblemKey? (type : Expr) (localInsts : LocalInstances) (maxRes
     unless ← plain m do return none
     let insts := (← m.getDecl).localInstances
     if stateAddr insts != stateAddr localInsts && insts != localInsts then return none
+  -- `a.expr` binds the abstracted metavariables with their types: their free variables count too.
+  unless ← localDeclsResolved a.expr localInsts do return none
   let type := mkApp2 (mkConst `_stuckProblem) (mkRawNatLit memo.toNat) a.expr
   return some { localInsts, type, synthPendingDepth := (← read).synthPendingDepth }
 
@@ -1895,7 +1914,8 @@ private def cachedReads? (key : SynthInstanceCacheKey) : MetaM (Option (Array Na
 
 /-- Records the failures of the closed subgoals an exhausted search leaves without an answer, for the
 current context (`memoContext?`): in the run's cache and, unless outcomes are shared by what they
-read, in its scope. -/
+read, in its scope; only where the local declarations the search can read have no metavariable
+(`localDeclsResolved`). -/
 private def rememberFailedSubgoals (failed : Array Expr) (costs : Std.HashMap Expr SharedCost) (maxResultSize : Nat)
     (depthFree : Bool) : MetaM Unit := withoutHeartbeats do
   let some memo ← memoContext? maxResultSize | return
@@ -1904,6 +1924,7 @@ private def rememberFailedSubgoals (failed : Array Expr) (costs : Std.HashMap Ex
     let cacheKey : SynthInstanceCacheKey := { localInsts, type, synthPendingDepth := (← read).synthPendingDepth }
     let key := noInstanceKey memo cacheKey
     if (← get).cache.synthInstance.contains key then continue
+    unless ← localDeclsResolved type localInsts do continue
     let cost := costs.getD type {}
     -- Kept with what its search cost, which a run that the failure answers is charged (`failureValue`).
     unless cost.members.isEmpty do
@@ -2031,8 +2052,9 @@ private def synthInstanceCoreAux? (type : Expr) (maxResultSize? : Option Nat) (n
       withoutHeartbeats do
         if let some memo := memo? then
           if abstResult?.isNone && !cacheKey.type.hasMVar then
-            modify fun s => { s with
-              cache.synthInstance := s.cache.synthInstance.insert (noInstanceKey memo cacheKey) (failureValue rootCost) }
+            if ← localDeclsResolved type localInsts then
+              modify fun s => { s with
+                cache.synthInstance := s.cache.synthInstance.insert (noInstanceKey memo cacheKey) (failureValue rootCost) }
         rememberFailedSubgoals outcome.failed outcome.costs maxResultSize depthFree
         shareOutcomes outcome.reusable outcome.costs maxResultSize
         rememberReads cacheKey outcome.rootReads?
