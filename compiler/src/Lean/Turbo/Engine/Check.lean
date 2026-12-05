@@ -91,6 +91,8 @@ structure CheckResult where
   termNodes : Nat := 0
   /-- The heartbeats that the candidate's elaboration was charged (`LEANER_ROW_HEARTBEATS`). -/
   heartbeats : Option Nat := none
+  /-- The candidate was elaborated again without shared instances (`Lean.Turbo.Result.rechecked`). -/
+  rechecked : Bool := false
   deriving Inhabited
 
 private abbrev SizeM := StateM (Std.HashMap Expr Nat)
@@ -275,7 +277,7 @@ def checkAgainst (cmdState : Command.State) (src : String) (_fileName : String :
     elapsedMs := result.elapsedMs, msSetup := result.msSetup, msElab := result.msElab,
     msDecls := result.msDecls, msAxioms := result.msAxioms,
     msKernel := ← kernelUs.get, nKernel := if kernelBench then result.decls.size else 0,
-    srcChars := src.length, termNodes := ← nodes.get, heartbeats := result.heartbeats,
+    srcChars := src.length, termNodes := ← nodes.get, heartbeats := result.heartbeats, rechecked := result.rechecked,
     termsFile := if exported then exportPath else none,
     deltaFile := if exported then deltaPath else none,
     statementFile := if exported then statementPath else none }
@@ -334,7 +336,7 @@ def CheckResult.toJson (r : CheckResult) (id : String) : Lean.Json :=
         | some path => [("statement", .str path)]
         | none => [])
     ++ (match r.heartbeats with
-        | some n => [("hb", .num n)]
+        | some n => [("hb", .num n)] ++ (if r.rechecked then [("hb_rechecked", .bool true)] else [])
         | none => [])
     ++ (match r.policy with
         | some rule => [("policy", .str rule)]

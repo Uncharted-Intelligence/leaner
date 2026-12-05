@@ -2703,7 +2703,7 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
       if let some slot := shared? then
         if let some (result, heartbeats) ← withoutHeartbeatsIO slot.find? then
           trace[Meta.isDefEq.cache] "shared {result} for {t} =?= {s}"
-          IO.addHeartbeats heartbeats
+          Lean.Turbo.charge heartbeats
           cacheResult k result
           return result
       -- Where a shared result can stand in for the check, what only the check's path does is not charged.

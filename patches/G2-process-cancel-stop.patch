@@ -50,7 +50,7 @@ index 512ba0f..db2391f 100644
      let checkAct ← Core.wrapAsyncAsSnapshot (cancelTk? := cancelTk) fun _ => doAddAndCommit
      let t ← BaseIO.mapTask checkAct env.checked
 diff --git a/src/Lean/CoreM.lean b/src/Lean/CoreM.lean
-index ce7c637..61a48ba 100644
+index ce7c637..1dd41e0 100644
 --- a/src/Lean/CoreM.lean
 +++ b/src/Lean/CoreM.lean
 @@ -2,6 +2,7 @@
@@ -61,7 +61,7 @@ index ce7c637..61a48ba 100644
  -/
  module
  
-@@ -15,6 +16,188 @@ import Lean.Compiler.NoncomputableAttr
+@@ -15,6 +16,216 @@ import Lean.Compiler.NoncomputableAttr
  public section
  
  namespace Lean
@@ -246,11 +246,39 @@ index ce7c637..61a48ba 100644
 +  let inside := (← emulatedDepthsRef.get).any (·.1 == tid)
 +  IO.setNumHeartbeats heartbeats
 +  return inside
++
++/-!
++Recorded charges: heartbeats added for work the elaboration did not do, such as a shared instance answer charged
++what its search cost where it was found, or a reused snapshot what its elaboration cost. A charge stands for that
++work measured where it was done, which can be more than doing it here costs (`lean` checks a definitional equality
++again with its caches warm). While the checker elaborates a candidate, the runtime keeps the charges (`setChargeLog`),
++and an overflow of a heartbeat limit that the work alone does not reach is noted (`noteOverflow`), so that the checker
++elaborates the candidate again, doing the work (`Lean.Turbo.check`). Plain `lean` never turns the log on.
++-/
++
++/-- Turns this thread's log of recorded charges on (empty) or off. Returns whether, since it was turned on, a heartbeat
++limit overflowed that the work alone does not reach. -/
++@[extern "lean_turbo_set_charge_log"] opaque setChargeLog : Bool → BaseIO Bool
++/-- Logs a charge of the given heartbeats (second), made when the thread's count was the first. -/
++@[extern "lean_turbo_note_charge"] opaque noteCharge : UInt64 → UInt64 → BaseIO Unit
++@[extern "lean_turbo_note_overflow"] opaque noteOverflowAt : UInt64 → UInt64 → UInt64 → BaseIO Unit
++
++/-- Charges `heartbeats` for work done elsewhere, as `IO.addHeartbeats` does, and logs the charge if the log is on. -/
++def charge (heartbeats : Nat) : BaseIO Unit := do
++  let before ← IO.getNumHeartbeats
++  IO.setNumHeartbeats (before + heartbeats)
++  noteCharge before.toUInt64 heartbeats.toUInt64
++
++/-- Notes, if the log is on, that the heartbeat limit `max` overflowed at the count `now`, in the scope that began at
++the count `init`, when the work alone (the heartbeats since `init` without the charges made since then) is within
++`max`. -/
++def noteOverflow (init now max : Nat) : BaseIO Unit :=
++  noteOverflowAt init.toUInt64 now.toUInt64 max.toUInt64
 +end Turbo
  register_builtin_option diagnostics : Bool := {
    defValue := false
    descr    := "collect diagnostic information"
-@@ -386,10 +569,16 @@ structure SavedState extends State where
+@@ -386,10 +597,16 @@ structure SavedState extends State where
    passedHeartbeats : Nat
  deriving Nonempty
  
@@ -268,7 +296,17 @@ index ce7c637..61a48ba 100644
  /--
  Incremental reuse primitive: if `reusableResult?` is `none`, runs `act` and returns its result
  together with the saved monadic state after `act` including the heartbeats used by it. If
-@@ -478,6 +667,8 @@ heartbeat tracking (e.g. `SynthInstance`).
+@@ -408,7 +625,8 @@ itself after calling `act` as well as by reuse-handling code such as the one sup
+     (act : CoreM α) : CoreM (α × SavedState) := do
+   if let some (val, state) := reusableResult? then
+     set state.toState
+-    IO.addHeartbeats state.passedHeartbeats
++    -- Leaner: a recorded charge (`Turbo.charge`): the work it stands for is not done here.
++    Turbo.charge state.passedHeartbeats
+     return (val, state)
+ 
+   let startHeartbeats ← IO.getNumHeartbeats
+@@ -478,6 +696,8 @@ heartbeat tracking (e.g. `SynthInstance`).
    if let some tk := (← read).cancelTk? then
      if (← tk.isSet) then
        throwInterruptException
@@ -277,7 +315,16 @@ index ce7c637..61a48ba 100644
  
  /-- withIncRecDepth for a monad `m` such that `[MonadControlT CoreM n]`.
  Also checks for cancellation, so that recursive elaboration functions
-@@ -743,7 +934,9 @@ private def compileDeclsImpl (declNames : Array Name) : CoreM Unit := do
+@@ -502,6 +722,8 @@ def checkMaxHeartbeatsCore (moduleName : String) (optionName : Name) (max : Nat)
+   unless max == 0 do
+     let numHeartbeats ← IO.getNumHeartbeats
+     if numHeartbeats - (← read).initHeartbeats > max then
++      -- Leaner: whether recorded charges alone made the limit overflow, for the checker (`Turbo.noteOverflow`).
++      Turbo.noteOverflow (← read).initHeartbeats numHeartbeats max
+       throwMaxHeartbeat (.mkSimple moduleName) optionName max
+ 
+ def checkMaxHeartbeats (moduleName : String) : CoreM Unit := do
+@@ -743,7 +965,9 @@ private def compileDeclsImpl (declNames : Array Name) : CoreM Unit := do
  -- `ref?` is used for error reporting if available
  def compileDecls (decls : Array Name) (logErrors := true) : CoreM Unit := do
    let env ← getEnv
@@ -288,7 +335,7 @@ index ce7c637..61a48ba 100644
      let _ ← traceBlock "compiler env" (← getEnv).checked
      doCompile
      return
-@@ -757,6 +950,12 @@ def compileDecls (decls : Array Name) (logErrors := true) : CoreM Unit := do
+@@ -757,6 +981,12 @@ def compileDecls (decls : Array Name) (logErrors := true) : CoreM Unit := do
        doCompile
      finally
        res.commitChecked (← getEnv)
@@ -1007,7 +1054,7 @@ index e551319..68cc7cd 100644
      else
        throw ex
 diff --git a/src/Lean/Elab/Term/TermElabM.lean b/src/Lean/Elab/Term/TermElabM.lean
-index 3239909..60ab840 100644
+index 3239909..a6948e6 100644
 --- a/src/Lean/Elab/Term/TermElabM.lean
 +++ b/src/Lean/Elab/Term/TermElabM.lean
 @@ -2,6 +2,7 @@
@@ -1027,14 +1074,14 @@ index 3239909..60ab840 100644
    try
      withSaveInfoContext x
    finally
-@@ -1218,6 +1219,63 @@ Returns whether `className` has a `deriving` handler installed.
+@@ -1218,6 +1219,67 @@ Returns whether `className` has a `deriving` handler installed.
  def hasDerivingHandler (className : Name) : IO Bool := do
    return (← derivableRef.get).contains className
  
 +/-- Instance problems whose last attempt was stuck, by metavariable id: the metavariable context
-+depth and the instantiated type of that attempt. One bounded table per process, used with
-+`synthInstance.stuckMemo`. -/
-+builtin_initialize stuckInstancesRef : IO.Ref (MVarIdMap (Nat × Expr)) ← IO.mkRef {}
++depth and the instantiated type of that attempt, and the heartbeats it took. One bounded table per
++process, used with `synthInstance.stuckMemo`. -/
++builtin_initialize stuckInstancesRef : IO.Ref (MVarIdMap (Nat × Expr × Nat)) ← IO.mkRef {}
 +
 +/-- The free variables of `e` appended to `acc`, each once. -/
 +private partial def fvarsOf (e : Expr) (acc : Array FVarId) : Array FVarId :=
@@ -1075,42 +1122,51 @@ index 3239909..60ab840 100644
 +local declaration it reads can spare it while none of them mentions a metavariable; the outcome is
 +then a function of the instantiated type and the depth alone, so `rememberStuck` records such
 +attempts and this skips their repetitions. Metavariable ids are only unique within a run, but a stale
-+entry with the same type and depth describes an attempt that would be stuck as well. -/
-+private def stuckUnchanged (instMVar : MVarId) (type : Expr) : TermElabM Bool := do
-+  unless synthInstance.stuckMemo.get (← getOptions) do return false
-+  let some (depth, prev) := (← stuckInstancesRef.get).get? instMVar | return false
-+  unless depth == (← getMCtx).depth && prev == type do return false
-+  dependenciesWithoutMVars (← instMVar.getDecl) type
++entry with the same type and depth describes an attempt that would be stuck as well.
 +
-+private def rememberStuck (instMVar : MVarId) (type : Expr) : TermElabM Unit := do
++Lean attempts the problem again, so a skip returns the heartbeats that the recorded attempt took, for
++the caller to charge: the memo saves time, not heartbeats. -/
++private def stuckUnchanged (instMVar : MVarId) (type : Expr) : TermElabM (Option Nat) := do
++  unless synthInstance.stuckMemo.get (← getOptions) do return none
++  let some (depth, prev, heartbeats) := (← stuckInstancesRef.get).get? instMVar | return none
++  unless depth == (← getMCtx).depth && prev == type do return none
++  if ← dependenciesWithoutMVars (← instMVar.getDecl) type then return some heartbeats else return none
++
++private def rememberStuck (instMVar : MVarId) (type : Expr) (heartbeats : Nat) : TermElabM Unit := do
 +  unless synthInstance.stuckMemo.get (← getOptions) do return
 +  unless ← dependenciesWithoutMVars (← instMVar.getDecl) type do return
 +  let depth := (← getMCtx).depth
-+  stuckInstancesRef.modify fun m => (if m.size < 4096 then m else {}).insert instMVar (depth, type)
++  stuckInstancesRef.modify fun m =>
++    (if m.size < 4096 then m else {}).insert instMVar (depth, type, heartbeats)
 +
  /--
    Try to synthesize metavariable using type class resolution.
    This method assumes the local context and local instances of `instMVar` coincide
-@@ -1234,6 +1292,7 @@ def synthesizeInstMVarCore (instMVar : MVarId) (maxResultSize? : Option Nat := n
+@@ -1234,6 +1296,12 @@ def synthesizeInstMVarCore (instMVar : MVarId) (maxResultSize? : Option Nat := n
    let instMVarDecl ← getMVarDecl instMVar
    let type := instMVarDecl.type
    let type ← instantiateMVars type
-+  if ← stuckUnchanged instMVar type then return false
++  if let some heartbeats ← stuckUnchanged instMVar type then
++    -- Leaner: charged what the attempt it repeats took (`Lean.Turbo.charge`: a limit that only such charges
++    -- overflow makes the checker elaborate the candidate again, without the memo).
++    Lean.Turbo.charge heartbeats
++    return false
++  let start ← IO.getNumHeartbeats
    let result ← trySynthInstance type maxResultSize?
    match result with
    | LOption.some val =>
-@@ -1271,7 +1330,9 @@ def synthesizeInstMVarCore (instMVar : MVarId) (maxResultSize? : Option Nat := n
+@@ -1271,7 +1339,9 @@ def synthesizeInstMVarCore (instMVar : MVarId) (maxResultSize? : Option Nat := n
        unless (← isDefEq (mkMVar instMVar) val) do
          throwError "failed to assign synthesized type class instance{indentExpr val}{extraErrorMsg}"
      return true
 -  | .undef => return false -- we will try later
 +  | .undef =>
-+    rememberStuck instMVar type
++    rememberStuck instMVar type ((← IO.getNumHeartbeats) - start)
 +    return false -- we will try later
    | .none  =>
      if (← read).ignoreTCFailures then
        return false
-@@ -1358,12 +1419,35 @@ private def mkSyntheticSorryFor (expectedType? : Option Expr) : TermElabM Expr :
+@@ -1358,12 +1428,35 @@ private def mkSyntheticSorryFor (expectedType? : Option Expr) : TermElabM Expr :
      | some expectedType => pure expectedType
    mkLabeledSorry expectedType (synthetic := true) (unique := false)
  
@@ -1146,7 +1202,7 @@ index 3239909..60ab840 100644
    mkSyntheticSorryFor expectedType?
  
  /-- If `mayPostpone == true`, throw `Exception.postpone`. -/
-@@ -1689,11 +1773,15 @@ private def elabUsingElabFnsAux (s : SavedState) (stx : Syntax) (expectedType? :
+@@ -1689,11 +1782,15 @@ private def elabUsingElabFnsAux (s : SavedState) (stx : Syntax) (expectedType? :
        | _ => throw ex
  
  private def elabUsingElabFns (stx : Syntax) (expectedType? : Option Expr) (catchExPostpone : Bool) : TermElabM Expr := do

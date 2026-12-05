@@ -1035,6 +1035,82 @@ class SpeedFeatures(unittest.TestCase):
                     self.assertFalse(got[name]["ok"], (limits[name], got[name]))
                     self.assertTrue(any("maximum number of heartbeats" in e for e in got[name]["errors"]), got[name])
 
+    def test_a_heartbeat_limit_that_only_recorded_charges_overflow_does_not_reject(self):
+        # A shared answer is charged what its work cost where it was done, which can be more than doing the work costs
+        # here: `lean` checks a definitional equality again with its other caches warm, for about half of the first
+        # check, while the pool answered the second check from the shared scope and charged the first's cost. So the
+        # pool rejected at its heartbeat limit a proof that `lean` (v4.33.0-v4.35.0) and `--no-shared-instances`
+        # accept (b156: 282k charged with sharing, 231k without; stock from `maxHeartbeats 239`). Now a candidate that
+        # overflows a limit only because of such charges is elaborated again without sharing, and that run decides; one
+        # whose own work overflows the limit is still rejected.
+        proof = "theorem proof : True := by\n  have h : (List.replicate 150 0).length = 150 := rfl\n  trivial"
+        rows = {"charges": f"set_option maxHeartbeats 260 in\n{proof}",
+                "work": f"set_option maxHeartbeats 100 in\n{proof}",
+                "free": proof}
+
+        def run(*more):
+            got = batch([request(name, text) for name, text in rows.items()],
+                        "--mode", "pool", "--jobs", "1", "--spares", "0", *more, env={"LEANER_ROW_HEARTBEATS": "1"})
+            return {r["id"]: r for r in got}
+
+        shared, alone = run(), run("--no-shared-instances")
+        for got in (shared, alone):
+            self.assertTrue(got["free"]["ok"], got["free"])
+            self.assertNotIn("hb_rechecked", got["free"])
+            # The work alone overflows the limit: rejected. A limit is checked soon after the count passes it, so a
+            # charge recorded before (a skipped stuck problem, a shared answer) leaves the work alone within it, and the
+            # candidate is elaborated again; that run rejects it.
+            self.assertFalse(got["work"]["ok"], got["work"])
+            self.assertTrue(any("maximum number of heartbeats" in e for e in got["work"]["errors"]), got["work"])
+        self.assertTrue(alone["charges"]["ok"], alone["charges"])
+        self.assertNotIn("hb_rechecked", alone["charges"])
+        # With sharing, the charges alone overflow 260k: elaborated again without them, accepted, and charged as
+        # without sharing.
+        self.assertTrue(shared["charges"]["ok"], (shared["charges"], alone["charges"]))
+        self.assertIs(shared["charges"].get("hb_rechecked"), True, shared["charges"])
+        self.assertLessEqual(abs(shared["charges"]["hb"] - alone["charges"]["hb"]), alone["charges"]["hb"] // 50,
+                             (shared["charges"], alone["charges"]))
+
+    def test_a_second_elaboration_ends_before_the_requests_deadline(self):
+        # A candidate rejected at its limit after recorded charges is elaborated again without them (see the test
+        # above), which takes as long as doing the work. Here the first elaboration takes a fraction of the deadline,
+        # its heartbeats being mostly charges, and doing the work takes longer than the deadline: the second
+        # elaboration ran into it and turned the heartbeat error into "deadline exceeded" (past the pool's
+        # `--timeout`, it ended the worker). Now it must end with a margin before the deadline and the alarm, and when
+        # it cannot, the first rejection stands.
+        nested = "List (" * 100 + "Nat" + ")" * 100
+        haves = "".join(f"  have h{k} : (List.replicate {150 + k} 0).length = {150 + k} := rfl\n" for k in range(100))
+        long = (f"set_option maxHeartbeats 20000 in\ntheorem proof : True := by\n  have := toString ([] : {nested})\n"
+                f"{haves}  trivial")
+        got = {r["id"]: r for r in batch([request("long", long, deadline_ms=600), request("after")],
+                                         "--mode", "pool", "--jobs", "1", "--spares", "0")}
+        self.assertFalse(got["long"]["ok"], got["long"])
+        self.assertFalse(got["long"].get("timeout"), got["long"])
+        self.assertTrue(any("maximum number of heartbeats" in e for e in got["long"]["errors"]), got["long"])
+        self.assertTrue(got["after"]["ok"], got["after"])
+
+    def test_a_stuck_instance_problem_skipped_is_charged_what_its_attempt_cost(self):
+        # Every checked run skips an instance problem stuck exactly as at its last attempt (`synthInstance.stuckMemo`),
+        # which `lean` attempts again in every round. The skips were charged nothing, so a proof whose stuck problem
+        # first searches (`ToString` of 100 nested lists paired with a metavariable) was charged 305,870 with the memo
+        # and 389,424 without it, and accepted at `maxHeartbeats 340`, which `lean` (v4.33.0-v4.35.0) rejects
+        # (review-b150 R1). Now each skip is charged what the attempt it repeats cost.
+        nested = "List (" * 100 + "Nat" + ")" * 100
+        proof = f"theorem proof : True :=\n  have f := fun y => toString (([] : {nested}), y)\n  have _x := f 0\n  trivial"
+        rows = {"memo": proof, "nomemo": f"set_option synthInstance.stuckMemo false in\n{proof}",
+                "limit": f"set_option maxHeartbeats 340 in\n{proof}"}
+
+        def run(*more):
+            got = batch([request(name, text) for name, text in rows.items()],
+                        "--mode", "pool", "--jobs", "1", "--spares", "0", *more, env={"LEANER_ROW_HEARTBEATS": "1"})
+            return {r["id"]: r for r in got}
+
+        for got in (run(), run("--no-shared-instances")):
+            self.assertTrue(got["memo"]["ok"] and got["nomemo"]["ok"], got)
+            self.assertGreaterEqual(got["memo"]["hb"], got["nomemo"]["hb"] * 9 // 10, (got["memo"], got["nomemo"]))
+            self.assertFalse(got["limit"]["ok"], got["limit"])
+            self.assertTrue(any("maximum number of heartbeats" in e for e in got["limit"]["errors"]), got["limit"])
+
     def test_a_requests_heartbeats_do_not_depend_on_the_requests_before_it(self):
         # Requests on one worker share instance answers, and `maxHeartbeats` limits what a command allocates. A
         # shared answer skipped its search and the search's heartbeats, and keying, finding and keeping answers

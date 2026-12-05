@@ -1787,7 +1787,7 @@ private def failureCost? (value : Option AbstractMVarsResult) : Option SharedCos
 problem once per search, in its table, and keeps nothing of a search but the outcome of the problem it was for,
 under its local instances and depth. So within a search (`ss?`), the problems it has not searched itself or been
 charged for (`SharingState.chargedIds`), which it now has; at the top level, where Lean's own cache missed, every
-problem. The caller adds them (`IO.addHeartbeats`); finding them is not charged. -/
+problem. The caller adds them (`Lean.Turbo.charge`); finding them is not charged. -/
 private def chargeFor (ss? : Option (IO.Ref SynthInstance.SharingState)) (cost : SharedCost) : MetaM Nat :=
     withoutHeartbeats do
   let members := cost.members
@@ -1830,7 +1830,7 @@ private def knownExactFailure? (ss : IO.Ref SynthInstance.SharingState) (type : 
   let some (cost, a?) := found | return none
   if let some a := a? then noteDepthRead a
   let charged ← chargeFor (some ss) cost
-  IO.addHeartbeats charged
+  Lean.Turbo.charge charged
   return some (cost, charged)
 
 /-- What earlier searches found for the subgoal `type`. An outcome shared under the local instances it
@@ -1855,14 +1855,14 @@ private def knownOutcome? (ss : IO.Ref SynthInstance.SharingState) (type : Expr)
       return .unknown
     noteDepthRead a
     let charged ← chargeFor (some ss) a.cost
-    IO.addHeartbeats charged
+    Lean.Turbo.charge charged
     return .answer answer classes a.cost charged
   if SynthInstance.verifyLog?.isSome then
     SynthInstance.claimedOutcomesRef.modify (·.push (type, classes, none))
     return .unknown
   noteDepthRead a
   let charged ← chargeFor (some ss) a.cost
-  IO.addHeartbeats charged
+  Lean.Turbo.charge charged
   return .failed (some classes) a.cost charged
 
 builtin_initialize do SynthInstance.knownOutcomeRef.set knownOutcome?
@@ -1939,7 +1939,7 @@ private def synthInstanceCoreAux? (type : Expr) (maxResultSize? : Option Nat) (n
                   cache.synthInstance := s.cache.synthInstance.insert (noInstanceKey memo cacheKey) (failureValue cost) }
             -- Lean's own cache missed, so Lean searches now, with a new table: every problem is charged.
             chargeFor none cost
-          IO.addHeartbeats charged
+          Lean.Turbo.charge charged
           modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert cacheKey abstResult? }
           let result? ← withoutHeartbeats (applyCachedAbstractResult? type kind abstResult?)
           trace[Meta.synthInstance] "result {result?} (shared)"
@@ -1955,7 +1955,7 @@ private def synthInstanceCoreAux? (type : Expr) (maxResultSize? : Option Nat) (n
           trace[Meta.synthInstance] "result none (failed as a subgoal)"
           withoutHeartbeats (report none)
           -- Lean's own cache missed, so Lean searches again, with a new table: every problem is charged.
-          IO.addHeartbeats (← chargeFor none cost)
+          Lean.Turbo.charge (← chargeFor none cost)
           modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert cacheKey none }
           return none
       let stuckKey? ← if kind matches .noMVars then pure none
@@ -1966,7 +1966,7 @@ private def synthInstanceCoreAux? (type : Expr) (maxResultSize? : Option Nat) (n
           trace[Meta.synthInstance] "result none (a problem alike failed{if stuck then " stuck" else ""})"
           withoutHeartbeats (report none)
           -- Lean searches this problem again: the run is charged what the search for the one alike took.
-          IO.addHeartbeats (value.mvars[0]?.bind (·.rawNatLit?) |>.getD 0)
+          Lean.Turbo.charge (value.mvars[0]?.bind (·.rawNatLit?) |>.getD 0)
           if stuck then Meta.throwIsDefEqStuck
           modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert cacheKey none }
           return none

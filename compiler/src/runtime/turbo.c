@@ -39,6 +39,10 @@ LEAN_EXPORT uint64_t lean_turbo_saved_states(void) { return 0; }
 LEAN_EXPORT lean_obj_res lean_turbo_set_saved_states(uint64_t n) { (void)n; return lean_box(0); }
 LEAN_EXPORT uint64_t lean_turbo_tactic_base(void) { return 0; }
 LEAN_EXPORT lean_obj_res lean_turbo_set_tactic_base(uint64_t n) { (void)n; return lean_box(0); }
+LEAN_EXPORT uint8_t lean_turbo_set_charge_log(uint8_t on) { (void)on; return 0; }
+LEAN_EXPORT lean_obj_res lean_turbo_note_charge(uint64_t at, uint64_t amount) { (void)at; (void)amount; return lean_box(0); }
+LEAN_EXPORT lean_obj_res lean_turbo_note_overflow(uint64_t init, uint64_t now, uint64_t max) { (void)init; (void)now; (void)max; return lean_box(0); }
+LEAN_EXPORT uint64_t lean_turbo_time_left_ns(void) { return 0; }
 LEAN_EXPORT lean_obj_res lean_turbo_install_cancel_handler(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_cancel_reset(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_signal_cancel(uint32_t pid, lean_obj_arg w) { (void)pid; (void)w; return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo cancellation requires POSIX"))); }
@@ -459,6 +463,12 @@ static void lean_turbo_on_xcpu(int sig) {
 }
 #endif
 
+/* The instant of `lean_turbo_now_ns` at which the alarm that `lean_turbo_set_limits` armed fires, and the soft limit
+   of CPU seconds it set with it, for `lean_turbo_time_left_ns`; 0 when disarmed. */
+static uint64_t lean_turbo_now_ns(void);
+static uint64_t g_turbo_alarm_ns = 0;
+static uint64_t g_turbo_cpu_limit_s = 0;
+
 /* Sandbox a child: cap address space and CPU seconds, and arm SIGALRM as a
    wall-clock backstop for proofs that block rather than spin. */
 LEAN_EXPORT lean_obj_res lean_turbo_set_limits(uint64_t mem_bytes, uint32_t cpu_secs, lean_obj_arg w) {
@@ -498,11 +508,15 @@ LEAN_EXPORT lean_obj_res lean_turbo_set_limits(uint64_t mem_bytes, uint32_t cpu_
        one here would cap every later check at this value for good. */
     setrlimit(RLIMIT_CPU, &rc);
     alarm(cpu_secs);
+    g_turbo_alarm_ns = lean_turbo_now_ns() + (uint64_t)cpu_secs * 1000000000ULL;
+    g_turbo_cpu_limit_s = (uint64_t)rc.rlim_cur;
   } else {
     /* Disarm: `setLimits 0 0` is the call the worker loop makes before blocking
        on the request pipe, and an alarm left running would kill a worker that
        is merely waiting for work. */
     alarm(0);
+    g_turbo_alarm_ns = 0;
+    g_turbo_cpu_limit_s = 0;
     struct rlimit rc;
     if (getrlimit(RLIMIT_CPU, &rc) == 0) {
       rc.rlim_cur = rc.rlim_max;
@@ -606,6 +620,24 @@ LEAN_EXPORT uint8_t lean_turbo_deadline_passed(void) {
   return (g_turbo_armed && g_turbo_deadline_ns != 0 && lean_turbo_now_ns() >= g_turbo_deadline_ns) ? 1 : 0;
 }
 
+/* The time left before the alarm that `lean_turbo_set_limits` armed for this request ends the process, by the wall
+   clock or by CPU seconds, whichever is nearer, in nanoseconds (at least 1); 0 when no alarm is armed. The checker
+   reads it before it elaborates a candidate a second time (`againBound?` in Turbo/Check.lean). */
+LEAN_EXPORT uint64_t lean_turbo_time_left_ns(void) {
+  if (g_turbo_alarm_ns == 0) return 0;
+  uint64_t now = lean_turbo_now_ns();
+  uint64_t left = g_turbo_alarm_ns > now ? g_turbo_alarm_ns - now : 0;
+  struct rusage ru;
+  if (g_turbo_cpu_limit_s != 0 && getrusage(RUSAGE_SELF, &ru) == 0) {
+    uint64_t used = ((uint64_t)ru.ru_utime.tv_sec + (uint64_t)ru.ru_stime.tv_sec) * 1000000000ULL
+                  + ((uint64_t)ru.ru_utime.tv_usec + (uint64_t)ru.ru_stime.tv_usec) * 1000ULL;
+    uint64_t limit = g_turbo_cpu_limit_s * 1000000000ULL;
+    uint64_t cpu_left = limit > used ? limit - used : 0;
+    if (cpu_left < left) left = cpu_left;
+  }
+  return left > 0 ? left : 1;
+}
+
 /* A command that ends at its first error (`Lean.Turbo.stopMode` in `CoreM.lean`), the states saved while
    it is on that may still be restored, and that count when the tactic being evaluated began. The one
    thread elaborating the command sets and reads them; elsewhere the mode is off and nothing counts. */
@@ -624,6 +656,68 @@ LEAN_EXPORT lean_obj_res lean_turbo_set_saved_states(uint64_t n) { g_turbo_saved
 LEAN_EXPORT uint64_t lean_turbo_tactic_base(void) { return g_turbo_tactic_base; }
 
 LEAN_EXPORT lean_obj_res lean_turbo_set_tactic_base(uint64_t n) { g_turbo_tactic_base = n; return lean_box(0); }
+
+/* Recorded charges (`Lean.Turbo.charge` in `CoreM.lean`): heartbeats added for work the elaboration did not do, such
+   as a shared instance answer charged what its search cost where it was found, or a reused snapshot what its
+   elaboration cost. While the checker elaborates a candidate (`Lean.Turbo.setChargeLog`), the thread doing it keeps
+   each charge with its heartbeat count before it, so that a heartbeat limit's overflow (`lean_turbo_note_overflow`)
+   can tell whether the work alone reaches the limit. Past `LEAN_TURBO_CHARGE_LOG_MAX` charges, or when the log cannot
+   grow, every overflow counts as the charges' doing: the checker then elaborates the candidate again, doing the work,
+   which is the safe side. Other threads, and plain `lean`, never turn the log on. */
+#define LEAN_TURBO_CHARGE_LOG_MAX ((size_t)1 << 20)
+typedef struct { uint64_t at; uint64_t amount; } lean_turbo_charge_entry;
+static _Thread_local uint8_t g_turbo_charge_on = 0;
+static _Thread_local uint8_t g_turbo_charge_full = 0;
+static _Thread_local uint8_t g_turbo_charge_overflow = 0;
+static _Thread_local lean_turbo_charge_entry * g_turbo_charges = NULL;
+static _Thread_local size_t g_turbo_charges_n = 0;
+static _Thread_local size_t g_turbo_charges_cap = 0;
+
+/* Turns this thread's log on (empty) or off, and returns whether, since it was last turned on, an overflow was noted
+   that the work alone did not reach. */
+LEAN_EXPORT uint8_t lean_turbo_set_charge_log(uint8_t on) {
+  uint8_t overflowed = g_turbo_charge_overflow;
+  g_turbo_charge_on = on;
+  g_turbo_charge_full = 0;
+  g_turbo_charge_overflow = 0;
+  g_turbo_charges_n = 0;
+  if (!on && g_turbo_charges_cap > 65536) {
+    free(g_turbo_charges);
+    g_turbo_charges = NULL;
+    g_turbo_charges_cap = 0;
+  }
+  return overflowed;
+}
+
+/* A charge of `amount` heartbeats, made when the thread's count was `at`. */
+LEAN_EXPORT lean_obj_res lean_turbo_note_charge(uint64_t at, uint64_t amount) {
+  if (!g_turbo_charge_on || g_turbo_charge_full || amount == 0) return lean_box(0);
+  if (g_turbo_charges_n == g_turbo_charges_cap) {
+    size_t cap = g_turbo_charges_cap == 0 ? 256 : 2 * g_turbo_charges_cap;
+    lean_turbo_charge_entry * grown = cap <= LEAN_TURBO_CHARGE_LOG_MAX
+      ? (lean_turbo_charge_entry *)realloc(g_turbo_charges, cap * sizeof(lean_turbo_charge_entry)) : NULL;
+    if (grown == NULL) { g_turbo_charge_full = 1; return lean_box(0); }
+    g_turbo_charges = grown;
+    g_turbo_charges_cap = cap;
+  }
+  g_turbo_charges[g_turbo_charges_n].at = at;
+  g_turbo_charges[g_turbo_charges_n].amount = amount;
+  g_turbo_charges_n++;
+  return lean_box(0);
+}
+
+/* A heartbeat limit `max` overflowed at count `now`, in a scope that began at count `init`: noted if the heartbeats
+   since `init`, without the charges made since then, are within `max`. */
+LEAN_EXPORT lean_obj_res lean_turbo_note_overflow(uint64_t init, uint64_t now, uint64_t max) {
+  if (!g_turbo_charge_on) return lean_box(0);
+  uint64_t charged = 0;
+  for (size_t i = 0; i < g_turbo_charges_n; i++)
+    if (g_turbo_charges[i].at >= init) charged += g_turbo_charges[i].amount;
+  uint64_t spent = now > init ? now - init : 0;
+  uint64_t work = spent > charged ? spent - charged : 0;
+  if (g_turbo_charge_full || work <= max) g_turbo_charge_overflow = 1;
+  return lean_box(0);
+}
 
 LEAN_EXPORT lean_obj_res lean_turbo_install_cancel_handler(lean_obj_arg w) {
   (void)w;

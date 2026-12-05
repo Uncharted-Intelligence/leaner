@@ -113,8 +113,10 @@ Sharing saves time, not heartbeats: a candidate is charged about the heartbeats
 it would use on a fresh worker. A typeclass answer found by an earlier search is
 charged what finding it cost wherever Lean would search for it again: Lean keeps
 an answer only under the local instances and depth it was found at, and each of
-its searches derives its subproblems anew. The unifier's memos start empty for
-each candidate. The charge is close but not exact, because
+its searches derives its subproblems anew. An instance problem that is stuck
+exactly as at its last attempt is skipped, and charged what that attempt cost,
+as Lean attempts it again. The unifier's memos start empty for each candidate.
+The charge is close but not exact, because
 an answer taken from an earlier search does not fill the candidate's own caches
 the way searching would have. On 240 Mathlib proofs, each counted alone and
 after the others on one worker, nine counts in ten moved by less than 1%, and
@@ -123,14 +125,36 @@ same proofs was 0.6%: use it when counts should stay as close as possible to a
 fresh worker's. Near a heartbeat limit, such a change can turn a verdict: at
 `--heartbeats 200`, which about half of the 10,000 Mathlib proofs exceed,
 checking them on one worker in their order and in reverse gave different
-verdicts for 21 proofs, and for 1 with `--no-shared-instances`. What a worker keeps for whichever candidate needs it next costs
+verdicts for 21 proofs, and for 1 with `--no-shared-instances`. A charge for
+work taken from elsewhere can also be more than doing the work would cost the
+candidate (`lean` checks a definitional equality again with its other caches
+warm, for about half of the first check). So a candidate, or a `check-proof`
+term, that is rejected after overflowing a heartbeat limit only because of
+such charges, one that its own work does not reach, is elaborated again
+without shared instances, without candidate snapshots and without skipping
+stuck instance problems, and that elaboration decides. A limit is checked soon
+after the count passes it, so a rejection at a limit after any recorded charge
+(with `--no-shared-instances` too: a reused snapshot or a skipped stuck problem
+is charged) is in practice elaborated twice, the second time at the cost of
+doing the work. That second elaboration must end before the request's deadline
+and the worker's `--timeout`, with a margin, and when it cannot, the first
+one's rejection stands. Trusted headers and statements, and the blocks of
+`--block-helpers`, are not elaborated again. The other way round, with shared
+instances, the unifier, `simp` and `mkAppM` remember within a candidate the
+unifications that failed, the rewrites and applications they built and the
+constants that unfold, and answer a repeat without charging it, and
+`--no-shared-instances` turns these memos off too: a candidate can be charged
+less with sharing than without it, and then reaches a limit later, as Leaner's
+unifier does against `lean` ([building](building.md#how-lean-and-lake-differ-from-leans)).
+What a worker keeps for whichever candidate needs it next costs
 no heartbeats to make, as it costs none to find: the interpreter's copies of
 imported code and constants and the native functions it looked up, the
 `exact?`/`rw?` index and the parts of it searches expanded, and the scoped
 entries of namespaces opened. With `LEANER_ROW_HEARTBEATS=1` in the environment,
 each answer gives the heartbeats its candidate's elaboration was charged
-(`hb`), so two builds, or two orders of the same requests, can be compared one
-request at a time. Two runs of the same requests can still be charged slightly
+(`hb`, and `hb_rechecked` when it was elaborated again without sharing), so two
+builds, or two orders of the same requests, can be compared one request at a
+time. Two runs of the same requests can still be charged slightly
 different counts: `grind` keys its tables by the addresses of terms, which
 change from run to run, so `lean` itself charges a `grind` proof differently
 from run to run. In two runs of the 10,000 Mathlib proofs on one worker, 318 of

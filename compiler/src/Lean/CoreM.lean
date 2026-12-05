@@ -197,6 +197,34 @@ def inEmulated : BaseIO Bool := do
   let inside := (← emulatedDepthsRef.get).any (·.1 == tid)
   IO.setNumHeartbeats heartbeats
   return inside
+
+/-!
+Recorded charges: heartbeats added for work the elaboration did not do, such as a shared instance answer charged
+what its search cost where it was found, or a reused snapshot what its elaboration cost. A charge stands for that
+work measured where it was done, which can be more than doing it here costs (`lean` checks a definitional equality
+again with its caches warm). While the checker elaborates a candidate, the runtime keeps the charges (`setChargeLog`),
+and an overflow of a heartbeat limit that the work alone does not reach is noted (`noteOverflow`), so that the checker
+elaborates the candidate again, doing the work (`Lean.Turbo.check`). Plain `lean` never turns the log on.
+-/
+
+/-- Turns this thread's log of recorded charges on (empty) or off. Returns whether, since it was turned on, a heartbeat
+limit overflowed that the work alone does not reach. -/
+@[extern "lean_turbo_set_charge_log"] opaque setChargeLog : Bool → BaseIO Bool
+/-- Logs a charge of the given heartbeats (second), made when the thread's count was the first. -/
+@[extern "lean_turbo_note_charge"] opaque noteCharge : UInt64 → UInt64 → BaseIO Unit
+@[extern "lean_turbo_note_overflow"] opaque noteOverflowAt : UInt64 → UInt64 → UInt64 → BaseIO Unit
+
+/-- Charges `heartbeats` for work done elsewhere, as `IO.addHeartbeats` does, and logs the charge if the log is on. -/
+def charge (heartbeats : Nat) : BaseIO Unit := do
+  let before ← IO.getNumHeartbeats
+  IO.setNumHeartbeats (before + heartbeats)
+  noteCharge before.toUInt64 heartbeats.toUInt64
+
+/-- Notes, if the log is on, that the heartbeat limit `max` overflowed at the count `now`, in the scope that began at
+the count `init`, when the work alone (the heartbeats since `init` without the charges made since then) is within
+`max`. -/
+def noteOverflow (init now max : Nat) : BaseIO Unit :=
+  noteOverflowAt init.toUInt64 now.toUInt64 max.toUInt64
 end Turbo
 register_builtin_option diagnostics : Bool := {
   defValue := false
@@ -597,7 +625,8 @@ itself after calling `act` as well as by reuse-handling code such as the one sup
     (act : CoreM α) : CoreM (α × SavedState) := do
   if let some (val, state) := reusableResult? then
     set state.toState
-    IO.addHeartbeats state.passedHeartbeats
+    -- Leaner: a recorded charge (`Turbo.charge`): the work it stands for is not done here.
+    Turbo.charge state.passedHeartbeats
     return (val, state)
 
   let startHeartbeats ← IO.getNumHeartbeats
@@ -693,6 +722,8 @@ def checkMaxHeartbeatsCore (moduleName : String) (optionName : Name) (max : Nat)
   unless max == 0 do
     let numHeartbeats ← IO.getNumHeartbeats
     if numHeartbeats - (← read).initHeartbeats > max then
+      -- Leaner: whether recorded charges alone made the limit overflow, for the checker (`Turbo.noteOverflow`).
+      Turbo.noteOverflow (← read).initHeartbeats numHeartbeats max
       throwMaxHeartbeat (.mkSimple moduleName) optionName max
 
 def checkMaxHeartbeats (moduleName : String) : CoreM Unit := do

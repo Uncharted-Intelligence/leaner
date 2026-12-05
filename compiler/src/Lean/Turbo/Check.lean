@@ -63,6 +63,9 @@ structure Result where
   msAxioms : Nat := 0
   /-- The heartbeats that the candidate's elaboration was charged, when `LEANER_ROW_HEARTBEATS` is set. -/
   heartbeats : Option Nat := none
+  /-- The candidate was rejected after recorded charges alone made it overflow a heartbeat limit, and was elaborated
+  again without shared instances, which decided (`elaborateDoingTheWork`). -/
+  rechecked : Bool := false
 
 structure Run where
   state : Command.State
@@ -1152,6 +1155,86 @@ def prepare (base : Command.State) (target statement : String) (header := "") (r
   -- is kept, whatever the clock says now.
   return (← if prepared.isNone then markInterrupted result else pure result, prepared)
 
+/-- `cs` without the shared instance scope in any of its scopes, nor the memos that run only with it (what a candidate
+is elaborated in with `--no-shared-instances`), nor the stuck memo (`synthInstance.stuckMemo`): a run that does the
+work these skip and charge. -/
+private def withoutSharedScope (cs : Command.State) : Command.State :=
+  { cs with scopes := cs.scopes.map fun s =>
+      { s with opts := ((s.opts.erase `synthInstance.sharedScope).setBool `synthInstance.sharedDefEqWorkAdmission false)
+        |>.setBool `synthInstance.stuckMemo false } }
+
+/-- The time left before the worker's alarm (`--timeout`, which ends the process), by the wall clock or by CPU seconds,
+whichever is nearer, in nanoseconds; `0` when no alarm is armed (`runtime/turbo.c`). -/
+@[extern "lean_turbo_time_left_ns"] private opaque timeLeftNs : BaseIO UInt64
+
+/-- The instant, on the clock of `Lean.Turbo.clockNs`, by which a second elaboration (`elaborateDoingTheWork`) must
+end: an eighth of the time left, and at least half a second, before the worker's alarm, and an eighth of the time left,
+and at least 20 ms, before the request's deadline. `some 0` when neither is set; `none` when too little time is left. -/
+private def againBound? : IO (Option UInt64) := do
+  let now ← Lean.Turbo.clockNs
+  let within (left least : UInt64) : Option UInt64 :=
+    let margin := max least (left / 8)
+    if left ≤ margin then none else some (now + (left - margin))
+  let mut bound : UInt64 := 0
+  let alarmLeft ← timeLeftNs
+  if alarmLeft != 0 then
+    let some b := within alarmLeft 500000000 | return none
+    bound := b
+  let deadline ← Lean.Turbo.getDeadline
+  if deadline != 0 then
+    let some b := (if deadline ≤ now then none else within (deadline - now) 20000000) | return none
+    bound := if bound == 0 || b < bound then b else bound
+  return some bound
+
+/-- Elaborates with `elaborate false cs`; returns the value, the heartbeats it was charged, and whether it was
+elaborated again. A recorded charge (`Lean.Turbo.charge`: a shared answer charged what its search cost where it was
+found, a reused snapshot what its elaboration cost, a stuck instance problem skipped what its last attempt cost) stands
+for work the elaboration does not do here, and can be more than doing it would cost: `lean` checks a definitional
+equality again with its caches warm. An elaboration that is `rejected` after overflowing a heartbeat limit only because
+of such charges, one its own work does not reach (`Lean.Turbo.noteOverflow`), is made again doing that work, with
+`elaborate true` in `withoutSharedScope cs` (without the shared scope and the stuck memo; the caller leaves out
+candidate snapshots), and that one decides. A limit is checked soon after the count passes it, so a charge recorded
+since the limit started nearly always leaves the work alone within it: in practice, a rejection at a limit after any
+recorded charge is elaborated twice. An accepted elaboration stands, whatever it noted (a typeclass search's own limit,
+overflowed and caught). The second elaboration takes as long as doing the work, and must end before the worker's alarm
+and the request's deadline (`againBound?`): when it cannot start or finish in time, the first rejection stands, so it
+neither ends the worker nor turns a heartbeat error into a missed deadline. -/
+private def elaborateDoingTheWork {α : Type} (cs : Command.State) (rejected : α → Bool)
+    (elaborate : Bool → Command.State → IO α) : IO (α × Nat × Bool) := do
+  let hb0 ← IO.getNumHeartbeats
+  discard <| Lean.Turbo.setChargeLog true
+  let first ← try
+      elaborate false cs
+    catch e =>
+      discard <| Lean.Turbo.setChargeLog false
+      throw e
+  let spent := (← IO.getNumHeartbeats) - hb0
+  let overflowed ← Lean.Turbo.setChargeLog false
+  unless overflowed && rejected first && (← Lean.Turbo.interrupted) == 0 do return (first, spent, false)
+  let some bound ← againBound? | return (first, spent, false)
+  let deadline ← Lean.Turbo.getDeadline
+  if bound != 0 then Lean.Turbo.setDeadline bound
+  discard Meta.releaseDefEqFailures
+  let hb1 ← IO.getNumHeartbeats
+  let again ← try
+      elaborate true (withoutSharedScope cs)
+    catch e =>
+      if bound != 0 then Lean.Turbo.setDeadline deadline
+      throw e
+  -- Stopped at the bound, not by a cancellation (which the caller reports): the first rejection stands.
+  let stopped := bound != 0 && (← Lean.Turbo.interrupted) == 2
+  if bound != 0 then Lean.Turbo.setDeadline deadline
+  if stopped then return (first, spent, false)
+  return (again, (← IO.getNumHeartbeats) - hb1, true)
+
+/-- Elaborates the candidate `cmd` in `cs` as `elaborateDoingTheWork` does, with candidate snapshots the first time
+only; returns its run, the heartbeats it was charged, and whether it was elaborated again. A block helper leaves when
+each elaboration is over, before the validation it has no part in (`ParallelBlocks.request`). -/
+private def runCandidate (cs : Command.State) (cmd : String) (rl : Bool) (snaps : CandidateSnaps) :
+    IO (Run × Nat × Bool) :=
+  elaborateDoingTheWork cs (fun run => run.error.isSome || run.messages.hasErrors) fun again cs =>
+    ParallelBlocks.request <| runText cs cmd false rl (snaps? := if again then none else some snaps)
+
 /-- Check a fresh candidate against a preparation's fixed statement. Candidate declarations are
 independently replayed through the kernel; no candidate state is saved in the preparation. -/
 def checkPrepared (prepared : PreparedTheorem) (cmd : String)
@@ -1160,7 +1243,7 @@ def checkPrepared (prepared : PreparedTheorem) (cmd : String)
   let result ← try
     -- The candidate starts with the thread's memos empty (see `check`).
     discard Meta.releaseDefEqFailures
-    let run ← ParallelBlocks.request <| runText prepared.state cmd false prepared.rl (snaps? := some prepared.snaps)
+    let (run, _, _) ← runCandidate prepared.state cmd prepared.rl prepared.snaps
     let result ← diagnostics run
     if !result.errors.isEmpty then pure result else do
       let (checked, _) ← validate prepared.checked run.state.env prepared.expected prepared.target prepared.rl
@@ -1226,9 +1309,12 @@ private def checkProofOfMentioned (prepared : PreparedTheorem) (proof : String)
     let ctx := Parser.mkInputContext proof "<proof>"
     let context : Command.Context := {
       fileName := ctx.fileName, fileMap := ctx.fileMap, snap? := none, cancelTk? := none }
-    -- The proof starts with the thread's memos empty (see `check`).
+    -- The proof starts with the thread's memos empty (see `check`). A rejection at a heartbeat limit that only recorded
+    -- charges overflowed is decided by an elaboration that does the work (`elaborateDoingTheWork`).
     discard Meta.releaseDefEqFailures
-    let elaborated ← ParallelBlocks.request ((elaborateProof prepared stx).run context |>.run prepared.state).toIO'
+    let (elaborated, _, _) ← elaborateDoingTheWork prepared.state
+      (fun | .ok (_, state) => state.messages.hasErrors | .error _ => true) fun _ state =>
+        ParallelBlocks.request ((elaborateProof prepared stx).run context |>.run state).toIO'
     match elaborated with
     | .error e => pure { errors := #[← exceptionText e] }
     | .ok (value, state) =>
@@ -1451,6 +1537,7 @@ def check (base : Command.State) (req : Request) (rl : Bool)
   let declsMs ← IO.mkRef 0
   let axiomsMs ← IO.mkRef 0
   let charged ← IO.mkRef none
+  let rechecked ← IO.mkRef false
   let result ← try
     let headerText := req.header.getD ""
     let key := trustedKey base headerText req.statement rl
@@ -1476,11 +1563,9 @@ def check (base : Command.State) (req : Request) (rl : Bool)
         -- just now or kept from an earlier request: what they hold decides how much work, and so how many
         -- heartbeats, the candidate's elaboration takes.
         discard Meta.releaseDefEqFailures
-        let hb0 ← IO.getNumHeartbeats
-        -- When the elaboration is over a block helper leaves, before the validation it has no part in.
-        let run ← ParallelBlocks.request <|
-          runText (expected.after header.state) req.cmd false rl (snaps? := some snaps)
-        if rowHeartbeats then charged.set (some ((← IO.getNumHeartbeats) - hb0))
+        let (run, spent, again) ← runCandidate (expected.after header.state) req.cmd rl snaps
+        if rowHeartbeats then charged.set (some spent)
+        rechecked.set again
         pure (run, ← diagnostics run)
       if !result.errors.isEmpty then pure result else do
         let (checked, binding) ←
@@ -1496,7 +1581,7 @@ def check (base : Command.State) (req : Request) (rl : Bool)
   let axioms ← axiomsMs.get
   markInterrupted { result with
     elapsedMs := elapsed, msElab := elaboration, msDecls := decls, msAxioms := axioms,
-    msSetup := elapsed - elaboration - decls - axioms, heartbeats := ← charged.get }
+    msSetup := elapsed - elaboration - decls - axioms, heartbeats := ← charged.get, rechecked := ← rechecked.get }
 
 /-- `cs` as `lean` runs a file: with Lean's own kernel check of every declaration on, and `Elab.async` and
 `internal.cmdlineSnapshots` on, as `lean` turns them on for a file (`runFrontend`), so that the file's code reads

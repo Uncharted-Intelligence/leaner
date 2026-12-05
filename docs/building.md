@@ -192,8 +192,8 @@ environment variable to `1`:
 | `LEANER_DISABLE_SCOPE_VARIANTS`, `LEANER_DISABLE_GOAL_SUPPORT`, `LEANER_DISABLE_SHARED_OUTCOMES` | the instance answers the engine shares between requests (`lean --turbo` only) |
 
 None of them changed a verdict on the 10,000 Mathlib proofs of
-`benchmark/mathlib-10000.jsonl.gz`, and turning one off cost up to 9% more time
-per proof there.
+`benchmark/mathlib-10000.jsonl.gz` at Lean's default limits, and turning one off
+cost up to 9% more time per proof there.
 
 ### Compiled code and signatures
 

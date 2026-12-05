@@ -1220,9 +1220,9 @@ def hasDerivingHandler (className : Name) : IO Bool := do
   return (← derivableRef.get).contains className
 
 /-- Instance problems whose last attempt was stuck, by metavariable id: the metavariable context
-depth and the instantiated type of that attempt. One bounded table per process, used with
-`synthInstance.stuckMemo`. -/
-builtin_initialize stuckInstancesRef : IO.Ref (MVarIdMap (Nat × Expr)) ← IO.mkRef {}
+depth and the instantiated type of that attempt, and the heartbeats it took. One bounded table per
+process, used with `synthInstance.stuckMemo`. -/
+builtin_initialize stuckInstancesRef : IO.Ref (MVarIdMap (Nat × Expr × Nat)) ← IO.mkRef {}
 
 /-- The free variables of `e` appended to `acc`, each once. -/
 private partial def fvarsOf (e : Expr) (acc : Array FVarId) : Array FVarId :=
@@ -1263,18 +1263,22 @@ changed. A search gets stuck when it would have to assign a metavariable of an o
 local declaration it reads can spare it while none of them mentions a metavariable; the outcome is
 then a function of the instantiated type and the depth alone, so `rememberStuck` records such
 attempts and this skips their repetitions. Metavariable ids are only unique within a run, but a stale
-entry with the same type and depth describes an attempt that would be stuck as well. -/
-private def stuckUnchanged (instMVar : MVarId) (type : Expr) : TermElabM Bool := do
-  unless synthInstance.stuckMemo.get (← getOptions) do return false
-  let some (depth, prev) := (← stuckInstancesRef.get).get? instMVar | return false
-  unless depth == (← getMCtx).depth && prev == type do return false
-  dependenciesWithoutMVars (← instMVar.getDecl) type
+entry with the same type and depth describes an attempt that would be stuck as well.
 
-private def rememberStuck (instMVar : MVarId) (type : Expr) : TermElabM Unit := do
+Lean attempts the problem again, so a skip returns the heartbeats that the recorded attempt took, for
+the caller to charge: the memo saves time, not heartbeats. -/
+private def stuckUnchanged (instMVar : MVarId) (type : Expr) : TermElabM (Option Nat) := do
+  unless synthInstance.stuckMemo.get (← getOptions) do return none
+  let some (depth, prev, heartbeats) := (← stuckInstancesRef.get).get? instMVar | return none
+  unless depth == (← getMCtx).depth && prev == type do return none
+  if ← dependenciesWithoutMVars (← instMVar.getDecl) type then return some heartbeats else return none
+
+private def rememberStuck (instMVar : MVarId) (type : Expr) (heartbeats : Nat) : TermElabM Unit := do
   unless synthInstance.stuckMemo.get (← getOptions) do return
   unless ← dependenciesWithoutMVars (← instMVar.getDecl) type do return
   let depth := (← getMCtx).depth
-  stuckInstancesRef.modify fun m => (if m.size < 4096 then m else {}).insert instMVar (depth, type)
+  stuckInstancesRef.modify fun m =>
+    (if m.size < 4096 then m else {}).insert instMVar (depth, type, heartbeats)
 
 /--
   Try to synthesize metavariable using type class resolution.
@@ -1292,7 +1296,12 @@ def synthesizeInstMVarCore (instMVar : MVarId) (maxResultSize? : Option Nat := n
   let instMVarDecl ← getMVarDecl instMVar
   let type := instMVarDecl.type
   let type ← instantiateMVars type
-  if ← stuckUnchanged instMVar type then return false
+  if let some heartbeats ← stuckUnchanged instMVar type then
+    -- Leaner: charged what the attempt it repeats took (`Lean.Turbo.charge`: a limit that only such charges
+    -- overflow makes the checker elaborate the candidate again, without the memo).
+    Lean.Turbo.charge heartbeats
+    return false
+  let start ← IO.getNumHeartbeats
   let result ← trySynthInstance type maxResultSize?
   match result with
   | LOption.some val =>
@@ -1331,7 +1340,7 @@ def synthesizeInstMVarCore (instMVar : MVarId) (maxResultSize? : Option Nat := n
         throwError "failed to assign synthesized type class instance{indentExpr val}{extraErrorMsg}"
     return true
   | .undef =>
-    rememberStuck instMVar type
+    rememberStuck instMVar type ((← IO.getNumHeartbeats) - start)
     return false -- we will try later
   | .none  =>
     if (← read).ignoreTCFailures then
