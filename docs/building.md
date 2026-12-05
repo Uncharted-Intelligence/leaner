@@ -83,12 +83,14 @@ since `cc` is usually gcc.
 
 ### Profile-guided builds
 
-`scripts/pgo-cxx.py --build DIR` trains a profile for the C++ runtime and kernel
-on a corpus of Mathlib proofs and rebuilds those objects with it, in place in the
-stage1 build directory `DIR`; `LEANER_PGO_PROFILE=FILE scripts/build.sh` uses
-such a profile. `scripts/build-pgo.py --lto` builds a fully profile-guided
-compiler, Lean's generated C included, in fresh build directories of its own,
-and leaves the normal build alone. `profiles/` holds the training sets: 400
+`scripts/pgo-cxx.py --build DIR --output OUT --train CORPUS` trains a profile
+for the C++ runtime and kernel on a corpus of Mathlib proofs (`CORPUS`, such as
+`profiles/training-mathlib.jsonl`) and rebuilds those objects with it, in place
+in the stage1 build directory `DIR`, keeping the profiles and logs in `OUT`;
+`LEANER_PGO_PROFILE=FILE scripts/build.sh` uses such a profile.
+`scripts/build-pgo.py --output OUT --train CORPUS --lto` builds a fully
+profile-guided compiler, Lean's generated C included, in fresh build
+directories under `OUT`, and leaves the normal build alone. `profiles/` holds the training sets: 400
 Mathlib proofs and 38 tactic-heavy proofs.
 
 Qualify an optimized build before using it: train on half of a corpus and compare

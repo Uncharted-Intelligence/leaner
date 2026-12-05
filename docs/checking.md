@@ -150,7 +150,7 @@ proofs. Refused, anywhere in the text, before anything of it runs:
 A refusal names its rule in the verdict's `policy` field: `command`,
 `attribute`, `code-execution`, `budget`, `unsound`, `network`, `search` or
 `option-value`. The header and a tactic server's `init` are trusted and not
-filtered, except that under `--strict` an `init`, like a candidate, may set
+filtered, except that under `--strict` they, like a candidate, may set
 `debug.*`, `Elab.async`, `autoImplicit` and `relaxedAutoImplicit` only to
 `false`.
 
@@ -379,7 +379,9 @@ server's states. `--tactic-lanes N` (up to 4) runs the candidates of
   reads it, except that, as in the pool, Lean's linters do not run, so a
   linter's warning is neither reported nor an error under `warningAsError` or
   a `#guard_msgs`, and `autoImplicit` is off unless `--auto-implicit` is
-  given), and `graph --graph DIR` reads one graph. Each exits 0 only if every
+  given; under `--strict` the whole file is candidate text, its header
+  included, so a file with an `import` is refused), and `graph --graph DIR`
+  reads one graph. Each exits 0 only if every
   declaration validated. Each writes a verdict as soon as it has it, so when
   `--timeout` ends a run during one check, the verdicts before it are kept.
   Like the pool, they accept what Lean accepts unless `--strict` is given, which

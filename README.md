@@ -43,8 +43,8 @@ builds as Lean's Lake does), and each reads the `.olean` files the other writes.
 Some of what they show differs, such as traces and how far a `maxHeartbeats`
 limit lets elaboration go: [building Leaner](docs/building.md#how-lean-and-lake-differ-from-leans)
 lists it. Stock Lean can crash importing a module with `syntax`, `notation` or `macro`
-declarations that Leaner 0.7.0 or earlier built: run `lake clean` before
-building such a project with stock Lean.
+declarations that a Leaner up to its release `leaner-2026-12-01-73098b0` (0.7.0)
+built: run `lake clean` before building such a project with stock Lean.
 
 > Leaner is an independent open-source project by Uncharted Intelligence and is
 > not affiliated with or endorsed by the Lean FRO. This describes version 0.7.0.

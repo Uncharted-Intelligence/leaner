@@ -50,8 +50,9 @@ passes, and each pass took 4.3 s instead of 3.4 s.
 
 ## Workers
 
-Workers are pinned to CPUs: one per physical core first, spread over the NUMA
-nodes, then on the cores' second hardware threads. A second worker on a core
+On Linux, workers are pinned to CPUs: one per physical core first, spread over
+the NUMA nodes, then on the cores' second hardware threads; on other systems,
+macOS among them, they are not pinned. A second worker on a core
 runs slower than the first, but it still adds. On a 64-core AMD EPYC 9V45 with
 two threads per core (Azure `Standard_D128as_v7`), checking the 10,000 Mathlib
 proofs of `benchmark/mathlib-10000.jsonl.gz` took 6,037 ms with 64 workers and
@@ -163,7 +164,7 @@ no heartbeats to make, as it costs none to find: the interpreter's copies of
 imported code and constants and the native functions it looked up, the
 `exact?`/`rw?` index and the parts of it searches expanded, and the scoped
 entries of namespaces opened. With `LEANER_ROW_HEARTBEATS=1` in the environment,
-each answer gives the heartbeats its candidate's elaboration was charged
+each pool answer to a candidate gives the heartbeats its elaboration was charged
 (`hb`, and `hb_rechecked` when it was elaborated again without sharing), so two
 builds, or two orders of the same requests, can be compared one request at a
 time. Two runs of the same requests can still be charged slightly

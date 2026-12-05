@@ -45,7 +45,8 @@ A checker is only useful if its verdicts can be trusted, so every change keeps:
 5. Keep the documentation true. `tests/docs_examples.py` runs the `leaner`
    examples in the README and `docs/` that check files under `examples/` (the
    `$ leaner …` lines of their `console` blocks), compares their output with what
-   the page shows, and checks that every relative link leads somewhere. It does
+   the page shows, and checks that every relative link of the repository's pages
+   (Lean's own, under `compiler/`, aside) leads somewhere. It does
    not run the other examples, so try those a change affects by hand. A change in
    behaviour updates the page in the same pull request.
 6. Describe the change as it stands: what it does, why, and how it was tested.
