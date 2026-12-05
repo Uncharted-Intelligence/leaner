@@ -55,17 +55,18 @@ index e9f4ab2..1b98c01 100644
    match e.etaExpanded? with
    | some (.mvar mvarId) =>
      if (← mvarId.isReadOnlyOrSyntheticOpaque) then
-@@ -324,6 +330,9 @@ private def isDefEqArgsFirstPass
+@@ -324,6 +330,10 @@ private def isDefEqArgsFirstPass
      let info := paramInfo[i]
      let a₁ := args₁[i]!
      let a₂ := args₂[i]!
-+    -- Closed identical arguments cannot assign metavariables or trigger pending synthesis.
-+    if (unsafe ptrEq a₁ a₂) && !a₁.hasMVar && !a₁.hasFVar then
++    -- Closed identical arguments cannot assign metavariables or trigger pending synthesis. Lean still
++    -- unifies them, which a trace shows, so they are skipped only while no trace is on (B262).
++    if (unsafe ptrEq a₁ a₂) && !a₁.hasMVar && !a₁.hasFVar && !(← getOptions).hasTrace then
 +      continue
      if info.dependsOnHigherOrderOutParam || info.higherOrderOutParam then
        trace[Meta.isDefEq] "found messy {a₁} =?= {a₂}"
        postponedHO := postponedHO.push i
-@@ -1038,7 +1047,7 @@ end CheckAssignment
+@@ -1038,7 +1048,7 @@ end CheckAssignment
  
  namespace CheckAssignmentQuick
  
@@ -74,7 +75,7 @@ index e9f4ab2..1b98c01 100644
      (hasCtxLocals : Bool)
      (mctx : MetavarContext) (lctx : LocalContext) (mvarDecl : MetavarDecl) (mvarId : MVarId) (fvars : Array Expr) (e : Expr) : Bool :=
    let rec visit (e : Expr) : StateM (PtrSet Expr) Bool := do
-@@ -1078,9 +1087,51 @@ unsafe def checkImpl
+@@ -1078,9 +1088,51 @@ unsafe def checkImpl
    if !e.hasExprMVar && !e.hasFVar then
      true
    else
@@ -128,7 +129,7 @@ index e9f4ab2..1b98c01 100644
    unsafe checkImpl hasCtxLocals mctx lctx mvarDecl mvarId fvars e
  
  end CheckAssignmentQuick
-@@ -2202,7 +2253,30 @@ private def isDefEqProjInst (t : Expr) (s : Expr) : MetaM LBool := do
+@@ -2202,7 +2254,30 @@ private def isDefEqProjInst (t : Expr) (s : Expr) : MetaM LBool := do
    else
      return .undef
  
@@ -159,7 +160,7 @@ index e9f4ab2..1b98c01 100644
    whenUndefDo (isDefEqEta t s) do
    whenUndefDo (isDefEqEta s t) do
    if (← isDefEqProj t s) then return true
-@@ -2226,10 +2300,7 @@ private def isExprDefEqExpensive (t : Expr) (s : Expr) : MetaM Bool := do
+@@ -2226,10 +2301,7 @@ private def isExprDefEqExpensive (t : Expr) (s : Expr) : MetaM Bool := do
      else if (← pure t.isApp <&&> pure s.isApp <&&> isDefEqApp t s) then
        return true
      else
@@ -171,7 +172,7 @@ index e9f4ab2..1b98c01 100644
  
  inductive DefEqCacheKind where
    | transient -- problem has mvars or is using nonstandard configuration, we should use transient cache
-@@ -2274,6 +2345,71 @@ private def cacheResult (keyInfo : DefEqCacheKeyInfo) (result : Bool) : MetaM Un
+@@ -2274,6 +2346,71 @@ private def cacheResult (keyInfo : DefEqCacheKeyInfo) (result : Bool) : MetaM Un
      let key ← mkDefEqCacheKey (← instantiateMVars key.lhs) (← instantiateMVars key.rhs)
      modifyDefEqTransientCache fun c => c.insert key result
  
@@ -243,7 +244,7 @@ index e9f4ab2..1b98c01 100644
  private def whnfCoreAtDefEq (e : Expr) : MetaM Expr := do
    if backward.isDefEq.lazyWhnfCore.get (← getOptions) then
      withConfig (fun ctx => { ctx with proj := .yesWithDeltaI }) <| whnfCore e
-@@ -2351,10 +2487,59 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
+@@ -2351,10 +2488,59 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
        trace[Meta.isDefEq.cache] "cache hit 'false' for {t} =?= {s}"
        return false
      | .undef =>
@@ -303,7 +304,7 @@ index e9f4ab2..1b98c01 100644
        return result
  
  builtin_initialize
-@@ -2378,5 +2563,6 @@ builtin_initialize
+@@ -2378,5 +2564,6 @@ builtin_initialize
    registerTraceClass `Meta.isDefEq.assign.readOnlyMVarWithBiggerLCtx (inherited := true)
    registerTraceClass `Meta.isDefEq.eta.struct
    registerTraceClass `Meta.isDefEq.transparency (inherited := true)

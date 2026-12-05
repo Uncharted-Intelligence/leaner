@@ -301,7 +301,7 @@ index 1791b62..eddba47 100644
  /--
    Determines whether two expressions are definitionally equal to each other.
 diff --git a/src/Lean/Meta/ExprDefEq.lean b/src/Lean/Meta/ExprDefEq.lean
-index 3bc3e69..7393473 100644
+index 3bc3e69..44f398c 100644
 --- a/src/Lean/Meta/ExprDefEq.lean
 +++ b/src/Lean/Meta/ExprDefEq.lean
 @@ -2,10 +2,12 @@
@@ -357,17 +357,18 @@ index 3bc3e69..7393473 100644
    match e.etaExpanded? with
    | some (.mvar mvarId) =>
      if (← mvarId.isReadOnlyOrSyntheticOpaque) then
-@@ -374,6 +380,9 @@ private def isDefEqArgsFirstPass
+@@ -374,6 +380,10 @@ private def isDefEqArgsFirstPass
      let info := paramInfo[i]
      let a₁ := args₁[i]!
      let a₂ := args₂[i]!
-+    -- Closed identical arguments cannot assign metavariables or trigger pending synthesis.
-+    if (unsafe ptrEq a₁ a₂) && !a₁.hasMVar && !a₁.hasFVar then
++    -- Closed identical arguments cannot assign metavariables or trigger pending synthesis. Lean still
++    -- unifies them, which a trace shows, so they are skipped only while no trace is on (B262).
++    if (unsafe ptrEq a₁ a₂) && !a₁.hasMVar && !a₁.hasFVar && !opts.hasTrace then
 +      continue
      if info.dependsOnHigherOrderOutParam || info.higherOrderOutParam then
        trace[Meta.isDefEq] "found messy {a₁} =?= {a₂}"
        postponedHO := postponedHO.push i
-@@ -1202,7 +1211,7 @@ end CheckAssignment
+@@ -1202,7 +1212,7 @@ end CheckAssignment
  
  namespace CheckAssignmentQuick
  
@@ -376,7 +377,7 @@ index 3bc3e69..7393473 100644
      (hasCtxLocals : Bool)
      (mctx : MetavarContext) (lctx : LocalContext) (mvarDecl : MetavarDecl) (mvarId : MVarId) (fvars : Array Expr) (e : Expr) : Bool :=
    let rec visit (e : Expr) : StateM (PtrSet Expr) Bool := do
-@@ -1242,9 +1251,51 @@ unsafe def checkImpl
+@@ -1242,9 +1252,51 @@ unsafe def checkImpl
    if !e.hasExprMVar && !e.hasFVar then
      true
    else
@@ -430,7 +431,7 @@ index 3bc3e69..7393473 100644
    unsafe checkImpl hasCtxLocals mctx lctx mvarDecl mvarId fvars e
  
  end CheckAssignmentQuick
-@@ -2396,7 +2447,7 @@ private def isDefEqAppFallback (t : Expr) (s : Expr) : MetaM Bool := do
+@@ -2396,7 +2448,7 @@ private def isDefEqAppFallback (t : Expr) (s : Expr) : MetaM Bool := do
      whenUndefDo (isDefEqLateSpecialCases t s) do
      isDefEqOnFailure t s
    else
@@ -439,7 +440,7 @@ index 3bc3e69..7393473 100644
      -- `none` records a deferred `isDefEqStuck`
      let r? ← catchInternalId isDefEqStuckExceptionId (some <$> isDefEqOnFailure t s) fun _ => do
        saved.restore
-@@ -2407,7 +2458,24 @@ private def isDefEqAppFallback (t : Expr) (s : Expr) : MetaM Bool := do
+@@ -2407,7 +2459,24 @@ private def isDefEqAppFallback (t : Expr) (s : Expr) : MetaM Bool := do
        Meta.throwIsDefEqStuck
      return false
  
@@ -464,7 +465,7 @@ index 3bc3e69..7393473 100644
    whenUndefDo (isDefEqEta t s) do
    whenUndefDo (isDefEqEta s t) do
    if (← isDefEqProj t s) then return true
-@@ -2477,6 +2545,71 @@ private def cacheResult (keyInfo : DefEqCacheKeyInfo) (result : Bool) : MetaM Un
+@@ -2477,6 +2546,71 @@ private def cacheResult (keyInfo : DefEqCacheKeyInfo) (result : Bool) : MetaM Un
      let key ← mkDefEqCacheKey (← instantiateMVars key.lhs) (← instantiateMVars key.rhs)
      modifyDefEqTransientCache fun c => c.insert key result
  
@@ -536,7 +537,7 @@ index 3bc3e69..7393473 100644
  private def whnfCoreAtDefEq (e : Expr) : MetaM Expr := do
    if backward.isDefEq.lazyWhnfCore.get (← getOptions) then
      withConfig (fun ctx => { ctx with proj := .yesWithDeltaI }) <| whnfCore e
-@@ -2554,10 +2687,59 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
+@@ -2554,10 +2688,59 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
        trace[Meta.isDefEq.cache] "cache hit 'false' for {t} =?= {s}"
        return false
      | .undef =>
@@ -596,7 +597,7 @@ index 3bc3e69..7393473 100644
        return result
  
  builtin_initialize
-@@ -2581,5 +2763,6 @@ builtin_initialize
+@@ -2581,5 +2764,6 @@ builtin_initialize
    registerTraceClass `Meta.isDefEq.assign.readOnlyMVarWithBiggerLCtx (inherited := true)
    registerTraceClass `Meta.isDefEq.eta.struct
    registerTraceClass `Meta.isDefEq.transparency (inherited := true)
@@ -1027,7 +1028,7 @@ index 830ee45..bfd688a 100644
  /--
  As with `getUnfoldableConst?` but return `none` instead of failing if the constant is not found.
 diff --git a/src/Lean/Meta/SynthInstance.lean b/src/Lean/Meta/SynthInstance.lean
-index 6a03f99..4088ec3 100644
+index 6a03f99..4bc7f4f 100644
 --- a/src/Lean/Meta/SynthInstance.lean
 +++ b/src/Lean/Meta/SynthInstance.lean
 @@ -4,15 +4,22 @@ Released under Apache 2.0 license as described in the file LICENSE.
@@ -1164,7 +1165,7 @@ index 6a03f99..4088ec3 100644
          | _ => panic! "global instance is not a constant"
        for linst in localInstances do
          if linst.className == className then
-@@ -238,37 +299,143 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
+@@ -238,37 +299,148 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
              return order
            result := result.push { val := linst.fvar, synthOrder }
        trace[Meta.synthInstance.instances] result.map (·.val)
@@ -1184,7 +1185,10 @@ index 6a03f99..4088ec3 100644
    let mvarType  ← inferType mvar
    let mvarType  ← instantiateMVars mvarType
 -  let instances ← getInstances mvarType
-+  let (className, instances) ← getInstancesWithClass mvarType false
++  -- Lean gives every candidate fresh universe metavariables here, which the instances' trace prints and which
++  -- numbers the metavariables after them; Leaner gives them only to the candidate it tries (`generateCore`), except
++  -- while a trace is on (B263).
++  let (className, instances) ← getInstancesWithClass mvarType (← getOptions).hasTrace
    if instances.isEmpty then
 -    return none
 +    return (className, none)
@@ -1296,8 +1300,10 @@ index 6a03f99..4088ec3 100644
 +    | none      =>
 +      -- No waiter is recorded for this entry, which keeps `owner` from depending on it.
 +      noteRead owner (some #[className])
-+      if emptyInstanceGoalsEnabled then
-+        -- With no generator, this entry can never produce an answer or wake a waiter.
++      -- With no generator, this entry can never produce an answer or wake a waiter. Lean keeps no entry and
++      -- tries the subgoal again when it comes back, which a trace shows, so the entry is kept only while no
++      -- trace is on (B265).
++      if emptyInstanceGoalsEnabled && !(← getOptions).hasTrace then
 +        modify fun s => { s with tableEntries := s.tableEntries.insert key { waiters := #[] } }
 +      pure ((), m!"no instances for {key}")
      | some node =>
@@ -1320,7 +1326,7 @@ index 6a03f99..4088ec3 100644
  def findEntry? (key : Expr) : SynthM (Option TableEntry) := do
    return (← get).tableEntries[key]?
  
-@@ -534,8 +701,13 @@ private def removeUnusedArguments? (mctx : MetavarContext) (mvar : Expr) : MetaM
+@@ -534,8 +706,13 @@ private def removeUnusedArguments? (mctx : MetavarContext) (mvar : Expr) : MetaM
            trace[Meta.synthInstance.unusedArgs] "{mvarType}\nhas unused arguments, reduced type{indentExpr mvarType'}\nTransformer{indentExpr transformer}"
            return some (mvarType', transformer)
  
@@ -1336,7 +1342,7 @@ index 6a03f99..4088ec3 100644
    /- Filter out subgoals that have already been assigned when solving typing constraints.
      This may happen when a local instance type depends on other local instances.
      For example, in Mathlib, we have
-@@ -561,7 +733,7 @@ def consume (cNode : ConsumerNode) : SynthM Unit := do
+@@ -561,7 +738,7 @@ def consume (cNode : ConsumerNode) : SynthM Unit := do
       | none       =>
         -- Remove unused arguments and try again, see comment at `removeUnusedArguments?`
         match (← removeUnusedArguments? cNode.mctx mvar) with
@@ -1345,7 +1351,7 @@ index 6a03f99..4088ec3 100644
         | some (mvarType', transformer) =>
           let key' ← withMCtx cNode.mctx <| mkTableKey mvarType'
           match (← findEntry? key') with
-@@ -569,8 +741,10 @@ def consume (cNode : ConsumerNode) : SynthM Unit := do
+@@ -569,8 +746,10 @@ def consume (cNode : ConsumerNode) : SynthM Unit := do
             let (mctx', mvar') ← withMCtx cNode.mctx do
               let mvar' ← mkFreshExprMVar mvarType'
               return (← getMCtx, mvar')
@@ -1357,7 +1363,7 @@ index 6a03f99..4088ec3 100644
             let answers' ← entry'.answers.mapM fun a => withMCtx cNode.mctx do
               let trAnswr := Expr.betaRev transformer #[← instantiateMVars a.result.expr]
               let trAnswrType ← inferType trAnswr
-@@ -579,10 +753,17 @@ def consume (cNode : ConsumerNode) : SynthM Unit := do
+@@ -579,10 +758,17 @@ def consume (cNode : ConsumerNode) : SynthM Unit := do
               { s with
                 resumeStack  := answers'.foldl (fun s answer => s.push (cNode, answer)) s.resumeStack,
                 tableEntries := s.tableEntries.insert key' { entry' with waiters := entry'.waiters.push waiter } }
@@ -1379,7 +1385,7 @@ index 6a03f99..4088ec3 100644
  
  def getTop : SynthM GeneratorNode :=
    return (← get).generatorStack.back!
-@@ -590,8 +771,7 @@ def getTop : SynthM GeneratorNode :=
+@@ -590,8 +776,7 @@ def getTop : SynthM GeneratorNode :=
  @[inline] def modifyTop (f : GeneratorNode → GeneratorNode) : SynthM Unit :=
    modify fun s => { s with generatorStack := s.generatorStack.modify (s.generatorStack.size - 1) f }
  
@@ -1389,13 +1395,14 @@ index 6a03f99..4088ec3 100644
    let gNode ← getTop
    if gNode.currInstanceIdx == 0  then
      modify fun s => { s with generatorStack := s.generatorStack.pop }
-@@ -620,23 +800,27 @@ def generate : SynthM Unit := do
+@@ -620,23 +805,28 @@ def generate : SynthM Unit := do
              modify fun s => { s with generatorStack := s.generatorStack.pop }
              return
      discard do withMCtx mctx do
 +      -- Allocate only for the attempted candidate, inside its saved context.
 +      -- Other candidates and branches must not inherit these metavariables.
-+      let inst ← instantiateInstanceUniverses inst
++      -- While a trace is on, the node's candidates already have theirs (`mkGeneratorNodeWithClass?`).
++      let inst ← if (← getOptions).hasTrace then pure inst else instantiateInstanceUniverses inst
        withTraceNode `Meta.synthInstance.apply
          (fun _ => return m!"apply {inst.val} to {← instantiateMVars (← inferType mvar)}") do
        modifyTop fun gNode => { gNode with currInstanceIdx := idx }
@@ -1422,7 +1429,7 @@ index 6a03f99..4088ec3 100644
    let (cNode, answer) ← getNextToResume
    match cNode.subgoals with
    | []         => panic! "resume found no remaining subgoals"
-@@ -651,45 +835,350 @@ def resume : SynthM Unit := do
+@@ -651,45 +841,350 @@ def resume : SynthM Unit := do
          (fun _ => withMCtx cNode.mctx do
            return m!"propagating {← instantiateMVars answer.resultType} to subgoal {← instantiateMVars subgoal} of {← instantiateMVars goal}") do
        trace[Meta.synthInstance.resume] "size: {cNode.size + answer.size}"
@@ -1791,7 +1798,7 @@ index 6a03f99..4088ec3 100644
  
  end SynthInstance
  
-@@ -929,7 +1418,7 @@ private def applyAbstractResult? (type : Expr) (abstResult? : Option AbstractMVa
+@@ -929,7 +1424,7 @@ private def applyAbstractResult? (type : Expr) (abstResult? : Option AbstractMVa
  Auxiliary function for converting a cached `AbstractMVarsResult` returned by `SynthInstance.main` into an `Expr`.
  This function tries to avoid the potentially expensive `check` at `applyCachedAbstractResult?`.
  -/
@@ -1800,14 +1807,16 @@ index 6a03f99..4088ec3 100644
    let some abstResult := abstResult? | return none
    if abstResult.numMVars == 0 && abstResult.paramNames.isEmpty then
      /-
-@@ -937,29 +1426,574 @@ private def applyCachedAbstractResult? (type : Expr) (abstResult? : Option Abstr
+@@ -937,29 +1432,576 @@ private def applyCachedAbstractResult? (type : Expr) (abstResult? : Option Abstr
      the `check` at `applyAbstractResult?`.
      This is an optimization.
      -/
 +    -- A problem without metavariables has nothing to assign, and its answer was checked against
 +    -- this same type when it was synthesized; inferring the answer's type again would cost more
-+    -- than the rest of the hit.
-+    if kind matches .noMVars then return some abstResult.expr
++    -- than the rest of the hit. Lean unifies them again, which a trace shows, so the check is
++    -- skipped only while no trace is on (B264).
++    if kind matches .noMVars then
++      unless (← getOptions).hasTrace do return some abstResult.expr
      unless (← assignOutParams type abstResult.expr) do
        return none
      return some abstResult.expr
@@ -2391,7 +2400,7 @@ index 6a03f99..4088ec3 100644
    let opts ← getOptions
    let maxResultSize := maxResultSize?.getD (synthInstance.maxSize.get opts)
    withTraceNode `Meta.synthInstance
-@@ -974,12 +2008,61 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
+@@ -974,12 +2016,61 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
      match (← get).cache.synthInstance.find? cacheKey with
      | some abstResult? =>
        trace[Meta.synthInstance.cache] "cached: {type}"
@@ -2455,7 +2464,7 @@ index 6a03f99..4088ec3 100644
          match kind with
          | .noMVars =>
            /-
-@@ -1001,14 +2084,46 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
+@@ -1001,14 +2092,46 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
            **Note**: We should remove `preprocessOutParam` from the following line as soon as
            Mathlib refactors `OrderDual`.
            -/
@@ -2506,7 +2515,7 @@ index 6a03f99..4088ec3 100644
  def synthInstance? (type : Expr) (maxResultSize? : Option Nat := none) : MetaM (Option Expr) := do profileitM Exception "typeclass inference" (← getOptions) (decl := type.getAppFn.constName?.getD .anonymous) do
    synthInstanceCore? type maxResultSize?
  
-@@ -1035,6 +2150,7 @@ def synthInstance (type : Expr) (maxResultSize? : Option Nat := none) : MetaM Ex
+@@ -1035,6 +2158,7 @@ def synthInstance (type : Expr) (maxResultSize? : Option Nat := none) : MetaM Ex
  set_option compiler.ignoreBorrowAnnotation true in
  @[export lean_synth_pending]
  private def synthPendingImp (mvarId : MVarId) : MetaM Bool := withIncRecDepth <| mvarId.withContext do
@@ -2514,7 +2523,7 @@ index 6a03f99..4088ec3 100644
    let mvarDecl ← mvarId.getDecl
    match mvarDecl.kind with
    | .syntheticOpaque => return false
-@@ -1079,5 +2195,6 @@ builtin_initialize
+@@ -1079,5 +2203,6 @@ builtin_initialize
    registerTraceClass `Meta.synthInstance.unusedArgs
    registerTraceClass `Meta.synthInstance.newAnswer
    registerTraceClass `Meta.synthInstance.cache

@@ -312,7 +312,10 @@ def getInstances (type : Expr) : MetaM (Array Instance) :=
 private def mkGeneratorNodeWithClass? (key mvar : Expr) : MetaM (Name × Option GeneratorNode) := do
   let mvarType  ← inferType mvar
   let mvarType  ← instantiateMVars mvarType
-  let (className, instances) ← getInstancesWithClass mvarType false
+  -- Lean gives every candidate fresh universe metavariables here, which the instances' trace prints and which
+  -- numbers the metavariables after them; Leaner gives them only to the candidate it tries (`generateCore`), except
+  -- while a trace is on (B263).
+  let (className, instances) ← getInstancesWithClass mvarType (← getOptions).hasTrace
   if instances.isEmpty then
     return (className, none)
   else
@@ -415,8 +418,10 @@ private def newSubgoalCore (mctx : MetavarContext) (key : Expr) (mvar : Expr) (w
     | none      =>
       -- No waiter is recorded for this entry, which keeps `owner` from depending on it.
       noteRead owner (some #[className])
-      if emptyInstanceGoalsEnabled then
-        -- With no generator, this entry can never produce an answer or wake a waiter.
+      -- With no generator, this entry can never produce an answer or wake a waiter. Lean keeps no entry and
+      -- tries the subgoal again when it comes back, which a trace shows, so the entry is kept only while no
+      -- trace is on (B265).
+      if emptyInstanceGoalsEnabled && !(← getOptions).hasTrace then
         modify fun s => { s with tableEntries := s.tableEntries.insert key { waiters := #[] } }
       pure ((), m!"no instances for {key}")
     | some node =>
@@ -802,7 +807,8 @@ private def generateCore : SynthShareM Unit := do
     discard do withMCtx mctx do
       -- Allocate only for the attempted candidate, inside its saved context.
       -- Other candidates and branches must not inherit these metavariables.
-      let inst ← instantiateInstanceUniverses inst
+      -- While a trace is on, the node's candidates already have theirs (`mkGeneratorNodeWithClass?`).
+      let inst ← if (← getOptions).hasTrace then pure inst else instantiateInstanceUniverses inst
       withTraceNode `Meta.synthInstance.apply
         (fun _ => return m!"apply {inst.val} to {← instantiateMVars (← inferType mvar)}") do
       modifyTop fun gNode => { gNode with currInstanceIdx := idx }
@@ -1428,8 +1434,10 @@ private def applyCachedAbstractResult? (type : Expr) (kind : PreprocessKind) (ab
     -/
     -- A problem without metavariables has nothing to assign, and its answer was checked against
     -- this same type when it was synthesized; inferring the answer's type again would cost more
-    -- than the rest of the hit.
-    if kind matches .noMVars then return some abstResult.expr
+    -- than the rest of the hit. Lean unifies them again, which a trace shows, so the check is
+    -- skipped only while no trace is on (B264).
+    if kind matches .noMVars then
+      unless (← getOptions).hasTrace do return some abstResult.expr
     unless (← assignOutParams type abstResult.expr) do
       return none
     return some abstResult.expr

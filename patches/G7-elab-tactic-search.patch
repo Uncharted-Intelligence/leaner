@@ -246,7 +246,7 @@ index 17e947a..dcbe1eb 100644
        let g ← g.withContext (instantiateMVars (.mvar g))
        return required.all fun e => e.occurs g
 diff --git a/src/Lean/Elab/Tactic/Omega/Frontend.lean b/src/Lean/Elab/Tactic/Omega/Frontend.lean
-index 3c1a7aa..e56babf 100644
+index 3c1a7aa..46b90f9 100644
 --- a/src/Lean/Elab/Tactic/Omega/Frontend.lean
 +++ b/src/Lean/Elab/Tactic/Omega/Frontend.lean
 @@ -2,6 +2,7 @@
@@ -257,7 +257,7 @@ index 3c1a7aa..e56babf 100644
  -/
  module
  
-@@ -92,6 +93,21 @@ def mkAtomLinearCombo (e : Expr) : OmegaM (LinearCombo × OmegaM Expr × List Ex
+@@ -92,6 +93,28 @@ def mkAtomLinearCombo (e : Expr) : OmegaM (LinearCombo × OmegaM Expr × List Ex
    let (n, facts) ← lookup e
    return ⟨LinearCombo.coordinate n, mkCoordinateEvalAtomsEq e n, facts.getD ∅⟩
  
@@ -267,9 +267,16 @@ index 3c1a7aa..e56babf 100644
 +  return (a, b)
 +
 +/-- `mkEqTrans (← mkAppM thm hyps) (← mkEqSymm eval)` for a congruence theorem over `Int` whose implicit arguments
-+are the sides of its hypotheses, which are `Eq` proofs: `sides` are those, read off the hypotheses' types rather
-+than found by unification, and the terms are the ones `mkAppM`, `mkEqTrans` and `mkEqSymm` build. -/
-+private def mkCongrTrans (thm : Name) (sides hyps : Array Expr) (eval : Expr) : MetaM Expr := do
++are the sides of its hypotheses, which are `Eq` proofs: the sides are read off the hypotheses' types rather than
++found by unification, and the terms are the ones `mkAppM`, `mkEqTrans` and `mkEqSymm` build. While a trace is on,
++it calls them, as Lean does, since their unifications show in it (B266). -/
++private def mkCongrTrans (thm : Name) (hyps : Array Expr) (eval : Expr) : MetaM Expr := do
++  if (← getOptions).hasTrace then
++    return ← mkEqTrans (← mkAppM thm hyps) (← mkEqSymm eval)
++  let mut sides := #[]
++  for h in hyps do
++    let (a, b) ← eqSides h
++    sides := sides.push a |>.push b
 +  let congr := mkAppN (.const thm []) (sides ++ hyps)
 +  let (a, b) ← eqSides congr
 +  let (c, d) ← eqSides eval
@@ -279,7 +286,7 @@ index 3c1a7aa..e56babf 100644
  mutual
  
  /--
-@@ -147,9 +163,9 @@ partial def asLinearComboImpl (e : Expr) : OmegaM (LinearCombo × OmegaM Expr ×
+@@ -147,9 +170,8 @@ partial def asLinearComboImpl (e : Expr) : OmegaM (LinearCombo × OmegaM Expr ×
      let prf : OmegaM Expr := do
        let add_eval :=
          mkApp3 (.const ``LinearCombo.add_eval []) (toExpr l₁) (toExpr l₂) (← atomsCoeffs)
@@ -287,12 +294,11 @@ index 3c1a7aa..e56babf 100644
 -        (← mkAppM ``Int.add_congr #[← prf₁, ← prf₂])
 -        (← mkEqSymm add_eval)
 +      let (h₁, h₂) := (← prf₁, ← prf₂)
-+      let ((a, b), (c, d)) := (← eqSides h₁, ← eqSides h₂)
-+      mkCongrTrans ``Int.add_congr #[a, b, c, d] #[h₁, h₂] add_eval
++      mkCongrTrans ``Int.add_congr #[h₁, h₂] add_eval
      pure (l₁ + l₂, prf, facts₁ ++ facts₂)
    | (``HSub.hSub, #[_, _, _, _, e₁, e₂]) => do
      let (l₁, prf₁, facts₁) ← asLinearCombo e₁
-@@ -157,17 +173,17 @@ partial def asLinearComboImpl (e : Expr) : OmegaM (LinearCombo × OmegaM Expr ×
+@@ -157,17 +179,14 @@ partial def asLinearComboImpl (e : Expr) : OmegaM (LinearCombo × OmegaM Expr ×
      let prf : OmegaM Expr := do
        let sub_eval :=
          mkApp3 (.const ``LinearCombo.sub_eval []) (toExpr l₁) (toExpr l₂) (← atomsCoeffs)
@@ -300,8 +306,7 @@ index 3c1a7aa..e56babf 100644
 -        (← mkAppM ``Int.sub_congr #[← prf₁, ← prf₂])
 -        (← mkEqSymm sub_eval)
 +      let (h₁, h₂) := (← prf₁, ← prf₂)
-+      let ((a, b), (c, d)) := (← eqSides h₁, ← eqSides h₂)
-+      mkCongrTrans ``Int.sub_congr #[a, b, c, d] #[h₁, h₂] sub_eval
++      mkCongrTrans ``Int.sub_congr #[h₁, h₂] sub_eval
      pure (l₁ - l₂, prf, facts₁ ++ facts₂)
    | (``Neg.neg, #[_, _, e']) => do
      let (l, prf, facts) ← asLinearCombo e'
@@ -310,13 +315,11 @@ index 3c1a7aa..e56babf 100644
 -      mkEqTrans
 -        (← mkAppM ``Int.neg_congr #[← prf])
 -        (← mkEqSymm neg_eval)
-+      let h ← prf
-+      let (a, b) ← eqSides h
-+      mkCongrTrans ``Int.neg_congr #[a, b] #[h] neg_eval
++      mkCongrTrans ``Int.neg_congr #[← prf] neg_eval
      pure (-l, prf', facts)
    | (``HMul.hMul, #[_, _, _, _, x, y]) =>
      -- If we decide not to expand out the multiplication,
-@@ -183,9 +199,9 @@ partial def asLinearComboImpl (e : Expr) : OmegaM (LinearCombo × OmegaM Expr ×
+@@ -183,9 +202,8 @@ partial def asLinearComboImpl (e : Expr) : OmegaM (LinearCombo × OmegaM Expr ×
              (.app (.const ``Coeffs.isZero []) (toExpr yl.coeffs)))
            let mul_eval :=
              mkApp4 (.const ``LinearCombo.mul_eval []) (toExpr xl) (toExpr yl) (← atomsCoeffs) h
@@ -324,8 +327,7 @@ index 3c1a7aa..e56babf 100644
 -            (← mkAppM ``Int.mul_congr #[← xprf, ← yprf])
 -            (← mkEqSymm mul_eval)
 +          let (h₁, h₂) := (← xprf, ← yprf)
-+          let ((a, b), (c, d)) := (← eqSides h₁, ← eqSides h₂)
-+          mkCongrTrans ``Int.mul_congr #[a, b, c, d] #[h₁, h₂] mul_eval
++          mkCongrTrans ``Int.mul_congr #[h₁, h₂] mul_eval
          pure (some (LinearCombo.mul xl yl, prf, xfacts ++ yfacts), true)
        else
          pure (none, false)

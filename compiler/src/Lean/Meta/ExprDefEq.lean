@@ -380,8 +380,9 @@ private def isDefEqArgsFirstPass
     let info := paramInfo[i]
     let a₁ := args₁[i]!
     let a₂ := args₂[i]!
-    -- Closed identical arguments cannot assign metavariables or trigger pending synthesis.
-    if (unsafe ptrEq a₁ a₂) && !a₁.hasMVar && !a₁.hasFVar then
+    -- Closed identical arguments cannot assign metavariables or trigger pending synthesis. Lean still
+    -- unifies them, which a trace shows, so they are skipped only while no trace is on (B262).
+    if (unsafe ptrEq a₁ a₂) && !a₁.hasMVar && !a₁.hasFVar && !opts.hasTrace then
       continue
     if info.dependsOnHigherOrderOutParam || info.higherOrderOutParam then
       trace[Meta.isDefEq] "found messy {a₁} =?= {a₂}"
