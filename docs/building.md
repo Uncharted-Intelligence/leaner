@@ -142,7 +142,8 @@ checks again when they name another.
 
 ### How `lean` and `lake` differ from Lean's
 
-Leaner's `lean` accepts and rejects what Lean's does, but some of what it shows
+Leaner's `lean` accepts and rejects what Lean's does, except where a file uses or
+declares a name that Leaner adds (**Names** below), but some of what it shows
 along the way differs, and upstream's full test suite says so: on `v4.35.0`,
 4,290 of the 4,296 tests in `compiler/tests`, Leaner's own among them, pass, and
 the other six show these differences.
@@ -180,6 +181,13 @@ the other six show these differences.
   (`tests/lake/tests/query`).
 - **Modules.** Leaner's own modules (`Lean.Turbo.*`) are not imported by the
   `Lean` module (`elab/importStructure`).
+- **Names.** Leaner declares names of its own in modules that Lean has too,
+  such as `Lean.Turbo.interrupted` and `Lean.Turbo.charge`, and the tactic
+  `turbo_time_limit` (`docs/checking.md`). A file that uses one is rejected by
+  Lean and accepted by Leaner, and one that declares one of those names is
+  rejected by Leaner ('has already been declared') and accepted by Lean.
+- **Profiler.** With `-Dprofiler=true`, import is reported in two parts,
+  `import traversal` and `import finalization`, instead of one `import` line.
 
 Build outputs differ in their bytes too: Leaner's `lean` maps each module's
 `.olean` data at other addresses than Lean's, clear of the ranges its memory

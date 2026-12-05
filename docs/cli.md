@@ -105,9 +105,10 @@ These things still differ from `lean`:
   and it declares names of its own, such as `Lean.Turbo.interrupted`, in
   modules that stock Lean has too. So a file can use names that `lean` does not
   know there: Leaner's own, and those of `Lean.Meta.AbstractMVars` where the
-  file's imports do not bring that module in stock Lean. And a message that
-  counts or lists the modules a file imports, directly or not, differs from
-  what `lean` prints.
+  file's imports do not bring that module in stock Lean. A file that declares
+  one of Leaner's names there is wrong ('has already been declared'), where
+  `lean` accepts it. And a message that counts or lists the modules a file
+  imports, directly or not, differs from what `lean` prints.
 
 An entry starts with `✗` for a wrong proof and `!` for an incomplete one, that
 is a proof with `sorry`. Correct files are not listed. When the error has a
