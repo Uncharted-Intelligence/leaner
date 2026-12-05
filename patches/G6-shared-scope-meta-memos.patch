@@ -2510,7 +2510,7 @@ index 6a03f99..f2d7b76 100644
  
  end Lean.Meta
 diff --git a/src/Lean/Meta/Tactic/Simp/Main.lean b/src/Lean/Meta/Tactic/Simp/Main.lean
-index b648566..dadb351 100644
+index b648566..ab7c269 100644
 --- a/src/Lean/Meta/Tactic/Simp/Main.lean
 +++ b/src/Lean/Meta/Tactic/Simp/Main.lean
 @@ -2,6 +2,7 @@
@@ -2534,7 +2534,7 @@ index b648566..dadb351 100644
  
  /--
  We use `withNewLemmas` whenever updating the local context.
-@@ -768,10 +771,108 @@ def simpCore (e : Expr) (ctx : Simp.Context) (simprocs : SimprocsArray := #[]) (
+@@ -768,10 +771,116 @@ def simpCore (e : Expr) (ctx : Simp.Context) (simprocs : SimprocsArray := #[]) (
    | none   => Simp.mainCore e ctx s (methods := Simp.mkDefaultMethodsCore simprocs)
    | some d => Simp.mainCore e ctx s (methods := Simp.mkMethods simprocs d (wellBehavedDischarge := false))
  
@@ -2544,7 +2544,8 @@ index b648566..dadb351 100644
 +@[extern "lean_turbo_structure_hash"]
 +private opaque structureHash {α : Type} (a : @& α) : UInt64
 +
-+/-- What `simp` returned, with what it read: `ctx` without its local context indices. -/
++/-- What `simp` returned, with what it read: `ctx` without its local context indices, and the heartbeats it took,
++which a repeat is charged. -/
 +private structure SimpMemo where
 +  ctx : Simp.Context
 +  insts : LocalInstances
@@ -2552,6 +2553,7 @@ index b648566..dadb351 100644
 +  reads : ObjectReads
 +  result : Simp.Result
 +  used : Simp.UsedSimps
++  work : Nat
 +
 +@[extern "lean_turbo_app_memo_find"]
 +private opaque simpMemoFind (t : @& Expr) (config extra : UInt64) (insts : @& LocalInstances)
@@ -2582,7 +2584,7 @@ index b648566..dadb351 100644
 +
 +/-- Keeps what `simp` returned for a term without metavariables. -/
 +private def rememberSimp (e : Expr) (ctx : Simp.Context) (env : Environment) (numPostponed lctxReads : Nat)
-+    (r : Simp.Result) (used : Simp.UsedSimps) : MetaM Unit := do
++    (r : Simp.Result) (used : Simp.UsedSimps) (work : Nat) : MetaM Unit := do
 +  let opts ← getOptions
 +  if r.expr.hasMVar || (r.proof?.any (·.hasMVar)) || numPostponed != (← getNumPostponed) then return
 +  if opts.hasTrace || (unsafe !ptrEq env (← getEnv)) then return
@@ -2591,7 +2593,7 @@ index b648566..dadb351 100644
 +  let mcfg ← read
 +  let seeds := #[e, r.expr] ++ r.proof?.toArray ++ mcfg.localInstances.map (·.fvar)
 +  let some reads := readsOf? mcfg.lctx (← getMCtx) seeds | return
-+  let memo : SimpMemo := { ctx, insts := mcfg.localInstances, opts, reads, result := r, used }
++  let memo : SimpMemo := { ctx, insts := mcfg.localInstances, opts, reads, result := r, used, work }
 +  discard <| simpMemoStore e mcfg.configKey (simpMemoExtra ctx mcfg) simpMemoInsts env simpMemoOpts memo
 +
 +/-- What `simp` returned for `e` if all it read is unchanged. -/
@@ -2613,12 +2615,18 @@ index b648566..dadb351 100644
 +private def simpRemembering (e : Expr) (ctx : Simp.Context) (simprocs : SimprocsArray) (discharge? : Option Simp.Discharge)
 +    (diag : Simp.Diagnostics) : MetaM (Simp.Result × Stats) := do
 +  let keyCtx := ctx.withoutLctxInitIndices
-+  if let some memo ← rememberedSimp? e keyCtx then return (memo.result, { usedTheorems := memo.used, diag })
++  if let some memo ← rememberedSimp? e keyCtx then
++    -- `lean` simplifies the term again: the repeat is charged what the call took (a recorded charge), and the
++    -- heartbeat limit is checked, as `simp` checks it.
++    Lean.Turbo.charge memo.work
++    checkSystem "simp"
++    return (memo.result, { usedTheorems := memo.used, diag })
 +  let env ← getEnv
 +  let numPostponed ← getNumPostponed
 +  let lctxReads ← Simp.simpLCtxReadsRef.get
++  let start ← IO.getNumHeartbeats
 +  let (r, s) ← simpCore e ctx simprocs discharge? { diag }
-+  rememberSimp e keyCtx env numPostponed lctxReads r s.usedTheorems
++  rememberSimp e keyCtx env numPostponed lctxReads r s.usedTheorems ((← IO.getNumHeartbeats) - start)
 +  return (r, { s with })
 +
 +/-- `init` with the lemmas of `stats` after its own, as recording them along the way would have it. Lemmas used

@@ -89,6 +89,7 @@
     "compiler/tests/elab/simpFailedRewriteMemo.lean",
     "compiler/tests/elab/simpLambdaTelescope.lean",
     "compiler/tests/elab/simpMemo.lean",
+    "compiler/tests/elab/simpMemoCharge.lean",
     "compiler/tests/elab/synth1.lean.out.expected",
     "compiler/tests/elab/synthInstanceCandidates.lean",
     "compiler/tests/elab/synthInstanceEmptyGoals.lean",

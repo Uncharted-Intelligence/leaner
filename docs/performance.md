@@ -144,8 +144,8 @@ and the worker's `--timeout`, with a margin, and when it cannot, the first
 one's rejection stands. Trusted headers and statements, and the blocks of
 `--block-helpers`, are not elaborated again. With shared instances, the
 unifier, `simp` and `mkAppM` also remember within a candidate the unifications
-that failed, the rewrites and applications they built and the constants that
-unfold (`--no-shared-instances` turns these memos off too). A repeat is charged
+that failed, the rewrites, simplifications and applications they built and the
+constants that unfold (`--no-shared-instances` turns these memos off too). A repeat is charged
 what the attempt it repeats took, as `lean` makes the attempt again, and where
 the attempt checks the limit as it goes, the limit is checked right after the
 charge. A failure remembered, or a unification answered from an earlier
