@@ -205,10 +205,10 @@ in the environment of `c` for no heartbeats, as Lean realizes the `FunInfo` of a
 metavariables, and keeps it under that key too. Only where the realization computes what the run would
 (`realizedAsHere`): otherwise, as for a constant whose environment cannot realize values (a recursor of a
 local inductive type, say), `fn` is computed as Lean computes it, as it is when sharing is off. So it is where
-the realization fails: it runs under the limits of the options the imports were read with, counted from its own
-start, `maxRecDepth` (512 by default) and `maxHeartbeats`, and a file that raises them computes in the run a
-`FunInfo` that Lean finds and the realization does not (B252). Inlined, so that `getFunInfoAux` does not build `k`
-as a closure on every query, hits included. -/
+the realization fails: it runs under the `maxRecDepth` of the options the imports were read with (512 by default)
+and Lean's default `maxHeartbeats` (200000), counted from its own start, and a file that raises them computes in
+the run a `FunInfo` that Lean finds and the realization does not (B252). Inlined, so that `getFunInfoAux` does not
+build `k` as a closure on every query, hits included. -/
 @[inline] private def canonFunInfo (fn : Expr) (c : Name) (ls : List Level) (maxArgs? : Option Nat)
     (k : Expr → MetaM FunInfo) : MetaM FunInfo := do
   unless funInfoSharingEnabled && (← realizedAsHere c) do

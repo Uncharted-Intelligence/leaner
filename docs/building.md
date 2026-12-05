@@ -170,16 +170,17 @@ Lean's releases reports `library not found for -lBogus`.
   an imported `c` or a declaration named like a namespace of the imports, whose
   `where` clauses can declare one, or turned on a trace class or
   `diagnostics`), so a limit is reached later: elaboration that runs out of
-  heartbeats in Lean can finish in Leaner (`elab/try_heartbeats`). The kernel
-  counts its own steps against the same limit, and Leaner's kernel takes fewer
-  (it reduces an unfolded definition applied to arguments in place, among other
-  shortcuts), so a declaration that Lean's kernel rejects with `(kernel)
-  deterministic timeout` can pass Leaner's. A realization
+  heartbeats in Lean can finish in Leaner (`elab/try_heartbeats`). A realization
   does not count toward the command's recursion depth either, so elaboration
   that reaches `maxRecDepth` in Lean only while computing such function
-  information can finish in Leaner. A realization runs under the limits the
-  imports were read with instead (`maxRecDepth` 512 by default); where it
-  reaches one, the command computes the function information as Lean does.
+  information can finish in Leaner. A realization runs under the `maxRecDepth`
+  the imports were read with instead (512 by default) and Lean's default
+  `maxHeartbeats` (200000), counted from its own start; where it reaches one,
+  the command computes the function information as Lean does. The kernel
+  counts its own steps against `maxHeartbeats`, and Leaner's kernel takes fewer
+  (it reduces an unfolded definition applied to arguments in place, among other
+  shortcuts), so a declaration that Lean's kernel rejects with `(kernel)
+  deterministic timeout` can pass Leaner's.
 - **Internal names.** Leaner's elaborator draws fewer fresh names, so the
   `_uniq.N` names in info trees and in the language server's completion data
   are numbered differently (`elab/info_trees`,
