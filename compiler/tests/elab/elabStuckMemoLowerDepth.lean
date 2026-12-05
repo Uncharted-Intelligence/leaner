@@ -6,7 +6,8 @@ checked runs) compares a problem with its metavariables abstracted, their types 
 abstracts those of the current depth only: above depth 0, a problem can mention one of a lower depth, whose type
 the search reads too and the comparison did not (B244). `S244Typ ?r` with `?r : ?T` of the outer depth is stuck
 while `?T` is unknown, and Lean finds `s244TypInst ?r` once `?T := Nat`; the memo replayed the first attempt. Such
-problems are no longer remembered. -/
+problems are no longer remembered there, and the Meta memo of stuck searches, which the second attempt can reach
+too, keys them with the types of their lower-depth metavariables (B243). -/
 
 class S244Typ (n : Nat) : Prop
 instance s244TypInst (n : Nat) : S244Typ n := ⟨⟩
