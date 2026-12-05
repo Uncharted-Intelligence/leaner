@@ -236,6 +236,8 @@ structure ContextLemmas where
   lemmas : Array (Option AbstractMVarsResult)
   hyps : Option (List Expr)
   work : Nat
+  /-- The context's declarations they were elaborated under (`contextDecls?`). -/
+  decls : Array Expr
 
 /-- The lemma sets of one `solveByElim` run, by the free variables of their local contexts. -/
 abbrev ContextCache := IO.Ref (Array (Array FVarId × ContextLemmas))
@@ -244,16 +246,38 @@ abbrev ContextCache := IO.Ref (Array (Array FVarId × ContextLemmas))
 Lean does, for comparing with it. -/
 builtin_initialize contextCacheDisabled : Bool ← return (← IO.getEnv "LEANER_DISABLE_SOLVE_BY_ELIM_CACHE").isSome
 
-/-- A lemma whose metavariables are all natural is abstracted; a synthetic one keeps its kind only
-when elaborated again. -/
-private def prepareLemma (e : Expr) : MetaM (Option AbstractMVarsResult) := do
+/-- The types and the values of the local context's declarations with the assignments of the moment
+substituted: what elaborating the lemmas and the hypotheses reads of the context besides its free
+variables. `none` when one of them still has a metavariable: the search can assign it, and a restore
+undo the assignment, so the lemmas of such a context are elaborated at every goal, as Lean does. Not
+charged: Lean does not compute it. -/
+private def contextDecls? : MetaM (Option (Array Expr)) := withoutHeartbeats do
+  let mctx ← getMCtx
+  let mut decls := #[]
+  for d in ← getLCtx do
+    let type := (instantiateMVarsCore mctx d.type).1
+    if type.hasMVar then return none
+    decls := decls.push type
+    if let some value := d.value? then
+      let value := (instantiateMVarsCore mctx value).1
+      if value.hasMVar then return none
+      decls := decls.push value
+  return some decls
+
+/-- A lemma whose metavariables are all natural and were all created by its elaboration (none of them
+declared in `before`, the metavariable context it was elaborated from) is abstracted. A synthetic one
+keeps its kind only when elaborated again, and one that was there before, such as a goal named by
+`?x`, stays the one metavariable it is and keeps the assignment of the moment, so such a lemma is
+elaborated at every goal. -/
+private def prepareLemma (before : MetavarContext) (e : Expr) : MetaM (Option AbstractMVarsResult) := do
+  if (e.collectMVars {}).result.any before.decls.contains then return none
   let e ← instantiateMVars e
   unless (← (← getMVars e).allM fun m => return (← m.getKind).isNatural) do return none
   return some (← abstractMVars e)
 
 private def prepareContextLemmas (cfg : SolveByElimConfig) (g : MVarId)
-    (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr)) :
-    MetaM ContextLemmas := do
+    (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr))
+    (decls : Array Expr) : MetaM ContextLemmas := do
   let start ← IO.getNumHeartbeats
   let (lemmas, hyps, preparing) ← g.withContext <| Elab.Term.TermElabM.run' do
     let hyps ← ctx cfg
@@ -262,28 +286,34 @@ private def prepareContextLemmas (cfg : SolveByElimConfig) (g : MVarId)
     let mut preparing := (← IO.getNumHeartbeats) - s
     let mut prepared := #[]
     for l in lemmas do
+      let before ← getMCtx
       let e ← l
       let s ← IO.getNumHeartbeats
-      prepared := prepared.push (← prepareLemma e)
+      prepared := prepared.push (← prepareLemma before e)
       preparing := preparing + ((← IO.getNumHeartbeats) - s)
     return (prepared, hyps, preparing)
   -- `work` is what Lean spends at every goal, elaborating the hypotheses and the lemmas, without what
   -- preparing them for reuse adds.
   return { lemmas, hyps := if hyps.any (·.hasMVar) then none else some hyps,
-           work := (← IO.getNumHeartbeats) - start - preparing }
+           work := (← IO.getNumHeartbeats) - start - preparing, decls }
 
 /-- The lemmas and hypotheses to apply at `g`: those prepared for its local context, or prepared
-now. Keyed by the context's free variables, which are unique to their declarations in a run. -/
+now. Keyed by the context's free variables, and kept only while its declarations instantiate to what
+they were prepared under (`contextDecls?`): a free variable can be retyped (`replaceLocalDeclDefEq`),
+and the assignments in the declarations can change. -/
 private def contextLemmas (cache : ContextCache) (cfg : SolveByElimConfig) (g : MVarId)
     (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr)) :
     MetaM (List Expr) := g.withContext do
+  let some decls ← contextDecls? | elabContextLemmas cfg g lemmas ctx
   let start ← IO.getNumHeartbeats
   let key := (← getLCtx).getFVarIds
-  let (prepared, served) ← match (← cache.get).find? (·.1 == key) with
+  let same (p : ContextLemmas) : Bool :=
+    p.decls.size == decls.size && (p.decls.zip decls).all fun (a, b) => a.equal b
+  let (prepared, served) ← match (← cache.get).find? (fun (k, p) => k == key && same p) with
     | some (_, prepared) => pure (prepared, true)
     | none =>
-      let prepared ← prepareContextLemmas cfg g lemmas ctx
-      cache.modify (·.push (key, prepared))
+      let prepared ← prepareContextLemmas cfg g lemmas ctx decls
+      cache.modify fun c => (c.filter (·.1 != key)).push (key, prepared)
       pure (prepared, false)
   let hyps ← match prepared.hyps with
     | some hyps => pure hyps
