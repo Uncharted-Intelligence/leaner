@@ -121,11 +121,12 @@ an answer taken from an earlier search does not fill the candidate's own caches
 the way searching would have. On 240 Mathlib proofs, each counted alone and
 after the others on one worker, nine counts in ten moved by less than 1%, and
 none by more than 10%. With `--no-shared-instances`, the largest change on the
-same proofs was 0.6%: use it when counts should stay as close as possible to a
-fresh worker's. Near a heartbeat limit, such a change can turn a verdict: at
+same proofs was 0.5%: use it when counts should stay as close as possible to a
+fresh worker's. Near a heartbeat limit, such a change can turn a verdict. At
 `--heartbeats 200`, which about half of the 10,000 Mathlib proofs exceed,
-checking them on one worker in their order and in reverse gave different
-verdicts for 21 proofs, and for 1 with `--no-shared-instances`. A charge for
+checking them on one worker in their order and in reverse gave the same
+verdicts, with shared instances and without, and both accepted the same 4,649
+proofs. A charge for
 work taken from elsewhere can also be more than doing the work would cost the
 candidate (`lean` checks a definitional equality again with its other caches
 warm, for about half of the first check). So a candidate, or a `check-proof`
@@ -151,7 +152,12 @@ candidate's, inside a larger unification took what it took while that
 unification's cache of settled checks was warm, which `lean` empties only when
 a unification starts at the top level, so a repeat can be charged much less
 than `lean` spends on it: with shared instances, a candidate can still reach a
-limit later than without.
+limit later than without. Sharing also saves recursion: an answer taken from an
+earlier check skips the nested calls that `lean` makes to find it again, and
+only heartbeats are charged for it, so a candidate that `lean` rejects with
+'maximum recursion depth has been reached' can be accepted with shared
+instances, and is rejected with `--no-shared-instances` as by `lean` (on the
+10,000 Mathlib proofs, sharing changes no verdict).
 What a worker keeps for whichever candidate needs it next costs
 no heartbeats to make, as it costs none to find: the interpreter's copies of
 imported code and constants and the native functions it looked up, the
