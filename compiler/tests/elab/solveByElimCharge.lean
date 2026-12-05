@@ -8,11 +8,11 @@ search stops it too, in plain and in checked runs. Uncharged, the search below t
 of Lean's (1,082,322 against 1,765,472), and a proof that stock Lean rejects at `maxHeartbeats 1600` was
 accepted. -/
 
-/-- Runs `x` with the options of a Leaner checked run (`Lean.Turbo.Check.sharingInstances`); stock Lean
-ignores both. -/
+/-- Runs `x` with the shared instance scope of a Leaner checked run set (`Lean.Turbo.Check.sharingInstances`);
+stock Lean ignores it. -/
 elab "checked " t:tactic : tactic =>
-  withTheReader Core.Context (fun ctx => { ctx with options :=
-      (ctx.options.set `synthInstance.sharedScope (1 : Nat)).set `extraModUses.record false }) do
+  withTheReader Core.Context
+      (fun ctx => { ctx with options := ctx.options.set `synthInstance.sharedScope (1 : Nat) }) do
     evalTactic t
 
 /-- The heartbeats `x` takes; the state is restored afterwards. -/

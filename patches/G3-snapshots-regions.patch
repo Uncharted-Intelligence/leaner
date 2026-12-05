@@ -800,7 +800,7 @@ index ee36b8e..bc5d658 100644
        pure res)
    IO.setNumHeartbeats heartbeats
 diff --git a/src/Lean/ExtraModUses.lean b/src/Lean/ExtraModUses.lean
-index 34069ca..b459ad4 100644
+index 34069ca..958a23e 100644
 --- a/src/Lean/ExtraModUses.lean
 +++ b/src/Lean/ExtraModUses.lean
 @@ -2,6 +2,7 @@
@@ -817,7 +817,7 @@ index 34069ca..b459ad4 100644
  
 +register_builtin_option extraModUses.record : Bool := {
 +  defValue := true
-+  descr := "record the extra import dependencies of the current module for `shake`; a checker that never writes the module can turn this off"
++  descr := "record the extra import dependencies of the current module for `shake`; turned off, a command skips work that Lean does and is charged fewer heartbeats than in Lean"
 +}
 +
  public structure IndirectModUse where

@@ -579,13 +579,13 @@ private def instanceScope? (base : Command.State) : IO (Option Nat) := do
   return some scope
 
 /-- `state` with the options of its current scope set for the runs elaborated in it: the shared
-instance scope `scope?`, if any, the stuck-problem memo, without which a run's stuck instance
-problems are retried in every elaboration round, and no recording of extra module uses. -/
+instance scope `scope?`, if any, and the stuck-problem memo, without which a run's stuck instance
+problems are retried in every elaboration round. A run records the extra module uses that `shake`
+reads, as `lean` does, although no module is written: skipping that work would charge a run fewer
+heartbeats than `lean` charges it. -/
 private def sharingInstances (state : Command.State) (scope? : Option Nat) : Command.State :=
   let scopes := state.scopes.modifyHead fun s =>
     let opts := s.opts.set `synthInstance.stuckMemo true
-    -- Checked runs never write a module, whose imports `shake` would trim.
-    let opts := opts.set `extraModUses.record false
     let opts := match scope? with
       | some scope => (opts.set `synthInstance.sharedDefEqWorkAdmission true).set `synthInstance.sharedScope scope
       | none => opts

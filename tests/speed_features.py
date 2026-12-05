@@ -1126,6 +1126,27 @@ class SpeedFeatures(unittest.TestCase):
             self.assertFalse(got["limit"]["ok"], got["limit"])
             self.assertTrue(any("maximum number of heartbeats" in e for e in got["limit"]["errors"]), got["limit"])
 
+    def test_a_checked_run_records_module_uses_as_lean_does(self):
+        # `lean` records, at each tactic step, rewrite and macro, the modules that a file uses beyond the constants it
+        # names (`extraModUses`, which `shake` reads). Checked runs turned the recording off and were charged nothing
+        # for it, so a candidate was charged 0.2-0.7% less than `lean` charges it (this proof 0.7%), and one just over
+        # its limit in `lean` was accepted (B192a). Now a checked run records as `lean` does: it is charged more than
+        # the same run with the recording turned off.
+        statement = "∀ (a b : Nat), a = b → a + 0 = b * 1"
+        proof = (f"theorem proof : {statement} := by\n  intro a b h\n"
+                 + "  have : a + 0 = a := by simp\n" * 150 + "  simp [h]")
+
+        def charged(cmd, *more):
+            got = batch([dict(request("p", cmd), statement=statement)], "--mode", "pool", "--jobs", "1", "--spares", "0",
+                        *more, env={"LEANER_ROW_HEARTBEATS": "1"})[0]
+            self.assertTrue(got["ok"], got)
+            return got["hb"]
+
+        for more in ((), ("--no-shared-instances",)):
+            recorded = charged(proof, *more)
+            skipped = charged(f"set_option extraModUses.record false in\n{proof}", *more)
+            self.assertGreater(recorded - skipped, recorded // 500, (recorded, skipped, more))
+
     def test_a_memo_answer_is_charged_what_its_attempt_cost(self):
         # With shared instances, the unifier, `mkAppM`, `simp` and `whnf` remember within a candidate the unifications
         # that failed, the applications and rewrites they built and the constants that unfold, and answered a repeat
@@ -1238,9 +1259,13 @@ class SpeedFeatures(unittest.TestCase):
         # functions it resolves for the whole process. The first request to use one paid for it, and a later
         # one found it kept: a proof using an imported table took 19,323 heartbeats alone and 3,054 after
         # another request had used it. What a worker keeps now costs no heartbeats to make either.
+        # Lean's own first uses in a process are paid once too, in `lean` as in a worker (the first `trivial` of a
+        # file costs 58 heartbeats more than the next), so the request before the one measured always runs
+        # `trivial`, and only the table's use differs.
         count = ('open Lean Elab Command in\nelab "hb_count " c:command : command => do\n'
                  '  let h0 ← IO.getNumHeartbeats\n  elabCommand c\n'
                  '  logInfo m!"hb {(← IO.getNumHeartbeats) - h0}"\n')
+        plain = "theorem proof : True := by\n  trivial\n"
         proof = "theorem proof : True := by\n  use_interp_table\n  trivial\n"
         with tempfile.TemporaryDirectory(prefix="leaner-interpreted-") as directory:
             Path(directory, "InterpTable.lean").write_text(
@@ -1262,7 +1287,7 @@ class SpeedFeatures(unittest.TestCase):
                 self.assertTrue(last["ok"], last)
                 return next(int(w.split()[1]) for w in last["warnings"] if w.startswith("hb "))
 
-            alone, after = heartbeats(), heartbeats(proof)
+            alone, after = heartbeats(plain), heartbeats(proof)
             self.assertLess(abs(after - alone), alone / 50, (alone, after))
 
     def test_a_library_searchs_heartbeats_do_not_depend_on_the_searches_before_it(self):

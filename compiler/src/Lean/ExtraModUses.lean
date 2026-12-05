@@ -20,7 +20,7 @@ namespace Lean
 
 register_builtin_option extraModUses.record : Bool := {
   defValue := true
-  descr := "record the extra import dependencies of the current module for `shake`; a checker that never writes the module can turn this off"
+  descr := "record the extra import dependencies of the current module for `shake`; turned off, a command skips work that Lean does and is charged fewer heartbeats than in Lean"
 }
 
 public structure IndirectModUse where
