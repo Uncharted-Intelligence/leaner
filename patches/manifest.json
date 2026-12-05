@@ -69,6 +69,7 @@
     "compiler/tests/elab/kernel_lazy_arguments.lean",
     "compiler/tests/elab/kernel_universe_substitution.lean",
     "compiler/tests/elab/kernel_wide_parameters.lean",
+    "compiler/tests/elab/memoEnvAlias.lean",
     "compiler/tests/elab/mkAppMMemo.lean",
     "compiler/tests/elab/nativeAssignmentTraversal.lean",
     "compiler/tests/elab/processSpawnSharedMemory.lean",

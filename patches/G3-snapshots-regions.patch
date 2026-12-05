@@ -817,7 +817,7 @@ index ee36b8e..bc5d658 100644
        pure res)
    IO.setNumHeartbeats heartbeats
 diff --git a/src/Lean/ExtraModUses.lean b/src/Lean/ExtraModUses.lean
-index 34069ca..958a23e 100644
+index 34069ca..fdd1d8c 100644
 --- a/src/Lean/ExtraModUses.lean
 +++ b/src/Lean/ExtraModUses.lean
 @@ -2,6 +2,7 @@
@@ -840,7 +840,32 @@ index 34069ca..958a23e 100644
  public structure IndirectModUse where
    kind : String
    declName : Name
-@@ -100,6 +106,7 @@ NOTE: Directly recording a module name does not trigger including indirect depen
+@@ -84,13 +90,23 @@ public def copyExtraModUses (src dest : Environment) : Environment := Id.run do
+       env := extraModUses.addEntry env entry
+   env
+ 
++/-- `new`, which recording an extra module use made from `old`, listed as the same environment as `old` for the
++memos of a checked run, keyed by the environment (Leaner, `library/used_constants.cpp`): none of them reads these
++entries, and a recording would otherwise hide what they hold. Returns `new`. -/
++@[extern "lean_turbo_env_alias"]
++private opaque aliasForMemos (old : @& Environment) (new : Environment) : Environment
++
+ def recordExtraModUseCore (mod : Name) (isMeta : Bool) (hint : Name := .anonymous) : m Unit := do
+   let entry := { module := mod, isExported := (← getEnv).isExporting, isMeta }
+   if !(extraModUses.getState (asyncMode := .local) (← getEnv)).contains entry then
+     trace[extraModUses] "recording {if entry.isExported then "public" else "private"} \
+       {if isMeta then "meta" else "regular"} extra mod use {mod}\
+       {if hint.isAnonymous then m!"" else m!" of {hint}"}"
+-    modifyEnv (extraModUses.addEntry · entry)
++    -- The memos' natives are called only in checked runs: the bootstrap compiler interprets this function.
++    if (← getOptions).get `synthInstance.sharedScope (0 : Nat) != 0 then
++      modifyEnv fun env => aliasForMemos env (extraModUses.addEntry env entry)
++    else
++      modifyEnv (extraModUses.addEntry · entry)
+ 
+ /--
+ Records an additional import dependency for the current module, using `Environment.isExporting` as
+@@ -100,6 +116,7 @@ NOTE: Directly recording a module name does not trigger including indirect depen
  `recordIndirectModUse`, prefer `recordExtraModUseFromDecl` instead.
  -/
  public def recordExtraModUse (modName : Name) (isMeta : Bool) : m Unit := do
@@ -848,7 +873,7 @@ index 34069ca..958a23e 100644
    if modName != (← getEnv).mainModule then
      recordExtraModUseCore modName isMeta
  
-@@ -109,6 +116,7 @@ module, using `Environment.isExporting` as the visibility level. If the declarat
+@@ -109,6 +126,7 @@ module, using `Environment.isExporting` as the visibility level. If the declarat
  already `meta`, the module dependency is recorded as a non-`meta` dependency.
  -/
  public def recordExtraModUseFromDecl (declName : Name) (isMeta : Bool) : m Unit := do

@@ -6,6 +6,7 @@ Released under Apache 2.0 license as described in the file LICENSE.
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#include <unordered_map>
 #include <utility>
 #include "runtime/object.h"
 #include "runtime/turbo_compat.h"
@@ -133,6 +134,86 @@ extern "C" LEAN_EXPORT uint8 lean_turbo_shared_guards_match(
     return true;
 }
 
+/* Environments that differ only in the extra module uses recorded for `shake`. A checked run records them as `lean`
+   does (`recordExtraModUseCore`, ExtraModUses.lean), at tactic steps, macros and the end of a `simp` call, and each
+   recording makes a new environment. The memos below key their entries by the environment's address, so a recording
+   hid all they held: milestone 20's checked runs, which began recording, were about 5% slower on the 10k (B211). None
+   of the memos reads these entries, and neither does anything they remember (only `shake` and the recording itself
+   do), so a recording in a checked run lists the environment it makes as an alias of the one it was made from, and
+   the memos key both by the first of them, the canonical one. The table holds a reference to each environment it
+   lists, so that no address in it is reused while it is listed, and it is emptied with the memos. */
+class env_aliases {
+    std::unordered_map<object *, object *> m_canonical;
+    // The environment looked up last, and its canonical one. An environment that is not listed is not held: if its
+    // address is reused, the new environment is not listed either, and listing one clears this.
+    object * m_last = nullptr;
+    object * m_last_canonical = nullptr;
+    uint64_t m_generation = compacted_region_generation();
+    // Another thread unloaded a region: the environments may hold its objects, and are left alone.
+    void abandon_if_regions_freed() {
+        uint64_t generation = compacted_region_generation();
+        if (generation == m_generation) return;
+        m_canonical = std::unordered_map<object *, object *>();
+        m_last = m_last_canonical = nullptr;
+        m_generation = generation;
+    }
+public:
+    ~env_aliases() {
+        if (compacted_region_generation() == m_generation) release();
+    }
+    object * canonical(object * env) {
+        if (m_canonical.empty()) return env;
+        abandon_if_regions_freed();
+        if (env == m_last) return m_last_canonical;
+        auto it = m_canonical.find(env);
+        object * c = it == m_canonical.end() ? env : it->second;
+        m_last = env;
+        m_last_canonical = c;
+        return c;
+    }
+    // Lists `to`, which recording extra module uses made from `from`, with `from`'s canonical environment.
+    void add(object * from, object * to) {
+        abandon_if_regions_freed();
+        if (from == to || m_canonical.find(to) != m_canonical.end()) return;
+        object * c = canonical(from);
+        if (c == from && m_canonical.find(from) == m_canonical.end()) {
+            lean_inc(from);
+            m_canonical.emplace(from, from);
+        }
+        lean_inc(to);
+        m_canonical.emplace(to, c);
+        m_last = m_last_canonical = nullptr;
+    }
+    void release() {
+        abandon_if_regions_freed();
+        for (auto & listed : m_canonical) lean_dec(listed.first);
+        m_canonical.clear();
+        m_last = m_last_canonical = nullptr;
+    }
+};
+MK_THREAD_LOCAL_GET_DEF(env_aliases, get_env_aliases);
+
+// The environment that keys the memos for `env`: `env` itself, unless recordings of extra module uses made it.
+static object * memo_env(object * env) {
+    return get_env_aliases().canonical(env);
+}
+
+static void release_env_aliases() {
+    if (get_env_aliases_tlocal) get_env_aliases_tlocal->release();
+}
+
+/* `to`, which a checked run's recording of an extra module use made from `from`, listed as the same environment for
+   the memos (ExtraModUses.lean). */
+extern "C" LEAN_EXPORT obj_res lean_turbo_env_alias(b_obj_arg from, obj_arg to) {
+    get_env_aliases().add(from, to);
+    return to;
+}
+
+// Whether the memos key the environments `a` and `b` as one.
+extern "C" LEAN_EXPORT uint8_t lean_turbo_same_memo_env(b_obj_arg a, b_obj_arg b) {
+    return a == b || memo_env(a) == memo_env(b);
+}
+
 extern "C" uint8 lean_turbo_env_contains(obj_arg env, obj_arg name);
 
 static bool env_contains(b_obj_arg env, b_obj_arg name) {
@@ -158,11 +239,12 @@ public:
             m_generation = 1;
         }
     }
-    bool contains(object * env, object * n) {
+    // `key` is `env`'s environment for the memos, whose constants are `env`'s.
+    bool contains(object * env, object * key, object * n) {
         entry & item = m_entries[lean_name_hash(n) % CAPACITY];
         if (item.generation == m_generation && lean_name_eq(item.name.raw(), n)) return true;
         if (!env_contains(env, n)) return false;
-        select_env(env);
+        select_env(key);
         item.name = object_ref(n, true);
         item.generation = m_generation;
         return true;
@@ -173,14 +255,15 @@ MK_THREAD_LOCAL_GET_DEF(environment_constant_cache, get_environment_constant_cac
 extern "C" LEAN_EXPORT uint8 lean_turbo_expr_constants_in(b_obj_arg env, b_obj_arg e_) {
     expr const & e = TO_REF(expr, e_);
     auto & cache = get_environment_constant_cache();
-    cache.select_env(env);
-    if (is_const(e)) return cache.contains(env, const_name(e).raw());
+    object * key = memo_env(env);
+    cache.select_env(key);
+    if (is_const(e)) return cache.contains(env, key, const_name(e).raw());
     used_name_set seen;
     bool valid = true;
     for_each(e, [&](expr const & s) {
         if (!valid) return false;
         if (is_const(s) && seen.insert(const_name(s).raw()))
-            valid = cache.contains(env, const_name(s).raw());
+            valid = cache.contains(env, key, const_name(s).raw());
         return valid;
     });
     return valid;
@@ -709,7 +792,7 @@ static void charge_remembered(uint64_t work) {
 extern "C" LEAN_EXPORT obj_res lean_turbo_unfoldable_find(b_obj_arg n, b_obj_arg env, uint64_t setting) {
     if (!g_unfoldable_memo_enabled) return lean_box(0);
     unfoldable_memo & memo = current_unfoldable_memo();
-    unfoldable_memo::entry * e = memo.find(n, env, setting);
+    unfoldable_memo::entry * e = memo.find(n, memo_env(env), setting);
     memo.m_expected = nullptr;
     if (e == nullptr) return lean_box(0);
     if (LEAN_UNLIKELY(g_unfoldable_shadow != nullptr)) { memo.m_expected = e; return lean_box(0); }
@@ -749,10 +832,11 @@ extern "C" LEAN_EXPORT uint8_t lean_turbo_unfoldable_store(b_obj_arg n, b_obj_ar
     object * wrapped = lean_alloc_ctor(1, 1, 0);
     lean_inc(answer);
     lean_ctor_set(wrapped, 0, answer);
+    object * key = memo_env(env);
     lean_inc(n);
-    lean_inc(env);
+    lean_inc(key);
     if (e.m_name != nullptr) { lean_dec(e.m_name); lean_dec(e.m_env); lean_dec(e.m_answer); }
-    e.m_name = n; e.m_env = env; e.m_setting = setting; e.m_answer = wrapped; e.m_work = work;
+    e.m_name = n; e.m_env = key; e.m_setting = setting; e.m_answer = wrapped; e.m_work = work;
     return true;
 }
 
@@ -766,11 +850,12 @@ static void release_run_tables() {
     release_defeq_failure_memo();
     release_shared_terms();
     release_unfoldable_memo();
+    release_env_aliases();
 }
 
 static defeq_failure_memo::key app_memo_key(b_obj_arg t, uint64_t config, uint64_t extra, b_obj_arg insts,
                                             b_obj_arg env, b_obj_arg opts) {
-    return {t, t, config, extra, {lean_box(0), lean_box(0), insts, env, opts}};
+    return {t, t, config, extra, {lean_box(0), lean_box(0), insts, memo_env(env), opts}};
 }
 
 extern "C" LEAN_EXPORT obj_res lean_turbo_app_memo_find(
@@ -798,7 +883,7 @@ extern "C" LEAN_EXPORT uint8_t lean_turbo_app_memo_store(
 
 static defeq_failure_memo::key rewrite_memo_key(b_obj_arg e, b_obj_arg proof, uint64_t config, uint64_t extra,
                                                 b_obj_arg insts, b_obj_arg env, b_obj_arg opts) {
-    return {e, proof, config, extra, {lean_box(0), lean_box(0), insts, env, opts}};
+    return {e, proof, config, extra, {lean_box(0), lean_box(0), insts, memo_env(env), opts}};
 }
 
 extern "C" LEAN_EXPORT obj_res lean_turbo_rewrite_memo_find(
@@ -836,6 +921,7 @@ extern "C" LEAN_EXPORT uint8_t lean_turbo_defeq_failures_release() {
     release_defeq_failure_memo();
     release_shared_terms();
     release_unfoldable_memo();
+    release_env_aliases();
     return true;
 }
 
@@ -844,7 +930,8 @@ extern "C" LEAN_EXPORT uint8_t lean_turbo_defeq_failure_find(
         b_obj_arg mctx, b_obj_arg lctx, b_obj_arg insts, b_obj_arg env, b_obj_arg opts) {
     if (!g_defeq_failure_memo_enabled) return false;
     uint64_t work = 0;
-    if (!get_defeq_failure_memo().find({t, s, config, extra, {mctx, lctx, insts, env, opts}}, work)) return false;
+    if (!get_defeq_failure_memo().find({t, s, config, extra, {mctx, lctx, insts, memo_env(env), opts}}, work))
+        return false;
     charge_remembered(work);
     return true;
 }
@@ -854,7 +941,7 @@ extern "C" LEAN_EXPORT uint8_t lean_turbo_defeq_failure_store(
         b_obj_arg mctx, b_obj_arg lctx, b_obj_arg insts, b_obj_arg env, b_obj_arg opts, uint8_t on_repeat,
         uint64_t work) {
     if (g_defeq_failure_memo_enabled)
-        get_defeq_failure_memo().store({t, s, config, extra, {mctx, lctx, insts, env, opts}}, on_repeat, work);
+        get_defeq_failure_memo().store({t, s, config, extra, {mctx, lctx, insts, memo_env(env), opts}}, on_repeat, work);
     return true;
 }
 

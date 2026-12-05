@@ -796,6 +796,11 @@ private opaque simpMemoFind (t : @& Expr) (config extra : UInt64) (insts : @& Lo
 private opaque simpMemoStore (t : @& Expr) (config extra : UInt64) (insts : @& LocalInstances)
     (env : @& Environment) (opts : @& Options) (value : @& SimpMemo) : BaseIO Bool
 
+/-- Whether the memos key `a` and `b` as one environment: the same object, or two that differ only in the extra
+module uses recorded in a checked run (`recordExtraModUseCore`), which `simp` records at the end of every call. -/
+@[extern "lean_turbo_same_memo_env"]
+private opaque sameMemoEnv (a b : @& Environment) : Bool
+
 /-- The fixed key parts of the table, which `SimpMemo.holds` compares by data instead. -/
 private def simpMemoInsts : LocalInstances := #[]
 private def simpMemoOpts : Options := {}
@@ -820,7 +825,7 @@ private def rememberSimp (e : Expr) (ctx : Simp.Context) (env : Environment) (nu
     (r : Simp.Result) (used : Simp.UsedSimps) (work : Nat) : MetaM Unit := do
   let opts ← getOptions
   if r.expr.hasMVar || (r.proof?.any (·.hasMVar)) || numPostponed != (← getNumPostponed) then return
-  if opts.hasTrace || (unsafe !ptrEq env (← getEnv)) then return
+  if opts.hasTrace || !sameMemoEnv env (← getEnv) then return
   if lctxReads != (← Simp.simpLCtxReadsRef.get) then return
   unless globalLemmasOnly ctx do return
   let mcfg ← read
@@ -853,6 +858,9 @@ private def simpRemembering (e : Expr) (ctx : Simp.Context) (simprocs : Simprocs
     -- heartbeat limit is checked, as `simp` checks it.
     Lean.Turbo.charge memo.work
     checkSystem "simp"
+    -- Its call also records the uses of the lemmas it applies (`recordSimpUses`), which an environment rolled back
+    -- since the first call may not hold.
+    Simp.recordSimpUses { usedTheorems := memo.used }
     return (memo.result, { usedTheorems := memo.used, diag })
   let env ← getEnv
   let numPostponed ← getNumPostponed
