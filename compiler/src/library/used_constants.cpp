@@ -463,12 +463,6 @@ public:
         entry const & e = m_entries[slot(k)];
         return matches(e, k) ? e.m_value : nullptr;
     }
-    /* Whether a key with this fingerprint was seen before, noting it. */
-    bool note_seen(key const & k) {
-        abandon_if_regions_freed();
-        if (m_entries.empty()) m_entries.resize(m_capacity);
-        return seen_before(k);
-    }
     void store_value(key const & k, object * value) {
         store(k, false);
         lean_inc(value);

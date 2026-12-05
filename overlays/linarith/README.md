@@ -180,7 +180,7 @@ without metavariables. An entry applies to the same preprocessor object and an e
 these are the same objects as when it was computed:
 
 - the local declarations the hypothesis and the results depend on, and the assignments of the metavariables
-  those hold (`Lean.Meta.ObjectReads`, as for the memos of `mkAppM` and `simp`);
+  those hold (`Lean.Meta.ObjectReads`, as for the memo of `simp`'s rewrites);
 - the local instances, the options and the environment. Entries of another environment are dropped, so the
   table never outlives the environment it was computed in, and holds at most 65,536 entries.
 
