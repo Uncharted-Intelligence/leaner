@@ -919,7 +919,7 @@ class SpeedFeatures(unittest.TestCase):
                  "theorem proof : True := by\n  have h : Prop := LeakProbe.f 0 ∧ True\n  trivial\n")
         probe = ("open Lean Elab Command in\nrun_cmd do\n"
                  "  let table ← (Term.stuckInstancesRef.get : IO _)\n"
-                 "  let types := table.toList.map fun (_, _, type) => toString type\n"
+                 "  let types := table.toList.map fun (_, attempt) => toString attempt.type\n"
                  "  (throwError m!\"stuck problems: {types}\" : CommandElabM Unit)\n"
                  "theorem proof : True := trivial\n")
         rows = [dict(id="stuck", cmd=stuck, target="proof", statement="True"),
