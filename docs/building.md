@@ -142,11 +142,14 @@ checks again when they name another.
 
 ### How `lean` and `lake` differ from Lean's
 
-Leaner's `lean` accepts and rejects what Lean's does, except where a file uses or
-declares a name that Leaner adds (**Names** below), but some of what it shows
-along the way differs, and upstream's full test suite says so: on `v4.35.0`,
-4,290 of the 4,296 tests in `compiler/tests`, Leaner's own among them, pass, and
-the other six show these differences.
+Leaner's `lean` accepts and rejects what Lean's does, except in three cases
+below: elaboration that runs out of heartbeats in Lean can finish in Leaner
+(**Heartbeats**), a check of output ordered by internal names can fail
+(**Internal names**), and a file can use or declare a name that Leaner adds
+(**Names**). Some of what it shows along the way differs too, and upstream's
+full test suite says so: on `v4.35.0`, 4,290 of the 4,296 tests in
+`compiler/tests`, Leaner's own among them, pass, and the other six show these
+differences.
 
 - **Heartbeats.** `maxHeartbeats` counts allocations, and Leaner's unifier and
   `instantiateMVars` allocate less, and what Leaner keeps from one command for
@@ -187,7 +190,9 @@ the other six show these differences.
   Lean and accepted by Leaner, and one that declares one of those names is
   rejected by Leaner ('has already been declared') and accepted by Lean.
 - **Profiler.** With `-Dprofiler=true`, import is reported in two parts,
-  `import traversal` and `import finalization`, instead of one `import` line.
+  `import traversal` and `import finalization`, instead of one `import took`
+  line, and the cumulative profile's `import` line keeps only what is left,
+  well under a millisecond.
 
 Build outputs differ in their bytes too: Leaner's `lean` maps each module's
 `.olean` data at other addresses than Lean's, clear of the ranges its memory
