@@ -45,7 +45,7 @@ index 4fc00fa..cb1d7ba 100644
 +
  end Lean
 diff --git a/src/Lean/Compiler/LCNF/Specialize.lean b/src/Lean/Compiler/LCNF/Specialize.lean
-index 6499b80..65e796f 100644
+index 6499b80..70f20ca 100644
 --- a/src/Lean/Compiler/LCNF/Specialize.lean
 +++ b/src/Lean/Compiler/LCNF/Specialize.lean
 @@ -2,6 +2,7 @@
@@ -56,7 +56,7 @@ index 6499b80..65e796f 100644
  -/
  module
  prelude
-@@ -17,20 +18,49 @@ import Init.Omega
+@@ -17,20 +18,66 @@ import Init.Omega
  namespace Lean.Compiler.LCNF
  namespace Specialize
  
@@ -70,7 +70,8 @@ index 6499b80..65e796f 100644
 +/--
 +Specialization cache. The imported entries are indexed on first lookup rather than at import time:
 +indexing them eagerly was the largest single `finalizeImport` cost for `import Lean`, and only
-+compilations that specialize ever consult the cache.
++compilations that specialize ever consult the cache. Making the index costs no heartbeats, as Lean
++makes it at import, before any command counts them (`indexImportedUncounted`).
 +-/
 +public structure Cache where
 +  /-- Index of all imported entries, built by the first lookup. -/
@@ -101,11 +102,27 @@ index 6499b80..65e796f 100644
 +  es.foldl (init := Std.HashMap.emptyWithCapacity size) fun m entries =>
 +    entries.foldl (init := m) fun m e => m.insert e.key e.declName
 +
++private unsafe def indexImportedUncountedUnsafe (es : Array (Array CacheEntry)) : Std.HashMap Expr Name :=
++  unsafeBaseIO do
++    let start ← IO.getNumHeartbeats
++    -- The index is made as `IO.mkRef`'s argument, so before the count is set back.
++    let index ← (← IO.mkRef (indexImported es)).get
++    IO.setNumHeartbeats start
++    return index
++
++/-- `indexImported es`, without counting its allocations as heartbeats: Lean indexes the imported
++entries at import, before any command counts heartbeats, so the command whose lookup makes the index
++here is not charged for it either, and a command's count does not depend on whether a command before
++it looked up the cache. -/
++@[implemented_by indexImportedUncountedUnsafe]
++private def indexImportedUncounted (es : Array (Array CacheEntry)) : Std.HashMap Expr Name :=
++  indexImported es
++
  builtin_initialize specCacheExt : SimplePersistentEnvExtension CacheEntry Cache ←
    registerSimplePersistentEnvExtension {
      addEntryFn    := addEntry
 -    addImportedFn := fun es => (mkStateFromImportedEntries addEntry {} es).switch
-+    addImportedFn := fun es => { imported := Thunk.mk fun _ => indexImported es, current := {} }
++    addImportedFn := fun es => { imported := Thunk.mk fun _ => indexImportedUncounted es, current := {} }
      exportEntriesFnEx? := some fun _ _ entries =>
        { exported := #[], server := #[], «private» := entries.toArray }
      asyncMode     := .sync
@@ -840,7 +857,7 @@ index 34069ca..958a23e 100644
    if let some mod := env.getModuleIdxFor? declName |>.bind (env.header.modules[·]?) then
      -- If the declaration itself is already `meta`, no need to mark the import.
 diff --git a/src/Lean/Parser/Extension.lean b/src/Lean/Parser/Extension.lean
-index c981ad0..4eb962a 100644
+index c981ad0..7e20abc 100644
 --- a/src/Lean/Parser/Extension.lean
 +++ b/src/Lean/Parser/Extension.lean
 @@ -2,6 +2,7 @@
@@ -874,7 +891,7 @@ index c981ad0..4eb962a 100644
    deriving Inhabited
  
  inductive Entry where
-@@ -337,13 +354,83 @@ builtin_initialize
+@@ -337,13 +354,87 @@ builtin_initialize
        runParserAttributeHooks Name.anonymous decl (builtin := false)
    }
  
@@ -914,13 +931,17 @@ index c981ad0..4eb962a 100644
 +/--
 +Evaluates the parser declaration on first use. Imported parsers are numerous and mostly unused by
 +any given file, and evaluating interpreted parser descriptions eagerly dominated the import cost of
-+large libraries. The parsing tables only need the recorded first tokens.
++large libraries. The parsing tables only need the recorded first tokens. The evaluation costs no
++heartbeats, as Lean evaluates the parser at import, before any command counts them.
 +-/
 +private unsafe def mkLazyParserUnsafe (ctx : ImportM.Context) (categories : ParserCategories)
 +    (declName : Name) (firstTokens : FirstTokens) (tokens : List Token)
 +    (kinds : List SyntaxNodeKind) : Parser :=
 +  let parser : Thunk (Except String Parser) := Thunk.mk fun _ => unsafeBaseIO do
-+    match ← (mkParserOfConstant categories declName ctx).toBaseIO with
++    let start ← IO.getNumHeartbeats
++    let made ← (mkParserOfConstant categories declName ctx).toBaseIO
++    IO.setNumHeartbeats start
++    match made with
 +    | .ok (_, p) => return .ok p
 +    | .error e => return .error s!"failed to initialize parser `{declName}`: {e}"
 +  { info := {
@@ -958,7 +979,7 @@ index c981ad0..4eb962a 100644
  
  builtin_initialize parserExtension : ParserExtension ←
    registerScopedEnvExtension {
-@@ -563,7 +650,12 @@ private def ParserAttribute.add (_attrName : Name) (catName : Name) (declName :
+@@ -563,7 +654,12 @@ private def ParserAttribute.add (_attrName : Name) (catName : Name) (declName :
    let entry := ParserExtension.Entry.parser catName declName leading parser prio
    match addParser categories catName declName leading parser prio with
    | Except.error ex => throwError ex

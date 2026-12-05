@@ -92,6 +92,7 @@
     "compiler/tests/elab/simpMemo.lean",
     "compiler/tests/elab/simpMemoCharge.lean",
     "compiler/tests/elab/solveByElimCharge.lean",
+    "compiler/tests/elab/specializeIndexCharge.lean",
     "compiler/tests/elab/synth1.lean.out.expected",
     "compiler/tests/elab/synthInstanceCandidates.lean",
     "compiler/tests/elab/synthInstanceEmptyGoals.lean",

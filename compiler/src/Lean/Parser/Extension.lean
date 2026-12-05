@@ -390,13 +390,17 @@ def findLazyParserInfo? (env : Environment) (declName : Name) : Option LazyParse
 /--
 Evaluates the parser declaration on first use. Imported parsers are numerous and mostly unused by
 any given file, and evaluating interpreted parser descriptions eagerly dominated the import cost of
-large libraries. The parsing tables only need the recorded first tokens.
+large libraries. The parsing tables only need the recorded first tokens. The evaluation costs no
+heartbeats, as Lean evaluates the parser at import, before any command counts them.
 -/
 private unsafe def mkLazyParserUnsafe (ctx : ImportM.Context) (categories : ParserCategories)
     (declName : Name) (firstTokens : FirstTokens) (tokens : List Token)
     (kinds : List SyntaxNodeKind) : Parser :=
   let parser : Thunk (Except String Parser) := Thunk.mk fun _ => unsafeBaseIO do
-    match ← (mkParserOfConstant categories declName ctx).toBaseIO with
+    let start ← IO.getNumHeartbeats
+    let made ← (mkParserOfConstant categories declName ctx).toBaseIO
+    IO.setNumHeartbeats start
+    match made with
     | .ok (_, p) => return .ok p
     | .error e => return .error s!"failed to initialize parser `{declName}`: {e}"
   { info := {
