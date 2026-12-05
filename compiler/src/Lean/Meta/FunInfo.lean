@@ -271,29 +271,59 @@ Only a constant with universe metavariables, whose `FunInfo` Lean computes in th
     modify fun s => { s with cache := { s.cache with funInfo := s.cache.funInfo.insert key finfo } }
     return finfo
 
-private def indexFVars (fvars : Array Expr) : Std.HashMap FVarId Nat := Id.run do
-  let mut indices : Std.HashMap FVarId Nat := {}
-  for h : i in [:fvars.size] do
-    indices := indices.insert fvars[i].fvarId! i
-  return indices
+@[inline] private def whenHasVar {α} (e : Expr) (deps : α) (k : α → α) : α :=
+  if e.hasFVar then k deps else deps
 
-@[inline] private def findParamIndex (fvars : Array Expr)
-    (indices : Thunk (Std.HashMap FVarId Nat)) (fvarId : FVarId) : Option Nat :=
-  if fvars.size <= 8 then fvars.idxOf? (mkFVar fvarId) else indices.get[fvarId]?
+/-- The indices of the parameters `fvars` that `e` mentions, in increasing order: Lean's traversal, which visits a
+term once per path through it. -/
+private def collectDeps (fvars : Array Expr) (e : Expr) : Array Nat :=
+  let rec visit (e : Expr) (deps : Array Nat) : Array Nat :=
+    match e with
+    | .app f a         => whenHasVar e deps (visit a ∘ visit f)
+    | .forallE _ d b _ => whenHasVar e deps (visit b ∘ visit d)
+    | .lam _ d b _     => whenHasVar e deps (visit b ∘ visit d)
+    | .letE _ t v b _  => whenHasVar e deps (visit b ∘ visit v ∘ visit t)
+    | .proj _ _ e      => visit e deps
+    | .mdata _ e       => visit e deps
+    | .fvar ..         =>
+      match fvars.idxOf? e with
+      | none   => deps
+      | some i => if deps.contains i then deps else deps.push i
+    | _ => deps
+  let deps := visit e #[]
+  deps.qsort (fun i j => i < j)
 
-private def collectDeps (fvars : Array Expr) (indices : Thunk (Std.HashMap FVarId Nat))
-    (e : Expr) : Array Nat := Id.run do
-  if !e.hasFVar then return #[]
-  if let .fvar fvarId := e then
-    return match findParamIndex fvars indices fvarId with
-      | some i => #[i]
-      | none => #[]
+/-- How many visits of `collectDeps.visit` on `e` are left of `budget`, 0 once it runs out. Allocates nothing. -/
+private partial def visitsLeft (e : Expr) (budget : Nat) : Nat :=
+  if budget == 0 then 0 else
+  match e with
+  | .app f a         => if e.hasFVar then visitsLeft a (visitsLeft f (budget - 1)) else budget - 1
+  | .forallE _ d b _ => if e.hasFVar then visitsLeft b (visitsLeft d (budget - 1)) else budget - 1
+  | .lam _ d b _     => if e.hasFVar then visitsLeft b (visitsLeft d (budget - 1)) else budget - 1
+  | .letE _ t v b _  => if e.hasFVar then visitsLeft b (visitsLeft v (visitsLeft t (budget - 1))) else budget - 1
+  | .proj _ _ e      => visitsLeft e (budget - 1)
+  | .mdata _ e       => visitsLeft e (budget - 1)
+  | _                => budget - 1
+
+/-- `collectDeps` by the free variables of `e`, each read once. -/
+private def collectDepsOnce (fvars : Array Expr) (e : Expr) : BaseIO (Array Nat) := do
   let used := collectFVars {} e
   let mut deps := #[]
   for fvarId in used.fvarIds do
-    if let some i := findParamIndex fvars indices fvarId then
+    if let some i := fvars.idxOf? (mkFVar fvarId) then
       deps := deps.push i
   return deps.qsort (· < ·)
+
+/-- `collectDeps`, as Lean computes it and charges it, on a term that its traversal visits at most 4096 times. A term
+whose subterms are shared is visited once per path, exponentially often in how deeply the sharing nests (65,654
+heartbeats for a 16-fold nest of `Nat.add` in Lean, funInfoDependencies.lean), so beyond that budget each free variable
+is read once instead (`collectDepsOnce`), outside the heartbeat count, which then counts less than Lean's. Counting
+the visits first allocates nothing, so the cost of the common case is Lean's (B273). -/
+@[inline] private def collectDepsCounted (fvars : Array Expr) (e : Expr) : MetaM (Array Nat) :=
+  if visitsLeft e 4096 != 0 then
+    return collectDeps fvars e
+  else
+    withoutHeartbeatsIO (collectDepsOnce fvars e)
 
 /-- Update `hasFwdDeps` fields using new `backDeps` -/
 private def updateHasFwdDeps (pinfo : Array ParamInfo) (backDeps : Array Nat) : Array ParamInfo :=
@@ -307,12 +337,11 @@ private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
     withAtLeastTransparency TransparencyMode.default do
       forallBoundedTelescope fnType maxArgs? fun fvars type => do
         let mut paramInfo := #[]
-        let fvarIndices := Thunk.mk fun _ => indexFVars fvars
         let mut higherOrderOutParams : FVarIdSet := {}
         for h : i in *...fvars.size do
           let fvar := fvars[i]
           let decl ← getFVarLocalDecl fvar
-          let backDeps := collectDeps fvars fvarIndices decl.type
+          let backDeps ← collectDepsCounted fvars decl.type
           let dependsOnHigherOrderOutParam :=
             !higherOrderOutParams.isEmpty
             && Option.isSome (decl.type.find? fun e => e.isFVar && higherOrderOutParams.contains e.fvarId!)
@@ -360,7 +389,7 @@ private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
                       if (← whnf (← inferType arg)).isForall then
                         paramInfo := paramInfo.modify idx fun info => { info with higherOrderOutParam := true }
                         higherOrderOutParams := higherOrderOutParams.insert arg.fvarId!
-        let resultDeps := collectDeps fvars fvarIndices type
+        let resultDeps ← collectDepsCounted fvars type
         paramInfo := updateHasFwdDeps paramInfo resultDeps
         return { resultDeps, paramInfo }
 
