@@ -11,6 +11,7 @@ public import Lean.Meta.Coe
 public import Lean.Util.CollectLevelMVars
 public import Lean.Linter.Deprecated
 import Lean.Elab.DeprecatedSyntax
+import Lean.Meta.UnificationHint
 public import Lean.Elab.Attributes
 public import Lean.Elab.Level
 public import Lean.Elab.PreDefinition.TerminationHint
@@ -1219,10 +1220,28 @@ Returns whether `className` has a `deriving` handler installed.
 def hasDerivingHandler (className : Name) : IO Bool := do
   return (← derivableRef.get).contains className
 
-/-- Instance problems whose last attempt was stuck, by metavariable id: the metavariable context
-depth and the instantiated type of that attempt, and the heartbeats it took. One bounded table per
+/-- An instance problem's attempt that got stuck (`stuckUnchanged`): what the search read besides the
+local declarations, and the heartbeats it took. -/
+structure StuckAttempt where
+  /-- The metavariable context's depth. -/
+  depth : Nat
+  /-- The instantiated type. -/
+  type : Expr
+  /-- `type` with its metavariables abstracted, their types included (`stuckClosure`). -/
+  closure : Expr
+  /-- The environment, held so that the states `sameInstanceStates` compares keep their addresses. -/
+  env : Environment
+  opts : Options
+  configKey : UInt64
+  /-- The `synthPending` depth: a search nested in a unification's `synthPending` may not solve what an
+  outer one solves. -/
+  synthPendingDepth : Nat
+  univApprox : Bool
+  heartbeats : Nat
+
+/-- Instance problems whose last attempt was stuck, by metavariable id. One bounded table per
 process, used with `synthInstance.stuckMemo`. -/
-builtin_initialize stuckInstancesRef : IO.Ref (MVarIdMap (Nat × Expr × Nat)) ← IO.mkRef {}
+builtin_initialize stuckInstancesRef : IO.Ref (MVarIdMap StuckAttempt) ← IO.mkRef {}
 
 /-- The free variables of `e` appended to `acc`, each once. -/
 private partial def fvarsOf (e : Expr) (acc : Array FVarId) : Array FVarId :=
@@ -1254,31 +1273,73 @@ private def dependenciesWithoutMVars (decl : MetavarDecl) (type : Expr) : TermEl
     if let some v := dValue? then todo := fvarsOf v todo
   return true
 
+/-- `type` with its metavariables abstracted, their types included, which a search reads too: a
+metavariable's type can be assigned between two attempts while the type mentioning it stays the same.
+It draws no names and keeps no compressed assignments, so that the memo leaves Lean's work as it is. -/
+private def stuckClosure (type : Expr) : TermElabM Expr := do
+  unless type.hasMVar do return type
+  let ngen ← getNGen
+  let mctx ← getMCtx
+  let a ← abstractMVars type
+  setNGen ngen
+  setMCtx mctx
+  return a.expr
+
+/-- Whether a search in `env` reads the same instances, reducibility settings, classes and unification
+hints as one in `old`: the states a shared instance scope guards, which `open … in`, `classical` and
+`addInstance` change. -/
+private def sameInstanceStates (old env : Environment) : Bool :=
+  Meta.stateAddr old == Meta.stateAddr env ||
+    (Meta.sharedSynthInstanceGuards.all fun g => g old == g env) &&
+      Meta.stateAddr (Meta.unificationHintExtension.getState old) ==
+        Meta.stateAddr (Meta.unificationHintExtension.getState env)
+
+/-- The options, the configuration key, the `synthPending` depth and the universe approximation mode
+under which `synthInstance.stuckMemo` remembers and skips attempts; `none` where it does neither: with
+the option off, with traces or diagnostics, which a skip would leave out, or where what unfolds has no
+key (zeta-delta tracking, a custom unfolding predicate). -/
+private def stuckMemoContext? : TermElabM (Option (Options × UInt64 × Nat × Bool)) := do
+  let opts ← getOptions
+  unless synthInstance.stuckMemo.get opts do return none
+  if opts.hasTrace || (← isDiagnosticsEnabled) then return none
+  let ctx ← readThe Meta.Context
+  if ctx.trackZetaDelta || !ctx.zetaDeltaSet.isEmpty || ctx.hasCustomCanUnfoldPredicate then return none
+  return some (opts, ctx.configKey, ctx.synthPendingDepth, ctx.univApprox)
+
 /-- With `synthInstance.stuckMemo`, whether `instMVar : type` was already stuck at this depth with
 this very type, so that attempting it again cannot help.
 
 Every round of `synthesizeSyntheticMVars` retries each pending instance problem; in a long arithmetic
 expression every numeral's `OfNat ?α n` is attempted again and again while nothing it depends on has
 changed. A search gets stuck when it would have to assign a metavariable of an outer depth, which no
-local declaration it reads can spare it while none of them mentions a metavariable; the outcome is
-then a function of the instantiated type and the depth alone, so `rememberStuck` records such
-attempts and this skips their repetitions. Metavariable ids are only unique within a run, but a stale
-entry with the same type and depth describes an attempt that would be stuck as well.
+local declaration it reads can spare it while none of them mentions a metavariable. Its outcome then
+depends on the instantiated type and the depth, and on what else the search reads: the types of the
+type's metavariables (`stuckClosure`), the instances, reducibility settings, classes and unification
+hints of the environment, which `open … in` changes for a part of a term (`sameInstanceStates`), and
+the options, the configuration and the `synthPending` depth. `rememberStuck` records such attempts with all of these, and this
+skips a repetition only where all of them are the same. Metavariable ids are only unique within a run,
+but a stale entry with all of these the same describes an attempt that would be stuck as well.
 
 Lean attempts the problem again, so a skip returns the heartbeats that the recorded attempt took, for
-the caller to charge: the memo saves time, not heartbeats. -/
-private def stuckUnchanged (instMVar : MVarId) (type : Expr) : TermElabM (Option Nat) := do
-  unless synthInstance.stuckMemo.get (← getOptions) do return none
-  let some (depth, prev, heartbeats) := (← stuckInstancesRef.get).get? instMVar | return none
-  unless depth == (← getMCtx).depth && prev == type do return none
-  if ← dependenciesWithoutMVars (← instMVar.getDecl) type then return some heartbeats else return none
+the caller to charge: the memo saves time, not heartbeats. Looking up and recording are not charged. -/
+private def stuckUnchanged (instMVar : MVarId) (type : Expr) : TermElabM (Option Nat) := Meta.withoutHeartbeats do
+  let some (opts, configKey, synthPendingDepth, univApprox) ← stuckMemoContext? | return none
+  let some s := (← stuckInstancesRef.get).get? instMVar | return none
+  unless s.depth == (← getMCtx).depth && s.configKey == configKey && s.synthPendingDepth == synthPendingDepth &&
+    s.univApprox == univApprox && s.type.equal type do return none
+  unless Meta.stateAddr s.opts == Meta.stateAddr opts || s.opts == opts do return none
+  unless sameInstanceStates s.env (← getEnv) do return none
+  unless (← stuckClosure type).equal s.closure do return none
+  if ← dependenciesWithoutMVars (← instMVar.getDecl) type then return some s.heartbeats else return none
 
-private def rememberStuck (instMVar : MVarId) (type : Expr) (heartbeats : Nat) : TermElabM Unit := do
-  unless synthInstance.stuckMemo.get (← getOptions) do return
+private def rememberStuck (instMVar : MVarId) (type : Expr) (heartbeats : Nat) : TermElabM Unit := Meta.withoutHeartbeats do
+  let some (opts, configKey, synthPendingDepth, univApprox) ← stuckMemoContext? | return
   unless ← dependenciesWithoutMVars (← instMVar.getDecl) type do return
-  let depth := (← getMCtx).depth
+  let attempt : StuckAttempt :=
+    { depth := (← getMCtx).depth, type, closure := ← stuckClosure type, env := ← getEnv, opts, configKey,
+      synthPendingDepth, univApprox, heartbeats }
   stuckInstancesRef.modify fun m =>
-    (if m.size < 4096 then m else {}).insert instMVar (depth, type, heartbeats)
+    (if m.size < 4096 then m else {}).insert instMVar attempt
 
 /--
   Try to synthesize metavariable using type class resolution.

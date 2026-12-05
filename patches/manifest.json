@@ -39,6 +39,7 @@
     "compiler/tests/elab/import_table_layout.lean",
     "compiler/tests/elab/import_table_reuse.lean",
     "compiler/tests/elab/instanceMemoLocalDecls.lean",
+    "compiler/tests/elab/elabStuckMemoInputs.lean",
     "compiler/tests/elab/sharedKeyBinderInfo.lean",
     "compiler/tests/elab/funInfoMissCharge.lean",
     "compiler/tests/elab/instanceMemoSideEffects.lean",
