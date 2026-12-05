@@ -2518,6 +2518,8 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
 def isLevelDefEq (u v : Level) : MetaM Bool :=
   checkpointDefEq (mayPostpone := true) <| Meta.isLevelDefEqAux u v
 
+/-- Whether a failure of `t =?= s` is remembered in this state. A remembered failure is charged the heartbeats it took
+(as a recorded charge, `Lean.Turbo.charge`), as `lean` checks the unification again. -/
 @[extern "lean_turbo_defeq_failure_find"]
 private opaque defEqFailureFind (t s : @& Expr) (config extra : UInt64) (mctx : @& MetavarContext)
     (lctx : @& LocalContext) (insts : @& LocalInstances) (env : @& Environment) (opts : @& Options) : BaseIO Bool
@@ -2525,7 +2527,7 @@ private opaque defEqFailureFind (t s : @& Expr) (config extra : UInt64) (mctx : 
 @[extern "lean_turbo_defeq_failure_store"]
 private opaque defEqFailureStore (t s : @& Expr) (config extra : UInt64) (mctx : @& MetavarContext)
     (lctx : @& LocalContext) (insts : @& LocalInstances) (env : @& Environment) (opts : @& Options)
-    (onRepeat : Bool) : BaseIO Bool
+    (onRepeat : Bool) (work : UInt64) : BaseIO Bool
 
 /-- Releases this thread's remembered failures. They hold objects of the run that made them, and no other
 run has these objects to find them with. -/
@@ -2579,16 +2581,18 @@ def DefEqFailureKey.find (key : DefEqFailureKey) (t s : Expr) : BaseIO Bool :=
 
 /-- Remembers a failure in a checked run: one that took work, and left the state as it found it, as a hit
 will. The options of a trace or of diagnostics, which hits would not report to, are never remembered.
-With `onRepeat`, the table takes it only when it is seen again. -/
+With `onRepeat`, the table takes it only when it is seen again. The table keeps `work`, the heartbeats the failure took,
+which a check that finds it is charged. -/
 def DefEqFailureKey.note (key : DefEqFailureKey) (t s : Expr) (numPostponed work minWork : Nat)
     (onRepeat := false) : MetaM Unit := do
   unless work >= minWork && numPostponed == (← getNumPostponed) do return
   unless key.opts.get `synthInstance.sharedScope (0 : Nat) != 0 && !key.opts.hasTrace && !(← isDiagnosticsEnabled) do return
   unless sameFailureState key.mctx (← getMCtx) && sameFailureState key.env (← getEnv) do return
   discard <| defEqFailureStore t s key.config key.extra key.mctx key.lctx key.insts key.env key.opts onRepeat
+    work.toUInt64
 
 /-- Whether a failure of `t =?= s` is remembered in this state, without building a key: metaprograms pose
-millions of these. -/
+millions of these. A remembered failure is charged what it took. -/
 private def remembersDefEqFailure (t s : Expr) : MetaM Bool := do
   let ctx ← read
   unless ctx.keepsDefEqFailures do return false
@@ -2599,7 +2603,10 @@ def isExprDefEq (t s : Expr) : MetaM Bool := do
   -- The memo's natives are read only in checked runs: the bootstrap compiler interprets this function.
   let checked := (← getOptions).get `synthInstance.sharedScope (0 : Nat) != 0
   if checked then
-    if ← remembersDefEqFailure t s then return false
+    if ← remembersDefEqFailure t s then
+      -- Charged what the failure took: the heartbeat limit is checked, as checking the unification again checks it.
+      checkSystem "isDefEq"
+      return false
   let start ← IO.getNumHeartbeats
   let result ← withReader (fun ctx => { ctx with defEqCtx? := some { lhs := t, rhs := s, lctx := ctx.lctx, localInstances := ctx.localInstances } }) do
     /-

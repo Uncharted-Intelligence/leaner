@@ -661,11 +661,17 @@ LEAN_EXPORT lean_obj_res lean_turbo_set_tactic_base(uint64_t n) { g_turbo_tactic
    as a shared instance answer charged what its search cost where it was found, or a reused snapshot what its
    elaboration cost. While the checker elaborates a candidate (`Lean.Turbo.setChargeLog`), the thread doing it keeps
    each charge with its heartbeat count before it, so that a heartbeat limit's overflow (`lean_turbo_note_overflow`)
-   can tell whether the work alone reaches the limit. Past `LEAN_TURBO_CHARGE_LOG_MAX` charges, or when the log cannot
+   can tell whether the work alone reaches the limit. Past `LEAN_TURBO_CHARGE_LOG_MAX` entries, or when the log cannot
    grow, every overflow counts as the charges' doing: the checker then elaborates the candidate again, doing the work,
-   which is the safe side. Other threads, and plain `lean`, never turn the log on. */
+   which is the safe side. Other threads, and plain `lean`, never turn the log on.
+   Memo answers charge often and little (`library/used_constants.cpp`), so charges made within
+   `LEAN_TURBO_CHARGE_SPAN` heartbeats of the first of them, the count never going back in between, share an entry:
+   `first` and `last` are the counts before the first and the last of them, `amount` their sum. An overflow counts an
+   entry as made in its scope if its last charge was, so a scope that began inside an entry's span also counts the
+   entry's charges made before it began: more re-elaboration, never less. */
 #define LEAN_TURBO_CHARGE_LOG_MAX ((size_t)1 << 20)
-typedef struct { uint64_t at; uint64_t amount; } lean_turbo_charge_entry;
+#define LEAN_TURBO_CHARGE_SPAN ((uint64_t)4096)
+typedef struct { uint64_t first; uint64_t last; uint64_t amount; } lean_turbo_charge_entry;
 static _Thread_local uint8_t g_turbo_charge_on = 0;
 static _Thread_local uint8_t g_turbo_charge_full = 0;
 static _Thread_local uint8_t g_turbo_charge_overflow = 0;
@@ -692,6 +698,14 @@ LEAN_EXPORT uint8_t lean_turbo_set_charge_log(uint8_t on) {
 /* A charge of `amount` heartbeats, made when the thread's count was `at`. */
 LEAN_EXPORT lean_obj_res lean_turbo_note_charge(uint64_t at, uint64_t amount) {
   if (!g_turbo_charge_on || g_turbo_charge_full || amount == 0) return lean_box(0);
+  if (g_turbo_charges_n > 0) {
+    lean_turbo_charge_entry * entry = &g_turbo_charges[g_turbo_charges_n - 1];
+    if (at >= entry->last && at - entry->first <= LEAN_TURBO_CHARGE_SPAN) {
+      entry->last = at;
+      entry->amount += amount;
+      return lean_box(0);
+    }
+  }
   if (g_turbo_charges_n == g_turbo_charges_cap) {
     size_t cap = g_turbo_charges_cap == 0 ? 256 : 2 * g_turbo_charges_cap;
     lean_turbo_charge_entry * grown = cap <= LEAN_TURBO_CHARGE_LOG_MAX
@@ -700,7 +714,8 @@ LEAN_EXPORT lean_obj_res lean_turbo_note_charge(uint64_t at, uint64_t amount) {
     g_turbo_charges = grown;
     g_turbo_charges_cap = cap;
   }
-  g_turbo_charges[g_turbo_charges_n].at = at;
+  g_turbo_charges[g_turbo_charges_n].first = at;
+  g_turbo_charges[g_turbo_charges_n].last = at;
   g_turbo_charges[g_turbo_charges_n].amount = amount;
   g_turbo_charges_n++;
   return lean_box(0);
@@ -712,7 +727,7 @@ LEAN_EXPORT lean_obj_res lean_turbo_note_overflow(uint64_t init, uint64_t now, u
   if (!g_turbo_charge_on) return lean_box(0);
   uint64_t charged = 0;
   for (size_t i = 0; i < g_turbo_charges_n; i++)
-    if (g_turbo_charges[i].at >= init) charged += g_turbo_charges[i].amount;
+    if (g_turbo_charges[i].last >= init) charged += g_turbo_charges[i].amount;
   uint64_t spent = now > init ? now - init : 0;
   uint64_t work = spent > charged ? spent - charged : 0;
   if (g_turbo_charge_full || work <= max) g_turbo_charge_overflow = 1;

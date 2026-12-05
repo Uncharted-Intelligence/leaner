@@ -2704,6 +2704,8 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
         if let some (result, heartbeats) ← withoutHeartbeatsIO slot.find? then
           trace[Meta.isDefEq.cache] "shared {result} for {t} =?= {s}"
           Lean.Turbo.charge heartbeats
+          -- The check it stands for checks the heartbeat limit as it goes, so the charge is checked too.
+          checkSystem "isDefEq"
           cacheResult k result
           return result
       -- Where a shared result can stand in for the check, what only the check's path does is not charged.
@@ -2711,6 +2713,9 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
       let failureKey? ← if t.approxDepth >= 8 || s.approxDepth >= 8 then unshared defEqFailureKey? else pure none
       if let some key := failureKey? then
         if ← key.find t s then
+          -- Charged what the failure took (`key.find`): the heartbeat limit is checked, as checking
+          -- the unification again checks it.
+          checkSystem "isDefEq"
           cacheResult k false
           return false
       -- A first observation may build its key afterward only when mutable key inputs stayed fixed.

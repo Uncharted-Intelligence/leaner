@@ -1111,6 +1111,64 @@ class SpeedFeatures(unittest.TestCase):
             self.assertFalse(got["limit"]["ok"], got["limit"])
             self.assertTrue(any("maximum number of heartbeats" in e for e in got["limit"]["errors"]), got["limit"])
 
+    def test_a_memo_answer_is_charged_what_its_attempt_cost(self):
+        # With shared instances, the unifier, `mkAppM`, `simp` and `whnf` remember within a candidate the unifications
+        # that failed, the applications and rewrites they built and the constants that unfold, and answered a repeat
+        # for no heartbeats, where `lean` takes the step again: the `defeq` row below was charged 6.0M with sharing,
+        # 15.2M with its memo off and 16.0M without sharing, the `simp` row 0.57M and 0.85M, and such rows were
+        # accepted at limits that `lean` (v4.33.0-v4.35.0) and `--no-shared-instances` reject. Now a repeat is charged
+        # what the attempt it repeats took, so turning a memo off changes a candidate's count little, and the limit is
+        # checked right after the charge: Lean checks a limit only as it goes, not at the end of a command, so a run of
+        # answers that ended the `defeq` probe passed a limit that the attempts would have stopped at.
+        probe = ('open Lean Elab Command Meta in\nelab "probe_{name} " n:num k:num : command => liftTermElabM do\n'
+                 '  let nat := mkConst ``Nat\n  withLocalDeclD `x nat fun x => do\n'
+                 '    for _ in [0:k.getNat] do\n      for i in [0:n.getNat] do\n        {step}\n'
+                 '{limit}probe_{name} {n} {k}\ntheorem proof : True := trivial')
+        length = ("mkApp2 (mkConst ``List.length [levelZero]) nat "
+                  "(mkApp3 (mkConst ``List.replicate [levelZero]) nat (mkRawNatLit 12) x)")
+        have = "  have _h{} : (List.replicate 30 (0 : Nat)).length + 0 * 7 + (List.range 12).length = 42 := by simp\n"
+        simp = "theorem proof : True := by\n" + "".join(have.format(i) for i in range(10)) + "  trivial"
+        # Each probe's rounds outweigh its definition (about 0.5M), which no limit below applies to.
+        probes = {"defeq": dict(n=200, k=6, step=f"discard <| isDefEq ({length}) (mkRawNatLit (100 + i))"),
+                  "appm": dict(n=1000, k=30, step="discard <| mkAppM ``Prod.mk #[x, mkRawNatLit i]")}
+
+        def text(name, limit=""):
+            # `limit` goes right before the row's heavy command.
+            return limit + simp if name == "simp" else probe.format(name=name, limit=limit, **probes[name])
+
+        rows = {name: text(name) for name in ("defeq", "appm", "simp")}
+        memos = {"defeq": "LEANER_DISABLE_DEFEQ_FAILURE_MEMO", "appm": "LEANER_DISABLE_APP_MEMO",
+                 "simp": "LEANER_DISABLE_REWRITE_MEMO", "unfold": "LEANER_DISABLE_UNFOLDABLE_MEMO"}
+
+        def run(env, *more):
+            got = {r["id"]: r for r in batch([request(name, text) for name, text in rows.items()],
+                                             "--mode", "pool", "--jobs", "1", "--spares", "0", *more,
+                                             env={"LEANER_ROW_HEARTBEATS": "1", **env})}
+            for name in rows:
+                self.assertTrue(got[name]["ok"], (name, got[name]))
+            return {name: got[name]["hb"] for name in rows}
+
+        shared = run({})
+        alone = run({}, "--no-shared-instances")
+        for memo, switch in memos.items():
+            without = run({switch: "1"})
+            for name in rows:
+                # The memo of the row's own step answers most of it, and each row asks `whnf` for constants.
+                with self.subTest(memo=memo, row=name):
+                    self.assertGreaterEqual(shared[name], without[name] * 95 // 100, (shared[name], without[name]))
+        for name in rows:
+            with self.subTest(row=name):
+                self.assertGreaterEqual(shared[name], alone[name] * 90 // 100, (shared[name], alone[name]))
+        # At a limit 20% below a row's count without sharing, both modes reject it, as `lean` does.
+        limited = {name: text(name, f"set_option maxHeartbeats {alone[name] * 80 // 100_000} in\n") for name in rows}
+        for more in ((), ("--no-shared-instances",)):
+            got = {r["id"]: r for r in batch([request(name, text) for name, text in limited.items()],
+                                              "--mode", "pool", "--jobs", "1", "--spares", "0", *more)}
+            for name in rows:
+                with self.subTest(row=name, more=more):
+                    self.assertFalse(got[name]["ok"], got[name])
+                    self.assertTrue(any("maximum number of heartbeats" in e for e in got[name]["errors"]), got[name])
+
     def test_a_requests_heartbeats_do_not_depend_on_the_requests_before_it(self):
         # Requests on one worker share instance answers, and `maxHeartbeats` limits what a command allocates. A
         # shared answer skipped its search and the search's heartbeats, and keying, finding and keeping answers

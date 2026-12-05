@@ -53,17 +53,26 @@ def readOnlyFailure : MetaM Bool := do
     let (t, s) := stepTerms m
     isDefEq t s
 
-def withWork (x : CoreM Bool) : CoreM (Bool × Nat) := do
+/-- Runs `x` with this thread's log of recorded charges on, and returns its result, the heartbeats it counted, and
+whether its work alone was at most `max`. A remembered failure is charged what its attempt cost (`Lean.Turbo.charge`),
+so that the count stays about what `lean` counts while the work is not done again; the work alone is the count less
+the charges, and an overflow noted at the limit `max` sets the log's flag when the work alone is within it. -/
+def withWork (max : Nat) (x : CoreM Bool) : CoreM (Bool × Nat × Bool) := do
+  discard <| Lean.Turbo.setChargeLog true
   let start ← IO.getNumHeartbeats
   let r ← x
-  return (r, (← IO.getNumHeartbeats) - start)
+  let count := (← IO.getNumHeartbeats) - start
+  Lean.Turbo.noteOverflow start (start + count) max
+  return (r, count, ← Lean.Turbo.setChargeLog false)
 
-/- Only checked runs remember, and they do far less work. -/
+/- Only checked runs remember: they do far less work, and are charged about the count of doing it. -/
 #eval show CoreM Unit from do
-  let (plainResult, plainWork) ← withWork readOnlyFailure.run'
-  let (checkedResult, checkedWork) ← withWork (runChecked readOnlyFailure)
+  let (plainResult, plainCount, _) ← withWork 0 readOnlyFailure.run'
+  let (checkedResult, checkedCount, lessWork) ← withWork (plainCount / 4) (runChecked readOnlyFailure)
   unless !plainResult && !checkedResult do throwError "the terms must not unify"
-  unless checkedWork * 4 < plainWork do throwError "expected far less work: {checkedWork} against {plainWork}"
+  unless lessWork do throwError "expected far less work: more than a quarter of {plainCount} without the charges"
+  unless checkedCount * 10 ≥ plainCount * 9 do
+    throwError "expected about the count of doing the work: {checkedCount} against {plainCount}"
 
 /-- The same terms after a metavariable they reach only through a let value is assigned. -/
 def otherMetavariableContext : MetaM Unit := do

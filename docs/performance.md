@@ -139,13 +139,18 @@ is charged) is in practice elaborated twice, the second time at the cost of
 doing the work. That second elaboration must end before the request's deadline
 and the worker's `--timeout`, with a margin, and when it cannot, the first
 one's rejection stands. Trusted headers and statements, and the blocks of
-`--block-helpers`, are not elaborated again. The other way round, with shared
-instances, the unifier, `simp` and `mkAppM` remember within a candidate the
-unifications that failed, the rewrites and applications they built and the
-constants that unfold, and answer a repeat without charging it, and
-`--no-shared-instances` turns these memos off too: a candidate can be charged
-less with sharing than without it, and then reaches a limit later, as Leaner's
-unifier does against `lean` ([building](building.md#how-lean-and-lake-differ-from-leans)).
+`--block-helpers`, are not elaborated again. With shared instances, the
+unifier, `simp` and `mkAppM` also remember within a candidate the unifications
+that failed, the rewrites and applications they built and the constants that
+unfold (`--no-shared-instances` turns these memos off too). A repeat is charged
+what the attempt it repeats took, as `lean` makes the attempt again, and where
+the attempt checks the limit as it goes, the limit is checked right after the
+charge. A failure remembered, or a unification answered from an earlier
+candidate's, inside a larger unification took what it took while that
+unification's cache of settled checks was warm, which `lean` empties only when
+a unification starts at the top level, so a repeat can be charged much less
+than `lean` spends on it: with shared instances, a candidate can still reach a
+limit later than without.
 What a worker keeps for whichever candidate needs it next costs
 no heartbeats to make, as it costs none to find: the interpreter's copies of
 imported code and constants and the native functions it looked up, the

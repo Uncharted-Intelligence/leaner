@@ -155,16 +155,26 @@ def checkSmartUnfolding : CoreM Unit := do
 
 #eval checkSmartUnfolding
 
-/-- Asking again takes less work than asking. -/
+/-- Asking again takes less work than asking, and is charged about what asking cost: a remembered answer is charged
+what its attempt cost (`Lean.Turbo.charge`), so that the count stays about what `lean` counts. `withWork` runs `x` with
+this thread's log of recorded charges on, and returns the heartbeats it counted and whether its work alone, the count
+less the charges, was at most `max`: an overflow noted at the limit `max` sets the log's flag when the work alone is
+within it. -/
 def checkWork : CoreM Unit := do
   let names := (← getEnv).constants.fold (init := #[]) fun acc n _ => if acc.size < 2000 then acc.push n else acc
-  let work (x : MetaM Unit) : MetaM Nat := do
+  let withWork (max : Nat) (x : MetaM Unit) : MetaM (Nat × Bool) := do
+    discard <| Lean.Turbo.setChargeLog true
     let start ← IO.getNumHeartbeats
     x
-    return (← IO.getNumHeartbeats) - start
-  let (first, again) ← runChecked do
+    let count := (← IO.getNumHeartbeats) - start
+    Lean.Turbo.noteOverflow start (start + count) max
+    return (count, ← Lean.Turbo.setChargeLog false)
+  let (first, again, lessWork) ← runChecked do
     let ask := names.forM fun n => discard <| getUnfoldableConst? n
-    return (← work ask, ← work ask)
-  unless again * 2 < first do throwError "asking again took {again} against {first}"
+    let (first, _) ← withWork 0 ask
+    let (again, lessWork) ← withWork (first / 2) ask
+    return (first, again, lessWork)
+  unless lessWork do throwError "asking again took more than half of {first} without the charges"
+  unless again * 10 ≥ first * 9 do throwError "asking again was charged {again} against {first}"
 
 #eval checkWork
