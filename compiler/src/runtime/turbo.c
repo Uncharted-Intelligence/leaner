@@ -760,11 +760,34 @@ LEAN_EXPORT lean_obj_res lean_turbo_install_cancel_handler(lean_obj_arg w) {
   return lean_io_result_mk_ok(lean_box(0));
 }
 
-/* Before a request: a signal meant for the previous one must not stop this one. */
+/* The signals by which a worker is stopped go back to Leaner: SIGUSR1 to the cancellation handler, SIGALRM (the
+   wall-clock backstop that `lean_turbo_set_limits` arms) to the default, which ends the process, and SIGXCPU to the
+   handler that ends it without a core. A request's code can watch a signal with libuv (`Std.Async`'s signals, in a
+   multi-threaded worker), which takes the signal over while it watches and leaves it at the default when it stops:
+   a cancellation of a later request then ended the worker. */
+static void lean_turbo_own_signals(void) {
+  struct sigaction action;
+  memset(&action, 0, sizeof(action));
+  sigemptyset(&action.sa_mask);
+  action.sa_handler = lean_turbo_on_cancel;
+  action.sa_flags = SA_RESTART;
+  sigaction(SIGUSR1, &action, NULL);
+  action.sa_handler = SIG_DFL;
+  action.sa_flags = 0;
+  sigaction(SIGALRM, &action, NULL);
+#ifdef SIGXCPU
+  action.sa_handler = lean_turbo_on_xcpu;
+  sigaction(SIGXCPU, &action, NULL);
+#endif
+}
+
+/* Between requests: a signal meant for the previous one must not stop this one, and the worker's signals are its own
+   again. */
 LEAN_EXPORT lean_obj_res lean_turbo_cancel_reset(lean_obj_arg w) {
   (void)w;
   g_turbo_cancel = 0;
   g_turbo_deadline_hit = 0;
+  if (g_turbo_armed) lean_turbo_own_signals();
   return lean_io_result_mk_ok(lean_box(0));
 }
 

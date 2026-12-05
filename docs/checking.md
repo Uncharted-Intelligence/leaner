@@ -289,7 +289,10 @@ resident checker's. Whole files (`--files`, which `leaner check` uses for
 code and libuv's loop on its own thread, as in `lean`, unless `--strict` is
 given. What a file leaves running on the loop, such as a timer, a socket or a
 signal watcher, stays with the worker for the files it checks next, as its tasks
-do. Such a request is a whole file
+do. A signal watcher takes its signal over while it watches, and one for
+`SIGUSR1`, `SIGALRM` or `SIGXCPU`, the signals by which a worker is canceled and
+held to `--timeout`, keeps them from stopping the check; the worker takes them
+back after each request. Such a request is a whole file
 (`id`, `cmd`), whose header the worker reads as `lean` does. It is checked in the
 pool's environment, so a file with a header (`module`, `prelude` or an `import`)
 must have the pool's, the one that `--imports` or `--header-file` gave it, with

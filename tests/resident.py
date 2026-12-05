@@ -326,6 +326,23 @@ class BatchTests(unittest.TestCase):
         result = multi.send(request(timer))
         self.assertTrue(result["ok"], result)
 
+    def test_a_signal_watcher_leaves_the_worker_cancelable(self):
+        # A multi-threaded worker's candidate can watch a signal with libuv, which takes the signal over while it
+        # watches and leaves it at the default once it stops: the SIGUSR1 by which the supervisor stops an overlong
+        # check then ended the worker, and the supervisor replaced it. The worker takes its signals back between
+        # requests.
+        watch = ("#eval show IO Unit from do\n  let signal ← Std.Internal.UV.Signal.mk 10 false\n"
+                 "  discard signal.next\n  signal.stop\n\ntheorem t : True := by trivial")
+        busy = ("theorem t : True := by\n  run_tac do\n    let mut i := 0\n"
+                "    while i < 200000000 do\n      Lean.Core.checkSystem \"busy\"\n      i := i + 1\n  trivial")
+        server = Resident("--imports", "Lean,Std.Internal.UV.Signal", "--timeout-ms", "500", "--mt-worker")
+        self.addCleanup(server.close)
+        watched = server.send(request(watch))
+        self.assertTrue(watched["ok"], watched)
+        result = server.send(request(busy))
+        self.assertEqual((result["ok"], result["status"]), (False, "canceled"), result)
+        self.assertEqual(result["worker_pid"], watched["worker_pid"], "the worker was replaced")
+
     def test_crash_recovers(self):
         result = self.check(request(
             "run_cmd do Lean.Elab.Command.liftIO (IO.Process.exit (α := Unit) 42)\ntheorem t : True := by trivial"
