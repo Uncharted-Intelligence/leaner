@@ -16,6 +16,7 @@ public import Lean.Meta.Tactic.Constructor
 public import Lean.Meta.Tactic.Repeat
 public import Lean.Meta.Tactic.Symm
 public import Lean.Elab.Term
+import Lean.Util.CollectLevelMVars
 
 public section
 
@@ -229,8 +230,9 @@ def elabContextLemmas (cfg : SolveByElimConfig) (g : MVarId)
 What `solveByElim` applies at the goals of one local context, elaborated once rather than at every
 node of the search: each lemma with its metavariables abstracted, to be opened at a goal with fresh
 ones as a new elaboration would create them, or `none` for a lemma that has to be elaborated at
-every goal, the hypotheses when they mention no metavariable, and the heartbeats elaborating them took,
-which a goal served from them is charged, as Lean elaborates them at every goal.
+every goal (`prepareLemma`, `keepsEffects`), the hypotheses when they mention no metavariable and
+gathering them left the state as it was, and the heartbeats elaborating them took, which a goal served
+from them is charged, as Lean elaborates them at every goal.
 -/
 structure ContextLemmas where
   lemmas : Array (Option AbstractMVarsResult)
@@ -264,37 +266,103 @@ private def contextDecls? : MetaM (Option (Array Expr)) := withoutHeartbeats do
       decls := decls.push value
   return some decls
 
+/-- Whether `e`, with the assignments of the moment, mentions a metavariable or a universe metavariable that
+`before` declares, itself or through the type or the delayed assignment of a metavariable it mentions, as
+`abstractMVars` visits them: the elaboration of `(baz _ : Q ?w)` gives `baz ?b` with `?b := ?w`. Reads the
+assignments without compressing them, and is not charged: Lean does not compute it. -/
+private partial def mentionsOlderMVars (before : MetavarContext) (todo : List Expr) (seen : MVarIdSet) : MetaM Bool := do
+  match todo with
+  | [] => return false
+  | e :: todo =>
+    let e := (instantiateMVarsCore (← getMCtx) e).1
+    if e.hasLevelMVar && (collectLevelMVars {} e).result.any (before.findLevelDepth? · |>.isSome) then return true
+    let mut todo := todo
+    let mut seen := seen
+    for m in (e.collectMVars {}).result do
+      if before.decls.contains m then return true
+      unless seen.contains m do
+        seen := seen.insert m
+        todo := (← m.getType) :: todo
+        if let some d ← getDelayedMVarAssignment? m then todo := mkMVar d.mvarIdPending :: todo
+    mentionsOlderMVars before todo seen
+
 /-- A lemma whose metavariables are all natural and were all created by its elaboration (none of them
-declared in `before`, the metavariable context it was elaborated from) is abstracted. A synthetic one
-keeps its kind only when elaborated again, and one that was there before, such as a goal named by
-`?x`, stays the one metavariable it is and keeps the assignment of the moment, so such a lemma is
-elaborated at every goal. -/
+declared in `before`, the metavariable context it was elaborated from, once its assignments are
+substituted) is abstracted. A synthetic one keeps its kind only when elaborated again, and one that was
+there before, such as a goal named by `?x`, stays the one metavariable it is and keeps the assignment of
+the moment, so such a lemma is elaborated at every goal. -/
 private def prepareLemma (before : MetavarContext) (e : Expr) : MetaM (Option AbstractMVarsResult) := do
-  if (e.collectMVars {}).result.any before.decls.contains then return none
+  if ← withoutHeartbeats (mentionsOlderMVars before [e] {}) then return none
   let e ← instantiateMVars e
   unless (← (← getMVars e).allM fun m => return (← m.getKind).isNatural) do return none
   return some (← abstractMVars e)
+
+/-- What elaborating lemmas can leave besides their terms, which a restore takes back
+(`Core.SavedState.restore`, `Meta.SavedState.restore`): the environment (a `match` adds its matcher), the
+messages (a deprecation warning), the info trees, the snapshot tasks, and the Meta state's postponed universe
+constraints and zeta-delta set. -/
+private structure ElabEffects where
+  env : Environment
+  messages : MessageLog
+  infoState : Elab.InfoState
+  snapshotTasks : Array (Language.SnapshotTask Language.SnapshotTree)
+  postponed : PersistentArray PostponedEntry
+  zetaDeltaFVarIds : FVarIdSet
+
+private def elabEffects : MetaM ElabEffects := do
+  let core ← getThe Core.State
+  let s ← get
+  return { env := core.env, messages := core.messages, infoState := core.infoState,
+           snapshotTasks := core.snapshotTasks, postponed := s.postponed, zetaDeltaFVarIds := s.zetaDeltaFVarIds }
+
+private unsafe def sameEffectObjectsUnsafe (a b : @& ElabEffects) : Bool :=
+  ptrEq a.env b.env && ptrEq a.messages b.messages && ptrEq a.infoState b.infoState &&
+    ptrEq a.snapshotTasks b.snapshotTasks && ptrEq a.postponed b.postponed && ptrEq a.zetaDeltaFVarIds b.zetaDeltaFVarIds
+
+@[implemented_by sameEffectObjectsUnsafe]
+private def sameEffectObjects (_a _b : @& ElabEffects) : Bool := false
+
+/-- Whether the memos key `a` and `b` as one environment (Leaner, `library/used_constants.cpp`): the same
+object, or two that differ only in the extra module uses recorded in a checked run, which only `shake` reads. -/
+@[extern "lean_turbo_same_memo_env"]
+private opaque sameMemoEnv (a b : @& Environment) : Bool
+
+/-- Whether an elaboration that started at `before` left the state as it was, but for its terms and the
+metavariables they hold. One that did not is done at every goal, as Lean does: a search that fails is
+undone (`<|>` restores the state), and a goal served from the cache after that, in the `exfalso` retry or a
+library search's next candidate, would lack what the restore took back. In a checked run an extra module
+use recorded meanwhile does not count. The options are read first: the bootstrap compiler interprets this
+file, and has none of the memo's natives. Not charged: Lean does not compute it. -/
+private def keepsEffects (before : ElabEffects) : MetaM Bool := withoutHeartbeats do
+  let now ← elabEffects
+  if sameEffectObjects before now then return true
+  unless (← getOptions).get `synthInstance.sharedScope (0 : Nat) != 0 do return false
+  return sameEffectObjects { before with env := now.env } now && sameMemoEnv before.env now.env
 
 private def prepareContextLemmas (cfg : SolveByElimConfig) (g : MVarId)
     (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr))
     (decls : Array Expr) : MetaM ContextLemmas := do
   let start ← IO.getNumHeartbeats
   let (lemmas, hyps, preparing) ← g.withContext <| Elab.Term.TermElabM.run' do
+    let effects ← withoutHeartbeats elabEffects
     let hyps ← ctx cfg
+    let hypsKept ← keepsEffects effects
     let s ← IO.getNumHeartbeats
     let hyps ← hyps.mapM instantiateMVars
     let mut preparing := (← IO.getNumHeartbeats) - s
     let mut prepared := #[]
     for l in lemmas do
       let before ← getMCtx
+      let effects ← withoutHeartbeats elabEffects
       let e ← l
+      let kept ← keepsEffects effects
       let s ← IO.getNumHeartbeats
-      prepared := prepared.push (← prepareLemma before e)
+      prepared := prepared.push (← if kept then prepareLemma before e else pure none)
       preparing := preparing + ((← IO.getNumHeartbeats) - s)
-    return (prepared, hyps, preparing)
+    return (prepared, (if hypsKept then some hyps else none), preparing)
   -- `work` is what Lean spends at every goal, elaborating the hypotheses and the lemmas, without what
   -- preparing them for reuse adds.
-  return { lemmas, hyps := if hyps.any (·.hasMVar) then none else some hyps,
+  return { lemmas, hyps := hyps.bind fun hyps => if hyps.any (·.hasMVar) then none else some hyps,
            work := (← IO.getNumHeartbeats) - start - preparing, decls }
 
 /-- The lemmas and hypotheses to apply at `g`: those prepared for its local context, or prepared
