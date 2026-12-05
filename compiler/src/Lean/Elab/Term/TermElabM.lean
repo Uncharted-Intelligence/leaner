@@ -1295,9 +1295,11 @@ private def stuckClosure (type : Expr) : TermElabM Expr := do
 
 /-- Whether a search in `env` reads the same instances, reducibility settings, classes and unification
 hints as one in `old`: the states a shared instance scope guards, which `open … in`, `classical` and
-`addInstance` change. -/
+`addInstance` change, in the same scope of a module: its public scope (`Environment.isExporting`) does not
+see private instances, with every state the same. -/
 private def sameInstanceStates (old env : Environment) : Bool :=
   Meta.stateAddr old == Meta.stateAddr env ||
+    old.isExporting == env.isExporting &&
     (Meta.sharedSynthInstanceGuards.all fun g => g old == g env) &&
       Meta.stateAddr (Meta.unificationHintExtension.getState old) ==
         Meta.stateAddr (Meta.unificationHintExtension.getState env)
@@ -1323,8 +1325,8 @@ changed. A search gets stuck when it would have to assign a metavariable of an o
 local declaration it reads can spare it while none of them mentions a metavariable. Its outcome then
 depends on the instantiated type and the depth, and on what else the search reads: the types of the
 type's metavariables (`stuckClosure`), the instances, reducibility settings, classes and unification
-hints of the environment, which `open … in` changes for a part of a term (`sameInstanceStates`), and
-the options, the configuration and the `synthPending` depth. `rememberStuck` records such attempts with all of these, and this
+hints of the environment, which `open … in` changes for a part of a term, and the scope of a module
+(`sameInstanceStates`), and the options, the configuration and the `synthPending` depth. `rememberStuck` records such attempts with all of these, and this
 skips a repetition only where all of them are the same. Metavariable ids are only unique within a run,
 but a stale entry with all of these the same describes an attempt that would be stuck as well.
 

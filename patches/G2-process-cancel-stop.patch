@@ -1054,7 +1054,7 @@ index e551319..68cc7cd 100644
      else
        throw ex
 diff --git a/src/Lean/Elab/Term/TermElabM.lean b/src/Lean/Elab/Term/TermElabM.lean
-index 3239909..ce13b13 100644
+index 3239909..0912f85 100644
 --- a/src/Lean/Elab/Term/TermElabM.lean
 +++ b/src/Lean/Elab/Term/TermElabM.lean
 @@ -2,6 +2,7 @@
@@ -1082,7 +1082,7 @@ index 3239909..ce13b13 100644
    try
      withSaveInfoContext x
    finally
-@@ -1218,6 +1220,137 @@ Returns whether `className` has a `deriving` handler installed.
+@@ -1218,6 +1220,139 @@ Returns whether `className` has a `deriving` handler installed.
  def hasDerivingHandler (className : Name) : IO Bool := do
    return (← derivableRef.get).contains className
  
@@ -1161,9 +1161,11 @@ index 3239909..ce13b13 100644
 +
 +/-- Whether a search in `env` reads the same instances, reducibility settings, classes and unification
 +hints as one in `old`: the states a shared instance scope guards, which `open … in`, `classical` and
-+`addInstance` change. -/
++`addInstance` change, in the same scope of a module: its public scope (`Environment.isExporting`) does not
++see private instances, with every state the same. -/
 +private def sameInstanceStates (old env : Environment) : Bool :=
 +  Meta.stateAddr old == Meta.stateAddr env ||
++    old.isExporting == env.isExporting &&
 +    (Meta.sharedSynthInstanceGuards.all fun g => g old == g env) &&
 +      Meta.stateAddr (Meta.unificationHintExtension.getState old) ==
 +        Meta.stateAddr (Meta.unificationHintExtension.getState env)
@@ -1189,8 +1191,8 @@ index 3239909..ce13b13 100644
 +local declaration it reads can spare it while none of them mentions a metavariable. Its outcome then
 +depends on the instantiated type and the depth, and on what else the search reads: the types of the
 +type's metavariables (`stuckClosure`), the instances, reducibility settings, classes and unification
-+hints of the environment, which `open … in` changes for a part of a term (`sameInstanceStates`), and
-+the options, the configuration and the `synthPending` depth. `rememberStuck` records such attempts with all of these, and this
++hints of the environment, which `open … in` changes for a part of a term, and the scope of a module
++(`sameInstanceStates`), and the options, the configuration and the `synthPending` depth. `rememberStuck` records such attempts with all of these, and this
 +skips a repetition only where all of them are the same. Metavariable ids are only unique within a run,
 +but a stale entry with all of these the same describes an attempt that would be stuck as well.
 +
@@ -1220,7 +1222,7 @@ index 3239909..ce13b13 100644
  /--
    Try to synthesize metavariable using type class resolution.
    This method assumes the local context and local instances of `instMVar` coincide
-@@ -1234,6 +1367,12 @@ def synthesizeInstMVarCore (instMVar : MVarId) (maxResultSize? : Option Nat := n
+@@ -1234,6 +1369,12 @@ def synthesizeInstMVarCore (instMVar : MVarId) (maxResultSize? : Option Nat := n
    let instMVarDecl ← getMVarDecl instMVar
    let type := instMVarDecl.type
    let type ← instantiateMVars type
@@ -1233,7 +1235,7 @@ index 3239909..ce13b13 100644
    let result ← trySynthInstance type maxResultSize?
    match result with
    | LOption.some val =>
-@@ -1271,7 +1410,9 @@ def synthesizeInstMVarCore (instMVar : MVarId) (maxResultSize? : Option Nat := n
+@@ -1271,7 +1412,9 @@ def synthesizeInstMVarCore (instMVar : MVarId) (maxResultSize? : Option Nat := n
        unless (← isDefEq (mkMVar instMVar) val) do
          throwError "failed to assign synthesized type class instance{indentExpr val}{extraErrorMsg}"
      return true
@@ -1244,7 +1246,7 @@ index 3239909..ce13b13 100644
    | .none  =>
      if (← read).ignoreTCFailures then
        return false
-@@ -1358,12 +1499,35 @@ private def mkSyntheticSorryFor (expectedType? : Option Expr) : TermElabM Expr :
+@@ -1358,12 +1501,35 @@ private def mkSyntheticSorryFor (expectedType? : Option Expr) : TermElabM Expr :
      | some expectedType => pure expectedType
    mkLabeledSorry expectedType (synthetic := true) (unique := false)
  
@@ -1280,7 +1282,7 @@ index 3239909..ce13b13 100644
    mkSyntheticSorryFor expectedType?
  
  /-- If `mayPostpone == true`, throw `Exception.postpone`. -/
-@@ -1689,11 +1853,15 @@ private def elabUsingElabFnsAux (s : SavedState) (stx : Syntax) (expectedType? :
+@@ -1689,11 +1855,15 @@ private def elabUsingElabFnsAux (s : SavedState) (stx : Syntax) (expectedType? :
        | _ => throw ex
  
  private def elabUsingElabFns (stx : Syntax) (expectedType? : Option Expr) (catchExPostpone : Bool) : TermElabM Expr := do
