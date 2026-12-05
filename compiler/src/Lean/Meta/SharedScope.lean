@@ -103,6 +103,18 @@ addresses valid. -/
 private builtin_initialize sharedOptionsRef : IO.Ref (Options × Options × Nat × Array Options × Nat) ←
   IO.mkRef ({}, {}, 0, #[{}], 0)
 
+/-- Options that elaboration sets around parts of a command and that nothing a key stands for reads: no instance
+search, unification or reduction. `mkCoe` sets `pp.macroStack` (error messages) around a coercion's search, a
+theorem's body is elaborated with `backward.privateInPublic` (name resolution) set, and a trusted header's `variable`
+commands with `checkVariableBinders` (that command's own check). Keys leave them out, so that the same problem in
+the statement and in the proof, or in a header and in a candidate, is one problem, as it is to Lean's cache, which
+keys no options. -/
+private def keyIrrelevantOptions : List Name := [`pp.macroStack, `backward.privateInPublic, `checkVariableBinders]
+
+/-- `opts` without `keyIrrelevantOptions`. -/
+private def keyOptions (opts : Options) : Options :=
+  keyIrrelevantOptions.foldl (init := opts) fun o k => if o.contains k then o.erase k else o
+
 /-- `sharedCacheOptionsNumbered`'s step on `sharedOptionsRef`'s state: the representative of `opts` and its number,
 and the new state. -/
 private def numberOptions (opts : Options) (state : Options × Options × Nat × Array Options × Nat) :
@@ -110,23 +122,26 @@ private def numberOptions (opts : Options) (state : Options × Options × Nat ×
   let (last, repr, number, reprs, unkept) := state
   if stateAddr last == stateAddr opts then return ((⟨repr⟩, number), state)
   -- Sets of options stay few: runs differ by the options their commands set.
-  let (repr, number, reprs, unkept) := match reprs.findIdx? (· == opts) with
+  let key := keyOptions opts
+  let (repr, number, reprs, unkept) := match reprs.findIdx? (· == key) with
     | some i => (reprs[i]!, i, reprs, unkept)
-    | none => if reprs.size < 64 then (opts, reprs.size, reprs.push opts, unkept)
-      else (opts, 64 + unkept, reprs, unkept + 1)
+    | none => if reprs.size < 64 then (key, reprs.size, reprs.push key, unkept)
+      else (key, 64 + unkept, reprs, unkept + 1)
   return ((⟨repr⟩, number), (opts, repr, number, reprs, unkept))
 
-/-- The options to key shared answers with, an object equal to `opts` and the same for all equal options, and its
-number: its position among the representatives kept, or, once 64 are kept, a new number after theirs each time it is
-asked for anew. Unlike the representative's address, the number is the same in every run of the same requests, so
-the keys made from it (`memoContext?`) and what keeping them allocates are too; and no two representatives get the
-same number while the process lives, where an address is reused once its object is freed. -/
+/-- The options to key shared answers with, an object equal to `opts` but for `keyIrrelevantOptions` and the same
+for all such options, and its number: its position among the representatives kept, or, once 64 are kept, a new
+number after theirs each time it is asked for anew. Unlike the representative's address, the number is the same in
+every run of the same requests, so the keys made from it (`memoContext?`) and what keeping them allocates are too;
+and no two representatives get the same number while the process lives, where an address is reused once its object
+is freed. -/
 def sharedCacheOptionsNumbered (opts : Options) : BaseIO (SharedCacheOptions × Nat) := withoutHeartbeats do
   -- One atomic step (`modifyGet`): threads that number new sets at once (`--warm-contexts` with several jobs,
   -- `--mt-workers`, `--block-helpers`) would otherwise read the same count and give two sets one number.
   sharedOptionsRef.modifyGet (numberOptions opts)
 
-/-- The options to key shared answers with: an object equal to `opts`, the same for all equal options. -/
+/-- The options to key shared answers with: an object equal to `opts` but for `keyIrrelevantOptions`, the same for
+all such options. -/
 def sharedCacheOptions (opts : Options) : BaseIO SharedCacheOptions :=
   return (← sharedCacheOptionsNumbered opts).1
 
