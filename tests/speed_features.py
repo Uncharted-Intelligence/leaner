@@ -1071,6 +1071,21 @@ class SpeedFeatures(unittest.TestCase):
         self.assertLessEqual(abs(shared["charges"]["hb"] - alone["charges"]["hb"]), alone["charges"]["hb"] // 50,
                              (shared["charges"], alone["charges"]))
 
+    def test_a_second_elaboration_is_counted_as_a_first_one_without_sharing(self):
+        # The second elaboration of a candidate rejected only because of recorded charges (see the test above) ran
+        # without candidate snapshots, which a first elaboration makes, as `lean` does. It was counted less than the
+        # same text elaborated first without sharing: here 843 heartbeats (0.35%), on Mathlib's decl_17355 about 1%,
+        # so near a limit it accepted what a first elaboration without sharing, and stock `lean`, reject (five 10k
+        # rows at maxHeartbeats 200). Now it makes its snapshots as a first elaboration does, reusing none.
+        proof = "theorem proof : True := by\n  have h : (List.replicate 150 0).length = 150 := rfl\n  trivial"
+        rows = [request("charges", f"set_option maxHeartbeats 260 in\n{proof}")]
+        common = ("--mode", "pool", "--jobs", "1", "--spares", "0")
+        shared = batch(rows, *common, env={"LEANER_ROW_HEARTBEATS": "1"})[0]
+        alone = batch(rows, *common, "--no-shared-instances", env={"LEANER_ROW_HEARTBEATS": "1"})[0]
+        self.assertIs(shared.get("hb_rechecked"), True, shared)
+        self.assertTrue(shared["ok"] and alone["ok"], (shared, alone))
+        self.assertLessEqual(abs(shared["hb"] - alone["hb"]), alone["hb"] // 500, (shared, alone))
+
     def test_a_second_elaboration_ends_before_the_requests_deadline(self):
         # A candidate rejected at its limit after recorded charges is elaborated again without them (see the test
         # above), which takes as long as doing the work. Here the first elaboration takes a fraction of the deadline,

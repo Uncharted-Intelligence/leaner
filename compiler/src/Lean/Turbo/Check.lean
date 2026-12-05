@@ -1192,8 +1192,9 @@ found, a reused snapshot what its elaboration cost, a stuck instance problem ski
 for work the elaboration does not do here, and can be more than doing it would cost: `lean` checks a definitional
 equality again with its caches warm. An elaboration that is `rejected` after overflowing a heartbeat limit only because
 of such charges, one its own work does not reach (`Lean.Turbo.noteOverflow`), is made again doing that work, with
-`elaborate true` in `withoutSharedScope cs` (without the shared scope and the stuck memo; the caller leaves out
-candidate snapshots), and that one decides. A limit is checked soon after the count passes it, so a charge recorded
+`elaborate true` in `withoutSharedScope cs` (without the shared scope and the stuck memo; the caller gives it an empty
+store of candidate snapshots, so that it reuses no other candidate's elaboration and makes its snapshots as a first
+elaboration does), and that one decides. A limit is checked soon after the count passes it, so a charge recorded
 since the limit started nearly always leaves the work alone within it: in practice, a rejection at a limit after any
 recorded charge is elaborated twice. An accepted elaboration stands, whatever it noted (a typeclass search's own limit,
 overflowed and caught). The second elaboration takes as long as doing the work, and must end before the worker's alarm
@@ -1227,13 +1228,17 @@ private def elaborateDoingTheWork {α : Type} (cs : Command.State) (rejected : �
   if stopped then return (first, spent, false)
   return (again, (← IO.getNumHeartbeats) - hb1, true)
 
-/-- Elaborates the candidate `cmd` in `cs` as `elaborateDoingTheWork` does, with candidate snapshots the first time
-only; returns its run, the heartbeats it was charged, and whether it was elaborated again. A block helper leaves when
-each elaboration is over, before the validation it has no part in (`ParallelBlocks.request`). -/
+/-- Elaborates the candidate `cmd` in `cs` as `elaborateDoingTheWork` does, reusing recent candidates' snapshots
+(`snaps`) the first time only; returns its run, the heartbeats it was charged, and whether it was elaborated again. The
+second time it makes its snapshots in a store of its own, empty, as a first elaboration makes them in `snaps`: without
+any it was counted less than a first elaboration without sharing (0.35% to 1%), and accepted near a limit what that
+one and `lean` reject. A block helper leaves when each elaboration is over, before the validation it has no part in
+(`ParallelBlocks.request`). -/
 private def runCandidate (cs : Command.State) (cmd : String) (rl : Bool) (snaps : CandidateSnaps) :
     IO (Run × Nat × Bool) :=
-  elaborateDoingTheWork cs (fun run => run.error.isSome || run.messages.hasErrors) fun again cs =>
-    ParallelBlocks.request <| runText cs cmd false rl (snaps? := if again then none else some snaps)
+  elaborateDoingTheWork cs (fun run => run.error.isSome || run.messages.hasErrors) fun again cs => do
+    let snaps ← if again then IO.mkRef {} else pure snaps
+    ParallelBlocks.request <| runText cs cmd false rl (snaps? := some snaps)
 
 /-- Check a fresh candidate against a preparation's fixed statement. Candidate declarations are
 independently replayed through the kernel; no candidate state is saved in the preparation. -/

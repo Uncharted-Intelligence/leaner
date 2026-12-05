@@ -131,8 +131,9 @@ candidate (`lean` checks a definitional equality again with its other caches
 warm, for about half of the first check). So a candidate, or a `check-proof`
 term, that is rejected after overflowing a heartbeat limit only because of
 such charges, one that its own work does not reach, is elaborated again
-without shared instances, without candidate snapshots and without skipping
-stuck instance problems, and that elaboration decides. A limit is checked soon
+without shared instances, without reusing another candidate's snapshots and
+without skipping stuck instance problems, and that elaboration, which makes its
+snapshots as a first elaboration does, decides. A limit is checked soon
 after the count passes it, so a rejection at a limit after any recorded charge
 (with `--no-shared-instances` too: a reused snapshot or a skipped stuck problem
 is charged) is in practice elaborated twice, the second time at the cost of
