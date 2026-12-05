@@ -120,6 +120,7 @@
     "compiler/tests/elab/synthInstanceCachedAnswerTrace.lean",
     "compiler/tests/elab/synthInstanceNoInstancesTrace.lean",
     "compiler/tests/elab/omegaAppBuilderTrace.lean",
+    "compiler/tests/elab/rigidAppTrace.lean",
     "compiler/tests/elab/solveByElimWarmCharge.lean",
     "compiler/tests/elab/specializeIndexCharge.lean",
     "compiler/tests/elab/stuckMemoExporting.lean",

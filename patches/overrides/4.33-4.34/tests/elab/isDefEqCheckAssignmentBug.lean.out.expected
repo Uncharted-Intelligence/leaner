@@ -13,7 +13,6 @@
       [Meta.isDefEq] ✅️ Type =?= Type
       [Meta.isDefEq] ✅️ Type ?u =?= Type
 [Meta.isDefEq] ❌️ MonadEvalT MetaM Elab.Command.CommandElabM =?= MonadEvalT ?m ?m
-  [Meta.isDefEq.rigidApp] compare rigid arguments
   [Meta.isDefEq] ✅️ MetaM =?= ?m
     [Meta.isDefEq] MetaM [nonassignable] =?= ?m [assignable]
     [Meta.isDefEq.transparency] raising transparency instances → implicit
@@ -35,7 +34,6 @@
   [Meta.isDefEq.onFailure] ❌️ MonadEvalT MetaM Elab.Command.CommandElabM =?= MonadEvalT ?m ?m
   [Meta.isDefEq.onFailure] ❌️ MonadEvalT MetaM Elab.Command.CommandElabM =?= MonadEvalT ?m ?m
 [Meta.isDefEq] ✅️ MonadEvalT MetaM Elab.Command.CommandElabM =?= MonadEvalT ?m ?m
-  [Meta.isDefEq.rigidApp] compare rigid arguments
   [Meta.isDefEq] ✅️ MetaM =?= ?m
     [Meta.isDefEq] MetaM [nonassignable] =?= ?m [assignable]
     [Meta.isDefEq.transparency] raising transparency instances → implicit
@@ -49,7 +47,6 @@
       [Meta.isDefEq] ✅️ Type =?= Type
       [Meta.isDefEq] ✅️ Type ?u =?= Type
 [Meta.isDefEq] ✅️ MonadEval ?m Elab.Command.CommandElabM =?= MonadEval Elab.TermElabM Elab.Command.CommandElabM
-  [Meta.isDefEq.rigidApp] compare rigid arguments
   [Meta.isDefEq] ✅️ ?m =?= Elab.TermElabM
     [Meta.isDefEq] ?m [assignable] =?= Elab.TermElabM [nonassignable]
     [Meta.isDefEq.transparency] raising transparency instances → implicit
@@ -61,7 +58,6 @@
   [Meta.isDefEq] ?m [assignable] =?= Elab.Command.instMonadEvalTermElabMCommandElabM [nonassignable]
   [Meta.isDefEq.transparency] raising transparency instances → implicit
   [Meta.isDefEq] ✅️ MonadEval ?m Elab.Command.CommandElabM =?= MonadEval Elab.TermElabM Elab.Command.CommandElabM
-    [Meta.isDefEq.rigidApp] compare rigid arguments
     [Meta.isDefEq] ✅️ ?m =?= Elab.TermElabM
       [Meta.isDefEq] ?m [assignable] =?= Elab.TermElabM [nonassignable]
       [Meta.isDefEq] ✅️ Type → Type ?u =?= Type → Type
@@ -69,7 +65,6 @@
         [Meta.isDefEq] ✅️ Type ?u =?= Type
     [Meta.isDefEq] ✅️ Elab.Command.CommandElabM =?= Elab.Command.CommandElabM
 [Meta.isDefEq] ❌️ MonadEvalT MetaM Elab.TermElabM =?= MonadEvalT ?m ?m
-  [Meta.isDefEq.rigidApp] compare rigid arguments
   [Meta.isDefEq] ✅️ MetaM =?= ?m
     [Meta.isDefEq] MetaM [nonassignable] =?= ?m [assignable]
     [Meta.isDefEq.transparency] raising transparency instances → implicit
@@ -88,7 +83,6 @@
   [Meta.isDefEq.onFailure] ❌️ MonadEvalT MetaM Elab.TermElabM =?= MonadEvalT ?m ?m
   [Meta.isDefEq.onFailure] ❌️ MonadEvalT MetaM Elab.TermElabM =?= MonadEvalT ?m ?m
 [Meta.isDefEq] ✅️ MonadEvalT MetaM Elab.TermElabM =?= MonadEvalT ?m ?m
-  [Meta.isDefEq.rigidApp] compare rigid arguments
   [Meta.isDefEq] ✅️ MetaM =?= ?m
     [Meta.isDefEq] MetaM [nonassignable] =?= ?m [assignable]
     [Meta.isDefEq.transparency] raising transparency instances → implicit
@@ -102,7 +96,6 @@
       [Meta.isDefEq] ✅️ Type =?= Type
       [Meta.isDefEq] ✅️ Type ?u =?= Type
 [Meta.isDefEq] ✅️ MonadEval ?m Elab.TermElabM =?= MonadEval ?m ?m
-  [Meta.isDefEq.rigidApp] compare rigid arguments
   [Meta.isDefEq] ✅️ ?m =?= ?m
     [Meta.isDefEq] ?m [assignable] =?= ?m [assignable]
     [Meta.isDefEq.transparency] raising transparency instances → implicit
@@ -119,10 +112,9 @@
   [Meta.isDefEq] ?m [assignable] =?= instMonadEvalOfMonadLift [nonassignable]
   [Meta.isDefEq.transparency] raising transparency instances → implicit
   [Meta.isDefEq] ✅️ MonadEval ?m Elab.TermElabM =?= MonadEval ?m Elab.TermElabM
-    [Meta.isDefEq.rigidApp] compare rigid arguments
     [Meta.isDefEq] ✅️ ?m =?= ?m
+    [Meta.isDefEq] ✅️ Elab.TermElabM =?= Elab.TermElabM
 [Meta.isDefEq] ✅️ MonadLift ?m Elab.TermElabM =?= MonadLift ?m (ReaderT ?m ?m)
-  [Meta.isDefEq.rigidApp] compare rigid arguments
   [Meta.isDefEq] ✅️ ?m =?= ?m
     [Meta.isDefEq] ?m [assignable] =?= ?m [assignable]
     [Meta.isDefEq.transparency] raising transparency instances → implicit
@@ -147,7 +139,6 @@
   [Meta.isDefEq] ✅️ MonadLift ?m
         Elab.TermElabM =?= MonadLift (StateRefT' IO.RealWorld Elab.Term.State MetaM)
         (ReaderT Elab.Term.Context (StateRefT' IO.RealWorld Elab.Term.State MetaM))
-    [Meta.isDefEq.rigidApp] compare rigid arguments
     [Meta.isDefEq] ✅️ ?m =?= StateRefT' IO.RealWorld Elab.Term.State MetaM
       [Meta.isDefEq] ?m [assignable] =?= StateRefT' IO.RealWorld Elab.Term.State MetaM [nonassignable]
       [Meta.isDefEq] ✅️ Type → Type ?u =?= Type → Type
@@ -162,14 +153,13 @@
   [Meta.isDefEq.transparency] raising transparency instances → implicit
   [Meta.isDefEq] ✅️ MonadEval ?m
         Elab.TermElabM =?= MonadEval (StateRefT' IO.RealWorld Elab.Term.State MetaM) Elab.TermElabM
-    [Meta.isDefEq.rigidApp] compare rigid arguments
     [Meta.isDefEq] ✅️ ?m =?= StateRefT' IO.RealWorld Elab.Term.State MetaM
       [Meta.isDefEq] ?m [assignable] =?= StateRefT' IO.RealWorld Elab.Term.State MetaM [nonassignable]
       [Meta.isDefEq] ✅️ Type → Type ?u =?= Type → Type
         [Meta.isDefEq] ✅️ Type =?= Type
         [Meta.isDefEq] ✅️ Type ?u =?= Type
+    [Meta.isDefEq] ✅️ Elab.TermElabM =?= Elab.TermElabM
 [Meta.isDefEq] ❌️ MonadEvalT MetaM (StateRefT' IO.RealWorld Elab.Term.State MetaM) =?= MonadEvalT ?m ?m
-  [Meta.isDefEq.rigidApp] compare rigid arguments
   [Meta.isDefEq] ✅️ MetaM =?= ?m
     [Meta.isDefEq] MetaM [nonassignable] =?= ?m [assignable]
     [Meta.isDefEq.transparency] raising transparency instances → implicit
@@ -200,7 +190,6 @@
   [Meta.isDefEq.onFailure] ❌️ MonadEvalT MetaM
         (StateRefT' IO.RealWorld Elab.Term.State MetaM) =?= MonadEvalT ?m ?m
 [Meta.isDefEq] ✅️ MonadEvalT MetaM (StateRefT' IO.RealWorld Elab.Term.State MetaM) =?= MonadEvalT ?m ?m
-  [Meta.isDefEq.rigidApp] compare rigid arguments
   [Meta.isDefEq] ✅️ MetaM =?= ?m
     [Meta.isDefEq] MetaM [nonassignable] =?= ?m [assignable]
     [Meta.isDefEq.transparency] raising transparency instances → implicit
@@ -214,7 +203,6 @@
       [Meta.isDefEq] ✅️ Type =?= Type
       [Meta.isDefEq] ✅️ Type ?u =?= Type
 [Meta.isDefEq] ✅️ MonadEval ?m (StateRefT' IO.RealWorld Elab.Term.State MetaM) =?= MonadEval ?m ?m
-  [Meta.isDefEq.rigidApp] compare rigid arguments
   [Meta.isDefEq] ✅️ ?m =?= ?m
     [Meta.isDefEq] ?m [assignable] =?= ?m [assignable]
     [Meta.isDefEq.transparency] raising transparency instances → implicit
@@ -233,11 +221,10 @@
   [Meta.isDefEq] ✅️ MonadEval ?m
         (StateRefT' IO.RealWorld Elab.Term.State
           MetaM) =?= MonadEval ?m (StateRefT' IO.RealWorld Elab.Term.State MetaM)
-    [Meta.isDefEq.rigidApp] compare rigid arguments
     [Meta.isDefEq] ✅️ ?m =?= ?m
+    [Meta.isDefEq] ✅️ StateRefT' IO.RealWorld Elab.Term.State MetaM =?= StateRefT' IO.RealWorld Elab.Term.State MetaM
 [Meta.isDefEq] ✅️ MonadLift ?m
       (StateRefT' IO.RealWorld Elab.Term.State MetaM) =?= MonadLift ?m (StateRefT' ?m ?m ?m)
-  [Meta.isDefEq.rigidApp] compare rigid arguments
   [Meta.isDefEq] ✅️ ?m =?= ?m
     [Meta.isDefEq] ?m [assignable] =?= ?m [assignable]
     [Meta.isDefEq.transparency] raising transparency instances → implicit
@@ -263,7 +250,6 @@
   [Meta.isDefEq] ✅️ MonadLift ?m
         (StateRefT' IO.RealWorld Elab.Term.State
           MetaM) =?= MonadLift MetaM (StateRefT' IO.RealWorld Elab.Term.State MetaM)
-    [Meta.isDefEq.rigidApp] compare rigid arguments
     [Meta.isDefEq] ✅️ ?m =?= MetaM
       [Meta.isDefEq] ?m [assignable] =?= MetaM [nonassignable]
       [Meta.isDefEq] ✅️ Type → Type ?u =?= Type → Type
@@ -276,14 +262,13 @@
   [Meta.isDefEq] ✅️ MonadEval ?m
         (StateRefT' IO.RealWorld Elab.Term.State
           MetaM) =?= MonadEval MetaM (StateRefT' IO.RealWorld Elab.Term.State MetaM)
-    [Meta.isDefEq.rigidApp] compare rigid arguments
     [Meta.isDefEq] ✅️ ?m =?= MetaM
       [Meta.isDefEq] ?m [assignable] =?= MetaM [nonassignable]
       [Meta.isDefEq] ✅️ Type → Type ?u =?= Type → Type
         [Meta.isDefEq] ✅️ Type =?= Type
         [Meta.isDefEq] ✅️ Type ?u =?= Type
+    [Meta.isDefEq] ✅️ StateRefT' IO.RealWorld Elab.Term.State MetaM =?= StateRefT' IO.RealWorld Elab.Term.State MetaM
 [Meta.isDefEq] ✅️ MonadEvalT MetaM MetaM =?= MonadEvalT ?m ?m
-  [Meta.isDefEq.rigidApp] compare rigid arguments
   [Meta.isDefEq] ✅️ MetaM =?= ?m
     [Meta.isDefEq] MetaM [nonassignable] =?= ?m [assignable]
     [Meta.isDefEq.transparency] raising transparency instances → implicit
@@ -295,7 +280,7 @@
   [Meta.isDefEq] ?m [assignable] =?= instMonadEvalT MetaM [nonassignable]
   [Meta.isDefEq.transparency] raising transparency instances → implicit
   [Meta.isDefEq] ✅️ MonadEvalT MetaM MetaM =?= MonadEvalT MetaM MetaM
-    [Meta.isDefEq.rigidApp] compare rigid arguments
+    [Meta.isDefEq] ✅️ MetaM =?= MetaM
     [Meta.isDefEq] ✅️ MetaM =?= MetaM
 [Meta.isDefEq] ✅️ ?m =?= instMonadEvalTOfMonadEval MetaM MetaM (StateRefT' IO.RealWorld Elab.Term.State MetaM)
   [Meta.isDefEq] ?m [assignable] =?= instMonadEvalTOfMonadEval MetaM MetaM
@@ -304,14 +289,16 @@
   [Meta.isDefEq] ✅️ MonadEvalT MetaM
         (StateRefT' IO.RealWorld Elab.Term.State
           MetaM) =?= MonadEvalT MetaM (StateRefT' IO.RealWorld Elab.Term.State MetaM)
-    [Meta.isDefEq.rigidApp] compare rigid arguments
+    [Meta.isDefEq] ✅️ MetaM =?= MetaM
+    [Meta.isDefEq] ✅️ StateRefT' IO.RealWorld Elab.Term.State MetaM =?= StateRefT' IO.RealWorld Elab.Term.State MetaM
 [Meta.isDefEq] ✅️ ?m =?= instMonadEvalTOfMonadEval MetaM (StateRefT' IO.RealWorld Elab.Term.State MetaM)
       Elab.TermElabM
   [Meta.isDefEq] ?m [assignable] =?= instMonadEvalTOfMonadEval MetaM (StateRefT' IO.RealWorld Elab.Term.State MetaM)
         Elab.TermElabM [nonassignable]
   [Meta.isDefEq.transparency] raising transparency instances → implicit
   [Meta.isDefEq] ✅️ MonadEvalT MetaM Elab.TermElabM =?= MonadEvalT MetaM Elab.TermElabM
-    [Meta.isDefEq.rigidApp] compare rigid arguments
+    [Meta.isDefEq] ✅️ MetaM =?= MetaM
+    [Meta.isDefEq] ✅️ Elab.TermElabM =?= Elab.TermElabM
 [Meta.isDefEq] ✅️ MonadEvalT MetaM Elab.Command.CommandElabM =?= MonadEvalT MetaM Elab.Command.CommandElabM
 [Meta.isDefEq] ✅️ Unit =?= Unit
 [Meta.isDefEq] ✅️ Elab.Command.CommandElabM Unit =?= ?m

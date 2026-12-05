@@ -193,10 +193,6 @@ Lean's releases reports `library not found for -lBogus`.
 - **Kernel diagnostics.** The unfolding counts that `set_option diagnostics
   true` reports for the kernel differ, because Leaner's kernel takes other
   steps (`elab/structuralNamedF`).
-- **Traces.** Where both sides apply the same inductive type, constructor or
-  axiom, which cannot unfold, `trace.Meta.isDefEq` shows a step
-  `Meta.isDefEq.rigidApp` that compares their arguments, and none of the steps
-  that cannot apply there, such as eta, projections or unfolding.
 - **Tasks.** Lean starts a thread for a task it queues only when no thread is
   idle, and a thread woken for one task counts as idle until it takes it, so
   two tasks queued together while one thread is idle, such as the dependents of

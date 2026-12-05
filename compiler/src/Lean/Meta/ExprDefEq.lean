@@ -2463,7 +2463,8 @@ private builtin_initialize rigidApplicationsEnabled : Bool ←
   return (← IO.getEnv "LEANER_DISABLE_RIGID_APPLICATIONS") != some "1"
 
 private def isExprDefEqExpensive (t : Expr) (s : Expr) : MetaM Bool := do
-  if rigidApplicationsEnabled && t.isApp && s.isApp then
+  -- While a trace is on, Lean's steps, which the trace then shows (B271).
+  if rigidApplicationsEnabled && t.isApp && s.isApp && !(← getOptions).hasTrace then
     let tFn := t.getAppFn
     let sFn := s.getAppFn
     if tFn.isConst && sFn.isConst && tFn.constName! == sFn.constName! then
@@ -2474,7 +2475,6 @@ private def isExprDefEqExpensive (t : Expr) (s : Expr) : MetaM Bool := do
       if rigid then
         -- These heads do not reduce, and two constructors cannot trigger structure eta.
         -- Nat constructors retain their offset-solving path.
-        trace[Meta.isDefEq.rigidApp] "compare rigid arguments"
         if (← isDefEqApp t s) then return true
         return ← isDefEqAppFallback t s
   whenUndefDo (isDefEqEta t s) do
@@ -2764,6 +2764,5 @@ builtin_initialize
   registerTraceClass `Meta.isDefEq.assign.readOnlyMVarWithBiggerLCtx (inherited := true)
   registerTraceClass `Meta.isDefEq.eta.struct
   registerTraceClass `Meta.isDefEq.transparency (inherited := true)
-  registerTraceClass `Meta.isDefEq.rigidApp (inherited := true)
 
 end Lean.Meta

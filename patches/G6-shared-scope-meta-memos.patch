@@ -301,7 +301,7 @@ index 1791b62..eddba47 100644
  /--
    Determines whether two expressions are definitionally equal to each other.
 diff --git a/src/Lean/Meta/ExprDefEq.lean b/src/Lean/Meta/ExprDefEq.lean
-index 3bc3e69..44f398c 100644
+index 3bc3e69..b2d94c0 100644
 --- a/src/Lean/Meta/ExprDefEq.lean
 +++ b/src/Lean/Meta/ExprDefEq.lean
 @@ -2,10 +2,12 @@
@@ -448,7 +448,8 @@ index 3bc3e69..44f398c 100644
 +  return (← IO.getEnv "LEANER_DISABLE_RIGID_APPLICATIONS") != some "1"
 +
  private def isExprDefEqExpensive (t : Expr) (s : Expr) : MetaM Bool := do
-+  if rigidApplicationsEnabled && t.isApp && s.isApp then
++  -- While a trace is on, Lean's steps, which the trace then shows (B271).
++  if rigidApplicationsEnabled && t.isApp && s.isApp && !(← getOptions).hasTrace then
 +    let tFn := t.getAppFn
 +    let sFn := s.getAppFn
 +    if tFn.isConst && sFn.isConst && tFn.constName! == sFn.constName! then
@@ -459,7 +460,6 @@ index 3bc3e69..44f398c 100644
 +      if rigid then
 +        -- These heads do not reduce, and two constructors cannot trigger structure eta.
 +        -- Nat constructors retain their offset-solving path.
-+        trace[Meta.isDefEq.rigidApp] "compare rigid arguments"
 +        if (← isDefEqApp t s) then return true
 +        return ← isDefEqAppFallback t s
    whenUndefDo (isDefEqEta t s) do
@@ -597,13 +597,6 @@ index 3bc3e69..44f398c 100644
        return result
  
  builtin_initialize
-@@ -2581,5 +2764,6 @@ builtin_initialize
-   registerTraceClass `Meta.isDefEq.assign.readOnlyMVarWithBiggerLCtx (inherited := true)
-   registerTraceClass `Meta.isDefEq.eta.struct
-   registerTraceClass `Meta.isDefEq.transparency (inherited := true)
-+  registerTraceClass `Meta.isDefEq.rigidApp (inherited := true)
- 
- end Lean.Meta
 diff --git a/src/Lean/Meta/FunInfo.lean b/src/Lean/Meta/FunInfo.lean
 index 44ee46c..6f4506c 100644
 --- a/src/Lean/Meta/FunInfo.lean
