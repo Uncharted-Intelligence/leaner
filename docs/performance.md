@@ -175,7 +175,13 @@ three Mathlib proofs, each run six times as one file by stock `lean`, varied by
 26 to 105 heartbeats, and `grind`, which keys its tables by the addresses of
 terms, varies more. In two runs of the 10,000 Mathlib proofs on one worker, 318
 of the 330 proofs that use `grind` or `lia` were charged differently, by a
-median of 53 heartbeats, and 118 others by a median of 3.
+median of 53 heartbeats, and 118 others by a median of 3. Two orders of the same
+requests differ for one more reason: `lean` pays some costs once per process,
+the first time a path runs. In one file, stock `lean` charged the first
+`try fail` 22 heartbeats more than the second, and the first `trivial` 58 more.
+A worker pays them in the first request that takes the path, so a request
+after others can be charged less than on a fresh worker, by tens of heartbeats
+for each such path it shares with them.
 
 `--header-cache N` keeps the elaboration of up to N identical trusted headers of
 any kind across different statements; it helps when many statements share one
