@@ -229,14 +229,20 @@ def elabContextLemmas (cfg : SolveByElimConfig) (g : MVarId)
 What `solveByElim` applies at the goals of one local context, elaborated once rather than at every
 node of the search: each lemma with its metavariables abstracted, to be opened at a goal with fresh
 ones as a new elaboration would create them, or `none` for a lemma that has to be elaborated at
-every goal, and the hypotheses when they mention no metavariable.
+every goal, the hypotheses when they mention no metavariable, and the heartbeats elaborating them took,
+which a goal served from them is charged, as Lean elaborates them at every goal.
 -/
 structure ContextLemmas where
   lemmas : Array (Option AbstractMVarsResult)
   hyps : Option (List Expr)
+  work : Nat
 
 /-- The lemma sets of one `solveByElim` run, by the free variables of their local contexts. -/
 abbrev ContextCache := IO.Ref (Array (Array FVarId × ContextLemmas))
+
+/-- Whether `LEANER_DISABLE_SOLVE_BY_ELIM_CACHE` is set: the lemmas are then elaborated at every goal, as
+Lean does, for comparing with it. -/
+builtin_initialize contextCacheDisabled : Bool ← return (← IO.getEnv "LEANER_DISABLE_SOLVE_BY_ELIM_CACHE").isSome
 
 /-- A lemma whose metavariables are all natural is abstracted; a synthetic one keeps its kind only
 when elaborated again. -/
@@ -247,29 +253,50 @@ private def prepareLemma (e : Expr) : MetaM (Option AbstractMVarsResult) := do
 
 private def prepareContextLemmas (cfg : SolveByElimConfig) (g : MVarId)
     (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr)) :
-    MetaM ContextLemmas := g.withContext <| Elab.Term.TermElabM.run' do
-  let hyps ← (← ctx cfg).mapM instantiateMVars
-  let lemmas ← lemmas.toArray.mapM fun l => do prepareLemma (← l)
-  return { lemmas, hyps := if hyps.any (·.hasMVar) then none else some hyps }
+    MetaM ContextLemmas := do
+  let start ← IO.getNumHeartbeats
+  let (lemmas, hyps, preparing) ← g.withContext <| Elab.Term.TermElabM.run' do
+    let hyps ← ctx cfg
+    let s ← IO.getNumHeartbeats
+    let hyps ← hyps.mapM instantiateMVars
+    let mut preparing := (← IO.getNumHeartbeats) - s
+    let mut prepared := #[]
+    for l in lemmas do
+      let e ← l
+      let s ← IO.getNumHeartbeats
+      prepared := prepared.push (← prepareLemma e)
+      preparing := preparing + ((← IO.getNumHeartbeats) - s)
+    return (prepared, hyps, preparing)
+  -- `work` is what Lean spends at every goal, elaborating the hypotheses and the lemmas, without what
+  -- preparing them for reuse adds.
+  return { lemmas, hyps := if hyps.any (·.hasMVar) then none else some hyps,
+           work := (← IO.getNumHeartbeats) - start - preparing }
 
 /-- The lemmas and hypotheses to apply at `g`: those prepared for its local context, or prepared
 now. Keyed by the context's free variables, which are unique to their declarations in a run. -/
 private def contextLemmas (cache : ContextCache) (cfg : SolveByElimConfig) (g : MVarId)
     (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr)) :
     MetaM (List Expr) := g.withContext do
+  let start ← IO.getNumHeartbeats
   let key := (← getLCtx).getFVarIds
-  let prepared ← match (← cache.get).find? (·.1 == key) with
-    | some (_, prepared) => pure prepared
+  let (prepared, served) ← match (← cache.get).find? (·.1 == key) with
+    | some (_, prepared) => pure (prepared, true)
     | none =>
       let prepared ← prepareContextLemmas cfg g lemmas ctx
       cache.modify (·.push (key, prepared))
-      pure prepared
+      pure (prepared, false)
   let hyps ← match prepared.hyps with
     | some hyps => pure hyps
     | none => Elab.Term.TermElabM.run' (ctx cfg)
   let es ← (prepared.lemmas.zip lemmas.toArray).mapM fun
     | (some a, _) => return (← openAbstractMVarsResult a).2.2
     | (none, l) => Elab.Term.TermElabM.run' l
+  if served then
+    -- Lean elaborates the lemmas again at every goal: a goal served from the cache is charged what elaborating
+    -- them took, less what serving them did, and the heartbeat limit is checked, as elaboration checks it.
+    let spent := (← IO.getNumHeartbeats) - start
+    if spent < prepared.work then Lean.Turbo.charge (prepared.work - spent)
+    checkSystem "solve_by_elim"
   return hyps ++ es.toList
 
 /-- `applyLemmas` with the lemma set from `cache`. -/
@@ -301,7 +328,9 @@ def applyFirstLemma (cfg : SolveByElimConfig)
   applyFirst cfg.toApplyConfig cfg.transparency es g
 
 /-- `solveByElim` with the lemma sets of `cache`, which a caller running many searches over one
-local context, such as a library search over its candidates, shares between them. -/
+local context, such as a library search over its candidates, shares between them. A goal served from
+them is charged the heartbeats of the elaboration it skips, so the search saves time, not heartbeats;
+`LEANER_DISABLE_SOLVE_BY_ELIM_CACHE` turns them off. -/
 def solveByElimWith (cache : ContextCache) (cfg : SolveByElimConfig)
     (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr))
     (goals : List MVarId) : MetaM (List MVarId) := do
@@ -320,7 +349,12 @@ def solveByElimWith (cache : ContextCache) (cfg : SolveByElimConfig)
 where
   /-- Run either backtracking search, or repeated application, on the list of goals. -/
   run (cache : ContextCache) (cfg : SolveByElimConfig) : List MVarId → MetaM (List MVarId) :=
-    if cfg.backtracking then
+    if contextCacheDisabled then
+      if cfg.backtracking then
+        backtrack cfg `Meta.Tactic.solveByElim (applyLemmas cfg lemmas ctx)
+      else
+        Lean.Meta.repeat1' (maxIters := cfg.maxDepth) (applyFirstLemma cfg lemmas ctx)
+    else if cfg.backtracking then
       backtrack cfg `Meta.Tactic.solveByElim (applyLemmasCached cache cfg lemmas ctx)
     else
       Lean.Meta.repeat1' (maxIters := cfg.maxDepth) (applyFirstLemmaCached cache cfg lemmas ctx)
