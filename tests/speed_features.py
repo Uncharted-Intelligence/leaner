@@ -3296,6 +3296,10 @@ class CancellationTests(unittest.TestCase):
                     time.sleep(0.3)
                     if i < 3:
                         send(big(i + 1), fast(f"a{i + 1}"))
+                        # The pool queues them before `S` is answered and queued again behind them: `big`'s line is
+                        # long, and `S` queued first ran before `a{i + 1}`, was not stopped again, and the test
+                        # skipped a third of its runs under load (review-c34 F2, B317).
+                        time.sleep(0.5)
                     read_until(f"a{i}")
                     if "S" in verdicts:
                         break
