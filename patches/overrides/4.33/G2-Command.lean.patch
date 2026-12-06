@@ -1,5 +1,5 @@
 diff --git a/src/Lean/Elab/Command.lean b/src/Lean/Elab/Command.lean
-index 112bf06..0f80382 100644
+index 112bf06..7a43846 100644
 --- a/src/Lean/Elab/Command.lean
 +++ b/src/Lean/Elab/Command.lean
 @@ -2,6 +2,7 @@
@@ -115,35 +115,36 @@ index 112bf06..0f80382 100644
      withoutModifyingEnv do
        runLinters stx
        if Parser.isTerminalCommand stx then
-@@ -463,6 +551,13 @@ instance : MonadRecDepth CommandElabM where
+@@ -463,6 +551,14 @@ instance : MonadRecDepth CommandElabM where
  
  builtin_initialize registerTraceClass `Elab.command
  
 +/-- Leaner: whether `lean` hands the command being elaborated no incremental snapshot (`snap?`), as where
 +`internal.cmdlineSnapshots` is on. The checker (`Lean.Turbo`) sets it for each command, to which it may hand a snapshot
-+of its own (candidate snapshots): `elabCommand` then elaborates the commands that a macro expands to (`… in`) one
-+recursion level below the sequence they form, as without a snapshot, rather than one level shallower (B328). Plain
-+`lean` never sets it, and its language server elaborates them as stock Lean's does. -/
++of its own (candidate snapshots): `elabCommand` then elaborates the commands that a macro expands to (`… in`) as
++without a snapshot: one recursion level below the sequence they form, rather than one level shallower (B328), and in
++the macro scope that the sequence gets as a command (B334). Plain `lean` never sets it, and its language server
++elaborates them as stock Lean's does. -/
 +builtin_initialize Turbo.cmdlineRecDepthRef : IO.Ref Bool ← IO.mkRef false
 +
  open Language in
  /-- Snapshot after macro expansion of a command. -/
  structure MacroExpandedSnapshot extends Snapshot where
-@@ -538,6 +633,13 @@ where go := do
+@@ -538,6 +634,13 @@ where go := do
                      { stx? := some cmd, task := cmdPromise.resultD default, cancelTk? }) cmdPromises cmds
                    : MacroExpandedSnapshot
                  }
 +                -- Leaner: without a snapshot, a sequence is elaborated as a command first, one recursion level
-+                -- above its commands (below); the checker does the same where `lean` hands the command no snapshot
-+                -- (`Turbo.cmdlineRecDepthRef`, B328).
++                -- above its commands and in a fresh macro scope (below); the checker does the same where `lean`
++                -- hands the command no snapshot (`Turbo.cmdlineRecDepthRef`, B328, B334).
 +                let asOne := stxNew.isOfKind nullKind && (← Turbo.cmdlineRecDepthRef.get)
 +                let elabCmds (x : CommandElabM Unit) : CommandElabM Unit :=
-+                  if asOne then withLogging <| withRef stxNew <| withIncRecDepth x else x
++                  if asOne then withLogging <| withRef stxNew <| withIncRecDepth <| withFreshMacroScope x else x
 +                elabCmds do
                  -- After the first command whose syntax tree changed, we must disable
                  -- incremental reuse
                  let mut reusedCmds := true
-@@ -629,6 +731,33 @@ private partial def recordUsedSyntaxKinds (stx : Syntax) : CommandElabM Unit :=
+@@ -629,6 +732,33 @@ private partial def recordUsedSyntaxKinds (stx : Syntax) : CommandElabM Unit :=
        recordExtraModUseFromDecl (isMeta := true) k
    stx.forArgsM recordUsedSyntaxKinds
  
@@ -177,7 +178,7 @@ index 112bf06..0f80382 100644
  /--
  `elabCommand` wrapper that should be used for the initial invocation, not for recursive calls after
  macro expansion etc.
-@@ -639,14 +768,19 @@ def elabCommandTopLevel (stx : Syntax) (cmds : Array Syntax := #[]) : CommandEla
+@@ -639,14 +769,19 @@ def elabCommandTopLevel (stx : Syntax) (cmds : Array Syntax := #[]) : CommandEla
    -- initialize quotation context using hash of input string
    let ss? := stx.getSubstring? (withLeading := false) (withTrailing := false)
    withInitQuotContext (ss?.map (hash ·.toString.trimAscii.copy)) do
@@ -197,7 +198,7 @@ index 112bf06..0f80382 100644
      -- This call could be placed at a prior point in this function except that it
      -- would then record uses of `#guard_msgs` before that elaborator is run, which
      -- would increase noise in related tests. Thus all other things being equal, we
-@@ -656,6 +790,28 @@ def elabCommandTopLevel (stx : Syntax) (cmds : Array Syntax := #[]) : CommandEla
+@@ -656,6 +791,28 @@ def elabCommandTopLevel (stx : Syntax) (cmds : Array Syntax := #[]) : CommandEla
      -- be the caller of this function and add new messages and info trees
      if let some snap := (← read).snap? then
        snap.new.resolve default
@@ -226,7 +227,7 @@ index 112bf06..0f80382 100644
  
    -- Run the linters, unless `#guard_msgs` is present, which is special and runs `elabCommandTopLevel` itself,
    -- so it is a "super-top-level" command. This is the only command that does this, so we just special case it here
-@@ -752,7 +908,8 @@ Execute the monadic action `elabFn xs` as a `CommandElabM` monadic action, where
+@@ -752,7 +909,8 @@ Execute the monadic action `elabFn xs` as a `CommandElabM` monadic action, where
  corresponding to all active scoped variables declared using the `variable` command.
  
  This method is similar to `liftTermElabM`, but it elaborates all scoped variables declared using the `variable`
@@ -236,7 +237,7 @@ index 112bf06..0f80382 100644
  
  Example:
  ```
-@@ -771,11 +928,12 @@ variable (n : Nat)
+@@ -771,11 +929,12 @@ variable (n : Nat)
        IO.println s!"{← ppExpr x} : {← ppExpr (← inferType x)}"
  ```
  -/
@@ -251,7 +252,7 @@ index 112bf06..0f80382 100644
          -- We need to synthesize postponed terms because this is a checkpoint for the auto-bound implicit feature
          -- If we don't use this checkpoint here, then auto-bound implicits in the postponed terms will not be handled correctly.
          Term.synthesizeSyntheticMVarsNoPostponing
-@@ -785,7 +943,9 @@ def runTermElabM (elabFn : Array Expr → TermElabM α) : CommandElabM α := do
+@@ -785,7 +944,9 @@ def runTermElabM (elabFn : Array Expr → TermElabM α) : CommandElabM α := do
          withReader ({ · with sectionFVars := sectionFVars }) do
            -- We don't want to store messages produced when elaborating `(getVarDecls s)` because they have already been saved when we elaborated the `variable`(s) command.
            -- So, we use `Core.resetMessageLog`.
@@ -262,7 +263,7 @@ index 112bf06..0f80382 100644
            let xs ← Term.addAutoBoundImplicits xs none
            if xs.all (·.isFVar) then
              Term.withoutAutoBoundImplicit <| elabFn xs
-@@ -797,6 +957,10 @@ def runTermElabM (elabFn : Array Expr → TermElabM α) : CommandElabM α := do
+@@ -797,6 +958,10 @@ def runTermElabM (elabFn : Array Expr → TermElabM α) : CommandElabM α := do
              Meta.withLCtx {} {} <| Meta.forallBoundedTelescope ctxType xs.size fun xs _ =>
                Term.withoutAutoBoundImplicit <| elabFn xs
  

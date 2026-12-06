@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import selectors
 import subprocess
 import sys
@@ -171,6 +172,7 @@ class BatchTests(unittest.TestCase):
         term = "(" * 30 + "trivial" + ")" * 30
         forms = {"set_option … in": lambda m: f"set_option maxRecDepth {m} in\ntheorem t : True := {term}",
                  "open … in": lambda m: f"set_option maxRecDepth {m}\nopen Nat in\ntheorem t : True := {term}",
+                 "nested": lambda m: f"set_option maxRecDepth {m} in\nopen Nat in\ntheorem t : True := {term}",
                  "with snapshots": lambda m: "set_option internal.cmdlineSnapshots false\n"
                                              f"set_option maxRecDepth {m} in\ntheorem t : True := {term}"}
         with tempfile.TemporaryDirectory(prefix="leaner-recdepth-") as directory:
@@ -193,6 +195,36 @@ class BatchTests(unittest.TestCase):
                 for m in range(high - 2, high + 2):
                     with self.subTest(form=name, maxRecDepth=m, least=high):
                         self.check(request(form(m)), m >= high)
+
+    def test_the_commands_a_macro_expands_to_get_the_macro_scopes_lean_gives_them(self):
+        # `lean` elaborates the sequence that `… in` expands to as a command first, in a fresh macro scope of its own.
+        # The checker, which gives each candidate command a snapshot, elaborated the commands in it one macro scope
+        # lower for each level of `… in` (B334), so a candidate that reads its macro scope, here one that fails at
+        # `lean`'s, was accepted where `lean` rejects it.
+        show = 'run_cmd Lean.logError m!"{(← get).nextMacroScope} {(← Lean.MonadQuotation.getCurrMacroScope)}"'
+        forms = {"plain": "", "set_option … in": "set_option maxRecDepth 600 in\n", "open … in": "open Nat in\n",
+                 "nested": "set_option maxRecDepth 600 in\nopen Nat in\n",
+                 "with snapshots": "set_option internal.cmdlineSnapshots false\nset_option maxRecDepth 600 in\n"}
+        with tempfile.TemporaryDirectory(prefix="leaner-macro-scopes-") as directory:
+            path = os.path.join(directory, "Scopes.lean")
+
+            def lean(text):
+                Path(path).write_text("import Lean\n" + text + "\n")
+                return subprocess.run([LEAN, "-DautoImplicit=false", "-DrelaxedAutoImplicit=false", path],
+                                      capture_output=True, text=True, timeout=120, env=ENV)
+
+            for name, prefix in forms.items():
+                with self.subTest(form=name):
+                    run = lean(prefix + show)
+                    scopes = re.findall(r"error: (\d+ \d+)$", run.stdout, re.MULTILINE)
+                    self.assertEqual(len(scopes), 1, run.stdout)
+                    current = scopes[0].split()[1]
+                    fails = (f"run_cmd if (← Lean.MonadQuotation.getCurrMacroScope) == {current} then "
+                             f'throwError "{current}"')
+                    self.assertNotEqual(lean(prefix + fails).returncode, 0, name)
+                    self.check(request(f"{prefix}{fails}\ntheorem t : True := trivial"), False)
+                    result = self.check(request(f"{prefix}{show}\ntheorem t : True := trivial"), False)
+                    self.assertEqual(result["errors"], scopes, name)
 
     def test_the_kernel_checks_a_declaration_under_the_recursion_limit_lean_gives_it(self):
         # The checker's kernel check of a candidate's declarations had a recursion limit of its own, whatever the

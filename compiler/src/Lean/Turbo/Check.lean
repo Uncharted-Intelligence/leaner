@@ -225,11 +225,13 @@ checker's was interrupted, and logged more, so the check fails. -/
 private def elabCheckedCommand (stx : Syntax) (cmds : Array Syntax := #[]) (setElsewhere : BaseIO Bool := pure false) :
     Command.CommandElabM Unit := do
   forgetStuckInstances
-  -- Whether `lean` hands the command no incremental snapshot: where `internal.cmdlineSnapshots` is on, which `lean`
-  -- turns on for a file unless the file sets it (`runFrontend`, `doElab`). A whole file's scope holds it as in `lean`
-  -- (`withKernelChecks`); a candidate's holds it where the candidate sets it. Without a snapshot the elaborator
-  -- elaborates what a macro expands to (`… in`) one recursion level deeper than with one, such as the checker's
-  -- candidate snapshots, and as deep with one where this is set (B328).
+  -- Whether `lean` hands the command no incremental snapshot: where `internal.cmdlineSnapshots` is on in the scope
+  -- (`doElab`). `lean` turns it on for a file unless its command line sets it or it saves the file's snapshots
+  -- (`runFrontend`), and a `set_option` changes it for the commands after it. A whole file's scope holds it as in
+  -- `lean` (`withKernelChecks`); a candidate's is on unless the candidate or its header turns it off. Without a
+  -- snapshot the elaborator elaborates the sequence that a macro expands to (`… in`) as a command first: one recursion
+  -- level deeper, in a macro scope of its own. With one, such as the checker's candidate snapshots, it does so where
+  -- this is set (B328, B334).
   let opts := (← get).scopes.head!.opts
   Command.Turbo.cmdlineRecDepthRef.set (opts.getBool `internal.cmdlineSnapshots (← fileExamples.get).isNone)
   let act : Command.CommandElabM Unit :=
