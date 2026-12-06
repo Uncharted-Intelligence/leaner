@@ -86,12 +86,20 @@ A verdict has `ok`, `errors`, `warnings`, the declarations the candidate added
 - the candidate parsed and elaborated without errors;
 - it declared `target`, which neither the imports nor the header had (a
   `private theorem` counts: Lean resolves its name in the same text);
-- every declaration it added passed a fresh kernel check, its auxiliary
-  declarations included, under the heartbeats and recursion depth that `lean`
+- every declaration it added passed the kernel's check, its auxiliary
+  declarations included, where `lean` checks it and under the limits `lean`
   gives the kernel for it: the `maxHeartbeats` and `maxRecDepth` in force where
-  it was added, its heartbeats counted from 0. Inductive types are checked
-  without limits, and what Lean adds on demand, such as equation lemmas,
-  without a heartbeat limit and at a recursion depth of 1000;
+  it was added. What `lean` checks at once (an inductive type, a mutual block,
+  the lemma that `decide +kernel` makes, the definition that `#eval` runs) is
+  checked at once: the kernel's work counts toward the heartbeats of the proof
+  or command that adds it, and its own count goes on from its earlier work
+  there. The rest is checked after elaboration, each declaration's heartbeats
+  counted from 0, as `lean` counts them in a task of their own. That includes
+  what the candidate discarded, such as an `example`'s declarations or one
+  added under `withoutModifyingEnv`, but not what a tactic added in a state it
+  then restored, whose task `lean` drops too. Inductive types are checked again
+  with what they use, without limits, and what Lean adds on demand, such as
+  equation lemmas, without a heartbeat limit and at a recursion depth of 1000;
 - the target's type is the trusted statement, up to definitional equality and
   the naming of universe parameters. Under a header with `variable`s, the
   statement is closed over the variables it uses, as Lean closes a theorem
@@ -118,14 +126,15 @@ elaborates it by default, so such a proof is rejected.
 
 A candidate's code, such as a `run_cmd`, a `run_tac` or an `#eval`, reads the
 options of its scope. It finds there the options of
-`lean -DElab.async=false -DautoImplicit=false -DrelaxedAutoImplicit=false`,
+`lean -DautoImplicit=false -DrelaxedAutoImplicit=false`,
 with `maxHeartbeats` set where `--heartbeats` is not Lean's default, and
 `linter.all` off in the pool unless `--linters` is given. It also finds the
 options of Leaner's checked run: `synthInstance.stuckMemo`, and, unless
 `--no-shared-instances` is given, `synthInstance.sharedScope` and
 `synthInstance.sharedDefEqWorkAdmission` (**Names** in
 [building](building.md#how-lean-and-lake-differ-from-leans)). It does not find
-`internal.cmdlineSnapshots`, which `lean` sets for a file. Code that branches on
+`Elab.async` or `internal.cmdlineSnapshots`, which `lean` sets for a file
+(unset, `Elab.async` reads as off, and Leaner elaborates so). Code that branches on
 these options can be judged otherwise than by `lean`. A whole file
 (`--files`) finds `Elab.async` and `internal.cmdlineSnapshots` on, as in `lean`.
 

@@ -230,7 +230,8 @@
         "src/Lean/Elab/Tactic/ElabTerm.lean",
         "src/Lean/Elab/Tactic/Induction.lean",
         "src/Lean/Elab/Tactic/Simp.lean",
-        "src/Lean/Elab/Term/TermElabM.lean"
+        "src/Lean/Elab/Term/TermElabM.lean",
+        "src/Lean/PostprocessTraces/Basic.lean"
       ],
       "overrides": [
         {

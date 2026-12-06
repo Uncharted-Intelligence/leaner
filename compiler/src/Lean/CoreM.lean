@@ -184,6 +184,20 @@ private def changeEmulatedDepth (up : Bool) : BaseIO Unit := do
     | none, false => depths
   IO.setNumHeartbeats heartbeats
 
+/-- Sets this thread's kernel heartbeat count to `n` and returns the count it replaces (`runtime/interrupt.cpp`): the
+count that the kernel's heartbeat limit reads, which `lean` starts at 0 in each task. -/
+@[extern "lean_turbo_swap_kernel_heartbeats"]
+opaque swapKernelHeartbeats (n : USize) : BaseIO USize
+
+/-- `x` with this thread's kernel heartbeat count started at 0, and put back after: where `lean` starts a task, for a
+command or a theorem's proof, whose count starts at 0, and the checker runs its code on this thread. The kernel's
+checks that `lean` makes in such a task (`Lean.Turbo.checkedAtOnce`) then count on from where they count in `lean`
+(B341). -/
+def withFreshKernelCount {m : Type → Type} [Monad m] [MonadLiftT BaseIO m] [MonadFinally m] {α : Type}
+    (x : m α) : m α := do
+  let saved ← (swapKernelHeartbeats 0 : BaseIO USize)
+  try x finally discard (swapKernelHeartbeats saved : BaseIO USize)
+
 /-- Runs `act`, the code of a task that `lean` starts, at once on this thread (`inOrderAsync`), counted in
 `emulatedDepthsRef`. -/
 def runEmulated (act : BaseIO α) : BaseIO α := do

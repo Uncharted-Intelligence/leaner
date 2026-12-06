@@ -287,10 +287,38 @@ class BatchTests(unittest.TestCase):
             for m in (high - 1, high):
                 with self.subTest(maxHeartbeats=m, least=high):
                     self.check(request(form(m), statement), m >= high)
-            # Each declaration's heartbeats are counted from 0, so two such theorems pass where one does.
+            # Each theorem's heartbeats are counted from 0, so two such theorems pass where one does.
             two = f"set_option maxHeartbeats {high}\ntheorem s : {statement} := by decide +kernel\n{proof}"
             self.assertEqual(lean(two).returncode, 0)
             self.check(request(two, statement), True)
+            # And each command's: three `example`s, whose lemmas the kernel checks at once (below), pass where one does.
+            examples = f"set_option maxHeartbeats {high}\n" + "".join(
+                f"example : (List.replicate {n} 1).sum = {n} := by decide +kernel\n" for n in (3000, 2999, 2998))
+            self.assertEqual(lean(examples + proof).returncode, 0)
+            self.check(request(examples + proof, statement), True)
+            # `lean` checks `decide +kernel`'s lemma at once, on the thread that elaborates the proof, so the kernel's
+            # work counts toward the proof's heartbeats: two such lemmas in one proof need far more than either
+            # alone. The checker replayed each lemma afterwards, so it accepted the proof under any budget that
+            # either lemma alone fits (B341).
+            both = f"{statement} ∧ (List.replicate 2999 1).sum = 2999"
+
+            def form2(m):
+                return f"set_option maxHeartbeats {m} in\ntheorem t : {both} :=\n  ⟨by decide +kernel, by decide +kernel⟩"
+
+            low2, high2 = high, 100000
+            self.assertNotEqual(lean(form2(low2)).returncode, 0)
+            self.assertEqual(lean(form2(high2)).returncode, 0)
+            while high2 - low2 > 1:
+                mid = (low2 + high2) // 2
+                low2, high2 = (low2, mid) if lean(form2(mid)).returncode == 0 else (mid, high2)
+            # Clear of the least budget `lean` accepts, as the two count heartbeats on different code paths.
+            under, over = high2 - high2 // 10, high2 + high2 // 10
+            self.assertGreaterEqual(under, high)
+            self.assertNotEqual(lean(form2(under)).returncode, 0)
+            self.assertEqual(lean(form2(over)).returncode, 0)
+            for m, ok in ((under, False), (over, True)):
+                with self.subTest(maxHeartbeats=m, least=high2):
+                    self.check(request(form2(m), both), ok)
 
     def test_a_candidates_code_reads_the_options_lean_gives_it(self):
         # A candidate's code reads the options of its scope, where the checker kept two settings of its own that
@@ -327,6 +355,70 @@ class BatchTests(unittest.TestCase):
                                  capture_output=True, text=True, timeout=300, env=ENV)
             got = {verdict["id"]: verdict["ok"] for verdict in map(json.loads, run.stdout.splitlines())}
             self.assertEqual(got, {str(i): ok for i, ok in enumerate(expected)}, (mode, run.stdout, run.stderr[-600:]))
+
+    def test_the_kernel_checks_a_declaration_where_lean_checks_it(self):
+        # The checker elaborates a candidate with the kernel off, then checks each declaration of the final
+        # environment. A declaration that `lean` checks and the candidate then discards was never checked (B338): an
+        # `example`'s (E1, E2), the lemma `decide +kernel` makes, which with the kernel off is never rejected (E3, and
+        # K1, where a tactic's state is restored), one that a metaprogram adds under `withoutModifyingEnv` (including
+        # one that `#guard_msgs` reads back). Where the candidate recovers from such a lemma's failure, the lemma was
+        # kept unchecked and the checker rejected what `lean` accepts (K2-K4). `lean` checks a declaration at once
+        # where `Elab.async` is off (`decide +kernel`, `#eval`) and otherwise in a task, whose failure fails the
+        # command whatever the metaprogram catches ("caught"), unless a tactic's state restore drops the task
+        # ("backtracked").
+        s64 = "∀ x : Nat, " + " + ".join(["x"] * 64) + " ≥ x"
+        bad = ("Lean.addDecl (.thmDecl { name := `bad, levelParams := [], type := Lean.mkConst ``False, "
+               "value := Lean.mkConst ``True.intro })")
+        t = "\ntheorem t : True := trivial"
+        mismatch = ("(kernel) declaration type mismatch, 'bad' has type\n  True\n"
+                    "but it is expected to have type\n  False")
+        cases = {
+            "E1": f"set_option maxRecDepth 13 in\nexample : {s64} := by omega{t}",
+            "E2": f"set_option maxHeartbeats 200 in\nexample : (List.replicate 3000 1).sum = 3000 := by decide +kernel{t}",
+            "E3": f"example : 2 + 2 = 5 := by decide +kernel{t}",
+            "K1": "theorem t : True := by\n  fail_if_success (fail_if_success (have : 2 + 2 = 5 := by decide +kernel))"
+                  "\n  trivial",
+            "K2": "theorem t : True := by\n  try (have : 2 + 2 = 5 := by decide +kernel)\n  trivial",
+            "K3": "theorem t : True := by\n  first\n  | have h : 2 + 2 = 5 := by decide +kernel\n"
+                  "    exact absurd h (by decide)\n  | trivial",
+            "K4": "theorem t : True := by\n  fail_if_success (have : 2 + 2 = 5 := by decide +kernel)\n  trivial",
+            "run_cmd": f"run_cmd Lean.Elab.Command.liftCoreM <| Lean.withoutModifyingEnv do\n  {bad}{t}",
+            "run_tac": f"theorem t : True := by\n  run_tac Lean.withoutModifyingEnv do\n    {bad}\n  trivial",
+            "#eval": f"#eval show Lean.CoreM Unit from Lean.withoutModifyingEnv do\n  {bad}{t}",
+            "#eval, a kernel limit": "set_option maxHeartbeats 100 in\n#eval (fun (_ : (List.replicate 3000 1).sum = 3000) "
+                                     f"=> (1 : Nat)) (by decide +kernel){t}",
+            "caught": f"run_cmd Lean.Elab.Command.liftCoreM do\n  try\n    Lean.withoutModifyingEnv do\n      {bad}\n"
+                      f"  catch _ => pure (){t}",
+            "backtracked": f"theorem t : True := by\n  first\n  | run_tac Lean.withoutModifyingEnv do\n      {bad}\n"
+                           "    exact (by assumption : True)\n  | trivial",
+            "#guard_msgs, the error": f"/--\nerror: {mismatch}\n-/\n#guard_msgs in\n"
+                                      f"run_cmd Lean.Elab.Command.liftCoreM <| Lean.withoutModifyingEnv do\n  {bad}{t}",
+            "#guard_msgs, no error": "#guard_msgs in\n"
+                                     f"run_cmd Lean.Elab.Command.liftCoreM <| Lean.withoutModifyingEnv do\n  {bad}{t}",
+        }
+        accepted = {"K2", "K3", "K4", "backtracked", "#guard_msgs, the error"}
+        with tempfile.TemporaryDirectory(prefix="leaner-kernel-where-") as directory:
+            path = os.path.join(directory, "Kernel.lean")
+            for name, text in cases.items():
+                Path(path).write_text("import Lean\n\n" + text + "\n")
+                run = subprocess.run([LEAN, "-DautoImplicit=false", "-DrelaxedAutoImplicit=false", path],
+                                     capture_output=True, text=True, timeout=120, env=ENV)
+                self.assertEqual(run.returncode == 0, name in accepted, (name, run.stdout))
+        for name, text in cases.items():
+            with self.subTest(case=name):
+                self.check(request(text), name in accepted)
+        rows = "".join(json.dumps({**request(text), "id": name}) + "\n" for name, text in cases.items())
+        strict = {"E3", "K1", "K2", "K3", "K4"}  # the cases the strict policy admits
+        for mode in (["--mode", "pool", "--stream", "--jobs", "1"], ["regular"],
+                     ["--mode", "pool", "--stream", "--jobs", "1", "--strict"]):
+            run = subprocess.run([LEAN, "-j2", "--turbo", *mode, "--imports", "Lean"], input=rows,
+                                 capture_output=True, text=True, timeout=600, env=ENV)
+            got = {verdict["id"]: verdict["ok"] for verdict in map(json.loads, run.stdout.splitlines())}
+            want = {name: name in accepted for name in cases}
+            if "--strict" in mode:
+                got = {name: ok for name, ok in got.items() if name in strict}
+                want = {name: ok for name, ok in want.items() if name in strict}
+            self.assertEqual(got, want, (mode, run.stdout, run.stderr[-600:]))
 
     def test_trusted_header(self):
         self.check(request("theorem t : base = 4 := rfl", "base = 4",

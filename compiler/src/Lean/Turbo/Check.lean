@@ -282,6 +282,40 @@ elaboration started on another thread (B286); it leaves the note and the log as 
 noted in the tasks started meanwhile; returns the number it replaces (`runtime/turbo.c`). -/
 @[extern "lean_turbo_swap_charge_owner"] private opaque swapChargeOwner : UInt64 → BaseIO UInt64
 
+/-- The deferred kernel checks of the declarations that a command added since record `start` of `deferredDeclsRef`
+(B338): `lean` checks each in a task whose error the command reports, unless a restored state dropped the task, and the
+checker marks each where `lean` logs its task (`Lean.Turbo.DeferredDecl`). A record whose marker `trees`, the
+command's snapshot trees, do not hold is dropped, as its task was. One whose declaration `env`, the command's
+environment, holds is kept: the check of the candidate's environment checks it as the task does (`validate`), and the
+end of the run checks it if a later command drops it (`withDeferredDecls`). The rest are checked here, as their tasks
+check them. Returns the errors, each with its marker (`Turbo.treeMessages` puts it where `lean` reports it), or `none`
+when a check was interrupted. Work of the checker's own, which `lean` does in other threads: not charged as
+heartbeats. -/
+private def settleCommand (start : Nat) (trees : Array Language.SnapshotTree) (env : Environment) :
+    BaseIO (Option (Array (String × Message))) := do
+  let some records ← deferredDeclsRef.get | return some #[]
+  if records.size ≤ start then return some #[]
+  let heartbeats ← IO.getNumHeartbeats
+  let marked := deferredMarkers trees
+  let mut kept := records.extract 0 start
+  let mut errors := #[]
+  let mut interrupted := false
+  for r in records.extract start records.size do
+    let marker := deferredMarker r.id
+    unless marked.contains marker do continue
+    if holdsDeferred env r then
+      kept := kept.push r
+      continue
+    match checkDeferred r with
+    | .ok () => pure ()
+    | .error .interrupted =>
+      interrupted := true
+      break
+    | .error e => errors := errors.push (marker, deferredError r e)
+  deferredDeclsRef.set (some kept)
+  IO.setNumHeartbeats heartbeats
+  return if interrupted then none else some errors
+
 private def elaborate (cs : Command.State) (stx : Syntax) (ctx : Parser.InputContext)
     (pos : String.Pos.Raw) (snaps? : Option CandidateSnaps := none) (cmds : Array Syntax := #[]) : IO Run := do
   let keep := (← reuseConfigRef.get).candidateSnapshots
@@ -316,25 +350,39 @@ private def elaborate (cs : Command.State) (stx : Syntax) (ctx : Parser.InputCon
     | none => return false
   let context : Command.Context := {
     fileName := ctx.fileName, fileMap := ctx.fileMap, cmdPos := pos, snap?, cancelTk? }
-  let outcome ← ((elabCheckedCommand stx cmds setElsewhere).run context |>.run cs).toIO'
+  -- The declarations whose kernel check `addDecl` defers from here on are this command's (`settleCommand`).
+  let start? := (← deferredDeclsRef.get).map (·.size)
+  -- `lean` elaborates the command in a task, whose kernel heartbeat count starts at 0 (B341).
+  let outcome ← withFreshKernelCount ((elabCheckedCommand stx cmds setElsewhere).run context |>.run cs).toIO'
   -- Tasks of the command that had not ended by its deadline (`treeEnded`).
   let mut pending := false
-  let mut moved : MessageLog := {}
-  if let (some snaps, some snap) := (snaps?, snap?) then
-    -- Declaration elaborators resolve the promise; other commands leave it pending. The messages
-    -- logged while elaborating a header, a body or a tactic block are moved into the snapshot
-    -- resolved for it, where the language server reports them from, so they are collected here.
+  -- Declaration elaborators resolve the promise; other commands leave it pending. The messages
+  -- logged while elaborating a header, a body or a tactic block are moved into the snapshot
+  -- resolved for it, where the language server reports them from, so they are collected here.
+  let mut dyn? : Option Language.DynamicSnapshot := none
+  if let (some _, some snap) := (snaps?, snap?) then
     if ← IO.hasFinished snap.new.result? then
       if let some dyn := snap.new.result?.get then
-        -- A snapshot whose tasks have not ended is not kept for later requests. Nor is one of an elaboration that
-        -- overflowed a limit only through recorded charges, which is made again (`elaborateDoingTheWork`): a later
-        -- candidate would restore its outcome, and with it no note of the overflow (B279).
-        if ← treeEnded (Language.toSnapshotTree dyn) then
-          unless ← overflowNoted do
-            snaps.modify fun m =>
-              m.insert pos.byteIdx (rememberSnapshot (m.getD pos.byteIdx #[]) ctx.inputString dyn keep)
-          moved := (Language.toSnapshotTree dyn).getAll.foldl (fun log s => log ++ s.diagnostics.msgLog) {}
-        else pending := true
+        if ← treeEnded (Language.toSnapshotTree dyn) then dyn? := some dyn else pending := true
+  -- The deferred kernel checks of what the command added and did not keep, once its tasks have ended (B338).
+  let deferred? ← match start?, outcome with
+    | some start, .ok (_, state) =>
+      if pending || !(← tasksEnded state) then pure (some #[]) else
+        settleCommand start (#[.mk { diagnostics := .empty } state.snapshotTasks] ++
+          dyn?.toArray.map Language.toSnapshotTree) state.env
+    | _, _ => pure (some #[])
+  let some deferred := deferred? | return { state := cs, error := some interruptedText }
+  let mut moved : MessageLog := {}
+  if let (some snaps, some dyn) := (snaps?, dyn?) then
+    -- A snapshot whose tasks have not ended is not kept for later requests. Nor is one of an elaboration that
+    -- overflowed a limit only through recorded charges, which is made again (`elaborateDoingTheWork`): a later
+    -- candidate would restore its outcome, and with it no note of the overflow (B279). Nor is one of a command
+    -- whose deferred kernel checks failed: a later candidate would restore its outcome without the declarations
+    -- whose checks failed, and so without their checks (B338).
+    unless (← overflowNoted) || !deferred.isEmpty do
+      snaps.modify fun m =>
+        m.insert pos.byteIdx (rememberSnapshot (m.getD pos.byteIdx #[]) ctx.inputString dyn keep)
+    moved := treeMessages #[Language.toSnapshotTree dyn] deferred
   -- `lean` resolves the file's snapshot once the command returns, if the command did not (`doElab`).
   let mut early : MessageLog := {}
   if let some snap := fileSnap? then
@@ -350,9 +398,12 @@ private def elaborate (cs : Command.State) (stx : Syntax) (ctx : Parser.InputCon
   | .ok (_, state) =>
     -- A command whose tasks have not ended by the check's deadline ends the check there, as interrupted.
     if pending || !(← tasksEnded state) then return { state := cs, error := some interruptedText }
+    -- `completedMessages`, with the deferred kernel checks' errors where `lean`'s tasks report them (B338).
+    let messages := if deferred.isEmpty then completedMessages state else
+      state.messages ++ treeMessages #[.mk { diagnostics := .empty } state.snapshotTasks] deferred
     return {
       state := { state with messages := {}, snapshotTasks := #[] },
-      messages := early ++ completedMessages state ++ moved, ended }
+      messages := early ++ messages ++ moved, ended }
   | .error e => return { state := cs, error := some (← exceptionText e) }
 
 /-- Whether the errors this command logs stay logged: `#guard_msgs` and others examine theirs. Mathlib's `lemma`
@@ -913,15 +964,10 @@ private def limitsIn (env : Environment) (n : Name) : KernelLimits :=
 private def limitsOf (opts : Options) : KernelLimits :=
   { maxHeartbeats := Core.getMaxHeartbeats opts, maxRecDepth := maxRecDepth.get opts }
 
-/-- `f ()` with the kernel's heartbeat count started at 0, as `lean` starts it in the task it checks a declaration in
-(`runtime/interrupt.cpp`). -/
-@[extern "lean_turbo_with_fresh_kernel_heartbeats"]
-private def withFreshKernelHeartbeats {α : Type} (f : Unit → α) : α := f ()
-
 /-- Kernel-checks `d` onto `env` under `limits`, which `lean` gives the declaration, its heartbeats counted from 0 as in
-the task `lean` checks it in (B330). A kernel check stopped by a cancellation or a deadline fails as
-`interruptedText`, which `markInterrupted` replaces by what stopped it: the kernel found nothing wrong with the
-declaration. -/
+a task `lean` checks a theorem in (B330; `withFreshKernelHeartbeats`). A kernel check stopped by a cancellation or a
+deadline fails as `interruptedText`, which `markInterrupted` replaces by what stopped it: the kernel found nothing
+wrong with the declaration. -/
 private def kernelAdd (env : Environment) (d : Declaration) (limits := ownLimits) : Except String Environment :=
   (withFreshKernelHeartbeats fun _ =>
     env.addDeclCore limits.maxHeartbeats.toUSize limits.maxRecDepth.toUSize d none).mapError fun
@@ -1415,8 +1461,35 @@ private def runCandidate (cs : Command.State) (cmd : String) (rl : Bool) (snaps 
   let (run, spent, again, settled) ← elaborateDoingTheWork cs (fun run => run.error.isSome || run.messages.hasErrors)
     (fun run text => { run with error := some text }) fun again cs => do
     let snaps ← if again then IO.mkRef {} else pure snaps
-    ParallelBlocks.request <| runText cs cmd false rl (snaps? := some snaps)
+    withDeferredDecls fun _ => ParallelBlocks.request <| runText cs cmd false rl (snaps? := some snaps)
   return ({ run with unsettled := !settled }, spent, again)
+where
+  /-- `act ()`, an elaboration of the candidate's commands, collecting the declarations whose kernel check `addDecl`
+  defers where `lean` checks them in a task (`deferredDeclsRef`): each command checks those it added and did not keep
+  (`settleCommand`). At the end, those that a command kept and a later one dropped (a metaprogram can set any
+  environment) are checked: their tasks' errors are the errors of their commands in `lean`, and here of the run.
+  Not charged as heartbeats, as `settleCommand`'s checks (B338). -/
+  withDeferredDecls (act : Unit → IO Run) : IO Run := do
+    unless ← kernelDeferredRef.get do return ← act ()
+    let saved ← deferredDeclsRef.swap (some #[])
+    try
+      let run ← act ()
+      if run.error.isSome || run.messages.hasErrors then return run
+      let some records ← deferredDeclsRef.get | return run
+      let heartbeats ← IO.getNumHeartbeats
+      let mut run := run
+      for r in records do
+        if holdsDeferred run.state.env r then continue
+        match checkDeferred r with
+        | .ok () => pure ()
+        | .error .interrupted =>
+          run := { run with error := some interruptedText }
+          break
+        | .error e => run := { run with messages := run.messages.add (deferredError r e) }
+      IO.setNumHeartbeats heartbeats
+      return run
+    finally
+      deferredDeclsRef.set saved
 
 /-- Check a fresh candidate against a preparation's fixed statement. Candidate declarations are
 independently replayed through the kernel; no candidate state is saved in the preparation. -/
@@ -1499,8 +1572,10 @@ private def checkProofOfMentioned (prepared : PreparedTheorem) (proof : String)
     discard Meta.releaseDefEqFailures
     let (elaborated, _, _, settled) ← elaborateDoingTheWork prepared.state
       (fun | .ok (_, state) => state.messages.hasErrors | .error _ => true)
-      (fun _ text => .error (.error .missing text)) fun _ state => do
-        let outcome ← ParallelBlocks.request ((elaborateProof prepared stx).run context |>.run state).toIO'
+      (fun _ text => .error (.error .missing text)) fun _ state => withDeferredProofDecls do
+        -- `lean` elaborates a theorem's proof in a task, whose kernel heartbeat count starts at 0 (B341).
+        let outcome ← withFreshKernelCount <|
+          ParallelBlocks.request ((elaborateProof prepared stx).run context |>.run state).toIO'
         -- Its tasks end while the log of charges is on, as a command's do (`elaborate`), so that an overflow in one
         -- of them is noted for it (review-c29 D3, B296).
         if let .ok (_, state) := outcome then discard <| tasksEnded state
@@ -1525,6 +1600,25 @@ private def checkProofOfMentioned (prepared : PreparedTheorem) (proof : String)
             warnings := result.warnings ++ header.warnings }
   catch e => pure { errors := #[e.toString] }
   markInterrupted { result with elapsedMs := (← IO.monoMsNow) - start, unsettled := ← unsettled.get }
+where
+  /-- `act`, the proof's elaboration, collecting the declarations whose kernel check `addDecl` defers where `lean`
+  checks them in a task (`deferredDeclsRef`); those it added and did not keep are then checked as a command's are
+  (`settleCommand`), a failure being an error of the proof. Those it kept are checked with the target
+  (`validateProof`, B338). -/
+  withDeferredProofDecls (act : IO (Except Exception (Expr × Command.State))) :
+      IO (Except Exception (Expr × Command.State)) := do
+    unless ← kernelDeferredRef.get do return ← act
+    let saved ← deferredDeclsRef.swap (some #[])
+    try
+      let outcome ← act
+      let .ok (value, state) := outcome | return outcome
+      -- One whose tasks have not ended by the deadline is reported as interrupted (`tasksEnded`).
+      unless ← tasksEnded state do return outcome
+      match ← settleCommand 0 #[.mk { diagnostics := .empty } state.snapshotTasks] state.env with
+      | none => return .error (.internal interruptExceptionId)
+      | some errors => return .ok (value, { state with messages := errors.foldl (·.add ·.2) state.messages })
+    finally
+      deferredDeclsRef.set saved
 
 /-- Whether a check failed for want of an instance. -/
 private def wantsInstance (result : Result) : Bool :=

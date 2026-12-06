@@ -42,7 +42,7 @@ index a996313..821ec7f 100644
      for binder in binders do
        let varUIds ← (← getBracketedBinderIds binder) |>.mapM (withFreshMacroScope ∘ MonadQuotation.addMacroScope)
 diff --git a/src/Lean/Elab/MutualDef.lean b/src/Lean/Elab/MutualDef.lean
-index 81f3d84..1801cd5 100644
+index 81f3d84..6b4a036 100644
 --- a/src/Lean/Elab/MutualDef.lean
 +++ b/src/Lean/Elab/MutualDef.lean
 @@ -2,6 +2,7 @@
@@ -95,7 +95,20 @@ index 81f3d84..1801cd5 100644
    else
      go
  where
-@@ -1310,6 +1330,15 @@ this warning can be disabled with `set_option warn.classDefReducibility false`."
+@@ -1239,6 +1259,12 @@ where
+           -- holes in theorem types is not a fatal error, but it does make parallelism impossible
+           !headers[0]!.type.hasMVar then
+         elabAsync headers[0]! view declId
++      -- Leaner: where `lean` elaborates the proof in a task (`Elab.async` on, as `lean` sets it for a file) and the
++      -- checker, which leaves `Elab.async` unset, elaborates it here, the kernel's heartbeat count starts at 0 for it, as
++      -- in that task: the kernel's checks of what the proof adds at once count on from there (B341).
++      else if (← Turbo.kernelDeferredRef.get) && (← getOptions).getBool `Elab.async true && view.kind.isTheorem &&
++          !deprecated.oldSectionVars.get (← getOptions) && !headers[0]!.type.hasMVar then
++        Turbo.withFreshKernelCount (elabSync headers)
+       else elabSync headers
+     else elabSync headers
+ 
+@@ -1310,6 +1336,15 @@ this warning can be disabled with `set_option warn.classDefReducibility false`."
        lazyAssignment := s.lazyAssignment.insert infoHole <| infoPromise.resultD default
      }
  
@@ -111,7 +124,7 @@ index 81f3d84..1801cd5 100644
      -- now start new thread for body elaboration, then nested thread for kernel checking
      let cancelTk ← IO.CancelToken.new
      let act ←
-@@ -1318,7 +1347,7 @@ this warning can be disabled with `set_option warn.classDefReducibility false`."
+@@ -1318,7 +1353,7 @@ this warning can be disabled with `set_option warn.classDefReducibility false`."
        withDeprecationContextFromAttrs oldAttrs do
        withDeclName header.declName do
        wrapAsyncAsSnapshot (desc := s!"elaborating proof of {declId.declName}")
@@ -120,7 +133,7 @@ index 81f3d84..1801cd5 100644
        setEnv async.asyncEnv
        try
          finishElab #[header]
-@@ -1331,6 +1360,31 @@ this warning can be disabled with `set_option warn.classDefReducibility false`."
+@@ -1331,6 +1366,31 @@ this warning can be disabled with `set_option warn.classDefReducibility false`."
        async.commitConst (← getEnv)
        processDeriving #[header]
        async.commitCheckEnv (← getEnv)
@@ -152,7 +165,7 @@ index 81f3d84..1801cd5 100644
      Core.logSnapshotTask { stx? := none, task := (← BaseIO.asTask (act ())), cancelTk? := cancelTk }
      -- Also add explicit snapshot task for showing progress of kernel checking; `addDecl` does not
      -- do this by default
-@@ -1515,6 +1569,24 @@ private def logGoalsAccomplishedSnapshotTask (views : Array DefView)
+@@ -1515,6 +1575,24 @@ private def logGoalsAccomplishedSnapshotTask (views : Array DefView)
  end Term
  namespace Command
  
@@ -177,7 +190,7 @@ index 81f3d84..1801cd5 100644
  def elabMutualDef (ds : Array Syntax) : CommandElabM Unit := do
    let opts ← getOptions
    let headerPromises ← ds.mapM fun _ => IO.Promise.new
-@@ -1543,7 +1615,8 @@ def elabMutualDef (ds : Array Syntax) : CommandElabM Unit := do
+@@ -1543,7 +1621,8 @@ def elabMutualDef (ds : Array Syntax) : CommandElabM Unit := do
            guard reusedAllHeaders
            let old ← snap.old?
            -- blocking wait, `HeadersParsedSnapshot` (and hopefully others) should be quick
@@ -187,7 +200,7 @@ index 81f3d84..1801cd5 100644
            let oldParsed ← old.defs[i]?
            guard <| fullHeaderRef.eqWithInfoAndTraceReuse opts oldParsed.fullHeaderRef
            -- no syntax guard to store, we already did the necessary checks
-@@ -1559,16 +1632,55 @@ def elabMutualDef (ds : Array Syntax) : CommandElabM Unit := do
+@@ -1559,16 +1638,55 @@ def elabMutualDef (ds : Array Syntax) : CommandElabM Unit := do
        }
        reusedAllHeaders := reusedAllHeaders && view.headerSnap?.any (·.old?.isSome)
      views := views.push view

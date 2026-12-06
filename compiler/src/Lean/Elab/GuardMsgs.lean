@@ -207,9 +207,11 @@ def runAndCollectMessages (cmd : Syntax) : CommandElabM MessageLog := do
     let ended ← Turbo.waitEnded (← (Language.SnapshotTree.mk { diagnostics := .empty } tasks).waitAll)
     IO.setNumHeartbeats heartbeats
     unless ended do throwInterruptException
+  -- Leaner: the checker's deferred kernel checks of what the command added in these tasks' place, each error where
+  -- `lean`'s task reports it (`Turbo.settleMarked`, B338).
+  let some errors ← Turbo.settleMarked tasks | throwInterruptException
   -- collect sync and async messages
-  let msgs := (← get).messages ++
-    (← get).snapshotTasks.foldl (· ++ ·.get.getAll.foldl (· ++ ·.diagnostics.msgLog) .empty) .empty
+  let msgs := (← get).messages ++ Turbo.treeMessages ((← get).snapshotTasks.map (·.get)) errors
   -- clear async messages as we don't want them to leak outside
   modify ({ · with snapshotTasks := #[] })
   return msgs

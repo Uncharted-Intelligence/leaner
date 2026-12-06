@@ -1161,10 +1161,11 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
   let asLean := cfg.asLean
   let baseOpts : Options := if asLean then baseOpts else baseOpts.set `autoImplicit cfg.autoImplicit
   let baseOpts : Options := if asLean then baseOpts else baseOpts.set `relaxedAutoImplicit cfg.autoImplicit
-  -- Off explicitly, not by default: with it on, a declaration's body and its
-  -- kernel check run in a task the batch path never waits for, so a bad proof's
+  -- Off by default, and unset rather than set off, so that a site that sets it off, where `lean` checks a
+  -- declaration at once in the kernel, can be told apart (`Lean.Turbo.checkedAtOnce`, B338). With it on, a
+  -- declaration's body and its kernel check would run in a task the batch path never waits for, so a bad proof's
   -- error would arrive after its verdict. See `Lean.Turbo.Engine.Gate`.
-  let baseOpts : Options := baseOpts.set `Elab.async false
+  let baseOpts : Options := baseOpts.erase `Elab.async
   -- `checkAgainst` replays every added declaration through the kernel; the elaborator's own
   -- kernel pass would check each proof and auxiliary lemma a second time. A flag tells `addDecl`, not an
   -- option, which a candidate's code would read (B337); a whole file turns it off (`Lean.Turbo.checkFile`).
