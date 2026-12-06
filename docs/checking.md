@@ -162,7 +162,9 @@ statement's earlier candidates: a reused step is charged what elaborating it
 took. On seven proofs measured on v4.35.0, the least `maxHeartbeats` the pool
 accepted was up to 10 below (up to 9%) the least that
 `lean -DautoImplicit=false -DrelaxedAutoImplicit=false` accepts for the same
-text in a file `A.lean`. Every such judgment holds too.
+text in a file `A.lean`, and on 155 generated proofs of `decide +kernel`, `rfl`,
+`omega` and `simp` steps, up to 24 below (up to 11%), the most for `omega` over
+long sums; it never needed more than `lean`. Every such judgment holds too.
 
 The engine writes exactly one verdict per request, also when a candidate
 crashes or hangs the worker that checks it: that request fails, and a spare takes
