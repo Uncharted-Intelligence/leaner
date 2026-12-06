@@ -1286,6 +1286,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_create_tempfile(lean_object * /* w */) {
     const char* file_pattern = "tmp.XXXXXXXX";
     const size_t file_pattern_size = strlen(file_pattern);
     lean_always_assert(PATH_MAX >= strlen(path) + file_pattern_size + 1);
+    const size_t dir_len = strlen(path);
     strcat(path, file_pattern);
 
     uv_fs_t req;
@@ -1293,8 +1294,11 @@ extern "C" LEAN_EXPORT obj_res lean_io_create_tempfile(lean_object * /* w */) {
     ret = uv_fs_mkstemp(NULL, &req, path, NULL);
     if (ret < 0) {
         uv_fs_req_cleanup(&req);
-        // If mkstemp throws an error we cannot rely on path to contain a proper file name.
-        return io_result_mk_error(decode_uv_error(ret, nullptr));
+        // If mkstemp throws an error we cannot rely on path to contain a proper file name, but its directory is the
+        // one that failed. Leaner (B315): the error had no file name, which `decode_uv_error` dereferences for
+        // `ENOENT` (a `TMPDIR` that does not exist) and `EINTR`, and the process died with SIGSEGV.
+        object_ref dir(mk_string(std::string(path, dir_len)));
+        return io_result_mk_error(decode_uv_error(ret, dir.raw()));
     } else {
         FILE* handle = fdopen(req.result, "r+");
         object_ref pair = mk_cnstr(0, io_wrap_handle(handle), mk_string(req.path));
@@ -1332,6 +1336,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_create_tempdir(lean_object * /* w */) {
     const char* file_pattern = "tmp.XXXXXXXX";
     const size_t file_pattern_size = strlen(file_pattern);
     lean_always_assert(PATH_MAX >= strlen(path) + file_pattern_size + 1);
+    const size_t dir_len = strlen(path);
     strcat(path, file_pattern);
 
     uv_fs_t req;
@@ -1339,8 +1344,10 @@ extern "C" LEAN_EXPORT obj_res lean_io_create_tempdir(lean_object * /* w */) {
     ret = uv_fs_mkdtemp(NULL, &req, path, NULL);
     if (ret < 0) {
         uv_fs_req_cleanup(&req);
-        // If mkdtemp throws an error we cannot rely on path to contain a proper file name.
-        return io_result_mk_error(decode_uv_error(ret, nullptr));
+        // If mkdtemp throws an error we cannot rely on path to contain a proper file name, but its directory is the
+        // one that failed (Leaner, B315: see `lean_io_create_tempfile`).
+        object_ref dir(mk_string(std::string(path, dir_len)));
+        return io_result_mk_error(decode_uv_error(ret, dir.raw()));
     } else {
         obj_res res = lean_io_result_mk_ok(mk_string(req.path));
         uv_fs_req_cleanup(&req);
