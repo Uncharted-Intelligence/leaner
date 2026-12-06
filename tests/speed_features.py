@@ -3238,16 +3238,21 @@ class CancellationTests(unittest.TestCase):
         # (review-c31 E1, B302). Here `S`, which `lean` accepts, is stopped by the pool's signals for `a1`, `a2` and
         # `a3`: each is cancelled once answered, while the lane's reader is held writing `big`'s long verdict to a
         # client that is not reading, so that the worker has answered `a` and begun `S` when the reader signals.
-        # Now a stop that the pool's own signal can explain is not counted, and `S` is accepted.
+        # Now a stop that the pool's own signal can explain is not counted, and `S` is accepted. `S` notes each start
+        # and each end of its loop: where fewer than three signals stopped it, the build before B302 accepts `S` too,
+        # and the test skips (review-c32 F3, B312).
         with tempfile.TemporaryDirectory(prefix="leaner-stray-") as directory:
             marker = os.path.join(directory, "runs")
 
-            def runs():
+            def lines(word):
                 try:
                     with open(marker) as f:
-                        return sum(1 for _ in f)
+                        return sum(1 for line in f if line.strip() == word)
                 except FileNotFoundError:
                     return 0
+
+            def runs():
+                return lines("run")
 
             def row(i, cmd):
                 return dict(id=i, target="proof", statement="True", cmd=cmd)
@@ -3264,12 +3269,16 @@ class CancellationTests(unittest.TestCase):
             victim = row("S", "theorem proof : True := by\n  run_tac do\n    IO.FS.withFile (System.FilePath.mk "
                               f"{json.dumps(marker)}) .append fun h => h.putStrLn \"run\"\n"
                               "    for _ in [0:40] do\n      IO.sleep 50\n      Lean.Core.checkSystem \"victim\"\n"
+                              f"    IO.FS.withFile (System.FilePath.mk {json.dumps(marker)}) .append fun h => "
+                              "h.putStrLn \"done\"\n"
                               "  trivial\n")
             verdicts = {}
+            sent = []
             with Server("--mode", "pool", "--stream", "--jobs", "1", "--spares", "0", "--window", "4") as server:
                 def send(*rows):
                     for r in rows:
                         server.send(r)
+                        sent.append(r["id"])
 
                 def read_until(ident):
                     while ident not in verdicts:
@@ -3294,9 +3303,13 @@ class CancellationTests(unittest.TestCase):
                     if i < 3:
                         send(slow(f"L{i + 1}"), *(fast(f"f{i + 1}.{j}") for j in range(4)))
                 read_until("S")
-            started = runs()
-        if started < 2:
-            self.skipTest("no cancellation reached S")
+                # Every verdict is read before the input ends: the pool cannot end while one, such as `big`'s long
+                # one, waits for a client that no longer reads (B312: `S` answered before `big3` was read).
+                for ident in sent:
+                    read_until(ident)
+            stops = runs() - lines("done")
+        if stops < 3:
+            self.skipTest(f"the pool's signals stopped S {stops} times, not three")
         self.assertTrue(verdicts["S"]["ok"], verdicts["S"])
 
     def test_a_race_is_won_by_a_proof_not_by_sorry(self):
