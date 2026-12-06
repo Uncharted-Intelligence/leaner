@@ -31,7 +31,7 @@ index 875b060..641ccbb 100644
    map := o.map.insert k v
    hasTrace := o.hasTrace || (`trace).isPrefixOf k
 diff --git a/src/Lean/Meta/AppBuilder.lean b/src/Lean/Meta/AppBuilder.lean
-index 25d2835..1da38a4 100644
+index 25d2835..ef6ad5f 100644
 --- a/src/Lean/Meta/AppBuilder.lean
 +++ b/src/Lean/Meta/AppBuilder.lean
 @@ -2,11 +2,15 @@
@@ -50,7 +50,7 @@ index 25d2835..1da38a4 100644
  import Lean.Meta.CtorRecognizer
  public import Lean.Meta.HasAssignableMVar
  import Lean.Structure
-@@ -332,6 +336,109 @@ private def withAppBuilderTrace [ToMessageData α] [ToMessageData β]
+@@ -332,6 +336,116 @@ private def withAppBuilderTrace [ToMessageData α] [ToMessageData β]
        trace[Meta.appBuilder.error] ex.toMessageData
        throw ex
  
@@ -80,8 +80,8 @@ index 25d2835..1da38a4 100644
 +    | none => false
 +
 +/-- A traversal collecting `ObjectReads`. It fails on a metavariable without an assignment, and when it has spent its
-+fuel, one unit for each subterm, universe level and local declaration it visits: its callers run it without charging
-+heartbeats, and bound its work with the fuel. -/
++fuel, one unit for each subterm, universe level and local declaration it visits: `simp`'s rewrite memo runs it without
++charging heartbeats, and bounds its work with the fuel. -/
 +private structure ReadsWalk where
 +  fuel : Nat
 +  visited : ExprSet := {}
@@ -137,7 +137,7 @@ index 25d2835..1da38a4 100644
 +/-- Everything `seeds` read, transitively, or `none` if a declaration is missing, a metavariable has no assignment,
 +or finding out would visit more than `fuel` subterms, universe levels and declarations: what is built from the seeds
 +could then depend on more than these objects, or finding out would take more work than the caller allows. -/
-+partial def readsOf? (lctx : LocalContext) (mctx : MetavarContext) (seeds : Array Expr) (fuel : Nat) :
++partial def readsWithin? (lctx : LocalContext) (mctx : MetavarContext) (seeds : Array Expr) (fuel : Nat) :
 +    Option ObjectReads := do
 +  let r ← go (← seeds.foldlM (·.add mctx ·) ({ fuel } : ReadsWalk)) 0
 +  return r.reads
@@ -156,6 +156,13 @@ index 25d2835..1da38a4 100644
 +      go r (i + 1)
 +    else
 +      return r
++
++/-- Everything `seeds` read, transitively, or `none` if a declaration is missing or a metavariable has no assignment:
++`readsWithin?` without a bound (no walk visits 2^62 objects). The linarith overlay (`overlays/linarith`) calls it from
++code compiled separately against this signature, so the signature stays (scripts/check-ir-abi.py); the heartbeats
++of its callers count the walk. -/
++def readsOf? (lctx : LocalContext) (mctx : MetavarContext) (seeds : Array Expr) : Option ObjectReads :=
++  readsWithin? lctx mctx seeds (2 ^ 62)
 +
  /--
    Returns the application `constName xs`.
@@ -2844,7 +2851,7 @@ index b648566..4ad7461 100644
  /--
  We use `withNewLemmas` whenever updating the local context.
 diff --git a/src/Lean/Meta/Tactic/Simp/Rewrite.lean b/src/Lean/Meta/Tactic/Simp/Rewrite.lean
-index 8512275..3f7b4b0 100644
+index 8512275..8fe3990 100644
 --- a/src/Lean/Meta/Tactic/Simp/Rewrite.lean
 +++ b/src/Lean/Meta/Tactic/Simp/Rewrite.lean
 @@ -2,6 +2,7 @@
@@ -2965,7 +2972,7 @@ index 8512275..3f7b4b0 100644
 +  let fuel := 2 * work
 +  if work >= rewriteMemoMinWork && unchanged && discharges == (← dischargeCallsRef.get) &&
 +      insts.size + 2 <= fuel then
-+    if let some reads := readsOf? lctx mctx (#[e, proof] ++ insts.map (·.fvar)) fuel then
++    if let some reads := readsWithin? lctx mctx (#[e, proof] ++ insts.map (·.fvar)) fuel then
 +      discard <| rewriteMemoStore e proof config (hash setting) insts env opts
 +        { setting, reads, result?, work := work - 1 }
 +  IO.setNumHeartbeats done

@@ -93,6 +93,7 @@
     "compiler/tests/elab/memoBinderInfo.lean",
     "compiler/tests/elab/memoEnvAlias.lean",
     "compiler/tests/elab/nativeAssignmentTraversal.lean",
+    "compiler/tests/elab/overlayCalls.lean",
     "compiler/tests/elab/processSpawnSharedMemory.lean",
     "compiler/tests/elab/quickPredicateLevels.lean",
     "compiler/tests/elab/ratNative.lean",

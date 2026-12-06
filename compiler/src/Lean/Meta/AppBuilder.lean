@@ -362,8 +362,8 @@ def ObjectReads.holds (reads : ObjectReads) (lctx : LocalContext) (mctx : Metava
     | none => false
 
 /-- A traversal collecting `ObjectReads`. It fails on a metavariable without an assignment, and when it has spent its
-fuel, one unit for each subterm, universe level and local declaration it visits: its callers run it without charging
-heartbeats, and bound its work with the fuel. -/
+fuel, one unit for each subterm, universe level and local declaration it visits: `simp`'s rewrite memo runs it without
+charging heartbeats, and bounds its work with the fuel. -/
 private structure ReadsWalk where
   fuel : Nat
   visited : ExprSet := {}
@@ -419,7 +419,7 @@ private partial def ReadsWalk.add (r : ReadsWalk) (mctx : MetavarContext) (e : E
 /-- Everything `seeds` read, transitively, or `none` if a declaration is missing, a metavariable has no assignment,
 or finding out would visit more than `fuel` subterms, universe levels and declarations: what is built from the seeds
 could then depend on more than these objects, or finding out would take more work than the caller allows. -/
-partial def readsOf? (lctx : LocalContext) (mctx : MetavarContext) (seeds : Array Expr) (fuel : Nat) :
+partial def readsWithin? (lctx : LocalContext) (mctx : MetavarContext) (seeds : Array Expr) (fuel : Nat) :
     Option ObjectReads := do
   let r ← go (← seeds.foldlM (·.add mctx ·) ({ fuel } : ReadsWalk)) 0
   return r.reads
@@ -438,6 +438,13 @@ where
       go r (i + 1)
     else
       return r
+
+/-- Everything `seeds` read, transitively, or `none` if a declaration is missing or a metavariable has no assignment:
+`readsWithin?` without a bound (no walk visits 2^62 objects). The linarith overlay (`overlays/linarith`) calls it from
+code compiled separately against this signature, so the signature stays (scripts/check-ir-abi.py); the heartbeats
+of its callers count the walk. -/
+def readsOf? (lctx : LocalContext) (mctx : MetavarContext) (seeds : Array Expr) : Option ObjectReads :=
+  readsWithin? lctx mctx seeds (2 ^ 62)
 
 /--
   Returns the application `constName xs`.

@@ -270,7 +270,7 @@ private def rememberRewrite (e proof : Expr) (setting : RewriteSetting) (config 
   let fuel := 2 * work
   if work >= rewriteMemoMinWork && unchanged && discharges == (← dischargeCallsRef.get) &&
       insts.size + 2 <= fuel then
-    if let some reads := readsOf? lctx mctx (#[e, proof] ++ insts.map (·.fvar)) fuel then
+    if let some reads := readsWithin? lctx mctx (#[e, proof] ++ insts.map (·.fvar)) fuel then
       discard <| rewriteMemoStore e proof config (hash setting) insts env opts
         { setting, reads, result?, work := work - 1 }
   IO.setNumHeartbeats done
