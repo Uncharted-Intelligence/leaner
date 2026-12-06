@@ -629,11 +629,21 @@ private def afterHeader (run : Run) (linters : Bool) : Run :=
 
 /-- `cs` without the shared instance scope in any of its scopes, nor the memos that run only with it (what a candidate
 is elaborated in with `--no-shared-instances`), nor the stuck memo (`synthInstance.stuckMemo`): a run that does the
-work these skip and charge. -/
+work these skip and charge. The options are erased, which turns them off (their defaults), so that the scopes a header
+elaborated again leaves hold only the values the header set itself (`sharingOptsUnset`). -/
 private def withoutSharedScope (cs : Command.State) : Command.State :=
   { cs with scopes := cs.scopes.map fun s =>
-      { s with opts := ((s.opts.erase `synthInstance.sharedScope).setBool `synthInstance.sharedDefEqWorkAdmission false)
-        |>.setBool `synthInstance.stuckMemo false } }
+      { s with opts := ((s.opts.erase `synthInstance.sharedScope).erase `synthInstance.sharedDefEqWorkAdmission)
+        |>.erase `synthInstance.stuckMemo } }
+
+/-- `opts` with each option of `sharingOpts` set where `opts` holds no value for it. The scopes that a header elaborated
+again without the shared scope leaves (`withoutSharedScope` erased these options) then share as those of its first
+elaboration do: where the header set one of these options itself, its value stays (B278). -/
+private def sharingOptsUnset (opts : Options) (scope? : Option Nat) : Options := Id.run do
+  let mut opts := opts
+  for (k, v) in sharingOpts {} scope? do
+    unless opts.contains k do opts := opts.insert k v
+  return opts
 
 /-- The time left before the worker's alarm (`--timeout`, which ends the process), by the wall clock or by CPU seconds,
 whichever is nearer, in nanoseconds; `0` when no alarm is armed (`runtime/turbo.c`). -/
@@ -715,9 +725,11 @@ private def elaborateDoingTheWork {α : Type} (cs : Command.State) (rejected : �
 /-- The trusted header `text` elaborated in `headerBase base`, which shares instance answers like the candidates after
 it and so charges what the answers cost where they were found: like a candidate (`elaborateDoingTheWork`), a header
 that overflowed a limit only because of such charges, whether rejected (B162) or accepted (B277), is elaborated again
-without the shared scope, which decides, and Lean, which does the work, accepts what that run accepts. The scopes of a header elaborated again then share as `headerBase`
-makes them, for what follows it. A first elaboration may start from the steps of another header (`prefix?`) and
-record its own (`record?`); a second does neither, and leaves no steps recorded. -/
+without the shared scope, which decides, and Lean, which does the work, accepts what that run accepts. The scopes of a
+header elaborated again then share as those of a first elaboration do, for what follows it: each of the options that
+`headerBase` sets is set in them where the header did not set it itself (`sharingOptsUnset`, B278). Its commands, and
+their effects outside Lean's state, have then run twice. A first elaboration may start from the steps of another header
+(`prefix?`) and record its own (`record?`); a second does neither, and leaves no steps recorded. -/
 private def runHeaderText (base : Command.State) (text : String) (rl : Bool)
     (prefix? : Option (Nat × Array HeaderStep) := none)
     (record? : Option (Nat × IO.Ref (Array HeaderStep)) := none) : IO Run := do
@@ -729,7 +741,7 @@ private def runHeaderText (base : Command.State) (text : String) (rl : Bool)
       else runText cs text true false rl (prefix? := prefix?) (record? := record?)
   if !again then return run
   let scope? ← instanceScope? base
-  return { run with state.scopes := run.state.scopes.map fun s => { s with opts := sharingOpts s.opts scope? } }
+  return { run with state.scopes := run.state.scopes.map fun s => { s with opts := sharingOptsUnset s.opts scope? } }
 
 private def elaborateTrustedHeader (base : Command.State) (text : String) (rl : Bool)
     (key : HeaderKey) (prefixes : Nat) : IO HeaderCheckpoint := do

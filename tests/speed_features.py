@@ -1162,6 +1162,25 @@ class SpeedFeatures(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(shared[name]["ok"], alone[name]["ok"], (shared[name], alone[name]))
 
+    def test_a_header_elaborated_again_keeps_the_sharing_options_it_set_itself(self):
+        # The scopes a trusted header leaves share instance answers as the pool set them before the header ran, except
+        # where the header set one of those options itself. A header elaborated again (it overflowed a limit only
+        # through recorded charges, see the tests above) runs without the shared scope, and the pool then set the
+        # options in every scope the header left, over the header's own values: a candidate that closed the header's
+        # namespace found `synthInstance.stuckMemo` on after a second elaboration of the header and off after a first
+        # one (review-m24 F6, B278). Now the header's own values stay either way.
+        e = "(List.replicate 150 0).length = 150"
+        hdr = f"theorem hdr : True := by\n  have _h : {e} := rfl\n  trivial\nset_option synthInstance.stuckMemo false\n"
+        cmd = ("end Foo\nopen Lean in\nrun_cmd do\n"
+               "  if (← getOptions).getBool `synthInstance.stuckMemo then throwError \"the stuck memo is on\"\n"
+               "theorem proof : True := trivial")
+        rows = [request(name, cmd, header=limit + hdr + "namespace Foo\n")
+                for name, limit in (("again", "set_option maxHeartbeats 260 in\n"), ("first", ""))]
+        got = {r["id"]: r for r in batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "0")}
+        for name in ("again", "first"):
+            with self.subTest(name):
+                self.assertTrue(got[name]["ok"], got[name])
+
     def test_a_request_that_writes_leans_builtin_table_passes_no_elaborator_off_as_leans(self):
         # Library search's lemma cache serves `solve_by_elim`'s default lemmas only while identifiers elaborate as
         # Lean's own elaborators elaborate them (B270), and told Lean's own by the names in Lean's builtin table, which
