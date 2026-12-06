@@ -1033,6 +1033,30 @@ private def inductiveInput (find? : Name → Option ConstantInfo) (ci : Constant
     pure ({ name := n, type := w.type, ctors } : InductiveType)
   return some (v.all.head?.getD v.name, .inductDecl v.levelParams v.numParams types false)
 
+/-- `e` with the proof of each block theorem it uses (`ParallelBlocks.blockTheoremsExt`) in its place, applied to the
+context the block was proved in: as `lean` has a block's proof in the proof that contains it, so that the kernel
+checks the two together, under the limits and in the heartbeat count of the declaration that contains them (B342). -/
+private partial def inlineBlocks (blocks : NameSet) (find? : Name → Option ConstantInfo) (e : Expr) : Expr :=
+  e.replace fun s =>
+    match s.getAppFn with
+    | .const n us =>
+      if blocks.contains n then
+        match find? n with
+        | some (.thmInfo v) =>
+          some <| (inlineBlocks blocks find? (v.value.instantiateLevelParams v.levelParams us)).beta
+            (s.getAppArgs.map (inlineBlocks blocks find?))
+        | _ => none
+      else none
+    | _ => none
+
+/-- `d` with the proofs of the block theorems it uses in their places (`inlineBlocks`). -/
+private def inlineDecl (blocks : NameSet) (find? : Name → Option ConstantInfo) : Declaration → Declaration
+  | .thmDecl v => .thmDecl { v with value := inlineBlocks blocks find? v.value }
+  | .defnDecl v => .defnDecl { v with value := inlineBlocks blocks find? v.value }
+  | .opaqueDecl v => .opaqueDecl { v with value := inlineBlocks blocks find? v.value }
+  | .mutualDefnDecl vs => .mutualDefnDecl (vs.map fun v => { v with value := inlineBlocks blocks find? v.value })
+  | d => d
+
 /-- What the kernel is given for `ci`, and the name that stands for it in the order: a block's first. -/
 private def kernelInput (rl : Bool) (find? : Name → Option ConstantInfo) (ci : ConstantInfo) :
     Except String (Name × Declaration) := do
@@ -1073,10 +1097,15 @@ constant of each name: an environment's, or an exported file's. An inductive blo
 constructors and recursors the kernel makes: they must be `find?`'s, as Lean's replay requires
 (`checkPostponedConstructors`, `checkPostponedRecursors`). -/
 private def replayFrom (base : Environment) (find? : Name → Option ConstantInfo) (names : Array Name) (rl := false)
-    (limits : Name → KernelLimits := fun _ => replayLimits) : Except String Environment := do
+    (limits : Name → KernelLimits := fun _ => replayLimits) (blocks : NameSet := {}) : Except String Environment := do
+  -- With `--block-helpers`, a block proved apart is a theorem of its own (`blocks`): the kernel is given its proof
+  -- where it is used (`inlineDecl`), and checks the theorem on its own too, without limits, as a constant (B342).
+  let inline := names.any blocks.contains
+  let limits := if inline then fun n => if blocks.contains n then replayLimits else limits n else limits
   let inputs ← names.mapM fun n => do
     let some ci := find? n | throw s!"missing declaration `{n}`"
-    return (ci, ← kernelInput rl find? ci)
+    let (first, d) ← kernelInput rl find? ci
+    return (ci, first, if inline then inlineDecl blocks find? d else d)
   let env ← do
     -- Most proofs add one declaration and need no dependency graph.
     if inputs.size ≤ 1 then inputs.foldlM (fun cur (_, first, d) => kernelAdd cur d (limits first)) base else
@@ -1100,6 +1129,7 @@ private def replayFrom (base : Environment) (find? : Name → Option ConstantInf
 
 private def replay (base env : Environment) (names : Array Name) (rl := false) : Except String Environment :=
   replayFrom base (fun n => env.find? n <|> env.toKernelEnv.find? n) names rl (limitsIn env)
+    (ParallelBlocks.blockTheoremsExt.getState env)
 
 /-- `replayFrom`, inductive types included. Each inductive block is one node of its order, checked under the limits
 `lean` checks it under (its first type's), as every other declaration is: Lean's replay, which checked the blocks
@@ -1107,24 +1137,27 @@ here before, and with them every candidate declaration their constructors and re
 (`addDeclCore 0 0`), so a declaration `lean`'s kernel rejects for its limits passed once an inductive type named it
 (B340). -/
 private def replayAllFrom (base : Environment) (find? : Name → Option ConstantInfo) (names : Array Name)
-    (rl := false) (limits : Name → KernelLimits := fun _ => replayLimits) : IO Environment :=
-  IO.ofExcept <| replayFrom base find? names rl limits
+    (rl := false) (limits : Name → KernelLimits := fun _ => replayLimits) (blocks : NameSet := {}) : IO Environment :=
+  IO.ofExcept <| replayFrom base find? names rl limits blocks
 
 private def replayAll (base env : Environment) (names : Array Name) (rl := false) : IO Environment :=
   replayAllFrom base (fun n => env.find? n <|> env.toKernelEnv.find? n) names rl (limitsIn env)
+    (ParallelBlocks.blockTheoremsExt.getState env)
 
 /-- Kernel-check the constants `find?` gives for `names` onto `base`, inductive types included, each under the
 limits `limits` gives for it: by default `replayLimits`, as Lean's replay checks them, for constants whose limits are
 not known, such as an exported file's. Returns the environment the kernel built, or why it refused. -/
 def replayConstants (base : Environment) (find? : Name → Option ConstantInfo) (names : Array Name) (rl := false)
-    (limits : Name → KernelLimits := fun _ => replayLimits) : IO (Except String Environment) := do
-  try return .ok (← replayAllFrom base find? names rl limits) catch e => return .error (toString e)
+    (limits : Name → KernelLimits := fun _ => replayLimits) (blocks : NameSet := {}) :
+    IO (Except String Environment) := do
+  try return .ok (← replayAllFrom base find? names rl limits blocks) catch e => return .error (toString e)
 
 /-- Kernel-check every declaration `env` holds beyond `base`, inductive types included, whatever
 options were in force when they were added, under the kernel limits `lean` checks each under (`limitsIn`).
 Returns the environment the kernel built, or why it refused. -/
 def replayAdded (base env : Environment) (rl := false) : IO (Except String Environment) :=
   replayConstants base (fun n => env.find? n <|> env.toKernelEnv.find? n) (addedNames base env) rl (limitsIn env)
+    (ParallelBlocks.blockTheoremsExt.getState env)
 
 /-- Elaborate a statement the way a theorem header is elaborated: the binders of a leading `∀`
 are introduced with `elabBinders`, and pending instance problems are solved before the binders

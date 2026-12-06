@@ -2023,6 +2023,54 @@ class SpeedFeatures(unittest.TestCase):
         self.assertEqual(sorted(plain["warnings"]), [f"note {i}" for i in range(6)])
         self.assertEqual(sorted(helped["warnings"]), sorted(plain["warnings"]))
 
+    def test_block_helpers_keep_the_kernel_checks_lean_makes(self):
+        # A block a helper proved came back as a theorem of its own, which the kernel checked apart, its heartbeats
+        # counted from 0, where `lean` checks a block's proof inside the proof that contains it, in one count: two
+        # blocks that `lean` rejects together under `maxHeartbeats 200` ("(kernel) deterministic timeout"; 143
+        # thousand for one, 262 for both, on v4.33.0-v4.35.0) passed once a helper took one. And a lemma a helper's
+        # block made under `set_option … in` (omega's) was added where the block joined, under the options there:
+        # `maxRecDepth 13`, under which `lean`'s kernel rejects it ("deep recursion detected"), was lost (B342). With
+        # one helper, forked at the first block, whichever process takes that block naps while the other takes the
+        # second and the third, and then takes the fourth: the second and the fourth are proved apart, whichever
+        # process is the helper.
+        nap = 'open Lean Elab Tactic in\nelab "nap " n:num : tactic => IO.sleep n.getNat.toUInt32\n'
+        kernel_rfl = ('open Lean Elab Tactic Meta in\nelab "kernel_rfl" : tactic => do\n  let g ← getMainGoal\n'
+                      '  let some (_, lhs, _) := (← g.getType).eq? | throwError "not an equation"\n'
+                      '  g.assign (← mkEqRefl lhs)\n')
+        s64 = "∀ x : Nat, " + " + ".join(["x"] * 64) + " ≥ x"
+
+        def blocks(*steps):
+            return "".join(f"  have b{j} : {t} := by\n    {tac}\n" for j, (t, tac) in enumerate(steps)) + "  trivial"
+
+        def wait(ms):
+            return ("True", f"nap {ms}\n    trivial")
+
+        cases = {
+            "summed": lambda m: nap + kernel_rfl + f"set_option maxHeartbeats {m} in\ntheorem proof : True := by\n"
+            + blocks(wait(300), ("(List.replicate 2000 2).sum = 4000", "kernel_rfl"), wait(600),
+                     ("(List.replicate 2000 3).sum = 6000", "kernel_rfl")),
+            "lemma, second": lambda m: nap + "theorem proof : True := by\n"
+            + blocks(wait(300), (s64, f"set_option maxRecDepth {m} in omega"), wait(600), ("True", "trivial")),
+            "lemma, fourth": lambda m: nap + "theorem proof : True := by\n"
+            + blocks(wait(300), ("True", "trivial"), wait(600), (s64, f"set_option maxRecDepth {m} in omega")),
+        }
+        limits = {"summed": (200, 1000), "lemma, second": (13, 100), "lemma, fourth": (13, 100)}
+        eager = dict(LEANER_BLOCK_FORK_AFTER_MS="0", LEANER_BLOCK_MIN="1", LEANER_BLOCK_MEAN_MS="0")
+        env = {k: v for k, v in os.environ.items() if k not in ("LEAN_PATH", "LEAN_SYSROOT")}
+        with tempfile.TemporaryDirectory(prefix="leaner-blocks-") as directory:
+            path = Path(directory, "Blocks.lean")
+            for name, case in cases.items():
+                for m, accepted in zip(limits[name], (False, True)):
+                    path.write_text("import Lean\n" + case(m) + "\n")
+                    run = subprocess.run([LEAN, "-DautoImplicit=false", "-DrelaxedAutoImplicit=false", str(path)],
+                                         capture_output=True, text=True, timeout=120, env=env)
+                    self.assertEqual(run.returncode == 0, accepted, (name, m, run.stdout))
+                    for flags in ((), ("--block-helpers", "1")):
+                        with self.subTest(case=name, limit=m, flags=flags):
+                            verdict = batch([request(name, case(m))], "--mode", "pool", "--jobs", "1", *flags,
+                                            env=eager)[0]
+                            self.assertEqual(verdict["ok"], accepted, (verdict["errors"], verdict["decls"]))
+
     def test_a_multi_threaded_worker_forks_no_block_helpers(self):
         # A task run before the blocks leaves the worker's task manager a thread, which a forked helper does not
         # get while its manager still counts it. A helper's own task then waited forever, and so did the request,

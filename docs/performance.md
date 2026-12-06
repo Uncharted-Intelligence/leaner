@@ -78,11 +78,13 @@ candidate that recovers from an error is still accepted.
 `--block-helpers N` lets a worker that proves a candidate with at least four
 `have … := by` or `calc` blocks fork up to `N` helpers, into hardware threads
 no worker is using, which prove blocks in parallel. The kernel checks every
-block's proof as before. No helper is forked while every hardware thread is
-busy. With fewer workers it can cost time: with 64 workers on the 64 cores
-above, `--block-helpers 4` made the 300 slowest of the 10,000 Mathlib proofs
-39% slower to check and all of them 4% slower, its helpers sharing cores with
-workers. Helpers are forked only while a candidate (a statement's, a prepared
+block's proof as `lean` does: as part of the proof that contains it, under that
+declaration's limits and in its heartbeat count, and a lemma a block makes
+under the limits in force where the block made it. No helper is forked while
+every hardware thread is busy. With fewer workers it can cost time: with 64
+workers on the 64 cores above, `--block-helpers 4` made the 300 slowest of the
+10,000 Mathlib proofs 39% slower to check and all of them 4% slower, its
+helpers sharing cores with workers. Helpers are forked only while a candidate (a statement's, a prepared
 one, a proof or a whole file) is elaborated, and are gone when that ends:
 never for a trusted header, nor in the tactic server. Only a single-threaded
 worker forks them, so not under `--mt-workers`, nor for a whole file without

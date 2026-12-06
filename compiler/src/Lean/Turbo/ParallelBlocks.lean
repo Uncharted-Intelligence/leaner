@@ -363,9 +363,23 @@ builtin_initialize parentPidRef : IO.Ref UInt32 ← IO.mkRef 0
 builtin_initialize spentRef : IO.Ref Nat ← IO.mkRef 0
 /-- How many blocks the worker proved itself, this request. -/
 builtin_initialize provedRef : IO.Ref Nat ← IO.mkRef 0
-/-- The block theorems this process added: a candidate restored from an earlier one's snapshot refers to
+/-- A theorem this process added for a block (`addAux`), or a lemma a block made (`addLemmas`), as `ensureAux` adds
+it again: a block's as a block's (`blockTheoremsExt`), a lemma under its kernel limits. -/
+structure AuxTheorem where
+  params : List Name
+  type   : Expr
+  value  : Expr
+  /-- A lemma's kernel limits; `none` for a block's theorem. -/
+  lemmaLimits? : Option Turbo.KernelLimits
+/-- The block theorems and lemmas this process added: a candidate restored from an earlier one's snapshot refers to
 that one's. -/
-builtin_initialize auxRef : IO.Ref (NameMap (List Name × Expr × Expr)) ← IO.mkRef {}
+builtin_initialize auxRef : IO.Ref (NameMap AuxTheorem) ← IO.mkRef {}
+/-- The theorems that blocks proved apart were added as (`addAux`). The checker gives the kernel such a theorem's
+proof where it is used, as `lean` has a block's proof in the proof that contains it, so that the two are checked
+together: under the limits, and in the heartbeat count, of the declaration that contains them (B342). In the
+environment, like `Turbo.kernelLimitsExt`. -/
+builtin_initialize blockTheoremsExt : EnvExtension NameSet ←
+  registerEnvExtension (pure {}) (asyncMode := .local)
 
 /-- Every message logged so far, reported ones first, as the command's output lists them. -/
 def allMessages (log : MessageLog) : Array Message := log.reported.toArray ++ log.unreported.toArray
@@ -551,6 +565,9 @@ structure Lemma where
   value  : Expr
   /-- `none` for a theorem; a definition's safety otherwise (`mkAuxLemma` makes unsafe ones opaque). -/
   safety : Option DefinitionSafety
+  /-- The kernel limits `lean` checks it under, those in force where the block made it (`Turbo.kernelLimitsExt`):
+  the parent adds it under them, not under its own where it joins the block (B342). -/
+  limits : Turbo.KernelLimits := { maxHeartbeats := 0, maxRecDepth := 0 }
 
 def Lemma.toDeclaration (l : Lemma) : Declaration :=
   match l.safety with
@@ -572,7 +589,7 @@ def addedLemmas (env0 : Environment) (auxName : Name) : TermElabM (Option (Array
     if env0.constants.map₂.contains c || isReservedName env c then continue
     let some l := Lemma.ofConstant? info | note s!"block added {c}, which cannot be sent"; return none
     unless auxName.isPrefixOf c do note s!"block added {c} outside its name"; return none
-    lemmas := lemmas.push l
+    lemmas := lemmas.push { l with limits := ((Turbo.kernelLimitsExt.getState env).find? c).getD l.limits }
   return some lemmas
 
 /-- What a helper reports for a block it proved: the messages the block logged and, when it can be sent,
@@ -603,6 +620,8 @@ def encodeLemma (l : Lemma) : Codec.M Unit := do
   encodeNames l.params
   encodeTerm l.type
   encodeTerm l.value
+  Codec.nat l.limits.maxHeartbeats
+  Codec.nat l.limits.maxRecDepth
 
 def encodeReport (messages : Array SerialMessage) (proof? : Option (ByteArray × Array Lemma))
     : Except String ByteArray :=
@@ -759,8 +778,9 @@ def decodeLemma : Codec.D Lemma := do
   let params ← decodeNames
   let type ← decodeTerm
   let value ← decodeTerm
+  let limits := { maxHeartbeats := ← Codec.rnat, maxRecDepth := ← Codec.rnat }
   let safety := match kind with | 0 => none | 1 => some .safe | 2 => some .unsafe | _ => some .partial
-  return { name, params, type, value, safety }
+  return { name, params, type, value, safety, limits }
 
 def decodeMessages : Codec.D (Array SerialMessage) := do
   let n ← Codec.rnat
@@ -815,21 +835,29 @@ def addQuietly (decl : Declaration) : TermElabM Bool := do
     note s!"declaration {decl.getNames} refused: {← e.toMessageData.toString}"
     setEnv env; setDeclNGen ngen; return false
 
+/-- `addQuietly` under the kernel limits `limits`, which `addDecl` records for the kernel's check (B330): a lemma's,
+those in force where its block made it, not those where the block joins (B342). Only the options change: the
+elaboration runs on under its own limits. -/
+def addUnder (limits : Turbo.KernelLimits) (decl : Declaration) : TermElabM Bool := do
+  let set (o : Options) := maxRecDepth.set (maxHeartbeats.set o (limits.maxHeartbeats / 1000)) limits.maxRecDepth
+  withTheReader Core.Context (fun c => { c with options := set c.options }) (addQuietly decl)
+
 /-- Adds the lemmas a helper's block made, each after those it uses; `false` if one cannot be added. -/
 partial def addLemmas (lemmas : Array Lemma) : TermElabM Bool := do
   if lemmas.isEmpty then return true
   let ready ← lemmas.filterM fun l => return (← constantsAvailable l.type) && (← constantsAvailable l.value)
   if ready.isEmpty then note "lemmas depend on each other circularly"; return false
   for l in ready do
-    unless ← addQuietly l.toDeclaration do return false
-    auxRef.modify (·.insert l.name (l.params, l.type, l.value))
+    unless ← addUnder l.limits l.toDeclaration do return false
+    auxRef.modify (·.insert l.name { params := l.params, type := l.type, value := l.value, lemmaLimits? := some l.limits })
   addLemmas (lemmas.filter fun l => !ready.any (·.name == l.name))
 
 /-- Adds block `p`'s theorem with `value` as its proof; `false` when it is refused. -/
 def addAux (p : Pending) (value : Expr) : TermElabM Bool := do
   unless ← addQuietly (.thmDecl { name := p.auxName, levelParams := p.params, type := p.type, value }) do
     return false
-  auxRef.modify (·.insert p.auxName (p.params, p.type, value))
+  modifyEnv (blockTheoremsExt.modifyState · (·.insert p.auxName))
+  auxRef.modify (·.insert p.auxName { params := p.params, type := p.type, value, lemmaLimits? := none })
   return true
 
 /-- Moves the messages logged since `before` to position `at_`: where the block they belong to was. -/
@@ -879,11 +907,14 @@ def settle (s : Session) (p : Pending) (shift : Nat) : TermElabM Nat := do
   return shift + ((← logSize) - before)
 
 /-- Adds `c` from the theorems this process made, after those its proof uses, when it is missing. -/
-partial def ensureAux (known : NameMap (List Name × Expr × Expr)) (c : Name) : TermElabM Unit := do
+partial def ensureAux (known : NameMap AuxTheorem) (c : Name) : TermElabM Unit := do
   if (← getEnv).contains c then return
-  let some (params, type, value) := known.find? c | return
-  for d in value.getUsedConstants do ensureAux known d
-  discard <| addQuietly (.thmDecl { name := c, levelParams := params, type, value })
+  let some a := known.find? c | return
+  for d in a.value.getUsedConstants do ensureAux known d
+  let decl := .thmDecl { name := c, levelParams := a.params, type := a.type, value := a.value }
+  match a.lemmaLimits? with
+  | some limits => discard <| addUnder limits decl
+  | none => if ← addQuietly decl then modifyEnv (blockTheoremsExt.modifyState · (·.insert c))
 
 /-- A candidate restored from an earlier one's snapshot uses that one's block theorems: added again. -/
 def restoreReferenced (mainMVar : MVarId) : TermElabM Unit := do
