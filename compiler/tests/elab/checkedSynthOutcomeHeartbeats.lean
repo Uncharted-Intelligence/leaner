@@ -9,9 +9,12 @@ built it, as `Add ?α` with `?α := Nat` where a problem posed on its own is `Ad
 costs the steps of posing it too. So `synthInstance? (Add Nat)` after `synthInstance? (HAdd Nat Nat ?γ)` in one scope
 cost more checked than plain, `HAdd Nat Nat ?γ` after `Add Nat` cost less, and a search that ran into a subgoal that
 had failed as a problem of its own was charged for the problem's search. Now a problem posed on its own is searched,
-and what its search found serves no subgoal. A search that uses no outcome of an earlier search costs the same checked
-and plain; one that uses a failure an earlier search found for the same subgoal costs no more checked than plain.
-Stock Lean does not read the option, and has no scopes to register. -/
+and what its search found serves no subgoal. Subgoals with one key but made differently cost differently too: `Add Nat`
+as the instance argument `[Add Nat]` is made of no metavariable. What a search found for one served the other, charged
+what it cost there, more or less than the other's search (B259 F9). Now an outcome serves only subgoals made alike. A
+search that uses no outcome of an earlier search costs the same checked and plain; one that uses a failure an earlier
+search found for the same subgoal costs no more checked than plain. Stock Lean does not read the option, and has no
+scopes to register. -/
 
 /-- The heartbeats of `x`, run after `setup`; then the state, the name generator included, is restored. -/
 def heartbeatsAfter (setup x : MetaM Unit) : MetaM Nat := do
@@ -35,7 +38,8 @@ unsafe def registerScopeImpl : CoreM (Option Nat) := do
   let env ← getEnv
   let name := `Lean.Meta.registerSharedSynthInstanceScope
   unless env.contains name do return none
-  let f ← IO.ofExcept <| env.evalConst (Environment → Array (Environment → USize) → IO Nat) (← getOptions) name
+  let f ← IO.ofExcept <|
+    env.evalConst (Environment → Array (Environment → USize) → IO Nat) (← getOptions) name
   return some (← f env #[])
 
 @[implemented_by registerScopeImpl] opaque registerScope : CoreM (Option Nat)
@@ -90,31 +94,53 @@ class Twice (α : Type) : Prop
 instance twice₁ [NeedsNoInst α] : Twice α := ⟨⟩
 instance twice₂ [NeedsNoInst α] : Twice α := ⟨⟩
 
+/-- Needs `NeedsNoInst Nat` as such, a subgoal made of no metavariable, unlike `Twice Nat`'s `NeedsNoInst ?α`. -/
+class NeedsWrap (α : Type) : Prop
+
+instance needsWrapNat [NeedsNoInst Nat] : NeedsWrap Nat := ⟨⟩
+
+/-- Needs `Add Nat` as such, unlike `HAdd Nat Nat ?γ`, whose instance `instHAdd` needs `Add ?α` with `?α := Nat`. -/
+class AddWrap (α : Type) : Prop
+
+instance addWrapNat [Add Nat] : AddWrap Nat := ⟨⟩
+
 elab "check_outcomes" : tactic => do
   let nat := mkConst ``Nat
   let addNat := mkApp (mkConst ``Add [.zero]) nat
   let twiceNat := mkApp (mkConst ``Twice) nat
   let needsNat := mkApp (mkConst ``NeedsNoInst) nat
+  let needsWrapNat := mkApp (mkConst ``NeedsWrap) nat
+  let addWrapNat := mkApp (mkConst ``AddWrap) nat
   let hAddNat : MetaM Expr := do
     return mkApp3 (mkConst ``HAdd [.zero, .zero, .zero]) nat nat (← mkFreshExprMVar (mkSort (.succ .zero)))
   let synth (type : MetaM Expr) : MetaM Unit := do discard <| synthInstance? (← type)
   let after (first : MetaM Expr) : MetaM Unit := do clearInstanceCache; synth first
   let mut failures : Array MessageData := #[]
   -- Searches that use no outcome of an earlier search: `Add Nat` after `HAdd Nat Nat ?γ`, whose search shared the
-  -- answer of its subgoal `Add ?α`, `?α := Nat`, and `HAdd Nat Nat ?γ` after `Add Nat`, posed on its own.
+  -- answer of its subgoal `Add ?α`, `?α := Nat`, and `HAdd Nat Nat ?γ` after `Add Nat`, posed on its own; then
+  -- `HAdd Nat Nat ?γ` after `AddWrap Nat`, whose search shared the answer of its subgoal `Add Nat`, made of no
+  -- metavariable, and `AddWrap Nat` after `HAdd Nat Nat ?γ`.
   let alike : List (String × MetaM Unit × MetaM Unit) := [
     ("synthInstance? (Add Nat) after synthInstance? (HAdd Nat Nat ?γ)", after hAddNat, synth (pure addNat)),
-    ("synthInstance? (HAdd Nat Nat ?γ) after synthInstance? (Add Nat)", after (pure addNat), synth hAddNat)]
+    ("synthInstance? (HAdd Nat Nat ?γ) after synthInstance? (Add Nat)", after (pure addNat), synth hAddNat),
+    ("synthInstance? (HAdd Nat Nat ?γ) after synthInstance? (AddWrap Nat)", after (pure addWrapNat), synth hAddNat),
+    ("synthInstance? (AddWrap Nat) after synthInstance? (HAdd Nat Nat ?γ)", after hAddNat, synth (pure addWrapNat))]
   for (name, setup, row) in alike do
     let (plain, checked) ← plainAndChecked true setup row
     unless checked.foldl min checked[0]! == plain.foldl min plain[0]! do
       failures := failures.push m!"{name}, in one scope: {plain} heartbeats plain, {checked} checked"
-  -- `Twice Nat` after `NeedsNoInst Nat` failed on its own: the subgoal `NeedsNoInst ?α` is searched, as in Lean, and
-  -- its subgoal `NoInst ?α'` fails as it did in the first search, which a checked run remembers.
-  let (plain, checked) ← plainAndChecked false (after (pure needsNat)) (synth (pure twiceNat))
-  unless checked.foldl min checked[0]! ≤ plain.foldl min plain[0]! do
-    failures := failures.push
-      m!"synthInstance? (Twice Nat) after synthInstance? (NeedsNoInst Nat): {plain} heartbeats plain, {checked} checked"
+  -- Searches that use a failure an earlier search found for a subgoal made alike, which a checked run remembers:
+  -- `Twice Nat` after `NeedsNoInst Nat` failed on its own, where the subgoal `NeedsNoInst ?α` is searched, as in Lean,
+  -- and its subgoal `NoInst ?α'` fails as it did in the first search; `NeedsWrap Nat` after `Twice Nat`, where the
+  -- subgoal `NeedsNoInst Nat`, made of no metavariable, is searched, and its subgoal `NoInst ?α'` fails as before.
+  let reusing : List (String × MetaM Unit × MetaM Unit) := [
+    ("synthInstance? (Twice Nat) after synthInstance? (NeedsNoInst Nat)", after (pure needsNat), synth (pure twiceNat)),
+    ("synthInstance? (NeedsWrap Nat) after synthInstance? (Twice Nat)", after (pure twiceNat),
+      synth (pure needsWrapNat))]
+  for (name, setup, row) in reusing do
+    let (plain, checked) ← plainAndChecked false setup row
+    unless checked.foldl min checked[0]! ≤ plain.foldl min plain[0]! do
+      failures := failures.push m!"{name}: {plain} heartbeats plain, {checked} checked"
   unless failures.isEmpty do
     throwError MessageData.joinSep failures.toList "\n"
 

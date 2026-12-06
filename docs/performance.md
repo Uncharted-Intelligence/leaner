@@ -116,8 +116,9 @@ charged what finding it cost wherever Lean would search for it again: Lean keeps
 an answer only under the local instances and depth it was found at, and each of
 its searches derives its subproblems anew. An answer or failure found for a
 problem posed on its own serves only that problem posed again, and one found for a
-subproblem of a search only such subproblems, as the two searches cost
-differently. An instance problem that is stuck
+subproblem of a search only subproblems whose types their searches built alike
+from metavariables, as these searches cost differently (unifying `Add ?α` with
+`?α := Nat` takes more than unifying `Add Nat`). An instance problem that is stuck
 exactly as at its last attempt is skipped, and charged what that attempt cost,
 as Lean attempts it again. The unifier's memos start empty for each candidate.
 The charge is close but not exact, because
