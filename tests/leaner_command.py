@@ -355,13 +355,21 @@ class LeanerCheck(unittest.TestCase):
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.addCleanup(run.kill)
         for _ in range(3000):
-            engine = subprocess.run(["pgrep", "-P", str(run.pid)], text=True, capture_output=True).stdout.split()
+            # The engine, by its arguments: `leaner`, a shell script, has children of its own before it runs `lean`.
+            engine = subprocess.run(["pgrep", "-P", str(run.pid), "-f", "turbo --mode pool"], text=True,
+                                    capture_output=True).stdout.split()
             if engine or run.poll() is not None:
                 break
             time.sleep(0.01)
         self.assertTrue(engine, "no engine started")
         time.sleep(after)
-        os.kill(int(engine[0]), signal.SIGKILL)
+        try:
+            os.kill(int(engine[0]), signal.SIGKILL)
+        except ProcessLookupError:
+            # Once, under load, the engine was gone when it was to be killed, and nothing said why (B333).
+            run.kill()
+            out, err = run.communicate(timeout=120)
+            self.fail(f"the engine {engine[0]} ended before it was stopped: {out}{err[-3000:]}")
         out, err = run.communicate(timeout=120)
         return run.returncode, out, err
 
