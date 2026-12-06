@@ -275,10 +275,15 @@ private def rememberRewrite (e proof : Expr) (setting : RewriteSetting) (config 
         { setting, reads, result?, work := work - 1 }
   IO.setNumHeartbeats done
 
+/-- The environment, taken out of the core state here. Read with `getEnv`, it is taken out only where it is used, which
+the compilers of v4.33 and v4.34 put after the attempt: the whole state was held meanwhile, so the attempt's first
+change to it copied it, a heartbeat that a plain run does not spend (B313). -/
+@[noinline] private def environmentNow : CoreM Environment := getEnv
+
 /-- `tryTheoremWithExtraArgsCore`, in a run that remembers attempts: a repeat is charged what the attempt took, and
 neither looking for a repeat nor remembering an attempt is charged. The count is read on entry and set back to it after
 the lookup; after an attempt, `rememberRewrite` sets it to where the attempt left it, and the attempt's own result
-object is returned. -/
+object is returned. Nothing the attempt changes is held across it but the environment (`environmentNow`). -/
 private def tryTheoremRemembering (e : Expr) (thm : SimpTheorem) (numExtraArgs : Nat) : SimpM (Option Result) := do
   let start ← IO.getNumHeartbeats
   let setting ← rewriteSetting thm numExtraArgs
@@ -286,7 +291,7 @@ private def tryTheoremRemembering (e : Expr) (thm : SimpTheorem) (numExtraArgs :
   -- An attempt that applies the lemma records its use, and nothing else outside its result; `memo.work` counts it.
   if let some memo := memo? then
     if memo.result?.isSome then recordSimpTheorem thm.origin
-  let env ← getEnv
+  let env ← environmentNow
   let discharges ← dischargeCallsRef.get
   IO.setNumHeartbeats start
   if let some memo := memo? then
