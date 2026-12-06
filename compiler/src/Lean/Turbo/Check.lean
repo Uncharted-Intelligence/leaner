@@ -823,15 +823,16 @@ private def runTrustedHeader (base : Command.State) (text : String) (rl : Bool) 
     let some outcome ← IO.wait pending.result?
       | throw <| IO.userError "header elaboration was abandoned"
     match outcome with
-    -- A header that is not settled (`Run.unsettled`) leaves the waiting request to elaborate its own.
+    -- A header that is not settled (`Run.unsettled`), or that ended with an interruption pending (which its owner
+    -- hands on as not settled), leaves the waiting request to elaborate its own.
     | .ok entry => if shared entry && !entry.run.unsettled then return (entry.run, entry.result) else alone
     | .error e => if automatic then alone else throw e
   | .owner generation =>
     let outcome ← try
       pure (.ok (← elaborateTrustedHeader base text rl key config.headerPrefixes))
       catch e => pure (.error e)
-    -- Nor is a header kept, or its steps, that is not settled, or that ended with an interruption pending, which the
-    -- request reports (B287).
+    -- Nor is a header kept, or its steps, or handed to the requests waiting on it, that is not settled, or that ended
+    -- with an interruption pending, which the request reports (B287, B297).
     let pending ← Lean.Turbo.interrupted
     headerCacheRef.modify fun cache => Id.run do
       -- Reset may start a newer flight for the same key while this one finishes.
@@ -842,7 +843,8 @@ private def runTrustedHeader (base : Command.State) (text : String) (rl : Bool) 
         let keep := entry.result.errors.isEmpty && !entry.run.unsettled && pending == 0 && shared entry
         return if keep then cache.insert key entry capacity else cache
       | .error _ => return cache
-    promise.resolve outcome
+    promise.resolve <| if pending == 0 then outcome else
+      outcome.map fun entry => { entry with run := { entry.run with unsettled := true } }
     let entry ← IO.ofExcept outcome
     return (entry.run, entry.result)
 

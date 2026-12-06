@@ -1359,7 +1359,14 @@ class SpeedFeatures(unittest.TestCase):
         # `lean`'s verdict, which a check that charges no instance answer gives (v4.33.0 rejects the candidate).
         expected = batch([row], *common, "--no-shared-instances")[0]["ok"]
 
+        if not expected:
+            # Any rejection is then as `lean`'s, and the test cannot tell the builds apart (review-c29 D4, B297).
+            self.skipTest("lean rejects the candidate on this version (v4.33.0: its search for W overflows too)")
+        # The verdicts under a deadline: one inside the window is a timeout now, and was a conclusive rejection.
+        tights = []
+
         def decided_as_lean_or_undecided(got):
+            tights.append(got)
             return got["ok"] == expected or (not got["ok"] and got.get("timeout"))
 
         for ms in (10, 15, 20, 25, 30, 35, 40, 50, 60, 80):
@@ -1403,6 +1410,10 @@ class SpeedFeatures(unittest.TestCase):
                     resident.kill()
                     resident.wait()
                 resident.stdout.close()
+        # The window depends on the machine: where no deadline fell in it, the test showed nothing, and the build before
+        # B288 would have passed it too (review-c29 D4, B297).
+        if not any(not got["ok"] and got.get("timeout") for got in tights):
+            self.skipTest("no deadline fell in the window in which the first elaboration ends and the second cannot")
 
     def test_a_header_with_an_interruption_pending_after_an_overflow_is_not_kept(self):
         # A trusted header that overflowed a limit only through recorded charges is elaborated again doing the work, and
@@ -1437,6 +1448,7 @@ class SpeedFeatures(unittest.TestCase):
 
             try:
                 self.assertEqual(answer()["event"], "ready")
+                checked = 0
                 for attempt in ("first", "again"):
                     prepared = answer(dict(id=attempt, op="prepare", target="target", statement="flag = false",
                                            header=header))
@@ -1444,9 +1456,13 @@ class SpeedFeatures(unittest.TestCase):
                         continue
                     got = answer(dict(id=attempt, op="check-prepared", handle=prepared["handle"],
                                       cmd="theorem target : flag = false := rfl"))
+                    checked += 1
                     with self.subTest(attempt):
                         self.assertFalse(got["ok"], got)
                 self.assertTrue(os.path.exists(json.loads(marker)), "the header never ran")
+                if checked == 0:
+                    # No header was prepared, so nothing was checked (review-c29 D4, B297).
+                    self.skipTest("lean rejects the header on this version (v4.33.0: its search for W overflows)")
             finally:
                 resident.stdin.close()
                 try:
