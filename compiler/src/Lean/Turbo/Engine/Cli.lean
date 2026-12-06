@@ -540,8 +540,9 @@ def usage : String :=
   "               [--mt-workers]       # keep forked workers in multi-threaded mode (atomic\n" ++
   "                                    # reference counts, tasks on threads), as whole files\n" ++
   "                                    # without --strict always are\n" ++
-  "               [--no-shared-reductions] # do not let the kernel share closed-term reductions\n" ++
-  "                                    # of the warm environment across a worker's checks\n" ++
+  "               [--shared-reductions] # let the kernel share closed-term reductions of the warm\n" ++
+  "                                    # environment across a worker's checks (off: a shared answer\n" ++
+  "                                    # skips the heartbeats that Lean's kernel spends)\n" ++
   "               [--no-affinity]      # one request queue for all workers instead of one per\n" ++
   "                                    # worker by statement (idle workers take from others)\n" ++
   "               [--deadline-ms N]    # stop a check after N ms of wall-clock time (verdict\n" ++

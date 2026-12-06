@@ -320,6 +320,37 @@ class BatchTests(unittest.TestCase):
                 with self.subTest(maxHeartbeats=m, least=high2):
                     self.check(request(form2(m), both), ok)
 
+    def test_a_check_spends_the_kernel_heartbeats_lean_spends_after_other_checks(self):
+        # With shared reductions, the kernel answered a closed term's reduction or type from an earlier check of the
+        # same worker without the work, and so without its heartbeats: after a check at the least budget `lean`
+        # accepts, the same proof passed under one heartbeat less, which `lean` rejects (B335). They are off by
+        # default (`--shared-reductions` turns them on).
+        statements = {"sum": "(List.replicate 3000 1).sum = 3000", "length": "(List.range 2000).length = 2000"}
+        with tempfile.TemporaryDirectory(prefix="leaner-kernel-shared-") as directory:
+            path = os.path.join(directory, "Kernel.lean")
+
+            def lean(text):
+                Path(path).write_text(text + "\n")
+                return subprocess.run([LEAN, "-DautoImplicit=false", "-DrelaxedAutoImplicit=false", path],
+                                      capture_output=True, text=True, timeout=120, env=ENV)
+
+            for name, statement in statements.items():
+                def form(m, statement=statement):
+                    return f"set_option maxHeartbeats {m} in\ntheorem t : {statement} := by decide +kernel"
+
+                low, high = 10, 100000  # `lean` rejects at `low` and accepts at `high`
+                self.assertNotEqual(lean(form(low)).returncode, 0, name)
+                self.assertEqual(lean(form(high)).returncode, 0, name)
+                while high - low > 1:
+                    mid = (low + high) // 2
+                    low, high = (low, mid) if lean(form(mid)).returncode == 0 else (mid, high)
+                server = Resident()  # a fresh worker, whose kernel has answered nothing yet
+                self.addCleanup(server.close)
+                for m in (high, high - 1):  # the check at `lean`'s least comes first
+                    with self.subTest(statement=name, maxHeartbeats=m, least=high):
+                        result = server.send(request(form(m), statement))
+                        self.assertEqual(result["ok"], m >= high, result)
+
     def test_a_candidates_code_reads_the_options_lean_gives_it(self):
         # A candidate's code reads the options of its scope, where the checker kept two settings of its own that
         # `lean` does not give a file: `debug.skipKernelTC`, which left each declaration's kernel check to the

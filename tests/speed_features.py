@@ -2830,8 +2830,9 @@ class SpeedFeatures(unittest.TestCase):
         self.assertEqual(got["declared"]["axioms"], ["assumed"])
 
     def test_shared_reductions_keep_verdicts(self):
-        """The kernel's shared reductions change no verdict: candidates with their own auxiliary
-        declarations, universe-polymorphic statements and failing proofs agree with and without."""
+        """The kernel's shared reductions (`--shared-reductions`, off by default) change no verdict here:
+        candidates with their own auxiliary declarations, universe-polymorphic statements and failing proofs
+        agree with and without them."""
         rows = []
         poly = "∀ {α : Type u} (a : α), a = a"
         for i in range(3):
@@ -2847,7 +2848,7 @@ class SpeedFeatures(unittest.TestCase):
             rows.append(dict(id=f"bad-{i}", target="proof", statement=f"({i} : Nat) + 1 = {i}",
                              cmd=f"theorem proof : ({i} : Nat) + 1 = {i} := by decide"))
         verdicts = []
-        for flags in (("--jobs", "1"), ("--jobs", "1", "--no-shared-reductions"), ("--jobs", "2")):
+        for flags in (("--jobs", "1"), ("--jobs", "1", "--shared-reductions"), ("--jobs", "2", "--shared-reductions")):
             got = {r["id"]: (r["ok"], r.get("decls"), r.get("axioms"), r.get("errors"))
                    for r in batch(rows, "--mode", "pool", *flags)}
             self.assertEqual(len(got), len(rows), flags)
@@ -2865,7 +2866,7 @@ class SpeedFeatures(unittest.TestCase):
         rows = [dict(id="same", target="proof", statement="False", cmd=unsafe + "theorem proof : False := lcProof"),
                 dict(id="unsafe", target="proof", statement="True", cmd=unsafe + "theorem proof : True := trivial"),
                 dict(id="later", target="proof", statement="False", cmd="theorem proof : False := lcProof")]
-        for flags in ((), ("--no-shared-reductions",)):
+        for flags in ((), ("--shared-reductions",)):
             got = {r["id"]: r for r in batch(rows, "--mode", "pool", "--jobs", "1", *flags)}
             self.assertTrue(got["unsafe"]["ok"], got)
             for i in ("same", "later"):

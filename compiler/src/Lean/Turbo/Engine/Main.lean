@@ -161,9 +161,11 @@ structure Config where
       reference counts stay non-atomic, and tasks run inline (`Ffi.setSingleThreaded`). `--mt-workers`
       turns it off, and so does a whole file without `--strict` (`Config.singleThreaded`). -/
   singleThreadedWorkers : Bool := true
-  /-- The kernel shares the reductions and types of closed terms of the warm environment across
-      the declarations a worker checks (`Lean.Turbo.setSharedReductionEnv`). -/
-  sharedReductions : Bool := true
+  /-- `--shared-reductions`: the kernel shares the reductions and types of closed terms of the warm environment
+      across the declarations a worker checks (`Lean.Turbo.setSharedReductionEnv`). Off by default: a shared answer
+      skips the heartbeats and recursion depth that `lean`'s kernel spends on it, so a check could pass under limits
+      `lean` exceeds (B335). -/
+  sharedReductions : Bool := false
   /-- Queue each request with the worker its header and statement hash to, so one worker prepares
       a statement and keeps its candidates' snapshots; an idle worker takes from another's queue. -/
   affinity : Bool := true
@@ -310,6 +312,7 @@ def parseArgs (args : List String) : Except String Config := do
     | "--stop-at-first-error" :: t => c := { c with stopAtFirstError := true }; rest := t
     | "--block-helpers" :: v :: t => c := { c with blockHelpers := ← natArg "--block-helpers" v }; rest := t
     | "--mt-workers" :: t   => c := { c with singleThreadedWorkers := false }; rest := t
+    | "--shared-reductions" :: t => c := { c with sharedReductions := true }; rest := t
     | "--no-shared-reductions" :: t => c := { c with sharedReductions := false }; rest := t
     | "--no-affinity" :: t  => c := { c with affinity := false }; rest := t
     | "--warm-contexts" :: t => c := { c with warmContexts := true }; rest := t

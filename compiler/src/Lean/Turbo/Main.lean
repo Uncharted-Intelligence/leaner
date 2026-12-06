@@ -42,7 +42,10 @@ private structure Config where
   scopeHeaders : Bool := true
   headerPrefixes : Nat := 0
   singleThreaded : Bool := true
-  sharedReductions : Bool := true
+  /-- `--shared-reductions`: the kernel answers a closed term's reduction or type from an earlier check of the worker
+      (`setSharedReductionEnv`). Off by default: such an answer skips the heartbeats and recursion depth that `lean`'s
+      kernel spends on it, so a check could pass under limits `lean` exceeds (B335). -/
+  sharedReductions : Bool := false
   /-- `--deadline-ms N`: a check stops once `N` ms have passed unless its request names its own
       `deadline_ms`; `0` for none. The worker answers `"status": "timeout"` and keeps its state. -/
   deadlineMs : Nat := 0
@@ -100,6 +103,7 @@ private def parseArgs : List String → Config → Except String Config
   | "--no-shared-instances" :: rest, cfg => parseArgs rest { cfg with sharedInstances := false }
   | "--no-scope-header-cache" :: rest, cfg => parseArgs rest { cfg with scopeHeaders := false }
   | "--mt-worker" :: rest, cfg => parseArgs rest { cfg with singleThreaded := false }
+  | "--shared-reductions" :: rest, cfg => parseArgs rest { cfg with sharedReductions := true }
   | "--no-shared-reductions" :: rest, cfg => parseArgs rest { cfg with sharedReductions := false }
   | flag :: value :: rest, cfg => do parseArgs rest (← option cfg flag value)
   | [flag], _ => throw s!"missing value for turbo option `{flag}`"
@@ -122,7 +126,8 @@ private def help : String :=
   --block-helpers N          processes forked per candidate to prove its have-blocks alongside the\n\
                              worker (default 0: in order)\n\
   --mt-worker                keep the worker in multi-threaded mode (atomic reference counts)\n\
-  --no-shared-reductions     do not let the kernel share closed-term reductions across checks\n\
+  --shared-reductions        let the kernel share closed-term reductions across checks (off by default:\n\
+                             a shared answer skips the heartbeats Lean's kernel spends)\n\
   --heartbeats N             per-command heartbeat budget (default 200000)\n\
   --timeout-ms N             per-request wall deadline (default 60000); past it the worker is asked\n\
                              to stop the check and keeps its state (status timeout or canceled)\n\

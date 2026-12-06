@@ -333,8 +333,13 @@ the error lists of rejected candidates under `--stop-at-first-error`.
 
 ## Switches for comparisons
 
-`--mt-workers`, `--no-shared-instances`, `--no-shared-reductions`,
-`--no-affinity`, `--no-scope-header-cache` and `--candidate-snapshots 0` turn off
-what is on by default, for measuring what each brings. (Whole files without
+`--mt-workers`, `--no-shared-instances`, `--no-affinity`,
+`--no-scope-header-cache` and `--candidate-snapshots 0` turn off what is on by
+default, for measuring what each brings. `--shared-reductions` turns on what is
+off: the kernel answers a closed term's reduction or type from an earlier check
+of the same worker. It saved 0.43 % of the instructions on the 10,000 proofs,
+and it is off because such an answer skips the heartbeats and recursion depth
+that `lean`'s kernel spends on the term, so a check could pass under limits
+that `lean` exceeds. (Whole files without
 `--strict` always run in multi-threaded workers.) `--window N` fixes how
 many requests a worker is sent ahead, which is otherwise adaptive.
