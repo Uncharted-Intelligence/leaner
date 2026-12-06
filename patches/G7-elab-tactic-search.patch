@@ -42,7 +42,7 @@ index a996313..821ec7f 100644
      for binder in binders do
        let varUIds ← (← getBracketedBinderIds binder) |>.mapM (withFreshMacroScope ∘ MonadQuotation.addMacroScope)
 diff --git a/src/Lean/Elab/MutualDef.lean b/src/Lean/Elab/MutualDef.lean
-index 81f3d84..8c7d178 100644
+index 81f3d84..1801cd5 100644
 --- a/src/Lean/Elab/MutualDef.lean
 +++ b/src/Lean/Elab/MutualDef.lean
 @@ -2,6 +2,7 @@
@@ -66,7 +66,19 @@ index 81f3d84..8c7d178 100644
  register_builtin_option deprecated.oldSectionVars : Bool := {
    defValue := false
    descr    := "re-enable deprecated behavior of including exactly the section variables used in a declaration"
-@@ -1195,12 +1202,15 @@ register_builtin_option warn.redundantExpose : Bool := {
+@@ -1192,15 +1199,28 @@ register_builtin_option warn.redundantExpose : Bool := {
+   descr    := "warn about redundant `@[expose]`/`@[no_expose]` attributes"
+ }
+ 
++/-- Leaner: runs `x`, a theorem's proof, recording in `ends?`, when given, how it ended (`Turbo.inOrderAsync`):
++it `finished`, or the exception in `failure` ended it. A function of its own, so that the command's thread makes no
++closure for it (B268). -/
++private def recordProofEnd (ends? : Option (IO.Ref Bool × IO.Ref (Option Exception))) (x : TermElabM Unit) :
++    TermElabM Unit :=
++  match ends? with
++  | some (finished, failure) => tryCatchRuntimeEx (do x; finished.set true) fun e => do failure.set (some e); throw e
++  | none => x
++
  def elabMutualDef (vars : Array Expr) (sc : Command.Scope) (views : Array DefView) : TermElabM Unit :=
    if isExample views then
      withoutModifyingEnv do
@@ -78,37 +90,41 @@ index 81f3d84..8c7d178 100644
          finally
            reportDiag -- else wouldn't survive `withoutModifyingEnv`
 +      let after ← getEnv
-+      Turbo.fileExamples.modify (·.map (·.push (before, after)))
++      if (← Turbo.fileExamples.get).isSome then
++        Turbo.fileExamples.modify (·.map (·.push (before, after)))
    else
      go
  where
-@@ -1310,6 +1320,12 @@ this warning can be disabled with `set_option warn.classDefReducibility false`."
+@@ -1310,6 +1330,15 @@ this warning can be disabled with `set_option warn.classDefReducibility false`."
        lazyAssignment := s.lazyAssignment.insert infoHole <| infoPromise.resultD default
      }
  
 +    -- Leaner: how the proof ended, for `Turbo.inOrderAsync`: it `finished`, or the exception in `failure` ended
-+    -- it, which the task logs, or neither, when an interruption ended it, which the task drops.
-+    let finished ← IO.mkRef false
-+    let failure ← IO.mkRef (none : Option Exception)
-+    let recordEnd (x : TermElabM Unit) : TermElabM Unit :=
-+      tryCatchRuntimeEx (do x; finished.set true) fun e => do failure.set (some e); throw e
++    -- it, which the task logs, or neither, when an interruption ended it, which the task drops. Made only on that
++    -- path, so that elsewhere this thread allocates, and is charged, what Lean's does (B268).
++    let ends? : Option (IO.Ref Bool × IO.Ref (Option Exception)) ←
++      if ← Turbo.inOrderAsync (← getOptions) then do
++        let finished ← IO.mkRef false
++        let failure ← IO.mkRef (none : Option Exception)
++        pure (some (finished, failure))
++      else pure none
      -- now start new thread for body elaboration, then nested thread for kernel checking
      let cancelTk ← IO.CancelToken.new
      let act ←
-@@ -1318,7 +1334,7 @@ this warning can be disabled with `set_option warn.classDefReducibility false`."
+@@ -1318,7 +1347,7 @@ this warning can be disabled with `set_option warn.classDefReducibility false`."
        withDeprecationContextFromAttrs oldAttrs do
        withDeclName header.declName do
        wrapAsyncAsSnapshot (desc := s!"elaborating proof of {declId.declName}")
 -        (cancelTk? := cancelTk) fun _ => do profileitM Exception "elaboration" (← getOptions) do
-+        (cancelTk? := cancelTk) fun _ => recordEnd do profileitM Exception "elaboration" (← getOptions) do
++        (cancelTk? := cancelTk) fun _ => recordProofEnd ends? do profileitM Exception "elaboration" (← getOptions) do
        setEnv async.asyncEnv
        try
          finishElab #[header]
-@@ -1331,6 +1347,31 @@ this warning can be disabled with `set_option warn.classDefReducibility false`."
+@@ -1331,6 +1360,31 @@ this warning can be disabled with `set_option warn.classDefReducibility false`."
        async.commitConst (← getEnv)
        processDeriving #[header]
        async.commitCheckEnv (← getEnv)
-+    if ← Turbo.inOrderAsync (← getOptions) then
++    if let some (finished, failure) := ends? then
 +      -- Leaner: `Turbo.inOrderAsync`. The task runs here, before the attributes: it elaborates the proof in a copy
 +      -- of the command's state and logs the exception that ends it. An interruption, which the task drops, ends
 +      -- the command when the checker made it (its deadline or a cancellation, `Turbo.interrupted`, or its stop
@@ -136,7 +152,7 @@ index 81f3d84..8c7d178 100644
      Core.logSnapshotTask { stx? := none, task := (← BaseIO.asTask (act ())), cancelTk? := cancelTk }
      -- Also add explicit snapshot task for showing progress of kernel checking; `addDecl` does not
      -- do this by default
-@@ -1515,6 +1556,24 @@ private def logGoalsAccomplishedSnapshotTask (views : Array DefView)
+@@ -1515,6 +1569,24 @@ private def logGoalsAccomplishedSnapshotTask (views : Array DefView)
  end Term
  namespace Command
  
@@ -161,7 +177,7 @@ index 81f3d84..8c7d178 100644
  def elabMutualDef (ds : Array Syntax) : CommandElabM Unit := do
    let opts ← getOptions
    let headerPromises ← ds.mapM fun _ => IO.Promise.new
-@@ -1543,7 +1602,8 @@ def elabMutualDef (ds : Array Syntax) : CommandElabM Unit := do
+@@ -1543,7 +1615,8 @@ def elabMutualDef (ds : Array Syntax) : CommandElabM Unit := do
            guard reusedAllHeaders
            let old ← snap.old?
            -- blocking wait, `HeadersParsedSnapshot` (and hopefully others) should be quick
@@ -171,21 +187,26 @@ index 81f3d84..8c7d178 100644
            let oldParsed ← old.defs[i]?
            guard <| fullHeaderRef.eqWithInfoAndTraceReuse opts oldParsed.fullHeaderRef
            -- no syntax guard to store, we already did the necessary checks
-@@ -1559,16 +1619,46 @@ def elabMutualDef (ds : Array Syntax) : CommandElabM Unit := do
+@@ -1559,16 +1632,55 @@ def elabMutualDef (ds : Array Syntax) : CommandElabM Unit := do
        }
        reusedAllHeaders := reusedAllHeaders && view.headerSnap?.any (·.old?.isSome)
      views := views.push view
 -  let defsParsedSnap := { defs, diagnostics := .empty : DefsParsedSnapshot }
 +  let sc ← getScope
-+  let sectionPromise ← IO.Promise.new
++  -- Leaner: the section context only a later elaboration of this command can reuse, and only through `snap?`;
++  -- without it (`lean`, `internal.cmdlineSnapshots`) none is made, so that this thread allocates, and is charged,
++  -- what Lean's does (B268).
++  let sectionPromise? : Option (IO.Promise (Option SectionContextSnapshot)) ←
++    if snap?.isSome then some <$> IO.Promise.new else pure none
 +  let oldSection? := do
 +    guard reusedAllHeaders
 +    let old ← snap?.bind (·.old?)
 +    let old ← old.val.get.toTyped? DefsParsedWithSectionSnapshot
 +    old.sectionContext.get
 +  -- Fresh section variables cannot accompany an old header state. With no section variables,
-+  -- preserve partial header reuse when another header in the mutual block changes.
-+  if oldSection?.isNone && !sc.varDecls.isEmpty then
++  -- preserve partial header reuse when another header in the mutual block changes. (Without `snap?` no header
++  -- has an old state.)
++  if snap?.isSome && oldSection?.isNone && !sc.varDecls.isEmpty then
 +    views := views.map fun v => { v with headerSnap? := v.headerSnap?.map fun s => { s with old? := none } }
 +  let defsParsedSnap : DefsParsedSnapshot := {
 +    defs
@@ -196,7 +217,9 @@ index 81f3d84..8c7d178 100644
 -  let sc ← getScope
 +    snap.new.resolve <| .ofTyped ({
 +      base := defsParsedSnap
-+      sectionContext := sectionPromise.resultD none } : DefsParsedWithSectionSnapshot)
++      sectionContext := match sectionPromise? with
++        | some sectionPromise => sectionPromise.resultD none
++        | none => .pure none } : DefsParsedWithSectionSnapshot)
    -- use hash of all names as stable quot context
    withInitQuotContext (some (hash (views.map (·.declId[0].getId)))) do
 -  runTermElabM fun vars => do
@@ -208,9 +231,9 @@ index 81f3d84..8c7d178 100644
 +      withTheReader Meta.Context (fun (_ : Meta.Context) => sectionCtx.metaContext) do
 +      withTheReader Term.Context (fun (_ : Term.Context) => sectionCtx.termContext) do
 +        let (vars, _) ← Term.withRestoreOrSaveFull (some (sectionCtx.vars, sectionCtx.state)) none (pure #[])
-+        sectionPromise.resolve (some sectionCtx)
++        if let some sectionPromise := sectionPromise? then sectionPromise.resolve (some sectionCtx)
 +        elaborate vars
-+  else
++  else if let some sectionPromise := sectionPromise? then
 +    let startHeartbeats ← IO.getNumHeartbeats
 +    runTermElabM fun vars => do
 +      let state ← Turbo.scopeSavedStates Term.saveState
@@ -219,6 +242,8 @@ index 81f3d84..8c7d178 100644
 +      sectionPromise.resolve <| some {
 +        vars, state, metaContext := ← readThe Meta.Context, termContext := ← readThe Term.Context }
 +      elaborate vars
++  else
++    runTermElabM elaborate
  
  builtin_initialize
    registerTraceClass `Elab.definition.mkClosure
