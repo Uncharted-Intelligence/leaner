@@ -1225,10 +1225,14 @@ class SpeedFeatures(unittest.TestCase):
         rows = [dict(id=name, header=F3_DEFS, statement="True", target="target", cmd=cmd)
                 for name, cmd in (("fis-first", F3_FIS), ("fis-again", F3_FIS + again),
                                   ("plain-first", plain), ("plain-again", plain + again))]
-        got = {r["id"]: r for r in batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "0")}
-        for name, ok in (("fis-first", False), ("fis-again", False), ("plain-first", True), ("plain-again", True)):
+        common = ("--mode", "pool", "--jobs", "1", "--spares", "0")
+        got = {r["id"]: r for r in batch(rows, *common)}
+        # `lean`'s verdicts, which a check that charges no instance answer gives: v4.34.0 and v4.35.0 reject the first
+        # two and accept the others, and v4.33.0 rejects all four, its search for `W` overflowing too (B292).
+        alone = {r["id"]: r for r in batch(rows, *common, "--no-shared-instances")}
+        for name in ("fis-first", "fis-again", "plain-first", "plain-again"):
             with self.subTest(name):
-                self.assertEqual(got[name]["ok"], ok, got[name])
+                self.assertEqual(got[name]["ok"], alone[name]["ok"], (got[name], alone[name]))
 
     def test_an_overflow_in_a_block_a_helper_proves_is_the_candidates(self):
         # With `--block-helpers`, a helper process proves some of a long candidate's `have … := by` blocks and sends the
@@ -1288,19 +1292,26 @@ class SpeedFeatures(unittest.TestCase):
                   "  first | (have _q : Q := inferInstance; trivial) | trivial\n")
         common = ("--mode", "pool", "--jobs", "1", "--spares", "0")
         header = dict(id="header", header=F3_DEFS + flag, statement="flag = true", target="target",
-                      cmd="theorem target : flag = true := rfl", deadline_ms=2)
-        got = batch([header], *common)[0]
-        with self.subTest("header"):
-            self.assertTrue(got["ok"] or got.get("timeout"), got)
+                      cmd="theorem target : flag = true := rfl")
         row = dict(id="caught", header=F3_DEFS, statement="True", target="target", cmd=caught)
+        # `lean`'s verdicts, which a check that charges no instance answer gives: v4.34.0 and v4.35.0 accept both, and
+        # v4.33.0 rejects both, its search for `W` overflowing too (B292).
+        expected = {r["id"]: r["ok"] for r in batch([header, row], *common, "--no-shared-instances")}
+
+        def decided_as_lean_or_undecided(got, name):
+            return got["ok"] == expected[name] or (not got["ok"] and got.get("timeout"))
+
+        got = batch([dict(header, deadline_ms=2)], *common)[0]
+        with self.subTest("header"):
+            self.assertTrue(decided_as_lean_or_undecided(got, "header"), got)
         got = batch([dict(row, deadline_ms=20)], *common)[0]
         with self.subTest("candidate"):
-            self.assertTrue(got["ok"] or got.get("timeout"), got)
+            self.assertTrue(decided_as_lean_or_undecided(got, "caught"), got)
         got = {r["id"]: r for r in batch([dict(row, id="tight", deadline_ms=20), dict(row, id="free")], *common,
                                          "--stream")}
         with self.subTest("stream"):
-            self.assertTrue(got["tight"]["ok"] or got["tight"].get("timeout"), got["tight"])
-            self.assertTrue(got["free"]["ok"], got["free"])
+            self.assertTrue(decided_as_lean_or_undecided(got["tight"], "caught"), got["tight"])
+            self.assertEqual(got["free"]["ok"], expected["caught"], got["free"])
 
     def test_a_rejection_with_no_time_to_elaborate_again_is_undecided(self):
         # A first elaboration rejected after overflowing a limit only through recorded charges is made again doing the
