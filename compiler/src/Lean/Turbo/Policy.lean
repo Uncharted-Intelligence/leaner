@@ -195,6 +195,13 @@ private def textKinds : List Name :=
    `Lean.Parser.Command.docComment, `Lean.Parser.Command.moduleDoc,
    `Lean.Parser.Term.quotedName, `Lean.Parser.Term.doubleQuotedName]
 
+/-- Kinds whose keyword `tactic` only opens a tactic block: `conv`'s
+`tactic => …` and the `tactic => …` step of `grind =>` and `sym =>` blocks.
+`scan` skips that keyword, which is not Aesop's rule builder, and reads the
+block like any other. -/
+private def nestedTacticKinds : List Name :=
+  [`Lean.Parser.Tactic.Conv.nestedTactic, `Lean.Parser.Tactic.Grind.nestedTacticCore]
+
 /-- Refusals read off an atom alone.
 
 A tactic whose keyword ends in `?` searches for a proof or suggests one
@@ -204,8 +211,9 @@ and stays allowed. A keyword
 that starts with `#` and a letter is a query or a diagnostic (`#check`,
 `#find`, `#count_heartbeats` in tactic position); `#[` and `#v[` are array
 and vector literals. `tactic` is Aesop's rule builder, which runs the named
-declaration as a tactic: outside Aesop it only occurs in commands that are
-refused anyway. -/
+declaration as a tactic: outside Aesop it is the keyword of the blocks of
+`nestedTacticKinds`, which `scan` does not pass here, and it occurs in commands
+that are refused anyway. -/
 def atomRefusal? (val : String) : Option Refusal :=
   let v := val.trimAscii.toString
   if v.length > 1 && (v.endsWith "?" || v.endsWith "?!" || v.endsWith "?%") then
@@ -381,7 +389,11 @@ partial def scan (locals : NameSet) (stx : Syntax) : Option Refusal :=
           | none => none
       match configRefusal with
       | some r => some r
-      | none => args.findSome? (scan locals)
+      | none =>
+        -- The keyword of `tactic => …` in `conv`, `grind =>` and `sym =>`; what follows it is scanned.
+        let args := if nestedTacticKinds.contains kind && (args[0]?.map (·.isToken "tactic")).getD false then
+          args.extract 1 args.size else args
+        args.findSome? (scan locals)
 
 /-- Last components of every name the checked text declares: the declaration
 ids of its commands, the names of its `let rec` and `where` functions, and the

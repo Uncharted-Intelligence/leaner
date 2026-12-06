@@ -23,16 +23,20 @@ PROBES = {
 }
 
 
-def check(*flags):
-    rows = [dict(id=name, target="t", statement="True", cmd=cmd) for name, cmd in PROBES.items()]
-    rows.append(dict(id="plain", target="t", statement="True", cmd="theorem t : True := trivial"))
+def run_rows(rows, *flags):
     run = subprocess.run([LEAN, "-j1", "--turbo", "--worker", "--imports", "Mathlib", *flags],
                          input="".join(json.dumps(row) + "\n" for row in rows),
                          capture_output=True, text=True, env=os.environ, timeout=600)
     assert run.returncode == 0, run.stderr[-2000:]
-    answers = [json.loads(line) for line in run.stdout.splitlines()][1:]
-    assert len(answers) == len(rows), run.stderr[-2000:]
-    return {row["id"]: answer for row, answer in zip(rows, answers)}
+    answered = [json.loads(line) for line in run.stdout.splitlines()][1:]
+    assert len(answered) == len(rows), run.stderr[-2000:]
+    return {row["id"]: answer for row, answer in zip(rows, answered)}
+
+
+def check(*flags):
+    rows = [dict(id=name, target="t", statement="True", cmd=cmd) for name, cmd in PROBES.items()]
+    rows.append(dict(id="plain", target="t", statement="True", cmd="theorem t : True := trivial"))
+    return run_rows(rows, *flags)
 
 
 class MathlibPolicy(unittest.TestCase):
@@ -45,6 +49,25 @@ class MathlibPolicy(unittest.TestCase):
             self.assertIn(f"refused by --strict: `{name}`", json.dumps(answer), (name, answer))
             self.assertNotIn(RAN, json.dumps(answer), (name, answer))
         self.assertTrue(answers["plain"]["ok"], answers["plain"])
+
+    def test_strict_refuses_aesop_tactic_rules(self):
+        """Aesop's `tactic` rule builder runs a declaration of the candidate's as a tactic. `conv`'s and `grind`'s
+        `tactic => …` share its keyword and are read like any other tactic (B326, tests/policy_defaults.py); the
+        rule is still refused."""
+        tac = "open Lean Elab Tactic in\ndef myTac : TacticM Unit := do\n  evalTactic (← `(tactic| exact hp))\n"
+        rows = [dict(id=f"rule{i}", target="t", statement="∀ (p : Prop), p → p",
+                     cmd=tac + f"theorem t (p : Prop) (hp : p) : p := by aesop {clause}")
+                for i, clause in enumerate(["(add safe tactic myTac)", "(add unsafe 50% tactic myTac)"])]
+        for flags in ((), ("--strict",)):
+            answered = run_rows(rows, *flags)
+            for row in rows:
+                answer = answered[row["id"]]
+                if not flags:
+                    self.assertTrue(answer["ok"], answer)
+                    continue
+                self.assertFalse(answer["ok"], answer)
+                self.assertEqual(answer.get("policy"), "code-execution", answer)
+                self.assertIn("refused by --strict: an Aesop `tactic` rule", answer["errors"], answer)
 
     def test_every_kind_the_policy_matches_exists_with_mathlib(self):
         """A kind renamed or missing would match nothing: what the deny table refuses would pass."""

@@ -234,6 +234,32 @@ class PolicyDefaults(unittest.TestCase):
         result = strict.send(request(grind + "finish", goal))
         self.assertTrue(result["ok"], result)
 
+    def test_strict_reads_the_tactic_blocks_of_conv_and_grind(self):
+        # `conv`'s `tactic => …` and the `tactic => …` step of `grind =>` run the tactic block they open. Their
+        # keyword is also Aesop's rule builder, which runs a named declaration as a tactic, and the policy refused
+        # it anywhere: both were refused as "an Aesop `tactic` rule" (B326). The block is read like any other.
+        comm = "∀ (a b : Nat), a + b = b + a"
+        conv = "theorem t (a b : Nat) : a + b = b + a := by\n  conv =>\n    lhs\n    tactic => "
+        goal = "∀ (xs : List Nat), xs.reverse.reverse = xs"
+        grind = "theorem t (xs : List Nat) : xs.reverse.reverse = xs := by\n  grind => tactic => "
+        accepted = [(conv + "exact Nat.add_comm a b", comm), (grind + "simp_all", goal)]
+        servers = {flags: Resident(*flags) for flags in ((), ("--strict",))}
+        for flags, server in servers.items():
+            self.addCleanup(server.close)
+            for cmd, statement in accepted:
+                with self.subTest(flags=flags, cmd=cmd):
+                    result = server.send(request(cmd, statement))
+                    self.assertTrue(result["ok"], result)
+                    self.assertFalse(result["used_sorry"], result)
+        # What the block says is still read: these are refused for what they hold, not for the keyword.
+        for cmd, statement, rule in ((conv + "sorry", comm, "unsound"), (grind + "exact?", goal, "search"),
+                                     (conv + "run_tac pure ()", comm, "code-execution")):
+            with self.subTest(cmd=cmd):
+                result = servers[("--strict",)].send(request(cmd, statement))
+                self.assertFalse(result["ok"], result)
+                self.assertEqual(result.get("policy"), rule, result)
+                self.assertNotIn("Aesop", json.dumps(result), result)
+
     def test_tactic_default_and_strict(self):
         for flags, expected in [((), True), (("--strict",), False)]:
             with speed_features.Server("--mode", "tactic", *flags) as server:

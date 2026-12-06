@@ -144,7 +144,9 @@ too), before anything of it runs:
   `#eval`, `set_option`, `axiom`, `instance`, `macro`, `syntax`, attributes,
   imports;
 - code execution (`run_tac`, `by_elab`, Qq's `run_tacq` and `by_elabq`,
-  `include_str`, `unsafe`, `bv_decide` and the like), budget changes
+  Aesop's `tactic` rules, `include_str`, `unsafe`, `bv_decide` and the like;
+  the tactic block of `conv`'s or `grind`'s `tactic => …` is read like any
+  other), budget changes
   (`set_option … in`, `sleep`, and the test tactics of `Lean.Server.Test.Cancel`,
   such as `wait_for_unblock_async`, which wait for an editor without end),
   `sorry`, `admit`, `stop`, `native_decide`,
