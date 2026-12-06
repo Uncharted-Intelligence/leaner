@@ -596,16 +596,31 @@ static uint64_t lean_turbo_now_ns(void) {
    again, while a stop that only another process caused, such as a check whose own code signals its worker, is a
    stray's (B316). Counting the pool's signals instead let a request that stopped itself use up the excuse of the next
    request's stop (review-c34 F1). 0, in every other process: every signal is then taken as the canceller's, as is one
-   whose sender is not known (`si_pid` 0). One flag per kind of sender, each only ever set by the handler: two threads
-   of a multi-threaded worker can each take a signal at once. */
+   whose sender is not known. One flag per kind of sender, each only ever set by the handler: two threads of a
+   multi-threaded worker can each take a signal at once. */
 static pid_t g_turbo_canceller = 0;
 static volatile sig_atomic_t g_turbo_cancel_mine = 0;
 static volatile sig_atomic_t g_turbo_cancel_other = 0;
 
+/* Whether `info` names the process that sent the signal, with kill(2), sigqueue(3) or tkill(2): only such a sender is
+   taken as another process's. Linux keeps the siginfo of each pending signal. macOS keeps one record per process,
+   which the process's other signals overwrite: a child of the worker that exits while the pool's signal is pending
+   leaves its own pid there, and `si_code` CLD_EXITED, so the pool's stop counted as a stray's (review-c36 F2; on
+   macOS kill(2) gives `si_code` 0 rather than SI_USER, and a record overwritten under a SIGCHLD handler, or two
+   merged signals, `si_pid` 0: b322/sicode.c). */
+static int lean_turbo_sent_by_process(siginfo_t const * info) {
+  if (info->si_pid == 0) return 0;
+  if (info->si_code == 0 || info->si_code == SI_USER || info->si_code == SI_QUEUE) return 1;
+#ifdef SI_TKILL
+  if (info->si_code == SI_TKILL) return 1;
+#endif
+  return 0;
+}
+
 static void lean_turbo_on_cancel(int sig, siginfo_t *info, void *context) {
   (void)sig; (void)context;
-  pid_t from = info ? info->si_pid : 0;
-  if (g_turbo_canceller == 0 || from == 0 || from == g_turbo_canceller) g_turbo_cancel_mine = 1;
+  if (g_turbo_canceller == 0 || !info || !lean_turbo_sent_by_process(info) || info->si_pid == g_turbo_canceller)
+    g_turbo_cancel_mine = 1;
   else g_turbo_cancel_other = 1;
   g_turbo_cancel = 1;
 }

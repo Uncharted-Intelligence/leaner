@@ -3344,6 +3344,17 @@ class CancellationTests(unittest.TestCase):
             self.skipTest(f"the pool's signals stopped S {stops} times, not three")
         self.assertTrue(verdicts["S"]["ok"], verdicts["S"])
 
+    def test_a_signal_whose_sender_a_child_overwrote_is_the_pools(self):
+        # A worker tells the pool whether the signals that stopped a check were the pool's (B316). macOS keeps one
+        # sender per process: a child of the worker that exited while the pool's signal was pending left its own pid
+        # there, and the pool's stop counted as a stray's (review-c36 F2). cancel_sender.lean runs the pool's and a
+        # worker's code in two processes; its round 2 is that case.
+        fixture = Path(__file__).with_name("cancel_sender.lean")
+        with tempfile.TemporaryDirectory(prefix="leaner-sender-") as directory:
+            run = subprocess.run([LEAN, "--run", str(fixture), directory], text=True, capture_output=True,
+                                 timeout=120, env=dict(os.environ, LEAN_NUM_THREADS="2"))
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
     def test_a_request_that_stops_itself_is_not_excused_by_signals_that_stopped_others(self):
         # A stop that a signal the pool sent for another request can explain is not counted (B302), and B302 took any
         # such signal sent since the request before was written for that explanation, also one that had stopped the
