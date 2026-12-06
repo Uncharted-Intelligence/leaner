@@ -995,6 +995,35 @@ class LeanerCheck(unittest.TestCase):
                                 "    logError \"Elab.async is off\"\n", True),
         })
 
+    def test_the_commands_a_macro_expands_to_reach_the_recursion_limit_where_lean_does(self):
+        # `set_option … in` expands to a sequence of commands, which `lean` elaborates as a command first, one
+        # recursion level above the theorem, where it gives the command no incremental snapshot, and not where a file
+        # turns `internal.cmdlineSnapshots` off. The checker adds that level where it gives a command a snapshot that
+        # `lean` does not give (B328): a whole file's commands, which get one only where `lean` gives one, reach
+        # `maxRecDepth` where `lean` does, with the option on and off.
+        term = "(" * 30 + "trivial" + ")" * 30
+        forms = {"on": lambda m: f"set_option maxRecDepth {m} in\ntheorem t : True := {term}\n",
+                 "off": lambda m: "set_option internal.cmdlineSnapshots false\n\n"
+                                  f"set_option maxRecDepth {m} in\ntheorem t : True := {term}\n"}
+
+        def lean_accepts(text):
+            (self.dir / "depth.lean").write_text(text)
+            done = subprocess.run([str(LEAN), "depth.lean"], cwd=self.dir, capture_output=True, text=True, env=ENV)
+            return done.returncode == 0
+
+        files = {}
+        for name, form in forms.items():
+            low, high = 10, 400  # `lean` rejects at `low` and accepts at `high`; a limit under the depth where it
+            # is set is never reached (`withIncRecDepth` compares for equality)
+            self.assertFalse(lean_accepts(form(low)), name)
+            self.assertTrue(lean_accepts(form(high)), name)
+            while high - low > 1:
+                mid = (low + high) // 2
+                low, high = (low, mid) if lean_accepts(form(mid)) else (mid, high)
+            for m in range(high - 1, high + 1):
+                files[f"depth_{name}_{m}.lean"] = (form(m), m >= high)
+        self.check_as_lean(files)
+
     def test_a_files_linters_have_a_cancellation_token_as_in_lean(self):
         # `lean` runs a command's linters, stateful ones too, in a task with a cancellation token of its own
         # (`runLintersAsync`, `runStatefulLintersAsync`). The checker ran that task at once with no token, so a linter

@@ -844,6 +844,13 @@ instance : MonadRecDepth CommandElabM where
 
 builtin_initialize registerTraceClass `Elab.command
 
+/-- Leaner: whether `lean` hands the command being elaborated no incremental snapshot (`snap?`), as where
+`internal.cmdlineSnapshots` is on. The checker (`Lean.Turbo`) sets it for each command, to which it may hand a snapshot
+of its own (candidate snapshots): `elabCommand` then elaborates the commands that a macro expands to (`… in`) one
+recursion level below the sequence they form, as without a snapshot, rather than one level shallower (B328). Plain
+`lean` never sets it, and its language server elaborates them as stock Lean's does. -/
+builtin_initialize Turbo.cmdlineRecDepthRef : IO.Ref Bool ← IO.mkRef false
+
 open Language in
 /-- Snapshot after macro expansion of a command. -/
 structure MacroExpandedSnapshot extends Snapshot where
@@ -919,6 +926,13 @@ where go := do
                     { stx? := some cmd, task := cmdPromise.resultD default, cancelTk? }) cmdPromises cmds
                   : MacroExpandedSnapshot
                 }
+                -- Leaner: without a snapshot, a sequence is elaborated as a command first, one recursion level
+                -- above its commands (below); the checker does the same where `lean` hands the command no snapshot
+                -- (`Turbo.cmdlineRecDepthRef`, B328).
+                let asOne := stxNew.isOfKind nullKind && (← Turbo.cmdlineRecDepthRef.get)
+                let elabCmds (x : CommandElabM Unit) : CommandElabM Unit :=
+                  if asOne then withLogging <| withRef stxNew <| withIncRecDepth x else x
+                elabCmds do
                 -- After the first command whose syntax tree changed, we must disable
                 -- incremental reuse
                 let mut reusedCmds := true

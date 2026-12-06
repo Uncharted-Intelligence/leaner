@@ -162,6 +162,38 @@ class BatchTests(unittest.TestCase):
         self.check(request("namespace Hidden\ntheorem t : True := by trivial"), False)
         self.check(request(), True)
 
+    def test_the_commands_a_macro_expands_to_reach_the_recursion_limit_where_lean_does(self):
+        # `set_option … in` and `open … in` expand to a sequence of commands, which `lean`, giving its commands no
+        # incremental snapshot, elaborates as a command first, one recursion level above the theorem. The checker
+        # gives each candidate command a snapshot (candidate snapshots), and the theorem was elaborated one level
+        # shallower: accepted at the `maxRecDepth` below the least that `lean` accepts (B328). Where a candidate
+        # turns `internal.cmdlineSnapshots` off, `lean` gives its later commands snapshots and elaborates them so.
+        term = "(" * 30 + "trivial" + ")" * 30
+        forms = {"set_option … in": lambda m: f"set_option maxRecDepth {m} in\ntheorem t : True := {term}",
+                 "open … in": lambda m: f"set_option maxRecDepth {m}\nopen Nat in\ntheorem t : True := {term}",
+                 "with snapshots": lambda m: "set_option internal.cmdlineSnapshots false\n"
+                                             f"set_option maxRecDepth {m} in\ntheorem t : True := {term}"}
+        with tempfile.TemporaryDirectory(prefix="leaner-recdepth-") as directory:
+            path = os.path.join(directory, "Depth.lean")
+
+            def lean_accepts(text):
+                Path(path).write_text(text + "\n")
+                run = subprocess.run([LEAN, "-DautoImplicit=false", "-DrelaxedAutoImplicit=false", path],
+                                     capture_output=True, text=True, timeout=120, env=ENV)
+                return run.returncode == 0
+
+            for name, form in forms.items():
+                low, high = 10, 400  # `lean` rejects at `low` and accepts at `high`; a limit under the depth where it
+                # is set is never reached (`withIncRecDepth` compares for equality)
+                self.assertFalse(lean_accepts(form(low)), name)
+                self.assertTrue(lean_accepts(form(high)), name)
+                while high - low > 1:
+                    mid = (low + high) // 2
+                    low, high = (low, mid) if lean_accepts(form(mid)) else (mid, high)
+                for m in range(high - 2, high + 2):
+                    with self.subTest(form=name, maxRecDepth=m, least=high):
+                        self.check(request(form(m)), m >= high)
+
     def test_trusted_header(self):
         self.check(request("theorem t : base = 4 := rfl", "base = 4",
                            header="import Lean\ndef base : Nat := 4"), True)
