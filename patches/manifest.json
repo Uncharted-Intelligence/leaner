@@ -117,6 +117,7 @@
     "compiler/tests/elab/solveByElimRunSplit.lean",
     "compiler/tests/elab/solveByElimStatefulLemma.lean",
     "compiler/tests/elab/librarySearchIdentElab.lean",
+    "compiler/tests/elab/librarySearchTraceSteps.lean",
     "compiler/tests/elab/isProofQuickHeartbeats.lean",
     "compiler/tests/elab/defeqClosedArgsTrace.lean",
     "compiler/tests/elab/synthInstanceUniverseTrace.lean",

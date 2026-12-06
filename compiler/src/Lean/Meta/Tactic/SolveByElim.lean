@@ -437,7 +437,8 @@ now. Keyed by the context's free variables, and kept only while its declarations
 they were prepared under (`contextDecls?`): a free variable can be retyped (`replaceLocalDeclDefEq`),
 and the assignments in the declarations can change. With info trees on, as in a plain `lean` run, every
 elaboration leaves an info node and no lemma would be kept (`keepsEffects`): the lemmas are then
-elaborated at every goal, as Lean does. So they are without a shared scope (`synthInstance.sharedScope`):
+elaborated at every goal, as Lean does. So they are while a trace or diagnostics is on, which report on
+that elaboration (B275), and without a shared scope (`synthInstance.sharedScope`):
 the checker's second elaboration of a candidate that the charges below pushed over its budget erases it, to do
 what Lean does (B248), and so does a run without shared instances. The options are read first, as in
 `keepsEffects`. -/
@@ -446,6 +447,9 @@ private def contextLemmas (cache : ContextCache) (cfg : SolveByElimConfig) (g : 
     MetaM (List Expr) := g.withContext do
   if (← getOptions).get `synthInstance.sharedScope (0 : Nat) == 0 then return ← elabContextLemmas cfg g lemmas ctx
   if (← getThe Core.State).infoState.enabled then return ← elabContextLemmas cfg g lemmas ctx
+  -- A goal served from the cache elaborates nothing, and a trace (`Elab.step`) or diagnostics report on the
+  -- elaboration: such a run elaborates the lemmas at every goal, as Lean does (B275).
+  if (← getOptions).hasTrace || (← isDiagnosticsEnabled) then return ← elabContextLemmas cfg g lemmas ctx
   let some decls ← contextDecls? | elabContextLemmas cfg g lemmas ctx
   let start ← IO.getNumHeartbeats
   let key := (← getLCtx).getFVarIds

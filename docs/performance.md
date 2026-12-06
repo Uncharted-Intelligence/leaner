@@ -158,9 +158,10 @@ than `lean` spends on it: with shared instances, a candidate can still reach a
 limit later than without. With shared instances, a library search (`exact?`,
 `apply?`) also elaborates the default lemmas of the `solve_by_elim` it runs at
 its candidates' subgoals once for each local context rather than at every
-goal, when info trees are off, no command has registered an elaborator or
-macro for identifiers, and none of the lemmas leaves anything to elaborate
-later, and charges each goal it serves what that first elaboration took. That can be several times what `lean` spends at a later
+goal, when info trees, traces and `diagnostics` are off (they report on
+that elaboration), no command has registered an elaborator or macro for
+identifiers, and none of the lemmas leaves anything to elaborate later, and
+charges each goal it serves what that first elaboration took. That can be several times what `lean` spends at a later
 goal, whose caches the first elaboration warmed, so such a candidate can reach
 a limit that `lean` does not, and is then elaborated again as above, where the
 lemmas are elaborated at every goal. Sharing also saves recursion: an answer taken from an

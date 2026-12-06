@@ -808,7 +808,7 @@ index e0d86f6..01913ab 100644
  /-- Data structure recording a potential rewrite to report from the `rw?` tactic. -/
  structure RewriteResult where
 diff --git a/src/Lean/Meta/Tactic/SolveByElim.lean b/src/Lean/Meta/Tactic/SolveByElim.lean
-index 0eb142e..568b2f3 100644
+index 0eb142e..b50fb52 100644
 --- a/src/Lean/Meta/Tactic/SolveByElim.lean
 +++ b/src/Lean/Meta/Tactic/SolveByElim.lean
 @@ -2,17 +2,21 @@
@@ -833,7 +833,7 @@ index 0eb142e..568b2f3 100644
  
  public section
  
-@@ -218,6 +222,266 @@ def elabContextLemmas (cfg : SolveByElimConfig) (g : MVarId)
+@@ -218,6 +222,270 @@ def elabContextLemmas (cfg : SolveByElimConfig) (g : MVarId)
      MetaM (List Expr) := do
    g.withContext (Elab.Term.TermElabM.run' do pure ((← ctx cfg) ++ (← lemmas.mapM id)))
  
@@ -1052,7 +1052,8 @@ index 0eb142e..568b2f3 100644
 +they were prepared under (`contextDecls?`): a free variable can be retyped (`replaceLocalDeclDefEq`),
 +and the assignments in the declarations can change. With info trees on, as in a plain `lean` run, every
 +elaboration leaves an info node and no lemma would be kept (`keepsEffects`): the lemmas are then
-+elaborated at every goal, as Lean does. So they are without a shared scope (`synthInstance.sharedScope`):
++elaborated at every goal, as Lean does. So they are while a trace or diagnostics is on, which report on
++that elaboration (B275), and without a shared scope (`synthInstance.sharedScope`):
 +the checker's second elaboration of a candidate that the charges below pushed over its budget erases it, to do
 +what Lean does (B248), and so does a run without shared instances. The options are read first, as in
 +`keepsEffects`. -/
@@ -1061,6 +1062,9 @@ index 0eb142e..568b2f3 100644
 +    MetaM (List Expr) := g.withContext do
 +  if (← getOptions).get `synthInstance.sharedScope (0 : Nat) == 0 then return ← elabContextLemmas cfg g lemmas ctx
 +  if (← getThe Core.State).infoState.enabled then return ← elabContextLemmas cfg g lemmas ctx
++  -- A goal served from the cache elaborates nothing, and a trace (`Elab.step`) or diagnostics report on the
++  -- elaboration: such a run elaborates the lemmas at every goal, as Lean does (B275).
++  if (← getOptions).hasTrace || (← isDiagnosticsEnabled) then return ← elabContextLemmas cfg g lemmas ctx
 +  let some decls ← contextDecls? | elabContextLemmas cfg g lemmas ctx
 +  let start ← IO.getNumHeartbeats
 +  let key := (← getLCtx).getFVarIds
@@ -1100,7 +1104,7 @@ index 0eb142e..568b2f3 100644
  /-- Returns the list of tactics corresponding to applying the available lemmas to the goal. -/
  def applyLemmas (cfg : SolveByElimConfig)
      (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr))
-@@ -232,6 +496,43 @@ def applyFirstLemma (cfg : SolveByElimConfig)
+@@ -232,6 +500,43 @@ def applyFirstLemma (cfg : SolveByElimConfig)
    let es ← elabContextLemmas cfg g lemmas ctx
    applyFirst cfg.toApplyConfig cfg.transparency es g
  
