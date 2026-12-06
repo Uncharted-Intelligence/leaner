@@ -155,9 +155,12 @@ Elaboration's heartbeats count allocations, and the checker allocates less than
 elaborated without info trees unless `--linters` is given, as only the linters
 read them, and its main module has no name, where `lean FILE` names it after the
 file's path: a hygienic name that a macro introduces, as `+` does, carries the
-module's name, at about 70 heartbeats for each part of it. On seven proofs
-measured on v4.35.0, the least `maxHeartbeats` the pool accepted was up to 10
-below (up to 9%) the least that
+module's name, at about 70 heartbeats for each part of it. What the snapshots
+the checker keeps of a candidate need (`--candidate-snapshots`) is not counted,
+as `lean` makes none, nor is looking up, reusing or cancelling those of the
+statement's earlier candidates: a reused step is charged what elaborating it
+took. On seven proofs measured on v4.35.0, the least `maxHeartbeats` the pool
+accepted was up to 10 below (up to 9%) the least that
 `lean -DautoImplicit=false -DrelaxedAutoImplicit=false` accepts for the same
 text in a file `A.lean`. Every such judgment holds too.
 

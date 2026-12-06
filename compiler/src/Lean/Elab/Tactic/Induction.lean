@@ -361,6 +361,9 @@ where
       if let some tacSnap := (← readThe Term.Context).tacSnap? then
         -- incrementality: create a new promise for each alternative, resolve current snapshot to
         -- them, eventually put each of them back in `Context.tacSnap?` in `applyAltStx`
+        -- Leaner: what only the snapshots need is not counted as heartbeats, as `lean` makes none
+        -- (`internal.cmdlineSnapshots`) and only processes the alternatives here (B283).
+        let start ← IO.getNumHeartbeats
         let finished ← IO.Promise.new
         let altPromises ← altStxs.mapM fun _ => IO.Promise.new
         let cancelTk? := (← readThe Core.Context).cancelTk?
@@ -391,7 +394,7 @@ where
             (fun stx prom => { stx? := some stx, task := prom.resultD default, cancelTk? })
             altStxs altPromises
         }
-        let toAdmit ← goWithIncremental <| altPromises.mapIdx fun i prom => {
+        let tacSnaps : Array (SnapshotBundle TacticParsedSnapshot) := altPromises.mapIdx fun i prom => {
           old? := do
             let old ← tacSnap.old?
             -- waiting is fine here: this is the old version of the snapshot resolved above
@@ -406,11 +409,15 @@ where
             return ⟨oldParsed.stx, (← old.val.get.next[i]?)⟩
           new := prom
         }
+        IO.setNumHeartbeats start
+        let toAdmit ← goWithIncremental tacSnaps
+        let stop ← IO.getNumHeartbeats
         finished.resolve {
           diagnostics := .empty
           state? := (← Turbo.scopeSavedStates saveState)
           moreSnaps := (← Core.getAndEmptySnapshotTasks)
         }
+        IO.setNumHeartbeats stop
         return toAdmit
 
     goWithIncremental #[]

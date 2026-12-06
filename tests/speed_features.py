@@ -2100,6 +2100,50 @@ class SpeedFeatures(unittest.TestCase):
                                         env=eager)[0]
                         self.assertEqual(verdict["ok"], accepted, (verdict["errors"], verdict["decls"]))
 
+    def test_the_heartbeats_of_a_candidates_snapshots_are_not_counted(self):
+        # A candidate gets snapshots, which `lean` does not make (`internal.cmdlineSnapshots`), and what only they
+        # need (promises, snapshot structures, saved states) was counted as heartbeats, about 130 for each tactic step
+        # where `lean` counts 67: a proof of 200 `skip`s that `lean` accepts under `maxHeartbeats 15` was rejected
+        # by the pool under 15 and 20 (v4.35.0). It is not counted now (B283).
+        def case(m):
+            return f"set_option maxHeartbeats {m} in\ntheorem proof : True := by\n" + "  skip\n" * 200 + "  exact True.intro"
+        env = {k: v for k, v in os.environ.items() if k not in ("LEAN_PATH", "LEAN_SYSROOT")}
+        with tempfile.TemporaryDirectory(prefix="leaner-snapshots-") as directory:
+            def lean_accepts(m):
+                # Run where the file is, so that `lean` names the module `A`, a name as short as the checker's.
+                Path(directory, "A.lean").write_text("import Lean\n" + case(m) + "\n")
+                return subprocess.run([LEAN, "-DautoImplicit=false", "-DrelaxedAutoImplicit=false", "A.lean"],
+                                      capture_output=True, text=True, timeout=120, env=env,
+                                      cwd=directory).returncode == 0
+            low, high = 1, 64
+            self.assertTrue(lean_accepts(high))
+            while low < high:
+                if lean_accepts((low + high) // 2):
+                    high = (low + high) // 2
+                else:
+                    low = (low + high) // 2 + 1
+        self.assertGreater(low, 1)
+        for flags in ((), ("--candidate-snapshots", "0")):
+            with self.subTest(least=low, flags=flags):
+                verdict = batch([request("skips", case(low))], "--mode", "pool", "--jobs", "1", *flags)[0]
+                self.assertTrue(verdict["ok"], verdict["errors"])
+
+    def test_a_candidates_heartbeats_do_not_depend_on_the_candidates_of_its_statement_before_it(self):
+        # A statement's candidates keep their snapshots for the next (`--candidate-snapshots`), and a candidate that
+        # differs from the one before cancels that one's elaboration (`cancelRec`), which allocates as much as that
+        # elaboration is long: a one-step proof was charged 2,675 heartbeats alone and 8,232 after a proof of 40
+        # `have`s (v4.35.0). Looking up, reusing and cancelling earlier snapshots is not counted now (B283); reusing a
+        # header charges what elaborating it took, which differs from elaborating it again by a few heartbeats.
+        haves = "".join(f"  have h{i} : True := by exact True.intro\n" for i in range(40))
+        long = "theorem proof : True := by\n" + haves + "  trivial"
+        short = "theorem proof : True := by\n  exact True.intro"
+        args = ("--mode", "pool", "--jobs", "1", "--spares", "0")
+        env = {"LEANER_ROW_HEARTBEATS": "1"}
+        alone = batch([request("short", short)], *args, env=env)[0]
+        got = {r["id"]: r for r in batch([request("long", long), request("short", short)], *args, env=env)}
+        self.assertTrue(alone["ok"] and got["long"]["ok"] and got["short"]["ok"], (alone, got))
+        self.assertLess(abs(got["short"]["hb"] - alone["hb"]), 200, (alone["hb"], got["short"]["hb"]))
+
     def test_a_multi_threaded_worker_forks_no_block_helpers(self):
         # A task run before the blocks leaves the worker's task manager a thread, which a forked helper does not
         # get while its manager still counts it. A helper's own task then waited forever, and so did the request,

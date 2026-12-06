@@ -509,7 +509,11 @@ def withNarrowedTacticReuse [Monad m] [MonadReaderOf Context m] [MonadLiftT Base
   }) do
     if let some oldOuter := ctx.tacSnap?.bind (·.old?) then
       if (← read).tacSnap?.bind (·.old?) |>.isNone then
+        -- Leaner: cancelling an earlier elaboration is not counted as heartbeats: `lean` has none,
+        -- and a checker's candidate would otherwise count the size of the one before it (B283).
+        let start ← IO.getNumHeartbeats
         oldOuter.val.cancelRec
+        IO.setNumHeartbeats start
     withReuseContext inner (act inner)
 
 /--

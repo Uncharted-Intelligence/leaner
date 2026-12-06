@@ -222,6 +222,10 @@ private def elabHeaders (views : Array DefView) (expandedDeclIds : Array ExpandD
       let mut oldBodySnap? := none
       let mut oldTacSnap? := none
       if let some snap := view.headerSnap? then
+        -- Leaner: looking up an earlier elaboration to reuse, and cancelling it, is not counted as
+        -- heartbeats: `lean` makes no snapshots (`internal.cmdlineSnapshots`), and a checker's
+        -- candidate would otherwise count the size of the one before it (B283).
+        let start ← IO.getNumHeartbeats
         -- by the `DefView.headerSnap?` invariant, safe to reuse results at this point, so let's
         -- wait for them!
         if let some old := snap.old?.bind (·.val.get) then
@@ -248,6 +252,7 @@ private def elabHeaders (views : Array DefView) (expandedDeclIds : Array ExpandD
           reusableResult? := some (newHeader, old.state)
         else
           reuseBody := false
+        IO.setNumHeartbeats start
 
       let mut (newHeader, newState) ←
         withTraceNode `Elab.definition.header (fun _ => pure declName) do
@@ -291,6 +296,9 @@ private def elabHeaders (views : Array DefView) (expandedDeclIds : Array ExpandD
             check headers newHeader
             return newHeader
       if let some snap := view.headerSnap? then
+        -- Leaner: what only the snapshots need is not counted as heartbeats, as `lean` makes none
+        -- (`internal.cmdlineSnapshots`, B283).
+        let start ← IO.getNumHeartbeats
         let (tacStx?, newTacTask?) ← mkTacTask view.value tacPromise
         let cancelTk? := (← readThe Core.Context).cancelTk?
         let bodySnap := {
@@ -323,6 +331,7 @@ private def elabHeaders (views : Array DefView) (expandedDeclIds : Array ExpandD
           tacSnap? := guard newTacTask?.isSome *> some { old? := oldTacSnap?, new := tacPromise }
           bodySnap? := some { old? := oldBodySnap?, new := bodyPromise }
         }
+        IO.setNumHeartbeats start
       headers := headers.push newHeader
     return headers
 where
@@ -524,6 +533,7 @@ private def elabFunValues (headers : Array DefViewElabHeader) (vars : Array Expr
     let mut reusableResult? := none
     if let some snap := header.bodySnap? then
       if let some old := snap.old? then
+        let start ← IO.getNumHeartbeats  -- Leaner: not counted, as in `elabHeaders` (B283)
         -- guaranteed reusable as by the `bodySnap?` invariant, so let's wait on the previous
         -- elaboration
         if let some old := old.val.get then
@@ -532,6 +542,7 @@ private def elabFunValues (headers : Array DefViewElabHeader) (vars : Array Expr
         else
           -- make sure to cancel any async tasks that may still be running (e.g. kernel and codegen)
           old.val.cancelRec
+        IO.setNumHeartbeats start
 
     let (val, state) ← withRestoreOrSaveFull reusableResult? header.tacSnap? do
       withReuseContext header.value do
@@ -590,6 +601,8 @@ private def elabFunValues (headers : Array DefViewElabHeader) (vars : Array Expr
               \n  omit {MessageData.joinSep unusedVars.toList " "} in theorem ..."
         return val
     if let some snap := header.bodySnap? then
+      -- Leaner: not counted as heartbeats, as `lean` makes no snapshots (B283)
+      let start ← IO.getNumHeartbeats
       snap.new.resolve <| some {
         diagnostics :=
           (← Language.Snapshot.Diagnostics.ofMessageLog (← Core.getAndEmptyMessageLog))
@@ -597,6 +610,7 @@ private def elabFunValues (headers : Array DefViewElabHeader) (vars : Array Expr
         state
         value := val
       }
+      IO.setNumHeartbeats start
     return val
 
 private def collectUsed (headers : Array DefViewElabHeader) (values : Array Expr) (toLift : List LetRecToLift)
@@ -1679,11 +1693,15 @@ def elabMutualDef (ds : Array Syntax) : CommandElabM Unit := do
   else if let some sectionPromise := sectionPromise? then
     let startHeartbeats ← IO.getNumHeartbeats
     runTermElabM fun vars => do
+      -- Saving the section's context is not counted as heartbeats, as `lean` makes no snapshots: a reuse
+      -- charges what elaborating the section variables took (B283).
+      let start ← IO.getNumHeartbeats
       let state ← Turbo.scopeSavedStates Term.saveState
-      let passedHeartbeats := (← IO.getNumHeartbeats) - startHeartbeats
+      let passedHeartbeats := start - startHeartbeats
       let state := { state with «meta».core.passedHeartbeats := passedHeartbeats }
       sectionPromise.resolve <| some {
         vars, state, metaContext := ← readThe Meta.Context, termContext := ← readThe Term.Context }
+      IO.setNumHeartbeats start
       elaborate vars
   else
     runTermElabM elaborate

@@ -126,6 +126,9 @@ from metavariables, as these searches cost differently (unifying `Add ?α` with
 `?α := Nat` takes more than unifying `Add Nat`). An instance problem that is stuck
 exactly as at its last attempt is skipped, and charged what that attempt cost,
 as Lean attempts it again. The unifier's memos start empty for each candidate.
+What a candidate's snapshots need, and looking up, reusing or cancelling those
+of the statement's earlier candidates, is not counted, as `lean` makes no
+snapshots; a reused step is charged what elaborating it took.
 The charge is close but not exact, because
 an answer taken from an earlier search does not fill the candidate's own caches
 the way searching would have, and a skipped attempt is charged what it cost with
