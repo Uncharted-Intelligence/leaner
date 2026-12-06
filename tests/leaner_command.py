@@ -403,6 +403,28 @@ class LeanerCheck(unittest.TestCase):
         self.assertIn("1 of the 1 proofs that import Init were not checked: their engine stopped (exit status 1) "
                       "before it answered them. Its last message: no such file or directory", done.stderr)
 
+    def test_proofs_that_no_worker_was_left_to_check_are_not_checked(self):
+        # A worker that dies takes one of the spares; once none is left, the engine answers the proofs that no worker
+        # checked itself, and these were reported as wrong: "✗ good.lean: not attempted (all workers exhausted)", exit
+        # 1, though `lean` accepts good.lean (review-c36 F1). The file that ended its worker is wrong, as in `lean`,
+        # which it ends too. Its comment makes it the larger file, which the engine checks first.
+        (self.dir / "ends.lean").write_text("-- " + "x" * 3000 + "\n#eval (IO.Process.exit 1 : IO Unit)\n")
+        done = leaner("check", "--jobs", "1", "--spares", "0", "ends.lean", "good.lean", cwd=self.dir)
+        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+        self.assertEqual([line.split(":")[0] for line in done.stdout.splitlines() if line.startswith("✗")],
+                         ["✗ ends.lean"], done.stdout)
+        self.assertTrue(done.stdout.splitlines()[-1].startswith("0 of 2 correct, 1 wrong, 1 not checked ("), done.stdout)
+        self.assertIn("1 of the 2 proofs that import Init were not checked: no worker was left to check them: each worker "
+                      "that crashed or ran past `--timeout` took one of the `--spares`, and none was left", done.stderr)
+        # With --json, a proof that is not checked has no verdict (docs/cli.md).
+        done = leaner("check", "--jobs", "1", "--spares", "0", "--json", "ends.lean", "good.lean", cwd=self.dir)
+        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+        self.assertEqual([v["id"] for v in map(json.loads, done.stdout.splitlines())], ["ends.lean"], done.stdout)
+        # With a spare, both are checked.
+        done = leaner("check", "--jobs", "1", "--spares", "1", "ends.lean", "good.lean", cwd=self.dir)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertTrue(done.stdout.splitlines()[-1].startswith("1 of 2 correct, 1 wrong ("), done.stdout)
+
     def test_a_file_runs_its_tasks_alongside_it(self):
         # In `lean`, a task that a file starts runs on a thread of its own, alongside the code that started it.
         # The engine's single-threaded workers ran it to its end there and then: a watcher that sleeps and then

@@ -37,6 +37,16 @@ def test_header_and_policy_result_survive_serialization():
     assert CheckResult.from_json({"id": "t", "ok": True}).policy is None
 
 
+def test_an_answer_that_no_worker_checked_says_so() -> None:
+    # The pool's own answer for a request that no worker was left to check carries `"checked": false`; every other
+    # answer has no such field.
+    gone = CheckResult.from_json({"id": "t", "ok": False, "checked": False,
+                                  "errors": ["not attempted (all workers exhausted)"]})
+    assert (gone.ok, gone.checked, gone.is_complete) == (False, False, False)
+    assert CheckResult.from_json({"id": "t", "ok": False, "errors": ["x"]}).checked is True
+    assert CheckResult.from_json({"id": "t", "ok": True}).checked is True
+
+
 @needs_real
 @pytest.mark.parametrize("mode", ["pool", "fork", "inline"])
 def test_batch_trusted_header_and_ordinary_proofs(mode):

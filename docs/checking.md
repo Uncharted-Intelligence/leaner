@@ -126,7 +126,12 @@ The engine writes exactly one verdict per request, also when a candidate
 crashes or hangs the worker that checks it: that request fails, and a spare takes
 the worker's place (`--mode inline`, which has no workers, is the exception; see
 below). Its exit status says whether the
-service ran to the end of its input, not whether the proofs passed.
+service ran to the end of its input, not whether the proofs passed. A request
+that no worker checked, because the worker it was queued for died once the
+spares were used up or no worker was left at all ([the pool](#the-pool)), is
+answered by the engine itself with `ok: false`, the reason, and `checked: false`,
+which no other verdict has: such an answer says nothing of the proof, which you
+can send again. `leaner check` counts it as not checked.
 
 ## The strict policy
 
@@ -214,9 +219,10 @@ for a program a candidate started, ends with the pool.
 A worker that crashes or exceeds `--timeout` seconds is replaced by a spare;
 `--spares N` (default `max(2, jobs / 2)`) is how many replacements a run may use,
 and spares beyond the first round are forked only when needed. Once the spares
-are used up, a worker that dies is not replaced: the requests queued for it fail,
-and when no worker is left the pool answers the rest with `not attempted (all
-workers exhausted)` and exits with status 1. For a long stream of untrusted
+are used up, a worker that dies is not replaced: the requests queued for it are
+answered `worker died and no spare was available`, and when no worker is left
+the pool answers the rest with `not attempted (all workers exhausted)` and exits
+with status 1. Both answers say `checked: false` ([Verdicts](#verdicts)). For a long stream of untrusted
 candidates, give a generous `--spares`, and prefer `deadline_ms`, which stops a
 check without losing its worker, to `--timeout`. A request whose
 worker died is answered with an error, not retried. Requests of one statement

@@ -227,14 +227,16 @@ def jsonlJobs (path : String) (qualify : Bool) : IO (Array Job) := do
 
 /-! ## Verdicts -/
 
+/-- `unchecked`: the engine answered without a verdict, so the proof is counted as not checked, as one it did not
+answer is, and the report gives it no line of its own. -/
 inductive Outcome where
-  | correct | incomplete | wrong
+  | correct | incomplete | wrong | unchecked
   deriving BEq
 
 structure Verdict where
   id : String
   outcome : Outcome
-  /-- Why a proof is not correct, on one line. -/
+  /-- Why a proof is not correct, or not checked, on one line. -/
   reason : String := ""
 
 /-- The first error, or "rejected" when the engine gave none. -/
@@ -248,14 +250,27 @@ private def firstError (v : Json) : String :=
 def limitText (ms : Nat) : String :=
   if ms % 1000 == 0 then s!"{ms / 1000} s" else s!"{ms} ms"
 
+/-- Why a proof that the engine answered with `"checked": false` was not checked. -/
+def noWorkerLeft : String :=
+  "no worker was left to check them: each worker that crashed or ran past `--timeout` took one of the `--spares`, \
+  and none was left"
+
 /-- The verdict of an engine line. The engine answers `timeout` only for a proof it did not decide within its
 deadline, which `deadlineMs` gives for each id: one stopped there, or one that the time left could not decide
 (an elaboration to be made again doing the work, B281, B288). The report said `--timeout`'s seconds instead,
-whatever `--deadline-ms` or the proof's own `deadline_ms` had been. -/
+whatever `--deadline-ms` or the proof's own `deadline_ms` had been.
+
+Two answers are not verdicts, and leave the proof not checked: the engine's own, `"checked": false`, for a proof that
+no worker was left to check, once crashes and `--timeout` kills had used up its spares; and `canceled`, a check that
+cancellation signals stopped until it was undecided, which `leaner check`, as it sends no cancellation, gets only
+from signals that other processes sent. Both were counted as wrong, and the run exited with 1 (review-c36 F1). -/
 def readVerdict (line : String) (deadlineMs : String → Nat) : Except String Verdict := do
   let v ← Json.parse line
   let id ← v.getObjValAs? String "id"
   let get (key : String) := (v.getObjValAs? Bool key).toOption.getD false
+  if (v.getObjValAs? Bool "checked").toOption == some false then
+    return { id, outcome := .unchecked, reason := noWorkerLeft }
+  if get "canceled" then return { id, outcome := .unchecked, reason := firstError v }
   if get "timeout" then return { id, outcome := .wrong, reason := s!"took longer than {limitText (deadlineMs id)}" }
   if !get "ok" then return { id, outcome := .wrong, reason := firstError v }
   if get "used_sorry" then return { id, outcome := .incomplete, reason := "uses sorry" }
@@ -413,7 +428,8 @@ structure Tally where
   correct : Nat := 0
   incomplete : Nat := 0
   wrong : Nat := 0
-  /-- Proofs the engine did not answer: their imports could not be loaded, or it stopped first. -/
+  /-- Proofs the engine did not check: their imports could not be loaded, it stopped first, or it answered without a
+  verdict. -/
   unchecked : Nat := 0
 
 def Tally.add (t : Tally) (v : Verdict) : Tally :=
@@ -421,6 +437,7 @@ def Tally.add (t : Tally) (v : Verdict) : Tally :=
   | .correct => { t with correct := t.correct + 1 }
   | .incomplete => { t with incomplete := t.incomplete + 1 }
   | .wrong => { t with wrong := t.wrong + 1 }
+  | .unchecked => { t with unchecked := t.unchecked + 1 }
 
 def Tally.summary (t : Tally) (ms : Nat) : String :=
   let total := t.correct + t.incomplete + t.wrong + t.unchecked
@@ -434,7 +451,9 @@ def Tally.summary (t : Tally) (ms : Nat) : String :=
 private def verdictJson (v : Verdict) : String :=
   (Json.mkObj [("id", .str v.id), ("ok", .bool false), ("errors", .arr #[.str v.reason])]).compress
 
+/-- A proof's line in the report, if it has one: one that is not checked has none, as standard error says why. -/
 def output (s : Settings) (v : Verdict) (line : String) : IO Unit := do
+  if v.outcome == .unchecked then return
   if s.json then IO.println (if line.isEmpty then verdictJson v else line.trimAscii.toString)
   else if v.outcome != .correct && !s.quiet then IO.println (describe v)
 
@@ -481,17 +500,24 @@ def importHelp (spec : HeaderSpec) : String :=
   s!"leaner check: cannot import {spec.describe}. Run Leaner inside a Lake project that provides it, after \
   `lake exe cache get` or `lake build`, or set LEAN_PATH to where it is built."
 
-/-- Checks one group and reports its verdicts. Returns whether the engine answered every proof: those it did
-not, because the imports did not load, because it stopped first, say killed or out of memory, or because it
-could not be run, are counted as not checked, and standard error says why. A stopped engine's proofs were
-reported as wrong instead, with its last log line as the reason, and the run exited with 1, as if Lean had
-rejected them; an engine that could not be run ended the whole run with its error. -/
+/-- Checks one group and reports its verdicts. Returns whether the engine gave a verdict on every proof: those it
+did not, because the imports did not load, because it stopped first, say killed or out of memory, because it
+could not be run, or because it answered without a verdict (`readVerdict`), are counted as not checked, and
+standard error says why. A stopped engine's proofs were reported as wrong instead, with its last log line as the
+reason, and the run exited with 1, as if Lean had rejected them; an engine that could not be run ended the whole
+run with its error. -/
 def checkGroup (s : Settings) (tally : IO.Ref Tally) (report : Verdict → String → IO Unit)
     (spec : HeaderSpec) (files : Bool) (jobs : Array Job) : IO Bool := do
   let answered ← IO.mkRef ({} : Std.HashSet String)
+  -- The engine's answers that are not verdicts, by why, in the order of the first of each.
+  let notVerdicts ← IO.mkRef (#[] : Array (String × Nat))
   let reportError ← IO.mkRef (none : Option IO.Error)
   let track := fun (v : Verdict) (line : String) => do
     answered.modify (·.insert v.id)
+    if v.outcome == .unchecked then
+      notVerdicts.modify fun whys => match whys.findIdx? (·.1 == v.reason) with
+        | some i => whys.modify i fun (why, n) => (why, n + 1)
+        | none => whys.push (v.reason, 1)
     try report v line catch e => reportError.set (some e); throw e
   let result ← (runGroup s spec files jobs track).toBaseIO
   -- Writing the report failed, say into a closed pipe: that ends the run, as before.
@@ -508,7 +534,10 @@ def checkGroup (s : Settings) (tally : IO.Ref Tally) (report : Verdict → Strin
       let seen ← answered.get
       let left := jobs.filter (!seen.contains ·.id)
       pure (left, s!"{lead left.size}: {oneLine (toString e)}")
-  if left.isEmpty then return true
+  -- Counted as they came, by `report`.
+  let notVerdicts ← notVerdicts.get
+  for (why, n) in notVerdicts do IO.eprintln s!"{lead n}: {why}"
+  if left.isEmpty then return notVerdicts.isEmpty
   tally.modify fun t => { t with unchecked := t.unchecked + left.size }
   IO.eprintln why
   return false
@@ -744,8 +773,8 @@ Options of check, serve, tactics and snapshot:
   --quiet                 report only the summary (check)
 
 check exits with 0 when every proof is correct, 1 when any is not, and 2 when it cannot check them:
-a usage error, a list that is not JSON, imports that cannot be loaded, or an engine that stopped
-before it answered.
+a usage error, a list that is not JSON, imports that cannot be loaded, or an engine that could not
+be run, stopped before it answered, or had no worker left to check them.
 "
 
 def withSettings (args : List String) (run : Settings → IO UInt32) : IO UInt32 := do

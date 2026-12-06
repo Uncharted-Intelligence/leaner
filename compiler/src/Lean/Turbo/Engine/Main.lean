@@ -650,15 +650,20 @@ def checkRequest (cfg : Config) (warm : Command.State) (r : Req) : IO CheckResul
     (exportPath := ← termFileFor cfg r.id) (deltaPath := dp) (statementPath := sp)
     (deltaBaseId := cfg.deltaBaseId.getD "") (header := r.header) (strict := cfg.strict)
 
-def failJson (id reason : String) (canceled := false) : String :=
-  (Json.mkObj [
+/-- An answer the engine gives a request itself, with `reason` as its error. `unchecked`: no worker checked the request,
+since the worker it was queued for died with no spare left, or no worker was left at all, so the answer says nothing of
+the proof; it says so with `"checked": false`, which no other answer has. Without it, these answers read as rejections,
+`ok: false` with neither `timeout` nor `canceled`, and `leaner check` reported a proof that `lean` accepts as wrong
+(review-c36 F1). -/
+def failJson (id reason : String) (canceled := false) (unchecked := false) : String :=
+  (Json.mkObj ([
     ("id", .str id), ("ok", .bool false), ("ms", .num 0),
     ("used_sorry", .bool false),
     ("errors", .arr #[.str reason]),
     ("warnings", .arr #[]), ("decls", .arr #[]), ("axioms", .arr #[]), ("bad_axioms", .arr #[]),
     ("declared_axiom", .bool false), ("canceled", .bool canceled), ("timeout", .bool false),
     ("t_setup", .num 0), ("t_elab", .num 0), ("t_decls", .num 0), ("t_axioms", .num 0)
-  ]).compress
+  ] ++ (if unchecked then [("checked", .bool false)] else []))).compress
 
 /-- The id an answer from a worker carries: every answer outside kernel mode is a JSON object with its request's. -/
 def answerId (text : String) : Option String :=
@@ -2130,7 +2135,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
             -- true but says less about why.
             IO.eprintln s!"[leaner] worker {wi} died with no spare left; {orphaned.size} requests failed"
             for k in orphaned do
-              emit k (failJson ((← reqsRef.get).get! k).id "worker died and no spare was available") false
+              emit k (failJson ((← reqsRef.get).get! k).id "worker died and no spare was available" (unchecked := true)) false
             break
       lanes := lanes.push lane
 
@@ -2159,7 +2164,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
       let done ← doneRef.atomically get
       unless done.contains k do
         dropped := dropped + 1
-        emit k (failJson reqs[k]!.id "not attempted (all workers exhausted)") false
+        emit k (failJson reqs[k]!.id "not attempted (all workers exhausted)" (unchecked := true)) false
     if dropped > 0 then
       IO.eprintln s!"[leaner] WARNING: {dropped} requests never attempted"
     let inputOpen := streaming && !(← inputEnded.get)

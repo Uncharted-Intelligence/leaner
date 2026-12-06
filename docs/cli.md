@@ -151,7 +151,7 @@ list's path as you gave it, as in `proofs/a.jsonl:swap`.
 | `--jobs N` | the number of hardware threads | how many proofs are checked at a time (`check`, `serve`) |
 | `--timeout S` | 60 | the seconds a proof may take; a proof that takes longer is wrong (`check`, `serve`; in `tactics`, a tactic step) |
 | `--deadline-ms N` | `timeout * 1000` | cooperative wall-clock limit per proof in milliseconds, unless the proof gives its own `deadline_ms`; a proof past it is wrong (`check`, `serve`) |
-| `--spares N` | `max(2, jobs / 2)` | replacement workers on crash or hard timeout (`check`, `serve`) |
+| `--spares N` | `max(2, jobs / 2)` | replacement workers on crash or hard timeout (`check`, `serve`); once they are used up, the proofs left are not checked |
 | `--strict` | off | accept only proofs that depend on Lean's three standard axioms and only state and prove theorems: `sorry`, `native_decide`, `#eval`, `run_tac`, `set_option`, search tactics such as `exact?`, and commands other than `theorem`, `lemma`, `example`, `def`, `abbrev`, `open`, `namespace`, `section`, `variable` and `universe` are refused ([the strict policy](checking.md#the-strict-policy)) |
 | `--stop-at-first-error` | off | stop checking a proof on its first error (`check`, `serve`) |
 | `--block-helpers N` | 0 | fork up to `N` helpers for long proofs' `have`/`calc` blocks (`check`, `serve`) |
@@ -171,10 +171,14 @@ list's path as you gave it, as in `proofs/a.jsonl:swap`.
 has a line that is not a JSON object it can read, or gives two proofs one name
 (an `id` that another proof's `id` or line number already is), imports that
 cannot be loaded, such as Mathlib outside a project that has it, or a checking
-engine that stopped before it answered, say killed or out of memory. The proofs
-left without a verdict are counted as not checked, standard error says why, and
-the other files and lists are still checked. A `.lean` file or folder that does
-not exist is reported as a wrong proof.
+engine that could not be run, that stopped before it answered, say killed or
+out of memory, or that had no worker left to check them, since each worker that
+crashed or ran past `--timeout` took one of its `--spares`. The proofs left
+without a verdict are counted as not checked, standard error says why, and the
+other files and lists are still checked. So is a proof whose check cancellation
+signals from another process stopped again and again, which leaves it undecided
+([checking.md](checking.md#deadlines-and-cancellation)). A `.lean` file or
+folder that does not exist is reported as a wrong proof.
 
 ### Finding the imports
 

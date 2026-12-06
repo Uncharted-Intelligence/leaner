@@ -680,6 +680,34 @@ class SpeedFeatures(unittest.TestCase):
         got = batch([request("a", f"{dies} -- a"), request("b")], "--mode", "pool", "--spares", "1")
         self.assertEqual(sorted((r["id"], r["ok"]) for r in got), [("a", False), ("b", True)], got)
 
+    def test_the_answers_of_requests_that_no_worker_checked_say_so(self):
+        # Once its spares are used up, the pool answers requests itself: those that no worker was left to take ("not
+        # attempted (all workers exhausted)") and those queued for a worker that died ("worker died and no spare was
+        # available"). They read as rejections, `ok: false` with neither `timeout` nor `canceled`, and `leaner check`
+        # reported a proof that `lean` accepts as wrong (review-c36 F1). They say `checked: false`; the answer of the
+        # request that ended its worker does not.
+        dies = "theorem proof : True := by\n  run_tac (IO.Process.exit 3 : IO Unit)\n-- " + "x" * 300
+        rows = [request("dies", dies)] + [request(f"r{i}", f"theorem proof : True := by trivial -- {i}") for i in range(3)]
+        for window in ("1", "4"):
+            with tempfile.TemporaryDirectory(prefix="leaner-batch-") as scratch:
+                p = subprocess.run([LEAN, "-j2", "--turbo", "--imports", "Lean", "--mode", "pool", "--jobs", "1",
+                                    "--spares", "0", "--window", window, "--scratch", scratch],
+                                   input="".join(json.dumps(r) + "\n" for r in rows), text=True, capture_output=True,
+                                   timeout=60, env=dict(os.environ, LEAN_NUM_THREADS="2"))
+            # 1 when a request was never attempted, which a window of 1 makes sure of (docs/checking.md).
+            self.assertIn(p.returncode, (1,) if window == "1" else (0, 1), p.stderr)
+            got = {r["id"]: r for r in map(json.loads, p.stdout.splitlines())}
+            self.assertEqual(sorted(got), sorted(r["id"] for r in rows), p.stdout)
+            self.assertIn("worker died", got["dies"]["errors"][0], got)
+            self.assertNotIn("checked", got["dies"], got)
+            for i in range(3):
+                r = got[f"r{i}"]
+                self.assertEqual((r["ok"], r.get("checked")), (False, False), got)
+                self.assertTrue(r["errors"][0] in ("not attempted (all workers exhausted)",
+                                                   "worker died and no spare was available"), got)
+            if window == "1":
+                self.assertEqual({got[f"r{i}"]["errors"][0] for i in range(3)}, {"not attempted (all workers exhausted)"})
+
     def test_a_streamed_repeat_of_a_request_whose_worker_died_is_checked_again(self):
         # A stream keeps verdicts for repeats, but not one that says nothing of the same text sent again, as a
         # deadline's does not. The pool's own verdicts were kept: "worker died" (a crash, `--timeout`, the memory
