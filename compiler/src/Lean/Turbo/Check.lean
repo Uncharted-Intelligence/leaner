@@ -1004,11 +1004,35 @@ private def blockOf (find? : Name → Option ConstantInfo) (ci : ConstantInfo) :
         | _ => throw s!"`{n}`, of the block of `{v.name}`, is not a definition"
   | _ => pure none
 
+/-- The inductive declaration the kernel checks `ci` as part of, if `ci` is an inductive type, a constructor or a
+recursor, and the name that stands for it in the order: its first type. Built as Lean's replay builds it
+(`Lean.Kernel.Environment.replay`); the kernel makes the constructors and recursors, which `replayFrom` then compares
+with `find?`'s. Unsafe inductive types are not supported, as before (B340). -/
+private def inductiveInput (find? : Name → Option ConstantInfo) (ci : ConstantInfo) :
+    Except String (Option (Name × Declaration)) := do
+  let some typeName := (match ci with
+      | .inductInfo v => some v.name
+      | .ctorInfo v => some v.induct
+      | .recInfo v => v.all.head?
+      | _ => none : Option Name)
+    | return none
+  let some (.inductInfo v) := find? typeName
+    | throw s!"missing inductive type `{typeName}`, of `{ci.name}`"
+  if v.isUnsafe then throw s!"unsupported declaration `{ci.name}`: expected theorem, definition or opaque"
+  let types ← v.all.mapM fun n => do
+    let some (.inductInfo w) := find? n | throw s!"`{n}`, of the block of `{v.name}`, is not an inductive type"
+    let ctors ← w.ctors.mapM fun c => do
+      let some (.ctorInfo cv) := find? c | throw s!"missing constructor `{c}`, of `{n}`"
+      pure ({ name := c, type := cv.type } : Constructor)
+    pure ({ name := n, type := w.type, ctors } : InductiveType)
+  return some (v.all.head?.getD v.name, .inductDecl v.levelParams v.numParams types false)
+
 /-- What the kernel is given for `ci`, and the name that stands for it in the order: a block's first. -/
 private def kernelInput (rl : Bool) (find? : Name → Option ConstantInfo) (ci : ConstantInfo) :
     Except String (Name × Declaration) := do
   if let some block ← blockOf find? ci then
     return ((block.head?.map (·.name)).getD ci.name, .mutualDefnDecl block)
+  if let some input ← inductiveInput find? ci then return input
   let some d := declaration? rl ci
     | throw s!"unsupported declaration `{ci.name}`: expected theorem, definition or opaque"
   return (ci.name, d)
@@ -1039,61 +1063,46 @@ private def replayOrder (cis : Array ConstantInfo) (node : Array Nat) (index : S
 
 /-- Reconstruct an environment using only kernel-checked candidate declarations, each checked once and after
 the declarations it depends on, under the limits `limits` gives for its name (a block's first). `find?` gives the
-constant of each name: an environment's, or an exported file's. -/
+constant of each name: an environment's, or an exported file's. An inductive block is one declaration, whose
+constructors and recursors the kernel makes: they must be `find?`'s, as Lean's replay requires
+(`checkPostponedConstructors`, `checkPostponedRecursors`). -/
 private def replayFrom (base : Environment) (find? : Name → Option ConstantInfo) (names : Array Name) (rl := false)
     (limits : Name → KernelLimits := fun _ => ownLimits) : Except String Environment := do
   let inputs ← names.mapM fun n => do
     let some ci := find? n | throw s!"missing declaration `{n}`"
     return (ci, ← kernelInput rl find? ci)
-  -- Most proofs add one declaration and need no dependency graph.
-  if inputs.size ≤ 1 then return ← inputs.foldlM (fun cur (_, first, d) => kernelAdd cur d (limits first)) base
-  let mut position := Std.HashMap.emptyWithCapacity names.size
-  for i in [:names.size] do position := position.insert names[i]! i
-  let node ← inputs.mapM fun (ci, first, _) => match position[first]? with
-    | some i => pure i
-    | none => throw s!"missing declaration `{first}`, of the block of `{ci.name}`"
-  let mut index := Std.HashMap.emptyWithCapacity names.size
-  for i in [:names.size] do index := index.insert names[i]! node[i]!
-  let order ← replayOrder (inputs.map (·.1)) node index
-  order.foldlM (fun cur i => kernelAdd cur inputs[i]!.2.2 (limits inputs[i]!.2.1)) base
+  let env ← do
+    -- Most proofs add one declaration and need no dependency graph.
+    if inputs.size ≤ 1 then inputs.foldlM (fun cur (_, first, d) => kernelAdd cur d (limits first)) base else
+    let mut position := Std.HashMap.emptyWithCapacity names.size
+    for i in [:names.size] do position := position.insert names[i]! i
+    let node ← inputs.mapM fun (ci, first, _) => match position[first]? with
+      | some i => pure i
+      | none => throw s!"missing declaration `{first}`, of the block of `{ci.name}`"
+    let mut index := Std.HashMap.emptyWithCapacity names.size
+    for i in [:names.size] do index := index.insert names[i]! node[i]!
+    let order ← replayOrder (inputs.map (·.1)) node index
+    order.foldlM (fun cur i => kernelAdd cur inputs[i]!.2.2 (limits inputs[i]!.2.1)) base
+  for (ci, _) in inputs do
+    match ci, env.toKernelEnv.find? ci.name with
+    | .ctorInfo c, some (.ctorInfo k) => unless c == k do throw s!"invalid constructor `{ci.name}`"
+    | .recInfo r, some (.recInfo k) => unless r == k do throw s!"invalid recursor `{ci.name}`"
+    | .ctorInfo _, _ => throw s!"no such constructor `{ci.name}`"
+    | .recInfo _, _ => throw s!"no such recursor `{ci.name}`"
+    | _, _ => pure ()
+  return env
 
 private def replay (base env : Environment) (names : Array Name) (rl := false) : Except String Environment :=
   replayFrom base (fun n => env.find? n <|> env.toKernelEnv.find? n) names rl (limitsIn env)
 
-/-- An inductive type, a constructor or a recursor, which the kernel checks as part of an inductive declaration. -/
-private def inInductiveDecl : ConstantInfo → Bool
-  | .inductInfo _ | .ctorInfo _ | .recInfo _ => true
-  | _ => false
-
-set_option linter.deprecated false in
+/-- `replayFrom`, inductive types included. Each inductive block is one node of its order, checked under the limits
+`lean` checks it under (its first type's), as every other declaration is: Lean's replay, which checked the blocks
+here before, and with them every candidate declaration their constructors and recursors name, has no kernel limits
+(`addDeclCore 0 0`), so a declaration `lean`'s kernel rejects for its limits passed once an inductive type named it
+(B340). -/
 private def replayAllFrom (base : Environment) (find? : Name → Option ConstantInfo) (names : Array Name)
-    (rl := false) (limits : Name → KernelLimits := fun _ => ownLimits) : IO Environment := do
-  if !(names.any fun n => (find? n).any fun ci => ci matches .inductInfo _) then
-    return ← IO.ofExcept <| replayFrom base find? names rl limits
-  let mut constants : Std.HashMap Name ConstantInfo := {}
-  for n in names do
-    let some ci := find? n | throw <| IO.userError s!"missing declaration `{n}`"
-    if rl && (ci matches .axiomInfo _) then
-      throw <| IO.userError s!"unsupported axiom declaration `{n}`"
-    constants := constants.insert n ci
-  -- Upstream replay checks the inductive types, with their constructors and recursors and what these name among
-  -- `names`, under no kernel limits; the rest goes through `replayFrom`, each declaration under the limits `lean`
-  -- checks it under (B330).
-  let mut inductives : Std.HashSet Name := {}
-  let mut todo := names.filter fun n => constants[n]?.any inInductiveDecl
-  while !todo.isEmpty do
-    let n := todo.back!
-    todo := todo.pop
-    unless inductives.contains n do
-      inductives := inductives.insert n
-      if let some ci := constants[n]? then
-        for m in ci.getUsedConstantsAsSet do
-          if constants.contains m then todo := todo.push m
-  let checked ← base.replay (constants.filter fun n _ => inductives.contains n)
-  -- Upstream replay omits unsafe and partial definitions; this path checks every input, so they go through
-  -- the kernel here. Query `toKernelEnv` because `ofKernelEnv` on Lean < 4.35 does not populate `asyncConsts`.
-  let remaining := names.filter fun n => !checked.toKernelEnv.constants.contains n
-  return ← IO.ofExcept <| replayFrom checked find? remaining rl limits
+    (rl := false) (limits : Name → KernelLimits := fun _ => ownLimits) : IO Environment :=
+  IO.ofExcept <| replayFrom base find? names rl limits
 
 private def replayAll (base env : Environment) (names : Array Name) (rl := false) : IO Environment :=
   replayAllFrom base (fun n => env.find? n <|> env.toKernelEnv.find? n) names rl (limitsIn env)

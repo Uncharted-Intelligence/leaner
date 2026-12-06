@@ -97,9 +97,9 @@ A verdict has `ok`, `errors`, `warnings`, the declarations the candidate added
   counted from 0, as `lean` counts them in a task of their own. That includes
   what the candidate discarded, such as an `example`'s declarations or one
   added under `withoutModifyingEnv`, but not what a tactic added in a state it
-  then restored, whose task `lean` drops too. Inductive types are checked again
-  with what they use, without limits, and what Lean adds on demand, such as
-  equation lemmas, without a heartbeat limit and at a recursion depth of 1000;
+  then restored, whose task `lean` drops too. What Lean adds on demand, such as
+  equation lemmas, is checked without a heartbeat limit and at a recursion
+  depth of 1000;
 - the target's type is the trusted statement, up to definitional equality and
   the naming of universe parameters. Under a header with `variable`s, the
   statement is closed over the variables it uses, as Lean closes a theorem
