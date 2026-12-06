@@ -83,6 +83,10 @@ changes no verdict.
 python3 benchmark/negatives.py --corpus benchmark/mathlib-10000.jsonl.gz --output negatives.jsonl.gz
 ```
 
+A smaller corpus, such as `neighbors.py`'s rows below, may not offer enough rows
+of some kind: the script then stops, unless `--allow-short` is given, with which
+it writes what the corpus offers and names each kind left short on stderr.
+
 `--set subtle` writes 2,250 rows. In 1,650 the statement differs from the
 theorem's own only slightly, while the proof stays: one more hypothesis, a
 universe made concrete, a numeral or a `<`/`≤` changed, another theorem of the

@@ -67,6 +67,8 @@ features() {
   python3 tests/native_overlay.py
   printf '== %s\n' native_presets.py
   python3 tests/native_presets.py
+  printf '== %s\n' benchmark_tools.py
+  python3 tests/benchmark_tools.py
   printf '== %s\n' python_client.py
   LEANER_LEAN=$lean python3 tests/python_client.py
   printf '== %s\n' leaner_dispatch.py

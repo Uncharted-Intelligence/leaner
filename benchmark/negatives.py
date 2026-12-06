@@ -34,6 +34,9 @@ has the trusted statement's type: Leaner makes that check itself, and with it st
 thing (benchmark/compare.py puts the suffix after the proof, before the `end` lines that close the header's
 scopes, where Leaner elaborates the statement). The rows are the same for the same corpus and seed.
 
+A corpus too small to fill a kind's quota ends the run, unless `--allow-short` is given: then each kind gets what
+the corpus offers, and a note on stderr names each kind left short.
+
     benchmark/negatives.py --corpus benchmark/mathlib-10000.jsonl.gz --output negatives.jsonl.gz
 """
 from __future__ import annotations
@@ -44,6 +47,7 @@ import json
 from pathlib import Path
 import random
 import re
+import sys
 
 SUBTLE_KINDS = {"add_hyp": 300, "universe": 300, "numeral": 300, "lt_le": 300, "restate_near": 400, "rename": 50,
                 "binder": 300, "inst_binder": 200, "positive": 100}
@@ -180,6 +184,9 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--set", choices=("default", "subtle"), default="default",
                         help="which rows to write (see above)")
+    parser.add_argument("--allow-short", action="store_true",
+                        help="write the rows a small corpus allows, noting on stderr each kind left short of its "
+                             "quota, rather than exit")
     args = parser.parse_args()
     kinds = SUBTLE_KINDS if args.set == "subtle" else KINDS
     prefix = "sub" if args.set == "subtle" else "neg"
@@ -271,13 +278,16 @@ def main() -> None:
                 emit(kind, i, joined(changed, proof, ends))
             made += 1
         if made < wanted:
-            raise SystemExit(f"only {made} of {wanted} rows of kind {kind}")
+            if not args.allow_short:
+                raise SystemExit(f"only {made} of {wanted} rows of kind {kind}")
+            print(f"note: only {made} of {wanted} rows of kind {kind}", file=sys.stderr)
 
     # Byte for byte the same file for the same corpus and seed (no time in the gzip header): standard Lean's
     # kept verdicts are fingerprinted with it.
     data = "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in out).encode("utf-8")
     args.output.write_bytes(gzip.compress(data, mtime=0) if args.output.suffix == ".gz" else data)
-    print(f"{len(out)} rows: " + ", ".join(f"{kind} {count}" for kind, count in kinds.items()))
+    written = {kind: sum(1 for item in out if item["kind"] == kind) for kind in kinds}
+    print(f"{len(out)} rows: " + ", ".join(f"{kind} {count}" for kind, count in written.items()))
 
 
 if __name__ == "__main__":
