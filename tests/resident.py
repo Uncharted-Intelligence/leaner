@@ -226,6 +226,40 @@ class BatchTests(unittest.TestCase):
                     with self.subTest(form=name, maxRecDepth=m, least=high):
                         self.check(request(form(m), statement), m >= high)
 
+    def test_the_kernel_checks_a_declaration_under_the_heartbeats_lean_gives_it(self):
+        # The checker's kernel check of a candidate's declarations had no heartbeat limit: `decide +kernel` on a sum
+        # of 3000 ones, which `lean` rejects with "(kernel) deterministic timeout" under `maxHeartbeats 200`, was
+        # accepted (B330). `lean` checks each declaration under the `maxHeartbeats` in force where it is added, in a
+        # task of its own, which counts the kernel's heartbeats from 0.
+        statement = "(List.replicate 3000 1).sum = 3000"
+        proof = f"theorem t : {statement} := by decide +kernel"
+        with tempfile.TemporaryDirectory(prefix="leaner-kernel-heartbeats-") as directory:
+            path = os.path.join(directory, "Kernel.lean")
+
+            def lean(text):
+                Path(path).write_text(text + "\n")
+                return subprocess.run([LEAN, "-DautoImplicit=false", "-DrelaxedAutoImplicit=false", path],
+                                      capture_output=True, text=True, timeout=120, env=ENV)
+
+            def form(m):
+                return f"set_option maxHeartbeats {m} in\n{proof}"
+
+            low, high = 100, 100000  # `lean` rejects at `low` and accepts at `high`
+            self.assertNotEqual(lean(form(low)).returncode, 0)
+            self.assertEqual(lean(form(high)).returncode, 0)
+            while high - low > 1:
+                mid = (low + high) // 2
+                low, high = (low, mid) if lean(form(mid)).returncode == 0 else (mid, high)
+            # Below the least budget `lean` accepts, its kernel is what rejects.
+            self.assertIn("(kernel) deterministic timeout", lean(form(high - 1)).stdout)
+            for m in (high - 1, high):
+                with self.subTest(maxHeartbeats=m, least=high):
+                    self.check(request(form(m), statement), m >= high)
+            # Each declaration's heartbeats are counted from 0, so two such theorems pass where one does.
+            two = f"set_option maxHeartbeats {high}\ntheorem s : {statement} := by decide +kernel\n{proof}"
+            self.assertEqual(lean(two).returncode, 0)
+            self.check(request(two, statement), True)
+
     def test_trusted_header(self):
         self.check(request("theorem t : base = 4 := rfl", "base = 4",
                            header="import Lean\ndef base : Nat := 4"), True)

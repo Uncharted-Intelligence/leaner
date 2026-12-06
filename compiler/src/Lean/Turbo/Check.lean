@@ -911,11 +911,18 @@ private def limitsIn (env : Environment) (n : Name) : KernelLimits :=
 private def limitsOf (opts : Options) : KernelLimits :=
   { maxHeartbeats := Core.getMaxHeartbeats opts, maxRecDepth := maxRecDepth.get opts }
 
-/-- Kernel-checks `d` onto `env` under `limits`' recursion depth, which `lean` gives the declaration (B330). A kernel
-check stopped by a cancellation or a deadline fails as `interruptedText`, which `markInterrupted` replaces by what
-stopped it: the kernel found nothing wrong with the declaration. -/
+/-- `f ()` with the kernel's heartbeat count started at 0, as `lean` starts it in the task it checks a declaration in
+(`runtime/interrupt.cpp`). -/
+@[extern "lean_turbo_with_fresh_kernel_heartbeats"]
+private def withFreshKernelHeartbeats {α : Type} (f : Unit → α) : α := f ()
+
+/-- Kernel-checks `d` onto `env` under `limits`, which `lean` gives the declaration, its heartbeats counted from 0 as in
+the task `lean` checks it in (B330). A kernel check stopped by a cancellation or a deadline fails as
+`interruptedText`, which `markInterrupted` replaces by what stopped it: the kernel found nothing wrong with the
+declaration. -/
 private def kernelAdd (env : Environment) (d : Declaration) (limits := ownLimits) : Except String Environment :=
-  (env.addDeclCore 0 limits.maxRecDepth.toUSize d none).mapError fun
+  (withFreshKernelHeartbeats fun _ =>
+    env.addDeclCore limits.maxHeartbeats.toUSize limits.maxRecDepth.toUSize d none).mapError fun
     | .interrupted => interruptedText
     | e => s!"kernel rejected `{d.getNames}`: {kernelErrorText e}"
 

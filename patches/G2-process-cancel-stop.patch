@@ -1413,7 +1413,7 @@ index 3239909..ed58b46 100644
  instance : MonadMacroAdapter TermElabM where
    getNextMacroScope := return (← getThe Core.State).nextMacroScope
 diff --git a/src/runtime/interrupt.cpp b/src/runtime/interrupt.cpp
-index 4cc6fac..65ed7d6 100644
+index 4cc6fac..223c778 100644
 --- a/src/runtime/interrupt.cpp
 +++ b/src/runtime/interrupt.cpp
 @@ -3,6 +3,7 @@ Copyright (c) 2013 Microsoft Corporation. All rights reserved.
@@ -1424,7 +1424,22 @@ index 4cc6fac..65ed7d6 100644
  */
  #include <limits>
  #include "runtime/thread.h"
-@@ -94,7 +95,12 @@ static bool cancel_tk_is_set(lean_object * tk) {
+@@ -54,6 +55,14 @@ void check_heartbeat() {
+         throw_heartbeat_exception();
+ }
+ 
++/* Leaner: `f ()` with this thread's kernel heartbeat count started at 0, as a task starts it (`reset_heartbeat`), and
++   put back after. `lean` checks each declaration in a task of its own (`Lean.addDecl`); the checker checks a
++   candidate's declarations one after another on one thread (`Lean.Turbo.kernelAdd`, B330). */
++extern "C" LEAN_EXPORT lean_object * lean_turbo_with_fresh_kernel_heartbeats(lean_object * f) {
++    scope_heartbeat fresh(0);
++    return lean_apply_1(f, lean_box(0));
++}
++
+ LEAN_THREAD_VALUE(size_t, g_max_rec_depth, 0);
+ LEAN_THREAD_VALUE(size_t, g_rec_depth, 0);
+ 
+@@ -94,7 +103,12 @@ static bool cancel_tk_is_set(lean_object * tk) {
      return lean_unbox(lean_to_ref(setRef)->m_value) != 0;
  }
  

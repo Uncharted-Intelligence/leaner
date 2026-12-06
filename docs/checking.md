@@ -87,7 +87,11 @@ A verdict has `ok`, `errors`, `warnings`, the declarations the candidate added
 - it declared `target`, which neither the imports nor the header had (a
   `private theorem` counts: Lean resolves its name in the same text);
 - every declaration it added passed a fresh kernel check, its auxiliary
-  declarations included;
+  declarations included, under the heartbeats and recursion depth that `lean`
+  gives the kernel for it: the `maxHeartbeats` and `maxRecDepth` in force where
+  it was added, its heartbeats counted from 0. Inductive types are checked
+  without limits, and what Lean adds on demand, such as equation lemmas,
+  without a heartbeat limit and at a recursion depth of 1000;
 - the target's type is the trusted statement, up to definitional equality and
   the naming of universe parameters. Under a header with `variable`s, the
   statement is closed over the variables it uses, as Lean closes a theorem
@@ -200,7 +204,7 @@ old ones. `--max-prepared N` (default 64) bounds how many are kept.
 | `--timeout-ms N` | 60000 | per-request limit; past it the worker is asked to stop the check |
 | `--cancel-grace-ms N` | 3000 | how long a worker may take to stop before it is killed and replaced |
 | `--deadline-ms N` | none | default `deadline_ms` for every check; a `prepare` takes only its own |
-| `--heartbeats N` | 200000 | elaboration budget per command |
+| `--heartbeats N` | 200000 | elaboration budget per command, and the kernel's per declaration, as `maxHeartbeats` |
 
 ## The pool
 
@@ -262,7 +266,7 @@ checked as a request, with a warning, as one with an unknown field is.
 | `--spares N` | `max(2, jobs / 2)` | replacements for workers that die |
 | `--timeout S` | 60 | hard wall-clock limit per check, in seconds; the worker is replaced; 0 for none |
 | `--deadline-ms N` | none | default `deadline_ms`; the worker stops the check and goes on |
-| `--heartbeats N` | 200000 | elaboration budget per command; 0 for none |
+| `--heartbeats N` | 200000 | elaboration budget per command, and the kernel's per declaration, as `maxHeartbeats`; 0 for none |
 | `--mem-mb N` | none | address-space limit per worker, which the stack of each of its task threads counts against (1 GB each, `LEAN_STACK_SIZE_KB` to change); not enforced on macOS |
 | `--stream` | off | dispatch requests as they arrive |
 | `--strict` | off | the strict policy |

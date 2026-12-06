@@ -55,6 +55,14 @@ void check_heartbeat() {
         throw_heartbeat_exception();
 }
 
+/* Leaner: `f ()` with this thread's kernel heartbeat count started at 0, as a task starts it (`reset_heartbeat`), and
+   put back after. `lean` checks each declaration in a task of its own (`Lean.addDecl`); the checker checks a
+   candidate's declarations one after another on one thread (`Lean.Turbo.kernelAdd`, B330). */
+extern "C" LEAN_EXPORT lean_object * lean_turbo_with_fresh_kernel_heartbeats(lean_object * f) {
+    scope_heartbeat fresh(0);
+    return lean_apply_1(f, lean_box(0));
+}
+
 LEAN_THREAD_VALUE(size_t, g_max_rec_depth, 0);
 LEAN_THREAD_VALUE(size_t, g_rec_depth, 0);
 
