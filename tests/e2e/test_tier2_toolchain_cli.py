@@ -573,6 +573,44 @@ def test_f2_build_sh_probes_the_compiler_its_build_directory_uses(
     assert "cannot link with ThinLTO" in proc.stderr
 
 
+def test_f2_build_sh_gives_the_c_flags_again_when_lto_returns_to_the_default(
+    repo_root: Path, hermetic_env: HermeticEnv, tmp_path: Path
+) -> None:
+    # B285: `LEANER_LTO=thin` gives Lean's generated C `-flto=thin` through STAGE1_CMAKE_C_FLAGS and
+    # STAGE1_LEANC_OPTS. Built again by default (or with `off`), the script gave only the C++ flags, and the CMake
+    # cache kept the C ones: the C stayed ThinLTO bitcode, and its link stayed long, until the build directory was
+    # deleted. Each configuration has to give every flag it decides, empty or not.
+    tool = tmp_path / "tool"
+    (tool / "scripts").mkdir(parents=True)
+    for script in ("build.sh", "pgo-flags.sh"):
+        if (repo_root / "scripts" / script).exists():
+            shutil.copy(repo_root / "scripts" / script, tool / "scripts" / script)
+    (tool / "compiler").mkdir()
+    stub_bin = tmp_path / "stub_bin"
+    stub_bin.mkdir()
+    args_file = tmp_path / "cmake-args"
+    stubs = {
+        "brew": "#!/bin/sh\nprintf '%s\\n' /nonexistent\n",
+        "cc": '#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = -o ] && : > "$2"; shift; done\n',
+        "lld": "#!/bin/sh\nexit 0\n",
+        "cmake": f'#!/bin/sh\nprintf "%s\\n" "$@" > "{args_file}"\n',
+        "make": "#!/bin/sh\nexit 0\n",
+    }
+    for name, text in stubs.items():
+        (stub_bin / name).write_text(text, encoding="utf-8")
+        (stub_bin / name).chmod(0o755)
+    env = hermetic_env.clean_env({"CC": str(stub_bin / "cc"), "CXX": str(stub_bin / "cc"), "CMAKE": None,
+                                  "LEANER_PGO": "off"}, path_prefix=[stub_bin])
+    build = ["bash", str(tool / "scripts" / "build.sh")]
+    for lto, cxx, c in (("thin", "-flto=thin", "-flto=thin"), ("thin-cxx", "-flto=thin", ""), ("off", "", "")):
+        proc = run_cmd(build, cwd=tool, env={**env, "LEANER_LTO": lto})
+        assert proc.returncode == 0, proc.stderr
+        configured = args_file.read_text(encoding="utf-8").splitlines()
+        assert f"-DSTAGE1_LEAN_EXTRA_CXX_FLAGS={cxx}" in configured, (lto, configured)
+        assert f"-DSTAGE1_CMAKE_C_FLAGS={c}" in configured, (lto, configured)
+        assert f"-DSTAGE1_LEANC_OPTS={c}" in configured, (lto, configured)
+
+
 def test_f2_resident_worker_links_like_leans_own_executables(repo_root: Path) -> None:
     # Lean's own executables link with `LEANC_OPTS`, which carries a profiling or LTO build's flags
     # (scripts/build-pgo.py sets STAGE1_LEANC_OPTS). The Lake resident worker linked without them, so the

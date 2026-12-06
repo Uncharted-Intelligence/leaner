@@ -213,32 +213,37 @@ lto_links() {
   return $status
 }
 
-requested_lto_args=(-DSTAGE1_LEAN_EXTRA_CXX_FLAGS=-flto=thin)
 case "${LEANER_LTO:-thin-cxx}" in
-  thin-cxx) ;;
-  thin) requested_lto_args=(-DSTAGE1_LEAN_EXTRA_CXX_FLAGS=-flto=thin -DSTAGE1_CMAKE_C_FLAGS=-flto=thin -DSTAGE1_LEANC_OPTS=-flto=thin) ;;
-  off) requested_lto_args=(-DSTAGE1_LEAN_EXTRA_CXX_FLAGS= ) ;;
+  thin-cxx|thin|off) ;;
   *) die_usage "LEANER_LTO must be unset, 'thin-cxx', 'thin' or 'off'" ;;
 esac
 if [[ -n ${LEANER_PGO_PROFILE:-} ]]; then
   [[ -f $LEANER_PGO_PROFILE ]] || die_usage "LEANER_PGO_PROFILE is not a file: $LEANER_PGO_PROFILE"
 fi
 
-# `lto_args`: the link-time flags for the build directory $1, as `LEANER_LTO` asks when its compiler links ThinLTO
-# objects, otherwise the preset's.
+# `lto_args`: the stage1 compiler flags for the build directory $1: ThinLTO as `LEANER_LTO` asks when its compiler
+# links ThinLTO objects, otherwise the preset's, and `LEANER_PGO_PROFILE`'s profile for the C++ runtime and kernel.
+# The C flags are given even when empty: the CMake cache would keep an earlier configuration's.
 set_lto_args() {
-  lto_args=("${requested_lto_args[@]}")
+  local cxx_flags=-flto=thin c_flags= link_args=()
+  case "${LEANER_LTO:-thin-cxx}" in
+    thin) c_flags=-flto=thin ;;
+    off) cxx_flags= ;;
+  esac
   if [[ ${LEANER_LTO:-thin-cxx} != off ]]; then
     if ! lto_links "$1"; then
       printf '%s\n' "$(build_cc "$1") cannot link with ThinLTO (it needs lld outside macOS); building the preset as it is" >&2
-      lto_args=(-DSTAGE1_LEAN_EXTRA_CXX_FLAGS= )
+      cxx_flags=
+      c_flags=
     elif [[ $(uname -s) != Darwin ]]; then
-      lto_args+=(-DSTAGE1_LEAN_EXTRA_LINKER_FLAGS=-fuse-ld=lld)
+      link_args=(-DSTAGE1_LEAN_EXTRA_LINKER_FLAGS=-fuse-ld=lld)
     fi
   fi
   if [[ -n ${LEANER_PGO_PROFILE:-} ]]; then
-    lto_args[0]+=" -fprofile-use=$LEANER_PGO_PROFILE"
+    cxx_flags+="${cxx_flags:+ }-fprofile-use=$LEANER_PGO_PROFILE"
   fi
+  lto_args=("-DSTAGE1_LEAN_EXTRA_CXX_FLAGS=$cxx_flags" "-DSTAGE1_CMAKE_C_FLAGS=$c_flags" "-DSTAGE1_LEANC_OPTS=$c_flags"
+            ${link_args[@]+"${link_args[@]}"})
 }
 
 upstream_platform() {

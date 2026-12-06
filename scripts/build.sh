@@ -45,28 +45,34 @@ lto_links() {
     "$cc" ${ld[@]+"${ld[@]}"} "$probe/probe.o" -o "$probe/probe" >/dev/null 2>&1
   status=$?; rm -rf "$probe"; return $status
 }
-lto_args=(-DSTAGE1_LEAN_EXTRA_CXX_FLAGS=-flto=thin)
+cxx_flags=-flto=thin
+c_flags=
 case "${LEANER_LTO:-thin-cxx}" in
   thin-cxx) ;;
-  thin) lto_args=(-DSTAGE1_LEAN_EXTRA_CXX_FLAGS=-flto=thin -DSTAGE1_CMAKE_C_FLAGS=-flto=thin -DSTAGE1_LEANC_OPTS=-flto=thin) ;;
-  off) lto_args=(-DSTAGE1_LEAN_EXTRA_CXX_FLAGS= ) ;;
+  thin) c_flags=-flto=thin ;;
+  off) cxx_flags= ;;
   *) printf '%s\n' "LEANER_LTO must be unset, 'thin-cxx', 'thin' or 'off'" >&2; exit 2 ;;
 esac
+link_args=()
 if [[ ${LEANER_LTO:-thin-cxx} != off ]]; then
   if ! lto_links "$tool_dir/compiler/build/release"; then
     printf '%s\n' "$(build_cc "$tool_dir/compiler/build/release") cannot link with ThinLTO (it needs lld outside macOS); building the preset as it is" >&2
-    lto_args=(-DSTAGE1_LEAN_EXTRA_CXX_FLAGS= )
+    cxx_flags=
+    c_flags=
   elif [[ $(uname -s) != Darwin ]]; then
     # Named here because a build directory configured before lld was installed keeps GNU ld in its cache.
-    lto_args+=(-DSTAGE1_LEAN_EXTRA_LINKER_FLAGS=-fuse-ld=lld)
+    link_args=(-DSTAGE1_LEAN_EXTRA_LINKER_FLAGS=-fuse-ld=lld)
   fi
 fi
 # A profile from `scripts/pgo-cxx.py` guides the C++ runtime and kernel: 3 to 4% less checking time, no
 # other object touched. The path must exist; a missing file is a wrong invocation, not a plain build.
 if [[ -n ${LEANER_PGO_PROFILE:-} ]]; then
   [[ -f $LEANER_PGO_PROFILE ]] || { printf '%s\n' "LEANER_PGO_PROFILE is not a file: $LEANER_PGO_PROFILE" >&2; exit 2; }
-  lto_args[0]+=" -fprofile-use=$LEANER_PGO_PROFILE"
+  cxx_flags+="${cxx_flags:+ }-fprofile-use=$LEANER_PGO_PROFILE"
 fi
+# The C flags are given even when empty: the CMake cache would keep an earlier configuration's.
+lto_args=("-DSTAGE1_LEAN_EXTRA_CXX_FLAGS=$cxx_flags" "-DSTAGE1_CMAKE_C_FLAGS=$c_flags" "-DSTAGE1_LEANC_OPTS=$c_flags"
+          ${link_args[@]+"${link_args[@]}"})
 
 cd "$tool_dir/compiler"
 "$cmake_bin" --preset release -DUSE_LAKE=OFF ${lto_args[@]+"${lto_args[@]}"} "$@"
