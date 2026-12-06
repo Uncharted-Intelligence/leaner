@@ -2518,8 +2518,9 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
 def isLevelDefEq (u v : Level) : MetaM Bool :=
   checkpointDefEq (mayPostpone := true) <| Meta.isLevelDefEqAux u v
 
-/-- Whether a failure of `t =?= s` is remembered in this state. A remembered failure is charged the heartbeats it took
-(as a recorded charge, `Lean.Turbo.charge`), as `lean` checks the unification again. -/
+/-- Whether a failure of `t =?= s` is remembered in this state. A remembered failure is charged the heartbeats kept with
+it (as a recorded charge, `Lean.Turbo.charge`), as `lean` checks the unification again: what the failure took, less
+the result of the `checkSystem` with which the finder checks the limit. -/
 @[extern "lean_turbo_defeq_failure_find"]
 private opaque defEqFailureFind (t s : @& Expr) (config extra : UInt64) (mctx : @& MetavarContext)
     (lctx : @& LocalContext) (insts : @& LocalInstances) (env : @& Environment) (opts : @& Options) : BaseIO Bool
@@ -2581,8 +2582,8 @@ def DefEqFailureKey.find (key : DefEqFailureKey) (t s : Expr) : BaseIO Bool :=
 
 /-- Remembers a failure in a checked run: one that took work, and left the state as it found it, as a hit
 will. The options of a trace or of diagnostics, which hits would not report to, are never remembered.
-With `onRepeat`, the table takes it only when it is seen again. The table keeps `work`, the heartbeats the failure took,
-which a check that finds it is charged. -/
+With `onRepeat`, the table takes it only when it is seen again. The table keeps `work`, which a check that finds it is
+charged. -/
 def DefEqFailureKey.note (key : DefEqFailureKey) (t s : Expr) (numPostponed work minWork : Nat)
     (onRepeat := false) : MetaM Unit := do
   unless work >= minWork && numPostponed == (← getNumPostponed) do return
@@ -2591,22 +2592,36 @@ def DefEqFailureKey.note (key : DefEqFailureKey) (t s : Expr) (numPostponed work
   discard <| defEqFailureStore t s key.config key.extra key.mctx key.lctx key.insts key.env key.opts onRepeat
     work.toUInt64
 
+/-- A bit of `Context.defEqFailureExtra` that tells the failures of top-level unifications (`isExprDefEq`) from those of
+the checks inside them (`isExprDefEqAuxImpl`), which keep what a different computation took. -/
+@[inline] private def topLevelDefEqFailureBit : UInt64 := (1 : UInt64) <<< 63
+
 /-- Whether a failure of `t =?= s` is remembered in this state, without building a key: metaprograms pose
-millions of these. A remembered failure is charged what it took. -/
-private def remembersDefEqFailure (t s : Expr) : MetaM Bool := do
+millions of these. A remembered failure is charged what it took. Inline, so that asking allocates nothing. -/
+@[inline] private def remembersDefEqFailure (t s : Expr) : MetaM Bool := do
   let ctx ← read
   unless ctx.keepsDefEqFailures do return false
-  defEqFailureFind t s ctx.configKey ctx.defEqFailureExtra (← getMCtx) ctx.lctx ctx.localInstances (← getEnv) (← getOptions)
+  defEqFailureFind t s ctx.configKey (ctx.defEqFailureExtra ||| topLevelDefEqFailureBit) (← getMCtx) ctx.lctx
+    ctx.localInstances (← getEnv) (← getOptions)
 
-/-- See `isDefEq`. -/
-def isExprDefEq (t s : Expr) : MetaM Bool := do
-  -- The memo's natives are read only in checked runs: the bootstrap compiler interprets this function.
-  let checked := (← getOptions).natNeZero `synthInstance.sharedScope
-  if checked then
-    if ← remembersDefEqFailure t s then
-      -- Charged what the failure took: the heartbeat limit is checked, as checking the unification again checks it.
-      checkSystem "isDefEq"
-      return false
+/-- Remembers, when it took 64 heartbeats or more, the failure of a top-level unification that started at `start`,
+in the state it restored, without charging for it: in `BaseIO`, so that nothing is allocated after the counter is
+restored. A repeat is charged one heartbeat less than the failure took, for the result of its `checkSystem`, which
+takes the place of the check's own result. The options of a trace or of diagnostics, which repeats would not report
+to, are never remembered. With `onRepeat`, the table takes it only when it is seen again. -/
+private def noteTopLevelDefEqFailure (t s : Expr) (start : Nat) (config extra : UInt64) (mctx : MetavarContext)
+    (lctx : LocalContext) (insts : LocalInstances) (env : Environment) (opts : Options) (diag : Bool) :
+    BaseIO Unit := do
+  let noted ← IO.getNumHeartbeats
+  let work := noted - start
+  if work >= 64 && !opts.hasTrace && !diag then
+    discard <| defEqFailureStore t s config extra mctx lctx insts env opts (onRepeat := true) (work - 1).toUInt64
+  IO.setNumHeartbeats noted
+
+/-- `isExprDefEq` past the failure memo's lookup. A function of its own, called last, so that the result of the check
+is what it returns in a checked run too: the note, which allocates nothing after the counter is restored, then costs
+nothing at all. -/
+private def isExprDefEqCore (t s : Expr) (checked : Bool) : MetaM Bool := do
   let start ← IO.getNumHeartbeats
   let result ← withReader (fun ctx => { ctx with defEqCtx? := some { lhs := t, rhs := s, lctx := ctx.lctx, localInstances := ctx.localInstances } }) do
     /-
@@ -2632,9 +2647,22 @@ def isExprDefEq (t s : Expr) : MetaM Bool := do
     checkpointDefEq (mayPostpone := true) <| Meta.isExprDefEqAux t s
   if checked && !result then
     -- A failure restores the state of `checkpointDefEq`, the state the search started from.
-    if let some key ← defEqFailureKey? then
-      key.note t s (← getNumPostponed) ((← IO.getNumHeartbeats) - start) (minWork := 64) (onRepeat := true)
+    let ctx ← read
+    if ctx.keepsDefEqFailures then
+      noteTopLevelDefEqFailure t s start ctx.configKey (ctx.defEqFailureExtra ||| topLevelDefEqFailureBit) (← getMCtx)
+        ctx.lctx ctx.localInstances (← getEnv) (← getOptions) (← readThe Core.Context).diag
   return result
+
+/-- See `isDefEq`. -/
+def isExprDefEq (t s : Expr) : MetaM Bool := do
+  -- The memo's natives are read only in checked runs: the bootstrap compiler interprets this function.
+  let checked := (← getOptions).natNeZero `synthInstance.sharedScope
+  if checked then
+    if ← remembersDefEqFailure t s then
+      -- Charged what the failure took: the heartbeat limit is checked, as checking the unification again checks it.
+      checkSystem "isDefEq"
+      return false
+  isExprDefEqCore t s checked
 
 /--
   Determines whether two expressions are definitionally equal to each other.
