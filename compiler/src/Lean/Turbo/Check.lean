@@ -66,6 +66,11 @@ structure Result where
   /-- Recorded charges alone made the candidate overflow a heartbeat limit, and it was elaborated again without shared
   instances, which decided (`elaborateDoingTheWork`). -/
   rechecked : Bool := false
+  /-- The verdict rests on an elaboration (the candidate's, the trusted header's or the statement's) that overflowed a
+  heartbeat limit through recorded charges and was not elaborated again doing the work, for want of time or because
+  the check was being stopped: a rejection that may be false, or an acceptance refused (`elaborateDoingTheWork`). The
+  check is then undecided, a timeout (`markInterrupted`; B281, B288). -/
+  unsettled : Bool := false
 
 structure Run where
   state : Command.State
@@ -77,6 +82,8 @@ structure Run where
   /-- The command set its own cancellation token: `lean` then elaborates no further command, not even the end of
   input (`parseCmd`), so the run ends there. -/
   ended : Bool := false
+  /-- The run is not settled (`Result.unsettled`, `elaborateDoingTheWork`). -/
+  unsettled : Bool := false
 
 /-- The commands that change only the scope they are elaborated in: `namespace`, `section`, `end`,
 `open`, `variable`, `universe` and `set_option` (with the same syntax kinds on every supported Lean).
@@ -499,7 +506,7 @@ where
     loop ctx locals next result (index + 1) old?.isSome (cmds.push stx)
 
 private def diagnostics (run : Run) : IO Result := do
-  let mut result : Result := { policy := run.policy }
+  let mut result : Result := { policy := run.policy, unsettled := run.unsettled }
   for m in run.messages.toList do
     let text ← m.data.toString
     if m.severity == .error then
@@ -660,7 +667,9 @@ whichever is nearer, in nanoseconds; `0` when no alarm is armed (`runtime/turbo.
 /-- Why an elaboration was refused that `elaborateDoingTheWork` had to elaborate again and could not: it overflowed a
 heartbeat limit only through recorded charges, and too little time was left to do the work (B277). Neither verdict is
 known then: the check reports it as one stopped at its deadline (`timedOut`, `markInterrupted`), which a stream does
-not keep for a repeat (B281). -/
+not keep for a repeat (B281), by the run's flag (`Run.unsettled`, `Result.unsettled`), not by this text, which a
+candidate can log too (B288). A statement that is not settled fails with this text (`expectedType`,
+`unsettledError?`). -/
 private def notElaboratedAgainText :=
   "a heartbeat limit was overflowed through recorded charges only, and too little time was left to elaborate again " ++
   "doing the work"
@@ -707,12 +716,15 @@ elaboration did next, so the acceptance can rest on an overflow that Lean, doing
 limit is checked soon after the count passes it, so a charge recorded since the limit started nearly always leaves
 the work alone within it: in practice, an overflow after any recorded charge is elaborated twice. The second
 elaboration takes as long as doing the work, and must end before the worker's alarm and the request's deadline
-(`againBound?`): when it cannot start or finish in time, a first rejection stands, so that it neither ends the worker
-nor turns a heartbeat error into a missed deadline, and a first acceptance is refused (`refuse`, with
-`notElaboratedAgainText`), which the check reports as undecided, a timeout (B281). Under a hold (`outsideTheRequest`)
-nothing stops it before the alarm, which ends the worker, as for the first elaboration there. -/
+(`againBound?`): when it cannot start or finish in time, or an interruption is already pending when the first ends
+(B287), a first rejection stands and a first acceptance is refused (`refuse`, with `notElaboratedAgainText`), so that
+the second neither ends the worker nor turns a heartbeat error into a missed deadline, and neither is settled: the last
+component is then `false`, and the check reports either as undecided, a timeout (B281, B288), which no cache keeps.
+Under a hold (`outsideTheRequest`) nothing stops it before the alarm, which ends the worker, as for the first
+elaboration there. Returns the value that decides, the heartbeats it was charged, whether it was elaborated again, and
+whether it is settled. -/
 private def elaborateDoingTheWork {α : Type} (cs : Command.State) (rejected : α → Bool)
-    (refuse : α → String → α) (elaborate : Bool → Command.State → IO α) : IO (α × Nat × Bool) := do
+    (refuse : α → String → α) (elaborate : Bool → Command.State → IO α) : IO (α × Nat × Bool × Bool) := do
   let hb0 ← IO.getNumHeartbeats
   discard <| Lean.Turbo.setChargeLog true
   let first ← try
@@ -722,10 +734,13 @@ private def elaborateDoingTheWork {α : Type} (cs : Command.State) (rejected : �
       throw e
   let spent := (← IO.getNumHeartbeats) - hb0
   let overflowed ← Lean.Turbo.setChargeLog false
-  unless overflowed && (← Lean.Turbo.interrupted) == 0 do return (first, spent, false)
-  -- Without a second elaboration, a rejection stands, and an acceptance is refused: it may rest on the overflow (B277).
+  unless overflowed do return (first, spent, false, true)
+  -- Without a second elaboration, a rejection stands and an acceptance is refused, both unsettled: either may rest on
+  -- the overflow (B277, B288). So too when an interruption is already pending: the caller reports it, and keeps no
+  -- header accepted through the overflow (B287).
   let unsettled := if rejected first then first else refuse first notElaboratedAgainText
-  let some bound ← againBound? | return (unsettled, spent, false)
+  if (← Lean.Turbo.interrupted) != 0 then return (unsettled, spent, false, false)
+  let some bound ← againBound? | return (unsettled, spent, false, false)
   let deadline ← Lean.Turbo.getDeadline
   if bound != 0 then Lean.Turbo.setDeadline bound
   discard Meta.releaseDefEqFailures
@@ -736,11 +751,11 @@ private def elaborateDoingTheWork {α : Type} (cs : Command.State) (rejected : �
       if bound != 0 then Lean.Turbo.setDeadline deadline
       throw e
   -- Stopped at the bound, not by a cancellation (which the caller reports): a rejection stands, an acceptance is
-  -- refused.
+  -- refused, unsettled.
   let stopped := bound != 0 && (← Lean.Turbo.interrupted) == 2
   if bound != 0 then Lean.Turbo.setDeadline deadline
-  if stopped then return (unsettled, spent, false)
-  return (again, (← IO.getNumHeartbeats) - hb1, true)
+  if stopped then return (unsettled, spent, false, false)
+  return (again, (← IO.getNumHeartbeats) - hb1, true, true)
 
 /-- The trusted header `text` elaborated in `headerBase base`, which shares instance answers like the candidates after
 it and so charges what the answers cost where they were found: like a candidate (`elaborateDoingTheWork`), a header
@@ -753,12 +768,14 @@ their effects outside Lean's state, have then run twice. A first elaboration may
 private def runHeaderText (base : Command.State) (text : String) (rl : Bool)
     (prefix? : Option (Nat × Array HeaderStep) := none)
     (record? : Option (Nat × IO.Ref (Array HeaderStep)) := none) : IO Run := do
-  let (run, _, again) ← elaborateDoingTheWork (← headerBase base) (fun run => run.error.isSome || run.messages.hasErrors)
-    (fun run text => { run with error := some text }) fun again cs =>
+  let (run, _, again, settled) ← elaborateDoingTheWork (← headerBase base)
+    (fun run => run.error.isSome || run.messages.hasErrors) (fun run text => { run with error := some text })
+    fun again cs =>
       if again then do
         if let some (_, steps) := record? then steps.set #[]
         runText cs text true false rl
       else runText cs text true false rl (prefix? := prefix?) (record? := record?)
+  if !settled then return { run with unsettled := true }
   if !again then return run
   let scope? ← instanceScope? base
   return { run with state.scopes := run.state.scopes.map fun s => { s with opts := sharingOptsUnset s.opts scope? } }
@@ -806,18 +823,24 @@ private def runTrustedHeader (base : Command.State) (text : String) (rl : Bool) 
     let some outcome ← IO.wait pending.result?
       | throw <| IO.userError "header elaboration was abandoned"
     match outcome with
-    | .ok entry => if shared entry then return (entry.run, entry.result) else alone
+    -- A header that is not settled (`Run.unsettled`) leaves the waiting request to elaborate its own.
+    | .ok entry => if shared entry && !entry.run.unsettled then return (entry.run, entry.result) else alone
     | .error e => if automatic then alone else throw e
   | .owner generation =>
     let outcome ← try
       pure (.ok (← elaborateTrustedHeader base text rl key config.headerPrefixes))
       catch e => pure (.error e)
+    -- Nor is a header kept, or its steps, that is not settled, or that ended with an interruption pending, which the
+    -- request reports (B287).
+    let pending ← Lean.Turbo.interrupted
     headerCacheRef.modify fun cache => Id.run do
       -- Reset may start a newer flight for the same key while this one finishes.
       if cache.generation != generation then return cache
       let cache := { cache with pending := cache.pending.erase key }
       match outcome with
-      | .ok entry => return if entry.result.errors.isEmpty && shared entry then cache.insert key entry capacity else cache
+      | .ok entry =>
+        let keep := entry.result.errors.isEmpty && !entry.run.unsettled && pending == 0 && shared entry
+        return if keep then cache.insert key entry capacity else cache
       | .error _ => return cache
     promise.resolve outcome
     let entry ← IO.ofExcept outcome
@@ -1079,8 +1102,11 @@ private def expectedType (cs : Command.State) (statement : String) (rl := false)
   let rejected : Except Exception ((AxiomVal × Option AxiomVal) × Command.State) → Bool
     | .error _ => true
     | .ok (_, state) => (completedMessages state).hasErrors
-  let (outcome, _, _) ← elaborateDoingTheWork cs rejected (fun _ text => .error (.error .missing text)) fun _ cs =>
-    ((elaborateExpected type).run context |>.run cs).toIO'
+  let (outcome, _, _, settled) ← elaborateDoingTheWork cs rejected (fun _ text => .error (.error .missing text))
+    fun _ cs => ((elaborateExpected type).run context |>.run cs).toIO'
+  -- Not settled, rejected or not, the statement is undecided (B288): it fails with the refusal's text alone, which the
+  -- caller reports as undecided (`unsettledError?`).
+  unless settled do throw <| IO.userError notElaboratedAgainText
   match outcome with
   | .error e => throw <| IO.userError (← exceptionText e)
   | .ok (value, state) =>
@@ -1234,10 +1260,16 @@ private def markInterrupted (r : Result) : IO Result := do
   | 1 => return { r with ok := false, canceled := true, errors := #["canceled"] ++ errors }
   | 2 => return { r with ok := false, timedOut := true, errors := #["deadline exceeded"] ++ errors }
   | _ =>
-    -- An acceptance refused for want of the time to elaborate it again is undecided, as a check that its deadline
-    -- stopped is (B281).
-    if errors.contains notElaboratedAgainText then return { r with ok := false, timedOut := true }
+    -- A verdict that rests on an elaboration not made again doing the work, an acceptance refused or a rejection, is
+    -- undecided, as a check that its deadline stopped is (B281, B288): by the run's flag, not by the text of its
+    -- errors, which a candidate can log.
+    if r.unsettled then return { r with ok := false, timedOut := true }
     return r
+
+/-- Whether `e` is the failure of a statement that is not settled (`expectedType`). Only the trusted context's and the
+kernel's exceptions reach the handlers that ask: a candidate's own errors are messages (`diagnostics`). -/
+private def unsettledError? (e : IO.Error) : Bool :=
+  e.toString == notElaboratedAgainText
 
 private def validate (base env : Environment) (expected : Statement) (target : Name) (rl : Bool)
     (declsMs : Option (IO.Ref Nat) := none) (axiomsMs : Option (IO.Ref Nat) := none) : IO (Result × Binding) := do
@@ -1298,7 +1330,7 @@ def prepare (base : Command.State) (target statement : String) (header := "") (r
         state := expected.after run.state, checked, expected, target := target.toName, rl, headerResult := result,
         headerNames := names, snaps : PreparedTheorem } else none
       pure (result, prepared)
-  catch e => pure ({ errors := #[e.toString] }, none)
+  catch e => pure ({ errors := #[e.toString], unsettled := unsettledError? e }, none)
   let result := { result with elapsedMs := (← IO.monoMsNow) - start }
   -- A preparation that a deadline or a cancellation stopped says so, as a check does; one that finished
   -- is kept, whatever the clock says now.
@@ -1311,11 +1343,12 @@ any it was counted less than a first elaboration without sharing (0.35% to 1%), 
 one and `lean` reject. A block helper leaves when each elaboration is over, before the validation it has no part in
 (`ParallelBlocks.request`). -/
 private def runCandidate (cs : Command.State) (cmd : String) (rl : Bool) (snaps : CandidateSnaps) :
-    IO (Run × Nat × Bool) :=
-  elaborateDoingTheWork cs (fun run => run.error.isSome || run.messages.hasErrors)
+    IO (Run × Nat × Bool) := do
+  let (run, spent, again, settled) ← elaborateDoingTheWork cs (fun run => run.error.isSome || run.messages.hasErrors)
     (fun run text => { run with error := some text }) fun again cs => do
     let snaps ← if again then IO.mkRef {} else pure snaps
     ParallelBlocks.request <| runText cs cmd false rl (snaps? := some snaps)
+  return ({ run with unsettled := !settled }, spent, again)
 
 /-- Check a fresh candidate against a preparation's fixed statement. Candidate declarations are
 independently replayed through the kernel; no candidate state is saved in the preparation. -/
@@ -1382,6 +1415,7 @@ callback receives the reconstructed checked environment, including the target th
 private def checkProofOfMentioned (prepared : PreparedTheorem) (proof : String)
     (onAccepted : Environment → Array Name → IO Unit) : IO Result := do
   let start ← IO.monoMsNow
+  let unsettled ← IO.mkRef false
   let result ← try
     let stx ← IO.ofExcept <| Parser.runParserCategory prepared.state.env `term proof "<proof>"
     if prepared.rl then
@@ -1394,10 +1428,11 @@ private def checkProofOfMentioned (prepared : PreparedTheorem) (proof : String)
     -- The proof starts with the thread's memos empty (see `check`). An elaboration that overflowed a heartbeat limit
     -- only through recorded charges is decided by one that does the work (`elaborateDoingTheWork`).
     discard Meta.releaseDefEqFailures
-    let (elaborated, _, _) ← elaborateDoingTheWork prepared.state
+    let (elaborated, _, _, settled) ← elaborateDoingTheWork prepared.state
       (fun | .ok (_, state) => state.messages.hasErrors | .error _ => true)
       (fun _ text => .error (.error .missing text)) fun _ state =>
         ParallelBlocks.request ((elaborateProof prepared stx).run context |>.run state).toIO'
+    unsettled.set !settled
     match elaborated with
     | .error e => pure { errors := #[← exceptionText e] }
     | .ok (value, state) =>
@@ -1416,7 +1451,7 @@ private def checkProofOfMentioned (prepared : PreparedTheorem) (proof : String)
             decls := header.decls ++ checked.decls, axioms,
             warnings := result.warnings ++ header.warnings }
   catch e => pure { errors := #[e.toString] }
-  markInterrupted { result with elapsedMs := (← IO.monoMsNow) - start }
+  markInterrupted { result with elapsedMs := (← IO.monoMsNow) - start, unsettled := ← unsettled.get }
 
 /-- Whether a check failed for want of an instance. -/
 private def wantsInstance (result : Result) : Bool :=
@@ -1656,7 +1691,7 @@ def check (base : Command.State) (req : Request) (rl : Bool)
         if checked.ok then
           timed (some axiomsMs) fun _ => onAccepted run.state.env (addedNames base.env run.state.env) binding
         pure { checked with warnings := result.warnings ++ headerResult.warnings }
-  catch e => pure { errors := #[e.toString] }
+  catch e => pure { errors := #[e.toString], unsettled := unsettledError? e }
   ParallelBlocks.requestDone
   let elapsed := (← IO.monoMsNow) - start
   let elaboration ← elabMs.get

@@ -1132,8 +1132,11 @@ class SpeedFeatures(unittest.TestCase):
         # above), which takes as long as doing the work. Here the first elaboration takes a fraction of the deadline,
         # its heartbeats being mostly charges, and doing the work takes longer than the deadline: the second
         # elaboration ran into it and turned the heartbeat error into "deadline exceeded" (past the pool's
-        # `--timeout`, it ended the worker). Now it must end with a margin before the deadline and the alarm, and when
-        # it cannot, the first rejection stands.
+        # `--timeout`, it ended the worker). Now it must end with a margin before the deadline and the alarm: when it
+        # ends in time it decides, and when it cannot, the check is undecided, a timeout that keeps the first
+        # rejection's errors (until B288 the first rejection stood as a conclusive one). On an M5 Max doing the work
+        # takes about as long as this deadline allows, so either can happen; either way the answer comes in time, and
+        # the worker goes on.
         nested = "List (" * 100 + "Nat" + ")" * 100
         haves = "".join(f"  have h{k} : (List.replicate {150 + k} 0).length = {150 + k} := rfl\n" for k in range(100))
         long = (f"set_option maxHeartbeats 20000 in\ntheorem proof : True := by\n  have := toString ([] : {nested})\n"
@@ -1141,7 +1144,6 @@ class SpeedFeatures(unittest.TestCase):
         got = {r["id"]: r for r in batch([request("long", long, deadline_ms=600), request("after")],
                                          "--mode", "pool", "--jobs", "1", "--spares", "0")}
         self.assertFalse(got["long"]["ok"], got["long"])
-        self.assertFalse(got["long"].get("timeout"), got["long"])
         self.assertTrue(any("maximum number of heartbeats" in e for e in got["long"]["errors"]), got["long"])
         self.assertTrue(got["after"]["ok"], got["after"])
 
@@ -1299,6 +1301,119 @@ class SpeedFeatures(unittest.TestCase):
         with self.subTest("stream"):
             self.assertTrue(got["tight"]["ok"] or got["tight"].get("timeout"), got["tight"])
             self.assertTrue(got["free"]["ok"], got["free"])
+
+    def test_a_rejection_with_no_time_to_elaborate_again_is_undecided(self):
+        # A first elaboration rejected after overflowing a limit only through recorded charges is made again doing the
+        # work (see the tests above), within the request's deadline. With too little time left the first rejection
+        # stood as a conclusive one, though it may rest on the overflow: F3's candidate without `fail_if_success`, which
+        # `lean` (v4.34.0, v4.35.0) accepts, was rejected ("failed to synthesize Q ... heartbeats (60)") with
+        # `timeout: false` under deadlines of 25 and 30 ms on an M5 Max, and `--stream`, and the resident's cache of
+        # `check-prepared` verdicts, gave that rejection to the same candidate sent again without a deadline
+        # (review-c28 D3, B288). Now such a rejection is undecided, a timeout, as a refused acceptance is (B281), and no
+        # cache keeps it. The deadlines span the window in which the first elaboration ends and the second cannot.
+        plain = F3_FIS.replace("fail_if_success ", "")
+        row = dict(id="plain", header=F3_DEFS, statement="True", target="target", cmd=plain)
+        common = ("--mode", "pool", "--jobs", "1", "--spares", "0")
+        # `lean`'s verdict, which a check that charges no instance answer gives (v4.33.0 rejects the candidate).
+        expected = batch([row], *common, "--no-shared-instances")[0]["ok"]
+
+        def decided_as_lean_or_undecided(got):
+            return got["ok"] == expected or (not got["ok"] and got.get("timeout"))
+
+        for ms in (10, 15, 20, 25, 30, 35, 40, 50, 60, 80):
+            got = batch([dict(row, deadline_ms=ms)], *common)[0]
+            with self.subTest(deadline_ms=ms):
+                self.assertTrue(decided_as_lean_or_undecided(got), got)
+        for ms in (20, 25, 30, 35):
+            got = {r["id"]: r for r in batch([dict(row, id="tight", deadline_ms=ms), dict(row, id="free")], *common,
+                                             "--stream")}
+            with self.subTest(stream=ms):
+                self.assertTrue(decided_as_lean_or_undecided(got["tight"]), got["tight"])
+                self.assertEqual(got["free"]["ok"], expected, got["free"])
+        resident = subprocess.Popen([LEAN, "-j1", "--turbo", "--imports", "Lean"], stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
+
+        def answer(request=None):
+            if request is not None:
+                resident.stdin.write(json.dumps(request) + "\n")
+                resident.stdin.flush()
+            ready, _, _ = select.select([resident.stdout], [], [], 60)
+            self.assertTrue(ready, "resident response deadline")
+            return json.loads(resident.stdout.readline())
+
+        try:
+            self.assertEqual(answer()["event"], "ready")
+            prepared = answer(dict(id="prep", op="prepare", target="target", statement="True", header=F3_DEFS))
+            self.assertTrue(prepared["ok"], prepared)
+            for ms in (20, 25, 30, 35):
+                cmd = plain + f"-- {ms}\n"
+                tight = answer(dict(id="tight", op="check-prepared", handle=prepared["handle"], cmd=cmd, deadline_ms=ms))
+                free = answer(dict(id="free", op="check-prepared", handle=prepared["handle"], cmd=cmd))
+                with self.subTest(resident=ms):
+                    self.assertTrue(decided_as_lean_or_undecided(tight), tight)
+                    self.assertEqual(free["ok"], expected, free)
+        finally:
+            resident.stdin.close()
+            try:
+                resident.wait(timeout=15)
+            finally:
+                if resident.poll() is None:
+                    resident.kill()
+                    resident.wait()
+                resident.stdout.close()
+
+    def test_a_header_with_an_interruption_pending_after_an_overflow_is_not_kept(self):
+        # A trusted header that overflowed a limit only through recorded charges is elaborated again doing the work, and
+        # that one decides (see the tests above), but when an interruption was pending as the first elaboration ended,
+        # the first was returned as settled: with `--header-cache`, a resident's `prepare`, which holds nothing, kept a
+        # header that the work alone may elaborate otherwise, for every later `prepare` of it (review-c28 D2, B287).
+        # F3's `flag` is `false` after a first elaboration and `true` in `lean` (v4.34.0, v4.35.0; v4.33.0 rejects the
+        # header). The header's last command here sends its worker a cancellation the first time it runs, after the
+        # last point that reads one, and the kept header then let `rfl` prove `flag = false`, which `lean` rejects. Now
+        # such a header is not settled: its `prepare` is canceled, and nothing of it is kept.
+        flag = ("set_option synthInstance.maxHeartbeats 60 in\ndef flag : Bool := by\n"
+                "  have _w : W ∧ True := ⟨inferInstance, trivial⟩\n  first\n"
+                "  | (have _q : Q := inferInstance; exact true)\n  | exact false\n")
+        with tempfile.TemporaryDirectory(prefix="leaner-speed-") as scratch:
+            marker = json.dumps(os.path.join(scratch, "signalled"))
+            cancel = (f"run_cmd do\n  unless (← System.FilePath.pathExists (System.FilePath.mk {marker})) do\n"
+                      f"    IO.FS.writeFile (System.FilePath.mk {marker}) \"\"\n"
+                      "    discard <| IO.Process.output\n"
+                      "      { cmd := \"kill\", args := #[\"-USR1\", toString (← IO.Process.getPID)] }\n")
+            header = F3_DEFS + flag + cancel
+            resident = subprocess.Popen([LEAN, "-j1", "--turbo", "--imports", "Lean", "--header-cache", "8"],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                        text=True, bufsize=1)
+
+            def answer(request=None):
+                if request is not None:
+                    resident.stdin.write(json.dumps(request) + "\n")
+                    resident.stdin.flush()
+                ready, _, _ = select.select([resident.stdout], [], [], 60)
+                self.assertTrue(ready, "resident response deadline")
+                return json.loads(resident.stdout.readline())
+
+            try:
+                self.assertEqual(answer()["event"], "ready")
+                for attempt in ("first", "again"):
+                    prepared = answer(dict(id=attempt, op="prepare", target="target", statement="flag = false",
+                                           header=header))
+                    if not prepared["ok"]:
+                        continue
+                    got = answer(dict(id=attempt, op="check-prepared", handle=prepared["handle"],
+                                      cmd="theorem target : flag = false := rfl"))
+                    with self.subTest(attempt):
+                        self.assertFalse(got["ok"], got)
+                self.assertTrue(os.path.exists(json.loads(marker)), "the header never ran")
+            finally:
+                resident.stdin.close()
+                try:
+                    resident.wait(timeout=15)
+                finally:
+                    if resident.poll() is None:
+                        resident.kill()
+                        resident.wait()
+                    resident.stdout.close()
 
     def test_a_request_that_writes_leans_builtin_table_passes_no_elaborator_off_as_leans(self):
         # Library search's lemma cache serves `solve_by_elim`'s default lemmas only while identifiers elaborate as
