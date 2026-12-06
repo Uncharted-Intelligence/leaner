@@ -242,9 +242,10 @@ private def firstError (v : Json) : String :=
 def limitText (ms : Nat) : String :=
   if ms % 1000 == 0 then s!"{ms / 1000} s" else s!"{ms} ms"
 
-/-- The verdict of an engine line. The engine answers `timeout` only for a proof it stopped at its deadline,
-which `deadlineMs` gives for each id: the report said `--timeout`'s seconds instead, whatever `--deadline-ms`
-or the proof's own `deadline_ms` had been. -/
+/-- The verdict of an engine line. The engine answers `timeout` only for a proof it did not decide within its
+deadline, which `deadlineMs` gives for each id: one stopped there, or one that the time left could not decide
+(an elaboration to be made again doing the work, B281, B288). The report said `--timeout`'s seconds instead,
+whatever `--deadline-ms` or the proof's own `deadline_ms` had been. -/
 def readVerdict (line : String) (deadlineMs : String → Nat) : Except String Verdict := do
   let v ← Json.parse line
   let id ← v.getObjValAs? String "id"

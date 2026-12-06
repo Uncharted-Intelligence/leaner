@@ -27,7 +27,9 @@ it claimed to a file and exits at the end of the main block. When the parent's m
 the helpers and adds each such theorem, kernel-checked, with the heartbeats its helper spent; a block a helper
 could not prove or serialize it proves itself, with the messages placed where the block was. Verdicts, the
 final term's axioms and the messages come out as in one process, and helpers write nothing to the worker's
-output.
+output, except near a heartbeat limit: a helper proves a block from the state at its fork, without what the
+blocks proved since in other processes left in Lean's caches, so a limit that a block nears can overflow in one
+process and not in the other (docs/performance.md, B282).
 -/
 
 namespace Lean.Turbo.ParallelBlocks
