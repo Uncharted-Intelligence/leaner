@@ -155,11 +155,14 @@ skipped stuck problem is charged) is in practice elaborated twice, the second
 time at the cost of doing the work. That second elaboration must end before the
 request's deadline and the worker's `--timeout`, with a margin, and when it
 cannot, or the check is being stopped, the first elaboration's verdict is
-undecided, a rejection as an acceptance: the check answers a timeout, with the
-first elaboration's errors, and no cache keeps it. An elaboration made again
-runs its commands again, so their effects outside Lean's state (a file that
-`#eval` or `run_cmd` writes, for example) happen twice, and its first
-elaboration leaves no snapshot for later candidates. A trusted header or
+undecided, a rejection as an acceptance: the check answers a timeout, or
+`canceled` if a cancellation is what stops it. A rejection keeps its errors; an
+acceptance gets the error "a heartbeat limit was overflowed through recorded
+charges only, and too little time was left to elaborate again doing the work".
+No cache keeps it. An elaboration made again runs its commands again, so their
+effects outside Lean's state (a file that `#eval` or `run_cmd` writes, for
+example) happen twice, and its first elaboration leaves no snapshot of the
+command that overflowed, or of those after it, for later candidates. A trusted header or
 statement is elaborated again in the same way, outside the request as its first
 elaboration is: in a pool and in `leaner check`, the request's deadline does not
 bound it, only `--timeout` does; a resident `prepare` elaborates both within its

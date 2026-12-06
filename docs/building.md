@@ -132,8 +132,8 @@ scripts/build-pgo.py --output OUT --jobs 8 --imports Mathlib --mathlib-env ENV.j
 `profiles/training-near.jsonl` holds 400 Mathlib theorems outside
 `benchmark/mathlib-10000.jsonl.gz`, drawn from `benchmark/neighbors.py --seed 1`,
 and `profiles/training-tactics.jsonl` 38 tactic-heavy proofs. Never train a
-profile on the proofs it is measured on: 397 of the 400 proofs of
-`profiles/training-mathlib.jsonl` are in that corpus. `--text-profile` names
+profile on the proofs it is measured on: all 400 rows of
+`profiles/training-mathlib.jsonl`, 397 distinct proofs, are in that corpus. `--text-profile` names
 no path of the machine that trained the profile: Clang names a static function
 by its file, so the C++ source directory becomes `@LEANER_SRC@/`, which
 `scripts/pgo-flags.sh` replaces with the building tree's.
@@ -219,13 +219,18 @@ Lean's releases reports `library not found for -lBogus`.
   opened, and the function information of an imported constant at universe
   metavariables, which Lean computes in each command that asks and Leaner
   realizes once, outside the count, as Lean realizes it at universe parameters,
-  unless the command changed the reducibility or the class of an imported
-  declaration, the file declared the smart-unfolding definition `c._sunfold` of
-  an imported `c` (a theorem's `where` clauses and the metaprograms of its proof
-  can declare one too, so while a theorem's proof is still being elaborated, it
-  counts as declaring one), or the command turned on a trace class or
-  `diagnostics`), so a limit is reached later: elaboration that runs out of
-  heartbeats in Lean can finish in Leaner (`elab/try_heartbeats`). A realization
+  unless the file, in a scope still open, changed the reducibility or the class
+  of an imported declaration, declared the smart-unfolding definition
+  `c._sunfold` of an imported `c` (a theorem's `where` clauses and the
+  metaprograms of its proof can declare one too, so while a theorem's proof is
+  still being elaborated, it counts as declaring one), or set a trace class,
+  `diagnostics`, or `smartUnfolding` or `backward.whnf.reducibleClassField` to
+  `false`, or the command runs at transparency `all`, with other `whnf`
+  settings, under a custom unfolding predicate, or in a module's public scope;
+  and the dependencies of a parameter on a term whose shared subterms Lean's
+  traversal would visit more than 4,096 times are found outside the count,
+  `elab/funInfoDependencies`), so a limit is reached later: elaboration that
+  runs out of heartbeats in Lean can finish in Leaner (`elab/try_heartbeats`). A realization
   does not count toward the command's recursion depth either, so elaboration
   that reaches `maxRecDepth` in Lean only while computing such function
   information can finish in Leaner. A realization runs under the `maxRecDepth`
@@ -267,20 +272,29 @@ Lean's releases reports `library not found for -lBogus`.
   `turbo_time_limit` (`docs/checking.md`). A file that uses one is rejected by
   Lean and accepted by Leaner, and one that declares one of those names is
   rejected by Leaner ('has already been declared') and accepted by Lean. Lean
-  rejects as unknown the nine options Leaner adds: `synthInstance.sharedScope`,
+  rejects as unknown the ten options Leaner adds: `synthInstance.sharedScope`,
   `synthInstance.sharedDefEqWorkAdmission`, `synthInstance.stuckMemo`,
   `whnf.openTermCache`, `extraModUses.record`, `checkVariableBinders`,
-  `librarySearch.shards`, `librarySearch.shard` and
-  `librarySearch.hypothesesFirst`. Their defaults keep Lean's behavior; a file
-  that sets `synthInstance.sharedScope` turns on a checked run's shared answers.
+  `librarySearch.shards`, `librarySearch.shard`,
+  `librarySearch.hypothesesFirst`, and the trace option
+  `trace.Meta.synthInstance.shared`. Their defaults keep Lean's behavior. A
+  file that sets `synthInstance.sharedScope` to a value other than 0 turns on
+  the memos of a checked run (the unifier's remembered failures, `simp`'s
+  rewrites, the constants that unfold, and others), which change its heartbeat
+  counts; it shares no answers outside a scope that the checker registers, and
+  the checker refuses a file or candidate that sets it.
 - **Command line.** `lean --help` lists the option `--turbo` (`docs/checking.md`),
-  and `lean --version` and `Lean.githash` give Leaner's commit, not Lean's.
+  and `lean --version` and `Lean.githash` give the commit of the tree that was
+  built: Leaner's for `scripts/build.sh`, and the upstream tag's for
+  `scripts/build-version.sh` and the released toolchains, which must read the
+  `.olean` files of stock Lean of the same version.
 - **Profiler.** With `-Dprofiler=true`, import is reported in two parts,
   `import traversal` and `import finalization`, instead of one `import took`
   line, and the cumulative profile's `import` line keeps only what is left,
   well under a millisecond. Library search (`exact?`, `apply?`) reports two
   categories of its own, `librarySearch: apply` and `librarySearch: solve_by_elim`,
-  for the time its candidates take.
+  for the time its candidates take, time that the `librarySearch` line, as
+  Lean's profile has it, then leaves out.
 
 Build outputs differ in their bytes too: Leaner's `lean` maps each module's
 `.olean` data at other addresses than Lean's, clear of the ranges its memory
