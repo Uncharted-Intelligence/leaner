@@ -1461,7 +1461,9 @@ private def wantsInstance (result : Result) : Bool :=
 variables it mentions and, when the proof does not fit that, closed as Lean closes a theorem with this
 statement. A theorem also takes the instance variables that depend only on variables it takes, and a proof may
 need them. When neither fits, the errors are those of the first, unless it fails for want of an instance: the
-proof is then taken to be written for the second, whose errors say what else is wrong with it. -/
+proof is then taken to be written for the second, whose errors say what else is wrong with it. When the second is
+undecided (stopped by its deadline or a cancellation, or not settled: `markInterrupted`), so is the check: the proof
+may be written for it (B289). -/
 def checkProof (prepared : PreparedTheorem) (proof : String)
     (onAccepted : Environment → Array Name → IO Unit := fun _ _ => pure ()) : IO Result := do
   let mentioned ← checkProofOfMentioned prepared proof onAccepted
@@ -1469,6 +1471,7 @@ def checkProof (prepared : PreparedTheorem) (proof : String)
   let some goal := prepared.expected.inContext? | return mentioned
   let asTheorem := { prepared with expected := { prepared.expected with mentioned := goal, inContext? := none } }
   let inContext ← checkProofOfMentioned asTheorem proof onAccepted
+  if inContext.timedOut || inContext.canceled then return inContext
   return if inContext.errors.isEmpty || wantsInstance mentioned then inContext else mentioned
 
 /-- The trusted part of a one-shot request after elaboration: the header's command state and

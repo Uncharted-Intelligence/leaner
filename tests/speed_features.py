@@ -3068,6 +3068,21 @@ class CancellationTests(unittest.TestCase):
             server.send(request("c"))
             self.assertTrue(server.receive()["ok"])
 
+    def test_a_race_with_an_undecided_alternative_is_undecided(self):
+        # When no alternative of a race passed, its verdict said `timeout: false` even when one of them was stopped by
+        # its deadline: an undecided race was reported as a conclusive failure (review-c28 D4, B289). The second
+        # alternative here is stopped by the race's deadline.
+        slow = ("theorem proof : True := by\n  run_tac do\n    for _ in [0:200] do\n      IO.sleep 50\n"
+                "      Lean.Core.checkSystem \"race\"\n  trivial")
+        with Server("--mode", "pool", "--stream", "--spares", "0", "--jobs", "2") as server:
+            server.send(dict(id="race", op="race", target="proof", statement="True", deadline_ms=500,
+                             alternatives=["theorem proof : True := by exact False.elim", slow]))
+            got = server.receive()
+        self.assertEqual(got["id"], "race", got)
+        self.assertFalse(got["ok"], got)
+        self.assertTrue(got["timeout"], got)
+        self.assertEqual(len(got["errors"]), 2, got)
+
     def test_a_race_is_won_by_a_proof_not_by_sorry(self):
         # A race took the first alternative with `ok` as its verdict and cancelled the rest. A `sorry` is `ok`, with
         # `used_sorry`, and quick: it beat every real proof that took longer. It is the verdict now only when no

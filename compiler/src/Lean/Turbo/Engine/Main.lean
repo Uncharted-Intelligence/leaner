@@ -441,6 +441,9 @@ structure RaceGroup where
   /-- The first alternative, in the order given, that was `ok` only with `sorry`, and its verdict line: the
   race's verdict when none passes. -/
   fallback : Option (Nat × String) := none
+  /-- An alternative was undecided: stopped by its deadline or a cancellation, or answered by the pool rather than
+  checked. When none passes, the race is then undecided too, a timeout, not a conclusive failure (B289). -/
+  undecided : Bool := false
   deriving Inhabited
 
 /-- A verdict line with its `id` replaced: a representative's verdict reported for a duplicate
@@ -1784,7 +1787,8 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
         if passed then
           set (gs.set g { grp with winner := some k, pending := grp.pending - 1 })
           return (some line, grp.members.filter (· != k))
-        let grp := { grp with pending := grp.pending - 1 }
+        let grp := { grp with pending := grp.pending - 1,
+                              undecided := grp.undecided || flag "timeout" || flag "canceled" || !conclusive }
         let grp := if ok then
             if grp.fallback.any (·.1 < pos) then grp else { grp with fallback := some (pos, line) }
           else
@@ -1797,7 +1801,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
           ("alternative", .null), ("alternatives", .num grp.members.size), ("used_sorry", .bool false),
           ("errors", .arr (grp.failures.map .str)), ("warnings", .arr #[]), ("decls", .arr #[]),
           ("axioms", .arr #[]), ("bad_axioms", .arr #[]), ("declared_axiom", .bool false),
-          ("canceled", .bool false), ("timeout", .bool false),
+          ("canceled", .bool false), ("timeout", .bool grp.undecided),
           ("t_setup", .num 0), ("t_elab", .num 0), ("t_decls", .num 0), ("t_axioms", .num 0)]).compress
         return (some line, #[]) : Lean.Turbo.Engine.AtomicT (PersistentArray RaceGroup) IO (Option String × Array Nat))
       emitLine k text false conclusive

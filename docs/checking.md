@@ -235,7 +235,9 @@ A race checks its alternatives on different workers at once; the first to pass,
 with `ok` true and `used_sorry` false, is its verdict (`alternative` names it),
 and the others are cancelled. When none passes, the verdict is that of the first
 alternative, in the order given, that was `ok` only with `sorry`, and otherwise
-`ok: false` with one error per alternative. `cancel`
+`ok: false` with one error per alternative, and `timeout: true` when one of them
+was undecided (stopped by its deadline or a cancellation, or answered by the
+pool because its worker died). `cancel`
 stops a queued or running request, which is answered with `canceled: true`. An
 id sent more than once names the latest request or race sent under it. A race's
 `id`, like a request's, must be a string, and its alternatives are proof texts:
