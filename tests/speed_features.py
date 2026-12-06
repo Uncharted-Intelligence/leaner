@@ -1126,6 +1126,36 @@ class SpeedFeatures(unittest.TestCase):
                 self.assertFalse(got["work"]["ok"], got["work"])
                 self.assertTrue(any("maximum number of heartbeats" in x for x in got["work"]["errors"]), got["work"])
 
+    def test_a_request_that_writes_leans_builtin_table_passes_no_elaborator_off_as_leans(self):
+        # Library search's lemma cache serves `solve_by_elim`'s default lemmas only while identifiers elaborate as
+        # Lean's own elaborators elaborate them (B270), and told Lean's own by the names in Lean's builtin table, which
+        # any code can write: a request that added a name there let the next request's elaborator of that name pass for
+        # Lean's own, and the pool accepted a proof that `lean` (v4.33.0-v4.35.0) and `--no-shared-instances` reject
+        # (review-m24 F2, B276). Lean's own are now the entries of the tables when the process made its first
+        # environment, compared by identity.
+        poison = ("open Lean Elab Term in\nrun_cmd (termElabAttribute.tableRef.modify fun t =>\n"
+                  "  let e : KeyedDeclsAttribute.AttributeEntry TermElab :=\n"
+                  "    { key := identKind, declName := `trivialCountsGoals, value := fun _ _ => throwUnsupportedSyntax,\n"
+                  "      isBuiltin := true }\n"
+                  "  t.insert identKind (e :: t.findD identKind []) : IO Unit)\n"
+                  "theorem proof : True := trivial")
+        header = "def Q (n : Nat) : Prop := n = n\ntheorem qAll (n : Nat) : Q n := rfl\nattribute [irreducible] Q\n"
+        victim = ("open Lean Elab Term Meta\n"
+                  "@[term_elab ident] def trivialCountsGoals : TermElab := fun stx _ => do\n"
+                  "  unless stx.getId.eraseMacroScopes == `trivial do throwUnsupportedSyntax\n"
+                  "  let mut k := 0\n  for (m, d) in (← getMCtx).decls.toList do\n"
+                  "    if ← m.isAssigned then continue\n"
+                  "    if (← instantiateMVars d.type).isAppOfArity ``Q 1 then k := k + 1\n"
+                  "  return mkApp (mkConst ``qAll) (mkNatLit k)\n"
+                  "theorem proof : Q 2 ∧ Q 2 := by\n  exact?")
+        rows = [request("poison", poison), request("victim", victim, header=header) | {"statement": "Q 2 ∧ Q 2"}]
+        for more in ((), ("--no-shared-instances",)):
+            got = {r["id"]: r for r in batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "0", *more)}
+            with self.subTest(more=more):
+                self.assertTrue(got["poison"]["ok"], got["poison"])
+                # `trivial` elaborates to `qAll 2` at the first goal and `qAll 1 : Q 1` at the second, as in `lean`.
+                self.assertFalse(got["victim"]["ok"], got["victim"])
+
     def test_a_stuck_instance_problem_skipped_is_charged_what_its_attempt_cost(self):
         # Every checked run skips an instance problem stuck exactly as at its last attempt (`synthInstance.stuckMemo`),
         # which `lean` attempts again in every round. The skips were charged nothing, so a proof whose stuck problem

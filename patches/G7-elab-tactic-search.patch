@@ -518,7 +518,7 @@ index 54e08e1..efd271f 100644
  /--
  A discriminator tree for the current module's declarations only.
 diff --git a/src/Lean/Meta/Tactic/LibrarySearch.lean b/src/Lean/Meta/Tactic/LibrarySearch.lean
-index 2296198..0701b7c 100644
+index 2296198..c5b915e 100644
 --- a/src/Lean/Meta/Tactic/LibrarySearch.lean
 +++ b/src/Lean/Meta/Tactic/LibrarySearch.lean
 @@ -2,6 +2,7 @@
@@ -529,7 +529,7 @@ index 2296198..0701b7c 100644
  -/
  module
  
-@@ -93,16 +94,24 @@ def tryDischarger (mvarId : MVarId) : MetaM (Option (List MVarId)) := do
+@@ -93,16 +94,56 @@ def tryDischarger (mvarId : MVarId) : MetaM (Option (List MVarId)) := do
    catch _ =>
      return none
  
@@ -543,18 +543,50 @@ index 2296198..0701b7c 100644
 --/
 -def solveByElim (required : List Expr) (exfalso : Bool) (goals : List MVarId)
 -    (maxDepth : Nat) (grind : Bool := false) (try? : Bool := false) := do
++/-- The term elaborators and macros for identifiers of Lean's builtin tables when this process made its first
++environment, which it makes before any command can run: Lean's own. Read once, because any code can write the tables
++later (`KeyedDeclsAttribute.addBuiltin`), and a table written by one request of a pool would pass for Lean's in the
++requests after it (B276). -/
++private builtin_initialize identsOfLeanFirst :
++    IO.Ref (Option (List (KeyedDeclsAttribute.AttributeEntry Elab.Term.TermElab) ×
++      List (KeyedDeclsAttribute.AttributeEntry Macro))) ← IO.mkRef none
++
++/-- `identsOfLeanFirst`, in every environment: its state is made with the environment. -/
++private builtin_initialize identsOfLeanExt :
++    EnvExtension (List (KeyedDeclsAttribute.AttributeEntry Elab.Term.TermElab) ×
++      List (KeyedDeclsAttribute.AttributeEntry Macro)) ←
++  registerEnvExtension do
++    if let some first ← identsOfLeanFirst.get then return first
++    let first := ((← Elab.Term.termElabAttribute.tableRef.get).findD identKind [],
++      (← Elab.macroAttribute.tableRef.get).findD identKind [])
++    identsOfLeanFirst.set (some first)
++    return first
++
++private unsafe def sameEntryUnsafe {γ : Type} (a b : KeyedDeclsAttribute.AttributeEntry γ) : Bool :=
++  ptrAddrUnsafe a == ptrAddrUnsafe b
++
++/-- Whether `a` is the entry `b` itself, not one made like it. -/
++@[implemented_by sameEntryUnsafe]
++private def sameEntry {γ : Type} (_a _b : KeyedDeclsAttribute.AttributeEntry γ) : Bool := false
++
++/-- Whether every term elaborator and macro for `ident` of `env` is one of Lean's own (`identsOfLeanExt`). -/
++private def identsOfLean (env : Environment) : Bool :=
++  let (elabs, macros) := identsOfLeanExt.getState env
++  (Elab.Term.termElabAttribute.getEntries env identKind).all (fun e => elabs.any (sameEntry e)) &&
++    (Elab.macroAttribute.getEntries env identKind).all (fun e => macros.any (sameEntry e))
++
 +/-- Whether identifiers elaborate as Lean elaborates them: every term elaborator and macro for `ident` is one of
 +Lean's own, none that a command registered. The default lemmas of `solveByElim` (`rfl`, `trivial`, `congrFun`,
 +`congrArg`) are identifiers, and an elaborator that a command registers can read other state than the environment,
-+the local context and the options, which the lemma cache of `SolveByElim.solveByElimWith` assumes. Lean's own are
-+those of the attribute's builtin table: an entry's `isBuiltin` cannot tell, because Lean sets it on the entries that
-+the commands of the current module add too, and clears it only on imported ones (B270). -/
-+private def identsElaborateAsLean : MetaM Bool := do
++the local context and the options, which the lemma cache of `SolveByElim.solveByElimWith` assumes. An entry's
++`isBuiltin` cannot tell Lean's own, because Lean sets it on the entries that the commands of the current module add
++too, and clears it only on imported ones (B270); nor can its name, which any code can give an entry of its own, by
++the attribute's `ext.modifyState` (B276). Lean's own are the entries of its builtin tables when the process made its
++first environment, and an entry is compared by identity: any other is one that code made. Not counted as
++heartbeats: Lean does no such work. -/
++def identsElaborateAsLean : MetaM Bool := do
 +  let env ← getEnv
-+  let elabs := (← Elab.Term.termElabAttribute.tableRef.get).findD identKind []
-+  let macros := (← Elab.macroAttribute.tableRef.get).findD identKind []
-+  return (Elab.Term.termElabAttribute.getEntries env identKind).all (fun e => elabs.any (·.declName == e.declName)) &&
-+    (Elab.macroAttribute.getEntries env identKind).all (fun e => macros.any (·.declName == e.declName))
++  withoutHeartbeatsIO (pure (identsOfLean env))
 +
 +/-- `solveByElim` with the lemma sets of `cache?`, shared between the searches of one library
 +search, whose candidates all pose their subgoals in the goal's local context. Its lemmas are the default ones,
@@ -564,7 +596,7 @@ index 2296198..0701b7c 100644
    let cfg : SolveByElimConfig :=
      { maxDepth, exfalso := exfalso, symm := true, commitIndependentGoals := true,
        transparency := ← getTransparency,
-@@ -114,7 +123,23 @@ def solveByElim (required : List Expr) (exfalso : Bool) (goals : List MVarId)
+@@ -114,7 +155,23 @@ def solveByElim (required : List Expr) (exfalso : Bool) (goals : List MVarId)
               else cfg
    let ⟨lemmas, ctx⟩ ← SolveByElim.mkAssumptionSet false false [] [] #[]
    let cfg := if !required.isEmpty then cfg.requireUsingAll required else cfg
@@ -589,7 +621,7 @@ index 2296198..0701b7c 100644
  
  /--
  A "modifier" for a declaration.
-@@ -182,9 +207,33 @@ private def constantsPerImportTask : Nat := 6500
+@@ -182,9 +239,33 @@ private def constantsPerImportTask : Nat := 6500
  private builtin_initialize starLemmasExt : IO.Ref (Option (Array (Name × DeclMod))) ←
    IO.mkRef .none
  
@@ -623,7 +655,7 @@ index 2296198..0701b7c 100644
    let droppedRef := starLemmasExt
    findMatches ext addImport
        (droppedKeys := droppedKeys)
-@@ -194,14 +243,20 @@ def libSearchFindDecls (ty : Expr) : MetaM (Array (Name × DeclMod)) := do
+@@ -194,14 +275,20 @@ def libSearchFindDecls (ty : Expr) : MetaM (Array (Name × DeclMod)) := do
  
  /-- Get star-indexed lemmas (lazily computed during tree initialization). -/
  def getStarLemmas : MetaM (Array (Name × DeclMod)) := do
@@ -647,7 +679,7 @@ index 2296198..0701b7c 100644
  
  /--
  Return an action that returns true when the remaining heartbeats is less
-@@ -262,6 +317,30 @@ context for that goal, and the name and orientation of a rule to try using with
+@@ -262,6 +349,30 @@ context for that goal, and the name and orientation of a rule to try using with
  -/
  @[reducible, expose] def Candidate :=  (MVarId × MetavarContext) × (Name × DeclMod)
  
@@ -678,7 +710,7 @@ index 2296198..0701b7c 100644
  /--
  Run `searchFn` on both the goal and `symm` applied to the goal.
  -/
-@@ -309,9 +388,9 @@ private def librarySearchLemma (cfg : ApplyConfig) (act : List MVarId → MetaM
+@@ -309,9 +420,9 @@ private def librarySearchLemma (cfg : ApplyConfig) (act : List MVarId → MetaM
    withTraceNode `Tactic.librarySearch (fun _ => return m!"trying {name}{ppMod mod} ") do
      setMCtx mctx
      let lem ← mkLibrarySearchLemma name mod
@@ -690,7 +722,7 @@ index 2296198..0701b7c 100644
      catch _ =>
        if ← allowFailure goal then
          pure newGoals
-@@ -351,6 +430,45 @@ def tryOnEach
+@@ -351,6 +462,45 @@ def tryOnEach
        a := a.push (remaining, ctx)
    return (.some a)
  
@@ -736,7 +768,7 @@ index 2296198..0701b7c 100644
  private def librarySearch' (goal : MVarId)
      (tactic : List MVarId → MetaM (List MVarId))
      (allowFailure : MVarId → MetaM Bool)
-@@ -367,7 +485,7 @@ private def librarySearch' (goal : MVarId)
+@@ -367,7 +517,7 @@ private def librarySearch' (goal : MVarId)
            abortSpeculation
          librarySearchLemma cfg tactic allowFailure cand
      -- First pass: search with droppedKeys (excludes star-indexed lemmas)
@@ -745,7 +777,7 @@ index 2296198..0701b7c 100644
      match ← tryOnEach act candidates collectAll with
      | none => return none  -- Found a complete solution (only when collectAll = false)
      | some results =>
-@@ -384,7 +502,8 @@ private def librarySearch' (goal : MVarId)
+@@ -384,7 +534,8 @@ private def librarySearch' (goal : MVarId)
        let starLemmas ← getStarLemmas
        if starLemmas.isEmpty then return some results
        let mctx ← getMCtx
