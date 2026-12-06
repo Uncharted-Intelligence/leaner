@@ -230,7 +230,9 @@ class BatchTests(unittest.TestCase):
         # The checker's kernel check of a candidate's declarations had a recursion limit of its own, whatever the
         # candidate's `maxRecDepth`: `omega`'s proof that a sum of 64 terms is at least one of them, which `lean`
         # rejects with "(kernel) deep recursion detected" under `maxRecDepth 13`, was accepted (B330). `lean` hands
-        # the kernel the limit in force where the declaration is added. A candidate with an inductive type went
+        # the kernel the limit in force where the declaration is added. The numbers are those of this build's `lean`,
+        # whose kernel takes a shorter path than stock Lean's (stock v4.35.0 needs 22 here). A candidate with an
+        # inductive type went
         # through Lean's own replay, which has no limits at all, and so did every declaration that an inductive
         # type's constructors name, the target included (B340).
         statement = "∀ x : Nat, " + " + ".join(["x"] * 64) + " ≥ x"
@@ -268,8 +270,10 @@ class BatchTests(unittest.TestCase):
     def test_the_kernel_checks_a_declaration_under_the_heartbeats_lean_gives_it(self):
         # The checker's kernel check of a candidate's declarations had no heartbeat limit: `decide +kernel` on a sum
         # of 3000 ones, which `lean` rejects with "(kernel) deterministic timeout" under `maxHeartbeats 200`, was
-        # accepted (B330). `lean` checks each declaration under the `maxHeartbeats` in force where it is added, in a
-        # task of its own, which counts the kernel's heartbeats from 0.
+        # accepted (B330). `lean` checks each declaration under the `maxHeartbeats` in force where it is added: this
+        # lemma at once, in the task that elaborates the theorem's proof, and the theorem in a task of its own; each
+        # task counts the kernel's heartbeats from 0. The numbers are those of this build's `lean`, whose kernel
+        # takes a shorter path than stock Lean's.
         statement = "(List.replicate 3000 1).sum = 3000"
         proof = f"theorem t : {statement} := by decide +kernel"
         with tempfile.TemporaryDirectory(prefix="leaner-kernel-heartbeats-") as directory:
