@@ -1103,7 +1103,12 @@ private def expectedType (cs : Command.State) (statement : String) (rl := false)
     | .error _ => true
     | .ok (_, state) => (completedMessages state).hasErrors
   let (outcome, _, _, settled) ← elaborateDoingTheWork cs rejected (fun _ text => .error (.error .missing text))
-    fun _ cs => ((elaborateExpected type).run context |>.run cs).toIO'
+    fun _ cs => do
+      let outcome ← ((elaborateExpected type).run context |>.run cs).toIO'
+      -- Its tasks end while the log of charges is on, as a command's do (`elaborate`), so that an overflow in one of
+      -- them is noted for it (review-c29 D3, B296).
+      if let .ok (_, state) := outcome then discard <| tasksEnded state
+      return outcome
   -- Not settled, rejected or not, the statement is undecided (B288): it fails with the refusal's text alone, which the
   -- caller reports as undecided (`unsettledError?`).
   unless settled do throw <| IO.userError notElaboratedAgainText
@@ -1430,8 +1435,12 @@ private def checkProofOfMentioned (prepared : PreparedTheorem) (proof : String)
     discard Meta.releaseDefEqFailures
     let (elaborated, _, _, settled) ← elaborateDoingTheWork prepared.state
       (fun | .ok (_, state) => state.messages.hasErrors | .error _ => true)
-      (fun _ text => .error (.error .missing text)) fun _ state =>
-        ParallelBlocks.request ((elaborateProof prepared stx).run context |>.run state).toIO'
+      (fun _ text => .error (.error .missing text)) fun _ state => do
+        let outcome ← ParallelBlocks.request ((elaborateProof prepared stx).run context |>.run state).toIO'
+        -- Its tasks end while the log of charges is on, as a command's do (`elaborate`), so that an overflow in one
+        -- of them is noted for it (review-c29 D3, B296).
+        if let .ok (_, state) := outcome then discard <| tasksEnded state
+        return outcome
     unsettled.set !settled
     match elaborated with
     | .error e => pure { errors := #[← exceptionText e] }
