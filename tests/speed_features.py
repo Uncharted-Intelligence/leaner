@@ -3312,6 +3312,77 @@ class CancellationTests(unittest.TestCase):
             self.skipTest(f"the pool's signals stopped S {stops} times, not three")
         self.assertTrue(verdicts["S"]["ok"], verdicts["S"])
 
+    def test_a_request_that_stops_itself_is_not_excused_by_signals_that_stopped_others(self):
+        # A stop that a signal the pool sent for another request can explain is not counted (B302), and B302 took any
+        # such signal sent since the request before was written for that explanation, also one that had stopped the
+        # request it was sent for. A candidate that signals its own worker, run each time after a request that the
+        # client cancels while it runs, was then checked again without end (review-c32 F2: 11 runs over 8 cancels).
+        # Now each signal of the pool's explains one stop at most: `X`'s own stops count, and it is answered undecided
+        # after its third run, as without the cancels.
+        with tempfile.TemporaryDirectory(prefix="leaner-selfstop-") as directory:
+            marks = os.path.join(directory, "marks")
+
+            def count(word):
+                try:
+                    with open(marks) as f:
+                        return sum(1 for line in f if line.strip() == word)
+                except FileNotFoundError:
+                    return 0
+
+            def note(word):
+                return (f"IO.FS.withFile (System.FilePath.mk {json.dumps(marks)}) .append fun h => "
+                        f"h.putStrLn \"{word}\"")
+
+            def row(i, cmd):
+                return dict(id=i, target="proof", statement="True", cmd=cmd)
+
+            x = row("X", f"run_cmd do\n  {note('X')}\n  discard <| IO.Process.output\n"
+                         "    { cmd := \"kill\", args := #[\"-USR1\", toString (← IO.Process.getPID)] }\n"
+                         "theorem proof : True := trivial\n")
+
+            def p(i):
+                return row(f"P{i}", f"theorem proof : True := by\n  run_tac do\n    {note('P')}\n"
+                                    "    for _ in [0:200] do\n      IO.sleep 50\n      Lean.Core.checkSystem \"p\"\n"
+                                    f"  trivial\n-- P{i}\n")
+
+            verdicts = {}
+            sent = []
+            with Server("--mode", "pool", "--stream", "--jobs", "1", "--spares", "0", "--window", "1") as server:
+                def send(r):
+                    server.send(r)
+                    sent.append(r["id"])
+
+                def read_until(ident):
+                    while ident not in verdicts:
+                        got = server.receive()
+                        verdicts[got["id"]] = got
+
+                send(p(1))
+                send(x)
+                cycles = 6
+                for i in range(1, cycles + 1):
+                    deadline = time.time() + 30
+                    while count("P") < i:
+                        self.assertLess(time.time(), deadline, f"P{i} did not start")
+                        time.sleep(0.05)
+                    time.sleep(0.2)
+                    server.send(dict(op="cancel", id=f"P{i}"))
+                    if i < cycles:
+                        send(p(i + 1))
+                    read_until(f"P{i}")
+                    if "X" in verdicts:
+                        break
+                read_until("X")
+                for ident in sent:
+                    if ident not in verdicts:
+                        server.send(dict(op="cancel", id=ident))
+                for ident in sent:
+                    read_until(ident)
+            runs = count("X")
+        self.assertEqual((verdicts["X"]["ok"], verdicts["X"]["canceled"]), (False, True), verdicts["X"])
+        self.assertIn("cancellation signal", " ".join(verdicts["X"]["errors"]), verdicts["X"])
+        self.assertEqual(runs, 3, f"X ran {runs} times; its verdict: {verdicts['X']}")
+
     def test_a_race_is_won_by_a_proof_not_by_sorry(self):
         # A race took the first alternative with `ok` as its verdict and cancelled the rest. A `sorry` is `ok`, with
         # `used_sorry`, and quick: it beat every real proof that took longer. It is the verdict now only when no

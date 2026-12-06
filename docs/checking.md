@@ -278,10 +278,12 @@ as native code in a loop, or that waits where there is none, as `IO.wait` does,
 is stopped by `--timeout`, which replaces the worker. A cancellation signal stops
 whatever its worker runs when it lands, and a worker begins its next request as
 soon as it has answered one, so the pool's signal for a request that its worker
-has just answered can stop the next one, which the pool then checks again. A
-request stopped by a signal that the pool did not send, such as one whose own
-code signals its worker, is checked again twice; stopped a third time, it is
-answered `canceled: true`, undecided, which neither a stream nor a race keeps.
+has just answered can stop the next one, which the pool then checks again
+without counting the stop; each signal the pool sends excuses one stop at most.
+A request stopped by a signal that the pool did not send, such as one whose own
+code signals its worker, is checked again twice; stopped a third time, or eight
+times in all, it is answered `canceled: true`, undecided, which neither a stream
+nor a race keeps.
 
 A worker is single-threaded: a task that a candidate starts (`IO.asTask`) runs to
 its end there and then, before the code that started it goes on. A candidate

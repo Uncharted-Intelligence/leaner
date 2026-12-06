@@ -73,7 +73,8 @@ class CheckResult:
 
     #: The `strict` rule that refused this source; absent unless `strict` is on.
     policy: str | None = None
-    #: Stopped by a cancellation (`cancel`, or a race another alternative won).
+    #: Stopped by a cancellation (`cancel`, or a race another alternative won), or stopped again and again by
+    #: cancellation signals that the pool did not send, which leaves it undecided (`docs/checking.md`).
     canceled: bool = False
     #: Stopped by its wall-clock deadline (`deadline_ms`).
     timeout: bool = False
