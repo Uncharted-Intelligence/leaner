@@ -1357,6 +1357,86 @@ index 4cc6fac..65ed7d6 100644
      if (g_cancel_tk) {
          // `g_cancel_tk` is owned by the enclosing `scope_cancel_tk`, so it stays alive for the
          // duration of this call without an explicit `inc_ref`.
+diff --git a/src/runtime/io.cpp b/src/runtime/io.cpp
+index 422e31c..89a5ab3 100644
+--- a/src/runtime/io.cpp
++++ b/src/runtime/io.cpp
+@@ -1547,10 +1547,45 @@ static obj_res lean_io_as_task_fn(obj_arg act, obj_arg) {
+     return object_ref(r.raw(), true).steal();
+ }
+ 
++/* Leaner (B294): a task started while a checked elaboration logs its charges, or by a task that belongs to one, belongs
++   to that elaboration, so that a heartbeat limit's overflow in it counts for that elaboration only (`runtime/turbo.c`).
++   Without an owner (always in plain `lean`) a task is started as in Lean. */
++extern "C" uint64_t lean_turbo_charge_owner(void);
++extern "C" uint64_t lean_turbo_swap_charge_owner(uint64_t owner);
++
++namespace {
++struct turbo_owned_task_scope {
++    uint64_t m_previous;
++    explicit turbo_owned_task_scope(b_obj_arg owner) : m_previous(lean_turbo_swap_charge_owner(lean_unbox(owner))) {}
++    ~turbo_owned_task_scope() { lean_turbo_swap_charge_owner(m_previous); }
++};
++}
++
++/* {α : Type} (act : BaseIO α) (owner : USize) (_ : IO.RealWorld) : α */
++static obj_res lean_io_as_task_owned_fn(obj_arg act, obj_arg owner, obj_arg) {
++    turbo_owned_task_scope scope(owner);
++    object_ref r(apply_1(act, io_mk_world()));
++    return object_ref(r.raw(), true).steal();
++}
++
++/* The closure of `fn` (arity 2) on `f`, or, when the calling thread's elaboration owns the task it starts, the closure
++   of `owned_fn` (arity 3) on `f` and that owner. */
++static object * turbo_task_closure(void * fn, void * owned_fn, obj_arg f) {
++    uint64_t owner = lean_turbo_charge_owner();
++    if (owner == 0) {
++        object * c = lean_alloc_closure(fn, 2, 1);
++        lean_closure_set(c, 0, f);
++        return c;
++    }
++    object * c = lean_alloc_closure(owned_fn, 3, 2);
++    lean_closure_set(c, 0, f);
++    lean_closure_set(c, 1, lean_box(owner));
++    return c;
++}
++
+ /* asTask {α : Type} (act : BaseIO α) (prio : Nat) : BaseIO (Task α) */
+ extern "C" LEAN_EXPORT obj_res lean_io_as_task(obj_arg act, obj_arg prio) {
+-    object * c = lean_alloc_closure((void*)lean_io_as_task_fn, 2, 1);
+-    lean_closure_set(c, 0, act);
++    object * c = turbo_task_closure((void*)lean_io_as_task_fn, (void*)lean_io_as_task_owned_fn, act);
+     object * t = lean_task_spawn_core(c, lean_unbox(prio), /* keep_alive */ true);
+     return t;
+ }
+@@ -1561,18 +1596,23 @@ static obj_res lean_io_bind_task_fn(obj_arg f, obj_arg a) {
+     return object_ref(r.raw(), true).steal();
+ }
+ 
++/* {α β : Type} (f : α → BaseIO β) (owner : USize) (a : α) : β */
++static obj_res lean_io_bind_task_owned_fn(obj_arg f, obj_arg owner, obj_arg a) {
++    turbo_owned_task_scope scope(owner);
++    object_ref r(apply_2(f, a, io_mk_world()));
++    return object_ref(r.raw(), true).steal();
++}
++
+ /*  mapTask (f : α → BaseIO β) (t : Task α) (prio : Nat) (sync : Bool) : BaseIO (Task β) */
+ extern "C" LEAN_EXPORT obj_res lean_io_map_task(obj_arg f, obj_arg t, obj_arg prio, uint8 sync) {
+-    object * c = lean_alloc_closure((void*)lean_io_bind_task_fn, 2, 1);
+-    lean_closure_set(c, 0, f);
++    object * c = turbo_task_closure((void*)lean_io_bind_task_fn, (void*)lean_io_bind_task_owned_fn, f);
+     object * t2 = lean_task_map_core(c, t, lean_unbox(prio), sync, /* keep_alive */ true);
+     return t2;
+ }
+ 
+ /*  bindTask (t : Task α) (f : α → BaseIO (Task β)) (prio : Nat) (sync : Bool) : BaseIO (Task β) */
+ extern "C" LEAN_EXPORT obj_res lean_io_bind_task(obj_arg t, obj_arg f, obj_arg prio, uint8 sync) {
+-    object * c = lean_alloc_closure((void*)lean_io_bind_task_fn, 2, 1);
+-    lean_closure_set(c, 0, f);
++    object * c = turbo_task_closure((void*)lean_io_bind_task_fn, (void*)lean_io_bind_task_owned_fn, f);
+     object * t2 = lean_task_bind_core(t, c, lean_unbox(prio), sync, /* keep_alive */ true);
+     return t2;
+ }
 diff --git a/src/runtime/process.cpp b/src/runtime/process.cpp
 index 2bf04e4..1904fe7 100644
 --- a/src/runtime/process.cpp

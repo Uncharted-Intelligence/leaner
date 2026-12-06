@@ -212,6 +212,7 @@
       "patch": "G2-process-cancel-stop.patch",
       "files": [
         "src/runtime/interrupt.cpp",
+        "src/runtime/io.cpp",
         "src/runtime/process.cpp",
         "src/runtime/uv/event_loop.cpp",
         "src/Init/Tactics.lean",

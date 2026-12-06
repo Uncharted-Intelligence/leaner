@@ -694,10 +694,17 @@ LEAN_EXPORT lean_obj_res lean_turbo_set_tactic_base(uint64_t n) { g_turbo_tactic
    A task that the elaboration starts may run on another thread, whose log is off: in a process that is not
    single-threaded (pool `--mt-workers`, `--mode inline`, a whole file, the resident `--mt-worker`, the trusted contexts
    the engine prepares on threads), a theorem's proof under `Elab.async`. Its charges are not logged there, so an
-   overflow there cannot be told apart from one the work reaches: a thread whose log is off counts each overflow in the
-   process-wide `g_turbo_unlogged_overflows`, and a thread whose log is on takes every one counted while it is on as an
-   overflow the work alone did not reach (B286). An overflow of an unrelated thread meanwhile then has a candidate
-   elaborated again for nothing; that costs time only.
+   overflow there cannot be told apart from one the work reaches, and counts as one the work alone did not reach (B286)
+   for the elaboration the task belongs to, its owner. Each time a thread turns its log on, its elaboration gets a new
+   number and a slot in `g_turbo_owner_slots`; a task started through `IO.asTask`, `IO.mapTask` or `IO.bindTask`
+   (`runtime/io.cpp`) runs under the number of the elaboration that started it: that of the starting thread's log
+   while it is on, else that of the task the thread runs, so a task's own tasks belong to its owner too. An overflow in
+   a thread whose log is off counts for its owner only, if that one still logs: an overflow in a task that an earlier
+   request left running, or that another elaboration started, no longer has the candidate being checked elaborated
+   again, which ran its commands twice and could change their verdict, or end it at its deadline (review-c29 D2,
+   B294). An overflow in a thread that runs no owned task (owner 0) still counts for every elaboration that logs
+   meanwhile, as every overflow in a thread whose log is off does for one that found no free slot: more
+   re-elaboration, never less.
    Memo answers charge often and little (`library/used_constants.cpp`), so charges made within
    `LEAN_TURBO_CHARGE_SPAN` heartbeats of the first of them, the count never going back in between, share an entry:
    `first` and `last` are the counts before the first and the last of them, `amount` their sum. An overflow counts an
@@ -712,25 +719,56 @@ static _Thread_local uint8_t g_turbo_charge_overflow = 0;
 static _Thread_local lean_turbo_charge_entry * g_turbo_charges = NULL;
 static _Thread_local size_t g_turbo_charges_n = 0;
 static _Thread_local size_t g_turbo_charges_cap = 0;
+/* Overflows noted in threads whose log is off: all of them, and those of threads running no owned task. */
 static _Atomic uint64_t g_turbo_unlogged_overflows = 0;
+static _Atomic uint64_t g_turbo_unowned_overflows = 0;
 static _Thread_local uint64_t g_turbo_unlogged_seen = 0;
+static _Thread_local uint64_t g_turbo_unowned_seen = 0;
+/* An elaboration that logs its charges, by number (`owner`, 0 when the slot is free), and the number of the last owner
+   an overflow in one of its tasks was noted for (`overflowed`): an owner's own number there means it overflowed. */
+#define LEAN_TURBO_OWNER_SLOTS 64
+typedef struct { _Atomic uint64_t owner; _Atomic uint64_t overflowed; } lean_turbo_owner_slot;
+static lean_turbo_owner_slot g_turbo_owner_slots[LEAN_TURBO_OWNER_SLOTS];
+static _Atomic uint64_t g_turbo_last_owner = 0;
+/* This thread's elaboration while its log is on, and its slot (-1: none was free); the owner of the task the thread
+   runs (0: none). */
+static _Thread_local uint64_t g_turbo_log_owner = 0;
+static _Thread_local int g_turbo_log_slot = -1;
+static _Thread_local uint64_t g_turbo_task_owner = 0;
 
 /* Whether, since this thread's log was last turned on, an overflow was noted that the work alone did not reach: in
-   this thread, or in a thread whose log is off. */
+   this thread, in a task its elaboration owns whose thread's log is off, or in a thread that runs no owned task. */
 static uint8_t lean_turbo_overflowed(void) {
   if (g_turbo_charge_overflow) return 1;
-  return g_turbo_charge_on && atomic_load(&g_turbo_unlogged_overflows) != g_turbo_unlogged_seen;
+  if (!g_turbo_charge_on) return 0;
+  if (atomic_load(&g_turbo_unowned_overflows) != g_turbo_unowned_seen) return 1;
+  if (g_turbo_log_slot < 0) return atomic_load(&g_turbo_unlogged_overflows) != g_turbo_unlogged_seen;
+  return atomic_load(&g_turbo_owner_slots[g_turbo_log_slot].overflowed) == g_turbo_log_owner;
 }
 
 /* Turns this thread's log on (empty) or off, and returns whether, since it was last turned on, an overflow was noted
    that the work alone did not reach. */
 LEAN_EXPORT uint8_t lean_turbo_set_charge_log(uint8_t on) {
   uint8_t overflowed = lean_turbo_overflowed();
+  if (g_turbo_log_slot >= 0) atomic_store(&g_turbo_owner_slots[g_turbo_log_slot].owner, 0);
+  g_turbo_log_slot = -1;
+  g_turbo_log_owner = 0;
   g_turbo_charge_on = on;
   g_turbo_charge_full = 0;
   g_turbo_charge_overflow = 0;
   g_turbo_charges_n = 0;
+  if (on) {
+    g_turbo_log_owner = atomic_fetch_add(&g_turbo_last_owner, 1) + 1;
+    for (int i = 0; i < LEAN_TURBO_OWNER_SLOTS; i++) {
+      uint64_t free_slot = 0;
+      if (atomic_compare_exchange_strong(&g_turbo_owner_slots[i].owner, &free_slot, g_turbo_log_owner)) {
+        g_turbo_log_slot = i;
+        break;
+      }
+    }
+  }
   g_turbo_unlogged_seen = atomic_load(&g_turbo_unlogged_overflows);
+  g_turbo_unowned_seen = atomic_load(&g_turbo_unowned_overflows);
   if (!on && g_turbo_charges_cap > 65536) {
     free(g_turbo_charges);
     g_turbo_charges = NULL;
@@ -766,11 +804,21 @@ LEAN_EXPORT lean_obj_res lean_turbo_note_charge(uint64_t at, uint64_t amount) {
 }
 
 /* A heartbeat limit `max` overflowed at count `now`, in a scope that began at count `init`: noted if the heartbeats
-   since `init`, without the charges made since then, are within `max`. Counted for the threads whose log is on when
-   this thread's is off. */
+   since `init`, without the charges made since then, are within `max`. When this thread's log is off, counted for
+   the owner of the task it runs, or, if it runs no owned task, for every thread whose log is on. */
 LEAN_EXPORT lean_obj_res lean_turbo_note_overflow(uint64_t init, uint64_t now, uint64_t max) {
   if (!g_turbo_charge_on) {
+    uint64_t owner = g_turbo_task_owner;
     atomic_fetch_add(&g_turbo_unlogged_overflows, 1);
+    if (owner == 0) {
+      atomic_fetch_add(&g_turbo_unowned_overflows, 1);
+      return lean_box(0);
+    }
+    for (int i = 0; i < LEAN_TURBO_OWNER_SLOTS; i++)
+      if (atomic_load(&g_turbo_owner_slots[i].owner) == owner) {
+        atomic_store(&g_turbo_owner_slots[i].overflowed, owner);
+        break;
+      }
     return lean_box(0);
   }
   uint64_t charged = 0;
@@ -786,6 +834,19 @@ LEAN_EXPORT lean_obj_res lean_turbo_note_overflow(uint64_t init, uint64_t now, u
    thread, or in one whose log is off). Unlike `lean_turbo_set_charge_log`, it leaves the note and the log as they
    are. */
 LEAN_EXPORT uint8_t lean_turbo_overflow_noted(void) { return lean_turbo_overflowed(); }
+
+/* The elaboration that a task started now belongs to (B294): this thread's while its log is on, else the owner of the
+   task this thread runs; 0 for none. `runtime/io.cpp` gives it to the tasks that `IO.asTask`, `IO.mapTask` and
+   `IO.bindTask` start. */
+LEAN_EXPORT uint64_t lean_turbo_charge_owner(void) { return g_turbo_charge_on ? g_turbo_log_owner : g_turbo_task_owner; }
+
+/* Has this thread run what follows as a task of the elaboration `owner` (0: of none); returns the owner it replaces,
+   which the task gives back when it ends. */
+LEAN_EXPORT uint64_t lean_turbo_swap_charge_owner(uint64_t owner) {
+  uint64_t previous = g_turbo_task_owner;
+  g_turbo_task_owner = owner;
+  return previous;
+}
 
 /* Notes such an overflow made by another process for this thread's elaboration, a block helper's, if the log is on. */
 LEAN_EXPORT lean_obj_res lean_turbo_set_overflow_noted(uint8_t on) {

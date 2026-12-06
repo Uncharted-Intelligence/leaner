@@ -1276,6 +1276,37 @@ class SpeedFeatures(unittest.TestCase):
                 with self.subTest(mode=mode[-1], row=name):
                     self.assertEqual(shared[name]["ok"], alone[name]["ok"], (shared[name], alone[name]))
 
+    def test_an_overflow_in_a_task_an_earlier_request_left_is_not_the_candidates(self):
+        # An overflow in a thread whose log of recorded charges is off counted, for every elaboration logging charges
+        # meanwhile, as one through recorded charges (see the test above): an overflow in a task that an earlier request
+        # left running had the candidate being checked elaborated again, which ran its commands twice and could change
+        # their verdict, or end the check at its deadline (review-c29 D2, B294). `left` leaves a task that overflows a
+        # second later; `lean` rejects `once`, whose first run fails, and accepts `slow`, which takes 2.5 s. The pool
+        # accepted `once` and answered `slow` with a timeout. Now such an overflow counts only for the elaboration that
+        # started the task, while that one logs its charges.
+        with tempfile.TemporaryDirectory(prefix="leaner-leftover-") as directory:
+            marker = os.path.join(directory, "once")
+            left = dict(id="left", statement="True", target="proof", cmd=(
+                "open Lean in\nrun_cmd do\n  let ctx ← Elab.Command.liftCoreM read\n"
+                "  let st ← Elab.Command.liftCoreM get\n  let overflow : CoreM Unit := do\n    IO.sleep 1000\n"
+                "    IO.addHeartbeats 1000000000000\n    Core.checkMaxHeartbeats \"leftover\"\n"
+                "  discard <| EIO.asTask (overflow.run' ctx st) .dedicated\ntheorem proof : True := trivial\n"))
+            once = dict(id="once", statement="True", target="proof", cmd=(
+                f"run_cmd do\n  let m := System.FilePath.mk {json.dumps(marker)}\n  unless ← m.pathExists do\n"
+                "    IO.FS.writeFile m \"\"\n    IO.sleep 2500\n    throwError \"the first run fails\"\n"
+                "theorem proof : True := trivial\n"))
+            slow = dict(id="slow", statement="True", target="proof", deadline_ms=4000,
+                        cmd="theorem proof : True := by\n  run_tac (IO.sleep 2500 : IO Unit)\n  trivial\n")
+            common = ("--mode", "pool", "--mt-workers", "--jobs", "1", "--spares", "0")
+            got = {r["id"]: r for r in batch([left, once], *common)}
+            with self.subTest("once"):
+                self.assertTrue(got["left"]["ok"], got["left"])
+                self.assertFalse(got["once"]["ok"], got["once"])
+                self.assertIn("the first run fails", " ".join(got["once"]["errors"]), got["once"])
+            got = {r["id"]: r for r in batch([left, slow], *common)}
+            with self.subTest("slow"):
+                self.assertTrue(got["slow"]["ok"], got["slow"])
+
     def test_an_acceptance_with_no_time_to_elaborate_again_is_undecided(self):
         # An elaboration accepted after overflowing a limit only through recorded charges is made again doing the work
         # (see the tests above), within the request's deadline; with too little time left it was refused as a
