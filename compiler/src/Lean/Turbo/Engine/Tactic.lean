@@ -111,8 +111,9 @@ structure ProofState where
   entire term, holes included. See `Verdict`. -/
   root  : List MVarId
   /-- The environment `init` opened the proof in, after the kernel replayed everything the
-  preamble and statement added to the warm one. Elaboration runs with `debug.skipKernelTC`, so a
-  declaration a tactic adds after this point is unchecked until the proof is judged. -/
+  preamble and statement added to the warm one. Elaboration leaves the kernel's check to the checker
+  (`Lean.Turbo.kernelDeferredRef`), so a declaration a tactic adds after this point is unchecked until
+  the proof is judged. -/
   opened : Environment
   /-- Whether the preamble, the declaration or any tactic applied on the way
   here could have run code at elaboration time, in which case the finished

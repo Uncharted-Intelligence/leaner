@@ -1726,6 +1726,8 @@ bound to. -/
 def check (base : Command.State) (req : Request) (rl : Bool)
     (onAccepted : Environment → Array Name → Binding → IO Unit := fun _ _ _ => pure ()) : IO Result := do
   let start ← IO.monoMsNow
+  -- The kernel's check of each declaration is left to `validate`, whatever an earlier candidate's code set (B337).
+  kernelDeferredRef.set true
   ensureSearchIndexes base.env req.cmd
   let elabMs ← IO.mkRef 0
   let declsMs ← IO.mkRef 0
@@ -1777,15 +1779,26 @@ def check (base : Command.State) (req : Request) (rl : Bool)
     elapsedMs := elapsed, msElab := elaboration, msDecls := decls, msAxioms := axioms,
     msSetup := elapsed - elaboration - decls - axioms, heartbeats := ← charged.get, rechecked := ← rechecked.get }
 
-/-- `cs` as `lean` runs a file: with Lean's own kernel check of every declaration on, and `Elab.async` and
-`internal.cmdlineSnapshots` on, as `lean` turns them on for a file (`runFrontend`), so that the file's code reads
-them as there and `#where` shows what it shows there. Where `Elab.async` is on, the checker elaborates as `lean` does
-with it on, in order (`Lean.Turbo.inOrderAsync`); a file that turns it off or erases it is elaborated synchronously
-from there on, as in `lean`. -/
+/-- `cs` as `lean` runs a file: with `Elab.async` and `internal.cmdlineSnapshots` on, as `lean` turns them on for a
+file (`runFrontend`), so that the file's code reads them as there and `#where` shows what it shows there. Where
+`Elab.async` is on, the checker elaborates as `lean` does with it on, in order (`Lean.Turbo.inOrderAsync`); a file
+that turns it off or erases it is elaborated synchronously from there on, as in `lean`. Lean's own kernel check of
+every declaration is on where the file is elaborated (`withKernelChecked`). -/
 private def withKernelChecks (cs : Command.State) : Command.State :=
   { cs with scopes := cs.scopes.modifyHead fun scope =>
-      { scope with opts := scope.opts.setBool `debug.skipKernelTC false |>.setBool `Elab.async true
-                      |>.setBool `internal.cmdlineSnapshots true } }
+      { scope with opts := scope.opts.setBool `Elab.async true |>.setBool `internal.cmdlineSnapshots true } }
+
+/-- `act` with the kernel's check of each declaration made where `addDecl` adds it, as `lean` makes it, not left to
+the checker (`kernelDeferredRef`). -/
+private def withKernelChecked (act : IO α) : IO α := do
+  let deferred ← kernelDeferredRef.swap false
+  try act finally kernelDeferredRef.set deferred
+
+/-- `opts` with the checker's per-command heartbeat budget `heartbeats` (`--heartbeats`), which is set in them only
+where it is not Lean's default: a candidate's code then finds `maxHeartbeats` set where `lean` would have it set
+(B337). -/
+def heartbeatOptions (heartbeats : Nat) (opts : Options := {}) : Options :=
+  if heartbeats == maxHeartbeats.defValue then opts.erase `maxHeartbeats else opts.set `maxHeartbeats heartbeats
 
 /-- Runs `act` and returns the `example`s it elaborated, each with the environment before it and the one it
 was added to (`Lean.Turbo.fileExamples`), whatever command elaborated them: `example` discards its
@@ -1883,7 +1896,7 @@ def checkFile (base : Command.State) (src : String) (rl : Bool) (fileName := "<c
   let result ← try
     Command.Turbo.resetLinters
     resetLibraryRefs base.env
-    let (run, examples) ← withFileExamples <| ParallelBlocks.request <|
+    let (run, examples) ← withFileExamples <| withKernelChecked <| ParallelBlocks.request <|
       runText (withKernelChecks base) src false rl (fileName := fileName) (fileHeader := true)
     let result ← fileMessages run
     if !result.errors.isEmpty then pure result else

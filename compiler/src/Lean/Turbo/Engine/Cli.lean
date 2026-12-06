@@ -260,11 +260,11 @@ def runRegular (args : List String) : IO UInt32 := do
   let { env, messages, .. } ← warmEnv cfg.imports (leakEnv := false)
   -- Bake the budget into the warm scope, so every fragment inherits it without
   -- rebuilding options per check.
-  let baseOpts : Options := ({} : Options).set `maxHeartbeats cfg.heartbeats
+  let baseOpts : Options := Lean.Turbo.heartbeatOptions cfg.heartbeats
   let baseOpts : Options := baseOpts.set `autoImplicit cfg.autoImplicit
   let baseOpts : Options := baseOpts.set `relaxedAutoImplicit cfg.autoImplicit
   -- `checkAgainst` replays every added declaration through the kernel (see `Engine.Main`).
-  let baseOpts : Options := baseOpts.set `debug.skipKernelTC true
+  Lean.Turbo.kernelDeferredRef.set true
   let warm0 := Command.mkState env messages baseOpts
   let warm := { warm0 with scopes := warm0.scopes.map (fun sc => { sc with opts := baseOpts }) }
   let t1 ← IO.monoMsNow

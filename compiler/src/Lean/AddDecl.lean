@@ -114,6 +114,17 @@ branch, as in a realization, has none. -/
 builtin_initialize Turbo.kernelLimitsExt : EnvExtension (NameMap Turbo.KernelLimits) ←
   registerEnvExtension (pure {}) (asyncMode := .local)
 
+/-- Leaner: whether `addDecl` leaves the kernel's check of each declaration to the checker (`Lean.Turbo`), which checks
+every declaration it keeps afterwards, under the limits recorded for it (`Turbo.kernelLimitsExt`). The checker sets
+this, not `debug.skipKernelTC`, so that a candidate's code reads the options `lean` gives it, in which the kernel is
+on (B337). -/
+builtin_initialize Turbo.kernelDeferredRef : IO.Ref Bool ← IO.mkRef false
+
+/-- Leaner: the options `addDecl` hands the kernel, `opts` with `debug.skipKernelTC` set where the checker defers the
+kernel's check (`deferred`, `Turbo.kernelDeferredRef` when the declaration was added). -/
+private def kernelOptions (deferred : Bool) (opts : Options) : Options :=
+  if deferred then debug.skipKernelTC.set opts true else opts
+
 private def addDeclCore (decl : Declaration) (forceExpose : Bool) : CoreM Unit :=
   withTraceNode `addDecl (fun _ => return m!"adding declarations {decl.getNames}") do
   -- register namespaces for newly added constants; this used to be done by the kernel itself
@@ -121,9 +132,12 @@ private def addDeclCore (decl : Declaration) (forceExpose : Bool) : CoreM Unit :
   -- NOTE: we do not use `getTopLevelNames` here so that inductive types are registered as
   -- namespaces
   modifyEnv (decl.getNames.foldl registerNamePrefixes)
-  -- Leaner: with the kernel off, the limits `lean` checks `decl` under (`Turbo.kernelLimitsExt`, B330).
+  -- Leaner: with the kernel off, or its check left to the checker, the limits `lean` checks `decl` under
+  -- (`Turbo.kernelLimitsExt`, B330). Whether the checker defers the check is read once, here, for the task that may
+  -- make it later (B337).
   let opts ← getOptions
-  if debug.skipKernelTC.get opts then
+  let deferred ← Turbo.kernelDeferredRef.get
+  if deferred || debug.skipKernelTC.get opts then
     let limits : Turbo.KernelLimits :=
       { maxHeartbeats := Core.getMaxHeartbeats opts, maxRecDepth := maxRecDepth.get opts }
     modifyEnv (Turbo.kernelLimitsExt.modifyState · fun m => decl.getNames.foldl (·.insert · limits) m)
@@ -150,7 +164,7 @@ private def addDeclCore (decl : Declaration) (forceExpose : Bool) : CoreM Unit :
     | .axiomDecl ax => pure (ax.name, .axiomInfo ax, .axiom)
     | _ =>
       trace[addDecl] "no matching async adding rules, adding synchronously"
-      return (← doAdd)
+      return (← doAdd deferred)
 
   -- Check early so we can avoid related env ext panics that would happen before the check in the
   -- kernel.
@@ -184,7 +198,7 @@ private def addDeclCore (decl : Declaration) (forceExpose : Bool) : CoreM Unit :
   let doAddAndCommit := do
     setEnv async.asyncEnv
     try
-      doAdd
+      doAdd deferred
     finally
       async.commitCheckEnv (← getEnv)
 
@@ -212,19 +226,19 @@ private def addDeclCore (decl : Declaration) (forceExpose : Bool) : CoreM Unit :
     finally
       setEnv async.mainEnv
 where
-  doAdd := do
+  doAdd (deferred : Bool) := do
     profileitM Exception "type checking" (← getOptions) do
       withTraceNode `Kernel (fun _ => return m!"typechecking declarations {decl.getTopLevelNames}") do
         warnIfUsesSorry decl
         try
-          let env ← (← getEnv).addDeclAux (← getOptions) decl (← read).cancelTk?
+          let env ← (← getEnv).addDeclAux (kernelOptions deferred (← getOptions)) decl (← read).cancelTk?
             |> ofExceptKernelException
           setEnv env
         catch ex =>
           -- avoid follow-up errors by (trying to) add broken decl as axiom
-          addAsAxiom
+          addAsAxiom deferred
           throw ex
-  addAsAxiom := do
+  addAsAxiom (deferred : Bool) := do
     -- try to add as axiom with given type for def/theorem
     match decl with
     | .defnDecl d | .thmDecl d =>
@@ -232,7 +246,7 @@ where
         name := d.name, levelParams := d.levelParams, type := d.type, isUnsafe := false
       }
       try
-        let env ← (← getEnv).addDeclAux (← getOptions) fallbackDecl (← read).cancelTk?
+        let env ← (← getEnv).addDeclAux (kernelOptions deferred (← getOptions)) fallbackDecl (← read).cancelTk?
           |> ofExceptKernelException
         setEnv env
         return
@@ -246,7 +260,7 @@ where
         type := mkApp2 (mkConst ``sorryAx [1]) (mkSort 0) (mkConst ``true), isUnsafe := false
       }
       try
-        let env ← (← getEnv).addDeclAux (← getOptions) fallbackDecl (← read).cancelTk?
+        let env ← (← getEnv).addDeclAux (kernelOptions deferred (← getOptions)) fallbackDecl (← read).cancelTk?
           |> ofExceptKernelException
         setEnv env
         return

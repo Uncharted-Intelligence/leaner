@@ -268,12 +268,13 @@ private def warmState (cfg : Config) (opts : Options) : IO Elab.Command.State :=
   if let some file := cfg.snapshot then Lean.Turbo.Engine.Native.checkSnapshotBundle file bundle?
   -- Loading the bundle ran under `withImporting`, which clears the flag the snapshot load needs.
   unsafe enableInitializersExecution
-  let opts := opts.set `maxHeartbeats cfg.heartbeats
+  let opts := (heartbeatOptions cfg.heartbeats opts)
     |>.set `autoImplicit false |>.set `relaxedAutoImplicit false
     |>.set `Elab.async false
-    -- Every declaration a check adds is replayed through the kernel by `Lean.Turbo.check`, so the
-    -- elaborator's own kernel pass would check each proof and auxiliary lemma a second time.
-    |>.set `debug.skipKernelTC true
+  -- Every declaration a check adds is replayed through the kernel by `Lean.Turbo.check`, so the
+  -- elaborator's own kernel pass would check each proof and auxiliary lemma a second time. A flag tells
+  -- `addDecl`, not an option, which a candidate's code would read (B337).
+  kernelDeferredRef.set true
   let warm ← Engine.Cli.warmEnv cfg.imports cfg.snapshot opts (leakEnv := false)
     (snapshotInMemory := cfg.snapshotInMemory)
   return { Elab.Command.mkState warm.env {} opts with infoState.enabled := false }

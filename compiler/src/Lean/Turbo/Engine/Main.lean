@@ -1153,7 +1153,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
   -- `autoImplicit` and its relaxed form both have to be set: the relaxed one
   -- governs whether an *applied* unknown name is invented too, and leaving it
   -- alone would close half the hole.
-  let baseOpts : Options := ({} : Options).set `maxHeartbeats cfg.heartbeats
+  let baseOpts : Options := Lean.Turbo.heartbeatOptions cfg.heartbeats
   -- A whole file (`--files`) is checked as `lean` reads it: it has no trusted statement that an invented
   -- variable could change, so it keeps Lean's own `autoImplicit` and linters, on which a file's verdict
   -- can depend (`#guard_msgs` over a linter's warning, `warningAsError`). `--strict` still asks for
@@ -1166,8 +1166,9 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
   -- error would arrive after its verdict. See `Lean.Turbo.Engine.Gate`.
   let baseOpts : Options := baseOpts.set `Elab.async false
   -- `checkAgainst` replays every added declaration through the kernel; the elaborator's own
-  -- kernel pass would check each proof and auxiliary lemma a second time.
-  let baseOpts : Options := baseOpts.set `debug.skipKernelTC true
+  -- kernel pass would check each proof and auxiliary lemma a second time. A flag tells `addDecl`, not an
+  -- option, which a candidate's code would read (B337); a whole file turns it off (`Lean.Turbo.checkFile`).
+  Lean.Turbo.kernelDeferredRef.set true
   -- `linter.all false` is the documented master switch: a linter not set
   -- explicitly takes its value from it.
   let baseOpts : Options :=

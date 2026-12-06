@@ -292,6 +292,42 @@ class BatchTests(unittest.TestCase):
             self.assertEqual(lean(two).returncode, 0)
             self.check(request(two, statement), True)
 
+    def test_a_candidates_code_reads_the_options_lean_gives_it(self):
+        # A candidate's code reads the options of its scope, where the checker kept two settings of its own that
+        # `lean` does not give a file: `debug.skipKernelTC`, which left each declaration's kernel check to the
+        # checker's own pass, and `maxHeartbeats`, set to the budget. Code that branched on them was judged
+        # otherwise than by `lean`: the first three candidates, which `lean` rejects, were accepted, and the last,
+        # which `lean` accepts, was rejected (B337). The resident checker, the pool and `regular` all set them.
+        statement = "True"
+        cases = [
+            'run_cmd do\n  if !(Lean.debug.skipKernelTC.get (← Lean.getOptions)) then Lean.logError "kernel on"\n'
+            "theorem t : True := trivial",
+            'run_cmd do\n  unless (← Lean.getOptions).contains `debug.skipKernelTC do Lean.logError "unset"\n'
+            "theorem t : True := trivial",
+            "theorem t : True := by\n  run_tac do\n    if !(Lean.debug.skipKernelTC.get (← Lean.getOptions)) then\n"
+            '      throwError "kernel on"\n  trivial',
+            'run_cmd do\n  if (← Lean.getOptions).contains `maxHeartbeats then Lean.logError "set"\n'
+            "theorem t : True := trivial",
+        ]
+        expected = []
+        with tempfile.TemporaryDirectory(prefix="leaner-candidate-options-") as directory:
+            path = os.path.join(directory, "Options.lean")
+            for text in cases:
+                Path(path).write_text("import Lean\n\n" + text + "\n")
+                run = subprocess.run([LEAN, "-DautoImplicit=false", "-DrelaxedAutoImplicit=false", path],
+                                     capture_output=True, text=True, timeout=120, env=ENV)
+                expected.append(run.returncode == 0)
+        self.assertEqual(expected, [False, False, False, True])
+        for text, ok in zip(cases, expected):
+            with self.subTest(text=text):
+                self.check(request(text, statement), ok)
+        rows = "".join(json.dumps({**request(text, statement), "id": str(i)}) + "\n" for i, text in enumerate(cases))
+        for mode in (["--mode", "pool", "--stream", "--jobs", "1"], ["regular"]):
+            run = subprocess.run([LEAN, "-j2", "--turbo", *mode, "--imports", "Lean"], input=rows,
+                                 capture_output=True, text=True, timeout=300, env=ENV)
+            got = {verdict["id"]: verdict["ok"] for verdict in map(json.loads, run.stdout.splitlines())}
+            self.assertEqual(got, {str(i): ok for i, ok in enumerate(expected)}, (mode, run.stdout, run.stderr[-600:]))
+
     def test_trusted_header(self):
         self.check(request("theorem t : base = 4 := rfl", "base = 4",
                            header="import Lean\ndef base : Nat := 4"), True)

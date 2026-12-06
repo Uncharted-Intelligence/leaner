@@ -116,6 +116,19 @@ proof of the 10,000 in the [benchmark](../benchmark/README.md) does this. Whole
 files (`--files`) are the exception: there a theorem is elaborated as `lean`
 elaborates it by default, so such a proof is rejected.
 
+A candidate's code, such as a `run_cmd`, a `run_tac` or an `#eval`, reads the
+options of its scope. It finds there the options of
+`lean -DElab.async=false -DautoImplicit=false -DrelaxedAutoImplicit=false`,
+with `maxHeartbeats` set where `--heartbeats` is not Lean's default, and
+`linter.all` off in the pool unless `--linters` is given. It also finds the
+options of Leaner's checked run: `synthInstance.stuckMemo`, and, unless
+`--no-shared-instances` is given, `synthInstance.sharedScope` and
+`synthInstance.sharedDefEqWorkAdmission` (**Names** in
+[building](building.md#how-lean-and-lake-differ-from-leans)). It does not find
+`internal.cmdlineSnapshots`, which `lean` sets for a file. Code that branches on
+these options can be judged otherwise than by `lean`. A whole file
+(`--files`) finds `Elab.async` and `internal.cmdlineSnapshots` on, as in `lean`.
+
 Leaner's kernel reaches some judgments by a shorter path than Lean's: for
 example, it does not compare the arguments of a definition's parameter that its
 value and type never use, and unfolds instead. A declaration that Lean's kernel
