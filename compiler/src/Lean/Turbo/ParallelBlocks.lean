@@ -56,9 +56,9 @@ pool; `loadClear` empties a worker's slot. -/
 @[extern "lean_turbo_load_add"] opaque loadAdd (slot add sub : UInt32) : IO Unit
 @[extern "lean_turbo_load_free"] opaque loadFree : IO UInt32
 @[extern "lean_turbo_load_clear"] opaque loadClear (slot : UInt32) : IO Unit
-/-- Whether this thread's elaboration overflowed a heartbeat limit only through recorded charges, noted while the
-checker logs them (`Lean.Turbo.setChargeLog`; `runtime/turbo.c`). A helper forked during that elaboration logs and
-notes as its parent did. -/
+/-- Whether this thread's elaboration overflowed a heartbeat limit only through recorded charges, or a limit overflowed
+in a thread whose log is off (B286), noted while the checker logs them (`Lean.Turbo.setChargeLog`; `runtime/turbo.c`).
+A helper forked during that elaboration logs and notes as its parent did. -/
 @[extern "lean_turbo_overflow_noted"] opaque overflowNoted : BaseIO Bool
 /-- Notes, if the log is on, such an overflow that a helper's block made for this thread's elaboration. -/
 @[extern "lean_turbo_set_overflow_noted"] opaque setOverflowNoted (on : Bool) : BaseIO Unit

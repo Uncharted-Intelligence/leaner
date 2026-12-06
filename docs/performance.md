@@ -153,7 +153,11 @@ no snapshot for later candidates. A trusted header or statement is elaborated
 again in the same way, outside the request as its first elaboration is: the
 request's deadline does not bound it, only `--timeout` does. A block that a
 helper proves (`--block-helpers`) sends the parent its charges and such an
-overflow, and the candidate is then elaborated again. A helper proves a block
+overflow, and the candidate is then elaborated again. In a process that is not
+single-threaded (`--mt-workers`, `--mode inline`, the resident `--mt-worker`),
+a task that a candidate starts on another thread, such as a theorem's proof
+under `Elab.async`, logs no charges there, so any overflow in such a thread
+while a candidate is elaborated has it elaborated again. A helper proves a block
 from the state at its fork, without what the blocks proved since in other
 processes left in Lean's caches, so a limit that such a block nears can
 overflow in one and not in the other: with `--block-helpers`, that verdict can

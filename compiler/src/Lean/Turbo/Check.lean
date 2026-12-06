@@ -256,7 +256,8 @@ private def exceptionText (e : Exception) : IO String :=
   if e.isInterrupt then pure interruptedText else e.toMessageData.toString
 
 /-- Whether, since this thread's log of recorded charges was turned on (`Lean.Turbo.setChargeLog`), a heartbeat limit
-overflowed that the work alone does not reach; it leaves the note and the log as they are (`runtime/turbo.c`). -/
+overflowed that the work alone does not reach, or any limit overflowed in a thread whose log is off, such as a task the
+elaboration started on another thread (B286); it leaves the note and the log as they are (`runtime/turbo.c`). -/
 @[extern "lean_turbo_overflow_noted"] private opaque overflowNoted : BaseIO Bool
 
 private def elaborate (cs : Command.State) (stx : Syntax) (ctx : Parser.InputContext)
@@ -695,7 +696,9 @@ elaborated again. A recorded charge (`Lean.Turbo.charge`: a shared answer charge
 found, a reused snapshot what its elaboration cost, a stuck instance problem skipped what its last attempt cost) stands
 for work the elaboration does not do here, and can be more than doing it would cost: `lean` checks a definitional
 equality again with its caches warm. An elaboration that overflowed a heartbeat limit only because of such charges,
-one its own work does not reach (`Lean.Turbo.noteOverflow`), is made again doing that work, with `elaborate true` in
+one its own work does not reach (`Lean.Turbo.noteOverflow`), or any overflow in a thread whose log of charges is off,
+such as a theorem's proof that `Elab.async` sends to another thread in a process that is not single-threaded, whose
+charges are not logged (B286), is made again doing that work, with `elaborate true` in
 `withoutSharedScope cs` (without the shared scope and the stuck memo; the caller gives it an empty store of candidate
 snapshots, so that it reuses no other candidate's elaboration and makes its snapshots as a first elaboration does),
 and that one decides. That holds for an accepted elaboration too: an overflow that `first`, `try` or

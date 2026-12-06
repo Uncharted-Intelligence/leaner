@@ -691,6 +691,13 @@ LEAN_EXPORT lean_obj_res lean_turbo_set_tactic_base(uint64_t n) { g_turbo_tactic
    can tell whether the work alone reaches the limit. Past `LEAN_TURBO_CHARGE_LOG_MAX` entries, or when the log cannot
    grow, every overflow counts as the charges' doing: the checker then elaborates the candidate again, doing the work,
    which is the safe side. Other threads, and plain `lean`, never turn the log on.
+   A task that the elaboration starts may run on another thread, whose log is off: in a process that is not
+   single-threaded (pool `--mt-workers`, `--mode inline`, a whole file, the resident `--mt-worker`, the trusted contexts
+   the engine prepares on threads), a theorem's proof under `Elab.async`. Its charges are not logged there, so an
+   overflow there cannot be told apart from one the work reaches: a thread whose log is off counts each overflow in the
+   process-wide `g_turbo_unlogged_overflows`, and a thread whose log is on takes every one counted while it is on as an
+   overflow the work alone did not reach (B286). An overflow of an unrelated thread meanwhile then has a candidate
+   elaborated again for nothing; that costs time only.
    Memo answers charge often and little (`library/used_constants.cpp`), so charges made within
    `LEAN_TURBO_CHARGE_SPAN` heartbeats of the first of them, the count never going back in between, share an entry:
    `first` and `last` are the counts before the first and the last of them, `amount` their sum. An overflow counts an
@@ -705,15 +712,25 @@ static _Thread_local uint8_t g_turbo_charge_overflow = 0;
 static _Thread_local lean_turbo_charge_entry * g_turbo_charges = NULL;
 static _Thread_local size_t g_turbo_charges_n = 0;
 static _Thread_local size_t g_turbo_charges_cap = 0;
+static _Atomic uint64_t g_turbo_unlogged_overflows = 0;
+static _Thread_local uint64_t g_turbo_unlogged_seen = 0;
+
+/* Whether, since this thread's log was last turned on, an overflow was noted that the work alone did not reach: in
+   this thread, or in a thread whose log is off. */
+static uint8_t lean_turbo_overflowed(void) {
+  if (g_turbo_charge_overflow) return 1;
+  return g_turbo_charge_on && atomic_load(&g_turbo_unlogged_overflows) != g_turbo_unlogged_seen;
+}
 
 /* Turns this thread's log on (empty) or off, and returns whether, since it was last turned on, an overflow was noted
    that the work alone did not reach. */
 LEAN_EXPORT uint8_t lean_turbo_set_charge_log(uint8_t on) {
-  uint8_t overflowed = g_turbo_charge_overflow;
+  uint8_t overflowed = lean_turbo_overflowed();
   g_turbo_charge_on = on;
   g_turbo_charge_full = 0;
   g_turbo_charge_overflow = 0;
   g_turbo_charges_n = 0;
+  g_turbo_unlogged_seen = atomic_load(&g_turbo_unlogged_overflows);
   if (!on && g_turbo_charges_cap > 65536) {
     free(g_turbo_charges);
     g_turbo_charges = NULL;
@@ -749,9 +766,13 @@ LEAN_EXPORT lean_obj_res lean_turbo_note_charge(uint64_t at, uint64_t amount) {
 }
 
 /* A heartbeat limit `max` overflowed at count `now`, in a scope that began at count `init`: noted if the heartbeats
-   since `init`, without the charges made since then, are within `max`. */
+   since `init`, without the charges made since then, are within `max`. Counted for the threads whose log is on when
+   this thread's is off. */
 LEAN_EXPORT lean_obj_res lean_turbo_note_overflow(uint64_t init, uint64_t now, uint64_t max) {
-  if (!g_turbo_charge_on) return lean_box(0);
+  if (!g_turbo_charge_on) {
+    atomic_fetch_add(&g_turbo_unlogged_overflows, 1);
+    return lean_box(0);
+  }
   uint64_t charged = 0;
   for (size_t i = 0; i < g_turbo_charges_n; i++)
     if (g_turbo_charges[i].last >= init) charged += g_turbo_charges[i].amount;
@@ -761,9 +782,10 @@ LEAN_EXPORT lean_obj_res lean_turbo_note_overflow(uint64_t init, uint64_t now, u
   return lean_box(0);
 }
 
-/* Whether, since this thread's log was last turned on, an overflow was noted that the work alone did not reach. Unlike
-   `lean_turbo_set_charge_log`, it leaves the note and the log as they are. */
-LEAN_EXPORT uint8_t lean_turbo_overflow_noted(void) { return g_turbo_charge_overflow; }
+/* Whether, since this thread's log was last turned on, an overflow was noted that the work alone did not reach (in this
+   thread, or in one whose log is off). Unlike `lean_turbo_set_charge_log`, it leaves the note and the log as they
+   are. */
+LEAN_EXPORT uint8_t lean_turbo_overflow_noted(void) { return lean_turbo_overflowed(); }
 
 /* Notes such an overflow made by another process for this thread's elaboration, a block helper's, if the log is on. */
 LEAN_EXPORT lean_obj_res lean_turbo_set_overflow_noted(uint8_t on) {

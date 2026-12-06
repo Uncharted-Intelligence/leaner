@@ -1247,6 +1247,29 @@ class SpeedFeatures(unittest.TestCase):
             with self.subTest(more=more):
                 self.assertFalse(got["ok"], got)
 
+    def test_an_overflow_in_a_task_on_another_thread_is_the_candidates(self):
+        # In a process that is not single-threaded (`--mt-workers`, `--mode inline`), a candidate that turns
+        # `Elab.async` on, or a trusted header that does, has its theorem's proof elaborated in a task on another
+        # thread, whose log of recorded charges is off: an overflow there through recorded charges only was not noted,
+        # so the candidate was not elaborated again doing the work (see the tests above), and the pool accepted F3's
+        # `fail_if_success` candidate, which `lean` (v4.34.0, v4.35.0) rejects, and rejected the same without
+        # `fail_if_success`, which `lean` accepts (review-c28 D1, B286). Now an overflow in a thread whose log is off
+        # counts, for every elaboration that logs charges meanwhile, as one through recorded charges. The verdicts are
+        # those of `--no-shared-instances`, under which no instance answer is charged.
+        plain = F3_FIS.replace("fail_if_success ", "")
+        on, header = "set_option Elab.async true in\n", F3_DEFS + "set_option Elab.async true\n"
+        rows = [dict(id="fis", header=F3_DEFS, statement="True", target="target", cmd=on + F3_FIS),
+                dict(id="plain", header=F3_DEFS, statement="True", target="target", cmd=on + plain),
+                dict(id="header-fis", header=header, statement="True", target="target", cmd=F3_FIS),
+                dict(id="header-plain", header=header, statement="True", target="target", cmd=plain)]
+        for mode in (("--mode", "pool", "--mt-workers"), ("--mode", "inline")):
+            common = (*mode, "--jobs", "1", "--spares", "0")
+            shared = {r["id"]: r for r in batch(rows, *common)}
+            alone = {r["id"]: r for r in batch(rows, *common, "--no-shared-instances")}
+            for name in ("fis", "plain", "header-fis", "header-plain"):
+                with self.subTest(mode=mode[-1], row=name):
+                    self.assertEqual(shared[name]["ok"], alone[name]["ok"], (shared[name], alone[name]))
+
     def test_an_acceptance_with_no_time_to_elaborate_again_is_undecided(self):
         # An elaboration accepted after overflowing a limit only through recorded charges is made again doing the work
         # (see the tests above), within the request's deadline; with too little time left it was refused as a
