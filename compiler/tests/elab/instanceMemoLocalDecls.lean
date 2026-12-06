@@ -2,8 +2,8 @@ import Lean
 open Lean Meta
 
 /-! In a checked run (a shared instance scope), a run remembers more than Lean's cache does: that an
-instance problem with metavariables got stuck or failed, and that a closed problem, or a closed
-subgoal of an exhausted search, has no instance. Both were keyed by the problem, its local instances
+instance problem with metavariables got stuck or failed, and that a closed subgoal of an exhausted
+search has no instance. Both were keyed by the problem, its local instances
 (their free variables only) and the depth. But the search also reads the declarations of the
 problem's free variables and of the local instances, which can change while the free variables stay:
 a metavariable in one of them is assigned after the attempt (B207), an assignment is undone by
@@ -187,7 +187,8 @@ def memoKeys : MetaM (List String) := do
 
 /-- With every declaration resolved, the memos are made: `Goal3 0` fails, and with it its subgoals
 `Foo' ?α`, whose table key `Foo' _tc.0` stands for a metavariable of the search, and `Foo Nat`; and
-`E Nat ?n` fails. -/
+`E Nat ?n` fails. The failure of `Goal3 0` itself, a problem posed on its own, is Lean's cache's: no
+subgoal is answered with it, as the search for a subgoal costs another amount. -/
 def kept : MetaM (List String) := do
   modify fun s => { s with cache := {} }
   discard <| trySynthInstance (goal ``Goal3)
@@ -214,7 +215,6 @@ run_meta do
         errors := errors.push m!"{name}: a checked run in a registered scope answers {inScope}, Lean's search {lean}"
   finally unregisterSharedSynthInstanceScope scope
   let keys ← checked kept
-  let expected := ["_noInstance Foo Nat", "_noInstance Foo' _tc.0",
-    "_noInstance Goal3 (OfNat.ofNat.{0} Nat 0 (instOfNatNat 0))", "_stuckProblem fun (x_0 : Nat) => E Nat x_0"]
+  let expected := ["_noInstance Foo Nat", "_noInstance Foo' _tc.0", "_stuckProblem fun (x_0 : Nat) => E Nat x_0"]
   unless keys == expected do errors := errors.push m!"a checked run remembers {keys}, expected {expected}"
   unless errors.isEmpty do throwError MessageData.joinSep errors.toList "\n"

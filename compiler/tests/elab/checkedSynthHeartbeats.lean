@@ -79,8 +79,9 @@ elab "check_synth" : tactic => do
     let (plain, checked) ← plainAndChecked clearInstanceCache row
     unless checked.foldl min checked[0]! == plain.foldl min plain[0]! do
       failures := failures.push m!"{name}, new: {plain} heartbeats plain, {checked} checked"
-  -- A problem that failed as a subgoal of an earlier search: a checked run remembers the failure, and is charged what
-  -- finding it took, which is no more than the search a plain run makes.
+  -- A problem whose subgoal failed as a subgoal of an earlier search: `NeedsNoInst Nat` after `Twice Nat`, whose search
+  -- ran into `NoInst ?α` too. A checked run remembers the subgoal's failure, and is charged what finding it took, which
+  -- is no more than the search a plain run makes.
   let afterTwice : MetaM Unit := do
     clearInstanceCache
     discard <| synthInstance? twiceNat
