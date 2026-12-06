@@ -3321,8 +3321,9 @@ class CancellationTests(unittest.TestCase):
         # such signal sent since the request before was written for that explanation, also one that had stopped the
         # request it was sent for. A candidate that signals its own worker, run each time after a request that the
         # client cancels while it runs, was then checked again without end (review-c32 F2: 11 runs over 8 cancels).
-        # Now each signal of the pool's explains one stop at most: `X`'s own stops count, and it is answered undecided
-        # after its third run, as without the cancels.
+        # B311 let each signal of the pool's explain one stop at most; now the worker tells the pool who sent the signals
+        # that stopped it (B316). Either way `X`'s own stops count, and it is answered undecided after its third run, as
+        # without the cancels.
         with tempfile.TemporaryDirectory(prefix="leaner-selfstop-") as directory:
             marks = os.path.join(directory, "marks")
 
@@ -3386,6 +3387,95 @@ class CancellationTests(unittest.TestCase):
         self.assertEqual((verdicts["X"]["ok"], verdicts["X"]["canceled"]), (False, True), verdicts["X"])
         self.assertIn("cancellation signal", " ".join(verdicts["X"]["errors"]), verdicts["X"])
         self.assertEqual(runs, 3, f"X ran {runs} times; its verdict: {verdicts['X']}")
+
+    def test_a_request_that_stops_itself_does_not_use_up_the_excuse_of_the_next_one(self):
+        # The pool's signal for a request that its worker has just answered stops the next one, which the pool checks
+        # again (B302). B311 counted the pool's signals for that, and each stop it excused spent one, in the order the
+        # answers were read: `X`, which signals its own worker and ran right before `R`, spent the signal that had
+        # stopped `R`, whose stop then counted as a stray's, and `R`, which `lean` accepts, was answered undecided
+        # after three such cycles (review-c34 F1). Now the worker tells the pool who sent the signals that stopped it
+        # (B316): `R` is accepted, and `X` is answered undecided after its third run. Set up as the late-cancellation
+        # test above, with `X` before `S`'s place: `big` holds the lane's reader in a write to a client that is not
+        # reading, while the worker answers `a`, stops itself in `X` and begins `R`; the client then cancels `a` and
+        # reads, and the reader's late signal for `a` stops `R`. Where the pool's signals stopped `R` fewer than three
+        # times, the test skips.
+        with tempfile.TemporaryDirectory(prefix="leaner-steal-") as directory:
+            marks = os.path.join(directory, "marks")
+
+            def count(word):
+                try:
+                    with open(marks) as f:
+                        return sum(1 for line in f if line.strip() == word)
+                except FileNotFoundError:
+                    return 0
+
+            def note(word):
+                return (f"IO.FS.withFile (System.FilePath.mk {json.dumps(marks)}) .append fun h => "
+                        f"h.putStrLn \"{word}\"")
+
+            def row(i, cmd):
+                return dict(id=i, target="proof", statement="True", cmd=cmd)
+
+            def big(i):
+                return row(f"big{i}", 'theorem proof : True := by\n  fail "' + "x" * 200000 + f'"\n-- big{i}\n')
+
+            def fast(i):
+                return row(i, f"theorem proof : True := trivial\n-- {i}\n")
+
+            def slow(i):
+                return row(i, f"theorem proof : True := by\n  run_tac (IO.sleep 4000 : IO Unit)\n  trivial\n-- {i}\n")
+
+            x = row("X", f"run_cmd do\n  {note('X')}\n  discard <| IO.Process.output\n"
+                         "    { cmd := \"kill\", args := #[\"-USR1\", toString (← IO.Process.getPID)] }\n"
+                         "theorem proof : True := trivial\n")
+            r = row("R", f"theorem proof : True := by\n  run_tac do\n    {note('R')}\n"
+                         "    for _ in [0:40] do\n      IO.sleep 50\n      Lean.Core.checkSystem \"r\"\n"
+                         f"    {note('Rdone')}\n  trivial\n")
+            verdicts = {}
+            sent = []
+            with Server("--mode", "pool", "--stream", "--jobs", "1", "--spares", "0", "--window", "4") as server:
+                def send(*rows):
+                    for q in rows:
+                        server.send(q)
+                        sent.append(q["id"])
+
+                def read_until(ident):
+                    while ident not in verdicts:
+                        got = server.receive()
+                        verdicts[got["id"]] = got
+
+                send(big(1), fast("a1"), x, r, slow("L1"), *(fast(f"f1.{j}") for j in range(4)))
+                for i in (1, 2, 3):
+                    deadline = time.time() + 30
+                    while count("R") < i:
+                        self.assertLess(time.time(), deadline, f"R did not start its run {i}")
+                        time.sleep(0.05)
+                    time.sleep(0.2)
+                    server.send(dict(op="cancel", id=f"a{i}"))
+                    time.sleep(0.3)
+                    if i < 3:
+                        send(big(i + 1), fast(f"a{i + 1}"))
+                        # Queued before `X` and `R` are queued again, so that `X` runs right before `R` again (B317).
+                        time.sleep(0.5)
+                    read_until(f"a{i}")
+                    if "R" in verdicts:
+                        break
+                    time.sleep(1.0)
+                    if i < 3:
+                        send(slow(f"L{i + 1}"), *(fast(f"f{i + 1}.{j}") for j in range(4)))
+                read_until("R")
+                read_until("X")
+                for ident in sent:
+                    read_until(ident)
+            stops = count("R") - count("Rdone")
+            runs = count("X")
+        if stops < 3:
+            self.skipTest(f"the pool's signals stopped R {stops} times, not three")
+        self.assertTrue(verdicts["R"]["ok"], verdicts["R"])
+        self.assertEqual((verdicts["X"]["ok"], verdicts["X"]["canceled"]), (False, True), verdicts["X"])
+        self.assertEqual(runs, 3, f"X ran {runs} times; its verdict: {verdicts['X']}")
+        # The worker's word on who stopped a check is the pool's alone.
+        self.assertNotIn("stray", verdicts["X"])
 
     def test_a_race_is_won_by_a_proof_not_by_sorry(self):
         # A race took the first alternative with `ok` as its verdict and cancelled the rest. A `sorry` is `ok`, with

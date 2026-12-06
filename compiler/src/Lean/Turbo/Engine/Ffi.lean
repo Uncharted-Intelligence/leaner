@@ -108,6 +108,14 @@ for the previous one may arrive late. -/
 /-- Send a worker the cancellation signal. -/
 @[extern "lean_turbo_signal_cancel"] opaque signalCancel : UInt32 → IO Unit
 
+/-- Make this process the canceller of the workers it forks from now on: their checks tell its cancellation signals
+from any other process's (`cancelStray`). -/
+@[extern "lean_turbo_mark_canceller"] opaque markCanceller : IO Unit
+
+/-- Whether every cancellation signal since the last `cancelReset` came from a process other than the canceller
+(`markCanceller`): a stop that the pool did not ask for. `false` in a process whose forker marked none. -/
+@[extern "lean_turbo_cancel_stray"] opaque cancelStray : IO Bool
+
 /-- The budget a request gives under `key`: a natural number, also when written with a zero fraction, as
 `1500.0`. An absent field or `null` gives none. Anything else is an error, not an absent field: read as absent, it
 leaves the request without the limit its caller set. -/

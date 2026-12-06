@@ -53,6 +53,8 @@ LEAN_EXPORT uint8_t lean_turbo_held(void) { return 0; }
 LEAN_EXPORT uint64_t lean_turbo_time_left_ns(void) { return 0; }
 LEAN_EXPORT lean_obj_res lean_turbo_install_cancel_handler(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_cancel_reset(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
+LEAN_EXPORT lean_obj_res lean_turbo_mark_canceller(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
+LEAN_EXPORT lean_obj_res lean_turbo_cancel_stray(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_signal_cancel(uint32_t pid, lean_obj_arg w) { (void)pid; (void)w; return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo cancellation requires POSIX"))); }
 LEAN_EXPORT lean_obj_res lean_turbo_claims_reset(uint32_t level, lean_obj_arg w) { (void)level; (void)w; return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo parallel blocks require POSIX"))); }
 LEAN_EXPORT lean_obj_res lean_turbo_claim(uint32_t level, uint32_t j, lean_obj_arg w) { (void)level; (void)j; (void)w; return lean_io_result_mk_ok(lean_box(1)); }
@@ -588,7 +590,25 @@ static uint64_t lean_turbo_now_ns(void) {
   return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
-static void lean_turbo_on_cancel(int sig) { (void)sig; g_turbo_cancel = 1; }
+/* The process whose cancellation signals are the pool's own: a pool marks itself (`lean_turbo_mark_canceller`) before
+   it forks its workers, which inherit the mark. A worker tells the pool whether the signals that stopped a check came
+   from it: the pool's signal for a request that its worker had just answered stops the next one, which the pool checks
+   again, while a stop that only another process caused, such as a check whose own code signals its worker, is a
+   stray's (B316). Counting the pool's signals instead let a request that stopped itself use up the excuse of the next
+   request's stop (review-c34 F1). 0, in every other process: every signal is then taken as the canceller's, as is one
+   whose sender is not known (`si_pid` 0). One flag per kind of sender, each only ever set by the handler: two threads
+   of a multi-threaded worker can each take a signal at once. */
+static pid_t g_turbo_canceller = 0;
+static volatile sig_atomic_t g_turbo_cancel_mine = 0;
+static volatile sig_atomic_t g_turbo_cancel_other = 0;
+
+static void lean_turbo_on_cancel(int sig, siginfo_t *info, void *context) {
+  (void)sig; (void)context;
+  pid_t from = info ? info->si_pid : 0;
+  if (g_turbo_canceller == 0 || from == 0 || from == g_turbo_canceller) g_turbo_cancel_mine = 1;
+  else g_turbo_cancel_other = 1;
+  g_turbo_cancel = 1;
+}
 
 /* 0: not interrupted; 1: cancelled by signal; 2: the deadline has passed. */
 /* Work whose outcome is kept for later requests must not be interrupted, or they are handed the
@@ -891,8 +911,8 @@ LEAN_EXPORT lean_obj_res lean_turbo_install_cancel_handler(lean_obj_arg w) {
   (void)w;
   struct sigaction action;
   memset(&action, 0, sizeof(action));
-  action.sa_handler = lean_turbo_on_cancel;
-  action.sa_flags = SA_RESTART;
+  action.sa_sigaction = lean_turbo_on_cancel;
+  action.sa_flags = SA_RESTART | SA_SIGINFO;
   sigemptyset(&action.sa_mask);
   if (sigaction(SIGUSR1, &action, NULL) != 0)
     return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(strerror(errno))));
@@ -909,8 +929,8 @@ static void lean_turbo_own_signals(void) {
   struct sigaction action;
   memset(&action, 0, sizeof(action));
   sigemptyset(&action.sa_mask);
-  action.sa_handler = lean_turbo_on_cancel;
-  action.sa_flags = SA_RESTART;
+  action.sa_sigaction = lean_turbo_on_cancel;
+  action.sa_flags = SA_RESTART | SA_SIGINFO;
   sigaction(SIGUSR1, &action, NULL);
   action.sa_handler = SIG_DFL;
   action.sa_flags = 0;
@@ -926,9 +946,24 @@ static void lean_turbo_own_signals(void) {
 LEAN_EXPORT lean_obj_res lean_turbo_cancel_reset(lean_obj_arg w) {
   (void)w;
   g_turbo_cancel = 0;
+  g_turbo_cancel_mine = 0;
+  g_turbo_cancel_other = 0;
   g_turbo_deadline_hit = 0;
   if (g_turbo_armed) lean_turbo_own_signals();
   return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* Marks the calling process as its forked workers' canceller (see `g_turbo_canceller`). */
+LEAN_EXPORT lean_obj_res lean_turbo_mark_canceller(lean_obj_arg w) {
+  (void)w;
+  g_turbo_canceller = getpid();
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* Whether the cancellations since the last reset all came from processes other than the canceller. */
+LEAN_EXPORT lean_obj_res lean_turbo_cancel_stray(lean_obj_arg w) {
+  (void)w;
+  return lean_io_result_mk_ok(lean_box(g_turbo_cancel_other && !g_turbo_cancel_mine));
 }
 
 LEAN_EXPORT lean_obj_res lean_turbo_signal_cancel(uint32_t pid, lean_obj_arg w) {
