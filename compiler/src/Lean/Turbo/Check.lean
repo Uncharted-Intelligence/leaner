@@ -955,10 +955,16 @@ private unsafe def kernelErrorTextUnsafe (e : Kernel.Exception) : String :=
 and a recursion depth of 1000. -/
 def ownLimits : KernelLimits := { maxHeartbeats := 0, maxRecDepth := 1000 }
 
+/-- The kernel limits `lean` replays a declaration under that no `addDecl` checked where it was added: what a
+realization adds, such as a definition's equation lemmas (`Lean.Environment.realizeConst`), and what
+`Lean.Environment.replay` adds, both `addDeclCore 0 0`. No heartbeat limit, and no recursion limit but the stack's
+(B343). -/
+def replayLimits : KernelLimits := { maxHeartbeats := 0, maxRecDepth := 0 }
+
 /-- The kernel limits `lean` checks the declaration `n` of `env` under: those recorded where it was added
-(`kernelLimitsExt`), else `ownLimits`, as for one that a realization or another branch added. -/
+(`kernelLimitsExt`), else `replayLimits`, as for one that a realization or another branch added. -/
 private def limitsIn (env : Environment) (n : Name) : KernelLimits :=
-  ((kernelLimitsExt.getState env).find? n).getD ownLimits
+  ((kernelLimitsExt.getState env).find? n).getD replayLimits
 
 /-- The kernel limits the options `opts` set, as `lean` hands them to the kernel (`Lean.addDecl`). -/
 private def limitsOf (opts : Options) : KernelLimits :=
@@ -1067,7 +1073,7 @@ constant of each name: an environment's, or an exported file's. An inductive blo
 constructors and recursors the kernel makes: they must be `find?`'s, as Lean's replay requires
 (`checkPostponedConstructors`, `checkPostponedRecursors`). -/
 private def replayFrom (base : Environment) (find? : Name → Option ConstantInfo) (names : Array Name) (rl := false)
-    (limits : Name → KernelLimits := fun _ => ownLimits) : Except String Environment := do
+    (limits : Name → KernelLimits := fun _ => replayLimits) : Except String Environment := do
   let inputs ← names.mapM fun n => do
     let some ci := find? n | throw s!"missing declaration `{n}`"
     return (ci, ← kernelInput rl find? ci)
@@ -1101,16 +1107,17 @@ here before, and with them every candidate declaration their constructors and re
 (`addDeclCore 0 0`), so a declaration `lean`'s kernel rejects for its limits passed once an inductive type named it
 (B340). -/
 private def replayAllFrom (base : Environment) (find? : Name → Option ConstantInfo) (names : Array Name)
-    (rl := false) (limits : Name → KernelLimits := fun _ => ownLimits) : IO Environment :=
+    (rl := false) (limits : Name → KernelLimits := fun _ => replayLimits) : IO Environment :=
   IO.ofExcept <| replayFrom base find? names rl limits
 
 private def replayAll (base env : Environment) (names : Array Name) (rl := false) : IO Environment :=
   replayAllFrom base (fun n => env.find? n <|> env.toKernelEnv.find? n) names rl (limitsIn env)
 
 /-- Kernel-check the constants `find?` gives for `names` onto `base`, inductive types included, each under the
-limits `limits` gives for it. Returns the environment the kernel built, or why it refused. -/
+limits `limits` gives for it: by default `replayLimits`, as Lean's replay checks them, for constants whose limits are
+not known, such as an exported file's. Returns the environment the kernel built, or why it refused. -/
 def replayConstants (base : Environment) (find? : Name → Option ConstantInfo) (names : Array Name) (rl := false)
-    (limits : Name → KernelLimits := fun _ => ownLimits) : IO (Except String Environment) := do
+    (limits : Name → KernelLimits := fun _ => replayLimits) : IO (Except String Environment) := do
   try return .ok (← replayAllFrom base find? names rl limits) catch e => return .error (toString e)
 
 /-- Kernel-check every declaration `env` holds beyond `base`, inductive types included, whatever

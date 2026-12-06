@@ -794,6 +794,28 @@ class SpeedFeatures(unittest.TestCase):
             self.assertTrue(got[0]["ok"], got)
             self.assertEqual(len(list(statements.iterdir())), 1)
 
+    def test_the_export_replay_and_the_kernel_bench_keep_the_checks_verdict(self):
+        # A definition 20,000 `Nat.succ`s deep, checked under the `maxRecDepth 100000` the candidate sets, as `lean`
+        # checks it, passed the check, but the replay of its export and `--kernel-bench`'s second replay gave the
+        # kernel a recursion depth of 1000, whatever `lean` gave it, and refused it (B343). They replay as Lean's
+        # replay does, with no heartbeat limit and no recursion limit, and so does the replay's check that the target
+        # proves the statement, which checks the target's proof again.
+        succs = ('open Lean in\nelab "succs%" n:num : term => do\n'
+                 "  let mut e : Expr := mkConst ``Nat.zero\n"
+                 "  for _ in [0:n.getNat] do\n    e := mkApp (mkConst ``Nat.succ) e\n  return e\n"
+                 "set_option maxRecDepth 100000 in\nnoncomputable def f : Nat := succs% 20000\n")
+        rows = [request("definition", succs + "theorem proof : True := trivial"),
+                request("proof", succs + "set_option maxRecDepth 100000 in\n"
+                        "theorem proof : True := by\n  have : f = succs% 20000 := rfl\n  trivial")]
+        with tempfile.TemporaryDirectory(prefix="leaner-export-") as directory:
+            got = batch(rows, "--mode", "pool", "--export-terms", directory)
+            self.assertEqual([r["ok"] for r in got], [True, True], got)
+            replayed = batch([], "--mode", "replay", "--export-terms", directory)
+            self.assertEqual(len(replayed), 2, replayed)
+            self.assertTrue(all(r["rejected"] == 0 and r["checked"] > 0 for r in replayed), replayed)
+        got = batch(rows, "--mode", "pool", "--kernel-bench")
+        self.assertEqual([r["ok"] for r in got], [True, True], got)
+
     def test_batch_metadata_and_diagnostics(self):
         header = '''run_cmd do
   if (← Lean.Elab.getInfoState).enabled then

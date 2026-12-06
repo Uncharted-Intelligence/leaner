@@ -18,6 +18,12 @@ def request(cmd="theorem t : True := by trivial", statement="True", **extra):
     return dict(id="test", cmd=cmd, target="t", statement=statement, **extra)
 
 
+# An elaborator for a chain of `n` `Nat.succ`s, which makes a deep term at once.
+SUCCS = ('open Lean in\nelab "succs%" n:num : term => do\n'
+         "  let mut e : Expr := mkConst ``Nat.zero\n"
+         "  for _ in [0:n.getNat] do\n    e := mkApp (mkConst ``Nat.succ) e\n  return e\n")
+
+
 class Resident:
     def __init__(self, *args):
         self.proc = subprocess.Popen(
@@ -266,6 +272,21 @@ class BatchTests(unittest.TestCase):
                 for m in range(high - 2, high + 2):
                     with self.subTest(form=name, maxRecDepth=m, least=high):
                         self.check(request(form(m), statement), m >= high)
+
+    def test_the_kernel_checks_what_lean_adds_on_demand_under_the_limits_lean_gives_it(self):
+        # `lean` replays what a realization adds, such as a definition's equation lemmas, with no heartbeat limit and
+        # no recursion limit (`addDeclCore 0 0`), but the checker gave it a recursion depth of 1000: `f.eq_def` for a
+        # definition 20,000 `Nat.succ`s deep, which `lean` (and stock Lean v4.33.0 to v4.35.0) accepts, was rejected
+        # with "(kernel) deep recursion detected" (B343).
+        cmd = (SUCCS + "set_option maxRecDepth 100000 in\nnoncomputable def f : Nat := succs% 20000\n"
+               "set_option maxRecDepth 100000 in\ntheorem t : True := by\n  have := f.eq_def\n  trivial")
+        with tempfile.TemporaryDirectory(prefix="leaner-kernel-realization-") as directory:
+            path = os.path.join(directory, "Kernel.lean")
+            Path(path).write_text("import Lean\n" + cmd + "\n")
+            got = subprocess.run([LEAN, "-DautoImplicit=false", "-DrelaxedAutoImplicit=false", path],
+                                 capture_output=True, text=True, timeout=120, env=ENV)
+            self.assertEqual(got.returncode, 0, got.stdout)
+        self.check(request(cmd), True)
 
     def test_the_kernel_checks_a_declaration_under_the_heartbeats_lean_gives_it(self):
         # The checker's kernel check of a candidate's declarations had no heartbeat limit: `decide +kernel` on a sum

@@ -211,7 +211,9 @@ def replayFile (base : Environment) (path : String) (rl := false) : IO ReplayRes
       let value := actual.value.instantiateLevelParams actual.levelParams inst
       let boundName := target.appendAfter "_turbo_replay_bound"
       let bound : Declaration := .thmDecl { name := boundName, levelParams := params, type := expected, value }
-      match kernelAdd env bound with
+      -- Under the limits the constants were replayed under (`replayLimits`): the value is the target's, which
+      -- passed there.
+      match env.addDeclCore 0 0 bound none with
       | .error _ => badN := badN + 1
       | .ok checked =>
         if rl then
@@ -243,7 +245,8 @@ def checkAgainst (cmdState : Command.State) (src : String) (_fileName : String :
       declared.set (names.any fun name => (env.find? name).any (· matches .axiomInfo _))
       if kernelBench then
         let start ← IO.monoNanosNow
-        -- The checker's own replay, a second time: it takes every kind of declaration the first took.
+        -- The checker's own replay, a second time: it takes every kind of declaration the first took, under Lean's
+        -- replay limits (`replayLimits`), which take what passed under the limits `lean` gave each.
         if let .error e ← Lean.Turbo.replayConstants cmdState.env env.find? names strict then throw <| IO.userError e
         kernelUs.set (((← IO.monoNanosNow) - start) / 1000)
         for name in names do
