@@ -1770,7 +1770,8 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     -- A race member's verdict. The first to pass, `ok` without `sorry` (what `leaner check` counts as
     -- correct), is the race's verdict and cancels the rest: a `sorry` is quick and would otherwise beat
     -- every proof that takes longer. When none passes, the verdict is that of the first alternative, in the
-    -- order given, that was `ok` only with `sorry`, and otherwise the failures.
+    -- order given, that was `ok` only with `sorry`, and otherwise the failures; either is undecided
+    -- (`timeout`) when an alternative was.
     let emitRace : Nat → Nat → String → Option Json → Bool → IO Unit := fun g k text verdict? conclusive => do
       let flag := fun name => (verdict?.bind fun j => (j.getObjValAs? Bool name).toOption).getD false
       let ok := flag "ok"
@@ -1796,7 +1797,13 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
             { grp with failures := grp.failures.push s!"alternative {pos}: {error}" }
         set (gs.set g grp)
         if grp.pending != 0 then return (none, #[])
-        if let some (_, line) := grp.fallback then return (some line, #[])
+        -- An alternative that passed only with `sorry` gives its verdict, undecided when another alternative was: that
+        -- one might have passed (review-c29 D1, B295).
+        if let some (_, line) := grp.fallback then
+          let line := if !grp.undecided then line else match Json.parse line with
+            | .ok j => (j.setObjVal! "timeout" (.bool true)).compress
+            | .error _ => line
+          return (some line, #[])
         let line := (Json.mkObj [("id", .str grp.id), ("ok", .bool false), ("ms", .num 0),
           ("alternative", .null), ("alternatives", .num grp.members.size), ("used_sorry", .bool false),
           ("errors", .arr (grp.failures.map .str)), ("warnings", .arr #[]), ("decls", .arr #[]),

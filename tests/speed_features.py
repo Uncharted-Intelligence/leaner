@@ -3112,18 +3112,27 @@ class CancellationTests(unittest.TestCase):
 
     def test_a_race_with_an_undecided_alternative_is_undecided(self):
         # When no alternative of a race passed, its verdict said `timeout: false` even when one of them was stopped by
-        # its deadline: an undecided race was reported as a conclusive failure (review-c28 D4, B289). The second
-        # alternative here is stopped by the race's deadline.
+        # its deadline: an undecided race was reported as a conclusive failure (review-c28 D4, B289), and a race whose
+        # verdict is an alternative that passed only with `sorry` still says so (review-c29 D1, B295), though the
+        # undecided one might have passed. The second alternative here is stopped by the race's deadline.
         slow = ("theorem proof : True := by\n  run_tac do\n    for _ in [0:200] do\n      IO.sleep 50\n"
                 "      Lean.Core.checkSystem \"race\"\n  trivial")
         with Server("--mode", "pool", "--stream", "--spares", "0", "--jobs", "2") as server:
             server.send(dict(id="race", op="race", target="proof", statement="True", deadline_ms=500,
                              alternatives=["theorem proof : True := by exact False.elim", slow]))
             got = server.receive()
-        self.assertEqual(got["id"], "race", got)
-        self.assertFalse(got["ok"], got)
-        self.assertTrue(got["timeout"], got)
-        self.assertEqual(len(got["errors"]), 2, got)
+            server.send(dict(id="fallback", op="race", target="proof", statement="True", deadline_ms=500,
+                             alternatives=["theorem proof : True := by sorry", slow]))
+            fallback = server.receive()
+        with self.subTest("failures"):
+            self.assertEqual(got["id"], "race", got)
+            self.assertFalse(got["ok"], got)
+            self.assertTrue(got["timeout"], got)
+            self.assertEqual(len(got["errors"]), 2, got)
+        with self.subTest("sorry"):
+            self.assertEqual((fallback["id"], fallback["ok"], fallback["used_sorry"], fallback["alternative"]),
+                             ("fallback", True, True, 0), fallback)
+            self.assertTrue(fallback["timeout"], fallback)
 
     def test_a_race_is_won_by_a_proof_not_by_sorry(self):
         # A race took the first alternative with `ok` as its verdict and cancelled the rest. A `sorry` is `ok`, with
