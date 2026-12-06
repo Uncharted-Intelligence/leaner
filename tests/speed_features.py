@@ -698,6 +698,30 @@ class SpeedFeatures(unittest.TestCase):
         self.assertEqual(log.count(" died; spare "), 2, log)
         self.assertNotIn("repeated an answered one", log)
 
+    def test_a_streamed_repeat_counts_as_served_only_once_it_has_the_verdict(self):
+        # A repeat of a request being checked waits for its verdict, and the pool counted it as one that "repeated an
+        # answered one and got its verdict" when it began to wait. A verdict that a deadline stopped is not kept, and
+        # the repeat is then checked itself: the count said the stream had saved a check that it made (review-c29 X2).
+        slow = "theorem proof : True := by\n  run_tac (IO.sleep 1500 : IO Unit)\n  trivial"
+
+        def stream(rows):
+            with tempfile.TemporaryDirectory(prefix="leaner-batch-") as scratch:
+                p = subprocess.run([LEAN, "-j2", "--turbo", "--imports", "Lean", "--mode", "pool", "--stream",
+                                    "--jobs", "1", "--spares", "0", "--scratch", scratch],
+                                   input="".join(json.dumps(r) + "\n" for r in rows), text=True,
+                                   capture_output=True, timeout=60, env=dict(os.environ, LEAN_NUM_THREADS="2"))
+            self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+            return {r["id"]: r for r in map(json.loads, p.stdout.splitlines())}, p.stderr
+
+        got, log = stream([request("tight", slow, deadline_ms=300), request("free", slow)])
+        self.assertTrue(got["tight"].get("timeout"), got)
+        self.assertTrue(got["free"]["ok"], got)
+        self.assertNotIn("repeated an answered one", log)
+        # A repeat that does get the verdict is counted.
+        got, log = stream([request("first", slow), request("again", slow)])
+        self.assertTrue(got["first"]["ok"] and got["again"]["ok"], got)
+        self.assertIn("1 streamed requests repeated an answered one and got its verdict", log)
+
     def test_fork_mode_answers_for_a_child_that_died(self):
         # The child of a request writes its verdict to a file named for the request's id. One that dies writes
         # none, and the file an earlier request of that id had left was read for it: a proof of `False` came

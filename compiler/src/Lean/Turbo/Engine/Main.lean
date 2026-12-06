@@ -1651,7 +1651,9 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
             say (withId text r.id)
             doneRef.atomically do modify (·.insert k)
             reqsRef.modify (·.set k { id := "", cmd := "" })
-          | some none => streamHits.modify (· + 1)
+          -- Counted once it has that verdict (`emitLine`): one that a deadline stopped is not kept, and the repeat
+          -- is then checked itself (B299).
+          | some none => pure ()
           | none => feed k (homeOf r)
         inputEnded.set true
         try tickets.close catch _ => pure ()
@@ -1751,11 +1753,18 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
         | .ok _ => if let some q := queues[homeOf (all.get! d) % homes]? then discard <| q.send d
         | .error _ => requeue #[d]
       let dups := (dupsOf.getD k #[]) ++ streamed
-      -- A repeat cancelled while it waited is answered as cancelled, as a queued request is.
+      -- A repeat cancelled while it waited is answered as cancelled, as a queued request is. A streamed repeat that
+      -- gets the verdict is counted here, not when it began to wait (B299).
       let mut lines := #[]
+      let mut served := 0
       for d in dups do
         let id := (all.get! d).id
-        lines := lines.push (if ← isDropped d then failJson id "canceled" (canceled := true) else withId text id)
+        if ← isDropped d then
+          lines := lines.push (failJson id "canceled" (canceled := true))
+        else
+          lines := lines.push (withId text id)
+          if streamed.contains d then served := served + 1
+      if served > 0 then streamHits.modify (· + served)
       outLock.atomically do
         try
           let h ← IO.getStdout
