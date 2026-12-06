@@ -170,7 +170,12 @@ failed, what applying a lemma to a term came to, and the constants that unfold
 (`--no-shared-instances` turns these memos off too). A repeat is charged
 what the attempt it repeats took, as `lean` makes the attempt again, and where
 the attempt checks the limit as it goes, the limit is checked right after the
-charge. A failure remembered, or a unification answered from an earlier
+charge. Looking for a repeat or an earlier search's answer, keeping an attempt
+or a search's outcome, and the notes an instance search makes of what it read
+are not charged, so a candidate's work that no memo or shared answer replaces
+costs about what it costs without shared instances: not exactly, as an object a
+memo holds is copied where it would otherwise be changed in place. A failure
+remembered, or a unification answered from an earlier
 candidate's, inside a larger unification took what it took while that
 unification's cache of settled checks was warm, which `lean` empties only when
 a unification starts at the top level, so a repeat can be charged much less

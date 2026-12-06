@@ -67,6 +67,16 @@ lookups and stores of the sharing machinery run on every comparison and instance
   IO.setNumHeartbeats start
   return a
 
+/-- `withoutHeartbeats` for a lookup or store in a monad that can throw, which it does not: without `try … finally`,
+whose finalizer returns an object after the count is set back, so the lookup costs nothing, where `withoutHeartbeats`
+costs that object. Should `x` throw after all, the heartbeats it took stay counted. -/
+@[inline] def withoutHeartbeatsNoThrow {m : Type → Type} {α : Type} [Monad m] [MonadLiftT BaseIO m] (x : m α) :
+    m α := do
+  let start ← (IO.getNumHeartbeats : BaseIO Nat)
+  let a ← x
+  (IO.setNumHeartbeats start : BaseIO Unit)
+  return a
+
 @[extern "lean_turbo_expr_scope_fvars"]
 private opaque collectScopeFVars (e : @& Expr) (acc : Array FVarId) : Array FVarId
 
