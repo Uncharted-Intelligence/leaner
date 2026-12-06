@@ -55,8 +55,9 @@ product: the hints given to the tactic are the products needed. `runLinarith` no
 facts without it, and runs it on the branch's facts only when they do not refute. The second attempt is Mathlib's
 run exactly: the same preprocessor on the same list, with the failed attempt rolled back and its heartbeats given
 back, so the budget is the one it has today. A refutation without the products is a refutation with them, since
-the facts only grow, and the certificate found is the same one (the products had zero coefficients): over the 88
-accepted CI proofs the 1,821 exported declarations are equal either way. On one binary the 180 CI proofs execute
+the facts only grow, and the certificate found is the same one (the products had zero coefficients): the 45 proofs
+of the benchmark corpus that use `linarith` export the same declarations, proofs included, either way. On one
+binary the 180 CI proofs execute
 5.8% fewer instructions (333.9 → 314.5 G) and take 4.7% less time (23.06 → 21.98 s), with the same verdicts and
 error messages; the 400 Mathlib proofs and the six slow requests are unchanged (+0.2%, −0.4%).
 `LEANER_DISABLE_LINARITH_LAZY_PRODUCTS=1` forms the products first, as Mathlib does.
@@ -254,8 +255,12 @@ axioms checked: a stale result can lose a proof, not accept a wrong one.
   pattern is negated, when the sum or the scaling applies its lemma otherwise, and when an atom is reported at
   another place.
 - The proof terms are the same. `tests/linarith_overlay.py` exports an accepted proof with and without the
-  overlay, the products formed first, and compares the declarations; over the 88 accepted CI proofs, all 1,821
-  exported declarations are equal as terms with and without the overlay, and with its products deferred too.
+  overlay, the products formed first, and compares the declarations, theorems' proofs included
+  (`tests/same_exported_terms.lean`); so do the 45 proofs of `benchmark/mathlib-10000.jsonl.gz` that use
+  `linarith`, with the products formed first and deferred. An earlier comparison left theorems' proofs out, and
+  missed that the final `Eq.mp` took the certificate's comparison where Mathlib takes the side of the rewrite's
+  proof, whose sum is `ring`'s and can carry another instance of `+`: 43 of those 45 proofs differed in that term
+  until it was fixed.
 - With `LEANER_SHADOW_LINARITH=FILE` every application built by pattern and every remembered result is also
   computed and compared, every certificate is also found over all hypotheses, every form found again is also
   parsed, and every `nlinarith` run writes whether it refuted `without` or `with` its products and how many facts

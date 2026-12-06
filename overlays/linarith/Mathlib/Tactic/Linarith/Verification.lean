@@ -232,19 +232,24 @@ def proveEqZeroUsing (tac : TacticM Unit) (e : Expr) : MetaM Expr := do
 
 /-! #### The main method -/
 
-/-- `(← g.rewrite e heq).eqProof` and `eNew`: the proof `congrArg (fun _a => e[_a]) heq` of `e = e[rhs]`, with the
-occurrences of `heq`'s left side abstracted as `kabstract` abstracts them, without the checks a user's `rewrite`
-needs: the motive `fun _a => _a R 0` is type correct and does not depend on `_a`, the equation has no metavariables
-to postpone, and the search for metavariables in its proof, `ring`'s whole term, is spared. -/
-def rewriteProof (g : MVarId) (e heq : Expr) : MetaM (Expr × Expr) := g.withContext do
+/-- `(← g.rewrite e heq).eqProof`, the two sides of its type, and `eNew`: the proof `congrArg (fun _a => e[_a]) heq`
+of `e[lhs] = e[rhs]`, with the occurrences of `heq`'s left side abstracted as `rewrite` abstracts them (`kabstract`
+under `Rewrite.Config`'s transparency), without the checks a user's `rewrite` needs: the motive `fun _a => _a R 0` is
+type correct and does not depend on `_a`, the equation has no metavariables to postpone, and the search for
+metavariables in its proof, `ring`'s whole term, is spared. The left side is `e` with `lhs` in the place of the
+occurrences, which can differ from `e` in its instances (`ring` builds `lhs` from its own); it is the side that
+`mkAppM` reads off the proof's type. -/
+def rewriteProof (g : MVarId) (e heq : Expr) : MetaM (Expr × Expr × Expr) := g.withContext do
   let some (α, lhs, rhs) ← matchEq? (← instantiateMVars (← inferType heq)) | throwError "linarith: not an equation"
   let e ← instantiateMVars e
-  let eAbst ← kabstract e lhs
+  let eAbst ← withConfig (fun oldConfig => { ({} : Rewrite.Config), oldConfig with }) <| kabstract e lhs
   unless eAbst.hasLooseBVars do throwError "linarith: the sum is not in its comparison"
+  let eNew ← instantiateMVars (eAbst.instantiate1 rhs)
+  let eNew ← if rhs.hasBinderNameHint then eNew.resolveBinderNameHint else pure eNew
   let eType ← inferType e
   let motive := Lean.mkLambda `_a BinderInfo.default α eAbst
   let proof := mkApp6 (.const ``congrArg [← getLevel α, ← getLevel eType]) α eType lhs rhs motive heq
-  return (proof, ← instantiateMVars (eAbst.instantiate1 rhs))
+  return (proof, ← instantiateMVars (eAbst.instantiate1 lhs), eNew)
 
 /--
 `proveFalseByLinarith` is the main workhorse of `linarith`.
@@ -327,9 +332,10 @@ def proveFalseByLinarith (transparency : TransparencyMode) (oracle : Certificate
       let pf ← detailTrace "Linarith.lt_irrefl" do
         -- this is a contradiction.
         let pftp ← inferType sm_lt_zero
-        let (nep, eNew) ← rewriteProof g pftp sm_eq_zero
-        -- `mkAppM ``Eq.mp #[nep, sm_lt_zero]`: the two propositions are the sides of `nep`.
-        let pf' := mkApp4 (.const ``Eq.mp [levelZero]) pftp eNew nep sm_lt_zero
+        let (nep, eOld, eNew) ← rewriteProof g pftp sm_eq_zero
+        -- `mkAppM ``Eq.mp #[nep, sm_lt_zero]`: the two propositions are the sides of `nep`'s type, which `mkAppM`
+        -- takes from it; the left one is `pftp` only up to instances.
+        let pf' := mkApp4 (.const ``Eq.mp [levelZero]) eOld eNew nep sm_lt_zero
         mkAppM ``Linarith.lt_irrefl #[pf']
       return (pf, idxs)
 where
