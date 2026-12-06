@@ -898,10 +898,24 @@ private unsafe def kernelErrorTextUnsafe (e : Kernel.Exception) : String :=
 /-- The kernel's own words, for the verdict's error. -/
 @[implemented_by kernelErrorTextUnsafe] private opaque kernelErrorText (e : Kernel.Exception) : String
 
-/-- A kernel check stopped by a cancellation or a deadline fails as `interruptedText`, which `markInterrupted`
-replaces by what stopped it: the kernel found nothing wrong with the declaration. -/
-private def kernelAdd (env : Environment) (d : Declaration) : Except String Environment :=
-  (env.addDeclCore 0 1000 d none).mapError fun
+/-- The kernel limits of a declaration the checker makes itself, such as the binding check's: no heartbeat limit,
+and a recursion depth of 1000. -/
+def ownLimits : KernelLimits := { maxHeartbeats := 0, maxRecDepth := 1000 }
+
+/-- The kernel limits `lean` checks the declaration `n` of `env` under: those recorded where it was added
+(`kernelLimitsExt`), else `ownLimits`, as for one that a realization or another branch added. -/
+private def limitsIn (env : Environment) (n : Name) : KernelLimits :=
+  ((kernelLimitsExt.getState env).find? n).getD ownLimits
+
+/-- The kernel limits the options `opts` set, as `lean` hands them to the kernel (`Lean.addDecl`). -/
+private def limitsOf (opts : Options) : KernelLimits :=
+  { maxHeartbeats := Core.getMaxHeartbeats opts, maxRecDepth := maxRecDepth.get opts }
+
+/-- Kernel-checks `d` onto `env` under `limits`' recursion depth, which `lean` gives the declaration (B330). A kernel
+check stopped by a cancellation or a deadline fails as `interruptedText`, which `markInterrupted` replaces by what
+stopped it: the kernel found nothing wrong with the declaration. -/
+private def kernelAdd (env : Environment) (d : Declaration) (limits := ownLimits) : Except String Environment :=
+  (env.addDeclCore 0 limits.maxRecDepth.toUSize d none).mapError fun
     | .interrupted => interruptedText
     | e => s!"kernel rejected `{d.getNames}`: {kernelErrorText e}"
 
@@ -969,14 +983,15 @@ private def replayOrder (cis : Array ConstantInfo) (node : Array Nat) (index : S
   return ready
 
 /-- Reconstruct an environment using only kernel-checked candidate declarations, each checked once and after
-the declarations it depends on. `find?` gives the constant of each name: an environment's, or an exported file's. -/
-private def replayFrom (base : Environment) (find? : Name → Option ConstantInfo) (names : Array Name) (rl := false) :
-    Except String Environment := do
+the declarations it depends on, under the limits `limits` gives for its name (a block's first). `find?` gives the
+constant of each name: an environment's, or an exported file's. -/
+private def replayFrom (base : Environment) (find? : Name → Option ConstantInfo) (names : Array Name) (rl := false)
+    (limits : Name → KernelLimits := fun _ => ownLimits) : Except String Environment := do
   let inputs ← names.mapM fun n => do
     let some ci := find? n | throw s!"missing declaration `{n}`"
     return (ci, ← kernelInput rl find? ci)
   -- Most proofs add one declaration and need no dependency graph.
-  if inputs.size ≤ 1 then return ← inputs.foldlM (fun cur (_, _, d) => kernelAdd cur d) base
+  if inputs.size ≤ 1 then return ← inputs.foldlM (fun cur (_, first, d) => kernelAdd cur d (limits first)) base
   let mut position := Std.HashMap.emptyWithCapacity names.size
   for i in [:names.size] do position := position.insert names[i]! i
   let node ← inputs.mapM fun (ci, first, _) => match position[first]? with
@@ -985,42 +1000,60 @@ private def replayFrom (base : Environment) (find? : Name → Option ConstantInf
   let mut index := Std.HashMap.emptyWithCapacity names.size
   for i in [:names.size] do index := index.insert names[i]! node[i]!
   let order ← replayOrder (inputs.map (·.1)) node index
-  order.foldlM (fun cur i => kernelAdd cur inputs[i]!.2.2) base
+  order.foldlM (fun cur i => kernelAdd cur inputs[i]!.2.2 (limits inputs[i]!.2.1)) base
 
 private def replay (base env : Environment) (names : Array Name) (rl := false) : Except String Environment :=
-  replayFrom base (fun n => env.find? n <|> env.toKernelEnv.find? n) names rl
+  replayFrom base (fun n => env.find? n <|> env.toKernelEnv.find? n) names rl (limitsIn env)
+
+/-- An inductive type, a constructor or a recursor, which the kernel checks as part of an inductive declaration. -/
+private def inInductiveDecl : ConstantInfo → Bool
+  | .inductInfo _ | .ctorInfo _ | .recInfo _ => true
+  | _ => false
 
 set_option linter.deprecated false in
 private def replayAllFrom (base : Environment) (find? : Name → Option ConstantInfo) (names : Array Name)
-    (rl := false) : IO Environment := do
+    (rl := false) (limits : Name → KernelLimits := fun _ => ownLimits) : IO Environment := do
   if !(names.any fun n => (find? n).any fun ci => ci matches .inductInfo _) then
-    return ← IO.ofExcept <| replayFrom base find? names rl
+    return ← IO.ofExcept <| replayFrom base find? names rl limits
   let mut constants : Std.HashMap Name ConstantInfo := {}
   for n in names do
     let some ci := find? n | throw <| IO.userError s!"missing declaration `{n}`"
     if rl && (ci matches .axiomInfo _) then
       throw <| IO.userError s!"unsupported axiom declaration `{n}`"
     constants := constants.insert n ci
-  let checked ← base.replay constants
+  -- Upstream replay checks the inductive types, with their constructors and recursors and what these name among
+  -- `names`, under no kernel limits; the rest goes through `replayFrom`, each declaration under the limits `lean`
+  -- checks it under (B330).
+  let mut inductives : Std.HashSet Name := {}
+  let mut todo := names.filter fun n => constants[n]?.any inInductiveDecl
+  while !todo.isEmpty do
+    let n := todo.back!
+    todo := todo.pop
+    unless inductives.contains n do
+      inductives := inductives.insert n
+      if let some ci := constants[n]? then
+        for m in ci.getUsedConstantsAsSet do
+          if constants.contains m then todo := todo.push m
+  let checked ← base.replay (constants.filter fun n _ => inductives.contains n)
   -- Upstream replay omits unsafe and partial definitions; this path checks every input, so they go through
   -- the kernel here. Query `toKernelEnv` because `ofKernelEnv` on Lean < 4.35 does not populate `asyncConsts`.
   let remaining := names.filter fun n => !checked.toKernelEnv.constants.contains n
-  return ← IO.ofExcept <| replayFrom checked find? remaining rl
+  return ← IO.ofExcept <| replayFrom checked find? remaining rl limits
 
 private def replayAll (base env : Environment) (names : Array Name) (rl := false) : IO Environment :=
-  replayAllFrom base (fun n => env.find? n <|> env.toKernelEnv.find? n) names rl
+  replayAllFrom base (fun n => env.find? n <|> env.toKernelEnv.find? n) names rl (limitsIn env)
 
-/-- Kernel-check the constants `find?` gives for `names` onto `base`, inductive types included. Returns the
-environment the kernel built, or why it refused. -/
-def replayConstants (base : Environment) (find? : Name → Option ConstantInfo) (names : Array Name) (rl := false) :
-    IO (Except String Environment) := do
-  try return .ok (← replayAllFrom base find? names rl) catch e => return .error (toString e)
+/-- Kernel-check the constants `find?` gives for `names` onto `base`, inductive types included, each under the
+limits `limits` gives for it. Returns the environment the kernel built, or why it refused. -/
+def replayConstants (base : Environment) (find? : Name → Option ConstantInfo) (names : Array Name) (rl := false)
+    (limits : Name → KernelLimits := fun _ => ownLimits) : IO (Except String Environment) := do
+  try return .ok (← replayAllFrom base find? names rl limits) catch e => return .error (toString e)
 
 /-- Kernel-check every declaration `env` holds beyond `base`, inductive types included, whatever
-options were in force when they were added. Returns the environment the kernel built, or why it
-refused. -/
+options were in force when they were added, under the kernel limits `lean` checks each under (`limitsIn`).
+Returns the environment the kernel built, or why it refused. -/
 def replayAdded (base env : Environment) (rl := false) : IO (Except String Environment) :=
-  replayConstants base (fun n => env.find? n <|> env.toKernelEnv.find? n) (addedNames base env) rl
+  replayConstants base (fun n => env.find? n <|> env.toKernelEnv.find? n) (addedNames base env) rl (limitsIn env)
 
 /-- Elaborate a statement the way a theorem header is elaborated: the binders of a leading `∀`
 are introduced with `elabBinders`, and pending instance problems are solved before the binders
@@ -1423,10 +1456,11 @@ private def validateProof (prepared : PreparedTheorem) (env : Environment) (valu
   if env.contains prepared.target then throw "proof elaboration must not register the target"
   let names := addedNames prepared.checked env
   let checked ← replay prepared.checked env names prepared.rl
-  -- The target type comes only from preparation. This is its sole kernel addition.
+  -- The target type comes only from preparation. This is its sole kernel addition, under the limits of the scope
+  -- the proof was elaborated in, where `lean` checks a theorem stated there (B330).
   let checked ← kernelAdd checked (.thmDecl {
     name := prepared.target, levelParams := prepared.expected.mentioned.levelParams,
-    type := prepared.expected.mentioned.type, value })
+    type := prepared.expected.mentioned.type, value }) (limitsOf prepared.state.scopes.head!.opts)
   let names := names.push prepared.target
   let axioms := axiomClosure checked names
   let bad := if prepared.rl then axioms.filter (fun n => ![``propext, ``Classical.choice, ``Quot.sound].contains n) else #[]

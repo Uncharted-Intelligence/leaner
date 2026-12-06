@@ -98,6 +98,22 @@ def warnIfUsesSorry (decl : Declaration) : CoreM Unit := do
 builtin_initialize
   registerTraceClass `addDecl
 
+/-- Leaner: the limits the kernel checks a declaration under where `addDecl` adds it: the heartbeats
+(`Core.getMaxHeartbeats`) and the recursion depth (`maxRecDepth`) of the options in force, which `lean` hands the
+kernel (`Environment.addDeclAux`). -/
+structure Turbo.KernelLimits where
+  maxHeartbeats : Nat
+  maxRecDepth : Nat
+  deriving Inhabited
+
+/-- Leaner: the kernel limits of each declaration that `addDecl` adds with the kernel off (`debug.skipKernelTC`),
+which `lean` checks there under them, in a task of its own. The checker (`Lean.Turbo`) turns the kernel off to
+elaborate a candidate and then checks each declaration the candidate added under these (B330). Kept in the
+environment, so that a declaration restored from an earlier candidate's snapshot keeps them; one added on another
+branch, as in a realization, has none. -/
+builtin_initialize Turbo.kernelLimitsExt : EnvExtension (NameMap Turbo.KernelLimits) ←
+  registerEnvExtension (pure {}) (asyncMode := .local)
+
 private def addDeclCore (decl : Declaration) (forceExpose : Bool) : CoreM Unit :=
   withTraceNode `addDecl (fun _ => return m!"adding declarations {decl.getNames}") do
   -- register namespaces for newly added constants; this used to be done by the kernel itself
@@ -105,6 +121,12 @@ private def addDeclCore (decl : Declaration) (forceExpose : Bool) : CoreM Unit :
   -- NOTE: we do not use `getTopLevelNames` here so that inductive types are registered as
   -- namespaces
   modifyEnv (decl.getNames.foldl registerNamePrefixes)
+  -- Leaner: with the kernel off, the limits `lean` checks `decl` under (`Turbo.kernelLimitsExt`, B330).
+  let opts ← getOptions
+  if debug.skipKernelTC.get opts then
+    let limits : Turbo.KernelLimits :=
+      { maxHeartbeats := Core.getMaxHeartbeats opts, maxRecDepth := maxRecDepth.get opts }
+    modifyEnv (Turbo.kernelLimitsExt.modifyState · fun m => decl.getNames.foldl (·.insert · limits) m)
 
   -- convert `Declaration` to `ConstantInfo` to use as a preliminary value in the environment until
   -- kernel checking has finished; not all cases are supported yet

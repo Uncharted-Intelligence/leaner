@@ -194,6 +194,38 @@ class BatchTests(unittest.TestCase):
                     with self.subTest(form=name, maxRecDepth=m, least=high):
                         self.check(request(form(m)), m >= high)
 
+    def test_the_kernel_checks_a_declaration_under_the_recursion_limit_lean_gives_it(self):
+        # The checker's kernel check of a candidate's declarations had a recursion limit of its own, whatever the
+        # candidate's `maxRecDepth`: `omega`'s proof that a sum of 64 terms is at least one of them, which `lean`
+        # rejects with "(kernel) deep recursion detected" under `maxRecDepth 13`, was accepted (B330). `lean` hands
+        # the kernel the limit in force where the declaration is added. A candidate with an inductive type went
+        # through Lean's own replay, which has no limits at all.
+        statement = "∀ x : Nat, " + " + ".join(["x"] * 64) + " ≥ x"
+        forms = {"set_option": lambda m: f"set_option maxRecDepth {m}\ntheorem t : {statement} := by omega",
+                 "set_option … in": lambda m: f"set_option maxRecDepth {m} in\ntheorem t : {statement} := by omega",
+                 "with an inductive type": lambda m: "inductive Two where\n  | one\n  | two\n"
+                                                     f"set_option maxRecDepth {m}\ntheorem t : {statement} := by omega"}
+        with tempfile.TemporaryDirectory(prefix="leaner-kernel-depth-") as directory:
+            path = os.path.join(directory, "Kernel.lean")
+
+            def lean(text):
+                Path(path).write_text(text + "\n")
+                return subprocess.run([LEAN, "-DautoImplicit=false", "-DrelaxedAutoImplicit=false", path],
+                                      capture_output=True, text=True, timeout=120, env=ENV)
+
+            for name, form in forms.items():
+                low, high = 10, 400  # `lean` rejects at `low` and accepts at `high`
+                self.assertNotEqual(lean(form(low)).returncode, 0, name)
+                self.assertEqual(lean(form(high)).returncode, 0, name)
+                while high - low > 1:
+                    mid = (low + high) // 2
+                    low, high = (low, mid) if lean(form(mid)).returncode == 0 else (mid, high)
+                # Below the least limit `lean` accepts, its kernel is what rejects.
+                self.assertIn("(kernel) deep recursion detected", lean(form(high - 1)).stdout, name)
+                for m in range(high - 2, high + 2):
+                    with self.subTest(form=name, maxRecDepth=m, least=high):
+                        self.check(request(form(m), statement), m >= high)
+
     def test_trusted_header(self):
         self.check(request("theorem t : base = 4 := rfl", "base = 4",
                            header="import Lean\ndef base : Nat := 4"), True)
