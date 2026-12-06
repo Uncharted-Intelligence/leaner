@@ -201,10 +201,12 @@ class PolicyDefaults(unittest.TestCase):
         # `admit`, `show_term`, `bv_decide` and `bv_check` are syntax kinds of their own. The deny table named only
         # the tactic- and term-level ones, so under --strict a candidate raised its own recursion and heartbeat
         # limits inside `sym =>`, and was accepted (B245).
-        total = "(List.replicate 3000 1).sum = 3000"
+        total = "(List.replicate 1000 1).sum = 1000"
         raised = (f"theorem t : {total} := by\n"
                   "  sym => set_option maxRecDepth 100000 in set_option maxHeartbeats 0 in cbv")
         # The mechanism, without --strict: `cbv` alone runs out of recursion depth, and the raised limits let it end.
+        # The raise is the tactic's, so the kernel checks `t` under the file's limits: with 3000 in place of 1000,
+        # `lean`'s kernel reaches its recursion limit, and the checker's with it (B330, B339).
         server = Resident()
         self.addCleanup(server.close)
         self.assertFalse(server.send(request(f"theorem t : {total} := by\n  sym => cbv", total))["ok"])
