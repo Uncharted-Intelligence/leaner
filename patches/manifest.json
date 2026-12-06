@@ -124,6 +124,7 @@
     "compiler/tests/elab/isProofQuickHeartbeats.lean",
     "compiler/tests/elab/checkedGateHeartbeats.lean",
     "compiler/tests/elab/checkedDefEqHeartbeats.lean",
+    "compiler/tests/elab/checkedUnfoldableHeartbeats.lean",
     "compiler/tests/elab/defeqClosedArgsTrace.lean",
     "compiler/tests/elab/synthInstanceUniverseTrace.lean",
     "compiler/tests/elab/synthInstanceCachedAnswerTrace.lean",
