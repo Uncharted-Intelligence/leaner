@@ -46,6 +46,9 @@ LEAN_EXPORT lean_obj_res lean_turbo_note_overflow(uint64_t init, uint64_t now, u
 LEAN_EXPORT uint8_t lean_turbo_overflow_noted(void) { return 0; }
 LEAN_EXPORT lean_obj_res lean_turbo_set_overflow_noted(uint8_t on) { (void)on; return lean_box(0); }
 LEAN_EXPORT uint64_t lean_turbo_charged_since(uint64_t init) { (void)init; return 0; }
+LEAN_EXPORT uint64_t lean_turbo_charge_owner(void) { return 0; }
+LEAN_EXPORT uint64_t lean_turbo_swap_charge_owner(uint64_t owner) { (void)owner; return 0; }
+LEAN_EXPORT uint64_t lean_turbo_fresh_charge_owner(void) { return 0; }
 LEAN_EXPORT uint8_t lean_turbo_held(void) { return 0; }
 LEAN_EXPORT uint64_t lean_turbo_time_left_ns(void) { return 0; }
 LEAN_EXPORT lean_obj_res lean_turbo_install_cancel_handler(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
@@ -702,9 +705,12 @@ LEAN_EXPORT lean_obj_res lean_turbo_set_tactic_base(uint64_t n) { g_turbo_tactic
    a thread whose log is off counts for its owner only, if that one still logs: an overflow in a task that an earlier
    request left running, or that another elaboration started, no longer has the candidate being checked elaborated
    again, which ran its commands twice and could change their verdict, or end it at its deadline (review-c29 D2,
-   B294). An overflow in a thread that runs no owned task (owner 0) still counts for every elaboration that logs
-   meanwhile, as every overflow in a thread whose log is off does for one that found no free slot: more
-   re-elaboration, never less.
+   B294). The tasks of an elaboration that logs no charges, a candidate's second, run under a number no elaboration
+   logs under (`lean_turbo_fresh_charge_owner`), and an overflow in them counts for none (B303). A task started with
+   `Task.spawn`, `Task.map` or `Task.bind` has no owner (owner 0): Lean's elaborator runs no `CoreM` code in one, but
+   code that a candidate runs without `--strict` can start one through `unsafe`. An overflow in a thread that runs no
+   owned task still counts for every elaboration that logs meanwhile, as every overflow in a thread whose log is off
+   does for one that found no free slot: more re-elaboration, never less (review-c31 E2).
    Memo answers charge often and little (`library/used_constants.cpp`), so charges made within
    `LEAN_TURBO_CHARGE_SPAN` heartbeats of the first of them, the count never going back in between, share an entry:
    `first` and `last` are the counts before the first and the last of them, `amount` their sum. An overflow counts an
@@ -839,6 +845,11 @@ LEAN_EXPORT uint8_t lean_turbo_overflow_noted(void) { return lean_turbo_overflow
    task this thread runs; 0 for none. `runtime/io.cpp` gives it to the tasks that `IO.asTask`, `IO.mapTask` and
    `IO.bindTask` start. */
 LEAN_EXPORT uint64_t lean_turbo_charge_owner(void) { return g_turbo_charge_on ? g_turbo_log_owner : g_turbo_task_owner; }
+
+/* A number that no elaboration logs under, and none will: the tasks of an elaboration that logs no charges, such as a
+   candidate's second elaboration (`Lean.Turbo.check`), run under it (`lean_turbo_swap_charge_owner`), so that an
+   overflow in one that outlives its check counts for no elaboration (review-c31 E2, B303). */
+LEAN_EXPORT uint64_t lean_turbo_fresh_charge_owner(void) { return atomic_fetch_add(&g_turbo_last_owner, 1) + 1; }
 
 /* Has this thread run what follows as a task of the elaboration `owner` (0: of none); returns the owner it replaces,
    which the task gives back when it ends. */

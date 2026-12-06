@@ -1331,6 +1331,32 @@ class SpeedFeatures(unittest.TestCase):
             with self.subTest("slow"):
                 self.assertTrue(got["slow"]["ok"], got["slow"])
 
+    def test_an_overflow_in_a_task_a_second_elaboration_left_is_no_ones(self):
+        # A second elaboration logs no charges, and the tasks it started belonged to no elaboration, so an overflow in
+        # one that it left running counted for every elaboration logging meanwhile, as before B294 (see the test
+        # above), and had the next candidate elaborated again (review-c31 E2, B303). `left` starts such a task in each
+        # elaboration, then states F3's candidate, whose first elaboration overflows only through charges; `lean`
+        # rejects `once`, whose first run fails. Now a second elaboration's tasks run under a number no elaboration
+        # logs under.
+        with tempfile.TemporaryDirectory(prefix="leaner-leftover-") as directory:
+            marker = os.path.join(directory, "once")
+            left = dict(id="left", header=F3_DEFS, statement="True", target="target", cmd=(
+                "open Lean in\nrun_cmd do\n  let ctx ← Elab.Command.liftCoreM read\n"
+                "  let st ← Elab.Command.liftCoreM get\n  let overflow : CoreM Unit := do\n    IO.sleep 1000\n"
+                "    IO.addHeartbeats 1000000000000\n    Core.checkMaxHeartbeats \"leftover\"\n"
+                "  discard <| EIO.asTask (overflow.run' ctx st) .dedicated\n"
+                + F3_FIS.replace("fail_if_success ", "")))
+            once = dict(id="once", statement="True", target="proof", cmd=(
+                f"run_cmd do\n  let m := System.FilePath.mk {json.dumps(marker)}\n  unless ← m.pathExists do\n"
+                "    IO.FS.writeFile m \"\"\n    IO.sleep 2500\n    throwError \"the first run fails\"\n"
+                "theorem proof : True := trivial\n"))
+            got = {r["id"]: r for r in batch([left, once], "--mode", "pool", "--mt-workers", "--jobs", "1",
+                                             "--spares", "0", env=dict(LEANER_ROW_HEARTBEATS="1"))}
+        if not got["left"].get("hb_rechecked"):
+            self.skipTest("left was not elaborated again on this version (v4.33.0: its search for W overflows)")
+        self.assertFalse(got["once"]["ok"], got["once"])
+        self.assertIn("the first run fails", " ".join(got["once"]["errors"]), got["once"])
+
     def test_an_acceptance_with_no_time_to_elaborate_again_is_undecided(self):
         # An elaboration accepted after overflowing a limit only through recorded charges is made again doing the work
         # (see the tests above), within the request's deadline; with too little time left it was refused as a

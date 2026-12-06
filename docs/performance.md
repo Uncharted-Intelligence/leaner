@@ -165,7 +165,11 @@ resident `--mt-worker`), a task that a candidate starts on another thread, such
 as a theorem's proof under `Elab.async`, logs no charges there, so any overflow
 in such a task, or in a task that one of them starts, has that candidate
 elaborated again; an overflow in a task that an earlier request left running
-does not.
+does not, nor one in a task of a second elaboration. A task started with
+`Task.spawn`, `Task.map` or `Task.bind`, which Lean's elaborator does not start
+for its own code and a candidate without `--strict` can start through `unsafe`,
+belongs to no elaboration, and an overflow in it has every candidate checked
+meanwhile elaborated again.
 A helper proves a block from the state at its fork, without what the blocks
 proved since in other processes left in Lean's caches, so a limit that such a
 block nears can overflow in one and not in the other: with `--block-helpers`,

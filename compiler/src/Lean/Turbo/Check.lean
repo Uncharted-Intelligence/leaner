@@ -267,6 +267,12 @@ overflowed that the work alone does not reach, or any limit overflowed in a thre
 elaboration started on another thread (B286); it leaves the note and the log as they are (`runtime/turbo.c`). -/
 @[extern "lean_turbo_overflow_noted"] private opaque overflowNoted : BaseIO Bool
 
+/-- A number that no elaboration logs its charges under, and none will (`runtime/turbo.c`). -/
+@[extern "lean_turbo_fresh_charge_owner"] private opaque freshChargeOwner : BaseIO UInt64
+/-- Runs what follows on this thread as a task of the elaboration with the given number, whose log takes the overflows
+noted in the tasks started meanwhile; returns the number it replaces (`runtime/turbo.c`). -/
+@[extern "lean_turbo_swap_charge_owner"] private opaque swapChargeOwner : UInt64 → BaseIO UInt64
+
 private def elaborate (cs : Command.State) (stx : Syntax) (ctx : Parser.InputContext)
     (pos : String.Pos.Raw) (snaps? : Option CandidateSnaps := none) (cmds : Array Syntax := #[]) : IO Run := do
   let keep := (← reuseConfigRef.get).candidateSnapshots
@@ -745,11 +751,17 @@ private def elaborateDoingTheWork {α : Type} (cs : Command.State) (rejected : �
   if bound != 0 then Lean.Turbo.setDeadline bound
   discard Meta.releaseDefEqFailures
   let hb1 ← IO.getNumHeartbeats
+  -- The second elaboration logs no charges, and its tasks run under a number no elaboration logs under: an overflow in
+  -- one that outlives the check counts for no later elaboration, where it counted for every one logging meanwhile
+  -- (review-c31 E2, B303).
+  let owner ← swapChargeOwner (← freshChargeOwner)
   let again ← try
       elaborate true (withoutSharedScope cs)
     catch e =>
+      discard <| swapChargeOwner owner
       if bound != 0 then Lean.Turbo.setDeadline deadline
       throw e
+  discard <| swapChargeOwner owner
   -- Stopped at the bound, not by a cancellation (which the caller reports): a rejection stands, an acceptance is
   -- refused, unsettled.
   let stopped := bound != 0 && (← Lean.Turbo.interrupted) == 2
