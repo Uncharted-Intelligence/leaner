@@ -8,6 +8,7 @@ prelude
 public import Lean.Elab.SyntheticMVars
 public import Lean.Elab.Tactic.BuiltinTactic
 import Lean.AddDecl
+import Lean.Meta.SharedScope
 import Lean.Util.FoldConsts
 import Lean.Util.CollectLevelParams
 import Std.Data.HashMap
@@ -639,11 +640,13 @@ def encodeReport (messages : Array SerialMessage) (proof? : Option (ByteArray ×
 /-- In a helper: block `j`'s report to its file; without one the parent proves the block itself. -/
 def emitResult (s : Session) (j : Nat) (auxName : Name) (decl : MetavarDecl) (fvars : Array Expr)
     (mvarId : MVarId) (msgs0 hb0 : Nat) (env0 : Environment) : TermElabM Unit := do
+  -- The block's heartbeats are what proving it took: the report is the helper's own work, which `lean` does not do,
+  -- and the parent adds these heartbeats to the proof's count (B348).
+  let hb := (← IO.getNumHeartbeats) - hb0
   let report? ← try
       let (messages, proof?) ← blockReport auxName decl fvars mvarId msgs0 env0
       pure (encodeReport messages proof?).toOption
     catch _ => pure none
-  let hb := (← IO.getNumHeartbeats) - hb0
   -- The charges among them, and an overflow they made, go to the parent, whose elaboration this block is part of: an
   -- overflow there is elaborated again, doing the work, as in one process (B280). Charges the log cannot count are
   -- all of them, and an overflow: the safe side.
@@ -875,7 +878,7 @@ def proveHere (p : Pending) : TermElabM Unit := do
   let v ← instantiateMVars m
   for g in ← getMVars v do g.admit
   let value ← closeValue p.decl p.fvars (← instantiateMVars v)
-  unless ← addAux p value do
+  unless ← Meta.withoutHeartbeats (addAux p value) do
     logError m!"leaner: the proof of block {p.auxName} was not accepted"
 
 /-- The theorem of a block whose helper logged errors but sent no proof: the admitted goal, as in one process. -/
@@ -883,7 +886,9 @@ def admitted (p : Pending) : TermElabM Expr :=
   withLCtx p.decl.lctx p.decl.localInstances do closeValue p.decl p.fvars (← mkSorry p.decl.type true)
 
 /-- Settles a block from its helper's report: its messages logged, its theorem from the proof sent, or from
-the admitted goal when the block failed; `false` when the block must be proved here after all. -/
+the admitted goal when the block failed; `false` when the block must be proved here after all. The block's
+heartbeats join the proof's count; adding what the helper made does not, as `lean` has the block's proof inside
+the proof that contains it (B348). -/
 def settleFromReport (p : Pending) (r : Report) : TermElabM Bool := do
   -- What the helper recorded as charges stays a charge here, and an overflow it noted is this elaboration's (B280).
   IO.addHeartbeats (r.heartbeats - r.charged)
@@ -891,15 +896,16 @@ def settleFromReport (p : Pending) (r : Report) : TermElabM Bool := do
   setOverflowNoted r.overflowed
   for m in r.messages do logMessage { m.toMessage with data := .tagged m.kind m.data }
   if let some (v, lemmas) := r.proof? then
-    if (← addLemmas lemmas) && (← constantsAvailable v) && (← addAux p v) then return true
-  if r.messages.any (·.severity == .error) then return ← addAux p (← admitted p)
+    if ← Meta.withoutHeartbeats (return (← addLemmas lemmas) && (← constantsAvailable v) && (← addAux p v)) then
+      return true
+  if r.messages.any (·.severity == .error) then return ← Meta.withoutHeartbeats do addAux p (← admitted p)
   return false
 
 /-- Settles block `p`: from its helper's report, or proved here, its messages placed where the block was.
 Returns the messages inserted so far, which shift later blocks' positions. -/
 def settle (s : Session) (p : Pending) (shift : Nat) : TermElabM Nat := do
   let before ← logSize
-  let settled ← match ← helperReport s p with
+  let settled ← match ← Meta.withoutHeartbeats (helperReport s p) with
     | some r => settleFromReport p r
     | none => pure false
   unless settled do proveHere p
@@ -938,7 +944,7 @@ def enforceStop : TermElabM Unit := do
 /-- The end of a session in its parent: every block settled, in order. -/
 def join (s : Session) (mainMVar? : Option MVarId) : TermElabM Unit := do
   let t0 ← IO.monoMsNow
-  awaitReports s (← helpersRef.get)
+  Meta.withoutHeartbeats (awaitReports s (← helpersRef.get))
   let t1 ← IO.monoMsNow
   note s!"join session {s.id}: {s.pending.size} blocks pending of {s.next}, {(← helpersRef.get).size} helpers, waited {t1 - t0} ms"
   let stop ← Turbo.stopMode
@@ -947,11 +953,14 @@ def join (s : Session) (mainMVar? : Option MVarId) : TermElabM Unit := do
     let mut shift := 0
     for p in s.pending do
       shift ← settle s p shift
-    if let some m := mainMVar? then restoreReferenced m
+    if let some m := mainMVar? then Meta.withoutHeartbeats (restoreReferenced m)
   finally
     Turbo.setStopMode stop
     note s!"join session {s.id}: settled in {(← IO.monoMsNow) - t1} ms"
   if stop then enforceStop
+  -- `lean` elaborates the blocks in the proof's one count, so that together they can pass a limit that each process
+  -- stayed under: the count, with the blocks other processes proved added, is compared with the limit here (B348).
+  unless s.pending.isEmpty do Core.checkMaxHeartbeats "tactic execution"
 
 /-- The universe names the goal `mvarId` and its hypotheses mention. -/
 def goalLevels (mvarId : MVarId) : TermElabM (Array Name) := do

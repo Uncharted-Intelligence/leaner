@@ -2071,6 +2071,35 @@ class SpeedFeatures(unittest.TestCase):
                                             env=eager)[0]
                             self.assertEqual(verdict["ok"], accepted, (verdict["errors"], verdict["decls"]))
 
+    def test_block_helpers_count_the_heartbeats_of_the_whole_proof(self):
+        # Each process counted the heartbeats of the blocks it proved, and nothing compared their sum with the proof's
+        # limit: two blocks that `lean` rejects together under `maxHeartbeats 600` (`decide +kernel` over 1000
+        # elements, about 410 thousand heartbeats for one and 810 for both) passed once a helper took one. The parent
+        # adds a helper's heartbeats to the proof's count, and compares the count with the limit where the blocks
+        # join (B348). The layout is the one above: the second and the fourth blocks are proved apart.
+        nap = 'open Lean Elab Tactic in\nelab "nap " n:num : tactic => IO.sleep n.getNat.toUInt32\n'
+
+        def case(m):
+            steps = [("True", "nap 300\n    trivial"), ("(List.replicate 1000 1).sum = 1000", "decide +kernel"),
+                     ("True", "nap 600\n    trivial"), ("(List.replicate 1000 2).sum = 2000", "decide +kernel")]
+            return (nap + f"set_option maxHeartbeats {m} in\ntheorem proof : True := by\n"
+                    + "".join(f"  have b{j} : {t} := by\n    {tac}\n" for j, (t, tac) in enumerate(steps)) + "  trivial")
+
+        eager = dict(LEANER_BLOCK_FORK_AFTER_MS="0", LEANER_BLOCK_MIN="1", LEANER_BLOCK_MEAN_MS="0")
+        env = {k: v for k, v in os.environ.items() if k not in ("LEAN_PATH", "LEAN_SYSROOT")}
+        with tempfile.TemporaryDirectory(prefix="leaner-blocks-") as directory:
+            path = Path(directory, "Blocks.lean")
+            for m, accepted in ((600, False), (1200, True)):
+                path.write_text("import Lean\n" + case(m) + "\n")
+                run = subprocess.run([LEAN, "-DautoImplicit=false", "-DrelaxedAutoImplicit=false", str(path)],
+                                     capture_output=True, text=True, timeout=120, env=env)
+                self.assertEqual(run.returncode == 0, accepted, (m, run.stdout))
+                for flags in ((), ("--block-helpers", "1")):
+                    with self.subTest(limit=m, flags=flags):
+                        verdict = batch([request("blocks", case(m))], "--mode", "pool", "--jobs", "1", *flags,
+                                        env=eager)[0]
+                        self.assertEqual(verdict["ok"], accepted, (verdict["errors"], verdict["decls"]))
+
     def test_a_multi_threaded_worker_forks_no_block_helpers(self):
         # A task run before the blocks leaves the worker's task manager a thread, which a forked helper does not
         # get while its manager still counts it. A helper's own task then waited forever, and so did the request,

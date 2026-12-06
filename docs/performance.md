@@ -80,7 +80,10 @@ candidate that recovers from an error is still accepted.
 no worker is using, which prove blocks in parallel. The kernel checks every
 block's proof as `lean` does: as part of the proof that contains it, under that
 declaration's limits and in its heartbeat count, and a lemma a block makes
-under the limits in force where the block made it. No helper is forked while
+under the limits in force where the block made it. A block's elaboration counts
+toward the heartbeats of the proof that contains it, as in `lean`: the parent
+adds the heartbeats of the blocks a helper proved to its own count, and checks
+the proof's limit where the blocks join. No helper is forked while
 every hardware thread is busy. With fewer workers it can cost time: with 64
 workers on the 64 cores above, `--block-helpers 4` made the 300 slowest of the
 10,000 Mathlib proofs 39% slower to check and all of them 4% slower, its
