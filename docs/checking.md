@@ -266,13 +266,13 @@ A deadline or a cancellation stops a check at its next interruption point, the
 places where Lean already checks for heartbeats, usually within milliseconds. The
 worker answers with `timeout: true` or `canceled: true` and keeps its prepared
 statements and caches. So does a check that the checker makes wait for a task
-the check started, to read the task's messages: it stops at its deadline though
-the task has not ended, and the task runs on, in a whole file's worker on a
-thread of its own, until it ends or the worker does, alongside the files the
-worker checks next, whose time it can take. A check that never reaches an
-interruption point, such as native code in a loop, or that waits where there is
-none, as `IO.wait` does and as `#guard_msgs` does for the tasks of the command
-it runs, is stopped by `--timeout`, which replaces the worker.
+the check started, to read the task's messages, as `#guard_msgs` waits for the
+tasks of the command it runs: it stops at its deadline though the task has not
+ended, and the task runs on, in a whole file's worker on a thread of its own,
+until it ends or the worker does, alongside the files the worker checks next,
+whose time it can take. A check that never reaches an interruption point, such
+as native code in a loop, or that waits where there is none, as `IO.wait` does,
+is stopped by `--timeout`, which replaces the worker.
 
 A worker is single-threaded: a task that a candidate starts (`IO.asTask`) runs to
 its end there and then, before the code that started it goes on. A candidate

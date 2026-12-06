@@ -29,6 +29,7 @@ LEAN_EXPORT lean_obj_res lean_turbo_hold(uint8_t on) { (void)on; return lean_box
 /* `BaseIO` externs returning scalars are called as plain C functions: no world, no result object. */
 LEAN_EXPORT uint8_t lean_turbo_interrupted(void) { return 0; }
 LEAN_EXPORT uint8_t lean_turbo_cancel_requested(void) { return 0; }
+LEAN_EXPORT uint8_t lean_turbo_armed(void) { return 0; }
 LEAN_EXPORT uint64_t lean_turbo_clock_ns(void) { return 0; }
 LEAN_EXPORT uint64_t lean_turbo_get_deadline(void) { return 0; }
 LEAN_EXPORT lean_obj_res lean_turbo_set_deadline(uint64_t ns) { (void)ns; return lean_box(0); }
@@ -617,6 +618,10 @@ LEAN_EXPORT uint8_t lean_turbo_interrupted_raw(void) {
 LEAN_EXPORT uint8_t lean_turbo_interrupted(void) { return lean_turbo_interrupted_raw(); }
 
 LEAN_EXPORT uint8_t lean_turbo_cancel_requested(void) { return g_turbo_cancel ? 1 : 0; }
+
+/* Whether this process can be interrupted at all: a worker that installed the cancellation handler. Unarmed, no
+   deadline or cancellation is ever pending (`lean_turbo_pending`), and a wait need not poll for one. */
+LEAN_EXPORT uint8_t lean_turbo_armed(void) { return g_turbo_armed ? 1 : 0; }
 
 LEAN_EXPORT uint64_t lean_turbo_clock_ns(void) { return lean_turbo_now_ns(); }
 

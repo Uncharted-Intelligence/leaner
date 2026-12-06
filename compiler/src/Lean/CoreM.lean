@@ -29,6 +29,9 @@ Plain `lean` never sets either, and reads a zero.
 /-- `0`: not interrupted; `1`: cancelled by signal; `2`: the deadline has passed. -/
 @[extern "lean_turbo_interrupted"] opaque interrupted : BaseIO UInt8
 @[extern "lean_turbo_cancel_requested"] opaque cancelRequested : BaseIO Bool
+/-- Whether this process can be interrupted: a checker's worker, which installed the cancellation handler. Otherwise,
+as in plain `lean`, `interrupted` is always `0`. -/
+@[extern "lean_turbo_armed"] opaque armed : BaseIO Bool
 /-- The monotonic clock the deadlines are instants of, in nanoseconds. -/
 @[extern "lean_turbo_clock_ns"] opaque clockNs : BaseIO UInt64
 /-- The instant `ms` milliseconds from now on the clock of `clockNs`. A span that clock's 64 bits cannot hold

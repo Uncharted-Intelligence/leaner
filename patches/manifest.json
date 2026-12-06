@@ -212,6 +212,7 @@
         "src/Lean/AddDecl.lean",
         "src/Lean/CoreM.lean",
         "src/Lean/Elab/Command.lean",
+        "src/Lean/Elab/GuardMsgs.lean",
         "src/Lean/Elab/SyntheticMVars.lean",
         "src/Lean/Elab/Tactic/Basic.lean",
         "src/Lean/Elab/Tactic/BuiltinTactic.lean",

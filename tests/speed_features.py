@@ -885,6 +885,30 @@ class SpeedFeatures(unittest.TestCase):
                          (False, True, ["deadline exceeded"]), got["hang"])
         self.assertTrue(got["after"]["ok"], got["after"])
 
+    def test_a_guard_msgs_ends_at_its_deadline_while_a_task_of_its_command_has_not(self):
+        # `#guard_msgs` reads the messages of the tasks its command logs, and waited for them with `Task.get`, which
+        # nothing interrupts: over a command whose task never ends (see the test above), it held the worker past the
+        # request's deadline until the pool's `--timeout` killed it ("worker died"; `lean` never ends either), and
+        # with no spare the next request was not attempted, for a statement and for a whole file (review-v2 F4,
+        # B155). It now waits only until the deadline, as the check itself does, and the worker goes on.
+        hang = ('open Lean Elab Command in\nelab "hang_on_promise" : command => do\n'
+                '  let p ← Lean.Server.Test.Cancel.getSyncPromise "never"\n'
+                "  logSnapshotTask { stx? := none, cancelTk? := none, task := p.result?.map fun _ => default }\n\n"
+                "#guard_msgs in\nhang_on_promise\n\ntheorem proof : True := trivial")
+        for flags in ((), ("--files",)):
+            rows = [request("hang", hang, deadline_ms=2000), request("after")]
+            if flags:
+                rows = [dict(id="hang", cmd="import Lean\n" + hang, deadline_ms=2000),
+                        dict(id="after", cmd="theorem t : True := trivial\n")]
+            start = time.monotonic()
+            got = {r["id"]: r for r in batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "0", "--timeout", "40",
+                                             *flags)}
+            with self.subTest(flags=flags):
+                self.assertLess(time.monotonic() - start, 30, got)
+                self.assertEqual((got["hang"]["ok"], got["hang"]["timeout"], got["hang"]["errors"][:1]),
+                                 (False, True, ["deadline exceeded"]), got["hang"])
+                self.assertTrue(got["after"]["ok"], got["after"])
+
     def test_strict_refuses_leans_server_test_tactics(self):
         # A worker runs a candidate's tasks at once where they start, so `wait_for_unblock_async` (Lean's server
         # test tactic, which `import Lean` brings in) loops in the tactic, with no interruption point, waiting for an
