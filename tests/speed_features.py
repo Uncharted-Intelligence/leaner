@@ -3178,7 +3178,9 @@ class CancellationTests(unittest.TestCase):
         # A check stopped by a cancellation that the pool did not send is taken for one stopped by a signal meant for
         # the worker's previous request, and checked again. A candidate that signals its own worker's process is
         # stopped so every time: it was checked again without end, and the stream answered neither it nor the request
-        # after it (review-c29 X1, B298). Now it is checked again twice at most, then answered a failure that says why.
+        # after it (review-c29 X1, B298). Now it is checked again twice at most, then answered with an error that says
+        # why, undecided (`canceled`): B298 answered a conclusive failure, which the stream kept for the same text sent
+        # again (review-c31 E1, B302), so `again` is checked, and stopped, in its turn.
         signal = ("run_cmd do\n  discard <| IO.Process.output\n"
                   "    { cmd := \"kill\", args := #[\"-USR1\", toString (← IO.Process.getPID)] }\n"
                   "theorem proof : True := trivial\n")
@@ -3186,9 +3188,82 @@ class CancellationTests(unittest.TestCase):
             server.send(dict(id="self", target="proof", statement="True", cmd=signal))
             server.send(dict(id="after", target="proof", statement="True", cmd="theorem proof : True := trivial"))
             got = {r["id"]: r for r in (server.receive(), server.receive())}
-        self.assertEqual((got["self"]["ok"], got["self"]["canceled"]), (False, False), got["self"])
-        self.assertIn("cancellation signal", " ".join(got["self"]["errors"]), got["self"])
+            server.send(dict(id="again", target="proof", statement="True", cmd=signal))
+            got["again"] = server.receive()
+        for name in ("self", "again"):
+            with self.subTest(name):
+                self.assertEqual((got[name]["ok"], got[name]["canceled"]), (False, True), got[name])
+                self.assertIn("cancellation signal", " ".join(got[name]["errors"]), got[name])
         self.assertTrue(got["after"]["ok"], got["after"])
+
+    def test_the_pools_own_late_cancellation_does_not_count_against_the_next_request(self):
+        # A cancellation signal stops whatever its worker runs when it lands, and a worker begins its next request as
+        # soon as it has answered one: the pool's signal for a request answered meanwhile (a client's `cancel`, a race's
+        # losers) stops the next one, which the pool checks again. B298 counted such a stop as one by a signal the pool
+        # did not send and answered the third a conclusive failure, which the stream keeps for every repeat
+        # (review-c31 E1, B302). Here `S`, which `lean` accepts, is stopped by the pool's signals for `a1`, `a2` and
+        # `a3`: each is cancelled once answered, while the lane's reader is held writing `big`'s long verdict to a
+        # client that is not reading, so that the worker has answered `a` and begun `S` when the reader signals.
+        # Now a stop that the pool's own signal can explain is not counted, and `S` is accepted.
+        with tempfile.TemporaryDirectory(prefix="leaner-stray-") as directory:
+            marker = os.path.join(directory, "runs")
+
+            def runs():
+                try:
+                    with open(marker) as f:
+                        return sum(1 for _ in f)
+                except FileNotFoundError:
+                    return 0
+
+            def row(i, cmd):
+                return dict(id=i, target="proof", statement="True", cmd=cmd)
+
+            def big(i):
+                return row(f"big{i}", 'theorem proof : True := by\n  fail "' + "x" * 200000 + f'"\n-- big{i}\n')
+
+            def fast(i):
+                return row(i, f"theorem proof : True := trivial\n-- {i}\n")
+
+            def slow(i):
+                return row(i, f"theorem proof : True := by\n  run_tac (IO.sleep 4000 : IO Unit)\n  trivial\n-- {i}\n")
+
+            victim = row("S", "theorem proof : True := by\n  run_tac do\n    IO.FS.withFile (System.FilePath.mk "
+                              f"{json.dumps(marker)}) .append fun h => h.putStrLn \"run\"\n"
+                              "    for _ in [0:40] do\n      IO.sleep 50\n      Lean.Core.checkSystem \"victim\"\n"
+                              "  trivial\n")
+            verdicts = {}
+            with Server("--mode", "pool", "--stream", "--jobs", "1", "--spares", "0", "--window", "4") as server:
+                def send(*rows):
+                    for r in rows:
+                        server.send(r)
+
+                def read_until(ident):
+                    while ident not in verdicts:
+                        got = server.receive()
+                        verdicts[got["id"]] = got
+
+                send(big(1), fast("a1"), victim, slow("L1"), *(fast(f"f1.{j}") for j in range(4)))
+                for i in (1, 2, 3):
+                    deadline = time.time() + 30
+                    while runs() < i:
+                        self.assertLess(time.time(), deadline, f"S did not start its run {i}")
+                        time.sleep(0.05)
+                    time.sleep(0.2)
+                    server.send(dict(op="cancel", id=f"a{i}"))
+                    time.sleep(0.3)
+                    if i < 3:
+                        send(big(i + 1), fast(f"a{i + 1}"))
+                    read_until(f"a{i}")
+                    if "S" in verdicts:
+                        break
+                    time.sleep(1.0)
+                    if i < 3:
+                        send(slow(f"L{i + 1}"), *(fast(f"f{i + 1}.{j}") for j in range(4)))
+                read_until("S")
+            started = runs()
+        if started < 2:
+            self.skipTest("no cancellation reached S")
+        self.assertTrue(verdicts["S"]["ok"], verdicts["S"])
 
     def test_a_race_is_won_by_a_proof_not_by_sorry(self):
         # A race took the first alternative with `ok` as its verdict and cancelled the rest. A `sorry` is `ok`, with

@@ -1502,6 +1502,20 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     let cancelledRef ← Lean.Turbo.Engine.Mutex.new ({} : PersistentHashSet Nat)
     -- How often each request was stopped by a cancellation the pool did not send (B298).
     let strayRef ← Lean.Turbo.Engine.Mutex.new ({} : PersistentHashMap Nat Nat)
+    -- The cancellation signals the pool sent each worker (by worker index), and for each request written to a worker,
+    -- that worker's count when the request before it there was written. A signal stops whatever its worker runs when
+    -- it lands, or, landing between two requests, the next one, and a worker begins its next request as soon as it has
+    -- answered one: a signal the pool sent since then, for a request already answered, can have stopped this one
+    -- (review-c31 E1, B302).
+    let signalsRef ← Lean.Turbo.Engine.Mutex.new ({} : PersistentHashMap Nat Nat)
+    let exposedRef ← Lean.Turbo.Engine.Mutex.new ({} : PersistentHashMap Nat (Nat × Nat))
+    let signalsTo : Nat → IO Nat := fun wi =>
+      signalsRef.atomically (do return ((← get).find? wi).getD 0 : Lean.Turbo.Engine.AtomicT (PersistentHashMap Nat Nat) IO Nat)
+    -- Counted before it is sent, so that the verdict it stops finds it counted.
+    let signalWorker : Nat → UInt32 → IO Unit := fun wi pid => do
+      signalsRef.atomically (modify fun m => m.insert wi ((m.find? wi).getD 0 + 1)
+        : Lean.Turbo.Engine.AtomicT (PersistentHashMap Nat Nat) IO Unit)
+      signalCancel pid
     let droppedRef ← Lean.Turbo.Engine.Mutex.new ({} : PersistentHashSet Nat)
     let laneCurrent ← IO.mkRef (Array.replicate n (none : Option Nat))
     let laneWorker ← IO.mkRef (Array.range n)
@@ -1539,7 +1553,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
       | some lane =>
         let wi := (← laneWorker.get).getD lane lane
         if let some pid := (← pidsRef.get)[wi]? then
-          try signalCancel pid catch e => IO.eprintln s!"[leaner] could not signal worker {wi}: {e}"
+          try signalWorker wi pid catch e => IO.eprintln s!"[leaner] could not signal worker {wi}: {e}"
       | none => droppedRef.atomically (modify (·.insert k) : Lean.Turbo.Engine.AtomicT (PersistentHashSet Nat) IO Unit)
     let isDropped : Nat → IO Bool := fun k =>
       droppedRef.atomically (do return (← get).contains k : Lean.Turbo.Engine.AtomicT (PersistentHashSet Nat) IO Bool)
@@ -1834,12 +1848,22 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
       let mut canceled := (verdict?.bind fun j => (j.getObjValAs? Bool "canceled").toOption).getD false
       if canceled then
         let ours ← cancelledRef.atomically (do return (← get).contains k : Lean.Turbo.Engine.AtomicT (PersistentHashSet Nat) IO Bool)
-        -- A signal meant for the worker's previous request stopped this one: it is checked again, twice at most. A
-        -- request stopped so every time it runs, one whose commands signal the worker's own process (which only a
-        -- check without `--strict` can make), was checked again without end, and the stream answered nothing after
-        -- it (review-c29 X1, B298); it is answered a failure that says so, as `lean` accepts nothing of a process
-        -- that such a signal ends.
+        -- A signal meant for another request stopped this one: it is checked again. The pool's own signal, for a
+        -- request its worker had already answered, can land on this one (see `signalsRef`): such a stop is not
+        -- counted (review-c31 E1, B302). Any other stop is a stray's, and a request stopped by strays every time it
+        -- runs, one whose commands signal the worker's own process (which only a check without `--strict` can make),
+        -- was checked again without end, and the stream answered nothing after it (review-c29 X1, B298): checked
+        -- again twice at most, it is then answered undecided, `canceled` as it was stopped, which neither the
+        -- stream nor a race keeps (B302), and `lean` accepts nothing of a process that such a signal ends.
         unless ours do
+          let exposed ← exposedRef.atomically (do return (← get).find? k
+            : Lean.Turbo.Engine.AtomicT (PersistentHashMap Nat (Nat × Nat)) IO (Option (Nat × Nat)))
+          let pool : Bool ← match exposed with
+            | some (wi, before) => do pure (decide ((← signalsTo wi) > before))
+            | none => pure false
+          if pool then
+            requeue #[k]
+            return
           let stopped ← strayRef.atomically (do
             let m ← get
             let n := (m.find? k).getD 0
@@ -1849,11 +1873,11 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
             requeue #[k]
             return
           let some j := verdict? | return
-          let j := ((j.setObjVal! "canceled" (.bool false)).setObjVal! "ok" (.bool false)).setObjVal! "errors"
-            (.arr #[.str "stopped three times by a cancellation signal that the pool did not send"])
+          let j := (j.setObjVal! "ok" (.bool false)).setObjVal! "errors"
+            (.arr #[.str "stopped three times by a cancellation signal that the pool did not send: undecided"])
           text := j.compress
           verdict? := some j
-          canceled := false
+      exposedRef.atomically (modify (·.erase k) : Lean.Turbo.Engine.AtomicT (PersistentHashMap Nat (Nat × Nat)) IO Unit)
       let flag := fun name => (verdict?.bind fun j => (j.getObjValAs? Bool name).toOption).getD false
       -- A check stopped by a cancellation or a deadline says nothing of the same text sent again.
       let conclusive := checked && !(canceled || flag "timeout")
@@ -1920,6 +1944,8 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
         let mut sinceRead := 0
         let mut piped := 0
         let mut single := 0
+        -- The worker's count of the pool's signals when the request before the next one was written (`exposedRef`).
+        let mut signalled ← signalsTo wi
         repeat
           -- Pipelining (`--window`) hides a ~1 ms round trip per request, which
           -- only matters while there is plenty of work left. Once fewer requests
@@ -1950,6 +1976,12 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
               continue
             -- Counted once claimed and kept, by the limit it was claimed under.
             if limit > 1 then piped := piped + 1 else single := single + 1
+            -- A signal the pool sends this worker once the request before `k` was written there may stop `k`: recorded
+            -- before the worker can answer `k`.
+            let now ← signalsTo wi
+            exposedRef.atomically (modify (·.insert k (wi, signalled))
+              : Lean.Turbo.Engine.AtomicT (PersistentHashMap Nat (Nat × Nat)) IO Unit)
+            signalled := now
             -- Announce the index before sending, so the reader can pair
             -- responses with requests in order.
             -- The `.get` must be forced. Binding it with `let _ :=` lets the
@@ -2019,7 +2051,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
                 laneCurrent.modify (·.set! lane (some k))
                 return (← get).contains k : Lean.Turbo.Engine.AtomicT (PersistentHashSet Nat) IO Bool)
               if cancelled then
-                if let some pid := (← pidsRef.get)[wi]? then try signalCancel pid catch _ => pure ()
+                if let some pid := (← pidsRef.get)[wi]? then try signalWorker wi pid catch _ => pure ()
               let resp ← try hr.getLine catch _ => pure ""
               laneCurrent.modify (·.set! lane none)
               let sent := ((← reqsRef.get).get! k).id
