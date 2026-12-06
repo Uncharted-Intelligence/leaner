@@ -764,14 +764,20 @@ LEAN_EXPORT uint8_t lean_turbo_set_charge_log(uint8_t on) {
   g_turbo_charge_overflow = 0;
   g_turbo_charges_n = 0;
   if (on) {
-    g_turbo_log_owner = atomic_fetch_add(&g_turbo_last_owner, 1) + 1;
+    /* The slot first, held under a number no owner has, and then the number: an owner that takes a slot after another
+       left it draws its number after that one drew its own, so a slot's later owners have larger numbers, as
+       `lean_turbo_note_overflow` takes them to. Drawn first, a number could be older than the slot's last owner's,
+       and an overflow of the earlier owner's noted there then hid every later one of this owner's (review-c32 F1,
+       B310). */
     for (int i = 0; i < LEAN_TURBO_OWNER_SLOTS; i++) {
       uint64_t free_slot = 0;
-      if (atomic_compare_exchange_strong(&g_turbo_owner_slots[i].owner, &free_slot, g_turbo_log_owner)) {
+      if (atomic_compare_exchange_strong(&g_turbo_owner_slots[i].owner, &free_slot, UINT64_MAX)) {
         g_turbo_log_slot = i;
         break;
       }
     }
+    g_turbo_log_owner = atomic_fetch_add(&g_turbo_last_owner, 1) + 1;
+    if (g_turbo_log_slot >= 0) atomic_store(&g_turbo_owner_slots[g_turbo_log_slot].owner, g_turbo_log_owner);
   }
   g_turbo_unlogged_seen = atomic_load(&g_turbo_unlogged_overflows);
   g_turbo_unowned_seen = atomic_load(&g_turbo_unowned_overflows);
@@ -822,10 +828,10 @@ LEAN_EXPORT lean_obj_res lean_turbo_note_overflow(uint64_t init, uint64_t now, u
     }
     for (int i = 0; i < LEAN_TURBO_OWNER_SLOTS; i++)
       if (atomic_load(&g_turbo_owner_slots[i].owner) == owner) {
-        /* Owner numbers only grow, and a slot's later owners have larger ones: a store by a task of an earlier owner,
-           which read the slot as its owner's before that one's log was turned off and the slot claimed again, must
-           not erase the overflow of the slot's present owner (review-c31 E3, B305), so only a larger number is
-           stored. */
+        /* Owner numbers only grow, and a slot's later owners have larger ones (an owner draws its number once it holds
+           its slot, `lean_turbo_set_charge_log`): a store by a task of an earlier owner, which read the slot as its
+           owner's before that one's log was turned off and the slot claimed again, must not erase the overflow of the
+           slot's present owner (review-c31 E3, B305), so only a larger number is stored. */
         uint64_t noted = atomic_load(&g_turbo_owner_slots[i].overflowed);
         while (noted < owner && !atomic_compare_exchange_weak(&g_turbo_owner_slots[i].overflowed, &noted, owner)) {}
         break;
