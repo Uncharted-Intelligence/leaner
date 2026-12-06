@@ -1339,7 +1339,9 @@ skips a repetition only where all of them are the same. Metavariable ids are onl
 but a stale entry with all of these the same describes an attempt that would be stuck as well. A skipped
 repetition also starts no deeper than the attempt, under the same recursion limit: one that starts deeper can
 reach `maxRecDepth` where the attempt did not, and Lean's search then fails, as when a `▸` nested deep in a term
-retries a numeral's `OfNat ?α n` first met where it is written (B327).
+retries a numeral's `OfNat ?α n` first met where it is written (B327). An attempt that started above its limit is not
+recorded (`rememberStuck`): it could not reach the limit, since `withIncRecDepth` compares for equality, where a
+repetition below the limit can (B331).
 
 Lean attempts the problem again, so a skip returns the heartbeats that the recorded attempt took, for
 the caller to charge: the memo saves time, not heartbeats. Looking up and recording are not charged. -/
@@ -1363,6 +1365,9 @@ private def rememberStuck (instMVar : MVarId) (type : Expr) (heartbeats : Nat) :
   let some decls ← dependenciesWithoutMVars (← instMVar.getDecl) type | return
   let some closure ← stuckClosure? type | return
   let core ← readThe Core.Context
+  -- An attempt above its limit never reaches it (`withIncRecDepth` compares for equality): its outcome says nothing
+  -- of a repetition below the limit, which can (B331).
+  if core.maxRecDepth != 0 && core.currRecDepth > core.maxRecDepth then return
   let attempt : StuckAttempt :=
     { depth := (← getMCtx).depth, type, closure, env := ← getEnv, opts, configKey,
       synthPendingDepth, univApprox, recDepth := core.currRecDepth, maxRecDepth := core.maxRecDepth, heartbeats,
