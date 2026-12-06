@@ -220,12 +220,18 @@ esac
 if [[ -n ${LEANER_PGO_PROFILE:-} ]]; then
   [[ -f $LEANER_PGO_PROFILE ]] || die_usage "LEANER_PGO_PROFILE is not a file: $LEANER_PGO_PROFILE"
 fi
+case "${LEANER_PGO:-auto}" in
+  auto|off) ;;
+  *) [[ -f $LEANER_PGO ]] || die_usage "LEANER_PGO must be unset, 'auto', 'off' or a text profile: $LEANER_PGO" ;;
+esac
 
-# `lto_args`: the stage1 compiler flags for the build directory $1: ThinLTO as `LEANER_LTO` asks when its compiler
-# links ThinLTO objects, otherwise the preset's, and `LEANER_PGO_PROFILE`'s profile for the C++ runtime and kernel.
-# The C flags are given even when empty: the CMake cache would keep an earlier configuration's.
+# `lto_args`: the stage1 compiler flags for the build directory $1, configured from the source directory $2: ThinLTO
+# as `LEANER_LTO` asks when its compiler links ThinLTO objects, otherwise the preset's; and the profile-guided
+# optimization profile that scripts/pgo-flags.sh finds for it (`LEANER_PGO`; scripts/build.sh says more), unless
+# `LEANER_PGO_PROFILE` names one for the C++ runtime and kernel alone. The C flags are given even when empty: the CMake
+# cache would keep an earlier configuration's.
 set_lto_args() {
-  local cxx_flags=-flto=thin c_flags= link_args=()
+  local cxx_flags=-flto=thin c_flags= pgo_flags link_args=()
   case "${LEANER_LTO:-thin-cxx}" in
     thin) c_flags=-flto=thin ;;
     off) cxx_flags= ;;
@@ -241,6 +247,12 @@ set_lto_args() {
   fi
   if [[ -n ${LEANER_PGO_PROFILE:-} ]]; then
     cxx_flags+="${cxx_flags:+ }-fprofile-use=$LEANER_PGO_PROFILE"
+  else
+    pgo_flags=$("$root/scripts/pgo-flags.sh" "$1" "$2") || return
+    if [[ -n $pgo_flags ]]; then
+      cxx_flags+="${cxx_flags:+ }$pgo_flags"
+      c_flags+="${c_flags:+ }$pgo_flags"
+    fi
   fi
   lto_args=("-DSTAGE1_LEAN_EXTRA_CXX_FLAGS=$cxx_flags" "-DSTAGE1_CMAKE_C_FLAGS=$c_flags" "-DSTAGE1_LEANC_OPTS=$c_flags"
             ${link_args[@]+"${link_args[@]}"})
@@ -917,7 +929,7 @@ for ver in "${versions[@]}"; do
   fi
 
   printf '== [%s] configuring and building stage1 (jobs=%s)\n' "$ver" "$jobs"
-  set_lto_args "$ver_dir/build/release"
+  set_lto_args "$ver_dir/build/release" "$ver_dir/src"
   (
     cd "$ver_dir"
     "$cmake_bin" --preset release -DUSE_LAKE=OFF -DCHECK_OLEAN_VERSION=ON "${dep_args[@]}" ${lto_args[@]+"${lto_args[@]}"}

@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter
 import contextlib
+import gzip
 import hashlib
 import json
 import os
@@ -126,10 +127,77 @@ def train(args, toolchain, env):
     return runs
 
 
+# Clang names a static function in a profile `FILE;NAME`, FILE as the compiler was given it. CMake gives the C++ files
+# of the runtime and kernel absolute paths, so the text profile names their source directory by this placeholder, which
+# scripts/pgo-flags.sh replaces with the building tree's. Lean's generated C is compiled from `src` with a path relative
+# to the build directory: these files are named as the standard layout names them, `src` next to `build/release` (the
+# in-tree build and scripts/build-version.sh's trees alike). Only closed terms and their initializers are static there.
+SOURCE_PLACEHOLDER = "@LEANER_SRC@/"
+STANDARD_TEMP = "../build/release/stage1/lib/temp/"
+# A call target in a file of the training build's own (`leanc`'s main, the Lake worker's temporary directory), which no
+# other build names alike.
+BUILD_PLACEHOLDER = "@LEANER_BUILD@/"
+
+
+def write_text_profile(args, profile, stage1):
+    """The profile as scripts/build.sh and scripts/build-version.sh apply it by default (docs/building.md): LLVM's
+    sparse text format, which every Clang's own llvm-profdata converts to the binary format that Clang reads, with no
+    path of the machine that trained it, compressed reproducibly (gzip -9, no name or time). LLVM reads the format by
+    position, skipping blank and `#` lines: a header (`:ir`), then per function its name, hash, counters and value
+    profiles (call targets, `NAME:COUNT`). The functions of files only the training build had are left out: initializers
+    run once, whose names no other build gives."""
+    text = subprocess.run([str(args.profdata), "merge", "--sparse", "--text", "-o", "-", str(profile)],
+                          check=True, capture_output=True, text=True).stdout
+    source = str(args.source / "src") + "/"
+    temp = os.path.relpath(stage1 / "lib" / "temp", args.source / "src") + "/"
+    lines = text.split("\n")
+    start = 0
+    while start < len(lines) and lines[start].startswith(("#", ":")):
+        start += 1
+    records, dropped = [], []
+    for record in "\n".join(lines[start:]).split("\n\n"):
+        record = record.strip("\n")
+        if not record:
+            continue
+        kept = []
+        for n, line in enumerate(record.split("\n")):
+            file, sep, rest = line.partition(";")
+            if sep and not line.startswith("#"):
+                if line.startswith(source):
+                    line = SOURCE_PLACEHOLDER + line[len(source):]
+                elif line.startswith(temp):
+                    line = STANDARD_TEMP + line[len(temp):]
+                elif n == 0:
+                    dropped.append(line)
+                    break
+                else:
+                    line = BUILD_PLACEHOLDER + os.path.basename(file) + sep + rest
+            kept.append(line)
+        else:
+            records.append("\n".join(kept))
+    data = "\n".join(lines[:start]) + "\n" + "\n\n".join(records) + "\n"
+    local = [line for line in data.split("\n") if line.startswith("/") or str(args.output) in line or
+             str(args.source) in line or ("/lib/temp/" in line and not line.startswith(STANDARD_TEMP))]
+    if local:
+        raise RuntimeError(f"{len(local)} lines of the text profile still name a local path, the first: {local[0]!r}")
+    args.text_profile.parent.mkdir(parents=True, exist_ok=True)
+    with args.text_profile.open("wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, compresslevel=9,
+                                                             mtime=0) as stream:
+        stream.write(data.encode())
+    return dict(functions=len(records), left_out=len(dropped), bytes=args.text_profile.stat().st_size,
+                sha256=digest(args.text_profile))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--train", type=Path, required=True)
+    parser.add_argument("--train", type=Path, required=True, action="append",
+                        help="a corpus of requests to train on; given more than once, their rows in that order")
+    parser.add_argument("--text-profile", type=Path,
+                        help="also write the profile in the form the build scripts apply by default, such as "
+                             "profiles/pgo/lean.proftext.gz")
+    parser.add_argument("--profile-only", action="store_true",
+                        help="stop once the profile is written, without building the optimized compiler")
     parser.add_argument("--source", type=Path, default=Path(__file__).resolve().parents[1] / "compiler")
     parser.add_argument("--bootstrap", type=Path, help="existing unmodified stage0 toolchain")
     parser.add_argument("--jobs", type=int, default=2)
@@ -152,16 +220,25 @@ def main():
         args.profdata = subprocess.check_output(["xcrun", "--find", "llvm-profdata"], text=True).strip()
     if not all((args.cmake, args.cc, args.cxx, args.profdata)):
         parser.error("Clang, clang++, matching llvm-profdata and CMake are required")
-    for field in ("output", "train", "source", "bootstrap", "mathlib_env"):
+    for field in ("output", "source", "bootstrap", "mathlib_env", "text_profile"):
         if getattr(args, field) is not None:
             setattr(args, field, getattr(args, field).resolve())
+    args.train = [path.resolve() for path in args.train]
     if args.output.exists():
         parser.error("output already exists; use a fresh directory to preserve prior builds")
-    if not args.train.is_file() or args.heartbeats <= 0 or args.timeout <= 0 or args.jobs <= 0:
+    if not all(path.is_file() for path in args.train) or args.heartbeats <= 0 or args.timeout <= 0 or args.jobs <= 0:
         parser.error("training file, positive heartbeats and timeout are required")
+    if args.profile_only and not args.text_profile:
+        parser.error("--profile-only writes only the text profile: give --text-profile")
     args.output.mkdir(parents=True)
     profiles = args.output / "profiles"
     profiles.mkdir()
+    if len(args.train) == 1:
+        args.train = args.train[0]
+    else:
+        joined = args.output / "training.jsonl"
+        joined.write_text("".join(path.read_text().rstrip("\n") + "\n" for path in args.train))
+        args.train = joined
     env = {k: v for k, v in os.environ.items() if k not in ("LEAN_PATH", "LEAN_SYSROOT")}
     env["LEAN_NUM_THREADS"] = str(args.jobs)
     env["PATH"] = str(Path(args.cmake).parent) + os.pathsep + env["PATH"]
@@ -193,6 +270,13 @@ def main():
         profile = profiles / "lean.profdata"
         run([args.profdata, "merge", "-o", profile, *raw], args.output / "merge.log")
         run([args.profdata, "show", "--all-functions", "--counts", profile], args.output / "profile-summary.log")
+        if args.text_profile:
+            metadata["text_profile"] = dict(path=str(args.text_profile), **write_text_profile(args, profile, instrumented))
+        if args.profile_only:
+            metadata.update(seconds=time.time() - started, profile_sha256=digest(profile))
+            (args.output / "build.json").write_text(json.dumps(metadata, indent=2) + "\n")
+            print(args.text_profile)
+            return
         bootstrap = args.bootstrap or instrumented.parent / "stage0"
         flags = "-fprofile-use=" + str(profile)
         optimized = build(args, "optimized", flags + " -flto=thin" if args.lto else flags, bootstrap, env)

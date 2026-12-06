@@ -64,11 +64,20 @@ if [[ ${LEANER_LTO:-thin-cxx} != off ]]; then
     link_args=(-DSTAGE1_LEAN_EXTRA_LINKER_FLAGS=-fuse-ld=lld)
   fi
 fi
-# A profile from `scripts/pgo-cxx.py` guides the C++ runtime and kernel: 3 to 4% less checking time, no
-# other object touched. The path must exist; a missing file is a wrong invocation, not a plain build.
+# Profile-guided optimization is the default: profiles/pgo/lean.proftext.gz, trained on Mathlib proofs outside the
+# benchmark corpus, guides Lean's generated C, the runtime and the kernel (docs/building.md); `LEANER_PGO=off` builds
+# without it, and scripts/pgo-flags.sh says when the compiler cannot use it. A profile from `scripts/pgo-cxx.py`
+# (`LEANER_PGO_PROFILE`) replaces it and guides the C++ runtime and kernel alone. Its path must exist; a missing file
+# is a wrong invocation, not a plain build.
 if [[ -n ${LEANER_PGO_PROFILE:-} ]]; then
   [[ -f $LEANER_PGO_PROFILE ]] || { printf '%s\n' "LEANER_PGO_PROFILE is not a file: $LEANER_PGO_PROFILE" >&2; exit 2; }
   cxx_flags+="${cxx_flags:+ }-fprofile-use=$LEANER_PGO_PROFILE"
+else
+  pgo_flags=$("$tool_dir/scripts/pgo-flags.sh" "$tool_dir/compiler/build/release" "$tool_dir/compiler/src")
+  if [[ -n $pgo_flags ]]; then
+    cxx_flags+="${cxx_flags:+ }$pgo_flags"
+    c_flags+="${c_flags:+ }$pgo_flags"
+  fi
 fi
 # The C flags are given even when empty: the CMake cache would keep an earlier configuration's.
 lto_args=("-DSTAGE1_LEAN_EXTRA_CXX_FLAGS=$cxx_flags" "-DSTAGE1_CMAKE_C_FLAGS=$c_flags" "-DSTAGE1_LEANC_OPTS=$c_flags"

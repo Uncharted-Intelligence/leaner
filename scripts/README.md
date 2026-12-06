@@ -19,7 +19,8 @@
 | script | what it does |
 |---|---|
 | `pgo-cxx.py` | profile-guided optimization of the C++ runtime and kernel, in an existing build |
-| `build-pgo.py` | a fully profile-guided compiler, in fresh build directories |
+| `build-pgo.py` | a fully profile-guided compiler, in fresh build directories; with `--text-profile`, the profile the builds apply by default |
+| `pgo-flags.sh` | the flags with which `build.sh` and `build-version.sh` apply the PGO profile (`LEANER_PGO`) |
 | `build-native-tactics.py`, `native_manifest.lean` | a bundle of compiled Mathlib tactics (currently targets Lean `4.35.0`); see [running fast](../docs/performance.md#compiled-tactics) |
 | `build-linarith-overlay.py`, `build-funprop-overlay.py` | the Mathlib overlays in [`overlays/`](../overlays) (currently target Lean `4.35.0`) |
 

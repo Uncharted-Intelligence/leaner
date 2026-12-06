@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import re
@@ -522,6 +523,7 @@ def test_f2_build_sh_rejects_invalid_jobs_lto_and_missing_pgo(
         {"JOBS": "abc"},
         {"LEANER_LTO": "bogus"},
         {"LEANER_PGO_PROFILE": "/nonexistent/profile.profdata"},
+        {"LEANER_PGO": "/nonexistent/lean.proftext.gz"},
     ]
     for extra in cases:
         proc = run_cmd(
@@ -541,7 +543,8 @@ def test_f2_build_sh_probes_the_compiler_its_build_directory_uses(
     # ThinLTO, with only a message saying the toolchain could not link it.
     tool = tmp_path / "tool"
     (tool / "scripts").mkdir(parents=True)
-    shutil.copy(repo_root / "scripts" / "build.sh", tool / "scripts" / "build.sh")
+    for script in ("build.sh", "pgo-flags.sh"):
+        shutil.copy(repo_root / "scripts" / script, tool / "scripts" / script)
     stub_bin = tmp_path / "stub_bin"
     stub_bin.mkdir()
     args_file = tmp_path / "cmake-args"
@@ -571,6 +574,73 @@ def test_f2_build_sh_probes_the_compiler_its_build_directory_uses(
     assert proc.returncode == 0, proc.stderr
     assert "-DSTAGE1_LEAN_EXTRA_CXX_FLAGS=" in args_file.read_text().splitlines(), proc.stderr
     assert "cannot link with ThinLTO" in proc.stderr
+
+
+def test_f2_build_sh_applies_the_pgo_profile_by_default_and_off_removes_it(
+    repo_root: Path, hermetic_env: HermeticEnv, tmp_path: Path
+) -> None:
+    # Profile-guided optimization is the default build (S61). The repository's text profile is converted by the
+    # compiler's own llvm-profdata, with the placeholder of the static C++ functions' files replaced by the tree's
+    # `src`, and reaches the C++ runtime and kernel, the runtime's C and Lean's generated C. `LEANER_PGO=off` has to
+    # give the C flags again, empty: the CMake cache keeps an earlier configuration's flags that are not given.
+    tool = tmp_path / "tool"
+    (tool / "scripts").mkdir(parents=True)
+    for script in ("build.sh", "pgo-flags.sh"):
+        shutil.copy(repo_root / "scripts" / script, tool / "scripts" / script)
+    (tool / "compiler" / "src").mkdir(parents=True)
+    (tool / "profiles" / "pgo").mkdir(parents=True)
+    with gzip.open(tool / "profiles" / "pgo" / "lean.proftext.gz", "wt", encoding="utf-8") as stream:
+        stream.write("# IR level Instrumentation Flag\n:ir\n@LEANER_SRC@/runtime/object.cpp;_ZL3delv\n"
+                     "# Func Hash:\n1\n# Num Counters:\n1\n# Counter Values:\n7\n")
+    stub_bin = tmp_path / "stub_bin"
+    stub_bin.mkdir()
+    args_file = tmp_path / "cmake-args"
+    compiler = ('#!/bin/sh\n[ "$1" = --version ] && { echo "clang version 18.1.3 (stub)"; exit 0; }\n'
+                'while [ $# -gt 0 ]; do [ "$1" = -o ] && : > "$2"; shift; done\n')
+    stubs = {
+        "brew": "#!/bin/sh\nprintf '%s\\n' /nonexistent\n",
+        "clang": compiler,
+        "clang++": compiler,
+        "lld": "#!/bin/sh\nexit 0\n",
+        # `llvm-profdata merge -o OUT IN`, next to the compiler: a copy stands for the conversion.
+        "llvm-profdata": '#!/bin/sh\n[ "$1" = merge ] && [ "$2" = -o ] && cp "$4" "$3"\n',
+        "cmake": f'#!/bin/sh\nprintf "%s\\n" "$@" > "{args_file}"\n',
+        "make": "#!/bin/sh\nexit 0\n",
+    }
+    for name, text in stubs.items():
+        (stub_bin / name).write_text(text, encoding="utf-8")
+        (stub_bin / name).chmod(0o755)
+    env = hermetic_env.clean_env({"CC": str(stub_bin / "clang"), "CXX": str(stub_bin / "clang++"), "CMAKE": None},
+                                 path_prefix=[stub_bin])
+    build = ["bash", str(tool / "scripts" / "build.sh")]
+
+    def configured() -> list[str]:
+        return args_file.read_text(encoding="utf-8").splitlines()
+
+    proc = run_cmd(build, cwd=tool, env=env)
+    assert proc.returncode == 0, proc.stderr
+    pgo = tool / "compiler" / "build" / "release" / "pgo"
+    flags = f"-fprofile-use={pgo / 'lean.profdata'} -Wno-backend-plugin"
+    assert f"-DSTAGE1_LEAN_EXTRA_CXX_FLAGS=-flto=thin {flags}" in configured(), configured()
+    assert f"-DSTAGE1_CMAKE_C_FLAGS={flags}" in configured(), configured()
+    assert f"-DSTAGE1_LEANC_OPTS={flags}" in configured(), configured()
+    source = (tool / "compiler" / "src").resolve()
+    assert f"\n{source}/runtime/object.cpp;_ZL3delv\n" in (pgo / "lean.profdata").read_text(encoding="utf-8")
+    proc = run_cmd(build, cwd=tool, env={**env, "LEANER_PGO": "off"})
+    assert proc.returncode == 0, proc.stderr
+    assert not [arg for arg in configured() if "-fprofile-use" in arg], configured()
+    assert "-DSTAGE1_CMAKE_C_FLAGS=" in configured() and "-DSTAGE1_LEANC_OPTS=" in configured(), configured()
+    # A converter that fails, or a profile that is missing: the build goes on without one and says so.
+    (stub_bin / "llvm-profdata").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    proc = run_cmd(build, cwd=tool, env=env)
+    assert proc.returncode == 0, proc.stderr
+    assert "could not convert" in proc.stderr and "building without a profile" in proc.stderr, proc.stderr
+    assert not [arg for arg in configured() if "-fprofile-use" in arg], configured()
+    (tool / "profiles" / "pgo" / "lean.proftext.gz").unlink()
+    proc = run_cmd(build, cwd=tool, env=env)
+    assert proc.returncode == 0, proc.stderr
+    assert "no profile at" in proc.stderr, proc.stderr
+    assert not [arg for arg in configured() if "-fprofile-use" in arg], configured()
 
 
 def test_f2_build_sh_gives_the_c_flags_again_when_lto_returns_to_the_default(
@@ -706,6 +776,91 @@ def test_f2_build_pgo_leaves_the_normal_builds_tests_alone(
     configured = log.read_text(encoding="utf-8").split()
     assert [Path(d).parent.parent.parent.name for d in configured] == ["instrumented", "optimized"], configured
     assert env_script.read_text(encoding="utf-8") == normal
+
+
+def test_f2_build_pgo_writes_a_text_profile_that_names_no_local_path(
+    repo_root: Path, hermetic_env: HermeticEnv, tmp_path: Path
+) -> None:
+    # The repository's profile is `build-pgo.py --text-profile` (S61). Clang names a static function by its file as
+    # the compiler was given it: a C++ file by its absolute path in the training tree, Lean's generated C by its path
+    # from `src` into the training build directory, `leanc`'s main and the Lake worker by absolute paths in that
+    # directory. Such names would match no other tree and would publish the training machine's paths: the source
+    # directory becomes `@LEANER_SRC@/` (scripts/pgo-flags.sh puts the building tree's back), the generated C takes
+    # the standard layout's path, functions of the training build's own files are left out, and call targets in them
+    # renamed. `--profile-only` builds no optimized compiler.
+    base = tmp_path.resolve()
+    source = base / "compiler"
+    (source / "tests").mkdir(parents=True)
+    (source / "src").mkdir()
+    out = base / "pgo"
+    stage1 = out / "instrumented" / "build" / "release" / "stage1"
+    temp = os.path.relpath(stage1 / "lib" / "temp", source / "src")
+    text = base / "profile.proftext"
+    text.write_text(
+        "# IR level Instrumentation Flag\n:ir\n"
+        f"{source}/src/runtime/object.cpp;_ZL3delv\n# Func Hash:\n1\n# Num Counters:\n1\n# Counter Values:\n7\n"
+        "# Num Value Kinds:\n1\n# ValueKind = IPVK_IndirectCallTarget:\n0\n# NumValueSites:\n1\n2\n"
+        f"{stage1}/libexec/leaner/lake/.lake-worker-x1/Worker.c;_init_l_w:3\nl_Lean_Meta_whnf:2\n\n"
+        f"{temp}/Init/Core.c;_init_l_c\n# Func Hash:\n2\n# Num Counters:\n1\n# Counter Values:\n1\n\n"
+        f"{stage1}/lib/lean/temp/Leanc.c;_init_l_main\n# Func Hash:\n3\n# Num Counters:\n1\n# Counter Values:\n1\n\n"
+        "l_Lean_Meta_whnf\n# Func Hash:\n4\n# Num Counters:\n1\n# Counter Values:\n9\n\n",
+        encoding="utf-8",
+    )
+    stub_bin = tmp_path / "stub_bin"
+    stub_bin.mkdir()
+    log = tmp_path / "configured"
+    lean = (
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "if sys.argv[1:] == ['--version']:\n"
+        "    print('Lean (version 4.35.0, stub)'); sys.exit()\n"
+        "profile = os.environ['LLVM_PROFILE_FILE'].replace('%m', 'm').replace('%p', str(os.getpid()))\n"
+        "open(profile, 'w').write('profile')\n"
+        "for line in sys.stdin:\n"
+        "    print(json.dumps({'id': json.loads(line)['id'], 'ok': True}))\n"
+    )
+    stubs = {
+        "cmake": "#!/bin/bash\n" + _CONFIGURE_TESTS.format(log=log) + (
+            'while [ $# -gt 0 ]; do [ "$1" = -B ] && dir=$2; shift; done\n'
+            'mkdir -p "$dir/stage1/bin"\n'
+            f'cp "{stub_bin}/lean.py" "$dir/stage1/bin/lean"\n'
+            'write_test_env "$PWD/tests" "$dir/stage1"\n'
+        ),
+        "make": "#!/bin/sh\nexit 0\n",
+        "cc": "#!/bin/sh\necho 'clang version 18 (stub)'\n",
+        # `merge -o OUT RAW...` and `show ...`; `merge --sparse --text -o - PROFILE` prints the text above.
+        "profdata": f'#!/bin/sh\n[ "$2" = --sparse ] && exec cat "{text}"\n[ "$1" = merge ] && : > "$3"\nexit 0\n',
+        "lean.py": lean,
+    }
+    for name, body in stubs.items():
+        (stub_bin / name).write_text(body, encoding="utf-8")
+        (stub_bin / name).chmod(0o755)
+    train = tmp_path / "train.jsonl"
+    train.write_text(json.dumps({"id": "a", "cmd": "theorem a : True := trivial", "target": "a",
+                                 "statement": "True"}) + "\n", encoding="utf-8")
+    profile = base / "lean.proftext.gz"
+    proc = run_cmd(
+        [sys.executable, str(repo_root / "scripts" / "build-pgo.py"), "--output", str(out), "--train", str(train),
+         "--train", str(train), "--source", str(source), "--cmake", str(stub_bin / "cmake"),
+         "--cc", str(stub_bin / "cc"), "--cxx", str(stub_bin / "cc"), "--profdata", str(stub_bin / "profdata"),
+         "--profile-only", "--text-profile", str(profile)],
+        env=hermetic_env.clean_env(path_prefix=[stub_bin]),
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert [Path(d).parent.parent.parent.name for d in log.read_text(encoding="utf-8").split()] == ["instrumented"]
+    written = gzip.decompress(profile.read_bytes()).decode()
+    assert written == (
+        "# IR level Instrumentation Flag\n:ir\n"
+        "@LEANER_SRC@/runtime/object.cpp;_ZL3delv\n# Func Hash:\n1\n# Num Counters:\n1\n# Counter Values:\n7\n"
+        "# Num Value Kinds:\n1\n# ValueKind = IPVK_IndirectCallTarget:\n0\n# NumValueSites:\n1\n2\n"
+        "@LEANER_BUILD@/Worker.c;_init_l_w:3\nl_Lean_Meta_whnf:2\n\n"
+        "../build/release/stage1/lib/temp/Init/Core.c;_init_l_c\n# Func Hash:\n2\n# Num Counters:\n1\n"
+        "# Counter Values:\n1\n\n"
+        "l_Lean_Meta_whnf\n# Func Hash:\n4\n# Num Counters:\n1\n# Counter Values:\n9\n"
+    ), written
+    metadata = json.loads((out / "build.json").read_text(encoding="utf-8"))
+    assert metadata["text_profile"]["functions"] == 3 and metadata["text_profile"]["left_out"] == 1, metadata
+    assert metadata["training"]["interpreted"]["requests"] == 2, metadata
 
 
 def test_f2_check_sh_upstream_runs_the_tests_with_the_stage_it_checks(

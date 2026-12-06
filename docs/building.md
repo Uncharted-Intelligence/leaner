@@ -83,15 +83,65 @@ since `cc` is usually gcc.
 
 ### Profile-guided builds
 
-`scripts/pgo-cxx.py --build DIR --output OUT --train CORPUS` trains a profile
-for the C++ runtime and kernel on a corpus of Mathlib proofs (`CORPUS`, such as
-`profiles/training-mathlib.jsonl`) and rebuilds those objects with it, in place
-in the stage1 build directory `DIR`, keeping the profiles and logs in `OUT`;
-`LEANER_PGO_PROFILE=FILE scripts/build.sh` uses such a profile.
-`scripts/build-pgo.py --output OUT --train CORPUS --lto` builds a fully
-profile-guided compiler, Lean's generated C included, in fresh build
-directories under `OUT`, and leaves the normal build alone. `profiles/` holds the training sets: 400
-Mathlib proofs and 38 tactic-heavy proofs.
+Both build scripts apply a profile-guided optimization (PGO) profile by
+default. `profiles/pgo/lean.proftext.gz`, trained on Mathlib proofs outside the
+benchmark corpus, tells the compiler which paths of Lean's generated C, the
+runtime and the kernel are hot, and the compiler lays out and inlines them for
+those paths. The program computes the same results; only the machine code
+differs. `LEANER_PGO` chooses the profile:
+
+| value | effect |
+|---|---|
+| unset or `auto` | the repository's profile (default) |
+| `off` | no profile |
+| a path | that text profile, in the form `--text-profile` below writes |
+
+On an Apple M5 Max (18 cores, Apple Clang 21), a build of the same commit
+with a profile trained the same way but nine days of commits earlier, and
+so partly out of date, checked the 10,000 proofs of
+`benchmark/mathlib-10000.jsonl.gz`, none of which it was trained on, in 10.1%
+less time than a build without a profile (12 workers, five interleaved rounds,
+import excluded; 29,800 against 33,096 and 33,176 ms, A/A spread 0.24%), with
+identical verdicts. It ran 3.9% fewer instructions and 8.8% fewer cycles, and
+took no longer to build (706 against 704 s at 4 jobs).
+
+The profile is in LLVM's text format, which Clang reads only after its own
+`llvm-profdata` converts it. `scripts/pgo-flags.sh` does this into the build
+directory's `pgo/`, with the `llvm-profdata` beside the compiler the build uses
+(Xcode's for Apple's Clang, then `llvm-profdata-N` for Clang N, then
+`llvm-profdata`), and checks that the compiler reads the result. When the
+compiler is not Clang, no converter is found, or the compiler cannot read what
+it wrote, the build goes on without a profile and says so. A function changed
+since the profile was trained loses its part of the profile and is compiled as
+without one; the rest still applies. A configured build directory applies a new
+profile to what it compiles next; a fresh build applies it everywhere.
+
+Refresh the profile after large changes. `ENV.json` holds the environment the
+training runs see, with Mathlib's `LEAN_PATH` (`{"LEAN_PATH": "..."}`):
+
+```sh
+scripts/build-pgo.py --output OUT --jobs 8 --imports Mathlib --mathlib-env ENV.json \
+  --train profiles/training-near.jsonl --train profiles/training-tactics.jsonl \
+  --profile-only --text-profile profiles/pgo/lean.proftext.gz
+```
+
+`profiles/training-near.jsonl` holds 400 Mathlib theorems outside
+`benchmark/mathlib-10000.jsonl.gz`, drawn from `benchmark/neighbors.py --seed 1`,
+and `profiles/training-tactics.jsonl` 38 tactic-heavy proofs. Never train a
+profile on the proofs it is measured on: 397 of the 400 proofs of
+`profiles/training-mathlib.jsonl` are in that corpus. `--text-profile` names
+no path of the machine that trained the profile: Clang names a static function
+by its file, so the C++ source directory becomes `@LEANER_SRC@/`, which
+`scripts/pgo-flags.sh` replaces with the building tree's.
+
+Other profiles are opt-in. `scripts/pgo-cxx.py --build DIR --output OUT --train CORPUS`
+trains a profile for the C++ runtime and kernel on a corpus of Mathlib proofs
+(`CORPUS`) and rebuilds those objects with it, in place in the stage1 build
+directory `DIR`, keeping the profiles and logs in `OUT`;
+`LEANER_PGO_PROFILE=FILE scripts/build.sh` uses such a profile in place of the
+repository's. `scripts/build-pgo.py --output OUT --train CORPUS --lto` builds a
+fully profile-guided compiler, linked with ThinLTO over Lean's generated C as
+well, in fresh build directories under `OUT`, and leaves the normal build alone.
 
 Qualify an optimized build before using it: train on half of a corpus and compare
 on the other half against a normal build of the same commit, with
