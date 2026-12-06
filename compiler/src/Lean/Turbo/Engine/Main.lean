@@ -1500,6 +1500,8 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     let raceIds ← IO.mkRef ({} : PersistentHashMap String Nat)
     let idIndex ← IO.mkRef ({} : PersistentHashMap String Nat)
     let cancelledRef ← Lean.Turbo.Engine.Mutex.new ({} : PersistentHashSet Nat)
+    -- How often each request was stopped by a cancellation the pool did not send (B298).
+    let strayRef ← Lean.Turbo.Engine.Mutex.new ({} : PersistentHashMap Nat Nat)
     let droppedRef ← Lean.Turbo.Engine.Mutex.new ({} : PersistentHashSet Nat)
     let laneCurrent ← IO.mkRef (Array.replicate n (none : Option Nat))
     let laneWorker ← IO.mkRef (Array.range n)
@@ -1819,15 +1821,31 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     let emit : Nat → String → Bool → IO Unit := fun k text checked => do
       let mut text := text
       if cfg.mode == .kernel then text := kernelVerdict ((← reqsRef.get).get! k) text
-      let verdict? := (Json.parse text).toOption
-      let flag := fun name => (verdict?.bind fun j => (j.getObjValAs? Bool name).toOption).getD false
-      let canceled := flag "canceled"
+      let mut verdict? := (Json.parse text).toOption
+      let mut canceled := (verdict?.bind fun j => (j.getObjValAs? Bool "canceled").toOption).getD false
       if canceled then
         let ours ← cancelledRef.atomically (do return (← get).contains k : Lean.Turbo.Engine.AtomicT (PersistentHashSet Nat) IO Bool)
-        -- A signal meant for the worker's previous request stopped this one: it is checked again.
+        -- A signal meant for the worker's previous request stopped this one: it is checked again, twice at most. A
+        -- request stopped so every time it runs, one whose commands signal the worker's own process (which only a
+        -- check without `--strict` can make), was checked again without end, and the stream answered nothing after
+        -- it (review-c29 X1, B298); it is answered a failure that says so, as `lean` accepts nothing of a process
+        -- that such a signal ends.
         unless ours do
-          requeue #[k]
-          return
+          let stopped ← strayRef.atomically (do
+            let m ← get
+            let n := (m.find? k).getD 0
+            set (m.insert k (n + 1))
+            return n : Lean.Turbo.Engine.AtomicT (PersistentHashMap Nat Nat) IO Nat)
+          if stopped < 2 || verdict?.isNone then
+            requeue #[k]
+            return
+          let some j := verdict? | return
+          let j := ((j.setObjVal! "canceled" (.bool false)).setObjVal! "ok" (.bool false)).setObjVal! "errors"
+            (.arr #[.str "stopped three times by a cancellation signal that the pool did not send"])
+          text := j.compress
+          verdict? := some j
+          canceled := false
+      let flag := fun name => (verdict?.bind fun j => (j.getObjValAs? Bool name).toOption).getD false
       -- A check stopped by a cancellation or a deadline says nothing of the same text sent again.
       let conclusive := checked && !(canceled || flag "timeout")
       match (← raceOf.get).find? k with

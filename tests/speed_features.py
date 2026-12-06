@@ -3134,6 +3134,22 @@ class CancellationTests(unittest.TestCase):
                              ("fallback", True, True, 0), fallback)
             self.assertTrue(fallback["timeout"], fallback)
 
+    def test_a_candidate_that_cancels_its_own_worker_is_answered(self):
+        # A check stopped by a cancellation that the pool did not send is taken for one stopped by a signal meant for
+        # the worker's previous request, and checked again. A candidate that signals its own worker's process is
+        # stopped so every time: it was checked again without end, and the stream answered neither it nor the request
+        # after it (review-c29 X1, B298). Now it is checked again twice at most, then answered a failure that says why.
+        signal = ("run_cmd do\n  discard <| IO.Process.output\n"
+                  "    { cmd := \"kill\", args := #[\"-USR1\", toString (← IO.Process.getPID)] }\n"
+                  "theorem proof : True := trivial\n")
+        with Server("--mode", "pool", "--stream", "--spares", "0", "--jobs", "1") as server:
+            server.send(dict(id="self", target="proof", statement="True", cmd=signal))
+            server.send(dict(id="after", target="proof", statement="True", cmd="theorem proof : True := trivial"))
+            got = {r["id"]: r for r in (server.receive(), server.receive())}
+        self.assertEqual((got["self"]["ok"], got["self"]["canceled"]), (False, False), got["self"])
+        self.assertIn("cancellation signal", " ".join(got["self"]["errors"]), got["self"])
+        self.assertTrue(got["after"]["ok"], got["after"])
+
     def test_a_race_is_won_by_a_proof_not_by_sorry(self):
         # A race took the first alternative with `ok` as its verdict and cancelled the rest. A `sorry` is `ok`, with
         # `used_sorry`, and quick: it beat every real proof that took longer. It is the verdict now only when no
