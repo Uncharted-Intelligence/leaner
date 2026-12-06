@@ -1461,8 +1461,11 @@ class SpeedFeatures(unittest.TestCase):
                     resident.wait()
                 resident.stdout.close()
         # The window depends on the machine: where no deadline fell in it, the test showed nothing, and the build before
-        # B288 would have passed it too (review-c29 D4, B297).
-        if not any(not got["ok"] and got.get("timeout") for got in tights):
+        # B288 would have passed it too (review-c29 D4, B297). A timeout is in the window when it carries the overflow:
+        # a deadline that ends the first elaboration before it overflows is a timeout on either build ("deadline
+        # exceeded"), and does not count (review-c31 E4, B304).
+        if not any(not got["ok"] and got.get("timeout")
+                   and "maximum number of heartbeats" in " ".join(got.get("errors", [])) for got in tights):
             self.skipTest("no deadline fell in the window in which the first elaboration ends and the second cannot")
 
     def test_a_header_with_an_interruption_pending_after_an_overflow_is_not_kept(self):
@@ -1477,6 +1480,13 @@ class SpeedFeatures(unittest.TestCase):
         flag = ("set_option synthInstance.maxHeartbeats 60 in\ndef flag : Bool := by\n"
                 "  have _w : W ∧ True := ⟨inferInstance, trivial⟩\n  first\n"
                 "  | (have _q : Q := inferInstance; exact true)\n  | exact false\n")
+        # `lean`'s verdict on the header, which a check that charges no instance answer gives: where it accepts the
+        # header, a `prepare` of it must succeed once it no longer signals (review-c31 E4, B304).
+        lean_ok = batch([dict(id="h", header=F3_DEFS + flag, statement="flag = true", target="target",
+                              cmd="theorem target : flag = true := rfl")],
+                        "--mode", "pool", "--jobs", "1", "--spares", "0", "--no-shared-instances")[0]["ok"]
+        if not lean_ok:
+            self.skipTest("lean rejects the header on this version (v4.33.0: its search for W overflows)")
         with tempfile.TemporaryDirectory(prefix="leaner-speed-") as scratch:
             marker = json.dumps(os.path.join(scratch, "signalled"))
             cancel = (f"run_cmd do\n  unless (← System.FilePath.pathExists (System.FilePath.mk {marker})) do\n"
@@ -1510,9 +1520,7 @@ class SpeedFeatures(unittest.TestCase):
                     with self.subTest(attempt):
                         self.assertFalse(got["ok"], got)
                 self.assertTrue(os.path.exists(json.loads(marker)), "the header never ran")
-                if checked == 0:
-                    # No header was prepared, so nothing was checked (review-c29 D4, B297).
-                    self.skipTest("lean rejects the header on this version (v4.33.0: its search for W overflows)")
+                self.assertGreater(checked, 0, "no prepare of the header succeeded, though lean accepts it")
             finally:
                 resident.stdin.close()
                 try:
