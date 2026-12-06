@@ -6,7 +6,8 @@ inside, and may take answers from a shared scope. Asking for a remembered failur
 charged: `isDefEq x x` cost 2 heartbeats more than without the option, a failure 5 or 8 more, a check of deep terms
 inside a unification 3 more for its key, and a remembered failure was charged what its check took with all of that
 in it (B259 C2, C3, C8). Now a checked run counts what a plain run counts, and a remembered failure is charged what
-the check it stands for would count. Stock Lean does not read the option. -/
+the check it stands for counted, which differs from what checking again would count by the few heartbeats the check's
+cache insertions shift (B309). Stock Lean does not read the option. -/
 
 /-- The heartbeats of `x`, after which the state, the name generator included, is restored. -/
 def heartbeatsOf (x : MetaM Unit) : MetaM Nat := do
@@ -74,9 +75,14 @@ elab "check_defeq" : tactic => do
     for (name, remembered, row) in rows do
       let (plain, checked) ← plainAndChecked row
       let least := plain.foldl min plain[0]!
-      -- Where a remembered failure may answer, it is charged at most what the check counts; elsewhere, the checked
-      -- run counts what the plain run counts.
-      let ok := if remembered then checked.all (· ≤ least) else checked.foldl min checked[0]! == least
+      -- Where a remembered failure may answer, it is charged what the check counted when it was kept, give or take a
+      -- few heartbeats: the check it skips would have added its comparisons to the unifier's caches of the current
+      -- unification, which a plain run's later insertions copy along other paths (after `isExprDefEqAux` on the deep
+      -- failure, a plain run's cache holds 45 entries and a remembered failure's 1), and the second sighting, whose work
+      -- the top-level memo keeps, met such remembered failures inside (B309). Bookkeeping charged as before this
+      -- series cost 7 to 554 heartbeats on these rows. Elsewhere, the checked run counts what the plain run counts.
+      let ok := if remembered then checked.all (fun c => c ≤ least + 4 && least ≤ c + 4)
+        else checked.foldl min checked[0]! == least
       unless ok do
         failures := failures.push m!"{name}: {plain} heartbeats plain, {checked} checked"
     unless failures.isEmpty do

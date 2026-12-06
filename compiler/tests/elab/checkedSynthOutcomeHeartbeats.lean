@@ -12,8 +12,9 @@ had failed as a problem of its own was charged for the problem's search. Now a p
 and what its search found serves no subgoal. Subgoals with one key but made differently cost differently too: `Add Nat`
 as the instance argument `[Add Nat]` is made of no metavariable. What a search found for one served the other, charged
 what it cost there, more or less than the other's search (B259 F9). Now an outcome serves only subgoals made alike. A
-search that uses no outcome of an earlier search costs the same checked and plain; one that uses a failure an earlier
-search found for the same subgoal costs no more checked than plain. Stock Lean does not read the option, and has no
+search that uses no outcome of an earlier search costs the same checked and plain, but for the heartbeat or two that
+the run's instance cache, which holds what a checked search read, shifts; one that uses a failure an earlier search
+found for the same subgoal costs no more checked than plain. Stock Lean does not read the option, and has no
 scopes to register. -/
 
 /-- The heartbeats of `x`, run after `setup`; then the state, the name generator included, is restored. -/
@@ -125,9 +126,15 @@ elab "check_outcomes" : tactic => do
     ("synthInstance? (HAdd Nat Nat ?γ) after synthInstance? (Add Nat)", after (pure addNat), synth hAddNat),
     ("synthInstance? (HAdd Nat Nat ?γ) after synthInstance? (AddWrap Nat)", after (pure addWrapNat), synth hAddNat),
     ("synthInstance? (AddWrap Nat) after synthInstance? (HAdd Nat Nat ?γ)", after hAddNat, synth (pure addWrapNat))]
+  -- Equal, give or take a few heartbeats: a checked search keeps what it read beside its answer in the run's instance
+  -- cache (`rememberReads`), so after the first search that cache holds one entry more than in a plain run, and the
+  -- second search's insertion into it can copy another path (B309). Outcomes taken across these searches before this
+  -- series moved their counts by 28 to 103 heartbeats.
   for (name, setup, row) in alike do
     let (plain, checked) ← plainAndChecked true setup row
-    unless checked.foldl min checked[0]! == plain.foldl min plain[0]! do
+    let c := checked.foldl min checked[0]!
+    let p := plain.foldl min plain[0]!
+    unless c ≤ p + 4 && p ≤ c + 4 do
       failures := failures.push m!"{name}, in one scope: {plain} heartbeats plain, {checked} checked"
   -- Searches that use a failure an earlier search found for a subgoal made alike, which a checked run remembers:
   -- `Twice Nat` after `NeedsNoInst Nat` failed on its own, where the subgoal `NeedsNoInst ?α` is searched, as in Lean,

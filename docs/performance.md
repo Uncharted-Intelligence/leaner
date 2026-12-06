@@ -125,7 +125,12 @@ The charge is close but not exact, because
 an answer taken from an earlier search does not fill the candidate's own caches
 the way searching would have, and a skipped attempt is charged what it cost with
 the caches of its moment, which Lean's attempt may find emptied by a change to
-the environment. On 240 Mathlib proofs, each counted alone and
+the environment. A cache that holds other entries also costs another number of
+heartbeats to add to (each addition copies a path of the table), and the memos
+keep some of what they need beside the answers in the run's caches: a
+remembered failure, or a search after another in one scope, can cost a few
+heartbeats more or less than in `lean`.
+On 240 Mathlib proofs, each counted alone and
 after the others on one worker, nine counts in ten moved by less than 1%, and
 none by more than 10%. With `--no-shared-instances`, the largest change on the
 same proofs was 0.5%: use it when counts should stay as close as possible to a
