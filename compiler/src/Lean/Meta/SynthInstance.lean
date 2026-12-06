@@ -243,6 +243,12 @@ private structure SharingState where
 
 private abbrev SynthShareM := ReaderT (Option (IO.Ref SharingState)) SynthM
 
+/-- A shared search's new sharing state, in its `some`. Not inlined, so that the `some` is made inside the call, within
+the uncharged window around it: inlined, the compilers of v4.33 and v4.34 made it after the window had set the count
+back, which charged every search with a shared scope one heartbeat more than a search without (B309). -/
+@[noinline] private def newSharingState : BaseIO (Option (IO.Ref SharingState)) :=
+  some <$> IO.mkRef {}
+
 def checkSystem : SynthM Unit := do
   Core.checkInterrupted
   Core.checkMaxHeartbeatsCore "typeclass" `synthInstance.maxHeartbeats (← read).maxHeartbeats
@@ -1293,7 +1299,7 @@ def mainWithFailures (type : Expr) (maxResultSize : Nat) : MetaM Outcome :=
      let shares := opts.natNeZero `synthInstance.sharedScope
      let run := do
        -- What a shared search notes of itself is not charged (`noteRead`), nor is the state it notes it in.
-       let share? ← if shares then withoutHeartbeatsIO (some <$> IO.mkRef ({} : SharingState)) else pure none
+       let share? ← if shares then withoutHeartbeatsIO newSharingState else pure none
        tryCatchRuntimeEx
          ((action.run share?).run { maxResultSize := maxResultSize, maxHeartbeats := getMaxHeartbeats opts } |>.run' {})
          fun ex =>

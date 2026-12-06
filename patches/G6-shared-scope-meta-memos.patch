@@ -1182,7 +1182,7 @@ index 830ee45..9bb2474 100644
  /--
  As with `getUnfoldableConst?` but return `none` instead of failing if the constant is not found.
 diff --git a/src/Lean/Meta/SynthInstance.lean b/src/Lean/Meta/SynthInstance.lean
-index 6a03f99..699e571 100644
+index 6a03f99..3bdd032 100644
 --- a/src/Lean/Meta/SynthInstance.lean
 +++ b/src/Lean/Meta/SynthInstance.lean
 @@ -4,15 +4,22 @@ Released under Apache 2.0 license as described in the file LICENSE.
@@ -1221,7 +1221,7 @@ index 6a03f99..699e571 100644
  register_builtin_option backward.synthInstance.canonInstances : Bool := {
    defValue := true
    descr := "use optimization that relies on 'morally canonical' instances during type class resolution"
-@@ -191,6 +204,45 @@ structure State where
+@@ -191,6 +204,51 @@ structure State where
  
  abbrev SynthM := ReaderT Context $ StateRefT State MetaM
  
@@ -1264,10 +1264,16 @@ index 6a03f99..699e571 100644
 +
 +private abbrev SynthShareM := ReaderT (Option (IO.Ref SharingState)) SynthM
 +
++/-- A shared search's new sharing state, in its `some`. Not inlined, so that the `some` is made inside the call, within
++the uncharged window around it: inlined, the compilers of v4.33 and v4.34 made it after the window had set the count
++back, which charged every search with a shared scope one heartbeat more than a search without (B309). -/
++@[noinline] private def newSharingState : BaseIO (Option (IO.Ref SharingState)) :=
++  some <$> IO.mkRef {}
++
  def checkSystem : SynthM Unit := do
    Core.checkInterrupted
    Core.checkMaxHeartbeatsCore "typeclass" `synthInstance.maxHeartbeats (← read).maxHeartbeats
-@@ -198,8 +250,24 @@ def checkSystem : SynthM Unit := do
+@@ -198,8 +256,24 @@ def checkSystem : SynthM Unit := do
  instance : Inhabited (SynthM α) where
    default := fun _ _ => default
  
@@ -1294,7 +1300,7 @@ index 6a03f99..699e571 100644
    -- We must retrieve `localInstances` before we use `forallTelescopeReducing` because it will update the set of local instances
    let localInstances ← getLocalInstances
    forallTelescopeReducing type fun _ type => do
-@@ -209,23 +277,19 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
+@@ -209,23 +283,19 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
      | some className =>
        let globalInstances ← getGlobalInstancesIndex
        let result ← globalInstances.getUnify type
@@ -1322,7 +1328,7 @@ index 6a03f99..699e571 100644
          | _ => panic! "global instance is not a constant"
        for linst in localInstances do
          if linst.className == className then
-@@ -238,37 +302,260 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
+@@ -238,37 +308,260 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
              return order
            result := result.push { val := linst.fvar, synthOrder }
        trace[Meta.synthInstance.instances] result.map (·.val)
@@ -1594,7 +1600,7 @@ index 6a03f99..699e571 100644
  def findEntry? (key : Expr) : SynthM (Option TableEntry) := do
    return (← get).tableEntries[key]?
  
-@@ -534,8 +821,12 @@ private def removeUnusedArguments? (mctx : MetavarContext) (mvar : Expr) : MetaM
+@@ -534,8 +827,12 @@ private def removeUnusedArguments? (mctx : MetavarContext) (mvar : Expr) : MetaM
            trace[Meta.synthInstance.unusedArgs] "{mvarType}\nhas unused arguments, reduced type{indentExpr mvarType'}\nTransformer{indentExpr transformer}"
            return some (mvarType', transformer)
  
@@ -1609,7 +1615,7 @@ index 6a03f99..699e571 100644
    /- Filter out subgoals that have already been assigned when solving typing constraints.
      This may happen when a local instance type depends on other local instances.
      For example, in Mathlib, we have
-@@ -561,7 +852,7 @@ def consume (cNode : ConsumerNode) : SynthM Unit := do
+@@ -561,7 +858,7 @@ def consume (cNode : ConsumerNode) : SynthM Unit := do
       | none       =>
         -- Remove unused arguments and try again, see comment at `removeUnusedArguments?`
         match (← removeUnusedArguments? cNode.mctx mvar) with
@@ -1618,7 +1624,7 @@ index 6a03f99..699e571 100644
         | some (mvarType', transformer) =>
           let key' ← withMCtx cNode.mctx <| mkTableKey mvarType'
           match (← findEntry? key') with
-@@ -569,8 +860,10 @@ def consume (cNode : ConsumerNode) : SynthM Unit := do
+@@ -569,8 +866,10 @@ def consume (cNode : ConsumerNode) : SynthM Unit := do
             let (mctx', mvar') ← withMCtx cNode.mctx do
               let mvar' ← mkFreshExprMVar mvarType'
               return (← getMCtx, mvar')
@@ -1630,7 +1636,7 @@ index 6a03f99..699e571 100644
             let answers' ← entry'.answers.mapM fun a => withMCtx cNode.mctx do
               let trAnswr := Expr.betaRev transformer #[← instantiateMVars a.result.expr]
               let trAnswrType ← inferType trAnswr
-@@ -579,10 +872,17 @@ def consume (cNode : ConsumerNode) : SynthM Unit := do
+@@ -579,10 +878,17 @@ def consume (cNode : ConsumerNode) : SynthM Unit := do
               { s with
                 resumeStack  := answers'.foldl (fun s answer => s.push (cNode, answer)) s.resumeStack,
                 tableEntries := s.tableEntries.insert key' { entry' with waiters := entry'.waiters.push waiter } }
@@ -1652,7 +1658,7 @@ index 6a03f99..699e571 100644
  
  def getTop : SynthM GeneratorNode :=
    return (← get).generatorStack.back!
-@@ -590,8 +890,7 @@ def getTop : SynthM GeneratorNode :=
+@@ -590,8 +896,7 @@ def getTop : SynthM GeneratorNode :=
  @[inline] def modifyTop (f : GeneratorNode → GeneratorNode) : SynthM Unit :=
    modify fun s => { s with generatorStack := s.generatorStack.modify (s.generatorStack.size - 1) f }
  
@@ -1662,7 +1668,7 @@ index 6a03f99..699e571 100644
    let gNode ← getTop
    if gNode.currInstanceIdx == 0  then
      modify fun s => { s with generatorStack := s.generatorStack.pop }
-@@ -620,23 +919,28 @@ def generate : SynthM Unit := do
+@@ -620,23 +925,28 @@ def generate : SynthM Unit := do
              modify fun s => { s with generatorStack := s.generatorStack.pop }
              return
      discard do withMCtx mctx do
@@ -1696,7 +1702,7 @@ index 6a03f99..699e571 100644
    let (cNode, answer) ← getNextToResume
    match cNode.subgoals with
    | []         => panic! "resume found no remaining subgoals"
-@@ -651,45 +955,360 @@ def resume : SynthM Unit := do
+@@ -651,45 +961,360 @@ def resume : SynthM Unit := do
          (fun _ => withMCtx cNode.mctx do
            return m!"propagating {← instantiateMVars answer.resultType} to subgoal {← instantiateMVars subgoal} of {← instantiateMVars goal}") do
        trace[Meta.synthInstance.resume] "size: {cNode.size + answer.size}"
@@ -2056,7 +2062,7 @@ index 6a03f99..699e571 100644
 +     let shares := opts.natNeZero `synthInstance.sharedScope
 +     let run := do
 +       -- What a shared search notes of itself is not charged (`noteRead`), nor is the state it notes it in.
-+       let share? ← if shares then withoutHeartbeatsIO (some <$> IO.mkRef ({} : SharingState)) else pure none
++       let share? ← if shares then withoutHeartbeatsIO newSharingState else pure none
 +       tryCatchRuntimeEx
 +         ((action.run share?).run { maxResultSize := maxResultSize, maxHeartbeats := getMaxHeartbeats opts } |>.run' {})
 +         fun ex =>
@@ -2075,7 +2081,7 @@ index 6a03f99..699e571 100644
  
  end SynthInstance
  
-@@ -929,7 +1548,7 @@ private def applyAbstractResult? (type : Expr) (abstResult? : Option AbstractMVa
+@@ -929,7 +1554,7 @@ private def applyAbstractResult? (type : Expr) (abstResult? : Option AbstractMVa
  Auxiliary function for converting a cached `AbstractMVarsResult` returned by `SynthInstance.main` into an `Expr`.
  This function tries to avoid the potentially expensive `check` at `applyCachedAbstractResult?`.
  -/
@@ -2084,7 +2090,7 @@ index 6a03f99..699e571 100644
    let some abstResult := abstResult? | return none
    if abstResult.numMVars == 0 && abstResult.paramNames.isEmpty then
      /-
-@@ -937,29 +1556,597 @@ private def applyCachedAbstractResult? (type : Expr) (abstResult? : Option Abstr
+@@ -937,29 +1562,597 @@ private def applyCachedAbstractResult? (type : Expr) (abstResult? : Option Abstr
      the `check` at `applyAbstractResult?`.
      This is an optimization.
      -/
@@ -2698,7 +2704,7 @@ index 6a03f99..699e571 100644
    let opts ← getOptions
    let maxResultSize := maxResultSize?.getD (synthInstance.maxSize.get opts)
    withTraceNode `Meta.synthInstance
-@@ -974,12 +2161,53 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
+@@ -974,12 +2167,53 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
      match (← get).cache.synthInstance.find? cacheKey with
      | some abstResult? =>
        trace[Meta.synthInstance.cache] "cached: {type}"
@@ -2754,7 +2760,7 @@ index 6a03f99..699e571 100644
          match kind with
          | .noMVars =>
            /-
-@@ -1001,14 +2229,39 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
+@@ -1001,14 +2235,39 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
            **Note**: We should remove `preprocessOutParam` from the following line as soon as
            Mathlib refactors `OrderDual`.
            -/
@@ -2797,7 +2803,7 @@ index 6a03f99..699e571 100644
  def synthInstance? (type : Expr) (maxResultSize? : Option Nat := none) : MetaM (Option Expr) := do profileitM Exception "typeclass inference" (← getOptions) (decl := type.getAppFn.constName?.getD .anonymous) do
    synthInstanceCore? type maxResultSize?
  
-@@ -1035,6 +2288,7 @@ def synthInstance (type : Expr) (maxResultSize? : Option Nat := none) : MetaM Ex
+@@ -1035,6 +2294,7 @@ def synthInstance (type : Expr) (maxResultSize? : Option Nat := none) : MetaM Ex
  set_option compiler.ignoreBorrowAnnotation true in
  @[export lean_synth_pending]
  private def synthPendingImp (mvarId : MVarId) : MetaM Bool := withIncRecDepth <| mvarId.withContext do
@@ -2805,7 +2811,7 @@ index 6a03f99..699e571 100644
    let mvarDecl ← mvarId.getDecl
    match mvarDecl.kind with
    | .syntheticOpaque => return false
-@@ -1079,5 +2333,6 @@ builtin_initialize
+@@ -1079,5 +2339,6 @@ builtin_initialize
    registerTraceClass `Meta.synthInstance.unusedArgs
    registerTraceClass `Meta.synthInstance.newAnswer
    registerTraceClass `Meta.synthInstance.cache
