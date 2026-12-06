@@ -502,6 +502,17 @@ private def pushUnder [BEq α] [Hashable α] (lists : Std.HashMap α (Array Nat)
     Std.HashMap α (Array Nat) :=
   lists.alter key fun list? => some ((list?.getD #[]).push k)
 
+/-- The namespace of a request's target (`Nat.add_comm` → `Nat`); empty for a target at the root or none. -/
+def Req.targetNamespace (r : Req) : String :=
+  match r.target with
+  | some t => ".".intercalate (t.splitOn ".").dropLast
+  | none => ""
+
+/-- `LEANER_DISABLE_NAMESPACE_HOMES=1`: a batch's statements are not grouped by their targets' namespace
+(`batchHomes`), for comparisons. -/
+private builtin_initialize namespaceHomesEnabled : Bool ←
+  return (← IO.getEnv "LEANER_DISABLE_NAMESPACE_HOMES") != some "1"
+
 /-- The lane each request of a batch queues with, when the batch is known up front. A statement's
 candidates share a lane, assigned heaviest statement first to the lane with the least weight so
 far (weight: the requests' sizes, as `batchOrder` orders them); a statement heavier than a lane's
@@ -509,9 +520,13 @@ average share would hold the batch's end on its lane, so its candidates spread o
 the batch's order. With `byHeader` (headers shared between statements), the statements under one
 header share a lane too, so that its worker elaborates the header once, as long as together they fit
 in a lane's share; otherwise each of them is placed on its own. Requests without a header share
-nothing, so they are grouped by statement alone. Returns `none` to queue by hash instead. -/
+nothing, so they are grouped by statement alone. Then the groups whose targets have one namespace
+share a lane while together they fit in a share (`byNamespace`, unless
+`LEANER_DISABLE_NAMESPACE_HOMES=1`): related theorems pose related
+instance and unification problems, whose answers a worker keeps for its later requests. Returns
+`none` to queue by hash instead. -/
 def batchHomes (reqs : Array Req) (order : Array Nat) (lanes : Nat) (byHeader := false)
-    : Option (Array Nat) := Id.run do
+    (byNamespace := true) : Option (Array Nat) := Id.run do
   if lanes ≤ 1 || order.isEmpty then return none
   let size := Req.weight
   let mut groups : Std.HashMap (String × String) (Array Nat) := {}
@@ -537,6 +552,16 @@ def batchHomes (reqs : Array Req) (order : Array Nat) (lanes : Nat) (byHeader :=
       else units := units ++ members
   else
     units := statements.map fun (_, w, ks) => (w, ks)
+  if byNamespace && namespaceHomesEnabled then
+    let mut spaces : Std.HashMap String (Nat × Array (Nat × Array Nat)) := {}
+    for (w, ks) in units do
+      spaces := spaces.alter reqs[ks[0]!]!.targetNamespace fun entry? =>
+        let (sw, members) := entry?.getD (0, #[])
+        some (sw + w, members.push (w, ks))
+    units := #[]
+    for (_, sw, members) in spaces do
+      if sw ≤ share then units := units.push (sw, members.foldl (fun all (_, ks) => all ++ ks) #[])
+      else units := units ++ members
   -- Heaviest first, and groups of one weight by their first request: left without an order between
   -- them, the sort took time by the square of their number.
   let weighed := units.qsort fun a b => a.1 > b.1 || (a.1 == b.1 && a.2[0]! < b.2[0]!)

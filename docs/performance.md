@@ -107,6 +107,12 @@ Candidates for the same statement share work automatically:
   elaborates to, so sharing it changes no answer. On those proofs it saves about
   3% of the workers' instructions (`--no-scope-header-cache` turns it off for
   comparisons);
+- a batch also sends the statements whose targets share a namespace (the
+  target's name without its last part) to one worker while they fit in its
+  share: related theorems pose related instance and unification problems, which
+  that worker then answers from what it keeps. On the 10,000 Mathlib proofs at
+  12 jobs it saves @S37D_INSTR@% of the workers' instructions and @S37D_CHECK@% of the check
+  time (`LEANER_DISABLE_NAMESPACE_HOMES=1` turns it off for comparisons);
 - closed typeclass problems solved for one candidate are answered for the next
   (`--no-shared-instances` turns this off for comparisons);
 - the elaboration of a candidate's leading commands or tactics that are
