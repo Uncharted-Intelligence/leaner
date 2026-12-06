@@ -144,6 +144,12 @@ private def HeaderSpec.describe : HeaderSpec → String
     let lines := (s.splitOn "\n").filter (!·.trimAscii.isEmpty)
     "; ".intercalate lines
 
+/-- A group's proofs, by their imports or by their header. -/
+private def HeaderSpec.proofs (spec : HeaderSpec) : String :=
+  match spec with
+  | .imports s => s!"proofs that import {s}"
+  | .moduleHeader _ => s!"proofs with the header `{spec.describe}`"
+
 private def formatModuleImport (imp : Import) : String :=
   let pub := if imp.isExported then "public " else ""
   let m := if imp.isMeta then "meta " else ""
@@ -327,9 +333,20 @@ private def send (stdin : IO.FS.Handle) (jobs : Array Job) : IO Unit := do
     stdin.flush
   catch _ => pure ()
 
-/-- The engine's last line on standard error, if it wrote one. -/
-private def lastLogLine? (log : String) : Option String :=
-  ((log.splitOn "\n").filter (!·.trimAscii.isEmpty)).getLast?.map (·.trimAscii.toString)
+/-- A message of several lines on one line. -/
+private def oneLine (message : String) : String :=
+  " ".intercalate ((message.splitOn "\n").map (·.trimAscii.toString) |>.filter (!·.isEmpty))
+
+/-- The last message on standard error, if there is one: its last line that is not indented, on one line with the
+indented lines after it, which continue it. An error with a file name ends with `  file: …`, which was all that
+was left of it. -/
+private def lastLogLine? (log : String) : Option String := Id.run do
+  let lines := ((log.splitOn "\n").filter (!·.trimAscii.isEmpty)).toArray
+  if lines.isEmpty then return none
+  let mut start := lines.size - 1
+  while start > 0 && (lines[start]!.startsWith " " || lines[start]!.startsWith "\t") do
+    start := start - 1
+  return some (oneLine ("\n".intercalate (lines.extract start lines.size).toList))
 
 /-- The engine's last line on standard error, for a run that ended without its verdicts. -/
 private def lastLogLine (log : String) : String :=
@@ -465,18 +482,35 @@ def importHelp (spec : HeaderSpec) : String :=
   `lake exe cache get` or `lake build`, or set LEAN_PATH to where it is built."
 
 /-- Checks one group and reports its verdicts. Returns whether the engine answered every proof: those it did
-not, because the imports did not load or because it stopped first, say killed or out of memory, are counted
-as not checked, and standard error says why. A stopped engine's proofs were reported as wrong instead, with
-its last log line as the reason, and the run exited with 1, as if Lean had rejected them. -/
+not, because the imports did not load, because it stopped first, say killed or out of memory, or because it
+could not be run, are counted as not checked, and standard error says why. A stopped engine's proofs were
+reported as wrong instead, with its last log line as the reason, and the run exited with 1, as if Lean had
+rejected them; an engine that could not be run ended the whole run with its error. -/
 def checkGroup (s : Settings) (tally : IO.Ref Tally) (report : Verdict → String → IO Unit)
     (spec : HeaderSpec) (files : Bool) (jobs : Array Job) : IO Bool := do
-  let (left, status, why) ← runGroup s spec files jobs report
+  let answered ← IO.mkRef ({} : Std.HashSet String)
+  let reportError ← IO.mkRef (none : Option IO.Error)
+  let track := fun (v : Verdict) (line : String) => do
+    answered.modify (·.insert v.id)
+    try report v line catch e => reportError.set (some e); throw e
+  let result ← (runGroup s spec files jobs track).toBaseIO
+  -- Writing the report failed, say into a closed pipe: that ends the run, as before.
+  if let some e ← reportError.get then throw e
+  let lead (n : Nat) := s!"leaner check: {n} of the {jobs.size} {spec.proofs} were not checked"
+  let (left, why) ← match result with
+    | .ok (left, status, why) =>
+      -- `why` is the engine's own last message, which says so when it could not load the imports.
+      pure (left, if (why.getD "").startsWith "failed to import" then importHelp spec else
+        s!"{lead left.size}: their engine stopped (exit status {status}) before it answered them.\
+        {(why.map (s!" Its last message: {·}")).getD ""}")
+    | .error e => do
+      -- Its engine could not be run, say with no temporary directory to write the group's header to.
+      let seen ← answered.get
+      let left := jobs.filter (!seen.contains ·.id)
+      pure (left, s!"{lead left.size}: {oneLine (toString e)}")
   if left.isEmpty then return true
   tally.modify fun t => { t with unchecked := t.unchecked + left.size }
-  -- `why` is the engine's own last log line, which says so when it could not load the imports.
-  IO.eprintln <| if (why.getD "").startsWith "failed to import" then importHelp spec else
-    s!"leaner check: {left.size} of the {jobs.size} proofs that import {spec.describe} were not checked: their \
-    engine stopped (exit status {status}) before it answered them.{(why.map (s!" Its last message: {·}")).getD ""}"
+  IO.eprintln why
   return false
 
 /-- The workers of a group of `n` proofs: one per proof, up to `--jobs`. -/

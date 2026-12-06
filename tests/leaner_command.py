@@ -389,6 +389,20 @@ class LeanerCheck(unittest.TestCase):
         self.assertEqual([line for line in out.splitlines() if line.startswith("✗")], [], out[-2000:])
         self.assertTrue(out.splitlines()[-1].startswith("0 of 400 correct, 400 not checked ("), out[-2000:])
 
+    def test_files_whose_engine_cannot_run_are_not_checked(self):
+        # With a TMPDIR that does not exist, `leaner check` died with SIGSEGV and said nothing: a `prelude` file's
+        # header is written to a temporary file, and every engine makes a temporary directory, both of which crashed
+        # in the runtime (B315). Neither is a verdict on the proofs.
+        (self.dir / "own.lean").write_text("prelude\ninductive Yes : Prop where\n  | intro : Yes\ntheorem y : Yes := Yes.intro\n")
+        done = subprocess.run([str(LEANER), "check", "own.lean", "good.lean"], cwd=self.dir, text=True,
+                              capture_output=True, timeout=120, env=dict(ENV, TMPDIR=str(self.dir / "missing")))
+        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+        self.assertTrue(done.stdout.splitlines()[-1].startswith("0 of 2 correct, 2 not checked ("), done.stdout)
+        self.assertIn("1 of the 1 proofs with the header `prelude` were not checked: no such file or directory",
+                      done.stderr)
+        self.assertIn("1 of the 1 proofs that import Init were not checked: their engine stopped (exit status 1) "
+                      "before it answered them. Its last message: no such file or directory", done.stderr)
+
     def test_a_file_runs_its_tasks_alongside_it(self):
         # In `lean`, a task that a file starts runs on a thread of its own, alongside the code that started it.
         # The engine's single-threaded workers ran it to its end there and then: a watcher that sleeps and then
