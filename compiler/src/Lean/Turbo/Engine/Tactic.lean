@@ -351,7 +351,11 @@ private def elabChecked (stx : Syntax) (autoImplicit rl : Bool) : Command.Comman
   if rl then
     if let some opt := forbiddenOption? stx autoImplicit then
       throwError "option `{opt}` is not allowed in checked text"
-  Command.elabCommandTopLevel stx
+  -- `elabCommandTopLevel` starts each command's messages afresh, as Lean reports them command by command: those of
+  -- the commands before are kept, so that `runCmdM` finds an error of any of them, not only of the last (B345).
+  let before := (← get).messages
+  try Command.elabCommandTopLevel stx
+  finally modify fun s => { s with messages := before ++ s.messages }
   return usesMetaprogramming stx || (forbiddenOption? stx autoImplicit).isSome
 
 /-- Elaborate every command in `src`, in sequence, at command level. Returns

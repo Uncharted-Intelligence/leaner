@@ -2182,6 +2182,17 @@ class SpeedFeatures(unittest.TestCase):
                            decl="theorem distinct : Colour.red ≠ Colour.blue := by")
             self.assertTrue(p.call(op="apply", state=typed["state"], tactic="decide")["proved"], typed)
 
+    def test_tactic_init_fails_on_an_error_in_any_preamble_command(self):
+        # `init` answered `ok: true` for a preamble whose commands failed: Lean starts each command's messages
+        # afresh, and only the statement's, elaborated last, were read (B345).
+        with Server("--mode", "tactic") as p:
+            for preamble in ['def x : Nat := "s"', '#eval (1 : Nat) + "s"', "theorem bad : (1 : Nat) = 2 := by decide",
+                             'def x : Nat := "s"\ntheorem fine : True := trivial']:
+                got = p.call(op="init", preamble=preamble, decl="theorem uses : True := by")
+                self.assertFalse(got["ok"], (preamble, got))
+            fine = p.call(op="init", preamble="theorem fine : True := trivial\nopen Nat", decl="theorem uses : True := by")
+            self.assertTrue(fine["ok"], fine)
+
     def test_tactic_steps_keep_the_universe_names_of_the_declaration(self):
         with Server("--mode", "tactic") as p:
             declared = p.call(op="init", preamble="universe w", decl="theorem declared (α : Type w) (a : α) : a = a := by")
