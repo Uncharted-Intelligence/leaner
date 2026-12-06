@@ -1463,7 +1463,7 @@ index e551319..68cc7cd 100644
      else
        throw ex
 diff --git a/src/Lean/Elab/Term/TermElabM.lean b/src/Lean/Elab/Term/TermElabM.lean
-index 3239909..10fcb07 100644
+index 3239909..61e49b3 100644
 --- a/src/Lean/Elab/Term/TermElabM.lean
 +++ b/src/Lean/Elab/Term/TermElabM.lean
 @@ -2,6 +2,7 @@
@@ -1482,10 +1482,44 @@ index 3239909..10fcb07 100644
  public import Lean.Elab.Attributes
  public import Lean.Elab.Level
  public import Lean.Elab.PreDefinition.TerminationHint
-@@ -507,7 +509,11 @@ def withNarrowedTacticReuse [Monad m] [MonadReaderOf Context m] [MonadLiftT Base
+@@ -477,6 +479,16 @@ def withReuseContext [Monad m] [MonadWithReaderOf Core.Context m] (stx : Syntax)
+       ref := stx
+       suppressElabErrors := ctx.suppressElabErrors && stx.hasMissing }) act
+ 
++/-- Leaner: an earlier elaboration's snapshot narrowed as `withNarrowedTacticReuse` narrows it, in `BaseIO`, so that
++the narrowing runs where that function leaves it out of the heartbeats (B351). -/
++@[noinline] def narrowOldTacSnap (split : Syntax → Syntax × Syntax) (outer : Syntax) (opts : Options)
++    (old? : Option (Language.SyntaxGuarded (Language.SnapshotTask Tactic.TacticParsedSnapshot))) :
++    BaseIO (Option (Language.SyntaxGuarded (Language.SnapshotTask Tactic.TacticParsedSnapshot))) :=
++  return old?.bind fun old => do
++    let (oldOuter, oldInner) := split old.stx
++    guard <| outer.eqWithInfoAndTraceReuse opts oldOuter
++    return { old with stx := oldInner }
++
+ /--
+ Manages reuse information for nested tactics by `split`ting given syntax into an outer and inner
+ part. `act` is then run on the inner part but with reuse information adjusted as following:
+@@ -498,16 +510,22 @@ def withNarrowedTacticReuse [Monad m] [MonadReaderOf Context m] [MonadLiftT Base
+   let (outer, inner) := split stx
+   let opts ← getOptions
+   let ctx ← readThe Term.Context
++  -- Leaner: narrowing an earlier elaboration's snapshot is not counted as heartbeats: `lean` has none
++  -- (`internal.cmdlineSnapshots`), and a checker's candidate that reuses the steps of an earlier one would otherwise
++  -- count about 18 more a step than alone (B351).
++  let start ← (IO.getNumHeartbeats : BaseIO Nat)
++  let old? ← (narrowOldTacSnap split outer opts (ctx.tacSnap?.bind (·.old?)) : BaseIO _)
++  (IO.setNumHeartbeats start : BaseIO Unit)
+   withTheReader Term.Context (fun ctx => { ctx with tacSnap? := ctx.tacSnap?.map fun tacSnap =>
+-    { tacSnap with old? := tacSnap.old?.bind fun old => do
+-      let (oldOuter, oldInner) := split old.stx
+-      guard <| outer.eqWithInfoAndTraceReuse opts oldOuter
+-      return { old with stx := oldInner }
+-    }
++    { tacSnap with old? }
    }) do
      if let some oldOuter := ctx.tacSnap?.bind (·.old?) then
-       if (← read).tacSnap?.bind (·.old?) |>.isNone then
+-      if (← read).tacSnap?.bind (·.old?) |>.isNone then
++      if old?.isNone then
 +        -- Leaner: cancelling an earlier elaboration is not counted as heartbeats: `lean` has none,
 +        -- and a checker's candidate would otherwise count the size of the one before it (B283).
 +        let start ← IO.getNumHeartbeats
@@ -1494,7 +1528,7 @@ index 3239909..10fcb07 100644
      withReuseContext inner (act inner)
  
  /--
-@@ -762,7 +768,7 @@ def withoutModifyingElabMetaStateWithInfo (x : TermElabM α) : TermElabM α := d
+@@ -762,7 +780,7 @@ def withoutModifyingElabMetaStateWithInfo (x : TermElabM α) : TermElabM α := d
    Execute `x` but discard changes performed to the state.
    However, the info trees and messages are not discarded. -/
  private def withoutModifyingStateWithInfoAndMessagesImpl (x : TermElabM α) : TermElabM α := do
@@ -1503,7 +1537,7 @@ index 3239909..10fcb07 100644
    try
      withSaveInfoContext x
    finally
-@@ -1218,6 +1224,161 @@ Returns whether `className` has a `deriving` handler installed.
+@@ -1218,6 +1236,161 @@ Returns whether `className` has a `deriving` handler installed.
  def hasDerivingHandler (className : Name) : IO Bool := do
    return (← derivableRef.get).contains className
  
@@ -1665,7 +1699,7 @@ index 3239909..10fcb07 100644
  /--
    Try to synthesize metavariable using type class resolution.
    This method assumes the local context and local instances of `instMVar` coincide
-@@ -1234,6 +1395,12 @@ def synthesizeInstMVarCore (instMVar : MVarId) (maxResultSize? : Option Nat := n
+@@ -1234,6 +1407,12 @@ def synthesizeInstMVarCore (instMVar : MVarId) (maxResultSize? : Option Nat := n
    let instMVarDecl ← getMVarDecl instMVar
    let type := instMVarDecl.type
    let type ← instantiateMVars type
@@ -1678,7 +1712,7 @@ index 3239909..10fcb07 100644
    let result ← trySynthInstance type maxResultSize?
    match result with
    | LOption.some val =>
-@@ -1271,7 +1438,9 @@ def synthesizeInstMVarCore (instMVar : MVarId) (maxResultSize? : Option Nat := n
+@@ -1271,7 +1450,9 @@ def synthesizeInstMVarCore (instMVar : MVarId) (maxResultSize? : Option Nat := n
        unless (← isDefEq (mkMVar instMVar) val) do
          throwError "failed to assign synthesized type class instance{indentExpr val}{extraErrorMsg}"
      return true
@@ -1689,7 +1723,7 @@ index 3239909..10fcb07 100644
    | .none  =>
      if (← read).ignoreTCFailures then
        return false
-@@ -1358,12 +1527,35 @@ private def mkSyntheticSorryFor (expectedType? : Option Expr) : TermElabM Expr :
+@@ -1358,12 +1539,35 @@ private def mkSyntheticSorryFor (expectedType? : Option Expr) : TermElabM Expr :
      | some expectedType => pure expectedType
    mkLabeledSorry expectedType (synthetic := true) (unique := false)
  
@@ -1725,7 +1759,7 @@ index 3239909..10fcb07 100644
    mkSyntheticSorryFor expectedType?
  
  /-- If `mayPostpone == true`, throw `Exception.postpone`. -/
-@@ -1689,11 +1881,15 @@ private def elabUsingElabFnsAux (s : SavedState) (stx : Syntax) (expectedType? :
+@@ -1689,11 +1893,15 @@ private def elabUsingElabFnsAux (s : SavedState) (stx : Syntax) (expectedType? :
        | _ => throw ex
  
  private def elabUsingElabFns (stx : Syntax) (expectedType? : Option Expr) (catchExPostpone : Bool) : TermElabM Expr := do

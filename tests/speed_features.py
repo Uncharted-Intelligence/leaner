@@ -2144,6 +2144,20 @@ class SpeedFeatures(unittest.TestCase):
         self.assertTrue(alone["ok"] and got["long"]["ok"] and got["short"]["ok"], (alone, got))
         self.assertLess(abs(got["short"]["hb"] - alone["hb"]), 200, (alone["hb"], got["short"]["hb"]))
 
+    def test_a_candidate_reusing_the_steps_of_an_earlier_one_counts_what_it_counts_alone(self):
+        # A candidate whose steps an earlier candidate of its statement shares reuses their elaboration
+        # (`--candidate-snapshots`), charged what it took; narrowing the earlier elaboration's syntax to each step
+        # was counted too, about 18 heartbeats a step: a proof of 200 `skip`s was charged 35,140 heartbeats alone and
+        # 38,788 after a proof that extends it (v4.35.0). It is not counted now (B351).
+        proof = "theorem proof : True := by\n" + "  skip\n" * 200 + "  exact True.intro"
+        longer = proof + "\n  all_goals skip"
+        args = ("--mode", "pool", "--jobs", "1", "--spares", "0")
+        env = {"LEANER_ROW_HEARTBEATS": "1"}
+        alone = batch([request("proof", proof)], *args, env=env)[0]
+        got = {r["id"]: r for r in batch([request("longer", longer), request("proof", proof)], *args, env=env)}
+        self.assertTrue(alone["ok"] and got["longer"]["ok"] and got["proof"]["ok"], (alone, got))
+        self.assertLess(abs(got["proof"]["hb"] - alone["hb"]), 400, (alone["hb"], got["proof"]["hb"]))
+
     def test_a_multi_threaded_worker_forks_no_block_helpers(self):
         # A task run before the blocks leaves the worker's task manager a thread, which a forked helper does not
         # get while its manager still counts it. A helper's own task then waited forever, and so did the request,

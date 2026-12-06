@@ -479,6 +479,16 @@ def withReuseContext [Monad m] [MonadWithReaderOf Core.Context m] (stx : Syntax)
       ref := stx
       suppressElabErrors := ctx.suppressElabErrors && stx.hasMissing }) act
 
+/-- Leaner: an earlier elaboration's snapshot narrowed as `withNarrowedTacticReuse` narrows it, in `BaseIO`, so that
+the narrowing runs where that function leaves it out of the heartbeats (B351). -/
+@[noinline] def narrowOldTacSnap (split : Syntax → Syntax × Syntax) (outer : Syntax) (opts : Options)
+    (old? : Option (Language.SyntaxGuarded (Language.SnapshotTask Tactic.TacticParsedSnapshot))) :
+    BaseIO (Option (Language.SyntaxGuarded (Language.SnapshotTask Tactic.TacticParsedSnapshot))) :=
+  return old?.bind fun old => do
+    let (oldOuter, oldInner) := split old.stx
+    guard <| outer.eqWithInfoAndTraceReuse opts oldOuter
+    return { old with stx := oldInner }
+
 /--
 Manages reuse information for nested tactics by `split`ting given syntax into an outer and inner
 part. `act` is then run on the inner part but with reuse information adjusted as following:
@@ -500,15 +510,17 @@ def withNarrowedTacticReuse [Monad m] [MonadReaderOf Context m] [MonadLiftT Base
   let (outer, inner) := split stx
   let opts ← getOptions
   let ctx ← readThe Term.Context
+  -- Leaner: narrowing an earlier elaboration's snapshot is not counted as heartbeats: `lean` has none
+  -- (`internal.cmdlineSnapshots`), and a checker's candidate that reuses the steps of an earlier one would otherwise
+  -- count about 18 more a step than alone (B351).
+  let start ← (IO.getNumHeartbeats : BaseIO Nat)
+  let old? ← (narrowOldTacSnap split outer opts (ctx.tacSnap?.bind (·.old?)) : BaseIO _)
+  (IO.setNumHeartbeats start : BaseIO Unit)
   withTheReader Term.Context (fun ctx => { ctx with tacSnap? := ctx.tacSnap?.map fun tacSnap =>
-    { tacSnap with old? := tacSnap.old?.bind fun old => do
-      let (oldOuter, oldInner) := split old.stx
-      guard <| outer.eqWithInfoAndTraceReuse opts oldOuter
-      return { old with stx := oldInner }
-    }
+    { tacSnap with old? }
   }) do
     if let some oldOuter := ctx.tacSnap?.bind (·.old?) then
-      if (← read).tacSnap?.bind (·.old?) |>.isNone then
+      if old?.isNone then
         -- Leaner: cancelling an earlier elaboration is not counted as heartbeats: `lean` has none,
         -- and a checker's candidate would otherwise count the size of the one before it (B283).
         let start ← IO.getNumHeartbeats
