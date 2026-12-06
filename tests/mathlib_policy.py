@@ -70,8 +70,11 @@ class MathlibPolicy(unittest.TestCase):
                 self.assertIn("refused by --strict: an Aesop `tactic` rule", answer["errors"], answer)
 
     def test_every_kind_the_policy_matches_exists_with_mathlib(self):
-        """A kind renamed or missing would match nothing: what the deny table refuses would pass."""
-        self.assertEqual(policy_kinds.missing(policy_kinds.policy_kinds(), "Mathlib"), [])
+        """A kind renamed or missing would match nothing: what the deny table refuses would pass. The server's test
+        tactics are defined by a module of Lean's that Mathlib does not import (`policy_kinds.LEAN_ONLY_MODULES`):
+        they are looked up with it, and with Mathlib alone nothing can use them."""
+        imports = ["Mathlib", *policy_kinds.LEAN_ONLY_MODULES]
+        self.assertEqual(policy_kinds.missing(policy_kinds.policy_kinds(), imports), [])
 
     def test_without_strict_the_code_runs(self):
         """The probes are live: without --strict, Lean accepts them and the candidate's code runs."""

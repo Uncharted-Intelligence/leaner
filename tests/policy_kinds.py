@@ -6,7 +6,8 @@ Mathlib renamed, or never had, silently stops matching: a construct the deny tab
 --strict, and one the allowlist names would be refused. This test reads the names from `Policy.lean` and asks the
 compiler whether each is a syntax kind or the parser that makes one. With `import Lean`, on any version, every name
 must exist except those Mathlib or its dependencies define (`LIBRARY_KINDS`), which tests/mathlib_policy.py checks
-with Mathlib, and those a later Lean version added (`SINCE`), which must exist from that version on."""
+with Mathlib (and with `LEAN_ONLY_MODULES`, which Mathlib does not import), and those a later Lean version added
+(`SINCE`), which must exist from that version on."""
 import os
 from pathlib import Path
 import re
@@ -34,6 +35,11 @@ LIBRARY_KINDS = {
     "tacticSleep_heartbeats_", "termSudoSet_option___In_",
 }
 
+# Modules of Lean's that `import Lean` brings in and Mathlib does not import, which define kinds the policy names: the
+# server's test tactics (`wait_for_unblock` and the like), which wait without a limit. tests/mathlib_policy.py imports
+# them with Mathlib.
+LEAN_ONLY_MODULES = ("Lean.Server.Test.Cancel",)
+
 # Kinds Lean added after the oldest supported version, with the version from which each must exist: `bv_decide` and
 # `bv_check` in `grind =>` and `sym =>` blocks came with v4.34.0.
 SINCE = {
@@ -60,9 +66,11 @@ def policy_kinds():
 
 
 def missing(names, imports, env=None):
-    """The names among `names` that are neither a syntax kind nor a declaration after `import {imports}`."""
+    """The names among `names` that are neither a syntax kind nor a declaration after importing `imports`, a module
+    name or a sequence of them."""
     rows = ",\n    ".join(f"(`{name}, \"{name}\")" for name in names)
-    source = (f"import {imports}\nopen Lean in\n#eval show CoreM Unit from do\n  let env ← getEnv\n"
+    header = "".join(f"import {module}\n" for module in ([imports] if isinstance(imports, str) else imports))
+    source = (f"{header}open Lean in\n#eval show CoreM Unit from do\n  let env ← getEnv\n"
               f"  for (kind, name) in [\n    {rows}] do\n"
               f"    unless Parser.isValidSyntaxNodeKind env kind || env.contains kind do\n"
               f"      IO.println s!\"missing: {{name}}\"\n")
