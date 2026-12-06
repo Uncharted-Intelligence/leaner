@@ -1126,6 +1126,42 @@ class SpeedFeatures(unittest.TestCase):
                 self.assertFalse(got["work"]["ok"], got["work"])
                 self.assertTrue(any("maximum number of heartbeats" in x for x in got["work"]["errors"]), got["work"])
 
+    def test_an_acceptance_after_an_overflow_that_only_recorded_charges_made_is_elaborated_again(self):
+        # A remembered instance failure is charged its first, cold cost inside a later search, where `lean` meets the
+        # failure again with its caches warm (49,890 heartbeats against 28,636 on v4.35.0), so the later search
+        # overflowed its `synthInstance.maxHeartbeats` in the pool only. That overflow is an ordinary error, which
+        # `first` and `fail_if_success` catch, and only a rejected elaboration was made again: a trusted header's `flag`
+        # was `false` in the pool and `true` in `lean`, so the pool accepted `flag = false`, rejected `flag = true`, and
+        # accepted a `fail_if_success` candidate that `lean` rejects (review-m24 F3, B277). Now an elaboration that
+        # overflowed a limit only through recorded charges is made again doing the work, accepted or not, and the pool
+        # gives the verdicts of `--no-shared-instances`, which are `lean`'s (v4.35.0: false, true, false).
+        defs = ("@[reducible] def rep : Nat → List Nat\n  | 0 => []\n  | n+1 => 0 :: rep n\n"
+                "@[reducible] def len : List Nat → Nat\n  | [] => 0\n  | _ :: xs => len xs + 1\n"
+                "@[reducible] def rep2 : Nat → List Nat\n  | 0 => []\n  | n+1 => 0 :: rep2 n\n"
+                "@[reducible] def len2 : List Nat → Nat\n  | [] => 0\n  | _ :: xs => len2 xs + 1\n"
+                "class F (n : Nat) : Prop\ninstance : F (len (rep 60)) := ⟨⟩\n"
+                "class G (n : Nat) : Prop\ninstance : G (len2 (rep2 20)) := ⟨⟩\n"
+                "class W : Prop\ninstance wFallback : W := ⟨⟩\ninstance wViaF [F 59] : W := ⟨⟩\n"
+                "class Q : Prop\ninstance qFallback : Q := ⟨⟩\ninstance qViaG [G 59] : Q := ⟨⟩\n"
+                "instance qViaF [F 59] : Q := ⟨⟩\n")
+        flag = ("set_option synthInstance.maxHeartbeats 60 in\ndef flag : Bool := by\n"
+                "  have _w : W ∧ True := ⟨inferInstance, trivial⟩\n  first\n"
+                "  | (have _q : Q := inferInstance; exact true)\n  | exact false\n")
+        fis = ("set_option synthInstance.maxHeartbeats 60 in\ntheorem target : True := by\n"
+               "  have _w : W ∧ True := ⟨inferInstance, trivial⟩\n  fail_if_success have _q : Q := inferInstance\n"
+               "  trivial\n")
+        rows = [dict(id="flag-false", header=defs + flag, statement="flag = false", target="target",
+                     cmd="theorem target : flag = false := rfl"),
+                dict(id="flag-true", header=defs + flag, statement="flag = true", target="target",
+                     cmd="theorem target : flag = true := rfl"),
+                dict(id="fail-if-success", header=defs, statement="True", target="target", cmd=fis)]
+        common = ("--mode", "pool", "--jobs", "1", "--spares", "0")
+        shared = {r["id"]: r for r in batch(rows, *common)}
+        alone = {r["id"]: r for r in batch(rows, *common, "--no-shared-instances")}
+        for name in ("flag-false", "flag-true", "fail-if-success"):
+            with self.subTest(name):
+                self.assertEqual(shared[name]["ok"], alone[name]["ok"], (shared[name], alone[name]))
+
     def test_a_request_that_writes_leans_builtin_table_passes_no_elaborator_off_as_leans(self):
         # Library search's lemma cache serves `solve_by_elim`'s default lemmas only while identifiers elaborate as
         # Lean's own elaborators elaborate them (B270), and told Lean's own by the names in Lean's builtin table, which

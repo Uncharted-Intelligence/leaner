@@ -63,8 +63,8 @@ structure Result where
   msAxioms : Nat := 0
   /-- The heartbeats that the candidate's elaboration was charged, when `LEANER_ROW_HEARTBEATS` is set. -/
   heartbeats : Option Nat := none
-  /-- The candidate was rejected after recorded charges alone made it overflow a heartbeat limit, and was elaborated
-  again without shared instances, which decided (`elaborateDoingTheWork`). -/
+  /-- Recorded charges alone made the candidate overflow a heartbeat limit, and it was elaborated again without shared
+  instances, which decided (`elaborateDoingTheWork`). -/
   rechecked : Bool := false
 
 structure Run where
@@ -639,6 +639,12 @@ private def withoutSharedScope (cs : Command.State) : Command.State :=
 whichever is nearer, in nanoseconds; `0` when no alarm is armed (`runtime/turbo.c`). -/
 @[extern "lean_turbo_time_left_ns"] private opaque timeLeftNs : BaseIO UInt64
 
+/-- Why an elaboration was refused that `elaborateDoingTheWork` had to elaborate again and could not: it overflowed a
+heartbeat limit only through recorded charges, and too little time was left to do the work (B277). -/
+private def notElaboratedAgainText :=
+  "a heartbeat limit was overflowed through recorded charges only, and too little time was left to elaborate again " ++
+  "doing the work"
+
 /-- The instant, on the clock of `Lean.Turbo.clockNs`, by which a second elaboration (`elaborateDoingTheWork`) must
 end: an eighth of the time left, and at least half a second, before the worker's alarm, and an eighth of the time left,
 and at least 20 ms, before the request's deadline. `some 0` when neither is set; `none` when too little time is left. -/
@@ -662,18 +668,21 @@ private def againBound? : IO (Option UInt64) := do
 elaborated again. A recorded charge (`Lean.Turbo.charge`: a shared answer charged what its search cost where it was
 found, a reused snapshot what its elaboration cost, a stuck instance problem skipped what its last attempt cost) stands
 for work the elaboration does not do here, and can be more than doing it would cost: `lean` checks a definitional
-equality again with its caches warm. An elaboration that is `rejected` after overflowing a heartbeat limit only because
-of such charges, one its own work does not reach (`Lean.Turbo.noteOverflow`), is made again doing that work, with
-`elaborate true` in `withoutSharedScope cs` (without the shared scope and the stuck memo; the caller gives it an empty
-store of candidate snapshots, so that it reuses no other candidate's elaboration and makes its snapshots as a first
-elaboration does), and that one decides. A limit is checked soon after the count passes it, so a charge recorded
-since the limit started nearly always leaves the work alone within it: in practice, a rejection at a limit after any
-recorded charge is elaborated twice. An accepted elaboration stands, whatever it noted (a typeclass search's own limit,
-overflowed and caught). The second elaboration takes as long as doing the work, and must end before the worker's alarm
-and the request's deadline (`againBound?`): when it cannot start or finish in time, the first rejection stands, so it
-neither ends the worker nor turns a heartbeat error into a missed deadline. -/
+equality again with its caches warm. An elaboration that overflowed a heartbeat limit only because of such charges,
+one its own work does not reach (`Lean.Turbo.noteOverflow`), is made again doing that work, with `elaborate true` in
+`withoutSharedScope cs` (without the shared scope and the stuck memo; the caller gives it an empty store of candidate
+snapshots, so that it reuses no other candidate's elaboration and makes its snapshots as a first elaboration does),
+and that one decides. That holds for an accepted elaboration too: an overflow that `first`, `try` or
+`fail_if_success` caught (a typeclass search's own limit, whose overflow is an ordinary error) changed what the
+elaboration did next, so the acceptance can rest on an overflow that Lean, doing the work, does not meet (B277). A
+limit is checked soon after the count passes it, so a charge recorded since the limit started nearly always leaves
+the work alone within it: in practice, an overflow after any recorded charge is elaborated twice. The second
+elaboration takes as long as doing the work, and must end before the worker's alarm and the request's deadline
+(`againBound?`): when it cannot start or finish in time, a first rejection stands, so that it neither ends the worker
+nor turns a heartbeat error into a missed deadline, and a first acceptance is refused (`refuse`, with
+`notElaboratedAgainText`). -/
 private def elaborateDoingTheWork {α : Type} (cs : Command.State) (rejected : α → Bool)
-    (elaborate : Bool → Command.State → IO α) : IO (α × Nat × Bool) := do
+    (refuse : α → String → α) (elaborate : Bool → Command.State → IO α) : IO (α × Nat × Bool) := do
   let hb0 ← IO.getNumHeartbeats
   discard <| Lean.Turbo.setChargeLog true
   let first ← try
@@ -683,8 +692,10 @@ private def elaborateDoingTheWork {α : Type} (cs : Command.State) (rejected : �
       throw e
   let spent := (← IO.getNumHeartbeats) - hb0
   let overflowed ← Lean.Turbo.setChargeLog false
-  unless overflowed && rejected first && (← Lean.Turbo.interrupted) == 0 do return (first, spent, false)
-  let some bound ← againBound? | return (first, spent, false)
+  unless overflowed && (← Lean.Turbo.interrupted) == 0 do return (first, spent, false)
+  -- Without a second elaboration, a rejection stands, and an acceptance is refused: it may rest on the overflow (B277).
+  let unsettled := if rejected first then first else refuse first notElaboratedAgainText
+  let some bound ← againBound? | return (unsettled, spent, false)
   let deadline ← Lean.Turbo.getDeadline
   if bound != 0 then Lean.Turbo.setDeadline bound
   discard Meta.releaseDefEqFailures
@@ -694,23 +705,24 @@ private def elaborateDoingTheWork {α : Type} (cs : Command.State) (rejected : �
     catch e =>
       if bound != 0 then Lean.Turbo.setDeadline deadline
       throw e
-  -- Stopped at the bound, not by a cancellation (which the caller reports): the first rejection stands.
+  -- Stopped at the bound, not by a cancellation (which the caller reports): a rejection stands, an acceptance is
+  -- refused.
   let stopped := bound != 0 && (← Lean.Turbo.interrupted) == 2
   if bound != 0 then Lean.Turbo.setDeadline deadline
-  if stopped then return (first, spent, false)
+  if stopped then return (unsettled, spent, false)
   return (again, (← IO.getNumHeartbeats) - hb1, true)
 
 /-- The trusted header `text` elaborated in `headerBase base`, which shares instance answers like the candidates after
 it and so charges what the answers cost where they were found: like a candidate (`elaborateDoingTheWork`), a header
-rejected only because of such charges is elaborated again without the shared scope, which decides, and Lean, which does
-the work, accepts what that run accepts (B162). The scopes of a header elaborated again then share as `headerBase`
+that overflowed a limit only because of such charges, whether rejected (B162) or accepted (B277), is elaborated again
+without the shared scope, which decides, and Lean, which does the work, accepts what that run accepts. The scopes of a header elaborated again then share as `headerBase`
 makes them, for what follows it. A first elaboration may start from the steps of another header (`prefix?`) and
 record its own (`record?`); a second does neither, and leaves no steps recorded. -/
 private def runHeaderText (base : Command.State) (text : String) (rl : Bool)
     (prefix? : Option (Nat × Array HeaderStep) := none)
     (record? : Option (Nat × IO.Ref (Array HeaderStep)) := none) : IO Run := do
   let (run, _, again) ← elaborateDoingTheWork (← headerBase base) (fun run => run.error.isSome || run.messages.hasErrors)
-    fun again cs =>
+    (fun run text => { run with error := some text }) fun again cs =>
       if again then do
         if let some (_, steps) := record? then steps.set #[]
         runText cs text true false rl
@@ -1029,12 +1041,13 @@ private def expectedType (cs : Command.State) (statement : String) (rl := false)
   let ctx := Parser.mkInputContext statement "<statement>"
   let context : Command.Context := {
     fileName := ctx.fileName, fileMap := ctx.fileMap, snap? := none, cancelTk? := none }
-  -- In the header's scope, which shares instance answers: a statement rejected only because of the charges for them is
-  -- elaborated again without it, as a header is (`runHeaderText`), and that elaboration decides (B162).
+  -- In the header's scope, which shares instance answers: a statement that overflowed a limit only because of the
+  -- charges for them is elaborated again without it, as a header is (`runHeaderText`), and that elaboration decides
+  -- (B162, B277).
   let rejected : Except Exception ((AxiomVal × Option AxiomVal) × Command.State) → Bool
     | .error _ => true
     | .ok (_, state) => (completedMessages state).hasErrors
-  let (outcome, _, _) ← elaborateDoingTheWork cs rejected fun _ cs =>
+  let (outcome, _, _) ← elaborateDoingTheWork cs rejected (fun _ text => .error (.error .missing text)) fun _ cs =>
     ((elaborateExpected type).run context |>.run cs).toIO'
   match outcome with
   | .error e => throw <| IO.userError (← exceptionText e)
@@ -1263,7 +1276,8 @@ one and `lean` reject. A block helper leaves when each elaboration is over, befo
 (`ParallelBlocks.request`). -/
 private def runCandidate (cs : Command.State) (cmd : String) (rl : Bool) (snaps : CandidateSnaps) :
     IO (Run × Nat × Bool) :=
-  elaborateDoingTheWork cs (fun run => run.error.isSome || run.messages.hasErrors) fun again cs => do
+  elaborateDoingTheWork cs (fun run => run.error.isSome || run.messages.hasErrors)
+    (fun run text => { run with error := some text }) fun again cs => do
     let snaps ← if again then IO.mkRef {} else pure snaps
     ParallelBlocks.request <| runText cs cmd false rl (snaps? := some snaps)
 
@@ -1341,11 +1355,12 @@ private def checkProofOfMentioned (prepared : PreparedTheorem) (proof : String)
     let ctx := Parser.mkInputContext proof "<proof>"
     let context : Command.Context := {
       fileName := ctx.fileName, fileMap := ctx.fileMap, snap? := none, cancelTk? := none }
-    -- The proof starts with the thread's memos empty (see `check`). A rejection at a heartbeat limit that only recorded
-    -- charges overflowed is decided by an elaboration that does the work (`elaborateDoingTheWork`).
+    -- The proof starts with the thread's memos empty (see `check`). An elaboration that overflowed a heartbeat limit
+    -- only through recorded charges is decided by one that does the work (`elaborateDoingTheWork`).
     discard Meta.releaseDefEqFailures
     let (elaborated, _, _) ← elaborateDoingTheWork prepared.state
-      (fun | .ok (_, state) => state.messages.hasErrors | .error _ => true) fun _ state =>
+      (fun | .ok (_, state) => state.messages.hasErrors | .error _ => true)
+      (fun _ text => .error (.error .missing text)) fun _ state =>
         ParallelBlocks.request ((elaborateProof prepared stx).run context |>.run state).toIO'
     match elaborated with
     | .error e => pure { errors := #[← exceptionText e] }

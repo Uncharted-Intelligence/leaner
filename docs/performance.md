@@ -133,17 +133,19 @@ proofs. A charge for
 work taken from elsewhere can also be more than doing the work would cost the
 candidate (`lean` checks a definitional equality again with its other caches
 warm, for about half of the first check). So a candidate, or a `check-proof`
-term, that is rejected after overflowing a heartbeat limit only because of
-such charges, one that its own work does not reach, is elaborated again
-without shared instances, without reusing another candidate's snapshots and
-without skipping stuck instance problems, and that elaboration, which makes its
-snapshots as a first elaboration does, decides. A limit is checked soon
-after the count passes it, so a rejection at a limit after any recorded charge
-(with `--no-shared-instances` too: a reused snapshot or a skipped stuck problem
-is charged) is in practice elaborated twice, the second time at the cost of
-doing the work. That second elaboration must end before the request's deadline
-and the worker's `--timeout`, with a margin, and when it cannot, the first
-one's rejection stands. A trusted header or statement is elaborated again in
+term, that overflowed a heartbeat limit only because of such charges, one that
+its own work does not reach, is elaborated again without shared instances,
+without reusing another candidate's snapshots and without skipping stuck
+instance problems, and that elaboration, which makes its snapshots as a first
+elaboration does, decides. That holds when the candidate was accepted too: an
+overflow that `first`, `try` or `fail_if_success` catch (an instance search's
+own limit, whose overflow is an ordinary error) changes what the candidate does
+next. A limit is checked soon after the count passes it, so an overflow after
+any recorded charge (with `--no-shared-instances` too: a reused snapshot or a
+skipped stuck problem is charged) is in practice elaborated twice, the second
+time at the cost of doing the work. That second elaboration must end before the
+request's deadline and the worker's `--timeout`, with a margin, and when it
+cannot, a first rejection stands, and a first acceptance is refused. A trusted header or statement is elaborated again in
 the same way; the blocks of `--block-helpers` are not. With shared instances, the
 unifier and `simp` also remember within a candidate the unifications that
 failed, what applying a lemma to a term came to, and the constants that unfold
