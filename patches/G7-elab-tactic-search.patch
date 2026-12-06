@@ -840,7 +840,7 @@ index e0d86f6..01913ab 100644
  /-- Data structure recording a potential rewrite to report from the `rw?` tactic. -/
  structure RewriteResult where
 diff --git a/src/Lean/Meta/Tactic/SolveByElim.lean b/src/Lean/Meta/Tactic/SolveByElim.lean
-index 0eb142e..4449561 100644
+index 0eb142e..c2148da 100644
 --- a/src/Lean/Meta/Tactic/SolveByElim.lean
 +++ b/src/Lean/Meta/Tactic/SolveByElim.lean
 @@ -2,17 +2,21 @@
@@ -865,7 +865,7 @@ index 0eb142e..4449561 100644
  
  public section
  
-@@ -218,6 +222,270 @@ def elabContextLemmas (cfg : SolveByElimConfig) (g : MVarId)
+@@ -218,6 +222,276 @@ def elabContextLemmas (cfg : SolveByElimConfig) (g : MVarId)
      MetaM (List Expr) := do
    g.withContext (Elab.Term.TermElabM.run' do pure ((← ctx cfg) ++ (← lemmas.mapM id)))
  
@@ -1048,6 +1048,12 @@ index 0eb142e..4449561 100644
 +  let s ← get
 +  return s.syntheticMVars.isEmpty && s.pendingMVars.isEmpty
 +
++/-- The metavariable context, taken out of the Meta state here. Read with `getMCtx`, it is taken out only where it is
++used, which the compilers of v4.33 and v4.34 put after the lemma's elaboration: the whole state was held meanwhile,
++so the elaboration's first change to it, and to each of its caches, copied it, allocations that a plain run does not
++make (B319, as B313). -/
++@[noinline] private def mctxNow : MetaM MetavarContext := getMCtx
++
 +/-- Elaborates the hypotheses and the lemmas at `g` as Lean does (`elabContextLemmas`), and prepares them for
 +the goals after: returns what the goals after are served, and for `g` what elaboration gave. Preparing is not
 +charged and leaves the state as elaboration left it (`aside`), so the search goes on at `g` as in Lean, and
@@ -1067,7 +1073,7 @@ index 0eb142e..4449561 100644
 +    let mut es := #[]
 +    let mut prepared := #[]
 +    for l in lemmas do
-+      let before ← getMCtx
++      let before ← mctxNow
 +      let effects ← withoutHeartbeats elabEffects
 +      let e ← l
 +      es := es.push e
@@ -1136,7 +1142,7 @@ index 0eb142e..4449561 100644
  /-- Returns the list of tactics corresponding to applying the available lemmas to the goal. -/
  def applyLemmas (cfg : SolveByElimConfig)
      (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr))
-@@ -232,6 +500,43 @@ def applyFirstLemma (cfg : SolveByElimConfig)
+@@ -232,6 +506,43 @@ def applyFirstLemma (cfg : SolveByElimConfig)
    let es ← elabContextLemmas cfg g lemmas ctx
    applyFirst cfg.toApplyConfig cfg.transparency es g
  

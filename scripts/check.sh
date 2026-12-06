@@ -49,7 +49,7 @@ suites() {
 
 smoke() {
   LEANER_STAGE=$stage scripts/smoke.sh
-  suites compiler_costs.py runtime_arithmetic.py
+  suites compiler_costs.py runtime_arithmetic.py held_state.py
 }
 
 resident() {

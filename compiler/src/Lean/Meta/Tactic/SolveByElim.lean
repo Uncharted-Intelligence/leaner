@@ -401,6 +401,12 @@ private def nothingPending : TermElabM Bool := do
   let s ← get
   return s.syntheticMVars.isEmpty && s.pendingMVars.isEmpty
 
+/-- The metavariable context, taken out of the Meta state here. Read with `getMCtx`, it is taken out only where it is
+used, which the compilers of v4.33 and v4.34 put after the lemma's elaboration: the whole state was held meanwhile,
+so the elaboration's first change to it, and to each of its caches, copied it, allocations that a plain run does not
+make (B319, as B313). -/
+@[noinline] private def mctxNow : MetaM MetavarContext := getMCtx
+
 /-- Elaborates the hypotheses and the lemmas at `g` as Lean does (`elabContextLemmas`), and prepares them for
 the goals after: returns what the goals after are served, and for `g` what elaboration gave. Preparing is not
 charged and leaves the state as elaboration left it (`aside`), so the search goes on at `g` as in Lean, and
@@ -420,7 +426,7 @@ private def prepareContextLemmas (cfg : SolveByElimConfig) (g : MVarId)
     let mut es := #[]
     let mut prepared := #[]
     for l in lemmas do
-      let before ← getMCtx
+      let before ← mctxNow
       let effects ← withoutHeartbeats elabEffects
       let e ← l
       es := es.push e
