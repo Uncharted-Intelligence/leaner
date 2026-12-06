@@ -112,8 +112,9 @@ def check_files(
     The imports are found as the command finds them: through `$LEAN_PATH`, or else in the Lake project
     the current directory is in. `project` names another project to take them from.
 
-    Raises `LeanerError` when the files cannot be checked at all: imports that cannot be loaded, such as
-    Mathlib outside a project that has it, or a proof list with a line that is not JSON.
+    Raises `LeanerError` when the files cannot all be checked: imports that cannot be loaded, such as
+    Mathlib outside a project that has it, a checking engine that stopped before it answered, or a proof
+    list with a line that is not JSON.
     """
     if isinstance(paths, (str, os.PathLike)):
         paths = [paths]

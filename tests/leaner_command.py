@@ -3,6 +3,8 @@
 import json
 import os
 from pathlib import Path
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -343,6 +345,49 @@ class LeanerCheck(unittest.TestCase):
         lines = done.stdout.splitlines()
         self.assertTrue(any(line.startswith("✗ std.lean:2:") for line in lines), done.stdout)
         self.assertTrue(lines[-1].startswith("0 of 2 correct, 1 wrong, 1 not checked ("), done.stdout)
+
+    def check_and_stop_the_engine(self, *args, after=0.0):
+        """`leaner check ARGS`, its engine killed `after` seconds after it starts, as the system kills one that runs
+        out of memory: the exit status, standard output and standard error."""
+        if shutil.which("pgrep") is None:
+            self.skipTest("needs pgrep")
+        run = subprocess.Popen([str(LEANER), "check", *args], cwd=self.dir, env=ENV, text=True,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(run.kill)
+        for _ in range(3000):
+            engine = subprocess.run(["pgrep", "-P", str(run.pid)], text=True, capture_output=True).stdout.split()
+            if engine or run.poll() is not None:
+                break
+            time.sleep(0.01)
+        self.assertTrue(engine, "no engine started")
+        time.sleep(after)
+        os.kill(int(engine[0]), signal.SIGKILL)
+        out, err = run.communicate(timeout=120)
+        return run.returncode, out, err
+
+    def test_the_proofs_a_stopped_engine_did_not_answer_are_not_checked(self):
+        # They were reported as wrong, with the engine's last log line as the reason ("✗ slow0.lean: [leaner] workers
+        # ready 2 ms after the fork ..."), and the run exited with 1, as if Lean had rejected them.
+        for i in range(2):
+            (self.dir / f"slow{i}.lean").write_text(f"theorem slow{i} : True := by\n  sleep 10000\n  trivial\n")
+        code, out, err = self.check_and_stop_the_engine("slow0.lean", "slow1.lean", "--jobs", "2", after=1)
+        self.assertEqual(code, 2, out + err)
+        self.assertEqual([line for line in out.splitlines() if line.startswith("✗")], [], out)
+        self.assertTrue(out.splitlines()[-1].startswith("0 of 2 correct, 2 not checked ("), out)
+        self.assertIn("2 of the 2 proofs that import Init were not checked: their engine stopped (exit status", err)
+
+    def test_a_list_that_a_stopped_engine_did_not_read_is_not_checked(self):
+        # Writing the rest of the list to an engine that was gone ended the run: "resource vanished (error code: 32,
+        # broken pipe)", exit status 1, and neither verdicts nor a summary.
+        pad = "-- " + "x" * 2000 + "\n"
+        rows = [dict(id=f"p{i}", target=f"t{i}", statement="True", cmd=f"{pad}theorem t{i} : True := trivial")
+                for i in range(400)]
+        (self.dir / "long.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        code, out, err = self.check_and_stop_the_engine("long.jsonl", "--imports", "Init", "--jobs", "2")
+        self.assertEqual(code, 2, out + err[-2000:])
+        self.assertNotIn("broken pipe", err)
+        self.assertEqual([line for line in out.splitlines() if line.startswith("✗")], [], out[-2000:])
+        self.assertTrue(out.splitlines()[-1].startswith("0 of 400 correct, 400 not checked ("), out[-2000:])
 
     def test_a_file_runs_its_tasks_alongside_it(self):
         # In `lean`, a task that a file starts runs on a thread of its own, alongside the code that started it.

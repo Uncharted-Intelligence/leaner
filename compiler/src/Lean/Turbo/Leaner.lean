@@ -318,14 +318,22 @@ def poolArgs (s : Settings) (spec : HeaderSpec) (headerFile? : Option System.Fil
   #["-j2", "--turbo", "--mode", "pool", "--jobs", toString s.jobs, "--no-affinity"]
     ++ importArgs ++ budgetArgs s ++ (if files then #["--files"] else #[])
 
-/-- Sends every request and closes the engine's input, after which it answers. -/
+/-- Sends every request and closes the engine's input, after which it answers. An engine that stopped
+before it read them all leaves the rest unanswered, which its exit status explains: the error of writing to
+it ended the whole run. -/
 private def send (stdin : IO.FS.Handle) (jobs : Array Job) : IO Unit := do
-  for job in jobs do stdin.putStrLn job.request.compress
-  stdin.flush
+  try
+    for job in jobs do stdin.putStrLn job.request.compress
+    stdin.flush
+  catch _ => pure ()
+
+/-- The engine's last line on standard error, if it wrote one. -/
+private def lastLogLine? (log : String) : Option String :=
+  ((log.splitOn "\n").filter (!·.trimAscii.isEmpty)).getLast?.map (·.trimAscii.toString)
 
 /-- The engine's last line on standard error, for a run that ended without its verdicts. -/
 private def lastLogLine (log : String) : String :=
-  ((log.splitOn "\n").filter (!·.trimAscii.isEmpty)).getLast?.getD "the engine stopped" |>.trimAscii.toString
+  (lastLogLine? log).getD "the engine stopped"
 
 /-- Passes each verdict on `stdout` to `report` until the engine ends, and returns the ids answered. -/
 private partial def readVerdicts (stdout : IO.FS.Handle) (deadlineMs : String → Nat)
@@ -347,9 +355,9 @@ private def withTempHeaderFile (spec : HeaderSpec) (k : Option System.FilePath �
       k (some path)
 
 /-- Checks `jobs` in one engine pool and passes each verdict, with the engine's line, to `report` as it
-comes; returns the ids answered and the engine's last log line. -/
+comes; returns the ids answered, the engine's exit status and its last log line, if it wrote one. -/
 private def runPool (s : Settings) (spec : HeaderSpec) (files : Bool) (jobs : Array Job)
-    (report : Verdict → String → IO Unit) : IO (Std.HashSet String × String) := do
+    (report : Verdict → String → IO Unit) : IO (Std.HashSet String × UInt32 × Option String) := do
   withTempHeaderFile spec fun headerFile? => do
     let child ← IO.Process.spawn {
       cmd := (← IO.appPath).toString, args := poolArgs s spec headerFile? files, env := (← environment)
@@ -361,24 +369,26 @@ private def runPool (s : Settings) (spec : HeaderSpec) (files : Bool) (jobs : Ar
     let own : Std.HashMap String Nat := jobs.foldl (init := {}) fun m j =>
       match j.deadlineMs with | some d => m.insert j.id d | none => m
     let seen ← readVerdicts child.stdout (fun id => own.getD id s.deadline) report
-    discard child.wait
-    return (seen, lastLogLine ((← IO.wait log).toOption.getD ""))
+    let status ← child.wait
+    return (seen, status, lastLogLine? ((← IO.wait log).toOption.getD ""))
 
 /-- Checks `jobs` in one engine pool and passes each verdict, with the engine's line, to `report` as it
-comes; a proof the engine did not answer is reported as wrong, with the engine's last log line.
+comes. Returns the proofs that the engine did not answer, with its exit status and last log line: all of
+them when the imports cannot be loaded, and those it had not answered when it stopped, say killed or out
+of memory.
 
 A snapshot is only a faster way to the imports it was saved for: the engine refuses one saved for other
 imports than the group's, since the proofs would see modules their imports do not provide, and the group
 is then checked without it, as it is when the snapshot cannot be loaded at all. -/
 def runGroup (s : Settings) (spec : HeaderSpec) (files : Bool) (jobs : Array Job)
-    (report : Verdict → String → IO Unit) : IO Unit := do
-  let (seen, why) ← runPool s spec files jobs report
-  let (seen, why) ← if seen.isEmpty && !jobs.isEmpty && s.snapshot.isSome && spec matches .imports _ then do
-      IO.eprintln s!"leaner check: {why}: checking without it"
+    (report : Verdict → String → IO Unit) : IO (Array Job × UInt32 × Option String) := do
+  let (seen, status, why) ← runPool s spec files jobs report
+  let (seen, status, why) ←
+    if seen.isEmpty && !jobs.isEmpty && s.snapshot.isSome && spec matches .imports _ then do
+      IO.eprintln s!"leaner check: {why.getD "the engine stopped"}: checking without it"
       runPool { s with snapshot := none, snapshotInMemory := false } spec files jobs report
-    else pure (seen, why)
-  for job in jobs.filter (!seen.contains ·.id) do
-    report { id := job.id, outcome := .wrong, reason := why } ""
+    else pure (seen, status, why)
+  return (jobs.filter (!seen.contains ·.id), status, why)
 
 /-! ## `leaner check` -/
 
@@ -386,7 +396,7 @@ structure Tally where
   correct : Nat := 0
   incomplete : Nat := 0
   wrong : Nat := 0
-  /-- Proofs whose imports could not be loaded. -/
+  /-- Proofs the engine did not answer: their imports could not be loaded, or it stopped first. -/
   unchecked : Nat := 0
 
 def Tally.add (t : Tally) (v : Verdict) : Tally :=
@@ -454,19 +464,19 @@ def importHelp (spec : HeaderSpec) : String :=
   s!"leaner check: cannot import {spec.describe}. Run Leaner inside a Lake project that provides it, after \
   `lake exe cache get` or `lake build`, or set LEAN_PATH to where it is built."
 
-/-- Checks one group and reports its verdicts. Returns whether its imports loaded: the proofs it could not
-check because they did not are counted as not checked, and the problem is explained on standard error. -/
+/-- Checks one group and reports its verdicts. Returns whether the engine answered every proof: those it did
+not, because the imports did not load or because it stopped first, say killed or out of memory, are counted
+as not checked, and standard error says why. A stopped engine's proofs were reported as wrong instead, with
+its last log line as the reason, and the run exited with 1, as if Lean had rejected them. -/
 def checkGroup (s : Settings) (tally : IO.Ref Tally) (report : Verdict → String → IO Unit)
     (spec : HeaderSpec) (files : Bool) (jobs : Array Job) : IO Bool := do
-  let unchecked ← IO.mkRef 0
-  runGroup s spec files jobs fun v line =>
-    -- Only a proof that the engine left unanswered, which comes without a line of the engine's, can say
-    -- that the imports did not load: an answer's error is the proof's own text, which can read the same.
-    if line.isEmpty && v.reason.startsWith "failed to import" then unchecked.modify (· + 1) else report v line
-  let n ← unchecked.get
-  if n == 0 then return true
-  tally.modify fun t => { t with unchecked := t.unchecked + n }
-  IO.eprintln (importHelp spec)
+  let (left, status, why) ← runGroup s spec files jobs report
+  if left.isEmpty then return true
+  tally.modify fun t => { t with unchecked := t.unchecked + left.size }
+  -- `why` is the engine's own last log line, which says so when it could not load the imports.
+  IO.eprintln <| if (why.getD "").startsWith "failed to import" then importHelp spec else
+    s!"leaner check: {left.size} of the {jobs.size} proofs that import {spec.describe} were not checked: their \
+    engine stopped (exit status {status}) before it answered them.{(why.map (s!" Its last message: {·}")).getD ""}"
   return false
 
 /-- The workers of a group of `n` proofs: one per proof, up to `--jobs`. -/
@@ -481,13 +491,13 @@ def check (s : Settings) : IO UInt32 := do
   -- The groups are checked side by side, each by a pool of its own with a worker per proof, as long as
   -- their workers add up to at most `--jobs`; the largest start first. One group at a time, files with
   -- other imports each waited for their own imports to load, one after another, with the other workers idle.
-  -- Imports that cannot be loaded are a setup error (exit 2), but the groups whose imports load are still
-  -- checked and reported.
+  -- Imports that cannot be loaded, and an engine that stops before it answers, leave proofs not checked
+  -- (exit 2), but the other groups are still checked and reported.
   let order := groups.qsort fun (a, _, x) (b, _, y) =>
     x.size > y.size || (x.size == y.size && a.sortKey < b.sortKey)
   let mut running : List (Task (Nat × Except IO.Error Bool)) := []
   let mut free := s.jobs
-  let mut loaded := true
+  let mut answered := true
   let mut error? : Option IO.Error := none
   for (spec, files, jobs) in order do
     let workers := s.workersFor jobs.size
@@ -497,7 +507,7 @@ def check (s : Settings) : IO UInt32 := do
         running := rest
         free := free + n
         match r with
-        | .ok ok => loaded := loaded && ok
+        | .ok ok => answered := answered && ok
         | .error e => error? := error? <|> some e
       else break
     free := free - workers
@@ -505,12 +515,12 @@ def check (s : Settings) : IO UInt32 := do
     running := (← BaseIO.asTask (prio := .dedicated) do return (workers, ← group.toBaseIO)) :: running
   for t in running do
     match (← IO.wait t).2 with
-    | .ok ok => loaded := loaded && ok
+    | .ok ok => answered := answered && ok
     | .error e => error? := error? <|> some e
   if let some e := error? then throw e
   let t ← tally.get
   unless s.json do IO.println (t.summary ((← IO.monoMsNow) - start))
-  return if !loaded then 2 else if t.wrong + t.incomplete == 0 then 0 else 1
+  return if !answered then 2 else if t.wrong + t.incomplete == 0 then 0 else 1
 
 /-! ## The other commands -/
 
@@ -700,7 +710,8 @@ Options of check, serve, tactics and snapshot:
   --quiet                 report only the summary (check)
 
 check exits with 0 when every proof is correct, 1 when any is not, and 2 when it cannot check them:
-a usage error, a list that is not JSON, or imports that cannot be loaded.
+a usage error, a list that is not JSON, imports that cannot be loaded, or an engine that stopped
+before it answered.
 "
 
 def withSettings (args : List String) (run : Settings → IO UInt32) : IO UInt32 := do

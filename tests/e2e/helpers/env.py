@@ -256,7 +256,8 @@ Options of check, serve, tactics and snapshot:
   --quiet                 report only the summary (check)
 
 check exits with 0 when every proof is correct, 1 when any is not, and 2 when it cannot check them:
-a usage error, a list that is not JSON, or imports that cannot be loaded.
+a usage error, a list that is not JSON, imports that cannot be loaded, or an engine that stopped
+before it answered.
 """
 
 

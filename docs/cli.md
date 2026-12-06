@@ -163,16 +163,18 @@ list's path as you gave it, as in `proofs/a.jsonl:swap`.
 | `--tactic-lanes N` | 1 | concurrent candidates for `apply_many`, 1..4 (`tactics`); more than 1 cannot be combined with `--isolate-tactics` |
 | `--isolate-tactics` | off | run each tactic candidate in a forked process (`tactics`) |
 | `--imports M,...` | `Mathlib` | the modules proof lists and snapshots use; files use their own `import` lines |
-| `--json` | off | write one JSON verdict per proof instead of the report, as [checking.md](checking.md#verdicts) describes; `ok` is Lean's verdict, so a proof with `sorry` has `ok` and `used_sorry` both true |
+| `--json` | off | write one JSON verdict per proof instead of the report, as [checking.md](checking.md#verdicts) describes; `ok` is Lean's verdict, so a proof with `sorry` has `ok` and `used_sorry` both true, and a proof that is not checked has none |
 | `--quiet` | off | write only the summary |
 
 `leaner check` exits with 0 when every proof is correct, 1 when one is not, and
 2 when it cannot check them: an unknown option, a proof list that does not exist,
 has a line that is not a JSON object it can read, or gives two proofs one name
-(an `id` that another proof's `id` or line number already is), or imports that
-cannot be loaded, such as Mathlib outside a project that has it (the files and
-lists whose imports do load are still checked). A `.lean` file or folder that
-does not exist is reported as a wrong proof.
+(an `id` that another proof's `id` or line number already is), imports that
+cannot be loaded, such as Mathlib outside a project that has it, or a checking
+engine that stopped before it answered, say killed or out of memory. The proofs
+left without a verdict are counted as not checked, standard error says why, and
+the other files and lists are still checked. A `.lean` file or folder that does
+not exist is reported as a wrong proof.
 
 ### Finding the imports
 
