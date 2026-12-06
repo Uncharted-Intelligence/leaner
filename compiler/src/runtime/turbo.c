@@ -822,7 +822,12 @@ LEAN_EXPORT lean_obj_res lean_turbo_note_overflow(uint64_t init, uint64_t now, u
     }
     for (int i = 0; i < LEAN_TURBO_OWNER_SLOTS; i++)
       if (atomic_load(&g_turbo_owner_slots[i].owner) == owner) {
-        atomic_store(&g_turbo_owner_slots[i].overflowed, owner);
+        /* Owner numbers only grow, and a slot's later owners have larger ones: a store by a task of an earlier owner,
+           which read the slot as its owner's before that one's log was turned off and the slot claimed again, must
+           not erase the overflow of the slot's present owner (review-c31 E3, B305), so only a larger number is
+           stored. */
+        uint64_t noted = atomic_load(&g_turbo_owner_slots[i].overflowed);
+        while (noted < owner && !atomic_compare_exchange_weak(&g_turbo_owner_slots[i].overflowed, &noted, owner)) {}
         break;
       }
     return lean_box(0);
