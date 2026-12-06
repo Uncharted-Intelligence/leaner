@@ -96,14 +96,18 @@ differs. `LEANER_PGO` chooses the profile:
 | `off` | no profile |
 | a path | that text profile, in the form `--text-profile` below writes |
 
-On an Apple M5 Max (18 cores, Apple Clang 21), a build of the same commit
-with a profile trained the same way but nine days of commits earlier, and
-so partly out of date, checked the 10,000 proofs of
-`benchmark/mathlib-10000.jsonl.gz`, none of which it was trained on, in 10.1%
-less time than a build without a profile (12 workers, five interleaved rounds,
-import excluded; 29,800 against 33,096 and 33,176 ms, A/A spread 0.24%), with
-identical verdicts. It ran 3.9% fewer instructions and 8.8% fewer cycles, and
-took no longer to build (706 against 704 s at 4 jobs).
+On an Apple M5 Max (18 cores, Apple Clang 21), a fresh build of the commit
+that added the profile, trained on that commit's compiler sources, checked the
+10,000 proofs of `benchmark/mathlib-10000.jsonl.gz`, none of which it was
+trained on, in 9.0% and 9.5% less time than a fresh build of the same commit
+with `LEANER_PGO=off` (12 workers, five interleaved rounds, import excluded,
+while other programs kept about eight of its cores busy: 38,409 and 38,158
+against 42,187 ms, A/A spread 0.66%), with identical verdicts. It ran 4.1%
+fewer instructions and 9.1% fewer cycles, and took less time to build (386
+against 432 s at 12 jobs). A profile trained the same way nine days of commits
+earlier, and so partly out of date, saved 10.1% on the same machine when it was
+quiet (29,800 against 33,096 and 33,176 ms, A/A spread 0.24%; 3.9% fewer
+instructions and 8.8% fewer cycles; 706 against 704 s to build at 4 jobs).
 
 The profile is in LLVM's text format, which Clang reads only after its own
 `llvm-profdata` converts it. `scripts/pgo-flags.sh` does this into the build
