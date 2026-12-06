@@ -17,6 +17,23 @@ def request(i="proof", cmd="theorem proof : True := by trivial", **kw):
     return dict(id=i, cmd=cmd, target="proof", statement="True", **kw)
 
 
+# A header (review-m24 F3) where a remembered instance failure is charged its first, cold cost inside a later search,
+# where `lean` meets the failure again with its caches warm, so that with `synthInstance.maxHeartbeats 60` the search
+# for `Q` after `W`'s overflows in the pool only, and `F3_FIS`, which `lean` (v4.35.0) rejects since it finds `Q`.
+F3_DEFS = ("@[reducible] def rep : Nat → List Nat\n  | 0 => []\n  | n+1 => 0 :: rep n\n"
+           "@[reducible] def len : List Nat → Nat\n  | [] => 0\n  | _ :: xs => len xs + 1\n"
+           "@[reducible] def rep2 : Nat → List Nat\n  | 0 => []\n  | n+1 => 0 :: rep2 n\n"
+           "@[reducible] def len2 : List Nat → Nat\n  | [] => 0\n  | _ :: xs => len2 xs + 1\n"
+           "class F (n : Nat) : Prop\ninstance : F (len (rep 60)) := ⟨⟩\n"
+           "class G (n : Nat) : Prop\ninstance : G (len2 (rep2 20)) := ⟨⟩\n"
+           "class W : Prop\ninstance wFallback : W := ⟨⟩\ninstance wViaF [F 59] : W := ⟨⟩\n"
+           "class Q : Prop\ninstance qFallback : Q := ⟨⟩\ninstance qViaG [G 59] : Q := ⟨⟩\n"
+           "instance qViaF [F 59] : Q := ⟨⟩\n")
+F3_FIS = ("set_option synthInstance.maxHeartbeats 60 in\ntheorem target : True := by\n"
+          "  have _w : W ∧ True := ⟨inferInstance, trivial⟩\n  fail_if_success have _q : Q := inferInstance\n"
+          "  trivial\n")
+
+
 class Server:
     def __init__(self, *args, env=None):
         self.scratch = tempfile.TemporaryDirectory(prefix="leaner-speed-")
@@ -1159,21 +1176,10 @@ class SpeedFeatures(unittest.TestCase):
         # accepted a `fail_if_success` candidate that `lean` rejects (review-m24 F3, B277). Now an elaboration that
         # overflowed a limit only through recorded charges is made again doing the work, accepted or not, and the pool
         # gives the verdicts of `--no-shared-instances`, which are `lean`'s (v4.35.0: false, true, false).
-        defs = ("@[reducible] def rep : Nat → List Nat\n  | 0 => []\n  | n+1 => 0 :: rep n\n"
-                "@[reducible] def len : List Nat → Nat\n  | [] => 0\n  | _ :: xs => len xs + 1\n"
-                "@[reducible] def rep2 : Nat → List Nat\n  | 0 => []\n  | n+1 => 0 :: rep2 n\n"
-                "@[reducible] def len2 : List Nat → Nat\n  | [] => 0\n  | _ :: xs => len2 xs + 1\n"
-                "class F (n : Nat) : Prop\ninstance : F (len (rep 60)) := ⟨⟩\n"
-                "class G (n : Nat) : Prop\ninstance : G (len2 (rep2 20)) := ⟨⟩\n"
-                "class W : Prop\ninstance wFallback : W := ⟨⟩\ninstance wViaF [F 59] : W := ⟨⟩\n"
-                "class Q : Prop\ninstance qFallback : Q := ⟨⟩\ninstance qViaG [G 59] : Q := ⟨⟩\n"
-                "instance qViaF [F 59] : Q := ⟨⟩\n")
+        defs, fis = F3_DEFS, F3_FIS
         flag = ("set_option synthInstance.maxHeartbeats 60 in\ndef flag : Bool := by\n"
                 "  have _w : W ∧ True := ⟨inferInstance, trivial⟩\n  first\n"
                 "  | (have _q : Q := inferInstance; exact true)\n  | exact false\n")
-        fis = ("set_option synthInstance.maxHeartbeats 60 in\ntheorem target : True := by\n"
-               "  have _w : W ∧ True := ⟨inferInstance, trivial⟩\n  fail_if_success have _q : Q := inferInstance\n"
-               "  trivial\n")
         rows = [dict(id="flag-false", header=defs + flag, statement="flag = false", target="target",
                      cmd="theorem target : flag = false := rfl"),
                 dict(id="flag-true", header=defs + flag, statement="flag = true", target="target",
@@ -1204,6 +1210,72 @@ class SpeedFeatures(unittest.TestCase):
         for name in ("again", "first"):
             with self.subTest(name):
                 self.assertTrue(got[name]["ok"], got[name])
+
+    def test_a_later_candidate_restores_no_snapshot_of_an_elaboration_made_again(self):
+        # An elaboration that overflowed a limit only through recorded charges is made again doing the work, and that
+        # one decides (see the test above), but the first one's snapshots were kept: a later candidate under the same
+        # header and statement restored them, noted no overflow, and had the first one's verdict, accepting a
+        # `fail_if_success` candidate that `lean` (v4.34.0, v4.35.0) rejects and rejecting one without
+        # `fail_if_success` that `lean` accepts (review-c27b C1, B279). Now an elaboration that noted such an overflow
+        # keeps no snapshot for later candidates.
+        plain = F3_FIS.replace("fail_if_success ", "")
+        again = "\n-- the same proof again\n"
+        rows = [dict(id=name, header=F3_DEFS, statement="True", target="target", cmd=cmd)
+                for name, cmd in (("fis-first", F3_FIS), ("fis-again", F3_FIS + again),
+                                  ("plain-first", plain), ("plain-again", plain + again))]
+        got = {r["id"]: r for r in batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "0")}
+        for name, ok in (("fis-first", False), ("fis-again", False), ("plain-first", True), ("plain-again", True)):
+            with self.subTest(name):
+                self.assertEqual(got[name]["ok"], ok, got[name])
+
+    def test_an_overflow_in_a_block_a_helper_proves_is_the_candidates(self):
+        # With `--block-helpers`, a helper process proves some of a long candidate's `have … := by` blocks and sends the
+        # parent each proof with the heartbeats it spent. An overflow of a limit only through recorded charges in such
+        # a block stayed in the helper, so the candidate was not elaborated again doing the work (see the tests
+        # above), and the pool accepted a `fail_if_success` block that `lean` (v4.35.0) rejects; without helpers it
+        # rejected it (review-c27b C2, B280). Now the helper sends the overflow, and the charges, with the block.
+        # The parent proves the first block and then forks a helper, which takes the third while the parent proves the
+        # second.
+        tactics = ("sleep 200", "sleep 300", "fail_if_success have _q : Q := inferInstance", "sleep 300")
+        cmd = ("set_option synthInstance.maxHeartbeats 60 in\ntheorem target : True := by\n"
+               "  have _w : W ∧ True := ⟨inferInstance, trivial⟩\n"
+               + "".join(f"  have _s{k} : True := by\n    {t}\n    trivial\n" for k, t in enumerate(tactics))
+               + "  trivial\n")
+        row = dict(id="blocks", header=F3_DEFS, statement="True", target="target", cmd=cmd)
+        for more in ((), ("--block-helpers", "1")):
+            got = batch([row], "--mode", "pool", "--jobs", "1", "--spares", "0", *more)[0]
+            with self.subTest(more=more):
+                self.assertFalse(got["ok"], got)
+
+    def test_an_acceptance_with_no_time_to_elaborate_again_is_undecided(self):
+        # An elaboration accepted after overflowing a limit only through recorded charges is made again doing the work
+        # (see the tests above), within the request's deadline; with too little time left it was refused as a
+        # rejection, conclusively: a trusted header, built outside the request and so without its deadline, was refused
+        # under a deadline of 2 ms, a candidate that `lean` accepts was rejected under one of 20 ms, and `--stream` kept
+        # the refusal and gave it again to the same candidate sent without a deadline (review-c27b C3, B281). Now a
+        # header is elaborated again outside the request as it was first, and a refused acceptance is undecided, a
+        # timeout, which the stream does not keep.
+        flag = ("set_option synthInstance.maxHeartbeats 60 in\ndef flag : Bool := by\n"
+                "  have _w : W ∧ True := ⟨inferInstance, trivial⟩\n  first\n"
+                "  | (have _q : Q := inferInstance; exact true)\n  | exact false\n")
+        caught = ("set_option synthInstance.maxHeartbeats 60 in\ntheorem target : True := by\n"
+                  "  have _w : W ∧ True := ⟨inferInstance, trivial⟩\n"
+                  "  first | (have _q : Q := inferInstance; trivial) | trivial\n")
+        common = ("--mode", "pool", "--jobs", "1", "--spares", "0")
+        header = dict(id="header", header=F3_DEFS + flag, statement="flag = true", target="target",
+                      cmd="theorem target : flag = true := rfl", deadline_ms=2)
+        got = batch([header], *common)[0]
+        with self.subTest("header"):
+            self.assertTrue(got["ok"] or got.get("timeout"), got)
+        row = dict(id="caught", header=F3_DEFS, statement="True", target="target", cmd=caught)
+        got = batch([dict(row, deadline_ms=20)], *common)[0]
+        with self.subTest("candidate"):
+            self.assertTrue(got["ok"] or got.get("timeout"), got)
+        got = {r["id"]: r for r in batch([dict(row, id="tight", deadline_ms=20), dict(row, id="free")], *common,
+                                         "--stream")}
+        with self.subTest("stream"):
+            self.assertTrue(got["tight"]["ok"] or got["tight"].get("timeout"), got["tight"])
+            self.assertTrue(got["free"]["ok"], got["free"])
 
     def test_a_request_that_writes_leans_builtin_table_passes_no_elaborator_off_as_leans(self):
         # Library search's lemma cache serves `solve_by_elim`'s default lemmas only while identifiers elaborate as

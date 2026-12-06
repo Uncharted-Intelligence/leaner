@@ -43,6 +43,10 @@ LEAN_EXPORT lean_obj_res lean_turbo_set_tactic_base(uint64_t n) { (void)n; retur
 LEAN_EXPORT uint8_t lean_turbo_set_charge_log(uint8_t on) { (void)on; return 0; }
 LEAN_EXPORT lean_obj_res lean_turbo_note_charge(uint64_t at, uint64_t amount) { (void)at; (void)amount; return lean_box(0); }
 LEAN_EXPORT lean_obj_res lean_turbo_note_overflow(uint64_t init, uint64_t now, uint64_t max) { (void)init; (void)now; (void)max; return lean_box(0); }
+LEAN_EXPORT uint8_t lean_turbo_overflow_noted(void) { return 0; }
+LEAN_EXPORT lean_obj_res lean_turbo_set_overflow_noted(uint8_t on) { (void)on; return lean_box(0); }
+LEAN_EXPORT uint64_t lean_turbo_charged_since(uint64_t init) { (void)init; return 0; }
+LEAN_EXPORT uint8_t lean_turbo_held(void) { return 0; }
 LEAN_EXPORT uint64_t lean_turbo_time_left_ns(void) { return 0; }
 LEAN_EXPORT lean_obj_res lean_turbo_install_cancel_handler(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_cancel_reset(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
@@ -595,6 +599,9 @@ LEAN_EXPORT lean_obj_res lean_turbo_hold(uint8_t on) {
   return lean_box(0);
 }
 
+/* Whether a hold is in force: work whose outcome is kept, which no deadline or cancellation stops before the alarm. */
+LEAN_EXPORT uint8_t lean_turbo_held(void) { return atomic_load(&g_turbo_hold) > 0 ? 1 : 0; }
+
 /* The interruption in force: 1 a cancellation, 2 a deadline that has passed, by the rationed reading. */
 static uint8_t lean_turbo_pending(void) {
   if (!g_turbo_armed) return 0;
@@ -752,6 +759,27 @@ LEAN_EXPORT lean_obj_res lean_turbo_note_overflow(uint64_t init, uint64_t now, u
   uint64_t work = spent > charged ? spent - charged : 0;
   if (g_turbo_charge_full || work <= max) g_turbo_charge_overflow = 1;
   return lean_box(0);
+}
+
+/* Whether, since this thread's log was last turned on, an overflow was noted that the work alone did not reach. Unlike
+   `lean_turbo_set_charge_log`, it leaves the note and the log as they are. */
+LEAN_EXPORT uint8_t lean_turbo_overflow_noted(void) { return g_turbo_charge_overflow; }
+
+/* Notes such an overflow made by another process for this thread's elaboration, a block helper's, if the log is on. */
+LEAN_EXPORT lean_obj_res lean_turbo_set_overflow_noted(uint8_t on) {
+  if (on && g_turbo_charge_on) g_turbo_charge_overflow = 1;
+  return lean_box(0);
+}
+
+/* The heartbeats charged since the count `init`, as `lean_turbo_note_overflow` counts them; 0 when the log is off, and
+   UINT64_MAX when the log is full and so does not know them all. */
+LEAN_EXPORT uint64_t lean_turbo_charged_since(uint64_t init) {
+  if (!g_turbo_charge_on) return 0;
+  if (g_turbo_charge_full) return UINT64_MAX;
+  uint64_t charged = 0;
+  for (size_t i = 0; i < g_turbo_charges_n; i++)
+    if (g_turbo_charges[i].last >= init) charged += g_turbo_charges[i].amount;
+  return charged;
 }
 
 LEAN_EXPORT lean_obj_res lean_turbo_install_cancel_handler(lean_obj_arg w) {

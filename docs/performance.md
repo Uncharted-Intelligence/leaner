@@ -145,11 +145,19 @@ any recorded charge (with `--no-shared-instances` too: a reused snapshot or a
 skipped stuck problem is charged) is in practice elaborated twice, the second
 time at the cost of doing the work. That second elaboration must end before the
 request's deadline and the worker's `--timeout`, with a margin, and when it
-cannot, a first rejection stands, and a first acceptance is refused. An
-elaboration made again runs its commands again, so their effects outside
-Lean's state (a file that `#eval` or `run_cmd` writes, for example) happen
-twice. A trusted header or statement is elaborated again in the same way; the
-blocks of `--block-helpers` are not. With shared instances, the
+cannot, a first rejection stands, and a first acceptance is refused as
+undecided: the check answers a timeout. An elaboration made again runs its
+commands again, so their effects outside Lean's state (a file that `#eval` or
+`run_cmd` writes, for example) happen twice, and its first elaboration leaves
+no snapshot for later candidates. A trusted header or statement is elaborated
+again in the same way, outside the request as its first elaboration is: the
+request's deadline does not bound it, only `--timeout` does. A block that a
+helper proves (`--block-helpers`) sends the parent its charges and such an
+overflow, and the candidate is then elaborated again. A helper proves a block
+from the state at its fork, without what the blocks proved since in other
+processes left in Lean's caches, so a limit that such a block nears can
+overflow in one and not in the other: with `--block-helpers`, that verdict can
+depend on which process proved the block. With shared instances, the
 unifier and `simp` also remember within a candidate the unifications that
 failed, what applying a lemma to a term came to, and the constants that unfold
 (`--no-shared-instances` turns these memos off too). A repeat is charged

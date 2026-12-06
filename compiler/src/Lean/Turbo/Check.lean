@@ -255,6 +255,10 @@ private def interruptedText := "interrupted"
 private def exceptionText (e : Exception) : IO String :=
   if e.isInterrupt then pure interruptedText else e.toMessageData.toString
 
+/-- Whether, since this thread's log of recorded charges was turned on (`Lean.Turbo.setChargeLog`), a heartbeat limit
+overflowed that the work alone does not reach; it leaves the note and the log as they are (`runtime/turbo.c`). -/
+@[extern "lean_turbo_overflow_noted"] private opaque overflowNoted : BaseIO Bool
+
 private def elaborate (cs : Command.State) (stx : Syntax) (ctx : Parser.InputContext)
     (pos : String.Pos.Raw) (snaps? : Option CandidateSnaps := none) (cmds : Array Syntax := #[]) : IO Run := do
   let keep := (← reuseConfigRef.get).candidateSnapshots
@@ -299,10 +303,13 @@ private def elaborate (cs : Command.State) (stx : Syntax) (ctx : Parser.InputCon
     -- resolved for it, where the language server reports them from, so they are collected here.
     if ← IO.hasFinished snap.new.result? then
       if let some dyn := snap.new.result?.get then
-        -- A snapshot whose tasks have not ended is not kept for later requests.
+        -- A snapshot whose tasks have not ended is not kept for later requests. Nor is one of an elaboration that
+        -- overflowed a limit only through recorded charges, which is made again (`elaborateDoingTheWork`): a later
+        -- candidate would restore its outcome, and with it no note of the overflow (B279).
         if ← treeEnded (Language.toSnapshotTree dyn) then
-          snaps.modify fun m =>
-            m.insert pos.byteIdx (rememberSnapshot (m.getD pos.byteIdx #[]) ctx.inputString dyn keep)
+          unless ← overflowNoted do
+            snaps.modify fun m =>
+              m.insert pos.byteIdx (rememberSnapshot (m.getD pos.byteIdx #[]) ctx.inputString dyn keep)
           moved := (Language.toSnapshotTree dyn).getAll.foldl (fun log s => log ++ s.diagnostics.msgLog) {}
         else pending := true
   -- `lean` resolves the file's snapshot once the command returns, if the command did not (`doElab`).
@@ -650,14 +657,23 @@ whichever is nearer, in nanoseconds; `0` when no alarm is armed (`runtime/turbo.
 @[extern "lean_turbo_time_left_ns"] private opaque timeLeftNs : BaseIO UInt64
 
 /-- Why an elaboration was refused that `elaborateDoingTheWork` had to elaborate again and could not: it overflowed a
-heartbeat limit only through recorded charges, and too little time was left to do the work (B277). -/
+heartbeat limit only through recorded charges, and too little time was left to do the work (B277). Neither verdict is
+known then: the check reports it as one stopped at its deadline (`timedOut`, `markInterrupted`), which a stream does
+not keep for a repeat (B281). -/
 private def notElaboratedAgainText :=
   "a heartbeat limit was overflowed through recorded charges only, and too little time was left to elaborate again " ++
   "doing the work"
 
+/-- Whether a hold on interruptions is in force (`outsideTheRequest`): no deadline or cancellation stops the work
+before the worker's alarm (`runtime/turbo.c`). -/
+@[extern "lean_turbo_held"] private opaque held : BaseIO Bool
+
 /-- The instant, on the clock of `Lean.Turbo.clockNs`, by which a second elaboration (`elaborateDoingTheWork`) must
 end: an eighth of the time left, and at least half a second, before the worker's alarm, and an eighth of the time left,
-and at least 20 ms, before the request's deadline. `some 0` when neither is set; `none` when too little time is left. -/
+and at least 20 ms, before the request's deadline. Under a hold (a trusted header or statement, built outside the
+request: `outsideTheRequest`) the request's deadline does not count, as for the first elaboration: the build is not cut
+short, and the deadline moves by the time it took (B281). `some 0` when neither counts; `none` when too little time is
+left. -/
 private def againBound? : IO (Option UInt64) := do
   let now ← Lean.Turbo.clockNs
   let within (left least : UInt64) : Option UInt64 :=
@@ -669,7 +685,7 @@ private def againBound? : IO (Option UInt64) := do
     let some b := within alarmLeft 500000000 | return none
     bound := b
   let deadline ← Lean.Turbo.getDeadline
-  if deadline != 0 then
+  if deadline != 0 && !(← held) then
     let some b := (if deadline ≤ now then none else within (deadline - now) 20000000) | return none
     bound := if bound == 0 || b < bound then b else bound
   return some bound
@@ -690,7 +706,8 @@ the work alone within it: in practice, an overflow after any recorded charge is 
 elaboration takes as long as doing the work, and must end before the worker's alarm and the request's deadline
 (`againBound?`): when it cannot start or finish in time, a first rejection stands, so that it neither ends the worker
 nor turns a heartbeat error into a missed deadline, and a first acceptance is refused (`refuse`, with
-`notElaboratedAgainText`). -/
+`notElaboratedAgainText`), which the check reports as undecided, a timeout (B281). Under a hold (`outsideTheRequest`)
+nothing stops it before the alarm, which ends the worker, as for the first elaboration there. -/
 private def elaborateDoingTheWork {α : Type} (cs : Command.State) (rejected : α → Bool)
     (refuse : α → String → α) (elaborate : Bool → Command.State → IO α) : IO (α × Nat × Bool) := do
   let hb0 ← IO.getNumHeartbeats
@@ -1213,7 +1230,11 @@ private def markInterrupted (r : Result) : IO Result := do
   match stopped with
   | 1 => return { r with ok := false, canceled := true, errors := #["canceled"] ++ errors }
   | 2 => return { r with ok := false, timedOut := true, errors := #["deadline exceeded"] ++ errors }
-  | _ => return r
+  | _ =>
+    -- An acceptance refused for want of the time to elaborate it again is undecided, as a check that its deadline
+    -- stopped is (B281).
+    if errors.contains notElaboratedAgainText then return { r with ok := false, timedOut := true }
+    return r
 
 private def validate (base env : Environment) (expected : Statement) (target : Name) (rl : Bool)
     (declsMs : Option (IO.Ref Nat) := none) (axiomsMs : Option (IO.Ref Nat) := none) : IO (Result × Binding) := do

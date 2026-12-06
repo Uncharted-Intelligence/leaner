@@ -56,6 +56,15 @@ pool; `loadClear` empties a worker's slot. -/
 @[extern "lean_turbo_load_add"] opaque loadAdd (slot add sub : UInt32) : IO Unit
 @[extern "lean_turbo_load_free"] opaque loadFree : IO UInt32
 @[extern "lean_turbo_load_clear"] opaque loadClear (slot : UInt32) : IO Unit
+/-- Whether this thread's elaboration overflowed a heartbeat limit only through recorded charges, noted while the
+checker logs them (`Lean.Turbo.setChargeLog`; `runtime/turbo.c`). A helper forked during that elaboration logs and
+notes as its parent did. -/
+@[extern "lean_turbo_overflow_noted"] opaque overflowNoted : BaseIO Bool
+/-- Notes, if the log is on, such an overflow that a helper's block made for this thread's elaboration. -/
+@[extern "lean_turbo_set_overflow_noted"] opaque setOverflowNoted (on : Bool) : BaseIO Unit
+/-- The heartbeats recorded as charges since the count given; `0` with the log off, `UInt64.size - 1` when the log does
+not know them all. -/
+@[extern "lean_turbo_charged_since"] opaque chargedSince (count : UInt64) : BaseIO UInt64
 
 /-- The slot of the load page for the helpers of the pool's worker `index`. A worker that dies with helpers
 alive cannot take them off the page, so each counts in a slot of its own, which the engine clears then. Past
@@ -518,12 +527,15 @@ def claimBlock (s : Session) (j : Nat) : IO Bool := do
   if j ≥ claimSlots then return !child
   claimSlot (s.id % 4).toUInt32 j.toUInt32
 
-def heartbeatHeader (hb : Nat) : ByteArray :=
-  let n := hb.toUInt64
-  ⟨(Array.range 8).map fun i => (n >>> (8 * i).toUInt64).toUInt8⟩
+/-- A report's first 16 bytes: the heartbeats its block spent, then the part of them recorded as charges, with the top
+bit set when the block overflowed a limit only through such charges. -/
+def heartbeatHeader (hb charged : Nat) (overflowed : Bool) : ByteArray :=
+  let word (n : UInt64) := (Array.range 8).map fun i => (n >>> (8 * i).toUInt64).toUInt8
+  let c := (charged.toUInt64 &&& 0x7FFFFFFFFFFFFFFF) ||| (if overflowed then 0x8000000000000000 else 0)
+  ⟨word hb.toUInt64 ++ word c⟩
 
-def readHeartbeats (bytes : ByteArray) : Nat :=
-  (List.range 8).foldr (fun i acc => acc * 256 + bytes[i]!.toNat) 0
+def readWord (bytes : ByteArray) (at_ : Nat) : Nat :=
+  (List.range 8).foldr (fun i acc => acc * 256 + bytes[at_ + i]!.toNat) 0
 
 /-- How many constants this file added: a block that adds one cannot be sent, its proof would name it. -/
 def localConstants (env : Environment) : Nat :=
@@ -611,8 +623,14 @@ def emitResult (s : Session) (j : Nat) (auxName : Name) (decl : MetavarDecl) (fv
       pure (encodeReport messages proof?).toOption
     catch _ => pure none
   let hb := (← IO.getNumHeartbeats) - hb0
+  -- The charges among them, and an overflow they made, go to the parent, whose elaboration this block is part of: an
+  -- overflow there is elaborated again, doing the work, as in one process (B280). Charges the log cannot count are
+  -- all of them, and an overflow: the safe side.
+  let charged ← chargedSince hb0.toUInt64
+  let noted ← overflowNoted
+  let (charged, overflowed) := if charged == 0xFFFFFFFFFFFFFFFF then (hb, true) else (min charged.toNat hb, noted)
   if let some bytes := report? then
-    IO.FS.writeBinFile (← resultFile s j true) (heartbeatHeader hb ++ bytes)
+    IO.FS.writeBinFile (← resultFile s j true) (heartbeatHeader hb charged overflowed ++ bytes)
 
 /-- The universe names a block's theorem takes: those its statement `type` or the main goal mentions, in the
 order declared. A theorem over every name in scope would leave the others in the candidate's own term, which
@@ -714,6 +732,10 @@ partial def awaitReports (s : Session) (waiting : Array UInt32) : IO Unit := do
 /-- A helper's report on a block. -/
 structure Report where
   heartbeats : Nat
+  /-- The part of `heartbeats` recorded as charges in the helper. -/
+  charged    : Nat := 0
+  /-- Whether the block overflowed a heartbeat limit only through recorded charges. -/
+  overflowed : Bool := false
   messages   : Array SerialMessage
   /-- The proof, with the lemmas it needs in an order that adds each before its users. -/
   proof?     : Option (Expr × Array Lemma)
@@ -758,9 +780,10 @@ def decodeBody : Codec.D (Array SerialMessage × Option (Expr × Array Lemma)) :
   return (messages, some (proof, lemmas))
 
 def decodeReport (bytes : ByteArray) : Except String Report := do
-  if bytes.size < 8 then throw "short report"
-  let (messages, proof?) ← decodeBody.run' { buf := bytes.extract 8 bytes.size }
-  return { heartbeats := readHeartbeats bytes, messages, proof? }
+  if bytes.size < 16 then throw "short report"
+  let (messages, proof?) ← decodeBody.run' { buf := bytes.extract 16 bytes.size }
+  let word := readWord bytes 8
+  return { heartbeats := readWord bytes 0, charged := word % 2 ^ 63, overflowed := word ≥ 2 ^ 63, messages, proof? }
 
 /-- The helper's report on block `p`, if it wrote one. -/
 def helperReport (s : Session) (p : Pending) : TermElabM (Option Report) := do
@@ -832,7 +855,10 @@ def admitted (p : Pending) : TermElabM Expr :=
 /-- Settles a block from its helper's report: its messages logged, its theorem from the proof sent, or from
 the admitted goal when the block failed; `false` when the block must be proved here after all. -/
 def settleFromReport (p : Pending) (r : Report) : TermElabM Bool := do
-  IO.addHeartbeats r.heartbeats
+  -- What the helper recorded as charges stays a charge here, and an overflow it noted is this elaboration's (B280).
+  IO.addHeartbeats (r.heartbeats - r.charged)
+  Lean.Turbo.charge (min r.charged r.heartbeats)
+  setOverflowNoted r.overflowed
   for m in r.messages do logMessage { m.toMessage with data := .tagged m.kind m.data }
   if let some (v, lemmas) := r.proof? then
     if (← addLemmas lemmas) && (← constantsAvailable v) && (← addAux p v) then return true
