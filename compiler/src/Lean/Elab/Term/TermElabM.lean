@@ -1237,6 +1237,10 @@ structure StuckAttempt where
   outer one solves. -/
   synthPendingDepth : Nat
   univApprox : Bool
+  /-- The recursion depth the attempt started at, and the limit it ran under (`maxRecDepth`): a repetition that
+  starts deeper can reach the limit where the attempt did not (B327). -/
+  recDepth : Nat
+  maxRecDepth : Nat
   heartbeats : Nat
   /-- The instantiated types and values of the local declarations the search reads, in the order
   `dependenciesWithoutMVars` visits them: a restore can undo an assignment inside one (a let value `x := ?v`) and a
@@ -1332,15 +1336,20 @@ type's metavariables (`stuckClosure?`), the instances, reducibility settings, cl
 hints of the environment, which `open … in` changes for a part of a term, and the scope of a module
 (`sameInstanceStates`), and the options, the configuration and the `synthPending` depth. `rememberStuck` records such attempts with all of these, and this
 skips a repetition only where all of them are the same. Metavariable ids are only unique within a run,
-but a stale entry with all of these the same describes an attempt that would be stuck as well.
+but a stale entry with all of these the same describes an attempt that would be stuck as well. A skipped
+repetition also starts no deeper than the attempt, under the same recursion limit: one that starts deeper can
+reach `maxRecDepth` where the attempt did not, and Lean's search then fails, as when a `▸` nested deep in a term
+retries a numeral's `OfNat ?α n` first met where it is written (B327).
 
 Lean attempts the problem again, so a skip returns the heartbeats that the recorded attempt took, for
 the caller to charge: the memo saves time, not heartbeats. Looking up and recording are not charged. -/
 private def stuckUnchanged (instMVar : MVarId) (type : Expr) : TermElabM (Option Nat) := Meta.withoutHeartbeats do
   let some (opts, configKey, synthPendingDepth, univApprox) ← stuckMemoContext? | return none
   let some s := (← stuckInstancesRef.get).get? instMVar | return none
+  let core ← readThe Core.Context
   unless s.depth == (← getMCtx).depth && s.configKey == configKey && s.synthPendingDepth == synthPendingDepth &&
-    s.univApprox == univApprox && s.type.equal type do return none
+    s.univApprox == univApprox && core.currRecDepth ≤ s.recDepth && core.maxRecDepth == s.maxRecDepth &&
+    s.type.equal type do return none
   unless Meta.stateAddr s.opts == Meta.stateAddr opts || s.opts == opts do return none
   unless sameInstanceStates s.env (← getEnv) do return none
   let some closure ← stuckClosure? type | return none
@@ -1353,9 +1362,11 @@ private def rememberStuck (instMVar : MVarId) (type : Expr) (heartbeats : Nat) :
   let some (opts, configKey, synthPendingDepth, univApprox) ← stuckMemoContext? | return
   let some decls ← dependenciesWithoutMVars (← instMVar.getDecl) type | return
   let some closure ← stuckClosure? type | return
+  let core ← readThe Core.Context
   let attempt : StuckAttempt :=
     { depth := (← getMCtx).depth, type, closure, env := ← getEnv, opts, configKey,
-      synthPendingDepth, univApprox, heartbeats, decls }
+      synthPendingDepth, univApprox, recDepth := core.currRecDepth, maxRecDepth := core.maxRecDepth, heartbeats,
+      decls }
   stuckInstancesRef.modify fun m =>
     (if m.size < 4096 then m else {}).insert instMVar attempt
 
