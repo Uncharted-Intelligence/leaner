@@ -61,7 +61,7 @@ resident() {
 features() {
   suites speed_features.py owner_gone.py candidate_streams.py native_bundle.py native_overlay_runtime.py \
     native_shared_terms.py kernel_binders.py kernel_evaluator.py leaner_command.py docs_examples.py lake_static_libraries.py \
-    stock_replay.py
+    stock_replay.py ir_abi.py
   # Fixture-only tests of the native-bundle builder: they take no `lean`.
   printf '== %s\n' native_overlay.py
   python3 tests/native_overlay.py

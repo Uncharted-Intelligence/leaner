@@ -165,7 +165,7 @@ build took ten minutes on that machine, training included.
 scripts/check.sh smoke      # the toolchain builds, runs and compiles; Lake builds a project
 scripts/check.sh resident   # the resident checker, prepared statements, replay, proof terms
 scripts/check.sh features   # the leaner command and the documentation's examples, pools, races, deadlines,
-                            # the tactic server, native bundles, the Python package
+                            # the tactic server, native bundles, the IR ABI check, the Python package
 scripts/check.sh upstream   # upstream Lean's tests for the parts Leaner changes, and Leaner's own
                             # compiler tests (`test_paths` in patches/manifest.json)
 scripts/check.sh all
@@ -335,6 +335,17 @@ and the previous build:
 ```sh
 python3 scripts/check-ir-abi.py --base build/upstream/v4.35.0/bin/lean --head build/versions/v4.35.0/build/release/stage1/bin/lean
 python3 scripts/check-ir-abi.py --base /path/to/old/bin/lean --head compiler/build/release/stage1/bin/lean
+```
+
+Code compiled in another module calls more than constants: wherever it calls a
+function `f` whose compiled form drops unused parameters, it calls `f._redArg`,
+which the check compares too (reading one more field of a monad's context, as a
+first version of a change did, made the compiler drop one that Mathlib calls,
+and every Mathlib worker died). With Mathlib built, `--uses` compares exactly
+what its compiled code calls, importing it with each compiler:
+
+```sh
+python3 scripts/check-ir-abi.py --base build/upstream/v4.35.0/bin/lean --head compiler/build/release/stage1/bin/lean --uses "$MATHLIB_LEAN_PATH"
 ```
 
 ## Updating upstream Lean
