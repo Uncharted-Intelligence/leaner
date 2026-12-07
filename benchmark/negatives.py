@@ -29,6 +29,14 @@ its proof, so that the proof still elaborates as often as possible and the state
   these state the same theorem up to binder kinds, which do not change a type, so both checkers should accept;
 - `positive`: the row unchanged.
 
+`--set generic` writes rows whose proof is one generic tactic instead of the theorem's own (`simp`, `omega`,
+`aesop`, `grind`, `exact?` and others; the kind names it). Nobody knows their verdicts in advance: most fail,
+many on their heartbeat limit, and standard Lean decides. They exercise what a checker shares between requests
+on proofs that fail, and on goals that more than one request tries: the rows come from 1,200 of the corpus's
+theorems, most of which are tried by two tactics, and the pool sends a header and statement it has seen to the
+same worker. Theorems proved by a structure's fields after `where`, or stated with a `let` or `have`, are left out:
+the generic proof would replace one field, or cut the statement.
+
 Every row has a `stock_suffix`, a theorem standard Lean checks after the proof, which states that the target
 has the trusted statement's type: Leaner makes that check itself, and with it standard Lean judges the same
 thing (benchmark/compare.py puts the suffix after the proof, before the `end` lines that close the header's
@@ -53,7 +61,18 @@ SUBTLE_KINDS = {"add_hyp": 300, "universe": 300, "numeral": 300, "lt_le": 300, "
                 "binder": 300, "inst_binder": 200, "positive": 100}
 KINDS = {"restate": 600, "truncate": 400, "swap": 300, "sorry": 200, "native_decide": 100, "run_tac": 50,
          "axiom": 150, "skip_kernel": 150, "eval": 100, "positive": 300}
-END = re.compile(r"^end(\s+\S+)?\s*$")
+GENERIC_KINDS = {"simp": 200, "simp_all": 100, "simpa": 50, "norm_num": 150, "omega": 150, "decide": 100,
+                 "linarith": 100, "nlinarith": 50, "positivity": 100, "ring": 100, "field_simp": 50, "aesop": 200,
+                 "tauto": 100, "grind": 200, "library_search": 150, "rfl": 100, "term_rfl": 50,
+                 "infer_instance": 50, "trivial": 50, "intros_simp": 100}
+# Each generic kind's proof, `by` and the kind's name unless given here.
+GENERIC_PROOFS = {"library_search": " by exact?", "term_rfl": " rfl", "intros_simp": " by\n  intros\n  simp [*] at *"}
+GENERIC_THEOREMS, GENERIC_TRIES = 1200, 2
+# A declaration whose first top-level `:=` may not start its proof: a structure's fields after `where` (the first
+# field's `:=` comes first, so the generic proof would replace one field and drop the others), or a `let` or `have`
+# in the statement (its `:=` would cut the statement). The generic set leaves such theorems out.
+NOT_OWN_PROOF = re.compile(r"\b(where|let|letI|have|haveI)\b")
+END =re.compile(r"^end(\s+\S+)?\s*$")
 LEVEL = re.compile(r"\bbenchmarkLevel\d+\b")
 OPEN, CLOSE = "([{⟨⦃", ")]}⟩⦄"
 
@@ -182,14 +201,14 @@ def main() -> None:
     parser.add_argument("--corpus", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--set", choices=("default", "subtle"), default="default",
+    parser.add_argument("--set", choices=("default", "subtle", "generic"), default="default",
                         help="which rows to write (see above)")
     parser.add_argument("--allow-short", action="store_true",
                         help="write the rows a small corpus allows, noting on stderr each kind left short of its "
                              "quota, rather than exit")
     args = parser.parse_args()
-    kinds = SUBTLE_KINDS if args.set == "subtle" else KINDS
-    prefix = "sub" if args.set == "subtle" else "neg"
+    kinds = {"default": KINDS, "subtle": SUBTLE_KINDS, "generic": GENERIC_KINDS}[args.set]
+    prefix = {"default": "neg", "subtle": "sub", "generic": "gen"}[args.set]
 
     opener = gzip.open if args.corpus.suffix == ".gz" else open
     with opener(args.corpus, "rt", encoding="utf-8") as stream:
@@ -215,11 +234,26 @@ def main() -> None:
         out.append(item)
         used.add(i)
 
+    # The generic set's theorems, and how many tactics each has been given.
+    theorems = [i for i in order if parts[i] is not None and not NOT_OWN_PROOF.search(parts[i][0])][:GENERIC_THEOREMS]
+    tries = dict.fromkeys(theorems, 0)
     for kind, wanted in kinds.items():
         made = 0
-        for i in order:
+        candidates = order
+        if args.set == "generic":
+            candidates = theorems[:]
+            rng.shuffle(candidates)
+        for i in candidates:
             if made == wanted:
                 break
+            if args.set == "generic":
+                declaration, own, ends = parts[i]
+                tactic = GENERIC_PROOFS.get(kind, f" by {kind}")
+                if tries[i] < GENERIC_TRIES and own.strip() != tactic.strip():
+                    tries[i] += 1
+                    emit(kind, i, joined(declaration, tactic, ends))
+                    made += 1
+                continue
             if i in used or parts[i] is None:
                 continue
             row, (declaration, proof, ends) = rows[i], parts[i]

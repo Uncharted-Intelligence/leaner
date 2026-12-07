@@ -95,6 +95,20 @@ proof still elaborates. 500 change only binder kinds (explicit to implicit, an
 instance binder to a named implicit one), which state the same theorem, so both
 checkers should accept them, and 100 are unchanged.
 
+`--set generic` writes 2,150 rows whose proof is one generic tactic instead of
+the theorem's own: `simp`, `simp_all`, `simpa`, `norm_num`, `omega`, `decide`,
+`linarith`, `nlinarith`, `positivity`, `ring`, `field_simp`, `aesop`, `tauto`,
+`grind`, `exact?`, `rfl` (as a tactic and as a term), `infer_instance`,
+`trivial`, or `intros` then `simp [*] at *`. Nobody knows their verdicts in
+advance: most fail, many at their heartbeat limit, and standard Lean's kept
+verdicts decide. They come from 1,200 of the corpus's theorems, most of them
+tried by two tactics, so that what the pool shares between requests is exercised
+on failures and on goals that two requests try in the same worker. Theorems
+proved by a structure's fields after `where`, or stated with a `let` or `have`,
+are left out. With seed 0, standard Lean accepts 282 of them: `exact?` 143 of
+150, `simp` 37 of 200, `aesop` 36 of 200, and none for `omega`, `decide`,
+`linarith`, `ring` and six others.
+
 The corpus's rows have been checked by both checkers many times. `neighbors.py`
 derives rows that have not: the theorems Mathlib states next to a corpus row,
 with no command between them that changes the scope, become rows under that
