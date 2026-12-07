@@ -108,6 +108,11 @@ against 432 s at 12 jobs). A profile trained the same way nine days of commits
 earlier, and so partly out of date, saved 10.1% on the same machine when it was
 quiet (29,800 against 33,096 and 33,176 ms, A/A spread 0.24%; 3.9% fewer
 instructions and 8.8% fewer cycles; 706 against 704 s to build at 4 jobs).
+The profile in the repository was last trained on the compiler sources of
+milestone 30, which added it in place of the first. On 05e37e53, a profile
+trained on its own tree checked the 10,000 proofs 2.7% to 2.9% faster than the
+one trained on the tree of cdee6ef4, the commit that added the first profile
+(seven rotating rounds each).
 
 The profile is in LLVM's text format, which Clang reads only after its own
 `llvm-profdata` converts it. `scripts/pgo-flags.sh` does this into the build
