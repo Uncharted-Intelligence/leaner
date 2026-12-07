@@ -1347,6 +1347,30 @@ class LeanerCommands(unittest.TestCase):
         self.assertIn("[leaner] a single-threaded worker cannot use libuv's event loop", done.stderr)
         self.assertLess(time.monotonic() - start, 60, done.stdout + done.stderr)
 
+    def test_a_worker_whose_thread_ends_in_an_uncaught_exception_ends_and_its_proof_is_answered(self):
+        # An exception that no Lean code catches -- here the interpreter's, for an external declaration with no
+        # native implementation, which `lean` itself aborts on -- reaches the top of the worker's only thread, which
+        # reports it and ends. Nothing ended the worker then (B364): it kept its fifos open, and the pool waited for
+        # its answer past every time limit. Now the worker ends with its thread, its proof is answered 'worker died',
+        # and the next proof is checked.
+        cmd = ('@[extern "leaner_b364_missing"] opaque missingFn : Nat → Nat\n\nopen Lean Elab Tactic in\n'
+               'elab "b364_boom" : tactic => do\n  logInfo m!"{missingFn 1}"\n\n'
+               'theorem t : 1 = 1 := by\n  b364_boom\n  rfl')
+        rows = [dict(id="boom", target="t", statement="1 = 1", cmd=cmd),
+                dict(id="after", target="t", statement="1 = 1", cmd="theorem t : 1 = 1 := rfl")]
+        start = time.monotonic()
+        done = subprocess.run([str(LEAN), "-j2", "--turbo", "--mode", "pool", "--imports", "Lean", "--jobs", "1",
+                               "--timeout", "60"], input="".join(json.dumps(r) + "\n" for r in rows), text=True,
+                              capture_output=True, env=ENV, timeout=120)
+        verdicts = {v["id"]: v for v in (json.loads(line) for line in done.stdout.splitlines() if line.startswith("{"))}
+        self.assertEqual(sorted(verdicts), ["after", "boom"], done.stdout + done.stderr)
+        self.assertFalse(verdicts["boom"]["ok"], verdicts)
+        self.assertTrue(any("worker died" in e for e in verdicts["boom"]["errors"]), verdicts)
+        self.assertTrue(verdicts["after"]["ok"], verdicts)
+        self.assertIn("external declaration 'missingFn'", done.stderr)
+        self.assertIn("[leaner] the thread of a forked process ended; so does the process", done.stderr)
+        self.assertLess(time.monotonic() - start, 60, done.stdout + done.stderr)
+
     def test_a_proof_without_an_id_is_named_by_its_line(self):
         with tempfile.TemporaryDirectory(prefix="leaner-list-") as work:
             rows = [dict(target="t", statement=s, cmd=f"theorem t : {s} := by decide") for s in ("1 = 1", "2 = 3")]

@@ -151,11 +151,33 @@ static _Atomic unsigned g_turbo_hold = 0;
    write end of a pipe and writes nothing, so the end of file at the read end is its death. */
 static int g_turbo_owned[2] = {-1, -1};
 
+/* A forked child has one thread of its own, the one that forked it: `lean_main` waits for that thread to end in the
+   process `lean` started, and exits then, but not in a child, which has no other thread to. Should that thread end in a
+   child -- an exception no Lean code catches reaches `lean_main`, which reports it and returns -- nothing ended the
+   child, which kept its fifos open and its pool waiting for an answer past every time limit (B364). This key's
+   destructor runs when that thread ends, and ends the process, as an uncaught exception ends `lean`. A child leaves
+   through `_exit` otherwise, which runs no destructor. */
+static pthread_key_t g_turbo_thread_end;
+static bool g_turbo_thread_end_made = false;
+static pthread_once_t g_turbo_thread_end_once = PTHREAD_ONCE_INIT;
+
+static void lean_turbo_thread_ended(void *unused) {
+  (void)unused;
+  static const char message[] = "[leaner] the thread of a forked process ended; so does the process\n";
+  (void)write(STDERR_FILENO, message, sizeof(message) - 1);
+  _exit(70);
+}
+
+static void lean_turbo_thread_end_key(void) {
+  g_turbo_thread_end_made = pthread_key_create(&g_turbo_thread_end, lean_turbo_thread_ended) == 0;
+}
+
 /* In a forked child: the threads that held are not in it, and the write end is its parent's alone. */
 static void lean_turbo_forked(void) {
   atomic_store(&g_turbo_hold, 0);
   if (g_turbo_owned[1] >= 0) close(g_turbo_owned[1]);
   g_turbo_owned[1] = -1;
+  if (g_turbo_thread_end_made) (void)pthread_setspecific(g_turbo_thread_end, (void *)1);
 }
 
 /* libuv's event loop (runtime/uv/event_loop.cpp) runs on a thread of its own in every Lean process, which holds the
@@ -166,6 +188,7 @@ LEAN_EXPORT void lean_uv_event_loop_after_fork(int in_child, int held);
 
 /* fork(2) for a child that goes on running Lean code. */
 static pid_t lean_turbo_fork_lean(void) {
+  (void)pthread_once(&g_turbo_thread_end_once, lean_turbo_thread_end_key);
   int held = lean_uv_event_loop_before_fork();
   pid_t p = fork();
   lean_uv_event_loop_after_fork(p == 0, held);
