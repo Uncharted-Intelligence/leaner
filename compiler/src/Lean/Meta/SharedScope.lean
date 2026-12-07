@@ -336,13 +336,19 @@ private def sharedGuardsMatch (guards : @& Array (Environment → USize)) (value
 
 /-- Scopes for the runs of a registered scope whose guard states differ from those of its
 environment, by the scope id and the guard values, with the environment of the run that created
-each: holding it keeps the states the values are the addresses of alive. A process meets few such
-states (headers opening namespaces with scoped instances, which `ScopedEnvExtension.activateScoped`
-makes the same object for the same `open`s), so the variants are few and start over when full. -/
+each (holding it keeps the states the values are the addresses of alive) and the lookup that last
+used it. A process meets few such states (headers opening namespaces with scoped instances, which
+`ScopedEnvExtension.activateScoped` makes the same object for the same `open`s), so the variants are
+few; when the map is full, the variant used least recently gives way to a new one. (Emptying the
+whole map instead made 17 % of the 10k's variants again, with their answers.) -/
 builtin_initialize sharedScopeVariantsRef :
-    IO.Ref (Std.HashMap (Nat × Array USize) (Environment × SharedSynthInstanceScope)) ← IO.mkRef {}
+    IO.Ref (Std.HashMap (Nat × Array USize) (Environment × SharedSynthInstanceScope × IO.Ref Nat)) ←
+      IO.mkRef {}
 
 def sharedScopeVariantCapacity : Nat := 32
+
+/-- The number of variant lookups so far, which dates each variant's last use. -/
+private builtin_initialize sharedScopeVariantLookups : IO.Ref Nat ← IO.mkRef 0
 
 private builtin_initialize sharedScopeVariantsEnabled : Bool ←
   return (← IO.getEnv "LEANER_DISABLE_SCOPE_VARIANTS") != some "1"
@@ -352,13 +358,26 @@ it checks constants against `scope.env` as `scope` does. -/
 private def variantScope (id : Nat) (scope : SharedSynthInstanceScope) (env : Environment) :
     BaseIO SharedSynthInstanceScope := do
   let values := scope.guards.map (· env)
-  if let some (_, variant) := (← sharedScopeVariantsRef.get)[(id, values)]? then return variant
+  let lookup ← sharedScopeVariantLookups.modifyGet fun n => (n + 1, n + 1)
+  if let some (_, variant, lastUse) := (← sharedScopeVariantsRef.get)[(id, values)]? then
+    lastUse.set lookup
+    return variant
   let shards ← (Array.range sharedSynthInstanceShards).mapM fun _ => IO.mkRef (0, {})
   let defEqShards ← (Array.range sharedSynthInstanceShards).mapM fun _ => IO.mkRef (0, {})
   let outcomeShards ← (Array.range sharedSynthInstanceShards).mapM fun _ => IO.mkRef (0, {})
   let variant := { scope with guardValues := values, shards, defEqShards, outcomeShards }
-  sharedScopeVariantsRef.modify fun m =>
-    (if m.size < sharedScopeVariantCapacity then m else {}).insert (id, values) (env, variant)
+  let lastUse ← IO.mkRef lookup
+  let mut oldest : Option ((Nat × Array USize) × Nat) := none
+  let variants ← sharedScopeVariantsRef.get
+  if variants.size ≥ sharedScopeVariantCapacity then
+    for (key, _, _, used) in variants do
+      let t ← used.get
+      if oldest.all (t < ·.2) then oldest := some (key, t)
+  sharedScopeVariantsRef.modify fun variants =>
+    let variants := match oldest with
+      | some (key, _) => variants.erase key
+      | none => variants
+    variants.insert (id, values) (env, variant, lastUse)
   return variant
 
 /-- `sharedScope?` for a run with these options, diagnostics setting, context and environment. -/
