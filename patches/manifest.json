@@ -153,6 +153,7 @@
     "compiler/tests/elab/synthInstanceSharedOutcomes.lean",
     "compiler/tests/elab/synthInstanceSharedScope.lean",
     "compiler/tests/elab/synthInstanceSharedScope.lean.out.expected",
+    "compiler/tests/elab/synthInstanceSharedSizes.lean",
     "compiler/tests/elab/synthInstanceStuckMemo.lean",
     "compiler/tests/elab/synthInstanceStuckMemo.lean.out.expected",
     "compiler/tests/elab/synthInstanceStuckProblem.lean",

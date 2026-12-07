@@ -130,7 +130,13 @@ its searches derives its subproblems anew. An answer or failure found for a
 problem posed on its own serves only that problem posed again, and one found for a
 subproblem of a search only subproblems whose types their searches built alike
 from metavariables, as these searches cost differently (unifying `Add ?α` with
-`?α := Nat` takes more than unifying `Add Nat`). An instance problem that is stuck
+`?α := Nat` takes more than unifying `Add Nat`). The size of an answer, which
+`synthInstance.maxSize` limits, depends on the search that found it: Lean counts
+the answers of a subproblem without its unused arguments twice where that
+subproblem is new to the search, and once where it is not. So a search that may
+reach the limit, by a bound that holds for any search, keeps nothing for later
+searches but its answer, and one that used answers or failures of earlier searches
+is made again without them. An instance problem that is stuck
 exactly as at its last attempt is skipped, and charged what that attempt cost,
 as Lean attempts it again. The unifier's memos start empty for each candidate.
 What a candidate's snapshots need, and looking up, reusing or cancelling those

@@ -240,14 +240,111 @@ private structure SharingState where
   /-- For each subgoal whose key has no metavariables, how its type was made when it was posed (`subgoalShape`):
   its outcome serves only subgoals made alike (`shareOutcomes`, `rememberFailedSubgoals`). -/
   keyShapes    : Std.HashMap Expr UInt64       := {}
+  /-- The heartbeat count when the search started, for a search that is made again without sharing (B385). -/
+  start        : Nat                           := 0
 
 private abbrev SynthShareM := ReaderT (Option (IO.Ref SharingState)) SynthM
 
 /-- A shared search's new sharing state, in its `some`. Not inlined, so that the `some` is made inside the call, within
 the uncharged window around it: inlined, the compilers of v4.33 and v4.34 made it after the window had set the count
 back, which charged every search with a shared scope one heartbeat more than a search without (B309). -/
-@[noinline] private def newSharingState : BaseIO (Option (IO.Ref SharingState)) :=
-  some <$> IO.mkRef {}
+@[noinline] private def newSharingState : BaseIO (Option (IO.Ref SharingState)) := do
+  let start ← IO.getNumHeartbeats
+  some <$> IO.mkRef { start }
+
+/-!
+An answer's size counts the answers its search consumed for it (`mkAnswer`, `resume`), and `addAnswer` drops one
+whose consumer reached `synthInstance.maxSize`. The size of the same answer depends on the search's history: for a
+subgoal whose unused arguments `consume` removes, it consumes the answers of the reduced subgoal twice when the
+reduced subgoal is new to the search, and once when it is not. An answer of an earlier search (`knownOutcome?`)
+carries the size that search gave it, and the search that uses it poses none of the subgoals it stands for. So in
+Lean's search an answer can reach the limit that in Leaner's does not, or the reverse: the pool accepted proofs that
+Lean rejects at the limit, at its default too (B385).
+
+So in a search that uses and keeps such outcomes, every size also carries a bound on the size Lean's search can give
+it, whatever its history: the answers consumed count with their bounds, twice for a subgoal whose unused arguments
+were removed, and without a bound (`sizeBoundCap`) where the reduced subgoal may have other answers. A candidate whose
+bound reaches the limit is noted (`sizeRiskRef`): its search keeps nothing for later searches but its answer, which
+holds for the problem as Lean searches it, and if it used outcomes of earlier searches, it is made again without them
+(`mainWithFailures`). The bound is coded in `size` above the size itself, which keeps `ConsumerNode` and `Answer`
+as Lean has them and allocates nothing, so a search's heartbeats do not change. A search shares only where the bounds
+hold: under a limit up to `boundedSizeLimit`, and with canonical instances, by which a reduced subgoal without
+metavariables has a single answer.
+-/
+
+/-! The code below adds no allocation to a search, whose heartbeats count them: its numbers past `2 ^ 32` are constants
+made once (`@[noinline]`), which inlined the compiled code would make from their digits at every use, and the
+functions on sizes are not inlined, so that a step's code keeps the shape that lets it reuse the objects it is done
+with as Lean's does (inlined, `mkAnswer` made the cell of its result anew). -/
+
+/-- The size of a consumer with a bound has this added: `generateCore` starts every consumer of a search that bounds
+sizes with it. An answer's size holds its bound without it. -/
+@[noinline] private def sizeMarked : Nat := 2305843009213693952 -- 2 ^ 61
+
+/-- On a consumer posed for a subgoal without its unused arguments (`consumeCore`): the answer consumed for it counts
+its size but not its bound, which the consumption of the subgoal itself then counts twice. -/
+@[noinline] private def sizeReducedFirst : Nat := 4611686018427387904 -- 2 ^ 62
+
+/-- A bound counts in units of this, above the size itself. -/
+@[noinline] private def sizeUnit : Nat := 4294967296 -- 2 ^ 32
+
+/-- No bound exceeds this, so that a bound past a limit up to `boundedSizeLimit` stays past it. -/
+private def sizeBoundCap : Nat := 16777216 -- 2 ^ 24
+
+/-- The largest size limit under which a search shares outcomes of subgoals (`mainWithFailures`), so that its bounds
+stay below `sizeBoundCap`. -/
+private def boundedSizeLimit : Nat := 1048576 -- 2 ^ 20
+
+/-- The size of a consumer, as Lean's search has it where the consumer's history is this search's. -/
+@[noinline] private def consumerSize (size : Nat) : Nat :=
+  if size < sizeMarked then size else size % sizeUnit
+
+/-- The bound of a consumer's size. -/
+@[noinline] private def consumerBound (size : Nat) : Nat :=
+  size / sizeUnit % (sizeMarked / sizeUnit)
+
+/-- Whether a consumer of size `size` has a bound that reached the limit `limit`. -/
+@[noinline] private def sizeAtRisk (size limit : Nat) : Bool :=
+  size ≥ sizeMarked && consumerBound size ≥ limit
+
+/-- The size of a search's first consumer: with a bound where the search `bounds` sizes. -/
+@[noinline] private def initialSize (bounds : Bool) : Nat :=
+  if bounds then sizeMarked else 0
+
+/-- The size of the answer a consumer of size `size` makes. -/
+@[noinline] private def answerSize (size : Nat) : Nat :=
+  if size < sizeMarked then size + 1
+  else min (consumerBound size + 1) sizeBoundCap * sizeUnit + (size % sizeUnit + 1)
+
+/-- The size of a consumer of size `size` once it consumed an answer of size `answer`. -/
+@[noinline] private def consumedSize (size answer : Nat) : Nat :=
+  if size < sizeMarked then size + answer
+  else
+    let bound := if size ≥ sizeReducedFirst then consumerBound size
+      else min (consumerBound size + answer / sizeUnit) sizeBoundCap
+    sizeMarked + bound * sizeUnit + (size % sizeUnit + answer % sizeUnit)
+
+/-- The size of a consumer of size `size` posed for a subgoal without its unused arguments, which has no metavariables
+if `closed`: see `sizeReducedFirst`. -/
+@[noinline] private def reducedConsumerSize (size : Nat) (closed : Bool) : Nat :=
+  if size ≥ sizeMarked && closed then size + sizeReducedFirst else size
+
+/-- Whether the answers `answers` of a subgoal without its unused arguments, which has no metavariables if `closed`, are
+the single answer Lean's search finds for it, for a consumer of size `size` (`reducedAnswerSize`). -/
+@[noinline] private def singleReducedAnswer (size : Nat) (closed : Bool) (answers : Array Answer) : Bool :=
+  size ≥ sizeMarked && closed && answers.all (·.result.numMVars == 0)
+
+/-- The size of an answer of size `answer` of a subgoal without its unused arguments, for a consumer of size `size` of
+the subgoal with them: Lean's search may consume the answer twice for that consumer, and another answer first, unless
+the reduced subgoal has `single` answer. -/
+@[noinline] private def reducedAnswerSize (size answer : Nat) (single : Bool) : Nat :=
+  if size < sizeMarked then answer
+  else (if single then min (2 * (answer / sizeUnit)) sizeBoundCap else sizeBoundCap) * sizeUnit + answer % sizeUnit
+
+/-- Counts the candidates whose bound reached their search's size limit (`addAnswer`), in the searches of every thread:
+a search that sees it change, by its own candidates or those of the searches nested in it, or another thread's, does
+as the module doc above says. -/
+private builtin_initialize sizeRiskRef : IO.Ref Nat ← IO.mkRef 0
 
 def checkSystem : SynthM Unit := do
   Core.checkInterrupted
@@ -753,7 +850,7 @@ private def mkAnswer (cNode : ConsumerNode) : MetaM Answer :=
     trace[Meta.synthInstance.newAnswer] "size: {cNode.size}, val: {val}"
     let result ← abstractMVars val -- assignable metavariables become parameters
     let resultType ← inferType result.expr
-    return { result, resultType, size := cNode.size + 1 }
+    return { result, resultType, size := answerSize cNode.size }
 
 /--
   Create a new answer after `cNode` resolved all subgoals.
@@ -761,7 +858,10 @@ private def mkAnswer (cNode : ConsumerNode) : MetaM Answer :=
   And then, store it in the tabled entries map, and wakeup waiters. -/
 def addAnswer (cNode : ConsumerNode) : SynthM Unit := do
   withMCtx cNode.mctx do
-  if cNode.size ≥ (← read).maxResultSize then
+  -- Lean's search may drop this answer at the limit, which a consumer with a bound notes (B385).
+  if sizeAtRisk cNode.size (← read).maxResultSize then
+    withoutHeartbeatsIO <| sizeRiskRef.modify (· + 1)
+  if consumerSize cNode.size ≥ (← read).maxResultSize then
     trace[Meta.synthInstance.answer] "{crossEmoji} {← instantiateMVars (← inferType cNode.mvar)}{Format.line}(size: {cNode.size} ≥ {(← read).maxResultSize})"
   else
     withTraceNode `Meta.synthInstance.answer
@@ -866,14 +966,21 @@ private def consumeCore (cNode : ConsumerNode) : SynthShareM Unit := do
            let (mctx', mvar') ← withMCtx cNode.mctx do
              let mvar' ← mkFreshExprMVar mvarType'
              return (← getMCtx, mvar')
-           newSubgoalCore mctx' key' mvar' (Waiter.consumerNode { cNode with mctx := mctx', subgoals := mvar'::cNode.subgoals })
+           -- The answer of a reduced subgoal without metavariables, its only one, is consumed for `mvar'`, then again for
+           -- `mvar`, where its bound counts twice (`reducedAnswerSize`): here it counts once in all (B385).
+           let size := reducedConsumerSize cNode.size (!mvarType'.hasMVar)
+           newSubgoalCore mctx' key' mvar'
+             (Waiter.consumerNode { cNode with mctx := mctx', subgoals := mvar'::cNode.subgoals, size })
          | some entry' =>
            if entry'.answers.isEmpty && entry'.waiters.isEmpty then
              return ← noteCandidateless cNode.key key'
+           -- Where the reduced subgoal is new to Lean's search, it consumes an answer of it twice for this subgoal, after
+           -- whichever came first: the bound counts the answer twice, and is not known where another may come first (B385).
+           let single := singleReducedAnswer cNode.size (!mvarType'.hasMVar) entry'.answers
            let answers' ← entry'.answers.mapM fun a => withMCtx cNode.mctx do
              let trAnswr := Expr.betaRev transformer #[← instantiateMVars a.result.expr]
              let trAnswrType ← inferType trAnswr
-             pure { a with result.expr := trAnswr, resultType := trAnswrType }
+             pure { a with result.expr := trAnswr, resultType := trAnswrType, size := reducedAnswerSize cNode.size a.size single }
            modify fun s =>
              { s with
                resumeStack  := answers'.foldl (fun s answer => s.push (cNode, answer)) s.resumeStack,
@@ -933,7 +1040,8 @@ private def generateCore : SynthShareM Unit := do
         (fun _ => return m!"apply {inst.val} to {← instantiateMVars (← inferType mvar)}") do
       modifyTop fun gNode => { gNode with currInstanceIdx := idx }
       if let some (mctx, subgoals) ← tryResolve mvar inst then
-        consumeCore { key, mvar, subgoals, mctx, size := 0 }
+        -- A search that shares bounds sizes: see `sizeMarked` (B385).
+        consumeCore { key, mvar, subgoals, mctx, size := initialSize (← read).isSome }
         return some ()
       return none
 
@@ -961,7 +1069,7 @@ private def resumeCore : SynthShareM Unit := do
         (fun _ => withMCtx cNode.mctx do
           return m!"propagating {← instantiateMVars answer.resultType} to subgoal {← instantiateMVars subgoal} of {← instantiateMVars goal}") do
       trace[Meta.synthInstance.resume] "size: {cNode.size + answer.size}"
-      consumeCore { key := cNode.key, mvar := cNode.mvar, subgoals := rest, mctx, size := cNode.size + answer.size }
+      consumeCore { key := cNode.key, mvar := cNode.mvar, subgoals := rest, mctx, size := consumedSize cNode.size answer.size }
 
 /--
   Given `(cNode, answer)` on the top of the resume stack, continue execution by using `answer` to solve the
@@ -1255,11 +1363,25 @@ private def checkClaims (s : State) (ss? : Option SharingState) : MetaM Unit := 
     | _, _ => pure ()
     h.flush
 
+/-- Runs the search `action` with the sharing state `share?`. Not inlined, so that every search runs the same code, which
+makes its constants once for all (B385). -/
+@[noinline] private def searchWith (action : SynthShareM Outcome) (share? : Option (IO.Ref SharingState))
+    (maxResultSize : Nat) (opts : Options) (type : Expr) : MetaM Outcome :=
+  tryCatchRuntimeEx
+    ((action.run share?).run { maxResultSize := maxResultSize, maxHeartbeats := getMaxHeartbeats opts } |>.run' {})
+    fun ex =>
+      if ex.isRuntime then
+        throwError "failed to synthesize{indentExpr type}\n{ex.toMessageData}{useDiagnosticMsg}"
+      else
+        throw ex
+
 /-- `main`, also returning what later searches can reuse. -/
 def mainWithFailures (type : Expr) (maxResultSize : Nat) : MetaM Outcome :=
   withCurrHeartbeats do
      let mvar ← mkFreshExprMVar type
      let key  ← mkTableKey type
+     -- The candidates whose bound reached their limit, in this search and those nested in it, count from here (B385).
+     let risks ← sizeRiskRef.get
      let action : SynthShareM Outcome := do
        noteReads key <| newSubgoalCore (← getMCtx) key mvar Waiter.root
        let result? ← synthCore
@@ -1269,13 +1391,16 @@ def mainWithFailures (type : Expr) (maxResultSize : Nat) : MetaM Outcome :=
          -- outcomes either (`knownOutcome?`), so there is nothing to check (`checkClaims`).
          let some ref ← read | return { result?, failed := #[], reusable := #[], rootReads? := none }
          let s ← get
+         -- Where Lean's search may have met the size limit, which subgoals fail, and with which answers of what sizes,
+         -- depends on its history: the search keeps none of that for later searches, only its answer (B385).
+         let keeps := (← sizeRiskRef.get) == risks
          let incomplete := incompleteKeys s
-         let failed := s.tableEntries.fold (init := #[]) fun acc k e =>
+         let failed := if !keeps then #[] else s.tableEntries.fold (init := #[]) fun acc k e =>
            if e.answers.isEmpty && !k.hasMVar && k != key && !incomplete.contains k then acc.push k else acc
          let ss ← ref.get
          checkClaims s (some ss)
          let deps := dependencies s
-         let reusable := reusableOutcomes s ss deps incomplete
+         let reusable := if keeps then reusableOutcomes s ss deps incomplete else #[]
          let kept := (failed ++ reusable.map (·.1)).foldl (init := ({} : Std.HashSet Expr)) (·.insert ·)
          let keptKeys := kept.toArray
          let all := sharedCosts ss deps kept (keptKeys.push key)
@@ -1296,17 +1421,34 @@ def mainWithFailures (type : Expr) (maxResultSize : Nat) : MetaM Outcome :=
        -- not: a search costs the same with a shared scope and without one (`withoutHeartbeatsNoThrow`).
        withoutHeartbeatsNoThrow finish
      let opts ← getOptions
-     let shares := opts.natNeZero `synthInstance.sharedScope
+     -- A search shares only where its sizes can be bounded (B385, `boundedSizeLimit`).
+     let shares := opts.natNeZero `synthInstance.sharedScope && maxResultSize ≤ boundedSizeLimit
+       && backward.synthInstance.canonInstances.get opts
      let run := do
        -- What a shared search notes of itself is not charged (`noteRead`), nor is the state it notes it in.
        let share? ← if shares then withoutHeartbeatsIO newSharingState else pure none
-       tryCatchRuntimeEx
-         ((action.run share?).run { maxResultSize := maxResultSize, maxHeartbeats := getMaxHeartbeats opts } |>.run' {})
-         fun ex =>
-           if ex.isRuntime then
-             throwError "failed to synthesize{indentExpr type}\n{ex.toMessageData}{useDiagnosticMsg}"
-           else
-             throw ex
+       let some ref := share? | searchWith action none maxResultSize opts type
+       -- What a search changes of the context it runs in, besides caches, for it to be made again from where it started.
+       -- Not the name generator: a cache may hold a term with a metavariable of the first search, which must not stand
+       -- for one of the second, as Lean does not set the generator back when it backtracks either. Reading them
+       -- allocates nothing; the heartbeat count at the start is in the sharing state, made where nothing counts.
+       let mctx ← getMCtx
+       let postponed ← getPostponed
+       let outcome ← searchWith action share? maxResultSize opts type
+       if (← sizeRiskRef.get) == risks then return outcome
+       let ss ← ref.get
+       if ss.external.isEmpty then return outcome
+       -- A candidate's bound reached the limit in a search that used outcomes of earlier searches, whose sizes may not
+       -- be those Lean's search gives them: the search is made again without them, as Lean makes it. It counts what the
+       -- first counted, which charged the outcomes it used what they cost, or what the second did if that is more: what
+       -- the first left in the caches can make the second cheaper than Lean's search (B385).
+       let first := (← IO.getNumHeartbeats) - ss.start
+       setMCtx mctx
+       setPostponed postponed
+       IO.setNumHeartbeats ss.start
+       let outcome ← searchWith action none maxResultSize opts type
+       IO.setNumHeartbeats (ss.start + max first ((← IO.getNumHeartbeats) - ss.start))
+       return outcome
      -- Only a run that verifies shared outcomes claims any (`knownOutcome?`): another needs not keep the claims of
      -- nested searches apart, nor pay for `try … finally`.
      if verifyLog?.isNone then return ← run
