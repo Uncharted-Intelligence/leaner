@@ -158,11 +158,11 @@ heartbeats more or less than in `lean`.
 On 240 Mathlib proofs, each counted alone and
 after the others on one worker, nine counts in ten moved by less than 1%, and
 none by more than 10%. With `--no-shared-instances`, the largest change on the
-same proofs was 0.5%: use it when counts should stay as close as possible to a
+same proofs was 0.55%: use it when counts should stay as close as possible to a
 fresh worker's. Near a heartbeat limit, such a change can turn a verdict. At
 `--heartbeats 200`, which about half of the 10,000 Mathlib proofs exceed,
 checking them on one worker in their order and in reverse gave the same
-verdicts, with shared instances and without, and both accepted the same 4,649
+verdicts, with shared instances and without, and both accepted the same 4,611
 proofs. A charge for
 work taken from elsewhere can also be more than doing the work would cost the
 candidate (`lean` checks a definitional equality again with its other caches
