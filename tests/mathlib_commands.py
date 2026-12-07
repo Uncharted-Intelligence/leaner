@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Commands compiled into Mathlib run in the worker: they call the compiler's functions with the signatures
 Mathlib was built against, which a change in the compiler can silently break (see scripts/check-ir-abi.py)."""
+import importlib.util
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 
 LEAN = str(Path(sys.argv.pop(1)).resolve()) if len(sys.argv) > 1 else "lean"
@@ -23,6 +25,22 @@ COMMANDS = {
 
 
 class MathlibCommands(unittest.TestCase):
+    def test_every_compiler_declaration_mathlibs_code_calls_is_there(self):
+        """Every declaration of Init, Std, Lean and Lake that the IR of Mathlib and what it imports calls is in this
+        build's IR, with a signature the calls fit (`scripts/check-ir-abi.py --uses`): a build that lacked
+        `Lean.Core.instantiateTypeLevelParams._redArg`, which is no constant, ended every Mathlib worker (B365)."""
+        spec = importlib.util.spec_from_file_location("check_ir_abi", Path(__file__).resolve().parents[1] / "scripts"
+                                                      / "check-ir-abi.py")
+        abi = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(abi)
+        with tempfile.TemporaryDirectory() as scratch:
+            source = Path(scratch) / "uses.lean"
+            source.write_text(abi.USES.replace("import Lean\n", "import Lean\nimport Mathlib\n", 1))
+            uses = abi.dump(LEAN, source, Path(scratch) / "uses.txt", os.environ["LEAN_PATH"])
+        self.assertGreater(len(uses), 1000)
+        self.assertTrue("use Lean.Core.instantiateTypeLevelParams._redArg" in uses, f"{len(uses)} declarations dumped")
+        self.assertEqual({k: v for k, v in uses.items() if "missing" in v or "BAD ARITY" in v}, {})
+
     def test_commands_keep_the_worker_alive(self):
         rows = [dict(id=name, target="t", statement="True", cmd=f"{cmd}\n{PROOF}") for name, cmd in COMMANDS.items()]
         rows *= 2

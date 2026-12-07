@@ -39,7 +39,12 @@ verification by stock Lean), and each installed toolchain is binary-compatible
 with its upstream Lean 4 release (`>= v4.33.0`): `lean` works as Lean's does,
 and so does `lake`, except that `lake build` compiles files that share `Mathlib`
 as their leading import in processes that loaded it once (`lake build --fresh`
-builds as Lean's Lake does).
+builds as Lean's Lake does), and each reads the `.olean` files the other writes.
+Some of what they show differs, such as traces and how far a `maxHeartbeats`
+limit lets elaboration go: [building Leaner](docs/building.md#how-lean-and-lake-differ-from-leans)
+lists it. Stock Lean can crash importing a module with `syntax`, `notation` or `macro`
+declarations that a Leaner up to its release `leaner-2026-12-01-73098b0` (0.7.0)
+built: run `lake clean` before building such a project with stock Lean.
 
 > Leaner is an independent open-source project by Uncharted Intelligence and is
 > not affiliated with or endorsed by the Lean FRO. This describes version 0.7.0.
@@ -80,6 +85,12 @@ sudo apt install libgmp10 libuv1t64 libssl3t64   # Ubuntu
 brew install gmp libuv openssl@3                 # macOS
 ```
 
+Checking proofs needs nothing more. Building an executable with Leaner's `lake`
+does: Lean's releases bundle a C compiler and linker for that, and Leaner's use
+the system's, so install Clang, lld and the libraries' development files
+(`sudo apt install clang lld libgmp-dev libuv1-dev libssl-dev`), or Xcode's
+command line tools on macOS. `leaner doctor` says whether linking works.
+
 For other systems, or to change Leaner, [build it from source](docs/building.md).
 
 ## Check files
@@ -99,7 +110,8 @@ CI job.
 Each file is checked on its own: a file cannot use what another file declares
 unless it imports it as a module, which must then be built first (`lake build`).
 Files that share their imports load them once and are checked in parallel,
-including files written with Lean's `module` system.
+including files written with Lean's `module` system. Files with other imports
+are checked at the same time, with at most `--jobs` files checked at once.
 
 **With Mathlib**, run Leaner inside a Lake project that depends on Mathlib for
 any supported Lean release (`>= v4.33.0`, such as `v4.33.0`, `v4.34.0`, or
@@ -160,9 +172,11 @@ trusts](#what-leaner-trusts).
 
 - `leaner check --json` writes one JSON verdict per proof, for programs. Its
   `ok` is Lean's verdict, so a proof with `sorry` has `ok` true and `used_sorry`
-  true (and a proof declaring its own axiom without `--strict` sets
-  `declared_axiom` true); count a proof as correct when `ok` is true and
-  neither `used_sorry` nor `declared_axiom` is set (or pass `--strict`).
+  true. `leaner check` counts a proof as correct when `ok` is true and
+  `used_sorry` is not, as Lean does, and so does the Python package's
+  `is_complete`: a proof that declares an axiom of its own and uses it is
+  correct in that sense, with `declared_axiom` true. Refuse those yourself, or
+  pass `--strict`, for proofs you did not write.
 - `leaner serve` keeps the imports loaded and checks proofs sent to it as JSON
   lines, for a program that sends them over time.
 - `leaner tactics` lets a program search for a proof: it holds the proof states

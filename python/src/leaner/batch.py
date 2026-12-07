@@ -32,13 +32,15 @@ import json
 import subprocess
 import threading
 import time
+from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 from .binary import LeanerEnv
-from .errors import LeanerError, LeanerUsageError
+from .errors import LeanerError, LeanerTimeout, LeanerUsageError
 from .options import BatchOptions
 from .results import CheckResult, TermResult
 
@@ -188,15 +190,13 @@ class BatchChecker:
         return rows
 
     # ------------------------------------------------------------- checking --
-    def check(self, requests: Iterable[RequestLike]) -> list[CheckResult]:
-        """Check every fragment and return the verdicts in request order.
+    def _check_rows(self, reqs: list[CheckRequest]) -> dict[str, dict[str, Any]]:
+        """Run a batch and return its verdicts by request id: one per request, or an error.
 
-        Raises if the one-result-per-request guarantee is not met, rather than
-        returning a short list a caller might zip against their inputs.
+        Verdicts are matched to requests by id, so ids must be unique; and a request without a
+        verdict breaks the one-result-per-request guarantee, which is reported rather than
+        returned as a short list a caller might zip against their inputs.
         """
-        reqs = [_coerce(r, i) for i, r in enumerate(requests)]
-        if not reqs:
-            return []
         ids = [r.id for r in reqs]
         if len(set(ids)) != len(ids):
             dupes = sorted({i for i in ids if ids.count(i) > 1})
@@ -213,15 +213,30 @@ class BatchChecker:
                 f"Leaner returned no verdict for {len(missing)} request(s), which breaks its "
                 f"one-result-per-request guarantee; first missing: {missing[0]!r}"
             )
-        return [CheckResult.from_json(by_id[i]) for i in ids]
+        return by_id
+
+    def check(self, requests: Iterable[RequestLike]) -> list[CheckResult]:
+        """Check every fragment and return the verdicts in request order.
+
+        Raises if the one-result-per-request guarantee is not met, rather than
+        returning a short list a caller might zip against their inputs.
+        """
+        reqs = [_coerce(r, i) for i, r in enumerate(requests)]
+        if not reqs:
+            return []
+        by_id = self._check_rows(reqs)
+        return [CheckResult.from_json(by_id[r.id]) for r in reqs]
 
     def check_unordered(self, requests: Iterable[RequestLike]) -> Iterator[CheckResult]:
-        """Verdicts as they arrive, which in `pool` mode is completion order."""
+        """The verdicts in the order the engine wrote them, which in `pool` mode is completion
+        order. The batch runs to its end first, and the same guarantees as :meth:`check` hold:
+        unique ids, and one verdict per request."""
         reqs = [_coerce(r, i) for i, r in enumerate(requests)]
         if not reqs:
             return iter(())
-        payload = "".join(json.dumps(r.to_json(), ensure_ascii=False) + "\n" for r in reqs)
-        return iter([CheckResult.from_json(row) for row in self._run(payload)])
+        by_id = self._check_rows(reqs)
+        asked = {r.id for r in reqs}
+        return iter([CheckResult.from_json(row) for rid, row in by_id.items() if rid in asked])
 
     def check_one(self, cmd: str, *, id: str = "check", target: str | None = None,
                   header: str | None = None, statement: str | None = None) -> CheckResult:
@@ -231,16 +246,55 @@ class BatchChecker:
     # -------------------------------------------------------- kernel replay --
     def check_terms(self, lines: Iterable[str]) -> list[TermResult]:
         """Kernel-check pre-elaborated terms in the wire format `--mode encode`
-        produces. No parser and no elaborator are involved."""
-        payload = "".join(l if l.endswith("\n") else l + "\n" for l in lines)
-        if not payload:
+        produces, and return the verdicts in the order of `lines`. No parser and no
+        elaborator are involved.
+
+        The engine answers in completion order, so verdicts are matched to lines by id, as
+        :meth:`check` matches them to requests: each line is one JSON object, whose `id`, when it
+        has one, is a string that no other line has. A line without an `id` is named `req-N`, N its
+        position in `lines`, as the engine names it.
+        """
+        texts: list[str] = []
+        ids: list[str] = []
+        for i, line in enumerate(lines):
+            text = line.strip()
+            try:
+                # Numbers as `Decimal`: a literal of more than 4,300 digits is a valid term, which `int` refuses.
+                term = json.loads(text, parse_int=Decimal, parse_float=Decimal)
+            except ValueError as exc:
+                raise LeanerUsageError(f"term {i} is not JSON: {exc}") from exc
+            if not isinstance(term, dict):
+                raise LeanerUsageError(f"term {i} is not a JSON object")
+            tid = term.get("id")
+            if tid is not None and not isinstance(tid, str):
+                raise LeanerUsageError(f"term {i}: `id` must be a string")
+            if "\n" in text or "\r" in text:
+                raise LeanerUsageError(f"term {i} spans several lines; send each term as one line")
+            texts.append(text)
+            ids.append(f"req-{i}" if tid is None else tid)
+        if not texts:
             return []
+        asked = set(ids)
+        if len(asked) != len(ids):
+            dupes = sorted(i for i, n in Counter(ids).items() if n > 1)
+            raise LeanerUsageError(
+                f"term ids must be unique to match verdicts to terms; repeated: {', '.join(dupes[:5])}"
+            )
         saved, self.options.mode = self.options.mode, "kernel"
         try:
-            rows = self._run(payload)
+            rows = self._run("".join(t + "\n" for t in texts))
         finally:
             self.options.mode = saved
-        return [TermResult.from_json(row) for row in rows]
+        by_id = {str(row.get("id")): row for row in rows}
+        missing = [i for i in ids if i not in by_id]
+        if missing:
+            extra = [f"{k}: {row.get('error')}" for k, row in by_id.items() if k not in asked]
+            raise LeanerError(
+                f"Leaner returned no verdict for {len(missing)} term(s), which breaks its "
+                f"one-result-per-request guarantee; first missing: {missing[0]!r}"
+                + (f"; verdicts for no term: {'; '.join(extra[:3])}" if extra else "")
+            )
+        return [TermResult.from_json(by_id[i]) for i in ids]
 
 
 class ResidentChecker:
@@ -295,6 +349,11 @@ class ResidentChecker:
         #: Ids of the last batch sent whose verdicts have not been read. A batch that is not read to its
         #: end leaves them here, and their verdicts in the pipe.
         self._unread: set[str] = set()
+        #: Ids of the batch asked for and not written yet (a batch is written once the one before it, if left
+        #: unread, has been read off), and those of them `cancel` was called for meanwhile: the engine does not
+        #: know them yet, so their cancels are sent right after the batch. Both under `_write_lock`.
+        self._announced: set[str] = set()
+        self._cancel_after_write: set[str] = set()
         #: Batches checked and verdicts returned by this object, for monitoring.
         self.batches = 0
         self.verdicts = 0
@@ -384,9 +443,10 @@ class ResidentChecker:
                 continue
 
     def _exchange_rows(self, rows: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
-        """Send request rows (checks, races) and yield the verdicts, one per row id."""
+        """Send request rows (checks, races) and yield the verdicts, one per row id. The ids are announced
+        at once, before the batch is written, so that a `cancel` of one of them meanwhile is not lost."""
         if not rows:
-            return
+            return iter(())
         ids = [str(r["id"]) for r in rows]
         if len(set(ids)) != len(ids):
             dupes = sorted({i for i in ids if ids.count(i) > 1})
@@ -394,13 +454,24 @@ class ResidentChecker:
                 f"request ids must be unique to match verdicts to requests; repeated: "
                 f"{', '.join(dupes[:5])}"
             )
+        with self._write_lock:
+            self._announced, self._cancel_after_write = set(ids), set()
+        return self._send_and_read(rows, ids)
+
+    def _send_and_read(self, rows: list[dict[str, Any]], ids: list[str]) -> Iterator[dict[str, Any]]:
         self._drain()
         self.start()
         proc = self._proc
         assert proc is not None and proc.stdin is not None and proc.stdout is not None
         payload = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
         try:
-            self._write(payload)
+            with self._write_lock:
+                # Cancels asked for before the engine knew these ids go right after them.
+                payload += "".join(json.dumps({"op": "cancel", "id": rid}) + "\n"
+                                   for rid in ids if rid in self._cancel_after_write)
+                self._announced, self._cancel_after_write = set(), set()
+                proc.stdin.write(payload)
+                proc.stdin.flush()
         except (BrokenPipeError, OSError) as exc:
             self.close()
             raise LeanerError(
@@ -461,9 +532,11 @@ class ResidentChecker:
              header: str | None = None, statement: str | None = None,
              deadline_ms: int | None = None) -> CheckResult:
         """Check several candidate proofs of one statement at once, on different workers, and
-        return the first passing verdict; the other alternatives are cancelled. When none passes,
-        the verdict is `ok=False` with one error per alternative. `result.alternative` is the index
-        of the winning alternative. Each alternative is a whole command, like `cmd` in a check."""
+        return the first verdict that passes, `ok` without `sorry`; the other alternatives are
+        cancelled. When none passes, the verdict is that of the first alternative, in the order
+        given, that was `ok` only with `sorry`, and otherwise `ok=False` with one error per
+        alternative. `result.alternative` is the index of the alternative whose verdict it is. Each
+        alternative is a whole command, like `cmd` in a check."""
         return self.races([dict(id=id, alternatives=list(alternatives), target=target, header=header,
                                 statement=statement, deadline_ms=deadline_ms)])[0]
 
@@ -491,19 +564,44 @@ class ResidentChecker:
     def cancel(self, id: str) -> None:
         """Ask the engine to stop the check or race with this id. Its verdict still arrives,
         with `canceled=True`, to whoever is consuming the batch it belongs to; safe to call from
-        another thread while `check_unordered` is being consumed."""
+        another thread while `check_unordered` is being consumed, also before its batch is written."""
+        rid = str(id)
+        with self._write_lock:
+            if rid in self._announced:
+                self._cancel_after_write.add(rid)
+                return
         if not self.running:
             return
-        self._write(json.dumps({"op": "cancel", "id": str(id)}) + "\n")
+        self._write(json.dumps({"op": "cancel", "id": rid}) + "\n")
 
     def warm_up(self, timeout_s: float = 600.0) -> float:
         """Start the engine and run one trivial check through it, so the first
-        real batch meets warm workers. Returns the seconds it took."""
+        real batch meets warm workers. Returns the seconds it took.
+
+        An engine that has not answered after `timeout_s` seconds, still importing, say, is
+        stopped and `LeanerTimeout` raised; the next call starts a fresh one."""
         t0 = time.monotonic()
         self.start()
-        self.check([CheckRequest(id="__warm_up__", cmd="theorem leaner_warm_up : 1 + 1 = 2 := by decide",
-                                 target="leaner_warm_up", statement="1 + 1 = 2")])
-        dt = time.monotonic() - t0
-        if dt > timeout_s:
-            raise LeanerError(f"warm-up took {dt:.0f} s, over the {timeout_s:.0f} s allowed")
-        return dt
+        proc = self._proc
+        expired = threading.Event()
+
+        def expire() -> None:
+            expired.set()
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+
+        timer = threading.Timer(timeout_s, expire)
+        timer.daemon = True
+        timer.start()
+        try:
+            self.check([CheckRequest(id="__warm_up__", cmd="theorem leaner_warm_up : 1 + 1 = 2 := by decide",
+                                     target="leaner_warm_up", statement="1 + 1 = 2")])
+        except LeanerError:
+            if not expired.is_set():
+                raise
+        finally:
+            timer.cancel()
+        if expired.is_set():
+            self.close()
+            raise LeanerTimeout(f"warm-up took over the {timeout_s:g} s allowed; the engine was stopped")
+        return time.monotonic() - t0

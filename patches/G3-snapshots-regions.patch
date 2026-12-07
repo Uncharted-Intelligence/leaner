@@ -1,5 +1,5 @@
 diff --git a/src/Lean/CompactedRegion.lean b/src/Lean/CompactedRegion.lean
-index 4fc00fa..830d361 100644
+index 4fc00fa..cb1d7ba 100644
 --- a/src/Lean/CompactedRegion.lean
 +++ b/src/Lean/CompactedRegion.lean
 @@ -2,6 +2,7 @@
@@ -10,14 +10,16 @@ index 4fc00fa..830d361 100644
  -/
  module
  
-@@ -95,6 +96,16 @@ public unsafe opaque CompactedRegion.save {α : Type} (fname : @& System.FilePat
+@@ -95,6 +96,18 @@ public unsafe opaque CompactedRegion.save {α : Type} (fname : @& System.FilePat
      (data : @& α) (depRegions : @& Array CompactedRegion) (prev : Option Compactor)
      (allowClosures := false) : IO Compactor
  
 +/--
 +Like `CompactedRegion.save`, except objects in `first` are compacted before `data`, which controls
 +the file layout: objects reachable from `data` that were already written through `first` are not
-+written again.
++written again. Not for `.olean` files: `leantar`, with which Lake's artifact cache and Mathlib's
++`cache` archive them, writes a file back in `save`'s order, so a file written in another order
++comes back from a cache with other bytes, and so under another hash.
 +-/
 +@[extern "lean_compacted_region_save_ordered"]
 +public unsafe opaque CompactedRegion.saveOrdered {α : Type} (fname : @& System.FilePath) (key : @& Name)
@@ -27,7 +29,7 @@ index 4fc00fa..830d361 100644
  /--
  Reads a compacted region from disk.
  
-@@ -108,4 +119,14 @@ undefined behavior on use.
+@@ -108,4 +121,14 @@ undefined behavior on use.
  public unsafe opaque CompactedRegion.read {α : Type} (fname : @& System.FilePath)
      (depRegions : @& Array CompactedRegion) : IO (α × CompactedRegion)
  
@@ -43,7 +45,7 @@ index 4fc00fa..830d361 100644
 +
  end Lean
 diff --git a/src/Lean/Compiler/LCNF/Specialize.lean b/src/Lean/Compiler/LCNF/Specialize.lean
-index 6499b80..65e796f 100644
+index 6499b80..70f20ca 100644
 --- a/src/Lean/Compiler/LCNF/Specialize.lean
 +++ b/src/Lean/Compiler/LCNF/Specialize.lean
 @@ -2,6 +2,7 @@
@@ -54,7 +56,7 @@ index 6499b80..65e796f 100644
  -/
  module
  prelude
-@@ -17,20 +18,49 @@ import Init.Omega
+@@ -17,20 +18,66 @@ import Init.Omega
  namespace Lean.Compiler.LCNF
  namespace Specialize
  
@@ -68,7 +70,8 @@ index 6499b80..65e796f 100644
 +/--
 +Specialization cache. The imported entries are indexed on first lookup rather than at import time:
 +indexing them eagerly was the largest single `finalizeImport` cost for `import Lean`, and only
-+compilations that specialize ever consult the cache.
++compilations that specialize ever consult the cache. Making the index costs no heartbeats, as Lean
++makes it at import, before any command counts them (`indexImportedUncounted`).
 +-/
 +public structure Cache where
 +  /-- Index of all imported entries, built by the first lookup. -/
@@ -99,11 +102,27 @@ index 6499b80..65e796f 100644
 +  es.foldl (init := Std.HashMap.emptyWithCapacity size) fun m entries =>
 +    entries.foldl (init := m) fun m e => m.insert e.key e.declName
 +
++private unsafe def indexImportedUncountedUnsafe (es : Array (Array CacheEntry)) : Std.HashMap Expr Name :=
++  unsafeBaseIO do
++    let start ← IO.getNumHeartbeats
++    -- The index is made as `IO.mkRef`'s argument, so before the count is set back.
++    let index ← (← IO.mkRef (indexImported es)).get
++    IO.setNumHeartbeats start
++    return index
++
++/-- `indexImported es`, without counting its allocations as heartbeats: Lean indexes the imported
++entries at import, before any command counts heartbeats, so the command whose lookup makes the index
++here is not charged for it either, and a command's count does not depend on whether a command before
++it looked up the cache. -/
++@[implemented_by indexImportedUncountedUnsafe]
++private def indexImportedUncounted (es : Array (Array CacheEntry)) : Std.HashMap Expr Name :=
++  indexImported es
++
  builtin_initialize specCacheExt : SimplePersistentEnvExtension CacheEntry Cache ←
    registerSimplePersistentEnvExtension {
      addEntryFn    := addEntry
 -    addImportedFn := fun es => (mkStateFromImportedEntries addEntry {} es).switch
-+    addImportedFn := fun es => { imported := Thunk.mk fun _ => indexImported es, current := {} }
++    addImportedFn := fun es => { imported := Thunk.mk fun _ => indexImportedUncounted es, current := {} }
      exportEntriesFnEx? := some fun _ _ entries =>
        { exported := #[], server := #[], «private» := entries.toArray }
      asyncMode     := .sync
@@ -337,7 +356,7 @@ index 8ec4fec..d6ff221 100644
  
    -- save full incremental snapshot for next invocation
 diff --git a/src/Lean/Environment.lean b/src/Lean/Environment.lean
-index ee36b8e..1217860 100644
+index ee36b8e..bc5d658 100644
 --- a/src/Lean/Environment.lean
 +++ b/src/Lean/Environment.lean
 @@ -2,10 +2,12 @@
@@ -353,56 +372,7 @@ index ee36b8e..1217860 100644
  public import Init.Data.Array.BinSearch
  public import Init.Data.Stream
  public import Init.System.Promise
-@@ -1764,6 +1766,30 @@ unsafe def registerPersistentEnvExtensionUnsafe {α β σ : Type} [Inhabited σ]
- @[implemented_by registerPersistentEnvExtensionUnsafe]
- opaque registerPersistentEnvExtension {α β σ : Type} [Inhabited σ] (descr : PersistentEnvExtensionDescr α β σ) : IO (PersistentEnvExtension α β σ)
- 
-+/--
-+Objects to compact before the module data itself, in this order: the constant names, the types and
-+values of all constants, and the payloads of the extension entries. The names, the `ConstantInfo`
-+objects and the extension entry tables then each end up contiguous in the file instead of
-+interleaved with expression trees, so importing the module touches few of its pages while indexing
-+the constants and distributing the entries.
-+-/
-+private unsafe def compactionPreludeUnsafe (data : ModuleData) : Array NonScalar := Id.run do
-+  let mut objs : Array NonScalar :=
-+    Array.emptyWithCapacity (3 * data.constants.size + data.entries.size)
-+  for n in data.constNames do
-+    objs := objs.push (unsafeCast n)
-+  for c in data.constants do
-+    objs := objs.push (unsafeCast c.type)
-+    if let some v := c.value? (allowOpaque := true) then
-+      objs := objs.push (unsafeCast v)
-+  for (_, entries) in data.entries do
-+    for e in entries do
-+      objs := objs.push (unsafeCast e)
-+  return objs
-+
-+@[implemented_by compactionPreludeUnsafe]
-+private opaque compactionPrelude (data : ModuleData) : Array NonScalar
-+
- /--
- Stores each given module data in the respective file name. Objects shared with prior parts are not
- duplicated. Thus the data cannot be loaded with individual `readModuleData` calls but must loaded by
-@@ -1774,7 +1800,7 @@ def saveModuleDataParts (mod : Name) (parts : Array (System.FilePath × ModuleDa
-   let mut cs : Option Compactor := none
-   for h : i in [:parts.size] do
-     let (fname, data) := parts[i]
--    cs := some (← unsafe CompactedRegion.save fname mod data #[] cs)
-+    cs := some (← unsafe CompactedRegion.saveOrdered fname mod data #[] cs (first := compactionPrelude data))
- 
- /--
- Loads the module data from the given file names. The files must be (a prefix of) the result of a
-@@ -1791,7 +1817,7 @@ def readModuleDataParts (fnames : Array System.FilePath) :
-   return result
- 
- def saveModuleData (fname : System.FilePath) (mod : Name) (data : ModuleData) : IO Unit := do
--  let _ ← unsafe CompactedRegion.save fname mod data #[] none
-+  let _ ← unsafe CompactedRegion.saveOrdered fname mod data #[] none (first := compactionPrelude data)
- 
- def readModuleData (fname : @& System.FilePath) : IO (ModuleData × CompactedRegion) :=
-   unsafe CompactedRegion.read fname #[]
-@@ -1923,30 +1949,32 @@ We only consider extensions starting with index `>= startingAt`.
+@@ -1923,30 +1925,32 @@ We only consider extensions starting with index `>= startingAt`.
  -/
  def mkExtNameMap (startingAt : Nat) : IO (Std.HashMap Name Nat) := do
    let descrs ← persistentEnvExtensionsRef.get
@@ -450,7 +420,7 @@ index ee36b8e..1217860 100644
    return states
  
  set_option compiler.ignoreBorrowAnnotation true in
-@@ -2076,11 +2104,22 @@ abbrev ImportStateM := StateRefT ImportState IO
+@@ -2076,11 +2080,22 @@ abbrev ImportStateM := StateRefT ImportState IO
  @[inline] nonrec def ImportStateM.run (x : ImportStateM α) (s : ImportState := default) : IO (α × ImportState) :=
    x.run s
  
@@ -478,7 +448,7 @@ index ee36b8e..1217860 100644
    if !main.1.isModule then
      return #[main]
    -- Opportunistically load all available parts.
-@@ -2091,20 +2130,29 @@ private def readModuleDataPartsOfMod (mod : Name) : IO (Array (ModuleData × Com
+@@ -2091,20 +2106,29 @@ private def readModuleDataPartsOfMod (mod : Name) : IO (Array (ModuleData × Com
    let priv ← unsafe CompactedRegion.read (α := ModuleData) pFile #[main.2, server.2]
    return #[main, server, priv]
  
@@ -513,7 +483,7 @@ index ee36b8e..1217860 100644
  partial def importModulesCore
      (imports : Array Import) (globalLevel : OLeanLevel := .private)
      (arts : NameMap ImportArtifacts := {}) (isExported : Bool := globalLevel < .private)
-@@ -2112,7 +2160,9 @@ partial def importModulesCore
+@@ -2112,7 +2136,9 @@ partial def importModulesCore
      -- on imports
      (loadIRSig : Bool := false) :
      ImportStateM Unit := do
@@ -524,7 +494,7 @@ index ee36b8e..1217860 100644
    if globalLevel < .private then
      for i in imports do
        if let some mod := (← get).moduleNameMap[i.module]?.bind (·.mainModule?) then
-@@ -2175,7 +2225,8 @@ When neither `needsIR(A)` nor `A != none` is true, the module is not visited at
+@@ -2175,7 +2201,8 @@ When neither `needsIR(A)` nor `A != none` is true, the module is not visited at
  the module map.
  -/
  where
@@ -534,7 +504,7 @@ index ee36b8e..1217860 100644
      for i in imports do
        -- `B > none`?
        let needsData := needsData && (i.isExported || importAll)
-@@ -2199,7 +2250,7 @@ where
+@@ -2199,7 +2226,7 @@ where
  
        let goRec mod := do
          if let some mod := mod.mainModule? then
@@ -543,7 +513,7 @@ index ee36b8e..1217860 100644
  
        if let some mod := (← get).moduleNameMap[i.module]? then
          -- when module is already imported, bump flags
-@@ -2209,8 +2260,8 @@ where
+@@ -2209,8 +2236,8 @@ where
          let needsIRTrans := needsIRTrans || mod.needsIRTrans
          let needsIR := needsIRTrans || importAll || (loadIRSig && needsData)
          let irPhases := if irPhases == mod.irPhases then irPhases else .all
@@ -554,7 +524,7 @@ index ee36b8e..1217860 100644
          if importAll != mod.importAll || isExported != mod.isExported ||
              needsIRTrans != mod.needsIRTrans || needsData != mod.hasData || irPhases != mod.irPhases then
            modify fun s => { s with moduleNameMap := s.moduleNameMap.insert i.module { mod with
-@@ -2220,8 +2271,8 @@ where
+@@ -2220,8 +2247,8 @@ where
          continue
  
        -- newly discovered module
@@ -565,7 +535,7 @@ index ee36b8e..1217860 100644
        let mod := { i with importAll, isExported, irPhases, parts, irParts, needsIRTrans, hasData := needsData }
        goRec mod
        modify fun s => { s with
-@@ -2229,22 +2280,22 @@ where
+@@ -2229,22 +2256,22 @@ where
          moduleNames := s.moduleNames.push i.module
        }
    -- .olean + .olean.server (optional) + .olean.private (optional)
@@ -592,7 +562,7 @@ index ee36b8e..1217860 100644
  
  /--
  Returns `true` if `cinfo₁` and `cinfo₂` represent the same theorem/axiom, with `cinfo₁` potentially
-@@ -2300,17 +2351,12 @@ where
+@@ -2300,17 +2327,12 @@ where
        p := body
      p.isProp
  
@@ -615,7 +585,7 @@ index ee36b8e..1217860 100644
    let moduleData ← modules.mapM fun mod => do
      let some data := mod.mainModule? |
        throw <| IO.userError s!"missing data file for module {mod.module}"
-@@ -2319,45 +2365,112 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
+@@ -2319,45 +2341,112 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
      let some data := mod.irData? loadIRSig |
        throw <| IO.userError s!"missing IR data file for module {mod.module}"
      return data
@@ -752,7 +722,7 @@ index ee36b8e..1217860 100644
  
    let exts ← mkInitialExtensionStates
    let privateConstants : ConstMap := SMap.fromHashMap privateConstantMap false
-@@ -2374,18 +2487,27 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
+@@ -2374,18 +2463,27 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
    }
    let publicConstants : ConstMap := SMap.fromHashMap publicConstantMap false
    let publicBase := { privateBase with constants := publicConstants, header.regions := #[] }
@@ -785,7 +755,7 @@ index ee36b8e..1217860 100644
    }
    if leakEnv then
      /- Mark persistent a first time before `finalizePersistentExtensions`, which
-@@ -2417,6 +2539,25 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
+@@ -2417,6 +2515,25 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
      realizeMapRef := (← IO.mkRef {})
    } }
  
@@ -811,7 +781,7 @@ index ee36b8e..1217860 100644
  /--
  Creates environment object from given imports.
  
-@@ -2445,8 +2586,9 @@ def importModules (imports : Array Import) (opts : Options) (trustLevel : UInt32
+@@ -2445,8 +2562,9 @@ def importModules (imports : Array Import) (opts : Options) (trustLevel : UInt32
        throw <| IO.userError "import failed, trying to import module with anonymous name"
    withImporting do
      plugins.forM fun {path, initFn?} => Lean.loadPlugin path initFn?
@@ -823,7 +793,7 @@ index ee36b8e..1217860 100644
        s imports opts trustLevel
  
  /--
-@@ -2640,6 +2782,10 @@ def hasUnsafe (env : Environment) (e : Expr) : Bool :=
+@@ -2640,6 +2758,10 @@ def hasUnsafe (env : Environment) (e : Expr) : Bool :=
      | _ => false;
    c?.isSome
  
@@ -834,7 +804,7 @@ index ee36b8e..1217860 100644
  /-- Plumbing function for `Lean.Meta.realizeValue`; see documentation there. -/
  def realizeValue [BEq α] [Hashable α] [TypeName α] (env : Environment) (forConst : Name) (key : α)
      (realize : Environment → Options → BaseIO Dynamic) : IO Dynamic := do
-@@ -2689,7 +2835,11 @@ def realizeValue [BEq α] [Hashable α] [TypeName α] (env : Environment) (forCo
+@@ -2689,7 +2811,11 @@ def realizeValue [BEq α] [Hashable α] [TypeName α] (env : Environment) (forCo
          localRealizationCtxMap := realizeEnv.localRealizationCtxMap.insert forConst ctx
          importRealizationCtx? := env.importRealizationCtx?
        }
@@ -847,7 +817,7 @@ index ee36b8e..1217860 100644
        pure res)
    IO.setNumHeartbeats heartbeats
 diff --git a/src/Lean/ExtraModUses.lean b/src/Lean/ExtraModUses.lean
-index 34069ca..b459ad4 100644
+index 34069ca..aa052c0 100644
 --- a/src/Lean/ExtraModUses.lean
 +++ b/src/Lean/ExtraModUses.lean
 @@ -2,6 +2,7 @@
@@ -864,13 +834,38 @@ index 34069ca..b459ad4 100644
  
 +register_builtin_option extraModUses.record : Bool := {
 +  defValue := true
-+  descr := "record the extra import dependencies of the current module for `shake`; a checker that never writes the module can turn this off"
++  descr := "record the extra import dependencies of the current module for `shake`; turned off, a command skips work that Lean does and is charged fewer heartbeats than in Lean"
 +}
 +
  public structure IndirectModUse where
    kind : String
    declName : Name
-@@ -100,6 +106,7 @@ NOTE: Directly recording a module name does not trigger including indirect depen
+@@ -84,13 +90,23 @@ public def copyExtraModUses (src dest : Environment) : Environment := Id.run do
+       env := extraModUses.addEntry env entry
+   env
+ 
++/-- `new`, which recording an extra module use made from `old`, listed as the same environment as `old` for the
++memos of a checked run, keyed by the environment (Leaner, `library/used_constants.cpp`): none of them reads these
++entries, and a recording would otherwise hide what they hold. Returns `new`. -/
++@[extern "lean_turbo_env_alias"]
++private opaque aliasForMemos (old : @& Environment) (new : Environment) : Environment
++
+ def recordExtraModUseCore (mod : Name) (isMeta : Bool) (hint : Name := .anonymous) : m Unit := do
+   let entry := { module := mod, isExported := (← getEnv).isExporting, isMeta }
+   if !(extraModUses.getState (asyncMode := .local) (← getEnv)).contains entry then
+     trace[extraModUses] "recording {if entry.isExported then "public" else "private"} \
+       {if isMeta then "meta" else "regular"} extra mod use {mod}\
+       {if hint.isAnonymous then m!"" else m!" of {hint}"}"
+-    modifyEnv (extraModUses.addEntry · entry)
++    -- The memos' natives are called only in checked runs: the bootstrap compiler interprets this function.
++    if (← getOptions).natNeZero `synthInstance.sharedScope then
++      modifyEnv fun env => aliasForMemos env (extraModUses.addEntry env entry)
++    else
++      modifyEnv (extraModUses.addEntry · entry)
+ 
+ /--
+ Records an additional import dependency for the current module, using `Environment.isExporting` as
+@@ -100,6 +116,7 @@ NOTE: Directly recording a module name does not trigger including indirect depen
  `recordIndirectModUse`, prefer `recordExtraModUseFromDecl` instead.
  -/
  public def recordExtraModUse (modName : Name) (isMeta : Bool) : m Unit := do
@@ -878,7 +873,7 @@ index 34069ca..b459ad4 100644
    if modName != (← getEnv).mainModule then
      recordExtraModUseCore modName isMeta
  
-@@ -109,6 +116,7 @@ module, using `Environment.isExporting` as the visibility level. If the declarat
+@@ -109,6 +126,7 @@ module, using `Environment.isExporting` as the visibility level. If the declarat
  already `meta`, the module dependency is recorded as a non-`meta` dependency.
  -/
  public def recordExtraModUseFromDecl (declName : Name) (isMeta : Bool) : m Unit := do
@@ -887,7 +882,7 @@ index 34069ca..b459ad4 100644
    if let some mod := env.getModuleIdxFor? declName |>.bind (env.header.modules[·]?) then
      -- If the declaration itself is already `meta`, no need to mark the import.
 diff --git a/src/Lean/Parser/Extension.lean b/src/Lean/Parser/Extension.lean
-index c981ad0..76779d9 100644
+index c981ad0..7e20abc 100644
 --- a/src/Lean/Parser/Extension.lean
 +++ b/src/Lean/Parser/Extension.lean
 @@ -2,6 +2,7 @@
@@ -898,52 +893,80 @@ index c981ad0..76779d9 100644
  -/
  module
  
-@@ -62,6 +63,20 @@ inductive OLeanEntry where
+@@ -62,6 +63,22 @@ inductive OLeanEntry where
    | kind      (val : SyntaxNodeKind) : OLeanEntry
    | category  (catName : Name) (declName : Name) (behavior : LeadingIdentBehavior)
    | parser    (catName : Name) (declName : Name) (prio : Nat) : OLeanEntry
 +  /--
-+  A parser whose declaration is evaluated only when its category is first parsed. `leading` and
-+  `firstTokens` are recorded at declaration time so that the parsing tables can be built on import
-+  without evaluating the declaration. Written by earlier versions; `lazyParserInfo` supersedes it.
++  A parser whose declaration is evaluated only when its category is first parsed, with `leading`
++  and `firstTokens` recorded at declaration time. Only read: Leaner 0.7.0 and earlier wrote it and
++  `lazyParserInfo`, which stock Lean, not knowing them, misreads as `parser` entries, with another
++  field taken for the priority. Leaner now writes `parser`, and what importing the parser without
++  evaluating it needs goes to `lazyParserInfoExt`.
 +  -/
 +  | lazyParser (catName : Name) (declName : Name) (leading : Bool) (firstTokens : FirstTokens)
 +      (prio : Nat) : OLeanEntry
 +  /--
 +  `lazyParser` with the parser's tokens and syntax node kinds recorded as well, so that the lazy
 +  parser's `ParserInfo` reports them the way the evaluated parser's does (tactic documentation
-+  reads them off the parsing tables).
++  reads them off the parsing tables). Only read, like `lazyParser`.
 +  -/
 +  | lazyParserInfo (catName : Name) (declName : Name) (leading : Bool) (firstTokens : FirstTokens)
 +      (tokens : List Token) (kinds : List SyntaxNodeKind) (prio : Nat) : OLeanEntry
    deriving Inhabited
  
  inductive Entry where
-@@ -75,7 +90,9 @@ def Entry.toOLeanEntry : Entry → OLeanEntry
-   | token v             => OLeanEntry.token v
-   | kind v              => OLeanEntry.kind v
-   | category c d b      => OLeanEntry.category c d b
--  | parser c d _ _ prio => OLeanEntry.parser c d prio
-+  | parser c d leading p prio =>
-+    OLeanEntry.lazyParserInfo c d leading p.info.firstTokens (p.info.collectTokens [])
-+      ((p.info.collectKinds {}).toList.map (·.1)) prio
- 
- structure State where
-   tokens      : TokenTable := {}
-@@ -337,6 +354,32 @@ builtin_initialize
+@@ -337,13 +354,87 @@ builtin_initialize
        runParserAttributeHooks Name.anonymous decl (builtin := false)
    }
  
 +/--
++What importing a parser declaration without evaluating it needs (see `mkLazyParser`): whether the
++parser is leading, its first tokens, and the tokens and syntax node kinds its `ParserInfo` reports.
++-/
++structure LazyParserInfo where
++  declName    : Name
++  leading     : Bool
++  firstTokens : FirstTokens
++  tokens      : List Token
++  kinds       : List SyntaxNodeKind
++  deriving Inhabited
++
++/--
++The `LazyParserInfo` of the parsers a module registers, sorted by declaration name. It is kept apart
++from the parser extension, whose entries stay those of upstream Lean: stock Lean skips the entries
++of an extension it does not know, and so imports the modules Leaner writes, while it misreads a
++parser extension entry of a kind it does not know.
++-/
++builtin_initialize lazyParserInfoExt :
++    PersistentEnvExtension LazyParserInfo LazyParserInfo (Array LazyParserInfo) ←
++  registerPersistentEnvExtension {
++    mkInitial       := pure #[]
++    addImportedFn   := fun _ => pure #[]
++    addEntryFn      := Array.push
++    exportEntriesFn := fun infos => infos.qsort (Name.quickLt ·.declName ·.declName)
++  }
++
++/-- What the module declaring `declName` recorded about it with `lazyParserInfoExt`. -/
++def findLazyParserInfo? (env : Environment) (declName : Name) : Option LazyParserInfo := do
++  let modIdx ← env.getModuleIdxFor? declName
++  (lazyParserInfoExt.getModuleEntries env modIdx).binSearch { (default : LazyParserInfo) with declName }
++    (Name.quickLt ·.declName ·.declName)
++
++/--
 +Evaluates the parser declaration on first use. Imported parsers are numerous and mostly unused by
 +any given file, and evaluating interpreted parser descriptions eagerly dominated the import cost of
-+large libraries. The parsing tables only need the recorded first tokens.
++large libraries. The parsing tables only need the recorded first tokens. The evaluation costs no
++heartbeats, as Lean evaluates the parser at import, before any command counts them.
 +-/
 +private unsafe def mkLazyParserUnsafe (ctx : ImportM.Context) (categories : ParserCategories)
 +    (declName : Name) (firstTokens : FirstTokens) (tokens : List Token)
 +    (kinds : List SyntaxNodeKind) : Parser :=
 +  let parser : Thunk (Except String Parser) := Thunk.mk fun _ => unsafeBaseIO do
-+    match ← (mkParserOfConstant categories declName ctx).toBaseIO with
++    let start ← IO.getNumHeartbeats
++    let made ← (mkParserOfConstant categories declName ctx).toBaseIO
++    IO.setNumHeartbeats start
++    match made with
 +    | .ok (_, p) => return .ok p
 +    | .error e => return .error s!"failed to initialize parser `{declName}`: {e}"
 +  { info := {
@@ -963,8 +986,13 @@ index c981ad0..76779d9 100644
  private def ParserExtension.OLeanEntry.toEntry (s : State) : OLeanEntry → ImportM Entry
    | token tk       => return Entry.token tk
    | kind k         => return Entry.kind k
-@@ -344,6 +387,12 @@ private def ParserExtension.OLeanEntry.toEntry (s : State) : OLeanEntry → Impo
+   | category c d l => return Entry.category c d l
    | parser catName declName prio => do
++    -- A module Leaner wrote recorded what the parser needs to be imported without evaluating it;
++    -- one stock Lean wrote did not.
++    if let some info := findLazyParserInfo? (← read).env declName then
++      return Entry.parser catName declName info.leading
++        (mkLazyParser (← read) s.categories declName info.firstTokens info.tokens info.kinds) prio
      let (leading, p) ← mkParserOfConstant s.categories declName
      return Entry.parser catName declName leading p prio
 +  | lazyParser catName declName leading firstTokens prio => do
@@ -976,6 +1004,20 @@ index c981ad0..76779d9 100644
  
  builtin_initialize parserExtension : ParserExtension ←
    registerScopedEnvExtension {
+@@ -563,7 +654,12 @@ private def ParserAttribute.add (_attrName : Name) (catName : Name) (declName :
+   let entry := ParserExtension.Entry.parser catName declName leading parser prio
+   match addParser categories catName declName leading parser prio with
+   | Except.error ex => throwError ex
+-  | Except.ok _     => parserExtension.add entry attrKind
++  | Except.ok _     =>
++    parserExtension.add entry attrKind
++    modifyEnv (lazyParserInfoExt.addEntry · {
++      declName, leading, tokens
++      firstTokens := parser.info.firstTokens
++      kinds := kinds.toList.map (·.1) })
+   runParserAttributeHooks catName declName (builtin := false)
+ 
+ def mkParserAttributeImpl (attrName catName : Name) (ref : Name := by exact decl_name%) : AttributeImpl where
 diff --git a/src/Lean/Parser/Module.lean b/src/Lean/Parser/Module.lean
 index 4986a2e..2708828 100644
 --- a/src/Lean/Parser/Module.lean

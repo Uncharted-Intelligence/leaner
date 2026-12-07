@@ -92,6 +92,29 @@ class OwnerGone(unittest.TestCase):
                 self.assert_end_with(pool.pid, workers)
                 pool.wait()
 
+    def test_a_pool_ends_though_a_worker_misses_the_end_of_its_input(self):
+        # A worker leaves when its request FIFO ends. macOS now and then loses that end (a reader blocked on a FIFO
+        # whose last writer closes stays blocked), and the pool waited for that worker for ever. Here a writer that
+        # is not the pool's holds the FIFO, so its end never comes: the pool waits a bounded time, then ends, and
+        # its worker with it.
+        with tempfile.TemporaryDirectory(prefix="leaner-owner-") as scratch:
+            pool = self.engine("--mode", "pool", "--stream", "--jobs", "1", "--spares", "0", "--scratch", scratch)
+            self.send(pool, id="a", cmd="theorem t : True := trivial", target="t", statement="True")
+            self.assertTrue(json.loads(pool.stdout.readline())["ok"])
+            worker = self.children(pool.pid)
+            self.assertEqual(len(worker), 1)
+            writer = os.open(os.path.join(scratch, "w0.req"), os.O_WRONLY | os.O_NONBLOCK)
+            self.addCleanup(os.close, writer)
+            pool.stdin.close()
+            start = time.monotonic()
+            pool.wait(timeout=60)
+            self.assertLess(time.monotonic() - start, 30)
+            for _ in range(100):
+                if not running(worker):
+                    break
+                time.sleep(0.1)
+            self.assertEqual(running(worker), [])
+
     def test_a_spare_forked_on_demand_ends_with_its_pool(self):
         dies = "theorem t : True := by\n  run_tac (IO.Process.exit 3 : IO Unit)"
         with tempfile.TemporaryDirectory(prefix="leaner-owner-") as scratch:

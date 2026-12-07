@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import selectors
 import subprocess
 import sys
@@ -15,6 +16,12 @@ ENV = {k: v for k, v in os.environ.items() if k not in ("LEAN_PATH", "LEAN_SYSRO
 
 def request(cmd="theorem t : True := by trivial", statement="True", **extra):
     return dict(id="test", cmd=cmd, target="t", statement=statement, **extra)
+
+
+# An elaborator for a chain of `n` `Nat.succ`s, which makes a deep term at once.
+SUCCS = ('open Lean in\nelab "succs%" n:num : term => do\n'
+         "  let mut e : Expr := mkConst ``Nat.zero\n"
+         "  for _ in [0:n.getNat] do\n    e := mkApp (mkConst ``Nat.succ) e\n  return e\n")
 
 
 class Resident:
@@ -162,6 +169,320 @@ class BatchTests(unittest.TestCase):
         self.check(request("namespace Hidden\ntheorem t : True := by trivial"), False)
         self.check(request(), True)
 
+    def test_the_commands_a_macro_expands_to_reach_the_recursion_limit_where_lean_does(self):
+        # `set_option … in` and `open … in` expand to a sequence of commands, which `lean`, giving its commands no
+        # incremental snapshot, elaborates as a command first, one recursion level above the theorem. The checker
+        # gives each candidate command a snapshot (candidate snapshots), and the theorem was elaborated one level
+        # shallower: accepted at the `maxRecDepth` below the least that `lean` accepts (B328). Where a candidate
+        # turns `internal.cmdlineSnapshots` off, `lean` gives its later commands snapshots and elaborates them so.
+        term = "(" * 30 + "trivial" + ")" * 30
+        forms = {"set_option … in": lambda m: f"set_option maxRecDepth {m} in\ntheorem t : True := {term}",
+                 "open … in": lambda m: f"set_option maxRecDepth {m}\nopen Nat in\ntheorem t : True := {term}",
+                 "nested": lambda m: f"set_option maxRecDepth {m} in\nopen Nat in\ntheorem t : True := {term}",
+                 "with snapshots": lambda m: "set_option internal.cmdlineSnapshots false\n"
+                                             f"set_option maxRecDepth {m} in\ntheorem t : True := {term}"}
+        with tempfile.TemporaryDirectory(prefix="leaner-recdepth-") as directory:
+            path = os.path.join(directory, "Depth.lean")
+
+            def lean_accepts(text):
+                Path(path).write_text(text + "\n")
+                run = subprocess.run([LEAN, "-DautoImplicit=false", "-DrelaxedAutoImplicit=false", path],
+                                     capture_output=True, text=True, timeout=120, env=ENV)
+                return run.returncode == 0
+
+            for name, form in forms.items():
+                low, high = 10, 400  # `lean` rejects at `low` and accepts at `high`; a limit under the depth where it
+                # is set is never reached (`withIncRecDepth` compares for equality)
+                self.assertFalse(lean_accepts(form(low)), name)
+                self.assertTrue(lean_accepts(form(high)), name)
+                while high - low > 1:
+                    mid = (low + high) // 2
+                    low, high = (low, mid) if lean_accepts(form(mid)) else (mid, high)
+                for m in range(high - 2, high + 2):
+                    with self.subTest(form=name, maxRecDepth=m, least=high):
+                        self.check(request(form(m)), m >= high)
+
+    def test_the_commands_a_macro_expands_to_get_the_macro_scopes_lean_gives_them(self):
+        # `lean` elaborates the sequence that `… in` expands to as a command first, in a fresh macro scope of its own.
+        # The checker, which gives each candidate command a snapshot, elaborated the commands in it one macro scope
+        # lower for each level of `… in` (B334), so a candidate that reads its macro scope, here one that fails at
+        # `lean`'s, was accepted where `lean` rejects it.
+        show = 'run_cmd Lean.logError m!"{(← get).nextMacroScope} {(← Lean.MonadQuotation.getCurrMacroScope)}"'
+        forms = {"plain": "", "set_option … in": "set_option maxRecDepth 600 in\n", "open … in": "open Nat in\n",
+                 "nested": "set_option maxRecDepth 600 in\nopen Nat in\n",
+                 "with snapshots": "set_option internal.cmdlineSnapshots false\nset_option maxRecDepth 600 in\n"}
+        with tempfile.TemporaryDirectory(prefix="leaner-macro-scopes-") as directory:
+            path = os.path.join(directory, "Scopes.lean")
+
+            def lean(text):
+                Path(path).write_text("import Lean\n" + text + "\n")
+                return subprocess.run([LEAN, "-DautoImplicit=false", "-DrelaxedAutoImplicit=false", path],
+                                      capture_output=True, text=True, timeout=120, env=ENV)
+
+            for name, prefix in forms.items():
+                with self.subTest(form=name):
+                    run = lean(prefix + show)
+                    scopes = re.findall(r"error: (\d+ \d+)$", run.stdout, re.MULTILINE)
+                    self.assertEqual(len(scopes), 1, run.stdout)
+                    current = scopes[0].split()[1]
+                    fails = (f"run_cmd if (← Lean.MonadQuotation.getCurrMacroScope) == {current} then "
+                             f'throwError "{current}"')
+                    self.assertNotEqual(lean(prefix + fails).returncode, 0, name)
+                    self.check(request(f"{prefix}{fails}\ntheorem t : True := trivial"), False)
+                    result = self.check(request(f"{prefix}{show}\ntheorem t : True := trivial"), False)
+                    self.assertEqual(result["errors"], scopes, name)
+
+    def test_the_kernel_checks_a_declaration_under_the_recursion_limit_lean_gives_it(self):
+        # The checker's kernel check of a candidate's declarations had a recursion limit of its own, whatever the
+        # candidate's `maxRecDepth`: `omega`'s proof that a sum of 64 terms is at least one of them, which `lean`
+        # rejects with "(kernel) deep recursion detected" under `maxRecDepth 13`, was accepted (B330). `lean` hands
+        # the kernel the limit in force where the declaration is added. The numbers are those of this build's `lean`,
+        # whose kernel takes a shorter path than stock Lean's (stock v4.35.0 needs 22 here). A candidate with an
+        # inductive type went
+        # through Lean's own replay, which has no limits at all, and so did every declaration that an inductive
+        # type's constructors name, the target included (B340).
+        statement = "∀ x : Nat, " + " + ".join(["x"] * 64) + " ≥ x"
+        forms = {"set_option": lambda m: f"set_option maxRecDepth {m}\ntheorem t : {statement} := by omega",
+                 "set_option … in": lambda m: f"set_option maxRecDepth {m} in\ntheorem t : {statement} := by omega",
+                 "with an inductive type": lambda m: "inductive Two where\n  | one\n  | two\n"
+                                                     f"set_option maxRecDepth {m}\ntheorem t : {statement} := by omega",
+                 "named by an inductive type": lambda m: f"set_option maxRecDepth {m} in\ntheorem deep : {statement} := "
+                                                         "by omega\ninductive Uses : Prop where\n  | mk : deep = deep → Uses\n"
+                                                         f"theorem t : {statement} := deep",
+                 "the target named by an inductive type": lambda m: f"set_option maxRecDepth {m} in\ntheorem t : "
+                                                                    f"{statement} := by omega\ninductive Uses : Prop where\n"
+                                                                    "  | mk : t = t → Uses"}
+        with tempfile.TemporaryDirectory(prefix="leaner-kernel-depth-") as directory:
+            path = os.path.join(directory, "Kernel.lean")
+
+            def lean(text):
+                Path(path).write_text(text + "\n")
+                return subprocess.run([LEAN, "-DautoImplicit=false", "-DrelaxedAutoImplicit=false", path],
+                                      capture_output=True, text=True, timeout=120, env=ENV)
+
+            for name, form in forms.items():
+                low, high = 10, 400  # `lean` rejects at `low` and accepts at `high`
+                self.assertNotEqual(lean(form(low)).returncode, 0, name)
+                self.assertEqual(lean(form(high)).returncode, 0, name)
+                while high - low > 1:
+                    mid = (low + high) // 2
+                    low, high = (low, mid) if lean(form(mid)).returncode == 0 else (mid, high)
+                # Below the least limit `lean` accepts, its kernel is what rejects.
+                self.assertIn("(kernel) deep recursion detected", lean(form(high - 1)).stdout, name)
+                for m in range(high - 2, high + 2):
+                    with self.subTest(form=name, maxRecDepth=m, least=high):
+                        self.check(request(form(m), statement), m >= high)
+
+    def test_the_kernel_checks_what_lean_adds_on_demand_under_the_limits_lean_gives_it(self):
+        # `lean` replays what a realization adds, such as a definition's equation lemmas, with no heartbeat limit and
+        # no recursion limit (`addDeclCore 0 0`), but the checker gave it a recursion depth of 1000: `f.eq_def` for a
+        # definition 20,000 `Nat.succ`s deep, which `lean` (and stock Lean v4.33.0 to v4.35.0) accepts, was rejected
+        # with "(kernel) deep recursion detected" (B343).
+        cmd = (SUCCS + "set_option maxRecDepth 100000 in\nnoncomputable def f : Nat := succs% 20000\n"
+               "set_option maxRecDepth 100000 in\ntheorem t : True := by\n  have := f.eq_def\n  trivial")
+        with tempfile.TemporaryDirectory(prefix="leaner-kernel-realization-") as directory:
+            path = os.path.join(directory, "Kernel.lean")
+            Path(path).write_text("import Lean\n" + cmd + "\n")
+            got = subprocess.run([LEAN, "-DautoImplicit=false", "-DrelaxedAutoImplicit=false", path],
+                                 capture_output=True, text=True, timeout=120, env=ENV)
+            self.assertEqual(got.returncode, 0, got.stdout)
+        self.check(request(cmd), True)
+
+    def test_the_kernel_checks_a_declaration_under_the_heartbeats_lean_gives_it(self):
+        # The checker's kernel check of a candidate's declarations had no heartbeat limit: `decide +kernel` on a sum
+        # of 3000 ones, which `lean` rejects with "(kernel) deterministic timeout" under `maxHeartbeats 200`, was
+        # accepted (B330). `lean` checks each declaration under the `maxHeartbeats` in force where it is added: this
+        # lemma at once, in the task that elaborates the theorem's proof, and the theorem in a task of its own; each
+        # task counts the kernel's heartbeats from 0. The numbers are those of this build's `lean`, whose kernel
+        # takes a shorter path than stock Lean's.
+        statement = "(List.replicate 3000 1).sum = 3000"
+        proof = f"theorem t : {statement} := by decide +kernel"
+        with tempfile.TemporaryDirectory(prefix="leaner-kernel-heartbeats-") as directory:
+            path = os.path.join(directory, "Kernel.lean")
+
+            def lean(text):
+                Path(path).write_text(text + "\n")
+                return subprocess.run([LEAN, "-DautoImplicit=false", "-DrelaxedAutoImplicit=false", path],
+                                      capture_output=True, text=True, timeout=120, env=ENV)
+
+            def form(m):
+                return f"set_option maxHeartbeats {m} in\n{proof}"
+
+            low, high = 100, 100000  # `lean` rejects at `low` and accepts at `high`
+            self.assertNotEqual(lean(form(low)).returncode, 0)
+            self.assertEqual(lean(form(high)).returncode, 0)
+            while high - low > 1:
+                mid = (low + high) // 2
+                low, high = (low, mid) if lean(form(mid)).returncode == 0 else (mid, high)
+            # Below the least budget `lean` accepts, its kernel is what rejects.
+            self.assertIn("(kernel) deterministic timeout", lean(form(high - 1)).stdout)
+            for m in (high - 1, high):
+                with self.subTest(maxHeartbeats=m, least=high):
+                    self.check(request(form(m), statement), m >= high)
+            # Each theorem's heartbeats are counted from 0, so two such theorems pass where one does.
+            two = f"set_option maxHeartbeats {high}\ntheorem s : {statement} := by decide +kernel\n{proof}"
+            self.assertEqual(lean(two).returncode, 0)
+            self.check(request(two, statement), True)
+            # And each command's: three `example`s, whose lemmas the kernel checks at once (below), pass where one does.
+            examples = f"set_option maxHeartbeats {high}\n" + "".join(
+                f"example : (List.replicate {n} 1).sum = {n} := by decide +kernel\n" for n in (3000, 2999, 2998))
+            self.assertEqual(lean(examples + proof).returncode, 0)
+            self.check(request(examples + proof, statement), True)
+            # `lean` checks `decide +kernel`'s lemma at once, on the thread that elaborates the proof, so the kernel's
+            # work counts toward the proof's heartbeats: two such lemmas in one proof need far more than either
+            # alone. The checker replayed each lemma afterwards, so it accepted the proof under any budget that
+            # either lemma alone fits (B341).
+            both = f"{statement} ∧ (List.replicate 2999 1).sum = 2999"
+
+            def form2(m):
+                return f"set_option maxHeartbeats {m} in\ntheorem t : {both} :=\n  ⟨by decide +kernel, by decide +kernel⟩"
+
+            low2, high2 = high, 100000
+            self.assertNotEqual(lean(form2(low2)).returncode, 0)
+            self.assertEqual(lean(form2(high2)).returncode, 0)
+            while high2 - low2 > 1:
+                mid = (low2 + high2) // 2
+                low2, high2 = (low2, mid) if lean(form2(mid)).returncode == 0 else (mid, high2)
+            # Clear of the least budget `lean` accepts, as the two count heartbeats on different code paths.
+            under, over = high2 - high2 // 10, high2 + high2 // 10
+            self.assertGreaterEqual(under, high)
+            self.assertNotEqual(lean(form2(under)).returncode, 0)
+            self.assertEqual(lean(form2(over)).returncode, 0)
+            for m, ok in ((under, False), (over, True)):
+                with self.subTest(maxHeartbeats=m, least=high2):
+                    self.check(request(form2(m), both), ok)
+
+    def test_a_check_spends_the_kernel_heartbeats_lean_spends_after_other_checks(self):
+        # With shared reductions, the kernel answered a closed term's reduction or type from an earlier check of the
+        # same worker without the work, and so without its heartbeats: after a check at the least budget `lean`
+        # accepts, the same proof passed under one heartbeat less, which `lean` rejects (B335). They are off by
+        # default (`--shared-reductions` turns them on).
+        statements = {"sum": "(List.replicate 3000 1).sum = 3000", "length": "(List.range 2000).length = 2000"}
+        with tempfile.TemporaryDirectory(prefix="leaner-kernel-shared-") as directory:
+            path = os.path.join(directory, "Kernel.lean")
+
+            def lean(text):
+                Path(path).write_text(text + "\n")
+                return subprocess.run([LEAN, "-DautoImplicit=false", "-DrelaxedAutoImplicit=false", path],
+                                      capture_output=True, text=True, timeout=120, env=ENV)
+
+            for name, statement in statements.items():
+                def form(m, statement=statement):
+                    return f"set_option maxHeartbeats {m} in\ntheorem t : {statement} := by decide +kernel"
+
+                low, high = 10, 100000  # `lean` rejects at `low` and accepts at `high`
+                self.assertNotEqual(lean(form(low)).returncode, 0, name)
+                self.assertEqual(lean(form(high)).returncode, 0, name)
+                while high - low > 1:
+                    mid = (low + high) // 2
+                    low, high = (low, mid) if lean(form(mid)).returncode == 0 else (mid, high)
+                server = Resident()  # a fresh worker, whose kernel has answered nothing yet
+                self.addCleanup(server.close)
+                for m in (high, high - 1):  # the check at `lean`'s least comes first
+                    with self.subTest(statement=name, maxHeartbeats=m, least=high):
+                        result = server.send(request(form(m), statement))
+                        self.assertEqual(result["ok"], m >= high, result)
+
+    def test_a_candidates_code_reads_the_options_lean_gives_it(self):
+        # A candidate's code reads the options of its scope, where the checker kept two settings of its own that
+        # `lean` does not give a file: `debug.skipKernelTC`, which left each declaration's kernel check to the
+        # checker's own pass, and `maxHeartbeats`, set to the budget. Code that branched on them was judged
+        # otherwise than by `lean`: the first three candidates, which `lean` rejects, were accepted, and the last,
+        # which `lean` accepts, was rejected (B337). The resident checker, the pool and `regular` all set them.
+        statement = "True"
+        cases = [
+            'run_cmd do\n  if !(Lean.debug.skipKernelTC.get (← Lean.getOptions)) then Lean.logError "kernel on"\n'
+            "theorem t : True := trivial",
+            'run_cmd do\n  unless (← Lean.getOptions).contains `debug.skipKernelTC do Lean.logError "unset"\n'
+            "theorem t : True := trivial",
+            "theorem t : True := by\n  run_tac do\n    if !(Lean.debug.skipKernelTC.get (← Lean.getOptions)) then\n"
+            '      throwError "kernel on"\n  trivial',
+            'run_cmd do\n  if (← Lean.getOptions).contains `maxHeartbeats then Lean.logError "set"\n'
+            "theorem t : True := trivial",
+        ]
+        expected = []
+        with tempfile.TemporaryDirectory(prefix="leaner-candidate-options-") as directory:
+            path = os.path.join(directory, "Options.lean")
+            for text in cases:
+                Path(path).write_text("import Lean\n\n" + text + "\n")
+                run = subprocess.run([LEAN, "-DautoImplicit=false", "-DrelaxedAutoImplicit=false", path],
+                                     capture_output=True, text=True, timeout=120, env=ENV)
+                expected.append(run.returncode == 0)
+        self.assertEqual(expected, [False, False, False, True])
+        for text, ok in zip(cases, expected):
+            with self.subTest(text=text):
+                self.check(request(text, statement), ok)
+        rows = "".join(json.dumps({**request(text, statement), "id": str(i)}) + "\n" for i, text in enumerate(cases))
+        for mode in (["--mode", "pool", "--stream", "--jobs", "1"], ["regular"]):
+            run = subprocess.run([LEAN, "-j2", "--turbo", *mode, "--imports", "Lean"], input=rows,
+                                 capture_output=True, text=True, timeout=300, env=ENV)
+            got = {verdict["id"]: verdict["ok"] for verdict in map(json.loads, run.stdout.splitlines())}
+            self.assertEqual(got, {str(i): ok for i, ok in enumerate(expected)}, (mode, run.stdout, run.stderr[-600:]))
+
+    def test_the_kernel_checks_a_declaration_where_lean_checks_it(self):
+        # The checker elaborates a candidate with the kernel off, then checks each declaration of the final
+        # environment. A declaration that `lean` checks and the candidate then discards was never checked (B338): an
+        # `example`'s (E1, E2), the lemma `decide +kernel` makes, which with the kernel off is never rejected (E3, and
+        # K1, where a tactic's state is restored), one that a metaprogram adds under `withoutModifyingEnv` (including
+        # one that `#guard_msgs` reads back). Where the candidate recovers from such a lemma's failure, the lemma was
+        # kept unchecked and the checker rejected what `lean` accepts (K2-K4). `lean` checks a declaration at once
+        # where `Elab.async` is off (`decide +kernel`, `#eval`) and otherwise in a task, whose failure fails the
+        # command whatever the metaprogram catches ("caught"), unless a tactic's state restore drops the task
+        # ("backtracked").
+        s64 = "∀ x : Nat, " + " + ".join(["x"] * 64) + " ≥ x"
+        bad = ("Lean.addDecl (.thmDecl { name := `bad, levelParams := [], type := Lean.mkConst ``False, "
+               "value := Lean.mkConst ``True.intro })")
+        t = "\ntheorem t : True := trivial"
+        mismatch = ("(kernel) declaration type mismatch, 'bad' has type\n  True\n"
+                    "but it is expected to have type\n  False")
+        cases = {
+            "E1": f"set_option maxRecDepth 13 in\nexample : {s64} := by omega{t}",
+            "E2": f"set_option maxHeartbeats 200 in\nexample : (List.replicate 3000 1).sum = 3000 := by decide +kernel{t}",
+            "E3": f"example : 2 + 2 = 5 := by decide +kernel{t}",
+            "K1": "theorem t : True := by\n  fail_if_success (fail_if_success (have : 2 + 2 = 5 := by decide +kernel))"
+                  "\n  trivial",
+            "K2": "theorem t : True := by\n  try (have : 2 + 2 = 5 := by decide +kernel)\n  trivial",
+            "K3": "theorem t : True := by\n  first\n  | have h : 2 + 2 = 5 := by decide +kernel\n"
+                  "    exact absurd h (by decide)\n  | trivial",
+            "K4": "theorem t : True := by\n  fail_if_success (have : 2 + 2 = 5 := by decide +kernel)\n  trivial",
+            "run_cmd": f"run_cmd Lean.Elab.Command.liftCoreM <| Lean.withoutModifyingEnv do\n  {bad}{t}",
+            "run_tac": f"theorem t : True := by\n  run_tac Lean.withoutModifyingEnv do\n    {bad}\n  trivial",
+            "#eval": f"#eval show Lean.CoreM Unit from Lean.withoutModifyingEnv do\n  {bad}{t}",
+            "#eval, a kernel limit": "set_option maxHeartbeats 100 in\n#eval (fun (_ : (List.replicate 3000 1).sum = 3000) "
+                                     f"=> (1 : Nat)) (by decide +kernel){t}",
+            "caught": f"run_cmd Lean.Elab.Command.liftCoreM do\n  try\n    Lean.withoutModifyingEnv do\n      {bad}\n"
+                      f"  catch _ => pure (){t}",
+            "backtracked": f"theorem t : True := by\n  first\n  | run_tac Lean.withoutModifyingEnv do\n      {bad}\n"
+                           "    exact (by assumption : True)\n  | trivial",
+            "#guard_msgs, the error": f"/--\nerror: {mismatch}\n-/\n#guard_msgs in\n"
+                                      f"run_cmd Lean.Elab.Command.liftCoreM <| Lean.withoutModifyingEnv do\n  {bad}{t}",
+            "#guard_msgs, no error": "#guard_msgs in\n"
+                                     f"run_cmd Lean.Elab.Command.liftCoreM <| Lean.withoutModifyingEnv do\n  {bad}{t}",
+        }
+        accepted = {"K2", "K3", "K4", "backtracked", "#guard_msgs, the error"}
+        with tempfile.TemporaryDirectory(prefix="leaner-kernel-where-") as directory:
+            path = os.path.join(directory, "Kernel.lean")
+            for name, text in cases.items():
+                Path(path).write_text("import Lean\n\n" + text + "\n")
+                run = subprocess.run([LEAN, "-DautoImplicit=false", "-DrelaxedAutoImplicit=false", path],
+                                     capture_output=True, text=True, timeout=120, env=ENV)
+                self.assertEqual(run.returncode == 0, name in accepted, (name, run.stdout))
+        for name, text in cases.items():
+            with self.subTest(case=name):
+                self.check(request(text), name in accepted)
+        rows = "".join(json.dumps({**request(text), "id": name}) + "\n" for name, text in cases.items())
+        strict = {"E3", "K1", "K2", "K3", "K4"}  # the cases the strict policy admits
+        for mode in (["--mode", "pool", "--stream", "--jobs", "1"], ["regular"],
+                     ["--mode", "pool", "--stream", "--jobs", "1", "--strict"]):
+            run = subprocess.run([LEAN, "-j2", "--turbo", *mode, "--imports", "Lean"], input=rows,
+                                 capture_output=True, text=True, timeout=600, env=ENV)
+            got = {verdict["id"]: verdict["ok"] for verdict in map(json.loads, run.stdout.splitlines())}
+            want = {name: name in accepted for name in cases}
+            if "--strict" in mode:
+                got = {name: ok for name, ok in got.items() if name in strict}
+                want = {name: ok for name, ok in want.items() if name in strict}
+            self.assertEqual(got, want, (mode, run.stdout, run.stderr[-600:]))
+
     def test_trusted_header(self):
         self.check(request("theorem t : base = 4 := rfl", "base = 4",
                            header="import Lean\ndef base : Nat := 4"), True)
@@ -277,6 +598,11 @@ class BatchTests(unittest.TestCase):
         for value in ["{", "null", "[]", "{}", '{"id":"x","cmd":42}',
                       json.dumps(dict(request(), typo=True))]:
             self.assertFalse(self.server.send(value)["ok"])
+        # Lean's JSON parser multiplies a number's exponent out, and ended the process with an internal panic at 2^32.
+        for number in ("1e5000000000", "1" + "0" * 20000):
+            got = self.server.send(json.dumps(request())[:-1] + f', "metadata": {number}}}')
+            self.assertEqual((got["ok"], got["status"]), (False, "invalid-request"), got)
+            self.assertIn("too large to read", got["errors"][0], got)
         value = request()
         del value["statement"]
         self.check(value, False)
@@ -301,6 +627,42 @@ class BatchTests(unittest.TestCase):
         self.check(request("set_option Elab.async false\ntheorem t : True := by trivial"), True)
         self.check(request("theorem t {α : Type u} (x : α) : x = x := rfl",
                            "∀ {α : Type u} (x : α), x = x", header="universe u"), True)
+
+    def test_a_single_threaded_worker_ends_at_its_first_libuv_call(self):
+        # The worker is single-threaded, and libuv's event loop resolves its promises on a thread of its own, which
+        # ran the timer's code beside the worker's, with reference counts that are not atomic there. Now the worker
+        # ends at its first libuv call, and the supervisor answers 'worker-exited' and starts another. Started
+        # multi-threaded (`--mt-worker`), the worker runs it as `lean` does.
+        timer = ("#eval show IO Unit from do\n  let timer ← Std.Internal.UV.Timer.mk 10 false\n"
+                 "  discard <| IO.wait (← timer.next).result?\n\ntheorem t : True := by trivial")
+        server = Resident("--imports", "Std.Internal.UV.Timer")
+        self.addCleanup(server.close)
+        result = server.send(request(timer))
+        self.assertEqual((result["ok"], result["status"]), (False, "worker-exited"), result)
+        recovered = server.send(request())
+        self.assertTrue(recovered["ok"], recovered)
+        self.assertNotEqual(result["worker_pid"], recovered["worker_pid"])
+        multi = Resident("--imports", "Std.Internal.UV.Timer", "--mt-worker")
+        self.addCleanup(multi.close)
+        result = multi.send(request(timer))
+        self.assertTrue(result["ok"], result)
+
+    def test_a_signal_watcher_leaves_the_worker_cancelable(self):
+        # A multi-threaded worker's candidate can watch a signal with libuv, which takes the signal over while it
+        # watches and leaves it at the default once it stops: the SIGUSR1 by which the supervisor stops an overlong
+        # check then ended the worker, and the supervisor replaced it. The worker takes its signals back between
+        # requests.
+        watch = ("#eval show IO Unit from do\n  let signal ← Std.Internal.UV.Signal.mk 10 false\n"
+                 "  discard signal.next\n  signal.stop\n\ntheorem t : True := by trivial")
+        busy = ("theorem t : True := by\n  run_tac do\n    let mut i := 0\n"
+                "    while i < 200000000 do\n      Lean.Core.checkSystem \"busy\"\n      i := i + 1\n  trivial")
+        server = Resident("--imports", "Lean,Std.Internal.UV.Signal", "--timeout-ms", "500", "--mt-worker")
+        self.addCleanup(server.close)
+        watched = server.send(request(watch))
+        self.assertTrue(watched["ok"], watched)
+        result = server.send(request(busy))
+        self.assertEqual((result["ok"], result["status"]), (False, "canceled"), result)
+        self.assertEqual(result["worker_pid"], watched["worker_pid"], "the worker was replaced")
 
     def test_crash_recovers(self):
         result = self.check(request(
@@ -469,6 +831,40 @@ class LimitsAndPolicyTests(unittest.TestCase):
             self.assertEqual(proc.wait(timeout=30), 0)
             proc.stdout.close()
             self.assertEqual(os.listdir(tmp), [])
+
+    def test_block_helpers_end_with_their_request(self):
+        # Only a statement's check let its block helpers go. Those forked for a prepared candidate or proof went
+        # on as the worker past the elaboration they had a part in: each checked the candidate again, without the
+        # blocks it had left to the others, and answered on the worker's standard error.
+        blocks = "".join(f"  have h{i} : True := by\n    run_tac (IO.sleep 40 : IO Unit)\n    trivial\n" for i in range(6))
+        eager = dict(LEANER_BLOCK_FORK_AFTER_MS="0", LEANER_BLOCK_MIN="1", LEANER_BLOCK_MEAN_MS="0",
+                     LEANER_PB_TRACE="1")
+        with tempfile.TemporaryFile(mode="w+t") as log:
+            proc = subprocess.Popen([LEAN, "-j1", "--turbo", "--imports", "Lean", "--block-helpers", "3"],
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True,
+                                    env=dict(ENV, **eager))
+            try:
+                def send(value):
+                    proc.stdin.write(json.dumps(value) + "\n")
+                    proc.stdin.flush()
+                    return json.loads(proc.stdout.readline())
+                self.assertEqual(json.loads(proc.stdout.readline())["event"], "ready")
+                handle = send(dict(id="p", op="prepare", target="t", statement="True"))["handle"]
+                for i in range(2):
+                    got = send(dict(id=f"c{i}", op="check-prepared", handle=handle,
+                                    cmd=f"theorem t : True := by\n{blocks}  trivial"))
+                    self.assertTrue(got["ok"] and got["id"] == f"c{i}", got)
+                    got = send(dict(id=f"q{i}", op="check-proof", handle=handle, proof=f"by\n{blocks}  trivial"))
+                    self.assertTrue(got["ok"] and got["id"] == f"q{i}", got)
+            finally:
+                proc.stdin.close()
+                self.assertEqual(proc.wait(timeout=30), 0)
+                proc.stdout.close()
+            log.seek(0)
+            text = log.read()
+        if "forked helper" not in text:
+            self.skipTest("no core to spare for a helper")
+        self.assertEqual([line for line in text.splitlines() if line.startswith("{")], [])
 
     def test_cli_errors_and_missing_import(self):
         for args in [("--timeout-ms", "no"), ("--policy", "rl"), ("--rl",), ("--blacklist",), ("--wat",),

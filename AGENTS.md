@@ -16,8 +16,9 @@
   `compiler/src/Lean/Turbo/`, with its native part in
   `compiler/src/runtime/turbo.c`; Lake's resident compilation is
   `compiler/src/lake/resident/` and `leanker/`; the Python package is `python/`.
-- The documentation is for any Lean user: plain words, and every `leaner`
-  example in it is run by `tests/docs_examples.py`.
+- The documentation is for any Lean user: plain words. `tests/docs_examples.py`
+  runs its `leaner` examples on `examples/` files and checks its links; try the
+  other examples a change affects by hand.
 - Build the in-tree `compiler/` with `scripts/build.sh` (`JOBS` sets the
   parallelism) and check with
   `scripts/check.sh smoke|resident|features|upstream`. Build and IR-ABI-check

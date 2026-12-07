@@ -10,6 +10,12 @@ that reach that code. Run this against the preceding version before any compiler
 
 Exits nonzero if a declaration present in both differs. New declarations are expected and only counted.
 `--internal` names structures that separately compiled code does not touch, after checking that this is so.
+A function's reduced-arity version `f._redArg` is no constant, but code compiled in other modules calls it in
+place of `f`: it is compared as well, and one the head lacks fails. Other declarations the head lacks are listed.
+
+With `--uses LEAN_PATH`, each compiler also imports `--uses-import` (Mathlib by default) from LEAN_PATH, and the
+check compares exactly what that code calls: every declaration of Init, Std, Lean and Lake that the IR of the
+other imported modules calls must be in the head with the base's signature, and fit the calls' arguments.
 """
 import argparse
 import os
@@ -35,12 +41,71 @@ def irSignature (d : IR.Decl) : String :=
       h.putStr s!"ir {n}\t{irSignature d}\n"
     if let .ctorInfo c := info then
       h.putStr s!"ctor {n}\t{c.numFields} {hash c.type}\n"
+  -- A function's reduced-arity version `f._redArg` is no constant, but the compiler calls it in place of `f` wherever
+  -- it calls `f`, in every module.
+  let mut seen : NameSet := {}
+  for i in [0:env.header.moduleNames.size] do
+    for d in IR.declMapExt.getModuleIREntries env i ++ IR.declMapExt.getModuleEntries env i do
+      if let .str f "_redArg" := d.name then
+        if isPrivateName f || !env.contains f || seen.contains d.name then continue
+        seen := seen.insert d.name
+        h.putStr s!"ir {d.name}\t{irSignature d}\n"
+'''
+
+USES = r'''
+import Lean
+open Lean
+
+def irSignature (d : IR.Decl) : String :=
+  let params := d.params.toList.map fun p => (if p.borrow then "@&" else "own") ++ ":" ++ toString p.ty
+  " ".intercalate params ++ " -> " ++ toString d.resultType
+
+/-- The declarations `b` calls, each with whether the call is full (`fap`, else a partial application) and its
+number of arguments. -/
+partial def calls (b : IR.FnBody) (acc : Array (Name × Bool × Nat)) : Array (Name × Bool × Nat) :=
+  match b with
+  | .vdecl _ _ v b =>
+    let acc := match v with
+      | .fap f ys => acc.push (f, true, ys.size)
+      | .pap f ys => acc.push (f, false, ys.size)
+      | _ => acc
+    calls b acc
+  | .jdecl _ _ v b => calls b (calls v acc)
+  | .case _ _ _ alts => alts.foldl (fun acc alt => calls alt.body acc) acc
+  | e => if e.isTerminal then acc else calls e.body acc
+
+-- Every declaration of Lean's own packages that the IR of the other imported modules calls: its signature here, or
+-- `missing`, and the calls whose number of arguments does not fit it.
+#eval show CoreM Unit from do
+  let env ← getEnv
+  let lean (m : Name) : Bool := [`Init, `Std, `Lean, `Lake].contains m.getRoot
+  let h ← IO.FS.Handle.mk ((← IO.getEnv "ABI_OUT").getD "uses.txt") .write
+  let mut called : Std.HashMap Name (Array (Bool × Nat × Name)) := {}
+  for i in [0:env.header.moduleNames.size] do
+    let m := env.header.moduleNames[i]!
+    if lean m then continue
+    for d in IR.declMapExt.getModuleIREntries env i ++ IR.declMapExt.getModuleEntries env i do
+      if let .fdecl (body := b) .. := d then
+        for (f, full, n) in calls b #[] do
+          let theirs := match env.getModuleIdxFor? f with
+            | some j => !lean env.header.moduleNames[j.toNat]!
+            | none => (IR.findEnvDecl env f).isSome
+          unless theirs do called := called.insert f ((called.getD f #[]).push (full, n, m))
+  for (f, uses) in called.toList do
+    match IR.findEnvDecl env f with
+    | none => h.putStr s!"use {f}\tmissing (called from {uses[0]!.2.2})\n"
+    | some d =>
+      let bad := uses.filter fun (full, n, _) => if full then n != d.params.size else n >= d.params.size
+      let note := if bad.isEmpty then "" else s!" BAD ARITY (called with {bad[0]!.2.1} arguments from {bad[0]!.2.2})"
+      h.putStr s!"use {f}\t{irSignature d}{note}\n"
 '''
 
 
-def dump(lean, source, out):
+def dump(lean, source, out, lean_path=None):
     env = {k: v for k, v in os.environ.items() if k not in ('LEAN_PATH', 'LEAN_SYSROOT')}
     env['ABI_OUT'] = str(out)
+    if lean_path:
+        env['LEAN_PATH'] = lean_path
     run = subprocess.run([lean, str(source)], env=env, capture_output=True, text=True)
     if run.returncode != 0:
         raise SystemExit(f'{lean} failed:\n{run.stdout}{run.stderr}')
@@ -52,21 +117,41 @@ def main():
     parser.add_argument('--base', required=True, help='the preceding compiler')
     parser.add_argument('--head', required=True, help='the compiler under test')
     parser.add_argument('--internal', action='append', default=[], help='a constructor whose layout may change')
+    parser.add_argument('--uses', metavar='LEAN_PATH',
+                        help='also import --uses-import from LEAN_PATH with each compiler, and compare the signature of '
+                             'every declaration of Init, Std, Lean and Lake that the IR of the other modules calls')
+    parser.add_argument('--uses-import', default='Mathlib', help='the module --uses imports (default: Mathlib)')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as scratch:
         source = Path(scratch) / 'dump.lean'
         source.write_text(DUMP)
         base = dump(args.base, source, Path(scratch) / 'base.txt')
         head = dump(args.head, source, Path(scratch) / 'head.txt')
+        if args.uses:
+            uses = Path(scratch) / 'uses.lean'
+            uses.write_text(USES.replace('import Lean\n', f'import Lean\nimport {args.uses_import}\n', 1))
+            base_uses = dump(args.base, uses, Path(scratch) / 'base-uses.txt', args.uses)
+            head_uses = dump(args.head, uses, Path(scratch) / 'head-uses.txt', args.uses)
     internal = {f'ctor {name}' for name in args.internal}
     changed = sorted(k for k in base.keys() & head.keys() if base[k] != head[k] and k not in internal)
+    # Other modules call a function's `_redArg` wherever they call the function: it may not go.
+    gone = sorted(k for k in base.keys() - head.keys() if k.startswith('ir ') and k.endswith('._redArg'))
     print(f'{len(base.keys() & head.keys())} declarations in both, {len(head.keys() - base.keys())} new, '
-          f'{len(base.keys() - head.keys())} removed, {len(changed)} changed')
+          f'{len(base.keys() - head.keys())} removed ({len(gone)} reduced-arity versions), {len(changed)} changed')
     for key in sorted(base.keys() - head.keys()):
         print(f'removed: {key}')
     for key in changed:
         print(f'{key}\n  base {base[key]}\n  head {head[key]}')
-    sys.exit(1 if changed else 0)
+    broken = []
+    if args.uses:
+        broken = sorted(k for k in base_uses.keys() | head_uses.keys()
+                        if base_uses.get(k) != head_uses.get(k) or 'missing' in head_uses.get(k, 'missing')
+                        or 'BAD ARITY' in head_uses.get(k, ''))
+        print(f'{len(head_uses)} declarations called by the IR of {args.uses_import} and what it imports, '
+              f'{len(broken)} missing or changed')
+        for key in broken:
+            print(f'{key}\n  base {base_uses.get(key, "missing")}\n  head {head_uses.get(key, "missing")}')
+    sys.exit(1 if changed or gone or broken else 0)
 
 
 if __name__ == '__main__':

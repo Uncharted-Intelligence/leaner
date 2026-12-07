@@ -218,8 +218,36 @@ private structure SharingState where
   unsharedKeys : Std.HashSet Expr              := {}
   /-- The keys whose search read its `synthPending` depth. -/
   depthKeys    : Std.HashSet Expr              := {}
+  /-- For each key, the heartbeats of the steps of its search (`noteReads`) and of making its generator
+  (`newSubgoalCore`), from which a run that uses its outcome is charged (`sharedCost`). -/
+  keyHeartbeats : Std.HashMap Expr Nat         := {}
+  /-- The heartbeats counted so far for keys other than that of the step under way, and charged for
+  outcomes of earlier searches, which the step does not count as its own. -/
+  attributed   : Nat                           := 0
+  /-- The costs of the outcomes of earlier searches the search used: under the key they answered, and
+  under the key whose step ran into a subgoal they failed. What a run that uses this search's outcomes
+  is charged takes them in (`sharedCost`). -/
+  external     : Std.HashMap Expr (Array SharedCost) := {}
+  /-- The keys answered by an outcome of an earlier search, whose cost is that outcome's. -/
+  answered     : Std.HashSet Expr              := {}
+  /-- The heartbeats the run was charged for the outcomes of earlier searches during this one. -/
+  charged      : Nat                           := 0
+  /-- The problems without metavariables (`SharedCost` identities) this search searched itself or was charged
+  for. Lean's table derives each problem once per search, so an outcome of an earlier search that depended on one
+  of them is not charged for it again in this search (`chargeFor`); a new search starts with none, as Lean's starts
+  with an empty table. -/
+  chargedIds   : Std.HashSet Nat               := {}
+  /-- For each subgoal whose key has no metavariables, how its type was made when it was posed (`subgoalShape`):
+  its outcome serves only subgoals made alike (`shareOutcomes`, `rememberFailedSubgoals`). -/
+  keyShapes    : Std.HashMap Expr UInt64       := {}
 
 private abbrev SynthShareM := ReaderT (Option (IO.Ref SharingState)) SynthM
+
+/-- A shared search's new sharing state, in its `some`. Not inlined, so that the `some` is made inside the call, within
+the uncharged window around it: inlined, the compilers of v4.33 and v4.34 made it after the window had set the count
+back, which charged every search with a shared scope one heartbeat more than a search without (B309). -/
+@[noinline] private def newSharingState : BaseIO (Option (IO.Ref SharingState)) :=
+  some <$> IO.mkRef {}
 
 def checkSystem : SynthM Unit := do
   Core.checkInterrupted
@@ -293,7 +321,10 @@ def getInstances (type : Expr) : MetaM (Array Instance) :=
 private def mkGeneratorNodeWithClass? (key mvar : Expr) : MetaM (Name × Option GeneratorNode) := do
   let mvarType  ← inferType mvar
   let mvarType  ← instantiateMVars mvarType
-  let (className, instances) ← getInstancesWithClass mvarType false
+  -- Lean gives every candidate fresh universe metavariables here, which the instances' trace prints and which
+  -- numbers the metavariables after them; Leaner gives them only to the candidate it tries (`generateCore`), except
+  -- while a trace is on (B263).
+  let (className, instances) ← getInstancesWithClass mvarType (← getOptions).hasTrace
   if instances.isEmpty then
     return (className, none)
   else
@@ -314,16 +345,20 @@ builtin_initialize synthPendingCountRef : IO.Ref Nat ← IO.mkRef 0
 inductive KnownOutcome where
   | unknown
   /-- It has no instance. `classes?` lists the classes the search for it read the local instances
-  of; `none` when it may have read them all. -/
-  | failed (classes? : Option (Array Name))
-  /-- `answer` answers it; its search read the local instances of `classes`. -/
-  | answer (answer : Answer) (classes : Array Name)
+  of; `none` when it may have read them all. The run is to be charged `charged` heartbeats for it, of
+  its `cost` (`newSubgoalCore` charges them). -/
+  | failed (classes? : Option (Array Name)) (cost : SharedCost) (charged : Nat)
+  /-- `answer` answers it; its search read the local instances of `classes`. The run is to be charged
+  `charged` heartbeats for it, of its `cost` (`newSubgoalCore` charges them). -/
+  | answer (answer : Answer) (classes : Array Name) (cost : SharedCost) (charged : Nat)
   deriving Inhabited
 
-/-- What earlier searches found for a subgoal (see `knownOutcome?`). The argument after the key tells
-whether the subgoal's type has no metavariables. Set by the caching layer, defined after the search. -/
-builtin_initialize knownOutcomeRef : IO.Ref (Expr → Bool → Nat → MetaM KnownOutcome) ←
-  IO.mkRef fun _ _ _ => pure .unknown
+/-- What earlier searches found for a subgoal (see `knownOutcome?`), for the search with sharing state
+the first argument. The arguments after the key tell whether the subgoal's type has no metavariables, and how it is
+made of them (`subgoalShape`). Set by the caching layer, defined after the search. -/
+private builtin_initialize knownOutcomeRef :
+    IO.Ref (IO.Ref SharingState → Expr → Bool → UInt64 → Nat → MetaM KnownOutcome) ←
+  IO.mkRef fun _ _ _ _ _ => pure .unknown
 
 private builtin_initialize emptyInstanceGoalsEnabled : Bool ←
   return (← IO.getEnv "LEANER_DISABLE_EMPTY_INSTANCE_GOALS") != some "1"
@@ -337,12 +372,118 @@ private def answerSubgoal (key : Expr) (waiter : Waiter) (answer : Answer) : Syn
       | .consumerNode cNode => s.resumeStack.push (cNode, answer)
       | .root => s.resumeStack }
 
+/-- `ss`, noting on `key` that its search read the local instances of `classes?` (see `SharingState.keyClasses`). -/
+private def SharingState.noteRead (ss : SharingState) (key : Expr) (classes? : Option (Array Name)) : SharingState :=
+  match classes? with
+  | some classes => { ss with keyClasses := ss.keyClasses.insert key (ss.keyClasses.getD key #[] ++ classes) }
+  | none => { ss with unsharedKeys := ss.unsharedKeys.insert key }
+
 /-- Notes on `key` that its search read the local instances of `classes?` (see `SharingState.keyClasses`). -/
 private def noteRead (key : Expr) (classes? : Option (Array Name)) : SynthShareM Unit := do
   let some ref ← read | return
-  ref.modify fun ss => match classes? with
-    | some classes => { ss with keyClasses := ss.keyClasses.insert key (ss.keyClasses.getD key #[] ++ classes) }
-    | none => { ss with unsharedKeys := ss.unsharedKeys.insert key }
+  withoutHeartbeatsIO <| ref.modify (·.noteRead key classes?)
+
+/-- Notes on `key` that its search read the local instances of `className`. Only a shared search makes the note,
+uncharged: a search without a shared scope does not allocate it either. -/
+private def noteReadClass (key : Expr) (className : Name) : SynthShareM Unit := do
+  let some ref ← read | return
+  withoutHeartbeatsIO <| ref.modify (·.noteRead key (some #[className]))
+
+/-- Whether the type of the subgoal `mvar` has no metavariables once instantiated in `mctx`. The instantiation is not
+kept, as `instantiateMVars` would keep it in the context: later steps would find it done, which they do not in a search
+that does not ask. `false` when `mvar` is not a metavariable declared in `mctx`, so that the subgoal is answered by no
+earlier search's answer (`knownOutcome?`). -/
+private def closedSubgoal (mctx : MetavarContext) (mvar : Expr) : Bool :=
+  match mvar with
+  | .mvar mvarId => match mctx.findDecl? mvarId with
+    | some decl => !(instantiateMVarsCore mctx decl.type).1.hasMVar
+    | none => false
+  | _ => false
+
+/-- What `subgoalShape` keeps while it walks a type: the nodes it may still read, and the metavariables and
+universe metavariables it met, numbered in the order met. -/
+private structure ShapeState where
+  fuel   : Nat
+  mvars  : Std.HashMap MVarId Nat := {}
+  levels : Std.HashMap LMVarId Nat := {}
+
+private abbrev ShapeM := ReaderT MetavarContext (StateM ShapeState)
+
+/-- Spends one node of `ShapeState.fuel`; `false` once none is left. -/
+private def ShapeM.tick : ShapeM Bool :=
+  modifyGet fun s => if s.fuel == 0 then (false, s) else (true, { s with fuel := s.fuel - 1 })
+
+private partial def levelShape (l : Level) : ShapeM UInt64 := do
+  if !l.hasMVar then return 3
+  unless ← ShapeM.tick do return 5
+  match l with
+  | .succ l => return mixHash 7 (← levelShape l)
+  | .max a b => return mixHash 11 (mixHash (← levelShape a) (← levelShape b))
+  | .imax a b => return mixHash 13 (mixHash (← levelShape a) (← levelShape b))
+  | .mvar id =>
+    if let some i := (← get).levels[id]? then return mixHash 17 (hash i)
+    modify fun s => { s with levels := s.levels.insert id s.levels.size }
+    match (← read).lAssignment.find? id with
+    | some v => return mixHash 19 (← levelShape v)
+    | none => return 23
+  | _ => return 3
+
+private partial def exprShape (e : Expr) : ShapeM UInt64 := do
+  if !e.hasMVar then return 29
+  unless ← ShapeM.tick do return 31
+  match e with
+  | .mvar id =>
+    if let some i := (← get).mvars[id]? then return mixHash 37 (hash i)
+    modify fun s => { s with mvars := s.mvars.insert id s.mvars.size }
+    let mctx ← read
+    if let some v := mctx.eAssignment.find? id then return mixHash 41 (← exprShape v)
+    if let some d := mctx.dAssignment.find? id then
+      return mixHash 43 (mixHash (hash d.fvars.size) (← exprShape (.mvar d.mvarIdPending)))
+    match mctx.findDecl? id with
+    | some decl =>
+      let kind : UInt64 := match decl.kind with
+        | .natural => 0
+        | .synthetic => 1
+        | .syntheticOpaque => 2
+      return mixHash 47 (mixHash kind (mixHash (hash (decl.depth == mctx.depth)) (← exprShape decl.type)))
+    | none => return 53
+  | .app f a => return mixHash 59 (mixHash (← exprShape f) (← exprShape a))
+  | .const _ us => return mixHash 61 (← us.foldlM (fun h u => return mixHash h (← levelShape u)) 3)
+  | .sort u => return mixHash 67 (← levelShape u)
+  | .forallE _ d b _ => return mixHash 71 (mixHash (← exprShape d) (← exprShape b))
+  | .lam _ d b _ => return mixHash 73 (mixHash (← exprShape d) (← exprShape b))
+  | .letE _ t v b _ => return mixHash 79 (mixHash (← exprShape t) (mixHash (← exprShape v) (← exprShape b)))
+  | .mdata _ b => return mixHash 83 (← exprShape b)
+  | .proj _ _ b => return mixHash 89 (← exprShape b)
+  | _ => return 29
+
+/--
+How the type of the subgoal `mvar` is made of metavariables in `mctx`: where they occur, which occurrences are of the
+same one and, through their assignments, delayed ones included, how the terms they stand for are made in turn; an
+unassigned one counts with its kind, whether it is of the current depth, and its type. A search for the subgoal reads
+the type as it is made: `tryResolve` unifies it with each candidate's, so `Add ?α` with `?α := Nat` takes 97
+heartbeats to unify with `Add Nat` where `Add Nat` takes 37, and the subgoals it poses are made after it. So what the
+search for a subgoal costs depends on its shape as well as on its key, and an outcome of an earlier search is charged
+what it cost only where it serves subgoals of the same shape (B259 F9). Like `outcomePrint`, the shape depends neither
+on free variables nor on universe parameters, which keys abstract, nor on which metavariables they are. Past its first
+512 nodes with metavariables, the walk reads no further: shapes that agree on those agree.
+-/
+private def subgoalShape (mctx : MetavarContext) (mvar : Expr) : UInt64 :=
+  match mvar with
+  | .mvar id => match mctx.findDecl? id with
+    | some decl => Id.run <| ((exprShape decl.type).run mctx).run' { fuel := 512 }
+    | none => 0
+  | _ => 0
+
+/-- Notes that the run was charged `charged` heartbeats for an outcome of an earlier search, of cost
+`cost`, used at `key` (see `SharingState.external`); `answered` when it answered `key`. -/
+private def noteCharge (key : Expr) (cost : SharedCost) (charged : Nat) (answered : Bool) : SynthShareM Unit := do
+  let some ref ← read | return
+  withoutHeartbeatsIO <| ref.modify fun ss => { ss with
+    external := ss.external.insert key ((ss.external.getD key #[]).push cost)
+    answered := if answered then ss.answered.insert key else ss.answered
+    attributed := ss.attributed + charged
+    charged := ss.charged + charged }
 
 private def newSubgoalCore (mctx : MetavarContext) (key : Expr) (mvar : Expr) (waiter : Waiter) : SynthShareM Unit := do
   let share? ← read
@@ -350,28 +491,58 @@ private def newSubgoalCore (mctx : MetavarContext) (key : Expr) (mvar : Expr) (w
     let owner := match waiter with
       | .consumerNode cNode => cNode.key
       | .root => key
-    -- A subgoal without metavariables whose search failed earlier in the same context, as a problem
-    -- of its own or as a subgoal of a failed search, fails again (see `knownOutcome?`). One that got
-    -- an answer needs no other, as instances are canonical (see `generate`).
-    if share?.isSome && !key.hasMVar then
-      let closed := !(← instantiateMVars (← inferType mvar)).hasMVar
-      match ← (← knownOutcomeRef.get) key closed (← readThe Context).maxResultSize with
-      | .failed classes? =>
+    -- A subgoal without metavariables whose search failed earlier in the same context, as a subgoal of a failed
+    -- search, fails again (see `knownOutcome?`). One that got an answer needs no other, as instances are canonical
+    -- (see `generate`). The problem itself (`.root`) is searched: Lean's cache missed it, so Lean searches it here,
+    -- and what earlier searches found for it as a subgoal cost what the search for a subgoal costs, which unifies the
+    -- subgoal's type as the search that posed it built it (B259 C9).
+    if let some ref := (if key.hasMVar || waiter.isRoot then none else share?) then
+      -- Looking for an outcome is not charged: the count is set back to where it was before the look, so that the
+      -- step costs what it costs in a search without a shared scope. Using one is charged as its search was
+      -- (`chargeFor`), from that count.
+      let start ← IO.getNumHeartbeats
+      let posed ← getMCtx
+      let closed := closedSubgoal posed mvar
+      -- Only outcomes of subgoals made as this one is serve it, and should it be searched, its outcome is kept as
+      -- this shape's (`shareOutcomes`, `rememberFailedSubgoals`).
+      let shape := subgoalShape posed mvar
+      ref.modify fun ss => { ss with keyShapes := ss.keyShapes.insert key shape }
+      let outcome ← (← knownOutcomeRef.get) ref key closed shape (← readThe Context).maxResultSize
+      IO.setNumHeartbeats start
+      match outcome with
+      | .failed classes? cost charged =>
+        Lean.Turbo.charge charged
+        noteCharge owner cost charged false
         noteRead owner classes?
         return ((), m!"no instances for {key} (known)")
-      | .answer answer classes =>
+      | .answer answer classes cost charged =>
+        Lean.Turbo.charge charged
+        noteCharge key cost charged true
         noteRead key (some classes)
         answerSubgoal key waiter answer
         return ((), m!"known answer for {key}")
       | .unknown => pure ()
+    let start ← IO.getNumHeartbeats
     let (className, node?) ← mkGeneratorNodeWithClass? key mvar
-    noteRead key (some #[className])
+    if let some ref := share? then
+      let spent := (← IO.getNumHeartbeats) - start
+      -- A subgoal without candidates is no entry `owner` depends on, so finding none is `owner`'s step.
+      let charged := if node?.isSome then key else owner
+      -- The search derives a problem without metavariables itself, once: an outcome of an earlier search that
+      -- depended on it is not charged for it again (`chargeFor`).
+      withoutHeartbeatsIO <| ref.modify fun ss => { ss with
+        keyHeartbeats := ss.keyHeartbeats.insert charged (ss.keyHeartbeats.getD charged 0 + spent)
+        attributed := ss.attributed + spent
+        chargedIds := if key.hasMVar then ss.chargedIds else ss.chargedIds.insert key.hash.toNat }
+    noteReadClass key className
     match node? with
     | none      =>
       -- No waiter is recorded for this entry, which keeps `owner` from depending on it.
-      noteRead owner (some #[className])
-      if emptyInstanceGoalsEnabled then
-        -- With no generator, this entry can never produce an answer or wake a waiter.
+      noteReadClass owner className
+      -- With no generator, this entry can never produce an answer or wake a waiter. Lean keeps no entry and
+      -- tries the subgoal again when it comes back, which a trace shows, so the entry is kept only while no
+      -- trace is on (B265).
+      if emptyInstanceGoalsEnabled && !(← getOptions).hasTrace then
         modify fun s => { s with tableEntries := s.tableEntries.insert key { waiters := #[] } }
       pure ((), m!"no instances for {key}")
     | some node =>
@@ -382,7 +553,7 @@ private def newSubgoalCore (mctx : MetavarContext) (key : Expr) (mvar : Expr) (w
          tableEntries   := s.tableEntries.insert key entry }
       if let some ref := share? then
         if !node.typeHasMVars then
-          ref.modify fun ss => { ss with closedKeys := ss.closedKeys.insert key }
+          withoutHeartbeatsIO <| ref.modify fun ss => { ss with closedKeys := ss.closedKeys.insert key }
       pure ((), m!"new goal {key}")
 
 /--
@@ -659,8 +830,7 @@ private def removeUnusedArguments? (mctx : MetavarContext) (mvar : Expr) : MetaM
 /-- Notes that `owner` ran into the entry of `key`, which has no candidates and keeps no waiters. -/
 private def noteCandidateless (owner key : Expr) : SynthShareM Unit := do
   let some ref ← read | return
-  let ss ← ref.get
-  noteRead owner ss.keyClasses[key]?
+  withoutHeartbeatsIO <| ref.modify fun ss => ss.noteRead owner ss.keyClasses[key]?
 
 private def consumeCore (cNode : ConsumerNode) : SynthShareM Unit := do
   /- Filter out subgoals that have already been assigned when solving typing constraints.
@@ -757,7 +927,8 @@ private def generateCore : SynthShareM Unit := do
     discard do withMCtx mctx do
       -- Allocate only for the attempted candidate, inside its saved context.
       -- Other candidates and branches must not inherit these metavariables.
-      let inst ← instantiateInstanceUniverses inst
+      -- While a trace is on, the node's candidates already have theirs (`mkGeneratorNodeWithClass?`).
+      let inst ← if (← getOptions).hasTrace then pure inst else instantiateInstanceUniverses inst
       withTraceNode `Meta.synthInstance.apply
         (fun _ => return m!"apply {inst.val} to {← instantiateMVars (← inferType mvar)}") do
       modifyTop fun gNode => { gNode with currInstanceIdx := idx }
@@ -823,10 +994,17 @@ the depth through a `synthPending` call. -/
 private def noteReads (key : Expr) (x : SynthShareM Unit) : SynthShareM Unit := do
   let some ref ← read | return ← x
   let count ← synthPendingCountRef.get
+  let attributed := (← ref.get).attributed
+  let start ← IO.getNumHeartbeats
   x
+  let spent := (← IO.getNumHeartbeats) - start
+  -- The step's heartbeats, but for those it counted for the keys it made generators for, are `key`'s.
+  withoutHeartbeatsIO <| ref.modify fun ss => { ss with
+    keyHeartbeats := ss.keyHeartbeats.insert key (ss.keyHeartbeats.getD key 0 + (spent - (ss.attributed - attributed))) }
   if count != (← synthPendingCountRef.get) then
-    ref.modify fun ss => { ss with depthKeys := ss.depthKeys.insert key }
-    noteRead key (← takeNestedReads)
+    withoutHeartbeatsIO do
+      let reads? ← takeNestedReads
+      ref.modify fun ss => { ss with depthKeys := ss.depthKeys.insert key }.noteRead key reads?
 
 private def stepCore : SynthShareM Bool := do
   checkSystem
@@ -935,6 +1113,100 @@ private def reusableOutcomes (s : State) (ss : SharingState) (deps : Std.HashMap
     | some reads => acc.push (k, none, reads)
     | none => acc
 
+/-- At most this many problems are listed in a `SharedCost`; the heartbeats of the others go to the
+first. -/
+private def sharedCostProblems : Nat := 256
+
+/-- The cost listing the problems of `own`, as (identity, heartbeats), then those of `external` not
+listed yet, at most `sharedCostProblems` of them. -/
+private def mergeCost (own : Array Nat) (external : Array SharedCost) : SharedCost := Id.run do
+  let mut members : Array Nat := #[]
+  let mut listed : Std.HashSet Nat := {}
+  for cost in #[{ members := own : SharedCost }] ++ external do
+    for i in [0:cost.members.size / 2] do
+      let id := cost.members[2 * i]!
+      let heartbeats := cost.members[2 * i + 1]!
+      if listed.contains id then continue
+      if members.size < 2 * sharedCostProblems then
+        listed := listed.insert id
+        members := members.push id |>.push heartbeats
+      else
+        members := members.modify 1 (· + heartbeats)
+  return { members }
+
+/-- What a run that uses the outcome of each of `roots` is charged (`SharedCost`): the root and the keys
+it depended on whose outcomes this search keeps (`kept`), which a run that searched them finds kept,
+each with the heartbeats of its own steps and of those of the keys reached from it that are not kept,
+and the costs of the outcomes of earlier searches that this search used for them. The keys reached are
+numbered once, so that the walk from each root reads arrays, not maps keyed by terms. -/
+private def sharedCosts (ss : SharingState) (deps : Std.HashMap Expr (Array Expr)) (kept : Std.HashSet Expr)
+    (roots : Array Expr) : Array SharedCost := Id.run do
+  -- The keys reached, numbered in the order found, with the numbers of the keys each depended on.
+  let mut index : Std.HashMap Expr Nat := {}
+  let mut keys : Array Expr := #[]
+  let mut rootIndex : Array Nat := #[]
+  for r in roots do
+    match index[r]? with
+    | some i => rootIndex := rootIndex.push i
+    | none =>
+      index := index.insert r keys.size
+      rootIndex := rootIndex.push keys.size
+      keys := keys.push r
+  let mut edges : Array (Array Nat) := #[]
+  let mut i := 0
+  while i < keys.size do
+    let k := keys[i]!
+    let mut out : Array Nat := #[]
+    -- The walk does not go past an answer of an earlier search.
+    unless ss.answered.contains k do
+      for d in deps.getD k #[] do
+        match index[d]? with
+        | some j => out := out.push j
+        | none =>
+          index := index.insert d keys.size
+          out := out.push keys.size
+          keys := keys.push d
+    edges := edges.push out
+    i := i + 1
+  let ids := keys.map (·.hash.toNat)
+  let heartbeats := keys.map (ss.keyHeartbeats.getD · 0)
+  let answered := keys.map ss.answered.contains
+  let isKept := keys.map kept.contains
+  let externals := keys.map (ss.external.getD · #[])
+  -- `visited[j] = n + 1` when the walk from the `n`-th root reached key `j`.
+  let mut visited : Array Nat := Array.replicate keys.size 0
+  let mut costs : Array SharedCost := #[]
+  for n in [0:rootIndex.size] do
+    let root := rootIndex[n]!
+    let mark := n + 1
+    -- The problems of this search, as (identity, heartbeats), and the costs it took in.
+    let mut own : Array Nat := #[]
+    let mut external : Array SharedCost := #[]
+    -- Each key with the position of the heartbeats in `own` that its steps count to.
+    let mut todo : Array Nat := #[root]
+    let mut owners : Array Nat := #[1]
+    while !todo.isEmpty do
+      let j := todo.back!
+      let owner := owners.back!
+      todo := todo.pop
+      owners := owners.pop
+      if visited[j]! == mark then continue
+      visited := visited.set! j mark
+      external := external ++ externals[j]!
+      -- An answer of an earlier search costs what that search did.
+      if answered[j]! then continue
+      let mut owner := owner
+      if j == root || isKept[j]! then
+        owner := own.size + 1
+        own := own.push ids[j]! |>.push heartbeats[j]!
+      else
+        own := own.modify owner (· + heartbeats[j]!)
+      for d in edges[j]! do
+        todo := todo.push d
+        owners := owners.push owner
+    costs := costs.push (mergeCost own external)
+  return costs
+
 /-- What `mainWithFailures` reports of a search. -/
 structure Outcome where
   result? : Option AbstractMVarsResult
@@ -942,10 +1214,21 @@ structure Outcome where
   the search stops (see `incompleteKeys`), whether the search succeeded, through another instance, or
   failed. -/
   failed : Array Expr
-  /-- See `reusableOutcomes`. -/
+  /-- See `reusableOutcomes`; the problem's own is not among them. -/
   reusable : Array (Expr × Option Answer × ReadSet)
   /-- What the search for the problem itself read. -/
   rootReads? : Option ReadSet
+  /-- In a shared search, what a run that uses the outcome of a key of `failed` or `reusable` is charged
+  (`sharedCost`). -/
+  costs : Std.HashMap Expr SharedCost := {}
+  /-- In a shared search, what a run that uses the answer to the problem is charged, but for the
+  heartbeats of the search's steps that no key counts (`attributed`). -/
+  rootCost : SharedCost := {}
+  /-- The heartbeats the keys of a shared search count, and those it was charged. -/
+  attributed : Nat := 0
+  /-- In a shared search, how the types of the subgoals were made when they were posed (`subgoalShape`): the outcome
+  of a key of `failed` or `reusable` serves only subgoals of its shape. -/
+  shapes : Std.HashMap Expr UInt64 := {}
   deriving Inhabited
 
 /-- Diagnostic: the outcomes claimed through sharing during the current search: the subgoal, the
@@ -979,27 +1262,44 @@ def mainWithFailures (type : Expr) (maxResultSize : Nat) : MetaM Outcome :=
      let key  ← mkTableKey type
      let action : SynthShareM Outcome := do
        noteReads key <| newSubgoalCore (← getMCtx) key mvar Waiter.root
-       -- A root answered by `knownOutcomeRef` leaves nothing for `synth` to step through.
-       let result? ← match (← getResult) with
-         | some result => pure (some result)
-         | none => synthCore
-       let s ← get
-       let incomplete := incompleteKeys s
-       let failed := s.tableEntries.fold (init := #[]) fun acc k e =>
-         if e.answers.isEmpty && !k.hasMVar && k != key && !incomplete.contains k then acc.push k else acc
-       let ss? ← (← read).mapM (·.get)
-       checkClaims s ss?
-       -- Without a shared scope nothing keeps what a search read.
-       let some ss := ss?
-         | return { result?, failed, reusable := #[], rootReads? := none }
-       let deps := dependencies s
-       return { result?, failed, reusable := reusableOutcomes s ss deps incomplete
-                rootReads? := readSet? ss deps key }
-     let saved ← claimedOutcomesRef.swap #[]
+       let result? ← synthCore
+       let finish : SynthShareM Outcome := do
+         -- Without a shared scope nothing keeps what a search read, nor its failed subgoals, which only the memos of
+         -- a run with a shared scope keep (`memoContext?`, `rememberFailedSubgoals`). Such a search claims no shared
+         -- outcomes either (`knownOutcome?`), so there is nothing to check (`checkClaims`).
+         let some ref ← read | return { result?, failed := #[], reusable := #[], rootReads? := none }
+         let s ← get
+         let incomplete := incompleteKeys s
+         let failed := s.tableEntries.fold (init := #[]) fun acc k e =>
+           if e.answers.isEmpty && !k.hasMVar && k != key && !incomplete.contains k then acc.push k else acc
+         let ss ← ref.get
+         checkClaims s (some ss)
+         let deps := dependencies s
+         let reusable := reusableOutcomes s ss deps incomplete
+         let kept := (failed ++ reusable.map (·.1)).foldl (init := ({} : Std.HashSet Expr)) (·.insert ·)
+         let keptKeys := kept.toArray
+         let all := sharedCosts ss deps kept (keptKeys.push key)
+         let costs := Id.run do
+           let mut costs : Std.HashMap Expr SharedCost := {}
+           for h : i in [0:keptKeys.size] do
+             costs := costs.insert keptKeys[i] all[i]!
+           return costs
+         let attributed := ss.keyHeartbeats.fold (init := ss.charged) fun n _ h => n + h
+         -- The problem's own outcome is not shared for subgoals (`shareOutcomes`), as the problem consults none
+         -- (`newSubgoalCore`): its key counts the step that posed it (`noteReads`), which for a subgoal its consumer
+         -- counts, and a subgoal's goal is an instance argument, whose assignment Lean checks further from v4.35.0
+         -- (`MVarId.markInstanceTyped`), so the search for a subgoal costs another amount.
+         return { result?, failed, reusable := reusable.filter (·.1 != key), rootReads? := readSet? ss deps key, costs
+                  rootCost := all.back!, attributed, shapes := ss.keyShapes }
+       -- How much a shared search's table holds depends on the outcomes earlier runs shared, so what it keeps of
+       -- itself is not charged, nor is the little a search without a shared scope keeps, which `lean`'s search does
+       -- not: a search costs the same with a shared scope and without one (`withoutHeartbeatsNoThrow`).
+       withoutHeartbeatsNoThrow finish
      let opts ← getOptions
-     let shares := synthInstance.sharedScope.get opts != 0
+     let shares := opts.natNeZero `synthInstance.sharedScope
      let run := do
-       let share? ← if shares then some <$> IO.mkRef ({} : SharingState) else pure none
+       -- What a shared search notes of itself is not charged (`noteRead`), nor is the state it notes it in.
+       let share? ← if shares then withoutHeartbeatsIO newSharingState else pure none
        tryCatchRuntimeEx
          ((action.run share?).run { maxResultSize := maxResultSize, maxHeartbeats := getMaxHeartbeats opts } |>.run' {})
          fun ex =>
@@ -1007,6 +1307,10 @@ def mainWithFailures (type : Expr) (maxResultSize : Nat) : MetaM Outcome :=
              throwError "failed to synthesize{indentExpr type}\n{ex.toMessageData}{useDiagnosticMsg}"
            else
              throw ex
+     -- Only a run that verifies shared outcomes claims any (`knownOutcome?`): another needs not keep the claims of
+     -- nested searches apart, nor pay for `try … finally`.
+     if verifyLog?.isNone then return ← run
+     let saved ← claimedOutcomesRef.swap #[]
      try run finally claimedOutcomesRef.set saved
 
 def main (type : Expr) (maxResultSize : Nat) : MetaM (Option AbstractMVarsResult) :=
@@ -1260,8 +1564,10 @@ private def applyCachedAbstractResult? (type : Expr) (kind : PreprocessKind) (ab
     -/
     -- A problem without metavariables has nothing to assign, and its answer was checked against
     -- this same type when it was synthesized; inferring the answer's type again would cost more
-    -- than the rest of the hit.
-    if kind matches .noMVars then return some abstResult.expr
+    -- than the rest of the hit. Lean unifies them again, which a trace shows, so the check is
+    -- skipped only while no trace is on (B264).
+    if kind matches .noMVars then
+      unless (← getOptions).hasTrace do return some abstResult.expr
     unless (← assignOutParams type abstResult.expr) do
       return none
     return some abstResult.expr
@@ -1324,8 +1630,8 @@ private structure SharedSlot where
   canonLevels : List Name := []
 
 private def sharedSlot? (key : SynthInstanceCacheKey) (maxResultSize : Nat) : MetaM (Option SharedSlot) := do
-  let id := synthInstance.sharedScope.get (← getOptions)
-  if id == 0 || key.type.hasMVar then return none
+  unless (← getOptions).natNeZero `synthInstance.sharedScope do return none
+  if key.type.hasMVar then return none
   let some scope ← sharedScope?
     | trace[Meta.synthInstance.shared] "unshared (guards): {key.type}"; return none
   let some (support, decls) ← sharedDecls? scope.env key
@@ -1361,9 +1667,10 @@ private def SharedSlot.findStored? (slot : SharedSlot) : BaseIO (Option SharedSy
       | some a => if a.depthFree then some a else none
       | none => none
 
-/-- The stored answer, with the support's free variables put back. -/
-private def SharedSlot.find? (slot : SharedSlot) : BaseIO (Option (Option AbstractMVarsResult)) := do
-  return (← slot.findStored?).map fun a => a.result?.map fun r => { r with expr := r.expr.instantiateRev slot.fvars }
+/-- The stored answer, with the support's free variables put back, and what a run that uses it is charged. -/
+private def SharedSlot.find? (slot : SharedSlot) : BaseIO (Option (Option AbstractMVarsResult × SharedCost)) := do
+  return (← slot.findStored?).map fun a =>
+    (a.result?.map fun r => { r with expr := r.expr.instantiateRev slot.fvars }, a.cost)
 
 /-- A full shard starts over: problems under binders keep arriving as long as runs do, and the closed
 ones are soon answered again. -/
@@ -1375,11 +1682,11 @@ private def SharedSlot.insert (slot : SharedSlot) (answer : SharedSynthInstanceA
 
 /-- Stores an answer with the support's free variables abstracted; one mentioning another free
 variable is the run's own. -/
-private def SharedSlot.store (slot : SharedSlot) (value : Option AbstractMVarsResult) (depthFree : Bool) :
-    BaseIO Unit := do
+private def SharedSlot.store (slot : SharedSlot) (value : Option AbstractMVarsResult) (depthFree : Bool)
+    (cost : SharedCost) : BaseIO Unit := do
   let value := value.map fun r => { r with expr := r.expr.abstract slot.fvars }
   if value.any (·.expr.hasFVar) then return
-  slot.insert { result? := value, depthFree }
+  slot.insert { result? := value, depthFree, cost }
 
 private builtin_initialize sharedOutcomesEnabled : Bool ←
   return (← IO.getEnv "LEANER_DISABLE_SHARED_OUTCOMES") != some "1"
@@ -1454,14 +1761,15 @@ private def SharedSlot.stored? (slot : SharedSlot) (answer? : Option SynthInstan
     else some { result? := some result, depthFree := true, subgoal? := some (type, a.size) }
 
 /-- The slot of an outcome of the problem of `base`, the problem's slot under no local instances, that
-read the local instances of `classes`: the run's instances of these classes tell it apart, among
-outcomes that read the same classes. The class set belongs to the key: other outcomes of the problem,
-which read more classes, may agree on these instances and not apply. -/
+read the local instances of `classes`, for a subgoal made as `shape` tells (`subgoalShape`): the run's instances of
+these classes tell it apart, among outcomes that read the same classes. The class set belongs to the key: other
+outcomes of the problem, which read more classes, may agree on these instances and not apply. The shape does too: the
+outcome holds for the subgoal however it is made, but what its search cost does not. -/
 private def outcomeSlot? (scope : SharedSynthInstanceScope) (base : SharedSlot) (type : Expr) (classes : Array Name)
-    (maxResultSize : Nat) : MetaM (Option SharedSlot) := do
+    (shape : UInt64) (maxResultSize : Nat) : MetaM (Option SharedSlot) := do
   let relevant := (← getLocalInstances).filter fun li => (classes.binSearch li.className Name.quickLt).isSome
   let slot? ← if relevant.isEmpty then pure (some base) else relevantSlot? scope type relevant maxResultSize
-  return slot?.map (·.tagged scope `_relevant (hash classes))
+  return slot?.map (·.tagged scope `_relevant (mixHash (hash classes) shape))
 
 /-- A hash of a problem that does not depend on its free variables and universe parameters, which keys
 abstract: problems with equal keys have equal prints. -/
@@ -1476,21 +1784,26 @@ private def outcomePrint (type : Expr) : UInt64 :=
 the key, which takes far longer. Past the bound, new outcomes just are not found. -/
 private builtin_initialize outcomePrintsRef : IO.Ref (Std.HashSet UInt64) ← IO.mkRef {}
 
-/-- Shares what searches found under the local instances of the classes they read. -/
+/-- Shares what searches found under the local instances of the classes they read, for subgoals made as each was
+(`shapes`). -/
 private def shareOutcomes (outcomes : Array (Expr × Option SynthInstance.Answer × SynthInstance.ReadSet))
-    (maxResultSize : Nat) : MetaM Unit := do
+    (costs : Std.HashMap Expr SharedCost) (shapes : Std.HashMap Expr UInt64) (maxResultSize : Nat) : MetaM Unit :=
+    withoutHeartbeats do
   unless sharedOutcomesEnabled do return
   let some scope ← sharedScope? | return
   for (type, answer?, reads) in outcomes do
+    let some shape := shapes[type]? | continue
     let some base ← relevantSlot? scope type #[] maxResultSize | continue
-    let some slot ← outcomeSlot? scope base type reads.classes maxResultSize | continue
+    let some slot ← outcomeSlot? scope base type reads.classes shape maxResultSize | continue
     let some stored := slot.stored? answer? | continue
-    slot.insert { stored with classSets := #[reads.classes], depthFree := reads.depthFree }
+    slot.insert { stored with classSets := #[reads.classes], depthFree := reads.depthFree
+                              cost := costs.getD type {} }
     outcomePrintsRef.modify fun prints => if prints.size < 1048576 then prints.insert (outcomePrint type) else prints
     (base.tagged scope `_classSets 0).addClassSet reads.classes
 
-/-- The outcome of `type` shared under the run's local instances of the classes it read. -/
-private def sharedOutcome? (type : Expr) (maxResultSize : Nat) :
+/-- The outcome of `type` shared under the run's local instances of the classes it read, for a subgoal made as
+`shape` tells. -/
+private def sharedOutcome? (type : Expr) (shape : UInt64) (maxResultSize : Nat) :
     MetaM (Option (SharedSlot × SharedSynthInstanceAnswer × Array Name)) := do
   unless sharedOutcomesEnabled do return none
   unless (← outcomePrintsRef.get).contains (outcomePrint type) do return none
@@ -1499,7 +1812,7 @@ private def sharedOutcome? (type : Expr) (maxResultSize : Nat) :
   let index := base.tagged scope `_classSets 0
   let some entry := (← index.shard.get).2.find? { index.key with synthPendingDepth := 0 } | return none
   for classes in entry.classSets do
-    let some slot ← outcomeSlot? scope base type classes maxResultSize | continue
+    let some slot ← outcomeSlot? scope base type classes shape maxResultSize | continue
     if let some a ← slot.findStored? then
       if a.classSets == #[classes] then return some (slot, a, classes)
   return none
@@ -1523,12 +1836,11 @@ private def cacheValue (kind : PreprocessKind) (abstResult? : Option AbstractMVa
     return { expr := ← result?, paramNames := #[], mvars := #[] }
   return abstResult
 
-/-- Records the answer to a problem in the run's cache and, for a shareable problem, its scope. -/
+/-- Records the answer to a problem in the run's cache. (For a shareable problem, the caller stores it in the scope.) -/
 private def cacheResult (cacheKey : SynthInstanceCacheKey) (kind : PreprocessKind) (abstResult? : Option AbstractMVarsResult)
-    (result? : Option Expr) (shared? : Option SharedSlot) (depthFree : Bool) : MetaM Unit := do
+    (result? : Option Expr) : MetaM Unit := do
   let value := cacheValue kind abstResult? result?
   modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert cacheKey value }
-  if let some slot := shared? then slot.store value depthFree
 
 /--
 The number under which a run keeps what it remembers beyond Lean's own cache: that a subgoal of an
@@ -1540,98 +1852,238 @@ depth, whatever the context it was posed in. A search also depends on the reduct
 inherits (see `SharedSynthInstanceKey.configKey`): a `let` variable unfolds under `Config.zetaDelta`
 only (`whnfEasyCases`), which `simp` turns off and `inferType` back on, so a problem that mentions
 one has instances in one context and none in the other. A failure remembered for a subgoal in the
-first would answer the problem posed in the second, which Lean searches. The number tells these
+first would answer the subgoal posed in the second, which Lean searches. The number tells these
 settings, the options and the size limit apart, and nothing is remembered in the modes a shared
-scope does not serve either (`sharedScope?`), where what unfolds has no key. Outside a shared scope
-a run is to answer as Lean does in every case, also where a local declaration changed under the same
-free variable or a metavariable in the type of one was assigned since: it remembers nothing more.
+scope does not serve either (`sharedScope?`), where what unfolds has no key. What is remembered
+holds only under the local declarations it was made under (`memoDecls?`). Outside a shared scope a
+run remembers nothing more.
 -/
 private def memoContext? (maxResultSize : Nat) : MetaM (Option UInt64) := do
   let opts ← getOptions
-  if synthInstance.sharedScope.get opts == 0 then return none
+  unless opts.natNeZero `synthInstance.sharedScope do return none
+  -- A remembered failure skips the search that a trace or diagnostics report on, as a shared answer
+  -- does (`sharedScope?`): such a run searches again where Lean does.
+  if opts.hasTrace || (← isDiagnosticsEnabled) then return none
   let ctx ← read
   if ctx.trackZetaDelta || !ctx.zetaDeltaSet.isEmpty || ctx.hasCustomCanUnfoldPredicate then return none
-  let options := stateAddr (← sharedCacheOptions opts).value
+  -- The options' number, not their address: what is keyed by it is then the same in every run of the same requests.
+  let options := (← sharedCacheOptionsNumbered opts).2
   return some <| mixHash ctx.configKey <| mixHash (hash maxResultSize) options.toUInt64
+
+/--
+The local declarations that a search for the problem of the memo key `key` (`noInstanceKey`,
+`stuckProblemKey?`) can read, as one term: those of the problem's free variables and of its local
+instances and, transitively, those of the free variables of their types and values, instantiated and
+abstracted over their support in a canonical order (`sharedSupport?`, as a shared answer's key holds
+them), with their kinds; `none` when one of them mentions a metavariable. A search reads them: it
+unifies a subgoal with a local instance, infers the type of a free variable, checks the type of an
+assignment. Lean keys its cache by the local instances' free variables only, and searches every problem
+its cache misses. So what a run remembers beyond that cache answers a problem only under the
+declarations it was made under, which can change while the free variables stay: a metavariable in one
+of them is assigned (where it was unassigned, the search could even get stuck on it or fail), an
+assignment is undone by backtracking (`SavedState.restore` keeps the cache), or a declaration is
+replaced under the same free variable (`MVarId.replaceLocalDeclDefEq`, as `delta … at h` does). The
+free variables `_tc.i` of a table key stand for the search's own metavariables and declare nothing.
+-/
+private def memoDecls? (key : SynthInstanceCacheKey) : MetaM (Option Expr) := do
+  let seeds := (fvarsOf key.type #[]).filter fun f => f.name != `__wild__ && !isTableKeyName f.name
+  let seeds := key.localInsts.foldl (fun acc li => fvarsOf li.fvar acc) seeds
+  let some (_, decls) ← sharedSupport? seeds | return none
+  return some <| decls.foldl (init := mkConst `_decls) fun acc d =>
+    let kind := match d.kind with
+      | .default => 0
+      | .implDetail => 1
+      | .auxDecl => 2
+    mkApp3 acc d.type (d.value?.elim (mkConst `_noValue) (mkApp (mkConst `_value) ·)) (mkRawNatLit kind)
+
+/-- The value the run's cache holds under the memo key `key` (`noInstanceKey`, `stuckProblemKey?`), if it was made
+under the declarations the search can read now (`memoDecls?`). -/
+private def findMemo? (key : SynthInstanceCacheKey) : MetaM (Option AbstractMVarsResult) := do
+  let some (some value) := (← get).cache.synthInstance.find? key | return none
+  let some decls ← memoDecls? key | return none
+  -- `Expr.equal` also compares binder annotations, which a search reads: an instance-implicit argument is a subgoal.
+  match value.expr with
+  | .app _ made => return if made.equal decls then some value else none
+  | _ => return none
+
+/-- Keeps `value decls` under the memo key `key` in the run's cache, where `decls` are the declarations the search
+can read now (`memoDecls?`); nothing where one of them mentions a metavariable. -/
+private def rememberMemo (key : SynthInstanceCacheKey) (value : Expr → AbstractMVarsResult) : MetaM Unit := do
+  let some decls ← memoDecls? key | return
+  modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert key (some (value decls)) }
+
+/-- What a search reads of the metavariables that `abstractMVars` keeps as they are in the abstracted problem `e`,
+those of lower depths, beyond their identity: their instantiated types, which assignments change while the problem
+stays the same term, with those of the metavariables they mention; and, where a universe metavariable stays, the
+depth from which the search may assign universe metavariables, which it keeps from its caller
+(`withNewMCtxDepth (allowLevelAssignments := true)`), so that it assigns one of a lower depth for some callers
+only. `none` when one of them is not `plain` (`stuckProblemKey?`). -/
+private def lowerDepthReads? (e : Expr) (plain : MVarId → MetaM Bool) : MetaM (Option Expr) := do
+  unless e.hasMVar do return some (mkConst `_noLowerMVars)
+  let mut todo ← getMVars e
+  let mut seen : Std.HashSet MVarId := {}
+  let mut types : Array Expr := #[]
+  while !todo.isEmpty do
+    let m := todo.back!
+    todo := todo.pop
+    if seen.contains m then continue
+    seen := seen.insert m
+    unless ← plain m do return none
+    let type ← instantiateMVars (← m.getDecl).type
+    types := types.push type
+    todo := todo ++ (← getMVars type)
+  let levels := e.hasLevelMVar || types.any (·.hasLevelMVar)
+  let assignDepth := (← getMCtx).levelAssignDepth
+  let depth := if levels then assignDepth else 0
+  return some (mkApp2 (mkConst `_lowerMVars) (mkRawNatLit depth) (mkAppN (mkConst `_types) types))
 
 /--
 The key under which the run's cache remembers that a problem with metavariables failed or got stuck:
 the problem abstracted over its metavariables and universe metavariables, under a marker head with
-the context's number (`memoContext?`). The search cannot assign a metavariable of an outer depth, so
-it treats every one alike and its outcome is the same for any metavariables of the same types;
-`apply` poses such a problem, an instance argument the conclusion leaves undetermined, for every
-lemma it tries. `none` when a metavariable is not plainly an undetermined natural one of the current
-context, or when the run remembers nothing here.
+the context's number (`memoContext?`). The search cannot assign a metavariable of an outer depth, and
+what it does with one of the current depth depends on its kind, its context and its local instances
+(`synthPending`, `checkAssignment`), so its outcome is the same for any metavariables of the same types
+that are undetermined natural ones of the current context with its local instances; `apply` poses
+such a problem, an instance argument the conclusion leaves undetermined, for every lemma it tries,
+while the local declarations the search can read are the same (`memoDecls?`). `none` when a
+metavariable of the problem, or one in the type of one (`abstractMVars` abstracts those too), is not
+such a one, or when the run remembers nothing here. `abstractMVars` abstracts the metavariables of the current
+depth only: the key keeps the others as they are, with what the search reads of them (`lowerDepthReads?`).
 -/
 private def stuckProblemKey? (type : Expr) (localInsts : LocalInstances) (maxResultSize : Nat) :
     MetaM (Option SynthInstanceCacheKey) := do
   let some memo ← memoContext? maxResultSize | return none
   let lctx := stateAddr (← getLCtx)
-  for m in ← getMVars type do
+  let plain (m : MVarId) : MetaM Bool := do
     let d ← m.getDecl
-    unless d.kind matches .natural do return none
-    if stateAddr d.lctx != lctx then return none
-    if (← getDelayedMVarAssignment? m).isSome then return none
+    return d.kind matches .natural && stateAddr d.lctx == lctx && (← getDelayedMVarAssignment? m).isNone
+  for m in ← getMVars type do
+    unless ← plain m do return none
+  -- The names `abstractMVars` draws are bound inside the key, so a run draws no more names than Lean's. It
+  -- instantiates the metavariables' types too, and the context in which that compresses chains of assignments is
+  -- dropped: Lean's own later work would read the chains cheaper than without it (`instantiateDeclExpr`).
+  let ngen ← getNGen
+  let mctx ← getMCtx
   let a ← abstractMVars type
-  let type := mkApp2 (mkConst `_stuckProblem) (mkRawNatLit memo.toNat) a.expr
+  let lower? ← lowerDepthReads? a.expr plain
+  setNGen ngen
+  setMCtx mctx
+  let some lower := lower? | return none
+  for e in a.mvars do
+    let m := e.mvarId!
+    unless ← plain m do return none
+    let insts := (← m.getDecl).localInstances
+    if stateAddr insts != stateAddr localInsts && insts != localInsts then return none
+  -- `a.expr` binds the abstracted metavariables with their types, and `lower` holds the others': their free variables
+  -- count too (`memoDecls?`).
+  let type := mkApp3 (mkConst `_stuckProblem) (mkRawNatLit memo.toNat) a.expr lower
   return some { localInsts, type, synthPendingDepth := (← read).synthPendingDepth }
 
-/-- The cache value standing for a stuck search. -/
-private def stuckMarker : AbstractMVarsResult :=
-  { paramNames := #[], mvars := #[], expr := mkConst `_stuckProblem }
+/-- The cache value under a `stuckProblemKey?`: whether the search got stuck or failed, under the declarations
+`decls` (`memoDecls?`), and the heartbeats it took, which a run is charged when the value answers a problem alike:
+Lean's cache keys a problem with its own metavariables, so Lean searches that problem again. -/
+private def stuckValue (stuck : Bool) (heartbeats : Nat) (decls : Expr) : AbstractMVarsResult :=
+  { paramNames := #[], mvars := #[mkRawNatLit heartbeats],
+    expr := mkApp (mkConst (if stuck then `_stuckProblem else `_failedProblem)) decls }
 
-private def rememberStuckProblem (key? : Option SynthInstanceCacheKey) (stuck : Bool) : MetaM Unit := do
+private def rememberStuckProblem (key? : Option SynthInstanceCacheKey) (stuck : Bool) (heartbeats : Nat) :
+    MetaM Unit := do
   let some key := key? | return
-  let value := if stuck then some stuckMarker else none
-  modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert key value }
+  rememberMemo key (stuckValue stuck heartbeats)
 
 /-- Using what a search found under a depth limit makes the current search depend on its depth too. -/
 private def noteDepthRead (a : SharedSynthInstanceAnswer) : BaseIO Unit := do
   unless a.depthFree do SynthInstance.synthPendingCountRef.modify (· + 1)
 
 /-- The key under which a run in the context numbered `memo` (`memoContext?`) remembers that the problem
-of `key` has no instance: it failed as a problem of its own, or as a subgoal of an exhausted search.
-The key of the problem itself is Lean's, which holds what Lean's cache would. -/
-private def noInstanceKey (memo : UInt64) (key : SynthInstanceCacheKey) : SynthInstanceCacheKey :=
-  { key with type := mkApp2 (mkConst `_noInstance) (mkRawNatLit memo.toNat) key.type }
+of `key` has no instance as a subgoal made as `shape` tells (`subgoalShape`): it failed as such a subgoal of an
+exhausted search (`rememberFailedSubgoals`). The key of the problem itself is Lean's, which holds what Lean's cache
+would. -/
+private def noInstanceKey (memo : UInt64) (shape : UInt64) (key : SynthInstanceCacheKey) : SynthInstanceCacheKey :=
+  { key with type := mkApp3 (mkConst `_noInstance) (mkRawNatLit memo.toNat) key.type (mkRawNatLit shape.toNat) }
+
+/-- The cache value under `noInstanceKey`: the failure, under the declarations `decls` (`memoDecls?`), and its
+cost, which a run that the failure answers is charged (`chargeFor`), as Lean would search for it again. -/
+private def failureValue (cost : SharedCost) (decls : Expr) : AbstractMVarsResult :=
+  { paramNames := #[], mvars := cost.members.map mkRawNatLit, expr := mkApp (mkConst `_noInstance) decls }
+
+/-- The cost a `failureValue` keeps; `none` for any other value. -/
+private def failureCost? (r : AbstractMVarsResult) : Option SharedCost := do
+  unless r.expr.isAppOf `_noInstance do none
+  return { members := r.mvars.map (·.rawNatLit?.getD 0) }
+
+/-- The heartbeats a run is charged for an outcome or answer of another search, of cost `cost`. Lean derives a
+problem once per search, in its table, and keeps nothing of a search but the outcome of the problem it was for,
+under its local instances and depth. So within a search (`ss?`), the problems it has not searched itself or been
+charged for (`SharingState.chargedIds`), which it now has; at the top level, where Lean's own cache missed, every
+problem. The caller adds them (`Lean.Turbo.charge`); finding them is not charged. -/
+private def chargeFor (ss? : Option (IO.Ref SynthInstance.SharingState)) (cost : SharedCost) : BaseIO Nat :=
+    withoutHeartbeatsIO do
+  let members := cost.members
+  let some ref := ss?
+    | return (List.range (members.size / 2)).foldl (fun n i => n + members[2 * i + 1]!) 0
+  ref.modifyGet fun ss => Id.run do
+    let mut ids := ss.chargedIds
+    let mut charged := 0
+    for i in [0:members.size / 2] do
+      let id := members[2 * i]!
+      unless ids.contains id do
+        charged := charged + members[2 * i + 1]!
+        ids := ids.insert id
+    return (charged, { ss with chargedIds := ids })
+
+/-- `cost` with `heartbeats` more for its first problem. -/
+private def SharedCost.addFirst (cost : SharedCost) (heartbeats : Nat) : SharedCost :=
+  if cost.members.size < 2 then cost else { members := cost.members.modify 1 (· + heartbeats) }
 
 /-- Whether the run remembers, or its shared scope holds, a failure for the problem `type` at the
-current depth and all local instances, in the current context (`memoContext?`). The subgoal is keyed
-as `preprocess` keys a problem of its own, which for a class application is the application itself. -/
-private def knownExactFailure? (type : Expr) (maxResultSize : Nat) : MetaM Bool := do
-  let some memo ← memoContext? maxResultSize | return false
+current depth and all local instances, in the current context (`memoContext?`), for a subgoal made as `shape` tells,
+with the heartbeats to charge for it. The subgoal is keyed as `preprocess` keys a problem of its own, which for a
+class application is the application itself. -/
+private def knownExactFailure? (ss : IO.Ref SynthInstance.SharingState) (type : Expr) (shape : UInt64)
+    (maxResultSize : Nat) : MetaM (Option (SharedCost × Nat)) := do
+  -- Using the failure is charged as its search was (`chargeFor`), whether the run's cache remembers it from an
+  -- earlier search or the scope holds it: Lean searches for it again in this search.
+  let some memo ← memoContext? maxResultSize | return none
   let cacheKey : SynthInstanceCacheKey :=
     { localInsts := ← getLocalInstances, type, synthPendingDepth := (← read).synthPendingDepth }
-  if (← get).cache.synthInstance.contains (noInstanceKey memo cacheKey) then return true
-  if sharedOutcomesEnabled then return false
-  let some slot ← sharedSlot? cacheKey maxResultSize | return false
-  let some a ← slot.findStored? | return false
-  unless a.result?.isNone do return false
-  modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert (noInstanceKey memo cacheKey) none }
+  if let some value ← findMemo? (noInstanceKey memo shape cacheKey) then
+    let some cost := failureCost? value | return none
+    return some (cost, ← chargeFor (some ss) cost)
+  if sharedOutcomesEnabled then return none
+  let some slot ← sharedSlot? cacheKey maxResultSize | return none
+  let some a ← slot.findStored? | return none
+  unless a.result?.isNone do return none
+  rememberMemo (noInstanceKey memo shape cacheKey) (failureValue a.cost)
   noteDepthRead a
-  return true
+  return some (a.cost, ← chargeFor (some ss) a.cost)
 
-/-- What earlier searches found for the subgoal `type`. An outcome shared under the local instances it
-read comes first, as it tells what it read; an answer serves only a `closed` subgoal, which needs just
-one as instances are canonical. With `LEANER_VERIFY_SHARED_OUTCOMES` the outcome is only noted, for
-the search to verify (`checkClaims`). -/
-private def knownOutcome? (type : Expr) (closed : Bool) (maxResultSize : Nat) : MetaM SynthInstance.KnownOutcome := do
+/-- What earlier searches found for the subgoal `type`, made as `shape` tells (`subgoalShape`), with the heartbeats
+to charge for it, as its search cost (`chargeFor`): outcomes found for subgoals of the same shape only, whose searches
+cost what this one's would. An outcome shared under the local instances it read comes first, as it tells what it read;
+an answer serves only a `closed` subgoal, which needs just one as instances are canonical. With
+`LEANER_VERIFY_SHARED_OUTCOMES` the outcome is only noted, for the search to verify (`checkClaims`). The caller
+(`newSubgoalCore`) does not charge the look, and charges the heartbeats. -/
+private def knownOutcome? (ss : IO.Ref SynthInstance.SharingState) (type : Expr) (closed : Bool) (shape : UInt64)
+    (maxResultSize : Nat) : MetaM SynthInstance.KnownOutcome := do
   let exact : MetaM SynthInstance.KnownOutcome := do
-    return if ← knownExactFailure? type maxResultSize then .failed none else .unknown
-  let some (slot, a, classes) ← sharedOutcome? type maxResultSize | exact
+    return match ← knownExactFailure? ss type shape maxResultSize with
+      | some (cost, charged) => .failed none cost charged
+      | none => .unknown
+  let some (slot, a, classes) ← sharedOutcome? type shape maxResultSize | exact
   if a.result?.isSome then
     let useAnswer := closed && backward.synthInstance.canonInstances.get (← getOptions)
-    let some answer := (if useAnswer then slot.subgoalAnswer? a else none) | return ← exact
+    let some answer := if useAnswer then slot.subgoalAnswer? a else none | return ← exact
     if SynthInstance.verifyLog?.isSome then
       SynthInstance.claimedOutcomesRef.modify (·.push (type, classes, some answer.result.expr))
       return .unknown
     noteDepthRead a
-    return .answer answer classes
+    return .answer answer classes a.cost (← chargeFor (some ss) a.cost)
   if SynthInstance.verifyLog?.isSome then
     SynthInstance.claimedOutcomesRef.modify (·.push (type, classes, none))
     return .unknown
   noteDepthRead a
-  return .failed (some classes)
+  return .failed (some classes) a.cost (← chargeFor (some ss) a.cost)
 
 builtin_initialize do SynthInstance.knownOutcomeRef.set knownOutcome?
 
@@ -1652,18 +2104,51 @@ private def cachedReads? (key : SynthInstanceCacheKey) : MetaM (Option (Array Na
     | _ => none
 
 /-- Records the failures of the closed subgoals an exhausted search leaves without an answer, for the
-current context (`memoContext?`): in the run's cache and, unless outcomes are shared by what they
-read, in its scope. -/
-private def rememberFailedSubgoals (failed : Array Expr) (maxResultSize : Nat) (depthFree : Bool) : MetaM Unit := do
+current context (`memoContext?`): in the run's cache, for subgoals made as each was (`shapes`), under the local
+declarations the search can read (`memoDecls?`, none of which may mention a metavariable), and, unless outcomes are
+shared by what they read, in its scope. -/
+private def rememberFailedSubgoals (failed : Array Expr) (costs : Std.HashMap Expr SharedCost)
+    (shapes : Std.HashMap Expr UInt64) (maxResultSize : Nat) (depthFree : Bool) : MetaM Unit := withoutHeartbeats do
   let some memo ← memoContext? maxResultSize | return
   let localInsts ← getLocalInstances
   for type in failed do
+    let some shape := shapes[type]? | continue
     let cacheKey : SynthInstanceCacheKey := { localInsts, type, synthPendingDepth := (← read).synthPendingDepth }
-    let key := noInstanceKey memo cacheKey
-    if (← get).cache.synthInstance.contains key then continue
-    modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert key none }
+    let key := noInstanceKey memo shape cacheKey
+    let some decls ← memoDecls? key | continue
+    -- A failure kept under other declarations does not answer now (`findMemo?`): this one replaces it.
+    if let some (some value) := (← get).cache.synthInstance.find? key then
+      if let .app _ made := value.expr then
+        if made.equal decls then continue
+    let cost := costs.getD type {}
+    -- Kept with what its search cost, which a run that the failure answers is charged (`failureValue`).
+    unless cost.members.isEmpty do
+      modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert key (some (failureValue cost decls)) }
     if sharedOutcomesEnabled then continue
-    if let some slot ← sharedSlot? cacheKey maxResultSize then slot.store none depthFree
+    if let some slot ← sharedSlot? cacheKey maxResultSize then slot.store none depthFree cost
+
+/--
+Keeps what the search for the problem of `cacheKey`, which took `heartbeats`, found for later searches: for a
+shareable problem (`shared?`), its answer in the scope; in the run's memo, the failures of closed subgoals; and the
+outcomes and reads that shared outcomes are made of. With them, what a run that uses the answer is charged: the
+search's cost, in which the heartbeats of the steps no key counts, such as applying the answer, are the problem's own.
+A failure of the problem itself is not remembered for subgoals (`knownExactFailure?`): its cost is that of a search for
+the problem posed on its own, with the steps of posing it, and not that of the search for a subgoal, which unifies the
+subgoal's type as the search that posed it built it, so that a search that ran into the problem as a subgoal was
+charged more than Lean's search for that subgoal costs. Lean's cache keeps the failure for the problem. A search
+without a shared scope keeps none of this. The caller does not charge it (`withoutHeartbeatsNoThrow`): `noinline`, so
+that the compiler computes the cost in the call, not before it.
+-/
+@[noinline] private def keepOutcome (cacheKey : SynthInstanceCacheKey) (kind : PreprocessKind)
+    (outcome : SynthInstance.Outcome) (result? : Option Expr) (heartbeats : Nat) (shared? : Option SharedSlot)
+    (depthFree : Bool) (maxResultSize : Nat) : MetaM Unit := do
+  let rootCost := if outcome.rootCost.members.isEmpty then { members := #[cacheKey.type.hash.toNat, heartbeats] }
+    else outcome.rootCost.addFirst (heartbeats - outcome.attributed)
+  if let some slot := shared? then
+    withoutHeartbeatsIO <| slot.store (cacheValue kind outcome.result? result?) depthFree rootCost
+  rememberFailedSubgoals outcome.failed outcome.costs outcome.shapes maxResultSize depthFree
+  shareOutcomes outcome.reusable outcome.costs outcome.shapes maxResultSize
+  rememberReads cacheKey outcome.rootReads?
 
 private def synthInstanceCoreAux? (type : Expr) (maxResultSize? : Option Nat) (nested : Bool) : MetaM (Option Expr) := do
   let report (reads? : Option (Array Name)) : BaseIO Unit :=
@@ -1682,18 +2167,27 @@ private def synthInstanceCoreAux? (type : Expr) (maxResultSize? : Option Nat) (n
     match (← get).cache.synthInstance.find? cacheKey with
     | some abstResult? =>
       trace[Meta.synthInstance.cache] "cached: {type}"
-      report (← cachedReads? cacheKey)
+      withoutHeartbeatsNoThrow do report (← cachedReads? cacheKey)
       let result? ← applyCachedAbstractResult? type kind abstResult?
       trace[Meta.synthInstance] "result {result?} (cached)"
       return result?
     | none =>
-      let shared? ← sharedSlot? cacheKey maxResultSize
+      /- What the scope holds depends on what the runs before shared, so finding, keeping and noting what
+      it holds is not charged, and an answer of another run is charged as its search was, applying it
+      included, in full: Lean's own cache missed, so Lean would search now (`chargeFor`). A run's heartbeats
+      are those of the searches it would make alone (`withoutHeartbeats`). The lookups cannot throw, and cost
+      nothing (`withoutHeartbeatsNoThrow`), so a search costs the same with a shared scope and without one. -/
+      let shared? ← withoutHeartbeatsNoThrow (sharedSlot? cacheKey maxResultSize)
       if let some slot := shared? then
-        if let some abstResult? ← slot.find? then
+        if let some (abstResult?, cost) ← withoutHeartbeatsIO slot.find? then
           trace[Meta.synthInstance.cache] "shared: {type}"
-          report none
+          let charged ← withoutHeartbeatsNoThrow do
+            report none
+            -- Lean's own cache missed, so Lean searches now, with a new table: every problem is charged.
+            chargeFor none cost
+          Lean.Turbo.charge charged
           modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert cacheKey abstResult? }
-          let result? ← applyCachedAbstractResult? type kind abstResult?
+          let result? ← withoutHeartbeats (applyCachedAbstractResult? type kind abstResult?)
           trace[Meta.synthInstance] "result {result?} (shared)"
           return result?
       trace[Meta.synthInstance.cache] "new: {type}"
@@ -1701,23 +2195,24 @@ private def synthInstanceCoreAux? (type : Expr) (maxResultSize? : Option Nat) (n
         trace[Meta.synthInstance.shared] "new: {type} depth {(← read).synthPendingDepth} insts {localInsts.size} support {slot.fvars}"
       else if !type.hasMVar then
         trace[Meta.synthInstance.shared] "new unshared: {type} depth {(← read).synthPendingDepth} insts {localInsts.size}"
-      let memo? ← memoContext? maxResultSize
-      if let some memo := memo? then
-        if (← get).cache.synthInstance.contains (noInstanceKey memo cacheKey) then
-          trace[Meta.synthInstance] "result none (failed as a subgoal)"
-          report none
-          modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert cacheKey none }
-          return none
-      let stuckKey? ← if kind matches .noMVars then pure none else stuckProblemKey? type localInsts maxResultSize
+      -- A failure the run remembers for a subgoal (`knownExactFailure?`) does not answer the problem: its cost is that
+      -- of a subgoal's search, which unifies the subgoal's type as the search that posed it built it, and not that of
+      -- the search Lean makes here, as its cache missed.
+      let stuckKey? ← if kind matches .noMVars then pure none
+        else withoutHeartbeatsNoThrow (stuckProblemKey? type localInsts maxResultSize)
       if let some stuckKey := stuckKey? then
-        if let some value := (← get).cache.synthInstance.find? stuckKey then
-          trace[Meta.synthInstance] "result none (a problem alike failed{if value.isSome then " stuck" else ""})"
-          report none
-          if value.isSome then Meta.throwIsDefEqStuck
+        if let some value ← withoutHeartbeatsNoThrow (findMemo? stuckKey) then
+          let stuck := value.expr.isAppOf `_stuckProblem
+          trace[Meta.synthInstance] "result none (a problem alike failed{if stuck then " stuck" else ""})"
+          withoutHeartbeatsIO (report none)
+          -- Lean searches this problem again: the run is charged what the search for the one alike took.
+          Lean.Turbo.charge (value.mvars[0]?.bind (·.rawNatLit?) |>.getD 0)
+          if stuck then Meta.throwIsDefEqStuck
           modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert cacheKey none }
           return none
       let synthPendingCount ← SynthInstance.synthPendingCountRef.get
-      let enclosingReads ← SynthInstance.takeNestedReads
+      let enclosingReads ← withoutHeartbeatsIO SynthInstance.takeNestedReads
+      let start ← IO.getNumHeartbeats
       let outcome ← try withNewMCtxDepth (allowLevelAssignments := true) do
         match kind with
         | .noMVars =>
@@ -1744,28 +2239,30 @@ private def synthInstanceCoreAux? (type : Expr) (maxResultSize? : Option Nat) (n
         | .mvarsNoOutputParams => SynthInstance.mainWithFailures type maxResultSize
         | .mvarsOutputParams => SynthInstance.mainWithFailures (← preprocessOutParam type) maxResultSize
       catch ex =>
-        discard SynthInstance.takeNestedReads
-        report none
-        if let .internal id _ := ex then
-          if id == isDefEqStuckExceptionId then rememberStuckProblem stuckKey? true
+        let spent := (← IO.getNumHeartbeats) - start
+        withoutHeartbeats do
+          discard SynthInstance.takeNestedReads
+          report none
+          if let .internal id _ := ex then
+            if id == isDefEqStuckExceptionId then rememberStuckProblem stuckKey? true spent
         throw ex
       let abstResult? := outcome.result?
-      if abstResult?.isNone then rememberStuckProblem stuckKey? false
+      if abstResult?.isNone then
+        let spent := (← IO.getNumHeartbeats) - start
+        withoutHeartbeatsNoThrow (rememberStuckProblem stuckKey? false spent)
       let result? ← applyAbstractResult? type abstResult?
+      let heartbeats := (← IO.getNumHeartbeats) - start
       trace[Meta.synthInstance] "result {result?}"
       let depthFree := synthPendingCount == (← SynthInstance.synthPendingCountRef.get)
-      cacheResult cacheKey kind abstResult? result? shared? depthFree
-      if let some memo := memo? then
-        if abstResult?.isNone && !cacheKey.type.hasMVar then
-          modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert (noInstanceKey memo cacheKey) none }
-      rememberFailedSubgoals outcome.failed maxResultSize depthFree
-      shareOutcomes outcome.reusable maxResultSize
-      rememberReads cacheKey outcome.rootReads?
-      -- What accepting the answer read of nested searches counts too.
-      let accepted ← SynthInstance.takeNestedReads
-      report enclosingReads
-      report (outcome.rootReads?.map (·.classes))
-      report accepted
+      cacheResult cacheKey kind abstResult? result?
+      -- What the search keeps for later searches is not charged (`keepOutcome`).
+      withoutHeartbeatsNoThrow do
+        keepOutcome cacheKey kind outcome result? heartbeats shared? depthFree maxResultSize
+        -- What accepting the answer read of nested searches counts too.
+        let accepted ← SynthInstance.takeNestedReads
+        report enclosingReads
+        report (outcome.rootReads?.map (·.classes))
+        report accepted
       return result?
 
 def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : MetaM (Option Expr) := do

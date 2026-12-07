@@ -18,6 +18,8 @@ import Lean.Meta.Tactic.LibrarySearch
 import Lean.Meta.Tactic.Rewrites
 import Init.Data.String.Legacy
 import Lean.Turbo.ParallelBlocks
+import Lean.Compiler.InitAttr
+import Lean.Compiler.MetaAttr
 
 /-! Resident checking. Each call starts from the warm
 command state. All new declarations are replayed through the kernel, and the
@@ -59,13 +61,41 @@ structure Result where
   msElab : Nat := 0
   msDecls : Nat := 0
   msAxioms : Nat := 0
+  /-- The heartbeats that the candidate's elaboration was charged, when `LEANER_ROW_HEARTBEATS` is set. -/
+  heartbeats : Option Nat := none
+  /-- Recorded charges alone made the candidate overflow a heartbeat limit, and it was elaborated again without shared
+  instances, which decided (`elaborateDoingTheWork`). -/
+  rechecked : Bool := false
+  /-- The verdict rests on an elaboration (the candidate's, the trusted header's or the statement's) that overflowed a
+  heartbeat limit through recorded charges and was not elaborated again doing the work, for want of time or because
+  the check was being stopped: a rejection that may be false, or an acceptance refused (`elaborateDoingTheWork`). The
+  check is then undecided, a timeout (`markInterrupted`; B281, B288). -/
+  unsettled : Bool := false
 
 structure Run where
   state : Command.State
   messages : MessageLog := {}
   error : Option String := none
   policy : Option String := none
-  exampleEnvs : Array (Environment × Environment) := #[]
+  /-- Every command of the run is a scope command (`isScopeCommand`); read for trusted headers. -/
+  scopeOnly : Bool := true
+  /-- The command set its own cancellation token: `lean` then elaborates no further command, not even the end of
+  input (`parseCmd`), so the run ends there. -/
+  ended : Bool := false
+  /-- The run is not settled (`Result.unsettled`, `elaborateDoingTheWork`). -/
+  unsettled : Bool := false
+
+/-- The commands that change only the scope they are elaborated in: `namespace`, `section`, `end`,
+`open`, `variable`, `universe` and `set_option` (with the same syntax kinds on every supported Lean).
+A trusted header made of them leaves nothing but its state, so elaborating it again from the same state
+gives the same state: the header can be elaborated once for all its statements. Its `variable` binders are
+recorded, not elaborated (`headerBase`), except where Lean elaborates them as the header runs (`variable
+[x]` making an existing variable instance-implicit, or binders checked after the header sets
+`checkVariableBinders`): such trusted binder code then runs once per worker instead of once per statement. -/
+private def isScopeCommand (stx : Syntax) : Bool :=
+  [``Parser.Command.«namespace», ``Parser.Command.«section», ``Parser.Command.«end»,
+   ``Parser.Command.«open», ``Parser.Command.«variable», ``Parser.Command.«universe»,
+   ``Parser.Command.«set_option»].any stx.isOfKind
 
 private def optionName? (stx : Syntax) : Option Name := do
   let .node _ kind args := stx | none
@@ -91,6 +121,17 @@ def completedMessages (state : Command.State) : MessageLog :=
   if state.snapshotTasks.isEmpty then state.messages else
     let tree : Language.SnapshotTree := .mk { diagnostics := .empty } state.snapshotTasks
     tree.getAll.foldl (fun messages snap => messages ++ snap.diagnostics.msgLog) state.messages
+
+/-- Whether every task of `tree` has ended, waiting for them until the check's deadline or cancellation
+(`Turbo.waitEnded`). A task may never end, and `getAll`, which `completedMessages` and the snapshots' messages read,
+would wait for it until the worker was killed: a check ends at its deadline instead. -/
+private def treeEnded (tree : Language.SnapshotTree) : BaseIO Bool := do
+  Turbo.waitEnded (← tree.waitAll)
+
+/-- `treeEnded` for the snapshot tasks that `state` logged, which `completedMessages` reads. -/
+private def tasksEnded (state : Command.State) : BaseIO Bool :=
+  if state.snapshotTasks.isEmpty then return true
+  else treeEnded (.mk { diagnostics := .empty } state.snapshotTasks)
 
 /-- The standard error as a stream that takes what it is given and does not fail. It is the engine's log,
 whose reader may be gone, and nothing written there is a verdict: a write that fails must not fail the
@@ -150,6 +191,10 @@ structure ReuseConfig where
   stopAtFirstError : Bool := false
   /-- Exact trusted headers retained across statements; zero preserves per-statement elaboration. -/
   headerCache : Nat := 0
+  /-- Without `headerCache`, still share the trusted headers made only of scope commands
+  (`isScopeCommand`) across statements: such a header leaves nothing but the state it elaborates
+  to, so sharing it changes nothing a check can observe. -/
+  scopeHeaders : Bool := true
   /-- Parsed command checkpoints kept per cached header; zero disables partial-header reuse. -/
   headerPrefixes : Nat := 0
   /-- Run Lean's linters on every checked command, as `lean` does on a file, and report their warnings. -/
@@ -160,9 +205,45 @@ builtin_initialize reuseConfigRef : IO.Ref ReuseConfig ← IO.mkRef {}
 
 def setReuseConfig (config : ReuseConfig) : IO Unit := reuseConfigRef.set config
 
-/-- One checked command: through Lean's top-level elaborator, which runs the linters, when they are asked for. -/
-private def elabCheckedCommand (stx : Syntax) : Command.CommandElabM Unit := do
-  if (← reuseConfigRef.get).linters then Command.elabCommandTopLevel stx else elabCommandUnlinted stx
+/-- Forgets the instance problems that earlier elaborations found stuck (`synthInstance.stuckMemo`, which
+checked runs turn on). The table is one per process and keyed by metavariable ids, which are unique only
+within a run: every run starts from its warm state's name generator, so a later request's problem can
+have an earlier request's id and type while other instances are in scope, and a restored candidate
+snapshot reuses an earlier candidate's ids. An entry spares only the rounds of one elaboration from
+retrying a problem nothing has changed, so every command, statement and proof starts without one. -/
+private def forgetStuckInstances : IO Unit := Term.stuckInstancesRef.set {}
+
+/-- One checked command: through Lean's top-level elaborator, which runs the linters, when they are asked for,
+given `cmds`, the commands before it, as `lean` gives them (a terminal command's module linters read them). In a
+whole file (`Lean.Turbo.fileExamples`), an interruption that neither the checker's deadline or cancellation
+(`Lean.Turbo.interrupted`) nor its stop mode (`Term.stoppedMessagesRef`) made, which the file's own code threw,
+is dropped, as `lean`'s `withLoggingExceptions` drops it: the command ends there with what it did, and the file
+goes on. Unless the command's cancellation token was set first by something other than the command's own code on its
+thread (`setElsewhere`): code that `lean` runs in a task, such as a theorem's proof or the linters, which the checker
+runs at once (`Turbo.runEmulated`), or another thread. `lean`'s command may then have gone on past the point where the
+checker's was interrupted, and logged more, so the check fails. -/
+private def elabCheckedCommand (stx : Syntax) (cmds : Array Syntax := #[]) (setElsewhere : BaseIO Bool := pure false) :
+    Command.CommandElabM Unit := do
+  forgetStuckInstances
+  -- Whether `lean` hands the command no incremental snapshot: where `internal.cmdlineSnapshots` is on in the scope
+  -- (`doElab`). `lean` turns it on for a file unless its command line sets it or it saves the file's snapshots
+  -- (`runFrontend`), and a `set_option` changes it for the commands after it. A whole file's scope holds it as in
+  -- `lean` (`withKernelChecks`); a candidate's is on unless the candidate or its header turns it off. Without a
+  -- snapshot the elaborator elaborates the sequence that a macro expands to (`… in`) as a command first: one recursion
+  -- level deeper, in a macro scope of its own. With one, such as the checker's candidate snapshots, it does so where
+  -- this is set (B328, B334).
+  let opts := (← get).scopes.head!.opts
+  Command.Turbo.cmdlineRecDepthRef.set (opts.getBool `internal.cmdlineSnapshots (← fileExamples.get).isNone)
+  let act : Command.CommandElabM Unit :=
+    if (← reuseConfigRef.get).linters then Command.elabCommandTopLevel stx cmds else elabCommandUnlinted stx
+  if (← fileExamples.get).isNone then act else
+  fun ctx ref => do
+    try act ctx ref
+    catch e =>
+      unless e.isInterrupt && (← Turbo.interrupted) == 0 && (← Term.stoppedMessagesRef.get).isNone do throw e
+      if ← setElsewhere then
+        throw <| .error stx m!"interrupted through its cancellation token, which code that `lean` runs later (a \
+          theorem's proof, a linter, a task) set first: `lean` may have finished the command"
 
 /-- The recent snapshot sharing the longest source prefix with `text`, among those whose source
 agrees with it up to `pos`, the command's start: the elaborator reuses a snapshot assuming the
@@ -190,31 +271,139 @@ private def interruptedText := "interrupted"
 private def exceptionText (e : Exception) : IO String :=
   if e.isInterrupt then pure interruptedText else e.toMessageData.toString
 
+/-- Whether, since this thread's log of recorded charges was turned on (`Lean.Turbo.setChargeLog`), a heartbeat limit
+overflowed that the work alone does not reach, or any limit overflowed in a thread whose log is off, such as a task the
+elaboration started on another thread (B286); it leaves the note and the log as they are (`runtime/turbo.c`). -/
+@[extern "lean_turbo_overflow_noted"] private opaque overflowNoted : BaseIO Bool
+
+/-- A number that no elaboration logs its charges under, and none will (`runtime/turbo.c`). -/
+@[extern "lean_turbo_fresh_charge_owner"] private opaque freshChargeOwner : BaseIO UInt64
+/-- Runs what follows on this thread as a task of the elaboration with the given number, whose log takes the overflows
+noted in the tasks started meanwhile; returns the number it replaces (`runtime/turbo.c`). -/
+@[extern "lean_turbo_swap_charge_owner"] private opaque swapChargeOwner : UInt64 → BaseIO UInt64
+
+/-- The deferred kernel checks of the declarations that a command added since record `start` of `deferredDeclsRef`
+(B338): `lean` checks each in a task whose error the command reports, unless a restored state dropped the task, and the
+checker marks each where `lean` logs its task (`Lean.Turbo.DeferredDecl`). A record whose marker `trees`, the
+command's snapshot trees, do not hold is dropped, as its task was. One whose declaration `env`, the command's
+environment, holds is kept: the check of the candidate's environment checks it as the task does (`validate`), and the
+end of the run checks it if a later command drops it (`withDeferredDecls`). The rest are checked here, as their tasks
+check them. Returns the errors, each with its marker (`Turbo.treeMessages` puts it where `lean` reports it), or `none`
+when a check was interrupted. Work of the checker's own, which `lean` does in other threads: not charged as
+heartbeats. -/
+private def settleCommand (start : Nat) (trees : Array Language.SnapshotTree) (env : Environment) :
+    BaseIO (Option (Array (String × Message))) := do
+  let some records ← deferredDeclsRef.get | return some #[]
+  if records.size ≤ start then return some #[]
+  let heartbeats ← IO.getNumHeartbeats
+  let marked := deferredMarkers trees
+  let mut kept := records.extract 0 start
+  let mut errors := #[]
+  let mut interrupted := false
+  for r in records.extract start records.size do
+    let marker := deferredMarker r.id
+    unless marked.contains marker do continue
+    if holdsDeferred env r then
+      kept := kept.push r
+      continue
+    match checkDeferred r with
+    | .ok () => pure ()
+    | .error .interrupted =>
+      interrupted := true
+      break
+    | .error e => errors := errors.push (marker, deferredError r e)
+  deferredDeclsRef.set (some kept)
+  IO.setNumHeartbeats heartbeats
+  return if interrupted then none else some errors
+
 private def elaborate (cs : Command.State) (stx : Syntax) (ctx : Parser.InputContext)
-    (pos : String.Pos.Raw) (snaps? : Option CandidateSnaps := none) : IO Run := do
+    (pos : String.Pos.Raw) (snaps? : Option CandidateSnaps := none) (cmds : Array Syntax := #[]) : IO Run := do
   let keep := (← reuseConfigRef.get).candidateSnapshots
   let snaps? := if keep == 0 then none else snaps?
   let snap? ← snaps?.mapM fun snaps => do
     let old? := (← snaps.get)[pos.byteIdx]?.bind (closestSnapshot? · ctx.inputString pos) |>.map fun dyn =>
       ⟨.missing, { stx? := none, task := .pure dyn, cancelTk? := none }⟩
     return { old?, new := ← IO.Promise.new : Language.SnapshotBundle Language.DynamicSnapshot }
+  -- A whole file's command gets the snapshot `lean` gives it where the file has `internal.cmdlineSnapshots` off when
+  -- the command starts (`doElab`): a declaration's header, body and tactics then move their messages into it, out of
+  -- the log that a later tactic or a linter reads, and `lean` reports them first, before the command's own.
+  let fileSnap? ← if snaps?.isNone && (← fileExamples.get).isSome &&
+      !internal.cmdlineSnapshots.get cs.scopes.head!.opts then do
+    let new ← IO.Promise.new
+    pure (some ({ old? := none, new } : Language.SnapshotBundle Language.DynamicSnapshot))
+  else pure none
+  let snap? := snap? <|> fileSnap?
+  -- A whole file's command gets a cancellation token of its own, as `lean` gives each command one (`doElab`), which
+  -- the file's code can read and set; the checker's own deadline and cancellation do not use it.
+  let cancelTk? ← if (← fileExamples.get).isSome then some <$> IO.CancelToken.new else pure none
+  -- `lean` reads the token as soon as the command returns (`parseCmd`), before the command's tasks have run: a set
+  -- that ends the file is one the command's own code makes on its thread, not one made by what `lean` runs in a task,
+  -- which the checker runs at once on this thread (`Turbo.runEmulated`), nor one made on another thread.
+  let setByCommand ← IO.mkRef false
+  if let some tk := cancelTk? then
+    let thread ← IO.getTID
+    tk.onSet do
+      if (← IO.getTID) == thread && !(← Turbo.inEmulated) then setByCommand.set true
+  -- A token set, but not first by the command's own code on its thread: an interruption it causes fails the check.
+  let setElsewhere : BaseIO Bool := match cancelTk? with
+    | some tk => return (← tk.isSet) && !(← setByCommand.get)
+    | none => return false
   let context : Command.Context := {
-    fileName := ctx.fileName, fileMap := ctx.fileMap, cmdPos := pos, snap?, cancelTk? := none }
-  let outcome ← ((elabCheckedCommand stx).run context |>.run cs).toIO'
-  let mut moved : MessageLog := {}
-  if let (some snaps, some snap) := (snaps?, snap?) then
-    -- Declaration elaborators resolve the promise; other commands leave it pending. The messages
-    -- logged while elaborating a header, a body or a tactic block are moved into the snapshot
-    -- resolved for it, where the language server reports them from, so they are collected here.
+    fileName := ctx.fileName, fileMap := ctx.fileMap, cmdPos := pos, snap?, cancelTk? }
+  -- The declarations whose kernel check `addDecl` defers from here on are this command's (`settleCommand`).
+  let start? := (← deferredDeclsRef.get).map (·.size)
+  -- `lean` elaborates the command in a task, whose kernel heartbeat count starts at 0 (B341).
+  let outcome ← withFreshKernelCount ((elabCheckedCommand stx cmds setElsewhere).run context |>.run cs).toIO'
+  -- Tasks of the command that had not ended by its deadline (`treeEnded`).
+  let mut pending := false
+  -- Declaration elaborators resolve the promise; other commands leave it pending. The messages
+  -- logged while elaborating a header, a body or a tactic block are moved into the snapshot
+  -- resolved for it, where the language server reports them from, so they are collected here.
+  let mut dyn? : Option Language.DynamicSnapshot := none
+  if let (some _, some snap) := (snaps?, snap?) then
     if ← IO.hasFinished snap.new.result? then
       if let some dyn := snap.new.result?.get then
-        snaps.modify fun m =>
-          m.insert pos.byteIdx (rememberSnapshot (m.getD pos.byteIdx #[]) ctx.inputString dyn keep)
-        moved := (Language.toSnapshotTree dyn).getAll.foldl (fun log s => log ++ s.diagnostics.msgLog) {}
+        if ← treeEnded (Language.toSnapshotTree dyn) then dyn? := some dyn else pending := true
+  -- The deferred kernel checks of what the command added and did not keep, once its tasks have ended (B338).
+  let deferred? ← match start?, outcome with
+    | some start, .ok (_, state) =>
+      if pending || !(← tasksEnded state) then pure (some #[]) else
+        settleCommand start (#[.mk { diagnostics := .empty } state.snapshotTasks] ++
+          dyn?.toArray.map Language.toSnapshotTree) state.env
+    | _, _ => pure (some #[])
+  let some deferred := deferred? | return { state := cs, error := some interruptedText }
+  let mut moved : MessageLog := {}
+  if let (some snaps, some dyn) := (snaps?, dyn?) then
+    -- A snapshot whose tasks have not ended is not kept for later requests. Nor is one of an elaboration that
+    -- overflowed a limit only through recorded charges, which is made again (`elaborateDoingTheWork`): a later
+    -- candidate would restore its outcome, and with it no note of the overflow (B279). Nor is one of a command
+    -- whose deferred kernel checks failed: a later candidate would restore its outcome without the declarations
+    -- whose checks failed, and so without their checks (B338).
+    unless (← overflowNoted) || !deferred.isEmpty do
+      snaps.modify fun m =>
+        m.insert pos.byteIdx (rememberSnapshot (m.getD pos.byteIdx #[]) ctx.inputString dyn keep)
+    moved := treeMessages #[Language.toSnapshotTree dyn] deferred
+  -- `lean` resolves the file's snapshot once the command returns, if the command did not (`doElab`).
+  let mut early : MessageLog := {}
+  if let some snap := fileSnap? then
+    snap.new.resolve (.ofTyped ({ diagnostics := .empty } : Language.SnapshotLeaf))
+    if let some dyn := snap.new.result?.get then
+      if ← treeEnded (Language.toSnapshotTree dyn) then
+        early := (Language.toSnapshotTree dyn).getAll.foldl (fun log s => log ++ s.diagnostics.msgLog) {}
+      else pending := true
+  -- `lean` elaborates no further command after one that set its own token (`setByCommand`).
+  let mut ended := false
+  if let some tk := cancelTk? then ended := (← tk.isSet) && (← setByCommand.get)
   match outcome with
-  | .ok (_, state) => return {
+  | .ok (_, state) =>
+    -- A command whose tasks have not ended by the check's deadline ends the check there, as interrupted.
+    if pending || !(← tasksEnded state) then return { state := cs, error := some interruptedText }
+    -- `completedMessages`, with the deferred kernel checks' errors where `lean`'s tasks report them (B338).
+    let messages := if deferred.isEmpty then completedMessages state else
+      state.messages ++ treeMessages #[.mk { diagnostics := .empty } state.snapshotTasks] deferred
+    return {
       state := { state with messages := {}, snapshotTasks := #[] },
-      messages := completedMessages state ++ moved }
+      messages := early ++ messages ++ moved, ended }
   | .error e => return { state := cs, error := some (← exceptionText e) }
 
 /-- Whether the errors this command logs stay logged: `#guard_msgs` and others examine theirs. Mathlib's `lemma`
@@ -225,11 +414,11 @@ private partial def isDeclarationCommand (stx : Syntax) : Bool :=
 
 /-- `elaborate` for a run that stops at its first error: the messages of a command stopped there. -/
 private def elaborateStopping (cs : Command.State) (stx : Syntax) (ctx : Parser.InputContext)
-    (pos : String.Pos.Raw) (snaps? : Option CandidateSnaps) : IO Run := do
+    (pos : String.Pos.Raw) (snaps? : Option CandidateSnaps) (cmds : Array Syntax := #[]) : IO Run := do
   Turbo.setSavedStates 0
   Turbo.setTacticBase 0
   Turbo.setStopMode (isDeclarationCommand stx)
-  let run ← try elaborate cs stx ctx pos snaps? finally Turbo.setStopMode false
+  let run ← try elaborate cs stx ctx pos snaps? cmds finally Turbo.setStopMode false
   match ← Term.stoppedMessagesRef.swap none with
   | some messages => return { state := cs, messages }
   | none => return run
@@ -241,22 +430,55 @@ private def parseNext (cs : Command.State) (ctx : Parser.InputContext)
     env := cs.env, options := scope.opts,
     currNamespace := scope.currNamespace, openDecls := scope.openDecls } ps {}
 
-private def headerStart (cs : Command.State) (ctx : Parser.InputContext) :
+/-- `imports` without repeats, the first of each kept: importing a module again changes nothing. -/
+private def distinctImports (imports : Array Import) : Array Import :=
+  imports.foldl (fun kept i => if kept.contains i then kept else kept.push i) #[]
+
+/-- A header as its `module` keyword and imports give it, `Init`'s included unless it is a `prelude`. -/
+private def describeHeader (isModule : Bool) (imports : Array Import) : String :=
+  let imports := distinctImports imports |>.toList.map fun i =>
+    s!"{if isModule && i.isExported then "public " else ""}{if i.isMeta then "meta " else ""}import \
+      {if i.importAll then "all " else ""}{i.module}"
+  ", ".intercalate ((if isModule then ["module"] else []) ++ imports)
+
+/-- Reads a header and checks its imports against the pool's. A trusted header may import any module the pool
+has loaded. A whole file (`whole`) with a header (`module`, `prelude` or an `import`) is checked in the pool's
+environment, so its header must be the pool's: what the file sees is then what its header gives it in `lean`.
+A whole file without a header is checked in the pool's environment, as if it had the pool's header. -/
+private def headerStart (cs : Command.State) (ctx : Parser.InputContext) (whole := false) :
     IO (Parser.ModuleParserState × MessageLog) := do
   let (header, ps, messages) ← Parser.parseHeader ctx
-  for imp in headerToImports header do
-    unless (cs.env.getModuleIdx? imp.module).isSome do
-      throw <| IO.userError s!"header import `{imp.module}` is not preloaded"
+  -- A header that does not parse (a tab where its first command begins) has no imports to read: Lean
+  -- reports the parse error and reads none, and `headerToImports` panics on syntax that is no header.
+  unless messages.hasErrors do
+    let imports := headerToImports header
+    for imp in imports do
+      unless (cs.env.getModuleIdx? imp.module).isSome do
+        throw <| IO.userError s!"header import `{imp.module}` is not preloaded"
+    let isModule := Elab.HeaderSyntax.isModule header
+    let hasHeader := isModule || !header.raw[1].isNone || !(headerToImports header (includeInit := false)).isEmpty
+    if whole && hasHeader then
+      let pool := cs.env.header
+      unless isModule == pool.isModule && distinctImports imports == distinctImports pool.imports do
+        throw <| IO.userError s!"the file's header is not the pool's, which a file is checked in: \
+          the file's is `{describeHeader isModule imports}`, the pool's `{describeHeader pool.isModule pool.imports}`"
+  if whole && !messages.hasErrors then
+    -- `lean FILE` adds these to its header's messages (`Elab.processHeaderCore`): a warning for each deprecated
+    -- module the file imports, and an error when the name of its main module is not portable (`aux`, `nul`, a `!`).
+    let startPos := Elab.HeaderSyntax.startPos header
+    let messages := Elab.checkDeprecatedImports cs.env (headerToImports header) {} ctx startPos messages
+      (headerStx? := header)
+    return (ps, Elab.checkModuleNamePortability cs.env.mainModule ctx startPos messages)
   return (ps, messages)
 
 /-- Lean's message for an `import` that is not at the start of a file. -/
 private def lateImport : String := "invalid 'import' command, it must be used in the beginning of the file"
 
 /-- Parse all candidate commands for the opt-in policy before executing any of them. -/
-private def prepass (cs : Command.State) (ctx : Parser.InputContext) :
+private def prepass (cs : Command.State) (ctx : Parser.InputContext) (start : Parser.ModuleParserState := {}) :
     IO (Option Policy.Refusal × NameSet) := do
   let mut scratch := cs
-  let mut ps : Parser.ModuleParserState := {}
+  let mut ps := start
   let mut commands := #[]
   repeat
     let pos := ps.pos
@@ -291,43 +513,40 @@ private structure HeaderStep where
 private def sameParserState (a b : Parser.ModuleParserState) : Bool :=
   a.pos == b.pos && a.recovering == b.recovering && a.hasLeading == b.hasLeading
 
-/-- Whether `stx` is an anonymous `example` declaration (possibly wrapped in `… in`). -/
-private partial def isExampleCommand (stx : Syntax) : Bool :=
-  (stx.isOfKind ``Parser.Command.declaration && (stx.getArg 1).isOfKind ``Parser.Command.example)
-    || (stx.isOfKind ``Parser.Command.in && isExampleCommand (stx.getArg 2))
-
-/-- Collect every `CommandContextInfo.env` saved inside an `InfoTree`. `elabMutualDef` wraps
-`example` elaboration in `withoutModifyingEnv (withSaveInfoContext go)`, so the saved context
-holds the post-elaboration environment containing `_example` before it is discarded. -/
-private partial def collectInfoTreeEnvs (t : InfoTree) (acc : Array Environment) : Array Environment :=
-  match t with
-  | .context (.commandCtx info) child => collectInfoTreeEnvs child (acc.push info.env)
-  | .context _ child => collectInfoTreeEnvs child acc
-  | .node _ children => children.toArray.foldl (fun a c => collectInfoTreeEnvs c a) acc
-  | .hole _ => acc
-
 private partial def runText (cs : Command.State) (src : String) (header := false)
     (rl := false) (restrictOptions := rl) (snaps? : Option CandidateSnaps := none)
     (prefix? : Option (Nat × Array HeaderStep) := none)
     (record? : Option (Nat × IO.Ref (Array HeaderStep)) := none)
-    (captureExamples := false) : IO Run := do
+    (fileName := "<check>") (fileHeader := false) : IO Run := do
   if src.isEmpty then return { state := cs }
-  let ctx := Parser.mkInputContext (src ++ "\n") (if header then "<header>" else "<check>")
-  let (refusal, locals) ← if rl then prepass cs ctx else pure (none, {})
+  let ctx := Parser.mkInputContext (src ++ "\n") (if header then "<header>" else fileName)
+  -- A whole file's commands start after its header, which is read as `lean` reads it: the text that
+  -- `getFileMap` gives its commands and linters is the file's, its header's lines included.
+  let (start, startMessages) ← if fileHeader then headerStart cs ctx (whole := true) else pure ({}, {})
+  let (refusal, locals) ← if rl then prepass cs ctx start else pure (none, {})
   if let some r := refusal then
     return { state := cs, error := r.message, policy := r.rule.name }
-  let (ps, messages) ← if header then headerStart cs ctx else pure ({}, {})
-  loop ctx locals ps { state := cs, messages } 0 true
+  let (ps, messages) ← if header then headerStart cs ctx else pure (start, startMessages)
+  loop ctx locals ps { state := cs, messages } 0 true #[]
 where
+  /-- `cmds` are the commands before `ps`, which `lean` gives each command's elaboration (`elabCheckedCommand`). -/
   loop (ctx : Parser.InputContext) (locals : NameSet) (ps : Parser.ModuleParserState) (run : Run)
-      (index : Nat) (reuse : Bool) : IO Run := do
+      (index : Nat) (reuse : Bool) (cmds : Array Syntax) : IO Run := do
     let stop := !header && (← reuseConfigRef.get).stopAtFirstError
     let (stx, next, messages) := parseNext run.state ctx ps
     let run := { run with messages := run.messages ++ messages }
-    if stx.isOfKind ``Parser.Command.eoi then return run
+    if stx.isOfKind ``Parser.Command.eoi then
+      -- A whole file's end of input is a command, as in `lean`: its linters, a module linter among them, run there.
+      unless fileHeader do return run
+      let result ← elaborate run.state stx ctx ps.pos (cmds := cmds)
+      return { result with messages := run.messages ++ result.messages, scopeOnly := run.scopeOnly }
     if !rl && Parser.isTerminalCommand stx then
-      -- `#exit` ends the text, as in a file; an `import` after the file's start is Lean's error.
-      return if stx.isOfKind ``Parser.Command.import then { run with error := lateImport } else run
+      -- An `import` after the file's start is Lean's error. `#exit` ends the text, as in a file, with Lean's
+      -- warning, which `warningAsError` makes an error; a trusted header's ends without one.
+      if stx.isOfKind ``Parser.Command.import then return { run with error := lateImport }
+      if header then return run
+      let result ← elaborate run.state stx ctx ps.pos snaps? cmds
+      return { result with messages := run.messages ++ result.messages, scopeOnly := run.scopeOnly }
     if rl then
       if let some r := Policy.checkCommand locals stx then
         return { run with error := r.message, policy := r.rule.name }
@@ -338,47 +557,22 @@ where
       steps[index]?.filter fun step => next.pos.byteIdx ≤ shared &&
         sameParserState ps step.start && sameParserState next step.stop && stx == step.stx
       else none
-    let trackExample := captureExamples && isExampleCommand stx
-    let beforeEnv := run.state.env
-    let prevInfoEnabled := run.state.infoState.enabled
-    let prevAsync? := run.state.scopes.head?.bind fun sc => sc.opts.find? `Elab.async
-    let elabState := if trackExample then
-        { run.state with
-          infoState := { enabled := true },
-          scopes := run.state.scopes.modifyHead fun sc =>
-            { sc with opts := sc.opts.setBool `Elab.async false } }
-      else run.state
-    let rawResult ← match old? with
+    let result ← match old? with
       | some step => pure step.run
       | none =>
-        if stop then elaborateStopping elabState stx ctx ps.pos snaps?
-        else elaborate elabState stx ctx ps.pos snaps?
-    let mut newExampleEnvs := run.exampleEnvs
-    let mut result := rawResult
-    if trackExample then
-      let captured := rawResult.state.infoState.trees.toArray.foldl (fun a t => collectInfoTreeEnvs t a) #[]
-      for env in captured do
-        newExampleEnvs := newExampleEnvs.push (beforeEnv, env)
-      let restoredScopes := rawResult.state.scopes.modifyHead fun sc =>
-        let opts := match prevAsync? with
-          | some v => sc.opts.insert `Elab.async v
-          | none => sc.opts.erase `Elab.async
-        { sc with opts }
-      result := { rawResult with
-        state := { rawResult.state with
-          infoState := { enabled := prevInfoEnabled },
-          scopes := restoredScopes } }
+        if stop then elaborateStopping run.state stx ctx ps.pos snaps? cmds
+        else elaborate run.state stx ctx ps.pos snaps? cmds
     if let some (limit, steps) := record? then
       steps.modify fun saved => if saved.size < limit then
         saved.push { start := ps, stop := next, stx, run := result } else saved
-    result := { result with
+    let result := { result with
       messages := run.messages ++ result.messages,
-      exampleEnvs := newExampleEnvs }
-    if result.error.isSome || (stop && result.messages.hasErrors) then return result
-    loop ctx locals next result (index + 1) old?.isSome
+      scopeOnly := run.scopeOnly && (!header || isScopeCommand stx) }
+    if result.error.isSome || result.ended || (stop && result.messages.hasErrors) then return result
+    loop ctx locals next result (index + 1) old?.isSome (cmds.push stx)
 
 private def diagnostics (run : Run) : IO Result := do
-  let mut result : Result := { policy := run.policy }
+  let mut result : Result := { policy := run.policy, unsettled := run.unsettled }
   for m in run.messages.toList do
     let text ← m.data.toString
     if m.severity == .error then
@@ -414,6 +608,9 @@ private builtin_initialize headerCacheRef : IO.Ref HeaderCache ← IO.mkRef {}
 /-- Release elaborated header checkpoints. Existing prepared theorem handles own their states. -/
 def clearHeaderCache : IO Unit := headerCacheRef.modify fun cache =>
   { generation := cache.generation + 1 }
+
+/-- How many elaborated headers the process keeps for reuse, for tests and diagnostics. -/
+def headerCacheEntries : IO Nat := return (← headerCacheRef.get).entries.size
 
 private unsafe def headerKeyUnsafe (base : Command.State) (text : String) (rl : Bool) : HeaderKey :=
   (ptrAddrUnsafe base, text, rl)
@@ -462,19 +659,24 @@ private def instanceScope? (base : Command.State) : IO (Option Nat) := do
   instanceScopesRef.modify (·.insert addr scope)
   return some scope
 
+/-- `opts` set for the runs elaborated in a scope (`sharingInstances`). -/
+private def sharingOpts (opts : Options) (scope? : Option Nat) : Options :=
+  let opts := opts.set `synthInstance.stuckMemo true
+  match scope? with
+  | some scope => (opts.set `synthInstance.sharedDefEqWorkAdmission true).set `synthInstance.sharedScope scope
+  | none => opts
+
 /-- `state` with the options of its current scope set for the runs elaborated in it: the shared
-instance scope `scope?`, if any, the stuck-problem memo, without which a run's stuck instance
-problems are retried in every elaboration round, and no recording of extra module uses. -/
+instance scope `scope?`, if any, and the stuck-problem memo, without which a run's stuck instance
+problems are retried in every elaboration round. A run records the extra module uses that `shake`
+reads, as `lean` does, although no module is written: skipping that work would charge a run fewer
+heartbeats than `lean` charges it. -/
 private def sharingInstances (state : Command.State) (scope? : Option Nat) : Command.State :=
-  let scopes := state.scopes.modifyHead fun s =>
-    let opts := s.opts.set `synthInstance.stuckMemo true
-    -- Checked runs never write a module, whose imports `shake` would trim.
-    let opts := opts.set `extraModUses.record false
-    let opts := match scope? with
-      | some scope => (opts.set `synthInstance.sharedDefEqWorkAdmission true).set `synthInstance.sharedScope scope
-      | none => opts
-    { s with opts }
-  { state with scopes }
+  { state with scopes := state.scopes.modifyHead fun s => { s with opts := sharingOpts s.opts scope? } }
+
+/-- How many headers of scope commands a process keeps without `--header-cache`. Each holds the state
+after its header, most of it shared with the imports'. -/
+private def scopeHeaderCapacity : Nat := 1024
 
 private builtin_initialize checkHeaderVariables : Bool ←
   return (← IO.getEnv "LEANER_CHECK_HEADER_VARIABLES") == some "1"
@@ -506,6 +708,153 @@ private def afterHeader (run : Run) (linters : Bool) : Run :=
     { s with opts := s.opts.erase `checkVariableBinders,
              varDecls := if linters then s.varDecls.map (⟨foreignSyntax ·⟩) else s.varDecls } }
 
+/-- `cs` without the shared instance scope in any of its scopes, nor the memos that run only with it (what a candidate
+is elaborated in with `--no-shared-instances`), nor the stuck memo (`synthInstance.stuckMemo`): a run that does the
+work these skip and charge. The options are erased, which turns them off (their defaults), so that the scopes a header
+elaborated again leaves hold only the values the header set itself (`sharingOptsUnset`). -/
+private def withoutSharedScope (cs : Command.State) : Command.State :=
+  { cs with scopes := cs.scopes.map fun s =>
+      { s with opts := ((s.opts.erase `synthInstance.sharedScope).erase `synthInstance.sharedDefEqWorkAdmission)
+        |>.erase `synthInstance.stuckMemo } }
+
+/-- `opts` with each option of `sharingOpts` set where `opts` holds no value for it. The scopes that a header elaborated
+again without the shared scope leaves (`withoutSharedScope` erased these options) then share as those of its first
+elaboration do: where the header set one of these options itself, its value stays (B278). -/
+private def sharingOptsUnset (opts : Options) (scope? : Option Nat) : Options := Id.run do
+  let mut opts := opts
+  for (k, v) in sharingOpts {} scope? do
+    unless opts.contains k do opts := opts.insert k v
+  return opts
+
+/-- The time left before the worker's alarm (`--timeout`, which ends the process), by the wall clock or by CPU seconds,
+whichever is nearer, in nanoseconds; `0` when no alarm is armed (`runtime/turbo.c`). -/
+@[extern "lean_turbo_time_left_ns"] private opaque timeLeftNs : BaseIO UInt64
+
+/-- Why an elaboration was refused that `elaborateDoingTheWork` had to elaborate again and could not: it overflowed a
+heartbeat limit only through recorded charges, and too little time was left to do the work (B277). Neither verdict is
+known then: the check reports it as one stopped at its deadline (`timedOut`, `markInterrupted`), which a stream does
+not keep for a repeat (B281), by the run's flag (`Run.unsettled`, `Result.unsettled`), not by this text, which a
+candidate can log too (B288). A statement that is not settled fails with this text (`expectedType`,
+`unsettledError?`). -/
+private def notElaboratedAgainText :=
+  "a heartbeat limit was overflowed through recorded charges only, and too little time was left to elaborate again " ++
+  "doing the work"
+
+/-- Whether a hold on interruptions is in force (`outsideTheRequest`): no deadline or cancellation stops the work
+before the worker's alarm (`runtime/turbo.c`). -/
+@[extern "lean_turbo_held"] private opaque held : BaseIO Bool
+
+/-- The instant, on the clock of `Lean.Turbo.clockNs`, by which a second elaboration (`elaborateDoingTheWork`) must
+end: an eighth of the time left, and at least half a second, before the worker's alarm, and an eighth of the time left,
+and at least 20 ms, before the request's deadline. Under a hold (a trusted header or statement, built outside the
+request: `outsideTheRequest`) the request's deadline does not count, as for the first elaboration: the build is not cut
+short, and the deadline moves by the time it took (B281). `some 0` when neither counts; `none` when too little time is
+left. -/
+private def againBound? : IO (Option UInt64) := do
+  let now ← Lean.Turbo.clockNs
+  let within (left least : UInt64) : Option UInt64 :=
+    let margin := max least (left / 8)
+    if left ≤ margin then none else some (now + (left - margin))
+  let mut bound : UInt64 := 0
+  let alarmLeft ← timeLeftNs
+  if alarmLeft != 0 then
+    let some b := within alarmLeft 500000000 | return none
+    bound := b
+  let deadline ← Lean.Turbo.getDeadline
+  if deadline != 0 && !(← held) then
+    let some b := (if deadline ≤ now then none else within (deadline - now) 20000000) | return none
+    bound := if bound == 0 || b < bound then b else bound
+  return some bound
+
+/-- Elaborates with `elaborate false cs`; returns the value, the heartbeats it was charged, and whether it was
+elaborated again. A recorded charge (`Lean.Turbo.charge`: a shared answer charged what its search cost where it was
+found, a reused snapshot what its elaboration cost, a stuck instance problem skipped what its last attempt cost) stands
+for work the elaboration does not do here, and can be more than doing it would cost: `lean` checks a definitional
+equality again with its caches warm, or less (a subproblem that an earlier search derived is charged what deriving it
+cost there, where `lean` derives it again with more of its caches grown). An elaboration that overflowed a heartbeat
+limit only because of such charges, one its own work does not reach (`Lean.Turbo.noteOverflow`), whose count passed half
+its `maxHeartbeats`, or half a typeclass search's limit set away from its default (B374), while such charges stood
+(`Lean.Turbo.noteNear`, B371), or any overflow in a thread whose log of charges is off, such as a theorem's proof
+that `Elab.async` sends to another thread in a process that is not single-threaded, whose charges are not logged
+(B286), is made again doing that work, with `elaborate true` in
+`withoutSharedScope cs` (without the shared scope and the stuck memo; the caller gives it an empty store of candidate
+snapshots, so that it reuses no other candidate's elaboration and makes its snapshots as a first elaboration does),
+and that one decides. That holds for an accepted elaboration too: an overflow that `first`, `try` or
+`fail_if_success` caught (a typeclass search's own limit, whose overflow is an ordinary error) changed what the
+elaboration did next, so the acceptance can rest on an overflow that Lean, doing the work, does not meet (B277). A
+limit is checked soon after the count passes it, so a charge recorded since the limit started nearly always leaves
+the work alone within it: in practice, an overflow after any recorded charge is elaborated twice. The second
+elaboration takes as long as doing the work, and must end before the worker's alarm and the request's deadline
+(`againBound?`): when it cannot start or finish in time, or an interruption is already pending when the first ends
+(B287), a first rejection stands and a first acceptance is refused (`refuse`, with `notElaboratedAgainText`), so that
+the second neither ends the worker nor turns a heartbeat error into a missed deadline, and neither is settled: the last
+component is then `false`, and the check reports either as undecided, a timeout (B281, B288), which no cache keeps.
+Under a hold (`outsideTheRequest`) nothing stops it before the alarm, which ends the worker, as for the first
+elaboration there. Returns the value that decides, the heartbeats it was charged, whether it was elaborated again, and
+whether it is settled. -/
+private def elaborateDoingTheWork {α : Type} (cs : Command.State) (rejected : α → Bool)
+    (refuse : α → String → α) (elaborate : Bool → Command.State → IO α) : IO (α × Nat × Bool × Bool) := do
+  let hb0 ← IO.getNumHeartbeats
+  discard <| Lean.Turbo.setChargeLog true
+  let first ← try
+      elaborate false cs
+    catch e =>
+      discard <| Lean.Turbo.setChargeLog false
+      throw e
+  let spent := (← IO.getNumHeartbeats) - hb0
+  let overflowed ← Lean.Turbo.setChargeLog false
+  unless overflowed do return (first, spent, false, true)
+  -- Without a second elaboration, a rejection stands and an acceptance is refused, both unsettled: either may rest on
+  -- the overflow (B277, B288). So too when an interruption is already pending: the caller reports it, and keeps no
+  -- header accepted through the overflow (B287).
+  let unsettled := if rejected first then first else refuse first notElaboratedAgainText
+  if (← Lean.Turbo.interrupted) != 0 then return (unsettled, spent, false, false)
+  let some bound ← againBound? | return (unsettled, spent, false, false)
+  let deadline ← Lean.Turbo.getDeadline
+  if bound != 0 then Lean.Turbo.setDeadline bound
+  discard Meta.releaseDefEqFailures
+  let hb1 ← IO.getNumHeartbeats
+  -- The second elaboration logs no charges, and its tasks run under a number no elaboration logs under: an overflow in
+  -- one that outlives the check counts for no later elaboration, where it counted for every one logging meanwhile
+  -- (review-c31 E2, B303).
+  let owner ← swapChargeOwner (← freshChargeOwner)
+  let again ← try
+      elaborate true (withoutSharedScope cs)
+    catch e =>
+      discard <| swapChargeOwner owner
+      if bound != 0 then Lean.Turbo.setDeadline deadline
+      throw e
+  discard <| swapChargeOwner owner
+  -- Stopped at the bound, not by a cancellation (which the caller reports): a rejection stands, an acceptance is
+  -- refused, unsettled.
+  let stopped := bound != 0 && (← Lean.Turbo.interrupted) == 2
+  if bound != 0 then Lean.Turbo.setDeadline deadline
+  if stopped then return (unsettled, spent, false, false)
+  return (again, (← IO.getNumHeartbeats) - hb1, true, true)
+
+/-- The trusted header `text` elaborated in `headerBase base`, which shares instance answers like the candidates after
+it and so charges what the answers cost where they were found: like a candidate (`elaborateDoingTheWork`), a header
+that overflowed a limit only because of such charges, whether rejected (B162) or accepted (B277), is elaborated again
+without the shared scope, which decides, and Lean, which does the work, accepts what that run accepts. The scopes of a
+header elaborated again then share as those of a first elaboration do, for what follows it: each of the options that
+`headerBase` sets is set in them where the header did not set it itself (`sharingOptsUnset`, B278). Its commands, and
+their effects outside Lean's state, have then run twice. A first elaboration may start from the steps of another header
+(`prefix?`) and record its own (`record?`); a second does neither, and leaves no steps recorded. -/
+private def runHeaderText (base : Command.State) (text : String) (rl : Bool)
+    (prefix? : Option (Nat × Array HeaderStep) := none)
+    (record? : Option (Nat × IO.Ref (Array HeaderStep)) := none) : IO Run := do
+  let (run, _, again, settled) ← elaborateDoingTheWork (← headerBase base)
+    (fun run => run.error.isSome || run.messages.hasErrors) (fun run text => { run with error := some text })
+    fun again cs =>
+      if again then do
+        if let some (_, steps) := record? then steps.set #[]
+        runText cs text true false rl
+      else runText cs text true false rl (prefix? := prefix?) (record? := record?)
+  if !settled then return { run with unsettled := true }
+  if !again then return run
+  let scope? ← instanceScope? base
+  return { run with state.scopes := run.state.scopes.map fun s => { s with opts := sharingOptsUnset s.opts scope? } }
+
 private def elaborateTrustedHeader (base : Command.State) (text : String) (rl : Bool)
     (key : HeaderKey) (prefixes : Nat) : IO HeaderCheckpoint := do
   let prefix? : Option (Nat × Array HeaderStep) ←
@@ -514,18 +863,27 @@ private def elaborateTrustedHeader (base : Command.State) (text : String) (rl : 
       pure (closestHeaderPrefix cache key)
   let steps ← IO.mkRef #[]
   let record? := if prefixes == 0 then none else some (prefixes, steps)
-  let run := afterHeader (← runText (← headerBase base) text true false rl
-    (prefix? := prefix?) (record? := record?)) (← reuseConfigRef.get).linters
+  let run := afterHeader (← runHeaderText base text rl (prefix? := prefix?) (record? := record?))
+    (← reuseConfigRef.get).linters
   return { base, run, result := ← diagnostics run, steps := ← steps.get }
 
 /-- Reuse trusted elaboration in the identical input command state and policy, never proof
-acceptance. Concurrent misses share a promise without holding the cache lock during elaboration. -/
+acceptance. Concurrent misses share a promise without holding the cache lock during elaboration.
+With `--header-cache` any header is kept; without it, only a header of scope commands
+(`ReuseConfig.scopeHeaders`), which leaves nothing but its state, and a request waiting on another's
+elaboration of a header that turns out to be more elaborates its own. -/
 private def runTrustedHeader (base : Command.State) (text : String) (rl : Bool) : IO (Run × Result) := do
   let config ← reuseConfigRef.get
-  let capacity := config.headerCache
-  if capacity == 0 || text.isEmpty then
-    let run := afterHeader (← runText (← headerBase base) text true false rl) config.linters
+  -- With the checks of `LEANER_CHECK_HEADER_VARIABLES`, a header's `variable` binders are
+  -- elaborated, which may run code: no header is shared unless asked for.
+  let automatic := config.headerCache == 0 && config.scopeHeaders && !checkHeaderVariables
+  let capacity := if automatic then scopeHeaderCapacity else config.headerCache
+  let shared (entry : HeaderCheckpoint) := !automatic || entry.run.scopeOnly
+  let alone : IO (Run × Result) := do
+    let run := afterHeader (← runHeaderText base text rl) config.linters
     return (run, ← diagnostics run)
+  if capacity == 0 || text.isEmpty then
+    return ← alone
   let key := headerKey base text rl
   if let some entry := (← headerCacheRef.get).entries[key]? then
     return (entry.run, entry.result)
@@ -539,20 +897,29 @@ private def runTrustedHeader (base : Command.State) (text : String) (rl : Bool) 
   | .wait pending =>
     let some outcome ← IO.wait pending.result?
       | throw <| IO.userError "header elaboration was abandoned"
-    let entry ← IO.ofExcept outcome
-    return (entry.run, entry.result)
+    match outcome with
+    -- A header that is not settled (`Run.unsettled`), or that ended with an interruption pending (which its owner
+    -- hands on as not settled), leaves the waiting request to elaborate its own.
+    | .ok entry => if shared entry && !entry.run.unsettled then return (entry.run, entry.result) else alone
+    | .error e => if automatic then alone else throw e
   | .owner generation =>
     let outcome ← try
       pure (.ok (← elaborateTrustedHeader base text rl key config.headerPrefixes))
       catch e => pure (.error e)
+    -- Nor is a header kept, or its steps, or handed to the requests waiting on it, that is not settled, or that ended
+    -- with an interruption pending, which the request reports (B287, B297).
+    let pending ← Lean.Turbo.interrupted
     headerCacheRef.modify fun cache => Id.run do
       -- Reset may start a newer flight for the same key while this one finishes.
       if cache.generation != generation then return cache
       let cache := { cache with pending := cache.pending.erase key }
       match outcome with
-      | .ok entry => return if entry.result.errors.isEmpty then cache.insert key entry capacity else cache
+      | .ok entry =>
+        let keep := entry.result.errors.isEmpty && !entry.run.unsettled && pending == 0 && shared entry
+        return if keep then cache.insert key entry capacity else cache
       | .error _ => return cache
-    promise.resolve outcome
+    promise.resolve <| if pending == 0 then outcome else
+      outcome.map fun entry => { entry with run := { entry.run with unsettled := true } }
     let entry ← IO.ofExcept outcome
     return (entry.run, entry.result)
 
@@ -561,6 +928,18 @@ private def addedNames (base env : Environment) : Array Name := Id.run do
   for (n, _) in env.constants.map₂ do
     unless base.constants.contains n do names := names.push n
   return names
+
+/-- The target as Lean resolves its name in the candidate's text: the name as written or, for a target declared
+`private`, the name under the text's private prefix (`private theorem t` adds `_private.….t`, which `t` names in
+the same file). -/
+def boundTarget (env : Environment) (target : Name) : Name :=
+  if env.contains target then target else
+    let p := mkPrivateName env target
+    if env.contains p then p else target
+
+/-- Whether the trusted context already holds the target, under either name `boundTarget` resolves it to. -/
+private def holdsTarget (env : Environment) (target : Name) : Bool :=
+  env.contains target || env.contains (mkPrivateName env target)
 
 private def declaration? (rl : Bool) : ConstantInfo → Option Declaration
   | .axiomInfo v => if rl then none else some (.axiomDecl v)
@@ -575,8 +954,39 @@ private unsafe def kernelErrorTextUnsafe (e : Kernel.Exception) : String :=
 /-- The kernel's own words, for the verdict's error. -/
 @[implemented_by kernelErrorTextUnsafe] private opaque kernelErrorText (e : Kernel.Exception) : String
 
-private def kernelAdd (env : Environment) (d : Declaration) : Except String Environment :=
-  (env.addDeclCore 0 1000 d none).mapError fun e => s!"kernel rejected `{d.getNames}`: {kernelErrorText e}"
+/-- The kernel limits of a declaration the checker makes itself, such as the binding check's: no heartbeat limit,
+and a recursion depth of 1000. -/
+def ownLimits : KernelLimits := { maxHeartbeats := 0, maxRecDepth := 1000 }
+
+/-- The kernel limits `lean` replays a declaration under that no `addDecl` checked where it was added: what a
+realization adds, such as a definition's equation lemmas (`Lean.Environment.realizeConst`), and what
+`Lean.Environment.replay` adds, both `addDeclCore 0 0`. No heartbeat limit, and no recursion limit but the stack's
+(B343). -/
+def replayLimits : KernelLimits := { maxHeartbeats := 0, maxRecDepth := 0 }
+
+/-- The kernel limits `lean` checks the declaration `n` of `env` under: those recorded where it was added
+(`kernelLimitsExt`), else `replayLimits`, as for one that a realization or another branch added. -/
+private def limitsIn (env : Environment) (n : Name) : KernelLimits :=
+  ((kernelLimitsExt.getState env).find? n).getD replayLimits
+
+/-- The kernel limits the options `opts` set, as `lean` hands them to the kernel (`Lean.addDecl`). -/
+private def limitsOf (opts : Options) : KernelLimits :=
+  { maxHeartbeats := Core.getMaxHeartbeats opts, maxRecDepth := maxRecDepth.get opts }
+
+/-- Kernel-checks `d` onto `env` under `limits`, which `lean` gives the declaration, its heartbeats counted from 0 as in
+a task `lean` checks a theorem in (B330; `withFreshKernelHeartbeats`). A kernel check stopped by a cancellation or a
+deadline fails as `interruptedText`, which `markInterrupted` replaces by what stopped it: the kernel found nothing
+wrong with the declaration. `cancelTk?` stops it too: the tactic server's step deadline (Engine/Tactic.lean). -/
+private def kernelAdd (env : Environment) (d : Declaration) (limits := ownLimits)
+    (cancelTk? : Option IO.CancelToken := none) : Except String Environment :=
+  (withFreshKernelHeartbeats fun _ =>
+    env.addDeclCore limits.maxHeartbeats.toUSize limits.maxRecDepth.toUSize d cancelTk?).mapError fun
+    | .interrupted => interruptedText
+    | e => s!"kernel rejected `{d.getNames}`: {kernelErrorText e}"
+
+/-- The error of a first attempt, unless a later attempt was interrupted: that one says nothing yet. -/
+private def firstUnlessInterrupted (first later : String) : String :=
+  if later == interruptedText then later else first
 
 private def replayDependencies (ci : ConstantInfo) (index : Std.HashMap Name Nat) : Std.HashSet Nat :=
   let visit n deps := match index[n]? with
@@ -604,11 +1014,59 @@ private def blockOf (find? : Name → Option ConstantInfo) (ci : ConstantInfo) :
         | _ => throw s!"`{n}`, of the block of `{v.name}`, is not a definition"
   | _ => pure none
 
+/-- The inductive declaration the kernel checks `ci` as part of, if `ci` is an inductive type, a constructor or a
+recursor, and the name that stands for it in the order: its first type. Built as Lean's replay builds it
+(`Lean.Kernel.Environment.replay`); the kernel makes the constructors and recursors, which `replayFrom` then compares
+with `find?`'s. Unsafe inductive types are not supported, as before (B340). -/
+private def inductiveInput (find? : Name → Option ConstantInfo) (ci : ConstantInfo) :
+    Except String (Option (Name × Declaration)) := do
+  let some typeName := (match ci with
+      | .inductInfo v => some v.name
+      | .ctorInfo v => some v.induct
+      | .recInfo v => v.all.head?
+      | _ => none : Option Name)
+    | return none
+  let some (.inductInfo v) := find? typeName
+    | throw s!"missing inductive type `{typeName}`, of `{ci.name}`"
+  if v.isUnsafe then throw s!"unsupported declaration `{ci.name}`: expected theorem, definition or opaque"
+  let types ← v.all.mapM fun n => do
+    let some (.inductInfo w) := find? n | throw s!"`{n}`, of the block of `{v.name}`, is not an inductive type"
+    let ctors ← w.ctors.mapM fun c => do
+      let some (.ctorInfo cv) := find? c | throw s!"missing constructor `{c}`, of `{n}`"
+      pure ({ name := c, type := cv.type } : Constructor)
+    pure ({ name := n, type := w.type, ctors } : InductiveType)
+  return some (v.all.head?.getD v.name, .inductDecl v.levelParams v.numParams types false)
+
+/-- `e` with the proof of each block theorem it uses (`ParallelBlocks.blockTheoremsExt`) in its place, applied to the
+context the block was proved in: as `lean` has a block's proof in the proof that contains it, so that the kernel
+checks the two together, under the limits and in the heartbeat count of the declaration that contains them (B342). -/
+private partial def inlineBlocks (blocks : NameSet) (find? : Name → Option ConstantInfo) (e : Expr) : Expr :=
+  e.replace fun s =>
+    match s.getAppFn with
+    | .const n us =>
+      if blocks.contains n then
+        match find? n with
+        | some (.thmInfo v) =>
+          some <| (inlineBlocks blocks find? (v.value.instantiateLevelParams v.levelParams us)).beta
+            (s.getAppArgs.map (inlineBlocks blocks find?))
+        | _ => none
+      else none
+    | _ => none
+
+/-- `d` with the proofs of the block theorems it uses in their places (`inlineBlocks`). -/
+private def inlineDecl (blocks : NameSet) (find? : Name → Option ConstantInfo) : Declaration → Declaration
+  | .thmDecl v => .thmDecl { v with value := inlineBlocks blocks find? v.value }
+  | .defnDecl v => .defnDecl { v with value := inlineBlocks blocks find? v.value }
+  | .opaqueDecl v => .opaqueDecl { v with value := inlineBlocks blocks find? v.value }
+  | .mutualDefnDecl vs => .mutualDefnDecl (vs.map fun v => { v with value := inlineBlocks blocks find? v.value })
+  | d => d
+
 /-- What the kernel is given for `ci`, and the name that stands for it in the order: a block's first. -/
 private def kernelInput (rl : Bool) (find? : Name → Option ConstantInfo) (ci : ConstantInfo) :
     Except String (Name × Declaration) := do
   if let some block ← blockOf find? ci then
     return ((block.head?.map (·.name)).getD ci.name, .mutualDefnDecl block)
+  if let some input ← inductiveInput find? ci then return input
   let some d := declaration? rl ci
     | throw s!"unsupported declaration `{ci.name}`: expected theorem, definition or opaque"
   return (ci.name, d)
@@ -638,58 +1096,77 @@ private def replayOrder (cis : Array ConstantInfo) (node : Array Nat) (index : S
   return ready
 
 /-- Reconstruct an environment using only kernel-checked candidate declarations, each checked once and after
-the declarations it depends on. `find?` gives the constant of each name: an environment's, or an exported file's. -/
-private def replayFrom (base : Environment) (find? : Name → Option ConstantInfo) (names : Array Name) (rl := false) :
-    Except String Environment := do
+the declarations it depends on, under the limits `limits` gives for its name (a block's first). `find?` gives the
+constant of each name: an environment's, or an exported file's. An inductive block is one declaration, whose
+constructors and recursors the kernel makes: they must be `find?`'s, as Lean's replay requires
+(`checkPostponedConstructors`, `checkPostponedRecursors`). -/
+private def replayFrom (base : Environment) (find? : Name → Option ConstantInfo) (names : Array Name) (rl := false)
+    (limits : Name → KernelLimits := fun _ => replayLimits) (blocks : NameSet := {})
+    (cancelTk? : Option IO.CancelToken := none) : Except String Environment := do
+  -- With `--block-helpers`, a block proved apart is a theorem of its own (`blocks`): the kernel is given its proof
+  -- where it is used (`inlineDecl`), and checks the theorem on its own too, without limits, as a constant (B342).
+  let inline := names.any blocks.contains
+  let limits := if inline then fun n => if blocks.contains n then replayLimits else limits n else limits
   let inputs ← names.mapM fun n => do
     let some ci := find? n | throw s!"missing declaration `{n}`"
-    return (ci, ← kernelInput rl find? ci)
-  -- Most proofs add one declaration and need no dependency graph.
-  if inputs.size ≤ 1 then return ← inputs.foldlM (fun cur (_, _, d) => kernelAdd cur d) base
-  let mut position := Std.HashMap.emptyWithCapacity names.size
-  for i in [:names.size] do position := position.insert names[i]! i
-  let node ← inputs.mapM fun (ci, first, _) => match position[first]? with
-    | some i => pure i
-    | none => throw s!"missing declaration `{first}`, of the block of `{ci.name}`"
-  let mut index := Std.HashMap.emptyWithCapacity names.size
-  for i in [:names.size] do index := index.insert names[i]! node[i]!
-  let order ← replayOrder (inputs.map (·.1)) node index
-  order.foldlM (fun cur i => kernelAdd cur inputs[i]!.2.2) base
+    let (first, d) ← kernelInput rl find? ci
+    return (ci, first, if inline then inlineDecl blocks find? d else d)
+  let env ← do
+    -- Most proofs add one declaration and need no dependency graph.
+    if inputs.size ≤ 1 then inputs.foldlM (fun cur (_, first, d) => kernelAdd cur d (limits first) cancelTk?) base else
+    let mut position := Std.HashMap.emptyWithCapacity names.size
+    for i in [:names.size] do position := position.insert names[i]! i
+    let node ← inputs.mapM fun (ci, first, _) => match position[first]? with
+      | some i => pure i
+      | none => throw s!"missing declaration `{first}`, of the block of `{ci.name}`"
+    let mut index := Std.HashMap.emptyWithCapacity names.size
+    for i in [:names.size] do index := index.insert names[i]! node[i]!
+    let order ← replayOrder (inputs.map (·.1)) node index
+    order.foldlM (fun cur i => kernelAdd cur inputs[i]!.2.2 (limits inputs[i]!.2.1) cancelTk?) base
+  for (ci, _) in inputs do
+    match ci, env.toKernelEnv.find? ci.name with
+    | .ctorInfo c, some (.ctorInfo k) => unless c == k do throw s!"invalid constructor `{ci.name}`"
+    | .recInfo r, some (.recInfo k) => unless r == k do throw s!"invalid recursor `{ci.name}`"
+    | .ctorInfo _, _ => throw s!"no such constructor `{ci.name}`"
+    | .recInfo _, _ => throw s!"no such recursor `{ci.name}`"
+    | _, _ => pure ()
+  return env
 
 private def replay (base env : Environment) (names : Array Name) (rl := false) : Except String Environment :=
-  replayFrom base (fun n => env.find? n <|> env.toKernelEnv.find? n) names rl
+  replayFrom base (fun n => env.find? n <|> env.toKernelEnv.find? n) names rl (limitsIn env)
+    (ParallelBlocks.blockTheoremsExt.getState env)
 
-set_option linter.deprecated false in
+/-- `replayFrom`, inductive types included. Each inductive block is one node of its order, checked under the limits
+`lean` checks it under (its first type's), as every other declaration is: Lean's replay, which checked the blocks
+here before, and with them every candidate declaration their constructors and recursors name, has no kernel limits
+(`addDeclCore 0 0`), so a declaration `lean`'s kernel rejects for its limits passed once an inductive type named it
+(B340). -/
 private def replayAllFrom (base : Environment) (find? : Name → Option ConstantInfo) (names : Array Name)
-    (rl := false) : IO Environment := do
-  if !(names.any fun n => (find? n).any fun ci => ci matches .inductInfo _) then
-    return ← IO.ofExcept <| replayFrom base find? names rl
-  let mut constants : Std.HashMap Name ConstantInfo := {}
-  for n in names do
-    let some ci := find? n | throw <| IO.userError s!"missing declaration `{n}`"
-    if rl && (ci matches .axiomInfo _) then
-      throw <| IO.userError s!"unsupported axiom declaration `{n}`"
-    constants := constants.insert n ci
-  let checked ← base.replay constants
-  -- Upstream replay omits unsafe and partial definitions; this path checks every input, so they go through
-  -- the kernel here. Query `toKernelEnv` because `ofKernelEnv` on Lean < 4.35 does not populate `asyncConsts`.
-  let remaining := names.filter fun n => !checked.toKernelEnv.constants.contains n
-  return ← IO.ofExcept <| replayFrom checked find? remaining rl
+    (rl := false) (limits : Name → KernelLimits := fun _ => replayLimits) (blocks : NameSet := {})
+    (cancelTk? : Option IO.CancelToken := none) : IO Environment :=
+  IO.ofExcept <| replayFrom base find? names rl limits blocks cancelTk?
 
 private def replayAll (base env : Environment) (names : Array Name) (rl := false) : IO Environment :=
-  replayAllFrom base (fun n => env.find? n <|> env.toKernelEnv.find? n) names rl
+  replayAllFrom base (fun n => env.find? n <|> env.toKernelEnv.find? n) names rl (limitsIn env)
+    (ParallelBlocks.blockTheoremsExt.getState env)
 
-/-- Kernel-check the constants `find?` gives for `names` onto `base`, inductive types included. Returns the
-environment the kernel built, or why it refused. -/
-def replayConstants (base : Environment) (find? : Name → Option ConstantInfo) (names : Array Name) (rl := false) :
-    IO (Except String Environment) := do
-  try return .ok (← replayAllFrom base find? names rl) catch e => return .error (toString e)
+/-- Kernel-check the constants `find?` gives for `names` onto `base`, inductive types included, each under the
+limits `limits` gives for it: by default `replayLimits`, as Lean's replay checks them, for constants whose limits are
+not known, such as an exported file's. Returns the environment the kernel built, or why it refused; setting
+`cancelTk?` stops the kernel, and the replay is then refused as `interrupted`. -/
+def replayConstants (base : Environment) (find? : Name → Option ConstantInfo) (names : Array Name) (rl := false)
+    (limits : Name → KernelLimits := fun _ => replayLimits) (blocks : NameSet := {})
+    (cancelTk? : Option IO.CancelToken := none) : IO (Except String Environment) := do
+  try return .ok (← replayAllFrom base find? names rl limits blocks cancelTk?) catch e => return .error (toString e)
 
 /-- Kernel-check every declaration `env` holds beyond `base`, inductive types included, whatever
-options were in force when they were added. Returns the environment the kernel built, or why it
-refused. -/
-def replayAdded (base env : Environment) (rl := false) : IO (Except String Environment) :=
-  replayConstants base (fun n => env.find? n <|> env.toKernelEnv.find? n) (addedNames base env) rl
+options were in force when they were added, under the kernel limits `lean` checks each under (`limitsIn`).
+Returns the environment the kernel built, or why it refused; setting `cancelTk?` stops the kernel, as in
+`replayConstants`. -/
+def replayAdded (base env : Environment) (rl := false) (cancelTk? : Option IO.CancelToken := none) :
+    IO (Except String Environment) :=
+  replayConstants base (fun n => env.find? n <|> env.toKernelEnv.find? n) (addedNames base env) rl (limitsIn env)
+    (ParallelBlocks.blockTheoremsExt.getState env) cancelTk?
 
 /-- Elaborate a statement the way a theorem header is elaborated: the binders of a leading `∀`
 are introduced with `elabBinders`, and pending instance problems are solved before the binders
@@ -762,6 +1239,7 @@ private def orLoggedErrors [Inhabited α] (x : Command.CommandElabM α) : Comman
 -- from the same starting state, as the candidate's own elaboration does, and orders the universes the
 -- statement introduced as Lean's list of level names has them, where `Category*` puts `v` before `u`.
 private def elaborateExpected (stx : Syntax) : Command.CommandElabM (AxiomVal × Option AxiomVal) := orLoggedErrors do
+  forgetStuckInstances
   let scope ← Command.getScope
   Command.runTermElabMCore (reportVariableErrors := true) fun vars => Term.withDeclName `_turbo_expected do
     let scopeLevels ← Term.getLevelNames
@@ -785,7 +1263,23 @@ private def expectedType (cs : Command.State) (statement : String) (rl := false)
   let ctx := Parser.mkInputContext statement "<statement>"
   let context : Command.Context := {
     fileName := ctx.fileName, fileMap := ctx.fileMap, snap? := none, cancelTk? := none }
-  match ← ((elaborateExpected type).run context |>.run cs).toIO' with
+  -- In the header's scope, which shares instance answers: a statement that overflowed a limit only because of the
+  -- charges for them is elaborated again without it, as a header is (`runHeaderText`), and that elaboration decides
+  -- (B162, B277).
+  let rejected : Except Exception ((AxiomVal × Option AxiomVal) × Command.State) → Bool
+    | .error _ => true
+    | .ok (_, state) => (completedMessages state).hasErrors
+  let (outcome, _, _, settled) ← elaborateDoingTheWork cs rejected (fun _ text => .error (.error .missing text))
+    fun _ cs => do
+      let outcome ← ((elaborateExpected type).run context |>.run cs).toIO'
+      -- Its tasks end while the log of charges is on, as a command's do (`elaborate`), so that an overflow in one of
+      -- them is noted for it (review-c29 D3, B296).
+      if let .ok (_, state) := outcome then discard <| tasksEnded state
+      return outcome
+  -- Not settled, rejected or not, the statement is undecided (B288): it fails with the refusal's text alone, which the
+  -- caller reports as undecided (`unsettledError?`).
+  unless settled do throw <| IO.userError notElaboratedAgainText
+  match outcome with
   | .error e => throw <| IO.userError (← exceptionText e)
   | .ok (value, state) =>
     let result ← diagnostics { state, messages := completedMessages state }
@@ -824,35 +1318,55 @@ private def universesFor (actual : TheoremVal) (expected : AxiomVal) : Option (L
   let found := ((matchLevels actual.type expected.type).run ({}, 100000)).2.1
   actual.levelParams.mapM found.find?
 
+/-- The trusted statement a check bound its target to: the kernel checked that `@target.{levels}` has type `type`,
+a closure of the statement over the universes `levelParams`. -/
+structure Binding where
+  levelParams : List Name
+  type : Expr
+  levels : List Level
+
+/-- The statement over the target's own universe parameters `params`, for an export that pairs the two by name. `none`
+when those parameters do not stand one to one for the statement's, as when the target is more general than the
+statement asks: no type over them is the statement then. -/
+def Binding.over (b : Binding) (params : List Name) : Option Expr := do
+  guard (params.length == b.levels.length && params.length == b.levelParams.length)
+  let mut renamed : List Name := []
+  for l in b.levels do
+    let .param p := l | none
+    guard (b.levelParams.contains p && !renamed.contains p)
+    renamed := renamed ++ [p]
+  return b.type.instantiateLevelParams renamed (params.map mkLevelParam)
+
 /-- Kernel-check that `target`, at the universes `levels`, has the statement's type. `env` is reconstructed by
 `replay`: the target's body has passed the kernel, and only its type is compared here. -/
 private def bindWith (env : Environment) (target : Name) (expected : AxiomVal) (levels : List Level) :
-    Except String (Environment × Name) := do
+    Except String (Environment × Name × Binding) := do
   let fresh := `_turbo_bound
   if env.toKernelEnv.constants.contains fresh then throw "reserved binding-check name is already defined"
   let decl : Declaration := .thmDecl {
     name := fresh, levelParams := expected.levelParams, type := expected.type, value := mkConst target levels }
-  let bound ← kernelAdd env decl |>.mapError fun _ => "target proof does not prove the expected statement"
-  return (bound, fresh)
+  let bound ← kernelAdd env decl |>.mapError
+    (firstUnlessInterrupted "target proof does not prove the expected statement")
+  return (bound, fresh, { levelParams := expected.levelParams, type := expected.type, levels })
 
 /-- Bind the target to one closure of the statement: at the statement's universes in order, which is how both
 name them when the candidate states the theorem as the statement does, and otherwise at the universes read off
 the two types. The error is the first attempt's. -/
 private def bindTo (env : Environment) (target : Name) (actual : TheoremVal) (expected : AxiomVal) :
-    Except String (Environment × Name) :=
+    Except String (Environment × Name × Binding) :=
   let inOrder := if actual.levelParams.length == expected.levelParams.length
     then bindWith env target expected (expected.levelParams.map mkLevelParam)
     else throw "target universe parameters differ from expected statement"
   match inOrder, universesFor actual expected with
-  | .error e, some levels => (bindWith env target expected levels).mapError fun _ => e
+  | .error e, some levels => (bindWith env target expected levels).mapError (firstUnlessInterrupted e)
   | result, _ => result
 
 /-- Bind the target to the statement under either closure; when neither fits, the error is the first one's. -/
 private def bindStatement (env : Environment) (target : Name) (expected : Statement) :
-    Except String (Environment × Name) := do
+    Except String (Environment × Name × Binding) := do
   let some (.thmInfo actual) := env.toKernelEnv.find? target | throw "target is not a theorem"
   match bindTo env target actual expected.mentioned, expected.inContext? with
-  | .error e, some inContext => (bindTo env target actual inContext).mapError fun _ => e
+  | .error e, some inContext => (bindTo env target actual inContext).mapError (firstUnlessInterrupted e)
   | result, _ => result
 
 private instance : MonadEnv (StateM Environment) where
@@ -917,26 +1431,37 @@ private def markInterrupted (r : Result) : IO Result := do
   match stopped with
   | 1 => return { r with ok := false, canceled := true, errors := #["canceled"] ++ errors }
   | 2 => return { r with ok := false, timedOut := true, errors := #["deadline exceeded"] ++ errors }
-  | _ => return r
+  | _ =>
+    -- A verdict that rests on an elaboration not made again doing the work, an acceptance refused or a rejection, is
+    -- undecided, as a check that its deadline stopped is (B281, B288): by the run's flag, not by the text of its
+    -- errors, which a candidate can log.
+    if r.unsettled then return { r with ok := false, timedOut := true }
+    return r
+
+/-- Whether `e` is the failure of a statement that is not settled (`expectedType`). Only the trusted context's and the
+kernel's exceptions reach the handlers that ask: a candidate's own errors are messages (`diagnostics`). -/
+private def unsettledError? (e : IO.Error) : Bool :=
+  e.toString == notElaboratedAgainText
 
 private def validate (base env : Environment) (expected : Statement) (target : Name) (rl : Bool)
-    (declsMs : Option (IO.Ref Nat) := none) (axiomsMs : Option (IO.Ref Nat) := none) : IO Result := do
-  let (checked, bound, names) ← timed declsMs fun _ => do
+    (declsMs : Option (IO.Ref Nat) := none) (axiomsMs : Option (IO.Ref Nat) := none) : IO (Result × Binding) := do
+  let (checked, bound, binding, names) ← timed declsMs fun _ => do
     let names := addedNames base env
+    let target := boundTarget env target
     unless names.contains target do throw <| IO.userError "target is not among the declarations added"
     ParallelBlocks.note s!"validate: added {names}"
     let checked ← replayAll base env names rl
-    let (checked, bound) ← IO.ofExcept <| bindStatement checked target expected
-    pure (checked, bound, names)
+    let (checked, bound, binding) ← IO.ofExcept <| bindStatement checked target expected
+    pure (checked, bound, binding, names)
   timed axiomsMs fun _ => do
     let axioms := axiomClosure checked (names.push bound)
     let bad := if rl then axioms.filter (fun n => ![``propext, ``Classical.choice, ``Quot.sound].contains n) else #[]
-    return {
+    return ({
       ok := bad.isEmpty
       decls := expected.reported names
       axioms := axioms.map toString
       badAxioms := bad.map toString
-      errors := if bad.isEmpty then #[] else #["proof depends on untrusted axioms"] }
+      errors := if bad.isEmpty then #[] else #["proof depends on untrusted axioms"] }, binding)
 
 /-- A preparation owns its exact command state, checked header, fixed target/type and policy.
 It is not a cache key: preparations from different contexts are never interchangeable. -/
@@ -960,7 +1485,7 @@ def prepare (base : Command.State) (target statement : String) (header := "") (r
     if !result.errors.isEmpty then pure (result, none) else do
       if target.isEmpty || statement.trimAscii.isEmpty then
         throw <| IO.userError "target and statement must be nonempty"
-      if run.state.env.contains target.toName then
+      if holdsTarget run.state.env target.toName then
         throw <| IO.userError "target already exists in the trusted context; the candidate must add it"
       let expected ← expectedType run.state statement rl
       let names := addedNames base.env expected.env
@@ -977,8 +1502,52 @@ def prepare (base : Command.State) (target statement : String) (header := "") (r
         state := expected.after run.state, checked, expected, target := target.toName, rl, headerResult := result,
         headerNames := names, snaps : PreparedTheorem } else none
       pure (result, prepared)
-  catch e => pure ({ errors := #[e.toString] }, none)
-  return ({ result with elapsedMs := (← IO.monoMsNow) - start }, prepared)
+  catch e => pure ({ errors := #[e.toString], unsettled := unsettledError? e }, none)
+  let result := { result with elapsedMs := (← IO.monoMsNow) - start }
+  -- A preparation that a deadline or a cancellation stopped says so, as a check does; one that finished
+  -- is kept, whatever the clock says now.
+  return (← if prepared.isNone then markInterrupted result else pure result, prepared)
+
+/-- Elaborates the candidate `cmd` in `cs` as `elaborateDoingTheWork` does, reusing recent candidates' snapshots
+(`snaps`) the first time only; returns its run, the heartbeats it was charged, and whether it was elaborated again. The
+second time it makes its snapshots in a store of its own, empty, as a first elaboration makes them in `snaps`: without
+any it was counted less than a first elaboration without sharing (0.35% to 1%), and accepted near a limit what that
+one and `lean` reject. A block helper leaves when each elaboration is over, before the validation it has no part in
+(`ParallelBlocks.request`). -/
+private def runCandidate (cs : Command.State) (cmd : String) (rl : Bool) (snaps : CandidateSnaps) :
+    IO (Run × Nat × Bool) := do
+  let (run, spent, again, settled) ← elaborateDoingTheWork cs (fun run => run.error.isSome || run.messages.hasErrors)
+    (fun run text => { run with error := some text }) fun again cs => do
+    let snaps ← if again then IO.mkRef {} else pure snaps
+    withDeferredDecls fun _ => ParallelBlocks.request <| runText cs cmd false rl (snaps? := some snaps)
+  return ({ run with unsettled := !settled }, spent, again)
+where
+  /-- `act ()`, an elaboration of the candidate's commands, collecting the declarations whose kernel check `addDecl`
+  defers where `lean` checks them in a task (`deferredDeclsRef`): each command checks those it added and did not keep
+  (`settleCommand`). At the end, those that a command kept and a later one dropped (a metaprogram can set any
+  environment) are checked: their tasks' errors are the errors of their commands in `lean`, and here of the run.
+  Not charged as heartbeats, as `settleCommand`'s checks (B338). -/
+  withDeferredDecls (act : Unit → IO Run) : IO Run := do
+    unless ← kernelDeferredRef.get do return ← act ()
+    let saved ← deferredDeclsRef.swap (some #[])
+    try
+      let run ← act ()
+      if run.error.isSome || run.messages.hasErrors then return run
+      let some records ← deferredDeclsRef.get | return run
+      let heartbeats ← IO.getNumHeartbeats
+      let mut run := run
+      for r in records do
+        if holdsDeferred run.state.env r then continue
+        match checkDeferred r with
+        | .ok () => pure ()
+        | .error .interrupted =>
+          run := { run with error := some interruptedText }
+          break
+        | .error e => run := { run with messages := run.messages.add (deferredError r e) }
+      IO.setNumHeartbeats heartbeats
+      return run
+    finally
+      deferredDeclsRef.set saved
 
 /-- Check a fresh candidate against a preparation's fixed statement. Candidate declarations are
 independently replayed through the kernel; no candidate state is saved in the preparation. -/
@@ -986,10 +1555,12 @@ def checkPrepared (prepared : PreparedTheorem) (cmd : String)
     (onAccepted : Environment → Array Name → IO Unit := fun _ _ => pure ()) : IO Result := do
   let start ← IO.monoMsNow
   let result ← try
-    let run ← runText prepared.state cmd false prepared.rl (snaps? := some prepared.snaps)
+    -- The candidate starts with the thread's memos empty (see `check`).
+    discard Meta.releaseDefEqFailures
+    let (run, _, _) ← runCandidate prepared.state cmd prepared.rl prepared.snaps
     let result ← diagnostics run
     if !result.errors.isEmpty then pure result else do
-      let checked ← validate prepared.checked run.state.env prepared.expected prepared.target prepared.rl
+      let (checked, _) ← validate prepared.checked run.state.env prepared.expected prepared.target prepared.rl
       let header := prepared.headerResult
       let axioms := ((header.axioms ++ checked.axioms).toList.eraseDups.toArray).qsort
         (fun a b => Name.lt a.toName b.toName)
@@ -1003,7 +1574,8 @@ def checkPrepared (prepared : PreparedTheorem) (cmd : String)
 /-- Elaborate against the already closed trusted type without registering the target.
 Section variables are binders in that type; the proof must introduce them itself. -/
 private def elaborateProof (prepared : PreparedTheorem) (stx : Syntax) :
-    Command.CommandElabM Expr := orLoggedErrors <|
+    Command.CommandElabM Expr := orLoggedErrors do
+  forgetStuckInstances
   Command.liftTermElabM <| Term.withDeclName prepared.target <|
     Term.withLevelNames prepared.expected.mentioned.levelParams <| withRef stx do
       let value ← Term.elabTermEnsuringType stx prepared.expected.mentioned.type
@@ -1024,10 +1596,11 @@ private def validateProof (prepared : PreparedTheorem) (env : Environment) (valu
   if env.contains prepared.target then throw "proof elaboration must not register the target"
   let names := addedNames prepared.checked env
   let checked ← replay prepared.checked env names prepared.rl
-  -- The target type comes only from preparation. This is its sole kernel addition.
+  -- The target type comes only from preparation. This is its sole kernel addition, under the limits of the scope
+  -- the proof was elaborated in, where `lean` checks a theorem stated there (B330).
   let checked ← kernelAdd checked (.thmDecl {
     name := prepared.target, levelParams := prepared.expected.mentioned.levelParams,
-    type := prepared.expected.mentioned.type, value })
+    type := prepared.expected.mentioned.type, value }) (limitsOf prepared.state.scopes.head!.opts)
   let names := names.push prepared.target
   let axioms := axiomClosure checked names
   let bad := if prepared.rl then axioms.filter (fun n => ![``propext, ``Classical.choice, ``Quot.sound].contains n) else #[]
@@ -1042,6 +1615,7 @@ callback receives the reconstructed checked environment, including the target th
 private def checkProofOfMentioned (prepared : PreparedTheorem) (proof : String)
     (onAccepted : Environment → Array Name → IO Unit) : IO Result := do
   let start ← IO.monoMsNow
+  let unsettled ← IO.mkRef false
   let result ← try
     let stx ← IO.ofExcept <| Parser.runParserCategory prepared.state.env `term proof "<proof>"
     if prepared.rl then
@@ -1051,10 +1625,26 @@ private def checkProofOfMentioned (prepared : PreparedTheorem) (proof : String)
     let ctx := Parser.mkInputContext proof "<proof>"
     let context : Command.Context := {
       fileName := ctx.fileName, fileMap := ctx.fileMap, snap? := none, cancelTk? := none }
-    match ← ((elaborateProof prepared stx).run context |>.run prepared.state).toIO' with
+    -- The proof starts with the thread's memos empty (see `check`). An elaboration that overflowed a heartbeat limit
+    -- only through recorded charges is decided by one that does the work (`elaborateDoingTheWork`).
+    discard Meta.releaseDefEqFailures
+    let (elaborated, _, _, settled) ← elaborateDoingTheWork prepared.state
+      (fun | .ok (_, state) => state.messages.hasErrors | .error _ => true)
+      (fun _ text => .error (.error .missing text)) fun _ state => withDeferredProofDecls do
+        -- `lean` elaborates a theorem's proof in a task, whose kernel heartbeat count starts at 0 (B341).
+        let outcome ← withFreshKernelCount <|
+          ParallelBlocks.request ((elaborateProof prepared stx).run context |>.run state).toIO'
+        -- Its tasks end while the log of charges is on, as a command's do (`elaborate`), so that an overflow in one
+        -- of them is noted for it (review-c29 D3, B296).
+        if let .ok (_, state) := outcome then discard <| tasksEnded state
+        return outcome
+    unsettled.set !settled
+    match elaborated with
     | .error e => pure { errors := #[← exceptionText e] }
     | .ok (value, state) =>
-      let result ← diagnostics { state, messages := completedMessages state }
+      -- Until the check's deadline or cancellation (`tasksEnded`).
+      let result ← if ← tasksEnded state then diagnostics { state, messages := completedMessages state }
+        else pure { errors := #[interruptedText] }
       if !result.errors.isEmpty then pure result else
         match validateProof prepared state.env value with
         | .error error => pure { result with errors := #[error] }
@@ -1067,7 +1657,26 @@ private def checkProofOfMentioned (prepared : PreparedTheorem) (proof : String)
             decls := header.decls ++ checked.decls, axioms,
             warnings := result.warnings ++ header.warnings }
   catch e => pure { errors := #[e.toString] }
-  markInterrupted { result with elapsedMs := (← IO.monoMsNow) - start }
+  markInterrupted { result with elapsedMs := (← IO.monoMsNow) - start, unsettled := ← unsettled.get }
+where
+  /-- `act`, the proof's elaboration, collecting the declarations whose kernel check `addDecl` defers where `lean`
+  checks them in a task (`deferredDeclsRef`); those it added and did not keep are then checked as a command's are
+  (`settleCommand`), a failure being an error of the proof. Those it kept are checked with the target
+  (`validateProof`, B338). -/
+  withDeferredProofDecls (act : IO (Except Exception (Expr × Command.State))) :
+      IO (Except Exception (Expr × Command.State)) := do
+    unless ← kernelDeferredRef.get do return ← act
+    let saved ← deferredDeclsRef.swap (some #[])
+    try
+      let outcome ← act
+      let .ok (value, state) := outcome | return outcome
+      -- One whose tasks have not ended by the deadline is reported as interrupted (`tasksEnded`).
+      unless ← tasksEnded state do return outcome
+      match ← settleCommand 0 #[.mk { diagnostics := .empty } state.snapshotTasks] state.env with
+      | none => return .error (.internal interruptExceptionId)
+      | some errors => return .ok (value, { state with messages := errors.foldl (·.add ·.2) state.messages })
+    finally
+      deferredDeclsRef.set saved
 
 /-- Whether a check failed for want of an instance. -/
 private def wantsInstance (result : Result) : Bool :=
@@ -1077,7 +1686,9 @@ private def wantsInstance (result : Result) : Bool :=
 variables it mentions and, when the proof does not fit that, closed as Lean closes a theorem with this
 statement. A theorem also takes the instance variables that depend only on variables it takes, and a proof may
 need them. When neither fits, the errors are those of the first, unless it fails for want of an instance: the
-proof is then taken to be written for the second, whose errors say what else is wrong with it. -/
+proof is then taken to be written for the second, whose errors say what else is wrong with it. When the second is
+undecided (stopped by its deadline or a cancellation, or not settled: `markInterrupted`), so is the check: the proof
+may be written for it (B289). -/
 def checkProof (prepared : PreparedTheorem) (proof : String)
     (onAccepted : Environment → Array Name → IO Unit := fun _ _ => pure ()) : IO Result := do
   let mentioned ← checkProofOfMentioned prepared proof onAccepted
@@ -1085,6 +1696,7 @@ def checkProof (prepared : PreparedTheorem) (proof : String)
   let some goal := prepared.expected.inContext? | return mentioned
   let asTheorem := { prepared with expected := { prepared.expected with mentioned := goal, inContext? := none } }
   let inContext ← checkProofOfMentioned asTheorem proof onAccepted
+  if inContext.timedOut || inContext.canceled then return inContext
   return if inContext.errors.isEmpty || wantsInstance mentioned then inContext else mentioned
 
 /-- The trusted part of a one-shot request after elaboration: the header's command state and
@@ -1256,14 +1868,24 @@ def ensureSearchIndexes (env : Environment) (cmd : String) (step := false) : IO 
       IO.eprintln s!"[leaner] built the library-search indexes for this request (exact?: {exact}, rw?: {rw}) in {(← IO.monoMsNow) - t0} ms"
     catch e => IO.eprintln s!"[leaner] WARNING: could not build the library-search indexes ({e}); the search builds them"
 
-/-- `header` and `statement` must come from the trusted harness; only `cmd` is candidate text. -/
+/-- Whether each request reports the heartbeats its candidate's elaboration was charged (`LEANER_ROW_HEARTBEATS`, read
+once): two builds, or two orders of the same requests, can then be compared request by request. -/
+private builtin_initialize rowHeartbeats : Bool ← return (← IO.getEnv "LEANER_ROW_HEARTBEATS").isSome
+
+/-- `header` and `statement` must come from the trusted harness; only `cmd` is candidate text. `onAccepted` gets an
+accepted candidate's environment, the declarations it added with the header's, and the statement its target was
+bound to. -/
 def check (base : Command.State) (req : Request) (rl : Bool)
-    (onAccepted : Environment → Array Name → IO Unit := fun _ _ => pure ()) : IO Result := do
+    (onAccepted : Environment → Array Name → Binding → IO Unit := fun _ _ _ => pure ()) : IO Result := do
   let start ← IO.monoMsNow
+  -- The kernel's check of each declaration is left to `validate`, whatever an earlier candidate's code set (B337).
+  kernelDeferredRef.set true
   ensureSearchIndexes base.env req.cmd
   let elabMs ← IO.mkRef 0
   let declsMs ← IO.mkRef 0
   let axiomsMs ← IO.mkRef 0
+  let charged ← IO.mkRef none
+  let rechecked ← IO.mkRef false
   let result ← try
     let headerText := req.header.getD ""
     let key := trustedKey base headerText req.statement rl
@@ -1274,7 +1896,7 @@ def check (base : Command.State) (req : Request) (rl : Bool)
       | some ctx => pure (ctx.header, ctx.headerResult)
       | none => outsideTheRequest (runTrustedHeader base headerText rl)
     if !headerResult.errors.isEmpty then pure headerResult else do
-      if header.state.env.contains req.target.toName then
+      if holdsTarget header.state.env req.target.toName then
         throw <| IO.userError "target already exists in the trusted context; the candidate must add it"
       let (header, expected, snaps) ← match cached with
         | some ctx => pure (ctx.header, ctx.expected, ctx.snaps)
@@ -1285,16 +1907,21 @@ def check (base : Command.State) (req : Request) (rl : Bool)
           cacheTrusted key { header, headerResult, expected, snaps }
           pure (header, expected, snaps)
       let (run, result) ← timed (some elabMs) fun _ => do
-        let run ← runText (expected.after header.state) req.cmd false rl (snaps? := some snaps)
-        -- Elaboration is over: a block helper leaves here, before the validation it has no part in.
-        ParallelBlocks.requestDone
+        -- The candidate starts with the thread's memos empty, whether its trusted context was elaborated
+        -- just now or kept from an earlier request: what they hold decides how much work, and so how many
+        -- heartbeats, the candidate's elaboration takes.
+        discard Meta.releaseDefEqFailures
+        let (run, spent, again) ← runCandidate (expected.after header.state) req.cmd rl snaps
+        if rowHeartbeats then charged.set (some spent)
+        rechecked.set again
         pure (run, ← diagnostics run)
       if !result.errors.isEmpty then pure result else do
-        let checked ← validate base.env run.state.env expected req.target.toName rl (some declsMs) (some axiomsMs)
+        let (checked, binding) ←
+          validate base.env run.state.env expected req.target.toName rl (some declsMs) (some axiomsMs)
         if checked.ok then
-          timed (some axiomsMs) fun _ => onAccepted run.state.env (addedNames base.env run.state.env)
+          timed (some axiomsMs) fun _ => onAccepted run.state.env (addedNames base.env run.state.env) binding
         pure { checked with warnings := result.warnings ++ headerResult.warnings }
-  catch e => pure { errors := #[e.toString] }
+  catch e => pure { errors := #[e.toString], unsettled := unsettledError? e }
   ParallelBlocks.requestDone
   let elapsed := (← IO.monoMsNow) - start
   let elaboration ← elabMs.get
@@ -1302,12 +1929,39 @@ def check (base : Command.State) (req : Request) (rl : Bool)
   let axioms ← axiomsMs.get
   markInterrupted { result with
     elapsedMs := elapsed, msElab := elaboration, msDecls := decls, msAxioms := axioms,
-    msSetup := elapsed - elaboration - decls - axioms }
+    msSetup := elapsed - elaboration - decls - axioms, heartbeats := ← charged.get, rechecked := ← rechecked.get }
 
-/-- `cs` with Lean's own kernel check of every declaration on, as `lean` runs it on a file. -/
+/-- `cs` as `lean` runs a file: with `Elab.async` and `internal.cmdlineSnapshots` on, as `lean` turns them on for a
+file (`runFrontend`), so that the file's code reads them as there and `#where` shows what it shows there. Where
+`Elab.async` is on, the checker elaborates as `lean` does with it on, in order (`Lean.Turbo.inOrderAsync`); a file
+that turns it off or erases it is elaborated synchronously from there on, as in `lean`. Lean's own kernel check of
+every declaration is on where the file is elaborated (`withKernelChecked`). -/
 private def withKernelChecks (cs : Command.State) : Command.State :=
   { cs with scopes := cs.scopes.modifyHead fun scope =>
-      { scope with opts := scope.opts.setBool `debug.skipKernelTC false } }
+      { scope with opts := scope.opts.setBool `Elab.async true |>.setBool `internal.cmdlineSnapshots true } }
+
+/-- `act` with the kernel's check of each declaration made where `addDecl` adds it, as `lean` makes it, not left to
+the checker (`kernelDeferredRef`). -/
+private def withKernelChecked (act : IO α) : IO α := do
+  let deferred ← kernelDeferredRef.swap false
+  try act finally kernelDeferredRef.set deferred
+
+/-- `opts` with the checker's per-command heartbeat budget `heartbeats` (`--heartbeats`), which is set in them only
+where it is not Lean's default: a candidate's code then finds `maxHeartbeats` set where `lean` would have it set
+(B337). -/
+def heartbeatOptions (heartbeats : Nat) (opts : Options := {}) : Options :=
+  if heartbeats == maxHeartbeats.defValue then opts.erase `maxHeartbeats else opts.set `maxHeartbeats heartbeats
+
+/-- Runs `act` and returns the `example`s it elaborated, each with the environment before it and the one it
+was added to (`Lean.Turbo.fileExamples`), whatever command elaborated them: `example` discards its
+environment, so its axioms are read there. -/
+private def withFileExamples (act : IO α) : IO (α × Array (Environment × Environment)) := do
+  fileExamples.set (some #[])
+  try
+    let a ← act
+    return (a, (← fileExamples.get).getD #[])
+  finally
+    fileExamples.set none
 
 /-- The messages of a file, each with its line and column. -/
 private def fileMessages (run : Run) : IO Result := do
@@ -1320,20 +1974,93 @@ private def fileMessages (run : Run) : IO Result := do
   if let some error := run.error then result := { result with errors := result.errors.push error }
   return result
 
-/-- Checks a whole file, after its imports, as `lean` checks it: every declaration and `example` is
-elaborated and checked by Lean's kernel, and there is no statement to bind. The file is accepted
-when it has no errors and, under `rl`, its declarations' and `example`s' axioms are the trusted ones. -/
-def checkFile (base : Command.State) (src : String) (rl : Bool) : IO Result := do
+/-- The references that the imported libraries made with `initialize` (an `[init]` declaration of type `IO.Ref` or
+`ST.Ref`, in a module outside `Init`, `Std`, `Lean` and `Lake`), each with the value it held once the imports were
+loaded, which every `lean FILE` starts with: Mathlib keeps a file's own state in some (`#allow_unused_tactic`, the
+`linter.minImports` linter). Recorded by the first `resetLibraryRefs`. A value is held as a `Nat`, a type whose
+values may be scalars, and is only put back, never read. -/
+private builtin_initialize libraryRefs : IO.Ref (Option (Array (IO.Ref Nat × Nat))) ← IO.mkRef none
+
+private unsafe def importedLibraryRefsUnsafe (env : Environment) : IO (Array (IO.Ref Nat × Nat)) := do
+  let env' := env.setExporting false
+  let mut refs := #[]
+  for mod in env.header.modules, modIdx in 0...env.header.modules.size do
+    if [`Init, `Std, `Lean, `Lake].any (·.isPrefixOf mod.module) then continue
+    -- The declarations whose initializers the import ran (`runInitAttrForMod`), and only those.
+    let entries := regularInitAttr.ext.getModuleEntries env modIdx
+    let entries := entries ++ (regularInitAttr.ext.getModuleIREntries env modIdx).filter (!entries.contains ·)
+    for (decl, initDecl) in entries do
+      if initDecl.isAnonymous then continue
+      if mod.irPhases == .runtime && getIRPhases env decl == .runtime then continue
+      let some ci := env'.find? decl | continue
+      unless ci.type.isAppOf ``IO.Ref || ci.type.isAppOf ``ST.Ref do continue
+      if let .ok ref := env.evalConst (checkMeta := false) (IO.Ref Nat) {} decl then
+        refs := refs.push (ref, ← ref.get)
+  return refs
+
+@[implemented_by importedLibraryRefsUnsafe]
+private opaque importedLibraryRefs (env : Environment) : IO (Array (IO.Ref Nat × Nat))
+
+/-- Puts back the values that the imported libraries' references held once the imports were loaded (`libraryRefs`),
+which the first call, made before any file is checked, records from `env`: so each file starts with them, as each
+`lean FILE` does, whatever the files that the process checked before it put there. -/
+def resetLibraryRefs (env : Environment) : IO Unit := do
+  match ← libraryRefs.get with
+  | some refs => for (ref, value) in refs do ref.set value
+  | none => libraryRefs.set (some (← importedLibraryRefs env))
+
+/-- What Lean's kernel did not accept of the constants that elaborating a file added to `env`, those added since
+`before?` when it is given (an `example`'s): a constant the kernel environment lacks, or holds only as an axiom
+when it was added as something else. `addDecl` adds a declaration that the kernel rejects as an axiom
+(`addAsAxiom`) and reports the kernel's error, which a file can keep from being reported: `#guard_msgs` takes it,
+or a metaprogram catches it. A theorem whose elaboration ends in an exception that Lean does not turn into a
+`sorry` (an interruption that the file's own code throws, or the maximum recursion depth or the heartbeat limit
+reached) never reaches the kernel: Lean leaves it out, and `#guard_msgs` can take the errors it logs. Every
+declaration and `example` of a checked file passed Lean's kernel, so a file with any of these is wrong, whatever
+`lean` reports for it, as a `sorry` that `#guard_msgs` takes leaves a file incomplete. -/
+private def kernelMisses (env : Environment) (before? : Option Environment := none) : BaseIO (Array String) := do
+  let kernel := env.toKernelEnv
+  let before? := before?.map (·.setExporting false)
+  let mut misses := #[]
+  for c in ← (env.setExporting false).getLocalConstantInfos do
+    if before?.any (·.containsOnBranch c.name) then continue
+    match kernel.find? c.name with
+    | none =>
+      misses := misses.push
+        s!"`{c.name}` is not in Lean's kernel environment: its elaboration or its kernel check did not complete"
+    | some ci =>
+      if c.kind != .axiom && ci matches .axiomInfo _ then
+        misses := misses.push s!"Lean's kernel rejected `{c.name}`, an error the file does not report: \
+          `{c.name}` is an axiom there"
+  return misses
+
+/-- Checks a whole file as `lean` checks it: its header is read as `lean` reads it, and a file with a header
+must have `base`'s, whose environment it is checked in (`headerStart`); every declaration and `example`
+after it is elaborated and checked by Lean's kernel, and there is no statement to bind. A file with no
+command after its header, only whitespace and comments, has nothing to check, as in `lean`. The file is
+accepted when it has no errors, Lean's kernel accepted all of it (`kernelMisses`) and, under `rl`, its
+declarations' and `example`s' axioms are the trusted ones. `fileName` is the name its messages and `getFileName`
+give, as `lean FILE` gives the path. The linters a file registers are dropped before the next file of the
+process (`Command.Turbo.resetLinters`), as each `lean FILE` starts with its imports' linters, and so are the
+values a file leaves in the references of the imported libraries (`resetLibraryRefs`). -/
+def checkFile (base : Command.State) (src : String) (rl : Bool) (fileName := "<check>") : IO Result := do
   let start ← IO.monoMsNow
   let result ← try
-    let run ← runText (withKernelChecks base) src false rl (captureExamples := true)
+    Command.Turbo.resetLinters
+    resetLibraryRefs base.env
+    let (run, examples) ← withFileExamples <| withKernelChecked <| ParallelBlocks.request <|
+      runText (withKernelChecks base) src false rl (fileName := fileName) (fileHeader := true)
     let result ← fileMessages run
     if !result.errors.isEmpty then pure result else
+    let mut misses ← kernelMisses run.state.env
+    for (beforeEnv, exEnv) in examples do
+      misses := misses ++ (← kernelMisses exEnv beforeEnv)
+    if !misses.isEmpty then pure { result with errors := misses } else
     let names := addedNames base.env run.state.env
     let mut allAxioms : NameSet := {}
     for a in axiomClosure run.state.env names do
       allAxioms := allAxioms.insert a
-    for (beforeEnv, exEnv) in run.exampleEnvs do
+    for (beforeEnv, exEnv) in examples do
       let exNames := addedNames beforeEnv exEnv
       if !exNames.isEmpty then
         for a in axiomClosure exEnv exNames do

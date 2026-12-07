@@ -55,6 +55,12 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         help="Path to a prebuilt Mathlib Lake project for @pytest.mark.mathlib tests.",
     )
     group.addoption(
+        "--lean4-mirror",
+        action="store",
+        default=os.environ.get("LEANER_E2E_LEAN4_MIRROR", ""),
+        help="A bare mirror of Lean's tags, as build-version.sh keeps in build/cache/lean4.git (its default).",
+    )
+    group.addoption(
         "--run-slow-build",
         action="store_true",
         default=False,

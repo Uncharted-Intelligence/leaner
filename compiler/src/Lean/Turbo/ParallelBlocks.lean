@@ -8,6 +8,7 @@ prelude
 public import Lean.Elab.SyntheticMVars
 public import Lean.Elab.Tactic.BuiltinTactic
 import Lean.AddDecl
+import Lean.Meta.SharedScope
 import Lean.Util.FoldConsts
 import Lean.Util.CollectLevelParams
 import Std.Data.HashMap
@@ -27,13 +28,17 @@ it claimed to a file and exits at the end of the main block. When the parent's m
 the helpers and adds each such theorem, kernel-checked, with the heartbeats its helper spent; a block a helper
 could not prove or serialize it proves itself, with the messages placed where the block was. Verdicts, the
 final term's axioms and the messages come out as in one process, and helpers write nothing to the worker's
-output.
+output, except near a heartbeat limit: a helper proves a block from the state at its fork, without what the
+blocks proved since in other processes left in Lean's caches, so a limit that a block nears can overflow in one
+process and not in the other (docs/performance.md, B282).
 -/
 
 namespace Lean.Turbo.ParallelBlocks
 open Lean Elab Term Meta
 
 @[extern "lean_turbo_fork"] opaque forkProcess : IO UInt32
+/-- Whether this process runs single-threaded (`lean_set_single_threaded`), the only kind that forks helpers. -/
+@[extern "lean_turbo_is_single_threaded"] opaque isSingleThreaded : BaseIO Bool
 /-- This process's pipe, by which a process forked from it ends (`endWith`) when this one is gone. -/
 @[extern "lean_turbo_owner_pipe"] opaque ownerPipe : IO UInt32
 @[extern "lean_turbo_end_with"] opaque endWith (pipe : UInt32) : IO Unit
@@ -54,6 +59,15 @@ pool; `loadClear` empties a worker's slot. -/
 @[extern "lean_turbo_load_add"] opaque loadAdd (slot add sub : UInt32) : IO Unit
 @[extern "lean_turbo_load_free"] opaque loadFree : IO UInt32
 @[extern "lean_turbo_load_clear"] opaque loadClear (slot : UInt32) : IO Unit
+/-- Whether this thread's elaboration overflowed a heartbeat limit only through recorded charges, or a limit overflowed
+in a thread whose log is off (B286), noted while the checker logs them (`Lean.Turbo.setChargeLog`; `runtime/turbo.c`).
+A helper forked during that elaboration logs and notes as its parent did. -/
+@[extern "lean_turbo_overflow_noted"] opaque overflowNoted : BaseIO Bool
+/-- Notes, if the log is on, such an overflow that a helper's block made for this thread's elaboration. -/
+@[extern "lean_turbo_set_overflow_noted"] opaque setOverflowNoted (on : Bool) : BaseIO Unit
+/-- The heartbeats recorded as charges since the count given; `0` with the log off, `UInt64.size - 1` when the log does
+not know them all. -/
+@[extern "lean_turbo_charged_since"] opaque chargedSince (count : UInt64) : BaseIO UInt64
 
 /-- The slot of the load page for the helpers of the pool's worker `index`. A worker that dies with helpers
 alive cannot take them off the page, so each counts in a slot of its own, which the engine clears then. Past
@@ -339,6 +353,10 @@ builtin_initialize forkedRef : IO.Ref Bool ← IO.mkRef false
 builtin_initialize helpersRef : IO.Ref (Array UInt32) ← IO.mkRef #[]
 /-- Whether this process is a helper. -/
 builtin_initialize isChildRef : IO.Ref Bool ← IO.mkRef false
+/-- Whether a request's elaboration is under way (`request`): helpers fork only then, since only its end lets
+them go. A helper forked anywhere else would outlive the code that forked it, and go on as its parent would:
+answering the request a second time and taking the next ones. -/
+builtin_initialize requestRef : IO.Ref Bool ← IO.mkRef false
 /-- The slot of the load page this process counts its helpers in: a pool worker's own (`workerSlot`). -/
 builtin_initialize helperSlotRef : IO.Ref UInt32 ← IO.mkRef 1
 builtin_initialize parentPidRef : IO.Ref UInt32 ← IO.mkRef 0
@@ -346,9 +364,23 @@ builtin_initialize parentPidRef : IO.Ref UInt32 ← IO.mkRef 0
 builtin_initialize spentRef : IO.Ref Nat ← IO.mkRef 0
 /-- How many blocks the worker proved itself, this request. -/
 builtin_initialize provedRef : IO.Ref Nat ← IO.mkRef 0
-/-- The block theorems this process added: a candidate restored from an earlier one's snapshot refers to
+/-- A theorem this process added for a block (`addAux`), or a lemma a block made (`addLemmas`), as `ensureAux` adds
+it again: a block's as a block's (`blockTheoremsExt`), a lemma under its kernel limits. -/
+structure AuxTheorem where
+  params : List Name
+  type   : Expr
+  value  : Expr
+  /-- A lemma's kernel limits; `none` for a block's theorem. -/
+  lemmaLimits? : Option Turbo.KernelLimits
+/-- The block theorems and lemmas this process added: a candidate restored from an earlier one's snapshot refers to
 that one's. -/
-builtin_initialize auxRef : IO.Ref (NameMap (List Name × Expr × Expr)) ← IO.mkRef {}
+builtin_initialize auxRef : IO.Ref (NameMap AuxTheorem) ← IO.mkRef {}
+/-- The theorems that blocks proved apart were added as (`addAux`). The checker gives the kernel such a theorem's
+proof where it is used, as `lean` has a block's proof in the proof that contains it, so that the two are checked
+together: under the limits, and in the heartbeat count, of the declaration that contains them (B342). In the
+environment, like `Turbo.kernelLimitsExt`. -/
+builtin_initialize blockTheoremsExt : EnvExtension NameSet ←
+  registerEnvExtension (pure {}) (asyncMode := .local)
 
 /-- Every message logged so far, reported ones first, as the command's output lists them. -/
 def allMessages (log : MessageLog) : Array Message := log.reported.toArray ++ log.unreported.toArray
@@ -467,7 +499,12 @@ def auxName (s : Session) (j : Nat) : TermElabM Name := do
 the worker has spent enough in blocks and while this session has blocks left. -/
 def helpersAllowed (s : Session) (cfg : Config) : IO Nat := do
   let count := (← helpersRef.get).size
-  if (← isChildRef.get) || cfg.helpers == 0 || s.haveBlocks.size < cfg.minBlocks then return count
+  if (← isChildRef.get) || cfg.helpers == 0 || !(← requestRef.get) || s.haveBlocks.size < cfg.minBlocks then
+    return count
+  -- A multi-threaded process (`--mt-workers`, a whole file, `--mode inline`) keeps its task threads, which a
+  -- fork does not copy while the child's task manager still counts them: a helper's task then waited for a
+  -- thread that was not there, and the request for the blocks the helper had claimed, until `--timeout`.
+  unless ← isSingleThreaded do return count
   let spent ← spentRef.get
   if spent < cfg.forkAfterMs || spent < cfg.meanBlockMs * (← provedRef.get) then return count
   if s.next + 1 ≥ s.haveBlocks.size then return count
@@ -507,12 +544,15 @@ def claimBlock (s : Session) (j : Nat) : IO Bool := do
   if j ≥ claimSlots then return !child
   claimSlot (s.id % 4).toUInt32 j.toUInt32
 
-def heartbeatHeader (hb : Nat) : ByteArray :=
-  let n := hb.toUInt64
-  ⟨(Array.range 8).map fun i => (n >>> (8 * i).toUInt64).toUInt8⟩
+/-- A report's first 16 bytes: the heartbeats its block spent, then the part of them recorded as charges, with the top
+bit set when the block overflowed a limit only through such charges. -/
+def heartbeatHeader (hb charged : Nat) (overflowed : Bool) : ByteArray :=
+  let word (n : UInt64) := (Array.range 8).map fun i => (n >>> (8 * i).toUInt64).toUInt8
+  let c := (charged.toUInt64 &&& 0x7FFFFFFFFFFFFFFF) ||| (if overflowed then 0x8000000000000000 else 0)
+  ⟨word hb.toUInt64 ++ word c⟩
 
-def readHeartbeats (bytes : ByteArray) : Nat :=
-  (List.range 8).foldr (fun i acc => acc * 256 + bytes[i]!.toNat) 0
+def readWord (bytes : ByteArray) (at_ : Nat) : Nat :=
+  (List.range 8).foldr (fun i acc => acc * 256 + bytes[at_ + i]!.toNat) 0
 
 /-- How many constants this file added: a block that adds one cannot be sent, its proof would name it. -/
 def localConstants (env : Environment) : Nat :=
@@ -526,6 +566,9 @@ structure Lemma where
   value  : Expr
   /-- `none` for a theorem; a definition's safety otherwise (`mkAuxLemma` makes unsafe ones opaque). -/
   safety : Option DefinitionSafety
+  /-- The kernel limits `lean` checks it under, those in force where the block made it (`Turbo.kernelLimitsExt`):
+  the parent adds it under them, not under its own where it joins the block (B342). -/
+  limits : Turbo.KernelLimits := { maxHeartbeats := 0, maxRecDepth := 0 }
 
 def Lemma.toDeclaration (l : Lemma) : Declaration :=
   match l.safety with
@@ -547,7 +590,7 @@ def addedLemmas (env0 : Environment) (auxName : Name) : TermElabM (Option (Array
     if env0.constants.map₂.contains c || isReservedName env c then continue
     let some l := Lemma.ofConstant? info | note s!"block added {c}, which cannot be sent"; return none
     unless auxName.isPrefixOf c do note s!"block added {c} outside its name"; return none
-    lemmas := lemmas.push l
+    lemmas := lemmas.push { l with limits := ((Turbo.kernelLimitsExt.getState env).find? c).getD l.limits }
   return some lemmas
 
 /-- What a helper reports for a block it proved: the messages the block logged and, when it can be sent,
@@ -578,6 +621,8 @@ def encodeLemma (l : Lemma) : Codec.M Unit := do
   encodeNames l.params
   encodeTerm l.type
   encodeTerm l.value
+  Codec.nat l.limits.maxHeartbeats
+  Codec.nat l.limits.maxRecDepth
 
 def encodeReport (messages : Array SerialMessage) (proof? : Option (ByteArray × Array Lemma))
     : Except String ByteArray :=
@@ -595,13 +640,21 @@ def encodeReport (messages : Array SerialMessage) (proof? : Option (ByteArray ×
 /-- In a helper: block `j`'s report to its file; without one the parent proves the block itself. -/
 def emitResult (s : Session) (j : Nat) (auxName : Name) (decl : MetavarDecl) (fvars : Array Expr)
     (mvarId : MVarId) (msgs0 hb0 : Nat) (env0 : Environment) : TermElabM Unit := do
+  -- The block's heartbeats are what proving it took: the report is the helper's own work, which `lean` does not do,
+  -- and the parent adds these heartbeats to the proof's count (B348).
+  let hb := (← IO.getNumHeartbeats) - hb0
   let report? ← try
       let (messages, proof?) ← blockReport auxName decl fvars mvarId msgs0 env0
       pure (encodeReport messages proof?).toOption
     catch _ => pure none
-  let hb := (← IO.getNumHeartbeats) - hb0
+  -- The charges among them, and an overflow they made, go to the parent, whose elaboration this block is part of: an
+  -- overflow there is elaborated again, doing the work, as in one process (B280). Charges the log cannot count are
+  -- all of them, and an overflow: the safe side.
+  let charged ← chargedSince hb0.toUInt64
+  let noted ← overflowNoted
+  let (charged, overflowed) := if charged == 0xFFFFFFFFFFFFFFFF then (hb, true) else (min charged.toNat hb, noted)
   if let some bytes := report? then
-    IO.FS.writeBinFile (← resultFile s j true) (heartbeatHeader hb ++ bytes)
+    IO.FS.writeBinFile (← resultFile s j true) (heartbeatHeader hb charged overflowed ++ bytes)
 
 /-- The universe names a block's theorem takes: those its statement `type` or the main goal mentions, in the
 order declared. A theorem over every name in scope would leave the others in the candidate's own term, which
@@ -703,6 +756,10 @@ partial def awaitReports (s : Session) (waiting : Array UInt32) : IO Unit := do
 /-- A helper's report on a block. -/
 structure Report where
   heartbeats : Nat
+  /-- The part of `heartbeats` recorded as charges in the helper. -/
+  charged    : Nat := 0
+  /-- Whether the block overflowed a heartbeat limit only through recorded charges. -/
+  overflowed : Bool := false
   messages   : Array SerialMessage
   /-- The proof, with the lemmas it needs in an order that adds each before its users. -/
   proof?     : Option (Expr × Array Lemma)
@@ -724,8 +781,9 @@ def decodeLemma : Codec.D Lemma := do
   let params ← decodeNames
   let type ← decodeTerm
   let value ← decodeTerm
+  let limits := { maxHeartbeats := ← Codec.rnat, maxRecDepth := ← Codec.rnat }
   let safety := match kind with | 0 => none | 1 => some .safe | 2 => some .unsafe | _ => some .partial
-  return { name, params, type, value, safety }
+  return { name, params, type, value, safety, limits }
 
 def decodeMessages : Codec.D (Array SerialMessage) := do
   let n ← Codec.rnat
@@ -747,9 +805,10 @@ def decodeBody : Codec.D (Array SerialMessage × Option (Expr × Array Lemma)) :
   return (messages, some (proof, lemmas))
 
 def decodeReport (bytes : ByteArray) : Except String Report := do
-  if bytes.size < 8 then throw "short report"
-  let (messages, proof?) ← decodeBody.run' { buf := bytes.extract 8 bytes.size }
-  return { heartbeats := readHeartbeats bytes, messages, proof? }
+  if bytes.size < 16 then throw "short report"
+  let (messages, proof?) ← decodeBody.run' { buf := bytes.extract 16 bytes.size }
+  let word := readWord bytes 8
+  return { heartbeats := readWord bytes 0, charged := word % 2 ^ 63, overflowed := word ≥ 2 ^ 63, messages, proof? }
 
 /-- The helper's report on block `p`, if it wrote one. -/
 def helperReport (s : Session) (p : Pending) : TermElabM (Option Report) := do
@@ -779,21 +838,29 @@ def addQuietly (decl : Declaration) : TermElabM Bool := do
     note s!"declaration {decl.getNames} refused: {← e.toMessageData.toString}"
     setEnv env; setDeclNGen ngen; return false
 
+/-- `addQuietly` under the kernel limits `limits`, which `addDecl` records for the kernel's check (B330): a lemma's,
+those in force where its block made it, not those where the block joins (B342). Only the options change: the
+elaboration runs on under its own limits. -/
+def addUnder (limits : Turbo.KernelLimits) (decl : Declaration) : TermElabM Bool := do
+  let set (o : Options) := maxRecDepth.set (maxHeartbeats.set o (limits.maxHeartbeats / 1000)) limits.maxRecDepth
+  withTheReader Core.Context (fun c => { c with options := set c.options }) (addQuietly decl)
+
 /-- Adds the lemmas a helper's block made, each after those it uses; `false` if one cannot be added. -/
 partial def addLemmas (lemmas : Array Lemma) : TermElabM Bool := do
   if lemmas.isEmpty then return true
   let ready ← lemmas.filterM fun l => return (← constantsAvailable l.type) && (← constantsAvailable l.value)
   if ready.isEmpty then note "lemmas depend on each other circularly"; return false
   for l in ready do
-    unless ← addQuietly l.toDeclaration do return false
-    auxRef.modify (·.insert l.name (l.params, l.type, l.value))
+    unless ← addUnder l.limits l.toDeclaration do return false
+    auxRef.modify (·.insert l.name { params := l.params, type := l.type, value := l.value, lemmaLimits? := some l.limits })
   addLemmas (lemmas.filter fun l => !ready.any (·.name == l.name))
 
 /-- Adds block `p`'s theorem with `value` as its proof; `false` when it is refused. -/
 def addAux (p : Pending) (value : Expr) : TermElabM Bool := do
   unless ← addQuietly (.thmDecl { name := p.auxName, levelParams := p.params, type := p.type, value }) do
     return false
-  auxRef.modify (·.insert p.auxName (p.params, p.type, value))
+  modifyEnv (blockTheoremsExt.modifyState · (·.insert p.auxName))
+  auxRef.modify (·.insert p.auxName { params := p.params, type := p.type, value, lemmaLimits? := none })
   return true
 
 /-- Moves the messages logged since `before` to position `at_`: where the block they belong to was. -/
@@ -811,7 +878,7 @@ def proveHere (p : Pending) : TermElabM Unit := do
   let v ← instantiateMVars m
   for g in ← getMVars v do g.admit
   let value ← closeValue p.decl p.fvars (← instantiateMVars v)
-  unless ← addAux p value do
+  unless ← Meta.withoutHeartbeats (addAux p value) do
     logError m!"leaner: the proof of block {p.auxName} was not accepted"
 
 /-- The theorem of a block whose helper logged errors but sent no proof: the admitted goal, as in one process. -/
@@ -819,20 +886,26 @@ def admitted (p : Pending) : TermElabM Expr :=
   withLCtx p.decl.lctx p.decl.localInstances do closeValue p.decl p.fvars (← mkSorry p.decl.type true)
 
 /-- Settles a block from its helper's report: its messages logged, its theorem from the proof sent, or from
-the admitted goal when the block failed; `false` when the block must be proved here after all. -/
+the admitted goal when the block failed; `false` when the block must be proved here after all. The block's
+heartbeats join the proof's count; adding what the helper made does not, as `lean` has the block's proof inside
+the proof that contains it (B348). -/
 def settleFromReport (p : Pending) (r : Report) : TermElabM Bool := do
-  IO.addHeartbeats r.heartbeats
+  -- What the helper recorded as charges stays a charge here, and an overflow it noted is this elaboration's (B280).
+  IO.addHeartbeats (r.heartbeats - r.charged)
+  Lean.Turbo.charge (min r.charged r.heartbeats)
+  setOverflowNoted r.overflowed
   for m in r.messages do logMessage { m.toMessage with data := .tagged m.kind m.data }
   if let some (v, lemmas) := r.proof? then
-    if (← addLemmas lemmas) && (← constantsAvailable v) && (← addAux p v) then return true
-  if r.messages.any (·.severity == .error) then return ← addAux p (← admitted p)
+    if ← Meta.withoutHeartbeats (return (← addLemmas lemmas) && (← constantsAvailable v) && (← addAux p v)) then
+      return true
+  if r.messages.any (·.severity == .error) then return ← Meta.withoutHeartbeats do addAux p (← admitted p)
   return false
 
 /-- Settles block `p`: from its helper's report, or proved here, its messages placed where the block was.
 Returns the messages inserted so far, which shift later blocks' positions. -/
 def settle (s : Session) (p : Pending) (shift : Nat) : TermElabM Nat := do
   let before ← logSize
-  let settled ← match ← helperReport s p with
+  let settled ← match ← Meta.withoutHeartbeats (helperReport s p) with
     | some r => settleFromReport p r
     | none => pure false
   unless settled do proveHere p
@@ -840,11 +913,14 @@ def settle (s : Session) (p : Pending) (shift : Nat) : TermElabM Nat := do
   return shift + ((← logSize) - before)
 
 /-- Adds `c` from the theorems this process made, after those its proof uses, when it is missing. -/
-partial def ensureAux (known : NameMap (List Name × Expr × Expr)) (c : Name) : TermElabM Unit := do
+partial def ensureAux (known : NameMap AuxTheorem) (c : Name) : TermElabM Unit := do
   if (← getEnv).contains c then return
-  let some (params, type, value) := known.find? c | return
-  for d in value.getUsedConstants do ensureAux known d
-  discard <| addQuietly (.thmDecl { name := c, levelParams := params, type, value })
+  let some a := known.find? c | return
+  for d in a.value.getUsedConstants do ensureAux known d
+  let decl := .thmDecl { name := c, levelParams := a.params, type := a.type, value := a.value }
+  match a.lemmaLimits? with
+  | some limits => discard <| addUnder limits decl
+  | none => if ← addQuietly decl then modifyEnv (blockTheoremsExt.modifyState · (·.insert c))
 
 /-- A candidate restored from an earlier one's snapshot uses that one's block theorems: added again. -/
 def restoreReferenced (mainMVar : MVarId) : TermElabM Unit := do
@@ -868,7 +944,7 @@ def enforceStop : TermElabM Unit := do
 /-- The end of a session in its parent: every block settled, in order. -/
 def join (s : Session) (mainMVar? : Option MVarId) : TermElabM Unit := do
   let t0 ← IO.monoMsNow
-  awaitReports s (← helpersRef.get)
+  Meta.withoutHeartbeats (awaitReports s (← helpersRef.get))
   let t1 ← IO.monoMsNow
   note s!"join session {s.id}: {s.pending.size} blocks pending of {s.next}, {(← helpersRef.get).size} helpers, waited {t1 - t0} ms"
   let stop ← Turbo.stopMode
@@ -877,11 +953,14 @@ def join (s : Session) (mainMVar? : Option MVarId) : TermElabM Unit := do
     let mut shift := 0
     for p in s.pending do
       shift ← settle s p shift
-    if let some m := mainMVar? then restoreReferenced m
+    if let some m := mainMVar? then Meta.withoutHeartbeats (restoreReferenced m)
   finally
     Turbo.setStopMode stop
     note s!"join session {s.id}: settled in {(← IO.monoMsNow) - t1} ms"
   if stop then enforceStop
+  -- `lean` elaborates the blocks in the proof's one count, so that together they can pass a limit that each process
+  -- stayed under: the count, with the blocks other processes proved added, is compared with the limit here (B348).
+  unless s.pending.isEmpty do Core.checkMaxHeartbeats "tactic execution"
 
 /-- The universe names the goal `mvarId` and its hypotheses mention. -/
 def goalLevels (mvarId : MVarId) : TermElabM (Array Name) := do
@@ -921,6 +1000,15 @@ def requestDone : IO Unit := do
     try removeFiles (← configRef.get).dir s!"pb-{← getPid}-" catch _ => pure ()
   spentRef.set 0
   provedRef.set 0
+
+/-- Runs `x`, a request's elaboration, as the only code whose blocks may have helpers. However it ends, a
+helper leaves at its end and the worker lets its helpers go (`requestDone`), so nothing that comes after it
+(the validation, the answer, the next request) ever runs in a helper. -/
+def request [Monad m] [MonadLiftT IO m] [MonadFinally m] (x : m α) : m α := do
+  (requestRef.set true : IO Unit)
+  try x finally
+    (requestRef.set false : IO Unit)
+    (requestDone : IO Unit)
 
 /-- A session: the blocks under `code` are claimed at depth one while `core` runs, and settled when it ends.
 `mainMVar?` is a main block's goal, whose final term is checked for theorems to restore. -/

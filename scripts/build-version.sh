@@ -12,7 +12,7 @@ verify IR ABI compatibility against stock upstream Lean of the same version.
 Options:
   --all           Build every version listed in lean-versions.json
   --jobs N, -j N  Parallelism for make (default: ${JOBS:-2})
-  --dry-run       Validate versions, upstream availability, and patches only
+  --dry-run       Fetch each version's upstream tag and check that every patch applies, without building
   --skip-abi      Skip scripts/check-ir-abi.py verification after building
   --clean         Remove existing build/versions/<version> before building
   -h, --help      Show this help message and exit
@@ -188,8 +188,17 @@ if [[ $(uname -s) == Darwin ]] && command -v brew >/dev/null 2>&1; then
   done
 fi
 
+# The compiler probed is the one the build uses: a configured build directory keeps its compiler in the CMake cache,
+# whatever CC says now, and a new one takes CC, or `cc`.
+build_cc() {
+  local cached=
+  [[ -f $1/CMakeCache.txt ]] && cached=$(sed -n 's/^CMAKE_C_COMPILER:[A-Z]*=//p' "$1/CMakeCache.txt")
+  printf '%s\n' "${cached:-${CC:-cc}}"
+}
+
 lto_links() {
-  local ld=()
+  local cc ld=()
+  cc=$(build_cc "$1")
   if [[ $(uname -s) != Darwin ]]; then
     command -v lld >/dev/null 2>&1 || return 1
     ld=(-fuse-ld=lld)
@@ -197,32 +206,57 @@ lto_links() {
   local probe status
   probe=$(mktemp -d)
   printf 'int main(void) { return 0; }\n' > "$probe/probe.c"
-  "${CC:-cc}" -flto=thin -c "$probe/probe.c" -o "$probe/probe.o" >/dev/null 2>&1 &&
-    "${CC:-cc}" ${ld[@]+"${ld[@]}"} "$probe/probe.o" -o "$probe/probe" >/dev/null 2>&1
+  "$cc" -flto=thin -c "$probe/probe.c" -o "$probe/probe.o" >/dev/null 2>&1 &&
+    "$cc" ${ld[@]+"${ld[@]}"} "$probe/probe.o" -o "$probe/probe" >/dev/null 2>&1
   status=$?
   rm -rf "$probe"
   return $status
 }
 
-lto_args=(-DSTAGE1_LEAN_EXTRA_CXX_FLAGS=-flto=thin)
 case "${LEANER_LTO:-thin-cxx}" in
-  thin-cxx) ;;
-  thin) lto_args=(-DSTAGE1_LEAN_EXTRA_CXX_FLAGS=-flto=thin -DSTAGE1_CMAKE_C_FLAGS=-flto=thin -DSTAGE1_LEANC_OPTS=-flto=thin) ;;
-  off) lto_args=(-DSTAGE1_LEAN_EXTRA_CXX_FLAGS= ) ;;
+  thin-cxx|thin|off) ;;
   *) die_usage "LEANER_LTO must be unset, 'thin-cxx', 'thin' or 'off'" ;;
 esac
-if [[ ${LEANER_LTO:-thin-cxx} != off ]]; then
-  if ! lto_links; then
-    printf '%s\n' "the toolchain cannot link with ThinLTO (it needs lld outside macOS); building the preset as it is" >&2
-    lto_args=(-DSTAGE1_LEAN_EXTRA_CXX_FLAGS= )
-  elif [[ $(uname -s) != Darwin ]]; then
-    lto_args+=(-DSTAGE1_LEAN_EXTRA_LINKER_FLAGS=-fuse-ld=lld)
-  fi
-fi
 if [[ -n ${LEANER_PGO_PROFILE:-} ]]; then
   [[ -f $LEANER_PGO_PROFILE ]] || die_usage "LEANER_PGO_PROFILE is not a file: $LEANER_PGO_PROFILE"
-  lto_args[0]+=" -fprofile-use=$LEANER_PGO_PROFILE"
 fi
+case "${LEANER_PGO:-auto}" in
+  auto|off) ;;
+  *) [[ -f $LEANER_PGO ]] || die_usage "LEANER_PGO must be unset, 'auto', 'off' or a text profile: $LEANER_PGO" ;;
+esac
+
+# `lto_args`: the stage1 compiler flags for the build directory $1, configured from the source directory $2: ThinLTO
+# as `LEANER_LTO` asks when its compiler links ThinLTO objects, otherwise the preset's; and the profile-guided
+# optimization profile that scripts/pgo-flags.sh finds for it (`LEANER_PGO`; scripts/build.sh says more), unless
+# `LEANER_PGO_PROFILE` names one for the C++ runtime and kernel alone. The C flags are given even when empty: the CMake
+# cache would keep an earlier configuration's.
+set_lto_args() {
+  local cxx_flags=-flto=thin c_flags= pgo_flags link_args=()
+  case "${LEANER_LTO:-thin-cxx}" in
+    thin) c_flags=-flto=thin ;;
+    off) cxx_flags= ;;
+  esac
+  if [[ ${LEANER_LTO:-thin-cxx} != off ]]; then
+    if ! lto_links "$1"; then
+      printf '%s\n' "$(build_cc "$1") cannot link with ThinLTO (it needs lld outside macOS); building the preset as it is" >&2
+      cxx_flags=
+      c_flags=
+    elif [[ $(uname -s) != Darwin ]]; then
+      link_args=(-DSTAGE1_LEAN_EXTRA_LINKER_FLAGS=-fuse-ld=lld)
+    fi
+  fi
+  if [[ -n ${LEANER_PGO_PROFILE:-} ]]; then
+    cxx_flags+="${cxx_flags:+ }-fprofile-use=$LEANER_PGO_PROFILE"
+  else
+    pgo_flags=$("$root/scripts/pgo-flags.sh" "$1" "$2") || return
+    if [[ -n $pgo_flags ]]; then
+      cxx_flags+="${cxx_flags:+ }$pgo_flags"
+      c_flags+="${c_flags:+ }$pgo_flags"
+    fi
+  fi
+  lto_args=("-DSTAGE1_LEAN_EXTRA_CXX_FLAGS=$cxx_flags" "-DSTAGE1_CMAKE_C_FLAGS=$c_flags" "-DSTAGE1_LEANC_OPTS=$c_flags"
+            ${link_args[@]+"${link_args[@]}"})
+}
 
 upstream_platform() {
   local os arch
@@ -362,7 +396,11 @@ def feed_file(rel, full):
             h.update(chunk)
     h.update(b"\0")
 
-feed_file("patches/manifest.json", manifest_path)
+# The manifest without `test_paths`: tests are copied on every build (overlay_tests) and rebuild nothing.
+with open(manifest_path, encoding="utf-8") as f:
+    stamped = json.load(f)
+stamped.pop("test_paths", None)
+h.update(b"patches/manifest.json\0" + json.dumps(stamped, sort_keys=True).encode() + b"\0")
 patches_dir = os.path.join(root, "patches")
 for dirpath, dirnames, filenames in os.walk(patches_dir):
     dirnames.sort()
@@ -394,11 +432,14 @@ print(h.hexdigest())
 PY
 }
 
+# dry-run: every chunk applied, as a build applies it, to a scratch copy of the upstream files it touches, which
+# come from the bare mirror $4 at the version's tag. apply: the additive files and the chunks, into $3.
 resolve_and_apply_patches() {
   local mode=$1   # dry-run | apply
   local ver=$2
   local ver_dir=$3
-  "$python_bin" - "$mode" "$ver" "$root" "$manifest" "$ver_dir" <<'PY'
+  local cache_git=${4:-}
+  "$python_bin" - "$mode" "$ver" "$root" "$manifest" "$ver_dir" "$cache_git" <<'PY'
 import json
 import os
 import re
@@ -406,7 +447,7 @@ import shutil
 import subprocess
 import sys
 
-mode, ver, root, manifest_path, ver_dir = sys.argv[1:6]
+mode, ver, root, manifest_path, ver_dir, cache_git = sys.argv[1:7]
 patches_dir = os.path.dirname(manifest_path)
 
 with open(manifest_path, encoding="utf-8") as f:
@@ -510,6 +551,28 @@ if mode == "dry-run":
         if ovs:
             ov_list = ", ".join(f"{k} -> {v}" for k, v in sorted(ovs.items()))
             print(f"      {gid} ({gname}): {ov_list}")
+    import tempfile
+    failures = []
+    with tempfile.TemporaryDirectory(prefix="leaner-dry-run-") as scratch:
+        for gid, gname, _, chunks in resolved_groups:
+            for rel, diff_text, source_patch in chunks:
+                dst = os.path.join(scratch, rel)
+                if not os.path.exists(dst):
+                    show = subprocess.run(["git", "-C", cache_git, "show", f"refs/tags/{ver}:{rel}"], capture_output=True)
+                    if show.returncode == 0:
+                        os.makedirs(os.path.dirname(dst), exist_ok=True)
+                        with open(dst, "wb") as f:
+                            f.write(show.stdout)
+                proc = subprocess.run(
+                    ["patch", "-d", scratch, "-p1", "--fuzz=0", "--batch", "--no-backup-if-mismatch"],
+                    input=diff_text, text=True, capture_output=True)
+                if proc.returncode != 0:
+                    failures.append(f"{gid}/{gname}, {rel} from {source_patch}:\n{proc.stdout}{proc.stderr}")
+    if failures:
+        sys.stderr.write(f"patches that do not apply to upstream {ver} with --fuzz=0:\n" + "".join(failures))
+        sys.exit(1)
+    count = sum(len(chunks) for *_, chunks in resolved_groups)
+    print(f"    patches: all {count} file sections apply to upstream {ver} with --fuzz=0")
     sys.exit(0)
 
 # Overlay additive_paths cleanly.
@@ -546,6 +609,164 @@ for gid, gname, _, chunks in resolved_groups:
                 f"{proc.stdout}{proc.stderr}"
             )
             sys.exit(proc.returncode)
+PY
+}
+
+# Leaner's own compiler tests (`test_paths`, files under compiler/tests/) are copied into the version's tests/ on
+# every build, outside the patch stamp, so that a test change rebuilds nothing. An entry is a path, or
+# {"path": ..., "match": ">=4.35.0"} for a test of some versions only. Upstream's tests/CMakeLists.txt globs the
+# test files only when stage1 is configured, so a change to the copied set touches it, and the build that follows
+# configures stage1 again. For the base version every file under compiler/tests that differs from upstream's must
+# be listed: one that is not would run in-tree only, never in a versioned tree, which is what CI checks.
+overlay_tests() {
+  local ver=$1
+  local ver_dir=$2
+  "$python_bin" - "$ver" "$root" "$manifest" "$ver_dir" <<'PY'
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+ver, root, manifest_path, ver_dir = sys.argv[1:5]
+with open(manifest_path, encoding="utf-8") as f:
+    manifest = json.load(f)
+prefix = manifest.get("compiler_prefix", "compiler").rstrip("/") + "/"
+tests_prefix = prefix + "tests/"
+
+def parse_ver(s):
+    m = re.match(r"^v?(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$", s.strip())
+    if not m:
+        raise SystemExit(f"invalid version: {s}")
+    return tuple(int(g) for g in m.groups())
+
+ver_tuple = parse_ver(ver)
+ops = {">=": lambda a, b: a >= b, "<=": lambda a, b: a <= b, "==": lambda a, b: a == b,
+       ">": lambda a, b: a > b, "<": lambda a, b: a < b}
+
+def matches(expr):
+    for part in expr.split(","):
+        op = next((o for o in (">=", "<=", "==", ">", "<") if part.strip().startswith(o)), None)
+        if op is None:
+            raise SystemExit(f"unsupported constraint: {part!r}")
+        if not ops[op](ver_tuple, parse_ver(part.strip()[len(op):])):
+            return False
+    return True
+
+# Test file in a versioned tree -> the repository file it is copied from: its own path, or `from`, a version's
+# variant kept elsewhere (an expected output that differs between Lean versions, say).
+listed, selected = set(), {}
+for entry in manifest.get("test_paths", []):
+    path, match = (entry, None) if isinstance(entry, str) else (entry["path"], entry.get("match"))
+    source = path if isinstance(entry, str) else entry.get("from", path)
+    if not path.startswith(tests_prefix):
+        raise SystemExit(f"test path {path!r} does not start with {tests_prefix!r}")
+    if not os.path.isfile(os.path.join(root, source)):
+        raise SystemExit(f"missing test path: {source}")
+    listed.add(path)
+    if match is None or matches(match):
+        rel = path[len(prefix):]
+        if rel in selected:
+            raise SystemExit(f"two test_paths entries give {path} for {ver}")
+        selected[rel] = source
+
+def digest(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+record_path = os.path.join(ver_dir, ".leaner-test-overlay")
+try:
+    with open(record_path, encoding="utf-8") as f:
+        previous = json.load(f)
+except (OSError, ValueError):
+    previous = None
+
+# What an earlier build copied and this one does not: upstream's file again, or none.
+for rel in previous or {}:
+    if rel in selected:
+        continue
+    tracked = subprocess.run(["git", "-C", ver_dir, "ls-files", "--error-unmatch", "--", rel],
+                             capture_output=True).returncode == 0
+    if tracked:
+        subprocess.run(["git", "-C", ver_dir, "checkout", "--", rel], check=True)
+    elif os.path.exists(os.path.join(ver_dir, rel)):
+        os.remove(os.path.join(ver_dir, rel))
+
+current = {}
+for rel, source in selected.items():
+    src, dst = os.path.join(root, source), os.path.join(ver_dir, rel)
+    current[rel] = digest(src)
+    if not os.path.isfile(dst) or digest(dst) != current[rel]:
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copy2(src, dst)
+
+if current != previous:
+    os.utime(os.path.join(ver_dir, "tests", "CMakeLists.txt"))
+    with open(record_path, "w", encoding="utf-8") as f:
+        json.dump(current, f, indent=1, sort_keys=True)
+print(f"    tests: {len(current)} of Leaner's test files in tests/")
+
+def blobs(repo, path):
+    """Path -> blob id of the files Git tracks under `path` in `repo`, or None outside a repository."""
+    run = subprocess.run(["git", "-C", repo, "ls-files", "-s", "-z", "--", path], capture_output=True, text=True)
+    if run.returncode != 0:
+        return None
+    return {line.split("\t", 1)[1]: line.split()[1] for line in run.stdout.split("\0") if line}
+
+if ver_tuple == parse_ver(manifest["base_upstream_version"]):
+    ours, stock = blobs(root, tests_prefix), blobs(ver_dir, "tests/")
+    if ours and stock:
+        unlisted = sorted(p for p, blob in ours.items() if stock.get(p[len(prefix):]) != blob and p not in listed)
+        if unlisted:
+            raise SystemExit("these differ from upstream's tests but are not in test_paths in patches/manifest.json, "
+                             "so no versioned tree runs them:\n  " + "\n  ".join(unlisted))
+PY
+}
+
+# The base version's assembled src/ must be compiler/src file for file: a change made in compiler/src but not in a
+# patch group or an additive path would be neither shipped nor tested, since CI builds the versioned trees.
+check_base_tree() {
+  local ver=$1
+  local ver_dir=$2
+  "$python_bin" - "$ver" "$root" "$manifest" "$ver_dir" <<'PY'
+import json
+import os
+import subprocess
+import sys
+
+ver, root, manifest_path, ver_dir = sys.argv[1:5]
+with open(manifest_path, encoding="utf-8") as f:
+    manifest = json.load(f)
+if ver.lstrip("v") != manifest["base_upstream_version"].lstrip("v"):
+    sys.exit(0)
+prefix = manifest.get("compiler_prefix", "compiler").rstrip("/") + "/"
+
+def listed(repo, path, *flags):
+    run = subprocess.run(["git", "-C", repo, "ls-files", "-z", *flags, "--", path], capture_output=True, text=True)
+    return None if run.returncode else {p for p in run.stdout.split("\0") if p}
+
+ours = listed(root, prefix + "src")
+tracked, added = listed(ver_dir, "src"), listed(ver_dir, "src", "--others", "--exclude-standard")
+if ours is None or tracked is None or added is None:
+    print(f"    {ver} src/ not compared with {prefix}src: not a Git checkout")
+    sys.exit(0)
+ours = {p[len(prefix):] for p in ours}
+theirs = {p for p in tracked | added if os.path.lexists(os.path.join(ver_dir, p))}
+
+def same(rel):
+    a, b = os.path.join(root, prefix + rel), os.path.join(ver_dir, rel)
+    if os.path.islink(a) or os.path.islink(b):
+        return os.path.islink(a) and os.path.islink(b) and os.readlink(a) == os.readlink(b)
+    with open(a, "rb") as fa, open(b, "rb") as fb:
+        return fa.read() == fb.read()
+
+differ = sorted((ours ^ theirs) | {rel for rel in ours & theirs if not same(rel)})
+if differ:
+    sys.exit(f"{ver}'s assembled src/ differs from {prefix}src in {len(differ)} file(s); regenerate the patch group "
+             "(patches/README.md) or list the file in additive_paths:\n  " + "\n  ".join(differ[:40]))
+print(f"    src/ is {prefix}src, file for file ({len(ours)} files)")
 PY
 }
 
@@ -648,7 +869,9 @@ for ver in "${versions[@]}"; do
     else
       printf '    stock upstream: would install via elan or download release tarball\n'
     fi
-    resolve_and_apply_patches dry-run "$ver" "$ver_dir"
+    cache_git=$(ensure_bare_mirror)
+    ensure_version_tag_in_mirror "$cache_git" "$ver"
+    resolve_and_apply_patches dry-run "$ver" "$ver_dir" "$cache_git"
     if [[ $skip_abi -eq 1 ]]; then
       printf '    IR ABI check: skipped (--skip-abi)\n'
     else
@@ -691,6 +914,8 @@ for ver in "${versions[@]}"; do
   else
     printf '== [%s] Leaner additive files and patches up to date\n' "$ver"
   fi
+  overlay_tests "$ver" "$ver_dir"
+  check_base_tree "$ver" "$ver_dir"
 
   dep_args=("-DSTAGE1_PREV_STAGE=$stock_root")
   if cadical_bin=$(resolve_cadical "$stock_root"); then
@@ -704,6 +929,7 @@ for ver in "${versions[@]}"; do
   fi
 
   printf '== [%s] configuring and building stage1 (jobs=%s)\n' "$ver" "$jobs"
+  set_lto_args "$ver_dir/build/release" "$ver_dir/src"
   (
     cd "$ver_dir"
     "$cmake_bin" --preset release -DUSE_LAKE=OFF -DCHECK_OLEAN_VERSION=ON "${dep_args[@]}" ${lto_args[@]+"${lto_args[@]}"}

@@ -20,7 +20,7 @@ namespace Lean
 
 register_builtin_option extraModUses.record : Bool := {
   defValue := true
-  descr := "record the extra import dependencies of the current module for `shake`; a checker that never writes the module can turn this off"
+  descr := "record the extra import dependencies of the current module for `shake`; turned off, a command skips work that Lean does and is charged fewer heartbeats than in Lean"
 }
 
 public structure IndirectModUse where
@@ -90,13 +90,23 @@ public def copyExtraModUses (src dest : Environment) : Environment := Id.run do
       env := extraModUses.addEntry env entry
   env
 
+/-- `new`, which recording an extra module use made from `old`, listed as the same environment as `old` for the
+memos of a checked run, keyed by the environment (Leaner, `library/used_constants.cpp`): none of them reads these
+entries, and a recording would otherwise hide what they hold. Returns `new`. -/
+@[extern "lean_turbo_env_alias"]
+private opaque aliasForMemos (old : @& Environment) (new : Environment) : Environment
+
 def recordExtraModUseCore (mod : Name) (isMeta : Bool) (hint : Name := .anonymous) : m Unit := do
   let entry := { module := mod, isExported := (← getEnv).isExporting, isMeta }
   if !(extraModUses.getState (asyncMode := .local) (← getEnv)).contains entry then
     trace[extraModUses] "recording {if entry.isExported then "public" else "private"} \
       {if isMeta then "meta" else "regular"} extra mod use {mod}\
       {if hint.isAnonymous then m!"" else m!" of {hint}"}"
-    modifyEnv (extraModUses.addEntry · entry)
+    -- The memos' natives are called only in checked runs: the bootstrap compiler interprets this function.
+    if (← getOptions).natNeZero `synthInstance.sharedScope then
+      modifyEnv fun env => aliasForMemos env (extraModUses.addEntry env entry)
+    else
+      modifyEnv (extraModUses.addEntry · entry)
 
 /--
 Records an additional import dependency for the current module, using `Environment.isExporting` as

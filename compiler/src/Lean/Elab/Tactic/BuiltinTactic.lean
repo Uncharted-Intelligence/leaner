@@ -67,15 +67,21 @@ where
     let mut oldInner? := none
     if let some snap := (← readThe Term.Context).tacSnap? then
       if let some old := snap.old? then
+        let start ← IO.getNumHeartbeats  -- Leaner: not counted, as below (B283)
         let oldParsed := old.val.get
         -- (access to `raw` is correct here as this value is passed into the reuse context)
         oldInner? := oldParsed.transformed.raw.inner? |>.map (⟨oldParsed.transformed.raw.stx, ·⟩)
+        IO.setNumHeartbeats start
     -- compare (trimmed) `tac` for `finished`/`next` reuse, focus on remainder of script
     Term.withNarrowedTacticReuse (stx := stx) (fun stx => (stx[0].unsetTrailing, mkNullNode stx.getArgs[1...*])) fun stxs => do
       let some snap := (← readThe Term.Context).tacSnap?
         -- NOTE: make sure to use `untrimmedTac` in this non-incremental case since there is no
         -- reuse opportunity anyway and we skip the whitespace save below
         | do evalTactic untrimmedTac; goOdd stxs
+      -- Leaner: the step counts the heartbeats of evaluating `tac`, or, reused, those its evaluation
+      -- took; what only the snapshots need is not counted, as `lean` makes none
+      -- (`internal.cmdlineSnapshots`) and would count only `evalTactic` here (B283).
+      let start ← IO.getNumHeartbeats
       let mut reusableResult? := none
       let mut oldNext? := none
       if let some old := snap.old? then
@@ -118,12 +124,14 @@ where
       -- incremental reporting, then add back saved trees. Here we rely on `evalTactic`
       -- producing at most one info tree as otherwise `getInfoTreeWithContext?` would panic.
       let trees ← getResetInfoTrees
-      try
+      IO.setNumHeartbeats start
+      let spent ← try
         let (_, state) ← withRestoreOrSaveFull reusableResult?
             -- set up nested reuse; `evalTactic` will check for `isIncrementalElab`
             (tacSnap? := some { old? := oldInner?, new := inner }) do
           Term.withReuseContext tac do
             evalTactic tac
+        let spent := state.term.«meta».core.passedHeartbeats
         finished.resolve {
           diagnostics := (← Language.Snapshot.Diagnostics.ofMessageLog
             (← Core.getAndEmptyMessageLog))
@@ -131,6 +139,7 @@ where
           state? := state
           moreSnaps := (← Core.getAndEmptySnapshotTasks)
         }
+        pure spent
       finally
         -- New trees are not guarded by a transformation here so add back trailing eagerly. Unlikely
         -- to be a bottleneck but could be optimized by adding a transformation node to `InfoTree`.
@@ -146,6 +155,7 @@ where
         new := next
         old? := oldNext?
       } }) do
+        IO.setNumHeartbeats (start + spent)
         goOdd stxs
   -- `stx[0]` is the next separator, if any
   goOdd stx := do

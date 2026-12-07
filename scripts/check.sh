@@ -49,17 +49,26 @@ suites() {
 
 smoke() {
   LEANER_STAGE=$stage scripts/smoke.sh
-  suites compiler_costs.py runtime_arithmetic.py
+  suites compiler_costs.py runtime_arithmetic.py held_state.py
 }
 
 resident() {
-  suites policy_defaults.py resident.py inductives.py prepared.py header_cache.py header_reuse.py \
-    stop_at_first_error.py replay.lean inductive_replay.lean term_wire.lean proof_terms.py proof_terms.lean \
-    realize_interrupt.lean
+  suites policy_defaults.py policy_kinds.py resident.py inductives.py prepared.py header_cache.py header_reuse.py \
+    candidate_snapshots.py stop_at_first_error.py replay.lean inductive_replay.lean term_wire.lean proof_terms.py proof_terms.lean \
+    realize_interrupt.lean batch_homes.lean
 }
 
 features() {
-  suites speed_features.py owner_gone.py candidate_streams.py native_bundle.py leaner_command.py docs_examples.py
+  suites speed_features.py owner_gone.py candidate_streams.py native_bundle.py native_overlay_runtime.py \
+    native_shared_terms.py kernel_binders.py kernel_evaluator.py leaner_command.py docs_examples.py lake_static_libraries.py \
+    stock_replay.py ir_abi.py
+  # Fixture-only tests of the native-bundle builder: they take no `lean`.
+  printf '== %s\n' native_overlay.py
+  python3 tests/native_overlay.py
+  printf '== %s\n' native_presets.py
+  python3 tests/native_presets.py
+  printf '== %s\n' benchmark_tools.py
+  python3 tests/benchmark_tools.py
   printf '== %s\n' python_client.py
   LEANER_LEAN=$lean python3 tests/python_client.py
   printf '== %s\n' leaner_dispatch.py
@@ -68,8 +77,51 @@ features() {
   LEANER_STAGE=$stage python3 tests/release_packaging.py
 }
 
-# Upstream Lean's own tests for the parts Leaner changes: the kernel, the collections and the module system,
-# with the regression tests Leaner added beside them.
+# The CTest names of Leaner's own compiler tests, `test_paths` in patches/manifest.json, which build-version.sh
+# copies into every versioned tree: `elab/foo.lean` for a test file (or the file whose expected output it is), and
+# `pkg/foo` for a file of a test directory.
+leaner_test_names() {
+  python3 - "$root/patches/manifest.json" <<'PY'
+import json
+import sys
+
+names = set()
+for entry in json.load(open(sys.argv[1], encoding="utf-8")).get("test_paths", []):
+    path = (entry if isinstance(entry, str) else entry["path"]).split("/tests/", 1)[1]
+    parts = path.split("/")
+    if len(parts) > 2:
+        names.add("/".join(parts[:2]))
+    elif ".lean" in path:
+        names.add(path[: path.index(".lean") + len(".lean")])
+print("|".join(sorted(name.replace(".", "\\.") for name in names)))
+PY
+}
+
+# Upstream's tests run through `tests/with_stage1_test_env.sh`, which CMake writes into the source tree with the
+# binaries of the build directory configured last from that source. Once another build directory has been
+# configured from the same source, they run its `lean`, so configure STAGE again first when they name another.
+tests_run_with() {
+  local dir=$1 cache=$1/CMakeCache.txt src number file named cmake
+  [[ -f $cache ]] || return 0
+  src=$(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "$cache")
+  number=$(sed -n 's/^STAGE:[A-Z]*=//p' "$cache")
+  file=$src/../tests/with_stage${number:-1}_test_env.sh
+  [[ -n $src && -f $file ]] || return 0
+  named=$(sed -n "s/.*BUILD_DIR='\([^']*\)'.*/\1/p" "$file")
+  [[ -d $named && $(cd "$named" && pwd -P) == "$(cd "$dir" && pwd -P)" ]] && return 0
+  cmake=$(sed -n 's/^CMAKE_COMMAND:INTERNAL=//p' "$cache")
+  printf '%s\n' "upstream: the tests ran the binaries of ${named:-no build}; configuring $dir again" >&2
+  "${cmake:-cmake}" "$dir" >/dev/null
+  named=$(sed -n "s/.*BUILD_DIR='\([^']*\)'.*/\1/p" "$file")
+  [[ -d $named && $(cd "$named" && pwd -P) == "$(cd "$dir" && pwd -P)" ]] || {
+    printf '%s\n' "upstream: $file still names ${named:-no build}, not $dir" >&2
+    return 1
+  }
+}
+
+# Upstream Lean's own tests for the parts Leaner changes: the kernel, the collections, the module system and
+# Lake's module builds, archives and caches, with Leaner's own tests beside them. Lake's `query` test is left
+# out: it expects `setup.json` pretty-printed, and Leaner's Lake writes it compact.
 upstream() {
   local build="" parent
   parent=$(dirname "$stage")
@@ -83,7 +135,12 @@ upstream() {
     printf '%s\n' "upstream: no CMake/CTest build directory found for LEANER_STAGE=$stage" >&2
     return 1
   fi
-  CTEST_PARALLEL_LEVEL=${JOBS:-4} CTEST_OUTPUT_ON_FAILURE=1 make -C "$build" -j"${JOBS:-4}" test ARGS="-R '(^elab/kernel|^elab/(expr_substitution_fastpaths|betaLetSpine|instantiateMVars(Sharing|Shadow|CrossScope)|expr_scalar_rewrites|expr_abstraction_index|synthInstanceCandidates|synthInstanceEmptyGoals|synthInstanceMemoContext|synthInstanceStuckProblem|processSpawnSharedMemory|nativeAssignmentTraversal|rigidApplicationUnification|synthInstanceGoalSupport|instantiateClosedGoal|whnfOpenCache|sharedScopeTraversal|sharedSupportConstants|sharedScopeAssignments|sharedScopeVisibility|synthInstanceSharedScope|sharedDefEq|synthPendingClassMVars|synthOrderRegression|nat_size_limit|turbo_used_constants|turbo_replay_dependencies|turbo_axiom_closure|import_table_layout)\.lean|^elab_fail/kernel|^elab/sorry|^misc/lean_help|treemap|phashmap|^pkg/module|^pkg/exe_private_lean_import|^compile/(module|betaRevBorrowedABI))'"
+  tests_run_with "$stage" || return 1
+  local areas ours
+  areas='^elab/kernel|^elab/(instantiateMVars(Sharing|Shadow|CrossScope)|synthPendingClassMVars|synthOrderRegression|nat_size_limit)\.lean|^elab_fail/kernel|^elab/sorry|^misc/lean_help|treemap|phashmap|^pkg/module|^pkg/exe_private_lean_import|^compile/module'
+  areas+='|^tests/lake/tests/(cache|cacheTransfer|ltar|ltarStable|setupFile|module|rebuild|order|noBuild|trace|srcHash|emptyBuild)/'
+  ours=$(leaner_test_names)
+  CTEST_PARALLEL_LEVEL=${JOBS:-4} CTEST_OUTPUT_ON_FAILURE=1 make -C "$build" -j"${JOBS:-4}" test ARGS="-R '($areas|^($ours))'"
 }
 
 # Install ARCHIVE in a fresh home the way a user would, and check a correct and a wrong file with it.

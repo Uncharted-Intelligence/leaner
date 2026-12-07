@@ -36,28 +36,23 @@ def modes : List TransparencyMode := [.all, .default, .reducible, .instances, .n
 def samples : List Name :=
   [``plain, ``easy, ``hard, ``fact, ``plainInstance, ``Nat.add, ``Nat.succ, ``Nat.rec, ``Char.ofNat, ``Nat.decEq, ``id]
 
-def atMatcher (x : MetaM α) : MetaM α :=
-  withConfig (fun c => { c with canUnfoldPredicateConfig := .atMatcher }) x
-
-/-- Every sample under every transparency and both predicates, in one checked run, against a fresh search. -/
+/-- Every sample under every transparency, in one checked run, against a fresh search. (With the predicate for
+matchers as well, which Lean has since 4.34: `unfoldableMemoMatcher.lean`.) -/
 def checkSettings : CoreM Unit := do
-  let ask (declName : Name) (mode : TransparencyMode) (matcher : Bool) : MetaM (Option Name) :=
-    withTransparency mode <| (if matcher then atMatcher else id) <| unfolded? declName
+  let ask (declName : Name) (mode : TransparencyMode) : MetaM (Option Name) :=
+    withTransparency mode <| unfolded? declName
   let mut fresh := #[]
   for declName in samples do
     for mode in modes do
-      for matcher in [false, true] do
-        fresh := fresh.push (← (ask declName mode matcher).run')
+      fresh := fresh.push (← (ask declName mode).run')
   unless fresh.any (·.isSome) && fresh.any (·.isNone) do throwError "the samples do not tell the settings apart"
   runChecked do
     for _ in [0:2] do
       let mut i := 0
       for declName in samples do
         for mode in modes do
-          for matcher in [false, true] do
-            withTransparency mode <| (if matcher then atMatcher else id) <|
-              expect s!"{repr mode}, matcher {matcher}" declName fresh[i]!
-            i := i + 1
+          withTransparency mode <| expect s!"{repr mode}" declName fresh[i]!
+          i := i + 1
 
 #eval checkSettings
 
@@ -71,14 +66,6 @@ def checkTransparency : CoreM Unit := runChecked do
     withTransparency .all <| expect "all" ``hard (some ``hard)
 
 #eval checkTransparency
-
-/-- The predicate for matchers unfolds what the transparency alone does not. -/
-def checkPredicate : CoreM Unit := runChecked do
-  for _ in [0:2] do
-    withTransparency .instances <| expect "instances" ``Char.ofNat none
-    withTransparency .instances <| atMatcher <| expect "instances at a matcher" ``Char.ofNat (some ``Char.ofNat)
-
-#eval checkPredicate
 
 /-- A predicate of the caller's decides every time, and what it says is not kept for others. -/
 def checkCallerPredicate : CoreM Unit := runChecked do
@@ -168,16 +155,26 @@ def checkSmartUnfolding : CoreM Unit := do
 
 #eval checkSmartUnfolding
 
-/-- Asking again takes less work than asking. -/
+/-- Asking again takes less work than asking, and is charged about what asking cost: a remembered answer is charged
+what its attempt cost (`Lean.Turbo.charge`), so that the count stays about what `lean` counts. `withWork` runs `x` with
+this thread's log of recorded charges on, and returns the heartbeats it counted and whether its work alone, the count
+less the charges, was at most `max`: an overflow noted at the limit `max` sets the log's flag when the work alone is
+within it. -/
 def checkWork : CoreM Unit := do
   let names := (← getEnv).constants.fold (init := #[]) fun acc n _ => if acc.size < 2000 then acc.push n else acc
-  let work (x : MetaM Unit) : MetaM Nat := do
+  let withWork (max : Nat) (x : MetaM Unit) : MetaM (Nat × Bool) := do
+    discard <| Lean.Turbo.setChargeLog true
     let start ← IO.getNumHeartbeats
     x
-    return (← IO.getNumHeartbeats) - start
-  let (first, again) ← runChecked do
+    let count := (← IO.getNumHeartbeats) - start
+    Lean.Turbo.noteOverflow start (start + count) max
+    return (count, ← Lean.Turbo.setChargeLog false)
+  let (first, again, lessWork) ← runChecked do
     let ask := names.forM fun n => discard <| getUnfoldableConst? n
-    return (← work ask, ← work ask)
-  unless again * 2 < first do throwError "asking again took {again} against {first}"
+    let (first, _) ← withWork 0 ask
+    let (again, lessWork) ← withWork (first / 2) ask
+    return (first, again, lessWork)
+  unless lessWork do throwError "asking again took more than half of {first} without the charges"
+  unless again * 10 ≥ first * 9 do throwError "asking again was charged {again} against {first}"
 
 #eval checkWork

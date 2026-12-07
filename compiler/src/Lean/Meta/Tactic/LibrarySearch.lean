@@ -94,8 +94,54 @@ def tryDischarger (mvarId : MVarId) : MetaM (Option (List MVarId)) := do
   catch _ =>
     return none
 
+/-- The term elaborators and macros for identifiers of Lean's builtin tables when this process made its first
+environment, which it makes before any command can run: Lean's own. Read once, because any code can write the tables
+later (`KeyedDeclsAttribute.addBuiltin`), and a table written by one request of a pool would pass for Lean's in the
+requests after it (B276). -/
+private builtin_initialize identsOfLeanFirst :
+    IO.Ref (Option (List (KeyedDeclsAttribute.AttributeEntry Elab.Term.TermElab) ×
+      List (KeyedDeclsAttribute.AttributeEntry Macro))) ← IO.mkRef none
+
+/-- `identsOfLeanFirst`, in every environment: its state is made with the environment. -/
+private builtin_initialize identsOfLeanExt :
+    EnvExtension (List (KeyedDeclsAttribute.AttributeEntry Elab.Term.TermElab) ×
+      List (KeyedDeclsAttribute.AttributeEntry Macro)) ←
+  registerEnvExtension do
+    if let some first ← identsOfLeanFirst.get then return first
+    let first := ((← Elab.Term.termElabAttribute.tableRef.get).findD identKind [],
+      (← Elab.macroAttribute.tableRef.get).findD identKind [])
+    identsOfLeanFirst.set (some first)
+    return first
+
+private unsafe def sameEntryUnsafe {γ : Type} (a b : KeyedDeclsAttribute.AttributeEntry γ) : Bool :=
+  ptrAddrUnsafe a == ptrAddrUnsafe b
+
+/-- Whether `a` is the entry `b` itself, not one made like it. -/
+@[implemented_by sameEntryUnsafe]
+private def sameEntry {γ : Type} (_a _b : KeyedDeclsAttribute.AttributeEntry γ) : Bool := false
+
+/-- Whether every term elaborator and macro for `ident` of `env` is one of Lean's own (`identsOfLeanExt`). -/
+private def identsOfLean (env : Environment) : Bool :=
+  let (elabs, macros) := identsOfLeanExt.getState env
+  (Elab.Term.termElabAttribute.getEntries env identKind).all (fun e => elabs.any (sameEntry e)) &&
+    (Elab.macroAttribute.getEntries env identKind).all (fun e => macros.any (sameEntry e))
+
+/-- Whether identifiers elaborate as Lean elaborates them: every term elaborator and macro for `ident` is one of
+Lean's own, none that a command registered. The default lemmas of `solveByElim` (`rfl`, `trivial`, `congrFun`,
+`congrArg`) are identifiers, and an elaborator that a command registers can read other state than the environment,
+the local context and the options, which the lemma cache of `SolveByElim.solveByElimWith` assumes. An entry's
+`isBuiltin` cannot tell Lean's own, because Lean sets it on the entries that the commands of the current module add
+too, and clears it only on imported ones (B270); nor can its name, which any code can give an entry of its own, by
+the attribute's `ext.modifyState` (B276). Lean's own are the entries of its builtin tables when the process made its
+first environment, and an entry is compared by identity: any other is one that code made. Not counted as
+heartbeats: Lean does no such work. -/
+def identsElaborateAsLean : MetaM Bool := do
+  let env ← getEnv
+  withoutHeartbeatsIO (pure (identsOfLean env))
+
 /-- `solveByElim` with the lemma sets of `cache?`, shared between the searches of one library
-search, whose candidates all pose their subgoals in the goal's local context. -/
+search, whose candidates all pose their subgoals in the goal's local context. Its lemmas are the default ones,
+served from the cache only while identifiers elaborate as in Lean (`identsElaborateAsLean`). -/
 def solveByElimWith (cache? : Option SolveByElim.ContextCache) (required : List Expr) (exfalso : Bool)
     (goals : List MVarId) (maxDepth : Nat) (grind : Bool := false) (try? : Bool := false) := do
   let cfg : SolveByElimConfig :=
@@ -110,7 +156,9 @@ def solveByElimWith (cache? : Option SolveByElim.ContextCache) (required : List 
   let ⟨lemmas, ctx⟩ ← SolveByElim.mkAssumptionSet false false [] [] #[]
   let cfg := if !required.isEmpty then cfg.requireUsingAll required else cfg
   match cache? with
-  | some cache => SolveByElim.solveByElimWith cache cfg lemmas ctx goals
+  | some cache =>
+    if ← identsElaborateAsLean then SolveByElim.solveByElimWith cache cfg lemmas ctx goals
+    else SolveByElim.solveByElim cfg lemmas ctx goals
   | none => SolveByElim.solveByElim cfg lemmas ctx goals
 
 /--
@@ -203,9 +251,21 @@ def setImportCaches (tree? : Option (LazyDiscrTree (Name × DeclMod)))
   ext.set tree?
   starLemmasExt.set starLemmas?
 
+/-- Leaner: the import tree and star-indexed lemmas of searches in another context than the imports' own, in a process
+whose import trees serve many requests (`LazyDiscrTree.searchRefs`). -/
+private builtin_initialize contextTrees : IO.Ref (Option (LazyDiscrTree.ContextTrees (Name × DeclMod))) ←
+  IO.mkRef .none
+
 /-- Create function for finding relevant declarations.
     Also captures dropped entries in starLemmasExt for fallback search. -/
 def libSearchFindDecls (ty : Expr) : MetaM (Array (Name × DeclMod)) := do
+  if ← LazyDiscrTree.sharedImportTrees then
+    -- Leaner: the search's context picks the tree, and this module's star-indexed lemmas, which Lean adds to the
+    -- process-global list at every search, are left out of it: `getStarLemmas` adds them for the search.
+    let (tree, stars) ← LazyDiscrTree.searchRefs ext starLemmasExt contextTrees
+    let moduleTreeRef ← LazyDiscrTree.createModuleTreeRef addImport droppedKeys
+    return ← LazyDiscrTree.findMatchesExt moduleTreeRef tree addImport droppedKeys constantsPerImportTask (some stars)
+      (fun _ v => v) ty
   let droppedRef := starLemmasExt
   findMatches ext addImport
       (droppedKeys := droppedKeys)
@@ -215,14 +275,20 @@ def libSearchFindDecls (ty : Expr) : MetaM (Array (Name × DeclMod)) := do
 
 /-- Get star-indexed lemmas (lazily computed during tree initialization). -/
 def getStarLemmas : MetaM (Array (Name × DeclMod)) := do
-  let ref := starLemmasExt
-  match ←ref.get with
-  | some lemmas => return lemmas
+  let shared ← LazyDiscrTree.sharedImportTrees
+  let ref ← if shared then pure (← LazyDiscrTree.searchRefs ext starLemmasExt contextTrees).2 else pure starLemmasExt
+  let lemmas ← match ←ref.get with
+  | some lemmas => pure lemmas
   | none =>
     -- If star lemmas aren't cached yet, trigger tree initialization by searching for a dummy type
     -- This will populate starLemmasExt as a side effect
     let _ ← libSearchFindDecls (mkConst ``True)
     pure ((←ref.get).getD #[])
+  if !shared then return lemmas
+  -- Leaner: the imports' star-indexed lemmas, then this module's own.
+  let moduleStars ← IO.mkRef none
+  discard <| LazyDiscrTree.createModuleTreeRef addImport droppedKeys (some moduleStars)
+  return lemmas ++ (← moduleStars.get).getD #[]
 
 /--
 Return an action that returns true when the remaining heartbeats is less
@@ -291,6 +357,11 @@ register_builtin_option librarySearch.shards : Nat := {
 register_builtin_option librarySearch.shard : Nat := {
   defValue := 0
   descr := "which of the `librarySearch.shards` shards of candidate lemmas this search tries"
+}
+
+register_builtin_option librarySearch.hypothesesFirst : Bool := {
+  defValue := false
+  descr := "try first the star-indexed lemmas whose explicit hypotheses are headed by the same constants as the goal's local hypotheses; off, they are tried in Lean's order, and the search reports the lemma Lean reports"
 }
 
 /-- With `librarySearch.shards` above one, the candidates whose lemma falls in this search's
@@ -400,12 +471,14 @@ private def headConst? (e : Expr) : Option Name :=
 /--
 The star-indexed lemmas, those whose conclusion is a variable or an equation between variables, are
 thousands, tried in the order they were imported, and none of them is matched to the goal by the
-discrimination tree. This puts first the lemmas whose explicit hypotheses are headed by the same
-constants as the goal's local hypotheses (`a ≠ 0` and `a * b = a * c` for `mul_left_cancel₀`), by
-the number of such hypotheses, keeping the import order among equals. Every lemma is still tried;
-only the order in which a passing search meets its lemma changes.
+discrimination tree. With `librarySearch.hypothesesFirst`, this puts first the lemmas whose explicit
+hypotheses are headed by the same constants as the goal's local hypotheses (`a ≠ 0` and
+`a * b = a * c` for `mul_left_cancel₀`), by the number of such hypotheses, keeping the import order
+among equals. Every lemma is still tried; only the order in which a passing search meets its lemma
+changes, and so which lemma it reports: off by default, so that a search reports what Lean reports.
 -/
-private def orderByHypotheses (goal : MVarId) (cands : Array Candidate) : MetaM (Array Candidate) :=
+private def orderByHypotheses (goal : MVarId) (cands : Array Candidate) : MetaM (Array Candidate) := do
+  unless librarySearch.hypothesesFirst.get (← getOptions) do return cands
   goal.withContext do
     let mut heads : NameSet := {}
     for h in ← getLocalHyps do

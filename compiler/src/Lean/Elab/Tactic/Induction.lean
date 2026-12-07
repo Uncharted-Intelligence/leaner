@@ -361,13 +361,26 @@ where
       if let some tacSnap := (← readThe Term.Context).tacSnap? then
         -- incrementality: create a new promise for each alternative, resolve current snapshot to
         -- them, eventually put each of them back in `Context.tacSnap?` in `applyAltStx`
+        -- Leaner: what only the snapshots need is not counted as heartbeats, as `lean` makes none
+        -- (`internal.cmdlineSnapshots`) and only processes the alternatives here (B283).
+        let start ← IO.getNumHeartbeats
         let finished ← IO.Promise.new
         let altPromises ← altStxs.mapM fun _ => IO.Promise.new
         let cancelTk? := (← readThe Core.Context).cancelTk?
+        -- The goals of the alternatives and the variables generalized, cleared and tagged were made
+        -- by elaborating this tactic afresh, and a reused alternative restores the state the old
+        -- version reached, whose metavariable context names the goals and variables of its own
+        -- elaboration. The two agree only when both elaborations made the same ones: a checker that
+        -- answers an instance problem from an earlier run instead of searching again draws fewer
+        -- fresh names, and its goals would then name other metavariables of the restored context.
+        let ngen ← getNGen
+        let split := mkAtom <| toString (alts.map (·.mvarId.name), generalized.map (·.name),
+          toClear.map (·.name), toTag.map (·.2.name), numEqs, ngen.namePrefix, ngen.idx)
         tacSnap.new.resolve {
           transformed.raw := {
-            -- save all relevant syntax here for comparison with next document version
-            stx := mkNullNode altStxs
+            -- save all relevant syntax here for comparison with next document version; the split
+            -- follows the alternatives, which `withNarrowedArgTacticReuse` compares up to their index
+            stx := mkNullNode (altStxs.push split)
             diagnostics := .empty
             inner? := none
             finished := {
@@ -381,7 +394,7 @@ where
             (fun stx prom => { stx? := some stx, task := prom.resultD default, cancelTk? })
             altStxs altPromises
         }
-        let toAdmit ← goWithIncremental <| altPromises.mapIdx fun i prom => {
+        let tacSnaps : Array (SnapshotBundle TacticParsedSnapshot) := altPromises.mapIdx fun i prom => {
           old? := do
             let old ← tacSnap.old?
             -- waiting is fine here: this is the old version of the snapshot resolved above
@@ -389,16 +402,22 @@ where
             -- (access to `raw` is fine here as there should be no transformation in this case
             -- anyway, see `resolve` above)
             let oldParsed := old.val.get.transformed.raw
+            -- reuse an alternative only after the same split (see `split` above)
+            guard <| oldParsed.stx.getArgs.back?.map (·.getAtomVal) == some split.getAtomVal
             -- use old version of `mkNullNode altsSyntax` as guard, will be compared with new
             -- version and picked apart in `applyAltStx`
             return ⟨oldParsed.stx, (← old.val.get.next[i]?)⟩
           new := prom
         }
+        IO.setNumHeartbeats start
+        let toAdmit ← goWithIncremental tacSnaps
+        let stop ← IO.getNumHeartbeats
         finished.resolve {
           diagnostics := .empty
           state? := (← Turbo.scopeSavedStates saveState)
           moreSnaps := (← Core.getAndEmptySnapshotTasks)
         }
+        IO.setNumHeartbeats stop
         return toAdmit
 
     goWithIncremental #[]

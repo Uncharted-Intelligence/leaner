@@ -150,6 +150,12 @@ public def mkArgs (basePath : FilePath) (args : Array String) : LogIO (Array Str
     h.putStr s!"\"{arg}\"\n"
   return #[s!"@{rspFile}"]
 
+/-- Whether `ar` is LLVM's archiver, which reads the response files of `mkArgs`. Lean's releases bundle it;
+a toolchain without it leaves Lake the system's `ar`, and the `ar` of macOS takes `@file` for the name of a
+member. -/
+private def isLlvmAr (ar : FilePath) : Bool :=
+  ar.fileStem.any (·.startsWith "llvm-ar")
+
 public def compileStaticLib
   (libFile : FilePath) (oFiles : Array FilePath)
   (ar : FilePath := "ar") (thin := false)
@@ -157,6 +163,17 @@ public def compileStaticLib
   createParentDirs libFile
   -- `ar rcs` does not remove old files from the archive, so it must be deleted first
   removeFileIfExists libFile
+  if Platform.isOSX && !thin && !isLlvmAr ar then
+    -- As Lake's bootstrap build does (`Lake.Build.Library`): `libtool` reads the files from a list.
+    -- Without dates, the archive is the same bytes on every build, as `llvm-ar` writes it.
+    let filelistPath := libFile.addExtension "filelist"
+    IO.FS.writeFile filelistPath <| oFiles.foldl (fun list file => list ++ file.toString ++ "\n") ""
+    proc {
+      cmd := "libtool"
+      args := #["-static", "-o", libFile.toString, "-filelist", filelistPath.toString]
+      env := #[("ZERO_AR_DATE", some "1")]
+    }
+    return
   let args := #["rcs"]
   let args := if thin then args.push "--thin" else args
   let args := args.push libFile.toString ++ (← mkArgs libFile <| oFiles.map toString)

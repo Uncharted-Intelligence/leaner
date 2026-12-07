@@ -123,12 +123,23 @@ def incPrio : Nat → Name × RwDirection → Name × Bool × Nat
   | .forward => (nm, false, 2 * q)
   | .backward => (nm, true, q)
 
+/-- Leaner: the import tree of searches in another context than the imports' own, in a process whose import trees
+serve many requests (`LazyDiscrTree.searchRefs`). -/
+private builtin_initialize contextTrees : IO.Ref (Option (LazyDiscrTree.ContextTrees (Name × RwDirection))) ←
+  IO.mkRef .none
+
+/-- Leaner: `rw?` keeps no dropped entries; `searchRefs` takes a ref for them all the same. -/
+private builtin_initialize noDropped : IO.Ref (Option (Array (Name × RwDirection))) ← IO.mkRef .none
+
 /-- Create function for finding relevant declarations. -/
 def rwFindDecls (moduleRef : LazyDiscrTree.ModuleDiscrTreeRef (Name × RwDirection)) : Expr → MetaM (Array (Name × Bool × Nat)) :=
-  LazyDiscrTree.findMatchesExt moduleRef ext addImport
+  fun ty => do
+  -- Leaner: the search's context picks the tree.
+  let (tree, _) ← LazyDiscrTree.searchRefs ext noDropped contextTrees
+  LazyDiscrTree.findMatchesExt moduleRef tree addImport
       (droppedKeys := droppedKeys)
       (constantsPerTask := constantsPerImportTask)
-      (adjustResult := incPrio)
+      (adjustResult := incPrio) (ty := ty)
 
 /-- Data structure recording a potential rewrite to report from the `rw?` tactic. -/
 structure RewriteResult where

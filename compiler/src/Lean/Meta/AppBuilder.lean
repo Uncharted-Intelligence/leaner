@@ -336,11 +336,6 @@ private def withAppBuilderTrace [ToMessageData α] [ToMessageData β]
       trace[Meta.appBuilder.error] ex.toMessageData
       throw ex
 
-private def mkAppMCore (constName : Name) (xs : Array Expr) : MetaM Expr :=
-  withAppBuilderTrace constName xs do withNewMCtxDepth do
-    let (f, fType) ← mkFun constName
-    mkAppMArgs f fType xs
-
 /-- What a computation read outside its arguments: local declarations, and the assignments of the
 metavariables these hold. -/
 structure ObjectReads where
@@ -348,23 +343,6 @@ structure ObjectReads where
   exprs : Array (MVarId × Expr) := #[]
   levels : Array (LMVarId × Level) := #[]
   deriving Inhabited
-
-/-- What `mkAppM` built, with what it read. -/
-private structure MkAppMMemo where
-  reads : ObjectReads
-  result : Expr
-
-@[extern "lean_turbo_app_memo_find"]
-private opaque appMemoFind (t : @& Expr) (config extra : UInt64) (insts : @& LocalInstances)
-    (env : @& Environment) (opts : @& Options) : BaseIO (Option MkAppMMemo)
-
-@[extern "lean_turbo_app_memo_seen"]
-private opaque appMemoSeen (t : @& Expr) (config extra : UInt64) (insts : @& LocalInstances)
-    (env : @& Environment) (opts : @& Options) : BaseIO Bool
-
-@[extern "lean_turbo_app_memo_store"]
-private opaque appMemoStore (t : @& Expr) (config extra : UInt64) (insts : @& LocalInstances)
-    (env : @& Environment) (opts : @& Options) (value : @& MkAppMMemo) : BaseIO Bool
 
 private unsafe def sameObjectUnsafe {α : Type} (a b : @& α) : Bool := ptrEq a b
 
@@ -383,41 +361,75 @@ def ObjectReads.holds (reads : ObjectReads) (lctx : LocalContext) (mctx : Metava
     | some v' => sameObject v v'
     | none => false
 
-/-- A traversal collecting `ObjectReads`. It fails on a metavariable without an assignment. -/
+/-- A traversal collecting `ObjectReads`. It fails on a metavariable without an assignment, and when it has spent its
+fuel, one unit for each subterm, universe level and local declaration it visits: `simp`'s rewrite memo runs it without
+charging heartbeats, and bounds its work with the fuel. -/
 private structure ReadsWalk where
-  fvars : CollectFVars.State := {}
+  fuel : Nat
+  visited : ExprSet := {}
+  fvarSet : FVarIdSet := {}
+  fvarIds : Array FVarId := #[]
+  mvarSet : MVarIdSet := {}
+  levelMVarSet : LMVarIdSet := {}
   reads : ObjectReads := {}
   pending : Array Expr := #[]
 
-/-- Adds the assignment of the universe metavariable `m`, and of those in it, to `r`, or fails. -/
-private partial def ReadsWalk.addLevel (r : ReadsWalk) (mctx : MetavarContext) (m : LMVarId) : Option ReadsWalk := do
-  if r.reads.levels.any (·.1 == m) then return r
-  let v ← mctx.lAssignment.find? m
-  let r := { r with reads.levels := r.reads.levels.push (m, v) }
-  v.collectMVars.toList.foldlM (·.addLevel mctx ·) r
+/-- Spends a unit of fuel, or fails if none is left. -/
+@[inline] private def ReadsWalk.spend (r : ReadsWalk) : Option ReadsWalk :=
+  if r.fuel == 0 then none else some { r with fuel := r.fuel - 1 }
 
-/-- Adds the free variables and assigned metavariables of `e` to `r`, or fails. -/
-private def ReadsWalk.add (r : ReadsWalk) (mctx : MetavarContext) (e : Expr) : Option ReadsWalk := do
-  let mut r := { r with fvars := collectFVars r.fvars e }
-  unless e.hasMVar do return r
-  r ← (collectLevelMVars {} e).result.foldlM (·.addLevel mctx ·) r
-  for m in (Expr.collectMVars {} e).result do
-    unless r.reads.exprs.any (·.1 == m) do
-      let v ← mctx.eAssignment.find? m
-      r := { r with reads.exprs := r.reads.exprs.push (m, v), pending := r.pending.push v }
-  return r
+/-- Adds the universe metavariables in `u` to `r`, with their assignments and the metavariables in these, or
+fails. -/
+private partial def ReadsWalk.addLevel (r : ReadsWalk) (mctx : MetavarContext) (u : Level) : Option ReadsWalk := do
+  unless u.hasMVar do return r
+  let r ← r.spend
+  match u with
+  | .succ v => r.addLevel mctx v
+  | .max v w | .imax v w => (← r.addLevel mctx v).addLevel mctx w
+  | .mvar m =>
+    if r.levelMVarSet.contains m then return r
+    let v ← mctx.lAssignment.find? m
+    let r := { r with levelMVarSet := r.levelMVarSet.insert m, reads.levels := r.reads.levels.push (m, v) }
+    r.addLevel mctx v
+  | _ => return r
 
-/-- Everything `seeds` read, transitively, or `none` if a declaration is missing or a metavariable has no
-assignment: what is built from them could then depend on more than these objects. -/
-partial def readsOf? (lctx : LocalContext) (mctx : MetavarContext) (seeds : Array Expr) : Option ObjectReads := do
-  let r ← go (← seeds.foldlM (·.add mctx ·) ({} : ReadsWalk)) 0
+/-- Adds the free variables of `e` to `r`, and its metavariables with their assignments, whose values it leaves in
+`pending`, or fails. Each subterm is visited once in the whole walk. -/
+private partial def ReadsWalk.add (r : ReadsWalk) (mctx : MetavarContext) (e : Expr) : Option ReadsWalk := do
+  unless e.hasFVar || e.hasMVar do return r
+  if r.visited.contains e then return r
+  let r ← { r with visited := r.visited.insert e }.spend
+  match e with
+  | .fvar fvarId =>
+    if r.fvarSet.contains fvarId then return r
+    return { r with fvarSet := r.fvarSet.insert fvarId, fvarIds := r.fvarIds.push fvarId }
+  | .mvar m =>
+    if r.mvarSet.contains m then return r
+    let v ← mctx.eAssignment.find? m
+    return { r with mvarSet := r.mvarSet.insert m, reads.exprs := r.reads.exprs.push (m, v),
+                    pending := r.pending.push v }
+  | .sort u => r.addLevel mctx u
+  | .const _ us => us.foldlM (·.addLevel mctx ·) r
+  | .app f a => (← r.add mctx f).add mctx a
+  | .lam _ d b _ | .forallE _ d b _ => (← r.add mctx d).add mctx b
+  | .letE _ t v b _ => (← (← r.add mctx t).add mctx v).add mctx b
+  | .mdata _ b | .proj _ _ b => r.add mctx b
+  | _ => return r
+
+/-- Everything `seeds` read, transitively, or `none` if a declaration is missing, a metavariable has no assignment,
+or finding out would visit more than `fuel` subterms, universe levels and declarations: what is built from the seeds
+could then depend on more than these objects, or finding out would take more work than the caller allows. -/
+partial def readsWithin? (lctx : LocalContext) (mctx : MetavarContext) (seeds : Array Expr) (fuel : Nat) :
+    Option ObjectReads := do
+  let r ← go (← seeds.foldlM (·.add mctx ·) ({ fuel } : ReadsWalk)) 0
   return r.reads
 where
   go (r : ReadsWalk) (i : Nat) : Option ReadsWalk := do
     if let some e := r.pending.back? then
       return ← go (← { r with pending := r.pending.pop }.add mctx e) i
-    if h : i < r.fvars.fvarIds.size then
-      let d ← lctx.find? r.fvars.fvarIds[i]
+    if let some fvarId := r.fvarIds[i]? then
+      let r ← r.spend
+      let d ← lctx.find? fvarId
       let r := { r with reads.decls := r.reads.decls.push d }
       let r ← r.add mctx d.type
       let r ← match d.value? with
@@ -427,30 +439,12 @@ where
     else
       return r
 
-/-- Keeps what `mkAppM` built from arguments without metavariables, once it is asked for again. The result,
-without metavariables, then depends on the arguments, what they and the local instances read, the
-environment, options and configuration. -/
-private def rememberMkAppM (key : Expr) (ctx : Context) (env : Environment) (opts : Options) (numPostponed : Nat)
-    (xs : Array Expr) (result : Expr) : MetaM Unit := do
-  if result.hasMVar || numPostponed != (← getNumPostponed) || opts.hasTrace || (← isDiagnosticsEnabled) then return
-  unless ← appMemoSeen key ctx.configKey ctx.defEqFailureExtra ctx.localInstances env opts do return
-  let seeds := xs.push result ++ ctx.localInstances.map (·.fvar)
-  let some reads := readsOf? ctx.lctx (← getMCtx) seeds | return
-  discard <| appMemoStore key ctx.configKey ctx.defEqFailureExtra ctx.localInstances env opts { reads, result }
-
-/-- `build`, the application of `constName` to `xs`, found again if all it read is unchanged. -/
-private def memoizingMkAppM (constName : Name) (xs : Array Expr) (build : MetaM Expr) : MetaM Expr := do
-  let ctx ← read
-  if xs.any (·.hasMVar) || !ctx.keepsDefEqFailures then return ← build
-  let key := mkAppN (mkConst constName) xs
-  let env ← getEnv
-  let opts ← getOptions
-  if let some memo ← appMemoFind key ctx.configKey ctx.defEqFailureExtra ctx.localInstances env opts then
-    if memo.reads.holds ctx.lctx (← getMCtx) then return memo.result
-  let numPostponed ← getNumPostponed
-  let result ← build
-  rememberMkAppM key ctx env opts numPostponed xs result
-  return result
+/-- Everything `seeds` read, transitively, or `none` if a declaration is missing or a metavariable has no assignment:
+`readsWithin?` without a bound (no walk visits 2^62 objects). The linarith overlay (`overlays/linarith`) calls it from
+code compiled separately against this signature, so the signature stays (scripts/check-ir-abi.py); the heartbeats
+of its callers count the walk. -/
+def readsOf? (lctx : LocalContext) (mctx : MetavarContext) (seeds : Array Expr) : Option ObjectReads :=
+  readsWithin? lctx mctx seeds (2 ^ 62)
 
 /--
   Returns the application `constName xs`.
@@ -463,9 +457,9 @@ private def memoizingMkAppM (constName : Name) (xs : Array Expr) (build : MetaM 
   returns `@Prod.fst ([Decidable p] → Bool) Nat x`.
 -/
 def mkAppM (constName : Name) (xs : Array Expr) : MetaM Expr := do
-  -- The memo's natives are read only in checked runs: the bootstrap compiler interprets this function.
-  unless (← getOptions).get `synthInstance.sharedScope (0 : Nat) != 0 do return ← mkAppMCore constName xs
-  memoizingMkAppM constName xs (mkAppMCore constName xs)
+  withAppBuilderTrace constName xs do withNewMCtxDepth do
+    let (f, fType) ← mkFun constName
+    mkAppMArgs f fType xs
 
 /-- Similar to `mkAppM`, but takes an `Expr` instead of a constant name. -/
 def mkAppM' (f : Expr) (xs : Array Expr) : MetaM Expr := do

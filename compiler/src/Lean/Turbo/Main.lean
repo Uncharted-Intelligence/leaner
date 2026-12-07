@@ -11,6 +11,7 @@ import Lean.Turbo.ParallelBlocks
 import Lean.Turbo.Leaner
 import Init.Data.String.Legacy
 import Std.Sync.Channel
+import Lean.Turbo.Json
 
 /-! JSONL batch mode compiled into Lean. A supervisor owns the protocol and a
 replaceable worker owns the warm imports. Hard deadlines cover
@@ -37,9 +38,14 @@ private structure Config where
   candidateSnapshots : Nat := 4
   stopAtFirstError : Bool := false
   headerCache : Nat := 0
+  /-- Share the trusted headers made only of scope commands across statements (`ReuseConfig.scopeHeaders`). -/
+  scopeHeaders : Bool := true
   headerPrefixes : Nat := 0
   singleThreaded : Bool := true
-  sharedReductions : Bool := true
+  /-- `--shared-reductions`: the kernel answers a closed term's reduction or type from an earlier check of the worker
+      (`setSharedReductionEnv`). Off by default: such an answer skips the heartbeats and recursion depth that `lean`'s
+      kernel spends on it, so a check could pass under limits `lean` exceeds (B335). -/
+  sharedReductions : Bool := false
   /-- `--deadline-ms N`: a check stops once `N` ms have passed unless its request names its own
       `deadline_ms`; `0` for none. The worker answers `"status": "timeout"` and keeps its state. -/
   deadlineMs : Nat := 0
@@ -95,7 +101,9 @@ private def parseArgs : List String → Config → Except String Config
   | "--worker" :: rest, cfg => parseArgs rest { cfg with worker := true }
   | "--snapshot-in-memory" :: rest, cfg => parseArgs rest { cfg with snapshotInMemory := true }
   | "--no-shared-instances" :: rest, cfg => parseArgs rest { cfg with sharedInstances := false }
+  | "--no-scope-header-cache" :: rest, cfg => parseArgs rest { cfg with scopeHeaders := false }
   | "--mt-worker" :: rest, cfg => parseArgs rest { cfg with singleThreaded := false }
+  | "--shared-reductions" :: rest, cfg => parseArgs rest { cfg with sharedReductions := true }
   | "--no-shared-reductions" :: rest, cfg => parseArgs rest { cfg with sharedReductions := false }
   | flag :: value :: rest, cfg => do parseArgs rest (← option cfg flag value)
   | [flag], _ => throw s!"missing value for turbo option `{flag}`"
@@ -113,16 +121,19 @@ private def help : String :=
   --candidate-snapshots N    recent candidates kept per statement (default 4; 0 disables reuse)\n\
   --header-prefixes N        parsed command checkpoints per cached header (default 0)\n\
   --header-cache N           identical trusted headers retained across statements (default 0)\n\
+  --no-scope-header-cache    elaborate even a header of scope commands (namespace, section, end, open,\n\
+                             variable, universe, set_option) again for each statement\n\
   --block-helpers N          processes forked per candidate to prove its have-blocks alongside the\n\
                              worker (default 0: in order)\n\
   --mt-worker                keep the worker in multi-threaded mode (atomic reference counts)\n\
-  --no-shared-reductions     do not let the kernel share closed-term reductions across checks\n\
+  --shared-reductions        let the kernel share closed-term reductions across checks (off by default:\n\
+                             a shared answer skips the heartbeats Lean's kernel spends)\n\
   --heartbeats N             per-command heartbeat budget (default 200000)\n\
   --timeout-ms N             per-request wall deadline (default 60000); past it the worker is asked\n\
                              to stop the check and keeps its state (status timeout or canceled)\n\
   --cancel-grace-ms N        how long to wait for that before killing the worker (default 3000)\n\
   --deadline-ms N            every check's own wall-clock budget, unless the request names\n\
-                             deadline_ms (default none)\n\
+                             deadline_ms (default none); a prepare takes only its own\n\
   --startup-timeout-ms N     import/restart deadline (default 120000)\n\
   --max-prepared N           retained theorem limit (default 64); drop/reset release them\n\
   --stop-at-first-error      end a candidate at its first error; reports only that one\n\
@@ -254,7 +265,7 @@ private def blocksDir (cfg : Config) : IO System.FilePath :=
   | none => if cfg.blockHelpers > 0 then IO.FS.createTempDir else pure "/tmp"
 
 private def warmState (cfg : Config) (opts : Options) : IO Elab.Command.State := do
-  setReuseConfig { sharedInstances := cfg.sharedInstances, candidateSnapshots := cfg.candidateSnapshots, stopAtFirstError := cfg.stopAtFirstError, headerCache := cfg.headerCache, headerPrefixes := cfg.headerPrefixes }
+  setReuseConfig { sharedInstances := cfg.sharedInstances, candidateSnapshots := cfg.candidateSnapshots, stopAtFirstError := cfg.stopAtFirstError, headerCache := cfg.headerCache, scopeHeaders := cfg.scopeHeaders, headerPrefixes := cfg.headerPrefixes }
   ParallelBlocks.install cfg.blockHelpers (← blocksDir cfg)
   let bundle? ← match cfg.nativeTactics with
     | some directory => Engine.Native.load directory
@@ -262,12 +273,15 @@ private def warmState (cfg : Config) (opts : Options) : IO Elab.Command.State :=
   if let some file := cfg.snapshot then Lean.Turbo.Engine.Native.checkSnapshotBundle file bundle?
   -- Loading the bundle ran under `withImporting`, which clears the flag the snapshot load needs.
   unsafe enableInitializersExecution
-  let opts := opts.set `maxHeartbeats cfg.heartbeats
+  -- `Elab.async` unset, so off (its default), not set off: a site that sets it off, where `lean` checks a declaration
+  -- at once in the kernel, can then be told apart (`Lean.Turbo.checkedAtOnce`, B338).
+  let opts := (heartbeatOptions cfg.heartbeats opts)
     |>.set `autoImplicit false |>.set `relaxedAutoImplicit false
-    |>.set `Elab.async false
-    -- Every declaration a check adds is replayed through the kernel by `Lean.Turbo.check`, so the
-    -- elaborator's own kernel pass would check each proof and auxiliary lemma a second time.
-    |>.set `debug.skipKernelTC true
+    |>.erase `Elab.async
+  -- Every declaration a check adds is replayed through the kernel by `Lean.Turbo.check`, so the
+  -- elaborator's own kernel pass would check each proof and auxiliary lemma a second time. A flag tells
+  -- `addDecl`, not an option, which a candidate's code would read (B337).
+  kernelDeferredRef.set true
   let warm ← Engine.Cli.warmEnv cfg.imports cfg.snapshot opts (leakEnv := false)
     (snapshotInMemory := cfg.snapshotInMemory)
   return { Elab.Command.mkState warm.env {} opts with infoState.enabled := false }
@@ -288,14 +302,17 @@ private def workerMain (cfg : Config) (opts : Options) : IO UInt32 := do
     let line ← input.getLine
     if line.isEmpty then break
     let response ← withCandidateStreams do
-      match Json.parse line with
+      match parseJson line with
       | .error e => pure <| resultJson .null { errors := #[e] } "invalid-request"
       | .ok json =>
         match decodeOperation json with
         | .error e => pure <| resultJson .null { errors := #[e] } "invalid-request"
         | .ok op =>
           Engine.cancelReset
-          Engine.setDeadlineMs ((Engine.budgetField? json "deadline_ms").toOption.join.getD cfg.deadlineMs)
+          -- `--deadline-ms` is each check's budget. A `prepare` builds what later checks use, which is not
+          -- charged to them, so it takes only a deadline it names itself.
+          let deadline? := (Engine.budgetField? json "deadline_ms").toOption.join
+          Engine.setDeadlineMs (if op matches .prepare .. then deadline?.getD 0 else deadline?.getD cfg.deadlineMs)
           let response ← execute base cfg store op
           Engine.setDeadlineMs 0
           pure response
@@ -426,7 +443,7 @@ private def serve (cfg : Config) (args : List String) (forwarded : Array String)
       let line ← input.getLine
       if line.isEmpty then break
       if line.trimAscii.isEmpty then continue
-      match Json.parse line with
+      match parseJson line with
       | .error e => writeJson output <| resultJson .null { errors := #[e] } "invalid-request"
       | .ok req =>
         let worker ← current.get
@@ -452,6 +469,9 @@ def main (args : List String) (opts : Options) (forwarded : Array String) : IO U
   -- The `leaner` command runs no checked code itself, and hands the terminal to what it starts.
   if args.head? == some "leaner" then return ← Leaner.main args.tail
   Engine.keepStreams
+  -- Every mode checks many requests in one process: the search tactics' import trees must serve each of them as a
+  -- tree of its own would.
+  Lean.Meta.LazyDiscrTree.setSharedImportTrees true
   if args == ["--help"] then
     IO.println (help ++ "\nUse --mode pool|tactic|kernel|replay|encode|dag for the migrated engine; `help` lists its flags.")
     return 0

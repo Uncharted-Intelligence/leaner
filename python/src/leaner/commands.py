@@ -112,8 +112,10 @@ def check_files(
     The imports are found as the command finds them: through `$LEAN_PATH`, or else in the Lake project
     the current directory is in. `project` names another project to take them from.
 
-    Raises `LeanerError` when the files cannot be checked at all: imports that cannot be loaded, such as
-    Mathlib outside a project that has it, or a proof list with a line that is not JSON.
+    Raises `LeanerError` when `leaner check` cannot check them all, which it says with its exit status 2
+    (docs/cli.md lists the causes): imports that cannot be loaded, such as Mathlib outside a project that has
+    it, a checking engine that could not be run, stopped before it answered or had no worker left to check
+    them, a proof list that does not exist or has a line that is not JSON, or two proofs with one id.
     """
     if isinstance(paths, (str, os.PathLike)):
         paths = [paths]
@@ -245,6 +247,7 @@ def snapshot(
     output: str | Path,
     *,
     imports: str = "Mathlib",
+    tactics: bool = False,
     multi_file: bool = False,
     prebuild_search: bool = False,
     native_tactics: str | Path | None = None,
@@ -253,8 +256,13 @@ def snapshot(
     launcher: tuple[str, ...] = (),
     capture: bool = False,
 ) -> subprocess.CompletedProcess[str]:
-    """`leaner snapshot`: save a header snapshot of `imports` to `output` for fast startup."""
+    """`leaner snapshot`: save a header snapshot of `imports` to `output` for fast startup.
+
+    A snapshot serves checks with the same `imports`; with `tactics`, it is saved for tactic servers,
+    which import a module of their own as well."""
     args = ["leaner", "snapshot", os.path.expanduser(os.fspath(output)), "--imports", imports]
+    if tactics:
+        args.append("--tactics")
     if multi_file:
         args.append("--multi-file")
     if prebuild_search:

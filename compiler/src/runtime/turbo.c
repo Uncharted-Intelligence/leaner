@@ -13,7 +13,9 @@ LEAN_EXPORT lean_obj_res lean_turbo_owner_pipe(lean_obj_arg w) { (void)w; return
 LEAN_EXPORT lean_obj_res lean_turbo_end_with(uint32_t end, lean_obj_arg w) { (void)end; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_wait_any(lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
 LEAN_EXPORT lean_obj_res lean_turbo_try_wait_any(lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
+LEAN_EXPORT lean_obj_res lean_turbo_kick_fifo(b_lean_obj_arg path, lean_obj_arg w) { (void)path; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_exit_now(uint32_t code, lean_obj_arg w) { exit((int)code); }
+LEAN_EXPORT lean_obj_res lean_turbo_end_process_with_thread(uint8_t on, lean_obj_arg w) { (void)on; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_reap_orphans(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_set_limits(uint64_t mem_bytes, uint32_t cpu_secs, lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
 LEAN_EXPORT lean_obj_res lean_turbo_set_alarm(uint32_t secs, lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
@@ -28,6 +30,7 @@ LEAN_EXPORT lean_obj_res lean_turbo_hold(uint8_t on) { (void)on; return lean_box
 /* `BaseIO` externs returning scalars are called as plain C functions: no world, no result object. */
 LEAN_EXPORT uint8_t lean_turbo_interrupted(void) { return 0; }
 LEAN_EXPORT uint8_t lean_turbo_cancel_requested(void) { return 0; }
+LEAN_EXPORT uint8_t lean_turbo_armed(void) { return 0; }
 LEAN_EXPORT uint64_t lean_turbo_clock_ns(void) { return 0; }
 LEAN_EXPORT uint64_t lean_turbo_get_deadline(void) { return 0; }
 LEAN_EXPORT lean_obj_res lean_turbo_set_deadline(uint64_t ns) { (void)ns; return lean_box(0); }
@@ -38,8 +41,23 @@ LEAN_EXPORT uint64_t lean_turbo_saved_states(void) { return 0; }
 LEAN_EXPORT lean_obj_res lean_turbo_set_saved_states(uint64_t n) { (void)n; return lean_box(0); }
 LEAN_EXPORT uint64_t lean_turbo_tactic_base(void) { return 0; }
 LEAN_EXPORT lean_obj_res lean_turbo_set_tactic_base(uint64_t n) { (void)n; return lean_box(0); }
+LEAN_EXPORT uint8_t lean_turbo_set_charge_log(uint8_t on) { (void)on; return 0; }
+LEAN_EXPORT lean_obj_res lean_turbo_note_charge(uint64_t at, uint64_t amount) { (void)at; (void)amount; return lean_box(0); }
+LEAN_EXPORT lean_obj_res lean_turbo_note_memo_charge(uint64_t at, uint64_t amount) { (void)at; (void)amount; return lean_box(0); }
+LEAN_EXPORT lean_obj_res lean_turbo_note_overflow(uint64_t init, uint64_t now, uint64_t max) { (void)init; (void)now; (void)max; return lean_box(0); }
+LEAN_EXPORT lean_obj_res lean_turbo_note_near(uint64_t init) { (void)init; return lean_box(0); }
+LEAN_EXPORT uint8_t lean_turbo_overflow_noted(void) { return 0; }
+LEAN_EXPORT lean_obj_res lean_turbo_set_overflow_noted(uint8_t on) { (void)on; return lean_box(0); }
+LEAN_EXPORT uint64_t lean_turbo_charged_since(uint64_t init) { (void)init; return 0; }
+LEAN_EXPORT uint64_t lean_turbo_charge_owner(void) { return 0; }
+LEAN_EXPORT uint64_t lean_turbo_swap_charge_owner(uint64_t owner) { (void)owner; return 0; }
+LEAN_EXPORT uint64_t lean_turbo_fresh_charge_owner(void) { return 0; }
+LEAN_EXPORT uint8_t lean_turbo_held(void) { return 0; }
+LEAN_EXPORT uint64_t lean_turbo_time_left_ns(void) { return 0; }
 LEAN_EXPORT lean_obj_res lean_turbo_install_cancel_handler(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_cancel_reset(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
+LEAN_EXPORT lean_obj_res lean_turbo_mark_canceller(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
+LEAN_EXPORT lean_obj_res lean_turbo_cancel_stray(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_signal_cancel(uint32_t pid, lean_obj_arg w) { (void)pid; (void)w; return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo cancellation requires POSIX"))); }
 LEAN_EXPORT lean_obj_res lean_turbo_claims_reset(uint32_t level, lean_obj_arg w) { (void)level; (void)w; return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo parallel blocks require POSIX"))); }
 LEAN_EXPORT lean_obj_res lean_turbo_claim(uint32_t level, uint32_t j, lean_obj_arg w) { (void)level; (void)j; (void)w; return lean_io_result_mk_ok(lean_box(1)); }
@@ -52,6 +70,7 @@ LEAN_EXPORT lean_obj_res lean_turbo_load_init(uint32_t cores, lean_obj_arg w) { 
 LEAN_EXPORT lean_obj_res lean_turbo_load_add(uint32_t slot, uint32_t add, uint32_t sub, lean_obj_arg w) { (void)slot; (void)add; (void)sub; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_load_free(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box_uint32(0xFFFFFFFFu)); }
 LEAN_EXPORT lean_obj_res lean_turbo_load_clear(uint32_t slot, lean_obj_arg w) { (void)slot; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
+LEAN_EXPORT uint8_t lean_turbo_is_single_threaded(void) { return 0; }
 #else
 // Low-level process primitives for the fork server of `lean --turbo`.
 // The parent imports Mathlib once; every proof check runs in a forked child so
@@ -93,9 +112,25 @@ static void lean_turbo_task_drain_timeout(int sig) {
   _exit(124);
 }
 
+/* LEAN_NUM_THREADS when it is a positive number, else one per hardware thread, as `lean` has (it reads `-j N`, not
+   the variable). Lean's own `lean_init_task_manager` takes the variable as it is, and starts no thread at all for 0, an
+   empty value or anything but digits: every task, promise and cancellation token of the process then fails or runs
+   inline. Digits by hand, not strtoul: newer glibc headers rename strtoul to a C23 symbol (__isoc23_strtoul) that
+   Lean's bundled toolchain cannot link on Linux. */
+static unsigned lean_turbo_task_threads(void) {
+  const char *env = getenv("LEAN_NUM_THREADS");
+  unsigned n = 0;
+  for (const char *p = env; p != NULL && *p >= '0' && *p <= '9' && n < 100000; p++)
+    n = n * 10 + (unsigned)(*p - '0');
+  if (n == 0) {
+    long online = sysconf(_SC_NPROCESSORS_ONLN);
+    n = online > 0 ? (unsigned)online : 1;
+  }
+  return n;
+}
+
 /* Drain and join the task manager's workers, then start an empty manager:
-   with Lean's usual number of worker threads (LEAN_NUM_THREADS, else one per
-   hardware thread) when `cap` is 0, and at most `cap` otherwise.
+   with `lean_turbo_task_threads()` threads when `cap` is 0, and at most `cap` otherwise.
    For the pool parent after it has run tasks of its own (the library-search
    prebuild builds its index with parallel tasks) and before it forks workers:
    a fork copies the manager's bookkeeping but not its threads, so a worker
@@ -106,22 +141,8 @@ static void lean_turbo_task_drain_timeout(int sig) {
 LEAN_EXPORT lean_obj_res lean_turbo_reset_task_manager(uint32_t cap, lean_obj_arg w) {
   (void)w;
   lean_finalize_task_manager();
-  if (cap == 0) {
-    lean_init_task_manager();
-  } else {
-    /* Digits by hand, not strtoul: newer glibc headers rename strtoul to a
-       C23 symbol (__isoc23_strtoul) that Lean's bundled toolchain cannot
-       link on Linux. */
-    const char *env = getenv("LEAN_NUM_THREADS");
-    unsigned n = 0;
-    for (const char *p = env; p != NULL && *p >= '0' && *p <= '9' && n < 100000; p++)
-      n = n * 10 + (unsigned)(*p - '0');
-    if (n == 0) {
-      long online = sysconf(_SC_NPROCESSORS_ONLN);
-      n = online > 0 ? (unsigned)online : 1;
-    }
-    lean_init_task_manager_using(n < cap ? n : cap);
-  }
+  unsigned n = lean_turbo_task_threads();
+  lean_init_task_manager_using(cap == 0 || n < cap ? n : cap);
   return lean_io_result_mk_ok(lean_box(0));
 }
 
@@ -133,11 +154,80 @@ static _Atomic unsigned g_turbo_hold = 0;
    write end of a pipe and writes nothing, so the end of file at the read end is its death. */
 static int g_turbo_owned[2] = {-1, -1};
 
+/* A forked child has one thread of its own, the one that forked it: `lean_main` waits for that thread to end in the
+   process `lean` started, and exits then, but not in a child, which has no other thread to. Should that thread end in a
+   child -- an exception no Lean code catches reaches `lean_main`, which reports it and returns -- nothing ended the
+   child, which kept its fifos open and its pool waiting for an answer past every time limit (B364). This key's
+   destructor runs when that thread ends, and ends the process, as an uncaught exception ends `lean`. A child leaves
+   through `_exit` otherwise, which runs no destructor. */
+static pthread_key_t g_turbo_thread_end;
+static bool g_turbo_thread_end_made = false;
+static pthread_once_t g_turbo_thread_end_once = PTHREAD_ONCE_INIT;
+
+static void lean_turbo_thread_ended(void *unused) {
+  (void)unused;
+  static const char message[] = "[leaner] the thread of a forked process ended; so does the process\n";
+  (void)write(STDERR_FILENO, message, sizeof(message) - 1);
+  _exit(70);
+}
+
+static void lean_turbo_thread_end_key(void) {
+  g_turbo_thread_end_made = pthread_key_create(&g_turbo_thread_end, lean_turbo_thread_ended) == 0;
+}
+
+/* The tactic server serves its requests on one thread, and a watchdog task beside it polls the deadline of the step in
+   flight until the server stops it. Should an exception no Lean code catches end that thread -- `lean_main` reports it
+   -- the process waited for its tasks to end before it exited, as `lean` does, and the watchdog polled on: the server
+   ended at the hard deadline of the step that threw, with the status of a timeout (124), or never, for a step with no
+   deadline (B367). While this key is set on a thread, the end of the thread ends the process; the server clears it
+   when its loop ends, which the exception skips. */
+static pthread_key_t g_turbo_serving;
+static bool g_turbo_serving_made = false;
+static pthread_once_t g_turbo_serving_once = PTHREAD_ONCE_INIT;
+
+static void lean_turbo_serving_ended(void *unused) {
+  (void)unused;
+  static const char message[] = "[leaner] the thread serving requests ended in an exception; so does the process\n";
+  (void)write(STDERR_FILENO, message, sizeof(message) - 1);
+  _exit(70);
+}
+
+static void lean_turbo_serving_key(void) {
+  g_turbo_serving_made = pthread_key_create(&g_turbo_serving, lean_turbo_serving_ended) == 0;
+}
+
+/* Sets (`on`) or clears the key above on the calling thread. */
+LEAN_EXPORT lean_obj_res lean_turbo_end_process_with_thread(uint8_t on, lean_obj_arg w) {
+  (void)w;
+  (void)pthread_once(&g_turbo_serving_once, lean_turbo_serving_key);
+  if (g_turbo_serving_made) (void)pthread_setspecific(g_turbo_serving, on ? (void *)1 : NULL);
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
 /* In a forked child: the threads that held are not in it, and the write end is its parent's alone. */
 static void lean_turbo_forked(void) {
   atomic_store(&g_turbo_hold, 0);
   if (g_turbo_owned[1] >= 0) close(g_turbo_owned[1]);
   g_turbo_owned[1] = -1;
+  if (g_turbo_thread_end_made) (void)pthread_setspecific(g_turbo_thread_end, (void *)1);
+  /* The child of a server's thread answers no requests of its own; the key above ends it. */
+  if (g_turbo_serving_made) (void)pthread_setspecific(g_turbo_serving, NULL);
+}
+
+/* libuv's event loop (runtime/uv/event_loop.cpp) runs on a thread of its own in every Lean process, which holds the
+   loop's mutex while it waits, and a fork copies neither that thread nor libuv's kernel state. The parent holds the
+   loop across the fork; the child makes the loop anew at its first use of it, or, single-threaded, ends there. */
+LEAN_EXPORT int lean_uv_event_loop_before_fork(void);
+LEAN_EXPORT void lean_uv_event_loop_after_fork(int in_child, int held);
+
+/* fork(2) for a child that goes on running Lean code. */
+static pid_t lean_turbo_fork_lean(void) {
+  (void)pthread_once(&g_turbo_thread_end_once, lean_turbo_thread_end_key);
+  int held = lean_uv_event_loop_before_fork();
+  pid_t p = fork();
+  lean_uv_event_loop_after_fork(p == 0, held);
+  if (p == 0) lean_turbo_forked();
+  return p;
 }
 
 /* Only for the serial tactic server, with no watchdog/lane tasks running.
@@ -171,8 +261,7 @@ LEAN_EXPORT lean_obj_res lean_turbo_isolated_fork(uint32_t drain_secs, lean_obj_
     alarm(0);
     sigaction(SIGALRM, &previous_action, NULL);
   }
-  pid_t p = fork();
-  if (p == 0) lean_turbo_forked();
+  pid_t p = lean_turbo_fork_lean();
   lean_init_task_manager();
   return lean_io_result_mk_ok(lean_box_uint32((uint32_t)(int32_t)p));
 }
@@ -191,8 +280,7 @@ LEAN_EXPORT lean_obj_res lean_turbo_reap_orphans(lean_obj_arg w) {
 /* fork(2). Returns 0 in the child, the child pid in the parent, 0xFFFFFFFF on error. */
 LEAN_EXPORT lean_obj_res lean_turbo_fork(lean_obj_arg w) {
   (void)w;
-  pid_t p = fork();
-  if (p == 0) lean_turbo_forked();
+  pid_t p = lean_turbo_fork_lean();
   return lean_io_result_mk_ok(lean_box_uint32((uint32_t)(int32_t)p));
 }
 
@@ -396,6 +484,10 @@ LEAN_EXPORT lean_obj_res lean_turbo_keep_streams(lean_obj_arg w) {
 /* A forked worker is the only thread of its process. Without thread-shared marking its objects
    keep non-atomic counts, and its tasks run inline, so it stays single-threaded. */
 LEAN_EXPORT void lean_set_single_threaded(bool on);
+LEAN_EXPORT bool lean_is_single_threaded(void);
+
+/* Whether this process runs single-threaded: block helpers are forked only then (`ParallelBlocks`). */
+LEAN_EXPORT uint8_t lean_turbo_is_single_threaded(void) { return lean_is_single_threaded(); }
 LEAN_EXPORT lean_obj_res lean_turbo_single_threaded(uint8_t on, lean_obj_arg w) {
   (void)w;
   lean_set_single_threaded(on != 0);
@@ -420,6 +512,22 @@ LEAN_EXPORT lean_obj_res lean_turbo_try_wait_any(lean_obj_arg w) {
   return lean_io_result_mk_ok(lean_box_uint64(r));
 }
 
+/* End the FIFO at `path` once more: open it for writing without blocking, and close it. Its reader, if it has no
+   other writer, sees the end of its input again; a FIFO that still has a writer, or that has no reader, is left as
+   it was, and so is a path that is no FIFO. macOS now and then loses the wakeup of a reader blocked in read(2) on a
+   FIFO whose last writer closes it: the reader stays blocked though nothing writes to it any more, until the FIFO
+   is closed again. */
+LEAN_EXPORT lean_obj_res lean_turbo_kick_fifo(b_lean_obj_arg path, lean_obj_arg w) {
+  (void)w;
+  struct stat st;
+  const char *p = lean_string_cstr(path);
+  if (stat(p, &st) == 0 && S_ISFIFO(st.st_mode)) {
+    int fd = open(p, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd >= 0) close(fd);
+  }
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
 /* _exit(2): leave immediately without running atexit handlers or flushing the
    parent's inherited buffers, which would duplicate output. */
 LEAN_EXPORT lean_obj_res lean_turbo_exit_now(uint32_t code, lean_obj_arg w) {
@@ -436,6 +544,12 @@ static void lean_turbo_on_xcpu(int sig) {
   _exit(128 + SIGXCPU);
 }
 #endif
+
+/* The instant of `lean_turbo_now_ns` at which the alarm that `lean_turbo_set_limits` armed fires, and the soft limit
+   of CPU seconds it set with it, for `lean_turbo_time_left_ns`; 0 when disarmed. */
+static uint64_t lean_turbo_now_ns(void);
+static uint64_t g_turbo_alarm_ns = 0;
+static uint64_t g_turbo_cpu_limit_s = 0;
 
 /* Sandbox a child: cap address space and CPU seconds, and arm SIGALRM as a
    wall-clock backstop for proofs that block rather than spin. */
@@ -476,11 +590,15 @@ LEAN_EXPORT lean_obj_res lean_turbo_set_limits(uint64_t mem_bytes, uint32_t cpu_
        one here would cap every later check at this value for good. */
     setrlimit(RLIMIT_CPU, &rc);
     alarm(cpu_secs);
+    g_turbo_alarm_ns = lean_turbo_now_ns() + (uint64_t)cpu_secs * 1000000000ULL;
+    g_turbo_cpu_limit_s = (uint64_t)rc.rlim_cur;
   } else {
     /* Disarm: `setLimits 0 0` is the call the worker loop makes before blocking
        on the request pipe, and an alarm left running would kill a worker that
        is merely waiting for work. */
     alarm(0);
+    g_turbo_alarm_ns = 0;
+    g_turbo_cpu_limit_s = 0;
     struct rlimit rc;
     if (getrlimit(RLIMIT_CPU, &rc) == 0) {
       rc.rlim_cur = rc.rlim_max;
@@ -529,7 +647,40 @@ static uint64_t lean_turbo_now_ns(void) {
   return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
-static void lean_turbo_on_cancel(int sig) { (void)sig; g_turbo_cancel = 1; }
+/* The process whose cancellation signals are the pool's own: a pool marks itself (`lean_turbo_mark_canceller`) before
+   it forks its workers, which inherit the mark. A worker tells the pool whether the signals that stopped a check came
+   from it: the pool's signal for a request that its worker had just answered stops the next one, which the pool checks
+   again, while a stop that only another process caused, such as a check whose own code signals its worker, is a
+   stray's (B316). Counting the pool's signals instead let a request that stopped itself use up the excuse of the next
+   request's stop (review-c34 F1). 0, in every other process: every signal is then taken as the canceller's, as is one
+   whose sender is not known. One flag per kind of sender, each only ever set by the handler: two threads of a
+   multi-threaded worker can each take a signal at once. */
+static pid_t g_turbo_canceller = 0;
+static volatile sig_atomic_t g_turbo_cancel_mine = 0;
+static volatile sig_atomic_t g_turbo_cancel_other = 0;
+
+/* Whether `info` names the process that sent the signal, with kill(2), sigqueue(3) or tkill(2): only such a sender is
+   taken as another process's. Linux keeps the siginfo of each pending signal. macOS keeps one record per process,
+   which the process's other signals overwrite: a child of the worker that exits while the pool's signal is pending
+   leaves its own pid there, and `si_code` CLD_EXITED, so the pool's stop counted as a stray's (review-c36 F2; on
+   macOS kill(2) gives `si_code` 0 rather than SI_USER, and a record overwritten under a SIGCHLD handler, or two
+   merged signals, `si_pid` 0: b322/sicode.c). */
+static int lean_turbo_sent_by_process(siginfo_t const * info) {
+  if (info->si_pid == 0) return 0;
+  if (info->si_code == 0 || info->si_code == SI_USER || info->si_code == SI_QUEUE) return 1;
+#ifdef SI_TKILL
+  if (info->si_code == SI_TKILL) return 1;
+#endif
+  return 0;
+}
+
+static void lean_turbo_on_cancel(int sig, siginfo_t *info, void *context) {
+  (void)sig; (void)context;
+  if (g_turbo_canceller == 0 || !info || !lean_turbo_sent_by_process(info) || info->si_pid == g_turbo_canceller)
+    g_turbo_cancel_mine = 1;
+  else g_turbo_cancel_other = 1;
+  g_turbo_cancel = 1;
+}
 
 /* 0: not interrupted; 1: cancelled by signal; 2: the deadline has passed. */
 /* Work whose outcome is kept for later requests must not be interrupted, or they are handed the
@@ -542,6 +693,9 @@ LEAN_EXPORT lean_obj_res lean_turbo_hold(uint8_t on) {
   else while (held > 0 && !atomic_compare_exchange_weak(&g_turbo_hold, &held, held - 1)) {}
   return lean_box(0);
 }
+
+/* Whether a hold is in force: work whose outcome is kept, which no deadline or cancellation stops before the alarm. */
+LEAN_EXPORT uint8_t lean_turbo_held(void) { return atomic_load(&g_turbo_hold) > 0 ? 1 : 0; }
 
 /* The interruption in force: 1 a cancellation, 2 a deadline that has passed, by the rationed reading. */
 static uint8_t lean_turbo_pending(void) {
@@ -567,6 +721,10 @@ LEAN_EXPORT uint8_t lean_turbo_interrupted(void) { return lean_turbo_interrupted
 
 LEAN_EXPORT uint8_t lean_turbo_cancel_requested(void) { return g_turbo_cancel ? 1 : 0; }
 
+/* Whether this process can be interrupted at all: a worker that installed the cancellation handler. Unarmed, no
+   deadline or cancellation is ever pending (`lean_turbo_pending`), and a wait need not poll for one. */
+LEAN_EXPORT uint8_t lean_turbo_armed(void) { return g_turbo_armed ? 1 : 0; }
+
 LEAN_EXPORT uint64_t lean_turbo_clock_ns(void) { return lean_turbo_now_ns(); }
 
 LEAN_EXPORT uint64_t lean_turbo_get_deadline(void) { return g_turbo_deadline_ns; }
@@ -582,6 +740,24 @@ LEAN_EXPORT lean_obj_res lean_turbo_set_deadline(uint64_t ns) {
 /* The current deadline against the clock now, not the rationed reading. */
 LEAN_EXPORT uint8_t lean_turbo_deadline_passed(void) {
   return (g_turbo_armed && g_turbo_deadline_ns != 0 && lean_turbo_now_ns() >= g_turbo_deadline_ns) ? 1 : 0;
+}
+
+/* The time left before the alarm that `lean_turbo_set_limits` armed for this request ends the process, by the wall
+   clock or by CPU seconds, whichever is nearer, in nanoseconds (at least 1); 0 when no alarm is armed. The checker
+   reads it before it elaborates a candidate a second time (`againBound?` in Turbo/Check.lean). */
+LEAN_EXPORT uint64_t lean_turbo_time_left_ns(void) {
+  if (g_turbo_alarm_ns == 0) return 0;
+  uint64_t now = lean_turbo_now_ns();
+  uint64_t left = g_turbo_alarm_ns > now ? g_turbo_alarm_ns - now : 0;
+  struct rusage ru;
+  if (g_turbo_cpu_limit_s != 0 && getrusage(RUSAGE_SELF, &ru) == 0) {
+    uint64_t used = ((uint64_t)ru.ru_utime.tv_sec + (uint64_t)ru.ru_stime.tv_sec) * 1000000000ULL
+                  + ((uint64_t)ru.ru_utime.tv_usec + (uint64_t)ru.ru_stime.tv_usec) * 1000ULL;
+    uint64_t limit = g_turbo_cpu_limit_s * 1000000000ULL;
+    uint64_t cpu_left = limit > used ? limit - used : 0;
+    if (cpu_left < left) left = cpu_left;
+  }
+  return left > 0 ? left : 1;
 }
 
 /* A command that ends at its first error (`Lean.Turbo.stopMode` in `CoreM.lean`), the states saved while
@@ -603,12 +779,275 @@ LEAN_EXPORT uint64_t lean_turbo_tactic_base(void) { return g_turbo_tactic_base; 
 
 LEAN_EXPORT lean_obj_res lean_turbo_set_tactic_base(uint64_t n) { g_turbo_tactic_base = n; return lean_box(0); }
 
+/* Recorded charges (`Lean.Turbo.charge` in `CoreM.lean`): heartbeats added for work the elaboration did not do, such
+   as a shared instance answer charged what its search cost where it was found, or a reused snapshot what its
+   elaboration cost. While the checker elaborates a candidate (`Lean.Turbo.setChargeLog`), the thread doing it keeps
+   each charge with its heartbeat count before it, so that a heartbeat limit's overflow (`lean_turbo_note_overflow`)
+   can tell whether the work alone reaches the limit. Past `LEAN_TURBO_CHARGE_LOG_MAX` entries, or when the log cannot
+   grow, every overflow counts as the charges' doing: the checker then elaborates the candidate again, doing the work,
+   which is the safe side. Other threads, and plain `lean`, never turn the log on.
+   A task that the elaboration starts may run on another thread, whose log is off: in a process that is not
+   single-threaded (pool `--mt-workers`, `--mode inline`, a whole file, the resident `--mt-worker`, the trusted contexts
+   the engine prepares on threads), a theorem's proof under `Elab.async`. Its charges are not logged there, so an
+   overflow there cannot be told apart from one the work reaches, and counts as one the work alone did not reach (B286)
+   for the elaboration the task belongs to, its owner. Each time a thread turns its log on, its elaboration gets a new
+   number and a slot in `g_turbo_owner_slots`; a task started through `IO.asTask`, `IO.mapTask` or `IO.bindTask`
+   (`runtime/io.cpp`) runs under the number of the elaboration that started it: that of the starting thread's log
+   while it is on, else that of the task the thread runs, so a task's own tasks belong to its owner too. An overflow in
+   a thread whose log is off counts for its owner only, if that one still logs: an overflow in a task that an earlier
+   request left running, or that another elaboration started, no longer has the candidate being checked elaborated
+   again, which ran its commands twice and could change their verdict, or end it at its deadline (review-c29 D2,
+   B294). The tasks of an elaboration that logs no charges, a candidate's second, run under a number no elaboration
+   logs under (`lean_turbo_fresh_charge_owner`), and an overflow in them counts for none (B303). A task started with
+   `Task.spawn`, `Task.map` or `Task.bind` has no owner (owner 0): Lean's elaborator runs no `CoreM` code in one, but
+   code that a candidate runs without `--strict` can start one through `unsafe`. An overflow in a thread that runs no
+   owned task still counts for every elaboration that logs meanwhile, as every overflow in a thread whose log is off
+   does for one that found no free slot: more re-elaboration, never less (review-c31 E2).
+   Memo answers charge often and little (`library/used_constants.cpp`), so charges made within
+   `LEAN_TURBO_CHARGE_SPAN` heartbeats of the first of them, the count never going back in between, share an entry:
+   `first` and `last` are the counts before the first and the last of them, `amount` their sum. An overflow counts an
+   entry as made in its scope if its last charge was, so a scope that began inside an entry's span also counts the
+   entry's charges made before it began: more re-elaboration, never less. */
+#define LEAN_TURBO_CHARGE_LOG_MAX ((size_t)1 << 20)
+#define LEAN_TURBO_CHARGE_SPAN ((uint64_t)4096)
+typedef struct { uint64_t first; uint64_t last; uint64_t amount; } lean_turbo_charge_entry;
+static _Thread_local uint8_t g_turbo_charge_on = 0;
+static _Thread_local uint8_t g_turbo_charge_full = 0;
+static _Thread_local uint8_t g_turbo_charge_overflow = 0;
+static _Thread_local lean_turbo_charge_entry * g_turbo_charges = NULL;
+static _Thread_local size_t g_turbo_charges_n = 0;
+static _Thread_local size_t g_turbo_charges_cap = 0;
+/* Overflows noted in threads whose log is off: all of them, and those of threads running no owned task. */
+static _Atomic uint64_t g_turbo_unlogged_overflows = 0;
+static _Atomic uint64_t g_turbo_unowned_overflows = 0;
+static _Thread_local uint64_t g_turbo_unlogged_seen = 0;
+static _Thread_local uint64_t g_turbo_unowned_seen = 0;
+/* An elaboration that logs its charges, by number (`owner`, 0 when the slot is free), and the number of the last owner
+   an overflow in one of its tasks was noted for (`overflowed`): an owner's own number there means it overflowed. */
+#define LEAN_TURBO_OWNER_SLOTS 64
+typedef struct { _Atomic uint64_t owner; _Atomic uint64_t overflowed; } lean_turbo_owner_slot;
+static lean_turbo_owner_slot g_turbo_owner_slots[LEAN_TURBO_OWNER_SLOTS];
+static _Atomic uint64_t g_turbo_last_owner = 0;
+/* This thread's elaboration while its log is on, and its slot (-1: none was free); the owner of the task the thread
+   runs (0: none). */
+static _Thread_local uint64_t g_turbo_log_owner = 0;
+static _Thread_local int g_turbo_log_slot = -1;
+static _Thread_local uint64_t g_turbo_task_owner = 0;
+/* The largest count at which this thread made a charge that the checker's second elaboration does not make, plus one
+   (0: none yet), kept whether its log is on or off, and when it is full: such a charge was made in the scope that began
+   at the count `init` if it is above `init` (`lean_turbo_note_near`, B371), as `lean_turbo_note_overflow` takes a
+   charge to be made in a scope if its count is not below the scope's start. Every charge through `Lean.Turbo.charge`
+   counts (a shared answer, a reused snapshot, a stuck problem skipped, and the rewrite and `solve_by_elim` memos'
+   repeats); the answers of the memos in `library/used_constants.cpp` (`lean_turbo_note_memo_charge`) do not: the
+   second elaboration, and plain `lean`, take them too. A count set back (`IO.setNumHeartbeats`, as Leaner does after
+   work Lean does not do) can leave it above a later scope's start: more re-elaboration, never less. */
+static _Thread_local uint64_t g_turbo_last_charge = 0;
+/* The owner and scope that `lean_turbo_note_near` last noted a passed half for in this thread while its log was off, so
+   that the checks after it in that scope note nothing more. */
+static _Thread_local uint64_t g_turbo_near_owner = 0;
+static _Thread_local uint64_t g_turbo_near_init = 0;
+
+/* Whether, since this thread's log was last turned on, an overflow was noted that the work alone did not reach: in
+   this thread, in a task its elaboration owns whose thread's log is off, or in a thread that runs no owned task. */
+static uint8_t lean_turbo_overflowed(void) {
+  if (g_turbo_charge_overflow) return 1;
+  if (!g_turbo_charge_on) return 0;
+  if (atomic_load(&g_turbo_unowned_overflows) != g_turbo_unowned_seen) return 1;
+  if (g_turbo_log_slot < 0) return atomic_load(&g_turbo_unlogged_overflows) != g_turbo_unlogged_seen;
+  return atomic_load(&g_turbo_owner_slots[g_turbo_log_slot].overflowed) == g_turbo_log_owner;
+}
+
+/* Turns this thread's log on (empty) or off, and returns whether, since it was last turned on, an overflow was noted
+   that the work alone did not reach. */
+LEAN_EXPORT uint8_t lean_turbo_set_charge_log(uint8_t on) {
+  uint8_t overflowed = lean_turbo_overflowed();
+  if (g_turbo_log_slot >= 0) atomic_store(&g_turbo_owner_slots[g_turbo_log_slot].owner, 0);
+  g_turbo_log_slot = -1;
+  g_turbo_log_owner = 0;
+  g_turbo_charge_on = on;
+  g_turbo_charge_full = 0;
+  g_turbo_charge_overflow = 0;
+  g_turbo_charges_n = 0;
+  if (on) {
+    /* The slot first, held under a number no owner has, and then the number: an owner that takes a slot after another
+       left it draws its number after that one drew its own, so a slot's later owners have larger numbers, as
+       `lean_turbo_note_overflow` takes them to. Drawn first, a number could be older than the slot's last owner's,
+       and an overflow of the earlier owner's noted there then hid every later one of this owner's (review-c32 F1,
+       B310). */
+    for (int i = 0; i < LEAN_TURBO_OWNER_SLOTS; i++) {
+      uint64_t free_slot = 0;
+      if (atomic_compare_exchange_strong(&g_turbo_owner_slots[i].owner, &free_slot, UINT64_MAX)) {
+        g_turbo_log_slot = i;
+        break;
+      }
+    }
+    g_turbo_log_owner = atomic_fetch_add(&g_turbo_last_owner, 1) + 1;
+    if (g_turbo_log_slot >= 0) atomic_store(&g_turbo_owner_slots[g_turbo_log_slot].owner, g_turbo_log_owner);
+  }
+  g_turbo_unlogged_seen = atomic_load(&g_turbo_unlogged_overflows);
+  g_turbo_unowned_seen = atomic_load(&g_turbo_unowned_overflows);
+  if (!on && g_turbo_charges_cap > 65536) {
+    free(g_turbo_charges);
+    g_turbo_charges = NULL;
+    g_turbo_charges_cap = 0;
+  }
+  return overflowed;
+}
+
+/* Logs a charge of `amount` heartbeats, made when the thread's count was `at`, if the log is on. */
+static void lean_turbo_log_charge(uint64_t at, uint64_t amount) {
+  if (!g_turbo_charge_on || g_turbo_charge_full || amount == 0) return;
+  if (g_turbo_charges_n > 0) {
+    lean_turbo_charge_entry * entry = &g_turbo_charges[g_turbo_charges_n - 1];
+    if (at >= entry->last && at - entry->first <= LEAN_TURBO_CHARGE_SPAN) {
+      entry->last = at;
+      entry->amount += amount;
+      return;
+    }
+  }
+  if (g_turbo_charges_n == g_turbo_charges_cap) {
+    size_t cap = g_turbo_charges_cap == 0 ? 256 : 2 * g_turbo_charges_cap;
+    lean_turbo_charge_entry * grown = cap <= LEAN_TURBO_CHARGE_LOG_MAX
+      ? (lean_turbo_charge_entry *)realloc(g_turbo_charges, cap * sizeof(lean_turbo_charge_entry)) : NULL;
+    if (grown == NULL) { g_turbo_charge_full = 1; return; }
+    g_turbo_charges = grown;
+    g_turbo_charges_cap = cap;
+  }
+  g_turbo_charges[g_turbo_charges_n].first = at;
+  g_turbo_charges[g_turbo_charges_n].last = at;
+  g_turbo_charges[g_turbo_charges_n].amount = amount;
+  g_turbo_charges_n++;
+}
+
+/* A charge of `amount` heartbeats through `Lean.Turbo.charge`, made when the thread's count was `at`. */
+LEAN_EXPORT lean_obj_res lean_turbo_note_charge(uint64_t at, uint64_t amount) {
+  if (amount != 0 && at + 1 > g_turbo_last_charge) g_turbo_last_charge = at + 1;
+  lean_turbo_log_charge(at, amount);
+  return lean_box(0);
+}
+
+/* A memo's answer charged `amount` heartbeats at the count `at` (`library/used_constants.cpp`): logged as any charge,
+   for an overflow (`lean_turbo_note_overflow`), but no count past half a limit is noted for it
+   (`lean_turbo_note_near`): the checker's second elaboration takes the memos' answers too, as plain `lean` does, so it
+   would be charged the same. */
+LEAN_EXPORT lean_obj_res lean_turbo_note_memo_charge(uint64_t at, uint64_t amount) {
+  lean_turbo_log_charge(at, amount);
+  return lean_box(0);
+}
+
+/* Notes an overflow, noted in a thread whose log is off, for `owner` (not 0), the elaboration that owns the task the
+   thread runs: in its slot, and for every elaboration that found no free slot. */
+static void lean_turbo_note_for_owner(uint64_t owner) {
+  atomic_fetch_add(&g_turbo_unlogged_overflows, 1);
+  for (int i = 0; i < LEAN_TURBO_OWNER_SLOTS; i++)
+    if (atomic_load(&g_turbo_owner_slots[i].owner) == owner) {
+      /* Owner numbers only grow, and a slot's later owners have larger ones (an owner draws its number once it holds
+         its slot, `lean_turbo_set_charge_log`): a store by a task of an earlier owner, which read the slot as its
+         owner's before that one's log was turned off and the slot claimed again, must not erase the overflow of the
+         slot's present owner (review-c31 E3, B305), so only a larger number is stored. */
+      uint64_t noted = atomic_load(&g_turbo_owner_slots[i].overflowed);
+      while (noted < owner && !atomic_compare_exchange_weak(&g_turbo_owner_slots[i].overflowed, &noted, owner)) {}
+      break;
+    }
+}
+
+/* A heartbeat limit `max` overflowed at count `now`, in a scope that began at count `init`: noted if the heartbeats
+   since `init`, without the charges made since then, are within `max`. When this thread's log is off, counted for
+   the owner of the task it runs, or, if it runs no owned task, for every thread whose log is on. */
+LEAN_EXPORT lean_obj_res lean_turbo_note_overflow(uint64_t init, uint64_t now, uint64_t max) {
+  if (!g_turbo_charge_on) {
+    uint64_t owner = g_turbo_task_owner;
+    if (owner == 0) {
+      atomic_fetch_add(&g_turbo_unlogged_overflows, 1);
+      atomic_fetch_add(&g_turbo_unowned_overflows, 1);
+      return lean_box(0);
+    }
+    lean_turbo_note_for_owner(owner);
+    return lean_box(0);
+  }
+  uint64_t charged = 0;
+  for (size_t i = 0; i < g_turbo_charges_n; i++)
+    if (g_turbo_charges[i].last >= init) charged += g_turbo_charges[i].amount;
+  uint64_t spent = now > init ? now - init : 0;
+  uint64_t work = spent > charged ? spent - charged : 0;
+  if (g_turbo_charge_full || work <= max) g_turbo_charge_overflow = 1;
+  return lean_box(0);
+}
+
+/* The count passed half the elaborator's heartbeat limit (`maxHeartbeats`, `checkMaxHeartbeatsCore`; a typeclass
+   search's own limit only when set away from its default, B374), in a scope that began at the count `init` (B371). A
+   recorded charge can stand for less work than doing it here takes: a shared answer is charged what its search cost
+   where it was found, which can be less than deriving it again here costs (B368's census of the 10k: counts down to 55
+   % of the work). So a count that stays within a limit, with charges, can be one whose work overflows it, and an
+   acceptance by the checker one that Lean, doing the work, does not make. If a charge that the second elaboration does
+   not make (`g_turbo_last_charge`: not a memo's answer, which that elaboration takes too) was made in this thread since
+   `init`, this is noted as an overflow that the work alone did not reach (`lean_turbo_note_overflow`): the checker then
+   elaborates the candidate again, doing the work, and that elaboration decides. A count past half its limit with
+   charges thus decides nothing alone: charges would have to stand for less than half their work to hide an overflow. In
+   a thread whose log is off it is noted for the elaboration that owns the task the thread runs, once per scope; in one
+   that runs no owned task, for none (an overflow there counts for every elaboration that logs, B303; a passed half,
+   which every elaboration that logs no charges, such as plain `lean`'s, meets with charges of its own memos, would then
+   make every other check of a multi-threaded process elaborate twice). */
+LEAN_EXPORT lean_obj_res lean_turbo_note_near(uint64_t init) {
+  if (g_turbo_last_charge <= init) return lean_box(0);
+  if (g_turbo_charge_on) {
+    g_turbo_charge_overflow = 1;
+    return lean_box(0);
+  }
+  uint64_t owner = g_turbo_task_owner;
+  if (owner == 0 || (owner == g_turbo_near_owner && init == g_turbo_near_init)) return lean_box(0);
+  g_turbo_near_owner = owner;
+  g_turbo_near_init = init;
+  lean_turbo_note_for_owner(owner);
+  return lean_box(0);
+}
+
+/* Whether, since this thread's log was last turned on, an overflow was noted that the work alone did not reach (in this
+   thread, or in one whose log is off). Unlike `lean_turbo_set_charge_log`, it leaves the note and the log as they
+   are. */
+LEAN_EXPORT uint8_t lean_turbo_overflow_noted(void) { return lean_turbo_overflowed(); }
+
+/* The elaboration that a task started now belongs to (B294): this thread's while its log is on, else the owner of the
+   task this thread runs; 0 for none. `runtime/io.cpp` gives it to the tasks that `IO.asTask`, `IO.mapTask` and
+   `IO.bindTask` start. */
+LEAN_EXPORT uint64_t lean_turbo_charge_owner(void) { return g_turbo_charge_on ? g_turbo_log_owner : g_turbo_task_owner; }
+
+/* A number that no elaboration logs under, and none will: the tasks of an elaboration that logs no charges, such as a
+   candidate's second elaboration (`Lean.Turbo.check`), run under it (`lean_turbo_swap_charge_owner`), so that an
+   overflow in one that outlives its check counts for no elaboration (review-c31 E2, B303). */
+LEAN_EXPORT uint64_t lean_turbo_fresh_charge_owner(void) { return atomic_fetch_add(&g_turbo_last_owner, 1) + 1; }
+
+/* Has this thread run what follows as a task of the elaboration `owner` (0: of none); returns the owner it replaces,
+   which the task gives back when it ends. */
+LEAN_EXPORT uint64_t lean_turbo_swap_charge_owner(uint64_t owner) {
+  uint64_t previous = g_turbo_task_owner;
+  g_turbo_task_owner = owner;
+  return previous;
+}
+
+/* Notes such an overflow made by another process for this thread's elaboration, a block helper's, if the log is on. */
+LEAN_EXPORT lean_obj_res lean_turbo_set_overflow_noted(uint8_t on) {
+  if (on && g_turbo_charge_on) g_turbo_charge_overflow = 1;
+  return lean_box(0);
+}
+
+/* The heartbeats charged since the count `init`, as `lean_turbo_note_overflow` counts them; 0 when the log is off, and
+   UINT64_MAX when the log is full and so does not know them all. */
+LEAN_EXPORT uint64_t lean_turbo_charged_since(uint64_t init) {
+  if (!g_turbo_charge_on) return 0;
+  if (g_turbo_charge_full) return UINT64_MAX;
+  uint64_t charged = 0;
+  for (size_t i = 0; i < g_turbo_charges_n; i++)
+    if (g_turbo_charges[i].last >= init) charged += g_turbo_charges[i].amount;
+  return charged;
+}
+
 LEAN_EXPORT lean_obj_res lean_turbo_install_cancel_handler(lean_obj_arg w) {
   (void)w;
   struct sigaction action;
   memset(&action, 0, sizeof(action));
-  action.sa_handler = lean_turbo_on_cancel;
-  action.sa_flags = SA_RESTART;
+  action.sa_sigaction = lean_turbo_on_cancel;
+  action.sa_flags = SA_RESTART | SA_SIGINFO;
   sigemptyset(&action.sa_mask);
   if (sigaction(SIGUSR1, &action, NULL) != 0)
     return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(strerror(errno))));
@@ -616,12 +1055,50 @@ LEAN_EXPORT lean_obj_res lean_turbo_install_cancel_handler(lean_obj_arg w) {
   return lean_io_result_mk_ok(lean_box(0));
 }
 
-/* Before a request: a signal meant for the previous one must not stop this one. */
+/* The signals by which a worker is stopped go back to Leaner: SIGUSR1 to the cancellation handler, SIGALRM (the
+   wall-clock backstop that `lean_turbo_set_limits` arms) to the default, which ends the process, and SIGXCPU to the
+   handler that ends it without a core. A request's code can watch a signal with libuv (`Std.Async`'s signals, in a
+   multi-threaded worker), which takes the signal over while it watches and leaves it at the default when it stops:
+   a cancellation of a later request then ended the worker. */
+static void lean_turbo_own_signals(void) {
+  struct sigaction action;
+  memset(&action, 0, sizeof(action));
+  sigemptyset(&action.sa_mask);
+  action.sa_sigaction = lean_turbo_on_cancel;
+  action.sa_flags = SA_RESTART | SA_SIGINFO;
+  sigaction(SIGUSR1, &action, NULL);
+  action.sa_handler = SIG_DFL;
+  action.sa_flags = 0;
+  sigaction(SIGALRM, &action, NULL);
+#ifdef SIGXCPU
+  action.sa_handler = lean_turbo_on_xcpu;
+  sigaction(SIGXCPU, &action, NULL);
+#endif
+}
+
+/* Between requests: a signal meant for the previous one must not stop this one, and the worker's signals are its own
+   again. */
 LEAN_EXPORT lean_obj_res lean_turbo_cancel_reset(lean_obj_arg w) {
   (void)w;
   g_turbo_cancel = 0;
+  g_turbo_cancel_mine = 0;
+  g_turbo_cancel_other = 0;
   g_turbo_deadline_hit = 0;
+  if (g_turbo_armed) lean_turbo_own_signals();
   return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* Marks the calling process as its forked workers' canceller (see `g_turbo_canceller`). */
+LEAN_EXPORT lean_obj_res lean_turbo_mark_canceller(lean_obj_arg w) {
+  (void)w;
+  g_turbo_canceller = getpid();
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* Whether the cancellations since the last reset all came from processes other than the canceller. */
+LEAN_EXPORT lean_obj_res lean_turbo_cancel_stray(lean_obj_arg w) {
+  (void)w;
+  return lean_io_result_mk_ok(lean_box(g_turbo_cancel_other && !g_turbo_cancel_mine));
 }
 
 LEAN_EXPORT lean_obj_res lean_turbo_signal_cancel(uint32_t pid, lean_obj_arg w) {

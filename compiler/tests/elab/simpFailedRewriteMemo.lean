@@ -241,11 +241,17 @@ def successNotKept : MetaM Unit := inScope do
 
 #eval successNotKept
 
-/-- Failed attempts found again take far less work than the attempts. -/
-def work (x : MetaM Unit) : MetaM Nat := do
+/-- Failed attempts found again take far less work than the attempts, and are charged what the attempts cost
+(`Lean.Turbo.charge`), so that the count stays about what `lean` counts. Runs `x` with this thread's log of recorded
+charges on, and returns the heartbeats it counted and whether its work alone, the count less the charges, was at most
+`max`: an overflow noted at the limit `max` sets the log's flag when the work alone is within it. -/
+def withWork (max : Nat) (x : MetaM Unit) : MetaM (Nat × Bool) := do
+  discard <| Lean.Turbo.setChargeLog true
   let start ← IO.getNumHeartbeats
   x
-  return (← IO.getNumHeartbeats) - start
+  let count := (← IO.getNumHeartbeats) - start
+  Lean.Turbo.noteOverflow start (start + count) max
+  return (count, ← Lean.Turbo.setChargeLog false)
 
 def repeatedFailures : MetaM Unit := do
   let thm ← theoremOf ``ofMarked
@@ -254,6 +260,7 @@ def repeatedFailures : MetaM Unit := do
     if ← applies e thm then throwError "the lemma applied"
 
 #eval show MetaM Unit from do
-  let plain ← work repeatedFailures
-  let checked ← work (inScope repeatedFailures)
-  unless checked * 2 < plain do throwError "expected far less work: {checked} against {plain}"
+  let (plain, _) ← withWork 0 repeatedFailures
+  let (checked, lessWork) ← withWork (plain / 2) (inScope repeatedFailures)
+  unless lessWork do throwError "expected far less work: more than half of {plain} without the charges"
+  unless checked * 10 ≥ plain * 9 do throwError "expected about the count of doing the work: {checked} against {plain}"

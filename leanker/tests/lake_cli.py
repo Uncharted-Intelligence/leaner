@@ -124,6 +124,29 @@ def check_lazy_start(lake, project, env):
         raise RuntimeError("an up-to-date or ineligible build invoked the private broker")
 
 
+def check_broker_failure(lake, project, env, reference):
+    # A broker that cannot start costs the build its sharing, not its files: without `--turbo` the files it
+    # would have served compile in plain `lean` processes (leanker/README.md). Each of them failed instead,
+    # on the start error Lake kept for the rest of the build.
+    directory = project / "python-broken"
+    directory.mkdir()
+    guard = directory / "python3"
+    guard.write_text('#!/bin/sh\ncase "$1" in */broker.py) exit 73;; esac\nexec "$LAKE_TEST_PYTHON" "$@"\n')
+    guard.chmod(0o755)
+    env = dict(env, PATH=str(directory) + os.pathsep + env["PATH"], LAKE_TEST_PYTHON=sys.executable)
+    shutil.rmtree(project / ".lake/build", ignore_errors=True)
+    output = run(lake, project, env, "build")
+    if output_digests(project / ".lake/build") != reference:
+        raise RuntimeError("a build whose broker did not start changed source outputs")
+    if "without shared imports" not in output:
+        raise RuntimeError(f"a build whose broker did not start did not say so:\n{output}")
+    shutil.rmtree(project / ".lake/build")
+    strict = subprocess.run([lake, "build", "--turbo"], cwd=project, env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, timeout=60)
+    if strict.returncode == 0:
+        raise RuntimeError("lake build --turbo built without its broker")
+
+
 def check_interrupt(lake, project, env):
     marker = project / "blocking.ready"
     with (project / "interrupted.log").open("w") as output:
@@ -215,6 +238,8 @@ def main():
             raise RuntimeError("separate parent builds changed source outputs")
         check_interrupt(lake, project, env)
         check_lazy_start(lake, project, env)
+        # Last: its `--turbo` build fails on purpose, and the checks above start from a built project.
+        check_broker_failure(lake, project, env, reference)
     print("Native lake build and both --turbo placements matched --fresh outputs, reused one parent "
           "for two overlapping source checks, and cleaned up after completion and cancellation.")
 

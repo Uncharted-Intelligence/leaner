@@ -2,6 +2,7 @@
 Copyright (c) 2018 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Sebastian Ullrich and Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 
@@ -60,6 +61,19 @@ def find := find?
 
 @[inline] def contains (o : Options) (k : Name) : Bool :=
   o.map.contains k
+
+/-- `o.get k (0 : Nat) != 0` without allocating: `get` wraps a value it finds in `some`, and this lookup takes a
+default made once. For options read on every unification, where `maxHeartbeats` counts allocations. -/
+def natNeZero (o : Options) (k : Name) : Bool :=
+  match o.map.getD k (.ofBool false) with
+  | .ofNat n => n != 0
+  | _ => false
+
+/-- `o.getBool k` without allocating, as `natNeZero`. -/
+def boolTrue (o : Options) (k : Name) : Bool :=
+  match o.map.getD k (.ofNat 0) with
+  | .ofBool b => b
+  | _ => false
 
 @[inline] def insert (o : Options) (k : Name) (v : DataValue) : Options where
   map := o.map.insert k v

@@ -17,7 +17,9 @@ def test_strict_is_opt_in_and_validated():
     assert "--strict" in BatchOptions(strict=True).to_args()
     assert tactic_server_command("checker", heartbeats=1, imports=None, strict=True)[-1] == "--strict"
     assert "--strict" not in tactic_server_command("checker", heartbeats=1, imports=None)
-    for make in (lambda: BatchOptions(mode="kernel", strict=True).validate(),
+    # Kernel mode checks terms and honors --strict (only Lean's standard axioms); encode only writes terms.
+    BatchOptions(mode="kernel", strict=True).validate()
+    for make in (lambda: BatchOptions(mode="encode", strict=True).validate(),
                  lambda: AsyncTacticServerPool(size=1, strict=True, transport_factory=lambda _: None)):
         with pytest.raises(LeanerUsageError):
             make()
@@ -33,6 +35,16 @@ def test_header_and_policy_result_survive_serialization():
     assert "header" not in CheckRequest("t", "example : True := trivial").to_json()
     assert CheckResult.from_json({"id": "t", "ok": False, "policy": "budget"}).policy == "budget"
     assert CheckResult.from_json({"id": "t", "ok": True}).policy is None
+
+
+def test_an_answer_that_no_worker_checked_says_so() -> None:
+    # The pool's own answer for a request that no worker was left to check carries `"checked": false`; every other
+    # answer has no such field.
+    gone = CheckResult.from_json({"id": "t", "ok": False, "checked": False,
+                                  "errors": ["not attempted (all workers exhausted)"]})
+    assert (gone.ok, gone.checked, gone.is_complete) == (False, False, False)
+    assert CheckResult.from_json({"id": "t", "ok": False, "errors": ["x"]}).checked is True
+    assert CheckResult.from_json({"id": "t", "ok": True}).checked is True
 
 
 @needs_real

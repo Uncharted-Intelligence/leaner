@@ -637,21 +637,33 @@ failed
 example (a : Rat) : 0 ≤ a ^ 3 := by nlinarith
 
 /-! The proof of `t R 0 = 0 R 0` from `t = 0` is the one `rewrite` builds, binder names included, and so is the
-rewritten proposition, for a sum and for a sum that contains the same sum again. -/
+rewritten proposition, for a sum and for a sum that contains the same sum again; and `Eq.mp` of that proof and a proof
+of the comparison is the term `mkAppM` builds, also where the comparison's sum is the equation's with another
+instance of `+`, as `ring`'s sum and the certificate's are (the left side of the proof's type is then not the
+comparison itself). -/
 #eval show MetaM Unit from do
   withLocalDeclD `x (mkConst ``Int) fun x => withLocalDeclD `y (mkConst ``Int) fun y => do
     let sum ← mkAdd x y
     let nested ← mkAdd (← mkAdd sum x) sum
-    for t in [sum, nested] do
-      let zero ← mkAppOptM ``OfNat.ofNat #[mkConst ``Int, mkRawNatLit 0, none]
-      withLocalDeclD `h (← mkEq t zero) fun h => do
+    let int := mkConst ``Int
+    let distrib ← synthInstance (← mkAppM ``Distrib #[int])
+    let viaDistrib := mkApp2 (mkConst ``instHAdd [levelZero]) int (mkApp2 (mkConst ``Distrib.toAdd [levelZero]) int distrib)
+    let other := mkAppN (mkConst ``HAdd.hAdd [levelZero, levelZero, levelZero]) #[int, int, int, viaDistrib, x, y]
+    for (t, compared) in [(sum, sum), (nested, nested), (sum, other)] do
+      let zero ← mkAppOptM ``OfNat.ofNat #[int, mkRawNatLit 0, none]
+      let comparison ← mkLt compared zero
+      withLocalDeclD `h (← mkEq t zero) fun h => withLocalDeclD `lt comparison fun lt => do
         let g ← mkFreshExprMVar (mkConst ``False)
-        let e ← mkLt t zero
+        let e ← inferType lt
         let r ← g.mvarId!.rewrite e h
-        let (proof, eNew) ← rewriteProof g.mvarId! e h
+        let (proof, eOld, eNew) ← rewriteProof g.mvarId! e h
         unless r.eqProof.equal proof do throwError "the rewrite proof differs:{indentExpr r.eqProof}\nagainst{indentExpr proof}"
         unless r.eNew.equal eNew do throwError "the rewritten proposition differs: {r.eNew} against {eNew}"
         unless r.mvarIds.isEmpty do throwError "the rewrite left goals"
+        if !compared.equal t && eOld.equal e then throwError "the comparison's sum is the equation's: nothing is checked"
+        let expected ← mkAppM ``Eq.mp #[r.eqProof, lt]
+        let built := mkApp4 (.const ``Eq.mp [levelZero]) eOld eNew proof lt
+        unless expected.equal built do throwError "`Eq.mp` differs:{indentExpr expected}\nagainst{indentExpr built}"
 
 /-! `norm_num`'s `derive` remembers, in a checked run, what it came to for a closed term: the result, or that no
 extension applied. An entry holds while the term's declarations, the local instances, the options and the

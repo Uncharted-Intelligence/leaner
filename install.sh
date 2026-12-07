@@ -364,10 +364,25 @@ main() {
     say "Installed Leaner in $target"
   done < "$work/staged.list"
 
+  # `current` names the newest version installed, which may be one an earlier run installed: installing an
+  # older version after a newer one leaves it on the newer one.
+  cur_ver=$best_ver
+  cur_maj=$best_maj cur_min=$best_min cur_pat=$best_pat cur_suf=$best_suf
+  for dir in "$home/toolchains"/*; do
+    name=${dir##*/}
+    [ -x "$dir/bin/leaner" ] || continue
+    parse_version "$name" "$dir" || continue
+    [ "$_ver_norm" = "$name" ] || continue
+    if semver_gt "$_ver_maj" "$_ver_min" "$_ver_pat" "$_ver_suf" "$cur_maj" "$cur_min" "$cur_pat" "$cur_suf"; then
+      cur_ver=$name
+      cur_maj=$_ver_maj cur_min=$_ver_min cur_pat=$_ver_pat cur_suf=$_ver_suf
+    fi
+  done
+
   if [ -e "$home/current" ] && [ ! -L "$home/current" ]; then
     rm -rf "$home/current"
   fi
-  ln -sfn "toolchains/$best_ver" "$home/current"
+  ln -sfn "toolchains/$cur_ver" "$home/current"
 
   tmp_disp="$home/bin/.leaner.tmp.$$"
   cp "$home/toolchains/$best_ver/share/leaner/leaner-dispatch" "$tmp_disp"

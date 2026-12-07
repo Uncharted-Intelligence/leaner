@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import re
@@ -228,6 +229,38 @@ def test_f1_additive_paths_have_no_unlisted_upstream_edits_and_no_patch_conflict
                 assert any(
                     path == a or path.startswith(a + "/") for a in additive_set
                 ), f"unlisted untracked file in compiler/src/: {path}"
+
+
+def test_f1_test_paths_list_every_changed_compiler_test(
+    repo_root: Path, hermetic_env: HermeticEnv, request: pytest.FixtureRequest
+) -> None:
+    # Leaner's own compiler tests reach the versioned trees, and so CI, only through `test_paths`
+    # (scripts/build-version.sh copies them): a test added or changed under compiler/tests/ that is not listed
+    # there runs in-tree only.
+    manifest = json.loads((repo_root / "patches" / "manifest.json").read_text(encoding="utf-8"))
+    listed = {entry if isinstance(entry, str) else entry["path"] for entry in manifest.get("test_paths", [])}
+    for path in listed:
+        assert path.startswith("compiler/tests/"), path
+        assert (repo_root / path).is_file(), f"missing test path: {path}"
+    for entry in manifest.get("test_paths", []):
+        if isinstance(entry, dict) and "from" in entry:
+            assert (repo_root / entry["from"]).is_file(), f"missing test source: {entry['from']}"
+    env = hermetic_env.clean_env()
+    probe = run_cmd(["git", "-C", str(repo_root), "cat-file", "-e", "1d90654e^{commit}"], env=env)
+    strict_or_skip(request.config, probe.returncode == 0, "base upstream commit 1d90654e not in git history")
+    changed = run_cmd(
+        ["git", "-C", str(repo_root), "diff", "--name-only", "--no-renames", "--diff-filter=AM", "1d90654e",
+         "--", "compiler/tests/"],
+        env=env,
+    )
+    assert changed.returncode == 0, changed.stderr
+    untracked = run_cmd(
+        ["git", "-C", str(repo_root), "ls-files", "--others", "--exclude-standard", "--", "compiler/tests/"],
+        env=env,
+    )
+    assert untracked.returncode == 0, untracked.stderr
+    unlisted = sorted(set(changed.stdout.split() + untracked.stdout.split()) - listed)
+    assert not unlisted, f"compiler tests missing from test_paths in patches/manifest.json: {unlisted}"
 
 
 def test_f1_patches_reject_corrupted_upstream_file(
@@ -490,6 +523,7 @@ def test_f2_build_sh_rejects_invalid_jobs_lto_and_missing_pgo(
         {"JOBS": "abc"},
         {"LEANER_LTO": "bogus"},
         {"LEANER_PGO_PROFILE": "/nonexistent/profile.profdata"},
+        {"LEANER_PGO": "/nonexistent/lean.proftext.gz"},
     ]
     for extra in cases:
         proc = run_cmd(
@@ -499,6 +533,447 @@ def test_f2_build_sh_rejects_invalid_jobs_lto_and_missing_pgo(
         )
         assert proc.returncode == 2, f"expected exit 2 for {extra}, got {proc.returncode}"
         assert proc.stderr.strip()
+
+
+def test_f2_build_sh_probes_the_compiler_its_build_directory_uses(
+    repo_root: Path, hermetic_env: HermeticEnv, tmp_path: Path
+) -> None:
+    # A build directory configured with clang keeps clang in its CMake cache, whatever CC says later. The ThinLTO
+    # probe ran `${CC:-cc}`: built again without CC exported, gcc failed the probe and the build went on without
+    # ThinLTO, with only a message saying the toolchain could not link it.
+    tool = tmp_path / "tool"
+    (tool / "scripts").mkdir(parents=True)
+    for script in ("build.sh", "pgo-flags.sh"):
+        shutil.copy(repo_root / "scripts" / script, tool / "scripts" / script)
+    stub_bin = tmp_path / "stub_bin"
+    stub_bin.mkdir()
+    args_file = tmp_path / "cmake-args"
+    stubs = {
+        "brew": "#!/bin/sh\nprintf '%s\\n' /nonexistent\n",
+        # A compiler that links ThinLTO objects: it writes the output it is asked for.
+        "lto-cc": '#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = -o ] && : > "$2"; shift; done\n',
+        "cc": "#!/bin/sh\nexit 1\n",
+        "lld": "#!/bin/sh\nexit 0\n",
+        "cmake": f'#!/bin/sh\nprintf "%s\\n" "$@" > "{args_file}"\n',
+        "make": "#!/bin/sh\nexit 0\n",
+    }
+    for name, text in stubs.items():
+        (stub_bin / name).write_text(text, encoding="utf-8")
+        (stub_bin / name).chmod(0o755)
+    cache = tool / "compiler" / "build" / "release" / "CMakeCache.txt"
+    cache.parent.mkdir(parents=True)
+    cache.write_text(f"CMAKE_C_COMPILER:FILEPATH={stub_bin / 'lto-cc'}\n", encoding="utf-8")
+    env = hermetic_env.clean_env({"CC": None, "CXX": None, "LEANER_LTO": None, "LEANER_PGO_PROFILE": None,
+                                  "CMAKE": None}, path_prefix=[stub_bin])
+    proc = run_cmd(["bash", str(tool / "scripts" / "build.sh")], cwd=tool, env=env)
+    assert proc.returncode == 0, proc.stderr
+    assert "-DSTAGE1_LEAN_EXTRA_CXX_FLAGS=-flto=thin" in args_file.read_text().splitlines(), proc.stderr
+    # A directory not configured yet builds with CC, or `cc`, which cannot link ThinLTO here.
+    cache.unlink()
+    proc = run_cmd(["bash", str(tool / "scripts" / "build.sh")], cwd=tool, env=env)
+    assert proc.returncode == 0, proc.stderr
+    assert "-DSTAGE1_LEAN_EXTRA_CXX_FLAGS=" in args_file.read_text().splitlines(), proc.stderr
+    assert "cannot link with ThinLTO" in proc.stderr
+
+
+def test_f2_build_sh_applies_the_pgo_profile_by_default_and_off_removes_it(
+    repo_root: Path, hermetic_env: HermeticEnv, tmp_path: Path
+) -> None:
+    # Profile-guided optimization is the default build (S61). The repository's text profile is converted by the
+    # compiler's own llvm-profdata, with the placeholder of the static C++ functions' files replaced by the tree's
+    # `src`, and reaches the C++ runtime and kernel, the runtime's C and Lean's generated C. `LEANER_PGO=off` has to
+    # give the C flags again, empty: the CMake cache keeps an earlier configuration's flags that are not given.
+    tool = tmp_path / "tool"
+    (tool / "scripts").mkdir(parents=True)
+    for script in ("build.sh", "pgo-flags.sh"):
+        shutil.copy(repo_root / "scripts" / script, tool / "scripts" / script)
+    (tool / "compiler" / "src").mkdir(parents=True)
+    (tool / "profiles" / "pgo").mkdir(parents=True)
+    with gzip.open(tool / "profiles" / "pgo" / "lean.proftext.gz", "wt", encoding="utf-8") as stream:
+        stream.write("# IR level Instrumentation Flag\n:ir\n@LEANER_SRC@/runtime/object.cpp;_ZL3delv\n"
+                     "# Func Hash:\n1\n# Num Counters:\n1\n# Counter Values:\n7\n")
+    stub_bin = tmp_path / "stub_bin"
+    stub_bin.mkdir()
+    args_file = tmp_path / "cmake-args"
+    compiler = ('#!/bin/sh\n[ "$1" = --version ] && { echo "clang version 18.1.3 (stub)"; exit 0; }\n'
+                'while [ $# -gt 0 ]; do [ "$1" = -o ] && : > "$2"; shift; done\n')
+    stubs = {
+        "brew": "#!/bin/sh\nprintf '%s\\n' /nonexistent\n",
+        "clang": compiler,
+        "clang++": compiler,
+        "lld": "#!/bin/sh\nexit 0\n",
+        # `llvm-profdata merge -o OUT IN`, next to the compiler: a copy stands for the conversion.
+        "llvm-profdata": '#!/bin/sh\n[ "$1" = merge ] && [ "$2" = -o ] && cp "$4" "$3"\n',
+        "cmake": f'#!/bin/sh\nprintf "%s\\n" "$@" > "{args_file}"\n',
+        "make": "#!/bin/sh\nexit 0\n",
+    }
+    for name, text in stubs.items():
+        (stub_bin / name).write_text(text, encoding="utf-8")
+        (stub_bin / name).chmod(0o755)
+    env = hermetic_env.clean_env({"CC": str(stub_bin / "clang"), "CXX": str(stub_bin / "clang++"), "CMAKE": None},
+                                 path_prefix=[stub_bin])
+    build = ["bash", str(tool / "scripts" / "build.sh")]
+
+    def configured() -> list[str]:
+        return args_file.read_text(encoding="utf-8").splitlines()
+
+    proc = run_cmd(build, cwd=tool, env=env)
+    assert proc.returncode == 0, proc.stderr
+    pgo = tool / "compiler" / "build" / "release" / "pgo"
+    [converted] = pgo.glob("*.profdata")
+    flags = f"-fprofile-use={converted} -Wno-backend-plugin"
+    assert f"-DSTAGE1_LEAN_EXTRA_CXX_FLAGS=-flto=thin {flags}" in configured(), configured()
+    assert f"-DSTAGE1_CMAKE_C_FLAGS={flags}" in configured(), configured()
+    assert f"-DSTAGE1_LEANC_OPTS={flags}" in configured(), configured()
+    source = (tool / "compiler" / "src").resolve()
+    assert f"\n{source}/runtime/object.cpp;_ZL3delv\n" in converted.read_text(encoding="utf-8")
+    proc = run_cmd(build, cwd=tool, env={**env, "LEANER_PGO": "off"})
+    assert proc.returncode == 0, proc.stderr
+    assert not [arg for arg in configured() if "-fprofile-use" in arg], configured()
+    assert "-DSTAGE1_CMAKE_C_FLAGS=" in configured() and "-DSTAGE1_LEANC_OPTS=" in configured(), configured()
+    # A converter that fails, or a profile that is missing: the build goes on without one and says so.
+    (stub_bin / "llvm-profdata").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    proc = run_cmd(build, cwd=tool, env=env)
+    assert proc.returncode == 0, proc.stderr
+    assert "could not convert" in proc.stderr and "building without a profile" in proc.stderr, proc.stderr
+    assert not [arg for arg in configured() if "-fprofile-use" in arg], configured()
+    (tool / "profiles" / "pgo" / "lean.proftext.gz").unlink()
+    proc = run_cmd(build, cwd=tool, env=env)
+    assert proc.returncode == 0, proc.stderr
+    assert "no profile at" in proc.stderr, proc.stderr
+    assert not [arg for arg in configured() if "-fprofile-use" in arg], configured()
+
+
+def test_f2_a_new_profile_gives_new_flags_so_that_a_configured_build_compiles_with_it(
+    repo_root: Path, hermetic_env: HermeticEnv, tmp_path: Path
+) -> None:
+    # B366: the converted profile always had one name, `pgo/lean.profdata`, so a new profile gave the build the flags
+    # it had, and a configured build directory compiled again only the files that had changed. Its ThinLTO link of
+    # the C++ then met objects compiled with two profiles and failed ("linking module flags 'ProfileSummary': IDs have
+    # conflicting values"): `build.sh` and `build-version.sh` failed so after the committed profile was trained
+    # again. A profile is now named by its contents, so the flags change with it and CMake compiles again what they
+    # reach; the same profile keeps its file, its time and the flags, and an earlier profile's file goes.
+    tool = tmp_path / "tool"
+    (tool / "scripts").mkdir(parents=True)
+    for script in ("build.sh", "pgo-flags.sh"):
+        shutil.copy(repo_root / "scripts" / script, tool / "scripts" / script)
+    (tool / "compiler" / "src").mkdir(parents=True)
+    (tool / "profiles" / "pgo").mkdir(parents=True)
+
+    def train(count: int) -> None:
+        with gzip.open(tool / "profiles" / "pgo" / "lean.proftext.gz", "wt", encoding="utf-8") as stream:
+            stream.write("# IR level Instrumentation Flag\n:ir\n@LEANER_SRC@/runtime/object.cpp;_ZL3delv\n"
+                         f"# Func Hash:\n1\n# Num Counters:\n1\n# Counter Values:\n{count}\n")
+
+    stub_bin = tmp_path / "stub_bin"
+    stub_bin.mkdir()
+    args_file = tmp_path / "cmake-args"
+    compiler = ('#!/bin/sh\n[ "$1" = --version ] && { echo "clang version 18.1.3 (stub)"; exit 0; }\n'
+                'while [ $# -gt 0 ]; do [ "$1" = -o ] && : > "$2"; shift; done\n')
+    stubs = {
+        "brew": "#!/bin/sh\nprintf '%s\\n' /nonexistent\n",
+        "clang": compiler,
+        "clang++": compiler,
+        "lld": "#!/bin/sh\nexit 0\n",
+        "llvm-profdata": '#!/bin/sh\n[ "$1" = merge ] && [ "$2" = -o ] && cp "$4" "$3"\n',
+        "cmake": f'#!/bin/sh\nprintf "%s\\n" "$@" > "{args_file}"\n',
+        "make": "#!/bin/sh\nexit 0\n",
+    }
+    for name, text in stubs.items():
+        (stub_bin / name).write_text(text, encoding="utf-8")
+        (stub_bin / name).chmod(0o755)
+    env = hermetic_env.clean_env({"CC": str(stub_bin / "clang"), "CXX": str(stub_bin / "clang++"), "CMAKE": None,
+                                  "LEANER_PGO": None, "LEANER_LTO": None}, path_prefix=[stub_bin])
+    pgo = tool / "compiler" / "build" / "release" / "pgo"
+
+    def build() -> list[str]:
+        proc = run_cmd(["bash", str(tool / "scripts" / "build.sh")], cwd=tool, env=env)
+        assert proc.returncode == 0, proc.stderr
+        configured = args_file.read_text(encoding="utf-8").splitlines()
+        return [arg for arg in configured if "-fprofile-use=" in arg]
+
+    train(7)
+    first = build()
+    [converted] = pgo.glob("*.profdata")
+    assert len(first) == 3 and all(f"-fprofile-use={converted} " in arg for arg in first), first
+    written = converted.stat().st_mtime_ns
+    assert build() == first
+    assert converted.stat().st_mtime_ns == written, "an unchanged profile was written again"
+    train(8)
+    second = build()
+    assert second != first, "a new profile gave the flags of the old one"
+    [converted] = pgo.glob("*.profdata")
+    assert all(f"-fprofile-use={converted} " in arg for arg in second), second
+    assert "\n8\n" in converted.read_text(encoding="utf-8")
+    train(7)
+    assert build() == first
+
+
+def test_f2_build_sh_gives_the_c_flags_again_when_lto_returns_to_the_default(
+    repo_root: Path, hermetic_env: HermeticEnv, tmp_path: Path
+) -> None:
+    # B285: `LEANER_LTO=thin` gives Lean's generated C `-flto=thin` through STAGE1_CMAKE_C_FLAGS and
+    # STAGE1_LEANC_OPTS. Built again by default (or with `off`), the script gave only the C++ flags, and the CMake
+    # cache kept the C ones: the C stayed ThinLTO bitcode, and its link stayed long, until the build directory was
+    # deleted. Each configuration has to give every flag it decides, empty or not.
+    tool = tmp_path / "tool"
+    (tool / "scripts").mkdir(parents=True)
+    for script in ("build.sh", "pgo-flags.sh"):
+        if (repo_root / "scripts" / script).exists():
+            shutil.copy(repo_root / "scripts" / script, tool / "scripts" / script)
+    (tool / "compiler").mkdir()
+    stub_bin = tmp_path / "stub_bin"
+    stub_bin.mkdir()
+    args_file = tmp_path / "cmake-args"
+    stubs = {
+        "brew": "#!/bin/sh\nprintf '%s\\n' /nonexistent\n",
+        "cc": '#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = -o ] && : > "$2"; shift; done\n',
+        "lld": "#!/bin/sh\nexit 0\n",
+        "cmake": f'#!/bin/sh\nprintf "%s\\n" "$@" > "{args_file}"\n',
+        "make": "#!/bin/sh\nexit 0\n",
+    }
+    for name, text in stubs.items():
+        (stub_bin / name).write_text(text, encoding="utf-8")
+        (stub_bin / name).chmod(0o755)
+    env = hermetic_env.clean_env({"CC": str(stub_bin / "cc"), "CXX": str(stub_bin / "cc"), "CMAKE": None,
+                                  "LEANER_PGO": "off"}, path_prefix=[stub_bin])
+    build = ["bash", str(tool / "scripts" / "build.sh")]
+    for lto, cxx, c in (("thin", "-flto=thin", "-flto=thin"), ("thin-cxx", "-flto=thin", ""), ("off", "", "")):
+        proc = run_cmd(build, cwd=tool, env={**env, "LEANER_LTO": lto})
+        assert proc.returncode == 0, proc.stderr
+        configured = args_file.read_text(encoding="utf-8").splitlines()
+        assert f"-DSTAGE1_LEAN_EXTRA_CXX_FLAGS={cxx}" in configured, (lto, configured)
+        assert f"-DSTAGE1_CMAKE_C_FLAGS={c}" in configured, (lto, configured)
+        assert f"-DSTAGE1_LEANC_OPTS={c}" in configured, (lto, configured)
+
+
+def test_f2_resident_worker_links_like_leans_own_executables(repo_root: Path) -> None:
+    # Lean's own executables link with `LEANC_OPTS`, which carries a profiling or LTO build's flags
+    # (scripts/build-pgo.py sets STAGE1_LEANC_OPTS). The Lake resident worker linked without them, so the
+    # instrumented build of build-pgo.py failed: its libleancpp.a needs the profile runtime
+    # (`undefined symbol: __llvm_profile_instrument_target`).
+    text = (repo_root / "compiler" / "src" / "CMakeLists.txt").read_text(encoding="utf-8")
+    rule = text[text.index('build-worker.py"'):]
+    rule = rule[: rule.index("VERBATIM")]
+    assert re.search(r'"--linker-flags=[^"]*\$\{LEANC_OPTS\}', rule), rule
+
+
+def test_f2_runtime_c_is_compiled_like_its_cxx_for_leanshared(repo_root: Path) -> None:
+    # On Linux the runtime goes into libleanshared.so, so its C++ is compiled with `-fPIC -ftls-model=initial-exec`.
+    # Its C (runtime/turbo.c) was compiled as the compiler's default position-independent executable code. With
+    # LEANER_LTO=thin, ThinLTO imported turbo.c's functions into interrupt.cpp's module with that PIE flag, its
+    # initial-exec thread-locals became local-exec, and the link of libleanshared.so failed
+    # (`relocation R_X86_64_TPOFF32 against lean::g_rec_depth cannot be used with -shared`).
+    src = repo_root / "compiler" / "src"
+    runtime = (src / "runtime" / "CMakeLists.txt").read_text(encoding="utf-8")
+    objs = runtime[runtime.index("RUNTIME_OBJS"):]
+    objs = objs[: objs.index(")")]
+    assert re.search(r"^\s*\w+\.c\s*$", objs, re.M), "the runtime has no C source any more; drop this test"
+    text = (src / "CMakeLists.txt").read_text(encoding="utf-8")
+    linux = text[text.index('if(CMAKE_SYSTEM_NAME MATCHES "Linux")\n  if(BSYMBOLIC)'):]
+    linux = linux[: linux.index('elseif(CMAKE_SYSTEM_NAME MATCHES "Darwin")')]
+    cxx = re.search(r'string\(APPEND CMAKE_CXX_FLAGS "([^"]*)"\)', linux)
+    c = re.search(r'string\(APPEND CMAKE_C_FLAGS "([^"]*)"\)', linux)
+    assert cxx and "-fPIC" in cxx.group(1), linux
+    assert c is not None, "the runtime's C gets no Linux flags"
+    assert set(cxx.group(1).split()) <= set(c.group(1).split()), (cxx.group(1), c.group(1))
+
+
+# A stand-in for configuring a stage1 build as upstream's tests/CMakeLists.txt does: it writes the script the tests
+# run through into the source tree, naming the binaries of the build directory being configured.
+_CONFIGURE_TESTS = """
+write_test_env() {{
+  printf "export  STAGE='1' BUILD_DIR='%s' PATH='%s/bin':\\"\\$PATH\\"\\n" "$2" "$2" > "$1/with_stage1_test_env.sh"
+  printf '%s\\n' "$2" >> "{log}"
+}}
+"""
+
+
+def test_f2_build_pgo_leaves_the_normal_builds_tests_alone(
+    repo_root: Path, hermetic_env: HermeticEnv, tmp_path: Path
+) -> None:
+    # CMake writes `tests/with_stage1_test_env.sh` into the source tree for the build directory configured last.
+    # build-pgo.py configures two more from the normal build's source, and the normal build's upstream tests
+    # then ran the optimized build's `lean` (or, after a failed build, a `lean` that does not exist).
+    source = tmp_path / "compiler"
+    (source / "tests").mkdir(parents=True)
+    env_script = source / "tests" / "with_stage1_test_env.sh"
+    normal = "export  STAGE='1' BUILD_DIR='/normal/build/release/stage1'\n"
+    env_script.write_text(normal, encoding="utf-8")
+    stub_bin = tmp_path / "stub_bin"
+    stub_bin.mkdir()
+    log = tmp_path / "configured"
+    lean = (
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "if sys.argv[1:] == ['--version']:\n"
+        "    print('Lean (version 4.35.0, stub)'); sys.exit()\n"
+        "profile = os.environ['LLVM_PROFILE_FILE'].replace('%m', 'm').replace('%p', str(os.getpid()))\n"
+        "open(profile, 'w').write('profile')\n"
+        "for line in sys.stdin:\n"
+        "    print(json.dumps({'id': json.loads(line)['id'], 'ok': True}))\n"
+    )
+    stubs = {
+        # `cmake --preset release -B DIR ...`, run in the source directory
+        "cmake": "#!/bin/bash\n" + _CONFIGURE_TESTS.format(log=log) + (
+            'while [ $# -gt 0 ]; do [ "$1" = -B ] && dir=$2; shift; done\n'
+            'mkdir -p "$dir/stage1/bin"\n'
+            f'cp "{stub_bin}/lean.py" "$dir/stage1/bin/lean"\n'
+            'write_test_env "$PWD/tests" "$dir/stage1"\n'
+        ),
+        "make": "#!/bin/sh\nexit 0\n",
+        "cc": "#!/bin/sh\necho 'clang version 18 (stub)'\n",
+        "profdata": '#!/bin/sh\n[ "$1" = merge ] && : > "$3"\nexit 0\n',
+        "lean.py": lean,
+    }
+    for name, text in stubs.items():
+        (stub_bin / name).write_text(text, encoding="utf-8")
+        (stub_bin / name).chmod(0o755)
+    train = tmp_path / "train.jsonl"
+    train.write_text(json.dumps({"id": "a", "cmd": "theorem a : True := trivial", "target": "a",
+                                 "statement": "True"}) + "\n", encoding="utf-8")
+    proc = run_cmd(
+        [sys.executable, str(repo_root / "scripts" / "build-pgo.py"), "--output", str(tmp_path / "pgo"),
+         "--train", str(train), "--source", str(source), "--cmake", str(stub_bin / "cmake"),
+         "--cc", str(stub_bin / "cc"), "--cxx", str(stub_bin / "cc"), "--profdata", str(stub_bin / "profdata")],
+        env=hermetic_env.clean_env(path_prefix=[stub_bin]),
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    configured = log.read_text(encoding="utf-8").split()
+    assert [Path(d).parent.parent.parent.name for d in configured] == ["instrumented", "optimized"], configured
+    assert env_script.read_text(encoding="utf-8") == normal
+
+
+def test_f2_build_pgo_writes_a_text_profile_that_names_no_local_path(
+    repo_root: Path, hermetic_env: HermeticEnv, tmp_path: Path
+) -> None:
+    # The repository's profile is `build-pgo.py --text-profile` (S61). Clang names a static function by its file as
+    # the compiler was given it: a C++ file by its absolute path in the training tree, Lean's generated C by its path
+    # from `src` into the training build directory, `leanc`'s main and the Lake worker by absolute paths in that
+    # directory. Such names would match no other tree and would publish the training machine's paths: the source
+    # directory becomes `@LEANER_SRC@/` (scripts/pgo-flags.sh puts the building tree's back), the generated C takes
+    # the standard layout's path, functions of the training build's own files are left out, and call targets in them
+    # renamed. `--profile-only` builds no optimized compiler.
+    base = tmp_path.resolve()
+    source = base / "compiler"
+    (source / "tests").mkdir(parents=True)
+    (source / "src").mkdir()
+    out = base / "pgo"
+    stage1 = out / "instrumented" / "build" / "release" / "stage1"
+    temp = os.path.relpath(stage1 / "lib" / "temp", source / "src")
+    text = base / "profile.proftext"
+    text.write_text(
+        "# IR level Instrumentation Flag\n:ir\n"
+        f"{source}/src/runtime/object.cpp;_ZL3delv\n# Func Hash:\n1\n# Num Counters:\n1\n# Counter Values:\n7\n"
+        "# Num Value Kinds:\n1\n# ValueKind = IPVK_IndirectCallTarget:\n0\n# NumValueSites:\n1\n2\n"
+        f"{stage1}/libexec/leaner/lake/.lake-worker-x1/Worker.c;_init_l_w:3\nl_Lean_Meta_whnf:2\n\n"
+        f"{temp}/Init/Core.c;_init_l_c\n# Func Hash:\n2\n# Num Counters:\n1\n# Counter Values:\n1\n\n"
+        f"{stage1}/lib/lean/temp/Leanc.c;_init_l_main\n# Func Hash:\n3\n# Num Counters:\n1\n# Counter Values:\n1\n\n"
+        "l_Lean_Meta_whnf\n# Func Hash:\n4\n# Num Counters:\n1\n# Counter Values:\n9\n\n",
+        encoding="utf-8",
+    )
+    stub_bin = tmp_path / "stub_bin"
+    stub_bin.mkdir()
+    log = tmp_path / "configured"
+    lean = (
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "if sys.argv[1:] == ['--version']:\n"
+        "    print('Lean (version 4.35.0, stub)'); sys.exit()\n"
+        "profile = os.environ['LLVM_PROFILE_FILE'].replace('%m', 'm').replace('%p', str(os.getpid()))\n"
+        "open(profile, 'w').write('profile')\n"
+        "for line in sys.stdin:\n"
+        "    print(json.dumps({'id': json.loads(line)['id'], 'ok': True}))\n"
+    )
+    stubs = {
+        "cmake": "#!/bin/bash\n" + _CONFIGURE_TESTS.format(log=log) + (
+            'while [ $# -gt 0 ]; do [ "$1" = -B ] && dir=$2; shift; done\n'
+            'mkdir -p "$dir/stage1/bin"\n'
+            f'cp "{stub_bin}/lean.py" "$dir/stage1/bin/lean"\n'
+            'write_test_env "$PWD/tests" "$dir/stage1"\n'
+        ),
+        "make": "#!/bin/sh\nexit 0\n",
+        "cc": "#!/bin/sh\necho 'clang version 18 (stub)'\n",
+        # `merge -o OUT RAW...` and `show ...`; `merge --sparse --text -o - PROFILE` prints the text above.
+        "profdata": f'#!/bin/sh\n[ "$2" = --sparse ] && exec cat "{text}"\n[ "$1" = merge ] && : > "$3"\nexit 0\n',
+        "lean.py": lean,
+    }
+    for name, body in stubs.items():
+        (stub_bin / name).write_text(body, encoding="utf-8")
+        (stub_bin / name).chmod(0o755)
+    train = tmp_path / "train.jsonl"
+    train.write_text(json.dumps({"id": "a", "cmd": "theorem a : True := trivial", "target": "a",
+                                 "statement": "True"}) + "\n", encoding="utf-8")
+    profile = base / "lean.proftext.gz"
+    proc = run_cmd(
+        [sys.executable, str(repo_root / "scripts" / "build-pgo.py"), "--output", str(out), "--train", str(train),
+         "--train", str(train), "--source", str(source), "--cmake", str(stub_bin / "cmake"),
+         "--cc", str(stub_bin / "cc"), "--cxx", str(stub_bin / "cc"), "--profdata", str(stub_bin / "profdata"),
+         "--profile-only", "--text-profile", str(profile)],
+        env=hermetic_env.clean_env(path_prefix=[stub_bin]),
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert [Path(d).parent.parent.parent.name for d in log.read_text(encoding="utf-8").split()] == ["instrumented"]
+    written = gzip.decompress(profile.read_bytes()).decode()
+    assert written == (
+        "# IR level Instrumentation Flag\n:ir\n"
+        "@LEANER_SRC@/runtime/object.cpp;_ZL3delv\n# Func Hash:\n1\n# Num Counters:\n1\n# Counter Values:\n7\n"
+        "# Num Value Kinds:\n1\n# ValueKind = IPVK_IndirectCallTarget:\n0\n# NumValueSites:\n1\n2\n"
+        "@LEANER_BUILD@/Worker.c;_init_l_w:3\nl_Lean_Meta_whnf:2\n\n"
+        "../build/release/stage1/lib/temp/Init/Core.c;_init_l_c\n# Func Hash:\n2\n# Num Counters:\n1\n"
+        "# Counter Values:\n1\n\n"
+        "l_Lean_Meta_whnf\n# Func Hash:\n4\n# Num Counters:\n1\n# Counter Values:\n9\n"
+    ), written
+    metadata = json.loads((out / "build.json").read_text(encoding="utf-8"))
+    assert metadata["text_profile"]["functions"] == 3 and metadata["text_profile"]["left_out"] == 1, metadata
+    assert metadata["training"]["interpreted"]["requests"] == 2, metadata
+
+
+def test_f2_check_sh_upstream_runs_the_tests_with_the_stage_it_checks(
+    repo_root: Path, hermetic_env: HermeticEnv, tmp_path: Path
+) -> None:
+    # With two build directories configured from one source, upstream's tests run the binaries of the one
+    # configured last, whatever LEANER_STAGE says: `check.sh upstream` configures the stage it checks again.
+    source = tmp_path / "compiler"
+    (source / "tests").mkdir(parents=True)
+    (source / "src").mkdir()
+    env_script = source / "tests" / "with_stage1_test_env.sh"
+    stage = tmp_path / "build" / "release" / "stage1"
+    other = tmp_path / "pgo" / "build" / "release" / "stage1"
+    for directory in (stage, other):
+        (directory / "bin").mkdir(parents=True)
+        (directory / "bin" / "lean").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (directory / "bin" / "lean").chmod(0o755)
+    stub_bin = tmp_path / "stub_bin"
+    stub_bin.mkdir()
+    log = tmp_path / "configured"
+    seen = tmp_path / "tested-with"
+    stubs = {
+        # `cmake STAGE`: configures an existing build directory again
+        "cmake": "#!/bin/bash\n" + _CONFIGURE_TESTS.format(log=log) + f'write_test_env "{source}/tests" "$1"\n',
+        # `make -C STAGE test`: records the build the tests would run
+        "make": f"#!/bin/sh\nsed -n \"s/.*BUILD_DIR='\\([^']*\\)'.*/\\1/p\" \"{env_script}\" > \"{seen}\"\n",
+    }
+    for name, text in stubs.items():
+        (stub_bin / name).write_text(text, encoding="utf-8")
+        (stub_bin / name).chmod(0o755)
+    (stage / "CTestTestfile.cmake").write_text("", encoding="utf-8")
+    (stage / "Makefile").write_text("", encoding="utf-8")
+    (stage / "CMakeCache.txt").write_text(
+        f"STAGE:UNINITIALIZED=1\nCMAKE_COMMAND:INTERNAL={stub_bin / 'cmake'}\n"
+        f"CMAKE_HOME_DIRECTORY:INTERNAL={source / 'src'}\n", encoding="utf-8")
+    env = hermetic_env.clean_env({"LEANER_STAGE": str(stage)}, path_prefix=[stub_bin])
+    check = ["bash", str(repo_root / "scripts" / "check.sh"), "upstream"]
+    env_script.write_text(f"export  STAGE='1' BUILD_DIR='{other}'\n", encoding="utf-8")
+    proc = run_cmd(check, cwd=repo_root, env=env)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert seen.read_text(encoding="utf-8").strip() == str(stage), proc.stderr
+    # Already its own: not configured again.
+    log.unlink()
+    proc = run_cmd(check, cwd=repo_root, env=env)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert seen.read_text(encoding="utf-8").strip() == str(stage)
+    assert not log.exists()
 
 
 def test_f2_build_version_rejects_unsupported_and_unknown_versions(
@@ -521,6 +996,58 @@ def test_f2_build_version_rejects_unsupported_and_unknown_versions(
         assert expected_substr in proc.stderr, (
             f"args={args!r}: expected {expected_substr!r} in {proc.stderr!r}"
         )
+
+
+def test_f2_build_version_dry_run_refuses_a_patch_that_does_not_apply(
+    repo_root: Path, hermetic_env: HermeticEnv, tmp_path: Path, request: pytest.FixtureRequest
+) -> None:
+    # `--dry-run` says whether every patch section applies to the upstream tag. It used to apply nothing and succeed,
+    # so a patch that no longer applied passed it. Upstream's files come from a bare mirror of Lean's tags, as
+    # build-version.sh keeps one in build/cache/lean4.git: this checkout's, or --lean4-mirror's.
+    mirror = Path(request.config.getoption("--lean4-mirror") or repo_root / "build" / "cache" / "lean4.git")
+    has_tag = mirror.is_dir() and subprocess.run(
+        ["git", "-C", str(mirror), "rev-parse", "--verify", "--quiet", "refs/tags/v4.35.0^{commit}"],
+        capture_output=True,
+    ).returncode == 0
+    strict_or_skip(request.config, has_tag, f"no Lean mirror with tag v4.35.0 at {mirror}")
+    root = tmp_path / "repo"
+    (root / "scripts").mkdir(parents=True)
+    shutil.copy2(repo_root / "scripts" / "build-version.sh", root / "scripts")
+    shutil.copy2(repo_root / "lean-versions.json", root)
+    shutil.copytree(repo_root / "patches", root / "patches")
+    manifest = json.loads((root / "patches" / "manifest.json").read_text(encoding="utf-8"))
+    for rel in manifest["additive_paths"]:
+        src, dst = repo_root / rel, root / rel
+        if src.is_dir():
+            shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        else:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+    (root / "build" / "cache").mkdir(parents=True)
+    (root / "build" / "cache" / "lean4.git").symlink_to(mirror.resolve())
+    # The script looks for CMake before anything else; a dry run never runs it.
+    env = hermetic_env.clean_env({"CMAKE": shutil.which("true") or "/usr/bin/true"})
+
+    def dry_run() -> subprocess.CompletedProcess[str]:
+        command = ["bash", str(root / "scripts" / "build-version.sh"), "--dry-run", "--skip-abi", "v4.35.0"]
+        return run_cmd(command, cwd=root, env=env, timeout=300)
+
+    clean = dry_run()
+    assert clean.returncode == 0, clean.stdout + clean.stderr
+    assert "apply to upstream v4.35.0 with --fuzz=0" in clean.stdout, clean.stdout
+
+    # One context line of the first group's patch no longer matches upstream.
+    patch = root / "patches" / manifest["groups"][0]["patch"]
+    lines = patch.read_text(encoding="utf-8").split("\n")
+    target = next(i for i, line in enumerate(lines) if line.startswith(" ") and line.strip())
+    header = next(line for line in reversed(lines[:target]) if line.startswith("diff --git "))
+    rel = header.split()[2].removeprefix("a/")
+    lines[target] += " -- not upstream"
+    patch.write_text("\n".join(lines), encoding="utf-8")
+    broken = dry_run()
+    assert broken.returncode != 0, broken.stdout + broken.stderr
+    assert "do not apply to upstream v4.35.0" in broken.stderr, broken.stderr
+    assert rel in broken.stderr, (rel, broken.stderr)
 
 
 def test_f2_check_sh_rejects_bad_subcommands_and_missing_install_arg(

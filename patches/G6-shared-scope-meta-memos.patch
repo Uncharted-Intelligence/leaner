@@ -1,5 +1,37 @@
+diff --git a/src/Lean/Data/Options.lean b/src/Lean/Data/Options.lean
+index 875b060..641ccbb 100644
+--- a/src/Lean/Data/Options.lean
++++ b/src/Lean/Data/Options.lean
+@@ -2,6 +2,7 @@
+ Copyright (c) 2018 Microsoft Corporation. All rights reserved.
+ Released under Apache 2.0 license as described in the file LICENSE.
+ Authors: Sebastian Ullrich and Leonardo de Moura
++Modified by Uncharted Intelligence for Leaner (see NOTICE).
+ -/
+ module
+ 
+@@ -61,6 +62,19 @@ def find := find?
+ @[inline] def contains (o : Options) (k : Name) : Bool :=
+   o.map.contains k
+ 
++/-- `o.get k (0 : Nat) != 0` without allocating: `get` wraps a value it finds in `some`, and this lookup takes a
++default made once. For options read on every unification, where `maxHeartbeats` counts allocations. -/
++def natNeZero (o : Options) (k : Name) : Bool :=
++  match o.map.getD k (.ofBool false) with
++  | .ofNat n => n != 0
++  | _ => false
++
++/-- `o.getBool k` without allocating, as `natNeZero`. -/
++def boolTrue (o : Options) (k : Name) : Bool :=
++  match o.map.getD k (.ofNat 0) with
++  | .ofBool b => b
++  | _ => false
++
+ @[inline] def insert (o : Options) (k : Name) (v : DataValue) : Options where
+   map := o.map.insert k v
+   hasTrace := o.hasTrace || (`trace).isPrefixOf k
 diff --git a/src/Lean/Meta/AppBuilder.lean b/src/Lean/Meta/AppBuilder.lean
-index 25d2835..04e0438 100644
+index 25d2835..ef6ad5f 100644
 --- a/src/Lean/Meta/AppBuilder.lean
 +++ b/src/Lean/Meta/AppBuilder.lean
 @@ -2,11 +2,15 @@
@@ -18,15 +50,10 @@ index 25d2835..04e0438 100644
  import Lean.Meta.CtorRecognizer
  public import Lean.Meta.HasAssignableMVar
  import Lean.Structure
-@@ -332,6 +336,122 @@ private def withAppBuilderTrace [ToMessageData α] [ToMessageData β]
+@@ -332,6 +336,116 @@ private def withAppBuilderTrace [ToMessageData α] [ToMessageData β]
        trace[Meta.appBuilder.error] ex.toMessageData
        throw ex
  
-+private def mkAppMCore (constName : Name) (xs : Array Expr) : MetaM Expr :=
-+  withAppBuilderTrace constName xs do withNewMCtxDepth do
-+    let (f, fType) ← mkFun constName
-+    mkAppMArgs f fType xs
-+
 +/-- What a computation read outside its arguments: local declarations, and the assignments of the
 +metavariables these hold. -/
 +structure ObjectReads where
@@ -34,23 +61,6 @@ index 25d2835..04e0438 100644
 +  exprs : Array (MVarId × Expr) := #[]
 +  levels : Array (LMVarId × Level) := #[]
 +  deriving Inhabited
-+
-+/-- What `mkAppM` built, with what it read. -/
-+private structure MkAppMMemo where
-+  reads : ObjectReads
-+  result : Expr
-+
-+@[extern "lean_turbo_app_memo_find"]
-+private opaque appMemoFind (t : @& Expr) (config extra : UInt64) (insts : @& LocalInstances)
-+    (env : @& Environment) (opts : @& Options) : BaseIO (Option MkAppMMemo)
-+
-+@[extern "lean_turbo_app_memo_seen"]
-+private opaque appMemoSeen (t : @& Expr) (config extra : UInt64) (insts : @& LocalInstances)
-+    (env : @& Environment) (opts : @& Options) : BaseIO Bool
-+
-+@[extern "lean_turbo_app_memo_store"]
-+private opaque appMemoStore (t : @& Expr) (config extra : UInt64) (insts : @& LocalInstances)
-+    (env : @& Environment) (opts : @& Options) (value : @& MkAppMMemo) : BaseIO Bool
 +
 +private unsafe def sameObjectUnsafe {α : Type} (a b : @& α) : Bool := ptrEq a b
 +
@@ -69,41 +79,75 @@ index 25d2835..04e0438 100644
 +    | some v' => sameObject v v'
 +    | none => false
 +
-+/-- A traversal collecting `ObjectReads`. It fails on a metavariable without an assignment. -/
++/-- A traversal collecting `ObjectReads`. It fails on a metavariable without an assignment, and when it has spent its
++fuel, one unit for each subterm, universe level and local declaration it visits: `simp`'s rewrite memo runs it without
++charging heartbeats, and bounds its work with the fuel. -/
 +private structure ReadsWalk where
-+  fvars : CollectFVars.State := {}
++  fuel : Nat
++  visited : ExprSet := {}
++  fvarSet : FVarIdSet := {}
++  fvarIds : Array FVarId := #[]
++  mvarSet : MVarIdSet := {}
++  levelMVarSet : LMVarIdSet := {}
 +  reads : ObjectReads := {}
 +  pending : Array Expr := #[]
 +
-+/-- Adds the assignment of the universe metavariable `m`, and of those in it, to `r`, or fails. -/
-+private partial def ReadsWalk.addLevel (r : ReadsWalk) (mctx : MetavarContext) (m : LMVarId) : Option ReadsWalk := do
-+  if r.reads.levels.any (·.1 == m) then return r
-+  let v ← mctx.lAssignment.find? m
-+  let r := { r with reads.levels := r.reads.levels.push (m, v) }
-+  v.collectMVars.toList.foldlM (·.addLevel mctx ·) r
++/-- Spends a unit of fuel, or fails if none is left. -/
++@[inline] private def ReadsWalk.spend (r : ReadsWalk) : Option ReadsWalk :=
++  if r.fuel == 0 then none else some { r with fuel := r.fuel - 1 }
 +
-+/-- Adds the free variables and assigned metavariables of `e` to `r`, or fails. -/
-+private def ReadsWalk.add (r : ReadsWalk) (mctx : MetavarContext) (e : Expr) : Option ReadsWalk := do
-+  let mut r := { r with fvars := collectFVars r.fvars e }
-+  unless e.hasMVar do return r
-+  r ← (collectLevelMVars {} e).result.foldlM (·.addLevel mctx ·) r
-+  for m in (Expr.collectMVars {} e).result do
-+    unless r.reads.exprs.any (·.1 == m) do
-+      let v ← mctx.eAssignment.find? m
-+      r := { r with reads.exprs := r.reads.exprs.push (m, v), pending := r.pending.push v }
-+  return r
++/-- Adds the universe metavariables in `u` to `r`, with their assignments and the metavariables in these, or
++fails. -/
++private partial def ReadsWalk.addLevel (r : ReadsWalk) (mctx : MetavarContext) (u : Level) : Option ReadsWalk := do
++  unless u.hasMVar do return r
++  let r ← r.spend
++  match u with
++  | .succ v => r.addLevel mctx v
++  | .max v w | .imax v w => (← r.addLevel mctx v).addLevel mctx w
++  | .mvar m =>
++    if r.levelMVarSet.contains m then return r
++    let v ← mctx.lAssignment.find? m
++    let r := { r with levelMVarSet := r.levelMVarSet.insert m, reads.levels := r.reads.levels.push (m, v) }
++    r.addLevel mctx v
++  | _ => return r
 +
-+/-- Everything `seeds` read, transitively, or `none` if a declaration is missing or a metavariable has no
-+assignment: what is built from them could then depend on more than these objects. -/
-+partial def readsOf? (lctx : LocalContext) (mctx : MetavarContext) (seeds : Array Expr) : Option ObjectReads := do
-+  let r ← go (← seeds.foldlM (·.add mctx ·) ({} : ReadsWalk)) 0
++/-- Adds the free variables of `e` to `r`, and its metavariables with their assignments, whose values it leaves in
++`pending`, or fails. Each subterm is visited once in the whole walk. -/
++private partial def ReadsWalk.add (r : ReadsWalk) (mctx : MetavarContext) (e : Expr) : Option ReadsWalk := do
++  unless e.hasFVar || e.hasMVar do return r
++  if r.visited.contains e then return r
++  let r ← { r with visited := r.visited.insert e }.spend
++  match e with
++  | .fvar fvarId =>
++    if r.fvarSet.contains fvarId then return r
++    return { r with fvarSet := r.fvarSet.insert fvarId, fvarIds := r.fvarIds.push fvarId }
++  | .mvar m =>
++    if r.mvarSet.contains m then return r
++    let v ← mctx.eAssignment.find? m
++    return { r with mvarSet := r.mvarSet.insert m, reads.exprs := r.reads.exprs.push (m, v),
++                    pending := r.pending.push v }
++  | .sort u => r.addLevel mctx u
++  | .const _ us => us.foldlM (·.addLevel mctx ·) r
++  | .app f a => (← r.add mctx f).add mctx a
++  | .lam _ d b _ | .forallE _ d b _ => (← r.add mctx d).add mctx b
++  | .letE _ t v b _ => (← (← r.add mctx t).add mctx v).add mctx b
++  | .mdata _ b | .proj _ _ b => r.add mctx b
++  | _ => return r
++
++/-- Everything `seeds` read, transitively, or `none` if a declaration is missing, a metavariable has no assignment,
++or finding out would visit more than `fuel` subterms, universe levels and declarations: what is built from the seeds
++could then depend on more than these objects, or finding out would take more work than the caller allows. -/
++partial def readsWithin? (lctx : LocalContext) (mctx : MetavarContext) (seeds : Array Expr) (fuel : Nat) :
++    Option ObjectReads := do
++  let r ← go (← seeds.foldlM (·.add mctx ·) ({ fuel } : ReadsWalk)) 0
 +  return r.reads
 +where
 +  go (r : ReadsWalk) (i : Nat) : Option ReadsWalk := do
 +    if let some e := r.pending.back? then
 +      return ← go (← { r with pending := r.pending.pop }.add mctx e) i
-+    if h : i < r.fvars.fvarIds.size then
-+      let d ← lctx.find? r.fvars.fvarIds[i]
++    if let some fvarId := r.fvarIds[i]? then
++      let r ← r.spend
++      let d ← lctx.find? fvarId
 +      let r := { r with reads.decls := r.reads.decls.push d }
 +      let r ← r.add mctx d.type
 +      let r ← match d.value? with
@@ -113,49 +157,18 @@ index 25d2835..04e0438 100644
 +    else
 +      return r
 +
-+/-- Keeps what `mkAppM` built from arguments without metavariables, once it is asked for again. The result,
-+without metavariables, then depends on the arguments, what they and the local instances read, the
-+environment, options and configuration. -/
-+private def rememberMkAppM (key : Expr) (ctx : Context) (env : Environment) (opts : Options) (numPostponed : Nat)
-+    (xs : Array Expr) (result : Expr) : MetaM Unit := do
-+  if result.hasMVar || numPostponed != (← getNumPostponed) || opts.hasTrace || (← isDiagnosticsEnabled) then return
-+  unless ← appMemoSeen key ctx.configKey ctx.defEqFailureExtra ctx.localInstances env opts do return
-+  let seeds := xs.push result ++ ctx.localInstances.map (·.fvar)
-+  let some reads := readsOf? ctx.lctx (← getMCtx) seeds | return
-+  discard <| appMemoStore key ctx.configKey ctx.defEqFailureExtra ctx.localInstances env opts { reads, result }
-+
-+/-- `build`, the application of `constName` to `xs`, found again if all it read is unchanged. -/
-+private def memoizingMkAppM (constName : Name) (xs : Array Expr) (build : MetaM Expr) : MetaM Expr := do
-+  let ctx ← read
-+  if xs.any (·.hasMVar) || !ctx.keepsDefEqFailures then return ← build
-+  let key := mkAppN (mkConst constName) xs
-+  let env ← getEnv
-+  let opts ← getOptions
-+  if let some memo ← appMemoFind key ctx.configKey ctx.defEqFailureExtra ctx.localInstances env opts then
-+    if memo.reads.holds ctx.lctx (← getMCtx) then return memo.result
-+  let numPostponed ← getNumPostponed
-+  let result ← build
-+  rememberMkAppM key ctx env opts numPostponed xs result
-+  return result
++/-- Everything `seeds` read, transitively, or `none` if a declaration is missing or a metavariable has no assignment:
++`readsWithin?` without a bound (no walk visits 2^62 objects). The linarith overlay (`overlays/linarith`) calls it from
++code compiled separately against this signature, so the signature stays (scripts/check-ir-abi.py); the heartbeats
++of its callers count the walk. -/
++def readsOf? (lctx : LocalContext) (mctx : MetavarContext) (seeds : Array Expr) : Option ObjectReads :=
++  readsWithin? lctx mctx seeds (2 ^ 62)
 +
  /--
    Returns the application `constName xs`.
    It tries to fill the implicit arguments before the last element in `xs`.
-@@ -343,9 +463,9 @@ private def withAppBuilderTrace [ToMessageData α] [ToMessageData β]
-   returns `@Prod.fst ([Decidable p] → Bool) Nat x`.
- -/
- def mkAppM (constName : Name) (xs : Array Expr) : MetaM Expr := do
--  withAppBuilderTrace constName xs do withNewMCtxDepth do
--    let (f, fType) ← mkFun constName
--    mkAppMArgs f fType xs
-+  -- The memo's natives are read only in checked runs: the bootstrap compiler interprets this function.
-+  unless (← getOptions).get `synthInstance.sharedScope (0 : Nat) != 0 do return ← mkAppMCore constName xs
-+  memoizingMkAppM constName xs (mkAppMCore constName xs)
- 
- /-- Similar to `mkAppM`, but takes an `Expr` instead of a constant name. -/
- def mkAppM' (f : Expr) (xs : Array Expr) : MetaM Expr := do
 diff --git a/src/Lean/Meta/Basic.lean b/src/Lean/Meta/Basic.lean
-index 1791b62..668a495 100644
+index 1791b62..76dcfb0 100644
 --- a/src/Lean/Meta/Basic.lean
 +++ b/src/Lean/Meta/Basic.lean
 @@ -2,6 +2,7 @@
@@ -248,10 +261,16 @@ index 1791b62..668a495 100644
    /-
      It is not safe to use the `isDefEq` cache between different `isDefEq` calls.
      Reason: different configuration settings, and result depends on the state of the `MetavarContext`
-@@ -2504,9 +2518,90 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
+@@ -2504,9 +2518,112 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
  def isLevelDefEq (u v : Level) : MetaM Bool :=
    checkpointDefEq (mayPostpone := true) <| Meta.isLevelDefEqAux u v
  
+-/-- See `isDefEq`. -/
+-def isExprDefEq (t s : Expr) : MetaM Bool :=
+-  withReader (fun ctx => { ctx with defEqCtx? := some { lhs := t, rhs := s, lctx := ctx.lctx, localInstances := ctx.localInstances } }) do
++/-- Whether a failure of `t =?= s` is remembered in this state. A remembered failure is charged the heartbeats kept with
++it (as a recorded charge, `Lean.Turbo.charge`), as `lean` checks the unification again: what the failure took, less
++the result of the `checkSystem` with which the finder checks the limit. -/
 +@[extern "lean_turbo_defeq_failure_find"]
 +private opaque defEqFailureFind (t s : @& Expr) (config extra : UInt64) (mctx : @& MetavarContext)
 +    (lctx : @& LocalContext) (insts : @& LocalInstances) (env : @& Environment) (opts : @& Options) : BaseIO Bool
@@ -259,7 +278,7 @@ index 1791b62..668a495 100644
 +@[extern "lean_turbo_defeq_failure_store"]
 +private opaque defEqFailureStore (t s : @& Expr) (config extra : UInt64) (mctx : @& MetavarContext)
 +    (lctx : @& LocalContext) (insts : @& LocalInstances) (env : @& Environment) (opts : @& Options)
-+    (onRepeat : Bool) : BaseIO Bool
++    (onRepeat : Bool) (work : UInt64) : BaseIO Bool
 +
 +/-- Releases this thread's remembered failures. They hold objects of the run that made them, and no other
 +run has these objects to find them with. -/
@@ -313,48 +332,78 @@ index 1791b62..668a495 100644
 +
 +/-- Remembers a failure in a checked run: one that took work, and left the state as it found it, as a hit
 +will. The options of a trace or of diagnostics, which hits would not report to, are never remembered.
-+With `onRepeat`, the table takes it only when it is seen again. -/
++With `onRepeat`, the table takes it only when it is seen again. The table keeps `work`, which a check that finds it is
++charged. -/
 +def DefEqFailureKey.note (key : DefEqFailureKey) (t s : Expr) (numPostponed work minWork : Nat)
 +    (onRepeat := false) : MetaM Unit := do
 +  unless work >= minWork && numPostponed == (← getNumPostponed) do return
-+  unless key.opts.get `synthInstance.sharedScope (0 : Nat) != 0 && !key.opts.hasTrace && !(← isDiagnosticsEnabled) do return
++  unless key.opts.natNeZero `synthInstance.sharedScope && !key.opts.hasTrace && !(← isDiagnosticsEnabled) do return
 +  unless sameFailureState key.mctx (← getMCtx) && sameFailureState key.env (← getEnv) do return
 +  discard <| defEqFailureStore t s key.config key.extra key.mctx key.lctx key.insts key.env key.opts onRepeat
++    work.toUInt64
++
++/-- A bit of `Context.defEqFailureExtra` that tells the failures of top-level unifications (`isExprDefEq`) from those of
++the checks inside them (`isExprDefEqAuxImpl`), which keep what a different computation took. -/
++@[inline] private def topLevelDefEqFailureBit : UInt64 := (1 : UInt64) <<< 63
 +
 +/-- Whether a failure of `t =?= s` is remembered in this state, without building a key: metaprograms pose
-+millions of these. -/
-+private def remembersDefEqFailure (t s : Expr) : MetaM Bool := do
++millions of these. A remembered failure is charged what it took. Inline, so that asking allocates nothing. -/
++@[inline] private def remembersDefEqFailure (t s : Expr) : MetaM Bool := do
 +  let ctx ← read
 +  unless ctx.keepsDefEqFailures do return false
-+  defEqFailureFind t s ctx.configKey ctx.defEqFailureExtra (← getMCtx) ctx.lctx ctx.localInstances (← getEnv) (← getOptions)
++  defEqFailureFind t s ctx.configKey (ctx.defEqFailureExtra ||| topLevelDefEqFailureBit) (← getMCtx) ctx.lctx
++    ctx.localInstances (← getEnv) (← getOptions)
 +
- /-- See `isDefEq`. -/
--def isExprDefEq (t s : Expr) : MetaM Bool :=
--  withReader (fun ctx => { ctx with defEqCtx? := some { lhs := t, rhs := s, lctx := ctx.lctx, localInstances := ctx.localInstances } }) do
-+def isExprDefEq (t s : Expr) : MetaM Bool := do
-+  -- The memo's natives are read only in checked runs: the bootstrap compiler interprets this function.
-+  let checked := (← getOptions).get `synthInstance.sharedScope (0 : Nat) != 0
-+  if checked then
-+    if ← remembersDefEqFailure t s then return false
++/-- Remembers, when it took 64 heartbeats or more, the failure of a top-level unification that started at `start`,
++in the state it restored, without charging for it: in `BaseIO`, so that nothing is allocated after the counter is
++restored. A repeat is charged one heartbeat less than the failure took, for the result of its `checkSystem`, which
++takes the place of the check's own result. The options of a trace or of diagnostics, which repeats would not report
++to, are never remembered. With `onRepeat`, the table takes it only when it is seen again. -/
++private def noteTopLevelDefEqFailure (t s : Expr) (start : Nat) (config extra : UInt64) (mctx : MetavarContext)
++    (lctx : LocalContext) (insts : LocalInstances) (env : Environment) (opts : Options) (diag : Bool) :
++    BaseIO Unit := do
++  let noted ← IO.getNumHeartbeats
++  let work := noted - start
++  if work >= 64 && !opts.hasTrace && !diag then
++    discard <| defEqFailureStore t s config extra mctx lctx insts env opts (onRepeat := true) (work - 1).toUInt64
++  IO.setNumHeartbeats noted
++
++/-- `isExprDefEq` past the failure memo's lookup. A function of its own, called last, so that the result of the check
++is what it returns in a checked run too: the note, which allocates nothing after the counter is restored, then costs
++nothing at all. -/
++private def isExprDefEqCore (t s : Expr) (checked : Bool) : MetaM Bool := do
 +  let start ← IO.getNumHeartbeats
 +  let result ← withReader (fun ctx => { ctx with defEqCtx? := some { lhs := t, rhs := s, lctx := ctx.lctx, localInstances := ctx.localInstances } }) do
      /-
      The following `resetDefEqPermCaches` is a workaround. Without it the test suite fails, and we probably cannot compile complex libraries such as Mathlib.
      TODO: investigate why we need this reset.
-@@ -2528,6 +2623,11 @@ def isExprDefEq (t s : Expr) : MetaM Bool :=
+@@ -2528,6 +2645,24 @@ def isExprDefEq (t s : Expr) : MetaM Bool :=
      -/
      resetDefEqPermCaches
      checkpointDefEq (mayPostpone := true) <| Meta.isExprDefEqAux t s
 +  if checked && !result then
 +    -- A failure restores the state of `checkpointDefEq`, the state the search started from.
-+    if let some key ← defEqFailureKey? then
-+      key.note t s (← getNumPostponed) ((← IO.getNumHeartbeats) - start) (minWork := 64) (onRepeat := true)
++    let ctx ← read
++    if ctx.keepsDefEqFailures then
++      noteTopLevelDefEqFailure t s start ctx.configKey (ctx.defEqFailureExtra ||| topLevelDefEqFailureBit) (← getMCtx)
++        ctx.lctx ctx.localInstances (← getEnv) (← getOptions) (← readThe Core.Context).diag
 +  return result
++
++/-- See `isDefEq`. -/
++def isExprDefEq (t s : Expr) : MetaM Bool := do
++  -- The memo's natives are read only in checked runs: the bootstrap compiler interprets this function.
++  let checked := (← getOptions).natNeZero `synthInstance.sharedScope
++  if checked then
++    if ← remembersDefEqFailure t s then
++      -- Charged what the failure took: the heartbeat limit is checked, as checking the unification again checks it.
++      checkSystem "isDefEq"
++      return false
++  isExprDefEqCore t s checked
  
  /--
    Determines whether two expressions are definitionally equal to each other.
 diff --git a/src/Lean/Meta/ExprDefEq.lean b/src/Lean/Meta/ExprDefEq.lean
-index 3bc3e69..a7e384f 100644
+index 3bc3e69..6496a7a 100644
 --- a/src/Lean/Meta/ExprDefEq.lean
 +++ b/src/Lean/Meta/ExprDefEq.lean
 @@ -2,10 +2,12 @@
@@ -410,17 +459,18 @@ index 3bc3e69..a7e384f 100644
    match e.etaExpanded? with
    | some (.mvar mvarId) =>
      if (← mvarId.isReadOnlyOrSyntheticOpaque) then
-@@ -374,6 +380,9 @@ private def isDefEqArgsFirstPass
+@@ -374,6 +380,10 @@ private def isDefEqArgsFirstPass
      let info := paramInfo[i]
      let a₁ := args₁[i]!
      let a₂ := args₂[i]!
-+    -- Closed identical arguments cannot assign metavariables or trigger pending synthesis.
-+    if (unsafe ptrEq a₁ a₂) && !a₁.hasMVar && !a₁.hasFVar then
++    -- Closed identical arguments cannot assign metavariables or trigger pending synthesis. Lean still
++    -- unifies them, which a trace shows, so they are skipped only while no trace is on (B262).
++    if (unsafe ptrEq a₁ a₂) && !a₁.hasMVar && !a₁.hasFVar && !opts.hasTrace then
 +      continue
      if info.dependsOnHigherOrderOutParam || info.higherOrderOutParam then
        trace[Meta.isDefEq] "found messy {a₁} =?= {a₂}"
        postponedHO := postponedHO.push i
-@@ -1202,7 +1211,7 @@ end CheckAssignment
+@@ -1202,7 +1212,7 @@ end CheckAssignment
  
  namespace CheckAssignmentQuick
  
@@ -429,7 +479,7 @@ index 3bc3e69..a7e384f 100644
      (hasCtxLocals : Bool)
      (mctx : MetavarContext) (lctx : LocalContext) (mvarDecl : MetavarDecl) (mvarId : MVarId) (fvars : Array Expr) (e : Expr) : Bool :=
    let rec visit (e : Expr) : StateM (PtrSet Expr) Bool := do
-@@ -1242,9 +1251,51 @@ unsafe def checkImpl
+@@ -1242,9 +1252,51 @@ unsafe def checkImpl
    if !e.hasExprMVar && !e.hasFVar then
      true
    else
@@ -439,7 +489,8 @@ index 3bc3e69..a7e384f 100644
 +
 +@[extern "lean_expr_all_assignment_leaves"]
 +private opaque allAssignmentLeaves (p : @& (Expr → Bool)) (e : @& Expr) : Bool
-+
+ 
+-def check (hasCtxLocals : Bool) (mctx : MetavarContext) (lctx : LocalContext) (mvarDecl : MetavarDecl) (mvarId : MVarId) (fvars : Array Expr) (e : Expr) : Bool :=
 +private unsafe def checkNative
 +    (hasCtxLocals : Bool)
 +    (mctx : @& MetavarContext) (lctx : LocalContext) (mvarDecl : @& MetavarDecl) (mvarId : @& MVarId) (fvars : @& Array Expr) (e : Expr) : Bool :=
@@ -477,13 +528,12 @@ index 3bc3e69..a7e384f 100644
 +    checkNative hasCtxLocals mctx lctx mvarDecl mvarId fvars e
 +  else
 +    checkImplOriginal hasCtxLocals mctx lctx mvarDecl mvarId fvars e
- 
--def check (hasCtxLocals : Bool) (mctx : MetavarContext) (lctx : LocalContext) (mvarDecl : MetavarDecl) (mvarId : MVarId) (fvars : Array Expr) (e : Expr) : Bool :=
++
 +def check (hasCtxLocals : Bool) (mctx : @& MetavarContext) (lctx : LocalContext) (mvarDecl : @& MetavarDecl) (mvarId : @& MVarId) (fvars : @& Array Expr) (e : Expr) : Bool :=
    unsafe checkImpl hasCtxLocals mctx lctx mvarDecl mvarId fvars e
  
  end CheckAssignmentQuick
-@@ -2396,7 +2447,7 @@ private def isDefEqAppFallback (t : Expr) (s : Expr) : MetaM Bool := do
+@@ -2396,7 +2448,7 @@ private def isDefEqAppFallback (t : Expr) (s : Expr) : MetaM Bool := do
      whenUndefDo (isDefEqLateSpecialCases t s) do
      isDefEqOnFailure t s
    else
@@ -492,7 +542,7 @@ index 3bc3e69..a7e384f 100644
      -- `none` records a deferred `isDefEqStuck`
      let r? ← catchInternalId isDefEqStuckExceptionId (some <$> isDefEqOnFailure t s) fun _ => do
        saved.restore
-@@ -2407,7 +2458,24 @@ private def isDefEqAppFallback (t : Expr) (s : Expr) : MetaM Bool := do
+@@ -2407,7 +2459,24 @@ private def isDefEqAppFallback (t : Expr) (s : Expr) : MetaM Bool := do
        Meta.throwIsDefEqStuck
      return false
  
@@ -500,7 +550,8 @@ index 3bc3e69..a7e384f 100644
 +  return (← IO.getEnv "LEANER_DISABLE_RIGID_APPLICATIONS") != some "1"
 +
  private def isExprDefEqExpensive (t : Expr) (s : Expr) : MetaM Bool := do
-+  if rigidApplicationsEnabled && t.isApp && s.isApp then
++  -- While a trace is on, Lean's steps, which the trace then shows (B271).
++  if rigidApplicationsEnabled && t.isApp && s.isApp && !(← getOptions).hasTrace then
 +    let tFn := t.getAppFn
 +    let sFn := s.getAppFn
 +    if tFn.isConst && sFn.isConst && tFn.constName! == sFn.constName! then
@@ -511,13 +562,12 @@ index 3bc3e69..a7e384f 100644
 +      if rigid then
 +        -- These heads do not reduce, and two constructors cannot trigger structure eta.
 +        -- Nat constructors retain their offset-solving path.
-+        trace[Meta.isDefEq.rigidApp] "compare rigid arguments"
 +        if (← isDefEqApp t s) then return true
 +        return ← isDefEqAppFallback t s
    whenUndefDo (isDefEqEta t s) do
    whenUndefDo (isDefEqEta s t) do
    if (← isDefEqProj t s) then return true
-@@ -2477,6 +2545,70 @@ private def cacheResult (keyInfo : DefEqCacheKeyInfo) (result : Bool) : MetaM Un
+@@ -2477,12 +2546,138 @@ private def cacheResult (keyInfo : DefEqCacheKeyInfo) (result : Bool) : MetaM Un
      let key ← mkDefEqCacheKey (← instantiateMVars key.lhs) (← instantiateMVars key.rhs)
      modifyDefEqTransientCache fun c => c.insert key result
  
@@ -535,7 +585,7 @@ index 3bc3e69..a7e384f 100644
 +
 +/-- Where a run reads and stores one shared definitional equality (see `Lean.Meta.SharedScope`). -/
 +private structure SharedDefEqSlot where
-+  shard : IO.Ref (Nat × PersistentHashMap SharedDefEqKey Bool)
++  shard : IO.Ref (Nat × PersistentHashMap SharedDefEqKey (Bool × Nat))
 +  key : SharedDefEqKey
 +
 +/--
@@ -577,76 +627,108 @@ index 3bc3e69..a7e384f 100644
 +  let some shard := scope.defEqShards[(hash key).toNat % scope.defEqShards.size]? | return none
 +  return some { shard, key }
 +
-+private def SharedDefEqSlot.find? (slot : SharedDefEqSlot) : BaseIO (Option Bool) :=
++/-- The stored result, with the heartbeats of the check that settled it. -/
++private def SharedDefEqSlot.find? (slot : SharedDefEqSlot) : BaseIO (Option (Bool × Nat)) :=
 +  return (← slot.shard.get).2.find? slot.key
 +
-+private def SharedDefEqSlot.store (slot : SharedDefEqSlot) (result : Bool) : BaseIO Unit :=
++private def SharedDefEqSlot.store (slot : SharedDefEqSlot) (result : Bool) (heartbeats : Nat) : BaseIO Unit :=
 +  slot.shard.modify fun (size, c) =>
-+    if size < sharedSynthInstanceShardCapacity then (size + 1, c.insert slot.key result)
-+    else (1, ({} : PersistentHashMap _ _).insert slot.key result)
++    if size < sharedSynthInstanceShardCapacity then (size + 1, c.insert slot.key (result, heartbeats))
++    else (1, ({} : PersistentHashMap _ _).insert slot.key (result, heartbeats))
 +
  private def whnfCoreAtDefEq (e : Expr) : MetaM Expr := do
    if backward.isDefEq.lazyWhnfCore.get (← getOptions) then
      withConfig (fun ctx => { ctx with proj := .yesWithDeltaI }) <| whnfCore e
-@@ -2554,10 +2686,46 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
+   else
+     whnfCore e
+ 
++/-- What the `.undef` step of a checked run counts: the result, the heartbeat count to set afterward, and whether a
++remembered answer stood for the check, which then checks the heartbeat limit. -/
++private structure CheckedDefEqStep where
++  result : Bool
++  heartbeats : Nat
++  remembered : Bool
++
++/--
++The `.undef` step of `isExprDefEqAuxImpl` in a checked run: `isExprDefEqExpensive`, unless the shared scope or a
++remembered failure answers it. What the shared scope holds depends on the runs before, so finding, keying and keeping
++an answer is not charged, and an answer found is charged the heartbeats of the check that settled it: a run's
++heartbeats are those of the checks it would make alone. Keying and keeping a failure is not the check's work either.
++So the caller sets the heartbeat count this returns, which leaves out everything here but the check, or the charge
++for an answer found, and a found answer's caller checks the limit, as the check does as it goes. Its `checkSystem`
++result takes the place of the check's own, which the check's heartbeats count, so the charge is one less. Before the
++check, the count is set back to where it started, so that the check runs at the count it would run at alone.
++-/
++private def isExprDefEqExpensiveChecked (t s : Expr) (kind : DefEqCacheKind) (numPostponed : Nat) :
++    MetaM CheckedDefEqStep := do
++  let start ← IO.getNumHeartbeats
++  let eligible := (kind matches .permanent) && (t.approxDepth >= 4 || s.approxDepth >= 4)
++  let config := (← read).configKey
++  let advice ← if !eligible then pure 1
++    else if (← getOptions).boolTrue `synthInstance.sharedDefEqWorkAdmission then
++      sharedDefEqAdmissionProbe t s config
++    else pure 2
++  let shared? ← if advice == 2 then sharedDefEqSlot? t s else pure none
++  if let some slot := shared? then
++    if let some (result, heartbeats) ← slot.find? then
++      trace[Meta.isDefEq.cache] "shared {result} for {t} =?= {s}"
++      IO.setNumHeartbeats start
++      Lean.Turbo.charge (heartbeats - 1)
++      return { result, heartbeats := ← IO.getNumHeartbeats, remembered := true }
++  let failureKey? ← if t.approxDepth >= 8 || s.approxDepth >= 8 then defEqFailureKey? else pure none
++  if let some key := failureKey? then
++    IO.setNumHeartbeats start
++    -- Charged what the failure took, less one (`key.find`, and `note` below).
++    if ← key.find t s then
++      return { result := false, heartbeats := ← IO.getNumHeartbeats, remembered := true }
++  -- A first observation may build its key afterward only when mutable key inputs stayed fixed.
++  let before? ← if advice == 0 then pure (some ((← getMCtx), (← getEnv))) else pure none
++  IO.setNumHeartbeats start
++  let result ← isExprDefEqExpensive t s
++  let done ← IO.getNumHeartbeats
++  let work := done - start
++  if let some key := failureKey? then
++    if !result && work >= 2048 then key.note t s numPostponed (work - 1) (minWork := 0)
++  if numPostponed == (← getNumPostponed) then
++    let shared? ← if advice == 0 then
++        if ← sharedDefEqAdmissionNote t s config work.toUInt64 then
++          match before? with
++          | some (mctx, env) =>
++            if sameAdmissionObject mctx (← getMCtx) && sameAdmissionObject env (← getEnv) then
++              sharedDefEqSlot? t s
++            else pure none
++          | none => pure none
++        else pure none
++      else pure shared?
++    if let some slot := shared? then slot.store result work
++  return { result, heartbeats := done, remembered := false }
++
+ set_option compiler.ignoreBorrowAnnotation true in
+ @[export lean_is_expr_def_eq]
+ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecDepth do
+@@ -2554,7 +2749,16 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
        trace[Meta.isDefEq.cache] "cache hit 'false' for {t} =?= {s}"
        return false
      | .undef =>
-+      let eligible := (k.kind matches .permanent) && (t.approxDepth >= 4 || s.approxDepth >= 4)
-+      let config := (← read).configKey
-+      let opts ← getOptions
-+      let advice ← if !eligible then pure 1
-+        else if synthInstance.sharedDefEqWorkAdmission.get opts &&
-+            synthInstance.sharedScope.get opts != 0 then
-+          sharedDefEqAdmissionProbe t s config
-+        else pure 2
-+      let shared? ← if advice == 2 then sharedDefEqSlot? t s else pure none
-+      if let some slot := shared? then
-+        if let some result ← slot.find? then
-+          trace[Meta.isDefEq.cache] "shared {result} for {t} =?= {s}"
-+          cacheResult k result
-+          return result
-+      let failureKey? ← if t.approxDepth >= 8 || s.approxDepth >= 8 then defEqFailureKey? else pure none
-+      if let some key := failureKey? then
-+        if ← key.find t s then
-+          cacheResult k false
-+          return false
-+      -- A first observation may build its key afterward only when mutable key inputs stayed fixed.
-+      let before? ← if advice == 0 then pure (some ((← getMCtx), (← getEnv))) else pure none
-+      let start ← if advice == 0 || failureKey?.isSome then IO.getNumHeartbeats else pure 0
-       let result ← isExprDefEqExpensive t s
-+      let work ← if advice == 0 || failureKey?.isSome then pure ((← IO.getNumHeartbeats) - start) else pure 0
-+      if let some key := failureKey? then
-+        unless result do key.note t s numPostponed work (minWork := 2048)
+-      let result ← isExprDefEqExpensive t s
++      -- In a checked run, the shared scope and the failure memo may answer; without one, nothing can.
++      let result ← if (← getOptions).natNeZero `synthInstance.sharedScope then
++          let step ← isExprDefEqExpensiveChecked t s k.kind numPostponed
++          IO.setNumHeartbeats step.heartbeats
++          if step.remembered then
++            -- The check it stands for checks the heartbeat limit as it goes, so the charge is checked too.
++            checkSystem "isDefEq"
++          pure step.result
++        else
++          isExprDefEqExpensive t s
        if numPostponed == (← getNumPostponed) then
          trace[Meta.isDefEq.cache] "cache {result} for {t} =?= {s}"
          cacheResult k result
-+        let shared? ← if advice == 0 then do
-+          if ← sharedDefEqAdmissionNote t s config work.toUInt64 then
-+            match before? with
-+            | some (mctx, env) =>
-+              if sameAdmissionObject mctx (← getMCtx) && sameAdmissionObject env (← getEnv) then
-+                sharedDefEqSlot? t s
-+              else pure none
-+            | none => pure none
-+          else pure none
-+        else pure shared?
-+        if let some slot := shared? then slot.store result
-       return result
- 
- builtin_initialize
-@@ -2581,5 +2749,6 @@ builtin_initialize
-   registerTraceClass `Meta.isDefEq.assign.readOnlyMVarWithBiggerLCtx (inherited := true)
-   registerTraceClass `Meta.isDefEq.eta.struct
-   registerTraceClass `Meta.isDefEq.transparency (inherited := true)
-+  registerTraceClass `Meta.isDefEq.rigidApp (inherited := true)
- 
- end Lean.Meta
 diff --git a/src/Lean/Meta/FunInfo.lean b/src/Lean/Meta/FunInfo.lean
-index 44ee46c..4d3c5f0 100644
+index 44ee46c..4d45f54 100644
 --- a/src/Lean/Meta/FunInfo.lean
 +++ b/src/Lean/Meta/FunInfo.lean
-@@ -2,11 +2,14 @@
+@@ -2,11 +2,16 @@
  Copyright (c) 2019 Microsoft Corporation. All rights reserved.
  Released under Apache 2.0 license as described in the file LICENSE.
  Authors: Leonardo de Moura
@@ -656,15 +738,18 @@ index 44ee46c..4d3c5f0 100644
  
  prelude
  public import Lean.Meta.InferType
++-- Leaner: the run's own constants (`Environment.asyncConsts`), for `declaresImportedSmartUnfolding`
++import all Lean.Environment
 +import Lean.Meta.SharedScope
 +import Lean.Util.CollectFVars
  import Init.Data.Range.Polymorphic.Iterators
  
  public section
-@@ -19,6 +22,53 @@ private structure FunInfoEnvCacheKey where
+@@ -19,7 +24,239 @@ private structure FunInfoEnvCacheKey where
    maxArgs? : Option Nat
  deriving BEq, Hashable, TypeName
  
+-@[inline] private def checkFunInfoCache (fn : Expr) (maxArgs? : Option Nat) (k : MetaM FunInfo) : MetaM FunInfo := do
 +/-- `u` with its universe parameters and metavariables named by position in `atoms`. -/
 +private def canonLevel (u : Level) (atoms : Array Level) : Level × Array Level :=
 +  match u with
@@ -687,92 +772,281 @@ index 44ee46c..4d3c5f0 100644
 +private builtin_initialize funInfoSharingEnabled : Bool ←
 +  return (← IO.getEnv "LEANER_DISABLE_FUN_INFO_SHARING") != some "1"
 +
-+/-- `fn` with the universe arguments of a constant named by position. A `FunInfo` holds no terms and does
-+not read which parameter or unassigned metavariable a universe is, only whether it is zero; and
-+elaboration keeps making constants with fresh universe metavariables, each a miss by its own name. -/
-+private def canonFn (fn : Expr) : MetaM Expr := do
-+  let .const c ls := fn | return fn
-+  unless funInfoSharingEnabled && (fn.hasLevelParam || fn.hasLevelMVar) do return fn
++/-- The universe arguments `ls` of a constant, with their assigned metavariables instantiated, named by
++position. A `FunInfo` holds no terms and does not read which parameter or unassigned metavariable a universe
++is, only whether it is zero. -/
++private def canonLevels (ls : List Level) : MetaM (List Level) := do
 +  let mut atoms := #[]
 +  let mut canon := #[]
 +  for u in ls do
 +    let (u, atoms') := canonLevel (← instantiateLevelMVars u) atoms
 +    atoms := atoms'
 +    canon := canon.push u
-+  return .const c canon.toList
++  return canon.toList
 +
 +/-- The `FunInfo` of the constant `c` kept by the run's shared scope, computed by `k` if it has none. `k`
 +realizes it in the environment of `c`, the same for all runs of the scope. -/
 +private def sharedFunInfo (c : Name) (ls : List Level) (maxArgs? : Option Nat) (k : MetaM FunInfo) : MetaM FunInfo := do
 +  let some scope ← sharedScope? | k
 +  unless scope.env.contains c do return ← k
-+  let key := (c, ls, maxArgs?, (← read).configKey)
-+  if let some info := (← scope.funInfos.get)[key]? then return info
-+  let info ← k
-+  scope.funInfos.modify fun m => (if m.size < 65536 then m else {}).insert key info
-+  return info
++  -- `k` realizes the `FunInfo` in the environment of `c` for no heartbeats (`Environment.realizeValue`),
++  -- so finding it here or keeping it is not charged either (`withoutHeartbeats`).
++  withoutHeartbeats do
++    let key := (c, ls, maxArgs?, (← read).configKey)
++    if let some info := (← scope.funInfos.get)[key]? then return info
++    let info ← k
++    scope.funInfos.modify fun m => (if m.size < 65536 then m else {}).insert key info
++    return info
 +
- @[inline] private def checkFunInfoCache (fn : Expr) (maxArgs? : Option Nat) (k : MetaM FunInfo) : MetaM FunInfo := do
++/-- The bits of `Meta.Config`'s key (`Config.toKey`) that `whnf` reads besides the transparency, and that the
++computation of a `FunInfo` can meet in a constant's type: `iota`, `beta` and `zeta` (bits 12–14), `etaStruct`
++(17–18), `proj` (19–20), `zetaHave`, `zetaUnused` and the unfolding predicate (21–23). It reads neither the
++unifier's settings nor `zetaDelta`: a constant's type mentions no local definition. -/
++private def whnfConfigBits : UInt64 := 0xFE7000
++
++/-- Whether `getFunInfoAux` computes here what it computes when `realizeValue` realizes it, in a fresh `MetaM`
++with the default configuration, outside the exported scope: at transparency `default` (it raises any lower one
++to `default`, so only `all` differs), with `whnf`'s default settings, no custom unfolding predicate, and
++outside a module's public scope, where definitions that are not exposed do not unfold (B236). -/
++private def realizedHere : MetaM Bool := do
++  let ctx ← read
++  return ctx.config.transparency != .all && !ctx.hasCustomCanUnfoldPredicate && !(← getEnv).isExporting &&
++    (ctx.configKey &&& whnfConfigBits) == ((default : ConfigWithKey).key &&& whnfConfigBits)
++
++/-- Whether `env` and `opts` agree with the imports' environment, in which the `FunInfo` of an imported constant is
++realized, on what computing it reads that a run can change: the reducibility of imported declarations, which
++`attribute [local irreducible] f`, `seal f` or a scoped attribute that `open` brings in change (the run's own
++entries of `reducibilityExtraExt`), which of them are classes and their output parameters (`attribute [class] S`),
++and the options `smartUnfolding` and `backward.whnf.reducibleClassField`, compared with their defaults: a realization
++reads them as the imports were read, with the command line's options, which a checked run leaves at their defaults.
++The test of `LazyDiscrTree.searchContext?`. Also no trace class set: the computation traces in the run, and a
++realization's traces are not the run's (B249). The run's own smart-unfolding definitions of imported constants are
++`declaresImportedSmartUnfolding`'s. -/
++private def agreesWithImports (env : Environment) (opts : Options) : Bool :=
++  let imported (n : Name) := (env.getModuleIdxFor? n).isSome
++  let changes {β : Type} (m : SMap Name β) : Bool := SMap.foldStage2 (fun acc n _ => acc || imported n) false m
++  let classes := classExtension.getState env
++  !opts.hasTrace && opts.getBool `smartUnfolding true && opts.getBool `backward.whnf.reducibleClassField true &&
++    !changes (reducibilityExtraExt.getState env) && !changes classes.outParamMap && !changes classes.outLevelParamMap
++
++/-- The objects `agreesWithImports` read last, with its answer: it folds over the run's own attribute entries, and is
++asked at every `FunInfo` of an imported constant at universe metavariables that misses the run's cache. Held, so
++that their addresses are not reused while compared. -/
++private builtin_initialize agreesWithImportsRef :
++    IO.Ref (Option (SMap Name ReducibilityStatus × ClassState × Options × Bool)) ← IO.mkRef none
++
++/-- `agreesWithImports`, answered from `agreesWithImportsRef` when it read the same objects last. Not counted as
++heartbeats: whether it read them last depends on what was asked before, with other options or in another
++environment, in this command, in an earlier one, or on another thread, so that counting the fold that a miss runs
++made a query cost more after a query with other options than after one with the same (B272). -/
++private unsafe def agreesWithImportsCachedUnsafe (env : Environment) (opts : Options) : BaseIO Bool :=
++    withoutHeartbeatsIO do
++  let reducibility := reducibilityExtraExt.getState env
++  let classes := classExtension.getState env
++  if let some (r, c, o, agrees) ← agreesWithImportsRef.get then
++    if ptrAddrUnsafe r == ptrAddrUnsafe reducibility && ptrAddrUnsafe c == ptrAddrUnsafe classes &&
++        ptrAddrUnsafe o == ptrAddrUnsafe opts then
++      return agrees
++  let agrees := agreesWithImports env opts
++  agreesWithImportsRef.set (some (reducibility, classes, opts, agrees))
++  return agrees
++
++@[implemented_by agreesWithImportsCachedUnsafe]
++private def agreesWithImportsCached (env : Environment) (opts : Options) : BaseIO Bool :=
++  return agreesWithImports env opts
++
++/-- Whether `n` is `c._sunfold` for an imported `c` (`mkSmartUnfoldingNameFor c`), a smart-unfolding definition whose
++presence makes `whnf` leave `c` folded where the imports alone unfold it (`unfoldDefinition?`). -/
++private def isImportedSmartUnfolding (env : Environment) (n : Name) : Bool :=
++  match n with
++  | .str c s => s == "_sunfold" && (env.getModuleIdxFor? c).isSome
++  | _ => false
++
++/-- The run's own constants, newest first, for which `declaresImportedSmartUnfolding` last found an answer that cannot
++change, with that answer: a finished branch's constants do not change, and a run only adds constants, so the next list
++usually extends this one. An answer that a branch not yet finished makes `true` is not kept. Held, so that the
++addresses compared are not reused. -/
++private builtin_initialize smartUnfoldingRef : IO.Ref (List AsyncConst × Bool) ← IO.mkRef ([], false)
++
++/-- `declaresImportedSmartUnfolding`, reading each list of constants once. A branch's list (`commitConst`'s
++`nestedConsts`) is the list it started from, the run's list after its constant, extended by the constants the branch
++declared, so it is read only up to there: reading every branch's list to its end reads the branches of the constants
++before it again, once for each later constant whose branch reaches them, exponentially often in the number of the
++run's theorems (a file of 14 theorems took more than 25 s). A reading also stops at a list it read already, which a
++branch that did not start from its constant's list can reach, and at the list read last (`smartUnfoldingRef`), whose
++answer is known. Not counted as heartbeats: how much it reads depends on what was read before, in this run or in
++another one. -/
++private unsafe def declaresImportedSmartUnfoldingUnsafe (env : Environment) : BaseIO Bool := withoutHeartbeatsIO do
++  let cs := env.asyncConsts.revList
++  let (last, lastAnswer) ← smartUnfoldingRef.get
++  if ptrAddrUnsafe cs == ptrAddrUnsafe last then return lastAnswer
++  -- The lists still to read, each with the list after the constant whose branch it is, where its reading stops.
++  let mut todo : Array (List AsyncConst × List AsyncConst) := #[(cs, [])]
++  let mut seen : Std.HashSet USize := {}
++  repeat
++    let some (l, stop) := todo.back? | break
++    todo := todo.pop
++    let mut l := l
++    repeat
++      let c :: rest := l | break
++      let addr := ptrAddrUnsafe l
++      if addr == ptrAddrUnsafe last then
++        if lastAnswer then
++          smartUnfoldingRef.set (cs, true)
++          return true
++        break
++      if addr == ptrAddrUnsafe stop || seen.contains addr then break
++      seen := seen.insert addr
++      if isImportedSmartUnfolding env c.constInfo.name then
++        smartUnfoldingRef.set (cs, true)
++        return true
++      unless ← IO.hasFinished c.aconstsImpl do return true
++      todo := todo.push (((c.aconstsImpl.get.get? AsyncConsts).getD default).revList, rest)
++      l := rest
++  smartUnfoldingRef.set (cs, false)
++  return false
++
++/-- Whether the run may declare the smart-unfolding definition `c._sunfold` of an imported `c` (`def MySort._sunfold`),
++which the imports' environment, where the `FunInfo` of an imported constant is realized, lacks: Lean's `whnf` then
++leaves `c` folded in the run, and a parameter whose type unfolds through `c` to a proposition is not one there (B246).
++Structural recursion declares `f._sunfold` only for its own `f`. Every constant the run declares is in its
++`asyncConsts` (`Lean.addDecl` puts there even those it adds synchronously; after importing, `base` holds none of the
++run's), or on the branch of one of them: a constant that the body of a theorem elaborated asynchronously declares
++(`where`, `let rec`, a metaprogram) is on that theorem's branch, and Lean's `whnf` finds it there (`Environment.find?`
++looks in the branch of the run's constant whose name, without its private prefix, is the longest prefix of the name it
++looks up, and waits for that branch to finish). Which of the run's names may hold one cannot be told from the names
++without reading every imported name (a private imported constant's user name, or a prefix of an imported name that is
++neither a namespace nor a constant: `registerNamePrefixes` registers none for a name whose last component starts with
++`_`, and a theorem's `where` clauses register theirs on its branch only), so the implementation
++(`declaresImportedSmartUnfoldingUnsafe`) reads the constants of every finished branch, its own branches' included
++(B250, B250b), and counts a branch that has not finished as declaring one: the run then computes the `FunInfo`, as
++Lean does, whose `whnf` would wait for the branch. This model says that the run may always declare one, which only
++makes the run compute what Lean computes. -/
++@[implemented_by declaresImportedSmartUnfoldingUnsafe]
++private def declaresImportedSmartUnfolding (_env : Environment) : BaseIO Bool :=
++  return true
++
++/-- Whether the `FunInfo` of `c` that `realizeValue` realizes is the one the run would compute: `c` is imported, so
++that it is realized in the imports' environment, which agrees with the run's on what the computation reads
++(`agreesWithImports`), and the run's configuration is the realization's (`realizedHere`). A constant declared in the
++run's environment is realized in the environment right after its declaration, which later attributes can change
++(`attribute [irreducible] D` makes a parameter of type `D` no longer a proposition), and a realization in the
++imports' environment ignores the run's own attributes, so in either case the run computes the `FunInfo`, as Lean
++computes it at universe metavariables (B238). So it does where the run declares a smart-unfolding definition of an
++imported constant (`declaresImportedSmartUnfolding`, B246), and with diagnostics on, which count the computation's
++unfoldings in the run (B249). -/
++private def realizedAsHere (c : Name) : MetaM Bool := do
++  let env ← getEnv
++  unless (env.getModuleIdxFor? c).isSome && env.areRealizationsEnabledForConst c && (← realizedHere) do
++    return false
++  if (← isDiagnosticsEnabled) then return false
++  unless (← agreesWithImportsCached env (← getOptions)) do return false
++  return !(← declaresImportedSmartUnfolding env)
++
++/-- The `FunInfo` of `c` at the universes `ls` that `realizeValue` realizes with `k`, kept by the run's shared scope
++(`sharedFunInfo`), or `none` where the realization failed. `realizeValue` keeps the failure and throws it again at every
++later query, which then computes the `FunInfo` in the run too, as Lean does at every query. -/
++private def realizedFunInfo? (c : Name) (ls : List Level) (maxArgs? : Option Nat) (k : MetaM FunInfo) :
++    MetaM (Option FunInfo) :=
++  -- Interrupts are thrown on (`tryCatchRuntimeEx`).
++  tryCatchRuntimeEx (some <$> sharedFunInfo c ls maxArgs? (realizeValue c { c, ls, maxArgs? : FunInfoEnvCacheKey } k))
++    fun _ => return none
++
++/-- The `FunInfo` of `fn`, the constant `c` at the universe arguments `ls`, which have metavariables. Lean
++computes it in the run, counted, and elaboration keeps making constants with fresh universe metavariables,
++each a miss by its own name. Leaner looks it up by `c` with its universes named by position
++(`canonLevels`), which a query at other metavariables may have answered already, and otherwise realizes it
++in the environment of `c` for no heartbeats, as Lean realizes the `FunInfo` of a constant without universe
++metavariables, and keeps it under that key too. Only where the realization computes what the run would
++(`realizedAsHere`): otherwise, as for a constant whose environment cannot realize values (a recursor of a
++local inductive type, say), `fn` is computed as Lean computes it, as it is when sharing is off. So it is where
++the realization fails: it runs under the `maxRecDepth` of the options the imports were read with (512 by default)
++and Lean's default `maxHeartbeats` (200000), counted from its own start, and a file that raises them computes in
++the run a `FunInfo` that Lean finds and the realization does not (B252). Inlined, so that `getFunInfoAux` does not
++build `k` as a closure on every query, hits included. -/
++@[inline] private def canonFunInfo (fn : Expr) (c : Name) (ls : List Level) (maxArgs? : Option Nat)
++    (k : Expr → MetaM FunInfo) : MetaM FunInfo := do
++  unless funInfoSharingEnabled && (← realizedAsHere c) do
++    return ← k fn
++  let ls ← canonLevels ls
++  let canonFn := mkConst c ls
++  let key ← mkInfoCacheKey canonFn maxArgs?
++  if let some finfo := (← get).cache.funInfo.find? key then return finfo
++  let some finfo ← realizedFunInfo? c ls maxArgs? (k canonFn) | k fn
++  modify fun s => { s with cache := { s.cache with funInfo := s.cache.funInfo.insert key finfo } }
++  return finfo
++
++/-- Lean's lookup, by the function itself. A hit costs what it costs in Lean (B198), and so does a miss on a
++function without universe metavariables, which takes Lean's path, keys included: naming the universes of
++every miss by position and keeping its answer under a second key as well cost a first query at universe
++parameters 6 heartbeats per universe and 8 more than Lean's, and any other first query 1 or 2 more (B208).
++Only a constant with universe metavariables, whose `FunInfo` Lean computes in the run, takes
++`canonFunInfo`. -/
++@[inline] private def checkFunInfoCache (fn : Expr) (maxArgs? : Option Nat) (k : Expr → MetaM FunInfo) : MetaM FunInfo := do
    let key ← mkInfoCacheKey fn maxArgs?
    match (← get).cache.funInfo.find? key with
-@@ -30,59 +80,59 @@ deriving BEq, Hashable, TypeName
+   | some finfo => return finfo
+@@ -30,17 +267,20 @@ deriving BEq, Hashable, TypeName
          -- as well.
          if ls.any (·.hasMVar) then
            -- However, if any level mvars are present, other threads should not be able to encounter
 -          -- the same `fn` and sharing would just waste time.
-+          -- the same `fn` and sharing would just waste time. (`canonFn` leaves none when sharing.)
-           k
-+        else if funInfoSharingEnabled then
-+          sharedFunInfo c ls maxArgs? (realizeValue c { c, ls, maxArgs? : FunInfoEnvCacheKey } k)
+-          k
++          -- the same `fn` and sharing would just waste time. (Leaner shares `c` with its universes named
++          -- by position instead.)
++          canonFunInfo fn c ls maxArgs? k
          else
-           realizeValue c { c, ls, maxArgs? : FunInfoEnvCacheKey } k
-       | _ => k
+-          realizeValue c { c, ls, maxArgs? : FunInfoEnvCacheKey } k
+-      | _ => k
++          realizeValue c { c, ls, maxArgs? : FunInfoEnvCacheKey } (k fn)
++      | _ => k fn
      modify fun s => { s with cache := { s.cache with funInfo := s.cache.funInfo.insert key finfo } }
      return finfo
  
--@[inline] private def whenHasVar {α} (e : Expr) (deps : α) (k : α → α) : α :=
--  if e.hasFVar then k deps else deps
--
--private def collectDeps (fvars : Array Expr) (e : Expr) : Array Nat :=
--  let rec visit (e : Expr) (deps : Array Nat) : Array Nat :=
--    match e with
--    | .app f a         => whenHasVar e deps (visit a ∘ visit f)
--    | .forallE _ d b _ => whenHasVar e deps (visit b ∘ visit d)
--    | .lam _ d b _     => whenHasVar e deps (visit b ∘ visit d)
--    | .letE _ t v b _  => whenHasVar e deps (visit b ∘ visit v ∘ visit t)
--    | .proj _ _ e      => visit e deps
--    | .mdata _ e       => visit e deps
--    | .fvar ..         =>
--      match fvars.idxOf? e with
--      | none   => deps
--      | some i => if deps.contains i then deps else deps.push i
--    | _ => deps
--  let deps := visit e #[]
--  deps.qsort (fun i j => i < j)
-+private def indexFVars (fvars : Array Expr) : Std.HashMap FVarId Nat := Id.run do
-+  let mut indices : Std.HashMap FVarId Nat := {}
-+  for h : i in [:fvars.size] do
-+    indices := indices.insert fvars[i].fvarId! i
-+  return indices
+ @[inline] private def whenHasVar {α} (e : Expr) (deps : α) (k : α → α) : α :=
+   if e.hasFVar then k deps else deps
+ 
++/-- The indices of the parameters `fvars` that `e` mentions, in increasing order: Lean's traversal, which visits a
++term once per path through it. -/
+ private def collectDeps (fvars : Array Expr) (e : Expr) : Array Nat :=
+   let rec visit (e : Expr) (deps : Array Nat) : Array Nat :=
+     match e with
+@@ -58,22 +298,46 @@ private def collectDeps (fvars : Array Expr) (e : Expr) : Array Nat :=
+   let deps := visit e #[]
+   deps.qsort (fun i j => i < j)
+ 
++/-- How many visits of `collectDeps.visit` on `e` are left of `budget`, 0 once it runs out. Allocates nothing. -/
++private partial def visitsLeft (e : Expr) (budget : Nat) : Nat :=
++  if budget == 0 then 0 else
++  match e with
++  | .app f a         => if e.hasFVar then visitsLeft a (visitsLeft f (budget - 1)) else budget - 1
++  | .forallE _ d b _ => if e.hasFVar then visitsLeft b (visitsLeft d (budget - 1)) else budget - 1
++  | .lam _ d b _     => if e.hasFVar then visitsLeft b (visitsLeft d (budget - 1)) else budget - 1
++  | .letE _ t v b _  => if e.hasFVar then visitsLeft b (visitsLeft v (visitsLeft t (budget - 1))) else budget - 1
++  | .proj _ _ e      => visitsLeft e (budget - 1)
++  | .mdata _ e       => visitsLeft e (budget - 1)
++  | _                => budget - 1
 +
-+@[inline] private def findParamIndex (fvars : Array Expr)
-+    (indices : Thunk (Std.HashMap FVarId Nat)) (fvarId : FVarId) : Option Nat :=
-+  if fvars.size <= 8 then fvars.idxOf? (mkFVar fvarId) else indices.get[fvarId]?
-+
-+private def collectDeps (fvars : Array Expr) (indices : Thunk (Std.HashMap FVarId Nat))
-+    (e : Expr) : Array Nat := Id.run do
-+  if !e.hasFVar then return #[]
-+  if let .fvar fvarId := e then
-+    return match findParamIndex fvars indices fvarId with
-+      | some i => #[i]
-+      | none => #[]
++/-- `collectDeps` by the free variables of `e`, each read once. -/
++private def collectDepsOnce (fvars : Array Expr) (e : Expr) : BaseIO (Array Nat) := do
 +  let used := collectFVars {} e
 +  let mut deps := #[]
 +  for fvarId in used.fvarIds do
-+    if let some i := findParamIndex fvars indices fvarId then
++    if let some i := fvars.idxOf? (mkFVar fvarId) then
 +      deps := deps.push i
 +  return deps.qsort (· < ·)
- 
++
++/-- `collectDeps`, as Lean computes it and charges it, on a term that its traversal visits at most 4096 times. A term
++whose subterms are shared is visited once per path, exponentially often in how deeply the sharing nests (65,654
++heartbeats for a 16-fold nest of `Nat.add` in Lean, funInfoDependencies.lean), so beyond that budget each free variable
++is read once instead (`collectDepsOnce`), outside the heartbeat count, which then counts less than Lean's. Counting
++the visits first allocates nothing, so the cost of the common case is Lean's (B273). -/
++@[inline] private def collectDepsCounted (fvars : Array Expr) (e : Expr) : MetaM (Array Nat) :=
++  if visitsLeft e 4096 != 0 then
++    return collectDeps fvars e
++  else
++    withoutHeartbeatsIO (collectDepsOnce fvars e)
++
  /-- Update `hasFwdDeps` fields using new `backDeps` -/
  private def updateHasFwdDeps (pinfo : Array ParamInfo) (backDeps : Array Nat) : Array ParamInfo :=
 -  if backDeps.size == 0 then
@@ -786,40 +1060,36 @@ index 44ee46c..4d3c5f0 100644
 -        { info with hasFwdDeps := true }
 -      else
 -        info
--
--private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
 +  backDeps.foldl (init := pinfo) fun pinfo i =>
 +    pinfo.modify i fun info =>
 +      if info.hasFwdDeps then info else { info with hasFwdDeps := true }
-+
-+private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo := do
-+  let fn ← canonFn fn
-   checkFunInfoCache fn maxArgs? do
+ 
+ private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
+-  checkFunInfoCache fn maxArgs? do
++  checkFunInfoCache fn maxArgs? fun fn => do
      let fnType ← inferType fn
      withAtLeastTransparency TransparencyMode.default do
        forallBoundedTelescope fnType maxArgs? fun fvars type => do
-         let mut paramInfo := #[]
-+        let fvarIndices := Thunk.mk fun _ => indexFVars fvars
-         let mut higherOrderOutParams : FVarIdSet := {}
+@@ -82,7 +346,7 @@ private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
          for h : i in *...fvars.size do
            let fvar := fvars[i]
            let decl ← getFVarLocalDecl fvar
 -          let backDeps := collectDeps fvars decl.type
-+          let backDeps := collectDeps fvars fvarIndices decl.type
++          let backDeps ← collectDepsCounted fvars decl.type
            let dependsOnHigherOrderOutParam :=
              !higherOrderOutParams.isEmpty
              && Option.isSome (decl.type.find? fun e => e.isFVar && higherOrderOutParams.contains e.fvarId!)
-@@ -130,7 +180,7 @@ private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
+@@ -130,7 +394,7 @@ private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
                        if (← whnf (← inferType arg)).isForall then
                          paramInfo := paramInfo.modify idx fun info => { info with higherOrderOutParam := true }
                          higherOrderOutParams := higherOrderOutParams.insert arg.fvarId!
 -        let resultDeps := collectDeps fvars type
-+        let resultDeps := collectDeps fvars fvarIndices type
++        let resultDeps ← collectDepsCounted fvars type
          paramInfo := updateHasFwdDeps paramInfo resultDeps
          return { resultDeps, paramInfo }
  
 diff --git a/src/Lean/Meta/GetUnfoldableConst.lean b/src/Lean/Meta/GetUnfoldableConst.lean
-index 830ee45..5a7aeb2 100644
+index 830ee45..9bb2474 100644
 --- a/src/Lean/Meta/GetUnfoldableConst.lean
 +++ b/src/Lean/Meta/GetUnfoldableConst.lean
 @@ -2,6 +2,7 @@
@@ -830,7 +1100,7 @@ index 830ee45..5a7aeb2 100644
  -/
  module
  prelude
-@@ -67,6 +68,35 @@ def canUnfold (info : ConstantInfo) : MetaM Bool := do
+@@ -67,6 +68,48 @@ def canUnfold (info : ConstantInfo) : MetaM Bool := do
      | .default => canUnfoldDefault cfg info
      | .atMatcher => canUnfoldAtMatcher cfg info
  
@@ -844,21 +1114,34 @@ index 830ee45..5a7aeb2 100644
 +/-- What `getUnfoldableConst?` answered for this constant in this very environment under this setting, wrapped in
 +`some`, if the thread remembers it. `whnf` and the unifier ask for the constant at the head of every term they
 +look at, and an answer takes a search of the environment, of its asynchronous constants and of the reducibility
-+attributes. -/
++attributes. An answer found is charged the heartbeats kept with it (as a recorded charge, `Lean.Turbo.charge`): what
++finding it took, less a result object that the caller allocates in place of the search's (`rememberUnfoldable`), so
++that a repeat costs what `lean`'s search does. -/
 +@[extern "lean_turbo_unfoldable_find"]
 +private opaque unfoldableFind (constName : @& Name) (env : @& Environment) (setting : UInt64) :
 +    BaseIO (Option (Option ConstantInfo))
 +
 +@[extern "lean_turbo_unfoldable_store"]
 +private opaque unfoldableStore (constName : @& Name) (env : @& Environment) (setting : UInt64)
-+    (answer : @& Option ConstantInfo) : BaseIO Bool
++    (answer : @& Option ConstantInfo) (work : UInt64) : BaseIO Bool
++
++/-- Keeps `answer`, found for `declName` from the count `start` until now, without charging for keeping it: the store
++allocates the `some` it keeps it in, and in `BaseIO`, nothing is allocated after the counter is restored. With
++`resultReplaced`, a repeat allocates a result of its own in place of one that the search allocated, so it is charged one
++heartbeat less than the search took. -/
++private def rememberUnfoldable (declName : Name) (env : Environment) (setting : UInt64) (answer : Option ConstantInfo)
++    (start : Nat) (resultReplaced : Bool) : BaseIO Unit := do
++  let done ← IO.getNumHeartbeats
++  let work := done - start
++  discard <| unfoldableStore declName env setting answer (if resultReplaced then work - 1 else work).toUInt64
++  IO.setNumHeartbeats done
 +
 +/-- What an answer of `getUnfoldableConst?` depends on besides the constant and the environment: the transparency
 +and which of the two predicates decides. Zero if the answer is not to be remembered: outside a checked run, or
 +where the caller supplies the predicate. -/
 +@[inline] private def unfoldableSetting : MetaM UInt64 := do
 +  -- The memo's natives are read only in checked runs: the bootstrap compiler interprets this function.
-+  unless (← getOptions).get `synthInstance.sharedScope (0 : Nat) != 0 do return 0
++  unless (← getOptions).natNeZero `synthInstance.sharedScope do return 0
 +  let ctx ← read
 +  if ctx.hasCustomCanUnfoldPredicate then return 0
 +  return (1 : UInt64) + ctx.unfoldableSettingBits
@@ -866,7 +1149,7 @@ index 830ee45..5a7aeb2 100644
  /--
  Look up a constant name, returning the `ConstantInfo`
  if it is a def/theorem that should be unfolded at the current reducibility settings,
-@@ -76,11 +106,30 @@ This is part of the implementation of `whnf`.
+@@ -76,11 +119,33 @@ This is part of the implementation of `whnf`.
  External users wanting to look up names should be using `Lean.getConstInfo`.
  -/
  def getUnfoldableConst? (constName : Name) : MetaM (Option ConstantInfo) := do
@@ -878,9 +1161,11 @@ index 830ee45..5a7aeb2 100644
 +  let setting ← unfoldableSetting
 +  if setting == 0 then return ← getUnfoldableConstCore? constName
 +  let env ← getEnv
++  -- A repeat returns a result object of its own, where the search returned its own (`resultReplaced`).
 +  if let some answer ← unfoldableFind constName env setting then return answer
++  let start ← IO.getNumHeartbeats
 +  let answer ← getUnfoldableConstCore? constName
-+  discard <| unfoldableStore constName env setting answer
++  rememberUnfoldable constName env setting answer start (resultReplaced := true)
 +  return answer
 +
 +/-- The setting under which the memo keeps the smart unfolding definition of a constant. The settings of
@@ -894,182 +1179,17 @@ index 830ee45..5a7aeb2 100644
 +    MetaM (Option ConstantInfo) := do
 +  let env ← getEnv
 +  -- The memo's natives are read only in checked runs: the bootstrap compiler interprets this function.
-+  unless (← getOptions).get `synthInstance.sharedScope (0 : Nat) != 0 do return find env
++  unless (← getOptions).natNeZero `synthInstance.sharedScope do return find env
 +  if let some answer ← unfoldableFind declName env lookup then return answer
++  let start ← IO.getNumHeartbeats
 +  let answer := find env
-+  discard <| unfoldableStore declName env lookup answer
++  rememberUnfoldable declName env lookup answer start (resultReplaced := false)
 +  return answer
  
  /--
  As with `getUnfoldableConst?` but return `none` instead of failing if the constant is not found.
-diff --git a/src/Lean/Meta/InferType.lean b/src/Lean/Meta/InferType.lean
-index 0e3d57a..b276362 100644
---- a/src/Lean/Meta/InferType.lean
-+++ b/src/Lean/Meta/InferType.lean
-@@ -2,6 +2,7 @@
- Copyright (c) 2019 Microsoft Corporation. All rights reserved.
- Released under Apache 2.0 license as described in the file LICENSE.
- Authors: Leonardo de Moura
-+Modified by Uncharted Intelligence for Leaner (see NOTICE).
- -/
- module
- 
-@@ -125,6 +126,25 @@ private def inferConstType (c : Name) (us : List Level) : MetaM Expr := do
-   else
-     throwIncorrectNumberOfLevels c us
- 
-+/-- A substitution of universe parameters, applied on demand: the quick predicates below inspect only
-+the sorts and the conclusion of a constant's type, so instantiating all of it is wasted work. -/
-+private structure LevelSubst where
-+  ps : List Name := []
-+  us : List Level := []
-+
-+private def LevelSubst.level (s : LevelSubst) (u : Level) : Level :=
-+  if s.ps.isEmpty then u else u.instantiateParams s.ps s.us
-+
-+private def LevelSubst.expr (s : LevelSubst) (e : Expr) : Expr :=
-+  e.instantiateLevelParams s.ps s.us
-+
-+/-- The type of `c` at the levels `us`, as `inferConstType` returns it, but with the substitution
-+still to be applied. -/
-+private def constTypeSubst (c : Name) (us : List Level) : MetaM (Expr × LevelSubst) := do
-+  let cinfo ← getConstVal c
-+  unless cinfo.levelParams.length == us.length do throwIncorrectNumberOfLevels c us
-+  return (cinfo.type, { ps := cinfo.levelParams, us })
-+
- private def inferProjType (structName : Name) (idx : Nat) (e : Expr) : MetaM Expr := do
-   let structType ← inferType e
-   let structType ← whnf structType
-@@ -272,12 +292,12 @@ if `type` is of the form `A_1 → ... → A_n → Prop`.
- 
- Remark: `type` can be a dependent arrow.
- -/
--private partial def isArrowProp : Expr → Nat → MetaM LBool
--  | .sort u,          0   => return isAlwaysZero (← instantiateLevelMVars u) |>.toLBool
-+private partial def isArrowProp (s : LevelSubst) : Expr → Nat → MetaM LBool
-+  | .sort u,          0   => return isAlwaysZero (← instantiateLevelMVars (s.level u)) |>.toLBool
-   | .forallE ..,      0   => return LBool.false
--  | .forallE _ _ b _, n+1 => isArrowProp b n
--  | .letE _ _ _ b _,  n   => isArrowProp b n
--  | .mdata _ e,       n   => isArrowProp e n
-+  | .forallE _ _ b _, n+1 => isArrowProp s b n
-+  | .letE _ _ _ b _,  n   => isArrowProp s b n
-+  | .mdata _ e,       n   => isArrowProp s e n
-   | _,                _   => return LBool.undef
- 
- /--
-@@ -285,9 +305,9 @@ private partial def isArrowProp : Expr → Nat → MetaM LBool
- if `f` applied to `n` arguments is a proposition.
- -/
- private partial def isPropQuickApp : Expr → Nat → MetaM LBool
--  | .const c lvls,   arity   => do let constType ← inferConstType c lvls; isArrowProp constType arity
--  | .fvar fvarId,    arity   => do let fvarType  ← inferFVarType fvarId;  isArrowProp fvarType arity
--  | .mvar mvarId,    arity   => do let mvarType  ← inferMVarType mvarId;  isArrowProp mvarType arity
-+  | .const c lvls,   arity   => do let (constType, s) ← constTypeSubst c lvls; isArrowProp s constType arity
-+  | .fvar fvarId,    arity   => do let fvarType  ← inferFVarType fvarId;  isArrowProp {} fvarType arity
-+  | .mvar mvarId,    arity   => do let mvarType  ← inferMVarType mvarId;  isArrowProp {} mvarType arity
-   | .app f ..,       arity   => isPropQuickApp f (arity+1)
-   | .mdata _ e,      arity   => isPropQuickApp e arity
-   | .letE _ _ _ b _, arity   => isPropQuickApp b arity
-@@ -308,9 +328,9 @@ partial def isPropQuick : Expr → MetaM LBool
-   | .proj ..          => return LBool.undef
-   | .forallE _ _ b _  => isPropQuick b
-   | .mdata _ e        => isPropQuick e
--  | .const c lvls     => do let constType ← inferConstType c lvls; isArrowProp constType 0
--  | .fvar fvarId      => do let fvarType  ← inferFVarType fvarId;  isArrowProp fvarType 0
--  | .mvar mvarId      => do let mvarType  ← inferMVarType mvarId;  isArrowProp mvarType 0
-+  | .const c lvls     => do let (constType, s) ← constTypeSubst c lvls; isArrowProp s constType 0
-+  | .fvar fvarId      => do let fvarType  ← inferFVarType fvarId;  isArrowProp {} fvarType 0
-+  | .mvar mvarId      => do let mvarType  ← inferMVarType mvarId;  isArrowProp {} mvarType 0
-   | .app f ..         => isPropQuickApp f 1
- 
- /--
-@@ -378,12 +398,12 @@ term `1 + 1` is a proof. The function `isArrowProposition type 6` is invoked whe
- It is the type of `HAdd.hAdd`.
- Note that the resulting type is a de Bruijn variable.
- -/
--private def isArrowProposition' : Expr → Nat → MetaM ArrowPropResult
--  | .forallE _ t b _, n+1 => return processResult (← isArrowProposition' b n) t
--  | .letE _ t _ b _,  n   => return processResult (← isArrowProposition' b n) t
--  | .mdata _ e,       n   => isArrowProposition' e n
-+private def isArrowProposition' (s : LevelSubst) : Expr → Nat → MetaM ArrowPropResult
-+  | .forallE _ t b _, n+1 => return processResult (← isArrowProposition' s b n) t
-+  | .letE _ t _ b _,  n   => return processResult (← isArrowProposition' s b n) t
-+  | .mdata _ e,       n   => isArrowProposition' s e n
-   | .bvar idx,        0   => return .bvar idx
--  | type,             0   => return toArrowPropResult (← isPropQuick type)
-+  | type,             0   => return toArrowPropResult (← isPropQuick (s.expr type))
-   | _,                _   => return .undef
- where
-   /-- Auxiliary function for processing the result for the binders `forallE` and `letE`. -/
-@@ -395,7 +415,9 @@ where
- 
-   /-- Returns `.true` if `e` is `Prop`, `.false` if it is `Type _`, and `.undef` otherwise. -/
-   checkProp : (e : Expr) → ArrowPropResult
--    | .sort u => if u.isNeverZero then .false else if u.isZero then .true else .undef
-+    | .sort u =>
-+      let u := s.level u
-+      if u.isNeverZero then .false else if u.isZero then .true else .undef
-     /- `outParam` is used in many polymorphic functions in Lean. -/
-     | .app (.const ``outParam _) a => checkProp a
-     | _ => .undef
-@@ -406,8 +428,8 @@ if `type` is of the form `A_1 → ... → A_n → B`, where `B` is a proposition
- 
- Remark: `type` can be a dependent arrow.
- -/
--private def isArrowProposition (e : Expr) (n : Nat) : MetaM LBool :=
--  return (← isArrowProposition' e n).toLBool
-+private def isArrowProposition (s : LevelSubst) (e : Expr) (n : Nat) : MetaM LBool :=
-+  return (← isArrowProposition' s e n).toLBool
- 
- mutual
- /--
-@@ -415,9 +437,9 @@ mutual
- `n` arguments is a proof.
- -/
- private partial def isProofQuickApp : Expr → Nat → MetaM LBool
--  | .const c lvls,   arity   => do let constType ← inferConstType c lvls; isArrowProposition constType arity
--  | .fvar fvarId,    arity   => do let fvarType  ← inferFVarType fvarId;  isArrowProposition fvarType arity
--  | .mvar mvarId,    arity   => do let mvarType  ← inferMVarType mvarId;  isArrowProposition mvarType arity
-+  | .const c lvls,   arity   => do let (constType, s) ← constTypeSubst c lvls; isArrowProposition s constType arity
-+  | .fvar fvarId,    arity   => do let fvarType  ← inferFVarType fvarId;  isArrowProposition {} fvarType arity
-+  | .mvar mvarId,    arity   => do let mvarType  ← inferMVarType mvarId;  isArrowProposition {} mvarType arity
-   | .app f _,        arity   => isProofQuickApp f (arity+1)
-   | .mdata _ e,      arity   => isProofQuickApp e arity
-   | .letE _ _ _ b _, arity   => isProofQuickApp b arity
-@@ -437,9 +459,9 @@ partial def isProofQuick : Expr → MetaM LBool
-   | .proj ..          => return LBool.undef
-   | .forallE ..       => return LBool.false
-   | .mdata _ e        => isProofQuick e
--  | .const c lvls     => do let constType ← inferConstType c lvls; isArrowProposition constType 0
--  | .fvar fvarId      => do let fvarType  ← inferFVarType fvarId;  isArrowProposition fvarType 0
--  | .mvar mvarId      => do let mvarType  ← inferMVarType mvarId;  isArrowProposition mvarType 0
-+  | .const c lvls     => do let (constType, s) ← constTypeSubst c lvls; isArrowProposition s constType 0
-+  | .fvar fvarId      => do let fvarType  ← inferFVarType fvarId;  isArrowProposition {} fvarType 0
-+  | .mvar mvarId      => do let mvarType  ← inferMVarType mvarId;  isArrowProposition {} mvarType 0
-   | .app f ..         => isProofQuickApp f 1
- 
- end
-@@ -469,7 +491,7 @@ private partial def isArrowType : Expr → Nat → MetaM LBool
- `n` arguments is a type.
- -/
- private partial def isTypeQuickApp : Expr → Nat → MetaM LBool
--  | .const c lvls,   arity   => do let constType ← inferConstType c lvls; isArrowType constType arity
-+  | .const c lvls,   arity   => do let (constType, _) ← constTypeSubst c lvls; isArrowType constType arity
-   | .fvar fvarId,    arity   => do let fvarType  ← inferFVarType fvarId;  isArrowType fvarType arity
-   | .mvar mvarId,    arity   => do let mvarType  ← inferMVarType mvarId;  isArrowType mvarType arity
-   | .app f _,        arity   => isTypeQuickApp f (arity+1)
-@@ -491,7 +513,7 @@ partial def isTypeQuick : Expr → MetaM LBool
-   | .proj ..          => return LBool.undef
-   | .forallE ..       => return LBool.true
-   | .mdata _ e        => isTypeQuick e
--  | .const c lvls     => do let constType ← inferConstType c lvls; isArrowType constType 0
-+  | .const c lvls     => do let (constType, _) ← constTypeSubst c lvls; isArrowType constType 0
-   | .fvar fvarId      => do let fvarType  ← inferFVarType fvarId;  isArrowType fvarType 0
-   | .mvar mvarId      => do let mvarType  ← inferMVarType mvarId;  isArrowType mvarType 0
-   | .app f ..         => isTypeQuickApp f 1
 diff --git a/src/Lean/Meta/SynthInstance.lean b/src/Lean/Meta/SynthInstance.lean
-index 6a03f99..713b6a0 100644
+index 6a03f99..3bdd032 100644
 --- a/src/Lean/Meta/SynthInstance.lean
 +++ b/src/Lean/Meta/SynthInstance.lean
 @@ -4,15 +4,22 @@ Released under Apache 2.0 license as described in the file LICENSE.
@@ -1108,7 +1228,7 @@ index 6a03f99..713b6a0 100644
  register_builtin_option backward.synthInstance.canonInstances : Bool := {
    defValue := true
    descr := "use optimization that relies on 'morally canonical' instances during type class resolution"
-@@ -191,6 +204,23 @@ structure State where
+@@ -191,6 +204,51 @@ structure State where
  
  abbrev SynthM := ReaderT Context $ StateRefT State MetaM
  
@@ -1126,13 +1246,41 @@ index 6a03f99..713b6a0 100644
 +  unsharedKeys : Std.HashSet Expr              := {}
 +  /-- The keys whose search read its `synthPending` depth. -/
 +  depthKeys    : Std.HashSet Expr              := {}
++  /-- For each key, the heartbeats of the steps of its search (`noteReads`) and of making its generator
++  (`newSubgoalCore`), from which a run that uses its outcome is charged (`sharedCost`). -/
++  keyHeartbeats : Std.HashMap Expr Nat         := {}
++  /-- The heartbeats counted so far for keys other than that of the step under way, and charged for
++  outcomes of earlier searches, which the step does not count as its own. -/
++  attributed   : Nat                           := 0
++  /-- The costs of the outcomes of earlier searches the search used: under the key they answered, and
++  under the key whose step ran into a subgoal they failed. What a run that uses this search's outcomes
++  is charged takes them in (`sharedCost`). -/
++  external     : Std.HashMap Expr (Array SharedCost) := {}
++  /-- The keys answered by an outcome of an earlier search, whose cost is that outcome's. -/
++  answered     : Std.HashSet Expr              := {}
++  /-- The heartbeats the run was charged for the outcomes of earlier searches during this one. -/
++  charged      : Nat                           := 0
++  /-- The problems without metavariables (`SharedCost` identities) this search searched itself or was charged
++  for. Lean's table derives each problem once per search, so an outcome of an earlier search that depended on one
++  of them is not charged for it again in this search (`chargeFor`); a new search starts with none, as Lean's starts
++  with an empty table. -/
++  chargedIds   : Std.HashSet Nat               := {}
++  /-- For each subgoal whose key has no metavariables, how its type was made when it was posed (`subgoalShape`):
++  its outcome serves only subgoals made alike (`shareOutcomes`, `rememberFailedSubgoals`). -/
++  keyShapes    : Std.HashMap Expr UInt64       := {}
 +
 +private abbrev SynthShareM := ReaderT (Option (IO.Ref SharingState)) SynthM
++
++/-- A shared search's new sharing state, in its `some`. Not inlined, so that the `some` is made inside the call, within
++the uncharged window around it: inlined, the compilers of v4.33 and v4.34 made it after the window had set the count
++back, which charged every search with a shared scope one heartbeat more than a search without (B309). -/
++@[noinline] private def newSharingState : BaseIO (Option (IO.Ref SharingState)) :=
++  some <$> IO.mkRef {}
 +
  def checkSystem : SynthM Unit := do
    Core.checkInterrupted
    Core.checkMaxHeartbeatsCore "typeclass" `synthInstance.maxHeartbeats (← read).maxHeartbeats
-@@ -198,8 +228,24 @@ def checkSystem : SynthM Unit := do
+@@ -198,8 +256,24 @@ def checkSystem : SynthM Unit := do
  instance : Inhabited (SynthM α) where
    default := fun _ _ => default
  
@@ -1159,7 +1307,7 @@ index 6a03f99..713b6a0 100644
    -- We must retrieve `localInstances` before we use `forallTelescopeReducing` because it will update the set of local instances
    let localInstances ← getLocalInstances
    forallTelescopeReducing type fun _ type => do
-@@ -209,23 +255,19 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
+@@ -209,23 +283,19 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
      | some className =>
        let globalInstances ← getGlobalInstancesIndex
        let result ← globalInstances.getUnify type
@@ -1187,17 +1335,17 @@ index 6a03f99..713b6a0 100644
          | _ => panic! "global instance is not a constant"
        for linst in localInstances do
          if linst.className == className then
-@@ -238,37 +280,117 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
+@@ -238,37 +308,260 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
              return order
            result := result.push { val := linst.fvar, synthOrder }
        trace[Meta.synthInstance.instances] result.map (·.val)
 -      return result
 +      return (className, result)
-+
-+private def getInstancesCore (type : Expr) (instantiateUniverses : Bool) : MetaM (Array Instance) :=
-+  (·.2) <$> getInstancesWithClass type instantiateUniverses
  
 -def mkGeneratorNode? (key mvar : Expr) : MetaM (Option GeneratorNode) := do
++private def getInstancesCore (type : Expr) (instantiateUniverses : Bool) : MetaM (Array Instance) :=
++  (·.2) <$> getInstancesWithClass type instantiateUniverses
++
 +/-- Return global and local instances that may unify with `type`, with fresh universes. -/
 +def getInstances (type : Expr) : MetaM (Array Instance) :=
 +  getInstancesCore type true
@@ -1207,7 +1355,10 @@ index 6a03f99..713b6a0 100644
    let mvarType  ← inferType mvar
    let mvarType  ← instantiateMVars mvarType
 -  let instances ← getInstances mvarType
-+  let (className, instances) ← getInstancesWithClass mvarType false
++  -- Lean gives every candidate fresh universe metavariables here, which the instances' trace prints and which
++  -- numbers the metavariables after them; Leaner gives them only to the candidate it tries (`generateCore`), except
++  -- while a trace is on (B263).
++  let (className, instances) ← getInstancesWithClass mvarType (← getOptions).hasTrace
    if instances.isEmpty then
 -    return none
 +    return (className, none)
@@ -1231,20 +1382,20 @@ index 6a03f99..713b6a0 100644
 +inductive KnownOutcome where
 +  | unknown
 +  /-- It has no instance. `classes?` lists the classes the search for it read the local instances
-+  of; `none` when it may have read them all. -/
-+  | failed (classes? : Option (Array Name))
-+  /-- `answer` answers it; its search read the local instances of `classes`. -/
-+  | answer (answer : Answer) (classes : Array Name)
++  of; `none` when it may have read them all. The run is to be charged `charged` heartbeats for it, of
++  its `cost` (`newSubgoalCore` charges them). -/
++  | failed (classes? : Option (Array Name)) (cost : SharedCost) (charged : Nat)
++  /-- `answer` answers it; its search read the local instances of `classes`. The run is to be charged
++  `charged` heartbeats for it, of its `cost` (`newSubgoalCore` charges them). -/
++  | answer (answer : Answer) (classes : Array Name) (cost : SharedCost) (charged : Nat)
 +  deriving Inhabited
- 
--/--
--  Create a new generator node for `mvar` and add `waiter` as its waiter.
--  `key` must be `mkTableKey mctx mvarType`. -/
--def newSubgoal (mctx : MetavarContext) (key : Expr) (mvar : Expr) (waiter : Waiter) : SynthM Unit :=
-+/-- What earlier searches found for a subgoal (see `knownOutcome?`). The argument after the key tells
-+whether the subgoal's type has no metavariables. Set by the caching layer, defined after the search. -/
-+builtin_initialize knownOutcomeRef : IO.Ref (Expr → Bool → Nat → MetaM KnownOutcome) ←
-+  IO.mkRef fun _ _ _ => pure .unknown
++
++/-- What earlier searches found for a subgoal (see `knownOutcome?`), for the search with sharing state
++the first argument. The arguments after the key tell whether the subgoal's type has no metavariables, and how it is
++made of them (`subgoalShape`). Set by the caching layer, defined after the search. -/
++private builtin_initialize knownOutcomeRef :
++    IO.Ref (IO.Ref SharingState → Expr → Bool → UInt64 → Nat → MetaM KnownOutcome) ←
++  IO.mkRef fun _ _ _ _ _ => pure .unknown
 +
 +private builtin_initialize emptyInstanceGoalsEnabled : Bool ←
 +  return (← IO.getEnv "LEANER_DISABLE_EMPTY_INSTANCE_GOALS") != some "1"
@@ -1258,12 +1409,121 @@ index 6a03f99..713b6a0 100644
 +      | .consumerNode cNode => s.resumeStack.push (cNode, answer)
 +      | .root => s.resumeStack }
 +
++/-- `ss`, noting on `key` that its search read the local instances of `classes?` (see `SharingState.keyClasses`). -/
++private def SharingState.noteRead (ss : SharingState) (key : Expr) (classes? : Option (Array Name)) : SharingState :=
++  match classes? with
++  | some classes => { ss with keyClasses := ss.keyClasses.insert key (ss.keyClasses.getD key #[] ++ classes) }
++  | none => { ss with unsharedKeys := ss.unsharedKeys.insert key }
++
 +/-- Notes on `key` that its search read the local instances of `classes?` (see `SharingState.keyClasses`). -/
 +private def noteRead (key : Expr) (classes? : Option (Array Name)) : SynthShareM Unit := do
 +  let some ref ← read | return
-+  ref.modify fun ss => match classes? with
-+    | some classes => { ss with keyClasses := ss.keyClasses.insert key (ss.keyClasses.getD key #[] ++ classes) }
-+    | none => { ss with unsharedKeys := ss.unsharedKeys.insert key }
++  withoutHeartbeatsIO <| ref.modify (·.noteRead key classes?)
++
++/-- Notes on `key` that its search read the local instances of `className`. Only a shared search makes the note,
++uncharged: a search without a shared scope does not allocate it either. -/
++private def noteReadClass (key : Expr) (className : Name) : SynthShareM Unit := do
++  let some ref ← read | return
++  withoutHeartbeatsIO <| ref.modify (·.noteRead key (some #[className]))
++
++/-- Whether the type of the subgoal `mvar` has no metavariables once instantiated in `mctx`. The instantiation is not
++kept, as `instantiateMVars` would keep it in the context: later steps would find it done, which they do not in a search
++that does not ask. `false` when `mvar` is not a metavariable declared in `mctx`, so that the subgoal is answered by no
++earlier search's answer (`knownOutcome?`). -/
++private def closedSubgoal (mctx : MetavarContext) (mvar : Expr) : Bool :=
++  match mvar with
++  | .mvar mvarId => match mctx.findDecl? mvarId with
++    | some decl => !(instantiateMVarsCore mctx decl.type).1.hasMVar
++    | none => false
++  | _ => false
++
++/-- What `subgoalShape` keeps while it walks a type: the nodes it may still read, and the metavariables and
++universe metavariables it met, numbered in the order met. -/
++private structure ShapeState where
++  fuel   : Nat
++  mvars  : Std.HashMap MVarId Nat := {}
++  levels : Std.HashMap LMVarId Nat := {}
++
++private abbrev ShapeM := ReaderT MetavarContext (StateM ShapeState)
++
++/-- Spends one node of `ShapeState.fuel`; `false` once none is left. -/
++private def ShapeM.tick : ShapeM Bool :=
++  modifyGet fun s => if s.fuel == 0 then (false, s) else (true, { s with fuel := s.fuel - 1 })
++
++private partial def levelShape (l : Level) : ShapeM UInt64 := do
++  if !l.hasMVar then return 3
++  unless ← ShapeM.tick do return 5
++  match l with
++  | .succ l => return mixHash 7 (← levelShape l)
++  | .max a b => return mixHash 11 (mixHash (← levelShape a) (← levelShape b))
++  | .imax a b => return mixHash 13 (mixHash (← levelShape a) (← levelShape b))
++  | .mvar id =>
++    if let some i := (← get).levels[id]? then return mixHash 17 (hash i)
++    modify fun s => { s with levels := s.levels.insert id s.levels.size }
++    match (← read).lAssignment.find? id with
++    | some v => return mixHash 19 (← levelShape v)
++    | none => return 23
++  | _ => return 3
++
++private partial def exprShape (e : Expr) : ShapeM UInt64 := do
++  if !e.hasMVar then return 29
++  unless ← ShapeM.tick do return 31
++  match e with
++  | .mvar id =>
++    if let some i := (← get).mvars[id]? then return mixHash 37 (hash i)
++    modify fun s => { s with mvars := s.mvars.insert id s.mvars.size }
++    let mctx ← read
++    if let some v := mctx.eAssignment.find? id then return mixHash 41 (← exprShape v)
++    if let some d := mctx.dAssignment.find? id then
++      return mixHash 43 (mixHash (hash d.fvars.size) (← exprShape (.mvar d.mvarIdPending)))
++    match mctx.findDecl? id with
++    | some decl =>
++      let kind : UInt64 := match decl.kind with
++        | .natural => 0
++        | .synthetic => 1
++        | .syntheticOpaque => 2
++      return mixHash 47 (mixHash kind (mixHash (hash (decl.depth == mctx.depth)) (← exprShape decl.type)))
++    | none => return 53
++  | .app f a => return mixHash 59 (mixHash (← exprShape f) (← exprShape a))
++  | .const _ us => return mixHash 61 (← us.foldlM (fun h u => return mixHash h (← levelShape u)) 3)
++  | .sort u => return mixHash 67 (← levelShape u)
++  | .forallE _ d b _ => return mixHash 71 (mixHash (← exprShape d) (← exprShape b))
++  | .lam _ d b _ => return mixHash 73 (mixHash (← exprShape d) (← exprShape b))
++  | .letE _ t v b _ => return mixHash 79 (mixHash (← exprShape t) (mixHash (← exprShape v) (← exprShape b)))
++  | .mdata _ b => return mixHash 83 (← exprShape b)
++  | .proj _ _ b => return mixHash 89 (← exprShape b)
++  | _ => return 29
+ 
+ /--
+-  Create a new generator node for `mvar` and add `waiter` as its waiter.
+-  `key` must be `mkTableKey mctx mvarType`. -/
+-def newSubgoal (mctx : MetavarContext) (key : Expr) (mvar : Expr) (waiter : Waiter) : SynthM Unit :=
++How the type of the subgoal `mvar` is made of metavariables in `mctx`: where they occur, which occurrences are of the
++same one and, through their assignments, delayed ones included, how the terms they stand for are made in turn; an
++unassigned one counts with its kind, whether it is of the current depth, and its type. A search for the subgoal reads
++the type as it is made: `tryResolve` unifies it with each candidate's, so `Add ?α` with `?α := Nat` takes 97
++heartbeats to unify with `Add Nat` where `Add Nat` takes 37, and the subgoals it poses are made after it. So what the
++search for a subgoal costs depends on its shape as well as on its key, and an outcome of an earlier search is charged
++what it cost only where it serves subgoals of the same shape (B259 F9). Like `outcomePrint`, the shape depends neither
++on free variables nor on universe parameters, which keys abstract, nor on which metavariables they are. Past its first
++512 nodes with metavariables, the walk reads no further: shapes that agree on those agree.
++-/
++private def subgoalShape (mctx : MetavarContext) (mvar : Expr) : UInt64 :=
++  match mvar with
++  | .mvar id => match mctx.findDecl? id with
++    | some decl => Id.run <| ((exprShape decl.type).run mctx).run' { fuel := 512 }
++    | none => 0
++  | _ => 0
++
++/-- Notes that the run was charged `charged` heartbeats for an outcome of an earlier search, of cost
++`cost`, used at `key` (see `SharingState.external`); `answered` when it answered `key`. -/
++private def noteCharge (key : Expr) (cost : SharedCost) (charged : Nat) (answered : Bool) : SynthShareM Unit := do
++  let some ref ← read | return
++  withoutHeartbeatsIO <| ref.modify fun ss => { ss with
++    external := ss.external.insert key ((ss.external.getD key #[]).push cost)
++    answered := if answered then ss.answered.insert key else ss.answered
++    attributed := ss.attributed + charged
++    charged := ss.charged + charged }
 +
 +private def newSubgoalCore (mctx : MetavarContext) (key : Expr) (mvar : Expr) (waiter : Waiter) : SynthShareM Unit := do
 +  let share? ← read
@@ -1273,28 +1533,58 @@ index 6a03f99..713b6a0 100644
 +    let owner := match waiter with
 +      | .consumerNode cNode => cNode.key
 +      | .root => key
-+    -- A subgoal without metavariables whose search failed earlier in the same context, as a problem
-+    -- of its own or as a subgoal of a failed search, fails again (see `knownOutcome?`). One that got
-+    -- an answer needs no other, as instances are canonical (see `generate`).
-+    if share?.isSome && !key.hasMVar then
-+      let closed := !(← instantiateMVars (← inferType mvar)).hasMVar
-+      match ← (← knownOutcomeRef.get) key closed (← readThe Context).maxResultSize with
-+      | .failed classes? =>
++    -- A subgoal without metavariables whose search failed earlier in the same context, as a subgoal of a failed
++    -- search, fails again (see `knownOutcome?`). One that got an answer needs no other, as instances are canonical
++    -- (see `generate`). The problem itself (`.root`) is searched: Lean's cache missed it, so Lean searches it here,
++    -- and what earlier searches found for it as a subgoal cost what the search for a subgoal costs, which unifies the
++    -- subgoal's type as the search that posed it built it (B259 C9).
++    if let some ref := (if key.hasMVar || waiter.isRoot then none else share?) then
++      -- Looking for an outcome is not charged: the count is set back to where it was before the look, so that the
++      -- step costs what it costs in a search without a shared scope. Using one is charged as its search was
++      -- (`chargeFor`), from that count.
++      let start ← IO.getNumHeartbeats
++      let posed ← getMCtx
++      let closed := closedSubgoal posed mvar
++      -- Only outcomes of subgoals made as this one is serve it, and should it be searched, its outcome is kept as
++      -- this shape's (`shareOutcomes`, `rememberFailedSubgoals`).
++      let shape := subgoalShape posed mvar
++      ref.modify fun ss => { ss with keyShapes := ss.keyShapes.insert key shape }
++      let outcome ← (← knownOutcomeRef.get) ref key closed shape (← readThe Context).maxResultSize
++      IO.setNumHeartbeats start
++      match outcome with
++      | .failed classes? cost charged =>
++        Lean.Turbo.charge charged
++        noteCharge owner cost charged false
 +        noteRead owner classes?
 +        return ((), m!"no instances for {key} (known)")
-+      | .answer answer classes =>
++      | .answer answer classes cost charged =>
++        Lean.Turbo.charge charged
++        noteCharge key cost charged true
 +        noteRead key (some classes)
 +        answerSubgoal key waiter answer
 +        return ((), m!"known answer for {key}")
 +      | .unknown => pure ()
++    let start ← IO.getNumHeartbeats
 +    let (className, node?) ← mkGeneratorNodeWithClass? key mvar
-+    noteRead key (some #[className])
++    if let some ref := share? then
++      let spent := (← IO.getNumHeartbeats) - start
++      -- A subgoal without candidates is no entry `owner` depends on, so finding none is `owner`'s step.
++      let charged := if node?.isSome then key else owner
++      -- The search derives a problem without metavariables itself, once: an outcome of an earlier search that
++      -- depended on it is not charged for it again (`chargeFor`).
++      withoutHeartbeatsIO <| ref.modify fun ss => { ss with
++        keyHeartbeats := ss.keyHeartbeats.insert charged (ss.keyHeartbeats.getD charged 0 + spent)
++        attributed := ss.attributed + spent
++        chargedIds := if key.hasMVar then ss.chargedIds else ss.chargedIds.insert key.hash.toNat }
++    noteReadClass key className
 +    match node? with
 +    | none      =>
 +      -- No waiter is recorded for this entry, which keeps `owner` from depending on it.
-+      noteRead owner (some #[className])
-+      if emptyInstanceGoalsEnabled then
-+        -- With no generator, this entry can never produce an answer or wake a waiter.
++      noteReadClass owner className
++      -- With no generator, this entry can never produce an answer or wake a waiter. Lean keeps no entry and
++      -- tries the subgoal again when it comes back, which a trace shows, so the entry is kept only while no
++      -- trace is on (B265).
++      if emptyInstanceGoalsEnabled && !(← getOptions).hasTrace then
 +        modify fun s => { s with tableEntries := s.tableEntries.insert key { waiters := #[] } }
 +      pure ((), m!"no instances for {key}")
      | some node =>
@@ -1305,7 +1595,7 @@ index 6a03f99..713b6a0 100644
           tableEntries   := s.tableEntries.insert key entry }
 +      if let some ref := share? then
 +        if !node.typeHasMVars then
-+          ref.modify fun ss => { ss with closedKeys := ss.closedKeys.insert key }
++          withoutHeartbeatsIO <| ref.modify fun ss => { ss with closedKeys := ss.closedKeys.insert key }
        pure ((), m!"new goal {key}")
  
 +/--
@@ -1317,7 +1607,7 @@ index 6a03f99..713b6a0 100644
  def findEntry? (key : Expr) : SynthM (Option TableEntry) := do
    return (← get).tableEntries[key]?
  
-@@ -534,8 +656,13 @@ private def removeUnusedArguments? (mctx : MetavarContext) (mvar : Expr) : MetaM
+@@ -534,8 +827,12 @@ private def removeUnusedArguments? (mctx : MetavarContext) (mvar : Expr) : MetaM
            trace[Meta.synthInstance.unusedArgs] "{mvarType}\nhas unused arguments, reduced type{indentExpr mvarType'}\nTransformer{indentExpr transformer}"
            return some (mvarType', transformer)
  
@@ -1326,14 +1616,13 @@ index 6a03f99..713b6a0 100644
 +/-- Notes that `owner` ran into the entry of `key`, which has no candidates and keeps no waiters. -/
 +private def noteCandidateless (owner key : Expr) : SynthShareM Unit := do
 +  let some ref ← read | return
-+  let ss ← ref.get
-+  noteRead owner ss.keyClasses[key]?
++  withoutHeartbeatsIO <| ref.modify fun ss => ss.noteRead owner ss.keyClasses[key]?
 +
 +private def consumeCore (cNode : ConsumerNode) : SynthShareM Unit := do
    /- Filter out subgoals that have already been assigned when solving typing constraints.
      This may happen when a local instance type depends on other local instances.
      For example, in Mathlib, we have
-@@ -561,7 +688,7 @@ def consume (cNode : ConsumerNode) : SynthM Unit := do
+@@ -561,7 +858,7 @@ def consume (cNode : ConsumerNode) : SynthM Unit := do
       | none       =>
         -- Remove unused arguments and try again, see comment at `removeUnusedArguments?`
         match (← removeUnusedArguments? cNode.mctx mvar) with
@@ -1342,7 +1631,7 @@ index 6a03f99..713b6a0 100644
         | some (mvarType', transformer) =>
           let key' ← withMCtx cNode.mctx <| mkTableKey mvarType'
           match (← findEntry? key') with
-@@ -569,8 +696,10 @@ def consume (cNode : ConsumerNode) : SynthM Unit := do
+@@ -569,8 +866,10 @@ def consume (cNode : ConsumerNode) : SynthM Unit := do
             let (mctx', mvar') ← withMCtx cNode.mctx do
               let mvar' ← mkFreshExprMVar mvarType'
               return (← getMCtx, mvar')
@@ -1354,7 +1643,7 @@ index 6a03f99..713b6a0 100644
             let answers' ← entry'.answers.mapM fun a => withMCtx cNode.mctx do
               let trAnswr := Expr.betaRev transformer #[← instantiateMVars a.result.expr]
               let trAnswrType ← inferType trAnswr
-@@ -579,10 +708,17 @@ def consume (cNode : ConsumerNode) : SynthM Unit := do
+@@ -579,10 +878,17 @@ def consume (cNode : ConsumerNode) : SynthM Unit := do
               { s with
                 resumeStack  := answers'.foldl (fun s answer => s.push (cNode, answer)) s.resumeStack,
                 tableEntries := s.tableEntries.insert key' { entry' with waiters := entry'.waiters.push waiter } }
@@ -1376,7 +1665,7 @@ index 6a03f99..713b6a0 100644
  
  def getTop : SynthM GeneratorNode :=
    return (← get).generatorStack.back!
-@@ -590,8 +726,7 @@ def getTop : SynthM GeneratorNode :=
+@@ -590,8 +896,7 @@ def getTop : SynthM GeneratorNode :=
  @[inline] def modifyTop (f : GeneratorNode → GeneratorNode) : SynthM Unit :=
    modify fun s => { s with generatorStack := s.generatorStack.modify (s.generatorStack.size - 1) f }
  
@@ -1386,13 +1675,14 @@ index 6a03f99..713b6a0 100644
    let gNode ← getTop
    if gNode.currInstanceIdx == 0  then
      modify fun s => { s with generatorStack := s.generatorStack.pop }
-@@ -620,23 +755,27 @@ def generate : SynthM Unit := do
+@@ -620,23 +925,28 @@ def generate : SynthM Unit := do
              modify fun s => { s with generatorStack := s.generatorStack.pop }
              return
      discard do withMCtx mctx do
 +      -- Allocate only for the attempted candidate, inside its saved context.
 +      -- Other candidates and branches must not inherit these metavariables.
-+      let inst ← instantiateInstanceUniverses inst
++      -- While a trace is on, the node's candidates already have theirs (`mkGeneratorNodeWithClass?`).
++      let inst ← if (← getOptions).hasTrace then pure inst else instantiateInstanceUniverses inst
        withTraceNode `Meta.synthInstance.apply
          (fun _ => return m!"apply {inst.val} to {← instantiateMVars (← inferType mvar)}") do
        modifyTop fun gNode => { gNode with currInstanceIdx := idx }
@@ -1419,7 +1709,7 @@ index 6a03f99..713b6a0 100644
    let (cNode, answer) ← getNextToResume
    match cNode.subgoals with
    | []         => panic! "resume found no remaining subgoals"
-@@ -651,45 +790,227 @@ def resume : SynthM Unit := do
+@@ -651,45 +961,360 @@ def resume : SynthM Unit := do
          (fun _ => withMCtx cNode.mctx do
            return m!"propagating {← instantiateMVars answer.resultType} to subgoal {← instantiateMVars subgoal} of {← instantiateMVars goal}") do
        trace[Meta.synthInstance.resume] "size: {cNode.size + answer.size}"
@@ -1458,10 +1748,17 @@ index 6a03f99..713b6a0 100644
 +private def noteReads (key : Expr) (x : SynthShareM Unit) : SynthShareM Unit := do
 +  let some ref ← read | return ← x
 +  let count ← synthPendingCountRef.get
++  let attributed := (← ref.get).attributed
++  let start ← IO.getNumHeartbeats
 +  x
++  let spent := (← IO.getNumHeartbeats) - start
++  -- The step's heartbeats, but for those it counted for the keys it made generators for, are `key`'s.
++  withoutHeartbeatsIO <| ref.modify fun ss => { ss with
++    keyHeartbeats := ss.keyHeartbeats.insert key (ss.keyHeartbeats.getD key 0 + (spent - (ss.attributed - attributed))) }
 +  if count != (← synthPendingCountRef.get) then
-+    ref.modify fun ss => { ss with depthKeys := ss.depthKeys.insert key }
-+    noteRead key (← takeNestedReads)
++    withoutHeartbeatsIO do
++      let reads? ← takeNestedReads
++      ref.modify fun ss => { ss with depthKeys := ss.depthKeys.insert key }.noteRead key reads?
 +
 +private def stepCore : SynthShareM Bool := do
    checkSystem
@@ -1576,6 +1873,100 @@ index 6a03f99..713b6a0 100644
 +    | some reads => acc.push (k, none, reads)
 +    | none => acc
 +
++/-- At most this many problems are listed in a `SharedCost`; the heartbeats of the others go to the
++first. -/
++private def sharedCostProblems : Nat := 256
++
++/-- The cost listing the problems of `own`, as (identity, heartbeats), then those of `external` not
++listed yet, at most `sharedCostProblems` of them. -/
++private def mergeCost (own : Array Nat) (external : Array SharedCost) : SharedCost := Id.run do
++  let mut members : Array Nat := #[]
++  let mut listed : Std.HashSet Nat := {}
++  for cost in #[{ members := own : SharedCost }] ++ external do
++    for i in [0:cost.members.size / 2] do
++      let id := cost.members[2 * i]!
++      let heartbeats := cost.members[2 * i + 1]!
++      if listed.contains id then continue
++      if members.size < 2 * sharedCostProblems then
++        listed := listed.insert id
++        members := members.push id |>.push heartbeats
++      else
++        members := members.modify 1 (· + heartbeats)
++  return { members }
++
++/-- What a run that uses the outcome of each of `roots` is charged (`SharedCost`): the root and the keys
++it depended on whose outcomes this search keeps (`kept`), which a run that searched them finds kept,
++each with the heartbeats of its own steps and of those of the keys reached from it that are not kept,
++and the costs of the outcomes of earlier searches that this search used for them. The keys reached are
++numbered once, so that the walk from each root reads arrays, not maps keyed by terms. -/
++private def sharedCosts (ss : SharingState) (deps : Std.HashMap Expr (Array Expr)) (kept : Std.HashSet Expr)
++    (roots : Array Expr) : Array SharedCost := Id.run do
++  -- The keys reached, numbered in the order found, with the numbers of the keys each depended on.
++  let mut index : Std.HashMap Expr Nat := {}
++  let mut keys : Array Expr := #[]
++  let mut rootIndex : Array Nat := #[]
++  for r in roots do
++    match index[r]? with
++    | some i => rootIndex := rootIndex.push i
++    | none =>
++      index := index.insert r keys.size
++      rootIndex := rootIndex.push keys.size
++      keys := keys.push r
++  let mut edges : Array (Array Nat) := #[]
++  let mut i := 0
++  while i < keys.size do
++    let k := keys[i]!
++    let mut out : Array Nat := #[]
++    -- The walk does not go past an answer of an earlier search.
++    unless ss.answered.contains k do
++      for d in deps.getD k #[] do
++        match index[d]? with
++        | some j => out := out.push j
++        | none =>
++          index := index.insert d keys.size
++          out := out.push keys.size
++          keys := keys.push d
++    edges := edges.push out
++    i := i + 1
++  let ids := keys.map (·.hash.toNat)
++  let heartbeats := keys.map (ss.keyHeartbeats.getD · 0)
++  let answered := keys.map ss.answered.contains
++  let isKept := keys.map kept.contains
++  let externals := keys.map (ss.external.getD · #[])
++  -- `visited[j] = n + 1` when the walk from the `n`-th root reached key `j`.
++  let mut visited : Array Nat := Array.replicate keys.size 0
++  let mut costs : Array SharedCost := #[]
++  for n in [0:rootIndex.size] do
++    let root := rootIndex[n]!
++    let mark := n + 1
++    -- The problems of this search, as (identity, heartbeats), and the costs it took in.
++    let mut own : Array Nat := #[]
++    let mut external : Array SharedCost := #[]
++    -- Each key with the position of the heartbeats in `own` that its steps count to.
++    let mut todo : Array Nat := #[root]
++    let mut owners : Array Nat := #[1]
++    while !todo.isEmpty do
++      let j := todo.back!
++      let owner := owners.back!
++      todo := todo.pop
++      owners := owners.pop
++      if visited[j]! == mark then continue
++      visited := visited.set! j mark
++      external := external ++ externals[j]!
++      -- An answer of an earlier search costs what that search did.
++      if answered[j]! then continue
++      let mut owner := owner
++      if j == root || isKept[j]! then
++        owner := own.size + 1
++        own := own.push ids[j]! |>.push heartbeats[j]!
++      else
++        own := own.modify owner (· + heartbeats[j]!)
++      for d in edges[j]! do
++        todo := todo.push d
++        owners := owners.push owner
++    costs := costs.push (mergeCost own external)
++  return costs
++
 +/-- What `mainWithFailures` reports of a search. -/
 +structure Outcome where
 +  result? : Option AbstractMVarsResult
@@ -1583,10 +1974,21 @@ index 6a03f99..713b6a0 100644
 +  the search stops (see `incompleteKeys`), whether the search succeeded, through another instance, or
 +  failed. -/
 +  failed : Array Expr
-+  /-- See `reusableOutcomes`. -/
++  /-- See `reusableOutcomes`; the problem's own is not among them. -/
 +  reusable : Array (Expr × Option Answer × ReadSet)
 +  /-- What the search for the problem itself read. -/
 +  rootReads? : Option ReadSet
++  /-- In a shared search, what a run that uses the outcome of a key of `failed` or `reusable` is charged
++  (`sharedCost`). -/
++  costs : Std.HashMap Expr SharedCost := {}
++  /-- In a shared search, what a run that uses the answer to the problem is charged, but for the
++  heartbeats of the search's steps that no key counts (`attributed`). -/
++  rootCost : SharedCost := {}
++  /-- The heartbeats the keys of a shared search count, and those it was charged. -/
++  attributed : Nat := 0
++  /-- In a shared search, how the types of the subgoals were made when they were posed (`subgoalShape`): the outcome
++  of a key of `failed` or `reusable` serves only subgoals of its shape. -/
++  shapes : Std.HashMap Expr UInt64 := {}
 +  deriving Inhabited
 +
 +/-- Diagnostic: the outcomes claimed through sharing during the current search: the subgoal, the
@@ -1630,27 +2032,44 @@ index 6a03f99..713b6a0 100644
 -           throw ex
 +     let action : SynthShareM Outcome := do
 +       noteReads key <| newSubgoalCore (← getMCtx) key mvar Waiter.root
-+       -- A root answered by `knownOutcomeRef` leaves nothing for `synth` to step through.
-+       let result? ← match (← getResult) with
-+         | some result => pure (some result)
-+         | none => synthCore
-+       let s ← get
-+       let incomplete := incompleteKeys s
-+       let failed := s.tableEntries.fold (init := #[]) fun acc k e =>
-+         if e.answers.isEmpty && !k.hasMVar && k != key && !incomplete.contains k then acc.push k else acc
-+       let ss? ← (← read).mapM (·.get)
-+       checkClaims s ss?
-+       -- Without a shared scope nothing keeps what a search read.
-+       let some ss := ss?
-+         | return { result?, failed, reusable := #[], rootReads? := none }
-+       let deps := dependencies s
-+       return { result?, failed, reusable := reusableOutcomes s ss deps incomplete
-+                rootReads? := readSet? ss deps key }
-+     let saved ← claimedOutcomesRef.swap #[]
++       let result? ← synthCore
++       let finish : SynthShareM Outcome := do
++         -- Without a shared scope nothing keeps what a search read, nor its failed subgoals, which only the memos of
++         -- a run with a shared scope keep (`memoContext?`, `rememberFailedSubgoals`). Such a search claims no shared
++         -- outcomes either (`knownOutcome?`), so there is nothing to check (`checkClaims`).
++         let some ref ← read | return { result?, failed := #[], reusable := #[], rootReads? := none }
++         let s ← get
++         let incomplete := incompleteKeys s
++         let failed := s.tableEntries.fold (init := #[]) fun acc k e =>
++           if e.answers.isEmpty && !k.hasMVar && k != key && !incomplete.contains k then acc.push k else acc
++         let ss ← ref.get
++         checkClaims s (some ss)
++         let deps := dependencies s
++         let reusable := reusableOutcomes s ss deps incomplete
++         let kept := (failed ++ reusable.map (·.1)).foldl (init := ({} : Std.HashSet Expr)) (·.insert ·)
++         let keptKeys := kept.toArray
++         let all := sharedCosts ss deps kept (keptKeys.push key)
++         let costs := Id.run do
++           let mut costs : Std.HashMap Expr SharedCost := {}
++           for h : i in [0:keptKeys.size] do
++             costs := costs.insert keptKeys[i] all[i]!
++           return costs
++         let attributed := ss.keyHeartbeats.fold (init := ss.charged) fun n _ h => n + h
++         -- The problem's own outcome is not shared for subgoals (`shareOutcomes`), as the problem consults none
++         -- (`newSubgoalCore`): its key counts the step that posed it (`noteReads`), which for a subgoal its consumer
++         -- counts, and a subgoal's goal is an instance argument, whose assignment Lean checks further from v4.35.0
++         -- (`MVarId.markInstanceTyped`), so the search for a subgoal costs another amount.
++         return { result?, failed, reusable := reusable.filter (·.1 != key), rootReads? := readSet? ss deps key, costs
++                  rootCost := all.back!, attributed, shapes := ss.keyShapes }
++       -- How much a shared search's table holds depends on the outcomes earlier runs shared, so what it keeps of
++       -- itself is not charged, nor is the little a search without a shared scope keeps, which `lean`'s search does
++       -- not: a search costs the same with a shared scope and without one (`withoutHeartbeatsNoThrow`).
++       withoutHeartbeatsNoThrow finish
 +     let opts ← getOptions
-+     let shares := synthInstance.sharedScope.get opts != 0
++     let shares := opts.natNeZero `synthInstance.sharedScope
 +     let run := do
-+       let share? ← if shares then some <$> IO.mkRef ({} : SharingState) else pure none
++       -- What a shared search notes of itself is not charged (`noteRead`), nor is the state it notes it in.
++       let share? ← if shares then withoutHeartbeatsIO newSharingState else pure none
 +       tryCatchRuntimeEx
 +         ((action.run share?).run { maxResultSize := maxResultSize, maxHeartbeats := getMaxHeartbeats opts } |>.run' {})
 +         fun ex =>
@@ -1658,6 +2077,10 @@ index 6a03f99..713b6a0 100644
 +             throwError "failed to synthesize{indentExpr type}\n{ex.toMessageData}{useDiagnosticMsg}"
 +           else
 +             throw ex
++     -- Only a run that verifies shared outcomes claims any (`knownOutcome?`): another needs not keep the claims of
++     -- nested searches apart, nor pay for `try … finally`.
++     if verifyLog?.isNone then return ← run
++     let saved ← claimedOutcomesRef.swap #[]
 +     try run finally claimedOutcomesRef.set saved
 +
 +def main (type : Expr) (maxResultSize : Nat) : MetaM (Option AbstractMVarsResult) :=
@@ -1665,7 +2088,7 @@ index 6a03f99..713b6a0 100644
  
  end SynthInstance
  
-@@ -929,7 +1250,7 @@ private def applyAbstractResult? (type : Expr) (abstResult? : Option AbstractMVa
+@@ -929,7 +1554,7 @@ private def applyAbstractResult? (type : Expr) (abstResult? : Option AbstractMVa
  Auxiliary function for converting a cached `AbstractMVarsResult` returned by `SynthInstance.main` into an `Expr`.
  This function tries to avoid the potentially expensive `check` at `applyCachedAbstractResult?`.
  -/
@@ -1674,14 +2097,16 @@ index 6a03f99..713b6a0 100644
    let some abstResult := abstResult? | return none
    if abstResult.numMVars == 0 && abstResult.paramNames.isEmpty then
      /-
-@@ -937,29 +1258,416 @@ private def applyCachedAbstractResult? (type : Expr) (abstResult? : Option Abstr
+@@ -937,29 +1562,597 @@ private def applyCachedAbstractResult? (type : Expr) (abstResult? : Option Abstr
      the `check` at `applyAbstractResult?`.
      This is an optimization.
      -/
 +    -- A problem without metavariables has nothing to assign, and its answer was checked against
 +    -- this same type when it was synthesized; inferring the answer's type again would cost more
-+    -- than the rest of the hit.
-+    if kind matches .noMVars then return some abstResult.expr
++    -- than the rest of the hit. Lean unifies them again, which a trace shows, so the check is
++    -- skipped only while no trace is on (B264).
++    if kind matches .noMVars then
++      unless (← getOptions).hasTrace do return some abstResult.expr
      unless (← assignOutParams type abstResult.expr) do
        return none
      return some abstResult.expr
@@ -1760,8 +2185,8 @@ index 6a03f99..713b6a0 100644
 +  canonLevels : List Name := []
 +
 +private def sharedSlot? (key : SynthInstanceCacheKey) (maxResultSize : Nat) : MetaM (Option SharedSlot) := do
-+  let id := synthInstance.sharedScope.get (← getOptions)
-+  if id == 0 || key.type.hasMVar then return none
++  unless (← getOptions).natNeZero `synthInstance.sharedScope do return none
++  if key.type.hasMVar then return none
 +  let some scope ← sharedScope?
 +    | trace[Meta.synthInstance.shared] "unshared (guards): {key.type}"; return none
 +  let some (support, decls) ← sharedDecls? scope.env key
@@ -1797,9 +2222,10 @@ index 6a03f99..713b6a0 100644
 +      | some a => if a.depthFree then some a else none
 +      | none => none
 +
-+/-- The stored answer, with the support's free variables put back. -/
-+private def SharedSlot.find? (slot : SharedSlot) : BaseIO (Option (Option AbstractMVarsResult)) := do
-+  return (← slot.findStored?).map fun a => a.result?.map fun r => { r with expr := r.expr.instantiateRev slot.fvars }
++/-- The stored answer, with the support's free variables put back, and what a run that uses it is charged. -/
++private def SharedSlot.find? (slot : SharedSlot) : BaseIO (Option (Option AbstractMVarsResult × SharedCost)) := do
++  return (← slot.findStored?).map fun a =>
++    (a.result?.map fun r => { r with expr := r.expr.instantiateRev slot.fvars }, a.cost)
 +
 +/-- A full shard starts over: problems under binders keep arriving as long as runs do, and the closed
 +ones are soon answered again. -/
@@ -1811,11 +2237,11 @@ index 6a03f99..713b6a0 100644
 +
 +/-- Stores an answer with the support's free variables abstracted; one mentioning another free
 +variable is the run's own. -/
-+private def SharedSlot.store (slot : SharedSlot) (value : Option AbstractMVarsResult) (depthFree : Bool) :
-+    BaseIO Unit := do
++private def SharedSlot.store (slot : SharedSlot) (value : Option AbstractMVarsResult) (depthFree : Bool)
++    (cost : SharedCost) : BaseIO Unit := do
 +  let value := value.map fun r => { r with expr := r.expr.abstract slot.fvars }
 +  if value.any (·.expr.hasFVar) then return
-+  slot.insert { result? := value, depthFree }
++  slot.insert { result? := value, depthFree, cost }
 +
 +private builtin_initialize sharedOutcomesEnabled : Bool ←
 +  return (← IO.getEnv "LEANER_DISABLE_SHARED_OUTCOMES") != some "1"
@@ -1890,14 +2316,15 @@ index 6a03f99..713b6a0 100644
 +    else some { result? := some result, depthFree := true, subgoal? := some (type, a.size) }
 +
 +/-- The slot of an outcome of the problem of `base`, the problem's slot under no local instances, that
-+read the local instances of `classes`: the run's instances of these classes tell it apart, among
-+outcomes that read the same classes. The class set belongs to the key: other outcomes of the problem,
-+which read more classes, may agree on these instances and not apply. -/
++read the local instances of `classes`, for a subgoal made as `shape` tells (`subgoalShape`): the run's instances of
++these classes tell it apart, among outcomes that read the same classes. The class set belongs to the key: other
++outcomes of the problem, which read more classes, may agree on these instances and not apply. The shape does too: the
++outcome holds for the subgoal however it is made, but what its search cost does not. -/
 +private def outcomeSlot? (scope : SharedSynthInstanceScope) (base : SharedSlot) (type : Expr) (classes : Array Name)
-+    (maxResultSize : Nat) : MetaM (Option SharedSlot) := do
++    (shape : UInt64) (maxResultSize : Nat) : MetaM (Option SharedSlot) := do
 +  let relevant := (← getLocalInstances).filter fun li => (classes.binSearch li.className Name.quickLt).isSome
 +  let slot? ← if relevant.isEmpty then pure (some base) else relevantSlot? scope type relevant maxResultSize
-+  return slot?.map (·.tagged scope `_relevant (hash classes))
++  return slot?.map (·.tagged scope `_relevant (mixHash (hash classes) shape))
 +
 +/-- A hash of a problem that does not depend on its free variables and universe parameters, which keys
 +abstract: problems with equal keys have equal prints. -/
@@ -1912,21 +2339,26 @@ index 6a03f99..713b6a0 100644
 +the key, which takes far longer. Past the bound, new outcomes just are not found. -/
 +private builtin_initialize outcomePrintsRef : IO.Ref (Std.HashSet UInt64) ← IO.mkRef {}
 +
-+/-- Shares what searches found under the local instances of the classes they read. -/
++/-- Shares what searches found under the local instances of the classes they read, for subgoals made as each was
++(`shapes`). -/
 +private def shareOutcomes (outcomes : Array (Expr × Option SynthInstance.Answer × SynthInstance.ReadSet))
-+    (maxResultSize : Nat) : MetaM Unit := do
++    (costs : Std.HashMap Expr SharedCost) (shapes : Std.HashMap Expr UInt64) (maxResultSize : Nat) : MetaM Unit :=
++    withoutHeartbeats do
 +  unless sharedOutcomesEnabled do return
 +  let some scope ← sharedScope? | return
 +  for (type, answer?, reads) in outcomes do
++    let some shape := shapes[type]? | continue
 +    let some base ← relevantSlot? scope type #[] maxResultSize | continue
-+    let some slot ← outcomeSlot? scope base type reads.classes maxResultSize | continue
++    let some slot ← outcomeSlot? scope base type reads.classes shape maxResultSize | continue
 +    let some stored := slot.stored? answer? | continue
-+    slot.insert { stored with classSets := #[reads.classes], depthFree := reads.depthFree }
++    slot.insert { stored with classSets := #[reads.classes], depthFree := reads.depthFree
++                              cost := costs.getD type {} }
 +    outcomePrintsRef.modify fun prints => if prints.size < 1048576 then prints.insert (outcomePrint type) else prints
 +    (base.tagged scope `_classSets 0).addClassSet reads.classes
 +
-+/-- The outcome of `type` shared under the run's local instances of the classes it read. -/
-+private def sharedOutcome? (type : Expr) (maxResultSize : Nat) :
++/-- The outcome of `type` shared under the run's local instances of the classes it read, for a subgoal made as
++`shape` tells. -/
++private def sharedOutcome? (type : Expr) (shape : UInt64) (maxResultSize : Nat) :
 +    MetaM (Option (SharedSlot × SharedSynthInstanceAnswer × Array Name)) := do
 +  unless sharedOutcomesEnabled do return none
 +  unless (← outcomePrintsRef.get).contains (outcomePrint type) do return none
@@ -1935,7 +2367,7 @@ index 6a03f99..713b6a0 100644
 +  let index := base.tagged scope `_classSets 0
 +  let some entry := (← index.shard.get).2.find? { index.key with synthPendingDepth := 0 } | return none
 +  for classes in entry.classSets do
-+    let some slot ← outcomeSlot? scope base type classes maxResultSize | continue
++    let some slot ← outcomeSlot? scope base type classes shape maxResultSize | continue
 +    if let some a ← slot.findStored? then
 +      if a.classSets == #[classes] then return some (slot, a, classes)
 +  return none
@@ -1959,12 +2391,11 @@ index 6a03f99..713b6a0 100644
 +    return { expr := ← result?, paramNames := #[], mvars := #[] }
 +  return abstResult
 +
-+/-- Records the answer to a problem in the run's cache and, for a shareable problem, its scope. -/
++/-- Records the answer to a problem in the run's cache. (For a shareable problem, the caller stores it in the scope.) -/
 +private def cacheResult (cacheKey : SynthInstanceCacheKey) (kind : PreprocessKind) (abstResult? : Option AbstractMVarsResult)
-+    (result? : Option Expr) (shared? : Option SharedSlot) (depthFree : Bool) : MetaM Unit := do
++    (result? : Option Expr) : MetaM Unit := do
 +  let value := cacheValue kind abstResult? result?
 +  modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert cacheKey value }
-+  if let some slot := shared? then slot.store value depthFree
 +
 +/--
 +The number under which a run keeps what it remembers beyond Lean's own cache: that a subgoal of an
@@ -1976,98 +2407,238 @@ index 6a03f99..713b6a0 100644
 +inherits (see `SharedSynthInstanceKey.configKey`): a `let` variable unfolds under `Config.zetaDelta`
 +only (`whnfEasyCases`), which `simp` turns off and `inferType` back on, so a problem that mentions
 +one has instances in one context and none in the other. A failure remembered for a subgoal in the
-+first would answer the problem posed in the second, which Lean searches. The number tells these
++first would answer the subgoal posed in the second, which Lean searches. The number tells these
 +settings, the options and the size limit apart, and nothing is remembered in the modes a shared
-+scope does not serve either (`sharedScope?`), where what unfolds has no key. Outside a shared scope
-+a run is to answer as Lean does in every case, also where a local declaration changed under the same
-+free variable or a metavariable in the type of one was assigned since: it remembers nothing more.
++scope does not serve either (`sharedScope?`), where what unfolds has no key. What is remembered
++holds only under the local declarations it was made under (`memoDecls?`). Outside a shared scope a
++run remembers nothing more.
 +-/
 +private def memoContext? (maxResultSize : Nat) : MetaM (Option UInt64) := do
 +  let opts ← getOptions
-+  if synthInstance.sharedScope.get opts == 0 then return none
++  unless opts.natNeZero `synthInstance.sharedScope do return none
++  -- A remembered failure skips the search that a trace or diagnostics report on, as a shared answer
++  -- does (`sharedScope?`): such a run searches again where Lean does.
++  if opts.hasTrace || (← isDiagnosticsEnabled) then return none
 +  let ctx ← read
 +  if ctx.trackZetaDelta || !ctx.zetaDeltaSet.isEmpty || ctx.hasCustomCanUnfoldPredicate then return none
-+  let options := stateAddr (← sharedCacheOptions opts).value
++  -- The options' number, not their address: what is keyed by it is then the same in every run of the same requests.
++  let options := (← sharedCacheOptionsNumbered opts).2
 +  return some <| mixHash ctx.configKey <| mixHash (hash maxResultSize) options.toUInt64
++
++/--
++The local declarations that a search for the problem of the memo key `key` (`noInstanceKey`,
++`stuckProblemKey?`) can read, as one term: those of the problem's free variables and of its local
++instances and, transitively, those of the free variables of their types and values, instantiated and
++abstracted over their support in a canonical order (`sharedSupport?`, as a shared answer's key holds
++them), with their kinds; `none` when one of them mentions a metavariable. A search reads them: it
++unifies a subgoal with a local instance, infers the type of a free variable, checks the type of an
++assignment. Lean keys its cache by the local instances' free variables only, and searches every problem
++its cache misses. So what a run remembers beyond that cache answers a problem only under the
++declarations it was made under, which can change while the free variables stay: a metavariable in one
++of them is assigned (where it was unassigned, the search could even get stuck on it or fail), an
++assignment is undone by backtracking (`SavedState.restore` keeps the cache), or a declaration is
++replaced under the same free variable (`MVarId.replaceLocalDeclDefEq`, as `delta … at h` does). The
++free variables `_tc.i` of a table key stand for the search's own metavariables and declare nothing.
++-/
++private def memoDecls? (key : SynthInstanceCacheKey) : MetaM (Option Expr) := do
++  let seeds := (fvarsOf key.type #[]).filter fun f => f.name != `__wild__ && !isTableKeyName f.name
++  let seeds := key.localInsts.foldl (fun acc li => fvarsOf li.fvar acc) seeds
++  let some (_, decls) ← sharedSupport? seeds | return none
++  return some <| decls.foldl (init := mkConst `_decls) fun acc d =>
++    let kind := match d.kind with
++      | .default => 0
++      | .implDetail => 1
++      | .auxDecl => 2
++    mkApp3 acc d.type (d.value?.elim (mkConst `_noValue) (mkApp (mkConst `_value) ·)) (mkRawNatLit kind)
++
++/-- The value the run's cache holds under the memo key `key` (`noInstanceKey`, `stuckProblemKey?`), if it was made
++under the declarations the search can read now (`memoDecls?`). -/
++private def findMemo? (key : SynthInstanceCacheKey) : MetaM (Option AbstractMVarsResult) := do
++  let some (some value) := (← get).cache.synthInstance.find? key | return none
++  let some decls ← memoDecls? key | return none
++  -- `Expr.equal` also compares binder annotations, which a search reads: an instance-implicit argument is a subgoal.
++  match value.expr with
++  | .app _ made => return if made.equal decls then some value else none
++  | _ => return none
++
++/-- Keeps `value decls` under the memo key `key` in the run's cache, where `decls` are the declarations the search
++can read now (`memoDecls?`); nothing where one of them mentions a metavariable. -/
++private def rememberMemo (key : SynthInstanceCacheKey) (value : Expr → AbstractMVarsResult) : MetaM Unit := do
++  let some decls ← memoDecls? key | return
++  modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert key (some (value decls)) }
++
++/-- What a search reads of the metavariables that `abstractMVars` keeps as they are in the abstracted problem `e`,
++those of lower depths, beyond their identity: their instantiated types, which assignments change while the problem
++stays the same term, with those of the metavariables they mention; and, where a universe metavariable stays, the
++depth from which the search may assign universe metavariables, which it keeps from its caller
++(`withNewMCtxDepth (allowLevelAssignments := true)`), so that it assigns one of a lower depth for some callers
++only. `none` when one of them is not `plain` (`stuckProblemKey?`). -/
++private def lowerDepthReads? (e : Expr) (plain : MVarId → MetaM Bool) : MetaM (Option Expr) := do
++  unless e.hasMVar do return some (mkConst `_noLowerMVars)
++  let mut todo ← getMVars e
++  let mut seen : Std.HashSet MVarId := {}
++  let mut types : Array Expr := #[]
++  while !todo.isEmpty do
++    let m := todo.back!
++    todo := todo.pop
++    if seen.contains m then continue
++    seen := seen.insert m
++    unless ← plain m do return none
++    let type ← instantiateMVars (← m.getDecl).type
++    types := types.push type
++    todo := todo ++ (← getMVars type)
++  let levels := e.hasLevelMVar || types.any (·.hasLevelMVar)
++  let assignDepth := (← getMCtx).levelAssignDepth
++  let depth := if levels then assignDepth else 0
++  return some (mkApp2 (mkConst `_lowerMVars) (mkRawNatLit depth) (mkAppN (mkConst `_types) types))
 +
 +/--
 +The key under which the run's cache remembers that a problem with metavariables failed or got stuck:
 +the problem abstracted over its metavariables and universe metavariables, under a marker head with
-+the context's number (`memoContext?`). The search cannot assign a metavariable of an outer depth, so
-+it treats every one alike and its outcome is the same for any metavariables of the same types;
-+`apply` poses such a problem, an instance argument the conclusion leaves undetermined, for every
-+lemma it tries. `none` when a metavariable is not plainly an undetermined natural one of the current
-+context, or when the run remembers nothing here.
++the context's number (`memoContext?`). The search cannot assign a metavariable of an outer depth, and
++what it does with one of the current depth depends on its kind, its context and its local instances
++(`synthPending`, `checkAssignment`), so its outcome is the same for any metavariables of the same types
++that are undetermined natural ones of the current context with its local instances; `apply` poses
++such a problem, an instance argument the conclusion leaves undetermined, for every lemma it tries,
++while the local declarations the search can read are the same (`memoDecls?`). `none` when a
++metavariable of the problem, or one in the type of one (`abstractMVars` abstracts those too), is not
++such a one, or when the run remembers nothing here. `abstractMVars` abstracts the metavariables of the current
++depth only: the key keeps the others as they are, with what the search reads of them (`lowerDepthReads?`).
 +-/
 +private def stuckProblemKey? (type : Expr) (localInsts : LocalInstances) (maxResultSize : Nat) :
 +    MetaM (Option SynthInstanceCacheKey) := do
 +  let some memo ← memoContext? maxResultSize | return none
 +  let lctx := stateAddr (← getLCtx)
-+  for m in ← getMVars type do
++  let plain (m : MVarId) : MetaM Bool := do
 +    let d ← m.getDecl
-+    unless d.kind matches .natural do return none
-+    if stateAddr d.lctx != lctx then return none
-+    if (← getDelayedMVarAssignment? m).isSome then return none
++    return d.kind matches .natural && stateAddr d.lctx == lctx && (← getDelayedMVarAssignment? m).isNone
++  for m in ← getMVars type do
++    unless ← plain m do return none
++  -- The names `abstractMVars` draws are bound inside the key, so a run draws no more names than Lean's. It
++  -- instantiates the metavariables' types too, and the context in which that compresses chains of assignments is
++  -- dropped: Lean's own later work would read the chains cheaper than without it (`instantiateDeclExpr`).
++  let ngen ← getNGen
++  let mctx ← getMCtx
 +  let a ← abstractMVars type
-+  let type := mkApp2 (mkConst `_stuckProblem) (mkRawNatLit memo.toNat) a.expr
++  let lower? ← lowerDepthReads? a.expr plain
++  setNGen ngen
++  setMCtx mctx
++  let some lower := lower? | return none
++  for e in a.mvars do
++    let m := e.mvarId!
++    unless ← plain m do return none
++    let insts := (← m.getDecl).localInstances
++    if stateAddr insts != stateAddr localInsts && insts != localInsts then return none
++  -- `a.expr` binds the abstracted metavariables with their types, and `lower` holds the others': their free variables
++  -- count too (`memoDecls?`).
++  let type := mkApp3 (mkConst `_stuckProblem) (mkRawNatLit memo.toNat) a.expr lower
 +  return some { localInsts, type, synthPendingDepth := (← read).synthPendingDepth }
 +
-+/-- The cache value standing for a stuck search. -/
-+private def stuckMarker : AbstractMVarsResult :=
-+  { paramNames := #[], mvars := #[], expr := mkConst `_stuckProblem }
++/-- The cache value under a `stuckProblemKey?`: whether the search got stuck or failed, under the declarations
++`decls` (`memoDecls?`), and the heartbeats it took, which a run is charged when the value answers a problem alike:
++Lean's cache keys a problem with its own metavariables, so Lean searches that problem again. -/
++private def stuckValue (stuck : Bool) (heartbeats : Nat) (decls : Expr) : AbstractMVarsResult :=
++  { paramNames := #[], mvars := #[mkRawNatLit heartbeats],
++    expr := mkApp (mkConst (if stuck then `_stuckProblem else `_failedProblem)) decls }
 +
-+private def rememberStuckProblem (key? : Option SynthInstanceCacheKey) (stuck : Bool) : MetaM Unit := do
++private def rememberStuckProblem (key? : Option SynthInstanceCacheKey) (stuck : Bool) (heartbeats : Nat) :
++    MetaM Unit := do
 +  let some key := key? | return
-+  let value := if stuck then some stuckMarker else none
-+  modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert key value }
++  rememberMemo key (stuckValue stuck heartbeats)
 +
 +/-- Using what a search found under a depth limit makes the current search depend on its depth too. -/
 +private def noteDepthRead (a : SharedSynthInstanceAnswer) : BaseIO Unit := do
 +  unless a.depthFree do SynthInstance.synthPendingCountRef.modify (· + 1)
 +
 +/-- The key under which a run in the context numbered `memo` (`memoContext?`) remembers that the problem
-+of `key` has no instance: it failed as a problem of its own, or as a subgoal of an exhausted search.
-+The key of the problem itself is Lean's, which holds what Lean's cache would. -/
-+private def noInstanceKey (memo : UInt64) (key : SynthInstanceCacheKey) : SynthInstanceCacheKey :=
-+  { key with type := mkApp2 (mkConst `_noInstance) (mkRawNatLit memo.toNat) key.type }
++of `key` has no instance as a subgoal made as `shape` tells (`subgoalShape`): it failed as such a subgoal of an
++exhausted search (`rememberFailedSubgoals`). The key of the problem itself is Lean's, which holds what Lean's cache
++would. -/
++private def noInstanceKey (memo : UInt64) (shape : UInt64) (key : SynthInstanceCacheKey) : SynthInstanceCacheKey :=
++  { key with type := mkApp3 (mkConst `_noInstance) (mkRawNatLit memo.toNat) key.type (mkRawNatLit shape.toNat) }
++
++/-- The cache value under `noInstanceKey`: the failure, under the declarations `decls` (`memoDecls?`), and its
++cost, which a run that the failure answers is charged (`chargeFor`), as Lean would search for it again. -/
++private def failureValue (cost : SharedCost) (decls : Expr) : AbstractMVarsResult :=
++  { paramNames := #[], mvars := cost.members.map mkRawNatLit, expr := mkApp (mkConst `_noInstance) decls }
++
++/-- The cost a `failureValue` keeps; `none` for any other value. -/
++private def failureCost? (r : AbstractMVarsResult) : Option SharedCost := do
++  unless r.expr.isAppOf `_noInstance do none
++  return { members := r.mvars.map (·.rawNatLit?.getD 0) }
++
++/-- The heartbeats a run is charged for an outcome or answer of another search, of cost `cost`. Lean derives a
++problem once per search, in its table, and keeps nothing of a search but the outcome of the problem it was for,
++under its local instances and depth. So within a search (`ss?`), the problems it has not searched itself or been
++charged for (`SharingState.chargedIds`), which it now has; at the top level, where Lean's own cache missed, every
++problem. The caller adds them (`Lean.Turbo.charge`); finding them is not charged. -/
++private def chargeFor (ss? : Option (IO.Ref SynthInstance.SharingState)) (cost : SharedCost) : BaseIO Nat :=
++    withoutHeartbeatsIO do
++  let members := cost.members
++  let some ref := ss?
++    | return (List.range (members.size / 2)).foldl (fun n i => n + members[2 * i + 1]!) 0
++  ref.modifyGet fun ss => Id.run do
++    let mut ids := ss.chargedIds
++    let mut charged := 0
++    for i in [0:members.size / 2] do
++      let id := members[2 * i]!
++      unless ids.contains id do
++        charged := charged + members[2 * i + 1]!
++        ids := ids.insert id
++    return (charged, { ss with chargedIds := ids })
++
++/-- `cost` with `heartbeats` more for its first problem. -/
++private def SharedCost.addFirst (cost : SharedCost) (heartbeats : Nat) : SharedCost :=
++  if cost.members.size < 2 then cost else { members := cost.members.modify 1 (· + heartbeats) }
 +
 +/-- Whether the run remembers, or its shared scope holds, a failure for the problem `type` at the
-+current depth and all local instances, in the current context (`memoContext?`). The subgoal is keyed
-+as `preprocess` keys a problem of its own, which for a class application is the application itself. -/
-+private def knownExactFailure? (type : Expr) (maxResultSize : Nat) : MetaM Bool := do
-+  let some memo ← memoContext? maxResultSize | return false
++current depth and all local instances, in the current context (`memoContext?`), for a subgoal made as `shape` tells,
++with the heartbeats to charge for it. The subgoal is keyed as `preprocess` keys a problem of its own, which for a
++class application is the application itself. -/
++private def knownExactFailure? (ss : IO.Ref SynthInstance.SharingState) (type : Expr) (shape : UInt64)
++    (maxResultSize : Nat) : MetaM (Option (SharedCost × Nat)) := do
++  -- Using the failure is charged as its search was (`chargeFor`), whether the run's cache remembers it from an
++  -- earlier search or the scope holds it: Lean searches for it again in this search.
++  let some memo ← memoContext? maxResultSize | return none
 +  let cacheKey : SynthInstanceCacheKey :=
 +    { localInsts := ← getLocalInstances, type, synthPendingDepth := (← read).synthPendingDepth }
-+  if (← get).cache.synthInstance.contains (noInstanceKey memo cacheKey) then return true
-+  if sharedOutcomesEnabled then return false
-+  let some slot ← sharedSlot? cacheKey maxResultSize | return false
-+  let some a ← slot.findStored? | return false
-+  unless a.result?.isNone do return false
-+  modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert (noInstanceKey memo cacheKey) none }
++  if let some value ← findMemo? (noInstanceKey memo shape cacheKey) then
++    let some cost := failureCost? value | return none
++    return some (cost, ← chargeFor (some ss) cost)
++  if sharedOutcomesEnabled then return none
++  let some slot ← sharedSlot? cacheKey maxResultSize | return none
++  let some a ← slot.findStored? | return none
++  unless a.result?.isNone do return none
++  rememberMemo (noInstanceKey memo shape cacheKey) (failureValue a.cost)
 +  noteDepthRead a
-+  return true
++  return some (a.cost, ← chargeFor (some ss) a.cost)
 +
-+/-- What earlier searches found for the subgoal `type`. An outcome shared under the local instances it
-+read comes first, as it tells what it read; an answer serves only a `closed` subgoal, which needs just
-+one as instances are canonical. With `LEANER_VERIFY_SHARED_OUTCOMES` the outcome is only noted, for
-+the search to verify (`checkClaims`). -/
-+private def knownOutcome? (type : Expr) (closed : Bool) (maxResultSize : Nat) : MetaM SynthInstance.KnownOutcome := do
++/-- What earlier searches found for the subgoal `type`, made as `shape` tells (`subgoalShape`), with the heartbeats
++to charge for it, as its search cost (`chargeFor`): outcomes found for subgoals of the same shape only, whose searches
++cost what this one's would. An outcome shared under the local instances it read comes first, as it tells what it read;
++an answer serves only a `closed` subgoal, which needs just one as instances are canonical. With
++`LEANER_VERIFY_SHARED_OUTCOMES` the outcome is only noted, for the search to verify (`checkClaims`). The caller
++(`newSubgoalCore`) does not charge the look, and charges the heartbeats. -/
++private def knownOutcome? (ss : IO.Ref SynthInstance.SharingState) (type : Expr) (closed : Bool) (shape : UInt64)
++    (maxResultSize : Nat) : MetaM SynthInstance.KnownOutcome := do
 +  let exact : MetaM SynthInstance.KnownOutcome := do
-+    return if ← knownExactFailure? type maxResultSize then .failed none else .unknown
-+  let some (slot, a, classes) ← sharedOutcome? type maxResultSize | exact
++    return match ← knownExactFailure? ss type shape maxResultSize with
++      | some (cost, charged) => .failed none cost charged
++      | none => .unknown
++  let some (slot, a, classes) ← sharedOutcome? type shape maxResultSize | exact
 +  if a.result?.isSome then
 +    let useAnswer := closed && backward.synthInstance.canonInstances.get (← getOptions)
-+    let some answer := (if useAnswer then slot.subgoalAnswer? a else none) | return ← exact
++    let some answer := if useAnswer then slot.subgoalAnswer? a else none | return ← exact
 +    if SynthInstance.verifyLog?.isSome then
 +      SynthInstance.claimedOutcomesRef.modify (·.push (type, classes, some answer.result.expr))
 +      return .unknown
 +    noteDepthRead a
-+    return .answer answer classes
++    return .answer answer classes a.cost (← chargeFor (some ss) a.cost)
 +  if SynthInstance.verifyLog?.isSome then
 +    SynthInstance.claimedOutcomesRef.modify (·.push (type, classes, none))
 +    return .unknown
 +  noteDepthRead a
-+  return .failed (some classes)
++  return .failed (some classes) a.cost (← chargeFor (some ss) a.cost)
 +
 +builtin_initialize do SynthInstance.knownOutcomeRef.set knownOutcome?
 +
@@ -2088,18 +2659,51 @@ index 6a03f99..713b6a0 100644
 +    | _ => none
 +
 +/-- Records the failures of the closed subgoals an exhausted search leaves without an answer, for the
-+current context (`memoContext?`): in the run's cache and, unless outcomes are shared by what they
-+read, in its scope. -/
-+private def rememberFailedSubgoals (failed : Array Expr) (maxResultSize : Nat) (depthFree : Bool) : MetaM Unit := do
++current context (`memoContext?`): in the run's cache, for subgoals made as each was (`shapes`), under the local
++declarations the search can read (`memoDecls?`, none of which may mention a metavariable), and, unless outcomes are
++shared by what they read, in its scope. -/
++private def rememberFailedSubgoals (failed : Array Expr) (costs : Std.HashMap Expr SharedCost)
++    (shapes : Std.HashMap Expr UInt64) (maxResultSize : Nat) (depthFree : Bool) : MetaM Unit := withoutHeartbeats do
 +  let some memo ← memoContext? maxResultSize | return
 +  let localInsts ← getLocalInstances
 +  for type in failed do
++    let some shape := shapes[type]? | continue
 +    let cacheKey : SynthInstanceCacheKey := { localInsts, type, synthPendingDepth := (← read).synthPendingDepth }
-+    let key := noInstanceKey memo cacheKey
-+    if (← get).cache.synthInstance.contains key then continue
-+    modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert key none }
++    let key := noInstanceKey memo shape cacheKey
++    let some decls ← memoDecls? key | continue
++    -- A failure kept under other declarations does not answer now (`findMemo?`): this one replaces it.
++    if let some (some value) := (← get).cache.synthInstance.find? key then
++      if let .app _ made := value.expr then
++        if made.equal decls then continue
++    let cost := costs.getD type {}
++    -- Kept with what its search cost, which a run that the failure answers is charged (`failureValue`).
++    unless cost.members.isEmpty do
++      modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert key (some (failureValue cost decls)) }
 +    if sharedOutcomesEnabled then continue
-+    if let some slot ← sharedSlot? cacheKey maxResultSize then slot.store none depthFree
++    if let some slot ← sharedSlot? cacheKey maxResultSize then slot.store none depthFree cost
++
++/--
++Keeps what the search for the problem of `cacheKey`, which took `heartbeats`, found for later searches: for a
++shareable problem (`shared?`), its answer in the scope; in the run's memo, the failures of closed subgoals; and the
++outcomes and reads that shared outcomes are made of. With them, what a run that uses the answer is charged: the
++search's cost, in which the heartbeats of the steps no key counts, such as applying the answer, are the problem's own.
++A failure of the problem itself is not remembered for subgoals (`knownExactFailure?`): its cost is that of a search for
++the problem posed on its own, with the steps of posing it, and not that of the search for a subgoal, which unifies the
++subgoal's type as the search that posed it built it, so that a search that ran into the problem as a subgoal was
++charged more than Lean's search for that subgoal costs. Lean's cache keeps the failure for the problem. A search
++without a shared scope keeps none of this. The caller does not charge it (`withoutHeartbeatsNoThrow`): `noinline`, so
++that the compiler computes the cost in the call, not before it.
++-/
++@[noinline] private def keepOutcome (cacheKey : SynthInstanceCacheKey) (kind : PreprocessKind)
++    (outcome : SynthInstance.Outcome) (result? : Option Expr) (heartbeats : Nat) (shared? : Option SharedSlot)
++    (depthFree : Bool) (maxResultSize : Nat) : MetaM Unit := do
++  let rootCost := if outcome.rootCost.members.isEmpty then { members := #[cacheKey.type.hash.toNat, heartbeats] }
++    else outcome.rootCost.addFirst (heartbeats - outcome.attributed)
++  if let some slot := shared? then
++    withoutHeartbeatsIO <| slot.store (cacheValue kind outcome.result? result?) depthFree rootCost
++  rememberFailedSubgoals outcome.failed outcome.costs outcome.shapes maxResultSize depthFree
++  shareOutcomes outcome.reusable outcome.costs outcome.shapes maxResultSize
++  rememberReads cacheKey outcome.rootReads?
 +
 +private def synthInstanceCoreAux? (type : Expr) (maxResultSize? : Option Nat) (nested : Bool) : MetaM (Option Expr) := do
 +  let report (reads? : Option (Array Name)) : BaseIO Unit :=
@@ -2107,23 +2711,32 @@ index 6a03f99..713b6a0 100644
    let opts ← getOptions
    let maxResultSize := maxResultSize?.getD (synthInstance.maxSize.get opts)
    withTraceNode `Meta.synthInstance
-@@ -974,12 +1682,43 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
+@@ -974,12 +2167,53 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
      match (← get).cache.synthInstance.find? cacheKey with
      | some abstResult? =>
        trace[Meta.synthInstance.cache] "cached: {type}"
 -      let result? ← applyCachedAbstractResult? type abstResult?
-+      report (← cachedReads? cacheKey)
++      withoutHeartbeatsNoThrow do report (← cachedReads? cacheKey)
 +      let result? ← applyCachedAbstractResult? type kind abstResult?
        trace[Meta.synthInstance] "result {result?} (cached)"
        return result?
      | none =>
-+      let shared? ← sharedSlot? cacheKey maxResultSize
++      /- What the scope holds depends on what the runs before shared, so finding, keeping and noting what
++      it holds is not charged, and an answer of another run is charged as its search was, applying it
++      included, in full: Lean's own cache missed, so Lean would search now (`chargeFor`). A run's heartbeats
++      are those of the searches it would make alone (`withoutHeartbeats`). The lookups cannot throw, and cost
++      nothing (`withoutHeartbeatsNoThrow`), so a search costs the same with a shared scope and without one. -/
++      let shared? ← withoutHeartbeatsNoThrow (sharedSlot? cacheKey maxResultSize)
 +      if let some slot := shared? then
-+        if let some abstResult? ← slot.find? then
++        if let some (abstResult?, cost) ← withoutHeartbeatsIO slot.find? then
 +          trace[Meta.synthInstance.cache] "shared: {type}"
-+          report none
++          let charged ← withoutHeartbeatsNoThrow do
++            report none
++            -- Lean's own cache missed, so Lean searches now, with a new table: every problem is charged.
++            chargeFor none cost
++          Lean.Turbo.charge charged
 +          modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert cacheKey abstResult? }
-+          let result? ← applyCachedAbstractResult? type kind abstResult?
++          let result? ← withoutHeartbeats (applyCachedAbstractResult? type kind abstResult?)
 +          trace[Meta.synthInstance] "result {result?} (shared)"
 +          return result?
        trace[Meta.synthInstance.cache] "new: {type}"
@@ -2132,28 +2745,29 @@ index 6a03f99..713b6a0 100644
 +        trace[Meta.synthInstance.shared] "new: {type} depth {(← read).synthPendingDepth} insts {localInsts.size} support {slot.fvars}"
 +      else if !type.hasMVar then
 +        trace[Meta.synthInstance.shared] "new unshared: {type} depth {(← read).synthPendingDepth} insts {localInsts.size}"
-+      let memo? ← memoContext? maxResultSize
-+      if let some memo := memo? then
-+        if (← get).cache.synthInstance.contains (noInstanceKey memo cacheKey) then
-+          trace[Meta.synthInstance] "result none (failed as a subgoal)"
-+          report none
-+          modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert cacheKey none }
-+          return none
-+      let stuckKey? ← if kind matches .noMVars then pure none else stuckProblemKey? type localInsts maxResultSize
++      -- A failure the run remembers for a subgoal (`knownExactFailure?`) does not answer the problem: its cost is that
++      -- of a subgoal's search, which unifies the subgoal's type as the search that posed it built it, and not that of
++      -- the search Lean makes here, as its cache missed.
++      let stuckKey? ← if kind matches .noMVars then pure none
++        else withoutHeartbeatsNoThrow (stuckProblemKey? type localInsts maxResultSize)
 +      if let some stuckKey := stuckKey? then
-+        if let some value := (← get).cache.synthInstance.find? stuckKey then
-+          trace[Meta.synthInstance] "result none (a problem alike failed{if value.isSome then " stuck" else ""})"
-+          report none
-+          if value.isSome then Meta.throwIsDefEqStuck
++        if let some value ← withoutHeartbeatsNoThrow (findMemo? stuckKey) then
++          let stuck := value.expr.isAppOf `_stuckProblem
++          trace[Meta.synthInstance] "result none (a problem alike failed{if stuck then " stuck" else ""})"
++          withoutHeartbeatsIO (report none)
++          -- Lean searches this problem again: the run is charged what the search for the one alike took.
++          Lean.Turbo.charge (value.mvars[0]?.bind (·.rawNatLit?) |>.getD 0)
++          if stuck then Meta.throwIsDefEqStuck
 +          modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert cacheKey none }
 +          return none
 +      let synthPendingCount ← SynthInstance.synthPendingCountRef.get
-+      let enclosingReads ← SynthInstance.takeNestedReads
++      let enclosingReads ← withoutHeartbeatsIO SynthInstance.takeNestedReads
++      let start ← IO.getNumHeartbeats
 +      let outcome ← try withNewMCtxDepth (allowLevelAssignments := true) do
          match kind with
          | .noMVars =>
            /-
-@@ -1001,14 +1740,37 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
+@@ -1001,14 +2235,39 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
            **Note**: We should remove `preprocessOutParam` from the following line as soon as
            Mathlib refactors `OrderDual`.
            -/
@@ -2164,29 +2778,30 @@ index 6a03f99..713b6a0 100644
 +        | .mvarsNoOutputParams => SynthInstance.mainWithFailures type maxResultSize
 +        | .mvarsOutputParams => SynthInstance.mainWithFailures (← preprocessOutParam type) maxResultSize
 +      catch ex =>
-+        discard SynthInstance.takeNestedReads
-+        report none
-+        if let .internal id _ := ex then
-+          if id == isDefEqStuckExceptionId then rememberStuckProblem stuckKey? true
++        let spent := (← IO.getNumHeartbeats) - start
++        withoutHeartbeats do
++          discard SynthInstance.takeNestedReads
++          report none
++          if let .internal id _ := ex then
++            if id == isDefEqStuckExceptionId then rememberStuckProblem stuckKey? true spent
 +        throw ex
 +      let abstResult? := outcome.result?
-+      if abstResult?.isNone then rememberStuckProblem stuckKey? false
++      if abstResult?.isNone then
++        let spent := (← IO.getNumHeartbeats) - start
++        withoutHeartbeatsNoThrow (rememberStuckProblem stuckKey? false spent)
        let result? ← applyAbstractResult? type abstResult?
++      let heartbeats := (← IO.getNumHeartbeats) - start
        trace[Meta.synthInstance] "result {result?}"
--      cacheResult cacheKey kind abstResult? result?
 +      let depthFree := synthPendingCount == (← SynthInstance.synthPendingCountRef.get)
-+      cacheResult cacheKey kind abstResult? result? shared? depthFree
-+      if let some memo := memo? then
-+        if abstResult?.isNone && !cacheKey.type.hasMVar then
-+          modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert (noInstanceKey memo cacheKey) none }
-+      rememberFailedSubgoals outcome.failed maxResultSize depthFree
-+      shareOutcomes outcome.reusable maxResultSize
-+      rememberReads cacheKey outcome.rootReads?
-+      -- What accepting the answer read of nested searches counts too.
-+      let accepted ← SynthInstance.takeNestedReads
-+      report enclosingReads
-+      report (outcome.rootReads?.map (·.classes))
-+      report accepted
+       cacheResult cacheKey kind abstResult? result?
++      -- What the search keeps for later searches is not charged (`keepOutcome`).
++      withoutHeartbeatsNoThrow do
++        keepOutcome cacheKey kind outcome result? heartbeats shared? depthFree maxResultSize
++        -- What accepting the answer read of nested searches counts too.
++        let accepted ← SynthInstance.takeNestedReads
++        report enclosingReads
++        report (outcome.rootReads?.map (·.classes))
++        report accepted
        return result?
  
 +def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : MetaM (Option Expr) := do
@@ -2195,7 +2810,7 @@ index 6a03f99..713b6a0 100644
  def synthInstance? (type : Expr) (maxResultSize? : Option Nat := none) : MetaM (Option Expr) := do profileitM Exception "typeclass inference" (← getOptions) (decl := type.getAppFn.constName?.getD .anonymous) do
    synthInstanceCore? type maxResultSize?
  
-@@ -1035,6 +1797,7 @@ def synthInstance (type : Expr) (maxResultSize? : Option Nat := none) : MetaM Ex
+@@ -1035,6 +2294,7 @@ def synthInstance (type : Expr) (maxResultSize? : Option Nat := none) : MetaM Ex
  set_option compiler.ignoreBorrowAnnotation true in
  @[export lean_synth_pending]
  private def synthPendingImp (mvarId : MVarId) : MetaM Bool := withIncRecDepth <| mvarId.withContext do
@@ -2203,7 +2818,7 @@ index 6a03f99..713b6a0 100644
    let mvarDecl ← mvarId.getDecl
    match mvarDecl.kind with
    | .syntheticOpaque => return false
-@@ -1079,5 +1842,6 @@ builtin_initialize
+@@ -1079,5 +2339,6 @@ builtin_initialize
    registerTraceClass `Meta.synthInstance.unusedArgs
    registerTraceClass `Meta.synthInstance.newAnswer
    registerTraceClass `Meta.synthInstance.cache
@@ -2211,7 +2826,7 @@ index 6a03f99..713b6a0 100644
  
  end Lean.Meta
 diff --git a/src/Lean/Meta/Tactic/Simp/Main.lean b/src/Lean/Meta/Tactic/Simp/Main.lean
-index b648566..dadb351 100644
+index b648566..4ad7461 100644
 --- a/src/Lean/Meta/Tactic/Simp/Main.lean
 +++ b/src/Lean/Meta/Tactic/Simp/Main.lean
 @@ -2,6 +2,7 @@
@@ -2235,119 +2850,8 @@ index b648566..dadb351 100644
  
  /--
  We use `withNewLemmas` whenever updating the local context.
-@@ -768,10 +771,108 @@ def simpCore (e : Expr) (ctx : Simp.Context) (simprocs : SimprocsArray := #[]) (
-   | none   => Simp.mainCore e ctx s (methods := Simp.mkDefaultMethodsCore simprocs)
-   | some d => Simp.mainCore e ctx s (methods := Simp.mkMethods simprocs d (wellBehavedDischarge := false))
- 
-+@[extern "lean_turbo_same_structure"]
-+private opaque sameStructure {α : Type} (a b : @& α) : Bool
-+
-+@[extern "lean_turbo_structure_hash"]
-+private opaque structureHash {α : Type} (a : @& α) : UInt64
-+
-+/-- What `simp` returned, with what it read: `ctx` without its local context indices. -/
-+private structure SimpMemo where
-+  ctx : Simp.Context
-+  insts : LocalInstances
-+  opts : Options
-+  reads : ObjectReads
-+  result : Simp.Result
-+  used : Simp.UsedSimps
-+
-+@[extern "lean_turbo_app_memo_find"]
-+private opaque simpMemoFind (t : @& Expr) (config extra : UInt64) (insts : @& LocalInstances)
-+    (env : @& Environment) (opts : @& Options) : BaseIO (Option SimpMemo)
-+
-+@[extern "lean_turbo_app_memo_store"]
-+private opaque simpMemoStore (t : @& Expr) (config extra : UInt64) (insts : @& LocalInstances)
-+    (env : @& Environment) (opts : @& Options) (value : @& SimpMemo) : BaseIO Bool
-+
-+/-- The fixed key parts of the table, which `SimpMemo.holds` compares by data instead. -/
-+private def simpMemoInsts : LocalInstances := #[]
-+private def simpMemoOpts : Options := {}
-+
-+/-- The number in the key: fresh simp sets of equal data have equal hashes. The top bit keeps these entries
-+apart from those of `mkAppM`, in the same table. -/
-+private def simpMemoExtra (ctx : Simp.Context) (mcfg : Context) : UInt64 :=
-+  mixHash mcfg.defEqFailureExtra (structureHash ctx) ||| ((1 : UInt64) <<< 63)
-+
-+private def SimpMemo.holds (memo : SimpMemo) (ctx : Simp.Context) (mcfg : Context) (opts : Options)
-+    (mctx : MetavarContext) : Bool :=
-+  sameStructure memo.ctx ctx && sameStructure memo.insts mcfg.localInstances && sameStructure memo.opts opts &&
-+    memo.reads.holds mcfg.lctx mctx
-+
-+/-- Whether all lemmas of `ctx` are global: a local one could read any local declaration. -/
-+private def globalLemmasOnly (ctx : Simp.Context) : Bool :=
-+  ctx.simpTheorems.all fun thms => thms.lemmaNames.fold (init := true) fun ok o =>
-+    ok && o matches .decl ..
-+
-+/-- Keeps what `simp` returned for a term without metavariables. -/
-+private def rememberSimp (e : Expr) (ctx : Simp.Context) (env : Environment) (numPostponed lctxReads : Nat)
-+    (r : Simp.Result) (used : Simp.UsedSimps) : MetaM Unit := do
-+  let opts ← getOptions
-+  if r.expr.hasMVar || (r.proof?.any (·.hasMVar)) || numPostponed != (← getNumPostponed) then return
-+  if opts.hasTrace || (unsafe !ptrEq env (← getEnv)) then return
-+  if lctxReads != (← Simp.simpLCtxReadsRef.get) then return
-+  unless globalLemmasOnly ctx do return
-+  let mcfg ← read
-+  let seeds := #[e, r.expr] ++ r.proof?.toArray ++ mcfg.localInstances.map (·.fvar)
-+  let some reads := readsOf? mcfg.lctx (← getMCtx) seeds | return
-+  let memo : SimpMemo := { ctx, insts := mcfg.localInstances, opts, reads, result := r, used }
-+  discard <| simpMemoStore e mcfg.configKey (simpMemoExtra ctx mcfg) simpMemoInsts env simpMemoOpts memo
-+
-+/-- What `simp` returned for `e` if all it read is unchanged. -/
-+private def rememberedSimp? (e : Expr) (ctx : Simp.Context) : MetaM (Option SimpMemo) := do
-+  let mcfg ← read
-+  let some memo ← simpMemoFind e mcfg.configKey (simpMemoExtra ctx mcfg) simpMemoInsts (← getEnv) simpMemoOpts
-+    | return none
-+  return if memo.holds ctx mcfg (← getOptions) (← getMCtx) then some memo else none
-+
-+/-- Whether this call of `simp` may be remembered: in a checked run, on a term without metavariables, with no
-+simproc to run (`simp only` passes an empty set) and no discharger, which could read anything. The options are
-+read first: the bootstrap compiler interprets `simp`, and has none of the memo's natives. -/
-+private def simpMemoApplies (e : Expr) (simprocs : SimprocsArray) (discharge? : Option Simp.Discharge) : MetaM Bool := do
-+  unless (← getOptions).get `synthInstance.sharedScope (0 : Nat) != 0 do return false
-+  unless simprocs.all (fun s => s.pre.root.isEmpty && s.post.root.isEmpty) do return false
-+  return discharge?.isNone && !e.hasMVar && (← read).keepsDefEqFailures && !(← isDiagnosticsEnabled)
-+
-+/-- `simpCore` starting from no used lemmas, finding or keeping its outcome. -/
-+private def simpRemembering (e : Expr) (ctx : Simp.Context) (simprocs : SimprocsArray) (discharge? : Option Simp.Discharge)
-+    (diag : Simp.Diagnostics) : MetaM (Simp.Result × Stats) := do
-+  let keyCtx := ctx.withoutLctxInitIndices
-+  if let some memo ← rememberedSimp? e keyCtx then return (memo.result, { usedTheorems := memo.used, diag })
-+  let env ← getEnv
-+  let numPostponed ← getNumPostponed
-+  let lctxReads ← Simp.simpLCtxReadsRef.get
-+  let (r, s) ← simpCore e ctx simprocs discharge? { diag }
-+  rememberSimp e keyCtx env numPostponed lctxReads r s.usedTheorems
-+  return (r, { s with })
-+
-+/-- `init` with the lemmas of `stats` after its own, as recording them along the way would have it. Lemmas used
-+are only reported, so a run does not depend on those it starts from. -/
-+private def addUsed (init : Simp.State) (stats : Stats) : MetaM Stats := do
-+  if init.usedTheorems.size == 0 then return stats
-+  let usedTheorems := stats.usedTheorems.toArray.foldl Simp.UsedSimps.insert init.usedTheorems
-+  Simp.recordSimpUses { usedTheorems }
-+  return { stats with usedTheorems }
-+
-+private def simpMemoizing (e : Expr) (ctx : Simp.Context) (simprocs : SimprocsArray) (discharge? : Option Simp.Discharge)
-+    (init : Simp.State) : MetaM (Simp.Result × Stats) := do
-+  unless ← simpMemoApplies e simprocs discharge? do
-+    let (r, s) ← simpCore e ctx simprocs discharge? init
-+    return (r, { s with })
-+  let (r, stats) ← simpRemembering e ctx simprocs discharge? init.diag
-+  return (r, ← addUsed init stats)
-+
- def simp (e : Expr) (ctx : Simp.Context) (simprocs : SimprocsArray := #[]) (discharge? : Option Simp.Discharge := none)
-     (stats : Stats := {}) : MetaM (Simp.Result × Stats) := do profileitM Exception "simp" (← getOptions) do
--  let (r, s) ← simpCore e ctx simprocs discharge? { stats with }
--  return (r, { s with })
-+  simpMemoizing e ctx simprocs discharge? { stats with }
- 
- def dsimp (e : Expr) (ctx : Simp.Context) (simprocs : SimprocsArray := #[])
-     (stats : Stats := {}) : MetaM (Expr × Stats) := do profileitM Exception "dsimp" (← getOptions) do
 diff --git a/src/Lean/Meta/Tactic/Simp/Rewrite.lean b/src/Lean/Meta/Tactic/Simp/Rewrite.lean
-index 8512275..8128936 100644
+index 8512275..8fe3990 100644
 --- a/src/Lean/Meta/Tactic/Simp/Rewrite.lean
 +++ b/src/Lean/Meta/Tactic/Simp/Rewrite.lean
 @@ -2,6 +2,7 @@
@@ -2384,7 +2888,7 @@ index 8512275..8128936 100644
    withNewMCtxDepth do
      let val  ← thm.getValue
      let type ← inferType val
-@@ -184,6 +190,88 @@ def tryTheoremWithExtraArgs? (e : Expr) (thm : SimpTheorem) (numExtraArgs : Nat)
+@@ -184,6 +190,126 @@ def tryTheoremWithExtraArgs? (e : Expr) (thm : SimpTheorem) (numExtraArgs : Nat)
      let lhs := type.appFn!.appArg!
      tryTheoremCore lhs xs bis val type e thm numExtraArgs
  
@@ -2402,11 +2906,14 @@ index 8512275..8128936 100644
 +  implicitDefEqProofs : Bool
 +  deriving BEq, Hashable
 +
-+/-- What applying a lemma to a term came to, `none` if it did not apply, with what the attempt read. -/
++/-- What applying a lemma to a term came to, `none` if it did not apply, with what the attempt read and what a repeat
++is charged: the heartbeats the attempt took, less the result object of the `checkSystem` with which a repeat checks
++the limit, which stands in for the attempt's. -/
 +private structure RememberedRewrite where
 +  setting : RewriteSetting
 +  reads : ObjectReads
 +  result? : Option Result
++  work : Nat
 +
 +@[extern "lean_turbo_rewrite_memo_find"]
 +private opaque rewriteMemoFind (e proof : @& Expr) (config extra : UInt64) (insts : @& LocalInstances)
@@ -2426,7 +2933,7 @@ index 8512275..8128936 100644
 +interprets `simp`, and has none of the memo's natives. -/
 +private def remembersRewrites : SimpM Bool := do
 +  let opts ← getOptions
-+  unless opts.get `synthInstance.sharedScope (0 : Nat) != 0 do return false
++  unless opts.natNeZero `synthInstance.sharedScope do return false
 +  return !opts.hasTrace && (← readThe Meta.Context).keepsDefEqFailures && !(← isDiagnosticsEnabled)
 +
 +private def rewriteSetting (thm : SimpTheorem) (numExtraArgs : Nat) : SimpM RewriteSetting := do
@@ -2435,45 +2942,80 @@ index 8512275..8128936 100644
 +           extra := (← readThe Meta.Context).defEqFailureExtra, rfl := thm.rfl, backwardRfl := thm.backwardRfl,
 +           perm := thm.perm, implicitDefEqProofs := ctx.config.implicitDefEqProofs }
 +
-+/-- What applying `thm` to `e` came to before, if everything the attempt read is still the same object. -/
++/-- What applying `thm` to `e` came to before, if everything the attempt read is still the same object. Checking
++that takes a step for each object the attempt read, at most twice the heartbeats it took (`rememberRewrite`). -/
 +private def rememberedRewrite? (e : Expr) (thm : SimpTheorem) (setting : RewriteSetting) :
-+    SimpM (Option (Option Result)) := do
++    SimpM (Option RememberedRewrite) := do
 +  let ctx ← readThe Meta.Context
 +  let some memo ← rewriteMemoFind e thm.proof ctx.configKey (hash setting) ctx.localInstances (← getEnv) (← getOptions)
 +    | return none
 +  unless memo.setting == setting && memo.reads.holds ctx.lctx (← getMCtx) do return none
-+  return some memo.result?
++  return some memo
 +
-+/-- Remembers what applying `thm` to `e` came to, if the attempt asked no discharger and left the environment as
-+it was. It then read the term, the lemma, the local instances, what these depend on, and `setting`, and a result
-+is built from these alone. Nothing is kept if one of them holds a metavariable without an assignment, which
-+could be assigned later. -/
-+private def rememberRewrite (e : Expr) (thm : SimpTheorem) (setting : RewriteSetting) (env : Environment)
-+    (discharges : Nat) (result? : Option Result) : SimpM Unit := do
-+  unless discharges == (← dischargeCallsRef.get) && sameEnvironment env (← getEnv) do return
++/-- The least heartbeats an attempt must take to be remembered: finding what it read is not charged, and most
++attempts take fewer. -/
++private def rewriteMemoMinWork : Nat := 64
++
++/-- Remembers what applying the lemma of `proof` to `e` came to (`result?`), measured from the count `start` until now,
++without charging for it: in `BaseIO`, nothing is allocated after the count is set back. Only an attempt that took
++`rewriteMemoMinWork` heartbeats or more is remembered, and finding what it read visits at most twice as many subterms
++and declarations as it took heartbeats, so that the work done uncharged stays within a constant times the work
++charged. An attempt is remembered if it asked no discharger and left the environment as it was (`unchanged`). It
++then read the term, the lemma, the local instances, what these depend on, and `setting`, and a result is built from
++these alone. Nothing is kept if one of them holds a metavariable without an assignment, which could be assigned
++later. -/
++private def rememberRewrite (e proof : Expr) (setting : RewriteSetting) (config : UInt64)
++    (insts : LocalInstances) (lctx : LocalContext) (mctx : MetavarContext) (env : Environment) (opts : Options)
++    (discharges : Nat) (unchanged : Bool) (result? : Option Result) (start : Nat) : BaseIO Unit := do
++  let done ← IO.getNumHeartbeats
++  let work := done - start
++  let fuel := 2 * work
++  if work >= rewriteMemoMinWork && unchanged && discharges == (← dischargeCallsRef.get) &&
++      insts.size + 2 <= fuel then
++    if let some reads := readsWithin? lctx mctx (#[e, proof] ++ insts.map (·.fvar)) fuel then
++      discard <| rewriteMemoStore e proof config (hash setting) insts env opts
++        { setting, reads, result?, work := work - 1 }
++  IO.setNumHeartbeats done
++
++/-- The environment, taken out of the core state here. Read with `getEnv`, it is taken out only where it is used, which
++the compilers of v4.33 and v4.34 put after the attempt: the whole state was held meanwhile, so the attempt's first
++change to it copied it, a heartbeat that a plain run does not spend (B313). -/
++@[noinline] private def environmentNow : CoreM Environment := getEnv
++
++/-- `tryTheoremWithExtraArgsCore`, in a run that remembers attempts: a repeat is charged what the attempt took, and
++neither looking for a repeat nor remembering an attempt is charged. The count is read on entry and set back to it after
++the lookup; after an attempt, `rememberRewrite` sets it to where the attempt left it, and the attempt's own result
++object is returned. Nothing the attempt changes is held across it but the environment (`environmentNow`). -/
++private def tryTheoremRemembering (e : Expr) (thm : SimpTheorem) (numExtraArgs : Nat) : SimpM (Option Result) := do
++  let start ← IO.getNumHeartbeats
++  let setting ← rewriteSetting thm numExtraArgs
++  let memo? ← rememberedRewrite? e thm setting
++  -- An attempt that applies the lemma records its use, and nothing else outside its result; `memo.work` counts it.
++  if let some memo := memo? then
++    if memo.result?.isSome then recordSimpTheorem thm.origin
++  let env ← environmentNow
++  let discharges ← dischargeCallsRef.get
++  IO.setNumHeartbeats start
++  if let some memo := memo? then
++    -- `lean` makes the attempt again: the repeat is charged what the attempt took (a recorded charge), and the
++    -- heartbeat limit is checked, as the attempt checks it.
++    Lean.Turbo.charge memo.work
++    checkSystem "simp"
++    return memo.result?
++  let r ← tryTheoremWithExtraArgsCore e thm numExtraArgs
 +  let ctx ← readThe Meta.Context
-+  let seeds := #[e, thm.proof] ++ ctx.localInstances.map (·.fvar)
-+  let some reads := readsOf? ctx.lctx (← getMCtx) seeds | return
-+  discard <| rewriteMemoStore e thm.proof ctx.configKey (hash setting) ctx.localInstances env (← getOptions)
-+    { setting, reads, result? }
++  rememberRewrite e thm.proof setting ctx.configKey ctx.localInstances ctx.lctx (← getMCtx) env (← getOptions)
++    discharges (sameEnvironment env (← getEnv)) r start
++  return r
 +
 +def tryTheoremWithExtraArgs? (e : Expr) (thm : SimpTheorem) (numExtraArgs : Nat) : SimpM (Option Result) := do
 +  unless ← remembersRewrites do return ← tryTheoremWithExtraArgsCore e thm numExtraArgs
-+  let setting ← rewriteSetting thm numExtraArgs
-+  if let some remembered ← rememberedRewrite? e thm setting then
-+    -- An attempt that applies the lemma records its use, and nothing else outside its result.
-+    if remembered.isSome then recordSimpTheorem thm.origin
-+    return remembered
-+  let env ← getEnv
-+  let discharges ← dischargeCallsRef.get
-+  let r ← tryTheoremWithExtraArgsCore e thm numExtraArgs
-+  rememberRewrite e thm setting env discharges r
-+  return r
++  tryTheoremRemembering e thm numExtraArgs
 +
  def tryTheorem? (e : Expr) (thm : SimpTheorem) : SimpM (Option Result) := do
    withNewMCtxDepth do
      let val  ← thm.getValue
-@@ -573,7 +661,12 @@ where
+@@ -573,7 +699,12 @@ where
      | .forallE _ d b _ => (d.isEq || d.isHEq || b.hasLooseBVar 0) && go b
      | _ => e.isFalse
  
@@ -2486,29 +3028,6 @@ index 8512275..8128936 100644
    let lctxInitIndices := (← readThe Simp.Context).lctxInitIndices
    let contextual := (← getConfig).contextual
    (← getLCtx).findDeclRevM? fun localDecl => do
-diff --git a/src/Lean/Meta/Tactic/Simp/Types.lean b/src/Lean/Meta/Tactic/Simp/Types.lean
-index 478b7f8..bc436d1 100644
---- a/src/Lean/Meta/Tactic/Simp/Types.lean
-+++ b/src/Lean/Meta/Tactic/Simp/Types.lean
-@@ -2,6 +2,7 @@
- Copyright (c) 2020 Microsoft Corporation. All rights reserved.
- Released under Apache 2.0 license as described in the file LICENSE.
- Authors: Leonardo de Moura
-+Modified by Uncharted Intelligence for Leaner (see NOTICE).
- -/
- module
- prelude
-@@ -195,6 +196,10 @@ def Context.setSimpTheorems (c : Context) (simpTheorems : SimpTheoremsArray) : C
- def Context.setLctxInitIndices (c : Context) : MetaM Context :=
-   return { c with lctxInitIndices := (← getLCtx).numIndices }
- 
-+/-- `c` without what only discharging by assumption reads (see `simpLCtxReadsRef`). -/
-+def Context.withoutLctxInitIndices (c : Context) : Context :=
-+  { c with lctxInitIndices := 0 }
-+
- def Context.setAutoUnfold (c : Context) : Context :=
-   { c with config.autoUnfold := true }
- 
 diff --git a/src/Lean/Meta/WHNF.lean b/src/Lean/Meta/WHNF.lean
 index a395af2..7a4da77 100644
 --- a/src/Lean/Meta/WHNF.lean
@@ -2638,7 +3157,7 @@ index a395af2..7a4da77 100644
  /-- If `e` is a projection function that satisfies `p`, then reduce it -/
  def reduceProjOf? (e : Expr) (p : Name → Bool) : MetaM (Option Expr) := do
 diff --git a/src/Lean/MetavarContext.lean b/src/Lean/MetavarContext.lean
-index 4a11d8b..feaa7df 100644
+index 4a11d8b..3b607f0 100644
 --- a/src/Lean/MetavarContext.lean
 +++ b/src/Lean/MetavarContext.lean
 @@ -2,6 +2,7 @@
@@ -2679,19 +3198,23 @@ index 4a11d8b..feaa7df 100644
  /--
  Substitutes assigned metavariables in `e` with their assigned value according to the
  `MetavarContext`, recursively.
-@@ -670,6 +688,11 @@ def instantiateLCtxMVars [Monad m] [MonadMCtx m] (lctx : LocalContext) : m Local
+@@ -670,6 +688,15 @@ def instantiateLCtxMVars [Monad m] [MonadMCtx m] (lctx : LocalContext) : m Local
  
  def instantiateMVarDeclMVars [Monad m] [MonadMCtx m] (mvarId : MVarId) : m Unit := do
    let mvarDecl     := (← getMCtx).getDecl mvarId
 +  -- Entering a tactic on a closed goal needs no assignment substitution. Rebuilding and
 +  -- maximally sharing its entire local context would only copy unchanged declarations.
-+  unless mvarDecl.type.hasMVar || mvarDecl.lctx.any (fun d =>
-+      d.type.hasMVar || (d.value? true).any (·.hasMVar)) do
++  -- A context with holes (erased declarations, such as unused section variables) is
++  -- rebuilt all the same: the rebuild compacts it, and tactics count on a tactic block's
++  -- goal having no holes (`grind` indexes hypotheses by their position in `decls`).
++  unless mvarDecl.type.hasMVar || mvarDecl.lctx.decls.any (fun
++      | none => true
++      | some d => d.type.hasMVar || (d.value? true).any (·.hasMVar)) do
 +    return
    let lctx ← instantiateLCtxMVars mvarDecl.lctx
    let type ← instantiateMVars mvarDecl.type
    let (lctx, type) := ShareCommon.shareCommon' (lctx, type)
-@@ -1075,6 +1098,20 @@ def collectForwardDeps (lctx : LocalContext) (toRevert : Array Expr) (generalize
+@@ -1075,6 +1102,20 @@ def collectForwardDeps (lctx : LocalContext) (toRevert : Array Expr) (generalize
      let newToRevert      := if (← preserveOrder) then toRevert else Array.mkEmpty toRevert.size
      let firstDeclToVisit := getLocalDeclWithSmallestIdx lctx toRevert
      let initSize         := newToRevert.size
@@ -2713,7 +3236,7 @@ index 4a11d8b..feaa7df 100644
        if initSize.any fun i _ => decl.fvarId == newToRevert[i]!.fvarId! then
          return newToRevert
 diff --git a/src/Lean/ScopedEnvExtension.lean b/src/Lean/ScopedEnvExtension.lean
-index 69a91df..ba4c150 100644
+index 69a91df..da0b246 100644
 --- a/src/Lean/ScopedEnvExtension.lean
 +++ b/src/Lean/ScopedEnvExtension.lean
 @@ -2,6 +2,7 @@
@@ -2724,7 +3247,7 @@ index 69a91df..ba4c150 100644
  -/
  module
  
-@@ -208,6 +209,34 @@ def ScopedEnvExtension.getState [Inhabited σ] (ext : ScopedEnvExtension α β 
+@@ -208,6 +209,40 @@ def ScopedEnvExtension.getState [Inhabited σ] (ext : ScopedEnvExtension α β 
    | top :: _ => top.state
    | _        => unreachable!
  
@@ -2740,14 +3263,20 @@ index 69a91df..ba4c150 100644
 +  activationsRef.modify fun m => (if m.size < 1024 then m else {}).insert key value
 +
 +private unsafe def addScopedEntriesUnsafe {σ β : Type} (addEntry : σ → β → σ) (state : σ) (bs : PArray β) : σ :=
-+  let key := (ptrAddrUnsafe state, ptrAddrUnsafe bs)
-+  match unsafeBaseIO (findActivation key) with
-+  | some (_, _, result) => unsafeCast result
-+  | none =>
-+    let result := bs.foldl addEntry state
-+    unsafeBaseIO do
-+      storeActivation key (unsafeCast state, unsafeCast bs, unsafeCast result)
-+      return result
++  unsafeBaseIO do
++    -- A kept activation is found for no heartbeats by later requests that open the namespace in the same state,
++    -- so making it costs none either: a request's heartbeats do not depend on what the requests before it opened
++    -- (as `Environment.realizeValue` keeps a realization's from depending on which thread made it first).
++    let start ← IO.getNumHeartbeats
++    let key := (ptrAddrUnsafe state, ptrAddrUnsafe bs)
++    let result : σ ← match ← findActivation key with
++      | some (_, _, result) => pure (unsafeCast result)
++      | none =>
++        let result := bs.foldl addEntry state
++        storeActivation key (unsafeCast state, unsafeCast bs, unsafeCast result)
++        pure result
++    IO.setNumHeartbeats start
++    return result
 +
 +/-- `state` with the scoped entries `bs` of a namespace added. Activating the same namespace in the
 +same state gives the same state object again, so that consumers telling extension states apart by
@@ -2759,7 +3288,7 @@ index 69a91df..ba4c150 100644
  def ScopedEnvExtension.activateScoped (ext : ScopedEnvExtension α β σ) (env : Environment) (namespaceName : Name) : Environment :=
    ext.ext.modifyState (asyncMode := .local) env fun s =>
      match s.stateStack with
-@@ -220,11 +249,8 @@ def ScopedEnvExtension.activateScoped (ext : ScopedEnvExtension α β σ) (env :
+@@ -220,11 +255,8 @@ def ScopedEnvExtension.activateScoped (ext : ScopedEnvExtension α β σ) (env :
            match s.scopedEntries.map.find? namespaceName with
            | none =>
              { top with activeScopes := activeScopes }

@@ -155,6 +155,27 @@ class PreparedTests(unittest.TestCase):
         self.assertFalse(server.send(dict(id="old", op="check-prepared", handle=handle, cmd=request()["cmd"]))["ok"])
         self.prepare(server=server)
 
+    def test_a_check_deadline_leaves_preparations_alone(self):
+        # `--deadline-ms` is each check's budget. It stopped `prepare` too, though building a context for later
+        # checks is charged to none of them, so a header slower than one check could not be prepared at all;
+        # and a preparation stopped by a deadline was answered `prepare-failed`, "interrupted", `timeout: false`.
+        server = Resident("--deadline-ms", "200")
+        self.addCleanup(server.close)
+        slow = ("open Lean Elab Command in\nrun_cmd liftCoreM do\n  for _ in [0:600] do\n"
+                "    IO.sleep 1\n    Core.checkSystem \"slow header\"")
+        handle = self.prepare(header=slow, server=server)
+        result = server.send(dict(id="c", op="check-prepared", handle=handle, cmd="theorem t : True := trivial"))
+        self.assertTrue(result["ok"], result)
+        # Checks still have the deadline.
+        result = server.send(dict(id="slow", op="check-prepared", handle=handle,
+                                  cmd=slow.replace("600", "60000").replace("header", "check") + "\ntheorem t : True := trivial"))
+        self.assertEqual((result["status"], result["timeout"]), ("timeout", True), result)
+        # A preparation's own deadline applies, and is reported as one.
+        result = server.send(dict(id="p", op="prepare", target="t", statement="True", header=slow + "\n-- again",
+                                  deadline_ms=200))
+        self.assertEqual((result["status"], result["ok"], result["timeout"]), ("timeout", False, True), result)
+        self.assertNotIn("handle", result)
+
     def test_policy_stays_opt_in(self):
         server = Resident("--strict")
         self.addCleanup(server.close)

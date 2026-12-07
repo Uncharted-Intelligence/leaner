@@ -6,16 +6,23 @@ without a Lean toolchain or a 7 GB Mathlib. It implements the protocol the
 client actually depends on, and nothing about Lean:
 
 * batch mode reads `{"id","cmd"}` lines and answers one verdict each, in a
-  deliberately shuffled order so the client's re-ordering is exercised;
+  deliberately shuffled order so the client's re-ordering is exercised; in
+  kernel mode a term's `value` stands in for `cmd`;
 * tactic mode answers `init`, `apply`, `apply_many`, `drop` and `stats`;
 * a `cmd` or tactic containing `BOOM` fails, `HANG` never answers, `HARD_EXIT`
   exits with the server's hard-timeout status, and `GARBAGE` emits a line that
   is not JSON -- the ways the real thing goes wrong;
 * with `--stream` (pool mode) each verdict is written as its request is read,
   and the process stays up until stdin closes; a `cmd` containing `DIE` makes
-  it exit mid-batch, which is what a pool that has lost every worker does.
+  it exit mid-batch, which is what a pool that has lost every worker does. A
+  `cmd` containing `SLOW` is answered after a second, the time a long check
+  takes, and nothing else is read meanwhile; one containing `HOLD` is answered
+  only when a cancel names it (`canceled`), or when stdin closes. A cancel for
+  an id it has not read is ignored, as the engine ignores it.
 
-It also refuses bad arguments with exit 2, like the real binary.
+It also refuses bad arguments with exit 2, like the real binary. With
+`FAKE_LEANER_STARTUP_S` set, batch, pool and tactic modes wait that many seconds
+before reading their input, as the real engine does while it imports.
 
 As `leaner check --json FILE...` it answers one verdict per `.lean` file, or per
 line of a `.jsonl` list, and exits as the command does: 0 when every proof is
@@ -93,17 +100,35 @@ def parse_args(argv: list[str]) -> dict[str, object]:
     return opts
 
 
-def run_batch(stream: bool = False) -> None:
+def run_batch(stream: bool = False, kernel: bool = False) -> None:
+    time.sleep(float(os.environ.get("FAKE_LEANER_STARTUP_S", "0")))
     out = []
+    held: dict[str, dict[str, object]] = {}
+    n = -1
     for line in sys.stdin:
         line = line.strip()
         if not line:
             continue
+        n += 1
         req = json.loads(line)
         if stream and req.get("op") == "cancel":
-            continue    # as the engine: stops the request if it is still running, and answers nothing
-        cmd = str(req.get("cmd", ""))
-        rid = str(req.get("id", "?"))
+            # As the engine: a request still being checked stops and is answered as canceled; the cancel itself
+            # answers nothing.
+            rid = str(req.get("id", "?"))
+            if rid in held:
+                del held[rid]
+                print(json.dumps({"id": rid, "ok": False, "canceled": True, "errors": ["canceled"], "ms": 1}),
+                      flush=True)
+            continue
+        # A term line (kernel mode) has no `cmd`: its value stands in for it. A line without an `id` is named by
+        # its position, as the engine names it.
+        cmd = json.dumps(req.get("value", "")) if kernel else str(req.get("cmd", ""))
+        rid = str(req.get("id", f"req-{n}" if kernel else "?"))
+        if stream and "HOLD" in cmd:
+            held[rid] = req
+            continue
+        if stream and "SLOW" in cmd:
+            time.sleep(1.0)
         if "GARBAGE" in cmd:
             print("this is not json", flush=True)
             continue
@@ -129,12 +154,16 @@ def run_batch(stream: bool = False) -> None:
             print(json.dumps(row), flush=True)
         else:
             out.append(row)
+    for rid in held:
+        print(json.dumps({"id": rid, "ok": False, "canceled": False, "errors": ["never canceled"], "ms": 1}),
+              flush=True)
     # Completion order, not request order: the client must restore it.
     for row in reversed(out):
         print(json.dumps(row))
 
 
 def run_tactic() -> None:
+    time.sleep(float(os.environ.get("FAKE_LEANER_STARTUP_S", "0")))
     states: list[dict | None] = []
 
     def alloc(n_goals: int) -> int:
@@ -298,8 +327,10 @@ def run_leaner(argv: list[str]) -> None:
                 if not importable(module):
                     cannot_import(module)
             with open(path) as handle:
-                lines = [line for line in handle.read().splitlines() if line.strip()]
+                lines = handle.read().splitlines()
             for number, line in enumerate(lines, 1):
+                if not line.strip():
+                    continue
                 try:
                     request = json.loads(line)
                 except json.JSONDecodeError:
@@ -343,7 +374,7 @@ def main() -> None:
     else:
         if opts["stream"] and opts["mode"] not in ("pool", "kernel"):
             die(f"--stream is only valid with --mode pool or kernel: {opts['mode']} answers in request order from a batch read up front")
-        run_batch(stream=bool(opts["stream"]))
+        run_batch(stream=bool(opts["stream"]), kernel=opts["mode"] == "kernel")
 
 
 if __name__ == "__main__":

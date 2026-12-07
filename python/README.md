@@ -101,7 +101,8 @@ its check after that many milliseconds and answers with `timeout=True`.
 life of the object, and checks each batch of requests in its worker processes,
 as `leaner serve` does. `BatchChecker` starts a process per call and pays for
 the imports each time. `race` checks several proofs of one statement at once and
-returns the first that passes, and `cancel` stops a request from another thread.
+returns the first that passes without `sorry`, and `cancel` stops a request from
+another thread.
 
 A verdict carries `ok`, `failure_reason`, `errors`, `warnings`, `decls`,
 `axioms`, `bad_axioms`, `declared_axiom`, `used_sorry`, `canceled`, `timeout`,
@@ -109,7 +110,7 @@ timings, and `raw`, the engine's answer as it came.
 
 | argument | default | meaning |
 |---|---|---|
-| `jobs` | 8 | worker processes, each checking one proof at a time; more than the number of physical cores does not help |
+| `jobs` | 8 | worker processes, each checking one proof at a time; more help up to the number of hardware threads ([running Leaner fast](../docs/performance.md#workers)) |
 | `spares` | `max(2, jobs // 2)` | how many workers may be replaced, after a proof crashes or hangs one, before the run gives up |
 | `heartbeats` | 200000 | elaboration budget per check; 0 is unlimited |
 | `timeout_s` | 60 | wall-clock cap per check; a worker past it is replaced |
@@ -118,7 +119,7 @@ timings, and `raw`, the engine's answer as it came.
 | `stop_at_first_error` | `False` | stop checking a proof on its first error |
 | `block_helpers` | `0` | fork up to N helpers for long proofs' `have`/`calc` blocks |
 | `header_cache` | `None` | cache up to N elaborated trusted headers across statements |
-| `snapshot` | `None` | pre-saved header snapshot file (from `leaner.snapshot(...)`) |
+| `snapshot` | `None` | header snapshot file saved for the same `imports` (from `leaner.snapshot(...)`; a tactic server's with `tactics=True`) |
 | `prebuild_search` | `False` | build the `exact?`/`apply?`/`rw?` indexes once before the workers start |
 
 ## Searching one tactic at a time
@@ -137,7 +138,14 @@ with TacticServer(imports="Lean", use_lake_env=False, timeout_s=30) as server:
 The server holds proof states between calls. `apply` raises when a tactic
 fails; `try_apply` and `apply_many` return a `StepResult` instead. Each step may
 carry its own `heartbeats` and `timeout_ms`. A step that does not stop in time
-restarts the server, and states of the old process are refused afterwards.
+restarts the server. Whenever a server process ends (a timeout, a crash, or
+`close`), the states it issued are refused afterwards, never sent to the
+process that replaces it.
+
+The client waits `request_timeout_s` (120 s) for each answer; keep it above the
+server's own `timeout_s`. A new process answers nothing until its imports are
+loaded, so the first request after a start waits for that under
+`start_timeout_s` (600 s) instead.
 
 `done` means that no goals are left; `proved` means that the finished proof also
 passed Lean's kernel. Neither excludes `sorry`, which closes every goal: count a
@@ -184,7 +192,8 @@ from leaner import build, doctor, lake, snapshot
 doctor(project="~/my-project")                           # check toolchain, PATH, Lake env
 lake("exe", "cache", "get", project="~/my-project")      # any Lake command
 done = build(project="~/my-project")                     # lake build, as `leaner build`
-snapshot("mathlib.snap", project="~/my-project")         # save a fast-start snapshot
+snapshot("mathlib.snap", project="~/my-project")         # save a fast-start snapshot for checks
+snapshot("tactics.snap", tactics=True, project="~/my-project")  # and one for tactic servers
 print(done.returncode)
 ```
 

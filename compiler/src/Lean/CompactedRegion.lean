@@ -99,7 +99,9 @@ public unsafe opaque CompactedRegion.save {α : Type} (fname : @& System.FilePat
 /--
 Like `CompactedRegion.save`, except objects in `first` are compacted before `data`, which controls
 the file layout: objects reachable from `data` that were already written through `first` are not
-written again.
+written again. Not for `.olean` files: `leantar`, with which Lake's artifact cache and Mathlib's
+`cache` archive them, writes a file back in `save`'s order, so a file written in another order
+comes back from a cache with other bytes, and so under another hash.
 -/
 @[extern "lean_compacted_region_save_ordered"]
 public unsafe opaque CompactedRegion.saveOrdered {α : Type} (fname : @& System.FilePath) (key : @& Name)

@@ -204,11 +204,14 @@ private structure RewriteSetting where
   implicitDefEqProofs : Bool
   deriving BEq, Hashable
 
-/-- What applying a lemma to a term came to, `none` if it did not apply, with what the attempt read. -/
+/-- What applying a lemma to a term came to, `none` if it did not apply, with what the attempt read and what a repeat
+is charged: the heartbeats the attempt took, less the result object of the `checkSystem` with which a repeat checks
+the limit, which stands in for the attempt's. -/
 private structure RememberedRewrite where
   setting : RewriteSetting
   reads : ObjectReads
   result? : Option Result
+  work : Nat
 
 @[extern "lean_turbo_rewrite_memo_find"]
 private opaque rewriteMemoFind (e proof : @& Expr) (config extra : UInt64) (insts : @& LocalInstances)
@@ -228,7 +231,7 @@ unifier holds no closure and records nothing it unfolds. The options are read fi
 interprets `simp`, and has none of the memo's natives. -/
 private def remembersRewrites : SimpM Bool := do
   let opts ← getOptions
-  unless opts.get `synthInstance.sharedScope (0 : Nat) != 0 do return false
+  unless opts.natNeZero `synthInstance.sharedScope do return false
   return !opts.hasTrace && (← readThe Meta.Context).keepsDefEqFailures && !(← isDiagnosticsEnabled)
 
 private def rewriteSetting (thm : SimpTheorem) (numExtraArgs : Nat) : SimpM RewriteSetting := do
@@ -237,40 +240,75 @@ private def rewriteSetting (thm : SimpTheorem) (numExtraArgs : Nat) : SimpM Rewr
            extra := (← readThe Meta.Context).defEqFailureExtra, rfl := thm.rfl, backwardRfl := thm.backwardRfl,
            perm := thm.perm, implicitDefEqProofs := ctx.config.implicitDefEqProofs }
 
-/-- What applying `thm` to `e` came to before, if everything the attempt read is still the same object. -/
+/-- What applying `thm` to `e` came to before, if everything the attempt read is still the same object. Checking
+that takes a step for each object the attempt read, at most twice the heartbeats it took (`rememberRewrite`). -/
 private def rememberedRewrite? (e : Expr) (thm : SimpTheorem) (setting : RewriteSetting) :
-    SimpM (Option (Option Result)) := do
+    SimpM (Option RememberedRewrite) := do
   let ctx ← readThe Meta.Context
   let some memo ← rewriteMemoFind e thm.proof ctx.configKey (hash setting) ctx.localInstances (← getEnv) (← getOptions)
     | return none
   unless memo.setting == setting && memo.reads.holds ctx.lctx (← getMCtx) do return none
-  return some memo.result?
+  return some memo
 
-/-- Remembers what applying `thm` to `e` came to, if the attempt asked no discharger and left the environment as
-it was. It then read the term, the lemma, the local instances, what these depend on, and `setting`, and a result
-is built from these alone. Nothing is kept if one of them holds a metavariable without an assignment, which
-could be assigned later. -/
-private def rememberRewrite (e : Expr) (thm : SimpTheorem) (setting : RewriteSetting) (env : Environment)
-    (discharges : Nat) (result? : Option Result) : SimpM Unit := do
-  unless discharges == (← dischargeCallsRef.get) && sameEnvironment env (← getEnv) do return
+/-- The least heartbeats an attempt must take to be remembered: finding what it read is not charged, and most
+attempts take fewer. -/
+private def rewriteMemoMinWork : Nat := 64
+
+/-- Remembers what applying the lemma of `proof` to `e` came to (`result?`), measured from the count `start` until now,
+without charging for it: in `BaseIO`, nothing is allocated after the count is set back. Only an attempt that took
+`rewriteMemoMinWork` heartbeats or more is remembered, and finding what it read visits at most twice as many subterms
+and declarations as it took heartbeats, so that the work done uncharged stays within a constant times the work
+charged. An attempt is remembered if it asked no discharger and left the environment as it was (`unchanged`). It
+then read the term, the lemma, the local instances, what these depend on, and `setting`, and a result is built from
+these alone. Nothing is kept if one of them holds a metavariable without an assignment, which could be assigned
+later. -/
+private def rememberRewrite (e proof : Expr) (setting : RewriteSetting) (config : UInt64)
+    (insts : LocalInstances) (lctx : LocalContext) (mctx : MetavarContext) (env : Environment) (opts : Options)
+    (discharges : Nat) (unchanged : Bool) (result? : Option Result) (start : Nat) : BaseIO Unit := do
+  let done ← IO.getNumHeartbeats
+  let work := done - start
+  let fuel := 2 * work
+  if work >= rewriteMemoMinWork && unchanged && discharges == (← dischargeCallsRef.get) &&
+      insts.size + 2 <= fuel then
+    if let some reads := readsWithin? lctx mctx (#[e, proof] ++ insts.map (·.fvar)) fuel then
+      discard <| rewriteMemoStore e proof config (hash setting) insts env opts
+        { setting, reads, result?, work := work - 1 }
+  IO.setNumHeartbeats done
+
+/-- The environment, taken out of the core state here. Read with `getEnv`, it is taken out only where it is used, which
+the compilers of v4.33 and v4.34 put after the attempt: the whole state was held meanwhile, so the attempt's first
+change to it copied it, a heartbeat that a plain run does not spend (B313). -/
+@[noinline] private def environmentNow : CoreM Environment := getEnv
+
+/-- `tryTheoremWithExtraArgsCore`, in a run that remembers attempts: a repeat is charged what the attempt took, and
+neither looking for a repeat nor remembering an attempt is charged. The count is read on entry and set back to it after
+the lookup; after an attempt, `rememberRewrite` sets it to where the attempt left it, and the attempt's own result
+object is returned. Nothing the attempt changes is held across it but the environment (`environmentNow`). -/
+private def tryTheoremRemembering (e : Expr) (thm : SimpTheorem) (numExtraArgs : Nat) : SimpM (Option Result) := do
+  let start ← IO.getNumHeartbeats
+  let setting ← rewriteSetting thm numExtraArgs
+  let memo? ← rememberedRewrite? e thm setting
+  -- An attempt that applies the lemma records its use, and nothing else outside its result; `memo.work` counts it.
+  if let some memo := memo? then
+    if memo.result?.isSome then recordSimpTheorem thm.origin
+  let env ← environmentNow
+  let discharges ← dischargeCallsRef.get
+  IO.setNumHeartbeats start
+  if let some memo := memo? then
+    -- `lean` makes the attempt again: the repeat is charged what the attempt took (a recorded charge), and the
+    -- heartbeat limit is checked, as the attempt checks it.
+    Lean.Turbo.charge memo.work
+    checkSystem "simp"
+    return memo.result?
+  let r ← tryTheoremWithExtraArgsCore e thm numExtraArgs
   let ctx ← readThe Meta.Context
-  let seeds := #[e, thm.proof] ++ ctx.localInstances.map (·.fvar)
-  let some reads := readsOf? ctx.lctx (← getMCtx) seeds | return
-  discard <| rewriteMemoStore e thm.proof ctx.configKey (hash setting) ctx.localInstances env (← getOptions)
-    { setting, reads, result? }
+  rememberRewrite e thm.proof setting ctx.configKey ctx.localInstances ctx.lctx (← getMCtx) env (← getOptions)
+    discharges (sameEnvironment env (← getEnv)) r start
+  return r
 
 def tryTheoremWithExtraArgs? (e : Expr) (thm : SimpTheorem) (numExtraArgs : Nat) : SimpM (Option Result) := do
   unless ← remembersRewrites do return ← tryTheoremWithExtraArgsCore e thm numExtraArgs
-  let setting ← rewriteSetting thm numExtraArgs
-  if let some remembered ← rememberedRewrite? e thm setting then
-    -- An attempt that applies the lemma records its use, and nothing else outside its result.
-    if remembered.isSome then recordSimpTheorem thm.origin
-    return remembered
-  let env ← getEnv
-  let discharges ← dischargeCallsRef.get
-  let r ← tryTheoremWithExtraArgsCore e thm numExtraArgs
-  rememberRewrite e thm setting env discharges r
-  return r
+  tryTheoremRemembering e thm numExtraArgs
 
 def tryTheorem? (e : Expr) (thm : SimpTheorem) : SimpM (Option Result) := do
   withNewMCtxDepth do

@@ -45,6 +45,38 @@ private unsafe def stateAddrUnsafe {σ : Type} (s : σ) : USize := ptrAddrUnsafe
 @[implemented_by stateAddrUnsafe]
 def stateAddr {σ : Type} (s : σ) : USize := 0
 
+/--
+Runs `x` without counting its allocations as heartbeats, which `maxHeartbeats` limits. How much work
+the sharing machinery does to key, find and keep an answer depends on what the runs before stored,
+so it is not charged; a run that uses an answer another run shared is charged the heartbeats of the
+searches that found it instead, as often as Lean would search (`SharedCost`). A run's heartbeats then do not depend on the
+runs before it in the process, as Lean's own `Environment.realizeValue` keeps them from depending on
+which thread realized a value first, and as its incremental elaboration charges a reused step the
+heartbeats it took (`Core.withRestoreOrSaveFull`).
+-/
+@[inline] def withoutHeartbeats {m : Type → Type} {α : Type} [Monad m] [MonadLiftT BaseIO m]
+    [MonadFinally m] (x : m α) : m α := do
+  let start ← (IO.getNumHeartbeats : BaseIO Nat)
+  try x finally (IO.setNumHeartbeats start : BaseIO Unit)
+
+/-- `withoutHeartbeats` for an action that cannot throw, without the closures of `try … finally`: the
+lookups and stores of the sharing machinery run on every comparison and instance problem. -/
+@[inline] def withoutHeartbeatsIO {α : Type} (x : BaseIO α) : BaseIO α := do
+  let start ← IO.getNumHeartbeats
+  let a ← x
+  IO.setNumHeartbeats start
+  return a
+
+/-- `withoutHeartbeats` for a lookup or store in a monad that can throw, which it does not: without `try … finally`,
+whose finalizer returns an object after the count is set back, so the lookup costs nothing, where `withoutHeartbeats`
+costs that object. Should `x` throw after all, the heartbeats it took stay counted. -/
+@[inline] def withoutHeartbeatsNoThrow {m : Type → Type} {α : Type} [Monad m] [MonadLiftT BaseIO m] (x : m α) :
+    m α := do
+  let start ← (IO.getNumHeartbeats : BaseIO Nat)
+  let a ← x
+  (IO.setNumHeartbeats start : BaseIO Unit)
+  return a
+
 @[extern "lean_turbo_expr_scope_fvars"]
 private opaque collectScopeFVars (e : @& Expr) (acc : Array FVarId) : Array FVarId
 
@@ -74,20 +106,54 @@ instance : BEq SharedCacheOptions := ⟨sharedCacheOptionsBEq⟩
 instance : Hashable SharedCacheOptions where
   hash _ := 0
 
-/-- The last options asked for and their representative, and all representatives so far. Runs commonly
-build equal options separately: giving keys the same object keeps comparing them to the identity
-path. Holding the options keeps their addresses valid. -/
-private builtin_initialize sharedOptionsRef : IO.Ref (Options × Options × Array Options) ← IO.mkRef ({}, {}, #[{}])
+/-- The last options asked for, their representative and its number (`sharedCacheOptionsNumbered`), the
+representatives kept so far, and how many were numbered without being kept. Runs commonly build equal options
+separately: giving keys the same object keeps comparing them to the identity path. Holding the options keeps their
+addresses valid. -/
+private builtin_initialize sharedOptionsRef : IO.Ref (Options × Options × Nat × Array Options × Nat) ←
+  IO.mkRef ({}, {}, 0, #[{}], 0)
 
-/-- The options to key shared answers with: an object equal to `opts`, the same for all equal options. -/
-def sharedCacheOptions (opts : Options) : BaseIO SharedCacheOptions := do
-  let (last, repr, reprs) ← sharedOptionsRef.get
-  if stateAddr last == stateAddr opts then return ⟨repr⟩
+/-- Options that elaboration sets around parts of a command and that nothing a key stands for reads: no instance
+search, unification or reduction. `mkCoe` sets `pp.macroStack` (error messages) around a coercion's search, a
+theorem's body is elaborated with `backward.privateInPublic` (name resolution) set, and a trusted header's `variable`
+commands with `checkVariableBinders` (that command's own check). Keys leave them out, so that the same problem in
+the statement and in the proof, or in a header and in a candidate, is one problem, as it is to Lean's cache, which
+keys no options. -/
+private def keyIrrelevantOptions : List Name := [`pp.macroStack, `backward.privateInPublic, `checkVariableBinders]
+
+/-- `opts` without `keyIrrelevantOptions`. -/
+private def keyOptions (opts : Options) : Options :=
+  keyIrrelevantOptions.foldl (init := opts) fun o k => if o.contains k then o.erase k else o
+
+/-- `sharedCacheOptionsNumbered`'s step on `sharedOptionsRef`'s state: the representative of `opts` and its number,
+and the new state. -/
+private def numberOptions (opts : Options) (state : Options × Options × Nat × Array Options × Nat) :
+    (SharedCacheOptions × Nat) × (Options × Options × Nat × Array Options × Nat) := Id.run do
+  let (last, repr, number, reprs, unkept) := state
+  if stateAddr last == stateAddr opts then return ((⟨repr⟩, number), state)
   -- Sets of options stay few: runs differ by the options their commands set.
-  let repr := (reprs.find? (· == opts)).getD opts
-  let reprs := if reprs.any (stateAddr · == stateAddr repr) || reprs.size ≥ 64 then reprs else reprs.push repr
-  sharedOptionsRef.set (opts, repr, reprs)
-  return ⟨repr⟩
+  let key := keyOptions opts
+  let (repr, number, reprs, unkept) := match reprs.findIdx? (· == key) with
+    | some i => (reprs[i]!, i, reprs, unkept)
+    | none => if reprs.size < 64 then (key, reprs.size, reprs.push key, unkept)
+      else (key, 64 + unkept, reprs, unkept + 1)
+  return ((⟨repr⟩, number), (opts, repr, number, reprs, unkept))
+
+/-- The options to key shared answers with, an object equal to `opts` but for `keyIrrelevantOptions` and the same
+for all such options, and its number: its position among the representatives kept, or, once 64 are kept, a new
+number after theirs each time it is asked for anew. Unlike the representative's address, the number is the same in
+every run of the same requests, so the keys made from it (`memoContext?`) and what keeping them allocates are too;
+and no two representatives get the same number while the process lives, where an address is reused once its object
+is freed. -/
+def sharedCacheOptionsNumbered (opts : Options) : BaseIO (SharedCacheOptions × Nat) := withoutHeartbeats do
+  -- One atomic step (`modifyGet`): threads that number new sets at once (`--warm-contexts` with several jobs,
+  -- `--mt-workers`, `--block-helpers`) would otherwise read the same count and give two sets one number.
+  sharedOptionsRef.modifyGet (numberOptions opts)
+
+/-- The options to key shared answers with: an object equal to `opts` but for `keyIrrelevantOptions`, the same for
+all such options. -/
+def sharedCacheOptions (opts : Options) : BaseIO SharedCacheOptions :=
+  return (← sharedCacheOptionsNumbered opts).1
 
 /-- The semantic support of a local variable. `value?` hides nondependent let values, as
 `LocalDecl.value?` does. The declaration kind matters because implementation-detail lets unfold
@@ -96,7 +162,18 @@ structure SharedDecl where
   type : Expr
   value? : Option Expr
   kind : LocalDeclKind
-  deriving BEq, Hashable
+  deriving Hashable
+
+/-- Shared keys compare their expressions with `Expr.equal`, binder annotations included: `BEq Expr`
+(`Expr.eqv`) ignores them, but a search reads them. An instance-implicit binder in a local instance's type
+or in the problem makes a subgoal, where an explicit one makes a metavariable for unification to assign,
+so `Bar 3` is found under `inst : ∀ n, [Foo n] → Bar n` and not under `inst : ∀ n, Foo n → Bar n`. Keys
+equal this way still hash alike: `Expr.hash` ignores the annotations. -/
+instance : BEq SharedDecl where
+  beq a b := a.kind == b.kind && a.type.equal b.type && match a.value?, b.value? with
+    | some x, some y => x.equal y
+    | none, none => true
+    | _, _ => false
 
 /--
 A shared key: the maximum result size, the `synthPending` depth, the problem and the local instances
@@ -116,7 +193,31 @@ structure SharedSynthInstanceKey where
   /-- The class of each local instance and the position of its variable in the support. -/
   localInsts : Array (Name × Nat)
   decls : Array SharedDecl
-  deriving BEq, Hashable
+  deriving Hashable
+
+/-- As `SharedDecl`'s: binder annotations included. -/
+instance : BEq SharedSynthInstanceKey where
+  beq a b := a.maxResultSize == b.maxResultSize && a.synthPendingDepth == b.synthPendingDepth &&
+    a.configKey == b.configKey && a.univApprox == b.univApprox && a.options == b.options &&
+    a.localInsts == b.localInsts && a.type.equal b.type && a.decls == b.decls
+
+/--
+What a run that uses a shared answer is charged, in heartbeats. A search's own steps are counted
+per problem it poses; a problem with metavariables is posed again by every search that needs it,
+while one without is searched once per search, whose table then holds its outcome. So the cost lists
+each problem without metavariables that the search for the answer searched, or used the outcome
+of, directly or through the problems it depended on, with the heartbeats of its own steps and of
+those of the problems with metavariables reached from it; the problem of the answer comes first.
+Lean's cache keeps only the outcome of the problem a search was for, under its local instances and
+`synthPending` depth, and every search starts with an empty table: an answer used at the top level
+is charged in full, and one used within a search for each problem the search has not yet searched
+or been charged for, as alone it would have searched those and found the others in its table.
+-/
+structure SharedCost where
+  /-- Each problem's identity (the hash of its key) and its heartbeats, alternating:
+  `#[id₀, h₀, id₁, h₁, …]`. -/
+  members : Array Nat := #[]
+  deriving Inhabited
 
 /-- A shared answer. `depthFree` answers were found without a nested `synthPending` call, the only
 place a search reads its depth, so they hold at every depth and are stored at depth 0. -/
@@ -129,6 +230,8 @@ structure SharedSynthInstanceAnswer where
   /-- The classes whose local instances the search read, for an outcome shared under those instances;
   for the entry indexing a problem's outcomes, the class sets of the searches recorded for it. -/
   classSets : Array (Array Name) := #[]
+  /-- What a run that uses it is charged. -/
+  cost : SharedCost := {}
 
 /-- Instantiated declaration types and values for one exact metavariable context. Holding both the
 context and original expressions keeps their addresses valid; changing or restoring assignments
@@ -144,10 +247,10 @@ def instantiateDeclExpr (e : Expr) : MetaM Expr := do
     if stateAddr cachedMctx == stateAddr mctx then
       if let some (orig, inst) := entries[addr]? then
         if stateAddr orig == addr then return inst
-  let inst ← instantiateMVars e
+  -- The context in which instantiation compresses chains of assignments is dropped: this work is not charged
+  -- (`withoutHeartbeats`), and Lean's own later work would read the chains cheaper than without it.
+  let inst := (instantiateMVarsCore mctx e).1
   unless inst.hasMVar do
-    -- Instantiation can compress assignments, so associate the answer with its resulting context.
-    let mctx ← getMCtx
     instantiatedDeclsRef.modify fun cached =>
       let entries := match cached with
         | some (cachedMctx, entries) =>
@@ -170,7 +273,14 @@ structure SharedDefEqKey where
   /-- Unification hints may synthesize instances absent from the compared expressions. -/
   localInsts : Array (Name × Nat)
   decls : Array SharedDecl
-  deriving BEq, Hashable
+  deriving Hashable
+
+/-- As `SharedDecl`'s: binder annotations included. -/
+instance : BEq SharedDefEqKey where
+  beq a b := a.configKey == b.configKey && a.synthPendingDepth == b.synthPendingDepth &&
+    a.inTypeClassResolution == b.inTypeClassResolution && a.univApprox == b.univApprox &&
+    a.options == b.options && a.localInsts == b.localInsts && a.lhs.equal b.lhs && a.rhs.equal b.rhs &&
+    a.decls == b.decls
 
 /-- A scope registered with `registerSharedSynthInstanceScope`. -/
 structure SharedSynthInstanceScope where
@@ -183,8 +293,9 @@ structure SharedSynthInstanceScope where
   the key's hash: the threads of a process elaborating many runs at once then rarely touch the
   same reference, whose `modify` would otherwise make every other reader and writer spin. -/
   shards : Array (IO.Ref (Nat × PersistentHashMap SharedSynthInstanceKey SharedSynthInstanceAnswer))
-  /-- Definitional equalities of closed terms, as `shards`; see `Lean.Meta.ExprDefEq`. -/
-  defEqShards : Array (IO.Ref (Nat × PersistentHashMap SharedDefEqKey Bool))
+  /-- Definitional equalities of closed terms, as `shards`, with the heartbeats of the check that
+  settled each (see `withoutHeartbeats`); see `Lean.Meta.ExprDefEq`. -/
+  defEqShards : Array (IO.Ref (Nat × PersistentHashMap SharedDefEqKey (Bool × Nat)))
   /-- The outcomes of subgoals under the local instances they read, as `shards`; see
   `Lean.Meta.SynthInstance`. -/
   outcomeShards : Array (IO.Ref (Nat × PersistentHashMap SharedSynthInstanceKey SharedSynthInstanceAnswer))
@@ -225,13 +336,19 @@ private def sharedGuardsMatch (guards : @& Array (Environment → USize)) (value
 
 /-- Scopes for the runs of a registered scope whose guard states differ from those of its
 environment, by the scope id and the guard values, with the environment of the run that created
-each: holding it keeps the states the values are the addresses of alive. A process meets few such
-states (headers opening namespaces with scoped instances, which `ScopedEnvExtension.activateScoped`
-makes the same object for the same `open`s), so the variants are few and start over when full. -/
+each (holding it keeps the states the values are the addresses of alive) and the lookup that last
+used it. A process meets few such states (headers opening namespaces with scoped instances, which
+`ScopedEnvExtension.activateScoped` makes the same object for the same `open`s), so the variants are
+few; when the map is full, the variant used least recently gives way to a new one. (Emptying the
+whole map instead made 17 % of the 10k's variants again, with their answers.) -/
 builtin_initialize sharedScopeVariantsRef :
-    IO.Ref (Std.HashMap (Nat × Array USize) (Environment × SharedSynthInstanceScope)) ← IO.mkRef {}
+    IO.Ref (Std.HashMap (Nat × Array USize) (Environment × SharedSynthInstanceScope × IO.Ref Nat)) ←
+      IO.mkRef {}
 
 def sharedScopeVariantCapacity : Nat := 32
+
+/-- The number of variant lookups so far, which dates each variant's last use. -/
+private builtin_initialize sharedScopeVariantLookups : IO.Ref Nat ← IO.mkRef 0
 
 private builtin_initialize sharedScopeVariantsEnabled : Bool ←
   return (← IO.getEnv "LEANER_DISABLE_SCOPE_VARIANTS") != some "1"
@@ -241,32 +358,54 @@ it checks constants against `scope.env` as `scope` does. -/
 private def variantScope (id : Nat) (scope : SharedSynthInstanceScope) (env : Environment) :
     BaseIO SharedSynthInstanceScope := do
   let values := scope.guards.map (· env)
-  if let some (_, variant) := (← sharedScopeVariantsRef.get)[(id, values)]? then return variant
+  let lookup ← sharedScopeVariantLookups.modifyGet fun n => (n + 1, n + 1)
+  if let some (_, variant, lastUse) := (← sharedScopeVariantsRef.get)[(id, values)]? then
+    lastUse.set lookup
+    return variant
   let shards ← (Array.range sharedSynthInstanceShards).mapM fun _ => IO.mkRef (0, {})
   let defEqShards ← (Array.range sharedSynthInstanceShards).mapM fun _ => IO.mkRef (0, {})
   let outcomeShards ← (Array.range sharedSynthInstanceShards).mapM fun _ => IO.mkRef (0, {})
   let variant := { scope with guardValues := values, shards, defEqShards, outcomeShards }
-  sharedScopeVariantsRef.modify fun m =>
-    (if m.size < sharedScopeVariantCapacity then m else {}).insert (id, values) (env, variant)
+  let lastUse ← IO.mkRef lookup
+  let mut oldest : Option ((Nat × Array USize) × Nat) := none
+  let variants ← sharedScopeVariantsRef.get
+  if variants.size ≥ sharedScopeVariantCapacity then
+    for (key, _, _, used) in variants do
+      let t ← used.get
+      if oldest.all (t < ·.2) then oldest := some (key, t)
+  sharedScopeVariantsRef.modify fun variants =>
+    let variants := match oldest with
+      | some (key, _) => variants.erase key
+      | none => variants
+    variants.insert (id, values) (env, variant, lastUse)
   return variant
 
-/-- The run's scope: the registered one when its guards hold for the run's environment, otherwise
-the variant for the run's guard states. -/
-def sharedScope? : MetaM (Option SharedSynthInstanceScope) := do
-  let id := synthInstance.sharedScope.get (← getOptions)
+/-- `sharedScope?` for a run with these options, diagnostics setting, context and environment. -/
+private def sharedScopeOf? (opts : Options) (diag : Bool) (ctx : Context) (env : Environment) :
+    BaseIO (Option SharedSynthInstanceScope) := do
+  let id := synthInstance.sharedScope.get opts
   if id == 0 then return none
-  let ctx ← read
+  -- A shared answer skips the work that a trace or diagnostics report on, so a run with either set
+  -- neither reads nor stores one: it prints what it prints alone, as `#guard_msgs` expects.
+  if opts.hasTrace || diag then return none
   -- Local caches are reset for these modes. Shared answers must respect the same boundary,
   -- including custom unfolding predicates that cannot be represented by a stable cache key.
   if ctx.trackZetaDelta || !ctx.zetaDeltaSet.isEmpty || ctx.hasCustomCanUnfoldPredicate then
     return none
   let some scope := (← sharedSynthInstanceScopesRef.get).2.find? id | return none
-  let env ← getEnv
   -- Exporting mode hides private declarations/instances without changing extension states.
   unless env.isExporting == scope.env.isExporting do return none
   if sharedGuardsMatch scope.guards scope.guardValues env then return some scope
   unless sharedScopeVariantsEnabled do return none
   return some (← variantScope id scope env)
+
+/-- The run's scope: the registered one when its guards hold for the run's environment, otherwise
+the variant for the run's guard states. Costs no heartbeats: the option is read without allocating
+(`Options.natNeZero`), and finding the scope is not charged. -/
+@[inline] def sharedScope? : MetaM (Option SharedSynthInstanceScope) := do
+  let opts ← getOptions
+  unless opts.natNeZero `synthInstance.sharedScope do return none
+  withoutHeartbeatsIO (sharedScopeOf? opts (← readThe Core.Context).diag (← read) (← getEnv))
 
 @[export lean_turbo_env_contains]
 private def envContains (env : Environment) (name : Name) : Bool :=
@@ -361,7 +500,7 @@ private def sharedSupportEntry? (seeds : Array FVarId) (env? : Option Environmen
 /-- The support of `seeds`: their declarations and, transitively, those of the free variables of
 their types and values, in a canonical order, with the types and values abstracted over the support;
 `none` when a declaration is missing from the context or mentions a metavariable. -/
-def sharedSupport? (seeds : Array FVarId) : MetaM (Option (Array FVarId × Array SharedDecl)) := do
+def sharedSupport? (seeds : Array FVarId) : MetaM (Option (Array FVarId × Array SharedDecl)) := withoutHeartbeats do
   if seeds.isEmpty then return some (#[], #[])
   let some entry ← sharedSupportEntry? seeds none | return none
   return some (entry.support, entry.decls)
@@ -369,10 +508,21 @@ def sharedSupport? (seeds : Array FVarId) : MetaM (Option (Array FVarId × Array
 /-- As `sharedSupport?`, requiring all support constants in `env`. Membership is memoized in the
 existing support entry for the exact owned environment, after local/metavariable validation. -/
 def sharedSupportIn? (env : Environment) (seeds : Array FVarId) :
-    MetaM (Option (Array FVarId × Array SharedDecl)) := do
+    MetaM (Option (Array FVarId × Array SharedDecl)) := withoutHeartbeats do
   if seeds.isEmpty then return some (#[], #[])
   let some entry ← sharedSupportEntry? seeds (some env) | return none
   unless entry.constants?.any (·.2) do return none
   return some (entry.support, entry.decls)
+
+/-- Forgets what runs found beyond the answers of registered scopes: the supports of their free variables, which hold
+their local and metavariable contexts and environments (`sharedSupportRef`), the variants of scopes for the states of
+their environments, which hold those environments (`sharedScopeVariantsRef`), and the declarations instantiated in the
+last metavariable context (`instantiatedDeclsRef`). A server whose session ends with its states, such as the tactic
+server's `reset`, calls it, so that these do not keep what no later request can reach; a later run finds none of
+them, as after the 1,024th support or the 32nd variant. -/
+def releaseRunState : BaseIO Unit := do
+  sharedSupportRef.set {}
+  sharedScopeVariantsRef.set {}
+  instantiatedDeclsRef.set none
 
 end Lean.Meta

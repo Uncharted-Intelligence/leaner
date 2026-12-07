@@ -17,19 +17,19 @@ The commands below use these names:
 LEAN=~/.leaner/toolchains/v4.35.0/bin/lean   # matching toolchain's lean (or ~/.leaner/current/bin/lean for the newest)
 MATHLIB=/path/to/mathlib4                    # built for the matching Lean version (>= v4.33.0, e.g. v4.35.0)
 MATHLIB_PATHS=$(cd $MATHLIB && lake env printenv LEAN_PATH)
-CORES=8                                      # physical cores to use
+JOBS=16                                      # workers: up to the number of hardware threads
 ```
 
 ```sh
 LEAN_PATH=$MATHLIB_PATHS \
-$LEAN --turbo --mode pool --jobs $CORES --imports Mathlib \
+$LEAN --turbo --mode pool --jobs $JOBS --imports Mathlib \
      --deadline-ms 60000 --timeout 180 --strict \
      < requests.jsonl > verdicts.jsonl
 ```
 
 | part | what it does | when to change it |
 |---|---|---|
-| `--mode pool --jobs N` | N workers forked from one process that imported once | `N` is the number of physical cores; hyperthreads do not add |
+| `--mode pool --jobs N` | N workers forked from one process that imported once | up to the number of hardware threads; see [workers](#workers) |
 | `--deadline-ms N` | stops a check after N ms; the worker keeps its caches | set one for any input you did not write |
 | `--timeout S` | replaces a worker whose check outlives S seconds, for code that never yields | keep it well above the deadline |
 | `--strict` | the strict policy, for proofs you do not trust | drop it for trusted, hand-written Lean |
@@ -39,6 +39,27 @@ For a long-running training or search loop, keep one streaming pool up (the
 Python client's `ResidentChecker` does this) rather than starting a process per
 batch, which pays the import, the fork and the preparation of every statement
 each time.
+
+Such a pool's workers keep more memory as their caches fill, by less with each
+batch. Sent the 10,000 Mathlib proofs of `benchmark/mathlib-10000.jsonl.gz`
+twenty times, as new candidates each time, the workers of a 64-worker pool
+grew from 15 GB to 38 GB in all, most of it in the first four passes, while the
+recent candidates of each statement were kept (`--candidate-snapshots`, 4 by
+default). With `--candidate-snapshots 0` they grew from 9 GB to 12 GB over six
+passes, and each pass took 4.3 s instead of 3.4 s.
+
+## Workers
+
+On Linux, workers are pinned to CPUs: one per physical core first, spread over
+the NUMA nodes, then on the cores' second hardware threads; on other systems,
+macOS among them, they are not pinned. A second worker on a core
+runs slower than the first, but it still adds. On a 64-core AMD EPYC 9V45 with
+two threads per core (Azure `Standard_D128as_v7`), checking the 10,000 Mathlib
+proofs of `benchmark/mathlib-10000.jsonl.gz` took 6,037 ms with 64 workers and
+5,532 ms with 128 (8% less; medians of six interleaved runs, import excluded),
+at a peak of 32 GB of memory instead of 21 GB. Unpinned (`--no-pin`), 64
+workers took 7,052 ms: the operating system put some of them on one core while
+other cores stood idle.
 
 ## Faster rejection
 
@@ -55,10 +76,22 @@ candidate that recovers from an error is still accepted.
 ## Long proofs
 
 `--block-helpers N` lets a worker that proves a candidate with at least four
-`have … := by` or `calc` blocks fork up to `N` helpers, into cores the pool has
-free, which prove blocks in parallel. The kernel checks every block's proof as
-before. It costs nothing when every core is busy, because no helper is forked
-then.
+`have … := by` or `calc` blocks fork up to `N` helpers, into hardware threads
+no worker is using, which prove blocks in parallel. The kernel checks every
+block's proof as `lean` does: as part of the proof that contains it, under that
+declaration's limits and in its heartbeat count, and a lemma a block makes
+under the limits in force where the block made it. A block's elaboration counts
+toward the heartbeats of the proof that contains it, as in `lean`: the parent
+adds the heartbeats of the blocks a helper proved to its own count, and checks
+the proof's limit where the blocks join. No helper is forked while
+every hardware thread is busy. With fewer workers it can cost time: with 64
+workers on the 64 cores above, `--block-helpers 4` made the 300 slowest of the
+10,000 Mathlib proofs 39% slower to check and all of them 4% slower, its
+helpers sharing cores with workers. Helpers are forked only while a candidate (a statement's, a prepared
+one, a proof or a whole file) is elaborated, and are gone when that ends:
+never for a trusted header, nor in the tactic server. Only a single-threaded
+worker forks them, so not under `--mt-workers`, nor for a whole file without
+`--strict`, which runs multi-threaded as in `lean`.
 
 ## Repeated work
 
@@ -66,6 +99,21 @@ Candidates for the same statement share work automatically:
 
 - the statement's trusted context (header and statement) is elaborated once per
   worker and kept;
+- a trusted header made only of scope commands (`namespace`, `section`, `end`,
+  `open`, `variable`, `universe`, `set_option`), as every header of the 10,000
+  Mathlib proofs is, is elaborated once per worker for all the statements under
+  it, and a batch sends a header's statements to one worker while they fit in
+  its share of the batch. Such a header leaves nothing but the state it
+  elaborates to, so sharing it changes no answer. On those proofs it saves about
+  3% of the workers' instructions (`--no-scope-header-cache` turns it off for
+  comparisons);
+- a batch also sends the statements whose targets share a namespace (the
+  target's name without its last part) to one worker while they fit in its
+  share: related theorems pose related instance and unification problems, which
+  that worker then answers from what it keeps. On the 10,000 Mathlib proofs at
+  12 jobs it saves about 1.3% of the workers' instructions, and the check time
+  falls by about 1.2%, as much as two runs of one build differ
+  (`LEANER_DISABLE_NAMESPACE_HOMES=1` turns it off for comparisons);
 - closed typeclass problems solved for one candidate are answered for the next
   (`--no-shared-instances` turns this off for comparisons);
 - the elaboration of a candidate's leading commands or tactics that are
@@ -74,9 +122,163 @@ Candidates for the same statement share work automatically:
 - the kernel shares the reductions and types of closed terms of the imported
   library across a worker's checks.
 
-`--header-cache N` keeps the elaboration of up to N identical trusted headers
-across different statements; it helps when many statements share one large
-header, and it means a cached header's own side effects do not run again.
+Sharing saves time, not heartbeats: a candidate is charged about the heartbeats
+it would use on a fresh worker. A typeclass answer found by an earlier search is
+charged what finding it cost wherever Lean would search for it again: Lean keeps
+an answer only under the local instances and depth it was found at, and each of
+its searches derives its subproblems anew. An answer or failure found for a
+problem posed on its own serves only that problem posed again, and one found for a
+subproblem of a search only subproblems whose types their searches built alike
+from metavariables, as these searches cost differently (unifying `Add ?α` with
+`?α := Nat` takes more than unifying `Add Nat`). An instance problem that is stuck
+exactly as at its last attempt is skipped, and charged what that attempt cost,
+as Lean attempts it again. The unifier's memos start empty for each candidate.
+What a candidate's snapshots need, and looking up, reusing or cancelling those
+of the statement's earlier candidates, is not counted, as `lean` makes no
+snapshots; a reused step is charged what elaborating it took.
+The charge is close but not exact, because
+an answer taken from an earlier search does not fill the candidate's own caches
+the way searching would have, and a skipped attempt is charged what it cost with
+the caches of its moment, which Lean's attempt may find emptied by a change to
+the environment. A cache that holds other entries also costs another number of
+heartbeats to add to (each addition copies a path of the table), and the memos
+keep some of what they need beside the answers in the run's caches: a
+remembered failure, or a search after another in one scope, can cost a few
+heartbeats more or less than in `lean`.
+On 240 Mathlib proofs, each counted alone and
+after the others on one worker, nine counts in ten moved by less than 1%, and
+none by more than 10%. With `--no-shared-instances`, the largest change on the
+same proofs was 0.5%: use it when counts should stay as close as possible to a
+fresh worker's. Near a heartbeat limit, such a change can turn a verdict. At
+`--heartbeats 200`, which about half of the 10,000 Mathlib proofs exceed,
+checking them on one worker in their order and in reverse gave the same
+verdicts, with shared instances and without, and both accepted the same 4,649
+proofs. A charge for
+work taken from elsewhere can also be more than doing the work would cost the
+candidate (`lean` checks a definitional equality again with its other caches
+warm, for about half of the first check). So a candidate, or a `check-proof`
+term, that overflowed a heartbeat limit only because of such charges, one that
+its own work does not reach, is elaborated again without shared instances,
+without reusing another candidate's snapshots and without skipping stuck
+instance problems, and that elaboration, which makes its snapshots as a first
+elaboration does, decides. That holds when the candidate was accepted too: an
+overflow that `first`, `try` or `fail_if_success` catch (an instance search's
+own limit, whose overflow is an ordinary error) changes what the candidate does
+next. A limit is checked soon after the count passes it, so an overflow after
+any recorded charge (with `--no-shared-instances` too: a reused snapshot or a
+skipped stuck problem is charged) is in practice elaborated twice, the second
+time at the cost of doing the work. A charge can also be less than doing the work
+would cost: a subproblem derived in an earlier search is charged what deriving it
+cost there, where Lean derives it again with more of its caches grown. On the
+10,000 Mathlib proofs at 12 jobs, nine counts in ten with shared instances were
+between the count without them and 8% above it, 707 were more than 10% above
+(the most, 5.9 times), and 16 were more than 10% below (the least, 55% of it); at
+`maxHeartbeats` 85% of their count without shared instances, the pool accepted 8
+of those 16, which `lean` rejects. So a candidate whose count passes half its
+`maxHeartbeats` while a recorded charge stands, one made since the command
+started that the second elaboration does not make (a shared answer, a reused
+step, a stuck problem skipped, so with `--no-shared-instances` too; not a memo's
+answer, which that elaboration takes as well), is elaborated again in the same
+way, and the second elaboration decides: the charges would have to stand for
+less than half their work to hide an overflow. A typeclass search's own limit
+(`synthInstance.maxHeartbeats`) is watched so only when it is set away from its
+default (20000): at the default limits, seven of the 10,000 proofs had a search
+past half its limit with shared answers, each accepted without them as well, and
+elaborating those seven twice would add 2.6% to the time of all; so at the
+default limit, with shared instances, a search can stay within the limit where
+`lean`'s, doing the work, runs out. None of the 10,000 proofs sets that limit,
+and at the default limits none of them is elaborated twice for this. That second elaboration must end before the
+request's deadline and the worker's `--timeout`, with a margin, and when it
+cannot, or the check is being stopped, the first elaboration's verdict is
+undecided, a rejection as an acceptance: the check answers a timeout, or
+`canceled` if a cancellation is what stops it. A rejection keeps its errors; an
+acceptance gets the error "a heartbeat limit was overflowed through recorded
+charges only, and too little time was left to elaborate again doing the work".
+No cache keeps it. An elaboration made again runs its commands again, so their
+effects outside Lean's state (a file that `#eval` or `run_cmd` writes, for
+example) happen twice, and its first elaboration leaves no snapshot of the
+command that overflowed, or of those after it, for later candidates. A trusted header or
+statement is elaborated again in the same way, outside the request as its first
+elaboration is: in a pool and in `leaner check`, the request's deadline does not
+bound it, only `--timeout` does; a resident `prepare` elaborates both within its
+own deadline. A block that a helper proves (`--block-helpers`) sends the parent
+its charges and such an overflow, and the candidate is then elaborated again. In
+a process that is not single-threaded (`--mt-workers`, `--mode inline`, the
+resident `--mt-worker`), a task that a candidate starts on another thread, such
+as a theorem's proof under `Elab.async`, logs no charges there, so any overflow
+in such a task, or in a task that one of them starts, has that candidate
+elaborated again; an overflow in a task that an earlier request left running
+does not, nor one in a task of a second elaboration. A task started with
+`Task.spawn`, `Task.map` or `Task.bind`, which Lean's elaborator does not start
+for its own code and a candidate without `--strict` can start through `unsafe`,
+belongs to no elaboration, and an overflow in it has every candidate checked
+meanwhile elaborated again.
+A helper proves a block from the state at its fork, without what the blocks
+proved since in other processes left in Lean's caches, so a limit that such a
+block nears can overflow in one and not in the other: with `--block-helpers`,
+that verdict can depend on which process proved the block. With shared
+instances, the unifier and `simp` also remember within a candidate the
+unifications that
+failed, what applying a lemma to a term came to, and the constants that unfold
+(`--no-shared-instances` turns these memos off too). A repeat is charged
+what the attempt it repeats took, as `lean` makes the attempt again, and where
+the attempt checks the limit as it goes, the limit is checked right after the
+charge. Looking for a repeat or an earlier search's answer, keeping an attempt
+or a search's outcome, and the notes an instance search makes of what it read
+are not charged, so a candidate's work that no memo or shared answer replaces
+costs about what it costs without shared instances: not exactly, as an object a
+memo holds is copied where it would otherwise be changed in place. A failure
+remembered, or a unification answered from an earlier
+candidate's, inside a larger unification took what it took while that
+unification's cache of settled checks was warm, which `lean` empties only when
+a unification starts at the top level, so a repeat can be charged much less
+than `lean` spends on it: with shared instances, a candidate can still reach a
+limit later than without. With shared instances, a library search (`exact?`,
+`apply?`) also elaborates the default lemmas of the `solve_by_elim` it runs at
+its candidates' subgoals once for each local context rather than at every
+goal, when info trees, traces and `diagnostics` are off (they report on
+that elaboration), the elaborators and macros for identifiers are Lean's own
+(the entries of its builtin tables when the process made its first
+environment, compared by identity, so that no other code's entry passes for
+one), and none of the lemmas leaves anything to elaborate later, and charges
+each goal it serves what that first elaboration took. That can be several times what `lean` spends at a later
+goal, whose caches the first elaboration warmed, so such a candidate can reach
+a limit that `lean` does not, and is then elaborated again as above, where the
+lemmas are elaborated at every goal. Sharing also saves recursion: an answer taken from an
+earlier check skips the nested calls that `lean` makes to find it again, and
+only heartbeats are charged for it, so a candidate that `lean` rejects with
+'maximum recursion depth has been reached' can be accepted with shared
+instances, and is rejected with `--no-shared-instances` as by `lean` (on the
+10,000 Mathlib proofs, sharing changes no verdict).
+What a worker keeps for whichever candidate needs it next costs
+no heartbeats to make, as it costs none to find: the interpreter's copies of
+imported code and constants and the native functions it looked up, the
+`exact?`/`rw?` index and the parts of it searches expanded, and the scoped
+entries of namespaces opened. With `LEANER_ROW_HEARTBEATS=1` in the environment,
+each pool answer to a candidate gives the heartbeats its elaboration was charged
+(`hb`, and `hb_rechecked` when it was elaborated again without sharing), so two
+builds, or two orders of the same requests, can be compared one request at a
+time. These are single heartbeats (allocations), as `IO.getNumHeartbeats`
+counts them, where `maxHeartbeats` and `--heartbeats` count thousands. Two runs
+of the same requests can still be charged slightly different counts, because
+`lean` itself charges the same proof slightly differently from run to run:
+three Mathlib proofs, each run six times as one file by stock `lean`, varied by
+26 to 105 heartbeats, and `grind`, which keys its tables by the addresses of
+terms, varies more. In two runs of the 10,000 Mathlib proofs on one worker, 318
+of the 330 proofs that use `grind` or `lia` were charged differently, by a
+median of 53 heartbeats, and 118 others by a median of 3. Two orders of the same
+requests differ for one more reason: `lean` pays some costs once per process,
+the first time a path runs. In one file, stock `lean` charged the first
+`try fail` 22 heartbeats more than the second, and the first `trivial` 58 more.
+The first `omega` in a file costs about 100 heartbeats more than the second,
+in both. A worker pays them in the first request that takes the path, so a
+request after others can be charged less than on a fresh worker, by tens to a
+few hundred heartbeats for each such path it shares with them.
+
+`--header-cache N` keeps the elaboration of up to N identical trusted headers of
+any kind across different statements; it helps when many statements share one
+large header with other commands, and it means a cached header's own side
+effects do not run again.
 
 ## Faster start
 
@@ -90,16 +292,24 @@ and `--snapshot mathlib.snap`.)
 
 A snapshot image holds the imported environment and the regions of every module
 it depends on in one file that maps with a single `mmap`: starting a pool with
-Mathlib takes a fraction of a second instead of seconds. `--snapshot-in-memory`
+Mathlib takes a fraction of a second instead of seconds. Checking is faster too,
+because each forked worker sets up and faults in that one mapping instead of one
+for each of the library's files. On the machine of [workers](#workers), with 64
+workers, the 10,000 Mathlib proofs took 5,288 ms to check with `--snapshot` and
+6,039 ms without (12% less; medians of five and ten interleaved runs, import
+excluded), the pool started in 0.1 s instead of 2.0 s, and at most 14 GB of
+memory was in use instead of 22 GB. `--snapshot-in-memory`
 copies the image into memory first, for a long-lived pool on a machine with the
 memory to spare. `--multi-file-snapshot` writes a much smaller form that maps the
 library's own `.olean` files, for machines that cannot hold the image.
 `--prebuild-search` also saves the `exact?`/`apply?`/`rw?` indexes beside the
-image.
+image (not with `--multi-file-snapshot`, which writes no image).
 
 An image is tied to the compiler and the library it was saved with: one whose
 dependencies changed, or that was cut short, is refused. Save it again after
-rebuilding either.
+rebuilding either. It is also tied to its imports: it serves only the imports it
+was saved for, so that a proof sees exactly the modules its imports provide
+(`leaner check` checks files with other imports without it).
 
 ## Compiled tactics
 
@@ -139,6 +349,12 @@ cleanly to interpreted checking with identical verdicts.
   shards searches all of it in a fraction of the time. `--strict` refuses
   `exact?` and the other search tactics in candidate text, so this is for search
   code you trust, run without it.
+- `set_option librarySearch.hypothesesFirst true in exact?` tries first, among
+  the lemmas whose conclusion is a variable, those whose explicit hypotheses
+  are headed like the goal's local hypotheses (`a ≠ 0` and `a * b = a * c` for
+  `mul_left_cancel₀`). It can find a lemma sooner, and then reports another
+  lemma than Lean would; off by default, `exact?` tries them in Lean's order
+  and reports what Lean reports.
 - In the tactic server, `apply_many` applies every candidate of a node in one
   round trip, and `--tactic-lanes N` runs them concurrently.
 
@@ -152,7 +368,13 @@ the error lists of rejected candidates under `--stop-at-first-error`.
 
 ## Switches for comparisons
 
-`--mt-workers`, `--no-shared-instances`, `--no-shared-reductions`,
-`--no-affinity` and `--candidate-snapshots 0` turn off what is on by default, for
-measuring what each brings. `--window N` fixes how many requests a worker is sent
-ahead, which is otherwise adaptive.
+`--mt-workers`, `--no-shared-instances`, `--no-affinity`,
+`--no-scope-header-cache` and `--candidate-snapshots 0` turn off what is on by
+default, for measuring what each brings. `--shared-reductions` turns on what is
+off: the kernel answers a closed term's reduction or type from an earlier check
+of the same worker. It saved 0.43 % of the instructions on the 10,000 proofs,
+and it is off because such an answer skips the heartbeats and recursion depth
+that `lean`'s kernel spends on the term, so a check could pass under limits
+that `lean` exceeds. (Whole files without
+`--strict` always run in multi-threaded workers.) `--window N` fixes how
+many requests a worker is sent ahead, which is otherwise adaptive.

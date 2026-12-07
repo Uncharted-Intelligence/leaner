@@ -1286,6 +1286,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_create_tempfile(lean_object * /* w */) {
     const char* file_pattern = "tmp.XXXXXXXX";
     const size_t file_pattern_size = strlen(file_pattern);
     lean_always_assert(PATH_MAX >= strlen(path) + file_pattern_size + 1);
+    const size_t dir_len = strlen(path);
     strcat(path, file_pattern);
 
     uv_fs_t req;
@@ -1293,8 +1294,11 @@ extern "C" LEAN_EXPORT obj_res lean_io_create_tempfile(lean_object * /* w */) {
     ret = uv_fs_mkstemp(NULL, &req, path, NULL);
     if (ret < 0) {
         uv_fs_req_cleanup(&req);
-        // If mkstemp throws an error we cannot rely on path to contain a proper file name.
-        return io_result_mk_error(decode_uv_error(ret, nullptr));
+        // If mkstemp throws an error we cannot rely on path to contain a proper file name, but its directory is the
+        // one that failed. Leaner (B315): the error had no file name, which `decode_uv_error` dereferences for
+        // `ENOENT` (a `TMPDIR` that does not exist) and `EINTR`, and the process died with SIGSEGV.
+        object_ref dir(mk_string(std::string(path, dir_len)));
+        return io_result_mk_error(decode_uv_error(ret, dir.raw()));
     } else {
         FILE* handle = fdopen(req.result, "r+");
         object_ref pair = mk_cnstr(0, io_wrap_handle(handle), mk_string(req.path));
@@ -1332,6 +1336,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_create_tempdir(lean_object * /* w */) {
     const char* file_pattern = "tmp.XXXXXXXX";
     const size_t file_pattern_size = strlen(file_pattern);
     lean_always_assert(PATH_MAX >= strlen(path) + file_pattern_size + 1);
+    const size_t dir_len = strlen(path);
     strcat(path, file_pattern);
 
     uv_fs_t req;
@@ -1339,8 +1344,10 @@ extern "C" LEAN_EXPORT obj_res lean_io_create_tempdir(lean_object * /* w */) {
     ret = uv_fs_mkdtemp(NULL, &req, path, NULL);
     if (ret < 0) {
         uv_fs_req_cleanup(&req);
-        // If mkdtemp throws an error we cannot rely on path to contain a proper file name.
-        return io_result_mk_error(decode_uv_error(ret, nullptr));
+        // If mkdtemp throws an error we cannot rely on path to contain a proper file name, but its directory is the
+        // one that failed (Leaner, B315: see `lean_io_create_tempfile`).
+        object_ref dir(mk_string(std::string(path, dir_len)));
+        return io_result_mk_error(decode_uv_error(ret, dir.raw()));
     } else {
         obj_res res = lean_io_result_mk_ok(mk_string(req.path));
         uv_fs_req_cleanup(&req);
@@ -1547,10 +1554,45 @@ static obj_res lean_io_as_task_fn(obj_arg act, obj_arg) {
     return object_ref(r.raw(), true).steal();
 }
 
+/* Leaner (B294): a task started while a checked elaboration logs its charges, or by a task that belongs to one, belongs
+   to that elaboration, so that a heartbeat limit's overflow in it counts for that elaboration only (`runtime/turbo.c`).
+   Without an owner (always in plain `lean`) a task is started as in Lean. */
+extern "C" uint64_t lean_turbo_charge_owner(void);
+extern "C" uint64_t lean_turbo_swap_charge_owner(uint64_t owner);
+
+namespace {
+struct turbo_owned_task_scope {
+    uint64_t m_previous;
+    explicit turbo_owned_task_scope(b_obj_arg owner) : m_previous(lean_turbo_swap_charge_owner(lean_unbox(owner))) {}
+    ~turbo_owned_task_scope() { lean_turbo_swap_charge_owner(m_previous); }
+};
+}
+
+/* {α : Type} (act : BaseIO α) (owner : USize) (_ : IO.RealWorld) : α */
+static obj_res lean_io_as_task_owned_fn(obj_arg act, obj_arg owner, obj_arg) {
+    turbo_owned_task_scope scope(owner);
+    object_ref r(apply_1(act, io_mk_world()));
+    return object_ref(r.raw(), true).steal();
+}
+
+/* The closure of `fn` (arity 2) on `f`, or, when the calling thread's elaboration owns the task it starts, the closure
+   of `owned_fn` (arity 3) on `f` and that owner. */
+static object * turbo_task_closure(void * fn, void * owned_fn, obj_arg f) {
+    uint64_t owner = lean_turbo_charge_owner();
+    if (owner == 0) {
+        object * c = lean_alloc_closure(fn, 2, 1);
+        lean_closure_set(c, 0, f);
+        return c;
+    }
+    object * c = lean_alloc_closure(owned_fn, 3, 2);
+    lean_closure_set(c, 0, f);
+    lean_closure_set(c, 1, lean_box(owner));
+    return c;
+}
+
 /* asTask {α : Type} (act : BaseIO α) (prio : Nat) : BaseIO (Task α) */
 extern "C" LEAN_EXPORT obj_res lean_io_as_task(obj_arg act, obj_arg prio) {
-    object * c = lean_alloc_closure((void*)lean_io_as_task_fn, 2, 1);
-    lean_closure_set(c, 0, act);
+    object * c = turbo_task_closure((void*)lean_io_as_task_fn, (void*)lean_io_as_task_owned_fn, act);
     object * t = lean_task_spawn_core(c, lean_unbox(prio), /* keep_alive */ true);
     return t;
 }
@@ -1561,18 +1603,23 @@ static obj_res lean_io_bind_task_fn(obj_arg f, obj_arg a) {
     return object_ref(r.raw(), true).steal();
 }
 
+/* {α β : Type} (f : α → BaseIO β) (owner : USize) (a : α) : β */
+static obj_res lean_io_bind_task_owned_fn(obj_arg f, obj_arg owner, obj_arg a) {
+    turbo_owned_task_scope scope(owner);
+    object_ref r(apply_2(f, a, io_mk_world()));
+    return object_ref(r.raw(), true).steal();
+}
+
 /*  mapTask (f : α → BaseIO β) (t : Task α) (prio : Nat) (sync : Bool) : BaseIO (Task β) */
 extern "C" LEAN_EXPORT obj_res lean_io_map_task(obj_arg f, obj_arg t, obj_arg prio, uint8 sync) {
-    object * c = lean_alloc_closure((void*)lean_io_bind_task_fn, 2, 1);
-    lean_closure_set(c, 0, f);
+    object * c = turbo_task_closure((void*)lean_io_bind_task_fn, (void*)lean_io_bind_task_owned_fn, f);
     object * t2 = lean_task_map_core(c, t, lean_unbox(prio), sync, /* keep_alive */ true);
     return t2;
 }
 
 /*  bindTask (t : Task α) (f : α → BaseIO (Task β)) (prio : Nat) (sync : Bool) : BaseIO (Task β) */
 extern "C" LEAN_EXPORT obj_res lean_io_bind_task(obj_arg t, obj_arg f, obj_arg prio, uint8 sync) {
-    object * c = lean_alloc_closure((void*)lean_io_bind_task_fn, 2, 1);
-    lean_closure_set(c, 0, f);
+    object * c = turbo_task_closure((void*)lean_io_bind_task_fn, (void*)lean_io_bind_task_owned_fn, f);
     object * t2 = lean_task_bind_core(t, c, lean_unbox(prio), sync, /* keep_alive */ true);
     return t2;
 }

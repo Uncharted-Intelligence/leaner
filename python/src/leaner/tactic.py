@@ -36,6 +36,7 @@ import os
 import signal
 import subprocess
 import threading
+import time
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from types import TracebackType
@@ -173,6 +174,7 @@ class TacticServer:
         prebuild_search: bool = False,
         strict: bool = False,
         request_timeout_s: float = 120.0,
+        start_timeout_s: float = 600.0,
         stderr_path: str | Path | None = None,
         server_id: int = 0,
         use_lake_env: bool = True,
@@ -181,8 +183,8 @@ class TacticServer:
         _validate_tactic_lanes(tactic_lanes, isolate_tactics)
         if heartbeats < 0 or timeout_s < 0:
             raise LeanerUsageError("heartbeats and timeout_s must not be negative")
-        if request_timeout_s < 0:
-            raise LeanerUsageError("request_timeout_s must not be negative")
+        if request_timeout_s < 0 or start_timeout_s < 0:
+            raise LeanerUsageError("request_timeout_s and start_timeout_s must not be negative")
         self.env = LeanerEnv.locate(
             binary, project=project, launcher=launcher, use_lake_env=use_lake_env
         )
@@ -205,9 +207,15 @@ class TacticServer:
         #: `timeout_s` or a tactic the server would have failed cleanly instead
         #: kills the process.
         self.request_timeout_s = request_timeout_s
+        #: How long a new process may take to start (its import, and `prebuild_search`'s indexes)
+        #: before it answers. Its first request waits for that under this limit, not under
+        #: `request_timeout_s`, which bounds each request once the process is up; 0 means no limit.
+        self.start_timeout_s = start_timeout_s
         self.imports = imports
         self.stderr_path = Path(stderr_path) if stderr_path is not None else None
         self._proc: subprocess.Popen[str] | None = None
+        #: Whether the process has answered since it started, so that its import is done.
+        self._ready = False
         self._stderr_handle: Any = None
         #: The thread currently blocked reading a response, if any. Kept so a
         #: reset can wait for it instead of closing the pipe underneath it.
@@ -215,11 +223,16 @@ class TacticServer:
         self._epoch = 0
         self._seq = 0
         self._lock = threading.RLock()
+        #: Set when the pool that owns this server closes. A standalone server may be closed and
+        #: started again; a pool's server is not, or a search or lease outliving its pool would
+        #: start a process that nothing ever stops.
+        self._retired = False
 
     # ------------------------------------------------------------ lifecycle --
     @property
     def epoch(self) -> int:
-        """Bumped on every restart. Handles from an older epoch are invalid."""
+        """Bumped whenever a process stops: a restart, a reset after a failure, `close`, or a
+        process found dead before a request. Handles from an older epoch are invalid."""
         return self._epoch
 
     def _argv(self) -> tuple[str, ...]:
@@ -250,6 +263,8 @@ class TacticServer:
             self._start_locked()
 
     def _start_locked(self) -> None:
+        if self._retired:
+            raise LeanerError("tactic server pool is closed")
         if self._proc is not None and self._proc.poll() is None:
             return
         if self._proc is not None:
@@ -259,6 +274,7 @@ class TacticServer:
             self.stderr_path.parent.mkdir(parents=True, exist_ok=True)
             self._stderr_handle = self.stderr_path.open("ab", buffering=0)
             stderr = self._stderr_handle
+        self._ready = False
         self._proc = subprocess.Popen(
             self._argv(),
             stdin=subprocess.PIPE,
@@ -274,6 +290,10 @@ class TacticServer:
     def _stop_locked(self) -> None:
         proc, self._proc = self._proc, None
         if proc is not None:
+            # Every process numbers its states from 0, so the handles this one issued would name
+            # other proofs' states in its replacement. Whatever stops it -- `close`, `restart`, a
+            # desynchronised stream, or finding it dead before the next request -- ends its epoch.
+            self._epoch += 1
             # Kill *before* touching the pipes. A request that timed out leaves
             # the reader thread blocked inside `readline`, holding the buffer
             # lock; `close` wants that same lock, so closing first deadlocks the
@@ -302,11 +322,16 @@ class TacticServer:
         with self._lock:
             self._stop_locked()
 
+    def _retire(self) -> None:
+        """Close for good, because the pool that owns this server has closed."""
+        with self._lock:
+            self._retired = True
+            self._stop_locked()
+
     def restart(self) -> None:
         """Kill and replace the process, invalidating every handle it issued."""
         with self._lock:
             self._stop_locked()
-            self._epoch += 1
             self._start_locked()
 
     def __enter__(self) -> TacticServer:
@@ -328,83 +353,108 @@ class TacticServer:
                 f"(it restarted, so every earlier state is gone)"
             )
 
-    def _request(self, payload: Mapping[str, Any]) -> tuple[dict[str, Any], int]:
+    def _request(
+        self, payload: Mapping[str, Any], state: ProofState | None = None
+    ) -> tuple[dict[str, Any], int]:
         with self._lock:
+            # Start (or replace a dead process) first, then check the handle: a process found dead
+            # here ends its epoch, and its handles must not reach the one that replaces it.
             self._start_locked()
-            proc = self._proc
-            if proc is None or proc.stdin is None or proc.stdout is None:
-                raise LeanerProtocolError("tactic server has no pipes")
-            self._seq += 1
-            request_id = f"lt-{self.server_id}-{self._seq}"
-            wire = json.dumps({"id": request_id, **dict(payload)}, ensure_ascii=False) + "\n"
+            if state is not None:
+                self._check_affinity(state)
+            if not self._ready:
+                # A new process reads nothing before its import is done, which can take longer than
+                # any one request should (a cold cache, a loaded machine). Wait for that under its
+                # own limit: charged to the request, it timed the request out, and the replacement
+                # imported again, so a server whose import outlasted `request_timeout_s` never
+                # became usable.
+                self._exchange({"op": "stats"}, self.start_timeout_s, starting=True)
+                self._ready = True
+            return self._exchange(payload, self.request_timeout_s), self._epoch
 
-            result: dict[str, Any] = {}
-            failure: list[BaseException] = []
+    def _exchange(
+        self, payload: Mapping[str, Any], timeout_s: float, *, starting: bool = False
+    ) -> dict[str, Any]:
+        """Send one request to the running process and read its response, waiting `timeout_s`
+        seconds at most (0: no limit). Called with the lock held."""
+        proc = self._proc
+        if proc is None or proc.stdin is None or proc.stdout is None:
+            raise LeanerProtocolError("tactic server has no pipes")
+        self._seq += 1
+        request_id = f"lt-{self.server_id}-{self._seq}"
+        wire = json.dumps({"id": request_id, **dict(payload)}, ensure_ascii=False) + "\n"
 
-            def transact() -> None:
-                try:
-                    proc.stdin.write(wire)
-                    proc.stdin.flush()
-                    line = proc.stdout.readline()
-                    if not line:
-                        raise LeanerProtocolError("tactic server closed stdout")
-                    result["response"] = json.loads(line)
-                except BaseException as exc:  # noqa: BLE001 - re-raised below
-                    failure.append(exc)
+        result: dict[str, Any] = {}
+        failure: list[BaseException] = []
 
-            worker = threading.Thread(target=transact, daemon=True)
-            self._reader = worker
-            worker.start()
-            worker.join(self.request_timeout_s if self.request_timeout_s > 0 else None)
-            if worker.is_alive():
-                self._hard_reset()
+        def transact() -> None:
+            try:
+                proc.stdin.write(wire)
+                proc.stdin.flush()
+                line = proc.stdout.readline()
+                if not line:
+                    raise LeanerProtocolError("tactic server closed stdout")
+                result["response"] = json.loads(line)
+            except BaseException as exc:  # noqa: BLE001 - re-raised below
+                failure.append(exc)
+
+        worker = threading.Thread(target=transact, daemon=True)
+        self._reader = worker
+        worker.start()
+        worker.join(timeout_s if timeout_s > 0 else None)
+        if worker.is_alive():
+            self._hard_reset()
+            if starting:
                 raise LeanerTimeout(
-                    f"tactic server {self.server_id} did not answer within "
-                    f"{self.request_timeout_s}s; process restarted. If the tactic itself is "
-                    f"slow, lower timeout_s so the server fails it cleanly instead."
+                    f"tactic server {self.server_id} did not start within {timeout_s}s; process "
+                    f"stopped. If its import is that slow, raise start_timeout_s."
                 )
-            self._reader = None
-            if failure:
-                exc = failure[0]
-                exit_code = proc.poll()
-                if exit_code is None:
-                    try:
-                        exit_code = proc.wait(timeout=0.1)
-                    except subprocess.TimeoutExpired:
-                        pass
-                self._hard_reset()
-                if exit_code == _HARD_TIMEOUT_EXIT_CODE:
-                    raise LeanerTimeout(
-                        f"tactic server {self.server_id} hit a non-cooperative tactic; "
-                        "hard deadline enforced and process restarted"
-                    ) from exc
-                if isinstance(exc, json.JSONDecodeError):
-                    raise LeanerProtocolError(
-                        "tactic server returned a line that is not JSON; process restarted"
-                    ) from exc
-                if isinstance(exc, LeanerProtocolError):
-                    # `raise` bare would look for an active exception, and there
-                    # is none: this was caught on the reader thread and carried
-                    # here in a list.
-                    raise exc
-                raise LeanerProtocolError(
-                    f"tactic server {self.server_id} failed: {exc}; process restarted"
+            raise LeanerTimeout(
+                f"tactic server {self.server_id} did not answer within "
+                f"{timeout_s}s; process restarted. If the tactic itself is "
+                f"slow, lower timeout_s so the server fails it cleanly instead."
+            )
+        self._reader = None
+        if failure:
+            exc = failure[0]
+            exit_code = proc.poll()
+            if exit_code is None:
+                try:
+                    exit_code = proc.wait(timeout=0.1)
+                except subprocess.TimeoutExpired:
+                    pass
+            self._hard_reset()
+            if exit_code == _HARD_TIMEOUT_EXIT_CODE:
+                raise LeanerTimeout(
+                    f"tactic server {self.server_id} hit a non-cooperative tactic; "
+                    "hard deadline enforced and process restarted"
                 ) from exc
-
-            response = result.get("response")
-            if not isinstance(response, dict):
-                self._hard_reset()
-                raise LeanerProtocolError("tactic server response is not a JSON object")
-            if response.get("id") != request_id:
-                self._hard_reset()
+            if isinstance(exc, json.JSONDecodeError):
                 raise LeanerProtocolError(
-                    "tactic server response id does not match the request; process restarted"
-                )
-            return response, self._epoch
+                    "tactic server returned a line that is not JSON; process restarted"
+                ) from exc
+            if isinstance(exc, LeanerProtocolError):
+                # `raise` bare would look for an active exception, and there
+                # is none: this was caught on the reader thread and carried
+                # here in a list.
+                raise exc
+            raise LeanerProtocolError(
+                f"tactic server {self.server_id} failed: {exc}; process restarted"
+            ) from exc
+
+        response = result.get("response")
+        if not isinstance(response, dict):
+            self._hard_reset()
+            raise LeanerProtocolError("tactic server response is not a JSON object")
+        if response.get("id") != request_id:
+            self._hard_reset()
+            raise LeanerProtocolError(
+                "tactic server response id does not match the request; process restarted"
+            )
+        return response
 
     def _hard_reset(self) -> None:
         self._stop_locked()
-        self._epoch += 1
 
     @staticmethod
     def _require_ok(response: Mapping[str, Any], op: str) -> None:
@@ -508,15 +558,13 @@ class TacticServer:
         `heartbeats` and `timeout_ms` override the server's budgets for this one
         step; `0` means unlimited and omitting `timeout_ms` inherits `timeout_s`.
         """
-        with self._lock:
-            self._check_affinity(state)
-            payload: dict[str, Any] = {
-                "op": "apply", "state": state.state_id, "tactic": tactic,
-                "heartbeats": heartbeats,
-            }
-            if timeout_ms is not None:
-                payload["timeout_ms"] = timeout_ms
-            response, epoch = self._request(payload)
+        payload: dict[str, Any] = {
+            "op": "apply", "state": state.state_id, "tactic": tactic,
+            "heartbeats": heartbeats,
+        }
+        if timeout_ms is not None:
+            payload["timeout_ms"] = timeout_ms
+        response, epoch = self._request(payload, state)
         self._require_ok(response, "apply")
         return self._decode_state(response, epoch)
 
@@ -559,15 +607,13 @@ class TacticServer:
         """
         if not tactics:
             return []
-        with self._lock:
-            self._check_affinity(state)
-            payload: dict[str, Any] = {
-                "op": "apply_many", "state": state.state_id,
-                "tactics": list(tactics), "heartbeats": heartbeats,
-            }
-            if timeout_ms is not None:
-                payload["timeout_ms"] = timeout_ms
-            response, epoch = self._request(payload)
+        payload: dict[str, Any] = {
+            "op": "apply_many", "state": state.state_id,
+            "tactics": list(tactics), "heartbeats": heartbeats,
+        }
+        if timeout_ms is not None:
+            payload["timeout_ms"] = timeout_ms
+        response, epoch = self._request(payload, state)
         self._require_ok(response, "apply_many")
         rows = response.get("results")
         if not isinstance(rows, list) or len(rows) != len(tactics):
@@ -595,18 +641,22 @@ class TacticServer:
 
     def drop(self, state: ProofState) -> None:
         """Release a state the search will not revisit."""
-        with self._lock:
-            self._check_affinity(state)
-            response, _ = self._request({"op": "drop", "state": state.state_id})
+        response, _ = self._request({"op": "drop", "state": state.state_id}, state)
         self._require_ok(response, "drop")
 
     def drop_all(self, states: Iterable[ProofState]) -> None:
         for state in states:
             try:
                 self.drop(state)
-            except (LeanerStateAffinityError, LeanerRequestError):
-                # Already gone, or from a dead epoch. Either way, released.
+            except (LeanerStateAffinityError, LeanerRequestError, LeanerProtocolError):
+                # Already gone, from a dead epoch, or the process failed (timed out, died, desynchronised)
+                # and was reset, taking its states with it. Either way, released.
                 pass
+            except LeanerError:
+                if not self._retired:
+                    raise
+                # The pool closed: its processes, and every state in them, are gone.
+                return
 
     def stats(self) -> ServerStats:
         """How many proof states this server has allocated and still holds."""
@@ -708,18 +758,15 @@ class TacticServerPool:
     def __init__(self, *, size: int, **server_kwargs: Any) -> None:
         if size <= 0:
             raise LeanerUsageError("pool size must be positive")
-        import queue
-
         self.size = size
         self._servers = [
             TacticServer(server_id=i, **server_kwargs) for i in range(size)
         ]
-        self._free: queue.Queue[TacticServer] = queue.Queue()
-        for server in self._servers:
-            self._free.put(server)
-        # Live searches per server, for `search()`'s least-loaded assignment.
+        # Live searches per server, for `search()`'s least-loaded assignment, and the servers leases
+        # hold: a lease takes a server no search is on, and a search goes to a server no lease holds.
         self._counts = [0] * size
-        self._counts_lock = threading.Lock()
+        self._leased = [False] * size
+        self._room = threading.Condition()
         self._closed = False
 
     def start(self) -> None:
@@ -727,15 +774,30 @@ class TacticServerPool:
             server.start()
 
     def lease(self, timeout: float | None = None) -> _Lease:
-        """Take a server for exclusive use.
+        """Take a server for exclusive use: one no search is on, and on which none
+        starts while the lease lasts. Waits up to `timeout` seconds for one, then
+        raises `queue.Empty`.
 
         Use this when a search must not share a process -- a benchmark timing
         one search at a time, say. For ordinary concurrency prefer
         :meth:`search`, which does not spend a process per search.
         """
-        if self._closed:
-            raise LeanerError("pool is closed")
-        return _Lease(self, self._free.get(timeout=timeout))
+        import queue
+
+        deadline = None if timeout is None else time.monotonic() + timeout
+        with self._room:
+            while True:
+                if self._closed:
+                    raise LeanerError("pool is closed")
+                idle = [i for i in range(self.size) if not self._leased[i] and self._counts[i] == 0]
+                if idle:
+                    i = idle[0]
+                    self._leased[i] = True
+                    return _Lease(self, i, self._servers[i])
+                left = None if deadline is None else deadline - time.monotonic()
+                if left is not None and left <= 0:
+                    raise queue.Empty
+                self._room.wait(left)
 
     def search(self) -> Search:
         """Start a logical search, sharing a server with other searches.
@@ -751,33 +813,43 @@ class TacticServerPool:
                     state = s.init(decl, preamble=opens)
                     steps = s.apply_many(state, candidates)
 
-        Closing the search releases its states.
+        Closing the search releases its states. A search does not go to a server
+        a lease holds; while leases hold every server, it waits for one.
         """
-        if self._closed:
-            raise LeanerError("pool is closed")
-        with self._counts_lock:
-            i = min(range(len(self._servers)), key=lambda k: self._counts[k])
+        with self._room:
+            while True:
+                if self._closed:
+                    raise LeanerError("pool is closed")
+                shared = [k for k in range(self.size) if not self._leased[k]]
+                if shared:
+                    break
+                self._room.wait()
+            i = min(shared, key=lambda k: self._counts[k])
             self._counts[i] += 1
             server = self._servers[i]
         return _CountedSearch(self, i, server)
 
     def _release_search(self, index: int) -> None:
-        with self._counts_lock:
+        with self._room:
             self._counts[index] = max(0, self._counts[index] - 1)
+            self._room.notify_all()
 
     @property
     def live_searches(self) -> int:
-        with self._counts_lock:
+        with self._room:
             return sum(self._counts)
 
-    def _release(self, server: TacticServer) -> None:
-        if not self._closed:
-            self._free.put(server)
+    def _release(self, index: int) -> None:
+        with self._room:
+            self._leased[index] = False
+            self._room.notify_all()
 
     def close(self) -> None:
-        self._closed = True
+        with self._room:
+            self._closed = True
+            self._room.notify_all()
         for server in self._servers:
-            server.close()
+            server._retire()
 
     def __enter__(self) -> TacticServerPool:
         self.start()
@@ -803,20 +875,25 @@ class _CountedSearch(Search):
 
     def close(self) -> None:
         already = not self._open
-        super().close()
-        if not already:
-            self._pool._release_search(self._index)
+        try:
+            super().close()
+        finally:
+            # Whatever dropping the states did, the search is over: a slot kept here would keep
+            # its server from ever being leased again.
+            if not already:
+                self._pool._release_search(self._index)
 
 
 class _Lease:
     """Exclusive use of one server, returned to the pool on exit."""
 
-    def __init__(self, pool: TacticServerPool, server: TacticServer) -> None:
+    def __init__(self, pool: TacticServerPool, index: int, server: TacticServer) -> None:
         self._pool = pool
+        self._index = index
         self._server = server
 
     def __enter__(self) -> TacticServer:
         return self._server
 
     def __exit__(self, *_exc: object) -> None:
-        self._pool._release(self._server)
+        self._pool._release(self._index)

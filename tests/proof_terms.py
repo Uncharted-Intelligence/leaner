@@ -202,6 +202,41 @@ class ProofTermTests(unittest.TestCase):
                       "set_option Elab.async true in True.intro"):
             self.proof(self.prepare(), proof)
 
+    def test_a_heartbeat_limit_that_only_recorded_charges_overflow_does_not_reject_a_proof_term(self):
+        # A proof term is elaborated with the shared answers and the stuck memo, whose recorded charges can be more than
+        # the work they stand for: this proof was charged past 260k with sharing and about 238k without, and `lean`
+        # (v4.33.0-v4.35.0) accepts it from `maxHeartbeats 239`. A candidate command that only such charges took past
+        # its limit was elaborated again doing the work (B158), but a `check-proof` term was rejected. Now both are
+        # elaborated again, and that run decides; one whose own work overflows the limit is still rejected.
+        body = "have h : (List.replicate 150 0).length = 150 := rfl\n  trivial"
+        alone = Resident("--no-shared-instances")
+        self.addCleanup(alone.close)
+        for server in (self.server, alone):
+            for limit, ok in ((260, True), (100, False)):
+                handle = self.prepare(header=f"set_option maxHeartbeats {limit}", server=server)
+                term = self.proof(handle, f"by\n  {body}", ok, server)
+                command = server.send(dict(id="command", op="check-prepared", handle=handle,
+                                           cmd=f"theorem t : True := by\n  {body}"))
+                self.assertEqual(command["ok"], ok, command)
+                for result in (term, command):
+                    if not ok:
+                        self.assertTrue(any("maximum number of heartbeats" in e for e in result["errors"]), result)
+
+
+    def test_a_proof_whose_attempt_in_context_is_undecided_is_undecided(self):
+        # A proof is checked against the statement closed over the variables it mentions and, when it fails there (not
+        # for want of an instance), against the statement closed as Lean closes a theorem, with the instance variables
+        # that depend on those. When that second attempt was stopped by its deadline, the check answered the first
+        # attempt's errors, a conclusive rejection, though the proof may be written for the second (review-c28 D4,
+        # B289). This proof fits only the second: against the first, `h : n = 0` leaves the goal `False`, and it fails
+        # at once; against the second, `h : Pos n`, it waits past the deadline. Without one it is accepted.
+        header = "class Pos (n : Nat) : Prop where\n  out : n ≠ 0\nvariable (n : Nat) [inst : Pos n]"
+        handle = self.prepare("n ≠ 0", header)
+        proof = ("by\n  intro n h\n  run_tac (do\n    if (← Lean.Elab.Tactic.getMainTarget).isConstOf ``False then\n"
+                 "      throwError \"the goal is False\"\n    IO.sleep 1500 : Lean.Elab.Tactic.TacticM Unit)\n  exact h.out")
+        result = self.proof(handle, proof, False, deadline_ms=500)
+        self.assertTrue(result["timeout"], result)
+        self.proof(handle, proof)
 
 if __name__ == "__main__":
     unittest.main()

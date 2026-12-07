@@ -83,7 +83,9 @@ def Refusal.message (r : Refusal) : String :=
   s!"refused by --strict: {r.construct}"
 
 /-- Syntax kinds refused wherever they occur. The names are Lean's and Mathlib's;
-each line says why. -/
+each line says why. `grind =>` and `sym =>` blocks read a tactic language of their own (the `grind` syntax
+category), whose `set_option … in`, `sorry`, `admit`, `show_term`, `bv_decide` and `bv_check` are kinds of their
+own (`Grind.setOption` and so on), listed next to the tactic-level ones (B245). -/
 private def deniedKinds : List (Name × Rule × String) := [
   -- Run code at elaboration time, read host files or start processes.
   (`Lean.Parser.Tactic.runTac, .codeExecution, "`run_tac`"),
@@ -93,6 +95,12 @@ private def deniedKinds : List (Name × Rule × String) := [
   (`Lean.Parser.Term.elabToSyntax, .codeExecution, "`elabToSyntax%`"),
   (`Mathlib.Meta.eval_expr, .codeExecution, "`eval%`"),
   (`Mathlib.Tactic.Conv.convRun_conv_, .codeExecution, "`run_conv`"),
+  -- Qq's `by_elab` and `run_tac`, which `open Qq in` makes available: they run a `TermElabM` or `TacticM`
+  -- program the candidate writes, with that monad's access to files and processes.
+  (`Qq.termBy_elabq_, .codeExecution, "`by_elabq`"),
+  (`Qq.«tacticRun_tacq_=>_», .codeExecution, "`run_tacq`"),
+  -- Evaluates the widget instances it is given, props included, natively.
+  (`ProofWidgets.withPanelWidgetsTacticStx, .codeExecution, "`with_panel_widgets`"),
   -- Mathlib's `trace e` evaluates `toString e` natively; core's `trace "msg"`
   -- (`traceMessage`) takes a string literal and stays allowed.
   (`Lean.Parser.Tactic.trace, .codeExecution, "`trace` with a term"),
@@ -107,6 +115,9 @@ private def deniedKinds : List (Name × Rule × String) := [
   (`Lean.Parser.Tactic.bvDecide, .codeExecution, "`bv_decide`"),
   -- Reads an LRAT proof from a file on the host.
   (`Lean.Parser.Tactic.bvCheck, .codeExecution, "`bv_check`"),
+  -- The same in `grind =>` and `sym =>` blocks (Lean v4.34.0 and later).
+  (`Lean.Parser.Tactic.Grind.bvDecide, .codeExecution, "`bv_decide`"),
+  (`Lean.Parser.Tactic.Grind.bvCheck, .codeExecution, "`bv_check`"),
   (`Lean.Parser.Term.idbg, .codeExecution, "`idbg`"),
   (`Lean.Parser.Term.doIdbg, .codeExecution, "`idbg`"),
   (`Lean.Parser.Tactic.dbgTrace, .codeExecution, "`dbg_trace`"),
@@ -116,15 +127,29 @@ private def deniedKinds : List (Name × Rule × String) := [
   (`Lean.Parser.Command.set_option, .budget, "`set_option`"),
   (`Lean.Parser.Tactic.set_option, .budget, "`set_option … in`"),
   (`Lean.Parser.Term.set_option, .budget, "`set_option … in`"),
+  (`Lean.Parser.Tactic.Grind.setOption, .budget, "`set_option … in`"),
   (`termSudoSet_option___In_, .budget, "`sudo set_option`"),
   (`commandSudoSet_option___, .budget, "`sudo set_option`"),
   (`Lean.Parser.Command.unlock_limits, .budget, "`unlock_limits`"),
   (`Lean.Parser.Tactic.sleep, .budget, "`sleep`"),
   (`tacticSleep_heartbeats_, .budget, "`sleep_heartbeats`"),
+  -- Lean's server test tactics (`Lean.Server.Test.Cancel`, which `import Lean` brings in): each waits, without an
+  -- interruption point, for an editor's next version to unblock or cancel it, which a check never has. A worker that
+  -- runs one is held past the check's deadline until `--timeout` ends it.
+  (`Lean.Server.Test.Cancel.tacticWait_for_unblock_async, .budget, "`wait_for_unblock_async`"),
+  (`Lean.Server.Test.Cancel.tacticWait_for_unblock, .budget, "`wait_for_unblock`"),
+  (`Lean.Server.Test.Cancel.tacticWait_for_cancel_once, .budget, "`wait_for_cancel_once`"),
+  (`Lean.Server.Test.Cancel.tacticWait_for_cancel_once_async, .budget, "`wait_for_cancel_once_async`"),
+  (`Lean.Server.Test.Cancel.tacticWait_for_main_cancel_once_async, .budget, "`wait_for_main_cancel_once_async`"),
+  (`Lean.Server.Test.Cancel.tacticWait_for_test_task_, .budget, "`wait_for_test_task`"),
+  (`Lean.Server.Test.Cancel.tacticWait_for_sync_, .budget, "`wait_for_sync`"),
+  (`Lean.Server.Test.Cancel.tacticBlock_until_cancelled_, .budget, "`block_until_cancelled`"),
   -- Give up, or prove by native evaluation.
   (`Lean.Parser.Tactic.tacticSorry, .unsound, "`sorry`"),
   (`Lean.Parser.Term.sorry, .unsound, "`sorry`"),
   (`Lean.Parser.Tactic.tacticAdmit, .unsound, "`admit`"),
+  (`Lean.Parser.Tactic.Grind.sorry, .unsound, "`sorry`"),
+  (`Lean.Parser.Tactic.Grind.grindAdmit, .unsound, "`admit`"),
   (`Lean.Parser.Tactic.tacticStop_, .unsound, "`stop`"),
   (`CategoryTheory.sorryIfSorry, .unsound, "`sorry_if_sorry`"),
   (`Lean.Parser.Tactic.nativeDecide, .unsound, "`native_decide`"),
@@ -145,6 +170,7 @@ private def deniedKinds : List (Name × Rule × String) := [
   (`Mathlib.Tactic.Hint.hintStx, .search, "`hint`"),
   (`Lean.Parser.Tactic.showTerm, .search, "`show_term`"),
   (`Lean.Parser.Tactic.showTermElab, .search, "`show_term`"),
+  (`Lean.Parser.Tactic.Grind.showTerm, .search, "`show_term`"),
   (`Lean.Parser.Term.showTermElabImpl, .search, "`show_term_elab`"),
   (`Mathlib.Tactic.ExtractGoal.extractGoal, .search, "`extract_goal`"),
   -- Lists the library's lemmas that apply to the goal, as messages.
@@ -169,6 +195,13 @@ private def textKinds : List Name :=
    `Lean.Parser.Command.docComment, `Lean.Parser.Command.moduleDoc,
    `Lean.Parser.Term.quotedName, `Lean.Parser.Term.doubleQuotedName]
 
+/-- Kinds whose keyword `tactic` only opens a tactic block: `conv`'s
+`tactic => …` and the `tactic => …` step of `grind =>` and `sym =>` blocks.
+`scan` skips that keyword, which is not Aesop's rule builder, and reads the
+block like any other. -/
+private def nestedTacticKinds : List Name :=
+  [`Lean.Parser.Tactic.Conv.nestedTactic, `Lean.Parser.Tactic.Grind.nestedTacticCore]
+
 /-- Refusals read off an atom alone.
 
 A tactic whose keyword ends in `?` searches for a proof or suggests one
@@ -178,8 +211,9 @@ and stays allowed. A keyword
 that starts with `#` and a letter is a query or a diagnostic (`#check`,
 `#find`, `#count_heartbeats` in tactic position); `#[` and `#v[` are array
 and vector literals. `tactic` is Aesop's rule builder, which runs the named
-declaration as a tactic: outside Aesop it only occurs in commands that are
-refused anyway. -/
+declaration as a tactic: outside Aesop it is the keyword of the blocks of
+`nestedTacticKinds`, which `scan` does not pass here, and it occurs in commands
+that are refused anyway. -/
 def atomRefusal? (val : String) : Option Refusal :=
   let v := val.trimAscii.toString
   if v.length > 1 && (v.endsWith "?" || v.endsWith "?!" || v.endsWith "?%") then
@@ -207,6 +241,11 @@ def identRefusal? (n : Name) : Option Refusal :=
     some { rule := .unsound, construct := s!"`{n}` (native evaluation)" }
   else if last == "sorryAx" then
     some { rule := .unsound, construct := s!"`{n}`" }
+  -- For `autoParam α stx` the elaborator evaluates the constant `stx` and runs the tactic it evaluates to,
+  -- and a candidate's own `def stx : Syntax` can build any tactic out of names it only quotes, which this
+  -- scan reads as text. A binder's `:= by tac` makes its own constant, of the `tac` scanned here.
+  else if last == "autoParam" then
+    some { rule := .codeExecution, construct := s!"`{n}` (runs the tactic a syntax constant evaluates to)" }
   else if ["unsafeBaseIO", "unsafeIO", "unsafeEIO", "unsafePerformIO", "unsafeCast",
            "ptrAddrUnsafe", "withPtrAddrUnsafe"].contains last
        || n.components.any (fun c => c == `IO || c == `EIO || c == `BaseIO) then
@@ -350,7 +389,11 @@ partial def scan (locals : NameSet) (stx : Syntax) : Option Refusal :=
           | none => none
       match configRefusal with
       | some r => some r
-      | none => args.findSome? (scan locals)
+      | none =>
+        -- The keyword of `tactic => …` in `conv`, `grind =>` and `sym =>`; what follows it is scanned.
+        let args := if nestedTacticKinds.contains kind && (args[0]?.map (·.isToken "tactic")).getD false then
+          args.extract 1 args.size else args
+        args.findSome? (scan locals)
 
 /-- Last components of every name the checked text declares: the declaration
 ids of its commands, the names of its `let rec` and `where` functions, and the

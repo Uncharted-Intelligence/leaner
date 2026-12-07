@@ -6,6 +6,7 @@ Author: Leonardo de Moura
 Modified by Uncharted Intelligence for Leaner (see NOTICE).
 */
 #pragma once
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -23,12 +24,17 @@ namespace lean {
 
 Keys are borrowed: every key is a node of the expression being traversed, which outlives the
 traversal. Values are owned references. The table starts inline, so replacing small terms does
-not touch the heap, and spills to the heap when it is more than half full.
+not touch the heap, and spills to the heap when it is more than half full. The inline slots in
+use are the bits of `m_used`: the inline table is never zeroed, and releasing it visits only
+those slots (most traversals use a few of the 32).
 */
 class replace_cache {
     struct entry { lean_object * m_key; lean_object * m_val; unsigned m_offset; };
     static constexpr unsigned INLINE_CAPACITY = 32;
+    static_assert(INLINE_CAPACITY <= 32, "m_used has a bit per inline slot");
+    static_assert((INLINE_CAPACITY & (INLINE_CAPACITY - 1)) == 0, "a probe masks with the capacity");
     entry    m_inline[INLINE_CAPACITY];
+    uint32_t m_used     = 0;
     entry *  m_table    = nullptr;
     unsigned m_capacity = 0;
     unsigned m_size     = 0;
@@ -36,24 +42,27 @@ class replace_cache {
     static size_t hash_key(lean_object * k, unsigned offset) {
         return hash((size_t)k >> 3, offset);
     }
-    void init() {
-        memset(m_inline, 0, sizeof(m_inline));
-        m_table    = m_inline;
-        m_capacity = INLINE_CAPACITY;
+    bool is_inline() const { return m_table == m_inline; }
+    bool in_use(unsigned i) const {
+        return is_inline() ? (m_used >> i) & 1u : m_table[i].m_key != nullptr;
     }
     void grow() {
         entry * old_table = m_table;
         unsigned old_capacity = m_capacity;
-        m_capacity *= 2;
-        m_table = static_cast<entry *>(calloc(m_capacity, sizeof(entry)));
-        unsigned mask = m_capacity - 1;
+        bool was_inline = is_inline();
+        entry * table = static_cast<entry *>(calloc(old_capacity * 2, sizeof(entry)));
+        if (table == nullptr) lean_internal_panic_out_of_memory();
+        unsigned mask = old_capacity * 2 - 1;
         for (unsigned i = 0; i < old_capacity; i++) {
-            if (old_table[i].m_key == nullptr) continue;
+            if (was_inline ? !((m_used >> i) & 1u) : old_table[i].m_key == nullptr) continue;
             unsigned j = hash_key(old_table[i].m_key, old_table[i].m_offset) & mask;
-            while (m_table[j].m_key != nullptr) j = (j + 1) & mask;
-            m_table[j] = old_table[i];
+            while (table[j].m_key != nullptr) j = (j + 1) & mask;
+            table[j] = old_table[i];
         }
-        if (old_table != m_inline) free(old_table);
+        m_table = table;
+        m_capacity = old_capacity * 2;
+        // The inline slots' values moved to `table`: no bit may say an inline slot still holds one.
+        if (was_inline) m_used = 0; else free(old_table);
     }
 public:
     replace_cache() {}
@@ -61,30 +70,40 @@ public:
     replace_cache & operator=(replace_cache const &) = delete;
     ~replace_cache() {
         if (m_table == nullptr) return;
+        if (is_inline()) {
+            for (uint32_t used = m_used; used != 0; used &= used - 1)
+                lean_dec(m_inline[__builtin_ctz(used)].m_val);
+            return;
+        }
         for (unsigned i = 0; i < m_capacity; i++)
             if (m_table[i].m_key != nullptr) lean_dec(m_table[i].m_val);
-        if (m_table != m_inline) free(m_table);
+        free(m_table);
     }
     /** Return the cached result (borrowed) or `nullptr`. */
     lean_object * find(lean_object * k, unsigned offset) const {
         if (m_table == nullptr) return nullptr;
         unsigned mask = m_capacity - 1;
         unsigned i = hash_key(k, offset) & mask;
-        while (true) {
+        while (in_use(i)) {
             entry const & e = m_table[i];
-            if (e.m_key == nullptr) return nullptr;
             if (e.m_key == k && e.m_offset == offset) return e.m_val;
             i = (i + 1) & mask;
         }
+        return nullptr;
     }
     /** Insert `k ↦ v`; `k` must not be present yet. */
     void insert(lean_object * k, unsigned offset, expr const & v) {
-        if (m_table == nullptr) init();
+        lean_assert(k != nullptr);
+        if (m_table == nullptr) {
+            m_table    = m_inline;
+            m_capacity = INLINE_CAPACITY;
+        }
         unsigned mask = m_capacity - 1;
         unsigned i = hash_key(k, offset) & mask;
-        while (m_table[i].m_key != nullptr) i = (i + 1) & mask;
+        while (in_use(i)) i = (i + 1) & mask;
         lean_inc(v.raw());
         m_table[i] = entry{k, v.raw(), offset};
+        if (is_inline()) m_used |= 1u << i;
         m_size++;
         if (m_size * 2 > m_capacity) grow();
     }

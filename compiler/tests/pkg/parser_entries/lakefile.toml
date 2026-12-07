@@ -1,0 +1,5 @@
+name = "parser_entries"
+defaultTargets = ["ParserEntries"]
+
+[[lean_lib]]
+name = "ParserEntries"

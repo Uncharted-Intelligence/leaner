@@ -78,21 +78,34 @@ private def getUnfoldableConstCore? (constName : Name) : MetaM (Option ConstantI
 /-- What `getUnfoldableConst?` answered for this constant in this very environment under this setting, wrapped in
 `some`, if the thread remembers it. `whnf` and the unifier ask for the constant at the head of every term they
 look at, and an answer takes a search of the environment, of its asynchronous constants and of the reducibility
-attributes. -/
+attributes. An answer found is charged the heartbeats kept with it (as a recorded charge, `Lean.Turbo.charge`): what
+finding it took, less a result object that the caller allocates in place of the search's (`rememberUnfoldable`), so
+that a repeat costs what `lean`'s search does. -/
 @[extern "lean_turbo_unfoldable_find"]
 private opaque unfoldableFind (constName : @& Name) (env : @& Environment) (setting : UInt64) :
     BaseIO (Option (Option ConstantInfo))
 
 @[extern "lean_turbo_unfoldable_store"]
 private opaque unfoldableStore (constName : @& Name) (env : @& Environment) (setting : UInt64)
-    (answer : @& Option ConstantInfo) : BaseIO Bool
+    (answer : @& Option ConstantInfo) (work : UInt64) : BaseIO Bool
+
+/-- Keeps `answer`, found for `declName` from the count `start` until now, without charging for keeping it: the store
+allocates the `some` it keeps it in, and in `BaseIO`, nothing is allocated after the counter is restored. With
+`resultReplaced`, a repeat allocates a result of its own in place of one that the search allocated, so it is charged one
+heartbeat less than the search took. -/
+private def rememberUnfoldable (declName : Name) (env : Environment) (setting : UInt64) (answer : Option ConstantInfo)
+    (start : Nat) (resultReplaced : Bool) : BaseIO Unit := do
+  let done ← IO.getNumHeartbeats
+  let work := done - start
+  discard <| unfoldableStore declName env setting answer (if resultReplaced then work - 1 else work).toUInt64
+  IO.setNumHeartbeats done
 
 /-- What an answer of `getUnfoldableConst?` depends on besides the constant and the environment: the transparency
 and which of the two predicates decides. Zero if the answer is not to be remembered: outside a checked run, or
 where the caller supplies the predicate. -/
 @[inline] private def unfoldableSetting : MetaM UInt64 := do
   -- The memo's natives are read only in checked runs: the bootstrap compiler interprets this function.
-  unless (← getOptions).get `synthInstance.sharedScope (0 : Nat) != 0 do return 0
+  unless (← getOptions).natNeZero `synthInstance.sharedScope do return 0
   let ctx ← read
   if ctx.hasCustomCanUnfoldPredicate then return 0
   return (1 : UInt64) + ctx.unfoldableSettingBits
@@ -109,9 +122,11 @@ def getUnfoldableConst? (constName : Name) : MetaM (Option ConstantInfo) := do
   let setting ← unfoldableSetting
   if setting == 0 then return ← getUnfoldableConstCore? constName
   let env ← getEnv
+  -- A repeat returns a result object of its own, where the search returned its own (`resultReplaced`).
   if let some answer ← unfoldableFind constName env setting then return answer
+  let start ← IO.getNumHeartbeats
   let answer ← getUnfoldableConstCore? constName
-  discard <| unfoldableStore constName env setting answer
+  rememberUnfoldable constName env setting answer start (resultReplaced := true)
   return answer
 
 /-- The setting under which the memo keeps the smart unfolding definition of a constant. The settings of
@@ -125,10 +140,11 @@ A constant that is not there takes the longest search, through the asynchronous 
     MetaM (Option ConstantInfo) := do
   let env ← getEnv
   -- The memo's natives are read only in checked runs: the bootstrap compiler interprets this function.
-  unless (← getOptions).get `synthInstance.sharedScope (0 : Nat) != 0 do return find env
+  unless (← getOptions).natNeZero `synthInstance.sharedScope do return find env
   if let some answer ← unfoldableFind declName env lookup then return answer
+  let start ← IO.getNumHeartbeats
   let answer := find env
-  discard <| unfoldableStore declName env lookup answer
+  rememberUnfoldable declName env lookup answer start (resultReplaced := false)
   return answer
 
 /--

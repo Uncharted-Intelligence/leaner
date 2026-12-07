@@ -264,6 +264,9 @@ where
               -- Support incrementality; see also Note [Incremental Macros]
               if evalFns.isEmpty && ms.isEmpty then  -- Only try incrementality in one branch
                 if let some snap := (← readThe Term.Context).tacSnap? then
+                  -- Leaner: storing the unfolding is not counted as heartbeats, as `lean` makes no
+                  -- snapshots (`internal.cmdlineSnapshots`) and evaluates `stx'` right away (B283).
+                  let start ← IO.getNumHeartbeats
                   let nextMacroScope := (← getThe Core.State).nextMacroScope
                   let traceState ← getTraceState
                   let old? := do
@@ -304,6 +307,7 @@ where
                       -- (access to `raw`: as above)
                       return ⟨old.transformed.raw.stx, (← old.next[0]?)⟩
                   } }) do
+                    IO.setNumHeartbeats start
                     evalTactic stx'
                   return
               evalTactic stx'

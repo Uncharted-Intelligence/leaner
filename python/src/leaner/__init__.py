@@ -75,7 +75,7 @@ from .tactic import (
     tactic_server_command,
 )
 
-__version__ = "0.7.0.dev0"
+__version__ = "0.7.0"
 
 __all__ = [
     "ALL_MODES",

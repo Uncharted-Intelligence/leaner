@@ -11,6 +11,7 @@ public import Lean.PrettyPrinter
 public import Lean.CoreM
 public import Lean.Turbo.Engine.Axioms
 public import Lean.Data.Json
+import Lean.Turbo.Json
 
 public section
 
@@ -174,7 +175,7 @@ def checkTerm (env : Environment) (line : String) (checkAxioms : Bool := true) (
   let fail (id : String) (m : String) : IO TermResult := do
     let t1 ← IO.monoNanosNow
     return { id, ok := false, error := some m, micros := (t1 - t0) / 1000 }
-  match Json.parse line with
+  match parseJson line with
   | .error e => fail "?" s!"malformed json: {e}"
   | .ok j =>
     let id := (j.getObjValAs? String "id").toOption.getD "?"
@@ -204,8 +205,8 @@ def checkTerm (env : Environment) (line : String) (checkAxioms : Bool := true) (
       let tK0 ← IO.monoNanosNow
       match kernelAdd env decl with
       | .error ex =>
-        let msg ← (ex.toMessageData {}).toString
-        fail id s!"kernel rejected: {msg}"
+        -- In the kernel's words, without the pretty printer: the term is the client's, and may be ill-typed.
+        fail id s!"kernel rejected: {kernelRejection ex}"
       | .ok env' =>
         let boundName := name.appendAfter "_turbo_expected"
         let bound : Declaration := if kind == "def" then

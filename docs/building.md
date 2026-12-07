@@ -10,7 +10,7 @@ Multi-version builds with `scripts/build-version.sh` also need `patch`, `zstd`,
 
 ```sh
 # Ubuntu 24.04
-sudo apt-get install clang lld cmake make ccache pkg-config libgmp-dev libuv1-dev libssl-dev python3 patch zstd curl
+sudo apt-get install clang lld cmake make ccache pkg-config libgmp-dev libuv1-dev libssl-dev python3 patch zstd curl git
 # macOS
 brew install cmake ccache gmp libuv openssl@3 pkg-config zstd
 ```
@@ -47,7 +47,7 @@ those versions (or future `>= v4.33.0` releases):
 ```sh
 scripts/build-version.sh --jobs 8 --all          # build every version in lean-versions.json
 scripts/build-version.sh --jobs 8 v4.34.0        # build a single version
-scripts/build-version.sh --dry-run v4.34.0       # validate upstream availability and patches only
+scripts/build-version.sh --dry-run v4.34.0       # fetch the upstream tag and check that every patch applies, without building
 ```
 
 Each built toolchain lands in `build/versions/<version>/build/release/stage1`.
@@ -57,10 +57,15 @@ bypassing `elan` when `LEANER_NO_ELAN` is non-empty), checks out the upstream
 tag via `build/cache/lean4.git`, overlays Leaner's additive files from `patches/manifest.json` (`additive_paths`,
 including `Lean.Turbo.Compat` and `turbo_compat.h`), applies the eight modular
 patch groups (`G1`–`G8` and any version-scoped patches under
-`patches/overrides/`; see [patches/README.md](../patches/README.md)), builds
-`stage1`, and verifies `scripts/check-ir-abi.py` against stock upstream Lean of
-that exact version. Useful flags: `--jobs N` / `-j N`, `--dry-run`,
-`--skip-abi`, and `--clean`.
+`patches/overrides/`; see [patches/README.md](../patches/README.md)), copies
+Leaner's own compiler tests (`test_paths`) into its `tests/`, builds `stage1`, and
+verifies `scripts/check-ir-abi.py` against stock upstream Lean of that exact
+version. For `v4.35.0`, the base of the patches, it also checks that the
+assembled `src/` is `compiler/src` file for file, and stops if it is not: a change
+made in `compiler/src` alone would be neither shipped nor tested. `--dry-run`
+fetches the upstream tag and applies every patch section, with `--fuzz=0`, to a
+scratch copy of the upstream files it changes, without building. Useful flags:
+`--jobs N` / `-j N`, `--dry-run`, `--skip-abi`, and `--clean`.
 
 Link-time optimization is chosen by `LEANER_LTO`:
 
@@ -70,21 +75,100 @@ Link-time optimization is chosen by `LEANER_LTO`:
 | `thin` | ThinLTO over Lean's generated C as well; a long link on a small machine |
 | `off` | the upstream preset as it is |
 
-The script checks that the toolchain can link ThinLTO objects and builds without
-it, with a message, when it cannot.
+The script checks that the compiler the build uses can link ThinLTO objects and
+builds without it, with a message, when it cannot. That compiler is the one a
+configured build directory keeps in its CMake cache, and `CC` (otherwise `cc`)
+for a new one: on Linux, export `CC=clang CXX=clang++` before the first build,
+since `cc` is usually gcc.
 
 ### Profile-guided builds
 
-`scripts/pgo-cxx.py` trains a profile for the C++ runtime and kernel on a corpus
-of Mathlib proofs and rebuilds those objects with it; `LEANER_PGO_PROFILE=FILE
-scripts/build.sh` uses such a profile. `scripts/build-pgo.py --lto` builds a
-fully profile-guided compiler, Lean's generated C included. Both write fresh
-build directories and leave the normal build alone. `profiles/` holds the
-training sets: 400 Mathlib proofs and 38 tactic-heavy proofs.
+Both build scripts apply a profile-guided optimization (PGO) profile by
+default. `profiles/pgo/lean.proftext.gz`, trained on Mathlib proofs outside the
+benchmark corpus, tells the compiler which paths of Lean's generated C, the
+runtime and the kernel are hot, and the compiler lays out and inlines them for
+those paths. The program computes the same results; only the machine code
+differs. `LEANER_PGO` chooses the profile:
+
+| value | effect |
+|---|---|
+| unset or `auto` | the repository's profile (default) |
+| `off` | no profile |
+| a path | that text profile, in the form `--text-profile` below writes |
+
+On an Apple M5 Max (18 cores, Apple Clang 21), a fresh build of the commit
+that added the profile, trained on that commit's compiler sources, checked the
+10,000 proofs of `benchmark/mathlib-10000.jsonl.gz`, none of which it was
+trained on, in 9.0% and 9.5% less time than a fresh build of the same commit
+with `LEANER_PGO=off` (12 workers, five interleaved rounds, import excluded,
+while other programs kept about eight of its cores busy: 38,409 and 38,158
+against 42,187 ms, A/A spread 0.66%), with identical verdicts. It ran 4.1%
+fewer instructions and 9.1% fewer cycles, and took less time to build (386
+against 432 s at 12 jobs). A profile trained the same way nine days of commits
+earlier, and so partly out of date, saved 10.1% on the same machine when it was
+quiet (29,800 against 33,096 and 33,176 ms, A/A spread 0.24%; 3.9% fewer
+instructions and 8.8% fewer cycles; 706 against 704 s to build at 4 jobs).
+The profile in the repository was last trained on the compiler sources of
+milestone 30, which added it in place of the first. On 05e37e53, a profile
+trained on its own tree checked the 10,000 proofs 2.7% to 2.9% faster than the
+one trained on the tree of cdee6ef4, the commit that added the first profile
+(seven rotating rounds each).
+
+The profile is in LLVM's text format, which Clang reads only after its own
+`llvm-profdata` converts it. `scripts/pgo-flags.sh` does this into the build
+directory's `pgo/`, with the `llvm-profdata` beside the compiler the build uses
+(Xcode's for Apple's Clang, then `llvm-profdata-N` for Clang N, then
+`llvm-profdata`), and checks that the compiler reads the result. When the
+compiler is not Clang, no converter is found, or the compiler cannot read what
+it wrote, the build goes on without a profile and says so. A function changed
+since the profile was trained loses its part of the profile and is compiled as
+without one; the rest still applies. The converted profile is named by its
+contents, so a new profile changes the build's flags, and a configured build
+directory compiles its C++ and the runtime's C again with it: a ThinLTO link
+fails on objects compiled with two profiles. Lean's generated C, whose make
+rules do not depend on its flags (as upstream), keeps the profile it was
+compiled with until it changes. A fresh build applies a new profile everywhere;
+with `LEANER_LTO=thin`, which makes that C ThinLTO bitcode too, a new profile
+needs one.
+
+Refresh the profile after large changes. `ENV.json` holds the environment the
+training runs see, with Mathlib's `LEAN_PATH` (`{"LEAN_PATH": "..."}`):
+
+```sh
+scripts/build-pgo.py --output OUT --jobs 8 --imports Mathlib --mathlib-env ENV.json \
+  --train profiles/training-near.jsonl --train profiles/training-tactics.jsonl \
+  --profile-only --text-profile profiles/pgo/lean.proftext.gz
+```
+
+`profiles/training-near.jsonl` holds 400 Mathlib theorems outside
+`benchmark/mathlib-10000.jsonl.gz`, drawn from `benchmark/neighbors.py --seed 1`,
+and `profiles/training-tactics.jsonl` 38 tactic-heavy proofs. Never train a
+profile on the proofs it is measured on: all 400 rows of
+`profiles/training-mathlib.jsonl`, 397 distinct proofs, are in that corpus. `--text-profile` names
+no path of the machine that trained the profile: Clang names a static function
+by its file, so the C++ source directory becomes `@LEANER_SRC@/`, which
+`scripts/pgo-flags.sh` replaces with the building tree's.
+
+Other profiles are opt-in. `scripts/pgo-cxx.py --build DIR --output OUT --train CORPUS`
+trains a profile for the C++ runtime and kernel on a corpus of Mathlib proofs
+(`CORPUS`) and rebuilds those objects with it, in place in the stage1 build
+directory `DIR`, keeping the profiles and logs in `OUT`;
+`LEANER_PGO_PROFILE=FILE scripts/build.sh` uses such a profile in place of the
+repository's. `scripts/build-pgo.py --output OUT --train CORPUS --lto` builds a
+fully profile-guided compiler, linked with ThinLTO over Lean's generated C as
+well, in fresh build directories under `OUT`, and leaves the normal build alone.
 
 Qualify an optimized build before using it: train on half of a corpus and compare
 on the other half against a normal build of the same commit, with
 `scripts/bench-resident-paired.py`, which requires every verdict to agree.
+
+On the 9,603 proofs of `benchmark/mathlib-10000.jsonl.gz` that `profiles/`
+does not contain, timed with `benchmark/paired.py` (five interleaved rounds
+against a normal build of the same commit, 64 workers on a 64-core AMD EPYC
+9V45, Azure `Standard_D128as_v7`, Clang 18), checking took 13.7% less time with
+`build-pgo.py --lto` (5,834 to 5,033 ms, import excluded) and 4.4% less with
+`LEANER_LTO=thin` alone (5,844 to 5,589 ms), with identical verdicts. The PGO
+build took ten minutes on that machine, training included.
 
 ## Checks
 
@@ -92,8 +176,9 @@ on the other half against a normal build of the same commit, with
 scripts/check.sh smoke      # the toolchain builds, runs and compiles; Lake builds a project
 scripts/check.sh resident   # the resident checker, prepared statements, replay, proof terms
 scripts/check.sh features   # the leaner command and the documentation's examples, pools, races, deadlines,
-                            # the tactic server, native bundles, the Python package
-scripts/check.sh upstream   # upstream Lean's tests for the parts Leaner changes
+                            # the tactic server, native bundles, the IR ABI check, the Python package
+scripts/check.sh upstream   # upstream Lean's tests for the parts Leaner changes, and Leaner's own
+                            # compiler tests (`test_paths` in patches/manifest.json)
 scripts/check.sh all
 ```
 
@@ -115,6 +200,138 @@ Upstream Lean's full test suite runs as upstream documents it:
 CTEST_PARALLEL_LEVEL=8 make -C compiler/build/release -j8 test
 ```
 
+Its tests run the binaries of the build directory configured last from their
+source tree, as upstream's do: configuring a second one from `compiler/`
+points them at that one. `scripts/check.sh upstream` configures the stage it
+checks again when they name another.
+
+### How `lean` and `lake` differ from Lean's
+
+Leaner's `lean` accepts and rejects what Lean's does, except in three cases
+below: elaboration or a kernel check that runs out of heartbeats in Lean can
+finish in Leaner (**Heartbeats**), a check of output ordered by internal names can fail
+(**Internal names**), and a file can use or declare a name that Leaner adds
+(**Names**). Some of what it shows along the way differs too, and upstream's
+full test suite says so: on `v4.35.0`, every test in `compiler/tests`, Leaner's
+own among them, passes but six, which show these differences. On macOS two more
+can fail, for reasons outside Leaner's elaborator: `elab/async_systems_info` in
+a sandbox that denies its system queries ('permission denied', with stock
+`lean` too), and `tests/lake/tests/precompileLink`, which expects the linker's
+error to name `-lBogus`: Leaner's toolchain links with the system's linker
+there, which reports `library 'Bogus' not found`, where the LLVM linker in
+Lean's releases reports `library not found for -lBogus`.
+
+- **Heartbeats.** `maxHeartbeats` counts allocations, and Leaner's unifier and
+  `instantiateMVars` allocate less, interpreted code calls the arithmetic and
+  comparisons of `UInt8` to `USize` and of `Nat` without boxing their arguments
+  and results, and what Leaner keeps from one command for the next costs no
+  heartbeats to make (the interpreter's copies of imported code and constants
+  and the native functions it looked up, the scoped entries of namespaces
+  opened, and the function information of an imported constant at universe
+  metavariables, which Lean computes in each command that asks and Leaner
+  realizes once, outside the count, as Lean realizes it at universe parameters,
+  unless the file, in a scope still open, changed the reducibility or the class
+  of an imported declaration, declared the smart-unfolding definition
+  `c._sunfold` of an imported `c` (a theorem's `where` clauses and the
+  metaprograms of its proof can declare one too, so while a theorem's proof is
+  still being elaborated, it counts as declaring one), or set a trace class,
+  `diagnostics`, or `smartUnfolding` or `backward.whnf.reducibleClassField` to
+  `false`, or the command runs at transparency `all`, with other `whnf`
+  settings, under a custom unfolding predicate, or in a module's public scope;
+  and the dependencies of a parameter on a term whose shared subterms Lean's
+  traversal would visit more than 4,096 times are found outside the count,
+  `elab/funInfoDependencies`), so a limit is reached later: elaboration that
+  runs out of heartbeats in Lean can finish in Leaner (`elab/try_heartbeats`). A realization
+  does not count toward the command's recursion depth either, so elaboration
+  that reaches `maxRecDepth` in Lean only while computing such function
+  information can finish in Leaner. A realization runs under the `maxRecDepth`
+  the imports were read with instead (512 by default) and Lean's default
+  `maxHeartbeats` (200000), counted from its own start; where it reaches one,
+  the command computes the function information as Lean does. The kernel counts
+  its own steps against `maxHeartbeats`, and Leaner's kernel takes fewer (it
+  reduces an unfolded definition applied to arguments in place, among other
+  shortcuts), so a declaration that Lean's kernel rejects with `(kernel)
+  deterministic timeout` can pass Leaner's.
+- **Internal names.** Leaner's elaborator draws fewer fresh names, so the
+  `_uniq.N` names in info trees and in the language server's completion data
+  are numbered differently (`elab/info_trees`,
+  `server_interactive/completionPrefixIssue`). What a tactic orders by those
+  names can come out in another order too, such as the steps `aesop?`
+  suggests, so a `#guard_msgs` that expects Lean's order can fail (Aesop's
+  own test `AesopTest/205.lean`). Lean's order there is no more stable: an
+  unrelated declaration added before the proof changes it as well.
+- **Kernel diagnostics.** The unfolding counts that `set_option diagnostics
+  true` reports for the kernel differ, because Leaner's kernel takes other
+  steps (`elab/structuralNamedF`).
+- **Tasks.** Lean starts a thread for a task it queues only when no thread is
+  idle, and a thread woken for one task counts as idle until it takes it, so
+  two tasks queued together while one thread is idle, such as the dependents of
+  one promise, run one after the other. Leaner starts a thread for each task
+  the idle ones leave, up to the same number of threads, so they run at once.
+  A thread that cannot start, its stack not fitting under an address-space
+  limit, leaves the task to the threads there are instead of ending the
+  process, unless there are none.
+- **Lake.** `lake` writes each module's `setup.json` compact, not pretty-printed
+  (`tests/lake/tests/query`).
+- **Modules.** Leaner's own modules (`Lean.Turbo.*`) are not imported by the
+  `Lean` module (`elab/importStructure`). One module Leaner adds is:
+  `Lean.Meta.SharedScope`, which declares the options of a checked run's shared
+  scope, and which `Lean.Meta.ExprDefEq`, `Lean.Meta.SynthInstance` and
+  `Lean.Meta.FunInfo` import, so a file can import it only in Leaner.
+- **Names.** Leaner declares names of its own in modules that Lean has too,
+  such as `Lean.Turbo.interrupted` and `Lean.Turbo.charge`, and the tactic
+  `turbo_time_limit` (`docs/checking.md`). A file that uses one is rejected by
+  Lean and accepted by Leaner, and one that declares one of those names is
+  rejected by Leaner ('has already been declared') and accepted by Lean. Lean
+  rejects as unknown the ten options Leaner adds: `synthInstance.sharedScope`,
+  `synthInstance.sharedDefEqWorkAdmission`, `synthInstance.stuckMemo`,
+  `whnf.openTermCache`, `extraModUses.record`, `checkVariableBinders`,
+  `librarySearch.shards`, `librarySearch.shard`,
+  `librarySearch.hypothesesFirst`, and the trace option
+  `trace.Meta.synthInstance.shared`. Their defaults keep Lean's behavior. A
+  file that sets `synthInstance.sharedScope` to a value other than 0 turns on
+  the memos of a checked run (the unifier's remembered failures, `simp`'s
+  rewrites, the constants that unfold, and others), which change its heartbeat
+  counts; it shares no answers outside a scope that the checker registers, and
+  the checker refuses a file or candidate that sets it.
+- **Command line.** `lean --help` lists the option `--turbo` (`docs/checking.md`),
+  and `lean --version` and `Lean.githash` give the commit of the tree that was
+  built: Leaner's for `scripts/build.sh`, and the upstream tag's for
+  `scripts/build-version.sh` and the released toolchains, which must read the
+  `.olean` files of stock Lean of the same version.
+- **Profiler.** With `-Dprofiler=true`, import is reported in two parts,
+  `import traversal` and `import finalization`, instead of one `import took`
+  line, and the cumulative profile's `import` line keeps only what is left,
+  well under a millisecond. Library search (`exact?`, `apply?`) reports two
+  categories of its own, `librarySearch: apply` and `librarySearch: solve_by_elim`,
+  for the time its candidates take, time that the `librarySearch` line, as
+  Lean's profile has it, then leaves out.
+
+Build outputs differ in their bytes too: Leaner's `lean` maps each module's
+`.olean` data at other addresses than Lean's, clear of the ranges its memory
+allocator uses, so its `.olean` files differ from Lean's byte for byte, as do
+the hashes Lake records for them. Each toolchain reads the other's files. Within
+Leaner, `lake build` and `lake build --fresh` write the same bytes.
+
+To compare with Lean's behavior, each shortcut can be turned off by setting an
+environment variable to `1`:
+
+| variable | turns off |
+|---|---|
+| `LEANER_DISABLE_RIGID_APPLICATIONS` | the unifier's shortcut for two applications of the same constant |
+| `LEANER_DISABLE_NATIVE_ASSIGNMENT` | the native check of a metavariable's assignment |
+| `LEANER_DISABLE_DIRECT_MVARS` | the native `instantiateMVars` |
+| `LEANER_DISABLE_EMPTY_INSTANCE_GOALS` | closing at once an instance subgoal that no instance matches |
+| `LEANER_DISABLE_FUN_INFO_SHARING` | one function information per constant for all its universe levels, realized outside the heartbeat count |
+| `LEANER_DISABLE_SOLVE_BY_ELIM_CACHE` | library search's `solve_by_elim` elaborating its default lemmas once for each local context, with info trees off and shared instances, as in a checked run |
+| `LEANER_DISABLE_DEFEQ_FAILURE_MEMO`, `LEANER_DISABLE_REWRITE_MEMO`, `LEANER_DISABLE_UNFOLDABLE_MEMO`, `LEANER_DISABLE_SHARED_TERMS` | the elaborator's memo tables and shared terms |
+| `LEANER_DISABLE_BINDER_REUSE`, `LEANER_DISABLE_CLOSURES` | the kernel's reuse of binders and its reduction of closures |
+| `LEANER_DISABLE_SCOPE_VARIANTS`, `LEANER_DISABLE_GOAL_SUPPORT`, `LEANER_DISABLE_SHARED_OUTCOMES` | the instance answers the engine shares between requests (`lean --turbo` only) |
+
+None of them changed a verdict on the 10,000 Mathlib proofs of
+`benchmark/mathlib-10000.jsonl.gz` at Lean's default limits, and turning one off
+cost up to 9% more time per proof there.
+
 ### Compiled code and signatures
 
 Mathlib's compiled code and the native tactic bundles were compiled against the
@@ -129,6 +346,17 @@ and the previous build:
 ```sh
 python3 scripts/check-ir-abi.py --base build/upstream/v4.35.0/bin/lean --head build/versions/v4.35.0/build/release/stage1/bin/lean
 python3 scripts/check-ir-abi.py --base /path/to/old/bin/lean --head compiler/build/release/stage1/bin/lean
+```
+
+Code compiled in another module calls more than constants: wherever it calls a
+function `f` whose compiled form drops unused parameters, it calls `f._redArg`,
+which the check compares too (reading one more field of a monad's context, as a
+first version of a change did, made the compiler drop one that Mathlib calls,
+and every Mathlib worker died). With Mathlib built, `--uses` compares exactly
+what its compiled code calls, importing it with each compiler:
+
+```sh
+python3 scripts/check-ir-abi.py --base build/upstream/v4.35.0/bin/lean --head compiler/build/release/stage1/bin/lean --uses "$MATHLIB_LEAN_PATH"
 ```
 
 ## Updating upstream Lean
