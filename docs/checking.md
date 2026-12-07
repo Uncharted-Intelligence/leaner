@@ -403,12 +403,13 @@ under `--strict` the step is refused.
 
 A step may carry its own `heartbeats` and `timeout_ms`. A step that does not stop
 within a second of its timeout ends the server with exit status 124, and its
-states are lost; the Python client restarts it. `--isolate-tactics` runs each
-candidate in a forked process, so that a crash costs the candidate and not the
-server's states. `--tactic-lanes N` (up to 4) runs the candidates of
-`apply_many` concurrently; more than one lane cannot be combined with
-`--isolate-tactics`. `drop` releases a state, `reset` all of them, and
-`stats` reports the server's counters.
+states are lost; the Python client restarts it. A step that throws an exception
+that no Lean code catches, one that would end `lean`, ends the server at once,
+with exit status 70. `--isolate-tactics` runs each candidate in a forked
+process, so that a crash costs the candidate and not the server's states.
+`--tactic-lanes N` (up to 4) runs the candidates of `apply_many` concurrently;
+more than one lane cannot be combined with `--isolate-tactics`. `drop` releases
+a state, `reset` all of them, and `stats` reports the server's counters.
 
 ## Other modes
 

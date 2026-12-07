@@ -1206,8 +1206,12 @@ partial def serverLoop (warm : Command.State) (timeoutMs : Nat := 0)
       stdout.putStrLn resp.compress
       stdout.flush
     go
+  -- An exception no Lean code catches unwinds past the `finally` below, which stops the watchdogs, and ends this
+  -- thread: the process ends with it, rather than wait for a watchdog that polls on (B367).
+  endProcessWithThread true
   try go
   finally
+    endProcessWithThread false
     for lane in laneWatchdogs do lane.shutdown
     for poller in lanePollers do
       let _ ← IO.wait poller

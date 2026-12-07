@@ -60,6 +60,12 @@ was (`lean_turbo_kick_fifo` in `runtime/turbo.c`). -/
 /-- `_exit(2)`: never returns, and never flushes buffers inherited from the parent. -/
 @[extern "lean_turbo_exit_now"] opaque exitNow : UInt32 → IO Unit
 
+/-- While `true` on a thread, the end of that thread ends the process with status 70, saying so on standard error. A
+loop that serves requests sets it and clears it when it ends: an exception no Lean code catches ends the thread
+without clearing it, and the process would otherwise wait for its tasks, such as a watchdog that polls until the loop
+stops it (`lean_turbo_end_process_with_thread` in `runtime/turbo.c`). -/
+@[extern "lean_turbo_end_process_with_thread"] opaque endProcessWithThread : Bool → IO Unit
+
 /-- Cap a child's address space (bytes) and CPU seconds. `0` disables either limit. -/
 @[extern "lean_turbo_set_limits"] opaque setLimits : UInt64 → UInt32 → IO Unit
 

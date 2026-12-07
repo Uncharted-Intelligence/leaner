@@ -2603,6 +2603,37 @@ class SpeedFeatures(unittest.TestCase):
             self.assertFalse(failed["ok"], failed)
             self.assertTrue(p.call(op="apply", state=root["state"], tactic="trivial")["proved"])
 
+    def test_a_tactic_server_whose_thread_ends_in_an_uncaught_exception_ends(self):
+        # An exception that no Lean code catches -- here the interpreter's, for an external declaration with no native
+        # implementation, on which `lean` itself ends -- unwinds the thread that serves the requests past the code that
+        # stops the server's watchdog, and `lean_main` reports it. The process then waited for the watchdog's task,
+        # which polled on: the server ended at the hard deadline of the step that threw, with the status of a timeout
+        # (124), and never when the step had no deadline (B367), with or without lanes. It now ends at once, with
+        # status 70, and says why.
+        preamble = ('@[extern "leaner_b367_missing"] opaque missingFn : Nat → Nat\n\nopen Lean Elab Tactic in\n'
+                    'elab "b367_boom" : tactic => do\n  logInfo m!"{missingFn 1}"')
+        for limits, budget in ((["--timeout", "0"], {}), ([], dict(timeout_ms=10000)),
+                               (["--tactic-lanes", "2"], dict(timeout_ms=10000))):
+            with self.subTest(limits=limits, budget=budget), tempfile.TemporaryDirectory(prefix="leaner-speed-") as scratch:
+                rows = [dict(id="init", op="init", decl="theorem thrown : True := by", preamble=preamble),
+                        dict(id="boom", op="apply", state=0, tactic="b367_boom", **budget),
+                        dict(id="after", op="apply", state=0, tactic="trivial")]
+                start = time.monotonic()
+                try:
+                    done = subprocess.run([LEAN, "--turbo", "--mode", "tactic", "--imports", "Lean", *limits,
+                                           "--scratch", scratch], input="".join(json.dumps(r) + "\n" for r in rows),
+                                          text=True, capture_output=True, timeout=30,
+                                          env={**os.environ, "LEAN_NUM_THREADS": "2"})
+                except subprocess.TimeoutExpired:
+                    self.fail("the server was still running after 30 s")
+                answers = [json.loads(line)["id"] for line in done.stdout.splitlines() if line.startswith("{")]
+                self.assertEqual(answers, ["init"], done.stdout + done.stderr)
+                self.assertEqual(done.returncode, 70, done.stderr)
+                self.assertIn("external declaration 'missingFn'", done.stderr)
+                self.assertIn("[leaner] the thread serving requests ended in an exception; so does the process",
+                              done.stderr)
+                self.assertLess(time.monotonic() - start, 10, done.stderr)
+
     def test_tactic_budget_that_is_no_number_is_refused(self):
         with Server("--mode", "tactic") as p:
             root = p.call(op="init", decl="theorem timed : True := by")

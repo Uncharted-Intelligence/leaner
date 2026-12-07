@@ -15,6 +15,7 @@ LEAN_EXPORT lean_obj_res lean_turbo_wait_any(lean_obj_arg w) { return lean_io_re
 LEAN_EXPORT lean_obj_res lean_turbo_try_wait_any(lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
 LEAN_EXPORT lean_obj_res lean_turbo_kick_fifo(b_lean_obj_arg path, lean_obj_arg w) { (void)path; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_exit_now(uint32_t code, lean_obj_arg w) { exit((int)code); }
+LEAN_EXPORT lean_obj_res lean_turbo_end_process_with_thread(uint8_t on, lean_obj_arg w) { (void)on; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_reap_orphans(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_set_limits(uint64_t mem_bytes, uint32_t cpu_secs, lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
 LEAN_EXPORT lean_obj_res lean_turbo_set_alarm(uint32_t secs, lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
@@ -172,12 +173,43 @@ static void lean_turbo_thread_end_key(void) {
   g_turbo_thread_end_made = pthread_key_create(&g_turbo_thread_end, lean_turbo_thread_ended) == 0;
 }
 
+/* The tactic server serves its requests on one thread, and a watchdog task beside it polls the deadline of the step in
+   flight until the server stops it. Should an exception no Lean code catches end that thread -- `lean_main` reports it
+   -- the process waited for its tasks to end before it exited, as `lean` does, and the watchdog polled on: the server
+   ended at the hard deadline of the step that threw, with the status of a timeout (124), or never, for a step with no
+   deadline (B367). While this key is set on a thread, the end of the thread ends the process; the server clears it
+   when its loop ends, which the exception skips. */
+static pthread_key_t g_turbo_serving;
+static bool g_turbo_serving_made = false;
+static pthread_once_t g_turbo_serving_once = PTHREAD_ONCE_INIT;
+
+static void lean_turbo_serving_ended(void *unused) {
+  (void)unused;
+  static const char message[] = "[leaner] the thread serving requests ended in an exception; so does the process\n";
+  (void)write(STDERR_FILENO, message, sizeof(message) - 1);
+  _exit(70);
+}
+
+static void lean_turbo_serving_key(void) {
+  g_turbo_serving_made = pthread_key_create(&g_turbo_serving, lean_turbo_serving_ended) == 0;
+}
+
+/* Sets (`on`) or clears the key above on the calling thread. */
+LEAN_EXPORT lean_obj_res lean_turbo_end_process_with_thread(uint8_t on, lean_obj_arg w) {
+  (void)w;
+  (void)pthread_once(&g_turbo_serving_once, lean_turbo_serving_key);
+  if (g_turbo_serving_made) (void)pthread_setspecific(g_turbo_serving, on ? (void *)1 : NULL);
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
 /* In a forked child: the threads that held are not in it, and the write end is its parent's alone. */
 static void lean_turbo_forked(void) {
   atomic_store(&g_turbo_hold, 0);
   if (g_turbo_owned[1] >= 0) close(g_turbo_owned[1]);
   g_turbo_owned[1] = -1;
   if (g_turbo_thread_end_made) (void)pthread_setspecific(g_turbo_thread_end, (void *)1);
+  /* The child of a server's thread answers no requests of its own; the key above ends it. */
+  if (g_turbo_serving_made) (void)pthread_setspecific(g_turbo_serving, NULL);
 }
 
 /* libuv's event loop (runtime/uv/event_loop.cpp) runs on a thread of its own in every Lean process, which holds the
