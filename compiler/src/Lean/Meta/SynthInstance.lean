@@ -1369,7 +1369,11 @@ makes its constants once for all (B385). -/
     (maxResultSize : Nat) (opts : Options) (type : Expr) : MetaM Outcome :=
   tryCatchRuntimeEx
     ((action.run share?).run { maxResultSize := maxResultSize, maxHeartbeats := getMaxHeartbeats opts } |>.run' {})
-    fun ex =>
+    fun ex => do
+      -- Compiled into one function with its action, as it was before B385, a search threw its exception in a result
+      -- made anew, which counts a heartbeat, where this passes on the action's own: the heartbeat is counted here, so
+      -- that a search that throws counts what it did (a heartbeat is an allocation).
+      IO.addHeartbeats 1
       if ex.isRuntime then
         throwError "failed to synthesize{indentExpr type}\n{ex.toMessageData}{useDiagnosticMsg}"
       else
