@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""The documentation is true: its `leaner` examples print what it shows, and its links lead somewhere.
+"""The documentation is true: its `leaner` examples print what it shows, its links lead somewhere, and it keeps no
+placeholder for a number still to be measured.
 
 Every ```console block in README.md and docs/ whose commands are `$ leaner ...` on files under examples/ is run
 from the repository's root; its output must match the block's, apart from the time in the summary, and with
 the proofs in any order, since they are reported as their checks finish. Every relative link in the Markdown
 pages of the repository, Lean's own under compiler/ and build output aside, must name a file or folder that
-exists, and a `#section` one of its headings.
+exists, and a `#section` one of its headings. Their prose, outside code, holds no `@NAME@` placeholder, as a change
+writes one for a number it has yet to measure (S37c's measured saving was left as two of them).
 """
 import os
 from pathlib import Path
@@ -31,6 +33,7 @@ def markdown_pages() -> list[Path]:
 
 PAGES = markdown_pages()
 LINK = re.compile(r"\]\(([^)\s]+)\)")
+PLACEHOLDER = re.compile(r"@[A-Z][A-Z0-9_]*@")
 TIME = re.compile(r" \(\d+(\.\d+)? s\)$")
 
 
@@ -82,11 +85,21 @@ def broken_links(page: Path) -> list[str]:
     return broken
 
 
+def placeholders(page: Path) -> list[str]:
+    """The placeholders left in the prose of `page`: `@NAME@` outside code blocks and code spans, where a name such as
+    `@LEANER_SRC@` is shown as it is written in a file."""
+    prose = re.sub(r"`[^`\n]*`", "", re.sub(r"```.*?```", "", page.read_text(), flags=re.S))
+    return PLACEHOLDER.findall(prose)
+
+
 def main() -> int:
     links = [f"{page.relative_to(ROOT)}: {link}" for page in PAGES for link in broken_links(page)]
     for link in links:
         print(f"broken link in {link}")
-    checked = failed = len(links)
+    left = [f"{page.relative_to(ROOT)}: {name}" for page in PAGES for name in placeholders(page)]
+    for name in left:
+        print(f"placeholder left in {name}")
+    checked = failed = len(links) + len(left)
     for doc in DOCS:
         for block in blocks(doc.read_text()):
             for command, shown in examples(block):
@@ -98,7 +111,7 @@ def main() -> int:
     if checked == 0:
         print("no documented examples found")
         return 1
-    print(f"{'FAIL' if failed else 'PASS'}: {checked - failed} of {checked} documented examples and links hold")
+    print(f"{'FAIL' if failed else 'PASS'}: {checked - failed} of {checked} documented examples, links and pages hold")
     return 1 if failed else 0
 
 
