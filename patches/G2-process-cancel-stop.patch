@@ -294,7 +294,7 @@ index 512ba0f..40a6d13 100644
          setEnv env
          return
 diff --git a/src/Lean/CoreM.lean b/src/Lean/CoreM.lean
-index ce7c637..391df5f 100644
+index ce7c637..0afda37 100644
 --- a/src/Lean/CoreM.lean
 +++ b/src/Lean/CoreM.lean
 @@ -2,6 +2,7 @@
@@ -542,8 +542,8 @@ index ce7c637..391df5f 100644
 +/-- Notes, as `noteOverflow` notes an overflow that the work alone does not reach, that the count passed half the
 +elaborator's heartbeat limit (`maxHeartbeats`), in the scope that began at the count `init`, when a charge was made
 +since then: a charge can stand for less work than doing it here takes, so the checker elaborates the candidate again
-+doing the work, and that elaboration decides (B371). A typeclass search's own limit is not watched so (see
-+`docs/performance.md`). -/
++doing the work, and that elaboration decides (B371). A typeclass search's own limit (`synthInstance.maxHeartbeats`) is
++watched so only when it is set, not at its default (B374, `docs/performance.md`). -/
 +def noteNear (init : Nat) : BaseIO Unit :=
 +  noteNearAt init.toUInt64
 +end Turbo
@@ -587,20 +587,22 @@ index ce7c637..391df5f 100644
  
  /-- withIncRecDepth for a monad `m` such that `[MonadControlT CoreM n]`.
  Also checks for cancellation, so that recursive elaboration functions
-@@ -502,7 +750,12 @@ def checkMaxHeartbeatsCore (moduleName : String) (optionName : Name) (max : Nat)
+@@ -502,7 +750,14 @@ def checkMaxHeartbeatsCore (moduleName : String) (optionName : Name) (max : Nat)
    unless max == 0 do
      let numHeartbeats ← IO.getNumHeartbeats
      if numHeartbeats - (← read).initHeartbeats > max then
 +      -- Leaner: whether recorded charges alone made the limit overflow, for the checker (`Turbo.noteOverflow`).
 +      Turbo.noteOverflow (← read).initHeartbeats numHeartbeats max
        throwMaxHeartbeat (.mkSimple moduleName) optionName max
-+    else if 2 * (numHeartbeats - (← read).initHeartbeats) > max && optionName == `maxHeartbeats then
-+      -- Leaner: past half the elaborator's limit, whether recorded charges stand, for the checker (`Turbo.noteNear`).
++    else if 2 * (numHeartbeats - (← read).initHeartbeats) > max && (optionName == `maxHeartbeats ||
++        optionName == `synthInstance.maxHeartbeats && max != 20000 * 1000) then
++      -- Leaner: past half the elaborator's limit, or a typeclass limit set away from its default (20000), whether
++      -- recorded charges stand, for the checker (`Turbo.noteNear`).
 +      Turbo.noteNear (← read).initHeartbeats
  
  def checkMaxHeartbeats (moduleName : String) : CoreM Unit := do
    checkMaxHeartbeatsCore moduleName `maxHeartbeats (← read).maxHeartbeats
-@@ -743,7 +996,9 @@ private def compileDeclsImpl (declNames : Array Name) : CoreM Unit := do
+@@ -743,7 +998,9 @@ private def compileDeclsImpl (declNames : Array Name) : CoreM Unit := do
  -- `ref?` is used for error reporting if available
  def compileDecls (decls : Array Name) (logErrors := true) : CoreM Unit := do
    let env ← getEnv
@@ -611,7 +613,7 @@ index ce7c637..391df5f 100644
      let _ ← traceBlock "compiler env" (← getEnv).checked
      doCompile
      return
-@@ -757,6 +1012,12 @@ def compileDecls (decls : Array Name) (logErrors := true) : CoreM Unit := do
+@@ -757,6 +1014,12 @@ def compileDecls (decls : Array Name) (logErrors := true) : CoreM Unit := do
        doCompile
      finally
        res.commitChecked (← getEnv)

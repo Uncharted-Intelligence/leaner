@@ -773,9 +773,10 @@ for work the elaboration does not do here, and can be more than doing it would c
 equality again with its caches warm, or less (a subproblem that an earlier search derived is charged what deriving it
 cost there, where `lean` derives it again with more of its caches grown). An elaboration that overflowed a heartbeat
 limit only because of such charges, one its own work does not reach (`Lean.Turbo.noteOverflow`), whose count passed half
-its `maxHeartbeats` while such charges stood (`Lean.Turbo.noteNear`, B371), or any overflow in a thread whose log of
-charges is off, such as a theorem's proof that `Elab.async` sends to another thread in a process that is not
-single-threaded, whose charges are not logged (B286), is made again doing that work, with `elaborate true` in
+its `maxHeartbeats`, or half a typeclass search's limit set away from its default (B374), while such charges stood
+(`Lean.Turbo.noteNear`, B371), or any overflow in a thread whose log of charges is off, such as a theorem's proof
+that `Elab.async` sends to another thread in a process that is not single-threaded, whose charges are not logged
+(B286), is made again doing that work, with `elaborate true` in
 `withoutSharedScope cs` (without the shared scope and the stuck memo; the caller gives it an empty store of candidate
 snapshots, so that it reuses no other candidate's elaboration and makes its snapshots as a first elaboration does),
 and that one decides. That holds for an accepted elaboration too: an overflow that `first`, `try` or

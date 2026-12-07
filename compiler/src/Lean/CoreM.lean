@@ -249,8 +249,8 @@ def noteOverflow (init now max : Nat) : BaseIO Unit :=
 /-- Notes, as `noteOverflow` notes an overflow that the work alone does not reach, that the count passed half the
 elaborator's heartbeat limit (`maxHeartbeats`), in the scope that began at the count `init`, when a charge was made
 since then: a charge can stand for less work than doing it here takes, so the checker elaborates the candidate again
-doing the work, and that elaboration decides (B371). A typeclass search's own limit is not watched so (see
-`docs/performance.md`). -/
+doing the work, and that elaboration decides (B371). A typeclass search's own limit (`synthInstance.maxHeartbeats`) is
+watched so only when it is set, not at its default (B374, `docs/performance.md`). -/
 def noteNear (init : Nat) : BaseIO Unit :=
   noteNearAt init.toUInt64
 end Turbo
@@ -753,8 +753,10 @@ def checkMaxHeartbeatsCore (moduleName : String) (optionName : Name) (max : Nat)
       -- Leaner: whether recorded charges alone made the limit overflow, for the checker (`Turbo.noteOverflow`).
       Turbo.noteOverflow (← read).initHeartbeats numHeartbeats max
       throwMaxHeartbeat (.mkSimple moduleName) optionName max
-    else if 2 * (numHeartbeats - (← read).initHeartbeats) > max && optionName == `maxHeartbeats then
-      -- Leaner: past half the elaborator's limit, whether recorded charges stand, for the checker (`Turbo.noteNear`).
+    else if 2 * (numHeartbeats - (← read).initHeartbeats) > max && (optionName == `maxHeartbeats ||
+        optionName == `synthInstance.maxHeartbeats && max != 20000 * 1000) then
+      -- Leaner: past half the elaborator's limit, or a typeclass limit set away from its default (20000), whether
+      -- recorded charges stand, for the checker (`Turbo.noteNear`).
       Turbo.noteNear (← read).initHeartbeats
 
 def checkMaxHeartbeats (moduleName : String) : CoreM Unit := do

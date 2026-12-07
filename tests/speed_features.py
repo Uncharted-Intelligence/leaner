@@ -1225,6 +1225,44 @@ class SpeedFeatures(unittest.TestCase):
         self.assertTrue(loose["ok"], loose)
         self.assertNotIn("hb_rechecked", loose)
 
+    def test_a_typeclass_limit_set_past_half_with_recorded_charges_is_decided_doing_the_work(self):
+        # As the test above, for a typeclass search's own limit set away from its default: the later searches take
+        # their subgoals' answers from the shared scope, charged what deriving them cost in the first search, so each
+        # stays within a `synthInstance.maxHeartbeats` that the same search, doing the work, overflows. On an M5 Max
+        # the pool accepted this proof from `synthInstance.maxHeartbeats 150`, `--no-shared-instances` and Leaner's
+        # `lean` from 210, and stock `lean` from 310 (not at 308), so from 150 to 209 the pool accepted what Leaner's
+        # own elaboration rejects (B374). Now a search past half such a limit while recorded charges stand is
+        # elaborated again without sharing, and that run decides; from 210 Leaner accepts, as its `lean` does, because
+        # it allocates less than Lean (docs/building.md, Heartbeats). At the default limit, which no row of Mathlib's
+        # 10k changes, it is not watched (docs/performance.md).
+        def nest(depth):
+            return "List (" * depth + "UInt8" + ")" * depth
+
+        proof = ("theorem proof : True :=\n"
+                 + "".join(f"  have _{k} : Std.Format := repr ([] : {nest(100 + k)})\n" for k in range(3))
+                 + "  trivial")
+
+        def run(limit, *more):
+            option = f"set_option synthInstance.maxHeartbeats {limit} in\n" if limit is not None else ""
+            return batch([request("proof", option + proof)], "--mode", "pool", "--jobs", "1", "--spares", "0", *more,
+                         env={"LEANER_ROW_HEARTBEATS": "1"})[0]
+
+        alone = run(None, "--no-shared-instances")
+        self.assertTrue(alone["ok"], alone)
+        # Between the largest search's count with shared answers and without: about 23% of the proof's count without
+        # them (172 on an M5 Max).
+        limit = alone["hb"] * 23 // 100_000
+        tight, tight_alone = run(limit), run(limit, "--no-shared-instances")
+        self.assertFalse(tight_alone["ok"], (limit, tight_alone))
+        self.assertTrue(any("maximum number of heartbeats" in e for e in tight_alone["errors"]), tight_alone)
+        self.assertFalse(tight["ok"], (limit, tight))
+        self.assertTrue(any("maximum number of heartbeats" in e for e in tight["errors"]), tight)
+        self.assertIs(tight.get("hb_rechecked"), True, tight)
+        # Under half the limit, the charges decide nothing: elaborated once, accepted.
+        loose = run(alone["hb"] * 3 // 1000)
+        self.assertTrue(loose["ok"], loose)
+        self.assertNotIn("hb_rechecked", loose)
+
     def test_a_second_elaboration_is_counted_as_a_first_one_without_sharing(self):
         # The second elaboration of a candidate rejected only because of recorded charges (see the test above) ran
         # without candidate snapshots, which a first elaboration makes, as `lean` does. It was counted less than the

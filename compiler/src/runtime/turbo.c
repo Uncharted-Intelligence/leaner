@@ -975,7 +975,7 @@ LEAN_EXPORT lean_obj_res lean_turbo_note_overflow(uint64_t init, uint64_t now, u
 }
 
 /* The count passed half the elaborator's heartbeat limit (`maxHeartbeats`, `checkMaxHeartbeatsCore`; a typeclass
-   search's own limit is not watched so, see docs/performance.md), in a scope that began at the count `init` (B371). A
+   search's own limit only when set away from its default, B374), in a scope that began at the count `init` (B371). A
    recorded charge can stand for less work than doing it here takes: a shared answer is charged what its search cost
    where it was found, which can be less than deriving it again here costs (B368's census of the 10k: counts down to 55
    % of the work). So a count that stays within a limit, with charges, can be one whose work overflows it, and an

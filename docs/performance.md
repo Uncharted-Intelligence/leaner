@@ -181,12 +181,13 @@ step, a stuck problem skipped, so with `--no-shared-instances` too; not a memo's
 answer, which that elaboration takes as well), is elaborated again in the same
 way, and the second elaboration decides: the charges would have to stand for
 less than half their work to hide an overflow. A typeclass search's own limit
-(`synthInstance.maxHeartbeats`) is not watched so: at the default limits, seven
-of the 10,000 proofs had a search past half its limit with shared answers, each
-accepted without them as well, and elaborating those seven twice would add 2.6%
-to the time of all; so with shared instances a search can stay within its limit
-where `lean`'s, doing the work, runs out. At the default limits, none of the
-10,000 proofs is elaborated twice for this. That second elaboration must end before the
+(`synthInstance.maxHeartbeats`) is watched so only when it is set away from its
+default (20000): at the default limits, seven of the 10,000 proofs had a search
+past half its limit with shared answers, each accepted without them as well, and
+elaborating those seven twice would add 2.6% to the time of all; so at the
+default limit, with shared instances, a search can stay within the limit where
+`lean`'s, doing the work, runs out. None of the 10,000 proofs sets that limit,
+and at the default limits none of them is elaborated twice for this. That second elaboration must end before the
 request's deadline and the worker's `--timeout`, with a margin, and when it
 cannot, or the check is being stopped, the first elaboration's verdict is
 undecided, a rejection as an acceptance: the check answers a timeout, or
