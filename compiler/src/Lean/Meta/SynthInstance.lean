@@ -445,29 +445,21 @@ inductive KnownOutcome where
   of; `none` when it may have read them all. The run is to be charged `charged` heartbeats for it, of
   its `cost` (`newSubgoalCore` charges them). -/
   | failed (classes? : Option (Array Name)) (cost : SharedCost) (charged : Nat)
-  /-- `answer` answers it; its search read the local instances of `classes`. The run is to be charged
-  `charged` heartbeats for it, of its `cost` (`newSubgoalCore` charges them). -/
+  /-- An answer of an earlier search. None is given since B402: which answer a search finds first for a subgoal depends
+  on the search that poses it (`shareOutcomes`). Kept so that the IR of the type's functions, which separately compiled
+  code may call, stays as it was. -/
   | answer (answer : Answer) (classes : Array Name) (cost : SharedCost) (charged : Nat)
   deriving Inhabited
 
 /-- What earlier searches found for a subgoal (see `knownOutcome?`), for the search with sharing state
-the first argument. The arguments after the key tell whether the subgoal's type has no metavariables, and how it is
-made of them (`subgoalShape`). Set by the caching layer, defined after the search. -/
+the first argument. The argument after the key tells how the subgoal's type is made of metavariables
+(`subgoalShape`). Set by the caching layer, defined after the search. -/
 private builtin_initialize knownOutcomeRef :
-    IO.Ref (IO.Ref SharingState → Expr → Bool → UInt64 → Nat → MetaM KnownOutcome) ←
-  IO.mkRef fun _ _ _ _ _ => pure .unknown
+    IO.Ref (IO.Ref SharingState → Expr → UInt64 → Nat → MetaM KnownOutcome) ←
+  IO.mkRef fun _ _ _ _ => pure .unknown
 
 private builtin_initialize emptyInstanceGoalsEnabled : Bool ←
   return (← IO.getEnv "LEANER_DISABLE_EMPTY_INSTANCE_GOALS") != some "1"
-
-/-- Completes the entry of a subgoal with an answer of an earlier search: no generator is needed. -/
-private def answerSubgoal (key : Expr) (waiter : Waiter) (answer : Answer) : SynthM Unit :=
-  modify fun s => { s with
-    tableEntries := s.tableEntries.insert key { waiters := #[waiter], answers := #[answer] }
-    result? := if waiter.isRoot then some answer.result else s.result?
-    resumeStack := match waiter with
-      | .consumerNode cNode => s.resumeStack.push (cNode, answer)
-      | .root => s.resumeStack }
 
 /-- `ss`, noting on `key` that its search read the local instances of `classes?` (see `SharingState.keyClasses`). -/
 private def SharingState.noteRead (ss : SharingState) (key : Expr) (classes? : Option (Array Name)) : SharingState :=
@@ -485,17 +477,6 @@ uncharged: a search without a shared scope does not allocate it either. -/
 private def noteReadClass (key : Expr) (className : Name) : SynthShareM Unit := do
   let some ref ← read | return
   withoutHeartbeatsIO <| ref.modify (·.noteRead key (some #[className]))
-
-/-- Whether the type of the subgoal `mvar` has no metavariables once instantiated in `mctx`. The instantiation is not
-kept, as `instantiateMVars` would keep it in the context: later steps would find it done, which they do not in a search
-that does not ask. `false` when `mvar` is not a metavariable declared in `mctx`, so that the subgoal is answered by no
-earlier search's answer (`knownOutcome?`). -/
-private def closedSubgoal (mctx : MetavarContext) (mvar : Expr) : Bool :=
-  match mvar with
-  | .mvar mvarId => match mctx.findDecl? mvarId with
-    | some decl => !(instantiateMVarsCore mctx decl.type).1.hasMVar
-    | none => false
-  | _ => false
 
 /-- What `subgoalShape` keeps while it walks a type: the nodes it may still read, and the metavariables and
 universe metavariables it met, numbered in the order met. -/
@@ -588,23 +569,23 @@ private def newSubgoalCore (mctx : MetavarContext) (key : Expr) (mvar : Expr) (w
     let owner := match waiter with
       | .consumerNode cNode => cNode.key
       | .root => key
-    -- A subgoal without metavariables whose search failed earlier in the same context, as a subgoal of a failed
-    -- search, fails again (see `knownOutcome?`). One that got an answer needs no other, as instances are canonical
-    -- (see `generate`). The problem itself (`.root`) is searched: Lean's cache missed it, so Lean searches it here,
-    -- and what earlier searches found for it as a subgoal cost what the search for a subgoal costs, which unifies the
-    -- subgoal's type as the search that posed it built it (B259 C9).
+    -- A subgoal without metavariables whose search failed earlier in the same context, as a subgoal of a failed search,
+    -- fails again (see `knownOutcome?`). One that got an answer earlier is searched again, as Lean searches it: which
+    -- answer comes first depends on the search that poses it (`shareOutcomes`). The problem itself (`.root`) is
+    -- searched: Lean's cache missed it, so Lean searches it here, and what earlier searches found for it as a subgoal
+    -- cost what the search for a subgoal costs, which unifies the subgoal's type as the search that posed it built it
+    -- (B259 C9).
     if let some ref := (if key.hasMVar || waiter.isRoot then none else share?) then
       -- Looking for an outcome is not charged: the count is set back to where it was before the look, so that the
       -- step costs what it costs in a search without a shared scope. Using one is charged as its search was
       -- (`chargeFor`), from that count.
       let start ← IO.getNumHeartbeats
       let posed ← getMCtx
-      let closed := closedSubgoal posed mvar
       -- Only outcomes of subgoals made as this one is serve it, and should it be searched, its outcome is kept as
       -- this shape's (`shareOutcomes`, `rememberFailedSubgoals`).
       let shape := subgoalShape posed mvar
       ref.modify fun ss => { ss with keyShapes := ss.keyShapes.insert key shape }
-      let outcome ← (← knownOutcomeRef.get) ref key closed shape (← readThe Context).maxResultSize
+      let outcome ← (← knownOutcomeRef.get) ref key shape (← readThe Context).maxResultSize
       IO.setNumHeartbeats start
       match outcome with
       | .failed classes? cost charged =>
@@ -612,13 +593,7 @@ private def newSubgoalCore (mctx : MetavarContext) (key : Expr) (mvar : Expr) (w
         noteCharge owner cost charged false
         noteRead owner classes?
         return ((), m!"no instances for {key} (known)")
-      | .answer answer classes cost charged =>
-        Lean.Turbo.charge charged
-        noteCharge key cost charged true
-        noteRead key (some classes)
-        answerSubgoal key waiter answer
-        return ((), m!"known answer for {key}")
-      | .unknown => pure ()
+      | .unknown | .answer .. => pure ()
     let start ← IO.getNumHeartbeats
     let (className, node?) ← mkGeneratorNodeWithClass? key mvar
     if let some ref := share? then
@@ -1891,21 +1866,6 @@ private def SharedSlot.addClassSet (slot : SharedSlot) (classes : Array Name) : 
   if sets.contains classes || sets.size ≥ 8 then return
   slot.insert { result? := none, depthFree := true, classSets := sets.push classes }
 
-/-- `answer?` with the slot's free variables abstracted, as stored in a slot: `none` for a failure. An
-answer mentioning another free variable is the run's own. -/
-private def SharedSlot.stored? (slot : SharedSlot) (answer? : Option SynthInstance.Answer) :
-    Option SharedSynthInstanceAnswer :=
-  match answer? with
-  | none => some { result? := none, depthFree := true }
-  | some a =>
-    let levels := slot.canonLevels.map mkLevelParam
-    let stored (e : Expr) := (e.abstract slot.fvars).instantiateLevelParams slot.levels levels
-    let result := { a.result with expr := stored a.result.expr }
-    let type := stored a.resultType
-    let isCanon (e : Expr) := (collectLevelParams {} e).params.all slot.canonLevels.contains
-    if result.expr.hasFVar || type.hasFVar || !isCanon result.expr || !isCanon type then none
-    else some { result? := some result, depthFree := true, subgoal? := some (type, a.size) }
-
 /-- The slot of an outcome of the problem of `base`, the problem's slot under no local instances, that
 read the local instances of `classes`, for a subgoal made as `shape` tells (`subgoalShape`): the run's instances of
 these classes tell it apart, among outcomes that read the same classes. The class set belongs to the key: other
@@ -1930,20 +1890,24 @@ private def outcomePrint (type : Expr) : UInt64 :=
 the key, which takes far longer. Past the bound, new outcomes just are not found. -/
 private builtin_initialize outcomePrintsRef : IO.Ref (Std.HashSet UInt64) ← IO.mkRef {}
 
-/-- Shares what searches found under the local instances of the classes they read, for subgoals made as each was
-(`shapes`). -/
+/-- Shares the failures searches found under the local instances of the classes they read, for subgoals made as each
+was (`shapes`): a subgoal that failed had no instance left to try. Not the answers (B402): Lean's search takes a
+subgoal's first answer, and which comes first depends on the search that poses the subgoal, as an instance whose own
+subgoal is still being searched there waits while the next instance is tried. So the answer an earlier search found
+can be another instance than the one Lean's search finds, and the terms elaborated, and what a candidate that reads
+them does, would depend on the requests a worker checked before. -/
 private def shareOutcomes (outcomes : Array (Expr × Option SynthInstance.Answer × SynthInstance.ReadSet))
     (costs : Std.HashMap Expr SharedCost) (shapes : Std.HashMap Expr UInt64) (maxResultSize : Nat) : MetaM Unit :=
     withoutHeartbeats do
   unless sharedOutcomesEnabled do return
   let some scope ← sharedScope? | return
   for (type, answer?, reads) in outcomes do
+    if answer?.isSome then continue
     let some shape := shapes[type]? | continue
     let some base ← relevantSlot? scope type #[] maxResultSize | continue
     let some slot ← outcomeSlot? scope base type reads.classes shape maxResultSize | continue
-    let some stored := slot.stored? answer? | continue
-    slot.insert { stored with classSets := #[reads.classes], depthFree := reads.depthFree
-                              cost := costs.getD type {} }
+    slot.insert { result? := none, classSets := #[reads.classes], depthFree := reads.depthFree
+                  cost := costs.getD type {} }
     outcomePrintsRef.modify fun prints => if prints.size < 1048576 then prints.insert (outcomePrint type) else prints
     (base.tagged scope `_classSets 0).addClassSet reads.classes
 
@@ -1962,17 +1926,6 @@ private def sharedOutcome? (type : Expr) (shape : UInt64) (maxResultSize : Nat) 
     if let some a ← slot.findStored? then
       if a.classSets == #[classes] then return some (slot, a, classes)
   return none
-
-/-- `e`, stored in the slot, with the support's free variables and the universe parameters put back. -/
-private def SharedSlot.restore (slot : SharedSlot) (e : Expr) : Expr :=
-  (e.instantiateRev slot.fvars).instantiateLevelParams slot.canonLevels (slot.levels.map mkLevelParam)
-
-/-- The answer of a subgoal stored as `a`, with the support's free variables put back. -/
-private def SharedSlot.subgoalAnswer? (slot : SharedSlot) (a : SharedSynthInstanceAnswer) :
-    Option SynthInstance.Answer := do
-  let r ← a.result?
-  let (type, size) ← a.subgoal?
-  return { result := { r with expr := slot.restore r.expr }, resultType := slot.restore type, size }
 
 /-- What the cache keeps for a problem: the instantiated result when applying it again needs no
 further checks (see `applyCachedAbstractResult?`), otherwise the abstracted one. -/
@@ -2206,25 +2159,17 @@ private def knownExactFailure? (ss : IO.Ref SynthInstance.SharingState) (type : 
 
 /-- What earlier searches found for the subgoal `type`, made as `shape` tells (`subgoalShape`), with the heartbeats
 to charge for it, as its search cost (`chargeFor`): outcomes found for subgoals of the same shape only, whose searches
-cost what this one's would. An outcome shared under the local instances it read comes first, as it tells what it read;
-an answer serves only a `closed` subgoal, which needs just one as instances are canonical. With
-`LEANER_VERIFY_SHARED_OUTCOMES` the outcome is only noted, for the search to verify (`checkClaims`). The caller
-(`newSubgoalCore`) does not charge the look, and charges the heartbeats. -/
-private def knownOutcome? (ss : IO.Ref SynthInstance.SharingState) (type : Expr) (closed : Bool) (shape : UInt64)
+cost what this one's would. An outcome shared under the local instances it read comes first, as it tells what it read.
+Only failures are shared (`shareOutcomes`). With `LEANER_VERIFY_SHARED_OUTCOMES` the outcome is only noted, for the
+search to verify (`checkClaims`). The caller (`newSubgoalCore`) does not charge the look, and charges the heartbeats. -/
+private def knownOutcome? (ss : IO.Ref SynthInstance.SharingState) (type : Expr) (shape : UInt64)
     (maxResultSize : Nat) : MetaM SynthInstance.KnownOutcome := do
   let exact : MetaM SynthInstance.KnownOutcome := do
     return match ← knownExactFailure? ss type shape maxResultSize with
       | some (cost, charged) => .failed none cost charged
       | none => .unknown
-  let some (slot, a, classes) ← sharedOutcome? type shape maxResultSize | exact
-  if a.result?.isSome then
-    let useAnswer := closed && backward.synthInstance.canonInstances.get (← getOptions)
-    let some answer := if useAnswer then slot.subgoalAnswer? a else none | return ← exact
-    if SynthInstance.verifyLog?.isSome then
-      SynthInstance.claimedOutcomesRef.modify (·.push (type, classes, some answer.result.expr))
-      return .unknown
-    noteDepthRead a
-    return .answer answer classes a.cost (← chargeFor (some ss) a.cost)
+  let some (_, a, classes) ← sharedOutcome? type shape maxResultSize | exact
+  if a.result?.isSome then return ← exact
   if SynthInstance.verifyLog?.isSome then
     SynthInstance.claimedOutcomesRef.modify (·.push (type, classes, none))
     return .unknown

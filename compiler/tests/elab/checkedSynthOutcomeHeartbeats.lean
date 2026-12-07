@@ -2,20 +2,20 @@ import Lean
 open Lean Meta Elab Tactic
 
 /-! In a checked run (`synthInstance.sharedScope` nonzero), an instance search uses what earlier searches found:
-answers and failures of subgoals shared in the run's scope, and failures the run remembers. What one found for a
-problem posed on its own answered a subgoal of another, and the other way round, charged what the search that found it
-cost (B259 C9). Their costs differ: Lean's search for a subgoal unifies the subgoal's type as the search that posed it
-built it, as `Add ?α` with `?α := Nat` where a problem posed on its own is `Add Nat`, and a problem posed on its own
-costs the steps of posing it too. So `synthInstance? (Add Nat)` after `synthInstance? (HAdd Nat Nat ?γ)` in one scope
-cost more checked than plain, `HAdd Nat Nat ?γ` after `Add Nat` cost less, and a search that ran into a subgoal that
-had failed as a problem of its own was charged for the problem's search. Now a problem posed on its own is searched,
-and what its search found serves no subgoal. Subgoals with one key but made differently cost differently too: `Add Nat`
-as the instance argument `[Add Nat]` is made of no metavariable. What a search found for one served the other, charged
-what it cost there, more or less than the other's search (B259 F9). Now an outcome serves only subgoals made alike. A
-search that uses no outcome of an earlier search costs the same checked and plain, but for the heartbeat or two that
-the run's instance cache, which holds what a checked search read, shifts; one that uses a failure an earlier search
-found for the same subgoal costs no more checked than plain. Stock Lean does not read the option, and has no
-scopes to register. -/
+failures of subgoals shared in the run's scope (not their answers, since B402), and failures the run remembers. What one
+found for a problem posed on its own answered a subgoal of another, and the other way round, charged what the search
+that found it cost (B259 C9). Their costs differ: Lean's search for a subgoal unifies the subgoal's type as the search
+that posed it built it, as `Add ?α` with `?α := Nat` where a problem posed on its own is `Add Nat`, and a problem posed
+on its own costs the steps of posing it too. So `synthInstance? (Add Nat)` after `synthInstance? (HAdd Nat Nat ?γ)` in
+one scope cost more checked than plain, `HAdd Nat Nat ?γ` after `Add Nat` cost less, and a search that ran into a
+subgoal that had failed as a problem of its own was charged for the problem's search. Now a problem posed on its own is
+searched, and what its search found serves no subgoal. Subgoals with one key but made differently cost differently too:
+`Add Nat` as the instance argument `[Add Nat]` is made of no metavariable. What a search found for one served the other,
+charged what it cost there, more or less than the other's search (B259 F9). Now an outcome serves only subgoals made
+alike. A search that uses no outcome of an earlier search costs the same checked and plain, but for the heartbeat or two
+that the run's instance cache, which holds what a checked search read, shifts; one that uses a failure an earlier search
+found for the same subgoal costs no more checked than plain. Stock Lean does not read the option, and has no scopes to
+register. -/
 
 /-- The heartbeats of `x`, run after `setup`; then the state, the name generator included, is restored. -/
 def heartbeatsAfter (setup x : MetaM Unit) : MetaM Nat := do
@@ -117,10 +117,10 @@ elab "check_outcomes" : tactic => do
   let synth (type : MetaM Expr) : MetaM Unit := do discard <| synthInstance? (← type)
   let after (first : MetaM Expr) : MetaM Unit := do clearInstanceCache; synth first
   let mut failures : Array MessageData := #[]
-  -- Searches that use no outcome of an earlier search: `Add Nat` after `HAdd Nat Nat ?γ`, whose search shared the
-  -- answer of its subgoal `Add ?α`, `?α := Nat`, and `HAdd Nat Nat ?γ` after `Add Nat`, posed on its own; then
-  -- `HAdd Nat Nat ?γ` after `AddWrap Nat`, whose search shared the answer of its subgoal `Add Nat`, made of no
-  -- metavariable, and `AddWrap Nat` after `HAdd Nat Nat ?γ`.
+  -- Searches that use no outcome of an earlier search: `Add Nat` after `HAdd Nat Nat ?γ`, whose search answered its
+  -- subgoal `Add ?α`, `?α := Nat`, and `HAdd Nat Nat ?γ` after `Add Nat`, posed on its own; then `HAdd Nat Nat ?γ`
+  -- after `AddWrap Nat`, whose search answered its subgoal `Add Nat`, made of no metavariable, and `AddWrap Nat` after
+  -- `HAdd Nat Nat ?γ`.
   let alike : List (String × MetaM Unit × MetaM Unit) := [
     ("synthInstance? (Add Nat) after synthInstance? (HAdd Nat Nat ?γ)", after hAddNat, synth (pure addNat)),
     ("synthInstance? (HAdd Nat Nat ?γ) after synthInstance? (Add Nat)", after (pure addNat), synth hAddNat),

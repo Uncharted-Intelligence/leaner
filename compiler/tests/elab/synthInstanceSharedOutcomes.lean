@@ -1,8 +1,9 @@
 import Lean
 
-/-! The outcomes of instance subgoals are shared between runs under the local instances of the
-classes their searches read: failures and answers found under other local instances are reused, and
-never for a run with a local instance of a class read. -/
+/-! The failures of instance subgoals are shared between runs under the local instances of the
+classes their searches read: a failure found under other local instances is reused, and never for a
+run with a local instance of a class it read. Answers are not shared: Lean's search takes a subgoal's
+first answer, and which answer comes first depends on the search that poses the subgoal (B402). -/
 
 open Lean Meta
 
@@ -60,6 +61,14 @@ def solveTried (scope : Nat) (v : Name) : CoreM Unit :=
         unless ← isDefEq (← inferType r) type do throwError "answer of the wrong type: {r}"
         unless (collectLevelParams {} r).params == #[v] do throwError "wrong universes in {r}"
 
+/-- Solves `Tried α` for `α : Type v` without local instances, where it has none. -/
+def solveTriedNone (scope : Nat) (v : Name) : CoreM Unit :=
+  runShared scope do
+    let lvl := mkLevelParam v
+    withLocalDeclD `α (mkSort (.succ lvl)) fun α => do
+      let type := mkApp (mkConst ``Tried [lvl]) α
+      if let some r ← synthInstance? type then throwError "unexpected instance {r} of {type}"
+
 def expectX (scope : Nat) (insts : Array Name) (expected : Bool) : CoreM Unit := do
   unless (← solveX scope insts) == expected do
     throwError "`X α` under {insts}: expected {expected}"
@@ -92,8 +101,8 @@ def expectX (scope : Nat) (insts : Array Name) (expected : Bool) : CoreM Unit :=
   unless ← solve ``Top scope #[``Bottom] do throwError "`Top α` follows from `Bottom α`"
   unregisterSharedSynthInstanceScope scope
 
--- An answer reads fewer classes than a failure. Its class set selects the same (no) local instances
--- for a run with an instance of a class only the failure read, which must not find the failure.
+-- An answer reads fewer classes than a failure: a run with a local instance of a class that only the
+-- failure read must not find the failure.
 #eval show CoreM Unit from do
   let scope ← registerSharedSynthInstanceScope (← getEnv)
   expectX scope #[``Y] true
@@ -103,14 +112,18 @@ def expectX (scope : Nat) (insts : Array Name) (expected : Bool) : CoreM Unit :=
   expectX scope #[``Unrelated] false
   unregisterSharedSynthInstanceScope scope
 
--- Outcomes do not depend on the names of universe parameters, and answers get the run's names back.
+-- Failures do not depend on the names of universe parameters. Answers are not shared: each run finds
+-- its own, in its own universe names.
 #eval show CoreM Unit from do
   let scope ← registerSharedSynthInstanceScope (← getEnv)
-  solveTried scope `u
+  solveTriedNone scope `u
   let stored ← sharedOutcomes scope
-  unless stored > 0 do throwError "the answer was not shared"
+  unless stored > 0 do throwError "the failure was not shared"
+  solveTriedNone scope `v
+  unless (← sharedOutcomes scope) == stored do throwError "the failure was searched for again"
+  solveTried scope `u
   solveTried scope `v
-  unless (← sharedOutcomes scope) == stored do throwError "the answer was searched for again"
+  unless (← sharedOutcomes scope) == stored do throwError "an answer was shared"
   unregisterSharedSynthInstanceScope scope
 
 -- Without a scope nothing is shared.

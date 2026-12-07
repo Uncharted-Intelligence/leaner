@@ -3,8 +3,10 @@ import Lean
 /-! An answer's size, which `synthInstance.maxSize` limits, counts the answers its search consumed for it. For a
 subgoal whose unused arguments the search removes, as in every subgoal `DecidableEq α` of an instance of
 `DecidableEq` (which unfolds to `∀ a b, Decidable (a = b)`), Lean consumes the answers of the reduced subgoal twice
-where that subgoal is new to the search, and once where it is not. An answer shared from an earlier search carries the
-size that search gave it, so a later search that uses it must still decide at the limit as Lean's search does (B385). -/
+where that subgoal is new to the search, and once where it is not. So an answer's size depends on the search that
+finds it, and searches made one after another in a shared scope must each decide at the limit as Lean's search does
+(B385). Answers of subgoals are not shared (B402); failures are, but not those of a search that may have reached the
+limit, which a search with another history can avoid. -/
 
 open Lean Meta
 
@@ -38,20 +40,22 @@ def solve (scope : Nat) (maxSize? : Option Nat) (type : Expr) : CoreM Bool :=
     return (← (synthInstance? type).run').isSome
 
 /-- Solves `types` in order in a new shared scope, and checks that each is found as `expected` says, as in Lean, where
-each search starts from nothing; with `shares`, also that the scope kept an outcome for later searches. -/
+each search starts from nothing; with `shares`, also that the scope kept an outcome for later searches after the first
+problem. -/
 def expectInOrder (maxSize? : Option Nat) (types : Array (Expr × Bool)) (shares := false) : CoreM Unit := do
   let scope ← registerSharedSynthInstanceScope (← getEnv)
-  for (type, expected) in types do
+  for (type, expected) in types, i in [0:types.size] do
     unless (← solve scope maxSize? type) == expected do
       throwError "{type} under maxSize {maxSize?}: expected {if expected then "an instance" else "none"}"
-  if shares then
-    unless (← sharedOutcomes scope) > 0 do throwError "nothing was shared"
+    if shares && i == 0 then
+      unless (← sharedOutcomes scope) > 0 do throwError "nothing was shared"
   unregisterSharedSynthInstanceScope scope
 
 -- At the default limit 128: `DecidableEq (nest 5 × nest 1)` has an answer of size 1 + 2 * 63 + 2 * 3 = 133, which Lean
--- drops, so it has none. The search for the first problem gave `DecidableEq (nest 5)` and `DecidableEq (nest 1)`
--- answers of smaller sizes, as it consumes them where their reduced subgoals are known, and shared them. Now a search
--- whose candidates may reach the limit in Lean's search keeps nothing for later searches.
+-- drops, so it has none. The search for the first problem gives `DecidableEq (nest 5)` and `DecidableEq (nest 1)`
+-- answers of smaller sizes, as it consumes them where their reduced subgoals are known; sharing them (before B402)
+-- found an instance of the second problem. A search whose candidates may reach the limit in Lean's search keeps
+-- nothing for later searches.
 #eval expectInOrder none #[
   (beqOf (sumOf (sumOf (listOf char) (prodOf (nest 5) (nest 1))) natToNat), false),
   (decEqOf (prodOf (nest 5) (nest 1)), false)]
@@ -63,15 +67,24 @@ def expectInOrder (maxSize? : Option Nat) (types : Array (Expr × Bool)) (shares
     (listOf (sumOf (arrayOf char) (prodOf (mkConst ``Int) (mkConst ``Unit))))), false),
   (decEqOf (nest 3), false)]
 
--- Away from the limit, shared answers serve: `DecidableEq (nest 4 × nest 1)` has an answer of size 69.
-#eval expectInOrder (shares := true) none #[
+-- Away from the limit: `DecidableEq (nest 4 × nest 1)` has an answer of size 69.
+#eval expectInOrder none #[
   (beqOf (sumOf (sumOf (listOf char) (prodOf (nest 4) (nest 1))) natToNat), false),
   (decEqOf (prodOf (nest 4) (nest 1)), true),
   (decEqOf (prodOf (nest 1) (nest 4)), true)]
 
--- A search that uses shared answers and reaches the limit by their bounds is made again without them: `nest 5 × nest 1`
--- after `nest 4 × nest 1`, whose search shared `DecidableEq (nest 4)` and `DecidableEq (nest 1)`.
-#eval expectInOrder (shares := true) none #[
+-- `nest 5 × nest 1` after `nest 4 × nest 1`, whose search found `DecidableEq (nest 4)` and `DecidableEq (nest 1)`.
+#eval expectInOrder none #[
   (decEqOf (prodOf (nest 4) (nest 1)), true),
   (decEqOf (prodOf (nest 5) (nest 1)), false),
   (decEqOf (prodOf (nest 1) (nest 4)), true)]
+
+-- Failures shared next to the limit: the first problem shares the failures of `BEq (Nat → Nat)`, which the third and
+-- fifth pose beside `nest 5 × nest 1`, whose searches may reach the limit. Each decides as Lean does.
+#eval expectInOrder (shares := true) none #[
+  (beqOf natToNat, false),
+  (decEqOf (prodOf (nest 4) (nest 1)), true),
+  (beqOf (sumOf (prodOf (nest 5) (nest 1)) natToNat), false),
+  (beqOf (sumOf (prodOf (nest 5) (nest 1)) (listOf char)), true),
+  (beqOf (sumOf (sumOf (listOf char) (prodOf (nest 5) (nest 1))) natToNat), false),
+  (decEqOf (prodOf (nest 5) (nest 1)), false)]

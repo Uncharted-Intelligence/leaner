@@ -127,18 +127,22 @@ it would use on a fresh worker. A typeclass answer found by an earlier search is
 charged what finding it cost wherever Lean would search for it again: Lean keeps
 an answer only under the local instances and depth it was found at, and each of
 its searches derives its subproblems anew. An answer or failure found for a
-problem posed on its own serves only that problem posed again, and one found for a
-subproblem of a search only subproblems whose types their searches built alike
-from metavariables, as these searches cost differently (unifying `Add ?α` with
-`?α := Nat` takes more than unifying `Add Nat`). The size of an answer, which
+problem posed on its own serves only that problem posed again, and a failure found
+for a subproblem of a search only subproblems whose types their searches built
+alike from metavariables, as these searches cost differently (unifying `Add ?α`
+with `?α := Nat` takes more than unifying `Add Nat`). An answer found for a
+subproblem serves no other search: Lean takes the first answer its search finds,
+and which comes first depends on the search that poses the subproblem, so
+another search can find another instance. The size of an answer, which
 `synthInstance.maxSize` limits, depends on the search that found it: Lean counts
 the answers of a subproblem without its unused arguments twice where that
 subproblem is new to the search, and once where it is not. So a search that may
 reach the limit, by a bound that holds for any search, keeps nothing for later
-searches but its answer, and one that used answers or failures of earlier searches
-is made again without them. An instance problem that is stuck
-exactly as at its last attempt is skipped, and charged what that attempt cost,
-as Lean attempts it again. The unifier's memos start empty for each candidate.
+searches but its answer, and one that used failures of earlier searches, which
+skips the subproblems their searches posed, is made again without them. An
+instance problem that is stuck exactly as at its last attempt is skipped, and
+charged what that attempt cost, as Lean attempts it again. The unifier's memos
+start empty for each candidate.
 What a candidate's snapshots need, and looking up, reusing or cancelling those
 of the statement's earlier candidates, is not counted, as `lean` makes no
 snapshots; a reused step is charged what elaborating it took.
@@ -174,23 +178,25 @@ next. A limit is checked soon after the count passes it, so an overflow after
 any recorded charge (with `--no-shared-instances` too: a reused snapshot or a
 skipped stuck problem is charged) is in practice elaborated twice, the second
 time at the cost of doing the work. A charge can also be less than doing the work
-would cost: a subproblem derived in an earlier search is charged what deriving it
-cost there, where Lean derives it again with more of its caches grown. On the
-10,000 Mathlib proofs at 12 jobs, nine counts in ten with shared instances were
-between the count without them and 8% above it, 707 were more than 10% above
-(the most, 5.9 times), and 16 were more than 10% below (the least, 55% of it); at
-`maxHeartbeats` 85% of their count without shared instances, the pool accepted 8
-of those 16, which `lean` rejects. So a candidate whose count passes half its
-`maxHeartbeats` while a recorded charge stands, one made since the command
+would cost: a subproblem that failed in an earlier search is charged what that
+search spent on it, where Lean searches it again with more of its caches
+grown. On the 10,000 Mathlib proofs at 12 jobs, nine counts in ten with shared
+instances were between the count without them and 7% above it, 653 were more
+than 10% above (the most, 5.9 times), and 10 were more than 10% below (the
+least, 68% of it). When subproblems' answers were shared too, 16 were more than
+10% below, and at `maxHeartbeats` 85% of their count without shared instances,
+the pool accepted 8 of those 16, which `lean` rejects. So a candidate whose
+count passes half its `maxHeartbeats` while a recorded charge stands, one made since the command
 started that the second elaboration does not make (a shared answer, a reused
 step, a stuck problem skipped, so with `--no-shared-instances` too; not a memo's
 answer, which that elaboration takes as well), is elaborated again in the same
 way, and the second elaboration decides: the charges would have to stand for
 less than half their work to hide an overflow. A typeclass search's own limit
 (`synthInstance.maxHeartbeats`) is watched so only when it is set away from its
-default (20000): at the default limits, seven of the 10,000 proofs had a search
-past half its limit with shared answers, each accepted without them as well, and
-elaborating those seven twice would add 2.6% to the time of all; so at the
+default (20000): at the default limits, when subproblems' answers were shared
+too, seven of the 10,000 proofs had a search past half its limit with shared
+answers, each accepted without them as well, and elaborating those seven twice
+would have added 2.6% to the time of all; so at the
 default limit, with shared instances, a search can stay within the limit where
 `lean`'s, doing the work, runs out. None of the 10,000 proofs sets that limit,
 and at the default limits none of them is elaborated twice for this. That second elaboration must end before the

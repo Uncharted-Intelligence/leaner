@@ -224,9 +224,6 @@ place a search reads its depth, so they hold at every depth and are stored at de
 structure SharedSynthInstanceAnswer where
   result? : Option AbstractMVarsResult
   depthFree : Bool
-  /-- For the answer of a subgoal, the type (abstracted like the result) and size a search needs to
-  use it without a generator. -/
-  subgoal? : Option (Expr × Nat) := none
   /-- The classes whose local instances the search read, for an outcome shared under those instances;
   for the entry indexing a problem's outcomes, the class sets of the searches recorded for it. -/
   classSets : Array (Array Name) := #[]

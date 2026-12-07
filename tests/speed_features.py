@@ -34,6 +34,49 @@ F3_FIS = ("set_option synthInstance.maxHeartbeats 60 in\ntheorem target : True :
           "  trivial\n")
 
 
+# A library (B402) whose search for `B α` poses `C α` while `B α` is still being searched: `c_of_b`, tried first,
+# waits for `B α`, and `c_of_a` answers. A search for `E α` poses `C α` with nothing pending, and `c_of_b` answers
+# there. `lean` finds `E α` through `c_of_b` and `B α` through `c_of_a`, whatever it elaborated before.
+ORDER_LIB = ("import Lean\nclass Base (α : Type) : Prop\nclass A (α : Type) : Prop\nclass B (α : Type) : Prop\n"
+             "class C (α : Type) : Prop\nclass E (α : Type) : Prop\n"
+             "instance c_of_a {α : Type} [A α] : C α := ⟨⟩\n"
+             "instance c_of_b {α : Type} [B α] : C α := ⟨⟩\n"
+             "instance b_of_base {α : Type} [Base α] : B α := ⟨⟩\n"
+             "instance b_of_c {α : Type} [C α] : B α := ⟨⟩\n"
+             "instance e_of_c {α : Type} [C α] : E α := ⟨⟩\n")
+ORDER_FIRST = "theorem first (α : Type) [Base α] [A α] : B α := inferInstance\n"
+
+
+def order_probe(name, cls, through):
+    """A theorem whose proof fails unless the instance of `cls α` it finds is made with `through`."""
+    return (f"open Lean Meta Elab Tactic in\ntheorem {name} (α : Type) [Base α] [A α] : True := by\n"
+            "  run_tac do\n"
+            f"    let i ← synthInstance (mkApp (mkConst ``{cls}) (← getLocalDeclFromUserName `α).toExpr)\n"
+            f"    unless (i.getArg! 1).getAppFn.isConstOf ``{through} do\n"
+            f"      throwError \"{cls} α through {{i.getArg! 1}}\"\n"
+            "  trivial\n")
+
+
+ORDER_SECOND = order_probe("second", "E", "c_of_b")
+ORDER_THIRD = order_probe("third", "B", "c_of_a")
+
+# A module where `Goal α` first tries `goalDeep`, whose subgoal `Deep α` fails only once the chain of `Deep` subgoals
+# as deep as `α` fails, then `goalAny`; `nest% n` is `UInt8` inside `n` alternating `Array`s and `List`s, so that a
+# candidate elaborates deep types from short text.
+CHARGES_LIB = ("class Deep (α : Type) : Prop\nclass Goal (α : Type) : Prop\n"
+               "instance deepList {α : Type} [Deep α] : Deep (List α) := ⟨⟩\n"
+               "instance deepArray {α : Type} [Deep α] : Deep (Array α) := ⟨⟩\n"
+               "instance goalAny {α : Type} : Goal α := ⟨⟩\n"
+               "instance goalDeep {α : Type} [Deep α] : Goal α := ⟨⟩\n"
+               "syntax \"nest% \" num : term\n"
+               "macro_rules\n"
+               "  | `(nest% $n) => do\n"
+               "    let k := n.getNat\n"
+               "    if k == 0 then `(UInt8) else\n"
+               "    let m := Lean.Syntax.mkNumLit (toString (k - 1))\n"
+               "    if k % 2 == 1 then `(Array (nest% $m)) else `(List (nest% $m))\n")
+
+
 class Server:
     def __init__(self, *args, env=None):
         self.scratch = tempfile.TemporaryDirectory(prefix="leaner-speed-")
@@ -609,6 +652,30 @@ class SpeedFeatures(unittest.TestCase):
             counts.append({i: (r["hb"], [w for w in r["warnings"] if w.startswith("probe ")]) for i, r in got.items()})
             self.assertTrue(all(len(c[1]) == 1 for c in counts[-1].values()), got)
         self.assertTrue(all(c == counts[0] for c in counts), counts)
+
+    def test_a_request_does_not_change_the_instances_another_request_finds(self):
+        # Shared outcomes answered a subgoal without metavariables with the answer an earlier search had found for it,
+        # as instances are canonical. Lean's search finds a subgoal's first answer in the order its table gives, which
+        # depends on the search that poses it, so the answer could be another instance than Lean's search finds there
+        # (`ORDER_LIB`): after `first`, the worker found `E α` through `c_of_a` and rejected `second`, and after
+        # `second`, it found `B α` through `c_of_b` and rejected `third`; each is accepted alone, and `lean` accepts
+        # all three in one file (B402; on Mathlib's 10k, 170 and 172 rows' terms differed from those found without
+        # shared instances in two runs, and 3 between two runs).
+        with tempfile.TemporaryDirectory(prefix="leaner-order-") as lib:
+            (Path(lib) / "Order.lean").write_text(ORDER_LIB)
+            (Path(lib) / "All.lean").write_text("import Order\n" + ORDER_FIRST + ORDER_SECOND + ORDER_THIRD)
+            env = dict(os.environ, LEAN_PATH=lib)
+            for args in (("-o", "Order.olean", "Order.lean"), ("All.lean",)):
+                done = subprocess.run([LEAN, *args], cwd=lib, capture_output=True, text=True, env=env, timeout=120)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            context = "∀ (α : Type) [Base α] [A α], "
+            first = dict(id="first", cmd=ORDER_FIRST, target="first", statement=context + "B α")
+            second = dict(id="second", cmd=ORDER_SECOND, target="second", statement=context + "True")
+            third = dict(id="third", cmd=ORDER_THIRD, target="third", statement=context + "True")
+            for rows in ([second], [third], [first, second], [second, third], [first, second, third]):
+                got = batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "0", "--imports", "Order",
+                            env={"LEAN_PATH": lib})
+                self.assertEqual({r["id"]: r["ok"] for r in got}, {r["id"]: True for r in rows}, got)
 
     def test_a_pool_short_of_file_descriptors_answers_or_says_so(self):
         # Each worker takes two descriptors of the pool. With too few for all of them the pool stayed without
@@ -1203,50 +1270,55 @@ class SpeedFeatures(unittest.TestCase):
                              (shared["charges"], alone["charges"]))
 
     def test_a_count_past_half_its_limit_with_recorded_charges_is_decided_doing_the_work(self):
-        # A shared answer is charged what its search cost where it was found, which can be less than doing the work
-        # costs here: a subgoal derived in an earlier search is charged what deriving it cost there, where `lean`
-        # derives it again in a later search, with more of the run's caches grown (see the tests above). Here the
-        # charges keep the count at 83% of the work, so at 85% of the work the pool accepted a proof that
-        # `--no-shared-instances` and `lean` reject; on Mathlib's 10k, 16 rows are charged under 90% of their work, down
-        # to 55%, and the pool accepted 8 of them at 85% (B371). Now a count past half its `maxHeartbeats` while
-        # recorded charges stand is elaborated again without sharing, and that run decides, as for an overflow that only
-        # the charges make (B277).
-        def nest(depth):
-            return "List (" * depth + "UInt8" + ")" * depth
-
+        # A failure that an earlier search found is charged what that search spent on it, which can be less than doing
+        # the work costs here: `lean` searches the subgoal again in a later search, with more of the run's caches grown
+        # (see the tests above). Here each later search of `Goal` meets the failure of the deep chain under `goalDeep`
+        # that the first search found (`CHARGES_LIB`), so the count with sharing stays under the count doing the work,
+        # and at a limit between the two the pool would accept a proof that `--no-shared-instances` and `lean` reject
+        # (B371, where shared subgoal answers, which B402 removed, made the gap). Now a count past half its
+        # `maxHeartbeats` while recorded charges stand is elaborated again without sharing, and that run decides, as
+        # for an overflow that only the charges make (B277).
+        # The last step checks the limit after the last search, which counts from its own start.
         proof = ("theorem proof : True :=\n"
-                 + "".join(f"  have _{k} : Std.Format := repr ([] : {nest(100 + k)})\n" for k in range(3))
-                 + "  trivial")
+                 + "".join(f"  have _{k} : Goal (nest% {150 + k}) := inferInstance\n" for k in range(6))
+                 + "  have _last : (fun n : Nat => n) 0 = 0 := rfl\n  trivial")
+        with tempfile.TemporaryDirectory(prefix="leaner-charges-") as lib:
+            (Path(lib) / "Charges.lean").write_text(CHARGES_LIB)
+            done = subprocess.run([LEAN, "-o", "Charges.olean", "Charges.lean"], cwd=lib, capture_output=True,
+                                  text=True, env=dict(os.environ, LEAN_PATH=lib), timeout=120)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
-        def run(limit, *more):
-            option = f"set_option maxHeartbeats {limit} in\n" if limit is not None else ""
-            return batch([request("proof", option + proof)], "--mode", "pool", "--jobs", "1", "--spares", "0", *more,
-                         env={"LEANER_ROW_HEARTBEATS": "1"})[0]
+            def run(limit, *more):
+                option = f"set_option maxHeartbeats {limit} in\n" if limit is not None else ""
+                return batch([request("proof", option + proof)], "--mode", "pool", "--jobs", "1", "--spares", "0",
+                             "--imports", "Charges", *more, env={"LEANER_ROW_HEARTBEATS": "1", "LEAN_PATH": lib})[0]
 
-        shared, alone = run(None), run(None, "--no-shared-instances")
-        self.assertTrue(shared["ok"] and alone["ok"], (shared, alone))
-        # Far below half the default limit: elaborated once.
-        self.assertNotIn("hb_rechecked", shared)
-        self.assertLess(shared["hb"], alone["hb"] * 95 // 100, (shared, alone))
-        limit = alone["hb"] * 85 // 100_000
-        tight, tight_alone = run(limit), run(limit, "--no-shared-instances")
-        self.assertFalse(tight_alone["ok"], tight_alone)
-        self.assertTrue(any("maximum number of heartbeats" in e for e in tight_alone["errors"]), tight_alone)
-        self.assertFalse(tight["ok"], (limit, tight))
-        self.assertTrue(any("maximum number of heartbeats" in e for e in tight["errors"]), tight)
-        self.assertIs(tight.get("hb_rechecked"), True, tight)
-        # Under half the limit, the charges decide nothing: elaborated once, accepted.
-        loose = run(alone["hb"] * 3 // 1000)
-        self.assertTrue(loose["ok"], loose)
-        self.assertNotIn("hb_rechecked", loose)
+            shared, alone = run(None), run(None, "--no-shared-instances")
+            self.assertTrue(shared["ok"] and alone["ok"], (shared, alone))
+            # Far below half the default limit: elaborated once.
+            self.assertNotIn("hb_rechecked", shared)
+            self.assertLess(shared["hb"], alone["hb"] * 97 // 100, (shared, alone))
+            # Between the two counts, a quarter of the way up: the charges stay under the limit, the work does not.
+            limit = (shared["hb"] + (alone["hb"] - shared["hb"]) // 4) // 1000
+            self.assertLess(shared["hb"], limit * 1000, (limit, shared))
+            tight, tight_alone = run(limit), run(limit, "--no-shared-instances")
+            self.assertFalse(tight_alone["ok"], tight_alone)
+            self.assertTrue(any("maximum number of heartbeats" in e for e in tight_alone["errors"]), tight_alone)
+            self.assertFalse(tight["ok"], (limit, tight))
+            self.assertTrue(any("maximum number of heartbeats" in e for e in tight["errors"]), tight)
+            self.assertIs(tight.get("hb_rechecked"), True, tight)
+            # Under half the limit, the charges decide nothing: elaborated once, accepted.
+            loose = run(alone["hb"] * 3 // 1000)
+            self.assertTrue(loose["ok"], loose)
+            self.assertNotIn("hb_rechecked", loose)
 
     def test_a_typeclass_limit_set_past_half_with_recorded_charges_is_decided_doing_the_work(self):
-        # As the test above, for a typeclass search's own limit set away from its default: the later searches take
-        # their subgoals' answers from the shared scope, charged what deriving them cost in the first search, so each
-        # stays within a `synthInstance.maxHeartbeats` that the same search, doing the work, overflows. On an M5 Max
-        # the pool accepted this proof from `synthInstance.maxHeartbeats 150`, `--no-shared-instances` and Leaner's
-        # `lean` from 210, and stock `lean` from 310 (not at 308), so from 150 to 209 the pool accepted what Leaner's
-        # own elaboration rejects (B374). Now a search past half such a limit while recorded charges stand is
+        # As the test above, for a typeclass search's own limit set away from its default: the later searches took
+        # their subgoals' answers from the shared scope (until B402), charged what deriving them cost in the first
+        # search, so each stayed within a `synthInstance.maxHeartbeats` that the same search, doing the work, overflows.
+        # On an M5 Max the pool accepted this proof from `synthInstance.maxHeartbeats 150`, `--no-shared-instances` and
+        # Leaner's `lean` from 210, and stock `lean` from 310 (not at 308), so from 150 to 209 the pool accepted what
+        # Leaner's own elaboration rejects (B374). Now a search past half such a limit while recorded charges stand is
         # elaborated again without sharing, and that run decides; from 210 Leaner accepts, as its `lean` does, because
         # it allocates less than Lean (docs/building.md, Heartbeats). At the default limit, which no row of Mathlib's
         # 10k changes, it is not watched (docs/performance.md).
