@@ -1671,9 +1671,61 @@ type_checker::type_checker(type_checker && src) noexcept:
     src.m_st_owner = false;
 }
 
+extern "C" uint8_t lean_turbo_interrupt_thrown(void);
+extern "C" void lean_turbo_clear_interrupt_thrown(void);
+
+/* Leaner (B399): the states of the type checkers that an interruption unwound on this thread while deferral was on
+   (`lean_turbo_defer_kernel_frees`), which `lean_turbo_free_deferred_kernel_states` frees. A state holds the caches of
+   all that its check reduced, and freeing them takes about two thirds as long as filling them did: freed where the
+   kernel stopped, they kept a stopped request from being answered for seconds, and outlasted the tactic server's
+   grace, which then ended the server although the step had stopped in time. A pool worker and the tactic server free
+   them once they have answered, a lane of the tactic server, on whose thread they are kept, once the lane's watchdog
+   is disarmed. Only an interruption defers: after one, every later check of the request or step stops at once, while
+   a kernel error may be followed by more checks, whose states would then pile up. */
+LEAN_THREAD_VALUE(bool, g_defer_kernel_frees, false);
+LEAN_THREAD_PTR(std::vector<type_checker::state *>, g_deferred_states);
+
+/* The list, made when a first state is kept and deleted with the states, so that a thread that keeps none, such as
+   each lane's, leaves nothing behind. */
+static void free_deferred_states() {
+    if (std::vector<type_checker::state *> * states = g_deferred_states) {
+        g_deferred_states = nullptr;
+        for (type_checker::state * st : *states)
+            delete st;
+        delete states;
+    }
+}
+
 type_checker::~type_checker() {
-    if (m_st_owner)
-        delete m_st;
+    if (!m_st_owner)
+        return;
+    if (g_defer_kernel_frees && std::uncaught_exceptions() > 0 && lean_turbo_interrupt_thrown()) {
+        try {
+            if (!g_deferred_states)
+                g_deferred_states = new std::vector<type_checker::state *>();
+            g_deferred_states->push_back(m_st);
+            return;
+        } catch (...) {
+            // No room to keep it: freed here, as without deferral.
+        }
+    }
+    delete m_st;
+}
+
+/* Turn deferral on or off for this thread. What it kept stays kept until `lean_turbo_free_deferred_kernel_states`;
+   turning it on forgets an interruption from before. */
+extern "C" LEAN_EXPORT obj_res lean_turbo_defer_kernel_frees(uint8 on, obj_arg) {
+    if (on)
+        lean_turbo_clear_interrupt_thrown();
+    g_defer_kernel_frees = on != 0;
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* Free the states this thread kept, and forget the interruption that kept them. */
+extern "C" LEAN_EXPORT obj_res lean_turbo_free_deferred_kernel_states(obj_arg) {
+    free_deferred_states();
+    lean_turbo_clear_interrupt_thrown();
+    return lean_io_result_mk_ok(lean_box(0));
 }
 
 inline static expr * new_persistent_expr_const(name const & n) {

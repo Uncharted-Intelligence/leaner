@@ -835,6 +835,8 @@ partial def workerLoop (cfg : Config) (warm : Command.State) (reqs : Array Req)
   -- The parent cancels a check by signal, so it needs the pid: the first line on the result pipe.
   try installCancelHandler catch e =>
     IO.eprintln s!"[leaner] WARNING: a worker cannot be cancelled ({e})"
+  -- What the kernel built for a check that a deadline or a cancellation stops is freed after the answer (B399).
+  deferKernelFrees true
   endWith cfg.owner
   -- Open order must mirror the parent's, or both sides block on the FIFO.
   let hIn  ← IO.FS.Handle.mk reqPath IO.FS.Mode.read
@@ -901,6 +903,7 @@ partial def workerLoop (cfg : Config) (warm : Command.State) (reqs : Array Req)
     cancelReset
     hOut.putStr (outLine ++ "\n")
     hOut.flush
+    freeDeferredKernelStates
   unless cfg.orphansReaped do waitChildren
   exitNow 0
 

@@ -1815,7 +1815,7 @@ index 0f15720..abd2ba4 100644
      return msgs.toArray
    finally
 diff --git a/src/runtime/interrupt.cpp b/src/runtime/interrupt.cpp
-index 4cc6fac..dcb819e 100644
+index 4cc6fac..eabbfcd 100644
 --- a/src/runtime/interrupt.cpp
 +++ b/src/runtime/interrupt.cpp
 @@ -3,6 +3,7 @@ Copyright (c) 2013 Microsoft Corporation. All rights reserved.
@@ -1851,19 +1851,35 @@ index 4cc6fac..dcb819e 100644
  LEAN_THREAD_VALUE(size_t, g_max_rec_depth, 0);
  LEAN_THREAD_VALUE(size_t, g_rec_depth, 0);
  
-@@ -94,7 +113,12 @@ static bool cancel_tk_is_set(lean_object * tk) {
+@@ -94,12 +113,28 @@ static bool cancel_tk_is_set(lean_object * tk) {
      return lean_unbox(lean_to_ref(setRef)->m_value) != 0;
  }
  
 +extern "C" uint8_t lean_turbo_interrupted_raw(void);
 +
++// Leaner: whether `check_interrupted` threw on this thread since `lean_turbo_clear_interrupt_thrown`. The kernel's
++// type checker reads it while an exception unwinds it, to tell an interruption from a kernel error (B399).
++LEAN_THREAD_VALUE(bool, g_interrupt_thrown, false);
++
++extern "C" LEAN_EXPORT uint8_t lean_turbo_interrupt_thrown(void) { return g_interrupt_thrown ? 1 : 0; }
++
++extern "C" LEAN_EXPORT void lean_turbo_clear_interrupt_thrown(void) { g_interrupt_thrown = false; }
++
  void check_interrupted() {
 +    // A worker's cancellation signal or wall-clock deadline (`runtime/turbo.c`).
-+    if (lean_turbo_interrupted_raw() != 0 && !std::uncaught_exceptions())
++    if (lean_turbo_interrupted_raw() != 0 && !std::uncaught_exceptions()) {
++        g_interrupt_thrown = true;
 +        throw interrupted();
++    }
      if (g_cancel_tk) {
          // `g_cancel_tk` is owned by the enclosing `scope_cancel_tk`, so it stays alive for the
          // duration of this call without an explicit `inc_ref`.
+         if (cancel_tk_is_set(g_cancel_tk) &&
+             !std::uncaught_exceptions()) {
++            g_interrupt_thrown = true;
+             throw interrupted();
+         }
+     }
 diff --git a/src/runtime/io.cpp b/src/runtime/io.cpp
 index 422e31c..a71763c 100644
 --- a/src/runtime/io.cpp

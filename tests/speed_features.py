@@ -959,6 +959,21 @@ class SpeedFeatures(unittest.TestCase):
             left = [path.name for folder in (terms, delta) for path in folder.iterdir() if path.name.startswith("late")]
             self.assertEqual(("delta" in got, len(left)), (True, 3) if got["ok"] else (False, 0), (got, left))
 
+    def test_a_check_stopped_in_the_kernel_is_answered_before_its_caches_are_freed(self):
+        # A check stopped in the kernel was answered only once the kernel had freed the caches its check had filled,
+        # which takes about two thirds as long as filling them: at `deadline_ms` 3000, `decide +kernel` on the length
+        # of a list of 200,000 numbers was answered after 4,973 ms on an M5 Max. The worker now answers, then frees
+        # them (B399).
+        header = "def slowList (n : Nat) : List Nat := (List.range n).map (· % 7)"
+        statement = "(slowList 200000).length = 200000"
+        row = dict(id="long", header=header, cmd=f"theorem proof : {statement} := by decide +kernel", target="proof",
+                   statement=statement, deadline_ms=3000)
+        got = {r["id"]: r for r in batch([row, request("after")], "--mode", "pool", "--jobs", "1", "--spares", "0")}
+        self.assertEqual((got["long"]["ok"], got["long"]["timeout"]), (False, True), got["long"])
+        # The deadline does not count the building of the trusted context (`t_setup`), which a loaded machine slows.
+        self.assertLess(got["long"]["ms"] - got["long"]["t_setup"], 4000, got["long"])
+        self.assertTrue(got["after"]["ok"], got["after"])
+
     def test_a_check_ends_at_its_deadline_while_a_task_it_logged_has_not(self):
         # A check reads the messages of the tasks a candidate logs (`logSnapshotTask`), and waited for them past its
         # deadline: a task that never ends (here one that waits for a promise nobody resolves) held the worker until
@@ -2461,6 +2476,29 @@ class SpeedFeatures(unittest.TestCase):
                 many = p.call(op="apply_many", state=root["state"], tactics=[slow, "skip"], timeout_ms=200)
                 self.assertEqual([r["ok"] for r in many["results"]], [False, True], many)
                 self.assertIn("200 ms", many["results"][0]["error"], many)
+                self.assertTrue(p.call(op="apply", state=root["state"], tactic="skip")["ok"])
+
+    def test_a_step_stopped_in_the_kernel_is_answered_before_its_caches_are_freed(self):
+        # A step stopped in the kernel was answered only once the kernel had freed the caches its check had filled,
+        # which takes about two thirds as long as filling them: `decide +kernel` on the length of a list of 200,000
+        # numbers, stopped at its 3,000 ms deadline, then freed them for more than the second the server allows, and
+        # the watchdog ended the server with status 124 (at 4.0 s on an M5 Max), although the kernel had stopped at its
+        # deadline. They are now freed once the step is answered, or by a lane of `apply_many` once its watchdog is
+        # disarmed: the step fails in time and the server goes on, with one lane or two (B399).
+        preamble = "def slowList (n : Nat) : List Nat := (List.range n).map (· % 7)"
+        for lanes in ("1", "2"):
+            with self.subTest(lanes=lanes), Server("--mode", "tactic", "--tactic-lanes", lanes) as p:
+                root = p.call(op="init", preamble=preamble, decl="theorem long : (slowList 200000).length = 200000 := by")
+                began = time.monotonic()
+                late = p.call(op="apply", state=root["state"], tactic="decide +kernel", timeout_ms=3000)
+                answered = time.monotonic() - began
+                self.assertEqual((late["ok"], late.get("exit"), "3000 ms deadline" in late.get("error", "")),
+                                 (False, None, True), late)
+                # Within the second past its timeout that the server gives a step.
+                self.assertLess(answered, 4.0, late)
+                many = p.call(op="apply_many", state=root["state"], tactics=["decide +kernel", "skip"], timeout_ms=3000)
+                self.assertEqual(([r["ok"] for r in many["results"]], many.get("exit")), ([False, True], None), many)
+                self.assertIn("3000 ms deadline", many["results"][0]["error"], many)
                 self.assertTrue(p.call(op="apply", state=root["state"], tactic="skip")["ok"])
 
     def test_a_step_that_never_stops_is_answered_before_the_server_exits(self):

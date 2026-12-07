@@ -114,6 +114,16 @@ for the previous one may arrive late. -/
 /-- Send a worker the cancellation signal. -/
 @[extern "lean_turbo_signal_cancel"] opaque signalCancel : UInt32 → IO Unit
 
+/-- On this thread, keep what the kernel built for a check that an interruption stops, its type checker's caches,
+until `freeDeferredKernelStates` (`true`); or free it where the kernel stops, as Lean does (`false`, which keeps what
+was kept until then). Freeing them takes about two thirds as long as the check took to fill them: done where the
+kernel stopped, it held back a stopped request's answer by seconds, and outlasted the tactic server's grace (B399). -/
+@[extern "lean_turbo_defer_kernel_frees"] opaque deferKernelFrees : Bool → IO Unit
+
+/-- Free what this thread kept under `deferKernelFrees`, past every deadline: once the answer is out, or on a thread
+that ends with the request, before it ends. -/
+@[extern "lean_turbo_free_deferred_kernel_states"] opaque freeDeferredKernelStates : IO Unit
+
 /-- Make this process the canceller of the workers it forks from now on: their checks tell its cancellation signals
 from any other process's (`cancelStray`). -/
 @[extern "lean_turbo_mark_canceller"] opaque markCanceller : IO Unit

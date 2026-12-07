@@ -929,12 +929,18 @@ private def stepCandidates (warm : Command.State) (fresh : Fresh) (ps : ProofSta
         let some (child, pfx) := children[i]?
           | throw (IO.userError "candidate generator missing")
         let ts ← IO.monoMsNow
+        -- As for a single step, what the kernel built for a check that the deadline stops is kept past the
+        -- watchdog, but freed here, on this lane's thread, which ends with the request (B399).
+        deferKernelFrees true
         let token ← wd.arm timeoutMs id
         let stepped ← try
             -- Auxiliary declarations, `native_decide`'s included, get the candidate's own prefix.
             stepTacticCore { warm with auxDeclNGen := Lean.DeclNameGenerator.ofPrefix pfx } child ps tactics[i]! hb token (prepared.getD i none)
           catch e => pure (.error e.toString)
-          finally wd.disarm
+          finally
+            wd.disarm
+            deferKernelFrees false
+            freeDeferredKernelStates
         let mut result := stepped
         if let some tk := token then
           if ← tk.isSet then
@@ -1077,9 +1083,17 @@ def handle (warm : Command.State) (fresh : Fresh) (wd : Watchdog)
       Lean.Turbo.ensureSearchIndexes warm.env tac (step := true)
       if isolateTactics then
         return ← isolatedStep warm fresh ps tac hb timeoutMs scratch prepared?
+      -- What the kernel built for a check that the deadline stops is freed once the step is answered (`serverLoop`):
+      -- freed where the kernel stops, it held back the answer, and could take longer than the grace and end the
+      -- server (B399). An earlier candidate's of `apply_many` is freed first, so that one at a time is kept.
+      freeDeferredKernelStates
+      deferKernelFrees true
       let tk? ← wd.arm timeoutMs id
-      let r ← stepTacticCore warm fresh ps tac hb tk? prepared?
-      wd.disarm
+      let r ← try
+          stepTacticCore warm fresh ps tac hb tk? prepared?
+        finally
+          wd.disarm
+          deferKernelFrees false
       match tk? with
       | some tk =>
         if ← tk.isSet then
@@ -1261,6 +1275,8 @@ partial def serverLoop (warm : Command.State) (timeoutMs : Nat := 0)
                  catch e => pure (errJson "?" e.toString)
       stdout.putStrLn resp.compress
       stdout.flush
+      -- What the kernel built for a step that its deadline stopped, kept until the step was answered (B399).
+      freeDeferredKernelStates
     go
   -- An exception no Lean code catches unwinds past the `finally` below, which stops the watchdogs, and ends this
   -- thread: the process ends with it, rather than wait for a watchdog that polls on (B367).

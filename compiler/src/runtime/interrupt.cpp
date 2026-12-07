@@ -115,15 +115,26 @@ static bool cancel_tk_is_set(lean_object * tk) {
 
 extern "C" uint8_t lean_turbo_interrupted_raw(void);
 
+// Leaner: whether `check_interrupted` threw on this thread since `lean_turbo_clear_interrupt_thrown`. The kernel's
+// type checker reads it while an exception unwinds it, to tell an interruption from a kernel error (B399).
+LEAN_THREAD_VALUE(bool, g_interrupt_thrown, false);
+
+extern "C" LEAN_EXPORT uint8_t lean_turbo_interrupt_thrown(void) { return g_interrupt_thrown ? 1 : 0; }
+
+extern "C" LEAN_EXPORT void lean_turbo_clear_interrupt_thrown(void) { g_interrupt_thrown = false; }
+
 void check_interrupted() {
     // A worker's cancellation signal or wall-clock deadline (`runtime/turbo.c`).
-    if (lean_turbo_interrupted_raw() != 0 && !std::uncaught_exceptions())
+    if (lean_turbo_interrupted_raw() != 0 && !std::uncaught_exceptions()) {
+        g_interrupt_thrown = true;
         throw interrupted();
+    }
     if (g_cancel_tk) {
         // `g_cancel_tk` is owned by the enclosing `scope_cancel_tk`, so it stays alive for the
         // duration of this call without an explicit `inc_ref`.
         if (cancel_tk_is_set(g_cancel_tk) &&
             !std::uncaught_exceptions()) {
+            g_interrupt_thrown = true;
             throw interrupted();
         }
     }
