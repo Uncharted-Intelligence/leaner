@@ -1177,14 +1177,53 @@ class SpeedFeatures(unittest.TestCase):
             # candidate is elaborated again; that run rejects it.
             self.assertFalse(got["work"]["ok"], got["work"])
             self.assertTrue(any("maximum number of heartbeats" in e for e in got["work"]["errors"]), got["work"])
+        # Without sharing the count stays within 260k, past half of it, after the stuck-problem memo's recorded charges:
+        # elaborated again without the memo (see the test below), accepted either way.
         self.assertTrue(alone["charges"]["ok"], alone["charges"])
-        self.assertNotIn("hb_rechecked", alone["charges"])
         # With sharing, the charges alone overflow 260k: elaborated again without them, accepted, and charged as
         # without sharing.
         self.assertTrue(shared["charges"]["ok"], (shared["charges"], alone["charges"]))
         self.assertIs(shared["charges"].get("hb_rechecked"), True, shared["charges"])
         self.assertLessEqual(abs(shared["charges"]["hb"] - alone["charges"]["hb"]), alone["charges"]["hb"] // 50,
                              (shared["charges"], alone["charges"]))
+
+    def test_a_count_past_half_its_limit_with_recorded_charges_is_decided_doing_the_work(self):
+        # A shared answer is charged what its search cost where it was found, which can be less than doing the work
+        # costs here: a subgoal derived in an earlier search is charged what deriving it cost there, where `lean`
+        # derives it again in a later search, with more of the run's caches grown (see the tests above). Here the
+        # charges keep the count at 83% of the work, so at 85% of the work the pool accepted a proof that
+        # `--no-shared-instances` and `lean` reject; on Mathlib's 10k, 16 rows are charged under 90% of their work, down
+        # to 55%, and the pool accepted 8 of them at 85% (B371). Now a count past half its `maxHeartbeats` while
+        # recorded charges stand is elaborated again without sharing, and that run decides, as for an overflow that only
+        # the charges make (B277).
+        def nest(depth):
+            return "List (" * depth + "UInt8" + ")" * depth
+
+        proof = ("theorem proof : True :=\n"
+                 + "".join(f"  have _{k} : Std.Format := repr ([] : {nest(100 + k)})\n" for k in range(3))
+                 + "  trivial")
+
+        def run(limit, *more):
+            option = f"set_option maxHeartbeats {limit} in\n" if limit is not None else ""
+            return batch([request("proof", option + proof)], "--mode", "pool", "--jobs", "1", "--spares", "0", *more,
+                         env={"LEANER_ROW_HEARTBEATS": "1"})[0]
+
+        shared, alone = run(None), run(None, "--no-shared-instances")
+        self.assertTrue(shared["ok"] and alone["ok"], (shared, alone))
+        # Far below half the default limit: elaborated once.
+        self.assertNotIn("hb_rechecked", shared)
+        self.assertLess(shared["hb"], alone["hb"] * 95 // 100, (shared, alone))
+        limit = alone["hb"] * 85 // 100_000
+        tight, tight_alone = run(limit), run(limit, "--no-shared-instances")
+        self.assertFalse(tight_alone["ok"], tight_alone)
+        self.assertTrue(any("maximum number of heartbeats" in e for e in tight_alone["errors"]), tight_alone)
+        self.assertFalse(tight["ok"], (limit, tight))
+        self.assertTrue(any("maximum number of heartbeats" in e for e in tight["errors"]), tight)
+        self.assertIs(tight.get("hb_rechecked"), True, tight)
+        # Under half the limit, the charges decide nothing: elaborated once, accepted.
+        loose = run(alone["hb"] * 3 // 1000)
+        self.assertTrue(loose["ok"], loose)
+        self.assertNotIn("hb_rechecked", loose)
 
     def test_a_second_elaboration_is_counted_as_a_first_one_without_sharing(self):
         # The second elaboration of a candidate rejected only because of recorded charges (see the test above) ran

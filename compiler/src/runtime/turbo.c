@@ -43,7 +43,9 @@ LEAN_EXPORT uint64_t lean_turbo_tactic_base(void) { return 0; }
 LEAN_EXPORT lean_obj_res lean_turbo_set_tactic_base(uint64_t n) { (void)n; return lean_box(0); }
 LEAN_EXPORT uint8_t lean_turbo_set_charge_log(uint8_t on) { (void)on; return 0; }
 LEAN_EXPORT lean_obj_res lean_turbo_note_charge(uint64_t at, uint64_t amount) { (void)at; (void)amount; return lean_box(0); }
+LEAN_EXPORT lean_obj_res lean_turbo_note_memo_charge(uint64_t at, uint64_t amount) { (void)at; (void)amount; return lean_box(0); }
 LEAN_EXPORT lean_obj_res lean_turbo_note_overflow(uint64_t init, uint64_t now, uint64_t max) { (void)init; (void)now; (void)max; return lean_box(0); }
+LEAN_EXPORT lean_obj_res lean_turbo_note_near(uint64_t init) { (void)init; return lean_box(0); }
 LEAN_EXPORT uint8_t lean_turbo_overflow_noted(void) { return 0; }
 LEAN_EXPORT lean_obj_res lean_turbo_set_overflow_noted(uint8_t on) { (void)on; return lean_box(0); }
 LEAN_EXPORT uint64_t lean_turbo_charged_since(uint64_t init) { (void)init; return 0; }
@@ -831,6 +833,19 @@ static _Atomic uint64_t g_turbo_last_owner = 0;
 static _Thread_local uint64_t g_turbo_log_owner = 0;
 static _Thread_local int g_turbo_log_slot = -1;
 static _Thread_local uint64_t g_turbo_task_owner = 0;
+/* The largest count at which this thread made a charge that the checker's second elaboration does not make, plus one
+   (0: none yet), kept whether its log is on or off, and when it is full: such a charge was made in the scope that began
+   at the count `init` if it is above `init` (`lean_turbo_note_near`, B371), as `lean_turbo_note_overflow` takes a
+   charge to be made in a scope if its count is not below the scope's start. Every charge through `Lean.Turbo.charge`
+   counts (a shared answer, a reused snapshot, a stuck problem skipped, and the rewrite and `solve_by_elim` memos'
+   repeats); the answers of the memos in `library/used_constants.cpp` (`lean_turbo_note_memo_charge`) do not: the
+   second elaboration, and plain `lean`, take them too. A count set back (`IO.setNumHeartbeats`, as Leaner does after
+   work Lean does not do) can leave it above a later scope's start: more re-elaboration, never less. */
+static _Thread_local uint64_t g_turbo_last_charge = 0;
+/* The owner and scope that `lean_turbo_note_near` last noted a passed half for in this thread while its log was off, so
+   that the checks after it in that scope note nothing more. */
+static _Thread_local uint64_t g_turbo_near_owner = 0;
+static _Thread_local uint64_t g_turbo_near_init = 0;
 
 /* Whether, since this thread's log was last turned on, an overflow was noted that the work alone did not reach: in
    this thread, in a task its elaboration owns whose thread's log is off, or in a thread that runs no owned task. */
@@ -879,22 +894,22 @@ LEAN_EXPORT uint8_t lean_turbo_set_charge_log(uint8_t on) {
   return overflowed;
 }
 
-/* A charge of `amount` heartbeats, made when the thread's count was `at`. */
-LEAN_EXPORT lean_obj_res lean_turbo_note_charge(uint64_t at, uint64_t amount) {
-  if (!g_turbo_charge_on || g_turbo_charge_full || amount == 0) return lean_box(0);
+/* Logs a charge of `amount` heartbeats, made when the thread's count was `at`, if the log is on. */
+static void lean_turbo_log_charge(uint64_t at, uint64_t amount) {
+  if (!g_turbo_charge_on || g_turbo_charge_full || amount == 0) return;
   if (g_turbo_charges_n > 0) {
     lean_turbo_charge_entry * entry = &g_turbo_charges[g_turbo_charges_n - 1];
     if (at >= entry->last && at - entry->first <= LEAN_TURBO_CHARGE_SPAN) {
       entry->last = at;
       entry->amount += amount;
-      return lean_box(0);
+      return;
     }
   }
   if (g_turbo_charges_n == g_turbo_charges_cap) {
     size_t cap = g_turbo_charges_cap == 0 ? 256 : 2 * g_turbo_charges_cap;
     lean_turbo_charge_entry * grown = cap <= LEAN_TURBO_CHARGE_LOG_MAX
       ? (lean_turbo_charge_entry *)realloc(g_turbo_charges, cap * sizeof(lean_turbo_charge_entry)) : NULL;
-    if (grown == NULL) { g_turbo_charge_full = 1; return lean_box(0); }
+    if (grown == NULL) { g_turbo_charge_full = 1; return; }
     g_turbo_charges = grown;
     g_turbo_charges_cap = cap;
   }
@@ -902,7 +917,38 @@ LEAN_EXPORT lean_obj_res lean_turbo_note_charge(uint64_t at, uint64_t amount) {
   g_turbo_charges[g_turbo_charges_n].last = at;
   g_turbo_charges[g_turbo_charges_n].amount = amount;
   g_turbo_charges_n++;
+}
+
+/* A charge of `amount` heartbeats through `Lean.Turbo.charge`, made when the thread's count was `at`. */
+LEAN_EXPORT lean_obj_res lean_turbo_note_charge(uint64_t at, uint64_t amount) {
+  if (amount != 0 && at + 1 > g_turbo_last_charge) g_turbo_last_charge = at + 1;
+  lean_turbo_log_charge(at, amount);
   return lean_box(0);
+}
+
+/* A memo's answer charged `amount` heartbeats at the count `at` (`library/used_constants.cpp`): logged as any charge,
+   for an overflow (`lean_turbo_note_overflow`), but no count past half a limit is noted for it
+   (`lean_turbo_note_near`): the checker's second elaboration takes the memos' answers too, as plain `lean` does, so it
+   would be charged the same. */
+LEAN_EXPORT lean_obj_res lean_turbo_note_memo_charge(uint64_t at, uint64_t amount) {
+  lean_turbo_log_charge(at, amount);
+  return lean_box(0);
+}
+
+/* Notes an overflow, noted in a thread whose log is off, for `owner` (not 0), the elaboration that owns the task the
+   thread runs: in its slot, and for every elaboration that found no free slot. */
+static void lean_turbo_note_for_owner(uint64_t owner) {
+  atomic_fetch_add(&g_turbo_unlogged_overflows, 1);
+  for (int i = 0; i < LEAN_TURBO_OWNER_SLOTS; i++)
+    if (atomic_load(&g_turbo_owner_slots[i].owner) == owner) {
+      /* Owner numbers only grow, and a slot's later owners have larger ones (an owner draws its number once it holds
+         its slot, `lean_turbo_set_charge_log`): a store by a task of an earlier owner, which read the slot as its
+         owner's before that one's log was turned off and the slot claimed again, must not erase the overflow of the
+         slot's present owner (review-c31 E3, B305), so only a larger number is stored. */
+      uint64_t noted = atomic_load(&g_turbo_owner_slots[i].overflowed);
+      while (noted < owner && !atomic_compare_exchange_weak(&g_turbo_owner_slots[i].overflowed, &noted, owner)) {}
+      break;
+    }
 }
 
 /* A heartbeat limit `max` overflowed at count `now`, in a scope that began at count `init`: noted if the heartbeats
@@ -911,21 +957,12 @@ LEAN_EXPORT lean_obj_res lean_turbo_note_charge(uint64_t at, uint64_t amount) {
 LEAN_EXPORT lean_obj_res lean_turbo_note_overflow(uint64_t init, uint64_t now, uint64_t max) {
   if (!g_turbo_charge_on) {
     uint64_t owner = g_turbo_task_owner;
-    atomic_fetch_add(&g_turbo_unlogged_overflows, 1);
     if (owner == 0) {
+      atomic_fetch_add(&g_turbo_unlogged_overflows, 1);
       atomic_fetch_add(&g_turbo_unowned_overflows, 1);
       return lean_box(0);
     }
-    for (int i = 0; i < LEAN_TURBO_OWNER_SLOTS; i++)
-      if (atomic_load(&g_turbo_owner_slots[i].owner) == owner) {
-        /* Owner numbers only grow, and a slot's later owners have larger ones (an owner draws its number once it holds
-           its slot, `lean_turbo_set_charge_log`): a store by a task of an earlier owner, which read the slot as its
-           owner's before that one's log was turned off and the slot claimed again, must not erase the overflow of the
-           slot's present owner (review-c31 E3, B305), so only a larger number is stored. */
-        uint64_t noted = atomic_load(&g_turbo_owner_slots[i].overflowed);
-        while (noted < owner && !atomic_compare_exchange_weak(&g_turbo_owner_slots[i].overflowed, &noted, owner)) {}
-        break;
-      }
+    lean_turbo_note_for_owner(owner);
     return lean_box(0);
   }
   uint64_t charged = 0;
@@ -934,6 +971,34 @@ LEAN_EXPORT lean_obj_res lean_turbo_note_overflow(uint64_t init, uint64_t now, u
   uint64_t spent = now > init ? now - init : 0;
   uint64_t work = spent > charged ? spent - charged : 0;
   if (g_turbo_charge_full || work <= max) g_turbo_charge_overflow = 1;
+  return lean_box(0);
+}
+
+/* The count passed half the elaborator's heartbeat limit (`maxHeartbeats`, `checkMaxHeartbeatsCore`; a typeclass
+   search's own limit is not watched so, see docs/performance.md), in a scope that began at the count `init` (B371). A
+   recorded charge can stand for less work than doing it here takes: a shared answer is charged what its search cost
+   where it was found, which can be less than deriving it again here costs (B368's census of the 10k: counts down to 55
+   % of the work). So a count that stays within a limit, with charges, can be one whose work overflows it, and an
+   acceptance by the checker one that Lean, doing the work, does not make. If a charge that the second elaboration does
+   not make (`g_turbo_last_charge`: not a memo's answer, which that elaboration takes too) was made in this thread since
+   `init`, this is noted as an overflow that the work alone did not reach (`lean_turbo_note_overflow`): the checker then
+   elaborates the candidate again, doing the work, and that elaboration decides. A count past half its limit with
+   charges thus decides nothing alone: charges would have to stand for less than half their work to hide an overflow. In
+   a thread whose log is off it is noted for the elaboration that owns the task the thread runs, once per scope; in one
+   that runs no owned task, for none (an overflow there counts for every elaboration that logs, B303; a passed half,
+   which every elaboration that logs no charges, such as plain `lean`'s, meets with charges of its own memos, would then
+   make every other check of a multi-threaded process elaborate twice). */
+LEAN_EXPORT lean_obj_res lean_turbo_note_near(uint64_t init) {
+  if (g_turbo_last_charge <= init) return lean_box(0);
+  if (g_turbo_charge_on) {
+    g_turbo_charge_overflow = 1;
+    return lean_box(0);
+  }
+  uint64_t owner = g_turbo_task_owner;
+  if (owner == 0 || (owner == g_turbo_near_owner && init == g_turbo_near_init)) return lean_box(0);
+  g_turbo_near_owner = owner;
+  g_turbo_near_init = init;
+  lean_turbo_note_for_owner(owner);
   return lean_box(0);
 }
 

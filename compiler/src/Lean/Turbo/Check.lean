@@ -770,10 +770,12 @@ private def againBound? : IO (Option UInt64) := do
 elaborated again. A recorded charge (`Lean.Turbo.charge`: a shared answer charged what its search cost where it was
 found, a reused snapshot what its elaboration cost, a stuck instance problem skipped what its last attempt cost) stands
 for work the elaboration does not do here, and can be more than doing it would cost: `lean` checks a definitional
-equality again with its caches warm. An elaboration that overflowed a heartbeat limit only because of such charges,
-one its own work does not reach (`Lean.Turbo.noteOverflow`), or any overflow in a thread whose log of charges is off,
-such as a theorem's proof that `Elab.async` sends to another thread in a process that is not single-threaded, whose
-charges are not logged (B286), is made again doing that work, with `elaborate true` in
+equality again with its caches warm, or less (a subproblem that an earlier search derived is charged what deriving it
+cost there, where `lean` derives it again with more of its caches grown). An elaboration that overflowed a heartbeat
+limit only because of such charges, one its own work does not reach (`Lean.Turbo.noteOverflow`), whose count passed half
+its `maxHeartbeats` while such charges stood (`Lean.Turbo.noteNear`, B371), or any overflow in a thread whose log of
+charges is off, such as a theorem's proof that `Elab.async` sends to another thread in a process that is not
+single-threaded, whose charges are not logged (B286), is made again doing that work, with `elaborate true` in
 `withoutSharedScope cs` (without the shared scope and the stuck memo; the caller gives it an empty store of candidate
 snapshots, so that it reuses no other candidate's elaboration and makes its snapshots as a first elaboration does),
 and that one decides. That holds for an accepted elaboration too: an overflow that `first`, `try` or

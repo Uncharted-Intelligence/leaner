@@ -165,6 +165,13 @@ accepted was up to 10 below (up to 9%) the least that
 text in a file `A.lean`, and on 155 generated proofs of `decide +kernel`, `rfl`,
 `omega` and `simp` steps, up to 24 below (up to 11%), the most for `omega` over
 long sums; it never needed more than `lean`. Every such judgment holds too.
+With shared instances, a candidate is also charged for work it takes from
+elsewhere, which can be more or less than doing it would cost; one whose count
+overflows a limit only through such charges, or passes half its `maxHeartbeats`
+while they stand, is elaborated again doing the work, and that elaboration
+decides ([performance](performance.md#repeated-work)); a typeclass search's own
+limit is not watched so, and with shared answers can be met later than in
+`lean`.
 
 The engine writes exactly one verdict per request, also when a candidate
 crashes or hangs the worker that checks it: that request fails, and a spare takes

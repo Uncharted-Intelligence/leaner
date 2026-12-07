@@ -220,8 +220,10 @@ Recorded charges: heartbeats added for work the elaboration did not do, such as 
 what its search cost where it was found, or a reused snapshot what its elaboration cost. A charge stands for that
 work measured where it was done, which can be more than doing it here costs (`lean` checks a definitional equality
 again with its caches warm). While the checker elaborates a candidate, the runtime keeps the charges (`setChargeLog`),
-and an overflow of a heartbeat limit that the work alone does not reach is noted (`noteOverflow`), so that the checker
-elaborates the candidate again, doing the work (`Lean.Turbo.check`). Plain `lean` never turns the log on.
+and an overflow of a heartbeat limit that the work alone does not reach is noted (`noteOverflow`), as is a count past
+half the elaborator's limit while charges stand (`noteNear`), since a charge can also be less than doing the work here
+costs, so that the checker elaborates the candidate again, doing the work (`Lean.Turbo.check`). Plain `lean` never
+turns the log on.
 -/
 
 /-- Turns this thread's log of recorded charges on (empty) or off. Returns whether, since it was turned on, a heartbeat
@@ -230,6 +232,7 @@ limit overflowed that the work alone does not reach. -/
 /-- Logs a charge of the given heartbeats (second), made when the thread's count was the first. -/
 @[extern "lean_turbo_note_charge"] opaque noteCharge : UInt64 → UInt64 → BaseIO Unit
 @[extern "lean_turbo_note_overflow"] opaque noteOverflowAt : UInt64 → UInt64 → UInt64 → BaseIO Unit
+@[extern "lean_turbo_note_near"] opaque noteNearAt : UInt64 → BaseIO Unit
 
 /-- Charges `heartbeats` for work done elsewhere, as `IO.addHeartbeats` does, and logs the charge if the log is on. -/
 def charge (heartbeats : Nat) : BaseIO Unit := do
@@ -242,6 +245,14 @@ the count `init`, when the work alone (the heartbeats since `init` without the c
 `max`. -/
 def noteOverflow (init now max : Nat) : BaseIO Unit :=
   noteOverflowAt init.toUInt64 now.toUInt64 max.toUInt64
+
+/-- Notes, as `noteOverflow` notes an overflow that the work alone does not reach, that the count passed half the
+elaborator's heartbeat limit (`maxHeartbeats`), in the scope that began at the count `init`, when a charge was made
+since then: a charge can stand for less work than doing it here takes, so the checker elaborates the candidate again
+doing the work, and that elaboration decides (B371). A typeclass search's own limit is not watched so (see
+`docs/performance.md`). -/
+def noteNear (init : Nat) : BaseIO Unit :=
+  noteNearAt init.toUInt64
 end Turbo
 register_builtin_option diagnostics : Bool := {
   defValue := false
@@ -742,6 +753,9 @@ def checkMaxHeartbeatsCore (moduleName : String) (optionName : Name) (max : Nat)
       -- Leaner: whether recorded charges alone made the limit overflow, for the checker (`Turbo.noteOverflow`).
       Turbo.noteOverflow (← read).initHeartbeats numHeartbeats max
       throwMaxHeartbeat (.mkSimple moduleName) optionName max
+    else if 2 * (numHeartbeats - (← read).initHeartbeats) > max && optionName == `maxHeartbeats then
+      -- Leaner: past half the elaborator's limit, whether recorded charges stand, for the checker (`Turbo.noteNear`).
+      Turbo.noteNear (← read).initHeartbeats
 
 def checkMaxHeartbeats (moduleName : String) : CoreM Unit := do
   checkMaxHeartbeatsCore moduleName `maxHeartbeats (← read).maxHeartbeats

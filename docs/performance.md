@@ -167,7 +167,26 @@ own limit, whose overflow is an ordinary error) changes what the candidate does
 next. A limit is checked soon after the count passes it, so an overflow after
 any recorded charge (with `--no-shared-instances` too: a reused snapshot or a
 skipped stuck problem is charged) is in practice elaborated twice, the second
-time at the cost of doing the work. That second elaboration must end before the
+time at the cost of doing the work. A charge can also be less than doing the work
+would cost: a subproblem derived in an earlier search is charged what deriving it
+cost there, where Lean derives it again with more of its caches grown. On the
+10,000 Mathlib proofs at 12 jobs, nine counts in ten with shared instances were
+between the count without them and 8% above it, 707 were more than 10% above
+(the most, 5.9 times), and 16 were more than 10% below (the least, 55% of it); at
+`maxHeartbeats` 85% of their count without shared instances, the pool accepted 8
+of those 16, which `lean` rejects. So a candidate whose count passes half its
+`maxHeartbeats` while a recorded charge stands, one made since the command
+started that the second elaboration does not make (a shared answer, a reused
+step, a stuck problem skipped, so with `--no-shared-instances` too; not a memo's
+answer, which that elaboration takes as well), is elaborated again in the same
+way, and the second elaboration decides: the charges would have to stand for
+less than half their work to hide an overflow. A typeclass search's own limit
+(`synthInstance.maxHeartbeats`) is not watched so: at the default limits, seven
+of the 10,000 proofs had a search past half its limit with shared answers, each
+accepted without them as well, and elaborating those seven twice would add 2.6%
+to the time of all; so with shared instances a search can stay within its limit
+where `lean`'s, doing the work, runs out. At the default limits, none of the
+10,000 proofs is elaborated twice for this. That second elaboration must end before the
 request's deadline and the worker's `--timeout`, with a margin, and when it
 cannot, or the check is being stopped, the first elaboration's verdict is
 undecided, a rejection as an acceptance: the check answers a timeout, or

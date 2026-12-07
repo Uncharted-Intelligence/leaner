@@ -770,16 +770,17 @@ static bool g_unfoldable_memo_enabled = true;
 // one remembered, and a difference is written to the file.
 static char const * g_unfoldable_shadow = nullptr;
 
-extern "C" lean_obj_res lean_turbo_note_charge(uint64_t at, uint64_t amount);
+extern "C" lean_obj_res lean_turbo_note_memo_charge(uint64_t at, uint64_t amount);
 
 /* Charges `work` heartbeats for a step that a memo answered and `lean` takes again: what the step took when it was
    taken. As `Lean.Turbo.charge` (CoreM.lean), it is logged as a recorded charge, so that a heartbeat limit that only
-   recorded charges overflow makes the checker elaborate the candidate again, without the memos (`runtime/turbo.c`). */
+   recorded charges overflow makes the checker elaborate the candidate again (`runtime/turbo.c`); a count past half a
+   limit is not noted for it (`lean_turbo_note_memo_charge`), since that elaboration takes these memos' answers too. */
 static void charge_remembered(uint64_t work) {
     if (work == 0) return;
     uint64_t before = get_num_heartbeats();
     add_heartbeats(work);
-    lean_turbo_note_charge(before, work);
+    lean_turbo_note_memo_charge(before, work);
 }
 
 extern "C" LEAN_EXPORT obj_res lean_turbo_unfoldable_find(b_obj_arg n, b_obj_arg env, uint64_t setting) {
