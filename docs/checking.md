@@ -425,7 +425,9 @@ would end `lean`, ends the server at once, with exit status 70.
 a step that does not stop, costs the candidate and not the server's states.
 `--tactic-lanes N` (up to 4) runs the candidates of `apply_many` concurrently;
 more than one lane cannot be combined with `--isolate-tactics`. `drop` releases
-a state, `reset` all of them, and `stats` reports the server's counters.
+a state and `reset` all of them, with what the server keeps for them, such as
+the memos that setting `synthInstance.sharedScope` turns on; state ids are never
+reused. `stats` reports the server's counters.
 
 ## Other modes
 

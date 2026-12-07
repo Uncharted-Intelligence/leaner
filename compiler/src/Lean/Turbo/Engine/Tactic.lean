@@ -1007,13 +1007,36 @@ private def preparePolicyTactic (ps : ProofState) (src : String) :
 
 private def badState : String := "`state` must be the state id an earlier response returned"
 
+/-- The states a server holds, by id: the state with id `base + i` is `slots[i]`, `none` once dropped. Ids are never
+reused. `reset` drops every state, so it moves `base` past the ids handed out and empties `slots`: a server that
+resets between searches keeps no slot for each state it ever made. -/
+structure StateTable where
+  base : Nat := 0
+  slots : Array (Option ProofState) := #[]
+
+/-- The state with id `sid`, unless it was never made or has been dropped. -/
+def StateTable.get? (t : StateTable) (sid : Nat) : Option ProofState :=
+  if sid < t.base then none else t.slots[sid - t.base]?.join
+
+/-- What the server's thread keeps of a session's proofs beyond their states, released when `reset` drops the
+states: the memos that runs with `synthInstance.sharedScope` set fill, which the checker releases after each
+request (`Meta.releaseDefEqFailures`), what the shared scope's code found for those runs
+(`Meta.releaseRunState`), and the last opening captured. They hold the metavariable contexts and environments
+of the dropped states, which no later request can reach: a client that sets the option in its preambles grew
+by about 0.36 MB a session, though every session repeated an earlier one. The memos of lanes die with their
+threads, which end with each `apply_many`. -/
+private def releaseSession : IO Unit := do
+  discard Meta.releaseDefEqFailures
+  Meta.releaseRunState
+  capturedState.set none
+
 /-- The proof state a request names. `state` has no default: a request built wrong must fail, not be answered
 against the first proof opened. -/
-private def requestedState (states : IO.Ref (Array (Option ProofState))) (j : Json) :
+private def requestedState (states : IO.Ref StateTable) (j : Json) :
     IO (Except String ProofState) := do
   match j.getObjValAs? Nat "state" with
   | .error _ => return .error badState
-  | .ok sid => match (← states.get)[sid]?.join with
+  | .ok sid => match (← states.get).get? sid with
     | some ps => return .ok ps
     | none => return .error s!"no such state: {sid}"
 
@@ -1026,7 +1049,7 @@ private def refusalJson (id : String) (r : Policy.Refusal) : Json :=
 a search driver holding a stale handle should get an error line, not a dead server. -/
 def handle (warm : Command.State) (fresh : Fresh) (wd : Watchdog)
     (defaultTimeoutMs : Nat) (isolateTactics : Bool) (scratch : String)
-    (states : IO.Ref (Array (Option ProofState))) (line : String)
+    (states : IO.Ref StateTable) (line : String)
     (laneWatchdogs : Array Watchdog := #[]) (strict : Bool := false) : IO Json := do
   match parseJson line with
   | .error e => return errJson "parse-error" e
@@ -1037,7 +1060,7 @@ def handle (warm : Command.State) (fresh : Fresh) (wd : Watchdog)
     let alloc (ps : ProofState) : IO Nat := do
       -- Taking the ref's value lets push reuse its backing storage. A get/set
       -- pair retains the old array and copies all previously allocated slots.
-      states.modifyGet fun arr => (arr.size, arr.push (some ps))
+      states.modifyGet fun ⟨base, slots⟩ => (base + slots.size, ⟨base, slots.push (some ps)⟩)
     -- A request may set its own wall-clock cap; `0` disarms, an absent field
     -- inherits `--timeout`. Same shape as `heartbeats`, and for the same
     -- reason: a search tightens a step without restarting the server.
@@ -1184,16 +1207,18 @@ def handle (warm : Command.State) (fresh : Fresh) (wd : Watchdog)
     | "drop" =>
       let .ok sid := j.getObjValAs? Nat "state" | return errJson id badState
       -- Keep ids stable: a dropped slot is never reused for another state.
-      states.modify fun arr => if sid < arr.size then arr.set! sid none else arr
+      states.modify fun ⟨base, slots⟩ =>
+        if base ≤ sid && sid - base < slots.size then ⟨base, slots.set! (sid - base) none⟩ else ⟨base, slots⟩
       return Json.mkObj [("id", Json.str id), ("ok", Json.bool true)]
     | "reset" =>
-      states.modify (·.map fun _ => none)
+      states.modify fun ⟨base, slots⟩ => ⟨base + slots.size, #[]⟩
+      releaseSession
       return Json.mkObj [("id", Json.str id), ("ok", Json.bool true)]
     | "stats" =>
-      let arr ← states.get
-      let live := arr.foldl (fun acc o => if o.isSome then acc + 1 else acc) 0
+      let t ← states.get
+      let live := t.slots.foldl (fun acc o => if o.isSome then acc + 1 else acc) 0
       return Json.mkObj [("id", Json.str id), ("ok", Json.bool true),
-                         ("allocated", jnat arr.size), ("live", jnat live)]
+                         ("allocated", jnat (t.base + t.slots.size)), ("live", jnat live)]
     | _ => return errJson id s!"unknown op '{op}'"
 
 /-- Read requests until stdin closes, answering each immediately.
@@ -1211,7 +1236,7 @@ partial def serverLoop (warm : Command.State) (timeoutMs : Nat := 0)
     (tacticLanes : Nat := 1) (strict : Bool := false) : IO Unit := do
   let stdin ← IO.getStdin
   let stdout ← IO.getStdout
-  let states ← IO.mkRef (#[] : Array (Option ProofState))
+  let states ← IO.mkRef ({} : StateTable)
   let fresh : Fresh ← IO.mkRef (warm.ngen, warm.nextMacroScope)
   let wd ← Watchdog.new
   -- `.dedicated`: it spends its life asleep, and a default-priority task would

@@ -514,4 +514,15 @@ def sharedSupportIn? (env : Environment) (seeds : Array FVarId) :
   unless entry.constants?.any (·.2) do return none
   return some (entry.support, entry.decls)
 
+/-- Forgets what runs found beyond the answers of registered scopes: the supports of their free variables, which hold
+their local and metavariable contexts and environments (`sharedSupportRef`), the variants of scopes for the states of
+their environments, which hold those environments (`sharedScopeVariantsRef`), and the declarations instantiated in the
+last metavariable context (`instantiatedDeclsRef`). A server whose session ends with its states, such as the tactic
+server's `reset`, calls it, so that these do not keep what no later request can reach; a later run finds none of
+them, as after the 1,024th support or the 32nd variant. -/
+def releaseRunState : BaseIO Unit := do
+  sharedSupportRef.set {}
+  sharedScopeVariantsRef.set {}
+  instantiatedDeclsRef.set none
+
 end Lean.Meta
