@@ -175,9 +175,10 @@ def defaultImports : String := "Mathlib,Lean.Turbo.Engine.Capture"
 abbrev Fresh := IO.Ref (NameGenerator × Nat)
 
 /-- What the watchdog is watching: the cooperative and hard deadlines in
-monotonic ms, plus the token to trip at the first one. Named so `none` never
-needs annotating at a use site. -/
-private abbrev Deadline := Option (Nat × Nat × IO.CancelToken)
+monotonic ms, the token to trip at the first one, and the id of the request the
+step serves with the step's budget in ms, for the answer the server gives as it
+exits. Named so `none` never needs annotating at a use site. -/
+private abbrev Deadline := Option (Nat × Nat × IO.CancelToken × String × Nat)
 
 /-- Exit status used when a tactic ignores cooperative cancellation. 124 is the
 conventional timeout status, and lets clients distinguish this deliberate
@@ -208,6 +209,13 @@ unwound. If it is still running after a short grace period, the watchdog exits
 with status 124. The clients already restart on EOF and invalidate process-local
 state handles; this bounds the wall-clock timeout instead of hanging forever.
 
+Before it exits, the watchdog answers the request whose step will not stop, with
+an error that says so and `"exit": 124`, and writes the reason to standard
+error: a client then learns from the server, not from a closed pipe alone, which
+request took it down. The main thread is inside that request's step and writes
+nothing meanwhile; a step that ends now finds the deadline cell held and never
+writes its own answer.
+
 Heartbeats cannot do this job: they count elaboration work, not seconds, so the
 same budget is a different amount of time on different goals.
 
@@ -219,9 +227,27 @@ structure Watchdog where
   when no step is in flight. -/
   private cell : Lean.Turbo.Engine.Mutex Deadline
   private stop : Lean.Turbo.Engine.Mutex Bool
+  /-- The protocol's output and the server's log, as the thread that made the watchdog had them: a request's
+  own streams are the candidate's (`withCandidateStreams`), never these. -/
+  private out : IO.FS.Stream
+  private err : IO.FS.Stream
 
 def Watchdog.new : IO Watchdog :=
-  return { cell := ← Lean.Turbo.Engine.Mutex.new none, stop := ← Lean.Turbo.Engine.Mutex.new false }
+  return { cell := ← Lean.Turbo.Engine.Mutex.new none, stop := ← Lean.Turbo.Engine.Mutex.new false,
+           out := ← IO.getStdout, err := ← IO.getStderr }
+
+/-- The answer to request `id`, whose step is still running `hardTimeoutGraceMs` after its deadline of `ms`, and
+the reason on standard error; the server exits next. -/
+private def Watchdog.lastWords (w : Watchdog) (id : String) (ms : Nat) : IO Unit := do
+  let why := s!"tactic exceeded its {ms} ms deadline and did not stop within {hardTimeoutGraceMs} ms; \
+    the server exits with status {hardTimeoutExitCode}, and its proof states with it"
+  try
+    w.err.putStrLn s!"[leaner] request {id}: {why}"
+    w.err.flush
+    w.out.putStrLn (Json.mkObj [("id", Json.str id), ("ok", Json.bool false), ("error", Json.str why),
+      ("exit", Json.num (JsonNumber.fromNat hardTimeoutExitCode.toNat))]).compress
+    w.out.flush
+  catch _ => pure ()
 
 /-- Poll until stopped. 20 ms granularity: fine against timeouts written in
 seconds, and cheap enough to ignore.
@@ -237,8 +263,9 @@ def Watchdog.run (w : Watchdog) : IO Unit := do
     let tick : IO Unit := w.cell.atomically do
       match ← (get : Lean.Turbo.Engine.AtomicT Deadline IO Deadline) with
       | none => pure ()
-      | some (softDeadline, hardDeadline, tk) =>
+      | some (softDeadline, hardDeadline, tk, id, ms) =>
         if now ≥ hardDeadline then
+          w.lastWords id ms
           exitNow hardTimeoutExitCode
         else if now ≥ softDeadline then
           tk.set
@@ -247,8 +274,8 @@ def Watchdog.run (w : Watchdog) : IO Unit := do
 def Watchdog.shutdown (w : Watchdog) : IO Unit :=
   w.stop.atomically (set true : Lean.Turbo.Engine.AtomicT Bool IO Unit)
 
-/-- Arm the deadline and hand back the token to elaborate under. `0` disarms. -/
-def Watchdog.arm (w : Watchdog) (ms : Nat) : IO (Option IO.CancelToken) := do
+/-- Arm the deadline of a step of request `id` and hand back the token to elaborate under. `0` disarms. -/
+def Watchdog.arm (w : Watchdog) (ms : Nat) (id : String := "?") : IO (Option IO.CancelToken) := do
   let clear : IO Unit :=
     w.cell.atomically (set (none : Deadline) : Lean.Turbo.Engine.AtomicT Deadline IO Unit)
   if ms == 0 then
@@ -257,7 +284,7 @@ def Watchdog.arm (w : Watchdog) (ms : Nat) : IO (Option IO.CancelToken) := do
   let tk ← IO.CancelToken.new
   let now ← IO.monoMsNow
   w.cell.atomically
-    (set (some (now + ms, now + ms + hardTimeoutGraceMs, tk) : Deadline) :
+    (set (some (now + ms, now + ms + hardTimeoutGraceMs, tk, id, ms) : Deadline) :
       Lean.Turbo.Engine.AtomicT Deadline IO Unit)
   return some tk
 
@@ -543,7 +570,9 @@ the declaration was written as, and the universe parameters are collected from t
 result rather than assumed empty, since a proof about a polymorphic type mentions them.
 
 Errors are reported as one line without the kernel's own text; the batch checker
-prints the detail when a proof needs diagnosing. -/
+prints the detail when a proof needs diagnosing. The step's cancellation token stops the kernel, as it stops the
+tactic: without it a long check of a finished proof ran on past the step's deadline, and the watchdog ended the
+server with every state it held. -/
 private def kernelAccepts (m : MVarId) (proof : Expr) (kenv : Environment) :
     TermElabM (Except String Unit) :=
   m.withContext do
@@ -551,8 +580,9 @@ private def kernelAccepts (m : MVarId) (proof : Expr) (kenv : Environment) :
       let (type, value) ← closeTheorem m proof
       let us := (collectLevelParams (collectLevelParams {} type) value).params
       let decl : Declaration := .thmDecl { name := `_leaner_kernel_check, levelParams := us.toList, type, value }
-      match kernelAdd kenv decl with
+      match kernelAdd kenv decl (← readThe Core.Context).cancelTk? with
       | .ok _    => return .ok ()
+      | .error .interrupted => return .error "the kernel's check of the finished term was interrupted"
       | .error _ => return .error "the kernel rejected the finished term as a proof of the goal"
     catch e =>
       return .error s!"could not hand the finished term to the kernel: {← e.toMessageData.toString}"
@@ -576,10 +606,11 @@ private def finishedTerms (root : List MVarId) :
 
 /-- Why the kernel refuses the finished proof, if it does. Every declaration added since `since`
 is replayed first, in dependency order, and the root terms are then checked in the environment
-that replay built, so a term naming an auxiliary lemma no longer vouches for the lemma. -/
+that replay built, so a term naming an auxiliary lemma no longer vouches for the lemma. The step's
+cancellation token stops the replay too (see `kernelAccepts`). -/
 private def kernelRefusal (terms : Array (MVarId × Expr)) (since : Environment) (rl : Bool) :
     TermElabM (Option String) := do
-  match ← replayAdded since (← getEnv) rl with
+  match ← replayAdded since (← getEnv) rl (← readThe Core.Context).cancelTk? with
   | .error e => return some s!"kernel re-check: {e}"
   | .ok kenv =>
     for (m, e) in terms do
@@ -874,7 +905,7 @@ Each distinct candidate gets a deterministic, disjoint child generator before
 work is scheduled, so task completion order cannot change state handles/names. -/
 private def stepCandidates (warm : Command.State) (fresh : Fresh) (ps : ProofState)
     (tactics : Array String) (hb timeoutMs : Nat) (watchdogs : Array Watchdog)
-    (prepared : Array (Option PreparedTactic)) :
+    (prepared : Array (Option PreparedTactic)) (id : String := "?") :
     IO (Array CandidateOutcome) := do
   let (ngen, scope) ← fresh.get
   let mut parent := ngen
@@ -898,7 +929,7 @@ private def stepCandidates (warm : Command.State) (fresh : Fresh) (ps : ProofSta
         let some (child, pfx) := children[i]?
           | throw (IO.userError "candidate generator missing")
         let ts ← IO.monoMsNow
-        let token ← wd.arm timeoutMs
+        let token ← wd.arm timeoutMs id
         let stepped ← try
             -- Auxiliary declarations, `native_decide`'s included, get the candidate's own prefix.
             stepTacticCore { warm with auxDeclNGen := Lean.DeclNameGenerator.ofPrefix pfx } child ps tactics[i]! hb token (prepared.getD i none)
@@ -1023,7 +1054,7 @@ def handle (warm : Command.State) (fresh : Fresh) (wd : Watchdog)
       Lean.Turbo.ensureSearchIndexes warm.env tac (step := true)
       if isolateTactics then
         return ← isolatedStep warm fresh ps tac hb timeoutMs scratch prepared?
-      let tk? ← wd.arm timeoutMs
+      let tk? ← wd.arm timeoutMs id
       let r ← stepTacticCore warm fresh ps tac hb tk? prepared?
       wd.disarm
       match tk? with
@@ -1094,7 +1125,7 @@ def handle (warm : Command.State) (fresh : Fresh) (wd : Watchdog)
           pure (#[] : Array (Except String Unit))
         let ran ← if laneWatchdogs.size > 1 && toRun.size > 1 &&
             canUseLanes ps toRun prepared then
-          stepCandidates warm fresh ps toRun hb timeoutMs laneWatchdogs prepared
+          stepCandidates warm fresh ps toRun hb timeoutMs laneWatchdogs prepared id
         else do
           let mut outcomes : Array CandidateOutcome := #[]
           for i in [0:toRun.size] do

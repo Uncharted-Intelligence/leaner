@@ -2446,6 +2446,49 @@ class SpeedFeatures(unittest.TestCase):
             self.assertTrue(all(not x["ok"] for x in r["results"]), r)
             self.assertTrue(p.call(op="apply", state=root["state"], tactic="trivial")["proved"])
 
+    def test_the_kernel_check_of_a_finished_proof_stops_at_the_step_deadline(self):
+        # A tactic can finish in time and leave the kernel a long check of the proof it finished: here `decide +kernel`
+        # under `debug.skipKernelTC`, whose sum of 200,000 numbers the kernel evaluates when the step is judged (4.5 s on
+        # an M5 Max). That check had no cancellation token, so it ran on past the step's deadline, and the watchdog ended
+        # the server, with every state it held, with status 124. It now stops at the deadline, the step fails, and the
+        # server goes on, with one lane or two.
+        slow = "set_option debug.skipKernelTC true in decide +kernel"
+        for lanes in ("1", "2"):
+            with self.subTest(lanes=lanes), Server("--mode", "tactic", "--tactic-lanes", lanes) as p:
+                root = p.call(op="init", decl="theorem summed : (List.range 200000).foldl (· + ·) 0 = 19999900000 := by")
+                late = p.call(op="apply", state=root["state"], tactic=slow, timeout_ms=200)
+                self.assertEqual((late["ok"], "200 ms" in late.get("error", "")), (False, True), late)
+                many = p.call(op="apply_many", state=root["state"], tactics=[slow, "skip"], timeout_ms=200)
+                self.assertEqual([r["ok"] for r in many["results"]], [False, True], many)
+                self.assertIn("200 ms", many["results"][0]["error"], many)
+                self.assertTrue(p.call(op="apply", state=root["state"], tactic="skip")["ok"])
+
+    def test_a_step_that_never_stops_is_answered_before_the_server_exits(self):
+        # Some code never looks for an interruption: here `native_decide` runs a `partial def` that never ends (with
+        # Mathlib, `omega` and `aesop` on some goals, which Lean too runs for minutes). A second after the step's deadline
+        # the watchdog ends the server with status 124. It used to end it without a word, so that a client saw only a
+        # closed pipe; it now first answers the request with an error that says so and `"exit": 124`, and writes the
+        # reason to standard error, with one lane or two.
+        preamble = "partial def spin (n : Nat) : Bool := spin (n + 1)"
+        for lanes in ("1", "2"):
+            with self.subTest(lanes=lanes), tempfile.TemporaryDirectory(prefix="leaner-speed-") as scratch:
+                rows = [dict(id="init", op="init", preamble=preamble, decl="theorem t : spin 0 = true := by"),
+                        dict(id="stuck", op="apply_many", state=0, tactics=["native_decide", "skip"], timeout_ms=200),
+                        dict(id="after", op="apply", state=0, tactic="skip")]
+                try:
+                    done = subprocess.run([LEAN, "-j2", "--turbo", "--mode", "tactic", "--imports", "Lean",
+                                           "--tactic-lanes", lanes, "--scratch", scratch],
+                                          input="".join(json.dumps(r) + "\n" for r in rows), text=True,
+                                          capture_output=True, timeout=30, env={**os.environ, "LEAN_NUM_THREADS": "2"})
+                except subprocess.TimeoutExpired:
+                    self.fail("the server was still running after 30 s")
+                answers = [json.loads(line) for line in done.stdout.splitlines() if line.startswith("{")]
+                self.assertEqual([a["id"] for a in answers], ["init", "stuck"], done.stdout + done.stderr)
+                self.assertEqual((answers[1]["ok"], answers[1].get("exit")), (False, 124), answers[1])
+                self.assertIn("200 ms deadline", answers[1]["error"])
+                self.assertEqual(done.returncode, 124, done.stderr)
+                self.assertIn("[leaner] request stuck: tactic exceeded its 200 ms deadline", done.stderr)
+
     def test_tactic_init_opens_the_goal_of_the_theorem(self):
         # A whole proof may follow the statement; a `:=` inside it or inside the statement is not the theorem's.
         goal = "n : Nat\nh : n = 2\n⊢ n + 1 = 3"

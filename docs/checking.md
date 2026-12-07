@@ -411,12 +411,18 @@ term passed the kernel and its axioms satisfy the policy. Count `proved`, not
 reported as `proved` with `used_sorry: true`, as Lean compiles it with a warning;
 under `--strict` the step is refused.
 
-A step may carry its own `heartbeats` and `timeout_ms`. A step that does not stop
-within a second of its timeout ends the server with exit status 124, and its
-states are lost; the Python client restarts it. A step that throws an exception
-that no Lean code catches, one that would end `lean`, ends the server at once,
-with exit status 70. `--isolate-tactics` runs each candidate in a forked
-process, so that a crash costs the candidate and not the server's states.
+A step may carry its own `heartbeats` and `timeout_ms`. A step past its timeout
+is stopped where Lean looks for an interruption, as is the kernel's check of a
+proof the step finished, and answered with an error. A step that does not stop
+within a second of its timeout, in code that never looks (with Mathlib, `omega`
+and `aesop` run such loops on some goals, which Lean too runs for minutes
+whatever their heartbeats), ends the server with exit status 124. The server
+first answers the request with an error that says so and `"exit": 124`, and
+writes the reason to standard error; its states are lost, and the Python client
+restarts it. A step that throws an exception that no Lean code catches, one that
+would end `lean`, ends the server at once, with exit status 70.
+`--isolate-tactics` runs each candidate in a forked process, so that a crash, or
+a step that does not stop, costs the candidate and not the server's states.
 `--tactic-lanes N` (up to 4) runs the candidates of `apply_many` concurrently;
 more than one lane cannot be combined with `--isolate-tactics`. `drop` releases
 a state, `reset` all of them, and `stats` reports the server's counters.

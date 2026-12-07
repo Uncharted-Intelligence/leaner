@@ -976,10 +976,11 @@ private def limitsOf (opts : Options) : KernelLimits :=
 /-- Kernel-checks `d` onto `env` under `limits`, which `lean` gives the declaration, its heartbeats counted from 0 as in
 a task `lean` checks a theorem in (B330; `withFreshKernelHeartbeats`). A kernel check stopped by a cancellation or a
 deadline fails as `interruptedText`, which `markInterrupted` replaces by what stopped it: the kernel found nothing
-wrong with the declaration. -/
-private def kernelAdd (env : Environment) (d : Declaration) (limits := ownLimits) : Except String Environment :=
+wrong with the declaration. `cancelTk?` stops it too: the tactic server's step deadline (Engine/Tactic.lean). -/
+private def kernelAdd (env : Environment) (d : Declaration) (limits := ownLimits)
+    (cancelTk? : Option IO.CancelToken := none) : Except String Environment :=
   (withFreshKernelHeartbeats fun _ =>
-    env.addDeclCore limits.maxHeartbeats.toUSize limits.maxRecDepth.toUSize d none).mapError fun
+    env.addDeclCore limits.maxHeartbeats.toUSize limits.maxRecDepth.toUSize d cancelTk?).mapError fun
     | .interrupted => interruptedText
     | e => s!"kernel rejected `{d.getNames}`: {kernelErrorText e}"
 
@@ -1100,7 +1101,8 @@ constant of each name: an environment's, or an exported file's. An inductive blo
 constructors and recursors the kernel makes: they must be `find?`'s, as Lean's replay requires
 (`checkPostponedConstructors`, `checkPostponedRecursors`). -/
 private def replayFrom (base : Environment) (find? : Name → Option ConstantInfo) (names : Array Name) (rl := false)
-    (limits : Name → KernelLimits := fun _ => replayLimits) (blocks : NameSet := {}) : Except String Environment := do
+    (limits : Name → KernelLimits := fun _ => replayLimits) (blocks : NameSet := {})
+    (cancelTk? : Option IO.CancelToken := none) : Except String Environment := do
   -- With `--block-helpers`, a block proved apart is a theorem of its own (`blocks`): the kernel is given its proof
   -- where it is used (`inlineDecl`), and checks the theorem on its own too, without limits, as a constant (B342).
   let inline := names.any blocks.contains
@@ -1111,7 +1113,7 @@ private def replayFrom (base : Environment) (find? : Name → Option ConstantInf
     return (ci, first, if inline then inlineDecl blocks find? d else d)
   let env ← do
     -- Most proofs add one declaration and need no dependency graph.
-    if inputs.size ≤ 1 then inputs.foldlM (fun cur (_, first, d) => kernelAdd cur d (limits first)) base else
+    if inputs.size ≤ 1 then inputs.foldlM (fun cur (_, first, d) => kernelAdd cur d (limits first) cancelTk?) base else
     let mut position := Std.HashMap.emptyWithCapacity names.size
     for i in [:names.size] do position := position.insert names[i]! i
     let node ← inputs.mapM fun (ci, first, _) => match position[first]? with
@@ -1120,7 +1122,7 @@ private def replayFrom (base : Environment) (find? : Name → Option ConstantInf
     let mut index := Std.HashMap.emptyWithCapacity names.size
     for i in [:names.size] do index := index.insert names[i]! node[i]!
     let order ← replayOrder (inputs.map (·.1)) node index
-    order.foldlM (fun cur i => kernelAdd cur inputs[i]!.2.2 (limits inputs[i]!.2.1)) base
+    order.foldlM (fun cur i => kernelAdd cur inputs[i]!.2.2 (limits inputs[i]!.2.1) cancelTk?) base
   for (ci, _) in inputs do
     match ci, env.toKernelEnv.find? ci.name with
     | .ctorInfo c, some (.ctorInfo k) => unless c == k do throw s!"invalid constructor `{ci.name}`"
@@ -1140,8 +1142,9 @@ here before, and with them every candidate declaration their constructors and re
 (`addDeclCore 0 0`), so a declaration `lean`'s kernel rejects for its limits passed once an inductive type named it
 (B340). -/
 private def replayAllFrom (base : Environment) (find? : Name → Option ConstantInfo) (names : Array Name)
-    (rl := false) (limits : Name → KernelLimits := fun _ => replayLimits) (blocks : NameSet := {}) : IO Environment :=
-  IO.ofExcept <| replayFrom base find? names rl limits blocks
+    (rl := false) (limits : Name → KernelLimits := fun _ => replayLimits) (blocks : NameSet := {})
+    (cancelTk? : Option IO.CancelToken := none) : IO Environment :=
+  IO.ofExcept <| replayFrom base find? names rl limits blocks cancelTk?
 
 private def replayAll (base env : Environment) (names : Array Name) (rl := false) : IO Environment :=
   replayAllFrom base (fun n => env.find? n <|> env.toKernelEnv.find? n) names rl (limitsIn env)
@@ -1149,18 +1152,21 @@ private def replayAll (base env : Environment) (names : Array Name) (rl := false
 
 /-- Kernel-check the constants `find?` gives for `names` onto `base`, inductive types included, each under the
 limits `limits` gives for it: by default `replayLimits`, as Lean's replay checks them, for constants whose limits are
-not known, such as an exported file's. Returns the environment the kernel built, or why it refused. -/
+not known, such as an exported file's. Returns the environment the kernel built, or why it refused; setting
+`cancelTk?` stops the kernel, and the replay is then refused as `interrupted`. -/
 def replayConstants (base : Environment) (find? : Name → Option ConstantInfo) (names : Array Name) (rl := false)
-    (limits : Name → KernelLimits := fun _ => replayLimits) (blocks : NameSet := {}) :
-    IO (Except String Environment) := do
-  try return .ok (← replayAllFrom base find? names rl limits blocks) catch e => return .error (toString e)
+    (limits : Name → KernelLimits := fun _ => replayLimits) (blocks : NameSet := {})
+    (cancelTk? : Option IO.CancelToken := none) : IO (Except String Environment) := do
+  try return .ok (← replayAllFrom base find? names rl limits blocks cancelTk?) catch e => return .error (toString e)
 
 /-- Kernel-check every declaration `env` holds beyond `base`, inductive types included, whatever
 options were in force when they were added, under the kernel limits `lean` checks each under (`limitsIn`).
-Returns the environment the kernel built, or why it refused. -/
-def replayAdded (base env : Environment) (rl := false) : IO (Except String Environment) :=
+Returns the environment the kernel built, or why it refused; setting `cancelTk?` stops the kernel, as in
+`replayConstants`. -/
+def replayAdded (base env : Environment) (rl := false) (cancelTk? : Option IO.CancelToken := none) :
+    IO (Except String Environment) :=
   replayConstants base (fun n => env.find? n <|> env.toKernelEnv.find? n) (addedNames base env) rl (limitsIn env)
-    (ParallelBlocks.blockTheoremsExt.getState env)
+    (ParallelBlocks.blockTheoremsExt.getState env) cancelTk?
 
 /-- Elaborate a statement the way a theorem header is elaborated: the binders of a leading `∀`
 are introduced with `elabBinders`, and pending instance problems are solved before the binders

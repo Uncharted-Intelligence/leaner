@@ -20,9 +20,10 @@ namespace Lean.Turbo.Engine
 open Lean
 
 /-- Lean's kernel check of `decl`, adding it to `env`, with no heartbeat limit and a recursion depth
-of 1000. -/
-def kernelAdd (env : Environment) (decl : Declaration) : Except Kernel.Exception Environment :=
-  env.addDeclCore 0 1000 decl none
+of 1000. Setting `cancelTk?` stops the check, which then fails with `Kernel.Exception.interrupted`. -/
+def kernelAdd (env : Environment) (decl : Declaration) (cancelTk? : Option IO.CancelToken := none) :
+    Except Kernel.Exception Environment :=
+  env.addDeclCore 0 1000 decl cancelTk?
 
 /-- Module data holding exactly `constants`: no imports, extra names or extension entries. -/
 def moduleDataOf (constants : Array ConstantInfo) : ModuleData :=
