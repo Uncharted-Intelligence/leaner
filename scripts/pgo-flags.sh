@@ -87,15 +87,22 @@ if ! "$profdata" merge -o "$out/lean.profdata.new" "$out/lean.proftext" > "$out/
   rm -f "$out/lean.profdata.new"
   exit 0
 fi
-# An unchanged profile keeps its file and its time.
-if cmp -s "$out/lean.profdata.new" "$out/lean.profdata"; then
+# The converted profile is named by its contents, so that the flags, which name it, change with it: CMake then compiles
+# again what they reach. Under one name for every profile, a configured build directory compiled again only the files
+# that had changed, and the ThinLTO link of the C++ failed on objects compiled with two profiles, whose profile
+# summaries conflict. An unchanged profile keeps its file and its time, and an earlier one's file goes.
+name=lean-$(cksum < "$out/lean.profdata.new" | awk '{ print $1 "-" $2 }').profdata
+if cmp -s "$out/lean.profdata.new" "$out/$name"; then
   rm -f "$out/lean.profdata.new"
 else
-  mv -f "$out/lean.profdata.new" "$out/lean.profdata"
+  mv -f "$out/lean.profdata.new" "$out/$name"
 fi
+for converted in "$out"/lean*.profdata; do
+  [[ $converted == "$out/$name" ]] || rm -f -- "$converted"
+done
 
 # IR-level profiles report functions changed since training as `-Wbackend-plugin` warnings, one per function.
-flags="-fprofile-use=$out/lean.profdata -Wno-backend-plugin"
+flags="-fprofile-use=$out/$name -Wno-backend-plugin"
 probe=$(mktemp -d)
 printf 'int main(void) { return 0; }\n' > "$probe/probe.c"
 cp "$probe/probe.c" "$probe/probe.cpp"

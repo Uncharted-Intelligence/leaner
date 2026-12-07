@@ -620,12 +620,13 @@ def test_f2_build_sh_applies_the_pgo_profile_by_default_and_off_removes_it(
     proc = run_cmd(build, cwd=tool, env=env)
     assert proc.returncode == 0, proc.stderr
     pgo = tool / "compiler" / "build" / "release" / "pgo"
-    flags = f"-fprofile-use={pgo / 'lean.profdata'} -Wno-backend-plugin"
+    [converted] = pgo.glob("*.profdata")
+    flags = f"-fprofile-use={converted} -Wno-backend-plugin"
     assert f"-DSTAGE1_LEAN_EXTRA_CXX_FLAGS=-flto=thin {flags}" in configured(), configured()
     assert f"-DSTAGE1_CMAKE_C_FLAGS={flags}" in configured(), configured()
     assert f"-DSTAGE1_LEANC_OPTS={flags}" in configured(), configured()
     source = (tool / "compiler" / "src").resolve()
-    assert f"\n{source}/runtime/object.cpp;_ZL3delv\n" in (pgo / "lean.profdata").read_text(encoding="utf-8")
+    assert f"\n{source}/runtime/object.cpp;_ZL3delv\n" in converted.read_text(encoding="utf-8")
     proc = run_cmd(build, cwd=tool, env={**env, "LEANER_PGO": "off"})
     assert proc.returncode == 0, proc.stderr
     assert not [arg for arg in configured() if "-fprofile-use" in arg], configured()
@@ -641,6 +642,71 @@ def test_f2_build_sh_applies_the_pgo_profile_by_default_and_off_removes_it(
     assert proc.returncode == 0, proc.stderr
     assert "no profile at" in proc.stderr, proc.stderr
     assert not [arg for arg in configured() if "-fprofile-use" in arg], configured()
+
+
+def test_f2_a_new_profile_gives_new_flags_so_that_a_configured_build_compiles_with_it(
+    repo_root: Path, hermetic_env: HermeticEnv, tmp_path: Path
+) -> None:
+    # B366: the converted profile always had one name, `pgo/lean.profdata`, so a new profile gave the build the flags
+    # it had, and a configured build directory compiled again only the files that had changed. Its ThinLTO link of
+    # the C++ then met objects compiled with two profiles and failed ("linking module flags 'ProfileSummary': IDs have
+    # conflicting values"): `build.sh` and `build-version.sh` failed so after the committed profile was trained
+    # again. A profile is now named by its contents, so the flags change with it and CMake compiles again what they
+    # reach; the same profile keeps its file, its time and the flags, and an earlier profile's file goes.
+    tool = tmp_path / "tool"
+    (tool / "scripts").mkdir(parents=True)
+    for script in ("build.sh", "pgo-flags.sh"):
+        shutil.copy(repo_root / "scripts" / script, tool / "scripts" / script)
+    (tool / "compiler" / "src").mkdir(parents=True)
+    (tool / "profiles" / "pgo").mkdir(parents=True)
+
+    def train(count: int) -> None:
+        with gzip.open(tool / "profiles" / "pgo" / "lean.proftext.gz", "wt", encoding="utf-8") as stream:
+            stream.write("# IR level Instrumentation Flag\n:ir\n@LEANER_SRC@/runtime/object.cpp;_ZL3delv\n"
+                         f"# Func Hash:\n1\n# Num Counters:\n1\n# Counter Values:\n{count}\n")
+
+    stub_bin = tmp_path / "stub_bin"
+    stub_bin.mkdir()
+    args_file = tmp_path / "cmake-args"
+    compiler = ('#!/bin/sh\n[ "$1" = --version ] && { echo "clang version 18.1.3 (stub)"; exit 0; }\n'
+                'while [ $# -gt 0 ]; do [ "$1" = -o ] && : > "$2"; shift; done\n')
+    stubs = {
+        "brew": "#!/bin/sh\nprintf '%s\\n' /nonexistent\n",
+        "clang": compiler,
+        "clang++": compiler,
+        "lld": "#!/bin/sh\nexit 0\n",
+        "llvm-profdata": '#!/bin/sh\n[ "$1" = merge ] && [ "$2" = -o ] && cp "$4" "$3"\n',
+        "cmake": f'#!/bin/sh\nprintf "%s\\n" "$@" > "{args_file}"\n',
+        "make": "#!/bin/sh\nexit 0\n",
+    }
+    for name, text in stubs.items():
+        (stub_bin / name).write_text(text, encoding="utf-8")
+        (stub_bin / name).chmod(0o755)
+    env = hermetic_env.clean_env({"CC": str(stub_bin / "clang"), "CXX": str(stub_bin / "clang++"), "CMAKE": None,
+                                  "LEANER_PGO": None, "LEANER_LTO": None}, path_prefix=[stub_bin])
+    pgo = tool / "compiler" / "build" / "release" / "pgo"
+
+    def build() -> list[str]:
+        proc = run_cmd(["bash", str(tool / "scripts" / "build.sh")], cwd=tool, env=env)
+        assert proc.returncode == 0, proc.stderr
+        configured = args_file.read_text(encoding="utf-8").splitlines()
+        return [arg for arg in configured if "-fprofile-use=" in arg]
+
+    train(7)
+    first = build()
+    [converted] = pgo.glob("*.profdata")
+    assert len(first) == 3 and all(f"-fprofile-use={converted} " in arg for arg in first), first
+    written = converted.stat().st_mtime_ns
+    assert build() == first
+    assert converted.stat().st_mtime_ns == written, "an unchanged profile was written again"
+    train(8)
+    second = build()
+    assert second != first, "a new profile gave the flags of the old one"
+    [converted] = pgo.glob("*.profdata")
+    assert all(f"-fprofile-use={converted} " in arg for arg in second), second
+    assert "\n8\n" in converted.read_text(encoding="utf-8")
+    train(7)
+    assert build() == first
 
 
 def test_f2_build_sh_gives_the_c_flags_again_when_lto_returns_to_the_default(

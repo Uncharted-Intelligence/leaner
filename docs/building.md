@@ -117,8 +117,14 @@ directory's `pgo/`, with the `llvm-profdata` beside the compiler the build uses
 compiler is not Clang, no converter is found, or the compiler cannot read what
 it wrote, the build goes on without a profile and says so. A function changed
 since the profile was trained loses its part of the profile and is compiled as
-without one; the rest still applies. A configured build directory applies a new
-profile to what it compiles next; a fresh build applies it everywhere.
+without one; the rest still applies. The converted profile is named by its
+contents, so a new profile changes the build's flags, and a configured build
+directory compiles its C++ and the runtime's C again with it: a ThinLTO link
+fails on objects compiled with two profiles. Lean's generated C, whose make
+rules do not depend on its flags (as upstream), keeps the profile it was
+compiled with until it changes. A fresh build applies a new profile everywhere;
+with `LEANER_LTO=thin`, which makes that C ThinLTO bitcode too, a new profile
+needs one.
 
 Refresh the profile after large changes. `ENV.json` holds the environment the
 training runs see, with Mathlib's `LEAN_PATH` (`{"LEAN_PATH": "..."}`):
