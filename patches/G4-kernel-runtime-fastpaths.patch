@@ -1869,7 +1869,7 @@ index ed2d8f9..fbd1fb7 100644
  }
  }
 diff --git a/src/kernel/type_checker.cpp b/src/kernel/type_checker.cpp
-index a735a6e..c11af49 100644
+index a735a6e..8274a2f 100644
 --- a/src/kernel/type_checker.cpp
 +++ b/src/kernel/type_checker.cpp
 @@ -3,6 +3,7 @@ Copyright (c) 2013-14 Microsoft Corporation. All rights reserved.
@@ -2770,7 +2770,7 @@ index a735a6e..c11af49 100644
          args.push_back(arg);
          fvars.push_back(arg);
          it_type  = whnf(instantiate(binding_body(it_type), arg));
-@@ -1248,13 +1662,70 @@ type_checker::type_checker(state & st, local_ctx const & lctx, definition_safety
+@@ -1248,13 +1662,96 @@ type_checker::type_checker(state & st, local_ctx const & lctx, definition_safety
  
  type_checker::type_checker(type_checker && src) noexcept:
      m_st_owner(src.m_st_owner), m_st(src.m_st), m_diag(src.m_diag), m_lctx(std::move(src.m_lctx)),
@@ -2787,14 +2787,17 @@ index a735a6e..c11af49 100644
 +extern "C" uint8_t lean_turbo_interrupt_thrown(void);
 +extern "C" void lean_turbo_clear_interrupt_thrown(void);
 +
-+/* Leaner (B399): the states of the type checkers that an interruption unwound on this thread while deferral was on
++/* Leaner (B399, B403): the states of the type checkers that this thread kept while deferral was on
 +   (`lean_turbo_defer_kernel_frees`), which `lean_turbo_free_deferred_kernel_states` frees. A state holds the caches of
-+   all that its check reduced, and freeing them takes about two thirds as long as filling them did: freed where the
-+   kernel stopped, they kept a stopped request from being answered for seconds, and outlasted the tactic server's
-+   grace, which then ended the server although the step had stopped in time. A pool worker and the tactic server free
-+   them once they have answered, a lane of the tactic server, on whose thread they are kept, once the lane's watchdog
-+   is disarmed. Only an interruption defers: after one, every later check of the request or step stops at once, while
-+   a kernel error may be followed by more checks, whose states would then pile up. */
++   all that its check reduced, and freeing them takes about two thirds as long as filling them did, with no interruption
++   point: freed where the kernel stopped, or where a check ended just before its deadline, they kept the answer for
++   seconds past the deadline, and outlasted the tactic server's grace, which then ended the server although the step had
++   stopped in time. With deferral on, a state that an interruption unwinds is kept whole; any other whose check a
++   deadline can stop is freed a piece at a time, and what is left of it is kept once the check is asked to stop
++   (`lean_turbo_stop_requested`). A pool worker and the tactic server free what they kept once they have answered, a
++   lane of the tactic server, on whose thread it is kept, once the lane's watchdog is disarmed. Only a stop keeps a
++   state: after one, every later check of the request or step stops at once, while a kernel error may be followed by
++   more checks, whose states would then pile up. */
 +LEAN_THREAD_VALUE(bool, g_defer_kernel_frees, false);
 +LEAN_THREAD_PTR(std::vector<type_checker::state *>, g_deferred_states);
 +
@@ -2809,12 +2812,35 @@ index a735a6e..c11af49 100644
 +    }
 +}
 +
++extern "C" uint8_t lean_turbo_stop_possible(void);
++extern "C" uint8_t lean_turbo_stop_requested(void);
++
++/* Release a cache of a type checker's state a piece at a time, asking between pieces whether the check has been asked
++   to stop; false once it has, with the rest of the cache left in it (B403). */
++template<class M> static bool release_unless_stopped(M & m) {
++    static constexpr unsigned piece = 1u << 12;
++    for (unsigned i = m.release(0, piece); i != 0; i = m.release(i, piece))
++        if (lean_turbo_stop_requested())
++            return false;
++    return true;
++}
++
  type_checker::~type_checker() {
 -    if (m_st_owner)
 -        delete m_st;
 +    if (!m_st_owner)
 +        return;
-+    if (g_defer_kernel_frees && std::uncaught_exceptions() > 0 && lean_turbo_interrupt_thrown()) {
++    /* An interruption unwinds the checker: its state is kept whole. Otherwise, if a deadline can stop the check, the
++       caches, which make most of a state, are freed a piece at a time, in the order in which `~state` frees them, and
++       what is left is kept once the check is asked to stop: a check that ended just before its deadline would
++       otherwise free them past it (B403). */
++    if (g_defer_kernel_frees &&
++        ((std::uncaught_exceptions() > 0 && lean_turbo_interrupt_thrown()) ||
++         (lean_turbo_stop_possible() &&
++          !(release_unless_stopped(m_st->m_unfold) && release_unless_stopped(m_st->m_failure) &&
++            release_unless_stopped(m_st->m_success) && release_unless_stopped(m_st->m_whnf) &&
++            release_unless_stopped(m_st->m_whnf_core) && release_unless_stopped(m_st->m_infer_type[1]) &&
++            release_unless_stopped(m_st->m_infer_type[0]))))) {
 +        try {
 +            if (!g_deferred_states)
 +                g_deferred_states = new std::vector<type_checker::state *>();

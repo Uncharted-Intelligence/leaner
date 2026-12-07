@@ -339,7 +339,10 @@ until it ends or the worker does, alongside the files the worker checks next,
 whose time it can take. A check stopped in the kernel leaves the caches of what
 the kernel reduced, which take about two thirds as long to free as they took to
 fill, seconds after a long reduction: the worker frees them once it has
-answered, before it begins its next request.
+answered, before it begins its next request. So it does with the rest of the
+caches of a kernel check that ended shortly before the deadline: while a
+deadline can come, a kernel check frees its caches a piece at a time, and stops
+when the deadline comes.
 A check that never reaches an interruption point, such
 as native code in a loop, or that waits where there is none, as `IO.wait` does,
 is stopped by `--timeout`, which replaces the worker. A cancellation signal stops
@@ -418,8 +421,9 @@ under `--strict` the step is refused.
 A step may carry its own `heartbeats` and `timeout_ms`. A step past its timeout
 is stopped where Lean looks for an interruption, as is the kernel's check of a
 proof the step finished, and answered with an error. The caches of a kernel
-check stopped so are freed once the step is answered, as in the pool, and in a
-lane of `apply_many`, before the answer, once the lane's watchdog is disarmed.
+check stopped so, and the rest of those of a kernel check that ended shortly
+before the timeout, are freed once the step is answered, as in the pool, and in
+a lane of `apply_many`, before the answer, once the lane's watchdog is disarmed.
 A step that does not stop
 within a second of its timeout, in code that never looks (with Mathlib, `omega`
 and `aesop` run such loops on some goals, which Lean too runs for minutes

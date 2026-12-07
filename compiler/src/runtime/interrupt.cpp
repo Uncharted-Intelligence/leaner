@@ -123,6 +123,26 @@ extern "C" LEAN_EXPORT uint8_t lean_turbo_interrupt_thrown(void) { return g_inte
 
 extern "C" LEAN_EXPORT void lean_turbo_clear_interrupt_thrown(void) { g_interrupt_thrown = false; }
 
+extern "C" uint8_t lean_turbo_held(void);
+extern "C" uint8_t lean_turbo_armed(void);
+extern "C" uint64_t lean_turbo_get_deadline(void);
+extern "C" uint8_t lean_turbo_cancel_requested(void);
+extern "C" uint8_t lean_turbo_deadline_passed(void);
+
+// Leaner: whether the check running on this thread has a deadline that can stop it: its cancellation token, or the
+// worker's wall-clock deadline (B403).
+extern "C" LEAN_EXPORT uint8_t lean_turbo_stop_possible(void) {
+    return g_cancel_tk != nullptr || (lean_turbo_armed() && lean_turbo_get_deadline() != 0) ? 1 : 0;
+}
+
+// Leaner: whether `check_interrupted` would throw now, reading the clock rather than on one call in 64. The kernel's
+// type checker asks it while it frees its caches, which have no interruption point (B403).
+extern "C" LEAN_EXPORT uint8_t lean_turbo_stop_requested(void) {
+    if (!lean_turbo_held() && (lean_turbo_cancel_requested() || lean_turbo_deadline_passed()))
+        return 1;
+    return g_cancel_tk && cancel_tk_is_set(g_cancel_tk) ? 1 : 0;
+}
+
 void check_interrupted() {
     // A worker's cancellation signal or wall-clock deadline (`runtime/turbo.c`).
     if (lean_turbo_interrupted_raw() != 0 && !std::uncaught_exceptions()) {
