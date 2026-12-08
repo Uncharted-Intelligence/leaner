@@ -1280,6 +1280,8 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
   | .inline =>
     -- A deadline stops a check only in a process that takes them, as a pool's workers do.
     try installCancelHandler catch _ => pure ()
+    -- What the kernel built for a check that a deadline stops is freed after the answer, as in a worker (B404).
+    deferKernelFrees true
     for r in reqs do
       if cfg.timeoutS > 0 then setLimits 0 (UInt32.ofNat cfg.timeoutS)
       setDeadlineMs (r.deadlineMs.getD cfg.deadlineMs)
@@ -1290,6 +1292,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
       IO.println ((res.toJson r.id).compress)
       -- A later request that ends the process, at its time limit or in a crash, leaves this verdict given.
       (← IO.getStdout).flush
+      freeDeferredKernelStates
 
   | .types =>
     let out := cfg.exportDir.getD "/tmp/leaner-types.tsv"
@@ -1404,6 +1407,9 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
           setLimits (UInt64.ofNat (cfg.memLimitMb * 1024 * 1024)) 0
         if cfg.timeoutS > 0 then setLimits 0 (UInt32.ofNat cfg.timeoutS)
         try installCancelHandler catch _ => pure ()
+        -- What the kernel built for a check that a deadline stops is kept, not freed before the verdict: the child
+        -- ends once it has written it (B404).
+        deferKernelFrees true
         setDeadlineMs (r.deadlineMs.getD cfg.deadlineMs)
         let res ← try checkRequest cfg warm r
                   catch e => pure { ok := false, errors := #[e.toString] : CheckResult }

@@ -1063,6 +1063,65 @@ class SpeedFeatures(unittest.TestCase):
         [got] = batch([dict(row, deadline_ms=deadline)], "--mode", "pool", "--jobs", "1", "--spares", "0")
         self.assertLess(got["ms"] - got["t_setup"], deadline + 0.08 * took, (took, got))
 
+    def test_a_check_stopped_in_the_kernel_is_answered_first_in_every_mode(self):
+        # The pool's workers and the tactic server answer a check stopped in the kernel before they free the caches the
+        # kernel filled (B399), but the resident checker, `--mode inline` and `--mode fork` still freed them where the
+        # kernel stopped: at `deadline_ms` 3000, `decide +kernel` on the length of a list of 400,000 numbers was
+        # answered after 6,761 ms by the resident checker on an M5 Max, and with `--timeout-ms 3000 --cancel-grace-ms
+        # 1000` the supervisor replaced the worker it had asked to stop, which loses its prepared statements. Each now
+        # answers first (B404).
+        header = "def slowList (n : Nat) : List Nat := (List.range n).map (· % 7)"
+        statement = "(slowList 400000).length = 400000"
+        row = dict(id="long", header=header, cmd=f"theorem proof : {statement} := by decide +kernel", target="proof",
+                   statement=statement, deadline_ms=3000)
+        for mode in ("inline", "fork"):
+            with self.subTest(mode=mode):
+                got = {r["id"]: r for r in batch([row, request("after")], "--mode", mode)}
+                self.assertEqual((got["long"]["ok"], got["long"]["timeout"]), (False, True), got["long"])
+                # As in the pool's test, the deadline does not count the building of the trusted context.
+                self.assertLess(got["long"]["ms"] - got["long"]["t_setup"], 4000, got["long"])
+                self.assertTrue(got["after"]["ok"], got["after"])
+        # The resident checker, whose supervisor asks the worker to stop a check at 4,000 ms and replaces it 1,500 ms
+        # later. A worker that answered frees the caches before it reads its next request.
+        resident = subprocess.Popen([LEAN, "-j1", "--turbo", "--imports", "Lean", "--timeout-ms", "4000",
+                                     "--cancel-grace-ms", "1500"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, text=True, bufsize=1)
+
+        def answer(req=None):
+            if req is not None:
+                resident.stdin.write(json.dumps(req) + "\n")
+                resident.stdin.flush()
+            ready, _, _ = select.select([resident.stdout], [], [], 60)
+            self.assertTrue(ready, "resident response deadline")
+            return json.loads(resident.stdout.readline())
+
+        try:
+            self.assertEqual(answer()["event"], "ready")
+            prepared = answer(dict(id="prep", op="prepare", target="t", statement="True", header=""))
+            self.assertTrue(prepared["ok"], prepared)
+            # Stopped by the worker's own deadline, then by the supervisor's signal at `--timeout-ms`: each is answered
+            # at once, and the worker, which keeps the prepared statement, is not replaced.
+            for stop, req, bound in (("timeout", dict(row, deadline_ms=2500), 3.5),
+                                     ("canceled", {k: v for k, v in row.items() if k != "deadline_ms"}, 4.8)):
+                with self.subTest(resident=stop):
+                    began = time.monotonic()
+                    got = answer(req)
+                    took = time.monotonic() - began
+                    self.assertEqual((got["ok"], got["status"]), (False, stop), got)
+                    self.assertLess(took, bound, got)
+                    kept = answer(dict(id="kept", op="check-prepared", handle=prepared["handle"],
+                                       cmd="theorem t : True := trivial"))
+                    self.assertTrue(kept["ok"], kept)
+        finally:
+            resident.stdin.close()
+            try:
+                resident.wait(timeout=15)
+            finally:
+                if resident.poll() is None:
+                    resident.kill()
+                    resident.wait()
+                resident.stdout.close()
+
     def test_a_check_ends_at_its_deadline_while_a_task_it_logged_has_not(self):
         # A check reads the messages of the tasks a candidate logs (`logSnapshotTask`), and waited for them past its
         # deadline: a task that never ends (here one that waits for a promise nobody resolves) held the worker until

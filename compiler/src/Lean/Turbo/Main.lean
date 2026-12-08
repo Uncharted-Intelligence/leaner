@@ -295,6 +295,9 @@ private def workerMain (cfg : Config) (opts : Options) : IO UInt32 := do
   if cfg.sharedReductions then setSharedReductionEnv base.env
   -- The supervisor stops an overlong check with a signal; see `awaitReply`.
   try Engine.installCancelHandler catch e => IO.eprintln s!"[leaner] WARNING: the worker cannot be cancelled ({e})"
+  -- What the kernel built for a check that a deadline or the supervisor's signal stops is freed after the answer, as in
+  -- the pool: freed where the kernel stopped, it held back the answer by seconds, past `--cancel-grace-ms` (B404).
+  Engine.deferKernelFrees true
   writeJson output <| Json.mkObj [("event", toJson "ready"), ("protocol", toJson (1 : Nat))]
   let store ← IO.mkRef { nonce := toString (← IO.getRandomBytes 16).data.toList : PreparedStore }
   let input ← IO.getStdin
@@ -317,6 +320,7 @@ private def workerMain (cfg : Config) (opts : Options) : IO UInt32 := do
           Engine.setDeadlineMs 0
           pure response
     writeJson output response
+    Engine.freeDeferredKernelStates
   if cfg.blocksDir.isNone then ParallelBlocks.removeOwnFiles
   return 0
 
