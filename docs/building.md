@@ -326,7 +326,8 @@ Lean compiled without the module system can call a specialization that Lean's
 own code makes in stock Lean but not in Leaner, whose code differs: Leaner then
 stops with `unknown declaration` when it runs that code, or, for a few of them,
 calls a different specialization that has the same name in Leaner. Mathlib and
-the packages it uses call none of them. Within Leaner, `lake build` and `lake
+the packages it uses call none of them, which `scripts/check-ir-abi.py --uses`
+checks (below). Within Leaner, `lake build` and `lake
 build --fresh` write the same bytes.
 
 To compare with Lean's behavior, each shortcut can be turned off by setting an
@@ -377,6 +378,13 @@ what its compiled code calls, importing it with each compiler:
 MATHLIB_PATHS=$(cd "$MATHLIB" && lake env printenv LEAN_PATH)
 python3 scripts/check-ir-abi.py --base build/upstream/v4.35.0/bin/lean --head compiler/build/release/stage1/bin/lean --uses "$MATHLIB_PATHS"
 ```
+
+A specialization that the compiled code calls, `f._at_.g.spec_N`, must also be
+the specialization of the same thing in both, the key under which each
+compiler's specialization cache keeps it: a change to Lean's own code can make
+the head number its specializations of `f` in `g` another way, so that the name
+stands for another one. With `--stock`, the keys are compared with stock Lean's
+as well.
 
 The check also looks the other way: a module that the head compiles for a
 package copies bodies of Lean's own functions into its code, those the compiler

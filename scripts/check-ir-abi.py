@@ -15,7 +15,10 @@ place of `f`: it is compared as well, and one the head lacks fails. Other declar
 
 With `--uses LEAN_PATH`, each compiler also imports `--uses-import` (Mathlib by default) from LEAN_PATH, and the
 check compares exactly what that code calls: every declaration of Init, Std, Lean and Lake that the IR of the
-other imported modules calls must be in the head with the base's signature, and fit the calls' arguments.
+other imported modules calls must be in the head with the base's signature, and fit the calls' arguments. A called
+specialization `f._at_.g.spec_N` must also be the specialization of the same thing in both, the key under which the
+compiler's specialization cache keeps it: one that the head makes for another key has the same name and may have the
+same signature, but does something else (B454). With `--stock` as well, the keys are compared with stock Lean's too.
 
 The check also goes the other way. A module that the head compiles for a package copies bodies of the head's own
 functions into its code: those it inlines, specializes, or unfolds as instances. The base runs that module's code when
@@ -69,6 +72,18 @@ def irSignature (d : IR.Decl) : String :=
   let params := d.params.toList.map fun p => (if p.borrow then "@&" else "own") ++ ":" ++ toString p.ty
   " ".intercalate params ++ " -> " ++ toString d.resultType
 
+/-- The keys under which the compiler's specialization cache keeps each specialization of the imported modules: what
+each one was made for. -/
+unsafe def specKeys (env : Environment) : Std.HashMap Name (Array String) := Id.run do
+  let mut keys : Std.HashMap Name (Array String) := {}
+  for i in [0:env.header.moduleNames.size] do
+    for (ext, entries) in env.header.moduleData[i]!.entries do
+      if toString ext == "_private.Lean.Compiler.LCNF.Specialize.0.Lean.Compiler.LCNF.Specialize.specCacheExt" then
+        for e in entries do
+          let c : Compiler.LCNF.Specialize.CacheEntry := unsafeCast e
+          keys := keys.insert c.declName ((keys.getD c.declName #[]).push ((toString c.key).replace "\n" " "))
+  return keys
+
 /-- The declarations `b` calls, each with whether the call is full (`fap`, else a partial application) and its
 number of arguments. -/
 partial def calls (b : IR.FnBody) (acc : Array (Name × Bool × Nat)) : Array (Name × Bool × Nat) :=
@@ -100,6 +115,7 @@ partial def calls (b : IR.FnBody) (acc : Array (Name × Bool × Nat)) : Array (N
             | some j => !lean env.header.moduleNames[j.toNat]!
             | none => (IR.findEnvDecl env f).isSome
           unless theirs do called := called.insert f ((called.getD f #[]).push (full, n, m))
+  let keys := unsafe specKeys env
   for (f, uses) in called.toList do
     match IR.findEnvDecl env f with
     | none => h.putStr s!"use {f}\tmissing (called from {uses[0]!.2.2})\n"
@@ -107,6 +123,11 @@ partial def calls (b : IR.FnBody) (acc : Array (Name × Bool × Nat)) : Array (N
       let bad := uses.filter fun (full, n, _) => if full then n != d.params.size else n >= d.params.size
       let note := if bad.isEmpty then "" else s!" BAD ARITY (called with {bad[0]!.2.1} arguments from {bad[0]!.2.2})"
       h.putStr s!"use {f}\t{irSignature d}{note}\n"
+    -- A specialization, or its reduced-arity version: what it was made for, one key per entry of the cache.
+    if f.components.contains `_at_ then
+      let made := match f with | .str g "_redArg" => g | _ => f
+      for key in keys.getD made #[] do
+        h.putStr s!"spec {f}\t{key}\n"
 '''
 
 
@@ -182,7 +203,9 @@ def run_lean(lean, source, out, extra_env=None):
     run = subprocess.run([lean, str(source)], env=env, capture_output=True, text=True)
     if run.returncode != 0:
         raise SystemExit(f'{lean} failed:\n{run.stdout}{run.stderr}')
-    return out.read_text().splitlines()
+    # Lines end with a newline only: a key's string literals can hold a carriage return, or another separator that
+    # `splitlines` or text mode would split at.
+    return [line for line in out.read_bytes().decode('utf-8').split('\n') if line]
 
 
 def copies(lean, scratch):
@@ -240,7 +263,37 @@ def uncallable(calls, has, roots=None):
 
 def dump(lean, source, out, lean_path=None):
     lines = run_lean(lean, source, out, {'LEAN_PATH': lean_path} if lean_path else None)
-    return dict(line.split('\t', 1) for line in lines)
+    # The specialization keys that `USES` adds are read by `uses_dump`.
+    return dict(line.split('\t', 1) for line in lines if not line.startswith('spec '))
+
+
+# A numbered name in a specialization's key, such as the local variable `_x.12`.
+NUMBERED = re.compile(r"\b([A-Za-z_][\w']*)\.\d+\b")
+
+
+def renumbered(key):
+    """`key` with its numbered names numbered by first appearance (`_x.12` is `_x.#1` if it comes first): each compiler
+    numbers its local variables on its own."""
+    seen = {}
+    return NUMBERED.sub(lambda m: f'{m.group(1)}.#{seen.setdefault(m.group(0), len(seen) + 1)}', key)
+
+
+def uses_dump(lean, source, out, lean_path):
+    """What the imported packages call (`use NAME` to its signature), and for each specialization among it, the keys
+    that it is kept under, renumbered."""
+    calls, keys = {}, collections.defaultdict(set)
+    for line in run_lean(lean, source, out, {'LEAN_PATH': lean_path}):
+        kind_name, value = line.split('\t', 1)
+        if kind_name.startswith('spec '):
+            keys[kind_name[len('spec '):]].add(renumbered(value))
+        else:
+            calls[kind_name] = value
+    return calls, keys
+
+
+def other_keys(theirs, head):
+    """The called specializations that `head` keeps under other keys than `theirs` does."""
+    return sorted(name for name in theirs.keys() | head.keys() if theirs.get(name, set()) != head.get(name, set()))
 
 
 def main():
@@ -264,8 +317,9 @@ def main():
         if args.uses:
             uses = Path(scratch) / 'uses.lean'
             uses.write_text(USES.replace('import Lean\n', f'import Lean\nimport {args.uses_import}\n', 1))
-            base_uses = dump(args.base, uses, Path(scratch) / 'base-uses.txt', args.uses)
-            head_uses = dump(args.head, uses, Path(scratch) / 'head-uses.txt', args.uses)
+            base_uses, base_keys = uses_dump(args.base, uses, Path(scratch) / 'base-uses.txt', args.uses)
+            head_uses, head_keys = uses_dump(args.head, uses, Path(scratch) / 'head-uses.txt', args.uses)
+            stock_keys = uses_dump(args.stock, uses, Path(scratch) / 'stock-uses.txt', args.uses)[1] if args.stock else None
         calls = copies(args.head, scratch)
         names = {n for callee, site in calls for n in (callee, site.split(' ', 1)[1])}
         has = known(args.base, names, scratch)
@@ -289,6 +343,21 @@ def main():
               f'{len(broken)} missing or changed')
         for key in broken:
             print(f'{key}\n  base {base_uses.get(key, "missing")}\n  head {head_uses.get(key, "missing")}')
+        # A specialization of the same name made for something else does something else (B454).
+        for label, theirs in (('base', base_keys), ('stock', stock_keys)):
+            if theirs is None:
+                continue
+            other = other_keys(theirs, head_keys)
+            called = sum('._at_.' in key for key in head_uses)
+            print(f'{called} specializations among them, {len(theirs.keys() | head_keys.keys())} of them in the '
+                  f'compilers\' caches, {len(other)} kept under other keys in the head than in the {label}')
+            for name in other:
+                print(f'spec {name}')
+                for key in sorted(theirs.get(name, set())):
+                    print(f'  {label} {key[:400]}')
+                for key in sorted(head_keys.get(name, set())):
+                    print(f'  head {key[:400]}')
+            broken += [f'spec {name}' for name in other]
     lacking = uncallable(calls, has, roots)
     print(f'{len(calls)} calls in bodies that a module compiled by the head may copy, '
           f'{len({c for c, _ in lacking})} declarations among them that the base lacks')

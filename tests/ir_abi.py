@@ -106,6 +106,56 @@ class IrAbi(unittest.TestCase):
         self.assertIn("base lacks: Lean.Turbo.stopMode  (called by the base Lean.Meta.orElse body)", out)
         self.assertNotIn("instBEqSharedDecl", out)
 
+    def test_a_called_specialization_made_for_something_else_fails_the_check(self):
+        # A change to Lean's own code can make a compiler number its specializations another way. Stock Lean's
+        # `Option.get._at_.Lean.PrettyPrinter.delabCore.spec_1` is `Option.get` at `Bool`; were the head's at `Nat`, a
+        # package that stock Lean compiled would call another function under the same name, with no change of
+        # signature to show it (B454).
+        name = "Lean.Option.get._at_.Lean.PrettyPrinter.delabCore.spec_1"
+        made_for = {"Bool": "Lean.Option.get Bool Lean.KVMap.instValueBool",
+                    "Nat": "Lean.Option.get Nat Lean.KVMap.instValueNat",
+                    "x.12": "fun (_x.12 : Nat) (y.3 : Nat) => f _x.12 y.3",
+                    "x.7": "fun (_x.7 : Nat) (y.40 : Nat) => f _x.7 y.40",
+                    "y.7": "fun (_x.7 : Nat) (y.40 : Nat) => f y.40 _x.7"}
+
+        def check(base, head, stock=None):
+            keys = {"b": base, "h": head, "s": stock}
+
+            def run_lean(lean, source, out, extra_env=None):
+                # What `lean` prints for each program: the compiler's own declarations, or what the package's code
+                # calls and, when the program asks for them, the keys of the specializations among it.
+                if Path(source).name != "uses.lean":
+                    return ["ir Lean.f\town:obj -> obj"]
+                lines = [f"use {name}\town:obj -> obj"]
+                if "specKeys" in Path(source).read_text():
+                    lines.append(f"spec {name}\t{made_for[keys[lean]]}")
+                return lines
+
+            argv = ["check-ir-abi.py", "--base", "b", "--head", "h", "--uses", "p"] + (["--stock", "s"] if stock else [])
+            with mock.patch.object(ABI, "run_lean", run_lean), \
+                    mock.patch.object(ABI, "copies", lambda *args: []), \
+                    mock.patch.object(ABI, "known", lambda *args: set()), \
+                    mock.patch.object(sys, "argv", argv), \
+                    mock.patch("builtins.print") as printed:
+                with self.assertRaises(SystemExit) as stop:
+                    ABI.main()
+            return stop.exception.code, "\n".join(" ".join(map(str, c.args)) for c in printed.call_args_list)
+
+        code, out = check("Bool", "Nat")
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"spec {name}\n  base Lean.Option.get Bool", out)
+        code, out = check("Bool", "Bool")
+        self.assertEqual(code, 0, out)
+        # Against a Leaner base that already made it at `Nat`, stock Lean's key still fails it.
+        code, out = check("Nat", "Nat", stock="Bool")
+        self.assertEqual(code, 1, out)
+        self.assertIn("1 kept under other keys in the head than in the stock", out)
+        # Each compiler numbers the local variables of a key on its own, but which is which still counts.
+        code, out = check("x.12", "x.7")
+        self.assertEqual(code, 0, out)
+        code, out = check("x.12", "y.7")
+        self.assertEqual(code, 1, out)
+
     def test_copied_bodies_are_followed_through_what_they_call(self):
         # The base body of `f` calls `f._lam_0`, which may be copied too: its mono body calls what the base lacks.
         calls = [("Lean.f._lam_0", "base Lean.f"), ("Lean.Turbo.charge", "mono Lean.f._lam_0")]
