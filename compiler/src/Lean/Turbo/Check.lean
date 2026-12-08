@@ -76,11 +76,11 @@ structure Result where
 Lean's command state: those that the imported libraries made with `initialize` (an `[init]` declaration of type
 `IO.Ref` or `ST.Ref`, in a module outside `Init`, `Std`, `Lean` and `Lake`), in which Mathlib keeps a file's own state
 (`#allow_unused_tactic`, the `linter.minImports` linter) and the hooks of its tactics (`ring_nf`'s cleanup,
-`linarith`'s preprocessing), and Lean's own registries that code can add to after the imports (`leanRegistries`).
-A process that checks one file or request after another keeps what each leaves in them, where `lean` begins every
-file with the values that the imports left. Each is listed with that value, recorded by the first
-`resetLibraryRefs`. A value is held as a `Nat`, a type whose values may be scalars, and is only put back or compared
-by its address, never read. -/
+`linarith`'s preprocessing), Lean's own registries that code can add to after the imports (`leanRegistries`) and
+its settings that `lean` sets once, as it starts (`leanSettings`). A process that checks one file or request after
+another keeps what each leaves in them, where `lean` begins every file with the values that the imports left. Each
+is listed with that value, recorded by the first `resetLibraryRefs`. A value is held as a `Nat`, a type whose values
+may be scalars, and is only put back or compared by its address, never read. -/
 private builtin_initialize libraryRefs : IO.Ref (Option (Array (IO.Ref Nat × Nat))) ← IO.mkRef none
 
 /-- Lean's own registries that a file's or a request's code can add to after the imports, because the function that
@@ -103,6 +103,11 @@ private def leanRegistries : Array Name :=
     `Lean.Parser.builtinTokenTable, `Lean.Parser.builtinSyntaxNodeKindSetRef, `Lean.Parser.builtinParserCategoriesRef,
     `Lean.Linter.builtinLinterSetsRef, `Lean.Linter.builtinUnusedVariablesIgnoreFnsRef]
 
+/-- Lean's own settings that a file's or a request's code can change after the imports and that `lean` sets once, as it
+starts: the search path (`initSearchPath`, `searchPathRef.set`), which `findOLean` and `importModules` read (B476). -/
+private def leanSettings : Array Name :=
+  #[`Lean.searchPathRef]
+
 private unsafe def importedLibraryRefsUnsafe (env : Environment) : IO (Array (IO.Ref Nat × Nat)) := do
   let env' := env.setExporting false
   let mut refs := #[]
@@ -118,7 +123,7 @@ private unsafe def importedLibraryRefsUnsafe (env : Environment) : IO (Array (IO
       unless ci.type.isAppOf ``IO.Ref || ci.type.isAppOf ``ST.Ref do continue
       if let .ok ref := env.evalConst (checkMeta := false) (IO.Ref Nat) {} decl then
         refs := refs.push (ref, ← ref.get)
-  for decl in leanRegistries do
+  for decl in leanRegistries ++ leanSettings do
     if let .ok ref := env.evalConst (checkMeta := false) (IO.Ref Nat) {} decl then
       refs := refs.push (ref, ← ref.get)
   return refs

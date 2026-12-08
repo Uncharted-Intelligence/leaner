@@ -83,11 +83,12 @@ These things still differ from `lean`:
 - A process checks the files given to it one after another. Each file starts as
   `lean FILE` starts, with the linters that its imports register, with Lean's
   own registries that code can add to after the imports as the imports left them
-  (the names of `registerInternalExceptionId`, for one), and with the values
-  that the imported libraries' `initialize` references held once the imports
-  were loaded, whatever the files before it did with them (Mathlib keeps a
-  file's `#allow_unused_tactic` there, for one). Other global state that a
-  file's own code changes, Lean's own included, carries over to the next file.
+  (the names of `registerInternalExceptionId`, for one), with the search path
+  that `lean` starts with, and with the values that the imported libraries'
+  `initialize` references held once the imports were loaded, whatever the files
+  before it did with them (Mathlib keeps a file's `#allow_unused_tactic` there,
+  for one). Other global state that a file's own code changes, Lean's own
+  included, carries over to the next file.
 - A command's tasks run to their end before the next command is elaborated, and
   what `lean` runs in a task for a theorem's proof or for the linters runs before
   the command goes on. So a task that waits for what its command does after

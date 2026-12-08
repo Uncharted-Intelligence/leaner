@@ -323,6 +323,25 @@ class CandidateStreams(unittest.TestCase):
                 verdicts = {r["id"]: r["ok"] for r in map(json.loads, done.stdout.splitlines())}
                 self.assertEqual(verdicts, {"first": True, "second": True}, done.stdout + done.stderr[-2000:])
 
+    def test_each_request_begins_with_the_search_path_lean_started_with(self):
+        # A request's code can set the search path that Lean finds modules through (`Lean.searchPathRef`): the next
+        # request on that worker found modules through the path it left, and one whose header finds `Init.Prelude`'s
+        # `.olean` was refused (B476), where each `lean FILE` begins with the path it was started with. Each header
+        # here finds it and then sets the path to a missing folder, so whichever runs second fails if the path is left.
+        header = ("#eval show IO Unit from do\n  let p ← Lean.findOLean `Init.Prelude\n"
+                  "  unless ← p.pathExists do throw <| IO.userError s!\"no {p}\"\n"
+                  "  Lean.searchPathRef.set [\"/nonexistent-leaner-test\"]")
+        rows = [dict(id="first", header=header, cmd="theorem t : True := trivial", target="t", statement="True"),
+                dict(id="second", header=header, cmd="theorem t : 1 = 1 := rfl", target="t", statement="1 = 1")]
+        for mode in (["pool"], ["pool", "--stream"], ["inline"]):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory(prefix="leaner-streams-") as scratch:
+                done = subprocess.run([LEAN, "-j2", "--turbo", "--mode", *mode, "--jobs", "1",
+                                       "--scratch", scratch, "--imports", "Lean"],
+                                      input="".join(json.dumps(r) + "\n" for r in rows),
+                                      capture_output=True, text=True, env=ENV, timeout=120)
+                verdicts = {r["id"]: r["ok"] for r in map(json.loads, done.stdout.splitlines())}
+                self.assertEqual(verdicts, {"first": True, "second": True}, done.stdout + done.stderr[-2000:])
+
     def test_a_log_nobody_reads_costs_nothing(self):
         # The reader of the engine's standard error went away. A candidate that printed was refused for it,
         # the lane that had to say a worker died never put the spare in its place, and the pool ended with

@@ -195,6 +195,22 @@ class LeanerCheck(unittest.TestCase):
         self.assertFalse(row["ok"], row)
         self.assertIn("this tactic is never executed", " ".join(row["errors"]), row)
 
+    def test_a_file_finds_modules_through_the_search_path_lean_starts_with_whatever_was_checked_before(self):
+        # A file's code can set the search path that Lean finds modules through (`Lean.searchPathRef`, which
+        # `initSearchPath` sets before `importModules`): the next file on that worker found modules through the path it
+        # left, and one that finds `Init.Prelude`'s `.olean` was refused (B476), where `lean FILE` begins every file
+        # with the path it was started with. Each file here finds it and then sets the path to a missing folder, so
+        # whichever is checked second fails if the path is left to it.
+        for name in ("first", "second"):
+            (self.dir / f"{name}.lean").write_text(
+                "import Lean\n\n#eval show IO Unit from do\n  let p ← Lean.findOLean `Init.Prelude\n"
+                "  unless ← p.pathExists do throw <| IO.userError s!\"no {p}\"\n"
+                "  Lean.searchPathRef.set [\"/nonexistent-leaner-test\"]\n\n"
+                f"theorem {name} : True := trivial\n")
+        done = leaner("check", "first.lean", "second.lean", "--jobs", "1", "--timeout", "60", cwd=self.dir)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertTrue(done.stdout.startswith("2 of 2 correct ("), done.stdout + done.stderr)
+
     def test_a_file_is_held_to_its_heartbeat_limit_whatever_was_checked_before(self):
         # A worker checks one file after another, and a file's code can set the heartbeat count of the thread that
         # checks it: the next file counted from it, where `lean FILE` begins every file at the count its import left.
