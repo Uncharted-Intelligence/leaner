@@ -361,6 +361,39 @@ class CandidateStreams(unittest.TestCase):
                 verdicts = {r["id"]: r["ok"] for r in map(json.loads, done.stdout.splitlines())}
                 self.assertEqual(verdicts, {"first": True, "second": True}, done.stdout + done.stderr[-2000:])
 
+    def test_each_request_begins_with_what_its_header_leaves_in_a_librarys_mutex(self):
+        # A library can keep state in a mutex of its own (`Std.Mutex`, which holds it in a reference), as Mathlib's
+        # `linter.style.header` keeps whether the file is imported in its library's root: a process that checks one
+        # request after another kept what a request's header left there for the requests after it, and a candidate
+        # that needs a flag that only another request's header sets was accepted after that request (B479).
+        with tempfile.TemporaryDirectory(prefix="leaner-streams-") as scratch:
+            Path(scratch, "Flag.lean").write_text(
+                'import Lean\nopen Lean Elab Command Tactic\n\n'
+                'initialize flag : Std.Mutex Bool ← Std.Mutex.new false\n\n'
+                'elab "set_flag" : command => flag.atomically (set true)\n\n'
+                'elab "flagged" : tactic => do\n'
+                '  unless ← flag.atomically get do throwError "the flag is not set"\n'
+                '  evalTactic (← `(tactic| trivial))\n')
+            built = subprocess.run([LEAN, "-o", "Flag.olean", "Flag.lean"], cwd=scratch,
+                                   capture_output=True, text=True, env=ENV)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            env = dict(ENV, LEAN_PATH=scratch)
+            rows = [dict(id="sets", header="set_flag", cmd="theorem t : True := by\n  flagged", target="t",
+                         statement="True"),
+                    dict(id="plain", cmd="theorem t : True := by\n  flagged", target="t", statement="True"),
+                    dict(id="other", header="set_flag", cmd="theorem t : 1 = 1 := by\n  flagged", target="t",
+                         statement="1 = 1")]
+            for mode in (["pool"], ["pool", "--stream"], ["pool", "--header-cache", "4"],
+                         ["pool", "--warm-contexts"], ["inline"]):
+                with self.subTest(mode=mode):
+                    done = subprocess.run([LEAN, "-j2", "--turbo", "--mode", *mode, "--jobs", "1", "--scratch", scratch,
+                                           "--imports", "Lean,Flag"],
+                                          input="".join(json.dumps(r) + "\n" for r in rows),
+                                          capture_output=True, text=True, env=env, timeout=120)
+                    verdicts = {r["id"]: r["ok"] for r in map(json.loads, done.stdout.splitlines())}
+                    self.assertEqual(verdicts, {"sets": True, "plain": False, "other": True},
+                                     done.stdout + done.stderr[-2000:])
+
     def test_a_log_nobody_reads_costs_nothing(self):
         # The reader of the engine's standard error went away. A candidate that printed was refused for it,
         # the lane that had to say a worker died never put the spare in its place, and the pool ended with

@@ -20,6 +20,7 @@ import Init.Data.String.Legacy
 import Lean.Turbo.ParallelBlocks
 import Lean.Compiler.InitAttr
 import Lean.Compiler.MetaAttr
+import Std.Sync.Mutex
 
 /-! Resident checking. Each call starts from the warm
 command state. All new declarations are replayed through the kernel, and the
@@ -72,15 +73,16 @@ structure Result where
   check is then undecided, a timeout (`markInterrupted`; B281, B288). -/
   unsettled : Bool := false
 
-/-- The references in which a file's or a request's commands can keep state for the commands after them, outside
-Lean's command state: those that the imported libraries made with `initialize` (an `[init]` declaration of type
-`IO.Ref` or `ST.Ref`, in a module outside `Init`, `Std`, `Lean` and `Lake`), in which Mathlib keeps a file's own state
-(`#allow_unused_tactic`, the `linter.minImports` linter) and the hooks of its tactics (`ring_nf`'s cleanup,
-`linarith`'s preprocessing), Lean's own registries that code can add to after the imports (`leanRegistries`) and
-its settings that `lean` sets once, as it starts (`leanSettings`). A process that checks one file or request after
-another keeps what each leaves in them, where `lean` begins every file with the values that the imports left. Each
-is listed with that value, recorded by the first `resetLibraryRefs`. A value is held as a `Nat`, a type whose values
-may be scalars, and is only put back or compared by its address, never read. -/
+/-- The references in which a file's or a request's commands can keep state for the commands after them, outside Lean's
+command state: those that the imported libraries made with `initialize` (an `[init]` declaration of type `IO.Ref` or
+`ST.Ref`, or the reference of one of type `Std.Mutex` (B479), in a module outside `Init`, `Std`, `Lean` and `Lake`), in
+which Mathlib keeps a file's own state (`#allow_unused_tactic`, the `linter.minImports` linter, whether
+`linter.style.header` found the file imported in its library's root) and the hooks of its tactics (`ring_nf`'s cleanup,
+`linarith`'s preprocessing), Lean's own registries that code can add to after the imports (`leanRegistries`) and its
+settings that `lean` sets once, as it starts (`leanSettings`). A process that checks one file or request after another
+keeps what each leaves in them, where `lean` begins every file with the values that the imports left. Each is listed
+with that value, recorded by the first `resetLibraryRefs`. A value is held as a `Nat`, a type whose values may be
+scalars, and is only put back or compared by its address, never read. -/
 private builtin_initialize libraryRefs : IO.Ref (Option (Array (IO.Ref Nat × Nat))) ← IO.mkRef none
 
 /-- Lean's own registries that a file's or a request's code can add to after the imports, because the function that
@@ -122,9 +124,14 @@ private unsafe def importedLibraryRefsUnsafe (env : Environment) : IO (Array (IO
       if initDecl.isAnonymous then continue
       if mod.irPhases == .runtime && getIRPhases env decl == .runtime then continue
       let some ci := env'.find? decl | continue
-      unless ci.type.isAppOf ``IO.Ref || ci.type.isAppOf ``ST.Ref do continue
-      if let .ok ref := env.evalConst (checkMeta := false) (IO.Ref Nat) {} decl then
-        refs := refs.push (ref, ← ref.get)
+      if ci.type.isAppOf ``IO.Ref || ci.type.isAppOf ``ST.Ref then
+        if let .ok ref := env.evalConst (checkMeta := false) (IO.Ref Nat) {} decl then
+          refs := refs.push (ref, ← ref.get)
+      else if ci.type.isAppOf ``Std.Mutex then
+        -- A mutex holds its value in a reference, which `atomically` hands to what it runs (B479).
+        if let .ok mutex := env.evalConst (checkMeta := false) (Std.Mutex Nat) {} decl then
+          let ref ← mutex.atomically (m := IO) (show Std.AtomicT Nat IO (IO.Ref Nat) from fun ref => pure ref)
+          refs := refs.push (ref, ← ref.get)
   for decl in leanRegistries ++ leanSettings do
     if let .ok ref := env.evalConst (checkMeta := false) (IO.Ref Nat) {} decl then
       refs := refs.push (ref, ← ref.get)

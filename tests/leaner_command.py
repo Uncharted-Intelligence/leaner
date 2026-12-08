@@ -1074,6 +1074,33 @@ class LeanerCheck(unittest.TestCase):
         verdicts = {v["id"]: v["ok"] for v in map(json.loads, done.stdout.splitlines())}
         self.assertEqual(verdicts, {"a.lean": True, "b.lean": True}, done.stdout + done.stderr)
 
+    def test_a_file_starts_with_what_its_imports_left_in_a_librarys_mutexes(self):
+        # A library can keep a file's state in a mutex of its own (`Std.Mutex`, which holds it in a reference), as
+        # Mathlib's `linter.style.header` keeps whether the file is imported in its library's root. A worker checks
+        # one file after another, and such a mutex kept what the file before had put there: `b.lean`, whose tactic
+        # needs a flag that only `a.lean` sets, was correct after it (B479), where `lean` rejects it.
+        lib = ("import Lean\nopen Lean Elab Command Tactic\n\n"
+               "initialize flag : Std.Mutex Bool ← Std.Mutex.new false\n\n"
+               "elab \"set_flag\" : command => flag.atomically (set true)\n\n"
+               "elab \"flagged\" : tactic => do\n"
+               "  unless ← flag.atomically get do throwError \"the flag is not set\"\n"
+               "  evalTactic (← `(tactic| trivial))\n")
+        (self.dir / "Flag.lean").write_text(lib)
+        comp = subprocess.run([str(LEAN), "-o", "Flag.olean", "Flag.lean"], cwd=self.dir, capture_output=True,
+                              text=True, env=ENV)
+        self.assertEqual(comp.returncode, 0, comp.stdout + comp.stderr)
+        env = dict(ENV, LEAN_PATH=str(self.dir))
+        files = {"a.lean": ("import Flag\n\nset_flag\n\ntheorem a : True := by flagged\n", True),
+                 "b.lean": ("import Flag\n\ntheorem b : True := by flagged\n", False)}
+        for name, (text, ok) in files.items():
+            (self.dir / name).write_text(text)
+            done = subprocess.run([str(LEAN), name], cwd=self.dir, capture_output=True, text=True, env=env)
+            self.assertEqual(done.returncode == 0, ok, (name, done.stdout + done.stderr))
+        done = subprocess.run([str(LEANER), "check", "--json", "--jobs", "1", *files], cwd=self.dir,
+                              capture_output=True, text=True, env=env, timeout=120)
+        verdicts = {v["id"]: v["ok"] for v in map(json.loads, done.stdout.splitlines())}
+        self.assertEqual(verdicts, {"a.lean": True, "b.lean": False}, done.stdout + done.stderr)
+
     def test_a_file_that_turns_off_leans_snapshot_option_is_checked_as_lean_checks_it(self):
         # The checker elaborated a whole file as `lean` does (linters on a copy of the command's state, a theorem's
         # messages kept in its task) only in options with `internal.cmdlineSnapshots` on, which it sets for a file as

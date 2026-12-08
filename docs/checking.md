@@ -44,9 +44,9 @@ limits count on in the thread that checks it (`IO.setNumHeartbeats`). The
 process gives them back after each request, so that every request begins with
 the folder and the environment variables the engine was started with, as `lean
 FILE` begins every file, and with a heartbeat count that no request before it
-set. So too for the state that the imported libraries keep in references of
-their own, such as the list of tactics that Mathlib's `#allow_unused_tactic`
-adds to, for Lean's own registries that code can add to after the imports,
+set. So too for the state that the imported libraries keep in references or
+mutexes of their own, such as the list of tactics that Mathlib's
+`#allow_unused_tactic` adds to, for Lean's own registries that code can add to after the imports,
 such as the linters of `addLinter` and the names of
 `registerInternalExceptionId`, for the search path that Lean finds modules
 through (`Lean.searchPathRef`) and for the generator that `IO.rand` draws from:

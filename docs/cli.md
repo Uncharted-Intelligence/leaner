@@ -86,10 +86,10 @@ These things still differ from `lean`:
   (the names of `registerInternalExceptionId`, for one), with the search path
   that `lean` starts with, with the state that the process's random generator
   (`IO.rand`) started with, and with the values that the imported libraries'
-  `initialize` references held once the imports were loaded, whatever the files
-  before it did with them (Mathlib keeps a file's `#allow_unused_tactic` there,
-  for one). Other global state that a file's own code changes, Lean's own
-  included, carries over to the next file.
+  `initialize` references and mutexes held once the imports were loaded,
+  whatever the files before it did with them (Mathlib keeps a file's
+  `#allow_unused_tactic` there, for one). Other global state that a file's own
+  code changes, Lean's own included, carries over to the next file.
 - A command's tasks run to their end before the next command is elaborated, and
   what `lean` runs in a task for a theorem's proof or for the linters runs before
   the command goes on. So a task that waits for what its command does after
