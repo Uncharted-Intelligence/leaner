@@ -1046,12 +1046,12 @@ class SpeedFeatures(unittest.TestCase):
         # A kernel check that ended shortly before its deadline freed the caches it had filled where it ended, which
         # takes about two thirds as long as filling them and has no interruption point: a deadline that came meanwhile
         # was seen only once they were freed. `decide +kernel` on the length of a list of 200,000 numbers checks its
-        # lemma in the kernel twice, when the tactic adds it and when the worker checks what the proof added, each
-        # check filling its caches for about 30% of the request's time and freeing them for about 20%. The request is
-        # timed without a deadline, then sent with a deadline at 35% of that time, while the first check's caches are
-        # freed: it was answered 1,554 and 1,567 ms after its deadline of 3,410 and 3,425 ms on an M5 Max. The caches
-        # are now freed a piece at a time while a deadline can come, and what is left once it has is freed after the
-        # answer (B403).
+        # lemma in the kernel twice, when the tactic adds it and when the worker checks what the proof added, each check
+        # filling its caches for about 30% of the request's time and freeing them for about 20%. The request is timed
+        # without a deadline, then sent with a deadline at 40% of that time, while the first check's caches are freed:
+        # it was answered 1,049 and 1,101 ms after its deadlines of 4,038 and 4,028 ms on an M5 Max. The caches are now
+        # freed a piece at a time while a deadline can come, and what is left once it has is freed after the answer
+        # (B403).
         header = "def slowList (n : Nat) : List Nat := (List.range n).map (· % 7)"
         statement = "(slowList 200000).length = 200000"
         row = dict(id="long", header=header, cmd=f"theorem proof : {statement} := by decide +kernel", target="proof",
@@ -1059,9 +1059,36 @@ class SpeedFeatures(unittest.TestCase):
         [alone] = batch([row], "--mode", "pool", "--jobs", "1", "--spares", "0")
         self.assertTrue(alone["ok"], alone)
         took = alone["ms"] - alone["t_setup"]
-        deadline = round(0.35 * took)
+        deadline = round(0.40 * took)
         [got] = batch([dict(row, deadline_ms=deadline)], "--mode", "pool", "--jobs", "1", "--spares", "0")
-        self.assertLess(got["ms"] - got["t_setup"], deadline + 0.08 * took, (took, got))
+        self.assertLess(got["ms"] - got["t_setup"], deadline + 0.04 * took, (took, got))
+
+    def test_a_check_that_ends_near_its_cancellation_is_answered_before_its_caches_are_freed(self):
+        # As with a deadline (B403), a cancellation that came while the kernel freed the caches of a check that had
+        # ended was seen only once they were freed: they were freed a piece at a time only while a deadline could come.
+        # The request of the test above, streamed without a deadline and cancelled at 40% of its time alone, while the
+        # first check's caches are freed, was answered 1,010 and 1,011 ms after the cancellation on an M5 Max. They are
+        # now freed a piece at a time in every worker that takes cancellations (B403b).
+        header = "def slowList (n : Nat) : List Nat := (List.range n).map (· % 7)"
+        statement = "(slowList 200000).length = 200000"
+        row = dict(id="long", header=header, cmd=f"theorem proof : {statement} := by decide +kernel", target="proof",
+                   statement=statement)
+        [alone] = batch([row], "--mode", "pool", "--jobs", "1", "--spares", "0")
+        self.assertTrue(alone["ok"], alone)
+        took = (alone["ms"] - alone["t_setup"]) / 1000
+        with Server("--mode", "pool", "--stream", "--jobs", "1", "--spares", "0") as server:
+            # The pool is ready, and the worker began the request when it was sent.
+            server.send(request("warm"))
+            self.assertTrue(server.receive()["ok"])
+            began = time.monotonic()
+            server.send(row)
+            time.sleep(alone["t_setup"] / 1000 + 0.40 * took)
+            canceled = time.monotonic()
+            server.send(dict(op="cancel", id="long"))
+            got = server.receive()
+            answered = time.monotonic() - canceled
+        self.assertEqual((got["id"], got["ok"], got["canceled"]), ("long", False, True), got)
+        self.assertLess(answered, 0.04 * took, (took, canceled - began, answered, got))
 
     def test_a_check_stopped_in_the_kernel_is_answered_first_in_every_mode(self):
         # The pool's workers and the tactic server answer a check stopped in the kernel before they free the caches the
@@ -2660,9 +2687,10 @@ class SpeedFeatures(unittest.TestCase):
         # caches where it ended, past the deadline and the second the server allows, and the watchdog ended the server
         # with status 124. `decide +kernel` on the length of a list of 200,000 numbers checks its lemma in the kernel
         # twice, when the tactic adds it and when the step is judged, each check filling caches that take about two
-        # thirds as long again to free. The step is timed without a timeout, then applied with a timeout at 35% of that
-        # time, which comes while the first check's caches are freed (from about 30% to 50% of it): the step now fails
-        # at its deadline, and the server goes on.
+        # thirds as long again to free. The step is timed without a timeout, then applied with a timeout at 40% of that
+        # time, which comes while the first check's caches are freed (from about 30% to 50% of it): with timeouts of
+        # 4,085 and 4,106 ms, the step was answered about 1.0 s late, and the watchdog ended the server once (status
+        # 124). The step now fails at its deadline, and the server goes on.
         preamble = "def slowList (n : Nat) : List Nat := (List.range n).map (· % 7)"
         with Server("--mode", "tactic") as p:
             root = p.call(op="init", preamble=preamble, decl="theorem long : (slowList 200000).length = 200000 := by")
@@ -2670,12 +2698,12 @@ class SpeedFeatures(unittest.TestCase):
             alone = p.call(op="apply", state=root["state"], tactic="decide +kernel")
             took = time.monotonic() - began
             self.assertTrue(alone.get("proved"), alone)
-            timeout_ms = round(350 * took)
+            timeout_ms = round(400 * took)
             began = time.monotonic()
             late = p.call(op="apply", state=root["state"], tactic="decide +kernel", timeout_ms=timeout_ms)
             answered = time.monotonic() - began
             self.assertEqual((late["ok"], late.get("exit")), (False, None), late)
-            self.assertLess(answered, timeout_ms / 1000 + 0.08 * took, (took, late))
+            self.assertLess(answered, timeout_ms / 1000 + 0.04 * took, (took, late))
             self.assertTrue(p.call(op="apply", state=root["state"], tactic="skip")["ok"])
 
     def test_a_step_that_never_stops_is_answered_before_the_server_exits(self):

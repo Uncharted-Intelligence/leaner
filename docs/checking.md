@@ -342,8 +342,8 @@ fill, seconds after a long reduction: the worker frees them once it has
 answered, before it begins its next request (as does `--mode inline`; in
 `--mode fork` the request's process ends without freeing them). So it does
 with the rest of the caches of a kernel check that ended shortly before the
-deadline: while a deadline can come, a kernel check frees its caches a piece
-at a time, and stops when the deadline comes.
+deadline or a cancellation: while either can come, a kernel check frees its
+caches a piece at a time, and stops when one comes.
 A check that never reaches an interruption point, such
 as native code in a loop, or that waits where there is none, as `IO.wait` does,
 is stopped by `--timeout`, which replaces the worker. A cancellation signal stops

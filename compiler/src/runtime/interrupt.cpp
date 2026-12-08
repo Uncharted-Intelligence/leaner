@@ -125,14 +125,13 @@ extern "C" LEAN_EXPORT void lean_turbo_clear_interrupt_thrown(void) { g_interrup
 
 extern "C" uint8_t lean_turbo_held(void);
 extern "C" uint8_t lean_turbo_armed(void);
-extern "C" uint64_t lean_turbo_get_deadline(void);
 extern "C" uint8_t lean_turbo_cancel_requested(void);
 extern "C" uint8_t lean_turbo_deadline_passed(void);
 
-// Leaner: whether the check running on this thread has a deadline that can stop it: its cancellation token, or the
-// worker's wall-clock deadline (B403).
+// Leaner: whether something can stop the check running on this thread: its cancellation token, or, in a worker that
+// takes them (`lean_turbo_armed`), a cancellation signal or the worker's wall-clock deadline (B403, B403b).
 extern "C" LEAN_EXPORT uint8_t lean_turbo_stop_possible(void) {
-    return g_cancel_tk != nullptr || (lean_turbo_armed() && lean_turbo_get_deadline() != 0) ? 1 : 0;
+    return g_cancel_tk != nullptr || lean_turbo_armed() ? 1 : 0;
 }
 
 // Leaner: whether `check_interrupted` would throw now, reading the clock rather than on one call in 64. The kernel's
