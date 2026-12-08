@@ -607,7 +607,8 @@ def parseReq (line : String) (n : Nat) (fromPool := false) : Req :=
   | .error e => { id := s!"parse-error-{n}", cmd := "", unreadable := some s!"not JSON: {e}", raw := line }
   | .ok j =>
     let (id, badId) := requestId j n
-    match (badId.map Except.error).getD (budgetField? j "deadline_ms") with
+    let bad? := badId <|> textFieldError? j ["cmd", "header", "statement", "target", "file"]
+    match (bad?.map Except.error).getD (budgetField? j "deadline_ms") with
     | .error e => { id, cmd := "", unreadable := some e, raw := line }
     | .ok deadlineMs =>
       { id, deadlineMs
@@ -1645,6 +1646,9 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
             let alts := alts?.getD #[]
             if alts.isEmpty then
               say (failJson id "race without alternatives")
+              continue
+            if let some why := textFieldError? j ["header", "statement", "target"] then
+              say (failJson id why)
               continue
             let header := (j.getObjValAs? String "header").toOption
             let statement := (j.getObjValAs? String "statement").toOption

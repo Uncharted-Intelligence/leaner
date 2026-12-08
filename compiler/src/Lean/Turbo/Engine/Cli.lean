@@ -270,15 +270,16 @@ def runRegular (args : List String) : IO UInt32 := do
   let t1 ← IO.monoMsNow
   IO.eprintln s!"[lean-regular-turbo] imported '{cfg.imports}' in {t1 - t0} ms ({env.header.moduleNames.size} modules)"
 
-  -- Gather the fragments: either one source file, or one JSON object per line.
-  let mut frags : Array (String × String × Option String × Option String × Option String) := #[]
+  -- Gather the fragments: either one source file, or one JSON object per line. A line that cannot be read
+  -- carries the reason, and is refused with it, unchecked.
+  let mut frags : Array (String × String × Option String × Option String × Option String × Option String) := #[]
   match cfg.file with
   | some path =>
     let src ← IO.FS.readFile path
     -- With the strict policy, the entire file is model text. Only an explicit JSON header
     -- is trusted, so the stock file convenience must not strip its imports.
     let text ← if cfg.strict then pure src else withoutHeader src path
-    frags := #[(path, text, cfg.target, none, cfg.statement)]
+    frags := #[(path, text, cfg.target, none, cfg.statement, none)]
   | none =>
     let stdin ← IO.getStdin
     repeat
@@ -287,21 +288,23 @@ def runRegular (args : List String) : IO UInt32 := do
       let t := line.trimAscii.toString
       if t.isEmpty then continue
       match parseJson t with
-      | .error e => frags := frags.push (s!"parse-error-{frags.size}", s!"-- {e}", none, none, none)
+      | .error e => frags := frags.push (s!"parse-error-{frags.size}", "", none, none, none, some e)
       | .ok j =>
         let id := (j.getObjValAs? String "id").toOption.getD s!"req-{frags.size}"
         let cmd := (j.getObjValAs? String "cmd").toOption.getD ""
         let target := (j.getObjValAs? String "target").toOption
         let header := (j.getObjValAs? String "header").toOption
-        frags := frags.push (id, cmd, target, header, (j.getObjValAs? String "statement").toOption)
+        frags := frags.push (id, cmd, target, header, (j.getObjValAs? String "statement").toOption,
+          textFieldError? j ["cmd", "header", "statement", "target"])
 
   let mut okN := 0
   let mut badN := 0
-  for (id, cmd, target, header, statement) in frags do
+  for (id, cmd, target, header, statement, unreadable) in frags do
     -- SIGALRM backstop: heartbeats bound elaboration, but not every way a
     -- tactic can hang goes through the heartbeat counter.
     if cfg.timeoutS > 0 then setLimits 0 (UInt32.ofNat cfg.timeoutS)
-    let res ← try checkAgainst warm cmd (collectAx := cfg.axioms) (target := target)
+    let res ← if let some why := unreadable then pure { ok := false, errors := #[why] : CheckResult } else
+              try checkAgainst warm cmd (collectAx := cfg.axioms) (target := target)
                     (header := header) (statement := statement) (strict := cfg.strict)
               catch e => pure { ok := false, errors := #[e.toString] : CheckResult }
     if cfg.timeoutS > 0 then setLimits 0 0

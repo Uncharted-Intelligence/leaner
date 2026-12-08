@@ -291,6 +291,50 @@ class SpeedFeatures(unittest.TestCase):
             server.send(request("read"))
             self.assertTrue(server.receive()["ok"])
 
+    def test_a_text_that_is_no_string_is_refused(self):
+        # A `header` that was no string, such as a list of lines, was dropped without a word, and the statement was
+        # checked in another scope than its caller set: the first request below was accepted with its header unread.
+        # A `cmd`, `statement` or `target` that was no string was refused for another reason (no declaration, a
+        # missing statement). As a `deadline_ms` that is no number is, a text that is no string is refused under the
+        # request's id, in a batch, a stream and a race and by `lean --turbo regular`; `null` is no text (B457).
+        proof = "theorem proof : True := trivial"
+        rows = [dict(request("list_header", proof), header=["open Nat"]), dict(request("number_header", proof), header=5),
+                dict(request("null_header", proof), header=None), dict(request("number_statement", proof), statement=5),
+                dict(request("object_target", proof), target={"name": "proof"}), dict(request("number_cmd"), cmd=5),
+                request("fine", proof)]
+        refused = {"list_header": "header", "number_header": "header", "number_statement": "statement",
+                   "object_target": "target", "number_cmd": "cmd"}
+
+        def verify(got, how):
+            self.assertEqual({i: r["ok"] for i, r in got.items()}, {r["id"]: r["id"] not in refused for r in rows},
+                             (how, got))
+            for i, key in refused.items():
+                self.assertIn(f"`{key}` must be a string", got[i]["errors"][0], (how, got[i]))
+        lines = "".join(json.dumps(r) + "\n" for r in rows)
+        for mode in ("pool", "inline", "fork"):
+            with tempfile.TemporaryDirectory(prefix="leaner-batch-") as scratch:
+                p = subprocess.run([LEAN, "-j2", "--turbo", "--imports", "Lean", "--jobs", "1", "--spares", "0",
+                                    "--scratch", scratch, "--mode", mode], input=lines, text=True, capture_output=True,
+                                   timeout=60, env=dict(os.environ, LEAN_NUM_THREADS="2"))
+            self.assertEqual(p.returncode, 0, (mode, p.stderr[-600:]))
+            verify({r["id"]: r for r in map(json.loads, p.stdout.splitlines())}, mode)
+        with Server("--mode", "pool", "--stream", "--spares", "0", "--jobs", "1") as server:
+            got = {}
+            for row in rows:
+                server.send(row)
+                answer = server.receive()
+                got[answer["id"]] = answer
+            verify(got, "stream")
+            server.send(dict(op="race", id="race", target="proof", statement="True", header=["open Nat"],
+                             alternatives=[proof]))
+            got = server.receive()
+            self.assertEqual((got["id"], got["ok"]), ("race", False), got)
+            self.assertIn("`header` must be a string", got["errors"][0], got)
+        p = subprocess.run([LEAN, "-j2", "--turbo", "regular", "--imports", "Lean"], input=lines, text=True,
+                           capture_output=True, timeout=60, env=dict(os.environ, LEAN_NUM_THREADS="2"))
+        self.assertEqual(p.returncode, 1, p.stderr[-600:])
+        verify({r["id"]: r for r in map(json.loads, p.stdout.splitlines())}, "regular")
+
     def test_a_candidate_may_begin_with_any_comment(self):
         # The pool marked a request it could not read by a comment at the start of its `cmd`, and refused any
         # request whose `cmd` began so: a candidate that begins with that comment was refused unchecked, where

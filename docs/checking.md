@@ -61,6 +61,10 @@ The resident checker refuses unknown fields, so that a misspelled field cannot
 change what is checked. The pool ignores unknown top-level fields and logs a
 warning once per field name on standard error; put extra row data under
 `metadata` to keep stderr clean and catch typos like `deadlines_ms`.
+A field of the table given as another kind of value is refused, not ignored:
+a `cmd`, `target`, `statement` or `header` that is not a string, or a
+`deadline_ms` that is not a natural number, is answered `ok: false` with the
+reason (`null` stands for a field not given).
 The pool skips a line that is empty or holds only spaces, tabs and carriage
 returns, and does not answer it. A pool request without an `id` is named
 `req-N`, where N is its position among the other lines, counting from 0 (`race`

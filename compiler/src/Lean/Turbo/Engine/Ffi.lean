@@ -154,6 +154,16 @@ def budgetField? (j : Json) (key : String) : Except String (Option Nat) :=
     else throw s!"`{key}` must be a natural number"
   | .ok _ => throw s!"`{key}` must be a natural number"
 
+/-- Why a request cannot be read for the first of `keys` it gives as something other than a string, a text such as
+`header` or `statement`. An absent field or `null` is no text, as an absent budget is none. Anything else is an
+error, not an absent field: read as absent, a `header` given as a list of lines was dropped, and the statement was
+checked in another scope than its caller set (B457). -/
+def textFieldError? (j : Json) (keys : List String) : Option String :=
+  keys.findSome? fun key =>
+    match j.getObjVal? key with
+    | .error _ | .ok .null | .ok (.str _) => none
+    | .ok _ => some s!"`{key}` must be a string"
+
 /-- Stop the check in progress once `ms` milliseconds have passed; `0` clears the deadline. -/
 def setDeadlineMs (ms : Nat) : IO Unit := do
   if ms == 0 then Lean.Turbo.setDeadline 0
