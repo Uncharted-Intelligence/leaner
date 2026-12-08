@@ -354,7 +354,8 @@ with the rest of the caches of a kernel check that ended shortly before the
 deadline or a cancellation: while either can come, a kernel check frees its
 caches a piece at a time, and stops when one comes. The resident checker's
 supervisor sends its worker the next request, and starts that request's
-`--timeout-ms`, once the worker has freed them.
+`--timeout-ms`, once the worker has freed them; at the end of its input, it
+exits without waiting for the free.
 A check that never reaches an interruption point, such
 as native code in a loop, or that waits where there is none, as `IO.wait` does,
 is stopped by `--timeout`, which replaces the worker. A cancellation signal stops

@@ -470,6 +470,8 @@ private def serve (cfg : Config) (args : List String) (forwarded : Array String)
   try
     writeJson output <| withPid (Json.mkObj [("event", toJson "ready"), ("protocol", toJson (1 : Nat)),
       ("imports", toJson cfg.imports)]) (← current.get).child.pid
+    -- Whether the worker is freeing what the kernel kept for a stopped check, as its last reply said.
+    let freeing ← IO.mkRef false
     repeat
       let line ← input.getLine
       if line.isEmpty then break
@@ -477,16 +479,22 @@ private def serve (cfg : Config) (args : List String) (forwarded : Array String)
       match parseJson line with
       | .error e => writeJson output <| resultJson .null { errors := #[e] } "invalid-request"
       | .ok req =>
-        let worker ← current.get
-        let (reply, restart, freeing) ← dispatch worker line req cfg.timeoutMs cfg.cancelGraceMs
-        writeJson output reply
         -- The next request is sent, and its `--timeout-ms` begins, once the worker has freed what the kernel kept
-        -- for a stopped check (B410); a worker that does not report it in time is replaced. Only then is the report
-        -- awaited: waiting takes the worker's next line.
-        let freed ← if freeing then awaitFreed worker (cfg.timeoutMs + cfg.cancelGraceMs) else pure true
-        if restart || !freed then
+        -- for a stopped check (B410); a worker that does not report it in time is replaced. The report is awaited
+        -- only once there is a request to send, so that a client that closes stdin is not kept waiting for the free
+        -- (B410b); waiting takes the worker's next line, the one after its reply.
+        if ← freeing.swap false then
+          unless ← awaitFreed (← current.get) (cfg.timeoutMs + cfg.cancelGraceMs) do
+            stop (← current.get)
+            current.set (← start cfg args forwarded)
+        let worker ← current.get
+        let (reply, restart, frees) ← dispatch worker line req cfg.timeoutMs cfg.cancelGraceMs
+        writeJson output reply
+        if restart then
           stop worker
           current.set (← start cfg args forwarded)
+        else
+          freeing.set frees
     return 0
   finally stop (← current.get)
 

@@ -1207,6 +1207,54 @@ class SpeedFeatures(unittest.TestCase):
                     resident.wait()
                 resident.stdout.close()
 
+    def test_a_resident_checker_whose_input_ends_after_a_stopped_check_exits_at_once(self):
+        # After a check stopped in the kernel, the resident checker's supervisor waited for its worker to report the
+        # kernel's caches freed (B410) before it read its next line, so a client that closed its input right after
+        # such an answer waited for the free, about two thirds as long as the check took to fill them, before the
+        # process exited: 1.8 s with `--timeout-ms 2500`, against 0.08 s before B410 (M5 Max). The supervisor now
+        # waits for the free only before it sends the next request (B410b).
+        header = "def slowList (n : Nat) : List Nat := (List.range n).map (· % 7)"
+
+        def row(rid, n):
+            statement = f"(slowList {n}).length = {n}"
+            return dict(id=rid, header=header, cmd=f"theorem proof : {statement} := by decide +kernel", target="proof",
+                        statement=statement)
+
+        resident = subprocess.Popen([LEAN, "-j1", "--turbo", "--imports", "Lean", "--timeout-ms", "4000",
+                                     "--cancel-grace-ms", "1500"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, text=True, bufsize=1)
+
+        def answer(req=None):
+            if req is not None:
+                resident.stdin.write(json.dumps(req) + "\n")
+                resident.stdin.flush()
+            ready, _, _ = select.select([resident.stdout], [], [], 60)
+            self.assertTrue(ready, "resident response deadline")
+            return json.loads(resident.stdout.readline())
+
+        try:
+            self.assertEqual(answer()["event"], "ready")
+            self.assertTrue(answer(row("warm", 1000))["ok"])
+            stopped = answer(row("long", 400000))
+            self.assertEqual((stopped["ok"], stopped["status"]), (False, "canceled"), stopped)
+            began = time.monotonic()
+            resident.stdin.close()
+            resident.wait(timeout=30)
+            took = time.monotonic() - began
+            self.assertEqual(resident.returncode, 0)
+            # The free takes about 2.7 s here.
+            self.assertLess(took, 1.0)
+        finally:
+            if not resident.stdin.closed:
+                resident.stdin.close()
+            try:
+                resident.wait(timeout=15)
+            finally:
+                if resident.poll() is None:
+                    resident.kill()
+                    resident.wait()
+                resident.stdout.close()
+
     def test_a_check_ends_at_its_deadline_while_a_task_it_logged_has_not(self):
         # A check reads the messages of the tasks a candidate logs (`logSnapshotTask`), and waited for them past its
         # deadline: a task that never ends (here one that waits for a promise nobody resolves) held the worker until
