@@ -1114,7 +1114,8 @@ def handle (warm : Command.State) (fresh : Fresh) (wd : Watchdog)
         return ← isolatedStep warm fresh ps tac hb timeoutMs scratch prepared?
       -- What the kernel built for a check that the deadline stops is freed once the step is answered (`serverLoop`):
       -- freed where the kernel stops, it held back the answer, and could take longer than the grace and end the
-      -- server (B399). An earlier candidate's of `apply_many` is freed first, so that one at a time is kept.
+      -- server (B399). An earlier candidate's of `apply_many` is freed first, so that one at a time is kept (and
+      -- `apply_many` frees it before the candidate's clock starts).
       freeDeferredKernelStates
       deferKernelFrees true
       let tk? ← wd.arm timeoutMs id
@@ -1196,6 +1197,9 @@ def handle (warm : Command.State) (fresh : Fresh) (wd : Watchdog)
           let mut outcomes : Array CandidateOutcome := #[]
           for i in [0:toRun.size] do
             let tac := toRun[i]!
+            -- What the kernel kept for the candidate before, stopped in the kernel, is freed before this one's clock
+            -- starts, so that this one's `ms` is what it took (B417). The last one's is freed once all are answered.
+            freeDeferredKernelStates
             let ts ← IO.monoMsNow
             -- Per tactic, not per request: a batch of 32 candidates should not
             -- give one runaway 32 times the budget.

@@ -2894,6 +2894,9 @@ class SpeedFeatures(unittest.TestCase):
                 many = p.call(op="apply_many", state=root["state"], tactics=["decide +kernel", "skip"], timeout_ms=3000)
                 self.assertEqual(([r["ok"] for r in many["results"]], many.get("exit")), ([False, True], None), many)
                 self.assertIn("3000 ms deadline", many["results"][0]["error"], many)
+                # The time reported for `skip` included the free of what the kernel kept for the candidate before it,
+                # 1,923 ms with one lane (B417).
+                self.assertLess(many["results"][1]["ms"], 500, many)
                 self.assertTrue(p.call(op="apply", state=root["state"], tactic="skip")["ok"])
 
     def test_a_step_whose_check_ends_near_its_deadline_is_answered_in_time(self):
@@ -2961,6 +2964,8 @@ class SpeedFeatures(unittest.TestCase):
                 self.assertIn("3000 ms deadline", many["results"][0].get("error", ""), many)
                 deadline, now = map(int, Path(left).read_text().split())
                 self.assertGreater((deadline - now) / 1e6, 2400, many)
+                # Nor is the free counted in the time reported for the second candidate (B417).
+                self.assertLess(many["results"][1]["ms"], 500, many)
                 self.assertTrue(p.call(op="apply", state=root["state"], tactic="skip")["ok"])
 
     @unittest.skipIf(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") < 12 << 30,
