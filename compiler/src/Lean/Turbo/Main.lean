@@ -304,12 +304,12 @@ private def workerMain (cfg : Config) (opts : Options) : IO UInt32 := do
   repeat
     let line ← input.getLine
     if line.isEmpty then break
-    let response ← withCandidateStreams do
+    let (response, freeing) ← withCandidateStreams do
       match parseJson line with
-      | .error e => pure <| resultJson .null { errors := #[e] } "invalid-request"
+      | .error e => pure (resultJson .null { errors := #[e] } "invalid-request", false)
       | .ok json =>
         match decodeOperation json with
-        | .error e => pure <| resultJson .null { errors := #[e] } "invalid-request"
+        | .error e => pure (resultJson .null { errors := #[e] } "invalid-request", false)
         | .ok op =>
           Engine.cancelReset
           -- `--deadline-ms` is each check's budget. A `prepare` builds what later checks use, which is not
@@ -317,10 +317,17 @@ private def workerMain (cfg : Config) (opts : Options) : IO UInt32 := do
           let deadline? := (Engine.budgetField? json "deadline_ms").toOption.join
           Engine.setDeadlineMs (if op matches .prepare .. then deadline?.getD 0 else deadline?.getD cfg.deadlineMs)
           let response ← execute base cfg store op
+          -- The kernel keeps what it built only for a check that a stop reached, a deadline or the supervisor's
+          -- signal, and then the cancellation stays requested, or the deadline passed, until the next request.
+          let freeing := (← Lean.Turbo.cancelRequested) || (← Lean.Turbo.deadlinePassed)
           Engine.setDeadlineMs 0
-          pure response
-    writeJson output response
+          pure (response, freeing)
+    -- After such a check the worker says it frees what the kernel kept, and reports when it is done: the supervisor
+    -- sends the next request only then, so that the free, which takes seconds after a long reduction, does not count
+    -- against that request's `--timeout-ms` (B410).
+    writeJson output (if freeing then response.setObjVal! "freeing" (toJson true) else response)
     Engine.freeDeferredKernelStates
+    if freeing then writeJson output <| Json.mkObj [("event", toJson "freed")]
   if cfg.blocksDir.isNone then ParallelBlocks.removeOwnFiles
   return 0
 
@@ -421,20 +428,40 @@ private def send (worker : Worker) (line : String) : IO Unit := do
 private def withPid (json : Json) (pid : UInt32) : Json :=
   json.setObjVal! "worker_pid" (toJson pid.toNat)
 
-private def dispatch (worker : Worker) (line : String) (req : Json) (timeoutMs graceMs : Nat) : IO (Json × Bool) := do
+/-- The reply for the client and whether the worker must be replaced; then whether the worker is freeing what the kernel
+kept for a stopped check (`awaitFreed`), which its reply says in a field of the worker protocol, removed here. -/
+private def dispatch (worker : Worker) (line : String) (req : Json) (timeoutMs graceMs : Nat) :
+    IO (Json × Bool × Bool) := do
   let id := (req.getObjVal? "id").toOption.getD .null
   match decodeOperation req with
-  | .error e => return (resultJson id { errors := #[e] } "invalid-request", false)
+  | .error e => return (resultJson id { errors := #[e] } "invalid-request", false, false)
   | .ok _ =>
     send worker line
     let reply ← awaitReply worker timeoutMs graceMs
     match reply with
     | .ok json =>
       if (json.getObjVal? "id").toOption == some id && (json.getObjValAs? Bool "ok").isOk then
-        return (withPid json worker.child.pid, false)
-      return (withPid (resultJson id { errors := #["invalid worker response"] } "worker-protocol-error") worker.child.pid, true)
+        match json with
+        | .obj fields =>
+          if (json.getObjValAs? Bool "freeing").toOption == some true then
+            return (withPid (.obj (fields.erase "freeing")) worker.child.pid, false, true)
+        | _ => pure ()
+        return (withPid json worker.child.pid, false, false)
+      return (withPid (resultJson id { errors := #["invalid worker response"] } "worker-protocol-error") worker.child.pid,
+        true, false)
     | .error e =>
-      return (withPid (resultJson id { errors := #[e] } e) worker.child.pid, true)
+      return (withPid (resultJson id { errors := #[e] } e) worker.child.pid, true, false)
+
+/-- After a reply that said the worker frees what the kernel kept for a stopped check: whether the worker reported the
+free done within `boundMs`. The free takes about two thirds as long as the check took to fill what it frees, and the
+check ran for at most `--timeout-ms` and `--cancel-grace-ms`, which is the bound the caller gives. -/
+private def awaitFreed (worker : Worker) (boundMs : Nat) : IO Bool := do
+  match ← awaitUntil worker (← worker.replies.recv) boundMs with
+  | some (some line) =>
+    match Json.parse line with
+    | .ok json => return (json.getObjValAs? String "event").toOption == some "freed"
+    | .error _ => return false
+  | _ => return false
 
 private def serve (cfg : Config) (args : List String) (forwarded : Array String) : IO UInt32 := do
   let current ← IO.mkRef (← start cfg args forwarded)
@@ -451,9 +478,13 @@ private def serve (cfg : Config) (args : List String) (forwarded : Array String)
       | .error e => writeJson output <| resultJson .null { errors := #[e] } "invalid-request"
       | .ok req =>
         let worker ← current.get
-        let (reply, restart) ← dispatch worker line req cfg.timeoutMs cfg.cancelGraceMs
+        let (reply, restart, freeing) ← dispatch worker line req cfg.timeoutMs cfg.cancelGraceMs
         writeJson output reply
-        if restart then
+        -- The next request is sent, and its `--timeout-ms` begins, once the worker has freed what the kernel kept
+        -- for a stopped check (B410); a worker that does not report it in time is replaced. Only then is the report
+        -- awaited: waiting takes the worker's next line.
+        let freed ← if freeing then awaitFreed worker (cfg.timeoutMs + cfg.cancelGraceMs) else pure true
+        if restart || !freed then
           stop worker
           current.set (← start cfg args forwarded)
     return 0

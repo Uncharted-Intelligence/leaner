@@ -1149,6 +1149,63 @@ class SpeedFeatures(unittest.TestCase):
                     resident.wait()
                 resident.stdout.close()
 
+    def test_a_request_after_a_check_stopped_in_the_kernel_has_its_whole_budget(self):
+        # The resident checker's worker answers a check stopped in the kernel and then frees the caches the kernel
+        # filled (B404), which takes about two thirds as long as filling them did. Its supervisor sent the next request
+        # at once and started that request's `--timeout-ms` then, so the free counted against it: with `--timeout-ms
+        # 4000`, a request that took 1.7 s alone, sent right after a check the supervisor stopped in the kernel at
+        # 4,000 ms, was answered `canceled` 4.0 s after it was sent, 1.4 s into its own check (M5 Max). The worker now
+        # says that it frees them, and the supervisor sends the next request, and starts its clock, once the worker
+        # reports them freed (B410).
+        header = "def slowList (n : Nat) : List Nat := (List.range n).map (· % 7)"
+
+        def row(rid, n):
+            statement = f"(slowList {n}).length = {n}"
+            return dict(id=rid, header=header, cmd=f"theorem proof : {statement} := by decide +kernel", target="proof",
+                        statement=statement)
+
+        resident = subprocess.Popen([LEAN, "-j1", "--turbo", "--imports", "Lean", "--timeout-ms", "4000",
+                                     "--cancel-grace-ms", "1500"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, text=True, bufsize=1)
+
+        def answer(req=None):
+            if req is not None:
+                resident.stdin.write(json.dumps(req) + "\n")
+                resident.stdin.flush()
+            ready, _, _ = select.select([resident.stdout], [], [], 60)
+            self.assertTrue(ready, "resident response deadline")
+            return json.loads(resident.stdout.readline())
+
+        try:
+            self.assertEqual(answer()["event"], "ready")
+            # The first check also builds the header's trusted context; the second times a list of 50,000 numbers.
+            self.assertTrue(answer(row("warm", 1000))["ok"])
+            unit = answer(row("unit", 50000))
+            self.assertTrue(unit["ok"], unit)
+            # A list whose check takes about 60% of the budget alone: past it once two thirds of the time a check
+            # stopped at 4,000 ms filled its caches, the free, are added.
+            n = round(50000 * 2400 / max(unit["ms"], 1))
+            alone = answer(row("alone", n))
+            self.assertEqual(alone["status"], "checked", alone)
+            self.assertTrue(1600 < alone["ms"] < 3200, (n, alone))
+            stopped = answer(row("long", 400000))
+            self.assertEqual((stopped["ok"], stopped["status"]), (False, "canceled"), stopped)
+            self.assertNotIn("freeing", stopped)
+            began = time.monotonic()
+            after = answer(row("after", n + 1))
+            took = time.monotonic() - began
+            self.assertEqual((after["ok"], after["status"], after["worker_pid"]), (True, "checked", stopped["worker_pid"]),
+                             (round(took, 3), after))
+        finally:
+            resident.stdin.close()
+            try:
+                resident.wait(timeout=15)
+            finally:
+                if resident.poll() is None:
+                    resident.kill()
+                    resident.wait()
+                resident.stdout.close()
+
     def test_a_check_ends_at_its_deadline_while_a_task_it_logged_has_not(self):
         # A check reads the messages of the tasks a candidate logs (`logSnapshotTask`), and waited for them past its
         # deadline: a task that never ends (here one that waits for a promise nobody resolves) held the worker until
