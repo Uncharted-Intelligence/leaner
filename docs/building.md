@@ -385,7 +385,10 @@ a body calls must exist in the base too, or the base cannot run the module's
 code. A function of Lean's whose body in Leaner calls one of Leaner's own
 declarations is therefore never copied into such a module: `leanerOnlyDecls` in
 `compiler/src/Lean/Compiler/LCNF/PhaseExt.lean` lists those declarations, besides
-`Lean.Turbo.*`, and against stock Lean the check fails on any other.
+`Lean.Turbo.*`, and against stock Lean the check fails on any other. Against a
+Leaner build as the base, pass `--stock` with stock Lean's `lean` of the same
+version: only the bodies of functions that stock Lean has count then, since no
+module outside Leaner calls Leaner's own functions.
 
 ## Updating upstream Lean
 

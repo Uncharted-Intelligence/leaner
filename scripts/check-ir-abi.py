@@ -20,7 +20,9 @@ other imported modules calls must be in the head with the base's signature, and 
 The check also goes the other way. A module that the head compiles for a package copies bodies of the head's own
 functions into its code: those it inlines, specializes, or unfolds as instances. The base runs that module's code when
 it imports the module, so every declaration that such a body calls must exist in the base, if the base has the function
-the body belongs to: one it lacks fails the check, and the base cannot run the module's code (B452).
+the body belongs to: one it lacks fails the check, and the base cannot run the module's code (B452). When the base is a
+Leaner build, pass `--stock` with stock Lean of the head's version: only the bodies of functions that stock Lean has
+count then, as Leaner's own functions are called by no module outside Leaner, which stock Lean could not run (B459).
 """
 import argparse
 import collections
@@ -208,17 +210,18 @@ def nameable(name):
     return not any(MADE.match(c) for c in name.split('.'))
 
 
-def uncallable(calls, has):
+def uncallable(calls, has, roots=None):
     """The calls (callee, `PHASE FUNCTION`) that a module may come to copy but whose callee `has` lacks.
 
     `calls` lists the calls in every body a module may copy. A module copies the body of a function it names, which
-    `has` has as well, then the bodies of the functions that the copied code calls, as far as those may be copied: at
-    the phase of the body that calls them, and, from a base body, at the mono phase too, where the copied code is
-    compiled further."""
+    `roots` (by default `has`) has as well, then the bodies of the functions that the copied code calls, as far as those
+    may be copied: at the phase of the body that calls them, and, from a base body, at the mono phase too, where the
+    copied code is compiled further."""
+    roots = has if roots is None else roots
     callees = collections.defaultdict(set)
     for callee, site in calls:
         callees[tuple(site.split(' ', 1))].add(callee)
-    queue = collections.deque(site for site in callees if site[1] in has and nameable(site[1]))
+    queue = collections.deque(site for site in callees if site[1] in roots and nameable(site[1]))
     seen = set(queue)
     lacking = set()
     while queue:
@@ -249,6 +252,9 @@ def main():
                         help='also import --uses-import from LEAN_PATH with each compiler, and compare the signature of '
                              'every declaration of Init, Std, Lean and Lake that the IR of the other modules calls')
     parser.add_argument('--uses-import', default='Mathlib', help='the module --uses imports (default: Mathlib)')
+    parser.add_argument('--stock', metavar='LEAN',
+                        help="stock Lean of the head's version, when the base is a Leaner build: the bodies that a "
+                             "module may copy count only for the functions stock Lean has too")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as scratch:
         source = Path(scratch) / 'dump.lean'
@@ -261,7 +267,9 @@ def main():
             base_uses = dump(args.base, uses, Path(scratch) / 'base-uses.txt', args.uses)
             head_uses = dump(args.head, uses, Path(scratch) / 'head-uses.txt', args.uses)
         calls = copies(args.head, scratch)
-        has = known(args.base, {n for callee, site in calls for n in (callee, site.split(' ', 1)[1])}, scratch)
+        names = {n for callee, site in calls for n in (callee, site.split(' ', 1)[1])}
+        has = known(args.base, names, scratch)
+        roots = has & known(args.stock, names, scratch) if args.stock else has
     internal = {f'ctor {name}' for name in args.internal}
     changed = sorted(k for k in base.keys() & head.keys() if base[k] != head[k] and k not in internal)
     # Other modules call a function's `_redArg` wherever they call the function: it may not go.
@@ -281,7 +289,7 @@ def main():
               f'{len(broken)} missing or changed')
         for key in broken:
             print(f'{key}\n  base {base_uses.get(key, "missing")}\n  head {head_uses.get(key, "missing")}')
-    lacking = uncallable(calls, has)
+    lacking = uncallable(calls, has, roots)
     print(f'{len(calls)} calls in bodies that a module compiled by the head may copy, '
           f'{len({c for c, _ in lacking})} declarations among them that the base lacks')
     for callee, site in lacking[:50]:

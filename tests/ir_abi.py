@@ -48,14 +48,16 @@ class IrAbi(unittest.TestCase):
             self.assertTrue(key in dumped, f"{key} is not among the {len(dumped)} declarations dumped")
         self.assertEqual(len(dumped["ir Lean.Core.instantiateTypeLevelParams._redArg"].split(" -> ")[0].split()), 4)
 
-    def check(self, base, head, calls=(), has=()):
+    def check(self, base, head, calls=(), has=(), stock=None):
         """`check-ir-abi.py`'s exit status and output for the given dumps of the base and the head, the calls in the
-        bodies that a module compiled by the head may copy, and the names among them that the base has."""
+        bodies that a module compiled by the head may copy, and the names among them that the base has, and with
+        `--stock`, those that stock Lean has."""
         dumps = iter([base, head])
+        argv = ["check-ir-abi.py", "--base", "b", "--head", "h"] + (["--stock", "s"] if stock is not None else [])
         with mock.patch.object(ABI, "dump", lambda *args: next(dumps)), \
                 mock.patch.object(ABI, "copies", lambda *args: list(calls)), \
-                mock.patch.object(ABI, "known", lambda *args: set(has)), \
-                mock.patch.object(sys, "argv", ["check-ir-abi.py", "--base", "b", "--head", "h"]), \
+                mock.patch.object(ABI, "known", lambda lean, *args: set(stock if lean == "s" else has)), \
+                mock.patch.object(sys, "argv", argv), \
                 mock.patch("builtins.print") as printed:
             with self.assertRaises(SystemExit) as stop:
                 ABI.main()
@@ -86,6 +88,23 @@ class IrAbi(unittest.TestCase):
             self.assertEqual(code, 0, out)
         code, out = self.check(same, same, [("Lean.Turbo.stopMode", "base Lean.Turbo.withStop")], has)
         self.assertEqual(code, 0, out)
+
+    def test_against_a_leaner_base_only_the_functions_stock_lean_has_count(self):
+        # Against dev's build, the body of SharedScope's derived `BEq` instance, one of Leaner's own functions, called a
+        # function that dev's build lacks, and the check failed (B459). No module outside Leaner calls such a function:
+        # stock Lean lacks it. With `--stock`, only the functions stock Lean has count, and those still fail.
+        same = {"ir Lean.f": "own:obj -> obj"}
+        calls = [("Lean.Meta.instBEqSharedDecl._lam_0", "mono Lean.Meta.instBEqSharedDecl")]
+        has = {"Lean.Meta.instBEqSharedDecl"}
+        code, out = self.check(same, same, calls, has)
+        self.assertEqual(code, 1, out)
+        code, out = self.check(same, same, calls, has, stock=set())
+        self.assertEqual(code, 0, out)
+        calls.append(("Lean.Turbo.stopMode", "base Lean.Meta.orElse"))
+        code, out = self.check(same, same, calls, has | {"Lean.Meta.orElse"}, stock={"Lean.Meta.orElse"})
+        self.assertEqual(code, 1, out)
+        self.assertIn("base lacks: Lean.Turbo.stopMode  (called by the base Lean.Meta.orElse body)", out)
+        self.assertNotIn("instBEqSharedDecl", out)
 
     def test_copied_bodies_are_followed_through_what_they_call(self):
         # The base body of `f` calls `f._lam_0`, which may be copied too: its mono body calls what the base lacks.
