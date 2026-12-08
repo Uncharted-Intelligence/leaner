@@ -1303,8 +1303,8 @@ partial def serverLoop (warm : Command.State) (timeoutMs : Nat := 0)
       laneWatchdogs := laneWatchdogs.push lane
       lanePollers := lanePollers.push (← IO.asTask (prio := Task.Priority.dedicated) lane.run)
   -- A step's code can change the working directory and the environment variables: each step begins with those the
-  -- server began with (B462).
-  try keepProcessState catch e => IO.eprintln s!"[leaner] WARNING: {keptStateLost} ({e})"
+  -- server began with (B462, B463).
+  keepCheckingState
   let rec go : IO Unit := do
     let line ← stdin.getLine
     if line.isEmpty then

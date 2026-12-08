@@ -299,8 +299,8 @@ private def workerMain (cfg : Config) (opts : Options) : IO UInt32 := do
   -- the pool: freed where the kernel stopped, it held back the answer by seconds, past `--cancel-grace-ms` (B404).
   Engine.deferKernelFrees true
   -- Each request begins in the folder and with the environment variables the worker began with, as `lean FILE`
-  -- begins every file (B462).
-  try Engine.keepProcessState catch e => IO.eprintln s!"[leaner] WARNING: {Engine.keptStateLost} ({e})"
+  -- begins every file (B462, B463).
+  Engine.keepCheckingState
   writeJson output <| Json.mkObj [("event", toJson "ready"), ("protocol", toJson (1 : Nat))]
   let store ← IO.mkRef { nonce := toString (← IO.getRandomBytes 16).data.toList : PreparedStore }
   let input ← IO.getStdin

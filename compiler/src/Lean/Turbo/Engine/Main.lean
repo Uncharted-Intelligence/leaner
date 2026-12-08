@@ -840,8 +840,8 @@ partial def workerLoop (cfg : Config) (warm : Command.State) (reqs : Array Req)
   deferKernelFrees true
   endWith cfg.owner
   -- A request's code can change the working directory and the environment variables, and `lean FILE` begins every
-  -- file with those it was started with: each request begins with those the worker began with (B462).
-  try keepProcessState catch e => IO.eprintln s!"[leaner] WARNING: {keptStateLost} ({e})"
+  -- file with those it was started with: each request begins with those the worker began with (B462, B463).
+  keepCheckingState
   -- Open order must mirror the parent's, or both sides block on the FIFO.
   let hIn  ← IO.FS.Handle.mk reqPath IO.FS.Mode.read
   let hOut ← IO.FS.Handle.mk resPath IO.FS.Mode.write
@@ -1288,7 +1288,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     -- What the kernel built for a check that a deadline stops is freed after the answer, as in a worker (B404).
     deferKernelFrees true
     -- Each request begins in the folder and with the environment variables the engine began with, as in a worker.
-    try keepProcessState catch e => IO.eprintln s!"[leaner] WARNING: {keptStateLost} ({e})"
+    keepCheckingState
     for r in reqs do
       if cfg.timeoutS > 0 then setLimits 0 (UInt32.ofNat cfg.timeoutS)
       setDeadlineMs (r.deadlineMs.getD cfg.deadlineMs)
@@ -1408,6 +1408,8 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
         IO.println (failJson r.id "fork failed")
       else if pid == 0 then
         endWith owner
+        -- The child begins with the environment `lean FILE` gives a file, as a worker does (B463).
+        hideLaunchSwitch
         if cfg.singleThreaded then setSingleThreaded true
         -- Both caps in the child, before it starts: this is the one place
         -- besides a pool worker where breaching them costs a single check.

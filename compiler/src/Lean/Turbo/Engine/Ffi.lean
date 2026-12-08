@@ -111,6 +111,18 @@ def keptStateLost : String :=
 def restoreKeptState : IO Unit := do
   try restoreProcessState catch e => IO.eprintln s!"[leaner] WARNING: {keptStateLost} ({e})"
 
+/-- On macOS the `leaner` command and the Python package start the engine with
+`OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES`, which the Objective-C runtime reads only when a process starts, and with
+`LEANER_ADDED_FORK_SWITCH=1` to say that they added it: remove both, so that the code this process checks sees the
+environment that `lean FILE` gives it (B463). -/
+@[extern "lean_turbo_hide_launch_switch"] opaque hideLaunchSwitch : IO Unit
+
+/-- Begin checking requests one after another in this process: hide the launch switch (B463), then keep the working
+directory and the environment variables that each request begins with (B462). -/
+def keepCheckingState : IO Unit := do
+  hideLaunchSwitch
+  try keepProcessState catch e => IO.eprintln s!"[leaner] WARNING: {keptStateLost} ({e})"
+
 /-- Pin the current process to a single CPU. Throws when the kernel refuses, as
 it does for a CPU outside this process's cgroup cpuset (a `taskset` mask does
 not refuse it); a no-op off Linux. -/

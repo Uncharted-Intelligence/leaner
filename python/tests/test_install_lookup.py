@@ -400,11 +400,21 @@ def test_on_macos_the_engine_starts_with_the_runtimes_fork_check_off(
 ) -> None:
     # The engine's workers are forked from a process with threads, and on macOS the Objective-C runtime aborts one
     # that initializes a class, as a host name lookup does in it. The runtime reads the switch when a process starts.
-    monkeypatch.delenv("OBJC_DISABLE_INITIALIZE_FORK_SAFETY", raising=False)
+    # The second variable says that the package added it: the engine then removes both before it checks (B463).
+    names = ("OBJC_DISABLE_INITIALIZE_FORK_SAFETY", "LEANER_ADDED_FORK_SWITCH")
+    for name in names:
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(sys, "platform", platform)
+
+    def given(env: LeanerEnv) -> dict[str, str]:
+        return {name: value for name, value in env.environ().items() if name in names}
+
     env = LeanerEnv(binary=Path("lean"), use_lake_env=False)
-    expected = "YES" if platform == "darwin" else None
-    assert env.environ().get("OBJC_DISABLE_INITIALIZE_FORK_SAFETY") == expected
-    # A value of the caller's own is kept.
+    expected = dict(zip(names, ("YES", "1"))) if platform == "darwin" else {}
+    assert given(env) == expected
+    # A value of the caller's own is kept, and is not marked as the package's.
     monkeypatch.setenv("OBJC_DISABLE_INITIALIZE_FORK_SAFETY", "NO")
-    assert env.environ()["OBJC_DISABLE_INITIALIZE_FORK_SAFETY"] == "NO"
+    assert given(env) == {"OBJC_DISABLE_INITIALIZE_FORK_SAFETY": "NO"}
+    monkeypatch.delenv("OBJC_DISABLE_INITIALIZE_FORK_SAFETY")
+    extra = {"OBJC_DISABLE_INITIALIZE_FORK_SAFETY": "YES"}
+    assert given(LeanerEnv(binary=Path("lean"), use_lake_env=False, extra_env=extra)) == extra

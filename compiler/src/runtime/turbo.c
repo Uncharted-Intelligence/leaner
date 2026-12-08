@@ -23,6 +23,7 @@ LEAN_EXPORT lean_obj_res lean_turbo_getpid(lean_obj_arg w) { return lean_io_resu
 LEAN_EXPORT lean_obj_res lean_turbo_mkfifo(b_lean_obj_arg path, lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
 LEAN_EXPORT lean_obj_res lean_turbo_detach_handle(b_lean_obj_arg h, lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
 LEAN_EXPORT lean_obj_res lean_turbo_keep_streams(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
+LEAN_EXPORT lean_obj_res lean_turbo_hide_launch_switch(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_keep_process_state(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_restore_process_state(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_pin_cpu(uint32_t cpu, lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
@@ -583,6 +584,19 @@ static int turbo_restore_environ(void) {
     g_turbo_environ_len = len;
   }
   return 0;
+}
+
+/* On macOS the `leaner` command and the Python package start the engine with OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES,
+   which the Objective-C runtime reads only when a process starts, and with LEANER_ADDED_FORK_SWITCH=1 to say that
+   they added it. A process about to check removes both, so that the code it checks sees the environment that
+   `lean FILE` gives it. */
+LEAN_EXPORT lean_obj_res lean_turbo_hide_launch_switch(lean_obj_arg w) {
+  (void)w;
+  if (getenv("LEANER_ADDED_FORK_SWITCH")) {
+    unsetenv("OBJC_DISABLE_INITIALIZE_FORK_SAFETY");
+    unsetenv("LEANER_ADDED_FORK_SWITCH");
+  }
+  return lean_io_result_mk_ok(lean_box(0));
 }
 
 /* Keeps the working directory and the environment the process has now, the first time it is called; a process

@@ -464,11 +464,14 @@ class LeanerEnv:
         env = dict(os.environ)
         if self._lean_path is not None:
             env["LEAN_PATH"] = self._lean_path
-        if sys.platform == "darwin":
+        switch = "OBJC_DISABLE_INITIALIZE_FORK_SAFETY"
+        if sys.platform == "darwin" and switch not in env and switch not in self.extra_env:
             # As the `leaner` command does: the engine's workers are forked from a process with threads, and on
             # macOS the Objective-C runtime aborts one that initializes a class, which system libraries do in them
-            # (the resolver, at the first lookup of a host name that is not local).
-            env.setdefault("OBJC_DISABLE_INITIALIZE_FORK_SAFETY", "YES")
+            # (the resolver, at the first lookup of a host name that is not local). The second variable says that
+            # it was added here: the engine removes both before it checks, as `lean` would not give them.
+            env[switch] = "YES"
+            env["LEANER_ADDED_FORK_SWITCH"] = "1"
         env.update(self.extra_env)
         return env
 

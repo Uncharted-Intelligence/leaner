@@ -25,6 +25,12 @@ FILES = {
     "notes.txt": "not a proof\n",
 }
 
+# A file whose code refuses the variables that `leaner` and the Python package add to start the engine on macOS.
+LAUNCH = ("def launchedAsLean : IO Unit := do\n"
+          "  for name in [\"OBJC_DISABLE_INITIALIZE_FORK_SAFETY\", \"LEANER_ADDED_FORK_SWITCH\"] do\n"
+          "    if let some value ← IO.getEnv name then throw <| IO.userError s!\"{name}={value}, which lean does not set\"\n\n"
+          "#eval launchedAsLean\n")
+
 
 def leaner(*args, cwd=None, stdin=None, timeout=120):
     return subprocess.run([str(LEANER), *args], cwd=cwd, input=stdin, text=True, capture_output=True,
@@ -121,6 +127,19 @@ class LeanerCheck(unittest.TestCase):
             "  catch _ => pure ()\n\n"
             "#eval lookUp\n")
         done = leaner("check", "lookup.lean", "--jobs", "1", "--timeout", "60", cwd=self.dir)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertTrue(done.stdout.startswith("1 of 1 correct ("), done.stdout + done.stderr)
+
+    def test_a_files_code_sees_no_variable_that_leaner_adds_to_start_the_engine(self):
+        # On macOS `leaner` starts the engine with OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES, which the Objective-C
+        # runtime reads only when a process starts, so that a worker may look up a host name. A file's code saw it,
+        # where `lean` does not give it, and a file that refuses it was wrong. The engine removes it, and the variable
+        # that says that `leaner` added it, before it checks; one that the user gives is theirs, and is left.
+        (self.dir / "launch.lean").write_text(LAUNCH)
+        names = ("OBJC_DISABLE_INITIALIZE_FORK_SAFETY", "LEANER_ADDED_FORK_SWITCH")
+        env = {k: v for k, v in ENV.items() if k not in names}
+        done = subprocess.run([str(LEANER), "check", "launch.lean", "--jobs", "1"], cwd=self.dir, text=True,
+                              capture_output=True, env=env, timeout=120)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertTrue(done.stdout.startswith("1 of 1 correct ("), done.stdout + done.stderr)
 

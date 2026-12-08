@@ -58,6 +58,18 @@ def commands():
             "  catch _ => pure ()\n\n#eval lookUp\n")
         looked_up = check_files("lookup.lean")
         assert looked_up.all_correct, looked_up
+        # The package starts the engine with that switch, and with a variable that says that it added it: the engine
+        # removes both before it checks, so that a file's code sees the environment `lean` gives it. A switch of the
+        # caller's own would be left to the code, so none is given here.
+        for name in ("OBJC_DISABLE_INITIALIZE_FORK_SAFETY", "LEANER_ADDED_FORK_SWITCH"):
+            os.environ.pop(name, None)
+        (work / "files" / "launch.lean").write_text(
+            "def launchedAsLean : IO Unit := do\n"
+            "  for name in [\"OBJC_DISABLE_INITIALIZE_FORK_SAFETY\", \"LEANER_ADDED_FORK_SWITCH\"] do\n"
+            "    if let some value ← IO.getEnv name then throw <| IO.userError s!\"{name}={value}\"\n\n"
+            "#eval launchedAsLean\n")
+        launched = check_files("launch.lean")
+        assert launched.all_correct, launched
 
         # A project built with `build` gives its modules to files checked from anywhere.
         project = work / "demo"
