@@ -39,10 +39,14 @@ There are three ways to run the engine:
 Each of them checks one request after another in a process that keeps the
 loaded imports. A request's code can change that process's working directory
 and environment variables (`IO.Process.setCurrentDir`,
-`Std.Async.System.setEnvVar`); the process gives them back after each request,
-so that every request begins with those the engine was started with, as `lean
-FILE` begins every file. What a request leaves running, such as a task or a
-timer, can stay ([The pool](#the-pool)).
+`Std.Async.System.setEnvVar`), and the heartbeat count that Lean's heartbeat
+limits count on in the thread that checks it (`IO.setNumHeartbeats`). The
+process gives them back after each request, so that every request begins with
+the folder and the environment variables the engine was started with, as `lean
+FILE` begins every file, and with a heartbeat count that no request before it
+set. What a request leaves running, such as a task or a timer, can stay ([The
+pool](#the-pool)), and so can a count that one of its tasks set in another
+thread.
 
 ## Requests
 

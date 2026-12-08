@@ -163,6 +163,29 @@ class LeanerCheck(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertTrue(done.stdout.startswith("2 of 2 correct ("), done.stdout + done.stderr)
 
+    def test_a_file_is_held_to_its_heartbeat_limit_whatever_was_checked_before(self):
+        # A worker checks one file after another, and a file's code can set the heartbeat count of the thread that
+        # checks it: the next file counted from it, where `lean FILE` begins every file at the count its import left.
+        # Set near 2^64, the count wrapped around during the next file, whose heartbeat limits then never fired, and
+        # `leaner check` reported correct a proof that `lean` stops at its limit (B469). Where the count wraps depends
+        # on how much the checker allocates in between, so each victim follows a file that sets it a different
+        # distance below 2^64, 10,000 to 2,560,000 heartbeats: each victim's limit is 1,000,000, so one of them meets
+        # the wrap after its limit's count began.
+        victim = ("set_option maxRecDepth 100000 in\nset_option maxHeartbeats 1000 in\n"
+                  "theorem t (a : Nat) : a" + " + 0" * 300 + " = a := by simp\n")
+        names = []
+        for i in range(9):
+            (self.dir / f"set{i}.lean").write_text(f"#eval IO.setNumHeartbeats (2^64 - {10_000 * 2 ** i})\n")
+            (self.dir / f"victim{i}.lean").write_text(victim)
+            names += [f"set{i}.lean", f"victim{i}.lean"]
+        done = leaner("check", "--json", *names, "--jobs", "1", "--spares", "0", "--timeout", "60", cwd=self.dir)
+        verdicts = {row["id"]: row for row in map(json.loads, done.stdout.splitlines()) if row.get("id")}
+        for i in range(9):
+            row = verdicts.get(f"victim{i}.lean")
+            self.assertIsNotNone(row, done.stdout + done.stderr)
+            self.assertFalse(row["ok"], row)
+            self.assertIn("maximum number of heartbeats (1000)", " ".join(row["errors"]), row)
+
     def check_tasks_at_once(self, n, threads="4"):
         # n tasks queued at once (the dependents of one promise), each waiting up to 5 s for all n to start. Four
         # threads wherever it runs (`LEAN_NUM_THREADS`, which Leaner reads for a whole file's worker; `lean` gives a

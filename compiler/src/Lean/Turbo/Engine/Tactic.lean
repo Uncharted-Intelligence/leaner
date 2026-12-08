@@ -957,6 +957,8 @@ private def stepCandidates (warm : Command.State) (fresh : Fresh) (ps : ProofSta
         if i ≥ tactics.size then break
         let some (child, pfx) := children[i]?
           | throw (IO.userError "candidate generator missing")
+        -- Each candidate begins with the heartbeat count of the lane's thread that no candidate before it set (B469).
+        restoreHeartbeats
         let ts ← IO.monoMsNow
         -- As for a single step, what the kernel built for a check that the deadline stops is kept past the
         -- watchdog, but freed here, on this lane's thread, which ends with the request (B399).

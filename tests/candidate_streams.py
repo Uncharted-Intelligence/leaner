@@ -32,6 +32,14 @@ def leaves(value):
             f'IO.Process.setCurrentDir "/"; Std.Async.System.setEnvVar "LEANER_TEST_VARIABLE" "{value}" : IO Unit)')
 
 
+def sets_heartbeats(value):
+    """A tactic that finds the heartbeat count of the thread checking it below 2^62, which no thread reaches by
+    allocating, and then sets it to 2^63 + `value` (distinct values: the pool checks equal candidates once)."""
+    return ('run_tac (do let n ← IO.getNumHeartbeats; '
+            '(if n < 2^62 then pure () else throw (IO.userError s!"heartbeat count {n} left by a request before")); '
+            f'IO.setNumHeartbeats (2^63 + {value}) : IO Unit)')
+
+
 def request(tactic, statement="True", id="test"):
     return dict(id=id, cmd=f"theorem t : {statement} := by\n  {tactic}\n  trivial", target="t", statement=statement)
 
@@ -39,9 +47,9 @@ def request(tactic, statement="True", id="test"):
 class Engine:
     """An engine process, its answers read as they come: a missing one is a failure, not a wait."""
 
-    def __init__(self, test, *args, imports="Lean", cwd=None):
+    def __init__(self, test, *args, imports="Lean", cwd=None, env=None):
         self.proc = subprocess.Popen([LEAN, "-j2", "--turbo", *args, "--imports", imports], stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=ENV, cwd=cwd)
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env or ENV, cwd=cwd)
         test.addCleanup(self.close)
         self.lines = queue.Queue()
         threading.Thread(target=lambda: [self.lines.put(line) for line in self.proc.stdout], daemon=True).start()
@@ -151,6 +159,75 @@ class CandidateStreams(unittest.TestCase):
                                      tactics=[leaves("third"), leaves("fourth")]))
                     results = server.answer()["results"]
                     self.assertEqual([row.get("error") for row in results], [None, None], results)
+
+    def test_each_request_begins_with_a_heartbeat_count_no_request_set(self):
+        # A request's code can set the heartbeat count of the thread that checks it (`IO.setNumHeartbeats`), and the
+        # requests after it on that thread counted from it, where `lean FILE` begins every file at the count its import
+        # left: set near 2^64, the count wrapped around during the next request, whose heartbeat limits then never
+        # fired (B469). Each candidate here finds a count below 2^62 and then sets it past 2^63, so whichever comes
+        # second on a thread fails if the count is left to it. What a candidate's own count does to its own verdict is
+        # not tested here.
+        left = "left by a request before"
+        rows = [request(sets_heartbeats(1), id="first"), request(sets_heartbeats(2), id="second")]
+        for mode in (["pool"], ["pool", "--stream"], ["fork"], ["inline"]):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory(prefix="leaner-streams-") as scratch:
+                done = subprocess.run([LEAN, "-j2", "--turbo", "--mode", *mode, "--jobs", "1", "--scratch", scratch,
+                                       "--imports", "Lean"], input="".join(json.dumps(row) + "\n" for row in rows),
+                                      capture_output=True, text=True, env=ENV, timeout=120)
+                answers = list(map(json.loads, done.stdout.splitlines()))
+                self.assertEqual(sorted(row["id"] for row in answers), ["first", "second"], done.stderr[-2000:])
+                self.assertNotIn(left, done.stdout)
+        with self.subTest(mode="resident"):
+            resident = Engine(self)
+            self.assertEqual(resident.answer()["event"], "ready")
+            resident.send(*rows)
+            answers = [resident.answer() for _ in rows]
+            self.assertEqual([row["id"] for row in answers], ["first", "second"])
+            self.assertNotIn(left, json.dumps(answers))
+        for flags in ([], ["--isolate-tactics"], ["--tactic-lanes", "2"]):
+            with self.subTest(mode="tactic", flags=flags):
+                server = Engine(self, "--mode", "tactic", *flags)
+                server.send(dict(id="init", op="init", decl="theorem t : True := by"))
+                state = server.answer()["state"]
+                server.send(*(dict(id=id, op="apply", state=state, tactic=sets_heartbeats(i))
+                              for i, id in enumerate(("first", "second"))))
+                answers = [server.answer() for _ in range(2)]
+                self.assertEqual([row["id"] for row in answers], ["first", "second"])
+                # The candidates of one `apply_many` are as many separate steps; with lanes, two of three share one.
+                server.send(dict(id="many", op="apply_many", state=state,
+                                 tactics=[sets_heartbeats(i) for i in range(3, 6)]))
+                results = server.answer()["results"]
+                self.assertEqual(len(results), 3, results)
+                # Each result repeats its tactic, which names the error: only the errors count.
+                self.assertNotIn(left, json.dumps([row.get("error") for row in answers + results]))
+
+    def test_each_candidate_in_a_lane_begins_with_a_heartbeat_count_no_candidate_set(self):
+        # A tactic server's lanes run the candidates of an `apply_many` that use no metaprogramming of their own, such
+        # as tactics a module they import defines, one after another on each lane's thread, and a candidate that set
+        # the thread's heartbeat count left it to the next one on its lane (B469; Mathlib's `sleep_heartbeats` adds to
+        # it). The two candidates that set it come first: each lane runs one of them, or one runs both and then a
+        # candidate that checks the count, before the other lane can take both of those.
+        with tempfile.TemporaryDirectory(prefix="leaner-streams-") as scratch:
+            Path(scratch, "Heartbeats.lean").write_text(
+                'import Lean\nopen Lean Elab Tactic\n\n'
+                'elab "far_heartbeats " n:num : tactic => IO.setNumHeartbeats (2^63 + n.getNat)\n\n'
+                'elab "check_heartbeats " k:num : tactic => do\n'
+                '  let n ← IO.getNumHeartbeats\n'
+                '  if n ≥ 2^62 then throwError "heartbeat count {n} left by a candidate before"\n')
+            built = subprocess.run([LEAN, "-o", "Heartbeats.olean", "Heartbeats.lean"], cwd=scratch,
+                                   capture_output=True, text=True, env=ENV)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            server = Engine(self, "--mode", "tactic", "--tactic-lanes", "2", imports="Lean,Heartbeats",
+                            env=dict(ENV, LEAN_PATH=scratch))
+            server.send(dict(id="init", op="init", decl="theorem t : True := by"))
+            state = server.answer()["state"]
+            server.send(dict(id="many", op="apply_many", state=state,
+                             tactics=["far_heartbeats 1", "far_heartbeats 2", "check_heartbeats 1",
+                                      "check_heartbeats 2"]))
+            results = server.answer()["results"]
+            self.assertEqual(len(results), 4, results)
+            errors = [row.get("error") for row in results[2:]]
+            self.assertEqual(errors, [None, None], results)
 
     def test_a_log_nobody_reads_costs_nothing(self):
         # The reader of the engine's standard error went away. A candidate that printed was refused for it,

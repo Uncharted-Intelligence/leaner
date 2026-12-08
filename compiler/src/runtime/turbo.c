@@ -26,6 +26,7 @@ LEAN_EXPORT lean_obj_res lean_turbo_keep_streams(lean_obj_arg w) { (void)w; retu
 LEAN_EXPORT lean_obj_res lean_turbo_hide_launch_switch(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_keep_process_state(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_restore_process_state(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
+LEAN_EXPORT lean_obj_res lean_turbo_restore_heartbeats(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_pin_cpu(uint32_t cpu, lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
 LEAN_EXPORT lean_obj_res lean_turbo_single_threaded(uint8_t on, lean_obj_arg w) { (void)on; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT uint8_t lean_turbo_interrupted_raw(void) { return 0; }
@@ -599,10 +600,15 @@ LEAN_EXPORT lean_obj_res lean_turbo_hide_launch_switch(lean_obj_arg w) {
   return lean_io_result_mk_ok(lean_box(0));
 }
 
+/* The heartbeat count of the calling thread, kept and given back with the rest (below, after the charge log). */
+static void turbo_keep_heartbeats(void);
+static void turbo_give_back_heartbeats(void);
+
 /* Keeps the working directory and the environment the process has now, the first time it is called; a process
-   forked from one that kept them has them already. */
+   forked from one that kept them has them already. The calling thread's heartbeat count is kept each time. */
 LEAN_EXPORT lean_obj_res lean_turbo_keep_process_state(lean_obj_arg w) {
   (void)w;
+  turbo_keep_heartbeats();
   if (g_turbo_state_kept) return lean_io_result_mk_ok(lean_box(0));
   g_turbo_state_kept = true;
   int why = 0;
@@ -617,9 +623,11 @@ LEAN_EXPORT lean_obj_res lean_turbo_keep_process_state(lean_obj_arg w) {
   return lean_io_result_mk_ok(lean_box(0));
 }
 
-/* Gives the process back the working directory and the environment it kept. */
+/* Gives the process back the working directory and the environment it kept, and the calling thread its heartbeat
+   count if a request set it. */
 LEAN_EXPORT lean_obj_res lean_turbo_restore_process_state(lean_obj_arg w) {
   (void)w;
+  turbo_give_back_heartbeats();
   if (!g_turbo_state_kept) return lean_io_result_mk_ok(lean_box(0));
   int why = 0;
   if (g_turbo_home_fd >= 0 ? fchdir(g_turbo_home_fd) != 0 : g_turbo_home_path && chdir(g_turbo_home_path) != 0)
@@ -998,6 +1006,57 @@ static _Thread_local uint64_t g_turbo_last_charge = 0;
    that the checks after it in that scope note nothing more. */
 static _Thread_local uint64_t g_turbo_near_owner = 0;
 static _Thread_local uint64_t g_turbo_near_init = 0;
+
+/* Defined in runtime/io.cpp on every supported version: the calling thread's heartbeat count, as `IO.getNumHeartbeats`
+   and `IO.setNumHeartbeats` read and set it. */
+LEAN_EXPORT lean_obj_res lean_io_get_num_heartbeats(void);
+LEAN_EXPORT lean_obj_res lean_io_set_heartbeats(lean_obj_arg count);
+
+/* The heartbeat count is process state too, one per thread: a request's code can set it (`IO.setNumHeartbeats`), and
+   the requests after it on that thread counted from it, where `lean FILE` begins every file at the count its import
+   left. Set near 2^64, the count wrapped around during the next request, whose heartbeat limits never fired once it
+   had (Lean tests `count - start > limit` in `Nat`), so that a proof `lean` stops at its limit was accepted (B469).
+   The checker sets a thread's count back only within a request (after work Lean does not do, to the count before it),
+   and no thread allocates 2^62 times, so a count below the one the request began with, or at 2^62 or more, is one the
+   request's code set: the thread gets back the count the request began with. The request is over, so a charge it made
+   above that count must not stand in the next one's scopes (`lean_turbo_note_near`): the last charge's mark comes down
+   with the count. A count the request left otherwise is kept: only a set one moves. */
+#define LEAN_TURBO_SET_HEARTBEATS ((uint64_t)1 << 62)
+static _Thread_local uint64_t g_turbo_request_heartbeats = 0;
+static _Thread_local bool g_turbo_request_heartbeats_kept = false;
+
+static uint64_t turbo_heartbeats(void) {
+  lean_object * count = lean_io_get_num_heartbeats();
+  uint64_t n = lean_uint64_of_nat(count);
+  lean_dec(count);
+  return n;
+}
+
+/* Keeps the calling thread's count as the one its next request begins with. */
+static void turbo_keep_heartbeats(void) {
+  g_turbo_request_heartbeats = turbo_heartbeats();
+  g_turbo_request_heartbeats_kept = true;
+}
+
+/* After a request on the calling thread: gives it back the count the request began with if the request set it, and
+   keeps the count the next request begins with. */
+static void turbo_give_back_heartbeats(void) {
+  uint64_t now = turbo_heartbeats();
+  if (g_turbo_request_heartbeats_kept && (now < g_turbo_request_heartbeats || now >= LEAN_TURBO_SET_HEARTBEATS)) {
+    now = g_turbo_request_heartbeats;
+    lean_dec(lean_io_set_heartbeats(lean_uint64_to_nat(now)));
+    if (g_turbo_last_charge > now) g_turbo_last_charge = now;
+  }
+  g_turbo_request_heartbeats = now;
+  g_turbo_request_heartbeats_kept = true;
+}
+
+/* The same for a thread that runs one candidate after another of a request (a tactic server's lane), before each. */
+LEAN_EXPORT lean_obj_res lean_turbo_restore_heartbeats(lean_obj_arg w) {
+  (void)w;
+  turbo_give_back_heartbeats();
+  return lean_io_result_mk_ok(lean_box(0));
+}
 
 /* Whether, since this thread's log was last turned on, an overflow was noted that the work alone did not reach: in
    this thread, in a task its elaboration owns whose thread's log is off, or in a thread that runs no owned task. */

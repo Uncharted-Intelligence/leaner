@@ -95,12 +95,20 @@ reads no request and writes no line where the verdicts are read. -/
 
 /-- Keep the working directory and the environment variables this process has now, the first time it is called (a
 process forked from one that kept them has them already): a request's code can change both, and `lean FILE` begins
-every file with those it was started with. `restoreProcessState` gives them back. -/
+every file with those it was started with. `restoreProcessState` gives them back. The calling thread's heartbeat count
+is kept each time, as the one its next request begins with (B469). -/
 @[extern "lean_turbo_keep_process_state"] opaque keepProcessState : IO Unit
 
 /-- Give the process back the working directory and the environment variables that `keepProcessState` kept, so that
-a process that checks one request after another begins each with those (B462). -/
+a process that checks one request after another begins each with those (B462), and the calling thread the heartbeat
+count the request began with if the request's code set it (`IO.setNumHeartbeats`; B469, `restoreHeartbeats`). -/
 @[extern "lean_turbo_restore_process_state"] opaque restoreProcessState : IO Unit
+
+/-- Give the calling thread back the heartbeat count it had when this was last called on it, or `keepProcessState`,
+if the code run since set it (`IO.setNumHeartbeats`): set near 2^64, the count wraps around during the work that comes
+next, whose heartbeat limits then never fire (Lean tests `count - start > limit` in `Nat`; B469). For a thread that
+runs one candidate after another, such as a tactic server's lane, before each; `restoreProcessState` does it too. -/
+@[extern "lean_turbo_restore_heartbeats"] opaque restoreHeartbeats : IO Unit
 
 /-- What a process that cannot give each request the working directory and the environment variables it began with
 says, and checks on: its requests then begin with those the requests before them left. -/
