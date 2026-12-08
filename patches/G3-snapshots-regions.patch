@@ -45,7 +45,7 @@ index 4fc00fa..cb1d7ba 100644
 +
  end Lean
 diff --git a/src/Lean/Compiler/LCNF/PhaseExt.lean b/src/Lean/Compiler/LCNF/PhaseExt.lean
-index 1c0e61d..3bb9a96 100644
+index 1c0e61d..ea890a7 100644
 --- a/src/Lean/Compiler/LCNF/PhaseExt.lean
 +++ b/src/Lean/Compiler/LCNF/PhaseExt.lean
 @@ -8,6 +8,7 @@ module
@@ -56,20 +56,24 @@ index 1c0e61d..3bb9a96 100644
  
  public section
  
-@@ -150,6 +151,71 @@ def mkSigDeclExt (phase : Phase) (name : Name := by exact decl_name%) :
+@@ -150,6 +151,68 @@ def mkSigDeclExt (phase : Phase) (name : Name := by exact decl_name%) :
  
  builtin_initialize impureSigExt : SigExt .impure ← mkSigDeclExt .impure
  
 +/-!
-+Leaner: what a module that Leaner's `lean` compiles may copy from the modules it imports. Stock Lean reads the
-+`.olean` and `.ir` files that Leaner writes (they carry the same version), so the code in them may call only
++Leaner: what a module that Leaner's `lean` compiles for a package may copy from the modules it imports. Stock Lean
++reads the `.olean` and `.ir` files that Leaner writes (they carry the same version), so the code in them may call only
 +declarations that stock Lean has. Some of Lean's own functions call, in Leaner, declarations that exist only in
 +Leaner (`Lean.Turbo.*` and `leanerOnlyDecls`); inlining or specializing one of them into another module copies those
-+calls into that module's code, which stock Lean then cannot run ("unknown declaration"). A module compiled by
-+Leaner's `lean` therefore sees such an imported function as opaque, as a module under the module system sees a
-+function whose body is not exported, and calls it by its name, which stock Lean has. The modules of Lean's own
-+packages, which only the toolchain they belong to runs, still inline them. `scripts/check-ir-abi.py` checks, against
-+stock Lean, that no other imported body that a module can copy calls a declaration stock Lean lacks.
++calls into that module's code, which stock Lean then cannot run ("unknown declaration"). A module of a package
++therefore sees such an imported function as opaque, as a module under the module system sees a function whose body is
++not exported, and calls it by its name, which stock Lean has; nor does it reuse a specialization that an imported
++module made (`Specialize.findSpecCache?`). Lake compiles every module of a package, in a build and in the editor, with
++the package's id (`Environment.getModulePackage?`); Lean's own packages, which only the toolchain they belong to runs,
++have none. Any other file, such as one `lean FILE` compiles or a proof Leaner checks, is compiled by the rules stock Lean
++compiles by, with the specializations its imports made (B458), and its code may call declarations that only Leaner has.
++`scripts/check-ir-abi.py` checks, against stock Lean, that no other imported body that a module of a package can copy
++calls a declaration stock Lean lacks.
 +-/
 +
 +/-- Leaner: declarations that exist only in Leaner and that Lean's own functions call, besides `Lean.Turbo.*`
@@ -93,14 +97,6 @@ index 1c0e61d..3bb9a96 100644
 +    | .anonymous => false
 +    | n@(.str p _) | n@(.num p _) => leanerOnlyDecls.contains n || go p
 +
-+/--
-+Leaner: whether the module that `env` compiles belongs to one of Lean's own packages, which the toolchain builds
-+itself. Lake gives the modules of every other package a package id (`Package.id?`), so a module of another package is
-+not one of them even when its name starts with `Init`, `Std`, `Lean` or `Lake`.
-+-/
-+private def isLeanPackage (env : Environment) : Bool :=
-+  env.getModulePackage?.isNone && [`Init, `Std, `Lean, `Lake].contains env.mainModule.getRoot
-+
 +/-- Leaner: whether `code` calls a declaration that exists only in Leaner (`isLeanerOnlyDecl`). -/
 +private partial def callsLeanerOnly (code : Code .pure) : Bool :=
 +  match code with
@@ -112,23 +108,24 @@ index 1c0e61d..3bb9a96 100644
 +  | .cases c => c.alts.any fun alt => callsLeanerOnly alt.getCode
 +  | _ => false
 +
-+/-- Leaner: `decl?` as the module of `env` sees it: opaque if it is imported, its body calls a declaration that
-+exists only in Leaner, and the module is not one of Lean's own packages (see above). -/
-+private def hideLeanerCalls (env : Environment) : Option (Decl .pure) → Option (Decl .pure)
++/-- Leaner: `decl?` as the module of `env` sees it: opaque if the module is one of a package, the declaration is
++imported, and its body calls a declaration that exists only in Leaner (see above). -/
++private def hideLeanerCalls (env : Environment) (decl? : Option (Decl .pure)) : Option (Decl .pure) :=
++  match decl? with
 +  | some decl =>
 +    match decl.value with
 +    | .code code =>
-+      if (env.getModuleIdxFor? decl.name).isSome && !isLeanPackage env && callsLeanerOnly code then
++      if env.getModulePackage?.isSome && (env.getModuleIdxFor? decl.name).isSome && callsLeanerOnly code then
 +        some { decl with value := .extern { entries := [.opaque] } }
 +      else
-+        some decl
-+    | .extern .. => some decl
++        decl?
++    | .extern .. => decl?
 +  | none => none
 +
  def getDeclCore? (env : Environment) (ext : DeclExt pu) (declName : Name) : Option (Decl pu) :=
    findExtEntry? env ext declName findDeclAtSorted? (·.find?)
  
-@@ -157,10 +223,12 @@ def getSigCore? (env : Environment) (ext : SigExt pu) (declName : Name) : Option
+@@ -157,10 +220,12 @@ def getSigCore? (env : Environment) (ext : SigExt pu) (declName : Name) : Option
    findExtEntry? env ext declName findSigAtSorted? (·.find?)
  
  def getBaseDecl? (declName : Name) : CoreM (Option (Decl .pure)) := do
@@ -144,7 +141,7 @@ index 1c0e61d..3bb9a96 100644
  def getLocalImpureDecl? (declName : Name) : CoreM (Option (Decl .impure)) := do
    return impureExt.getState (← getEnv) |>.find? declName
 diff --git a/src/Lean/Compiler/LCNF/Specialize.lean b/src/Lean/Compiler/LCNF/Specialize.lean
-index 6499b80..ba4dd65 100644
+index 6499b80..36204ba 100644
 --- a/src/Lean/Compiler/LCNF/Specialize.lean
 +++ b/src/Lean/Compiler/LCNF/Specialize.lean
 @@ -2,6 +2,7 @@
@@ -155,7 +152,12 @@ index 6499b80..ba4dd65 100644
  -/
  module
  prelude
-@@ -17,32 +18,86 @@ import Init.Omega
+@@ -13,36 +14,96 @@ import Lean.Compiler.LCNF.ToExpr
+ import Lean.Compiler.LCNF.Level
+ import Lean.Compiler.LCNF.Closure
+ import Lean.Meta.Transform
++import Lean.Compiler.ModPkgExt
+ import Init.Omega
  namespace Lean.Compiler.LCNF
  namespace Specialize
  
@@ -226,7 +228,7 @@ index 6499b80..ba4dd65 100644
        { exported := #[], server := #[], «private» := entries.toArray }
      asyncMode     := .sync
 +    -- Leaner: an entry made elsewhere for this module is kept unless this module has one for its key; an imported
-+    -- one does not count (`findSpecCache?`).
++    -- one does not count, as a module of a package reuses none (`findSpecCache?`).
      replay?       := some <| SimplePersistentEnvExtension.replayOfFilter
 -      (!·.contains ·.key) addEntry
 +      (!·.current.contains ·.key) addEntry
@@ -235,15 +237,21 @@ index 6499b80..ba4dd65 100644
  public def cacheSpec (key : Expr) (declName : Name) : CoreM Unit :=
    modifyEnv fun env => specCacheExt.addEntry env { key, declName }
  
-+/--
-+The specialization for `key` that this module already made. Leaner: not one that an imported module made, as for a
-+module under the module system, which imports no entry of this cache. Reusing one would make this module's code
-+call it by name, and the specializations that Lean's own modules make in Leaner are not all those that they make in
-+stock Lean, which reads the files Leaner writes: Leaner changed some of the functions that make them.
-+-/
- public def findSpecCache? (key : Expr) : CoreM (Option Name) :=
+-public def findSpecCache? (key : Expr) : CoreM (Option Name) :=
 -  return specCacheExt.getState (← getEnv) |>.find? key
-+  return specCacheExt.getState (← getEnv) |>.current.find? key
++/--
++The specialization for `key` that this module or one it imports already made. Leaner: a module of a package reuses only
++its own, as a module under the module system, which imports no entry of this cache. Reusing another would make the
++module's code call it by name, and the specializations that Lean's own modules make in Leaner are not all those that
++they make in stock Lean, which runs the code of the modules Leaner compiles for a package: Leaner changed some of the
++functions that make them (see `hideLeanerCalls`, `PhaseExt.lean`).
++-/
++public def findSpecCache? (key : Expr) : CoreM (Option Name) := do
++  let env ← getEnv
++  let cache := specCacheExt.getState env
++  if env.getModulePackage?.isSome then
++    return cache.current.find? key
++  return cache.find? key
  
  structure Context where
    /--

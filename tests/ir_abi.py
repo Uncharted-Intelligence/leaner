@@ -110,7 +110,8 @@ class IrAbi(unittest.TestCase):
     def test_a_package_module_named_like_leans_own_copies_no_leaner_call(self):
         # Lake gives every package but Lean itself a package id: a module of another package whose name starts with
         # `Lean` is none of Lean's own, so it may not copy calls to Leaner's own declarations (B453). Without a package
-        # id, such a module counts as Lean's own, as the toolchain's modules do, and still inlines them.
+        # id, a module still inlines them, as the toolchain's own modules do: it is compiled by the rules stock Lean
+        # compiles by (B458).
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
             (root / "Lean").mkdir()

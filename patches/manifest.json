@@ -168,6 +168,7 @@
     },
     "compiler/tests/elab/whnfOpenCache.lean",
     "compiler/tests/elab/stockCallableCode.lean",
+    "compiler/tests/elab/unpackagedCompileHeartbeats.lean",
     "compiler/tests/pkg/module/Module.lean",
     "compiler/tests/pkg/parser_entries/ParserEntries.lean",
     "compiler/tests/pkg/parser_entries/ParserEntries/Syntax.lean",

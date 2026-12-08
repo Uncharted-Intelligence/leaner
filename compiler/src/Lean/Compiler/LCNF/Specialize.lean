@@ -14,6 +14,7 @@ import Lean.Compiler.LCNF.ToExpr
 import Lean.Compiler.LCNF.Level
 import Lean.Compiler.LCNF.Closure
 import Lean.Meta.Transform
+import Lean.Compiler.ModPkgExt
 import Init.Omega
 namespace Lean.Compiler.LCNF
 namespace Specialize
@@ -82,7 +83,7 @@ builtin_initialize specCacheExt : SimplePersistentEnvExtension CacheEntry Cache 
       { exported := #[], server := #[], «private» := entries.toArray }
     asyncMode     := .sync
     -- Leaner: an entry made elsewhere for this module is kept unless this module has one for its key; an imported
-    -- one does not count (`findSpecCache?`).
+    -- one does not count, as a module of a package reuses none (`findSpecCache?`).
     replay?       := some <| SimplePersistentEnvExtension.replayOfFilter
       (!·.current.contains ·.key) addEntry
   }
@@ -91,13 +92,18 @@ public def cacheSpec (key : Expr) (declName : Name) : CoreM Unit :=
   modifyEnv fun env => specCacheExt.addEntry env { key, declName }
 
 /--
-The specialization for `key` that this module already made. Leaner: not one that an imported module made, as for a
-module under the module system, which imports no entry of this cache. Reusing one would make this module's code
-call it by name, and the specializations that Lean's own modules make in Leaner are not all those that they make in
-stock Lean, which reads the files Leaner writes: Leaner changed some of the functions that make them.
+The specialization for `key` that this module or one it imports already made. Leaner: a module of a package reuses only
+its own, as a module under the module system, which imports no entry of this cache. Reusing another would make the
+module's code call it by name, and the specializations that Lean's own modules make in Leaner are not all those that
+they make in stock Lean, which runs the code of the modules Leaner compiles for a package: Leaner changed some of the
+functions that make them (see `hideLeanerCalls`, `PhaseExt.lean`).
 -/
-public def findSpecCache? (key : Expr) : CoreM (Option Name) :=
-  return specCacheExt.getState (← getEnv) |>.current.find? key
+public def findSpecCache? (key : Expr) : CoreM (Option Name) := do
+  let env ← getEnv
+  let cache := specCacheExt.getState env
+  if env.getModulePackage?.isSome then
+    return cache.current.find? key
+  return cache.find? key
 
 structure Context where
   /--

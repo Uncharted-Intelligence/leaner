@@ -7,7 +7,13 @@ Leaner builds may call only declarations that stock Lean has as well (B452). Eac
 code call one that stock Lean lacks: inlining or specializing a function of Lean's copied a call to a declaration
 that only Leaner has, or a specialization was reused from the cache of an imported module, where Leaner and stock
 Lean made different ones.
+
+Leaner keeps to stock Lean's declarations in the modules of a package, which Lake compiles with the package's id: those
+are the modules whose files stock Lean runs. A file compiled outside a package is compiled as stock Lean compiles it
+(B458, `unpackagedCompileHeartbeats.lean`), so this one sets a package id first, as Lake would.
 -/
+
+run_cmd modifyEnv (·.setModulePackage (some "stockCallableCode"))
 
 /-- `instantiateMVars`, specialized here, called the private fast path of Leaner's `instantiateMVarsCore`. -/
 def specInstantiate (e : Expr) : StateRefT Nat MetaM Expr :=

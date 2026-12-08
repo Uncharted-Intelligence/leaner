@@ -17,10 +17,10 @@ With `--uses LEAN_PATH`, each compiler also imports `--uses-import` (Mathlib by 
 check compares exactly what that code calls: every declaration of Init, Std, Lean and Lake that the IR of the
 other imported modules calls must be in the head with the base's signature, and fit the calls' arguments.
 
-The check also goes the other way. A module compiled by the head copies bodies of the head's own functions into its
-code: those it inlines, specializes, or unfolds as instances. The base runs that module's code when it imports the
-module, so every declaration that such a body calls must exist in the base, if the base has the function the body
-belongs to: one it lacks fails the check, and the base cannot run the module's code (B452).
+The check also goes the other way. A module that the head compiles for a package copies bodies of the head's own
+functions into its code: those it inlines, specializes, or unfolds as instances. The base runs that module's code when
+it imports the module, so every declaration that such a body calls must exist in the base, if the base has the function
+the body belongs to: one it lacks fails the check, and the base cannot run the module's code (B452).
 """
 import argparse
 import collections
@@ -124,11 +124,13 @@ partial def callees (code : Code pu) (s : NameSet) : NameSet :=
   | .cases c => c.alts.foldl (fun s alt => callees alt.getCode s) s
   | _ => s
 
--- Every body of an imported function that a module compiled by this `lean` may copy into its own code, as it sees it
--- (`getBaseDecl?`, `getMonoDecl?`), with the declarations the body calls: one line `CALLEE<TAB>PHASE FUNCTION` per
--- call. A body is copied when it is inlined (`@[inline]`, `@[always_inline]`, `@[inline_if_reduce]`, or small),
--- specialized, or unfolded as an instance at a projection.
+-- Every body of an imported function that a module this `lean` compiles for a package may copy into its own code, as
+-- it sees it (`getBaseDecl?`, `getMonoDecl?`), with the declarations the body calls: one line
+-- `CALLEE<TAB>PHASE FUNCTION` per call. A body is copied when it is inlined (`@[inline]`, `@[always_inline]`,
+-- `@[inline_if_reduce]`, or small), specialized, or unfolded as an instance at a projection. Lake compiles a package's
+-- module with the package's id, which is what makes Leaner's `lean` keep to declarations stock Lean has (B458).
 #eval show CoreM Unit from do
+  modifyEnv (·.setModulePackage (some "check-ir-abi"))
   let env ← getEnv
   let h ← IO.FS.Handle.mk ((← IO.getEnv "ABI_OUT").getD "copies.txt") .write
   for i in [0:env.header.moduleNames.size] do

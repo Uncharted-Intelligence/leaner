@@ -152,15 +152,19 @@ def mkSigDeclExt (phase : Phase) (name : Name := by exact decl_name%) :
 builtin_initialize impureSigExt : SigExt .impure ← mkSigDeclExt .impure
 
 /-!
-Leaner: what a module that Leaner's `lean` compiles may copy from the modules it imports. Stock Lean reads the
-`.olean` and `.ir` files that Leaner writes (they carry the same version), so the code in them may call only
+Leaner: what a module that Leaner's `lean` compiles for a package may copy from the modules it imports. Stock Lean
+reads the `.olean` and `.ir` files that Leaner writes (they carry the same version), so the code in them may call only
 declarations that stock Lean has. Some of Lean's own functions call, in Leaner, declarations that exist only in
 Leaner (`Lean.Turbo.*` and `leanerOnlyDecls`); inlining or specializing one of them into another module copies those
-calls into that module's code, which stock Lean then cannot run ("unknown declaration"). A module compiled by
-Leaner's `lean` therefore sees such an imported function as opaque, as a module under the module system sees a
-function whose body is not exported, and calls it by its name, which stock Lean has. The modules of Lean's own
-packages, which only the toolchain they belong to runs, still inline them. `scripts/check-ir-abi.py` checks, against
-stock Lean, that no other imported body that a module can copy calls a declaration stock Lean lacks.
+calls into that module's code, which stock Lean then cannot run ("unknown declaration"). A module of a package
+therefore sees such an imported function as opaque, as a module under the module system sees a function whose body is
+not exported, and calls it by its name, which stock Lean has; nor does it reuse a specialization that an imported
+module made (`Specialize.findSpecCache?`). Lake compiles every module of a package, in a build and in the editor, with
+the package's id (`Environment.getModulePackage?`); Lean's own packages, which only the toolchain they belong to runs,
+have none. Any other file, such as one `lean FILE` compiles or a proof Leaner checks, is compiled by the rules stock Lean
+compiles by, with the specializations its imports made (B458), and its code may call declarations that only Leaner has.
+`scripts/check-ir-abi.py` checks, against stock Lean, that no other imported body that a module of a package can copy
+calls a declaration stock Lean lacks.
 -/
 
 /-- Leaner: declarations that exist only in Leaner and that Lean's own functions call, besides `Lean.Turbo.*`
@@ -184,14 +188,6 @@ where
     | .anonymous => false
     | n@(.str p _) | n@(.num p _) => leanerOnlyDecls.contains n || go p
 
-/--
-Leaner: whether the module that `env` compiles belongs to one of Lean's own packages, which the toolchain builds
-itself. Lake gives the modules of every other package a package id (`Package.id?`), so a module of another package is
-not one of them even when its name starts with `Init`, `Std`, `Lean` or `Lake`.
--/
-private def isLeanPackage (env : Environment) : Bool :=
-  env.getModulePackage?.isNone && [`Init, `Std, `Lean, `Lake].contains env.mainModule.getRoot
-
 /-- Leaner: whether `code` calls a declaration that exists only in Leaner (`isLeanerOnlyDecl`). -/
 private partial def callsLeanerOnly (code : Code .pure) : Bool :=
   match code with
@@ -203,17 +199,18 @@ private partial def callsLeanerOnly (code : Code .pure) : Bool :=
   | .cases c => c.alts.any fun alt => callsLeanerOnly alt.getCode
   | _ => false
 
-/-- Leaner: `decl?` as the module of `env` sees it: opaque if it is imported, its body calls a declaration that
-exists only in Leaner, and the module is not one of Lean's own packages (see above). -/
-private def hideLeanerCalls (env : Environment) : Option (Decl .pure) → Option (Decl .pure)
+/-- Leaner: `decl?` as the module of `env` sees it: opaque if the module is one of a package, the declaration is
+imported, and its body calls a declaration that exists only in Leaner (see above). -/
+private def hideLeanerCalls (env : Environment) (decl? : Option (Decl .pure)) : Option (Decl .pure) :=
+  match decl? with
   | some decl =>
     match decl.value with
     | .code code =>
-      if (env.getModuleIdxFor? decl.name).isSome && !isLeanPackage env && callsLeanerOnly code then
+      if env.getModulePackage?.isSome && (env.getModuleIdxFor? decl.name).isSome && callsLeanerOnly code then
         some { decl with value := .extern { entries := [.opaque] } }
       else
-        some decl
-    | .extern .. => some decl
+        decl?
+    | .extern .. => decl?
   | none => none
 
 def getDeclCore? (env : Environment) (ext : DeclExt pu) (declName : Name) : Option (Decl pu) :=
