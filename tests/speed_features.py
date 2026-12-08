@@ -2779,6 +2779,33 @@ class SpeedFeatures(unittest.TestCase):
             self.assertLess(answered, 2.7, late)
             self.assertTrue(p.call(op="apply", state=root["state"], tactic="skip")["ok"])
 
+    def test_an_isolated_candidate_after_one_stopped_in_the_kernel_has_its_whole_budget(self):
+        # With `--isolate-tactics`, `apply_many` runs every candidate first in a forked child, then replays in the
+        # server, one after another and each under its own `timeout_ms`, those whose child succeeded. A replay stopped
+        # in the kernel keeps what the kernel built (B411), and the next candidate's replay freed it after its own
+        # budget had started, so the free, which takes about two thirds as long as building it did, used up most of
+        # that budget: with `timeout_ms` 3,000, the replay after one stopped in the kernel began with 1,056-1,105 ms
+        # left, and a candidate that needed 1.8 s there was answered as past its deadline (M5 Max). The free now comes
+        # before the budget starts (B411b).
+        preamble = "def slowList (n : Nat) : List Nat := (List.range n).map (· % 7)"
+        with tempfile.TemporaryDirectory(prefix="leaner-b411b-") as d:
+            first, second, left = (os.path.join(d, x) for x in ("first", "second", "left"))
+            # Each candidate leaves a mark in its child and does its work only when the server replays it: the first
+            # a kernel check that its deadline stops, the second a record of the deadline and the clock as it begins.
+            stopped = (f'run_tac do if ← System.FilePath.pathExists "{first}" then '
+                       f'Lean.Elab.Tactic.evalTactic (← `(tactic| decide +kernel)) else IO.FS.writeFile "{first}" ""')
+            timed = (f'run_tac do if ← System.FilePath.pathExists "{second}" then '
+                     f'IO.FS.writeFile "{left}" s!"{{← Lean.Turbo.getDeadline}} {{← Lean.Turbo.clockNs}}" '
+                     f'else IO.FS.writeFile "{second}" ""')
+            with Server("--mode", "tactic", "--isolate-tactics") as p:
+                root = p.call(op="init", preamble=preamble, decl="theorem long : (slowList 400000).length = 400000 := by")
+                many = p.call(op="apply_many", state=root["state"], tactics=[stopped, timed], timeout_ms=3000)
+                self.assertEqual([r["ok"] for r in many["results"]], [False, True], many)
+                self.assertIn("3000 ms deadline", many["results"][0].get("error", ""), many)
+                deadline, now = map(int, Path(left).read_text().split())
+                self.assertGreater((deadline - now) / 1e6, 2400, many)
+                self.assertTrue(p.call(op="apply", state=root["state"], tactic="skip")["ok"])
+
     @unittest.skipIf(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") < 12 << 30,
                      "the server holds about 4.6 GB at its peak")
     def test_a_step_stopped_deep_in_a_kernel_recursion_does_not_end_the_server(self):

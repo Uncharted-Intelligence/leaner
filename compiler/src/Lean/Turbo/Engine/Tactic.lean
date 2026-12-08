@@ -882,11 +882,12 @@ private def replayIsolated (timeoutMs : Nat) (replay : IO (Except String (ProofS
     IO (Except String (ProofState × String × Verdict)) := do
   if timeoutMs == 0 then return ← replay
   try installCancelHandler catch _ => return ← replay
+  -- As for the server's own steps, what the kernel built for a check that the deadline stops is freed once the step
+  -- is answered (`serverLoop`), and an earlier candidate's of `apply_many` here, before this replay's budget starts,
+  -- so that the free does not count against it (B411, B411b).
+  freeDeferredKernelStates
   cancelReset
   setDeadlineMs timeoutMs
-  -- As for the server's own steps, what the kernel built for a check that the deadline stops is freed once the step
-  -- is answered (`serverLoop`), and an earlier candidate's of `apply_many` first (B411).
-  freeDeferredKernelStates
   deferKernelFrees true
   try
     let r ← replay
