@@ -342,6 +342,25 @@ class CandidateStreams(unittest.TestCase):
                 verdicts = {r["id"]: r["ok"] for r in map(json.loads, done.stdout.splitlines())}
                 self.assertEqual(verdicts, {"first": True, "second": True}, done.stdout + done.stderr[-2000:])
 
+    def test_each_request_draws_random_numbers_as_lean_started(self):
+        # `IO.rand` draws from a generator (`IO.stdGenRef`) that `lean` seeds at random as it starts and that a
+        # request's code can seed again (`IO.setRandSeed`): the next request on that worker drew from the state it left
+        # (B478), where the first number of each `lean FILE` is random. Each header here fails if its first number is
+        # the first that seed 42 gives, and then seeds 42, so whichever runs second fails if the state is left to it.
+        header = ("#eval show IO Unit from do\n  let r ← IO.rand 0 1000000000000\n"
+                  "  if r == (randNat (mkStdGen 42) 0 1000000000000).1 then throw <| IO.userError \"seeded\"\n"
+                  "  IO.setRandSeed 42")
+        rows = [dict(id="first", header=header, cmd="theorem t : True := trivial", target="t", statement="True"),
+                dict(id="second", header=header, cmd="theorem t : 1 = 1 := rfl", target="t", statement="1 = 1")]
+        for mode in (["pool"], ["pool", "--stream"], ["inline"]):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory(prefix="leaner-streams-") as scratch:
+                done = subprocess.run([LEAN, "-j2", "--turbo", "--mode", *mode, "--jobs", "1",
+                                       "--scratch", scratch, "--imports", "Lean"],
+                                      input="".join(json.dumps(r) + "\n" for r in rows),
+                                      capture_output=True, text=True, env=ENV, timeout=120)
+                verdicts = {r["id"]: r["ok"] for r in map(json.loads, done.stdout.splitlines())}
+                self.assertEqual(verdicts, {"first": True, "second": True}, done.stdout + done.stderr[-2000:])
+
     def test_a_log_nobody_reads_costs_nothing(self):
         # The reader of the engine's standard error went away. A candidate that printed was refused for it,
         # the lane that had to say a worker died never put the spare in its place, and the pool ended with

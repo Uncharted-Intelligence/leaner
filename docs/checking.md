@@ -48,16 +48,17 @@ set. So too for the state that the imported libraries keep in references of
 their own, such as the list of tactics that Mathlib's `#allow_unused_tactic`
 adds to, for Lean's own registries that code can add to after the imports,
 such as the linters of `addLinter` and the names of
-`registerInternalExceptionId`, and for the search path that Lean finds modules
-through (`Lean.searchPathRef`): each request's header begins with what the
-imports left there, as `lean FILE` begins, and its candidate with what its
-header left. What a request leaves running, such as a task or a timer, can stay
-([The pool](#the-pool)), and so can a count that one of its tasks set in another
-thread. A request's code can also lower the scheduling priority of the process
-that checks it (`Std.IO.Process.setPriority`), which a process without
-privileges cannot raise again: the requests after it in that process run at that
-priority, which slows them where processes compete for the processors.
-`--mode fork` checks each request in a process of its own.
+`registerInternalExceptionId`, for the search path that Lean finds modules
+through (`Lean.searchPathRef`) and for the generator that `IO.rand` draws from:
+each request's header begins with what the imports left there, as `lean FILE`
+begins, and its candidate with what its header left. What a request leaves
+running, such as a task or a timer, can stay ([The pool](#the-pool)), and so can
+a count that one of its tasks set in another thread. A request's code can also
+lower the scheduling priority of the process that checks it
+(`Std.IO.Process.setPriority`), which a process without privileges cannot raise
+again: the requests after it in that process run at that priority, which slows
+them where processes compete for the processors. `--mode fork` checks each
+request in a process of its own.
 
 ## Requests
 

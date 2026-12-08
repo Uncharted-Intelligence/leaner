@@ -84,7 +84,8 @@ These things still differ from `lean`:
   `lean FILE` starts, with the linters that its imports register, with Lean's
   own registries that code can add to after the imports as the imports left them
   (the names of `registerInternalExceptionId`, for one), with the search path
-  that `lean` starts with, and with the values that the imported libraries'
+  that `lean` starts with, with the state that the process's random generator
+  (`IO.rand`) started with, and with the values that the imported libraries'
   `initialize` references held once the imports were loaded, whatever the files
   before it did with them (Mathlib keeps a file's `#allow_unused_tactic` there,
   for one). Other global state that a file's own code changes, Lean's own

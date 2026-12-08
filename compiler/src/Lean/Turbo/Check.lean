@@ -104,9 +104,11 @@ private def leanRegistries : Array Name :=
     `Lean.Linter.builtinLinterSetsRef, `Lean.Linter.builtinUnusedVariablesIgnoreFnsRef]
 
 /-- Lean's own settings that a file's or a request's code can change after the imports and that `lean` sets once, as it
-starts: the search path (`initSearchPath`, `searchPathRef.set`), which `findOLean` and `importModules` read (B476). -/
+starts: the search path (`initSearchPath`, `searchPathRef.set`), which `findOLean` and `importModules` read (B476), and
+the generator that `IO.rand` draws from (`IO.setRandSeed`), which `lean` seeds at random, an `initialize` of `Init`'s
+that `importedLibraryRefs` leaves out with the others of Lean's modules (B478). -/
 private def leanSettings : Array Name :=
-  #[`Lean.searchPathRef]
+  #[`Lean.searchPathRef, `IO.stdGenRef]
 
 private unsafe def importedLibraryRefsUnsafe (env : Environment) : IO (Array (IO.Ref Nat × Nat)) := do
   let env' := env.setExporting false

@@ -211,6 +211,21 @@ class LeanerCheck(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertTrue(done.stdout.startswith("2 of 2 correct ("), done.stdout + done.stderr)
 
+    def test_a_file_draws_random_numbers_as_lean_starts_whatever_was_checked_before(self):
+        # `IO.rand` draws from a generator (`IO.stdGenRef`) that `lean` seeds at random as it starts and that a file's
+        # code can seed again (`IO.setRandSeed`): the next file on that worker drew from the state it left (B478),
+        # where the first number of every `lean FILE` is random. Each file here fails if its first number is the first
+        # that seed 42 gives, and then seeds 42, so whichever is checked second fails if the state is left to it.
+        for name in ("first", "second"):
+            (self.dir / f"{name}.lean").write_text(
+                "import Lean\n\n#eval show IO Unit from do\n  let r ← IO.rand 0 1000000000000\n"
+                "  if r == (randNat (mkStdGen 42) 0 1000000000000).1 then throw <| IO.userError \"seeded\"\n"
+                "  IO.setRandSeed 42\n\n"
+                f"theorem {name} : True := trivial\n")
+        done = leaner("check", "first.lean", "second.lean", "--jobs", "1", "--timeout", "60", cwd=self.dir)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertTrue(done.stdout.startswith("2 of 2 correct ("), done.stdout + done.stderr)
+
     def test_a_file_is_held_to_its_heartbeat_limit_whatever_was_checked_before(self):
         # A worker checks one file after another, and a file's code can set the heartbeat count of the thread that
         # checks it: the next file counted from it, where `lean FILE` begins every file at the count its import left.
