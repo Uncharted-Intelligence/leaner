@@ -107,7 +107,9 @@ A verdict has `ok`, `errors`, `warnings`, the declarations the candidate added
   as it checks `theorem _ : statement := @target` after the candidate: a type
   that is the statement only once an `@[irreducible]` or `seal`ed definition is
   unfolded is refused, as `lean` refuses it, although the kernel would unfold
-  it;
+  it. Unlike that check, Leaner inserts no coercion: a type that is not the
+  statement is refused even where a `Coe` instance would turn `@target` into a
+  proof of it;
 - under `--strict`, the candidate passed the strict policy and its axioms
   are among `propext`, `Classical.choice` and `Quot.sound`.
 

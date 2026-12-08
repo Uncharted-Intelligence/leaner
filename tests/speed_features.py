@@ -887,6 +887,29 @@ class SpeedFeatures(unittest.TestCase):
             self.assertEqual(got["irreducible"]["errors"], ["target proof does not prove the expected statement"],
                              (mode, got["irreducible"]))
 
+    def test_a_target_whose_type_only_coerces_to_the_statement_is_refused(self):
+        # Leaner binds the target to the statement by definitional equality, which a coercion is not, although
+        # `theorem _ : statement := @target` after the candidate, the check `lean` makes, inserts one where a `Coe`
+        # instance takes the target's type to the statement. With `A` irreducible the kernel found `A` and `B` equal
+        # and `lean`'s elaborator did not, through the coercion (B442).
+        coercion = "instance : Coe A B := ⟨fun _ => trivial⟩\n"
+        rows = [
+            request("irreducible", "theorem proof : A := by unfold A; trivial",
+                    header="@[irreducible] def A : Prop := True\ndef B : Prop := True\n" + coercion),
+            request("unequal", "theorem proof : A := rfl",
+                    header="def A : Prop := 1 = 1\ndef B : Prop := True\n" + coercion),
+            request("candidate", coercion + "theorem proof : A := by unfold A; trivial",
+                    header="@[irreducible] def A : Prop := True\ndef B : Prop := True\n"),
+            request("equal", "theorem proof : A := trivial", header="def A : Prop := True\ndef B : Prop := True\n" + coercion),
+        ]
+        rows = [dict(r, statement="B") for r in rows]
+        for mode in ("pool", "inline", "fork"):
+            got = {r["id"]: r for r in batch(rows, "--mode", mode)}
+            self.assertEqual({i: r["ok"] for i, r in got.items()},
+                             {"irreducible": False, "unequal": False, "candidate": False, "equal": True}, (mode, got))
+            self.assertEqual(got["irreducible"]["errors"], ["target proof does not prove the expected statement"],
+                             (mode, got["irreducible"]))
+
     def test_the_export_replay_and_the_kernel_bench_keep_the_checks_verdict(self):
         # A definition 20,000 `Nat.succ`s deep, checked under the `maxRecDepth 100000` the candidate sets, as `lean`
         # checks it, passed the check, but the replay of its export and `--kernel-bench`'s second replay gave the
