@@ -3268,7 +3268,7 @@ index a395af2..7a4da77 100644
  /-- If `e` is a projection function that satisfies `p`, then reduce it -/
  def reduceProjOf? (e : Expr) (p : Name → Bool) : MetaM (Option Expr) := do
 diff --git a/src/Lean/MetavarContext.lean b/src/Lean/MetavarContext.lean
-index 4a11d8b..3b607f0 100644
+index 4a11d8b..60686e1 100644
 --- a/src/Lean/MetavarContext.lean
 +++ b/src/Lean/MetavarContext.lean
 @@ -2,6 +2,7 @@
@@ -3279,7 +3279,7 @@ index 4a11d8b..3b607f0 100644
  -/
  module
  
-@@ -611,11 +612,28 @@ instance : MonadMCtx (StateRefT MetavarContext (ST ω)) where
+@@ -611,11 +612,30 @@ instance : MonadMCtx (StateRefT MetavarContext (ST ω)) where
    getMCtx    := get
    modifyMCtx := modify
  
@@ -3303,13 +3303,15 @@ index 4a11d8b..3b607f0 100644
 +private def instantiateMVarsCoreImpl (mctx : MetavarContext) (e : Expr) : Expr × MetavarContext :=
 +  instantiateMVarsCoreBaseline mctx e
 +
-+def instantiateMVarsCore (mctx : MetavarContext) (e : Expr) : Expr × MetavarContext :=
++/- Leaner: `noinline`, so that a module that inlines or specializes `instantiateMVars` calls this function, which
++stock Lean has too, and not the private implementation, which only Leaner has. -/
++@[noinline] def instantiateMVarsCore (mctx : MetavarContext) (e : Expr) : Expr × MetavarContext :=
 +  instantiateMVarsCoreImpl mctx e
 +
  /--
  Substitutes assigned metavariables in `e` with their assigned value according to the
  `MetavarContext`, recursively.
-@@ -670,6 +688,15 @@ def instantiateLCtxMVars [Monad m] [MonadMCtx m] (lctx : LocalContext) : m Local
+@@ -670,6 +690,15 @@ def instantiateLCtxMVars [Monad m] [MonadMCtx m] (lctx : LocalContext) : m Local
  
  def instantiateMVarDeclMVars [Monad m] [MonadMCtx m] (mvarId : MVarId) : m Unit := do
    let mvarDecl     := (← getMCtx).getDecl mvarId
@@ -3325,7 +3327,7 @@ index 4a11d8b..3b607f0 100644
    let lctx ← instantiateLCtxMVars mvarDecl.lctx
    let type ← instantiateMVars mvarDecl.type
    let (lctx, type) := ShareCommon.shareCommon' (lctx, type)
-@@ -1075,6 +1102,20 @@ def collectForwardDeps (lctx : LocalContext) (toRevert : Array Expr) (generalize
+@@ -1075,6 +1104,20 @@ def collectForwardDeps (lctx : LocalContext) (toRevert : Array Expr) (generalize
      let newToRevert      := if (← preserveOrder) then toRevert else Array.mkEmpty toRevert.size
      let firstDeclToVisit := getLocalDeclWithSmallestIdx lctx toRevert
      let initSize         := newToRevert.size

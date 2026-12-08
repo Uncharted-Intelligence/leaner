@@ -1,0 +1,40 @@
+import Lean
+open Lean Meta
+
+/-!
+Stock Lean reads the `.olean` and `.ir` files that Leaner's `lean` writes, so the compiled code of a module that
+Leaner builds may call only declarations that stock Lean has as well (B452). Each definition below made this file's
+code call one that stock Lean lacks: inlining or specializing a function of Lean's copied a call to a declaration
+that only Leaner has, or a specialization was reused from the cache of an imported module, where Leaner and stock
+Lean made different ones.
+-/
+
+/-- `instantiateMVars`, specialized here, called the private fast path of Leaner's `instantiateMVarsCore`. -/
+def specInstantiate (e : Expr) : StateRefT Nat MetaM Expr :=
+  instantiateMVars e
+
+/-- `Meta.orElse` (`<|>`), inlined here, called Leaner's stop-mode hooks (`Lean.Turbo.stopMode`). -/
+def inlineOrElse (x y : MetaM Nat) : MetaM Nat :=
+  x <|> y
+
+/-- `Core.checkInterrupted`, inlined here, called `Lean.Turbo.interrupted`. -/
+def inlineCheckInterrupted : CoreM Unit :=
+  Core.checkInterrupted
+
+/-- This specialization of `Json.getObjValAs?` was reused from Leaner's `Lean.Elab.Frontend`, and stock Lean has no
+declaration of that name. -/
+def reuseSpecialization (j : Json) : Except String Bool :=
+  j.getObjValAs? Bool "b"
+
+/-- The declarations of other modules that this file's compiled code calls and that stock Lean may lack: Leaner's own
+(`Lean.Turbo.*`, `instantiateMVarsCoreFast`) and the specializations that other modules made. -/
+def foreignCallees (env : Environment) : Array Name :=
+  (IR.collectUsedDecls env (IR.getDecls env)).filter fun n =>
+    (env.getModuleIdxFor? n).isSome &&
+      ((`Lean.Turbo).isPrefixOf n || n.components.any (· == `instantiateMVarsCoreFast) ||
+        n.components.any (· == `_at_))
+
+#eval show CoreM Unit from do
+  let names := foreignCallees (← getEnv)
+  unless names.isEmpty do
+    throwError "this file's code calls declarations that stock Lean may lack: {names}"

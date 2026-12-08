@@ -81,15 +81,23 @@ builtin_initialize specCacheExt : SimplePersistentEnvExtension CacheEntry Cache 
     exportEntriesFnEx? := some fun _ _ entries =>
       { exported := #[], server := #[], «private» := entries.toArray }
     asyncMode     := .sync
+    -- Leaner: an entry made elsewhere for this module is kept unless this module has one for its key; an imported
+    -- one does not count (`findSpecCache?`).
     replay?       := some <| SimplePersistentEnvExtension.replayOfFilter
-      (!·.contains ·.key) addEntry
+      (!·.current.contains ·.key) addEntry
   }
 
 public def cacheSpec (key : Expr) (declName : Name) : CoreM Unit :=
   modifyEnv fun env => specCacheExt.addEntry env { key, declName }
 
+/--
+The specialization for `key` that this module already made. Leaner: not one that an imported module made, as for a
+module under the module system, which imports no entry of this cache. Reusing one would make this module's code
+call it by name, and the specializations that Lean's own modules make in Leaner are not all those that they make in
+stock Lean, which reads the files Leaner writes: Leaner changed some of the functions that make them.
+-/
 public def findSpecCache? (key : Expr) : CoreM (Option Name) :=
-  return specCacheExt.getState (← getEnv) |>.find? key
+  return specCacheExt.getState (← getEnv) |>.current.find? key
 
 structure Context where
   /--

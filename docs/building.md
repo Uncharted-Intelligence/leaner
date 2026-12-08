@@ -310,8 +310,17 @@ Lean's releases reports `library not found for -lBogus`.
 Build outputs differ in their bytes too: Leaner's `lean` maps each module's
 `.olean` data at other addresses than Lean's, clear of the ranges its memory
 allocator uses, so its `.olean` files differ from Lean's byte for byte, as do
-the hashes Lake records for them. Each toolchain reads the other's files. Within
-Leaner, `lake build` and `lake build --fresh` write the same bytes.
+the hashes Lake records for them. Each toolchain reads the other's files, and
+stock Lean runs the code of the modules that Leaner's `lean` compiles: such a
+module inlines or specializes none of Lean's functions whose bodies call
+declarations that only Leaner has, and reuses no specialization that an imported
+module made, as under the module system, so it calls only declarations that
+stock Lean has too (`scripts/check-ir-abi.py` checks this against stock Lean
+when a toolchain is built). The other way round, a module that stock Lean
+compiled without the module system can call a specialization that Lean's own
+code makes in stock Lean but not in Leaner, whose code differs: Leaner then
+stops with `unknown declaration` when it runs that code. Within Leaner,
+`lake build` and `lake build --fresh` write the same bytes.
 
 To compare with Lean's behavior, each shortcut can be turned off by setting an
 environment variable to `1`:
@@ -361,6 +370,15 @@ what its compiled code calls, importing it with each compiler:
 MATHLIB_PATHS=$(cd "$MATHLIB" && lake env printenv LEAN_PATH)
 python3 scripts/check-ir-abi.py --base build/upstream/v4.35.0/bin/lean --head compiler/build/release/stage1/bin/lean --uses "$MATHLIB_PATHS"
 ```
+
+The check also looks the other way: a module compiled by the head copies bodies
+of Lean's own functions into its code, those the compiler inlines or
+specializes there or unfolds as instances, and every declaration such a body
+calls must exist in the base too, or the base cannot run the module's code. A
+function of Lean's whose body in Leaner calls one of Leaner's own declarations
+is therefore never copied: `leanerOnlyDecls` in
+`compiler/src/Lean/Compiler/LCNF/PhaseExt.lean` lists those declarations, besides
+`Lean.Turbo.*`, and against stock Lean the check fails on any other.
 
 ## Updating upstream Lean
 

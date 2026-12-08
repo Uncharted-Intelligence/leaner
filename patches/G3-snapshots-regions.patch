@@ -44,8 +44,95 @@ index 4fc00fa..cb1d7ba 100644
 +    (depRegions : @& Array CompactedRegion) : IO (α × CompactedRegion)
 +
  end Lean
+diff --git a/src/Lean/Compiler/LCNF/PhaseExt.lean b/src/Lean/Compiler/LCNF/PhaseExt.lean
+index 1c0e61d..1e1473b 100644
+--- a/src/Lean/Compiler/LCNF/PhaseExt.lean
++++ b/src/Lean/Compiler/LCNF/PhaseExt.lean
+@@ -150,6 +150,67 @@ def mkSigDeclExt (phase : Phase) (name : Name := by exact decl_name%) :
+ 
+ builtin_initialize impureSigExt : SigExt .impure ← mkSigDeclExt .impure
+ 
++/-!
++Leaner: what a module that Leaner's `lean` compiles may copy from the modules it imports. Stock Lean reads the
++`.olean` and `.ir` files that Leaner writes (they carry the same version), so the code in them may call only
++declarations that stock Lean has. Some of Lean's own functions call, in Leaner, declarations that exist only in
++Leaner (`Lean.Turbo.*` and `leanerOnlyDecls`); inlining or specializing one of them into another module copies those
++calls into that module's code, which stock Lean then cannot run ("unknown declaration"). A module compiled by
++Leaner's `lean` therefore sees such an imported function as opaque, as a module under the module system sees a
++function whose body is not exported, and calls it by its name, which stock Lean has. The modules of Lean's own
++packages, which only the toolchain they belong to runs, still inline them. `scripts/check-ir-abi.py` checks, against
++stock Lean, that no other imported body that a module can copy calls a declaration stock Lean lacks.
++-/
++
++/-- Leaner: declarations that exist only in Leaner and that Lean's own functions call, besides `Lean.Turbo.*`
++(`callsLeanerOnly`). A name covers its compiler-made variants, such as `f._redArg` and `f._lam_0`. -/
++private def leanerOnlyDecls : NameSet :=
++  ({} : NameSet)
++  |>.insert `Lean.Meta.saveStateUncounted
++  |>.insert `Lean.Elab.Term.narrowOldTacSnap
++  |>.insert `Lean.Options.natNeZero
++  |>.insert `Lake.Job.taskPrio
++  |>.insert (mkPrivateNameCore `Lean.MetavarContext `Lean.instantiateMVarsCoreFast)
++  |>.insert (mkPrivateNameCore `Lean.Environment `Lean.Environment.turboHold)
++  |>.insert (mkPrivateNameCore `Lean.ExtraModUses `Lean.aliasForMemos)
++  |>.insert (mkPrivateNameCore `Lean.ExtraModUses `Lean.extraModUses.record)
++
++/-- Leaner: whether `declName`, or the declaration of which it is a compiler-made variant, exists only in Leaner. -/
++private def isLeanerOnlyDecl (declName : Name) : Bool :=
++  (`Lean.Turbo).isPrefixOf declName || go declName
++where
++  go : Name → Bool
++    | .anonymous => false
++    | n@(.str p _) | n@(.num p _) => leanerOnlyDecls.contains n || go p
++
++/-- Leaner: whether `module` belongs to one of Lean's own packages, which the toolchain builds itself. -/
++private def isLeanPackage (module : Name) : Bool :=
++  [`Init, `Std, `Lean, `Lake].contains module.getRoot
++
++/-- Leaner: whether `code` calls a declaration that exists only in Leaner (`isLeanerOnlyDecl`). -/
++private partial def callsLeanerOnly (code : Code .pure) : Bool :=
++  match code with
++  | .let decl k =>
++    (match decl.value with
++     | .const n .. => isLeanerOnlyDecl n
++     | _ => false) || callsLeanerOnly k
++  | .fun decl k _ | .jp decl k => callsLeanerOnly decl.value || callsLeanerOnly k
++  | .cases c => c.alts.any fun alt => callsLeanerOnly alt.getCode
++  | _ => false
++
++/-- Leaner: `decl?` as the module of `env` sees it: opaque if it is imported, its body calls a declaration that
++exists only in Leaner, and the module is not one of Lean's own packages (see above). -/
++private def hideLeanerCalls (env : Environment) : Option (Decl .pure) → Option (Decl .pure)
++  | some decl =>
++    match decl.value with
++    | .code code =>
++      if (env.getModuleIdxFor? decl.name).isSome && !isLeanPackage env.mainModule && callsLeanerOnly code then
++        some { decl with value := .extern { entries := [.opaque] } }
++      else
++        some decl
++    | .extern .. => some decl
++  | none => none
++
+ def getDeclCore? (env : Environment) (ext : DeclExt pu) (declName : Name) : Option (Decl pu) :=
+   findExtEntry? env ext declName findDeclAtSorted? (·.find?)
+ 
+@@ -157,10 +218,12 @@ def getSigCore? (env : Environment) (ext : SigExt pu) (declName : Name) : Option
+   findExtEntry? env ext declName findSigAtSorted? (·.find?)
+ 
+ def getBaseDecl? (declName : Name) : CoreM (Option (Decl .pure)) := do
+-  return getDeclCore? (← getEnv) baseExt declName
++  let env ← getEnv
++  return hideLeanerCalls env (getDeclCore? env baseExt declName)
+ 
+ def getMonoDecl? (declName : Name) : CoreM (Option (Decl .pure)) := do
+-  return getDeclCore? (← getEnv) monoExt declName
++  let env ← getEnv
++  return hideLeanerCalls env (getDeclCore? env monoExt declName)
+ 
+ def getLocalImpureDecl? (declName : Name) : CoreM (Option (Decl .impure)) := do
+   return impureExt.getState (← getEnv) |>.find? declName
 diff --git a/src/Lean/Compiler/LCNF/Specialize.lean b/src/Lean/Compiler/LCNF/Specialize.lean
-index 6499b80..70f20ca 100644
+index 6499b80..ba4dd65 100644
 --- a/src/Lean/Compiler/LCNF/Specialize.lean
 +++ b/src/Lean/Compiler/LCNF/Specialize.lean
 @@ -2,6 +2,7 @@
@@ -56,7 +143,7 @@ index 6499b80..70f20ca 100644
  -/
  module
  prelude
-@@ -17,20 +18,66 @@ import Init.Omega
+@@ -17,32 +18,86 @@ import Init.Omega
  namespace Lean.Compiler.LCNF
  namespace Specialize
  
@@ -126,6 +213,28 @@ index 6499b80..70f20ca 100644
      exportEntriesFnEx? := some fun _ _ entries =>
        { exported := #[], server := #[], «private» := entries.toArray }
      asyncMode     := .sync
++    -- Leaner: an entry made elsewhere for this module is kept unless this module has one for its key; an imported
++    -- one does not count (`findSpecCache?`).
+     replay?       := some <| SimplePersistentEnvExtension.replayOfFilter
+-      (!·.contains ·.key) addEntry
++      (!·.current.contains ·.key) addEntry
+   }
+ 
+ public def cacheSpec (key : Expr) (declName : Name) : CoreM Unit :=
+   modifyEnv fun env => specCacheExt.addEntry env { key, declName }
+ 
++/--
++The specialization for `key` that this module already made. Leaner: not one that an imported module made, as for a
++module under the module system, which imports no entry of this cache. Reusing one would make this module's code
++call it by name, and the specializations that Lean's own modules make in Leaner are not all those that they make in
++stock Lean, which reads the files Leaner writes: Leaner changed some of the functions that make them.
++-/
+ public def findSpecCache? (key : Expr) : CoreM (Option Name) :=
+-  return specCacheExt.getState (← getEnv) |>.find? key
++  return specCacheExt.getState (← getEnv) |>.current.find? key
+ 
+ structure Context where
+   /--
 diff --git a/src/Lean/Elab/Frontend.lean b/src/Lean/Elab/Frontend.lean
 index 8ec4fec..d6ff221 100644
 --- a/src/Lean/Elab/Frontend.lean

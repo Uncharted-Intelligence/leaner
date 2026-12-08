@@ -28,10 +28,13 @@ class IrAbi(unittest.TestCase):
             self.assertTrue(key in dumped, f"{key} is not among the {len(dumped)} declarations dumped")
         self.assertEqual(len(dumped["ir Lean.Core.instantiateTypeLevelParams._redArg"].split(" -> ")[0].split()), 4)
 
-    def check(self, base, head):
-        """`check-ir-abi.py`'s exit status and output for the given dumps of the base and the head."""
+    def check(self, base, head, calls=(), has=()):
+        """`check-ir-abi.py`'s exit status and output for the given dumps of the base and the head, the calls in the
+        bodies that a module compiled by the head may copy, and the names among them that the base has."""
         dumps = iter([base, head])
         with mock.patch.object(ABI, "dump", lambda *args: next(dumps)), \
+                mock.patch.object(ABI, "copies", lambda *args: list(calls)), \
+                mock.patch.object(ABI, "known", lambda *args: set(has)), \
                 mock.patch.object(sys, "argv", ["check-ir-abi.py", "--base", "b", "--head", "h"]), \
                 mock.patch("builtins.print") as printed:
             with self.assertRaises(SystemExit) as stop:
@@ -47,6 +50,41 @@ class IrAbi(unittest.TestCase):
         code, out = self.check(base, {"ir Lean.f": "own:obj -> obj", "ir Lean.f._redArg": "own:obj -> obj"})
         self.assertEqual(code, 0, out)
         self.assertIn("removed: ir Lean.g", out)
+
+    def test_a_copied_body_that_calls_what_the_base_lacks_fails_the_check(self):
+        # A module compiled by Leaner inlined `Meta.orElse`, whose body calls `Lean.Turbo.stopMode`, and stock Lean,
+        # which runs that module's code when it imports it, stopped at the call (B452).
+        same = {"ir Lean.f": "own:obj -> obj"}
+        calls = [("Lean.Turbo.stopMode", "base Lean.Meta.orElse"), ("Lean.Meta.saveState", "base Lean.Meta.orElse")]
+        has = {"Lean.Meta.orElse", "Lean.Meta.saveState"}
+        code, out = self.check(same, same, calls, has)
+        self.assertEqual(code, 1, out)
+        self.assertIn("base lacks: Lean.Turbo.stopMode  (called by the base Lean.Meta.orElse body)", out)
+        # Only what a module may reach counts: a function no module names, or one the base lacks, is copied by none.
+        for root in ("_private.Lean.Meta.Basic.0.Lean.Meta.go", "Lean.Meta.orElse._lam_0"):
+            code, out = self.check(same, same, [("Lean.Turbo.stopMode", f"base {root}")], has | {root})
+            self.assertEqual(code, 0, out)
+        code, out = self.check(same, same, [("Lean.Turbo.stopMode", "base Lean.Turbo.withStop")], has)
+        self.assertEqual(code, 0, out)
+
+    def test_copied_bodies_are_followed_through_what_they_call(self):
+        # The base body of `f` calls `f._lam_0`, which may be copied too: its mono body calls what the base lacks.
+        calls = [("Lean.f._lam_0", "base Lean.f"), ("Lean.Turbo.charge", "mono Lean.f._lam_0")]
+        self.assertEqual(ABI.uncallable(calls, {"Lean.f", "Lean.f._lam_0"}),
+                         [("Lean.Turbo.charge", "mono Lean.f._lam_0")])
+        # A mono body is compiled no further back: the base body of what it calls is not copied from it.
+        calls = [("Lean.f._lam_0", "mono Lean.f"), ("Lean.Turbo.charge", "base Lean.f._lam_0")]
+        self.assertEqual(ABI.uncallable(calls, {"Lean.f", "Lean.f._lam_0"}), [])
+
+    def test_the_bodies_a_module_may_copy_call_only_what_stock_lean_has(self):
+        # What this `lean` lets a module copy calls none of Leaner's own declarations, which stock Lean lacks (B452):
+        # `Meta.orElse`, `Core.checkInterrupted` and `instantiateMVarsCore` among them did.
+        with tempfile.TemporaryDirectory() as scratch:
+            calls = ABI.copies(LEAN, scratch)
+        names = {n for callee, site in calls for n in (callee, site.split(" ", 1)[1])}
+        leaner = {n for n in names if n.startswith("Lean.Turbo.") or "instantiateMVarsCoreFast" in n}
+        self.assertGreater(len(calls), 10000)
+        self.assertEqual(ABI.uncallable(calls, names - leaner), [])
 
 
 if __name__ == "__main__":

@@ -150,6 +150,67 @@ def mkSigDeclExt (phase : Phase) (name : Name := by exact decl_name%) :
 
 builtin_initialize impureSigExt : SigExt .impure ← mkSigDeclExt .impure
 
+/-!
+Leaner: what a module that Leaner's `lean` compiles may copy from the modules it imports. Stock Lean reads the
+`.olean` and `.ir` files that Leaner writes (they carry the same version), so the code in them may call only
+declarations that stock Lean has. Some of Lean's own functions call, in Leaner, declarations that exist only in
+Leaner (`Lean.Turbo.*` and `leanerOnlyDecls`); inlining or specializing one of them into another module copies those
+calls into that module's code, which stock Lean then cannot run ("unknown declaration"). A module compiled by
+Leaner's `lean` therefore sees such an imported function as opaque, as a module under the module system sees a
+function whose body is not exported, and calls it by its name, which stock Lean has. The modules of Lean's own
+packages, which only the toolchain they belong to runs, still inline them. `scripts/check-ir-abi.py` checks, against
+stock Lean, that no other imported body that a module can copy calls a declaration stock Lean lacks.
+-/
+
+/-- Leaner: declarations that exist only in Leaner and that Lean's own functions call, besides `Lean.Turbo.*`
+(`callsLeanerOnly`). A name covers its compiler-made variants, such as `f._redArg` and `f._lam_0`. -/
+private def leanerOnlyDecls : NameSet :=
+  ({} : NameSet)
+  |>.insert `Lean.Meta.saveStateUncounted
+  |>.insert `Lean.Elab.Term.narrowOldTacSnap
+  |>.insert `Lean.Options.natNeZero
+  |>.insert `Lake.Job.taskPrio
+  |>.insert (mkPrivateNameCore `Lean.MetavarContext `Lean.instantiateMVarsCoreFast)
+  |>.insert (mkPrivateNameCore `Lean.Environment `Lean.Environment.turboHold)
+  |>.insert (mkPrivateNameCore `Lean.ExtraModUses `Lean.aliasForMemos)
+  |>.insert (mkPrivateNameCore `Lean.ExtraModUses `Lean.extraModUses.record)
+
+/-- Leaner: whether `declName`, or the declaration of which it is a compiler-made variant, exists only in Leaner. -/
+private def isLeanerOnlyDecl (declName : Name) : Bool :=
+  (`Lean.Turbo).isPrefixOf declName || go declName
+where
+  go : Name → Bool
+    | .anonymous => false
+    | n@(.str p _) | n@(.num p _) => leanerOnlyDecls.contains n || go p
+
+/-- Leaner: whether `module` belongs to one of Lean's own packages, which the toolchain builds itself. -/
+private def isLeanPackage (module : Name) : Bool :=
+  [`Init, `Std, `Lean, `Lake].contains module.getRoot
+
+/-- Leaner: whether `code` calls a declaration that exists only in Leaner (`isLeanerOnlyDecl`). -/
+private partial def callsLeanerOnly (code : Code .pure) : Bool :=
+  match code with
+  | .let decl k =>
+    (match decl.value with
+     | .const n .. => isLeanerOnlyDecl n
+     | _ => false) || callsLeanerOnly k
+  | .fun decl k _ | .jp decl k => callsLeanerOnly decl.value || callsLeanerOnly k
+  | .cases c => c.alts.any fun alt => callsLeanerOnly alt.getCode
+  | _ => false
+
+/-- Leaner: `decl?` as the module of `env` sees it: opaque if it is imported, its body calls a declaration that
+exists only in Leaner, and the module is not one of Lean's own packages (see above). -/
+private def hideLeanerCalls (env : Environment) : Option (Decl .pure) → Option (Decl .pure)
+  | some decl =>
+    match decl.value with
+    | .code code =>
+      if (env.getModuleIdxFor? decl.name).isSome && !isLeanPackage env.mainModule && callsLeanerOnly code then
+        some { decl with value := .extern { entries := [.opaque] } }
+      else
+        some decl
+    | .extern .. => some decl
+  | none => none
+
 def getDeclCore? (env : Environment) (ext : DeclExt pu) (declName : Name) : Option (Decl pu) :=
   findExtEntry? env ext declName findDeclAtSorted? (·.find?)
 
@@ -157,10 +218,12 @@ def getSigCore? (env : Environment) (ext : SigExt pu) (declName : Name) : Option
   findExtEntry? env ext declName findSigAtSorted? (·.find?)
 
 def getBaseDecl? (declName : Name) : CoreM (Option (Decl .pure)) := do
-  return getDeclCore? (← getEnv) baseExt declName
+  let env ← getEnv
+  return hideLeanerCalls env (getDeclCore? env baseExt declName)
 
 def getMonoDecl? (declName : Name) : CoreM (Option (Decl .pure)) := do
-  return getDeclCore? (← getEnv) monoExt declName
+  let env ← getEnv
+  return hideLeanerCalls env (getDeclCore? env monoExt declName)
 
 def getLocalImpureDecl? (declName : Name) : CoreM (Option (Decl .impure)) := do
   return impureExt.getState (← getEnv) |>.find? declName
