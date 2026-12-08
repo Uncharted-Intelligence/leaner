@@ -356,7 +356,9 @@ caches a piece at a time, and stops when one comes. The resident checker's
 supervisor sends its worker the next request, and starts that request's
 `--timeout-ms`, once the worker has freed them, whatever stopped the check,
 including a cancellation token that the candidate's code gave the kernel; at
-the end of its input, it exits without waiting for the free.
+the end of its input, it exits without waiting for the free, and a request that
+it refuses itself, such as one with an unknown `op`, is answered without
+waiting.
 A check that never reaches an interruption point, such
 as native code in a loop, or that waits where there is none, as `IO.wait` does,
 is stopped by `--timeout`, which replaces the worker. A cancellation signal stops

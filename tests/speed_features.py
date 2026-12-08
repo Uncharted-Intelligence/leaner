@@ -1313,6 +1313,56 @@ class SpeedFeatures(unittest.TestCase):
                     resident.wait()
                 resident.stdout.close()
 
+    def test_a_request_the_supervisor_refuses_after_a_stopped_check_is_answered_at_once(self):
+        # The supervisor refuses a request that names no valid operation itself, without sending it to the worker, but
+        # after a check stopped in the kernel it first waited for the worker to report the kernel's caches freed, as
+        # for a request it sends (B410): 2.7 s here, and a worker that had not reported it within `--timeout-ms`
+        # plus `--cancel-grace-ms` was replaced, with its prepared statements, for a request it never needed. The
+        # supervisor now refuses such a request at once, and the next request it sends waits for the free (B416).
+        header = "def slowList (n : Nat) : List Nat := (List.range n).map (· % 7)"
+
+        def row(rid, n):
+            statement = f"(slowList {n}).length = {n}"
+            return dict(id=rid, header=header, cmd=f"theorem proof : {statement} := by decide +kernel", target="proof",
+                        statement=statement)
+
+        resident = subprocess.Popen([LEAN, "-j1", "--turbo", "--imports", "Lean", "--timeout-ms", "4000",
+                                     "--cancel-grace-ms", "1500"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, text=True, bufsize=1)
+
+        def answer(req=None):
+            if req is not None:
+                resident.stdin.write((req if isinstance(req, str) else json.dumps(req)) + "\n")
+                resident.stdin.flush()
+            ready, _, _ = select.select([resident.stdout], [], [], 60)
+            self.assertTrue(ready, "resident response deadline")
+            return json.loads(resident.stdout.readline())
+
+        try:
+            self.assertEqual(answer()["event"], "ready")
+            self.assertTrue(answer(row("warm", 1000))["ok"])
+            stopped = answer(row("long", 400000))
+            self.assertEqual((stopped["ok"], stopped["status"]), (False, "canceled"), stopped)
+            for refused in (dict(id="bogus", op="bogus"), dict(id="typo", cmd="theorem t : True := trivial"), "5"):
+                with self.subTest(refused=refused):
+                    began = time.monotonic()
+                    got = answer(refused)
+                    took = time.monotonic() - began
+                    self.assertEqual((got["ok"], got["status"]), (False, "invalid-request"), got)
+                    self.assertLess(took, 0.5, got)
+            after = answer(row("after", 1000))
+            self.assertEqual((after["ok"], after["status"], after["worker_pid"]), (True, "checked", stopped["worker_pid"]),
+                             after)
+        finally:
+            resident.stdin.close()
+            try:
+                resident.wait(timeout=15)
+            finally:
+                if resident.poll() is None:
+                    resident.kill()
+                    resident.wait()
+                resident.stdout.close()
+
     def test_a_check_ends_at_its_deadline_while_a_task_it_logged_has_not(self):
         # A check reads the messages of the tasks a candidate logs (`logSnapshotTask`), and waited for them past its
         # deadline: a task that never ends (here one that waits for a promise nobody resolves) held the worker until

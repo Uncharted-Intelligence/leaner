@@ -428,29 +428,26 @@ private def send (worker : Worker) (line : String) : IO Unit := do
 private def withPid (json : Json) (pid : UInt32) : Json :=
   json.setObjVal! "worker_pid" (toJson pid.toNat)
 
-/-- The reply for the client and whether the worker must be replaced; then whether the worker is freeing what the kernel
-kept for a stopped check (`awaitFreed`), which its reply says in a field of the worker protocol, removed here. -/
-private def dispatch (worker : Worker) (line : String) (req : Json) (timeoutMs graceMs : Nat) :
+/-- Sends a request that `decodeOperation` accepted, whose id is `id`. The reply for the client and whether the worker
+must be replaced; then whether the worker is freeing what the kernel kept for a stopped check (`awaitFreed`), which its
+reply says in a field of the worker protocol, removed here. -/
+private def dispatch (worker : Worker) (line : String) (id : Json) (timeoutMs graceMs : Nat) :
     IO (Json × Bool × Bool) := do
-  let id := (req.getObjVal? "id").toOption.getD .null
-  match decodeOperation req with
-  | .error e => return (resultJson id { errors := #[e] } "invalid-request", false, false)
-  | .ok _ =>
-    send worker line
-    let reply ← awaitReply worker timeoutMs graceMs
-    match reply with
-    | .ok json =>
-      if (json.getObjVal? "id").toOption == some id && (json.getObjValAs? Bool "ok").isOk then
-        match json with
-        | .obj fields =>
-          if (json.getObjValAs? Bool "freeing").toOption == some true then
-            return (withPid (.obj (fields.erase "freeing")) worker.child.pid, false, true)
-        | _ => pure ()
-        return (withPid json worker.child.pid, false, false)
-      return (withPid (resultJson id { errors := #["invalid worker response"] } "worker-protocol-error") worker.child.pid,
-        true, false)
-    | .error e =>
-      return (withPid (resultJson id { errors := #[e] } e) worker.child.pid, true, false)
+  send worker line
+  let reply ← awaitReply worker timeoutMs graceMs
+  match reply with
+  | .ok json =>
+    if (json.getObjVal? "id").toOption == some id && (json.getObjValAs? Bool "ok").isOk then
+      match json with
+      | .obj fields =>
+        if (json.getObjValAs? Bool "freeing").toOption == some true then
+          return (withPid (.obj (fields.erase "freeing")) worker.child.pid, false, true)
+      | _ => pure ()
+      return (withPid json worker.child.pid, false, false)
+    return (withPid (resultJson id { errors := #["invalid worker response"] } "worker-protocol-error") worker.child.pid,
+      true, false)
+  | .error e =>
+    return (withPid (resultJson id { errors := #[e] } e) worker.child.pid, true, false)
 
 /-- After a reply that said the worker frees what the kernel kept for a stopped check: whether the worker reported the
 free done within `boundMs`. The free takes about two thirds as long as the check took to fill what it frees, and the
@@ -479,22 +476,26 @@ private def serve (cfg : Config) (args : List String) (forwarded : Array String)
       match parseJson line with
       | .error e => writeJson output <| resultJson .null { errors := #[e] } "invalid-request"
       | .ok req =>
-        -- The next request is sent, and its `--timeout-ms` begins, once the worker has freed what the kernel kept
-        -- for a stopped check (B410); a worker that does not report it in time is replaced. The report is awaited
-        -- only once there is a request to send, so that a client that closes stdin is not kept waiting for the free
-        -- (B410b); waiting takes the worker's next line, the one after its reply.
-        if ← freeing.swap false then
-          unless ← awaitFreed (← current.get) (cfg.timeoutMs + cfg.cancelGraceMs) do
-            stop (← current.get)
+        let id := (req.getObjVal? "id").toOption.getD .null
+        match decodeOperation req with
+        | .error e => writeJson output <| resultJson id { errors := #[e] } "invalid-request"
+        | .ok _ =>
+          -- The next request is sent, and its `--timeout-ms` begins, once the worker has freed what the kernel kept
+          -- for a stopped check (B410); a worker that does not report it in time is replaced. The report is awaited
+          -- only once there is a request to send, so that neither a client that closes stdin (B410b) nor a request
+          -- refused here (B416) waits for the free; waiting takes the worker's next line, the one after its reply.
+          if ← freeing.swap false then
+            unless ← awaitFreed (← current.get) (cfg.timeoutMs + cfg.cancelGraceMs) do
+              stop (← current.get)
+              current.set (← start cfg args forwarded)
+          let worker ← current.get
+          let (reply, restart, frees) ← dispatch worker line id cfg.timeoutMs cfg.cancelGraceMs
+          writeJson output reply
+          if restart then
+            stop worker
             current.set (← start cfg args forwarded)
-        let worker ← current.get
-        let (reply, restart, frees) ← dispatch worker line req cfg.timeoutMs cfg.cancelGraceMs
-        writeJson output reply
-        if restart then
-          stop worker
-          current.set (← start cfg args forwarded)
-        else
-          freeing.set frees
+          else
+            freeing.set frees
     return 0
   finally stop (← current.get)
 
