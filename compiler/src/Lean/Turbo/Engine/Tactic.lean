@@ -724,12 +724,15 @@ def stepTactic (warm : Command.State) (fresh : Fresh) (ps : ProofState)
 
 /-- The budget of an isolated child. Its alarm takes whole seconds, so it is rounded up, never to the 0 that
 means no limit, and is the backstop; the deadline of the budget itself is the cooperative one a pool worker has,
-which a forked child, the only thread of its process, may arm. -/
+which a forked child, the only thread of its process, may arm. What the kernel built for a check that the deadline
+stops is kept, not freed before the answer, and the child ends without freeing it: freed where the kernel stopped,
+it held back the answer until the alarm (B411, as B399 for the server's own steps). -/
 private def boundIsolated (timeoutMs : Nat) (timeoutSecs : UInt32) : IO Unit := do
   if timeoutMs == 0 then return
   setAlarm timeoutSecs
   try installCancelHandler catch _ => return
   setDeadlineMs timeoutMs
+  deferKernelFrees true
 
 /-- The isolated child's answer for a step that ended with `error?`. Past its budget by the clock, the step is
 stopped by it: whether it failed, as an interruption does, or ended without having looked at the clock, which
@@ -861,12 +864,17 @@ private def replayIsolated (timeoutMs : Nat) (replay : IO (Except String (ProofS
   try installCancelHandler catch _ => return ← replay
   cancelReset
   setDeadlineMs timeoutMs
+  -- As for the server's own steps, what the kernel built for a check that the deadline stops is freed once the step
+  -- is answered (`serverLoop`), and an earlier candidate's of `apply_many` first (B411).
+  freeDeferredKernelStates
+  deferKernelFrees true
   try
     let r ← replay
     if ← Lean.Turbo.deadlinePassed then
       return .error s!"tactic exceeded its {timeoutMs} ms deadline"
     return r
   finally
+    deferKernelFrees false
     setDeadlineMs 0
 
 private def isolatedStep (warm : Command.State) (fresh : Fresh) (ps : ProofState)

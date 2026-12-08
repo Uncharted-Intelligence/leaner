@@ -431,7 +431,8 @@ is stopped where Lean looks for an interruption, as is the kernel's check of a
 proof the step finished, and answered with an error. The caches of a kernel
 check stopped so, and the rest of those of a kernel check that ended shortly
 before the timeout, are freed once the step is answered, as in the pool, and in
-a lane of `apply_many`, before the answer, once the lane's watchdog is disarmed.
+a lane of `apply_many`, before the answer, once the lane's watchdog is disarmed;
+with `--isolate-tactics`, the step's child ends without freeing them.
 A step that does not stop
 within a second of its timeout, in code that never looks (with Mathlib, `omega`
 and `aesop` run such loops on some goals, which Lean too runs for minutes

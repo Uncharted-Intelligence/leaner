@@ -2763,6 +2763,22 @@ class SpeedFeatures(unittest.TestCase):
             self.assertLess(answered, timeout_ms / 1000 + 0.04 * took, (took, late))
             self.assertTrue(p.call(op="apply", state=root["state"], tactic="skip")["ok"])
 
+    def test_an_isolated_step_stopped_in_the_kernel_is_answered_at_its_deadline(self):
+        # With `--isolate-tactics` a step runs first in a forked child, under the step's deadline and an alarm at the
+        # next whole second. The child freed what the kernel had built for a check that the deadline stopped before it
+        # answered, which takes about two thirds as long as building it did: `decide +kernel` on the length of a list
+        # of 400,000 numbers with `timeout_ms` 2,100 was answered when the alarm ended the child, 3.0 s after the step
+        # was sent (M5 Max). The child now keeps it and ends without freeing it (B411).
+        preamble = "def slowList (n : Nat) : List Nat := (List.range n).map (· % 7)"
+        with Server("--mode", "tactic", "--isolate-tactics") as p:
+            root = p.call(op="init", preamble=preamble, decl="theorem long : (slowList 400000).length = 400000 := by")
+            began = time.monotonic()
+            late = p.call(op="apply", state=root["state"], tactic="decide +kernel", timeout_ms=2100)
+            answered = time.monotonic() - began
+            self.assertEqual(late["ok"], False, late)
+            self.assertLess(answered, 2.7, late)
+            self.assertTrue(p.call(op="apply", state=root["state"], tactic="skip")["ok"])
+
     def test_a_step_that_never_stops_is_answered_before_the_server_exits(self):
         # Some code never looks for an interruption: here `native_decide` runs a `partial def` that never ends (with
         # Mathlib, `omega` and `aesop` on some goals, which Lean too runs for minutes). A second after the step's deadline
