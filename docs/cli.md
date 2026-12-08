@@ -124,7 +124,7 @@ A proof list holds one JSON object per line:
 | `id` | optional | the proof's name in the report, a string or a number, which no other proof of the list has; the line number when it is missing |
 | `cmd` | required | the proof: Lean commands that declare `target` |
 | `target` | required | the name of the theorem `cmd` must declare |
-| `statement` | required | the type the theorem must have, as a Lean term |
+| `statement` | required | the type the theorem must have, as a Lean term in the scope `header` leaves; unlike a theorem's signature, it binds no unknown name through `autoImplicit`, so each of its variables is bound in it or declared with `variable` |
 | `header` | optional | commands to run before the statement, such as `open` or `variable` |
 | `deadline_ms` | optional | this proof's deadline in milliseconds, instead of `--deadline-ms`; `0` for none |
 
