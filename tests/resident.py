@@ -5,9 +5,11 @@ import os
 from pathlib import Path
 import re
 import selectors
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 LEAN = str(Path(sys.argv.pop(1)).resolve()) if len(sys.argv) > 1 else "lean"
@@ -671,6 +673,22 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(result["status"], "worker-exited", result)
         recovered = self.check(request(), True)
         self.assertNotEqual(result["worker_pid"], recovered["worker_pid"])
+
+    def test_a_worker_that_exits_between_requests_is_replaced(self):
+        # A worker that exited between requests, killed by the system's memory killer for instance, ended the resident
+        # checker: the supervisor wrote the next request to a pipe that nobody read, and the error, SIGPIPE being
+        # ignored, ended the process with status 2. The supervisor now starts another worker, which checks the
+        # request; one that exits as the request is sent is answered `worker-exited`, as during a check, and replaced.
+        first = self.check(request(), True)
+        os.kill(first["worker_pid"], signal.SIGKILL)
+        time.sleep(0.5)
+        replaced = self.check(request(), True)
+        self.assertNotEqual(first["worker_pid"], replaced["worker_pid"])
+        for _ in range(3):
+            os.kill(replaced["worker_pid"], signal.SIGKILL)
+            raced = self.server.send(request())
+            self.assertTrue(raced["ok"] or raced["status"] == "worker-exited", raced)
+            replaced = self.check(request(), True)
 
 
 class LimitsAndPolicyTests(unittest.TestCase):

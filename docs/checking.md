@@ -229,7 +229,8 @@ lean --turbo --imports Mathlib
 prints `{"event":"ready",...}` once its imports are loaded, then answers each
 request as it comes. A supervisor process keeps one worker; a worker that crashes
 or does not stop in time is replaced, and the request it was checking is
-answered with `status: "worker-exited"` or `"timeout"`.
+answered with `status: "worker-exited"` or `"timeout"`. One that exits between
+requests is replaced when the next request comes, and the new worker checks it.
 
 Besides plain checks it keeps prepared statements:
 

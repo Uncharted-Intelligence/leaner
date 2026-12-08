@@ -337,6 +337,8 @@ private structure Worker where
   /-- The worker's reply lines, delivered by one reader task for the worker's lifetime; an empty
   line marks the end of the stream. -/
   replies : Std.CloseableChannel String
+  /-- Set by the reader task once the worker's output has ended, which is when the worker has exited. -/
+  exited : IO.Ref Bool
   /-- The pending request's deadline and the promise the timer task resolves once it passes. -/
   deadline : IO.Ref (Option (Nat × IO.Promise Unit))
 
@@ -351,6 +353,7 @@ per request cost tens of microseconds, a sizeable share of a short check. -/
 private def readReplies (worker : Worker) : IO Unit := do
   repeat
     let line ← try worker.child.stdout.getLine catch _ => pure ""
+    if line.isEmpty then worker.exited.set true
     discard <| worker.replies.send line
     if line.isEmpty then break
   try worker.replies.close catch _ => pure ()
@@ -406,7 +409,7 @@ private def start (cfg : Config) (args : List String) (forwarded : Array String)
     stdin := .piped, stdout := .piped, stderr := .inherit, setsid := true }
   let replies : Std.CloseableChannel String ← Std.CloseableChannel.new
   let deadline : IO.Ref (Option (Nat × IO.Promise Unit)) ← IO.mkRef none
-  let worker : Worker := { child, stopped := ← IO.mkRef false, replies, deadline }
+  let worker : Worker := { child, stopped := ← IO.mkRef false, replies, exited := ← IO.mkRef false, deadline }
   discard <| (readReplies worker).asTask .dedicated
   discard <| (runTimer worker).asTask .dedicated
   let ready ← awaitReply worker cfg.startupTimeoutMs 0
@@ -433,7 +436,10 @@ must be replaced; then whether the worker is freeing what the kernel kept for a 
 reply says in a field of the worker protocol, removed here. -/
 private def dispatch (worker : Worker) (line : String) (id : Json) (timeoutMs graceMs : Nat) :
     IO (Json × Bool × Bool) := do
-  send worker line
+  -- Writing to a worker that exited after `serve` looked fails, the runtime ignoring SIGPIPE, and the error ended the
+  -- resident checker (B420): the request is answered as one whose worker exits during its check.
+  try send worker line
+  catch _ => return (withPid (resultJson id { errors := #["worker-exited"] } "worker-exited") worker.child.pid, true, false)
   let reply ← awaitReply worker timeoutMs graceMs
   match reply with
   | .ok json =>
@@ -488,6 +494,11 @@ private def serve (cfg : Config) (args : List String) (forwarded : Array String)
             unless ← awaitFreed (← current.get) (cfg.timeoutMs + cfg.cancelGraceMs) do
               stop (← current.get)
               current.set (← start cfg args forwarded)
+          -- A worker that exited between requests, killed by the system for instance, is replaced before the request
+          -- is sent: writing to it ended the resident checker (B420).
+          if ← (← current.get).exited.get then
+            stop (← current.get)
+            current.set (← start cfg args forwarded)
           let worker ← current.get
           let (reply, restart, frees) ← dispatch worker line id cfg.timeoutMs cfg.cancelGraceMs
           writeJson output reply
