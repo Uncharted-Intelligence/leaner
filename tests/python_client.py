@@ -48,6 +48,17 @@ def commands():
         except LeanerError as error:
             assert "cannot import NoSuchModule" in str(error), error
 
+        # On macOS a worker's first lookup of a host name that is not local initializes Objective-C classes, which a
+        # process forked from one with threads may do only when the runtime's check is off, as the package starts
+        # the engine. A `.invalid` name needs no network.
+        (work / "files" / "lookup.lean").write_text(
+            "import Std.Async\n\nopen Std.Async\n\n"
+            "def lookUp : IO Unit := do\n"
+            "  try discard <| (DNS.getAddrInfo \"leaner-test.invalid\" \"http\").toIO >>= AsyncTask.block\n"
+            "  catch _ => pure ()\n\n#eval lookUp\n")
+        looked_up = check_files("lookup.lean")
+        assert looked_up.all_correct, looked_up
+
         # A project built with `build` gives its modules to files checked from anywhere.
         project = work / "demo"
         project.mkdir()

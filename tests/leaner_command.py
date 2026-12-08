@@ -108,6 +108,22 @@ class LeanerCheck(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertTrue(done.stdout.startswith("1 of 1 correct ("), done.stdout + done.stderr)
 
+    def test_a_file_whose_code_looks_up_a_host_name_is_correct(self):
+        # On macOS the resolver loads Foundation at a process's first lookup of a name that is not local, and the
+        # Objective-C runtime aborts a process that initializes a class after a fork from a process with threads,
+        # which every worker is: 'worker died', where `lean` exits 0. A `.invalid` name needs no network, and the
+        # lookup's answer does not matter.
+        (self.dir / "lookup.lean").write_text(
+            "import Std.Async\n\n"
+            "open Std.Async\n\n"
+            "def lookUp : IO Unit := do\n"
+            "  try discard <| (DNS.getAddrInfo \"leaner-test.invalid\" \"http\").toIO >>= AsyncTask.block\n"
+            "  catch _ => pure ()\n\n"
+            "#eval lookUp\n")
+        done = leaner("check", "lookup.lean", "--jobs", "1", "--timeout", "60", cwd=self.dir)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertTrue(done.stdout.startswith("1 of 1 correct ("), done.stdout + done.stderr)
+
     def check_tasks_at_once(self, n, threads="4"):
         # n tasks queued at once (the dependents of one promise), each waiting up to 5 s for all n to start. Four
         # threads wherever it runs (`LEAN_NUM_THREADS`, which Leaner reads for a whole file's worker; `lean` gives a

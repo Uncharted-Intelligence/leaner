@@ -18,6 +18,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -463,6 +464,11 @@ class LeanerEnv:
         env = dict(os.environ)
         if self._lean_path is not None:
             env["LEAN_PATH"] = self._lean_path
+        if sys.platform == "darwin":
+            # As the `leaner` command does: the engine's workers are forked from a process with threads, and on
+            # macOS the Objective-C runtime aborts one that initializes a class, which system libraries do in them
+            # (the resolver, at the first lookup of a host name that is not local).
+            env.setdefault("OBJC_DISABLE_INITIALIZE_FORK_SAFETY", "YES")
         env.update(self.extra_env)
         return env
 

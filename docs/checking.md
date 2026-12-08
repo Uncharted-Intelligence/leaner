@@ -284,6 +284,14 @@ input ends. Once every request is answered, the pool waits for its workers to
 leave, at most 10 seconds; a worker still running then, for example one waiting
 for a program a candidate started, ends with the pool.
 
+On macOS, the Objective-C runtime aborts a process forked from one with threads
+when it initializes a class, and the system libraries that a checked file's code
+calls can do that in a worker, which then dies: the resolver does at the first
+lookup of a host name that is not local. The `leaner` command and the Python package therefore
+start `lean` with `OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES`, which turns that
+check off. When you run `lean --turbo` yourself, set it in its environment: the
+runtime reads it only when the process starts.
+
 A worker that crashes or exceeds `--timeout` seconds is replaced by a spare;
 `--spares N` (default `max(2, jobs / 2)`) is how many replacements a run may use,
 and spares beyond the first round are forked only when needed. Once the spares

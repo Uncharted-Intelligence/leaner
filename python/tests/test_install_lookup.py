@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import sys
 
 import pytest
 
@@ -391,3 +392,19 @@ def test_leaner_env_locate_normalizes_project_file(
     cmd = env.command("check")
     assert cmd[0] == str((b34 / "lean").resolve())
     assert env.lean_path == f"{proj.resolve()}/.lake/build/lib/lean"
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+def test_on_macos_the_engine_starts_with_the_runtimes_fork_check_off(
+    monkeypatch: pytest.MonkeyPatch, platform: str
+) -> None:
+    # The engine's workers are forked from a process with threads, and on macOS the Objective-C runtime aborts one
+    # that initializes a class, as a host name lookup does in it. The runtime reads the switch when a process starts.
+    monkeypatch.delenv("OBJC_DISABLE_INITIALIZE_FORK_SAFETY", raising=False)
+    monkeypatch.setattr(sys, "platform", platform)
+    env = LeanerEnv(binary=Path("lean"), use_lake_env=False)
+    expected = "YES" if platform == "darwin" else None
+    assert env.environ().get("OBJC_DISABLE_INITIALIZE_FORK_SAFETY") == expected
+    # A value of the caller's own is kept.
+    monkeypatch.setenv("OBJC_DISABLE_INITIALIZE_FORK_SAFETY", "NO")
+    assert env.environ()["OBJC_DISABLE_INITIALIZE_FORK_SAFETY"] == "NO"
