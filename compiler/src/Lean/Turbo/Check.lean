@@ -76,15 +76,32 @@ structure Result where
 Lean's command state: those that the imported libraries made with `initialize` (an `[init]` declaration of type
 `IO.Ref` or `ST.Ref`, in a module outside `Init`, `Std`, `Lean` and `Lake`), in which Mathlib keeps a file's own state
 (`#allow_unused_tactic`, the `linter.minImports` linter) and the hooks of its tactics (`ring_nf`'s cleanup,
-`linarith`'s preprocessing), and Lean's linter registries (`addLinter`). A process that checks one file or request
-after another keeps what each leaves in them, where `lean` begins every file with the values that the imports left.
-Each is listed with that value, recorded by the first `resetLibraryRefs`. A value is held as a `Nat`, a type whose
-values may be scalars, and is only put back or compared by its address, never read. -/
+`linarith`'s preprocessing), and Lean's own registries that code can add to after the imports (`leanRegistries`).
+A process that checks one file or request after another keeps what each leaves in them, where `lean` begins every
+file with the values that the imports left. Each is listed with that value, recorded by the first
+`resetLibraryRefs`. A value is held as a `Nat`, a type whose values may be scalars, and is only put back or compared
+by its address, never read. -/
 private builtin_initialize libraryRefs : IO.Ref (Option (Array (IO.Ref Nat × Nat))) ← IO.mkRef none
 
-/-- Lean's linter registries, by name: the stateful linters' is not on every supported Lean. -/
-private def linterRegistries : Array Name :=
-  #[`Lean.Elab.Command.lintersRef, `Lean.Elab.Command.moduleLintersRef, `Lean.Elab.Command.statefulLintersRef]
+/-- Lean's own registries that a file's or a request's code can add to after the imports, because the function that
+adds to each does not refuse to run outside initialization, by name, as not every one is on every supported Lean:
+the linters (`addLinter`, B472), the internal exception names (`registerInternalExceptionId`), the hooks of parser
+attributes, the multigoal tactics of `linter.unnecessarySeqFocus`, the tactic kinds that
+`linter.extra.unreachableTactic` does not look into (`addIgnoreTacticKind`, a reference of an `initialize` of Lean's
+own, which `importedLibraryRefs` leaves out with the others of Lean's modules), the handlers of `linter.missingDocs`,
+the options of environment linters, docstring roles and checks, the attribute builders, the builtin declaration ranges
+and incremental elaborators, and the registries that the imports of a module read (builtin parsers and tokens, linter
+sets, the unused-variable linter's ignore functions) (B473). Those that such a function refuses to add to outside
+initialization (options, attributes, environment extensions, parser aliases, ...) are not listed. -/
+private def leanRegistries : Array Name :=
+  #[`Lean.Elab.Command.lintersRef, `Lean.Elab.Command.moduleLintersRef, `Lean.Elab.Command.statefulLintersRef,
+    `Lean.internalExceptionsRef, `Lean.Parser.parserAttributeHooks,
+    `Lean.Linter.Extra.UnnecessarySeqFocus.multigoalKindsRef,
+    `Lean.Linter.Extra.UnreachableTactic.ignoreTacticKindsRef, `Lean.Linter.MissingDocs.builtinHandlersRef,
+    `Lean.Linter.envLinterOptionsRef, `Lean.Doc.builtinDocRoles, `Lean.Doc.DeferredCheck.builtinHandlers,
+    `Lean.attributeImplBuilderTableRef, `Lean.builtinDeclRanges, `Lean.Elab.builtinIncrementalElabs,
+    `Lean.Parser.builtinTokenTable, `Lean.Parser.builtinSyntaxNodeKindSetRef, `Lean.Parser.builtinParserCategoriesRef,
+    `Lean.Linter.builtinLinterSetsRef, `Lean.Linter.builtinUnusedVariablesIgnoreFnsRef]
 
 private unsafe def importedLibraryRefsUnsafe (env : Environment) : IO (Array (IO.Ref Nat × Nat)) := do
   let env' := env.setExporting false
@@ -101,7 +118,7 @@ private unsafe def importedLibraryRefsUnsafe (env : Environment) : IO (Array (IO
       unless ci.type.isAppOf ``IO.Ref || ci.type.isAppOf ``ST.Ref do continue
       if let .ok ref := env.evalConst (checkMeta := false) (IO.Ref Nat) {} decl then
         refs := refs.push (ref, ← ref.get)
-  for decl in linterRegistries do
+  for decl in leanRegistries do
     if let .ok ref := env.evalConst (checkMeta := false) (IO.Ref Nat) {} decl then
       refs := refs.push (ref, ← ref.get)
   return refs

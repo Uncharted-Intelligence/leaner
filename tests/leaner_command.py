@@ -163,6 +163,38 @@ class LeanerCheck(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertTrue(done.stdout.startswith("2 of 2 correct ("), done.stdout + done.stderr)
 
+    def test_a_file_begins_with_the_registries_lean_has_after_its_imports_whatever_was_checked_before(self):
+        # `Lean.registerInternalExceptionId` adds to a registry of Lean's own outside initialization too, and refuses
+        # a name it has: of two files that register one name, the one checked second on a worker was refused (B473),
+        # where `lean FILE` begins every file with the names its imports registered.
+        for name in ("first", "second"):
+            (self.dir / f"{name}.lean").write_text(
+                "import Lean\n\n#eval discard <| Lean.registerInternalExceptionId `leanerTestException\n\n"
+                f"theorem {name} : True := trivial\n")
+        done = leaner("check", "first.lean", "second.lean", "--jobs", "1", "--timeout", "60", cwd=self.dir)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertTrue(done.stdout.startswith("2 of 2 correct ("), done.stdout + done.stderr)
+
+    def test_a_file_is_linted_with_the_tactic_kinds_lean_has_after_its_imports_whatever_was_checked_before(self):
+        # `Lean.Linter.Extra.UnreachableTactic.addIgnoreTacticKind` adds to a reference of an `initialize` of Lean's
+        # own outside initialization too: after a file that told the linter to look into no `<;>`, the next file on
+        # its worker, whose `done` never runs, was correct under `warningAsError` (B473), where `lean FILE` rejects
+        # it whatever was checked before.
+        (self.dir / "ignores.lean").write_text(
+            "import Lean\n\n#eval Lean.Linter.Extra.UnreachableTactic.addIgnoreTacticKind "
+            "``Lean.Parser.Tactic.«tactic_<;>_»\n\ntheorem ignores : True := trivial\n")
+        (self.dir / "unreachable.lean").write_text(
+            "import Lean\n\nset_option linter.extra.unreachableTactic true\nset_option warningAsError true\n\n"
+            "theorem unreachable : True := by trivial <;> done\n")
+        done = leaner("check", "--json", "ignores.lean", "unreachable.lean", "--jobs", "1", "--timeout", "60",
+                      cwd=self.dir)
+        verdicts = {row["id"]: row for row in map(json.loads, done.stdout.splitlines()) if row.get("id")}
+        self.assertTrue(verdicts.get("ignores.lean", {}).get("ok"), done.stdout + done.stderr)
+        row = verdicts.get("unreachable.lean")
+        self.assertIsNotNone(row, done.stdout + done.stderr)
+        self.assertFalse(row["ok"], row)
+        self.assertIn("this tactic is never executed", " ".join(row["errors"]), row)
+
     def test_a_file_is_held_to_its_heartbeat_limit_whatever_was_checked_before(self):
         # A worker checks one file after another, and a file's code can set the heartbeat count of the thread that
         # checks it: the next file counted from it, where `lean FILE` begins every file at the count its import left.
