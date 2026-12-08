@@ -103,7 +103,11 @@ A verdict has `ok`, `errors`, `warnings`, the declarations the candidate added
 - the target's type is the trusted statement, up to definitional equality and
   the naming of universe parameters. Under a header with `variable`s, the
   statement is closed over the variables it uses, as Lean closes a theorem
-  stated there;
+  stated there. The kernel checks the equality, and so does Lean's elaborator,
+  as it checks `theorem _ : statement := @target` after the candidate: a type
+  that is the statement only once an `@[irreducible]` or `seal`ed definition is
+  unfolded is refused, as `lean` refuses it, although the kernel would unfold
+  it;
 - under `--strict`, the candidate passed the strict policy and its axioms
   are among `propext`, `Classical.choice` and `Quot.sound`.
 

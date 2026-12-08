@@ -861,6 +861,32 @@ class SpeedFeatures(unittest.TestCase):
             self.assertTrue(got[0]["ok"], got)
             self.assertEqual(len(list(statements.iterdir())), 1)
 
+    def test_a_target_is_bound_as_lean_elaborates_the_binding(self):
+        # The kernel alone bound the target to the statement, and it unfolds every definition, `@[irreducible]` and
+        # `seal`ed ones included: `theorem proof : 2 + 2 = 4` passed for `f 2 = 4` with `f` irreducible, which `lean`
+        # refuses (`theorem _ : f 2 = 4 := @proof` is a type mismatch) and the docs do not allow (B436). What the
+        # elaborator unfolds, after the candidate's attributes, still passes.
+        irreducible = "@[irreducible] def f (n : Nat) : Nat := n + n\n"
+        restated = "theorem proof : 2 + 2 = 4 := rfl"
+        rows = [
+            request("irreducible", restated, header=irreducible),
+            request("sealed", restated, header="def f (n : Nat) : Nat := n + n\nseal f\n"),
+            request("forall", "theorem proof : ∀ n : Nat, n + n = 2 * n := by omega", header=irreducible),
+            request("own", "@[irreducible] def g : Nat := 2 + 2\ntheorem proof : g = 4 := by unfold g; rfl"),
+            request("unsealed", "attribute [local semireducible] f\n" + restated, header=irreducible),
+            request("plain", restated, header="def f (n : Nat) : Nat := n + n\n"),
+            request("stated", "theorem proof : f 2 = 4 := by unfold f; rfl", header=irreducible),
+        ]
+        statements = {"forall": "∀ n : Nat, f n = 2 * n", "own": "2 + 2 = 4"}
+        rows = [dict(r, statement=statements.get(r["id"], "f 2 = 4")) for r in rows]
+        for mode in ("pool", "inline", "fork"):
+            got = {r["id"]: r for r in batch(rows, "--mode", mode)}
+            self.assertEqual({i: r["ok"] for i, r in got.items()},
+                             {"irreducible": False, "sealed": False, "forall": False, "own": False, "unsealed": True,
+                              "plain": True, "stated": True}, (mode, got))
+            self.assertEqual(got["irreducible"]["errors"], ["target proof does not prove the expected statement"],
+                             (mode, got["irreducible"]))
+
     def test_the_export_replay_and_the_kernel_bench_keep_the_checks_verdict(self):
         # A definition 20,000 `Nat.succ`s deep, checked under the `maxRecDepth 100000` the candidate sets, as `lean`
         # checks it, passed the check, but the replay of its export and `--kernel-bench`'s second replay gave the

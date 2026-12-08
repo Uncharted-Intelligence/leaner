@@ -1443,8 +1443,32 @@ kernel's exceptions reach the handlers that ask: a candidate's own errors are me
 private def unsettledError? (e : IO.Error) : Bool :=
   e.toString == notElaboratedAgainText
 
-private def validate (base env : Environment) (expected : Statement) (target : Name) (rl : Bool)
+/-- Whether `lean` takes `@target` for a proof of the statement the kernel bound it to (`bindStatement`): the target's
+type at the bound universes is the statement's closure up to the definitional equality of Lean's elaborator, at the
+default transparency, as `theorem _ : statement := @target` after the candidate decides it. The kernel unfolds every
+definition, `@[irreducible]` and `seal`ed ones included: it bound `theorem t : 2 + 2 = 4` to `f 2 = 4` for an
+irreducible `f`, which `lean` refuses (B436). Decided in `cs`, the state the candidate ended in, with its options and
+attributes, as `lean` decides it there. An interruption fails as `interruptedText`. -/
+private def elaboratorBinds (cs : Command.State) (checked : Environment) (target : Name) (binding : Binding) :
+    IO (Except String Unit) := do
+  let notBound := "target proof does not prove the expected statement"
+  let some (.thmInfo actual) := checked.toKernelEnv.find? target | return .error "target is not a theorem"
+  let type := actual.type.instantiateLevelParams actual.levelParams binding.levels
+  if type == binding.type then return .ok ()
+  let input := Parser.mkInputContext "" "<statement>"
+  let context : Command.Context := {
+    fileName := input.fileName, fileMap := input.fileMap, snap? := none, cancelTk? := none }
+  let outcome ← ((Command.liftTermElabM (Meta.isDefEq type binding.type)).run context |>.run cs).toIO'
+  let result : Except String Unit := match outcome with
+    | .ok (true, _) => .ok ()
+    | .ok (false, _) => .error notBound
+    | .error e => .error (if e.isInterrupt then interruptedText else notBound)
+  ParallelBlocks.note s!"validate: the elaborator's binding of {target}: {if result matches .ok _ then "yes" else "no"}"
+  return result
+
+private def validate (base : Environment) (cs : Command.State) (expected : Statement) (target : Name) (rl : Bool)
     (declsMs : Option (IO.Ref Nat) := none) (axiomsMs : Option (IO.Ref Nat) := none) : IO (Result × Binding) := do
+  let env := cs.env
   let (checked, bound, binding, names) ← timed declsMs fun _ => do
     let names := addedNames base env
     let target := boundTarget env target
@@ -1452,6 +1476,7 @@ private def validate (base env : Environment) (expected : Statement) (target : N
     ParallelBlocks.note s!"validate: added {names}"
     let checked ← replayAll base env names rl
     let (checked, bound, binding) ← IO.ofExcept <| bindStatement checked target expected
+    IO.ofExcept (← elaboratorBinds cs checked target binding)
     pure (checked, bound, binding, names)
   timed axiomsMs fun _ => do
     let axioms := axiomClosure checked (names.push bound)
@@ -1560,7 +1585,7 @@ def checkPrepared (prepared : PreparedTheorem) (cmd : String)
     let (run, _, _) ← runCandidate prepared.state cmd prepared.rl prepared.snaps
     let result ← diagnostics run
     if !result.errors.isEmpty then pure result else do
-      let (checked, _) ← validate prepared.checked run.state.env prepared.expected prepared.target prepared.rl
+      let (checked, _) ← validate prepared.checked run.state prepared.expected prepared.target prepared.rl
       let header := prepared.headerResult
       let axioms := ((header.axioms ++ checked.axioms).toList.eraseDups.toArray).qsort
         (fun a b => Name.lt a.toName b.toName)
@@ -1917,7 +1942,7 @@ def check (base : Command.State) (req : Request) (rl : Bool)
         pure (run, ← diagnostics run)
       if !result.errors.isEmpty then pure result else do
         let (checked, binding) ←
-          validate base.env run.state.env expected req.target.toName rl (some declsMs) (some axiomsMs)
+          validate base.env run.state expected req.target.toName rl (some declsMs) (some axiomsMs)
         if checked.ok then
           timed (some axiomsMs) fun _ => onAccepted run.state.env (addedNames base.env run.state.env) binding
         pure { checked with warnings := result.warnings ++ headerResult.warnings }
