@@ -1182,12 +1182,13 @@ class SpeedFeatures(unittest.TestCase):
             self.assertTrue(answer(row("warm", 1000))["ok"])
             unit = answer(row("unit", 50000))
             self.assertTrue(unit["ok"], unit)
-            # A list whose check takes about 60% of the budget alone: past it once two thirds of the time a check
-            # stopped at 4,000 ms filled its caches, the free, are added.
-            n = round(50000 * 2400 / max(unit["ms"], 1))
+            # A list whose check takes about 55% of the budget alone: past it once two thirds of the time a check
+            # stopped at 4,000 ms filled its caches, the free, are added. A machine too loaded for that margin fails
+            # here rather than below.
+            n = round(50000 * 2200 / max(unit["ms"], 1))
             alone = answer(row("alone", n))
             self.assertEqual(alone["status"], "checked", alone)
-            self.assertTrue(1600 < alone["ms"] < 3200, (n, alone))
+            self.assertTrue(1500 < alone["ms"] < 2800, (n, alone))
             stopped = answer(row("long", 400000))
             self.assertEqual((stopped["ok"], stopped["status"]), (False, "canceled"), stopped)
             self.assertNotIn("freeing", stopped)
