@@ -329,7 +329,12 @@ or runs past `--timeout`, ends the run, and the requests after it get no verdict
 ## Deadlines and cancellation
 
 A deadline or a cancellation stops a check at its next interruption point, the
-places where Lean already checks for heartbeats, usually within milliseconds. The
+places where Lean already checks for heartbeats, usually within milliseconds. A
+worker reads the clock at one interruption point in 64, so a deadline is seen up
+to 64 of them late: for 99% of the 10,000 Mathlib proofs of the benchmark, 64
+interruption points take less than 9 ms, but code that reaches one only now and
+then, such as a loop that sleeps 20 ms between `Core.checkSystem` calls, can run
+up to 64 of its rounds, here about 1.5 s, past its deadline. The
 worker answers with `timeout: true` or `canceled: true` and keeps its prepared
 statements and caches. So does a check that the checker makes wait for a task
 the check started, to read the task's messages, as `#guard_msgs` waits for the
