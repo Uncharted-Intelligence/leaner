@@ -838,8 +838,9 @@ static _Thread_local uint64_t g_turbo_task_owner = 0;
    at the count `init` if it is above `init` (`lean_turbo_note_near`, B371), as `lean_turbo_note_overflow` takes a
    charge to be made in a scope if its count is not below the scope's start. Every charge through `Lean.Turbo.charge`
    counts (a shared answer, a reused snapshot, a stuck problem skipped, and the rewrite and `solve_by_elim` memos'
-   repeats); the answers of the memos in `library/used_constants.cpp` (`lean_turbo_note_memo_charge`) do not: the
-   second elaboration, and plain `lean`, take them too. A count set back (`IO.setNumHeartbeats`, as Leaner does after
+   repeats); the answers of the memos in `library/used_constants.cpp` (`lean_turbo_note_memo_charge`) do not. Those
+   memos are emptied after every check, so such a charge is what this check took the first time it did the step, which
+   the second elaboration, without the shared scope that the memos need, does again, as plain `lean` does. A count set back (`IO.setNumHeartbeats`, as Leaner does after
    work Lean does not do) can leave it above a later scope's start: more re-elaboration, never less. */
 static _Thread_local uint64_t g_turbo_last_charge = 0;
 /* The owner and scope that `lean_turbo_note_near` last noted a passed half for in this thread while its log was off, so
