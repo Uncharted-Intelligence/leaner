@@ -1869,7 +1869,7 @@ index ed2d8f9..fbd1fb7 100644
  }
  }
 diff --git a/src/kernel/type_checker.cpp b/src/kernel/type_checker.cpp
-index a735a6e..843f1ab 100644
+index a735a6e..72e54b8 100644
 --- a/src/kernel/type_checker.cpp
 +++ b/src/kernel/type_checker.cpp
 @@ -3,6 +3,7 @@ Copyright (c) 2013-14 Microsoft Corporation. All rights reserved.
@@ -2770,7 +2770,7 @@ index a735a6e..843f1ab 100644
          args.push_back(arg);
          fvars.push_back(arg);
          it_type  = whnf(instantiate(binding_body(it_type), arg));
-@@ -1248,13 +1662,97 @@ type_checker::type_checker(state & st, local_ctx const & lctx, definition_safety
+@@ -1248,13 +1662,103 @@ type_checker::type_checker(state & st, local_ctx const & lctx, definition_safety
  
  type_checker::type_checker(type_checker && src) noexcept:
      m_st_owner(src.m_st_owner), m_st(src.m_st), m_diag(src.m_diag), m_lctx(std::move(src.m_lctx)),
@@ -2868,6 +2868,12 @@ index a735a6e..843f1ab 100644
 +    free_deferred_states();
 +    lean_turbo_clear_interrupt_thrown();
 +    return lean_io_result_mk_ok(lean_box(0));
++}
++
++/* Whether this thread keeps states for `lean_turbo_free_deferred_kernel_states` to free, whatever stopped their checks:
++   a deadline, a cancellation signal or a cancellation token (B410c). */
++extern "C" LEAN_EXPORT uint8_t lean_turbo_kernel_states_kept(void) {
++    return g_deferred_states != nullptr;
  }
  
  inline static expr * new_persistent_expr_const(name const & n) {

@@ -1755,6 +1755,12 @@ extern "C" LEAN_EXPORT obj_res lean_turbo_free_deferred_kernel_states(obj_arg) {
     return lean_io_result_mk_ok(lean_box(0));
 }
 
+/* Whether this thread keeps states for `lean_turbo_free_deferred_kernel_states` to free, whatever stopped their checks:
+   a deadline, a cancellation signal or a cancellation token (B410c). */
+extern "C" LEAN_EXPORT uint8_t lean_turbo_kernel_states_kept(void) {
+    return g_deferred_states != nullptr;
+}
+
 inline static expr * new_persistent_expr_const(name const & n) {
     expr * e = new expr(mk_const(n));
     mark_persistent(e->raw());

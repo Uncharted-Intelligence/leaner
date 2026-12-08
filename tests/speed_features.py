@@ -1207,6 +1207,64 @@ class SpeedFeatures(unittest.TestCase):
                     resident.wait()
                 resident.stdout.close()
 
+    def test_a_request_after_a_kernel_check_its_own_token_stopped_has_its_whole_budget(self):
+        # The same after a kernel check that a token of the candidate's own stopped. The kernel keeps what it filled
+        # for a check that a cancellation token stops, as for one that the deadline or the supervisor's signal stops,
+        # but the worker reported the free only for those two (B410), so the next request was sent at once and the
+        # free counted against it (B410c). Here, in a multi-threaded worker, the candidate checks a declaration in the
+        # kernel with a token that one of its tasks sets 4 s in, on a list whose check takes far longer, before the
+        # supervisor's `--timeout-ms`; the free then takes about 2.6 s, and the next request's proof, which sleeps
+        # 6.5 s, fits in its 8 s only without it. The candidate has no heartbeat limit: the kernel's work would pass
+        # half of it, and the checker would then elaborate the candidate a second time (B371).
+        header = "def slowList (n : Nat) : List Nat := (List.range n).map (· % 7)"
+        stopping = ("set_option maxHeartbeats 0 in\ntheorem proof : True := by\n  run_tac do\n"
+                    "    let tk ← IO.CancelToken.new\n"
+                    "    discard <| IO.asTask (prio := .dedicated) do\n      IO.sleep 4000\n      tk.set\n"
+                    "    let type ← Lean.instantiateMVars (← Lean.Elab.Tactic.elabTerm "
+                    "(← `((slowList 400000).length = 400000)) none)\n"
+                    "    let value ← Lean.Meta.mkDecideProof type\n"
+                    "    let decl := Lean.Declaration.thmDecl { name := `aux, levelParams := [], type, value }\n"
+                    "    match (← Lean.getEnv).addDeclCore 0 512 decl (some tk) with\n"
+                    "    | .ok _ => throwError \"checked to the end\"\n"
+                    "    | .error _ => pure ()\n  trivial")
+
+        def sleeping(rid, ms):
+            return dict(id=rid, cmd=f"theorem proof : True := by\n  run_tac IO.sleep {ms}\n  trivial", target="proof",
+                        statement="True")
+
+        resident = subprocess.Popen([LEAN, "-j1", "--turbo", "--imports", "Lean", "--mt-worker", "--timeout-ms", "8000",
+                                     "--cancel-grace-ms", "1500"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, text=True, bufsize=1)
+
+        def answer(req=None):
+            if req is not None:
+                resident.stdin.write(json.dumps(req) + "\n")
+                resident.stdin.flush()
+            ready, _, _ = select.select([resident.stdout], [], [], 60)
+            self.assertTrue(ready, "resident response deadline")
+            return json.loads(resident.stdout.readline())
+
+        try:
+            self.assertEqual(answer()["event"], "ready")
+            self.assertTrue(answer(sleeping("warm", 10))["ok"])
+            stopped = answer(dict(id="stopping", header=header, cmd=stopping, target="proof", statement="True"))
+            self.assertEqual((stopped["ok"], stopped["status"]), (True, "checked"), stopped)
+            self.assertGreater(stopped["ms"], 3500, stopped)
+            began = time.monotonic()
+            after = answer(sleeping("after", 6500))
+            took = time.monotonic() - began
+            self.assertEqual((after["ok"], after["status"], after["worker_pid"]), (True, "checked", stopped["worker_pid"]),
+                             (round(took, 3), stopped["ms"], after))
+        finally:
+            resident.stdin.close()
+            try:
+                resident.wait(timeout=15)
+            finally:
+                if resident.poll() is None:
+                    resident.kill()
+                    resident.wait()
+                resident.stdout.close()
+
     def test_a_resident_checker_whose_input_ends_after_a_stopped_check_exits_at_once(self):
         # After a check stopped in the kernel, the resident checker's supervisor waited for its worker to report the
         # kernel's caches freed (B410) before it read its next line, so a client that closed its input right after

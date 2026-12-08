@@ -317,9 +317,9 @@ private def workerMain (cfg : Config) (opts : Options) : IO UInt32 := do
           let deadline? := (Engine.budgetField? json "deadline_ms").toOption.join
           Engine.setDeadlineMs (if op matches .prepare .. then deadline?.getD 0 else deadline?.getD cfg.deadlineMs)
           let response ← execute base cfg store op
-          -- The kernel keeps what it built only for a check that a stop reached, a deadline or the supervisor's
-          -- signal, and then the cancellation stays requested, or the deadline passed, until the next request.
-          let freeing := (← Lean.Turbo.cancelRequested) || (← Lean.Turbo.deadlinePassed)
+          -- The kernel keeps what it built only for a check that a stop reached: the deadline, the supervisor's
+          -- signal, or a cancellation token, such as one that the candidate's code passes to the kernel itself (B410c).
+          let freeing ← Engine.kernelStatesKept
           Engine.setDeadlineMs 0
           pure (response, freeing)
     -- After such a check the worker says it frees what the kernel kept, and reports when it is done: the supervisor

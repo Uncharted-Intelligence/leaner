@@ -124,6 +124,11 @@ kernel stopped, it held back a stopped request's answer by seconds, and outlaste
 that ends with the request, before it ends. -/
 @[extern "lean_turbo_free_deferred_kernel_states"] opaque freeDeferredKernelStates : IO Unit
 
+/-- Whether this thread keeps something for `freeDeferredKernelStates` to free, whatever stopped the check that the
+kernel kept it for: a deadline, a cancellation signal, or a cancellation token, such as one that a candidate's code
+passes to the kernel itself (B410c). -/
+@[extern "lean_turbo_kernel_states_kept"] opaque kernelStatesKept : BaseIO Bool
+
 /-- Whether a kernel call from Lean runs in this process, counted from its start until the exception that ends it,
 if any, has unwound it. A check stopped deep in a recursion unwinds it one C++ frame at a time, which can take as long
 as the recursion did: the tactic server's watchdog waits for it (B412). -/
