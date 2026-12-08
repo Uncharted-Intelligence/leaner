@@ -45,10 +45,18 @@ index 4fc00fa..cb1d7ba 100644
 +
  end Lean
 diff --git a/src/Lean/Compiler/LCNF/PhaseExt.lean b/src/Lean/Compiler/LCNF/PhaseExt.lean
-index 1c0e61d..1e1473b 100644
+index 1c0e61d..3bb9a96 100644
 --- a/src/Lean/Compiler/LCNF/PhaseExt.lean
 +++ b/src/Lean/Compiler/LCNF/PhaseExt.lean
-@@ -150,6 +150,67 @@ def mkSigDeclExt (phase : Phase) (name : Name := by exact decl_name%) :
+@@ -8,6 +8,7 @@ module
+ prelude
+ public import Lean.Compiler.LCNF.PassManager
+ public import Lean.Compiler.LCNF.PublicDeclsExt
++import Lean.Compiler.ModPkgExt
+ 
+ public section
+ 
+@@ -150,6 +151,71 @@ def mkSigDeclExt (phase : Phase) (name : Name := by exact decl_name%) :
  
  builtin_initialize impureSigExt : SigExt .impure ← mkSigDeclExt .impure
  
@@ -85,9 +93,13 @@ index 1c0e61d..1e1473b 100644
 +    | .anonymous => false
 +    | n@(.str p _) | n@(.num p _) => leanerOnlyDecls.contains n || go p
 +
-+/-- Leaner: whether `module` belongs to one of Lean's own packages, which the toolchain builds itself. -/
-+private def isLeanPackage (module : Name) : Bool :=
-+  [`Init, `Std, `Lean, `Lake].contains module.getRoot
++/--
++Leaner: whether the module that `env` compiles belongs to one of Lean's own packages, which the toolchain builds
++itself. Lake gives the modules of every other package a package id (`Package.id?`), so a module of another package is
++not one of them even when its name starts with `Init`, `Std`, `Lean` or `Lake`.
++-/
++private def isLeanPackage (env : Environment) : Bool :=
++  env.getModulePackage?.isNone && [`Init, `Std, `Lean, `Lake].contains env.mainModule.getRoot
 +
 +/-- Leaner: whether `code` calls a declaration that exists only in Leaner (`isLeanerOnlyDecl`). -/
 +private partial def callsLeanerOnly (code : Code .pure) : Bool :=
@@ -106,7 +118,7 @@ index 1c0e61d..1e1473b 100644
 +  | some decl =>
 +    match decl.value with
 +    | .code code =>
-+      if (env.getModuleIdxFor? decl.name).isSome && !isLeanPackage env.mainModule && callsLeanerOnly code then
++      if (env.getModuleIdxFor? decl.name).isSome && !isLeanPackage env && callsLeanerOnly code then
 +        some { decl with value := .extern { entries := [.opaque] } }
 +      else
 +        some decl
@@ -116,7 +128,7 @@ index 1c0e61d..1e1473b 100644
  def getDeclCore? (env : Environment) (ext : DeclExt pu) (declName : Name) : Option (Decl pu) :=
    findExtEntry? env ext declName findDeclAtSorted? (·.find?)
  
-@@ -157,10 +218,12 @@ def getSigCore? (env : Environment) (ext : SigExt pu) (declName : Name) : Option
+@@ -157,10 +223,12 @@ def getSigCore? (env : Environment) (ext : SigExt pu) (declName : Name) : Option
    findExtEntry? env ext declName findSigAtSorted? (·.find?)
  
  def getBaseDecl? (declName : Name) : CoreM (Option (Decl .pure)) := do

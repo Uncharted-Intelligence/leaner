@@ -2,7 +2,9 @@
 """scripts/check-ir-abi.py: what it dumps and what fails it, without Mathlib (tests/mathlib_commands.py checks
 the declarations Mathlib's code calls)."""
 import importlib.util
+import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -13,6 +15,24 @@ ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("check_ir_abi", ROOT / "scripts" / "check-ir-abi.py")
 ABI = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(ABI)
+
+
+# A module whose code inlines two functions of Lean's that call Leaner's own declarations, and prints the ones it calls.
+PROBE = """import Lean
+open Lean Meta
+
+def inlineOrElse (x y : MetaM Nat) : MetaM Nat :=
+  x <|> y
+
+def inlineCheckInterrupted : CoreM Unit :=
+  Core.checkInterrupted
+
+#eval show CoreM Unit from do
+  let env ← getEnv
+  let names := (IR.collectUsedDecls env (IR.getDecls env)).filter fun n =>
+    (env.getModuleIdxFor? n).isSome && (`Lean.Turbo).isPrefixOf n
+  IO.println s!"Leaner-only callees {names}"
+"""
 
 
 class IrAbi(unittest.TestCase):
@@ -86,6 +106,25 @@ class IrAbi(unittest.TestCase):
         self.assertGreater(len(calls), 10000)
         self.assertEqual(ABI.uncallable(calls, names - leaner), [])
 
+
+    def test_a_package_module_named_like_leans_own_copies_no_leaner_call(self):
+        # Lake gives every package but Lean itself a package id: a module of another package whose name starts with
+        # `Lean` is none of Lean's own, so it may not copy calls to Leaner's own declarations (B453). Without a package
+        # id, such a module counts as Lean's own, as the toolchain's modules do, and still inlines them.
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            (root / "Lean").mkdir()
+            (root / "Lean" / "UserProbe.lean").write_text(PROBE)
+            (root / "setup.json").write_text(json.dumps({
+                "name": "Lean.UserProbe", "package": "userpkg", "isModule": False, "importArts": {}, "dynlibs": [],
+                "plugins": [], "options": {}}))
+            runs = {how: subprocess.run([LEAN, flag, "Lean/UserProbe.lean"], cwd=root, capture_output=True, text=True,
+                                        timeout=600)
+                    for how, flag in [("package", "--setup=setup.json"), ("own", "--root=.")]}
+        for how, run in runs.items():
+            self.assertEqual(run.returncode, 0, (how, run.stdout[-2000:], run.stderr[-2000:]))
+        self.assertIn("Leaner-only callees #[]", runs["package"].stdout)
+        self.assertIn("Lean.Turbo.", runs["own"].stdout)
 
 if __name__ == "__main__":
     unittest.main()

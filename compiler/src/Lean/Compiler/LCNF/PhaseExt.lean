@@ -8,6 +8,7 @@ module
 prelude
 public import Lean.Compiler.LCNF.PassManager
 public import Lean.Compiler.LCNF.PublicDeclsExt
+import Lean.Compiler.ModPkgExt
 
 public section
 
@@ -183,9 +184,13 @@ where
     | .anonymous => false
     | n@(.str p _) | n@(.num p _) => leanerOnlyDecls.contains n || go p
 
-/-- Leaner: whether `module` belongs to one of Lean's own packages, which the toolchain builds itself. -/
-private def isLeanPackage (module : Name) : Bool :=
-  [`Init, `Std, `Lean, `Lake].contains module.getRoot
+/--
+Leaner: whether the module that `env` compiles belongs to one of Lean's own packages, which the toolchain builds
+itself. Lake gives the modules of every other package a package id (`Package.id?`), so a module of another package is
+not one of them even when its name starts with `Init`, `Std`, `Lean` or `Lake`.
+-/
+private def isLeanPackage (env : Environment) : Bool :=
+  env.getModulePackage?.isNone && [`Init, `Std, `Lean, `Lake].contains env.mainModule.getRoot
 
 /-- Leaner: whether `code` calls a declaration that exists only in Leaner (`isLeanerOnlyDecl`). -/
 private partial def callsLeanerOnly (code : Code .pure) : Bool :=
@@ -204,7 +209,7 @@ private def hideLeanerCalls (env : Environment) : Option (Decl .pure) → Option
   | some decl =>
     match decl.value with
     | .code code =>
-      if (env.getModuleIdxFor? decl.name).isSome && !isLeanPackage env.mainModule && callsLeanerOnly code then
+      if (env.getModuleIdxFor? decl.name).isSome && !isLeanPackage env && callsLeanerOnly code then
         some { decl with value := .extern { entries := [.opaque] } }
       else
         some decl
