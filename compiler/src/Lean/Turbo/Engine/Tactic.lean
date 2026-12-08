@@ -127,6 +127,10 @@ structure ProofState where
   so each execution path checks it or consumes the syntax already checked for
   this request and this immutable proof state. -/
   strict : Bool := false
+  /-- What the preamble and the declaration left in the imported libraries' references and Lean's linter registries
+  (`Lean.Turbo.libraryState`), where `init` began with what the imports left there, as `lean FILE` begins: every step
+  of this proof begins with it (`runCmdM`), whatever another proof's steps left there (B472). -/
+  library : Array Nat := #[]
 
 /-- A finished term's kernel result and selected-policy verdict. `done` only
 counts goals; `proved` also requires a closed, kernel-checked root term and,
@@ -345,6 +349,10 @@ def runCmdM (warm : Command.State) (fresh : Fresh) (proof? : Option ProofState)
   -- Reset to the warm context, then put the *proof's* context back. Both halves
   -- matter: resetting stops one request's definitions/options/opens leaking into
   -- the next, and restoring lets a proof's own preamble reach its tactic steps.
+  -- So too for the state the imported libraries keep (B472).
+  match proof? with
+  | none => Lean.Turbo.resetLibraryRefs warm.env
+  | some ps => Lean.Turbo.setLibraryState ps.library
   let cs := match proof? with
     | none    => cs
     | some ps =>
@@ -522,9 +530,11 @@ def initState (warm : Command.State) (fresh : Fresh) (preamble decl : String) (r
   match opened with
   | .error e => return .error e
   | .ok metaSeen =>
+    let library ← Lean.Turbo.libraryState
     match ← openCaptured warm metaSeen with
     | .error e => return .error e
     | .ok ps =>
+      let ps := { ps with library }
       match ← renderState warm fresh ps with
       | .error e => return .error e
       | .ok s    => return .ok (ps, s)

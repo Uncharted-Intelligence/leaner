@@ -72,6 +72,73 @@ structure Result where
   check is then undecided, a timeout (`markInterrupted`; B281, B288). -/
   unsettled : Bool := false
 
+/-- The references in which a file's or a request's commands can keep state for the commands after them, outside
+Lean's command state: those that the imported libraries made with `initialize` (an `[init]` declaration of type
+`IO.Ref` or `ST.Ref`, in a module outside `Init`, `Std`, `Lean` and `Lake`), in which Mathlib keeps a file's own state
+(`#allow_unused_tactic`, the `linter.minImports` linter) and the hooks of its tactics (`ring_nf`'s cleanup,
+`linarith`'s preprocessing), and Lean's linter registries (`addLinter`). A process that checks one file or request
+after another keeps what each leaves in them, where `lean` begins every file with the values that the imports left.
+Each is listed with that value, recorded by the first `resetLibraryRefs`. A value is held as a `Nat`, a type whose
+values may be scalars, and is only put back or compared by its address, never read. -/
+private builtin_initialize libraryRefs : IO.Ref (Option (Array (IO.Ref Nat × Nat))) ← IO.mkRef none
+
+/-- Lean's linter registries, by name: the stateful linters' is not on every supported Lean. -/
+private def linterRegistries : Array Name :=
+  #[`Lean.Elab.Command.lintersRef, `Lean.Elab.Command.moduleLintersRef, `Lean.Elab.Command.statefulLintersRef]
+
+private unsafe def importedLibraryRefsUnsafe (env : Environment) : IO (Array (IO.Ref Nat × Nat)) := do
+  let env' := env.setExporting false
+  let mut refs := #[]
+  for mod in env.header.modules, modIdx in 0...env.header.modules.size do
+    if [`Init, `Std, `Lean, `Lake].any (·.isPrefixOf mod.module) then continue
+    -- The declarations whose initializers the import ran (`runInitAttrForMod`), and only those.
+    let entries := regularInitAttr.ext.getModuleEntries env modIdx
+    let entries := entries ++ (regularInitAttr.ext.getModuleIREntries env modIdx).filter (!entries.contains ·)
+    for (decl, initDecl) in entries do
+      if initDecl.isAnonymous then continue
+      if mod.irPhases == .runtime && getIRPhases env decl == .runtime then continue
+      let some ci := env'.find? decl | continue
+      unless ci.type.isAppOf ``IO.Ref || ci.type.isAppOf ``ST.Ref do continue
+      if let .ok ref := env.evalConst (checkMeta := false) (IO.Ref Nat) {} decl then
+        refs := refs.push (ref, ← ref.get)
+  for decl in linterRegistries do
+    if let .ok ref := env.evalConst (checkMeta := false) (IO.Ref Nat) {} decl then
+      refs := refs.push (ref, ← ref.get)
+  return refs
+
+@[implemented_by importedLibraryRefsUnsafe]
+private opaque importedLibraryRefs (env : Environment) : IO (Array (IO.Ref Nat × Nat))
+
+/-- Puts back the values that the references of `libraryRefs` held once the imports were loaded, which the first call,
+made before any file or request is checked, records from `env`: so each file, and each trusted header, begins with
+them, as each `lean FILE` does, whatever the files and requests that the process checked before put there. -/
+def resetLibraryRefs (env : Environment) : IO Unit := do
+  match ← libraryRefs.get with
+  | some refs => for (ref, value) in refs do ref.set value
+  | none => libraryRefs.set (some (← importedLibraryRefs env))
+
+/-- The values that the references of `libraryRefs` hold now, in their order: what a trusted header left in them for
+what is checked after it (`Run.library`). Empty before `resetLibraryRefs` recorded the references. -/
+def libraryState : IO (Array Nat) := do
+  let some refs ← libraryRefs.get | return #[]
+  refs.mapM fun (ref, _) => ref.get
+
+/-- Puts in the references of `libraryRefs` the values that `libraryState` returned, or, given none, those that the
+imports left. -/
+def setLibraryState (values : Array Nat) : IO Unit := do
+  let some refs ← libraryRefs.get | return
+  for h : i in [0:refs.size] do
+    let (ref, imported) := refs[i]
+    ref.set (if h : i < values.size then values[i] else imported)
+
+private unsafe def libraryChangedUnsafe : IO Bool := do
+  let some refs ← libraryRefs.get | return false
+  refs.anyM fun (ref, imported) => return !ptrEq (← ref.get) imported
+
+/-- Whether a reference of `libraryRefs` holds another value than the one that the imports left in it. -/
+@[implemented_by libraryChangedUnsafe]
+opaque libraryChanged : IO Bool
+
 structure Run where
   state : Command.State
   messages : MessageLog := {}
@@ -84,6 +151,10 @@ structure Run where
   ended : Bool := false
   /-- The run is not settled (`Result.unsettled`, `elaborateDoingTheWork`). -/
   unsettled : Bool := false
+  /-- For a trusted header's run, and each step of it that another header can start from, what it left in the
+  libraries' references (`libraryState`), which what is checked after it begins with (`setLibraryState`, B472); empty
+  for other runs. -/
+  library : Array Nat := #[]
 
 /-- The commands that change only the scope they are elaborated in: `namespace`, `section`, `end`,
 `open`, `variable`, `universe` and `set_option` (with the same syntax kinds on every supported Lean).
@@ -558,13 +629,17 @@ where
         sameParserState ps step.start && sameParserState next step.stop && stx == step.stx
       else none
     let result ← match old? with
-      | some step => pure step.run
+      | some step =>
+        -- The libraries' references as elaborating the step would have left them (B472).
+        setLibraryState step.run.library
+        pure step.run
       | none =>
         if stop then elaborateStopping run.state stx ctx ps.pos snaps? cmds
         else elaborate run.state stx ctx ps.pos snaps? cmds
     if let some (limit, steps) := record? then
+      let library ← libraryState
       steps.modify fun saved => if saved.size < limit then
-        saved.push { start := ps, stop := next, stx, run := result } else saved
+        saved.push { start := ps, stop := next, stx, run := { result with library } } else saved
     let result := { result with
       messages := run.messages ++ result.messages,
       scopeOnly := run.scopeOnly && (!header || isScopeCommand stx) }
@@ -790,10 +865,12 @@ elaboration takes as long as doing the work, and must end before the worker's al
 the second neither ends the worker nor turns a heartbeat error into a missed deadline, and neither is settled: the last
 component is then `false`, and the check reports either as undecided, a timeout (B281, B288), which no cache keeps.
 Under a hold (`outsideTheRequest`) nothing stops it before the alarm, which ends the worker, as for the first
-elaboration there. Returns the value that decides, the heartbeats it was charged, whether it was elaborated again, and
-whether it is settled. -/
+elaboration there. `beforeAgain` runs before the second elaboration, where its heartbeats are not counted, as the
+caller's before the first are not. Returns the value that decides, the heartbeats it was charged, whether it was
+elaborated again, and whether it is settled. -/
 private def elaborateDoingTheWork {α : Type} (cs : Command.State) (rejected : α → Bool)
-    (refuse : α → String → α) (elaborate : Bool → Command.State → IO α) : IO (α × Nat × Bool × Bool) := do
+    (refuse : α → String → α) (elaborate : Bool → Command.State → IO α) (beforeAgain : IO Unit := pure ()) :
+    IO (α × Nat × Bool × Bool) := do
   let hb0 ← IO.getNumHeartbeats
   discard <| Lean.Turbo.setChargeLog true
   let first ← try
@@ -813,6 +890,7 @@ private def elaborateDoingTheWork {α : Type} (cs : Command.State) (rejected : �
   let deadline ← Lean.Turbo.getDeadline
   if bound != 0 then Lean.Turbo.setDeadline bound
   discard Meta.releaseDefEqFailures
+  beforeAgain
   let hb1 ← IO.getNumHeartbeats
   -- The second elaboration logs no charges, and its tasks run under a number no elaboration logs under: an overflow in
   -- one that outlives the check counts for no later elaboration, where it counted for every one logging meanwhile
@@ -839,31 +917,36 @@ without the shared scope, which decides, and Lean, which does the work, accepts 
 header elaborated again then share as those of a first elaboration do, for what follows it: each of the options that
 `headerBase` sets is set in them where the header did not set it itself (`sharingOptsUnset`, B278). Its commands, and
 their effects outside Lean's state, have then run twice. A first elaboration may start from the steps of another header
-(`prefix?`) and record its own (`record?`); a second does neither, and leaves no steps recorded. -/
+(`prefix?`) and record its own (`record?`); a second does neither, and leaves no steps recorded. Under `reset` each
+elaboration begins with the libraries' references as the imports left them (`resetLibraryRefs`), as `lean FILE` begins;
+the run keeps what the header left in them (`Run.library`) for its statement and candidates (B472). -/
 private def runHeaderText (base : Command.State) (text : String) (rl : Bool)
     (prefix? : Option (Nat × Array HeaderStep) := none)
-    (record? : Option (Nat × IO.Ref (Array HeaderStep)) := none) : IO Run := do
+    (record? : Option (Nat × IO.Ref (Array HeaderStep)) := none) (reset := true) : IO Run := do
+  let resetLibrary := if reset then resetLibraryRefs base.env else pure ()
+  resetLibrary
   let (run, _, again, settled) ← elaborateDoingTheWork (← headerBase base)
     (fun run => run.error.isSome || run.messages.hasErrors) (fun run text => { run with error := some text })
-    fun again cs =>
+    (beforeAgain := resetLibrary) fun again cs =>
       if again then do
         if let some (_, steps) := record? then steps.set #[]
         runText cs text true false rl
       else runText cs text true false rl (prefix? := prefix?) (record? := record?)
+  let run := { run with library := ← libraryState }
   if !settled then return { run with unsettled := true }
   if !again then return run
   let scope? ← instanceScope? base
   return { run with state.scopes := run.state.scopes.map fun s => { s with opts := sharingOptsUnset s.opts scope? } }
 
 private def elaborateTrustedHeader (base : Command.State) (text : String) (rl : Bool)
-    (key : HeaderKey) (prefixes : Nat) : IO HeaderCheckpoint := do
+    (key : HeaderKey) (prefixes : Nat) (reset : Bool) : IO HeaderCheckpoint := do
   let prefix? : Option (Nat × Array HeaderStep) ←
     if prefixes == 0 then pure none else do
       let cache ← headerCacheRef.get
       pure (closestHeaderPrefix cache key)
   let steps ← IO.mkRef #[]
   let record? := if prefixes == 0 then none else some (prefixes, steps)
-  let run := afterHeader (← runHeaderText base text rl (prefix? := prefix?) (record? := record?))
+  let run := afterHeader (← runHeaderText base text rl (prefix? := prefix?) (record? := record?) (reset := reset))
     (← reuseConfigRef.get).linters
   return { base, run, result := ← diagnostics run, steps := ← steps.get }
 
@@ -871,8 +954,10 @@ private def elaborateTrustedHeader (base : Command.State) (text : String) (rl : 
 acceptance. Concurrent misses share a promise without holding the cache lock during elaboration.
 With `--header-cache` any header is kept; without it, only a header of scope commands
 (`ReuseConfig.scopeHeaders`), which leaves nothing but its state, and a request waiting on another's
-elaboration of a header that turns out to be more elaborates its own. -/
-private def runTrustedHeader (base : Command.State) (text : String) (rl : Bool) : IO (Run × Result) := do
+elaboration of a header that turns out to be more elaborates its own. Under `reset` the libraries' references are left
+as the header leaves them (`runHeaderText`), by elaborating it or by putting back what it left there (B472). -/
+private def runTrustedHeader (base : Command.State) (text : String) (rl : Bool) (reset := true) :
+    IO (Run × Result) := do
   let config ← reuseConfigRef.get
   -- With the checks of `LEANER_CHECK_HEADER_VARIABLES`, a header's `variable` binders are
   -- elaborated, which may run code: no header is shared unless asked for.
@@ -880,31 +965,34 @@ private def runTrustedHeader (base : Command.State) (text : String) (rl : Bool) 
   let capacity := if automatic then scopeHeaderCapacity else config.headerCache
   let shared (entry : HeaderCheckpoint) := !automatic || entry.run.scopeOnly
   let alone : IO (Run × Result) := do
-    let run := afterHeader (← runHeaderText base text rl) config.linters
+    let run := afterHeader (← runHeaderText base text rl (reset := reset)) config.linters
     return (run, ← diagnostics run)
+  let reuse (entry : HeaderCheckpoint) : IO (Run × Result) := do
+    if reset then setLibraryState entry.run.library
+    return (entry.run, entry.result)
   if capacity == 0 || text.isEmpty then
     return ← alone
   let key := headerKey base text rl
   if let some entry := (← headerCacheRef.get).entries[key]? then
-    return (entry.run, entry.result)
+    return ← reuse entry
   let promise ← IO.Promise.new
   let claim ← headerCacheRef.modifyGet fun cache =>
     if let some entry := cache.entries[key]? then (HeaderClaim.hit entry, cache)
     else if let some pending := cache.pending[key]? then (HeaderClaim.wait pending, cache)
     else (.owner cache.generation, { cache with pending := cache.pending.insert key promise })
   match claim with
-  | .hit entry => return (entry.run, entry.result)
+  | .hit entry => reuse entry
   | .wait pending =>
     let some outcome ← IO.wait pending.result?
       | throw <| IO.userError "header elaboration was abandoned"
     match outcome with
     -- A header that is not settled (`Run.unsettled`), or that ended with an interruption pending (which its owner
     -- hands on as not settled), leaves the waiting request to elaborate its own.
-    | .ok entry => if shared entry && !entry.run.unsettled then return (entry.run, entry.result) else alone
+    | .ok entry => if shared entry && !entry.run.unsettled then reuse entry else alone
     | .error e => if automatic then alone else throw e
   | .owner generation =>
     let outcome ← try
-      pure (.ok (← elaborateTrustedHeader base text rl key config.headerPrefixes))
+      pure (.ok (← elaborateTrustedHeader base text rl key config.headerPrefixes reset))
       catch e => pure (.error e)
     -- Nor is a header kept, or its steps, or handed to the requests waiting on it, that is not settled, or that ended
     -- with an interruption pending, which the request reports (B287, B297).
@@ -1499,6 +1587,8 @@ structure PreparedTheorem where private mk ::
   private headerResult : Result
   private headerNames : Array Name
   private snaps : CandidateSnaps
+  /-- What the header left in the libraries' references (`Run.library`), which every candidate begins with. -/
+  private library : Array Nat
 
 /-- Validate a reusable trusted header and elaborate a fixed statement once.
 The temporary axiom checks only type well-formedness and is never retained. -/
@@ -1525,7 +1615,7 @@ def prepare (base : Command.State) (target statement : String) (header := "") (r
       let snaps ← IO.mkRef {}
       let prepared := if result.ok then some {
         state := expected.after run.state, checked, expected, target := target.toName, rl, headerResult := result,
-        headerNames := names, snaps : PreparedTheorem } else none
+        headerNames := names, snaps, library := run.library : PreparedTheorem } else none
       pure (result, prepared)
   catch e => pure ({ errors := #[e.toString], unsettled := unsettledError? e }, none)
   let result := { result with elapsedMs := (← IO.monoMsNow) - start }
@@ -1538,11 +1628,13 @@ def prepare (base : Command.State) (target statement : String) (header := "") (r
 second time it makes its snapshots in a store of its own, empty, as a first elaboration makes them in `snaps`: without
 any it was counted less than a first elaboration without sharing (0.35% to 1%), and accepted near a limit what that
 one and `lean` reject. A block helper leaves when each elaboration is over, before the validation it has no part in
-(`ParallelBlocks.request`). -/
-private def runCandidate (cs : Command.State) (cmd : String) (rl : Bool) (snaps : CandidateSnaps) :
-    IO (Run × Nat × Bool) := do
+(`ParallelBlocks.request`). Each elaboration begins with `library` in the libraries' references, what the trusted
+header left there (B472), put there before its heartbeats are counted. -/
+private def runCandidate (cs : Command.State) (cmd : String) (rl : Bool) (snaps : CandidateSnaps)
+    (library : Array Nat) : IO (Run × Nat × Bool) := do
+  setLibraryState library
   let (run, spent, again, settled) ← elaborateDoingTheWork cs (fun run => run.error.isSome || run.messages.hasErrors)
-    (fun run text => { run with error := some text }) fun again cs => do
+    (fun run text => { run with error := some text }) (beforeAgain := setLibraryState library) fun again cs => do
     let snaps ← if again then IO.mkRef {} else pure snaps
     withDeferredDecls fun _ => ParallelBlocks.request <| runText cs cmd false rl (snaps? := some snaps)
   return ({ run with unsettled := !settled }, spent, again)
@@ -1582,7 +1674,7 @@ def checkPrepared (prepared : PreparedTheorem) (cmd : String)
   let result ← try
     -- The candidate starts with the thread's memos empty (see `check`).
     discard Meta.releaseDefEqFailures
-    let (run, _, _) ← runCandidate prepared.state cmd prepared.rl prepared.snaps
+    let (run, _, _) ← runCandidate prepared.state cmd prepared.rl prepared.snaps prepared.library
     let result ← diagnostics run
     if !result.errors.isEmpty then pure result else do
       let (checked, _) ← validate prepared.checked run.state prepared.expected prepared.target prepared.rl
@@ -1653,9 +1745,12 @@ private def checkProofOfMentioned (prepared : PreparedTheorem) (proof : String)
     -- The proof starts with the thread's memos empty (see `check`). An elaboration that overflowed a heartbeat limit
     -- only through recorded charges is decided by one that does the work (`elaborateDoingTheWork`).
     discard Meta.releaseDefEqFailures
+    -- What the header left in the libraries' references (B472).
+    setLibraryState prepared.library
     let (elaborated, _, _, settled) ← elaborateDoingTheWork prepared.state
       (fun | .ok (_, state) => state.messages.hasErrors | .error _ => true)
-      (fun _ text => .error (.error .missing text)) fun _ state => withDeferredProofDecls do
+      (fun _ text => .error (.error .missing text)) (beforeAgain := setLibraryState prepared.library)
+      fun _ state => withDeferredProofDecls do
         -- `lean` elaborates a theorem's proof in a task, whose kernel heartbeat count starts at 0 (B341).
         let outcome ← withFreshKernelCount <|
           ParallelBlocks.request ((elaborateProof prepared stx).run context |>.run state).toIO'
@@ -1815,14 +1910,16 @@ def setSharedReductionEnv (env : Environment) : IO Unit :=
 /-- `prepareTrusted` for a lane's worth of requests, entering the contexts into the cache in one
 step: lanes preparing a batch before the fork otherwise contend on the cache for every statement,
 spinning while another lane's insertion copies it, which at 48 lanes cost more than the
-elaboration. Requests are prepared in order; a duplicate or failing one adds nothing. -/
+elaboration. Requests are prepared in order; a duplicate or failing one adds nothing. As lanes elaborate at once, no
+header begins by putting back the libraries' references (`runHeaderText`): `dropPreparedIfLibraryChanged` drops what the
+lanes prepared if a header changed them (B472). -/
 def prepareTrustedMany (base : Command.State) (reqs : Array Request) (rl : Bool) : IO Unit := do
   let mut prepared : Array (TrustedKey × TrustedContext) := #[]
   for req in reqs do
     let headerText := req.header.getD ""
     let key := trustedKey base headerText req.statement rl
     try
-      let (header, headerResult) ← runTrustedHeader base headerText rl
+      let (header, headerResult) ← runTrustedHeader base headerText rl (reset := false)
       if headerResult.errors.isEmpty then
         let header ← shareInstances base header
         let expected ← expectedType header.state req.statement rl
@@ -1836,6 +1933,18 @@ def prepareTrustedMany (base : Command.State) (reqs : Array Request) (rl : Bool)
   else
     trustedCacheRef.modify fun c => prepared.foldl (init := c) fun c (key, ctx) =>
       if c.entries.contains key then c else c.insert key ctx
+
+/-- Whether a header that `prepareTrustedMany` elaborated changed the libraries' references (`libraryChanged`), which
+lanes elaborating at once do not put back before each header: what they prepared may then rest on what another header
+left there, and is dropped, with the headers kept, and the references are put back as the imports left them, so that
+each worker elaborates the trusted contexts of its requests itself, one after another (B472). -/
+def dropPreparedIfLibraryChanged (env : Environment) : IO Bool := do
+  unless ← libraryChanged do return false
+  trustedBatchRef.modify (·.map fun _ => {})
+  trustedCacheRef.set {}
+  clearHeaderCache
+  resetLibraryRefs env
+  return true
 
 /-- Which of Lean's two lazily built, process-wide search indexes a fragment may need: LibrarySearch's (`exact?`,
 `apply?`, `try?`) and Rewrites' (`rw?`). A textual test on the `?` tactics only: `hint` searches the library too,
@@ -1936,7 +2045,7 @@ def check (base : Command.State) (req : Request) (rl : Bool)
         -- just now or kept from an earlier request: what they hold decides how much work, and so how many
         -- heartbeats, the candidate's elaboration takes.
         discard Meta.releaseDefEqFailures
-        let (run, spent, again) ← runCandidate (expected.after header.state) req.cmd rl snaps
+        let (run, spent, again) ← runCandidate (expected.after header.state) req.cmd rl snaps header.library
         if rowHeartbeats then charged.set (some spent)
         rechecked.set again
         pure (run, ← diagnostics run)
@@ -1998,41 +2107,6 @@ private def fileMessages (run : Run) : IO Result := do
     else result := { result with warnings := result.warnings.push text }
   if let some error := run.error then result := { result with errors := result.errors.push error }
   return result
-
-/-- The references that the imported libraries made with `initialize` (an `[init]` declaration of type `IO.Ref` or
-`ST.Ref`, in a module outside `Init`, `Std`, `Lean` and `Lake`), each with the value it held once the imports were
-loaded, which every `lean FILE` starts with: Mathlib keeps a file's own state in some (`#allow_unused_tactic`, the
-`linter.minImports` linter). Recorded by the first `resetLibraryRefs`. A value is held as a `Nat`, a type whose
-values may be scalars, and is only put back, never read. -/
-private builtin_initialize libraryRefs : IO.Ref (Option (Array (IO.Ref Nat × Nat))) ← IO.mkRef none
-
-private unsafe def importedLibraryRefsUnsafe (env : Environment) : IO (Array (IO.Ref Nat × Nat)) := do
-  let env' := env.setExporting false
-  let mut refs := #[]
-  for mod in env.header.modules, modIdx in 0...env.header.modules.size do
-    if [`Init, `Std, `Lean, `Lake].any (·.isPrefixOf mod.module) then continue
-    -- The declarations whose initializers the import ran (`runInitAttrForMod`), and only those.
-    let entries := regularInitAttr.ext.getModuleEntries env modIdx
-    let entries := entries ++ (regularInitAttr.ext.getModuleIREntries env modIdx).filter (!entries.contains ·)
-    for (decl, initDecl) in entries do
-      if initDecl.isAnonymous then continue
-      if mod.irPhases == .runtime && getIRPhases env decl == .runtime then continue
-      let some ci := env'.find? decl | continue
-      unless ci.type.isAppOf ``IO.Ref || ci.type.isAppOf ``ST.Ref do continue
-      if let .ok ref := env.evalConst (checkMeta := false) (IO.Ref Nat) {} decl then
-        refs := refs.push (ref, ← ref.get)
-  return refs
-
-@[implemented_by importedLibraryRefsUnsafe]
-private opaque importedLibraryRefs (env : Environment) : IO (Array (IO.Ref Nat × Nat))
-
-/-- Puts back the values that the imported libraries' references held once the imports were loaded (`libraryRefs`),
-which the first call, made before any file is checked, records from `env`: so each file starts with them, as each
-`lean FILE` does, whatever the files that the process checked before it put there. -/
-def resetLibraryRefs (env : Environment) : IO Unit := do
-  match ← libraryRefs.get with
-  | some refs => for (ref, value) in refs do ref.set value
-  | none => libraryRefs.set (some (← importedLibraryRefs env))
 
 /-- What Lean's kernel did not accept of the constants that elaborating a file added to `env`, those added since
 `before?` when it is given (an `example`'s): a constant the kernel environment lacks, or holds only as an axiom

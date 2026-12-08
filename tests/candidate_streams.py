@@ -229,6 +229,84 @@ class CandidateStreams(unittest.TestCase):
             errors = [row.get("error") for row in results[2:]]
             self.assertEqual(errors, [None, None], results)
 
+    def test_each_request_begins_with_what_its_header_leaves_in_a_library(self):
+        # A library can keep state in references of its own (`initialize`), as Mathlib keeps the tactics that
+        # `#allow_unused_tactic` allows its linter, and Lean its linter registries: a process that checks one request
+        # after another kept what a request's header or candidate left there for the requests after it, where `lean
+        # FILE` begins every file with what the imports left. Here a candidate that needs a flag that only another
+        # request's header sets was accepted after that request (B472). Each request begins with what its own header
+        # leaves, and so do the later candidates of its statement, whose trusted context is kept, and the requests
+        # whose header is kept (`--header-cache`) or prepared before the workers fork (`--warm-contexts`).
+        with tempfile.TemporaryDirectory(prefix="leaner-streams-") as scratch:
+            Path(scratch, "Flag.lean").write_text(
+                'import Lean\nopen Lean Elab Command Tactic\n\n'
+                'initialize flag : IO.Ref Bool ← IO.mkRef false\n\n'
+                'elab "set_flag" : command => flag.set true\n\n'
+                'elab "flagged" : tactic => do\n'
+                '  unless ← flag.get do throwError "the flag is not set"\n'
+                '  evalTactic (← `(tactic| trivial))\n')
+            built = subprocess.run([LEAN, "-o", "Flag.olean", "Flag.lean"], cwd=scratch,
+                                   capture_output=True, text=True, env=ENV)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            env = dict(ENV, LEAN_PATH=scratch)
+
+            def row(id, proof, header=None, statement="True"):
+                return dict(id=id, cmd=f"theorem t : {statement} := by\n  {proof}", target="t", statement=statement,
+                            **({"header": header} if header else {}))
+
+            rows = [row("sets", "flagged", header="set_flag"), row("plain", "flagged"),
+                    row("again", "flagged\n  done", header="set_flag"),
+                    row("other", "flagged", header="set_flag", statement="1 = 1")]
+            expected = {"sets": True, "plain": False, "again": True, "other": True}
+            for mode in (["pool"], ["pool", "--stream"], ["pool", "--header-cache", "4"],
+                         ["pool", "--warm-contexts"], ["fork"], ["inline"]):
+                with self.subTest(mode=mode):
+                    done = subprocess.run([LEAN, "-j2", "--turbo", "--mode", *mode, "--jobs", "1", "--scratch", scratch,
+                                           "--imports", "Lean,Flag"],
+                                          input="".join(json.dumps(r) + "\n" for r in rows),
+                                          capture_output=True, text=True, env=env, timeout=120)
+                    verdicts = {r["id"]: r["ok"] for r in map(json.loads, done.stdout.splitlines())}
+                    self.assertEqual(verdicts, expected, done.stdout + done.stderr[-2000:])
+            with self.subTest(mode="resident"):
+                resident = Engine(self, imports="Lean,Flag", env=env)
+                self.assertEqual(resident.answer()["event"], "ready")
+                resident.send(*rows)
+                self.assertEqual({a["id"]: a["ok"] for a in [resident.answer() for _ in rows]}, expected)
+                resident.send(dict(id="sets", op="prepare", target="t", statement="True", header="set_flag"),
+                              dict(id="plain", op="prepare", target="t", statement="True"))
+                handles = {a["id"]: a["handle"] for a in [resident.answer() for _ in range(2)]}
+                for op, field, text in (("check-proof", "proof", "by flagged"),
+                                        ("check-prepared", "cmd", "theorem t : True := by flagged")):
+                    resident.send(*(dict(id=id, op=op, handle=handles[id], **{field: text})
+                                    for id in ("plain", "sets")))
+                    self.assertEqual({a["id"]: a["ok"] for a in [resident.answer() for _ in range(2)]},
+                                     {"plain": False, "sets": True}, op)
+            with self.subTest(mode="tactic"):
+                server = Engine(self, "--mode", "tactic", imports="Lean,Flag", env=env)
+                server.send(dict(id="sets", op="init", decl="theorem t : True := by", preamble="set_flag"),
+                            dict(id="plain", op="init", decl="theorem t : True := by"))
+                states = {a["id"]: a["state"] for a in [server.answer() for _ in range(2)]}
+                server.send(*(dict(id=id, op="apply", state=states[id], tactic="flagged") for id in ("plain", "sets")))
+                answers = {a["id"]: a for a in [server.answer() for _ in range(2)]}
+                self.assertIn("the flag is not set", answers["plain"].get("error") or "", answers)
+                self.assertTrue(answers["sets"].get("proved"), answers)
+
+    def test_each_request_begins_with_the_linters_its_header_leaves(self):
+        # A linter that a request's header registers (`addLinter`) ran on the requests after it (B472), where `lean
+        # FILE` begins every file with the linters that its imports registered.
+        registers = ('#eval Lean.Elab.Command.addLinter '
+                     '{ run := fun _ => Lean.logError "a linter that a request registered" }')
+        rows = [dict(id="registers", header=registers, cmd="theorem t : True := trivial", target="t", statement="True"),
+                dict(id="plain", cmd="theorem t : True := by\n  trivial", target="t", statement="True")]
+        for mode in (["pool"], ["pool", "--stream"], ["inline"]):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory(prefix="leaner-streams-") as scratch:
+                done = subprocess.run([LEAN, "-j2", "--turbo", "--mode", *mode, "--jobs", "1", "--linters",
+                                       "--scratch", scratch, "--imports", "Lean"],
+                                      input="".join(json.dumps(r) + "\n" for r in rows),
+                                      capture_output=True, text=True, env=ENV, timeout=120)
+                verdicts = {r["id"]: r["ok"] for r in map(json.loads, done.stdout.splitlines())}
+                self.assertEqual(verdicts, {"registers": False, "plain": True}, done.stdout + done.stderr[-2000:])
+
     def test_a_log_nobody_reads_costs_nothing(self):
         # The reader of the engine's standard error went away. A candidate that printed was refused for it,
         # the lane that had to say a worker died never put the spare in its place, and the pool ended with

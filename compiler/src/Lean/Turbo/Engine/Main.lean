@@ -796,7 +796,8 @@ private def waitWorkers (scratch : String) (limitMs : Nat := 10000) : IO Bool :=
 cache before the workers are forked, on `cfg.jobs` dedicated threads; every worker inherits the
 cache. Each worker would otherwise elaborate every statement it meets, and a statement with many
 hypotheses costs as much as its proof. The standard output here is the verdict stream, so what a header
-prints goes to the log, as it does in a worker. -/
+prints goes to the log, as it does in a worker. A header that changes the state the imported libraries keep leaves the
+workers to prepare the contexts themselves (`Lean.Turbo.dropPreparedIfLibraryChanged`, B472). -/
 def warmTrustedContexts (warm : Command.State) (reqs : Array Req) (cfg : Config) : IO Unit := do
   let mut seen : Std.HashSet (String × String) := {}
   let mut distinct : Array Req := #[]
@@ -821,6 +822,10 @@ def warmTrustedContexts (warm : Command.State) (reqs : Array Req) (cfg : Config)
     Lean.Turbo.withCandidateStreams <| Lean.Turbo.prepareTrustedMany warm reqs cfg.strict
   for t in tasks do
     discard <| IO.wait t
+  if ← Lean.Turbo.dropPreparedIfLibraryChanged warm.env then
+    IO.eprintln "[leaner] a trusted header changed the state that the imported libraries keep, so the workers \
+      prepare the trusted contexts themselves"
+    return
   IO.eprintln s!"[leaner] prepared {distinct.size} trusted contexts on {lanes} threads in {(← IO.monoMsNow) - t0} ms"
 
 /-- The loop a forked worker runs: read a request, check it, write the result. A spare that is taken over
@@ -1181,7 +1186,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
   let env := warmEnv.env
   let messages := warmEnv.messages
   -- The linter registries and the imported libraries' references as the imports left them, which
-  -- `Lean.Turbo.checkFile` puts back before each file.
+  -- `Lean.Turbo.checkFile` puts back before each file, and `Lean.Turbo.check` before each trusted header (B472).
   Lean.Elab.Command.Turbo.resetLinters
   Lean.Turbo.resetLibraryRefs env
   -- Bake the elaboration budget into the warm state's scope, so every check
