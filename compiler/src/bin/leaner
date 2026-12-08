@@ -11,7 +11,8 @@ bin=$(cd -P "$(dirname "$source")" && pwd)
 # On macOS the Objective-C runtime aborts a process that initializes a class after a fork from a process with
 # threads, as Leaner's workers are, and system libraries do that in them: the resolver loads Foundation at the
 # first lookup of a host name that is not local. The runtime reads this switch only when a process starts.
-if [[ $OSTYPE == darwin* ]]; then
+# `leaner build` runs Lake, whose shared processes set it for themselves and keep it from the files' code.
+if [[ $OSTYPE == darwin* && ${1-} != build ]]; then
   export OBJC_DISABLE_INITIALIZE_FORK_SAFETY=${OBJC_DISABLE_INITIALIZE_FORK_SAFETY:-YES}
 fi
 exec "$bin/lean" --turbo leaner "$@"
