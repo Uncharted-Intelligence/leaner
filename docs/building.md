@@ -340,8 +340,10 @@ signature of a function in Lean's core, or to the ownership the compiler infers
 for one of its parameters, is no compile error but a crash at run time, and only
 for the requests that reach that code. For a change to the compiler's Lean or
 runtime sources, compare the compiled signatures against both stock upstream
-Lean of the same version (checked automatically by `scripts/build-version.sh`)
-and the previous build:
+Lean of the same version (checked automatically by `scripts/build-version.sh`,
+whose stock `lean` is `build/upstream/<version>/bin/lean` when it downloaded
+one, and elan's toolchain of that version when elan has it) and the previous
+build:
 
 ```sh
 python3 scripts/check-ir-abi.py --base build/upstream/v4.35.0/bin/lean --head build/versions/v4.35.0/build/release/stage1/bin/lean
