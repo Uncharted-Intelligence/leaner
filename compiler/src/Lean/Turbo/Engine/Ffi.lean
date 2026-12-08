@@ -93,6 +93,24 @@ names, begins with no standard input and with its standard output on this proces
 reads no request and writes no line where the verdicts are read. -/
 @[extern "lean_turbo_keep_streams"] opaque keepStreams : IO Unit
 
+/-- Keep the working directory and the environment variables this process has now, the first time it is called (a
+process forked from one that kept them has them already): a request's code can change both, and `lean FILE` begins
+every file with those it was started with. `restoreProcessState` gives them back. -/
+@[extern "lean_turbo_keep_process_state"] opaque keepProcessState : IO Unit
+
+/-- Give the process back the working directory and the environment variables that `keepProcessState` kept, so that
+a process that checks one request after another begins each with those (B462). -/
+@[extern "lean_turbo_restore_process_state"] opaque restoreProcessState : IO Unit
+
+/-- What a process that cannot give each request the working directory and the environment variables it began with
+says, and checks on: its requests then begin with those the requests before them left. -/
+def keptStateLost : String :=
+  "the working directory and the environment variables a request changes are not given back after it"
+
+/-- Give back the working directory and the environment variables kept by `keepProcessState`, after a request (B462). -/
+def restoreKeptState : IO Unit := do
+  try restoreProcessState catch e => IO.eprintln s!"[leaner] WARNING: {keptStateLost} ({e})"
+
 /-- Pin the current process to a single CPU. Throws when the kernel refuses, as
 it does for a CPU outside this process's cgroup cpuset (a `taskset` mask does
 not refuse it); a no-op off Linux. -/

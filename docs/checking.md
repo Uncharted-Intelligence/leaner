@@ -36,6 +36,14 @@ There are three ways to run the engine:
 | pool | `lean --turbo --mode pool --jobs N --imports Mathlib` | many proofs in parallel, as a batch or a stream |
 | tactic server | `lean --turbo --mode tactic --imports Mathlib` | proof search one tactic at a time |
 
+Each of them checks one request after another in a process that keeps the
+loaded imports. A request's code can change that process's working directory
+and environment variables (`IO.Process.setCurrentDir`,
+`Std.Async.System.setEnvVar`); the process gives them back after each request,
+so that every request begins with those the engine was started with, as `lean
+FILE` begins every file. What a request leaves running, such as a task or a
+timer, can stay ([The pool](#the-pool)).
+
 ## Requests
 
 ```json

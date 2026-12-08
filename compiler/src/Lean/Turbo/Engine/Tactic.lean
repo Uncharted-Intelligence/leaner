@@ -1200,6 +1200,10 @@ def handle (warm : Command.State) (fresh : Fresh) (wd : Watchdog)
             -- What the kernel kept for the candidate before, stopped in the kernel, is freed before this one's clock
             -- starts, so that this one's `ms` is what it took (B417). The last one's is freed once all are answered.
             freeDeferredKernelStates
+            -- And it begins with the working directory and the environment variables the server began with, which
+            -- the one before may have changed (B462); lanes, which run candidates at once, get them back after the
+            -- request.
+            restoreKeptState
             let ts ← IO.monoMsNow
             -- Per tactic, not per request: a batch of 32 candidates should not
             -- give one runaway 32 times the budget.
@@ -1298,6 +1302,9 @@ partial def serverLoop (warm : Command.State) (timeoutMs : Nat := 0)
       let lane ← Watchdog.new
       laneWatchdogs := laneWatchdogs.push lane
       lanePollers := lanePollers.push (← IO.asTask (prio := Task.Priority.dedicated) lane.run)
+  -- A step's code can change the working directory and the environment variables: each step begins with those the
+  -- server began with (B462).
+  try keepProcessState catch e => IO.eprintln s!"[leaner] WARNING: {keptStateLost} ({e})"
   let rec go : IO Unit := do
     let line ← stdin.getLine
     if line.isEmpty then
@@ -1310,6 +1317,7 @@ partial def serverLoop (warm : Command.State) (timeoutMs : Nat := 0)
       stdout.flush
       -- What the kernel built for a step that its deadline stopped, kept until the step was answered (B399).
       freeDeferredKernelStates
+      restoreKeptState
     go
   -- An exception no Lean code catches unwinds past the `finally` below, which stops the watchdogs, and ends this
   -- thread: the process ends with it, rather than wait for a watchdog that polls on (B367).

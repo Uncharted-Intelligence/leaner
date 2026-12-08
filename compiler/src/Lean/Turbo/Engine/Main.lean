@@ -839,6 +839,9 @@ partial def workerLoop (cfg : Config) (warm : Command.State) (reqs : Array Req)
   -- What the kernel built for a check that a deadline or a cancellation stops is freed after the answer (B399).
   deferKernelFrees true
   endWith cfg.owner
+  -- A request's code can change the working directory and the environment variables, and `lean FILE` begins every
+  -- file with those it was started with: each request begins with those the worker began with (B462).
+  try keepProcessState catch e => IO.eprintln s!"[leaner] WARNING: {keptStateLost} ({e})"
   -- Open order must mirror the parent's, or both sides block on the FIFO.
   let hIn  ← IO.FS.Handle.mk reqPath IO.FS.Mode.read
   let hOut ← IO.FS.Handle.mk resPath IO.FS.Mode.write
@@ -905,6 +908,7 @@ partial def workerLoop (cfg : Config) (warm : Command.State) (reqs : Array Req)
     hOut.putStr (outLine ++ "\n")
     hOut.flush
     freeDeferredKernelStates
+    restoreKeptState
   unless cfg.orphansReaped do waitChildren
   exitNow 0
 
@@ -1283,6 +1287,8 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     try installCancelHandler catch _ => pure ()
     -- What the kernel built for a check that a deadline stops is freed after the answer, as in a worker (B404).
     deferKernelFrees true
+    -- Each request begins in the folder and with the environment variables the engine began with, as in a worker.
+    try keepProcessState catch e => IO.eprintln s!"[leaner] WARNING: {keptStateLost} ({e})"
     for r in reqs do
       if cfg.timeoutS > 0 then setLimits 0 (UInt32.ofNat cfg.timeoutS)
       setDeadlineMs (r.deadlineMs.getD cfg.deadlineMs)
@@ -1294,6 +1300,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
       -- A later request that ends the process, at its time limit or in a crash, leaves this verdict given.
       (← IO.getStdout).flush
       freeDeferredKernelStates
+      restoreKeptState
 
   | .types =>
     let out := cfg.exportDir.getD "/tmp/leaner-types.tsv"

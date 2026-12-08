@@ -23,6 +23,8 @@ LEAN_EXPORT lean_obj_res lean_turbo_getpid(lean_obj_arg w) { return lean_io_resu
 LEAN_EXPORT lean_obj_res lean_turbo_mkfifo(b_lean_obj_arg path, lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
 LEAN_EXPORT lean_obj_res lean_turbo_detach_handle(b_lean_obj_arg h, lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
 LEAN_EXPORT lean_obj_res lean_turbo_keep_streams(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
+LEAN_EXPORT lean_obj_res lean_turbo_keep_process_state(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
+LEAN_EXPORT lean_obj_res lean_turbo_restore_process_state(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_pin_cpu(uint32_t cpu, lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
 LEAN_EXPORT lean_obj_res lean_turbo_single_threaded(uint8_t on, lean_obj_arg w) { (void)on; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT uint8_t lean_turbo_interrupted_raw(void) { return 0; }
@@ -102,6 +104,14 @@ LEAN_EXPORT uint8_t lean_turbo_is_single_threaded(void) { return 0; }
 #include <sys/mman.h>
 #ifndef MAP_ANONYMOUS
 #define MAP_ANONYMOUS MAP_ANON
+#endif
+#ifdef __APPLE__
+/* A shared library on macOS reaches the environment through `_NSGetEnviron`, not `environ`. */
+#include <crt_externs.h>
+#define TURBO_ENVIRON (*_NSGetEnviron())
+#else
+extern char **environ;
+#define TURBO_ENVIRON environ
 #endif
 
 static void lean_turbo_task_drain_timeout(int sig) {
@@ -478,6 +488,133 @@ LEAN_EXPORT lean_obj_res lean_turbo_keep_streams(lean_obj_arg w) {
     if (g_turbo_null >= 0) pthread_atfork(NULL, NULL, lean_turbo_child_streams);
   }
   lean_spawn_by_fork();
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* What a request's code can change in the process that checks it, which `lean FILE` begins every file with as it
+   was started: the working directory and the environment variables. A process that checks one request after
+   another keeps both as it began (`lean_turbo_keep_process_state`) and gives them back after each request
+   (`lean_turbo_restore_process_state`). The folder is kept as a descriptor, which still leads to it once it has
+   been renamed, and by its path when it cannot be opened, as one that may be searched but not read. */
+static bool g_turbo_state_kept = false;
+static int g_turbo_home_fd = -1;
+static char *g_turbo_home_path = NULL;
+static char **g_turbo_environ = NULL;
+static size_t g_turbo_environ_len = 0;
+
+static void turbo_free_environ(char **env, size_t len) {
+  if (!env) return;
+  for (size_t i = 0; i < len; i++) free(env[i]);
+  free(env);
+}
+
+/* A copy of the environment's entries, or NULL when memory runs out. */
+static char **turbo_copy_environ(size_t *len) {
+  char **env = TURBO_ENVIRON;
+  size_t n = 0;
+  while (env && env[n]) n++;
+  char **copy = malloc((n + 1) * sizeof(char *));
+  if (!copy) return NULL;
+  for (size_t i = 0; i < n; i++) {
+    copy[i] = strdup(env[i]);
+    if (!copy[i]) {
+      turbo_free_environ(copy, i);
+      return NULL;
+    }
+  }
+  copy[n] = NULL;
+  *len = n;
+  return copy;
+}
+
+/* The name of an entry `NAME=value`, whose `=` is at `eq`; NULL when memory runs out. */
+static char *turbo_entry_name(const char *entry, const char *eq) {
+  size_t n = (size_t)(eq - entry);
+  char *name = malloc(n + 1);
+  if (!name) return NULL;
+  memcpy(name, entry, n);
+  name[n] = 0;
+  return name;
+}
+
+static bool turbo_environ_unchanged(void) {
+  char **env = TURBO_ENVIRON;
+  size_t i = 0;
+  for (; env && env[i]; i++)
+    if (i >= g_turbo_environ_len || strcmp(env[i], g_turbo_environ[i]) != 0) return false;
+  return i == g_turbo_environ_len;
+}
+
+/* Remove every variable, then set the kept ones in their order, without overwriting: of two entries of one name,
+   `getenv` reads the first. What results is compared against from then on, so that an environment `setenv` cannot
+   hold as it was, with an entry without a name or two of one name, is not rebuilt after every request. */
+static int turbo_restore_environ(void) {
+  char **env = TURBO_ENVIRON;
+  size_t n = 0;
+  while (env && env[n]) n++;
+  /* The names first: `unsetenv` changes the array they are read from. */
+  char **names = calloc(n + 1, sizeof(char *));
+  if (!names) return ENOMEM;
+  size_t m = 0;
+  for (size_t i = 0; i < n; i++) {
+    const char *eq = strchr(env[i], '=');
+    if (eq && eq != env[i]) names[m++] = turbo_entry_name(env[i], eq);
+  }
+  int failed = 0;
+  for (size_t i = 0; i < m; i++) {
+    if (!names[i] || unsetenv(names[i]) != 0) failed = names[i] ? errno : ENOMEM;
+    free(names[i]);
+  }
+  free(names);
+  for (size_t i = 0; i < g_turbo_environ_len; i++) {
+    const char *entry = g_turbo_environ[i];
+    const char *eq = strchr(entry, '=');
+    if (!eq || eq == entry) continue;
+    char *name = turbo_entry_name(entry, eq);
+    if (!name || setenv(name, eq + 1, 0) != 0) failed = name ? errno : ENOMEM;
+    free(name);
+  }
+  if (failed) return failed;
+  size_t len = 0;
+  char **copy = turbo_copy_environ(&len);
+  if (copy) {
+    turbo_free_environ(g_turbo_environ, g_turbo_environ_len);
+    g_turbo_environ = copy;
+    g_turbo_environ_len = len;
+  }
+  return 0;
+}
+
+/* Keeps the working directory and the environment the process has now, the first time it is called; a process
+   forked from one that kept them has them already. */
+LEAN_EXPORT lean_obj_res lean_turbo_keep_process_state(lean_obj_arg w) {
+  (void)w;
+  if (g_turbo_state_kept) return lean_io_result_mk_ok(lean_box(0));
+  g_turbo_state_kept = true;
+  int why = 0;
+  g_turbo_home_fd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (g_turbo_home_fd < 0) {
+    g_turbo_home_path = getcwd(NULL, 0);
+    if (!g_turbo_home_path) why = errno;
+  }
+  g_turbo_environ = turbo_copy_environ(&g_turbo_environ_len);
+  if (!g_turbo_environ && !why) why = ENOMEM;
+  if (why) return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(strerror(why))));
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* Gives the process back the working directory and the environment it kept. */
+LEAN_EXPORT lean_obj_res lean_turbo_restore_process_state(lean_obj_arg w) {
+  (void)w;
+  if (!g_turbo_state_kept) return lean_io_result_mk_ok(lean_box(0));
+  int why = 0;
+  if (g_turbo_home_fd >= 0 ? fchdir(g_turbo_home_fd) != 0 : g_turbo_home_path && chdir(g_turbo_home_path) != 0)
+    why = errno;
+  if (g_turbo_environ && !turbo_environ_unchanged()) {
+    int failed = turbo_restore_environ();
+    if (failed && !why) why = failed;
+  }
+  if (why) return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(strerror(why))));
   return lean_io_result_mk_ok(lean_box(0));
 }
 

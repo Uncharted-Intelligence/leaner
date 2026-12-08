@@ -298,6 +298,9 @@ private def workerMain (cfg : Config) (opts : Options) : IO UInt32 := do
   -- What the kernel built for a check that a deadline or the supervisor's signal stops is freed after the answer, as in
   -- the pool: freed where the kernel stopped, it held back the answer by seconds, past `--cancel-grace-ms` (B404).
   Engine.deferKernelFrees true
+  -- Each request begins in the folder and with the environment variables the worker began with, as `lean FILE`
+  -- begins every file (B462).
+  try Engine.keepProcessState catch e => IO.eprintln s!"[leaner] WARNING: {Engine.keptStateLost} ({e})"
   writeJson output <| Json.mkObj [("event", toJson "ready"), ("protocol", toJson (1 : Nat))]
   let store ← IO.mkRef { nonce := toString (← IO.getRandomBytes 16).data.toList : PreparedStore }
   let input ← IO.getStdin
@@ -328,6 +331,7 @@ private def workerMain (cfg : Config) (opts : Options) : IO UInt32 := do
     writeJson output (if freeing then response.setObjVal! "freeing" (toJson true) else response)
     Engine.freeDeferredKernelStates
     if freeing then writeJson output <| Json.mkObj [("event", toJson "freed")]
+    Engine.restoreKeptState
   if cfg.blocksDir.isNone then ParallelBlocks.removeOwnFiles
   return 0
 

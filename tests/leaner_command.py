@@ -124,6 +124,26 @@ class LeanerCheck(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertTrue(done.stdout.startswith("1 of 1 correct ("), done.stdout + done.stderr)
 
+    def test_a_file_begins_with_the_folder_and_environment_lean_gives_it_whatever_was_checked_before(self):
+        # A worker checks one file after another, and a file's code can change the working directory and the
+        # environment variables: the next file on that worker began with those it left, where `lean FILE` begins
+        # every file with those it was started with. A file that read a file beside it failed, and one that panicked
+        # after another had set LEAN_ABORT_ON_PANIC ended its worker. Each file here finds what `lean` gives it and
+        # then changes both, so whichever is checked second fails if they are left to it.
+        (self.dir / "beside.txt").write_text("beside\n")
+        for name in ("first", "second"):
+            (self.dir / f"{name}.lean").write_text(
+                "import Std\n\n"
+                f"def {name} : IO Unit := do\n"
+                "  unless (← IO.FS.readFile \"beside.txt\") == \"beside\\n\" do throw <| IO.userError \"another folder\"\n"
+                "  if (← IO.getEnv \"LEANER_TEST_VARIABLE\").isSome then throw <| IO.userError \"another environment\"\n"
+                "  IO.Process.setCurrentDir \"/\"\n"
+                f"  Std.Async.System.setEnvVar \"LEANER_TEST_VARIABLE\" \"{name}\"\n\n"
+                f"#eval {name}\n")
+        done = leaner("check", "first.lean", "second.lean", "--jobs", "1", "--timeout", "60", cwd=self.dir)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertTrue(done.stdout.startswith("2 of 2 correct ("), done.stdout + done.stderr)
+
     def check_tasks_at_once(self, n, threads="4"):
         # n tasks queued at once (the dependents of one promise), each waiting up to 5 s for all n to start. Four
         # threads wherever it runs (`LEAN_NUM_THREADS`, which Leaner reads for a whole file's worker; `lean` gives a
