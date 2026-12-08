@@ -118,9 +118,11 @@ Candidates for the same statement share work automatically:
   (`--no-shared-instances` turns this off for comparisons);
 - the elaboration of a candidate's leading commands or tactics that are
   identical to a recent candidate's is reused, under Lean's own incremental rules
-  (`--candidate-snapshots N`, default 4 per statement);
-- the kernel shares the reductions and types of closed terms of the imported
-  library across a worker's checks.
+  (`--candidate-snapshots N`, default 4 per statement).
+
+The kernel can also answer a closed term's reduction or type from an earlier
+check of the same worker, with `--shared-reductions`, which is off by default
+(see [Switches for comparisons](#switches-for-comparisons)).
 
 Sharing saves time, not heartbeats: a candidate is charged about the heartbeats
 it would use on a fresh worker. A typeclass answer found by an earlier search is
@@ -188,10 +190,12 @@ least, 68% of it). When subproblems' answers were shared too, 16 were more than
 the pool accepted 8 of those 16, which `lean` rejects. So a candidate whose
 count passes half its `maxHeartbeats` while a recorded charge stands, one made since the command
 started that the second elaboration does not make (a shared answer, a reused
-step, a stuck problem skipped, so with `--no-shared-instances` too; not a memo's
-answer, which that elaboration takes as well), is elaborated again in the same
-way, and the second elaboration decides: the charges would have to stand for
-less than half their work to hide an overflow. A typeclass search's own limit
+step, a stuck problem skipped, so with `--no-shared-instances` too), is
+elaborated again in the same way, and the second elaboration decides: the charges would have to stand for
+less than half their work to hide an overflow. The memos of the unifier's
+failures and of the constants that unfold charge what their work took when it
+was done, and arm no second elaboration, although that elaboration, like `lean`, does
+their work again. A typeclass search's own limit
 (`synthInstance.maxHeartbeats`) is watched so only when it is set away from its
 default (20000): at the default limits, when subproblems' answers were shared
 too, seven of the 10,000 proofs had a search past half its limit with shared
@@ -384,7 +388,7 @@ the error lists of rejected candidates under `--stop-at-first-error`.
 `--no-scope-header-cache` and `--candidate-snapshots 0` turn off what is on by
 default, for measuring what each brings. `--shared-reductions` turns on what is
 off: the kernel answers a closed term's reduction or type from an earlier check
-of the same worker. It saved 0.43 % of the instructions on the 10,000 proofs,
+of the same worker. It saved 0.43% of the instructions on the 10,000 proofs,
 and it is off because such an answer skips the heartbeats and recursion depth
 that `lean`'s kernel spends on the term, so a check could pass under limits
 that `lean` exceeds. (Whole files without

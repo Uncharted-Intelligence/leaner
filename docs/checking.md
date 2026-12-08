@@ -163,8 +163,8 @@ took. On seven proofs measured on v4.35.0, the least `maxHeartbeats` the pool
 accepted was up to 10 below (up to 9%) the least that
 `lean -DautoImplicit=false -DrelaxedAutoImplicit=false` accepts for the same
 text in a file `A.lean`, and on 155 generated proofs of `decide +kernel`, `rfl`,
-`omega` and `simp` steps, up to 24 below (up to 11%), the most for `omega` over
-long sums; it never needed more than `lean`. A typeclass search can count far
+`omega` and `simp` steps, up to 28 below (465 against 437) and up to 11% below
+(210 against 186), the most for `omega` over long sums; it never needed more than `lean`. A typeclass search can count far
 less: three `repr` searches over `List`s nested 100 to 102 deep pass
 `synthInstance.maxHeartbeats` 210 in Leaner's `lean` and 310 in Lean's, which
 rejects them at 308. Every such judgment holds too.
@@ -460,8 +460,8 @@ would end `lean`, ends the server at once, with exit status 70.
 a step that does not stop, costs the candidate and not the server's states.
 `--tactic-lanes N` (up to 4) runs the candidates of `apply_many` concurrently;
 more than one lane cannot be combined with `--isolate-tactics`. `drop` releases
-a state and `reset` all of them, with what the server keeps for them, such as
-the memos that setting `synthInstance.sharedScope` turns on; state ids are never
+a state; `reset` releases all of them and what the server keeps for them, such as
+the memos that setting `synthInstance.sharedScope` turns on. State ids are never
 reused. `stats` reports the server's counters.
 
 ## Other modes

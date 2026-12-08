@@ -109,7 +109,7 @@ earlier, and so partly out of date, saved 10.1% on the same machine when it was
 quiet (29,800 against 33,096 and 33,176 ms, A/A spread 0.24%; 3.9% fewer
 instructions and 8.8% fewer cycles; 706 against 704 s to build at 4 jobs).
 The profile in the repository was last trained on the compiler sources of
-milestone 30, which added it in place of the first. On 05e37e53, a profile
+8c98f33e, and ee38dfeb added it in place of the first. On 05e37e53, a profile
 trained on its own tree checked the 10,000 proofs 2.7% to 2.9% faster than the
 one trained on the tree of cdee6ef4, the commit that added the first profile
 (seven rotating rounds each).
@@ -356,7 +356,8 @@ and every Mathlib worker died). With Mathlib built, `--uses` compares exactly
 what its compiled code calls, importing it with each compiler:
 
 ```sh
-python3 scripts/check-ir-abi.py --base build/upstream/v4.35.0/bin/lean --head compiler/build/release/stage1/bin/lean --uses "$MATHLIB_LEAN_PATH"
+MATHLIB_PATHS=$(cd "$MATHLIB" && lake env printenv LEAN_PATH)
+python3 scripts/check-ir-abi.py --base build/upstream/v4.35.0/bin/lean --head compiler/build/release/stage1/bin/lean --uses "$MATHLIB_PATHS"
 ```
 
 ## Updating upstream Lean
