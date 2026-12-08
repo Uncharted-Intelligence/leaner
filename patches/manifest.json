@@ -217,6 +217,7 @@
       "name": "process-cancel-stop",
       "patch": "G2-process-cancel-stop.patch",
       "files": [
+        "src/kernel/kernel_exception.h",
         "src/runtime/interrupt.cpp",
         "src/runtime/io.cpp",
         "src/runtime/process.cpp",

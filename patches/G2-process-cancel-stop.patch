@@ -1814,19 +1814,61 @@ index 0f15720..abd2ba4 100644
      modify fun st => { st with snapshotTasks := #[], messages := {} }
      return msgs.toArray
    finally
-diff --git a/src/runtime/interrupt.cpp b/src/runtime/interrupt.cpp
-index 4cc6fac..e810a7f 100644
---- a/src/runtime/interrupt.cpp
-+++ b/src/runtime/interrupt.cpp
+diff --git a/src/kernel/kernel_exception.h b/src/kernel/kernel_exception.h
+index 243b536..f938f87 100644
+--- a/src/kernel/kernel_exception.h
++++ b/src/kernel/kernel_exception.h
 @@ -3,6 +3,7 @@ Copyright (c) 2013 Microsoft Corporation. All rights reserved.
  Released under Apache 2.0 license as described in the file LICENSE.
  
  Author: Leonardo de Moura
 +Modified by Uncharted Intelligence for Leaner (see NOTICE).
  */
+ #pragma once
+ #include "kernel/environment.h"
+@@ -149,6 +150,19 @@ public:
+     expr const & get_proj() const { return m_proj; }
+ };
+ 
++extern "C" LEAN_EXPORT void lean_turbo_kernel_call_begin(void);
++extern "C" LEAN_EXPORT void lean_turbo_kernel_call_end(void);
++
++/* Leaner: a kernel call from Lean, counted from its start until the exception that ends it, if any, has unwound it,
++   for `lean_turbo_kernel_busy` (B412). */
++class scope_kernel_call {
++public:
++    scope_kernel_call() { lean_turbo_kernel_call_begin(); }
++    ~scope_kernel_call() { lean_turbo_kernel_call_end(); }
++    scope_kernel_call(scope_kernel_call const &) = delete;
++    scope_kernel_call & operator=(scope_kernel_call const &) = delete;
++};
++
+ /*
+ Helper function for interfacing C++ code with code written in Lean.
+ It executes closure `f` which produces an object_ref of type `A` and may throw
+@@ -159,6 +173,7 @@ are not `kernel_exception`.
+ */
+ template<typename A>
+ object * catch_kernel_exceptions(std::function<A()> const & f) {
++    scope_kernel_call call;
+     try {
+         A a = f();
+         return mk_cnstr(1, a).steal();
+diff --git a/src/runtime/interrupt.cpp b/src/runtime/interrupt.cpp
+index 4cc6fac..9ffa948 100644
+--- a/src/runtime/interrupt.cpp
++++ b/src/runtime/interrupt.cpp
+@@ -3,7 +3,9 @@ Copyright (c) 2013 Microsoft Corporation. All rights reserved.
+ Released under Apache 2.0 license as described in the file LICENSE.
+ 
+ Author: Leonardo de Moura
++Modified by Uncharted Intelligence for Leaner (see NOTICE).
+ */
++#include <atomic>
  #include <limits>
  #include "runtime/thread.h"
-@@ -54,6 +55,24 @@ void check_heartbeat() {
+ #include "runtime/interrupt.h"
+@@ -54,6 +56,24 @@ void check_heartbeat() {
          throw_heartbeat_exception();
  }
  
@@ -1851,7 +1893,7 @@ index 4cc6fac..e810a7f 100644
  LEAN_THREAD_VALUE(size_t, g_max_rec_depth, 0);
  LEAN_THREAD_VALUE(size_t, g_rec_depth, 0);
  
-@@ -94,12 +113,47 @@ static bool cancel_tk_is_set(lean_object * tk) {
+@@ -94,12 +114,61 @@ static bool cancel_tk_is_set(lean_object * tk) {
      return lean_unbox(lean_to_ref(setRef)->m_value) != 0;
  }
  
@@ -1864,6 +1906,20 @@ index 4cc6fac..e810a7f 100644
 +extern "C" LEAN_EXPORT uint8_t lean_turbo_interrupt_thrown(void) { return g_interrupt_thrown ? 1 : 0; }
 +
 +extern "C" LEAN_EXPORT void lean_turbo_clear_interrupt_thrown(void) { g_interrupt_thrown = false; }
++
++// Leaner: how many kernel calls from Lean run in this process, each from its start until the exception that ends it,
++// if any, has unwound it (`scope_kernel_call` in `catch_kernel_exceptions`). A check stopped deep in a recursion unwinds
++// it one C++ frame at a time, which can take as long as the recursion did; the tactic server's watchdog waits for that
++// rather than end the server (B412).
++static std::atomic<size_t> g_kernel_calls(0);
++
++extern "C" LEAN_EXPORT void lean_turbo_kernel_call_begin(void) { g_kernel_calls.fetch_add(1, std::memory_order_relaxed); }
++
++extern "C" LEAN_EXPORT void lean_turbo_kernel_call_end(void) { g_kernel_calls.fetch_sub(1, std::memory_order_relaxed); }
++
++extern "C" LEAN_EXPORT uint8_t lean_turbo_kernel_busy(void) {
++    return g_kernel_calls.load(std::memory_order_relaxed) != 0 ? 1 : 0;
++}
 +
 +extern "C" uint8_t lean_turbo_held(void);
 +extern "C" uint8_t lean_turbo_armed(void);

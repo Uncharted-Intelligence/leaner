@@ -334,7 +334,11 @@ worker reads the clock at one interruption point in 64, so a deadline is seen up
 to 64 of them late: for 99% of the 10,000 Mathlib proofs of the benchmark, 64
 interruption points take less than 9 ms, but code that reaches one only now and
 then, such as a loop that sleeps 20 ms between `Core.checkSystem` calls, can run
-up to 64 of its rounds, here about 1.5 s, past its deadline. The
+up to 64 of its rounds, here about 1.5 s, past its deadline. A kernel check
+stopped deep in a recursion then unwinds it, one frame at a time, which can
+take as long as the recursion did, seconds for the deepest recursion the
+kernel's stack allows; the resident checker replaces a worker that is still
+unwinding when `--cancel-grace-ms` runs out. The
 worker answers with `timeout: true` or `canceled: true` and keeps its prepared
 statements and caches. So does a check that the checker makes wait for a task
 the check started, to read the task's messages, as `#guard_msgs` waits for the
@@ -436,7 +440,12 @@ with `--isolate-tactics`, the step's child ends without freeing them.
 A step that does not stop
 within a second of its timeout, in code that never looks (with Mathlib, `omega`
 and `aesop` run such loops on some goals, which Lean too runs for minutes
-whatever their heartbeats), ends the server with exit status 124. The server
+whatever their heartbeats), ends the server with exit status 124. A kernel
+check stopped deep in a recursion unwinds it before the step ends, as in the
+pool, so that second runs from the end of any kernel call of the server, in any
+lane, up to 30 s past the timeout; a kernel call that nothing stops, such as
+`Lean.Kernel.isDefEq`, which takes no cancellation token, holds the step the
+same way. The server
 first answers the request with an error that says so and `"exit": 124`, and
 writes the reason to standard error; its states are lost, and the Python client
 restarts it. A step that throws an exception that no Lean code catches, one that

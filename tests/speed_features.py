@@ -2779,6 +2779,28 @@ class SpeedFeatures(unittest.TestCase):
             self.assertLess(answered, 2.7, late)
             self.assertTrue(p.call(op="apply", state=root["state"], tactic="skip")["ok"])
 
+    @unittest.skipIf(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") < 12 << 30,
+                     "the server holds about 4.6 GB at its peak")
+    def test_a_step_stopped_deep_in_a_kernel_recursion_does_not_end_the_server(self):
+        # A kernel check stopped deep in a recursion unwinds it one C++ frame at a time before the step can end, which
+        # takes about as long as the recursion did: `decide +kernel` on a count by `Nat.rec` to 1,000,000, whose kernel
+        # check recurses once per number, was answered 0.7, 1.1 and 1.5 s past deadlines of 0.6, 1.0 and 1.4 s in the
+        # pool. In the tactic server that outlasted the second the server gives a step past its timeout, and the
+        # watchdog ended the server with status 124, and every state it held, although the step was stopping (M5 Max).
+        # A 4 GB thread stack (`LEAN_STACK_SIZE_KB`) lets the kernel recurse this deep, past the 1,500 ms timeout. That
+        # second now runs from the end of the kernel call (B412).
+        preamble = "noncomputable def cnt (n : Nat) : Nat := Nat.rec 0 (fun _ acc => acc + 1) n"
+        for lanes in ("1", "2"):
+            with self.subTest(lanes=lanes), Server("--mode", "tactic", "--tactic-lanes", lanes,
+                                                   env={"LEAN_STACK_SIZE_KB": str(4 << 20)}) as p:
+                root = p.call(op="init", preamble=preamble, decl="theorem big : cnt 1200000 = 1200000 := by")
+                late = p.call(op="apply", state=root["state"], tactic="decide +kernel", timeout_ms=1500)
+                self.assertEqual((late["ok"], late.get("exit"), "1500 ms deadline" in late.get("error", "")),
+                                 (False, None, True), late)
+                many = p.call(op="apply_many", state=root["state"], tactics=["decide +kernel", "skip"], timeout_ms=1500)
+                self.assertEqual(([r["ok"] for r in many["results"]], many.get("exit")), ([False, True], None), many)
+                self.assertTrue(p.call(op="apply", state=root["state"], tactic="skip")["ok"])
+
     def test_a_step_that_never_stops_is_answered_before_the_server_exits(self):
         # Some code never looks for an interruption: here `native_decide` runs a `partial def` that never ends (with
         # Mathlib, `omega` and `aesop` on some goals, which Lean too runs for minutes). A second after the step's deadline

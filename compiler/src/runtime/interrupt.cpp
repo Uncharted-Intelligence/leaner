@@ -5,6 +5,7 @@ Released under Apache 2.0 license as described in the file LICENSE.
 Author: Leonardo de Moura
 Modified by Uncharted Intelligence for Leaner (see NOTICE).
 */
+#include <atomic>
 #include <limits>
 #include "runtime/thread.h"
 #include "runtime/interrupt.h"
@@ -122,6 +123,20 @@ LEAN_THREAD_VALUE(bool, g_interrupt_thrown, false);
 extern "C" LEAN_EXPORT uint8_t lean_turbo_interrupt_thrown(void) { return g_interrupt_thrown ? 1 : 0; }
 
 extern "C" LEAN_EXPORT void lean_turbo_clear_interrupt_thrown(void) { g_interrupt_thrown = false; }
+
+// Leaner: how many kernel calls from Lean run in this process, each from its start until the exception that ends it,
+// if any, has unwound it (`scope_kernel_call` in `catch_kernel_exceptions`). A check stopped deep in a recursion unwinds
+// it one C++ frame at a time, which can take as long as the recursion did; the tactic server's watchdog waits for that
+// rather than end the server (B412).
+static std::atomic<size_t> g_kernel_calls(0);
+
+extern "C" LEAN_EXPORT void lean_turbo_kernel_call_begin(void) { g_kernel_calls.fetch_add(1, std::memory_order_relaxed); }
+
+extern "C" LEAN_EXPORT void lean_turbo_kernel_call_end(void) { g_kernel_calls.fetch_sub(1, std::memory_order_relaxed); }
+
+extern "C" LEAN_EXPORT uint8_t lean_turbo_kernel_busy(void) {
+    return g_kernel_calls.load(std::memory_order_relaxed) != 0 ? 1 : 0;
+}
 
 extern "C" uint8_t lean_turbo_held(void);
 extern "C" uint8_t lean_turbo_armed(void);

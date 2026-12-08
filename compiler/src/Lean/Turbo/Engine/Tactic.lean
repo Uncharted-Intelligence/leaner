@@ -193,6 +193,18 @@ safely interrupted in-process, so after this grace period the watchdog exits
 the server and the client replaces it. -/
 private def hardTimeoutGraceMs : Nat := 1000
 
+/-- How long past its deadline a step may run while a kernel call is still running or unwinding (B412).
+
+The kernel stops at its next interruption point, but a check stopped deep in a recursion then unwinds it one C++
+frame at a time, which can take as long as the recursion did: `decide +kernel` on a count by `Nat.rec` to 1,000,000,
+stopped 3.5 s into the step, outlasted the grace above, and the watchdog ended the server, although the step was
+stopping. The deepest recursion the kernel's stack allows unwinds in seconds, so while a kernel call runs, the step's
+grace of `hardTimeoutGraceMs` runs from the last tick of the watchdog that saw one, so from about when the call ends,
+and the step ends at most this long past its deadline. The count is the process's: a kernel call that nothing stops,
+such as `Lean.Kernel.isDefEq` or `Lean.Kernel.whnf`, which take no cancellation token, holds the step the same way, and
+so does a kernel call in another lane. -/
+private def kernelGraceMs : Nat := 30000
+
 /--
 A wall-clock deadline for whatever step is running.
 
@@ -236,10 +248,10 @@ def Watchdog.new : IO Watchdog :=
   return { cell := ← Lean.Turbo.Engine.Mutex.new none, stop := ← Lean.Turbo.Engine.Mutex.new false,
            out := ← IO.getStdout, err := ← IO.getStderr }
 
-/-- The answer to request `id`, whose step is still running `hardTimeoutGraceMs` after its deadline of `ms`, and
-the reason on standard error; the server exits next. -/
-private def Watchdog.lastWords (w : Watchdog) (id : String) (ms : Nat) : IO Unit := do
-  let why := s!"tactic exceeded its {ms} ms deadline and did not stop within {hardTimeoutGraceMs} ms; \
+/-- The answer to request `id`, whose step is still running `late` ms after its deadline of `ms`, and the reason on
+standard error; the server exits next. -/
+private def Watchdog.lastWords (w : Watchdog) (id : String) (ms late : Nat) : IO Unit := do
+  let why := s!"tactic exceeded its {ms} ms deadline and did not stop within {late} ms; \
     the server exits with status {hardTimeoutExitCode}, and its proof states with it"
   try
     w.err.putStrLn s!"[leaner] request {id}: {why}"
@@ -264,11 +276,19 @@ def Watchdog.run (w : Watchdog) : IO Unit := do
       match ← (get : Lean.Turbo.Engine.AtomicT Deadline IO Deadline) with
       | none => pure ()
       | some (softDeadline, hardDeadline, tk, id, ms) =>
-        if now ≥ hardDeadline then
-          w.lastWords id ms
-          exitNow hardTimeoutExitCode
-        else if now ≥ softDeadline then
-          tk.set
+        if now ≥ softDeadline then
+          -- A kernel call still running or unwinding will end: on every tick that sees one, the step's grace runs
+          -- from now, up to `kernelGraceMs` past its deadline (B412).
+          let cap := softDeadline + kernelGraceMs
+          let busy ← if now < cap then (kernelBusy : IO Bool) else pure false
+          let hard := if busy then max hardDeadline (min (now + hardTimeoutGraceMs) cap) else hardDeadline
+          if now ≥ hard then
+            w.lastWords id ms (now - softDeadline)
+            exitNow hardTimeoutExitCode
+          else
+            if hard != hardDeadline then
+              (set (some (softDeadline, hard, tk, id, ms) : Deadline) : Lean.Turbo.Engine.AtomicT Deadline IO Unit)
+            tk.set
     tick
 
 def Watchdog.shutdown (w : Watchdog) : IO Unit :=
