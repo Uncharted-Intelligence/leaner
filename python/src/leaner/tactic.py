@@ -204,8 +204,9 @@ class TacticServer:
         #: first request instead of a slower first search.
         self.prebuild_search = prebuild_search
         #: The client's own patience, which must exceed the server's own
-        #: `timeout_s` or a tactic the server would have failed cleanly instead
-        #: kills the process.
+        #: `timeout_s` by more than 30 s, or a tactic the server would have failed
+        #: cleanly instead kills the process: the server answers a step whose
+        #: kernel call is still unwinding up to 30 s past its timeout.
         self.request_timeout_s = request_timeout_s
         #: How long a new process may take to start (its import, and `prebuild_search`'s indexes)
         #: before it answers. Its first request waits for that under this limit, not under
@@ -412,7 +413,8 @@ class TacticServer:
             raise LeanerTimeout(
                 f"tactic server {self.server_id} did not answer within "
                 f"{timeout_s}s; process restarted. If the tactic itself is "
-                f"slow, lower timeout_s so the server fails it cleanly instead."
+                f"slow, lower timeout_s so the server fails it cleanly instead, "
+                f"keeping request_timeout_s more than 30s above it."
             )
         self._reader = None
         if failure:

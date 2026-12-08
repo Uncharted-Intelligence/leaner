@@ -142,8 +142,9 @@ restarts the server. Whenever a server process ends (a timeout, a crash, or
 `close`), the states it issued are refused afterwards, never sent to the
 process that replaces it.
 
-The client waits `request_timeout_s` (120 s) for each answer; keep it above the
-server's own `timeout_s`. A new process answers nothing until its imports are
+The client waits `request_timeout_s` (120 s) for each answer; keep it more than
+30 s above the server's own `timeout_s`, since the server answers a step whose
+kernel call is still unwinding up to 30 s past its timeout. A new process answers nothing until its imports are
 loaded, so the first request after a start waits for that under
 `start_timeout_s` (600 s) instead.
 
