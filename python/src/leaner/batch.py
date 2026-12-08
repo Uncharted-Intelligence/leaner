@@ -4,10 +4,12 @@ This is the mode most callers want. It imports Mathlib once, forks a pool of
 workers, and checks a whole corpus, guaranteeing exactly one result per request
 even when a proof kills the worker running it.
 
-    from leaner import BatchChecker
+    from leaner import BatchChecker, CheckRequest
 
     checker = BatchChecker(jobs=32)
-    for r in checker.check([("t1", "theorem t1 : 1 + 1 = 2 := by norm_num")]):
+    request = CheckRequest(id="t1", cmd="theorem t1 : 1 + 1 = 2 := by norm_num",
+                           target="t1", statement="1 + 1 = 2")
+    for r in checker.check([request]):
         print(r.id, r.ok, r.failure_reason)
 
 One property to know about: the engine reads its whole batch before checking
@@ -49,9 +51,11 @@ from .results import CheckResult, TermResult
 class CheckRequest:
     """One fragment to check. `id` comes back on the verdict.
 
-    `target`, when set, names the theorem the fragment must declare; a verdict
-    whose declarations do not include it is never `ok`, so a valid proof of some
-    other statement cannot pass for the one that was asked for.
+    `target` names the theorem the fragment must declare and `statement` the type
+    it must have; a verdict whose declarations do not include the target, with
+    that type, is never `ok`, so a valid proof of some other statement cannot pass
+    for the one that was asked for. The engine needs both: without them it
+    answers "missing trusted target" (or statement), whatever the proof.
     """
 
     id: str

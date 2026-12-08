@@ -9,10 +9,14 @@ would refuse.
 from __future__ import annotations
 
 import asyncio
+import importlib
 import os
 import sys
+import textwrap
+from collections.abc import Iterable
 from contextlib import AsyncExitStack
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -278,6 +282,54 @@ def test_target_travels_with_the_request() -> None:
     coerced = _coerce({"id": "v", "cmd": "y", "target": "v"}, 0)
     assert coerced.target == "v"
     assert _coerce({"id": "w", "cmd": "z"}, 1).target is None
+
+
+def documented_batch_example(doc: str) -> str:
+    """The code block of a module's docstring that checks a batch: its run of indented lines, dedented."""
+    blocks: list[list[str]] = []
+    block: list[str] | None = None
+    for line in doc.splitlines():
+        if line.startswith("    "):
+            if block is None:
+                block = []
+                blocks.append(block)
+            block.append(line)
+        elif block is not None and not line.strip():
+            block.append(line)
+        else:
+            block = None
+    [example] = [block for block in blocks if any("checker.check(" in line for line in block)]
+    return textwrap.dedent("\n".join(example)).strip() + "\n"
+
+
+@pytest.mark.parametrize("module", ["leaner", "leaner.batch"])
+def test_the_documented_batch_example_sends_what_the_engine_requires(
+    module: str, fake: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The engine answers a request without a trusted target and statement "missing trusted target" (or
+    # "statement"), whatever its proof: an example that sends neither can never print a verdict that is `ok`
+    # (B482). The fake answers any proof, so what the example sends is what is checked here.
+    import leaner
+    from leaner.batch import _coerce
+
+    sent: list[dict[str, object]] = []
+
+    class OnTheFake(BatchChecker):
+        def __init__(self, **kw: Any) -> None:
+            super().__init__(binary=fake, launcher=(sys.executable,), use_lake_env=False, **kw)
+
+        def check(self, requests: Iterable[Any]) -> list[Any]:
+            requests = list(requests)
+            sent.extend(_coerce(request, index).to_json() for index, request in enumerate(requests))
+            return super().check(requests)
+
+    monkeypatch.setattr(leaner, "BatchChecker", OnTheFake)
+    example = documented_batch_example(importlib.import_module(module).__doc__ or "")
+    exec(compile(example, f"<the docstring of {module}>", "exec"), {})
+    assert sent, "the example checks nothing"
+    for row in sent:
+        assert row.get("target") and row.get("statement"), f"the engine refuses {row} as it has no trusted target"
+    assert " True " in capsys.readouterr().out
 
 
 def test_export_delta_needs_a_base_and_reaches_the_binary() -> None:
