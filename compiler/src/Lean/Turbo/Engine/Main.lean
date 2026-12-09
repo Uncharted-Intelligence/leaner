@@ -679,11 +679,11 @@ def checkRequest (cfg : Config) (warm : Command.State) (r : Req) : IO CheckResul
     (exportPath := ← termFileFor cfg r.id) (deltaPath := dp) (statementPath := sp)
     (deltaBaseId := cfg.deltaBaseId.getD "") (header := r.header) (strict := cfg.strict)
 
-/-- An answer the engine gives a request itself, with `reason` as its error. `unchecked`: no worker checked the request,
-since the worker it was queued for died with no spare left, or no worker was left at all, so the answer says nothing of
-the proof; it says so with `"checked": false`, which no other answer has. Without it, these answers read as rejections,
-`ok: false` with neither `timeout` nor `canceled`, and `leaner check` reported a proof that `lean` accepts as wrong
-(review-c36 F1). -/
+/-- An answer the engine gives a request itself, with `reason` as its error. `unchecked`: no worker checked the request:
+no worker was left to take it, after the worker it was queued for had died with no spare left, or at all, so the answer
+says nothing of the proof; it says so with `"checked": false`, which no other answer has. Without it, these answers
+read as rejections, `ok: false` with neither `timeout` nor `canceled`, and `leaner check` reported a proof that `lean`
+accepts as wrong (review-c36 F1). -/
 def failJson (id reason : String) (canceled := false) (unchecked := false) : String :=
   (Json.mkObj ([
     ("id", .str id), ("ok", .bool false), ("ms", .num 0),
@@ -1569,6 +1569,18 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     let firstOf := plan.firstOf
     let dupsOf := plan.dupsOf
     let retryRef ← Lean.Turbo.Engine.Mutex.new ([] : List Nat)
+    -- Requests the lanes hold: claimed, and neither answered nor handed back. A worker that dies, or ends after a
+    -- request that left a task running, hands back those it held behind the one it ended on, so a lane that finds the
+    -- input ended and the queues empty ends only once none is held: the lanes had ended, and left them to the sweep
+    -- below (B540). A request counts from before a lane takes it (`claim`), so a lane that looks for one to take sees
+    -- the request or the count, never neither.
+    let held ← Lean.Turbo.Engine.Counter.new
+    -- Requests handed back by a worker that died with no spare left: those that no worker is left to take are answered
+    -- by the sweep below as queued for it.
+    let noSpareRef ← Lean.Turbo.Engine.Mutex.new ({} : PersistentHashSet Nat)
+    -- The lanes' lines on standard error, which cannot fail the lane that writes one: the other lanes wait for the count
+    -- it gives back (B540).
+    let note : String → IO Unit := fun s => do try IO.eprintln s catch _ => pure ()
     -- Answered request indices. Persistent, for the same reason as `reqsRef`: an array held
     -- in a shared reference was copied and re-marked for sharing once per answer.
     let doneRef ← Lean.Turbo.Engine.Mutex.new ({} : PersistentHashSet Nat)
@@ -1782,16 +1794,34 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
 
     -- `stop` is the lane's own death flag: a writer waiting on an open but
     -- empty feed leaves as soon as its reader raises it. See `Chan.recvUnless`.
+    -- A request it returns is already counted in `held`: the count is taken before the request, and given back when
+    -- there was none to take (B540).
     let claim : Nat → IO.Ref Bool → IO (Option Nat) := fun lane stop => do
-      let retried ← retryRef.atomically do
+      let takeRetry : IO (Option Nat) := retryRef.atomically do
         match ← get with
         | k :: rest => set rest; pure (some k)
         | [] => pure none
-      match retried with
+      held.inc
+      match ← takeRetry with
       | some k => pure (some k)
       | none =>
         match (← tickets.recvUnless stop).get with
-        | none => pure none
+        | none =>
+          held.dec
+          -- The input has ended and the queues are empty, or this lane's worker is gone. A request another lane holds
+          -- can still come back (B540): the lane takes one that does, and ends once none is held.
+          let mut back : Option Nat := none
+          repeat
+            if ← stop.get then break
+            held.inc
+            back ← takeRetry
+            if back.isSome then break
+            held.dec
+            let ready ← held.waitZeroOr do
+              return (← stop.get) || !(← retryRef.atomically (do return (← get).isEmpty
+                : Lean.Turbo.Engine.AtomicT (List Nat) BaseIO Bool))
+            unless ready do break
+          pure back
         | some () =>
           -- The lane's own queue first, then the others from the next one on. The ticket says a
           -- request is queued somewhere; another lane's take between two looks only moves it.
@@ -1804,6 +1834,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
                     found := some k
                     if i > 0 then stolen.modify (· + 1)
             if found.isSome then break
+          if found.isNone then held.dec
           pure found
 
     -- Requests to check again. While the input is open each is queued as a request just read, so that a
@@ -2073,13 +2104,19 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     -- whether the worker ended because its request left a task running (B154).
     -- A death need not leave any: with a window of 1 the request that killed
     -- the worker was its only one, and that one is already reported failed.
-    let runLane : Nat → Nat → IO (Bool × Array Nat × Bool) := fun lane wi => do
+    let runLane : Nat → Nat → IO (Bool × Array Nat × Bool × Nat) := fun lane wi => do
       -- `hs[wi]?`, not `hs[wi]!`: `IO.FS.Handle` has no `Inhabited` instance,
       -- so there is no panic value to fall back on.
-      let some (hw, hr) := (← hsRef.get)[wi]? | return (false, #[], false)
+      let some (hw, hr) := (← hsRef.get)[wi]? | return (false, #[], false, 0)
       -- Bounded: `send` blocks once `window` requests are outstanding.
       let inflight ← Lean.Turbo.Engine.Chan.new (cfg.fixedWindow?.getD 4)
       let orphans ← IO.mkRef (#[] : Array Nat)
+      -- The requests this lane holds (`held`): what is left when it returns, its orphans and any that an error lost, is
+      -- given back by its supervisor once the orphans are requeued, so that no other lane waits for them (B540).
+      let mine ← Lean.Turbo.Engine.Counter.new
+      -- `claim` counted it in `held` already.
+      let hold : IO Unit := mine.inc
+      let release : IO Unit := do mine.dec; held.dec
       -- Raised by the reader when the worker answers that it ends after that answer (B154).
       let retired ← IO.mkRef false
       -- Raised by the reader when the worker's pipe closes; read by the writer
@@ -2126,11 +2163,14 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
           match ← claim lane stop with
           | none => break
           | some k =>
+            hold
             if ← stop.get then
               requeue #[k]
+              release
               break
             if ← isDropped k then
               emit k (failJson ((← reqsRef.get).get! k).id "canceled" (canceled := true)) false
+              release
               continue
             -- Counted once claimed and kept, by the limit it was claimed under.
             if limit > 1 then piped := piped + 1 else single := single + 1
@@ -2141,7 +2181,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
             -- the bounded channel and in-flight indices race with the reader.
             match (← inflight.send k).get with
             | .ok _ => pure ()
-            | .error e => IO.eprintln s!"[leaner] in-flight channel error: {e}"
+            | .error e => note s!"[leaner] in-flight channel error: {e}"
             outstanding.inc
             Lean.Turbo.ParallelBlocks.loadAdd 0 1 0
             let r := (← reqsRef.get).get! k
@@ -2212,7 +2252,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
                 -- worker skipped a request. Answers are paired with requests by order, so nothing more from this
                 -- worker can be paired with its request: it is stopped, and this request and those behind it go to
                 -- another worker, as when a worker dies with requests outstanding.
-                IO.eprintln s!"[leaner] worker {wi} answered another request in place of {sent}; it is stopped"
+                note s!"[leaner] worker {wi} answered another request in place of {sent}; it is stopped"
                 dead := true
                 stop.set true
                 if let some pid := (← pidsRef.get)[wi]? then
@@ -2220,6 +2260,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
                 Lean.Turbo.ParallelBlocks.loadClear (Lean.Turbo.ParallelBlocks.workerSlot wi)
                 tickets.poke
                 outstanding.poke
+                held.poke
                 orphans.modify (·.push k)
               else if resp.trimAscii.toString.isEmpty then
                 dead := true
@@ -2228,13 +2269,16 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
                 Lean.Turbo.ParallelBlocks.loadClear (Lean.Turbo.ParallelBlocks.workerSlot wi)
                 tickets.poke
                 outstanding.poke
+                held.poke
                 -- A worker answers in the order it was sent, so the request the
                 -- reader is waiting on when the pipe closes is the one that
                 -- killed it. That one is reported failed; the requests still
                 -- outstanding behind it are not, and are retried elsewhere.
                 emit k (failJson ((← reqsRef.get).get! k).id "worker died (crash, timeout, or memory limit)") false
+                release
               else
                 emit k resp.trimAscii.toString true
+                release
                 answer := some resp
                 -- Its request left a task running, and the worker ends now (B154): what it was sent after that
                 -- request goes to another worker, as when a worker dies, but no request failed.
@@ -2245,6 +2289,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
                   Lean.Turbo.ParallelBlocks.loadClear (Lean.Turbo.ParallelBlocks.workerSlot wi)
                   tickets.poke
                   outstanding.poke
+                  held.poke
             -- Only now: the reader takes `k` off the channel before its answer
             -- arrives, and the worker is busy with it until then.
             outstanding.dec
@@ -2265,8 +2310,8 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
       for t in [writer, reader] do
         match ← IO.wait t with
         | .ok _ => pure ()
-        | .error e => IO.eprintln s!"[leaner] dispatch task failed: {e}"
-      return (← stop.get, ← orphans.get, ← retired.get)
+        | .error e => note s!"[leaner] dispatch task failed: {e}"
+      return (← stop.get, ← orphans.get, ← retired.get, ← mine.get)
 
     -- One supervisor task per active worker. It runs its lane, and if the lane's
     -- worker died it pulls a spare out of reserve, hands any orphans back to the
@@ -2281,8 +2326,10 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
         let mut wi := i
         repeat
           laneWorker.modify (·.set! i wi)
-          let (died, orphaned, retired) ← runLane i wi
-          if !died then break
+          let (died, orphaned, retired, left) ← runLane i wi
+          if !died then
+            held.sub left
+            break
           -- Not a crash: `takeSpare` gives the spare back to the budget before it claims the next one's fork, so
           -- files that leave tasks running do not use up the spares that crashes need (B154).
           let mut taken ← takeSpare retired
@@ -2303,35 +2350,38 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
             -- The fork it claimed and the requests first, the log lines last: a line can wait on a full pipe, or fail
             -- on a closed one, and the other lanes wait for the fork (B533).
             requeue orphaned
-            for d in dead do IO.eprintln s!"[leaner] spare {d} had ended before it was needed; another takes its place"
-            if forkFailed then IO.eprintln s!"[leaner] spare {wi'} could not fork a replacement"
+            held.sub left
+            for d in dead do note s!"[leaner] spare {d} had ended before it was needed; another takes its place"
+            if forkFailed then note s!"[leaner] spare {wi'} could not fork a replacement"
             if retired then
-              IO.eprintln s!"[leaner] worker {wi} ended: its request left a task running; spare {wi'} takes over, \
+              note s!"[leaner] worker {wi} ended: its request left a task running; spare {wi'} takes over, \
                 {orphaned.size} requests requeued"
             else
-              IO.eprintln s!"[leaner] worker {wi} died; spare {wi'} takes over, {orphaned.size} requests requeued"
+              note s!"[leaner] worker {wi} died; spare {wi'} takes over, {orphaned.size} requests requeued"
             wi := wi'
           | none =>
-            for d in dead do IO.eprintln s!"[leaner] spare {d} had ended before it was needed"
+            -- Reserve exhausted. Nothing about the requests it held behind the one it ended on is known to be wrong:
+            -- they go to the other workers, those of a retiring worker as before. A dead worker's were answered `worker
+            -- died and no spare was available` while workers that could check them were left (B540); now only those
+            -- that no worker is left to take are, by the sweep below. The requests first, the log lines last, as above.
+            unless retired do
+              noSpareRef.atomically (modify (fun s => orphaned.foldl (·.insert ·) s)
+                : Lean.Turbo.Engine.AtomicT (PersistentHashSet Nat) IO Unit)
+            requeue orphaned
+            held.sub left
+            for d in dead do note s!"[leaner] spare {d} had ended before it was needed"
             if retired then
-              -- No request failed: what it was sent goes to the other workers.
-              IO.eprintln s!"[leaner] worker {wi} ended: its request left a task running, and no spare was left; \
+              note s!"[leaner] worker {wi} ended: its request left a task running, and no spare was left; \
                 {orphaned.size} requests requeued"
-              requeue orphaned
-              break
-            -- Reserve exhausted. Report them rather than dropping them; the
-            -- sweep below would otherwise call them "not attempted", which is
-            -- true but says less about why.
-            IO.eprintln s!"[leaner] worker {wi} died with no spare left; {orphaned.size} requests failed"
-            for k in orphaned do
-              emit k (failJson ((← reqsRef.get).get! k).id "worker died and no spare was available" (unchecked := true)) false
+            else
+              note s!"[leaner] worker {wi} died with no spare left; {orphaned.size} requests requeued"
             break
       lanes := lanes.push lane
 
     for t in lanes do
       match ← IO.wait t with
       | .ok _ => pure ()
-      | .error e => IO.eprintln s!"[leaner] dispatch task failed: {e}"
+      | .error e => note s!"[leaner] dispatch task failed: {e}"
     -- The reader ended before the lanes did: what it said is written before the pool goes on.
     said.close
     discard <| IO.wait sayer
@@ -2348,12 +2398,15 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     -- Guarantee one result per request even if every worker died. Through `emit`: a race whose alternatives
     -- were never attempted is answered under its own id, and a repeat waiting on such a request with it.
     let reqs := (← reqsRef.get).toArray
+    let noSpare ← noSpareRef.atomically get
     let mut dropped := 0
     for k in [0:reqs.size] do
       let done ← doneRef.atomically get
       unless done.contains k do
         dropped := dropped + 1
-        emit k (failJson reqs[k]!.id "not attempted (all workers exhausted)" (unchecked := true)) false
+        let why := if noSpare.contains k then "worker died and no spare was available"
+          else "not attempted (all workers exhausted)"
+        emit k (failJson reqs[k]!.id why (unchecked := true)) false
     if dropped > 0 then
       IO.eprintln s!"[leaner] WARNING: {dropped} requests never attempted"
     let inputOpen := streaming && !(← inputEnded.get)

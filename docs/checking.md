@@ -335,10 +335,11 @@ A worker that crashes or exceeds `--timeout` seconds is replaced by a spare;
 and spares beyond the first round are forked only when needed. A worker that
 ends because its file or request left a task running (see below) is replaced
 too, without using one, when a spare is left to take its place. Once the spares
-are used up, a worker that dies is not replaced: the requests queued for it are
-answered `worker died and no spare was available`, and when no worker is left
-the pool answers the rest with `not attempted (all workers exhausted)` and exits
-with status 1. Both answers say `checked: false` ([Verdicts](#verdicts)). For a long stream of untrusted
+are used up, a worker that dies is not replaced, and the requests it held behind
+the one it died on go to the other workers. When no worker is left, the pool
+answers what is left itself and exits with status 1: those requests with
+`worker died and no spare was available`, the rest with `not attempted (all
+workers exhausted)`. Both answers say `checked: false` ([Verdicts](#verdicts)). For a long stream of untrusted
 candidates, give a generous `--spares`, and prefer `deadline_ms`, which stops a
 check without losing its worker, to `--timeout`. A request whose
 worker died is answered with an error, not retried. Requests of one statement

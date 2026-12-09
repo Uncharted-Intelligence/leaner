@@ -83,10 +83,10 @@ class CheckResult:
     alternative: int | None = None
     #: The resident checker answered from its verdict cache.
     cached: bool = False
-    #: False when the engine answered the request without a worker having checked it: the worker it was queued
-    #: for died once the spares were used up ("worker died and no spare was available"), or no worker was left at
-    #: all ("not attempted (all workers exhausted)"). `ok` is then False and says nothing of the proof: send it
-    #: again. True for every other answer (`docs/checking.md`).
+    #: False when the engine answered the request without a worker having checked it, once no worker was left: the
+    #: worker it was queued for had died with the spares used up ("worker died and no spare was available"), or
+    #: none had taken it ("not attempted (all workers exhausted)"). `ok` is then False and says nothing of the
+    #: proof: send it again. True for every other answer (`docs/checking.md`).
     checked: bool = True
 
     @classmethod

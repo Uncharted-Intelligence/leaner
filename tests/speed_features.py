@@ -2199,6 +2199,45 @@ class SpeedFeatures(unittest.TestCase):
         self.assertIn("[leaner] spare 2 had ended before it was needed; another takes its place", err)
         self.assertIn("; spare 3 takes over", err)
 
+    def test_a_worker_that_dies_with_no_spare_left_hands_its_requests_to_the_other_workers(self):
+        # Once the spares were used up, a worker that died failed the requests it held behind the one it died on: they
+        # were answered `worker died and no spare was available`, not checked, while the other worker, alive, could
+        # check them, and the batch exited 0 (B540). They go to the other workers now, as a retiring worker's do.
+        # `boom`, the heaviest, is dealt first; its lane sends it the next three requests (a window of 4) while it
+        # sleeps, and the other lane finds the queue empty long before `boom` ends its worker. With one worker none is
+        # left to take them: they are answered as before, the rest `not attempted`, and the batch exits 1.
+        pad = "-- " + "z" * 4000 + "\n"
+        rows = [dict(id="boom", statement="True", target="t", cmd=pad + (
+                    "#eval show IO Unit from do\n  IO.sleep 600\n  IO.Process.exit 1\n\n"
+                    "theorem t : True := trivial\n"))]
+        rows += [dict(id=f"g{i}", statement=f"({i} : Nat) = {i}", target=f"g{i}",
+                      cmd=f"theorem g{i} : ({i} : Nat) = {i} := rfl\n") for i in range(1, 25)]
+        for jobs in ("2", "1"):
+            with tempfile.TemporaryDirectory(prefix="leaner-batch-") as scratch:
+                p = subprocess.run([LEAN, "--turbo", "--imports", "Init", "--mode", "pool", "--jobs", jobs,
+                                    "--spares", "0", "--window", "4", "--no-affinity", "--scratch", scratch],
+                                   input="".join(json.dumps(r) + "\n" for r in rows), text=True, capture_output=True,
+                                   timeout=120)
+            got = {r["id"]: r for r in map(json.loads, p.stdout.splitlines())}
+            self.assertEqual(sorted(got), sorted(r["id"] for r in rows), (jobs, p.stderr))
+            self.assertIn("worker died (crash", " ".join(got["boom"]["errors"]), (jobs, got["boom"]))
+            # The requests it held behind `boom`, as its lane's log line counts them.
+            line = [l for l in p.stderr.splitlines() if "died with no spare left; " in l]
+            held = int(line[0].split("; ")[1].split()[0]) if line else 0
+            self.assertGreaterEqual(held, 1, (jobs, p.stderr))
+            goods = [r for k, r in got.items() if k != "boom"]
+            if jobs == "2":
+                self.assertEqual([r["id"] for r in goods if not r["ok"]], [], (p.stdout, p.stderr))
+                self.assertEqual(p.returncode, 0, p.stderr)
+            else:
+                self.assertEqual(p.returncode, 1, p.stderr)
+                reasons = {}
+                for r in goods:
+                    self.assertEqual((r["ok"], r.get("checked")), (False, False), r)
+                    reasons[r["errors"][0]] = reasons.get(r["errors"][0], 0) + 1
+                self.assertEqual(reasons, {"worker died and no spare was available": held,
+                                           "not attempted (all workers exhausted)": 24 - held}, p.stdout)
+
     def test_an_acceptance_with_no_time_to_elaborate_again_is_undecided(self):
         # An elaboration accepted after overflowing a limit only through recorded charges is made again doing the work
         # (see the tests above), within the request's deadline; with too little time left it was refused as a
