@@ -1450,8 +1450,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
       (← IO.getStdout).flush
       let pid ← forkProcess
       if pid == 0xFFFFFFFF then
-        -- Without this the `else` branch below calls `waitAny`, which blocks
-        -- forever when there is no child to reap.
+        -- Without this the `else` branch below waits for a child that was never forked.
         IO.println (failJson r.id "fork failed")
       else if pid == 0 then
         endWith owner
@@ -1474,7 +1473,10 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
         exitNow 0
         return
       else
-        let _ ← waitAny
+        -- Its own child, by its pid. With `--warm-contexts` this process elaborates the trusted headers itself, and a
+        -- process that a header's code started and did not wait for was reaped in the child's place: the request was
+        -- read before its child had answered, `child produced no result`, and so was each one after it (B543).
+        let _ ← try waitPid pid true catch _ => pure 0
         let s ← try IO.FS.readFile out catch _ => pure ""
         try IO.FS.removeFile out catch _ => pure ()
         IO.println (if s.trimAscii.toString.isEmpty then failJson r.id "child produced no result" else s.trimAscii.toString)

@@ -809,7 +809,6 @@ private def probeTactics (warm : Command.State) (fresh : Fresh) (ps : ProofState
   -- Capped, not taken modulo 2^32: a huge budget must not become a short alarm.
   let timeoutSecs := UInt32.ofNat (min ((timeoutMs + 999) / 1000) 0xFFFFFFFF)
   let mut probes : Array (String × Option UInt32) := #[]
-  let mut launched := 0
   -- Fork the whole expansion before waiting. Failed candidates are the common
   -- case in search, and their deadlines must overlap rather than turning a
   -- width-eight expansion into eight serial wall-clock timeouts.
@@ -830,12 +829,17 @@ private def probeTactics (warm : Command.State) (fresh : Fresh) (ps : ProofState
       exitNow 0
       return #[]
     else
-      launched := launched + 1
       probes := probes.push (out, some pid)
 
+  -- Each probe's own child, by its pid. A child of the server that is not a probe, such as a process that a tactic
+  -- replayed here started and did not wait for, was reaped as one of them, and a probe still running was then read
+  -- before it had answered: `could not reap isolated tactic child` (B543).
   let mut exits : Array ChildExit := #[]
-  for _ in [0:launched] do
-    if let some status := decodeWait (← waitAny) then
+  for (_, pid?) in probes do
+    let some pid := pid? | continue
+    let packed ← try waitPid pid true catch _ => pure 0
+    if packed == 0 then continue
+    if let some status := decodeWait ((pid.toUInt64 <<< 32) ||| (packed &&& 0xFFFFFFFF)) then
       exits := exits.push status
 
   let mut results : Array (Except String Unit) := #[]

@@ -3610,6 +3610,33 @@ class SpeedFeatures(unittest.TestCase):
             ended = p.call(op="apply", state=root["state"], tactic="run_tac IO.sleep 300\ntrivial", timeout_ms=20)
             self.assertEqual((ended["ok"], "20 ms" in ended.get("error", "")), (False, True), ended)
 
+    def test_an_isolated_probe_is_not_mistaken_for_another_child_of_the_server(self):
+        # `--isolate-tactics` reaped as many children as it had forked probes, whichever they were: a process that a
+        # tactic replayed in the server had started, and not waited for, was counted as a probe, and the slowest probe
+        # was read before it had answered, `could not reap isolated tactic child` (B543). Here `sleep 0.3` ends among
+        # four probes of 200 to 1500 ms.
+        spawn = ('run_tac do\n  let _ ← IO.Process.spawn { cmd := "sleep", args := #["0.3"], stdin := .null, '
+                 'stdout := .null, stderr := .null }\n  pure ()')
+        with Server("--mode", "tactic", "--isolate-tactics") as p:
+            root = p.call(op="init", decl="theorem spawned : True := by")
+            state = p.call(op="apply", state=root["state"], tactic=spawn, timeout_ms=5000)
+            self.assertTrue(state["ok"], state)
+            many = p.call(op="apply_many", state=state["state"], timeout_ms=5000,
+                          tactics=[f"run_tac IO.sleep {ms}\ntrivial" for ms in (200, 400, 600, 1500)])
+            self.assertEqual([r["ok"] for r in many["results"]], [True] * 4, many)
+
+    def test_a_forked_check_is_not_mistaken_for_another_child_of_the_process(self):
+        # `--mode fork` waited for any child of the process before it read a request's verdict. With `--warm-contexts`
+        # the process elaborates the trusted headers itself, and a header's code that started a process and did not
+        # wait for it left a child that was taken for the first request's: that request was read before its child had
+        # answered, and each one after it before its own, every one `child produced no result` (B543).
+        spawn = ('#eval show IO Unit from do\n  let _ ← IO.Process.spawn { cmd := "sleep", args := #["0.3"], '
+                 'stdin := .null, stdout := .null, stderr := .null }\n  pure ()\n')
+        rows = [dict(id=f"r{i}", header=spawn, cmd=f"#eval IO.sleep {600 + i}\n\ntheorem t : True := trivial\n",
+                     statement="True", target="t") for i in range(3)]
+        got = batch(rows, "--mode", "fork", "--warm-contexts")
+        self.assertEqual([(r["id"], r["ok"]) for r in got], [("r0", True), ("r1", True), ("r2", True)], got)
+
     def test_an_isolated_step_is_replayed_within_its_budget(self):
         # A step its isolated child completes is replayed in the server, from the same state. Here the child
         # leaves a file that the replay finds, and the replay then runs on: it is stopped at the step's budget,

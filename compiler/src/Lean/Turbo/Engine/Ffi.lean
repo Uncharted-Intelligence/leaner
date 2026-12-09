@@ -52,6 +52,10 @@ this process has run tasks, with none still running; see
 /-- Non-blocking reap. High 32 bits are `0` when no child has exited. -/
 @[extern "lean_turbo_try_wait_any"] opaque tryWaitAny : IO UInt64
 
+/-- Wait for the child `pid` alone: `0` while it runs (only without `block`), else `1` in the high 32 bits over its
+wait status. A wait for any child takes whichever ended first, which can be one the caller did not fork (B543). -/
+@[extern "lean_turbo_wait_pid"] opaque waitPid (pid : UInt32) (block : Bool) : IO UInt64
+
 /-- Open the FIFO at `path` for writing without blocking, and close it: its reader, if it has no other writer,
 sees the end of its input again. A FIFO with another writer or no reader, or a path that is no FIFO, is left as it
 was (`lean_turbo_kick_fifo` in `runtime/turbo.c`). -/
