@@ -1,0 +1,36 @@
+/goal Work autonomously and without pause on Leaner (repo /Users/amitp/Projects/leaner) to find and fix real bugs and find major speedups, following the runbook "/Users/amitp/Library/Application Support/Joulix/leaner-goal-20261202/RUNBOOK.md". Read it fully before acting, keep its ledger STATE.md up to date, and re-read both after every compaction or resume. This is phase 2: continue on the same branch and draft PR, and first record the phase 2 start time (UTC) in STATE.md.
+
+Run time: the run ends only when its budget is used up: 720 hours after the phase 2 start time, or US$10,000 of total VM spend in resource group leaner-goal-20261202 (counting the US$61 of phase 1), whichever comes first. Nothing else ends it: not a closed checklist, a speedup target reached, or a lack of ideas or progress. Never wait for the clock to run out; every turn must test a hypothesis, fix or measure something, or write new hypotheses down.
+
+Rules: never ask me anything or wait for input; you are pre-approved for every action in the runbook, so decide, log the decision in STATE.md, and continue. Loop: hypothesis, reproduce or profile, fix, verify, commit, next item. Whenever fewer than 3 checklist items are open, first add at least 5 new hypotheses to STATE.md. Draw them from profiles of the head, past failures, code the last fixes touched, differential runs against stock Lean on rows outside the 10k corpus, stress, fuzz and long-running tests, and claims in the docs. Put every change on branch goal/leaner-fixes-speed-20261202, in the single draft PR #1 into dev on Uncharted-Intelligence/leaner; keep it a draft and never merge it. Trigger no CI: never push to main or dev, never run gh workflow run, never change workflow triggers; push only at milestones. Use Azure only in resource group leaner-goal-20261202: create or start VMs there as needed and deallocate them whenever idle; never touch any other Azure resource.
+
+Verification: compare every Leaner build against the Leaner build of origin/dev and against the cached stock Lean v4.35.0 verdicts. Those cover the 10,000 proofs of benchmark/mathlib-10000.jsonl.gz and the runbook's negative corpus. Never run stock Lean on the same rows again unless a fingerprint changed; for new rows, run it once and cache its verdicts with fingerprints. Keep a change only with zero verdict differences. Count a speedup only when paired, interleaved runs beat dev by more than the A/A spread. Aim for at least 10% cumulative speedup on default settings in the 10k import-excluded check time against dev; reaching it does not end the run.
+
+The goal is met only when A and B both hold, never before:
+A. The budget is used up, shown in this session's output by either:
+   - `date -u` at least 720 hours after the phase 2 start time printed from STATE.md;
+   - STATE.md's spend line at US$10,000 or more.
+B. After A, this session's output shows:
+1. The PR URL with every fix and optimization, and for every phase 2 bug fix its regression test failing before the fix and passing after.
+2. A final verification table at the PR head, with:
+   - 0 verdict differences on the 10k and negative corpora, against the stock cache and against dev;
+   - the median import-excluded check time of dev and of the head over at least 5 interleaved rounds, with the A/A spread.
+3. Passing output at the PR head of scripts/build-version.sh --all, of scripts/check.sh all for v4.33.0, v4.34.0 and v4.35.0, and of python/tests.
+4. STATE.md printed in chunks of at most 10 KB, every checklist item closed with evidence or listed as open with what was tried.
+5. az vm list showing every VM in leaner-goal-20261202 deallocated, and the PR body updated with the results.
+If A has not been shown, the goal is not met, whatever else has been shown.
+
+---
+Amendment, 2026-12-07 (UTC ~15:55), at the user's request in the session ("please merge it to dev, create a new
+draft PR and work there, so alon can start use the dev branch, and update your goal to match the new draft PR"):
+- PR #1 was marked ready and merged into dev with a merge commit at 15:52:05Z: dev = e27e2fe0 (parents 73098b0e and
+  8bcd8381, milestone 33's validated head; no CI ran: ci.yml runs only on push to main and workflow_dispatch).
+- The run continues on the same branch, goal/leaner-fixes-speed-20261202, in the new draft PR #2 into dev:
+  https://github.com/Uncharted-Intelligence/leaner/pull/2 (opened at 88de9688, B385). Everything the text above says
+  of "the single draft PR #1" now applies to PR #2: keep it a draft, never merge it, push only at milestones.
+- "dev" in verification now means the Leaner build of the current origin/dev (e27e2fe0 = milestone 33's tree); the
+  run's cumulative speedup is still reported against its original dev (73098b0e), whose build stays at
+  /Users/amitp/Projects/leaner-goal-dev.
+- The goal's final output (B.1) shows both PR URLs: #1 for the work through milestone 33, #2 for the rest.
+- GOAL-pr2.txt holds the full text with these changes, for re-issuing /goal; the session's /goal condition itself can
+  only be changed by the user.

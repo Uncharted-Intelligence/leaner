@@ -1,0 +1,23 @@
+Tactic server: a state keeps what the steps that led to it left in the libraries' state (B519)
+
+A proof state kept what its preamble and declaration left in the imported libraries' references and Lean's
+registries and public references (B472, B504, B512), and every step on it began with that. But the state a step
+gave kept its parent's values, not what the step itself left there, so the next step began with the preamble's
+values again: with a library whose `set_flag_tac` sets its `initialize` reference and whose `flagged` needs it,
+`set_flag_tac` and then `flagged` on the state it gave failed ("the flag is not set"), where `lean` checks the two
+tactics as one proof and accepts it, and so does the server when they come as one step. The environment a step
+leaves already travels with its state.
+
+`stepTacticCore` (Engine/Tactic.lean) now gives the state it returns the values the step left (`libraryState`),
+read once the step's elaboration is over, so that no heartbeat of the step counts the read. Each state's steps begin
+with what the steps that led to it left, and a step on any other state with what led there: a sibling state still
+does not see it. The candidates of `apply_many` likewise, one after another; with `--isolate-tactics`, the replay in
+the server reads them. docs/checking.md says so.
+
+Test: tests/candidate_streams.py test_a_tactic_step_begins_with_what_the_steps_before_it_left_in_a_library (plain
+`lean` accepts the two tactics as one proof; then, with and without `--isolate-tactics`, the two steps, a step on the
+sibling state, the step again, and `apply_many` of both tactics from the root followed by `flagged` on the first
+candidate's state): @@BEFORE@@; with the fix it passes, as do @@NEIGHBOURS@@. Engine/Tactic.lean type-checks against
+the v4.33.0 and v4.34.0 builds.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
