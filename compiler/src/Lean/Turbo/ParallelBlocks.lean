@@ -74,9 +74,10 @@ alive cannot take them off the page, so each counts in a slot of its own, which 
 the page's 1016 workers it is the shared slot, which nobody clears. -/
 def workerSlot (index : Nat) : UInt32 := if index < 1016 then (index + 8).toUInt32 else 1
 
-/-- Diagnostics on standard error with `LEANER_PB_TRACE` set. -/
+/-- Diagnostics on standard error with `LEANER_PB_TRACE` set; one that cannot be written is dropped (B561). -/
 def note (msg : String) : IO Unit := do
-  if (← IO.getEnv "LEANER_PB_TRACE").isSome then IO.eprintln s!"[parallel blocks {← getPid}] {msg}"
+  if (← IO.getEnv "LEANER_PB_TRACE").isSome then
+    try IO.eprintln s!"[parallel blocks {← getPid}] {msg}" catch _ => pure ()
 
 /-! ## A codec for closed proof terms
 

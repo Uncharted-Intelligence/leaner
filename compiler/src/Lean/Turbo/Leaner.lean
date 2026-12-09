@@ -28,6 +28,13 @@ public section
 namespace Lean.Turbo.Leaner
 open Lean
 
+/-- One of the `leaner` command's lines on standard error. One that cannot be written, as where standard error has no
+reader, is dropped, as the engine's log drops it (`Lean.Turbo.logStream`): the exit status still says what was
+checked, 2 for proofs not checked rather than 1, which says a proof is wrong, and a group whose snapshot the engine
+refuses is still checked without it (B561). Within this namespace this is what `IO.eprintln` names. -/
+protected def IO.eprintln [ToString α] (line : α) : IO Unit :=
+  try _root_.IO.eprintln line catch _ => pure ()
+
 def version := "0.7.0"
 
 structure Settings where

@@ -553,6 +553,25 @@ class LeanerCheck(unittest.TestCase):
         self.assertTrue(any(line.startswith("✗ std.lean:2:") for line in lines), done.stdout)
         self.assertTrue(lines[-1].startswith("0 of 2 correct, 1 wrong, 1 not checked ("), done.stdout)
 
+    def test_a_standard_error_with_no_reader_does_not_change_the_exit_status(self):
+        # `leaner check` wrote why proofs were not checked with Init's `IO.eprintln`, which throws where standard
+        # error has no reader: the run then ended with 1, which says a proof is wrong, in place of 2, and without its
+        # summary (B561). Here standard error is a pipe whose reading end is closed.
+        (self.dir / "missing.lean").write_text("import NoSuchModule\ntheorem m : 1 = 1 := rfl\n")
+        (self.dir / "std.lean").write_text("import Std\ntheorem s : 1 = 2 := rfl\n")
+        unread, err = os.pipe()
+        os.close(unread)
+        try:
+            done = subprocess.run([str(LEANER), "check", "missing.lean", "std.lean"], cwd=self.dir, env=ENV,
+                                  text=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err,
+                                  timeout=120)
+        finally:
+            os.close(err)
+        self.assertEqual(done.returncode, 2, done.stdout)
+        lines = done.stdout.splitlines()
+        self.assertTrue(any(line.startswith("✗ std.lean:2:") for line in lines), done.stdout)
+        self.assertTrue(lines[-1].startswith("0 of 2 correct, 1 wrong, 1 not checked ("), done.stdout)
+
     def check_and_stop_the_engine(self, *args, after=0.0):
         """`leaner check ARGS`, its engine killed `after` seconds after it starts, as the system kills one that runs
         out of memory: the exit status, standard output and standard error."""
