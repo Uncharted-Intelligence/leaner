@@ -3497,6 +3497,31 @@ class SpeedFeatures(unittest.TestCase):
                 self.assertEqual(done.returncode, 124, done.stderr)
                 self.assertIn("[leaner] request stuck: tactic exceeded its 200 ms deadline", done.stderr)
 
+    def test_a_step_that_never_stops_is_answered_where_standard_error_has_no_reader(self):
+        # The watchdog wrote the reason to standard error before the answer, both in one `try`: where standard error had
+        # no reader, the first write failed, and the client got no answer, only the end of the server's output (B562).
+        preamble = "partial def spin (n : Nat) : Bool := spin (n + 1)"
+        rows = [dict(id="init", op="init", preamble=preamble, decl="theorem t : spin 0 = true := by"),
+                dict(id="stuck", op="apply_many", state=0, tactics=["native_decide", "skip"], timeout_ms=200),
+                dict(id="after", op="apply", state=0, tactic="skip")]
+        with tempfile.TemporaryDirectory(prefix="leaner-speed-") as scratch:
+            unread, err = os.pipe()
+            os.close(unread)
+            try:
+                done = subprocess.run([LEAN, "-j2", "--turbo", "--mode", "tactic", "--imports", "Lean",
+                                       "--tactic-lanes", "1", "--scratch", scratch],
+                                      input="".join(json.dumps(r) + "\n" for r in rows), text=True,
+                                      stdout=subprocess.PIPE, stderr=err, timeout=30,
+                                      env={**os.environ, "LEAN_NUM_THREADS": "2"})
+            except subprocess.TimeoutExpired:
+                self.fail("the server was still running after 30 s")
+            finally:
+                os.close(err)
+        answers = [json.loads(line) for line in done.stdout.splitlines() if line.startswith("{")]
+        self.assertEqual([a["id"] for a in answers], ["init", "stuck"], done.stdout)
+        self.assertEqual((answers[1]["ok"], answers[1].get("exit")), (False, 124), answers[1])
+        self.assertEqual(done.returncode, 124)
+
     def test_reset_releases_what_the_server_keeps_for_the_states_it_drops(self):
         # A client may turn the checker's memos on with `synthInstance.sharedScope` in its preambles. The checker
         # releases them after each request; the server never did, and they held the contexts and environments of states

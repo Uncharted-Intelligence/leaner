@@ -262,12 +262,16 @@ standard error; the server exits next. -/
 private def Watchdog.lastWords (w : Watchdog) (id : String) (ms late : Nat) : IO Unit := do
   let why := s!"tactic exceeded its {ms} ms deadline and did not stop within {late} ms; \
     the server exits with status {hardTimeoutExitCode}, and its proof states with it"
+  -- The answer first, each write on its own: a standard error with no reader made the first write fail, and the
+  -- client got no answer, only the end of the server's output (B562).
   try
-    w.err.putStrLn s!"[leaner] request {id}: {why}"
-    w.err.flush
     w.out.putStrLn (Json.mkObj [("id", Json.str id), ("ok", Json.bool false), ("error", Json.str why),
       ("exit", Json.num (JsonNumber.fromNat hardTimeoutExitCode.toNat))]).compress
     w.out.flush
+  catch _ => pure ()
+  try
+    w.err.putStrLn s!"[leaner] request {id}: {why}"
+    w.err.flush
   catch _ => pure ()
 
 /-- Poll until stopped. 20 ms granularity: fine against timeouts written in
