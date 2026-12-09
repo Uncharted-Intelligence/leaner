@@ -48,7 +48,10 @@ set. So too for the state that the imported libraries keep in references or
 mutexes of their own, such as the list of tactics that Mathlib's
 `#allow_unused_tactic` adds to, for Lean's own registries that code can add to after the imports,
 such as the linters of `addLinter` and the names of
-`registerInternalExceptionId`, for the search path that Lean finds modules
+`registerInternalExceptionId`, for Lean's public references that code can write
+directly and that what is checked later reads, such as the compiler that
+`native_decide` calls (`Lean.compileDeclsRef`), the deriving handlers and the
+hook that runs tactic blocks, for the search path that Lean finds modules
 through (`Lean.searchPathRef`) and for the generator that `IO.rand` draws from:
 each request's header begins with what the imports left there, as `lean FILE`
 begins, and its candidate with what its header left. What a request leaves

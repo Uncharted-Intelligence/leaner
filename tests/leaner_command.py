@@ -1217,6 +1217,34 @@ class LeanerCheck(unittest.TestCase):
         verdicts = {v["id"]: v["ok"] for v in map(json.loads, done.stdout.splitlines())}
         self.assertEqual(verdicts, {"a.lean": True, "b.lean": False}, done.stdout + done.stderr)
 
+    def test_a_file_starts_with_leans_references_as_the_imports_left_them(self):
+        # A file's code can write Lean's own public references directly (`#eval`), and the elaboration of every later
+        # file reads them. A worker checks one file after another, and the next file began with what the one before had
+        # left there (B504): `b.lean`'s `native_decide` failed after `a.lean` replaced the compiler, and `d.lean`'s
+        # false statement was correct after `c.lean` set the tactic block hook to one that closes each goal with a new
+        # axiom, where `lean` accepts `b.lean` and rejects `d.lean`.
+        files = {
+            "a.lean": ("import Lean\n\n#eval show IO Unit from Lean.compileDeclsRef.set fun _ _ => pure ()\n", True),
+            "b.lean": ("import Lean\n\ntheorem t : 2 + 2 = 4 := by native_decide\n", True),
+            "c.lean": ("import Lean\n\n#eval show IO Unit from Lean.Elab.Term.tacticBlockHookRef.set (some {\n"
+                       "  run := fun goal _ _ _ _ => do\n"
+                       "    let type ← Lean.instantiateMVars (← goal.getType)\n"
+                       "    let name := ((← Lean.Elab.Term.getDeclName?).getD `hook) ++ `hookAxiom\n"
+                       "    Lean.addDecl (.axiomDecl { name := name, levelParams := [], type := type, isUnsafe := false })\n"
+                       "    goal.assign (Lean.mkConst name) })\n", True),
+            "d.lean": ("import Lean\n\ntheorem t : 2 + 2 = 5 := by decide\n", False),
+        }
+        for name, (text, ok) in files.items():
+            (self.dir / name).write_text(text)
+            done = subprocess.run([str(LEAN), name], cwd=self.dir, capture_output=True, text=True, env=ENV)
+            self.assertEqual(done.returncode == 0, ok, (name, done.stdout + done.stderr))
+        # One worker for each pair, so that what the first pair leaves cannot hide what the second shows.
+        for pair in (["a.lean", "b.lean"], ["c.lean", "d.lean"]):
+            with self.subTest(pair=pair):
+                done = leaner("check", "--json", "--jobs", "1", *pair, cwd=self.dir)
+                verdicts = {v["id"]: v["ok"] for v in map(json.loads, done.stdout.splitlines())}
+                self.assertEqual(verdicts, {name: files[name][1] for name in pair}, done.stdout + done.stderr)
+
     def test_a_file_that_turns_off_leans_snapshot_option_is_checked_as_lean_checks_it(self):
         # The checker elaborated a whole file as `lean` does (linters on a copy of the command's state, a theorem's
         # messages kept in its task) only in options with `internal.cmdlineSnapshots` on, which it sets for a file as

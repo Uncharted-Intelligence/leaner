@@ -83,11 +83,12 @@ named directly or through an `abbrev` (B487), in a module outside `Init`, `Std`,
 keeps a file's own state (`#allow_unused_tactic`, the `linter.minImports` linter, whether `linter.style.header` found
 the file imported in its library's root, the index of imported lemmas that `rw??` builds and extends as it searches)
 and the hooks of its tactics (`ring_nf`'s cleanup, `linarith`'s preprocessing), Lean's
-own registries that code can add to after the imports (`leanRegistries`) and its settings that `lean` sets once, as it
-starts (`leanSettings`). A process that checks one file or request after another keeps what each leaves in them, where
-`lean` begins every file with the values that the imports left. Each is listed with that value, recorded by the first
-`resetLibraryRefs`. A value is held as a `Nat`, a type whose values may be scalars, and is only put back or compared by
-its address, never read. -/
+own registries that code can add to after the imports (`leanRegistries`), its settings that `lean` sets once, as it
+starts (`leanSettings`), and its other public references that what is elaborated later reads, which code can write
+directly (`leanPublicRefs`). A process that checks one file or request after another keeps what each leaves in them,
+where `lean` begins every file with the values that the imports left. Each is listed with that value, recorded by the
+first `resetLibraryRefs`. A value is held as a `Nat`, a type whose values may be scalars, and is only put back or
+compared by its address, never read. -/
 private builtin_initialize libraryRefs : IO.Ref (Option (Array (IO.Ref Nat × Nat))) ← IO.mkRef none
 
 /-- Lean's own registries that a file's or a request's code can add to after the imports, because the function that
@@ -116,6 +117,29 @@ the generator that `IO.rand` draws from (`IO.setRandSeed`), which `lean` seeds a
 that `importedLibraryRefs` leaves out with the others of Lean's modules (B478). -/
 private def leanSettings : Array Name :=
   #[`Lean.searchPathRef, `IO.stdGenRef]
+
+/-- Lean's other public references that the elaboration of a later file or request reads, and that a file's or a
+request's own code can write directly (`#eval Lean.compileDeclsRef.set …`, allowed outside `--strict`), whether or not
+the function that adds to one refuses to run outside initialization (B504): the compiler that definitions, `#eval` and
+`native_decide` call, the deriving handlers and the classes `deriving` accepts, the scoped extensions that `open`,
+`namespace` and `section` activate, the maps from attribute names to `simp`, simproc, label, `sym_simp` and `grind`
+sets, the declarations of the builtin simprocs and `cbv` simprocs and `grind`'s builtin propagators, the parser,
+formatter and parenthesizer aliases that `syntax` reads, the inherited trace options, the hooks that run tactic and
+`case` blocks (which Leaner's parallel blocks set before the first `resetLibraryRefs`), and whether the search tactics'
+import trees serve many requests (set as `lean --turbo` starts). Those that Lean reads only when it makes an
+environment from the imports (the attribute map, the pretty printers, the category parser, the reserved-name
+predicates, the builtin simprocs and `cbv` simprocs themselves) are not listed: what code writes there after the
+imports reaches nothing checked later. -/
+private def leanPublicRefs : Array Name :=
+  #[`Lean.compileDeclsRef, `Lean.Elab.derivingHandlersRef, `Lean.Elab.Term.derivableRef, `Lean.scopedEnvExtensionsRef,
+    `Lean.Meta.simpExtensionMapRef, `Lean.Meta.Simp.simprocExtensionMapRef, `Lean.labelExtensionMapRef,
+    `Lean.Meta.Sym.Simp.symSimpExtensionMapRef, `Lean.Meta.Grind.extensionMapRef,
+    `Lean.Meta.Simp.builtinSimprocDeclsRef, `Lean.Meta.Tactic.Cbv.builtinCbvSimprocDeclsRef,
+    `Lean.Meta.Grind.builtinPropagatorsRef, `Lean.Parser.parserAliasesRef, `Lean.Parser.parserAlias2kindRef,
+    `Lean.Parser.parserAliases2infoRef, `Lean.PrettyPrinter.Formatter.formatterAliasesRef,
+    `Lean.PrettyPrinter.Parenthesizer.parenthesizerAliasesRef, `Lean.inheritedTraceOptions,
+    `Lean.Elab.Term.tacticBlockHookRef, `Lean.Elab.Tactic.caseBlockHookRef,
+    `Lean.Meta.LazyDiscrTree.sharedImportTreesRef]
 
 /-- `type` with the reducible definitions at its head unfolded, at most `fuel` of them, so that the type of an
 `initialize` that names a reference or a mutex through an `abbrev` is seen as one, as Lean's own `IO.Ref`, an `abbrev`
@@ -179,7 +203,11 @@ private unsafe def importedLibraryRefsUnsafe (env : Environment) : IO (Array (IO
           else pure none
         if let some ref := ref? then
           refs := refs.push (ref, ← ref.get)
-  for decl in leanRegistries ++ leanSettings do
+  for decl in leanRegistries ++ leanSettings ++ leanPublicRefs do
+    -- Only a reference is read as one, on every supported Lean.
+    let some ci := env'.find? decl | continue
+    let type := unfoldReducibleHead env' ci.type 8
+    unless type.isAppOf ``IO.Ref || type.isAppOf ``ST.Ref do continue
     if let .ok ref := env.evalConst (checkMeta := false) (IO.Ref Nat) {} decl then
       refs := refs.push (ref, ← ref.get)
   return refs

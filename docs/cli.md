@@ -86,7 +86,9 @@ These things still differ from `lean`:
 - A process checks the files given to it one after another. Each file starts as
   `lean FILE` starts, with the linters that its imports register, with Lean's
   own registries that code can add to after the imports as the imports left them
-  (the names of `registerInternalExceptionId`, for one), with the search path
+  (the names of `registerInternalExceptionId`, for one), with Lean's public
+  references that code can write directly as the imports left them (the
+  compiler that `native_decide` calls, for one), with the search path
   that `lean` starts with, with the state that the process's random generator
   (`IO.rand`) started with, and with the values that the imported libraries'
   `initialize` references and mutexes held once the imports were loaded,

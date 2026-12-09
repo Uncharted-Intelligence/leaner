@@ -484,6 +484,44 @@ class CandidateStreams(unittest.TestCase):
                 self.assertIn("the flag is not set", answers["plain"].get("error") or "", answers)
                 self.assertTrue(answers["sets"].get("proved"), answers)
 
+    def test_each_request_begins_with_leans_references_as_the_imports_left_them(self):
+        # A request's code can write Lean's own public references directly (`#eval`, allowed outside `--strict`), and
+        # the elaboration of every later request reads them: the next request on that worker began with what the one
+        # before left there (B504), where each `lean FILE` begins with what the imports left. With the compiler
+        # replaced, `native_decide` failed; with `Repr`'s deriving handler erased, `deriving Repr` failed; with the
+        # scoped extensions forgotten, `open Classical` gave no `Decidable` instance; and with the tactic block hook
+        # set to one that closes each goal with a new axiom, a false statement was accepted.
+        hook = ("#eval show IO Unit from Lean.Elab.Term.tacticBlockHookRef.set (some { run := fun goal _ _ _ _ => do\n"
+                "  let type ← Lean.instantiateMVars (← goal.getType)\n"
+                "  let name := ((← Lean.Elab.Term.getDeclName?).getD `hook) ++ `hookAxiom\n"
+                "  Lean.addDecl (.axiomDecl { name := name, levelParams := [], type := type, isUnsafe := false })\n"
+                "  goal.assign (Lean.mkConst name) })")
+        cases = {
+            "compiler": ("#eval show IO Unit from Lean.compileDeclsRef.set fun _ _ => pure ()",
+                         dict(cmd="theorem t : 2 + 2 = 4 := by\n  native_decide", statement="2 + 2 = 4"), True),
+            "deriving": ("#eval show IO Unit from Lean.Elab.derivingHandlersRef.modify (·.erase ``Repr)",
+                         dict(cmd="structure P where\n  x : Nat\nderiving Repr\n\ntheorem t : True := trivial",
+                              statement="True"), True),
+            "scoped": ("#eval show IO Unit from Lean.scopedEnvExtensionsRef.set #[]",
+                       dict(header="open Classical",
+                            cmd=("theorem t (p : Prop) : decide p = true ∨ decide p = false := by\n"
+                                 "  cases decide p <;> simp"),
+                            statement="∀ (p : Prop), decide p = true ∨ decide p = false"), True),
+            "hook": (hook, dict(cmd="theorem t : 2 + 2 = 5 := by\n  decide", statement="2 + 2 = 5"), False),
+        }
+        for name, (header, after, ok) in cases.items():
+            rows = [dict(id="sets", header=header, cmd="theorem t : True := trivial", target="t", statement="True"),
+                    dict(id="after", target="t", **after)]
+            for mode in (["pool"], ["pool", "--stream"], ["inline"]):
+                with self.subTest(name=name, mode=mode), \
+                        tempfile.TemporaryDirectory(prefix="leaner-streams-") as scratch:
+                    done = subprocess.run([LEAN, "-j2", "--turbo", "--mode", *mode, "--jobs", "1",
+                                           "--scratch", scratch, "--imports", "Lean"],
+                                          input="".join(json.dumps(r) + "\n" for r in rows),
+                                          capture_output=True, text=True, env=ENV, timeout=120)
+                    verdicts = {r["id"]: r["ok"] for r in map(json.loads, done.stdout.splitlines())}
+                    self.assertEqual(verdicts, {"sets": True, "after": ok}, done.stdout + done.stderr[-2000:])
+
     def test_a_log_nobody_reads_costs_nothing(self):
         # The reader of the engine's standard error went away. A candidate that printed was refused for it,
         # the lane that had to say a worker died never put the spare in its place, and the pool ended with
