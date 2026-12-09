@@ -2055,6 +2055,25 @@ class SpeedFeatures(unittest.TestCase):
         self.assertIn("worker died", " ".join(got["loud"]["errors"]), got["loud"])
         self.assertIn(" ended: its request left a task running; spare ", log[-20000:])
 
+    def test_a_check_that_ends_in_time_keeps_its_verdict_when_it_leaves_a_task(self):
+        # A worker waits up to 100 ms for the tasks a request left before it says whether it ends (B154). It waited
+        # with the request's alarm (`--timeout`) still armed, so a check that ended within its time and left a task was
+        # killed in the wait, and answered `worker died (crash, timeout, or memory limit)` (B537). Here the request arms
+        # a one-second alarm of its own, ends its check about 60 ms before it fires, and leaves a task.
+        row = dict(id="edge", statement="True", target="t", cmd=(
+            "#eval show IO Unit from do\n  Lean.Turbo.Engine.setLimits 0 1\n  IO.sleep 940\n"
+            "  let _ ← IO.asTask (prio := .dedicated) (IO.sleep 3000)\n  pure ()\n\n"
+            "theorem t : True := trivial\n"))
+        with tempfile.TemporaryDirectory(prefix="leaner-batch-") as scratch:
+            done = subprocess.run([LEAN, "-j2", "--turbo", "--imports", "Lean.Turbo.Engine.Ffi", "--mode", "pool",
+                                   "--mt-workers", "--jobs", "1", "--spares", "1", "--timeout", "30",
+                                   "--scratch", scratch],
+                                  input=json.dumps(row) + "\n", text=True, capture_output=True, timeout=60,
+                                  env=dict(os.environ, LEAN_NUM_THREADS="2"))
+        got = [json.loads(line) for line in done.stdout.splitlines()]
+        self.assertEqual([(r["id"], r["ok"]) for r in got], [("edge", True)], done.stdout + done.stderr[-3000:])
+        self.assertIn(" ended: its request left a task running; spare ", done.stderr)
+
     def test_an_acceptance_with_no_time_to_elaborate_again_is_undecided(self):
         # An elaboration accepted after overflowing a limit only through recorded charges is made again doing the work
         # (see the tests above), within the request's deadline; with too little time left it was refused as a

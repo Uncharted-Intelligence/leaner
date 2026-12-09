@@ -929,6 +929,9 @@ partial def workerLoop (cfg : Config) (warm : Command.State) (reqs : Array Req)
         -- The worker's word that it ends after this answer, which the pool drops too (B154), given only when a spare
         -- can take its place: once crashes have used the spares up, it goes on with what the request left, as it
         -- did before, and does not leave the requests after it to nobody (B532).
+        -- The alarm is disarmed first: the wait for what the request left is the pool's, not the check's, and a check
+        -- that ended within `--timeout` was killed in it, its verdict lost (B537).
+        if cfg.timeoutS > 0 && mayRetire then setLimits 0 0
         let retire ← if !mayRetire then pure false else do
           if !(← tasksLeft) then pure false else
             let n ← sparesGet
