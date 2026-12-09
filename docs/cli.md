@@ -168,7 +168,7 @@ list's path as you gave it, as in `proofs/a.jsonl:swap`.
 | `--jobs N` | the number of hardware threads | how many proofs are checked at a time (`check`, `serve`) |
 | `--timeout S` | 60 | the seconds a proof may take; a proof that takes longer is wrong (`check`, `serve`; in `tactics`, a tactic step) |
 | `--deadline-ms N` | `timeout * 1000` | cooperative wall-clock limit per proof in milliseconds, unless the proof gives its own `deadline_ms`; a proof past it is wrong (`check`, `serve`) |
-| `--spares N` | `max(2, jobs / 2)` | replacement workers on crash or hard timeout (`check`, `serve`); once they are used up, a worker that dies is not replaced: the proofs it held are not checked, and the other workers check the rest |
+| `--spares N` | `max(2, jobs / 2)` | replacement workers on crash or hard timeout (`check`, `serve`); `check` gives `N` to each set of imports, which a process of its own loads, `jobs` being the files of that set it checks at once; once they are used up, a worker that dies is not replaced: the proofs it held are not checked, and the other workers check the rest |
 | `--strict` | off | accept only proofs that depend on Lean's three standard axioms and only state and prove theorems: `sorry`, `native_decide`, `#eval`, `run_tac`, `set_option`, search tactics such as `exact?`, and commands other than `theorem`, `lemma`, `example`, `def`, `abbrev`, `open`, `namespace`, `section`, `variable` and `universe` are refused ([the strict policy](checking.md#the-strict-policy)) |
 | `--stop-at-first-error` | off | stop checking a proof on its first error (`check`, `serve`) |
 | `--block-helpers N` | 0 | fork up to `N` helpers for long proofs' `have`/`calc` blocks (`check`, `serve`) |
