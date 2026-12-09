@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import select
 import shutil
+import signal
 import struct
 import subprocess
 import tempfile
@@ -2073,6 +2074,130 @@ class SpeedFeatures(unittest.TestCase):
         got = [json.loads(line) for line in done.stdout.splitlines()]
         self.assertEqual([(r["id"], r["ok"]) for r in got], [("edge", True)], done.stdout + done.stderr[-3000:])
         self.assertIn(" ended: its request left a task running; spare ", done.stderr)
+
+    def test_a_request_is_not_blamed_for_a_spare_that_died_before_it_was_needed(self):
+        # A lane drove the spare it took without knowing whether it was alive. One that died while it waited, killed
+        # from outside (by Linux's OOM killer, say), failed the first request sent to it, which was answered `worker
+        # died (crash, timeout, or memory limit)` as if it had killed it (B538). Here `who` writes its worker's pid and
+        # sleeps while the test kills the pool's other process, the idle spare; `boom` then ends the worker. With one
+        # spare, and with two, of which the second is forked by the first when it takes over, no spare is left alive:
+        # the good requests are not checked, and none is blamed.
+        with tempfile.TemporaryDirectory(prefix="leaner-batch-") as scratch, \
+                tempfile.TemporaryDirectory(prefix="leaner-pid-") as directory:
+            for spares in ("1", "2"):
+                pidfile = Path(directory) / f"who-{spares}"
+                rows = [dict(id="who", statement="True", target="t0", cmd=(
+                            "#eval show IO Unit from do\n"
+                            f"  IO.FS.writeFile \"{pidfile}\" (toString (← IO.Process.getPID))\n"
+                            "  IO.sleep 3000\n\ntheorem t0 : True := trivial\n")),
+                        dict(id="boom", statement="True", target="t1",
+                             cmd="#eval (IO.Process.exit 1 : IO Unit)\n\ntheorem t1 : True := trivial\n")]
+                rows += [dict(id=f"g{i}", statement=f"({i} : Nat) = {i}", target=f"g{i}",
+                              cmd=f"theorem g{i} : ({i} : Nat) = {i} := rfl\n") for i in (1, 2, 3)]
+                proc = subprocess.Popen([LEAN, "-j2", "--turbo", "--imports", "Init", "--mode", "pool", "--mt-workers",
+                                         "--jobs", "1", "--spares", spares, "--window", "1", "--no-affinity",
+                                         "--scratch", scratch],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                        text=True, env=dict(os.environ, LEAN_NUM_THREADS="2"))
+                proc.stdin.write("".join(json.dumps(r) + "\n" for r in rows))
+                proc.stdin.close()
+                killed = 0
+                deadline = time.monotonic() + 20
+                while time.monotonic() < deadline:
+                    text = pidfile.read_text().strip() if pidfile.exists() else ""
+                    if text:
+                        table = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True).stdout
+                        children = {}
+                        for line in table.splitlines():
+                            pid, ppid = map(int, line.split())
+                            children.setdefault(ppid, []).append(pid)
+                        todo = list(children.get(proc.pid, []))
+                        while todo:
+                            pid = todo.pop()
+                            todo += children.get(pid, [])
+                            if pid != int(text):
+                                os.kill(pid, signal.SIGKILL)
+                                killed += 1
+                        break
+                    time.sleep(0.05)
+                out, err = proc.communicate(timeout=60)
+                self.assertEqual(killed, 1, (spares, err))
+                got = {r["id"]: r for r in map(json.loads, out.splitlines())}
+                self.assertTrue(got["who"]["ok"], (spares, got, err))
+                self.assertIn("worker died", " ".join(got["boom"]["errors"]), (spares, got))
+                for i in (1, 2, 3):
+                    r = got[f"g{i}"]
+                    self.assertNotIn("crash, timeout, or memory limit", " ".join(r["errors"]), (spares, r, err))
+                    self.assertEqual((r["ok"], r.get("checked")), (False, False), (spares, r, err))
+                self.assertIn("[leaner] spare 1 had ended before it was needed", err, spares)
+
+    def test_a_lane_passes_over_a_spare_that_died_before_it_was_needed(self):
+        # With two spares waiting, a lane that takes one that died (B538) takes the other: no request is blamed, and
+        # every request is checked. `hold` and `boom` start, one on each worker, and wait for the test, which kills spare
+        # 2, the first a lane takes (the process that holds the pool's fifo w2.req), and lets them go: `boom` ends its
+        # worker, and its lane takes spare 2 while `hold` keeps the other lane a second longer, so the good requests are
+        # still queued. The batch's plan deals the two heaviest, `hold` and `boom`, one to each lane.
+        def holds(pid, name):
+            fds = Path(f"/proc/{pid}/fd")
+            if fds.is_dir():
+                names = []
+                for fd in fds.iterdir():
+                    try:
+                        names.append(os.readlink(fd))
+                    except OSError:
+                        pass
+                return any(n.endswith(name) for n in names)
+            return name in subprocess.run(["lsof", "-p", str(pid), "-Fn"], capture_output=True, text=True).stdout
+        if not Path("/proc/self/fd").is_dir() and shutil.which("lsof") is None:
+            self.skipTest("neither /proc nor lsof shows which process holds a fifo")
+        pad = "-- " + "z" * 4000 + "\n"
+        with tempfile.TemporaryDirectory(prefix="leaner-batch-") as scratch, \
+                tempfile.TemporaryDirectory(prefix="leaner-go-") as directory:
+            go = Path(directory) / "go"
+            def waiting(rid, then):
+                started = Path(directory) / rid
+                return dict(id=rid, statement="True", target="t", cmd=pad + (
+                    "#eval show IO Unit from do\n"
+                    f"  IO.FS.writeFile \"{started}\" \"\"\n"
+                    f"  while !(← System.FilePath.pathExists \"{go}\") do IO.sleep 20\n"
+                    f"  {then}\n\ntheorem t : True := trivial\n"))
+            rows = [waiting("hold", "IO.sleep 1000"), waiting("boom", "IO.Process.exit 1")]
+            rows += [dict(id=f"g{i}", statement=f"({i} : Nat) = {i}", target=f"g{i}",
+                          cmd=f"theorem g{i} : ({i} : Nat) = {i} := rfl\n") for i in range(1, 9)]
+            proc = subprocess.Popen([LEAN, "-j2", "--turbo", "--imports", "Init", "--mode", "pool", "--mt-workers",
+                                     "--jobs", "2", "--spares", "2", "--window", "1", "--no-affinity",
+                                     "--scratch", scratch],
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                    env=dict(os.environ, LEAN_NUM_THREADS="2"))
+            proc.stdin.write("".join(json.dumps(r) + "\n" for r in rows))
+            proc.stdin.close()
+            killed = []
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                if (Path(directory) / "hold").exists() and (Path(directory) / "boom").exists():
+                    table = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True).stdout
+                    children = {}
+                    for line in table.splitlines():
+                        pid, ppid = map(int, line.split())
+                        children.setdefault(ppid, []).append(pid)
+                    todo = list(children.get(proc.pid, []))
+                    while todo:
+                        pid = todo.pop()
+                        todo += children.get(pid, [])
+                        if holds(pid, "/w2.req"):
+                            os.kill(pid, signal.SIGKILL)
+                            killed.append(pid)
+                    break
+                time.sleep(0.02)
+            go.write_text("")
+            out, err = proc.communicate(timeout=60)
+        self.assertEqual(len(killed), 1, err)
+        got = {r["id"]: r for r in map(json.loads, out.splitlines())}
+        self.assertEqual({k: v["ok"] for k, v in got.items() if k != "boom"},
+                         {"hold": True, **{f"g{i}": True for i in range(1, 9)}}, out + err)
+        self.assertIn("worker died", " ".join(got["boom"]["errors"]), got["boom"])
+        self.assertIn("[leaner] spare 2 had ended before it was needed; another takes its place", err)
+        self.assertIn("; spare 3 takes over", err)
 
     def test_an_acceptance_with_no_time_to_elaborate_again_is_undecided(self):
         # An elaboration accepted after overflowing a limit only through recorded charges is made again doing the work

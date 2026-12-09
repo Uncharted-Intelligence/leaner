@@ -849,7 +849,8 @@ def retiringAnswer (resp : String) : Bool :=
 /-- The loop a forked worker runs: read a request, check it, write the result. A spare that is taken over
 first reads `#spawn JSON`: having run no task yet, it forks the next spare as safely as the parent
 forked it, answers `spawned PID` and only then takes requests; the child becomes the worker on those fifos.
-`#spawn` is read only before the first request: a line that comes after one is a request. -/
+Or it reads `#alive`, the pool's look at whether it still runs, and answers `alive` (B538).
+`#spawn` and `#alive` are read only before the first request: a line that comes after one is a request. -/
 partial def workerLoop (cfg : Config) (warm : Command.State) (reqs : Array Req)
     (reqPath resPath : String) (cpu : Option UInt32) : IO Unit := do
   if cfg.singleThreaded then setSingleThreaded true
@@ -882,6 +883,10 @@ partial def workerLoop (cfg : Config) (warm : Command.State) (reqs : Array Req)
     if line.isEmpty then break          -- parent closed the pipe: shut down
     let t := line.trimAscii.toString
     if t.isEmpty then continue
+    if !served && t == "#alive" then
+      hOut.putStr "alive\n"
+      hOut.flush
+      continue
     if let some rest := if served then none else t.dropPrefix? "#spawn " then
       let pid ← forkProcess
       if pid == 0 then
@@ -1853,20 +1858,36 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
           return taken
         IO.sleep 5
       return none
-    -- Forks spare `j`, claimed when spare `wi'` was taken, from `wi'`; the claim ends either way.
-    let replenish : Nat → Option Nat → IO Unit := fun wi' j? => do
-      let some j := j? | return
-      if let some (hw, hr) := (← hsRef.get)[wi']? then
-        let cpu := if cpus.isEmpty then none else some cpus[j % cpus.size]!
-        -- A spare that died meanwhile fails the write or answers nothing: no replacement, not a dead lane.
-        match ← (try forkSpareFrom cfg hw hr j cpu catch _ => pure none) with
-        | some (hw', hr', pid) =>
-          hsRef.modify (·.insert j (hw', hr'))
-          pidsRef.modify (·.insert j pid)
-          freeRef.atomically (modify (· ++ [j]) : Lean.Turbo.Engine.AtomicT (List Nat) IO Unit)
-        | none => IO.eprintln s!"[leaner] spare {wi'} could not fork a replacement"
-      demandRef.atomically (modify (fun (j, left, busy) => (j, left, busy - 1)) : Lean.Turbo.Engine.AtomicT (Nat × Nat × Nat) IO Unit)
+    -- Whether spare `wi'` answers `#alive`: one that died while it waited, killed from outside, fails the write or
+    -- answers nothing (B538).
+    let answers : Nat → IO Bool := fun wi' => do
+      let some (hw, hr) := (← hsRef.get)[wi']? | return false
+      try
+        hw.putStr "#alive\n"
+        hw.flush
+        return (← hr.getLine).trimAscii.toString == "alive"
+      catch _ => return false
+    -- Forks spare `j`, claimed when spare `wi'` was taken, from `wi'`. The claim ends either way, and a fork that did
+    -- not happen gives its unit back to the budget. Says whether `wi'` is alive, which a fork it made shows and
+    -- `answers` tells otherwise, and whether a claimed fork failed (B538).
+    let replenish : Nat → Option Nat → IO (Bool × Bool) := fun wi' j? => do
+      let some j := j? | return (← answers wi', false)
+      let forked ← match (← hsRef.get)[wi']? with
+        | none => pure false
+        | some (hw, hr) => do
+          let cpu := if cpus.isEmpty then none else some cpus[j % cpus.size]!
+          match ← (try forkSpareFrom cfg hw hr j cpu catch _ => pure none) with
+          | some (hw', hr', pid) =>
+            hsRef.modify (·.insert j (hw', hr'))
+            pidsRef.modify (·.insert j pid)
+            freeRef.atomically (modify (· ++ [j]) : Lean.Turbo.Engine.AtomicT (List Nat) IO Unit)
+            pure true
+          | none => pure false
+      demandRef.atomically (modify (fun (j, left, busy) => (j, if forked then left else left + 1, busy - 1))
+        : Lean.Turbo.Engine.AtomicT (Nat × Nat × Nat) IO Unit)
       publishSpares
+      if forked then return (true, false)
+      return (← answers wi', true)
 
     -- A verdict's bookkeeping: the stream cache, the duplicates waiting on it, and the done set.
     -- `print`: whether the request's own line is written; a race member's is not. `conclusive`:
@@ -2264,12 +2285,26 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
           if !died then break
           -- Not a crash: `takeSpare` gives the spare back to the budget before it claims the next one's fork, so
           -- files that leave tasks running do not use up the spares that crashes need (B154).
-          match ← takeSpare retired with
-          | some (wi', j?) =>
-            -- The fork it claimed and the requests first, the log line last: a line can wait on a full pipe, or fail
+          let mut taken ← takeSpare retired
+          -- A spare that died while it waited is passed over for the next free one: the first request sent to it was
+          -- blamed for its death (B538).
+          let mut dead := #[]
+          let mut forkFailed := false
+          repeat
+            let some (wi', j?) := taken | break
+            let (alive, failed) ← replenish wi' j?
+            if alive then
+              forkFailed := failed
+              break
+            dead := dead.push wi'
+            taken ← takeSpare false
+          match taken with
+          | some (wi', _) =>
+            -- The fork it claimed and the requests first, the log lines last: a line can wait on a full pipe, or fail
             -- on a closed one, and the other lanes wait for the fork (B533).
-            replenish wi' j?
             requeue orphaned
+            for d in dead do IO.eprintln s!"[leaner] spare {d} had ended before it was needed; another takes its place"
+            if forkFailed then IO.eprintln s!"[leaner] spare {wi'} could not fork a replacement"
             if retired then
               IO.eprintln s!"[leaner] worker {wi} ended: its request left a task running; spare {wi'} takes over, \
                 {orphaned.size} requests requeued"
@@ -2277,6 +2312,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
               IO.eprintln s!"[leaner] worker {wi} died; spare {wi'} takes over, {orphaned.size} requests requeued"
             wi := wi'
           | none =>
+            for d in dead do IO.eprintln s!"[leaner] spare {d} had ended before it was needed"
             if retired then
               -- No request failed: what it was sent goes to the other workers.
               IO.eprintln s!"[leaner] worker {wi} ended: its request left a task running, and no spare was left; \
