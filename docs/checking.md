@@ -437,7 +437,11 @@ code on one thread per hardware thread, as `lean` gives a file
 (`LEAN_NUM_THREADS` sets another number; `lean` does not read it), and libuv's
 loop on its own thread, as in `lean`, unless `--strict` is given. What a file
 leaves running on the loop, such as a timer, a socket or a signal watcher, stays
-with the worker for the files it checks next, as its tasks do. A signal watcher
+with the worker for the files it checks next, as its tasks do. What they write
+after the next file has begun, the libraries' references and Lean's registries
+included, that file finds, where `lean` ends them with the file's process; so
+does the next request of a pool's worker with `--mt-workers`. `--strict`
+refuses a file's or a candidate's code that starts them. A signal watcher
 takes its signal over while it watches, and one for
 `SIGUSR1`, `SIGALRM` or `SIGXCPU`, the signals by which a worker is canceled and
 held to `--timeout`, keeps them from stopping the check; the worker takes them
