@@ -9,6 +9,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 
@@ -2011,6 +2012,48 @@ class SpeedFeatures(unittest.TestCase):
         got = {r["id"]: r["ok"] for r in map(json.loads, done.stdout.splitlines())}
         self.assertEqual(got, {"a1": True, "a2": True, "late": True}, done.stdout + done.stderr[-3000:])
         self.assertEqual(done.stderr.count(" ended: its request left a task running; spare "), 2, done.stderr)
+
+    def test_a_lane_whose_worker_dies_while_another_takes_the_last_spare_waits_for_its_replacement(self):
+        # A lane took a spare, logged it, then claimed the fork of the spare that replaces it. A lane whose worker died in
+        # between found no free spare and no fork under way, gave up although the budget had room, and answered the
+        # requests its worker held `worker died and no spare was available` (B533). Here lane 0's worker blocks writing to
+        # the pool's standard error, which the test reads only after 10 s, until its alarm (`--timeout 6`) ends it, with
+        # three requests sent to it behind (`--window 4`, while at least 8 are queued). Lane 1's worker ends at about 2 s
+        # after a request that leaves a task running (B154), and its lane takes the only spare; it then blocked on writing
+        # that to the full standard error before it claimed the replacement. The batch's plan deals the heaviest request,
+        # `loud`, to lane 0, the next, `left`, to lane 1, and the others in turn.
+        pad = "-- " + "z" * 4000 + "\n"
+        def row(rid, n, cmd, extra=0):
+            return dict(id=rid, statement=f"({n} : Nat) = {n}", target=f"t{n}",
+                        cmd=pad + "-- " + "w" * extra + "\n" + cmd + f"\ntheorem t{n} : ({n} : Nat) = {n} := rfl\n")
+        loud = row("loud", 0, "#eval show IO Unit from do\n  let h ← IO.FS.Handle.mk \"/dev/fd/2\" .append\n"
+                   "  for _ in [0:64] do h.putStr (\"\".pushn 'x' 65536)\n", extra=3000)
+        left = row("left", 1, "#eval show IO Unit from do\n  IO.sleep 2000\n"
+                   "  let _ ← IO.asTask (prio := .dedicated) (IO.sleep 20000)\n  pure ()\n", extra=1500)
+        goods = [row(f"g{i}", i + 2, "") for i in range(24)]
+        with tempfile.TemporaryDirectory(prefix="leaner-batch-") as scratch:
+            proc = subprocess.Popen([LEAN, "-j2", "--turbo", "--imports", "Init", "--mode", "pool", "--mt-workers",
+                                     "--jobs", "2", "--spares", "1", "--timeout", "6", "--window", "4",
+                                     "--scratch", scratch],
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                    env=dict(os.environ, LEAN_NUM_THREADS="2"))
+            err = []
+            def drain():
+                time.sleep(10)
+                err.append(proc.stderr.read())
+            reader = threading.Thread(target=drain)
+            reader.start()
+            proc.stdin.write("".join(json.dumps(r) + "\n" for r in [loud, left] + goods))
+            proc.stdin.close()
+            out = proc.stdout.read()
+            proc.wait(timeout=60)
+            reader.join(timeout=60)
+        log = "".join(err)
+        got = {r["id"]: r for r in map(json.loads, out.splitlines())}
+        self.assertEqual({k: v["ok"] for k, v in got.items() if k != "loud"},
+                         {"left": True, **{f"g{i}": True for i in range(24)}}, out + log[-3000:])
+        self.assertIn("worker died", " ".join(got["loud"]["errors"]), got["loud"])
+        self.assertIn(" ended: its request left a task running; spare ", log[-20000:])
 
     def test_an_acceptance_with_no_time_to_elaborate_again_is_undecided(self):
         # An elaboration accepted after overflowing a limit only through recorded charges is made again doing the work

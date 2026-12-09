@@ -1816,36 +1816,52 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
       let free ← freeRef.atomically (do return (← get).length : Lean.Turbo.Engine.AtomicT (List Nat) IO Nat)
       let busy ← demandRef.atomically (do return (← get).2.2 : Lean.Turbo.Engine.AtomicT (Nat × Nat × Nat) IO Nat)
       sparesSet (free + busy).toUInt32
-    let takeSpare : IO (Option Nat) := do
+    -- Takes a free spare and, in the same step, claims the fork of the spare that replaces it, after giving a
+    -- retiring worker's spare back to the budget (B154): a lane that finds no free spare meanwhile sees that fork under
+    -- way and waits for it. Taken one after the other, such a lane gave up while the budget had room, and its worker's
+    -- requests went unchecked (B533). demandRef's lock is taken around freeRef's, an order no other code reverses.
+    let takeOne : Bool → IO (Option (Nat × Option Nat)) := fun retired =>
+      demandRef.atomically do
+        let w? ← (freeRef.atomically do
+            match ← get with
+            | []      => pure none
+            | w :: ws => set ws; pure (some w)
+          : IO (Option Nat))
+        let some w := w? | return none
+        let (j, left, busy) ← get
+        let left := if retired then left + 1 else left
+        if left == 0 then
+          set (j, left, busy)
+          return some (w, none)
+        set (j + 1, left - 1, busy + 1)
+        return some (w, some j)
+    -- A free spare and the index claimed for its replacement, if the budget has room; `none` when no spare is free and
+    -- none is being forked.
+    let takeSpare : Bool → IO (Option (Nat × Option Nat)) := fun retired => do
       repeat
-        let taken ← freeRef.atomically do
-          match ← get with
-          | []      => pure none
-          | w :: ws => set ws; pure (some w)
-        if taken.isSome then
+        if let some taken ← takeOne retired then
           publishSpares
-          return taken
+          return some taken
         let pending ← demandRef.atomically (do return (← get).2.2 > 0 : Lean.Turbo.Engine.AtomicT (Nat × Nat × Nat) IO Bool)
-        unless pending do return none
+        unless pending do
+          -- A fork that ended added its spare to the list before it stopped counting as under way: one more look.
+          let taken ← takeOne retired
+          if taken.isSome then publishSpares
+          return taken
         IO.sleep 5
       return none
-    let replenish : Nat → IO Unit := fun wi' => do
-      let claimIndex : Lean.Turbo.Engine.AtomicT (Nat × Nat × Nat) IO (Option Nat) := do
-        let (j, left, busy) ← get
-        if left == 0 then return none
-        set (j + 1, left - 1, busy + 1)
-        return some j
-      let some j ← demandRef.atomically claimIndex | return
-      publishSpares
-      let some (hw, hr) := (← hsRef.get)[wi']? | return
-      let cpu := if cpus.isEmpty then none else some cpus[j % cpus.size]!
-      -- A spare that died meanwhile fails the write or answers nothing: no replacement, not a dead lane.
-      match ← (try forkSpareFrom cfg hw hr j cpu catch _ => pure none) with
-      | some (hw', hr', pid) =>
-        hsRef.modify (·.insert j (hw', hr'))
-        pidsRef.modify (·.insert j pid)
-        freeRef.atomically (modify (· ++ [j]) : Lean.Turbo.Engine.AtomicT (List Nat) IO Unit)
-      | none => IO.eprintln s!"[leaner] spare {wi'} could not fork a replacement"
+    -- Forks spare `j`, claimed when spare `wi'` was taken, from `wi'`; the claim ends either way.
+    let replenish : Nat → Option Nat → IO Unit := fun wi' j? => do
+      let some j := j? | return
+      if let some (hw, hr) := (← hsRef.get)[wi']? then
+        let cpu := if cpus.isEmpty then none else some cpus[j % cpus.size]!
+        -- A spare that died meanwhile fails the write or answers nothing: no replacement, not a dead lane.
+        match ← (try forkSpareFrom cfg hw hr j cpu catch _ => pure none) with
+        | some (hw', hr', pid) =>
+          hsRef.modify (·.insert j (hw', hr'))
+          pidsRef.modify (·.insert j pid)
+          freeRef.atomically (modify (· ++ [j]) : Lean.Turbo.Engine.AtomicT (List Nat) IO Unit)
+        | none => IO.eprintln s!"[leaner] spare {wi'} could not fork a replacement"
       demandRef.atomically (modify (fun (j, left, busy) => (j, left, busy - 1)) : Lean.Turbo.Engine.AtomicT (Nat × Nat × Nat) IO Unit)
       publishSpares
 
@@ -2243,19 +2259,19 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
           laneWorker.modify (·.set! i wi)
           let (died, orphaned, retired) ← runLane i wi
           if !died then break
-          match ← takeSpare with
-          | some wi' =>
+          -- Not a crash: `takeSpare` gives the spare back to the budget before it claims the next one's fork, so
+          -- files that leave tasks running do not use up the spares that crashes need (B154).
+          match ← takeSpare retired with
+          | some (wi', j?) =>
+            -- The fork it claimed and the requests first, the log line last: a line can wait on a full pipe, or fail
+            -- on a closed one, and the other lanes wait for the fork (B533).
+            replenish wi' j?
+            requeue orphaned
             if retired then
-              -- Not a crash: the spare is given back to the budget before `replenish` forks the next one, so
-              -- files that leave tasks running do not use up the spares that crashes need (B154).
-              demandRef.atomically (modify (fun (j, left, busy) => (j, left + 1, busy))
-                : Lean.Turbo.Engine.AtomicT (Nat × Nat × Nat) IO Unit)
               IO.eprintln s!"[leaner] worker {wi} ended: its request left a task running; spare {wi'} takes over, \
                 {orphaned.size} requests requeued"
             else
               IO.eprintln s!"[leaner] worker {wi} died; spare {wi'} takes over, {orphaned.size} requests requeued"
-            requeue orphaned
-            replenish wi'
             wi := wi'
           | none =>
             if retired then
