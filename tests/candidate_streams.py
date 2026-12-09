@@ -532,6 +532,35 @@ class CandidateStreams(unittest.TestCase):
             answer = server.answer()
             self.assertTrue(answer.get("proved"), answer)
 
+    def test_each_request_begins_with_the_registries_of_docstrings_as_the_imports_left_them(self):
+        # Lean's registries of the code blocks of docstrings (and of their directives, commands and suggestions, of
+        # builtin docstrings and of Markdown renderers) take additions outside initialization too: a request whose
+        # docstring names a code block that no import registers was accepted after another request's header registered
+        # it (B512), where each `lean FILE` rejects it; so was the preamble of a proof in the tactic server.
+        registers = ("#eval show IO Unit from Lean.Doc.addBuiltinDocCodeBlock `leanerB512 `leanerB512 "
+                     "fun _ => pure (.para #[])")
+        docstring = "/--\nSome text.\n\n```leanerB512\nanything\n```\n-/\n"
+        rows = [dict(id="sets", header=registers, cmd="theorem t : True := trivial", target="t", statement="True"),
+                dict(id="after", header="set_option doc.verso true", cmd=docstring + "theorem t : True := trivial",
+                     target="t", statement="True")]
+        for mode in (["pool"], ["pool", "--stream"], ["inline"]):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory(prefix="leaner-streams-") as scratch:
+                done = subprocess.run([LEAN, "-j2", "--turbo", "--mode", *mode, "--jobs", "1",
+                                       "--scratch", scratch, "--imports", "Lean"],
+                                      input="".join(json.dumps(r) + "\n" for r in rows),
+                                      capture_output=True, text=True, env=ENV, timeout=120)
+                verdicts = {r["id"]: r["ok"] for r in map(json.loads, done.stdout.splitlines())}
+                self.assertEqual(verdicts, {"sets": True, "after": False}, done.stdout + done.stderr[-2000:])
+        with self.subTest(mode="tactic"):
+            server = Engine(self, "--mode", "tactic")
+            server.send(dict(id="sets", op="init", decl="theorem t : True := by", preamble=registers),
+                        dict(id="after", op="init", decl="theorem t : True := by",
+                             preamble="set_option doc.verso true\n\n" + docstring + "def leanerUses := 1"))
+            answers = {a["id"]: a for a in [server.answer() for _ in range(2)]}
+            self.assertTrue(answers["sets"].get("ok"), answers)
+            self.assertFalse(answers["after"].get("ok"), answers)
+            self.assertIn("leanerB512", answers["after"].get("error", ""), answers)
+
     def test_a_log_nobody_reads_costs_nothing(self):
         # The reader of the engine's standard error went away. A candidate that printed was refused for it,
         # the lane that had to say a worker died never put the spare in its place, and the pool ended with

@@ -102,8 +102,10 @@ attributes, the multigoal tactics of `linter.unnecessarySeqFocus`, the tactic ki
 own, which `importedLibraryRefs` leaves out with the others of Lean's modules), the handlers of `linter.missingDocs`,
 the options of environment linters, docstring roles and checks, the attribute builders, the builtin declaration ranges
 and incremental elaborators, and the registries that the imports of a module read (builtin parsers and tokens, linter
-sets, the unused-variable linter's ignore functions) (B473). Those that such a function refuses to add to outside
-initialization (options, attributes, environment extensions, parser aliases, ...) are not listed. -/
+sets, the unused-variable linter's ignore functions) (B473), and the other registries of docstrings: their code blocks,
+directives, commands and suggestions, the builtin docstrings and the Markdown renderers, the last three private
+(B512). Those that such a function refuses to add to outside initialization (options, attributes, environment
+extensions, parser aliases, ...) are not listed. -/
 private def leanRegistries : Array Name :=
   #[`Lean.Elab.Command.lintersRef, `Lean.Elab.Command.moduleLintersRef, `Lean.Elab.Command.statefulLintersRef,
     `Lean.internalExceptionsRef, `Lean.Parser.parserAttributeHooks,
@@ -112,7 +114,12 @@ private def leanRegistries : Array Name :=
     `Lean.Linter.envLinterOptionsRef, `Lean.Doc.builtinDocRoles, `Lean.Doc.DeferredCheck.builtinHandlers,
     `Lean.attributeImplBuilderTableRef, `Lean.builtinDeclRanges, `Lean.Elab.builtinIncrementalElabs,
     `Lean.Parser.builtinTokenTable, `Lean.Parser.builtinSyntaxNodeKindSetRef, `Lean.Parser.builtinParserCategoriesRef,
-    `Lean.Linter.builtinLinterSetsRef, `Lean.Linter.builtinUnusedVariablesIgnoreFnsRef]
+    `Lean.Linter.builtinLinterSetsRef, `Lean.Linter.builtinUnusedVariablesIgnoreFnsRef,
+    `Lean.Doc.builtinDocCodeBlocks, `Lean.Doc.builtinDocDirectives, `Lean.Doc.builtinDocCommands,
+    `Lean.Doc.builtinCodeSuggestions, `Lean.Doc.builtinCodeBlockSuggestions,
+    mkPrivateNameCore `Lean.DocString.Extension `Lean.builtinDocStrings,
+    mkPrivateNameCore `Lean.DocString.Markdown `Lean.Doc.builtinInlineMdRenderers,
+    mkPrivateNameCore `Lean.DocString.Markdown `Lean.Doc.builtinBlockMdRenderers]
 
 /-- Lean's own settings that a file's or a request's code can change after the imports and that `lean` sets once, as it
 starts: the search path (`initSearchPath`, `searchPathRef.set`), which `findOLean` and `importModules` read (B476), and

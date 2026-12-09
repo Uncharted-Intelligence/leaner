@@ -1245,6 +1245,52 @@ class LeanerCheck(unittest.TestCase):
                 verdicts = {v["id"]: v["ok"] for v in map(json.loads, done.stdout.splitlines())}
                 self.assertEqual(verdicts, {name: files[name][1] for name in pair}, done.stdout + done.stderr)
 
+    def test_a_file_starts_with_the_registries_of_docstrings_as_the_imports_left_them(self):
+        # Lean's registries of the code blocks, directives, commands and suggestions of docstrings, of builtin
+        # docstrings and of Markdown renderers take additions outside initialization too, and a worker's next file began
+        # with what the one before had added (B512): `uses.lean`, whose docstring names a code block that no import
+        # registers, was correct after `registers.lean` registered it, where `lean` rejects it, and `observes.lean`
+        # found all eight additions.
+        registers = ("import Lean\nopen Lean Doc\n\n#eval show IO Unit from do\n"
+                     "  addBuiltinDocCodeBlock `leanerB512 `leanerB512 fun _ => pure (.para #[])\n"
+                     "  addBuiltinDocDirective `leanerB512 `leanerB512 fun _ => pure (.para #[])\n"
+                     "  addBuiltinDocCommand `leanerB512 `leanerB512 (pure (.para #[]))\n"
+                     "  addBuiltinCodeSuggestion `leanerB512 fun _ => pure #[]\n"
+                     "  addBuiltinCodeBlockSuggestion `leanerB512 fun _ => pure #[]\n"
+                     "  addBuiltinDocString `leanerB512 \"added\"\n"
+                     "  addBuiltinInlineMdRenderer `leanerB512 fun _ _ _ => pure #[]\n"
+                     "  addBuiltinBlockMdRenderer `leanerB512 fun _ _ _ _ => pure #[]\n\n"
+                     "theorem registers : True := trivial\n")
+        observes = ("import Lean\nopen Lean Doc\n\nunsafe def added : CoreM (List String) := do\n"
+                    "  let md := mkPrivateNameCore `Lean.DocString.Markdown\n"
+                    "  let inline ← evalConst (IO.Ref (NameMap Unit)) (md `Lean.Doc.builtinInlineMdRenderers)\n"
+                    "  let block ← evalConst (IO.Ref (NameMap Unit)) (md `Lean.Doc.builtinBlockMdRenderers)\n"
+                    "  let found := [(\"code block\", (← builtinDocCodeBlocks.get).contains `leanerB512),\n"
+                    "    (\"directive\", (← builtinDocDirectives.get).contains `leanerB512),\n"
+                    "    (\"command\", (← builtinDocCommands.get).contains `leanerB512),\n"
+                    "    (\"code suggestion\", (← builtinCodeSuggestions.get).any (·.1 == `leanerB512)),\n"
+                    "    (\"code block suggestion\", (← builtinCodeBlockSuggestions.get).any (·.1 == `leanerB512)),\n"
+                    "    (\"docstring\", (← findDocString? (← getEnv) `leanerB512).isSome),\n"
+                    "    (\"inline renderer\", (← inline.get).contains `leanerB512),\n"
+                    "    (\"block renderer\", (← block.get).contains `leanerB512)]\n"
+                    "  return found.filterMap fun (what, here) => if here then some what else none\n\n"
+                    "#eval show CoreM Unit from do\n  let found ← unsafe added\n"
+                    "  unless found.isEmpty do throwError \"added by an earlier file: {found}\"\n\n"
+                    "theorem observes : True := trivial\n")
+        uses = ("import Lean\nset_option doc.verso true\n\n/--\nSome text.\n\n```leanerB512\nanything\n```\n-/\n"
+                "theorem uses : True := trivial\n")
+        files = {"registers.lean": (registers, True), "uses.lean": (uses, False), "observes.lean": (observes, True)}
+        for name, (text, ok) in files.items():
+            (self.dir / name).write_text(text)
+            done = subprocess.run([str(LEAN), name], cwd=self.dir, capture_output=True, text=True, env=ENV)
+            self.assertEqual(done.returncode == 0, ok, (name, done.stdout + done.stderr))
+        for second in ("uses.lean", "observes.lean"):
+            with self.subTest(second=second):
+                done = leaner("check", "--json", "--jobs", "1", "registers.lean", second, cwd=self.dir)
+                verdicts = {v["id"]: v["ok"] for v in map(json.loads, done.stdout.splitlines())}
+                self.assertEqual(verdicts, {"registers.lean": True, second: files[second][1]},
+                                 done.stdout + done.stderr)
+
     def test_a_file_that_declares_an_axiom_of_its_own_says_so(self):
         # README tells a program that reads `leaner check --json` to refuse a proof that declares an axiom of its own
         # and uses it, which `declared_axiom` reports, as `lean` accepts it. A whole file's verdict never set it: a file
