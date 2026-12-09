@@ -227,14 +227,12 @@ structure Config where
       request is its `header` (pool, fork, inline) or the tactic server's `init`.
       Off by default, so verification and evaluation keep matching real Lean. -/
   strict   : Bool := false
-  /-- Where workers' FIFOs (pool), per-request files (fork) and tactic probes go.
-      Empty means a directory of this process's own, made in the system's
-      temporary directory for this user alone and removed at exit. A directory
-      shared between processes is unsafe: pool
-      mode names its FIFOs `w<i>.req` and `w<i>.res` and replaces whatever is
-      there, so two pools starting together cross-wire their workers, and each
-      can receive verdicts the other's workers computed, under the other's
-      imports and options. -/
+  /-- Where this process makes the directory of its own that workers' FIFOs (pool), per-request files (fork) and
+      tactic probes go to, removed at exit: empty means the system's temporary directory, where it is made for this
+      user alone; with `--scratch DIR`, it is made inside DIR. DIR itself was the process's directory before, and
+      processes given the same DIR replaced each other's FIFOs `w<i>.req` and `w<i>.res`: two pools starting together
+      cross-wired their workers, each receiving verdicts the other's workers computed, under the other's imports and
+      options (B545). -/
   scratch    : String := ""
 
 /-- Parse a `Nat`-valued flag.
@@ -2427,6 +2425,22 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
   let rate := if elapsed == 0 then 0 else (reqs.size * 1000) / elapsed
   IO.eprintln s!"[leaner] {reqs.size} checks in {elapsed} ms = {rate} checks/s (import excluded)"
 
+/-- A directory of this process's own inside `parent`, made by `mkdir`, which fails where the name is taken, so no two
+processes get the same one, whatever directory they were given (B545). -/
+private def privateDirIn (parent : String) : IO String := do
+  IO.FS.createDirAll parent
+  let pid ← IO.Process.getPID
+  for n in [0:1000] do
+    let dir := s!"{parent}/leaner-{pid}-{n}"
+    try
+      IO.FS.createDir dir
+      return dir
+    catch e =>
+      match e with
+      | .alreadyExists .. => pure ()
+      | _ => throw e
+  throw (IO.userError s!"no new directory could be made in {parent}")
+
 /-- Prewarmed contexts are scoped to this batch, including its forked workers. -/
 def runBatch (cfg : Config) : IO Unit := do
   -- `--mem-mb` is an address-space limit, which macOS takes and does not enforce.
@@ -2460,18 +2474,18 @@ def main (args : List String) : IO UInt32 := do
       IO.eprintln "run `lean --turbo help` for usage"
       return 2
     | .ok cfg0 =>
-      let own := cfg0.scratch.isEmpty
-      -- Made for this user alone, under a name nobody can guess: a fixed directory in `/tmp` belongs to
-      -- whoever ran first on the host, and the next user cannot write there.
-      let scratch ← if own then toString <$> IO.FS.createTempDir else pure cfg0.scratch
-      let cfg := { cfg0 with scratch, ownScratch := own }
+      -- A directory of this process's own, removed at its end. In the system's temporary directory it is made for
+      -- this user alone, under a name nobody can guess: a fixed directory in `/tmp` belongs to whoever ran first on
+      -- the host, and the next user cannot write there. With `--scratch DIR` it is made inside DIR (B545).
+      let scratch ← if cfg0.scratch.isEmpty then toString <$> IO.FS.createTempDir else privateDirIn cfg0.scratch
+      let cfg := { cfg0 with scratch, ownScratch := true }
       -- Forked workers leave through `exitNow`, so only this process removes it.
       try runBatch cfg
       finally
         let tWait ← IO.monoMsNow
         if ← waitWorkers cfg.scratch then
           IO.eprintln s!"[leaner] workers exited {(← IO.monoMsNow) - tWait} ms after the batch"
-        if own then try IO.FS.removeDirAll cfg.scratch catch _ => pure ()
+        try IO.FS.removeDirAll cfg.scratch catch _ => pure ()
       if ← exhaustedRef.get then
         -- Not through `exit`, which waits for the read of the input a stream's reader is in.
         (← IO.getStdout).flush

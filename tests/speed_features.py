@@ -2092,6 +2092,41 @@ class SpeedFeatures(unittest.TestCase):
         got = batch([dict(id="spin", cmd=spin)], "--mode", "pool", "--files", "--jobs", "1", "--timeout", "5")
         self.assertEqual([(r["id"], r["ok"]) for r in got], [("spin", True)], got)
 
+    def test_two_pools_given_one_scratch_directory_keep_to_their_own_workers(self):
+        # A pool used the directory `--scratch` names as its own and made its FIFOs `w<i>.req` and `w<i>.res` there,
+        # replacing what was there, so two pools given the same one replaced each other's: each could be answered by
+        # the other's workers, under the other's options (a `--strict` pool accepted requests that `--strict`
+        # refuses), hang, or fail to start (`File exists`) (B545). Each now makes a directory of its own inside it.
+        # Three times, two pools started together: the plain one accepts its 24 requests, the `--strict` one refuses
+        # its 24 (`#eval`), and both exit 0.
+        text = "".join(json.dumps(dict(id=str(i), cmd=f"#eval {i}\n\ntheorem t : True := trivial\n",
+                                       statement="True", target="t")) + "\n" for i in range(24))
+        for _ in range(3):
+            with tempfile.TemporaryDirectory(prefix="leaner-shared-") as scratch:
+                got = {}
+
+                def run(name, *flags):
+                    p = subprocess.Popen([LEAN, "-j2", "--turbo", "--imports", "Init", "--mode", "pool", "--jobs", "2",
+                                          "--scratch", scratch, *flags], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE, text=True)
+                    try:
+                        out, err = p.communicate(text, timeout=60)
+                    except subprocess.TimeoutExpired:
+                        p.kill()
+                        out, err = p.communicate()
+                    got[name] = (p.returncode, [json.loads(l)["ok"] for l in out.splitlines() if l.startswith("{")],
+                                 err[-2000:])
+
+                pools = [threading.Thread(target=run, args=("plain",)),
+                         threading.Thread(target=run, args=("strict", "--strict"))]
+                for t in pools:
+                    t.start()
+                for t in pools:
+                    t.join()
+                self.assertEqual(got["plain"][:2], (0, [True] * 24), got["plain"][2])
+                self.assertEqual(got["strict"][:2], (0, [False] * 24), got["strict"][2])
+                self.assertEqual(os.listdir(scratch), [])
+
     def test_a_request_is_not_blamed_for_a_spare_that_died_before_it_was_needed(self):
         # A lane drove the spare it took without knowing whether it was alive. One that died while it waited, killed
         # from outside (by Linux's OOM killer, say), failed the first request sent to it, which was answered `worker

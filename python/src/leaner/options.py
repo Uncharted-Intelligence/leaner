@@ -83,6 +83,8 @@ class BatchOptions:
     #: Pin workers to cores, fastest first. Reads sysfs; harmless where absent.
     pin: bool = True
     imports: str = "Mathlib"
+    #: Directory in which each engine makes a directory of its own for its FIFOs and per-request files, removed
+    #: when it ends (default: the system's temporary directory); engines may share it.
     scratch: str | None = None
     #: Also time a pure-kernel recheck of each accepted proof term.
     kernel_bench: bool = False

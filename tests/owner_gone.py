@@ -103,7 +103,9 @@ class OwnerGone(unittest.TestCase):
             self.assertTrue(json.loads(pool.stdout.readline())["ok"])
             worker = self.children(pool.pid)
             self.assertEqual(len(worker), 1)
-            writer = os.open(os.path.join(scratch, "w0.req"), os.O_WRONLY | os.O_NONBLOCK)
+            # The pool makes a directory of its own inside the one it is given (B545).
+            fifo, = Path(scratch).glob("*/w0.req")
+            writer = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
             self.addCleanup(os.close, writer)
             pool.stdin.close()
             start = time.monotonic()
