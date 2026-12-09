@@ -241,7 +241,11 @@ Lean's releases reports `library not found for -lBogus`.
   and the dependencies of a parameter on a term whose shared subterms Lean's
   traversal would visit more than 4,096 times are found outside the count,
   `elab/funInfoDependencies`), so a limit is reached later: elaboration that
-  runs out of heartbeats in Lean can finish in Leaner (`elab/try_heartbeats`). A realization
+  runs out of heartbeats in Lean can finish in Leaner (`elab/try_heartbeats`).
+  Whether an earlier theorem's proof is still being elaborated when a command
+  asks depends on how many task threads `lean` has (`-j`), so that command's
+  count can too, by what computing the function information allocates; Lean's
+  own counts depend on the task threads by a few allocations. A realization
   does not count toward the command's recursion depth either, so elaboration
   that reaches `maxRecDepth` in Lean only while computing such function
   information can finish in Leaner. A realization runs under the `maxRecDepth`
