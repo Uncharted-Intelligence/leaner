@@ -82,7 +82,10 @@ request in a process of its own.
 
 The `header`, `statement` and `target` come from your dataset and are trusted.
 Only `cmd` is candidate text. Imports in a header must already be among the
-engine's `--imports`.
+engine's `--imports`. The candidate is read after the header's text, as `lean`
+reads the two in one file: what reads positions, such as a linter that reports
+the declarations from a command on (`dupNamespace`), finds the header's
+declarations before the candidate's commands.
 
 The resident checker refuses unknown fields, so that a misspelled field cannot
 change what is checked. The pool ignores unknown top-level fields and logs a

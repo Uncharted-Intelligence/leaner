@@ -384,6 +384,42 @@ class CandidateStreams(unittest.TestCase):
                 verdicts = {r["id"]: r["ok"] for r in map(json.loads, done.stdout.splitlines())}
                 self.assertEqual(verdicts, {"registers": False, "plain": True}, done.stdout + done.stderr[-2000:])
 
+    def test_a_candidate_is_read_after_its_header_as_in_one_file(self):
+        # A candidate was read as a text of its own and its header as another, so that the header's declarations,
+        # by their lines, fell at or after the candidate's commands: `dupNamespace`, which reports the declarations
+        # that begin at or after a command, reported the header's again at each command of the candidate, where
+        # `lean`, reading both as one file, reports them once, at the header. A candidate's `#guard_msgs`, which lints
+        # its command, caught that warning and failed, and a `warningAsError` that the candidate sets made it an
+        # error (B521). A candidate is now read after its header's text.
+        header = "set_option linter.extra.dupNamespace true\n\nnamespace Foo\n\nnamespace Foo\n\ndef hd := 1\n"
+        rows = [dict(id="guard", header=header, target="Foo.Foo.tgt", statement="True",
+                     cmd="/-- info: 7 -/\n#guard_msgs in\n#eval 7\n\ntheorem tgt : True := trivial\n\nend Foo\n\nend Foo"),
+                dict(id="errors", header=header, target="tgt", statement="True",
+                     cmd="end Foo\n\nend Foo\n\nset_option warningAsError true\n\ntheorem tgt : True := trivial")]
+        with tempfile.TemporaryDirectory(prefix="leaner-streams-") as scratch:
+            for row in rows:
+                Path(scratch, row["id"] + ".lean").write_text("import Lean\n" + row["header"] + "\n" + row["cmd"] + "\n")
+                plain = subprocess.run([LEAN, row["id"] + ".lean"], cwd=scratch, capture_output=True, text=True, env=ENV)
+                self.assertEqual(plain.returncode, 0, plain.stdout + plain.stderr)
+                self.assertIn("duplicated in the declaration `Foo.Foo.hd`", plain.stdout)
+            for mode in (["pool"], ["pool", "--linters"], ["pool", "--stream", "--linters"],
+                         ["pool", "--header-cache", "4", "--linters"], ["inline", "--linters"]):
+                with self.subTest(mode=mode):
+                    done = subprocess.run([LEAN, "-j2", "--turbo", "--mode", *mode, "--jobs", "1", "--scratch", scratch,
+                                           "--imports", "Lean"],
+                                          input="".join(json.dumps(r) + "\n" for r in rows),
+                                          capture_output=True, text=True, env=ENV, timeout=120)
+                    verdicts = {r["id"]: r["ok"] for r in map(json.loads, done.stdout.splitlines())}
+                    self.assertEqual(verdicts, {"guard": True, "errors": True}, done.stdout + done.stderr[-2000:])
+            with self.subTest(mode="resident"):
+                resident = Engine(self, imports="Lean", env=ENV)
+                self.assertEqual(resident.answer()["event"], "ready")
+                resident.send(dict(id="guard", op="prepare", target="Foo.Foo.tgt", statement="True", header=header))
+                handle = resident.answer()["handle"]
+                resident.send(dict(id="guard", op="check-prepared", handle=handle, cmd=rows[0]["cmd"]))
+                answer = resident.answer()
+                self.assertTrue(answer["ok"], answer)
+
     def test_each_request_begins_with_the_registries_lean_had_after_the_imports(self):
         # Lean's `registerInternalExceptionId` adds to a registry of its own outside initialization too, and refuses a
         # name it has: the second of two requests whose headers register one name was refused (B473), where each

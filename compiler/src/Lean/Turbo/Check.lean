@@ -716,12 +716,19 @@ private partial def runText (cs : Command.State) (src : String) (header := false
     (rl := false) (restrictOptions := rl) (snaps? : Option CandidateSnaps := none)
     (prefix? : Option (Nat × Array HeaderStep) := none)
     (record? : Option (Nat × IO.Ref (Array HeaderStep)) := none)
-    (fileName := "<check>") (fileHeader := false) : IO Run := do
+    (fileName := "<check>") (fileHeader := false) (lead := "") : IO Run := do
   if src.isEmpty then return { state := cs }
-  let ctx := Parser.mkInputContext (src ++ "\n") (if header then "<header>" else fileName)
+  -- A candidate is read after `lead`, its trusted header's text, as `lean` reads the two in one file: the positions
+  -- that its commands, their linters and its messages are given follow the header's, so what compares a declaration's
+  -- position with a command's, such as `dupNamespace`'s `getNamesFrom`, finds the header's declarations before the
+  -- candidate's commands, and not at or after each of them (B521).
+  let ctx := Parser.mkInputContext (lead ++ src ++ "\n") (if header then "<header>" else fileName)
   -- A whole file's commands start after its header, which is read as `lean` reads it: the text that
   -- `getFileMap` gives its commands and linters is the file's, its header's lines included.
-  let (start, startMessages) ← if fileHeader then headerStart cs ctx (whole := true) else pure ({}, {})
+  -- After a lead, the first command's first token is not given the input's start as its leading whitespace, as
+  -- `Parser.parseCommand` does when nothing came before it (`hasLeading`): in `lean` that text follows the header's.
+  let (start, startMessages) ← if fileHeader then headerStart cs ctx (whole := true)
+    else pure ({ pos := ⟨lead.utf8ByteSize⟩, hasLeading := lead.isEmpty }, {})
   let (refusal, locals) ← if rl then prepass cs ctx start else pure (none, {})
   if let some r := refusal then
     return { state := cs, error := r.message, policy := r.rule.name }
@@ -1710,6 +1717,11 @@ private def validate (base : Environment) (cs : Command.State) (expected : State
       badAxioms := bad.map toString
       errors := if bad.isEmpty then #[] else #["proof depends on untrusted axioms"] }, binding)
 
+/-- The text a candidate is read after: its trusted header's, which `runTrustedHeader` reads as a text of its own
+(`src ++ "\n"`), so that the header's lines keep their numbers and the candidate begins on the line after them. -/
+private def headerLead (header : String) : String :=
+  if header.isEmpty then "" else header ++ "\n"
+
 /-- A preparation owns its exact command state, checked header, fixed target/type and policy.
 It is not a cache key: preparations from different contexts are never interchangeable. -/
 structure PreparedTheorem where private mk ::
@@ -1723,6 +1735,8 @@ structure PreparedTheorem where private mk ::
   private snaps : CandidateSnaps
   /-- What the header left in the libraries' references (`Run.library`), which every candidate begins with. -/
   private library : Array Nat
+  /-- The header's text, which every candidate is read after (`headerLead`, B521). -/
+  private lead : String
 
 /-- Validate a reusable trusted header and elaborate a fixed statement once.
 The temporary axiom checks only type well-formedness and is never retained. -/
@@ -1749,7 +1763,7 @@ def prepare (base : Command.State) (target statement : String) (header := "") (r
       let snaps ← IO.mkRef {}
       let prepared := if result.ok then some {
         state := expected.after run.state, checked, expected, target := target.toName, rl, headerResult := result,
-        headerNames := names, snaps, library := run.library : PreparedTheorem } else none
+        headerNames := names, snaps, library := run.library, lead := headerLead header : PreparedTheorem } else none
       pure (result, prepared)
   catch e => pure ({ errors := #[e.toString], unsettled := unsettledError? e }, none)
   let result := { result with elapsedMs := (← IO.monoMsNow) - start }
@@ -1765,12 +1779,12 @@ one and `lean` reject. A block helper leaves when each elaboration is over, befo
 (`ParallelBlocks.request`). Each elaboration begins with `library` in the libraries' references, what the trusted
 header left there (B472), put there before its heartbeats are counted. -/
 private def runCandidate (cs : Command.State) (cmd : String) (rl : Bool) (snaps : CandidateSnaps)
-    (library : Array Nat) : IO (Run × Nat × Bool) := do
+    (library : Array Nat) (lead : String) : IO (Run × Nat × Bool) := do
   setLibraryState library
   let (run, spent, again, settled) ← elaborateDoingTheWork cs (fun run => run.error.isSome || run.messages.hasErrors)
     (fun run text => { run with error := some text }) (beforeAgain := setLibraryState library) fun again cs => do
     let snaps ← if again then IO.mkRef {} else pure snaps
-    withDeferredDecls fun _ => ParallelBlocks.request <| runText cs cmd false rl (snaps? := some snaps)
+    withDeferredDecls fun _ => ParallelBlocks.request <| runText cs cmd false rl (snaps? := some snaps) (lead := lead)
   return ({ run with unsettled := !settled }, spent, again)
 where
   /-- `act ()`, an elaboration of the candidate's commands, collecting the declarations whose kernel check `addDecl`
@@ -1808,7 +1822,7 @@ def checkPrepared (prepared : PreparedTheorem) (cmd : String)
   let result ← try
     -- The candidate starts with the thread's memos empty (see `check`).
     discard Meta.releaseDefEqFailures
-    let (run, _, _) ← runCandidate prepared.state cmd prepared.rl prepared.snaps prepared.library
+    let (run, _, _) ← runCandidate prepared.state cmd prepared.rl prepared.snaps prepared.library prepared.lead
     let result ← diagnostics run
     if !result.errors.isEmpty then pure result else do
       let (checked, _) ← validate prepared.checked run.state prepared.expected prepared.target prepared.rl
@@ -2292,6 +2306,7 @@ def check (base : Command.State) (req : Request) (rl : Bool)
         -- heartbeats, the candidate's elaboration takes.
         discard Meta.releaseDefEqFailures
         let (run, spent, again) ← runCandidate (expected.after header.state) req.cmd rl snaps header.library
+          (headerLead headerText)
         if rowHeartbeats then charged.set (some spent)
         rechecked.set again
         pure (run, ← diagnostics run)
