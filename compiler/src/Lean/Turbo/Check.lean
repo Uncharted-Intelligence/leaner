@@ -2014,17 +2014,129 @@ def dropPreparedIfLibraryChanged (env : Environment) : IO Bool := do
   resetLibraryRefs env
   return true
 
+/-- Whether the byte `b` continues an identifier, as far as one byte tells: an ASCII letter or digit, `_`, `'`, `!` or
+`?`. A byte of a character beyond ASCII does not, so that a name next to one counts as a name: an index built for
+nothing, never one missed. -/
+private def identByte (b : UInt8) : Bool :=
+  (97 ≤ b && b ≤ 122) || (65 ≤ b && b ≤ 90) || (48 ≤ b && b ≤ 57) || b == 95 || b == 39 || b == 33 || b == 63
+
+/-- The number of bytes of the UTF-8 character that begins with the byte `b`. -/
+private def utf8Width (b : UInt8) : Nat :=
+  if b < 0x80 then 1 else if b < 0xE0 then 2 else if b < 0xF0 then 3 else 4
+
+/-- Where the character literal that begins at byte `i` of `s` ends (the byte after its closing `'`), if one does:
+`'x'` (one character), `'\n'` and the other one-letter escapes, `'\xHH'` and `'\u{H…}'`. -/
+private def charLiteralEnd? (s : ByteArray) (i : Nat) : Option Nat := Id.run do
+  let get := fun (k : Nat) => if k < s.size then s[k]! else (0 : UInt8)
+  let mut close := i + 1 + utf8Width (get (i + 1))
+  if get (i + 1) == 92 then
+    close := i + 3
+    if get (i + 2) == 120 then
+      close := i + 5
+    else if get (i + 2) == 117 && get (i + 3) == 123 then
+      let mut k := i + 4
+      while k < i + 11 && get k != 125 do k := k + 1
+      close := k + 1
+  return if get close == 39 then some (close + 1) else none
+
+/-- Which of `names` occur in `text` as tokens of their own outside comments: not inside a longer identifier (`entry?`
+holds no `try?`, `rw??` no `rw?`, `register_try?_tactic` no `try?`; `observe?` holds `observe`, as a name that does
+not end in `?` counts with one after it), and not in a `--` or a `/- … -/` comment,
+docstrings and nested comments included. A name in a string literal counts, since code can parse a string and run it
+as a tactic; string and character literals are followed only so that a comment marker inside one starts no comment. -/
+def namesOutsideComments (text : String) (names : Array String) : Array Bool := Id.run do
+  let s := text.toUTF8
+  let n := s.size
+  let pats := names.map String.toUTF8
+  let get := fun (i : Nat) => if i < n then s[i]! else (0 : UInt8)
+  let mut found := names.map fun _ => false
+  let mut i := 0
+  -- Inside `"…"`, or inside a raw string `r#"…"#` with its number of `#`s.
+  let mut inString := false
+  let mut raw : Option Nat := none
+  while i < n do
+    let c := s[i]!
+    if i == 0 || !identByte (get (i - 1)) then
+      for k in [0:pats.size] do
+        let p := pats[k]!
+        let after := get (i + p.size)
+        -- A `?` after a name that does not end in one makes another tactic of the family: `observe?`.
+        if !found[k]! && p.size > 0 && c == p[0]! && (!identByte after || (after == 63 && p[p.size - 1]! != 63)) then
+          let mut same := true
+          for j in [1:p.size] do
+            if get (i + j) != p[j]! then
+              same := false
+              break
+          if same then found := found.set! k true
+    if let some h := raw then
+      -- No escapes: the string ends at a `"` followed by as many `#`s as began it.
+      let mut closes := c == 34
+      for j in [0:h] do
+        if get (i + 1 + j) != 35 then closes := false
+      if closes then
+        raw := none
+        i := i + 1 + h
+      else
+        i := i + 1
+    else if inString then
+      if c == 92 then
+        i := i + 2
+      else
+        if c == 34 then inString := false
+        i := i + 1
+    else if c == 45 && get (i + 1) == 45 then
+      i := i + 2
+      while i < n && s[i]! != 10 do i := i + 1
+    else if c == 47 && get (i + 1) == 45 then
+      i := i + 2
+      let mut depth := 1
+      while i < n && depth > 0 do
+        if s[i]! == 47 && get (i + 1) == 45 then
+          depth := depth + 1
+          i := i + 2
+        else if s[i]! == 45 && get (i + 1) == 47 then
+          depth := depth - 1
+          i := i + 2
+        else
+          i := i + 1
+    else if c == 34 then
+      inString := true
+      i := i + 1
+    else if c == 114 && (i == 0 || !identByte (get (i - 1))) && (get (i + 1) == 34 || get (i + 1) == 35) then
+      let mut h := 0
+      while get (i + 1 + h) == 35 do h := h + 1
+      if get (i + 1 + h) == 34 then
+        raw := some h
+        i := i + 2 + h
+      else
+        i := i + 1
+    else if c == 39 && (i == 0 || !identByte (get (i - 1))) then
+      -- A character literal is skipped whole, so that `'"'` begins no string.
+      i := (charLiteralEnd? s i).getD (i + 1)
+    else
+      i := i + 1
+  return found
+
 /-- Which of Lean's two lazily built, process-wide search indexes a fragment may need: LibrarySearch's (`exact?`,
 `apply?`, `try?`) and Rewrites' (`rw?`). A textual test on the `?` tactics only: `hint` searches the library too,
 but the word is a common hypothesis name (11 of the 10,000 benchmark proofs, no `hint` tactic among them), and in
-the pool one false positive charges every candidate a 10 s build; a `hint` proof builds the index lazily instead. -/
+the pool one false positive charges every candidate a 10 s build; a `hint` proof builds the index lazily instead.
+
+A name counts only as a token of its own outside comments (`namesOutsideComments`): a whole file that names a search
+in a comment, or inside another name (`entry?`, `rw??`, `register_try?_tactic`), runs none, and building an index for
+it cost 1 to 2.5 s of CPU on the Mac (13 of Mathlib's 8,624 source files, S110). The scan runs only on a fragment
+where a substring test finds a name, so that the others, nearly all, cost what they did. -/
 def searchIndexesUsed (cmd : String) (step := false) : Bool × Bool :=
   let has := fun (t : String) => (cmd.splitOn t).length > 1
+  if !step && !cmd.any (· == '?') then (false, false) else
   -- A tactic server pays for an index once, and loses every state it holds to a search that builds one
   -- past a step's budget: for a step the tactics that search under another name count too.
-  if step && ["hint", "observe"].any has then (true, has "rw?")
-  else if !cmd.any (· == '?') then (false, false) else
-  (["exact?", "apply?", "try?"].any has, has "rw?")
+  let searches := #["exact?", "apply?", "try?"] ++ (if step then #["hint", "observe"] else #[])
+  let exact := searches.filter has
+  let rw := if has "rw?" then #["rw?"] else #[]
+  if exact.isEmpty && rw.isEmpty then (false, false) else
+  let found := namesOutsideComments cmd (exact ++ rw)
+  ((found.extract 0 exact.size).any id, !rw.isEmpty && found[exact.size]!)
 
 /-- The two import trees, built by one lookup in each (`libSearchFindDecls`, `rwFindDecls`): the lookup of `True`
 makes the tree process every imported declaration, which is the whole cost of a first `exact?` or `rw?`, and tries no
