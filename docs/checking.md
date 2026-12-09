@@ -85,7 +85,13 @@ Only `cmd` is candidate text. Imports in a header must already be among the
 engine's `--imports`. The candidate is read after the header's text, as `lean`
 reads the two in one file: what reads positions, such as a linter that reports
 the declarations from a command on (`dupNamespace`), finds the header's
-declarations before the candidate's commands.
+declarations before the candidate's commands. The candidate's first command
+is given the position where the candidate begins, before the comments and
+blank lines in front of it, where `lean` gives it the position after them. Of
+Lean and Mathlib, only Mathlib's header linter reads it: with `--linters`, the
+linter on and an empty header, it does not report a missing module docstring
+before a candidate that begins with a comment or a blank line, where `lean`
+does.
 
 The resident checker refuses unknown fields, so that a misspelled field cannot
 change what is checked. The pool ignores unknown top-level fields and logs a
