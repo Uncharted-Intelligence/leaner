@@ -58,6 +58,9 @@ structure Result where
   axioms : Array String := #[]
   badAxioms : Array String := #[]
   usedSorry : Bool := false
+  /-- The constants that a whole file added, its `example`s' included, hold an axiom of its own, declared with `axiom`
+  or by a metaprogram's `addDecl`; set once Lean's kernel took all of the file (`checkFile`, B505). -/
+  declaredAxiom : Bool := false
   policy : Option String := none
   elapsedMs : Nat := 0
   msSetup : Nat := 0
@@ -1122,6 +1125,12 @@ private def addedNames (base env : Environment) : Array Name := Id.run do
   for (n, _) in env.constants.map₂ do
     unless base.constants.contains n do names := names.push n
   return names
+
+/-- Whether a constant that `env` adds to `base` is an axiom. -/
+private def addsAxiom (base env : Environment) : Bool := Id.run do
+  for (n, ci) in env.constants.map₂ do
+    if ci matches .axiomInfo _ && !base.constants.contains n then return true
+  return false
 
 /-- The target as Lean resolves its name in the candidate's text: the name as written or, for a target declared
 `private`, the name under the text's private prefix (`private theorem t` adds `_private.….t`, which `t` names in
@@ -2374,12 +2383,15 @@ def checkFile (base : Command.State) (src : String) (rl : Bool) (fileName := "<c
       misses := misses ++ (← kernelMisses exEnv beforeEnv)
     if !misses.isEmpty then pure { result with errors := misses } else
     let names := addedNames base.env run.state.env
+    -- What a program that refuses axioms of a proof's own reads (`declared_axiom`), as for a request (B505).
+    let mut declared := addsAxiom base.env run.state.env
     let mut allAxioms : NameSet := {}
     for a in axiomClosure run.state.env names do
       allAxioms := allAxioms.insert a
     for (beforeEnv, exEnv) in examples do
       let exNames := addedNames beforeEnv exEnv
       if !exNames.isEmpty then
+        declared := declared || addsAxiom beforeEnv exEnv
         for a in axiomClosure exEnv exNames do
           allAxioms := allAxioms.insert a
     let axioms := allAxioms.toArray.qsort Name.lt
@@ -2387,8 +2399,8 @@ def checkFile (base : Command.State) (src : String) (rl : Bool) (fileName := "<c
     let mut bad := if rl then axioms.filter (fun n => ![``propext, ``Classical.choice, ``Quot.sound].contains n) else #[]
     if rl && usedSorry && !bad.contains ``sorryAx then
       bad := bad.push ``sorryAx
-    pure { result with ok := bad.isEmpty, usedSorry, decls := names.map toString, axioms := axioms.map toString,
-                       badAxioms := bad.map toString,
+    pure { result with ok := bad.isEmpty, usedSorry, declaredAxiom := declared, decls := names.map toString,
+                       axioms := axioms.map toString, badAxioms := bad.map toString,
                        errors := if bad.isEmpty then #[] else #["the file depends on untrusted axioms"] }
   catch e => pure { errors := #[e.toString] }
   markInterrupted { result with elapsedMs := (← IO.monoMsNow) - start }

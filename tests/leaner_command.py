@@ -1245,6 +1245,29 @@ class LeanerCheck(unittest.TestCase):
                 verdicts = {v["id"]: v["ok"] for v in map(json.loads, done.stdout.splitlines())}
                 self.assertEqual(verdicts, {name: files[name][1] for name in pair}, done.stdout + done.stderr)
 
+    def test_a_file_that_declares_an_axiom_of_its_own_says_so(self):
+        # README tells a program that reads `leaner check --json` to refuse a proof that declares an axiom of its own
+        # and uses it, which `declared_axiom` reports, as `lean` accepts it. A whole file's verdict never set it: a file
+        # that declares `axiom ax : False` and proves `1 = 2` with it was correct with `declared_axiom` false (B505), and
+        # so was one whose metaprogram adds an axiom while a proof is elaborated, in a theorem or in an `example`.
+        by_axiom = ("import Lean\nopen Lean Elab Tactic\n\nelab \"by_axiom\" : tactic => do\n"
+                    "  let goal ← getMainGoal\n  let type ← instantiateMVars (← goal.getType)\n"
+                    "  let name := ((← Term.getDeclName?).getD `anonymous) ++ `byAxiom\n"
+                    "  addDecl (.axiomDecl { name := name, levelParams := [], type := type, isUnsafe := false })\n"
+                    "  goal.assign (mkConst name)\n\n")
+        files = {"declares.lean": ("axiom ax : False\n\ntheorem t : 1 = 2 := ax.elim\n", True),
+                 "adds.lean": (by_axiom + "theorem t : 2 + 2 = 5 := by by_axiom\n", True),
+                 "example_adds.lean": (by_axiom + "example : 2 + 2 = 5 := by by_axiom\n", True),
+                 "plain.lean": ("theorem t : 2 + 2 = 4 := by decide\n", False)}
+        for name, (text, _) in files.items():
+            (self.dir / name).write_text(text)
+            done = subprocess.run([str(LEAN), name], cwd=self.dir, capture_output=True, text=True, env=ENV)
+            self.assertEqual(done.returncode, 0, (name, done.stdout + done.stderr))
+        done = leaner("check", "--json", *files, cwd=self.dir)
+        verdicts = {v["id"]: (v["ok"], v["declared_axiom"]) for v in map(json.loads, done.stdout.splitlines())}
+        self.assertEqual(verdicts, {name: (True, declares) for name, (_, declares) in files.items()},
+                         done.stdout + done.stderr)
+
     def test_a_file_that_turns_off_leans_snapshot_option_is_checked_as_lean_checks_it(self):
         # The checker elaborated a whole file as `lean` does (linters on a copy of the command's state, a theorem's
         # messages kept in its task) only in options with `internal.cmdlineSnapshots` on, which it sets for a file as

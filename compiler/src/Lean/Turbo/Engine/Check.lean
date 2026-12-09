@@ -59,7 +59,8 @@ structure CheckResult where
   /-- Axioms outside the trusted set that the proof depends on. Non-empty means
       the proof is unsound as a training signal. -/
   badAxioms : Array String := #[]
-  /-- An accepted request added an `axiom` of its own to the warm environment, in its header or its candidate. -/
+  /-- An accepted request added an `axiom` of its own to the warm environment, in its header or its candidate; a whole
+  file, in its text or its `example`s (B505). -/
   declaredAxiom : Bool := false
   /-- Where `--export-terms` wrote this request's declarations and challenge, if it did. -/
   termsFile : Option String := none
@@ -309,8 +310,9 @@ def checkWholeFile (cmdState : Command.State) (src : String) (strict : Bool) (fi
   let stub := r.usedSorry || r.axioms.contains "sorryAx"
     || r.warnings.any (fun w => w.endsWith "declaration uses `sorry`" || w.endsWith "declaration uses 'sorry'")
   return { ok := r.ok, errors := r.errors, warnings := r.warnings, decls := r.decls, axioms := r.axioms,
-           badAxioms := r.badAxioms, usedSorry := stub, policy := r.policy, canceled := r.canceled,
-           timedOut := r.timedOut, elapsedMs := r.elapsedMs, msElab := r.elapsedMs, srcChars := src.length }
+           badAxioms := r.badAxioms, usedSorry := stub, declaredAxiom := r.declaredAxiom, policy := r.policy,
+           canceled := r.canceled, timedOut := r.timedOut, elapsedMs := r.elapsedMs, msElab := r.elapsedMs,
+           srcChars := src.length }
 
 def CheckResult.toJson (r : CheckResult) (id : String) : Lean.Json :=
   Lean.Json.mkObj ([
