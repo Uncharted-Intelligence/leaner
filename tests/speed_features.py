@@ -2093,6 +2093,14 @@ class SpeedFeatures(unittest.TestCase):
         got = batch([dict(id="spin", cmd=spin)], "--mode", "pool", "--files", "--jobs", "1", "--timeout", "8")
         self.assertEqual([(r["id"], r["ok"]) for r in got], [("spin", True)], got)
 
+    def test_a_timeout_past_32_bits_is_not_a_short_one(self):
+        # `--timeout` was armed as its seconds modulo 2^32 (`UInt32.ofNat`), so `--timeout 4294967297` armed an alarm
+        # of one second and a check of two was answered `worker died (crash, timeout, or memory limit)` (B550). The
+        # seconds are capped now, as the tactic server's probes cap theirs.
+        row = request("sleep", "#eval IO.sleep 2000\n\ntheorem proof : True := by trivial")
+        got = batch([row], "--mode", "pool", "--jobs", "1", "--timeout", str(2 ** 32 + 1))
+        self.assertEqual([(r["id"], r["ok"]) for r in got], [("sleep", True)], got)
+
     def test_a_cpu_limit_signal_that_no_armed_check_explains_does_not_end_the_worker(self):
         # The worker's SIGXCPU handler ended the process whenever no check's alarm was armed. Since B542 raises the
         # CPU limit while a check's code runs on several threads, such signals come often, and one raised as the check

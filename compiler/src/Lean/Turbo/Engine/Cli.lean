@@ -302,7 +302,7 @@ def runRegular (args : List String) : IO UInt32 := do
   for (id, cmd, target, header, statement, unreadable) in frags do
     -- SIGALRM backstop: heartbeats bound elaboration, but not every way a
     -- tactic can hang goes through the heartbeat counter.
-    if cfg.timeoutS > 0 then setLimits 0 (UInt32.ofNat cfg.timeoutS)
+    if cfg.timeoutS > 0 then setLimits 0 (limitSecs cfg.timeoutS)
     let res ← if let some why := unreadable then pure { ok := false, errors := #[why] : CheckResult } else
               try checkAgainst warm cmd (collectAx := cfg.axioms) (target := target)
                     (header := header) (statement := statement) (strict := cfg.strict)
@@ -377,7 +377,7 @@ def runElaborated (args : List String) : IO UInt32 := do
     if line.isEmpty then break
     let t := line.trimAscii.toString
     if t.isEmpty then continue
-    if cfg.timeoutS > 0 then setLimits 0 (UInt32.ofNat cfg.timeoutS)
+    if cfg.timeoutS > 0 then setLimits 0 (limitSecs cfg.timeoutS)
     let r ← try checkTerm env t (checkAxioms := cfg.axioms) (rl := cfg.strict)
             catch e => pure { id := "?", ok := false, error := some e.toString : TermResult }
     if cfg.timeoutS > 0 then setLimits 0 0
@@ -461,7 +461,7 @@ def runGraph (args : List String) : IO UInt32 := do
     let mut okN := 0
     let mut badN := 0
     for d in g.decls do
-      if cfg.timeoutS > 0 then setLimits 0 (UInt32.ofNat cfg.timeoutS)
+      if cfg.timeoutS > 0 then setLimits 0 (limitSecs cfg.timeoutS)
       let v ← GraphIn.validateDecl env cfg.suffix d exprs cfg.strict
       if cfg.timeoutS > 0 then setLimits 0 0
       if v.ok then okN := okN + 1 else badN := badN + 1

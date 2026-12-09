@@ -904,7 +904,7 @@ partial def workerLoop (cfg : Config) (warm : Command.State) (reqs : Array Req)
     -- killed in the build leaves it to the next one to begin again, and to be killed in.
     if cfg.mode != .kernel && t.any (· == '?') then Lean.Turbo.ensureSearchIndexes warm.env (parseReq t 0).cmd
     served := true
-    if cfg.timeoutS > 0 then setLimits 0 (UInt32.ofNat cfg.timeoutS)
+    if cfg.timeoutS > 0 then setLimits 0 (limitSecs cfg.timeoutS)
     -- A kernel-mode verdict cannot say it was cancelled, so there a signal left from before is dropped.
     if cfg.mode == .kernel then cancelReset
     let (outLine, retire) ←
@@ -1335,7 +1335,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     -- Each request begins in the folder and with the environment variables the engine began with, as in a worker.
     keepCheckingState
     for r in reqs do
-      if cfg.timeoutS > 0 then setLimits 0 (UInt32.ofNat cfg.timeoutS)
+      if cfg.timeoutS > 0 then setLimits 0 (limitSecs cfg.timeoutS)
       setDeadlineMs (r.deadlineMs.getD cfg.deadlineMs)
       let res ← try checkRequest cfg warm r
                 catch e => pure { ok := false, errors := #[e.toString] : CheckResult }
@@ -1459,7 +1459,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
         -- besides a pool worker where breaching them costs a single check.
         if cfg.memLimitMb > 0 then
           setLimits (UInt64.ofNat (cfg.memLimitMb * 1024 * 1024)) 0
-        if cfg.timeoutS > 0 then setLimits 0 (UInt32.ofNat cfg.timeoutS)
+        if cfg.timeoutS > 0 then setLimits 0 (limitSecs cfg.timeoutS)
         try installCancelHandler catch _ => pure ()
         -- What the kernel built for a check that a deadline stops is kept, not freed before the verdict: the child
         -- ends once it has written it (B404).

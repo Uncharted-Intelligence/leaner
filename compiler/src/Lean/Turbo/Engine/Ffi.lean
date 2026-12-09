@@ -73,6 +73,11 @@ stops it (`lean_turbo_end_process_with_thread` in `runtime/turbo.c`). -/
 /-- Cap a child's address space (bytes) and CPU seconds. `0` disables either limit. -/
 @[extern "lean_turbo_set_limits"] opaque setLimits : UInt64 → UInt32 → IO Unit
 
+/-- `--timeout`'s seconds as `setLimits` takes them: capped, not taken modulo 2^32, so that a huge timeout does not
+become a short one (`--timeout 4294967297` armed an alarm of one second, B550), as the tactic server's probes cap
+theirs. -/
+def limitSecs (secs : Nat) : UInt32 := UInt32.ofNat (min secs 0xFFFFFFFF)
+
 /-- Arm only the wall-clock alarm, without an `RLIMIT_CPU` soft signal.
 
 Disposable tactic children need a wall backstop but should not produce a core
