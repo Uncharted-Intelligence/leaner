@@ -627,7 +627,7 @@ index ce7c637..0afda37 100644
    -- Do not display reporting range; most uses of `addDecl` are for registering auxiliary decls
    -- users should not worry about and other callers can add a separate task with ranges
 diff --git a/src/Lean/Elab/Command.lean b/src/Lean/Elab/Command.lean
-index d1bb776..17656a3 100644
+index d1bb776..483f630 100644
 --- a/src/Lean/Elab/Command.lean
 +++ b/src/Lean/Elab/Command.lean
 @@ -2,6 +2,7 @@
@@ -661,7 +661,7 @@ index d1bb776..17656a3 100644
  def addLinter (l : Linter) : IO Unit := do
    let ls ← lintersRef.get
    lintersRef.set (ls.push l)
-@@ -531,11 +548,94 @@ def wrapAsyncAsSnapshot {α : Type} (act : α → CommandElabM Unit) (cancelTk?
+@@ -531,11 +548,112 @@ def wrapAsyncAsSnapshot {α : Type} (act : α → CommandElabM Unit) (cancelTk?
  def logSnapshotTask (task : Language.SnapshotTask Language.SnapshotTree) : CommandElabM Unit :=
    modify fun s => { s with snapshotTasks := s.snapshotTasks.push task }
  
@@ -697,6 +697,24 @@ index d1bb776..17656a3 100644
 +  let tree : Language.SnapshotTree := .mk { diagnostics := .empty } ((← get).snapshotTasks ++ (← Turbo.snapTasks))
 +  return (← Turbo.endedMessages tree).markAllReported
 +
++/-- Leaner: `Turbo.inOrderAsync`. `s.substituteLazy`, as a task that has already ended where every lazy assignment has:
++`s` itself when there is none, or the substitution computed on this thread, its allocations not charged as heartbeats,
++as they are not on `lean`'s main thread, which leaves it to a task. `substituteLazy` spawns a task in either case
++(`Task.mapList` without `sync` spawns one even for no tasks), and `Turbo.waitEnded`, which cannot block on it, slept a
++millisecond or more before it saw it end, twice for each command of a whole file (B485). -/
++private def Turbo.substituteLazyNow (s : InfoState) : BaseIO (Task InfoState) := do
++  if s.lazyAssignment.isEmpty then return .pure s
++  unless ← s.lazyAssignment.toList.allM fun (_, t) => IO.hasFinished t do return s.substituteLazy
++  let heartbeats ← IO.getNumHeartbeats
++  -- Through a reference, so that the substitution is made before the count is put back.
++  let ref ← IO.mkRef s
++  ref.modify fun s => { s with
++    trees := s.trees.map (·.substitute <| s.lazyAssignment.map (·.get))
++    lazyAssignment := {} }
++  let s ← ref.get
++  IO.setNumHeartbeats heartbeats
++  return .pure s
++
 +/-- Leaner: `Turbo.inOrderAsync`. Runs `act`, a linter task of `wrapAsyncAsSnapshot` with its own cancellation token
 +`cancelTk`, as `lean` makes it, at once on the command's info state with its holes filled, as `lean` runs it; logs
 +its tree, with that token, as the command's snapshot task, as `lean` logs the task; and puts back the thread's
@@ -704,7 +722,7 @@ index d1bb776..17656a3 100644
 +private def Turbo.runLinterTask (act : InfoState → BaseIO Language.SnapshotTree) (cancelTk : IO.CancelToken) :
 +    CommandElabM Unit := do
 +  -- Until the check's deadline or cancellation (`Turbo.waitEnded`).
-+  let infoSt := (← getInfoState).substituteLazy
++  let infoSt ← Turbo.substituteLazyNow (← getInfoState)
 +  unless ← Turbo.waitEnded infoSt do throwInterruptException
 +  let infoSt := infoSt.get
 +  let heartbeats ← IO.getNumHeartbeats
@@ -757,7 +775,7 @@ index d1bb776..17656a3 100644
      withoutModifyingEnv do
        runLinters stx (codeQualityEntriesPromise? := lintersCodeQualityEntriesPromise)
        if Parser.isTerminalCommand stx then
-@@ -587,13 +687,46 @@ def runLintersAsync (stx : Syntax) (cmds : Array Syntax) : CommandElabM Unit :=
+@@ -587,13 +705,46 @@ def runLintersAsync (stx : Syntax) (cmds : Array Syntax) : CommandElabM Unit :=
        |>.insert infoHole (lintersInfoPromise.resultD default)
    }
  
@@ -805,7 +823,7 @@ index d1bb776..17656a3 100644
      let postSt ← withoutModifyingEnv <|
        runStatefulLinters stx prev (codeQualityEntriesPromise? := statefulLintersCodeQualityEntriesPromise)
      modify fun s => { s with
-@@ -711,6 +844,14 @@ instance : MonadRecDepth CommandElabM where
+@@ -711,6 +862,14 @@ instance : MonadRecDepth CommandElabM where
  
  builtin_initialize registerTraceClass `Elab.command
  
@@ -820,7 +838,7 @@ index d1bb776..17656a3 100644
  open Language in
  /-- Snapshot after macro expansion of a command. -/
  structure MacroExpandedSnapshot extends Snapshot where
-@@ -786,6 +927,13 @@ where go := do
+@@ -786,6 +945,13 @@ where go := do
                      { stx? := some cmd, task := cmdPromise.resultD default, cancelTk? }) cmdPromises cmds
                    : MacroExpandedSnapshot
                  }
@@ -834,7 +852,7 @@ index d1bb776..17656a3 100644
                  -- After the first command whose syntax tree changed, we must disable
                  -- incremental reuse
                  let mut reusedCmds := true
-@@ -877,6 +1025,33 @@ private partial def recordUsedSyntaxKinds (stx : Syntax) : CommandElabM Unit :=
+@@ -877,6 +1043,33 @@ private partial def recordUsedSyntaxKinds (stx : Syntax) : CommandElabM Unit :=
        recordExtraModUseFromDecl (isMeta := true) k
    stx.forArgsM recordUsedSyntaxKinds
  
@@ -868,7 +886,7 @@ index d1bb776..17656a3 100644
  /--
  `elabCommand` wrapper that should be used for the initial invocation, not for recursive calls after
  macro expansion etc.
-@@ -887,14 +1062,19 @@ def elabCommandTopLevel (stx : Syntax) (cmds : Array Syntax := #[]) : CommandEla
+@@ -887,14 +1080,19 @@ def elabCommandTopLevel (stx : Syntax) (cmds : Array Syntax := #[]) : CommandEla
    -- initialize quotation context using hash of input string
    let ss? := stx.getSubstring? (withLeading := false) (withTrailing := false)
    withInitQuotContext (ss?.map (hash ·.toString.trimAscii.copy)) do
@@ -888,7 +906,7 @@ index d1bb776..17656a3 100644
      -- This call could be placed at a prior point in this function except that it
      -- would then record uses of `#guard_msgs` before that elaborator is run, which
      -- would increase noise in related tests. Thus all other things being equal, we
-@@ -904,6 +1084,28 @@ def elabCommandTopLevel (stx : Syntax) (cmds : Array Syntax := #[]) : CommandEla
+@@ -904,6 +1102,28 @@ def elabCommandTopLevel (stx : Syntax) (cmds : Array Syntax := #[]) : CommandEla
      -- be the caller of this function and add new messages and info trees
      if let some snap := (← read).snap? then
        snap.new.resolve default
@@ -911,13 +929,13 @@ index d1bb776..17656a3 100644
 +        -- Until the check's deadline or cancellation, which ends the command: a task may never end, such as one
 +        -- that waits for what a later command does (`Turbo.waitEnded`).
 +        unless ← Turbo.waitEnded (← tree.waitAll) do throwInterruptException
-+        let infoState := (← getInfoState).substituteLazy
++        let infoState ← Turbo.substituteLazyNow (← getInfoState)
 +        unless ← Turbo.waitEnded infoState do throwInterruptException
 +        modify fun st => { st with infoState := infoState.get }
  
    -- Run the linters, unless `#guard_msgs` is present, which is special and runs `elabCommandTopLevel` itself,
    -- so it is a "super-top-level" command. This is the only command that does this, so we just special case it here
-@@ -1001,7 +1203,8 @@ Execute the monadic action `elabFn xs` as a `CommandElabM` monadic action, where
+@@ -1001,7 +1221,8 @@ Execute the monadic action `elabFn xs` as a `CommandElabM` monadic action, where
  corresponding to all active scoped variables declared using the `variable` command.
  
  This method is similar to `liftTermElabM`, but it elaborates all scoped variables declared using the `variable`
@@ -927,7 +945,7 @@ index d1bb776..17656a3 100644
  
  Example:
  ```
-@@ -1020,11 +1223,12 @@ variable (n : Nat)
+@@ -1020,11 +1241,12 @@ variable (n : Nat)
        IO.println s!"{← ppExpr x} : {← ppExpr (← inferType x)}"
  ```
  -/
@@ -942,7 +960,7 @@ index d1bb776..17656a3 100644
          -- We need to synthesize postponed terms because this is a checkpoint for the auto-bound implicit feature
          -- If we don't use this checkpoint here, then auto-bound implicits in the postponed terms will not be handled correctly.
          Term.synthesizeSyntheticMVarsNoPostponing
-@@ -1034,7 +1238,9 @@ def runTermElabM (elabFn : Array Expr → TermElabM α) : CommandElabM α := do
+@@ -1034,7 +1256,9 @@ def runTermElabM (elabFn : Array Expr → TermElabM α) : CommandElabM α := do
          withReader ({ · with sectionFVars := sectionFVars }) do
            -- We don't want to store messages produced when elaborating `(getVarDecls s)` because they have already been saved when we elaborated the `variable`(s) command.
            -- So, we use `Core.resetMessageLog`.
@@ -953,7 +971,7 @@ index d1bb776..17656a3 100644
            let xs ← Term.addAutoBoundImplicits xs none
            if xs.all (·.isFVar) then
              Term.withoutAutoBoundImplicit <| elabFn xs
-@@ -1046,6 +1252,10 @@ def runTermElabM (elabFn : Array Expr → TermElabM α) : CommandElabM α := do
+@@ -1046,6 +1270,10 @@ def runTermElabM (elabFn : Array Expr → TermElabM α) : CommandElabM α := do
              Meta.withLCtx {} {} <| Meta.forallBoundedTelescope ctxType xs.size fun xs _ =>
                Term.withoutAutoBoundImplicit <| elabFn xs
  
