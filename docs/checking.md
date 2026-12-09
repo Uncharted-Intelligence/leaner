@@ -440,8 +440,10 @@ leaves running on the loop, such as a timer, a socket or a signal watcher, stays
 with the worker for the files it checks next, as its tasks do. What they write
 after the next file has begun, the libraries' references and Lean's registries
 included, that file finds, where `lean` ends them with the file's process; so
-does the next request of a pool's worker with `--mt-workers`. `--strict`
-refuses a file's or a candidate's code that starts them. A signal watcher
+do the next request of a pool's worker with `--mt-workers`, of the resident
+checker's with `--mt-worker` and of the inline checker, and the next step of
+the tactic server. `--strict` refuses a file's, a candidate's or a tactic's
+code that starts them. A signal watcher
 takes its signal over while it watches, and one for
 `SIGUSR1`, `SIGALRM` or `SIGXCPU`, the signals by which a worker is canceled and
 held to `--timeout`, keeps them from stopping the check; the worker takes them
