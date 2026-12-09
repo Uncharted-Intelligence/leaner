@@ -574,6 +574,21 @@ class LeanerCheck(unittest.TestCase):
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
         self.assertTrue(done.stdout.splitlines()[-1].startswith("1 of 2 correct, 1 wrong ("), done.stdout)
 
+    def test_a_file_whose_code_ends_the_process_with_status_0_is_wrong(self):
+        # `lean` stops at the `#eval`, without checking the false theorem after it or the one before it in another
+        # thread, and exits with the status given: 0, as for a correct file. Leaner reports the file wrong, as a worker
+        # that died (docs/cli.md), from a command and from a tactic alike, and checks the files after it.
+        (self.dir / "exits.lean").write_text("#eval (IO.Process.exit 0 : IO Unit)\ntheorem bad : 1 = 2 := rfl\n")
+        (self.dir / "exits_tactic.lean").write_text(
+            "import Lean\ntheorem bad : 1 = 2 := by\n  run_tac (IO.Process.exit 0 : IO Unit)\n")
+        done = leaner("check", "--jobs", "1", "--json", "exits.lean", "exits_tactic.lean", "good.lean", cwd=self.dir)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        verdicts = {v["id"]: v for v in map(json.loads, done.stdout.splitlines())}
+        self.assertEqual({k: v["ok"] for k, v in verdicts.items()},
+                         {"exits.lean": False, "exits_tactic.lean": False, "good.lean": True}, done.stdout)
+        for name in ("exits.lean", "exits_tactic.lean"):
+            self.assertTrue(any("worker died" in e for e in verdicts[name]["errors"]), verdicts[name])
+
     def test_a_file_runs_its_tasks_alongside_it(self):
         # In `lean`, a task that a file starts runs on a thread of its own, alongside the code that started it.
         # The engine's single-threaded workers ran it to its end there and then: a watcher that sleeps and then

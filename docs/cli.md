@@ -79,7 +79,10 @@ These things still differ from `lean`:
   interruption that the file's own code throws, or the maximum recursion depth
   or the heartbeat limit reached. An exception that ends the elaboration of a
   theorem's statement leaves nothing of the theorem, and a file whose
-  `#guard_msgs` takes its error is correct, as `lean` finds it.
+  `#guard_msgs` takes its error is correct, as `lean` finds it. A file whose
+  code ends the process, such as `#eval (IO.Process.exit 0 : IO Unit)`, is
+  wrong, reported as a worker that died: `lean` stops there, without checking
+  the rest of the file, and exits with the code given, 0 in this case.
 - A process checks the files given to it one after another. Each file starts as
   `lean FILE` starts, with the linters that its imports register, with Lean's
   own registries that code can add to after the imports as the imports left them
