@@ -2075,6 +2075,23 @@ class SpeedFeatures(unittest.TestCase):
         self.assertEqual([(r["id"], r["ok"]) for r in got], [("edge", True)], done.stdout + done.stderr[-3000:])
         self.assertIn(" ended: its request left a task running; spare ", done.stderr)
 
+    def test_a_check_on_several_threads_has_all_of_its_timeout(self):
+        # `--timeout` limits a check's wall-clock time (docs/checking.md). The worker armed RLIMIT_CPU with it, which
+        # counts the CPU seconds of every thread: a whole file (`--files`, whose worker runs its tasks on threads of
+        # their own) whose code ran on several threads at once used them up in a fraction of that time, and its worker
+        # was ended, the request answered `worker died (crash, timeout, or memory limit)` (B542). Here the file spins
+        # four threads for 2 s of wall time under `--timeout 5`, 8 CPU seconds where four cores are free.
+        if (os.cpu_count() or 1) < 2:
+            self.skipTest("needs two cores")
+        spin = ("def spin (ms : Nat) : IO Unit := do\n  let t0 ← IO.monoMsNow\n  repeat\n"
+                "    if (← IO.monoMsNow) - t0 ≥ ms then break\n\n"
+                "#eval show IO Unit from do\n"
+                "  let ts ← (List.range 4).mapM fun _ => IO.asTask (spin 2000) (prio := .dedicated)\n"
+                "  for t in ts do\n    match ← IO.wait t with\n    | .ok _ => pure ()\n    | .error e => throw e\n\n"
+                "theorem t : True := trivial\n")
+        got = batch([dict(id="spin", cmd=spin)], "--mode", "pool", "--files", "--jobs", "1", "--timeout", "5")
+        self.assertEqual([(r["id"], r["ok"]) for r in got], [("spin", True)], got)
+
     def test_a_request_is_not_blamed_for_a_spare_that_died_before_it_was_needed(self):
         # A lane drove the spare it took without knowing whether it was alive. One that died while it waited, killed
         # from outside (by Linux's OOM killer, say), failed the first request sent to it, which was answered `worker

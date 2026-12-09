@@ -939,8 +939,9 @@ private def sharingOptsUnset (opts : Options) (scope? : Option Nat) : Options :=
     unless opts.contains k do opts := opts.insert k v
   return opts
 
-/-- The time left before the worker's alarm (`--timeout`, which ends the process), by the wall clock or by CPU seconds,
-whichever is nearer, in nanoseconds; `0` when no alarm is armed (`runtime/turbo.c`). -/
+/-- The time left before the worker's alarm (`--timeout`, which ends the process), by the wall clock, in nanoseconds;
+`0` when no alarm is armed (`runtime/turbo.c`). The CPU seconds counted with it do not end the process before then
+(B542). -/
 @[extern "lean_turbo_time_left_ns"] private opaque timeLeftNs : BaseIO UInt64
 
 /-- Why an elaboration was refused that `elaborateDoingTheWork` had to elaborate again and could not: it overflowed a
