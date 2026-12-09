@@ -94,14 +94,17 @@ private def validate (directory : System.FilePath) : IO System.FilePath := do
 only after all checks pass. An unexpected loader/initializer error is fatal: once
 initialization has begun it is unsafe to pretend that no global state changed. -/
 def load (directory : String) : IO (Option String) := do
+  -- Its lines are the engine's log, which cannot fail the run: `logStream` in Turbo/Check.lean, which this module does
+  -- not import, so that `IO.eprintln` here is Init's, which throws where standard error has no reader, and a pool with a
+  -- bundle exited without an answer (B551).
   let path? ← try
       pure (some (← validate directory))
     catch e =>
-      IO.eprintln s!"[leaner] native tactics disabled: {e}"
+      try IO.eprintln s!"[leaner] native tactics disabled: {e}" catch _ => pure ()
       pure none
   if let some path := path? then
     Lean.withImporting (Lean.loadPlugin path (some "initialize_LeanTurboNative"))
-    IO.eprintln s!"[leaner] native tactics loaded: {path}"
+    try IO.eprintln s!"[leaner] native tactics loaded: {path}" catch _ => pure ()
     return some directory
   return none
 

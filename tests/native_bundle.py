@@ -61,6 +61,22 @@ def main():
             assert [r[1] for r in answers] == [True, False], got.stdout
             return answers, got.stderr
 
+        def check_unread(path):
+            # The engine's log cannot fail a run (`logStream` in Turbo/Check.lean): a pool whose standard error has no
+            # reader answers as one whose has. The lines on loading a bundle, "loaded" or "disabled", went through
+            # Init's `IO.eprintln`, which throws there, and the pool exited 1 without an answer (B551).
+            command = [lean, "-j1", "--turbo", "--mode", "pool", "--jobs", "1", "--spares", "0",
+                       "--imports", "TurboNativeFixture", "--scratch", root / "scratch", "--native-tactics", path]
+            r, w = os.pipe()
+            os.close(r)
+            try:
+                got = subprocess.run([str(x) for x in command], stdout=subprocess.PIPE, stderr=w, text=True,
+                                     timeout=120, input="".join(json.dumps(x) + "\n" for x in rows), env=env)
+            finally:
+                os.close(w)
+            assert got.returncode == 0, (path, got.returncode, got.stdout)
+            return [(r["id"], r["ok"], sorted(r["axioms"])) for r in map(json.loads, got.stdout.splitlines())]
+
         ver = parse_core_version(lean)
         bundle = root / "bundle"
         if ver == (4, 35, 0):
@@ -71,6 +87,7 @@ def main():
             baseline, _ = check()
             native, log = check(bundle)
             assert native == baseline and "native tactics loaded" in log, log
+            assert check_unread(bundle) == baseline
             # A snapshot image follows the initializers of the process that saved it, native ones
             # included, so it is good only with the bundle it was saved with.
             with_bundle, without = root / "with.snap", root / "without.snap"
@@ -95,6 +112,7 @@ def main():
                 (bundle / "manifest.json").write_text(json.dumps(changed))
                 got, log = check(bundle)
                 assert got == baseline and "native tactics disabled" in log, (fault, log)
+                assert check_unread(bundle) == baseline, fault
             print("PASS: built native tactic, native/interpreted verdict and axiom parity, identity mismatch fallback, snapshot image bundle checks")
         else:
             refused = subprocess.run(

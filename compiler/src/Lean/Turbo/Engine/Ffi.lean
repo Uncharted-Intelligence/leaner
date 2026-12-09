@@ -126,7 +126,11 @@ def keptStateLost : String :=
 
 /-- Give back the working directory and the environment variables kept by `keepProcessState`, after a request (B462). -/
 def restoreKeptState : IO Unit := do
-  try restoreProcessState catch e => IO.eprintln s!"[leaner] WARNING: {keptStateLost} ({e})"
+  -- A line of the engine's log, which cannot fail the request: `logStream` in Turbo/Check.lean, which this module does
+  -- not import, so that `IO.eprintln` here is Init's, which throws where standard error has no reader (B551).
+  try restoreProcessState
+  catch e =>
+    try IO.eprintln s!"[leaner] WARNING: {keptStateLost} ({e})" catch _ => pure ()
 
 /-- On macOS the `leaner` command and the Python package start the engine with
 `OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES`, which the Objective-C runtime reads only when a process starts, and with
@@ -138,7 +142,9 @@ environment that `lean FILE` gives it (B463). -/
 directory and the environment variables that each request begins with (B462). -/
 def keepCheckingState : IO Unit := do
   hideLaunchSwitch
-  try keepProcessState catch e => IO.eprintln s!"[leaner] WARNING: {keptStateLost} ({e})"
+  try keepProcessState
+  catch e =>
+    try IO.eprintln s!"[leaner] WARNING: {keptStateLost} ({e})" catch _ => pure ()
 
 /-- Pin the current process to a single CPU. Throws when the kernel refuses, as
 it does for a CPU outside this process's cgroup cpuset (a `taskset` mask does
