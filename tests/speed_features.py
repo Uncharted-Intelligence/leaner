@@ -2101,6 +2101,21 @@ class SpeedFeatures(unittest.TestCase):
         got = batch([row], "--mode", "pool", "--jobs", "1", "--timeout", str(2 ** 32 + 1))
         self.assertEqual([(r["id"], r["ok"]) for r in got], [("sleep", True)], got)
 
+    def test_a_memory_limit_past_64_bits_is_not_a_small_one(self):
+        # `--mem-mb` was made bytes modulo 2^64: `--mem-mb 17592186044417` (2^44 + 1) set an address-space limit of one
+        # mebibyte, of which every worker died on Linux (B563). The proof reads its worker's limit with a shell's
+        # `ulimit -v`. macOS refuses such a limit (`setrlimit` fails), so that none is set there either way;
+        # tests/elab/engineLimitBytes.lean checks the conversion itself.
+        if os.uname().sysname != "Linux":
+            self.skipTest("an address-space limit is set on Linux only")
+        cmd = ("#eval show IO Unit from do\n"
+               "  let out ← IO.Process.output { cmd := \"/bin/sh\", args := #[\"-c\", \"ulimit -v\"] }\n"
+               "  unless out.stdout == \"unlimited\\n\" do\n"
+               "    throw <| IO.userError s!\"an address-space limit of {out.stdout} KiB\"\n\n"
+               "theorem proof : True := trivial\n")
+        got = batch([request(cmd=cmd)], "--mode", "pool", "--jobs", "1", "--mem-mb", str(2 ** 44 + 1))
+        self.assertEqual([(r["id"], r["ok"]) for r in got], [("proof", True)], got)
+
     def test_a_cpu_limit_signal_that_no_armed_check_explains_does_not_end_the_worker(self):
         # The worker's SIGXCPU handler ended the process whenever no check's alarm was armed. Since B542 raises the
         # CPU limit while a check's code runs on several threads, such signals come often, and one raised as the check

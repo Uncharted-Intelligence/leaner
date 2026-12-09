@@ -871,7 +871,7 @@ partial def workerLoop (cfg : Config) (warm : Command.State) (reqs : Array Req)
   hOut.putStr s!"{← getPid}\n"
   hOut.flush
   if cfg.memLimitMb > 0 then
-    setLimits (UInt64.ofNat (cfg.memLimitMb * 1024 * 1024)) 0
+    setLimits (limitBytes cfg.memLimitMb) 0
   let mut served := false
   -- A worker whose file or request left a task running ends once it has answered, so that the task cannot write in
   -- what the next file or request reads (B520), and the pool takes a spare for it (B154). Not without spares, where
@@ -1459,7 +1459,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
         -- Both caps in the child, before it starts: this is the one place
         -- besides a pool worker where breaching them costs a single check.
         if cfg.memLimitMb > 0 then
-          setLimits (UInt64.ofNat (cfg.memLimitMb * 1024 * 1024)) 0
+          setLimits (limitBytes cfg.memLimitMb) 0
         if cfg.timeoutS > 0 then setLimits 0 (limitSecs cfg.timeoutS)
         try installCancelHandler catch _ => pure ()
         -- What the kernel built for a check that a deadline stops is kept, not freed before the verdict: the child

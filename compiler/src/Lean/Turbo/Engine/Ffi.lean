@@ -78,6 +78,10 @@ become a short one (`--timeout 4294967297` armed an alarm of one second, B550), 
 theirs. -/
 def limitSecs (secs : Nat) : UInt32 := UInt32.ofNat (min secs 0xFFFFFFFF)
 
+/-- `--mem-mb`'s megabytes in bytes as `setLimits` takes them: capped, not taken modulo 2^64, so that a huge limit
+does not become a small one (`--mem-mb 17592186044417` set one of a mebibyte) or none (B563). -/
+def limitBytes (mb : Nat) : UInt64 := UInt64.ofNat (min (mb * 1024 * 1024) 0xFFFFFFFFFFFFFFFF)
+
 /-- Arm only the wall-clock alarm, without an `RLIMIT_CPU` soft signal.
 
 Disposable tactic children need a wall backstop but should not produce a core
