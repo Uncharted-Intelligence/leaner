@@ -249,6 +249,20 @@ class LeanerCheck(unittest.TestCase):
             self.assertFalse(row["ok"], row)
             self.assertIn("maximum number of heartbeats (1000)", " ".join(row["errors"]), row)
 
+    def test_a_file_realizes_from_its_imports_for_itself_whatever_was_checked_before(self):
+        # What a file realizes from imported declarations, the equations of an imported `match` say, is named under
+        # its module when private. A worker kept what one file realized for the files it checked next: the next file
+        # that realized the same took the first one's equations, and adding its own panicked (B539). With
+        # LEAN_ABORT_ON_PANIC set, as Lean's own tests set it, that file's worker died, where `lean FILE` checks
+        # every file with what that file realizes.
+        for name in ("first", "second"):
+            (self.dir / f"{name}.lean").write_text("example (a : Nat) : Nat.add a 2 = a + 2 := by\n  conv => lhs; cbv\n")
+        done = subprocess.run([str(LEANER), "check", "first.lean", "second.lean", "--jobs", "1", "--timeout", "60"],
+                              cwd=self.dir, capture_output=True, text=True, env=dict(ENV, LEAN_ABORT_ON_PANIC="1"),
+                              timeout=120)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertTrue(done.stdout.startswith("2 of 2 correct ("), done.stdout + done.stderr)
+
     def check_tasks_at_once(self, n, threads="4"):
         # n tasks queued at once (the dependents of one promise), each waiting up to 5 s for all n to start. Four
         # threads wherever it runs (`LEAN_NUM_THREADS`, which Leaner reads for a whole file's worker; `lean` gives a
