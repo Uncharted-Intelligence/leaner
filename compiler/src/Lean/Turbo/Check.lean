@@ -77,10 +77,12 @@ structure Result where
 
 /-- The references in which a file's or a request's commands can keep state for the commands after them, outside Lean's
 command state: those that the imported libraries made with `initialize` (an `[init]` declaration of type `IO.Ref` or
-`ST.Ref`, or the reference of one of type `Std.Mutex` (B479), `Std.RecursiveMutex` or `Std.SharedMutex` (B486), named
-directly or through an `abbrev` (B487), in a module outside `Init`, `Std`, `Lean` and `Lake`), in which Mathlib keeps a
-file's own state (`#allow_unused_tactic`, the `linter.minImports` linter, whether `linter.style.header` found the file
-imported in its library's root) and the hooks of its tactics (`ring_nf`'s cleanup, `linarith`'s preprocessing), Lean's
+`ST.Ref`, or the reference of one of type `Std.Mutex` (B479), `Std.RecursiveMutex` or `Std.SharedMutex` (B486), or the
+reference that is the state of an environment extension it registered, of type `EnvExtension (IO.Ref _)` (B502),
+named directly or through an `abbrev` (B487), in a module outside `Init`, `Std`, `Lean` and `Lake`), in which Mathlib
+keeps a file's own state (`#allow_unused_tactic`, the `linter.minImports` linter, whether `linter.style.header` found
+the file imported in its library's root, the index of imported lemmas that `rw??` builds and extends as it searches)
+and the hooks of its tactics (`ring_nf`'s cleanup, `linarith`'s preprocessing), Lean's
 own registries that code can add to after the imports (`leanRegistries`) and its settings that `lean` sets once, as it
 starts (`leanSettings`). A process that checks one file or request after another keeps what each leaves in them, where
 `lean` begins every file with the values that the imports left. Each is listed with that value, recorded by the first
@@ -149,6 +151,14 @@ private unsafe def importedLibraryRefsUnsafe (env : Environment) : IO (Array (IO
       let type := unfoldReducibleHead env' ci.type 8
       if type.isAppOf ``IO.Ref || type.isAppOf ``ST.Ref then
         if let .ok ref := env.evalConst (checkMeta := false) (IO.Ref Nat) {} decl then
+          refs := refs.push (ref, ← ref.get)
+      else if type.isAppOfArity ``EnvExtension 1 &&
+          (let state := unfoldReducibleHead env' type.appArg! 8; state.isAppOf ``IO.Ref || state.isAppOf ``ST.Ref) then
+        -- An environment extension whose state is a reference: every environment made from the imported one holds that
+        -- same reference, and what a file or request puts in it stays for the ones after it (B502).
+        if let .ok ext := env.evalConst (checkMeta := false) (EnvExtension (IO.Ref Nat)) {} decl then
+          let _ : Inhabited (IO.Ref Nat) := ⟨← IO.mkRef 0⟩
+          let ref := ext.getState env (asyncMode := .local)
           refs := refs.push (ref, ← ref.get)
       else
         -- A mutex holds its value in a reference, which `atomically` hands to what it runs (B479), and so do the

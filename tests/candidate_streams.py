@@ -433,6 +433,57 @@ class CandidateStreams(unittest.TestCase):
                                                 "ssets": True, "splain": False, "sother": True},
                                      done.stdout + done.stderr[-2000:])
 
+    def test_each_request_begins_with_what_its_header_leaves_in_a_librarys_extension_reference(self):
+        # A library can keep state in a reference that is the state of an environment extension it registers
+        # (`registerEnvExtension (IO.mkRef ...)`), as Mathlib's `rw??` keeps its index of imported lemmas: every
+        # environment made from the imported one holds that same reference, and a candidate that needs a flag that only
+        # another request's header sets was accepted after that request, also under `--strict` (through that request's
+        # trusted header) and in the tactic server (B502), where `lean FILE` begins every file with a fresh one.
+        with tempfile.TemporaryDirectory(prefix="leaner-streams-") as scratch:
+            Path(scratch, "ExtFlag.lean").write_text(
+                "import Lean\nopen Lean Elab Command Tactic\n\n"
+                "initialize defaultFlag : IO.Ref Bool ← IO.mkRef false\n"
+                "instance : Inhabited (IO.Ref Bool) := ⟨defaultFlag⟩\n\n"
+                "initialize flagExt : EnvExtension (IO.Ref Bool) ← registerEnvExtension (IO.mkRef false)\n\n"
+                "elab \"set_flag\" : command => do (flagExt.getState (← getEnv)).set true\n\n"
+                "elab \"flagged\" : tactic => do\n"
+                "  unless ← (flagExt.getState (← getEnv)).get do throwError \"the flag is not set\"\n"
+                "  evalTactic (← `(tactic| trivial))\n")
+            built = subprocess.run([LEAN, "-o", "ExtFlag.olean", "ExtFlag.lean"], cwd=scratch,
+                                   capture_output=True, text=True, env=ENV)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            env = dict(ENV, LEAN_PATH=scratch)
+            rows = [dict(id="sets", header="set_flag", cmd="theorem t : True := by\n  flagged", target="t",
+                         statement="True"),
+                    dict(id="plain", cmd="theorem t : True := by\n  flagged", target="t", statement="True"),
+                    dict(id="other", header="set_flag", cmd="theorem t : 1 = 1 := by\n  flagged", target="t",
+                         statement="1 = 1")]
+            # With a snapshot image, the reference is in the image, where the imports left it.
+            snap = os.path.join(scratch, "flags.snap")
+            saved = subprocess.run([LEAN, "-j2", "--turbo", "--mode", "pool", "--jobs", "1", "--scratch", scratch,
+                                    "--imports", "Lean,ExtFlag", "--save-snapshot", snap],
+                                   input="", capture_output=True, text=True, env=env, timeout=120)
+            self.assertEqual(saved.returncode, 0, saved.stderr[-2000:])
+            for mode in (["pool"], ["pool", "--stream"], ["pool", "--strict"], ["pool", "--header-cache", "4"],
+                         ["pool", "--warm-contexts"], ["pool", "--snapshot", snap], ["inline"]):
+                with self.subTest(mode=mode):
+                    done = subprocess.run([LEAN, "-j2", "--turbo", "--mode", *mode, "--jobs", "1", "--scratch", scratch,
+                                           "--imports", "Lean,ExtFlag"],
+                                          input="".join(json.dumps(r) + "\n" for r in rows),
+                                          capture_output=True, text=True, env=env, timeout=120)
+                    verdicts = {r["id"]: r["ok"] for r in map(json.loads, done.stdout.splitlines())}
+                    self.assertEqual(verdicts, {"sets": True, "plain": False, "other": True},
+                                     done.stdout + done.stderr[-2000:])
+            with self.subTest(mode="tactic"):
+                server = Engine(self, "--mode", "tactic", imports="Lean,ExtFlag", env=env)
+                server.send(dict(id="sets", op="init", decl="theorem t : True := by", preamble="set_flag"),
+                            dict(id="plain", op="init", decl="theorem t : True := by"))
+                states = {a["id"]: a["state"] for a in [server.answer() for _ in range(2)]}
+                server.send(*(dict(id=id, op="apply", state=states[id], tactic="flagged") for id in ("plain", "sets")))
+                answers = {a["id"]: a for a in [server.answer() for _ in range(2)]}
+                self.assertIn("the flag is not set", answers["plain"].get("error") or "", answers)
+                self.assertTrue(answers["sets"].get("proved"), answers)
+
     def test_a_log_nobody_reads_costs_nothing(self):
         # The reader of the engine's standard error went away. A candidate that printed was refused for it,
         # the lane that had to say a worker died never put the spare in its place, and the pool ended with

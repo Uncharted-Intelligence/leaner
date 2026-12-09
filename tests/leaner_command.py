@@ -1187,6 +1187,36 @@ class LeanerCheck(unittest.TestCase):
         verdicts = {v["id"]: v["ok"] for v in map(json.loads, done.stdout.splitlines())}
         self.assertEqual(verdicts, {"a.lean": True, "b.lean": False, "c.lean": False}, done.stdout + done.stderr)
 
+    def test_a_file_starts_with_what_its_imports_left_in_a_librarys_extension_reference(self):
+        # A library can keep a file's state in a reference that is the state of an environment extension it registers
+        # (`registerEnvExtension (IO.mkRef ...)`), as Mathlib's `rw??` keeps its index of imported lemmas: every
+        # environment made from the imported one holds that same reference. A worker checks one file after another,
+        # and the reference kept what the file before had put there: `b.lean`, whose tactic needs a flag that only
+        # `a.lean` sets, was correct after it (B502), where `lean` rejects it.
+        lib = ("import Lean\nopen Lean Elab Command Tactic\n\n"
+               "initialize defaultFlag : IO.Ref Bool ← IO.mkRef false\n"
+               "instance : Inhabited (IO.Ref Bool) := ⟨defaultFlag⟩\n\n"
+               "initialize flagExt : EnvExtension (IO.Ref Bool) ← registerEnvExtension (IO.mkRef false)\n\n"
+               "elab \"set_flag\" : command => do (flagExt.getState (← getEnv)).set true\n\n"
+               "elab \"flagged\" : tactic => do\n"
+               "  unless ← (flagExt.getState (← getEnv)).get do throwError \"the flag is not set\"\n"
+               "  evalTactic (← `(tactic| trivial))\n")
+        (self.dir / "ExtFlag.lean").write_text(lib)
+        comp = subprocess.run([str(LEAN), "-o", "ExtFlag.olean", "ExtFlag.lean"], cwd=self.dir, capture_output=True,
+                              text=True, env=ENV)
+        self.assertEqual(comp.returncode, 0, comp.stdout + comp.stderr)
+        env = dict(ENV, LEAN_PATH=str(self.dir))
+        files = {"a.lean": ("import ExtFlag\n\nset_flag\n\ntheorem a : True := by flagged\n", True),
+                 "b.lean": ("import ExtFlag\n\ntheorem b : True := by flagged\n", False)}
+        for name, (text, ok) in files.items():
+            (self.dir / name).write_text(text)
+            done = subprocess.run([str(LEAN), name], cwd=self.dir, capture_output=True, text=True, env=env)
+            self.assertEqual(done.returncode == 0, ok, (name, done.stdout + done.stderr))
+        done = subprocess.run([str(LEANER), "check", "--json", "--jobs", "1", *files], cwd=self.dir,
+                              capture_output=True, text=True, env=env, timeout=120)
+        verdicts = {v["id"]: v["ok"] for v in map(json.loads, done.stdout.splitlines())}
+        self.assertEqual(verdicts, {"a.lean": True, "b.lean": False}, done.stdout + done.stderr)
+
     def test_a_file_that_turns_off_leans_snapshot_option_is_checked_as_lean_checks_it(self):
         # The checker elaborated a whole file as `lean` does (linters on a copy of the command's state, a theorem's
         # messages kept in its task) only in options with `internal.cmdlineSnapshots` on, which it sets for a file as
