@@ -4402,11 +4402,13 @@ class SpeedFeatures(unittest.TestCase):
                 self.assertEqual(os.listdir(scratch), ["blocks"], mode)
                 self.assertEqual(os.listdir(os.path.join(scratch, "blocks")), ["pb-1-1-0.bin"], mode)
         # The helpers' files are gone as soon as the request is answered, before the process ends with its directory:
-        # read here while a streaming pool waits for its next request.
-        with tempfile.TemporaryDirectory(prefix="leaner-blocks-") as scratch:
+        # read here while a streaming pool waits for its next request. Standard error goes to a file, as in the other
+        # tests that trace the helpers: a pipe read only after the answer, with room for less than their trace, kept a
+        # helper waiting on its write, its parent on the helper, and the test on the answer (B567).
+        with tempfile.TemporaryDirectory(prefix="leaner-blocks-") as scratch, tempfile.TemporaryFile("w+t") as log:
             p = subprocess.Popen([LEAN, "-j2", "--turbo", "--imports", "Lean", "--jobs", "1", "--mode", "pool",
                                   "--stream", "--block-helpers", "3", "--scratch", scratch], env=env, text=True,
-                                 bufsize=1, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                 bufsize=1, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log)
             try:
                 p.stdin.write(json.dumps(request(cmd=cmd)) + "\n")
                 p.stdin.flush()
@@ -4416,14 +4418,14 @@ class SpeedFeatures(unittest.TestCase):
                 own = os.listdir(scratch)
                 left = sorted(os.listdir(os.path.join(scratch, own[0], "blocks"))) if len(own) == 1 else None
                 p.stdin.close()
-                err = p.stderr.read()
                 p.wait(timeout=60)
             finally:
                 if p.poll() is None:
                     p.kill()
                     p.wait()
                 p.stdout.close()
-                p.stderr.close()
+            log.seek(0)
+            err = log.read()
             self.assertTrue(answer["ok"], (answer, err[-2000:]))
             self.assertEqual(len(own), 1, own)
             self.assertEqual(left, [], err[-2000:])
