@@ -588,6 +588,7 @@ class AsyncTacticServer:
             axioms=axioms,
             bad_axioms=bad_axioms,
             used_sorry=bool(response.get("used_sorry", False)),
+            declared_axiom=bool(response.get("declared_axiom", False)),
             open_mvars=bool(response.get("open_mvars", False)),
             kernel_ok=kernel_ok,
             reason=reason,

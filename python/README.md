@@ -149,9 +149,11 @@ loaded, so the first request after a start waits for that under
 `start_timeout_s` (600 s) instead.
 
 `done` means that no goals are left; `proved` means that the finished proof also
-passed Lean's kernel. Neither excludes `sorry`, which closes every goal: count a
-step as a proof when `proved` is true and `used_sorry` is not, or open the server
-with `strict=True`, which refuses `sorry`.
+passed Lean's kernel. Neither excludes `sorry`, which closes every goal, nor an
+axiom that the proof declared itself (`declared_axiom`; a step's `run_tac` can
+declare one): count a step as a proof when `proved` is true and neither
+`used_sorry` nor `declared_axiom` is, or open the server with `strict=True`,
+which refuses both.
 
 `TacticServerPool` shares a few server processes among many searches, and
 `leaner.aio` has `AsyncTacticServer` and `AsyncTacticServerPool` for asyncio.

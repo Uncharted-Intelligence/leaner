@@ -269,6 +269,33 @@ class PolicyDefaults(unittest.TestCase):
                 result = server.call(op="apply", state=state["state"], tactic="native_decide")
                 self.assertEqual(result.get("proved", False), expected, result)
 
+    def test_a_tactic_server_says_when_a_proof_rests_on_an_axiom_of_its_own(self):
+        # A step's code can declare an axiom with its goal as the type and close the goal with it: the false statement
+        # was `proved` without `sorry`, and nothing in the answer said so but the axiom's name (B506), where the pool
+        # reports `declared_axiom` and README tells programs to refuse it. The answer now says it too, for an axiom the
+        # preamble declares as well, as the pool does for a header's; `--strict` refuses the step.
+        by_axiom = ("run_tac do\n  let g ← Lean.Elab.Tactic.getMainGoal\n"
+                    "  let ty ← Lean.instantiateMVars (← g.getType)\n"
+                    "  Lean.addDecl (.axiomDecl { name := `byAxiom, levelParams := [], type := ty, isUnsafe := false })\n"
+                    "  g.assign (Lean.mkConst `byAxiom)")
+        with speed_features.Server("--mode", "tactic") as server:
+            state = server.call(op="init", decl="theorem t : 2 + 2 = 5 := by")
+            result = server.call(op="apply", state=state["state"], tactic=by_axiom)
+            self.assertEqual((result.get("proved"), result.get("used_sorry"), result.get("declared_axiom")),
+                             (True, False, True), result)
+            state = server.call(op="init", preamble="axiom ax : 2 + 2 = 5", decl="theorem t : 2 + 2 = 5 := by")
+            result = server.call(op="apply", state=state["state"], tactic="exact ax")
+            self.assertEqual((result.get("proved"), result.get("declared_axiom")), (True, True), result)
+            state = server.call(op="init", decl="theorem t : 2 + 2 = 4 := by")
+            result = server.call(op="apply", state=state["state"], tactic="decide")
+            self.assertEqual((result.get("proved"), result.get("declared_axiom")), (True, False), result)
+            result = server.call(op="apply", state=state["state"], tactic="exact Classical.choice ⟨rfl⟩")
+            self.assertEqual((result.get("proved"), result.get("declared_axiom")), (True, False), result)
+        with speed_features.Server("--mode", "tactic", "--strict") as server:
+            state = server.call(op="init", decl="theorem t : 2 + 2 = 5 := by")
+            result = server.call(op="apply", state=state["state"], tactic=by_axiom)
+            self.assertFalse(result.get("proved", False), result)
+
     def test_strict_checks_the_options_a_tactic_server_init_sets(self):
         # The `init` of a strict server is trusted, but may not set the options a candidate may not
         # (docs/checking.md, which said `init` was not filtered at all).

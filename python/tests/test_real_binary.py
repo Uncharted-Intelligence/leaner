@@ -454,6 +454,32 @@ def test_sorry_is_reported_and_refused_under_strict() -> None:
 
 
 @needs_real
+def test_an_axiom_a_step_declares_is_reported_and_refused_under_strict() -> None:
+    """A step's code can declare an axiom with its goal as the type and close the goal with it.
+
+    Lean accepts that, so the proof is `proved` and uses no `sorry`; the state says
+    `declared_axiom`, which a search that counts proofs must refuse too, and `strict`
+    refuses the step.
+    """
+    from leaner import LeanerRequestError
+
+    by_axiom = (
+        "run_tac do\n  let g ← Lean.Elab.Tactic.getMainGoal\n"
+        "  let ty ← Lean.instantiateMVars (← g.getType)\n"
+        "  Lean.addDecl (.axiomDecl { name := `lt_py_ax, levelParams := [], type := ty, isUnsafe := false })\n"
+        "  g.assign (Lean.mkConst `lt_py_ax)"
+    )
+    with TacticServer(heartbeats=400_000, timeout_s=60, strict=True) as server:
+        with pytest.raises(LeanerRequestError):
+            server.apply(server.init("theorem lt_py_false3 : 2 + 2 = 5 := by"), by_axiom)
+    with TacticServer(heartbeats=400_000, timeout_s=60) as server:
+        cheat = server.apply(server.init("theorem lt_py_false4 : 2 + 2 = 5 := by"), by_axiom)
+        assert cheat.proved and not cheat.used_sorry and cheat.declared_axiom
+        real = server.apply(server.init("theorem lt_py_real2 (n : Nat) : n + 0 = n := by"), "simp")
+        assert real.proved and not real.declared_axiom
+
+
+@needs_real
 def test_a_hand_assigned_goal_is_not_a_proof() -> None:
     """The axiom closure cannot catch this one; only the kernel can.
 

@@ -527,6 +527,7 @@ class TacticServer:
             axioms=axioms,
             bad_axioms=bad_axioms,
             used_sorry=used_sorry,
+            declared_axiom=bool(d.get("declared_axiom", False)),
             open_mvars=open_mvars,
             kernel_ok=kernel_ok,
             reason=reason,

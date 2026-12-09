@@ -480,8 +480,11 @@ are immutable, so a search can come back to any of them. A state's answer has
 `goals`, `n_goals` and `done`, and once no goals are left, `proved`: the finished
 term passed the kernel and its axioms satisfy the policy. Count `proved`, not
 `done`: `sorry` closes every goal. Without `--strict` a proof by `sorry` is
-reported as `proved` with `used_sorry: true`, as Lean compiles it with a warning;
-under `--strict` the step is refused.
+reported as `proved` with `used_sorry: true`, as Lean compiles it with a warning,
+and a proof that rests on an axiom it declared itself (a step's `run_tac` can
+declare one with the goal as its type) as `proved` with `declared_axiom: true`,
+as Lean accepts it: refuse both for tactics you did not write. Under `--strict`
+the step is refused.
 
 A step may carry its own `heartbeats` and `timeout_ms`. A step past its timeout
 is stopped where Lean looks for an interruption, as is the kernel's check of a

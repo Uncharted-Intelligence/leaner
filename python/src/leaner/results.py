@@ -218,6 +218,9 @@ class ProofState:
     axioms: tuple[str, ...] = ()
     bad_axioms: tuple[str, ...] = ()
     used_sorry: bool = False
+    #: The finished proof rests on an axiom declared after the imports, by the preamble, the
+    #: declaration or a step's code. Lean accepts that, and so does `proved` without `strict`.
+    declared_axiom: bool = False
     open_mvars: bool = False
     kernel_ok: bool = False
     reason: str = ""
@@ -225,7 +228,9 @@ class ProofState:
 
     @property
     def is_complete(self) -> bool:
-        """Finished proof accepted by Lean's kernel without `sorry`."""
+        """Finished proof accepted by Lean's kernel without `sorry`. Like `proved`, without `strict`
+        it holds for a proof that rests on an axiom of its own (`declared_axiom`): refuse those too
+        for tactics you did not write, or open the server with `strict=True`."""
         return self.proved and not self.used_sorry
 
     @property

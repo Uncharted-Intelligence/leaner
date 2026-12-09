@@ -169,6 +169,10 @@ structure Verdict where
   reason : String := ""
   /-- Closed kernel-checked term satisfying the selected axiom policy. -/
   proved : Bool := false
+  /-- The finished proof rests on an axiom declared after the imports, by the preamble, the declaration or a step's
+  code, which Lean accepts as the pool does (its `declared_axiom`): a proof that counts only if its own axioms do (B506).
+  `--strict` refuses it (`bad`). -/
+  declaredAxiom : Bool := false
 
 /-- Modules the runtime environment must import for this mode to work.
 `Lean.Turbo.Engine.Capture` is required: the sentinel tactic has to be resolvable in the
@@ -677,7 +681,7 @@ private def judge (ps : ProofState) (goals : List MVarId) (warm : Environment) (
     else kernelErr.getD ""
   return { axioms := axs, bad := bad, openMVars := holes,
            kernelOk := kernelErr.isNone && !holes, reason := reason,
-           proved := bad.isEmpty && !holes && kernelErr.isNone }
+           proved := bad.isEmpty && !holes && kernelErr.isNone, declaredAxiom := axs.any (!warm.contains ·) }
 
 /-- Run `k` in the local context of the goal the proof opened with, where Lean runs every tactic of a `by`
 block: a tactic that elaborates a term before entering its goal still finds the theorem's variables. -/
@@ -1023,6 +1027,7 @@ private def verdictFields (v : Verdict) : List (String × Json) :=
    ("axioms", names v.axioms),
    ("bad_axioms", names v.bad),
    ("used_sorry", Json.bool (v.axioms.contains ``sorryAx)),
+   ("declared_axiom", Json.bool v.declaredAxiom),
    ("open_mvars", Json.bool v.openMVars),
    ("kernel_ok", Json.bool v.kernelOk),
    ("reason", Json.str v.reason)]
