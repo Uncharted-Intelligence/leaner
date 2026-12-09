@@ -1136,6 +1136,42 @@ class LeanerCheck(unittest.TestCase):
         verdicts = {v["id"]: v["ok"] for v in map(json.loads, done.stdout.splitlines())}
         self.assertEqual(verdicts, {"a.lean": True, "b.lean": False, "c.lean": False}, done.stdout + done.stderr)
 
+    def test_a_file_starts_with_what_its_imports_left_in_references_named_through_an_abbrev(self):
+        # A library can name the type of its reference or its mutex through an `abbrev` (`abbrev FlagRef := IO.Ref
+        # Bool`), which the scan of its `initialize` declarations read only by the type's head: `b.lean` and `c.lean`,
+        # whose tactics need a flag that only `a.lean` sets, were correct after it (B487), where `lean` rejects them.
+        lib = ("import Lean\nopen Lean Elab Command Tactic\n\n"
+               "abbrev FlagRef := IO.Ref Bool\n"
+               "abbrev FlagMutex := Std.Mutex Bool\n\n"
+               "initialize rflag : FlagRef ← IO.mkRef false\n"
+               "initialize mflag : FlagMutex ← Std.Mutex.new false\n\n"
+               "elab \"set_flags\" : command => do\n"
+               "  (rflag : IO.Ref Bool).set true\n"
+               "  (mflag : Std.Mutex Bool).atomically (set true)\n\n"
+               "elab \"rflagged\" : tactic => do\n"
+               "  unless ← (rflag : IO.Ref Bool).get do throwError \"the reference's flag is not set\"\n"
+               "  evalTactic (← `(tactic| trivial))\n\n"
+               "elab \"mflagged\" : tactic => do\n"
+               "  unless ← (mflag : Std.Mutex Bool).atomically get do throwError \"the mutex's flag is not set\"\n"
+               "  evalTactic (← `(tactic| trivial))\n")
+        (self.dir / "Flags.lean").write_text(lib)
+        comp = subprocess.run([str(LEAN), "-o", "Flags.olean", "Flags.lean"], cwd=self.dir, capture_output=True,
+                              text=True, env=ENV)
+        self.assertEqual(comp.returncode, 0, comp.stdout + comp.stderr)
+        env = dict(ENV, LEAN_PATH=str(self.dir))
+        files = {"a.lean": ("import Flags\n\nset_flags\n\ntheorem a : True := by rflagged\n\n"
+                            "theorem a' : True := by mflagged\n", True),
+                 "b.lean": ("import Flags\n\ntheorem b : True := by rflagged\n", False),
+                 "c.lean": ("import Flags\n\ntheorem c : True := by mflagged\n", False)}
+        for name, (text, ok) in files.items():
+            (self.dir / name).write_text(text)
+            done = subprocess.run([str(LEAN), name], cwd=self.dir, capture_output=True, text=True, env=env)
+            self.assertEqual(done.returncode == 0, ok, (name, done.stdout + done.stderr))
+        done = subprocess.run([str(LEANER), "check", "--json", "--jobs", "1", *files], cwd=self.dir,
+                              capture_output=True, text=True, env=env, timeout=120)
+        verdicts = {v["id"]: v["ok"] for v in map(json.loads, done.stdout.splitlines())}
+        self.assertEqual(verdicts, {"a.lean": True, "b.lean": False, "c.lean": False}, done.stdout + done.stderr)
+
     def test_a_file_that_turns_off_leans_snapshot_option_is_checked_as_lean_checks_it(self):
         # The checker elaborated a whole file as `lean` does (linters on a copy of the command's state, a theorem's
         # messages kept in its task) only in options with `internal.cmdlineSnapshots` on, which it sets for a file as
