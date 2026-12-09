@@ -420,6 +420,36 @@ class CandidateStreams(unittest.TestCase):
                 answer = resident.answer()
                 self.assertTrue(answer["ok"], answer)
 
+    def test_a_candidate_after_a_header_with_windows_line_endings_is_read_whole(self):
+        # Since B521 a candidate is read after its header's text, from the byte where that text ends. Lean reads
+        # `\r\n` as `\n`, so for a header with Windows line endings that byte lay one further per line, inside the
+        # candidate's first command, which was refused ('unexpected identifier; expected command'), where `lean`
+        # accepts the two in one file (B529).
+        header = "open Nat\r\n\r\ndef hd := 1\r\n"
+        cmd = "theorem tgt : hd = 1 := rfl"
+        rows = [dict(id="crlf", header=header, cmd=cmd, target="tgt", statement="hd = 1"),
+                dict(id="lf", header=header.replace("\r\n", "\n"), cmd=cmd, target="tgt", statement="hd = 1")]
+        with tempfile.TemporaryDirectory(prefix="leaner-streams-") as scratch:
+            Path(scratch, "crlf.lean").write_bytes(("import Lean\r\n" + header + "\r\n" + cmd + "\r\n").encode())
+            plain = subprocess.run([LEAN, "crlf.lean"], cwd=scratch, capture_output=True, text=True, env=ENV)
+            self.assertEqual(plain.returncode, 0, plain.stdout + plain.stderr)
+            for mode in (["pool"], ["pool", "--stream"], ["pool", "--header-cache", "4"], ["inline"]):
+                with self.subTest(mode=mode):
+                    done = subprocess.run([LEAN, "-j2", "--turbo", "--mode", *mode, "--jobs", "1", "--scratch", scratch,
+                                           "--imports", "Lean"],
+                                          input="".join(json.dumps(r) + "\n" for r in rows),
+                                          capture_output=True, text=True, env=ENV, timeout=120)
+                    verdicts = {r["id"]: r["ok"] for r in map(json.loads, done.stdout.splitlines())}
+                    self.assertEqual(verdicts, {"crlf": True, "lf": True}, done.stdout + done.stderr[-2000:])
+            with self.subTest(mode="resident"):
+                resident = Engine(self, imports="Lean", env=ENV)
+                self.assertEqual(resident.answer()["event"], "ready")
+                resident.send(dict(id="crlf", op="prepare", target="tgt", statement="hd = 1", header=header))
+                handle = resident.answer()["handle"]
+                resident.send(dict(id="crlf", op="check-prepared", handle=handle, cmd=cmd))
+                answer = resident.answer()
+                self.assertTrue(answer["ok"], answer)
+
     def test_each_request_begins_with_the_registries_lean_had_after_the_imports(self):
         # Lean's `registerInternalExceptionId` adds to a registry of its own outside initialization too, and refuses a
         # name it has: the second of two requests whose headers register one name was refused (B473), where each

@@ -721,7 +721,10 @@ private partial def runText (cs : Command.State) (src : String) (header := false
   -- A candidate is read after `lead`, its trusted header's text, as `lean` reads the two in one file: the positions
   -- that its commands, their linters and its messages are given follow the header's, so what compares a declaration's
   -- position with a command's, such as `dupNamespace`'s `getNamesFrom`, finds the header's declarations before the
-  -- candidate's commands, and not at or after each of them (B521).
+  -- candidate's commands, and not at or after each of them (B521). The input context reads `\r\n` as `\n`, so the
+  -- candidate begins where the lead ends in that text, not after the lead's own bytes, which a header with Windows
+  -- line endings has one more of per line (B529). The lead ends with `\n`, so no `\r\n` spans the two.
+  let lead := lead.crlfToLf
   let ctx := Parser.mkInputContext (lead ++ src ++ "\n") (if header then "<header>" else fileName)
   -- A whole file's commands start after its header, which is read as `lean` reads it: the text that
   -- `getFileMap` gives its commands and linters is the file's, its header's lines included.
