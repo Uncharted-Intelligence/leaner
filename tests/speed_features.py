@@ -1281,6 +1281,10 @@ class SpeedFeatures(unittest.TestCase):
             # stopped at 4,000 ms filled its caches, the free, are added. A machine too loaded for that margin fails
             # here rather than below.
             n = round(50000 * 2200 / max(unit["ms"], 1))
+            # Not the unit's text, nor `after`'s: a repeat of a checked text reuses its elaboration and takes about
+            # half the time, so that with `unit` at 2,200 ms `alone` failed the range below (B568).
+            if n in (49999, 50000):
+                n += 2
             alone = answer(row("alone", n))
             self.assertEqual(alone["status"], "checked", alone)
             self.assertTrue(1500 < alone["ms"] < 2800, (n, alone))
