@@ -224,11 +224,11 @@ default can be met later than in `lean` with shared answers.
 
 The engine writes exactly one verdict per request, also when a candidate
 crashes or hangs the worker that checks it: that request fails, and a spare takes
-the worker's place (`--mode inline`, which has no workers, is the exception; see
-below). Its exit status says whether the
+the worker's place while any is left (`--mode inline`, which has no workers, is
+the exception; see below). Its exit status says whether the
 service ran to the end of its input, not whether the proofs passed. A request
-that no worker checked, because the worker it was queued for died once the
-spares were used up or no worker was left at all ([the pool](#the-pool)), is
+that no worker checked, because the spares were used up and no worker was left
+to take it ([the pool](#the-pool)), is
 answered by the engine itself with `ok: false`, the reason, and `checked: false`,
 which no other verdict has: such an answer says nothing of the proof, which you
 can send again. `leaner check` counts it as not checked.

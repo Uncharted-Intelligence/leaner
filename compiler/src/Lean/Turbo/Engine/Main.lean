@@ -2218,8 +2218,9 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
             let ok ← try hw.putStr (line ++ "\n"); hw.flush; pure true
                      catch _ => pure false
             if !ok then break
-        -- Nothing more will be sent: end the worker's input now, so that a worker idle in the
-        -- batch's tail tears itself down while the last proofs run, not after them.
+        -- Nothing more will be sent: end the worker's input now. A lane gets here only once no lane holds a request,
+        -- since a request that a dying worker hands back must find a lane to take it (B540): a worker idle in the
+        -- batch's tail tears itself down after the last proofs, not while they run.
         try detachHandle hw catch _ => pure ()
         claimStats.atomically (modify fun (p, s) => (p + piped, s + single)
           : Lean.Turbo.Engine.AtomicT (Nat × Nat) IO Unit)
