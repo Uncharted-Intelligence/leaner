@@ -521,6 +521,16 @@ class CandidateStreams(unittest.TestCase):
                                           capture_output=True, text=True, env=ENV, timeout=120)
                     verdicts = {r["id"]: r["ok"] for r in map(json.loads, done.stdout.splitlines())}
                     self.assertEqual(verdicts, {"sets": True, "after": ok}, done.stdout + done.stderr[-2000:])
+        # In the tactic server, a proof opened after another proof's preamble replaced the compiler, and its
+        # `native_decide` failed.
+        with self.subTest(mode="tactic"):
+            server = Engine(self, "--mode", "tactic")
+            server.send(dict(id="sets", op="init", decl="theorem t : True := by", preamble=cases["compiler"][0]),
+                        dict(id="after", op="init", decl="theorem t : 2 + 2 = 4 := by"))
+            states = {a["id"]: a["state"] for a in [server.answer() for _ in range(2)]}
+            server.send(dict(id="after", op="apply", state=states["after"], tactic="native_decide"))
+            answer = server.answer()
+            self.assertTrue(answer.get("proved"), answer)
 
     def test_a_log_nobody_reads_costs_nothing(self):
         # The reader of the engine's standard error went away. A candidate that printed was refused for it,
