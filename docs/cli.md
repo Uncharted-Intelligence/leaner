@@ -94,12 +94,15 @@ These things still differ from `lean`:
   `initialize` references and mutexes held once the imports were loaded,
   whatever the files before it did with them (Mathlib keeps a file's
   `#allow_unused_tactic` there, for one). Other global state that a file's own
-  code changes, Lean's own included, carries over to the next file. So does a
-  task that a file starts and leaves running, which `lean` ends with the file's
-  process: what it writes after the next file has begun, that file finds, even
-  in the state that each file starts with as `lean FILE` does (a linter that it
-  registers then fails the next file). `--strict` refuses a file's code that
-  starts one.
+  code changes, Lean's own included, carries over to the next file. A task
+  that a file starts and leaves running, which `lean` ends with the file's
+  process, ends with the file's worker once it has answered, and a spare takes
+  the worker's place without counting against `--spares` (with `--spares 0`,
+  both stay). What a file leaves on libuv's event loop, such as a timer or a
+  socket, and a task that waits for it, stay: what they write after the next
+  file has begun, that file finds, even in the state that each file starts
+  with as `lean FILE` does (a linter registered then fails the next file).
+  `--strict` refuses a file's code that starts one.
 - A command's tasks run to their end before the next command is elaborated, and
   what `lean` runs in a task for a theorem's proof or for the linters runs before
   the command goes on. So a task that waits for what its command does after

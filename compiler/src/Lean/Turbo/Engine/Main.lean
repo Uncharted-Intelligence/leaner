@@ -828,6 +828,22 @@ def warmTrustedContexts (warm : Command.State) (reqs : Array Req) (cfg : Config)
     return
   IO.eprintln s!"[leaner] prepared {distinct.size} trusted contexts on {lanes} threads in {(← IO.monoMsNow) - t0} ms"
 
+/-- Whether a task is still queued or running in this process (`liveTasks`) after a file or request has been
+answered: those of the file's own elaboration have ended by then, or end within a few milliseconds, so the count
+is given 100 ms to fall to 0. A task that the file's or request's code started and left running, such as an
+`IO.asTask` from an `#eval`, keeps it up: in `lean` it ends with the file's process, unrun or not (B520). -/
+def tasksLeft : IO Bool := do
+  for _ in [0:100] do
+    if (← liveTasks) == 0 then return false
+    IO.sleep 1
+  return (← liveTasks) != 0
+
+/-- Whether a worker's answer says that the worker ends after it (`tasksLeft`, B154). A message's own quotes are
+escaped in the answer, so the text is read only where the field's own text is found. -/
+def retiringAnswer (resp : String) : Bool :=
+  (resp.splitOn "\"retiring\":true").length > 1 &&
+    ((Json.parse resp.trimAscii.toString).toOption.bind fun j => (j.getObjValAs? Bool "retiring").toOption) == some true
+
 /-- The loop a forked worker runs: read a request, check it, write the result. A spare that is taken over
 first reads `#spawn JSON`: having run no task yet, it forks the next spare as safely as the parent
 forked it, answers `spawned PID` and only then takes requests; the child becomes the worker on those fifos.
@@ -855,6 +871,10 @@ partial def workerLoop (cfg : Config) (warm : Command.State) (reqs : Array Req)
   if cfg.memLimitMb > 0 then
     setLimits (UInt64.ofNat (cfg.memLimitMb * 1024 * 1024)) 0
   let mut served := false
+  -- A worker whose file or request left a task running ends once it has answered, so that the task cannot write in
+  -- what the next file or request reads (B520), and the pool takes a spare for it (B154). Not without spares, where
+  -- the pool could not replace it, nor in a single-threaded worker, which runs each task to its end at once.
+  let mayRetire := !cfg.singleThreaded && cfg.spares != some 0
   repeat
     let line ← hIn.getLine
     if line.isEmpty then break          -- parent closed the pipe: shut down
@@ -882,7 +902,7 @@ partial def workerLoop (cfg : Config) (warm : Command.State) (reqs : Array Req)
     if cfg.timeoutS > 0 then setLimits 0 (UInt32.ofNat cfg.timeoutS)
     -- A kernel-mode verdict cannot say it was cancelled, so there a signal left from before is dropped.
     if cfg.mode == .kernel then cancelReset
-    let outLine ←
+    let (outLine, retire) ←
       if cfg.mode == .kernel then
         -- Kernel mode: the parent sends only an index. The whole input was read
         -- before the fork, so every worker already shares it copy-on-write --
@@ -894,7 +914,7 @@ partial def workerLoop (cfg : Config) (warm : Command.State) (reqs : Array Req)
         -- Nothing in this path parses Lean syntax or runs the elaborator.
         let res ← try checkTerm warm.env raw (checkAxioms := cfg.axioms) (rl := cfg.strict)
                   catch e => pure { id := "?", ok := false, error := some e.toString : TermResult }
-        pure res.toJson.compress
+        pure (res.toJson.compress, false)
       else
         let req := parseReq t 0 (fromPool := true)
         setDeadlineMs (req.deadlineMs.getD cfg.deadlineMs)
@@ -903,7 +923,10 @@ partial def workerLoop (cfg : Config) (warm : Command.State) (reqs : Array Req)
         setDeadlineMs 0
         let answer := res.toJson req.id
         -- A stop that no signal of the pool's explains: the pool answers it as a stray's, and drops the field (B316).
-        pure (if res.canceled && (← cancelStray) then answer.setObjVal! "stray" (.bool true) else answer).compress
+        let answer := if res.canceled && (← cancelStray) then answer.setObjVal! "stray" (.bool true) else answer
+        -- The worker's word that it ends after this answer, which the pool drops too (B154).
+        let retire ← if mayRetire then tasksLeft else pure false
+        pure ((if retire then answer.setObjVal! "retiring" (.bool true) else answer).compress, retire)
     if cfg.timeoutS > 0 then setLimits 0 0   -- disarm before blocking on read
     -- A cancellation of this request is spent. Cleared before the answer and not before the next request:
     -- the pool signals for a request once it has read the answer to the one before, which can be before the
@@ -912,6 +935,10 @@ partial def workerLoop (cfg : Config) (warm : Command.State) (reqs : Array Req)
     cancelReset
     hOut.putStr (outLine ++ "\n")
     hOut.flush
+    -- The task ends with the worker, as in `lean` with the file's process: at once, without waiting for the workers
+    -- that this one forked (`waitChildren`), which go on and end as they would, so that the task stops now and not
+    -- once they have ended, with the run.
+    if retire then exitNow 0
     freeDeferredKernelStates
     restoreKeptState
   unless cfg.orphansReaped do waitChildren
@@ -1908,6 +1935,11 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
           stray := (verdict?.bind fun j => (j.getObjValAs? Bool "stray").toOption).getD false
           verdict? := some (.obj (fields.erase "stray"))
           text := (Json.obj (fields.erase "stray")).compress
+      -- The worker's word that it ends after this answer (B154), the pool's alone too.
+      if let some (.obj fields) := verdict? then
+        if fields.contains "retiring" then
+          verdict? := some (.obj (fields.erase "retiring"))
+          text := (Json.obj (fields.erase "retiring")).compress
       if canceled then
         let ours ← cancelledRef.atomically (do return (← get).contains k : Lean.Turbo.Engine.AtomicT (PersistentHashSet Nat) IO Bool)
         -- A signal meant for another request stopped this one: it is checked again. The pool's own signal, for a
@@ -1978,16 +2010,19 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     -- worker can never block writing while the writer blocks writing requests.
     --
     -- Returns whether the worker died, and the indices this lane claimed but
-    -- could not get an answer for, which are still owed a result by someone.
+    -- could not get an answer for, which are still owed a result by someone, and
+    -- whether the worker ended because its request left a task running (B154).
     -- A death need not leave any: with a window of 1 the request that killed
     -- the worker was its only one, and that one is already reported failed.
-    let runLane : Nat → Nat → IO (Bool × Array Nat) := fun lane wi => do
+    let runLane : Nat → Nat → IO (Bool × Array Nat × Bool) := fun lane wi => do
       -- `hs[wi]?`, not `hs[wi]!`: `IO.FS.Handle` has no `Inhabited` instance,
       -- so there is no panic value to fall back on.
-      let some (hw, hr) := (← hsRef.get)[wi]? | return (false, #[])
+      let some (hw, hr) := (← hsRef.get)[wi]? | return (false, #[], false)
       -- Bounded: `send` blocks once `window` requests are outstanding.
       let inflight ← Lean.Turbo.Engine.Chan.new (cfg.fixedWindow?.getD 4)
       let orphans ← IO.mkRef (#[] : Array Nat)
+      -- Raised by the reader when the worker answers that it ends after that answer (B154).
+      let retired ← IO.mkRef false
       -- Raised by the reader when the worker's pipe closes; read by the writer
       -- both in `claim` and before every send, so a request claimed in the
       -- moment of death is handed back rather than written to a dead pipe.
@@ -2142,6 +2177,15 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
               else
                 emit k resp.trimAscii.toString true
                 answer := some resp
+                -- Its request left a task running, and the worker ends now (B154): what it was sent after that
+                -- request goes to another worker, as when a worker dies, but no request failed.
+                if retiringAnswer resp then
+                  dead := true
+                  retired.set true
+                  stop.set true
+                  Lean.Turbo.ParallelBlocks.loadClear (Lean.Turbo.ParallelBlocks.workerSlot wi)
+                  tickets.poke
+                  outstanding.poke
             -- Only now: the reader takes `k` off the channel before its answer
             -- arrives, and the worker is busy with it until then.
             outstanding.dec
@@ -2163,7 +2207,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
         match ← IO.wait t with
         | .ok _ => pure ()
         | .error e => IO.eprintln s!"[leaner] dispatch task failed: {e}"
-      return (← stop.get, ← orphans.get)
+      return (← stop.get, ← orphans.get, ← retired.get)
 
     -- One supervisor task per active worker. It runs its lane, and if the lane's
     -- worker died it pulls a spare out of reserve, hands any orphans back to the
@@ -2178,15 +2222,29 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
         let mut wi := i
         repeat
           laneWorker.modify (·.set! i wi)
-          let (died, orphaned) ← runLane i wi
+          let (died, orphaned, retired) ← runLane i wi
           if !died then break
           match ← takeSpare with
           | some wi' =>
-            IO.eprintln s!"[leaner] worker {wi} died; spare {wi'} takes over, {orphaned.size} requests requeued"
+            if retired then
+              -- Not a crash: the spare is given back to the budget before `replenish` forks the next one, so
+              -- files that leave tasks running do not use up the spares that crashes need (B154).
+              demandRef.atomically (modify (fun (j, left, busy) => (j, left + 1, busy))
+                : Lean.Turbo.Engine.AtomicT (Nat × Nat × Nat) IO Unit)
+              IO.eprintln s!"[leaner] worker {wi} ended: its request left a task running; spare {wi'} takes over, \
+                {orphaned.size} requests requeued"
+            else
+              IO.eprintln s!"[leaner] worker {wi} died; spare {wi'} takes over, {orphaned.size} requests requeued"
             requeue orphaned
             replenish wi'
             wi := wi'
           | none =>
+            if retired then
+              -- No request failed: what it was sent goes to the other workers.
+              IO.eprintln s!"[leaner] worker {wi} ended: its request left a task running, and no spare was left; \
+                {orphaned.size} requests requeued"
+              requeue orphaned
+              break
             -- Reserve exhausted. Report them rather than dropping them; the
             -- sweep below would otherwise call them "not attempted", which is
             -- true but says less about why.

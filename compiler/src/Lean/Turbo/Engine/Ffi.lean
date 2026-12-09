@@ -172,6 +172,11 @@ if any, has unwound it. A check stopped deep in a recursion unwinds it one C++ f
 as the recursion did: the tactic server's watchdog waits for it (B412). -/
 @[extern "lean_turbo_kernel_busy"] opaque kernelBusy : BaseIO Bool
 
+/-- How many tasks are queued or running in this process, dedicated ones included (`IO.asTask`, `Task.spawn`, and
+what they are mapped or bound to once it can run); 0 without Lean's task manager, as in a single-threaded worker,
+whose tasks run at once. A task waiting for a promise that nothing running resolves is not counted. -/
+@[extern "lean_turbo_live_tasks"] opaque liveTasks : BaseIO UInt32
+
 /-- Make this process the canceller of the workers it forks from now on: their checks tell its cancellation signals
 from any other process's (`cancelStray`). -/
 @[extern "lean_turbo_mark_canceller"] opaque markCanceller : IO Unit

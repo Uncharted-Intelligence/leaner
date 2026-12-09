@@ -1005,6 +1005,13 @@ public:
         m_max_std_workers(max_std_workers) {
     }
 
+    /* Leaner: the tasks queued or running, dedicated ones included (`lean_turbo_live_tasks`). */
+    unsigned live_tasks() {
+        unique_lock<mutex> lock(m_mutex);
+        return m_queues_size + static_cast<unsigned>(m_std_workers.size() - m_idle_std_workers) +
+            m_num_dedicated_workers;
+    }
+
     ~task_manager() {
         {
             unique_lock<mutex> lock(m_mutex);
@@ -1177,6 +1184,13 @@ extern "C" LEAN_EXPORT void lean_finalize_task_manager() {
         delete g_task_manager;
         g_task_manager = nullptr;
     }
+}
+
+/* Leaner: how many tasks are queued or running in this process, dedicated ones included; 0 without a task
+   manager. A pool's worker that finds one left after a file or request ends once it has answered, as `lean` ends
+   such a task with the file's process (`Lean.Turbo.Engine.tasksLeft`). */
+extern "C" LEAN_EXPORT uint32_t lean_turbo_live_tasks() {
+    return g_task_manager ? g_task_manager->live_tasks() : 0;
 }
 
 scoped_task_manager::scoped_task_manager(unsigned num_workers) {

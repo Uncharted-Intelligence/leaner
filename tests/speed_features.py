@@ -1986,6 +1986,32 @@ class SpeedFeatures(unittest.TestCase):
         self.assertFalse(got["once"]["ok"], got["once"])
         self.assertIn("the first run fails", " ".join(got["once"]["errors"]), got["once"])
 
+    def test_a_task_that_a_request_leaves_running_ends_with_its_worker(self):
+        # The same for a pool's multi-threaded workers as for whole files (leaner_command.py's
+        # test_a_task_that_a_file_leaves_running_ends_with_its_worker): what a task that a request left running did
+        # once the next request had begun, here register an internal exception id two seconds on, that request found
+        # (B520). The worker now ends once it has answered, and a spare takes its place without counting against
+        # `--spares` (B154).
+        def left(rid, name):
+            return dict(id=rid, statement="True", target="a", cmd=(
+                "open Lean\n\n#eval show IO Unit from do\n  let _ ← IO.asTask (prio := .dedicated) do\n"
+                f"    IO.sleep 2000\n    discard <| Lean.registerInternalExceptionId `{name}\n  pure ()\n\n"
+                "theorem a : True := trivial\n"))
+        late = dict(id="late", statement="True", target="b", cmd=(
+            "theorem b : True := by\n  sleep 3000\n  trivial\n\n"
+            "#eval show IO Unit from do\n  discard <| Lean.registerInternalExceptionId `b154a\n"
+            "  discard <| Lean.registerInternalExceptionId `b154b\n"))
+        rows = [left("a1", "b154a"), left("a2", "b154b"), late]
+        with tempfile.TemporaryDirectory(prefix="leaner-batch-") as scratch:
+            done = subprocess.run([LEAN, "-j2", "--turbo", "--imports", "Lean", "--mode", "pool", "--mt-workers",
+                                   "--jobs", "1", "--spares", "1", "--scratch", scratch],
+                                  input="".join(json.dumps(r) + "\n" for r in rows), text=True, capture_output=True,
+                                  timeout=60, env=dict(os.environ, LEAN_NUM_THREADS="2"))
+        self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+        got = {r["id"]: r["ok"] for r in map(json.loads, done.stdout.splitlines())}
+        self.assertEqual(got, {"a1": True, "a2": True, "late": True}, done.stdout + done.stderr[-3000:])
+        self.assertEqual(done.stderr.count(" ended: its request left a task running; spare "), 2, done.stderr)
+
     def test_an_acceptance_with_no_time_to_elaborate_again_is_undecided(self):
         # An elaboration accepted after overflowing a limit only through recorded charges is made again doing the work
         # (see the tests above), within the request's deadline; with too little time left it was refused as a

@@ -3161,7 +3161,7 @@ index d3c3330..7116b52 100644
      int get_int() const;
      unsigned int get_unsigned_int() const;
 diff --git a/src/runtime/object.cpp b/src/runtime/object.cpp
-index 9ed9039..fbe33f2 100644
+index 9ed9039..3c659c8 100644
 --- a/src/runtime/object.cpp
 +++ b/src/runtime/object.cpp
 @@ -3,15 +3,19 @@ Copyright (c) 2018 Microsoft Corporation. All rights reserved.
@@ -3325,7 +3325,21 @@ index 9ed9039..fbe33f2 100644
          handle_finished(lock, t, imp);
          /* After the task has been finished and we propagated
             dependencies, we can release `imp` and keep just the value */
-@@ -1053,6 +1094,16 @@ public:
+@@ -964,6 +1005,13 @@ public:
+         m_max_std_workers(max_std_workers) {
+     }
+ 
++    /* Leaner: the tasks queued or running, dedicated ones included (`lean_turbo_live_tasks`). */
++    unsigned live_tasks() {
++        unique_lock<mutex> lock(m_mutex);
++        return m_queues_size + static_cast<unsigned>(m_std_workers.size() - m_idle_std_workers) +
++            m_num_dedicated_workers;
++    }
++
+     ~task_manager() {
+         {
+             unique_lock<mutex> lock(m_mutex);
+@@ -1053,6 +1101,16 @@ public:
      }
  
      void deactivate_task(lean_task_object * t) {
@@ -3342,7 +3356,21 @@ index 9ed9039..fbe33f2 100644
          unique_lock<mutex> lock(m_mutex);
          if (object * v = t->m_value) {
              lean_assert(t->m_imp.load(std::memory_order_relaxed) == nullptr);
-@@ -1182,7 +1233,7 @@ static lean_task_object * alloc_task(obj_arg v) {
+@@ -1128,6 +1186,13 @@ extern "C" LEAN_EXPORT void lean_finalize_task_manager() {
+     }
+ }
+ 
++/* Leaner: how many tasks are queued or running in this process, dedicated ones included; 0 without a task
++   manager. A pool's worker that finds one left after a file or request ends once it has answered, as `lean` ends
++   such a task with the file's process (`Lean.Turbo.Engine.tasksLeft`). */
++extern "C" LEAN_EXPORT uint32_t lean_turbo_live_tasks() {
++    return g_task_manager ? g_task_manager->live_tasks() : 0;
++}
++
+ scoped_task_manager::scoped_task_manager(unsigned num_workers) {
+     lean_assert(g_task_manager == nullptr);
+ #if defined(LEAN_MULTI_THREAD)
+@@ -1182,7 +1247,7 @@ static lean_task_object * alloc_task(obj_arg v) {
  
  
  extern "C" LEAN_EXPORT obj_res lean_task_spawn_core(obj_arg c, unsigned prio, bool keep_alive) {
@@ -3351,7 +3379,7 @@ index 9ed9039..fbe33f2 100644
          return lean_task_pure(apply_1(c, box(0)));
      } else {
          lean_task_object * new_task = alloc_task(c, prio, keep_alive);
-@@ -1205,10 +1256,11 @@ static obj_res task_map_fn(obj_arg f, obj_arg t, obj_arg w) {
+@@ -1205,10 +1270,11 @@ static obj_res task_map_fn(obj_arg f, obj_arg t, obj_arg w) {
  
  extern "C" LEAN_EXPORT obj_res lean_task_map_core(obj_arg f, obj_arg t, unsigned prio,
        bool sync, bool keep_alive) {
@@ -3365,7 +3393,7 @@ index 9ed9039..fbe33f2 100644
          g_task_manager->add_dep(lean_to_task(t), new_task);
          return (lean_object*)new_task;
      }
-@@ -1267,10 +1319,10 @@ static obj_res task_bind_fn1(obj_arg x, obj_arg f, obj_arg) {
+@@ -1267,10 +1333,10 @@ static obj_res task_bind_fn1(obj_arg x, obj_arg f, obj_arg) {
  
  extern "C" LEAN_EXPORT obj_res lean_task_bind_core(obj_arg x, obj_arg f, unsigned prio,
        bool sync, bool keep_alive) {
@@ -3378,7 +3406,7 @@ index 9ed9039..fbe33f2 100644
          g_task_manager->add_dep(lean_to_task(x), new_task);
          return (lean_object*)new_task;
      }
-@@ -1643,7 +1695,8 @@ extern "C" LEAN_EXPORT lean_obj_res lean_nat_powmod(b_lean_obj_arg b, b_lean_obj
+@@ -1643,7 +1709,8 @@ extern "C" LEAN_EXPORT lean_obj_res lean_nat_powmod(b_lean_obj_arg b, b_lean_obj
  extern "C" LEAN_EXPORT lean_obj_res lean_nat_gcd(b_lean_obj_arg a1, b_lean_obj_arg a2) {
      if (lean_is_scalar(a1)) {
        if (lean_is_scalar(a2))
@@ -3388,7 +3416,7 @@ index 9ed9039..fbe33f2 100644
        else
          return mpz_to_nat(gcd(mpz::of_size_t(lean_unbox(a1)), mpz_value(a2)));
      } else {
-@@ -1654,6 +1707,235 @@ extern "C" LEAN_EXPORT lean_obj_res lean_nat_gcd(b_lean_obj_arg a1, b_lean_obj_a
+@@ -1654,6 +1721,235 @@ extern "C" LEAN_EXPORT lean_obj_res lean_nat_gcd(b_lean_obj_arg a1, b_lean_obj_a
      }
  }
  
@@ -3624,7 +3652,7 @@ index 9ed9039..fbe33f2 100644
  extern "C" LEAN_EXPORT lean_obj_res lean_nat_log2(b_lean_obj_arg a) {
      if (lean_is_scalar(a)) {
        unsigned res = 0;
-@@ -2820,11 +3102,27 @@ extern "C" LEAN_EXPORT object * lean_array_push(obj_arg a, obj_arg v) {
+@@ -2820,11 +3116,27 @@ extern "C" LEAN_EXPORT object * lean_array_push(obj_arg a, obj_arg v) {
  // =======================================
  // Name primitives
  
@@ -3657,7 +3685,7 @@ index 9ed9039..fbe33f2 100644
      while (true) {
          lean_assert(!lean_is_scalar(n1));
          lean_assert(!lean_is_scalar(n2));
-@@ -2851,6 +3149,41 @@ extern "C" LEAN_EXPORT uint8 lean_name_eq(b_lean_obj_arg n1, b_lean_obj_arg n2)
+@@ -2851,6 +3163,41 @@ extern "C" LEAN_EXPORT uint8 lean_name_eq(b_lean_obj_arg n1, b_lean_obj_arg n2)
          */
      }
  }

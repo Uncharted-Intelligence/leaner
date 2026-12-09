@@ -320,6 +320,24 @@ class LeanerCheck(unittest.TestCase):
         self.assertIn("✗ waits.lean: took longer than 5 s", done.stdout)
         self.assertTrue(done.stdout.splitlines()[-1].startswith("1 of 2 correct, 1 wrong"), done.stdout)
 
+    def test_a_task_that_a_file_leaves_running_ends_with_its_worker(self):
+        # `lean` ends a task that a file starts and leaves running with the file's process, run or not. The file's
+        # worker went on to the next file with the task still running, and what the task did then, here register a
+        # linter two seconds on, failed that file (B520). The worker now ends once it has answered such a file, and a
+        # spare takes its place without counting against `--spares`: with one spare, the second such file still has
+        # one (B154).
+        left = ("import Lean\nopen Lean Elab Command\n\n"
+                "#eval show IO Unit from do\n  let _ ← IO.asTask (prio := .dedicated) do\n    IO.sleep 2000\n"
+                "    addLinter { run := fun _ => logError \"a linter that an earlier file's task registered\" }\n"
+                "  pure ()\n\ntheorem a : True := trivial\n")
+        (self.dir / "a1.lean").write_text(left)
+        (self.dir / "a2.lean").write_text(left)
+        (self.dir / "b.lean").write_text("import Lean\n\ntheorem b : True := by\n  sleep 3000\n  trivial\n\n"
+                                         "theorem b2 : True := trivial\n")
+        done = leaner("check", "a1.lean", "a2.lean", "b.lean", "--jobs", "1", "--spares", "1", cwd=self.dir)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertTrue(done.stdout.splitlines()[-1].startswith("3 of 3 correct"), done.stdout)
+
     def test_a_proof_list_is_bound_to_its_statements(self):
         rows = [dict(id="right", target="t", statement="2 + 2 = 4", cmd="theorem t : 2 + 2 = 4 := by decide"),
                 dict(id="other", target="t", statement="2 + 2 = 4", cmd="theorem t : 3 = 3 := rfl")]

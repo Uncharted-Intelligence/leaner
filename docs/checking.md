@@ -332,7 +332,9 @@ switch in its environment: the runtime reads it only when the process starts.
 
 A worker that crashes or exceeds `--timeout` seconds is replaced by a spare;
 `--spares N` (default `max(2, jobs / 2)`) is how many replacements a run may use,
-and spares beyond the first round are forked only when needed. Once the spares
+and spares beyond the first round are forked only when needed. A worker that
+ends because its file or request left a task running (see below) is replaced
+too, without using one. Once the spares
 are used up, a worker that dies is not replaced: the requests queued for it are
 answered `worker died and no spare was available`, and when no worker is left
 the pool answers the rest with `not attempted (all workers exhausted)` and exits
@@ -444,15 +446,19 @@ resident checker's. Whole files (`--files`, which `leaner check` uses for
 `.lean` files) run in multi-threaded workers instead, their tasks alongside their
 code on one thread per hardware thread, as `lean` gives a file
 (`LEAN_NUM_THREADS` sets another number; `lean` does not read it), and libuv's
-loop on its own thread, as in `lean`, unless `--strict` is given. What a file
-leaves running on the loop, such as a timer, a socket or a signal watcher, stays
-with the worker for the files it checks next, as its tasks do. What they write
+loop on its own thread, as in `lean`, unless `--strict` is given. A pool's
+worker, whole files' included, whose file or request leaves a task queued or
+running ends once it has answered, and the task with it, as `lean` ends it with
+the file's process: a spare takes the worker's place without counting against
+`--spares` (with `--spares 0`, both stay). What a file leaves running on the
+loop, such as a timer, a socket or a signal watcher, stays with the worker for
+the files it checks next, as does a task that waits for it. What they write
 after the next file has begun, the libraries' references and Lean's registries
 included, that file finds, where `lean` ends them with the file's process; so
-do the next request of a pool's worker with `--mt-workers`, of the resident
-checker's with `--mt-worker` and of the inline checker, and the next step of
-the tactic server. `--strict` refuses a file's, a candidate's or a tactic's
-code that starts them. A signal watcher
+do the next request of a pool's worker with `--mt-workers`, and, with the tasks
+left running as well, of the resident checker's with `--mt-worker` and of the
+inline checker, and the next step of the tactic server. `--strict` refuses a
+file's, a candidate's or a tactic's code that starts them. A signal watcher
 takes its signal over while it watches, and one for
 `SIGUSR1`, `SIGALRM` or `SIGXCPU`, the signals by which a worker is canceled and
 held to `--timeout`, keeps them from stopping the check; the worker takes them
