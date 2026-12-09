@@ -372,7 +372,9 @@ cleanly to interpreted checking with identical verdicts.
   lemma than Lean would; off by default, `exact?` tries them in Lean's order
   and reports what Lean reports.
 - In the tactic server, `apply_many` applies every candidate of a node in one
-  round trip, and `--tactic-lanes N` runs them concurrently.
+  round trip, and `--tactic-lanes N` runs them concurrently, but one after
+  another where a candidate, the state's preamble or a step before uses
+  metaprogramming ([the tactic server](checking.md#the-tactic-server)).
 
 ## Measuring
 

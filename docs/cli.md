@@ -168,7 +168,7 @@ list's path as you gave it, as in `proofs/a.jsonl:swap`.
 | `--snapshot-in-memory` | off | copy the snapshot image into RAM on load (`check`, `serve`, `tactics`) |
 | `--native-tactics DIR` | none | load a compiled native tactic bundle (`check`, `serve`, `tactics`, `snapshot`; supported on Lean `4.35.0`, falls back to the interpreter on `< 4.35.0`) |
 | `--prebuild-search` | off | prebuild `exact?`/`apply?`/`rw?` indexes before serving, or save them with `snapshot` |
-| `--tactic-lanes N` | 1 | concurrent candidates for `apply_many`, 1..4 (`tactics`); more than 1 cannot be combined with `--isolate-tactics` |
+| `--tactic-lanes N` | 1 | concurrent candidates for `apply_many`, 1..4 (`tactics`), one after another where metaprogramming is involved ([the tactic server](checking.md#the-tactic-server)); more than 1 cannot be combined with `--isolate-tactics` |
 | `--isolate-tactics` | off | run each tactic candidate in a forked process (`tactics`) |
 | `--imports M,...` | `Mathlib` | the modules proof lists and snapshots use; files use their own `import` lines |
 | `--json` | off | write one JSON verdict per proof instead of the report, as [checking.md](checking.md#verdicts) describes; `ok` is Lean's verdict, so a proof with `sorry` has `ok` and `used_sorry` both true, and a proof that is not checked has none |

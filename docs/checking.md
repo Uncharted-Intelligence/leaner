@@ -508,11 +508,18 @@ restarts it. A step that throws an exception that no Lean code catches, one that
 would end `lean`, ends the server at once, with exit status 70.
 `--isolate-tactics` runs each candidate in a forked process, so that a crash, or
 a step that does not stop, costs the candidate and not the server's states.
-`--tactic-lanes N` (up to 4) runs the candidates of `apply_many` concurrently;
-more than one lane cannot be combined with `--isolate-tactics`. `drop` releases
-a state; `reset` releases all of them and what the server keeps for them, such as
-the memos that setting `synthInstance.sharedScope` turns on. State ids are never
-reused. `stats` reports the server's counters.
+`--tactic-lanes N` (up to 4) runs the candidates of `apply_many` concurrently,
+but one after another, as with one lane, where code they run could change what
+the whole process shares: when a candidate uses metaprogramming (`macro`,
+`syntax`, `elab`, `notation`, `#eval`, `run_tac`, `run_cmd`, `run_elab`,
+`by_elab`, `simproc`, `initialize`, `unsafe`, `implemented_by`, `extern` and the
+like), or when the state's preamble, its statement or a step that led to it did,
+or set `debug.*` or `Elab.async` to anything but `false` (or `autoImplicit` or
+`relaxedAutoImplicit`, unless the server was started with `--auto-implicit`).
+More than one lane cannot be combined with `--isolate-tactics`. `drop` releases
+a state; `reset` releases all of them and what the server keeps for them, such
+as the memos that setting `synthInstance.sharedScope` turns on. State ids are
+never reused. `stats` reports the server's counters.
 
 ## Other modes
 
