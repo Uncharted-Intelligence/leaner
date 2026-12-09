@@ -4232,13 +4232,16 @@ class SpeedFeatures(unittest.TestCase):
     def test_block_helpers_share_every_proof_and_leave_no_files(self):
         # Three tactic proofs in one candidate. The helpers forked in the first share the blocks of the others
         # too: they used to prove every one of them again, beside a worker that proved them alone. And nothing
-        # of theirs, or of a process that died before, stays in the scratch directory when the request ends.
+        # of theirs stays when the request ends, nor anything of the process once it ends.
         blocks = "".join(f"  have h{i} : True := by\n    run_tac (IO.sleep 200 : IO Unit)\n    trivial\n" for i in range(6))
         cmd = "".join(f"theorem {name} : True := by\n{blocks}  trivial\n" for name in ("first", "second", "proof"))
         env = dict(os.environ, LEAN_NUM_THREADS="2", LEANER_BLOCK_FORK_AFTER_MS="0", LEANER_BLOCK_MIN="1",
                    LEANER_BLOCK_MEAN_MS="0", LEANER_PB_TRACE="1")
         for mode in ("fork", "pool"):
             with tempfile.TemporaryDirectory(prefix="leaner-blocks-") as scratch:
+                # Where the processes kept the helpers' files before B545, `--scratch`'s own `blocks`, what one that
+                # died left would have been taken for a block's report; each process now keeps them in a directory
+                # of its own, made new inside `--scratch`, so it reads none of another's and leaves this one alone.
                 os.mkdir(os.path.join(scratch, "blocks"))
                 Path(scratch, "blocks", "pb-1-1-0.bin").write_text("left by a process that died")
                 p = subprocess.run([LEAN, "-j2", "--turbo", "--imports", "Lean", "--jobs", "1", "--mode", mode,
@@ -4253,7 +4256,35 @@ class SpeedFeatures(unittest.TestCase):
                     self.assertEqual(len(joins), 3, (mode, joins))
                     self.assertFalse(joins[0].startswith("0 "), (mode, joins))
                     self.assertTrue(any(not j.startswith("0 ") for j in joins[1:]), (mode, joins))
-                self.assertEqual(os.listdir(os.path.join(scratch, "blocks")), [], mode)
+                self.assertEqual(os.listdir(scratch), ["blocks"], mode)
+                self.assertEqual(os.listdir(os.path.join(scratch, "blocks")), ["pb-1-1-0.bin"], mode)
+        # The helpers' files are gone as soon as the request is answered, before the process ends with its directory:
+        # read here while a streaming pool waits for its next request.
+        with tempfile.TemporaryDirectory(prefix="leaner-blocks-") as scratch:
+            p = subprocess.Popen([LEAN, "-j2", "--turbo", "--imports", "Lean", "--jobs", "1", "--mode", "pool",
+                                  "--stream", "--block-helpers", "3", "--scratch", scratch], env=env, text=True,
+                                 bufsize=1, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                p.stdin.write(json.dumps(request(cmd=cmd)) + "\n")
+                p.stdin.flush()
+                ready, _, _ = select.select([p.stdout], [], [], 60)
+                self.assertTrue(ready, "the pool's answer deadline")
+                answer = json.loads(p.stdout.readline())
+                own = os.listdir(scratch)
+                left = sorted(os.listdir(os.path.join(scratch, own[0], "blocks"))) if len(own) == 1 else None
+                p.stdin.close()
+                err = p.stderr.read()
+                p.wait(timeout=60)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+                p.stdout.close()
+                p.stderr.close()
+            self.assertTrue(answer["ok"], (answer, err[-2000:]))
+            self.assertEqual(len(own), 1, own)
+            self.assertEqual(left, [], err[-2000:])
+            self.assertEqual(os.listdir(scratch), [])
 
     def test_parallel_blocks_keep_verdicts(self):
         """Blocks proved by helper processes change no verdict, axiom set or message: proofs whose blocks
