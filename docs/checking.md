@@ -524,6 +524,12 @@ the whole process shares: when a candidate uses metaprogramming (`macro`,
 like), or when the state's preamble, its statement or a step that led to it did,
 or set `debug.*` or `Elab.async` to anything but `false` (or `autoImplicit` or
 `relaxedAutoImplicit`, unless the server was started with `--auto-implicit`).
+A batch in which a candidate changed what the libraries' references or Lean's
+registries and public references hold, through an imported tactic that none of
+these shows, runs again one candidate after another: the candidates beside it
+share those references while they run. A value that a candidate writes there
+and puts back before its step ends goes unseen, though a candidate beside it
+may have read it.
 More than one lane cannot be combined with `--isolate-tactics`. `drop` releases
 a state; `reset` releases all of them and what the server keeps for them, such
 as the memos that setting `synthInstance.sharedScope` turns on. State ids are

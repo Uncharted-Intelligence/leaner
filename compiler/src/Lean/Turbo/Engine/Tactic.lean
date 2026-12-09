@@ -337,8 +337,8 @@ to failures -- elaboration reports most problems that way rather than by
 throwing, and a search server that ignored them would hand back states built on
 errors. -/
 def runCmdM (warm : Command.State) (fresh : Fresh) (proof? : Option ProofState)
-    (tk? : Option IO.CancelToken) (x : Command.CommandElabM α) (source : String := "") :
-    IO (Except String α) := do
+    (tk? : Option IO.CancelToken) (x : Command.CommandElabM α) (source : String := "")
+    (setLibrary : Bool := true) : IO (Except String α) := do
   -- Diagnostics and tactic suggestions use syntax offsets into this source.
   -- An empty map makes valid UTF-8 offsets panic while rendering suggestions.
   let ictx := Parser.mkInputContext source "<leaner>"
@@ -354,10 +354,12 @@ def runCmdM (warm : Command.State) (fresh : Fresh) (proof? : Option ProofState)
   -- Reset to the warm context, then put the *proof's* context back. Both halves
   -- matter: resetting stops one request's definitions/options/opens leaking into
   -- the next, and restoring lets a proof's own preamble reach its tactic steps.
-  -- So too for the state the imported libraries keep (B472).
-  match proof? with
-  | none => Lean.Turbo.resetLibraryRefs warm.env
-  | some ps => Lean.Turbo.setLibraryState ps.library
+  -- So too for the state the imported libraries keep (B472), except for a candidate in a lane: the lanes set it once for
+  -- all their candidates, before any begins, so that none puts back what another wrote while that one runs (B519b).
+  if setLibrary then
+    match proof? with
+    | none => Lean.Turbo.resetLibraryRefs warm.env
+    | some ps => Lean.Turbo.setLibraryState ps.library
   let cs := match proof? with
     | none    => cs
     | some ps =>
@@ -706,9 +708,9 @@ budget per request instead of restarting a pool of servers to change
 comparable with runs recorded earlier. -/
 private def stepTacticCore (warm : Command.State) (fresh : Fresh) (ps : ProofState)
     (tacticSrc : String) (heartbeats : Nat := 0)
-    (tk? : Option IO.CancelToken := none) (prepared? : Option PreparedTactic := none) :
+    (tk? : Option IO.CancelToken := none) (prepared? : Option PreparedTactic := none) (inLane : Bool := false) :
     IO (Except String (ProofState × String × Verdict)) := do
-  let stepped ← runCmdM warm fresh (some ps) tk? (source := tacticSrc) do
+  let stepped ← runCmdM warm fresh (some ps) tk? (source := tacticSrc) (setLibrary := !inLane) do
     let env ← getEnv
     let parsed : Except String Syntax := match prepared? with
       | some p => .ok p.stx
@@ -952,11 +954,13 @@ private def canUseLanes (ps : ProofState) (tactics : Array String)
 /-- Run independent candidates, joining every task before publishing any state.
 Only the request thread touches the public state array and global name generator.
 Each distinct candidate gets a deterministic, disjoint child generator before
-work is scheduled, so task completion order cannot change state handles/names. -/
+work is scheduled, so task completion order cannot change state handles/names.
+`none` when a candidate wrote in the libraries' references, which the candidates
+share while they run: the caller runs them again one after another (B519b). -/
 private def stepCandidates (warm : Command.State) (fresh : Fresh) (ps : ProofState)
     (tactics : Array String) (hb timeoutMs : Nat) (watchdogs : Array Watchdog)
     (prepared : Array (Option PreparedTactic)) (id : String := "?") :
-    IO (Array CandidateOutcome) := do
+    IO (Option (Array CandidateOutcome)) := do
   let (ngen, scope) ← fresh.get
   let mut parent := ngen
   let mut children : Array (Fresh × Name) := #[]
@@ -965,6 +969,9 @@ private def stepCandidates (warm : Command.State) (fresh : Fresh) (ps : ProofSta
     parent := rest
     children := children.push (← IO.mkRef (child, scope), child.namePrefix)
   fresh.set (parent, scope)
+  -- The libraries' references hold the state's values for the whole batch: set here, once, and not by each candidate,
+  -- whose putting them back could undo what a candidate beside it wrote while that one runs (B519b).
+  Lean.Turbo.setLibraryState ps.library
   let cursor ← Mutex.new 0
   let mut tasks : Array (Task (Except IO.Error (Array (Nat × CandidateOutcome)))) := #[]
   for wd in watchdogs do
@@ -987,7 +994,8 @@ private def stepCandidates (warm : Command.State) (fresh : Fresh) (ps : ProofSta
         let token ← wd.arm timeoutMs id
         let stepped ← try
             -- Auxiliary declarations, `native_decide`'s included, get the candidate's own prefix.
-            stepTacticCore { warm with auxDeclNGen := Lean.DeclNameGenerator.ofPrefix pfx } child ps tactics[i]! hb token (prepared.getD i none)
+            stepTacticCore { warm with auxDeclNGen := Lean.DeclNameGenerator.ofPrefix pfx } child ps tactics[i]! hb token
+              (prepared.getD i none) (inLane := true)
           catch e => pure (.error e.toString)
           finally
             wd.disarm
@@ -1014,7 +1022,12 @@ private def stepCandidates (warm : Command.State) (fresh : Fresh) (ps : ProofSta
     nextScope := nextScope.max (← child.get).2
   fresh.set (parent, nextScope)
   if let some e := failure then throw e
-  return outcomes
+  -- A candidate wrote in the libraries' references, through an imported tactic that `canUseLanes` cannot see: the
+  -- references are the process's, so what the candidates beside it read there, and what their states took when their
+  -- steps ended (B519), can be what it wrote. The batch runs again one candidate after another, each beginning with the
+  -- state's values, as with one lane. A value written and put back within one step goes unseen here.
+  if ← Lean.Turbo.libraryDiffers ps.library then return none
+  return some outcomes
 
 /- ---------------------------------------------------------------- protocol -/
 
@@ -1214,10 +1227,13 @@ def handle (warm : Command.State) (fresh : Fresh) (wd : Watchdog)
           probeTacticsBounded warm fresh ps toRun hb timeoutMs scratch prepared
         else
           pure (#[] : Array (Except String Unit))
-        let ran ← if laneWatchdogs.size > 1 && toRun.size > 1 &&
+        -- Lanes answer `none` for a batch whose candidates wrote in the libraries' references: it runs again here (B519b).
+        let laned ← if laneWatchdogs.size > 1 && toRun.size > 1 &&
             canUseLanes ps toRun prepared then
           stepCandidates warm fresh ps toRun hb timeoutMs laneWatchdogs prepared id
-        else do
+        else
+          pure none
+        let ran ← if let some outcomes := laned then pure outcomes else do
           let mut outcomes : Array CandidateOutcome := #[]
           for i in [0:toRun.size] do
             let tac := toRun[i]!

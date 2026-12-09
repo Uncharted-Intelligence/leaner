@@ -332,6 +332,42 @@ class CandidateStreams(unittest.TestCase):
                     server.send(dict(id="after many", op="apply", state=first["state"], tactic="flagged"))
                     self.assertTrue(server.answer().get("proved"))
 
+    def test_candidates_in_lanes_begin_and_end_as_with_one_lane_in_a_library(self):
+        # Lanes run candidates at once, and the libraries' references are the process's. A candidate's state took what
+        # they held when its step ended, which could be what a candidate beside it wrote (B519), and a candidate put the
+        # state's values back when it began, which could undo what one beside it had written while that one ran. A batch
+        # in which a candidate writes there now runs again one candidate after another: each state is what one lane
+        # gives (B519b).
+        with tempfile.TemporaryDirectory(prefix="leaner-streams-") as scratch:
+            Path(scratch, "Flag.lean").write_text(
+                'import Lean\nopen Lean Elab Command Tactic\n\n'
+                'initialize flag : IO.Ref Bool ← IO.mkRef false\n\n'
+                'elab "set_flag_tac" : tactic => flag.set true\n\n'
+                'elab "flagged" : tactic => do\n'
+                '  unless ← flag.get do throwError "the flag is not set"\n'
+                '  evalTactic (← `(tactic| trivial))\n')
+            built = subprocess.run([LEAN, "-o", "Flag.olean", "Flag.lean"], cwd=scratch,
+                                   capture_output=True, text=True, env=ENV)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            env = dict(ENV, LEAN_PATH=scratch)
+            server = Engine(self, "--mode", "tactic", "--tactic-lanes", "2", imports="Lean,Flag", env=env)
+            server.send(dict(id="init", op="init", decl="theorem t : True := by"))
+            root = server.answer()["state"]
+            # The second candidate's step ends while the first one sleeps, after it set the flag.
+            server.send(dict(id="beside", op="apply_many", state=root, tactics=["set_flag_tac\nsleep 300", "sleep 150"]))
+            first, second = server.answer()["results"]
+            server.send(dict(id="own", op="apply", state=first["state"], tactic="flagged"),
+                        dict(id="other", op="apply", state=second["state"], tactic="flagged"))
+            answers = {a["id"]: a for a in [server.answer() for _ in range(2)]}
+            self.assertTrue(answers["own"].get("proved"), answers)
+            self.assertIn("the flag is not set", answers["other"].get("error") or "", answers)
+            # The third and fourth candidates begin while the first one sleeps, after it set the flag.
+            server.send(dict(id="undo", op="apply_many", state=root,
+                             tactics=["set_flag_tac\nsleep 300\nflagged", "sleep 50", "sleep 60", "sleep 70"]))
+            results = server.answer()["results"]
+            self.assertTrue(results[0].get("proved"), results)
+            self.assertTrue(all(r.get("state") is not None for r in results[1:]), results)
+
     def test_each_request_begins_with_the_linters_its_header_leaves(self):
         # A linter that a request's header registers (`addLinter`) ran on the requests after it (B472), where `lean
         # FILE` begins every file with the linters that its imports registered.

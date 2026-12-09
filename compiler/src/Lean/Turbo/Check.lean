@@ -247,6 +247,18 @@ def setLibraryState (values : Array Nat) : IO Unit := do
     let (ref, imported) := refs[i]
     ref.set (if h : i < values.size then values[i] else imported)
 
+private unsafe def libraryDiffersUnsafe (values : Array Nat) : IO Bool := do
+  let some refs ← libraryRefs.get | return false
+  for h : i in [0:refs.size] do
+    let (ref, imported) := refs[i]
+    if !ptrEq (← ref.get) (if h : i < values.size then values[i] else imported) then return true
+  return false
+
+/-- Whether a reference of `libraryRefs` holds another value than the one that `setLibraryState values` puts in it:
+whether code wrote in them since. -/
+@[implemented_by libraryDiffersUnsafe]
+opaque libraryDiffers (values : Array Nat) : IO Bool
+
 private unsafe def libraryChangedUnsafe : IO Bool := do
   let some refs ← libraryRefs.get | return false
   refs.anyM fun (ref, imported) => return !ptrEq (← ref.get) imported
