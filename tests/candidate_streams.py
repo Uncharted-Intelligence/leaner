@@ -291,6 +291,47 @@ class CandidateStreams(unittest.TestCase):
                 self.assertIn("the flag is not set", answers["plain"].get("error") or "", answers)
                 self.assertTrue(answers["sets"].get("proved"), answers)
 
+    def test_a_tactic_step_begins_with_what_the_steps_before_it_left_in_a_library(self):
+        # A proof state kept what its preamble left in the libraries' references (B472), but not what a step left
+        # there: the next step began with the preamble's values again, so `set_flag_tac`, then `flagged` on the state
+        # it gave, failed, where `lean` checks the two tactics as one proof and accepts it (B519). A state now carries
+        # what the steps that led to it left there, and only those: a step on another state does not see it.
+        with tempfile.TemporaryDirectory(prefix="leaner-streams-") as scratch:
+            Path(scratch, "Flag.lean").write_text(
+                'import Lean\nopen Lean Elab Command Tactic\n\n'
+                'initialize flag : IO.Ref Bool ← IO.mkRef false\n\n'
+                'elab "set_flag_tac" : tactic => flag.set true\n\n'
+                'elab "flagged" : tactic => do\n'
+                '  unless ← flag.get do throwError "the flag is not set"\n'
+                '  evalTactic (← `(tactic| trivial))\n')
+            built = subprocess.run([LEAN, "-o", "Flag.olean", "Flag.lean"], cwd=scratch,
+                                   capture_output=True, text=True, env=ENV)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            env = dict(ENV, LEAN_PATH=scratch)
+            Path(scratch, "Both.lean").write_text("import Flag\n\ntheorem t : True := by\n  set_flag_tac\n  flagged\n")
+            plain = subprocess.run([LEAN, "Both.lean"], cwd=scratch, capture_output=True, text=True, env=env)
+            self.assertEqual(plain.returncode, 0, plain.stdout + plain.stderr)
+            for flags in ([], ["--isolate-tactics"]):
+                with self.subTest(flags=flags):
+                    server = Engine(self, "--mode", "tactic", *flags, imports="Lean,Flag", env=env)
+                    server.send(dict(id="init", op="init", decl="theorem t : True := by"))
+                    root = server.answer()["state"]
+                    server.send(dict(id="sets", op="apply", state=root, tactic="set_flag_tac"))
+                    sets = server.answer()
+                    self.assertIn("state", sets, sets)
+                    server.send(dict(id="after", op="apply", state=sets["state"], tactic="flagged"),
+                                dict(id="sibling", op="apply", state=root, tactic="flagged"),
+                                dict(id="after again", op="apply", state=sets["state"], tactic="flagged"),
+                                dict(id="many", op="apply_many", state=root, tactics=["set_flag_tac", "flagged"]))
+                    answers = {a["id"]: a for a in [server.answer() for _ in range(4)]}
+                    self.assertTrue(answers["after"].get("proved"), answers)
+                    self.assertIn("the flag is not set", answers["sibling"].get("error") or "", answers)
+                    self.assertTrue(answers["after again"].get("proved"), answers)
+                    first, second = answers["many"]["results"]
+                    self.assertIn("the flag is not set", second.get("error") or "", answers["many"])
+                    server.send(dict(id="after many", op="apply", state=first["state"], tactic="flagged"))
+                    self.assertTrue(server.answer().get("proved"))
+
     def test_each_request_begins_with_the_linters_its_header_leaves(self):
         # A linter that a request's header registers (`addLinter`) ran on the requests after it (B472), where `lean
         # FILE` begins every file with the linters that its imports registered.

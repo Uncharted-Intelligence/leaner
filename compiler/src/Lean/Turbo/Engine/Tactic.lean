@@ -128,8 +128,9 @@ structure ProofState where
   this request and this immutable proof state. -/
   strict : Bool := false
   /-- What the preamble and the declaration left in the imported libraries' references and Lean's linter registries
-  (`Lean.Turbo.libraryState`), where `init` began with what the imports left there, as `lean FILE` begins: every step
-  of this proof begins with it (`runCmdM`), whatever another proof's steps left there (B472). -/
+  (`Lean.Turbo.libraryState`), where `init` began with what the imports left there, as `lean FILE` begins, and what
+  each step that led to this state left there after them: every step on this state begins with it (`runCmdM`),
+  whatever the steps on other states left there (B472, B519). -/
   library : Array Nat := #[]
 
 /-- A finished term's kernel result and selected-policy verdict. `done` only
@@ -706,8 +707,8 @@ comparable with runs recorded earlier. -/
 private def stepTacticCore (warm : Command.State) (fresh : Fresh) (ps : ProofState)
     (tacticSrc : String) (heartbeats : Nat := 0)
     (tk? : Option IO.CancelToken := none) (prepared? : Option PreparedTactic := none) :
-    IO (Except String (ProofState × String × Verdict)) :=
-  runCmdM warm fresh (some ps) tk? (source := tacticSrc) do
+    IO (Except String (ProofState × String × Verdict)) := do
+  let stepped ← runCmdM warm fresh (some ps) tk? (source := tacticSrc) do
     let env ← getEnv
     let parsed : Except String Syntax := match prepared? with
       | some p => .ok p.stx
@@ -747,6 +748,12 @@ private def stepTacticCore (warm : Command.State) (fresh : Fresh) (ps : ProofSta
         let mctx ← getMCtx
         return ({ ps with env := env, goals := goals, mctx := mctx, recheck := recheck },
                 rendered, verdict)
+  -- What the step left in the libraries' references and Lean's registries travels with the state too, as in `lean`,
+  -- which checks the steps that led to a state as one proof: the steps on this state begin with it, the steps on any
+  -- other state with what led there (B519). Read once the step is over, so that no heartbeat of the step counts it.
+  match stepped with
+  | .ok (next, rendered, verdict) => return .ok ({ next with library := ← Lean.Turbo.libraryState }, rendered, verdict)
+  | .error e => return .error e
 
 /-- Direct callers always parse and check their own source. Only the private
 protocol path can reuse syntax it has already checked for this proof state. -/

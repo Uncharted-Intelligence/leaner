@@ -476,7 +476,11 @@ lean --turbo --mode tactic --imports Mathlib
 
 `init` opens a proof state from a trusted declaration and `preamble`; `apply`
 and `apply_many` apply candidate tactics to a state and return new states, which
-are immutable, so a search can come back to any of them. A state's answer has
+are immutable, so a search can come back to any of them. A state also keeps what
+its preamble and the steps that led to it left in the libraries' references and
+Lean's registries and public references, and a step on it begins with that, as
+`lean` checks those steps as one proof, whatever steps on other states left
+there. A state's answer has
 `goals`, `n_goals` and `done`, and once no goals are left, `proved`: the finished
 term passed the kernel and its axioms satisfy the policy. Count `proved`, not
 `done`: `sorry` closes every goal. Without `--strict` a proof by `sorry` is
