@@ -727,7 +727,7 @@ LEAN_EXPORT lean_obj_res lean_turbo_exit_now(uint32_t code, lean_obj_arg w) {
 
 /* The instant of `lean_turbo_now_ns` at which the alarm that `lean_turbo_set_limits` armed fires; 0 when disarmed. */
 static uint64_t lean_turbo_now_ns(void);
-static uint64_t g_turbo_alarm_ns = 0;
+static _Atomic uint64_t g_turbo_alarm_ns = 0;
 
 #ifdef SIGXCPU
 static void lean_turbo_on_xcpu(int sig) {
@@ -735,17 +735,33 @@ static void lean_turbo_on_xcpu(int sig) {
   /* `--timeout` limits a check's wall-clock time. The CPU seconds of RLIMIT_CPU, armed with the alarm, are those of
      every thread of the process: a check whose own code ran on several threads at once used them up before its time,
      and its worker was ended here, the request answered `worker died` (B542). Until the alarm's instant the limit is
-     raised by a second, and the check goes on; after it, when the alarm did not end the process (the check's own code
-     watches SIGALRM), the process ends here, within a CPU second or two of that instant. `getrlimit` and `setrlimit`
-     are plain system calls. */
-  uint64_t at = g_turbo_alarm_ns;
-  if (at != 0) {
-    uint64_t now = lean_turbo_now_ns();
-    struct rlimit rc;
-    if (now < at && getrlimit(RLIMIT_CPU, &rc) == 0 && rc.rlim_cur != RLIM_INFINITY) {
-      rc.rlim_cur += 1;
+     raised to a second past the CPU time used, and the check goes on; after it, when the alarm did not end the process
+     (the check's own code watches SIGALRM), the process ends here, within a CPU second or two of that instant.
+     A signal that no armed check explains ends nothing (B548): one sent before the limit was raised past the time
+     used (by this handler on another thread, by the kernel, or by a disarm), or one that came while no check was
+     armed, as a disarm on another thread raced it or while the worker waited for its next request; the limit is then
+     put where a disarm puts it. Only the hard limit itself, reached, ends the process. `getrlimit`, `setrlimit`,
+     `getrusage` and `clock_gettime` are plain system calls. */
+  uint64_t at = atomic_load(&g_turbo_alarm_ns);
+  if (at != 0 && lean_turbo_now_ns() >= at) _exit(128 + SIGXCPU);
+  struct rlimit rc;
+  struct rusage ru;
+  if (getrlimit(RLIMIT_CPU, &rc) == 0 && getrusage(RUSAGE_SELF, &ru) == 0) {
+    if (rc.rlim_cur == RLIM_INFINITY) return;
+    uint64_t used_us = ((uint64_t)ru.ru_utime.tv_sec + (uint64_t)ru.ru_stime.tv_sec) * 1000000ULL +
+                       (uint64_t)ru.ru_utime.tv_usec + (uint64_t)ru.ru_stime.tv_usec;
+    if (used_us < (uint64_t)rc.rlim_cur * 1000000ULL) return;
+    if (rc.rlim_max == RLIM_INFINITY || rc.rlim_cur < rc.rlim_max) {
+      rc.rlim_cur = at != 0 ? (rlim_t)(used_us / 1000000ULL + 1) : rc.rlim_max;
       if (rc.rlim_max != RLIM_INFINITY && rc.rlim_cur > rc.rlim_max) rc.rlim_cur = rc.rlim_max;
-      if (setrlimit(RLIMIT_CPU, &rc) == 0) return;
+      if (setrlimit(RLIMIT_CPU, &rc) == 0) {
+        /* A disarm on another thread since the first look at the instant: put back the limit it set. */
+        if (at != 0 && atomic_load(&g_turbo_alarm_ns) == 0 && getrlimit(RLIMIT_CPU, &rc) == 0) {
+          rc.rlim_cur = rc.rlim_max;
+          setrlimit(RLIMIT_CPU, &rc);
+        }
+        return;
+      }
     }
   }
   /* Default SIGXCPU dumps core, which stalls Ubuntu's apport/coredump reporter
@@ -794,14 +810,14 @@ LEAN_EXPORT lean_obj_res lean_turbo_set_limits(uint64_t mem_bytes, uint32_t cpu_
     /* Leave rlim_max alone: a hard limit can only ever be lowered, so writing
        one here would cap every later check at this value for good. */
     setrlimit(RLIMIT_CPU, &rc);
-    g_turbo_alarm_ns = lean_turbo_now_ns() + (uint64_t)cpu_secs * 1000000000ULL;
+    atomic_store(&g_turbo_alarm_ns, lean_turbo_now_ns() + (uint64_t)cpu_secs * 1000000000ULL);
     alarm(cpu_secs);
   } else {
     /* Disarm: `setLimits 0 0` is the call the worker loop makes before blocking
        on the request pipe, and an alarm left running would kill a worker that
        is merely waiting for work. */
     alarm(0);
-    g_turbo_alarm_ns = 0;
+    atomic_store(&g_turbo_alarm_ns, 0);
     struct rlimit rc;
     if (getrlimit(RLIMIT_CPU, &rc) == 0) {
       rc.rlim_cur = rc.rlim_max;
@@ -950,9 +966,10 @@ LEAN_EXPORT uint8_t lean_turbo_deadline_passed(void) {
    before then (`lean_turbo_on_xcpu`, B542). The checker reads it before it elaborates a candidate a second time
    (`againBound?` in Turbo/Check.lean). */
 LEAN_EXPORT uint64_t lean_turbo_time_left_ns(void) {
-  if (g_turbo_alarm_ns == 0) return 0;
+  uint64_t at = atomic_load(&g_turbo_alarm_ns);
+  if (at == 0) return 0;
   uint64_t now = lean_turbo_now_ns();
-  uint64_t left = g_turbo_alarm_ns > now ? g_turbo_alarm_ns - now : 0;
+  uint64_t left = at > now ? at - now : 0;
   return left > 0 ? left : 1;
 }
 

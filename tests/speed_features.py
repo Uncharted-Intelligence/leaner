@@ -2080,17 +2080,70 @@ class SpeedFeatures(unittest.TestCase):
         # counts the CPU seconds of every thread: a whole file (`--files`, whose worker runs its tasks on threads of
         # their own) whose code ran on several threads at once used them up in a fraction of that time, and its worker
         # was ended, the request answered `worker died (crash, timeout, or memory limit)` (B542). Here the file spins
-        # four threads for 2 s of wall time under `--timeout 5`, 8 CPU seconds where four cores are free.
+        # four threads for 6 s of wall time under `--timeout 8`: 12 CPU seconds where only two cores are free, past
+        # the 8 to 10 that the limit gave a fresh worker (its time used, rounded up, and `--timeout`).
         if (os.cpu_count() or 1) < 2:
             self.skipTest("needs two cores")
         spin = ("def spin (ms : Nat) : IO Unit := do\n  let t0 ← IO.monoMsNow\n  repeat\n"
                 "    if (← IO.monoMsNow) - t0 ≥ ms then break\n\n"
                 "#eval show IO Unit from do\n"
-                "  let ts ← (List.range 4).mapM fun _ => IO.asTask (spin 2000) (prio := .dedicated)\n"
+                "  let ts ← (List.range 4).mapM fun _ => IO.asTask (spin 6000) (prio := .dedicated)\n"
                 "  for t in ts do\n    match ← IO.wait t with\n    | .ok _ => pure ()\n    | .error e => throw e\n\n"
                 "theorem t : True := trivial\n")
-        got = batch([dict(id="spin", cmd=spin)], "--mode", "pool", "--files", "--jobs", "1", "--timeout", "5")
+        got = batch([dict(id="spin", cmd=spin)], "--mode", "pool", "--files", "--jobs", "1", "--timeout", "8")
         self.assertEqual([(r["id"], r["ok"]) for r in got], [("spin", True)], got)
+
+    def test_a_cpu_limit_signal_that_no_armed_check_explains_does_not_end_the_worker(self):
+        # The worker's SIGXCPU handler ended the process whenever no check's alarm was armed. Since B542 raises the
+        # CPU limit while a check's code runs on several threads, such signals come often, and one raised as the check
+        # disarmed its limits on one thread while its code still ran on another ended a worker whose check had
+        # finished, before it answered; one that came while the worker waited for its next request ended it too
+        # (B548). Here the worker gets SIGXCPU between two requests: with no spare, the second is checked only if
+        # the worker is still there.
+        with tempfile.TemporaryDirectory(prefix="leaner-xcpu-") as directory:
+            pidfile = Path(directory) / "pid"
+            rows = [dict(id="who", statement="True", target="t0", cmd=(
+                        "#eval show IO Unit from do\n"
+                        f"  IO.FS.writeFile \"{pidfile}\" (toString (← IO.Process.getPID))\n\n"
+                        "theorem t0 : True := trivial\n")),
+                    dict(id="after", statement="True", target="t1", cmd="theorem t1 : True := trivial\n")]
+            p = subprocess.Popen([LEAN, "-j2", "--turbo", "--imports", "Init", "--mode", "pool", "--stream", "--jobs",
+                                  "1", "--spares", "0", "--timeout", "30"], text=True, bufsize=1,
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            answers = []
+            try:
+                for row in rows:
+                    try:
+                        p.stdin.write(json.dumps(row) + "\n")
+                        p.stdin.flush()
+                    except BrokenPipeError:
+                        answers.append((row["id"], "the pool had ended"))
+                        break
+                    ready, _, _ = select.select([p.stdout], [], [], 60)
+                    self.assertTrue(ready, "the pool's answer deadline")
+                    line = p.stdout.readline()
+                    if not line:
+                        answers.append((row["id"], "the pool had ended"))
+                        break
+                    answer = json.loads(line)
+                    answers.append((answer["id"], answer["ok"]))
+                    if row["id"] == "who":
+                        os.kill(int(pidfile.read_text()), signal.SIGXCPU)
+                        time.sleep(0.5)
+                try:
+                    p.stdin.close()
+                except BrokenPipeError:
+                    pass
+                err = p.stderr.read()
+                p.wait(timeout=60)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+                p.stdout.close()
+                p.stderr.close()
+            self.assertEqual(answers, [("who", True), ("after", True)], err[-2000:])
+            self.assertEqual(p.returncode, 0, err[-2000:])
 
     def test_two_pools_given_one_scratch_directory_keep_to_their_own_workers(self):
         # A pool used the directory `--scratch` names as its own and made its FIFOs `w<i>.req` and `w<i>.res` there,
