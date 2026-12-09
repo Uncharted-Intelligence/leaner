@@ -394,6 +394,45 @@ class CandidateStreams(unittest.TestCase):
                     self.assertEqual(verdicts, {"sets": True, "plain": False, "other": True},
                                      done.stdout + done.stderr[-2000:])
 
+    def test_each_request_begins_with_what_its_header_leaves_in_a_librarys_recursive_or_shared_mutex(self):
+        # A library's recursive and shared mutexes (`Std.RecursiveMutex`, `Std.SharedMutex`) hold their state in a
+        # reference too, as `Std.Mutex` does, but were not among the state put back before each request (B479), and a
+        # candidate that needs a flag that only another request's header sets was still accepted after it (B486).
+        with tempfile.TemporaryDirectory(prefix="leaner-streams-") as scratch:
+            Path(scratch, "Flags.lean").write_text(
+                'import Lean\nopen Lean Elab Command Tactic\n\n'
+                'initialize rflag : Std.RecursiveMutex Bool ← Std.RecursiveMutex.new false\n'
+                'initialize sflag : Std.SharedMutex Bool ← Std.SharedMutex.new false\n\n'
+                'elab "set_rflag" : command => rflag.atomically (set true)\n'
+                'elab "set_sflag" : command => sflag.atomically (set true)\n\n'
+                'elab "rflagged" : tactic => do\n'
+                '  unless ← rflag.atomically get do throwError "the recursive mutex\'s flag is not set"\n'
+                '  evalTactic (← `(tactic| trivial))\n\n'
+                'elab "sflagged" : tactic => do\n'
+                '  unless ← sflag.atomically get do throwError "the shared mutex\'s flag is not set"\n'
+                '  evalTactic (← `(tactic| trivial))\n')
+            built = subprocess.run([LEAN, "-o", "Flags.olean", "Flags.lean"], cwd=scratch,
+                                   capture_output=True, text=True, env=ENV)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            env = dict(ENV, LEAN_PATH=scratch)
+            rows = []
+            for kind in "rs":
+                true, one = f"theorem t : True := by\n  {kind}flagged", f"theorem t : 1 = 1 := by\n  {kind}flagged"
+                rows += [dict(id=f"{kind}sets", header=f"set_{kind}flag", cmd=true, target="t", statement="True"),
+                         dict(id=f"{kind}plain", cmd=true, target="t", statement="True"),
+                         dict(id=f"{kind}other", header=f"set_{kind}flag", cmd=one, target="t", statement="1 = 1")]
+            for mode in (["pool"], ["pool", "--stream"], ["pool", "--header-cache", "4"],
+                         ["pool", "--warm-contexts"], ["inline"]):
+                with self.subTest(mode=mode):
+                    done = subprocess.run([LEAN, "-j2", "--turbo", "--mode", *mode, "--jobs", "1", "--scratch", scratch,
+                                           "--imports", "Lean,Flags"],
+                                          input="".join(json.dumps(r) + "\n" for r in rows),
+                                          capture_output=True, text=True, env=env, timeout=120)
+                    verdicts = {r["id"]: r["ok"] for r in map(json.loads, done.stdout.splitlines())}
+                    self.assertEqual(verdicts, {"rsets": True, "rplain": False, "rother": True,
+                                                "ssets": True, "splain": False, "sother": True},
+                                     done.stdout + done.stderr[-2000:])
+
     def test_a_log_nobody_reads_costs_nothing(self):
         # The reader of the engine's standard error went away. A candidate that printed was refused for it,
         # the lane that had to say a worker died never put the spare in its place, and the pool ended with
