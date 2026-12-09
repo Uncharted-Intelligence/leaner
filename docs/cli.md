@@ -98,8 +98,9 @@ These things still differ from `lean`:
   that a file starts and leaves running, which `lean` ends with the file's
   process, ends with the file's worker once it has answered, and a spare takes
   the worker's place without counting against `--spares` (with `--spares 0`,
-  both stay), as does what a file leaves on libuv's event loop, such as a
-  timer or a socket. With `--spares 0`, what they write after the next file
+  or once crashes have used the spares up, both stay), as does what a file
+  leaves on libuv's event loop, such as a timer or a socket. Where they stay,
+  what they write after the next file
   has begun, that file finds, even in the state that each file starts with
   as `lean FILE` does (a linter registered then fails the next file).
   `--strict` refuses a file's code that starts one.

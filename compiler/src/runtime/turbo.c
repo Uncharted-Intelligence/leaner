@@ -74,6 +74,9 @@ LEAN_EXPORT lean_obj_res lean_turbo_load_init(uint32_t cores, lean_obj_arg w) { 
 LEAN_EXPORT lean_obj_res lean_turbo_load_add(uint32_t slot, uint32_t add, uint32_t sub, lean_obj_arg w) { (void)slot; (void)add; (void)sub; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_load_free(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box_uint32(0xFFFFFFFFu)); }
 LEAN_EXPORT lean_obj_res lean_turbo_load_clear(uint32_t slot, lean_obj_arg w) { (void)slot; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
+LEAN_EXPORT lean_obj_res lean_turbo_spares_init(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
+LEAN_EXPORT lean_obj_res lean_turbo_spares_set(uint32_t n, lean_obj_arg w) { (void)n; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
+LEAN_EXPORT lean_obj_res lean_turbo_spares_get(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box_uint32(0xFFFFFFFFu)); }
 LEAN_EXPORT uint8_t lean_turbo_is_single_threaded(void) { return 0; }
 #else
 // Low-level process primitives for the fork server of `lean --turbo`.
@@ -445,6 +448,33 @@ LEAN_EXPORT lean_obj_res lean_turbo_load_free(lean_obj_arg w) {
   int32_t f = atomic_load(&g_turbo_load[2]) - atomic_load(&g_turbo_load[0]) - atomic_load(&g_turbo_load[1]);
   for (size_t i = LEANER_LOAD_WORKERS; i < LEANER_LOAD_SLOTS; i++) f -= atomic_load(&g_turbo_load[i]);
   return lean_io_result_mk_ok(lean_box_uint32((uint32_t)(f > 0 ? f : 0)));
+}
+
+/* How many spares can take a worker's place now, free or being forked, on a page the engine maps before forking
+   its workers and so shares with them. A worker whose file or request leaves a task running ends only when one
+   can (`Lean.Turbo.Engine.workerLoop`, B532): spares are forked from spares, so once crashes have used them up
+   none can be made, and the worker goes on instead of leaving its requests to nobody. */
+static _Atomic int32_t *g_turbo_spares = NULL;
+
+LEAN_EXPORT lean_obj_res lean_turbo_spares_init(lean_obj_arg w) {
+  (void)w;
+  void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  if (p == MAP_FAILED) return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(strerror(errno))));
+  g_turbo_spares = (_Atomic int32_t *)p;
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res lean_turbo_spares_set(uint32_t n, lean_obj_arg w) {
+  (void)w;
+  if (g_turbo_spares) atomic_store(g_turbo_spares, (int32_t)n);
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* 0xFFFFFFFF without the page: a process that no pool forked. */
+LEAN_EXPORT lean_obj_res lean_turbo_spares_get(lean_obj_arg w) {
+  (void)w;
+  if (!g_turbo_spares) return lean_io_result_mk_ok(lean_box_uint32(0xFFFFFFFFu));
+  return lean_io_result_mk_ok(lean_box_uint32((uint32_t)atomic_load(g_turbo_spares)));
 }
 
 /* `_exit(2)`: a helper leaves without flushing the buffers it inherited, which the parent still owns. */

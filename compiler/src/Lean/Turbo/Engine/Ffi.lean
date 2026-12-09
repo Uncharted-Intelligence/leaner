@@ -182,6 +182,14 @@ is active, or a request under way. False in a process that has not used the loop
 single-threaded one. -/
 @[extern "lean_turbo_loop_busy"] opaque loopBusy : BaseIO Bool
 
+/-- How many spares can take a pool worker's place now, free or being forked, on a page that the pool maps before
+forking its workers (`sparesInit`) and so shares with them: the pool sets it (`sparesSet`), a worker reads it
+(`sparesGet`, `0xFFFFFFFF` in a process that no pool forked) before it ends for a task its file or request left
+running (B532). -/
+@[extern "lean_turbo_spares_init"] opaque sparesInit : IO Unit
+@[extern "lean_turbo_spares_set"] opaque sparesSet (n : UInt32) : IO Unit
+@[extern "lean_turbo_spares_get"] opaque sparesGet : IO UInt32
+
 /-- Make this process the canceller of the workers it forks from now on: their checks tell its cancellation signals
 from any other process's (`cancelStray`). -/
 @[extern "lean_turbo_mark_canceller"] opaque markCanceller : IO Unit

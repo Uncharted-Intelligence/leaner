@@ -338,6 +338,23 @@ class LeanerCheck(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertTrue(done.stdout.splitlines()[-1].startswith("3 of 3 correct"), done.stdout)
 
+    def test_a_worker_that_no_spare_can_replace_checks_the_files_after_its_own(self):
+        # Once a crash has used the only spare, a worker whose file leaves a task running cannot be replaced: spares
+        # are forked from spares. It ended anyway, its lane with it, and the file after it was not checked:
+        # "1 of 3 correct, 1 wrong, 1 not checked", where `lean` accepts left.lean and good.lean and the pool checked
+        # both before B154 (B532, a regression of B154). The worker now goes on, as it did then. The largest file is
+        # checked first: ends.lean, then left.lean, then good.lean.
+        (self.dir / "ends.lean").write_text("-- " + "x" * 3000 + "\n#eval (IO.Process.exit 1 : IO Unit)\n")
+        (self.dir / "left.lean").write_text(
+            "-- " + "y" * 1500 + "\n#eval show IO Unit from do\n"
+            "  let _ ← IO.asTask (prio := .dedicated) (IO.sleep 2000)\n  pure ()\n\ntheorem l : True := trivial\n")
+        (self.dir / "good.lean").write_text("theorem g : True := trivial\n")
+        done = leaner("check", "--jobs", "1", "--spares", "1", "ends.lean", "left.lean", "good.lean", cwd=self.dir)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertEqual([line.split(":")[0] for line in done.stdout.splitlines() if line.startswith("✗")],
+                         ["✗ ends.lean"], done.stdout)
+        self.assertTrue(done.stdout.splitlines()[-1].startswith("2 of 3 correct, 1 wrong ("), done.stdout)
+
     def test_a_timer_that_a_file_leaves_on_the_event_loop_ends_with_its_worker(self):
         # The same for what a file leaves on libuv's event loop: a timer, and a task that follows its promise, which is
         # not a task queued or running until the timer fires. The worker kept them for the next file, which then failed

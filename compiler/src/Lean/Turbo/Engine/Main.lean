@@ -926,8 +926,13 @@ partial def workerLoop (cfg : Config) (warm : Command.State) (reqs : Array Req)
         let answer := res.toJson req.id
         -- A stop that no signal of the pool's explains: the pool answers it as a stray's, and drops the field (B316).
         let answer := if res.canceled && (← cancelStray) then answer.setObjVal! "stray" (.bool true) else answer
-        -- The worker's word that it ends after this answer, which the pool drops too (B154).
-        let retire ← if mayRetire then tasksLeft else pure false
+        -- The worker's word that it ends after this answer, which the pool drops too (B154), given only when a spare
+        -- can take its place: once crashes have used the spares up, it goes on with what the request left, as it
+        -- did before, and does not leave the requests after it to nobody (B532).
+        let retire ← if !mayRetire then pure false else do
+          if !(← tasksLeft) then pure false else
+            let n ← sparesGet
+            pure (n != 0)
         pure ((if retire then answer.setObjVal! "retiring" (.bool true) else answer).compress, retire)
     if cfg.timeoutS > 0 then setLimits 0 0   -- disarm before blocking on read
     -- A cancellation of this request is spent. Cleared before the answer and not before the next request:
@@ -1478,6 +1483,9 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     let cpus ← if cfg.pin then cpusBySpeed else pure #[]
     -- Before the workers fork, so they share it: the load their block helpers fit into.
     if cfg.blockHelpers > 0 then Lean.Turbo.ParallelBlocks.loadInit 0
+    -- Before the workers fork, so they share it: how many spares can take a worker's place (B532).
+    sparesInit
+    sparesSet resident.toUInt32
 
     let tFifo0 ← IO.monoMsNow
     let mut paths : Array (String × String) := #[]
@@ -1803,13 +1811,20 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
 
     -- Spares still to fork and forks under way: a lane finding no spare waits for one in flight.
     let demandRef ← Lean.Turbo.Engine.Mutex.new (total, spares - resident, 0)
+    -- The spares that can take a worker's place now, free or being forked, for the workers to read (B532).
+    let publishSpares : IO Unit := do
+      let free ← freeRef.atomically (do return (← get).length : Lean.Turbo.Engine.AtomicT (List Nat) IO Nat)
+      let busy ← demandRef.atomically (do return (← get).2.2 : Lean.Turbo.Engine.AtomicT (Nat × Nat × Nat) IO Nat)
+      sparesSet (free + busy).toUInt32
     let takeSpare : IO (Option Nat) := do
       repeat
         let taken ← freeRef.atomically do
           match ← get with
           | []      => pure none
           | w :: ws => set ws; pure (some w)
-        if taken.isSome then return taken
+        if taken.isSome then
+          publishSpares
+          return taken
         let pending ← demandRef.atomically (do return (← get).2.2 > 0 : Lean.Turbo.Engine.AtomicT (Nat × Nat × Nat) IO Bool)
         unless pending do return none
         IO.sleep 5
@@ -1821,6 +1836,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
         set (j + 1, left - 1, busy + 1)
         return some j
       let some j ← demandRef.atomically claimIndex | return
+      publishSpares
       let some (hw, hr) := (← hsRef.get)[wi']? | return
       let cpu := if cpus.isEmpty then none else some cpus[j % cpus.size]!
       -- A spare that died meanwhile fails the write or answers nothing: no replacement, not a dead lane.
@@ -1831,6 +1847,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
         freeRef.atomically (modify (· ++ [j]) : Lean.Turbo.Engine.AtomicT (List Nat) IO Unit)
       | none => IO.eprintln s!"[leaner] spare {wi'} could not fork a replacement"
       demandRef.atomically (modify (fun (j, left, busy) => (j, left, busy - 1)) : Lean.Turbo.Engine.AtomicT (Nat × Nat × Nat) IO Unit)
+      publishSpares
 
     -- A verdict's bookkeeping: the stream cache, the duplicates waiting on it, and the done set.
     -- `print`: whether the request's own line is written; a race member's is not. `conclusive`:

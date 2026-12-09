@@ -334,7 +334,7 @@ A worker that crashes or exceeds `--timeout` seconds is replaced by a spare;
 `--spares N` (default `max(2, jobs / 2)`) is how many replacements a run may use,
 and spares beyond the first round are forked only when needed. A worker that
 ends because its file or request left a task running (see below) is replaced
-too, without using one. Once the spares
+too, without using one, when a spare is left to take its place. Once the spares
 are used up, a worker that dies is not replaced: the requests queued for it are
 answered `worker died and no spare was available`, and when no worker is left
 the pool answers the rest with `not attempted (all workers exhausted)` and exits
@@ -451,7 +451,8 @@ worker, whole files' included, whose file or request leaves a task queued or
 running, or something on the loop, such as a timer, a socket or a signal
 watcher, ends once it has answered, and what it left with it, as `lean` ends
 them with the file's process: a spare takes the worker's place without counting
-against `--spares`. With `--spares 0` they stay with the worker for the files
+against `--spares`. With `--spares 0`, or once workers that crashed or ran past
+`--timeout` have used the spares up, they stay with the worker for the files
 it checks next, as they do with the resident checker's worker with
 `--mt-worker`, with the inline checker and with the tactic server: what they
 write after the next file, request or step has begun, the libraries' references
