@@ -259,7 +259,12 @@ Lean's releases reports `library not found for -lBogus`.
   names can come out in another order too, such as the steps `aesop?`
   suggests, so a `#guard_msgs` that expects Lean's order can fail (Aesop's
   own test `AesopTest/205.lean`). Lean's order there is no more stable: an
-  unrelated declaration added before the proof changes it as well.
+  unrelated declaration added before the proof changes it as well. As in
+  Lean, they do not depend on how many task threads `lean` has (`-j`): where
+  a file may declare a smart-unfolding definition, as while a theorem's proof
+  is still being elaborated (see Heartbeats), the function information that
+  Leaner computes takes its names from a generator of its own, so a module's
+  `.olean` is the same at any thread count.
 - **Kernel diagnostics.** The unfolding counts that `set_option diagnostics
   true` reports for the kernel differ, because Leaner's kernel takes other
   steps (`elab/structuralNamedF`).

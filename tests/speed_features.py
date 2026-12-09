@@ -2442,6 +2442,29 @@ class SpeedFeatures(unittest.TestCase):
                                          timeout=120, env=env)
                 self.assertEqual((checked.returncode, checked.stdout + checked.stderr), (0, ""))
 
+    def test_a_modules_olean_does_not_depend_on_how_many_task_threads_lean_has(self):
+        # While a theorem's proof is still being elaborated, its branch counts as declaring the smart-unfolding
+        # definition of an imported constant, so the next command computes the `FunInfo` of an imported constant at
+        # universe metavariables in the run instead of realizing it, and the computation drew names from the run's
+        # generator: the run's later names, and the compiled code's names in the `.olean`, depended on whether the
+        # proof had ended, which with one task thread it had not. `lean -j1` wrote another `.olean` than `-j2` and
+        # `-j4`, and Lake's resident worker, with one thread, another than `lake --fresh` (B523).
+        source = ("private def witness : Nat := 0\ndef value0 : Nat := witness + 1\n"
+                  "theorem spec0 (n : Nat) : n + witness = n + 0 := by rfl\n"
+                  "def check (xs : Array Nat) : IO Unit := do\n  let s := xs.foldl (· + ·) 0\n"
+                  "  unless s > 0 do\n    throw <| IO.userError \"empty\"\n")
+        env = {k: v for k, v in os.environ.items() if k not in ("LEAN_PATH", "LEAN_NUM_THREADS")}
+        with tempfile.TemporaryDirectory(prefix="leaner-olean-threads-") as directory:
+            Path(directory, "Threads.lean").write_text(source)
+            oleans = {}
+            for threads in (1, 2, 4):
+                built = subprocess.run([LEAN, f"-j{threads}", "-o", f"Threads{threads}.olean", "Threads.lean"],
+                                       cwd=directory, text=True, capture_output=True, timeout=120, env=env)
+                self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+                oleans[threads] = Path(directory, f"Threads{threads}.olean").read_bytes()
+            self.assertEqual({threads: olean == oleans[4] for threads, olean in oleans.items()},
+                             {1: True, 2: True, 4: True}, {threads: len(olean) for threads, olean in oleans.items()})
+
     def test_a_library_searchs_heartbeats_do_not_depend_on_the_searches_before_it(self):
         # A worker keeps `exact?`'s import tree, and the nodes searches expand in it, for later requests. Expanding
         # the nodes along a goal's path was charged to the first request that searched there, and later requests

@@ -194,28 +194,60 @@ neither a namespace nor a constant: `registerNamePrefixes` registers none for a 
 `_`, and a theorem's `where` clauses register theirs on its branch only), so the implementation
 (`declaresImportedSmartUnfoldingUnsafe`) reads the constants of every finished branch, its own branches' included
 (B250, B250b), and counts a branch that has not finished as declaring one: the run then computes the `FunInfo`, as
-Lean does, whose `whnf` would wait for the branch. This model says that the run may always declare one, which only
-makes the run compute what Lean computes. -/
+Lean does, whose `whnf` would wait for the branch, on a name generator of its own (`funInfoSource`). This model says
+that the run may always declare one, which only makes the run compute what Lean computes. -/
 @[implemented_by declaresImportedSmartUnfoldingUnsafe]
 private def declaresImportedSmartUnfolding (_env : Environment) : BaseIO Bool :=
   return true
 
-/-- Whether the `FunInfo` of `c` that `realizeValue` realizes is the one the run would compute: `c` is imported, so
-that it is realized in the imports' environment, which agrees with the run's on what the computation reads
-(`agreesWithImports`), and the run's configuration is the realization's (`realizedHere`). A constant declared in the
-run's environment is realized in the environment right after its declaration, which later attributes can change
-(`attribute [irreducible] D` makes a parameter of type `D` no longer a proposition), and a realization in the
-imports' environment ignores the run's own attributes, so in either case the run computes the `FunInfo`, as Lean
-computes it at universe metavariables (B238). So it does where the run declares a smart-unfolding definition of an
-imported constant (`declaresImportedSmartUnfolding`, B246), and with diagnostics on, which count the computation's
-unfoldings in the run (B249). -/
-private def realizedAsHere (c : Name) : MetaM Bool := do
+/-- How the run gets the `FunInfo` of a constant at universe metavariables (`funInfoSource`, `canonFunInfo`). -/
+private inductive FunInfoSource where
+  /-- Realized in the constant's environment (`realizeValue`), drawing no name from the run's generator. -/
+  | realize
+  /-- Computed in the run, as Lean computes it. -/
+  | compute
+  /-- Computed in the run, as Lean computes it, on a name generator of its own (`withOwnNameGenerator`). -/
+  | computeAside
+
+/-- How many name generators `withOwnNameGenerator` has made in this process. -/
+private builtin_initialize ownNameGeneratorsRef : IO.Ref Nat ← IO.mkRef 0
+
+/-- `x` on a name generator of its own, whose prefix (`_funInfoNames.n`) no other generator of the process uses, and
+the run's generator put back after it, so that the run draws the same names after `x` as after a `FunInfo` that is
+realized. For a computation whose result holds none of the names it draws, as a `FunInfo` holds none. Making the
+generator and putting the run's back are not charged as heartbeats: `lean` does neither. -/
+private def withOwnNameGenerator (x : MetaM α) : MetaM α := do
+  let heartbeats ← IO.getNumHeartbeats
+  let n ← ownNameGeneratorsRef.modifyGet fun n => (n, n + 1)
+  let saved ← getNGen
+  setNGen { namePrefix := .num `_funInfoNames n }
+  IO.setNumHeartbeats heartbeats
+  try x finally
+    let heartbeats ← IO.getNumHeartbeats
+    setNGen saved
+    IO.setNumHeartbeats heartbeats
+
+/-- How the run gets the `FunInfo` of `c` at universe metavariables. It is realized where `realizeValue` realizes the
+one the run would compute: `c` is imported, so that it is realized in the imports' environment, which agrees with the
+run's on what the computation reads (`agreesWithImports`), and the run's configuration is the realization's
+(`realizedHere`). A constant declared in the run's environment is realized in the environment right after its
+declaration, which later attributes can change (`attribute [irreducible] D` makes a parameter of type `D` no longer a
+proposition), and a realization in the imports' environment ignores the run's own attributes, so in either case the
+run computes the `FunInfo`, as Lean computes it at universe metavariables (B238). So it does with diagnostics on, which
+count the computation's unfoldings in the run (B249), and where the run may declare a smart-unfolding definition of an
+imported constant (`declaresImportedSmartUnfolding`, B246), but there on a name generator of its own: that answer
+depends on whether the run's theorems have ended, so on its task threads (with one, an earlier theorem's proof has not
+ended when the next command asks), and the names the computation drew from the run's generator made the run's later
+names, and so the compiled code's names in its `.olean`, depend on them too: `lean -j1` wrote another `.olean` than
+`lean -j4`, and Lake's resident worker another than `lake --fresh` (B523). Whenever the proofs end, the `FunInfo` is
+the one Lean computes. -/
+private def funInfoSource (c : Name) : MetaM FunInfoSource := do
   let env ← getEnv
   unless (env.getModuleIdxFor? c).isSome && env.areRealizationsEnabledForConst c && (← realizedHere) do
-    return false
-  if (← isDiagnosticsEnabled) then return false
-  unless (← agreesWithImportsCached env (← getOptions)) do return false
-  return !(← declaresImportedSmartUnfolding env)
+    return .compute
+  if (← isDiagnosticsEnabled) then return .compute
+  unless (← agreesWithImportsCached env (← getOptions)) do return .compute
+  return (if (← declaresImportedSmartUnfolding env) then .computeAside else .realize)
 
 /-- The `FunInfo` of `c` at the universes `ls` that `realizeValue` realizes with `k`, kept by the run's shared scope
 (`sharedFunInfo`), or `none` where the realization failed. `realizeValue` keeps the failure and throws it again at every
@@ -232,7 +264,7 @@ each a miss by its own name. Leaner looks it up by `c` with its universes named 
 (`canonLevels`), which a query at other metavariables may have answered already, and otherwise realizes it
 in the environment of `c` for no heartbeats, as Lean realizes the `FunInfo` of a constant without universe
 metavariables, and keeps it under that key too. Only where the realization computes what the run would
-(`realizedAsHere`): otherwise, as for a constant whose environment cannot realize values (a recursor of a
+(`funInfoSource`): otherwise, as for a constant whose environment cannot realize values (a recursor of a
 local inductive type, say), `fn` is computed as Lean computes it, as it is when sharing is off. So it is where
 the realization fails: it runs under the `maxRecDepth` of the options the imports were read with (512 by default)
 and Lean's default `maxHeartbeats` (200000), counted from its own start, and a file that raises them computes in
@@ -240,8 +272,11 @@ the run a `FunInfo` that Lean finds and the realization does not (B252). Inlined
 build `k` as a closure on every query, hits included. -/
 @[inline] private def canonFunInfo (fn : Expr) (c : Name) (ls : List Level) (maxArgs? : Option Nat)
     (k : Expr → MetaM FunInfo) : MetaM FunInfo := do
-  unless funInfoSharingEnabled && (← realizedAsHere c) do
-    return ← k fn
+  unless funInfoSharingEnabled do return ← k fn
+  match ← funInfoSource c with
+  | .compute => return ← k fn
+  | .computeAside => return ← withOwnNameGenerator (k fn)
+  | .realize => pure ()
   let ls ← canonLevels ls
   let canonFn := mkConst c ls
   let key ← mkInfoCacheKey canonFn maxArgs?
