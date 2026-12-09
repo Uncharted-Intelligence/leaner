@@ -292,9 +292,11 @@ Besides plain checks it keeps prepared statements:
 `check-prepared` checks a whole candidate command against it; `check-proof`
 checks a single proof term or tactic block against the statement, which must then
 prove the statement in full, introducing its variables itself. A candidate
-already checked against a handle is answered from a cache (`cached: true`).
-Handles belong to one worker: a replaced worker answers `invalid-handle` for the
-old ones. `--max-prepared N` (default 64) bounds how many are kept.
+command already checked against a handle is answered from a cache
+(`cached: true`), whatever its `deadline_ms`, unless a deadline or a
+cancellation stopped that check; `check-proof` is checked each time. Handles
+belong to one worker: a replaced worker answers `invalid-handle` for the old
+ones. `--max-prepared N` (default 64) bounds how many are kept.
 
 | flag | default | meaning |
 |---|---|---|
@@ -316,9 +318,14 @@ largest requests go first. A pool that writes exports (`--export-terms`,
 `--export-delta`, `--export-statements`) checks every request itself instead,
 batched or streamed, so that each accepted request has export files of its own.
 With `--stream` it dispatches each request as it arrives and stays up until its
-input ends. Once every request is answered, the pool waits for its workers to
-leave, at most 10 seconds; a worker still running then, for example one waiting
-for a program a candidate started, ends with the pool.
+input ends. A streamed request identical to one the pool has answered or is
+checking (the same candidate, header, statement, target, file and `deadline_ms`,
+as for a batch) gets that verdict under its own id, unless the verdict says
+nothing of the same text sent again: a deadline or a cancellation stopped the
+check, or its worker died. The repeat is then checked itself. Once every request
+is answered, the pool waits for its workers to leave, at most 10 seconds; a
+worker still running then, for example one waiting for a program a candidate
+started, ends with the pool.
 
 On macOS, the Objective-C runtime aborts a process forked from one with threads
 when it initializes a class, and the system libraries that a checked file's code
