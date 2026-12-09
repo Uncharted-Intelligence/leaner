@@ -457,9 +457,10 @@ def withId (text id : String) : String :=
 /-- Streamed verdicts kept for repeats; the cache starts over when it is full. -/
 def streamCacheCapacity : Nat := 100000
 
-/-- What makes two streamed requests the same check: candidate, header, statement, target, file, and, for one
-the pool could not read, why. -/
-abbrev StreamKey := String × String × String × String × Option String × Option String
+/-- What makes two streamed requests the same check: candidate, header, statement, target, file, for one the pool
+could not read, why, and its own `deadline_ms`, as for a batch's repeats: a repeat with a shorter deadline was answered
+with the verdict of a check that took longer, `ok` where on its own it was stopped (B553). -/
+abbrev StreamKey := String × String × String × String × Option String × Option String × Option Nat
 
 /-- What the pool knows of streamed requests by content: the verdicts of answered ones, the index
 of the representative of each one being checked, and the repeats waiting on that verdict. The maps are
@@ -1594,7 +1595,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     -- Whether a stream's input has ended: a pool whose lanes end before it has no worker left.
     let inputEnded ← IO.mkRef false
     let streamKey : Req → StreamKey := fun r =>
-      (r.cmd, r.header.getD "", r.statement.getD "", r.target.getD "", r.file, r.unreadable)
+      (r.cmd, r.header.getD "", r.statement.getD "", r.target.getD "", r.file, r.unreadable, r.deadlineMs)
     -- A queue per lane: a request goes to the lane its header and statement hash to, so one
     -- worker prepares the statement and keeps its candidates' snapshots, and a lane whose queue
     -- is empty takes from the others. `tickets` holds one unit per request queued anywhere; a

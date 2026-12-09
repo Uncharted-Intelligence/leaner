@@ -4204,6 +4204,23 @@ class SpeedFeatures(unittest.TestCase):
             self.assertEqual({(r["ok"], tuple(r["decls"]), r["ms"]) for r in got.values()},
                              {(True, ("proof",), got["s1"]["ms"])}, got)
 
+    def test_a_streamed_repeat_with_a_shorter_deadline_is_checked_on_its_own(self):
+        # A stream answers a repeat of an answered request with that verdict, by content. The content left out the
+        # request's own `deadline_ms`, by which a batch's repeats are told apart: a repeat with a deadline that the first
+        # check's time was past got that verdict, `ok` in that time (B553). Checked on its own it may reuse the first
+        # check's elaboration (`--candidate-snapshots`) and pass in time, or be stopped; it is not answered `ok` in more
+        # time than its deadline allows. A repeat without a deadline still gets the earlier verdict.
+        slow = "theorem proof : True := by\n  run_tac (IO.sleep 500 : IO Unit)\n  trivial"
+        with Server("--mode", "pool", "--stream", "--spares", "0") as server:
+            answers = {}
+            for row in (request("free", slow), request("tight", slow, deadline_ms=50), request("again", slow)):
+                server.send(row)
+                answers[row["id"]] = server.receive()
+        free, tight, again = answers["free"], answers["tight"], answers["again"]
+        self.assertTrue(free["ok"] and free["ms"] >= 500, answers)
+        self.assertTrue(tight.get("timeout") or (tight["ok"] and tight["ms"] < 500), answers)
+        self.assertEqual((again["ok"], again["ms"]), (True, free["ms"]), answers)
+
     def test_verdict_says_when_an_axiom_was_declared(self):
         rows = [request("declared", "axiom assumed : True\ntheorem proof : True := assumed"),
                 request("header", header="axiom assumed : True"),
