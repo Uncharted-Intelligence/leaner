@@ -750,7 +750,9 @@ static void lean_turbo_on_xcpu(int sig) {
     if (rc.rlim_cur == RLIM_INFINITY) return;
     uint64_t used_us = ((uint64_t)ru.ru_utime.tv_sec + (uint64_t)ru.ru_stime.tv_sec) * 1000000ULL +
                        (uint64_t)ru.ru_utime.tv_usec + (uint64_t)ru.ru_stime.tv_usec;
-    if (used_us < (uint64_t)rc.rlim_cur * 1000000ULL) return;
+    /* In whole seconds: a finite soft limit past 2^64 microseconds wrapped in the product, and a stale signal
+       then ended the worker (B564). */
+    if (used_us / 1000000ULL < (uint64_t)rc.rlim_cur) return;
     if (rc.rlim_max == RLIM_INFINITY || rc.rlim_cur < rc.rlim_max) {
       rc.rlim_cur = at != 0 ? (rlim_t)(used_us / 1000000ULL + 1) : rc.rlim_max;
       if (rc.rlim_max != RLIM_INFINITY && rc.rlim_cur > rc.rlim_max) rc.rlim_cur = rc.rlim_max;

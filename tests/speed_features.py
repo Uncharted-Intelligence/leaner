@@ -2116,23 +2116,29 @@ class SpeedFeatures(unittest.TestCase):
         got = batch([request(cmd=cmd)], "--mode", "pool", "--jobs", "1", "--mem-mb", str(2 ** 44 + 1))
         self.assertEqual([(r["id"], r["ok"]) for r in got], [("proof", True)], got)
 
-    def test_a_cpu_limit_signal_that_no_armed_check_explains_does_not_end_the_worker(self):
-        # The worker's SIGXCPU handler ended the process whenever no check's alarm was armed. Since B542 raises the
-        # CPU limit while a check's code runs on several threads, such signals come often, and one raised as the check
-        # disarmed its limits on one thread while its code still ran on another ended a worker whose check had
-        # finished, before it answered; one that came while the worker waited for its next request ended it too
-        # (B548). Here the worker gets SIGXCPU between two requests: with no spare, the second is checked only if
-        # the worker is still there.
+    def stray_xcpu(self, burn_ms=0, cpu_limit=None):
+        """A streaming pool with one worker and no spare, `--timeout 30`, sent two requests; between them, while the
+        worker waits for the second, it gets SIGXCPU. The first request's code runs `burn_ms` ms on the CPU, and the
+        pool runs under a CPU limit of `cpu_limit` seconds (soft and hard) when it is given. Returns the answers, as
+        (id, ok) pairs, the pool's exit status and the end of its standard error."""
         with tempfile.TemporaryDirectory(prefix="leaner-xcpu-") as directory:
             pidfile = Path(directory) / "pid"
+            burn = ("  let t0 ← IO.monoMsNow\n"
+                    f"  while (← IO.monoMsNow) - t0 < {burn_ms} do pure ()\n") if burn_ms else ""
             rows = [dict(id="who", statement="True", target="t0", cmd=(
                         "#eval show IO Unit from do\n"
-                        f"  IO.FS.writeFile \"{pidfile}\" (toString (← IO.Process.getPID))\n\n"
+                        f"  IO.FS.writeFile \"{pidfile}\" (toString (← IO.Process.getPID))\n{burn}\n"
                         "theorem t0 : True := trivial\n")),
                     dict(id="after", statement="True", target="t1", cmd="theorem t1 : True := trivial\n")]
+
+            def limit():
+                if cpu_limit is not None:
+                    import resource
+                    resource.setrlimit(resource.RLIMIT_CPU, (cpu_limit, cpu_limit))
             p = subprocess.Popen([LEAN, "-j2", "--turbo", "--imports", "Init", "--mode", "pool", "--stream", "--jobs",
                                   "1", "--spares", "0", "--timeout", "30"], text=True, bufsize=1,
-                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 preexec_fn=limit if cpu_limit is not None else None)
             answers = []
             try:
                 for row in rows:
@@ -2165,8 +2171,27 @@ class SpeedFeatures(unittest.TestCase):
                     p.wait()
                 p.stdout.close()
                 p.stderr.close()
-            self.assertEqual(answers, [("who", True), ("after", True)], err[-2000:])
-            self.assertEqual(p.returncode, 0, err[-2000:])
+            return answers, p.returncode, err[-2000:]
+
+    def test_a_cpu_limit_signal_that_no_armed_check_explains_does_not_end_the_worker(self):
+        # The worker's SIGXCPU handler ended the process whenever no check's alarm was armed. Since B542 raises the
+        # CPU limit while a check's code runs on several threads, such signals come often, and one raised as the check
+        # disarmed its limits on one thread while its code still ran on another ended a worker whose check had
+        # finished, before it answered; one that came while the worker waited for its next request ended it too
+        # (B548). Here the worker gets SIGXCPU between two requests: with no spare, the second is checked only if
+        # the worker is still there.
+        answers, status, err = self.stray_xcpu()
+        self.assertEqual(answers, [("who", True), ("after", True)], err)
+        self.assertEqual(status, 0, err)
+
+    def test_a_cpu_limit_past_2_to_the_64_microseconds_does_not_end_the_worker(self):
+        # The SIGXCPU handler compared the CPU time used with the soft limit in microseconds, a product that wrapped
+        # for a finite limit past 2^64 microseconds: under a limit of 18446744073710 s, soft and hard, it was taken for
+        # 448384 microseconds, and a signal that no armed check explained ended a worker that had used more (B564).
+        # Here the worker uses a second of CPU, then gets SIGXCPU while it waits for its next request, as in B548's.
+        answers, status, err = self.stray_xcpu(burn_ms=1000, cpu_limit=18446744073710)
+        self.assertEqual(answers, [("who", True), ("after", True)], err)
+        self.assertEqual(status, 0, err)
 
     def test_two_pools_given_one_scratch_directory_keep_to_their_own_workers(self):
         # A pool used the directory `--scratch` names as its own and made its FIFOs `w<i>.req` and `w<i>.res` there,
