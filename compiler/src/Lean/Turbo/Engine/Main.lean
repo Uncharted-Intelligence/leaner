@@ -831,12 +831,14 @@ def warmTrustedContexts (warm : Command.State) (reqs : Array Req) (cfg : Config)
 /-- Whether a task is still queued or running in this process (`liveTasks`) after a file or request has been
 answered: those of the file's own elaboration have ended by then, or end within a few milliseconds, so the count
 is given 100 ms to fall to 0. A task that the file's or request's code started and left running, such as an
-`IO.asTask` from an `#eval`, keeps it up: in `lean` it ends with the file's process, unrun or not (B520). -/
+`IO.asTask` from an `#eval`, keeps it up: in `lean` it ends with the file's process, unrun or not (B520). So does
+what it left on libuv's event loop (`loopBusy`), such as a timer that a task waits for, which is not a task queued
+or running until it fires (B531). -/
 def tasksLeft : IO Bool := do
   for _ in [0:100] do
-    if (← liveTasks) == 0 then return false
+    if (← liveTasks) == 0 && !(← loopBusy) then return false
     IO.sleep 1
-  return (← liveTasks) != 0
+  return (← liveTasks) != 0 || (← loopBusy)
 
 /-- Whether a worker's answer says that the worker ends after it (`tasksLeft`, B154). A message's own quotes are
 escaped in the answer, so the text is read only where the field's own text is found. -/

@@ -177,6 +177,11 @@ what they are mapped or bound to once it can run); 0 without Lean's task manager
 whose tasks run at once. A task waiting for a promise that nothing running resolves is not counted. -/
 @[extern "lean_turbo_live_tasks"] opaque liveTasks : BaseIO UInt32
 
+/-- Whether libuv's event loop holds something of a file's or request's: a timer, a socket or a signal watcher that
+is active, or a request under way. False in a process that has not used the loop since its fork, and in a
+single-threaded one. -/
+@[extern "lean_turbo_loop_busy"] opaque loopBusy : BaseIO Bool
+
 /-- Make this process the canceller of the workers it forks from now on: their checks tell its cancellation signals
 from any other process's (`cancelStray`). -/
 @[extern "lean_turbo_mark_canceller"] opaque markCanceller : IO Unit

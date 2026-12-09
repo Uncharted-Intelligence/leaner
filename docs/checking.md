@@ -448,16 +448,14 @@ code on one thread per hardware thread, as `lean` gives a file
 (`LEAN_NUM_THREADS` sets another number; `lean` does not read it), and libuv's
 loop on its own thread, as in `lean`, unless `--strict` is given. A pool's
 worker, whole files' included, whose file or request leaves a task queued or
-running ends once it has answered, and the task with it, as `lean` ends it with
-the file's process: a spare takes the worker's place without counting against
-`--spares` (with `--spares 0`, both stay). What a file leaves running on the
-loop, such as a timer, a socket or a signal watcher, stays with the worker for
-the files it checks next, as does a task that waits for it. What they write
-after the next file has begun, the libraries' references and Lean's registries
-included, that file finds, where `lean` ends them with the file's process; so
-do the next request of a pool's worker with `--mt-workers`, and, with the tasks
-left running as well, of the resident checker's with `--mt-worker` and of the
-inline checker, and the next step of the tactic server. `--strict` refuses a
+running, or something on the loop, such as a timer, a socket or a signal
+watcher, ends once it has answered, and what it left with it, as `lean` ends
+them with the file's process: a spare takes the worker's place without counting
+against `--spares`. With `--spares 0` they stay with the worker for the files
+it checks next, as they do with the resident checker's worker with
+`--mt-worker`, with the inline checker and with the tactic server: what they
+write after the next file, request or step has begun, the libraries' references
+and Lean's registries included, that one finds. `--strict` refuses a
 file's, a candidate's or a tactic's code that starts them. A signal watcher
 takes its signal over while it watches, and one for
 `SIGUSR1`, `SIGALRM` or `SIGXCPU`, the signals by which a worker is canceled and

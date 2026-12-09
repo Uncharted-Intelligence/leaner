@@ -338,6 +338,23 @@ class LeanerCheck(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertTrue(done.stdout.splitlines()[-1].startswith("3 of 3 correct"), done.stdout)
 
+    def test_a_timer_that_a_file_leaves_on_the_event_loop_ends_with_its_worker(self):
+        # The same for what a file leaves on libuv's event loop: a timer, and a task that follows its promise, which is
+        # not a task queued or running until the timer fires. The worker kept them for the next file, which then failed
+        # with the linter that the task registers two seconds on, where `lean` accepts both (B531). The worker now ends
+        # after such a file too.
+        (self.dir / "a.lean").write_text(
+            "import Lean\nopen Lean Elab Command\n\n"
+            "#eval show IO Unit from do\n  let t ← Std.Internal.UV.Timer.mk 2000 false\n  let p ← t.next\n"
+            "  let _ ← IO.mapTask (t := p.result?) fun _ =>\n"
+            "    addLinter { run := fun _ => logError \"a linter that an earlier file's timer registered\" }\n"
+            "  pure ()\n\ntheorem a : True := trivial\n")
+        (self.dir / "b.lean").write_text("import Lean\n\ntheorem b : True := by\n  sleep 3000\n  trivial\n\n"
+                                         "theorem b2 : True := trivial\n")
+        done = leaner("check", "a.lean", "b.lean", "--jobs", "1", cwd=self.dir)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertTrue(done.stdout.splitlines()[-1].startswith("2 of 2 correct"), done.stdout)
+
     def test_a_proof_list_is_bound_to_its_statements(self):
         rows = [dict(id="right", target="t", statement="2 + 2 = 4", cmd="theorem t : 2 + 2 = 4 := by decide"),
                 dict(id="other", target="t", statement="2 + 2 = 4", cmd="theorem t : 3 = 3 := rfl")]
