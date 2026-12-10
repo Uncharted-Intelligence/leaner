@@ -741,6 +741,39 @@ class SpeedFeatures(unittest.TestCase):
                             env={"LEAN_PATH": lib})
                 self.assertEqual({r["id"]: r["ok"] for r in got}, {r["id"]: True for r in rows}, got)
 
+    def test_a_failure_remembered_for_a_subgoal_leaves_the_instance_lean_finds(self):
+        # A subgoal's failure, remembered from an earlier search, let a later search skip the subgoal. Lean's search
+        # for it makes the entries of the subgoals it gets past, and a later consumer in the same search takes their
+        # answers last found first, where it takes a new entry's first found first: `E Unit` (and `E2 Unit`) tries
+        # `[Neg Unit]` first, which needs `Foo Unit ?β` (`Nat`, then `Bool`) and fails further on, then `[D Unit]`,
+        # which needs `Foo Unit ?β` too and gets `Bool` from it in Lean's search, so that `E.val Unit` is 1. After a
+        # search that found `Neg Unit` failing, another request (shared outcomes) or the same one (the run's memo)
+        # skipped it and got `Nat`: 2 was accepted and 1 refused, which `lean` refuses and accepts (B637).
+        header = ("class Foo (α : Type) (β : outParam Type) where\ninstance fooBool : Foo Unit Bool := ⟨⟩\n"
+                  "instance (priority := high) fooNat : Foo Unit Nat := ⟨⟩\nclass Baz (β : Type) where val : Nat\n"
+                  "instance : Baz Bool := ⟨1⟩\ninstance : Baz Nat := ⟨2⟩\nclass Qux (β : Type) where\n"
+                  "instance instC {β : Type} [Foo Unit β] [Baz β] [Qux β] : Neg Unit := ⟨id⟩\n"
+                  "class D (α : Type) where val : Nat\ninstance instD {β : Type} [Foo Unit β] [b : Baz β] : D Unit := ⟨b.val⟩\n"
+                  "class E (α : Type) where val : Nat\ninstance (priority := high) instE1 [Neg Unit] : E Unit := ⟨0⟩\n"
+                  "instance instE2 [d : D Unit] : E Unit := ⟨d.val⟩\nclass E2 (α : Type) where val : Nat\n"
+                  "instance (priority := high) instE1' [Neg Unit] : E2 Unit := ⟨0⟩\n"
+                  "instance instE2' [d : D Unit] : E2 Unit := ⟨d.val⟩\n")
+
+        def row(i, cmd):
+            return dict(id=i, cmd=cmd, target="proof", statement="True", header=header)
+
+        def value(cls, v, after=False):
+            return ("theorem proof : True := by\n" + ("  have := E.val Unit\n" if after else "") +
+                    f"  have h : {cls}.val Unit = {v} := rfl\n  trivial\n")
+
+        first = "theorem proof : True := by\n  have := E.val Unit\n  trivial\n"
+        for v, ok in ((1, True), (2, False)):
+            got = batch([row("first", first), row("second", value("E", v))], "--mode", "pool", "--jobs", "1",
+                        "--spares", "0")
+            self.assertEqual({r["id"]: r["ok"] for r in got}, {"first": True, "second": ok}, (v, got))
+            got = batch([row("one", value("E2", v, after=True))], "--mode", "pool", "--jobs", "1", "--spares", "0")
+            self.assertEqual([r["ok"] for r in got], [ok], (v, got))
+
     def test_a_pool_short_of_file_descriptors_answers_or_says_so(self):
         # Each worker takes two descriptors of the pool. With too few for all of them the pool stayed without
         # a word, and with just enough it answered and then stayed: to let go of a worker's fifo it opened

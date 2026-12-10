@@ -1139,6 +1139,35 @@ private def incompleteKeys (s : State) : Std.HashMap Expr Unit := Id.run do
               changed := true
   return incomplete
 
+/--
+The keys whose search got past a subgoal: those with answers and, transitively, those a consumer waiting on such a key
+works for. The failure of any other key is one whose search changed the table only by entries that got no answer, and
+a later search that skips it (`newSubgoalCore`) goes on as Lean's. The failure of a key whose search went further
+does not tell a later search what to skip: Lean's search for it makes entries for subgoals that get answers, which a
+later consumer in the same search finds there, and takes their answers last found first (`consume`), where it would
+take a new entry's first found first, so which instance the problem gets first depends on that search having run.
+A header whose `E Unit` tries `[Neg Unit] → E Unit` first and `[D Unit] → E Unit` second, where both `Neg Unit` and
+`D Unit` need `Foo Unit ?β` (`Nat` first, then `Bool`) and `Neg Unit` fails further on, gets `D Unit` from `Bool` in
+Lean's search and from `Nat` in one that skipped `Neg Unit` because an earlier search found it failed (B637).
+-/
+private def progressedKeys (s : State) : Std.HashMap Expr Unit := Id.run do
+  let mut progressed : Std.HashMap Expr Unit := {}
+  let mut todo : Array Expr := #[]
+  for (key, entry) in s.tableEntries do
+    unless entry.answers.isEmpty do
+      progressed := progressed.insert key ()
+      todo := todo.push key
+  while !todo.isEmpty do
+    let k := todo.back!
+    todo := todo.pop
+    let some entry := s.tableEntries[k]? | continue
+    for w in entry.waiters do
+      if let .consumerNode c := w then
+        unless progressed.contains c.key do
+          progressed := progressed.insert c.key ()
+          todo := todo.push c.key
+  return progressed
+
 /-- The keys each key's consumers wait on. -/
 private def dependencies (s : State) : Std.HashMap Expr (Array Expr) :=
   s.tableEntries.fold (init := {}) fun acc key entry =>
@@ -1187,11 +1216,11 @@ private def closedAnswers (s : State) (ss : SharingState) : Array (Expr × Answe
 /-- What a search found that holds under any local instances agreeing on the classes it read: for a
 key, its answer or, for a complete key without answers, `none`, and what it read. -/
 private def reusableOutcomes (s : State) (ss : SharingState) (deps : Std.HashMap Expr (Array Expr))
-    (incomplete : Std.HashMap Expr Unit) : Array (Expr × Option Answer × ReadSet) :=
+    (incomplete progressed : Std.HashMap Expr Unit) : Array (Expr × Option Answer × ReadSet) :=
   let answers := (closedAnswers s ss).filterMap fun (k, a) =>
     (readSet? ss deps k).map fun reads => (k, some a, reads)
   s.tableEntries.fold (init := answers) fun acc k e =>
-    if !e.answers.isEmpty || k.hasMVar || incomplete.contains k then acc else
+    if !e.answers.isEmpty || k.hasMVar || incomplete.contains k || progressed.contains k then acc else
     match readSet? ss deps k with
     | some reads => acc.push (k, none, reads)
     | none => acc
@@ -1295,7 +1324,7 @@ structure Outcome where
   result? : Option AbstractMVarsResult
   /-- The closed subgoals that have no answer and can get none: their table entries are complete when
   the search stops (see `incompleteKeys`), whether the search succeeded, through another instance, or
-  failed. -/
+  failed; and whose search got past none of their subgoals (`progressedKeys`). -/
   failed : Array Expr
   /-- See `reusableOutcomes`; the problem's own is not among them. -/
   reusable : Array (Expr × Option Answer × ReadSet)
@@ -1374,12 +1403,15 @@ def mainWithFailures (type : Expr) (maxResultSize : Nat) : MetaM Outcome :=
          -- depends on its history: the search keeps none of that for later searches, only its answer (B385).
          let keeps := (← sizeRiskRef.get) == risks
          let incomplete := incompleteKeys s
+         -- Only failures whose search changed the table by entries without answers serve later searches (B637).
+         let progressed := if keeps then progressedKeys s else {}
          let failed := if !keeps then #[] else s.tableEntries.fold (init := #[]) fun acc k e =>
-           if e.answers.isEmpty && !k.hasMVar && k != key && !incomplete.contains k then acc.push k else acc
+           if e.answers.isEmpty && !k.hasMVar && k != key && !incomplete.contains k && !progressed.contains k
+           then acc.push k else acc
          let ss ← ref.get
          checkClaims s (some ss)
          let deps := dependencies s
-         let reusable := if keeps then reusableOutcomes s ss deps incomplete else #[]
+         let reusable := if keeps then reusableOutcomes s ss deps incomplete progressed else #[]
          let kept := (failed ++ reusable.map (·.1)).foldl (init := ({} : Std.HashSet Expr)) (·.insert ·)
          let keptKeys := kept.toArray
          let all := sharedCosts ss deps kept (keptKeys.push key)
