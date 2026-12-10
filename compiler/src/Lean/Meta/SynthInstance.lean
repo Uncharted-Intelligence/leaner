@@ -1731,32 +1731,66 @@ private def applyAbstractResult? (type : Expr) (abstResult? : Option AbstractMVa
   return some result
 
 /--
-Whether unifying `type`, which has no metavariable, with the type of its cached answer `result`, which
-has none either, may assign one, or come out otherwise than where the answer was found: when a metavariable,
-assigned or not, is reachable through the types and values of their free variables, transitively, as
-`checkMayHaveSideEffects` follows them, or when one of these is not declared here. Does not throw.
+The local declarations that unifying `type`, which has no metavariable, with the type of its cached answer `result`,
+which has none either, reads, in the order found: those of their free variables, and transitively of the types and
+values of these, as `checkMayHaveSideEffects` follows them, each as its free variable, its type and its value
+(`_noValue` for none). `none` when a metavariable, assigned or not, is reachable through them, or one of them is not
+declared here. Under the declarations the answer was checked under, the unification assigns nothing and comes out as
+it did (`applyCachedAbstractResult?`). Lean keys its cache by the local instances' free variables, under which the
+declarations change: an assignment that the answer was checked under can have been undone since, as a backtracking
+tactic keeps the cache, or made otherwise (B705), and a declaration can be replaced, as `delta … at h` and
+`unfold … at h` do (`MVarId.replaceLocalDeclDefEq`, B712). Does not throw.
 -/
-private def unifyMayAssign (type result : Expr) : MetaM Bool := do
+private def answerDecls? (type result : Expr) : MetaM (Option (Array Expr)) := do
   let lctx ← getLCtx
   let mut s := collectFVars (collectFVars {} type) result
+  let mut decls : Array Expr := #[]
   let mut i := 0
   while h : i < s.fvarIds.size do
-    let some localDecl := lctx.find? s.fvarIds[i] | return true
-    -- Assigned or not: the answer was checked under the assignments of its time, which a backtracking tactic can
-    -- have undone and a later unification made otherwise (B705).
-    if localDecl.type.hasMVar then return true
+    let fvarId := s.fvarIds[i]
+    let some localDecl := lctx.find? fvarId | return none
+    if localDecl.type.hasMVar then return none
     s := collectFVars s localDecl.type
+    decls := (decls.push (mkFVar fvarId)).push localDecl.type
     if let some value := localDecl.value? then
-      if value.hasMVar then return true
+      if value.hasMVar then return none
       s := collectFVars s value
+      decls := decls.push value
+    else
+      decls := decls.push (mkConst `_noValue)
     i := i + 1
-  return false
+  return some decls
+
+/-- The key under which the run's cache keeps, beside its answer for `key`, the declarations the answer was checked
+under (`answerDecls?`). -/
+private def answerDeclsKey (key : SynthInstanceCacheKey) : SynthInstanceCacheKey :=
+  { key with type := mkApp (mkConst `_answerDecls) key.type }
+
+/-- For the run's cache's answer `result` to `key`, of type `type`, checked under the declarations that unifying the
+two reads now: keeps them beside it for later hits (`answerDecls?`), and tells whether there are such, which none
+mentioning a metavariable makes. -/
+private def rememberAnswerDecls (key : SynthInstanceCacheKey) (type result : Expr) : MetaM Bool := do
+  let some decls ← answerDecls? type result | return false
+  let value : AbstractMVarsResult := { paramNames := #[], mvars := decls, expr := mkConst `_answerDecls }
+  modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert (answerDeclsKey key) (some value) }
+  return true
+
+/-- Whether the declarations that unifying `type` with the type of the run's cache's answer `result` to `key` reads
+now are those it was checked under, kept beside it (`rememberAnswerDecls`). -/
+private def sameAnswerDecls (key : SynthInstanceCacheKey) (type result : Expr) : MetaM Bool := do
+  let some (some stored) := (← get).cache.synthInstance.find? (answerDeclsKey key) | return false
+  let some decls ← answerDecls? type result | return false
+  unless decls.size == stored.mvars.size do return false
+  for h : i in [0:decls.size] do
+    unless decls[i].equal stored.mvars[i]! do return false
+  return true
 
 /--
 Auxiliary function for converting a cached `AbstractMVarsResult` returned by `SynthInstance.main` into an `Expr`.
 This function tries to avoid the potentially expensive `check` at `applyCachedAbstractResult?`.
 -/
-private def applyCachedAbstractResult? (type : Expr) (kind : PreprocessKind) (abstResult? : Option AbstractMVarsResult) : MetaM (Option Expr) := do
+private def applyCachedAbstractResult? (type : Expr) (kind : PreprocessKind) (abstResult? : Option AbstractMVarsResult)
+    (checked : Expr → MetaM Bool) : MetaM (Option Expr) := do
   let some abstResult := abstResult? | return none
   if abstResult.numMVars == 0 && abstResult.paramNames.isEmpty then
     /-
@@ -1768,13 +1802,15 @@ private def applyCachedAbstractResult? (type : Expr) (kind : PreprocessKind) (ab
     -- this same type when it was synthesized; inferring the answer's type again would cost more
     -- than the rest of the hit. Lean unifies them again, which a trace shows, so the check is
     -- skipped only while no trace is on (B264), and only where nothing it unifies can reach a
-    -- metavariable, assigned or not (B688, B705): the value of a `let` variable the type mentions can
-    -- be one, which the unification assigns, and an assignment that the answer was checked under can
-    -- have been undone since, as a backtracking tactic keeps the cache, or made otherwise.
+    -- metavariable, assigned or not, and the declarations it reads are those the answer was checked
+    -- under (`checked`, `answerDecls?`; B688, B705, B712): the value of a `let` variable the type
+    -- mentions can be a metavariable, which the unification assigns, an assignment that the answer was
+    -- checked under can have been undone since, as a backtracking tactic keeps the cache, or made
+    -- otherwise, and a declaration can be replaced under the same free variable.
     if kind matches .noMVars then
       unless (← getOptions).hasTrace do
         if !type.hasFVar && !abstResult.expr.hasFVar then return some abstResult.expr
-        unless (← withoutHeartbeatsNoThrow (unifyMayAssign type abstResult.expr)) do
+        if (← withoutHeartbeatsNoThrow (checked abstResult.expr)) then
           return some abstResult.expr
     unless (← assignOutParams type abstResult.expr) do
       return none
@@ -2454,7 +2490,7 @@ private def synthInstanceCoreAux? (type : Expr) (maxResultSize? : Option Nat) (n
         -- run did before (`answerContext?`).
         if nested && opts.natNeZero `synthInstance.sharedScope then
           unless (← cachedHistoryFree cacheKey maxResultSize) do SynthInstance.noteHistoryHit
-      let result? ← applyCachedAbstractResult? type kind abstResult?
+      let result? ← applyCachedAbstractResult? type kind abstResult? (sameAnswerDecls cacheKey type)
       trace[Meta.synthInstance] "result {result?} (cached)"
       return result?
     | none =>
@@ -2474,7 +2510,8 @@ private def synthInstanceCoreAux? (type : Expr) (maxResultSize? : Option Nat) (n
           Lean.Turbo.charge charged
           modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert cacheKey abstResult? }
           withoutHeartbeatsNoThrow do rememberContext cacheKey (← answerContext? maxResultSize)
-          let result? ← withoutHeartbeats (applyCachedAbstractResult? type kind abstResult?)
+          -- The answer was checked under the declarations its unification reads, which its key holds (`sharedDecls?`).
+          let result? ← withoutHeartbeats (applyCachedAbstractResult? type kind abstResult? (rememberAnswerDecls cacheKey type))
           trace[Meta.synthInstance] "result {result?} (shared)"
           return result?
       trace[Meta.synthInstance.cache] "new: {type}"
@@ -2556,6 +2593,10 @@ private def synthInstanceCoreAux? (type : Expr) (maxResultSize? : Option Nat) (n
       cacheResult cacheKey kind abstResult? result?
       -- What the search keeps for later searches is not charged (`keepOutcome`).
       withoutHeartbeatsNoThrow do
+        -- The declarations the answer was checked under, for later hits (`applyCachedAbstractResult?`, B712).
+        if kind matches .noMVars then
+          if let some result := result? then
+            if type.hasFVar || result.hasFVar then discard <| rememberAnswerDecls cacheKey type result
         keepOutcome cacheKey kind outcome result? heartbeats shared? depthFree maxResultSize historyFree
         -- What accepting the answer read of nested searches counts too.
         let accepted ← SynthInstance.takeNestedReads
