@@ -409,6 +409,20 @@ class LeanerCheck(unittest.TestCase):
         self.assertIn("✗ missing.lean: no such file or directory", done.stdout)
         self.assertIn("✗ notes.txt: not a .lean file, a directory or a .jsonl list", done.stdout)
 
+    def test_a_list_that_cannot_be_read_leaves_the_other_inputs_checked(self):
+        # A proof list that does not exist, or has a line that is not a JSON object, is an error (exit 2), and its
+        # proofs are not checked; the other files and lists still are, as docs/cli.md says. One such list ended the
+        # run before it checked anything, with no summary (B591).
+        (self.dir / "good.jsonl").write_text(json.dumps(
+            dict(id="good", target="t", statement="True", cmd="theorem t : True := trivial")) + "\n")
+        (self.dir / "broken.jsonl").write_text('{"id": "a", "cmd": "theorem a : True := trivial"}\nnot json\n')
+        done = leaner("check", "good.jsonl", "broken.jsonl", "missing.jsonl", "--imports", "Init", cwd=self.dir)
+        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+        self.assertIn("broken.jsonl:2: not a JSON object", done.stderr)
+        self.assertIn("missing.jsonl", done.stderr)
+        self.assertTrue(done.stdout.splitlines()[-1].startswith("1 of 3 correct, 2 not checked ("),
+                        done.stdout + done.stderr)
+
     def test_a_proof_whose_error_mentions_imports_is_judged_as_a_proof(self):
         # Only imports that did not load are a setup error. A proof whose own error reads "failed to import"
         # (an `#eval` that throws it, a `fail` that says it) is a wrong proof, not a run that cannot be checked.
@@ -440,7 +454,9 @@ class LeanerCheck(unittest.TestCase):
         (self.dir / "deadline.jsonl").write_text(
             '{"id":"p1","target":"t","statement":"1 = 1","cmd":"theorem t : 1 = 1 := rfl","deadline_ms":%s}\n' % big)
         refused = leaner("check", "deadline.jsonl", "--imports", "Init", cwd=self.dir)
-        self.assertEqual((refused.returncode, refused.stdout), (2, ""), refused.stdout + refused.stderr)
+        self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+        # Its proof is counted as not checked (B591).
+        self.assertTrue(refused.stdout.startswith("0 of 1 correct, 1 not checked ("), refused.stdout + refused.stderr)
         self.assertIn("deadline.jsonl:1:", refused.stderr)
 
     def test_a_proof_lists_op_and_alternatives_are_left_out_of_the_check(self):

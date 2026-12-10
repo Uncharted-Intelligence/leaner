@@ -487,12 +487,22 @@ def fileJobs (input : String) : IO (Array (HeaderSpec × Job) × Array Verdict) 
     | .error why => failed := failed.push { id, outcome := .wrong, reason := why }
   return (jobs, failed)
 
-/-- Every input as groups of requests that share their imports, whether they are whole files, and the
-inputs that cannot be checked. -/
-def collect (s : Settings) : IO (Array (HeaderSpec × Bool × Array Job) × Array Verdict) := do
+/-- Every input as groups of requests that share their imports, whether they are whole files, the inputs that
+cannot be checked, and the proof lists that cannot be read, each with why and how many proofs it holds (its lines that
+are not blank, none if it cannot be read at all). Such a list's proofs are not checked, and the other files and lists
+still are: one list that does not exist, or has a line that is not a JSON object, ended the run before it checked
+anything (B591). -/
+def collect (s : Settings) :
+    IO (Array (HeaderSpec × Bool × Array Job) × Array Verdict × Array (String × Nat)) := do
   let lists := s.inputs.filter (·.endsWith ".jsonl")
   let mut proofs := #[]
-  for list in lists do proofs := proofs ++ (← jsonlJobs list (lists.size > 1))
+  let mut unread := #[]
+  for list in lists do
+    try
+      proofs := proofs ++ (← jsonlJobs list (lists.size > 1))
+    catch e =>
+      let n ← try pure ((← IO.FS.lines list).filter (!·.trimAscii.isEmpty)).size catch _ => pure 0
+      unread := unread.push (toString e, n)
   let mut byImports : Std.HashMap HeaderSpec (Array Job) := {}
   let mut failed := #[]
   for input in s.inputs.filter (!·.endsWith ".jsonl") do
@@ -501,7 +511,7 @@ def collect (s : Settings) : IO (Array (HeaderSpec × Bool × Array Job) × Arra
     for (spec, job) in jobs do byImports := byImports.alter spec (some <| ·.getD #[] |>.push job)
   let files := byImports.toArray.qsort (·.1.sortKey < ·.1.sortKey) |>.map fun (spec, jobs) => (spec, true, jobs)
   let lists := if proofs.isEmpty then #[] else #[(.imports (s.imports.getD "Mathlib"), false, proofs)]
-  return (files ++ lists, failed)
+  return (files ++ lists, failed, unread)
 
 /-- What to do about imports that cannot be loaded: a problem with the setup, not with the proofs. -/
 def importHelp (spec : HeaderSpec) : String :=
@@ -555,10 +565,13 @@ def Settings.workersFor (s : Settings) (n : Nat) : Nat := max 1 (min n s.jobs)
 
 def check (s : Settings) : IO UInt32 := do
   let start ← IO.monoMsNow
-  let (groups, failed) ← try collect s catch e => IO.eprintln s!"leaner check: {e}"; return 2
+  let (groups, failed, unread) ← try collect s catch e => IO.eprintln s!"leaner check: {e}"; return 2
   let tally ← IO.mkRef ({} : Tally)
   let report := fun (v : Verdict) (line : String) => do tally.modify (·.add v); output s v line
   for v in failed do report v ""
+  for (why, n) in unread do
+    IO.eprintln s!"leaner check: {why}"
+    tally.modify fun t => { t with unchecked := t.unchecked + n }
   -- The groups are checked side by side, each by a pool of its own with a worker per proof, as long as
   -- their workers add up to at most `--jobs`; the largest start first. One group at a time, files with
   -- other imports each waited for their own imports to load, one after another, with the other workers idle.
@@ -591,7 +604,7 @@ def check (s : Settings) : IO UInt32 := do
   if let some e := error? then throw e
   let t ← tally.get
   unless s.json do IO.println (t.summary ((← IO.monoMsNow) - start))
-  return if !answered then 2 else if t.wrong + t.incomplete == 0 then 0 else 1
+  return if !answered || !unread.isEmpty then 2 else if t.wrong + t.incomplete == 0 then 0 else 1
 
 /-! ## The other commands -/
 
