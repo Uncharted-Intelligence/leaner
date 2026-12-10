@@ -161,6 +161,9 @@ a step by this rule (a step's `is_complete`, as a verdict's, does not look at
 
 `TacticServerPool` shares a few server processes among many searches, and
 `leaner.aio` has `AsyncTacticServer` and `AsyncTacticServerPool` for asyncio.
+A step whose caller is cancelled (by `asyncio.wait_for`, say) returns at once;
+the server reads its answer before the next request and keeps every other
+search's states.
 
 ## Checking files and folders
 

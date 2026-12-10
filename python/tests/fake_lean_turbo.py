@@ -258,6 +258,9 @@ def run_tactic(strict: bool = False) -> None:
                     raise SystemExit(124)
                 if "HANG" in tac:
                     time.sleep(3600)
+                if "LATE" in tac:
+                    # A step that succeeds after half a second: long enough for its caller to give up on it.
+                    time.sleep(0.5)
                 if "SLOW" in tac:
                     # A candidate that runs to its deadline, a second: the server fails it there and goes on to
                     # the next, which gets a deadline of its own (B585).

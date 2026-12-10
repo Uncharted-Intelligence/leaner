@@ -1305,6 +1305,102 @@ def test_async_searches_share_servers_and_release_their_states(fake: Path) -> No
     asyncio.run(go())
 
 
+def test_a_cancelled_step_keeps_the_other_searches_states(fake: Path) -> None:
+    """Cancelling one caller's step, as `asyncio.wait_for` on a per-step budget does, restarted the server, so every
+    other search on it lost its states (B659). The cancelled caller returns at once; the step's answer is read in the
+    background, the state it made dropped, and the process kept."""
+    import time
+
+    from leaner.aio import AsyncTacticServer
+
+    async def go() -> None:
+        async with AsyncTacticServer(binary=fake, launcher=(sys.executable,), use_lake_env=False) as a:
+            other = await a.init("theorem b : True := by")
+            mine = await a.init("theorem a : True := by")
+            live = (await a.stats()).live
+            t0 = time.monotonic()
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(a.apply(mine, "LATE"), timeout=0.1)
+            assert time.monotonic() - t0 < 0.4, "the cancelled caller waited for the step"
+            step = await a.try_apply(other, "close it")
+            assert step.ok and a.epoch == 0
+            assert (await a.stats()).live == live + 1, "the cancelled step's state was kept"
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(a.apply(mine, "SLOW"), timeout=0.1)
+            assert (await a.try_apply(mine, "close it")).ok and a.epoch == 0
+
+    asyncio.run(go())
+
+
+def test_a_step_cancelled_twice_leaves_no_process_behind(fake: Path) -> None:
+    """A second cancellation while a cancelled step's restart ran released the server's lock: a request waiting for it
+    restarted the server too, and one process was dropped without being closed, outliving `close` with its scratch
+    directory (B658). No caller restarts the server on a cancellation now: a task holding the lock settles it."""
+    started: list[tuple[int, str | None]] = []
+    busy: list[str] = []
+    overlaps: list[str] = []
+
+    class SlowToClose(SubprocessJsonlTransport):
+        """Records its processes, and any two of its operations under way at once: the server's lock is to
+        prevent that."""
+
+        async def _one(self, what: str, work: Any) -> Any:
+            if busy:
+                overlaps.append(f"{what} during {busy[-1]}")
+            busy.append(what)
+            try:
+                return await work
+            finally:
+                busy.remove(what)
+
+        async def start(self) -> None:
+            await self._one("start", super().start())
+            started.append((self._process.pid, self._scratch))
+
+        async def request(self, payload: Any, *, timeout_s: float) -> Any:
+            return await self._one("request", super().request(payload, timeout_s=timeout_s))
+
+        async def close(self) -> None:
+            async def slowly() -> None:
+                await asyncio.sleep(0.3)  # a slow reap, as on a loaded machine
+                await super(SlowToClose, self).close()
+
+            await self._one("close", slowly())
+
+    def factory(server_id: int) -> SubprocessJsonlTransport:
+        return SlowToClose((sys.executable, str(fake), "--mode", "tactic"), env=dict(os.environ), own_scratch=True)
+
+    from leaner.aio import AsyncTacticServer
+
+    async def go() -> None:
+        async with AsyncTacticServer(0, factory) as a:
+            state = await a.init("theorem a : True := by")
+            step = asyncio.create_task(a.apply(state, "SLOW"))
+            await asyncio.sleep(0.1)
+            waiting = asyncio.create_task(a.init("theorem b : True := by"))  # waits for the server's lock
+            await asyncio.sleep(0.05)
+            step.cancel()
+            await asyncio.sleep(0)  # the first cancellation lands: the old caller began a restart here
+            step.cancel()
+            await asyncio.gather(step, waiting, return_exceptions=True)
+            await asyncio.sleep(1.0)  # what was started without the lock finishes
+
+    asyncio.run(go())
+    left = []
+    for pid, scratch in started:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            pass
+        else:
+            os.kill(pid, 9)
+            left.append(pid)
+        if scratch is not None and Path(scratch).exists():
+            left.append(scratch)
+    assert not overlaps, f"the server's process was used by two operations at once: {overlaps}"
+    assert not left, f"left after close: {left} (of {len(started)} started)"
+
+
 def test_searches_per_server_bounds_concurrency(fake: Path) -> None:
     """Sharing must not quietly remove the bound `session()` provided.
 
