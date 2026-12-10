@@ -30,6 +30,10 @@ elif [ -n "${HOME:-}" ]; then
 else
   fail "neither LEANER_HOME nor HOME is set"
 fi
+case $home in
+  /*) ;;
+  *) home="$(pwd -P)/$home" ;;
+esac
 
 _cr=$(printf '\r')
 _tab=$(printf '\t')
@@ -222,11 +226,19 @@ platform() {
 }
 
 fetch() {  # fetch URL FILE
-  if [ -n "${GITHUB_TOKEN:-}" ]; then
-    curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" -o "$2" "$1"
-  else
-    curl -fsSL -o "$2" "$1"
-  fi
+  # The token goes to GitHub's API only, from a file that only this user can read, so that it is not on
+  # curl's command line, which other users can list (B685).
+  case $1 in
+    https://api.github.com/*)
+      if [ -n "${GITHUB_TOKEN:-}" ]; then
+        if [ ! -f "$work/auth-header" ]; then
+          (umask 077 && printf 'Authorization: Bearer %s\n' "$GITHUB_TOKEN" > "$work/auth-header")
+        fi
+        curl -fsSL -H "@$work/auth-header" -o "$2" "$1"
+        return
+      fi ;;
+  esac
+  curl -fsSL -o "$2" "$1"
 }
 
 release_tag() {
@@ -293,11 +305,43 @@ missing_libraries() {
         [ -e "/opt/homebrew/opt/$lib" ] || { echo "brew install gmp libuv openssl@3"; return; }
       done ;;
     Linux)
+      # ldconfig is in /sbin, which a user's PATH often leaves out (Debian's does). Without it, nothing is known
+      # here, and running the toolchain tells (B682).
+      _ldconfig=''
+      for _c in "$(command -v ldconfig 2>/dev/null || :)" /sbin/ldconfig /usr/sbin/ldconfig; do
+        if [ -n "$_c" ] && [ -x "$_c" ]; then _ldconfig=$_c; break; fi
+      done
+      [ -n "$_ldconfig" ] || return 0
+      _libs=$("$_ldconfig" -p 2>/dev/null || :)
       for lib in libgmp.so.10 libuv.so.1 libssl.so.3; do
-        ldconfig -p 2>/dev/null | grep -q "$lib" || { echo "sudo apt install libgmp10 libuv1t64 libssl3t64 (or your system's packages for GMP, libuv and OpenSSL 3)"; return; }
+        case $_libs in
+          *"$lib"*) ;;
+          *) echo "sudo apt install libgmp10 libuv1t64 libssl3t64 (or your system's packages for GMP, libuv and OpenSSL 3)"; return ;;
+        esac
       done ;;
   esac
 }
+
+# Whether FILE is a regular file or folder of the archive, not a symbolic link: the checks and copies below must
+# read the archive's own files (B684).
+not_link() { [ ! -L "$1" ]; }
+
+# Fails unless the manifest's system and machine, when it names them, are this machine's (B682).
+check_platform() {  # check_platform MANIFEST ARCHIVE
+  _mf_flat=$(tr '\n\r' '  ' < "$1")
+  _mf_sys=$(printf '%s' "$_mf_flat" | sed -n 's/.*"system"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+  _mf_mach=$(printf '%s' "$_mf_flat" | sed -n 's/.*"machine"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+  [ -n "$_mf_sys" ] && [ -n "$_mf_mach" ] || return 0
+  _here_sys=$(uname -s)
+  _here_mach=$(uname -m)
+  case $_mf_mach in aarch64) _mf_mach=arm64 ;; esac
+  case $_here_mach in aarch64) _here_mach=arm64 ;; esac
+  [ "$_mf_sys" = "$_here_sys" ] && [ "$_mf_mach" = "$_here_mach" ] ||
+    fail "$2 holds a toolchain for $_mf_sys on $_mf_mach, and this machine is $_here_sys on $_here_mach"
+}
+
+# The PATH line to print, with the folder quoted for the shell (B685).
+quote_sh() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 
 main() {
   want_ver=''
@@ -312,10 +356,18 @@ main() {
   fi
 
   work=$(mktemp -d)
-  trap 'rm -rf "$work"' EXIT
+  lock=''
+  trap 'rm -rf "$work"; if [ -n "$lock" ]; then rmdir "$lock" 2>/dev/null || :; fi' EXIT
+  # dash and zsh run the EXIT trap on a signal only through `exit` (B685).
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
 
   if [ -n "${LEANER_ARCHIVE:-}" ]; then
     [ -f "$LEANER_ARCHIVE" ] || fail "archive not found: $LEANER_ARCHIVE"
+    case $LEANER_ARCHIVE in
+      *"$_nl"*) fail "LEANER_ARCHIVE names a file whose path holds a line break; rename or move the file" ;;
+    esac
     printf '%s\n' "$LEANER_ARCHIVE" > "$work/archives.list"
   else
     plat=$(platform)
@@ -335,13 +387,21 @@ main() {
     unpack="$work/unpack/$idx"
     mkdir -p "$unpack"
     tar -xzf "$arc" -C "$unpack"
+    not_link "$unpack/leaner" || fail "the archive's leaner folder is a symbolic link"
+    not_link "$unpack/leaner/manifest.json" || fail "the archive's leaner/manifest.json is a symbolic link"
     extract_manifest_version "$unpack/leaner/manifest.json"
     ver=$_ver_norm
     if [ -n "$want_ver" ] && [ "$ver" != "$want_ver" ]; then
       fail "archive $arc contains Lean $ver, expected $want_ver"
     fi
-    [ -x "$unpack/leaner/bin/leaner" ] || fail "the archive holds no leaner/bin/leaner"
-    [ -f "$unpack/leaner/share/leaner/leaner-dispatch" ] || fail "the archive holds no leaner/share/leaner/leaner-dispatch"
+    check_platform "$unpack/leaner/manifest.json" "$arc"
+    not_link "$unpack/leaner/bin" && not_link "$unpack/leaner/bin/leaner" &&
+      [ -f "$unpack/leaner/bin/leaner" ] && [ -x "$unpack/leaner/bin/leaner" ] ||
+      fail "the archive holds no leaner/bin/leaner"
+    not_link "$unpack/leaner/share" && not_link "$unpack/leaner/share/leaner" &&
+      not_link "$unpack/leaner/share/leaner/leaner-dispatch" &&
+      [ -f "$unpack/leaner/share/leaner/leaner-dispatch" ] ||
+      fail "the archive holds no leaner/share/leaner/leaner-dispatch"
 
     printf '%s\t%s\n' "$ver" "$unpack/leaner" >> "$work/staged.list"
     if [ -z "$best_ver" ] || semver_gt "$_ver_maj" "$_ver_min" "$_ver_pat" "$_ver_suf" "$best_maj" "$best_min" "$best_pat" "$best_suf"; then
@@ -352,15 +412,53 @@ main() {
 
   [ -n "$best_ver" ] || fail "no valid Leaner toolchain archives to install"
 
+  # Each toolchain must run here before anything in $home changes: one that cannot (a library missing, a damaged
+  # archive) replaced a working installation of the same version, and took `current` (B682). Where the system's
+  # libraries are known to be missing, none can run, and none that is installed now runs either.
+  need=$(missing_libraries)
+  if [ -z "$need" ]; then
+    while IFS="$_tab" read -r ver src_dir; do
+      [ -n "$ver" ] || continue
+      if ! _out=$("$src_dir/bin/leaner" version 2>&1); then
+        fail "the $ver toolchain does not run on this machine, so nothing was installed:$_nl$_out"
+      fi
+    done < "$work/staged.list"
+  fi
+
+  mkdir -p "$home"
+  # One install at a time: two moved one toolchain into the other (B683).
+  lock="$home/.install.lock"
+  if ! mkdir "$lock" 2>/dev/null; then
+    lock=''
+    fail "another installation into $home is running; if none is, remove $home/.install.lock"
+  fi
+  # A `current` that is not a link is not the installer's, unless it holds a toolchain, as an old installer's did:
+  # it was deleted with whatever it held (B684).
+  if [ -e "$home/current" ] && [ ! -L "$home/current" ]; then
+    if [ -d "$home/current" ] && [ -f "$home/current/manifest.json" ] && [ -x "$home/current/bin/leaner" ]; then
+      rm -rf "$home/current"
+    else
+      fail "$home/current is not a link to a toolchain; move it away and run the installer again"
+    fi
+  fi
   mkdir -p "$home/toolchains" "$home/bin"
+  # What an interrupted installation left (B683).
+  for _stale in "$home/toolchains"/.*.partial.* "$home/toolchains"/.*.old.*; do
+    if [ -e "$_stale" ] || [ -L "$_stale" ]; then rm -rf "$_stale"; fi
+  done
   while IFS="$_tab" read -r ver src_dir; do
     [ -n "$ver" ] || continue
     target="$home/toolchains/$ver"
     partial="$home/toolchains/.${ver}.partial.$$"
-    rm -rf "$partial"
+    old="$home/toolchains/.${ver}.old.$$"
     mv "$src_dir" "$partial"
-    rm -rf "$target"
+    # The installed toolchain is set aside and the new one renamed in, so that a failure or an interruption
+    # leaves one of them whole in place: deleting the old one first left it half deleted (B683).
+    if [ -e "$target" ] || [ -L "$target" ]; then mv "$target" "$old"; fi
     mv "$partial" "$target"
+    if [ -e "$old" ] || [ -L "$old" ]; then
+      rm -rf "$old" 2>/dev/null || say "leaner install: could not remove $old; delete it by hand" >&2
+    fi
     say "Installed Leaner in $target"
   done < "$work/staged.list"
 
@@ -379,9 +477,6 @@ main() {
     fi
   done
 
-  if [ -e "$home/current" ] && [ ! -L "$home/current" ]; then
-    rm -rf "$home/current"
-  fi
   ln -sfn "toolchains/$cur_ver" "$home/current"
 
   tmp_disp="$home/bin/.leaner.tmp.$$"
@@ -389,22 +484,21 @@ main() {
   chmod 0755 "$tmp_disp"
   mv -f "$tmp_disp" "$home/bin/leaner"
 
-  need=$(missing_libraries)
-  if [ -n "$need" ]; then say "Leaner needs system libraries that are missing. Install them with:" "  $need"; exit 0; fi
-  # As a new shell runs it: without LEANER_HOME, which the dispatcher does not need to find its installation
-  # (B681).
-  if _out=$(unset LEANER_HOME; LEANER_TOOLCHAIN="$best_ver" "$home/bin/leaner" version 2>&1); then
+  if [ -n "$need" ]; then
+    say "Leaner needs system libraries that are missing. Install them with:" "  $need"
+  elif _out=$(unset LEANER_HOME; LEANER_TOOLCHAIN="$best_ver" "$home/bin/leaner" version 2>&1); then
+    # As a new shell runs it: without LEANER_HOME, which the dispatcher does not need to find its installation
+    # (B681).
     say "$_out"
   else
     # An older release's dispatcher finds an installation outside ~/.leaner only through LEANER_HOME.
     LEANER_HOME="$home" LEANER_TOOLCHAIN="$best_ver" "$home/bin/leaner" version
     say "This release's leaner finds $home only through LEANER_HOME; add this line to ~/.profile or ~/.zshrc too:" \
-      "  export LEANER_HOME=\"$home\""
+      "  export LEANER_HOME=$(quote_sh "$home")"
   fi
   case ":$PATH:" in
     *":$home/bin:"*) ;;
-    *) say "Add Leaner to your PATH, for example in ~/.profile or ~/.zshrc:" "  export PATH=\"$home/bin:\$PATH\"" ;;
+    *) say "Add Leaner to your PATH, for example in ~/.profile or ~/.zshrc:" "  export PATH=$(quote_sh "$home/bin")\":\$PATH\"" ;;
   esac
 }
-
 main

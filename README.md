@@ -66,7 +66,11 @@ This installs matching toolchains for every supported Lean release (`v4.33.0`,
 `v4.34.0`, `v4.35.0`) under `~/.leaner/toolchains/<version>` (verifying
 `SHA256SUMS`), symlinks `~/.leaner/current` to the newest installed version,
 installs the multi-version `leaner` launcher at `~/.leaner/bin/leaner`, and
-tells you the line to add `~/.leaner/bin` to your `PATH`.
+tells you the line to add `~/.leaner/bin` to your `PATH`. Each toolchain is
+run once before anything in `~/.leaner` changes (unless the system libraries it
+needs are missing, which the installer then names), so one that cannot run on
+the machine, such as another platform's archive, leaves an existing
+installation as it was.
 
 When `~/.leaner/bin` is on `PATH`, `leaner` picks the matching toolchain from
 a leading `+version` argument (for example `leaner +v4.34.0 check ...`),

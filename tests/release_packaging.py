@@ -177,6 +177,8 @@ def make_mock_archive(
     include_manifest: bool = True,
     include_bin_leaner: bool = True,
     corrupt_sha: bool = False,
+    leaner_runs: bool = True,
+    dispatch_link_to: Path | None = None,
 ) -> dict[str, str | Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     archive_name = f"leaner-{version}.tar.gz"
@@ -191,10 +193,13 @@ def make_mock_archive(
         )
         if not include_bin_leaner:
             (stage_root / "bin" / "leaner").unlink()
-        if include_manifest:
-            sys_name, mach_name = (
-                ("Darwin", "arm64") if plat == "darwin-arm64" else ("Linux", "x86_64")
+        elif not leaner_runs:
+            # A toolchain that cannot start here, as one whose libraries are missing.
+            (stage_root / "bin" / "leaner").write_text(
+                "#!/bin/sh\necho 'dyld: Library not loaded: libgmp (mock)' >&2\nexit 134\n", encoding="utf-8"
             )
+        if include_manifest:
+            sys_name, mach_name = platform_names(plat)
             (stage_root / "manifest.json").write_text(
                 json.dumps(
                     {
@@ -213,8 +218,11 @@ def make_mock_archive(
         if include_dispatch:
             disp = stage_root / "share" / "leaner" / "leaner-dispatch"
             disp.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(DISPATCH_SH, disp)
-            disp.chmod(0o755)
+            if dispatch_link_to is not None:
+                disp.symlink_to(dispatch_link_to)
+            else:
+                shutil.copy2(DISPATCH_SH, disp)
+                disp.chmod(0o755)
 
         with tarfile.open(archive_path, "w:gz") as tf:
             tf.add(stage_root, arcname="leaner")
@@ -236,7 +244,19 @@ def make_mock_archive(
     return {"archive_path": archive_path, "sha256": actual, "archive_name": archive_name}
 
 
-def install_linux_stubs(stub_bin: Path, *, libs_ok: bool = True, sys_name: str = "Linux", mach: str = "x86_64") -> None:
+def platform_names(plat: str) -> tuple[str, str]:
+    """The manifest's `system` and `machine` for a release platform; `host` is this machine's."""
+    if plat == "host":
+        return platform.system(), platform.machine()
+    return {
+        "darwin-arm64": ("Darwin", "arm64"),
+        "linux-aarch64": ("Linux", "aarch64"),
+    }.get(plat, ("Linux", "x86_64"))
+
+
+def install_linux_stubs(
+    stub_bin: Path, *, libs_ok: bool = True, sys_name: str = "Linux", mach: str = "x86_64", ldconfig: bool = True
+) -> None:
     stub_bin.mkdir(parents=True, exist_ok=True)
     uname = stub_bin / "uname"
     uname.write_text(
@@ -250,15 +270,17 @@ esac
         encoding="utf-8",
     )
     uname.chmod(0o755)
-    ldconfig = stub_bin / "ldconfig"
+    if not ldconfig:
+        return
+    ldconfig_stub = stub_bin / "ldconfig"
     if libs_ok:
-        ldconfig.write_text(
+        ldconfig_stub.write_text(
             "#!/bin/sh\nprintf 'libgmp.so.10\\nlibuv.so.1\\nlibssl.so.3\\n'\n",
             encoding="utf-8",
         )
     else:
-        ldconfig.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
-    ldconfig.chmod(0o755)
+        ldconfig_stub.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    ldconfig_stub.chmod(0o755)
 
 
 def install_stub_curl(stub_bin: Path, assets_dir: Path, tag: str) -> None:
@@ -270,6 +292,8 @@ import json, pathlib, shutil, sys
 ASSETS = pathlib.Path({str(assets_dir)!r})
 TAG = {tag!r}
 args = sys.argv[1:]
+with open(pathlib.Path(__file__).with_name("curl.log"), "a", encoding="utf-8") as log:
+    log.write(json.dumps(args) + "\\n")
 out = None
 url = ""
 i = 0
@@ -819,8 +843,155 @@ class InstallShTests(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 self.assertIn("v4.35.0", proc.stdout)
 
+    def test_a_toolchain_that_cannot_run_here_leaves_the_installation_alone(self) -> None:
+        # The installer replaced the toolchain, `current` and the dispatcher, and only then ran the new toolchain:
+        # one that cannot start (a missing library, another platform's archive) replaced a working installation of
+        # the same version (B682).
+        stub_bin = self.root / "stub_bin"
+        install_linux_stubs(stub_bin)
+        home = self.root / "leaner_home"
+        self._install_ok(home, stub_bin, "v4.35.0")
+        installed = home / "toolchains" / "v4.35.0" / "bin" / "leaner"
+        before = installed.read_bytes()
+        broken = make_mock_archive(self.root / "broken", "v4.35.0", leaner_runs=False)
+        other = make_mock_archive(self.root / "other", "v4.35.0", "darwin-arm64")
+        for arc, message in ((broken, "does not run on this machine"), (other, "for Darwin on arm64")):
+            with self.subTest(message=message):
+                proc = self._run_install(home, stub_bin, {"LEANER_ARCHIVE": str(arc["archive_path"])})
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn(message, proc.stderr)
+                self.assertEqual(installed.read_bytes(), before)
+                self.assertEqual((home / "current").resolve(), (home / "toolchains" / "v4.35.0").resolve())
+                self.assertEqual(sorted(p.name for p in (home / "toolchains").iterdir()), ["v4.35.0"])
+
+    def test_without_ldconfig_on_path_the_install_is_checked_and_ends_with_the_path_line(self) -> None:
+        # Debian's PATH for users leaves out /sbin, where ldconfig is: the installer said every library was missing,
+        # exited 0 without running the toolchain, and printed no PATH line (B682).
+        stub_bin = self.root / "stub_bin"
+        install_linux_stubs(stub_bin, ldconfig=False)
+        arc = make_mock_archive(self.root / "arc", "v4.35.0")
+        home = self.root / "leaner_home"
+        proc = subprocess.run(
+            ["sh", str(INSTALL_SH)],
+            cwd=REPO_ROOT,
+            env={"PATH": f"{stub_bin}:/usr/bin:/bin", "HOME": str(self.root / "user_home"),
+                 "LEANER_HOME": str(home), "LEANER_ARCHIVE": str(arc["archive_path"])},
+            text=True,
+            capture_output=True,
+            timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("Add Leaner to your PATH", proc.stdout)
+
+    def test_a_reinstall_keeps_a_whole_toolchain_in_place(self) -> None:
+        # The installer deleted the installed toolchain before renaming the new one in: a failed or interrupted
+        # delete left a half-deleted toolchain that `current` still named, and the new one stranded (B683).
+        stub_bin = self.root / "stub_bin"
+        install_linux_stubs(stub_bin)
+        home = self.root / "leaner_home"
+        self._install_ok(home, stub_bin, "v4.35.0")
+        old_bin = home / "toolchains" / "v4.35.0" / "bin"
+        old_bin.chmod(0o555)
+        self.addCleanup(lambda: [os.chmod(d, 0o755) for d in home.rglob("bin") if d.is_dir()])
+        arc = make_mock_archive(self.root / "again", "v4.35.0")
+        proc = self._run_install(home, stub_bin, {"LEANER_ARCHIVE": str(arc["archive_path"])})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        target = home / "toolchains" / "v4.35.0"
+        for part in ("bin/leaner", "bin/lean", "manifest.json", "share/leaner/leaner-dispatch"):
+            self.assertTrue((target / part).is_file(), part)
+        self.assertEqual((home / "current").resolve(), target.resolve())
+        if os.geteuid() != 0:
+            self.assertIn("could not remove", proc.stderr)
+
+    def test_a_second_install_at_once_is_refused(self) -> None:
+        # Two installs at once moved one toolchain into the other (B683).
+        stub_bin = self.root / "stub_bin"
+        install_linux_stubs(stub_bin)
+        home = self.root / "leaner_home"
+        (home / ".install.lock").mkdir(parents=True)
+        arc = make_mock_archive(self.root / "arc", "v4.35.0")
+        proc = self._run_install(home, stub_bin, {"LEANER_ARCHIVE": str(arc["archive_path"])})
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("another installation", proc.stderr)
+        self.assertFalse((home / "toolchains").exists())
+
+    def test_a_current_folder_and_linked_archive_files_are_refused(self) -> None:
+        # A `current` that was a folder was deleted with whatever it held, and the checks and the copy of the
+        # dispatcher followed symbolic links out of the archive (B684).
+        stub_bin = self.root / "stub_bin"
+        install_linux_stubs(stub_bin)
+        home = self.root / "leaner_home"
+        notes = home / "current" / "notes.txt"
+        notes.parent.mkdir(parents=True)
+        notes.write_text("mine\n", encoding="utf-8")
+        arc = make_mock_archive(self.root / "arc", "v4.35.0")
+        proc = self._run_install(home, stub_bin, {"LEANER_ARCHIVE": str(arc["archive_path"])})
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("is not a link to a toolchain", proc.stderr)
+        self.assertEqual(notes.read_text(encoding="utf-8"), "mine\n")
+
+        outside = self.root / "outside.sh"
+        outside.write_text("#!/bin/sh\necho PAYLOAD\n", encoding="utf-8")
+        outside.chmod(0o755)
+        linked = make_mock_archive(self.root / "linked", "v4.35.0", dispatch_link_to=outside)
+        home2 = self.root / "leaner_home2"
+        proc = self._run_install(home2, stub_bin, {"LEANER_ARCHIVE": str(linked["archive_path"])})
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("leaner-dispatch", proc.stderr)
+        self.assertNotIn("PAYLOAD", proc.stdout)
+        self.assertFalse((home2 / "bin" / "leaner").exists())
+
+    def test_the_path_line_is_quoted_and_odd_archive_paths_are_refused(self) -> None:
+        # The PATH line printed the folder as is, so a folder whose name holds `$(...)` ran it when pasted; an
+        # archive path with a line break broke the list of archives (B685).
+        stub_bin = self.root / "stub_bin"
+        install_linux_stubs(stub_bin)
+        home = self.root / "d$(touch PWNED)"
+        arc = make_mock_archive(self.root / "arc", "v4.35.0")
+        proc = self._run_install(home, stub_bin, {"LEANER_ARCHIVE": str(arc["archive_path"])})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        line = [l.strip() for l in proc.stdout.splitlines() if l.strip().startswith("export PATH=")][-1]
+        scratch = self.root / "scratch"
+        scratch.mkdir()
+        shown = subprocess.run(
+            ["sh", "-c", line + '; printf "%s" "$PATH"'],
+            cwd=scratch,
+            env={"PATH": "/usr/bin:/bin"},
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(shown.returncode, 0, shown.stderr)
+        self.assertFalse((scratch / "PWNED").exists())
+        self.assertEqual(shown.stdout, f"{home}/bin:/usr/bin:/bin")
+
+        odd_dir = self.root / "a\nb"
+        odd = make_mock_archive(odd_dir, "v4.35.0")
+        proc = self._run_install(self.root / "h_odd", stub_bin, {"LEANER_ARCHIVE": str(odd["archive_path"])})
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("line break", proc.stderr)
+
+    def test_the_github_token_is_not_on_curls_command_line(self) -> None:
+        # GITHUB_TOKEN went on curl's command line, which other users can list, and to every host (B685).
+        tag = "leaner-2026-11-29-1234567"
+        assets = self.root / "assets"
+        assets.mkdir()
+        info = make_mock_archive(self.root / "raw", "v4.35.0", "linux-x86_64")
+        dest = assets / f"{tag}-v4.35.0-linux-x86_64.tar.gz"
+        shutil.copy2(info["archive_path"], dest)
+        (assets / "SHA256SUMS").write_text(f"{info['sha256']}  {dest.name}\n", encoding="utf-8")
+        stub_bin = self.root / "stub_bin"
+        install_linux_stubs(stub_bin)
+        install_stub_curl(stub_bin, assets, tag)
+        proc = self._run_install(self.root / "home", stub_bin, {"GITHUB_TOKEN": "ghp_SECRETVALUE"})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        calls = [json.loads(l) for l in (stub_bin / "curl.log").read_text(encoding="utf-8").splitlines()]
+        self.assertTrue(calls)
+        self.assertFalse([c for c in calls if any("SECRETVALUE" in a for a in c)], calls)
+        self.assertTrue([c for c in calls if any(a.startswith("@") for a in c) and any("api.github.com" in a for a in c)], calls)
+
     def test_check_sh_install_with_relative_archive_and_usage(self) -> None:
-        arc = make_mock_archive(self.root / "rel_dir", "v4.34.0")
+        arc = make_mock_archive(self.root / "rel_dir", "v4.34.0", "host")
         p_ok = subprocess.run(
             ["bash", str(CHECK_SH), "install", "leaner-v4.34.0.tar.gz"],
             cwd=self.root / "rel_dir",
