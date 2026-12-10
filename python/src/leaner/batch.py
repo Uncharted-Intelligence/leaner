@@ -36,7 +36,7 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -143,7 +143,9 @@ class BatchChecker:
         self.env = LeanerEnv.locate(
             binary, project=project, launcher=launcher, use_lake_env=use_lake_env
         )
-        self.options = options or BatchOptions()
+        # The checker's own copy: overrides written into the caller's object changed every checker made from it,
+        # such as another one's `strict` (B657).
+        self.options = replace(options) if options is not None else BatchOptions()
         for key, value in option_overrides.items():
             if not hasattr(self.options, key):
                 raise LeanerUsageError(f"unknown option {key!r}")
@@ -154,8 +156,10 @@ class BatchChecker:
         self.last_stderr: str = ""
 
     # ---------------------------------------------------------------- core --
-    def _run(self, payload: str, extra_args: Sequence[str] = ()) -> list[dict[str, Any]]:
-        args = [*self.options.to_args(), *extra_args]
+    def _run(self, payload: str, extra_args: Sequence[str] = (),
+             options: BatchOptions | None = None) -> list[dict[str, Any]]:
+        options = self.options if options is None else options
+        args = [*options.to_args(), *extra_args]
         command = self.env.command(*args)
         stderr_target: Any = subprocess.PIPE
         handle = None
@@ -165,7 +169,7 @@ class BatchChecker:
             stderr_target = handle
         # Unless the caller gave one: a directory of the client's own for the one the engine makes for itself,
         # removed below also when the process was killed, which leaves its own (B586).
-        scratch = None if self.options.scratch else make_scratch()
+        scratch = None if options.scratch else make_scratch()
         if scratch is not None:
             command = (*command, "--scratch", scratch)
         try:
@@ -302,11 +306,8 @@ class BatchChecker:
             raise LeanerUsageError(
                 f"term ids must be unique to match verdicts to terms; repeated: {', '.join(dupes[:5])}"
             )
-        saved, self.options.mode = self.options.mode, "kernel"
-        try:
-            rows = self._run("".join(t + "\n" for t in texts))
-        finally:
-            self.options.mode = saved
+        # In kernel mode, without changing the checker's options, which a call made meanwhile reads (B657).
+        rows = self._run("".join(t + "\n" for t in texts), options=replace(self.options, mode="kernel"))
         by_id = {str(row.get("id")): row for row in rows}
         missing = [i for i in ids if i not in by_id]
         if missing:
@@ -351,7 +352,9 @@ class ResidentChecker:
         self.env = LeanerEnv.locate(
             binary, project=project, launcher=launcher, use_lake_env=use_lake_env
         )
-        self.options = options or BatchOptions()
+        # The checker's own copy: overrides written into the caller's object changed every checker made from it,
+        # such as another one's `strict` (B657).
+        self.options = replace(options) if options is not None else BatchOptions()
         for key, value in option_overrides.items():
             if not hasattr(self.options, key):
                 raise LeanerUsageError(f"unknown option {key!r}")

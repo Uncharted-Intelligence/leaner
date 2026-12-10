@@ -97,6 +97,36 @@ def test_a_verdict_with_a_line_separator_in_a_string_is_read(tmp_path: Path) -> 
     assert [(r.id, list(r.decls)) for r in results] == [("a", [SEPARATED_NAME]), ("b", [SEPARATED_NAME])]
 
 
+def test_overrides_leave_the_callers_options_alone(fake: Path) -> None:
+    """Keyword overrides were written into the `BatchOptions` the caller passed: a second checker made from shared
+    options with `strict=False` turned the first one's `strict` off, and it then accepted a declared axiom with
+    `is_complete` (B657). `check_terms` flipped `mode` on the checker's options for the length of its call."""
+    base = BatchOptions(strict=True, jobs=1)
+    trusted = checker(fake, options=base)
+    untrusted = checker(fake, options=base, strict=False)
+    assert base.strict and trusted.options.strict and not untrusted.options.strict
+    assert "--strict" in trusted.options.to_args() and "--strict" not in untrusted.options.to_args()
+    resident_checker = resident(fake, options=base, strict=False)
+    assert base.strict and not resident_checker.options.strict
+    resident_checker.close()
+    seen: list[str] = []
+    original = BatchChecker._run
+
+    def watch(self, payload, *args, **kwargs):
+        seen.append(trusted.options.mode)
+        return original(self, payload, *args, **kwargs)
+
+    BatchChecker._run = watch
+    try:
+        try:
+            trusted.check_terms(['{"name": "x"}'])
+        except LeanerError:
+            pass
+    finally:
+        BatchChecker._run = original
+    assert seen and set(seen) == {"pool"} and base.mode == "pool"
+
+
 # ---------------------------------------------------------------- resident --
 def test_resident_checker_keeps_one_process_across_batches(fake: Path) -> None:
     with resident(fake) as rc:
