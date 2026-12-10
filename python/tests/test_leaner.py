@@ -725,6 +725,23 @@ def test_each_candidate_of_apply_many_gets_the_client_s_patience(fake: Path) -> 
     asyncio.run(go())
 
 
+def test_a_failed_candidate_reports_what_it_cost(fake: Path) -> None:
+    """The server reports `ms` for a candidate of `apply_many` that fails, so that a search can see what its
+    failures cost; the client dropped it and reported 0 (B588)."""
+    from leaner.aio import AsyncTacticServer
+
+    with server(fake) as s:
+        steps = s.apply_many(s.init("theorem t : True := by"), ["BOOM a", "close it"])
+        assert [(x.ok, x.elapsed_ms) for x in steps] == [(False, 7), (True, 1)]
+
+    async def go() -> None:
+        async with AsyncTacticServer(0, binary=fake, launcher=(sys.executable,), use_lake_env=False) as s:
+            steps = await s.apply_many(await s.init("theorem t : True := by"), ["BOOM a", "close it"])
+            assert [(x.ok, x.elapsed_ms) for x in steps] == [(False, 7), (True, 1)]
+
+    asyncio.run(go())
+
+
 def test_a_closed_server_leaves_no_directory_behind(fake: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The engine makes a directory of its own for each process and removes it on its way out, which a process
     killed with SIGKILL never takes; and the package kills a tactic server's process on every close and restart.

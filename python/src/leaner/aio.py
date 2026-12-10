@@ -469,6 +469,9 @@ class AsyncTacticServer:
                 out.append(StepResult(
                     tactic=tactic, ok=False,
                     error=err if isinstance(err, str) else "unknown Lean error",
+                    # The server reports what a failure cost too: a search spends much of its time on candidates
+                    # that fail (B588).
+                    elapsed_ms=row.get("ms") if type(row.get("ms")) is int else 0,
                     policy=row.get("policy") if isinstance(row.get("policy"), str) else None,
                 ))
         return out

@@ -270,7 +270,7 @@ def run_tactic(strict: bool = False) -> None:
                     sys.stdout.flush()
                     break
                 if "BOOM" in tac:
-                    results.append({"tactic": tac, "ok": False, "error": "fake tactic failure"})
+                    results.append({"tactic": tac, "ok": False, "error": "fake tactic failure", "ms": 7})
                 else:
                     # "close" closes honestly; "cheat" closes with `sorry`, which
                     # is what a real `sorry` looks like on the wire: a bad axiom under
