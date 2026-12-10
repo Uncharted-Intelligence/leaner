@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -103,7 +104,7 @@ def main():
             check(None, with_bundle, expect_refusal="saved with a native tactic bundle")
             check(bundle, without, expect_refusal="saved without a native tactic bundle")
             original = json.loads((bundle / "manifest.json").read_text())
-            for fault in ("leanCommit", "libraryStamp", "module"):
+            for fault in ("leanCommit", "leanStamp", "libraryStamp", "module"):
                 changed = copy.deepcopy(original)
                 if fault == "module":
                     changed["modules"][0]["olean"] = "changed"
@@ -113,6 +114,28 @@ def main():
                 got, log = check(bundle)
                 assert got == baseline and "native tactics disabled" in log, (fault, log)
                 assert check_unread(bundle) == baseline, fault
+            # Every Leaner build of a Lean release has the release's `Lean.githash`, so a bundle made for this build was
+            # loaded by another build of the same release, whose code it was not compiled against (B617). Another build
+            # here: `lean` and its runtime and core libraries copied, the rest of its library linked.
+            (bundle / "manifest.json").write_text(json.dumps(original))
+            other = root / "other"
+            (other / "bin").mkdir(parents=True)
+            (other / "lib" / "lean").mkdir(parents=True)
+            shutil.copy(lean, other / "bin" / "lean")
+            for entry in (lean.parent.parent / "lib" / "lean").iterdir():
+                target = other / "lib" / "lean" / entry.name
+                if entry.name.startswith(("libleanshared", "libInit_shared")) and entry.suffix in (".dylib", ".so"):
+                    shutil.copy(entry, target)
+                else:
+                    target.symlink_to(entry)
+            command = [other / "bin" / "lean", "-j1", "--turbo", "--mode", "pool", "--jobs", "1", "--spares", "0",
+                       "--imports", "TurboNativeFixture", "--scratch", root / "scratch", "--native-tactics", bundle]
+            got = subprocess.run([str(x) for x in command], capture_output=True, text=True, timeout=120,
+                                 input="".join(json.dumps(r) + "\n" for r in rows), env=env)
+            assert "native tactics disabled" in got.stderr and "another build" in got.stderr, got.stderr[-2000:]
+            assert got.returncode == 0, got.stderr[-2000:]
+            assert [(r["id"], r["ok"], sorted(r["axioms"])) for r in map(json.loads, got.stdout.splitlines())] == \
+                baseline, got.stdout
             print("PASS: built native tactic, native/interpreted verdict and axiom parity, identity mismatch fallback, snapshot image bundle checks")
         else:
             refused = subprocess.run(
