@@ -1818,7 +1818,9 @@ private def runCandidate (cs : Command.State) (cmd : String) (rl : Bool) (snaps 
   let (run, spent, again, settled) ← elaborateDoingTheWork cs (fun run => run.error.isSome || run.messages.hasErrors)
     (fun run text => { run with error := some text }) (beforeAgain := setLibraryState library) fun again cs => do
     let snaps ← if again then IO.mkRef {} else pure snaps
-    withDeferredDecls fun _ => ParallelBlocks.request <| runText cs cmd false rl (snaps? := some snaps) (lead := lead)
+    -- Made again, it has no helpers: their blocks' heartbeats are charges, which the work done here decides (B653).
+    withDeferredDecls fun _ => ParallelBlocks.request (helpers := !again) <|
+      runText cs cmd false rl (snaps? := some snaps) (lead := lead)
   return ({ run with unsettled := !settled }, spent, again)
 where
   /-- `act ()`, an elaboration of the candidate's commands, collecting the declarations whose kernel check `addDecl`
@@ -1940,10 +1942,11 @@ private def checkProofOfMentioned (prepared : PreparedTheorem) (proof : String)
     let (elaborated, _, _, settled) ← elaborateDoingTheWork prepared.state
       (fun | .ok (_, state) => state.messages.hasErrors | .error _ => true)
       (fun _ text => .error (.error .missing text)) (beforeAgain := setLibraryState prepared.library)
-      fun _ state => withDeferredProofDecls do
-        -- `lean` elaborates a theorem's proof in a task, whose kernel heartbeat count starts at 0 (B341).
+      fun again state => withDeferredProofDecls do
+        -- `lean` elaborates a theorem's proof in a task, whose kernel heartbeat count starts at 0 (B341). Made again,
+        -- it has no helpers (B653).
         let outcome ← withFreshKernelCount <|
-          ParallelBlocks.request ((elaborateProof prepared stx).run context |>.run state).toIO'
+          ParallelBlocks.request (helpers := !again) ((elaborateProof prepared stx).run context |>.run state).toIO'
         -- Its tasks end while the log of charges is on, as a command's do (`elaborate`), so that an overflow in one
         -- of them is noted for it (review-c29 D3, B296).
         if let .ok (_, state) := outcome then discard <| tasksEnded state
@@ -2448,11 +2451,23 @@ values a file leaves in the references of the imported libraries (`resetLibraryR
 def checkFile (base : Command.State) (src : String) (rl : Bool) (fileName := "<check>") : IO Result := do
   let start ← IO.monoMsNow
   let result ← try
-    Command.Turbo.resetLinters
-    resetLibraryRefs base.env
-    let (run, examples) ← withFileExamples <| withKernelChecked <| ParallelBlocks.request <|
-      runText (withKernelChecks base) src false rl (fileName := fileName) (fileHeader := true)
-    let result ← fileMessages run
+    let reset := do
+      Command.Turbo.resetLinters
+      resetLibraryRefs base.env
+    let elaborateFile (again : Bool) (cs : Command.State) :=
+      withFileExamples <| withKernelChecked <| ParallelBlocks.request (helpers := !again) <|
+        runText cs src false rl (fileName := fileName) (fileHeader := true)
+    reset
+    -- The heartbeats of a block that a helper proved are a charge (`ParallelBlocks.chargeReport`): where helpers can
+    -- fork, a file is elaborated as a candidate is (`elaborateDoingTheWork`), and one whose count such charges took past
+    -- a limit, or past half of one, is elaborated again without helpers, which decides (B653).
+    let ((run, examples), settled) ← if ← ParallelBlocks.mayFork then do
+        let (value, _, _, settled) ← elaborateDoingTheWork (withKernelChecks base)
+          (fun (run, _) => run.error.isSome || run.messages.hasErrors)
+          (fun (run, examples) text => ({ run with error := some text }, examples)) (beforeAgain := reset) elaborateFile
+        pure (value, settled)
+      else pure (← elaborateFile false (withKernelChecks base), true)
+    let result := { (← fileMessages run) with unsettled := !settled }
     if !result.errors.isEmpty then pure result else
     let mut misses ← kernelMisses run.state.env
     for (beforeEnv, exEnv) in examples do

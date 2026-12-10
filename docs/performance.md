@@ -88,7 +88,13 @@ declaration's limits and in its heartbeat count, and a lemma a block makes
 under the limits in force where the block made it. A block's elaboration counts
 toward the heartbeats of the proof that contains it, as in `lean`: the parent
 adds the heartbeats of the blocks a helper proved to its own count, and checks
-the proof's limit where the blocks join. No helper is forked while
+the proof's limit where the blocks join. A helper proves a block without what
+the blocks proved since in other processes left in Lean's caches, so it can
+take more than `lean` takes for it (a lemma that `decide +kernel` made in
+another process is made again), or less: the heartbeats are added as a charge
+(see "Repeated work"), and a proof whose count passes its limit, or half of it,
+while such a charge stands is elaborated again without helpers, and that
+elaboration decides. No helper is forked while
 every hardware thread is busy. On Linux a helper is not held to the CPU its
 worker is pinned to, and runs wherever the pool may. With fewer workers it can
 cost time: with 64 workers on the 64 cores above, `--block-helpers 4` made the
@@ -228,8 +234,9 @@ command that overflowed, or of those after it, for later candidates. A trusted h
 statement is elaborated again in the same way, outside the request as its first
 elaboration is: in a pool and in `leaner check`, the request's deadline does not
 bound it, only `--timeout` does; a resident `prepare` elaborates both within its
-own deadline. A block that a helper proves (`--block-helpers`) sends the parent
-its charges and such an overflow, and the candidate is then elaborated again. In
+own deadline. A block that a helper proves (`--block-helpers`) is a charge of
+all the heartbeats it took there, and an overflow the helper noted is the
+candidate's; an elaboration made again forks no helpers. In
 a process that is not single-threaded (`--mt-workers`, `--mode inline`, the
 resident `--mt-worker`), a task that a candidate starts on another thread, such
 as a theorem's proof under `Elab.async`, logs no charges there, so any overflow
@@ -241,9 +248,11 @@ for its own code and a candidate without `--strict` can start through `unsafe`,
 belongs to no elaboration, and an overflow in it has every candidate checked
 meanwhile elaborated again.
 A helper proves a block from the state at its fork, without what the blocks
-proved since in other processes left in Lean's caches, so a limit that such a
-block nears can overflow in one and not in the other: with `--block-helpers`,
-that verdict can depend on which process proved the block. With shared
+proved since in other processes left in Lean's caches, so its count can differ
+from `lean`'s; near a limit, past half of it, the proof is elaborated again
+without helpers, as above, and only a count that its charges put below half
+the limit, with work that `lean` takes past the whole of it, could still depend
+on which process proved a block. With shared
 instances, the unifier and `simp` also remember within a candidate the
 unifications that
 failed, what applying a lemma to a term came to, and the constants that unfold

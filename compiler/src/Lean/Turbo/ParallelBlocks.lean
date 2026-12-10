@@ -979,6 +979,19 @@ def proveHere (p : Pending) : TermElabM Unit := do
 def admitted (p : Pending) : TermElabM Expr :=
   withLCtx p.decl.lctx p.decl.localInstances do closeValue p.decl p.fvars (← mkSorry p.decl.type true)
 
+/-- Charges the heartbeats a helper's block took, after `withoutHeartbeats`, which sets the count back to where it
+was: the same total as before it. All of them are a charge (`Lean.Turbo.charge`), as a shared answer is: work measured
+in another process, which can cost more or less than `lean`'s one elaboration, whose caches hold what the blocks
+before proved. A `decide +kernel` block whose statement an earlier block in another process proved found its lemma in
+Lean's cache in `lean` and did its work again in the helper: with each process within the limit, the counts added
+here passed it by a third where `lean`'s stayed under it, and a proof `lean` accepts was refused (B653). As for any
+charge, an elaboration whose count with these passes the limit, or half of it (B371), is noted (`noteOverflow`,
+`noteNear`), and the checker elaborates it again doing the work, without helpers (`request`), which decides. An
+overflow the helper noted is this elaboration's too (B280). -/
+def chargeReport (r : Report) : IO Unit := do
+  Lean.Turbo.charge r.heartbeats
+  setOverflowNoted r.overflowed
+
 /-- Settles a block from its helper's report: its messages logged, its theorem from the proof sent, or from
 the admitted goal when the block failed; `false` when the block must be proved here after all. The block's
 heartbeats join the proof's count; adding what the helper made does not, as `lean` has the block's proof inside
@@ -1018,11 +1031,7 @@ def settleFromReport (p : Pending) (r : Report) : TermElabM Bool := do
   unless settled do
     Core.setMessageLog log
     return false
-  -- What the helper recorded as charges stays a charge here, and an overflow it noted is this elaboration's (B280).
-  -- Added after `withoutHeartbeats`, which sets the count back to where it was: the same total as before it.
-  IO.addHeartbeats (r.heartbeats - r.charged)
-  Lean.Turbo.charge (min r.charged r.heartbeats)
-  setOverflowNoted r.overflowed
+  chargeReport r
   return true
 
 /-- Settles block `p`: from its helper's report, or proved here, its messages placed where the block was.
@@ -1128,14 +1137,19 @@ def requestDone : IO Unit := do
   spentRef.set 0
   provedRef.set 0
 
-/-- Runs `x`, a request's elaboration, as the only code whose blocks may have helpers. However it ends, a
-helper leaves at its end and the worker lets its helpers go (`requestDone`), so nothing that comes after it
-(the validation, the answer, the next request) ever runs in a helper. -/
-def request [Monad m] [MonadLiftT IO m] [MonadFinally m] (x : m α) : m α := do
-  (requestRef.set true : IO Unit)
+/-- Runs `x`, a request's elaboration, as the only code whose blocks may have helpers: none with `helpers` false,
+for an elaboration made again doing the work, which decides a count that blocks proved in other processes made
+(`settleFromReport`, B653). However it ends, a helper leaves at its end and the worker lets its helpers go
+(`requestDone`), so nothing that comes after it (the validation, the answer, the next request) ever runs in a
+helper. -/
+def request [Monad m] [MonadLiftT IO m] [MonadFinally m] (x : m α) (helpers := true) : m α := do
+  (requestRef.set helpers : IO Unit)
   try x finally
     (requestRef.set false : IO Unit)
     (requestDone : IO Unit)
+
+/-- Whether this process may fork helpers for a request: some are configured, and it runs single-threaded. -/
+def mayFork : IO Bool := return (← configRef.get).helpers > 0 && (← isSingleThreaded)
 
 /-- A session: the blocks under `code` are claimed at depth one while `core` runs, and settled when it ends.
 `mainMVar?` is a main block's goal, whose final term is checked for theorems to restore. -/

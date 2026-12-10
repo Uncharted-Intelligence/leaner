@@ -3330,6 +3330,71 @@ class SpeedFeatures(unittest.TestCase):
                                         env=eager)[0]
                         self.assertEqual(verdict["ok"], accepted, (verdict["errors"], verdict["decls"]))
 
+    def test_block_helpers_count_a_proofs_heartbeats_as_lean_does(self):
+        # `lean` proves the first of four identical `decide +kernel` blocks and takes the others' lemma from its cache:
+        # it accepts the proof under `maxHeartbeats 450` (its least is about 300 on v4.35.0). With two helpers forked
+        # at once, the processes proved the blocks from the state at the fork, each without the lemma that another
+        # made, and the parent added the heartbeats of each to the proof's count: about 670, and the pool, its strict
+        # files and the resident checker refused what `lean` accepts (B653). A helper's heartbeats are now a charge,
+        # and a proof whose count such charges take past its limit, or past half of it, is elaborated again without
+        # helpers, which decides. Under `maxHeartbeats 200` all refuse it, as `lean` does (B348). The limit is the
+        # pool's `--heartbeats`, which `--strict` lets a file have.
+        blocks = "".join(f"  have h{i} : (List.replicate 500 2).sum = 1000 := by decide +kernel\n" for i in range(4))
+        proof = "by\n" + blocks + "  trivial"
+        env = {k: v for k, v in os.environ.items() if k not in ("LEAN_PATH", "LEAN_SYSROOT")}
+        eager = dict(LEANER_BLOCK_FORK_AFTER_MS="0", LEANER_BLOCK_MIN="1", LEANER_BLOCK_MEAN_MS="0", LEANER_PB_TRACE="1")
+        with tempfile.TemporaryDirectory(prefix="leaner-blocks-") as directory:
+            path = Path(directory, "Same.lean")
+            for m, accepted in ((200, False), (450, True)):
+                text = f"theorem proof : True := {proof}"
+                path.write_text("import Lean\n" + text + "\n")
+                run = subprocess.run([LEAN, "-DautoImplicit=false", "-DrelaxedAutoImplicit=false",
+                                      f"-DmaxHeartbeats={m}", str(path)],
+                                     capture_output=True, text=True, timeout=120, env=env)
+                self.assertEqual(run.returncode == 0, accepted, (m, run.stdout))
+                for helpers in ((), ("--block-helpers", "2")):
+                    run_env = dict(env, LEAN_NUM_THREADS="2", **(eager if helpers else {}))
+                    for files in (False, True):
+                        with self.subTest(limit=m, files=files, helpers=bool(helpers)), \
+                                tempfile.TemporaryDirectory(prefix="leaner-batch-") as scratch:
+                            row = dict(id="file", cmd=text) if files else request("same", text)
+                            p = subprocess.run([LEAN, "-j2", "--turbo", "--imports", "Lean", "--jobs", "1", "--scratch",
+                                                scratch, "--mode", "pool", "--heartbeats", str(m), *helpers,
+                                                *(("--strict", "--files") if files else ())],
+                                               input=json.dumps(row) + "\n", text=True, capture_output=True,
+                                               timeout=120, env=run_env)
+                            got = json.loads(p.stdout.splitlines()[0])
+                            self.assertEqual(got["ok"], accepted, (got["errors"], p.stderr[-2000:]))
+                            # A file elaborated again reports that elaboration's messages, which name no helper.
+                            if helpers and not (files and accepted):
+                                self.assertIn("forked helper", p.stderr + "".join(got["warnings"]))
+                    with self.subTest(limit=m, resident=True, helpers=bool(helpers)):
+                        p = subprocess.Popen([LEAN, "-j1", "--turbo", "--imports", "Lean", *helpers], stdin=subprocess.PIPE,
+                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=run_env)
+                        try:
+                            self.assertEqual(json.loads(p.stdout.readline())["event"], "ready")
+
+                            def send(value):
+                                p.stdin.write(json.dumps(value) + "\n")
+                                p.stdin.flush()
+                                return json.loads(p.stdout.readline())
+
+                            handle = send(dict(id="p", op="prepare", target="t", statement="True",
+                                               header=f"set_option maxHeartbeats {m}"))["handle"]
+                            for op, field, value in (("check-prepared", "cmd", f"theorem t : True := {proof}"),
+                                                     ("check-proof", "proof", proof)):
+                                got = send(dict(id=op, op=op, handle=handle, **{field: value}))
+                                with self.subTest(op=op):
+                                    self.assertEqual(got["ok"], accepted, got["errors"])
+                        finally:
+                            p.stdin.close()
+                            err = p.stderr.read()
+                            p.wait(timeout=60)
+                            p.stdout.close()
+                            p.stderr.close()
+                        if helpers:
+                            self.assertIn("forked helper", err)
+
     def test_the_heartbeats_of_a_candidates_snapshots_are_not_counted(self):
         # A candidate gets snapshots, which `lean` does not make (`internal.cmdlineSnapshots`), and what only they
         # need (promises, snapshot structures, saved states) was counted as heartbeats, about 130 for each tactic step
