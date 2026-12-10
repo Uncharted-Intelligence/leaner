@@ -884,8 +884,21 @@ private def instanceScope? (base : Command.State) : IO (Option Nat) := do
   unless (← reuseConfigRef.get).sharedInstances do return none
   let addr := envAddr base.env
   if let some scope := (← instanceScopesRef.get)[addr]? then return some scope
+  -- The reducibility of the module's own declarations, which `attribute [reducible] d` changes for a `d` of the
+  -- module's (a header's, or a whole file's): Lean keeps it apart from that of imported declarations, which the
+  -- scope's guards watch (`reducibilityExtraExt`). A search reads it only through instances or unification hints of
+  -- the module, without which every constant it meets is imported: the guard looks at it only then, and so a
+  -- candidate's own `match`, whose matcher Lean makes `[instance_reducible]`, does not cost the others their shared
+  -- answers. Unwatched, a candidate that made a header's definition reducible had a search find an instance that
+  -- `lean` does not find, and the next candidate of that header was answered with it (B638).
+  let instances := Meta.stateAddr (Meta.instanceExtension.getState base.env)
+  let hints := Meta.stateAddr (Meta.unificationHintExtension.getState base.env)
   let scope ← Meta.registerSharedSynthInstanceScope base.env
-    #[fun env => Meta.stateAddr (Meta.unificationHintExtension.getState env)]
+    #[fun env => Meta.stateAddr (Meta.unificationHintExtension.getState env),
+      fun env =>
+        if Meta.stateAddr (Meta.instanceExtension.getState env) == instances &&
+            Meta.stateAddr (Meta.unificationHintExtension.getState env) == hints then 0
+        else Meta.stateAddr (reducibilityCoreExt.getState (asyncMode := .local) env)]
   instanceScopesRef.modify (·.insert addr scope)
   return some scope
 

@@ -774,6 +774,20 @@ class SpeedFeatures(unittest.TestCase):
             got = batch([row("one", value("E2", v, after=True))], "--mode", "pool", "--jobs", "1", "--spares", "0")
             self.assertEqual([r["ok"] for r in got], [ok], (v, got))
 
+    def test_a_header_definition_made_reducible_changes_no_other_request(self):
+        # The shared scope's guards watched the reducibility of imported declarations only: a candidate that made a
+        # header's definition reducible (`attribute [reducible] MyNat`) found `Neg Nat` through the header's instance
+        # that needs `Inhabited MyNat`, and the next candidate of that header, which `lean` refuses ("failed to
+        # synthesize"), was answered with it (B638).
+        header = "def MyNat : Type := Nat\ninstance instNegNat [Inhabited MyNat] : Neg Nat := ⟨fun n => n⟩\n"
+        search = "theorem proof : True := by\n  have : Neg Nat := inferInstance\n  trivial\n"
+        rows = [dict(id="reducible", cmd="attribute [reducible] MyNat\n" + search, target="proof", statement="True",
+                     header=header),
+                dict(id="plain", cmd=search, target="proof", statement="True", header=header)]
+        got = {r["id"]: r for r in batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "0")}
+        self.assertEqual({i: r["ok"] for i, r in got.items()}, {"reducible": True, "plain": False}, got)
+        self.assertIn("failed to synthesize", " ".join(got["plain"]["errors"]), got["plain"])
+
     def test_a_pool_short_of_file_descriptors_answers_or_says_so(self):
         # Each worker takes two descriptors of the pool. With too few for all of them the pool stayed without
         # a word, and with just enough it answered and then stayed: to let go of a worker's fifo it opened
