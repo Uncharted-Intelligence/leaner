@@ -659,6 +659,8 @@ def encodeReport (messages : Array SerialMessage) (proof? : Option (ByteArray ×
       Codec.nat refs.size
       -- A name as a term's: `Name.toString` and `String.toName` do not give back every name.
       for (c, fp) in refs do encodeTerm (.const c []); Codec.nat fp.toNat
+      -- Its length first, so that a report cut short is refused, not decoded to a subterm of its proof (B604).
+      Codec.nat bytes.size
       Codec.raw bytes
     | none => Codec.byte 0
 
@@ -679,7 +681,12 @@ def emitResult (s : Session) (j : Nat) (auxName : Name) (decl : MetavarDecl) (fv
   let noted ← overflowNoted
   let (charged, overflowed) := if charged == 0xFFFFFFFFFFFFFFFF then (hb, true) else (min charged.toNat hb, noted)
   if let some bytes := report? then
-    IO.FS.writeBinFile (← resultFile s j true) (heartbeatHeader hb charged overflowed ++ bytes)
+    -- Written under another name, then renamed: the parent reads a report as soon as its file is there
+    -- (`awaitReports`), and could read one written in place cut short (B604).
+    let file ← resultFile s j true
+    let part := file.withExtension "part"
+    IO.FS.writeBinFile part (heartbeatHeader hb charged overflowed ++ bytes)
+    IO.FS.rename part file
 
 /-- The universe names a block's theorem takes: those its statement `type` or the main goal mentions, in the
 order declared. A theorem over every name in scope would leave the others in the candidate's own term, which
@@ -833,7 +840,10 @@ def decodeBody : Codec.D (Array SerialMessage × Option (Expr × Array Lemma) ×
   for _ in [:k] do
     let .const c _ ← decodeTerm | throw "bad reference"
     refs := refs.push (c, (← Codec.rnat).toUInt64)
+  let size ← Codec.rnat
   let r ← get
+  -- Every byte that follows is the proof, and no other: a report cut short is no report (B604).
+  if r.pos + size != r.buf.size then throw "truncated"
   let proof ← Codec.decode (r.buf.extract r.pos r.buf.size)
   return (messages, some (proof, lemmas), refs)
 
