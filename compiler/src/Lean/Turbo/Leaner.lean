@@ -912,9 +912,19 @@ private def givenOptions (args : List String) : List String := Id.run do
       given := given.push arg
   return given.toList
 
+/-- Why `command` cannot take the options of `s` together, if it cannot. The engine refused them too, but in its own
+words, which name a flag of its own (`--multi-file-snapshot`) and `lean --turbo help`, a command not run (B614). -/
+private def conflict (command : String) (s : Settings) : Option String :=
+  if command == "tactics" && s.tacticLanes.getD 1 > 1 && s.isolateTactics then
+    some "--tactic-lanes above 1 cannot be combined with --isolate-tactics"
+  else if command == "snapshot" && s.multiFileSnapshot && s.prebuildSearch then
+    some "--prebuild-search saves its indexes beside a snapshot image, which --multi-file does not write"
+  else none
+
 /-- Runs `run` with the settings of `args`, the arguments of `command`. An option that `command` does not take is
 refused: it was read and then left unused, so that `leaner tactics --deadline-ms 500` ran each step up to
-`--timeout`, and `leaner serve --isolate-tactics` as without it, without a word (B576). -/
+`--timeout`, and `leaner serve --isolate-tactics` as without it, without a word (B576). So are options it takes but
+not together (`conflict`). -/
 def withSettings (command : String) (args : List String) (run : Settings → IO UInt32) : IO UInt32 := do
   match parseSettings args {} with
   | .ok s =>
@@ -925,7 +935,10 @@ def withSettings (command : String) (args : List String) (run : Settings → IO 
         | last :: earlier@(_ :: _) => ", ".intercalate earlier.reverse ++ " and " ++ last
         | _ => " and ".intercalate takers
       unexpected command flag s!" (an option of {names}, not of {command})"
-    | none => run s
+    | none =>
+      match conflict command s with
+      | some why => IO.eprintln s!"leaner {command}: {why}\n\n{help}"; return 2
+      | none => run s
   | .error e => IO.eprintln s!"leaner: {e}\n\n{help}"; return 2
 
 /-- Runs `run`, unless `command`, which reads its requests on standard input, was given a file: it was ignored,

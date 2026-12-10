@@ -2150,6 +2150,23 @@ class LeanerCommands(unittest.TestCase):
                           cwd=work)
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
+    def test_options_a_command_takes_but_not_together_are_refused_in_leaners_words(self):
+        # The engine refused them, in its own words: a flag of its own (`--multi-file-snapshot`) and `run
+        # \`lean --turbo help\` for usage`, a command not run (B614).
+        with tempfile.TemporaryDirectory(prefix="leaner-options-") as work:
+            for args, words in ((("tactics", "--tactic-lanes", "2", "--isolate-tactics"),
+                                 "leaner tactics: --tactic-lanes above 1 cannot be combined with --isolate-tactics"),
+                                (("snapshot", "init.snap", "--multi-file", "--prebuild-search"),
+                                 "leaner snapshot: --prebuild-search saves its indexes beside a snapshot image, which "
+                                 "--multi-file does not write")):
+                with self.subTest(args=args):
+                    done = leaner(*args, "--imports", "Init", cwd=work, stdin="")
+                    self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+                    self.assertIn(words, done.stderr)
+                    self.assertNotIn("lean --turbo", done.stderr)
+                    self.assertNotIn("--multi-file-snapshot", done.stderr)
+            self.assertEqual(os.listdir(work), [])
+
     def test_the_proofs_of_a_list_have_names_of_their_own(self):
         # Two proofs of one name could not be told apart: the report named both alike, and `check`, which
         # reports a proof the engine left unanswered, could not tell which of the two had been answered.
