@@ -114,12 +114,14 @@ multiply out. The tactic server and the resident checker refuse such a line too.
 
 ## Verdicts
 
-A verdict has `ok`, `errors`, `warnings`, the declarations the candidate added
-(`decls`), their axiom closure (`axioms`), `bad_axioms`, `used_sorry`, `canceled`,
-`timeout` and the time it took in milliseconds (`ms`). A pool's verdict also has
-`declared_axiom` and the time split into `t_setup`, `t_elab`, `t_decls` and
-`t_axioms`; the resident checker's has a `status` (`checked`, `timeout`,
-`canceled`, `worker-exited`, `invalid-request`, ...) and the `worker_pid`.
+A verdict has `ok`, `errors`, `warnings` (Lean's other messages: its warnings
+and its information, such as `#check`'s output or a "Try this" suggestion), the
+declarations the candidate added (`decls`), their axiom closure (`axioms`),
+`bad_axioms`, `used_sorry`, `canceled`, `timeout` and the time it took in
+milliseconds (`ms`). A pool's verdict also has `declared_axiom` and the time
+split into `t_setup`, `t_elab`, `t_decls` and `t_axioms`; the resident checker's
+has a `status` (`checked`, `timeout`, `canceled`, `worker-exited`,
+`invalid-request`, ...) and the `worker_pid`.
 
 `ok` is true when all of these hold:
 
