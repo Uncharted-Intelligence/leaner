@@ -127,6 +127,53 @@ def test_overrides_leave_the_callers_options_alone(fake: Path) -> None:
     assert seen and set(seen) == {"pool"} and base.mode == "pool"
 
 
+#: An engine that answers each request with its `cmd` as the error, reading and writing UTF-8 whatever the locale.
+ECHO_ENGINE = """
+import json, sys
+for line in sys.stdin.buffer.read().decode("utf-8").split("\\n"):
+    if line.strip():
+        req = json.loads(line)
+        row = {"id": req["id"], "ok": False, "errors": [req["cmd"]], "decls": [], "axioms": []}
+        sys.stdout.buffer.write((json.dumps(row, ensure_ascii=False) + "\\n").encode("utf-8"))
+"""
+
+#: Run by a Python under a Latin-1 locale: each client sends `∀` and reads it back.
+LATIN1_CLIENT = """
+import locale, sys
+print(locale.getpreferredencoding(False))
+from leaner import BatchChecker, CheckRequest, ResidentChecker, TacticServer
+echo, fake = sys.argv[1], sys.argv[2]
+cmd = "theorem t : \u2200 n : Nat, n = n := fun n => rfl"
+req = CheckRequest("u", cmd, target="t", statement="\u2200 n : Nat, n = n")
+v = BatchChecker(binary=echo, launcher=(sys.executable,), use_lake_env=False).check([req])[0]
+print(ascii(v.errors))
+with ResidentChecker(binary=fake, launcher=(sys.executable,), use_lake_env=False) as rc:
+    print(len(rc.check([req])))
+with TacticServer(binary=fake, launcher=(sys.executable,), use_lake_env=False) as s:
+    print(s.init("theorem t : \u2200 n : Nat, n = n := by").n_goals >= 0)
+"""
+
+
+def test_the_clients_speak_utf_8_whatever_the_locale(tmp_path: Path, fake: Path) -> None:
+    """The batch and resident checkers, the toolbox and the sync tactic server opened the engine's pipes in the
+    locale's encoding: under a Latin-1 locale `\u2200` could not be sent, goals came back garbled, and the tactic
+    server was killed (B663). The engine speaks UTF-8, as `check_files` and the asyncio client already said."""
+    import subprocess
+
+    echo = tmp_path / "echo-engine"
+    echo.write_text(ECHO_ENGINE, encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONUTF8", "PYTHONIOENCODING", "LANG", "LC_CTYPE")}
+    env.update(LC_ALL="en_US.ISO8859-1", PYTHONUTF8="0",
+               PYTHONPATH=os.pathsep.join([str(Path(__file__).parents[1] / "src"), env.get("PYTHONPATH", "")]))
+    run = subprocess.run([sys.executable, "-c", LATIN1_CLIENT, str(echo), str(fake)], capture_output=True,
+                         env=env, timeout=120)
+    out = run.stdout.decode("ascii", "replace").split("\n")
+    if "8859" not in out[0].upper() and "LATIN" not in out[0].upper():
+        pytest.skip(f"no Latin-1 locale here ({out[0]!r})")
+    assert run.returncode == 0, run.stderr.decode("utf-8", "replace")[-2000:]
+    assert out[1:4] == [ascii(["theorem t : \u2200 n : Nat, n = n := fun n => rfl"]), "1", "True"]
+
+
 # ---------------------------------------------------------------- resident --
 def test_resident_checker_keeps_one_process_across_batches(fake: Path) -> None:
     with resident(fake) as rc:

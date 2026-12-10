@@ -178,7 +178,9 @@ class BatchChecker:
                 input=payload,
                 stdout=subprocess.PIPE,
                 stderr=stderr_target,
+                # The engine speaks UTF-8, whatever the locale (B663).
                 text=True,
+                encoding="utf-8",
                 cwd=self.env.cwd,
                 env=self.env.environ(),
             )
@@ -418,6 +420,7 @@ class ResidentChecker:
                 stdout=subprocess.PIPE,
                 stderr=stderr_target,
                 text=True,
+                encoding="utf-8",  # whatever the locale (B663)
                 bufsize=1,
                 cwd=self.env.cwd,
                 env=self.env.environ(),

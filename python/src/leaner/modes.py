@@ -98,6 +98,7 @@ class LeanToolbox:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",  # whatever the locale (B663)
             cwd=self.env.cwd,
             env=self.env.environ(),
             timeout=self.timeout,

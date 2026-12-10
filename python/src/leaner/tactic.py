@@ -312,6 +312,7 @@ class TacticServer:
                 stdout=subprocess.PIPE,
                 stderr=stderr,
                 text=True,
+                encoding="utf-8",  # whatever the locale (B663)
                 bufsize=1,
                 cwd=self.env.cwd,
                 env=self.env.environ(),

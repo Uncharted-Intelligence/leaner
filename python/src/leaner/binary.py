@@ -430,7 +430,9 @@ class LeanerEnv:
         try:
             out = subprocess.run(
                 [lake_for(self.binary), "env", "printenv", "LEAN_PATH"],
+                # Paths as the file system names them, whatever the locale (B663).
                 cwd=self.project, capture_output=True, text=True, timeout=180,
+                encoding=sys.getfilesystemencoding(), errors="surrogateescape",
             )
         except (OSError, subprocess.SubprocessError):
             return
