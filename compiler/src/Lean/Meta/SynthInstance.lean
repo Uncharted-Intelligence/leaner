@@ -1785,6 +1785,21 @@ private def sameAnswerDecls (key : SynthInstanceCacheKey) (type result : Expr) :
     unless decls[i].equal stored.mvars[i]! do return false
   return true
 
+/-- The `mvars` of the value under which the run's cache keeps an answer without free variables to a problem without
+metavariables that has the problem's type itself (`answerOfItsType`): an empty array of its own, told apart by its
+address from the arrays of all other values. -/
+private builtin_initialize answerOfItsTypeMark : Array Expr ← pure (Array.mkEmpty 7)
+
+/-- Whether `result?`, an answer without free variables to a problem without metavariables of type `type`, has the
+problem's type itself, as `inferType` gives it: then unifying the two, as Lean does at every hit of its cache
+(`assignOutParams`), cannot fail, whatever changed since (B713). Not charged; Lean inferred the type just before
+(`applyAbstractResult?`). -/
+private def answerOfItsType (kind : PreprocessKind) (type : Expr) (result? : Option Expr) : MetaM Bool := do
+  unless kind matches .noMVars do return false
+  let some result := result? | return false
+  if type.hasFVar || result.hasFVar then return false
+  withoutHeartbeatsNoThrow do return (← inferType result) == type
+
 /--
 Auxiliary function for converting a cached `AbstractMVarsResult` returned by `SynthInstance.main` into an `Expr`.
 This function tries to avoid the potentially expensive `check` at `applyCachedAbstractResult?`.
@@ -1806,12 +1821,17 @@ private def applyCachedAbstractResult? (type : Expr) (kind : PreprocessKind) (ab
     -- under (`checked`, `answerDecls?`; B688, B705, B712): the value of a `let` variable the type
     -- mentions can be a metavariable, which the unification assigns, an assignment that the answer was
     -- checked under can have been undone since, as a backtracking tactic keeps the cache, or made
-    -- otherwise, and a declaration can be replaced under the same free variable.
+    -- otherwise, and a declaration can be replaced under the same free variable. An answer without free
+    -- variables is taken only where the cache keeps it as one of the problem's type itself
+    -- (`answerOfItsType`, B713): a metaprogram can make a declaration irreducible in `CoreM`, which
+    -- keeps the cache, and the unification then fails.
     if kind matches .noMVars then
       unless (← getOptions).hasTrace do
-        if !type.hasFVar && !abstResult.expr.hasFVar then return some abstResult.expr
-        if (← withoutHeartbeatsNoThrow (checked abstResult.expr)) then
-          return some abstResult.expr
+        if !type.hasFVar && !abstResult.expr.hasFVar then
+          if stateAddr abstResult.mvars == stateAddr answerOfItsTypeMark then return some abstResult.expr
+        else
+          if (← withoutHeartbeatsNoThrow (checked abstResult.expr)) then
+            return some abstResult.expr
     unless (← assignOutParams type abstResult.expr) do
       return none
     return some abstResult.expr
@@ -2089,17 +2109,19 @@ private def sharedOutcome? (type : Expr) (shape : UInt64) (maxResultSize : Nat) 
   return none
 
 /-- What the cache keeps for a problem: the instantiated result when applying it again needs no
-further checks (see `applyCachedAbstractResult?`), otherwise the abstracted one. -/
-private def cacheValue (kind : PreprocessKind) (abstResult? : Option AbstractMVarsResult) (result? : Option Expr) : Option AbstractMVarsResult := do
+further checks (see `applyCachedAbstractResult?`), otherwise the abstracted one; with `ofItsType`
+(`answerOfItsType`), marked as one of the problem's type itself. -/
+private def cacheValue (kind : PreprocessKind) (abstResult? : Option AbstractMVarsResult) (result? : Option Expr)
+    (ofItsType : Bool) : Option AbstractMVarsResult := do
   let abstResult ← abstResult?
   if abstResult.numMVars == 0 && abstResult.paramNames.isEmpty && kind matches .noMVars | .mvarsNoOutputParams then
-    return { expr := ← result?, paramNames := #[], mvars := #[] }
+    return { expr := ← result?, paramNames := #[], mvars := if ofItsType then answerOfItsTypeMark else #[] }
   return abstResult
 
 /-- Records the answer to a problem in the run's cache. (For a shareable problem, the caller stores it in the scope.) -/
 private def cacheResult (cacheKey : SynthInstanceCacheKey) (kind : PreprocessKind) (abstResult? : Option AbstractMVarsResult)
-    (result? : Option Expr) : MetaM Unit := do
-  let value := cacheValue kind abstResult? result?
+    (result? : Option Expr) (ofItsType : Bool) : MetaM Unit := do
+  let value := cacheValue kind abstResult? result? ofItsType
   modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert cacheKey value }
 
 /--
@@ -2460,7 +2482,8 @@ the cost in the call, not before it.
     let rootCost := if outcome.rootCost.members.isEmpty then { members := #[cacheKey.type.hash.toNat, heartbeats] }
       else outcome.rootCost.addFirst (heartbeats - outcome.attributed)
     if let some slot := shared? then
-      if depthFree then withoutHeartbeatsIO <| slot.store (cacheValue kind outcome.result? result?) depthFree rootCost
+      let ofItsType ← answerOfItsType kind cacheKey.type result?
+      if depthFree then withoutHeartbeatsIO <| slot.store (cacheValue kind outcome.result? result? ofItsType) depthFree rootCost
     rememberFailedSubgoals outcome.failed outcome.costs outcome.shapes maxResultSize depthFree
     shareOutcomes outcome.reusable outcome.costs outcome.shapes maxResultSize
   rememberReads cacheKey outcome.rootReads?
@@ -2590,7 +2613,7 @@ private def synthInstanceCoreAux? (type : Expr) (maxResultSize? : Option Nat) (n
       -- before it (B687, B694).
       let historyFree ← withoutHeartbeatsNoThrow do
         return historyHits == (← SynthInstance.historyHits) && (← SynthInstance.quietSince messages)
-      cacheResult cacheKey kind abstResult? result?
+      cacheResult cacheKey kind abstResult? result? (← answerOfItsType kind type result?)
       -- What the search keeps for later searches is not charged (`keepOutcome`).
       withoutHeartbeatsNoThrow do
         -- The declarations the answer was checked under, for later hits (`applyCachedAbstractResult?`, B712).
