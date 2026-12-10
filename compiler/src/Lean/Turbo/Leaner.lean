@@ -867,6 +867,7 @@ Usage:
   leaner build [ARGS]     build a Lake project, sharing imports between files
   leaner doctor           check the toolchain, PATH, Lake project and engine setup
   leaner version
+  leaner help             print this summary, as --help or -h after a command does
 
 Options of check, serve, tactics and snapshot:
   --jobs N                proofs checked at a time (default: the number of hardware threads; check, serve)
@@ -943,6 +944,9 @@ refused: it was read and then left unused, so that `leaner tactics --deadline-ms
 `--timeout`, and `leaner serve --isolate-tactics` as without it, without a word (B576). So are options it takes but
 not together (`conflict`). -/
 def withSettings (command : String) (args : List String) (run : Settings → IO UInt32) : IO UInt32 := do
+  -- Asked for the usage, as `leaner help` is, not given an option it does not know (B703). Not an option's value.
+  if (givenOptions args).any (fun flag => flag == "--help" || flag == "-h") then
+    IO.println help; return 0
   match parseSettings args {} with
   | .ok s =>
     match (givenOptions args).find? (!(optionsOf command).contains ·) with
@@ -974,6 +978,7 @@ def main (args : List String) : IO UInt32 := do
   | "tactics" :: rest => withSettings "tactics" rest fun s => noInputs "tactics" s (tactics s)
   | "snapshot" :: rest => withSettings "snapshot" rest snapshot
   | "doctor" :: [] => doctor
+  | ["doctor", "--help"] | ["doctor", "-h"] | ["version", "--help"] | ["version", "-h"] => do IO.println help; return 0
   | "doctor" :: other :: _ => unexpected "doctor" other
   | "build" :: rest => do passThrough ((← binDir) / "lake").toString ("build" :: rest).toArray
   | ["version"] | ["--version"] => do IO.println s!"Leaner {version} (Lean {Lean.versionString})"; return 0

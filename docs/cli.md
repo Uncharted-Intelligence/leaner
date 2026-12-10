@@ -8,7 +8,7 @@ leaner snapshot FILE      save a header snapshot of --imports for fast startup
 leaner build [ARGS]       build a Lake project, sharing loaded imports between its files
 leaner doctor             check the toolchain, PATH, Lake project and engine setup
 leaner version            print Leaner's version and the Lean version it is
-leaner help               print a summary of the commands and options
+leaner help               print a summary of the commands and options, as --help after a command does
 ```
 
 ## `leaner check`

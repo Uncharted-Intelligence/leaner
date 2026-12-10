@@ -2007,6 +2007,15 @@ class LeanerCommands(unittest.TestCase):
         self.assertTrue(leaner("version").stdout.startswith("Leaner "))
         self.assertIn("leaner check FILE...", leaner("help").stdout)
 
+    def test_help_after_a_command_prints_the_usage(self):
+        # `leaner check --help` was refused as an unknown option, with exit status 2, a usage error's (B703).
+        for args in (("check", "--help"), ("check", "-h"), ("check", "--jobs", "2", "--help"), ("serve", "--help"),
+                     ("tactics", "-h"), ("snapshot", "--help"), ("doctor", "--help"), ("version", "-h")):
+            done = leaner(*args)
+            self.assertEqual(done.returncode, 0, (args, done.stderr))
+            self.assertIn("leaner check FILE...", done.stdout, args)
+            self.assertEqual(done.stderr, "", args)
+
     def test_serve_answers_a_request(self):
         request = dict(id="a", target="t", statement="1 + 1 = 2", cmd="theorem t : 1 + 1 = 2 := rfl")
         done = leaner("serve", "--imports", "Lean", "--jobs", "1", stdin=json.dumps(request) + "\n")
