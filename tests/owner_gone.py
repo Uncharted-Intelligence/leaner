@@ -179,5 +179,36 @@ class OwnerGone(unittest.TestCase):
             pool.wait()
 
 
+    def test_a_pool_ended_by_a_signal_leaves_no_directory(self):
+        # A run removes the directory it made for its files (B545) when it ends. SIGTERM (a supervisor, `timeout`),
+        # SIGINT (a terminal's Ctrl-C) and SIGHUP ended a pool without that, and each such end left the directory, with
+        # its block helpers' `blocks` inside, in the one given to `--scratch` (or in TMPDIR) (B601). The pool now removes
+        # them, and still ends by the signal. The signals are let through here, though the tests may run with them ignored.
+        def default_signals():
+            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                signal.signal(sig, signal.SIG_DFL)
+
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            with self.subTest(signal=sig.name), tempfile.TemporaryDirectory(prefix="leaner-owner-") as scratch:
+                pool = subprocess.Popen([LEAN, "-j2", "--turbo", "--mode", "pool", "--stream", "--jobs", "1",
+                                         "--block-helpers", "1", "--scratch", scratch, "--imports", "Lean"],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                        text=True, env=ENV, preexec_fn=default_signals)
+                self.addCleanup(pool.kill)
+                self.send(pool, id="a", cmd="theorem t : True := trivial", target="t", statement="True")
+                self.assertTrue(json.loads(pool.stdout.readline())["ok"])
+                workers = self.children(pool.pid)
+                pool.send_signal(sig)
+                self.assertEqual(pool.wait(timeout=30), -sig)
+                pool.stdin.close()
+                pool.stdout.close()
+                for _ in range(100):
+                    if not running(workers):
+                        break
+                    time.sleep(0.1)
+                self.assertEqual(running(workers), [])
+                self.assertEqual([str(p.relative_to(scratch)) for p in Path(scratch).rglob("*")], [])
+
+
 if __name__ == "__main__":
     unittest.main()

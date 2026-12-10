@@ -11,6 +11,7 @@ LEAN_EXPORT lean_obj_res lean_turbo_isolated_fork(uint32_t drain_secs, lean_obj_
 LEAN_EXPORT lean_obj_res lean_turbo_fork(lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
 LEAN_EXPORT lean_obj_res lean_turbo_owner_pipe(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box_uint32(0xFFFFFFFFu)); }
 LEAN_EXPORT lean_obj_res lean_turbo_end_with(uint32_t end, lean_obj_arg w) { (void)end; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
+LEAN_EXPORT lean_obj_res lean_turbo_own_dir(b_lean_obj_arg dir, lean_obj_arg w) { (void)dir; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_wait_any(lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
 LEAN_EXPORT lean_obj_res lean_turbo_try_wait_any(lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
 LEAN_EXPORT lean_obj_res lean_turbo_kick_fifo(b_lean_obj_arg path, lean_obj_arg w) { (void)path; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
@@ -99,6 +100,7 @@ LEAN_EXPORT uint8_t lean_turbo_is_single_threaded(void) { return 0; }
 #include <sys/prctl.h>
 #endif
 #include <sys/stat.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <errno.h>
@@ -329,6 +331,95 @@ LEAN_EXPORT lean_obj_res lean_turbo_end_with(uint32_t end, lean_obj_arg w) {
   pthread_sigmask(SIG_SETMASK, &all, &before);
   if (pthread_create(&watcher, NULL, lean_turbo_watch_owner, (void *)(intptr_t)end) == 0) pthread_detach(watcher);
   pthread_sigmask(SIG_SETMASK, &before, NULL);
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* The directory a run made for its own files (B545), which it removes when it ends. A signal that ended it -- SIGTERM
+   from a supervisor or `timeout`, SIGINT from a terminal, SIGHUP -- skipped that, and each such run left the directory
+   behind, with its workers' fifos and its block helpers' directory inside (B601). The handler only wakes a thread of
+   the run's own, which removes the directory outside the handler, where the calls that walk a directory may be made,
+   and then ends the process by the signal, as before. A forked process inherits the handler, not the thread, and is
+   ended by the signal alone; a signal ignored, or handled, when the run began is left so. */
+static char g_turbo_dir[4096];
+static pid_t g_turbo_dir_owner = 0;
+static int g_turbo_ended[2] = {-1, -1};
+
+static void lean_turbo_end_by_signal(int sig) {
+  if (getpid() == g_turbo_dir_owner) {
+    int saved = errno;
+    unsigned char byte = (unsigned char)sig;
+    bool woken = write(g_turbo_ended[1], &byte, 1) == 1;
+    errno = saved;
+    if (woken) return;
+  }
+  signal(sig, SIG_DFL);
+  raise(sig);
+}
+
+/* Removes `path` and what it holds, a few levels deep at most; a link is removed, never followed. */
+static void lean_turbo_remove_tree(const char *path, int depth) {
+  DIR *dir = opendir(path);
+  if (dir != NULL) {
+    struct dirent *entry;
+    char child[4096];
+    while ((entry = readdir(dir)) != NULL) {
+      if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
+      int n = snprintf(child, sizeof(child), "%s/%s", path, entry->d_name);
+      if (n < 0 || (size_t)n >= sizeof(child)) continue;
+      if (unlink(child) != 0 && depth < 4) lean_turbo_remove_tree(child, depth + 1);
+    }
+    closedir(dir);
+  }
+  (void)rmdir(path);
+}
+
+static void *lean_turbo_clean_at_end(void *unused) {
+  (void)unused;
+  unsigned char byte;
+  ssize_t n;
+  do n = read(g_turbo_ended[0], &byte, 1); while (n < 0 && errno == EINTR);
+  if (n != 1) return NULL;
+  lean_turbo_remove_tree(g_turbo_dir, 0);
+  int sig = byte;
+  sigset_t only;
+  sigemptyset(&only);
+  sigaddset(&only, sig);
+  signal(sig, SIG_DFL);
+  pthread_sigmask(SIG_UNBLOCK, &only, NULL);
+  raise(sig);
+  _exit(128 + sig);
+}
+
+LEAN_EXPORT lean_obj_res lean_turbo_own_dir(b_lean_obj_arg dir, lean_obj_arg w) {
+  (void)w;
+  static const int ends[] = {SIGTERM, SIGINT, SIGHUP};
+  const char *path = lean_string_cstr(dir);
+  size_t n = strlen(path);
+  if (g_turbo_dir_owner != 0 || n + 1 > sizeof(g_turbo_dir) || pipe(g_turbo_ended) != 0)
+    return lean_io_result_mk_ok(lean_box(0));
+  fcntl(g_turbo_ended[0], F_SETFD, FD_CLOEXEC);
+  fcntl(g_turbo_ended[1], F_SETFD, FD_CLOEXEC);
+  memcpy(g_turbo_dir, path, n + 1);
+  pthread_t cleaner;
+  sigset_t all, before;
+  sigfillset(&all);
+  pthread_sigmask(SIG_SETMASK, &all, &before);
+  bool started = pthread_create(&cleaner, NULL, lean_turbo_clean_at_end, NULL) == 0;
+  pthread_sigmask(SIG_SETMASK, &before, NULL);
+  if (!started) return lean_io_result_mk_ok(lean_box(0));
+  pthread_detach(cleaner);
+  g_turbo_dir_owner = getpid();
+  for (size_t i = 0; i < sizeof(ends) / sizeof(ends[0]); i++) {
+    struct sigaction previous, action;
+    if (sigaction(ends[i], NULL, &previous) != 0) continue;
+    if ((previous.sa_flags & SA_SIGINFO) || previous.sa_handler != SIG_DFL) continue;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = lean_turbo_end_by_signal;
+    /* A read the signal comes in waits on, as without the handler, until the thread ends the process. */
+    action.sa_flags = SA_RESTART;
+    sigemptyset(&action.sa_mask);
+    (void)sigaction(ends[i], &action, NULL);
+  }
   return lean_io_result_mk_ok(lean_box(0));
 }
 

@@ -30,6 +30,11 @@ namespace Lean.Turbo.Engine
 of the processes that work for it, and a check that never ends would go on for nobody. -/
 @[extern "lean_turbo_end_with"] opaque endWith (pipe : UInt32) : IO Unit
 
+/-- Takes `dir` for the directory this run made for its own files (B545), removed when the run ends: should SIGTERM,
+SIGINT or SIGHUP end it, the directory and its `blocks` directory are removed first, while they are empty. Each such
+end left them behind (B601). -/
+@[extern "lean_turbo_own_dir"] opaque ownScratchDir (dir : @& String) : IO Unit
+
 /-- Reparent every orphaned descendant to this process (Linux); `false` where that is not possible. -/
 @[extern "lean_turbo_reap_orphans"] opaque reapOrphans : IO Bool
 

@@ -228,7 +228,7 @@ structure Config where
       Off by default, so verification and evaluation keep matching real Lean. -/
   strict   : Bool := false
   /-- Where this process makes the directory of its own that workers' FIFOs (pool), per-request files (fork) and
-      tactic probes go to, removed at exit: empty means the system's temporary directory, where it is made for this
+      tactic probes go to, removed at exit, and when SIGTERM, SIGINT or SIGHUP ends the run (B601): empty means the system's temporary directory, where it is made for this
       user alone; with `--scratch DIR`, it is made inside DIR. DIR itself was the process's directory before, and
       processes given the same DIR replaced each other's FIFOs `w<i>.req` and `w<i>.res`: two pools starting together
       cross-wired their workers, each receiving verdicts the other's workers computed, under the other's imports and
@@ -2541,6 +2541,7 @@ def main (args : List String) : IO UInt32 := do
       -- this user alone, under a name nobody can guess: a fixed directory in `/tmp` belongs to whoever ran first on
       -- the host, and the next user cannot write there. With `--scratch DIR` it is made inside DIR (B545).
       let scratch ← if cfg0.scratch.isEmpty then toString <$> IO.FS.createTempDir else privateDirIn cfg0.scratch
+      ownScratchDir scratch
       let cfg := { cfg0 with scratch, ownScratch := true }
       -- Forked workers leave through `exitNow`, so only this process removes it.
       try runBatch cfg
