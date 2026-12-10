@@ -426,6 +426,10 @@ structure Req where
   cost : Nat := 0
   deriving Inhabited
 
+/-- What the slot of an answered streamed request holds once its text is let go: one value for every slot. An empty
+request made for each answer was kept, all its fields, for the stream's life (B558). -/
+def Req.released : Req := { id := "", cmd := "" }
+
 /-- A streamed `race`: alternatives for one statement checked at once on different workers; the
 first to pass (`ok` without `sorry`) wins, the rest are cancelled, and the client gets one verdict under the
 race's id. -/
@@ -446,6 +450,32 @@ structure RaceGroup where
   checked. When none passes, the race is then undecided too, a timeout, not a conclusive failure (B289). -/
   undecided : Bool := false
   deriving Inhabited
+
+/-- What a race keeps once its verdict is given or it is cancelled: the verdicts of the alternatives still being
+checked change nothing, and a `cancel` of its id has nothing left to stop. One value for all such races, so that a
+stream keeps a slot for each race it was sent, not its alternatives and their verdicts (B558). -/
+def RaceGroup.settled : RaceGroup := { id := "", members := #[], pending := 0, cancelled := true }
+
+/-- The indices of the requests a pool has answered: every index below `low`, and those above it in `above`. A pool
+answers about in the order it is sent requests, so this holds about as many indices as are being checked, where a set
+of every answered index grew with each request of a stream for the pool's life (B558). -/
+structure AnsweredSet where
+  low : Nat := 0
+  above : PersistentHashSet Nat := {}
+
+def AnsweredSet.contains (s : AnsweredSet) (k : Nat) : Bool :=
+  k < s.low || s.above.contains k
+
+/-- `s` with request `k` answered. -/
+def AnsweredSet.insert (s : AnsweredSet) (k : Nat) : AnsweredSet := Id.run do
+  if k < s.low then return s
+  if k != s.low then return { s with above := s.above.insert k }
+  let mut low := k + 1
+  let mut above := s.above
+  while above.contains low do
+    above := above.erase low
+    low := low + 1
+  return { low, above }
 
 /-- A verdict line with its `id` replaced: a representative's verdict reported for a duplicate
 request under the duplicate's own id. -/
@@ -1584,7 +1614,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     let note : String → IO Unit := fun s => do try IO.eprintln s catch _ => pure ()
     -- Answered request indices. Persistent, for the same reason as `reqsRef`: an array held
     -- in a shared reference was copied and re-marked for sharing once per answer.
-    let doneRef ← Lean.Turbo.Engine.Mutex.new ({} : PersistentHashSet Nat)
+    let doneRef ← Lean.Turbo.Engine.Mutex.new ({} : AnsweredSet)
     let outLock ← Lean.Turbo.Engine.Mutex.new ()
     -- Streamed requests cannot be deduplicated up front, so the verdicts of the last
     -- `streamCacheCapacity` distinct streamed requests are kept, and a repeat is answered from
@@ -1615,7 +1645,10 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     -- Races and cancellations (streaming): the groups, each member's group, the ids of groups and
     -- of plain requests, the indices the pool cancelled, those cancelled before a worker took them,
     -- the request each lane's worker is checking, and the worker each lane drives.
-    -- Persistent, as `reqsRef` is: they grow with the requests, in references the lanes share.
+    -- Persistent, as `reqsRef` is: they grow with the requests, in references the lanes share. What they hold of a
+    -- request or a race is let go once it is answered (`emitLine`, `emitRace`), and a race's group becomes
+    -- `RaceGroup.settled`: a stream kept all of it for its life, a few hundred bytes a request and kilobytes a
+    -- race (B558).
     let groupsRef ← Lean.Turbo.Engine.Mutex.new ({} : PersistentArray RaceGroup)
     let raceOf ← IO.mkRef ({} : PersistentHashMap Nat Nat)
     let raceIds ← IO.mkRef ({} : PersistentHashMap String Nat)
@@ -1654,16 +1687,23 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     -- Stop a request: a signal to the worker checking it, or a mark that keeps a queued one from
     -- being taken; one sent to a worker and not yet taken up by its lane's reader is signalled then.
     let cancelRequest : Nat → IO Unit := fun k => do
-      -- One step with the look at the lanes: a reader that takes `k` up after it sees the mark and signals.
-      let lane? ← cancelledRef.atomically (do
-        modify (·.insert k)
-        return (← laneCurrent.get).findIdx? (· == some k) : Lean.Turbo.Engine.AtomicT (PersistentHashSet Nat) IO (Option Nat))
-      match lane? with
-      | some lane =>
+      -- An answered request has nothing to stop: it is marked for nothing, under the lock under which `emitLine` lets
+      -- go of the marks of the requests it answers, or a race's alternatives that were answered before the winner
+      -- were marked for the stream's life (B558).
+      let lane? ← doneRef.atomically (do
+        if (← get).contains k then return none
+        -- One step with the look at the lanes: a reader that takes `k` up after it sees the mark and signals.
+        let lane? ← (cancelledRef.atomically (do
+          modify (·.insert k)
+          return (← laneCurrent.get).findIdx? (· == some k) : Lean.Turbo.Engine.AtomicT (PersistentHashSet Nat) IO (Option Nat))
+          : IO (Option Nat))
+        if lane?.isNone then
+          (droppedRef.atomically (modify (·.insert k) : Lean.Turbo.Engine.AtomicT (PersistentHashSet Nat) IO Unit) : IO Unit)
+        return lane? : Lean.Turbo.Engine.AtomicT AnsweredSet IO (Option Nat))
+      if let some lane := lane? then
         let wi := (← laneWorker.get).getD lane lane
         if let some pid := (← pidsRef.get)[wi]? then
           try signalCancel pid catch e => IO.eprintln s!"[leaner] could not signal worker {wi}: {e}"
-      | none => droppedRef.atomically (modify (·.insert k) : Lean.Turbo.Engine.AtomicT (PersistentHashSet Nat) IO Unit)
     let isDropped : Nat → IO Bool := fun k =>
       droppedRef.atomically (do return (← get).contains k : Lean.Turbo.Engine.AtomicT (PersistentHashSet Nat) IO Bool)
     if streaming then
@@ -1690,9 +1730,10 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
                 let gs ← get
                 let grp := gs.get! g
                 if grp.winner.isSome || grp.cancelled || grp.pending == 0 then return #[]
-                set (gs.set g { grp with cancelled := true })
+                set (gs.set g RaceGroup.settled)
                 return grp.members : Lean.Turbo.Engine.AtomicT (PersistentArray RaceGroup) IO (Array Nat))
               if !members.isEmpty then
+                raceIds.modify fun m => if m.find? id == some g then m.erase id else m
                 say (failJson id "canceled" (canceled := true))
                 for m in members do cancelRequest m
             | none =>
@@ -1776,7 +1817,8 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
             streamHits.modify (· + 1)
             say (withId text r.id)
             doneRef.atomically do modify (·.insert k)
-            reqsRef.modify (·.set k { id := "", cmd := "" })
+            idIndex.modify fun m => if m.find? r.id == some k then m.erase r.id else m
+            reqsRef.modify (·.set k Req.released)
           -- Counted once it has that verdict (`emitLine`): one that a deadline stopped is not kept, and the repeat
           -- is then checked itself (B299).
           | some none => pure ()
@@ -1958,12 +2000,22 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
           for line in lines do h.putStrLn line
           h.flush
         catch e => outputGone e
+      let answered := dups.push k
       doneRef.atomically do
         modify fun d => dups.foldl (·.insert ·) (d.insert k)
+        -- An answered request is not taken, checked or stopped again, and `cancelRequest` marks none: what a
+        -- cancellation marked of these is let go with them (B558).
+        (cancelledRef.atomically (modify fun s => answered.foldl (·.erase ·) s
+          : Lean.Turbo.Engine.AtomicT (PersistentHashSet Nat) IO Unit) : IO Unit)
+        (droppedRef.atomically (modify fun s => answered.foldl (·.erase ·) s
+          : Lean.Turbo.Engine.AtomicT (PersistentHashSet Nat) IO Unit) : IO Unit)
       -- An answered request is not read again, and a stream has no end: its text is let go here, or the
-      -- pool holds every request it was ever sent.
+      -- pool holds every request it was ever sent; so is its id, unless a later request took it (B558).
       if streaming then
-        reqsRef.modify fun reqs => (dups.push k).foldl (·.set · { id := "", cmd := "" }) reqs
+        idIndex.modify fun ids => answered.foldl (fun ids d =>
+          let id := (all.get! d).id
+          if ids.find? id == some d then ids.erase id else ids) ids
+        reqsRef.modify fun reqs => answered.foldl (·.set · Req.released) reqs
     -- A race member's verdict. The first to pass, `ok` without `sorry` (what `leaner check` counts as
     -- correct), is the race's verdict and cancels the rest: a `sorry` is quick and would otherwise beat
     -- every proof that takes longer. When none passes, the verdict is that of the first alternative, in the
@@ -1982,8 +2034,12 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
           | some j => (((j.setObjVal! "id" (.str grp.id)).setObjVal! "alternative" (.num pos)).setObjVal!
               "alternatives" (.num grp.members.size)).compress
           | none => text
+        -- The race's verdict is given now: the alternatives still out change nothing (B558).
+        let settle : Lean.Turbo.Engine.AtomicT (PersistentArray RaceGroup) IO Unit := do
+          set (gs.set g RaceGroup.settled)
+          raceIds.modify fun m => if m.find? grp.id == some g then m.erase grp.id else m
         if passed then
-          set (gs.set g { grp with winner := some k, pending := grp.pending - 1 })
+          settle
           return (some line, grp.members.filter (· != k))
         let grp := { grp with pending := grp.pending - 1,
                               undecided := grp.undecided || flag "timeout" || flag "canceled" || !conclusive }
@@ -1992,8 +2048,10 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
           else
             let error := ((verdict?.bind fun j => (j.getObjValAs? (Array String) "errors").toOption).bind (·[0]?)).getD "failed"
             { grp with failures := grp.failures.push s!"alternative {pos}: {error}" }
-        set (gs.set g grp)
-        if grp.pending != 0 then return (none, #[])
+        if grp.pending != 0 then
+          set (gs.set g grp)
+          return (none, #[])
+        settle
         -- An alternative that passed only with `sorry` gives its verdict, undecided when another alternative was: that
         -- one might have passed (review-c29 D1, B295).
         if let some (_, line) := grp.fallback then
@@ -2071,7 +2129,10 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
       -- A check stopped by a cancellation or a deadline says nothing of the same text sent again.
       let conclusive := checked && !(canceled || flag "timeout")
       match (← raceOf.get).find? k with
-      | some g => emitRace g k text verdict? conclusive
+      | some g =>
+        emitRace g k text verdict? conclusive
+        -- Answered, as each request is, once (B558).
+        raceOf.modify (·.erase k)
       | none => emitLine k text true conclusive
 
     -- The adaptive window's evidence: one answer in eight (by request index)

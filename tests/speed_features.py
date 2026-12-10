@@ -4169,6 +4169,50 @@ class SpeedFeatures(unittest.TestCase):
             grown = megabytes(server) - before
         self.assertLess(grown, 80, f"{grown} MiB more after 120 MB of requests")
 
+    def test_a_streaming_pool_keeps_nothing_of_the_requests_and_races_it_has_answered(self):
+        # The pool kept, for every request it was ever sent, its id and its index among the answered, and for every
+        # race its group, with its alternatives' verdicts, and the cancellations of its alternatives: a stream grew
+        # for its life, by about 250 bytes a request with an id of its own and 3 KB a race (B558). These repeat one
+        # request and two races under new ids, so that the verdicts the stream keeps for repeats do not grow: one race
+        # passes only with `sorry`, the other is won, and its other alternative cancelled or already answered.
+        bad, good = "theorem t : True := by exact False.elim", "theorem t : True := trivial"
+
+        def megabytes(server):
+            listed = subprocess.run(["ps", "-o", "rss=", "-p", str(server.proc.pid)], text=True, capture_output=True)
+            return int(listed.stdout) / 1024
+
+        def stream(server, rows):
+            answers = []
+            for start in range(0, len(rows), 100):
+                chunk = rows[start:start + 100]
+                server.proc.stdin.write("".join(json.dumps(r) + "\n" for r in chunk))
+                server.proc.stdin.flush()
+                answers += [server.receive() for _ in chunk]
+            return answers
+
+        def requests(first, count):
+            return [dict(id=f"r{i}", cmd=good, target="t", statement="True") for i in range(first, first + count)]
+
+        def races(first, count):
+            return [dict(id=f"race{i}", op="race", target="t", statement="True",
+                         alternatives=[bad, "theorem t : True := sorry"] if i % 2 else [bad, good])
+                    for i in range(first, first + count)]
+
+        with Server("--mode", "pool", "--stream", "--spares", "0") as server:
+            self.assertTrue(all(a["ok"] for a in stream(server, requests(0, 20000))))
+            before = megabytes(server)
+            self.assertTrue(all(a["ok"] for a in stream(server, requests(20000, 100000))))
+            requests_grown = megabytes(server) - before
+            answers = stream(server, races(0, 2000))
+            before = megabytes(server)
+            answers += stream(server, races(2000, 10000))
+            races_grown = megabytes(server) - before
+        # Odd races pass only with `sorry`; even ones are won.
+        self.assertEqual({(int(a["id"][4:]) % 2, a["ok"], a["used_sorry"]) for a in answers},
+                         {(1, True, True), (0, True, False)})
+        self.assertTrue(requests_grown < 8 and races_grown < 8,
+                        f"{requests_grown:.1f} MiB more after 100,000 requests, {races_grown:.1f} MiB after 10,000 races")
+
     def test_single_threaded_workers_run_tasks_inline(self):
         """Forked workers run single-threaded: tasks and promises resolve inline, verdicts unchanged."""
         tasks = ("theorem proof : True := by\n  run_tac do\n"
