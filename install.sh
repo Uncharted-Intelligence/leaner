@@ -9,8 +9,11 @@
 # Settings, all optional:
 #   LEANER_HOME       where to install (default ~/.leaner)
 #   LEANER_VERSION    a release tag, such as leaner-YYYY-MM-DD-<sha> (default: the newest)
-#   LEANER_TOOLCHAIN  a Lean version (e.g. v4.35.0) or "all" (default: all)
-#   LEANER_ARCHIVE    a release archive already on disk, installed instead of downloading
+#   LEANER_TOOLCHAIN  a Lean version (e.g. v4.35.0) or "all" (default: all); the installed `leaner` reads it too,
+#                     as the version to run, and ignores "all"
+#   LEANER_ARCHIVE    a release archive already on disk, installed instead of downloading; checked against the
+#                     SHA256SUMS beside it when that file lists it
+# The archives are downloaded and unpacked in a folder inside LEANER_HOME, not in TMPDIR.
 #   LEANER_REPO       GitHub repository slug (default Uncharted-Intelligence/leaner)
 #   GITHUB_TOKEN      a token for the GitHub API, if its rate limit is in the way
 set -eu
@@ -216,12 +219,25 @@ extract_manifest_version() {
   fi
 }
 
+# This machine's processor as `uname -m` names it, except under Rosetta: a shell built for Intel processors on
+# Apple silicon is told x86_64, and the arm64 release is the one that runs there (B686).
+machine() {
+  _m=$(uname -m)
+  if [ "$_m" = x86_64 ] && [ "$(uname -s)" = Darwin ] &&
+     [ "$(sysctl -in sysctl.proc_translated 2>/dev/null || :)" = 1 ]; then
+    _m=arm64
+  fi
+  printf '%s\n' "$_m"
+}
+
 platform() {
-  case "$(uname -s)-$(uname -m)" in
+  _sys=$(uname -s)
+  _mach=$(machine)
+  case "$_sys-$_mach" in
     Linux-x86_64) echo linux-x86_64 ;;
     Linux-aarch64 | Linux-arm64) echo linux-aarch64 ;;
     Darwin-arm64) echo darwin-arm64 ;;
-    *) fail "no release is built for $(uname -s) on $(uname -m); build it from source: https://github.com/$repo/blob/main/docs/building.md" ;;
+    *) fail "no release is built for $_sys on $_mach; build it from source: https://github.com/$repo/blob/main/docs/building.md" ;;
   esac
 }
 
@@ -298,6 +314,15 @@ download_release_archives() {  # download_release_archives TAG PLATFORM WANT_VER
   done < "$work/assets.list"
 }
 
+# A local archive is checked against the SHA256SUMS beside it, as a downloaded one is, when that file lists it (B686).
+check_archive_digest() {  # check_archive_digest ARCHIVE
+  _sums="$(dirname "$1")/SHA256SUMS"
+  [ -f "$_sums" ] || return 0
+  _want=$(awk -v f="${1##*/}" '$2 == f || $2 == "*" f {print $1; exit}' "$_sums")
+  [ -n "$_want" ] || return 0
+  [ "$(sha256 "$1")" = "$_want" ] || fail "${1##*/} does not match its digest in $_sums"
+}
+
 missing_libraries() {
   case "$(uname -s)" in
     Darwin)
@@ -333,11 +358,19 @@ check_platform() {  # check_platform MANIFEST ARCHIVE
   _mf_mach=$(printf '%s' "$_mf_flat" | sed -n 's/.*"machine"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
   [ -n "$_mf_sys" ] && [ -n "$_mf_mach" ] || return 0
   _here_sys=$(uname -s)
-  _here_mach=$(uname -m)
+  _here_mach=$(machine)
   case $_mf_mach in aarch64) _mf_mach=arm64 ;; esac
   case $_here_mach in aarch64) _here_mach=arm64 ;; esac
   [ "$_mf_sys" = "$_here_sys" ] && [ "$_mf_mach" = "$_here_mach" ] ||
     fail "$2 holds a toolchain for $_mf_sys on $_mf_mach, and this machine is $_here_sys on $_here_mach"
+}
+
+# The revision of a dispatcher script: the number on its `# leaner-dispatch revision N` line, 0 without one, as
+# before revisions were numbered. A release's dispatcher replaces the installed one only if it is not older, so that
+# installing an older release's toolchain keeps a newer dispatcher (B686).
+dispatch_revision() {
+  _rev=$(sed -n 's/^# leaner-dispatch revision \([0-9][0-9]*\)$/\1/p' "$1" 2>/dev/null | head -n 1)
+  printf '%s\n' "${_rev:-0}"
 }
 
 # The PATH line to print, with the folder quoted for the shell (B685).
@@ -355,24 +388,46 @@ main() {
     fi
   fi
 
-  work=$(mktemp -d)
-  lock=''
-  trap 'rm -rf "$work"; if [ -n "$lock" ]; then rmdir "$lock" 2>/dev/null || :; fi' EXIT
-  # dash and zsh run the EXIT trap on a signal only through `exit` (B685).
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
-  trap 'exit 129' HUP
-
   if [ -n "${LEANER_ARCHIVE:-}" ]; then
     [ -f "$LEANER_ARCHIVE" ] || fail "archive not found: $LEANER_ARCHIVE"
     case $LEANER_ARCHIVE in
       *"$_nl"*) fail "LEANER_ARCHIVE names a file whose path holds a line break; rename or move the file" ;;
     esac
-    printf '%s\n' "$LEANER_ARCHIVE" > "$work/archives.list"
   else
     plat=$(platform)
+  fi
+
+  work=''
+  lock=''
+  trap 'if [ -n "$work" ]; then rm -rf "$work"; fi; if [ -n "$lock" ]; then rmdir "$lock" 2>/dev/null || :; fi' EXIT
+  # dash and zsh run the EXIT trap on a signal only through `exit` (B685).
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+
+  mkdir -p "$home" || fail "cannot create $home"
+  # One install at a time: two moved one toolchain into the other (B683).
+  if ! mkdir "$home/.install.lock" 2>/dev/null; then
+    fail "another installation into $home is running; if none is, remove $home/.install.lock"
+  fi
+  lock="$home/.install.lock"
+  # The archives are downloaded and unpacked inside the installation, on the file system they are moved to, and not
+  # in TMPDIR, which is often a small tmpfs that every toolchain at once did not fit in (B686). What an
+  # interrupted installation left is removed first: the lock says that no other runs.
+  for _stale in "$home"/.install.work.*; do
+    if [ -e "$_stale" ] || [ -L "$_stale" ]; then rm -rf "$_stale"; fi
+  done
+  work=$(mktemp -d "$home/.install.work.XXXXXX") || fail "cannot create a folder in $home"
+
+  if [ -n "${LEANER_ARCHIVE:-}" ]; then
+    check_archive_digest "$LEANER_ARCHIVE"
+    printf '%s\n' "$LEANER_ARCHIVE" > "$work/archives.list"
+  else
     tag=$(release_tag)
     [ -n "$tag" ] || fail "GitHub named no release"
+    if [ -n "$want_ver" ]; then
+      say "Installing Lean $want_ver only, as LEANER_TOOLCHAIN says; without it, every version of the release."
+    fi
     download_release_archives "$tag" "$plat" "$want_ver"
   fi
 
@@ -386,7 +441,8 @@ main() {
     idx=$((idx + 1))
     unpack="$work/unpack/$idx"
     mkdir -p "$unpack"
-    tar -xzf "$arc" -C "$unpack"
+    # The files are this user's, whoever made the archive, also when root installs (B686).
+    tar -xzf "$arc" --no-same-owner -C "$unpack"
     not_link "$unpack/leaner" || fail "the archive's leaner folder is a symbolic link"
     not_link "$unpack/leaner/manifest.json" || fail "the archive's leaner/manifest.json is a symbolic link"
     extract_manifest_version "$unpack/leaner/manifest.json"
@@ -425,13 +481,6 @@ main() {
     done < "$work/staged.list"
   fi
 
-  mkdir -p "$home"
-  # One install at a time: two moved one toolchain into the other (B683).
-  lock="$home/.install.lock"
-  if ! mkdir "$lock" 2>/dev/null; then
-    lock=''
-    fail "another installation into $home is running; if none is, remove $home/.install.lock"
-  fi
   # A `current` that is not a link is not the installer's, unless it holds a toolchain, as an old installer's did:
   # it was deleted with whatever it held (B684).
   if [ -e "$home/current" ] && [ ! -L "$home/current" ]; then
@@ -479,10 +528,16 @@ main() {
 
   ln -sfn "toolchains/$cur_ver" "$home/current"
 
-  tmp_disp="$home/bin/.leaner.tmp.$$"
-  cp "$home/toolchains/$best_ver/share/leaner/leaner-dispatch" "$tmp_disp"
-  chmod 0755 "$tmp_disp"
-  mv -f "$tmp_disp" "$home/bin/leaner"
+  new_disp="$home/toolchains/$best_ver/share/leaner/leaner-dispatch"
+  if [ -f "$home/bin/leaner" ] && [ ! -L "$home/bin/leaner" ] &&
+     [ "$(dispatch_revision "$new_disp")" -lt "$(dispatch_revision "$home/bin/leaner")" ]; then
+    say "Kept $home/bin/leaner, which is newer than this release's"
+  else
+    tmp_disp="$home/bin/.leaner.tmp.$$"
+    cp "$new_disp" "$tmp_disp"
+    chmod 0755 "$tmp_disp"
+    mv -f "$tmp_disp" "$home/bin/leaner"
+  fi
 
   if [ -n "$need" ]; then
     say "Leaner needs system libraries that are missing. Install them with:" "  $need"

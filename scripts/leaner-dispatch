@@ -1,6 +1,8 @@
 #!/bin/sh
 # SPDX-License-Identifier: Apache-2.0
 # Elan-style multi-version dispatcher for Leaner (>= v4.33.0).
+# leaner-dispatch revision 1
+# (install.sh replaces an installed dispatcher only with one whose revision is not lower: raise it with every change.)
 set -eu
 
 if [ -n "${ZSH_VERSION:-}" ]; then
@@ -285,7 +287,8 @@ case ${1-} in
 esac
 
 # 2. $LEANER_TOOLCHAIN if non-empty
-if [ -z "$target" ] && [ -n "${LEANER_TOOLCHAIN:-}" ]; then
+#    ("all", which tells install.sh to install every version, is not a version to run: B686)
+if [ -z "$target" ] && [ -n "${LEANER_TOOLCHAIN:-}" ] && [ "$LEANER_TOOLCHAIN" != all ]; then
   resolve_explicit_version "$LEANER_TOOLCHAIN" '$LEANER_TOOLCHAIN'
   target=$_resolved_target
 fi

@@ -179,6 +179,7 @@ def make_mock_archive(
     corrupt_sha: bool = False,
     leaner_runs: bool = True,
     dispatch_link_to: Path | None = None,
+    dispatch_text: str | None = None,
 ) -> dict[str, str | Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     archive_name = f"leaner-{version}.tar.gz"
@@ -220,6 +221,9 @@ def make_mock_archive(
             disp.parent.mkdir(parents=True, exist_ok=True)
             if dispatch_link_to is not None:
                 disp.symlink_to(dispatch_link_to)
+            elif dispatch_text is not None:
+                disp.write_text(dispatch_text, encoding="utf-8")
+                disp.chmod(0o755)
             else:
                 shutil.copy2(DISPATCH_SH, disp)
                 disp.chmod(0o755)
@@ -395,6 +399,24 @@ class PackageShTests(unittest.TestCase):
                     disp_info = tf.getmember("leaner/share/leaner/leaner-dispatch")
                     self.assertTrue(disp_info.mode & 0o111)
                     self.assertEqual(tf.extractfile(disp_info).read(), dispatch_bytes)
+
+    def test_the_archives_files_are_roots_not_the_builders(self) -> None:
+        # The archive kept the builder's user and group, and tar run as root restores them: the builder's user id
+        # owned a toolchain that root installed (B686).
+        stage = make_mock_stage(
+            self.root / "stage",
+            f"Lean (version 4.35.0, arm64-apple-darwin25.6.0, commit {'a'*40}, Release)",
+            reported_leaner_ver="v4.35.0",
+        )
+        out = self.root / "out"
+        proc = self._run_pkg(str(out), env_extra={"LEANER_STAGE": str(stage)})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        with tarfile.open(out / "leaner-v4.35.0.tar.gz", "r:gz") as tf:
+            owners = {(m.uid, m.gid, m.uname, m.gname) for m in tf.getmembers()}
+        self.assertTrue(
+            all(uid == 0 and gid == 0 and uname in ("", "root") and gname in ("", "root") for uid, gid, uname, gname in owners),
+            owners,
+        )
 
     def test_overwrites_stale_archive_json_cleanly(self) -> None:
         out = self.root / "shared_out"
@@ -989,6 +1011,120 @@ class InstallShTests(unittest.TestCase):
         self.assertTrue(calls)
         self.assertFalse([c for c in calls if any("SECRETVALUE" in a for a in c)], calls)
         self.assertTrue([c for c in calls if any(a.startswith("@") for a in c) and any("api.github.com" in a for a in c)], calls)
+
+    def _release_assets(self, tag: str, plat: str, versions: tuple[str, ...] = ("v4.35.0",)) -> Path:
+        assets = self.root / f"assets_{plat}"
+        assets.mkdir()
+        lines = []
+        for ver in versions:
+            info = make_mock_archive(self.root / f"raw_{plat}_{ver}", ver, plat)
+            dest = assets / f"{tag}-{ver}-{plat}.tar.gz"
+            shutil.copy2(info["archive_path"], dest)
+            lines.append(f"{info['sha256']}  {dest.name}")
+        (assets / "SHA256SUMS").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return assets
+
+    def test_under_rosetta_the_apple_silicon_release_is_installed(self) -> None:
+        # A shell built for Intel processors on Apple silicon is told x86_64 by `uname -m`: the installer found no
+        # release for the machine, and refused the arm64 archive given to it (B686).
+        tag = "leaner-2026-11-29-1234567"
+        assets = self._release_assets(tag, "darwin-arm64")
+        stub_bin = self.root / "stub_bin"
+        install_linux_stubs(stub_bin, sys_name="Darwin", mach="x86_64")
+        install_stub_curl(stub_bin, assets, tag)
+        sysctl = stub_bin / "sysctl"
+        sysctl.write_text("#!/bin/sh\n[ \"$*\" = '-in sysctl.proc_translated' ] && echo 1\nexit 0\n", encoding="utf-8")
+        sysctl.chmod(0o755)
+        home = self.root / "home"
+        proc = self._run_install(home, stub_bin)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertTrue((home / "toolchains" / "v4.35.0" / "bin" / "leaner").is_file())
+        arc = make_mock_archive(self.root / "arc", "v4.35.0", "darwin-arm64")
+        proc = self._run_install(self.root / "home2", stub_bin, {"LEANER_ARCHIVE": str(arc["archive_path"])})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        # An Intel Mac, without Rosetta, is still refused.
+        sysctl.write_text("#!/bin/sh\n[ \"$*\" = '-in sysctl.proc_translated' ] && echo 0\nexit 0\n", encoding="utf-8")
+        proc = self._run_install(self.root / "home3", stub_bin)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("no release is built for Darwin on x86_64", proc.stderr)
+
+    def test_a_local_archive_is_checked_against_the_sha256sums_beside_it(self) -> None:
+        # A downloaded archive was checked against SHA256SUMS, and one on disk never was, with the file beside it
+        # (B686).
+        stub_bin = self.root / "stub_bin"
+        install_linux_stubs(stub_bin)
+        arc = make_mock_archive(self.root / "arc", "v4.35.0")
+        path = Path(arc["archive_path"])
+        sums = path.parent / "SHA256SUMS"
+        sums.write_text(f"{'0' * 64}  {path.name}\n", encoding="utf-8")
+        home = self.root / "home"
+        proc = self._run_install(home, stub_bin, {"LEANER_ARCHIVE": str(path)})
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("does not match its digest", proc.stderr)
+        self.assertFalse((home / "toolchains").exists())
+        sums.write_text(f"{arc['sha256']}  {path.name}\n", encoding="utf-8")
+        proc = self._run_install(home, stub_bin, {"LEANER_ARCHIVE": str(path)})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_leaner_toolchain_all_is_the_installers_setting(self) -> None:
+        # `LEANER_TOOLCHAIN=all` asks the installer for every version, and the dispatcher, which reads the same
+        # variable as the version to run, failed with it: "malformed Lean toolchain 'all'" (B686). A pinned version
+        # installed only that one, and said nothing.
+        tag = "leaner-2026-11-29-1234567"
+        assets = self._release_assets(tag, "linux-x86_64", ("v4.34.0", "v4.35.0"))
+        stub_bin = self.root / "stub_bin"
+        install_linux_stubs(stub_bin)
+        install_stub_curl(stub_bin, assets, tag)
+        home = self.root / "home"
+        proc = self._run_install(home, stub_bin, {"LEANER_TOOLCHAIN": "all"})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        run = subprocess.run(
+            [str(home / "bin" / "leaner"), "version"],
+            env={"PATH": "/usr/bin:/bin", "HOME": str(self.root / "user_home"), "LEANER_HOME": str(home),
+                 "LEANER_TOOLCHAIN": "all"},
+            cwd=self.root,
+            text=True,
+            capture_output=True,
+            timeout=60,
+        )
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("v4.35.0", run.stdout)
+        proc = self._run_install(self.root / "home_one", stub_bin, {"LEANER_TOOLCHAIN": "v4.34.0"})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("Installing Lean v4.34.0 only", proc.stdout)
+
+    def test_an_older_releases_dispatcher_does_not_replace_a_newer_one(self) -> None:
+        # Installing an older release's toolchain installed its dispatcher too, over a newer one (B686).
+        base = re.sub(r"(?m)^# leaner-dispatch revision \d+\n", "", DISPATCH_SH.read_text(encoding="utf-8"))
+        first, rest = base.split("\n", 1)
+        newer_text = f"{first}\n# leaner-dispatch revision 7\n{rest}"
+        newest_text = f"{first}\n# leaner-dispatch revision 8\n{rest}"
+        stub_bin = self.root / "stub_bin"
+        install_linux_stubs(stub_bin)
+        home = self.root / "home"
+        self._install_ok(home, stub_bin, "v4.35.0", dispatch_text=newer_text)
+        self.assertEqual((home / "bin" / "leaner").read_text(encoding="utf-8"), newer_text)
+        # A release from before revisions were numbered.
+        self._install_ok(home, stub_bin, "v4.34.0", dispatch_text=base)
+        self.assertEqual((home / "bin" / "leaner").read_text(encoding="utf-8"), newer_text)
+        self._install_ok(home, stub_bin, "v4.33.0", dispatch_text=newest_text)
+        self.assertEqual((home / "bin" / "leaner").read_text(encoding="utf-8"), newest_text)
+
+    def test_the_archives_are_unpacked_in_the_installation_not_in_tmpdir(self) -> None:
+        # Every archive was downloaded and unpacked in TMPDIR, often a small tmpfs, all at once, then copied across
+        # file systems (B686).
+        stub_bin = self.root / "stub_bin"
+        install_linux_stubs(stub_bin)
+        home = self.root / "home"
+        stale = home / ".install.work.abc123"
+        (stale / "unpack").mkdir(parents=True)
+        arc = make_mock_archive(self.root / "arc", "v4.35.0")
+        proc = self._run_install(
+            home, stub_bin, {"LEANER_ARCHIVE": str(arc["archive_path"]), "TMPDIR": str(self.root / "no-such-folder")}
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertTrue((home / "toolchains" / "v4.35.0" / "bin" / "leaner").is_file())
+        self.assertEqual(sorted(p.name for p in home.iterdir() if p.name.startswith(".")), [])
 
     def test_check_sh_install_with_relative_archive_and_usage(self) -> None:
         arc = make_mock_archive(self.root / "rel_dir", "v4.34.0", "host")

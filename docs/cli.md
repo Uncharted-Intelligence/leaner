@@ -298,7 +298,8 @@ chooses the version in this order:
 
 1. A leading `+<version>` argument, stripped before forwarding the command (for
    example `leaner +v4.34.0 check ...`).
-2. `$LEANER_TOOLCHAIN`, if set and non-empty.
+2. `$LEANER_TOOLCHAIN`, if set, non-empty and not `all` (which tells
+   `install.sh` to install every version).
 3. The nearest `lean-toolchain` file found by walking upward from the current
    directory.
 4. `$LEANER_HOME/current/bin/leaner`, or otherwise the highest installed
