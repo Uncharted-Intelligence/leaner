@@ -438,6 +438,11 @@ def test_sorry_is_reported_and_refused_under_strict() -> None:
         cheat = server.apply(server.init("theorem lt_py_false2 : 2 + 2 = 5 := by"), "sorry")
         assert cheat.done, "sorry does leave no goals"
         assert cheat.used_sorry and "sorryAx" in cheat.axioms
+        # Reported `proved`, as Lean compiles it with a warning, and not a proof a search counts (B583).
+        assert cheat.proved and not cheat.is_complete
+        assert cheat.rejection == "no goals left, but the proof depends on sorryAx"
+        step = server.try_apply(server.init("theorem lt_py_false3 : 2 + 2 = 5 := by"), "sorry")
+        assert step.out_of_goals and not step.closed_the_proof
 
         real = server.apply(server.init("theorem lt_py_real (n : Nat) : n + 0 = n := by"), "simp")
         assert real.proved and real.bad_axioms == ()
@@ -475,8 +480,12 @@ def test_an_axiom_a_step_declares_is_reported_and_refused_under_strict() -> None
     with TacticServer(heartbeats=400_000, timeout_s=60) as server:
         cheat = server.apply(server.init("theorem lt_py_false4 : 2 + 2 = 5 := by"), by_axiom)
         assert cheat.proved and not cheat.used_sorry and cheat.declared_axiom
+        assert cheat.rejection == "no goals left, but the proof rests on an axiom that it declared"
+        step = server.apply_many(server.init("theorem lt_py_false5 : 2 + 2 = 5 := by"),
+                                 [by_axiom.replace("lt_py_ax", "lt_py_ax5")])[0]
+        assert step.is_complete and not step.closed_the_proof, "a search must not count it (B583)"
         real = server.apply(server.init("theorem lt_py_real2 (n : Nat) : n + 0 = n := by"), "simp")
-        assert real.proved and not real.declared_axiom
+        assert real.proved and not real.declared_axiom and real.rejection is None
 
 
 @needs_real

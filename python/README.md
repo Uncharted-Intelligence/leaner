@@ -153,7 +153,9 @@ passed Lean's kernel. Neither excludes `sorry`, which closes every goal, nor an
 axiom that the proof declared itself (`declared_axiom`; a step's `run_tac` can
 declare one): count a step as a proof when `proved` is true and neither
 `used_sorry` nor `declared_axiom` is, or open the server with `strict=True`,
-which refuses both.
+which refuses both. `closed_the_proof`, which the example above reads, counts
+a step by this rule (a step's `is_complete`, as a verdict's, does not look at
+`declared_axiom`).
 
 `TacticServerPool` shares a few server processes among many searches, and
 `leaner.aio` has `AsyncTacticServer` and `AsyncTacticServerPool` for asyncio.

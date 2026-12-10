@@ -114,8 +114,22 @@ def main():
     with TacticServer(**common) as server:
         state = server.init("theorem clientState : True := by")
         steps = server.apply_many(state, ["trivial", "trivial", "sorry"])
-        assert [s.closed_the_proof for s in steps] == [True, True, True]
-        assert steps[-1].state.used_sorry
+        # Without `strict` the server reports a proof by `sorry` as `proved`, with `used_sorry`, as Lean compiles it
+        # with a warning; it does not close the proof for a search (B583).
+        assert [s.closed_the_proof for s in steps] == [True, True, False]
+        assert steps[-1].state.proved and steps[-1].state.used_sorry
+        assert steps[-1].state.rejection == "no goals left, but the proof depends on sorryAx"
+    # A step can declare its goal as an axiom and close the goal with it, which Lean accepts: `proved`, with
+    # `declared_axiom`. It does not close the proof for a search either, though the statement is false (B583).
+    by_axiom = ("run_tac do\n  let g ← Lean.Elab.Tactic.getMainGoal\n"
+                "  let ty ← Lean.instantiateMVars (← g.getType)\n"
+                "  Lean.addDecl (.axiomDecl { name := `clientAx, levelParams := [], type := ty, isUnsafe := false })\n"
+                "  g.assign (Lean.mkConst `clientAx)")
+    with TacticServer(**dict(common, imports="Lean")) as server:
+        step = server.apply_many(server.init("theorem clientFalse : 2 + 2 = 5 := by"), [by_axiom])[0]
+        assert step.state.proved and step.state.declared_axiom and not step.state.used_sorry
+        assert not step.closed_the_proof
+        assert step.state.rejection == "no goals left, but the proof rests on an axiom that it declared"
     # By default a stub is reported as using sorry; only `strict=True` refuses it.
     stub = dict(row, cmd="theorem clientProof : True := by sorry")
     assert BatchChecker(**common, jobs=1, spares=0).check([stub])[0].used_sorry
@@ -143,8 +157,8 @@ def main():
         async with AsyncTacticServer(**common) as server:
             state = await server.init("theorem asyncState : True := by")
             steps = await server.apply_many(state, ["trivial", "sorry"])
-            assert [s.closed_the_proof for s in steps] == [True, True]
-            assert steps[-1].state.used_sorry
+            assert [s.closed_the_proof for s in steps] == [True, False]
+            assert steps[-1].state.proved and steps[-1].state.used_sorry
         async with AsyncTacticServer(**common, strict=True) as server:
             state = await server.init("theorem asyncState : True := by")
             assert (await server.try_apply(state, "sorry")).policy == "unsound"

@@ -52,7 +52,7 @@ def die(message: str) -> None:
 
 def parse_args(argv: list[str]) -> dict[str, object]:
     opts: dict[str, object] = {"mode": "pool", "mem_mb": 0, "isolate_tactics": False,
-                               "stream": False}
+                               "stream": False, "strict": False}
     value_flags = {
         "--imports", "--jobs", "--mem-mb", "--timeout", "--scratch", "--spares",
         "--window", "--export-terms", "--heartbeats", "--mode", "--export-delta", "--delta-base-id", "--export-statements",
@@ -69,6 +69,10 @@ def parse_args(argv: list[str]) -> dict[str, object]:
             continue
         if a == "--isolate-tactics":
             opts["isolate_tactics"] = True
+            i += 1
+            continue
+        if a == "--strict":
+            opts["strict"] = True
             i += 1
             continue
         if a in value_flags:
@@ -164,7 +168,7 @@ def run_batch(stream: bool = False, kernel: bool = False) -> None:
         print(json.dumps(row))
 
 
-def run_tactic() -> None:
+def run_tactic(strict: bool = False) -> None:
     time.sleep(float(os.environ.get("FAKE_LEANER_STARTUP_S", "0")))
     states: list[dict | None] = []
 
@@ -172,18 +176,23 @@ def run_tactic() -> None:
         states.append({"n_goals": n_goals})
         return len(states) - 1
 
-    def state_payload(rid: str, sid: int, n_goals: int, bad: tuple[str, ...] = ()) -> dict:
+    def state_payload(rid: str, sid: int, n_goals: int, bad: tuple[str, ...] = (),
+                      sorry: bool = False) -> dict:
         # The verdict fields mirror the real server: `done` is the goal count,
         # `proved` also requires the axiom closure to be clean, and the two part
         # company exactly when a tactic closes the goals with a hole in the term.
-        axioms = ("propext", *bad) if n_goals == 0 else ()
+        # `sorryAx` is a bad axiom only under `--strict`: without it the server
+        # reports a proof by `sorry` as `proved`, with `used_sorry`, as Lean
+        # compiles it with a warning (B583).
+        axioms = ("propext", *(("sorryAx",) if sorry else ()), *bad) if n_goals == 0 else ()
+        axioms = tuple(dict.fromkeys(axioms))
         return {
             "id": rid, "ok": True, "state": sid,
             "goals": "no goals" if n_goals == 0 else "\n\n".join(["|- True"] * n_goals),
             "n_goals": n_goals, "done": n_goals == 0, "ms": 1,
             "proved": n_goals == 0 and not bad,
             "axioms": list(axioms), "bad_axioms": list(bad),
-            "used_sorry": "sorryAx" in bad, "open_mvars": False,
+            "used_sorry": sorry or "sorryAx" in bad, "open_mvars": False,
             "kernel_ok": n_goals == 0 and not bad,
             "reason": (f"no goals left, but the proof depends on {', '.join(bad)}"
                        if bad else ""),
@@ -228,13 +237,20 @@ def run_tactic() -> None:
                 if "BOOM" in tac:
                     results.append({"tactic": tac, "ok": False, "error": "fake tactic failure"})
                 else:
-                    # "close" closes honestly; "cheat" closes with a hole, which
-                    # is what a real `sorry` looks like on the wire.
+                    # "close" closes honestly; "cheat" closes with `sorry`, which
+                    # is what a real `sorry` looks like on the wire: a bad axiom under
+                    # `--strict`, and without it `proved` with `used_sorry`. "AXIOM"
+                    # closes with an axiom that the step declares, as the server
+                    # reports it without `--strict` (the tests use it only so).
                     cheat = "cheat" in tac
-                    n = 0 if ("close" in tac or cheat) else 1
+                    declared = "AXIOM" in tac
+                    n = 0 if ("close" in tac or cheat or declared) else 1
                     payload = state_payload(
-                        rid, alloc(n), n, ("sorryAx",) if cheat else ()
+                        rid, alloc(n), n, ("sorryAx",) if cheat and strict else (), sorry=cheat
                     )
+                    if declared:
+                        payload["declared_axiom"] = True
+                        payload["axioms"] = [*payload["axioms"], "fake_step_ax"]
                     payload["tactic"] = tac
                     results.append(payload)
             else:
@@ -377,7 +393,7 @@ def main() -> None:
                           "axioms": ["propext"], "us": 5}))
         return
     if opts["mode"] == "tactic":
-        run_tactic()
+        run_tactic(strict=bool(opts["strict"]))
     else:
         if opts["stream"] and opts["mode"] not in ("pool", "kernel"):
             die(f"--stream is only valid with --mode pool or kernel: {opts['mode']} answers in request order from a batch read up front")

@@ -422,26 +422,49 @@ def test_apply_many_returns_one_result_per_tactic(fake: Path) -> None:
 
 
 def test_done_and_proved_are_different_questions(fake: Path) -> None:
-    """`closed_the_proof` must mean proved, not out of goals.
+    """`closed_the_proof` must mean proved without `sorry` and without an axiom of
+    the step's own, not out of goals.
 
-    A tactic that closes the goals with a hole in the term is `done` and not
-    `proved`. When this meant `done`, a search reading it recorded a solve on a
-    statement it had not proved.
+    A tactic that closes the goals with `sorry` is `done`. Under `strict` it is
+    not `proved`; without it, the default, the server reports it `proved`, with
+    `used_sorry`, as Lean compiles it with a warning, and a step that declares
+    its goal as an axiom and closes it with that `proved`, with `declared_axiom`.
+    When `closed_the_proof` meant `done`, and then `proved` (B583), a search
+    reading it recorded a solve on a statement it had not proved.
     """
     with server(fake) as s:
         state = s.init("theorem t : True := by")
 
         honest = s.apply(state, "close it")
-        assert honest.done and honest.proved
+        assert honest.done and honest.proved and honest.is_complete
         assert honest.bad_axioms == () and not honest.used_sorry
+        assert honest.rejection is None
 
         cheat = s.apply(state, "cheat")
         assert cheat.done, "the goals are gone either way"
-        assert not cheat.proved
-        assert cheat.used_sorry and "sorryAx" in cheat.bad_axioms
+        assert cheat.proved and cheat.used_sorry and cheat.bad_axioms == (), "as the server reports it"
+        assert not cheat.is_complete
+        assert cheat.rejection == "no goals left, but the proof depends on sorryAx"
 
         steps = s.apply_many(state, ["close it", "cheat"])
         assert [x.out_of_goals for x in steps] == [True, True]
+        assert [x.closed_the_proof for x in steps] == [True, False]
+        assert [x.is_complete for x in steps] == [True, False]
+
+        axiom = s.apply(state, "AXIOM")
+        assert axiom.done and axiom.proved and not axiom.used_sorry and axiom.declared_axiom
+        assert axiom.is_complete, "as a verdict's: Lean accepts it"
+        assert axiom.rejection == "no goals left, but the proof rests on an axiom that it declared"
+        steps = s.apply_many(state, ["close it", "AXIOM"])
+        assert [x.closed_the_proof for x in steps] == [True, False]
+
+    with server(fake, strict=True) as s:
+        state = s.init("theorem t : True := by")
+        cheat = s.apply(state, "cheat")
+        assert cheat.done and not cheat.proved
+        assert cheat.used_sorry and "sorryAx" in cheat.bad_axioms
+        assert cheat.rejection == "no goals left, but the proof depends on sorryAx"
+        steps = s.apply_many(state, ["close it", "cheat"])
         assert [x.closed_the_proof for x in steps] == [True, False]
 
 

@@ -249,10 +249,17 @@ class ProofState:
 
         `reason` distinguishes the three ways to run out of goals without
         proving anything: an untrusted axiom, a hole left in the term, and a
-        term the kernel refuses.
+        term the kernel refuses. A server without `strict` reports a proof by
+        `sorry` as `proved`, as Lean compiles it with a warning, and one that
+        rests on an axiom it declared itself (`declared_axiom`), as Lean accepts
+        it; neither counts here, by the README's rule for counting a step (B583).
         """
-        if not self.done or self.proved:
+        if not self.done or (self.is_complete and not self.declared_axiom):
             return None
+        if self.proved and self.used_sorry:
+            return "no goals left, but the proof depends on sorryAx"
+        if self.proved:
+            return "no goals left, but the proof rests on an axiom that it declared"
         return self.reason or "not proved"
 
 
@@ -278,14 +285,19 @@ class StepResult:
 
     @property
     def closed_the_proof(self) -> bool:
-        """The tactic finished the proof, and the proof counts.
+        """The tactic finished the proof, and the proof counts: `proved`, without `sorry`
+        and without an axiom that the proof declared itself, the README's rule for a step.
 
-        This means `proved`, not `done`. It used to mean `done`, which is why
-        `sorry` scored as a solve: no goals remained, so a search reading this
-        recorded a win on a statement it had not proved. Ask `state.done` if you
-        want the goal count alone.
+        It used to mean `done`, which is why `sorry` scored as a solve: no goals remained,
+        so a search reading this recorded a win on a statement it had not proved. Then it
+        meant `proved`, which a server without `strict`, the default, also reports for a
+        proof by `sorry` (with `used_sorry`), as Lean compiles it with a warning, and for
+        one that rests on an axiom its step declared (with `declared_axiom`), as Lean
+        accepts it: a step's `run_tac` can declare its goal as an axiom and close it
+        with that, a false statement too (B583). `is_complete`, as a verdict's, still
+        holds for the latter. Ask `state.done` if you want the goal count alone.
         """
-        return self.ok and self.state is not None and self.state.proved
+        return self.is_complete and self.state is not None and not self.state.declared_axiom
 
     @property
     def out_of_goals(self) -> bool:
