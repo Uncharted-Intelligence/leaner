@@ -1235,7 +1235,7 @@ index 830ee45..9bb2474 100644
  /--
  As with `getUnfoldableConst?` but return `none` instead of failing if the constant is not found.
 diff --git a/src/Lean/Meta/SynthInstance.lean b/src/Lean/Meta/SynthInstance.lean
-index 6a03f99..334bd9d 100644
+index 6a03f99..5b5df0f 100644
 --- a/src/Lean/Meta/SynthInstance.lean
 +++ b/src/Lean/Meta/SynthInstance.lean
 @@ -4,15 +4,22 @@ Released under Apache 2.0 license as described in the file LICENSE.
@@ -1484,15 +1484,15 @@ index 6a03f99..334bd9d 100644
        trace[Meta.synthInstance.instances] result.map (·.val)
 -      return result
 +      return (className, result)
-+
+ 
+-def mkGeneratorNode? (key mvar : Expr) : MetaM (Option GeneratorNode) := do
 +private def getInstancesCore (type : Expr) (instantiateUniverses : Bool) : MetaM (Array Instance) :=
 +  (·.2) <$> getInstancesWithClass type instantiateUniverses
 +
 +/-- Return global and local instances that may unify with `type`, with fresh universes. -/
 +def getInstances (type : Expr) : MetaM (Array Instance) :=
 +  getInstancesCore type true
- 
--def mkGeneratorNode? (key mvar : Expr) : MetaM (Option GeneratorNode) := do
++
 +/-- The class of the subgoal and its generator node, if it has candidates. -/
 +private def mkGeneratorNodeWithClass? (key mvar : Expr) : MetaM (Name × Option GeneratorNode) := do
    let mvarType  ← inferType mvar
@@ -2369,7 +2369,7 @@ index 6a03f99..334bd9d 100644
    let some abstResult := abstResult? | return none
    if abstResult.numMVars == 0 && abstResult.paramNames.isEmpty then
      /-
-@@ -937,29 +1764,643 @@ private def applyCachedAbstractResult? (type : Expr) (abstResult? : Option Abstr
+@@ -937,29 +1764,676 @@ private def applyCachedAbstractResult? (type : Expr) (abstResult? : Option Abstr
      the `check` at `applyAbstractResult?`.
      This is an optimization.
      -/
@@ -2443,6 +2443,33 @@ index 6a03f99..334bd9d 100644
 +  fun env => stateAddr (instanceExtension.getState env),
 +  fun env => stateAddr (reducibilityExtraExt.getState env),
 +  fun env => stateAddr (classExtension.getState env)]
++
++/-- For runs whose `synthInstance.sharedScope` names no registered scope, as tests and `lean
++-DsynthInstance.sharedScope=1` set it: the values of `sharedSynthInstanceGuards`, each with an environment holding
++those states and their number (`nextSharedScopeStateNumber`). Emptied when it holds 32: states that lost their number
++get another. -/
++private builtin_initialize unscopedStatesRef : IO.Ref (Std.HashMap (Array USize) (Environment × Nat)) ← IO.mkRef {}
++
++/-- A number for the run's instance states, which its scope's guards watch (instances, reducibility settings, classes,
++and what the registrant adds, such as unification hints; outside a registered scope, `sharedSynthInstanceGuards`'
++states): 0 where they are those of the registered scope's environment, otherwise a number that no other states get
++while it stands for them; `none` without `synthInstance.sharedScope`, or where the states have no variant
++(`registeredScopeStates?`). An environment with the states is held under the number, so that no other states get their
++addresses. Within a run, the states change without emptying Meta's cache where a metaprogram changes them in `CoreM`,
++as `Attribute.add` adds an instance (the attribute's handler runs `addInstance` in a `MetaM` of its own), while
++`MetaM`'s `modifyEnv`, which `classical` and `open … in` use, empties it: what the run remembers beyond Lean's cache is
++kept under the number (`memoContext?`, `answerContext?`, B710). Costs no heartbeats. -/
++def sharedScopeStates? : MetaM (Option Nat) := do
++  let opts ← getOptions
++  unless opts.natNeZero `synthInstance.sharedScope do return none
++  let env ← getEnv
++  withoutHeartbeatsIO do
++    if let some states ← registeredScopeStates? (synthInstance.sharedScope.get opts) env then return states
++    let values := sharedSynthInstanceGuards.map (· env)
++    if let some (_, n) := (← unscopedStatesRef.get)[values]? then return some n
++    let n ← nextSharedScopeStateNumber
++    unscopedStatesRef.modify fun held => (if held.size ≥ 32 then {} else held).insert values (env, n)
++    return some n
 +
 +/-- Registers a scope for runs against `env` and returns the id to set as
 +`synthInstance.sharedScope`. `guards` watch states beyond `sharedSynthInstanceGuards` that the
@@ -2677,8 +2704,9 @@ index 6a03f99..334bd9d 100644
 +first would answer the subgoal posed in the second, which Lean searches. The number tells these
 +settings, the options and the size limit apart, and nothing is remembered in the modes a shared
 +scope does not serve either (`sharedScope?`), where what unfolds has no key. What is remembered
-+holds only under the local declarations it was made under (`memoDecls?`). Outside a shared scope a
-+run remembers nothing more.
++holds only under the local declarations it was made under (`memoDecls?`), and the instance states
++it was found in, which a metaprogram can change without emptying the cache: the number tells them
++apart too (`sharedScopeStates?`, B710). Outside a shared scope a run remembers nothing more.
 +-/
 +private def memoContext? (maxResultSize : Nat) : MetaM (Option UInt64) := do
 +  let opts ← getOptions
@@ -2688,9 +2716,11 @@ index 6a03f99..334bd9d 100644
 +  if opts.hasTrace || (← isDiagnosticsEnabled) then return none
 +  let ctx ← read
 +  if ctx.trackZetaDelta || !ctx.zetaDeltaSet.isEmpty || ctx.hasCustomCanUnfoldPredicate then return none
++  let some states ← sharedScopeStates? | return none
 +  -- The options' number, not their address: what is keyed by it is then the same in every run of the same requests.
 +  let options := (← sharedCacheOptionsNumbered opts).2
-+  return some <| mixHash ctx.configKey <| mixHash (hash maxResultSize) options.toUInt64
++  let memo := mixHash ctx.configKey <| mixHash (hash maxResultSize) options.toUInt64
++  return some <| mixSharedScopeStates memo states (← getEnv).isExporting
 +
 +/--
 +The local declarations that a search for the problem of the memo key `key` (`noInstanceKey`,
@@ -2936,19 +2966,22 @@ index 6a03f99..334bd9d 100644
 +from it an answer that another search of the run found under other settings: inside `set_option synthInstance.maxSize 1
 +in`, under another size limit (a coercion's), or under `simp`'s reduction settings. Lean's later search reads that
 +answer too, while a search made now in a new run finds its own: what a search that took such an answer found depends on
-+what the run did before it, and is not the outcome to share with later runs (B687). An answer the cache holds is one a
-+search made now would find when the search that found it, or the shared answer or memo that gave it, took none such,
-+and its settings had the number they have now: `rememberContext` notes the number beside it, and a nested search that
-+takes another (`cachedHistoryFree`) is counted (`SynthInstance.noteHistoryHit`), so that the searches it is nested in
-+keep only what Lean's cache would.
++what the run did before it, and is not the outcome to share with later runs (B687). Nor is what a search found that took
++an answer found before a metaprogram changed the instances in `CoreM`, which leaves the cache as it is
++(`sharedScopeStates?`, B710). An answer the cache holds is one a search made now would find when the search that found
++it, or the shared answer or memo that gave it, took none such, and its settings and instance states had the number they
++have now: `rememberContext` notes the number beside it, and a nested search that takes another (`cachedHistoryFree`) is
++counted (`SynthInstance.noteHistoryHit`), so that the searches it is nested in keep only what Lean's cache would.
 +-/
 +private def answerContext? (maxResultSize : Nat) : MetaM (Option UInt64) := do
 +  let opts ← getOptions
 +  unless opts.natNeZero `synthInstance.sharedScope do return none
 +  let ctx ← read
 +  if !ctx.zetaDeltaSet.isEmpty || ctx.hasCustomCanUnfoldPredicate then return none
++  let some states ← sharedScopeStates? | return none
 +  let options := (← sharedCacheOptionsNumbered opts).2
-+  return some <| mixHash ctx.configKey <| mixHash (hash ctx.univApprox) <| mixHash (hash maxResultSize) options.toUInt64
++  let context := mixHash ctx.configKey <| mixHash (hash ctx.univApprox) <| mixHash (hash maxResultSize) options.toUInt64
++  return some <| mixSharedScopeStates context states (← getEnv).isExporting
 +
 +/-- The key under which the run's cache keeps the number of the settings under which the answer it holds for `key` is
 +the one a search would find (`answerContext?`). -/
@@ -3029,7 +3062,7 @@ index 6a03f99..334bd9d 100644
    let opts ← getOptions
    let maxResultSize := maxResultSize?.getD (synthInstance.maxSize.get opts)
    withTraceNode `Meta.synthInstance
-@@ -974,12 +2415,62 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
+@@ -974,12 +2448,62 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
      match (← get).cache.synthInstance.find? cacheKey with
      | some abstResult? =>
        trace[Meta.synthInstance.cache] "cached: {type}"
@@ -3094,7 +3127,7 @@ index 6a03f99..334bd9d 100644
          match kind with
          | .noMVars =>
            /-
-@@ -1001,14 +2492,48 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
+@@ -1001,14 +2525,48 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
            **Note**: We should remove `preprocessOutParam` from the following line as soon as
            Mathlib refactors `OrderDual`.
            -/
@@ -3146,7 +3179,7 @@ index 6a03f99..334bd9d 100644
  def synthInstance? (type : Expr) (maxResultSize? : Option Nat := none) : MetaM (Option Expr) := do profileitM Exception "typeclass inference" (← getOptions) (decl := type.getAppFn.constName?.getD .anonymous) do
    synthInstanceCore? type maxResultSize?
  
-@@ -1035,6 +2560,7 @@ def synthInstance (type : Expr) (maxResultSize? : Option Nat := none) : MetaM Ex
+@@ -1035,6 +2593,7 @@ def synthInstance (type : Expr) (maxResultSize? : Option Nat := none) : MetaM Ex
  set_option compiler.ignoreBorrowAnnotation true in
  @[export lean_synth_pending]
  private def synthPendingImp (mvarId : MVarId) : MetaM Bool := withIncRecDepth <| mvarId.withContext do
@@ -3154,7 +3187,7 @@ index 6a03f99..334bd9d 100644
    let mvarDecl ← mvarId.getDecl
    match mvarDecl.kind with
    | .syntheticOpaque => return false
-@@ -1079,5 +2605,6 @@ builtin_initialize
+@@ -1079,5 +2638,6 @@ builtin_initialize
    registerTraceClass `Meta.synthInstance.unusedArgs
    registerTraceClass `Meta.synthInstance.newAnswer
    registerTraceClass `Meta.synthInstance.cache

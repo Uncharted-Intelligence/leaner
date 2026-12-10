@@ -305,6 +305,9 @@ structure SharedSynthInstanceScope where
   number of arguments and configuration. Shared with the scope's variants: it does not read the guards'
   states of a run, being realized in the environment of the constant. -/
   funInfos : IO.Ref (Std.HashMap (Name × List Level × Option Nat × UInt64) FunInfo)
+  /-- 0 for a registered scope; for a variant (`variantScope`), a number that no other states of the process get
+  (`nextSharedScopeStateNumber`), not even the same guard values after the variant gave way. -/
+  variantNumber : Nat := 0
 
 /-- The live scopes and the last id handed out. Ids are never reused. -/
 builtin_initialize sharedSynthInstanceScopesRef :
@@ -352,6 +355,14 @@ def sharedScopeVariantCapacity : Nat := 32
 /-- The number of variant lookups so far, which dates each variant's last use. -/
 private builtin_initialize sharedScopeVariantLookups : IO.Ref Nat ← IO.mkRef 0
 
+/-- The last number given to guard states (`nextSharedScopeStateNumber`). -/
+private builtin_initialize sharedScopeStateNumbers : IO.Ref Nat ← IO.mkRef 0
+
+/-- A number for guard states that no other states of the process get (`Lean.Meta.sharedScopeStates?`); 0 stays a
+registered scope's own. -/
+def nextSharedScopeStateNumber : BaseIO Nat :=
+  sharedScopeStateNumbers.modifyGet fun n => (n + 1, n + 1)
+
 private builtin_initialize sharedScopeVariantsEnabled : Bool ←
   return (← IO.getEnv "LEANER_DISABLE_SCOPE_VARIANTS") != some "1"
 
@@ -367,7 +378,8 @@ private def variantScope (id : Nat) (scope : SharedSynthInstanceScope) (env : En
   let shards ← (Array.range sharedSynthInstanceShards).mapM fun _ => IO.mkRef (0, {})
   let defEqShards ← (Array.range sharedSynthInstanceShards).mapM fun _ => IO.mkRef (0, {})
   let outcomeShards ← (Array.range sharedSynthInstanceShards).mapM fun _ => IO.mkRef (0, {})
-  let variant := { scope with guardValues := values, shards, defEqShards, outcomeShards }
+  let variantNumber ← nextSharedScopeStateNumber
+  let variant := { scope with guardValues := values, shards, defEqShards, outcomeShards, variantNumber }
   let lastUse ← IO.mkRef lookup
   let mut oldest : Option ((Nat × Array USize) × Nat) := none
   let variants ← sharedScopeVariantsRef.get
@@ -408,6 +420,22 @@ the variant for the run's guard states. Costs no heartbeats: the option is read 
   let opts ← getOptions
   unless opts.natNeZero `synthInstance.sharedScope do return none
   withoutHeartbeatsIO (sharedScopeOf? opts (← readThe Core.Context).diag (← read) (← getEnv))
+
+/-- The number of the guard states of `env` in the scope registered as `id`: 0 for the scope's own states, otherwise
+their variant's (`SharedSynthInstanceScope.variantNumber`); `some none` where they have none
+(`LEANER_DISABLE_SCOPE_VARIANTS`), and `none` where no scope is registered as `id`. The scope, or the variant while it
+lasts, holds an environment with the states, so that no other states get the number. -/
+def registeredScopeStates? (id : Nat) (env : Environment) : BaseIO (Option (Option Nat)) := do
+  let some scope := (← sharedSynthInstanceScopesRef.get).2.find? id | return none
+  if sharedGuardsMatch scope.guards scope.guardValues env then return some (some 0)
+  unless sharedScopeVariantsEnabled do return some none
+  return some (some (← variantScope id scope env).variantNumber)
+
+/-- `memo` for the guard states numbered `states` (`Lean.Meta.sharedScopeStates?`) in the module scope `exporting`
+(`Environment.isExporting`, which hides private instances with every state the same): `memo` itself for a registered
+scope's own states outside a module's public scope, where runs remember most. -/
+def mixSharedScopeStates (memo : UInt64) (states : Nat) (exporting : Bool) : UInt64 :=
+  if states == 0 && !exporting then memo else mixHash memo (mixHash (hash states) (hash exporting))
 
 @[export lean_turbo_env_contains]
 private def envContains (env : Environment) (name : Name) : Bool :=

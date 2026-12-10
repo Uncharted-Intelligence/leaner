@@ -1819,6 +1819,33 @@ def sharedSynthInstanceGuards : Array (Environment → USize) := #[
   fun env => stateAddr (reducibilityExtraExt.getState env),
   fun env => stateAddr (classExtension.getState env)]
 
+/-- For runs whose `synthInstance.sharedScope` names no registered scope, as tests and `lean
+-DsynthInstance.sharedScope=1` set it: the values of `sharedSynthInstanceGuards`, each with an environment holding
+those states and their number (`nextSharedScopeStateNumber`). Emptied when it holds 32: states that lost their number
+get another. -/
+private builtin_initialize unscopedStatesRef : IO.Ref (Std.HashMap (Array USize) (Environment × Nat)) ← IO.mkRef {}
+
+/-- A number for the run's instance states, which its scope's guards watch (instances, reducibility settings, classes,
+and what the registrant adds, such as unification hints; outside a registered scope, `sharedSynthInstanceGuards`'
+states): 0 where they are those of the registered scope's environment, otherwise a number that no other states get
+while it stands for them; `none` without `synthInstance.sharedScope`, or where the states have no variant
+(`registeredScopeStates?`). An environment with the states is held under the number, so that no other states get their
+addresses. Within a run, the states change without emptying Meta's cache where a metaprogram changes them in `CoreM`,
+as `Attribute.add` adds an instance (the attribute's handler runs `addInstance` in a `MetaM` of its own), while
+`MetaM`'s `modifyEnv`, which `classical` and `open … in` use, empties it: what the run remembers beyond Lean's cache is
+kept under the number (`memoContext?`, `answerContext?`, B710). Costs no heartbeats. -/
+def sharedScopeStates? : MetaM (Option Nat) := do
+  let opts ← getOptions
+  unless opts.natNeZero `synthInstance.sharedScope do return none
+  let env ← getEnv
+  withoutHeartbeatsIO do
+    if let some states ← registeredScopeStates? (synthInstance.sharedScope.get opts) env then return states
+    let values := sharedSynthInstanceGuards.map (· env)
+    if let some (_, n) := (← unscopedStatesRef.get)[values]? then return some n
+    let n ← nextSharedScopeStateNumber
+    unscopedStatesRef.modify fun held => (if held.size ≥ 32 then {} else held).insert values (env, n)
+    return some n
+
 /-- Registers a scope for runs against `env` and returns the id to set as
 `synthInstance.sharedScope`. `guards` watch states beyond `sharedSynthInstanceGuards` that the
 registrant's runs may change, such as unification hints. The scope holds `env` until it is
@@ -2052,8 +2079,9 @@ one has instances in one context and none in the other. A failure remembered for
 first would answer the subgoal posed in the second, which Lean searches. The number tells these
 settings, the options and the size limit apart, and nothing is remembered in the modes a shared
 scope does not serve either (`sharedScope?`), where what unfolds has no key. What is remembered
-holds only under the local declarations it was made under (`memoDecls?`). Outside a shared scope a
-run remembers nothing more.
+holds only under the local declarations it was made under (`memoDecls?`), and the instance states
+it was found in, which a metaprogram can change without emptying the cache: the number tells them
+apart too (`sharedScopeStates?`, B710). Outside a shared scope a run remembers nothing more.
 -/
 private def memoContext? (maxResultSize : Nat) : MetaM (Option UInt64) := do
   let opts ← getOptions
@@ -2063,9 +2091,11 @@ private def memoContext? (maxResultSize : Nat) : MetaM (Option UInt64) := do
   if opts.hasTrace || (← isDiagnosticsEnabled) then return none
   let ctx ← read
   if ctx.trackZetaDelta || !ctx.zetaDeltaSet.isEmpty || ctx.hasCustomCanUnfoldPredicate then return none
+  let some states ← sharedScopeStates? | return none
   -- The options' number, not their address: what is keyed by it is then the same in every run of the same requests.
   let options := (← sharedCacheOptionsNumbered opts).2
-  return some <| mixHash ctx.configKey <| mixHash (hash maxResultSize) options.toUInt64
+  let memo := mixHash ctx.configKey <| mixHash (hash maxResultSize) options.toUInt64
+  return some <| mixSharedScopeStates memo states (← getEnv).isExporting
 
 /--
 The local declarations that a search for the problem of the memo key `key` (`noInstanceKey`,
@@ -2311,19 +2341,22 @@ Lean's cache keys an answer by the local instances, the problem and the `synthPe
 from it an answer that another search of the run found under other settings: inside `set_option synthInstance.maxSize 1
 in`, under another size limit (a coercion's), or under `simp`'s reduction settings. Lean's later search reads that
 answer too, while a search made now in a new run finds its own: what a search that took such an answer found depends on
-what the run did before it, and is not the outcome to share with later runs (B687). An answer the cache holds is one a
-search made now would find when the search that found it, or the shared answer or memo that gave it, took none such,
-and its settings had the number they have now: `rememberContext` notes the number beside it, and a nested search that
-takes another (`cachedHistoryFree`) is counted (`SynthInstance.noteHistoryHit`), so that the searches it is nested in
-keep only what Lean's cache would.
+what the run did before it, and is not the outcome to share with later runs (B687). Nor is what a search found that took
+an answer found before a metaprogram changed the instances in `CoreM`, which leaves the cache as it is
+(`sharedScopeStates?`, B710). An answer the cache holds is one a search made now would find when the search that found
+it, or the shared answer or memo that gave it, took none such, and its settings and instance states had the number they
+have now: `rememberContext` notes the number beside it, and a nested search that takes another (`cachedHistoryFree`) is
+counted (`SynthInstance.noteHistoryHit`), so that the searches it is nested in keep only what Lean's cache would.
 -/
 private def answerContext? (maxResultSize : Nat) : MetaM (Option UInt64) := do
   let opts ← getOptions
   unless opts.natNeZero `synthInstance.sharedScope do return none
   let ctx ← read
   if !ctx.zetaDeltaSet.isEmpty || ctx.hasCustomCanUnfoldPredicate then return none
+  let some states ← sharedScopeStates? | return none
   let options := (← sharedCacheOptionsNumbered opts).2
-  return some <| mixHash ctx.configKey <| mixHash (hash ctx.univApprox) <| mixHash (hash maxResultSize) options.toUInt64
+  let context := mixHash ctx.configKey <| mixHash (hash ctx.univApprox) <| mixHash (hash maxResultSize) options.toUInt64
+  return some <| mixSharedScopeStates context states (← getEnv).isExporting
 
 /-- The key under which the run's cache keeps the number of the settings under which the answer it holds for `key` is
 the one a search would find (`answerContext?`). -/
