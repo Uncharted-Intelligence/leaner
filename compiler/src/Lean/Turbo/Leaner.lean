@@ -60,6 +60,8 @@ structure Settings where
   inputs : Array String := #[]
   /-- Whether the pool may pin its workers to CPUs, as it does on Linux: not when another pool can run beside it. -/
   pin : Bool := true
+  /-- The changes to the environment of the engines a run starts (`environment`), asked for once per run. -/
+  env : Array (String × Option String) := #[]
 
 private def positive (flag value : String) : Except String Nat :=
   match value.toNat? with
@@ -430,7 +432,7 @@ private def runPool (s : Settings) (spec : HeaderSpec) (files : Bool) (jobs : Ar
     (report : Verdict → String → IO Unit) : IO (Std.HashSet String × UInt32 × Option String) := do
   withTempHeaderFile spec fun headerFile? => do
     let child ← IO.Process.spawn {
-      cmd := (← IO.appPath).toString, env := (← environment)
+      cmd := (← IO.appPath).toString, env := s.env
       args := poolArgs s spec headerFile? files ++ #["--owner", toString (← ownerPipe)]
       stdin := .piped, stdout := .piped, stderr := .piped }
     -- A thread of its own: the reads of pools checked side by side must not wait for each other.
@@ -649,6 +651,17 @@ def check (s : Settings) : IO UInt32 := do
   -- The pipe by which the pools end with this process, made before any pool starts: a pool started from another
   -- thread while it was being made could take its other end, and outlive this process as before (B611).
   let _ ← ownerPipe
+  -- The search path, which in a Lake project is `lake env`'s answer: asked for once, for every group. Each group asked
+  -- again, so a folder of files with G sets of imports ran `lake env` G times, about 0.6 s each in a project that
+  -- depends on Mathlib, at the same time for the groups that start together, and when it failed said so G times (S119).
+  -- An error in looking for it, as in a working folder that was removed, is said, and Lean's own search path is used,
+  -- as when `lake env` fails: thrown, it would end the run with exit 1 and no summary (B626).
+  let mut env : Array (String × Option String) := #[]
+  unless order.isEmpty do
+    try env ← environment
+    catch e => IO.eprintln s!"leaner: the search path could not be found ({oneLine (toString e)}), so a Lake \
+      project's dependencies cannot be imported"
+  let s := { s with env }
   let mut running : List (Task (Nat × Except IO.Error Bool)) := []
   let mut free := s.jobs
   let mut answered := true

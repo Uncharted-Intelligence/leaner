@@ -2078,6 +2078,35 @@ class LeanerCommands(unittest.TestCase):
             done = leaner("check", "Use.lean", cwd=Path(project, "Exercises"))
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
+    def test_a_run_asks_lake_for_the_search_path_once(self):
+        # In a Lake project without LEAN_PATH, the search path is `lake env`'s. Each group of files with other imports
+        # asked for it again, so three import sets ran `lake env` three times, and a project whose configuration Lake
+        # cannot read had its error printed three times (S119).
+        with tempfile.TemporaryDirectory(prefix="leaner-lake-env-") as project:
+            Path(project, "lakefile.toml").write_text('name = "demo"\n[[lean_lib\n')
+            for name, header, statement in (("A", "import Lean.Data.Json\n\n", "1 = 1"),
+                                            ("B", "import Std.Data.HashMap\n\n", "2 = 2"), ("C", "", "3 = 3")):
+                Path(project, name + ".lean").write_text(f"{header}theorem t{name} : {statement} := rfl\n")
+            done = leaner("check", "A.lean", "B.lean", "C.lean", cwd=project, timeout=300)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertIn("3 of 3 correct", done.stdout)
+            self.assertEqual(done.stderr.count("`lake env` failed"), 1, done.stderr)
+
+    def test_a_search_path_that_cannot_be_found_leaves_the_files_checked(self):
+        # Without LEAN_PATH the search path is looked for from the working folder. An error there, as in a folder that
+        # was removed, left the proofs not checked when each group asked for the path. Asked for once per run (S119),
+        # it must not end the run with exit 1, a wrong proof's status, and no summary: it is said, and Lean's own
+        # search path is used, as when `lake env` fails (B626).
+        with tempfile.TemporaryDirectory(prefix="leaner-gone-") as work:
+            Path(work, "A.lean").write_text("theorem tA : 1 = 1 := rfl\n")
+            Path(work, "gone").mkdir()
+            done = subprocess.run(["/bin/sh", "-c", 'cd "$1" && rmdir "$1" && exec "$2" check "$3"', "sh",
+                                   str(Path(work, "gone")), str(LEANER), str(Path(work, "A.lean"))],
+                                  text=True, capture_output=True, env=ENV, timeout=120)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertIn("1 of 1 correct", done.stdout)
+            self.assertIn("leaner: the search path could not be found", done.stderr)
+
     def test_a_malformed_proof_list_is_a_usage_error(self):
         with tempfile.TemporaryDirectory(prefix="leaner-list-") as work:
             Path(work, "broken.jsonl").write_text('{"id": "a", "cmd": "theorem a : True := trivial"}\nnot json\n')
