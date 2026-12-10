@@ -1149,6 +1149,12 @@ def runNested (code : Syntax) (mvarId : MVarId) (kind : TacticMVarKind) (report 
   if (← depthRef.get) != 1 then return ← core mvarId
   let some s ← topSession | core mvarId
   unless kind matches .term && report do return ← withDepth 2 (core mvarId)
+  -- Where errors are not made `sorry` (inside `try`, `first`, `<|>`), a block that fails throws, and the
+  -- combinator around it backtracks. Proved by another process or at the join, it throws in no process or in
+  -- one only: the processes then went down different branches and numbered their blocks differently, and
+  -- a helper's report settled a parent's block of the same statement whose tactic failed in `lean` (B634),
+  -- or a failure `lean` backtracks over was logged at the join (B642). Every process runs it here instead.
+  unless (← read).errToSorry do return ← withDepth 2 (core mvarId)
   if ← structural code then return ← core mvarId
   if ← unshared s code then return ← runUnshared s (core mvarId)
   let some (decl, fvars) ← candidate? s code mvarId | withDepth 2 (core mvarId)
@@ -1157,9 +1163,10 @@ def runNested (code : Syntax) (mvarId : MVarId) (kind : TacticMVarKind) (report 
     finishClaimed c decl fvars mvarId
 
 /-- The `case` hook: the body of `have h : t := by tac`, which the tactic expands to `case body => tac`. The
-block must be in an error-recovering context, where its failure is logged rather than thrown. -/
+block must be in an error-recovering context, where its failure is logged rather than thrown, and where terms'
+errors are made `sorry`, which a combinator can turn off on its own (B634). -/
 def caseHook (goal : MVarId) (stx : Syntax) (core : Lean.Elab.Tactic.TacticM Unit) : Lean.Elab.Tactic.TacticM Unit := do
-  if (← depthRef.get) != 1 || !(← read).recover then return ← core
+  if (← depthRef.get) != 1 || !(← read).recover || !(← readThe Term.Context).errToSorry then return ← core
   let some s ← topSession | core
   if ← structural stx then return ← core
   if ← unshared s stx then return ← runUnshared s core

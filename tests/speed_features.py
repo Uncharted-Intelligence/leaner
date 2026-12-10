@@ -200,6 +200,17 @@ def write_graph(directory, decls):
     (path / "decls.tsv").write_text("".join(rows))
 
 
+def traced_batch(rows, *args, env=None):
+    """`batch` under the block helpers' trace (`LEANER_PB_TRACE`): the verdicts, and the processes' standard error,
+    where the trace says which process claimed each block and what became of the reports."""
+    with tempfile.TemporaryDirectory(prefix="leaner-batch-") as scratch:
+        p = subprocess.run([LEAN, "-j2", "--turbo", "--imports", "Lean", "--jobs", "2", "--scratch", scratch, *args],
+                           input="".join(json.dumps(r) + "\n" for r in rows), text=True, capture_output=True,
+                           timeout=60, env=dict(os.environ, LEAN_NUM_THREADS="2", LEANER_PB_TRACE="1", **(env or {})))
+        assert p.returncode == 0, p.stderr + p.stdout
+        return [json.loads(line) for line in p.stdout.splitlines()], p.stderr
+
+
 class SpeedFeatures(unittest.TestCase):
     def test_prewarmed_batch_retains_all_trusted_contexts(self):
         fixture = Path(__file__).with_name("trusted_batch.lean")
@@ -3099,6 +3110,36 @@ class SpeedFeatures(unittest.TestCase):
         self.assertEqual(sorted(plain["warnings"]), [f"note {i}" for i in range(6)])
         self.assertEqual(sorted(helped["warnings"]), sorted(plain["warnings"]))
 
+    def test_block_helpers_leave_a_block_inside_try_to_the_try(self):
+        # Inside `try`, a `haveI … := by` block that fails throws, and `try` backtracks over it. Block helpers shared
+        # such blocks: with the fork gate at 50 ms, the parent took the second block, which fails, and the helper,
+        # which left it, went on inside `try` and proved `2 = 2` there as its block 2. The parent, back after `try`,
+        # numbered the next `have h2 : 2 = 2` block 2 as well, left it to the helper, and settled it with that
+        # proof: its `fail`, which `lean` reports, never ran, and the proof was accepted (B634). With the gate at 0 the
+        # helper took the failing block, the parent went on inside `try` over its placeholder, and the failure `lean`
+        # backtracks over was logged where the blocks joined: a proof `lean` accepts was refused (B642).
+        nap = 'open Lean Elab Tactic in\nelab "nap " n:num : tactic => IO.sleep n.getNat.toUInt32\n'
+
+        def case(last):
+            return (nap + "theorem proof : True := by\n"
+                    "  have h0 : True := by\n    nap 100\n    trivial\n"
+                    "  try\n    haveI h1 : True := by\n      nap 400\n      fail \"x\"\n"
+                    "    clear h1\n    haveI h2 : 2 = 2 := by rfl\n    skip\n"
+                    f"  {last}\n  trivial")
+
+        cases = {"B634": (case('have h2 : 2 = 2 := by fail "lean fails here"'), False),
+                 "B642": (case("have h3 : 3 = 3 := by rfl"), True)}
+        for name, (cmd, accepted) in cases.items():
+            plain = batch([request(name, cmd)], "--mode", "pool", "--jobs", "1")[0]
+            self.assertEqual(plain["ok"], accepted, (name, plain["errors"]))
+            for fork_after in ("50", "0"):
+                with self.subTest(case=name, fork_after=fork_after):
+                    env = dict(LEANER_BLOCK_FORK_AFTER_MS=fork_after, LEANER_BLOCK_MIN="1", LEANER_BLOCK_MEAN_MS="0")
+                    [helped], trace = traced_batch([request(name, cmd)], "--mode", "pool", "--jobs", "1",
+                                                   "--block-helpers", "1", env=env)
+                    # A helper forked (none is while every hardware thread is busy): the case of this test (B677).
+                    self.assertIn("forked helper", trace)
+                    self.assertEqual((helped["ok"], helped["errors"]), (plain["ok"], plain["errors"]))
     def test_block_helpers_keep_apart_lemmas_that_share_a_name(self):
         # A numbered name such as `proof._simp_1` is given in each process to the first lemma it makes. With one
         # helper, forked at the first block, the parent takes that block (the helper starts later) and naps in it, and
