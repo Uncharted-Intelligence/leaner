@@ -4756,6 +4756,34 @@ class SpeedFeatures(unittest.TestCase):
                 got = {r["id"]: r["ok"] for r in batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "0", env=env)}
                 self.assertEqual(got, want, (term, env))
 
+    def test_a_shared_answer_stands_for_a_search_only_where_it_poses_no_nested_problem(self):
+        """A search whose unification poses nested problems (synthPending) reads their answers in Lean's run cache and
+        leaves them there, keyed without the settings they were found under: an answer from the scope is no such
+        search. (i) A's search for `Neg Nat` reads the `Foo Nat` failure that its maxSize-1 part left, and finds
+        `negLow`, after B1 put `negK` in the scope. (ii) R's maxSize-1 search for `K Bool` reads the `Foo Nat`
+        answer that the search for `Neg Nat` before it left, after P put `negK` in the scope (B695)."""
+        header = ("class Bar (α : Type) : Prop\ninstance : Bar Nat := ⟨⟩\n"
+                  "class Foo (α : Type) where out : Type\ninstance instFooNat [Bar Nat] : Foo Nat := ⟨Bool⟩\n"
+                  "class K (β : Type) : Prop\ninstance instK [inst : Foo Nat] : K (no_index (Foo.out Nat)) := ⟨⟩\n"
+                  "instance (priority := low) negLow : Neg Nat := ⟨fun _ => 2⟩\n"
+                  "instance negK [K Bool] : Neg Nat := ⟨fun _ => 1⟩")
+        limited = ("  have : True := by\n    set_option synthInstance.maxSize 1 in\n"
+                   "      try have : K Bool := inferInstance\n    trivial\n")
+        neg = lambda v: f"  have h : -(0 : Nat) = {v} := rfl\n"
+        proof = lambda body: f"theorem proof : True := by\n{body}  trivial"
+        cases = (
+            ([dict(id="B1", cmd=proof(neg(1))), dict(id="A1", cmd=proof(limited + neg(1))),
+              dict(id="A2", cmd=proof(limited + neg(2)))], {"B1": True, "A1": False, "A2": True}),
+            ([dict(id="P", cmd=proof(neg(1))),
+              dict(id="R", cmd=proof(neg(1) + "  set_option synthInstance.maxSize 1 in\n"
+                                              "  have : K Bool := inferInstance\n"))], {"P": True, "R": True}))
+        for rows, want in cases:
+            rows = [dict(r, target="proof", statement="True", header=header) for r in rows]
+            # As Lean's verdicts on each request in a run of its own; one worker checks them in order.
+            for env in (None, {"LEANER_DISABLE_SHARED_OUTCOMES": "1"}):
+                got = {r["id"]: r["ok"] for r in batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "0", env=env)}
+                self.assertEqual(got, want, env)
+
     def test_the_control_mode_does_not_take_a_problems_own_failure_for_a_subgoals(self):
         """With LEANER_DISABLE_SHARED_OUTCOMES, the control that keeps subgoals' failures in the scope's answers, the
         failure of a problem posed on its own does not answer the same problem as a subgoal. Posed on its own,

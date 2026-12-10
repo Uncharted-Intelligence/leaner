@@ -1873,16 +1873,11 @@ private def sharedSlot? (key : SynthInstanceCacheKey) (maxResultSize : Nat) (sub
     | return none
   return some { shard, key := sharedKey, fvars }
 
-/-- The answer stored for the problem at its depth, or a depth-free one stored at depth 0. -/
+/-- The answer stored for the problem, which is depth-free (`SharedSlot.insert`) and so stored at depth 0. -/
 private def SharedSlot.findStored? (slot : SharedSlot) : BaseIO (Option SharedSynthInstanceAnswer) := do
-  let answers := (← slot.shard.get).2
-  return match answers.find? slot.key with
-    | some a => some a
-    | none =>
-      if slot.key.synthPendingDepth == 0 then none else
-      match answers.find? { slot.key with synthPendingDepth := 0 } with
-      | some a => if a.depthFree then some a else none
-      | none => none
+  return match (← slot.shard.get).2.find? { slot.key with synthPendingDepth := 0 } with
+    | some a => if a.depthFree then some a else none
+    | none => none
 
 /-- The stored answer, with the support's free variables put back, and what a run that uses it is charged. -/
 private def SharedSlot.find? (slot : SharedSlot) : BaseIO (Option (Option AbstractMVarsResult × SharedCost)) := do
@@ -1890,9 +1885,14 @@ private def SharedSlot.find? (slot : SharedSlot) : BaseIO (Option (Option Abstra
     (a.result?.map fun r => { r with expr := r.expr.instantiateRev slot.fvars }, a.cost)
 
 /-- A full shard starts over: problems under binders keep arriving as long as runs do, and the closed
-ones are soon answered again. -/
+ones are soon answered again. Only what a depth-free search found is kept: a search that poses no nested problem
+(synthPending) reads nothing of Lean's run cache but its own entry, and leaves nothing else there, so an answer from the
+scope stands for it in any run. A search that poses nested problems reads their answers in the run cache and leaves
+them there, keyed without the settings they were found under: a run that took its answer from the scope would neither
+read what it cached before, under other settings, nor leave what its later searches, under other settings, read (B695). -/
 private def SharedSlot.insert (slot : SharedSlot) (answer : SharedSynthInstanceAnswer) : BaseIO Unit := do
-  let key := if answer.depthFree then { slot.key with synthPendingDepth := 0 } else slot.key
+  unless answer.depthFree do return
+  let key := { slot.key with synthPendingDepth := 0 }
   slot.shard.modify fun (size, c) =>
     if size < sharedSynthInstanceShardCapacity then (size + 1, c.insert key answer)
     else (1, ({} : PersistentHashMap _ _).insert key answer)
