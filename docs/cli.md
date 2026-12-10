@@ -55,7 +55,8 @@ declares unless it imports it as a module, which must be built first (`lake
 build`). Files that share their imports load them once and are checked in
 parallel, including files written with Lean's `module` system. Files with other
 imports are checked at the same time, each set of imports loaded by a process of
-its own, with at most `--jobs` files checked at once in all. Leaner reports a file as soon as its check ends, so the order of the
+its own, with at most `--jobs` files checked at once in all. These processes end
+with `leaner check`, whatever ends it, a signal or a kill included. Leaner reports a file as soon as its check ends, so the order of the
 entries can differ from run to run; the summary comes last.
 
 These things still differ from `lean`:

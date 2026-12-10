@@ -311,11 +311,16 @@ LEAN_EXPORT lean_obj_res lean_turbo_owner_pipe(lean_obj_arg w) {
   return lean_io_result_mk_ok(lean_box_uint32(mine));
 }
 
+static void lean_turbo_remove_own_dir(void);
+
 static void *lean_turbo_watch_owner(void *end) {
   char byte;
   ssize_t n;
   do n = read((int)(intptr_t)end, &byte, 1); while (n > 0 || (n < 0 && errno == EINTR));
-  if (n == 0) _exit(1);
+  if (n == 0) {
+    lean_turbo_remove_own_dir();
+    _exit(1);
+  }
   return NULL;
 }
 
@@ -439,6 +444,13 @@ static void lean_turbo_remove_tree(const char *path, int depth) {
     closedir(dir);
   }
   (void)rmdir(path);
+}
+
+/* Removes the calling process's own directory, if it made one; a forked process has none of its own. A process that
+   ends with its owner (`lean_turbo_end_with`), as a pool that `leaner check` runs does when `leaner` is gone (B611),
+   removes it so, as one that a signal ends does. */
+static void lean_turbo_remove_own_dir(void) {
+  if (g_turbo_dir_owner != 0 && getpid() == g_turbo_dir_owner) lean_turbo_remove_tree(g_turbo_dir, 0);
 }
 
 static void *lean_turbo_clean_at_end(void *unused) {

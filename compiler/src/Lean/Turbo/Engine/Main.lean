@@ -184,6 +184,9 @@ structure Config where
   headerFile : Option String := none
   /-- Set at run time: the pool's pipe (`ownerPipe`), by which its workers end when it is gone. -/
   owner : UInt32 := 0xFFFFFFFF
+  /-- `--owner PIPE`, from `leaner check` to a pool it runs: its pipe (`ownerPipe`), by which the pool ends, its workers
+      with it, when `leaner` is gone. -/
+  ownedBy : UInt32 := 0xFFFFFFFF
   /-- Set at run time: the pool reaps its workers' subtrees, so a worker exits without waiting for
   the workers it forked (`spawnWorkers`); 100 ms of teardown chained up the fork tree otherwise. -/
   orphansReaped : Bool := false
@@ -265,7 +268,7 @@ private def valueFlags : List String :=
    "--window", "--export-terms", "--heartbeats", "--mode", "--tactic-lanes", "--native-tactics",
    "--export-delta", "--delta-base-id", "--export-statements", "--snapshot",
    "--save-snapshot", "--candidate-snapshots", "--header-cache", "--header-prefixes", "--deadline-ms",
-   "--block-helpers", "--header-file"]
+   "--block-helpers", "--header-file", "--owner"]
 
 /--
 Parse the batch engine's arguments, rejecting anything it does not understand.
@@ -290,6 +293,7 @@ def parseArgs (args : List String) : Except String Config := do
     | "--no-axioms" :: t    => c := { c with axioms := false }; rest := t
     | "--auto-implicit" :: _ => throw "--auto-implicit is incompatible with trusted statement binding"
     | "--no-pin" :: t       => c := { c with pin := false }; rest := t
+    | "--owner" :: v :: t   => c := { c with ownedBy := (← natArg "--owner" v).toUInt32 }; rest := t
     | "--window" :: v :: t  => c := { c with window := some ((← natArg "--window" v).max 1) }; rest := t
     | "--kernel-bench" :: t => c := { c with kernelBench := true }; rest := t
     | "--export-terms" :: v :: t => c := { c with exportDir := some v }; rest := t
@@ -1560,6 +1564,10 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
       exitNow 0
       return
     | none => pure ()
+    -- Run by `leaner check`, the pool ends when `leaner` is gone, its workers with it. Killed, `leaner` left them
+    -- running until their next verdict, whose write failed: for a proof that never looks up, until `--timeout`
+    -- (B611). A thread of its own waits for that, started once every worker is forked.
+    endWith cfg.ownedBy
     let tFork ← IO.monoMsNow
     IO.eprintln s!"[leaner] forked {total} workers ({n} active, {resident} spare, {spares - resident} more on demand) in {tFork - tFifo1} ms, {total * 2} fifos in {tFifo1 - tFifo0} ms, pin={cfg.pin}{if cpus.isEmpty then "" else s!" (first cpus {cpus.toList.take 8})"}"
 

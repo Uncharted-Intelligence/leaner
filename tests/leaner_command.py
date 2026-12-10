@@ -538,6 +538,74 @@ class LeanerCheck(unittest.TestCase):
                 self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
                 self.assertEqual([json.loads(line)["id"] for line in done.stdout.splitlines()], ids)
 
+    def test_a_signal_or_a_kill_that_ends_leaner_check_ends_its_pools(self):
+        # `leaner check` runs each group's pool as a child with pipes. Ended by SIGTERM or SIGKILL, as a program ends a
+        # check it started, `leaner` left the pool and its workers running until their next verdict, whose write to the
+        # gone `leaner` failed: for a proof that never looks up, until `--timeout` ended it, a minute by default (B611).
+        if shutil.which("pgrep") is None:
+            self.skipTest("needs pgrep")
+
+        def default_signals():
+            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                signal.signal(sig, signal.SIG_DFL)
+
+        def descendants(pid):
+            found, parents = [], [pid]
+            while parents:
+                parents = [int(child) for parent in parents
+                           for child in subprocess.run(["pgrep", "-P", str(parent)], text=True,
+                                                       capture_output=True).stdout.split()]
+                found += parents
+            return found
+
+        def running(pids):
+            # A zombie has ended; one whose parent is gone stays so where nothing reaps it, as in some containers.
+            if not pids:
+                return []
+            listed = subprocess.run(["ps", "-o", "pid=,stat=", "-p", ",".join(map(str, pids))], text=True,
+                                    capture_output=True)
+            return [int(row.split()[0]) for row in listed.stdout.splitlines()
+                    if len(row.split()) == 2 and not row.split()[1].startswith("Z")]
+
+        # A proof that never ends and never looks up: only its worker's end ends it.
+        stuck = ("import Lean\n\ntheorem t : True := by\n  run_tac do\n    let mut i := 0\n    while true do\n"
+                 "      i := i + 1\n  trivial\n")
+        (self.dir / "stuck").mkdir()
+        for name in ("one.lean", "two.lean"):
+            (self.dir / "stuck" / name).write_text(stuck)
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            with self.subTest(signal=sig.name), tempfile.TemporaryDirectory(prefix="leaner-tmp-") as tmp:
+                # The pool makes its own directory there, and removes it as it ends.
+                proc = subprocess.Popen([str(LEANER), "check", "stuck", "--jobs", "2"], cwd=self.dir,
+                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                                        env=dict(ENV, TMPDIR=tmp), preexec_fn=default_signals)
+                under = []
+                try:
+                    # The pool and its two workers, once they run, and a moment for the workers to reach the proofs.
+                    deadline = time.monotonic() + 60
+                    while len(descendants(proc.pid)) < 3 and time.monotonic() < deadline:
+                        time.sleep(0.1)
+                    time.sleep(3)
+                    under = descendants(proc.pid)
+                    self.assertGreaterEqual(len(under), 3, "the pool and its workers did not start")
+                    proc.send_signal(sig)
+                    proc.wait(timeout=30)
+                    deadline = time.monotonic() + 20
+                    while running(under) and time.monotonic() < deadline:
+                        time.sleep(0.1)
+                    self.assertEqual(running(under), [], f"still running after {sig.name} ended leaner check")
+                    self.assertEqual(os.listdir(tmp), [])
+                finally:
+                    for pid in running(under):
+                        try:
+                            os.kill(pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+                    proc.stdout.close()
+
     def test_a_file_that_is_not_utf8_is_read_as_lean_reads_it(self):
         # `lean` reads bytes that are not UTF-8 as U+FFFD; here they stand in a comment, so the file is correct.
         # Such a file stopped the whole run (exit 2, no verdicts for the others).

@@ -412,13 +412,20 @@ private def withTempHeaderFile (spec : HeaderSpec) (k : Option System.FilePath �
       handle.flush
       k (some path)
 
+/-- The read end of this process's pipe, which a process it spawns inherits, and by which that process ends when this
+one is gone (`--owner`). -/
+@[extern "lean_turbo_owner_pipe"] private opaque ownerPipe : IO UInt32
+
 /-- Checks `jobs` in one engine pool and passes each verdict, with the engine's line, to `report` as it
-comes; returns the ids answered, the engine's exit status and its last log line, if it wrote one. -/
+comes; returns the ids answered, the engine's exit status and its last log line, if it wrote one. The pool ends when
+this process does, whatever ends it: killed, `leaner check` left the pool and its workers running until their next
+verdict, for a proof that never looks up until `--timeout` (B611). -/
 private def runPool (s : Settings) (spec : HeaderSpec) (files : Bool) (jobs : Array Job)
     (report : Verdict → String → IO Unit) : IO (Std.HashSet String × UInt32 × Option String) := do
   withTempHeaderFile spec fun headerFile? => do
     let child ← IO.Process.spawn {
-      cmd := (← IO.appPath).toString, args := poolArgs s spec headerFile? files, env := (← environment)
+      cmd := (← IO.appPath).toString, env := (← environment)
+      args := poolArgs s spec headerFile? files ++ #["--owner", toString (← ownerPipe)]
       stdin := .piped, stdout := .piped, stderr := .piped }
     -- A thread of its own: the reads of pools checked side by side must not wait for each other.
     let log ← IO.asTask (prio := .dedicated) child.stderr.readToEnd
@@ -633,6 +640,9 @@ def check (s : Settings) : IO UInt32 := do
   -- (exit 2), but the other groups are still checked and reported.
   let order := groups.qsort fun (a, _, x) (b, _, y) =>
     x.size > y.size || (x.size == y.size && a.sortKey < b.sortKey)
+  -- The pipe by which the pools end with this process, made before any pool starts: a pool started from another
+  -- thread while it was being made could take its other end, and outlive this process as before (B611).
+  let _ ← ownerPipe
   let mut running : List (Task (Nat × Except IO.Error Bool)) := []
   let mut free := s.jobs
   let mut answered := true
