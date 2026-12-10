@@ -108,10 +108,16 @@ worker forks them, so not under `--mt-workers`, nor for a whole file without
 `--linters`: the linters read a command's info trees, and a block a helper
 proves leaves none in its worker, so their warnings about what is in it, which
 `warningAsError` makes errors and `#guard_msgs` compares, would be missed.
-A message can name an anonymous metavariable by a number other than `lean`'s
-(`?m.18` for `?m.14`): the number counts the metavariables made before it in the
-process that proved the block, and a block that another process proved, or that
-was proved again where the blocks join, follows other work than in `lean`.
+With helpers, what a block declares is named under the block, wherever it is
+proved: the axiom `native_decide` declares in a block is
+`proof._pb.1.1._native.native_decide.ax_1` where `lean` names it
+`proof._native.native_decide.ax_1`, a verdict's `axioms` names it so, and its
+`decls` leaves it out, as it leaves out the blocks' own theorems. A message
+can name an anonymous metavariable by a number other than `lean`'s (`?m.18`
+for `?m.14`): the number counts the metavariables made before it in the
+process that proved the block, and a block that another process proved, or
+that was proved again where the blocks join, follows other work than in
+`lean`.
 
 ## Repeated work
 

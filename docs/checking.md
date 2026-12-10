@@ -217,7 +217,16 @@ accepted was up to 10 below (up to 9%) the least that
 `lean -DautoImplicit=false -DrelaxedAutoImplicit=false` accepts for the same
 text in a file `A.lean`, and on 155 generated proofs of `decide +kernel`, `rfl`,
 `omega` and `simp` steps, up to 28 below (465 against 437) and up to 11% below
-(210 against 186), the most for `omega` over long sums; it never needed more than `lean`. A typeclass search can count far
+(210 against 186), the most for `omega` over long sums; it never needed more than `lean`.
+On 240 more, with definitions and theorems before the proof, it never needed more
+either, and took up to 13% less (147 against 169, again for `omega`), and far
+less where an earlier theorem of the same candidate proves what a step of the proof
+proves again: after `theorem t0 : (List.replicate 250 2).sum = 500 := by decide +kernel`,
+a proof whose `have` states the same, by the same tactic, took 30 where `lean` takes
+126. The checker elaborates a candidate's theorems in order, each proof with its
+statement (above), as `lean -DElab.async=false` does, which takes 30 too: the
+proof finds the lemma that `decide +kernel` made for `t0` in Lean's cache, where
+`lean`'s default elaborates each proof apart and makes it again. A typeclass search can count far
 less: three `repr` searches over `List`s nested 100 to 102 deep pass
 `synthInstance.maxHeartbeats` 210 in Leaner's `lean` and 310 in Lean's, which
 rejects them at 308. Every such judgment holds too.
