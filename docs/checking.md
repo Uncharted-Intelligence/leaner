@@ -158,7 +158,12 @@ has a `status` (`checked`, `timeout`, `canceled`, `worker-exited`,
 Without `--strict`, Leaner accepts what Lean accepts: `sorry` (reported as
 `used_sorry`), axioms the candidate declares (`declared_axiom`), and
 `native_decide`. A rejected verdict may have empty `decls` and `axioms`; that does
-not certify anything about a proof that was never completed. The pool does not run
+not certify anything about a proof that was never completed. The code a candidate
+runs there (`#eval`, `run_tac`, a tactic or an elaborator it defines) runs in the
+process that checks it, with that process's rights, as it runs in `lean`: it can
+change what the process reports, for its own proof and for the ones after it.
+Check text you do not trust with `--strict` and in a sandbox
+([What Leaner trusts](../README.md#what-leaner-trusts)). The pool does not run
 Lean's linters unless `--linters` is given, so their warnings, which `set_option
 warningAsError true` would make errors in `lean`, are neither reported nor errors.
 Whole files (`--files`) run them, as `lean` does, unless `--strict` is given.
