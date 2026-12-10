@@ -305,6 +305,10 @@ def run_tactic(strict: bool = False) -> None:
             if isinstance(sid, int) and 0 <= sid < len(states):
                 states[sid] = None
             print(json.dumps({"id": rid, "ok": True}))
+        elif op == "reset":
+            # As the engine: every state is dropped, and no id is handed out again.
+            states = [None] * len(states)
+            print(json.dumps({"id": rid, "ok": True}))
         elif op == "stats":
             print(json.dumps({
                 "id": rid, "ok": True,

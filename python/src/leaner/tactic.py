@@ -750,6 +750,18 @@ class TacticServer:
         response, _ = self._request({"op": "drop", "state": state.state_id}, state)
         self._require_ok(response, "drop")
 
+    def _forget_states(self) -> None:
+        """Drop every state the process holds (the engine's `reset`, which never hands an id out again), for a
+        lease that ends: a search drops its own states, and a lease kept them for the process's life (B662). Best
+        effort, and not worth starting a process for."""
+        with self._lock:
+            if self._retired or self._proc is None or self._proc.poll() is not None or not self._ready:
+                return
+            try:
+                self._request({"op": "reset"})
+            except LeanerError:
+                pass
+
     def drop_all(self, states: Iterable[ProofState]) -> None:
         for state in states:
             try:
@@ -1002,4 +1014,8 @@ class _Lease:
         return self._server
 
     def __exit__(self, *_exc: object) -> None:
-        self._pool._release(self._index)
+        try:
+            # The server is the lease's alone, so every state on it is the lease's (B662).
+            self._server._forget_states()
+        finally:
+            self._pool._release(self._index)

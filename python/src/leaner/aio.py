@@ -395,6 +395,17 @@ class AsyncTacticServer:
                 raise LeanerError("tactic server is closed")
             await self._hard_restart_unlocked()
 
+    async def _forget_states(self) -> None:
+        """Drop every state the process holds (the engine's `reset`, which never hands an id out again), for a
+        session that ends: a search drops its own states, and a session kept them for the process's life (B662).
+        Best effort, and not worth starting a process for."""
+        if self._closed or not self._started or not self._ready:
+            return
+        try:
+            await self._call({"op": "reset"})
+        except LeanerError:
+            pass
+
     async def _discard(self, epoch: int) -> None:
         """Replace the process that sent a response the client cannot use. Nothing to do once the
         server has closed, or once that process is gone already: replacing its successor would
@@ -1084,10 +1095,15 @@ class AsyncTacticServerPool:
             yield lease
         finally:
             lease._deactivate()
-            self._active_leases -= 1
-            self._leased[i] = False
-            async with self._search_room:
-                self._search_room.notify_all()
+            try:
+                # The server is the session's alone, so every state on it is the session's (B662).
+                if not self._closed:
+                    await self._servers[i]._forget_states()
+            finally:
+                self._active_leases -= 1
+                self._leased[i] = False
+                async with self._search_room:
+                    self._search_room.notify_all()
 
     @asynccontextmanager
     async def search(self) -> AsyncIterator[AsyncSearch]:

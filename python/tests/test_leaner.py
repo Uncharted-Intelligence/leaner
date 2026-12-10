@@ -1063,6 +1063,33 @@ def test_stats_and_drop(fake: Path) -> None:
         assert s.stats().live == 0
 
 
+def test_a_session_or_lease_leaves_no_states_behind(fake: Path) -> None:
+    """A session (`AsyncTacticServerPool.session()`) or a lease (`TacticServerPool.lease()`) never released the
+    states it made: they stayed in the process for its life, where a search drops its own, so a pool used one
+    problem per session grew without bound (B662). One ends with the engine's `reset`."""
+
+    async def go() -> None:
+        def factory(server_id: int) -> SubprocessJsonlTransport:
+            return SubprocessJsonlTransport((sys.executable, str(fake), "--mode", "tactic"), env=dict(os.environ))
+
+        async with AsyncTacticServerPool(size=1, transport_factory=factory) as pool:
+            for problem in range(3):
+                async with pool.session() as s:
+                    state = await s.init(f"theorem p{problem} : True := by")
+                    await s.apply_many(state, ["skip", "close it"])
+            async with pool.session() as s:
+                assert (await s.stats()).live == 0
+
+    asyncio.run(go())
+    with TacticServerPool(size=1, binary=fake, launcher=(sys.executable,), use_lake_env=False) as pool:
+        for problem in range(3):
+            with pool.lease() as server:
+                state = server.init(f"theorem p{problem} : True := by")
+                server.apply_many(state, ["skip", "close it"])
+        with pool.lease() as server:
+            assert server.stats().live == 0
+
+
 def test_pool_leases_are_exclusive(fake: Path) -> None:
     with TacticServerPool(
         size=2, binary=fake, launcher=(sys.executable,), use_lake_env=False
