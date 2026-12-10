@@ -254,6 +254,13 @@ def run_tactic(strict: bool = False) -> None:
                     raise SystemExit(124)
                 if "HANG" in tac:
                     time.sleep(3600)
+                if "SLOW" in tac:
+                    # A candidate that runs to its deadline, a second: the server fails it there and goes on to
+                    # the next, which gets a deadline of its own (B585).
+                    time.sleep(1.0)
+                    results.append({"tactic": tac, "ok": False, "ms": 1000,
+                                    "error": "tactic exceeded its 1000 ms deadline"})
+                    continue
                 if "GARBAGE" in tac:
                     print("this is not json")
                     sys.stdout.flush()

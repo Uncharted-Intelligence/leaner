@@ -698,6 +698,33 @@ def test_async_a_slow_start_is_not_charged_to_the_first_request(fake: Path, monk
     asyncio.run(go())
 
 
+def test_each_candidate_of_apply_many_gets_the_client_s_patience(fake: Path) -> None:
+    """The server gives each distinct candidate of `apply_many` a deadline of its own, one after another, so
+    four that each run to theirs take four times as long as one. The client waited `request_timeout_s` for
+    the whole request, then killed the server and every state on it (B585)."""
+    from leaner.aio import AsyncTacticServer
+
+    slow = ["SLOW a", "SLOW b", "SLOW c", "SLOW d"]
+    with server(fake, timeout_s=1, request_timeout_s=2.5) as s:
+        state = s.init("theorem t : True := by")
+        epoch = s.epoch
+        steps = s.apply_many(state, slow)
+        assert [x.ok for x in steps] == [False] * 4
+        assert all("deadline" in (x.error or "") for x in steps)
+        assert s.epoch == epoch and s.apply(state, "close it").done, "the server and its states are still there"
+
+    async def go() -> None:
+        async with AsyncTacticServer(0, binary=fake, launcher=(sys.executable,), use_lake_env=False,
+                                     timeout_s=1, request_timeout_s=2.5) as s:
+            state = await s.init("theorem t : True := by")
+            epoch = s.epoch
+            steps = await s.apply_many(state, slow)
+            assert [x.ok for x in steps] == [False] * 4
+            assert s.epoch == epoch and (await s.apply(state, "close it")).done
+
+    asyncio.run(go())
+
+
 def test_server_hard_timeout_is_classified_and_restarted(fake: Path) -> None:
     # The server answers a step that does not stop with `"exit": 124` and then exits (HARD_EXIT), or, where it cannot
     # write, exits without an answer (SILENT_EXIT). Either way the step is a hard timeout, not a tactic that failed:

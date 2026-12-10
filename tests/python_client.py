@@ -148,6 +148,16 @@ def main():
         state = server.init("theorem clientState : True := by")
         assert server.try_apply(state, "sorry").policy == "unsound"
         assert server.try_apply(state, "trivial").closed_the_proof
+    # The server gives each distinct candidate a deadline of its own, one after another: three that each run past
+    # theirs take three times one. The client waited `request_timeout_s` for the whole request, then killed the server
+    # and its states (B585).
+    with TacticServer(**common, timeout_s=1, request_timeout_s=3) as server:
+        state = server.init("theorem clientSlow : True := by")
+        epoch = server.epoch
+        steps = server.apply_many(state, [f"run_tac do IO.sleep {1500 + i}" for i in range(3)])
+        assert [s.ok for s in steps] == [False, False, False], steps
+        assert all("deadline" in s.error for s in steps), steps
+        assert server.epoch == epoch and server.apply(state, "trivial").proved
     # A step that never stops: the server answers it with `"exit": 124` and ends, its states with it. That is a hard
     # timeout, after which the client starts a new server, not a tactic that failed on a server still there (B575).
     spin = "partial def spin (n : Nat) : Bool := spin (n + 1)"

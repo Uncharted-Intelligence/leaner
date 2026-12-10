@@ -42,7 +42,7 @@ from .errors import (
 )
 from .options import json_line, strict_args
 from .results import ProofState, ServerStats, StepResult
-from .tactic import DEFAULT_IMPORTS, _HARD_TIMEOUT_EXIT_CODE, _as_names, tactic_server_command
+from .tactic import DEFAULT_IMPORTS, _HARD_TIMEOUT_EXIT_CODE, _as_names, _step_patience, tactic_server_command
 
 #: One response line carries a whole Lean goal state, so asyncio's 64 KiB
 #: default truncates real proof searches. A deeply instantiated Mathlib goal
@@ -279,6 +279,10 @@ class AsyncTacticServer:
         **server_options: Any,
     ) -> None:
         _check_server_options(server_options)
+        #: What the wait for a step follows (B585): the server's `timeout_s`, and whether a candidate can
+        #: run twice (`isolate_tactics`, `tactic_lanes`). Not known behind a custom transport: there each
+        #: candidate gets `request_timeout_s`.
+        self._step_options: tuple[float | None, bool, int] = (None, False, 1)
         if transport_factory is not None:
             if strict or binary is not None or project is not None or launcher or stderr_path is not None or server_options:
                 raise LeanerUsageError("server options with a custom transport must be configured on its server command")
@@ -286,6 +290,9 @@ class AsyncTacticServer:
             env = LeanerEnv.locate(
                 binary, project=project, launcher=launcher, use_lake_env=use_lake_env
             )
+            self._step_options = (server_options.get("timeout_s", 60),
+                                  bool(server_options.get("isolate_tactics", False)),
+                                  server_options.get("tactic_lanes", 1))
             args = tactic_server_command(
                 str(env.binary),
                 heartbeats=server_options.pop("heartbeats", 200_000),
@@ -385,7 +392,7 @@ class AsyncTacticServer:
         }
         if timeout_ms is not None:
             payload["timeout_ms"] = timeout_ms
-        response, epoch = await self._call(payload, state=state)
+        response, epoch = await self._call(payload, state=state, timeout_s=self._step_timeout(1, timeout_ms))
         return await self._decode_or_restart(response, epoch)
 
     async def try_apply(
@@ -424,7 +431,9 @@ class AsyncTacticServer:
         }
         if timeout_ms is not None:
             payload["timeout_ms"] = timeout_ms
-        response, epoch = await self._call(payload, state=state)
+        # The server checks equal candidates once.
+        wait = self._step_timeout(len({str(t) for t in tactics}), timeout_ms)
+        response, epoch = await self._call(payload, state=state, timeout_s=wait)
         rows = response.get("results")
         if not isinstance(rows, list) or len(rows) != len(tactics):
             await self._discard(epoch)
@@ -472,8 +481,13 @@ class AsyncTacticServer:
                 f"state is from epoch {state.epoch}; this server is on epoch {self._epoch}"
             )
 
+    def _step_timeout(self, candidates: int, timeout_ms: Any) -> float:
+        timeout_s, isolate_tactics, tactic_lanes = self._step_options
+        return _step_patience(self.request_timeout_s, candidates, timeout_ms, timeout_s,
+                              isolate_tactics, tactic_lanes)
+
     async def _call(
-        self, payload: dict[str, Any], *, state: ProofState | None = None
+        self, payload: dict[str, Any], *, state: ProofState | None = None, timeout_s: float | None = None
     ) -> tuple[Mapping[str, Any], int]:
         async with self._lock:
             if self._closed:
@@ -503,7 +517,7 @@ class AsyncTacticServer:
                     self._ready = True
                     starting = False
                 response = await self._transport.request(
-                    request, timeout_s=self.request_timeout_s
+                    request, timeout_s=self.request_timeout_s if timeout_s is None else timeout_s
                 )
                 self._validate_envelope(response, request_id)
             except asyncio.CancelledError:
@@ -896,6 +910,10 @@ class AsyncTacticServerPool:
                               start_timeout_s=start_timeout_s)
             for i in range(size)
         )
+        if transport_factory is None:
+            # Started with the pool's own command: what the wait for a step follows is known (B585).
+            for server in self._servers:
+                server._step_options = (timeout_s, isolate_tactics, tactic_lanes)
         self._lifecycle_lock = asyncio.Lock()
         self._started = False
         self._closed = False

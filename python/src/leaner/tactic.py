@@ -95,6 +95,26 @@ def _kill_process_group(process: subprocess.Popen[str]) -> None:
             pass
 
 
+def _step_patience(request_timeout_s: float, candidates: int, timeout_ms: Any, timeout_s: float | None,
+                   isolate_tactics: bool, tactic_lanes: int) -> float:
+    """How long the client waits for a step request of `candidates` distinct tactics, 0 for no limit (B585).
+
+    `request_timeout_s` bounds one step: the server gives a step its deadline, and up to 30 s more to
+    unwind. It gives each distinct candidate of `apply_many` a deadline of its own, one after another, so
+    the client waits that long for each. A candidate can run twice: under `isolate_tactics`, in its probe
+    and again in the server once the probe succeeds; with lanes, in a lane and again in the server when the
+    lanes cannot keep what it did. A step's own `timeout_ms` beyond the server's `timeout_s` is added to
+    each.
+    """
+    if request_timeout_s <= 0:
+        return 0
+    per = request_timeout_s
+    if type(timeout_ms) is int and timeout_ms > 0 and timeout_s is not None:
+        per += max(0.0, timeout_ms / 1000 - timeout_s)
+    twice = isolate_tactics or (tactic_lanes > 1 and candidates > 1)
+    return per * max(1, candidates) * (2 if twice else 1)
+
+
 def _validate_tactic_lanes(tactic_lanes: int, isolate_tactics: bool) -> None:
     if type(tactic_lanes) is not int or not 1 <= tactic_lanes <= 4:
         raise LeanerUsageError("tactic_lanes must be an integer between 1 and 4")
@@ -203,10 +223,12 @@ class TacticServer:
         #: on the first search: a few seconds on up to 16 threads before the
         #: first request instead of a slower first search.
         self.prebuild_search = prebuild_search
-        #: The client's own patience, which must exceed the server's own
+        #: The client's own patience for one step, which must exceed the server's own
         #: `timeout_s` by more than 30 s, or a tactic the server would have failed
         #: cleanly instead kills the process: the server answers a step whose
-        #: kernel call is still unwinding up to 30 s past its timeout.
+        #: kernel call is still unwinding up to 30 s past its timeout. `apply_many`
+        #: waits that long for each distinct candidate, which the server gives a
+        #: deadline of its own, one after another (`_step_patience`, B585).
         self.request_timeout_s = request_timeout_s
         #: How long a new process may take to start (its import, and `prebuild_search`'s indexes)
         #: before it answers. Its first request waits for that under this limit, not under
@@ -354,8 +376,12 @@ class TacticServer:
                 f"(it restarted, so every earlier state is gone)"
             )
 
+    def _step_timeout(self, candidates: int, timeout_ms: Any) -> float:
+        return _step_patience(self.request_timeout_s, candidates, timeout_ms, self.timeout_s,
+                              self.isolate_tactics, self.tactic_lanes)
+
     def _request(
-        self, payload: Mapping[str, Any], state: ProofState | None = None
+        self, payload: Mapping[str, Any], state: ProofState | None = None, *, timeout_s: float | None = None
     ) -> tuple[dict[str, Any], int]:
         with self._lock:
             # Start (or replace a dead process) first, then check the handle: a process found dead
@@ -371,7 +397,8 @@ class TacticServer:
                 # became usable.
                 self._exchange({"op": "stats"}, self.start_timeout_s, starting=True)
                 self._ready = True
-            return self._exchange(payload, self.request_timeout_s), self._epoch
+            wait = self.request_timeout_s if timeout_s is None else timeout_s
+            return self._exchange(payload, wait), self._epoch
 
     def _exchange(
         self, payload: Mapping[str, Any], timeout_s: float, *, starting: bool = False
@@ -587,7 +614,7 @@ class TacticServer:
         }
         if timeout_ms is not None:
             payload["timeout_ms"] = timeout_ms
-        response, epoch = self._request(payload, state)
+        response, epoch = self._request(payload, state, timeout_s=self._step_timeout(1, timeout_ms))
         self._require_ok(response, "apply")
         return self._decode_state(response, epoch)
 
@@ -636,7 +663,9 @@ class TacticServer:
         }
         if timeout_ms is not None:
             payload["timeout_ms"] = timeout_ms
-        response, epoch = self._request(payload, state)
+        # The server checks equal candidates once.
+        wait = self._step_timeout(len({str(t) for t in tactics}), timeout_ms)
+        response, epoch = self._request(payload, state, timeout_s=wait)
         self._require_ok(response, "apply_many")
         rows = response.get("results")
         if not isinstance(rows, list) or len(rows) != len(tactics):
