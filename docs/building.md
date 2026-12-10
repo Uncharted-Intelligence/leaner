@@ -335,9 +335,9 @@ only Leaner has: only Leaner runs it. The other way round, a module that stock
 Lean compiled without the module system can call a specialization that Lean's
 own code makes in stock Lean but not in Leaner, whose code differs: Leaner then
 stops with `unknown declaration` when it runs that code, or, for a few of them,
-calls a different specialization that has the same name in Leaner. Mathlib and
-the packages it uses call none of them, which `scripts/check-ir-abi.py --uses`
-checks (below). Within Leaner, `lake build` and `lake
+calls a different specialization that has the same name in Leaner. Mathlib for
+v4.35.0 and the packages it uses call none of them, which
+`scripts/check-ir-abi.py --uses` checks (below). Within Leaner, `lake build` and `lake
 build --fresh` write the same bytes.
 
 To compare with Lean's behavior, each shortcut can be turned off by setting an

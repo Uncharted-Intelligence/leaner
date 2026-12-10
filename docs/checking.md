@@ -216,18 +216,20 @@ the checker keeps of a candidate need (`--candidate-snapshots`) is not counted,
 as `lean` makes none, nor is looking up, reusing or cancelling those of the
 statement's earlier candidates: a reused step is charged what elaborating it
 took. On seven proofs measured on v4.35.0, the least `maxHeartbeats` the pool
-accepted was up to 10 below (up to 9%) the least that
+accepted was up to 10 below (up to 9%) the least that Leaner's own
 `lean -DautoImplicit=false -DrelaxedAutoImplicit=false` accepts for the same
 text in a file `A.lean`, and on 155 generated proofs of `decide +kernel`, `rfl`,
 `omega` and `simp` steps, up to 28 below (437 against 465) and up to 11% below
-(186 against 210), the most for `omega` over long sums; it never needed more than `lean`.
+(186 against 210), the most for `omega` over long sums; it never needed more than
+that `lean`, whose least was never above stock Lean's on the 155.
 On 240 more, with definitions and theorems before the proof, it never needed more
 either, and took up to 13% less (147 against 169, again for `omega`), and far
 less where an earlier theorem of the same candidate proves what a step of the proof
 proves again: after `theorem t0 : (List.replicate 250 2).sum = 500 := by decide +kernel`,
-a proof whose `have` states the same, by the same tactic, took 30 where `lean` takes
-126. The checker elaborates a candidate's theorems in order, each proof with its
-statement (above), as `lean -DElab.async=false` does, which takes 30 too: the
+a proof whose `have` states the same, by the same tactic, took 30 where Leaner's
+`lean` takes 126 and stock Lean 138. The checker elaborates a candidate's theorems
+in order, each proof with its statement (above), as `lean -DElab.async=false` does,
+which takes 30 too (stock Lean 31): the
 proof finds the lemma that `decide +kernel` made for `t0` in Lean's cache, where
 `lean`'s default elaborates each proof apart and makes it again. A typeclass search can count far
 less: three `repr` searches over `List`s nested 100 to 102 deep pass
