@@ -436,6 +436,31 @@ class LeanerCheck(unittest.TestCase):
         self.assertIn("✗ late.lean:3:0: invalid 'import' command, it must be used in the beginning of the file",
                       done.stdout.splitlines())
 
+    def test_a_syntax_error_leaves_the_rest_of_the_file_checked_as_lean_checks_it(self):
+        # `lean` reports a command that its parser recovered over, and goes on to the commands after it, whose errors
+        # it reports too. `leaner check` stopped there, with an error of its own and without a place, "syntax error:
+        # parser recovered over missing input", and reported nothing of the rest (B616).
+        (self.dir / "syntax.lean").write_text("theorem t : 1 = 1 := by\n  exact (rfl\n\ntheorem u : 2 = 3 := rfl\n")
+        done = leaner("check", "syntax.lean", "--json", cwd=self.dir)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        verdict = json.loads(done.stdout)
+        self.assertEqual((verdict["ok"], [error.split("\n")[0] for error in verdict["errors"]]),
+                         (False, ["2:12: unexpected token 'theorem'; expected ')', ',' or ':'",
+                                  "4:0: Not a definitional equality: the left-hand side", "4:21: Type mismatch"]))
+
+    def test_a_syntax_error_ends_a_file_at_once_under_stop_at_first_error(self):
+        # Under `--stop-at-first-error` the parser's error decides the file, and the command the parser recovered over
+        # is not elaborated, as it is without the flag (B616): there its errors are suppressed, as `lean` suppresses
+        # them, and a slow one ran on to the deadline, which was reported in place of the parser's error (B625).
+        (self.dir / "stop.lean").write_text("theorem t : True := by\n  sleep 12000\n  exact (rfl\n\n"
+                                            "theorem u : 2 = 3 := rfl\n")
+        done = leaner("check", "stop.lean", "--json", "--stop-at-first-error", "--timeout", "5", cwd=self.dir)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        verdict = json.loads(done.stdout)
+        self.assertEqual((verdict["ok"], [error.split("\n")[0] for error in verdict["errors"]]),
+                         (False, ["3:12: unexpected token 'theorem'; expected ')', ',' or ':'",
+                                  "syntax error: parser recovered over missing input"]))
+
     def test_a_list_that_cannot_be_read_leaves_the_other_inputs_checked(self):
         # A proof list that does not exist, or has a line that is not a JSON object, is an error (exit 2), and its
         # proofs are not checked; the other files and lists still are, as docs/cli.md says. One such list ended the

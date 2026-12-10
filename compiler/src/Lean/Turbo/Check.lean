@@ -697,8 +697,10 @@ private partial def reservedOption? (stx : Syntax) : Option Name :=
   let here := (optionName? stx).filter (· == `synthInstance.sharedScope)
   here.orElse fun _ => stx.getArgs.findSome? reservedOption?
 
-private def syntaxError? (stx : Syntax) (rl := false) : Option String :=
-  if stx.hasMissing then some "syntax error: parser recovered over missing input"
+/-- Why `stx` is not elaborated, if it is not. With `partialOk`, a command that the parser recovered over is elaborated
+as `lean` elaborates it, its own errors kept to the parser's (`suppressElabErrors`). -/
+private def syntaxError? (stx : Syntax) (rl := false) (partialOk := false) : Option String :=
+  if stx.hasMissing && !partialOk then some "syntax error: parser recovered over missing input"
   else if rl && Parser.isTerminalCommand stx then some "terminal command is not allowed in checked text"
   else if let some n := reservedOption? stx then some s!"option `{n}` is reserved for the checker"
   else if !rl then none else (forbiddenOption? stx).map fun n => s!"option `{n}` is not allowed in checked text"
@@ -765,7 +767,13 @@ where
     if rl then
       if let some r := Policy.checkCommand locals stx then
         return { run with error := r.message, policy := r.rule.name }
-    if let some error := syntaxError? stx restrictOptions then return { run with error }
+    -- A whole file goes on after a command that its parser recovered over, as `lean` does, which reports the errors
+    -- of the commands after it too; it stopped there, with an error of its own (B616). A candidate stops there, and so
+    -- does a file under `--strict`, whose policy read its commands only up to there (`prepass`), and one under
+    -- `--stop-at-first-error`, which the parser's error ends: elaborated, the command would run on with its errors
+    -- suppressed as `lean` suppresses them, a slow one to the deadline, which was then reported in its place (B625).
+    if let some error := syntaxError? stx restrictOptions (partialOk := fileHeader && !rl && !stop) then
+      return { run with error }
     -- Reparse in the new document: a suffix can extend the previous final command. Source
     -- agreement alone is insufficient, and Syntax equality alone ignores source positions.
     let old? := if reuse then prefix?.bind fun (shared, steps) =>
