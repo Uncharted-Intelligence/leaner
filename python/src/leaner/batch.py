@@ -71,6 +71,18 @@ class CheckRequest:
     #: Optional caller-owned metadata, ignored by the engine.
     metadata: Mapping[str, Any] | None = None
 
+    def __post_init__(self) -> None:
+        # The engine answers under the id as a string: an int id came back as another one, and the resident checker
+        # failed with a bare KeyError, the batch checker with a broken one-verdict guarantee (B665).
+        if not isinstance(self.id, str) or not isinstance(self.cmd, str):
+            raise LeanerUsageError(
+                f"CheckRequest's id and cmd must be strings, not {type(self.id).__name__} and {type(self.cmd).__name__}"
+            )
+        for name in ("target", "header", "statement"):
+            value = getattr(self, name)
+            if value is not None and not isinstance(value, str):
+                raise LeanerUsageError(f"CheckRequest's {name} must be a string or None, not {type(value).__name__}")
+
     def to_json(self) -> dict[str, Any]:
         row: dict[str, Any] = {"id": self.id, "cmd": self.cmd}
         if self.target is not None:

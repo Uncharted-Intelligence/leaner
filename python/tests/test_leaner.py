@@ -174,6 +174,18 @@ def test_the_clients_speak_utf_8_whatever_the_locale(tmp_path: Path, fake: Path)
     assert out[1:4] == [ascii(["theorem t : \u2200 n : Nat, n = n := fun n => rfl"]), "1", "True"]
 
 
+def test_a_request_id_must_be_a_string(fake: Path) -> None:
+    """A `CheckRequest` with an int id went to the engine, which answers under the id as a string: the resident
+    checker failed with a bare KeyError, the batch checker said the engine broke its one-verdict guarantee (B665).
+    It is refused where it is made; mappings and pairs still convert their ids with `str`."""
+    for bad in (dict(id=7, cmd="theorem t : True := trivial"), dict(id="a", cmd=None),
+                dict(id="a", cmd="c", target=1), dict(id="a", cmd="c", statement=b"True")):
+        with pytest.raises(LeanerUsageError, match="CheckRequest"):
+            CheckRequest(**bad)
+    with resident(fake) as rc:
+        assert [r.id for r in rc.check([{"id": 7, "cmd": "theorem a : 1 = 1 := rfl"}])] == ["7"]
+
+
 # ---------------------------------------------------------------- resident --
 def test_resident_checker_keeps_one_process_across_batches(fake: Path) -> None:
     with resident(fake) as rc:
