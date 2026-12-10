@@ -39,7 +39,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import sys
+import tempfile
 import time
 
 BATCH_MODES = {"pool", "fork", "inline", "kernel"}
@@ -80,6 +82,8 @@ def parse_args(argv: list[str]) -> dict[str, object]:
             if i + 1 >= len(argv):
                 die(f"{a}: missing value")
             v = argv[i + 1]
+            if a == "--scratch":
+                opts["scratch"] = v
             if a == "--mode":
                 if v not in ALL_MODES:
                     die(f"--mode: unknown mode '{v}'")
@@ -411,6 +415,16 @@ def run_leaner(argv: list[str]) -> None:
     raise SystemExit(1 if miscount or any(not row["ok"] or row.get("used_sorry") for row in rows) else 0)
 
 
+def own_directory(scratch: object) -> str:
+    """As the engine: a directory of the process's own, `DIR/leaner-<pid>-0` inside `--scratch DIR`, else one in the
+    system's temporary directory, removed on the way out, which a process killed with SIGKILL never takes."""
+    if isinstance(scratch, str) and scratch:
+        path = os.path.join(scratch, f"leaner-{os.getpid()}-0")
+        os.makedirs(path)
+        return path
+    return tempfile.mkdtemp()
+
+
 def main() -> None:
     # A stand-in named `lean` is started as the engine is: `lean -j2 --turbo ...`.
     argv = sys.argv[1:]
@@ -423,12 +437,16 @@ def main() -> None:
         print(json.dumps({"name": "g1", "ok": True, "error": None,
                           "axioms": ["propext"], "us": 5}))
         return
-    if opts["mode"] == "tactic":
-        run_tactic(strict=bool(opts["strict"]))
-    else:
-        if opts["stream"] and opts["mode"] not in ("pool", "kernel"):
-            die(f"--stream is only valid with --mode pool or kernel: {opts['mode']} answers in request order from a batch read up front")
-        run_batch(stream=bool(opts["stream"]), kernel=opts["mode"] == "kernel")
+    own = own_directory(opts.get("scratch"))
+    try:
+        if opts["mode"] == "tactic":
+            run_tactic(strict=bool(opts["strict"]))
+        else:
+            if opts["stream"] and opts["mode"] not in ("pool", "kernel"):
+                die(f"--stream is only valid with --mode pool or kernel: {opts['mode']} answers in request order from a batch read up front")
+            run_batch(stream=bool(opts["stream"]), kernel=opts["mode"] == "kernel")
+    finally:
+        shutil.rmtree(own, ignore_errors=True)
 
 
 if __name__ == "__main__":

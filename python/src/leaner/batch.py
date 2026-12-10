@@ -43,7 +43,7 @@ from typing import Any
 
 from .binary import LeanerEnv
 from .errors import LeanerError, LeanerProtocolError, LeanerTimeout, LeanerUsageError
-from .options import BatchOptions, json_line
+from .options import BatchOptions, json_line, make_scratch, remove_scratch
 from .results import CheckResult, TermResult
 
 
@@ -163,6 +163,11 @@ class BatchChecker:
             self.stderr_path.parent.mkdir(parents=True, exist_ok=True)
             handle = self.stderr_path.open("ab", buffering=0)
             stderr_target = handle
+        # Unless the caller gave one: a directory of the client's own for the one the engine makes for itself,
+        # removed below also when the process was killed, which leaves its own (B586).
+        scratch = None if self.options.scratch else make_scratch()
+        if scratch is not None:
+            command = (*command, "--scratch", scratch)
         try:
             proc = subprocess.run(
                 command,
@@ -176,6 +181,7 @@ class BatchChecker:
         finally:
             if handle is not None:
                 handle.close()
+            remove_scratch(scratch)
         self.last_stderr = proc.stderr or ""
         if proc.returncode == 2:
             # Exit 2 is the binary's "I do not understand this argument".
@@ -356,6 +362,8 @@ class ResidentChecker:
             )
         self.stderr_path = Path(stderr_path) if stderr_path is not None else None
         self._proc: subprocess.Popen[str] | None = None
+        #: The process's `--scratch` directory, unless the caller gave one; removed in `close` (B586).
+        self._scratch: str | None = None
         self._stderr_handle: Any = None
         #: Serializes writes to the engine: `cancel` may be called from another thread while a
         #: `check_unordered` is being consumed.
@@ -389,16 +397,26 @@ class ResidentChecker:
             self.stderr_path.parent.mkdir(parents=True, exist_ok=True)
             self._stderr_handle = self.stderr_path.open("ab", buffering=0)
             stderr_target = self._stderr_handle
-        self._proc = subprocess.Popen(
-            command,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=stderr_target,
-            text=True,
-            bufsize=1,
-            cwd=self.env.cwd,
-            env=self.env.environ(),
-        )
+        if not self.options.scratch:
+            # A directory of the client's own, removed in `close` once the process is gone: killed there, the
+            # process does not remove the one it made for itself (B586).
+            self._scratch = make_scratch()
+            command = (*command, "--scratch", self._scratch)
+        try:
+            self._proc = subprocess.Popen(
+                command,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=stderr_target,
+                text=True,
+                bufsize=1,
+                cwd=self.env.cwd,
+                env=self.env.environ(),
+            )
+        except BaseException:
+            remove_scratch(self._scratch)
+            self._scratch = None
+            raise
 
     def close(self) -> None:
         """Close the engine's stdin, which ends it, and wait for it."""
@@ -412,6 +430,8 @@ class ResidentChecker:
             except Exception:
                 proc.kill()
                 proc.wait(timeout=30)
+        remove_scratch(self._scratch)
+        self._scratch = None
         if self._stderr_handle is not None:
             self._stderr_handle.close()
             self._stderr_handle = None

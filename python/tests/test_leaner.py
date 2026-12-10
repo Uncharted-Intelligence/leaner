@@ -725,6 +725,36 @@ def test_each_candidate_of_apply_many_gets_the_client_s_patience(fake: Path) -> 
     asyncio.run(go())
 
 
+def test_a_closed_server_leaves_no_directory_behind(fake: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The engine makes a directory of its own for each process and removes it on its way out, which a process
+    killed with SIGKILL never takes; and the package kills a tactic server's process on every close and restart.
+    Each left a directory in TMPDIR (B586)."""
+    import tempfile
+
+    from leaner.aio import AsyncTacticServer
+
+    private = tmp_path / "tmp"
+    private.mkdir()
+    monkeypatch.setenv("TMPDIR", str(private))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    with server(fake) as s:
+        s.init("theorem t : True := by")
+        s.restart()
+        s.init("theorem u : True := by")
+
+    async def go() -> None:
+        async with AsyncTacticServer(0, binary=fake, launcher=(sys.executable,), use_lake_env=False) as s:
+            await s.init("theorem t : True := by")
+            await s.restart()
+            await s.init("theorem u : True := by")
+
+    asyncio.run(go())
+    with resident(fake) as rc:
+        assert rc.check([("a", "theorem a : 1 = 1 := rfl")])[0].ok
+    assert checker(fake).check([("a", "theorem a : 1 = 1 := rfl")])[0].ok
+    assert sorted(os.listdir(private)) == []
+
+
 def test_server_hard_timeout_is_classified_and_restarted(fake: Path) -> None:
     # The server answers a step that does not stop with `"exit": 124` and then exits (HARD_EXIT), or, where it cannot
     # write, exits without an answer (SILENT_EXIT). Either way the step is a hard timeout, not a tactic that failed:

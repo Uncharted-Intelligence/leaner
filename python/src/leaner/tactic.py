@@ -52,7 +52,7 @@ from .errors import (
     LeanerTimeout,
     LeanerUsageError,
 )
-from .options import json_line, strict_args
+from .options import json_line, make_scratch, remove_scratch, strict_args
 from .results import ProofState, ServerStats, StepResult
 
 
@@ -237,6 +237,8 @@ class TacticServer:
         self.imports = imports
         self.stderr_path = Path(stderr_path) if stderr_path is not None else None
         self._proc: subprocess.Popen[str] | None = None
+        #: The process's `--scratch` directory, removed once the process is gone (B586).
+        self._scratch: str | None = None
         #: Whether the process has answered since it started, so that its import is done.
         self._ready = False
         self._stderr_handle: Any = None
@@ -298,17 +300,25 @@ class TacticServer:
             self._stderr_handle = self.stderr_path.open("ab", buffering=0)
             stderr = self._stderr_handle
         self._ready = False
-        self._proc = subprocess.Popen(
-            self._argv(),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=stderr,
-            text=True,
-            bufsize=1,
-            cwd=self.env.cwd,
-            env=self.env.environ(),
-            start_new_session=os.name == "posix",
-        )
+        # The process is killed on every close and restart, so the directory it makes for itself is made in
+        # one of the client's own, which `_stop_locked` removes (B586).
+        self._scratch = make_scratch()
+        try:
+            self._proc = subprocess.Popen(
+                [*self._argv(), "--scratch", self._scratch],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=stderr,
+                text=True,
+                bufsize=1,
+                cwd=self.env.cwd,
+                env=self.env.environ(),
+                start_new_session=os.name == "posix",
+            )
+        except BaseException:
+            remove_scratch(self._scratch)
+            self._scratch = None
+            raise
 
     def _stop_locked(self) -> None:
         proc, self._proc = self._proc, None
@@ -337,6 +347,9 @@ class TacticServer:
                         stream.close()
                 except (OSError, ValueError):
                     pass
+        # Killed, the process did not remove the directory it made for itself (B586).
+        remove_scratch(self._scratch)
+        self._scratch = None
         if self._stderr_handle is not None:
             self._stderr_handle.close()
             self._stderr_handle = None

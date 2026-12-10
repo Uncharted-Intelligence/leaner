@@ -172,6 +172,28 @@ def main():
         assert server.epoch > epoch
         assert server.init("theorem clientAfter : True := by").n_goals == 1
 
+    # The engine makes a directory of its own for each process and removes it on its way out, which a process killed
+    # with SIGKILL never takes; the client kills a tactic server's process on every close and restart, and each left a
+    # directory in TMPDIR (B586).
+    with tempfile.TemporaryDirectory(prefix="leaner-client-test-") as private:
+        saved = os.environ.get("TMPDIR")
+        os.environ["TMPDIR"] = private
+        tempfile.tempdir = None
+        try:
+            with TacticServer(**common) as server:
+                server.init("theorem clientTmp : True := by")
+                server.restart()
+                server.init("theorem clientTmp2 : True := by")
+            with ResidentChecker(**common, jobs=1, spares=0) as checker:
+                assert checker.check([row])[0].ok
+            assert os.listdir(private) == [], os.listdir(private)
+        finally:
+            if saved is None:
+                os.environ.pop("TMPDIR", None)
+            else:
+                os.environ["TMPDIR"] = saved
+            tempfile.tempdir = None
+
     async def check_async():
         async with AsyncTacticServer(**common) as server:
             state = await server.init("theorem asyncState : True := by")

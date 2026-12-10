@@ -40,7 +40,7 @@ from .errors import (
     LeanerTimeout,
     LeanerUsageError,
 )
-from .options import json_line, strict_args
+from .options import json_line, make_scratch, remove_scratch, strict_args
 from .results import ProofState, ServerStats, StepResult
 from .tactic import DEFAULT_IMPORTS, _HARD_TIMEOUT_EXIT_CODE, _as_names, _step_patience, tactic_server_command
 
@@ -90,6 +90,7 @@ class SubprocessJsonlTransport:
         cwd: str | Path | None = None,
         env: Mapping[str, str] | None = None,
         stream_limit: int = DEFAULT_STREAM_LIMIT,
+        own_scratch: bool = False,
     ) -> None:
         if not command:
             raise LeanerUsageError("command must not be empty")
@@ -100,6 +101,10 @@ class SubprocessJsonlTransport:
         self.cwd = Path(cwd) if cwd is not None else None
         self.env = dict(env) if env is not None else None
         self.stream_limit = stream_limit
+        #: Give each process a `--scratch` directory of the client's own, removed once the process is gone:
+        #: `close` kills it, and a killed engine does not remove the directory it made for itself (B586).
+        self.own_scratch = own_scratch
+        self._scratch: str | None = None
         self._process: asyncio.subprocess.Process | None = None
         self._stderr_file: Any | None = None
 
@@ -116,9 +121,13 @@ class SubprocessJsonlTransport:
             self.stderr_path.parent.mkdir(parents=True, exist_ok=True)
             self._stderr_file = self.stderr_path.open("ab", buffering=0)
             stderr = self._stderr_file
+        command = self.command
+        if self.own_scratch:
+            self._scratch = make_scratch()
+            command = (*command, "--scratch", self._scratch)
         try:
             self._process = await asyncio.create_subprocess_exec(
-                *self.command,
+                *command,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=stderr,
@@ -129,6 +138,8 @@ class SubprocessJsonlTransport:
             )
         except BaseException:
             self._close_stderr()
+            remove_scratch(self._scratch)
+            self._scratch = None
             raise
 
     async def request(
@@ -203,6 +214,8 @@ class SubprocessJsonlTransport:
                 raise
         finally:
             self._close_stderr()
+            remove_scratch(self._scratch)
+            self._scratch = None
 
     @staticmethod
     async def _terminate_and_reap(process: asyncio.subprocess.Process) -> None:
@@ -304,7 +317,7 @@ class AsyncTacticServer:
 
             def transport_factory(server_id: int) -> JsonlTransport:
                 return SubprocessJsonlTransport(
-                    command, cwd=env.cwd, env=env.environ(), stderr_path=stderr_path
+                    command, cwd=env.cwd, env=env.environ(), stderr_path=stderr_path, own_scratch=True
                 )
 
         if request_timeout_s < 0 or start_timeout_s < 0:
@@ -903,6 +916,7 @@ class AsyncTacticServerPool:
                     cwd=cwd,
                     env=child_env,
                     stream_limit=stream_limit,
+                    own_scratch=True,
                 )
 
         self._servers = tuple(

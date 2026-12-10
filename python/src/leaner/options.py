@@ -9,6 +9,8 @@ instead of arriving as a non-zero exit from a subprocess.
 from __future__ import annotations
 
 import json
+import shutil
+import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,6 +45,23 @@ def json_line(row: Mapping[str, Any], what: str) -> str:
         return json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n"
     except (TypeError, ValueError) as exc:
         raise LeanerUsageError(f"{what} cannot be sent as JSON: {exc}") from exc
+
+
+def make_scratch() -> str:
+    """A directory of the client's own for one engine process, to pass as `--scratch` (B586).
+
+    The engine makes a directory of its own for each process, inside `--scratch DIR` or else in the
+    system's temporary directory, and removes it on its way out, which a process killed with SIGKILL never
+    takes. The package kills a tactic server's process on every close and restart, and a checker's when it
+    does not end in time; each left a directory behind. So the client gives each process this one to make
+    its own in, and removes it once the process is gone (`remove_scratch`)."""
+    return tempfile.mkdtemp(prefix="leaner-client-")
+
+
+def remove_scratch(path: str | None) -> None:
+    """Remove a directory `make_scratch` made, with what the process left in it."""
+    if path is not None:
+        shutil.rmtree(path, ignore_errors=True)
 
 
 def strict_args(strict: bool) -> list[str]:
