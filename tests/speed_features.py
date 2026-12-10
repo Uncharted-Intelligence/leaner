@@ -4538,6 +4538,80 @@ class SpeedFeatures(unittest.TestCase):
             self.assertEqual(left, [], err[-2000:])
             self.assertEqual(os.listdir(scratch), [])
 
+    def test_a_report_a_worker_left_settles_no_block_of_a_later_worker(self):
+        # A worker the pool ends (here at its time limit) leaves the reports its helpers wrote, named by its pid, the
+        # session and the block. A later worker given the same pid, which numbers its sessions from 1 again, took such
+        # a report for its own block of that number and statement: the block's own tactic, which `lean` rejects, was
+        # never run, and the proof was accepted (B624). A pid cannot be made to come round again here, so the reports
+        # the ended worker left are put under the name of the spare that takes its place, as a reused pid names them.
+        def blocks(last):
+            slow = "    run_tac (IO.sleep 300 : IO Unit)\n    trivial\n"
+            return "".join(f"  have h{i} : True := by\n" + slow for i in range(5)) + f"  have h5 : True := by\n{last}"
+        ended = "".join(f"theorem t{k} : True := by\n" + blocks("    trivial\n") + "  trivial\n" for k in range(2))
+        ended += "theorem proof : True := by\n" + blocks("    trivial\n") + "  run_tac (IO.sleep 30000 : IO Unit)\n  trivial\n"
+        # The block that `lean` rejects, still running in its helper when the worker joins the session.
+        later = "theorem proof : True := by\n" + blocks("    run_tac (IO.sleep 2000 : IO Unit)\n    fail \"B624\"\n") + "  trivial\n"
+        env = dict(os.environ, LEAN_NUM_THREADS="2", LEANER_BLOCK_FORK_AFTER_MS="200", LEANER_BLOCK_MIN="1",
+                   LEANER_BLOCK_MEAN_MS="0", LEANER_PB_TRACE="1")
+        with tempfile.TemporaryDirectory(prefix="leaner-blocks-") as scratch, tempfile.TemporaryFile("w+t") as log:
+            p = subprocess.Popen([LEAN, "-j2", "--turbo", "--imports", "Lean", "--jobs", "1", "--mode", "pool",
+                                  "--stream", "--block-helpers", "3", "--timeout", "5", "--scratch", scratch], env=env,
+                                 text=True, bufsize=1, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log)
+            try:
+                # The worker and the spare that takes its place, both forked before any request.
+                deadline = time.monotonic() + 60
+                while len(descendants(p.pid)) < 2 and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                before = set(descendants(p.pid))
+                self.assertGreaterEqual(len(before), 2, before)
+                p.stdin.write(json.dumps(request("ended", ended)) + "\n")
+                p.stdin.flush()
+                # The reports of the blocks numbered 5, kept as they are written: the pool may remove its files later.
+                left, end = {}, time.monotonic() + 60
+                while not select.select([p.stdout], [], [], 0.05)[0]:
+                    self.assertLess(time.monotonic(), end, "the pool's answer deadline")
+                    for own in os.listdir(scratch):
+                        folder = os.path.join(scratch, own, "blocks")
+                        for name in (os.listdir(folder) if os.path.isdir(folder) else []):
+                            if name.startswith("pb-") and name.endswith("-5.bin") and name not in left:
+                                try:
+                                    left[name] = (folder, Path(folder, name).read_bytes())
+                                except FileNotFoundError:
+                                    pass
+                answer = json.loads(p.stdout.readline())
+                self.assertFalse(answer["ok"], answer)
+                self.assertTrue(left, "no helper reported a block 5 before the worker was ended")
+                # `pb-PID-…-S-5.bin`: put under each other process's pid, for every session of the next worker.
+                planted = 0
+                for name, (folder, data) in left.items():
+                    head, _, _ = name.rsplit("-", 2)
+                    pid = int(head.split("-")[1])
+                    self.assertIn(pid, before, (name, before))
+                    for other in before - {pid}:
+                        for session in range(1, 9):
+                            again = head.replace(f"pb-{pid}", f"pb-{other}", 1) + f"-{session}-5.bin"
+                            Path(folder, again).write_bytes(data)
+                            planted += 1
+                answers = []
+                for k in range(3):
+                    p.stdin.write(json.dumps(request(f"later{k}", later)) + "\n")
+                    p.stdin.flush()
+                    self.assertTrue(select.select([p.stdout], [], [], 60)[0], "the pool's answer deadline")
+                    answers.append(json.loads(p.stdout.readline()))
+                p.stdin.close()
+                p.wait(timeout=60)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+                p.stdout.close()
+            log.seek(0)
+            err = log.read()
+        self.assertTrue(planted, left)
+        for a in answers:
+            self.assertFalse(a["ok"], (a, err[-3000:]))
+            self.assertTrue(any("B624" in e for e in a["errors"]), (a, err[-3000:]))
+
     def test_parallel_blocks_keep_verdicts(self):
         """Blocks proved by helper processes change no verdict, axiom set or message: proofs whose blocks
         succeed, fail, add declarations (`decide`), use `sorry`, hold blocks of their own or are `calc` steps,

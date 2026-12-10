@@ -337,6 +337,8 @@ structure Session where
   id        : Nat
   /-- The worker's pid, in it and its helpers: the reports' file names carry it. -/
   parentPid : UInt32
+  /-- The worker's token (`workerTokenRef`), in it and its helpers: the reports' file names carry it too. -/
+  token     : UInt64 := 0
   level     : Nat := 0
   next      : Nat := 0
   pending   : Array Pending := #[]
@@ -364,6 +366,12 @@ builtin_initialize requestRef : IO.Ref Bool ← IO.mkRef false
 /-- The slot of the load page this process counts its helpers in: a pool worker's own (`workerSlot`). -/
 builtin_initialize helperSlotRef : IO.Ref UInt32 ← IO.mkRef 1
 builtin_initialize parentPidRef : IO.Ref UInt32 ← IO.mkRef 0
+/-- The pid of the worker and a token drawn in it at its first session, the monotonic clock's instant, which its helpers
+inherit. A worker the pool ends (a time limit, a crash) leaves the reports its helpers wrote, and a later worker can be
+given its pid: numbering its sessions from 1 again, it took such a report for its own block of that number, and a block
+of the same statement was settled with the earlier proof, its own tactic never run (B624). An instant cannot come
+again for a pid, whose earlier holder had to end before it was given out again. -/
+builtin_initialize workerTokenRef : IO.Ref (UInt32 × UInt64) ← IO.mkRef (0, 0)
 /-- Milliseconds the worker has spent in blocks it proved itself, this request. -/
 builtin_initialize spentRef : IO.Ref Nat ← IO.mkRef 0
 /-- How many blocks the worker proved itself, this request. -/
@@ -407,7 +415,7 @@ def isAux : Name → Bool
 def claimSlots : Nat := 4096
 
 def resultFile (s : Session) (j : Nat) (ok : Bool) : IO System.FilePath := do
-  return (← configRef.get).dir / s!"pb-{s.parentPid}-{s.id}-{j}.{if ok then "bin" else "fail"}"
+  return (← configRef.get).dir / s!"pb-{s.parentPid}-{s.token}-{s.id}-{j}.{if ok then "bin" else "fail"}"
 
 def withDepth [Monad m] [MonadLiftT BaseIO m] [MonadFinally m] (d : Nat) (x : m α) : m α := do
   let old ← (depthRef.get : BaseIO _)
@@ -540,7 +548,7 @@ def ensureHelpers (s : Session) : IO Unit := do
 
 /-- A helper's note that it is past session `s`, for the parent's join. -/
 def markerFile (s : Session) (pid : UInt32) : IO System.FilePath := do
-  return (← configRef.get).dir / s!"pb-{s.parentPid}-{s.id}-done-{pid}"
+  return (← configRef.get).dir / s!"pb-{s.parentPid}-{s.token}-{s.id}-done-{pid}"
 
 /-- Whether this process proves block `j`. A helper whose parent is gone leaves. -/
 def claimBlock (s : Session) (j : Nat) : IO Bool := do
@@ -963,10 +971,12 @@ name here, say. The theorem was added all the same (in `(← a) && (← b) && (�
 one before it answered), so that adding it again failed as a constant already declared, which refused a correct
 proof (B552); and the helper's heartbeats and messages counted besides those of the proof made here.
 
-A report made for another statement settles nothing. A report's file is named by the worker's pid, the session and
+A report made for another statement settles nothing. A report's file was named by the worker's pid, the session and
 the block's number, and a worker the pool ended can leave one its helper wrote: a later worker of the pool given the
 same pid read it for its own block of that number, whose theorem was then given a proof of another statement,
-unchecked until the kernel refused the whole proof at the end (B605). -/
+unchecked until the kernel refused the whole proof at the end (B605). For a block of the same statement the kernel
+refused nothing: the earlier proof settled it, and the block's own tactic never ran (B624). A file's name now carries
+the worker's token as well (`workerTokenRef`), so that no later worker reads what an earlier one left. -/
 def settleFromReport (p : Pending) (r : Report) : TermElabM Bool := do
   if r.statement != p.type.hash then
     note s!"block {p.index}: a report made for another statement"
@@ -1069,12 +1079,15 @@ def goalLevels (mvarId : MVarId) : TermElabM (Array Name) := do
 def startSession (level : Nat) (code : Syntax) (mainMVar? : Option MVarId) : TermElabM Unit := do
   let id ← sessionCount.modifyGet fun n => (n + 1, n + 1)
   unless ← isChildRef.get do
-    parentPidRef.set (← getPid)
+    let pid ← getPid
+    parentPidRef.set pid
+    if (← workerTokenRef.get).1 != pid then workerTokenRef.set (pid, (← IO.monoNanosNow).toUInt64)
     if (← configRef.get).helpers > 0 then claimsReset (id % 4).toUInt32
   let blocks := haveBlocks code
   let levels ← match mainMVar? with | some m => goalLevels m | none => pure #[]
   note s!"session {id}: {blocks.size} have blocks"
-  sessionsRef.modify ({ id, parentPid := ← parentPidRef.get, level, haveBlocks := blocks, levels } :: ·)
+  sessionsRef.modify ({ id, parentPid := ← parentPidRef.get, token := (← workerTokenRef.get).2, level,
+                        haveBlocks := blocks, levels } :: ·)
 
 /-- Closes the innermost session: joined in the parent; a helper leaves its marker and goes on to the next. -/
 def finishSession (mainMVar? : Option MVarId) : TermElabM Unit := do
