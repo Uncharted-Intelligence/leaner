@@ -977,8 +977,14 @@ def withLeftContexts (p : Pending) (x : TermElabM α) : TermElabM α :=
         withReader (fun c => { term with tacSnap? := c.tacSnap? }) x
 
 /-- Proves block `p` here, as the block would have been, under the contexts it was left in: its errors are
-logged, and admitted goals stand. -/
+logged, and admitted goals stand. Not in the environment it was left in, though, which `open … in` and `classical`
+around the block changed and changed back since: the scoped instances, `simp` lemmas and rules that `open Foo in`
+turned on, and the instance `classical` adds, are gone here, so that a `decide` that failed under a scoped instance
+succeeded and a proof `lean` rejects was accepted (B674). So the elaboration is noted as one that ends with an overflow
+(`setOverflowNoted`): the checker elaborates it again, without helpers (`request`), and that elaboration decides, as
+after a helper's charge near a limit (`chargeReport`). -/
 def proveHere (p : Pending) : TermElabM Unit := do
+  (setOverflowNoted true : BaseIO Unit)
   let m ← mkFreshExprMVarAt p.decl.lctx p.decl.localInstances p.decl.type .syntheticOpaque p.decl.userName
   withLeftContexts p (withDepth 2 (withDeclNameForAuxNaming p.auxName (p.rerun m.mvarId!)))
   let v ← instantiateMVars m

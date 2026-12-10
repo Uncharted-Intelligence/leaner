@@ -3211,6 +3211,36 @@ class SpeedFeatures(unittest.TestCase):
                 got = batch([request("guarded", guarded)], "--mode", "pool", "--jobs", "1", *helpers, env=eager)[0]
                 self.assertEqual((got["ok"], got["errors"]), (True, []))
 
+    def test_block_helpers_prove_a_refused_block_in_its_scope(self):
+        # `open … in` and `classical` around a block change the environment, and change it back after the block: the
+        # scoped instances that `open Foo in` turns on, and the instance `classical` adds. A block whose helper's report
+        # the parent refused (the `let` holding a block makes every later statement differ between the processes, as in
+        # B635's test) was proved again where the blocks join, without them: `decide` no longer met `Foo`'s instance,
+        # which it cannot reduce, and a proof `lean` rejects was accepted; a proof that needs `classical`'s instance
+        # was refused (B674). Such an elaboration is made again without helpers, which decides.
+        nap = 'open Lean Elab Tactic in\nelab "nap " n:num : tactic => IO.sleep n.getNat.toUInt32\n'
+        scoped = ("namespace Foo\nnoncomputable scoped instance (priority := high) badDec (a b : Nat) : "
+                  "Decidable (a = b) :=\n  Classical.propDecidable _\nend Foo\ndef P : Prop := ∀ n : Nat, n = n\n")
+
+        def case(block):
+            return (nap + scoped + "theorem proof : True := by\n"
+                    "  have h0 : True := by\n    nap 100\n    trivial\n"
+                    "  let x : True :=\n    have h : True := by\n      nap 400\n      trivial\n    h\n"
+                    f"  {block}\n  have h3 : True := by trivial\n  trivial\n")
+
+        cases = {"open": (case("open Foo in have h2 : (2 : Nat) + 2 = 4 := by decide"), False),
+                 "classical": (case("classical have h2 : True := by exact if P then trivial else trivial"), True)}
+        eager = dict(LEANER_BLOCK_FORK_AFTER_MS="50", LEANER_BLOCK_MIN="1", LEANER_BLOCK_MEAN_MS="0")
+        for name, (cmd, accepted) in cases.items():
+            plain = batch([request(name, cmd)], "--mode", "pool", "--jobs", "1")[0]
+            self.assertEqual(plain["ok"], accepted, (name, plain["errors"]))
+            with self.subTest(case=name):
+                [helped], trace = traced_batch([request(name, cmd)], "--mode", "pool", "--jobs", "1",
+                                               "--block-helpers", "1", env=eager)
+                # The helper proved `h2`, and the parent refused its report: the case of this test.
+                self.assertIn("block 2: a report made for another statement", trace)
+                self.assertEqual((helped["ok"], helped["errors"]), (plain["ok"], plain["errors"]))
+
     def test_block_helpers_drop_a_block_whose_branch_is_rolled_back(self):
         # `any_goals` runs its tactic on each goal and restores the state, messages included, where it fails. Here the
         # block fails on the first goal (`h : b = false`), its error logged as `have` logs it, and `exact Or.inl rfl`
