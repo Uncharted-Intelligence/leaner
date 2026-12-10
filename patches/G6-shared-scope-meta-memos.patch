@@ -403,7 +403,7 @@ index 1791b62..76dcfb0 100644
  /--
    Determines whether two expressions are definitionally equal to each other.
 diff --git a/src/Lean/Meta/ExprDefEq.lean b/src/Lean/Meta/ExprDefEq.lean
-index 3bc3e69..de4fa42 100644
+index 3bc3e69..8efae7d 100644
 --- a/src/Lean/Meta/ExprDefEq.lean
 +++ b/src/Lean/Meta/ExprDefEq.lean
 @@ -2,10 +2,12 @@
@@ -567,7 +567,7 @@ index 3bc3e69..de4fa42 100644
    whenUndefDo (isDefEqEta t s) do
    whenUndefDo (isDefEqEta s t) do
    if (← isDefEqProj t s) then return true
-@@ -2477,12 +2546,145 @@ private def cacheResult (keyInfo : DefEqCacheKeyInfo) (result : Bool) : MetaM Un
+@@ -2477,12 +2546,149 @@ private def cacheResult (keyInfo : DefEqCacheKeyInfo) (result : Bool) : MetaM Un
      let key ← mkDefEqCacheKey (← instantiateMVars key.lhs) (← instantiateMVars key.rhs)
      modifyDefEqTransientCache fun c => c.insert key result
  
@@ -684,6 +684,7 @@ index 3bc3e69..de4fa42 100644
 +  -- A first observation may build its key afterward only when mutable key inputs stayed fixed.
 +  let before? ← if advice == 0 then pure (some ((← getMCtx), (← getEnv))) else pure none
 +  let messages := (← getThe Core.State).messages
++  let posed ← instanceProblemsPosedRef.get
 +  IO.setNumHeartbeats start
 +  let result ← isExprDefEqExpensive t s
 +  let done ← IO.getNumHeartbeats
@@ -696,7 +697,10 @@ index 3bc3e69..de4fa42 100644
 +    return { result, heartbeats := done, remembered := false }
 +  if let some key := failureKey? then
 +    if !result && work >= 2048 then key.note t s numPostponed (work - 1) (minWork := 0)
-+  if numPostponed == (← getNumPostponed) then
++  -- An instance problem the check posed (a unification hint's instance-implicit variable) read Lean's run cache, whose
++  -- answers a search of the run can have found under other settings (B687): what the check found then depends on
++  -- what the run did before, and is not shared (B706).
++  if numPostponed == (← getNumPostponed) && posed == (← instanceProblemsPosedRef.get) then
 +    let shared? ← if advice == 0 then
 +        if ← sharedDefEqAdmissionNote t s config work.toUInt64 then
 +          match before? with
@@ -713,7 +717,7 @@ index 3bc3e69..de4fa42 100644
  set_option compiler.ignoreBorrowAnnotation true in
  @[export lean_is_expr_def_eq]
  partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecDepth do
-@@ -2554,7 +2756,16 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
+@@ -2554,7 +2760,16 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
        trace[Meta.isDefEq.cache] "cache hit 'false' for {t} =?= {s}"
        return false
      | .undef =>
@@ -1231,7 +1235,7 @@ index 830ee45..9bb2474 100644
  /--
  As with `getUnfoldableConst?` but return `none` instead of failing if the constant is not found.
 diff --git a/src/Lean/Meta/SynthInstance.lean b/src/Lean/Meta/SynthInstance.lean
-index 6a03f99..5f9804b 100644
+index 6a03f99..334bd9d 100644
 --- a/src/Lean/Meta/SynthInstance.lean
 +++ b/src/Lean/Meta/SynthInstance.lean
 @@ -4,15 +4,22 @@ Released under Apache 2.0 license as described in the file LICENSE.
@@ -2365,7 +2369,7 @@ index 6a03f99..5f9804b 100644
    let some abstResult := abstResult? | return none
    if abstResult.numMVars == 0 && abstResult.paramNames.isEmpty then
      /-
-@@ -937,29 +1764,641 @@ private def applyCachedAbstractResult? (type : Expr) (abstResult? : Option Abstr
+@@ -937,29 +1764,643 @@ private def applyCachedAbstractResult? (type : Expr) (abstResult? : Option Abstr
      the `check` at `applyAbstractResult?`.
      This is an optimization.
      -/
@@ -3018,12 +3022,14 @@ index 6a03f99..5f9804b 100644
 +  rememberReads cacheKey outcome.rootReads?
 +
 +private def synthInstanceCoreAux? (type : Expr) (maxResultSize? : Option Nat) (nested : Bool) : MetaM (Option Expr) := do
++  -- Not charged: Lean has no such count (B706).
++  withoutHeartbeatsIO <| instanceProblemsPosedRef.modify (· + 1)
 +  let report (reads? : Option (Array Name)) : BaseIO Unit :=
 +    if nested then SynthInstance.reportNestedReads reads? else pure ()
    let opts ← getOptions
    let maxResultSize := maxResultSize?.getD (synthInstance.maxSize.get opts)
    withTraceNode `Meta.synthInstance
-@@ -974,12 +2413,62 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
+@@ -974,12 +2415,62 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
      match (← get).cache.synthInstance.find? cacheKey with
      | some abstResult? =>
        trace[Meta.synthInstance.cache] "cached: {type}"
@@ -3088,7 +3094,7 @@ index 6a03f99..5f9804b 100644
          match kind with
          | .noMVars =>
            /-
-@@ -1001,14 +2490,48 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
+@@ -1001,14 +2492,48 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
            **Note**: We should remove `preprocessOutParam` from the following line as soon as
            Mathlib refactors `OrderDual`.
            -/
@@ -3140,7 +3146,7 @@ index 6a03f99..5f9804b 100644
  def synthInstance? (type : Expr) (maxResultSize? : Option Nat := none) : MetaM (Option Expr) := do profileitM Exception "typeclass inference" (← getOptions) (decl := type.getAppFn.constName?.getD .anonymous) do
    synthInstanceCore? type maxResultSize?
  
-@@ -1035,6 +2558,7 @@ def synthInstance (type : Expr) (maxResultSize? : Option Nat := none) : MetaM Ex
+@@ -1035,6 +2560,7 @@ def synthInstance (type : Expr) (maxResultSize? : Option Nat := none) : MetaM Ex
  set_option compiler.ignoreBorrowAnnotation true in
  @[export lean_synth_pending]
  private def synthPendingImp (mvarId : MVarId) : MetaM Bool := withIncRecDepth <| mvarId.withContext do
@@ -3148,7 +3154,7 @@ index 6a03f99..5f9804b 100644
    let mvarDecl ← mvarId.getDecl
    match mvarDecl.kind with
    | .syntheticOpaque => return false
-@@ -1079,5 +2603,6 @@ builtin_initialize
+@@ -1079,5 +2605,6 @@ builtin_initialize
    registerTraceClass `Meta.synthInstance.unusedArgs
    registerTraceClass `Meta.synthInstance.newAnswer
    registerTraceClass `Meta.synthInstance.cache

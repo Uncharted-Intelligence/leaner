@@ -4827,6 +4827,41 @@ class SpeedFeatures(unittest.TestCase):
                 got = {r["id"]: r["ok"] for r in batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "0", env=env)}
                 self.assertEqual(got, want, env)
 
+    def test_a_comparison_that_posed_an_instance_problem_is_not_answered_from_the_shared_scope(self):
+        """A unification hint with an instance-implicit variable poses an instance problem, which Lean answers from its run
+        cache: under `synthInstance.maxSize 1`, or `maxSynthPendingDepth 2`, a search of the run left another answer for
+        `K` than a run of its own finds. A comparison that read it is not shared: Lean, in a new run, searches (B706)."""
+        hint = lambda c: (f"attribute [local semireducible] Nat.modCore in\nunif_hint hk [{c}] where\n"
+                          "  ⊢ Nat.modCore 7 3 =?= 1")
+        # K Bool holds through one nested problem; K Nat needs three, more than the default maxSynthPendingDepth.
+        once = ("class Bar (α : Type) : Prop\ninstance : Bar Nat := ⟨⟩\nclass Foo (α : Type) where out : Type\n"
+                "instance instFooNat [Bar Nat] : Foo Nat := ⟨Bool⟩\nclass K (β : Type) : Prop\n"
+                "instance instK [inst : Foo Nat] : K (no_index (Foo.out Nat)) := ⟨⟩\n" + hint("K Bool"))
+        thrice = ("class C3 (α : Type) where out : Type\ninstance i3 : C3 Nat := ⟨Bool⟩\n"
+                  "class C2 (α : Type) where out : Type\ninstance i2 [inst : C3 Nat] : C2 (no_index (C3.out Nat)) := ⟨Unit⟩\n"
+                  "class C1 (α : Type) where out : Type\n"
+                  "instance i1 [inst : C2 Bool] : C1 (no_index (C2.out Bool)) := ⟨Nat⟩\n"
+                  "class K (β : Type) : Prop\ninstance iK [inst : C1 Unit] : K (no_index (C1.out Unit)) := ⟨⟩\n" +
+                  hint("K Nat"))
+        eq = lambda n: f"(List.map id (List.replicate {n} 0), Nat.modCore 7 3) = (List.replicate {n} 0, 1)"
+        proof = lambda body: f"theorem proof : True := by\n{body}  trivial"
+        cases = (
+            (once, [dict(id="A", cmd=proof("  have : True := by\n    set_option synthInstance.maxSize 1 in\n"
+                                           "      try have : K Bool := inferInstance\n    trivial\n"
+                                           f"  try have h : {eq(160)} := rfl\n")),
+                    dict(id="B", cmd=proof(f"  have h : {eq(160)} := rfl\n"))], {"A": True, "B": True}),
+            (thrice, [dict(id="A", cmd=proof("  have : True := by\n    set_option maxSynthPendingDepth 2 in\n"
+                                             "      have : K Nat := inferInstance\n    trivial\n"
+                                             f"  have h : {eq(60)} := rfl\n")),
+                      # The comparison seen twice, the first time under other options: the second is answered.
+                      dict(id="B", cmd=proof(f"  try (have h0 : {eq(60)} := by set_option pp.all true in exact rfl)\n"
+                                             f"  have h : {eq(60)} := rfl\n"))], {"A": True, "B": False}))
+        for header, rows, want in cases:
+            rows = [dict(r, target="proof", statement="True", header=header) for r in rows]
+            # As Lean's verdicts on each request in a run of its own; one worker checks both, A first.
+            got = {r["id"]: r["ok"] for r in batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "0")}
+            self.assertEqual(got, want)
+
     def test_the_control_mode_does_not_take_a_problems_own_failure_for_a_subgoals(self):
         """With LEANER_DISABLE_SHARED_OUTCOMES, the control that keeps subgoals' failures in the scope's answers, the
         failure of a problem posed on its own does not answer the same problem as a subgoal. Posed on its own,

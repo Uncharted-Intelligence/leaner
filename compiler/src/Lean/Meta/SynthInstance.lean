@@ -2397,6 +2397,8 @@ the cost in the call, not before it.
   rememberReads cacheKey outcome.rootReads?
 
 private def synthInstanceCoreAux? (type : Expr) (maxResultSize? : Option Nat) (nested : Bool) : MetaM (Option Expr) := do
+  -- Not charged: Lean has no such count (B706).
+  withoutHeartbeatsIO <| instanceProblemsPosedRef.modify (· + 1)
   let report (reads? : Option (Array Name)) : BaseIO Unit :=
     if nested then SynthInstance.reportNestedReads reads? else pure ()
   let opts ← getOptions

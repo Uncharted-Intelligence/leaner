@@ -230,6 +230,11 @@ structure SharedSynthInstanceAnswer where
   /-- What a run that uses it is charged. -/
   cost : SharedCost := {}
 
+/-- How many instance problems the process has posed (`synthInstanceCoreAux?` counts each, the hits of Lean's run
+cache included). A comparison during which the count moved may have read an answer that a search of the run found
+under other settings (B687), and is not shared (B706). -/
+builtin_initialize instanceProblemsPosedRef : IO.Ref Nat ← IO.mkRef 0
+
 /-- Instantiated declaration types and values for one exact metavariable context. Holding both the
 context and original expressions keeps their addresses valid; changing or restoring assignments
 requires a fresh cache, even when a previous instantiation contained no metavariables. -/

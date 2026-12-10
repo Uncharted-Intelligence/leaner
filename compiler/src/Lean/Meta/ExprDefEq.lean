@@ -2659,6 +2659,7 @@ private def isExprDefEqExpensiveChecked (t s : Expr) (kind : DefEqCacheKind) (nu
   -- A first observation may build its key afterward only when mutable key inputs stayed fixed.
   let before? ← if advice == 0 then pure (some ((← getMCtx), (← getEnv))) else pure none
   let messages := (← getThe Core.State).messages
+  let posed ← instanceProblemsPosedRef.get
   IO.setNumHeartbeats start
   let result ← isExprDefEqExpensive t s
   let done ← IO.getNumHeartbeats
@@ -2671,7 +2672,10 @@ private def isExprDefEqExpensiveChecked (t s : Expr) (kind : DefEqCacheKind) (nu
     return { result, heartbeats := done, remembered := false }
   if let some key := failureKey? then
     if !result && work >= 2048 then key.note t s numPostponed (work - 1) (minWork := 0)
-  if numPostponed == (← getNumPostponed) then
+  -- An instance problem the check posed (a unification hint's instance-implicit variable) read Lean's run cache, whose
+  -- answers a search of the run can have found under other settings (B687): what the check found then depends on
+  -- what the run did before, and is not shared (B706).
+  if numPostponed == (← getNumPostponed) && posed == (← instanceProblemsPosedRef.get) then
     let shared? ← if advice == 0 then
         if ← sharedDefEqAdmissionNote t s config work.toUInt64 then
           match before? with
