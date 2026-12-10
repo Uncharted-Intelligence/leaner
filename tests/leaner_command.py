@@ -461,6 +461,20 @@ class LeanerCheck(unittest.TestCase):
                          (False, ["3:12: unexpected token 'theorem'; expected ')', ',' or ':'",
                                   "syntax error: parser recovered over missing input"]))
 
+    def test_the_end_of_a_file_is_where_lean_puts_it(self):
+        # `lean` puts an error at the end of a file's input at the file's end: 2:0 after a last line that ends with a
+        # newline, as for Lean's own test elab_fail/eoi.lean, and at the last line's end without one. `leaner check`
+        # read a file with a newline after it, as it reads a candidate, and put the error a line past (B620).
+        expected = "unexpected end of input; expected ':=', 'where' or '|'"
+        (self.dir / "newline.lean").write_text("def foo : Nat\n")
+        (self.dir / "bare.lean").write_text("def foo : Nat")
+        done = leaner("check", "newline.lean", "bare.lean", "--json", cwd=self.dir)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        verdicts = {v["id"]: v for v in map(json.loads, done.stdout.splitlines())}
+        for name, place in (("newline.lean", "2:0"), ("bare.lean", "1:13")):
+            with self.subTest(name=name):
+                self.assertEqual((verdicts[name]["ok"], verdicts[name]["errors"]), (False, [f"{place}: {expected}"]))
+
     def test_a_list_that_cannot_be_read_leaves_the_other_inputs_checked(self):
         # A proof list that does not exist, or has a line that is not a JSON object, is an error (exit 2), and its
         # proofs are not checked; the other files and lists still are, as docs/cli.md says. One such list ended the

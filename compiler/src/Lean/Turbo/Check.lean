@@ -727,7 +727,10 @@ private partial def runText (cs : Command.State) (src : String) (header := false
   -- candidate begins where the lead ends in that text, not after the lead's own bytes, which a header with Windows
   -- line endings has one more of per line (B529). The lead ends with `\n`, so no `\r\n` spans the two.
   let lead := lead.crlfToLf
-  let ctx := Parser.mkInputContext (lead ++ src ++ "\n") (if header then "<header>" else fileName)
+  -- A whole file is its own text, as `lean` reads it: the newline after a candidate's text put the end of a file's
+  -- input, and the errors there ("unexpected end of input"), a line past where `lean` puts them (B620).
+  let ctx := Parser.mkInputContext (lead ++ src ++ (if fileHeader then "" else "\n"))
+    (if header then "<header>" else fileName)
   -- A whole file's commands start after its header, which is read as `lean` reads it: the text that
   -- `getFileMap` gives its commands and linters is the file's, its header's lines included.
   -- After a lead, the first command's first token is not given the input's start as its leading whitespace, as
