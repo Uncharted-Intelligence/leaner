@@ -266,7 +266,9 @@ def noWorkerLeft : String :=
 /-- The verdict of an engine line. The engine answers `timeout` only for a proof it did not decide within its
 deadline, which `deadlineMs` gives for each id: one stopped there, or one that the time left could not decide
 (an elaboration to be made again doing the work, B281, B288). The report said `--timeout`'s seconds instead,
-whatever `--deadline-ms` or the proof's own `deadline_ms` had been.
+whatever `--deadline-ms` or the proof's own `deadline_ms` had been. A proof without a deadline (`0`) is answered
+`timeout` only in the second case, when too little was left before its worker's hard limit, `--timeout` + 30 s: the
+report said it took longer than 0 s (B593).
 
 Two answers are not verdicts, and leave the proof not checked: the engine's own, `"checked": false`, for a proof that
 no worker was left to check, once crashes and `--timeout` kills had used up its spares; and `canceled`, a check that
@@ -279,7 +281,11 @@ def readVerdict (line : String) (deadlineMs : String → Nat) : Except String Ve
   if (v.getObjValAs? Bool "checked").toOption == some false then
     return { id, outcome := .unchecked, reason := noWorkerLeft }
   if get "canceled" then return { id, outcome := .unchecked, reason := firstError v }
-  if get "timeout" then return { id, outcome := .wrong, reason := s!"took longer than {limitText (deadlineMs id)}" }
+  if get "timeout" then
+    let ms := deadlineMs id
+    let reason := if ms == 0 then "was not decided before its worker's hard limit, `--timeout` + 30 s"
+      else s!"took longer than {limitText ms}"
+    return { id, outcome := .wrong, reason }
   if !get "ok" then return { id, outcome := .wrong, reason := firstError v }
   if get "used_sorry" then return { id, outcome := .incomplete, reason := "uses sorry" }
   return { id, outcome := .correct }

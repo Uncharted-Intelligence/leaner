@@ -171,6 +171,7 @@
     "compiler/tests/elab/unpackagedCompileHeartbeats.lean",
     "compiler/tests/elab/searchIndexNames.lean",
     "compiler/tests/elab/engineLimitBytes.lean",
+    "compiler/tests/elab/leanerTimeoutReason.lean",
     "compiler/tests/pkg/module/Module.lean",
     "compiler/tests/pkg/parser_entries/ParserEntries.lean",
     "compiler/tests/pkg/parser_entries/ParserEntries/Syntax.lean",
