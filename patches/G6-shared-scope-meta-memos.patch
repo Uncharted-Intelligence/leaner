@@ -1231,7 +1231,7 @@ index 830ee45..9bb2474 100644
  /--
  As with `getUnfoldableConst?` but return `none` instead of failing if the constant is not found.
 diff --git a/src/Lean/Meta/SynthInstance.lean b/src/Lean/Meta/SynthInstance.lean
-index 6a03f99..4afb78e 100644
+index 6a03f99..66c45f5 100644
 --- a/src/Lean/Meta/SynthInstance.lean
 +++ b/src/Lean/Meta/SynthInstance.lean
 @@ -4,15 +4,22 @@ Released under Apache 2.0 license as described in the file LICENSE.
@@ -1480,15 +1480,15 @@ index 6a03f99..4afb78e 100644
        trace[Meta.synthInstance.instances] result.map (·.val)
 -      return result
 +      return (className, result)
- 
--def mkGeneratorNode? (key mvar : Expr) : MetaM (Option GeneratorNode) := do
++
 +private def getInstancesCore (type : Expr) (instantiateUniverses : Bool) : MetaM (Array Instance) :=
 +  (·.2) <$> getInstancesWithClass type instantiateUniverses
 +
 +/-- Return global and local instances that may unify with `type`, with fresh universes. -/
 +def getInstances (type : Expr) : MetaM (Array Instance) :=
 +  getInstancesCore type true
-+
+ 
+-def mkGeneratorNode? (key mvar : Expr) : MetaM (Option GeneratorNode) := do
 +/-- The class of the subgoal and its generator node, if it has candidates. -/
 +private def mkGeneratorNodeWithClass? (key mvar : Expr) : MetaM (Name × Option GeneratorNode) := do
    let mvarType  ← inferType mvar
@@ -2336,9 +2336,9 @@ index 6a03f99..4afb78e 100644
  
 +/--
 +Whether unifying `type`, which has no metavariable, with the type of its cached answer `result`, which
-+has none either, may assign one: when one is reachable through the types and values of their free
-+variables, transitively, as `checkMayHaveSideEffects` follows them, or when one of these is not
-+declared here. Does not throw.
++has none either, may assign one, or come out otherwise than where the answer was found: when a metavariable,
++assigned or not, is reachable through the types and values of their free variables, transitively, as
++`checkMayHaveSideEffects` follows them, or when one of these is not declared here. Does not throw.
 +-/
 +private def unifyMayAssign (type result : Expr) : MetaM Bool := do
 +  let lctx ← getLCtx
@@ -2346,11 +2346,11 @@ index 6a03f99..4afb78e 100644
 +  let mut i := 0
 +  while h : i < s.fvarIds.size do
 +    let some localDecl := lctx.find? s.fvarIds[i] | return true
-+    let declType ← instantiateMVars localDecl.type
-+    if declType.hasMVar then return true
-+    s := collectFVars s declType
++    -- Assigned or not: the answer was checked under the assignments of its time, which a backtracking tactic can
++    -- have undone and a later unification made otherwise (B705).
++    if localDecl.type.hasMVar then return true
++    s := collectFVars s localDecl.type
 +    if let some value := localDecl.value? then
-+      let value ← instantiateMVars value
 +      if value.hasMVar then return true
 +      s := collectFVars s value
 +    i := i + 1
@@ -2373,9 +2373,9 @@ index 6a03f99..4afb78e 100644
 +    -- this same type when it was synthesized; inferring the answer's type again would cost more
 +    -- than the rest of the hit. Lean unifies them again, which a trace shows, so the check is
 +    -- skipped only while no trace is on (B264), and only where nothing it unifies can reach a
-+    -- metavariable (B688): the value of a `let` variable the type mentions can be one, which the
-+    -- unification assigns, and an assignment that the answer was checked under can have been
-+    -- undone since, as a backtracking tactic keeps the cache.
++    -- metavariable, assigned or not (B688, B705): the value of a `let` variable the type mentions can
++    -- be one, which the unification assigns, and an assignment that the answer was checked under can
++    -- have been undone since, as a backtracking tactic keeps the cache, or made otherwise.
 +    if kind matches .noMVars then
 +      unless (← getOptions).hasTrace do
 +        if !type.hasFVar && !abstResult.expr.hasFVar then return some abstResult.expr

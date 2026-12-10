@@ -137,6 +137,7 @@
     "compiler/tests/elab/synthInstanceUniverseTrace.lean",
     "compiler/tests/elab/synthInstanceCachedAnswerTrace.lean",
     "compiler/tests/elab/synthInstanceCachedAnswerLetValue.lean",
+    "compiler/tests/elab/synthInstanceCachedAnswerLetReassigned.lean",
     "compiler/tests/elab/synthInstanceNoInstancesTrace.lean",
     "compiler/tests/elab/omegaAppBuilderTrace.lean",
     "compiler/tests/elab/rigidAppTrace.lean",

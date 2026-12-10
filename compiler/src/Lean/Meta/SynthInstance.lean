@@ -1732,9 +1732,9 @@ private def applyAbstractResult? (type : Expr) (abstResult? : Option AbstractMVa
 
 /--
 Whether unifying `type`, which has no metavariable, with the type of its cached answer `result`, which
-has none either, may assign one: when one is reachable through the types and values of their free
-variables, transitively, as `checkMayHaveSideEffects` follows them, or when one of these is not
-declared here. Does not throw.
+has none either, may assign one, or come out otherwise than where the answer was found: when a metavariable,
+assigned or not, is reachable through the types and values of their free variables, transitively, as
+`checkMayHaveSideEffects` follows them, or when one of these is not declared here. Does not throw.
 -/
 private def unifyMayAssign (type result : Expr) : MetaM Bool := do
   let lctx ← getLCtx
@@ -1742,11 +1742,11 @@ private def unifyMayAssign (type result : Expr) : MetaM Bool := do
   let mut i := 0
   while h : i < s.fvarIds.size do
     let some localDecl := lctx.find? s.fvarIds[i] | return true
-    let declType ← instantiateMVars localDecl.type
-    if declType.hasMVar then return true
-    s := collectFVars s declType
+    -- Assigned or not: the answer was checked under the assignments of its time, which a backtracking tactic can
+    -- have undone and a later unification made otherwise (B705).
+    if localDecl.type.hasMVar then return true
+    s := collectFVars s localDecl.type
     if let some value := localDecl.value? then
-      let value ← instantiateMVars value
       if value.hasMVar then return true
       s := collectFVars s value
     i := i + 1
@@ -1768,9 +1768,9 @@ private def applyCachedAbstractResult? (type : Expr) (kind : PreprocessKind) (ab
     -- this same type when it was synthesized; inferring the answer's type again would cost more
     -- than the rest of the hit. Lean unifies them again, which a trace shows, so the check is
     -- skipped only while no trace is on (B264), and only where nothing it unifies can reach a
-    -- metavariable (B688): the value of a `let` variable the type mentions can be one, which the
-    -- unification assigns, and an assignment that the answer was checked under can have been
-    -- undone since, as a backtracking tactic keeps the cache.
+    -- metavariable, assigned or not (B688, B705): the value of a `let` variable the type mentions can
+    -- be one, which the unification assigns, and an assignment that the answer was checked under can
+    -- have been undone since, as a backtracking tactic keeps the cache, or made otherwise.
     if kind matches .noMVars then
       unless (← getOptions).hasTrace do
         if !type.hasFVar && !abstResult.expr.hasFVar then return some abstResult.expr
