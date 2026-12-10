@@ -581,9 +581,12 @@ private def withBudget (heartbeats : Nat) (k : TermElabM α) : TermElabM α :=
 also avoids wrapping the source in a synthetic indented `by` term: textual
 indentation would change newline characters inside raw string literals. -/
 private def parseTacticSeq (env : Environment) (input : String) : Except String Syntax :=
+  -- Text after the tactics is said to be there as Lean's `runParserCategory` says it: `eoiFn`'s message is "expected
+  -- end of file", to which every parse error's text adds its own "expected" ("expected expected end of file", B619).
+  let eoi : Parser.ParserFn := fun c s => if c.atEnd s.pos then s else s.mkError "end of input"
   let p := Parser.andthenFn Parser.whitespace <|
     Parser.andthenFn Parser.Tactic.tacticSeq.fn <|
-      Parser.andthenFn Parser.whitespace Parser.eoiFn
+      Parser.andthenFn Parser.whitespace eoi
   let ictx := Parser.mkInputContext input "<tactic>"
   let s := p.run ictx { env, options := {} }
     (Parser.getTokenTable env) (Parser.mkParserState input)

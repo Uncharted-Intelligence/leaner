@@ -3399,6 +3399,17 @@ class SpeedFeatures(unittest.TestCase):
             self.assertIn("cases", r["error"])
             self.assertTrue(p.call(op="apply", state=root["state"], tactic="rfl")["proved"])
 
+    def test_text_after_a_tactic_is_refused_as_lean_says_it(self):
+        # Text after the tactics, a command say, does not parse. Its error doubled its first word, "expected expected
+        # end of file": the end-of-file parser's own message after the "expected" of every parse error (B619).
+        with Server("--mode", "tactic") as p:
+            root = p.call(op="init", decl="theorem named : True := by")
+            for tactic, where in (("trivial\n\ntheorem x : False := sorry", "3:0"), ("trivial)", "1:7")):
+                r = p.call(op="apply", state=root["state"], tactic=tactic)
+                self.assertEqual((r["ok"], r["error"]),
+                                 (False, f"tactic does not parse: <tactic>:{where}: expected end of input"), r)
+            self.assertTrue(p.call(op="apply", state=root["state"], tactic="trivial")["proved"])
+
     def test_tactic_timeout(self):
         with Server("--mode", "tactic", "--tactic-lanes", "2") as p:
             root = p.call(op="init", decl="theorem timed : True := by")
