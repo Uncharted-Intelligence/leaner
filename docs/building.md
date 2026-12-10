@@ -126,10 +126,11 @@ without one; the rest still applies. The converted profile is named by its
 contents, so a new profile changes the build's flags, and a configured build
 directory compiles its C++ and the runtime's C again with it: a ThinLTO link
 fails on objects compiled with two profiles. Lean's generated C, whose make
-rules do not depend on its flags (as upstream), keeps the profile it was
-compiled with until it changes. A fresh build applies a new profile everywhere;
-with `LEANER_LTO=thin`, which makes that C ThinLTO bitcode too, a new profile
-needs one.
+rules do not depend on its flags (as upstream), is marked as changed whenever
+the configuration that compiles it (`LEANC_OPTS`, which holds the profile's
+flags, or `leanc.sh`) changes, so it is compiled again with the new profile
+too, under `LEANER_LTO=thin` as well: a configured build directory then holds
+the objects a fresh build would make.
 
 Refresh the profile after large changes. `ENV.json` holds the environment the
 training runs see, with Mathlib's `LEAN_PATH` (`{"LEAN_PATH": "..."}`):
