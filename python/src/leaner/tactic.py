@@ -618,8 +618,10 @@ class TacticServer:
     ) -> ProofState:
         """Apply one tactic. Raises :class:`LeanerRequestError` if it fails.
 
-        `heartbeats` and `timeout_ms` override the server's budgets for this one
-        step; `0` means unlimited and omitting `timeout_ms` inherits `timeout_s`.
+        `heartbeats` and `timeout_ms` set this one step's budgets. `heartbeats=0`,
+        the default, keeps the server's own `heartbeats`: no step can lift it to
+        unlimited. Omitting `timeout_ms` keeps `timeout_s`, and `timeout_ms=0`
+        gives the step no deadline (B587).
         """
         payload: dict[str, Any] = {
             "op": "apply", "state": state.state_id, "tactic": tactic,

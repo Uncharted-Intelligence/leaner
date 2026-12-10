@@ -79,8 +79,10 @@ runs several against the same state in one round trip (what node expansion
 actually wants), `drop` releases a state, `stats` reports how many are live.
 
 `apply` and `apply_many` accept `heartbeats` (elaboration budget) and
-`timeout_ms` (wall clock) per request; both fall back to what the server was
-started with, and `0` means unlimited.
+`timeout_ms` (wall clock) per request. Both fall back to what the server was
+started with when absent; `heartbeats` 0 does too (`withBudget`), so no request
+lifts the server's budget to unlimited, while `timeout_ms` 0 gives the step no
+deadline (B587).
 
 Single process, single environment. See `serverLoop` for why that is the right
 shape here rather than a worker pool.
@@ -1146,8 +1148,8 @@ def handle (warm : Command.State) (fresh : Fresh) (wd : Watchdog)
       -- pair retains the old array and copies all previously allocated slots.
       states.modifyGet fun ⟨base, slots⟩ => (base + slots.size, ⟨base, slots.push (some ps)⟩)
     -- A request may set its own wall-clock cap; `0` disarms, an absent field
-    -- inherits `--timeout`. Same shape as `heartbeats`, and for the same
-    -- reason: a search tightens a step without restarting the server.
+    -- inherits `--timeout`. As `heartbeats` (whose `0` inherits instead), and
+    -- for the same reason: a search tightens a step without restarting the server.
     let (timeoutMs, hb) ← match budgetField? j "timeout_ms", budgetField? j "heartbeats" with
       | .ok t, .ok h => pure (t.getD defaultTimeoutMs, h.getD 0)
       | .error e, _ | _, .error e => return errJson id e

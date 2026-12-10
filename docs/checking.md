@@ -518,7 +518,9 @@ declare one with the goal as its type) as `proved` with `declared_axiom: true`,
 as Lean accepts it: refuse both for tactics you did not write. Under `--strict`
 the step is refused.
 
-A step may carry its own `heartbeats` and `timeout_ms`. A step past its timeout
+A step may carry its own `heartbeats` and `timeout_ms`: `heartbeats` 0, as
+absent, keeps the server's `--heartbeats`, and `timeout_ms` 0 gives the step no
+deadline. A step past its timeout
 is stopped where Lean looks for an interruption, as is the kernel's check of a
 proof the step finished, and answered with an error. The caches of a kernel
 check stopped so, and the rest of those of a kernel check that ended shortly
