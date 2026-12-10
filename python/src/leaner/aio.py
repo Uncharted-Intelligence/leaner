@@ -41,7 +41,7 @@ from .errors import (
     LeanerUsageError,
 )
 from .options import json_line, make_scratch, remove_scratch, strict_args
-from .results import ProofState, ServerStats, StepResult
+from .results import ProofState, ServerStats, StepResult, new_owner
 from .tactic import DEFAULT_IMPORTS, _HARD_TIMEOUT_EXIT_CODE, _as_names, _step_patience, tactic_server_command
 
 #: One response line carries a whole Lean goal state, so asyncio's 64 KiB
@@ -323,6 +323,8 @@ class AsyncTacticServer:
         if request_timeout_s < 0 or start_timeout_s < 0:
             raise LeanerUsageError("request_timeout_s and start_timeout_s must be non-negative")
         self.server_id = server_id
+        #: This object's own number, which its states carry (`ProofState.owner`, B655).
+        self._owner = new_owner()
         self.request_timeout_s = request_timeout_s
         #: How long a new process may take to answer at all (its import): the first request after
         #: a start waits for that under this limit, not under `request_timeout_s`; 0 means no limit.
@@ -492,6 +494,10 @@ class AsyncTacticServer:
             raise LeanerStateAffinityError(
                 f"state belongs to server {state.server_id}, not {self.server_id}"
             )
+        if state.owner != self._owner:
+            raise LeanerStateAffinityError(
+                f"state belongs to another server numbered {state.server_id}, not to this one"
+            )
         if state.epoch != self._epoch:
             raise LeanerStateAffinityError(
                 f"state is from epoch {state.epoch}; this server is on epoch {self._epoch}"
@@ -623,6 +629,7 @@ class AsyncTacticServer:
             raise
         return ProofState(
             server_id=self.server_id,
+            owner=self._owner,
             # The epoch that produced this response. If another caller restarted
             # the server while decoding, this handle is intentionally stale
             # rather than mislabelled as belonging to the replacement.

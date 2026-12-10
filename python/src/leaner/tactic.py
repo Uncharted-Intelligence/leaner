@@ -53,7 +53,7 @@ from .errors import (
     LeanerUsageError,
 )
 from .options import json_line, make_scratch, remove_scratch, strict_args
-from .results import ProofState, ServerStats, StepResult
+from .results import ProofState, ServerStats, StepResult, new_owner
 
 
 def _as_names(value: object, field: str) -> tuple[str, ...]:
@@ -209,6 +209,8 @@ class TacticServer:
             binary, project=project, launcher=launcher, use_lake_env=use_lake_env
         )
         self.server_id = server_id
+        #: This object's own number, which its states carry (`ProofState.owner`, B655).
+        self._owner = new_owner()
         self.heartbeats = heartbeats
         self.timeout_s = timeout_s
         #: Probe candidates in disposable forks so a native crash does not
@@ -382,6 +384,10 @@ class TacticServer:
         if state.server_id != self.server_id:
             raise LeanerStateAffinityError(
                 f"state belongs to server {state.server_id}, not {self.server_id}"
+            )
+        if state.owner != self._owner:
+            raise LeanerStateAffinityError(
+                f"state belongs to another server numbered {state.server_id}, not to this one"
             )
         if state.epoch != self._epoch:
             raise LeanerStateAffinityError(
@@ -578,6 +584,7 @@ class TacticServer:
         ms = d.get("ms")
         return ProofState(
             server_id=self.server_id,
+            owner=self._owner,
             epoch=epoch,
             state_id=state_id,
             goals=goals,

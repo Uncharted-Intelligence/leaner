@@ -15,8 +15,17 @@ single boolean for a finished proof without `sorry`.
 
 from __future__ import annotations
 
+import itertools
 from dataclasses import dataclass, field
 from typing import Any, Mapping
+
+#: Numbers for server objects, unique in this Python process (`ProofState.owner`).
+_owners = itertools.count(1)
+
+
+def new_owner() -> int:
+    """A number no other server object of this Python process has, for the states it hands out."""
+    return next(_owners)
 
 
 def _as_str_list(value: Any) -> list[str]:
@@ -227,6 +236,10 @@ class ProofState:
     kernel_ok: bool = False
     reason: str = ""
     elapsed_ms: int | None = None
+    #: The server object that made the state, a number unique in this Python process: `server_id` is a
+    #: pool's index, and every server on its own is 0, so it and `epoch` alone let one server's handle pass
+    #: another's check, which applied it to a state of its own under the same `state_id` (B655).
+    owner: int = 0
 
     @property
     def is_complete(self) -> bool:

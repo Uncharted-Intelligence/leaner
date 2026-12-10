@@ -586,6 +586,40 @@ def test_state_from_another_server_is_refused(fake: Path) -> None:
             b.apply(state, "simp")
 
 
+def test_a_state_from_another_server_with_the_same_number_is_refused(fake: Path) -> None:
+    """Every server on its own is server 0 at epoch 0, and pools number theirs from 0: a handle passed any other
+    server with the same number and epoch, which applied it to a state of its own under the same id (B655)."""
+    with server(fake) as a, server(fake) as b:
+        state = a.init("theorem t : True := by")
+        b.init("theorem u : True := by")
+        assert (state.server_id, state.epoch) == (b.server_id, b.epoch)
+        with pytest.raises(LeanerStateAffinityError, match="another server"):
+            b.apply(state, "simp")
+        assert a.apply(state, "simp").server_id == 0
+    kw = dict(binary=fake, launcher=(sys.executable,), use_lake_env=False)
+    with TacticServerPool(size=1, **kw) as p1, TacticServerPool(size=1, **kw) as p2:
+        with p1.search() as s1, p2.search() as s2:
+            state = s1.init("theorem t : True := by")
+            s2.init("theorem u : True := by")
+            with pytest.raises(LeanerStateAffinityError, match="another server"):
+                s2.apply(state, "simp")
+
+
+def test_async_a_state_from_another_server_with_the_same_number_is_refused(fake: Path) -> None:
+    from leaner.aio import AsyncTacticServer
+
+    async def go() -> None:
+        kw = dict(binary=fake, launcher=(sys.executable,), use_lake_env=False)
+        async with AsyncTacticServer(**kw) as a, AsyncTacticServer(**kw) as b:
+            state = await a.init("theorem t : True := by")
+            await b.init("theorem u : True := by")
+            with pytest.raises(LeanerStateAffinityError, match="another server"):
+                await b.apply(state, "simp")
+            await a.apply(state, "simp")
+
+    asyncio.run(go())
+
+
 def test_state_from_a_previous_epoch_is_refused(fake: Path) -> None:
     """A restart invalidates every handle: an MVarId means nothing in the
     replacement process."""
