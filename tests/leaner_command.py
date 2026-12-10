@@ -606,6 +606,51 @@ class LeanerCheck(unittest.TestCase):
                         proc.wait()
                     proc.stdout.close()
 
+    def test_pools_that_can_run_side_by_side_do_not_pin_their_workers(self):
+        # On Linux a pool pins its worker i to the i-th CPU of one order, the same for every pool, and `leaner check`
+        # runs the pools of files with other imports side by side: their workers were pinned to the same CPUs, two to a
+        # CPU while others stood idle (B612). A pool that another can run beside is given `--no-pin`, which shows in its
+        # arguments on any system.
+        if shutil.which("pgrep") is None:
+            self.skipTest("needs pgrep")
+        slow = "theorem t : True := by\n  run_tac (IO.sleep 3000 : IO Unit)\n  trivial\n"
+        (self.dir / "pins" / "lean").mkdir(parents=True)
+        (self.dir / "pins" / "std").mkdir(parents=True)
+        for name in ("one.lean", "two.lean"):
+            (self.dir / "pins" / "lean" / name).write_text("import Lean\n\n" + slow)
+        (self.dir / "pins" / "std" / "three.lean").write_text("import Lean\nimport Std\n\n" + slow)
+
+        def pools(folder):
+            """The arguments of each pool that `leaner check FOLDER --jobs 8` runs, by pid."""
+            proc = subprocess.Popen([str(LEANER), "check", folder, "--jobs", "8"], cwd=self.dir,
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=ENV)
+            seen = {}
+            try:
+                while proc.poll() is None:
+                    for pid in subprocess.run(["pgrep", "-P", str(proc.pid)], text=True,
+                                              capture_output=True).stdout.split():
+                        if pid not in seen:
+                            args = subprocess.run(["ps", "-ww", "-o", "command=", "-p", pid], text=True,
+                                                  capture_output=True).stdout.split()
+                            if "--mode" in args and "pool" in args:
+                                seen[pid] = args
+                    time.sleep(0.1)
+                out, _ = proc.communicate(timeout=120)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+            self.assertEqual(proc.returncode, 0, out)
+            return list(seen.values())
+
+        side_by_side = pools("pins")
+        self.assertEqual(len(side_by_side), 2, side_by_side)
+        for args in side_by_side:
+            self.assertIn("--no-pin", args)
+        alone = pools("pins/lean")
+        self.assertEqual(len(alone), 1, alone)
+        self.assertNotIn("--no-pin", alone[0])
+
     def test_a_file_that_is_not_utf8_is_read_as_lean_reads_it(self):
         # `lean` reads bytes that are not UTF-8 as U+FFFD; here they stand in a comment, so the file is correct.
         # Such a file stopped the whole run (exit 2, no verdicts for the others).

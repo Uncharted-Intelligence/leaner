@@ -58,6 +58,8 @@ structure Settings where
   json : Bool := false
   quiet : Bool := false
   inputs : Array String := #[]
+  /-- Whether the pool may pin its workers to CPUs, as it does on Linux: not when another pool can run beside it. -/
+  pin : Bool := true
 
 private def positive (flag value : String) : Except String Nat :=
   match value.toNat? with
@@ -363,7 +365,7 @@ def poolArgs (s : Settings) (spec : HeaderSpec) (headerFile? : Option System.Fil
     | .moduleHeader _, some path => #["--header-file", path.toString]
     | .moduleHeader _, none => #["--imports", "Init"]
   #["-j2", "--turbo", "--mode", "pool", "--jobs", toString s.jobs, "--no-affinity"]
-    ++ importArgs ++ budgetArgs s ++ (if files then #["--files"] else #[])
+    ++ importArgs ++ budgetArgs s ++ (if files then #["--files"] else #[]) ++ (if s.pin then #[] else #["--no-pin"])
 
 /-- Sends every request and closes the engine's input, after which it answers. An engine that stopped
 before it read them all leaves the rest unanswered, which its exit status explains: the error of writing to
@@ -659,7 +661,11 @@ def check (s : Settings) : IO UInt32 := do
         | .error e => error? := error? <|> some e
       else break
     free := free - workers
-    let group := checkGroup { s with jobs := workers } tally report spec files jobs
+    -- On Linux a pool pins its worker i to the i-th CPU of one order, the same for every pool: pools side by side
+    -- pinned their workers to the same CPUs, two to a CPU while others stood idle (B612). A pool pins its workers only
+    -- when no other can run beside it: the run's only one, or one that takes every worker of `--jobs`.
+    let pin := order.size == 1 || workers == s.jobs
+    let group := checkGroup { s with jobs := workers, pin } tally report spec files jobs
     running := (← BaseIO.asTask (prio := .dedicated) do return (workers, ← group.toBaseIO)) :: running
   for t in running do
     match (← IO.wait t).2 with

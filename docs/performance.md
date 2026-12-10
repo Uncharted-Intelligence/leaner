@@ -54,7 +54,10 @@ passes, and each pass took 4.3 s instead of 3.4 s.
 
 On Linux, workers are pinned to CPUs: one per physical core first, spread over
 the NUMA nodes, then on the cores' second hardware threads; on other systems,
-macOS among them, they are not pinned. A second worker on a core
+macOS among them, they are not pinned. `leaner check` pins a pool's workers only
+when no other pool runs beside it: when it checks one set of imports, or the
+pool takes all of `--jobs`; pools side by side are not pinned, since each would
+pin its workers to the same CPUs. A second worker on a core
 runs slower than the first, but it still adds. On a 64-core AMD EPYC 9V45 with
 two threads per core (Azure `Standard_D128as_v7`), checking the 10,000 Mathlib
 proofs of `benchmark/mathlib-10000.jsonl.gz` took 6,037 ms with 64 workers and
