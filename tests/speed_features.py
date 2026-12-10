@@ -4862,6 +4862,58 @@ class SpeedFeatures(unittest.TestCase):
             got = {r["id"]: r["ok"] for r in batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "0")}
             self.assertEqual(got, want)
 
+    def test_a_comparison_that_took_a_cached_result_of_one_that_posed_an_instance_problem_is_not_shared(self):
+        """A comparison that took, from Lean's permanent cache of comparisons, the result of one during which a
+        unification hint posed an instance problem read the problem's answer too, which Lean's run cache can hold from a
+        search under other settings (B687): it is not shared either (B711). `Nat.modCore 7 3 =?= 1`, which the hint
+        settles, is compared first, and then a tuple that ends with it. Across requests, in both directions, the
+        verdicts wanted being stock v4.35.0's on each request in a run of its own; and within one request, from a
+        local context where Lean's run cache has the answer to one where it has none."""
+        hint = lambda c: (f"attribute [local semireducible] Nat.modCore in\nunif_hint hk [{c}] where\n"
+                          "  ⊢ Nat.modCore 7 3 =?= 1")
+        # K Bool holds through one nested problem; K Nat needs three, more than the default maxSynthPendingDepth.
+        once = ("class Bar (α : Type) : Prop\ninstance : Bar Nat := ⟨⟩\nclass Foo (α : Type) where out : Type\n"
+                "instance instFooNat [Bar Nat] : Foo Nat := ⟨Bool⟩\nclass K (β : Type) : Prop\n"
+                "instance instK [inst : Foo Nat] : K (no_index (Foo.out Nat)) := ⟨⟩\n" + hint("K Bool") +
+                "\ndef g {β : Type} (a : Nat) (b : β) : β × Nat := (b, a)")
+        thrice = ("class C3 (α : Type) where out : Type\ninstance i3 : C3 Nat := ⟨Bool⟩\n"
+                  "class C2 (α : Type) where out : Type\ninstance i2 [inst : C3 Nat] : C2 (no_index (C3.out Nat)) := ⟨Unit⟩\n"
+                  "class C1 (α : Type) where out : Type\n"
+                  "instance i1 [inst : C2 Bool] : C1 (no_index (C2.out Bool)) := ⟨Nat⟩\n"
+                  "class K (β : Type) : Prop\ninstance iK [inst : C1 Unit] : K (no_index (C1.out Unit)) := ⟨⟩\n" +
+                  hint("K Nat"))
+        lists = ", ".join(f"List.map id (List.replicate 150 {i})" for i in range(4))
+        values = ", ".join(f"List.replicate 150 {i}" for i in range(4))
+        tuple = f"({lists}, Nat.modCore 7 3) = ({values}, 1)"
+        pair = f"(Nat.modCore 7 3, ({lists}, Nat.modCore 7 3)) = (1, ({values}, 1))"
+        app = f"g (Nat.modCore 7 3) ({lists}, Nat.modCore 7 3) = g 1 ({values}, 1)"
+        proof = lambda body: f"theorem proof : True := by\n{body}  trivial"
+        nested = lambda body, by: "".join(by + line + "\n" for line in body.splitlines())
+        depth2 = "have : True := by\n  set_option maxSynthPendingDepth 2 in\n    have : K Nat := inferInstance\n  trivial"
+        size1 = ("have : True := by\n  set_option synthInstance.maxSize 1 in\n    try have : K Bool := inferInstance\n"
+                 "  trivial")
+        cases = (
+            # K Nat found under maxSynthPendingDepth 2 by A, where the hint settles the comparison; B has none.
+            (thrice, [dict(id="A", cmd=proof(nested(depth2, "  ") + f"  have h : {pair} := rfl\n")),
+                      dict(id="B", cmd=proof("  have : True := by\n    have inst : Inhabited Nat := ⟨0⟩\n"
+                                             "    set_option maxSynthPendingDepth 2 in\n"
+                                             f"      have h0 : {pair} := rfl\n    trivial\n"
+                                             f"  have h2 : {tuple} := rfl\n"))], {"A": True, "B": False}),
+            # K Bool failed under synthInstance.maxSize 1 in A, where `g`'s arguments are compared first; B finds it.
+            (once, [dict(id="A", cmd=proof(nested(size1, "  ") + f"  try have h : {app} := rfl\n")),
+                    dict(id="B", cmd=proof("  have : True := by\n    have inst : Inhabited Nat := ⟨0⟩\n" +
+                                           nested(size1, "    ") + f"    try have h0 : {app} := rfl\n    trivial\n"
+                                           f"  have h2 : {tuple} := rfl\n"))], {"A": True, "B": True}),
+            # One request: Lean's run cache has K Nat under the local instance `inst1`, and none under `inst2`.
+            (thrice, [dict(id="one", cmd=proof("  have : True := by\n    have inst1 : Inhabited Nat := ⟨0⟩\n" +
+                                               nested(depth2, "    ") + f"    have h : {pair} := rfl\n    trivial\n"
+                                               "  have : True := by\n    have inst2 : Inhabited Nat := ⟨0⟩\n"
+                                               f"    have h2 : {tuple} := rfl\n    trivial\n"))], {"one": False}))
+        for header, rows, want in cases:
+            rows = [dict(r, target="proof", statement="True", header=header) for r in rows]
+            got = {r["id"]: r["ok"] for r in batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "0")}
+            self.assertEqual(got, want)
+
     def test_the_control_mode_does_not_take_a_problems_own_failure_for_a_subgoals(self):
         """With LEANER_DISABLE_SHARED_OUTCOMES, the control that keeps subgoals' failures in the scope's answers, the
         failure of a problem posed on its own does not answer the same problem as a subgoal. Posed on its own,

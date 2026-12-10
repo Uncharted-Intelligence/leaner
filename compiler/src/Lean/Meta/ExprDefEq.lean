@@ -2617,6 +2617,30 @@ private def whnfCoreAtDefEq (e : Expr) : MetaM Expr := do
   else
     whnfCore e
 
+private builtin_initialize taintedDefEqPermKeyRef : IO.Ref (Option DefEqCacheKey) ← IO.mkRef none
+
+/-- A key of Lean's permanent cache of comparisons that no comparison reads (its terms are the same, which
+`isDefEqQuick` settles first), under the default configuration, so that every check finds it. -/
+private def taintedDefEqPermKey : MetaM DefEqCacheKey := do
+  if let some key ← taintedDefEqPermKeyRef.get then return key
+  let key ← withConfig (fun _ => {}) <|
+    mkDefEqCacheKey (mkConst `_defEqPermTainted) (mkConst `_defEqPermTainted)
+  taintedDefEqPermKeyRef.set (some key)
+  return key
+
+/-- Marks Lean's permanent cache of comparisons as holding what a check found during which an instance problem was
+posed, until the cache is emptied, which every top-level `isExprDefEq` does (`resetDefEqPermCaches`): the problem's
+answer can come from Lean's run cache, found under other settings (B687), and a check that takes such a result from
+the cache depends on it too (B711). -/
+private def taintDefEqPermCache : MetaM Unit := do
+  let key ← taintedDefEqPermKey
+  modifyDefEqPermCache (·.insert key true)
+
+/-- Whether Lean's permanent cache of comparisons holds nothing that a check found during which an instance problem was
+posed (`taintDefEqPermCache`). -/
+private def defEqPermCacheUntainted : MetaM Bool := do
+  return !(← get).cache.defEqPerm.contains (← taintedDefEqPermKey)
+
 /-- What the `.undef` step of a checked run counts: the result, the heartbeat count to set afterward, and whether a
 remembered answer stood for the check, which then checks the heartbeat limit. -/
 private structure CheckedDefEqStep where
@@ -2660,10 +2684,15 @@ private def isExprDefEqExpensiveChecked (t s : Expr) (kind : DefEqCacheKind) (nu
   let before? ← if advice == 0 then pure (some ((← getMCtx), (← getEnv))) else pure none
   let messages := (← getThe Core.State).messages
   let posed ← instanceProblemsPosedRef.get
+  let untainted ← if eligible then defEqPermCacheUntainted else pure true
   IO.setNumHeartbeats start
   let result ← isExprDefEqExpensive t s
   let done ← IO.getNumHeartbeats
   let work := done - start
+  let posedHere := posed != (← instanceProblemsPosedRef.get)
+  -- The result, which Lean's permanent cache is about to keep, read the problem's answer (B711). Not charged: the
+  -- caller sets the count to `done`.
+  if posedHere && (kind matches .permanent) then taintDefEqPermCache
   -- An answer stands for the check only where the check did nothing but answer (B691): a message it logged, such
   -- as `checkExponent`'s warning, Lean logs at every sight, after a backtracking tactic undid it too; and where that
   -- warning was logged before, the check logged nothing though it may have reached it (`logMessageKind`).
@@ -2674,8 +2703,9 @@ private def isExprDefEqExpensiveChecked (t s : Expr) (kind : DefEqCacheKind) (nu
     if !result && work >= 2048 then key.note t s numPostponed (work - 1) (minWork := 0)
   -- An instance problem the check posed (a unification hint's instance-implicit variable) read Lean's run cache, whose
   -- answers a search of the run can have found under other settings (B687): what the check found then depends on
-  -- what the run did before, and is not shared (B706).
-  if numPostponed == (← getNumPostponed) && posed == (← instanceProblemsPosedRef.get) then
+  -- what the run did before, and is not shared (B706). Nor is what a check found that could take such a check's result
+  -- from Lean's permanent cache (`defEqPermCacheUntainted`, B711).
+  if numPostponed == (← getNumPostponed) && !posedHere && untainted then
     let shared? ← if advice == 0 then
         if ← sharedDefEqAdmissionNote t s config work.toUInt64 then
           match before? with
