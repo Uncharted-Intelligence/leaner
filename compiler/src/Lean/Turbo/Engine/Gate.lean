@@ -50,7 +50,7 @@ private def setsToFalse (stx : Syntax) : Bool :=
 /-- Whether `opt` may be set in checked text. Setting any option to `false`
 is allowed under the optional strict policy; `autoImplicit` is otherwise
 allowed only where it is the setting already in force (`autoImplicit`, read off
-the warm state; no engine mode takes `--auto-implicit`). -/
+the warm state; neither the pool nor the tactic server takes `--auto-implicit`). -/
 def optionAllowed (opt : Name) (autoImplicit : Bool) (toFalse : Bool := false) : Bool :=
   toFalse
   || !(opt.getRoot == `debug

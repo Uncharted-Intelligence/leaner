@@ -566,7 +566,7 @@ the whole process shares: when a candidate uses metaprogramming (`macro`,
 `by_elab`, `simproc`, `initialize`, `unsafe`, `implemented_by`, `extern` and the
 like), or when the state's preamble, its statement or a step that led to it did,
 or set `debug.*`, `Elab.async`, `autoImplicit` or `relaxedAutoImplicit` to
-anything but `false` (no engine mode takes `--auto-implicit`).
+anything but `false` (neither the pool nor the tactic server takes `--auto-implicit`).
 A batch in which a candidate changed what the libraries' references or Lean's
 registries and public references hold, through an imported tactic that none of
 these shows, runs again one candidate after another: the candidates beside it

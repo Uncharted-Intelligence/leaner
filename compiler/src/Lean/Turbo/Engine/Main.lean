@@ -1183,7 +1183,8 @@ def poolLanes (cfg : Config) (streaming : Bool) (size : Nat) : Nat :=
 
 /-- Identical requests (candidate, header, statement, target, deadline and file) get one check: the first is
 dispatched and its verdict is reported for each of them under their own ids. Only for a batch read
-up front; a streamed request cannot wait for one still in flight. -/
+up front; streamed requests are paired as they come (`StreamKey`, `StreamState`): a repeat waits for the verdict of
+the one being checked. -/
 def planBatch (cfg : Config) (reqs : Array Req) (lanes : Nat) (dedupe : Bool) : BatchPlan := Id.run do
   let mut plan : BatchPlan := { dup := Array.replicate reqs.size false }
   if dedupe then

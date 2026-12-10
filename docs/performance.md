@@ -94,7 +94,9 @@ take more than `lean` takes for it (a lemma that `decide +kernel` made in
 another process is made again), or less: the heartbeats are added as a charge
 (see "Repeated work"), and a proof whose count passes its limit, or half of it,
 while such a charge stands is elaborated again without helpers, and that
-elaboration decides. No helper is forked while
+elaboration decides. So is a proof one of whose blocks is proved again where
+the blocks join, because its helper sent no report that settles it, whatever
+the proof's count. No helper is forked while
 every hardware thread is busy. On Linux a helper is not held to the CPU its
 worker is pinned to, and runs wherever the pool may. With fewer workers it can
 cost time: with 64 workers on the 64 cores above, `--block-helpers 4` made the
@@ -115,10 +117,10 @@ proved: the axiom `native_decide` declares in a block is
 `decls` leaves it out, as it leaves out the blocks' own theorems. A message
 can name an anonymous metavariable by a number other than `lean`'s (`?m.18`
 for `?m.14`): the number counts the metavariables made before it in the
-process that proved the block, and a block that another process proved, or
-that was proved again where the blocks join, follows other work than in
-`lean`. A candidate that runs `#guard_msgs`, which compares messages with a
-text, forks no helpers.
+process that proved the block, which follows other work than in `lean` when
+another process proved it, or when the block was proved again where the blocks
+join and too little time was left to elaborate the proof again. A candidate
+that runs `#guard_msgs`, which compares messages with a text, forks no helpers.
 
 ## Repeated work
 
@@ -236,7 +238,9 @@ cannot, or the check is being stopped, the first elaboration's verdict is
 undecided, a rejection as an acceptance: the check answers a timeout, or
 `canceled` if a cancellation is what stops it. A rejection keeps its errors; an
 acceptance gets the error "a heartbeat limit was overflowed through recorded
-charges only, and too little time was left to elaborate again doing the work".
+charges only, and too little time was left to elaborate again doing the work",
+also where what called for the second elaboration was a block proved again
+where the blocks join (see "Long proofs"), with no limit near.
 No cache keeps it. An elaboration made again runs its commands again, so their
 effects outside Lean's state (a file that `#eval` or `run_cmd` writes, for
 example) happen twice, and its first elaboration leaves no snapshot of the

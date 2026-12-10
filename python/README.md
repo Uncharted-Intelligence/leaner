@@ -116,7 +116,7 @@ timings, and `raw`, the engine's answer as it came.
 | argument | default | meaning |
 |---|---|---|
 | `jobs` | 8 | worker processes, each checking one proof at a time; more help up to the number of hardware threads ([running Leaner fast](../docs/performance.md#workers)) |
-| `spares` | `max(2, workers // 2)`, `workers` being `jobs`, or the number of requests when a batch has fewer | how many workers may be replaced after a proof crashes or hangs one; past that the workers left check the rest, and a request no worker is left to check comes back with `checked=False` |
+| `spares` | `max(2, workers // 2)`, `workers` being `jobs` (for a `BatchChecker`, the number of requests when a call has fewer) | how many workers may be replaced after a proof crashes or hangs one; past that the workers left check the rest, and a request no worker is left to check comes back with `checked=False` |
 | `heartbeats` | 200000 | elaboration budget per check; 0 is unlimited |
 | `timeout_s` | 60 | wall-clock cap per check; a worker past it is replaced |
 | `strict` | `False` | `True` for the strict verdict above |
@@ -164,9 +164,12 @@ a step by this rule (a step's `is_complete`, as a verdict's, does not look at
 
 `TacticServerPool` shares a few server processes among many searches, and
 `leaner.aio` has `AsyncTacticServer` and `AsyncTacticServerPool` for asyncio.
-A step whose caller is cancelled (by `asyncio.wait_for`, say) returns at once;
-the server reads its answer before the next request and keeps every other
-search's states.
+A step whose caller is cancelled (by `asyncio.wait_for`, say) returns at once.
+When the step has a time limit (`request_timeout_s`, or the call's `timeout_s`,
+above 0; before the server is ready, `start_timeout_s` above 0 too) and its
+answer comes within it, the client reads that answer before the next request
+and keeps every other search's states. Otherwise it ends the server process,
+and the states of every search on it go with it.
 
 ## Checking files and folders
 
