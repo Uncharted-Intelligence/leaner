@@ -1999,6 +1999,8 @@ private def shareOutcomes (outcomes : Array (Expr × Option SynthInstance.Answer
   let some scope ← sharedScope? | return
   for (type, answer?, reads) in outcomes do
     if answer?.isSome then continue
+    -- Only depth-free outcomes are kept (`SharedSlot.insert`); nor are the others indexed.
+    unless reads.depthFree do continue
     let some shape := shapes[type]? | continue
     let some base ← relevantSlot? scope type #[] maxResultSize | continue
     let some slot ← outcomeSlot? scope base type reads.classes shape maxResultSize | continue
@@ -2353,7 +2355,8 @@ private def rememberFailedSubgoals (failed : Array Expr) (costs : Std.HashMap Ex
     -- Kept with what its search cost, which a run that the failure answers is charged (`failureValue`).
     unless cost.members.isEmpty do
       modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert key (some (failureValue cost decls)) }
-    if sharedOutcomesEnabled then continue
+    -- Only depth-free failures are kept (`SharedSlot.insert`).
+    if sharedOutcomesEnabled || !depthFree then continue
     if let some slot ← sharedSlot? cacheKey maxResultSize (subgoalFailure := true) then slot.store none depthFree cost
 
 /--
@@ -2378,7 +2381,7 @@ the cost in the call, not before it.
     let rootCost := if outcome.rootCost.members.isEmpty then { members := #[cacheKey.type.hash.toNat, heartbeats] }
       else outcome.rootCost.addFirst (heartbeats - outcome.attributed)
     if let some slot := shared? then
-      withoutHeartbeatsIO <| slot.store (cacheValue kind outcome.result? result?) depthFree rootCost
+      if depthFree then withoutHeartbeatsIO <| slot.store (cacheValue kind outcome.result? result?) depthFree rootCost
     rememberFailedSubgoals outcome.failed outcome.costs outcome.shapes maxResultSize depthFree
     shareOutcomes outcome.reusable outcome.costs outcome.shapes maxResultSize
   rememberReads cacheKey outcome.rootReads?

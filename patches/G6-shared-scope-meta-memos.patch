@@ -1231,7 +1231,7 @@ index 830ee45..9bb2474 100644
  /--
  As with `getUnfoldableConst?` but return `none` instead of failing if the constant is not found.
 diff --git a/src/Lean/Meta/SynthInstance.lean b/src/Lean/Meta/SynthInstance.lean
-index 6a03f99..1573fbc 100644
+index 6a03f99..4afb78e 100644
 --- a/src/Lean/Meta/SynthInstance.lean
 +++ b/src/Lean/Meta/SynthInstance.lean
 @@ -4,15 +4,22 @@ Released under Apache 2.0 license as described in the file LICENSE.
@@ -2365,7 +2365,7 @@ index 6a03f99..1573fbc 100644
    let some abstResult := abstResult? | return none
    if abstResult.numMVars == 0 && abstResult.paramNames.isEmpty then
      /-
-@@ -937,29 +1764,628 @@ private def applyCachedAbstractResult? (type : Expr) (abstResult? : Option Abstr
+@@ -937,29 +1764,631 @@ private def applyCachedAbstractResult? (type : Expr) (abstResult? : Option Abstr
      the `check` at `applyAbstractResult?`.
      This is an optimization.
      -/
@@ -2620,6 +2620,8 @@ index 6a03f99..1573fbc 100644
 +  let some scope ← sharedScope? | return
 +  for (type, answer?, reads) in outcomes do
 +    if answer?.isSome then continue
++    -- Only depth-free outcomes are kept (`SharedSlot.insert`); nor are the others indexed.
++    unless reads.depthFree do continue
 +    let some shape := shapes[type]? | continue
 +    let some base ← relevantSlot? scope type #[] maxResultSize | continue
 +    let some slot ← outcomeSlot? scope base type reads.classes shape maxResultSize | continue
@@ -2974,7 +2976,8 @@ index 6a03f99..1573fbc 100644
 +    -- Kept with what its search cost, which a run that the failure answers is charged (`failureValue`).
 +    unless cost.members.isEmpty do
 +      modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert key (some (failureValue cost decls)) }
-+    if sharedOutcomesEnabled then continue
++    -- Only depth-free failures are kept (`SharedSlot.insert`).
++    if sharedOutcomesEnabled || !depthFree then continue
 +    if let some slot ← sharedSlot? cacheKey maxResultSize (subgoalFailure := true) then slot.store none depthFree cost
 +
 +/--
@@ -2999,7 +3002,7 @@ index 6a03f99..1573fbc 100644
 +    let rootCost := if outcome.rootCost.members.isEmpty then { members := #[cacheKey.type.hash.toNat, heartbeats] }
 +      else outcome.rootCost.addFirst (heartbeats - outcome.attributed)
 +    if let some slot := shared? then
-+      withoutHeartbeatsIO <| slot.store (cacheValue kind outcome.result? result?) depthFree rootCost
++      if depthFree then withoutHeartbeatsIO <| slot.store (cacheValue kind outcome.result? result?) depthFree rootCost
 +    rememberFailedSubgoals outcome.failed outcome.costs outcome.shapes maxResultSize depthFree
 +    shareOutcomes outcome.reusable outcome.costs outcome.shapes maxResultSize
 +  rememberReads cacheKey outcome.rootReads?
@@ -3010,7 +3013,7 @@ index 6a03f99..1573fbc 100644
    let opts ← getOptions
    let maxResultSize := maxResultSize?.getD (synthInstance.maxSize.get opts)
    withTraceNode `Meta.synthInstance
-@@ -974,12 +2400,62 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
+@@ -974,12 +2403,62 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
      match (← get).cache.synthInstance.find? cacheKey with
      | some abstResult? =>
        trace[Meta.synthInstance.cache] "cached: {type}"
@@ -3075,7 +3078,7 @@ index 6a03f99..1573fbc 100644
          match kind with
          | .noMVars =>
            /-
-@@ -1001,14 +2477,48 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
+@@ -1001,14 +2480,48 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
            **Note**: We should remove `preprocessOutParam` from the following line as soon as
            Mathlib refactors `OrderDual`.
            -/
@@ -3127,7 +3130,7 @@ index 6a03f99..1573fbc 100644
  def synthInstance? (type : Expr) (maxResultSize? : Option Nat := none) : MetaM (Option Expr) := do profileitM Exception "typeclass inference" (← getOptions) (decl := type.getAppFn.constName?.getD .anonymous) do
    synthInstanceCore? type maxResultSize?
  
-@@ -1035,6 +2545,7 @@ def synthInstance (type : Expr) (maxResultSize? : Option Nat := none) : MetaM Ex
+@@ -1035,6 +2548,7 @@ def synthInstance (type : Expr) (maxResultSize? : Option Nat := none) : MetaM Ex
  set_option compiler.ignoreBorrowAnnotation true in
  @[export lean_synth_pending]
  private def synthPendingImp (mvarId : MVarId) : MetaM Bool := withIncRecDepth <| mvarId.withContext do
@@ -3135,7 +3138,7 @@ index 6a03f99..1573fbc 100644
    let mvarDecl ← mvarId.getDecl
    match mvarDecl.kind with
    | .syntheticOpaque => return false
-@@ -1079,5 +2590,6 @@ builtin_initialize
+@@ -1079,5 +2593,6 @@ builtin_initialize
    registerTraceClass `Meta.synthInstance.unusedArgs
    registerTraceClass `Meta.synthInstance.newAnswer
    registerTraceClass `Meta.synthInstance.cache
