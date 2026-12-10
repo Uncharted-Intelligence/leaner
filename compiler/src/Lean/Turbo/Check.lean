@@ -750,9 +750,15 @@ where
       let result ← elaborate run.state stx ctx ps.pos (cmds := cmds)
       return { result with messages := run.messages ++ result.messages, scopeOnly := run.scopeOnly }
     if !rl && Parser.isTerminalCommand stx then
-      -- An `import` after the file's start is Lean's error. `#exit` ends the text, as in a file, with Lean's
-      -- warning, which `warningAsError` makes an error; a trusted header's ends without one.
-      if stx.isOfKind ``Parser.Command.import then return { run with error := lateImport }
+      -- An `import` after the file's start is Lean's error, which a whole file's report gives at the `import`, as
+      -- `lean` does, like its other errors (B615). `#exit` ends the text, as in a file, with Lean's warning, which
+      -- `warningAsError` makes an error; a trusted header's ends without one.
+      if stx.isOfKind ``Parser.Command.import then
+        let error := if fileHeader then
+            let pos := ctx.fileMap.toPosition (stx.getPos?.getD ps.pos)
+            s!"{pos.line}:{pos.column}: {lateImport}"
+          else lateImport
+        return { run with error }
       if header then return run
       let result ← elaborate run.state stx ctx ps.pos snaps? cmds
       return { result with messages := run.messages ++ result.messages, scopeOnly := run.scopeOnly }

@@ -191,10 +191,14 @@ private def headerSource (header : Elab.HeaderSyntax) : String :=
 /-- A file's import specification, and the text the engine is given for it: the whole file. The engine
 reads its header again, as `lean` does, in a pool that has loaded its imports, so its line and column
 numbers are the file's, and a command or linter that reads the file's text, such as Mathlib's header
-linter, sees its header. -/
+linter, sees its header. A header that Lean cannot read gives Lean's error at its place, as `lean` reports it: the
+error need not be in an import (a tab on the line after the imports, a comment that never ends), and a file reported
+as one whose "imports cannot be read" left its reader to find it (B615). -/
 def splitHeader (path text : String) : IO (Except String (HeaderSpec × String)) := do
   let (header, _, messages) ← Parser.parseHeader (Parser.mkInputContext text path)
-  if messages.hasErrors then return .error "its imports cannot be read"
+  if messages.hasErrors then
+    let some m := messages.toList.find? (·.severity == .error) | return .error "its imports cannot be read"
+    return .error s!"{m.pos.line}:{m.pos.column}: {(← m.data.toString).trimAscii}"
   -- A `prelude` file imports only the modules it names, not `Init`: its header goes to the engine whole,
   -- as a module's does. Its imports alone gave the file all of `Init`.
   if Elab.HeaderSyntax.isModule header || hasPrelude header then

@@ -409,6 +409,33 @@ class LeanerCheck(unittest.TestCase):
         self.assertIn("✗ missing.lean: no such file or directory", done.stdout)
         self.assertIn("✗ notes.txt: not a .lean file, a directory or a .jsonl list", done.stdout)
 
+    def test_an_error_in_the_header_or_a_late_import_is_reported_as_lean_reports_it(self):
+        # `lean` gives each of these files one error and its place. `leaner check` reported a header that Lean cannot
+        # read as "its imports cannot be read", even where the error is no import (a tab on the line after the
+        # header, a comment that never ends), and an `import` after the header without its place (B615).
+        cases = {
+            "tab.lean": ("import Init\n\ttheorem t : 1 = 1 := rfl\n",
+                         "2:0: tabs are not allowed; please configure your editor to expand them"),
+            "number.lean": ("import Init\nimport 3\ntheorem t : 1 = 1 := rfl\n",
+                            "2:6: unexpected token; expected identifier"),
+            "comment.lean": ("/- never ends\nimport Init\ntheorem t : 1 = 1 := rfl\n", "4:0: unterminated comment"),
+            "late.lean": ("import Init\ntheorem t : 1 = 1 := rfl\nimport Init\n",
+                          "3:0: invalid 'import' command, it must be used in the beginning of the file"),
+        }
+        for name, (text, _) in cases.items():
+            (self.dir / name).write_text(text)
+        done = leaner("check", *cases, "--json", cwd=self.dir)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        verdicts = {v["id"]: v for v in map(json.loads, done.stdout.splitlines())}
+        for name, (_, error) in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual((verdicts[name]["ok"], verdicts[name]["errors"]), (False, [error]))
+        done = leaner("check", "tab.lean", "late.lean", cwd=self.dir)
+        self.assertIn("✗ tab.lean:2:0: tabs are not allowed; please configure your editor to expand them",
+                      done.stdout.splitlines())
+        self.assertIn("✗ late.lean:3:0: invalid 'import' command, it must be used in the beginning of the file",
+                      done.stdout.splitlines())
+
     def test_a_list_that_cannot_be_read_leaves_the_other_inputs_checked(self):
         # A proof list that does not exist, or has a line that is not a JSON object, is an error (exit 2), and its
         # proofs are not checked; the other files and lists still are, as docs/cli.md says. One such list ended the
