@@ -252,10 +252,13 @@ structure Watchdog where
   own streams are the candidate's (`withCandidateStreams`), never these. -/
   private out : IO.FS.Stream
   private err : IO.FS.Stream
+  /-- The server's own directory, which the process removes at its end: the watchdog removes it before it ends the
+  process, which `exitNow` ends before that cleanup, so each such end left the directory behind (B577). -/
+  private dir : Option String := none
 
-def Watchdog.new : IO Watchdog :=
+def Watchdog.new (dir : Option String := none) : IO Watchdog :=
   return { cell := ← Lean.Turbo.Engine.Mutex.new none, stop := ← Lean.Turbo.Engine.Mutex.new false,
-           out := ← IO.getStdout, err := ← IO.getStderr }
+           out := ← IO.getStdout, err := ← IO.getStderr, dir }
 
 /-- The answer to request `id`, whose step is still running `late` ms after its deadline of `ms`, and the reason on
 standard error; the server exits next. -/
@@ -297,6 +300,7 @@ def Watchdog.run (w : Watchdog) : IO Unit := do
           let hard := if busy then max hardDeadline (min (now + hardTimeoutGraceMs) cap) else hardDeadline
           if now ≥ hard then
             w.lastWords id ms (now - softDeadline)
+            if let some dir := w.dir then try IO.FS.removeDirAll dir catch _ => pure ()
             exitNow hardTimeoutExitCode
           else
             if hard != hardDeadline then
@@ -1332,12 +1336,14 @@ state is not transferable, since an `MVarId` means nothing in another process's
 context. Run one server per search thread instead; they share nothing. -/
 partial def serverLoop (warm : Command.State) (timeoutMs : Nat := 0)
     (isolateTactics : Bool := false) (scratch : String := "/tmp/leaner")
-    (tacticLanes : Nat := 1) (strict : Bool := false) : IO Unit := do
+    (tacticLanes : Nat := 1) (strict : Bool := false) (ownScratch : Bool := false) : IO Unit := do
   let stdin ← IO.getStdin
   let stdout ← IO.getStdout
   let states ← IO.mkRef ({} : StateTable)
   let fresh : Fresh ← IO.mkRef (warm.ngen, warm.nextMacroScope)
-  let wd ← Watchdog.new
+  -- `scratch` is removed with the process only where it is the process's own (B577).
+  let ownDir := if ownScratch then some scratch else none
+  let wd ← Watchdog.new ownDir
   -- `.dedicated`: it spends its life asleep, and a default-priority task would
   -- hold a slot in the task thread pool to do it.
   let poller? ← if isolateTactics then pure none else do
@@ -1347,7 +1353,7 @@ partial def serverLoop (warm : Command.State) (timeoutMs : Nat := 0)
   let mut lanePollers := #[]
   if tacticLanes > 1 then
     for _ in [:tacticLanes] do
-      let lane ← Watchdog.new
+      let lane ← Watchdog.new ownDir
       laneWatchdogs := laneWatchdogs.push lane
       lanePollers := lanePollers.push (← IO.asTask (prio := Task.Priority.dedicated) lane.run)
   -- A step's code can change the working directory and the environment variables: each step begins with those the

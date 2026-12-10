@@ -1313,7 +1313,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     -- see `Lean.Turbo.Engine.Watchdog` for why not by signal.
     IO.eprintln s!"[leaner] tactic server ready (heartbeats={cfg.heartbeats}, timeout={cfg.timeoutS}s, isolated={cfg.isolateTactics})"
     Lean.Turbo.Engine.serverLoop warm (cfg.timeoutS * 1000) cfg.isolateTactics cfg.scratch cfg.tacticLanes
-      cfg.strict
+      cfg.strict cfg.ownScratch
     return
 
   -- ---- Read the batch up front, unless streaming. ----

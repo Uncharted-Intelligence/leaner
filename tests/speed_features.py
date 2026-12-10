@@ -3566,6 +3566,26 @@ class SpeedFeatures(unittest.TestCase):
         self.assertEqual((answers[1]["ok"], answers[1].get("exit")), (False, 124), answers[1])
         self.assertEqual(done.returncode, 124)
 
+    def test_a_step_that_never_stops_leaves_no_directory_behind(self):
+        # The server makes a directory of its own inside `--scratch` and removed it only at its end, which the watchdog
+        # of a step that does not stop never reaches: each such end left a directory there (B577).
+        preamble = "partial def spin (n : Nat) : Bool := spin (n + 1)"
+        init = dict(id="init", op="init", preamble=preamble, decl="theorem t : spin 0 = true := by")
+        after = dict(id="after", op="apply", state=0, tactic="skip")
+        for lanes, stuck in (("1", dict(id="stuck", op="apply", state=0, tactic="native_decide", timeout_ms=200)),
+                             ("2", dict(id="stuck", op="apply_many", state=0, tactics=["native_decide", "skip"],
+                                        timeout_ms=200))):
+            with tempfile.TemporaryDirectory(prefix="leaner-speed-") as scratch:
+                try:
+                    done = subprocess.run([LEAN, "-j2", "--turbo", "--mode", "tactic", "--imports", "Lean",
+                                           "--tactic-lanes", lanes, "--scratch", scratch],
+                                          input="".join(json.dumps(r) + "\n" for r in (init, stuck, after)), text=True,
+                                          capture_output=True, timeout=60, env={**os.environ, "LEAN_NUM_THREADS": "2"})
+                except subprocess.TimeoutExpired:
+                    self.fail(f"the server was still running after 60 s ({lanes} lanes)")
+                self.assertEqual(done.returncode, 124, (lanes, done.stdout, done.stderr))
+                self.assertEqual(os.listdir(scratch), [], (lanes, done.stderr))
+
     def test_reset_releases_what_the_server_keeps_for_the_states_it_drops(self):
         # A client may turn the checker's memos on with `synthInstance.sharedScope` in its preambles. The checker
         # releases them after each request; the server never did, and they held the contexts and environments of states
