@@ -143,7 +143,7 @@ A proof list holds one JSON object per line:
 | `target` | required | the name of the theorem `cmd` must declare |
 | `statement` | required | the type the theorem must have, as a Lean term in the scope `header` leaves; unlike a theorem's signature, it binds no unknown name through `autoImplicit`, so each of its variables is bound in it or declared with `variable` |
 | `header` | optional | commands to run before the statement, such as `open` or `variable` |
-| `deadline_ms` | optional | this proof's deadline in milliseconds, instead of `--deadline-ms`; `0` for none |
+| `deadline_ms` | optional | this proof's deadline in milliseconds, instead of `--deadline-ms`; `0` for none, which leaves only `--timeout`'s hard limit |
 
 Any other field, such as a `metadata` field of your own, is allowed and left out of the check.
 
@@ -169,7 +169,7 @@ usage error (exit 2), rather than run without it.
 | option | default | meaning |
 |---|---|---|
 | `--jobs N` | the number of hardware threads | how many proofs are checked at a time (`check`, `serve`) |
-| `--timeout S` | 60 | the seconds a proof may take; a proof that takes longer is wrong (`check`, `serve`; in `tactics`, a tactic step) |
+| `--timeout S` | 60 | the seconds a proof may take; a proof that takes longer is wrong (`check`, `serve`; in `tactics`, a tactic step). A proof's own `deadline_ms`, or `--deadline-ms`, replaces that limit, but not the hard one: a worker still checking a proof `S` + 30 seconds after it began is replaced, using one of the `--spares`, and the proof is reported as one whose worker died; a proof that may take longer needs a larger `--timeout` |
 | `--deadline-ms N` | `timeout * 1000` | cooperative wall-clock limit per proof in milliseconds, unless the proof gives its own `deadline_ms`; a proof past it is wrong (`check`, `serve`) |
 | `--spares N` | `max(2, jobs / 2)` | replacement workers on crash or hard timeout (`check`, `serve`); `check` gives `N` to each set of imports, which a process of its own loads, `jobs` being the files of that set it checks at once; once they are used up, a worker that dies is not replaced: the proof it died on fails, and the other workers check the rest, the proofs it held included; once no worker is left, the proofs that remain are reported as not checked |
 | `--strict` | off | accept only proofs that depend on Lean's three standard axioms and only state and prove theorems: `sorry`, `native_decide`, `#eval`, `run_tac`, `set_option`, search tactics such as `exact?`, and commands other than `theorem`, `lemma`, `example`, `def`, `abbrev`, `open`, `namespace`, `section`, `variable` and `universe` are refused ([the strict policy](checking.md#the-strict-policy)) (`check`, `serve`, `tactics`) |
@@ -193,7 +193,7 @@ has a line that is not a JSON object it can read, or gives two proofs one name
 cannot be loaded, such as Mathlib outside a project that has it, or a checking
 engine that could not be run, that stopped before it answered, say killed or
 out of memory, or that had no worker left to check them, since each worker that
-crashed or ran past `--timeout` took one of its `--spares`. The proofs left
+crashed or ran 30 s past `--timeout` took one of its `--spares`. The proofs left
 without a verdict are counted as not checked, standard error says why, and the
 other files and lists are still checked. So is a proof whose check cancellation
 signals from another process stopped again and again, which leaves it undecided
