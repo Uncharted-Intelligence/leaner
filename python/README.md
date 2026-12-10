@@ -33,7 +33,8 @@ It locates the engine in this order:
    `leaner` is the standalone `~/.leaner/bin/leaner` dispatcher),
    `$LEANER_HOME/current/bin/lean`, or the highest installed `>= v4.33.0`
    toolchain under `$LEANER_HOME/toolchains/<version>/bin/lean` (`$LEANER_HOME`
-   defaults to `~/.leaner`).
+   defaults to the installation of the `leaner` on `PATH`, the folder above its
+   `bin/` when that folder holds `toolchains/`, and otherwise to `~/.leaner`).
 
 If `$LEANER_TOOLCHAIN` or `lean-toolchain` names an unsupported channel, a
 version below `v4.33.0`, or a version that is not installed, `find_binary` raises

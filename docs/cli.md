@@ -290,7 +290,11 @@ toolchain's Lean version, `lake env`, and that the checking engine can import
 When installed with `install.sh`, `~/.leaner/bin/leaner` (from
 `scripts/leaner-dispatch`; `$LEANER_HOME/bin/leaner` when `LEANER_HOME` is set)
 is a multi-version dispatcher that routes each command to the matching toolchain
-under `~/.leaner/toolchains/<version>`. It chooses the version in this order:
+under `~/.leaner/toolchains/<version>`. Without `LEANER_HOME`, it uses the
+installation it was installed in, the folder above its `bin/` (through any
+symbolic links to it), so an installation made with `LEANER_HOME=DIR` needs only
+`DIR/bin` on `PATH`; `~/.leaner` when that folder holds no `toolchains/`. It
+chooses the version in this order:
 
 1. A leading `+<version>` argument, stripped before forwarding the command (for
    example `leaner +v4.34.0 check ...`).

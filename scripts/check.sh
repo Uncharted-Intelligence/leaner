@@ -180,6 +180,8 @@ install() {
   printf 'theorem five : 2 + 2 = 5 := by decide\n' > "$work/five.lean"
 
   (cd "$work" && LEANER_HOME=$home "$disp" version)
+  # As a new shell runs it: the dispatcher finds its installation without LEANER_HOME (B681).
+  (cd "$work" && unset LEANER_HOME && "$disp" version)
   (cd "$work" && LEANER_HOME=$home "$disp" check two.lean)
   if (cd "$work" && LEANER_HOME=$home "$disp" check five.lean); then
     printf '%s\n' "the installed leaner accepted a wrong proof" >&2; return 1

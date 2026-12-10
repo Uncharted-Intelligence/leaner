@@ -33,8 +33,20 @@ _MIN_VERSION_KEY = (4, 33, 0, 1, ())
 
 
 def leaner_home() -> Path:
-    """The Leaner installation directory (`$LEANER_HOME`, defaulting to `~/.leaner`)."""
-    return Path(os.environ.get("LEANER_HOME") or Path.home() / ".leaner").expanduser()
+    """The Leaner installation directory: `$LEANER_HOME`, else the installation of the `leaner` on `$PATH` (the
+    folder above its `bin/`, when that folder holds `toolchains/`, as `install.sh` lays it out), else `~/.leaner`.
+    Without the second, an installation outside `~/.leaner` was found only while `$LEANER_HOME` named it."""
+    if os.environ.get("LEANER_HOME"):
+        return Path(os.environ["LEANER_HOME"]).expanduser()
+    command = shutil.which("leaner")
+    if command:
+        try:
+            installed = Path(command).resolve().parent.parent
+        except OSError:
+            installed = None
+        if installed is not None and (installed / "toolchains").is_dir():
+            return installed
+    return (Path.home() / ".leaner").expanduser()
 
 
 def _is_executable_file(path: Path) -> bool:

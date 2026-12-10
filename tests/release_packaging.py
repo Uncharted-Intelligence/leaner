@@ -787,6 +787,38 @@ class InstallShTests(unittest.TestCase):
         self.assertEqual(p_unsup.returncode, 1)
         self.assertIn("no release is built for Darwin on x86_64", p_unsup.stderr)
 
+    def _install_ok(self, home: Path, stub_bin: Path, ver: str = "v4.35.0", **kwargs) -> dict[str, str | Path]:
+        arc = make_mock_archive(self.root / f"arc_{ver}_{len(list(self.root.iterdir()))}", ver, "linux-x86_64", **kwargs)
+        proc = self._run_install(home, stub_bin, {"LEANER_ARCHIVE": str(arc["archive_path"])})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return arc
+
+    def test_an_installation_outside_leaner_home_is_found_without_leaner_home(self) -> None:
+        # `LEANER_HOME=DIR sh install.sh` reported success and advised putting DIR/bin on PATH, but the dispatcher
+        # it installed searched only $LEANER_HOME, else ~/.leaner: in a new shell, `leaner` found no toolchain, or
+        # ran an older one from ~/.leaner (B681).
+        stub_bin = self.root / "stub_bin"
+        install_linux_stubs(stub_bin)
+        user_home = self.root / "user_home"
+        self._install_ok(user_home / ".leaner", stub_bin, "v4.34.0")
+        custom = self.root / "custom"
+        self._install_ok(custom, stub_bin, "v4.35.0")
+        links = self.root / "links"
+        links.mkdir()
+        (links / "leaner").symlink_to(custom / "bin" / "leaner")
+        for command in (custom / "bin" / "leaner", links / "leaner"):
+            with self.subTest(command=str(command)):
+                proc = subprocess.run(
+                    [str(command), "version"],
+                    env={"PATH": f"{command.parent}:/usr/bin:/bin", "HOME": str(user_home)},
+                    cwd=self.root,
+                    text=True,
+                    capture_output=True,
+                    timeout=60,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("v4.35.0", proc.stdout)
+
     def test_check_sh_install_with_relative_archive_and_usage(self) -> None:
         arc = make_mock_archive(self.root / "rel_dir", "v4.34.0")
         p_ok = subprocess.run(

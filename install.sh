@@ -391,7 +391,16 @@ main() {
 
   need=$(missing_libraries)
   if [ -n "$need" ]; then say "Leaner needs system libraries that are missing. Install them with:" "  $need"; exit 0; fi
-  LEANER_HOME="$home" LEANER_TOOLCHAIN="$best_ver" "$home/bin/leaner" version
+  # As a new shell runs it: without LEANER_HOME, which the dispatcher does not need to find its installation
+  # (B681).
+  if _out=$(unset LEANER_HOME; LEANER_TOOLCHAIN="$best_ver" "$home/bin/leaner" version 2>&1); then
+    say "$_out"
+  else
+    # An older release's dispatcher finds an installation outside ~/.leaner only through LEANER_HOME.
+    LEANER_HOME="$home" LEANER_TOOLCHAIN="$best_ver" "$home/bin/leaner" version
+    say "This release's leaner finds $home only through LEANER_HOME; add this line to ~/.profile or ~/.zshrc too:" \
+      "  export LEANER_HOME=\"$home\""
+  fi
   case ":$PATH:" in
     *":$home/bin:"*) ;;
     *) say "Add Leaner to your PATH, for example in ~/.profile or ~/.zshrc:" "  export PATH=\"$home/bin:\$PATH\"" ;;

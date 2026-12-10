@@ -61,6 +61,24 @@ def test_the_installed_toolchain_in_leaner_home_is_used(clean: Path, monkeypatch
     assert find_binary() == (bin_dir / "lean").resolve()
 
 
+def test_an_installation_outside_leaner_home_is_found_through_its_leaner_command(
+    clean: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # `LEANER_HOME=DIR sh install.sh` installs into DIR and advises putting DIR/bin, which holds the dispatcher, on
+    # PATH. Without LEANER_HOME, only ~/.leaner was searched, so the package missed the installation, or used an
+    # older one in ~/.leaner (B681).
+    home = clean / "custom"
+    bin_dir = toolchain(home / "toolchains" / "v4.35.0", lean_version="4.35.0")
+    (home / "current").symlink_to(home / "toolchains" / "v4.35.0")
+    (home / "bin").mkdir()
+    (home / "bin" / "leaner").write_text("#!/bin/sh\n")
+    (home / "bin" / "leaner").chmod(0o755)
+    old = toolchain(clean / "home" / ".leaner" / "toolchains" / "v4.34.0", lean_version="4.34.0")
+    (clean / "home" / ".leaner" / "current").symlink_to(old.parent)
+    monkeypatch.setenv("PATH", f"{home / 'bin'}:/usr/bin:/bin")
+    assert find_binary() == (bin_dir / "lean").resolve()
+
+
 def test_the_toolchains_own_lake_reads_its_builds(clean: Path) -> None:
     bin_dir = toolchain(clean / "toolchain")
     assert lake_for(bin_dir / "lean") == str(bin_dir / "lake")
