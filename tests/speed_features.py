@@ -4728,6 +4728,53 @@ class SpeedFeatures(unittest.TestCase):
             self.assertEqual({k: v["ok"] for k, v in got.items()}, want, flags)
             self.assertTrue(any("sharedScope" in e for e in got["opt"]["errors"]), got["opt"])
 
+    def test_a_search_that_read_an_answer_found_under_other_settings_is_not_shared(self):
+        """Lean's cache keys an answer without the settings it was found under: inside `set_option synthInstance.maxSize 1
+        in`, the search for `K Bool` leaves `Foo Nat` failed there, and a later search of the proof reads that failure,
+        nested, as Lean's does. What that search finds depends on what the run did before it, and a later request, which
+        Lean checks in a new run, must not get it, neither as an answer nor as the failure of a subgoal (B687)."""
+        common = ("class Bar (α : Type) : Prop\ninstance : Bar Nat := ⟨⟩\n"
+                  "class Foo (α : Type) where out : Type\ninstance instFooNat [Bar Nat] : Foo Nat := ⟨Bool⟩\n"
+                  "class K (β : Type) : Prop\ninstance instK [inst : Foo Nat] : K (no_index (Foo.out Nat)) := ⟨⟩\n")
+        limited = ("  have : True := by\n    set_option synthInstance.maxSize 1 in\n"
+                   "      try have : K Bool := inferInstance\n    trivial\n")
+        cases = (
+            # After the failure, the search for `Neg Nat` finds `negLow`, and a new run's finds `negK`.
+            (common + "instance (priority := low) negLow : Neg Nat := ⟨fun _ => 2⟩\n"
+                      "instance negK [K Bool] : Neg Nat := ⟨fun _ => 1⟩", "-(0 : Nat)"),
+            # After the failure, the search for `W` finds its subgoal `Neg Nat` failed, and a new run's does not.
+            (common + "instance negK [K Bool] : Neg Nat := ⟨fun _ => 1⟩\nclass W where val : Nat\n"
+                      "instance (priority := low) wLow : W := ⟨2⟩\ninstance wN [Neg Nat] : W := ⟨1⟩", "W.val"))
+        for header, term in cases:
+            rows = [dict(id="A", cmd=f"theorem proof : True := by\n{limited}  have h : {term} = 2 := rfl\n  trivial"),
+                    dict(id="B1", cmd=f"theorem proof : True := by\n  have h : {term} = 1 := rfl\n  trivial"),
+                    dict(id="B2", cmd=f"theorem proof : True := by\n  have h : {term} = 2 := rfl\n  trivial")]
+            rows = [dict(r, target="proof", statement="True", header=header) for r in rows]
+            # As Lean's verdicts on each request in a run of its own; one worker checks all three, A first.
+            want = {"A": True, "B1": True, "B2": False}
+            for env in (None, {"LEANER_DISABLE_SHARED_OUTCOMES": "1"}):
+                got = {r["id"]: r["ok"] for r in batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "0", env=env)}
+                self.assertEqual(got, want, (term, env))
+
+    def test_the_control_mode_does_not_take_a_problems_own_failure_for_a_subgoals(self):
+        """With LEANER_DISABLE_SHARED_OUTCOMES, the control that keeps subgoals' failures in the scope's answers, the
+        failure of a problem posed on its own does not answer the same problem as a subgoal. Posed on its own,
+        `HAdd Unit Unit Bool` takes the first instance for `HAdd Unit Unit ?γ`, `addUN`, and fails where its output
+        parameter does not unify; as a subgoal of `wH`, it finds `addUB` (B689)."""
+        header = ("instance (priority := high) addUN : HAdd Unit Unit Nat := ⟨fun _ _ => 0⟩\n"
+                  "instance addUB : HAdd Unit Unit Bool := ⟨fun _ _ => true⟩\nclass W where val : Nat\n"
+                  "instance (priority := low) wLow : W := ⟨2⟩\ninstance wH [HAdd Unit Unit Bool] : W := ⟨1⟩")
+        rows = [dict(id="A", cmd="theorem proof : True := by\n  have : True := by\n"
+                                 "    try have : HAdd Unit Unit Bool := inferInstance\n    trivial\n  trivial"),
+                dict(id="B1", cmd="theorem proof : True := by\n  have h : W.val = 1 := rfl\n  trivial"),
+                dict(id="B2", cmd="theorem proof : True := by\n  have h : W.val = 2 := rfl\n  trivial")]
+        rows = [dict(r, target="proof", statement="True", header=header) for r in rows]
+        # As Lean's verdicts on each request in a run of its own; one worker checks all three, A first.
+        want = {"A": True, "B1": True, "B2": False}
+        for env in (None, {"LEANER_DISABLE_SHARED_OUTCOMES": "1"}):
+            got = {r["id"]: r["ok"] for r in batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "0", env=env)}
+            self.assertEqual(got, want, env)
+
     def test_a_streaming_pool_lets_go_of_the_requests_it_has_answered(self):
         # The pool kept every streamed request for its life, as the line it came in and as the fields read
         # from it: a megabyte sent stayed as two. These repeat one large request, whose verdict is kept once.
