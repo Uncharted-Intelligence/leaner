@@ -4493,6 +4493,8 @@ class SpeedFeatures(unittest.TestCase):
                     self.assertEqual(len(joins), 3, (mode, joins))
                     self.assertFalse(joins[0].startswith("0 "), (mode, joins))
                     self.assertTrue(any(not j.startswith("0 ") for j in joins[1:]), (mode, joins))
+                    # A helper's report is for the statement of the block the parent left it (B605).
+                    self.assertNotIn("made for another statement", p.stderr, mode)
                 self.assertEqual(os.listdir(scratch), ["blocks"], mode)
                 self.assertEqual(os.listdir(os.path.join(scratch, "blocks")), ["pb-1-1-0.bin"], mode)
         # The helpers' files are gone as soon as the request is answered, before the process ends with its directory:

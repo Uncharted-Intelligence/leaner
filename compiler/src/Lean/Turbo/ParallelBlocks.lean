@@ -647,8 +647,9 @@ def encodeLemma (l : Lemma) : Codec.M Unit := do
   Codec.nat l.limits.maxRecDepth
 
 def encodeReport (messages : Array SerialMessage) (proof? : Option (ByteArray × Array Lemma × Array (Name × UInt64)))
-    : Except String ByteArray :=
+    (statement : UInt64 := 0) : Except String ByteArray :=
   Codec.runWriter do
+    Codec.nat statement.toNat
     Codec.nat messages.size
     for m in messages do Codec.str (toJson m).compress
     match proof? with
@@ -672,7 +673,8 @@ def emitResult (s : Session) (j : Nat) (auxName : Name) (decl : MetavarDecl) (fv
   let hb := (← IO.getNumHeartbeats) - hb0
   let report? ← try
       let (messages, proof?) ← blockReport auxName decl fvars mvarId msgs0 env0
-      pure (encodeReport messages proof?).toOption
+      -- The statement the report is for, which the parent compares with the block it settles (B605).
+      pure (encodeReport messages proof? (← closeType decl fvars).hash).toOption
     catch _ => pure none
   -- The charges among them, and an overflow they made, go to the parent, whose elaboration this block is part of: an
   -- overflow there is elaborated again, doing the work, as in one process (B280). Charges the log cannot count are
@@ -798,6 +800,8 @@ structure Report where
   /-- The constants of this file that the proof and its lemmas name, the lemmas apart, with their fingerprints in
   the helper (`localRefs`). -/
   refs       : Array (Name × UInt64) := #[]
+  /-- The hash of the statement of the block the report is for, in the helper (`closeType`); 0 for none. -/
+  statement  : UInt64 := 0
 
 def decodeNames : Codec.D (List Name) := do
   let n ← Codec.rnat
@@ -829,9 +833,10 @@ def decodeMessages : Codec.D (Array SerialMessage) := do
     | .error e => throw e
   return messages
 
-def decodeBody : Codec.D (Array SerialMessage × Option (Expr × Array Lemma) × Array (Name × UInt64)) := do
+def decodeBody : Codec.D (UInt64 × Array SerialMessage × Option (Expr × Array Lemma) × Array (Name × UInt64)) := do
+  let statement := (← Codec.rnat).toUInt64
   let messages ← decodeMessages
-  if (← Codec.rbyte) == 0 then return (messages, none, #[])
+  if (← Codec.rbyte) == 0 then return (statement, messages, none, #[])
   let n ← Codec.rnat
   let mut lemmas := #[]
   for _ in [:n] do lemmas := lemmas.push (← decodeLemma)
@@ -845,14 +850,14 @@ def decodeBody : Codec.D (Array SerialMessage × Option (Expr × Array Lemma) ×
   -- Every byte that follows is the proof, and no other: a report cut short is no report (B604).
   if r.pos + size != r.buf.size then throw "truncated"
   let proof ← Codec.decode (r.buf.extract r.pos r.buf.size)
-  return (messages, some (proof, lemmas), refs)
+  return (statement, messages, some (proof, lemmas), refs)
 
 def decodeReport (bytes : ByteArray) : Except String Report := do
   if bytes.size < 16 then throw "short report"
-  let (messages, proof?, refs) ← decodeBody.run' { buf := bytes.extract 16 bytes.size }
+  let (statement, messages, proof?, refs) ← decodeBody.run' { buf := bytes.extract 16 bytes.size }
   let word := readWord bytes 8
   return { heartbeats := readWord bytes 0, charged := word % 2 ^ 63, overflowed := word ≥ 2 ^ 63, messages, proof?,
-           refs }
+           refs, statement }
 
 /-- The helper's report on block `p`, if it wrote one. -/
 def helperReport (s : Session) (p : Pending) : TermElabM (Option Report) := do
@@ -951,8 +956,16 @@ A report that does not settle the block leaves nothing here, and the block is th
 Its proof can name a constant this process lacks: a lemma that Lean's cache of auxiliary lemmas made under another
 name here, say. The theorem was added all the same (in `(← a) && (← b) && (← c)` each action runs, whatever the
 one before it answered), so that adding it again failed as a constant already declared, which refused a correct
-proof (B552); and the helper's heartbeats and messages counted besides those of the proof made here. -/
+proof (B552); and the helper's heartbeats and messages counted besides those of the proof made here.
+
+A report made for another statement settles nothing. A report's file is named by the worker's pid, the session and
+the block's number, and a worker the pool ended can leave one its helper wrote: a later worker of the pool given the
+same pid read it for its own block of that number, whose theorem was then given a proof of another statement,
+unchecked until the kernel refused the whole proof at the end (B605). -/
 def settleFromReport (p : Pending) (r : Report) : TermElabM Bool := do
+  if r.statement != p.type.hash then
+    note s!"block {p.index}: a report made for another statement"
+    return false
   let env ← getEnv
   let ngen ← getDeclNGen
   let aux ← auxRef.get
