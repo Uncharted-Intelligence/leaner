@@ -1087,6 +1087,18 @@ def noteHistoryHit : BaseIO Unit := do
   let tid ← IO.getTID
   historyHitsRef.modify fun m => m.insert tid (m.getD tid 0 + 1)
 
+private unsafe def sameMessageLogUnsafe (a b : @& MessageLog) : Bool := ptrEq a b
+
+@[implemented_by sameMessageLogUnsafe]
+private def sameMessageLog (_a _b : @& MessageLog) : Bool := false
+
+/-- Whether a search that started with the message log `log` logged nothing, and could log nothing it may have reached
+unlogged: `checkExponent` logs its warning at most once in a log (`logMessageKind`). A run that the scope or a memo
+answers logs nothing, where Lean, in a new run, searches and logs again, so only a quiet search is kept beyond Lean's
+cache (B694). -/
+def quietSince (log : MessageLog) : MetaM Bool := do
+  return sameMessageLog log (← getThe Core.State).messages && !log.loggedKinds.contains `unsafe.exponentiation
+
 /-- Runs a step of the search for `key`, noting what nested searches read: the local instances, and
 the depth through a `synthPending` call. -/
 private def noteReads (key : Expr) (x : SynthShareM Unit) : SynthShareM Unit := do
@@ -2440,6 +2452,7 @@ private def synthInstanceCoreAux? (type : Expr) (maxResultSize? : Option Nat) (n
           return none
       let synthPendingCount ← SynthInstance.synthPendingCountRef.get
       let historyHits ← withoutHeartbeatsIO SynthInstance.historyHits
+      let messages ← withoutHeartbeatsNoThrow do return (← getThe Core.State).messages
       let enclosingReads ← withoutHeartbeatsIO SynthInstance.takeNestedReads
       let start ← IO.getNumHeartbeats
       let outcome ← try withNewMCtxDepth (allowLevelAssignments := true) do
@@ -2474,19 +2487,24 @@ private def synthInstanceCoreAux? (type : Expr) (maxResultSize? : Option Nat) (n
           report none
           if let .internal id _ := ex then
             -- Not after taking an answer that a search made now need not find (`keepOutcome`).
-            if id == isDefEqStuckExceptionId && (← SynthInstance.historyHits) == historyHits then
+            if id == isDefEqStuckExceptionId && (← SynthInstance.historyHits) == historyHits &&
+                (← SynthInstance.quietSince messages) then
               rememberStuckProblem stuckKey? true spent
         throw ex
       let abstResult? := outcome.result?
       if abstResult?.isNone then
         let spent := (← IO.getNumHeartbeats) - start
         withoutHeartbeatsNoThrow do
-          if (← SynthInstance.historyHits) == historyHits then rememberStuckProblem stuckKey? false spent
+          if (← SynthInstance.historyHits) == historyHits && (← SynthInstance.quietSince messages) then
+            rememberStuckProblem stuckKey? false spent
       let result? ← applyAbstractResult? type abstResult?
       let heartbeats := (← IO.getNumHeartbeats) - start
       trace[Meta.synthInstance] "result {result?}"
       let depthFree := synthPendingCount == (← SynthInstance.synthPendingCountRef.get)
-      let historyFree := historyHits == (← withoutHeartbeatsIO SynthInstance.historyHits)
+      -- A search that read an answer found under other settings, or logged a message, depends on what the run did
+      -- before it (B687, B694).
+      let historyFree ← withoutHeartbeatsNoThrow do
+        return historyHits == (← SynthInstance.historyHits) && (← SynthInstance.quietSince messages)
       cacheResult cacheKey kind abstResult? result?
       -- What the search keeps for later searches is not charged (`keepOutcome`).
       withoutHeartbeatsNoThrow do

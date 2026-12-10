@@ -4794,6 +4794,25 @@ class SpeedFeatures(unittest.TestCase):
         got = {r["id"]: r["ok"] for r in batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "0")}
         self.assertEqual(got, want)
 
+    def test_an_instance_search_that_logged_a_warning_is_not_answered_from_the_shared_scope(self):
+        """A search that logged a message, such as `checkExponent`'s warning when unification meets `2 ^ 3000`, is not
+        kept in the scope: a run that the scope answers logs nothing, where Lean, in a new run, searches and logs the
+        warning again (B694)."""
+        goal = "NeZero ((2 : Nat) ^ 3000 * 1)"
+        proof = f"theorem proof : True := by\n  have h : {goal} := inferInstance\n  trivial"
+        warning = ("exponent 3000 exceeds the threshold 256, exponentiation operation was not evaluated, use "
+                   "`set_option exponentiation.threshold <num>` to set a new threshold")
+        rows = [dict(id="warm", cmd=proof),
+                dict(id="as_error", cmd="set_option warningAsError true in\n" + proof),
+                dict(id="the_warning", cmd=f"/--\nwarning: {warning}\n-/\n#guard_msgs in\n" + proof),
+                dict(id="no_message", cmd="#guard_msgs in\n" + proof)]
+        rows = [dict(r, target="proof", statement="True") for r in rows]
+        # As Lean's verdicts on each request in a run of its own; one worker checks all four, `warm` first.
+        want = {"warm": True, "as_error": False, "the_warning": True, "no_message": False}
+        for env in (None, {"LEANER_DISABLE_SHARED_OUTCOMES": "1"}):
+            got = {r["id"]: r["ok"] for r in batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "0", env=env)}
+            self.assertEqual(got, want, env)
+
     def test_a_streaming_pool_lets_go_of_the_requests_it_has_answered(self):
         # The pool kept every streamed request for its life, as the line it came in and as the fields read
         # from it: a megabyte sent stayed as two. These repeat one large request, whose verdict is kept once.
