@@ -431,6 +431,34 @@ class LeanerCheck(unittest.TestCase):
         self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
         self.assertIn("leaner check: dir.jsonl: ", done.stderr)
 
+    def test_a_file_or_folder_that_cannot_be_read_leaves_the_other_inputs_checked(self):
+        # A .lean file that cannot be read (no permission, or a link to nothing in a folder) and a folder that cannot
+        # be listed are wrong proofs, as a file that does not exist is, and the other inputs are still checked: either
+        # ended the whole run with its error, nothing checked (B598).
+        if os.geteuid() == 0:
+            self.skipTest("root reads what permissions forbid")
+        locked = self.dir / "locked.lean"
+        locked.write_text("theorem locked : True := trivial\n")
+        shut = self.dir / "shut"
+        shut.mkdir()
+        (shut / "inner.lean").write_text("theorem inner : True := trivial\n")
+        folder = self.dir / "folder"
+        folder.mkdir()
+        (folder / "fine.lean").write_text("theorem fine : True := trivial\n")
+        (folder / "gone.lean").symlink_to(self.dir / "nowhere.lean")
+        locked.chmod(0)
+        shut.chmod(0)
+        try:
+            done = leaner("check", "good.lean", "locked.lean", "shut", "folder", cwd=self.dir)
+        finally:
+            locked.chmod(0o644)
+            shut.chmod(0o755)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        lines = done.stdout.splitlines()
+        for name in ("locked.lean", "shut", "folder/gone.lean"):
+            self.assertTrue(any(line.startswith(f"✗ {name}: ") for line in lines), done.stdout + done.stderr)
+        self.assertTrue(lines[-1].startswith("2 of 5 correct, 3 wrong ("), done.stdout + done.stderr)
+
     def test_a_proof_whose_error_mentions_imports_is_judged_as_a_proof(self):
         # Only imports that did not load are a setup error. A proof whose own error reads "failed to import"
         # (an `#eval` that throws it, a `fail` that says it) is a wrong proof, not a run that cannot be checked.

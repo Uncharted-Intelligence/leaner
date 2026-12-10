@@ -112,26 +112,38 @@ structure Job where
   `--deadline-ms`. -/
   deadlineMs : Option Nat := none
 
-private partial def leanFilesIn (read : IO.Ref (Std.HashSet String)) (path : System.FilePath) :
+private partial def leanFilesIn (read : IO.Ref (Std.HashSet String))
+    (unlisted : IO.Ref (Array (System.FilePath × String))) (path : System.FilePath) :
     IO (Array System.FilePath) := do
   unless ← path.isDir do
     return if path.extension == some "lean" then #[path] else #[]
-  let real := (← IO.FS.realPath path).toString
-  if (← read.get).contains real then return #[]
-  read.modify (·.insert real)
-  let entries := (← path.readDir).qsort (·.fileName < ·.fileName)
-  let mut found := #[]
-  for entry in entries do
-    unless entry.fileName.startsWith "." do
-      found := found ++ (← leanFilesIn read entry.path)
-  return found
+  let entries? ← (do
+    let real := (← IO.FS.realPath path).toString
+    if (← read.get).contains real then return none
+    read.modify (·.insert real)
+    return some ((← path.readDir).qsort (·.fileName < ·.fileName)) : IO (Option (Array IO.FS.DirEntry))).toBaseIO
+  match entries? with
+  | .error e =>
+    unlisted.modify (·.push (path, toString e))
+    return #[]
+  | .ok none => return #[]
+  | .ok (some entries) =>
+    let mut found := #[]
+    for entry in entries do
+      unless entry.fileName.startsWith "." do
+        found := found ++ (← leanFilesIn read unlisted entry.path)
+    return found
 
 /-- The `.lean` files at `path`: the file itself, or those of a directory and its subdirectories, in
-name order. Files and directories whose names start with `.`, such as Lake's `.lake`, are skipped. A
-directory is read once, however many paths lead to it: a symbolic link to the directory itself or to one
-above it listed every file again on each turn of the loop, and two such links never ended. -/
-def leanFiles (path : System.FilePath) : IO (Array System.FilePath) := do
-  leanFilesIn (← IO.mkRef {}) path
+name order, and the directories that could not be listed, with why. Files and directories whose names start
+with `.`, such as Lake's `.lake`, are skipped. A directory is read once, however many paths lead to it: a
+symbolic link to the directory itself or to one above it listed every file again on each turn of the loop,
+and two such links never ended. A directory that cannot be listed, say for want of permission, ended the
+whole run (B598). -/
+def leanFiles (path : System.FilePath) : IO (Array System.FilePath × Array (System.FilePath × String)) := do
+  let unlisted ← IO.mkRef #[]
+  let files ← leanFilesIn (← IO.mkRef {}) unlisted path
+  return (files, ← unlisted.get)
 
 /-- How a group of files or proof lists imports its environment: either a comma-separated list of
 modules (legacy files and proof lists) or a header in canonical form, which the engine reads as Lean
@@ -475,22 +487,30 @@ def output (s : Settings) (v : Verdict) (line : String) : IO Unit := do
 UTF-8 become U+FFFD, so that a stray byte, say in a comment, does not end the whole run. -/
 @[extern "lean_decode_lossy_utf8"] private opaque decodeLossyUTF8 (a : @& ByteArray) : String
 
-/-- The `.lean` files of one input, as requests grouped by their imports, and the files that cannot be. -/
+/-- The `.lean` files of one input, as requests grouped by their imports, and the files that cannot be. A file that
+cannot be read, or a directory that cannot be listed, say for want of permission, is reported as a wrong proof with
+why, as one that does not exist is, and the input's other files are still checked: either ended the whole run with
+its error, the other inputs unchecked (B598). -/
 def fileJobs (input : String) : IO (Array (HeaderSpec × Job) × Array Verdict) := do
   unless ← System.FilePath.pathExists input do
     return (#[], #[{ id := input, outcome := .wrong, reason := "no such file or directory" }])
-  let files ← leanFiles input
-  if files.isEmpty then
+  let idOf (path : System.FilePath) : String :=
+    if path.toString.startsWith "./" then path.toString.drop 2 |>.toString else path.toString
+  let (files, unlisted) ← leanFiles input
+  if files.isEmpty && unlisted.isEmpty then
     return (#[], #[{ id := input, outcome := .wrong, reason := "not a .lean file, a directory or a .jsonl list" }])
   let mut jobs := #[]
-  let mut failed := #[]
+  let mut failed : Array Verdict := unlisted.map fun (dir, why) => { id := idOf dir, outcome := .wrong, reason := oneLine why }
   for file in files do
-    let id := if file.toString.startsWith "./" then file.toString.drop 2 |>.toString else file.toString
-    match ← splitHeader id (decodeLossyUTF8 (← IO.FS.readBinFile file)) with
-    -- The path names the file's main module as `lean FILE` names it, run from this directory.
-    | .ok (spec, body) =>
-      jobs := jobs.push (spec, { id, request := Json.mkObj [("id", .str id), ("cmd", .str body), ("file", .str file.toString)] })
-    | .error why => failed := failed.push { id, outcome := .wrong, reason := why }
+    let id := idOf file
+    match ← (IO.FS.readBinFile file).toBaseIO with
+    | .error e => failed := failed.push { id, outcome := .wrong, reason := oneLine (toString e) }
+    | .ok bytes =>
+      match ← splitHeader id (decodeLossyUTF8 bytes) with
+      -- The path names the file's main module as `lean FILE` names it, run from this directory.
+      | .ok (spec, body) =>
+        jobs := jobs.push (spec, { id, request := Json.mkObj [("id", .str id), ("cmd", .str body), ("file", .str file.toString)] })
+      | .error why => failed := failed.push { id, outcome := .wrong, reason := why }
   return (jobs, failed)
 
 /-- Every input as groups of requests that share their imports, whether they are whole files, the inputs that
