@@ -5128,8 +5128,12 @@ class CancellationTests(unittest.TestCase):
             def row(i, cmd):
                 return dict(id=i, target="proof", statement="True", cmd=cmd)
 
+            # The process that signals the worker stays until the worker has taken the signal: macOS keeps one record of
+            # a process's pending signals' senders, which a child's exit overwrites, and a stop whose sender the worker
+            # cannot tell counts as the pool's (`lean_turbo_sent_by_process`), so with a busy machine `X` ran a fourth
+            # time when `kill` exited before the worker took its signal (B633).
             x = row("X", f"run_cmd do\n  {note('X')}\n  discard <| IO.Process.output\n"
-                         "    { cmd := \"kill\", args := #[\"-USR1\", toString (← IO.Process.getPID)] }\n"
+                         "    { cmd := \"/bin/sh\", args := #[\"-c\", \"kill -USR1 \" ++ toString (← IO.Process.getPID) ++ \"; sleep 2\"] }\n"
                          "theorem proof : True := trivial\n")
 
             def p(i):
@@ -5212,8 +5216,12 @@ class CancellationTests(unittest.TestCase):
             def slow(i):
                 return row(i, f"theorem proof : True := by\n  run_tac (IO.sleep 4000 : IO Unit)\n  trivial\n-- {i}\n")
 
+            # The process that signals the worker stays until the worker has taken the signal: macOS keeps one record of
+            # a process's pending signals' senders, which a child's exit overwrites, and a stop whose sender the worker
+            # cannot tell counts as the pool's (`lean_turbo_sent_by_process`), so with a busy machine `X` ran a fourth
+            # time when `kill` exited before the worker took its signal (B633).
             x = row("X", f"run_cmd do\n  {note('X')}\n  discard <| IO.Process.output\n"
-                         "    { cmd := \"kill\", args := #[\"-USR1\", toString (← IO.Process.getPID)] }\n"
+                         "    { cmd := \"/bin/sh\", args := #[\"-c\", \"kill -USR1 \" ++ toString (← IO.Process.getPID) ++ \"; sleep 2\"] }\n"
                          "theorem proof : True := trivial\n")
             r = row("R", f"theorem proof : True := by\n  run_tac do\n    {note('R')}\n"
                          "    for _ in [0:40] do\n      IO.sleep 50\n      Lean.Core.checkSystem \"r\"\n"
