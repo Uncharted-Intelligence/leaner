@@ -423,6 +423,14 @@ class LeanerCheck(unittest.TestCase):
         self.assertTrue(done.stdout.splitlines()[-1].startswith("1 of 3 correct, 2 not checked ("),
                         done.stdout + done.stderr)
 
+    def test_a_list_that_cannot_be_read_is_named_in_its_error(self):
+        # Reading a directory fails with an error that names no file ("inappropriate type"), so the report did not
+        # say which input it was about (B597).
+        (self.dir / "dir.jsonl").mkdir()
+        done = leaner("check", "dir.jsonl", "--imports", "Init", cwd=self.dir)
+        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+        self.assertIn("leaner check: dir.jsonl: ", done.stderr)
+
     def test_a_proof_whose_error_mentions_imports_is_judged_as_a_proof(self):
         # Only imports that did not load are a setup error. A proof whose own error reads "failed to import"
         # (an `#eval` that throws it, a `fail` that says it) is a wrong proof, not a run that cannot be checked.

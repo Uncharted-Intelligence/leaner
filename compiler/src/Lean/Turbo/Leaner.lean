@@ -508,7 +508,10 @@ def collect (s : Settings) :
       proofs := proofs ++ (← jsonlJobs list (lists.size > 1))
     catch e =>
       let n ← try pure ((← IO.FS.lines list).filter (!·.trimAscii.isEmpty)).size catch _ => pure 0
-      unread := unread.push (toString e, n)
+      -- An error of the file system need not name the list (reading a directory: "inappropriate type"), and the
+      -- report must say which input it is about (B597).
+      let why := toString e
+      unread := unread.push (if (why.splitOn list).length > 1 then why else s!"{list}: {why}", n)
   let mut byImports : Std.HashMap HeaderSpec (Array Job) := {}
   let mut failed := #[]
   for input in s.inputs.filter (!·.endsWith ".jsonl") do
