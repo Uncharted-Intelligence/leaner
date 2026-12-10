@@ -792,6 +792,70 @@ class SpeedFeatures(unittest.TestCase):
             got = batch([row("one", value("E2", v, after=True))], "--mode", "pool", "--jobs", "1", "--spares", "0")
             self.assertEqual([r["ok"] for r in got], [ok], (v, got))
 
+    def test_a_failure_that_got_past_a_subgoal_leaves_the_instance_lean_finds(self):
+        # A failure whose search took an answer fails for the answers it took, and which a subgoal gets depends on the
+        # table it is searched in: a closed generator stops at its first answer. `Bar Bool` fails as a search of its
+        # own (`M` gets `instMb` first, `N (instMb _)` has no instance, and `instMa` is never tried), and in `R`'s
+        # search, where `Bar Nat` is made before `M` and has no answer yet when `M` is, `M` gets `instMa` and
+        # `Bar Bool` is found: `R.val` is 1 in Lean. A failure reused there skips it and `R.val` is 2. Whatever an
+        # earlier search (`S`'s, or `Bar Bool`'s own) found, `lean`'s verdicts hold, with and without shared outcomes
+        # (S121's review, scenario A; B637 keeps only failures with no answer anywhere below).
+        header = ("class Foo (β : outParam Type) where n : Nat\ninstance fooNat : Foo Nat := ⟨2⟩\n"
+                  "instance (priority := high) fooBool : Foo Bool := ⟨1⟩\nclass Bar (α : Type) where\n"
+                  "class Baz (α : Type) where\nclass M where k : Nat\nclass N (m : M) where\n"
+                  "instance instMa : M := ⟨0⟩\ninstance instQ0 : Bar Nat := ⟨⟩\n"
+                  "instance (priority := high) instMb [Bar Nat] : M := ⟨1⟩\ninstance : N instMa := ⟨⟩\n"
+                  "instance instG [m : M] [N m] : Bar Bool := ⟨⟩\nclass S where val : Nat\n"
+                  "instance instS {β : Type} [f : Foo β] [Bar β] : S := ⟨f.n⟩\nclass R where val : Nat\n"
+                  "instance instR2 {β : Type} [f : Foo β] [Bar β] : R := ⟨f.n⟩\n"
+                  "instance (priority := high) instR1 {β : Type} [Foo β] [Baz β] : R := ⟨0⟩\n")
+
+        def row(i, *lines):
+            return dict(id=i, cmd="theorem proof : True := by\n" + "".join(f"  {l}\n" for l in lines) + "  trivial\n",
+                        target="proof", statement="True", header=header)
+
+        for env in (None, {"LEANER_DISABLE_SHARED_OUTCOMES": "1"}):
+            for first in ("have := S.val", "try (have : Bar Bool := inferInstance)"):
+                for v, ok in ((1, True), (2, False)):
+                    check = f"have h : R.val = {v} := rfl"
+                    got = batch([row("first", first), row("second", check)], "--mode", "pool", "--jobs", "1",
+                                "--spares", "0", env=env)
+                    self.assertEqual({r["id"]: r["ok"] for r in got}, {"first": True, "second": ok}, (env, first, v, got))
+                    got = batch([row("one", first, check)], "--mode", "pool", "--jobs", "1", "--spares", "0", env=env)
+                    self.assertEqual([r["ok"] for r in got], [ok], (env, first, v, got))
+
+    def test_a_failure_that_saw_an_entry_it_did_not_make_leaves_the_instance_lean_finds(self):
+        # In `R`'s search, `Bar Unit` is posed inside `Bar Bool`'s after `M` got `instMa` there, and fails at
+        # `N' instMa`; posed first by `T`'s search, it makes `M` itself, which gets `instMb instQ0`, and `N'` of that
+        # has an instance: `T.val` is 1 in Lean. A failure kept from `R`'s search skips it and `T.val` is 2, though no
+        # entry of it is in the table when it is skipped (S121's review, scenario B).
+        header = ("class Foo (β : outParam Type) where n : Nat\ninstance fooNat : Foo Nat := ⟨2⟩\n"
+                  "instance (priority := high) fooBool : Foo Bool := ⟨1⟩\nclass Bar (α : Type) where\n"
+                  "class Baz (α : Type) where\nclass Qux (α : Type) where\nclass M where k : Nat\n"
+                  "class N (m : M) where\nclass N' (m : M) where\ninstance instMa : M := ⟨0⟩\n"
+                  "instance instQ0 : Bar Nat := ⟨⟩\ninstance (priority := high) instMb [Bar Nat] : M := ⟨1⟩\n"
+                  "instance : N instMa := ⟨⟩\ninstance : N' (@instMb instQ0) := ⟨⟩\n"
+                  "instance instG' [m : M] [N' m] : Bar Unit := ⟨⟩\n"
+                  "instance instG [m : M] [N m] [Bar Unit] : Bar Bool := ⟨⟩\nclass R where val : Nat\n"
+                  "instance (priority := low) instR0 : R := ⟨7⟩\n"
+                  "instance instR2 {β : Type} [f : Foo β] [Bar β] [Qux β] : R := ⟨f.n⟩\n"
+                  "instance (priority := high) instR1 {β : Type} [Foo β] [Baz β] : R := ⟨0⟩\nclass T where val : Nat\n"
+                  "instance instT2 : T := ⟨2⟩\ninstance (priority := high) instT1 [Bar Unit] : T := ⟨1⟩\n")
+
+        def row(i, *lines):
+            return dict(id=i, cmd="theorem proof : True := by\n" + "".join(f"  {l}\n" for l in lines) + "  trivial\n",
+                        target="proof", statement="True", header=header)
+
+        for env in (None, {"LEANER_DISABLE_SHARED_OUTCOMES": "1"}):
+            for v, ok in ((1, True), (2, False)):
+                check = f"have h : T.val = {v} := rfl"
+                got = batch([row("first", "have h : R.val = 7 := rfl"), row("second", check)], "--mode", "pool",
+                            "--jobs", "1", "--spares", "0", env=env)
+                self.assertEqual({r["id"]: r["ok"] for r in got}, {"first": True, "second": ok}, (env, v, got))
+                got = batch([row("one", "have := R.val", check)], "--mode", "pool", "--jobs", "1", "--spares", "0",
+                            env=env)
+                self.assertEqual([r["ok"] for r in got], [ok], (env, v, got))
+
     def test_a_header_definition_made_reducible_changes_no_other_request(self):
         # The shared scope's guards watched the reducibility of imported declarations only: a candidate that made a
         # header's definition reducible (`attribute [reducible] MyNat`) found `Neg Nat` through the header's instance
