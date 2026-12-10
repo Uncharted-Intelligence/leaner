@@ -975,14 +975,15 @@ private def sharingOptsUnset (opts : Options) (scope? : Option Nat) : Options :=
 @[extern "lean_turbo_time_left_ns"] private opaque timeLeftNs : BaseIO UInt64
 
 /-- Why an elaboration was refused that `elaborateDoingTheWork` had to elaborate again and could not: it overflowed a
-heartbeat limit only through recorded charges, and too little time was left to do the work (B277). Neither verdict is
+heartbeat limit only through recorded charges, or a block of its proof was proved again where the blocks join (B674,
+`ParallelBlocks.proveHere`), and too little time was left to do the work (B277, B708). Neither verdict is
 known then: the check reports it as one stopped at its deadline (`timedOut`, `markInterrupted`), which a stream does
 not keep for a repeat (B281), by the run's flag (`Run.unsettled`, `Result.unsettled`), not by this text, which a
 candidate can log too (B288). A statement that is not settled fails with this text (`expectedType`,
 `unsettledError?`). -/
 private def notElaboratedAgainText :=
-  "a heartbeat limit was overflowed through recorded charges only, and too little time was left to elaborate again " ++
-  "doing the work"
+  "a heartbeat limit was overflowed through recorded charges only, or a block was proved again where the blocks " ++
+  "join, and too little time was left to elaborate again doing the work"
 
 /-- Whether a hold on interruptions is in force (`outsideTheRequest`): no deadline or cancellation stops the work
 before the worker's alarm (`runtime/turbo.c`). -/

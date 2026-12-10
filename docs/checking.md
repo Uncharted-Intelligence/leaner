@@ -44,7 +44,7 @@ limits count on in the thread that checks it (`IO.setNumHeartbeats`). The
 process gives them back after each request, so that every request begins with
 the folder and the environment variables the engine was started with, as `lean
 FILE` begins every file, and with a heartbeat count that no request before it
-set. So too for the state that the imported libraries keep in references or
+set lower. So too for the state that the imported libraries keep in references or
 mutexes of their own, such as the list of tactics that Mathlib's
 `#allow_unused_tactic` adds to, for Lean's own registries that code can add to after the imports,
 such as the linters of `addLinter` and the names of
@@ -56,7 +56,9 @@ through (`Lean.searchPathRef`) and for the generator that `IO.rand` draws from:
 each request's header begins with what the imports left there, as `lean FILE`
 begins, and its candidate with what its header left. What a request leaves
 running, such as a task or a timer, can stay ([The pool](#the-pool)), and so can
-a count that one of its tasks set in another thread. A request's code can also
+a count that one of its tasks set in another thread, and one that it set higher
+in its own, below 2^62, which moves no limit: Lean's heartbeat limits count from
+the start of each command. A request's code can also
 lower the scheduling priority of the process that checks it
 (`Std.IO.Process.setPriority`), which a process without privileges cannot raise
 again: the requests after it in that process run at that priority, which slows
@@ -85,9 +87,10 @@ Only `cmd` is candidate text. Imports in a header must already be among the
 engine's `--imports`. The candidate is read after the header's text, as `lean`
 reads the two in one file: what reads positions, such as a linter that reports
 the declarations from a command on (`dupNamespace`), finds the header's
-declarations before the candidate's commands. The candidate's first command
-is given the position where the candidate begins, before the comments and
-blank lines in front of it, where `lean` gives it the position after them. Of
+declarations before the candidate's commands. After an empty header, the
+candidate's first command is given the position where the candidate begins,
+before the comments and blank lines in front of it, where `lean` gives it the
+position after them. Of
 Lean and Mathlib, only Mathlib's header linter reads it: with `--linters`, the
 linter on and an empty header, it does not report a missing module docstring
 before a candidate that begins with a comment or a blank line, where `lean`
@@ -216,8 +219,8 @@ took. On seven proofs measured on v4.35.0, the least `maxHeartbeats` the pool
 accepted was up to 10 below (up to 9%) the least that
 `lean -DautoImplicit=false -DrelaxedAutoImplicit=false` accepts for the same
 text in a file `A.lean`, and on 155 generated proofs of `decide +kernel`, `rfl`,
-`omega` and `simp` steps, up to 28 below (465 against 437) and up to 11% below
-(210 against 186), the most for `omega` over long sums; it never needed more than `lean`.
+`omega` and `simp` steps, up to 28 below (437 against 465) and up to 11% below
+(186 against 210), the most for `omega` over long sums; it never needed more than `lean`.
 On 240 more, with definitions and theorems before the proof, it never needed more
 either, and took up to 13% less (147 against 169, again for `omega`), and far
 less where an earlier theorem of the same candidate proves what a step of the proof

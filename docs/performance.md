@@ -238,9 +238,9 @@ cannot, or the check is being stopped, the first elaboration's verdict is
 undecided, a rejection as an acceptance: the check answers a timeout, or
 `canceled` if a cancellation is what stops it. A rejection keeps its errors; an
 acceptance gets the error "a heartbeat limit was overflowed through recorded
-charges only, and too little time was left to elaborate again doing the work",
-also where what called for the second elaboration was a block proved again
-where the blocks join (see "Long proofs"), with no limit near.
+charges only, or a block was proved again where the blocks join, and too
+little time was left to elaborate again doing the work" (for the blocks, see
+"Long proofs").
 No cache keeps it. An elaboration made again runs its commands again, so their
 effects outside Lean's state (a file that `#eval` or `run_cmd` writes, for
 example) happen twice, and its first elaboration leaves no snapshot of the

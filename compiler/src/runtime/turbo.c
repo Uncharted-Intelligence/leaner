@@ -1367,8 +1367,9 @@ LEAN_EXPORT lean_obj_res lean_turbo_note_charge(uint64_t at, uint64_t amount) {
 
 /* A memo's answer charged `amount` heartbeats at the count `at` (`library/used_constants.cpp`): logged as any charge,
    for an overflow (`lean_turbo_note_overflow`), but no count past half a limit is noted for it
-   (`lean_turbo_note_near`): the checker's second elaboration takes the memos' answers too, as plain `lean` does, so it
-   would be charged the same. */
+   (`lean_turbo_note_near`): the memos are emptied after every check, so the charge is what this check took the first
+   time it took the step, which the second elaboration, without the shared scope that the memos need, takes again, as
+   plain `lean` does (see `g_turbo_last_charge`). */
 LEAN_EXPORT lean_obj_res lean_turbo_note_memo_charge(uint64_t at, uint64_t amount) {
   lean_turbo_log_charge(at, amount);
   return lean_box(0);
