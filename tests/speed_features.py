@@ -4775,6 +4775,25 @@ class SpeedFeatures(unittest.TestCase):
             got = {r["id"]: r["ok"] for r in batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "0", env=env)}
             self.assertEqual(got, want, env)
 
+    def test_a_comparison_that_logged_a_warning_is_not_answered_from_the_shared_scope(self):
+        """A comparison is answered from the shared scope only where its check did nothing but answer. `checkExponent`
+        warns at every sight of `2 ^ 300` that a check reduces, and Lean's second sight warns again after `try … fail`
+        undid the first sight's warning; an answer that the first sight shared dropped it (B691)."""
+        left = "id (id (id (id (2 ^ 300 + 0, List.replicate 40 0))))"
+        right = "id (id (id (id (2 ^ 300, List.map id (List.replicate 40 0)))))"
+        body = (f"theorem proof : True := by\n  try (have h1 : {left} = {right} := rfl\n       fail)\n"
+                f"  have h2 : {left} = {right} := rfl\n  trivial")
+        warning = ("warning: exponent 300 exceeds the threshold 256, exponentiation operation was not evaluated, "
+                   "use `set_option exponentiation.threshold <num>` to set a new threshold")
+        rows = [dict(id="as_error", cmd="set_option warningAsError true in\n" + body),
+                dict(id="no_message", cmd="#guard_msgs in\n" + body),
+                dict(id="the_warning", cmd=f"/--\n{warning}\n-/\n#guard_msgs in\n" + body)]
+        rows = [dict(r, target="proof", statement="True") for r in rows]
+        # Lean's verdicts: the second sight warns.
+        want = {"as_error": False, "no_message": False, "the_warning": True}
+        got = {r["id"]: r["ok"] for r in batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "0")}
+        self.assertEqual(got, want)
+
     def test_a_streaming_pool_lets_go_of_the_requests_it_has_answered(self):
         # The pool kept every streamed request for its life, as the line it came in and as the fields read
         # from it: a megabyte sent stayed as two. These repeat one large request, whose verdict is kept once.

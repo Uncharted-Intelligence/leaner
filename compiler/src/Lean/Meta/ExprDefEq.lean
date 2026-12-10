@@ -2658,10 +2658,17 @@ private def isExprDefEqExpensiveChecked (t s : Expr) (kind : DefEqCacheKind) (nu
       return { result := false, heartbeats := ← IO.getNumHeartbeats, remembered := true }
   -- A first observation may build its key afterward only when mutable key inputs stayed fixed.
   let before? ← if advice == 0 then pure (some ((← getMCtx), (← getEnv))) else pure none
+  let messages := (← getThe Core.State).messages
   IO.setNumHeartbeats start
   let result ← isExprDefEqExpensive t s
   let done ← IO.getNumHeartbeats
   let work := done - start
+  -- An answer stands for the check only where the check did nothing but answer (B691): a message it logged, such
+  -- as `checkExponent`'s warning, Lean logs at every sight, after a backtracking tactic undid it too; and where that
+  -- warning was logged before, the check logged nothing though it may have reached it (`logMessageKind`).
+  unless sameAdmissionObject messages (← getThe Core.State).messages &&
+      !messages.loggedKinds.contains `unsafe.exponentiation do
+    return { result, heartbeats := done, remembered := false }
   if let some key := failureKey? then
     if !result && work >= 2048 then key.note t s numPostponed (work - 1) (minWork := 0)
   if numPostponed == (← getNumPostponed) then
