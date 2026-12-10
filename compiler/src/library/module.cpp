@@ -19,6 +19,8 @@ Modified by Uncharted Intelligence for Leaner (see NOTICE).
 #include <sys/stat.h>
 #include <cerrno>
 #include <cstring>
+#include <climits>
+#include <cstdlib>
 #include "runtime/thread.h"
 #include "runtime/interrupt.h"
 #include "runtime/sstream.h"
@@ -524,6 +526,36 @@ static bool read_parallel(int fd, char * buffer, size_t size) {
 }
 #endif
 
+#ifndef LEAN_WINDOWS
+/* An import maps each part of every module it reads (`.olean`, and for a module of the module system or a file importing
+   with IR its `.olean.server`, `.olean.private`, `.ir.sig` and `.ir`) and takes the pages by faults, one at a time on the
+   importing thread. Files that are not in the page cache (after a reboot, a build or a copy) then cost an import several
+   times its warm time: `import Mathlib` took 34-42 s cold against 2 s warm, 12 s with every part read ahead (S108d). So
+   each part is advised to the kernel as a whole when it is opened, to be read asynchronously: the reads of all the parts
+   an import opens overlap. The advice changes nothing that is read; `LEAN_OLEAN_READAHEAD=0` turns it off. */
+static bool readahead_enabled() {
+    static bool const enabled = [] {
+        char const * v = getenv("LEAN_OLEAN_READAHEAD");
+        return v == nullptr || (strcmp(v, "0") != 0 && strcmp(v, "false") != 0);
+    }();
+    return enabled;
+}
+
+static void advise_readahead(int fd, size_t size) {
+    if (size == 0 || !readahead_enabled()) return;
+#if defined(F_RDADVISE)
+    struct radvisory ra;
+    ra.ra_offset = 0;
+    ra.ra_count = static_cast<int>(std::min<size_t>(size, static_cast<size_t>(INT_MAX)));
+    (void)fcntl(fd, F_RDADVISE, &ra);
+#elif defined(POSIX_FADV_WILLNEED)
+    (void)posix_fadvise(fd, 0, static_cast<off_t>(size), POSIX_FADV_WILLNEED);
+#else
+    (void)fd;
+#endif
+}
+#endif
+
 static object * compacted_region_read(b_obj_arg ofname, b_obj_arg odep_regions, bool in_memory) {
     std::string olean_fn(lean_string_cstr(ofname));
     try {
@@ -555,6 +587,10 @@ static object * compacted_region_read(b_obj_arg ofname, b_obj_arg odep_regions, 
             return io_result_mk_error((sstream() << "failed to stat file '" << olean_fn << "': " << strerror(errno)).str());
         }
         size_t size = st.st_size;
+#ifndef LEAN_WINDOWS
+        // `in_memory` reads the whole file below anyway, in parallel.
+        if (!in_memory) advise_readahead(fd.get(), size);
+#endif
 
         olean_header default_header = {};
         olean_header header;

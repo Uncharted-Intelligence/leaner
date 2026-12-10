@@ -357,6 +357,19 @@ rebuilding either. It is also tied to its imports: it serves only the imports it
 was saved for, so that a proof sees exactly the modules its imports provide
 (`leaner check` checks files with other imports without it).
 
+Without a snapshot, an import maps each part of every module it reads (the
+`.olean` files, and the `.olean.server`, `.olean.private`, `.ir` parts the
+import needs) and is read in through page faults, one page at a time. When the
+files are not in the operating system's page cache (after a reboot, a build or
+a copy), each part is therefore advised to the kernel as it is opened, to be
+read ahead as a whole (`fcntl(F_RDADVISE)` on macOS,
+`posix_fadvise(POSIX_FADV_WILLNEED)` on Linux), so that the reads overlap. On
+an M5 Max with 18 cores, `import Mathlib` from files outside the page cache
+(fresh APFS clones of the libraries) took 12.5 s instead of 27.2 s (medians of
+three interleaved rounds), and 2.02 s instead of 1.98 s with the files in the
+page cache (medians of fifteen). The advice changes nothing that is read;
+`LEAN_OLEAN_READAHEAD=0` turns it off.
+
 ## Compiled tactics
 
 ```sh
