@@ -678,6 +678,33 @@ def test_async_a_state_from_another_server_with_the_same_number_is_refused(fake:
     asyncio.run(go())
 
 
+def test_a_lone_surrogate_is_refused_before_it_is_sent(fake: Path) -> None:
+    """A tactic with a lone surrogate, as `json.loads` makes of model output cut mid-character, has no UTF-8 form:
+    the sync server failed to send it on its reader thread and restarted, losing every state; the async server and
+    the resident checker raised a bare UnicodeEncodeError (B660). It is refused before anything is sent."""
+    from leaner.aio import AsyncTacticServer
+
+    with server(fake) as s:
+        state = s.init("theorem t : True := by")
+        with pytest.raises(LeanerUsageError, match="JSON"):
+            s.try_apply(state, "simp \ud83d")
+        assert s.epoch == 0
+        assert s.apply(state, "simp").server_id == 0
+
+    async def go() -> None:
+        async with AsyncTacticServer(binary=fake, launcher=(sys.executable,), use_lake_env=False) as a:
+            state = await a.init("theorem t : True := by")
+            with pytest.raises(LeanerUsageError, match="JSON"):
+                await a.try_apply(state, "simp \ud83d")
+            await a.apply(state, "simp")
+
+    asyncio.run(go())
+    with resident(fake) as rc:
+        with pytest.raises(LeanerUsageError, match="JSON"):
+            rc.check([("a", "theorem a : True := by simp \ud83d")])
+        assert [r.ok for r in rc.check([("b", "theorem b : 1 = 1 := rfl")])] == [True]
+
+
 def test_state_from_a_previous_epoch_is_refused(fake: Path) -> None:
     """A restart invalidates every handle: an MVarId means nothing in the
     replacement process."""

@@ -39,11 +39,15 @@ def json_line(row: Mapping[str, Any], what: str) -> str:
     never under the request's id: a resident checker waited forever for the request's verdict, a batch
     checker reported that Leaner had broken its one-result-per-request guarantee, and a tactic server was
     restarted as desynchronised (B584). Such a request is refused before anything is sent, as the engine
-    would refuse it.
+    would refuse it. So is one with a lone surrogate, which `json.loads` makes of `"\\ud83d"` (model output
+    cut mid-character, say): it has no UTF-8 form for the engine's pipe, and the sync tactic server failed to
+    send it on its reader thread and restarted, losing every state (B660).
     """
     try:
-        return json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n"
-    except (TypeError, ValueError) as exc:
+        line = json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n"
+        line.encode("utf-8")
+        return line
+    except (TypeError, ValueError) as exc:  # UnicodeEncodeError is a ValueError
         raise LeanerUsageError(f"{what} cannot be sent as JSON: {exc}") from exc
 
 
