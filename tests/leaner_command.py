@@ -1814,6 +1814,74 @@ class LeanerCommands(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertTrue(json.loads(done.stdout)["ok"], done.stdout)
 
+    def test_a_signal_or_a_kill_that_ends_leaner_ends_its_engine(self):
+        # `leaner serve` and `leaner tactics` ran the engine as a child and waited for it, so that SIGTERM or SIGKILL,
+        # as a program ends a server it started, ended `leaner` alone: the engine, with its workers, went on answering
+        # on the same input and output for as long as the program kept them open (B606).
+        if shutil.which("pgrep") is None:
+            self.skipTest("needs pgrep")
+
+        def default_signals():
+            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                signal.signal(sig, signal.SIG_DFL)
+
+        def descendants(pid):
+            found, parents = [], [pid]
+            while parents:
+                parents = [int(child) for parent in parents
+                           for child in subprocess.run(["pgrep", "-P", str(parent)], text=True,
+                                                       capture_output=True).stdout.split()]
+                found += parents
+            return found
+
+        def running(pids):
+            # A zombie has ended; one whose parent is gone stays so where nothing reaps it, as in some containers.
+            if not pids:
+                return []
+            listed = subprocess.run(["ps", "-o", "pid=,stat=", "-p", ",".join(map(str, pids))], text=True,
+                                    capture_output=True)
+            return [int(row.split()[0]) for row in listed.stdout.splitlines()
+                    if len(row.split()) == 2 and not row.split()[1].startswith("Z")]
+
+        serve = (("serve", "--imports", "Init", "--jobs", "1"),
+                 dict(id="a", target="t", statement="1 + 1 = 2", cmd="theorem t : 1 + 1 = 2 := rfl"))
+        tactics = (("tactics", "--imports", "Init"), dict(id="a", op="stats"))
+        for args, request in (serve, tactics):
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                with self.subTest(command=args[0], signal=sig.name), \
+                        tempfile.TemporaryDirectory(prefix="leaner-tmp-") as tmp:
+                    # The engine makes its own directory there; nothing removes it after SIGKILL.
+                    proc = subprocess.Popen([str(LEANER), *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                            stderr=subprocess.DEVNULL, text=True, env=dict(ENV, TMPDIR=tmp),
+                                            preexec_fn=default_signals)
+                    under = []
+                    try:
+                        proc.stdin.write(json.dumps(request) + "\n")
+                        proc.stdin.flush()
+                        self.assertEqual(json.loads(proc.stdout.readline())["id"], "a")
+                        under = descendants(proc.pid)
+                        proc.send_signal(sig)
+                        proc.wait(timeout=30)
+                        # The pipes stay open at this end, as they do in a program that goes on.
+                        deadline = time.monotonic() + 30
+                        while running(under) and time.monotonic() < deadline:
+                            time.sleep(0.1)
+                        self.assertEqual(running(under), [], f"still running after {sig.name} ended leaner")
+                        if sig == signal.SIGTERM:
+                            # The engine itself took the signal, and removed its directory as it ended (B601).
+                            self.assertEqual(os.listdir(tmp), [])
+                    finally:
+                        for pid in running(under):
+                            try:
+                                os.kill(pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                        if proc.poll() is None:
+                            proc.kill()
+                            proc.wait()
+                        proc.stdin.close()
+                        proc.stdout.close()
+
     def test_build_runs_lake_and_check_imports_the_project_from_a_subfolder(self):
         with tempfile.TemporaryDirectory(prefix="leaner-build-") as project:
             Path(project, "lakefile.toml").write_text('name = "demo"\ndefaultTargets = ["Demo"]\n\n[[lean_lib]]\nname = "Demo"\n')

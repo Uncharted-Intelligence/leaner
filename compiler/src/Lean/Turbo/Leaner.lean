@@ -637,9 +637,19 @@ def check (s : Settings) : IO UInt32 := do
 
 /-! ## The other commands -/
 
-/-- Runs `cmd` with the terminal's input and output, and returns its exit status. -/
+/-- Replaces this process with `cmd`, a path, given `args` and this process's environment changed by `env` as
+`IO.Process.spawn` changes a child's. Returns only when that cannot be done, with why. -/
+@[extern "lean_turbo_exec"]
+private opaque execInPlace (cmd : @& String) (args : @& Array String) (env : @& Array (String × Option String)) :
+  IO Unit
+
+/-- Runs `cmd` with the terminal's input and output, and returns its exit status. It runs in this process, in place of
+`leaner`: run as a child and waited for, it outlived a signal or a kill that ended `leaner`, as a program ends a server
+it started, and went on with the same input and output, for `leaner serve` a whole pool of workers (B606). Where this
+process cannot be replaced, it runs as a child, as before. -/
 def passThrough (cmd : String) (args : Array String) (env : Array (String × Option String) := #[]) :
     IO UInt32 := do
+  try execInPlace cmd args env catch _ => pure ()
   let child ← IO.Process.spawn { cmd, args, env, stdin := .inherit, stdout := .inherit, stderr := .inherit }
   child.wait
 

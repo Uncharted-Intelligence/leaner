@@ -218,7 +218,9 @@ on its standard input, and read one JSON verdict per line on its standard
 output, in the order the checks end. Requests have the fields of a proof list,
 except that an `id` must be a string, as in the pool's requests, and may be sent
 again, naming the latest request sent under it (see
-[checking.md](checking.md)); the checker stops when its input closes.
+[checking.md](checking.md)); the checker stops when its input closes. It runs
+in `leaner serve`'s own process, so a signal or a kill meant for `leaner serve`
+ends the checker and its workers.
 
 ```sh
 echo '{"id": "a", "target": "t", "statement": "1 + 1 = 2", "cmd": "theorem t : 1 + 1 = 2 := rfl"}' |
@@ -238,7 +240,8 @@ Starts a server that holds proof states and applies tactics to them, one step
 at a time, for proof search. It takes `--imports`, `--timeout` (per tactic),
 `--strict`, `--snapshot`, `--snapshot-in-memory`, `--native-tactics`,
 `--prebuild-search`, `--tactic-lanes` and `--isolate-tactics`. See [the tactic
-server](checking.md#the-tactic-server).
+server](checking.md#the-tactic-server). Like `leaner serve`, it runs in its
+own process: a signal or a kill meant for `leaner tactics` ends the server.
 
 ## `leaner snapshot`
 

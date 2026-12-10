@@ -78,6 +78,7 @@ LEAN_EXPORT lean_obj_res lean_turbo_load_clear(uint32_t slot, lean_obj_arg w) { 
 LEAN_EXPORT lean_obj_res lean_turbo_spares_init(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_spares_set(uint32_t n, lean_obj_arg w) { (void)n; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_spares_get(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box_uint32(0xFFFFFFFFu)); }
+LEAN_EXPORT lean_obj_res lean_turbo_exec(b_lean_obj_arg cmd, b_lean_obj_arg args, b_lean_obj_arg env, lean_obj_arg w) { (void)cmd; (void)args; (void)env; (void)w; return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("not on Windows"))); }
 LEAN_EXPORT uint8_t lean_turbo_is_single_threaded(void) { return 0; }
 #else
 // Low-level process primitives for the fork server of `lean --turbo`.
@@ -332,6 +333,72 @@ LEAN_EXPORT lean_obj_res lean_turbo_end_with(uint32_t end, lean_obj_arg w) {
   if (pthread_create(&watcher, NULL, lean_turbo_watch_owner, (void *)(intptr_t)end) == 0) pthread_detach(watcher);
   pthread_sigmask(SIG_SETMASK, &before, NULL);
   return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* Replaces this process with `cmd`, a path with a slash (it is not searched for on PATH), run with `args` and this
+   process's environment changed by `env` as `IO.Process.spawn` changes a child's: the last change to a name wins, a
+   value sets it and none removes it. `leaner serve`, `tactics`, `snapshot` and `build` ran their program as a child and
+   waited for it, so a signal or a kill that ended `leaner` left the program running on the same input and output, for
+   `leaner serve` a pool with all its workers (B606). Returns only when the process cannot be replaced, with why; the
+   caller then runs the program as a child, as before. */
+LEAN_EXPORT lean_obj_res lean_turbo_exec(b_lean_obj_arg cmd, b_lean_obj_arg args, b_lean_obj_arg env, lean_obj_arg w) {
+  (void)w;
+  char const *path = lean_string_cstr(cmd);
+  size_t nargs = lean_array_size(args), nchanges = lean_array_size(env), nold = 0;
+  if (strchr(path, '/') == NULL)
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("not a path")));
+  for (size_t j = 0; j < nchanges; j++) {
+    char const *name = lean_string_cstr(lean_ctor_get(lean_array_get_core(env, j), 0));
+    if (*name == 0 || strchr(name, '=') != NULL)
+      return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("an environment variable without a name")));
+  }
+  while (TURBO_ENVIRON != NULL && TURBO_ENVIRON[nold] != NULL) nold++;
+  char const **argv = malloc((nargs + 2) * sizeof(char *));
+  char **envp = malloc((nold + nchanges + 1) * sizeof(char *));
+  char **added = calloc(nchanges + 1, sizeof(char *));
+  size_t n = 0, nadded = 0;
+  bool ok = argv != NULL && envp != NULL && added != NULL;
+  if (ok) {
+    argv[0] = path;
+    for (size_t i = 0; i < nargs; i++) argv[i + 1] = lean_string_cstr(lean_array_get_core(args, i));
+    argv[nargs + 1] = NULL;
+    for (size_t i = 0; i < nold; i++) {
+      char const *var = TURBO_ENVIRON[i], *eq = strchr(var, '=');
+      size_t len = eq != NULL ? (size_t)(eq - var) : strlen(var);
+      bool changed = false;
+      for (size_t j = 0; j < nchanges && !changed; j++) {
+        char const *name = lean_string_cstr(lean_ctor_get(lean_array_get_core(env, j), 0));
+        changed = strlen(name) == len && strncmp(name, var, len) == 0;
+      }
+      if (!changed) envp[n++] = TURBO_ENVIRON[i];
+    }
+    for (size_t j = 0; j < nchanges && ok; j++) {
+      char const *name = lean_string_cstr(lean_ctor_get(lean_array_get_core(env, j), 0));
+      bool later = false;
+      for (size_t k = j + 1; k < nchanges && !later; k++)
+        later = strcmp(name, lean_string_cstr(lean_ctor_get(lean_array_get_core(env, k), 0))) == 0;
+      lean_object *value = lean_ctor_get(lean_array_get_core(env, j), 1);
+      if (later || lean_is_scalar(value)) continue;
+      char const *v = lean_string_cstr(lean_ctor_get(value, 0));
+      size_t size = strlen(name) + strlen(v) + 2;
+      char *var = malloc(size);
+      if (var == NULL) { ok = false; break; }
+      snprintf(var, size, "%s=%s", name, v);
+      added[nadded++] = var;
+      envp[n++] = var;
+    }
+    envp[n] = NULL;
+  }
+  int err = ENOMEM;
+  if (ok) {
+    /* What this process wrote and C's streams still hold, which the exec would drop. */
+    fflush(NULL);
+    execve(path, (char *const *)argv, envp);
+    err = errno;
+  }
+  for (size_t j = 0; j < nadded; j++) free(added[j]);
+  free(added); free(envp); free((void *)argv);
+  return lean_io_result_mk_error(lean_decode_io_error(err, cmd));
 }
 
 /* The directory a process made for its own files, which it removes when it ends: a run's (B545), with its workers'
