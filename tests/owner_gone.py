@@ -179,6 +179,43 @@ class OwnerGone(unittest.TestCase):
             pool.wait()
 
 
+    def test_a_block_helper_is_not_held_to_its_workers_cpu(self):
+        # On Linux a pool's worker pins itself to one CPU, and a block helper it forks kept that pin: every helper ran
+        # on its worker's CPU, beside it, and never on a hardware thread no worker used (B613). A helper now runs
+        # wherever the pool may. Only Linux pins.
+        if not sys.platform.startswith("linux"):
+            self.skipTest("only Linux pins workers to CPUs")
+
+        def allowed(pid):
+            """The CPUs `pid` may run on."""
+            for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+                if line.startswith("Cpus_allowed_list:"):
+                    cpus = set()
+                    for part in line.split(":", 1)[1].strip().split(","):
+                        low, _, high = part.partition("-")
+                        cpus.update(range(int(low), int(high or low) + 1))
+                    return cpus
+            return set()
+
+        blocks = "".join(f"  have h{j} : True := by\n    {loop(4)}\n    trivial\n" for j in range(6))
+        row = dict(id="blocks", cmd=f"theorem t : True := by\n{blocks}  trivial", target="t", statement="True")
+        often = dict(LEANER_BLOCK_FORK_AFTER_MS="0", LEANER_BLOCK_MIN="1", LEANER_BLOCK_MEAN_MS="0")
+        with tempfile.TemporaryDirectory(prefix="leaner-owner-") as scratch:
+            pool = self.engine("--mode", "pool", "--stream", "--spares", "0", "--jobs", "1", "--block-helpers", "2",
+                               "--scratch", scratch, **often)
+            mine = allowed(pool.pid)
+            if len(mine) < 2:
+                self.skipTest("the pool may run on one CPU only")
+            self.send(pool, **row)
+            worker, *helpers = self.children(pool.pid, count=2)
+            if not helpers:
+                self.skipTest("no core was free for a helper")
+            self.assertEqual(len(allowed(worker)), 1, "the worker is pinned to one CPU")
+            for helper in helpers:
+                self.assertEqual(allowed(helper), mine)
+            pool.kill()
+            pool.wait()
+
     def test_a_pool_ended_by_a_signal_leaves_no_directory(self):
         # A run removes the directory it made for its files (B545) when it ends. SIGTERM (a supervisor, `timeout`),
         # SIGINT (a terminal's Ctrl-C) and SIGHUP ended a pool without that, and each such end left the directory, with

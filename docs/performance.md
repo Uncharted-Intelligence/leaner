@@ -89,10 +89,12 @@ under the limits in force where the block made it. A block's elaboration counts
 toward the heartbeats of the proof that contains it, as in `lean`: the parent
 adds the heartbeats of the blocks a helper proved to its own count, and checks
 the proof's limit where the blocks join. No helper is forked while
-every hardware thread is busy. With fewer workers it can cost time: with 64
-workers on the 64 cores above, `--block-helpers 4` made the 300 slowest of the
-10,000 Mathlib proofs 39% slower to check and all of them 4% slower, its
-helpers sharing cores with workers. Helpers are forked only while a candidate (a statement's, a prepared
+every hardware thread is busy. On Linux a helper is not held to the CPU its
+worker is pinned to, and runs wherever the pool may. With fewer workers it can
+cost time: with 64 workers on the 64 cores above, `--block-helpers 4` made the
+300 slowest of the 10,000 Mathlib proofs 39% slower to check and all of them 4%
+slower, its helpers sharing cores with workers; that was measured while each
+helper still ran on its worker's CPU only, and has not been measured since. Helpers are forked only while a candidate (a statement's, a prepared
 one, a proof or a whole file) is elaborated, and are gone when that ends:
 never for a trusted header, nor in the tactic server. Only a single-threaded
 worker forks them, so not under `--mt-workers`, nor for a whole file without

@@ -42,6 +42,9 @@ open Lean Elab Term Meta
 /-- This process's pipe, by which a process forked from it ends (`endWith`) when this one is gone. -/
 @[extern "lean_turbo_owner_pipe"] opaque ownerPipe : IO UInt32
 @[extern "lean_turbo_end_with"] opaque endWith (pipe : UInt32) : IO Unit
+/-- Gives this process back the CPUs it could run on before it, or the process that forked it, pinned itself to one
+(Linux). -/
+@[extern "lean_turbo_unpin_cpu"] opaque unpinCpu : IO Unit
 @[extern "lean_turbo_getpid"] opaque getPid : IO UInt32
 @[extern "lean_turbo_getppid"] opaque getParentPid : IO UInt32
 @[extern "lean_turbo_claims_reset"] opaque claimsReset (level : UInt32) : IO Unit
@@ -525,6 +528,8 @@ def ensureHelpers (s : Session) : IO Unit := do
     let pid ← forkProcess
     if pid == 0 then
       endWith worker
+      -- Forked by a worker pinned to one CPU, a helper ran beside it there, never on a free hardware thread (B613).
+      unpinCpu
       isChildRef.set true
       helpersRef.set #[]
       return

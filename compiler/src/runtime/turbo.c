@@ -29,6 +29,7 @@ LEAN_EXPORT lean_obj_res lean_turbo_keep_process_state(lean_obj_arg w) { (void)w
 LEAN_EXPORT lean_obj_res lean_turbo_restore_process_state(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_restore_heartbeats(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_pin_cpu(uint32_t cpu, lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
+LEAN_EXPORT lean_obj_res lean_turbo_unpin_cpu(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_single_threaded(uint8_t on, lean_obj_arg w) { (void)on; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT uint8_t lean_turbo_interrupted_raw(void) { return 0; }
 LEAN_EXPORT lean_obj_res lean_turbo_hold(uint8_t on) { (void)on; return lean_box(0); }
@@ -1566,6 +1567,12 @@ LEAN_EXPORT lean_obj_res lean_turbo_mkfifo(b_lean_obj_arg path, lean_obj_arg w) 
   return lean_io_result_mk_ok(lean_box(0));
 }
 
+#ifdef __linux__
+/* The CPUs the process could run on before it, or the process that forked it, pinned itself to one. */
+static cpu_set_t g_turbo_unpinned;
+static bool g_turbo_pinned = false;
+#endif
+
 /* Pin the calling process to one CPU. The GB10 is heterogeneous -- Cortex-X925
    cores run at 3.9 GHz and Cortex-A725 cores at 2.8 GHz -- so leaving placement
    to the scheduler makes the workers on the slow cores into stragglers. */
@@ -1573,6 +1580,7 @@ LEAN_EXPORT lean_obj_res lean_turbo_pin_cpu(uint32_t cpu, lean_obj_arg w) {
   (void)w;
 #ifdef __linux__
   cpu_set_t set;
+  if (!g_turbo_pinned && sched_getaffinity(0, sizeof(g_turbo_unpinned), &g_turbo_unpinned) == 0) g_turbo_pinned = true;
   CPU_ZERO(&set);
   CPU_SET((int)cpu, &set);
   /* Fails (EINVAL) for a CPU outside this process's cgroup cpuset: say so
@@ -1583,6 +1591,17 @@ LEAN_EXPORT lean_obj_res lean_turbo_pin_cpu(uint32_t cpu, lean_obj_arg w) {
 #else
   /* CPU affinity is an optimization, not a correctness requirement. */
   (void)cpu;
+#endif
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* Gives the calling process back the CPUs it could run on before it, or the process that forked it, pinned itself.
+   A block helper is forked by a worker pinned to one CPU, and a fork keeps the pin: every helper ran on its worker's
+   CPU, beside it, and never on a hardware thread no worker used (B613). */
+LEAN_EXPORT lean_obj_res lean_turbo_unpin_cpu(lean_obj_arg w) {
+  (void)w;
+#ifdef __linux__
+  if (g_turbo_pinned) (void)sched_setaffinity(0, sizeof(g_turbo_unpinned), &g_turbo_unpinned);
 #endif
   return lean_io_result_mk_ok(lean_box(0));
 }

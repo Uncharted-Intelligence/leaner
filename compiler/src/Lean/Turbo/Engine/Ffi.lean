@@ -302,7 +302,7 @@ def threadRank (cpu : Nat) (siblings allowed : Array Nat) : Nat :=
   (siblings.toList.filter fun s => decide (s < cpu) && (allowed.isEmpty || allowed.contains s)).length
 
 -- Checked whenever this file is built, on every supported toolchain: orders
--- for topologies no test machine has (`tests/pin_order.py` checks real ones).
+-- for topologies no test machine has.
 #eval show IO Unit from do
   let check (name : String) (got want : Array Nat) : IO Unit :=
     unless got == want do throw <| IO.userError s!"pinOrder {name}: {got}, expected {want}"
