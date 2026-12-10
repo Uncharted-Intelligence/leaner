@@ -1815,14 +1815,22 @@ header left there (B472), put there before its heartbeats are counted. -/
 private def runCandidate (cs : Command.State) (cmd : String) (rl : Bool) (snaps : CandidateSnaps)
     (library : Array Nat) (lead : String) : IO (Run × Nat × Bool) := do
   setLibraryState library
+  let compares := comparesMessages cmd
   let (run, spent, again, settled) ← elaborateDoingTheWork cs (fun run => run.error.isSome || run.messages.hasErrors)
     (fun run text => { run with error := some text }) (beforeAgain := setLibraryState library) fun again cs => do
     let snaps ← if again then IO.mkRef {} else pure snaps
     -- Made again, it has no helpers: their blocks' heartbeats are charges, which the work done here decides (B653).
-    withDeferredDecls fun _ => ParallelBlocks.request (helpers := !again) <|
+    withDeferredDecls fun _ => ParallelBlocks.request (helpers := !again && !compares) <|
       runText cs cmd false rl (snaps? := some snaps) (lead := lead)
   return ({ run with unsettled := !settled }, spent, again)
 where
+  /-- Whether the candidate may run `#guard_msgs`, which compares its command's messages with a text: a block that
+  another process proved, or that was proved again where the blocks join, can name an anonymous metavariable by
+  another number than `lean` (`?m.18` for `?m.14`), and the candidate was refused (B673), so such a candidate forks
+  no helpers. A test of the text, as `searchIndexesUsed`'s: a false positive only costs the helpers, and a candidate
+  that runs the command under a name it builds can only refuse itself. -/
+  comparesMessages (cmd : String) : Bool :=
+    (cmd.splitOn "guard_msgs").length > 1 || (cmd.splitOn "guardMsgs").length > 1
   /-- `act ()`, an elaboration of the candidate's commands, collecting the declarations whose kernel check `addDecl`
   defers where `lean` checks them in a task (`deferredDeclsRef`): each command checks those it added and did not keep
   (`settleCommand`). At the end, those that a command kept and a later one dropped (a metaprogram can set any

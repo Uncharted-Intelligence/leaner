@@ -3182,6 +3182,35 @@ class SpeedFeatures(unittest.TestCase):
                     self.assertEqual((helped["ok"], anonymous_mvars(helped["errors"])),
                                      (plain["ok"], anonymous_mvars(plain["errors"])))
 
+    def test_block_helpers_fork_for_no_candidate_that_compares_messages(self):
+        # `#guard_msgs` compares its command's messages with a text. A block that a helper proves numbers the anonymous
+        # metavariables of its messages after those the helper made, which are not `lean`'s: here the parent proves
+        # `h0`, whose elaboration makes metavariables, and the helper, which left `h0`, proves `h1`, whose error reads
+        # `@Eq ?m.11 …` where `lean`'s reads `@Eq ?m.15 …`. With one helper the candidate that puts the proof under
+        # `#guard_msgs`, which `lean` accepts, was refused ("Docstring on `#guard_msgs` does not match generated
+        # message", B673): a candidate that runs `#guard_msgs` now forks no helpers.
+        nap = 'open Lean Elab Tactic in\nelab "nap " n:num : tactic => IO.sleep n.getNat.toUInt32\n'
+        theorem = ("theorem proof : True := by\n"
+                   "  have h0 : True := by\n    nap 200\n    exact id (id (id (id trivial)))\n"
+                   "  have h1 : c = 5 := by\n    with_reducible exact rfl\n"
+                   "  have h2 : True := by trivial\n  have h3 : True := by trivial\n  trivial\n")
+        pre = nap + "def c : Nat := 5\n"
+        plain = batch([request("plain", pre + theorem)], "--mode", "pool", "--jobs", "1")[0]
+        self.assertFalse(plain["ok"])
+        [message] = plain["errors"]
+        eager = dict(LEANER_BLOCK_FORK_AFTER_MS="0", LEANER_BLOCK_MIN="1", LEANER_BLOCK_MEAN_MS="0")
+        # Without `#guard_msgs`, a helper forks and the message names other metavariables: the case of this test.
+        [helped], trace = traced_batch([request("plain", pre + theorem)], "--mode", "pool", "--jobs", "1",
+                                       "--block-helpers", "1", env=eager)
+        self.assertIn("forked helper", trace)
+        self.assertEqual((helped["ok"], anonymous_mvars(helped["errors"])), (False, anonymous_mvars([message])))
+        self.assertNotEqual(helped["errors"], [message], trace)
+        guarded = pre + f"/--\nerror: {message}\n-/\n#guard_msgs in\n" + theorem
+        for helpers in ((), ("--block-helpers", "1")):
+            with self.subTest(helpers=bool(helpers)):
+                got = batch([request("guarded", guarded)], "--mode", "pool", "--jobs", "1", *helpers, env=eager)[0]
+                self.assertEqual((got["ok"], got["errors"]), (True, []))
+
     def test_block_helpers_drop_a_block_whose_branch_is_rolled_back(self):
         # `any_goals` runs its tactic on each goal and restores the state, messages included, where it fails. Here the
         # block fails on the first goal (`h : b = false`), its error logged as `have` logs it, and `exact Or.inl rfl`

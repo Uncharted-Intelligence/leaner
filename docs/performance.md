@@ -117,7 +117,8 @@ can name an anonymous metavariable by a number other than `lean`'s (`?m.18`
 for `?m.14`): the number counts the metavariables made before it in the
 process that proved the block, and a block that another process proved, or
 that was proved again where the blocks join, follows other work than in
-`lean`.
+`lean`. A candidate that runs `#guard_msgs`, which compares messages with a
+text, forks no helpers.
 
 ## Repeated work
 
