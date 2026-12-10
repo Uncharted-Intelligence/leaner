@@ -899,6 +899,10 @@ class TacticServerPool:
         Use this when a search must not share a process -- a benchmark timing
         one search at a time, say. For ordinary concurrency prefer
         :meth:`search`, which does not spend a process per search.
+
+        The lease gives the server as a `LeasedServer`, which raises
+        `LeanerLeaseError` once the `with` block has ended; the states it made
+        are dropped then.
         """
         import queue
 
@@ -1002,6 +1006,23 @@ class _CountedSearch(Search):
                 self._pool._release_search(self._index)
 
 
+class LeasedServer:
+    """The server a lease holds, used as that `TacticServer`, and refused once the lease has ended: it handed out
+    the server itself, which kept working after the `with` block while the pool put searches on it (B666)."""
+
+    def __init__(self, server: TacticServer) -> None:
+        self._server = server
+        self._active = True
+
+    def __getattr__(self, name: str) -> Any:
+        if not self._active:
+            raise LeanerLeaseError("this lease has ended: its server is back in the pool")
+        return getattr(self._server, name)
+
+    def __repr__(self) -> str:
+        return f"<LeasedServer {self._server.server_id}{'' if self._active else ', ended'}>"
+
+
 class _Lease:
     """Exclusive use of one server, returned to the pool on exit."""
 
@@ -1009,11 +1030,13 @@ class _Lease:
         self._pool = pool
         self._index = index
         self._server = server
+        self._leased = LeasedServer(server)
 
-    def __enter__(self) -> TacticServer:
-        return self._server
+    def __enter__(self) -> LeasedServer:
+        return self._leased
 
     def __exit__(self, *_exc: object) -> None:
+        self._leased._active = False
         try:
             # The server is the lease's alone, so every state on it is the lease's (B662).
             self._server._forget_states()

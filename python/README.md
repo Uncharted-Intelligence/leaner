@@ -96,7 +96,9 @@ engine breaks that guarantee. `check_unordered` yields verdicts as they finish;
 a batch you stop reading is cancelled before the next one is sent, and read
 again it gives its other verdicts, `canceled=True` for the requests that were
 stopped. Request ids
-must be unique within a batch. A request may carry `deadline_ms`, which stops
+must be unique within a batch. A request may also be a mapping with the same
+fields, or an `(id, cmd, target, statement)` tuple; an `(id, cmd)` pair has no
+target or statement, so Leaner refuses it whatever its proof. A request may carry `deadline_ms`, which stops
 its check after that many milliseconds and answers with `timeout=True`.
 
 `ResidentChecker` keeps one Leaner process, with its imports loaded, for the

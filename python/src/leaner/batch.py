@@ -127,23 +127,30 @@ def _coerce(req: RequestLike, index: int) -> CheckRequest:
             deadline_ms=None if deadline is None else int(deadline),
             metadata=metadata if isinstance(metadata, Mapping) else None,
         )
-    if isinstance(req, Sequence) and not isinstance(req, str) and len(req) == 2:
-        return CheckRequest(id=str(req[0]), cmd=str(req[1]))
+    if isinstance(req, Sequence) and not isinstance(req, str) and len(req) in (2, 4):
+        # A pair carries no target or statement, which Leaner needs: it refuses one whatever its proof ("missing
+        # trusted target"). `(id, cmd, target, statement)` carries them (B666).
+        if len(req) == 2:
+            return CheckRequest(id=str(req[0]), cmd=str(req[1]))
+        return CheckRequest(id=str(req[0]), cmd=str(req[1]), target=str(req[2]), statement=str(req[3]))
     raise LeanerUsageError(
-        f"request {index} must be a CheckRequest, a mapping with 'cmd', or an (id, cmd) pair"
+        f"request {index} must be a CheckRequest, a mapping with 'cmd', or an (id, cmd, target, statement) tuple"
     )
 
 
 class _Batch:
-    """A batch being read: the ids still without a verdict, and the verdicts a later batch, or `close`, read off
-    for it while it was not being read (B664)."""
+    """A batch being read: the ids still without a verdict, and the verdicts a later batch read off for it while it
+    was not being read (B664)."""
 
-    __slots__ = ("pending", "early", "lost")
+    __slots__ = ("pending", "early", "taken", "lost")
 
     def __init__(self, ids: Iterable[str]) -> None:
         self.pending = set(ids)
         self.early: list[dict[str, Any]] = []
-        #: Why the batch's process is no longer its own to read, once it is not.
+        #: Whether a later batch has read off this one's verdicts from the pipe, which is then that batch's.
+        self.taken = False
+        #: Why the process will answer no more of this batch, once that is so: a later batch took it over, or
+        #: `close` ended it.
         self.lost: str | None = None
 
 
@@ -477,7 +484,10 @@ class ResidentChecker:
         self._finalizer = weakref.finalize(self, _abandon_resident, self._proc, self._scratch)
 
     def close(self) -> None:
-        """Close the engine's stdin, which ends it, and wait for it."""
+        """Close the engine's stdin, which ends it, and wait for it. The checks of a batch still being read are
+        cancelled first: the engine finished them before it ended, and a `close` from another thread during a
+        long check waited 30 s, then killed the engine, and the check blamed it (B666). Their verdicts, cancelled,
+        still reach the batch."""
         proc, self._proc = self._proc, None
         if self._finalizer is not None:
             self._finalizer.detach()
@@ -485,6 +495,15 @@ class ResidentChecker:
         batch, self._batch = self._batch, None
         if batch is not None:
             batch.lost = "the checker was closed"
+            # A copy: another thread may be reading the batch (copying a set holds the interpreter lock).
+            stopping = sorted(batch.pending.copy())
+            if stopping and proc is not None and proc.poll() is None and proc.stdin is not None:
+                try:
+                    with self._write_lock:
+                        proc.stdin.write("".join(json.dumps({"op": "cancel", "id": rid}) + "\n" for rid in stopping))
+                        proc.stdin.flush()
+                except (OSError, ValueError):
+                    pass
         if proc is not None:
             try:
                 if proc.stdin:
@@ -527,6 +546,7 @@ class ResidentChecker:
         batch, self._batch = self._batch, None
         if batch is None or not batch.pending:
             return
+        batch.taken = True
         batch.lost = "a later batch found Leaner exited"
         proc = self._proc
         if proc is None or proc.stdout is None:
@@ -586,9 +606,12 @@ class ResidentChecker:
             ) from exc
         batch = self._batch = _Batch(ids)
         pending = batch.pending
-        while pending and batch.lost is None:
+        # Until a later batch takes the pipe over; after `close`, what the process wrote is still this batch's.
+        while pending and not batch.taken:
             line = proc.stdout.readline()
             if not line:
+                if batch.lost is not None:
+                    break
                 code = proc.poll()
                 self.close()
                 raise LeanerError(
@@ -602,7 +625,8 @@ class ResidentChecker:
             try:
                 obj = json.loads(line)
             except json.JSONDecodeError as exc:
-                self.close()
+                if batch.lost is None:
+                    self.close()
                 raise LeanerError(f"Leaner emitted a non-JSON line: {line[:200]}") from exc
             if not isinstance(obj, dict):
                 continue
@@ -611,7 +635,8 @@ class ResidentChecker:
                 if rid.startswith("parse-error-") and obj.get("ok") is False:
                     # A line of this batch that the engine could not read, answered under its position: its
                     # request will have no verdict of its own, and waiting for one waited forever (B584).
-                    self.close()
+                    if batch.lost is None:
+                        self.close()
                     raise LeanerProtocolError(
                         f"Leaner could not read a request of this batch ({'; '.join(_errors_of(obj))}); "
                         f"it is restarted on the next call"
@@ -622,14 +647,14 @@ class ResidentChecker:
             pending.discard(rid)
             self.verdicts += 1
             yield obj
-        # Read again after a later batch, or `close`, took over the process: the verdicts read off for it, then
-        # an error for any request left without one (B664).
+        # Read again after a later batch took the process over, or after `close`: the verdicts read off for it,
+        # then an error for any request left without one (B664).
         while batch.early:
             self.verdicts += 1
             yield batch.early.pop(0)
         if pending:
             raise LeanerError(
-                f"{len(pending)} verdict(s) of this batch were lost while it was not being read: {batch.lost}. "
+                f"{len(pending)} verdict(s) of this batch were lost: {batch.lost}. "
                 f"First missing: {sorted(pending)[0]!r}"
             )
         self.batches += 1

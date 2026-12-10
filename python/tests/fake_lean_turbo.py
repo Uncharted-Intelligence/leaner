@@ -19,8 +19,10 @@ client actually depends on, and nothing about Lean:
   it exit mid-batch, which is what a pool that has lost every worker does. A
   `cmd` containing `SLOW` is answered after a second, the time a long check
   takes, and nothing else is read meanwhile; one containing `HOLD` is answered
-  only when a cancel names it (`canceled`), or when stdin closes. A cancel for
-  an id it has not read is ignored, as the engine ignores it.
+  only when a cancel names it (`canceled`), or when stdin closes; one containing
+  `STUCK` likewise, except that a closed stdin leaves it running for a minute, as
+  the engine finishes the checks it has. A cancel for an id it has not read is
+  ignored, as the engine ignores it.
 
 It also refuses bad arguments with exit 2, like the real binary. With
 `FAKE_LEANER_STARTUP_S` set, batch, pool and tactic modes wait that many seconds
@@ -158,7 +160,7 @@ def run_batch(stream: bool = False, kernel: bool = False) -> None:
         # its position, as the engine names it.
         cmd = json.dumps(req.get("value", "")) if kernel else str(req.get("cmd", ""))
         rid = str(req.get("id", f"req-{n}" if kernel else "?"))
-        if stream and "HOLD" in cmd:
+        if stream and ("HOLD" in cmd or "STUCK" in cmd):
             held[rid] = req
             continue
         if stream and "SLOW" in cmd:
@@ -188,6 +190,9 @@ def run_batch(stream: bool = False, kernel: bool = False) -> None:
             print(json.dumps(row), flush=True)
         else:
             out.append(row)
+    if any("STUCK" in str(req.get("cmd", "")) for req in held.values()):
+        # A check that goes on after stdin closes, as the engine finishes the checks it has: until a cancel stops it.
+        time.sleep(60)
     for rid in held:
         print(json.dumps({"id": rid, "ok": False, "canceled": False, "errors": ["never canceled"], "ms": 1}),
               flush=True)

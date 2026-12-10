@@ -395,6 +395,12 @@ class AsyncTacticServer:
                 raise LeanerError("tactic server is closed")
             await self._hard_restart_unlocked()
 
+    async def _stop(self) -> None:
+        """End the process, if any, and leave the server able to start another: for a pool whose start failed."""
+        async with self._lock:
+            if not self._closed:
+                await self._discard_unlocked()
+
     async def _forget_states(self) -> None:
         """Drop every state the process holds (the engine's `reset`, which never hands an id out again), for a
         session that ends: a search drops its own states, and a session kept them for the process's life (B662).
@@ -1057,8 +1063,10 @@ class AsyncTacticServerPool:
             try:
                 await asyncio.gather(*(s.start() for s in self._servers))
             except BaseException:
+                # The processes that did start are ended, and the servers stay usable: closed for good, they made
+                # every later search fail with "tactic server is closed" in a pool that was not (B666).
                 await asyncio.gather(
-                    *(s.close() for s in self._servers), return_exceptions=True
+                    *(s._stop() for s in self._servers), return_exceptions=True
                 )
                 raise
             self._started = True

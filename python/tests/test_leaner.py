@@ -295,9 +295,82 @@ def test_a_batch_read_again_after_a_later_one_gives_every_verdict(fake: Path) ->
         assert next(held).id == "e"
         rc.close()
         assert rc.check([("g", "theorem g : 1 = 1 := rfl")])[0].ok
-        with pytest.raises(LeanerError, match="lost.*'f'"):
-            next(held)
+        # Its own process's answer, which `close` cancelled (B666), not the next process's.
+        assert [(v.id, v.canceled) for v in held] == [("f", True)]
         assert rc.check([("h", "theorem h : 1 = 1 := rfl")])[0].ok
+
+
+def test_closing_a_resident_checker_cancels_the_check_under_way(fake: Path) -> None:
+    """`close` from another thread during a check closed the engine's stdin and waited 30 s for the check to end,
+    then killed the engine, and the check raised that Leaner had broken its one-result-per-request guarantee (B666).
+    It cancels the batch first: the engine stops at once, and the check gets a cancelled verdict."""
+    import time
+
+    rc = resident(fake)
+    verdicts: list[Any] = []
+    failures: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            verdicts.extend(rc.check([("x", "STUCK")]))
+        except BaseException as exc:  # noqa: BLE001
+            failures.append(exc)
+
+    consumer = threading.Thread(target=run, daemon=True)
+    consumer.start()
+    time.sleep(0.5)
+    t0 = time.monotonic()
+    rc.close()
+    took = time.monotonic() - t0
+    consumer.join(timeout=60)
+    assert took < 10, f"close waited {took:.0f} s for the check"
+    assert not failures, failures
+    assert [(v.id, v.canceled) for v in verdicts] == [("x", True)]
+
+
+def test_a_tuple_request_may_carry_its_target_and_statement(fake: Path) -> None:
+    """An `(id, cmd)` pair carries no target or statement, so Leaner refuses it whatever its proof ("missing trusted
+    target"), and no longer form of tuple was accepted (B666). `(id, cmd, target, statement)` is."""
+    verdict = resident(fake).check([("a", "theorem t : True := trivial", "t", "True")])[0]
+    assert verdict.ok
+
+
+def test_a_lease_is_refused_after_its_block(fake: Path) -> None:
+    """A sync lease handed out the server itself, which kept working after the `with` block while the pool put
+    searches on it: LeanerLeaseError was never raised (B666)."""
+    with TacticServerPool(size=1, binary=fake, launcher=(sys.executable,), use_lake_env=False) as pool:
+        with pool.lease() as server:
+            assert server.init("theorem t : True := by").n_goals == 1
+        with pytest.raises(LeanerLeaseError):
+            server.init("theorem u : True := by")
+        with pool.search() as s:
+            assert s.init("theorem v : True := by").n_goals == 1
+
+
+def test_an_async_pool_whose_first_start_was_cancelled_starts_again(fake: Path) -> None:
+    """An AsyncTacticServerPool whose first `start` was cancelled closed its servers for good but not itself: every
+    later search failed with "tactic server is closed" (B666). Its servers' processes are ended, and it starts
+    again."""
+
+    class SlowStart(SubprocessJsonlTransport):
+        async def start(self) -> None:
+            await asyncio.sleep(0.3)
+            await super().start()
+
+    def factory(server_id: int) -> SubprocessJsonlTransport:
+        return SlowStart((sys.executable, str(fake), "--mode", "tactic"), env=dict(os.environ))
+
+    async def go() -> None:
+        pool = AsyncTacticServerPool(size=2, transport_factory=factory)
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(pool.start(), timeout=0.1)
+        try:
+            async with pool.search() as s:
+                assert (await s.init("theorem t : True := by")).n_goals == 1
+        finally:
+            await pool.close()
+
+    asyncio.run(go())
 
 
 def test_a_cancel_before_the_batch_is_written_still_cancels(fake: Path) -> None:
