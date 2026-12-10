@@ -193,7 +193,7 @@ class LeanToolbox:
             ["--mode", "encode", "--imports", self.imports], self._names_payload(names)
         )
         rows = []
-        for line in out.splitlines():
+        for line in out.split("\n"):  # not `splitlines` (B656, `BatchChecker._run`)
             line = line.strip()
             if line:
                 rows.append(json.loads(line))
@@ -209,7 +209,7 @@ class LeanToolbox:
             ["--mode", "replay", "--imports", self.imports, "--export-terms", str(directory)]
         )
         results = []
-        for line in out.splitlines():
+        for line in out.split("\n"):  # not `splitlines` (B656, `BatchChecker._run`)
             if not line.strip():
                 continue
             d = json.loads(line)
@@ -243,7 +243,7 @@ class LeanToolbox:
             args.append("--quiet")
         out = self._run(args, allow_nonzero=True)
         verdicts = []
-        for line in out.splitlines():
+        for line in out.split("\n"):  # not `splitlines` (B656, `BatchChecker._run`)
             if not line.strip():
                 continue
             d = json.loads(line)
@@ -315,7 +315,7 @@ class LeanToolbox:
         out = self._run(args, payload, allow_nonzero=True)
         results = [
             CheckResult.from_json(json.loads(line))
-            for line in out.splitlines() if line.strip()
+            for line in out.split("\n") if line.strip()
         ]
         self._finished("the regular validator", len(results), 1 if file is not None else len(rows))
         return results

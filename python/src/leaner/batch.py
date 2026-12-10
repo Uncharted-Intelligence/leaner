@@ -189,7 +189,9 @@ class BatchChecker:
             reason = detail[0] if detail else " ".join(command)
             raise LeanerUsageError(f"Leaner refused these arguments: {reason}")
         rows: list[dict[str, Any]] = []
-        for line in (proc.stdout or "").splitlines():
+        # Lines end at "\n" only: Lean writes U+2028, U+2029 and U+0085 raw inside its JSON strings, where
+        # `str.splitlines` would break them too (B656).
+        for line in (proc.stdout or "").split("\n"):
             line = line.strip()
             if not line:
                 continue

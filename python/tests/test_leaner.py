@@ -24,6 +24,7 @@ import pytest
 from leaner import (
     BatchChecker,
     BatchOptions,
+    CheckRequest,
     LeanerError,
     LeanerLeaseError,
     LeanerProtocolError,
@@ -67,6 +68,33 @@ def server(fake: Path, **kw) -> TacticServer:
     return TacticServer(
         binary=fake, launcher=(sys.executable,), use_lake_env=False, **kw
     )
+
+
+#: An engine that names a declaration with the separators `str.splitlines` also breaks lines at, written raw inside
+#: its JSON strings, as Lean writes them.
+SEPARATORS_ENGINE = """
+import json, sys
+for line in sys.stdin.read().split("\\n"):
+    if line.strip():
+        row = {"id": json.loads(line)["id"], "ok": True, "errors": [], "axioms": [],
+               "decls": ["\u00aba\u2028b\u2029c\u0085d\u00bb"]}
+        sys.stdout.buffer.write((json.dumps(row, ensure_ascii=False) + "\\n").encode("utf-8"))
+print("[lean-regular-turbo] 2 validated, 0 rejected in 0 ms (0 checks/s)", file=sys.stderr)
+"""
+SEPARATED_NAME = "\u00aba\u2028b\u2029c\u0085d\u00bb"
+
+
+def test_a_verdict_with_a_line_separator_in_a_string_is_read(tmp_path: Path) -> None:
+    """Lean writes U+2028, U+2029 and U+0085 raw inside its JSON strings, where `str.splitlines` also breaks lines: a
+    theorem so named, or an error quoting such a string, lost the whole batch to 'non-JSON line' (B656)."""
+    engine = tmp_path / "engine"
+    engine.write_text(SEPARATORS_ENGINE, encoding="utf-8")
+    requests = [CheckRequest(i, f"theorem {i} : True := trivial", target=i, statement="True") for i in ("a", "b")]
+    results = BatchChecker(binary=engine, launcher=(sys.executable,), use_lake_env=False).check(requests)
+    assert [(r.id, list(r.decls)) for r in results] == [("a", [SEPARATED_NAME]), ("b", [SEPARATED_NAME])]
+    from leaner import LeanToolbox
+    results = LeanToolbox(binary=engine, launcher=(sys.executable,), use_lake_env=False).validate_source(requests)
+    assert [(r.id, list(r.decls)) for r in results] == [("a", [SEPARATED_NAME]), ("b", [SEPARATED_NAME])]
 
 
 # ---------------------------------------------------------------- resident --
