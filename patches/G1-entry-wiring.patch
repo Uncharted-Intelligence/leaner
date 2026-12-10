@@ -151,6 +151,22 @@ index 192d972..76fd3b1 100644
    | .watchdog =>
      return ← Server.Watchdog.watchdogMain opts.forwardedArgs.toList
    | .worker =>
+diff --git a/src/cmake/Modules/GetGitRevisionDescription.cmake.in b/src/cmake/Modules/GetGitRevisionDescription.cmake.in
+index b2e52bd..4611f11 100644
+--- a/src/cmake/Modules/GetGitRevisionDescription.cmake.in
++++ b/src/cmake/Modules/GetGitRevisionDescription.cmake.in
+@@ -37,8 +37,9 @@ if(HEAD_CONTENTS MATCHES "ref")
+     endif()
+   endif()
+ else()
+-  # detached HEAD
+-  configure_file("@GIT_DIR@/HEAD" "@GIT_DATA@/head-ref" COPYONLY)
++  # detached HEAD: the commit is in the HEAD file read above, which in a git worktree is the worktree's own; the
++  # common git directory's HEAD is the main checkout's (Leaner: B672)
++  configure_file("@HEAD_FILE@" "@GIT_DATA@/head-ref" COPYONLY)
+ endif()
+ 
+ if(NOT HEAD_HASH)
 diff --git a/src/initialize/init.cpp b/src/initialize/init.cpp
 index 3e6e015..bf32f06 100644
 --- a/src/initialize/init.cpp

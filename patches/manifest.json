@@ -200,7 +200,8 @@
         "src/Lean/Shell.lean",
         "src/library/CMakeLists.txt",
         "src/library/init_module.cpp",
-        "src/runtime/CMakeLists.txt"
+        "src/runtime/CMakeLists.txt",
+        "src/cmake/Modules/GetGitRevisionDescription.cmake.in"
       ],
       "overrides": [
         {

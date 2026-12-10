@@ -2,11 +2,30 @@
 """Check that a build directory compiled all of Lean's generated C with its current configuration."""
 import argparse
 import hashlib
+import re
+import subprocess
 from pathlib import Path
 
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def built_commit(lean, stage):
+    """The commit an in-tree build (scripts/build.sh: CHECKOUT/compiler/build/release/stage1) gives as its githash, which
+    docs/building.md says is the commit of the tree that was built; None for other builds (build-version.sh's give the
+    upstream tag's) and for a tree that is no git checkout."""
+    compiler = stage.parent.parent.parent
+    if compiler.name != 'compiler' or not (compiler.parent / '.git').exists():
+        return None
+    githash = subprocess.run([str(lean), '--githash'], capture_output=True, text=True, check=True).stdout.strip()
+    # In a git worktree with a detached HEAD, CMake's GetGitRevisionDescription read the main checkout's HEAD file,
+    # so the build named no commit: "ref: refs/heads/main" (B672).
+    assert re.fullmatch(r'[0-9a-f]{40}', githash), f'`lean --githash` gives {githash!r}, which is no commit'
+    kind = subprocess.run(['git', '-C', str(compiler.parent), 'cat-file', '-t', githash],
+                          capture_output=True, text=True).stdout.strip()
+    assert kind == 'commit', f'`lean --githash` gives {githash}, which is no commit of {compiler.parent}'
+    return githash
 
 
 def main():
@@ -34,7 +53,9 @@ def main():
     assert stamp.is_file(), f'{stamp} is missing: the build does not record how it compiled its generated C'
     assert stamp.read_text() == ' '.join(digest(f) for f in configs), \
         f'{stamp} does not hold the hashes of stdlib.make and leanc.sh'
-    print(f'PASS: the {len(objects)} objects of the generated C were compiled with the current configuration')
+    commit = built_commit(lean, stage)
+    print(f'PASS: the {len(objects)} objects of the generated C were compiled with the current configuration'
+          + (f'; the build names its commit {commit[:12]}' if commit else ''))
 
 
 if __name__ == '__main__':
