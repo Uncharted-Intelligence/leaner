@@ -318,6 +318,9 @@ structure Config where
   meanBlockMs : Nat := 30
   /-- A block with this many `have` blocks inside is run by every process, its blocks claimed one by one. -/
   structuralBlocks : Nat := 3
+  /-- Whether Lean's linters run after each command (`--linters`, a whole file without `--strict`): they read the
+  command's info trees (`sharedBlocks`). -/
+  linters : Bool := false
   deriving Inhabited
 
 /-- A block of this session another process may be proving: what adds its theorem, or proves it here. -/
@@ -1138,6 +1141,16 @@ def goalLevels (mvarId : MVarId) : TermElabM (Array Name) := do
     found := collectLevelParams found (← instantiateMVars d.type)
   return found.params
 
+/-- The blocks of `code` that other processes may prove: none where the linters run on info trees. A block another
+process proves leaves no info tree here, and the linters, which read the command's, miss what is in it, such as a
+`simp` argument it does not use or a variable it never refers to. A missed warning can change the verdict, as an error
+under `warningAsError` or in what `#guard_msgs` compares, and under `--linters` `lean` refused proofs that were
+accepted with helpers (B647). Where info trees are not kept, as in a check without `--linters`, no linter sees any
+block; nor do they run on a whole file under `--strict`, which keeps them. -/
+def sharedBlocks (code : Syntax) : TermElabM (Array String.Pos.Raw) := do
+  if (← configRef.get).linters && (← getInfoState).enabled then return #[]
+  return haveBlocks code
+
 /-- Opens a session for the blocks under `code`, the tactic block of the goal `mainMVar?`. -/
 def startSession (level : Nat) (code : Syntax) (mainMVar? : Option MVarId) : TermElabM Unit := do
   let id ← sessionCount.modifyGet fun n => (n + 1, n + 1)
@@ -1146,7 +1159,7 @@ def startSession (level : Nat) (code : Syntax) (mainMVar? : Option MVarId) : Ter
     parentPidRef.set pid
     if (← workerTokenRef.get).1 != pid then workerTokenRef.set (pid, (← IO.monoNanosNow).toUInt64)
     if (← configRef.get).helpers > 0 then claimsReset (id % 4).toUInt32
-  let blocks := haveBlocks code
+  let blocks ← sharedBlocks code
   let levels ← match mainMVar? with | some m => goalLevels m | none => pure #[]
   note s!"session {id}: {blocks.size} have blocks"
   sessionsRef.modify ({ id, parentPid := ← parentPidRef.get, token := (← workerTokenRef.get).2, level,
@@ -1248,21 +1261,22 @@ was; tactic snapshots would drain them per tactic, in an order the join cannot e
 leaves no snapshots for the next one's reuse. -/
 def runMain (code : Syntax) (mvarId : MVarId) (core : MVarId → TermElabM Unit) : TermElabM Unit := do
   let cfg ← configRef.get
-  let parallel := cfg.helpers > 0 && (haveBlocks code).size ≥ cfg.minBlocks
+  let parallel := cfg.helpers > 0 && (← sharedBlocks code).size ≥ cfg.minBlocks
   withoutTacticIncrementality parallel (runSession 0 code (core mvarId) (some mvarId))
 
 def hook (mvarId : MVarId) (code : Syntax) (kind : TacticMVarKind) (report : Bool)
     (core : MVarId → TermElabM Unit) : TermElabM Unit := do
   if (← depthRef.get) == 0 then runMain code mvarId core else runNested code mvarId kind report core
 
-/-- Installs parallel blocks with up to `helpers` helper processes per candidate, their files under `dir`. -/
-def install (helpers : Nat) (dir : System.FilePath) : IO Unit := do
+/-- Installs parallel blocks with up to `helpers` helper processes per candidate, their files under `dir`; `linters`
+says whether Lean's linters run after each command. -/
+def install (helpers : Nat) (dir : System.FilePath) (linters := false) : IO Unit := do
   -- `LEANER_BLOCK_FORK_AFTER_MS` and `LEANER_BLOCK_MIN` override the thresholds, for tests.
   let forkAfterMs := ((← IO.getEnv "LEANER_BLOCK_FORK_AFTER_MS").bind String.toNat?).getD 150
   let meanBlockMs := ((← IO.getEnv "LEANER_BLOCK_MEAN_MS").bind String.toNat?).getD 30
   let minBlocks := ((← IO.getEnv "LEANER_BLOCK_MIN").bind String.toNat?).getD 4
   let structuralBlocks := ((← IO.getEnv "LEANER_BLOCK_STRUCTURAL").bind String.toNat?).getD 3
-  configRef.set { helpers, dir, forkAfterMs, minBlocks, structuralBlocks, meanBlockMs }
+  configRef.set { helpers, dir, forkAfterMs, minBlocks, structuralBlocks, meanBlockMs, linters }
   if helpers > 0 then
     IO.FS.createDirAll dir
     -- What a process that died left there would be taken for the report of a block with its name.

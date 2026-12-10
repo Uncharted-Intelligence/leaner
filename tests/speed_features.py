@@ -3227,6 +3227,45 @@ class SpeedFeatures(unittest.TestCase):
                             self.assertIn("rolled back with its branch", trace)
                     self.assertEqual((helped["ok"], helped["errors"]), (plain["ok"], plain["errors"]))
 
+    def test_block_helpers_leave_the_linters_what_is_in_every_block(self):
+        # A block a helper proves leaves no info tree in the parent, where the linters read the command's, so `simp`'s
+        # unused-argument linter missed the block's `simp [Nat.mul_comm]`. Under `--linters` with
+        # `set_option warningAsError true`, `lean` refuses the proof for that warning, and so does the pool, but with
+        # one helper forked at once the proof was accepted; and so it was in a `#guard_msgs` that expects no message,
+        # which `lean` fails (B647). Where the linters read info trees no block is proved apart; without `--linters`,
+        # where none are kept, and in a whole file under `--strict`, which keeps them but runs no linters, the blocks
+        # are still shared.
+        nap = 'open Lean Elab Tactic in\nelab "nap " n:num : tactic => IO.sleep n.getNat.toUInt32\n'
+
+        def case(prefix):
+            return (nap + prefix + "theorem proof : True := by\n"
+                    "  have _h0 : True := by\n    nap 100\n    trivial\n"
+                    "  have _h1 : (2 : Nat) + 0 = 2 := by\n    nap 300\n    simp [Nat.mul_comm]\n"
+                    "  have _h2 : True := by trivial\n  have _h3 : True := by trivial\n  trivial")
+
+        eager = dict(LEANER_BLOCK_MIN="1", LEANER_BLOCK_MEAN_MS="0")
+        for name, prefix in (("warningAsError", "set_option warningAsError true\n"), ("#guard_msgs", "#guard_msgs in\n")):
+            plain = batch([request(name, case(prefix))], "--mode", "pool", "--jobs", "1", "--linters")[0]
+            self.assertFalse(plain["ok"], name)
+            for fork_after in ("50", "0"):
+                with self.subTest(case=name, fork_after=fork_after):
+                    helped = batch([request(name, case(prefix))], "--mode", "pool", "--jobs", "1", "--linters",
+                                   "--block-helpers", "1", env=dict(eager, LEANER_BLOCK_FORK_AFTER_MS=fork_after))[0]
+                    self.assertEqual((helped["ok"], helped["errors"]), (plain["ok"], plain["errors"]))
+        strict_file = ("theorem t : True := by\n" +
+                       "".join(f"  have _h{i} : {i} + 0 = {i} := by\n    simp\n" for i in range(5)) + "  trivial\n")
+        for flags, row in (((), request("shared", case(""))), (("--strict", "--files"), dict(id="file", cmd=strict_file))):
+            with self.subTest(shared=flags), tempfile.TemporaryDirectory(prefix="leaner-batch-") as scratch:
+                p = subprocess.run([LEAN, "-j2", "--turbo", "--imports", "Lean", "--jobs", "1", "--scratch", scratch,
+                                    "--mode", "pool", "--block-helpers", "1", *flags],
+                                   input=json.dumps(row) + "\n", text=True, capture_output=True,
+                                   timeout=60, env=dict(os.environ, LEAN_NUM_THREADS="2", LEANER_PB_TRACE="1",
+                                                        LEANER_BLOCK_FORK_AFTER_MS="0", **eager))
+                got = json.loads(p.stdout.splitlines()[0])
+                self.assertEqual(got["ok"], True, p.stderr)
+                # A file's theorem is elaborated apart, as `lean` elaborates it, and what it prints is a message.
+                self.assertIn("forked helper", p.stderr + "".join(got["warnings"]))
+
     def test_block_helpers_leave_a_proofs_blocks_under_its_kernel_limits(self):
         # `lean` kernel-checks a block's proof as part of the theorem, under its `maxHeartbeats`: the block's proof
         # below, which the header's tactic assigns unchecked, takes the kernel past 200,000 heartbeats, and `lean`

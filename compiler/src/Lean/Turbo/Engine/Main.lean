@@ -1223,7 +1223,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     { sharedInstances := cfg.sharedInstances, candidateSnapshots := cfg.candidateSnapshots, stopAtFirstError := cfg.stopAtFirstError, headerCache := cfg.headerCache, scopeHeaders := cfg.scopeHeaders, headerPrefixes := cfg.headerPrefixes,
       -- A whole file is elaborated as `lean` elaborates it, its linters included (see `asLean` below).
       linters := cfg.linters || cfg.asLean }
-  Lean.Turbo.ParallelBlocks.install cfg.blockHelpers (cfg.scratch ++ "/blocks")
+  Lean.Turbo.ParallelBlocks.install cfg.blockHelpers (cfg.scratch ++ "/blocks") (linters := cfg.linters || cfg.asLean)
   if let some d := cfg.exportDir then
     if cfg.mode != .types && cfg.mode != .consts then IO.FS.createDirAll d
   if let some d := cfg.deltaDir then IO.FS.createDirAll d

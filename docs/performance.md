@@ -104,11 +104,14 @@ helper still ran on its worker's CPU only, and has not been measured since. Help
 one, a proof or a whole file) is elaborated, and are gone when that ends:
 never for a trusted header, nor in the tactic server. Only a single-threaded
 worker forks them, so not under `--mt-workers`, nor for a whole file without
-`--strict`, which runs multi-threaded as in `lean`. A message can name an
-anonymous metavariable by a number other than `lean`'s (`?m.18` for `?m.14`):
-the number counts the metavariables made before it in the process that proved
-the block, and a block that another process proved, or that was proved again
-where the blocks join, follows other work than in `lean`.
+`--strict`, which runs multi-threaded as in `lean`. Nor are they forked under
+`--linters`: the linters read a command's info trees, and a block a helper
+proves leaves none in its worker, so their warnings about what is in it, which
+`warningAsError` makes errors and `#guard_msgs` compares, would be missed.
+A message can name an anonymous metavariable by a number other than `lean`'s
+(`?m.18` for `?m.14`): the number counts the metavariables made before it in the
+process that proved the block, and a block that another process proved, or that
+was proved again where the blocks join, follows other work than in `lean`.
 
 ## Repeated work
 
