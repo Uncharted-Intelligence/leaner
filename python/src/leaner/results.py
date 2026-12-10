@@ -34,7 +34,9 @@ def _as_int(value: Any, default: int = 0) -> int:
 class CheckResult:
     """One verdict from the batch engine (`pool`, `fork`, `inline`).
 
-    `ok` is the whole contract; the rest is diagnosis.
+    `ok` is Lean's verdict, which a proof that uses `sorry` passes too (with `used_sorry`):
+    `is_complete` is the single boolean for a finished proof, as the module's docstring says. The
+    rest is diagnosis.
     """
 
     id: str
