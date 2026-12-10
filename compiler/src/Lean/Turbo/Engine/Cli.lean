@@ -234,7 +234,14 @@ def saveHeaderSnapshot (imports : String) (file : String) (multiFile := false) :
   -- The frontend's import ran under `withImporting`, which clears the initializer-execution flag
   -- on exit; the caller may go on to load the snapshot, which runs the imported `[init]`s.
   unsafe enableInitializersExecution
-  unless multiFile do Lean.Elab.packIncrSnapshot parts file
+  unless multiFile do
+    try Lean.Elab.packIncrSnapshot parts file
+    catch e =>
+      -- Only the pack reads the snapshot and its stamps: a pack that fails, on a full disk for one, removes them
+      -- rather than leave them beside `file` (B644).
+      for f in [parts, parts.addExtension "deps"] do
+        try IO.FS.removeFile f catch _ => pure ()
+      throw e
 
 /-- A source file names its own imports, but the environment is already built and cannot absorb
 another one. So the file's header, as Lean's own parser reads it (`module`, `prelude` and the

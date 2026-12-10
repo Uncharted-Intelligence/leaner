@@ -1181,7 +1181,7 @@ index 4986a2e..2708828 100644
    let tokens := Module.updateTokens (getTokenTable dummyEnv)
    let s   := p.run inputCtx { env := dummyEnv, options := {} } tokens (mkParserState inputCtx.inputString)
 diff --git a/src/library/module.cpp b/src/library/module.cpp
-index 402e522..17b4c8b 100644
+index 402e522..63966cc 100644
 --- a/src/library/module.cpp
 +++ b/src/library/module.cpp
 @@ -5,9 +5,12 @@ Released under Apache 2.0 license as described in the file LICENSE.
@@ -1474,7 +1474,7 @@ index 402e522..17b4c8b 100644
      if (is_mmap) {
  #if defined(__has_feature)
  #if __has_feature(address_sanitizer)
-@@ -645,4 +748,191 @@ extern "C" LEAN_EXPORT obj_res lean_compacted_region_free(obj_arg region, object
+@@ -645,4 +748,209 @@ extern "C" LEAN_EXPORT obj_res lean_compacted_region_free(obj_arg region, object
      return lean_io_result_mk_ok(lean_box(0));
  }
  
@@ -1598,6 +1598,11 @@ index 402e522..17b4c8b 100644
 +        const size_t header_size = sizeof(olean_header) + sizeof(size_t);
 +        size_t map_size = (header_size + data_total + 0xffff) & ~size_t(0xffff);
 +        char * arena = reserve_image_arena(hash_str(image_fn.size(), reinterpret_cast<unsigned char const *>(image_fn.data()), 11), map_size);
++        // Unmapped on every way out, a failure to read a part or to write the image included (B644).
++        struct arena_guard {
++            char * p; size_t n;
++            ~arena_guard() { munmap(p, n); }
++        } unmap_arena{arena, map_size};
 +        char * data = arena + header_size;
 +        std::vector<region_view> all_views;
 +        for (auto & g : groups) {
@@ -1632,6 +1637,14 @@ index 402e522..17b4c8b 100644
 +        std::string tmp_fn = image_fn + ".tmp." + std::to_string(getpid());
 +        {
 +            std::ofstream out(tmp_fn, std::ios_base::binary);
++            // The reason goes into the message (B644): a full disk, a missing or read-only directory and a file size
++            // limit otherwise all read "failed to write the image file". `errno` is the open's here, and after it the
++            // first failed write's or the close's.
++            if (!out.is_open()) {
++                int err = errno;
++                throw exception((sstream() << "failed to create the image file: " << strerror(err)).str());
++            }
++            errno = 0;
 +            olean_header header = {};
 +            header.version = 3;
 +            header.base_addr = reinterpret_cast<size_t>(arena);
@@ -1646,13 +1659,18 @@ index 402e522..17b4c8b 100644
 +            write_lib_table(out, used);
 +            out.close();
 +            if (out.fail()) {
++                int err = errno;
 +                std::remove(tmp_fn.c_str());
++                if (err != 0)
++                    throw exception((sstream() << "failed to write the image file: " << strerror(err)).str());
 +                throw exception("failed to write the image file");
 +            }
 +        }
-+        munmap(arena, map_size);
-+        if (std::rename(tmp_fn.c_str(), image_fn.c_str()) != 0)
-+            throw exception((sstream() << "failed to rename '" << tmp_fn << "': " << strerror(errno)).str());
++        if (std::rename(tmp_fn.c_str(), image_fn.c_str()) != 0) {
++            int err = errno;
++            std::remove(tmp_fn.c_str());
++            throw exception((sstream() << "failed to rename '" << tmp_fn << "': " << strerror(err)).str());
++        }
 +        return io_result_mk_ok(box(0));
 +    } catch (exception & ex) {
 +        return io_result_mk_error((sstream() << "failed to pack '" << image_fn << "': " << ex.what()).str());

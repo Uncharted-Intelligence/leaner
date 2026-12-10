@@ -4513,6 +4513,30 @@ class SpeedFeatures(unittest.TestCase):
             stale = self.failed_batch("--imports", "Lean", "--mode", "pool", "--snapshot", parts)
             self.assertIn("changed since the snapshot was saved", stale)
 
+    def test_a_snapshot_that_cannot_be_written_says_why_and_leaves_no_files(self):
+        # Writing a snapshot image failed with "failed to write the image file" and no reason, whether the disk was full,
+        # the directory missing or a file-size limit reached, and left the snapshot the image is packed from (and its
+        # stamps) beside it. Under a file-size limit between the two (Init's snapshot is about 28 MB, its image about
+        # 410 MB), the snapshot is written and the image is not: the error must name the reason, and nothing may be
+        # left in the directory (B644).
+        import resource
+
+        def limit():
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (64 << 20, 64 << 20))
+
+        with tempfile.TemporaryDirectory(prefix="leaner-snapshot-") as directory:
+            snap = os.path.join(directory, "init.snap")
+            p = subprocess.run([LEAN, "-j2", "--turbo", "--imports", "Init", "--mode", "pool", "--jobs", "1",
+                                "--spares", "0", "--save-snapshot", snap], input="", text=True, capture_output=True,
+                               timeout=120, env=dict(os.environ, LEAN_NUM_THREADS="2"), preexec_fn=limit)
+            self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertIn("failed to write the image file: File too large", p.stderr)
+            self.assertEqual(os.listdir(directory), [], p.stderr)
+            # Without the limit, the same directory takes the image.
+            self.assertEqual(batch([], "--imports", "Init", "--mode", "pool", "--save-snapshot", snap), [])
+            self.assertEqual(sorted(os.listdir(directory)), ["init.snap", "init.snap.deps"])
+
     def test_a_streaming_pool_ends_when_its_last_worker_is_gone(self):
         # With its input still open such a pool went on reading requests, and nothing answered them: a client
         # waited for ever. It ends instead, and a client that sees a pool end starts another.

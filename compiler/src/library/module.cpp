@@ -868,6 +868,11 @@ extern "C" LEAN_EXPORT object * lean_pack_snapshot_image(b_obj_arg oimage, b_obj
         const size_t header_size = sizeof(olean_header) + sizeof(size_t);
         size_t map_size = (header_size + data_total + 0xffff) & ~size_t(0xffff);
         char * arena = reserve_image_arena(hash_str(image_fn.size(), reinterpret_cast<unsigned char const *>(image_fn.data()), 11), map_size);
+        // Unmapped on every way out, a failure to read a part or to write the image included (B644).
+        struct arena_guard {
+            char * p; size_t n;
+            ~arena_guard() { munmap(p, n); }
+        } unmap_arena{arena, map_size};
         char * data = arena + header_size;
         std::vector<region_view> all_views;
         for (auto & g : groups) {
@@ -902,6 +907,14 @@ extern "C" LEAN_EXPORT object * lean_pack_snapshot_image(b_obj_arg oimage, b_obj
         std::string tmp_fn = image_fn + ".tmp." + std::to_string(getpid());
         {
             std::ofstream out(tmp_fn, std::ios_base::binary);
+            // The reason goes into the message (B644): a full disk, a missing or read-only directory and a file size
+            // limit otherwise all read "failed to write the image file". `errno` is the open's here, and after it the
+            // first failed write's or the close's.
+            if (!out.is_open()) {
+                int err = errno;
+                throw exception((sstream() << "failed to create the image file: " << strerror(err)).str());
+            }
+            errno = 0;
             olean_header header = {};
             header.version = 3;
             header.base_addr = reinterpret_cast<size_t>(arena);
@@ -916,13 +929,18 @@ extern "C" LEAN_EXPORT object * lean_pack_snapshot_image(b_obj_arg oimage, b_obj
             write_lib_table(out, used);
             out.close();
             if (out.fail()) {
+                int err = errno;
                 std::remove(tmp_fn.c_str());
+                if (err != 0)
+                    throw exception((sstream() << "failed to write the image file: " << strerror(err)).str());
                 throw exception("failed to write the image file");
             }
         }
-        munmap(arena, map_size);
-        if (std::rename(tmp_fn.c_str(), image_fn.c_str()) != 0)
-            throw exception((sstream() << "failed to rename '" << tmp_fn << "': " << strerror(errno)).str());
+        if (std::rename(tmp_fn.c_str(), image_fn.c_str()) != 0) {
+            int err = errno;
+            std::remove(tmp_fn.c_str());
+            throw exception((sstream() << "failed to rename '" << tmp_fn << "': " << strerror(err)).str());
+        }
         return io_result_mk_ok(box(0));
     } catch (exception & ex) {
         return io_result_mk_error((sstream() << "failed to pack '" << image_fn << "': " << ex.what()).str());
