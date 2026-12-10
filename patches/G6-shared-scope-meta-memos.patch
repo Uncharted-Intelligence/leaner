@@ -1231,7 +1231,7 @@ index 830ee45..9bb2474 100644
  /--
  As with `getUnfoldableConst?` but return `none` instead of failing if the constant is not found.
 diff --git a/src/Lean/Meta/SynthInstance.lean b/src/Lean/Meta/SynthInstance.lean
-index 6a03f99..66c45f5 100644
+index 6a03f99..5f9804b 100644
 --- a/src/Lean/Meta/SynthInstance.lean
 +++ b/src/Lean/Meta/SynthInstance.lean
 @@ -4,15 +4,22 @@ Released under Apache 2.0 license as described in the file LICENSE.
@@ -2365,7 +2365,7 @@ index 6a03f99..66c45f5 100644
    let some abstResult := abstResult? | return none
    if abstResult.numMVars == 0 && abstResult.paramNames.isEmpty then
      /-
-@@ -937,29 +1764,631 @@ private def applyCachedAbstractResult? (type : Expr) (abstResult? : Option Abstr
+@@ -937,29 +1764,641 @@ private def applyCachedAbstractResult? (type : Expr) (abstResult? : Option Abstr
      the `check` at `applyAbstractResult?`.
      This is an optimization.
      -/
@@ -2821,9 +2821,16 @@ index 6a03f99..66c45f5 100644
 +  { key with type := mkApp3 (mkConst `_noInstance) (mkRawNatLit memo.toNat) key.type (mkRawNatLit shape.toNat) }
 +
 +/-- The cache value under `noInstanceKey`: the failure, under the declarations `decls` (`memoDecls?`), and its
-+cost, which a run that the failure answers is charged (`chargeFor`), as Lean would search for it again. -/
-+private def failureValue (cost : SharedCost) (decls : Expr) : AbstractMVarsResult :=
-+  { paramNames := #[], mvars := cost.members.map mkRawNatLit, expr := mkApp (mkConst `_noInstance) decls }
++cost, which a run that the failure answers is charged (`chargeFor`), as Lean would search for it again; and whether the
++search that found it was depth-free (`depthReadValue`). -/
++private def failureValue (cost : SharedCost) (depthFree : Bool) (decls : Expr) : AbstractMVarsResult :=
++  { paramNames := if depthFree then #[] else #[`_depthRead], mvars := cost.members.map mkRawNatLit,
++    expr := mkApp (mkConst `_noInstance) decls }
++
++/-- Whether the search that found a failure the run remembers (`failureValue`) was not depth-free: a search that
++takes the failure then depends on its depth as that search did, though it poses no `synthPending` problem (B704). -/
++private def depthReadValue (r : AbstractMVarsResult) : Bool :=
++  !r.paramNames.isEmpty
 +
 +/-- The cost a `failureValue` keeps; `none` for any other value. -/
 +private def failureCost? (r : AbstractMVarsResult) : Option SharedCost := do
@@ -2867,12 +2874,15 @@ index 6a03f99..66c45f5 100644
 +    { localInsts := ← getLocalInstances, type, synthPendingDepth := (← read).synthPendingDepth }
 +  if let some value ← findMemo? (noInstanceKey memo shape cacheKey) then
 +    let some cost := failureCost? value | return none
++    -- As for a failure from the scope (`noteDepthRead`): a failure found under a depth limit makes this search, and
++    -- the step that takes it (`noteReads`), depend on the depth too (B704).
++    if depthReadValue value then SynthInstance.synthPendingCountRef.modify (· + 1)
 +    return some (cost, ← chargeFor (some ss) cost)
 +  if sharedOutcomesEnabled then return none
 +  let some slot ← sharedSlot? cacheKey maxResultSize (subgoalFailure := true) | return none
 +  let some a ← slot.findStored? | return none
 +  unless a.result?.isNone do return none
-+  rememberMemo (noInstanceKey memo shape cacheKey) (failureValue a.cost)
++  rememberMemo (noInstanceKey memo shape cacheKey) (failureValue a.cost a.depthFree)
 +  noteDepthRead a
 +  return some (a.cost, ← chargeFor (some ss) a.cost)
 +
@@ -2975,7 +2985,7 @@ index 6a03f99..66c45f5 100644
 +    let cost := costs.getD type {}
 +    -- Kept with what its search cost, which a run that the failure answers is charged (`failureValue`).
 +    unless cost.members.isEmpty do
-+      modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert key (some (failureValue cost decls)) }
++      modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert key (some (failureValue cost depthFree decls)) }
 +    -- Only depth-free failures are kept (`SharedSlot.insert`).
 +    if sharedOutcomesEnabled || !depthFree then continue
 +    if let some slot ← sharedSlot? cacheKey maxResultSize (subgoalFailure := true) then slot.store none depthFree cost
@@ -3013,7 +3023,7 @@ index 6a03f99..66c45f5 100644
    let opts ← getOptions
    let maxResultSize := maxResultSize?.getD (synthInstance.maxSize.get opts)
    withTraceNode `Meta.synthInstance
-@@ -974,12 +2403,62 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
+@@ -974,12 +2413,62 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
      match (← get).cache.synthInstance.find? cacheKey with
      | some abstResult? =>
        trace[Meta.synthInstance.cache] "cached: {type}"
@@ -3078,7 +3088,7 @@ index 6a03f99..66c45f5 100644
          match kind with
          | .noMVars =>
            /-
-@@ -1001,14 +2480,48 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
+@@ -1001,14 +2490,48 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
            **Note**: We should remove `preprocessOutParam` from the following line as soon as
            Mathlib refactors `OrderDual`.
            -/
@@ -3130,7 +3140,7 @@ index 6a03f99..66c45f5 100644
  def synthInstance? (type : Expr) (maxResultSize? : Option Nat := none) : MetaM (Option Expr) := do profileitM Exception "typeclass inference" (← getOptions) (decl := type.getAppFn.constName?.getD .anonymous) do
    synthInstanceCore? type maxResultSize?
  
-@@ -1035,6 +2548,7 @@ def synthInstance (type : Expr) (maxResultSize? : Option Nat := none) : MetaM Ex
+@@ -1035,6 +2558,7 @@ def synthInstance (type : Expr) (maxResultSize? : Option Nat := none) : MetaM Ex
  set_option compiler.ignoreBorrowAnnotation true in
  @[export lean_synth_pending]
  private def synthPendingImp (mvarId : MVarId) : MetaM Bool := withIncRecDepth <| mvarId.withContext do
@@ -3138,7 +3148,7 @@ index 6a03f99..66c45f5 100644
    let mvarDecl ← mvarId.getDecl
    match mvarDecl.kind with
    | .syntheticOpaque => return false
-@@ -1079,5 +2593,6 @@ builtin_initialize
+@@ -1079,5 +2603,6 @@ builtin_initialize
    registerTraceClass `Meta.synthInstance.unusedArgs
    registerTraceClass `Meta.synthInstance.newAnswer
    registerTraceClass `Meta.synthInstance.cache

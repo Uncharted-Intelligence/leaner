@@ -4784,6 +4784,49 @@ class SpeedFeatures(unittest.TestCase):
                 got = {r["id"]: r["ok"] for r in batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "0", env=env)}
                 self.assertEqual(got, want, env)
 
+    def test_a_failure_the_run_remembers_from_a_search_under_a_depth_limit_is_a_depth_read(self):
+        """A subgoal failure that the run remembers from a search that depended on its depth makes a search that takes it
+        depend on the depth too, as one from the scope does. L0 Bool's search poses O1 (depth 1), whose search poses O2
+        and then Neg Nat or Neg Bool (depth 2). At depth 2, `K Bool` fails (its `Foo Nat` would be at depth 3), and
+        the run remembers the failure from O2's search, which the search at depth 2 takes: it found `negLow` or no
+        instance there, and the scope kept that for depth 0, where Lean finds `negK` or `negBoolK` (B704)."""
+        nested = ("class Foo (α : Type) where out : Type\ninstance instFooNat : Foo Nat := ⟨Bool⟩\n"
+                  "class K (β : Type) : Prop\ninstance instK [inst : Foo Nat] : K (no_index (Foo.out Nat)) := ⟨⟩\n"
+                  "class O2 where out : Type\ninstance (priority := low) o2Low : O2 := ⟨Bool⟩\n"
+                  "instance o2K [K Bool] : O2 := ⟨Bool⟩\n"
+                  "class L1a (β : Type) : Prop\ninstance instL1a [inst : O2] : L1a (no_index (O2.out)) := ⟨⟩\n")
+        top = ("class L0 (β : Type) : Prop\ninstance instL0 [inst : O1] : L0 (no_index (O1.out)) := ⟨⟩\n")
+        # (i) Neg Nat at depth 2, posed by unification (`L1b 2`), and then at depth 0 in the same request or the next.
+        neg_nat = (nested + "instance (priority := low) negLow : Neg Nat := ⟨fun _ => 2⟩\n"
+                   "instance negK [K Bool] : Neg Nat := ⟨fun _ => 1⟩\nclass L1b (n : Nat) : Prop\n"
+                   "instance instL1b [inst : Neg Nat] : L1b (no_index (@Neg.neg Nat inst 0)) := ⟨⟩\n"
+                   "class O1 where out : Type\ninstance o1 [L1a Bool] [L1b 2] : O1 := ⟨Bool⟩\n" + top)
+        warm = "  have : L0 Bool := inferInstance\n"
+        neg = lambda v: f"  have h : -(0 : Nat) = {v} := rfl\n"
+        proof = lambda body: f"theorem proof : True := by\n{body}  trivial"
+        # (ii) Neg Bool at depth 2, as a subgoal of O3's search, and then as a subgoal of W's at depth 0.
+        neg_bool = (nested + "instance negBoolK [K Bool] : Neg Bool := ⟨id⟩\n"
+                    "class O3 where out : Type\ninstance (priority := low) o3Low : O3 := ⟨Bool⟩\n"
+                    "instance o3N [Neg Bool] : O3 := ⟨Bool⟩\n"
+                    "class L1c (β : Type) : Prop\ninstance instL1c [inst : O3] : L1c (no_index (O3.out)) := ⟨⟩\n"
+                    "class O1 where out : Type\ninstance o1 [L1a Bool] [L1c Bool] : O1 := ⟨Bool⟩\n" + top +
+                    "class W where val : Nat\ninstance (priority := low) wLow : W := ⟨2⟩\n"
+                    "instance wN [Neg Bool] : W := ⟨1⟩")
+        w = lambda v: f"  have h : W.val = {v} := rfl\n"
+        cases = (
+            (neg_nat, [dict(id="A1", cmd=proof(warm + "  clear this\n" + neg(1)))], {"A1": True}),
+            (neg_nat, [dict(id="A2", cmd=proof(warm + "  clear this\n" + neg(2)))], {"A2": False}),
+            (neg_nat, [dict(id="A", cmd=proof(warm)), dict(id="B1", cmd=proof(neg(1))),
+                       dict(id="B2", cmd=proof(neg(2)))], {"A": True, "B1": True, "B2": False}),
+            (neg_bool, [dict(id="A", cmd=proof(warm)), dict(id="B1", cmd=proof(w(1))),
+                        dict(id="B2", cmd=proof(w(2)))], {"A": True, "B1": True, "B2": False}))
+        for header, rows, want in cases:
+            rows = [dict(r, target="proof", statement="True", header=header) for r in rows]
+            # As Lean's verdicts on each request in a run of its own; one worker checks them in order.
+            for env in (None, {"LEANER_DISABLE_SHARED_OUTCOMES": "1"}):
+                got = {r["id"]: r["ok"] for r in batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "0", env=env)}
+                self.assertEqual(got, want, env)
+
     def test_the_control_mode_does_not_take_a_problems_own_failure_for_a_subgoals(self):
         """With LEANER_DISABLE_SHARED_OUTCOMES, the control that keeps subgoals' failures in the scope's answers, the
         failure of a problem posed on its own does not answer the same problem as a subgoal. Posed on its own,

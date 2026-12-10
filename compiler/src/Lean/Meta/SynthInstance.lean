@@ -2200,9 +2200,16 @@ private def noInstanceKey (memo : UInt64) (shape : UInt64) (key : SynthInstanceC
   { key with type := mkApp3 (mkConst `_noInstance) (mkRawNatLit memo.toNat) key.type (mkRawNatLit shape.toNat) }
 
 /-- The cache value under `noInstanceKey`: the failure, under the declarations `decls` (`memoDecls?`), and its
-cost, which a run that the failure answers is charged (`chargeFor`), as Lean would search for it again. -/
-private def failureValue (cost : SharedCost) (decls : Expr) : AbstractMVarsResult :=
-  { paramNames := #[], mvars := cost.members.map mkRawNatLit, expr := mkApp (mkConst `_noInstance) decls }
+cost, which a run that the failure answers is charged (`chargeFor`), as Lean would search for it again; and whether the
+search that found it was depth-free (`depthReadValue`). -/
+private def failureValue (cost : SharedCost) (depthFree : Bool) (decls : Expr) : AbstractMVarsResult :=
+  { paramNames := if depthFree then #[] else #[`_depthRead], mvars := cost.members.map mkRawNatLit,
+    expr := mkApp (mkConst `_noInstance) decls }
+
+/-- Whether the search that found a failure the run remembers (`failureValue`) was not depth-free: a search that
+takes the failure then depends on its depth as that search did, though it poses no `synthPending` problem (B704). -/
+private def depthReadValue (r : AbstractMVarsResult) : Bool :=
+  !r.paramNames.isEmpty
 
 /-- The cost a `failureValue` keeps; `none` for any other value. -/
 private def failureCost? (r : AbstractMVarsResult) : Option SharedCost := do
@@ -2246,12 +2253,15 @@ private def knownExactFailure? (ss : IO.Ref SynthInstance.SharingState) (type : 
     { localInsts := ← getLocalInstances, type, synthPendingDepth := (← read).synthPendingDepth }
   if let some value ← findMemo? (noInstanceKey memo shape cacheKey) then
     let some cost := failureCost? value | return none
+    -- As for a failure from the scope (`noteDepthRead`): a failure found under a depth limit makes this search, and
+    -- the step that takes it (`noteReads`), depend on the depth too (B704).
+    if depthReadValue value then SynthInstance.synthPendingCountRef.modify (· + 1)
     return some (cost, ← chargeFor (some ss) cost)
   if sharedOutcomesEnabled then return none
   let some slot ← sharedSlot? cacheKey maxResultSize (subgoalFailure := true) | return none
   let some a ← slot.findStored? | return none
   unless a.result?.isNone do return none
-  rememberMemo (noInstanceKey memo shape cacheKey) (failureValue a.cost)
+  rememberMemo (noInstanceKey memo shape cacheKey) (failureValue a.cost a.depthFree)
   noteDepthRead a
   return some (a.cost, ← chargeFor (some ss) a.cost)
 
@@ -2354,7 +2364,7 @@ private def rememberFailedSubgoals (failed : Array Expr) (costs : Std.HashMap Ex
     let cost := costs.getD type {}
     -- Kept with what its search cost, which a run that the failure answers is charged (`failureValue`).
     unless cost.members.isEmpty do
-      modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert key (some (failureValue cost decls)) }
+      modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert key (some (failureValue cost depthFree decls)) }
     -- Only depth-free failures are kept (`SharedSlot.insert`).
     if sharedOutcomesEnabled || !depthFree then continue
     if let some slot ← sharedSlot? cacheKey maxResultSize (subgoalFailure := true) then slot.store none depthFree cost
