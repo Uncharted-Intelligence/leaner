@@ -889,18 +889,37 @@ def admitted (p : Pending) : TermElabM Expr :=
 /-- Settles a block from its helper's report: its messages logged, its theorem from the proof sent, or from
 the admitted goal when the block failed; `false` when the block must be proved here after all. The block's
 heartbeats join the proof's count; adding what the helper made does not, as `lean` has the block's proof inside
-the proof that contains it (B348). -/
+the proof that contains it (B348).
+
+A report that does not settle the block leaves nothing here, and the block is then proved here as in one process.
+Its proof can name a constant this process lacks: a lemma that Lean's cache of auxiliary lemmas made under another
+name here, say. The theorem was added all the same (in `(← a) && (← b) && (← c)` each action runs, whatever the
+one before it answered), so that adding it again failed as a constant already declared, which refused a correct
+proof (B552); and the helper's heartbeats and messages counted besides those of the proof made here. -/
 def settleFromReport (p : Pending) (r : Report) : TermElabM Bool := do
+  let env ← getEnv
+  let ngen ← getDeclNGen
+  let aux ← auxRef.get
+  let log ← Core.getMessageLog
+  -- Logged before the theorem is added, whose `addDecl` warns of a `sorry` only in a log without errors.
+  for m in r.messages do logMessage { m.toMessage with data := .tagged m.kind m.data }
+  let settled ← Meta.withoutHeartbeats do
+    if let some (v, lemmas) := r.proof? then
+      if ← addLemmas lemmas then
+        if ← constantsAvailable v then
+          if ← addAux p v then return true
+      setEnv env; setDeclNGen ngen; auxRef.set aux
+    if r.messages.any (·.severity == .error) then return ← addAux p (← admitted p)
+    return false
+  unless settled do
+    Core.setMessageLog log
+    return false
   -- What the helper recorded as charges stays a charge here, and an overflow it noted is this elaboration's (B280).
+  -- Added after `withoutHeartbeats`, which sets the count back to where it was: the same total as before it.
   IO.addHeartbeats (r.heartbeats - r.charged)
   Lean.Turbo.charge (min r.charged r.heartbeats)
   setOverflowNoted r.overflowed
-  for m in r.messages do logMessage { m.toMessage with data := .tagged m.kind m.data }
-  if let some (v, lemmas) := r.proof? then
-    if ← Meta.withoutHeartbeats (return (← addLemmas lemmas) && (← constantsAvailable v) && (← addAux p v)) then
-      return true
-  if r.messages.any (·.severity == .error) then return ← Meta.withoutHeartbeats do addAux p (← admitted p)
-  return false
+  return true
 
 /-- Settles block `p`: from its helper's report, or proved here, its messages placed where the block was.
 Returns the messages inserted so far, which shift later blocks' positions. -/
