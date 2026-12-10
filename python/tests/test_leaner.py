@@ -109,6 +109,16 @@ def _within(seconds: float, call: Callable[[], Any], unblock: Callable[[], None]
     return value
 
 
+def test_a_resident_checker_takes_no_mode_it_cannot_use(fake: Path) -> None:
+    """A kernel stream reads terms, not the commands a resident checker sends: it answered each "missing 'name'",
+    read as a rejection with no reason (B589). Only the pool is taken, as the other modes answer in request order."""
+    for mode, why in (("kernel", "check terms with BatchChecker.check_terms"), ("fork", "in request order")):
+        with pytest.raises(LeanerUsageError, match=why):
+            resident(fake, mode=mode)
+    with resident(fake, mode="pool") as rc:
+        assert rc.check([("a", "theorem a : 1 = 1 := rfl")])[0].ok
+
+
 def test_a_request_the_engine_cannot_read_is_not_waited_for(fake: Path) -> None:
     """Python's `json` writes a float NaN as `NaN`, which is not JSON: the engine cannot read the line,
     and answers it under `parse-error-N`, never under the request's id. The resident checker waited for

@@ -355,10 +355,14 @@ class ResidentChecker:
                 raise LeanerUsageError(f"unknown option {key!r}")
             setattr(self.options, key, value)
         self.options.validate()
-        if self.options.mode not in ("pool", "kernel"):
+        if self.options.mode != "pool":
+            # `kernel` too: a kernel stream reads terms, not the `cmd`s these requests are, and answered every one
+            # "missing 'name'", read here as a rejection with no reason (B589). Terms go to `BatchChecker.check_terms`.
             raise LeanerUsageError(
-                f"ResidentChecker needs mode='pool' or 'kernel', not {self.options.mode!r}: "
-                f"the other modes answer in request order from a batch read up front"
+                f"ResidentChecker needs mode='pool', not {self.options.mode!r}: "
+                + ("a kernel stream reads terms, not commands; check terms with BatchChecker.check_terms"
+                   if self.options.mode == "kernel" else
+                   "the other modes answer in request order from a batch read up front")
             )
         self.stderr_path = Path(stderr_path) if stderr_path is not None else None
         self._proc: subprocess.Popen[str] | None = None
