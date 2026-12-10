@@ -163,25 +163,28 @@ list's path as you gave it, as in `proofs/a.jsonl:swap`.
 
 ### Options
 
+Each option names the commands that take it; another command refuses it, as a
+usage error (exit 2), rather than run without it.
+
 | option | default | meaning |
 |---|---|---|
 | `--jobs N` | the number of hardware threads | how many proofs are checked at a time (`check`, `serve`) |
 | `--timeout S` | 60 | the seconds a proof may take; a proof that takes longer is wrong (`check`, `serve`; in `tactics`, a tactic step) |
 | `--deadline-ms N` | `timeout * 1000` | cooperative wall-clock limit per proof in milliseconds, unless the proof gives its own `deadline_ms`; a proof past it is wrong (`check`, `serve`) |
 | `--spares N` | `max(2, jobs / 2)` | replacement workers on crash or hard timeout (`check`, `serve`); `check` gives `N` to each set of imports, which a process of its own loads, `jobs` being the files of that set it checks at once; once they are used up, a worker that dies is not replaced: the proof it died on fails, and the other workers check the rest, the proofs it held included; once no worker is left, the proofs that remain are reported as not checked |
-| `--strict` | off | accept only proofs that depend on Lean's three standard axioms and only state and prove theorems: `sorry`, `native_decide`, `#eval`, `run_tac`, `set_option`, search tactics such as `exact?`, and commands other than `theorem`, `lemma`, `example`, `def`, `abbrev`, `open`, `namespace`, `section`, `variable` and `universe` are refused ([the strict policy](checking.md#the-strict-policy)) |
+| `--strict` | off | accept only proofs that depend on Lean's three standard axioms and only state and prove theorems: `sorry`, `native_decide`, `#eval`, `run_tac`, `set_option`, search tactics such as `exact?`, and commands other than `theorem`, `lemma`, `example`, `def`, `abbrev`, `open`, `namespace`, `section`, `variable` and `universe` are refused ([the strict policy](checking.md#the-strict-policy)) (`check`, `serve`, `tactics`) |
 | `--stop-at-first-error` | off | stop checking a proof on its first error (`check`, `serve`) |
 | `--block-helpers N` | 0 | fork up to `N` helpers for long proofs' `have`/`calc` blocks (`check`, `serve`) |
 | `--header-cache N` | 0 | cache up to `N` elaborated trusted headers across statements (`check`, `serve`) |
 | `--snapshot FILE` | none | load a header snapshot saved for the same imports instead of importing (`check`, `serve`, `tactics`); `check` checks a file or list whose imports differ without it |
 | `--snapshot-in-memory` | off | copy the snapshot image into RAM on load (`check`, `serve`, `tactics`) |
 | `--native-tactics DIR` | none | load a compiled native tactic bundle (`check`, `serve`, `tactics`, `snapshot`; supported on Lean `4.35.0`, falls back to the interpreter on `< 4.35.0`) |
-| `--prebuild-search` | off | prebuild `exact?`/`apply?`/`rw?` indexes before serving, or save them with `snapshot` |
+| `--prebuild-search` | off | prebuild `exact?`/`apply?`/`rw?` indexes before serving, or save them with `snapshot` (`check`, `serve`, `tactics`, `snapshot`) |
 | `--tactic-lanes N` | 1 | concurrent candidates for `apply_many`, 1..4 (`tactics`), one after another where metaprogramming is involved ([the tactic server](checking.md#the-tactic-server)); more than 1 cannot be combined with `--isolate-tactics` |
 | `--isolate-tactics` | off | run each tactic candidate in a forked process (`tactics`) |
-| `--imports M,...` | `Mathlib` | the modules proof lists and snapshots use; files use their own `import` lines |
-| `--json` | off | write one JSON verdict per proof instead of the report, as [checking.md](checking.md#verdicts) describes; `ok` is Lean's verdict, so a proof with `sorry` has `ok` and `used_sorry` both true, and a proof that is not checked has none |
-| `--quiet` | off | write only the summary |
+| `--imports M,...` | `Mathlib` | the modules proof lists and snapshots use; files use their own `import` lines (`check`, `serve`, `tactics`, `snapshot`) |
+| `--json` | off | write one JSON verdict per proof instead of the report, as [checking.md](checking.md#verdicts) describes; `ok` is Lean's verdict, so a proof with `sorry` has `ok` and `used_sorry` both true, and a proof that is not checked has none (`check`) |
+| `--quiet` | off | write only the summary (`check`) |
 
 `leaner check` exits with 0 when every proof is correct, 1 when one is not, and
 2 when it cannot check them: an unknown option, a proof list that does not exist,
@@ -222,7 +225,10 @@ echo '{"id": "a", "target": "t", "statement": "1 + 1 = 2", "cmd": "theorem t : 1
   leaner serve --imports Init
 ```
 
-It takes `--jobs`, `--timeout`, `--strict` and `--imports`. [Checking proofs
+It takes the options of `check` but `--json` and `--quiet`: `--jobs`,
+`--timeout`, `--deadline-ms`, `--spares`, `--strict`, `--stop-at-first-error`,
+`--block-helpers`, `--header-cache`, `--snapshot`, `--snapshot-in-memory`,
+`--native-tactics`, `--prebuild-search` and `--imports`. [Checking proofs
 from programs](checking.md) describes the requests, verdicts, cancellation and
 races, and the [Python package](../python/README.md) drives it for you.
 

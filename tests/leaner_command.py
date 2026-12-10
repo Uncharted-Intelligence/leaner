@@ -1867,6 +1867,31 @@ class LeanerCommands(unittest.TestCase):
         self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
         self.assertIn("leaner version: unexpected argument `extra`", done.stderr)
 
+    def test_commands_refuse_options_they_do_not_take(self):
+        # Every command read every option and used those it takes: `leaner tactics --deadline-ms 500` ran each step
+        # up to `--timeout`, `leaner tactics --jobs 8` one step at a time, `leaner serve --isolate-tactics` as without
+        # it, all without a word (B576).
+        with tempfile.TemporaryDirectory(prefix="leaner-options-") as work:
+            Path(work, "good.lean").write_text("theorem two : 2 + 2 = 4 := by decide\n")
+            for args, flag, takers in ((("tactics", "--deadline-ms", "500"), "--deadline-ms", "check and serve"),
+                                       (("tactics", "--jobs", "8"), "--jobs", "check and serve"),
+                                       (("serve", "--isolate-tactics"), "--isolate-tactics", "tactics"),
+                                       (("serve", "--json"), "--json", "check"),
+                                       (("check", "good.lean", "--tactic-lanes", "2"), "--tactic-lanes", "tactics"),
+                                       (("snapshot", "init.snap", "--timeout", "5"), "--timeout",
+                                        "check, serve and tactics")):
+                done = leaner(*args, "--imports", "Init", cwd=work, stdin="")
+                self.assertEqual(done.returncode, 2, (args, done.stdout + done.stderr))
+                self.assertIn(f"leaner {args[0]}: unexpected argument `{flag}` (an option of {takers}, "
+                              f"not of {args[0]})", done.stderr)
+            self.assertFalse(Path(work, "init.snap").exists())
+            # The options a command takes are still taken.
+            done = leaner("tactics", "--timeout", "5", "--strict", "--imports", "Init", cwd=work, stdin="")
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            done = leaner("check", "good.lean", "--jobs", "1", "--deadline-ms", "60000", "--json", "--imports", "Init",
+                          cwd=work)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+
     def test_the_proofs_of_a_list_have_names_of_their_own(self):
         # Two proofs of one name could not be told apart: the report named both alike, and `check`, which
         # reports a proof the engine left unanswered, could not tell which of the two had been answered.

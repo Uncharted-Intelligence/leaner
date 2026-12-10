@@ -771,11 +771,13 @@ Options of check, serve, tactics and snapshot:
   --snapshot-in-memory    copy snapshot into RAM on load (check, serve, tactics)
   --multi-file            write the smaller multi-file snapshot form (snapshot)
   --tactics               save the snapshot for `leaner tactics` (snapshot)
-  --native-tactics DIR    load a compiled native tactic bundle
-  --prebuild-search       prebuild exact?/apply?/rw? indexes before serving (or save with snapshot)
+  --native-tactics DIR    load a compiled native tactic bundle (check, serve, tactics, snapshot)
+  --prebuild-search       prebuild exact?/apply?/rw? indexes before serving (or save with snapshot;
+                          check, serve, tactics, snapshot)
   --tactic-lanes N        concurrent candidates for apply_many, 1..4 (tactics)
   --isolate-tactics       run each tactic candidate in a forked process (tactics)
-  --imports M,...         the modules proof lists/snapshots use (default Mathlib)
+  --imports M,...         the modules proof lists/snapshots use (default Mathlib;
+                          check, serve, tactics, snapshot)
   --json                  one JSON verdict per proof instead of the report (check)
   --quiet                 report only the summary (check)
 
@@ -784,14 +786,53 @@ a usage error, a list that is not JSON, imports that cannot be loaded, or an eng
 be run, stopped before it answered, or had no worker left to check them.
 "
 
-def withSettings (args : List String) (run : Settings → IO UInt32) : IO UInt32 := do
-  match parseSettings args {} with
-  | .ok s => run s
-  | .error e => IO.eprintln s!"leaner: {e}\n\n{help}"; return 2
-
 /-- A usage error for an argument that `command` does not take. -/
 def unexpected (command arg : String) (why := "") : IO UInt32 := do
   IO.eprintln s!"leaner {command}: unexpected argument `{arg}`{why}\n\n{help}"; return 2
+
+/-- The options each command takes, as `help` gives them. -/
+private def optionsOf : String → List String
+  | "check" => ["--jobs", "--timeout", "--deadline-ms", "--spares", "--strict", "--stop-at-first-error",
+      "--block-helpers", "--header-cache", "--snapshot", "--snapshot-in-memory", "--native-tactics",
+      "--prebuild-search", "--imports", "--json", "--quiet"]
+  | "serve" => ["--jobs", "--timeout", "--deadline-ms", "--spares", "--strict", "--stop-at-first-error",
+      "--block-helpers", "--header-cache", "--snapshot", "--snapshot-in-memory", "--native-tactics",
+      "--prebuild-search", "--imports"]
+  | "tactics" => ["--timeout", "--strict", "--snapshot", "--snapshot-in-memory", "--native-tactics",
+      "--prebuild-search", "--tactic-lanes", "--isolate-tactics", "--imports"]
+  | "snapshot" => ["--imports", "--tactics", "--multi-file", "--prebuild-search", "--native-tactics"]
+  | _ => []
+
+/-- The options in `args`, which `parseSettings` has read, without their values: as there, an option of
+`valueFlags` takes the argument after it as its value, whatever that is. -/
+private def givenOptions (args : List String) : List String := Id.run do
+  let mut given := #[]
+  let mut isValue := false
+  for arg in args do
+    if isValue then
+      isValue := false
+    else if valueFlags.contains arg then
+      given := given.push arg
+      isValue := true
+    else if arg.startsWith "-" then
+      given := given.push arg
+  return given.toList
+
+/-- Runs `run` with the settings of `args`, the arguments of `command`. An option that `command` does not take is
+refused: it was read and then left unused, so that `leaner tactics --deadline-ms 500` ran each step up to
+`--timeout`, and `leaner serve --isolate-tactics` as without it, without a word (B576). -/
+def withSettings (command : String) (args : List String) (run : Settings → IO UInt32) : IO UInt32 := do
+  match parseSettings args {} with
+  | .ok s =>
+    match (givenOptions args).find? (!(optionsOf command).contains ·) with
+    | some flag =>
+      let takers := ["check", "serve", "tactics", "snapshot"].filter fun c => (optionsOf c).contains flag
+      let names := match takers.reverse with
+        | last :: earlier@(_ :: _) => ", ".intercalate earlier.reverse ++ " and " ++ last
+        | _ => " and ".intercalate takers
+      unexpected command flag s!" (an option of {names}, not of {command})"
+    | none => run s
+  | .error e => IO.eprintln s!"leaner: {e}\n\n{help}"; return 2
 
 /-- Runs `run`, unless `command`, which reads its requests on standard input, was given a file: it was ignored,
 and the command waited for input instead. -/
@@ -802,12 +843,12 @@ def noInputs (command : String) (s : Settings) (run : IO UInt32) : IO UInt32 :=
 
 def main (args : List String) : IO UInt32 := do
   match args with
-  | "check" :: rest => withSettings rest fun s => do
+  | "check" :: rest => withSettings "check" rest fun s => do
       if s.inputs.isEmpty then IO.eprintln s!"leaner check: no file given\n\n{help}"; return 2
       check s
-  | "serve" :: rest => withSettings rest fun s => noInputs "serve" s (serve s)
-  | "tactics" :: rest => withSettings rest fun s => noInputs "tactics" s (tactics s)
-  | "snapshot" :: rest => withSettings rest snapshot
+  | "serve" :: rest => withSettings "serve" rest fun s => noInputs "serve" s (serve s)
+  | "tactics" :: rest => withSettings "tactics" rest fun s => noInputs "tactics" s (tactics s)
+  | "snapshot" :: rest => withSettings "snapshot" rest snapshot
   | "doctor" :: [] => doctor
   | "doctor" :: other :: _ => unexpected "doctor" other
   | "build" :: rest => do passThrough ((← binDir) / "lake").toString ("build" :: rest).toArray
