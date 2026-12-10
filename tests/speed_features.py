@@ -3182,6 +3182,51 @@ class SpeedFeatures(unittest.TestCase):
                     self.assertEqual((helped["ok"], anonymous_mvars(helped["errors"])),
                                      (plain["ok"], anonymous_mvars(plain["errors"])))
 
+    def test_block_helpers_drop_a_block_whose_branch_is_rolled_back(self):
+        # `any_goals` runs its tactic on each goal and restores the state, messages included, where it fails. Here the
+        # block fails on the first goal (`h : b = false`), its error logged as `have` logs it, and `exact Or.inl rfl`
+        # then fails there, so `lean` drops the error with the branch and accepts the proof. With one helper and the
+        # fork gate at 0, the helper took that block, the parent left it and went on, and where the blocks joined the
+        # helper's report logged the error: the proof was refused (B646), and so it was when the block's error was a
+        # limit reached, which the block logs too. `all_goals` keeps the messages of a goal its tactic fails on, and
+        # `simp` those of its arguments, whose proofs are in the lemmas it uses: such blocks are still settled from
+        # their reports.
+        nap = 'open Lean Elab Tactic in\nelab "nap " n:num : tactic => IO.sleep n.getNat.toUInt32\n'
+        deep = ('open Lean Elab Tactic in\nelab "exact_or_deep " h:ident : tactic => do\n'
+                '  try evalTactic (← `(tactic| exact $h)) catch _ => throwMaxRecDepthAt (← getRef)\n')
+
+        def goals(combinator, tactic):
+            return (nap + deep + "theorem proof (b : Bool) : b = true ∨ b = false := by\n"
+                    "  have h0 : True := by\n    nap 100\n    trivial\n  cases h : b\n"
+                    f"  {combinator} (\n    have h1 : b = true := by\n      nap 300\n      {tactic}\n"
+                    "    exact Or.inl rfl)\n"
+                    "  have h2 : True := by trivial\n  have h3 : True := by trivial\n  all_goals exact Or.inr rfl")
+
+        simp_arg = (nap + "theorem proof : (2 : Nat) + 0 = 2 ∧ True := by\n"
+                    "  have h0 : True := by\n    nap 100\n    trivial\n  have h1 : True := by trivial\n"
+                    "  simp only [(have e : (2 : Nat) + 0 = 2 := by { nap 300; rfl }; e), and_true]")
+        bools = "∀ b : Bool, b = true ∨ b = false"
+        cases = {"any_goals": (goals("any_goals", "exact h"), bools, True),
+                 "any_goals, a limit reached": (goals("any_goals", "exact_or_deep h"), bools, True),
+                 "all_goals": (goals("all_goals", "exact h"), bools, False),
+                 "simp argument": (simp_arg, "(2 : Nat) + 0 = 2 ∧ True", True)}
+        for name, (cmd, statement, accepted) in cases.items():
+            row = dict(id=name, cmd=cmd, target="proof", statement=statement)
+            plain = batch([row], "--mode", "pool", "--jobs", "1")[0]
+            self.assertEqual(plain["ok"], accepted, (name, plain["errors"]))
+            for fork_after in ("50", "0"):
+                with self.subTest(case=name, fork_after=fork_after):
+                    env = dict(LEANER_BLOCK_FORK_AFTER_MS=fork_after, LEANER_BLOCK_MIN="1", LEANER_BLOCK_MEAN_MS="0")
+                    [helped], trace = traced_batch([row], "--mode", "pool", "--jobs", "1", "--block-helpers", "1",
+                                                   env=env)
+                    # At gate 0 a helper forked and took the block (at 50 the simp argument's proof forks none), and
+                    # `any_goals` rolled it back: the case of this test (B677).
+                    if fork_after == "0":
+                        self.assertIn("forked helper", trace)
+                        if name.startswith("any_goals"):
+                            self.assertIn("rolled back with its branch", trace)
+                    self.assertEqual((helped["ok"], helped["errors"]), (plain["ok"], plain["errors"]))
+
     def test_block_helpers_leave_a_proofs_blocks_under_its_kernel_limits(self):
         # `lean` kernel-checks a block's proof as part of the theorem, under its `maxHeartbeats`: the block's proof
         # below, which the header's tactic assigns unchecked, takes the kernel past 200,000 heartbeats, and `lean`

@@ -334,6 +334,12 @@ structure Pending where
   rerun   : MVarId → TermElabM Unit
   /-- The contexts the block was left in, under which `proveHere` proves it (B635). -/
   contexts? : Option (Core.Context × Meta.Context × Term.Context) := none
+  /-- A kind recorded in the message log's `loggedKinds` when the block was left, which nothing else reads: still
+  there where the blocks join unless the log was rolled back past the block (B646). -/
+  marker? : Option Name := none
+  /-- The block's goal, assigned the theorem when the block was left: unassigned where the blocks join when the
+  metavariable context was rolled back past the block (B646). -/
+  mvarId? : Option MVarId := none
 
 structure Session where
   id        : Nat
@@ -715,13 +721,16 @@ def theoremLevels (s : Session) (type : Expr) : TermElabM (List Name) := do
   return taken ++ (used.filter (!declared.contains ·)).toList
 
 /-- In the parent: remembers a block another process is proving, its metavariable assigned the theorem. -/
-def leaveToHelper (j : Nat) (decl : MetavarDecl) (fvars : Array Expr) (name : Name) (type : Expr)
+def leaveToHelper (sessionId j : Nat) (mvarId : MVarId) (decl : MetavarDecl) (fvars : Array Expr) (name : Name) (type : Expr)
     (params : List Name) (rerun : MVarId → TermElabM Unit) : TermElabM Unit := do
   if ← isChildRef.get then return
   let msgAt ← logSize
+  let marker := Name.num (Name.num `_leanerBlockLeft sessionId) j
+  let log ← Core.getMessageLog
+  Core.setMessageLog { log with loggedKinds := log.loggedKinds.insert marker }
   let contexts := (← readThe Core.Context, ← readThe Meta.Context, ← read)
   let p : Pending := { index := j, auxName := name, decl, fvars, type, params, msgAt, rerun,
-                       contexts? := some contexts }
+                       contexts? := some contexts, marker? := some marker, mvarId? := some mvarId }
   sessionsRef.modify fun | s :: rest => { s with pending := s.pending.push p } :: rest | [] => []
 
 /-- A claimed block: what the claimer needs after proving it. -/
@@ -752,7 +761,7 @@ def claimOrLeave (s : Session) (mvarId : MVarId) (decl : MetavarDecl) (fvars : A
   let type ← closeType decl fvars
   let params ← theoremLevels s type
   mvarId.assign (← placeholder decl name params fvars)
-  leaveToHelper j decl fvars name type params rerun
+  leaveToHelper s.id j mvarId decl fvars name type params rerun
   return none
 
 /-- Runs claimed block `j`; in the parent its time counts towards forking helpers. -/
@@ -1034,9 +1043,35 @@ def settleFromReport (p : Pending) (r : Report) : TermElabM Bool := do
   chargeReport r
   return true
 
+/-- Block `p` was left in a branch that a combinator then abandoned, restoring the state from before it, the message
+log and the metavariable context with the rest (`any_goals` over a goal its tactic fails on): its marker is gone from
+the log, and its goal is no longer assigned. `lean` dropped the block's messages and its proof with the branch, and
+counted its heartbeats, which count here too. Settled from its report, a failed block's error was logged where the
+blocks joined, and a proof `lean` accepts was refused (B646). Without a report, the block threw in its helper what
+`lean` does not backtrack over, a runtime exception such as a limit reached, or its helper died: it is proved here,
+which throws what it throws, and then rolled back as its branch was. A combinator that keeps the messages while it
+restores the rest (`all_goals` over a goal that fails), or keeps the rest while it restores the messages
+(`withSuppressedMessages`), leaves the block settled as before. -/
+def dropRolledBack (s : Session) (p : Pending) (shift : Nat) : TermElabM Nat := do
+  if let some r ← Meta.withoutHeartbeats (helperReport s p) then
+    if r.statement == p.type.hash then
+      chargeReport r
+      note s!"block {p.index}: rolled back with its branch"
+      return shift
+  note s!"block {p.index}: rolled back with its branch, without a report: proved here"
+  let saved ← saveState
+  try proveHere p finally saved.restore
+  return shift
+
 /-- Settles block `p`: from its helper's report, or proved here, its messages placed where the block was.
 Returns the messages inserted so far, which shift later blocks' positions. -/
 def settle (s : Session) (p : Pending) (shift : Nat) : TermElabM Nat := do
+  if let some marker := p.marker? then
+    let log ← Core.getMessageLog
+    if log.loggedKinds.contains marker then
+      Core.setMessageLog { log with loggedKinds := log.loggedKinds.erase marker }
+    else if let some m := p.mvarId? then
+      unless ← m.isAssigned do return ← dropRolledBack s p shift
   let before ← logSize
   let settled ← match ← Meta.withoutHeartbeats (helperReport s p) with
     | some r => settleFromReport p r
