@@ -332,6 +332,8 @@ structure Pending where
   msgAt   : Nat
   /-- Proves the block again here, on a metavariable with its declaration. -/
   rerun   : MVarId → TermElabM Unit
+  /-- The contexts the block was left in, under which `proveHere` proves it (B635). -/
+  contexts? : Option (Core.Context × Meta.Context × Term.Context) := none
 
 structure Session where
   id        : Nat
@@ -717,7 +719,9 @@ def leaveToHelper (j : Nat) (decl : MetavarDecl) (fvars : Array Expr) (name : Na
     (params : List Name) (rerun : MVarId → TermElabM Unit) : TermElabM Unit := do
   if ← isChildRef.get then return
   let msgAt ← logSize
-  let p : Pending := { index := j, auxName := name, decl, fvars, type, params, msgAt, rerun }
+  let contexts := (← readThe Core.Context, ← readThe Meta.Context, ← read)
+  let p : Pending := { index := j, auxName := name, decl, fvars, type, params, msgAt, rerun,
+                       contexts? := some contexts }
   sessionsRef.modify fun | s :: rest => { s with pending := s.pending.push p } :: rest | [] => []
 
 /-- A claimed block: what the claimer needs after proving it. -/
@@ -946,10 +950,25 @@ def spliceMessages (at_ before : Nat) : CoreM Unit := do
   let kept := all.extract 0 at_ ++ all.extract before all.size ++ all.extract at_ before
   Core.setMessageLog { log with reported := {}, unreported := kept.foldl (·.push ·) {} }
 
-/-- Proves block `p` here, as the block would have been: its errors are logged, and admitted goals stand. -/
+/-- Runs `x` under the contexts block `p` was left in, not the join's: the options and the recursion depth
+(`set_option … in`), the open namespaces (`open … in`), the transparency (`with_reducible`) and the elaborator's
+settings around the block. A block proved again where the blocks join lost them, and a proof `lean` rejects there
+(`exact rfl` under `with_reducible`, `simp` under `maxRecDepth 40`) was accepted (B635). The heartbeat count and
+the cancellation token stay the join's. -/
+def withLeftContexts (p : Pending) (x : TermElabM α) : TermElabM α :=
+  match p.contexts? with
+  | none => x
+  | some (core, metaCtx, term) =>
+    withTheReader Core.Context (fun c => { core with initHeartbeats := c.initHeartbeats,
+                                                     maxHeartbeats := c.maxHeartbeats, cancelTk? := c.cancelTk? }) <|
+      withTheReader Meta.Context (fun c => { metaCtx with lctx := c.lctx, localInstances := c.localInstances }) <|
+        withReader (fun c => { term with tacSnap? := c.tacSnap? }) x
+
+/-- Proves block `p` here, as the block would have been, under the contexts it was left in: its errors are
+logged, and admitted goals stand. -/
 def proveHere (p : Pending) : TermElabM Unit := do
   let m ← mkFreshExprMVarAt p.decl.lctx p.decl.localInstances p.decl.type .syntheticOpaque p.decl.userName
-  withDepth 2 (withDeclNameForAuxNaming p.auxName (p.rerun m.mvarId!))
+  withLeftContexts p (withDepth 2 (withDeclNameForAuxNaming p.auxName (p.rerun m.mvarId!)))
   let v ← instantiateMVars m
   for g in ← getMVars v do g.admit
   let value ← closeValue p.decl p.fvars (← instantiateMVars v)

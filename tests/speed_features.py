@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 import select
 import shutil
@@ -198,6 +199,12 @@ def write_graph(directory, decls):
     (path / "levels.tsv").write_text("".join(l + "\n" for l in levels))
     (path / "levelargs.tsv").write_text("".join(f"{a}\n" for a in level_args))
     (path / "decls.tsv").write_text("".join(rows))
+
+
+def anonymous_mvars(errors):
+    """`errors` with the numbers of anonymous metavariables (`?m.14`) left out: they count the metavariables made before
+    in the process that elaborated the message, which differs when another process or the join elaborated a block."""
+    return [re.sub(r"\?m\.[0-9]+", "?m", e) for e in errors]
 
 
 def traced_batch(rows, *args, env=None):
@@ -3140,6 +3147,40 @@ class SpeedFeatures(unittest.TestCase):
                     # A helper forked (none is while every hardware thread is busy): the case of this test (B677).
                     self.assertIn("forked helper", trace)
                     self.assertEqual((helped["ok"], helped["errors"]), (plain["ok"], plain["errors"]))
+
+    def test_block_helpers_prove_a_refused_block_under_its_own_options(self):
+        # A `let` whose value holds a block is a placeholder in one process and a proof in the other, so the
+        # statement of each block after it differs between them, and the parent refuses the helper's report and
+        # proves the block itself where the blocks join. It did so under the join's contexts: `with_reducible` and
+        # `set_option maxRecDepth 40 in` around the block were lost there, and proofs `lean` rejects ("Type
+        # mismatch", "maximum recursion depth") were accepted once the helper took the block (B635).
+        nap = 'open Lean Elab Tactic in\nelab "nap " n:num : tactic => IO.sleep n.getNat.toUInt32\n'
+
+        def case(block):
+            return (nap + "def c : Nat := 5\ntheorem proof : True := by\n"
+                    "  have h0 : True := by\n    nap 100\n    trivial\n"
+                    "  let x : True :=\n    have h : True := by\n      nap 400\n      trivial\n    h\n"
+                    f"  {block}\n  have h3 : True := by trivial\n  trivial")
+
+        cases = {"with_reducible": case("with_reducible have h2 : c = 5 := by exact rfl"),
+                 "maxRecDepth": case("set_option maxRecDepth 40 in have h2 : (List.replicate 60 1).length = 60 := by simp")}
+        for name, cmd in cases.items():
+            plain = batch([request(name, cmd)], "--mode", "pool", "--jobs", "1")[0]
+            self.assertFalse(plain["ok"], name)
+            for fork_after in ("50", "0"):
+                with self.subTest(case=name, fork_after=fork_after):
+                    env = dict(LEANER_BLOCK_FORK_AFTER_MS=fork_after, LEANER_BLOCK_MIN="1", LEANER_BLOCK_MEAN_MS="0")
+                    [helped], trace = traced_batch([request(name, cmd)], "--mode", "pool", "--jobs", "1",
+                                                   "--block-helpers", "1", env=env)
+                    # A helper forked, and at gate 50 it proved the block whose report the parent refused: the case of
+                    # this test (B677).
+                    self.assertIn("forked helper", trace)
+                    if fork_after == "50":
+                        self.assertIn("a report made for another statement", trace)
+                    # A block that a helper proves numbers the metavariables of its messages after those the helper
+                    # made (`?m.18` for `lean`'s `?m.14`, docs/performance.md).
+                    self.assertEqual((helped["ok"], anonymous_mvars(helped["errors"])),
+                                     (plain["ok"], anonymous_mvars(plain["errors"])))
     def test_block_helpers_keep_apart_lemmas_that_share_a_name(self):
         # A numbered name such as `proof._simp_1` is given in each process to the first lemma it makes. With one
         # helper, forked at the first block, the parent takes that block (the helper starts later) and naps in it, and
