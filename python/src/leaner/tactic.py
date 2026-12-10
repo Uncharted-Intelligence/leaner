@@ -37,6 +37,7 @@ import signal
 import subprocess
 import threading
 import time
+import weakref
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from types import TracebackType
@@ -93,6 +94,23 @@ def _kill_process_group(process: subprocess.Popen[str]) -> None:
             process.kill()
         except OSError:
             pass
+
+
+def _abandon(process: subprocess.Popen[str], scratch: str | None) -> None:
+    """A server's process and the directory made for it, when the server is lost without `close`, or the
+    interpreter exits with it open: killed and removed, as `close` does (B661)."""
+    _kill_process_group(process)
+    try:
+        process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        pass
+    for stream in (process.stdin, process.stdout):
+        try:
+            if stream is not None:
+                stream.close()
+        except (OSError, ValueError):
+            pass
+    remove_scratch(scratch)
 
 
 def _step_patience(request_timeout_s: float, candidates: int, timeout_ms: Any, timeout_s: float | None,
@@ -254,6 +272,8 @@ class TacticServer:
         #: started again; a pool's server is not, or a search or lease outliving its pool would
         #: start a process that nothing ever stops.
         self._retired = False
+        #: Kills the process and removes its directory if this object is lost without `close` (B661).
+        self._finalizer: weakref.finalize | None = None
 
     # ------------------------------------------------------------ lifecycle --
     @property
@@ -322,9 +342,13 @@ class TacticServer:
             remove_scratch(self._scratch)
             self._scratch = None
             raise
+        self._finalizer = weakref.finalize(self, _abandon, self._proc, self._scratch)
 
     def _stop_locked(self) -> None:
         proc, self._proc = self._proc, None
+        if self._finalizer is not None:
+            self._finalizer.detach()
+            self._finalizer = None
         if proc is not None:
             # Every process numbers its states from 0, so the handles this one issued would name
             # other proofs' states in its replacement. Whatever stops it -- `close`, `restart`, a
@@ -404,8 +428,12 @@ class TacticServer:
         self, payload: Mapping[str, Any], state: ProofState | None = None, *, timeout_s: float | None = None
     ) -> tuple[dict[str, Any], int]:
         with self._lock:
-            # Start (or replace a dead process) first, then check the handle: a process found dead
-            # here ends its epoch, and its handles must not reach the one that replaces it.
+            # A handle this server already knows to be stale is refused before anything starts: refused
+            # after, it had a closed server start an engine that nothing stopped (B661). Then start (or
+            # replace a dead process), and check the handle again: a process found dead here ends its
+            # epoch, and its handles must not reach the one that replaces it.
+            if state is not None:
+                self._check_affinity(state)
             self._start_locked()
             if state is not None:
                 self._check_affinity(state)

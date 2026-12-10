@@ -764,6 +764,54 @@ def test_a_lone_surrogate_is_refused_before_it_is_sent(fake: Path) -> None:
         assert [r.ok for r in rc.check([("b", "theorem b : 1 = 1 := rfl")])] == [True]
 
 
+def test_a_stale_handle_starts_no_engine_and_a_lost_server_leaves_none(fake: Path) -> None:
+    """`drop`/`drop_all` on a closed server started an engine just to refuse the stale handle, and nothing stopped it:
+    `Popen` kept its pipe open and its scratch directory stayed (B661). A handle the server knows to be stale is
+    refused first; a server lost without `close` has its engine killed and its directory removed."""
+    import gc
+    import time
+
+    s = server(fake)
+    with s:
+        state = s.init("theorem t : True := by")
+    s.drop_all([state])
+    with pytest.raises(LeanerStateAffinityError, match="epoch"):
+        s.drop(state)
+    assert s._proc is None
+    lost = server(fake)
+    lost.init("theorem t : True := by")
+    pid, scratch = lost._proc.pid, lost._scratch
+    assert scratch is not None and Path(scratch).is_dir()
+    del lost
+    gc.collect()
+    for _ in range(100):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    else:
+        os.kill(pid, 9)
+        raise AssertionError("the engine of a server lost without close is still running")
+    assert not Path(scratch).exists()
+    lost_checker = resident(fake)
+    lost_checker.check([("a", "theorem a : 1 = 1 := rfl")])
+    pid, scratch = lost_checker._proc.pid, lost_checker._scratch
+    assert scratch is not None and Path(scratch).is_dir()
+    del lost_checker
+    gc.collect()
+    for _ in range(100):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    else:
+        os.kill(pid, 9)
+        raise AssertionError("the engine of a resident checker lost without close is still running")
+    assert not Path(scratch).exists()
+
+
 def test_state_from_a_previous_epoch_is_refused(fake: Path) -> None:
     """A restart invalidates every handle: an MVarId means nothing in the
     replacement process."""

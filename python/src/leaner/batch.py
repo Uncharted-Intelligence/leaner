@@ -34,6 +34,7 @@ import json
 import subprocess
 import threading
 import time
+import weakref
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -131,6 +132,22 @@ def _coerce(req: RequestLike, index: int) -> CheckRequest:
     raise LeanerUsageError(
         f"request {index} must be a CheckRequest, a mapping with 'cmd', or an (id, cmd) pair"
     )
+
+
+def _abandon_resident(process: subprocess.Popen[str], scratch: str | None) -> None:
+    """A resident engine and the directory made for it, when its checker is lost without `close`, or the
+    interpreter exits with it open: ended and removed, as `close` does, waiting less (B661)."""
+    try:
+        if process.stdin:
+            process.stdin.close()
+        process.wait(timeout=5)
+    except Exception:  # noqa: BLE001 - best effort, from a finalizer
+        try:
+            process.kill()
+            process.wait(timeout=10)
+        except Exception:  # noqa: BLE001
+            pass
+    remove_scratch(scratch)
 
 
 class BatchChecker:
@@ -388,6 +405,8 @@ class ResidentChecker:
         #: The process's `--scratch` directory, unless the caller gave one; removed in `close` (B586).
         self._scratch: str | None = None
         self._stderr_handle: Any = None
+        #: Ends the engine and removes its directory if this object is lost without `close` (B661).
+        self._finalizer: weakref.finalize | None = None
         #: Serializes writes to the engine: `cancel` may be called from another thread while a
         #: `check_unordered` is being consumed.
         self._write_lock = threading.Lock()
@@ -441,10 +460,14 @@ class ResidentChecker:
             remove_scratch(self._scratch)
             self._scratch = None
             raise
+        self._finalizer = weakref.finalize(self, _abandon_resident, self._proc, self._scratch)
 
     def close(self) -> None:
         """Close the engine's stdin, which ends it, and wait for it."""
         proc, self._proc = self._proc, None
+        if self._finalizer is not None:
+            self._finalizer.detach()
+            self._finalizer = None
         self._unread = set()
         if proc is not None:
             try:
