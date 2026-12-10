@@ -420,6 +420,24 @@ class SpeedFeatures(unittest.TestCase):
             got = {v["id"]: v["ok"] for v in got if "id" in v}
             self.assertEqual(got, {"req-0": True, "parse-error-1": False, "req-2": True, "req-3": True}, stream)
 
+    def test_a_deadline_the_pool_reads_is_one_its_workers_read(self):
+        # The pool writes a request's `deadline_ms` out in digits for its worker: one of 9,501 digits and `e1000`, which
+        # it reads, came to the worker in 10,501 digits, more than the worker reads. The worker answered it under another
+        # id, the pool ended the worker and gave the request to the next, and so on until no worker was left: every
+        # request after it went unchecked, and a resident pool ended (B632). The worker reads what its pool writes.
+        far = "1" + "0" * 9500 + "e1000"
+        rows = [json.dumps(request("far"))[:-1] + f', "deadline_ms": {far}}}', json.dumps(request("after"))]
+        for stream in ([], ["--stream"]):
+            with tempfile.TemporaryDirectory(prefix="leaner-batch-") as scratch:
+                p = subprocess.run([LEAN, "-j2", "--turbo", "--imports", "Init", "--mode", "pool", "--jobs", "1",
+                                    "--spares", "1", "--scratch", scratch, *stream],
+                                   input="".join(r + "\n" for r in rows), text=True, capture_output=True, timeout=120,
+                                   env=dict(os.environ, LEAN_NUM_THREADS="2"))
+            got = {r["id"]: r for r in map(json.loads, p.stdout.splitlines())}
+            self.assertEqual({i: (r["ok"], r.get("checked", True)) for i, r in got.items()},
+                             {"far": (True, True), "after": (True, True)}, (stream, p.stderr[-800:]))
+            self.assertEqual(p.returncode, 0, (stream, p.stderr[-800:]))
+
     def test_a_number_too_large_to_read_is_refused_and_ends_nothing(self):
         # Lean's JSON parser multiplies a number's exponent out: `1e5000000000` ended the process with an internal panic
         # (`Nat.pow exponent is too big`), so one such number, in any field of one line, ended a pool with every request

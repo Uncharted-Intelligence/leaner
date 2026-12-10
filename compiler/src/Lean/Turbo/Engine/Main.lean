@@ -634,8 +634,12 @@ private def requestId (j : Json) (n : Nat) : String × Option String :=
   | .ok other => (other.compress, some "`id` must be a string")
 
 def parseReq (line : String) (n : Nat) (fromPool := false) : Req :=
-  -- A number too large to read is refused before Lean's parser reads it (`Lean.Turbo.parseJson`).
-  if let some why := oversizedJsonNumber? line then { id := s!"parse-error-{n}", cmd := "", unreadable := some why, raw := line } else
+  -- A number too large to read is refused before Lean's parser reads it (`Lean.Turbo.parseJson`). Not in a line of
+  -- the pool's own, which writes a request's numbers out in digits: a `deadline_ms` of 9,501 digits and `e1000` that
+  -- the pool read came to the worker in 10,501 digits, which it refused, answering for another id; the pool then ended
+  -- the worker and gave the request to the next, which ended the same way, until no worker was left (B632).
+  if let some why := (if fromPool then none else oversizedJsonNumber? line) then
+    { id := s!"parse-error-{n}", cmd := "", unreadable := some why, raw := line } else
   match Json.parse line with
   | .error e => { id := s!"parse-error-{n}", cmd := "", unreadable := some s!"not JSON: {e}", raw := line }
   | .ok j =>
@@ -937,7 +941,8 @@ partial def workerLoop (cfg : Config) (warm : Command.State) (reqs : Array Req)
       continue
     -- A search's index is built before the request's time limit starts. The limit is for the check: a worker
     -- killed in the build leaves it to the next one to begin again, and to be killed in.
-    if cfg.mode != .kernel && t.any (· == '?') then Lean.Turbo.ensureSearchIndexes warm.env (parseReq t 0).cmd
+    if cfg.mode != .kernel && t.any (· == '?') then
+      Lean.Turbo.ensureSearchIndexes warm.env (parseReq t 0 (fromPool := true)).cmd
     served := true
     if cfg.timeoutS > 0 then setLimits 0 (limitSecs cfg.timeoutS)
     -- A kernel-mode verdict cannot say it was cancelled, so there a signal left from before is dropped.
