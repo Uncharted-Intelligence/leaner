@@ -3181,6 +3181,52 @@ class SpeedFeatures(unittest.TestCase):
                     # made (`?m.18` for `lean`'s `?m.14`, docs/performance.md).
                     self.assertEqual((helped["ok"], anonymous_mvars(helped["errors"])),
                                      (plain["ok"], anonymous_mvars(plain["errors"])))
+
+    def test_block_helpers_leave_a_proofs_blocks_under_its_kernel_limits(self):
+        # `lean` kernel-checks a block's proof as part of the theorem, under its `maxHeartbeats`: the block's proof
+        # below, which the header's tactic assigns unchecked, takes the kernel past 200,000 heartbeats, and `lean`
+        # refuses the theorem ("(kernel) deterministic timeout"), as the resident checker does without helpers. With
+        # one helper forked at once, `check-proof` checked the block's theorem on its own, without limits, and the
+        # proof that names it under them, and accepted (B636); `check-prepared` gives the kernel the block's proof
+        # in its place (B342).
+        header = ('open Lean Elab Tactic in\nelab "nap " n:num : tactic => IO.sleep n.getNat.toUInt32\n'
+                  'open Lean Elab Tactic in\nelab "refl_unchecked " n:num : tactic => do\n'
+                  '  (← getMainGoal).assign (mkApp2 (mkConst ``Eq.refl [1]) (mkConst ``Nat) (mkNatLit n.getNat))\n'
+                  'set_option maxHeartbeats 200')
+        statement = "(List.range 3000).length = 3000"
+        proof = ("by\n  have _h0 : True := by\n    nap 100\n    trivial\n"
+                 f"  have h1 : {statement} := by\n    nap 300\n    refl_unchecked 3000\n"
+                 "  have _h2 : True := by trivial\n  have _h3 : True := by trivial\n  exact h1")
+        env = {k: v for k, v in os.environ.items() if k not in ("LEAN_PATH", "LEAN_SYSROOT")}
+        for helpers in ((), ("--block-helpers", "1")):
+            with self.subTest(helpers=bool(helpers)):
+                eager = dict(LEANER_BLOCK_FORK_AFTER_MS="0", LEANER_BLOCK_MIN="1", LEANER_BLOCK_MEAN_MS="0",
+                             LEANER_PB_TRACE="1") if helpers else {}
+                p = subprocess.Popen([LEAN, "-j1", "--turbo", "--imports", "Lean", *helpers], stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=dict(env, **eager))
+                try:
+                    self.assertEqual(json.loads(p.stdout.readline())["event"], "ready")
+
+                    def send(value):
+                        p.stdin.write(json.dumps(value) + "\n")
+                        p.stdin.flush()
+                        return json.loads(p.stdout.readline())
+
+                    handle = send(dict(id="p", op="prepare", target="t", statement=statement, header=header))["handle"]
+                    for op, field, text in (("check-prepared", "cmd", f"theorem t : {statement} := {proof}"),
+                                            ("check-proof", "proof", proof)):
+                        got = send(dict(id=op, op=op, handle=handle, **{field: text}))
+                        self.assertEqual((got["ok"], [e for e in got["errors"] if "deterministic timeout" in e] != []),
+                                         (False, True), (op, got))
+                finally:
+                    p.stdin.close()
+                    err = p.stderr.read()
+                    p.wait(timeout=60)
+                    p.stdout.close()
+                    p.stderr.close()
+                if helpers:
+                    self.assertIn("forked helper", err)
+
     def test_block_helpers_keep_apart_lemmas_that_share_a_name(self):
         # A numbered name such as `proof._simp_1` is given in each process to the first lemma it makes. With one
         # helper, forked at the first block, the parent takes that block (the helper starts later) and naps in it, and

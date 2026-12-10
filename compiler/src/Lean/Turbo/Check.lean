@@ -1895,6 +1895,14 @@ private def validateProof (prepared : PreparedTheorem) (env : Environment) (valu
   if env.contains prepared.target then throw "proof elaboration must not register the target"
   let names := addedNames prepared.checked env
   let checked ← replay prepared.checked env names prepared.rl
+  -- With `--block-helpers`, the proof names the theorems of the blocks other processes proved, which the replay
+  -- checked on their own, without limits. `lean` checks a block as part of the proof, in the kernel's count and
+  -- under its limits: the kernel is given the proof with the blocks' proofs in their places, as `validate` gives it
+  -- a candidate's theorem (B342). Given their names, a proof `lean`'s kernel refuses for its heartbeats was accepted
+  -- once a helper proved a costly block (B636).
+  let blocks := ParallelBlocks.blockTheoremsExt.getState env
+  let value := if names.any blocks.contains then
+    inlineBlocks blocks (fun n => env.find? n <|> env.toKernelEnv.find? n) value else value
   -- The target type comes only from preparation. This is its sole kernel addition, under the limits of the scope
   -- the proof was elaborated in, where `lean` checks a theorem stated there (B330).
   let checked ← kernelAdd checked (.thmDecl {
