@@ -334,9 +334,10 @@ LEAN_EXPORT lean_obj_res lean_turbo_end_with(uint32_t end, lean_obj_arg w) {
   return lean_io_result_mk_ok(lean_box(0));
 }
 
-/* The directory a run made for its own files (B545), which it removes when it ends. A signal that ended it -- SIGTERM
-   from a supervisor or `timeout`, SIGINT from a terminal, SIGHUP -- skipped that, and each such run left the directory
-   behind, with its workers' fifos and its block helpers' directory inside (B601). The handler only wakes a thread of
+/* The directory a process made for its own files, which it removes when it ends: a run's (B545), with its workers'
+   fifos and its block helpers' directory inside, or a resident supervisor's for its workers' block helpers. A signal
+   that ended the process -- SIGTERM from a supervisor or `timeout`, SIGINT from a terminal, SIGHUP -- skipped that, and
+   each such end left the directory behind (B601, B602). The handler only wakes a thread of
    the run's own, which removes the directory outside the handler, where the calls that walk a directory may be made,
    and then ends the process by the signal, as before. A forked process inherits the handler, not the thread, and is
    ended by the signal alone; a signal ignored, or handled, when the run began is left so. */

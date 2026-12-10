@@ -850,6 +850,34 @@ class LimitsAndPolicyTests(unittest.TestCase):
             proc.stdout.close()
             self.assertEqual(os.listdir(tmp), [])
 
+    def test_a_supervisor_ended_by_a_signal_leaves_no_directory(self):
+        # The directory of the block helpers is removed when the supervisor's input ends, as above, and now also when
+        # SIGTERM (from what runs the checker), SIGINT (a terminal) or SIGHUP ends it: each such end left it (B602).
+        def default_signals():
+            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                signal.signal(sig, signal.SIG_DFL)
+
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            with self.subTest(signal=sig.name), tempfile.TemporaryDirectory(prefix="turbo-tmp-") as tmp:
+                proc = subprocess.Popen([LEAN, "-j1", "--turbo", "--imports", "Lean", "--block-helpers", "2"],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                        text=True, env=dict(ENV, TMPDIR=tmp), preexec_fn=default_signals)
+                try:
+                    self.assertEqual(json.loads(proc.stdout.readline())["event"], "ready")
+                    self.assertEqual(len(os.listdir(tmp)), 1)
+                    proc.stdin.write(json.dumps(request()) + "\n")
+                    proc.stdin.flush()
+                    self.assertTrue(json.loads(proc.stdout.readline())["ok"])
+                    proc.send_signal(sig)
+                    self.assertEqual(proc.wait(timeout=30), -sig)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+                    proc.stdin.close()
+                    proc.stdout.close()
+                self.assertEqual(os.listdir(tmp), [])
+
     def test_block_helpers_end_with_their_request(self):
         # Only a statement's check let its block helpers go. Those forked for a prepared candidate or proof went
         # on as the worker past the elaboration they had a part in: each checked the candidate again, without the

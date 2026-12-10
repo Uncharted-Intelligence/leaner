@@ -515,10 +515,12 @@ private def serve (cfg : Config) (args : List String) (forwarded : Array String)
   finally stop (← current.get)
 
 /-- `serve`, with one directory for the block helpers of its workers when there are helpers. A worker is
-stopped by a signal and cleans nothing up, so the directory is the supervisor's to remove. -/
+stopped by a signal and cleans nothing up, so the directory is the supervisor's to remove: when its input ends, and
+when SIGTERM, SIGINT or SIGHUP ends the supervisor itself, which left it behind (B602). -/
 private def supervise (cfg : Config) (args : List String) (forwarded : Array String) : IO UInt32 := do
   if cfg.blockHelpers == 0 then return ← serve cfg args forwarded
   let dir ← IO.FS.createTempDir
+  Engine.ownScratchDir dir.toString
   try serve cfg (args ++ ["--blocks-dir", dir.toString]) forwarded
   finally try IO.FS.removeDirAll dir catch _ => pure ()
 
