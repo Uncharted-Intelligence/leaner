@@ -1,8 +1,10 @@
 # Running Leaner fast
 
-None of the settings here changes a verdict: every accepted candidate is still
-checked by the kernel, bound to its trusted statement, and has its axioms
-checked. They change how much work the engine repeats.
+None of the settings here lets a proof through unchecked: every accepted
+candidate is still checked by the kernel, bound to its trusted statement, and
+has its axioms checked. They change how much work the engine repeats, so near
+a limit (heartbeats, a deadline, maximum recursion depth) a verdict can differ,
+as the sections below say.
 
 This page runs Leaner's checking engine, `lean --turbo`, directly, as
 [checking proofs from programs](checking.md) describes, because most of these
@@ -378,7 +380,8 @@ cleanly to interpreted checking with identical verdicts.
 
 ## Measuring
 
-The pool writes `N checks in T ms (import excluded)` on standard error. Compare
+The pool writes `[leaner] N checks in T ms = R checks/s (import excluded)` on
+standard error. Compare
 that with the same figure of another configuration, report imports separately,
 interleave the configurations you compare and take medians: a busy machine moves
 single runs a lot. Verdicts must agree exactly between configurations, except

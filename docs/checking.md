@@ -311,8 +311,9 @@ ones. `--max-prepared N` (default 64) bounds how many are kept.
 lean --turbo --mode pool --jobs 16 --imports Mathlib < requests.jsonl > verdicts.jsonl
 ```
 
-The pool imports once, then forks `--jobs` workers that share the imported
-state, and answers in completion order. Without `--stream` it reads the whole
+The pool imports once, then forks its workers, `--jobs` of them, or one per
+request when a batch has fewer (with `--stream`, `--jobs`), that share the
+imported state, and answers in completion order. Without `--stream` it reads the whole
 input first and plans the batch: identical requests are checked once, and the
 largest requests go first. A pool that writes exports (`--export-terms`,
 `--export-delta`, `--export-statements`) checks every request itself instead,
@@ -338,7 +339,7 @@ the environment `lean` gives it. When you run `lean --turbo` yourself, set the
 switch in its environment: the runtime reads it only when the process starts.
 
 A worker that crashes or exceeds `--timeout` seconds is replaced by a spare;
-`--spares N` (default `max(2, jobs / 2)`) is how many replacements a run may use,
+`--spares N` (default `max(2, workers / 2)`) is how many replacements a run may use,
 and spares beyond the first round are forked only when needed. A worker that
 ends because its file or request left a task running (see below) is replaced
 too, without using one, when a spare is left to take its place. Once the spares
@@ -379,8 +380,8 @@ checked as a request, with a warning, as one with an unknown field is.
 
 | flag | default | meaning |
 |---|---|---|
-| `--jobs N` | 2 | workers |
-| `--spares N` | `max(2, jobs / 2)` | replacements for workers that die |
+| `--jobs N` | 2 | workers (one per request when a batch has fewer) |
+| `--spares N` | `max(2, workers / 2)` | replacements for workers that die |
 | `--timeout S` | 60 | hard wall-clock limit per check, in seconds, however many threads its code runs on; the worker is replaced; 0 for none |
 | `--deadline-ms N` | none | default `deadline_ms`; the worker stops the check and goes on |
 | `--heartbeats N` | 200000 | elaboration budget per command, and the kernel's per declaration, as `maxHeartbeats`; 0 for none |
@@ -548,8 +549,8 @@ the whole process shares: when a candidate uses metaprogramming (`macro`,
 `syntax`, `elab`, `notation`, `#eval`, `run_tac`, `run_cmd`, `run_elab`,
 `by_elab`, `simproc`, `initialize`, `unsafe`, `implemented_by`, `extern` and the
 like), or when the state's preamble, its statement or a step that led to it did,
-or set `debug.*` or `Elab.async` to anything but `false` (or `autoImplicit` or
-`relaxedAutoImplicit`, unless the server was started with `--auto-implicit`).
+or set `debug.*`, `Elab.async`, `autoImplicit` or `relaxedAutoImplicit` to
+anything but `false` (no engine mode takes `--auto-implicit`).
 A batch in which a candidate changed what the libraries' references or Lean's
 registries and public references hold, through an imported tactic that none of
 these shows, runs again one candidate after another: the candidates beside it

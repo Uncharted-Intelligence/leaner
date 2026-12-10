@@ -510,7 +510,7 @@ def usage : String :=
   "               [--jobs N] [--window N] [--heartbeats N] [--export-terms DIR]\n" ++
   "               [--timeout S]        # hard limit per check in seconds; the worker is replaced\n" ++
   "                                    # (default 60; 0 for none)\n" ++
-  "               [--spares N]         # replacements for workers that die (default max(2, jobs/2))\n" ++
+  "               [--spares N]         # replacements for workers that die (default max(2, workers/2))\n" ++
   "               [--mem-mb N]         # address-space limit per worker (pool/fork/kernel; not\n" ++
   "                                    # enforced on macOS)\n" ++
   "               [--no-pin]           # do not pin workers to CPUs\n" ++

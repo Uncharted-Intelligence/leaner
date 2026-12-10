@@ -83,7 +83,8 @@ class BatchOptions:
     #: Active workers. Beyond ~32 on one host, memory bandwidth is the limit.
     jobs: int = 8
     #: Workers held back to replace ones that die. `None` means the binary's
-    #: default, `max(2, jobs // 2)`. This bounds how many worker deaths a batch
+    #: default, `max(2, workers // 2)`, `workers` being `jobs`, or the number of
+    #: requests when a batch has fewer. This bounds how many worker deaths a batch
     #: survives, so raise it for untrusted input.
     spares: int | None = None
     #: Requests handed to a worker before the first is answered. `None` leaves
