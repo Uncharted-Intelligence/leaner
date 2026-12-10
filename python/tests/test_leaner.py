@@ -621,13 +621,28 @@ def test_async_a_slow_start_is_not_charged_to_the_first_request(fake: Path, monk
 
 
 def test_server_hard_timeout_is_classified_and_restarted(fake: Path) -> None:
+    # The server answers a step that does not stop with `"exit": 124` and then exits (HARD_EXIT), or, where it cannot
+    # write, exits without an answer (SILENT_EXIT). Either way the step is a hard timeout, not a tactic that failed:
+    # read as an ordinary error, the dead process was not replaced and the next request failed on it (B575).
+    for marker in ("HARD_EXIT", "SILENT_EXIT"):
+        with server(fake, request_timeout_s=10.0) as s:
+            state = s.init("theorem t : True := by")
+            epoch_before = s.epoch
+            with pytest.raises(LeanerTimeout, match="hard deadline"):
+                s.apply(state, marker)
+            assert s.epoch > epoch_before, marker
+            with pytest.raises(LeanerStateAffinityError, match="epoch"):
+                s.apply(state, "simp")
+            assert s.init("theorem t4 : True := by").n_goals == 1
+            state = s.init("theorem t5 : True := by")
+            with pytest.raises(LeanerTimeout, match="hard deadline"):
+                s.try_apply(state, marker)
+            with pytest.raises(LeanerTimeout, match="hard deadline"):
+                s.apply_many(s.init("theorem t6 : True := by"), ["simp", marker])
+            assert s.init("theorem t7 : True := by").n_goals == 1
     with server(fake, request_timeout_s=10.0) as s:
-        state = s.init("theorem t : True := by")
-        epoch_before = s.epoch
-        with pytest.raises(LeanerTimeout, match="hard deadline"):
-            s.apply(state, "HARD_EXIT")
-        assert s.epoch > epoch_before
-        assert s.init("theorem t4 : True := by").n_goals == 1
+        with pytest.raises(LeanerTimeout, match="did not stop within"):
+            s.apply(s.init("theorem t : True := by"), "HARD_EXIT")
 
 
 def test_stats_and_drop(fake: Path) -> None:
@@ -810,12 +825,20 @@ def test_async_server_hard_timeout_is_classified_and_restarted(fake: Path) -> No
 
         async with AsyncTacticServerPool(size=1, transport_factory=factory) as pool:
             async with pool.session() as s:
-                state = await s.init("theorem t : True := by")
-                with pytest.raises(LeanerTimeout, match="timed out"):
-                    await s.apply(state, "HARD_EXIT")
-                with pytest.raises(LeanerStateAffinityError, match="epoch"):
-                    await s.apply(state, "simp")
-                assert (await s.init("theorem t4 : True := by")).n_goals == 1
+                # Answered with `"exit": 124` and then ended (HARD_EXIT), or ended without an answer (SILENT_EXIT):
+                # a hard timeout either way, never an ordinary failed tactic (B575).
+                for marker in ("HARD_EXIT", "SILENT_EXIT"):
+                    state = await s.init("theorem t : True := by")
+                    with pytest.raises(LeanerTimeout, match="timed out"):
+                        await s.apply(state, marker)
+                    with pytest.raises(LeanerStateAffinityError, match="epoch"):
+                        await s.apply(state, "simp")
+                    assert (await s.init("theorem t4 : True := by")).n_goals == 1
+                    with pytest.raises(LeanerTimeout, match="timed out"):
+                        await s.try_apply(await s.init("theorem t5 : True := by"), marker)
+                    with pytest.raises(LeanerTimeout, match="timed out"):
+                        await s.apply_many(await s.init("theorem t6 : True := by"), ["simp", marker])
+                    assert (await s.init("theorem t7 : True := by")).n_goals == 1
 
     asyncio.run(go())
 

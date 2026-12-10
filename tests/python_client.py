@@ -8,7 +8,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "python/src"))
-from leaner import BatchChecker, LeanerError, ResidentChecker, TacticServer, build, check_files, lake
+from leaner import BatchChecker, LeanerError, LeanerTimeout, ResidentChecker, TacticServer, build, check_files, lake
 from leaner.aio import AsyncTacticServer
 
 
@@ -125,6 +125,19 @@ def main():
         state = server.init("theorem clientState : True := by")
         assert server.try_apply(state, "sorry").policy == "unsound"
         assert server.try_apply(state, "trivial").closed_the_proof
+    # A step that never stops: the server answers it with `"exit": 124` and ends, its states with it. That is a hard
+    # timeout, after which the client starts a new server, not a tactic that failed on a server still there (B575).
+    spin = "partial def spin (n : Nat) : Bool := spin (n + 1)"
+    with TacticServer(**common, timeout_s=1) as server:
+        state = server.init("theorem clientSpin : spin 0 = true := by", preamble=spin)
+        epoch = server.epoch
+        try:
+            step = server.try_apply(state, "native_decide", timeout_ms=200)
+            raise AssertionError(f"a step that never stops was answered as a step: {step}")
+        except LeanerTimeout as error:
+            assert "did not stop within" in str(error), error
+        assert server.epoch > epoch
+        assert server.init("theorem clientAfter : True := by").n_goals == 1
 
     async def check_async():
         async with AsyncTacticServer(**common) as server:
@@ -135,11 +148,21 @@ def main():
         async with AsyncTacticServer(**common, strict=True) as server:
             state = await server.init("theorem asyncState : True := by")
             assert (await server.try_apply(state, "sorry")).policy == "unsound"
+        async with AsyncTacticServer(**common, timeout_s=1) as server:
+            state = await server.init("theorem asyncSpin : spin 0 = true := by", preamble=spin)
+            epoch = server.epoch
+            try:
+                step = await server.try_apply(state, "native_decide", timeout_ms=200)
+                raise AssertionError(f"a step that never stops was answered as a step: {step}")
+            except LeanerTimeout as error:
+                assert "did not stop within" in str(error.__cause__), (error, error.__cause__)
+            assert server.epoch > epoch
+            assert (await server.init("theorem asyncAfter : True := by")).n_goals == 1
 
     asyncio.run(check_async())
     commands()
-    print("PASS: batch, resident pool, sync and async tactic clients; trusted statement preserved; "
-          "files, folders and lists checked, a project built and imported")
+    print("PASS: batch, resident pool, sync and async tactic clients, a step that never stops; trusted statement "
+          "preserved; files, folders and lists checked, a project built and imported")
 
 
 if __name__ == "__main__":

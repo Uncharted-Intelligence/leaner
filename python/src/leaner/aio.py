@@ -167,6 +167,21 @@ class SubprocessJsonlTransport:
                 raise LeanerProtocolError("tactic process returned malformed JSON") from exc
             if not isinstance(response, dict):
                 raise LeanerProtocolError("tactic response is not a JSON object")
+            exit_code = response.get("exit")
+            if type(exit_code) is int:
+                # The process answered and is ending with that status, its states with it: a step that did not
+                # stop after its deadline. Read as an ordinary failure, the process was not replaced (B575).
+                try:
+                    await asyncio.wait_for(process.wait(), timeout=10.0)
+                except TimeoutError:
+                    pass
+                error = response.get("error")
+                reason = error if isinstance(error, str) else "no reason given"
+                if exit_code == _HARD_TIMEOUT_EXIT_CODE:
+                    raise TimeoutError(
+                        f"tactic process hit a non-cooperative tactic hard deadline ({reason})"
+                    )
+                raise ConnectionError(f"tactic process ended with status {exit_code} ({reason})")
             return response
 
         if timeout_s <= 0:

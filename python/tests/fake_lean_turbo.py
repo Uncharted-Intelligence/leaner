@@ -10,8 +10,10 @@ client actually depends on, and nothing about Lean:
   kernel mode a term's `value` stands in for `cmd`;
 * tactic mode answers `init`, `apply`, `apply_many`, `drop` and `stats`;
 * a `cmd` or tactic containing `BOOM` fails, `HANG` never answers, `HARD_EXIT`
-  exits with the server's hard-timeout status, and `GARBAGE` emits a line that
-  is not JSON -- the ways the real thing goes wrong;
+  answers with an error and `"exit": 124` and then exits with that status, as the
+  server's watchdog does for a step that does not stop, `SILENT_EXIT` exits with
+  it without an answer, and `GARBAGE` emits a line that is not JSON -- the ways
+  the real thing goes wrong;
 * with `--stream` (pool mode) each verdict is written as its request is read,
   and the process stays up until stdin closes; a `cmd` containing `DIE` makes
   it exit mid-batch, which is what a pool that has lost every worker does. A
@@ -211,6 +213,11 @@ def run_tactic() -> None:
             for tac in tactics:
                 tac = str(tac)
                 if "HARD_EXIT" in tac:
+                    print(json.dumps({"id": rid, "ok": False, "exit": 124,
+                                      "error": "tactic exceeded its 200 ms deadline and did not stop within 1000 ms"}))
+                    sys.stdout.flush()
+                    raise SystemExit(124)
+                if "SILENT_EXIT" in tac:
                     raise SystemExit(124)
                 if "HANG" in tac:
                     time.sleep(3600)

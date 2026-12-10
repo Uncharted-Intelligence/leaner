@@ -453,6 +453,26 @@ class TacticServer:
             raise LeanerProtocolError(
                 "tactic server response id does not match the request; process restarted"
             )
+        exit_code = response.get("exit")
+        if type(exit_code) is int:
+            # The server answered this request and is ending with that status, its states with it: a step that
+            # did not stop after its deadline. Read as an ordinary failure, the process was not replaced, and the
+            # next request failed on the dead one (B575).
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
+            self._hard_reset()
+            error = response.get("error")
+            reason = error if isinstance(error, str) else "no reason given"
+            if exit_code == _HARD_TIMEOUT_EXIT_CODE:
+                raise LeanerTimeout(
+                    f"tactic server {self.server_id} hit a non-cooperative tactic; "
+                    f"hard deadline enforced and process restarted ({reason})"
+                )
+            raise LeanerProtocolError(
+                f"tactic server {self.server_id} ended with status {exit_code} ({reason}); process restarted"
+            )
         return response
 
     def _hard_reset(self) -> None:
