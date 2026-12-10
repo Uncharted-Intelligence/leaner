@@ -594,17 +594,38 @@ def addedLemmas (env0 : Environment) (auxName : Name) : TermElabM (Option (Array
     lemmas := lemmas.push { l with limits := ((Turbo.kernelLimitsExt.getState env).find? c).getD l.limits }
   return some lemmas
 
+/-- A constant's fingerprint: of its universe names, its statement and its value, the same in two processes for
+the same constant. -/
+def fingerprint (info : ConstantInfo) : UInt64 :=
+  mixHash (hash info.levelParams) (mixHash info.type.hash ((info.value? (allowOpaque := true)).map (·.hash) |>.getD 0))
+
+/-- The constants of this file that the proof `v` and its lemmas name, the lemmas apart, each with its fingerprint:
+those the parent must hold as they are here. -/
+def localRefs (env : Environment) (lemmas : Array Lemma) (v : Expr) : Array (Name × UInt64) := Id.run do
+  let mut seen : NameSet := lemmas.foldl (·.insert ·.name) {}
+  let mut refs := #[]
+  for e in #[v] ++ lemmas.map (·.type) ++ lemmas.map (·.value) do
+    for c in e.getUsedConstants do
+      if seen.contains c then continue
+      seen := seen.insert c
+      if (env.getModuleIdxFor? c).isSome then continue
+      if let some info := env.find? c then refs := refs.push (c, fingerprint info)
+  return refs
+
 /-- What a helper reports for a block it proved: the messages the block logged and, when it can be sent,
-its closed proof (an admitted goal's `sorry` included) with the lemmas it made. -/
+its closed proof (an admitted goal's `sorry` included) with the lemmas it made and the constants of this file it
+names (`localRefs`). -/
 def blockReport (auxName : Name) (decl : MetavarDecl) (fvars : Array Expr) (mvarId : MVarId) (msgs0 : Nat)
-    (env0 : Environment) : TermElabM (Array SerialMessage × Option (ByteArray × Array Lemma)) := do
+    (env0 : Environment) :
+    TermElabM (Array SerialMessage × Option (ByteArray × Array Lemma × Array (Name × UInt64))) := do
   let logged := (allMessages (← Core.getMessageLog)).extract msgs0 (← logSize)
   let messages ← logged.mapM (·.serialize)
   let v ← instantiateMVars (mkMVar mvarId)
   if v.hasMVar then note "block proof has metavariables"; return (messages, none)
   let some lemmas ← addedLemmas env0 auxName | return (messages, none)
-  match Codec.encode (← closeValue decl fvars v) with
-  | .ok bytes => return (messages, some (bytes, lemmas))
+  let closed ← closeValue decl fvars v
+  match Codec.encode closed with
+  | .ok bytes => return (messages, some (bytes, lemmas, localRefs (← getEnv) lemmas closed))
   | .error why => note s!"block proof not sent: {why}"; return (messages, none)
 
 def encodeNames (names : List Name) : Codec.M Unit := do
@@ -625,16 +646,19 @@ def encodeLemma (l : Lemma) : Codec.M Unit := do
   Codec.nat l.limits.maxHeartbeats
   Codec.nat l.limits.maxRecDepth
 
-def encodeReport (messages : Array SerialMessage) (proof? : Option (ByteArray × Array Lemma))
+def encodeReport (messages : Array SerialMessage) (proof? : Option (ByteArray × Array Lemma × Array (Name × UInt64)))
     : Except String ByteArray :=
   Codec.runWriter do
     Codec.nat messages.size
     for m in messages do Codec.str (toJson m).compress
     match proof? with
-    | some (bytes, lemmas) =>
+    | some (bytes, lemmas, refs) =>
       Codec.byte 1
       Codec.nat lemmas.size
       for l in lemmas do encodeLemma l
+      Codec.nat refs.size
+      -- A name as a term's: `Name.toString` and `String.toName` do not give back every name.
+      for (c, fp) in refs do encodeTerm (.const c []); Codec.nat fp.toNat
       Codec.raw bytes
     | none => Codec.byte 0
 
@@ -764,6 +788,9 @@ structure Report where
   messages   : Array SerialMessage
   /-- The proof, with the lemmas it needs in an order that adds each before its users. -/
   proof?     : Option (Expr × Array Lemma)
+  /-- The constants of this file that the proof and its lemmas name, the lemmas apart, with their fingerprints in
+  the helper (`localRefs`). -/
+  refs       : Array (Name × UInt64) := #[]
 
 def decodeNames : Codec.D (List Name) := do
   let n ← Codec.rnat
@@ -795,21 +822,27 @@ def decodeMessages : Codec.D (Array SerialMessage) := do
     | .error e => throw e
   return messages
 
-def decodeBody : Codec.D (Array SerialMessage × Option (Expr × Array Lemma)) := do
+def decodeBody : Codec.D (Array SerialMessage × Option (Expr × Array Lemma) × Array (Name × UInt64)) := do
   let messages ← decodeMessages
-  if (← Codec.rbyte) == 0 then return (messages, none)
+  if (← Codec.rbyte) == 0 then return (messages, none, #[])
   let n ← Codec.rnat
   let mut lemmas := #[]
   for _ in [:n] do lemmas := lemmas.push (← decodeLemma)
+  let k ← Codec.rnat
+  let mut refs := #[]
+  for _ in [:k] do
+    let .const c _ ← decodeTerm | throw "bad reference"
+    refs := refs.push (c, (← Codec.rnat).toUInt64)
   let r ← get
   let proof ← Codec.decode (r.buf.extract r.pos r.buf.size)
-  return (messages, some (proof, lemmas))
+  return (messages, some (proof, lemmas), refs)
 
 def decodeReport (bytes : ByteArray) : Except String Report := do
   if bytes.size < 16 then throw "short report"
-  let (messages, proof?) ← decodeBody.run' { buf := bytes.extract 16 bytes.size }
+  let (messages, proof?, refs) ← decodeBody.run' { buf := bytes.extract 16 bytes.size }
   let word := readWord bytes 8
-  return { heartbeats := readWord bytes 0, charged := word % 2 ^ 63, overflowed := word ≥ 2 ^ 63, messages, proof? }
+  return { heartbeats := readWord bytes 0, charged := word % 2 ^ 63, overflowed := word ≥ 2 ^ 63, messages, proof?,
+           refs }
 
 /-- The helper's report on block `p`, if it wrote one. -/
 def helperReport (s : Session) (p : Pending) : TermElabM (Option Report) := do
@@ -828,6 +861,19 @@ def constantsAvailable (v : Expr) : TermElabM Bool := do
     unless (← getEnv).contains c do
       try discard <| realizeGlobalConstNoOverloadCore c catch _ => pure ()
       unless (← getEnv).contains c do note s!"constant {c} unavailable"; return false
+  return true
+
+/-- Whether each constant of this file that a helper's proof names is here as it was in the helper. A numbered
+name such as `D._simp_1` is given in each process to the first lemma it makes, and the two make different ones once
+they prove different blocks: a lemma one of them takes from Lean's cache of auxiliary lemmas (`mkAuxLemma`), where
+its own block made it, the other makes, under the next number. A proof naming the helper's `D._simp_1` was then
+added here with the parent's, another lemma, unchecked, and the proof's kernel check failed at the end, which
+refused a correct proof (B599). -/
+def refsHeld (refs : Array (Name × UInt64)) : TermElabM Bool := do
+  for (c, fp) in refs do
+    unless ← constantsAvailable (.const c []) do return false
+    let some info := (← getEnv).find? c | note s!"constant {c} unavailable"; return false
+    unless fingerprint info == fp do note s!"constant {c} is another here"; return false
   return true
 
 /-- Adds `decl` here; on refusal the environment is as before, and the reason noted. -/
@@ -905,9 +951,10 @@ def settleFromReport (p : Pending) (r : Report) : TermElabM Bool := do
   for m in r.messages do logMessage { m.toMessage with data := .tagged m.kind m.data }
   let settled ← Meta.withoutHeartbeats do
     if let some (v, lemmas) := r.proof? then
-      if ← addLemmas lemmas then
-        if ← constantsAvailable v then
-          if ← addAux p v then return true
+      if ← refsHeld r.refs then
+        if ← addLemmas lemmas then
+          if ← constantsAvailable v then
+            if ← addAux p v then return true
       setEnv env; setDeclNGen ngen; auxRef.set aux
     if r.messages.any (·.severity == .error) then return ← addAux p (← admitted p)
     return false

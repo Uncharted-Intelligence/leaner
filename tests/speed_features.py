@@ -3034,6 +3034,32 @@ class SpeedFeatures(unittest.TestCase):
         self.assertEqual(sorted(plain["warnings"]), [f"note {i}" for i in range(6)])
         self.assertEqual(sorted(helped["warnings"]), sorted(plain["warnings"]))
 
+    def test_block_helpers_keep_apart_lemmas_that_share_a_name(self):
+        # A numbered name such as `proof._simp_1` is given in each process to the first lemma it makes. With one
+        # helper, forked at the first block, the parent takes that block (the helper starts later) and naps in it, and
+        # its `simp only [Nat.lt_irrefl, ...]` makes the lemma `(n < n) = False` under the block's name; the helper
+        # takes the second and the third blocks. Between them the main proof needs that lemma again: the parent takes
+        # it from Lean's cache of auxiliary lemmas, the helper makes it as `proof._simp_1`, which its third block's
+        # proof names. The parent's next lemma, `(n <= n) = True`, is its own `proof._simp_1`, with which the third
+        # block was settled, and the kernel refused the proof at the end ("application type mismatch"), which `lean`
+        # accepts (B599).
+        cmd = ("theorem proof : True := by\n"
+               "  have h0 : ∀ a : Nat, ¬ (a < a) := by\n    sleep 1500\n    intro a\n"
+               "    simp only [Nat.lt_irrefl, not_false_eq_true]\n"
+               "  have h1 : True := by trivial\n"
+               "  have hb : ∀ b : Nat, ¬ (b < b) := fun b => Nat.lt_irrefl b\n"
+               "  simp only [Nat.lt_irrefl] at hb\n"
+               "  have h2 : ∀ c : Nat, ¬ (c < c) := by\n    intro c\n"
+               "    simp only [Nat.lt_irrefl, not_false_eq_true]\n"
+               "  have hc : ∀ d : Nat, d ≤ d := fun d => Nat.le_refl d\n"
+               "  simp only [Nat.le_refl] at hc\n"
+               "  trivial")
+        eager = dict(LEANER_BLOCK_FORK_AFTER_MS="0", LEANER_BLOCK_MIN="1", LEANER_BLOCK_MEAN_MS="0")
+        for flags in ((), ("--block-helpers", "1")):
+            with self.subTest(flags=flags):
+                verdict = batch([request("proof", cmd)], "--mode", "pool", "--jobs", "1", *flags, env=eager)[0]
+                self.assertTrue(verdict["ok"], (verdict["errors"], verdict["decls"]))
+
     def test_block_helpers_keep_the_kernel_checks_lean_makes(self):
         # A block a helper proved came back as a theorem of its own, which the kernel checked apart, its heartbeats
         # counted from 0, where `lean` checks a block's proof inside the proof that contains it, in one count: two
