@@ -43,7 +43,10 @@ Each argument is one of:
   must bind its variables (`autoImplicit` off), and linters do not run.
 - **a folder**: every `.lean` file in it and in its subfolders, in name order.
   Files and folders whose names start with a dot, such as `.lake` and `.git`,
-  are skipped, and a folder that a link leads back to is read once.
+  are skipped, and a folder that a link leads back to is read once. A file is
+  checked and reported once however often it is given, alone or in a folder,
+  as long as each time names it by the same path: `./a.lean`, `a.lean` and
+  `.//a.lean` are one, but an absolute path and a relative one are two.
 - **a `.jsonl` file**: a list of proofs, one JSON object per line, each with the
   statement it must prove (see below).
 

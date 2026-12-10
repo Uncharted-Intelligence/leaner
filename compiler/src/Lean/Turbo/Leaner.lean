@@ -487,6 +487,19 @@ def output (s : Settings) (v : Verdict) (line : String) : IO Unit := do
 UTF-8 become U+FFFD, so that a stray byte, say in a comment, does not end the whole run. -/
 @[extern "lean_decode_lossy_utf8"] private opaque decodeLossyUTF8 (a : @& ByteArray) : String
 
+/-- An input as the report names it and as it is read, the same however it is written: runs of `/` as one, no `/` at
+its end (but in `/` itself) and no `./` before it. A folder given as `Solutions/` named its files
+`Solutions//Two.lean`, and `./` named them `/Two.lean`, as if they were at the root (B609). -/
+def inputName (input : String) : String :=
+  let chars := input.toList.foldr (init := []) fun c rest =>
+    if c == '/' && rest.head? == some '/' then rest else c :: rest
+  let chars := if chars.length > 1 && chars.getLast? == some '/' then chars.dropLast else chars
+  (dropDots chars).foldl String.push ""
+where
+  dropDots : List Char → List Char
+    | '.' :: '/' :: rest => if rest.isEmpty then ['.', '/'] else dropDots rest
+    | chars => chars
+
 /-- The `.lean` files of one input, as requests grouped by their imports, and the files that cannot be. A file that
 cannot be read, or a directory that cannot be listed, say for want of permission, is reported as a wrong proof with
 why, as one that does not exist is, and the input's other files are still checked: either ended the whole run with
@@ -520,7 +533,12 @@ still are: one list that does not exist, or has a line that is not a JSON object
 anything (B591). -/
 def collect (s : Settings) :
     IO (Array (HeaderSpec × Bool × Array Job) × Array Verdict × Array (String × Nat)) := do
-  let lists := s.inputs.filter (·.endsWith ".jsonl")
+  -- Each input once, however it is written, and each file once, given or in a folder given: one given twice was
+  -- checked twice and reported twice under one name (B609).
+  let inputs := s.inputs.foldl (init := #[]) fun seen input =>
+    let input := inputName input
+    if seen.contains input then seen else seen.push input
+  let lists := inputs.filter (·.endsWith ".jsonl")
   let mut proofs := #[]
   let mut unread := #[]
   for list in lists do
@@ -534,10 +552,17 @@ def collect (s : Settings) :
       unread := unread.push (if (why.splitOn list).length > 1 then why else s!"{list}: {why}", n)
   let mut byImports : Std.HashMap HeaderSpec (Array Job) := {}
   let mut failed := #[]
-  for input in s.inputs.filter (!·.endsWith ".jsonl") do
+  let mut named : Std.HashSet String := {}
+  for input in inputs.filter (!·.endsWith ".jsonl") do
     let (jobs, bad) ← fileJobs input
-    failed := failed ++ bad
-    for (spec, job) in jobs do byImports := byImports.alter spec (some <| ·.getD #[] |>.push job)
+    for v in bad do
+      unless named.contains v.id do
+        named := named.insert v.id
+        failed := failed.push v
+    for (spec, job) in jobs do
+      unless named.contains job.id do
+        named := named.insert job.id
+        byImports := byImports.alter spec (some <| ·.getD #[] |>.push job)
   let files := byImports.toArray.qsort (·.1.sortKey < ·.1.sortKey) |>.map fun (spec, jobs) => (spec, true, jobs)
   let lists := if proofs.isEmpty then #[] else #[(.imports (s.imports.getD "Mathlib"), false, proofs)]
   return (files ++ lists, failed, unread)

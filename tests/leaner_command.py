@@ -518,6 +518,26 @@ class LeanerCheck(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertEqual([json.loads(line)["id"] for line in done.stdout.splitlines()], ["linked/a.lean"])
 
+    def test_a_file_is_named_and_checked_once_however_it_is_given(self):
+        # A folder given with a `/` at its end, as `leaner check Solutions/`, named its files `Solutions//a.lean`, and
+        # `./` named them `/a.lean`; a file or list given twice, or a file given and in a folder given, was checked and
+        # reported once for each time, under one name (B609).
+        folder = self.dir / "named"
+        folder.mkdir()
+        (folder / "a.lean").write_text("theorem t : 1 = 1 := rfl\n")
+        (folder / "l.jsonl").write_text(json.dumps(dict(id="p", target="t", statement="1 = 1",
+                                                         cmd="theorem t : 1 = 1 := rfl")) + "\n")
+        for cwd, args, ids in ((folder, ["./"], ["a.lean"]),
+                               (self.dir, ["named/"], ["named/a.lean"]),
+                               (self.dir, [".//named//"], ["named/a.lean"]),
+                               (self.dir, ["named/a.lean", "named/a.lean"], ["named/a.lean"]),
+                               (self.dir, ["named", "./named/a.lean"], ["named/a.lean"]),
+                               (folder, ["l.jsonl", "./l.jsonl"], ["p"])):
+            with self.subTest(args=args):
+                done = leaner("check", *args, "--json", "--imports", "Init", cwd=cwd, timeout=60)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertEqual([json.loads(line)["id"] for line in done.stdout.splitlines()], ids)
+
     def test_a_file_that_is_not_utf8_is_read_as_lean_reads_it(self):
         # `lean` reads bytes that are not UTF-8 as U+FFFD; here they stand in a comment, so the file is correct.
         # Such a file stopped the whole run (exit 2, no verdicts for the others).
