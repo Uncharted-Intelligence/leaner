@@ -25,7 +25,7 @@ from typing import Any
 from .batch import RequestLike, _coerce
 from .binary import LeanerEnv
 from .errors import LeanerError, LeanerUsageError
-from .options import strict_args
+from .options import json_line, strict_args
 from .results import CheckResult, GraphVerdict
 
 _INTERNED = re.compile(r"interned (\d+) declarations in (\d+) ms, wrote in (\d+) ms")
@@ -310,7 +310,7 @@ class LeanToolbox:
                     row["target"] = target
                 if statement is not None and "statement" not in row:
                     row["statement"] = statement
-                rows.append(json.dumps(row, ensure_ascii=False) + "\n")
+                rows.append(json_line(row, f"request {req.id!r}"))
             payload = "".join(rows)
         out = self._run(args, payload, allow_nonzero=True)
         results = [

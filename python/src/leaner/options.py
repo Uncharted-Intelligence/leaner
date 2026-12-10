@@ -8,8 +8,11 @@ instead of arriving as a non-zero exit from a subprocess.
 
 from __future__ import annotations
 
+import json
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from .errors import LeanerUsageError
 
@@ -24,6 +27,22 @@ ALL_MODES = (
 #: `kernel` belongs here: the binary dispatches it to the pool, so its checks run
 #: in forked workers where the cap is armed.
 _FORKING_MODES = ("pool", "fork", "kernel")
+
+
+def json_line(row: Mapping[str, Any], what: str) -> str:
+    """`row` as the line of JSON the engine reads, or a `LeanerUsageError` that names `what`.
+
+    Python's `json` writes a float NaN or infinity as `NaN` or `Infinity`, which is not JSON. The engine
+    cannot read such a line, and answers it under `parse-error-N` (a tactic server under `parse-error`),
+    never under the request's id: a resident checker waited forever for the request's verdict, a batch
+    checker reported that Leaner had broken its one-result-per-request guarantee, and a tactic server was
+    restarted as desynchronised (B584). Such a request is refused before anything is sent, as the engine
+    would refuse it.
+    """
+    try:
+        return json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n"
+    except (TypeError, ValueError) as exc:
+        raise LeanerUsageError(f"{what} cannot be sent as JSON: {exc}") from exc
 
 
 def strict_args(strict: bool) -> list[str]:

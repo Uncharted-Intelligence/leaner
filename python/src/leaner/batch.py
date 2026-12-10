@@ -42,8 +42,8 @@ from pathlib import Path
 from typing import Any
 
 from .binary import LeanerEnv
-from .errors import LeanerError, LeanerTimeout, LeanerUsageError
-from .options import BatchOptions
+from .errors import LeanerError, LeanerProtocolError, LeanerTimeout, LeanerUsageError
+from .options import BatchOptions, json_line
 from .results import CheckResult, TermResult
 
 
@@ -87,6 +87,13 @@ class CheckRequest:
 
 
 RequestLike = CheckRequest | Mapping[str, Any] | Sequence[str]
+
+
+def _errors_of(row: Mapping[str, Any]) -> list[str]:
+    """The reasons a verdict gives: `errors`, or a kernel answer's `error`."""
+    errors = row.get("errors")
+    found = [e for e in errors if isinstance(e, str)] if isinstance(errors, list) else []
+    return found or ([row["error"]] if isinstance(row.get("error"), str) else ["no reason given"])
 
 
 def _coerce(req: RequestLike, index: int) -> CheckRequest:
@@ -208,14 +215,17 @@ class BatchChecker:
                 f"request ids must be unique to match verdicts to requests; repeated: "
                 f"{', '.join(dupes[:5])}"
             )
-        payload = "".join(json.dumps(r.to_json(), ensure_ascii=False) + "\n" for r in reqs)
+        payload = "".join(json_line(r.to_json(), f"request {r.id!r}") for r in reqs)
         rows = self._run(payload)
         by_id = {str(row.get("id")): row for row in rows}
         missing = [i for i in ids if i not in by_id]
         if missing:
+            asked = set(ids)
+            extra = [f"{k}: {'; '.join(_errors_of(row))}" for k, row in by_id.items() if k not in asked]
             raise LeanerError(
                 f"Leaner returned no verdict for {len(missing)} request(s), which breaks its "
                 f"one-result-per-request guarantee; first missing: {missing[0]!r}"
+                + (f"; verdicts for no request: {'; '.join(extra[:3])}" if extra else "")
             )
         return by_id
 
@@ -458,16 +468,18 @@ class ResidentChecker:
                 f"request ids must be unique to match verdicts to requests; repeated: "
                 f"{', '.join(dupes[:5])}"
             )
+        # Before anything is announced or sent: a row the engine cannot read is refused here (B584).
+        lines = [json_line(r, f"request {i!r}") for r, i in zip(rows, ids)]
         with self._write_lock:
             self._announced, self._cancel_after_write = set(ids), set()
-        return self._send_and_read(rows, ids)
+        return self._send_and_read(lines, ids)
 
-    def _send_and_read(self, rows: list[dict[str, Any]], ids: list[str]) -> Iterator[dict[str, Any]]:
+    def _send_and_read(self, lines: list[str], ids: list[str]) -> Iterator[dict[str, Any]]:
         self._drain()
         self.start()
         proc = self._proc
         assert proc is not None and proc.stdin is not None and proc.stdout is not None
-        payload = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
+        payload = "".join(lines)
         try:
             with self._write_lock:
                 # Cancels asked for before the engine knew these ids go right after them.
@@ -504,6 +516,14 @@ class ResidentChecker:
                 continue
             rid = str(obj.get("id"))
             if rid not in pending:
+                if rid.startswith("parse-error-") and obj.get("ok") is False:
+                    # A line of this batch that the engine could not read, answered under its position: its
+                    # request will have no verdict of its own, and waiting for one waited forever (B584).
+                    self.close()
+                    raise LeanerProtocolError(
+                        f"Leaner could not read a request of this batch ({'; '.join(_errors_of(obj))}); "
+                        f"it is restarted on the next call"
+                    )
                 # A verdict for a request of an earlier, abandoned batch, or a
                 # duplicate; nothing here is waiting for it.
                 continue

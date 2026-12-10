@@ -52,7 +52,7 @@ from .errors import (
     LeanerTimeout,
     LeanerUsageError,
 )
-from .options import strict_args
+from .options import json_line, strict_args
 from .results import ProofState, ServerStats, StepResult
 
 
@@ -383,7 +383,7 @@ class TacticServer:
             raise LeanerProtocolError("tactic server has no pipes")
         self._seq += 1
         request_id = f"lt-{self.server_id}-{self._seq}"
-        wire = json.dumps({"id": request_id, **dict(payload)}, ensure_ascii=False) + "\n"
+        wire = json_line({"id": request_id, **dict(payload)}, f"request {request_id}")
 
         result: dict[str, Any] = {}
         failure: list[BaseException] = []

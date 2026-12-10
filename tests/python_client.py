@@ -8,7 +8,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "python/src"))
-from leaner import BatchChecker, LeanerError, LeanerTimeout, ResidentChecker, TacticServer, build, check_files, lake
+from leaner import (BatchChecker, LeanerError, LeanerTimeout, LeanerUsageError, ResidentChecker, TacticServer, build,
+                    check_files, lake)
 from leaner.aio import AsyncTacticServer
 
 
@@ -111,6 +112,14 @@ def main():
             break
         assert first.ok
         assert not any(r.ok for r in checker.check([dict(row, id=str(i), statement="False") for i in range(4)]))
+        # A float NaN is written as `NaN`, which is not JSON: the engine answered the line under `parse-error-N`,
+        # and the request's own verdict was waited for forever. It is refused before it is sent (B584).
+        try:
+            checker.check([dict(row, id="nan", metadata={"score": float("nan")})])
+            raise AssertionError("a request holding a NaN was sent")
+        except LeanerUsageError as error:
+            assert "cannot be sent as JSON" in str(error), error
+        assert checker.check([row])[0].ok
     with TacticServer(**common) as server:
         state = server.init("theorem clientState : True := by")
         steps = server.apply_many(state, ["trivial", "trivial", "sorry"])

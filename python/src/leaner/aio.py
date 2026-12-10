@@ -40,7 +40,7 @@ from .errors import (
     LeanerTimeout,
     LeanerUsageError,
 )
-from .options import strict_args
+from .options import json_line, strict_args
 from .results import ProofState, ServerStats, StepResult
 from .tactic import DEFAULT_IMPORTS, _HARD_TIMEOUT_EXIT_CODE, _as_names, tactic_server_command
 
@@ -485,6 +485,8 @@ class AsyncTacticServer:
             self._seq += 1
             request_id = f"lt-{self.server_id}-{self._seq}"
             request = {"id": request_id, **payload}
+            # Refused before anything is sent, as the transport would write it (B584).
+            json_line(request, f"request {request_id}")
             starting = False
             try:
                 await self._ensure_started_unlocked()

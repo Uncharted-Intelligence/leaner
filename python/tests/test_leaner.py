@@ -13,7 +13,8 @@ import importlib
 import os
 import sys
 import textwrap
-from collections.abc import Iterable
+import threading
+from collections.abc import Callable, Iterable
 from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Any
@@ -82,6 +83,60 @@ def test_resident_checker_keeps_one_process_across_batches(fake: Path) -> None:
         assert rc.batches == 2 and rc.verdicts == 3
     assert not rc.running
 
+
+
+def _within(seconds: float, call: Callable[[], Any], unblock: Callable[[], None]) -> Any:
+    """`call()`, which must return or raise within `seconds`. Past that, `unblock()` ends its wait and the
+    test fails, rather than waiting with it."""
+    outcome: list[tuple[bool, Any]] = []
+
+    def run() -> None:
+        try:
+            outcome.append((True, call()))
+        except BaseException as exc:  # noqa: BLE001 - raised again below
+            outcome.append((False, exc))
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(seconds)
+    if worker.is_alive():
+        unblock()
+        worker.join(10)
+        pytest.fail(f"still waiting after {seconds} s")
+    ok, value = outcome[0]
+    if not ok:
+        raise value
+    return value
+
+
+def test_a_request_the_engine_cannot_read_is_not_waited_for(fake: Path) -> None:
+    """Python's `json` writes a float NaN as `NaN`, which is not JSON: the engine cannot read the line,
+    and answers it under `parse-error-N`, never under the request's id. The resident checker waited for
+    that id forever, and the batch checker blamed the engine (B584). Such a request is refused before it
+    is sent; and a line the engine cannot read all the same ends the batch with the engine's reason."""
+    row = {"id": "a", "cmd": "theorem a : 1 = 1 := rfl", "metadata": {"score": float("nan")}}
+    with resident(fake) as rc:
+        with pytest.raises(LeanerUsageError, match="request 'a' cannot be sent as JSON"):
+            _within(10, lambda: rc.check([row]), rc.close)
+        pid = rc._proc.pid
+        # Nothing was sent: the same process answers the next batch.
+        assert _within(10, lambda: rc.check([dict(row, metadata={"score": 0.5})]), rc.close)[0].ok
+        assert rc._proc.pid == pid
+    with pytest.raises(LeanerUsageError, match="request 'a' cannot be sent as JSON"):
+        checker(fake).check([row])
+
+    # A number of more than 10,000 digits, which the engine refuses to read, and which Python writes once
+    # its own limit on integer digits is lifted.
+    limit = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(0)
+    try:
+        with resident(fake) as rc:
+            big = dict(row, metadata={"n": 10 ** 10_001})
+            with pytest.raises(LeanerProtocolError, match="could not read a request of this batch"):
+                _within(10, lambda: rc.check([big]), rc.close)
+            assert _within(10, lambda: rc.check([dict(row, metadata=None)]), rc.close)[0].ok
+    finally:
+        sys.set_int_max_str_digits(limit)
 
 def test_resident_checker_keeps_an_unread_verdict_out_of_the_next_batch(fake: Path) -> None:
     # "First proof that passes wins": the rest of the batch is left unread. Its verdicts stayed in the

@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import time
 
@@ -106,6 +107,20 @@ def parse_args(argv: list[str]) -> dict[str, object]:
     return opts
 
 
+def unreadable(line: str) -> str | None:
+    """Why the engine cannot read `line`, as it reads one: `NaN` and `Infinity` are not JSON, and it
+    refuses a number of more than 10,000 digits (docs/checking.md)."""
+    def refuse(name: str) -> None:
+        raise ValueError(f"{name} is not JSON")
+    if re.search(r"[0-9]{10001}", line):
+        return "a number with more than 10,000 digits"
+    try:
+        json.loads(line, parse_constant=refuse)
+    except ValueError as exc:
+        return f"not JSON: {exc}"
+    return None
+
+
 def run_batch(stream: bool = False, kernel: bool = False) -> None:
     time.sleep(float(os.environ.get("FAKE_LEANER_STARTUP_S", "0")))
     out = []
@@ -116,6 +131,15 @@ def run_batch(stream: bool = False, kernel: bool = False) -> None:
         if not line:
             continue
         n += 1
+        why = unreadable(line)
+        if why is not None:
+            # As the engine: answered under the line's position, not under an id it could not read.
+            row = {"id": f"parse-error-{n}", "ok": False, "errors": [why], "ms": 0}
+            if stream:
+                print(json.dumps(row), flush=True)
+            else:
+                out.append(row)
+            continue
         req = json.loads(line)
         if stream and req.get("op") == "cancel":
             # As the engine: a request still being checked stops and is answered as canceled; the cancel itself
