@@ -3241,6 +3241,23 @@ class SpeedFeatures(unittest.TestCase):
                 self.assertIn("block 2: a report made for another statement", trace)
                 self.assertEqual((helped["ok"], helped["errors"]), (plain["ok"], plain["errors"]))
 
+    def test_block_helpers_leave_the_blocks_theorems_out_of_a_files_decls(self):
+        # A verdict's `decls` leaves out the blocks' own theorems (`t._pb.1.3`) and what is named under them
+        # (docs/performance.md), as a candidate's always did; a whole file's (`--strict --files`) listed them (B676).
+        text = ("theorem t : True := by\n" +
+                "".join(f"  have _h{i} : ∀ a b c d : Nat, a + 2 * b + 3 * c + 4 * d + {i} ≥ {i} + a := by\n    omega\n"
+                        for i in range(6)) + "  trivial\n")
+        eager = dict(LEANER_BLOCK_FORK_AFTER_MS="0", LEANER_BLOCK_MIN="1", LEANER_BLOCK_MEAN_MS="0")
+        [got], trace = traced_batch([dict(id="file", cmd=text)], "--mode", "pool", "--jobs", "1", "--block-helpers", "1",
+                                    "--strict", "--files", env=eager)
+        self.assertTrue(got["ok"], got["errors"])
+        # A file's theorem prints its trace as messages. A helper proved a block: the parent claimed fewer than six.
+        log = trace + "\n".join(got["warnings"])
+        self.assertIn("forked helper", log)
+        self.assertLess(log.count("claimed by parent"), 6, log)
+        self.assertIn("t", got["decls"])
+        self.assertEqual([d for d in got["decls"] if "_pb" in d.split(".")], [])
+
     def test_block_helpers_drop_a_block_whose_branch_is_rolled_back(self):
         # `any_goals` runs its tactic on each goal and restores the state, messages included, where it fails. Here the
         # block fails on the first goal (`h : b = false`), its error logged as `have` logs it, and `exact Or.inl rfl`

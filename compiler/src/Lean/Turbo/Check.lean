@@ -2498,7 +2498,9 @@ def checkFile (base : Command.State) (src : String) (rl : Bool) (fileName := "<c
     let mut bad := if rl then axioms.filter (fun n => ![``propext, ``Classical.choice, ``Quot.sound].contains n) else #[]
     if rl && usedSorry && !bad.contains ``sorryAx then
       bad := bad.push ``sorryAx
-    pure { result with ok := bad.isEmpty, usedSorry, declaredAxiom := declared, decls := names.map toString,
+    -- The blocks' own theorems (`--block-helpers`) are no declarations of the file, as for a candidate (B676).
+    pure { result with ok := bad.isEmpty, usedSorry, declaredAxiom := declared,
+                       decls := (names.filter (!ParallelBlocks.isAux ·)).map toString,
                        axioms := axioms.map toString, badAxioms := bad.map toString,
                        errors := if bad.isEmpty then #[] else #["the file depends on untrusted axioms"] }
   catch e => pure { errors := #[e.toString] }
