@@ -4537,6 +4537,18 @@ class SpeedFeatures(unittest.TestCase):
             self.assertEqual(batch([], "--imports", "Init", "--mode", "pool", "--save-snapshot", snap), [])
             self.assertEqual(sorted(os.listdir(directory)), ["init.snap", "init.snap.deps"])
 
+    def test_a_snapshot_whose_stamps_cannot_be_written_leaves_no_image(self):
+        # The image is put in place before its stamps (`.deps`) are written. When they could not be (here a directory
+        # stands where they go), the save failed and left the image, a snapshot without its stamps (B678).
+        with tempfile.TemporaryDirectory(prefix="leaner-snapshot-") as directory:
+            snap = os.path.join(directory, "init.snap")
+            os.mkdir(snap + ".deps")
+            p = subprocess.run([LEAN, "-j2", "--turbo", "--imports", "Init", "--mode", "pool", "--jobs", "1",
+                                "--spares", "0", "--save-snapshot", snap], input="", text=True, capture_output=True,
+                               timeout=120, env=dict(os.environ, LEAN_NUM_THREADS="2"))
+            self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertEqual(sorted(os.listdir(directory)), ["init.snap.deps"], p.stderr)
+
     def test_a_streaming_pool_ends_when_its_last_worker_is_gone(self):
         # With its input still open such a pool went on reading requests, and nothing answered them: a client
         # waited for ever. It ends instead, and a client that sees a pool end starts another.

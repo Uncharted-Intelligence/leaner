@@ -256,7 +256,7 @@ index 6499b80..36204ba 100644
  structure Context where
    /--
 diff --git a/src/Lean/Elab/Frontend.lean b/src/Lean/Elab/Frontend.lean
-index 8ec4fec..d6ff221 100644
+index 8ec4fec..fcd5c40 100644
 --- a/src/Lean/Elab/Frontend.lean
 +++ b/src/Lean/Elab/Frontend.lean
 @@ -2,6 +2,7 @@
@@ -379,7 +379,7 @@ index 8ec4fec..d6ff221 100644
          regions := regions ++ (← readModuleArtifactRegions moduleArts[i]!)
          i := i + numWorkers
        return regions))
-@@ -226,7 +293,56 @@ private unsafe def loadIncrSnapshot (fname : System.FilePath) :
+@@ -226,7 +293,62 @@ private unsafe def loadIncrSnapshot (fname : System.FilePath) :
      depRegions := depRegions ++ (← IO.ofExcept t.get)
    -- The snapshot region itself references every loaded dep region.
    let (data, _region) ← CompactedRegion.read (α := IncrSnapshot) fname depRegions
@@ -399,7 +399,13 @@ index 8ec4fec..d6ff221 100644
 +  let groups := deps.artifacts.flatMap fun a =>
 +    #[a.oleanParts.map (·.toString), a.irParts.map (·.toString)].filter (!·.isEmpty)
 +  packSnapshotImage image.toString snapshot.toString groups
-+  IO.FS.writeFile (image.addExtension "deps") (toJson { image := true : IncrDeps }).compress
++  -- The image is in place now: one whose stamps cannot be written is no snapshot to load, and goes with them, the
++  -- error standing (Leaner: B678).
++  try IO.FS.writeFile (image.addExtension "deps") (toJson { image := true : IncrDeps }).compress
++  catch e =>
++    for f in [image, image.addExtension "deps"] do
++      try IO.FS.removeFile f catch _ => pure ()
++    throw e
 +  IO.FS.removeFile snapshot
 +  IO.FS.removeFile (snapshot.addExtension "deps")
 +
@@ -437,7 +443,7 @@ index 8ec4fec..d6ff221 100644
  
  /--
  Resolves every `SnapshotTask.cancelTk?` reachable from the given snapshot tree so that the
-@@ -312,26 +428,12 @@ def runFrontend
+@@ -312,26 +434,12 @@ def runFrontend
          mainModuleName, opts, trustLevel, plugins
        }
    let old? ← incrLoadFileName?.mapM fun incrFile => do
@@ -467,7 +473,7 @@ index 8ec4fec..d6ff221 100644
    let processor := Language.Lean.process
    let snap ← processor setup old? ctx
    let snaps := Language.toSnapshotTree snap
-@@ -354,12 +456,13 @@ def runFrontend
+@@ -354,12 +462,13 @@ def runFrontend
    -- `regionsToModuleArtifacts`), needed to map the snapshot back in before we can access `env`.
    let saveSnap (incrFile : System.FilePath) (snapToSave : Language.Lean.InitialSnapshot) :
        IO Unit := do
