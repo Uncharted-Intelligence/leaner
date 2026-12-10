@@ -278,6 +278,28 @@ def test_resident_checker_keeps_an_unread_verdict_out_of_the_next_batch(fake: Pa
         assert [r.ok for r in rc.check([{"cmd": cmd} for cmd in passing])] == [True, True, True]
 
 
+def test_a_batch_read_again_after_a_later_one_gives_every_verdict(fake: Path) -> None:
+    """A batch you stop reading is cancelled before the next one is sent. Read again after that, its iterator ended
+    quietly after the verdicts it had given, as if the batch were done: the later batch read off the rest by emptying
+    the very set the first was waiting on (B664). It now gives each request's verdict, `canceled` for those the later
+    batch stopped; and one resumed after `close` says its verdicts were lost instead of reading another process."""
+    with resident(fake) as rc:
+        first = rc.check_unordered([("a", "theorem a : 1 = 1 := rfl"), ("b", "HOLD"), ("c", "HOLD")])
+        got = [next(first)]
+        assert [(v.id, v.ok) for v in rc.check_unordered([("d", "theorem d : 1 = 1 := rfl")])] == [("d", True)]
+        got += list(first)
+        assert sorted((v.id, v.ok, v.canceled) for v in got) == [
+            ("a", True, False), ("b", False, True), ("c", False, True)]
+        assert [v.ok for v in rc.check([("a", "theorem a : 1 = 1 := rfl"), ("b", "BOOM")])] == [True, False]
+        held = rc.check_unordered([("e", "theorem e : 1 = 1 := rfl"), ("f", "HOLD")])
+        assert next(held).id == "e"
+        rc.close()
+        assert rc.check([("g", "theorem g : 1 = 1 := rfl")])[0].ok
+        with pytest.raises(LeanerError, match="lost.*'f'"):
+            next(held)
+        assert rc.check([("h", "theorem h : 1 = 1 := rfl")])[0].ok
+
+
 def test_a_cancel_before_the_batch_is_written_still_cancels(fake: Path) -> None:
     """`cancel` from another thread while `check_unordered` is consumed: the batch is written only after the
     one before it, left unread, has been read off. A cancel that came first went to the engine, which did not

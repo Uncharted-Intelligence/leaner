@@ -134,6 +134,19 @@ def _coerce(req: RequestLike, index: int) -> CheckRequest:
     )
 
 
+class _Batch:
+    """A batch being read: the ids still without a verdict, and the verdicts a later batch, or `close`, read off
+    for it while it was not being read (B664)."""
+
+    __slots__ = ("pending", "early", "lost")
+
+    def __init__(self, ids: Iterable[str]) -> None:
+        self.pending = set(ids)
+        self.early: list[dict[str, Any]] = []
+        #: Why the batch's process is no longer its own to read, once it is not.
+        self.lost: str | None = None
+
+
 def _abandon_resident(process: subprocess.Popen[str], scratch: str | None) -> None:
     """A resident engine and the directory made for it, when its checker is lost without `close`, or the
     interpreter exits with it open: ended and removed, as `close` does, waiting less (B661)."""
@@ -412,7 +425,8 @@ class ResidentChecker:
         self._write_lock = threading.Lock()
         #: Ids of the last batch sent whose verdicts have not been read. A batch that is not read to its
         #: end leaves them here, and their verdicts in the pipe.
-        self._unread: set[str] = set()
+        #: The batch last sent, until it has every verdict; the next batch, or `close`, takes over from it.
+        self._batch: _Batch | None = None
         #: Ids of the batch asked for and not written yet (a batch is written once the one before it, if left
         #: unread, has been read off), and those of them `cancel` was called for meanwhile: the engine does not
         #: know them yet, so their cancels are sent right after the batch. Both under `_write_lock`.
@@ -468,7 +482,9 @@ class ResidentChecker:
         if self._finalizer is not None:
             self._finalizer.detach()
             self._finalizer = None
-        self._unread = set()
+        batch, self._batch = self._batch, None
+        if batch is not None:
+            batch.lost = "the checker was closed"
         if proc is not None:
             try:
                 if proc.stdin:
@@ -505,23 +521,31 @@ class ResidentChecker:
     def _drain(self) -> None:
         """Cancel and read off what the previous batch left unread. Verdicts are matched to requests by
         id: left in the pipe, one of them was taken for the verdict of a request of the next batch with
-        the same id, and the ids a batch gets by default are the same in every batch."""
-        stale, self._unread = self._unread, set()
+        the same id, and the ids a batch gets by default are the same in every batch. They are kept for
+        that batch, whose iterator gives them if it is read again: it ended quietly instead, as if done
+        (B664)."""
+        batch, self._batch = self._batch, None
+        if batch is None or not batch.pending:
+            return
+        batch.lost = "a later batch found Leaner exited"
         proc = self._proc
-        if not stale or proc is None or proc.stdout is None:
+        if proc is None or proc.stdout is None:
             return
         try:
-            self._write("".join(json.dumps({"op": "cancel", "id": rid}) + "\n" for rid in sorted(stale)))
+            self._write("".join(json.dumps({"op": "cancel", "id": rid}) + "\n" for rid in sorted(batch.pending)))
         except (BrokenPipeError, OSError):
             return self.close()
-        while stale:
+        while batch.pending:
             line = proc.stdout.readline()
             if not line:
                 return self.close()
             try:
-                stale.discard(str(json.loads(line).get("id")))
-            except (json.JSONDecodeError, AttributeError):
+                obj = json.loads(line)
+            except json.JSONDecodeError:
                 continue
+            if isinstance(obj, dict) and str(obj.get("id")) in batch.pending:
+                batch.pending.discard(str(obj.get("id")))
+                batch.early.append(obj)
 
     def _exchange_rows(self, rows: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
         """Send request rows (checks, races) and yield the verdicts, one per row id. The ids are announced
@@ -560,8 +584,9 @@ class ResidentChecker:
             raise LeanerError(
                 "Leaner exited before the batch could be sent; it is restarted on the next call"
             ) from exc
-        pending = self._unread = set(ids)
-        while pending:
+        batch = self._batch = _Batch(ids)
+        pending = batch.pending
+        while pending and batch.lost is None:
             line = proc.stdout.readline()
             if not line:
                 code = proc.poll()
@@ -597,6 +622,16 @@ class ResidentChecker:
             pending.discard(rid)
             self.verdicts += 1
             yield obj
+        # Read again after a later batch, or `close`, took over the process: the verdicts read off for it, then
+        # an error for any request left without one (B664).
+        while batch.early:
+            self.verdicts += 1
+            yield batch.early.pop(0)
+        if pending:
+            raise LeanerError(
+                f"{len(pending)} verdict(s) of this batch were lost while it was not being read: {batch.lost}. "
+                f"First missing: {sorted(pending)[0]!r}"
+            )
         self.batches += 1
 
     def check(self, requests: Iterable[RequestLike]) -> list[CheckResult]:

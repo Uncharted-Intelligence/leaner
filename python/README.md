@@ -93,7 +93,9 @@ with ResidentChecker(imports="Lean", use_lake_env=False, jobs=4) as checker:
 
 `check` returns one verdict per request, in request order, and raises if the
 engine breaks that guarantee. `check_unordered` yields verdicts as they finish;
-a batch you stop reading is cancelled before the next one is sent. Request ids
+a batch you stop reading is cancelled before the next one is sent, and read
+again it gives its other verdicts, `canceled=True` for the requests that were
+stopped. Request ids
 must be unique within a batch. A request may carry `deadline_ms`, which stops
 its check after that many milliseconds and answers with `timeout=True`.
 
