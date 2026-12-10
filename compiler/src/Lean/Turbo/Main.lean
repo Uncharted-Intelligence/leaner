@@ -170,7 +170,7 @@ private inductive Operation where
 
 private def decodeOperation (json : Json) : Except String Operation := do
   let fields ← json.getObj?
-  discard <| Engine.budgetField? json "deadline_ms"
+  discard <| budgetField? json "deadline_ms"
   if !(fields.contains "op") then return .check (← decodeRequest json)
   let op ← json.getObjValAs? String "op"
   let allowed ← match op with
@@ -317,7 +317,7 @@ private def workerMain (cfg : Config) (opts : Options) : IO UInt32 := do
           Engine.cancelReset
           -- `--deadline-ms` is each check's budget. A `prepare` builds what later checks use, which is not
           -- charged to them, so it takes only a deadline it names itself.
-          let deadline? := (Engine.budgetField? json "deadline_ms").toOption.join
+          let deadline? := (budgetField? json "deadline_ms").toOption.join
           Engine.setDeadlineMs (if op matches .prepare .. then deadline?.getD 0 else deadline?.getD cfg.deadlineMs)
           let response ← execute base cfg store op
           -- The kernel keeps what it built only for a check that a stop reached: the deadline, the supervisor's

@@ -217,18 +217,6 @@ from any other process's (`cancelStray`). -/
 (`markCanceller`): a stop that the pool did not ask for. `false` in a process whose forker marked none. -/
 @[extern "lean_turbo_cancel_stray"] opaque cancelStray : IO Bool
 
-/-- The budget a request gives under `key`: a natural number, also when written with a zero fraction, as
-`1500.0`. An absent field or `null` gives none. Anything else is an error, not an absent field: read as absent, it
-leaves the request without the limit its caller set. -/
-def budgetField? (j : Json) (key : String) : Except String (Option Nat) :=
-  match j.getObjVal? key with
-  | .error _ | .ok .null => pure none
-  | .ok (.num ⟨mantissa, exponent⟩) =>
-    if 0 ≤ mantissa && exponent ≤ 20 && mantissa.toNat % 10 ^ exponent == 0 then
-      pure (some (mantissa.toNat / 10 ^ exponent))
-    else throw s!"`{key}` must be a natural number"
-  | .ok _ => throw s!"`{key}` must be a natural number"
-
 /-- Why a request cannot be read for the first of `keys` it gives as something other than a string, a text such as
 `header` or `statement`. An absent field or `null` is no text, as an absent budget is none. Anything else is an
 error, not an absent field: read as absent, a `header` given as a list of lines was dropped, and the statement was

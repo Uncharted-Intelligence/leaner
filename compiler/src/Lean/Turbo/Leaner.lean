@@ -229,7 +229,8 @@ def jsonlJobs (path : String) (qualify : Bool) : IO (Array Job) := do
     let line := Json.mkObj (("id", .str id) :: fields)
     if let some why := oversizedJsonNumber? line.compress then
       throw <| IO.userError s!"{path}:{i + 1}: {why}"
-    jobs := jobs.push { id, request := line, deadlineMs := (request.getObjValAs? Nat "deadline_ms").toOption }
+    -- Read as the engine reads it, which takes `1500.0` too (B579).
+    jobs := jobs.push { id, request := line, deadlineMs := (budgetField? request "deadline_ms").toOption.join }
   return jobs
 
 /-! ## Verdicts -/

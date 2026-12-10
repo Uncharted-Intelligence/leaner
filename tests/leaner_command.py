@@ -522,13 +522,18 @@ class LeanerCheck(unittest.TestCase):
         # `--deadline-ms` or the proof's own `deadline_ms` had been.
         slow = ("theorem t : True := by\n  run_tac (do for _ in [0:100] do IO.sleep 100; Lean.Core.checkSystem \"slow\""
                 " : Lean.Elab.Tactic.TacticM Unit)\n  trivial")
+        # A deadline written with a zero fraction, as Python's `json` writes a float, is the engine's deadline too, and
+        # was reported as `--deadline-ms`'s (B579).
         rows = [dict(id="flag", target="t", statement="True", cmd=slow),
-                dict(id="own", target="t", statement="True", cmd=slow, deadline_ms=300)]
+                dict(id="own", target="t", statement="True", cmd=slow, deadline_ms=300),
+                dict(id="float", target="t", statement="True", cmd=slow, deadline_ms=0.3 * 1000)]
         (self.dir / "slow.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
-        done = leaner("check", "slow.jsonl", "--imports", "Lean", "--deadline-ms", "500", "--jobs", "2", cwd=self.dir)
+        self.assertIn('"deadline_ms": 300.0', (self.dir / "slow.jsonl").read_text())
+        done = leaner("check", "slow.jsonl", "--imports", "Lean", "--deadline-ms", "500", "--jobs", "3", cwd=self.dir)
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
         self.assertIn("✗ flag: took longer than 500 ms", done.stdout)
         self.assertIn("✗ own: took longer than 300 ms", done.stdout)
+        self.assertIn("✗ float: took longer than 300 ms", done.stdout)
 
     def test_a_proof_is_named_by_its_own_id_a_number_too(self):
         # A number as `id` was replaced by the line number, which can be another proof's id: line 1's wrong proof
