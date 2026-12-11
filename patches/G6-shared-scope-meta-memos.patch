@@ -403,7 +403,7 @@ index 1791b62..76dcfb0 100644
  /--
    Determines whether two expressions are definitionally equal to each other.
 diff --git a/src/Lean/Meta/ExprDefEq.lean b/src/Lean/Meta/ExprDefEq.lean
-index 3bc3e69..eeadbf0 100644
+index 3bc3e69..c7c0d95 100644
 --- a/src/Lean/Meta/ExprDefEq.lean
 +++ b/src/Lean/Meta/ExprDefEq.lean
 @@ -2,10 +2,12 @@
@@ -567,7 +567,7 @@ index 3bc3e69..eeadbf0 100644
    whenUndefDo (isDefEqEta t s) do
    whenUndefDo (isDefEqEta s t) do
    if (← isDefEqProj t s) then return true
-@@ -2477,12 +2546,179 @@ private def cacheResult (keyInfo : DefEqCacheKeyInfo) (result : Bool) : MetaM Un
+@@ -2477,12 +2546,181 @@ private def cacheResult (keyInfo : DefEqCacheKeyInfo) (result : Bool) : MetaM Un
      let key ← mkDefEqCacheKey (← instantiateMVars key.lhs) (← instantiateMVars key.rhs)
      modifyDefEqTransientCache fun c => c.insert key result
  
@@ -709,7 +709,7 @@ index 3bc3e69..eeadbf0 100644
 +  let before? ← if advice == 0 then pure (some ((← getMCtx), (← getEnv))) else pure none
 +  let messages := (← getThe Core.State).messages
 +  let posed ← instanceProblemsPosedRef.get
-+  let untainted ← if eligible then defEqPermCacheUntainted else pure true
++  let untainted ← if eligible || failureKey?.isSome then defEqPermCacheUntainted else pure true
 +  IO.setNumHeartbeats start
 +  let result ← isExprDefEqExpensive t s
 +  let done ← IO.getNumHeartbeats
@@ -724,8 +724,10 @@ index 3bc3e69..eeadbf0 100644
 +  unless sameAdmissionObject messages (← getThe Core.State).messages &&
 +      !messages.loggedKinds.contains `unsafe.exponentiation do
 +    return { result, heartbeats := done, remembered := false }
++  -- A failure is remembered only as a result is shared (below): a check that takes it poses nothing and reads no
++  -- result of Lean's permanent cache, and would be shared itself where what it took depends on the run's past (B719).
 +  if let some key := failureKey? then
-+    if !result && work >= 2048 then key.note t s numPostponed (work - 1) (minWork := 0)
++    if !result && work >= 2048 && !posedHere && untainted then key.note t s numPostponed (work - 1) (minWork := 0)
 +  -- An instance problem the check posed (a unification hint's instance-implicit variable) read Lean's run cache, whose
 +  -- answers a search of the run can have found under other settings (B687): what the check found then depends on
 +  -- what the run did before, and is not shared (B706). Nor is what a check found that could take such a check's result
@@ -747,7 +749,7 @@ index 3bc3e69..eeadbf0 100644
  set_option compiler.ignoreBorrowAnnotation true in
  @[export lean_is_expr_def_eq]
  partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecDepth do
-@@ -2554,7 +2790,16 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
+@@ -2554,7 +2792,16 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
        trace[Meta.isDefEq.cache] "cache hit 'false' for {t} =?= {s}"
        return false
      | .undef =>

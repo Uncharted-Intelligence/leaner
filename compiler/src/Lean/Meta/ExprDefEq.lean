@@ -2684,7 +2684,7 @@ private def isExprDefEqExpensiveChecked (t s : Expr) (kind : DefEqCacheKind) (nu
   let before? ← if advice == 0 then pure (some ((← getMCtx), (← getEnv))) else pure none
   let messages := (← getThe Core.State).messages
   let posed ← instanceProblemsPosedRef.get
-  let untainted ← if eligible then defEqPermCacheUntainted else pure true
+  let untainted ← if eligible || failureKey?.isSome then defEqPermCacheUntainted else pure true
   IO.setNumHeartbeats start
   let result ← isExprDefEqExpensive t s
   let done ← IO.getNumHeartbeats
@@ -2699,8 +2699,10 @@ private def isExprDefEqExpensiveChecked (t s : Expr) (kind : DefEqCacheKind) (nu
   unless sameAdmissionObject messages (← getThe Core.State).messages &&
       !messages.loggedKinds.contains `unsafe.exponentiation do
     return { result, heartbeats := done, remembered := false }
+  -- A failure is remembered only as a result is shared (below): a check that takes it poses nothing and reads no
+  -- result of Lean's permanent cache, and would be shared itself where what it took depends on the run's past (B719).
   if let some key := failureKey? then
-    if !result && work >= 2048 then key.note t s numPostponed (work - 1) (minWork := 0)
+    if !result && work >= 2048 && !posedHere && untainted then key.note t s numPostponed (work - 1) (minWork := 0)
   -- An instance problem the check posed (a unification hint's instance-implicit variable) read Lean's run cache, whose
   -- answers a search of the run can have found under other settings (B687): what the check found then depends on
   -- what the run did before, and is not shared (B706). Nor is what a check found that could take such a check's result
