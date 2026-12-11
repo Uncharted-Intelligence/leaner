@@ -529,6 +529,9 @@ private def supervise (cfg : Config) (args : List String) (forwarded : Array Str
 def main (args : List String) (opts : Options) (forwarded : Array String) : IO UInt32 := do
   -- The `leaner` command runs no checked code itself, and hands the terminal to what it starts.
   if args.head? == some "leaner" then return ← Leaner.main args.tail
+  -- Checked text does not know the options Leaner adds, as Lean does not (`addedOptionsKnown`). The command line's
+  -- were read before.
+  unless addedOptionsKnown do forgetOptionDecls addedOptions
   Engine.keepStreams
   -- Every mode checks many requests in one process: the search tactics' import trees must serve each of them as a
   -- tree of its own would.

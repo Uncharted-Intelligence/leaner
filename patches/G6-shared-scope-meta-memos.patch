@@ -1,5 +1,5 @@
 diff --git a/src/Lean/Data/Options.lean b/src/Lean/Data/Options.lean
-index 875b060..641ccbb 100644
+index 875b060..84ae9fd 100644
 --- a/src/Lean/Data/Options.lean
 +++ b/src/Lean/Data/Options.lean
 @@ -2,6 +2,7 @@
@@ -30,6 +30,19 @@ index 875b060..641ccbb 100644
  @[inline] def insert (o : Options) (k : Name) (v : DataValue) : Options where
    map := o.map.insert k v
    hasTrace := o.hasTrace || (`trace).isPrefixOf k
+@@ -137,6 +151,12 @@ def getOptionDecl (name : Name) : IO OptionDecl := do
+   let (some decl) ← pure (decls.find? name) | throw $ IO.userError s!"Unknown option `{name}`"
+   pure decl
+ 
++/-- Leaner: forgets the declarations of the options `names`. Setting one of them then fails as setting an option that
++nothing declares fails (`getOptionDecl`), and the declared options that are listed leave it out. A value that `Options`
++holds for it still reads. -/
++def forgetOptionDecls (names : List Name) : IO Unit :=
++  optionDeclsRef.modify fun decls => NameMap.filter (fun name _ => !names.contains name) decls
++
+ def getOptionDefaultValue (name : Name) : IO DataValue := do
+   let decl ← getOptionDecl name
+   pure decl.defValue
 diff --git a/src/Lean/Meta/AppBuilder.lean b/src/Lean/Meta/AppBuilder.lean
 index 25d2835..ef6ad5f 100644
 --- a/src/Lean/Meta/AppBuilder.lean

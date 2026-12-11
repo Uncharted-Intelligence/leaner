@@ -302,8 +302,12 @@ Lean's releases reports `library not found for -lBogus`.
   file that sets `synthInstance.sharedScope` to a value other than 0 turns on
   the memos of a checked run (the unifier's remembered failures, `simp`'s
   rewrites, the constants that unfold, and others), which change its heartbeat
-  counts; it shares no answers outside a scope that the checker registers, and
-  the checker refuses a file or candidate that sets it.
+  counts; it shares no answers outside a scope that the checker registers. The
+  checker (`lean --turbo`) does not know these options either: a file or
+  candidate that sets one gets Lean's verdict, the error of an unknown option,
+  which a tactic such as `first` can recover from as in Lean. With
+  `LEANER_ADDED_OPTIONS=1` in its environment, checked text may set them, except
+  `synthInstance.sharedScope`, which the checker then refuses.
 - **Command line.** `lean --help` lists the option `--turbo` (`docs/checking.md`),
   and `lean --version` and `Lean.githash` give the commit of the tree that was
   built: Leaner's for `scripts/build.sh`, and the upstream tag's for

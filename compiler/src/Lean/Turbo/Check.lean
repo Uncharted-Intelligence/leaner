@@ -692,10 +692,27 @@ private def prepass (cs : Command.State) (ctx : Parser.InputContext) (start : Pa
   let locals := Policy.nameSet (commands.flatMap Policy.declaredNames)
   return (commands.findSome? (Policy.checkCommand locals), locals)
 
-/-- The instance scope is the checker's: a candidate may not join another context's. -/
-private partial def reservedOption? (stx : Syntax) : Option Name :=
+/-- The options Leaner adds, which Lean does not declare (`docs/building.md`). -/
+def addedOptions : List Name :=
+  [`synthInstance.sharedScope, `synthInstance.sharedDefEqWorkAdmission, `synthInstance.stuckMemo,
+   `whnf.openTermCache, `extraModUses.record, `checkVariableBinders, `librarySearch.shards, `librarySearch.shard,
+   `librarySearch.hypothesesFirst, `trace.Meta.synthInstance.shared]
+
+/-- Whether checked text may set the options Leaner adds (`LEANER_ADDED_OPTIONS=1`). By default it may not, as in Lean:
+`lean --turbo` forgets their declarations when it starts (`Lean.Turbo.main`), so that setting one fails as setting an
+option Lean does not know fails, and a file or candidate that sets one gets Lean's verdict (B734). The checker sets
+them itself, without their declarations. -/
+builtin_initialize addedOptionsKnown : Bool ←
+  return (← IO.getEnv "LEANER_ADDED_OPTIONS") == some "1"
+
+private partial def setsSharedScope? (stx : Syntax) : Option Name :=
   let here := (optionName? stx).filter (· == `synthInstance.sharedScope)
-  here.orElse fun _ => stx.getArgs.findSome? reservedOption?
+  here.orElse fun _ => stx.getArgs.findSome? setsSharedScope?
+
+/-- The instance scope is the checker's: checked text may not join another context's. Where the options Leaner adds
+are unknown (`addedOptionsKnown`), setting it fails as in Lean instead. -/
+private def reservedOption? (stx : Syntax) : Option Name :=
+  if addedOptionsKnown then setsSharedScope? stx else none
 
 /-- Why `stx` is not elaborated, if it is not. With `partialOk`, a command that the parser recovered over is elaborated
 as `lean` elaborates it, its own errors kept to the parser's (`suppressElabErrors`). -/

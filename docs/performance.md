@@ -411,7 +411,8 @@ cleanly to interpreted checking with identical verdicts.
   searches only shard `i` of `n` of the library's lemmas; a race over the `n`
   shards searches all of it in a fraction of the time. `--strict` refuses
   `exact?` and the other search tactics in candidate text, so this is for search
-  code you trust, run without it.
+  code you trust, run without it, and with `LEANER_ADDED_OPTIONS=1`: checked
+  text does not know the options Leaner adds otherwise, as Lean does not.
 - `set_option librarySearch.hypothesesFirst true in exact?` tries first, among
   the lemmas whose conclusion is a variable, those whose explicit hypotheses
   are headed like the goal's local hypotheses (`a ≠ 0` and `a * b = a * c` for

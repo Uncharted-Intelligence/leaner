@@ -279,10 +279,13 @@ too), before anything of it runs:
 A refusal names its rule in the verdict's `policy` field: `command`,
 `attribute`, `code-execution`, `budget`, `unsound`, `network`, `search` or
 `option-value`. The header and a tactic server's `init` are trusted and not
-filtered, except that a header, like a candidate, may not set
-`synthInstance.sharedScope`, which the checker reserves, and that under
-`--strict` they, like a candidate, may set `debug.*`, `Elab.async`,
-`autoImplicit` and `relaxedAutoImplicit` only to `false`.
+filtered, except that under `--strict` they, like a candidate, may set
+`debug.*`, `Elab.async`, `autoImplicit` and `relaxedAutoImplicit` only to
+`false`. Checked text does not know the options Leaner adds, as Lean does not
+(`docs/building.md`): setting one fails as setting an unknown option fails. With
+`LEANER_ADDED_OPTIONS=1`, it may set them, except `synthInstance.sharedScope`,
+which the checker reserves: a header, like a candidate, is then refused if it
+sets it.
 
 The policy is a syntax filter. It is not an operating-system sandbox: run text
 you do not trust inside one as well ([examples/sandbox/](../examples/sandbox/README.md)).

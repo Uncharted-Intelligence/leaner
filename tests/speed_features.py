@@ -143,6 +143,10 @@ def batch(rows, *args, env=None, status=0):
         return [json.loads(line) for line in p.stdout.splitlines()]
 
 
+# What lets checked text set the options Leaner adds, which it does not know otherwise, as Lean does not (B734).
+ADDED_OPTIONS = {"LEANER_ADDED_OPTIONS": "1"}
+
+
 def write_graph(directory, decls):
     """Writes the files `--mode dag` writes (Engine/Dag.lean) for declarations given as (name, kind, levels, type,
     value), the terms in kernel mode's wire format; only the forms the tests use."""
@@ -2014,7 +2018,7 @@ class SpeedFeatures(unittest.TestCase):
                "theorem proof : True := trivial")
         rows = [request(name, cmd, header=limit + hdr + "namespace Foo\n")
                 for name, limit in (("again", "set_option maxHeartbeats 260 in\n"), ("first", ""))]
-        got = {r["id"]: r for r in batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "0")}
+        got = {r["id"]: r for r in batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "0", env=ADDED_OPTIONS)}
         for name in ("again", "first"):
             with self.subTest(name):
                 self.assertTrue(got[name]["ok"], got[name])
@@ -2759,7 +2763,8 @@ class SpeedFeatures(unittest.TestCase):
 
         def run(*more):
             got = batch([request(name, text) for name, text in rows.items()],
-                        "--mode", "pool", "--jobs", "1", "--spares", "0", *more, env={"LEANER_ROW_HEARTBEATS": "1"})
+                        "--mode", "pool", "--jobs", "1", "--spares", "0", *more,
+                        env={"LEANER_ROW_HEARTBEATS": "1", **ADDED_OPTIONS})
             return {r["id"]: r for r in got}
 
         for got in (run(), run("--no-shared-instances")):
@@ -2780,7 +2785,7 @@ class SpeedFeatures(unittest.TestCase):
 
         def charged(cmd, *more):
             got = batch([dict(request("p", cmd), statement=statement)], "--mode", "pool", "--jobs", "1", "--spares", "0",
-                        *more, env={"LEANER_ROW_HEARTBEATS": "1"})[0]
+                        *more, env={"LEANER_ROW_HEARTBEATS": "1", **ADDED_OPTIONS})[0]
             self.assertTrue(got["ok"], got)
             return got["hb"]
 
@@ -4116,7 +4121,7 @@ class SpeedFeatures(unittest.TestCase):
                     "theorem t4 (p q : Prop) (hp : p) (hq : q) : q ∧ p := by",
                     "theorem t5 (n : Nat) (h : n % 2 = 1) : n ≠ 0 := by"]
         tactics = ["simp", "omega", "decide", "simp_all", "constructor <;> assumption", "intro h; simp_all"]
-        with Server("--mode", "tactic") as p:
+        with Server("--mode", "tactic", env=ADDED_OPTIONS) as p:
             def rss():
                 ps = subprocess.run(["ps", "-o", "rss=", "-p", str(p.proc.pid)], capture_output=True, text=True)
                 return int(ps.stdout) / 1024
@@ -6180,7 +6185,8 @@ class CancellationTests(unittest.TestCase):
                      cmd=goal + f"set_option librarySearch.shards 3 in set_option librarySearch.shard {i} in exact?")
                 for i in range(3)]
         rows.append(dict(id="whole", target="proof", statement="∀ a b : Nat, a + b = b + a", cmd=goal + "exact?"))
-        got = {r["id"]: r for r in batch(rows, "--mode", "pool", "--jobs", "1")}
+        # Checked text knows the options Leaner adds only with `LEANER_ADDED_OPTIONS=1` (B734).
+        got = {r["id"]: r for r in batch(rows, "--mode", "pool", "--jobs", "1", env=ADDED_OPTIONS)}
         self.assertTrue(got["whole"]["ok"], got["whole"])
         self.assertTrue(any(got[f"shard{i}"]["ok"] for i in range(3)), got)
         self.assertTrue(any(not got[f"shard{i}"]["ok"] for i in range(3)), got)

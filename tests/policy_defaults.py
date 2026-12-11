@@ -7,10 +7,43 @@ import subprocess
 import tempfile
 import unittest
 
+from pathlib import Path
+
 from resident import ENV, LEAN, Resident, request
 import speed_features
 
 speed_features.LEAN = LEAN
+
+
+def added_options():
+    """The options Leaner adds, which Lean does not declare, with a value of their type: those that the patches
+    register in the lines they add, and those registered in the files Leaner adds (`patches/manifest.json`)."""
+    root = Path(__file__).resolve().parent.parent
+    forms = [(re.compile(r"register_(?:builtin_)?option\s+([\w.]+)\s*:\s*(\w+)"), ""),
+             (re.compile(r"registerTraceClass\s+`([\w.]+)"), "trace.")]
+
+    def registered(line):
+        for form, prefix in forms:
+            for match in form.finditer(line):
+                yield prefix + match.group(1), match.group(2) if not prefix else "Bool"
+
+    added, removed = {}, set()
+    for patch in sorted((root / "patches").rglob("*.patch")):
+        for line in patch.read_text().splitlines():
+            if line.startswith("+") and not line.startswith("+++"):
+                added.update(registered(line))
+            elif line.startswith("-") and not line.startswith("---"):
+                removed.update(name for name, _ in registered(line))
+    added = {name: kind for name, kind in added.items() if name not in removed}
+    manifest = json.loads((root / "patches" / "manifest.json").read_text())
+    for entry in manifest["additive_paths"]:
+        path = root / entry
+        for source in [path] if path.is_file() else sorted(path.rglob("*.lean")):
+            if source.suffix == ".lean":
+                for line in source.read_text().splitlines():
+                    added.update(registered(line))
+    values = {"Bool": "false", "Nat": "0"}
+    return sorted((name, values[kind]) for name, kind in added.items())
 
 
 class PolicyDefaults(unittest.TestCase):
@@ -349,6 +382,41 @@ theorem t : False := by
             result = tactic.call(op="init", preamble=header, decl="theorem t : True := by")
             self.assertFalse(result["ok"], result)
             self.assertNotIn("state", result)
+
+
+    def test_checked_text_does_not_know_the_options_leaner_adds(self):
+        # Lean declares none of them: a file or candidate that sets one gets Lean's verdict, the error of an unknown
+        # option, which a tactic that tries one can recover from, as in Lean (B734).
+        options = added_options()
+        self.assertGreaterEqual(len(options), 10, options)
+        server = Resident()
+        self.addCleanup(server.close)
+        for name, value in options:
+            with self.subTest(name=name):
+                result = server.send(request(f"set_option {name} {value} in\ntheorem t : True := by trivial"))
+                self.assertFalse(result["ok"], result)
+                self.assertIn(f"Unknown option `{name}`", str(result["errors"]), result)
+                result = server.send(request(
+                    f"theorem t : True := by\n  first | (set_option {name} {value} in trivial) | trivial"))
+                self.assertTrue(result["ok"], result)
+        row = request(f"set_option {options[0][0]} {options[0][1]} in\ntheorem t : True := by trivial")
+        for mode in ("pool", "fork", "inline"):
+            self.assertFalse(speed_features.batch([row], "--mode", mode)[0]["ok"], mode)
+
+    def test_leaner_added_options_lets_checked_text_set_them_but_the_instance_scope(self):
+        options = dict(added_options())
+        ENV["LEANER_ADDED_OPTIONS"] = "1"
+        try:
+            server = Resident()
+        finally:
+            del ENV["LEANER_ADDED_OPTIONS"]
+        self.addCleanup(server.close)
+        for name, value in options.items():
+            with self.subTest(name=name):
+                result = server.send(request(f"set_option {name} {value} in\ntheorem t : True := by trivial"))
+                self.assertEqual(result["ok"], name != "synthInstance.sharedScope", result)
+        result = server.send(request("set_option synthInstance.sharedScope 0 in\ntheorem t : True := by trivial"))
+        self.assertIn("reserved for the checker", str(result["errors"]), result)
 
 
 if __name__ == "__main__":
