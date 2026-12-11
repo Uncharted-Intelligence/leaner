@@ -878,6 +878,12 @@ private unsafe def envAddrUnsafe (env : Environment) : USize := ptrAddrUnsafe en
 @[implemented_by envAddrUnsafe]
 private opaque envAddr (env : Environment) : USize
 
+/-- Runs outside a registered scope, as `lean -DsynthInstance.sharedScope=1` runs them, watch the unification hints
+too, as the scopes registered below do: a metaprogram can add a hint in `CoreM`, which keeps Meta's caches (B724). -/
+builtin_initialize
+  Meta.extraSynthInstanceGuardsRef.modify
+    (·.push fun env => Meta.stateAddr (Meta.unificationHintExtension.getState env))
+
 /-- The shared instance scope of the warm environment `base.env`, registered on first use; `none`
 when sharing is off. -/
 private def instanceScope? (base : Command.State) : IO (Option Nat) := do

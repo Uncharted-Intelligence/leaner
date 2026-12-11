@@ -1807,15 +1807,21 @@ def sharedSynthInstanceGuards : Array (Environment → USize) := #[
   fun env => stateAddr (reducibilityExtraExt.getState env),
   fun env => stateAddr (classExtension.getState env)]
 
+/-- States every instance search depends on that this module cannot read, added by a module that can: the unification
+hints (UnificationHint.lean imports this one; Lean/Turbo/Check.lean adds their guard at startup). Runs outside a
+registered scope watch them with `sharedSynthInstanceGuards` (B724); a registrant passes its own guards to
+`registerSharedSynthInstanceScope`. -/
+builtin_initialize extraSynthInstanceGuardsRef : IO.Ref (Array (Environment → USize)) ← IO.mkRef #[]
+
 /-- For runs whose `synthInstance.sharedScope` names no registered scope, as tests and `lean
--DsynthInstance.sharedScope=1` set it: the values of `sharedSynthInstanceGuards`, each with an environment holding
-those states and their number (`nextSharedScopeStateNumber`). Emptied when it holds 32: states that lost their number
+-DsynthInstance.sharedScope=1` set it: the values of `sharedSynthInstanceGuards` and of `extraSynthInstanceGuardsRef`'s
+guards, each with an environment holding those states and their number (`nextSharedScopeStateNumber`). Emptied when it holds 32: states that lost their number
 get another. -/
 private builtin_initialize unscopedStatesRef : IO.Ref (Std.HashMap (Array USize) (Environment × Nat)) ← IO.mkRef {}
 
 /-- A number for the run's instance states, which its scope's guards watch (instances, reducibility settings, classes,
-and what the registrant adds, such as unification hints; outside a registered scope, `sharedSynthInstanceGuards`'
-states): 0 where they are those of the registered scope's environment, otherwise a number that no other states get
+and what the registrant adds, such as unification hints; outside a registered scope, `sharedSynthInstanceGuards`' and
+`extraSynthInstanceGuardsRef`'s states): 0 where they are those of the registered scope's environment, otherwise a number that no other states get
 while it stands for them; `none` without `synthInstance.sharedScope`, or where the states have no variant
 (`registeredScopeStates?`). An environment with the states is held under the number, so that no other states get their
 addresses. Within a run, the states change without emptying Meta's cache where a metaprogram changes them in `CoreM`,
@@ -1828,7 +1834,7 @@ def sharedScopeStates? : MetaM (Option Nat) := do
   let env ← getEnv
   withoutHeartbeatsIO do
     if let some states ← registeredScopeStates? (synthInstance.sharedScope.get opts) env then return states
-    let values := sharedSynthInstanceGuards.map (· env)
+    let values := (sharedSynthInstanceGuards ++ (← extraSynthInstanceGuardsRef.get)).map (· env)
     if let some (_, n) := (← unscopedStatesRef.get)[values]? then return some n
     let n ← nextSharedScopeStateNumber
     unscopedStatesRef.modify fun held => (if held.size ≥ 32 then {} else held).insert values (env, n)
