@@ -141,6 +141,7 @@
     "compiler/tests/elab/synthInstanceCachedAnswerReplacedDecl.lean",
     "compiler/tests/elab/synthInstanceCachedAnswerIrreducible.lean",
     "compiler/tests/elab/synthInstanceCachedAnswerSettings.lean",
+    "compiler/tests/elab/synthInstanceOwnCacheKeys.lean",
     "compiler/tests/elab/synthInstanceNoInstancesTrace.lean",
     "compiler/tests/elab/omegaAppBuilderTrace.lean",
     "compiler/tests/elab/rigidAppTrace.lean",

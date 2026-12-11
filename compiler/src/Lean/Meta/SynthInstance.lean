@@ -2111,6 +2111,12 @@ private def memoDecls? (key : SynthInstanceCacheKey) : MetaM (Option Expr) := do
       | .auxDecl => 2
     mkApp3 acc d.type (d.value?.elim (mkConst `_noValue) (mkApp (mkConst `_value) ·)) (mkRawNatLit kind)
 
+/-- The type of the key under which a run keeps an entry of its own of kind `kind`, on `args`, in Lean's run cache, beside
+Lean's answers: headed by a loose bound variable, which the type of no problem has, so that no problem's key is one of
+them, as it was when they were headed by a constant of the kind's name, which a candidate can declare (B720). -/
+private def ownCacheKeyType (kind : Name) (args : Array Expr) : Expr :=
+  mkAppN (.bvar 0) (#[mkConst kind] ++ args)
+
 /-- The value the run's cache holds under the memo key `key` (`noInstanceKey`, `stuckProblemKey?`), if it was made
 under the declarations the search can read now (`memoDecls?`). -/
 private def findMemo? (key : SynthInstanceCacheKey) : MetaM (Option AbstractMVarsResult) := do
@@ -2191,7 +2197,7 @@ private def stuckProblemKey? (type : Expr) (localInsts : LocalInstances) (maxRes
     if stateAddr insts != stateAddr localInsts && insts != localInsts then return none
   -- `a.expr` binds the abstracted metavariables with their types, and `lower` holds the others': their free variables
   -- count too (`memoDecls?`).
-  let type := mkApp3 (mkConst `_stuckProblem) (mkRawNatLit memo.toNat) a.expr lower
+  let type := ownCacheKeyType `_stuckProblem #[mkRawNatLit memo.toNat, a.expr, lower]
   return some { localInsts, type, synthPendingDepth := (← read).synthPendingDepth }
 
 /-- The cache value under a `stuckProblemKey?`: whether the search got stuck or failed, under the declarations
@@ -2215,7 +2221,7 @@ of `key` has no instance as a subgoal made as `shape` tells (`subgoalShape`): it
 exhausted search (`rememberFailedSubgoals`). The key of the problem itself is Lean's, which holds what Lean's cache
 would. -/
 private def noInstanceKey (memo : UInt64) (shape : UInt64) (key : SynthInstanceCacheKey) : SynthInstanceCacheKey :=
-  { key with type := mkApp3 (mkConst `_noInstance) (mkRawNatLit memo.toNat) key.type (mkRawNatLit shape.toNat) }
+  { key with type := ownCacheKeyType `_noInstance #[mkRawNatLit memo.toNat, key.type, mkRawNatLit shape.toNat] }
 
 /-- The cache value under `noInstanceKey`: the failure, under the declarations `decls` (`memoDecls?`), and its
 cost, which a run that the failure answers is charged (`chargeFor`), as Lean would search for it again; and whether the
@@ -2306,7 +2312,7 @@ builtin_initialize do SynthInstance.knownOutcomeRef.set knownOutcome?
 
 /-- The key under which the run's cache keeps what the search for `key` read. -/
 private def readsKey (key : SynthInstanceCacheKey) : SynthInstanceCacheKey :=
-  { key with type := mkApp (mkConst `_instanceReads) key.type }
+  { key with type := ownCacheKeyType `_instanceReads #[key.type] }
 
 /-- Keeps what the search for `key` read beside its answer in the run's cache. -/
 private def rememberReads (key : SynthInstanceCacheKey) (reads? : Option SynthInstance.ReadSet) : MetaM Unit := do
@@ -2349,7 +2355,7 @@ private def answerContext? (maxResultSize : Nat) : MetaM (Option UInt64) := do
 /-- The key under which the run's cache keeps the number of the settings under which the answer it holds for `key` is
 the one a search would find (`answerContext?`). -/
 private def contextKey (key : SynthInstanceCacheKey) : SynthInstanceCacheKey :=
-  { key with type := mkApp (mkConst `_instanceContext) key.type }
+  { key with type := ownCacheKeyType `_instanceContext #[key.type] }
 
 /-- Notes beside the answer the run's cache holds for `key` that a search would find it under the settings numbered
 `context?` (`answerContext?`); nothing for `none`. -/
