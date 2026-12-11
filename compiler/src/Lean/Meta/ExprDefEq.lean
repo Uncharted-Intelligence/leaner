@@ -2536,7 +2536,11 @@ private def getCachedResult (keyInfo : DefEqCacheKeyInfo) : MetaM LBool := do
 private def cacheResult (keyInfo : DefEqCacheKeyInfo) (result : Bool) : MetaM Unit := do
   let key := keyInfo.key
   match keyInfo.kind with
-  | .permanent => modifyDefEqPermCache fun c => c.insert key result
+  | .permanent =>
+    -- Leaner: what it was written under (`noteCacheWriting`, B733).
+    noteCacheWriting 5
+    modifyDefEqPermCache fun c => c.insert key result
+    noteCacheWritten 5
   | .transient =>
     /-
     We must ensure that all assigned metavariables in the key are replaced by their current assignments.
@@ -2544,7 +2548,9 @@ private def cacheResult (keyInfo : DefEqCacheKeyInfo) (result : Bool) : MetaM Un
     See issue #1870 for an example.
     -/
     let key ← mkDefEqCacheKey (← instantiateMVars key.lhs) (← instantiateMVars key.rhs)
+    noteCacheWriting 4
     modifyDefEqTransientCache fun c => c.insert key result
+    noteCacheWritten 4
 
 private unsafe def sameAdmissionObjectFast {α : Type} (a b : @& α) : Bool := ptrEq a b
 
@@ -2634,7 +2640,9 @@ answer can come from Lean's run cache, found under other settings (B687), and a 
 the cache depends on it too (B711). -/
 private def taintDefEqPermCache : MetaM Unit := do
   let key ← taintedDefEqPermKey
+  noteCacheWriting 5
   modifyDefEqPermCache (·.insert key true)
+  noteCacheWritten 5
 
 /-- Whether Lean's permanent cache of comparisons holds nothing that a check found during which an instance problem was
 posed (`taintDefEqPermCache`). -/

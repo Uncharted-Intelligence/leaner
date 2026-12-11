@@ -1813,6 +1813,17 @@ registered scope watch them with `sharedSynthInstanceGuards` (B724); a registran
 `registerSharedSynthInstanceScope`. -/
 builtin_initialize extraSynthInstanceGuardsRef : IO.Ref (Array (Environment → USize)) ← IO.mkRef #[]
 
+-- The states that Meta's caches are kept under (`cacheGuardStatesRef`, B730): those of the run's registered scope,
+-- otherwise those of `sharedSynthInstanceGuards` and `extraSynthInstanceGuardsRef`; and the module's own reducibility
+-- settings, which a metaprogram can change in `CoreM` for a constant of the module that a shared comparison reads, and
+-- which a scope's guards watch only where the module's instances or hints changed (B638).
+builtin_initialize
+  cacheGuardStatesRef.set fun opts env => do
+    let own := stateAddr (reducibilityCoreExt.getState (asyncMode := .local) env)
+    if let some scope := (← sharedSynthInstanceScopesRef.get).2.find? (synthInstance.sharedScope.get opts) then
+      return (scope.guards.map (· env)).push own
+    return ((sharedSynthInstanceGuards ++ (← extraSynthInstanceGuardsRef.get)).map (· env)).push own
+
 /-- For runs whose `synthInstance.sharedScope` names no registered scope, as tests and `lean
 -DsynthInstance.sharedScope=1` set it: the values of `sharedSynthInstanceGuards` and of `extraSynthInstanceGuardsRef`'s
 guards, each with an environment holding those states and their number (`nextSharedScopeStateNumber`). Emptied when it holds 32: states that lost their number
@@ -1831,6 +1842,8 @@ kept under the number (`memoContext?`, `answerContext?`, B710). Costs no heartbe
 def sharedScopeStates? : MetaM (Option Nat) := do
   let opts ← getOptions
   unless opts.natNeZero `synthInstance.sharedScope do return none
+  -- Nothing is remembered under the states while Meta's caches may hold what Lean found under others (B730).
+  unless ← cachesCleanUnder opts do return none
   let env ← getEnv
   withoutHeartbeatsIO do
     if let some states ← registeredScopeStates? (synthInstance.sharedScope.get opts) env then return states
@@ -2063,7 +2076,9 @@ private def cacheValue (kind : PreprocessKind) (abstResult? : Option AbstractMVa
 private def cacheResult (cacheKey : SynthInstanceCacheKey) (kind : PreprocessKind) (abstResult? : Option AbstractMVarsResult)
     (result? : Option Expr) : MetaM Unit := do
   let value := cacheValue kind abstResult? result?
+  noteCacheWriting 2
   modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert cacheKey value }
+  noteCacheWritten 2
 
 /-- For each state of the reducibility settings of the module's own declarations (`reducibilityCoreExt`), which
 `attribute [reducible] d` and a metaprogram's `setReducibilityStatus` change for a `d` of the module: a number, with an
@@ -2163,7 +2178,9 @@ private def findMemo? (key : SynthInstanceCacheKey) : MetaM (Option AbstractMVar
 can read now (`memoDecls?`); nothing where one of them mentions a metavariable. -/
 private def rememberMemo (key : SynthInstanceCacheKey) (value : Expr → AbstractMVarsResult) : MetaM Unit := do
   let some decls ← memoDecls? key | return
+  noteCacheWriting 2
   modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert key (some (value decls)) }
+  noteCacheWritten 2
 
 /-- What a search reads of the metavariables that `abstractMVars` keeps as they are in the abstracted problem `e`,
 those of lower depths, beyond their identity: their instantiated types, which assignments change while the problem
@@ -2350,7 +2367,9 @@ private def readsKey (key : SynthInstanceCacheKey) : SynthInstanceCacheKey :=
 private def rememberReads (key : SynthInstanceCacheKey) (reads? : Option SynthInstance.ReadSet) : MetaM Unit := do
   let some reads := reads? | return
   let value : AbstractMVarsResult := { paramNames := reads.classes, mvars := #[], expr := mkConst `_instanceReads }
+  noteCacheWriting 2
   modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert (readsKey key) (some value) }
+  noteCacheWritten 2
 
 /-- What the search for `key`, whose answer the run's cache holds, read. -/
 private def cachedReads? (key : SynthInstanceCacheKey) : MetaM (Option (Array Name)) := do
@@ -2394,7 +2413,9 @@ private def contextKey (key : SynthInstanceCacheKey) : SynthInstanceCacheKey :=
 private def rememberContext (key : SynthInstanceCacheKey) (context? : Option UInt64) : MetaM Unit := do
   let some context := context? | return
   let value : AbstractMVarsResult := { paramNames := #[], mvars := #[], expr := mkRawNatLit context.toNat }
+  noteCacheWriting 2
   modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert (contextKey key) (some value) }
+  noteCacheWritten 2
 
 /-- Whether the answer the run's cache holds for `key` is the one a search made now would find (`answerContext?`). -/
 private def cachedHistoryFree (key : SynthInstanceCacheKey) (maxResultSize : Nat) : MetaM Bool := do
@@ -2423,7 +2444,9 @@ private def rememberFailedSubgoals (failed : Array Expr) (costs : Std.HashMap Ex
     let cost := costs.getD type {}
     -- Kept with what its search cost, which a run that the failure answers is charged (`failureValue`).
     unless cost.members.isEmpty do
+      noteCacheWriting 2
       modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert key (some (failureValue cost depthFree decls)) }
+      noteCacheWritten 2
     -- Only depth-free failures are kept (`SharedSlot.insert`).
     if sharedOutcomesEnabled || !depthFree then continue
     if let some slot ← sharedSlot? cacheKey maxResultSize (subgoalFailure := true) then slot.store none depthFree cost
@@ -2498,7 +2521,9 @@ private def synthInstanceCoreAux? (type : Expr) (maxResultSize? : Option Nat) (n
             -- Lean's own cache missed, so Lean searches now, with a new table: every problem is charged.
             chargeFor none cost
           Lean.Turbo.charge charged
+          noteCacheWriting 2
           modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert cacheKey abstResult? }
+          noteCacheWritten 2
           withoutHeartbeatsNoThrow do rememberContext cacheKey (← answerContext? maxResultSize)
           let result? ← withoutHeartbeats (applyCachedAbstractResult? type kind abstResult?)
           trace[Meta.synthInstance] "result {result?} (shared)"
@@ -2521,7 +2546,9 @@ private def synthInstanceCoreAux? (type : Expr) (maxResultSize? : Option Nat) (n
           -- Lean searches this problem again: the run is charged what the search for the one alike took.
           Lean.Turbo.charge (value.mvars[0]?.bind (·.rawNatLit?) |>.getD 0)
           if stuck then Meta.throwIsDefEqStuck
+          noteCacheWriting 2
           modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert cacheKey none }
+          noteCacheWritten 2
           withoutHeartbeatsNoThrow do rememberContext cacheKey (← answerContext? maxResultSize)
           return none
       let synthPendingCount ← SynthInstance.synthPendingCountRef.get

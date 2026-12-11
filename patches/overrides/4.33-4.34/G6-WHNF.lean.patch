@@ -1,5 +1,5 @@
 diff --git a/src/Lean/Meta/WHNF.lean b/src/Lean/Meta/WHNF.lean
-index f31a765..544ed99 100644
+index f31a765..14e5dca 100644
 --- a/src/Lean/Meta/WHNF.lean
 +++ b/src/Lean/Meta/WHNF.lean
 @@ -2,6 +2,7 @@
@@ -20,10 +20,16 @@ index f31a765..544ed99 100644
              | some fAuxInfo@(.defnInfo _) =>
                -- We use `preserveMData := true` to make sure the smart unfolding annotation are not erased in an over-application.
                deltaBetaDefinition fAuxInfo fLvls e.getAppRevArgs (preserveMData := true) (fun _ => pure none) fun e₁ => do
-@@ -1099,26 +1101,101 @@ private def cache (useCache : Bool) (e r : Expr) : MetaM Expr := do
+@@ -1096,29 +1098,107 @@ def reduceNat? (e : Expr) : MetaM (Option Expr) :=
+ private def cache (useCache : Bool) (e r : Expr) : MetaM Expr := do
+   if useCache then
+     let key ← mkExprConfigCacheKey e
++    -- Leaner: what it was written under (`noteCacheWriting`, B733).
++    noteCacheWriting 3
      modify fun s => { s with cache.whnf := s.cache.whnf.insert key r }
-   return r
- 
++    noteCacheWritten 3
++  return r
++
 +private unsafe def sameObjectUnsafe {α : Type} (a b : α) : Bool := ptrEq a b
 +
 +@[implemented_by sameObjectUnsafe]
@@ -100,8 +106,8 @@ index f31a765..544ed99 100644
 +        | some table => if table.sameContext context && table.size < 1024 then table else context
 +        | none => context
 +      some { table with entries := table.entries.insert key r, size := table.size + 1 }
-+  return r
-+
+   return r
+ 
  set_option compiler.ignoreBorrowAnnotation true in
  @[export lean_whnf]
  partial def whnfImp (e : Expr) : MetaM Expr :=

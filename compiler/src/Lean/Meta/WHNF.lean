@@ -1054,7 +1054,10 @@ def reduceNat? (e : Expr) : MetaM (Option Expr) :=
 private def cache (useCache : Bool) (e r : Expr) : MetaM Expr := do
   if useCache then
     let key ← mkExprConfigCacheKey e
+    -- Leaner: what it was written under (`noteCacheWriting`, B733).
+    noteCacheWriting 3
     modify fun s => { s with cache.whnf := s.cache.whnf.insert key r }
+    noteCacheWritten 3
   return r
 
 private unsafe def sameObjectUnsafe {α : Type} (a b : α) : Bool := ptrEq a b

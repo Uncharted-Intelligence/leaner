@@ -1,5 +1,5 @@
 diff --git a/src/Lean/Meta/ExprDefEq.lean b/src/Lean/Meta/ExprDefEq.lean
-index e9f4ab2..589ffaf 100644
+index e9f4ab2..9e4a728 100644
 --- a/src/Lean/Meta/ExprDefEq.lean
 +++ b/src/Lean/Meta/ExprDefEq.lean
 @@ -2,10 +2,12 @@
@@ -172,10 +172,27 @@ index e9f4ab2..589ffaf 100644
  
  inductive DefEqCacheKind where
    | transient -- problem has mvars or is using nonstandard configuration, we should use transient cache
-@@ -2274,12 +2346,181 @@ private def cacheResult (keyInfo : DefEqCacheKeyInfo) (result : Bool) : MetaM Un
+@@ -2264,7 +2336,11 @@ private def getCachedResult (keyInfo : DefEqCacheKeyInfo) : MetaM LBool := do
+ private def cacheResult (keyInfo : DefEqCacheKeyInfo) (result : Bool) : MetaM Unit := do
+   let key := keyInfo.key
+   match keyInfo.kind with
+-  | .permanent => modifyDefEqPermCache fun c => c.insert key result
++  | .permanent =>
++    -- Leaner: what it was written under (`noteCacheWriting`, B733).
++    noteCacheWriting 5
++    modifyDefEqPermCache fun c => c.insert key result
++    noteCacheWritten 5
+   | .transient =>
+     /-
+     We must ensure that all assigned metavariables in the key are replaced by their current assignments.
+@@ -2272,7 +2348,74 @@ private def cacheResult (keyInfo : DefEqCacheKeyInfo) (result : Bool) : MetaM Un
+     See issue #1870 for an example.
+     -/
      let key ← mkDefEqCacheKey (← instantiateMVars key.lhs) (← instantiateMVars key.rhs)
++    noteCacheWriting 4
      modifyDefEqTransientCache fun c => c.insert key result
- 
++    noteCacheWritten 4
++
 +private unsafe def sameAdmissionObjectFast {α : Type} (a b : @& α) : Bool := ptrEq a b
 +
 +@[implemented_by sameAdmissionObjectFast]
@@ -240,10 +257,10 @@ index e9f4ab2..589ffaf 100644
 +  slot.shard.modify fun (size, c) =>
 +    if size < sharedSynthInstanceShardCapacity then (size + 1, c.insert slot.key (result, heartbeats))
 +    else (1, ({} : PersistentHashMap _ _).insert slot.key (result, heartbeats))
-+
+ 
  private def whnfCoreAtDefEq (e : Expr) : MetaM Expr := do
    if backward.isDefEq.lazyWhnfCore.get (← getOptions) then
-     withConfig (fun ctx => { ctx with proj := .yesWithDeltaI }) <| whnfCore e
+@@ -2280,6 +2423,112 @@ private def whnfCoreAtDefEq (e : Expr) : MetaM Expr := do
    else
      whnfCore e
  
@@ -264,7 +281,9 @@ index e9f4ab2..589ffaf 100644
 +the cache depends on it too (B711). -/
 +private def taintDefEqPermCache : MetaM Unit := do
 +  let key ← taintedDefEqPermKey
++  noteCacheWriting 5
 +  modifyDefEqPermCache (·.insert key true)
++  noteCacheWritten 5
 +
 +/-- Whether Lean's permanent cache of comparisons holds nothing that a check found during which an instance problem was
 +posed (`taintDefEqPermCache`). -/
@@ -354,7 +373,7 @@ index e9f4ab2..589ffaf 100644
  set_option compiler.ignoreBorrowAnnotation true in
  @[export lean_is_expr_def_eq]
  partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecDepth do
-@@ -2351,7 +2592,16 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
+@@ -2351,7 +2600,16 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
        trace[Meta.isDefEq.cache] "cache hit 'false' for {t} =?= {s}"
        return false
      | .undef =>

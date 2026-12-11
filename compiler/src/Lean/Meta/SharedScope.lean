@@ -414,6 +414,8 @@ the variant for the run's guard states. Costs no heartbeats: the option is read 
 @[inline] def sharedScope? : MetaM (Option SharedSynthInstanceScope) := do
   let opts ← getOptions
   unless opts.natNeZero `synthInstance.sharedScope do return none
+  -- Nothing is shared while Meta's caches may hold what Lean found under other settings (`cachesClean`, B730).
+  unless ← cachesCleanUnder opts do return none
   withoutHeartbeatsIO (sharedScopeOf? opts (← readThe Core.Context).diag (← read) (← getEnv))
 
 /-- The number of the guard states of `env` in the scope registered as `id`: 0 for the scope's own states, otherwise

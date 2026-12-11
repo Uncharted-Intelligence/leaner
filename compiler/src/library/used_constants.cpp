@@ -5,6 +5,7 @@ Released under Apache 2.0 license as described in the file LICENSE.
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
 #include <vector>
 #include <unordered_map>
 #include <utility>
@@ -872,6 +873,177 @@ extern "C" LEAN_EXPORT uint8_t lean_turbo_rewrite_memo_store(
     if (!g_rewrite_memo_enabled) return false;
     get_rewrite_memo().store_value(rewrite_memo_key(e, proof, config, extra, insts, env, opts), value);
     return true;
+}
+
+/* What Meta's caches were written under, as the memos beside them ask (`Lean.Meta.cachesCleanIn`, B728-B730, B732,
+   B733). A memo is remembered, and answers, only while everything in the caches was written under the settings in
+   place. This is kept beside Lean's state, which is not changed for it: an entry in the caches themselves made a
+   checked run's later writes copy less than a plain run's, and count fewer heartbeats (B733). For each of the six maps
+   of `Lean.Meta.Cache` (a `Lean.PersistentHashMap`, which is its root node), the thread keeps the map it saw last, the
+   map's array of entries, and what the map was written under since it was empty: nothing (`meta_map_empty`), different
+   settings (`meta_map_stale`), or the settings numbered `n` (`n + 1`). A write is seen right before
+   (`lean_turbo_meta_cache_writing`) and right after (`lean_turbo_meta_cache_written`) it is made: the map after it is
+   the one seen before it, changed in place, or one that the write made from it. The maps that the thread moves away
+   from are kept in a table, so that caches put back (`savingCache`, `withFreshCache`, a restored state) are known
+   again. The table holds addresses only, and no reference: a map is taken for one kept before only with the same
+   address, the same array and the same entries in it (`meta_map_entries`, read while the map is in use), which a map
+   made at the addresses of a freed one does not have. A map that is neither the thread's nor kept, and is not empty,
+   counts as written under different settings. Nothing here allocates Lean objects. */
+static size_t const meta_map_empty = 0;
+static size_t const meta_map_stale = 1;
+static unsigned const meta_cache_maps = 6;
+static size_t const meta_map_sets = 2048;
+static unsigned const meta_map_ways = 4;
+
+/* Whether writes are seen: from the first write or question of a run that keeps memos on, in every thread. */
+static std::atomic<bool> g_meta_cache_watched(false);
+
+struct meta_map_seen {
+    void * m_map = nullptr;
+    void * m_body = nullptr;
+    uint64_t m_entries = 0;
+    size_t m_tag = meta_map_empty;
+};
+
+struct meta_cache_state {
+    lean_object * m_env = nullptr;
+    lean_object * m_opts = nullptr;
+    size_t m_settings = 0;
+    meta_map_seen m_maps[meta_cache_maps];
+    std::vector<meta_map_seen> m_kept;
+    unsigned m_victim = 0;
+};
+MK_THREAD_LOCAL_GET_DEF(meta_cache_state, get_meta_cache_state);
+
+/* Whether a node of a `Lean.PersistentHashMap` holds no entry, as `Node.isEmpty` says. An `entries` node (tag 0) holds
+   an array of entries, of which `null` (tag 2) is a scalar and `ref` (tag 1) holds a node; a `collision` node is never
+   empty. */
+static bool meta_map_node_empty(b_obj_arg node) {
+    if (lean_obj_tag(node) != 0) return false;
+    b_obj_arg es = lean_ctor_get(node, 0);
+    size_t n = lean_array_size(es);
+    for (size_t i = 0; i < n; i++) {
+        b_obj_arg e = lean_array_get_core(es, i);
+        if (lean_is_scalar(e)) continue;
+        if (lean_obj_tag(e) == 1 && meta_map_node_empty(lean_ctor_get(e, 0))) continue;
+        return false;
+    }
+    return true;
+}
+
+/* The entries of a map's root node, by address: the same for a map and itself while its root does not change. Read only
+from a map in use, which is alive. */
+static uint64_t meta_map_entries(b_obj_arg map) {
+    uint64_t h = 0;
+    if (lean_obj_tag(map) != 0) return reinterpret_cast<uintptr_t>(lean_ctor_get(map, 0));
+    b_obj_arg es = lean_ctor_get(map, 0);
+    size_t n = lean_array_size(es);
+    for (size_t i = 0; i < n; i++)
+        h = ((h << 7) | (h >> 57)) ^ static_cast<uint64_t>(reinterpret_cast<uintptr_t>(lean_array_get_core(es, i)));
+    return h;
+}
+
+static meta_map_seen * meta_map_set(meta_cache_state & s, void * map) {
+    if (s.m_kept.empty()) s.m_kept.resize(meta_map_sets * meta_map_ways);
+    uint64_t h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(map)) * 0x9E3779B97F4A7C15ull;
+    return &s.m_kept[(static_cast<size_t>(h >> 40) & (meta_map_sets - 1)) * meta_map_ways];
+}
+
+/* Keeps what the thread's map `m`, which it moves away from, was written under, for when caches that hold it are put
+   back. An empty map needs nothing. */
+static void meta_map_keep(meta_cache_state & s, meta_map_seen const & m) {
+    if (!m.m_map || m.m_tag == meta_map_empty) return;
+    meta_map_seen * set = meta_map_set(s, m.m_map);
+    for (unsigned w = 0; w < meta_map_ways; w++)
+        if (set[w].m_map == m.m_map) { set[w] = m; return; }
+    for (unsigned w = 0; w < meta_map_ways; w++)
+        if (!set[w].m_map) { set[w] = m; return; }
+    set[s.m_victim++ % meta_map_ways] = m;
+}
+
+/* Makes the thread's map `i` the map `map` of the caches in use, with what it was written under. */
+static void meta_map_see(meta_cache_state & s, unsigned i, b_obj_arg map) {
+    meta_map_seen & m = s.m_maps[i];
+    void * body = lean_ctor_get(map, 0);
+    if (m.m_map == map && m.m_body == body) return;
+    meta_map_keep(s, m);
+    size_t tag = meta_map_node_empty(map) ? meta_map_empty : meta_map_stale;
+    uint64_t entries = meta_map_entries(map);
+    if (tag != meta_map_empty) {
+        meta_map_seen const * set = meta_map_set(s, map);
+        for (unsigned w = 0; w < meta_map_ways; w++)
+            if (set[w].m_map == map && set[w].m_body == body) {
+                if (set[w].m_entries == entries) tag = set[w].m_tag;
+                break;
+            }
+    }
+    m.m_map = map;
+    m.m_body = body;
+    m.m_entries = entries;
+    m.m_tag = tag;
+}
+
+/* Whether writes to Meta's caches are seen (`g_meta_cache_watched`). */
+extern "C" LEAN_EXPORT uint8_t lean_turbo_meta_cache_watched() {
+    return g_meta_cache_watched.load(std::memory_order_relaxed);
+}
+
+/* Right before a write to the map `i` of Meta's caches `cache`. */
+extern "C" LEAN_EXPORT obj_res lean_turbo_meta_cache_writing(b_obj_arg cache, uint8_t i) {
+    if (!g_meta_cache_watched.load(std::memory_order_relaxed)) g_meta_cache_watched.store(true);
+    meta_map_see(get_meta_cache_state(), i, lean_ctor_get(cache, i));
+    return lean_box(0);
+}
+
+/* Right after a write to the map `i` of Meta's caches `cache`, made under the settings numbered `settings`. */
+extern "C" LEAN_EXPORT obj_res lean_turbo_meta_cache_written(b_obj_arg cache, uint8_t i, size_t settings) {
+    meta_cache_state & s = get_meta_cache_state();
+    b_obj_arg map = lean_ctor_get(cache, i);
+    meta_map_seen & m = s.m_maps[i];
+    void * body = lean_ctor_get(map, 0);
+    if (m.m_map != map || m.m_body != body) {
+        meta_map_keep(s, m);
+        m.m_map = map;
+        m.m_body = body;
+    }
+    m.m_entries = meta_map_entries(map);
+    size_t tag = settings + 1;
+    if (m.m_tag != meta_map_empty && m.m_tag != tag) tag = meta_map_stale;
+    m.m_tag = tag;
+    return lean_box(0);
+}
+
+/* Whether everything in Meta's caches `cache` was written under the settings numbered `settings`. */
+extern "C" LEAN_EXPORT uint8_t lean_turbo_meta_cache_clean(b_obj_arg cache, size_t settings) {
+    if (!g_meta_cache_watched.load(std::memory_order_relaxed)) g_meta_cache_watched.store(true);
+    meta_cache_state & s = get_meta_cache_state();
+    bool clean = true;
+    for (unsigned i = 0; i < meta_cache_maps; i++) {
+        meta_map_see(s, i, lean_ctor_get(cache, i));
+        size_t tag = s.m_maps[i].m_tag;
+        if (tag != meta_map_empty && tag != settings + 1) clean = false;
+    }
+    return clean;
+}
+
+/* The number of the settings in place that the thread keeps with `env` and `opts`, and 0 where it keeps none. */
+extern "C" LEAN_EXPORT size_t lean_turbo_meta_cache_settings(b_obj_arg env, b_obj_arg opts) {
+    meta_cache_state const & s = get_meta_cache_state();
+    return (s.m_env == env && s.m_opts == opts) ? s.m_settings : 0;
+}
+
+/* Keeps `settings` as the number of the settings in place with `env` and `opts`, which are held, so that their
+   addresses name them. */
+extern "C" LEAN_EXPORT obj_res lean_turbo_meta_cache_settings_saw(b_obj_arg env, b_obj_arg opts, size_t settings) {
+    meta_cache_state & s = get_meta_cache_state();
+    lean_inc(env);
+    lean_inc(opts);
+    if (s.m_env) lean_dec(s.m_env);
+    if (s.m_opts) lean_dec(s.m_opts);
+    s.m_env = env;
+    s.m_opts = opts;
+    s.m_settings = settings;
+    return lean_box(0);
 }
 
 void initialize_defeq_failure_memo() {

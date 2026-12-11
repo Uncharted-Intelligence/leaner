@@ -282,7 +282,10 @@ build `k` as a closure on every query, hits included. -/
   let key ← mkInfoCacheKey canonFn maxArgs?
   if let some finfo := (← get).cache.funInfo.find? key then return finfo
   let some finfo ← realizedFunInfo? c ls maxArgs? (k canonFn) | k fn
+  -- Leaner: what it was written under (`noteCacheWriting`, B733).
+  noteCacheWriting 1
   modify fun s => { s with cache := { s.cache with funInfo := s.cache.funInfo.insert key finfo } }
+  noteCacheWritten 1
   return finfo
 
 /-- Lean's lookup, by the function itself. A hit costs what it costs in Lean (B198), and so does a miss on a
@@ -308,7 +311,10 @@ Only a constant with universe metavariables, whose `FunInfo` Lean computes in th
         else
           realizeValue c { c, ls, maxArgs? : FunInfoEnvCacheKey } (k fn)
       | _ => k fn
+    -- Leaner: what it was written under (`noteCacheWriting`, B733).
+    noteCacheWriting 1
     modify fun s => { s with cache := { s.cache with funInfo := s.cache.funInfo.insert key finfo } }
+    noteCacheWritten 1
     return finfo
 
 @[inline] private def whenHasVar {α} (e : Expr) (deps : α) (k : α → α) : α :=
