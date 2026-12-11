@@ -31,3 +31,12 @@ lean_obj_res leanker_restore_stack_env(uint8_t present, b_lean_obj_arg old, lean
         return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("restore stack environment")));
     return lean_io_result_mk_ok(lean_box(0));
 }
+
+/* macOS's Objective-C runtime reads this switch once, when the process starts, so removing it afterwards keeps it
+   in force while the files' code sees the environment Lake gave them. */
+lean_obj_res leanker_restore_fork_env(lean_obj_arg world) {
+    (void)world;
+    if (unsetenv("OBJC_DISABLE_INITIALIZE_FORK_SAFETY") != 0)
+        return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("restore fork environment")));
+    return lean_io_result_mk_ok(lean_box(0));
+}

@@ -103,7 +103,9 @@ class OwnerGone(unittest.TestCase):
             self.assertTrue(json.loads(pool.stdout.readline())["ok"])
             worker = self.children(pool.pid)
             self.assertEqual(len(worker), 1)
-            writer = os.open(os.path.join(scratch, "w0.req"), os.O_WRONLY | os.O_NONBLOCK)
+            # The pool makes a directory of its own inside the one it is given (B545).
+            fifo, = Path(scratch).glob("*/w0.req")
+            writer = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
             self.addCleanup(os.close, writer)
             pool.stdin.close()
             start = time.monotonic()
@@ -175,6 +177,74 @@ class OwnerGone(unittest.TestCase):
             self.assertIn("worker died", pool.stdout.readline())
             pool.kill()
             pool.wait()
+
+
+    def test_a_block_helper_is_not_held_to_its_workers_cpu(self):
+        # On Linux a pool's worker pins itself to one CPU, and a block helper it forks kept that pin: every helper ran
+        # on its worker's CPU, beside it, and never on a hardware thread no worker used (B613). A helper now runs
+        # wherever the pool may. Only Linux pins.
+        if not sys.platform.startswith("linux"):
+            self.skipTest("only Linux pins workers to CPUs")
+
+        def allowed(pid):
+            """The CPUs `pid` may run on."""
+            for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+                if line.startswith("Cpus_allowed_list:"):
+                    cpus = set()
+                    for part in line.split(":", 1)[1].strip().split(","):
+                        low, _, high = part.partition("-")
+                        cpus.update(range(int(low), int(high or low) + 1))
+                    return cpus
+            return set()
+
+        blocks = "".join(f"  have h{j} : True := by\n    {loop(4)}\n    trivial\n" for j in range(6))
+        row = dict(id="blocks", cmd=f"theorem t : True := by\n{blocks}  trivial", target="t", statement="True")
+        often = dict(LEANER_BLOCK_FORK_AFTER_MS="0", LEANER_BLOCK_MIN="1", LEANER_BLOCK_MEAN_MS="0")
+        with tempfile.TemporaryDirectory(prefix="leaner-owner-") as scratch:
+            pool = self.engine("--mode", "pool", "--stream", "--spares", "0", "--jobs", "1", "--block-helpers", "2",
+                               "--scratch", scratch, **often)
+            mine = allowed(pool.pid)
+            if len(mine) < 2:
+                self.skipTest("the pool may run on one CPU only")
+            self.send(pool, **row)
+            worker, *helpers = self.children(pool.pid, count=2)
+            if not helpers:
+                self.skipTest("no core was free for a helper")
+            self.assertEqual(len(allowed(worker)), 1, "the worker is pinned to one CPU")
+            for helper in helpers:
+                self.assertEqual(allowed(helper), mine)
+            pool.kill()
+            pool.wait()
+
+    def test_a_pool_ended_by_a_signal_leaves_no_directory(self):
+        # A run removes the directory it made for its files (B545) when it ends. SIGTERM (a supervisor, `timeout`),
+        # SIGINT (a terminal's Ctrl-C) and SIGHUP ended a pool without that, and each such end left the directory, with
+        # its block helpers' `blocks` inside, in the one given to `--scratch` (or in TMPDIR) (B601). The pool now removes
+        # them, and still ends by the signal. The signals are let through here, though the tests may run with them ignored.
+        def default_signals():
+            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                signal.signal(sig, signal.SIG_DFL)
+
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            with self.subTest(signal=sig.name), tempfile.TemporaryDirectory(prefix="leaner-owner-") as scratch:
+                pool = subprocess.Popen([LEAN, "-j2", "--turbo", "--mode", "pool", "--stream", "--jobs", "1",
+                                         "--block-helpers", "1", "--scratch", scratch, "--imports", "Lean"],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                        text=True, env=ENV, preexec_fn=default_signals)
+                self.addCleanup(pool.kill)
+                self.send(pool, id="a", cmd="theorem t : True := trivial", target="t", statement="True")
+                self.assertTrue(json.loads(pool.stdout.readline())["ok"])
+                workers = self.children(pool.pid)
+                pool.send_signal(sig)
+                self.assertEqual(pool.wait(timeout=30), -sig)
+                pool.stdin.close()
+                pool.stdout.close()
+                for _ in range(100):
+                    if not running(workers):
+                        break
+                    time.sleep(0.1)
+                self.assertEqual(running(workers), [])
+                self.assertEqual([str(p.relative_to(scratch)) for p in Path(scratch).rglob("*")], [])
 
 
 if __name__ == "__main__":

@@ -400,7 +400,7 @@ def test_f2_check_ir_abi_identical_mock_binaries_passes(
         env=hermetic_env.clean_env(),
     )
     assert proc.returncode == 0, proc.stderr
-    assert "2 declarations in both, 0 new, 0 removed, 0 changed" in proc.stdout
+    assert "2 declarations in both, 0 new, 0 removed (0 reduced-arity versions), 0 changed" in proc.stdout
 
 
 def test_f2_check_ir_abi_new_declarations_allowed(
@@ -423,7 +423,7 @@ def test_f2_check_ir_abi_new_declarations_allowed(
         env=hermetic_env.clean_env(),
     )
     assert proc.returncode == 0, proc.stderr
-    assert "2 declarations in both, 2 new, 0 removed, 0 changed" in proc.stdout
+    assert "2 declarations in both, 2 new, 0 removed (0 reduced-arity versions), 0 changed" in proc.stdout
 
 
 def test_f2_build_version_script_present_and_cli_contract(

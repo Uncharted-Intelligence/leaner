@@ -109,7 +109,7 @@ earlier, and so partly out of date, saved 10.1% on the same machine when it was
 quiet (29,800 against 33,096 and 33,176 ms, A/A spread 0.24%; 3.9% fewer
 instructions and 8.8% fewer cycles; 706 against 704 s to build at 4 jobs).
 The profile in the repository was last trained on the compiler sources of
-milestone 30, which added it in place of the first. On 05e37e53, a profile
+8c98f33e, and ee38dfeb added it in place of the first. On 05e37e53, a profile
 trained on its own tree checked the 10,000 proofs 2.7% to 2.9% faster than the
 one trained on the tree of cdee6ef4, the commit that added the first profile
 (seven rotating rounds each).
@@ -126,10 +126,11 @@ without one; the rest still applies. The converted profile is named by its
 contents, so a new profile changes the build's flags, and a configured build
 directory compiles its C++ and the runtime's C again with it: a ThinLTO link
 fails on objects compiled with two profiles. Lean's generated C, whose make
-rules do not depend on its flags (as upstream), keeps the profile it was
-compiled with until it changes. A fresh build applies a new profile everywhere;
-with `LEANER_LTO=thin`, which makes that C ThinLTO bitcode too, a new profile
-needs one.
+rules do not depend on its flags (as upstream), is marked as changed whenever
+the configuration that compiles it (`LEANC_OPTS`, which holds the profile's
+flags, or `leanc.sh`) changes, so it is compiled again with the new profile
+too, under `LEANER_LTO=thin` as well: a configured build directory then holds
+the objects a fresh build would make.
 
 Refresh the profile after large changes. `ENV.json` holds the environment the
 training runs see, with Mathlib's `LEAN_PATH` (`{"LEAN_PATH": "..."}`):
@@ -241,7 +242,11 @@ Lean's releases reports `library not found for -lBogus`.
   and the dependencies of a parameter on a term whose shared subterms Lean's
   traversal would visit more than 4,096 times are found outside the count,
   `elab/funInfoDependencies`), so a limit is reached later: elaboration that
-  runs out of heartbeats in Lean can finish in Leaner (`elab/try_heartbeats`). A realization
+  runs out of heartbeats in Lean can finish in Leaner (`elab/try_heartbeats`).
+  Whether an earlier theorem's proof is still being elaborated when a command
+  asks depends on how many task threads `lean` has (`-j`), so that command's
+  count can too, by what computing the function information allocates; Lean's
+  own counts depend on the task threads by a few allocations. A realization
   does not count toward the command's recursion depth either, so elaboration
   that reaches `maxRecDepth` in Lean only while computing such function
   information can finish in Leaner. A realization runs under the `maxRecDepth`
@@ -259,7 +264,12 @@ Lean's releases reports `library not found for -lBogus`.
   names can come out in another order too, such as the steps `aesop?`
   suggests, so a `#guard_msgs` that expects Lean's order can fail (Aesop's
   own test `AesopTest/205.lean`). Lean's order there is no more stable: an
-  unrelated declaration added before the proof changes it as well.
+  unrelated declaration added before the proof changes it as well. As in
+  Lean, they do not depend on how many task threads `lean` has (`-j`): where
+  a file may declare a smart-unfolding definition, as while a theorem's proof
+  is still being elaborated (see Heartbeats), the function information that
+  Leaner computes takes its names from a generator of its own, so a module's
+  `.olean` is the same at any thread count.
 - **Kernel diagnostics.** The unfolding counts that `set_option diagnostics
   true` reports for the kernel differ, because Leaner's kernel takes other
   steps (`elab/structuralNamedF`).
@@ -310,8 +320,25 @@ Lean's releases reports `library not found for -lBogus`.
 Build outputs differ in their bytes too: Leaner's `lean` maps each module's
 `.olean` data at other addresses than Lean's, clear of the ranges its memory
 allocator uses, so its `.olean` files differ from Lean's byte for byte, as do
-the hashes Lake records for them. Each toolchain reads the other's files. Within
-Leaner, `lake build` and `lake build --fresh` write the same bytes.
+the hashes Lake records for them. Each toolchain reads the other's files, and
+stock Lean runs the code of the modules that Leaner's `lean` compiles for a
+package: such a module inlines or specializes none of Lean's functions whose
+bodies call declarations that only Leaner has, and reuses no specialization that
+an imported module made, as under the module system, so it calls only
+declarations that stock Lean has too (`scripts/check-ir-abi.py` checks this
+against stock Lean when a toolchain is built). Lake compiles every module of a
+package, in a build and in the editor, with the package's id, which is how
+`lean` tells. A file compiled outside a package, such as `lean Foo.lean` or a
+proof that Leaner checks, is compiled by the rules stock Lean compiles by, with
+the specializations its imports made, so its code may call declarations that
+only Leaner has: only Leaner runs it. The other way round, a module that stock
+Lean compiled without the module system can call a specialization that Lean's
+own code makes in stock Lean but not in Leaner, whose code differs: Leaner then
+stops with `unknown declaration` when it runs that code, or, for a few of them,
+calls a different specialization that has the same name in Leaner. Mathlib for
+v4.35.0 and the packages it uses call none of them, which
+`scripts/check-ir-abi.py --uses` checks (below). Within Leaner, `lake build` and `lake
+build --fresh` write the same bytes.
 
 To compare with Lean's behavior, each shortcut can be turned off by setting an
 environment variable to `1`:
@@ -340,8 +367,10 @@ signature of a function in Lean's core, or to the ownership the compiler infers
 for one of its parameters, is no compile error but a crash at run time, and only
 for the requests that reach that code. For a change to the compiler's Lean or
 runtime sources, compare the compiled signatures against both stock upstream
-Lean of the same version (checked automatically by `scripts/build-version.sh`)
-and the previous build:
+Lean of the same version (checked automatically by `scripts/build-version.sh`,
+whose stock `lean` is `build/upstream/<version>/bin/lean` when it downloaded
+one, and elan's toolchain of that version when elan has it) and the previous
+build:
 
 ```sh
 python3 scripts/check-ir-abi.py --base build/upstream/v4.35.0/bin/lean --head build/versions/v4.35.0/build/release/stage1/bin/lean
@@ -356,8 +385,28 @@ and every Mathlib worker died). With Mathlib built, `--uses` compares exactly
 what its compiled code calls, importing it with each compiler:
 
 ```sh
-python3 scripts/check-ir-abi.py --base build/upstream/v4.35.0/bin/lean --head compiler/build/release/stage1/bin/lean --uses "$MATHLIB_LEAN_PATH"
+MATHLIB_PATHS=$(cd "$MATHLIB" && lake env printenv LEAN_PATH)
+python3 scripts/check-ir-abi.py --base build/upstream/v4.35.0/bin/lean --head compiler/build/release/stage1/bin/lean --uses "$MATHLIB_PATHS"
 ```
+
+A specialization that the compiled code calls, `f._at_.g.spec_N`, must also be
+the specialization of the same thing in both, the key under which each
+compiler's specialization cache keeps it: a change to Lean's own code can make
+the head number its specializations of `f` in `g` another way, so that the name
+stands for another one. With `--stock`, the keys are compared with stock Lean's
+as well.
+
+The check also looks the other way: a module that the head compiles for a
+package copies bodies of Lean's own functions into its code, those the compiler
+inlines or specializes there or unfolds as instances, and every declaration such
+a body calls must exist in the base too, or the base cannot run the module's
+code. A function of Lean's whose body in Leaner calls one of Leaner's own
+declarations is therefore never copied into such a module: `leanerOnlyDecls` in
+`compiler/src/Lean/Compiler/LCNF/PhaseExt.lean` lists those declarations, besides
+`Lean.Turbo.*`, and against stock Lean the check fails on any other. Against a
+Leaner build as the base, pass `--stock` with stock Lean's `lean` of the same
+version: only the bodies of functions that stock Lean has count then, since no
+module outside Leaner calls Leaner's own functions.
 
 ## Updating upstream Lean
 

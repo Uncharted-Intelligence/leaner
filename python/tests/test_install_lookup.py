@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import sys
 
 import pytest
 
@@ -57,6 +58,24 @@ def test_the_installed_toolchain_in_leaner_home_is_used(clean: Path, monkeypatch
     bin_dir = toolchain(home / "toolchains" / "leaner-test")
     (home / "current").symlink_to(home / "toolchains" / "leaner-test")
     monkeypatch.setenv("LEANER_HOME", str(home))
+    assert find_binary() == (bin_dir / "lean").resolve()
+
+
+def test_an_installation_outside_leaner_home_is_found_through_its_leaner_command(
+    clean: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # `LEANER_HOME=DIR sh install.sh` installs into DIR and advises putting DIR/bin, which holds the dispatcher, on
+    # PATH. Without LEANER_HOME, only ~/.leaner was searched, so the package missed the installation, or used an
+    # older one in ~/.leaner (B681).
+    home = clean / "custom"
+    bin_dir = toolchain(home / "toolchains" / "v4.35.0", lean_version="4.35.0")
+    (home / "current").symlink_to(home / "toolchains" / "v4.35.0")
+    (home / "bin").mkdir()
+    (home / "bin" / "leaner").write_text("#!/bin/sh\n")
+    (home / "bin" / "leaner").chmod(0o755)
+    old = toolchain(clean / "home" / ".leaner" / "toolchains" / "v4.34.0", lean_version="4.34.0")
+    (clean / "home" / ".leaner" / "current").symlink_to(old.parent)
+    monkeypatch.setenv("PATH", f"{home / 'bin'}:/usr/bin:/bin")
     assert find_binary() == (bin_dir / "lean").resolve()
 
 
@@ -391,3 +410,29 @@ def test_leaner_env_locate_normalizes_project_file(
     cmd = env.command("check")
     assert cmd[0] == str((b34 / "lean").resolve())
     assert env.lean_path == f"{proj.resolve()}/.lake/build/lib/lean"
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+def test_on_macos_the_engine_starts_with_the_runtimes_fork_check_off(
+    monkeypatch: pytest.MonkeyPatch, platform: str
+) -> None:
+    # The engine's workers are forked from a process with threads, and on macOS the Objective-C runtime aborts one
+    # that initializes a class, as a host name lookup does in it. The runtime reads the switch when a process starts.
+    # The second variable says that the package added it: the engine then removes both before it checks (B463).
+    names = ("OBJC_DISABLE_INITIALIZE_FORK_SAFETY", "LEANER_ADDED_FORK_SWITCH")
+    for name in names:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(sys, "platform", platform)
+
+    def given(env: LeanerEnv) -> dict[str, str]:
+        return {name: value for name, value in env.environ().items() if name in names}
+
+    env = LeanerEnv(binary=Path("lean"), use_lake_env=False)
+    expected = dict(zip(names, ("YES", "1"))) if platform == "darwin" else {}
+    assert given(env) == expected
+    # A value of the caller's own is kept, and is not marked as the package's.
+    monkeypatch.setenv("OBJC_DISABLE_INITIALIZE_FORK_SAFETY", "NO")
+    assert given(env) == {"OBJC_DISABLE_INITIALIZE_FORK_SAFETY": "NO"}
+    monkeypatch.delenv("OBJC_DISABLE_INITIALIZE_FORK_SAFETY")
+    extra = {"OBJC_DISABLE_INITIALIZE_FORK_SAFETY": "YES"}
+    assert given(LeanerEnv(binary=Path("lean"), use_lake_env=False, extra_env=extra)) == extra

@@ -15,6 +15,8 @@ public import Lean.Turbo.Engine.Gate
 public import Lean.Turbo.Policy
 public import Lean.Turbo.Engine.ExportDelta
 import Lean.Turbo.Json
+-- Leaner: a file's own store of realizations (`Environment.importRealizationCtx?`), for `withOwnRealizations`
+import all Lean.Environment
 
 public section
 
@@ -59,7 +61,8 @@ structure CheckResult where
   /-- Axioms outside the trusted set that the proof depends on. Non-empty means
       the proof is unsound as a training signal. -/
   badAxioms : Array String := #[]
-  /-- An accepted request added an `axiom` of its own to the warm environment, in its header or its candidate. -/
+  /-- An accepted request added an `axiom` of its own to the warm environment, in its header or its candidate; a whole
+  file, in its text or its `example`s (B505). -/
   declaredAxiom : Bool := false
   /-- Where `--export-terms` wrote this request's declarations and challenge, if it did. -/
   termsFile : Option String := none
@@ -296,21 +299,34 @@ def withMainModule (cs : Command.State) (m : Name) : Command.State :=
   let env := cs.env.setMainModule m
   { cs with env, auxDeclNGen := .ofPrefix (mkPrivateName env .anonymous) }
 
+/-- `env` with a store of its own for what it realizes from imported declarations (`Environment.realizeConst`), as
+`lean` has one for each file. A worker's requests share the store of the environment they start from, which holds
+while they share its main module; but a realization names the private declarations it makes under its module, so a
+file checked after another in the same worker took that one's (the match equations of an imported matcher, say),
+and its own then panicked in `AsyncConsts.add` and were dropped (B539). -/
+def withOwnRealizations (env : Environment) : BaseIO Environment := do
+  let some ctx := env.importRealizationCtx? | return env
+  return { env with importRealizationCtx? := some { ctx with realizeMapRef := ← IO.mkRef {} } }
+
 /-- A whole file checked as `lean` checks it, its header included (`Lean.Turbo.checkFile`): there is no
 target or statement to bind, and a `sorry` anywhere in it, an `example`'s included, is reported. With its
-path (`file`), it gets the main module and the file name `lean FILE` gives it, run from the same directory. -/
+path (`file`), it gets the main module and the file name `lean FILE` gives it, run from the same directory, and a
+store of realizations of its own (`withOwnRealizations`). -/
 def checkWholeFile (cmdState : Command.State) (src : String) (strict : Bool) (file : Option String := none) :
     IO CheckResult := do
   let cmdState ← match file with
-    | some path => pure (withMainModule cmdState (← mainModuleOfFile path))
+    | some path => do
+      let cs := withMainModule cmdState (← mainModuleOfFile path)
+      pure { cs with env := ← withOwnRealizations cs.env }
     | none => pure cmdState
   let r ← Lean.Turbo.withCandidateStreams <|
     Lean.Turbo.checkFile cmdState src strict (fileName := file.getD "<check>")
   let stub := r.usedSorry || r.axioms.contains "sorryAx"
     || r.warnings.any (fun w => w.endsWith "declaration uses `sorry`" || w.endsWith "declaration uses 'sorry'")
   return { ok := r.ok, errors := r.errors, warnings := r.warnings, decls := r.decls, axioms := r.axioms,
-           badAxioms := r.badAxioms, usedSorry := stub, policy := r.policy, canceled := r.canceled,
-           timedOut := r.timedOut, elapsedMs := r.elapsedMs, msElab := r.elapsedMs, srcChars := src.length }
+           badAxioms := r.badAxioms, usedSorry := stub, declaredAxiom := r.declaredAxiom, policy := r.policy,
+           canceled := r.canceled, timedOut := r.timedOut, elapsedMs := r.elapsedMs, msElab := r.elapsedMs,
+           srcChars := src.length }
 
 def CheckResult.toJson (r : CheckResult) (id : String) : Lean.Json :=
   Lean.Json.mkObj ([

@@ -308,7 +308,13 @@ def packIncrSnapshot (snapshot image : System.FilePath) : IO Unit := do
   let groups := deps.artifacts.flatMap fun a =>
     #[a.oleanParts.map (·.toString), a.irParts.map (·.toString)].filter (!·.isEmpty)
   packSnapshotImage image.toString snapshot.toString groups
-  IO.FS.writeFile (image.addExtension "deps") (toJson { image := true : IncrDeps }).compress
+  -- The image is in place now: one whose stamps cannot be written is no snapshot to load, and goes with them, the
+  -- error standing (Leaner: B678).
+  try IO.FS.writeFile (image.addExtension "deps") (toJson { image := true : IncrDeps }).compress
+  catch e =>
+    for f in [image, image.addExtension "deps"] do
+      try IO.FS.removeFile f catch _ => pure ()
+    throw e
   IO.FS.removeFile snapshot
   IO.FS.removeFile (snapshot.addExtension "deps")
 

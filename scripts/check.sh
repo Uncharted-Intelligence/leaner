@@ -49,7 +49,7 @@ suites() {
 
 smoke() {
   LEANER_STAGE=$stage scripts/smoke.sh
-  suites compiler_costs.py runtime_arithmetic.py held_state.py
+  suites compiler_costs.py runtime_arithmetic.py held_state.py build_config.py
 }
 
 resident() {
@@ -61,7 +61,7 @@ resident() {
 features() {
   suites speed_features.py owner_gone.py candidate_streams.py native_bundle.py native_overlay_runtime.py \
     native_shared_terms.py kernel_binders.py kernel_evaluator.py leaner_command.py docs_examples.py lake_static_libraries.py \
-    stock_replay.py ir_abi.py
+    lake_resident_lookup.py stock_replay.py ir_abi.py
   # Fixture-only tests of the native-bundle builder: they take no `lean`.
   printf '== %s\n' native_overlay.py
   python3 tests/native_overlay.py
@@ -180,6 +180,8 @@ install() {
   printf 'theorem five : 2 + 2 = 5 := by decide\n' > "$work/five.lean"
 
   (cd "$work" && LEANER_HOME=$home "$disp" version)
+  # As a new shell runs it: the dispatcher finds its installation without LEANER_HOME (B681).
+  (cd "$work" && unset LEANER_HOME && "$disp" version)
   (cd "$work" && LEANER_HOME=$home "$disp" check two.lean)
   if (cd "$work" && LEANER_HOME=$home "$disp" check five.lean); then
     printf '%s\n' "the installed leaner accepted a wrong proof" >&2; return 1

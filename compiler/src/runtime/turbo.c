@@ -11,6 +11,7 @@ LEAN_EXPORT lean_obj_res lean_turbo_isolated_fork(uint32_t drain_secs, lean_obj_
 LEAN_EXPORT lean_obj_res lean_turbo_fork(lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
 LEAN_EXPORT lean_obj_res lean_turbo_owner_pipe(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box_uint32(0xFFFFFFFFu)); }
 LEAN_EXPORT lean_obj_res lean_turbo_end_with(uint32_t end, lean_obj_arg w) { (void)end; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
+LEAN_EXPORT lean_obj_res lean_turbo_own_dir(b_lean_obj_arg dir, lean_obj_arg w) { (void)dir; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_wait_any(lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
 LEAN_EXPORT lean_obj_res lean_turbo_try_wait_any(lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
 LEAN_EXPORT lean_obj_res lean_turbo_kick_fifo(b_lean_obj_arg path, lean_obj_arg w) { (void)path; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
@@ -23,7 +24,12 @@ LEAN_EXPORT lean_obj_res lean_turbo_getpid(lean_obj_arg w) { return lean_io_resu
 LEAN_EXPORT lean_obj_res lean_turbo_mkfifo(b_lean_obj_arg path, lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
 LEAN_EXPORT lean_obj_res lean_turbo_detach_handle(b_lean_obj_arg h, lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
 LEAN_EXPORT lean_obj_res lean_turbo_keep_streams(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
+LEAN_EXPORT lean_obj_res lean_turbo_hide_launch_switch(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
+LEAN_EXPORT lean_obj_res lean_turbo_keep_process_state(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
+LEAN_EXPORT lean_obj_res lean_turbo_restore_process_state(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
+LEAN_EXPORT lean_obj_res lean_turbo_restore_heartbeats(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_pin_cpu(uint32_t cpu, lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
+LEAN_EXPORT lean_obj_res lean_turbo_unpin_cpu(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_single_threaded(uint8_t on, lean_obj_arg w) { (void)on; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT uint8_t lean_turbo_interrupted_raw(void) { return 0; }
 LEAN_EXPORT lean_obj_res lean_turbo_hold(uint8_t on) { (void)on; return lean_box(0); }
@@ -70,6 +76,10 @@ LEAN_EXPORT lean_obj_res lean_turbo_load_init(uint32_t cores, lean_obj_arg w) { 
 LEAN_EXPORT lean_obj_res lean_turbo_load_add(uint32_t slot, uint32_t add, uint32_t sub, lean_obj_arg w) { (void)slot; (void)add; (void)sub; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_load_free(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box_uint32(0xFFFFFFFFu)); }
 LEAN_EXPORT lean_obj_res lean_turbo_load_clear(uint32_t slot, lean_obj_arg w) { (void)slot; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
+LEAN_EXPORT lean_obj_res lean_turbo_spares_init(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
+LEAN_EXPORT lean_obj_res lean_turbo_spares_set(uint32_t n, lean_obj_arg w) { (void)n; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
+LEAN_EXPORT lean_obj_res lean_turbo_spares_get(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box_uint32(0xFFFFFFFFu)); }
+LEAN_EXPORT lean_obj_res lean_turbo_exec(b_lean_obj_arg cmd, b_lean_obj_arg args, b_lean_obj_arg env, lean_obj_arg w) { (void)cmd; (void)args; (void)env; (void)w; return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("not on Windows"))); }
 LEAN_EXPORT uint8_t lean_turbo_is_single_threaded(void) { return 0; }
 #else
 // Low-level process primitives for the fork server of `lean --turbo`.
@@ -92,6 +102,7 @@ LEAN_EXPORT uint8_t lean_turbo_is_single_threaded(void) { return 0; }
 #include <sys/prctl.h>
 #endif
 #include <sys/stat.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <errno.h>
@@ -102,6 +113,14 @@ LEAN_EXPORT uint8_t lean_turbo_is_single_threaded(void) { return 0; }
 #include <sys/mman.h>
 #ifndef MAP_ANONYMOUS
 #define MAP_ANONYMOUS MAP_ANON
+#endif
+#ifdef __APPLE__
+/* A shared library on macOS reaches the environment through `_NSGetEnviron`, not `environ`. */
+#include <crt_externs.h>
+#define TURBO_ENVIRON (*_NSGetEnviron())
+#else
+extern char **environ;
+#define TURBO_ENVIRON environ
 #endif
 
 static void lean_turbo_task_drain_timeout(int sig) {
@@ -293,11 +312,16 @@ LEAN_EXPORT lean_obj_res lean_turbo_owner_pipe(lean_obj_arg w) {
   return lean_io_result_mk_ok(lean_box_uint32(mine));
 }
 
+static void lean_turbo_remove_own_dir(void);
+
 static void *lean_turbo_watch_owner(void *end) {
   char byte;
   ssize_t n;
   do n = read((int)(intptr_t)end, &byte, 1); while (n > 0 || (n < 0 && errno == EINTR));
-  if (n == 0) _exit(1);
+  if (n == 0) {
+    lean_turbo_remove_own_dir();
+    _exit(1);
+  }
   return NULL;
 }
 
@@ -314,6 +338,169 @@ LEAN_EXPORT lean_obj_res lean_turbo_end_with(uint32_t end, lean_obj_arg w) {
   pthread_sigmask(SIG_SETMASK, &all, &before);
   if (pthread_create(&watcher, NULL, lean_turbo_watch_owner, (void *)(intptr_t)end) == 0) pthread_detach(watcher);
   pthread_sigmask(SIG_SETMASK, &before, NULL);
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* Replaces this process with `cmd`, a path with a slash (it is not searched for on PATH), run with `args` and this
+   process's environment changed by `env` as `IO.Process.spawn` changes a child's: the last change to a name wins, a
+   value sets it and none removes it. `leaner serve`, `tactics`, `snapshot` and `build` ran their program as a child and
+   waited for it, so a signal or a kill that ended `leaner` left the program running on the same input and output, for
+   `leaner serve` a pool with all its workers (B606). Returns only when the process cannot be replaced, with why; the
+   caller then runs the program as a child, as before. */
+LEAN_EXPORT lean_obj_res lean_turbo_exec(b_lean_obj_arg cmd, b_lean_obj_arg args, b_lean_obj_arg env, lean_obj_arg w) {
+  (void)w;
+  char const *path = lean_string_cstr(cmd);
+  size_t nargs = lean_array_size(args), nchanges = lean_array_size(env), nold = 0;
+  if (strchr(path, '/') == NULL)
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("not a path")));
+  for (size_t j = 0; j < nchanges; j++) {
+    char const *name = lean_string_cstr(lean_ctor_get(lean_array_get_core(env, j), 0));
+    if (*name == 0 || strchr(name, '=') != NULL)
+      return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("an environment variable without a name")));
+  }
+  while (TURBO_ENVIRON != NULL && TURBO_ENVIRON[nold] != NULL) nold++;
+  char const **argv = malloc((nargs + 2) * sizeof(char *));
+  char **envp = malloc((nold + nchanges + 1) * sizeof(char *));
+  char **added = calloc(nchanges + 1, sizeof(char *));
+  size_t n = 0, nadded = 0;
+  bool ok = argv != NULL && envp != NULL && added != NULL;
+  if (ok) {
+    argv[0] = path;
+    for (size_t i = 0; i < nargs; i++) argv[i + 1] = lean_string_cstr(lean_array_get_core(args, i));
+    argv[nargs + 1] = NULL;
+    for (size_t i = 0; i < nold; i++) {
+      char const *var = TURBO_ENVIRON[i], *eq = strchr(var, '=');
+      size_t len = eq != NULL ? (size_t)(eq - var) : strlen(var);
+      bool changed = false;
+      for (size_t j = 0; j < nchanges && !changed; j++) {
+        char const *name = lean_string_cstr(lean_ctor_get(lean_array_get_core(env, j), 0));
+        changed = strlen(name) == len && strncmp(name, var, len) == 0;
+      }
+      if (!changed) envp[n++] = TURBO_ENVIRON[i];
+    }
+    for (size_t j = 0; j < nchanges && ok; j++) {
+      char const *name = lean_string_cstr(lean_ctor_get(lean_array_get_core(env, j), 0));
+      bool later = false;
+      for (size_t k = j + 1; k < nchanges && !later; k++)
+        later = strcmp(name, lean_string_cstr(lean_ctor_get(lean_array_get_core(env, k), 0))) == 0;
+      lean_object *value = lean_ctor_get(lean_array_get_core(env, j), 1);
+      if (later || lean_is_scalar(value)) continue;
+      char const *v = lean_string_cstr(lean_ctor_get(value, 0));
+      size_t size = strlen(name) + strlen(v) + 2;
+      char *var = malloc(size);
+      if (var == NULL) { ok = false; break; }
+      snprintf(var, size, "%s=%s", name, v);
+      added[nadded++] = var;
+      envp[n++] = var;
+    }
+    envp[n] = NULL;
+  }
+  int err = ENOMEM;
+  if (ok) {
+    /* What this process wrote and C's streams still hold, which the exec would drop. */
+    fflush(NULL);
+    execve(path, (char *const *)argv, envp);
+    err = errno;
+  }
+  for (size_t j = 0; j < nadded; j++) free(added[j]);
+  free(added); free(envp); free((void *)argv);
+  return lean_io_result_mk_error(lean_decode_io_error(err, cmd));
+}
+
+/* The directory a process made for its own files, which it removes when it ends: a run's (B545), with its workers'
+   fifos and its block helpers' directory inside, or a resident supervisor's for its workers' block helpers. A signal
+   that ended the process -- SIGTERM from a supervisor or `timeout`, SIGINT from a terminal, SIGHUP -- skipped that, and
+   each such end left the directory behind (B601, B602). The handler only wakes a thread of
+   the run's own, which removes the directory outside the handler, where the calls that walk a directory may be made,
+   and then ends the process by the signal, as before. A forked process inherits the handler, not the thread, and is
+   ended by the signal alone; a signal ignored, or handled, when the run began is left so. */
+static char g_turbo_dir[4096];
+static pid_t g_turbo_dir_owner = 0;
+static int g_turbo_ended[2] = {-1, -1};
+
+static void lean_turbo_end_by_signal(int sig) {
+  if (getpid() == g_turbo_dir_owner) {
+    int saved = errno;
+    unsigned char byte = (unsigned char)sig;
+    bool woken = write(g_turbo_ended[1], &byte, 1) == 1;
+    errno = saved;
+    if (woken) return;
+  }
+  signal(sig, SIG_DFL);
+  raise(sig);
+}
+
+/* Removes `path` and what it holds, a few levels deep at most; a link is removed, never followed. */
+static void lean_turbo_remove_tree(const char *path, int depth) {
+  DIR *dir = opendir(path);
+  if (dir != NULL) {
+    struct dirent *entry;
+    char child[4096];
+    while ((entry = readdir(dir)) != NULL) {
+      if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
+      int n = snprintf(child, sizeof(child), "%s/%s", path, entry->d_name);
+      if (n < 0 || (size_t)n >= sizeof(child)) continue;
+      if (unlink(child) != 0 && depth < 4) lean_turbo_remove_tree(child, depth + 1);
+    }
+    closedir(dir);
+  }
+  (void)rmdir(path);
+}
+
+/* Removes the calling process's own directory, if it made one; a forked process has none of its own. A process that
+   ends with its owner (`lean_turbo_end_with`), as a pool that `leaner check` runs does when `leaner` is gone (B611),
+   removes it so, as one that a signal ends does. */
+static void lean_turbo_remove_own_dir(void) {
+  if (g_turbo_dir_owner != 0 && getpid() == g_turbo_dir_owner) lean_turbo_remove_tree(g_turbo_dir, 0);
+}
+
+static void *lean_turbo_clean_at_end(void *unused) {
+  (void)unused;
+  unsigned char byte;
+  ssize_t n;
+  do n = read(g_turbo_ended[0], &byte, 1); while (n < 0 && errno == EINTR);
+  if (n != 1) return NULL;
+  lean_turbo_remove_tree(g_turbo_dir, 0);
+  int sig = byte;
+  sigset_t only;
+  sigemptyset(&only);
+  sigaddset(&only, sig);
+  signal(sig, SIG_DFL);
+  pthread_sigmask(SIG_UNBLOCK, &only, NULL);
+  raise(sig);
+  _exit(128 + sig);
+}
+
+LEAN_EXPORT lean_obj_res lean_turbo_own_dir(b_lean_obj_arg dir, lean_obj_arg w) {
+  (void)w;
+  static const int ends[] = {SIGTERM, SIGINT, SIGHUP};
+  const char *path = lean_string_cstr(dir);
+  size_t n = strlen(path);
+  if (g_turbo_dir_owner != 0 || n + 1 > sizeof(g_turbo_dir) || pipe(g_turbo_ended) != 0)
+    return lean_io_result_mk_ok(lean_box(0));
+  fcntl(g_turbo_ended[0], F_SETFD, FD_CLOEXEC);
+  fcntl(g_turbo_ended[1], F_SETFD, FD_CLOEXEC);
+  memcpy(g_turbo_dir, path, n + 1);
+  pthread_t cleaner;
+  sigset_t all, before;
+  sigfillset(&all);
+  pthread_sigmask(SIG_SETMASK, &all, &before);
+  bool started = pthread_create(&cleaner, NULL, lean_turbo_clean_at_end, NULL) == 0;
+  pthread_sigmask(SIG_SETMASK, &before, NULL);
+  if (!started) return lean_io_result_mk_ok(lean_box(0));
+  pthread_detach(cleaner);
+  g_turbo_dir_owner = getpid();
+  for (size_t i = 0; i < sizeof(ends) / sizeof(ends[0]); i++) {
+    struct sigaction previous, action;
+    if (sigaction(ends[i], NULL, &previous) != 0) continue;
+    if ((previous.sa_flags & SA_SIGINFO) || previous.sa_handler != SIG_DFL) continue;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = lean_turbo_end_by_signal;
+    /* A read the signal comes in waits on, as without the handler, until the thread ends the process. */
+    action.sa_flags = SA_RESTART;
+    sigemptyset(&action.sa_mask);
+    (void)sigaction(ends[i], &action, NULL);
+  }
   return lean_io_result_mk_ok(lean_box(0));
 }
 
@@ -435,6 +622,33 @@ LEAN_EXPORT lean_obj_res lean_turbo_load_free(lean_obj_arg w) {
   return lean_io_result_mk_ok(lean_box_uint32((uint32_t)(f > 0 ? f : 0)));
 }
 
+/* How many spares can take a worker's place now, free or being forked, on a page the engine maps before forking
+   its workers and so shares with them. A worker whose file or request leaves a task running ends only when one
+   can (`Lean.Turbo.Engine.workerLoop`, B532): spares are forked from spares, so once crashes have used them up
+   none can be made, and the worker goes on instead of leaving its requests to nobody. */
+static _Atomic int32_t *g_turbo_spares = NULL;
+
+LEAN_EXPORT lean_obj_res lean_turbo_spares_init(lean_obj_arg w) {
+  (void)w;
+  void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  if (p == MAP_FAILED) return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(strerror(errno))));
+  g_turbo_spares = (_Atomic int32_t *)p;
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res lean_turbo_spares_set(uint32_t n, lean_obj_arg w) {
+  (void)w;
+  if (g_turbo_spares) atomic_store(g_turbo_spares, (int32_t)n);
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* 0xFFFFFFFF without the page: a process that no pool forked. */
+LEAN_EXPORT lean_obj_res lean_turbo_spares_get(lean_obj_arg w) {
+  (void)w;
+  if (!g_turbo_spares) return lean_io_result_mk_ok(lean_box_uint32(0xFFFFFFFFu));
+  return lean_io_result_mk_ok(lean_box_uint32((uint32_t)atomic_load(g_turbo_spares)));
+}
+
 /* `_exit(2)`: a helper leaves without flushing the buffers it inherited, which the parent still owns. */
 LEAN_EXPORT lean_obj_res lean_turbo_exit_quick(uint32_t code, lean_obj_arg w) {
   (void)w;
@@ -478,6 +692,153 @@ LEAN_EXPORT lean_obj_res lean_turbo_keep_streams(lean_obj_arg w) {
     if (g_turbo_null >= 0) pthread_atfork(NULL, NULL, lean_turbo_child_streams);
   }
   lean_spawn_by_fork();
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* What a request's code can change in the process that checks it, which `lean FILE` begins every file with as it
+   was started: the working directory and the environment variables. A process that checks one request after
+   another keeps both as it began (`lean_turbo_keep_process_state`) and gives them back after each request
+   (`lean_turbo_restore_process_state`). The folder is kept as a descriptor, which still leads to it once it has
+   been renamed, and by its path when it cannot be opened, as one that may be searched but not read. */
+static bool g_turbo_state_kept = false;
+static int g_turbo_home_fd = -1;
+static char *g_turbo_home_path = NULL;
+static char **g_turbo_environ = NULL;
+static size_t g_turbo_environ_len = 0;
+
+static void turbo_free_environ(char **env, size_t len) {
+  if (!env) return;
+  for (size_t i = 0; i < len; i++) free(env[i]);
+  free(env);
+}
+
+/* A copy of the environment's entries, or NULL when memory runs out. */
+static char **turbo_copy_environ(size_t *len) {
+  char **env = TURBO_ENVIRON;
+  size_t n = 0;
+  while (env && env[n]) n++;
+  char **copy = malloc((n + 1) * sizeof(char *));
+  if (!copy) return NULL;
+  for (size_t i = 0; i < n; i++) {
+    copy[i] = strdup(env[i]);
+    if (!copy[i]) {
+      turbo_free_environ(copy, i);
+      return NULL;
+    }
+  }
+  copy[n] = NULL;
+  *len = n;
+  return copy;
+}
+
+/* The name of an entry `NAME=value`, whose `=` is at `eq`; NULL when memory runs out. */
+static char *turbo_entry_name(const char *entry, const char *eq) {
+  size_t n = (size_t)(eq - entry);
+  char *name = malloc(n + 1);
+  if (!name) return NULL;
+  memcpy(name, entry, n);
+  name[n] = 0;
+  return name;
+}
+
+static bool turbo_environ_unchanged(void) {
+  char **env = TURBO_ENVIRON;
+  size_t i = 0;
+  for (; env && env[i]; i++)
+    if (i >= g_turbo_environ_len || strcmp(env[i], g_turbo_environ[i]) != 0) return false;
+  return i == g_turbo_environ_len;
+}
+
+/* Remove every variable, then set the kept ones in their order, without overwriting: of two entries of one name,
+   `getenv` reads the first. What results is compared against from then on, so that an environment `setenv` cannot
+   hold as it was, with an entry without a name or two of one name, is not rebuilt after every request. */
+static int turbo_restore_environ(void) {
+  char **env = TURBO_ENVIRON;
+  size_t n = 0;
+  while (env && env[n]) n++;
+  /* The names first: `unsetenv` changes the array they are read from. */
+  char **names = calloc(n + 1, sizeof(char *));
+  if (!names) return ENOMEM;
+  size_t m = 0;
+  for (size_t i = 0; i < n; i++) {
+    const char *eq = strchr(env[i], '=');
+    if (eq && eq != env[i]) names[m++] = turbo_entry_name(env[i], eq);
+  }
+  int failed = 0;
+  for (size_t i = 0; i < m; i++) {
+    if (!names[i] || unsetenv(names[i]) != 0) failed = names[i] ? errno : ENOMEM;
+    free(names[i]);
+  }
+  free(names);
+  for (size_t i = 0; i < g_turbo_environ_len; i++) {
+    const char *entry = g_turbo_environ[i];
+    const char *eq = strchr(entry, '=');
+    if (!eq || eq == entry) continue;
+    char *name = turbo_entry_name(entry, eq);
+    if (!name || setenv(name, eq + 1, 0) != 0) failed = name ? errno : ENOMEM;
+    free(name);
+  }
+  if (failed) return failed;
+  size_t len = 0;
+  char **copy = turbo_copy_environ(&len);
+  if (copy) {
+    turbo_free_environ(g_turbo_environ, g_turbo_environ_len);
+    g_turbo_environ = copy;
+    g_turbo_environ_len = len;
+  }
+  return 0;
+}
+
+/* On macOS the `leaner` command and the Python package start the engine with OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES,
+   which the Objective-C runtime reads only when a process starts, and with LEANER_ADDED_FORK_SWITCH=1 to say that
+   they added it. A process about to check removes both, so that the code it checks sees the environment that
+   `lean FILE` gives it. */
+LEAN_EXPORT lean_obj_res lean_turbo_hide_launch_switch(lean_obj_arg w) {
+  (void)w;
+  if (getenv("LEANER_ADDED_FORK_SWITCH")) {
+    unsetenv("OBJC_DISABLE_INITIALIZE_FORK_SAFETY");
+    unsetenv("LEANER_ADDED_FORK_SWITCH");
+  }
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* The heartbeat count of the calling thread, kept and given back with the rest (below, after the charge log). */
+static void turbo_keep_heartbeats(void);
+static void turbo_give_back_heartbeats(void);
+
+/* Keeps the working directory and the environment the process has now, the first time it is called; a process
+   forked from one that kept them has them already. The calling thread's heartbeat count is kept each time. */
+LEAN_EXPORT lean_obj_res lean_turbo_keep_process_state(lean_obj_arg w) {
+  (void)w;
+  turbo_keep_heartbeats();
+  if (g_turbo_state_kept) return lean_io_result_mk_ok(lean_box(0));
+  g_turbo_state_kept = true;
+  int why = 0;
+  g_turbo_home_fd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (g_turbo_home_fd < 0) {
+    g_turbo_home_path = getcwd(NULL, 0);
+    if (!g_turbo_home_path) why = errno;
+  }
+  g_turbo_environ = turbo_copy_environ(&g_turbo_environ_len);
+  if (!g_turbo_environ && !why) why = ENOMEM;
+  if (why) return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(strerror(why))));
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* Gives the process back the working directory and the environment it kept, and the calling thread its heartbeat
+   count if a request set it. */
+LEAN_EXPORT lean_obj_res lean_turbo_restore_process_state(lean_obj_arg w) {
+  (void)w;
+  turbo_give_back_heartbeats();
+  if (!g_turbo_state_kept) return lean_io_result_mk_ok(lean_box(0));
+  int why = 0;
+  if (g_turbo_home_fd >= 0 ? fchdir(g_turbo_home_fd) != 0 : g_turbo_home_path && chdir(g_turbo_home_path) != 0)
+    why = errno;
+  if (g_turbo_environ && !turbo_environ_unchanged()) {
+    int failed = turbo_restore_environ();
+    if (failed && !why) why = failed;
+  }
+  if (why) return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(strerror(why))));
   return lean_io_result_mk_ok(lean_box(0));
 }
 
@@ -536,23 +897,55 @@ LEAN_EXPORT lean_obj_res lean_turbo_exit_now(uint32_t code, lean_obj_arg w) {
   return lean_io_result_mk_ok(lean_box(0)); /* unreachable */
 }
 
+/* The instant of `lean_turbo_now_ns` at which the alarm that `lean_turbo_set_limits` armed fires; 0 when disarmed. */
+static uint64_t lean_turbo_now_ns(void);
+static _Atomic uint64_t g_turbo_alarm_ns = 0;
+
 #ifdef SIGXCPU
 static void lean_turbo_on_xcpu(int sig) {
   (void)sig;
+  /* `--timeout` limits a check's wall-clock time. The CPU seconds of RLIMIT_CPU, armed with the alarm, are those of
+     every thread of the process: a check whose own code ran on several threads at once used them up before its time,
+     and its worker was ended here, the request answered `worker died` (B542). Until the alarm's instant the limit is
+     raised to a second past the CPU time used, and the check goes on; after it, when the alarm did not end the process
+     (the check's own code watches SIGALRM), the process ends here, within a CPU second or two of that instant.
+     A signal that no armed check explains ends nothing (B548): one sent before the limit was raised past the time
+     used (by this handler on another thread, by the kernel, or by a disarm), or one that came while no check was
+     armed, as a disarm on another thread raced it or while the worker waited for its next request; the limit is then
+     put where a disarm puts it. Only the hard limit itself, reached, ends the process. `getrlimit`, `setrlimit`,
+     `getrusage` and `clock_gettime` are plain system calls. */
+  uint64_t at = atomic_load(&g_turbo_alarm_ns);
+  if (at != 0 && lean_turbo_now_ns() >= at) _exit(128 + SIGXCPU);
+  struct rlimit rc;
+  struct rusage ru;
+  if (getrlimit(RLIMIT_CPU, &rc) == 0 && getrusage(RUSAGE_SELF, &ru) == 0) {
+    if (rc.rlim_cur == RLIM_INFINITY) return;
+    uint64_t used_us = ((uint64_t)ru.ru_utime.tv_sec + (uint64_t)ru.ru_stime.tv_sec) * 1000000ULL +
+                       (uint64_t)ru.ru_utime.tv_usec + (uint64_t)ru.ru_stime.tv_usec;
+    /* In whole seconds: a finite soft limit past 2^64 microseconds wrapped in the product, and a stale signal
+       then ended the worker (B564). */
+    if (used_us / 1000000ULL < (uint64_t)rc.rlim_cur) return;
+    if (rc.rlim_max == RLIM_INFINITY || rc.rlim_cur < rc.rlim_max) {
+      rc.rlim_cur = at != 0 ? (rlim_t)(used_us / 1000000ULL + 1) : rc.rlim_max;
+      if (rc.rlim_max != RLIM_INFINITY && rc.rlim_cur > rc.rlim_max) rc.rlim_cur = rc.rlim_max;
+      if (setrlimit(RLIMIT_CPU, &rc) == 0) {
+        /* A disarm on another thread since the first look at the instant: put back the limit it set. */
+        if (at != 0 && atomic_load(&g_turbo_alarm_ns) == 0 && getrlimit(RLIMIT_CPU, &rc) == 0) {
+          rc.rlim_cur = rc.rlim_max;
+          setrlimit(RLIMIT_CPU, &rc);
+        }
+        return;
+      }
+    }
+  }
   /* Default SIGXCPU dumps core, which stalls Ubuntu's apport/coredump reporter
      on a multi-GB Lean process. Exit immediately without generating a core. */
   _exit(128 + SIGXCPU);
 }
 #endif
 
-/* The instant of `lean_turbo_now_ns` at which the alarm that `lean_turbo_set_limits` armed fires, and the soft limit
-   of CPU seconds it set with it, for `lean_turbo_time_left_ns`; 0 when disarmed. */
-static uint64_t lean_turbo_now_ns(void);
-static uint64_t g_turbo_alarm_ns = 0;
-static uint64_t g_turbo_cpu_limit_s = 0;
-
-/* Sandbox a child: cap address space and CPU seconds, and arm SIGALRM as a
-   wall-clock backstop for proofs that block rather than spin. */
+/* Sandbox a child: cap address space, and end it once `cpu_secs` seconds of wall time have passed (SIGALRM), with
+   RLIMIT_CPU behind the alarm for a check whose own code takes SIGALRM over (`lean_turbo_on_xcpu`). */
 LEAN_EXPORT lean_obj_res lean_turbo_set_limits(uint64_t mem_bytes, uint32_t cpu_secs, lean_obj_arg w) {
   (void)w;
   if (mem_bytes > 0) {
@@ -567,6 +960,8 @@ LEAN_EXPORT lean_obj_res lean_turbo_set_limits(uint64_t mem_bytes, uint32_t cpu_
     memset(&xcpu, 0, sizeof(xcpu));
     xcpu.sa_handler = lean_turbo_on_xcpu;
     sigemptyset(&xcpu.sa_mask);
+    /* The handler can return (B542): a system call it interrupts goes on. */
+    xcpu.sa_flags = SA_RESTART;
     sigaction(SIGXCPU, &xcpu, NULL);
 #endif
     /* RLIMIT_CPU counts CPU consumed by the process since it started, not since
@@ -589,16 +984,14 @@ LEAN_EXPORT lean_obj_res lean_turbo_set_limits(uint64_t mem_bytes, uint32_t cpu_
     /* Leave rlim_max alone: a hard limit can only ever be lowered, so writing
        one here would cap every later check at this value for good. */
     setrlimit(RLIMIT_CPU, &rc);
+    atomic_store(&g_turbo_alarm_ns, lean_turbo_now_ns() + (uint64_t)cpu_secs * 1000000000ULL);
     alarm(cpu_secs);
-    g_turbo_alarm_ns = lean_turbo_now_ns() + (uint64_t)cpu_secs * 1000000000ULL;
-    g_turbo_cpu_limit_s = (uint64_t)rc.rlim_cur;
   } else {
     /* Disarm: `setLimits 0 0` is the call the worker loop makes before blocking
        on the request pipe, and an alarm left running would kill a worker that
        is merely waiting for work. */
     alarm(0);
-    g_turbo_alarm_ns = 0;
-    g_turbo_cpu_limit_s = 0;
+    atomic_store(&g_turbo_alarm_ns, 0);
     struct rlimit rc;
     if (getrlimit(RLIMIT_CPU, &rc) == 0) {
       rc.rlim_cur = rc.rlim_max;
@@ -743,20 +1136,14 @@ LEAN_EXPORT uint8_t lean_turbo_deadline_passed(void) {
 }
 
 /* The time left before the alarm that `lean_turbo_set_limits` armed for this request ends the process, by the wall
-   clock or by CPU seconds, whichever is nearer, in nanoseconds (at least 1); 0 when no alarm is armed. The checker
-   reads it before it elaborates a candidate a second time (`againBound?` in Turbo/Check.lean). */
+   clock, in nanoseconds (at least 1); 0 when no alarm is armed. The CPU seconds counted with it do not end the process
+   before then (`lean_turbo_on_xcpu`, B542). The checker reads it before it elaborates a candidate a second time
+   (`againBound?` in Turbo/Check.lean). */
 LEAN_EXPORT uint64_t lean_turbo_time_left_ns(void) {
-  if (g_turbo_alarm_ns == 0) return 0;
+  uint64_t at = atomic_load(&g_turbo_alarm_ns);
+  if (at == 0) return 0;
   uint64_t now = lean_turbo_now_ns();
-  uint64_t left = g_turbo_alarm_ns > now ? g_turbo_alarm_ns - now : 0;
-  struct rusage ru;
-  if (g_turbo_cpu_limit_s != 0 && getrusage(RUSAGE_SELF, &ru) == 0) {
-    uint64_t used = ((uint64_t)ru.ru_utime.tv_sec + (uint64_t)ru.ru_stime.tv_sec) * 1000000000ULL
-                  + ((uint64_t)ru.ru_utime.tv_usec + (uint64_t)ru.ru_stime.tv_usec) * 1000ULL;
-    uint64_t limit = g_turbo_cpu_limit_s * 1000000000ULL;
-    uint64_t cpu_left = limit > used ? limit - used : 0;
-    if (cpu_left < left) left = cpu_left;
-  }
+  uint64_t left = at > now ? at - now : 0;
   return left > 0 ? left : 1;
 }
 
@@ -838,14 +1225,66 @@ static _Thread_local uint64_t g_turbo_task_owner = 0;
    at the count `init` if it is above `init` (`lean_turbo_note_near`, B371), as `lean_turbo_note_overflow` takes a
    charge to be made in a scope if its count is not below the scope's start. Every charge through `Lean.Turbo.charge`
    counts (a shared answer, a reused snapshot, a stuck problem skipped, and the rewrite and `solve_by_elim` memos'
-   repeats); the answers of the memos in `library/used_constants.cpp` (`lean_turbo_note_memo_charge`) do not: the
-   second elaboration, and plain `lean`, take them too. A count set back (`IO.setNumHeartbeats`, as Leaner does after
+   repeats); the answers of the memos in `library/used_constants.cpp` (`lean_turbo_note_memo_charge`) do not. Those
+   memos are emptied after every check, so such a charge is what this check took the first time it did the step, which
+   the second elaboration, without the shared scope that the memos need, does again, as plain `lean` does. A count set back (`IO.setNumHeartbeats`, as Leaner does after
    work Lean does not do) can leave it above a later scope's start: more re-elaboration, never less. */
 static _Thread_local uint64_t g_turbo_last_charge = 0;
 /* The owner and scope that `lean_turbo_note_near` last noted a passed half for in this thread while its log was off, so
    that the checks after it in that scope note nothing more. */
 static _Thread_local uint64_t g_turbo_near_owner = 0;
 static _Thread_local uint64_t g_turbo_near_init = 0;
+
+/* Defined in runtime/io.cpp on every supported version: the calling thread's heartbeat count, as `IO.getNumHeartbeats`
+   and `IO.setNumHeartbeats` read and set it. */
+LEAN_EXPORT lean_obj_res lean_io_get_num_heartbeats(void);
+LEAN_EXPORT lean_obj_res lean_io_set_heartbeats(lean_obj_arg count);
+
+/* The heartbeat count is process state too, one per thread: a request's code can set it (`IO.setNumHeartbeats`), and
+   the requests after it on that thread counted from it, where `lean FILE` begins every file at the count its import
+   left. Set near 2^64, the count wrapped around during the next request, whose heartbeat limits never fired once it
+   had (Lean tests `count - start > limit` in `Nat`), so that a proof `lean` stops at its limit was accepted (B469).
+   The checker sets a thread's count back only within a request (after work Lean does not do, to the count before it),
+   and no thread allocates 2^62 times, so a count below the one the request began with, or at 2^62 or more, is one the
+   request's code set: the thread gets back the count the request began with. The request is over, so a charge it made
+   above that count must not stand in the next one's scopes (`lean_turbo_note_near`): the last charge's mark comes down
+   with the count. A count the request left otherwise is kept: only a set one moves. */
+#define LEAN_TURBO_SET_HEARTBEATS ((uint64_t)1 << 62)
+static _Thread_local uint64_t g_turbo_request_heartbeats = 0;
+static _Thread_local bool g_turbo_request_heartbeats_kept = false;
+
+static uint64_t turbo_heartbeats(void) {
+  lean_object * count = lean_io_get_num_heartbeats();
+  uint64_t n = lean_uint64_of_nat(count);
+  lean_dec(count);
+  return n;
+}
+
+/* Keeps the calling thread's count as the one its next request begins with. */
+static void turbo_keep_heartbeats(void) {
+  g_turbo_request_heartbeats = turbo_heartbeats();
+  g_turbo_request_heartbeats_kept = true;
+}
+
+/* After a request on the calling thread: gives it back the count the request began with if the request set it, and
+   keeps the count the next request begins with. */
+static void turbo_give_back_heartbeats(void) {
+  uint64_t now = turbo_heartbeats();
+  if (g_turbo_request_heartbeats_kept && (now < g_turbo_request_heartbeats || now >= LEAN_TURBO_SET_HEARTBEATS)) {
+    now = g_turbo_request_heartbeats;
+    lean_dec(lean_io_set_heartbeats(lean_uint64_to_nat(now)));
+    if (g_turbo_last_charge > now) g_turbo_last_charge = now;
+  }
+  g_turbo_request_heartbeats = now;
+  g_turbo_request_heartbeats_kept = true;
+}
+
+/* The same for a thread that runs one candidate after another of a request (a tactic server's lane), before each. */
+LEAN_EXPORT lean_obj_res lean_turbo_restore_heartbeats(lean_obj_arg w) {
+  (void)w;
+  turbo_give_back_heartbeats();
+  return lean_io_result_mk_ok(lean_box(0));
+}
 
 /* Whether, since this thread's log was last turned on, an overflow was noted that the work alone did not reach: in
    this thread, in a task its elaboration owns whose thread's log is off, or in a thread that runs no owned task. */
@@ -928,8 +1367,9 @@ LEAN_EXPORT lean_obj_res lean_turbo_note_charge(uint64_t at, uint64_t amount) {
 
 /* A memo's answer charged `amount` heartbeats at the count `at` (`library/used_constants.cpp`): logged as any charge,
    for an overflow (`lean_turbo_note_overflow`), but no count past half a limit is noted for it
-   (`lean_turbo_note_near`): the checker's second elaboration takes the memos' answers too, as plain `lean` does, so it
-   would be charged the same. */
+   (`lean_turbo_note_near`): the memos are emptied after every check, so the charge is what this check took the first
+   time it took the step, which the second elaboration, without the shared scope that the memos need, takes again, as
+   plain `lean` does (see `g_turbo_last_charge`). */
 LEAN_EXPORT lean_obj_res lean_turbo_note_memo_charge(uint64_t at, uint64_t amount) {
   lean_turbo_log_charge(at, amount);
   return lean_box(0);
@@ -1072,6 +1512,7 @@ static void lean_turbo_own_signals(void) {
   sigaction(SIGALRM, &action, NULL);
 #ifdef SIGXCPU
   action.sa_handler = lean_turbo_on_xcpu;
+  action.sa_flags = SA_RESTART;
   sigaction(SIGXCPU, &action, NULL);
 #endif
 }
@@ -1127,6 +1568,12 @@ LEAN_EXPORT lean_obj_res lean_turbo_mkfifo(b_lean_obj_arg path, lean_obj_arg w) 
   return lean_io_result_mk_ok(lean_box(0));
 }
 
+#ifdef __linux__
+/* The CPUs the process could run on before it, or the process that forked it, pinned itself to one. */
+static cpu_set_t g_turbo_unpinned;
+static bool g_turbo_pinned = false;
+#endif
+
 /* Pin the calling process to one CPU. The GB10 is heterogeneous -- Cortex-X925
    cores run at 3.9 GHz and Cortex-A725 cores at 2.8 GHz -- so leaving placement
    to the scheduler makes the workers on the slow cores into stragglers. */
@@ -1134,6 +1581,7 @@ LEAN_EXPORT lean_obj_res lean_turbo_pin_cpu(uint32_t cpu, lean_obj_arg w) {
   (void)w;
 #ifdef __linux__
   cpu_set_t set;
+  if (!g_turbo_pinned && sched_getaffinity(0, sizeof(g_turbo_unpinned), &g_turbo_unpinned) == 0) g_turbo_pinned = true;
   CPU_ZERO(&set);
   CPU_SET((int)cpu, &set);
   /* Fails (EINVAL) for a CPU outside this process's cgroup cpuset: say so
@@ -1144,6 +1592,17 @@ LEAN_EXPORT lean_obj_res lean_turbo_pin_cpu(uint32_t cpu, lean_obj_arg w) {
 #else
   /* CPU affinity is an optimization, not a correctness requirement. */
   (void)cpu;
+#endif
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* Gives the calling process back the CPUs it could run on before it, or the process that forked it, pinned itself.
+   A block helper is forked by a worker pinned to one CPU, and a fork keeps the pin: every helper ran on its worker's
+   CPU, beside it, and never on a hardware thread no worker used (B613). */
+LEAN_EXPORT lean_obj_res lean_turbo_unpin_cpu(lean_obj_arg w) {
+  (void)w;
+#ifdef __linux__
+  if (g_turbo_pinned) (void)sched_setaffinity(0, sizeof(g_turbo_unpinned), &g_turbo_unpinned);
 #endif
   return lean_io_result_mk_ok(lean_box(0));
 }

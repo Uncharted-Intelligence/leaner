@@ -18,6 +18,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -32,8 +33,20 @@ _MIN_VERSION_KEY = (4, 33, 0, 1, ())
 
 
 def leaner_home() -> Path:
-    """The Leaner installation directory (`$LEANER_HOME`, defaulting to `~/.leaner`)."""
-    return Path(os.environ.get("LEANER_HOME") or Path.home() / ".leaner").expanduser()
+    """The Leaner installation directory: `$LEANER_HOME`, else the installation of the `leaner` on `$PATH` (the
+    folder above its `bin/`, when that folder holds `toolchains/`, as `install.sh` lays it out), else `~/.leaner`.
+    Without the second, an installation outside `~/.leaner` was found only while `$LEANER_HOME` named it."""
+    if os.environ.get("LEANER_HOME"):
+        return Path(os.environ["LEANER_HOME"]).expanduser()
+    command = shutil.which("leaner")
+    if command:
+        try:
+            installed = Path(command).resolve().parent.parent
+        except OSError:
+            installed = None
+        if installed is not None and (installed / "toolchains").is_dir():
+            return installed
+    return (Path.home() / ".leaner").expanduser()
 
 
 def _is_executable_file(path: Path) -> bool:
@@ -429,7 +442,9 @@ class LeanerEnv:
         try:
             out = subprocess.run(
                 [lake_for(self.binary), "env", "printenv", "LEAN_PATH"],
+                # Paths as the file system names them, whatever the locale (B663).
                 cwd=self.project, capture_output=True, text=True, timeout=180,
+                encoding=sys.getfilesystemencoding(), errors="surrogateescape",
             )
         except (OSError, subprocess.SubprocessError):
             return
@@ -463,6 +478,14 @@ class LeanerEnv:
         env = dict(os.environ)
         if self._lean_path is not None:
             env["LEAN_PATH"] = self._lean_path
+        switch = "OBJC_DISABLE_INITIALIZE_FORK_SAFETY"
+        if sys.platform == "darwin" and switch not in env and switch not in self.extra_env:
+            # As the `leaner` command does: the engine's workers are forked from a process with threads, and on
+            # macOS the Objective-C runtime aborts one that initializes a class, which system libraries do in them
+            # (the resolver, at the first lookup of a host name that is not local). The second variable says that
+            # it was added here: the engine removes both before it checks, as `lean` would not give them.
+            env[switch] = "YES"
+            env["LEANER_ADDED_FORK_SWITCH"] = "1"
         env.update(self.extra_env)
         return env
 

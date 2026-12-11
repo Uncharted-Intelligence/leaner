@@ -90,7 +90,9 @@ def cacheEntries (scope : Nat) (instances : Bool) : IO Nat := do
   if instances then s.shards.foldlM (fun n shard => return n + (← shard.get).1) 0
   else s.defEqShards.foldlM (fun n shard => return n + (← shard.get).1) 0
 
-def checkBothOrders (run : Nat → Bool → CoreM Bool) (instances expectedTrue expectedFalse : Bool) : CoreM Unit := do
+/-- With `shared := false`, the answer must not be kept in the scope at all. -/
+def checkBothOrders (run : Nat → Bool → CoreM Bool) (instances expectedTrue expectedFalse : Bool)
+    (shared := true) : CoreM Unit := do
   unless (← run 0 true) == expectedTrue && (← run 0 false) == expectedFalse do
     throwError "fresh option behavior changed"
   for first in [false, true] do
@@ -101,7 +103,10 @@ def checkBothOrders (run : Nat → Bool → CoreM Bool) (instances expectedTrue 
         unless (← run scope enabled) == expected do
           throwError "shared answer crossed option values (first={first}, current={enabled})"
         let count ← cacheEntries scope instances
-        unless count > 0 do throwError "answer was not shared"
+        if shared then
+          unless count > 0 do throwError "answer was not shared"
+        else
+          unless count == 0 do throwError "answer was shared"
         unless (← run scope enabled) == expected do throwError "same-option result changed"
         unless (← cacheEntries scope instances) == count do
           throwError "same-option answer was unnecessarily recomputed"
@@ -209,8 +214,9 @@ def checkHintWitness (scope : Nat) (present : Bool) : CoreM Bool :=
           withNewLocalInstances #[h] 0 (isDefEq lhs rhs)
       else isDefEq lhs rhs).run'
 
--- The compared expressions do not mention HintWitness, but the unification hint requires it.
+-- The compared expressions do not mention HintWitness, but the unification hint requires it. Its instance problem,
+-- which Lean answers from its run cache, keeps the comparison out of the scope (B706).
 #eval show CoreM Unit from do
-  checkBothOrders checkHintWitness false true false
+  checkBothOrders checkHintWitness false true false (shared := false)
 
 end SharedCacheBoundaryTest

@@ -775,7 +775,9 @@ extern "C" lean_obj_res lean_turbo_note_memo_charge(uint64_t at, uint64_t amount
 /* Charges `work` heartbeats for a step that a memo answered and `lean` takes again: what the step took when it was
    taken. As `Lean.Turbo.charge` (CoreM.lean), it is logged as a recorded charge, so that a heartbeat limit that only
    recorded charges overflow makes the checker elaborate the candidate again (`runtime/turbo.c`); a count past half a
-   limit is not noted for it (`lean_turbo_note_memo_charge`), since that elaboration takes these memos' answers too. */
+   limit is not noted for it (`lean_turbo_note_memo_charge`): the memos are emptied after every check, so the charge is
+   what this check took the first time it took the step, which that elaboration, without the shared scope that these
+   memos need, takes again, as `lean` does. */
 static void charge_remembered(uint64_t work) {
     if (work == 0) return;
     uint64_t before = get_num_heartbeats();

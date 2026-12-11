@@ -20,6 +20,9 @@ import Init.Data.String.Legacy
 import Lean.Turbo.ParallelBlocks
 import Lean.Compiler.InitAttr
 import Lean.Compiler.MetaAttr
+import Std.Sync.Mutex
+import Std.Sync.RecursiveMutex
+import Std.Sync.SharedMutex
 
 /-! Resident checking. Each call starts from the warm
 command state. All new declarations are replayed through the kernel, and the
@@ -55,6 +58,9 @@ structure Result where
   axioms : Array String := #[]
   badAxioms : Array String := #[]
   usedSorry : Bool := false
+  /-- The constants that a whole file added, its `example`s' included, hold an axiom of its own, declared with `axiom`
+  or by a metaprogram's `addDecl`; set once Lean's kernel took all of the file (`checkFile`, B505). -/
+  declaredAxiom : Bool := false
   policy : Option String := none
   elapsedMs : Nat := 0
   msSetup : Nat := 0
@@ -72,6 +78,195 @@ structure Result where
   check is then undecided, a timeout (`markInterrupted`; B281, B288). -/
   unsettled : Bool := false
 
+/-- The references in which a file's or a request's commands can keep state for the commands after them, outside Lean's
+command state: those that the imported libraries made with `initialize` (an `[init]` declaration of type `IO.Ref` or
+`ST.Ref`, or the reference of one of type `Std.Mutex` (B479), `Std.RecursiveMutex` or `Std.SharedMutex` (B486), or the
+reference that is the state of an environment extension it registered, of type `EnvExtension (IO.Ref _)` (B502),
+named directly or through an `abbrev` (B487), in a module outside `Init`, `Std`, `Lean` and `Lake`), in which Mathlib
+keeps a file's own state (`#allow_unused_tactic`, the `linter.minImports` linter, whether `linter.style.header` found
+the file imported in its library's root, the index of imported lemmas that `rw??` builds and extends as it searches)
+and the hooks of its tactics (`ring_nf`'s cleanup, `linarith`'s preprocessing), Lean's
+own registries that code can add to after the imports (`leanRegistries`), its settings that `lean` sets once, as it
+starts (`leanSettings`), and its other public references that what is elaborated later reads, which code can write
+directly (`leanPublicRefs`). A process that checks one file or request after another keeps what each leaves in them,
+where `lean` begins every file with the values that the imports left. Each is listed with that value, recorded by the
+first `resetLibraryRefs`. A value is held as a `Nat`, a type whose values may be scalars, and is only put back or
+compared by its address, never read. -/
+private builtin_initialize libraryRefs : IO.Ref (Option (Array (IO.Ref Nat × Nat))) ← IO.mkRef none
+
+/-- Lean's own registries that a file's or a request's code can add to after the imports, because the function that
+adds to each does not refuse to run outside initialization, by name, as not every one is on every supported Lean:
+the linters (`addLinter`, B472), the internal exception names (`registerInternalExceptionId`), the hooks of parser
+attributes, the multigoal tactics of `linter.unnecessarySeqFocus`, the tactic kinds that
+`linter.extra.unreachableTactic` does not look into (`addIgnoreTacticKind`, a reference of an `initialize` of Lean's
+own, which `importedLibraryRefs` leaves out with the others of Lean's modules), the handlers of `linter.missingDocs`,
+the options of environment linters, docstring roles and checks, the attribute builders, the builtin declaration ranges
+and incremental elaborators, and the registries that the imports of a module read (builtin parsers and tokens, linter
+sets, the unused-variable linter's ignore functions) (B473), and the other registries of docstrings: their code blocks,
+directives, commands and suggestions, the builtin docstrings and the Markdown renderers, the last three private
+(B512). Those that such a function refuses to add to outside initialization (options, attributes, environment
+extensions, parser aliases, ...) are not listed. -/
+private def leanRegistries : Array Name :=
+  #[`Lean.Elab.Command.lintersRef, `Lean.Elab.Command.moduleLintersRef, `Lean.Elab.Command.statefulLintersRef,
+    `Lean.internalExceptionsRef, `Lean.Parser.parserAttributeHooks,
+    `Lean.Linter.Extra.UnnecessarySeqFocus.multigoalKindsRef,
+    `Lean.Linter.Extra.UnreachableTactic.ignoreTacticKindsRef, `Lean.Linter.MissingDocs.builtinHandlersRef,
+    `Lean.Linter.envLinterOptionsRef, `Lean.Doc.builtinDocRoles, `Lean.Doc.DeferredCheck.builtinHandlers,
+    `Lean.attributeImplBuilderTableRef, `Lean.builtinDeclRanges, `Lean.Elab.builtinIncrementalElabs,
+    `Lean.Parser.builtinTokenTable, `Lean.Parser.builtinSyntaxNodeKindSetRef, `Lean.Parser.builtinParserCategoriesRef,
+    `Lean.Linter.builtinLinterSetsRef, `Lean.Linter.builtinUnusedVariablesIgnoreFnsRef,
+    `Lean.Doc.builtinDocCodeBlocks, `Lean.Doc.builtinDocDirectives, `Lean.Doc.builtinDocCommands,
+    `Lean.Doc.builtinCodeSuggestions, `Lean.Doc.builtinCodeBlockSuggestions,
+    mkPrivateNameCore `Lean.DocString.Extension `Lean.builtinDocStrings,
+    mkPrivateNameCore `Lean.DocString.Markdown `Lean.Doc.builtinInlineMdRenderers,
+    mkPrivateNameCore `Lean.DocString.Markdown `Lean.Doc.builtinBlockMdRenderers]
+
+/-- Lean's own settings that a file's or a request's code can change after the imports and that `lean` sets once, as it
+starts: the search path (`initSearchPath`, `searchPathRef.set`), which `findOLean` and `importModules` read (B476), and
+the generator that `IO.rand` draws from (`IO.setRandSeed`), which `lean` seeds at random, an `initialize` of `Init`'s
+that `importedLibraryRefs` leaves out with the others of Lean's modules (B478). -/
+private def leanSettings : Array Name :=
+  #[`Lean.searchPathRef, `IO.stdGenRef]
+
+/-- Lean's other public references that the elaboration of a later file or request reads, and that a file's or a
+request's own code can write directly (`#eval Lean.compileDeclsRef.set …`, allowed outside `--strict`), whether or not
+the function that adds to one refuses to run outside initialization (B504): the compiler that definitions, `#eval` and
+`native_decide` call, the deriving handlers and the classes `deriving` accepts, the scoped extensions that `open`,
+`namespace` and `section` activate, the maps from attribute names to `simp`, simproc, label, `sym_simp` and `grind`
+sets, the declarations of the builtin simprocs and `cbv` simprocs and `grind`'s builtin propagators, the parser,
+formatter and parenthesizer aliases that `syntax` reads, the inherited trace options, the hooks that run tactic and
+`case` blocks (which Leaner's parallel blocks set before the first `resetLibraryRefs`), and whether the search tactics'
+import trees serve many requests (set as `lean --turbo` starts). Those that Lean reads only when it makes an
+environment from the imports (the attribute map, the pretty printers, the category parser, the reserved-name
+predicates, the builtin simprocs and `cbv` simprocs themselves) are not listed: what code writes there after the
+imports reaches nothing checked later. -/
+private def leanPublicRefs : Array Name :=
+  #[`Lean.compileDeclsRef, `Lean.Elab.derivingHandlersRef, `Lean.Elab.Term.derivableRef, `Lean.scopedEnvExtensionsRef,
+    `Lean.Meta.simpExtensionMapRef, `Lean.Meta.Simp.simprocExtensionMapRef, `Lean.labelExtensionMapRef,
+    `Lean.Meta.Sym.Simp.symSimpExtensionMapRef, `Lean.Meta.Grind.extensionMapRef,
+    `Lean.Meta.Simp.builtinSimprocDeclsRef, `Lean.Meta.Tactic.Cbv.builtinCbvSimprocDeclsRef,
+    `Lean.Meta.Grind.builtinPropagatorsRef, `Lean.Parser.parserAliasesRef, `Lean.Parser.parserAlias2kindRef,
+    `Lean.Parser.parserAliases2infoRef, `Lean.PrettyPrinter.Formatter.formatterAliasesRef,
+    `Lean.PrettyPrinter.Parenthesizer.parenthesizerAliasesRef, `Lean.inheritedTraceOptions,
+    `Lean.Elab.Term.tacticBlockHookRef, `Lean.Elab.Tactic.caseBlockHookRef,
+    `Lean.Meta.LazyDiscrTree.sharedImportTreesRef]
+
+/-- `type` with the reducible definitions at its head unfolded, at most `fuel` of them, so that the type of an
+`initialize` that names a reference or a mutex through an `abbrev` is seen as one, as Lean's own `IO.Ref`, an `abbrev`
+of `ST.Ref`, is (B487). A plain `def` is not unfolded, so Batteries' once-per-file `Cache` (a cache of imported data
+in `lean`, reused by every file and request of one set of imports here) stays out. -/
+private def unfoldReducibleHead (env : Environment) (type : Expr) : (fuel : Nat) → Expr
+  | 0 => type
+  | fuel + 1 =>
+    match type.getAppFn with
+    | .const n us =>
+      if getReducibilityStatusCore env n matches .reducible then
+        match env.find? n with
+        | some (.defnInfo d) =>
+          if d.levelParams.length == us.length then
+            unfoldReducibleHead env ((d.value.instantiateLevelParams d.levelParams us).beta type.getAppArgs) fuel
+          else type
+        | _ => type
+      else type
+    | _ => type
+
+private unsafe def importedLibraryRefsUnsafe (env : Environment) : IO (Array (IO.Ref Nat × Nat)) := do
+  let env' := env.setExporting false
+  let mut refs := #[]
+  for mod in env.header.modules, modIdx in 0...env.header.modules.size do
+    if [`Init, `Std, `Lean, `Lake].any (·.isPrefixOf mod.module) then continue
+    -- The declarations whose initializers the import ran (`runInitAttrForMod`), and only those.
+    let entries := regularInitAttr.ext.getModuleEntries env modIdx
+    let entries := entries ++ (regularInitAttr.ext.getModuleIREntries env modIdx).filter (!entries.contains ·)
+    for (decl, initDecl) in entries do
+      if initDecl.isAnonymous then continue
+      if mod.irPhases == .runtime && getIRPhases env decl == .runtime then continue
+      let some ci := env'.find? decl | continue
+      let type := unfoldReducibleHead env' ci.type 8
+      if type.isAppOf ``IO.Ref || type.isAppOf ``ST.Ref then
+        if let .ok ref := env.evalConst (checkMeta := false) (IO.Ref Nat) {} decl then
+          refs := refs.push (ref, ← ref.get)
+      else if type.isAppOfArity ``EnvExtension 1 &&
+          (let state := unfoldReducibleHead env' type.appArg! 8; state.isAppOf ``IO.Ref || state.isAppOf ``ST.Ref) then
+        -- An environment extension whose state is a reference: every environment made from the imported one holds that
+        -- same reference, and what a file or request puts in it stays for the ones after it (B502).
+        if let .ok ext := env.evalConst (checkMeta := false) (EnvExtension (IO.Ref Nat)) {} decl then
+          let _ : Inhabited (IO.Ref Nat) := ⟨← IO.mkRef 0⟩
+          let ref := ext.getState env (asyncMode := .local)
+          refs := refs.push (ref, ← ref.get)
+      else
+        -- A mutex holds its value in a reference, which `atomically` hands to what it runs (B479), and so do the
+        -- recursive and the shared mutex (B486).
+        let take : Std.AtomicT Nat IO (IO.Ref Nat) := fun ref => pure ref
+        let ref? ← if type.isAppOf ``Std.Mutex then
+            match env.evalConst (checkMeta := false) (Std.Mutex Nat) {} decl with
+            | .ok mutex => some <$> mutex.atomically take
+            | .error _ => pure none
+          else if type.isAppOf ``Std.RecursiveMutex then
+            match env.evalConst (checkMeta := false) (Std.RecursiveMutex Nat) {} decl with
+            | .ok mutex => some <$> mutex.atomically take
+            | .error _ => pure none
+          else if type.isAppOf ``Std.SharedMutex then
+            match env.evalConst (checkMeta := false) (Std.SharedMutex Nat) {} decl with
+            | .ok mutex => some <$> mutex.atomically take
+            | .error _ => pure none
+          else pure none
+        if let some ref := ref? then
+          refs := refs.push (ref, ← ref.get)
+  for decl in leanRegistries ++ leanSettings ++ leanPublicRefs do
+    -- Only a reference is read as one, on every supported Lean.
+    let some ci := env'.find? decl | continue
+    let type := unfoldReducibleHead env' ci.type 8
+    unless type.isAppOf ``IO.Ref || type.isAppOf ``ST.Ref do continue
+    if let .ok ref := env.evalConst (checkMeta := false) (IO.Ref Nat) {} decl then
+      refs := refs.push (ref, ← ref.get)
+  return refs
+
+@[implemented_by importedLibraryRefsUnsafe]
+private opaque importedLibraryRefs (env : Environment) : IO (Array (IO.Ref Nat × Nat))
+
+/-- Puts back the values that the references of `libraryRefs` held once the imports were loaded, which the first call,
+made before any file or request is checked, records from `env`: so each file, and each trusted header, begins with
+them, as each `lean FILE` does, whatever the files and requests that the process checked before put there. -/
+def resetLibraryRefs (env : Environment) : IO Unit := do
+  match ← libraryRefs.get with
+  | some refs => for (ref, value) in refs do ref.set value
+  | none => libraryRefs.set (some (← importedLibraryRefs env))
+
+/-- The values that the references of `libraryRefs` hold now, in their order: what a trusted header left in them for
+what is checked after it (`Run.library`). Empty before `resetLibraryRefs` recorded the references. -/
+def libraryState : IO (Array Nat) := do
+  let some refs ← libraryRefs.get | return #[]
+  refs.mapM fun (ref, _) => ref.get
+
+/-- Puts in the references of `libraryRefs` the values that `libraryState` returned, or, given none, those that the
+imports left. -/
+def setLibraryState (values : Array Nat) : IO Unit := do
+  let some refs ← libraryRefs.get | return
+  for h : i in [0:refs.size] do
+    let (ref, imported) := refs[i]
+    ref.set (if h : i < values.size then values[i] else imported)
+
+private unsafe def libraryDiffersUnsafe (values : Array Nat) : IO Bool := do
+  let some refs ← libraryRefs.get | return false
+  for h : i in [0:refs.size] do
+    let (ref, imported) := refs[i]
+    if !ptrEq (← ref.get) (if h : i < values.size then values[i] else imported) then return true
+  return false
+
+/-- Whether a reference of `libraryRefs` holds another value than the one that `setLibraryState values` puts in it:
+whether code wrote in them since. -/
+@[implemented_by libraryDiffersUnsafe]
+opaque libraryDiffers (values : Array Nat) : IO Bool
+
+private unsafe def libraryChangedUnsafe : IO Bool := do
+  let some refs ← libraryRefs.get | return false
+  refs.anyM fun (ref, imported) => return !ptrEq (← ref.get) imported
+
+/-- Whether a reference of `libraryRefs` holds another value than the one that the imports left in it. -/
+@[implemented_by libraryChangedUnsafe]
+opaque libraryChanged : IO Bool
+
 structure Run where
   state : Command.State
   messages : MessageLog := {}
@@ -84,6 +279,10 @@ structure Run where
   ended : Bool := false
   /-- The run is not settled (`Result.unsettled`, `elaborateDoingTheWork`). -/
   unsettled : Bool := false
+  /-- For a trusted header's run, and each step of it that another header can start from, what it left in the
+  libraries' references (`libraryState`), which what is checked after it begins with (`setLibraryState`, B472); empty
+  for other runs. -/
+  library : Array Nat := #[]
 
 /-- The commands that change only the scope they are elaborated in: `namespace`, `section`, `end`,
 `open`, `variable`, `universe` and `set_option` (with the same syntax kinds on every supported Lean).
@@ -498,8 +697,10 @@ private partial def reservedOption? (stx : Syntax) : Option Name :=
   let here := (optionName? stx).filter (· == `synthInstance.sharedScope)
   here.orElse fun _ => stx.getArgs.findSome? reservedOption?
 
-private def syntaxError? (stx : Syntax) (rl := false) : Option String :=
-  if stx.hasMissing then some "syntax error: parser recovered over missing input"
+/-- Why `stx` is not elaborated, if it is not. With `partialOk`, a command that the parser recovered over is elaborated
+as `lean` elaborates it, its own errors kept to the parser's (`suppressElabErrors`). -/
+private def syntaxError? (stx : Syntax) (rl := false) (partialOk := false) : Option String :=
+  if stx.hasMissing && !partialOk then some "syntax error: parser recovered over missing input"
   else if rl && Parser.isTerminalCommand stx then some "terminal command is not allowed in checked text"
   else if let some n := reservedOption? stx then some s!"option `{n}` is reserved for the checker"
   else if !rl then none else (forbiddenOption? stx).map fun n => s!"option `{n}` is not allowed in checked text"
@@ -517,12 +718,25 @@ private partial def runText (cs : Command.State) (src : String) (header := false
     (rl := false) (restrictOptions := rl) (snaps? : Option CandidateSnaps := none)
     (prefix? : Option (Nat × Array HeaderStep) := none)
     (record? : Option (Nat × IO.Ref (Array HeaderStep)) := none)
-    (fileName := "<check>") (fileHeader := false) : IO Run := do
+    (fileName := "<check>") (fileHeader := false) (lead := "") : IO Run := do
   if src.isEmpty then return { state := cs }
-  let ctx := Parser.mkInputContext (src ++ "\n") (if header then "<header>" else fileName)
+  -- A candidate is read after `lead`, its trusted header's text, as `lean` reads the two in one file: the positions
+  -- that its commands, their linters and its messages are given follow the header's, so what compares a declaration's
+  -- position with a command's, such as `dupNamespace`'s `getNamesFrom`, finds the header's declarations before the
+  -- candidate's commands, and not at or after each of them (B521). The input context reads `\r\n` as `\n`, so the
+  -- candidate begins where the lead ends in that text, not after the lead's own bytes, which a header with Windows
+  -- line endings has one more of per line (B529). The lead ends with `\n`, so no `\r\n` spans the two.
+  let lead := lead.crlfToLf
+  -- A whole file is its own text, as `lean` reads it: the newline after a candidate's text put the end of a file's
+  -- input, and the errors there ("unexpected end of input"), a line past where `lean` puts them (B620).
+  let ctx := Parser.mkInputContext (lead ++ src ++ (if fileHeader then "" else "\n"))
+    (if header then "<header>" else fileName)
   -- A whole file's commands start after its header, which is read as `lean` reads it: the text that
   -- `getFileMap` gives its commands and linters is the file's, its header's lines included.
-  let (start, startMessages) ← if fileHeader then headerStart cs ctx (whole := true) else pure ({}, {})
+  -- After a lead, the first command's first token is not given the input's start as its leading whitespace, as
+  -- `Parser.parseCommand` does when nothing came before it (`hasLeading`): in `lean` that text follows the header's.
+  let (start, startMessages) ← if fileHeader then headerStart cs ctx (whole := true)
+    else pure ({ pos := ⟨lead.utf8ByteSize⟩, hasLeading := lead.isEmpty }, {})
   let (refusal, locals) ← if rl then prepass cs ctx start else pure (none, {})
   if let some r := refusal then
     return { state := cs, error := r.message, policy := r.rule.name }
@@ -541,16 +755,28 @@ where
       let result ← elaborate run.state stx ctx ps.pos (cmds := cmds)
       return { result with messages := run.messages ++ result.messages, scopeOnly := run.scopeOnly }
     if !rl && Parser.isTerminalCommand stx then
-      -- An `import` after the file's start is Lean's error. `#exit` ends the text, as in a file, with Lean's
-      -- warning, which `warningAsError` makes an error; a trusted header's ends without one.
-      if stx.isOfKind ``Parser.Command.import then return { run with error := lateImport }
+      -- An `import` after the file's start is Lean's error, which a whole file's report gives at the `import`, as
+      -- `lean` does, like its other errors (B615). `#exit` ends the text, as in a file, with Lean's warning, which
+      -- `warningAsError` makes an error; a trusted header's ends without one.
+      if stx.isOfKind ``Parser.Command.import then
+        let error := if fileHeader then
+            let pos := ctx.fileMap.toPosition (stx.getPos?.getD ps.pos)
+            s!"{pos.line}:{pos.column}: {lateImport}"
+          else lateImport
+        return { run with error }
       if header then return run
       let result ← elaborate run.state stx ctx ps.pos snaps? cmds
       return { result with messages := run.messages ++ result.messages, scopeOnly := run.scopeOnly }
     if rl then
       if let some r := Policy.checkCommand locals stx then
         return { run with error := r.message, policy := r.rule.name }
-    if let some error := syntaxError? stx restrictOptions then return { run with error }
+    -- A whole file goes on after a command that its parser recovered over, as `lean` does, which reports the errors
+    -- of the commands after it too; it stopped there, with an error of its own (B616). A candidate stops there, and so
+    -- does a file under `--strict`, whose policy read its commands only up to there (`prepass`), and one under
+    -- `--stop-at-first-error`, which the parser's error ends: elaborated, the command would run on with its errors
+    -- suppressed as `lean` suppresses them, a slow one to the deadline, which was then reported in its place (B625).
+    if let some error := syntaxError? stx restrictOptions (partialOk := fileHeader && !rl && !stop) then
+      return { run with error }
     -- Reparse in the new document: a suffix can extend the previous final command. Source
     -- agreement alone is insufficient, and Syntax equality alone ignores source positions.
     let old? := if reuse then prefix?.bind fun (shared, steps) =>
@@ -558,13 +784,17 @@ where
         sameParserState ps step.start && sameParserState next step.stop && stx == step.stx
       else none
     let result ← match old? with
-      | some step => pure step.run
+      | some step =>
+        -- The libraries' references as elaborating the step would have left them (B472).
+        setLibraryState step.run.library
+        pure step.run
       | none =>
         if stop then elaborateStopping run.state stx ctx ps.pos snaps? cmds
         else elaborate run.state stx ctx ps.pos snaps? cmds
     if let some (limit, steps) := record? then
+      let library ← libraryState
       steps.modify fun saved => if saved.size < limit then
-        saved.push { start := ps, stop := next, stx, run := result } else saved
+        saved.push { start := ps, stop := next, stx, run := { result with library } } else saved
     let result := { result with
       messages := run.messages ++ result.messages,
       scopeOnly := run.scopeOnly && (!header || isScopeCommand stx) }
@@ -648,14 +878,33 @@ private unsafe def envAddrUnsafe (env : Environment) : USize := ptrAddrUnsafe en
 @[implemented_by envAddrUnsafe]
 private opaque envAddr (env : Environment) : USize
 
+/-- Runs outside a registered scope, as `lean -DsynthInstance.sharedScope=1` runs them, watch the unification hints
+too, as the scopes registered below do: a metaprogram can add a hint in `CoreM`, which keeps Meta's caches (B724). -/
+builtin_initialize
+  Meta.extraSynthInstanceGuardsRef.modify
+    (·.push fun env => Meta.stateAddr (Meta.unificationHintExtension.getState env))
+
 /-- The shared instance scope of the warm environment `base.env`, registered on first use; `none`
 when sharing is off. -/
 private def instanceScope? (base : Command.State) : IO (Option Nat) := do
   unless (← reuseConfigRef.get).sharedInstances do return none
   let addr := envAddr base.env
   if let some scope := (← instanceScopesRef.get)[addr]? then return some scope
+  -- The reducibility of the module's own declarations, which `attribute [reducible] d` changes for a `d` of the
+  -- module's (a header's, or a whole file's): Lean keeps it apart from that of imported declarations, which the
+  -- scope's guards watch (`reducibilityExtraExt`). A search reads it only through instances or unification hints of
+  -- the module, without which every constant it meets is imported: the guard looks at it only then, and so a
+  -- candidate's own `match`, whose matcher Lean makes `[instance_reducible]`, does not cost the others their shared
+  -- answers. Unwatched, a candidate that made a header's definition reducible had a search find an instance that
+  -- `lean` does not find, and the next candidate of that header was answered with it (B638).
+  let instances := Meta.stateAddr (Meta.instanceExtension.getState base.env)
+  let hints := Meta.stateAddr (Meta.unificationHintExtension.getState base.env)
   let scope ← Meta.registerSharedSynthInstanceScope base.env
-    #[fun env => Meta.stateAddr (Meta.unificationHintExtension.getState env)]
+    #[fun env => Meta.stateAddr (Meta.unificationHintExtension.getState env),
+      fun env =>
+        if Meta.stateAddr (Meta.instanceExtension.getState env) == instances &&
+            Meta.stateAddr (Meta.unificationHintExtension.getState env) == hints then 0
+        else Meta.stateAddr (reducibilityCoreExt.getState (asyncMode := .local) env)]
   instanceScopesRef.modify (·.insert addr scope)
   return some scope
 
@@ -726,19 +975,21 @@ private def sharingOptsUnset (opts : Options) (scope? : Option Nat) : Options :=
     unless opts.contains k do opts := opts.insert k v
   return opts
 
-/-- The time left before the worker's alarm (`--timeout`, which ends the process), by the wall clock or by CPU seconds,
-whichever is nearer, in nanoseconds; `0` when no alarm is armed (`runtime/turbo.c`). -/
+/-- The time left before the worker's alarm (`--timeout`, which ends the process), by the wall clock, in nanoseconds;
+`0` when no alarm is armed (`runtime/turbo.c`). The CPU seconds counted with it do not end the process before then
+(B542). -/
 @[extern "lean_turbo_time_left_ns"] private opaque timeLeftNs : BaseIO UInt64
 
 /-- Why an elaboration was refused that `elaborateDoingTheWork` had to elaborate again and could not: it overflowed a
-heartbeat limit only through recorded charges, and too little time was left to do the work (B277). Neither verdict is
+heartbeat limit only through recorded charges, or a block of its proof was proved again where the blocks join (B674,
+`ParallelBlocks.proveHere`), and too little time was left to do the work (B277, B708). Neither verdict is
 known then: the check reports it as one stopped at its deadline (`timedOut`, `markInterrupted`), which a stream does
 not keep for a repeat (B281), by the run's flag (`Run.unsettled`, `Result.unsettled`), not by this text, which a
 candidate can log too (B288). A statement that is not settled fails with this text (`expectedType`,
 `unsettledError?`). -/
 private def notElaboratedAgainText :=
-  "a heartbeat limit was overflowed through recorded charges only, and too little time was left to elaborate again " ++
-  "doing the work"
+  "a heartbeat limit was overflowed through recorded charges only, or a block was proved again where the blocks " ++
+  "join, and too little time was left to elaborate again doing the work"
 
 /-- Whether a hold on interruptions is in force (`outsideTheRequest`): no deadline or cancellation stops the work
 before the worker's alarm (`runtime/turbo.c`). -/
@@ -790,10 +1041,12 @@ elaboration takes as long as doing the work, and must end before the worker's al
 the second neither ends the worker nor turns a heartbeat error into a missed deadline, and neither is settled: the last
 component is then `false`, and the check reports either as undecided, a timeout (B281, B288), which no cache keeps.
 Under a hold (`outsideTheRequest`) nothing stops it before the alarm, which ends the worker, as for the first
-elaboration there. Returns the value that decides, the heartbeats it was charged, whether it was elaborated again, and
-whether it is settled. -/
+elaboration there. `beforeAgain` runs before the second elaboration, where its heartbeats are not counted, as the
+caller's before the first are not. Returns the value that decides, the heartbeats it was charged, whether it was
+elaborated again, and whether it is settled. -/
 private def elaborateDoingTheWork {α : Type} (cs : Command.State) (rejected : α → Bool)
-    (refuse : α → String → α) (elaborate : Bool → Command.State → IO α) : IO (α × Nat × Bool × Bool) := do
+    (refuse : α → String → α) (elaborate : Bool → Command.State → IO α) (beforeAgain : IO Unit := pure ()) :
+    IO (α × Nat × Bool × Bool) := do
   let hb0 ← IO.getNumHeartbeats
   discard <| Lean.Turbo.setChargeLog true
   let first ← try
@@ -813,6 +1066,7 @@ private def elaborateDoingTheWork {α : Type} (cs : Command.State) (rejected : �
   let deadline ← Lean.Turbo.getDeadline
   if bound != 0 then Lean.Turbo.setDeadline bound
   discard Meta.releaseDefEqFailures
+  beforeAgain
   let hb1 ← IO.getNumHeartbeats
   -- The second elaboration logs no charges, and its tasks run under a number no elaboration logs under: an overflow in
   -- one that outlives the check counts for no later elaboration, where it counted for every one logging meanwhile
@@ -839,31 +1093,36 @@ without the shared scope, which decides, and Lean, which does the work, accepts 
 header elaborated again then share as those of a first elaboration do, for what follows it: each of the options that
 `headerBase` sets is set in them where the header did not set it itself (`sharingOptsUnset`, B278). Its commands, and
 their effects outside Lean's state, have then run twice. A first elaboration may start from the steps of another header
-(`prefix?`) and record its own (`record?`); a second does neither, and leaves no steps recorded. -/
+(`prefix?`) and record its own (`record?`); a second does neither, and leaves no steps recorded. Under `reset` each
+elaboration begins with the libraries' references as the imports left them (`resetLibraryRefs`), as `lean FILE` begins;
+the run keeps what the header left in them (`Run.library`) for its statement and candidates (B472). -/
 private def runHeaderText (base : Command.State) (text : String) (rl : Bool)
     (prefix? : Option (Nat × Array HeaderStep) := none)
-    (record? : Option (Nat × IO.Ref (Array HeaderStep)) := none) : IO Run := do
+    (record? : Option (Nat × IO.Ref (Array HeaderStep)) := none) (reset := true) : IO Run := do
+  let resetLibrary := if reset then resetLibraryRefs base.env else pure ()
+  resetLibrary
   let (run, _, again, settled) ← elaborateDoingTheWork (← headerBase base)
     (fun run => run.error.isSome || run.messages.hasErrors) (fun run text => { run with error := some text })
-    fun again cs =>
+    (beforeAgain := resetLibrary) fun again cs =>
       if again then do
         if let some (_, steps) := record? then steps.set #[]
         runText cs text true false rl
       else runText cs text true false rl (prefix? := prefix?) (record? := record?)
+  let run := { run with library := ← libraryState }
   if !settled then return { run with unsettled := true }
   if !again then return run
   let scope? ← instanceScope? base
   return { run with state.scopes := run.state.scopes.map fun s => { s with opts := sharingOptsUnset s.opts scope? } }
 
 private def elaborateTrustedHeader (base : Command.State) (text : String) (rl : Bool)
-    (key : HeaderKey) (prefixes : Nat) : IO HeaderCheckpoint := do
+    (key : HeaderKey) (prefixes : Nat) (reset : Bool) : IO HeaderCheckpoint := do
   let prefix? : Option (Nat × Array HeaderStep) ←
     if prefixes == 0 then pure none else do
       let cache ← headerCacheRef.get
       pure (closestHeaderPrefix cache key)
   let steps ← IO.mkRef #[]
   let record? := if prefixes == 0 then none else some (prefixes, steps)
-  let run := afterHeader (← runHeaderText base text rl (prefix? := prefix?) (record? := record?))
+  let run := afterHeader (← runHeaderText base text rl (prefix? := prefix?) (record? := record?) (reset := reset))
     (← reuseConfigRef.get).linters
   return { base, run, result := ← diagnostics run, steps := ← steps.get }
 
@@ -871,8 +1130,10 @@ private def elaborateTrustedHeader (base : Command.State) (text : String) (rl : 
 acceptance. Concurrent misses share a promise without holding the cache lock during elaboration.
 With `--header-cache` any header is kept; without it, only a header of scope commands
 (`ReuseConfig.scopeHeaders`), which leaves nothing but its state, and a request waiting on another's
-elaboration of a header that turns out to be more elaborates its own. -/
-private def runTrustedHeader (base : Command.State) (text : String) (rl : Bool) : IO (Run × Result) := do
+elaboration of a header that turns out to be more elaborates its own. Under `reset` the libraries' references are left
+as the header leaves them (`runHeaderText`), by elaborating it or by putting back what it left there (B472). -/
+private def runTrustedHeader (base : Command.State) (text : String) (rl : Bool) (reset := true) :
+    IO (Run × Result) := do
   let config ← reuseConfigRef.get
   -- With the checks of `LEANER_CHECK_HEADER_VARIABLES`, a header's `variable` binders are
   -- elaborated, which may run code: no header is shared unless asked for.
@@ -880,31 +1141,34 @@ private def runTrustedHeader (base : Command.State) (text : String) (rl : Bool) 
   let capacity := if automatic then scopeHeaderCapacity else config.headerCache
   let shared (entry : HeaderCheckpoint) := !automatic || entry.run.scopeOnly
   let alone : IO (Run × Result) := do
-    let run := afterHeader (← runHeaderText base text rl) config.linters
+    let run := afterHeader (← runHeaderText base text rl (reset := reset)) config.linters
     return (run, ← diagnostics run)
+  let reuse (entry : HeaderCheckpoint) : IO (Run × Result) := do
+    if reset then setLibraryState entry.run.library
+    return (entry.run, entry.result)
   if capacity == 0 || text.isEmpty then
     return ← alone
   let key := headerKey base text rl
   if let some entry := (← headerCacheRef.get).entries[key]? then
-    return (entry.run, entry.result)
+    return ← reuse entry
   let promise ← IO.Promise.new
   let claim ← headerCacheRef.modifyGet fun cache =>
     if let some entry := cache.entries[key]? then (HeaderClaim.hit entry, cache)
     else if let some pending := cache.pending[key]? then (HeaderClaim.wait pending, cache)
     else (.owner cache.generation, { cache with pending := cache.pending.insert key promise })
   match claim with
-  | .hit entry => return (entry.run, entry.result)
+  | .hit entry => reuse entry
   | .wait pending =>
     let some outcome ← IO.wait pending.result?
       | throw <| IO.userError "header elaboration was abandoned"
     match outcome with
     -- A header that is not settled (`Run.unsettled`), or that ended with an interruption pending (which its owner
     -- hands on as not settled), leaves the waiting request to elaborate its own.
-    | .ok entry => if shared entry && !entry.run.unsettled then return (entry.run, entry.result) else alone
+    | .ok entry => if shared entry && !entry.run.unsettled then reuse entry else alone
     | .error e => if automatic then alone else throw e
   | .owner generation =>
     let outcome ← try
-      pure (.ok (← elaborateTrustedHeader base text rl key config.headerPrefixes))
+      pure (.ok (← elaborateTrustedHeader base text rl key config.headerPrefixes reset))
       catch e => pure (.error e)
     -- Nor is a header kept, or its steps, or handed to the requests waiting on it, that is not settled, or that ended
     -- with an interruption pending, which the request reports (B287, B297).
@@ -928,6 +1192,12 @@ private def addedNames (base env : Environment) : Array Name := Id.run do
   for (n, _) in env.constants.map₂ do
     unless base.constants.contains n do names := names.push n
   return names
+
+/-- Whether a constant that `env` adds to `base` is an axiom. -/
+private def addsAxiom (base env : Environment) : Bool := Id.run do
+  for (n, ci) in env.constants.map₂ do
+    if ci matches .axiomInfo _ && !base.constants.contains n then return true
+  return false
 
 /-- The target as Lean resolves its name in the candidate's text: the name as written or, for a target declared
 `private`, the name under the text's private prefix (`private theorem t` adds `_private.….t`, which `t` names in
@@ -1443,8 +1713,32 @@ kernel's exceptions reach the handlers that ask: a candidate's own errors are me
 private def unsettledError? (e : IO.Error) : Bool :=
   e.toString == notElaboratedAgainText
 
-private def validate (base env : Environment) (expected : Statement) (target : Name) (rl : Bool)
+/-- Whether `lean` takes `@target` for a proof of the statement the kernel bound it to (`bindStatement`): the target's
+type at the bound universes is the statement's closure up to the definitional equality of Lean's elaborator, at the
+default transparency, as `theorem _ : statement := @target` after the candidate decides it. The kernel unfolds every
+definition, `@[irreducible]` and `seal`ed ones included: it bound `theorem t : 2 + 2 = 4` to `f 2 = 4` for an
+irreducible `f`, which `lean` refuses (B436). Decided in `cs`, the state the candidate ended in, with its options and
+attributes, as `lean` decides it there. An interruption fails as `interruptedText`. -/
+private def elaboratorBinds (cs : Command.State) (checked : Environment) (target : Name) (binding : Binding) :
+    IO (Except String Unit) := do
+  let notBound := "target proof does not prove the expected statement"
+  let some (.thmInfo actual) := checked.toKernelEnv.find? target | return .error "target is not a theorem"
+  let type := actual.type.instantiateLevelParams actual.levelParams binding.levels
+  if type == binding.type then return .ok ()
+  let input := Parser.mkInputContext "" "<statement>"
+  let context : Command.Context := {
+    fileName := input.fileName, fileMap := input.fileMap, snap? := none, cancelTk? := none }
+  let outcome ← ((Command.liftTermElabM (Meta.isDefEq type binding.type)).run context |>.run cs).toIO'
+  let result : Except String Unit := match outcome with
+    | .ok (true, _) => .ok ()
+    | .ok (false, _) => .error notBound
+    | .error e => .error (if e.isInterrupt then interruptedText else notBound)
+  ParallelBlocks.note s!"validate: the elaborator's binding of {target}: {if result matches .ok _ then "yes" else "no"}"
+  return result
+
+private def validate (base : Environment) (cs : Command.State) (expected : Statement) (target : Name) (rl : Bool)
     (declsMs : Option (IO.Ref Nat) := none) (axiomsMs : Option (IO.Ref Nat) := none) : IO (Result × Binding) := do
+  let env := cs.env
   let (checked, bound, binding, names) ← timed declsMs fun _ => do
     let names := addedNames base env
     let target := boundTarget env target
@@ -1452,6 +1746,7 @@ private def validate (base env : Environment) (expected : Statement) (target : N
     ParallelBlocks.note s!"validate: added {names}"
     let checked ← replayAll base env names rl
     let (checked, bound, binding) ← IO.ofExcept <| bindStatement checked target expected
+    IO.ofExcept (← elaboratorBinds cs checked target binding)
     pure (checked, bound, binding, names)
   timed axiomsMs fun _ => do
     let axioms := axiomClosure checked (names.push bound)
@@ -1462,6 +1757,11 @@ private def validate (base env : Environment) (expected : Statement) (target : N
       axioms := axioms.map toString
       badAxioms := bad.map toString
       errors := if bad.isEmpty then #[] else #["proof depends on untrusted axioms"] }, binding)
+
+/-- The text a candidate is read after: its trusted header's, which `runTrustedHeader` reads as a text of its own
+(`src ++ "\n"`), so that the header's lines keep their numbers and the candidate begins on the line after them. -/
+private def headerLead (header : String) : String :=
+  if header.isEmpty then "" else header ++ "\n"
 
 /-- A preparation owns its exact command state, checked header, fixed target/type and policy.
 It is not a cache key: preparations from different contexts are never interchangeable. -/
@@ -1474,6 +1774,10 @@ structure PreparedTheorem where private mk ::
   private headerResult : Result
   private headerNames : Array Name
   private snaps : CandidateSnaps
+  /-- What the header left in the libraries' references (`Run.library`), which every candidate begins with. -/
+  private library : Array Nat
+  /-- The header's text, which every candidate is read after (`headerLead`, B521). -/
+  private lead : String
 
 /-- Validate a reusable trusted header and elaborate a fixed statement once.
 The temporary axiom checks only type well-formedness and is never retained. -/
@@ -1500,7 +1804,7 @@ def prepare (base : Command.State) (target statement : String) (header := "") (r
       let snaps ← IO.mkRef {}
       let prepared := if result.ok then some {
         state := expected.after run.state, checked, expected, target := target.toName, rl, headerResult := result,
-        headerNames := names, snaps : PreparedTheorem } else none
+        headerNames := names, snaps, library := run.library, lead := headerLead header : PreparedTheorem } else none
       pure (result, prepared)
   catch e => pure ({ errors := #[e.toString], unsettled := unsettledError? e }, none)
   let result := { result with elapsedMs := (← IO.monoMsNow) - start }
@@ -1513,15 +1817,27 @@ def prepare (base : Command.State) (target statement : String) (header := "") (r
 second time it makes its snapshots in a store of its own, empty, as a first elaboration makes them in `snaps`: without
 any it was counted less than a first elaboration without sharing (0.35% to 1%), and accepted near a limit what that
 one and `lean` reject. A block helper leaves when each elaboration is over, before the validation it has no part in
-(`ParallelBlocks.request`). -/
-private def runCandidate (cs : Command.State) (cmd : String) (rl : Bool) (snaps : CandidateSnaps) :
-    IO (Run × Nat × Bool) := do
+(`ParallelBlocks.request`). Each elaboration begins with `library` in the libraries' references, what the trusted
+header left there (B472), put there before its heartbeats are counted. -/
+private def runCandidate (cs : Command.State) (cmd : String) (rl : Bool) (snaps : CandidateSnaps)
+    (library : Array Nat) (lead : String) : IO (Run × Nat × Bool) := do
+  setLibraryState library
+  let compares := comparesMessages cmd
   let (run, spent, again, settled) ← elaborateDoingTheWork cs (fun run => run.error.isSome || run.messages.hasErrors)
-    (fun run text => { run with error := some text }) fun again cs => do
+    (fun run text => { run with error := some text }) (beforeAgain := setLibraryState library) fun again cs => do
     let snaps ← if again then IO.mkRef {} else pure snaps
-    withDeferredDecls fun _ => ParallelBlocks.request <| runText cs cmd false rl (snaps? := some snaps)
+    -- Made again, it has no helpers: their blocks' heartbeats are charges, which the work done here decides (B653).
+    withDeferredDecls fun _ => ParallelBlocks.request (helpers := !again && !compares) <|
+      runText cs cmd false rl (snaps? := some snaps) (lead := lead)
   return ({ run with unsettled := !settled }, spent, again)
 where
+  /-- Whether the candidate may run `#guard_msgs`, which compares its command's messages with a text: a block that
+  another process proved, or that was proved again where the blocks join, can name an anonymous metavariable by
+  another number than `lean` (`?m.18` for `?m.14`), and the candidate was refused (B673), so such a candidate forks
+  no helpers. A test of the text, as `searchIndexesUsed`'s: a false positive only costs the helpers, and a candidate
+  that runs the command under a name it builds can only refuse itself. -/
+  comparesMessages (cmd : String) : Bool :=
+    (cmd.splitOn "guard_msgs").length > 1 || (cmd.splitOn "guardMsgs").length > 1
   /-- `act ()`, an elaboration of the candidate's commands, collecting the declarations whose kernel check `addDecl`
   defers where `lean` checks them in a task (`deferredDeclsRef`): each command checks those it added and did not keep
   (`settleCommand`). At the end, those that a command kept and a later one dropped (a metaprogram can set any
@@ -1557,10 +1873,10 @@ def checkPrepared (prepared : PreparedTheorem) (cmd : String)
   let result ← try
     -- The candidate starts with the thread's memos empty (see `check`).
     discard Meta.releaseDefEqFailures
-    let (run, _, _) ← runCandidate prepared.state cmd prepared.rl prepared.snaps
+    let (run, _, _) ← runCandidate prepared.state cmd prepared.rl prepared.snaps prepared.library prepared.lead
     let result ← diagnostics run
     if !result.errors.isEmpty then pure result else do
-      let (checked, _) ← validate prepared.checked run.state.env prepared.expected prepared.target prepared.rl
+      let (checked, _) ← validate prepared.checked run.state prepared.expected prepared.target prepared.rl
       let header := prepared.headerResult
       let axioms := ((header.axioms ++ checked.axioms).toList.eraseDups.toArray).qsort
         (fun a b => Name.lt a.toName b.toName)
@@ -1596,6 +1912,14 @@ private def validateProof (prepared : PreparedTheorem) (env : Environment) (valu
   if env.contains prepared.target then throw "proof elaboration must not register the target"
   let names := addedNames prepared.checked env
   let checked ← replay prepared.checked env names prepared.rl
+  -- With `--block-helpers`, the proof names the theorems of the blocks other processes proved, which the replay
+  -- checked on their own, without limits. `lean` checks a block as part of the proof, in the kernel's count and
+  -- under its limits: the kernel is given the proof with the blocks' proofs in their places, as `validate` gives it
+  -- a candidate's theorem (B342). Given their names, a proof `lean`'s kernel refuses for its heartbeats was accepted
+  -- once a helper proved a costly block (B636).
+  let blocks := ParallelBlocks.blockTheoremsExt.getState env
+  let value := if names.any blocks.contains then
+    inlineBlocks blocks (fun n => env.find? n <|> env.toKernelEnv.find? n) value else value
   -- The target type comes only from preparation. This is its sole kernel addition, under the limits of the scope
   -- the proof was elaborated in, where `lean` checks a theorem stated there (B330).
   let checked ← kernelAdd checked (.thmDecl {
@@ -1628,12 +1952,16 @@ private def checkProofOfMentioned (prepared : PreparedTheorem) (proof : String)
     -- The proof starts with the thread's memos empty (see `check`). An elaboration that overflowed a heartbeat limit
     -- only through recorded charges is decided by one that does the work (`elaborateDoingTheWork`).
     discard Meta.releaseDefEqFailures
+    -- What the header left in the libraries' references (B472).
+    setLibraryState prepared.library
     let (elaborated, _, _, settled) ← elaborateDoingTheWork prepared.state
       (fun | .ok (_, state) => state.messages.hasErrors | .error _ => true)
-      (fun _ text => .error (.error .missing text)) fun _ state => withDeferredProofDecls do
-        -- `lean` elaborates a theorem's proof in a task, whose kernel heartbeat count starts at 0 (B341).
+      (fun _ text => .error (.error .missing text)) (beforeAgain := setLibraryState prepared.library)
+      fun again state => withDeferredProofDecls do
+        -- `lean` elaborates a theorem's proof in a task, whose kernel heartbeat count starts at 0 (B341). Made again,
+        -- it has no helpers (B653).
         let outcome ← withFreshKernelCount <|
-          ParallelBlocks.request ((elaborateProof prepared stx).run context |>.run state).toIO'
+          ParallelBlocks.request (helpers := !again) ((elaborateProof prepared stx).run context |>.run state).toIO'
         -- Its tasks end while the log of charges is on, as a command's do (`elaborate`), so that an overflow in one
         -- of them is noted for it (review-c29 D3, B296).
         if let .ok (_, state) := outcome then discard <| tasksEnded state
@@ -1790,14 +2118,16 @@ def setSharedReductionEnv (env : Environment) : IO Unit :=
 /-- `prepareTrusted` for a lane's worth of requests, entering the contexts into the cache in one
 step: lanes preparing a batch before the fork otherwise contend on the cache for every statement,
 spinning while another lane's insertion copies it, which at 48 lanes cost more than the
-elaboration. Requests are prepared in order; a duplicate or failing one adds nothing. -/
+elaboration. Requests are prepared in order; a duplicate or failing one adds nothing. As lanes elaborate at once, no
+header begins by putting back the libraries' references (`runHeaderText`): `dropPreparedIfLibraryChanged` drops what the
+lanes prepared if a header changed them (B472). -/
 def prepareTrustedMany (base : Command.State) (reqs : Array Request) (rl : Bool) : IO Unit := do
   let mut prepared : Array (TrustedKey × TrustedContext) := #[]
   for req in reqs do
     let headerText := req.header.getD ""
     let key := trustedKey base headerText req.statement rl
     try
-      let (header, headerResult) ← runTrustedHeader base headerText rl
+      let (header, headerResult) ← runTrustedHeader base headerText rl (reset := false)
       if headerResult.errors.isEmpty then
         let header ← shareInstances base header
         let expected ← expectedType header.state req.statement rl
@@ -1812,17 +2142,141 @@ def prepareTrustedMany (base : Command.State) (reqs : Array Request) (rl : Bool)
     trustedCacheRef.modify fun c => prepared.foldl (init := c) fun c (key, ctx) =>
       if c.entries.contains key then c else c.insert key ctx
 
+/-- Whether a header that `prepareTrustedMany` elaborated changed the libraries' references (`libraryChanged`), which
+lanes elaborating at once do not put back before each header: what they prepared may then rest on what another header
+left there, and is dropped, with the headers kept, and the references are put back as the imports left them, so that
+each worker elaborates the trusted contexts of its requests itself, one after another (B472). -/
+def dropPreparedIfLibraryChanged (env : Environment) : IO Bool := do
+  unless ← libraryChanged do return false
+  trustedBatchRef.modify (·.map fun _ => {})
+  trustedCacheRef.set {}
+  clearHeaderCache
+  resetLibraryRefs env
+  return true
+
+/-- Whether the byte `b` continues an identifier, as far as one byte tells: an ASCII letter or digit, `_`, `'`, `!` or
+`?`. A byte of a character beyond ASCII does not, so that a name next to one counts as a name: an index built for
+nothing, never one missed. -/
+private def identByte (b : UInt8) : Bool :=
+  (97 ≤ b && b ≤ 122) || (65 ≤ b && b ≤ 90) || (48 ≤ b && b ≤ 57) || b == 95 || b == 39 || b == 33 || b == 63
+
+/-- The number of bytes of the UTF-8 character that begins with the byte `b`. -/
+private def utf8Width (b : UInt8) : Nat :=
+  if b < 0x80 then 1 else if b < 0xE0 then 2 else if b < 0xF0 then 3 else 4
+
+/-- Where the character literal that begins at byte `i` of `s` ends (the byte after its closing `'`), if one does:
+`'x'` (one character), `'\n'` and the other one-letter escapes, `'\xHH'` and `'\u{H…}'`. -/
+private def charLiteralEnd? (s : ByteArray) (i : Nat) : Option Nat := Id.run do
+  let get := fun (k : Nat) => if k < s.size then s[k]! else (0 : UInt8)
+  let mut close := i + 1 + utf8Width (get (i + 1))
+  if get (i + 1) == 92 then
+    close := i + 3
+    if get (i + 2) == 120 then
+      close := i + 5
+    else if get (i + 2) == 117 && get (i + 3) == 123 then
+      let mut k := i + 4
+      while k < i + 11 && get k != 125 do k := k + 1
+      close := k + 1
+  return if get close == 39 then some (close + 1) else none
+
+/-- Which of `names` occur in `text` as tokens of their own outside comments: not inside a longer identifier (`entry?`
+holds no `try?`, `rw??` no `rw?`, `register_try?_tactic` no `try?`; `observe?` holds `observe`, as a name that does
+not end in `?` counts with one after it), and not in a `--` or a `/- … -/` comment,
+docstrings and nested comments included. A name in a string literal counts, since code can parse a string and run it
+as a tactic; string and character literals are followed only so that a comment marker inside one starts no comment. -/
+def namesOutsideComments (text : String) (names : Array String) : Array Bool := Id.run do
+  let s := text.toUTF8
+  let n := s.size
+  let pats := names.map String.toUTF8
+  let get := fun (i : Nat) => if i < n then s[i]! else (0 : UInt8)
+  let mut found := names.map fun _ => false
+  let mut i := 0
+  -- Inside `"…"`, or inside a raw string `r#"…"#` with its number of `#`s.
+  let mut inString := false
+  let mut raw : Option Nat := none
+  while i < n do
+    let c := s[i]!
+    if i == 0 || !identByte (get (i - 1)) then
+      for k in [0:pats.size] do
+        let p := pats[k]!
+        let after := get (i + p.size)
+        -- A `?` after a name that does not end in one makes another tactic of the family: `observe?`.
+        if !found[k]! && p.size > 0 && c == p[0]! && (!identByte after || (after == 63 && p[p.size - 1]! != 63)) then
+          let mut same := true
+          for j in [1:p.size] do
+            if get (i + j) != p[j]! then
+              same := false
+              break
+          if same then found := found.set! k true
+    if let some h := raw then
+      -- No escapes: the string ends at a `"` followed by as many `#`s as began it.
+      let mut closes := c == 34
+      for j in [0:h] do
+        if get (i + 1 + j) != 35 then closes := false
+      if closes then
+        raw := none
+        i := i + 1 + h
+      else
+        i := i + 1
+    else if inString then
+      if c == 92 then
+        i := i + 2
+      else
+        if c == 34 then inString := false
+        i := i + 1
+    else if c == 45 && get (i + 1) == 45 then
+      i := i + 2
+      while i < n && s[i]! != 10 do i := i + 1
+    else if c == 47 && get (i + 1) == 45 then
+      i := i + 2
+      let mut depth := 1
+      while i < n && depth > 0 do
+        if s[i]! == 47 && get (i + 1) == 45 then
+          depth := depth + 1
+          i := i + 2
+        else if s[i]! == 45 && get (i + 1) == 47 then
+          depth := depth - 1
+          i := i + 2
+        else
+          i := i + 1
+    else if c == 34 then
+      inString := true
+      i := i + 1
+    else if c == 114 && (i == 0 || !identByte (get (i - 1))) && (get (i + 1) == 34 || get (i + 1) == 35) then
+      let mut h := 0
+      while get (i + 1 + h) == 35 do h := h + 1
+      if get (i + 1 + h) == 34 then
+        raw := some h
+        i := i + 2 + h
+      else
+        i := i + 1
+    else if c == 39 && (i == 0 || !identByte (get (i - 1))) then
+      -- A character literal is skipped whole, so that `'"'` begins no string.
+      i := (charLiteralEnd? s i).getD (i + 1)
+    else
+      i := i + 1
+  return found
+
 /-- Which of Lean's two lazily built, process-wide search indexes a fragment may need: LibrarySearch's (`exact?`,
 `apply?`, `try?`) and Rewrites' (`rw?`). A textual test on the `?` tactics only: `hint` searches the library too,
 but the word is a common hypothesis name (11 of the 10,000 benchmark proofs, no `hint` tactic among them), and in
-the pool one false positive charges every candidate a 10 s build; a `hint` proof builds the index lazily instead. -/
+the pool one false positive charges every candidate a 10 s build; a `hint` proof builds the index lazily instead.
+
+A name counts only as a token of its own outside comments (`namesOutsideComments`): a whole file that names a search
+in a comment, or inside another name (`entry?`, `rw??`, `register_try?_tactic`), runs none, and building an index for
+it cost 1 to 2.5 s of CPU on the Mac (13 of Mathlib's 8,624 source files, S110). The scan runs only on a fragment
+where a substring test finds a name, so that the others, nearly all, cost what they did. -/
 def searchIndexesUsed (cmd : String) (step := false) : Bool × Bool :=
   let has := fun (t : String) => (cmd.splitOn t).length > 1
+  if !step && !cmd.any (· == '?') then (false, false) else
   -- A tactic server pays for an index once, and loses every state it holds to a search that builds one
   -- past a step's budget: for a step the tactics that search under another name count too.
-  if step && ["hint", "observe"].any has then (true, has "rw?")
-  else if !cmd.any (· == '?') then (false, false) else
-  (["exact?", "apply?", "try?"].any has, has "rw?")
+  let searches := #["exact?", "apply?", "try?"] ++ (if step then #["hint", "observe"] else #[])
+  let exact := searches.filter has
+  let rw := if has "rw?" then #["rw?"] else #[]
+  if exact.isEmpty && rw.isEmpty then (false, false) else
+  let found := namesOutsideComments cmd (exact ++ rw)
+  ((found.extract 0 exact.size).any id, !rw.isEmpty && found[exact.size]!)
 
 /-- The two import trees, built by one lookup in each (`libSearchFindDecls`, `rwFindDecls`): the lookup of `True`
 makes the tree process every imported declaration, which is the whole cost of a first `exact?` or `rw?`, and tries no
@@ -1911,13 +2365,14 @@ def check (base : Command.State) (req : Request) (rl : Bool)
         -- just now or kept from an earlier request: what they hold decides how much work, and so how many
         -- heartbeats, the candidate's elaboration takes.
         discard Meta.releaseDefEqFailures
-        let (run, spent, again) ← runCandidate (expected.after header.state) req.cmd rl snaps
+        let (run, spent, again) ← runCandidate (expected.after header.state) req.cmd rl snaps header.library
+          (headerLead headerText)
         if rowHeartbeats then charged.set (some spent)
         rechecked.set again
         pure (run, ← diagnostics run)
       if !result.errors.isEmpty then pure result else do
         let (checked, binding) ←
-          validate base.env run.state.env expected req.target.toName rl (some declsMs) (some axiomsMs)
+          validate base.env run.state expected req.target.toName rl (some declsMs) (some axiomsMs)
         if checked.ok then
           timed (some axiomsMs) fun _ => onAccepted run.state.env (addedNames base.env run.state.env) binding
         pure { checked with warnings := result.warnings ++ headerResult.warnings }
@@ -1974,41 +2429,6 @@ private def fileMessages (run : Run) : IO Result := do
   if let some error := run.error then result := { result with errors := result.errors.push error }
   return result
 
-/-- The references that the imported libraries made with `initialize` (an `[init]` declaration of type `IO.Ref` or
-`ST.Ref`, in a module outside `Init`, `Std`, `Lean` and `Lake`), each with the value it held once the imports were
-loaded, which every `lean FILE` starts with: Mathlib keeps a file's own state in some (`#allow_unused_tactic`, the
-`linter.minImports` linter). Recorded by the first `resetLibraryRefs`. A value is held as a `Nat`, a type whose
-values may be scalars, and is only put back, never read. -/
-private builtin_initialize libraryRefs : IO.Ref (Option (Array (IO.Ref Nat × Nat))) ← IO.mkRef none
-
-private unsafe def importedLibraryRefsUnsafe (env : Environment) : IO (Array (IO.Ref Nat × Nat)) := do
-  let env' := env.setExporting false
-  let mut refs := #[]
-  for mod in env.header.modules, modIdx in 0...env.header.modules.size do
-    if [`Init, `Std, `Lean, `Lake].any (·.isPrefixOf mod.module) then continue
-    -- The declarations whose initializers the import ran (`runInitAttrForMod`), and only those.
-    let entries := regularInitAttr.ext.getModuleEntries env modIdx
-    let entries := entries ++ (regularInitAttr.ext.getModuleIREntries env modIdx).filter (!entries.contains ·)
-    for (decl, initDecl) in entries do
-      if initDecl.isAnonymous then continue
-      if mod.irPhases == .runtime && getIRPhases env decl == .runtime then continue
-      let some ci := env'.find? decl | continue
-      unless ci.type.isAppOf ``IO.Ref || ci.type.isAppOf ``ST.Ref do continue
-      if let .ok ref := env.evalConst (checkMeta := false) (IO.Ref Nat) {} decl then
-        refs := refs.push (ref, ← ref.get)
-  return refs
-
-@[implemented_by importedLibraryRefsUnsafe]
-private opaque importedLibraryRefs (env : Environment) : IO (Array (IO.Ref Nat × Nat))
-
-/-- Puts back the values that the imported libraries' references held once the imports were loaded (`libraryRefs`),
-which the first call, made before any file is checked, records from `env`: so each file starts with them, as each
-`lean FILE` does, whatever the files that the process checked before it put there. -/
-def resetLibraryRefs (env : Environment) : IO Unit := do
-  match ← libraryRefs.get with
-  | some refs => for (ref, value) in refs do ref.set value
-  | none => libraryRefs.set (some (← importedLibraryRefs env))
-
 /-- What Lean's kernel did not accept of the constants that elaborating a file added to `env`, those added since
 `before?` when it is given (an `example`'s): a constant the kernel environment lacks, or holds only as an axiom
 when it was added as something else. `addDecl` adds a declaration that the kernel rejects as an axiom
@@ -2046,23 +2466,38 @@ values a file leaves in the references of the imported libraries (`resetLibraryR
 def checkFile (base : Command.State) (src : String) (rl : Bool) (fileName := "<check>") : IO Result := do
   let start ← IO.monoMsNow
   let result ← try
-    Command.Turbo.resetLinters
-    resetLibraryRefs base.env
-    let (run, examples) ← withFileExamples <| withKernelChecked <| ParallelBlocks.request <|
-      runText (withKernelChecks base) src false rl (fileName := fileName) (fileHeader := true)
-    let result ← fileMessages run
+    let reset := do
+      Command.Turbo.resetLinters
+      resetLibraryRefs base.env
+    let elaborateFile (again : Bool) (cs : Command.State) :=
+      withFileExamples <| withKernelChecked <| ParallelBlocks.request (helpers := !again) <|
+        runText cs src false rl (fileName := fileName) (fileHeader := true)
+    reset
+    -- The heartbeats of a block that a helper proved are a charge (`ParallelBlocks.chargeReport`): where helpers can
+    -- fork, a file is elaborated as a candidate is (`elaborateDoingTheWork`), and one whose count such charges took past
+    -- a limit, or past half of one, is elaborated again without helpers, which decides (B653).
+    let ((run, examples), settled) ← if ← ParallelBlocks.mayFork then do
+        let (value, _, _, settled) ← elaborateDoingTheWork (withKernelChecks base)
+          (fun (run, _) => run.error.isSome || run.messages.hasErrors)
+          (fun (run, examples) text => ({ run with error := some text }, examples)) (beforeAgain := reset) elaborateFile
+        pure (value, settled)
+      else pure (← elaborateFile false (withKernelChecks base), true)
+    let result := { (← fileMessages run) with unsettled := !settled }
     if !result.errors.isEmpty then pure result else
     let mut misses ← kernelMisses run.state.env
     for (beforeEnv, exEnv) in examples do
       misses := misses ++ (← kernelMisses exEnv beforeEnv)
     if !misses.isEmpty then pure { result with errors := misses } else
     let names := addedNames base.env run.state.env
+    -- What a program that refuses axioms of a proof's own reads (`declared_axiom`), as for a request (B505).
+    let mut declared := addsAxiom base.env run.state.env
     let mut allAxioms : NameSet := {}
     for a in axiomClosure run.state.env names do
       allAxioms := allAxioms.insert a
     for (beforeEnv, exEnv) in examples do
       let exNames := addedNames beforeEnv exEnv
       if !exNames.isEmpty then
+        declared := declared || addsAxiom beforeEnv exEnv
         for a in axiomClosure exEnv exNames do
           allAxioms := allAxioms.insert a
     let axioms := allAxioms.toArray.qsort Name.lt
@@ -2070,8 +2505,10 @@ def checkFile (base : Command.State) (src : String) (rl : Bool) (fileName := "<c
     let mut bad := if rl then axioms.filter (fun n => ![``propext, ``Classical.choice, ``Quot.sound].contains n) else #[]
     if rl && usedSorry && !bad.contains ``sorryAx then
       bad := bad.push ``sorryAx
-    pure { result with ok := bad.isEmpty, usedSorry, decls := names.map toString, axioms := axioms.map toString,
-                       badAxioms := bad.map toString,
+    -- The blocks' own theorems (`--block-helpers`) are no declarations of the file, as for a candidate (B676).
+    pure { result with ok := bad.isEmpty, usedSorry, declaredAxiom := declared,
+                       decls := (names.filter (!ParallelBlocks.isAux ·)).map toString,
+                       axioms := axioms.map toString, badAxioms := bad.map toString,
                        errors := if bad.isEmpty then #[] else #["the file depends on untrusted axioms"] }
   catch e => pure { errors := #[e.toString] }
   markInterrupted { result with elapsedMs := (← IO.monoMsNow) - start }

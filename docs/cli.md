@@ -8,7 +8,7 @@ leaner snapshot FILE      save a header snapshot of --imports for fast startup
 leaner build [ARGS]       build a Lake project, sharing loaded imports between its files
 leaner doctor             check the toolchain, PATH, Lake project and engine setup
 leaner version            print Leaner's version and the Lean version it is
-leaner help               print a summary of the commands and options
+leaner help               print a summary of the commands and options, as --help after a command does
 ```
 
 ## `leaner check`
@@ -43,7 +43,10 @@ Each argument is one of:
   must bind its variables (`autoImplicit` off), and linters do not run.
 - **a folder**: every `.lean` file in it and in its subfolders, in name order.
   Files and folders whose names start with a dot, such as `.lake` and `.git`,
-  are skipped, and a folder that a link leads back to is read once.
+  are skipped, and a folder that a link leads back to is read once. A file is
+  checked and reported once however often it is given, alone or in a folder,
+  as long as each time names it by the same path: `./a.lean`, `a.lean` and
+  `.//a.lean` are one, but an absolute path and a relative one are two.
 - **a `.jsonl` file**: a list of proofs, one JSON object per line, each with the
   statement it must prove (see below).
 
@@ -52,7 +55,8 @@ declares unless it imports it as a module, which must be built first (`lake
 build`). Files that share their imports load them once and are checked in
 parallel, including files written with Lean's `module` system. Files with other
 imports are checked at the same time, each set of imports loaded by a process of
-its own, with at most `--jobs` files checked at once in all. Leaner reports a file as soon as its check ends, so the order of the
+its own, with at most `--jobs` files checked at once in all. These processes end
+with `leaner check`, whatever ends it, a signal or a kill included. Leaner reports a file as soon as its check ends, so the order of the
 entries can differ from run to run; the summary comes last.
 
 These things still differ from `lean`:
@@ -79,14 +83,31 @@ These things still differ from `lean`:
   interruption that the file's own code throws, or the maximum recursion depth
   or the heartbeat limit reached. An exception that ends the elaboration of a
   theorem's statement leaves nothing of the theorem, and a file whose
-  `#guard_msgs` takes its error is correct, as `lean` finds it.
-- A process checks the files given to it one after another. Each file starts
-  as `lean FILE` starts, with the linters that its imports register and with
-  the values that the imported libraries' `initialize` references held once
-  the imports were loaded, whatever the files before it did with them (Mathlib
-  keeps a file's `#allow_unused_tactic` there, for one). Other global state
-  that a file's own code changes, Lean's own included, carries over to the
-  next file.
+  `#guard_msgs` takes its error is correct, as `lean` finds it. A file whose
+  code ends the process, such as `#eval (IO.Process.exit 0 : IO Unit)`, is
+  wrong, reported as a worker that died: `lean` stops there, without checking
+  the rest of the file, and exits with the code given, 0 in this case.
+- A process checks the files given to it one after another. Each file starts as
+  `lean FILE` starts, with the linters that its imports register, with Lean's
+  own registries that code can add to after the imports as the imports left them
+  (the names of `registerInternalExceptionId`, for one), with Lean's public
+  references that code can write directly as the imports left them (the
+  compiler that `native_decide` calls, for one), with the search path
+  that `lean` starts with, with the state that the process's random generator
+  (`IO.rand`) started with, and with the values that the imported libraries'
+  `initialize` references and mutexes held once the imports were loaded,
+  whatever the files before it did with them (Mathlib keeps a file's
+  `#allow_unused_tactic` there, for one). Other global state that a file's own
+  code changes, Lean's own included, carries over to the next file. A task
+  that a file starts and leaves running, which `lean` ends with the file's
+  process, ends with the file's worker once it has answered, and a spare takes
+  the worker's place without counting against `--spares` (with `--spares 0`,
+  or once crashes have used the spares up, both stay), as does what a file
+  leaves on libuv's event loop, such as a timer or a socket. Where they stay,
+  what they write after the next file
+  has begun, that file finds, even in the state that each file starts with
+  as `lean FILE` does (a linter registered then fails the next file).
+  `--strict` refuses a file's code that starts one.
 - A command's tasks run to their end before the next command is elaborated, and
   what `lean` runs in a task for a theorem's proof or for the linters runs before
   the command goes on. So a task that waits for what its command does after
@@ -124,9 +145,9 @@ A proof list holds one JSON object per line:
 | `id` | optional | the proof's name in the report, a string or a number, which no other proof of the list has; the line number when it is missing |
 | `cmd` | required | the proof: Lean commands that declare `target` |
 | `target` | required | the name of the theorem `cmd` must declare |
-| `statement` | required | the type the theorem must have, as a Lean term |
+| `statement` | required | the type the theorem must have, as a Lean term in the scope `header` leaves; unlike a theorem's signature, it binds no unknown name through `autoImplicit`, so each of its variables is bound in it or declared with `variable` |
 | `header` | optional | commands to run before the statement, such as `open` or `variable` |
-| `deadline_ms` | optional | this proof's deadline in milliseconds, instead of `--deadline-ms`; `0` for none |
+| `deadline_ms` | optional | this proof's deadline in milliseconds, instead of `--deadline-ms`; `0` for none, which leaves only `--timeout`'s hard limit |
 
 Any other field, such as a `metadata` field of your own, is allowed and left out of the check.
 
@@ -146,25 +167,28 @@ list's path as you gave it, as in `proofs/a.jsonl:swap`.
 
 ### Options
 
+Each option names the commands that take it; another command refuses it, as a
+usage error (exit 2), rather than run without it.
+
 | option | default | meaning |
 |---|---|---|
 | `--jobs N` | the number of hardware threads | how many proofs are checked at a time (`check`, `serve`) |
-| `--timeout S` | 60 | the seconds a proof may take; a proof that takes longer is wrong (`check`, `serve`; in `tactics`, a tactic step) |
+| `--timeout S` | 60 | the seconds a proof may take; a proof that takes longer is wrong (`check`, `serve`; in `tactics`, a tactic step). A proof's own `deadline_ms`, or `--deadline-ms`, replaces that limit, but not the hard one: a worker still checking a proof `S` + 30 seconds after it began is replaced, using one of the `--spares`, and the proof is reported as one whose worker died; a proof that may take longer needs a larger `--timeout` |
 | `--deadline-ms N` | `timeout * 1000` | cooperative wall-clock limit per proof in milliseconds, unless the proof gives its own `deadline_ms`; a proof past it is wrong (`check`, `serve`) |
-| `--spares N` | `max(2, jobs / 2)` | replacement workers on crash or hard timeout (`check`, `serve`); once they are used up, the proofs left are not checked |
-| `--strict` | off | accept only proofs that depend on Lean's three standard axioms and only state and prove theorems: `sorry`, `native_decide`, `#eval`, `run_tac`, `set_option`, search tactics such as `exact?`, and commands other than `theorem`, `lemma`, `example`, `def`, `abbrev`, `open`, `namespace`, `section`, `variable` and `universe` are refused ([the strict policy](checking.md#the-strict-policy)) |
+| `--spares N` | `max(2, jobs / 2)` | replacement workers on crash or hard timeout (`check`, `serve`); `check` gives `N` to each set of imports, which a process of its own loads, `jobs` being the files of that set it checks at once; once they are used up, a worker that dies is not replaced: the proof it died on fails, and the other workers check the rest, the proofs it held included; once no worker is left, the proofs that remain are reported as not checked |
+| `--strict` | off | accept only proofs that depend on Lean's three standard axioms and only state and prove theorems: `sorry`, `native_decide`, `#eval`, `run_tac`, `set_option`, search tactics such as `exact?`, and commands other than `theorem`, `lemma`, `example`, `def`, `abbrev`, `open`, `namespace`, `section`, `variable` and `universe` are refused ([the strict policy](checking.md#the-strict-policy)) (`check`, `serve`, `tactics`) |
 | `--stop-at-first-error` | off | stop checking a proof on its first error (`check`, `serve`) |
 | `--block-helpers N` | 0 | fork up to `N` helpers for long proofs' `have`/`calc` blocks (`check`, `serve`) |
 | `--header-cache N` | 0 | cache up to `N` elaborated trusted headers across statements (`check`, `serve`) |
 | `--snapshot FILE` | none | load a header snapshot saved for the same imports instead of importing (`check`, `serve`, `tactics`); `check` checks a file or list whose imports differ without it |
 | `--snapshot-in-memory` | off | copy the snapshot image into RAM on load (`check`, `serve`, `tactics`) |
 | `--native-tactics DIR` | none | load a compiled native tactic bundle (`check`, `serve`, `tactics`, `snapshot`; supported on Lean `4.35.0`, falls back to the interpreter on `< 4.35.0`) |
-| `--prebuild-search` | off | prebuild `exact?`/`apply?`/`rw?` indexes before serving, or save them with `snapshot` |
-| `--tactic-lanes N` | 1 | concurrent candidates for `apply_many`, 1..4 (`tactics`); more than 1 cannot be combined with `--isolate-tactics` |
+| `--prebuild-search` | off | prebuild `exact?`/`apply?`/`rw?` indexes before serving, or save them with `snapshot` (`check`, `serve`, `tactics`, `snapshot`) |
+| `--tactic-lanes N` | 1 | concurrent candidates for `apply_many`, 1..4 (`tactics`), one after another where metaprogramming is involved ([the tactic server](checking.md#the-tactic-server)); more than 1 cannot be combined with `--isolate-tactics` |
 | `--isolate-tactics` | off | run each tactic candidate in a forked process (`tactics`) |
-| `--imports M,...` | `Mathlib` | the modules proof lists and snapshots use; files use their own `import` lines |
-| `--json` | off | write one JSON verdict per proof instead of the report, as [checking.md](checking.md#verdicts) describes; `ok` is Lean's verdict, so a proof with `sorry` has `ok` and `used_sorry` both true, and a proof that is not checked has none |
-| `--quiet` | off | write only the summary |
+| `--imports M,...` | `Mathlib` | the modules proof lists and snapshots use; files use their own `import` lines (`check`, `serve`, `tactics`, `snapshot`) |
+| `--json` | off | write one JSON verdict per proof instead of the report, as [checking.md](checking.md#verdicts) describes; `ok` is Lean's verdict, so a proof with `sorry` has `ok` and `used_sorry` both true, and a proof that is not checked has none (`check`) |
+| `--quiet` | off | write only the summary (`check`) |
 
 `leaner check` exits with 0 when every proof is correct, 1 when one is not, and
 2 when it cannot check them: an unknown option, a proof list that does not exist,
@@ -173,7 +197,7 @@ has a line that is not a JSON object it can read, or gives two proofs one name
 cannot be loaded, such as Mathlib outside a project that has it, or a checking
 engine that could not be run, that stopped before it answered, say killed or
 out of memory, or that had no worker left to check them, since each worker that
-crashed or ran past `--timeout` took one of its `--spares`. The proofs left
+crashed or ran 30 s past `--timeout` took one of its `--spares`. The proofs left
 without a verdict are counted as not checked, standard error says why, and the
 other files and lists are still checked. So is a proof whose check cancellation
 signals from another process stopped again and again, which leaves it undecided
@@ -198,14 +222,19 @@ on its standard input, and read one JSON verdict per line on its standard
 output, in the order the checks end. Requests have the fields of a proof list,
 except that an `id` must be a string, as in the pool's requests, and may be sent
 again, naming the latest request sent under it (see
-[checking.md](checking.md)); the checker stops when its input closes.
+[checking.md](checking.md)); the checker stops when its input closes. It runs
+in `leaner serve`'s own process, so a signal or a kill meant for `leaner serve`
+ends the checker and its workers.
 
 ```sh
 echo '{"id": "a", "target": "t", "statement": "1 + 1 = 2", "cmd": "theorem t : 1 + 1 = 2 := rfl"}' |
   leaner serve --imports Init
 ```
 
-It takes `--jobs`, `--timeout`, `--strict` and `--imports`. [Checking proofs
+It takes the options of `check` but `--json` and `--quiet`: `--jobs`,
+`--timeout`, `--deadline-ms`, `--spares`, `--strict`, `--stop-at-first-error`,
+`--block-helpers`, `--header-cache`, `--snapshot`, `--snapshot-in-memory`,
+`--native-tactics`, `--prebuild-search` and `--imports`. [Checking proofs
 from programs](checking.md) describes the requests, verdicts, cancellation and
 races, and the [Python package](../python/README.md) drives it for you.
 
@@ -215,7 +244,8 @@ Starts a server that holds proof states and applies tactics to them, one step
 at a time, for proof search. It takes `--imports`, `--timeout` (per tactic),
 `--strict`, `--snapshot`, `--snapshot-in-memory`, `--native-tactics`,
 `--prebuild-search`, `--tactic-lanes` and `--isolate-tactics`. See [the tactic
-server](checking.md#the-tactic-server).
+server](checking.md#the-tactic-server). Like `leaner serve`, it runs in its
+own process: a signal or a kill meant for `leaner tactics` ends the server.
 
 ## `leaner snapshot`
 
@@ -260,11 +290,16 @@ toolchain's Lean version, `lake env`, and that the checking engine can import
 When installed with `install.sh`, `~/.leaner/bin/leaner` (from
 `scripts/leaner-dispatch`; `$LEANER_HOME/bin/leaner` when `LEANER_HOME` is set)
 is a multi-version dispatcher that routes each command to the matching toolchain
-under `~/.leaner/toolchains/<version>`. It chooses the version in this order:
+under `~/.leaner/toolchains/<version>`. Without `LEANER_HOME`, it uses the
+installation it was installed in, the folder above its `bin/` (through any
+symbolic links to it), so an installation made with `LEANER_HOME=DIR` needs only
+`DIR/bin` on `PATH`; `~/.leaner` when that folder holds no `toolchains/`. It
+chooses the version in this order:
 
 1. A leading `+<version>` argument, stripped before forwarding the command (for
    example `leaner +v4.34.0 check ...`).
-2. `$LEANER_TOOLCHAIN`, if set and non-empty.
+2. `$LEANER_TOOLCHAIN`, if set, non-empty and not `all` (which tells
+   `install.sh` to install every version).
 3. The nearest `lean-toolchain` file found by walking upward from the current
    directory.
 4. `$LEANER_HOME/current/bin/leaner`, or otherwise the highest installed

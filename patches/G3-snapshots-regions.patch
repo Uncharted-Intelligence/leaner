@@ -44,8 +44,104 @@ index 4fc00fa..cb1d7ba 100644
 +    (depRegions : @& Array CompactedRegion) : IO (α × CompactedRegion)
 +
  end Lean
+diff --git a/src/Lean/Compiler/LCNF/PhaseExt.lean b/src/Lean/Compiler/LCNF/PhaseExt.lean
+index 1c0e61d..ea890a7 100644
+--- a/src/Lean/Compiler/LCNF/PhaseExt.lean
++++ b/src/Lean/Compiler/LCNF/PhaseExt.lean
+@@ -8,6 +8,7 @@ module
+ prelude
+ public import Lean.Compiler.LCNF.PassManager
+ public import Lean.Compiler.LCNF.PublicDeclsExt
++import Lean.Compiler.ModPkgExt
+ 
+ public section
+ 
+@@ -150,6 +151,68 @@ def mkSigDeclExt (phase : Phase) (name : Name := by exact decl_name%) :
+ 
+ builtin_initialize impureSigExt : SigExt .impure ← mkSigDeclExt .impure
+ 
++/-!
++Leaner: what a module that Leaner's `lean` compiles for a package may copy from the modules it imports. Stock Lean
++reads the `.olean` and `.ir` files that Leaner writes (they carry the same version), so the code in them may call only
++declarations that stock Lean has. Some of Lean's own functions call, in Leaner, declarations that exist only in
++Leaner (`Lean.Turbo.*` and `leanerOnlyDecls`); inlining or specializing one of them into another module copies those
++calls into that module's code, which stock Lean then cannot run ("unknown declaration"). A module of a package
++therefore sees such an imported function as opaque, as a module under the module system sees a function whose body is
++not exported, and calls it by its name, which stock Lean has; nor does it reuse a specialization that an imported
++module made (`Specialize.findSpecCache?`). Lake compiles every module of a package, in a build and in the editor, with
++the package's id (`Environment.getModulePackage?`); Lean's own packages, which only the toolchain they belong to runs,
++have none. Any other file, such as one `lean FILE` compiles or a proof Leaner checks, is compiled by the rules stock Lean
++compiles by, with the specializations its imports made (B458), and its code may call declarations that only Leaner has.
++`scripts/check-ir-abi.py` checks, against stock Lean, that no other imported body that a module of a package can copy
++calls a declaration stock Lean lacks.
++-/
++
++/-- Leaner: declarations that exist only in Leaner and that Lean's own functions call, besides `Lean.Turbo.*`
++(`callsLeanerOnly`). A name covers its compiler-made variants, such as `f._redArg` and `f._lam_0`. -/
++private def leanerOnlyDecls : NameSet :=
++  ({} : NameSet)
++  |>.insert `Lean.Meta.saveStateUncounted
++  |>.insert `Lean.Elab.Term.narrowOldTacSnap
++  |>.insert `Lean.Options.natNeZero
++  |>.insert `Lake.Job.taskPrio
++  |>.insert (mkPrivateNameCore `Lean.MetavarContext `Lean.instantiateMVarsCoreFast)
++  |>.insert (mkPrivateNameCore `Lean.Environment `Lean.Environment.turboHold)
++  |>.insert (mkPrivateNameCore `Lean.ExtraModUses `Lean.aliasForMemos)
++  |>.insert (mkPrivateNameCore `Lean.ExtraModUses `Lean.extraModUses.record)
++
++/-- Leaner: whether `declName`, or the declaration of which it is a compiler-made variant, exists only in Leaner. -/
++private def isLeanerOnlyDecl (declName : Name) : Bool :=
++  (`Lean.Turbo).isPrefixOf declName || go declName
++where
++  go : Name → Bool
++    | .anonymous => false
++    | n@(.str p _) | n@(.num p _) => leanerOnlyDecls.contains n || go p
++
++/-- Leaner: whether `code` calls a declaration that exists only in Leaner (`isLeanerOnlyDecl`). -/
++private partial def callsLeanerOnly (code : Code .pure) : Bool :=
++  match code with
++  | .let decl k =>
++    (match decl.value with
++     | .const n .. => isLeanerOnlyDecl n
++     | _ => false) || callsLeanerOnly k
++  | .fun decl k _ | .jp decl k => callsLeanerOnly decl.value || callsLeanerOnly k
++  | .cases c => c.alts.any fun alt => callsLeanerOnly alt.getCode
++  | _ => false
++
++/-- Leaner: `decl?` as the module of `env` sees it: opaque if the module is one of a package, the declaration is
++imported, and its body calls a declaration that exists only in Leaner (see above). -/
++private def hideLeanerCalls (env : Environment) (decl? : Option (Decl .pure)) : Option (Decl .pure) :=
++  match decl? with
++  | some decl =>
++    match decl.value with
++    | .code code =>
++      if env.getModulePackage?.isSome && (env.getModuleIdxFor? decl.name).isSome && callsLeanerOnly code then
++        some { decl with value := .extern { entries := [.opaque] } }
++      else
++        decl?
++    | .extern .. => decl?
++  | none => none
++
+ def getDeclCore? (env : Environment) (ext : DeclExt pu) (declName : Name) : Option (Decl pu) :=
+   findExtEntry? env ext declName findDeclAtSorted? (·.find?)
+ 
+@@ -157,10 +220,12 @@ def getSigCore? (env : Environment) (ext : SigExt pu) (declName : Name) : Option
+   findExtEntry? env ext declName findSigAtSorted? (·.find?)
+ 
+ def getBaseDecl? (declName : Name) : CoreM (Option (Decl .pure)) := do
+-  return getDeclCore? (← getEnv) baseExt declName
++  let env ← getEnv
++  return hideLeanerCalls env (getDeclCore? env baseExt declName)
+ 
+ def getMonoDecl? (declName : Name) : CoreM (Option (Decl .pure)) := do
+-  return getDeclCore? (← getEnv) monoExt declName
++  let env ← getEnv
++  return hideLeanerCalls env (getDeclCore? env monoExt declName)
+ 
+ def getLocalImpureDecl? (declName : Name) : CoreM (Option (Decl .impure)) := do
+   return impureExt.getState (← getEnv) |>.find? declName
 diff --git a/src/Lean/Compiler/LCNF/Specialize.lean b/src/Lean/Compiler/LCNF/Specialize.lean
-index 6499b80..70f20ca 100644
+index 6499b80..36204ba 100644
 --- a/src/Lean/Compiler/LCNF/Specialize.lean
 +++ b/src/Lean/Compiler/LCNF/Specialize.lean
 @@ -2,6 +2,7 @@
@@ -56,7 +152,12 @@ index 6499b80..70f20ca 100644
  -/
  module
  prelude
-@@ -17,20 +18,66 @@ import Init.Omega
+@@ -13,36 +14,96 @@ import Lean.Compiler.LCNF.ToExpr
+ import Lean.Compiler.LCNF.Level
+ import Lean.Compiler.LCNF.Closure
+ import Lean.Meta.Transform
++import Lean.Compiler.ModPkgExt
+ import Init.Omega
  namespace Lean.Compiler.LCNF
  namespace Specialize
  
@@ -126,8 +227,36 @@ index 6499b80..70f20ca 100644
      exportEntriesFnEx? := some fun _ _ entries =>
        { exported := #[], server := #[], «private» := entries.toArray }
      asyncMode     := .sync
++    -- Leaner: an entry made elsewhere for this module is kept unless this module has one for its key; an imported
++    -- one does not count, as a module of a package reuses none (`findSpecCache?`).
+     replay?       := some <| SimplePersistentEnvExtension.replayOfFilter
+-      (!·.contains ·.key) addEntry
++      (!·.current.contains ·.key) addEntry
+   }
+ 
+ public def cacheSpec (key : Expr) (declName : Name) : CoreM Unit :=
+   modifyEnv fun env => specCacheExt.addEntry env { key, declName }
+ 
+-public def findSpecCache? (key : Expr) : CoreM (Option Name) :=
+-  return specCacheExt.getState (← getEnv) |>.find? key
++/--
++The specialization for `key` that this module or one it imports already made. Leaner: a module of a package reuses only
++its own, as a module under the module system, which imports no entry of this cache. Reusing another would make the
++module's code call it by name, and the specializations that Lean's own modules make in Leaner are not all those that
++they make in stock Lean, which runs the code of the modules Leaner compiles for a package: Leaner changed some of the
++functions that make them (see `hideLeanerCalls`, `PhaseExt.lean`).
++-/
++public def findSpecCache? (key : Expr) : CoreM (Option Name) := do
++  let env ← getEnv
++  let cache := specCacheExt.getState env
++  if env.getModulePackage?.isSome then
++    return cache.current.find? key
++  return cache.find? key
+ 
+ structure Context where
+   /--
 diff --git a/src/Lean/Elab/Frontend.lean b/src/Lean/Elab/Frontend.lean
-index 8ec4fec..d6ff221 100644
+index 8ec4fec..fcd5c40 100644
 --- a/src/Lean/Elab/Frontend.lean
 +++ b/src/Lean/Elab/Frontend.lean
 @@ -2,6 +2,7 @@
@@ -250,7 +379,7 @@ index 8ec4fec..d6ff221 100644
          regions := regions ++ (← readModuleArtifactRegions moduleArts[i]!)
          i := i + numWorkers
        return regions))
-@@ -226,7 +293,56 @@ private unsafe def loadIncrSnapshot (fname : System.FilePath) :
+@@ -226,7 +293,62 @@ private unsafe def loadIncrSnapshot (fname : System.FilePath) :
      depRegions := depRegions ++ (← IO.ofExcept t.get)
    -- The snapshot region itself references every loaded dep region.
    let (data, _region) ← CompactedRegion.read (α := IncrSnapshot) fname depRegions
@@ -270,7 +399,13 @@ index 8ec4fec..d6ff221 100644
 +  let groups := deps.artifacts.flatMap fun a =>
 +    #[a.oleanParts.map (·.toString), a.irParts.map (·.toString)].filter (!·.isEmpty)
 +  packSnapshotImage image.toString snapshot.toString groups
-+  IO.FS.writeFile (image.addExtension "deps") (toJson { image := true : IncrDeps }).compress
++  -- The image is in place now: one whose stamps cannot be written is no snapshot to load, and goes with them, the
++  -- error standing (Leaner: B678).
++  try IO.FS.writeFile (image.addExtension "deps") (toJson { image := true : IncrDeps }).compress
++  catch e =>
++    for f in [image, image.addExtension "deps"] do
++      try IO.FS.removeFile f catch _ => pure ()
++    throw e
 +  IO.FS.removeFile snapshot
 +  IO.FS.removeFile (snapshot.addExtension "deps")
 +
@@ -308,7 +443,7 @@ index 8ec4fec..d6ff221 100644
  
  /--
  Resolves every `SnapshotTask.cancelTk?` reachable from the given snapshot tree so that the
-@@ -312,26 +428,12 @@ def runFrontend
+@@ -312,26 +434,12 @@ def runFrontend
          mainModuleName, opts, trustLevel, plugins
        }
    let old? ← incrLoadFileName?.mapM fun incrFile => do
@@ -338,7 +473,7 @@ index 8ec4fec..d6ff221 100644
    let processor := Language.Lean.process
    let snap ← processor setup old? ctx
    let snaps := Language.toSnapshotTree snap
-@@ -354,12 +456,13 @@ def runFrontend
+@@ -354,12 +462,13 @@ def runFrontend
    -- `regionsToModuleArtifacts`), needed to map the snapshot back in before we can access `env`.
    let saveSnap (incrFile : System.FilePath) (snapToSave : Language.Lean.InitialSnapshot) :
        IO Unit := do
@@ -1052,7 +1187,7 @@ index 4986a2e..2708828 100644
    let tokens := Module.updateTokens (getTokenTable dummyEnv)
    let s   := p.run inputCtx { env := dummyEnv, options := {} } tokens (mkParserState inputCtx.inputString)
 diff --git a/src/library/module.cpp b/src/library/module.cpp
-index 402e522..17b4c8b 100644
+index 402e522..0a91935 100644
 --- a/src/library/module.cpp
 +++ b/src/library/module.cpp
 @@ -5,9 +5,12 @@ Released under Apache 2.0 license as described in the file LICENSE.
@@ -1068,7 +1203,16 @@ index 402e522..17b4c8b 100644
  #include <utility>
  #include <string>
  #include <sstream>
-@@ -228,24 +231,30 @@ static size_t lib_table_size(std::vector<lib_info> const & libs) {
+@@ -16,6 +19,8 @@ Authors: Leonardo de Moura, Gabriel Ebner, Sebastian Ullrich
+ #include <sys/stat.h>
+ #include <cerrno>
+ #include <cstring>
++#include <climits>
++#include <cstdlib>
+ #include "runtime/thread.h"
+ #include "runtime/interrupt.h"
+ #include "runtime/sstream.h"
+@@ -228,24 +233,30 @@ static size_t lib_table_size(std::vector<lib_info> const & libs) {
  }
  
  
@@ -1108,7 +1252,7 @@ index 402e522..17b4c8b 100644
          size_t new_base = 0;
          bool found = false;
          for (lib_info const & lib : current_libs) {
-@@ -255,9 +264,16 @@ static std::vector<std::pair<size_t, ptrdiff_t>> read_lib_table_from_buffer(char
+@@ -255,9 +266,16 @@ static std::vector<std::pair<size_t, ptrdiff_t>> read_lib_table_from_buffer(char
                  break;
              }
          }
@@ -1126,7 +1270,7 @@ index 402e522..17b4c8b 100644
          ptrdiff_t delta = static_cast<ptrdiff_t>(new_base) - static_cast<ptrdiff_t>(old_base);
          relocs.push_back({old_base, delta});
      }
-@@ -265,9 +281,26 @@ static std::vector<std::pair<size_t, ptrdiff_t>> read_lib_table_from_buffer(char
+@@ -265,9 +283,26 @@ static std::vector<std::pair<size_t, ptrdiff_t>> read_lib_table_from_buffer(char
      return relocs;
  }
  
@@ -1156,7 +1300,7 @@ index 402e522..17b4c8b 100644
      // `mmap` addresses must be page-aligned. The default (non-huge) page size on x86-64 is 4KB;
      // `MapViewOfFileEx` addresses must be aligned to the "memory allocation granularity" (64KB).
      const size_t ALIGN = 1LL<<16;
-@@ -287,10 +320,12 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
+@@ -287,10 +322,12 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
          // 64-bit output.
          size_t base_addr = name(mod, true).hash();
          // x86-64 user space is currently limited to the lower 47 bits
@@ -1173,7 +1317,7 @@ index 402e522..17b4c8b 100644
          base_addr = base_addr & ~(ALIGN - 1);
          std::vector<region_view> dep_regions = extract_dep_regions(odep_regions);
          cs_obj = object_ref(mk_compactor(reinterpret_cast<void *>(base_addr),
-@@ -331,7 +366,7 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
+@@ -331,7 +368,7 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
              strncpy(header.githash, LEAN_GITHASH, sizeof(header.githash));
              out.write(reinterpret_cast<char *>(&header), sizeof(header));
  
@@ -1182,7 +1326,7 @@ index 402e522..17b4c8b 100644
              out.write(static_cast<char const *>(compactor.data()) + file_offset + sizeof(olean_header),
                        compactor.size() - file_offset - sizeof(olean_header));
          } else {
-@@ -357,7 +392,7 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
+@@ -357,7 +394,7 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
              // serialized, so it is written just below.
              compactor.alloc(sizeof(size_t));
  
@@ -1191,7 +1335,7 @@ index 402e522..17b4c8b 100644
  
              size_t data_offset = file_offset + sizeof(olean_header) + sizeof(size_t);
              size_t data_size = compactor.size() - data_offset;
-@@ -428,6 +463,18 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
+@@ -428,6 +465,18 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
      return io_result_mk_ok(cs_obj.steal());
  }
  
@@ -1210,7 +1354,7 @@ index 402e522..17b4c8b 100644
  static object * mk_compacted_region(b_obj_arg ofname, object * root,
                                      char * buffer, size_t base_addr, size_t full_sz, bool is_mmap) {
      object * r = lean_alloc_ctor(0, 2, sizeof(size_t) * 3 + 1);
-@@ -449,7 +496,35 @@ static object * mk_compacted_region(b_obj_arg ofname, object * root,
+@@ -449,7 +498,65 @@ static object * mk_compacted_region(b_obj_arg ofname, object * root,
  // root to be interpreted as — the C side does no type checking and the caller is responsible for
  // using a type compatible with what was saved (see `CompactedRegion.read`).
  // Supports both `v2` and `v3` formats.
@@ -1243,11 +1387,41 @@ index 402e522..17b4c8b 100644
 +}
 +#endif
 +
++#ifndef LEAN_WINDOWS
++/* An import maps each part of every module it reads (`.olean`, and for a module of the module system or a file importing
++   with IR its `.olean.server`, `.olean.private`, `.ir.sig` and `.ir`) and takes the pages by faults, one at a time on the
++   importing thread. Files that are not in the page cache (after a reboot, a build or a copy) then cost an import several
++   times its warm time: `import Mathlib` took 34-42 s cold against 2 s warm, 12 s with every part read ahead (S108d). So
++   each part is advised to the kernel as a whole when it is opened, to be read asynchronously: the reads of all the parts
++   an import opens overlap. The advice changes nothing that is read; `LEAN_OLEAN_READAHEAD=0` turns it off. */
++static bool readahead_enabled() {
++    static bool const enabled = [] {
++        char const * v = getenv("LEAN_OLEAN_READAHEAD");
++        return v == nullptr || (strcmp(v, "0") != 0 && strcmp(v, "false") != 0);
++    }();
++    return enabled;
++}
++
++static void advise_readahead(int fd, size_t size) {
++    if (size == 0 || !readahead_enabled()) return;
++#if defined(F_RDADVISE)
++    struct radvisory ra;
++    ra.ra_offset = 0;
++    ra.ra_count = static_cast<int>(std::min<size_t>(size, static_cast<size_t>(INT_MAX)));
++    (void)fcntl(fd, F_RDADVISE, &ra);
++#elif defined(POSIX_FADV_WILLNEED)
++    (void)posix_fadvise(fd, 0, static_cast<off_t>(size), POSIX_FADV_WILLNEED);
++#else
++    (void)fd;
++#endif
++}
++#endif
++
 +static object * compacted_region_read(b_obj_arg ofname, b_obj_arg odep_regions, bool in_memory) {
      std::string olean_fn(lean_string_cstr(ofname));
      try {
          std::vector<region_view> dep_regions = extract_dep_regions(odep_regions);
-@@ -467,6 +542,10 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
+@@ -467,6 +574,10 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
  #else
          file_descriptor fd(open(olean_fn.c_str(), O_RDONLY));
          if (!fd) {
@@ -1258,7 +1432,18 @@ index 402e522..17b4c8b 100644
              return io_result_mk_error((sstream() << "failed to open file '" << olean_fn << "': " << strerror(errno)).str());
          }
  #endif
-@@ -538,6 +617,24 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
+@@ -476,6 +587,10 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
+             return io_result_mk_error((sstream() << "failed to stat file '" << olean_fn << "': " << strerror(errno)).str());
+         }
+         size_t size = st.st_size;
++#ifndef LEAN_WINDOWS
++        // `in_memory` reads the whole file below anyway, in parallel.
++        if (!in_memory) advise_readahead(fd.get(), size);
++#endif
+ 
+         olean_header default_header = {};
+         olean_header header;
+@@ -538,6 +653,24 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
              if (buffer != MAP_FAILED) munmap(buffer, size);
              buffer = nullptr;
          }
@@ -1283,7 +1468,7 @@ index 402e522..17b4c8b 100644
  #endif
  #endif
  
-@@ -580,26 +677,17 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
+@@ -580,26 +713,17 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
          size_t data_section_off = sizeof(olean_header);
          size_t data_section_sz = size - sizeof(olean_header);
          if (header.version == 3) {
@@ -1316,7 +1501,7 @@ index 402e522..17b4c8b 100644
          region_reader reader(
              data_section_sz, buffer + data_section_off,
              base_addr + data_section_off,
-@@ -618,6 +706,20 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
+@@ -618,6 +742,20 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
      }
  }
  
@@ -1337,7 +1522,7 @@ index 402e522..17b4c8b 100644
  extern "C" LEAN_EXPORT obj_res lean_compacted_region_free(obj_arg region, object *) {
      char * buffer = region_buffer(region);
      size_t full_sz = region_size(region);
-@@ -628,6 +730,7 @@ extern "C" LEAN_EXPORT obj_res lean_compacted_region_free(obj_arg region, object
+@@ -628,6 +766,7 @@ extern "C" LEAN_EXPORT obj_res lean_compacted_region_free(obj_arg region, object
      // refcount-free buffer object, so it needs no decrement.
      lean_ctor_set(region, 1, lean_box(0));
      lean_dec_ref(region);
@@ -1345,7 +1530,7 @@ index 402e522..17b4c8b 100644
      if (is_mmap) {
  #if defined(__has_feature)
  #if __has_feature(address_sanitizer)
-@@ -645,4 +748,191 @@ extern "C" LEAN_EXPORT obj_res lean_compacted_region_free(obj_arg region, object
+@@ -645,4 +784,209 @@ extern "C" LEAN_EXPORT obj_res lean_compacted_region_free(obj_arg region, object
      return lean_io_result_mk_ok(lean_box(0));
  }
  
@@ -1469,6 +1654,11 @@ index 402e522..17b4c8b 100644
 +        const size_t header_size = sizeof(olean_header) + sizeof(size_t);
 +        size_t map_size = (header_size + data_total + 0xffff) & ~size_t(0xffff);
 +        char * arena = reserve_image_arena(hash_str(image_fn.size(), reinterpret_cast<unsigned char const *>(image_fn.data()), 11), map_size);
++        // Unmapped on every way out, a failure to read a part or to write the image included (B644).
++        struct arena_guard {
++            char * p; size_t n;
++            ~arena_guard() { munmap(p, n); }
++        } unmap_arena{arena, map_size};
 +        char * data = arena + header_size;
 +        std::vector<region_view> all_views;
 +        for (auto & g : groups) {
@@ -1503,6 +1693,14 @@ index 402e522..17b4c8b 100644
 +        std::string tmp_fn = image_fn + ".tmp." + std::to_string(getpid());
 +        {
 +            std::ofstream out(tmp_fn, std::ios_base::binary);
++            // The reason goes into the message (B644): a full disk, a missing or read-only directory and a file size
++            // limit otherwise all read "failed to write the image file". `errno` is the open's here, and after it the
++            // first failed write's or the close's.
++            if (!out.is_open()) {
++                int err = errno;
++                throw exception((sstream() << "failed to create the image file: " << strerror(err)).str());
++            }
++            errno = 0;
 +            olean_header header = {};
 +            header.version = 3;
 +            header.base_addr = reinterpret_cast<size_t>(arena);
@@ -1517,13 +1715,18 @@ index 402e522..17b4c8b 100644
 +            write_lib_table(out, used);
 +            out.close();
 +            if (out.fail()) {
++                int err = errno;
 +                std::remove(tmp_fn.c_str());
++                if (err != 0)
++                    throw exception((sstream() << "failed to write the image file: " << strerror(err)).str());
 +                throw exception("failed to write the image file");
 +            }
 +        }
-+        munmap(arena, map_size);
-+        if (std::rename(tmp_fn.c_str(), image_fn.c_str()) != 0)
-+            throw exception((sstream() << "failed to rename '" << tmp_fn << "': " << strerror(errno)).str());
++        if (std::rename(tmp_fn.c_str(), image_fn.c_str()) != 0) {
++            int err = errno;
++            std::remove(tmp_fn.c_str());
++            throw exception((sstream() << "failed to rename '" << tmp_fn << "': " << strerror(err)).str());
++        }
 +        return io_result_mk_ok(box(0));
 +    } catch (exception & ex) {
 +        return io_result_mk_error((sstream() << "failed to pack '" << image_fn << "': " << ex.what()).str());

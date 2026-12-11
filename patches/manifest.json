@@ -27,6 +27,8 @@
     "compiler/tests/elab/betaLetSpine.lean",
     "compiler/tests/elab/checkVariableBinders.lean",
     "compiler/tests/elab/defEqFailureMemo.lean",
+    "compiler/tests/elab/defEqFailureMemoPosed.lean",
+    "compiler/tests/elab/defEqFailureMemoTopLevelCache.lean",
     "compiler/tests/elab/exactStarOrder.lean",
     "compiler/tests/elab/expr_abstraction_index.lean",
     "compiler/tests/elab/expr_eq_shared.lean",
@@ -136,6 +138,12 @@
     "compiler/tests/elab/defeqClosedArgsTrace.lean",
     "compiler/tests/elab/synthInstanceUniverseTrace.lean",
     "compiler/tests/elab/synthInstanceCachedAnswerTrace.lean",
+    "compiler/tests/elab/synthInstanceCachedAnswerLetValue.lean",
+    "compiler/tests/elab/synthInstanceCachedAnswerLetReassigned.lean",
+    "compiler/tests/elab/synthInstanceCachedAnswerReplacedDecl.lean",
+    "compiler/tests/elab/synthInstanceCachedAnswerIrreducible.lean",
+    "compiler/tests/elab/synthInstanceCachedAnswerSettings.lean",
+    "compiler/tests/elab/synthInstanceOwnCacheKeys.lean",
     "compiler/tests/elab/synthInstanceNoInstancesTrace.lean",
     "compiler/tests/elab/omegaAppBuilderTrace.lean",
     "compiler/tests/elab/rigidAppTrace.lean",
@@ -150,9 +158,13 @@
     "compiler/tests/elab/synthInstanceGoalSupport.lean",
     "compiler/tests/elab/synthInstanceMVarMemo.lean",
     "compiler/tests/elab/synthInstanceMemoContext.lean",
+    "compiler/tests/elab/synthInstanceMemoInstanceStates.lean",
+    "compiler/tests/elab/synthInstanceMemoModuleReducibility.lean",
+    "compiler/tests/elab/synthInstanceMemoUnscopedHints.lean",
     "compiler/tests/elab/synthInstanceSharedOutcomes.lean",
     "compiler/tests/elab/synthInstanceSharedScope.lean",
     "compiler/tests/elab/synthInstanceSharedScope.lean.out.expected",
+    "compiler/tests/elab/synthInstanceSharedSizes.lean",
     "compiler/tests/elab/synthInstanceStuckMemo.lean",
     "compiler/tests/elab/synthInstanceStuckMemo.lean.out.expected",
     "compiler/tests/elab/synthInstanceStuckProblem.lean",
@@ -166,6 +178,14 @@
       "match": ">=4.34.0"
     },
     "compiler/tests/elab/whnfOpenCache.lean",
+    "compiler/tests/elab/stockCallableCode.lean",
+    "compiler/tests/elab/unpackagedCompileHeartbeats.lean",
+    "compiler/tests/elab/searchIndexNames.lean",
+    "compiler/tests/elab/engineLimitBytes.lean",
+    "compiler/tests/elab/leanerTimeoutReason.lean",
+    "compiler/tests/elab/parallelBlocksSettle.lean",
+    "compiler/tests/elab/parallelBlocksReport.lean",
+    "compiler/tests/elab/parallelBlocksStatement.lean",
     "compiler/tests/pkg/module/Module.lean",
     "compiler/tests/pkg/parser_entries/ParserEntries.lean",
     "compiler/tests/pkg/parser_entries/ParserEntries/Syntax.lean",
@@ -191,7 +211,8 @@
         "src/Lean/Shell.lean",
         "src/library/CMakeLists.txt",
         "src/library/init_module.cpp",
-        "src/runtime/CMakeLists.txt"
+        "src/runtime/CMakeLists.txt",
+        "src/cmake/Modules/GetGitRevisionDescription.cmake.in"
       ],
       "overrides": [
         {
@@ -216,6 +237,7 @@
       "name": "process-cancel-stop",
       "patch": "G2-process-cancel-stop.patch",
       "files": [
+        "src/kernel/kernel_exception.h",
         "src/runtime/interrupt.cpp",
         "src/runtime/io.cpp",
         "src/runtime/process.cpp",
@@ -261,6 +283,7 @@
         "src/Lean/Parser/Extension.lean",
         "src/Lean/Parser/Module.lean",
         "src/Lean/Compiler/LCNF/Specialize.lean",
+        "src/Lean/Compiler/LCNF/PhaseExt.lean",
         "src/Lean/ExtraModUses.lean"
       ],
       "overrides": [

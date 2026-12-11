@@ -627,7 +627,7 @@ index ce7c637..0afda37 100644
    -- Do not display reporting range; most uses of `addDecl` are for registering auxiliary decls
    -- users should not worry about and other callers can add a separate task with ranges
 diff --git a/src/Lean/Elab/Command.lean b/src/Lean/Elab/Command.lean
-index d1bb776..17656a3 100644
+index d1bb776..483f630 100644
 --- a/src/Lean/Elab/Command.lean
 +++ b/src/Lean/Elab/Command.lean
 @@ -2,6 +2,7 @@
@@ -661,7 +661,7 @@ index d1bb776..17656a3 100644
  def addLinter (l : Linter) : IO Unit := do
    let ls ← lintersRef.get
    lintersRef.set (ls.push l)
-@@ -531,11 +548,94 @@ def wrapAsyncAsSnapshot {α : Type} (act : α → CommandElabM Unit) (cancelTk?
+@@ -531,11 +548,112 @@ def wrapAsyncAsSnapshot {α : Type} (act : α → CommandElabM Unit) (cancelTk?
  def logSnapshotTask (task : Language.SnapshotTask Language.SnapshotTree) : CommandElabM Unit :=
    modify fun s => { s with snapshotTasks := s.snapshotTasks.push task }
  
@@ -697,6 +697,24 @@ index d1bb776..17656a3 100644
 +  let tree : Language.SnapshotTree := .mk { diagnostics := .empty } ((← get).snapshotTasks ++ (← Turbo.snapTasks))
 +  return (← Turbo.endedMessages tree).markAllReported
 +
++/-- Leaner: `Turbo.inOrderAsync`. `s.substituteLazy`, as a task that has already ended where every lazy assignment has:
++`s` itself when there is none, or the substitution computed on this thread, its allocations not charged as heartbeats,
++as they are not on `lean`'s main thread, which leaves it to a task. `substituteLazy` spawns a task in either case
++(`Task.mapList` without `sync` spawns one even for no tasks), and `Turbo.waitEnded`, which cannot block on it, slept a
++millisecond or more before it saw it end, twice for each command of a whole file (B485). -/
++private def Turbo.substituteLazyNow (s : InfoState) : BaseIO (Task InfoState) := do
++  if s.lazyAssignment.isEmpty then return .pure s
++  unless ← s.lazyAssignment.toList.allM fun (_, t) => IO.hasFinished t do return s.substituteLazy
++  let heartbeats ← IO.getNumHeartbeats
++  -- Through a reference, so that the substitution is made before the count is put back.
++  let ref ← IO.mkRef s
++  ref.modify fun s => { s with
++    trees := s.trees.map (·.substitute <| s.lazyAssignment.map (·.get))
++    lazyAssignment := {} }
++  let s ← ref.get
++  IO.setNumHeartbeats heartbeats
++  return .pure s
++
 +/-- Leaner: `Turbo.inOrderAsync`. Runs `act`, a linter task of `wrapAsyncAsSnapshot` with its own cancellation token
 +`cancelTk`, as `lean` makes it, at once on the command's info state with its holes filled, as `lean` runs it; logs
 +its tree, with that token, as the command's snapshot task, as `lean` logs the task; and puts back the thread's
@@ -704,7 +722,7 @@ index d1bb776..17656a3 100644
 +private def Turbo.runLinterTask (act : InfoState → BaseIO Language.SnapshotTree) (cancelTk : IO.CancelToken) :
 +    CommandElabM Unit := do
 +  -- Until the check's deadline or cancellation (`Turbo.waitEnded`).
-+  let infoSt := (← getInfoState).substituteLazy
++  let infoSt ← Turbo.substituteLazyNow (← getInfoState)
 +  unless ← Turbo.waitEnded infoSt do throwInterruptException
 +  let infoSt := infoSt.get
 +  let heartbeats ← IO.getNumHeartbeats
@@ -757,7 +775,7 @@ index d1bb776..17656a3 100644
      withoutModifyingEnv do
        runLinters stx (codeQualityEntriesPromise? := lintersCodeQualityEntriesPromise)
        if Parser.isTerminalCommand stx then
-@@ -587,13 +687,46 @@ def runLintersAsync (stx : Syntax) (cmds : Array Syntax) : CommandElabM Unit :=
+@@ -587,13 +705,46 @@ def runLintersAsync (stx : Syntax) (cmds : Array Syntax) : CommandElabM Unit :=
        |>.insert infoHole (lintersInfoPromise.resultD default)
    }
  
@@ -805,7 +823,7 @@ index d1bb776..17656a3 100644
      let postSt ← withoutModifyingEnv <|
        runStatefulLinters stx prev (codeQualityEntriesPromise? := statefulLintersCodeQualityEntriesPromise)
      modify fun s => { s with
-@@ -711,6 +844,14 @@ instance : MonadRecDepth CommandElabM where
+@@ -711,6 +862,14 @@ instance : MonadRecDepth CommandElabM where
  
  builtin_initialize registerTraceClass `Elab.command
  
@@ -820,7 +838,7 @@ index d1bb776..17656a3 100644
  open Language in
  /-- Snapshot after macro expansion of a command. -/
  structure MacroExpandedSnapshot extends Snapshot where
-@@ -786,6 +927,13 @@ where go := do
+@@ -786,6 +945,13 @@ where go := do
                      { stx? := some cmd, task := cmdPromise.resultD default, cancelTk? }) cmdPromises cmds
                    : MacroExpandedSnapshot
                  }
@@ -834,7 +852,7 @@ index d1bb776..17656a3 100644
                  -- After the first command whose syntax tree changed, we must disable
                  -- incremental reuse
                  let mut reusedCmds := true
-@@ -877,6 +1025,33 @@ private partial def recordUsedSyntaxKinds (stx : Syntax) : CommandElabM Unit :=
+@@ -877,6 +1043,33 @@ private partial def recordUsedSyntaxKinds (stx : Syntax) : CommandElabM Unit :=
        recordExtraModUseFromDecl (isMeta := true) k
    stx.forArgsM recordUsedSyntaxKinds
  
@@ -868,7 +886,7 @@ index d1bb776..17656a3 100644
  /--
  `elabCommand` wrapper that should be used for the initial invocation, not for recursive calls after
  macro expansion etc.
-@@ -887,14 +1062,19 @@ def elabCommandTopLevel (stx : Syntax) (cmds : Array Syntax := #[]) : CommandEla
+@@ -887,14 +1080,19 @@ def elabCommandTopLevel (stx : Syntax) (cmds : Array Syntax := #[]) : CommandEla
    -- initialize quotation context using hash of input string
    let ss? := stx.getSubstring? (withLeading := false) (withTrailing := false)
    withInitQuotContext (ss?.map (hash ·.toString.trimAscii.copy)) do
@@ -888,7 +906,7 @@ index d1bb776..17656a3 100644
      -- This call could be placed at a prior point in this function except that it
      -- would then record uses of `#guard_msgs` before that elaborator is run, which
      -- would increase noise in related tests. Thus all other things being equal, we
-@@ -904,6 +1084,28 @@ def elabCommandTopLevel (stx : Syntax) (cmds : Array Syntax := #[]) : CommandEla
+@@ -904,6 +1102,28 @@ def elabCommandTopLevel (stx : Syntax) (cmds : Array Syntax := #[]) : CommandEla
      -- be the caller of this function and add new messages and info trees
      if let some snap := (← read).snap? then
        snap.new.resolve default
@@ -911,13 +929,13 @@ index d1bb776..17656a3 100644
 +        -- Until the check's deadline or cancellation, which ends the command: a task may never end, such as one
 +        -- that waits for what a later command does (`Turbo.waitEnded`).
 +        unless ← Turbo.waitEnded (← tree.waitAll) do throwInterruptException
-+        let infoState := (← getInfoState).substituteLazy
++        let infoState ← Turbo.substituteLazyNow (← getInfoState)
 +        unless ← Turbo.waitEnded infoState do throwInterruptException
 +        modify fun st => { st with infoState := infoState.get }
  
    -- Run the linters, unless `#guard_msgs` is present, which is special and runs `elabCommandTopLevel` itself,
    -- so it is a "super-top-level" command. This is the only command that does this, so we just special case it here
-@@ -1001,7 +1203,8 @@ Execute the monadic action `elabFn xs` as a `CommandElabM` monadic action, where
+@@ -1001,7 +1221,8 @@ Execute the monadic action `elabFn xs` as a `CommandElabM` monadic action, where
  corresponding to all active scoped variables declared using the `variable` command.
  
  This method is similar to `liftTermElabM`, but it elaborates all scoped variables declared using the `variable`
@@ -927,7 +945,7 @@ index d1bb776..17656a3 100644
  
  Example:
  ```
-@@ -1020,11 +1223,12 @@ variable (n : Nat)
+@@ -1020,11 +1241,12 @@ variable (n : Nat)
        IO.println s!"{← ppExpr x} : {← ppExpr (← inferType x)}"
  ```
  -/
@@ -942,7 +960,7 @@ index d1bb776..17656a3 100644
          -- We need to synthesize postponed terms because this is a checkpoint for the auto-bound implicit feature
          -- If we don't use this checkpoint here, then auto-bound implicits in the postponed terms will not be handled correctly.
          Term.synthesizeSyntheticMVarsNoPostponing
-@@ -1034,7 +1238,9 @@ def runTermElabM (elabFn : Array Expr → TermElabM α) : CommandElabM α := do
+@@ -1034,7 +1256,9 @@ def runTermElabM (elabFn : Array Expr → TermElabM α) : CommandElabM α := do
          withReader ({ · with sectionFVars := sectionFVars }) do
            -- We don't want to store messages produced when elaborating `(getVarDecls s)` because they have already been saved when we elaborated the `variable`(s) command.
            -- So, we use `Core.resetMessageLog`.
@@ -953,7 +971,7 @@ index d1bb776..17656a3 100644
            let xs ← Term.addAutoBoundImplicits xs none
            if xs.all (·.isFVar) then
              Term.withoutAutoBoundImplicit <| elabFn xs
-@@ -1046,6 +1252,10 @@ def runTermElabM (elabFn : Array Expr → TermElabM α) : CommandElabM α := do
+@@ -1046,6 +1270,10 @@ def runTermElabM (elabFn : Array Expr → TermElabM α) : CommandElabM α := do
              Meta.withLCtx {} {} <| Meta.forallBoundedTelescope ctxType xs.size fun xs _ =>
                Term.withoutAutoBoundImplicit <| elabFn xs
  
@@ -1814,19 +1832,61 @@ index 0f15720..abd2ba4 100644
      modify fun st => { st with snapshotTasks := #[], messages := {} }
      return msgs.toArray
    finally
-diff --git a/src/runtime/interrupt.cpp b/src/runtime/interrupt.cpp
-index 4cc6fac..dcb819e 100644
---- a/src/runtime/interrupt.cpp
-+++ b/src/runtime/interrupt.cpp
+diff --git a/src/kernel/kernel_exception.h b/src/kernel/kernel_exception.h
+index 243b536..f938f87 100644
+--- a/src/kernel/kernel_exception.h
++++ b/src/kernel/kernel_exception.h
 @@ -3,6 +3,7 @@ Copyright (c) 2013 Microsoft Corporation. All rights reserved.
  Released under Apache 2.0 license as described in the file LICENSE.
  
  Author: Leonardo de Moura
 +Modified by Uncharted Intelligence for Leaner (see NOTICE).
  */
+ #pragma once
+ #include "kernel/environment.h"
+@@ -149,6 +150,19 @@ public:
+     expr const & get_proj() const { return m_proj; }
+ };
+ 
++extern "C" LEAN_EXPORT void lean_turbo_kernel_call_begin(void);
++extern "C" LEAN_EXPORT void lean_turbo_kernel_call_end(void);
++
++/* Leaner: a kernel call from Lean, counted from its start until the exception that ends it, if any, has unwound it,
++   for `lean_turbo_kernel_busy` (B412). */
++class scope_kernel_call {
++public:
++    scope_kernel_call() { lean_turbo_kernel_call_begin(); }
++    ~scope_kernel_call() { lean_turbo_kernel_call_end(); }
++    scope_kernel_call(scope_kernel_call const &) = delete;
++    scope_kernel_call & operator=(scope_kernel_call const &) = delete;
++};
++
+ /*
+ Helper function for interfacing C++ code with code written in Lean.
+ It executes closure `f` which produces an object_ref of type `A` and may throw
+@@ -159,6 +173,7 @@ are not `kernel_exception`.
+ */
+ template<typename A>
+ object * catch_kernel_exceptions(std::function<A()> const & f) {
++    scope_kernel_call call;
+     try {
+         A a = f();
+         return mk_cnstr(1, a).steal();
+diff --git a/src/runtime/interrupt.cpp b/src/runtime/interrupt.cpp
+index 4cc6fac..9ffa948 100644
+--- a/src/runtime/interrupt.cpp
++++ b/src/runtime/interrupt.cpp
+@@ -3,7 +3,9 @@ Copyright (c) 2013 Microsoft Corporation. All rights reserved.
+ Released under Apache 2.0 license as described in the file LICENSE.
+ 
+ Author: Leonardo de Moura
++Modified by Uncharted Intelligence for Leaner (see NOTICE).
+ */
++#include <atomic>
  #include <limits>
  #include "runtime/thread.h"
-@@ -54,6 +55,24 @@ void check_heartbeat() {
+ #include "runtime/interrupt.h"
+@@ -54,6 +56,24 @@ void check_heartbeat() {
          throw_heartbeat_exception();
  }
  
@@ -1851,19 +1911,68 @@ index 4cc6fac..dcb819e 100644
  LEAN_THREAD_VALUE(size_t, g_max_rec_depth, 0);
  LEAN_THREAD_VALUE(size_t, g_rec_depth, 0);
  
-@@ -94,7 +113,12 @@ static bool cancel_tk_is_set(lean_object * tk) {
+@@ -94,12 +114,61 @@ static bool cancel_tk_is_set(lean_object * tk) {
      return lean_unbox(lean_to_ref(setRef)->m_value) != 0;
  }
  
 +extern "C" uint8_t lean_turbo_interrupted_raw(void);
 +
++// Leaner: whether `check_interrupted` threw on this thread since `lean_turbo_clear_interrupt_thrown`. The kernel's
++// type checker reads it while an exception unwinds it, to tell an interruption from a kernel error (B399).
++LEAN_THREAD_VALUE(bool, g_interrupt_thrown, false);
++
++extern "C" LEAN_EXPORT uint8_t lean_turbo_interrupt_thrown(void) { return g_interrupt_thrown ? 1 : 0; }
++
++extern "C" LEAN_EXPORT void lean_turbo_clear_interrupt_thrown(void) { g_interrupt_thrown = false; }
++
++// Leaner: how many kernel calls from Lean run in this process, each from its start until the exception that ends it,
++// if any, has unwound it (`scope_kernel_call` in `catch_kernel_exceptions`). A check stopped deep in a recursion unwinds
++// it one C++ frame at a time, which can take as long as the recursion did; the tactic server's watchdog waits for that
++// rather than end the server (B412).
++static std::atomic<size_t> g_kernel_calls(0);
++
++extern "C" LEAN_EXPORT void lean_turbo_kernel_call_begin(void) { g_kernel_calls.fetch_add(1, std::memory_order_relaxed); }
++
++extern "C" LEAN_EXPORT void lean_turbo_kernel_call_end(void) { g_kernel_calls.fetch_sub(1, std::memory_order_relaxed); }
++
++extern "C" LEAN_EXPORT uint8_t lean_turbo_kernel_busy(void) {
++    return g_kernel_calls.load(std::memory_order_relaxed) != 0 ? 1 : 0;
++}
++
++extern "C" uint8_t lean_turbo_held(void);
++extern "C" uint8_t lean_turbo_armed(void);
++extern "C" uint8_t lean_turbo_cancel_requested(void);
++extern "C" uint8_t lean_turbo_deadline_passed(void);
++
++// Leaner: whether something can stop the check running on this thread: its cancellation token, or, in a worker that
++// takes them (`lean_turbo_armed`), a cancellation signal or the worker's wall-clock deadline (B403, B403b).
++extern "C" LEAN_EXPORT uint8_t lean_turbo_stop_possible(void) {
++    return g_cancel_tk != nullptr || lean_turbo_armed() ? 1 : 0;
++}
++
++// Leaner: whether `check_interrupted` would throw now, reading the clock rather than on one call in 64. The kernel's
++// type checker asks it while it frees its caches, which have no interruption point (B403).
++extern "C" LEAN_EXPORT uint8_t lean_turbo_stop_requested(void) {
++    if (!lean_turbo_held() && (lean_turbo_cancel_requested() || lean_turbo_deadline_passed()))
++        return 1;
++    return g_cancel_tk && cancel_tk_is_set(g_cancel_tk) ? 1 : 0;
++}
++
  void check_interrupted() {
 +    // A worker's cancellation signal or wall-clock deadline (`runtime/turbo.c`).
-+    if (lean_turbo_interrupted_raw() != 0 && !std::uncaught_exceptions())
++    if (lean_turbo_interrupted_raw() != 0 && !std::uncaught_exceptions()) {
++        g_interrupt_thrown = true;
 +        throw interrupted();
++    }
      if (g_cancel_tk) {
          // `g_cancel_tk` is owned by the enclosing `scope_cancel_tk`, so it stays alive for the
          // duration of this call without an explicit `inc_ref`.
+         if (cancel_tk_is_set(g_cancel_tk) &&
+             !std::uncaught_exceptions()) {
++            g_interrupt_thrown = true;
+             throw interrupted();
+         }
+     }
 diff --git a/src/runtime/io.cpp b/src/runtime/io.cpp
 index 422e31c..a71763c 100644
 --- a/src/runtime/io.cpp
@@ -2141,7 +2250,7 @@ index 2bf04e4..1904fe7 100644
      if (pid == 0) {
          if (!inherit_env) {
 diff --git a/src/runtime/uv/event_loop.cpp b/src/runtime/uv/event_loop.cpp
-index f39848b..e2c7ee2 100644
+index f39848b..9473085 100644
 --- a/src/runtime/uv/event_loop.cpp
 +++ b/src/runtime/uv/event_loop.cpp
 @@ -5,6 +5,11 @@ Released under Apache 2.0 license as described in the file LICENSE.
@@ -2236,7 +2345,7 @@ index f39848b..e2c7ee2 100644
      if (uv_mutex_trylock(&event_loop->mutex) != 0) {
          event_loop->n_waiters++;
          event_loop_interrupt(event_loop);
-@@ -101,6 +172,34 @@ void event_loop_run_loop(event_loop_t * event_loop) {
+@@ -101,6 +172,48 @@ void event_loop_run_loop(event_loop_t * event_loop) {
      }
  }
  
@@ -2268,6 +2377,33 @@ index f39848b..e2c7ee2 100644
 +        event_loop_unlock(&global_ev);
 +}
 +
++/* Leaner: whether the loop holds something of a file's or request's: a handle that is active and referenced other
++   than the loop's own wakeup handle (a timer, a socket, a signal watcher), or a request under way (a DNS lookup).
++   A pool's worker that finds one after a file or request ends once it has answered, as `lean` ends them with the
++   file's process (`Lean.Turbo.Engine.tasksLeft`, B531). False in a process that has not used the loop since its
++   fork, whose loop holds nothing of its own, and in a single-threaded one, which cannot use it. */
++extern "C" LEAN_EXPORT bool lean_is_single_threaded();  // runtime/object.cpp; no header declares it
++extern "C" LEAN_EXPORT uint8_t lean_turbo_loop_busy() {
++    if (g_loop_after_fork.load(std::memory_order_acquire) != 0 || lean_is_single_threaded()) return 0;
++    event_loop_lock(&global_ev);
++    bool busy = global_ev.loop->active_handles > 1 || global_ev.loop->active_reqs.count > 0;
++    event_loop_unlock(&global_ev);
++    return busy;
++}
++
  /* Std.Internal.UV.Loop.configure (options : Loop.Options) : BaseIO Unit */
  extern "C" LEAN_EXPORT lean_obj_res lean_uv_event_loop_configure(b_obj_arg options) {
      bool accum = lean_ctor_get_uint8(options, 0);
+@@ -140,6 +253,12 @@ void initialize_libuv_loop() {
+ 
+ #else
+ 
++/* Leaner: see above; there is no loop here (the stub is first, before upstream's, whose text differs
++   between versions). */
++extern "C" LEAN_EXPORT uint8_t lean_turbo_loop_busy() {
++    return 0;
++}
++
+ /* Std.Internal.UV.Loop.configure (options : Loop.Options) : BaseIO Unit */
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_event_loop_configure(b_obj_arg options) {
+     return io_result_mk_error("lean_uv_event_loop_configure is not supported");

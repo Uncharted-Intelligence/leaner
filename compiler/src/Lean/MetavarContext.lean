@@ -631,7 +631,9 @@ private def instantiateMVarsCoreFast (mctx : MetavarContext) (e : Expr) : Expr �
 private def instantiateMVarsCoreImpl (mctx : MetavarContext) (e : Expr) : Expr × MetavarContext :=
   instantiateMVarsCoreBaseline mctx e
 
-def instantiateMVarsCore (mctx : MetavarContext) (e : Expr) : Expr × MetavarContext :=
+/- Leaner: `noinline`, so that a module that inlines or specializes `instantiateMVars` calls this function, which
+stock Lean has too, and not the private implementation, which only Leaner has. -/
+@[noinline] def instantiateMVarsCore (mctx : MetavarContext) (e : Expr) : Expr × MetavarContext :=
   instantiateMVarsCoreImpl mctx e
 
 /--

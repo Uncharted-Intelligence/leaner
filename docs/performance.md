@@ -1,8 +1,10 @@
 # Running Leaner fast
 
-None of the settings here changes a verdict: every accepted candidate is still
-checked by the kernel, bound to its trusted statement, and has its axioms
-checked. They change how much work the engine repeats.
+None of the settings here lets a proof through unchecked: every accepted
+candidate is still checked by the kernel, bound to its trusted statement, and
+has its axioms checked. They change how much work the engine repeats, so near
+a limit (heartbeats, a deadline, maximum recursion depth) a verdict can differ,
+as the sections below say.
 
 This page runs Leaner's checking engine, `lean --turbo`, directly, as
 [checking proofs from programs](checking.md) describes, because most of these
@@ -52,7 +54,10 @@ passes, and each pass took 4.3 s instead of 3.4 s.
 
 On Linux, workers are pinned to CPUs: one per physical core first, spread over
 the NUMA nodes, then on the cores' second hardware threads; on other systems,
-macOS among them, they are not pinned. A second worker on a core
+macOS among them, they are not pinned. `leaner check` pins a pool's workers only
+when no other pool runs beside it: when it checks one set of imports, or the
+pool takes all of `--jobs`; pools side by side are not pinned, since each would
+pin its workers to the same CPUs. A second worker on a core
 runs slower than the first, but it still adds. On a 64-core AMD EPYC 9V45 with
 two threads per core (Azure `Standard_D128as_v7`), checking the 10,000 Mathlib
 proofs of `benchmark/mathlib-10000.jsonl.gz` took 6,037 ms with 64 workers and
@@ -83,15 +88,39 @@ declaration's limits and in its heartbeat count, and a lemma a block makes
 under the limits in force where the block made it. A block's elaboration counts
 toward the heartbeats of the proof that contains it, as in `lean`: the parent
 adds the heartbeats of the blocks a helper proved to its own count, and checks
-the proof's limit where the blocks join. No helper is forked while
-every hardware thread is busy. With fewer workers it can cost time: with 64
-workers on the 64 cores above, `--block-helpers 4` made the 300 slowest of the
-10,000 Mathlib proofs 39% slower to check and all of them 4% slower, its
-helpers sharing cores with workers. Helpers are forked only while a candidate (a statement's, a prepared
+the proof's limit where the blocks join. A helper proves a block without what
+the blocks proved since in other processes left in Lean's caches, so it can
+take more than `lean` takes for it (a lemma that `decide +kernel` made in
+another process is made again), or less: the heartbeats are added as a charge
+(see "Repeated work"), and a proof whose count passes its limit, or half of it,
+while such a charge stands is elaborated again without helpers, and that
+elaboration decides. So is a proof one of whose blocks is proved again where
+the blocks join, because its helper sent no report that settles it, whatever
+the proof's count. No helper is forked while
+every hardware thread is busy. On Linux a helper is not held to the CPU its
+worker is pinned to, and runs wherever the pool may. With fewer workers it can
+cost time: with 64 workers on the 64 cores above, `--block-helpers 4` made the
+300 slowest of the 10,000 Mathlib proofs 39% slower to check and all of them 4%
+slower, its helpers sharing cores with workers; that was measured while each
+helper still ran on its worker's CPU only, and has not been measured since. Helpers are forked only while a candidate (a statement's, a prepared
 one, a proof or a whole file) is elaborated, and are gone when that ends:
 never for a trusted header, nor in the tactic server. Only a single-threaded
 worker forks them, so not under `--mt-workers`, nor for a whole file without
-`--strict`, which runs multi-threaded as in `lean`.
+`--strict`, which runs multi-threaded as in `lean`. Nor are they forked under
+`--linters`: the linters read a command's info trees, and a block a helper
+proves leaves none in its worker, so their warnings about what is in it, which
+`warningAsError` makes errors and `#guard_msgs` compares, would be missed.
+With helpers, what a block declares is named under the block, wherever it is
+proved: the axiom `native_decide` declares in a block is
+`proof._pb.1.1._native.native_decide.ax_1` where `lean` names it
+`proof._native.native_decide.ax_1`, a verdict's `axioms` names it so, and its
+`decls` leaves it out, as it leaves out the blocks' own theorems. A message
+can name an anonymous metavariable by a number other than `lean`'s (`?m.18`
+for `?m.14`): the number counts the metavariables made before it in the
+process that proved the block, which follows other work than in `lean` when
+another process proved it, or when the block was proved again where the blocks
+join and too little time was left to elaborate the proof again. A candidate
+that runs `#guard_msgs`, which compares messages with a text, forks no helpers.
 
 ## Repeated work
 
@@ -118,21 +147,33 @@ Candidates for the same statement share work automatically:
   (`--no-shared-instances` turns this off for comparisons);
 - the elaboration of a candidate's leading commands or tactics that are
   identical to a recent candidate's is reused, under Lean's own incremental rules
-  (`--candidate-snapshots N`, default 4 per statement);
-- the kernel shares the reductions and types of closed terms of the imported
-  library across a worker's checks.
+  (`--candidate-snapshots N`, default 4 per statement).
+
+The kernel can also answer a closed term's reduction or type from an earlier
+check of the same worker, with `--shared-reductions`, which is off by default
+(see [Switches for comparisons](#switches-for-comparisons)).
 
 Sharing saves time, not heartbeats: a candidate is charged about the heartbeats
 it would use on a fresh worker. A typeclass answer found by an earlier search is
 charged what finding it cost wherever Lean would search for it again: Lean keeps
 an answer only under the local instances and depth it was found at, and each of
 its searches derives its subproblems anew. An answer or failure found for a
-problem posed on its own serves only that problem posed again, and one found for a
-subproblem of a search only subproblems whose types their searches built alike
-from metavariables, as these searches cost differently (unifying `Add ?α` with
-`?α := Nat` takes more than unifying `Add Nat`). An instance problem that is stuck
-exactly as at its last attempt is skipped, and charged what that attempt cost,
-as Lean attempts it again. The unifier's memos start empty for each candidate.
+problem posed on its own serves only that problem posed again, and a failure found
+for a subproblem of a search only subproblems whose types their searches built
+alike from metavariables, as these searches cost differently (unifying `Add ?α`
+with `?α := Nat` takes more than unifying `Add Nat`). An answer found for a
+subproblem serves no other search: Lean takes the first answer its search finds,
+and which comes first depends on the search that poses the subproblem, so
+another search can find another instance. The size of an answer, which
+`synthInstance.maxSize` limits, depends on the search that found it: Lean counts
+the answers of a subproblem without its unused arguments twice where that
+subproblem is new to the search, and once where it is not. So a search that may
+reach the limit, by a bound that holds for any search, keeps nothing for later
+searches but its answer, and one that used failures of earlier searches, which
+skips the subproblems their searches posed, is made again without them. An
+instance problem that is stuck exactly as at its last attempt is skipped, and
+charged what that attempt cost, as Lean attempts it again. The unifier's memos
+start empty for each candidate.
 What a candidate's snapshots need, and looking up, reusing or cancelling those
 of the statement's earlier candidates, is not counted, as `lean` makes no
 snapshots; a reused step is charged what elaborating it took.
@@ -148,11 +189,11 @@ heartbeats more or less than in `lean`.
 On 240 Mathlib proofs, each counted alone and
 after the others on one worker, nine counts in ten moved by less than 1%, and
 none by more than 10%. With `--no-shared-instances`, the largest change on the
-same proofs was 0.5%: use it when counts should stay as close as possible to a
+same proofs was 0.55%: use it when counts should stay as close as possible to a
 fresh worker's. Near a heartbeat limit, such a change can turn a verdict. At
 `--heartbeats 200`, which about half of the 10,000 Mathlib proofs exceed,
 checking them on one worker in their order and in reverse gave the same
-verdicts, with shared instances and without, and both accepted the same 4,649
+verdicts, with shared instances and without, and both accepted the same 4,611
 proofs. A charge for
 work taken from elsewhere can also be more than doing the work would cost the
 candidate (`lean` checks a definitional equality again with its other caches
@@ -168,23 +209,27 @@ next. A limit is checked soon after the count passes it, so an overflow after
 any recorded charge (with `--no-shared-instances` too: a reused snapshot or a
 skipped stuck problem is charged) is in practice elaborated twice, the second
 time at the cost of doing the work. A charge can also be less than doing the work
-would cost: a subproblem derived in an earlier search is charged what deriving it
-cost there, where Lean derives it again with more of its caches grown. On the
-10,000 Mathlib proofs at 12 jobs, nine counts in ten with shared instances were
-between the count without them and 8% above it, 707 were more than 10% above
-(the most, 5.9 times), and 16 were more than 10% below (the least, 55% of it); at
-`maxHeartbeats` 85% of their count without shared instances, the pool accepted 8
-of those 16, which `lean` rejects. So a candidate whose count passes half its
-`maxHeartbeats` while a recorded charge stands, one made since the command
+would cost: a subproblem that failed in an earlier search is charged what that
+search spent on it, where Lean searches it again with more of its caches
+grown. On the 10,000 Mathlib proofs at 12 jobs, nine counts in ten with shared
+instances were between the count without them and 7% above it, 653 were more
+than 10% above (the most, 5.9 times), and 10 were more than 10% below (the
+least, 68% of it). When subproblems' answers were shared too, 16 were more than
+10% below, and at `maxHeartbeats` 85% of their count without shared instances,
+the pool accepted 8 of those 16, which `lean` rejects. So a candidate whose
+count passes half its `maxHeartbeats` while a recorded charge stands, one made since the command
 started that the second elaboration does not make (a shared answer, a reused
-step, a stuck problem skipped, so with `--no-shared-instances` too; not a memo's
-answer, which that elaboration takes as well), is elaborated again in the same
-way, and the second elaboration decides: the charges would have to stand for
-less than half their work to hide an overflow. A typeclass search's own limit
+step, a stuck problem skipped, so with `--no-shared-instances` too), is
+elaborated again in the same way, and the second elaboration decides: the charges would have to stand for
+less than half their work to hide an overflow. The memos of the unifier's
+failures and of the constants that unfold charge what their work took when it
+was done, and arm no second elaboration, although that elaboration, like `lean`, does
+their work again. A typeclass search's own limit
 (`synthInstance.maxHeartbeats`) is watched so only when it is set away from its
-default (20000): at the default limits, seven of the 10,000 proofs had a search
-past half its limit with shared answers, each accepted without them as well, and
-elaborating those seven twice would add 2.6% to the time of all; so at the
+default (20000): at the default limits, when subproblems' answers were shared
+too, seven of the 10,000 proofs had a search past half its limit with shared
+answers, each accepted without them as well, and elaborating those seven twice
+would have added 2.6% to the time of all; so at the
 default limit, with shared instances, a search can stay within the limit where
 `lean`'s, doing the work, runs out. None of the 10,000 proofs sets that limit,
 and at the default limits none of them is elaborated twice for this. That second elaboration must end before the
@@ -193,7 +238,9 @@ cannot, or the check is being stopped, the first elaboration's verdict is
 undecided, a rejection as an acceptance: the check answers a timeout, or
 `canceled` if a cancellation is what stops it. A rejection keeps its errors; an
 acceptance gets the error "a heartbeat limit was overflowed through recorded
-charges only, and too little time was left to elaborate again doing the work".
+charges only, or a block was proved again where the blocks join, and too
+little time was left to elaborate again doing the work" (for the blocks, see
+"Long proofs").
 No cache keeps it. An elaboration made again runs its commands again, so their
 effects outside Lean's state (a file that `#eval` or `run_cmd` writes, for
 example) happen twice, and its first elaboration leaves no snapshot of the
@@ -201,8 +248,9 @@ command that overflowed, or of those after it, for later candidates. A trusted h
 statement is elaborated again in the same way, outside the request as its first
 elaboration is: in a pool and in `leaner check`, the request's deadline does not
 bound it, only `--timeout` does; a resident `prepare` elaborates both within its
-own deadline. A block that a helper proves (`--block-helpers`) sends the parent
-its charges and such an overflow, and the candidate is then elaborated again. In
+own deadline. A block that a helper proves (`--block-helpers`) is a charge of
+all the heartbeats it took there, and an overflow the helper noted is the
+candidate's; an elaboration made again forks no helpers. In
 a process that is not single-threaded (`--mt-workers`, `--mode inline`, the
 resident `--mt-worker`), a task that a candidate starts on another thread, such
 as a theorem's proof under `Elab.async`, logs no charges there, so any overflow
@@ -214,9 +262,11 @@ for its own code and a candidate without `--strict` can start through `unsafe`,
 belongs to no elaboration, and an overflow in it has every candidate checked
 meanwhile elaborated again.
 A helper proves a block from the state at its fork, without what the blocks
-proved since in other processes left in Lean's caches, so a limit that such a
-block nears can overflow in one and not in the other: with `--block-helpers`,
-that verdict can depend on which process proved the block. With shared
+proved since in other processes left in Lean's caches, so its count can differ
+from `lean`'s; near a limit, past half of it, the proof is elaborated again
+without helpers, as above, and only a count that its charges put below half
+the limit, with work that `lean` takes past the whole of it, could still depend
+on which process proved a block. With shared
 instances, the unifier and `simp` also remember within a candidate the
 unifications that
 failed, what applying a lemma to a term came to, and the constants that unfold
@@ -311,6 +361,19 @@ rebuilding either. It is also tied to its imports: it serves only the imports it
 was saved for, so that a proof sees exactly the modules its imports provide
 (`leaner check` checks files with other imports without it).
 
+Without a snapshot, an import maps each part of every module it reads (the
+`.olean` files, and the `.olean.server`, `.olean.private`, `.ir` parts the
+import needs) and is read in through page faults, one page at a time. When the
+files are not in the operating system's page cache (after a reboot, a build or
+a copy), each part is therefore advised to the kernel as it is opened, to be
+read ahead as a whole (`fcntl(F_RDADVISE)` on macOS,
+`posix_fadvise(POSIX_FADV_WILLNEED)` on Linux), so that the reads overlap. On
+an M5 Max with 18 cores, `import Mathlib` from files outside the page cache
+(fresh APFS clones of the libraries) took 12.5 s instead of 27.2 s (medians of
+three interleaved rounds), and 2.02 s instead of 1.98 s with the files in the
+page cache (medians of fifteen). The advice changes nothing that is read;
+`LEAN_OLEAN_READAHEAD=0` turns it off.
+
 ## Compiled tactics
 
 ```sh
@@ -356,11 +419,14 @@ cleanly to interpreted checking with identical verdicts.
   lemma than Lean would; off by default, `exact?` tries them in Lean's order
   and reports what Lean reports.
 - In the tactic server, `apply_many` applies every candidate of a node in one
-  round trip, and `--tactic-lanes N` runs them concurrently.
+  round trip, and `--tactic-lanes N` runs them concurrently, but one after
+  another where a candidate, the state's preamble or a step before uses
+  metaprogramming ([the tactic server](checking.md#the-tactic-server)).
 
 ## Measuring
 
-The pool writes `N checks in T ms (import excluded)` on standard error. Compare
+The pool writes `[leaner] N checks in T ms = R checks/s (import excluded)` on
+standard error. Compare
 that with the same figure of another configuration, report imports separately,
 interleave the configurations you compare and take medians: a busy machine moves
 single runs a lot. Verdicts must agree exactly between configurations, except
@@ -372,7 +438,7 @@ the error lists of rejected candidates under `--stop-at-first-error`.
 `--no-scope-header-cache` and `--candidate-snapshots 0` turn off what is on by
 default, for measuring what each brings. `--shared-reductions` turns on what is
 off: the kernel answers a closed term's reduction or type from an earlier check
-of the same worker. It saved 0.43 % of the instructions on the 10,000 proofs,
+of the same worker. It saved 0.43% of the instructions on the 10,000 proofs,
 and it is off because such an answer skips the heartbeats and recursion depth
 that `lean`'s kernel spends on the term, so a check could pass under limits
 that `lean` exceeds. (Whole files without

@@ -234,7 +234,14 @@ def saveHeaderSnapshot (imports : String) (file : String) (multiFile := false) :
   -- The frontend's import ran under `withImporting`, which clears the initializer-execution flag
   -- on exit; the caller may go on to load the snapshot, which runs the imported `[init]`s.
   unsafe enableInitializersExecution
-  unless multiFile do Lean.Elab.packIncrSnapshot parts file
+  unless multiFile do
+    try Lean.Elab.packIncrSnapshot parts file
+    catch e =>
+      -- Only the pack reads the snapshot and its stamps: a pack that fails, on a full disk for one, removes them
+      -- rather than leave them beside `file` (B644).
+      for f in [parts, parts.addExtension "deps"] do
+        try IO.FS.removeFile f catch _ => pure ()
+      throw e
 
 /-- A source file names its own imports, but the environment is already built and cannot absorb
 another one. So the file's header, as Lean's own parser reads it (`module`, `prelude` and the
@@ -270,15 +277,16 @@ def runRegular (args : List String) : IO UInt32 := do
   let t1 ← IO.monoMsNow
   IO.eprintln s!"[lean-regular-turbo] imported '{cfg.imports}' in {t1 - t0} ms ({env.header.moduleNames.size} modules)"
 
-  -- Gather the fragments: either one source file, or one JSON object per line.
-  let mut frags : Array (String × String × Option String × Option String × Option String) := #[]
+  -- Gather the fragments: either one source file, or one JSON object per line. A line that cannot be read
+  -- carries the reason, and is refused with it, unchecked.
+  let mut frags : Array (String × String × Option String × Option String × Option String × Option String) := #[]
   match cfg.file with
   | some path =>
     let src ← IO.FS.readFile path
     -- With the strict policy, the entire file is model text. Only an explicit JSON header
     -- is trusted, so the stock file convenience must not strip its imports.
     let text ← if cfg.strict then pure src else withoutHeader src path
-    frags := #[(path, text, cfg.target, none, cfg.statement)]
+    frags := #[(path, text, cfg.target, none, cfg.statement, none)]
   | none =>
     let stdin ← IO.getStdin
     repeat
@@ -287,21 +295,23 @@ def runRegular (args : List String) : IO UInt32 := do
       let t := line.trimAscii.toString
       if t.isEmpty then continue
       match parseJson t with
-      | .error e => frags := frags.push (s!"parse-error-{frags.size}", s!"-- {e}", none, none, none)
+      | .error e => frags := frags.push (s!"parse-error-{frags.size}", "", none, none, none, some e)
       | .ok j =>
         let id := (j.getObjValAs? String "id").toOption.getD s!"req-{frags.size}"
         let cmd := (j.getObjValAs? String "cmd").toOption.getD ""
         let target := (j.getObjValAs? String "target").toOption
         let header := (j.getObjValAs? String "header").toOption
-        frags := frags.push (id, cmd, target, header, (j.getObjValAs? String "statement").toOption)
+        frags := frags.push (id, cmd, target, header, (j.getObjValAs? String "statement").toOption,
+          textFieldError? j ["cmd", "header", "statement", "target"])
 
   let mut okN := 0
   let mut badN := 0
-  for (id, cmd, target, header, statement) in frags do
+  for (id, cmd, target, header, statement, unreadable) in frags do
     -- SIGALRM backstop: heartbeats bound elaboration, but not every way a
     -- tactic can hang goes through the heartbeat counter.
-    if cfg.timeoutS > 0 then setLimits 0 (UInt32.ofNat cfg.timeoutS)
-    let res ← try checkAgainst warm cmd (collectAx := cfg.axioms) (target := target)
+    if cfg.timeoutS > 0 then setLimits 0 (limitSecs cfg.timeoutS)
+    let res ← if let some why := unreadable then pure { ok := false, errors := #[why] : CheckResult } else
+              try checkAgainst warm cmd (collectAx := cfg.axioms) (target := target)
                     (header := header) (statement := statement) (strict := cfg.strict)
               catch e => pure { ok := false, errors := #[e.toString] : CheckResult }
     if cfg.timeoutS > 0 then setLimits 0 0
@@ -374,7 +384,7 @@ def runElaborated (args : List String) : IO UInt32 := do
     if line.isEmpty then break
     let t := line.trimAscii.toString
     if t.isEmpty then continue
-    if cfg.timeoutS > 0 then setLimits 0 (UInt32.ofNat cfg.timeoutS)
+    if cfg.timeoutS > 0 then setLimits 0 (limitSecs cfg.timeoutS)
     let r ← try checkTerm env t (checkAxioms := cfg.axioms) (rl := cfg.strict)
             catch e => pure { id := "?", ok := false, error := some e.toString : TermResult }
     if cfg.timeoutS > 0 then setLimits 0 0
@@ -458,7 +468,7 @@ def runGraph (args : List String) : IO UInt32 := do
     let mut okN := 0
     let mut badN := 0
     for d in g.decls do
-      if cfg.timeoutS > 0 then setLimits 0 (UInt32.ofNat cfg.timeoutS)
+      if cfg.timeoutS > 0 then setLimits 0 (limitSecs cfg.timeoutS)
       let v ← GraphIn.validateDecl env cfg.suffix d exprs cfg.strict
       if cfg.timeoutS > 0 then setLimits 0 0
       if v.ok then okN := okN + 1 else badN := badN + 1
@@ -507,7 +517,7 @@ def usage : String :=
   "               [--jobs N] [--window N] [--heartbeats N] [--export-terms DIR]\n" ++
   "               [--timeout S]        # hard limit per check in seconds; the worker is replaced\n" ++
   "                                    # (default 60; 0 for none)\n" ++
-  "               [--spares N]         # replacements for workers that die (default max(2, jobs/2))\n" ++
+  "               [--spares N]         # replacements for workers that die (default max(2, workers/2))\n" ++
   "               [--mem-mb N]         # address-space limit per worker (pool/fork/kernel; not\n" ++
   "                                    # enforced on macOS)\n" ++
   "               [--no-pin]           # do not pin workers to CPUs\n" ++

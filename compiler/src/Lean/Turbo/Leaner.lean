@@ -28,6 +28,13 @@ public section
 namespace Lean.Turbo.Leaner
 open Lean
 
+/-- One of the `leaner` command's lines on standard error. One that cannot be written, as where standard error has no
+reader, is dropped, as the engine's log drops it (`Lean.Turbo.logStream`): the exit status still says what was
+checked, 2 for proofs not checked rather than 1, which says a proof is wrong, and a group whose snapshot the engine
+refuses is still checked without it (B561). Within this namespace this is what `IO.eprintln` names. -/
+protected def IO.eprintln [ToString α] (line : α) : IO Unit :=
+  try _root_.IO.eprintln line catch _ => pure ()
+
 def version := "0.7.0"
 
 structure Settings where
@@ -51,6 +58,10 @@ structure Settings where
   json : Bool := false
   quiet : Bool := false
   inputs : Array String := #[]
+  /-- Whether the pool may pin its workers to CPUs, as it does on Linux: not when another pool can run beside it. -/
+  pin : Bool := true
+  /-- The changes to the environment of the engines a run starts (`environment`), asked for once per run. -/
+  env : Array (String × Option String) := #[]
 
 private def positive (flag value : String) : Except String Nat :=
   match value.toNat? with
@@ -105,26 +116,38 @@ structure Job where
   `--deadline-ms`. -/
   deadlineMs : Option Nat := none
 
-private partial def leanFilesIn (read : IO.Ref (Std.HashSet String)) (path : System.FilePath) :
+private partial def leanFilesIn (read : IO.Ref (Std.HashSet String))
+    (unlisted : IO.Ref (Array (System.FilePath × String))) (path : System.FilePath) :
     IO (Array System.FilePath) := do
   unless ← path.isDir do
     return if path.extension == some "lean" then #[path] else #[]
-  let real := (← IO.FS.realPath path).toString
-  if (← read.get).contains real then return #[]
-  read.modify (·.insert real)
-  let entries := (← path.readDir).qsort (·.fileName < ·.fileName)
-  let mut found := #[]
-  for entry in entries do
-    unless entry.fileName.startsWith "." do
-      found := found ++ (← leanFilesIn read entry.path)
-  return found
+  let entries? ← (do
+    let real := (← IO.FS.realPath path).toString
+    if (← read.get).contains real then return none
+    read.modify (·.insert real)
+    return some ((← path.readDir).qsort (·.fileName < ·.fileName)) : IO (Option (Array IO.FS.DirEntry))).toBaseIO
+  match entries? with
+  | .error e =>
+    unlisted.modify (·.push (path, toString e))
+    return #[]
+  | .ok none => return #[]
+  | .ok (some entries) =>
+    let mut found := #[]
+    for entry in entries do
+      unless entry.fileName.startsWith "." do
+        found := found ++ (← leanFilesIn read unlisted entry.path)
+    return found
 
 /-- The `.lean` files at `path`: the file itself, or those of a directory and its subdirectories, in
-name order. Files and directories whose names start with `.`, such as Lake's `.lake`, are skipped. A
-directory is read once, however many paths lead to it: a symbolic link to the directory itself or to one
-above it listed every file again on each turn of the loop, and two such links never ended. -/
-def leanFiles (path : System.FilePath) : IO (Array System.FilePath) := do
-  leanFilesIn (← IO.mkRef {}) path
+name order, and the directories that could not be listed, with why. Files and directories whose names start
+with `.`, such as Lake's `.lake`, are skipped. A directory is read once, however many paths lead to it: a
+symbolic link to the directory itself or to one above it listed every file again on each turn of the loop,
+and two such links never ended. A directory that cannot be listed, say for want of permission, ended the
+whole run (B598). -/
+def leanFiles (path : System.FilePath) : IO (Array System.FilePath × Array (System.FilePath × String)) := do
+  let unlisted ← IO.mkRef #[]
+  let files ← leanFilesIn (← IO.mkRef {}) unlisted path
+  return (files, ← unlisted.get)
 
 /-- How a group of files or proof lists imports its environment: either a comma-separated list of
 modules (legacy files and proof lists) or a header in canonical form, which the engine reads as Lean
@@ -170,10 +193,14 @@ private def headerSource (header : Elab.HeaderSyntax) : String :=
 /-- A file's import specification, and the text the engine is given for it: the whole file. The engine
 reads its header again, as `lean` does, in a pool that has loaded its imports, so its line and column
 numbers are the file's, and a command or linter that reads the file's text, such as Mathlib's header
-linter, sees its header. -/
+linter, sees its header. A header that Lean cannot read gives Lean's error at its place, as `lean` reports it: the
+error need not be in an import (a tab on the line after the imports, a comment that never ends), and a file reported
+as one whose "imports cannot be read" left its reader to find it (B615). -/
 def splitHeader (path text : String) : IO (Except String (HeaderSpec × String)) := do
   let (header, _, messages) ← Parser.parseHeader (Parser.mkInputContext text path)
-  if messages.hasErrors then return .error "its imports cannot be read"
+  if messages.hasErrors then
+    let some m := messages.toList.find? (·.severity == .error) | return .error "its imports cannot be read"
+    return .error s!"{m.pos.line}:{m.pos.column}: {(← m.data.toString).trimAscii}"
   -- A `prelude` file imports only the modules it names, not `Init`: its header goes to the engine whole,
   -- as a module's does. Its imports alone gave the file all of `Init`.
   if Elab.HeaderSyntax.isModule header || hasPrelude header then
@@ -222,7 +249,8 @@ def jsonlJobs (path : String) (qualify : Bool) : IO (Array Job) := do
     let line := Json.mkObj (("id", .str id) :: fields)
     if let some why := oversizedJsonNumber? line.compress then
       throw <| IO.userError s!"{path}:{i + 1}: {why}"
-    jobs := jobs.push { id, request := line, deadlineMs := (request.getObjValAs? Nat "deadline_ms").toOption }
+    -- Read as the engine reads it, which takes `1500.0` too (B579).
+    jobs := jobs.push { id, request := line, deadlineMs := (budgetField? request "deadline_ms").toOption.join }
   return jobs
 
 /-! ## Verdicts -/
@@ -258,7 +286,9 @@ def noWorkerLeft : String :=
 /-- The verdict of an engine line. The engine answers `timeout` only for a proof it did not decide within its
 deadline, which `deadlineMs` gives for each id: one stopped there, or one that the time left could not decide
 (an elaboration to be made again doing the work, B281, B288). The report said `--timeout`'s seconds instead,
-whatever `--deadline-ms` or the proof's own `deadline_ms` had been.
+whatever `--deadline-ms` or the proof's own `deadline_ms` had been. A proof without a deadline (`0`) is answered
+`timeout` only in the second case, when too little was left before its worker's hard limit, `--timeout` + 30 s: the
+report said it took longer than 0 s (B593).
 
 Two answers are not verdicts, and leave the proof not checked: the engine's own, `"checked": false`, for a proof that
 no worker was left to check, once crashes and `--timeout` kills had used up its spares; and `canceled`, a check that
@@ -271,7 +301,11 @@ def readVerdict (line : String) (deadlineMs : String → Nat) : Except String Ve
   if (v.getObjValAs? Bool "checked").toOption == some false then
     return { id, outcome := .unchecked, reason := noWorkerLeft }
   if get "canceled" then return { id, outcome := .unchecked, reason := firstError v }
-  if get "timeout" then return { id, outcome := .wrong, reason := s!"took longer than {limitText (deadlineMs id)}" }
+  if get "timeout" then
+    let ms := deadlineMs id
+    let reason := if ms == 0 then "was not decided before its worker's hard limit, `--timeout` + 30 s"
+      else s!"took longer than {limitText ms}"
+    return { id, outcome := .wrong, reason }
   if !get "ok" then return { id, outcome := .wrong, reason := firstError v }
   if get "used_sorry" then return { id, outcome := .incomplete, reason := "uses sorry" }
   return { id, outcome := .correct }
@@ -337,7 +371,7 @@ def poolArgs (s : Settings) (spec : HeaderSpec) (headerFile? : Option System.Fil
     | .moduleHeader _, some path => #["--header-file", path.toString]
     | .moduleHeader _, none => #["--imports", "Init"]
   #["-j2", "--turbo", "--mode", "pool", "--jobs", toString s.jobs, "--no-affinity"]
-    ++ importArgs ++ budgetArgs s ++ (if files then #["--files"] else #[])
+    ++ importArgs ++ budgetArgs s ++ (if files then #["--files"] else #[]) ++ (if s.pin then #[] else #["--no-pin"])
 
 /-- Sends every request and closes the engine's input, after which it answers. An engine that stopped
 before it read them all leaves the rest unanswered, which its exit status explains: the error of writing to
@@ -386,13 +420,20 @@ private def withTempHeaderFile (spec : HeaderSpec) (k : Option System.FilePath �
       handle.flush
       k (some path)
 
+/-- The read end of this process's pipe, which a process it spawns inherits, and by which that process ends when this
+one is gone (`--owner`). -/
+@[extern "lean_turbo_owner_pipe"] private opaque ownerPipe : IO UInt32
+
 /-- Checks `jobs` in one engine pool and passes each verdict, with the engine's line, to `report` as it
-comes; returns the ids answered, the engine's exit status and its last log line, if it wrote one. -/
+comes; returns the ids answered, the engine's exit status and its last log line, if it wrote one. The pool ends when
+this process does, whatever ends it: killed, `leaner check` left the pool and its workers running until their next
+verdict, for a proof that never looks up until `--timeout` (B611). -/
 private def runPool (s : Settings) (spec : HeaderSpec) (files : Bool) (jobs : Array Job)
     (report : Verdict → String → IO Unit) : IO (Std.HashSet String × UInt32 × Option String) := do
   withTempHeaderFile spec fun headerFile? => do
     let child ← IO.Process.spawn {
-      cmd := (← IO.appPath).toString, args := poolArgs s spec headerFile? files, env := (← environment)
+      cmd := (← IO.appPath).toString, env := s.env
+      args := poolArgs s spec headerFile? files ++ #["--owner", toString (← ownerPipe)]
       stdin := .piped, stdout := .piped, stderr := .piped }
     -- A thread of its own: the reads of pools checked side by side must not wait for each other.
     let log ← IO.asTask (prio := .dedicated) child.stderr.readToEnd
@@ -461,39 +502,85 @@ def output (s : Settings) (v : Verdict) (line : String) : IO Unit := do
 UTF-8 become U+FFFD, so that a stray byte, say in a comment, does not end the whole run. -/
 @[extern "lean_decode_lossy_utf8"] private opaque decodeLossyUTF8 (a : @& ByteArray) : String
 
-/-- The `.lean` files of one input, as requests grouped by their imports, and the files that cannot be. -/
+/-- An input as the report names it and as it is read, the same however it is written: runs of `/` as one, no `/` at
+its end (but in `/` itself) and no `./` before it. A folder given as `Solutions/` named its files
+`Solutions//Two.lean`, and `./` named them `/Two.lean`, as if they were at the root (B609). -/
+def inputName (input : String) : String :=
+  let chars := input.toList.foldr (init := []) fun c rest =>
+    if c == '/' && rest.head? == some '/' then rest else c :: rest
+  let chars := if chars.length > 1 && chars.getLast? == some '/' then chars.dropLast else chars
+  (dropDots chars).foldl String.push ""
+where
+  dropDots : List Char → List Char
+    | '.' :: '/' :: rest => if rest.isEmpty then ['.', '/'] else dropDots rest
+    | chars => chars
+
+/-- The `.lean` files of one input, as requests grouped by their imports, and the files that cannot be. A file that
+cannot be read, or a directory that cannot be listed, say for want of permission, is reported as a wrong proof with
+why, as one that does not exist is, and the input's other files are still checked: either ended the whole run with
+its error, the other inputs unchecked (B598). -/
 def fileJobs (input : String) : IO (Array (HeaderSpec × Job) × Array Verdict) := do
   unless ← System.FilePath.pathExists input do
     return (#[], #[{ id := input, outcome := .wrong, reason := "no such file or directory" }])
-  let files ← leanFiles input
-  if files.isEmpty then
+  let idOf (path : System.FilePath) : String :=
+    if path.toString.startsWith "./" then path.toString.drop 2 |>.toString else path.toString
+  let (files, unlisted) ← leanFiles input
+  if files.isEmpty && unlisted.isEmpty then
     return (#[], #[{ id := input, outcome := .wrong, reason := "not a .lean file, a directory or a .jsonl list" }])
   let mut jobs := #[]
-  let mut failed := #[]
+  let mut failed : Array Verdict := unlisted.map fun (dir, why) => { id := idOf dir, outcome := .wrong, reason := oneLine why }
   for file in files do
-    let id := if file.toString.startsWith "./" then file.toString.drop 2 |>.toString else file.toString
-    match ← splitHeader id (decodeLossyUTF8 (← IO.FS.readBinFile file)) with
-    -- The path names the file's main module as `lean FILE` names it, run from this directory.
-    | .ok (spec, body) =>
-      jobs := jobs.push (spec, { id, request := Json.mkObj [("id", .str id), ("cmd", .str body), ("file", .str file.toString)] })
-    | .error why => failed := failed.push { id, outcome := .wrong, reason := why }
+    let id := idOf file
+    match ← (IO.FS.readBinFile file).toBaseIO with
+    | .error e => failed := failed.push { id, outcome := .wrong, reason := oneLine (toString e) }
+    | .ok bytes =>
+      match ← splitHeader id (decodeLossyUTF8 bytes) with
+      -- The path names the file's main module as `lean FILE` names it, run from this directory.
+      | .ok (spec, body) =>
+        jobs := jobs.push (spec, { id, request := Json.mkObj [("id", .str id), ("cmd", .str body), ("file", .str file.toString)] })
+      | .error why => failed := failed.push { id, outcome := .wrong, reason := why }
   return (jobs, failed)
 
-/-- Every input as groups of requests that share their imports, whether they are whole files, and the
-inputs that cannot be checked. -/
-def collect (s : Settings) : IO (Array (HeaderSpec × Bool × Array Job) × Array Verdict) := do
-  let lists := s.inputs.filter (·.endsWith ".jsonl")
+/-- Every input as groups of requests that share their imports, whether they are whole files, the inputs that
+cannot be checked, and the proof lists that cannot be read, each with why and how many proofs it holds (its lines that
+are not blank, none if it cannot be read at all). Such a list's proofs are not checked, and the other files and lists
+still are: one list that does not exist, or has a line that is not a JSON object, ended the run before it checked
+anything (B591). -/
+def collect (s : Settings) :
+    IO (Array (HeaderSpec × Bool × Array Job) × Array Verdict × Array (String × Nat)) := do
+  -- Each input once, however it is written, and each file once, given or in a folder given: one given twice was
+  -- checked twice and reported twice under one name (B609).
+  let inputs := s.inputs.foldl (init := #[]) fun seen input =>
+    let input := inputName input
+    if seen.contains input then seen else seen.push input
+  let lists := inputs.filter (·.endsWith ".jsonl")
   let mut proofs := #[]
-  for list in lists do proofs := proofs ++ (← jsonlJobs list (lists.size > 1))
+  let mut unread := #[]
+  for list in lists do
+    try
+      proofs := proofs ++ (← jsonlJobs list (lists.size > 1))
+    catch e =>
+      let n ← try pure ((← IO.FS.lines list).filter (!·.trimAscii.isEmpty)).size catch _ => pure 0
+      -- An error of the file system need not name the list (reading a directory: "inappropriate type"), and the
+      -- report must say which input it is about (B597).
+      let why := toString e
+      unread := unread.push (if (why.splitOn list).length > 1 then why else s!"{list}: {why}", n)
   let mut byImports : Std.HashMap HeaderSpec (Array Job) := {}
   let mut failed := #[]
-  for input in s.inputs.filter (!·.endsWith ".jsonl") do
+  let mut named : Std.HashSet String := {}
+  for input in inputs.filter (!·.endsWith ".jsonl") do
     let (jobs, bad) ← fileJobs input
-    failed := failed ++ bad
-    for (spec, job) in jobs do byImports := byImports.alter spec (some <| ·.getD #[] |>.push job)
+    for v in bad do
+      unless named.contains v.id do
+        named := named.insert v.id
+        failed := failed.push v
+    for (spec, job) in jobs do
+      unless named.contains job.id do
+        named := named.insert job.id
+        byImports := byImports.alter spec (some <| ·.getD #[] |>.push job)
   let files := byImports.toArray.qsort (·.1.sortKey < ·.1.sortKey) |>.map fun (spec, jobs) => (spec, true, jobs)
   let lists := if proofs.isEmpty then #[] else #[(.imports (s.imports.getD "Mathlib"), false, proofs)]
-  return (files ++ lists, failed)
+  return (files ++ lists, failed, unread)
 
 /-- What to do about imports that cannot be loaded: a problem with the setup, not with the proofs. -/
 def importHelp (spec : HeaderSpec) : String :=
@@ -547,10 +634,13 @@ def Settings.workersFor (s : Settings) (n : Nat) : Nat := max 1 (min n s.jobs)
 
 def check (s : Settings) : IO UInt32 := do
   let start ← IO.monoMsNow
-  let (groups, failed) ← try collect s catch e => IO.eprintln s!"leaner check: {e}"; return 2
+  let (groups, failed, unread) ← try collect s catch e => IO.eprintln s!"leaner check: {e}"; return 2
   let tally ← IO.mkRef ({} : Tally)
   let report := fun (v : Verdict) (line : String) => do tally.modify (·.add v); output s v line
   for v in failed do report v ""
+  for (why, n) in unread do
+    IO.eprintln s!"leaner check: {why}"
+    tally.modify fun t => { t with unchecked := t.unchecked + n }
   -- The groups are checked side by side, each by a pool of its own with a worker per proof, as long as
   -- their workers add up to at most `--jobs`; the largest start first. One group at a time, files with
   -- other imports each waited for their own imports to load, one after another, with the other workers idle.
@@ -558,6 +648,20 @@ def check (s : Settings) : IO UInt32 := do
   -- (exit 2), but the other groups are still checked and reported.
   let order := groups.qsort fun (a, _, x) (b, _, y) =>
     x.size > y.size || (x.size == y.size && a.sortKey < b.sortKey)
+  -- The pipe by which the pools end with this process, made before any pool starts: a pool started from another
+  -- thread while it was being made could take its other end, and outlive this process as before (B611).
+  let _ ← ownerPipe
+  -- The search path, which in a Lake project is `lake env`'s answer: asked for once, for every group. Each group asked
+  -- again, so a folder of files with G sets of imports ran `lake env` G times, about 0.6 s each in a project that
+  -- depends on Mathlib, at the same time for the groups that start together, and when it failed said so G times (S119).
+  -- An error in looking for it, as in a working folder that was removed, is said, and Lean's own search path is used,
+  -- as when `lake env` fails: thrown, it would end the run with exit 1 and no summary (B626).
+  let mut env : Array (String × Option String) := #[]
+  unless order.isEmpty do
+    try env ← environment
+    catch e => IO.eprintln s!"leaner: the search path could not be found ({oneLine (toString e)}), so a Lake \
+      project's dependencies cannot be imported"
+  let s := { s with env }
   let mut running : List (Task (Nat × Except IO.Error Bool)) := []
   let mut free := s.jobs
   let mut answered := true
@@ -574,7 +678,11 @@ def check (s : Settings) : IO UInt32 := do
         | .error e => error? := error? <|> some e
       else break
     free := free - workers
-    let group := checkGroup { s with jobs := workers } tally report spec files jobs
+    -- On Linux a pool pins its worker i to the i-th CPU of one order, the same for every pool: pools side by side
+    -- pinned their workers to the same CPUs, two to a CPU while others stood idle (B612). A pool pins its workers only
+    -- when no other can run beside it: the run's only one, or one that takes every worker of `--jobs`.
+    let pin := order.size == 1 || workers == s.jobs
+    let group := checkGroup { s with jobs := workers, pin } tally report spec files jobs
     running := (← BaseIO.asTask (prio := .dedicated) do return (workers, ← group.toBaseIO)) :: running
   for t in running do
     match (← IO.wait t).2 with
@@ -583,13 +691,23 @@ def check (s : Settings) : IO UInt32 := do
   if let some e := error? then throw e
   let t ← tally.get
   unless s.json do IO.println (t.summary ((← IO.monoMsNow) - start))
-  return if !answered then 2 else if t.wrong + t.incomplete == 0 then 0 else 1
+  return if !answered || !unread.isEmpty then 2 else if t.wrong + t.incomplete == 0 then 0 else 1
 
 /-! ## The other commands -/
 
-/-- Runs `cmd` with the terminal's input and output, and returns its exit status. -/
+/-- Replaces this process with `cmd`, a path, given `args` and this process's environment changed by `env` as
+`IO.Process.spawn` changes a child's. Returns only when that cannot be done, with why. -/
+@[extern "lean_turbo_exec"]
+private opaque execInPlace (cmd : @& String) (args : @& Array String) (env : @& Array (String × Option String)) :
+  IO Unit
+
+/-- Runs `cmd` with the terminal's input and output, and returns its exit status. It runs in this process, in place of
+`leaner`: run as a child and waited for, it outlived a signal or a kill that ended `leaner`, as a program ends a server
+it started, and went on with the same input and output, for `leaner serve` a whole pool of workers (B606). Where this
+process cannot be replaced, it runs as a child, as before. -/
 def passThrough (cmd : String) (args : Array String) (env : Array (String × Option String) := #[]) :
     IO UInt32 := do
+  try execInPlace cmd args env catch _ => pure ()
   let child ← IO.Process.spawn { cmd, args, env, stdin := .inherit, stdout := .inherit, stderr := .inherit }
   child.wait
 
@@ -749,6 +867,7 @@ Usage:
   leaner build [ARGS]     build a Lake project, sharing imports between files
   leaner doctor           check the toolchain, PATH, Lake project and engine setup
   leaner version
+  leaner help             print this summary, as --help or -h after a command does
 
 Options of check, serve, tactics and snapshot:
   --jobs N                proofs checked at a time (default: the number of hardware threads; check, serve)
@@ -764,11 +883,13 @@ Options of check, serve, tactics and snapshot:
   --snapshot-in-memory    copy snapshot into RAM on load (check, serve, tactics)
   --multi-file            write the smaller multi-file snapshot form (snapshot)
   --tactics               save the snapshot for `leaner tactics` (snapshot)
-  --native-tactics DIR    load a compiled native tactic bundle
-  --prebuild-search       prebuild exact?/apply?/rw? indexes before serving (or save with snapshot)
+  --native-tactics DIR    load a compiled native tactic bundle (check, serve, tactics, snapshot)
+  --prebuild-search       prebuild exact?/apply?/rw? indexes before serving (or save with snapshot;
+                          check, serve, tactics, snapshot)
   --tactic-lanes N        concurrent candidates for apply_many, 1..4 (tactics)
   --isolate-tactics       run each tactic candidate in a forked process (tactics)
-  --imports M,...         the modules proof lists/snapshots use (default Mathlib)
+  --imports M,...         the modules proof lists/snapshots use (default Mathlib;
+                          check, serve, tactics, snapshot)
   --json                  one JSON verdict per proof instead of the report (check)
   --quiet                 report only the summary (check)
 
@@ -777,14 +898,69 @@ a usage error, a list that is not JSON, imports that cannot be loaded, or an eng
 be run, stopped before it answered, or had no worker left to check them.
 "
 
-def withSettings (args : List String) (run : Settings → IO UInt32) : IO UInt32 := do
-  match parseSettings args {} with
-  | .ok s => run s
-  | .error e => IO.eprintln s!"leaner: {e}\n\n{help}"; return 2
-
 /-- A usage error for an argument that `command` does not take. -/
 def unexpected (command arg : String) (why := "") : IO UInt32 := do
   IO.eprintln s!"leaner {command}: unexpected argument `{arg}`{why}\n\n{help}"; return 2
+
+/-- The options each command takes, as `help` gives them. -/
+private def optionsOf : String → List String
+  | "check" => ["--jobs", "--timeout", "--deadline-ms", "--spares", "--strict", "--stop-at-first-error",
+      "--block-helpers", "--header-cache", "--snapshot", "--snapshot-in-memory", "--native-tactics",
+      "--prebuild-search", "--imports", "--json", "--quiet"]
+  | "serve" => ["--jobs", "--timeout", "--deadline-ms", "--spares", "--strict", "--stop-at-first-error",
+      "--block-helpers", "--header-cache", "--snapshot", "--snapshot-in-memory", "--native-tactics",
+      "--prebuild-search", "--imports"]
+  | "tactics" => ["--timeout", "--strict", "--snapshot", "--snapshot-in-memory", "--native-tactics",
+      "--prebuild-search", "--tactic-lanes", "--isolate-tactics", "--imports"]
+  | "snapshot" => ["--imports", "--tactics", "--multi-file", "--prebuild-search", "--native-tactics"]
+  | _ => []
+
+/-- The options in `args`, which `parseSettings` has read, without their values: as there, an option of
+`valueFlags` takes the argument after it as its value, whatever that is. -/
+private def givenOptions (args : List String) : List String := Id.run do
+  let mut given := #[]
+  let mut isValue := false
+  for arg in args do
+    if isValue then
+      isValue := false
+    else if valueFlags.contains arg then
+      given := given.push arg
+      isValue := true
+    else if arg.startsWith "-" then
+      given := given.push arg
+  return given.toList
+
+/-- Why `command` cannot take the options of `s` together, if it cannot. The engine refused them too, but in its own
+words, which name a flag of its own (`--multi-file-snapshot`) and `lean --turbo help`, a command not run (B614). -/
+private def conflict (command : String) (s : Settings) : Option String :=
+  if command == "tactics" && s.tacticLanes.getD 1 > 1 && s.isolateTactics then
+    some "--tactic-lanes above 1 cannot be combined with --isolate-tactics"
+  else if command == "snapshot" && s.multiFileSnapshot && s.prebuildSearch then
+    some "--prebuild-search saves its indexes beside a snapshot image, which --multi-file does not write"
+  else none
+
+/-- Runs `run` with the settings of `args`, the arguments of `command`. An option that `command` does not take is
+refused: it was read and then left unused, so that `leaner tactics --deadline-ms 500` ran each step up to
+`--timeout`, and `leaner serve --isolate-tactics` as without it, without a word (B576). So are options it takes but
+not together (`conflict`). -/
+def withSettings (command : String) (args : List String) (run : Settings → IO UInt32) : IO UInt32 := do
+  -- Asked for the usage, as `leaner help` is, not given an option it does not know (B703). Not an option's value.
+  if (givenOptions args).any (fun flag => flag == "--help" || flag == "-h") then
+    IO.println help; return 0
+  match parseSettings args {} with
+  | .ok s =>
+    match (givenOptions args).find? (!(optionsOf command).contains ·) with
+    | some flag =>
+      let takers := ["check", "serve", "tactics", "snapshot"].filter fun c => (optionsOf c).contains flag
+      let names := match takers.reverse with
+        | last :: earlier@(_ :: _) => ", ".intercalate earlier.reverse ++ " and " ++ last
+        | _ => " and ".intercalate takers
+      unexpected command flag s!" (an option of {names}, not of {command})"
+    | none =>
+      match conflict command s with
+      | some why => IO.eprintln s!"leaner {command}: {why}\n\n{help}"; return 2
+      | none => run s
+  | .error e => IO.eprintln s!"leaner: {e}\n\n{help}"; return 2
 
 /-- Runs `run`, unless `command`, which reads its requests on standard input, was given a file: it was ignored,
 and the command waited for input instead. -/
@@ -795,13 +971,14 @@ def noInputs (command : String) (s : Settings) (run : IO UInt32) : IO UInt32 :=
 
 def main (args : List String) : IO UInt32 := do
   match args with
-  | "check" :: rest => withSettings rest fun s => do
+  | "check" :: rest => withSettings "check" rest fun s => do
       if s.inputs.isEmpty then IO.eprintln s!"leaner check: no file given\n\n{help}"; return 2
       check s
-  | "serve" :: rest => withSettings rest fun s => noInputs "serve" s (serve s)
-  | "tactics" :: rest => withSettings rest fun s => noInputs "tactics" s (tactics s)
-  | "snapshot" :: rest => withSettings rest snapshot
+  | "serve" :: rest => withSettings "serve" rest fun s => noInputs "serve" s (serve s)
+  | "tactics" :: rest => withSettings "tactics" rest fun s => noInputs "tactics" s (tactics s)
+  | "snapshot" :: rest => withSettings "snapshot" rest snapshot
   | "doctor" :: [] => doctor
+  | ["doctor", "--help"] | ["doctor", "-h"] | ["version", "--help"] | ["version", "-h"] => do IO.println help; return 0
   | "doctor" :: other :: _ => unexpected "doctor" other
   | "build" :: rest => do passThrough ((← binDir) / "lake").toString ("build" :: rest).toArray
   | ["version"] | ["--version"] => do IO.println s!"Leaner {version} (Lean {Lean.versionString})"; return 0

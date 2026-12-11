@@ -49,6 +49,24 @@ public:
         }
         free(m_table);
     }
+    /** Release the entries of slots `[from, from + count)`, and return the slot to go on from; once the last slot is
+        released, empty the map and return 0. A type checker frees its caches so, a piece at a time, when a stop
+        could come while it frees them (B403). Until it is empty again, the map is only to be destroyed. */
+    unsigned release(unsigned from, unsigned count) {
+        unsigned end = count < m_capacity - from ? from + count : m_capacity;
+        for (unsigned i = from; i < end; i++) {
+            if (m_table[i].m_key != nullptr) {
+                lean_dec(m_table[i].m_key);
+                lean_dec(m_table[i].m_val);
+                m_table[i].m_key = nullptr;
+            }
+        }
+        if (end < m_capacity) return end;
+        free(m_table);
+        m_table = nullptr;
+        m_capacity = m_size = 0;
+        return 0;
+    }
     /** Return the value (borrowed) stored for a key structurally equal to `e`, or `nullptr`. */
     lean_object * find(expr const & e) const {
         if (m_size == 0) return nullptr;
@@ -123,6 +141,22 @@ public:
             }
         }
         free(m_table);
+    }
+    /** As `flat_expr_map::release`. */
+    unsigned release(unsigned from, unsigned count) {
+        unsigned end = count < m_capacity - from ? from + count : m_capacity;
+        for (unsigned i = from; i < end; i++) {
+            if (m_table[i].m_a != nullptr) {
+                lean_dec(m_table[i].m_a);
+                lean_dec(m_table[i].m_b);
+                m_table[i].m_a = nullptr;
+            }
+        }
+        if (end < m_capacity) return end;
+        free(m_table);
+        m_table = nullptr;
+        m_capacity = m_size = 0;
+        return 0;
     }
     bool contains(expr const & a, expr const & b) const {
         if (m_size == 0) return false;

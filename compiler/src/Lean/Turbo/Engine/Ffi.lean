@@ -30,6 +30,12 @@ namespace Lean.Turbo.Engine
 of the processes that work for it, and a check that never ends would go on for nobody. -/
 @[extern "lean_turbo_end_with"] opaque endWith (pipe : UInt32) : IO Unit
 
+/-- Takes `dir` for the directory this process made for its own files, which it removes when it ends: a run's (B545), or
+a resident supervisor's for its workers' block helpers. Should SIGTERM, SIGINT or SIGHUP end the process, a thread of its
+own removes the directory and what it holds, then ends it by the same signal: each such end left the directory behind
+(B601, B602). One directory a process: a second is not taken. -/
+@[extern "lean_turbo_own_dir"] opaque ownScratchDir (dir : @& String) : IO Unit
+
 /-- Reparent every orphaned descendant to this process (Linux); `false` where that is not possible. -/
 @[extern "lean_turbo_reap_orphans"] opaque reapOrphans : IO Bool
 
@@ -52,6 +58,10 @@ this process has run tasks, with none still running; see
 /-- Non-blocking reap. High 32 bits are `0` when no child has exited. -/
 @[extern "lean_turbo_try_wait_any"] opaque tryWaitAny : IO UInt64
 
+/-- Wait for the child `pid` alone: `0` while it runs (only without `block`), else `1` in the high 32 bits over its
+wait status. A wait for any child takes whichever ended first, which can be one the caller did not fork (B543). -/
+@[extern "lean_turbo_wait_pid"] opaque waitPid (pid : UInt32) (block : Bool) : IO UInt64
+
 /-- Open the FIFO at `path` for writing without blocking, and close it: its reader, if it has no other writer,
 sees the end of its input again. A FIFO with another writer or no reader, or a path that is no FIFO, is left as it
 was (`lean_turbo_kick_fifo` in `runtime/turbo.c`). -/
@@ -68,6 +78,15 @@ stops it (`lean_turbo_end_process_with_thread` in `runtime/turbo.c`). -/
 
 /-- Cap a child's address space (bytes) and CPU seconds. `0` disables either limit. -/
 @[extern "lean_turbo_set_limits"] opaque setLimits : UInt64 → UInt32 → IO Unit
+
+/-- `--timeout`'s seconds as `setLimits` takes them: capped, not taken modulo 2^32, so that a huge timeout does not
+become a short one (`--timeout 4294967297` armed an alarm of one second, B550), as the tactic server's probes cap
+theirs. -/
+def limitSecs (secs : Nat) : UInt32 := UInt32.ofNat (min secs 0xFFFFFFFF)
+
+/-- `--mem-mb`'s megabytes in bytes as `setLimits` takes them: capped, not taken modulo 2^64, so that a huge limit
+does not become a small one (`--mem-mb 17592186044417` set one of a mebibyte) or none (B563). -/
+def limitBytes (mb : Nat) : UInt64 := UInt64.ofNat (min (mb * 1024 * 1024) 0xFFFFFFFFFFFFFFFF)
 
 /-- Arm only the wall-clock alarm, without an `RLIMIT_CPU` soft signal.
 
@@ -93,6 +112,50 @@ names, begins with no standard input and with its standard output on this proces
 reads no request and writes no line where the verdicts are read. -/
 @[extern "lean_turbo_keep_streams"] opaque keepStreams : IO Unit
 
+/-- Keep the working directory and the environment variables this process has now, the first time it is called (a
+process forked from one that kept them has them already): a request's code can change both, and `lean FILE` begins
+every file with those it was started with. `restoreProcessState` gives them back. The calling thread's heartbeat count
+is kept each time, as the one its next request begins with (B469). -/
+@[extern "lean_turbo_keep_process_state"] opaque keepProcessState : IO Unit
+
+/-- Give the process back the working directory and the environment variables that `keepProcessState` kept, so that
+a process that checks one request after another begins each with those (B462), and the calling thread the heartbeat
+count the request began with if the request's code set it (`IO.setNumHeartbeats`; B469, `restoreHeartbeats`). -/
+@[extern "lean_turbo_restore_process_state"] opaque restoreProcessState : IO Unit
+
+/-- Give the calling thread back the heartbeat count it had when this was last called on it, or `keepProcessState`,
+if the code run since set it (`IO.setNumHeartbeats`): set near 2^64, the count wraps around during the work that comes
+next, whose heartbeat limits then never fire (Lean tests `count - start > limit` in `Nat`; B469). For a thread that
+runs one candidate after another, such as a tactic server's lane, before each; `restoreProcessState` does it too. -/
+@[extern "lean_turbo_restore_heartbeats"] opaque restoreHeartbeats : IO Unit
+
+/-- What a process that cannot give each request the working directory and the environment variables it began with
+says, and checks on: its requests then begin with those the requests before them left. -/
+def keptStateLost : String :=
+  "the working directory and the environment variables a request changes are not given back after it"
+
+/-- Give back the working directory and the environment variables kept by `keepProcessState`, after a request (B462). -/
+def restoreKeptState : IO Unit := do
+  -- A line of the engine's log, which cannot fail the request: `logStream` in Turbo/Check.lean, which this module does
+  -- not import, so that `IO.eprintln` here is Init's, which throws where standard error has no reader (B551).
+  try restoreProcessState
+  catch e =>
+    try IO.eprintln s!"[leaner] WARNING: {keptStateLost} ({e})" catch _ => pure ()
+
+/-- On macOS the `leaner` command and the Python package start the engine with
+`OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES`, which the Objective-C runtime reads only when a process starts, and with
+`LEANER_ADDED_FORK_SWITCH=1` to say that they added it: remove both, so that the code this process checks sees the
+environment that `lean FILE` gives it (B463). -/
+@[extern "lean_turbo_hide_launch_switch"] opaque hideLaunchSwitch : IO Unit
+
+/-- Begin checking requests one after another in this process: hide the launch switch (B463), then keep the working
+directory and the environment variables that each request begins with (B462). -/
+def keepCheckingState : IO Unit := do
+  hideLaunchSwitch
+  try keepProcessState
+  catch e =>
+    try IO.eprintln s!"[leaner] WARNING: {keptStateLost} ({e})" catch _ => pure ()
+
 /-- Pin the current process to a single CPU. Throws when the kernel refuses, as
 it does for a CPU outside this process's cgroup cpuset (a `taskset` mask does
 not refuse it); a no-op off Linux. -/
@@ -114,6 +177,44 @@ for the previous one may arrive late. -/
 /-- Send a worker the cancellation signal. -/
 @[extern "lean_turbo_signal_cancel"] opaque signalCancel : UInt32 → IO Unit
 
+/-- On this thread, keep what the kernel built for a check that an interruption stops, its type checker's caches,
+until `freeDeferredKernelStates` (`true`); or free it where the kernel stops, as Lean does (`false`, which keeps what
+was kept until then). Freeing them takes about two thirds as long as the check took to fill them: done where the
+kernel stopped, it held back a stopped request's answer by seconds, and outlasted the tactic server's grace (B399). -/
+@[extern "lean_turbo_defer_kernel_frees"] opaque deferKernelFrees : Bool → IO Unit
+
+/-- Free what this thread kept under `deferKernelFrees`, past every deadline: once the answer is out, or on a thread
+that ends with the request, before it ends. -/
+@[extern "lean_turbo_free_deferred_kernel_states"] opaque freeDeferredKernelStates : IO Unit
+
+/-- Whether this thread keeps something for `freeDeferredKernelStates` to free, whatever stopped the check that the
+kernel kept it for: a deadline, a cancellation signal, or a cancellation token, such as one that a candidate's code
+passes to the kernel itself (B410c). -/
+@[extern "lean_turbo_kernel_states_kept"] opaque kernelStatesKept : BaseIO Bool
+
+/-- Whether a kernel call from Lean runs in this process, counted from its start until the exception that ends it,
+if any, has unwound it. A check stopped deep in a recursion unwinds it one C++ frame at a time, which can take as long
+as the recursion did: the tactic server's watchdog waits for it (B412). -/
+@[extern "lean_turbo_kernel_busy"] opaque kernelBusy : BaseIO Bool
+
+/-- How many tasks are queued or running in this process, dedicated ones included (`IO.asTask`, `Task.spawn`, and
+what they are mapped or bound to once it can run); 0 without Lean's task manager, as in a single-threaded worker,
+whose tasks run at once. A task waiting for a promise that nothing running resolves is not counted. -/
+@[extern "lean_turbo_live_tasks"] opaque liveTasks : BaseIO UInt32
+
+/-- Whether libuv's event loop holds something of a file's or request's: a timer, a socket or a signal watcher that
+is active, or a request under way. False in a process that has not used the loop since its fork, and in a
+single-threaded one. -/
+@[extern "lean_turbo_loop_busy"] opaque loopBusy : BaseIO Bool
+
+/-- How many spares can take a pool worker's place now, free or being forked, on a page that the pool maps before
+forking its workers (`sparesInit`) and so shares with them: the pool sets it (`sparesSet`), a worker reads it
+(`sparesGet`, `0xFFFFFFFF` in a process that no pool forked) before it ends for a task its file or request left
+running (B532). -/
+@[extern "lean_turbo_spares_init"] opaque sparesInit : IO Unit
+@[extern "lean_turbo_spares_set"] opaque sparesSet (n : UInt32) : IO Unit
+@[extern "lean_turbo_spares_get"] opaque sparesGet : IO UInt32
+
 /-- Make this process the canceller of the workers it forks from now on: their checks tell its cancellation signals
 from any other process's (`cancelStray`). -/
 @[extern "lean_turbo_mark_canceller"] opaque markCanceller : IO Unit
@@ -122,17 +223,15 @@ from any other process's (`cancelStray`). -/
 (`markCanceller`): a stop that the pool did not ask for. `false` in a process whose forker marked none. -/
 @[extern "lean_turbo_cancel_stray"] opaque cancelStray : IO Bool
 
-/-- The budget a request gives under `key`: a natural number, also when written with a zero fraction, as
-`1500.0`. An absent field or `null` gives none. Anything else is an error, not an absent field: read as absent, it
-leaves the request without the limit its caller set. -/
-def budgetField? (j : Json) (key : String) : Except String (Option Nat) :=
-  match j.getObjVal? key with
-  | .error _ | .ok .null => pure none
-  | .ok (.num ⟨mantissa, exponent⟩) =>
-    if 0 ≤ mantissa && exponent ≤ 20 && mantissa.toNat % 10 ^ exponent == 0 then
-      pure (some (mantissa.toNat / 10 ^ exponent))
-    else throw s!"`{key}` must be a natural number"
-  | .ok _ => throw s!"`{key}` must be a natural number"
+/-- Why a request cannot be read for the first of `keys` it gives as something other than a string, a text such as
+`header` or `statement`. An absent field or `null` is no text, as an absent budget is none. Anything else is an
+error, not an absent field: read as absent, a `header` given as a list of lines was dropped, and the statement was
+checked in another scope than its caller set (B457). -/
+def textFieldError? (j : Json) (keys : List String) : Option String :=
+  keys.findSome? fun key =>
+    match j.getObjVal? key with
+    | .error _ | .ok .null | .ok (.str _) => none
+    | .ok _ => some s!"`{key}` must be a string"
 
 /-- Stop the check in progress once `ms` milliseconds have passed; `0` clears the deadline. -/
 def setDeadlineMs (ms : Nat) : IO Unit := do
@@ -203,7 +302,7 @@ def threadRank (cpu : Nat) (siblings allowed : Array Nat) : Nat :=
   (siblings.toList.filter fun s => decide (s < cpu) && (allowed.isEmpty || allowed.contains s)).length
 
 -- Checked whenever this file is built, on every supported toolchain: orders
--- for topologies no test machine has (`tests/pin_order.py` checks real ones).
+-- for topologies no test machine has.
 #eval show IO Unit from do
   let check (name : String) (got want : Array Nat) : IO Unit :=
     unless got == want do throw <| IO.userError s!"pinOrder {name}: {got}, expected {want}"

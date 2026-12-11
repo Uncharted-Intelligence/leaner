@@ -36,6 +36,35 @@ There are three ways to run the engine:
 | pool | `lean --turbo --mode pool --jobs N --imports Mathlib` | many proofs in parallel, as a batch or a stream |
 | tactic server | `lean --turbo --mode tactic --imports Mathlib` | proof search one tactic at a time |
 
+Each of them checks one request after another in a process that keeps the
+loaded imports. A request's code can change that process's working directory
+and environment variables (`IO.Process.setCurrentDir`,
+`Std.Async.System.setEnvVar`), and the heartbeat count that Lean's heartbeat
+limits count on in the thread that checks it (`IO.setNumHeartbeats`). The
+process gives them back after each request, so that every request begins with
+the folder and the environment variables the engine was started with, as `lean
+FILE` begins every file, and with a heartbeat count that no request before it
+set lower. So too for the state that the imported libraries keep in references or
+mutexes of their own, such as the list of tactics that Mathlib's
+`#allow_unused_tactic` adds to, for Lean's own registries that code can add to after the imports,
+such as the linters of `addLinter` and the names of
+`registerInternalExceptionId`, for Lean's public references that code can write
+directly and that what is checked later reads, such as the compiler that
+`native_decide` calls (`Lean.compileDeclsRef`), the deriving handlers and the
+hook that runs tactic blocks, for the search path that Lean finds modules
+through (`Lean.searchPathRef`) and for the generator that `IO.rand` draws from:
+each request's header begins with what the imports left there, as `lean FILE`
+begins, and its candidate with what its header left. What a request leaves
+running, such as a task or a timer, can stay ([The pool](#the-pool)), and so can
+a count that one of its tasks set in another thread, and one that it set higher
+in its own, below 2^62, which moves no limit: Lean's heartbeat limits count from
+the start of each command. A request's code can also
+lower the scheduling priority of the process that checks it
+(`Std.IO.Process.setPriority`), which a process without privileges cannot raise
+again: the requests after it in that process run at that priority, which slows
+them where processes compete for the processors. `--mode fork` checks each
+request in a process of its own.
+
 ## Requests
 
 ```json
@@ -55,12 +84,26 @@ There are three ways to run the engine:
 
 The `header`, `statement` and `target` come from your dataset and are trusted.
 Only `cmd` is candidate text. Imports in a header must already be among the
-engine's `--imports`.
+engine's `--imports`. The candidate is read after the header's text, as `lean`
+reads the two in one file: what reads positions, such as a linter that reports
+the declarations from a command on (`dupNamespace`), finds the header's
+declarations before the candidate's commands. After an empty header, the
+candidate's first command is given the position where the candidate begins,
+before the comments and blank lines in front of it, where `lean` gives it the
+position after them. Of
+Lean and Mathlib, only Mathlib's header linter reads it: with `--linters`, the
+linter on and an empty header, it does not report a missing module docstring
+before a candidate that begins with a comment or a blank line, where `lean`
+does.
 
 The resident checker refuses unknown fields, so that a misspelled field cannot
 change what is checked. The pool ignores unknown top-level fields and logs a
 warning once per field name on standard error; put extra row data under
 `metadata` to keep stderr clean and catch typos like `deadlines_ms`.
+A field of the table given as another kind of value is refused, not ignored:
+a `cmd`, `target`, `statement` or `header` that is not a string, or a
+`deadline_ms` that is not a natural number, is answered `ok: false` with the
+reason (`null` stands for a field not given).
 The pool skips a line that is empty or holds only spaces, tabs and carriage
 returns, and does not answer it. A pool request without an `id` is named
 `req-N`, where N is its position among the other lines, counting from 0 (`race`
@@ -74,12 +117,14 @@ multiply out. The tactic server and the resident checker refuse such a line too.
 
 ## Verdicts
 
-A verdict has `ok`, `errors`, `warnings`, the declarations the candidate added
-(`decls`), their axiom closure (`axioms`), `bad_axioms`, `used_sorry`, `canceled`,
-`timeout` and the time it took in milliseconds (`ms`). A pool's verdict also has
-`declared_axiom` and the time split into `t_setup`, `t_elab`, `t_decls` and
-`t_axioms`; the resident checker's has a `status` (`checked`, `timeout`,
-`canceled`, `worker-exited`, `invalid-request`, ...) and the `worker_pid`.
+A verdict has `ok`, `errors`, `warnings` (Lean's other messages: its warnings
+and its information, such as `#check`'s output or a "Try this" suggestion), the
+declarations the candidate added (`decls`), their axiom closure (`axioms`),
+`bad_axioms`, `used_sorry`, `canceled`, `timeout` and the time it took in
+milliseconds (`ms`). A pool's verdict also has `declared_axiom` and the time
+split into `t_setup`, `t_elab`, `t_decls` and `t_axioms`; the resident checker's
+has a `status` (`checked`, `timeout`, `canceled`, `worker-exited`,
+`invalid-request`, ...) and the `worker_pid`.
 
 `ok` is true when all of these hold:
 
@@ -103,14 +148,25 @@ A verdict has `ok`, `errors`, `warnings`, the declarations the candidate added
 - the target's type is the trusted statement, up to definitional equality and
   the naming of universe parameters. Under a header with `variable`s, the
   statement is closed over the variables it uses, as Lean closes a theorem
-  stated there;
+  stated there. The kernel checks the equality, and so does Lean's elaborator,
+  as it checks `theorem _ : statement := @target` after the candidate: a type
+  that is the statement only once an `@[irreducible]` or `seal`ed definition is
+  unfolded is refused, as `lean` refuses it, although the kernel would unfold
+  it. Unlike that check, Leaner inserts no coercion: a type that is not the
+  statement is refused even where a `Coe` instance would turn `@target` into a
+  proof of it;
 - under `--strict`, the candidate passed the strict policy and its axioms
   are among `propext`, `Classical.choice` and `Quot.sound`.
 
 Without `--strict`, Leaner accepts what Lean accepts: `sorry` (reported as
 `used_sorry`), axioms the candidate declares (`declared_axiom`), and
 `native_decide`. A rejected verdict may have empty `decls` and `axioms`; that does
-not certify anything about a proof that was never completed. The pool does not run
+not certify anything about a proof that was never completed. The code a candidate
+runs there (`#eval`, `run_tac`, a tactic or an elaborator it defines) runs in the
+process that checks it, with that process's rights, as it runs in `lean`: it can
+change what the process reports, for its own proof and for the ones after it.
+Check text you do not trust with `--strict` and in a sandbox
+([What Leaner trusts](../README.md#what-leaner-trusts)). The pool does not run
 Lean's linters unless `--linters` is given, so their warnings, which `set_option
 warningAsError true` would make errors in `lean`, are neither reported nor errors.
 Whole files (`--files`) run them, as `lean` does, unless `--strict` is given.
@@ -160,11 +216,22 @@ the checker keeps of a candidate need (`--candidate-snapshots`) is not counted,
 as `lean` makes none, nor is looking up, reusing or cancelling those of the
 statement's earlier candidates: a reused step is charged what elaborating it
 took. On seven proofs measured on v4.35.0, the least `maxHeartbeats` the pool
-accepted was up to 10 below (up to 9%) the least that
+accepted was up to 10 below (up to 9%) the least that Leaner's own
 `lean -DautoImplicit=false -DrelaxedAutoImplicit=false` accepts for the same
 text in a file `A.lean`, and on 155 generated proofs of `decide +kernel`, `rfl`,
-`omega` and `simp` steps, up to 24 below (up to 11%), the most for `omega` over
-long sums; it never needed more than `lean`. A typeclass search can count far
+`omega` and `simp` steps, up to 28 below (437 against 465) and up to 11% below
+(186 against 210), the most for `omega` over long sums; it never needed more than
+that `lean`, whose least was never above stock Lean's on the 155.
+On 240 more, with definitions and theorems before the proof, it never needed more
+either, and took up to 13% less (147 against 169, again for `omega`), and far
+less where an earlier theorem of the same candidate proves what a step of the proof
+proves again: after `theorem t0 : (List.replicate 250 2).sum = 500 := by decide +kernel`,
+a proof whose `have` states the same, by the same tactic, took 30 where Leaner's
+`lean` takes 126 and stock Lean 138. The checker elaborates a candidate's theorems
+in order, each proof with its statement (above), as `lean -DElab.async=false` does,
+which takes 30 too (stock Lean 31): the
+proof finds the lemma that `decide +kernel` made for `t0` in Lean's cache, where
+`lean`'s default elaborates each proof apart and makes it again. A typeclass search can count far
 less: three `repr` searches over `List`s nested 100 to 102 deep pass
 `synthInstance.maxHeartbeats` 210 in Leaner's `lean` and 310 in Lean's, which
 rejects them at 308. Every such judgment holds too.
@@ -178,11 +245,11 @@ default can be met later than in `lean` with shared answers.
 
 The engine writes exactly one verdict per request, also when a candidate
 crashes or hangs the worker that checks it: that request fails, and a spare takes
-the worker's place (`--mode inline`, which has no workers, is the exception; see
-below). Its exit status says whether the
+the worker's place while any is left (`--mode inline`, which has no workers, is
+the exception; see below). Its exit status says whether the
 service ran to the end of its input, not whether the proofs passed. A request
-that no worker checked, because the worker it was queued for died once the
-spares were used up or no worker was left at all ([the pool](#the-pool)), is
+that no worker checked, because the spares were used up and no worker was left
+to take it ([the pool](#the-pool)), is
 answered by the engine itself with `ok: false`, the reason, and `checked: false`,
 which no other verdict has: such an answer says nothing of the proof, which you
 can send again. `leaner check` counts it as not checked.
@@ -229,7 +296,8 @@ lean --turbo --imports Mathlib
 prints `{"event":"ready",...}` once its imports are loaded, then answers each
 request as it comes. A supervisor process keeps one worker; a worker that crashes
 or does not stop in time is replaced, and the request it was checking is
-answered with `status: "worker-exited"` or `"timeout"`.
+answered with `status: "worker-exited"` or `"timeout"`. One that exits between
+requests is replaced when the next request comes, and the new worker checks it.
 
 Besides plain checks it keeps prepared statements:
 
@@ -245,9 +313,11 @@ Besides plain checks it keeps prepared statements:
 `check-prepared` checks a whole candidate command against it; `check-proof`
 checks a single proof term or tactic block against the statement, which must then
 prove the statement in full, introducing its variables itself. A candidate
-already checked against a handle is answered from a cache (`cached: true`).
-Handles belong to one worker: a replaced worker answers `invalid-handle` for the
-old ones. `--max-prepared N` (default 64) bounds how many are kept.
+command already checked against a handle is answered from a cache
+(`cached: true`), whatever its `deadline_ms`, unless a deadline or a
+cancellation stopped that check; `check-proof` is checked each time. Handles
+belong to one worker: a replaced worker answers `invalid-handle` for the old
+ones. `--max-prepared N` (default 64) bounds how many are kept.
 
 | flag | default | meaning |
 |---|---|---|
@@ -262,24 +332,43 @@ old ones. `--max-prepared N` (default 64) bounds how many are kept.
 lean --turbo --mode pool --jobs 16 --imports Mathlib < requests.jsonl > verdicts.jsonl
 ```
 
-The pool imports once, then forks `--jobs` workers that share the imported
-state, and answers in completion order. Without `--stream` it reads the whole
+The pool imports once, then forks its workers, `--jobs` of them, or one per
+request when a batch has fewer (with `--stream`, `--jobs`), that share the
+imported state, and answers in completion order. Without `--stream` it reads the whole
 input first and plans the batch: identical requests are checked once, and the
 largest requests go first. A pool that writes exports (`--export-terms`,
 `--export-delta`, `--export-statements`) checks every request itself instead,
 batched or streamed, so that each accepted request has export files of its own.
 With `--stream` it dispatches each request as it arrives and stays up until its
-input ends. Once every request is answered, the pool waits for its workers to
-leave, at most 10 seconds; a worker still running then, for example one waiting
-for a program a candidate started, ends with the pool.
+input ends. A streamed request identical to one the pool has answered or is
+checking (the same candidate, header, statement, target, file and `deadline_ms`,
+as for a batch) gets that verdict under its own id, unless the verdict says
+nothing of the same text sent again: a deadline or a cancellation stopped the
+check, or its worker died. The repeat is then checked itself. Once every request
+is answered, the pool waits for its workers to leave, at most 10 seconds; a
+worker still running then, for example one waiting for a program a candidate
+started, ends with the pool.
+
+On macOS, the Objective-C runtime aborts a process forked from one with threads
+when it initializes a class, and the system libraries that a checked file's code
+calls can do that in a worker, which then dies: the resolver does at the first
+lookup of a host name that is not local. The `leaner` command and the Python package therefore
+start `lean` with `OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES`, which turns that
+check off, and with `LEANER_ADDED_FORK_SWITCH=1`, which says that they added
+it: the engine removes both before it checks, so that the code it checks sees
+the environment `lean` gives it. When you run `lean --turbo` yourself, set the
+switch in its environment: the runtime reads it only when the process starts.
 
 A worker that crashes or exceeds `--timeout` seconds is replaced by a spare;
-`--spares N` (default `max(2, jobs / 2)`) is how many replacements a run may use,
-and spares beyond the first round are forked only when needed. Once the spares
-are used up, a worker that dies is not replaced: the requests queued for it are
-answered `worker died and no spare was available`, and when no worker is left
-the pool answers the rest with `not attempted (all workers exhausted)` and exits
-with status 1. Both answers say `checked: false` ([Verdicts](#verdicts)). For a long stream of untrusted
+`--spares N` (default `max(2, workers / 2)`) is how many replacements a run may use,
+and spares beyond the first round are forked only when needed. A worker that
+ends because its file or request left a task running (see below) is replaced
+too, without using one, when a spare is left to take its place. Once the spares
+are used up, a worker that dies is not replaced, and the requests it held behind
+the one it died on go to the other workers. When no worker is left, the pool
+answers what is left itself and exits with status 1: those requests with
+`worker died and no spare was available`, the rest with `not attempted (all
+workers exhausted)`. Both answers say `checked: false` ([Verdicts](#verdicts)). For a long stream of untrusted
 candidates, give a generous `--spares`, and prefer `deadline_ms`, which stops a
 check without losing its worker, to `--timeout`. A request whose
 worker died is answered with an error, not retried. Requests of one statement
@@ -312,9 +401,9 @@ checked as a request, with a warning, as one with an unknown field is.
 
 | flag | default | meaning |
 |---|---|---|
-| `--jobs N` | 2 | workers |
-| `--spares N` | `max(2, jobs / 2)` | replacements for workers that die |
-| `--timeout S` | 60 | hard wall-clock limit per check, in seconds; the worker is replaced; 0 for none |
+| `--jobs N` | 2 | workers (one per request when a batch has fewer) |
+| `--spares N` | `max(2, workers / 2)` | replacements for workers that die |
+| `--timeout S` | 60 | hard wall-clock limit per check, in seconds, however many threads its code runs on; the worker is replaced; 0 for none |
 | `--deadline-ms N` | none | default `deadline_ms`; the worker stops the check and goes on |
 | `--heartbeats N` | 200000 | elaboration budget per command, and the kernel's per declaration, as `maxHeartbeats`; 0 for none |
 | `--mem-mb N` | none | address-space limit per worker, which the stack of each of its task threads counts against (1 GB each, `LEAN_STACK_SIZE_KB` to change); not enforced on macOS |
@@ -329,14 +418,38 @@ or runs past `--timeout`, ends the run, and the requests after it get no verdict
 ## Deadlines and cancellation
 
 A deadline or a cancellation stops a check at its next interruption point, the
-places where Lean already checks for heartbeats, usually within milliseconds. The
+places where Lean already checks for heartbeats, usually within milliseconds. A
+worker reads the clock at one interruption point in 64, so a deadline is seen up
+to 64 of them late: for 99% of the 10,000 Mathlib proofs of the benchmark, 64
+interruption points take less than 9 ms, but code that reaches one only now and
+then, such as a loop that sleeps 20 ms between `Core.checkSystem` calls, can run
+up to 64 of its rounds, here about 1.5 s, past its deadline. A kernel check
+stopped deep in a recursion then unwinds it, one frame at a time, which can
+take as long as the recursion did, seconds for the deepest recursion the
+kernel's stack allows; the resident checker replaces a worker that is still
+unwinding when `--cancel-grace-ms` runs out. The
 worker answers with `timeout: true` or `canceled: true` and keeps its prepared
 statements and caches. So does a check that the checker makes wait for a task
 the check started, to read the task's messages, as `#guard_msgs` waits for the
 tasks of the command it runs: it stops at its deadline though the task has not
 ended, and the task runs on, in a whole file's worker on a thread of its own,
 until it ends or the worker does, alongside the files the worker checks next,
-whose time it can take. A check that never reaches an interruption point, such
+whose time it can take. A check stopped in the kernel leaves the caches of what
+the kernel reduced, which take about two thirds as long to free as they took to
+fill, seconds after a long reduction: the worker frees them once it has
+answered, before it begins its next request (as does `--mode inline`; in
+`--mode fork` the request's process ends without freeing them). So it does
+with the rest of the caches of a kernel check that ended shortly before the
+deadline or a cancellation: while either can come, a kernel check frees its
+caches a piece at a time, and stops when one comes. The resident checker's
+supervisor sends its worker the next request, and starts that request's
+`--timeout-ms`, once the worker has freed them, whatever stopped the check,
+including a cancellation token that the candidate's code gave the kernel, and
+replaces a worker that has not freed them within `--timeout-ms` plus
+`--cancel-grace-ms` of the next request, with its prepared statements. At the
+end of its input it exits without waiting for the free, and a request that it
+refuses itself, such as one with an unknown `op`, is answered without waiting.
+A check that never reaches an interruption point, such
 as native code in a loop, or that waits where there is none, as `IO.wait` does,
 is stopped by `--timeout`, which replaces the worker. A cancellation signal stops
 whatever its worker runs when it lands, and a worker begins its next request as
@@ -363,9 +476,18 @@ resident checker's. Whole files (`--files`, which `leaner check` uses for
 `.lean` files) run in multi-threaded workers instead, their tasks alongside their
 code on one thread per hardware thread, as `lean` gives a file
 (`LEAN_NUM_THREADS` sets another number; `lean` does not read it), and libuv's
-loop on its own thread, as in `lean`, unless `--strict` is given. What a file
-leaves running on the loop, such as a timer, a socket or a signal watcher, stays
-with the worker for the files it checks next, as its tasks do. A signal watcher
+loop on its own thread, as in `lean`, unless `--strict` is given. A pool's
+worker, whole files' included, whose file or request leaves a task queued or
+running, or something on the loop, such as a timer, a socket or a signal
+watcher, ends once it has answered, and what it left with it, as `lean` ends
+them with the file's process: a spare takes the worker's place without counting
+against `--spares`. With `--spares 0`, or once workers that crashed or ran past
+`--timeout` have used the spares up, they stay with the worker for the files
+it checks next, as they do with the resident checker's worker with
+`--mt-worker`, with the inline checker and with the tactic server: what they
+write after the next file, request or step has begun, the libraries' references
+and Lean's registries included, that one finds. `--strict` refuses a
+file's, a candidate's or a tactic's code that starts them. A signal watcher
 takes its signal over while it watches, and one for
 `SIGUSR1`, `SIGALRM` or `SIGXCPU`, the signals by which a worker is canceled and
 held to `--timeout`, keeps them from stopping the check; the worker takes them
@@ -404,30 +526,62 @@ lean --turbo --mode tactic --imports Mathlib
 
 `init` opens a proof state from a trusted declaration and `preamble`; `apply`
 and `apply_many` apply candidate tactics to a state and return new states, which
-are immutable, so a search can come back to any of them. A state's answer has
+are immutable, so a search can come back to any of them. A state also keeps what
+its preamble and the steps that led to it left in the libraries' references and
+Lean's registries and public references, and a step on it begins with that, as
+`lean` checks those steps as one proof, whatever steps on other states left
+there. A state's answer has
 `goals`, `n_goals` and `done`, and once no goals are left, `proved`: the finished
 term passed the kernel and its axioms satisfy the policy. Count `proved`, not
 `done`: `sorry` closes every goal. Without `--strict` a proof by `sorry` is
-reported as `proved` with `used_sorry: true`, as Lean compiles it with a warning;
-under `--strict` the step is refused.
+reported as `proved` with `used_sorry: true`, as Lean compiles it with a warning,
+and a proof that rests on an axiom it declared itself (a step's `run_tac` can
+declare one with the goal as its type) as `proved` with `declared_axiom: true`,
+as Lean accepts it: refuse both for tactics you did not write. Under `--strict`
+the step is refused.
 
-A step may carry its own `heartbeats` and `timeout_ms`. A step past its timeout
+A step may carry its own `heartbeats` and `timeout_ms`: `heartbeats` 0, as
+absent, keeps the server's `--heartbeats`, and `timeout_ms` 0 gives the step no
+deadline. A step past its timeout
 is stopped where Lean looks for an interruption, as is the kernel's check of a
-proof the step finished, and answered with an error. A step that does not stop
+proof the step finished, and answered with an error. The caches of a kernel
+check stopped so, and the rest of those of a kernel check that ended shortly
+before the timeout, are freed once the step is answered, as in the pool, and in
+a lane of `apply_many`, before the answer, once the lane's watchdog is disarmed;
+with `--isolate-tactics`, the step's child ends without freeing them.
+A step that does not stop
 within a second of its timeout, in code that never looks (with Mathlib, `omega`
 and `aesop` run such loops on some goals, which Lean too runs for minutes
-whatever their heartbeats), ends the server with exit status 124. The server
+whatever their heartbeats), ends the server with exit status 124. A kernel
+check stopped deep in a recursion unwinds it before the step ends, as in the
+pool, so that second runs from the end of any kernel call of the server, in any
+lane, up to 30 s past the timeout; a kernel call that nothing stops, such as
+`Lean.Kernel.isDefEq`, which takes no cancellation token, holds the step the
+same way. The server
 first answers the request with an error that says so and `"exit": 124`, and
 writes the reason to standard error; its states are lost, and the Python client
 restarts it. A step that throws an exception that no Lean code catches, one that
 would end `lean`, ends the server at once, with exit status 70.
 `--isolate-tactics` runs each candidate in a forked process, so that a crash, or
 a step that does not stop, costs the candidate and not the server's states.
-`--tactic-lanes N` (up to 4) runs the candidates of `apply_many` concurrently;
-more than one lane cannot be combined with `--isolate-tactics`. `drop` releases
-a state and `reset` all of them, with what the server keeps for them, such as
-the memos that setting `synthInstance.sharedScope` turns on; state ids are never
-reused. `stats` reports the server's counters.
+`--tactic-lanes N` (up to 4) runs the candidates of `apply_many` concurrently,
+but one after another, as with one lane, where code they run could change what
+the whole process shares: when a candidate uses metaprogramming (`macro`,
+`syntax`, `elab`, `notation`, `#eval`, `run_tac`, `run_cmd`, `run_elab`,
+`by_elab`, `simproc`, `initialize`, `unsafe`, `implemented_by`, `extern` and the
+like), or when the state's preamble, its statement or a step that led to it did,
+or set `debug.*`, `Elab.async`, `autoImplicit` or `relaxedAutoImplicit` to
+anything but `false` (neither the pool nor the tactic server takes `--auto-implicit`).
+A batch in which a candidate changed what the libraries' references or Lean's
+registries and public references hold, through an imported tactic that none of
+these shows, runs again one candidate after another: the candidates beside it
+share those references while they run. A value that a candidate writes there
+and puts back before its step ends goes unseen, though a candidate beside it
+may have read it.
+More than one lane cannot be combined with `--isolate-tactics`. `drop` releases
+a state; `reset` releases all of them and what the server keeps for them, such
+as the memos that setting `synthInstance.sharedScope` turns on. State ids are
+never reused. `stats` reports the server's counters.
 
 ## Other modes
 

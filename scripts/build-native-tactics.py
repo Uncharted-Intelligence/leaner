@@ -50,6 +50,20 @@ def digest(path):
     return result.hexdigest()
 
 
+def build_digest(lean):
+    """A digest of the Lean build that `lean` belongs to: `lean` itself, a launcher that is the same in every Leaner
+    build of a release, and the runtime and core libraries beside it (`lib/lean`), whose code a module's generated C
+    copies where it specializes it. A digest of `lean` alone let an overlay made by one build be compiled into a
+    native bundle by another (B618)."""
+    lean = Path(lean).resolve()
+    lib = lean.parent.parent / 'lib' / 'lean'
+    result = hashlib.sha256(f'lean {digest(lean)}\n'.encode())
+    for path in sorted(lib.iterdir()) if lib.is_dir() else []:
+        if path.name.startswith(('libleanshared', 'libInit_shared')) and path.suffix in ('.dylib', '.so'):
+            result.update(f'{path.name} {digest(path)}\n'.encode())
+    return result.hexdigest()
+
+
 def generated_module(path):
     with path.open() as stream:
         head = [stream.readline() for _ in range(3)]
@@ -67,10 +81,11 @@ def read_overlay(directory, lean, search_path):
     """Bind generated C to the artifacts selected by Lean's package-root lookup."""
     manifest_path = directory / 'native.json'
     manifest = json.loads(manifest_path.read_text())
-    if manifest.get('format') != 'leaner-native-overlay/v1':
-        raise ValueError('unsupported native overlay format')
-    if manifest.get('lean_sha256') != digest(lean):
-        raise ValueError('overlay compiler differs from the native bundle compiler')
+    if manifest.get('format') != 'leaner-native-overlay/v2':
+        raise ValueError('unsupported native overlay format (v2 records the Lean build that made it): build the '
+                         'overlay again')
+    if manifest.get('lean_build_sha256') != build_digest(lean):
+        raise ValueError('overlay compiler differs from the native bundle compiler: another Lean build made it')
     pins = {str(manifest_path): digest(manifest_path), str(lean): digest(lean)}
     sources = {}
     for name, record in manifest['modules'].items():

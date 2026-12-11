@@ -5,6 +5,7 @@ Released under Apache 2.0 license as described in the file LICENSE.
 Author: Leonardo de Moura
 Modified by Uncharted Intelligence for Leaner (see NOTICE).
 */
+#include <atomic>
 #include <limits>
 #include "runtime/thread.h"
 #include "runtime/interrupt.h"
@@ -115,15 +116,59 @@ static bool cancel_tk_is_set(lean_object * tk) {
 
 extern "C" uint8_t lean_turbo_interrupted_raw(void);
 
+// Leaner: whether `check_interrupted` threw on this thread since `lean_turbo_clear_interrupt_thrown`. The kernel's
+// type checker reads it while an exception unwinds it, to tell an interruption from a kernel error (B399).
+LEAN_THREAD_VALUE(bool, g_interrupt_thrown, false);
+
+extern "C" LEAN_EXPORT uint8_t lean_turbo_interrupt_thrown(void) { return g_interrupt_thrown ? 1 : 0; }
+
+extern "C" LEAN_EXPORT void lean_turbo_clear_interrupt_thrown(void) { g_interrupt_thrown = false; }
+
+// Leaner: how many kernel calls from Lean run in this process, each from its start until the exception that ends it,
+// if any, has unwound it (`scope_kernel_call` in `catch_kernel_exceptions`). A check stopped deep in a recursion unwinds
+// it one C++ frame at a time, which can take as long as the recursion did; the tactic server's watchdog waits for that
+// rather than end the server (B412).
+static std::atomic<size_t> g_kernel_calls(0);
+
+extern "C" LEAN_EXPORT void lean_turbo_kernel_call_begin(void) { g_kernel_calls.fetch_add(1, std::memory_order_relaxed); }
+
+extern "C" LEAN_EXPORT void lean_turbo_kernel_call_end(void) { g_kernel_calls.fetch_sub(1, std::memory_order_relaxed); }
+
+extern "C" LEAN_EXPORT uint8_t lean_turbo_kernel_busy(void) {
+    return g_kernel_calls.load(std::memory_order_relaxed) != 0 ? 1 : 0;
+}
+
+extern "C" uint8_t lean_turbo_held(void);
+extern "C" uint8_t lean_turbo_armed(void);
+extern "C" uint8_t lean_turbo_cancel_requested(void);
+extern "C" uint8_t lean_turbo_deadline_passed(void);
+
+// Leaner: whether something can stop the check running on this thread: its cancellation token, or, in a worker that
+// takes them (`lean_turbo_armed`), a cancellation signal or the worker's wall-clock deadline (B403, B403b).
+extern "C" LEAN_EXPORT uint8_t lean_turbo_stop_possible(void) {
+    return g_cancel_tk != nullptr || lean_turbo_armed() ? 1 : 0;
+}
+
+// Leaner: whether `check_interrupted` would throw now, reading the clock rather than on one call in 64. The kernel's
+// type checker asks it while it frees its caches, which have no interruption point (B403).
+extern "C" LEAN_EXPORT uint8_t lean_turbo_stop_requested(void) {
+    if (!lean_turbo_held() && (lean_turbo_cancel_requested() || lean_turbo_deadline_passed()))
+        return 1;
+    return g_cancel_tk && cancel_tk_is_set(g_cancel_tk) ? 1 : 0;
+}
+
 void check_interrupted() {
     // A worker's cancellation signal or wall-clock deadline (`runtime/turbo.c`).
-    if (lean_turbo_interrupted_raw() != 0 && !std::uncaught_exceptions())
+    if (lean_turbo_interrupted_raw() != 0 && !std::uncaught_exceptions()) {
+        g_interrupt_thrown = true;
         throw interrupted();
+    }
     if (g_cancel_tk) {
         // `g_cancel_tk` is owned by the enclosing `scope_cancel_tk`, so it stays alive for the
         // duration of this call without an explicit `inc_ref`.
         if (cancel_tk_is_set(g_cancel_tk) &&
             !std::uncaught_exceptions()) {
+            g_interrupt_thrown = true;
             throw interrupted();
         }
     }
