@@ -118,6 +118,7 @@
     "compiler/tests/elab/sharedSupportRefresh.lean",
     "compiler/tests/elab/sharedTerms.lean",
     "compiler/tests/elab/simpFailedRewriteMemo.lean",
+    "compiler/tests/elab/rewriteMemoCacheReset.lean",
     "compiler/tests/elab/simpLambdaTelescope.lean",
     "compiler/tests/elab/simpMemo.lean",
     "compiler/tests/elab/solveByElimCacheEffects.lean",

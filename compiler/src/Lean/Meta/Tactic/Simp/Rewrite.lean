@@ -242,8 +242,10 @@ private def rewriteSetting (thm : SimpTheorem) (numExtraArgs : Nat) : SimpM Rewr
 
 /-- What applying `thm` to `e` came to before, if everything the attempt read is still the same object. Checking
 that takes a step for each object the attempt read, at most twice the heartbeats it took (`rememberRewrite`). -/
-private def rememberedRewrite? (e : Expr) (thm : SimpTheorem) (setting : RewriteSetting) :
+private def rememberedRewrite? (e : Expr) (thm : SimpTheorem) (setting : RewriteSetting) (clean : Bool) :
     SimpM (Option RememberedRewrite) := do
+  -- Only where Meta's caches are clean (`cachesClean`, B732).
+  unless clean do return none
   let ctx ← readThe Meta.Context
   let some memo ← rewriteMemoFind e thm.proof ctx.configKey (hash setting) ctx.localInstances (← getEnv) (← getOptions)
     | return none
@@ -261,18 +263,22 @@ and declarations as it took heartbeats, so that the work done uncharged stays wi
 charged. An attempt is remembered if it asked no discharger and left the environment as it was (`unchanged`). It
 then read the term, the lemma, the local instances, what these depend on, and `setting`, and a result is built from
 these alone. Nothing is kept if one of them holds a metavariable without an assignment, which could be assigned
-later. -/
+later. The attempt also read Lean's caches, which can hold an answer found under other settings until they are emptied,
+as `classical` empties them: it is remembered only where they were clean when it started (`clean`) and Meta's caches,
+`cache` after it, still are (`cachesCleanIn`, B732). -/
 private def rememberRewrite (e proof : Expr) (setting : RewriteSetting) (config : UInt64)
     (insts : LocalInstances) (lctx : LocalContext) (mctx : MetavarContext) (env : Environment) (opts : Options)
-    (discharges : Nat) (unchanged : Bool) (result? : Option Result) (start : Nat) : BaseIO Unit := do
+    (discharges : Nat) (clean unchanged : Bool) (cache : Meta.Cache) (result? : Option Result) (start : Nat) :
+    BaseIO Unit := do
   let done ← IO.getNumHeartbeats
   let work := done - start
   let fuel := 2 * work
-  if work >= rewriteMemoMinWork && unchanged && discharges == (← dischargeCallsRef.get) &&
+  if work >= rewriteMemoMinWork && clean && unchanged && discharges == (← dischargeCallsRef.get) &&
       insts.size + 2 <= fuel then
-    if let some reads := readsWithin? lctx mctx (#[e, proof] ++ insts.map (·.fvar)) fuel then
-      discard <| rewriteMemoStore e proof config (hash setting) insts env opts
-        { setting, reads, result?, work := work - 1 }
+    if ← cachesCleanIn env opts cache then
+      if let some reads := readsWithin? lctx mctx (#[e, proof] ++ insts.map (·.fvar)) fuel then
+        discard <| rewriteMemoStore e proof config (hash setting) insts env opts
+          { setting, reads, result?, work := work - 1 }
   IO.setNumHeartbeats done
 
 /-- The environment, taken out of the core state here. Read with `getEnv`, it is taken out only where it is used, which
@@ -286,8 +292,11 @@ the lookup; after an attempt, `rememberRewrite` sets it to where the attempt lef
 object is returned. Nothing the attempt changes is held across it but the environment (`environmentNow`). -/
 private def tryTheoremRemembering (e : Expr) (thm : SimpTheorem) (numExtraArgs : Nat) : SimpM (Option Result) := do
   let start ← IO.getNumHeartbeats
+  -- An attempt read Lean's caches, which can hold an answer found under other settings until they are emptied, as
+  -- `classical` empties them: it is found again, and remembered, only while Meta's caches are clean (`cachesClean`, B732).
+  let clean ← cachesClean
   let setting ← rewriteSetting thm numExtraArgs
-  let memo? ← rememberedRewrite? e thm setting
+  let memo? ← rememberedRewrite? e thm setting clean
   -- An attempt that applies the lemma records its use, and nothing else outside its result; `memo.work` counts it.
   if let some memo := memo? then
     if memo.result?.isSome then recordSimpTheorem thm.origin
@@ -303,7 +312,7 @@ private def tryTheoremRemembering (e : Expr) (thm : SimpTheorem) (numExtraArgs :
   let r ← tryTheoremWithExtraArgsCore e thm numExtraArgs
   let ctx ← readThe Meta.Context
   rememberRewrite e thm.proof setting ctx.configKey ctx.localInstances ctx.lctx (← getMCtx) env (← getOptions)
-    discharges (sameEnvironment env (← getEnv)) r start
+    discharges clean (sameEnvironment env (← getEnv)) (← getThe Meta.State).cache r start
   return r
 
 def tryTheoremWithExtraArgs? (e : Expr) (thm : SimpTheorem) (numExtraArgs : Nat) : SimpM (Option Result) := do
