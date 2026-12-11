@@ -2592,6 +2592,11 @@ def DefEqFailureKey.note (key : DefEqFailureKey) (t s : Expr) (numPostponed work
   discard <| defEqFailureStore t s key.config key.extra key.mctx key.lctx key.insts key.env key.opts onRepeat
     work.toUInt64
 
+/-- How many instance problems the process has posed (`synthInstanceCoreAux?` counts each, the hits of Lean's run
+cache included). A comparison during which the count moved may have read an answer that a search of the run found
+under other settings (B687): it is not shared (B706), and its failure is not remembered (B719, B723). -/
+builtin_initialize instanceProblemsPosedRef : IO.Ref Nat ← IO.mkRef 0
+
 /-- A bit of `Context.defEqFailureExtra` that tells the failures of top-level unifications (`isExprDefEq`) from those of
 the checks inside them (`isExprDefEqAuxImpl`), which keep what a different computation took. -/
 @[inline] private def topLevelDefEqFailureBit : UInt64 := (1 : UInt64) <<< 63
@@ -2608,13 +2613,16 @@ millions of these. A remembered failure is charged what it took. Inline, so that
 in the state it restored, without charging for it: in `BaseIO`, so that nothing is allocated after the counter is
 restored. A repeat is charged one heartbeat less than the failure took, for the result of its `checkSystem`, which
 takes the place of the check's own result. The options of a trace or of diagnostics, which repeats would not report
-to, are never remembered. With `onRepeat`, the table takes it only when it is seen again. -/
-private def noteTopLevelDefEqFailure (t s : Expr) (start : Nat) (config extra : UInt64) (mctx : MetavarContext)
+to, are never remembered. With `onRepeat`, the table takes it only when it is seen again. A unification during which
+an instance problem was posed (`instanceProblemsPosedRef` moved from `posed`) read Lean's run cache, which the state
+does not hold: a backtracking tactic restores the state and keeps the cache, which `MetaM`'s `modifyEnv` empties
+(`classical` inside `first`). Its failure is not remembered (B723). -/
+private def noteTopLevelDefEqFailure (t s : Expr) (start posed : Nat) (config extra : UInt64) (mctx : MetavarContext)
     (lctx : LocalContext) (insts : LocalInstances) (env : Environment) (opts : Options) (diag : Bool) :
     BaseIO Unit := do
   let noted ← IO.getNumHeartbeats
   let work := noted - start
-  if work >= 64 && !opts.hasTrace && !diag then
+  if work >= 64 && !opts.hasTrace && !diag && posed == (← instanceProblemsPosedRef.get) then
     discard <| defEqFailureStore t s config extra mctx lctx insts env opts (onRepeat := true) (work - 1).toUInt64
   IO.setNumHeartbeats noted
 
@@ -2623,6 +2631,9 @@ is what it returns in a checked run too: the note, which allocates nothing after
 nothing at all. -/
 private def isExprDefEqCore (t s : Expr) (checked : Bool) : MetaM Bool := do
   let start ← IO.getNumHeartbeats
+  -- Not charged: Lean has no such count.
+  let posed ← if checked then instanceProblemsPosedRef.get else pure 0
+  if checked then IO.setNumHeartbeats start
   let result ← withReader (fun ctx => { ctx with defEqCtx? := some { lhs := t, rhs := s, lctx := ctx.lctx, localInstances := ctx.localInstances } }) do
     /-
     The following `resetDefEqPermCaches` is a workaround. Without it the test suite fails, and we probably cannot compile complex libraries such as Mathlib.
@@ -2649,8 +2660,8 @@ private def isExprDefEqCore (t s : Expr) (checked : Bool) : MetaM Bool := do
     -- A failure restores the state of `checkpointDefEq`, the state the search started from.
     let ctx ← read
     if ctx.keepsDefEqFailures then
-      noteTopLevelDefEqFailure t s start ctx.configKey (ctx.defEqFailureExtra ||| topLevelDefEqFailureBit) (← getMCtx)
-        ctx.lctx ctx.localInstances (← getEnv) (← getOptions) (← readThe Core.Context).diag
+      noteTopLevelDefEqFailure t s start posed ctx.configKey (ctx.defEqFailureExtra ||| topLevelDefEqFailureBit)
+        (← getMCtx) ctx.lctx ctx.localInstances (← getEnv) (← getOptions) (← readThe Core.Context).diag
   return result
 
 /-- See `isDefEq`. -/
