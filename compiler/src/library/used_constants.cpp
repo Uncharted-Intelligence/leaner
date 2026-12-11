@@ -905,10 +905,17 @@ struct meta_map_seen {
     size_t m_tag = meta_map_empty;
 };
 
-struct meta_cache_state {
+/* The settings numbered for an environment and options, which are held, so that their addresses name them. */
+struct meta_settings_seen {
     lean_object * m_env = nullptr;
     lean_object * m_opts = nullptr;
     size_t m_settings = 0;
+};
+static unsigned const meta_settings_kept = 4;
+
+struct meta_cache_state {
+    meta_settings_seen m_settings[meta_settings_kept];
+    unsigned m_settings_next = 0;
     meta_map_seen m_maps[meta_cache_maps];
     std::vector<meta_map_seen> m_kept;
     unsigned m_victim = 0;
@@ -1026,23 +1033,26 @@ extern "C" LEAN_EXPORT uint8_t lean_turbo_meta_cache_clean(b_obj_arg cache, size
     return clean;
 }
 
-/* The number of the settings in place that the thread keeps with `env` and `opts`, and 0 where it keeps none. */
+/* The number of the settings in place that the thread keeps with `env` and `opts`, and 0 where it keeps none. Runs
+   alternate between a few of them, such as a command's and those of the realizations it asks for. */
 extern "C" LEAN_EXPORT size_t lean_turbo_meta_cache_settings(b_obj_arg env, b_obj_arg opts) {
     meta_cache_state const & s = get_meta_cache_state();
-    return (s.m_env == env && s.m_opts == opts) ? s.m_settings : 0;
+    for (unsigned k = 0; k < meta_settings_kept; k++)
+        if (s.m_settings[k].m_env == env && s.m_settings[k].m_opts == opts) return s.m_settings[k].m_settings;
+    return 0;
 }
 
-/* Keeps `settings` as the number of the settings in place with `env` and `opts`, which are held, so that their
-   addresses name them. */
+/* Keeps `settings` as the number of the settings in place with `env` and `opts`, in place of the oldest kept. */
 extern "C" LEAN_EXPORT obj_res lean_turbo_meta_cache_settings_saw(b_obj_arg env, b_obj_arg opts, size_t settings) {
     meta_cache_state & s = get_meta_cache_state();
+    meta_settings_seen & e = s.m_settings[s.m_settings_next++ % meta_settings_kept];
     lean_inc(env);
     lean_inc(opts);
-    if (s.m_env) lean_dec(s.m_env);
-    if (s.m_opts) lean_dec(s.m_opts);
-    s.m_env = env;
-    s.m_opts = opts;
-    s.m_settings = settings;
+    if (e.m_env) lean_dec(e.m_env);
+    if (e.m_opts) lean_dec(e.m_opts);
+    e.m_env = env;
+    e.m_opts = opts;
+    e.m_settings = settings;
     return lean_box(0);
 }
 

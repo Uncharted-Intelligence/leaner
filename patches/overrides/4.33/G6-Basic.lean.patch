@@ -1,5 +1,5 @@
 diff --git a/src/Lean/Meta/Basic.lean b/src/Lean/Meta/Basic.lean
-index b974385..6822b63 100644
+index b974385..1a6dc16 100644
 --- a/src/Lean/Meta/Basic.lean
 +++ b/src/Lean/Meta/Basic.lean
 @@ -2,6 +2,7 @@
@@ -22,7 +22,7 @@ index b974385..6822b63 100644
  /-- Restore backtrackable parts of the state. -/
  def SavedState.restore (b : SavedState) : MetaM Unit := do
    b.core.restore
-@@ -680,6 +686,160 @@ def mkInfoCacheKey (expr : Expr) (nargs? : Option Nat) : MetaM InfoCacheKey :=
+@@ -680,6 +686,166 @@ def mkInfoCacheKey (expr : Expr) (nargs? : Option Nat) : MetaM InfoCacheKey :=
  @[inline] def resetSynthInstanceCache : MetaM Unit :=
    modifyCache fun c => {c with synthInstance := {}}
  
@@ -59,11 +59,17 @@ index b974385..6822b63 100644
 +builtin_initialize cacheGuardStatesRef : IO.Ref (Options → Environment → BaseIO (Array USize)) ←
 +  IO.mkRef fun _ _ => pure #[]
 +
-+/-- Options that change nothing Meta's caches keep: limits that end a computation with an exception, which no cache keeps,
-+and the options of output, of linters and of the memos themselves. -/
++/-- Options that change nothing Meta's caches keep: limits that end a computation with an exception, which no cache keeps;
++the options of output, of linters and of the memos themselves; and options that only elaboration around Meta reads,
++which elaboration sets around parts of a command (S136): a theorem's body is elaborated with
++`backward.privateInPublic` set (name resolution, as `SharedScope`'s keys note), a trusted header's `variable` commands
++with `checkVariableBinders`, binders with `autoImplicit` and `relaxedAutoImplicit`, and a tactic's new hypotheses are
++named under `tactic.hygienic`. -/
 +private def cacheIgnoresOption (n : Name) : Bool :=
 +  n == `maxHeartbeats || n == `maxRecDepth || n == `synthInstance.maxHeartbeats || n == `Elab.async ||
-+    n == `synthInstance.sharedScope || n == `synthInstance.stuckMemo || (`trace).isPrefixOf n ||
++    n == `synthInstance.sharedScope || n == `synthInstance.stuckMemo || n == `synthInstance.sharedDefEqWorkAdmission ||
++    n == `backward.privateInPublic || n == `backward.privateInPublic.warn || n == `checkVariableBinders ||
++    n == `autoImplicit || n == `relaxedAutoImplicit || n == `tactic.hygienic || (`trace).isPrefixOf n ||
 +    (`pp).isPrefixOf n || (`linter).isPrefixOf n || (`profiler).isPrefixOf n || (`diagnostics).isPrefixOf n
 +
 +/-- Settings that Meta's caches were written under: the watched states of an environment, which is held so that their
@@ -183,7 +189,7 @@ index b974385..6822b63 100644
  @[inline] def modifyDiag (f : Diagnostics → Diagnostics) : MetaM Unit := do
    if (← isDiagnosticsEnabled) then
      modify fun { mctx, cache, zetaDeltaFVarIds, postponed, diag } => { mctx, cache, zetaDeltaFVarIds, postponed, diag := f diag }
-@@ -2139,27 +2299,35 @@ def setInlineAttribute (declName : Name) (kind := Compiler.InlineAttributeKind.i
+@@ -2139,27 +2305,35 @@ def setInlineAttribute (declName : Name) (kind := Compiler.InlineAttributeKind.i
    | .ok env    => setEnv env
    | .error msg => throwError msg
  
@@ -235,7 +241,7 @@ index b974385..6822b63 100644
  
  /-- Given `e` of the form `fun (a_1 : A_1) ... (a_n : A_n) => t[a_1, ..., a_n]` and `p_1 : A_1, ... p_n : A_n`, return `t[p_1, ..., p_n]`.
     It uses `whnf` to reduce `e` if it is not a lambda -/
-@@ -2248,7 +2416,7 @@ def ppExprWithInfos (e : Expr) : MetaM FormatWithInfos := do
+@@ -2248,7 +2422,7 @@ def ppExprWithInfos (e : Expr) : MetaM FormatWithInfos := do
  /-- Pretty-print the given expression. -/
  def ppExpr (e : Expr) : MetaM Format := (·.fmt) <$> ppExprWithInfos e
  
@@ -244,7 +250,7 @@ index b974385..6822b63 100644
    let s ← saveState
    try x catch _ => s.restore; y ()
  
-@@ -2436,7 +2604,7 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
+@@ -2436,7 +2610,7 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
    are not sure whether `x` really succeeded or not.
  -/
  @[specialize] def checkpointDefEq (x : MetaM Bool) (mayPostpone : Bool := true) : MetaM Bool := do
@@ -253,7 +259,7 @@ index b974385..6822b63 100644
    /-
      It is not safe to use the `isDefEq` cache between different `isDefEq` calls.
      Reason: different configuration settings, and result depends on the state of the `MetavarContext`
-@@ -2470,9 +2638,132 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
+@@ -2470,9 +2644,132 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
  def isLevelDefEq (u v : Level) : MetaM Bool :=
    checkpointDefEq (mayPostpone := true) <| Meta.isLevelDefEqAux u v
  
@@ -389,7 +395,7 @@ index b974385..6822b63 100644
      /-
      The following `resetDefEqPermCaches` is a workaround. Without it the test suite fails, and we probably cannot compile complex libraries such as Mathlib.
      TODO: investigate why we need this reset.
-@@ -2494,6 +2785,28 @@ def isExprDefEq (t s : Expr) : MetaM Bool :=
+@@ -2494,6 +2791,28 @@ def isExprDefEq (t s : Expr) : MetaM Bool :=
      -/
      resetDefEqPermCaches
      checkpointDefEq (mayPostpone := true) <| Meta.isExprDefEqAux t s

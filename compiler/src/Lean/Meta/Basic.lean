@@ -749,11 +749,17 @@ where `Options.keepsCacheMemos`: the bootstrap compiler, which interprets this m
 builtin_initialize cacheGuardStatesRef : IO.Ref (Options → Environment → BaseIO (Array USize)) ←
   IO.mkRef fun _ _ => pure #[]
 
-/-- Options that change nothing Meta's caches keep: limits that end a computation with an exception, which no cache keeps,
-and the options of output, of linters and of the memos themselves. -/
+/-- Options that change nothing Meta's caches keep: limits that end a computation with an exception, which no cache keeps;
+the options of output, of linters and of the memos themselves; and options that only elaboration around Meta reads,
+which elaboration sets around parts of a command (S136): a theorem's body is elaborated with
+`backward.privateInPublic` set (name resolution, as `SharedScope`'s keys note), a trusted header's `variable` commands
+with `checkVariableBinders`, binders with `autoImplicit` and `relaxedAutoImplicit`, and a tactic's new hypotheses are
+named under `tactic.hygienic`. -/
 private def cacheIgnoresOption (n : Name) : Bool :=
   n == `maxHeartbeats || n == `maxRecDepth || n == `synthInstance.maxHeartbeats || n == `Elab.async ||
-    n == `synthInstance.sharedScope || n == `synthInstance.stuckMemo || (`trace).isPrefixOf n ||
+    n == `synthInstance.sharedScope || n == `synthInstance.stuckMemo || n == `synthInstance.sharedDefEqWorkAdmission ||
+    n == `backward.privateInPublic || n == `backward.privateInPublic.warn || n == `checkVariableBinders ||
+    n == `autoImplicit || n == `relaxedAutoImplicit || n == `tactic.hygienic || (`trace).isPrefixOf n ||
     (`pp).isPrefixOf n || (`linter).isPrefixOf n || (`profiler).isPrefixOf n || (`diagnostics).isPrefixOf n
 
 /-- Settings that Meta's caches were written under: the watched states of an environment, which is held so that their
