@@ -1842,8 +1842,13 @@ def sharedScopeStates? : MetaM (Option Nat) := do
 
 /-- Registers a scope for runs against `env` and returns the id to set as
 `synthInstance.sharedScope`. `guards` watch states beyond `sharedSynthInstanceGuards` that the
-registrant's runs may change, such as unification hints. The scope holds `env` until it is
-unregistered. -/
+registrant's runs may change, such as unification hints, and the reducibility settings of the module's own
+declarations (`reducibilityCoreExt`) wherever a shared problem can depend on them: the runs share problems
+about constants of `env` only, so where `env` holds declarations of the module, those settings must be
+watched. The checker registers the environment of the imports, which holds none, and watches them only where
+the run's instances or unification hints are the module's (B638); a scope registered for an environment with
+the module's definitions and without that guard shared a failure found before a metaprogram made one of them
+reducible (B725). The scope holds `env` until it is unregistered. -/
 def registerSharedSynthInstanceScope (env : Environment)
     (guards : Array (Environment → USize) := #[]) : IO Nat :=
   registerSharedScope env (sharedSynthInstanceGuards ++ guards)

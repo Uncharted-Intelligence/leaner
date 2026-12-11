@@ -1278,7 +1278,7 @@ index 830ee45..9bb2474 100644
  /--
  As with `getUnfoldableConst?` but return `none` instead of failing if the constant is not found.
 diff --git a/src/Lean/Meta/SynthInstance.lean b/src/Lean/Meta/SynthInstance.lean
-index 6a03f99..3473db7 100644
+index 6a03f99..519d3ca 100644
 --- a/src/Lean/Meta/SynthInstance.lean
 +++ b/src/Lean/Meta/SynthInstance.lean
 @@ -4,15 +4,22 @@ Released under Apache 2.0 license as described in the file LICENSE.
@@ -2396,7 +2396,7 @@ index 6a03f99..3473db7 100644
    let some abstResult := abstResult? | return none
    if abstResult.numMVars == 0 && abstResult.paramNames.isEmpty then
      /-
-@@ -937,29 +1748,713 @@ private def applyCachedAbstractResult? (type : Expr) (abstResult? : Option Abstr
+@@ -937,29 +1748,718 @@ private def applyCachedAbstractResult? (type : Expr) (abstResult? : Option Abstr
      the `check` at `applyAbstractResult?`.
      This is an optimization.
      -/
@@ -2510,8 +2510,13 @@ index 6a03f99..3473db7 100644
 +
 +/-- Registers a scope for runs against `env` and returns the id to set as
 +`synthInstance.sharedScope`. `guards` watch states beyond `sharedSynthInstanceGuards` that the
-+registrant's runs may change, such as unification hints. The scope holds `env` until it is
-+unregistered. -/
++registrant's runs may change, such as unification hints, and the reducibility settings of the module's own
++declarations (`reducibilityCoreExt`) wherever a shared problem can depend on them: the runs share problems
++about constants of `env` only, so where `env` holds declarations of the module, those settings must be
++watched. The checker registers the environment of the imports, which holds none, and watches them only where
++the run's instances or unification hints are the module's (B638); a scope registered for an environment with
++the module's definitions and without that guard shared a failure found before a metaprogram made one of them
++reducible (B725). The scope holds `env` until it is unregistered. -/
 +def registerSharedSynthInstanceScope (env : Environment)
 +    (guards : Array (Environment → USize) := #[]) : IO Nat :=
 +  registerSharedScope env (sharedSynthInstanceGuards ++ guards)
@@ -3126,7 +3131,7 @@ index 6a03f99..3473db7 100644
    let opts ← getOptions
    let maxResultSize := maxResultSize?.getD (synthInstance.maxSize.get opts)
    withTraceNode `Meta.synthInstance
-@@ -974,12 +2469,62 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
+@@ -974,12 +2474,62 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
      match (← get).cache.synthInstance.find? cacheKey with
      | some abstResult? =>
        trace[Meta.synthInstance.cache] "cached: {type}"
@@ -3191,7 +3196,7 @@ index 6a03f99..3473db7 100644
          match kind with
          | .noMVars =>
            /-
-@@ -1001,14 +2546,48 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
+@@ -1001,14 +2551,48 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
            **Note**: We should remove `preprocessOutParam` from the following line as soon as
            Mathlib refactors `OrderDual`.
            -/
@@ -3243,7 +3248,7 @@ index 6a03f99..3473db7 100644
  def synthInstance? (type : Expr) (maxResultSize? : Option Nat := none) : MetaM (Option Expr) := do profileitM Exception "typeclass inference" (← getOptions) (decl := type.getAppFn.constName?.getD .anonymous) do
    synthInstanceCore? type maxResultSize?
  
-@@ -1035,6 +2614,7 @@ def synthInstance (type : Expr) (maxResultSize? : Option Nat := none) : MetaM Ex
+@@ -1035,6 +2619,7 @@ def synthInstance (type : Expr) (maxResultSize? : Option Nat := none) : MetaM Ex
  set_option compiler.ignoreBorrowAnnotation true in
  @[export lean_synth_pending]
  private def synthPendingImp (mvarId : MVarId) : MetaM Bool := withIncRecDepth <| mvarId.withContext do
@@ -3251,7 +3256,7 @@ index 6a03f99..3473db7 100644
    let mvarDecl ← mvarId.getDecl
    match mvarDecl.kind with
    | .syntheticOpaque => return false
-@@ -1079,5 +2659,6 @@ builtin_initialize
+@@ -1079,5 +2664,6 @@ builtin_initialize
    registerTraceClass `Meta.synthInstance.unusedArgs
    registerTraceClass `Meta.synthInstance.newAnswer
    registerTraceClass `Meta.synthInstance.cache
