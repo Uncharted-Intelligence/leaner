@@ -1354,8 +1354,11 @@ local declaration it reads can spare it while none of them mentions a metavariab
 depends on the instantiated type and the depth, and on what else the search reads: the types of the
 type's metavariables (`stuckClosure?`), the instances, reducibility settings, classes and unification
 hints of the environment, which `open … in` changes for a part of a term and a metaprogram in `CoreM`, and the scope
-of a module (`sameInstanceStates`), and the options, the configuration and the `synthPending` depth. `rememberStuck` records such attempts with all of these, and this
-skips a repetition only where all of them are the same. Metavariable ids are only unique within a run,
+of a module (`sameInstanceStates`), and the options, the configuration and the `synthPending` depth, and Lean's caches,
+which can hold an answer found under other settings (B687) until they are emptied, as `open … in` empties them, and Lean
+then searches again (B728). `rememberStuck` records such attempts with all of these, where Meta's caches were clean
+(`Meta.cachesClean`) when the attempt started and when it ended, and this
+skips a repetition only where all of them are the same and the caches are clean. Metavariable ids are only unique within a run,
 but a stale entry with all of these the same describes an attempt that would be stuck as well. A skipped
 repetition also starts no deeper than the attempt, under the same recursion limit: one that starts deeper can
 reach `maxRecDepth` where the attempt did not, and Lean's search then fails, as when a `▸` nested deep in a term
@@ -1365,8 +1368,10 @@ repetition below the limit can (B331).
 
 Lean attempts the problem again, so a skip returns the heartbeats that the recorded attempt took, for
 the caller to charge: the memo saves time, not heartbeats. Looking up and recording are not charged. -/
-private def stuckUnchanged (instMVar : MVarId) (type : Expr) : TermElabM (Option Nat) := Meta.withoutHeartbeats do
+private def stuckUnchanged (instMVar : MVarId) (type : Expr) (clean : Bool) : TermElabM (Option Nat) :=
+    Meta.withoutHeartbeats do
   let some (opts, configKey, synthPendingDepth, univApprox) ← stuckMemoContext? | return none
+  unless clean do return none
   let some s := (← stuckInstancesRef.get).get? instMVar | return none
   let core ← readThe Core.Context
   unless s.depth == (← getMCtx).depth && s.configKey == configKey && s.synthPendingDepth == synthPendingDepth &&
@@ -1380,7 +1385,11 @@ private def stuckUnchanged (instMVar : MVarId) (type : Expr) : TermElabM (Option
   unless decls.size == s.decls.size && (decls.zip s.decls).all fun (a, b) => a.equal b do return none
   return some s.heartbeats
 
-private def rememberStuck (instMVar : MVarId) (type : Expr) (heartbeats : Nat) : TermElabM Unit := Meta.withoutHeartbeats do
+/-- Records a stuck attempt that took `heartbeats`, where Meta's caches were clean when it started (`clean`) and still
+are: then it read only what Lean finds again (B728). -/
+private def rememberStuck (instMVar : MVarId) (type : Expr) (heartbeats : Nat) (clean : Bool) : TermElabM Unit :=
+    Meta.withoutHeartbeats do
+  unless clean && (← Meta.cachesClean) do return
   let some (opts, configKey, synthPendingDepth, univApprox) ← stuckMemoContext? | return
   let some decls ← dependenciesWithoutMVars (← instMVar.getDecl) type | return
   let some closure ← stuckClosure? type | return
@@ -1411,7 +1420,9 @@ def synthesizeInstMVarCore (instMVar : MVarId) (maxResultSize? : Option Nat := n
   let instMVarDecl ← getMVarDecl instMVar
   let type := instMVarDecl.type
   let type ← instantiateMVars type
-  if let some heartbeats ← stuckUnchanged instMVar type then
+  -- Leaner: the stuck memo answers, and records, only while Meta's caches are clean (B728). Costs no heartbeats.
+  let clean ← Meta.cachesClean
+  if let some heartbeats ← stuckUnchanged instMVar type clean then
     -- Leaner: charged what the attempt it repeats took (`Lean.Turbo.charge`: a limit that only such charges
     -- overflow makes the checker elaborate the candidate again, without the memo).
     Lean.Turbo.charge heartbeats
@@ -1455,7 +1466,7 @@ def synthesizeInstMVarCore (instMVar : MVarId) (maxResultSize? : Option Nat := n
         throwError "failed to assign synthesized type class instance{indentExpr val}{extraErrorMsg}"
     return true
   | .undef =>
-    rememberStuck instMVar type ((← IO.getNumHeartbeats) - start)
+    rememberStuck instMVar type ((← IO.getNumHeartbeats) - start) clean
     return false -- we will try later
   | .none  =>
     if (← read).ignoreTCFailures then

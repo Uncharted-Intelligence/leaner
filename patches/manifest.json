@@ -156,6 +156,7 @@
     "compiler/tests/elab/stuckMemoKey.lean",
     "compiler/tests/elab/stuckMemoRestoredDecl.lean",
     "compiler/tests/elab/stuckMemoModuleReducibility.lean",
+    "compiler/tests/elab/stuckMemoCacheReset.lean",
     "compiler/tests/elab/synth1.lean.out.expected",
     "compiler/tests/elab/synthInstanceCandidates.lean",
     "compiler/tests/elab/synthInstanceEmptyGoals.lean",
