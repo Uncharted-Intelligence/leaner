@@ -2054,6 +2054,24 @@ private def cacheResult (cacheKey : SynthInstanceCacheKey) (kind : PreprocessKin
   let value := cacheValue kind abstResult? result?
   modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert cacheKey value }
 
+/-- For each state of the reducibility settings of the module's own declarations (`reducibilityCoreExt`), which
+`attribute [reducible] d` and a metaprogram's `setReducibilityStatus` change for a `d` of the module: a number, with an
+environment holding the state, so that no other state gets its address while it is held. Emptied when it holds 32, as
+`unscopedStatesRef`: states that lost their number get another. -/
+private builtin_initialize moduleReducibilityStatesRef : IO.Ref (Std.HashMap USize (Environment × Nat)) ← IO.mkRef {}
+
+/-- The number of the reducibility settings of the module's own declarations in `env` (`moduleReducibilityStatesRef`).
+A search for a problem that mentions such a declaration, or under local instances that do, unfolds it or not by them,
+and a metaprogram can change them in `CoreM` without emptying Meta's cache. A scope's guards watch them only where the
+module has instances or unification hints of its own (B638), which is enough for what it shares, whose problems
+mention only its environment's constants, and outside a registered scope they watch them not at all (B718). -/
+private def moduleReducibilityState (env : Environment) : BaseIO Nat := do
+  let addr := stateAddr (reducibilityCoreExt.getState (asyncMode := .local) env)
+  if let some (_, n) := (← moduleReducibilityStatesRef.get)[addr]? then return n
+  let n ← nextSharedScopeStateNumber
+  moduleReducibilityStatesRef.modify fun held => (if held.size ≥ 32 then {} else held).insert addr (env, n)
+  return n
+
 /--
 The number under which a run keeps what it remembers beyond Lean's own cache: that a subgoal of an
 exhausted search failed (`noInstanceKey`) and that a problem with metavariables failed or got stuck
@@ -2069,7 +2087,8 @@ settings, the options and the size limit apart, and nothing is remembered in the
 scope does not serve either (`sharedScope?`), where what unfolds has no key. What is remembered
 holds only under the local declarations it was made under (`memoDecls?`), and the instance states
 it was found in, which a metaprogram can change without emptying the cache: the number tells them
-apart too (`sharedScopeStates?`, B710). Outside a shared scope a run remembers nothing more.
+apart too (`sharedScopeStates?`, B710), and the reducibility settings of the module's own declarations
+(`moduleReducibilityState`, B718). Outside a shared scope a run remembers nothing more.
 -/
 private def memoContext? (maxResultSize : Nat) : MetaM (Option UInt64) := do
   let opts ← getOptions
@@ -2082,8 +2101,10 @@ private def memoContext? (maxResultSize : Nat) : MetaM (Option UInt64) := do
   let some states ← sharedScopeStates? | return none
   -- The options' number, not their address: what is keyed by it is then the same in every run of the same requests.
   let options := (← sharedCacheOptionsNumbered opts).2
-  let memo := mixHash ctx.configKey <| mixHash (hash maxResultSize) options.toUInt64
-  return some <| mixSharedScopeStates memo states (← getEnv).isExporting
+  let env ← getEnv
+  let reducibility ← withoutHeartbeatsIO (moduleReducibilityState env)
+  let memo := mixHash ctx.configKey <| mixHash (hash maxResultSize) <| mixHash (hash reducibility) options.toUInt64
+  return some <| mixSharedScopeStates memo states env.isExporting
 
 /--
 The local declarations that a search for the problem of the memo key `key` (`noInstanceKey`,

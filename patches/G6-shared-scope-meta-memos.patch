@@ -1265,7 +1265,7 @@ index 830ee45..9bb2474 100644
  /--
  As with `getUnfoldableConst?` but return `none` instead of failing if the constant is not found.
 diff --git a/src/Lean/Meta/SynthInstance.lean b/src/Lean/Meta/SynthInstance.lean
-index 6a03f99..89f6078 100644
+index 6a03f99..c862363 100644
 --- a/src/Lean/Meta/SynthInstance.lean
 +++ b/src/Lean/Meta/SynthInstance.lean
 @@ -4,15 +4,22 @@ Released under Apache 2.0 license as described in the file LICENSE.
@@ -2383,7 +2383,7 @@ index 6a03f99..89f6078 100644
    let some abstResult := abstResult? | return none
    if abstResult.numMVars == 0 && abstResult.paramNames.isEmpty then
      /-
-@@ -937,29 +1748,686 @@ private def applyCachedAbstractResult? (type : Expr) (abstResult? : Option Abstr
+@@ -937,29 +1748,707 @@ private def applyCachedAbstractResult? (type : Expr) (abstResult? : Option Abstr
      the `check` at `applyAbstractResult?`.
      This is an optimization.
      -/
@@ -2709,6 +2709,24 @@ index 6a03f99..89f6078 100644
 +  let value := cacheValue kind abstResult? result?
 +  modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert cacheKey value }
 +
++/-- For each state of the reducibility settings of the module's own declarations (`reducibilityCoreExt`), which
++`attribute [reducible] d` and a metaprogram's `setReducibilityStatus` change for a `d` of the module: a number, with an
++environment holding the state, so that no other state gets its address while it is held. Emptied when it holds 32, as
++`unscopedStatesRef`: states that lost their number get another. -/
++private builtin_initialize moduleReducibilityStatesRef : IO.Ref (Std.HashMap USize (Environment × Nat)) ← IO.mkRef {}
++
++/-- The number of the reducibility settings of the module's own declarations in `env` (`moduleReducibilityStatesRef`).
++A search for a problem that mentions such a declaration, or under local instances that do, unfolds it or not by them,
++and a metaprogram can change them in `CoreM` without emptying Meta's cache. A scope's guards watch them only where the
++module has instances or unification hints of its own (B638), which is enough for what it shares, whose problems
++mention only its environment's constants, and outside a registered scope they watch them not at all (B718). -/
++private def moduleReducibilityState (env : Environment) : BaseIO Nat := do
++  let addr := stateAddr (reducibilityCoreExt.getState (asyncMode := .local) env)
++  if let some (_, n) := (← moduleReducibilityStatesRef.get)[addr]? then return n
++  let n ← nextSharedScopeStateNumber
++  moduleReducibilityStatesRef.modify fun held => (if held.size ≥ 32 then {} else held).insert addr (env, n)
++  return n
++
 +/--
 +The number under which a run keeps what it remembers beyond Lean's own cache: that a subgoal of an
 +exhausted search failed (`noInstanceKey`) and that a problem with metavariables failed or got stuck
@@ -2724,7 +2742,8 @@ index 6a03f99..89f6078 100644
 +scope does not serve either (`sharedScope?`), where what unfolds has no key. What is remembered
 +holds only under the local declarations it was made under (`memoDecls?`), and the instance states
 +it was found in, which a metaprogram can change without emptying the cache: the number tells them
-+apart too (`sharedScopeStates?`, B710). Outside a shared scope a run remembers nothing more.
++apart too (`sharedScopeStates?`, B710), and the reducibility settings of the module's own declarations
++(`moduleReducibilityState`, B718). Outside a shared scope a run remembers nothing more.
 +-/
 +private def memoContext? (maxResultSize : Nat) : MetaM (Option UInt64) := do
 +  let opts ← getOptions
@@ -2737,8 +2756,10 @@ index 6a03f99..89f6078 100644
 +  let some states ← sharedScopeStates? | return none
 +  -- The options' number, not their address: what is keyed by it is then the same in every run of the same requests.
 +  let options := (← sharedCacheOptionsNumbered opts).2
-+  let memo := mixHash ctx.configKey <| mixHash (hash maxResultSize) options.toUInt64
-+  return some <| mixSharedScopeStates memo states (← getEnv).isExporting
++  let env ← getEnv
++  let reducibility ← withoutHeartbeatsIO (moduleReducibilityState env)
++  let memo := mixHash ctx.configKey <| mixHash (hash maxResultSize) <| mixHash (hash reducibility) options.toUInt64
++  return some <| mixSharedScopeStates memo states env.isExporting
 +
 +/--
 +The local declarations that a search for the problem of the memo key `key` (`noInstanceKey`,
@@ -3086,7 +3107,7 @@ index 6a03f99..89f6078 100644
    let opts ← getOptions
    let maxResultSize := maxResultSize?.getD (synthInstance.maxSize.get opts)
    withTraceNode `Meta.synthInstance
-@@ -974,12 +2442,62 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
+@@ -974,12 +2463,62 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
      match (← get).cache.synthInstance.find? cacheKey with
      | some abstResult? =>
        trace[Meta.synthInstance.cache] "cached: {type}"
@@ -3151,7 +3172,7 @@ index 6a03f99..89f6078 100644
          match kind with
          | .noMVars =>
            /-
-@@ -1001,14 +2519,48 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
+@@ -1001,14 +2540,48 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
            **Note**: We should remove `preprocessOutParam` from the following line as soon as
            Mathlib refactors `OrderDual`.
            -/
@@ -3203,7 +3224,7 @@ index 6a03f99..89f6078 100644
  def synthInstance? (type : Expr) (maxResultSize? : Option Nat := none) : MetaM (Option Expr) := do profileitM Exception "typeclass inference" (← getOptions) (decl := type.getAppFn.constName?.getD .anonymous) do
    synthInstanceCore? type maxResultSize?
  
-@@ -1035,6 +2587,7 @@ def synthInstance (type : Expr) (maxResultSize? : Option Nat := none) : MetaM Ex
+@@ -1035,6 +2608,7 @@ def synthInstance (type : Expr) (maxResultSize? : Option Nat := none) : MetaM Ex
  set_option compiler.ignoreBorrowAnnotation true in
  @[export lean_synth_pending]
  private def synthPendingImp (mvarId : MVarId) : MetaM Bool := withIncRecDepth <| mvarId.withContext do
@@ -3211,7 +3232,7 @@ index 6a03f99..89f6078 100644
    let mvarDecl ← mvarId.getDecl
    match mvarDecl.kind with
    | .syntheticOpaque => return false
-@@ -1079,5 +2632,6 @@ builtin_initialize
+@@ -1079,5 +2653,6 @@ builtin_initialize
    registerTraceClass `Meta.synthInstance.unusedArgs
    registerTraceClass `Meta.synthInstance.newAnswer
    registerTraceClass `Meta.synthInstance.cache
