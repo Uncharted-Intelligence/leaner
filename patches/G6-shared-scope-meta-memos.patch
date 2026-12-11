@@ -1265,7 +1265,7 @@ index 830ee45..9bb2474 100644
  /--
  As with `getUnfoldableConst?` but return `none` instead of failing if the constant is not found.
 diff --git a/src/Lean/Meta/SynthInstance.lean b/src/Lean/Meta/SynthInstance.lean
-index 6a03f99..b66a713 100644
+index 6a03f99..f95bbc2 100644
 --- a/src/Lean/Meta/SynthInstance.lean
 +++ b/src/Lean/Meta/SynthInstance.lean
 @@ -4,15 +4,22 @@ Released under Apache 2.0 license as described in the file LICENSE.
@@ -1514,11 +1514,11 @@ index 6a03f99..b66a713 100644
        trace[Meta.synthInstance.instances] result.map (·.val)
 -      return result
 +      return (className, result)
- 
--def mkGeneratorNode? (key mvar : Expr) : MetaM (Option GeneratorNode) := do
++
 +private def getInstancesCore (type : Expr) (instantiateUniverses : Bool) : MetaM (Array Instance) :=
 +  (·.2) <$> getInstancesWithClass type instantiateUniverses
-+
+ 
+-def mkGeneratorNode? (key mvar : Expr) : MetaM (Option GeneratorNode) := do
 +/-- Return global and local instances that may unify with `type`, with fresh universes. -/
 +def getInstances (type : Expr) : MetaM (Array Instance) :=
 +  getInstancesCore type true
@@ -2364,113 +2364,45 @@ index 6a03f99..b66a713 100644
  
  end SynthInstance
  
-@@ -925,11 +1730,82 @@ private def applyAbstractResult? (type : Expr) (abstResult? : Option AbstractMVa
+@@ -925,11 +1730,17 @@ private def applyAbstractResult? (type : Expr) (abstResult? : Option AbstractMVa
    check result
    return some result
  
-+/--
-+The local declarations that unifying `type`, which has no metavariable, with the type of its cached answer `result`,
-+which has none either, reads, in the order found: those of their free variables, and transitively of the types and
-+values of these, as `checkMayHaveSideEffects` follows them, each as its free variable, its type and its value
-+(`_noValue` for none). `none` when a metavariable, assigned or not, is reachable through them, or one of them is not
-+declared here. Under the declarations the answer was checked under, the unification assigns nothing and comes out as
-+it did (`applyCachedAbstractResult?`). Lean keys its cache by the local instances' free variables, under which the
-+declarations change: an assignment that the answer was checked under can have been undone since, as a backtracking
-+tactic keeps the cache, or made otherwise (B705), and a declaration can be replaced, as `delta … at h` and
-+`unfold … at h` do (`MVarId.replaceLocalDeclDefEq`, B712). Does not throw.
-+-/
-+private def answerDecls? (type result : Expr) : MetaM (Option (Array Expr)) := do
-+  let lctx ← getLCtx
-+  let mut s := collectFVars (collectFVars {} type) result
-+  let mut decls : Array Expr := #[]
-+  let mut i := 0
-+  while h : i < s.fvarIds.size do
-+    let fvarId := s.fvarIds[i]
-+    let some localDecl := lctx.find? fvarId | return none
-+    if localDecl.type.hasMVar then return none
-+    s := collectFVars s localDecl.type
-+    decls := (decls.push (mkFVar fvarId)).push localDecl.type
-+    if let some value := localDecl.value? then
-+      if value.hasMVar then return none
-+      s := collectFVars s value
-+      decls := decls.push value
-+    else
-+      decls := decls.push (mkConst `_noValue)
-+    i := i + 1
-+  return some decls
-+
-+/-- The key under which the run's cache keeps, beside its answer for `key`, the declarations the answer was checked
-+under (`answerDecls?`). -/
-+private def answerDeclsKey (key : SynthInstanceCacheKey) : SynthInstanceCacheKey :=
-+  { key with type := mkApp (mkConst `_answerDecls) key.type }
-+
-+/-- For the run's cache's answer `result` to `key`, of type `type`, checked under the declarations that unifying the
-+two reads now: keeps them beside it for later hits (`answerDecls?`), and tells whether there are such, which none
-+mentioning a metavariable makes. -/
-+private def rememberAnswerDecls (key : SynthInstanceCacheKey) (type result : Expr) : MetaM Bool := do
-+  let some decls ← answerDecls? type result | return false
-+  let value : AbstractMVarsResult := { paramNames := #[], mvars := decls, expr := mkConst `_answerDecls }
-+  modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert (answerDeclsKey key) (some value) }
-+  return true
-+
-+/-- Whether the declarations that unifying `type` with the type of the run's cache's answer `result` to `key` reads
-+now are those it was checked under, kept beside it (`rememberAnswerDecls`). -/
-+private def sameAnswerDecls (key : SynthInstanceCacheKey) (type result : Expr) : MetaM Bool := do
-+  let some (some stored) := (← get).cache.synthInstance.find? (answerDeclsKey key) | return false
-+  let some decls ← answerDecls? type result | return false
-+  unless decls.size == stored.mvars.size do return false
-+  for h : i in [0:decls.size] do
-+    unless decls[i].equal stored.mvars[i]! do return false
-+  return true
-+
-+/-- The `mvars` of the value under which the run's cache keeps an answer without free variables to a problem without
-+metavariables that has the problem's type itself (`answerOfItsType`): an empty array of its own, told apart by its
-+address from the arrays of all other values. -/
-+private builtin_initialize answerOfItsTypeMark : Array Expr ← pure (Array.mkEmpty 7)
-+
-+/-- Whether `result?`, an answer without free variables to a problem without metavariables of type `type`, has the
-+problem's type itself, as `inferType` gives it: then unifying the two, as Lean does at every hit of its cache
-+(`assignOutParams`), cannot fail, whatever changed since (B713). Not charged; Lean inferred the type just before
-+(`applyAbstractResult?`). -/
-+private def answerOfItsType (kind : PreprocessKind) (type : Expr) (result? : Option Expr) : MetaM Bool := do
-+  unless kind matches .noMVars do return false
-+  let some result := result? | return false
-+  if type.hasFVar || result.hasFVar then return false
-+  withoutHeartbeatsNoThrow do return (← inferType result) == type
++/-- The rest of Lean's check of a cached answer at a hit (`assignOutParams`), once the answer's type `resultType` is
++inferred: whether the problem's type unifies with it. -/
++private def unifyAnswerType (type resultType : Expr) : MetaM Bool :=
++  withDefault <| withAssignableSyntheticOpaque <| isDefEq type resultType
 +
  /--
  Auxiliary function for converting a cached `AbstractMVarsResult` returned by `SynthInstance.main` into an `Expr`.
  This function tries to avoid the potentially expensive `check` at `applyCachedAbstractResult?`.
  -/
 -private def applyCachedAbstractResult? (type : Expr) (abstResult? : Option AbstractMVarsResult) : MetaM (Option Expr) := do
-+private def applyCachedAbstractResult? (type : Expr) (kind : PreprocessKind) (abstResult? : Option AbstractMVarsResult)
-+    (checked : Expr → MetaM Bool) : MetaM (Option Expr) := do
++private def applyCachedAbstractResult? (type : Expr) (kind : PreprocessKind) (abstResult? : Option AbstractMVarsResult) :
++    MetaM (Option Expr) := do
    let some abstResult := abstResult? | return none
    if abstResult.numMVars == 0 && abstResult.paramNames.isEmpty then
      /-
-@@ -937,29 +1813,686 @@ private def applyCachedAbstractResult? (type : Expr) (abstResult? : Option Abstr
+@@ -937,29 +1748,680 @@ private def applyCachedAbstractResult? (type : Expr) (abstResult? : Option Abstr
      the `check` at `applyAbstractResult?`.
      This is an optimization.
      -/
-+    -- A problem without metavariables has nothing to assign, and its answer was checked against
-+    -- this same type when it was synthesized; inferring the answer's type again would cost more
-+    -- than the rest of the hit. Lean unifies them again, which a trace shows, so the check is
-+    -- skipped only while no trace is on (B264), and only where nothing it unifies can reach a
-+    -- metavariable, assigned or not, and the declarations it reads are those the answer was checked
-+    -- under (`checked`, `answerDecls?`; B688, B705, B712): the value of a `let` variable the type
-+    -- mentions can be a metavariable, which the unification assigns, an assignment that the answer was
-+    -- checked under can have been undone since, as a backtracking tactic keeps the cache, or made
-+    -- otherwise, and a declaration can be replaced under the same free variable. An answer without free
-+    -- variables is taken only where the cache keeps it as one of the problem's type itself
-+    -- (`answerOfItsType`, B713): a metaprogram can make a declaration irreducible in `CoreM`, which
-+    -- keeps the cache, and the unification then fails.
++    -- For a problem without metavariables, Lean infers the answer's type and unifies the problem's type with it
++    -- (`assignOutParams`). Where the inferred type is the problem's type itself, Lean's unification is true at once
++    -- (`isDefEqQuick`) and assigns nothing, so it is skipped while no trace is on (B264), which would show it. The
++    -- type is inferred at every hit, as Lean infers it, and every other answer is unified as Lean unifies it: an
++    -- answer can be taken under other local declarations than it was found under (a backtracking tactic keeps the
++    -- cache, and `delta … at h` replaces a declaration under the same free variable), another environment (a
++    -- metaprogram can make a declaration irreducible in `CoreM`, which keeps the cache) and other settings
++    -- (`zetaDelta`, `etaStruct`), under which the unification can fail or assign a metavariable (B688, B705, B712,
++    -- B713, B717).
 +    if kind matches .noMVars then
 +      unless (← getOptions).hasTrace do
-+        if !type.hasFVar && !abstResult.expr.hasFVar then
-+          if stateAddr abstResult.mvars == stateAddr answerOfItsTypeMark then return some abstResult.expr
-+        else
-+          if (← withoutHeartbeatsNoThrow (checked abstResult.expr)) then
-+            return some abstResult.expr
++        let resultType ← inferType abstResult.expr
++        if resultType == type then return some abstResult.expr
++        unless (← unifyAnswerType type resultType) do
++          return none
++        return some abstResult.expr
      unless (← assignOutParams type abstResult.expr) do
        return none
      return some abstResult.expr
@@ -2764,19 +2696,17 @@ index 6a03f99..b66a713 100644
 +  return none
 +
 +/-- What the cache keeps for a problem: the instantiated result when applying it again needs no
-+further checks (see `applyCachedAbstractResult?`), otherwise the abstracted one; with `ofItsType`
-+(`answerOfItsType`), marked as one of the problem's type itself. -/
-+private def cacheValue (kind : PreprocessKind) (abstResult? : Option AbstractMVarsResult) (result? : Option Expr)
-+    (ofItsType : Bool) : Option AbstractMVarsResult := do
++further checks (see `applyCachedAbstractResult?`), otherwise the abstracted one. -/
++private def cacheValue (kind : PreprocessKind) (abstResult? : Option AbstractMVarsResult) (result? : Option Expr) : Option AbstractMVarsResult := do
 +  let abstResult ← abstResult?
 +  if abstResult.numMVars == 0 && abstResult.paramNames.isEmpty && kind matches .noMVars | .mvarsNoOutputParams then
-+    return { expr := ← result?, paramNames := #[], mvars := if ofItsType then answerOfItsTypeMark else #[] }
++    return { expr := ← result?, paramNames := #[], mvars := #[] }
 +  return abstResult
 +
 +/-- Records the answer to a problem in the run's cache. (For a shareable problem, the caller stores it in the scope.) -/
 +private def cacheResult (cacheKey : SynthInstanceCacheKey) (kind : PreprocessKind) (abstResult? : Option AbstractMVarsResult)
-+    (result? : Option Expr) (ofItsType : Bool) : MetaM Unit := do
-+  let value := cacheValue kind abstResult? result? ofItsType
++    (result? : Option Expr) : MetaM Unit := do
++  let value := cacheValue kind abstResult? result?
 +  modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert cacheKey value }
 +
 +/--
@@ -3137,8 +3067,7 @@ index 6a03f99..b66a713 100644
 +    let rootCost := if outcome.rootCost.members.isEmpty then { members := #[cacheKey.type.hash.toNat, heartbeats] }
 +      else outcome.rootCost.addFirst (heartbeats - outcome.attributed)
 +    if let some slot := shared? then
-+      let ofItsType ← answerOfItsType kind cacheKey.type result?
-+      if depthFree then withoutHeartbeatsIO <| slot.store (cacheValue kind outcome.result? result? ofItsType) depthFree rootCost
++      if depthFree then withoutHeartbeatsIO <| slot.store (cacheValue kind outcome.result? result?) depthFree rootCost
 +    rememberFailedSubgoals outcome.failed outcome.costs outcome.shapes maxResultSize depthFree
 +    shareOutcomes outcome.reusable outcome.costs outcome.shapes maxResultSize
 +  rememberReads cacheKey outcome.rootReads?
@@ -3151,7 +3080,7 @@ index 6a03f99..b66a713 100644
    let opts ← getOptions
    let maxResultSize := maxResultSize?.getD (synthInstance.maxSize.get opts)
    withTraceNode `Meta.synthInstance
-@@ -974,12 +2507,63 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
+@@ -974,12 +2436,62 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
      match (← get).cache.synthInstance.find? cacheKey with
      | some abstResult? =>
        trace[Meta.synthInstance.cache] "cached: {type}"
@@ -3162,7 +3091,7 @@ index 6a03f99..b66a713 100644
 +        -- run did before (`answerContext?`).
 +        if nested && opts.natNeZero `synthInstance.sharedScope then
 +          unless (← cachedHistoryFree cacheKey maxResultSize) do SynthInstance.noteHistoryHit
-+      let result? ← applyCachedAbstractResult? type kind abstResult? (sameAnswerDecls cacheKey type)
++      let result? ← applyCachedAbstractResult? type kind abstResult?
        trace[Meta.synthInstance] "result {result?} (cached)"
        return result?
      | none =>
@@ -3182,8 +3111,7 @@ index 6a03f99..b66a713 100644
 +          Lean.Turbo.charge charged
 +          modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert cacheKey abstResult? }
 +          withoutHeartbeatsNoThrow do rememberContext cacheKey (← answerContext? maxResultSize)
-+          -- The answer was checked under the declarations its unification reads, which its key holds (`sharedDecls?`).
-+          let result? ← withoutHeartbeats (applyCachedAbstractResult? type kind abstResult? (rememberAnswerDecls cacheKey type))
++          let result? ← withoutHeartbeats (applyCachedAbstractResult? type kind abstResult?)
 +          trace[Meta.synthInstance] "result {result?} (shared)"
 +          return result?
        trace[Meta.synthInstance.cache] "new: {type}"
@@ -3217,7 +3145,7 @@ index 6a03f99..b66a713 100644
          match kind with
          | .noMVars =>
            /-
-@@ -1001,14 +2585,52 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
+@@ -1001,14 +2513,48 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
            **Note**: We should remove `preprocessOutParam` from the following line as soon as
            Mathlib refactors `OrderDual`.
            -/
@@ -3247,19 +3175,14 @@ index 6a03f99..b66a713 100644
        let result? ← applyAbstractResult? type abstResult?
 +      let heartbeats := (← IO.getNumHeartbeats) - start
        trace[Meta.synthInstance] "result {result?}"
--      cacheResult cacheKey kind abstResult? result?
 +      let depthFree := synthPendingCount == (← SynthInstance.synthPendingCountRef.get)
 +      -- A search that read an answer found under other settings, or logged a message, depends on what the run did
 +      -- before it (B687, B694).
 +      let historyFree ← withoutHeartbeatsNoThrow do
 +        return historyHits == (← SynthInstance.historyHits) && (← SynthInstance.quietSince messages)
-+      cacheResult cacheKey kind abstResult? result? (← answerOfItsType kind type result?)
+       cacheResult cacheKey kind abstResult? result?
 +      -- What the search keeps for later searches is not charged (`keepOutcome`).
 +      withoutHeartbeatsNoThrow do
-+        -- The declarations the answer was checked under, for later hits (`applyCachedAbstractResult?`, B712).
-+        if kind matches .noMVars then
-+          if let some result := result? then
-+            if type.hasFVar || result.hasFVar then discard <| rememberAnswerDecls cacheKey type result
 +        keepOutcome cacheKey kind outcome result? heartbeats shared? depthFree maxResultSize historyFree
 +        -- What accepting the answer read of nested searches counts too.
 +        let accepted ← SynthInstance.takeNestedReads
@@ -3274,7 +3197,7 @@ index 6a03f99..b66a713 100644
  def synthInstance? (type : Expr) (maxResultSize? : Option Nat := none) : MetaM (Option Expr) := do profileitM Exception "typeclass inference" (← getOptions) (decl := type.getAppFn.constName?.getD .anonymous) do
    synthInstanceCore? type maxResultSize?
  
-@@ -1035,6 +2657,7 @@ def synthInstance (type : Expr) (maxResultSize? : Option Nat := none) : MetaM Ex
+@@ -1035,6 +2581,7 @@ def synthInstance (type : Expr) (maxResultSize? : Option Nat := none) : MetaM Ex
  set_option compiler.ignoreBorrowAnnotation true in
  @[export lean_synth_pending]
  private def synthPendingImp (mvarId : MVarId) : MetaM Bool := withIncRecDepth <| mvarId.withContext do
@@ -3282,7 +3205,7 @@ index 6a03f99..b66a713 100644
    let mvarDecl ← mvarId.getDecl
    match mvarDecl.kind with
    | .syntheticOpaque => return false
-@@ -1079,5 +2702,6 @@ builtin_initialize
+@@ -1079,5 +2626,6 @@ builtin_initialize
    registerTraceClass `Meta.synthInstance.unusedArgs
    registerTraceClass `Meta.synthInstance.newAnswer
    registerTraceClass `Meta.synthInstance.cache
