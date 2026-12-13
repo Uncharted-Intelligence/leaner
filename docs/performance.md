@@ -343,18 +343,19 @@ any kind across different statements; it helps when many statements share one
 large header with other commands, and it means a cached header's own side
 effects do not run again.
 
-A trusted header's `variable` commands are checked once, after the header,
-where `lean` checks each when it is declared, with every variable before it:
-the statement elaborates them all and reports their errors, when one pass over
-their binders, a command's at a time, leaves nothing to settle between two
+A trusted header's `variable` commands are checked as `lean` checks each when
+it is declared, with every variable before it, but not where they are declared:
+after the header, or before a later command of the header other than `variable`
+and `section`, which may change what they are elaborated in (its options,
+namespaces, universes or variables). They are checked in one pass over their
+binders, a command's at a time, when it leaves nothing to settle between two
 commands (a postponed problem, or a metavariable in a variable's type), so that
-each command's check would see what the pass sees. Otherwise, and where a later
-command of the header other than `variable` and `section` may change what they
-are elaborated in (its options, namespaces, universes or variables), each is
-checked as `lean` checks it, in the state it was declared in, and the statement
-then reports none of their errors, as `lean`'s theorem reports none. Nor does it
-report those of variables declared inside another command, such as
-`#guard_msgs in variable`, which that command checked.
+each command's check sees what the pass sees there; otherwise one by one, each
+in the state it was declared in. The statement then reports none of their
+errors, as `lean`'s theorem reports none, nor those of variables declared inside
+another command, such as `#guard_msgs in variable`, which that command checked.
+A single command that ends a header with no variable before it is checked by
+the statement, which elaborates its binders and reports their errors.
 
 ## Faster start
 

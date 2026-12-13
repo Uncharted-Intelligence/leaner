@@ -750,62 +750,86 @@ private def checkVariableCommand (pre : Command.State) (stx : Syntax) (ctx : Par
   | .ok (_, after) => return .ok (completedMessages after)
   | .error e => return .error (← exceptionText e)
 
+/-- Elaborates `binders` one command's at a time (`sizes`; with `prior`, the first are the variables declared before
+the commands) and returns `false` at the first boundary between two of them that leaves anything to settle: a postponed
+problem, or a metavariable in the type of a variable. After the earlier variables it drops their messages, as each
+command's check does (`runTermElabM`); after the last command it settles what is left, as `elabVariable` does. -/
+private partial def elabVariablesSettled (binders : Array Syntax) (sizes : Array Nat) (prior : Bool) (i start : Nat) :
+    Term.TermElabM Bool := do
+  let some size := sizes[i]? | return true
+  let stop := start + size
+  Term.elabBinders (binders.extract start stop) fun _ => do
+    if i + 1 == sizes.size then
+      Term.synthesizeSyntheticMVarsNoPostponing
+      return true
+    for _ in (← get).syntheticMVars do return false
+    for decl in ← getLCtx do
+      if (← instantiateMVars decl.type).hasMVar then return false
+    if i == 0 && prior then Core.resetMessageLog
+    elabVariablesSettled binders sizes prior (i + 1) stop
+
+/-- Whether elaborating `stx` may read the section variables that a command's check is given (`sectionFVars`, set by
+`runTermElabM` for the variables before the command's own): an identifier that a quotation resolved (`resolveName`
+looks it up there), a quotation (its precheck), or a doc comment. One pass over several commands' binders cannot give
+each command's binders, and the commands after it, the section variables their own checks give them, so with any of
+these each command is checked on its own (`checkVariablesAtOnce`). -/
+private partial def readsSectionVariables : Syntax → Bool
+  | .ident _ _ _ preresolved => !preresolved.isEmpty
+  | stx@(.node _ kind args) => stx.isQuot || kind == ``Parser.Command.docComment || args.any readsSectionVariables
+  | _ => false
+
+/-- The checks of a trusted header's unchecked `variable` commands `unchecked` (`Run.uncheckedVariables`), all declared
+in the scope of `cs`, the state after them, made in one pass: their messages, or `none`. Lean checks each command
+(`elabVariable`) by elaborating the earlier variables' binders again, settling them and dropping their messages, then
+its own binders, settling them, so `k` commands elaborate the first binders `k` times. One pass over all the binders, a
+command's at a time, makes the same checks when no binder leaves anything to settle at a boundary between two commands
+(a postponed problem, or a metavariable in a variable's type): each command's check then sees what the pass sees there,
+in the same order, its own share of the pass. Otherwise, when a binder may read the section variables a check is given
+(`readsSectionVariables`), or when the pass fails or takes over half the heartbeats a check
+may take (`maxHeartbeats`, under which each check's share then stays), `none`, and each command is checked on its own
+(`checkVariableCommand`). A binder update (`variable {x}`) adds no binder and changes an earlier one's annotation, which
+does not change how a type elaborates: a variable whose type is a class is a local instance whatever its annotation
+(B767, S153). -/
+private def checkVariablesAtOnce (cs : Command.State) (unchecked : Array (Syntax × Command.State × String.Pos.Raw))
+    (ctx : Parser.InputContext) : IO (Option MessageLog) := do
+  let count (s : Command.State) := s.scopes.head?.map (·.varDecls.size) |>.getD 0
+  let some (_, first, pos) := unchecked[0]? | return some {}
+  let prior := count first
+  let mut sizes := if prior == 0 then #[] else #[prior]
+  for h : i in [0:unchecked.size] do
+    let (_, pre, _) := unchecked[i]
+    let next := if let some (_, after, _) := unchecked[i + 1]? then count after else count cs
+    if next < count pre then return none
+    sizes := sizes.push (next - count pre)
+  let binders := cs.scopes.head?.map (·.varDecls) |>.getD #[]
+  if binders.any readsSectionVariables then return none
+  let limit := Core.getMaxHeartbeats (cs.scopes.head?.map (·.opts) |>.getD {})
+  let context : Command.Context := {
+    fileName := ctx.fileName, fileMap := ctx.fileMap, cmdPos := pos, snap? := none, cancelTk? := none }
+  let check : Command.CommandElabM Bool := do
+    forgetStuckInstances
+    let start ← IO.getNumHeartbeats
+    let settled ← Command.liftTermElabM <| Term.withAutoBoundImplicit <|
+      elabVariablesSettled binders sizes (prior != 0) 0 0
+    return settled && (limit == 0 || (← IO.getNumHeartbeats) - start ≤ limit / 2)
+  let deferred ← deferredDeclsRef.get
+  let outcome ← withFreshKernelCount ((check.run context |>.run { cs with messages := {} }).toIO')
+  deferredDeclsRef.set deferred
+  match outcome with
+  | .ok (true, after) => return some (completedMessages after)
+  | _ => return none
+
 /-- `run`, a trusted header's, with its unchecked `variable` commands checked, each in the state before it
 (`checkVariableCommand`), their messages after its own (B759). -/
 private def checkVariableCommands (ctx : Parser.InputContext) (run : Run) : IO Run := do
+  if let some log ← checkVariablesAtOnce run.state run.uncheckedVariables ctx then
+    return { run with messages := run.messages ++ log, uncheckedVariables := #[], variablesChecked := true }
   let mut messages := run.messages
   for (stx, pre, pos) in run.uncheckedVariables do
     match ← checkVariableCommand pre stx ctx pos with
     | .ok log => messages := messages ++ log
     | .error error => return { run with messages, error := some error, uncheckedVariables := #[] }
   return { run with messages, uncheckedVariables := #[], variablesChecked := true }
-
-/-- Elaborates `binders` one command's at a time (`sizes`), as the statement elaborates them all in one pass, and stops
-with `false` at the first boundary between two commands that leaves anything to settle: a postponed problem, or a
-metavariable in the type of a variable (`settleBetweenCommands`). -/
-private partial def settledBetween (binders : Array Syntax) (sizes : Array Nat) (i start : Nat) :
-    Term.TermElabM Bool := do
-  let some size := sizes[i]? | return true
-  let stop := start + size
-  Term.elabBinders (binders.extract start stop) fun _ => do
-    if i + 1 == sizes.size then return true
-    for _ in (← get).syntheticMVars do return false
-    for decl in ← getLCtx do
-      if (← instantiateMVars decl.type).hasMVar then return false
-    settledBetween binders sizes (i + 1) stop
-
-/-- Whether the statement's single elaboration of a trusted header's variables, all declared by the unchecked top-level
-`variable` commands `unchecked` (`Run.uncheckedVariables`) and elaborated with the header's final state `cs`, reports
-what Lean's check of each command reports. Lean checks a command (`elabVariable`) after elaborating the earlier
-commands' binders again and settling them; one pass settles only at the end, so a later command's binders can settle
-an earlier one's metavariable or postponed problem differently, or leave unreported what Lean reports there (B767).
-The two agree when no binder leaves anything to settle at a boundary between two commands, which one pass shows. A
-binder update (`variable {x}`) adds no binder and changes an earlier one in place, which the pass elaborates as the
-checks after it do. -/
-private def settleBetweenCommands (cs : Command.State) (unchecked : Array (Syntax × Command.State × String.Pos.Raw))
-    (ctx : Parser.InputContext) : IO Bool := do
-  let count (s : Command.State) := s.scopes.head?.map (·.varDecls.size) |>.getD 0
-  let some (_, first, pos) := unchecked[0]? | return true
-  if count first != 0 then return false
-  let mut sizes := #[]
-  for h : i in [0:unchecked.size] do
-    let (_, pre, _) := unchecked[i]
-    let next := if let some (_, after, _) := unchecked[i + 1]? then count after else count cs
-    if next < count pre then return false
-    sizes := sizes.push (next - count pre)
-  if sizes.size == 1 then return true
-  let binders := cs.scopes.head?.map (·.varDecls) |>.getD #[]
-  let context : Command.Context := {
-    fileName := ctx.fileName, fileMap := ctx.fileMap, cmdPos := pos, snap? := none, cancelTk? := none }
-  let check : Command.CommandElabM Bool := do
-    forgetStuckInstances
-    Command.liftTermElabM <| Term.withAutoBoundImplicit <| settledBetween binders sizes 0 0
-  let deferred ← deferredDeclsRef.get
-  let outcome ← withFreshKernelCount ((check.run context |>.run { cs with messages := {} }).toIO')
-  deferredDeclsRef.set deferred
-  match outcome with
-  | .ok (settled, _) => return settled
-  | .error _ => return false
 
 /-- A command after which a trusted header's variables are elaborated in what they were declared in: another
 `variable` command, or a `section`, which opens a scope with the same options, namespaces and variables. -/
@@ -850,17 +874,19 @@ private partial def runText (cs : Command.State) (src : String) (header := false
   let (ps, messages) ← if header then headerStart cs ctx else pure (start, startMessages)
   let run ← loop ctx locals ps { state := cs, messages } 0 true #[]
   if !header then return run
-  -- At the end of a trusted header, the variables that a later command made it check where Lean checks them are all
-  -- checked so. If no command did, the statement, elaborated with them all, reports their errors (`elaborateExpected`,
-  -- B759) when that single pass reports what Lean's check of each command reports (`settleBetweenCommands`); otherwise
-  -- each command is checked as Lean checks it (B767). Variables that another command declared, `#guard_msgs in
-  -- variable` say, were checked by it as Lean checks them, so the statement reports none of their errors either.
+  -- At the end of a trusted header, its unchecked variables are checked as Lean checks them (`checkVariableCommands`),
+  -- but for a single command with no variable before it: the statement, elaborated with its binders, reports their
+  -- errors as the command's check does (`elaborateExpected`, B759). Two or more commands are checked so too: one pass
+  -- settles them only at the end, where Lean settles each command's before the next (B767). Variables that another
+  -- command declared, `#guard_msgs in variable` say, were checked by it as Lean checks them, so the statement reports
+  -- none of their errors either.
   if run.error.isSome then return { run with uncheckedVariables := #[] }
   if run.uncheckedVariables.isEmpty then
     return { run with variablesChecked := run.variablesChecked || run.state.scopes.head?.any (!·.varDecls.isEmpty) }
-  if run.variablesChecked || !(← settleBetweenCommands run.state run.uncheckedVariables ctx) then
-    return ← checkVariableCommands ctx run
-  return { run with uncheckedVariables := #[] }
+  if !run.variablesChecked && run.uncheckedVariables.size == 1 &&
+      run.uncheckedVariables[0]?.all (fun (_, pre, _) => pre.scopes.head?.all (·.varDecls.isEmpty)) then
+    return { run with uncheckedVariables := #[] }
+  checkVariableCommands ctx run
 where
   /-- `cmds` are the commands before `ps`, which `lean` gives each command's elaboration (`elabCheckedCommand`). -/
   loop (ctx : Parser.InputContext) (locals : NameSet) (ps : Parser.ModuleParserState) (run : Run)
