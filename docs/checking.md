@@ -149,7 +149,10 @@ has a `status` (`checked`, `timeout`, `canceled`, `worker-exited`,
   the naming of universe parameters. Under a header with `variable`s, the
   statement is closed over the variables it uses, as Lean closes a theorem
   stated there. The kernel checks the equality, and so does Lean's elaborator,
-  as it checks `theorem _ : statement := @target` after the candidate: a type
+  as it checks `theorem _ : statement := @target` after the candidate, with the
+  header's options: a limit that the candidate raises for its own theorem
+  (`set_option maxRecDepth 2000 in`) does not apply to the statement, nor to the
+  header's variables elaborated with it, as it does not apply there; a type
   that is the statement only once an `@[irreducible]` or `seal`ed definition is
   unfolded is refused, as `lean` refuses it, although the kernel would unfold
   it. Unlike that check, Leaner inserts no coercion: a type that is not the

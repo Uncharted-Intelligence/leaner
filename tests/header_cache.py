@@ -156,6 +156,29 @@ def base : Nat := 7
          "theorem t : True := trivial", "True", "t", "Unknown identifier `NoSuch`"),
     ]
 
+    # The statement and the header's variables are elaborated with the header's options, as Lean elaborates
+    # `theorem _ : statement := @target` after the candidate: a limit that the candidate's own command raises does not
+    # apply to them. Stock Lean rejects each of these with that check after the proof (`stock_suffix`); without it,
+    # it accepts the first, third and fifth, whose statement it does not check.
+    SUM = " + ".join(["0"] * 60)
+    HEADER_OPTIONS = [
+        (f"set_option autoImplicit false\nvariable (h : {SUM} = 0)\nset_option maxRecDepth 40",
+         "set_option maxRecDepth 512 in\ntheorem t : True := trivial", "True", "t", "maximum recursion depth"),
+        (f"set_option autoImplicit false\nvariable (h : {SUM} = 0)\nset_option maxRecDepth 40",
+         "theorem t : True := trivial", "True", "t", "maximum recursion depth"),
+        (f"set_option autoImplicit false\nvariable (h : {SUM} = 0)\nset_option maxHeartbeats 1",
+         "set_option maxHeartbeats 200000 in\ntheorem t : True := trivial", "True", "t", "heartbeats"),
+        (f"set_option autoImplicit false\nvariable (h : {SUM} = 0)\nset_option maxHeartbeats 1",
+         "theorem t : True := trivial", "True", "t", "heartbeats"),
+        ("set_option autoImplicit false\nset_option maxRecDepth 40",
+         f"set_option maxRecDepth 512 in\ntheorem t : {SUM} = 0 := rfl", f"{SUM} = 0", "t", "maximum recursion depth"),
+        ("set_option autoImplicit false\nset_option maxRecDepth 40",
+         f"theorem t : {SUM} = 0 := rfl", f"{SUM} = 0", "t", "maximum recursion depth"),
+    ]
+
+    def test_the_statement_is_elaborated_with_the_header_options(self):
+        self.assert_variable_cases(self.HEADER_OPTIONS)
+
     def test_header_variables_are_checked_in_the_scope_they_are_declared_in(self):
         self.assert_variable_cases(self.VARIABLE_SCOPES)
 
