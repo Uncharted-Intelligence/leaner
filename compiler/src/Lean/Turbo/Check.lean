@@ -732,6 +732,13 @@ private def syntaxError? (stx : Syntax) (rl := false) (partialOk := false) : Opt
 private builtin_initialize checkHeaderVariables : Bool ←
   return (← IO.getEnv "LEANER_CHECK_HEADER_VARIABLES") == some "1"
 
+/-- Whether a trusted header's `variable` commands are checked where they are declared, as Lean checks them, and not
+after the header (B759): with `LEANER_CHECK_HEADER_VARIABLES=1`, and with the linters (`--linters`), which read what
+each command's check elaborates: checked after the header, without the linters, a binder that `lean` lints, an unused
+`fun` binder say, warned of nothing, and `warningAsError` made no error of it (B776). -/
+private def variablesCheckedInPlace : IO Bool :=
+  return checkHeaderVariables || (← reuseConfigRef.get).linters
+
 /-- The check Lean makes of the binders of `variable` command `stx` as it declares them (`elabVariable`), made in `pre`,
 the state before the command, which a trusted header elaborated without it (`runText`): the check's messages, or the
 error that ended it. What the check adds, a matcher say, goes with its state, as do the kernel checks of what it
@@ -989,12 +996,13 @@ where
     -- (`elabVariable`): with every earlier variable, which each such check elaborates again. A command that may change
     -- what they are elaborated in, its options, namespaces, universes, variables or environment, checks those before it
     -- in the state before each, where Lean checks them; the variables are then checked so to the header's end (B759).
-    let run ← if !header || checkHeaderVariables || keepsVariableContext stx then pure run
+    let inPlace ← variablesCheckedInPlace
+    let run ← if !header || inPlace || keepsVariableContext stx then pure run
       else if !run.uncheckedVariables.isEmpty then checkVariableCommands ctx run
       else pure { run with variablesChecked := run.variablesChecked ||
         run.state.scopes.head?.any (!·.varDecls.isEmpty) }
     if run.error.isSome then return run
-    let unchecked := header && !checkHeaderVariables && stx.isOfKind ``Parser.Command.«variable»
+    let unchecked := header && !inPlace && stx.isOfKind ``Parser.Command.«variable»
     -- Reparse in the new document: a suffix can extend the previous final command. Source
     -- agreement alone is insufficient, and Syntax equality alone ignores source positions.
     let old? := if reuse then prefix?.bind fun (shared, steps) =>
@@ -1329,7 +1337,8 @@ private def runHeaderText (base : Command.State) (text : String) (rl : Bool)
         if let some (_, steps) := record? then steps.set #[]
         runText cs text true false rl
       else runText cs text true false rl (prefix? := prefix?) (record? := record?)
-  let run := { run with library := ← libraryState, variablesChecked := run.variablesChecked || checkHeaderVariables }
+  let inPlace ← variablesCheckedInPlace
+  let run := { run with library := ← libraryState, variablesChecked := run.variablesChecked || inPlace }
   if !settled then return { run with unsettled := true }
   if !again then return run
   let scope? ← instanceScope? base
@@ -1356,9 +1365,9 @@ as the header leaves them (`runHeaderText`), by elaborating it or by putting bac
 private def runTrustedHeader (base : Command.State) (text : String) (rl : Bool) (reset := true) :
     IO (Run × Result) := do
   let config ← reuseConfigRef.get
-  -- With the checks of `LEANER_CHECK_HEADER_VARIABLES`, a header's `variable` binders are
-  -- elaborated, which may run code: no header is shared unless asked for.
-  let automatic := config.headerCache == 0 && config.scopeHeaders && !checkHeaderVariables
+  -- With the checks of `LEANER_CHECK_HEADER_VARIABLES` or `--linters`, a header's `variable` binders are
+  -- elaborated where they are declared, which may run code: no header is shared unless asked for.
+  let automatic := config.headerCache == 0 && config.scopeHeaders && !(← variablesCheckedInPlace)
   let capacity := if automatic then scopeHeaderCapacity else config.headerCache
   let shared (entry : HeaderCheckpoint) := !automatic || entry.run.scopeOnly
   let alone : IO (Run × Result) := do

@@ -359,7 +359,9 @@ checked on its own. The statement then reports none of their errors, as
 command, such as `#guard_msgs in variable`, which that command checked. A single
 command that ends a header with no variable before it is checked by the
 statement, which elaborates its binders and reports their errors, unless
-`autoImplicit` is on.
+`autoImplicit` is on. With `--linters`, a header's `variable` commands are
+checked where they are declared, as `lean` checks them, so that the linters read
+them.
 
 ## Faster start
 

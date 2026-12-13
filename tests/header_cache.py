@@ -235,9 +235,27 @@ def base : Nat := 7
     def test_header_variable_checks_are_leans_where_one_pass_differs(self):
         self.assert_variable_cases(self.VARIABLE_PASSES)
 
-    def assert_variable_cases(self, cases):
-        for capacity in (0, 8):
-            server = self.server(capacity)
+    # With the linters, a header's `variable` commands are linted as Lean lints them where it checks them, so a warning
+    # of theirs is an error under `warningAsError`, as it is in `lean`; checked after the header, they were not (B776).
+    LINTED_VARIABLES = [
+        (AF + "set_option warningAsError true\nvariable (h : (fun x : Nat => (0 : Nat)) = fun _ => 0)", *TRIVIAL,
+         "is not explicitly referenced"),
+        (AF + "set_option warningAsError true\nvariable (n : Nat)\nvariable (h : (fun x : Nat => n) = fun _ => n)\n"
+         "variable (k : Nat)", *TRIVIAL, "is not explicitly referenced"),
+        (AF + "set_option warningAsError true\nvariable (h : ∀ (none : Option Nat), none = none)", *TRIVIAL,
+         "resembles constructor"),
+        (AF + "set_option warningAsError true\ndef foo (n : Nat) : Nat := (fun x : Nat => n) 0", *TRIVIAL,
+         "is not explicitly referenced"),
+        (AF + "set_option warningAsError true\nvariable (n : Nat)\nvariable (h : n = n)", *TRIVIAL, None),
+    ]
+
+    def test_header_variables_are_linted_with_the_linters(self):
+        # The pool's `--linters`; the resident checker has no such option.
+        self.assert_variable_cases(self.LINTED_VARIABLES, "--linters", resident=False)
+
+    def assert_variable_cases(self, cases, *args, resident=True):
+        for capacity in ((0, 8) if resident else ()):
+            server = self.server(capacity, *args)
             for _ in range(2):
                 for case in cases:
                     header, command, statement, target, error = case
@@ -247,7 +265,7 @@ def base : Nat := 7
                 for k in range(2) for i, (header, command, statement, target, _) in enumerate(cases)]
         with tempfile.TemporaryDirectory() as scratch:
             run = subprocess.run([LEAN, "-j2", "--turbo", "--mode", "pool", "--imports", "Init", "--jobs", "1",
-                                  "--spares", "0", "--no-pin", "--scratch", scratch],
+                                  "--spares", "0", "--no-pin", "--scratch", scratch, *args],
                                  input="".join(json.dumps(r) + "\n" for r in rows),
                                  capture_output=True, text=True, env=ENV, timeout=120)
         self.assertIn(run.returncode, (0, 1), run.stderr)
