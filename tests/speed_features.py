@@ -3694,6 +3694,38 @@ class SpeedFeatures(unittest.TestCase):
                     verdict = batch([request(name, text)], "--mode", "pool", "--jobs", "1")[0]
                     self.assertEqual(verdict["ok"], run.returncode == 0, verdict["errors"])
 
+    def test_a_task_a_candidate_starts_has_ended_when_its_code_asks_in_a_single_threaded_worker(self):
+        # A single-threaded worker runs a task that a candidate starts to its end there and then (B755). Code that asks
+        # whether it has ended finds it ended, where `lean` finds it running while it sleeps, and a `sync` map of it
+        # runs on the calling thread, counted as the request's heartbeats, where `lean` runs it on the task's thread.
+        # `lean`'s verdict on such code depends on when its threads run, and Lean asks the same of its own tasks, so
+        # this is a documented limit (docs/checking.md, B764); `--mt-workers` checks such code as `lean` does.
+        probe = ("def work (n : Nat) : Nat := (List.range n).length\n\n"
+                 "open Lean Elab Tactic in\n"
+                 "elab \"probe \" k:num : tactic => do\n"
+                 "  let t ← IO.asTask (do IO.sleep 2000; pure ())\n"
+                 "  match k.getNat with\n"
+                 "  | 0 => if ← IO.hasFinished t then throwError \"ended\"\n"
+                 "  | 1 => unless ← IO.hasFinished t do throwError \"running\"\n"
+                 "  | _ =>\n"
+                 "    let n := 1000000 + (← IO.getNumHeartbeats) % 2\n"
+                 "    discard <| IO.wait (← IO.mapTask (fun _ => pure (work n)) t (sync := true))\n"
+                 "    Core.checkSystem \"probe\"\n\n")
+        cases = {name: probe + f"set_option maxHeartbeats 200 in\ntheorem proof : True := by\n  probe {k}\n  trivial"
+                 for k, name in enumerate(("running", "ended", "sync"))}
+        env = {k: v for k, v in os.environ.items() if k not in ("LEAN_PATH", "LEAN_SYSROOT")}
+        with tempfile.TemporaryDirectory(prefix="leaner-task-state-") as directory:
+            for name, text in cases.items():
+                Path(directory, "A.lean").write_text("import Lean\n" + text + "\n")
+                run = subprocess.run([LEAN, "-DautoImplicit=false", "-DrelaxedAutoImplicit=false", "A.lean"],
+                                     capture_output=True, text=True, timeout=120, env=env, cwd=directory)
+                with self.subTest(case=name):
+                    self.assertEqual(run.returncode == 0, name != "ended", run.stdout)
+                    single = batch([request(name, text)], "--mode", "pool", "--jobs", "1")[0]
+                    self.assertEqual(single["ok"], name == "ended", single["errors"])
+                    multi = batch([request(name, text)], "--mode", "pool", "--mt-workers", "--jobs", "1")[0]
+                    self.assertEqual(multi["ok"], run.returncode == 0, multi["errors"])
+
     def test_a_candidates_heartbeats_do_not_depend_on_the_candidates_of_its_statement_before_it(self):
         # A statement's candidates keep their snapshots for the next (`--candidate-snapshots`), and a candidate that
         # differs from the one before cancels that one's elaboration (`cancelRec`), which allocates as much as that

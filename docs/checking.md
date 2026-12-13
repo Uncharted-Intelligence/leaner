@@ -473,7 +473,15 @@ kernel's check of a constant that Lean realizes, such as the equation lemmas
 of a function for `simp [f]`, which Lean runs as such a task. A candidate
 whose code needs two tasks at once, such as a watchdog that sleeps and then
 cancels the tactic it watches, therefore behaves differently than in `lean`, and
-may run until `--timeout`. Nor can it use libuv's event loop (`Std.Async`'s
+may run until `--timeout`. Code that asks whether a task it started has ended
+(`IO.hasFinished`, `IO.getTaskState`, `IO.waitAny`) finds it ended, where `lean`
+may find it still running, and cancelling it (`IO.cancel`) comes too late; a
+`sync` map or bind of it (`IO.mapTask`, `IO.bindTask`) runs there and then and
+counts as the request's heartbeats, where `lean` runs it on the task's thread
+while the task runs. Such code can get another verdict than in `lean`, either
+way. `lean`'s own depends on when its threads run, and Lean asks the same of
+its own tasks, so a worker does not answer otherwise for a candidate's. Nor can
+it use libuv's event loop (`Std.Async`'s
 timers, sockets, DNS and signals, and their `Std.Internal.UV` counterparts),
 which resolves promises on a thread of its own: a single-threaded worker ends at
 its first such call, saying why on its standard error (the pool's, which
