@@ -190,7 +190,10 @@ the environment. A cache that holds other entries also costs another number of
 heartbeats to add to (each addition copies a path of the table), and the memos
 keep some of what they need beside the answers in the run's caches: a
 remembered failure, or a search after another in one scope, can cost a few
-heartbeats more or less than in `lean`.
+heartbeats more or less than in `lean`. To tell settings apart, the run also
+holds the environment and options under which Meta's caches were last written,
+so Lean's next change to that environment copies it where `lean` changes it in
+place, a few heartbeats more.
 On 240 Mathlib proofs, each counted alone and
 after the others on one worker, nine counts in ten moved by less than 1%, and
 none by more than 10%. With `--no-shared-instances`, the largest change on the
