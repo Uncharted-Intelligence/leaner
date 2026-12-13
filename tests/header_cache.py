@@ -185,6 +185,56 @@ def base : Nat := 7
     def test_header_variable_commands_are_each_checked_as_lean_checks_them(self):
         self.assert_variable_cases(self.VARIABLE_COMMANDS)
 
+    # Headers where one pass over several `variable` commands' binders, or the statement's elaboration of them, is not
+    # what Lean's check of each command does. The verdicts are stock Lean's, with and without the check of the statement
+    # after the proof. A binder update splits `(a b c : Nat)` into a binder for each name, after which one pass counted
+    # the binders by command wrongly: it checked no boundary where Lean reports the problem left stuck (B771), and
+    # reported an error that `#guard_msgs` dropped (B772). A notation that names a section variable reads it in its own
+    # command's check, where Lean gives the variables before it, and not in the checks after it (B773). Where
+    # `autoImplicit` is on, Lean settles a command's postponed problems after its binders, where an unknown name is an
+    # error, not a variable (B774). Each check, and the statement's, is one level of recursion depth into a command: the
+    # sum needs 123 there, and one pass and the statement accepted it at 122 (B775).
+    AF = "set_option autoImplicit false\n"
+    AT = "set_option autoImplicit true\n"
+    TRIVIAL = ("theorem t : True := trivial", "True", "t")
+    RAISED = ("set_option maxRecDepth 512 in\ntheorem t : True := trivial", "True", "t")
+    VARIABLE_PASSES = [
+        (AF + "variable (a b c : Nat) (h : ∀ x : _, x = default)\nvariable (h2 : h (0 : Nat) = h 0)\nvariable {a b c}",
+         *TRIVIAL, "typeclass instance problem is stuck"),
+        (AF + "variable (a b : Nat) (h : ∀ x : _, x = default)\nvariable (h2 : match h (0 : Nat) with | _ => True) "
+         "(z : Nat)\nvariable {a b}\ndef foo : Nat := 1", *TRIVIAL, "typeclass instance problem is stuck"),
+        (AF + "variable (a b : Nat) (h : ∀ x, x = 1)\nvariable (h2 : match h (1 : Int) with | _ => True) (z : Nat)\n"
+         "variable {a b}", *TRIVIAL, "Application type mismatch"),
+        (AF + "variable (a b c : Nat)\nvariable (h : a = b)\nvariable {a b c}", *TRIVIAL, None),
+        (AF + "variable (a b : Nat)\nvariable {a} (h : ∀ x : _, x = default)\nvariable (h2 : h (0 : Nat) = h 0)",
+         *TRIVIAL, "typeclass instance problem is stuck"),
+        (AF + "variable (a b : Nat)\nvariable {a} (h : a = b)\nvariable (k : h = h)", *TRIVIAL, None),
+        (AF + "#guard_msgs (drop error) in\nvariable {x y : (NoSuch : Type)}\nvariable (x)", *TRIVIAL, None),
+        (AF + "#guard_msgs (drop error) in\nvariable (x y : (NoSuch : Type))\nvariable {y} (z : Nat)", *TRIVIAL, None),
+        (AF + 'variable (n : Nat)\nlocal notation "N" => n\nvariable (h : N = N)', *TRIVIAL, None),
+        (AF + 'variable (n : Nat)\nlocal macro "N" : term => `(n)\nvariable (h : N = N)', *TRIVIAL, None),
+        (AF + 'variable (n : Nat)\nlocal notation "N" => n\nvariable (h : N = N)\nvariable (k : h.symm = h.symm)',
+         *TRIVIAL, None),
+        (AF + 'variable (R : Type) [Add R]\nlocal notation "R2" => R × R\nvariable (f : R2 → R2)', *TRIVIAL, None),
+        (AT + "variable (n := 1) (h : match n with | _ => β)", *TRIVIAL, "Unknown identifier `β`"),
+        (AT + "variable (n := 1) (h : match n with | _ => β)\ndef foo : Nat := 1", *TRIVIAL, "Unknown identifier `β`"),
+        (AT + "variable (m : Nat)\nvariable (n := 1) (h : match n with | _ => β)", *TRIVIAL, "Unknown identifier `β`"),
+        (AT + "variable (m : Nat)\nvariable (x : α)", *TRIVIAL, None),
+    ]
+    for depth, error in ((122, "maximum recursion depth"), (123, None)):
+        limit = AF + f"set_option maxRecDepth {depth}\n"
+        VARIABLE_PASSES += [
+            (limit + f"section\nvariable (h : {SUM} = 0)\nend", *RAISED, error),
+            (limit + f"variable (h : {SUM} = 0)", *RAISED, error),
+            (limit + f"variable (m : Nat)\nvariable (h : {SUM} = 0)", *RAISED, error),
+            (limit.rstrip("\n"), f"set_option maxRecDepth 512 in\ntheorem t : {SUM} = 0 := rfl", f"{SUM} = 0", "t",
+             error),
+        ]
+    del depth, error, limit
+
+    def test_header_variable_checks_are_leans_where_one_pass_differs(self):
+        self.assert_variable_cases(self.VARIABLE_PASSES)
+
     def assert_variable_cases(self, cases):
         for capacity in (0, 8):
             server = self.server(capacity)

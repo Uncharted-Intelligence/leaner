@@ -349,13 +349,17 @@ after the header, or before a later command of the header other than `variable`
 and `section`, which may change what they are elaborated in (its options,
 namespaces, universes or variables). They are checked in one pass over their
 binders, a command's at a time, when it leaves nothing to settle between two
-commands (a postponed problem, or a metavariable in a variable's type), so that
-each command's check sees what the pass sees there; otherwise one by one, each
-in the state it was declared in. The statement then reports none of their
-errors, as `lean`'s theorem reports none, nor those of variables declared inside
-another command, such as `#guard_msgs in variable`, which that command checked.
-A single command that ends a header with no variable before it is checked by
-the statement, which elaborates its binders and reports their errors.
+commands (a postponed problem or universe constraint, or a metavariable in a
+variable's type) and reports no error, so that each command's check sees what
+the pass sees there; otherwise one by one, each in the state it was declared
+in. A binder update, such as `variable {x}`, is checked on its own, and the
+commands after it in another pass. With `autoImplicit` on, each command is
+checked on its own. The statement then reports none of their errors, as
+`lean`'s theorem reports none, nor those of variables declared inside another
+command, such as `#guard_msgs in variable`, which that command checked. A single
+command that ends a header with no variable before it is checked by the
+statement, which elaborates its binders and reports their errors, unless
+`autoImplicit` is on.
 
 ## Faster start
 
