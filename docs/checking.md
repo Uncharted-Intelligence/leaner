@@ -185,14 +185,15 @@ options of its scope. It finds there the options of
 `lean -DautoImplicit=false -DrelaxedAutoImplicit=false`,
 with `maxHeartbeats` set where `--heartbeats` is not Lean's default, and
 `linter.all` off in the pool unless `--linters` is given. It also finds the
-options of Leaner's checked run: `synthInstance.stuckMemo`, and, unless
+options of Leaner's checked run, which `set_option` cannot change there and
+`#where` does not list: `synthInstance.stuckMemo`, and, unless
 `--no-shared-instances` is given, `synthInstance.sharedScope` and
 `synthInstance.sharedDefEqWorkAdmission` (**Names** in
-[building](building.md#how-lean-and-lake-differ-from-leans)). It does not find
-`Elab.async` or `internal.cmdlineSnapshots`, which `lean` sets for a file
-(unset, `Elab.async` reads as off, and Leaner elaborates so). Code that branches on
-these options can be judged otherwise than by `lean`. A whole file
-(`--files`) finds `Elab.async` and `internal.cmdlineSnapshots` on, as in `lean`.
+[building](building.md#how-lean-and-lake-differ-from-leans)). It finds
+`internal.cmdlineSnapshots` on, as `lean` sets it for a file, but not
+`Elab.async`, which `lean` sets too (unset, it reads as off, and Leaner
+elaborates so). Code that branches on these options can be judged otherwise
+than by `lean`. A whole file (`--files`) finds `Elab.async` on too, as in `lean`.
 
 Leaner's kernel reaches some judgments by a shorter path than Lean's: for
 example, it does not compare the arguments of a definition's parameter that its
