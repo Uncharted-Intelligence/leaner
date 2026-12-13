@@ -134,16 +134,44 @@ def base : Nat := 7
         if error is not None:
             self.assertIn(error, "\n".join(result["errors"]), (case, result))
 
+    # Two or more `variable` commands with no other command after them: the statement's single elaboration of all their
+    # binders settles them only at the end, where Lean checks each command after settling the earlier ones (B767). The
+    # verdicts are stock Lean's: the first three reject (an instance problem left stuck, a type mismatch at the second
+    # command), and a variable declared inside `#guard_msgs` is checked there, not again by the statement.
+    VARIABLE_COMMANDS = [
+        ("set_option autoImplicit false\nvariable (x : _) (h : x = default)\nvariable (h2 : x = (1 : Nat))",
+         "theorem t : True := trivial", "True", "t", "typeclass instance problem is stuck"),
+        ("set_option autoImplicit false\nvariable (x : _) (h : x = default)\nsection\nvariable (h2 : x = (1 : Nat))",
+         "theorem t : True := trivial", "True", "t", "typeclass instance problem is stuck"),
+        ("set_option autoImplicit false\nvariable (x : _) (h : x = 1)\nvariable (h2 : x = (1.5 : Float))",
+         "theorem t : True := trivial", "True", "t", "Float"),
+        ("set_option autoImplicit false\nvariable (x : _) (h : x = 1)\nvariable (h2 : (x : Option Nat) = some 1)",
+         "theorem t : True := trivial", "True", "t", None),
+        ("set_option autoImplicit false\n#guard_msgs (drop error) in\nvariable (h : NoSuch)",
+         "theorem t : True := trivial", "True", "t", None),
+        ("set_option autoImplicit false\n#guard_msgs (drop error) in\nvariable (h : NoSuch)\nvariable (n : Nat)",
+         "theorem t : True := trivial", "True", "t", None),
+        ("variable (n : Nat)\nvariable (h : n = n)", "theorem t : n = n := rfl", "n = n", "t", None),
+        ("set_option autoImplicit false\nvariable (n : Nat)\nvariable (h : n = NoSuch)",
+         "theorem t : True := trivial", "True", "t", "Unknown identifier `NoSuch`"),
+    ]
+
     def test_header_variables_are_checked_in_the_scope_they_are_declared_in(self):
+        self.assert_variable_cases(self.VARIABLE_SCOPES)
+
+    def test_header_variable_commands_are_each_checked_as_lean_checks_them(self):
+        self.assert_variable_cases(self.VARIABLE_COMMANDS)
+
+    def assert_variable_cases(self, cases):
         for capacity in (0, 8):
             server = self.server(capacity)
             for _ in range(2):
-                for case in self.VARIABLE_SCOPES:
+                for case in cases:
                     header, command, statement, target, error = case
                     row = {**request(command, statement, header=header), "target": target}
                     self.assert_variable_scope(server.send(row), error, (capacity, case))
         rows = [{**request(command, statement, header=header), "target": target, "id": f"{i}-{k}"}
-                for k in range(2) for i, (header, command, statement, target, _) in enumerate(self.VARIABLE_SCOPES)]
+                for k in range(2) for i, (header, command, statement, target, _) in enumerate(cases)]
         with tempfile.TemporaryDirectory() as scratch:
             run = subprocess.run([LEAN, "-j2", "--turbo", "--mode", "pool", "--imports", "Init", "--jobs", "1",
                                   "--spares", "0", "--no-pin", "--scratch", scratch],
@@ -153,7 +181,7 @@ def base : Nat := 7
         answers = {a["id"]: a for a in map(json.loads, run.stdout.splitlines())}
         self.assertEqual(set(answers), {r["id"] for r in rows})
         for row in rows:
-            case = self.VARIABLE_SCOPES[int(row["id"].split("-")[0])]
+            case = cases[int(row["id"].split("-")[0])]
             self.assert_variable_scope(answers[row["id"]], case[4], ("pool", case))
 
     def test_invalid_header_proof_is_replayed_on_every_hit(self):

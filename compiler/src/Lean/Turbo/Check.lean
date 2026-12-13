@@ -760,6 +760,53 @@ private def checkVariableCommands (ctx : Parser.InputContext) (run : Run) : IO R
     | .error error => return { run with messages, error := some error, uncheckedVariables := #[] }
   return { run with messages, uncheckedVariables := #[], variablesChecked := true }
 
+/-- Elaborates `binders` one command's at a time (`sizes`), as the statement elaborates them all in one pass, and stops
+with `false` at the first boundary between two commands that leaves anything to settle: a postponed problem, or a
+metavariable in the type of a variable (`settleBetweenCommands`). -/
+private partial def settledBetween (binders : Array Syntax) (sizes : Array Nat) (i start : Nat) :
+    Term.TermElabM Bool := do
+  let some size := sizes[i]? | return true
+  let stop := start + size
+  Term.elabBinders (binders.extract start stop) fun _ => do
+    if i + 1 == sizes.size then return true
+    for _ in (← get).syntheticMVars do return false
+    for decl in ← getLCtx do
+      if (← instantiateMVars decl.type).hasMVar then return false
+    settledBetween binders sizes (i + 1) stop
+
+/-- Whether the statement's single elaboration of a trusted header's variables, all declared by the unchecked top-level
+`variable` commands `unchecked` (`Run.uncheckedVariables`) and elaborated with the header's final state `cs`, reports
+what Lean's check of each command reports. Lean checks a command (`elabVariable`) after elaborating the earlier
+commands' binders again and settling them; one pass settles only at the end, so a later command's binders can settle
+an earlier one's metavariable or postponed problem differently, or leave unreported what Lean reports there (B767).
+The two agree when no binder leaves anything to settle at a boundary between two commands, which one pass shows. A
+binder update (`variable {x}`) adds no binder and changes an earlier one in place, which the pass elaborates as the
+checks after it do. -/
+private def settleBetweenCommands (cs : Command.State) (unchecked : Array (Syntax × Command.State × String.Pos.Raw))
+    (ctx : Parser.InputContext) : IO Bool := do
+  let count (s : Command.State) := s.scopes.head?.map (·.varDecls.size) |>.getD 0
+  let some (_, first, pos) := unchecked[0]? | return true
+  if count first != 0 then return false
+  let mut sizes := #[]
+  for h : i in [0:unchecked.size] do
+    let (_, pre, _) := unchecked[i]
+    let next := if let some (_, after, _) := unchecked[i + 1]? then count after else count cs
+    if next < count pre then return false
+    sizes := sizes.push (next - count pre)
+  if sizes.size == 1 then return true
+  let binders := cs.scopes.head?.map (·.varDecls) |>.getD #[]
+  let context : Command.Context := {
+    fileName := ctx.fileName, fileMap := ctx.fileMap, cmdPos := pos, snap? := none, cancelTk? := none }
+  let check : Command.CommandElabM Bool := do
+    forgetStuckInstances
+    Command.liftTermElabM <| Term.withAutoBoundImplicit <| settledBetween binders sizes 0 0
+  let deferred ← deferredDeclsRef.get
+  let outcome ← withFreshKernelCount ((check.run context |>.run { cs with messages := {} }).toIO')
+  deferredDeclsRef.set deferred
+  match outcome with
+  | .ok (settled, _) => return settled
+  | .error _ => return false
+
 /-- A command after which a trusted header's variables are elaborated in what they were declared in: another
 `variable` command, or a `section`, which opens a scope with the same options, namespaces and variables. -/
 private def keepsVariableContext (stx : Syntax) : Bool :=
@@ -804,9 +851,14 @@ private partial def runText (cs : Command.State) (src : String) (header := false
   let run ← loop ctx locals ps { state := cs, messages } 0 true #[]
   if !header then return run
   -- At the end of a trusted header, the variables that a later command made it check where Lean checks them are all
-  -- checked so; if no command did, each is elaborated where it was declared (but for a `section`), and the statement,
-  -- elaborated with them all, reports their errors (`elaborateExpected`, B759).
-  if run.variablesChecked && !run.uncheckedVariables.isEmpty && run.error.isNone then
+  -- checked so. If no command did, the statement, elaborated with them all, reports their errors (`elaborateExpected`,
+  -- B759) when that single pass reports what Lean's check of each command reports (`settleBetweenCommands`); otherwise
+  -- each command is checked as Lean checks it (B767). Variables that another command declared, `#guard_msgs in
+  -- variable` say, were checked by it as Lean checks them, so the statement reports none of their errors either.
+  if run.error.isSome then return { run with uncheckedVariables := #[] }
+  if run.uncheckedVariables.isEmpty then
+    return { run with variablesChecked := run.variablesChecked || run.state.scopes.head?.any (!·.varDecls.isEmpty) }
+  if run.variablesChecked || !(← settleBetweenCommands run.state run.uncheckedVariables ctx) then
     return ← checkVariableCommands ctx run
   return { run with uncheckedVariables := #[] }
 where
