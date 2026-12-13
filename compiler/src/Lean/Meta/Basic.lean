@@ -2690,6 +2690,12 @@ private opaque defEqFailureStore (t s : @& Expr) (config extra : UInt64) (mctx :
     (lctx : @& LocalContext) (insts : @& LocalInstances) (env : @& Environment) (opts : @& Options)
     (onRepeat : Bool) (work : UInt64) : BaseIO Bool
 
+/-- Whether the failure memo is on: off unless `LEANER_DEFEQ_FAILURE_MEMO=1`, read once by the native side (B763). Off,
+nothing is computed for it: no key, no clean check, and no context held across a unification, which can make Lean copy
+one it would update in place. Asked only in checked runs, as the memo's other natives are. -/
+@[extern "lean_turbo_defeq_failure_memo_on"]
+opaque defEqFailureMemoOn : BaseIO Bool
+
 /-- Releases this thread's remembered failures. They hold objects of the run that made them, and no other
 run has these objects to find them with. -/
 @[extern "lean_turbo_defeq_failures_release"]
@@ -2737,6 +2743,7 @@ them, was found again afterward, where Lean computes the entry again and the uni
 def defEqFailureKey? : MetaM (Option DefEqFailureKey) := do
   let ctx ← read
   unless ctx.keepsDefEqFailures do return none
+  unless ← defEqFailureMemoOn do return none
   unless ← cachesClean do return none
   return some { config := ctx.configKey, extra := ctx.defEqFailureExtra, mctx := ← getMCtx, lctx := ctx.lctx,
                 insts := ctx.localInstances, env := ← getEnv, opts := ← getOptions }
@@ -2836,9 +2843,10 @@ private def isExprDefEqCore (t s : Expr) (checked : Bool) (clean : Bool) : MetaM
 
 /-- See `isDefEq`. -/
 def isExprDefEq (t s : Expr) : MetaM Bool := do
-  -- The memo's natives are read only in checked runs: the bootstrap compiler interprets this function.
+  -- The memo's natives are read only in checked runs: the bootstrap compiler interprets this function. With the memo
+  -- off, a checked run unifies as an unchecked one does.
   let opts ← getOptions
-  let checked := opts.natNeZero `synthInstance.sharedScope
+  let checked ← if opts.natNeZero `synthInstance.sharedScope then defEqFailureMemoOn else pure false
   -- A failure is found again, and remembered, only while Meta's caches are clean (`cachesClean`, B729).
   let clean ← if checked then cachesCleanUnder opts else pure false
   if clean then

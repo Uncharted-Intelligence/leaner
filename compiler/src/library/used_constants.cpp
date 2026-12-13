@@ -1101,6 +1101,11 @@ extern "C" LEAN_EXPORT uint8_t lean_turbo_defeq_failures_release() {
     return true;
 }
 
+/* Whether the failure memo is on (`LEANER_DEFEQ_FAILURE_MEMO=1`): off, the unifier builds no key for it (S165). */
+extern "C" LEAN_EXPORT uint8_t lean_turbo_defeq_failure_memo_on() {
+    return g_defeq_failure_memo_enabled;
+}
+
 extern "C" LEAN_EXPORT uint8_t lean_turbo_defeq_failure_find(
         b_obj_arg t, b_obj_arg s, uint64_t config, uint64_t extra,
         b_obj_arg mctx, b_obj_arg lctx, b_obj_arg insts, b_obj_arg env, b_obj_arg opts) {

@@ -186,7 +186,7 @@ index 25d2835..ef6ad5f 100644
    Returns the application `constName xs`.
    It tries to fill the implicit arguments before the last element in `xs`.
 diff --git a/src/Lean/Meta/Basic.lean b/src/Lean/Meta/Basic.lean
-index 1791b62..d151dcd 100644
+index 1791b62..f8e66f6 100644
 --- a/src/Lean/Meta/Basic.lean
 +++ b/src/Lean/Meta/Basic.lean
 @@ -2,6 +2,7 @@
@@ -446,7 +446,7 @@ index 1791b62..d151dcd 100644
    /-
      It is not safe to use the `isDefEq` cache between different `isDefEq` calls.
      Reason: different configuration settings, and result depends on the state of the `MetavarContext`
-@@ -2504,9 +2678,132 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
+@@ -2504,9 +2678,139 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
  def isLevelDefEq (u v : Level) : MetaM Bool :=
    checkpointDefEq (mayPostpone := true) <| Meta.isLevelDefEqAux u v
  
@@ -464,6 +464,12 @@ index 1791b62..d151dcd 100644
 +private opaque defEqFailureStore (t s : @& Expr) (config extra : UInt64) (mctx : @& MetavarContext)
 +    (lctx : @& LocalContext) (insts : @& LocalInstances) (env : @& Environment) (opts : @& Options)
 +    (onRepeat : Bool) (work : UInt64) : BaseIO Bool
++
++/-- Whether the failure memo is on: off unless `LEANER_DEFEQ_FAILURE_MEMO=1`, read once by the native side (B763). Off,
++nothing is computed for it: no key, no clean check, and no context held across a unification, which can make Lean copy
++one it would update in place. Asked only in checked runs, as the memo's other natives are. -/
++@[extern "lean_turbo_defeq_failure_memo_on"]
++opaque defEqFailureMemoOn : BaseIO Bool
 +
 +/-- Releases this thread's remembered failures. They hold objects of the run that made them, and no other
 +run has these objects to find them with. -/
@@ -512,6 +518,7 @@ index 1791b62..d151dcd 100644
 +def defEqFailureKey? : MetaM (Option DefEqFailureKey) := do
 +  let ctx ← read
 +  unless ctx.keepsDefEqFailures do return none
++  unless ← defEqFailureMemoOn do return none
 +  unless ← cachesClean do return none
 +  return some { config := ctx.configKey, extra := ctx.defEqFailureExtra, mctx := ← getMCtx, lctx := ctx.lctx,
 +                insts := ctx.localInstances, env := ← getEnv, opts := ← getOptions }
@@ -582,7 +589,7 @@ index 1791b62..d151dcd 100644
      /-
      The following `resetDefEqPermCaches` is a workaround. Without it the test suite fails, and we probably cannot compile complex libraries such as Mathlib.
      TODO: investigate why we need this reset.
-@@ -2528,6 +2825,28 @@ def isExprDefEq (t s : Expr) : MetaM Bool :=
+@@ -2528,6 +2832,29 @@ def isExprDefEq (t s : Expr) : MetaM Bool :=
      -/
      resetDefEqPermCaches
      checkpointDefEq (mayPostpone := true) <| Meta.isExprDefEqAux t s
@@ -597,9 +604,10 @@ index 1791b62..d151dcd 100644
 +
 +/-- See `isDefEq`. -/
 +def isExprDefEq (t s : Expr) : MetaM Bool := do
-+  -- The memo's natives are read only in checked runs: the bootstrap compiler interprets this function.
++  -- The memo's natives are read only in checked runs: the bootstrap compiler interprets this function. With the memo
++  -- off, a checked run unifies as an unchecked one does.
 +  let opts ← getOptions
-+  let checked := opts.natNeZero `synthInstance.sharedScope
++  let checked ← if opts.natNeZero `synthInstance.sharedScope then defEqFailureMemoOn else pure false
 +  -- A failure is found again, and remembered, only while Meta's caches are clean (`cachesClean`, B729).
 +  let clean ← if checked then cachesCleanUnder opts else pure false
 +  if clean then
