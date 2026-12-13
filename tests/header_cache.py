@@ -108,6 +108,54 @@ def base : Nat := 7
         result = self.check(server, "def base : Nat := 7\nvariable (n : Nat)", 3, False, command)
         self.assertIn("String", str(result["errors"]), result)
 
+    # A trusted header's `variable` commands are checked as Lean checks them: each in the scope it is declared in, and not
+    # again in the header's final scope, where Lean's theorem reports no error of theirs (B759). Stock `lean` accepts the
+    # first and the last of these files (the header, then the command) and rejects the others with the error given.
+    VARIABLE_SCOPES = [
+        ("variable (n : Nat) (h : (default : List Nat × List Nat) = default)\nset_option synthInstance.maxSize 2",
+         "theorem t : n = n := rfl", "n = n", "t", None),
+        ("set_option synthInstance.maxSize 2\nvariable (n : Nat) (h : (default : List Nat × List Nat) = default)\n"
+         "set_option synthInstance.maxSize 128", "theorem t : n = n := rfl", "n = n", "t", "failed to synthesize"),
+        ("set_option autoImplicit false\nvariable (h : succ 0 = 1)\nopen Nat", "theorem t : True := trivial", "True", "t",
+         "Unknown identifier `succ`"),
+        ("set_option autoImplicit false\nvariable (h : succ 0 = 1)\nnamespace Nat", "theorem t : True := trivial\nend Nat",
+         "True", "Nat.t", "Unknown identifier `succ`"),
+        ("set_option autoImplicit false\nvariable (α : Sort w)\nuniverse w", "theorem t : True := trivial", "True", "t",
+         "unknown universe level `w`"),
+        ("set_option autoImplicit false\nsection\nvariable (x : NoSuchType)\nend", "theorem t : True := trivial", "True",
+         "t", "Unknown identifier `NoSuchType`"),
+        ("set_option autoImplicit false\nopen Nat in\nvariable (h : NoSuchThing)", "theorem t : True := trivial", "True",
+         "t", "Unknown identifier `NoSuchThing`"),
+        ("variable (n : Nat)\nsection\nvariable (h : n = n)", "theorem t : n = n := rfl\nend", "n = n", "t", None),
+    ]
+
+    def assert_variable_scope(self, result, error, case):
+        self.assertEqual(result["ok"], error is None, (case, result))
+        if error is not None:
+            self.assertIn(error, "\n".join(result["errors"]), (case, result))
+
+    def test_header_variables_are_checked_in_the_scope_they_are_declared_in(self):
+        for capacity in (0, 8):
+            server = self.server(capacity)
+            for _ in range(2):
+                for case in self.VARIABLE_SCOPES:
+                    header, command, statement, target, error = case
+                    row = {**request(command, statement, header=header), "target": target}
+                    self.assert_variable_scope(server.send(row), error, (capacity, case))
+        rows = [{**request(command, statement, header=header), "target": target, "id": f"{i}-{k}"}
+                for k in range(2) for i, (header, command, statement, target, _) in enumerate(self.VARIABLE_SCOPES)]
+        with tempfile.TemporaryDirectory() as scratch:
+            run = subprocess.run([LEAN, "-j2", "--turbo", "--mode", "pool", "--imports", "Init", "--jobs", "1",
+                                  "--spares", "0", "--no-pin", "--scratch", scratch],
+                                 input="".join(json.dumps(r) + "\n" for r in rows),
+                                 capture_output=True, text=True, env=ENV, timeout=120)
+        self.assertIn(run.returncode, (0, 1), run.stderr)
+        answers = {a["id"]: a for a in map(json.loads, run.stdout.splitlines())}
+        self.assertEqual(set(answers), {r["id"] for r in rows})
+        for row in rows:
+            case = self.VARIABLE_SCOPES[int(row["id"].split("-")[0])]
+            self.assert_variable_scope(answers[row["id"]], case[4], ("pool", case))
+
     def test_invalid_header_proof_is_replayed_on_every_hit(self):
         header = '''open Lean Elab Command
 run_cmd do

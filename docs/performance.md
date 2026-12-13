@@ -338,6 +338,14 @@ any kind across different statements; it helps when many statements share one
 large header with other commands, and it means a cached header's own side
 effects do not run again.
 
+A trusted header's `variable` commands are checked once, after the header,
+where `lean` checks each when it is declared, with every variable before it:
+the statement elaborates them all and reports their errors. Where a later
+command of the header other than `variable` and `section` may change what they
+are elaborated in (its options, namespaces, universes or variables), each is
+checked as `lean` checks it, in the state it was declared in, and the statement
+then reports none of their errors, as `lean`'s theorem reports none.
+
 ## Faster start
 
 ```sh

@@ -283,14 +283,21 @@ structure Run where
   libraries' references (`libraryState`), which what is checked after it begins with (`setLibraryState`, B472); empty
   for other runs. -/
   library : Array Nat := #[]
+  /-- For a trusted header's run, its `variable` commands that Lean checks when it declares them and the run has not
+  checked yet, each with the state before it and its position (`checkVariableCommands`); empty once the run ends. -/
+  uncheckedVariables : Array (Syntax × Command.State × String.Pos.Raw) := #[]
+  /-- A command that may change what the trusted header's variables are elaborated in followed some of them, so the run
+  checked them where Lean checks them (`checkVariableCommands`), and the statement reports none of their errors, as a
+  theorem reports none (`elaborateExpected`, B759). -/
+  variablesChecked : Bool := false
 
 /-- The commands that change only the scope they are elaborated in: `namespace`, `section`, `end`,
 `open`, `variable`, `universe` and `set_option` (with the same syntax kinds on every supported Lean).
 A trusted header made of them leaves nothing but its state, so elaborating it again from the same state
 gives the same state: the header can be elaborated once for all its statements. Its `variable` binders are
-recorded, not elaborated (`headerBase`), except where Lean elaborates them as the header runs (`variable
-[x]` making an existing variable instance-implicit, or binders checked after the header sets
-`checkVariableBinders`): such trusted binder code then runs once per worker instead of once per statement. -/
+recorded, not elaborated (`runText`), except where Lean elaborates them as the header runs (`variable
+[x]` making an existing variable instance-implicit) and where a later command may change what they are elaborated in
+(`checkVariableCommands`): such trusted binder code then runs once per worker instead of once per statement. -/
 private def isScopeCommand (stx : Syntax) : Bool :=
   [``Parser.Command.«namespace», ``Parser.Command.«section», ``Parser.Command.«end»,
    ``Parser.Command.«open», ``Parser.Command.«variable», ``Parser.Command.«universe»,
@@ -722,6 +729,42 @@ private def syntaxError? (stx : Syntax) (rl := false) (partialOk := false) : Opt
   else if let some n := reservedOption? stx then some s!"option `{n}` is reserved for the checker"
   else if !rl then none else (forbiddenOption? stx).map fun n => s!"option `{n}` is not allowed in checked text"
 
+private builtin_initialize checkHeaderVariables : Bool ←
+  return (← IO.getEnv "LEANER_CHECK_HEADER_VARIABLES") == some "1"
+
+/-- The check Lean makes of the binders of `variable` command `stx` as it declares them (`elabVariable`), made in `pre`,
+the state before the command, which a trusted header elaborated without it (`runText`): the check's messages, or the
+error that ended it. What the check adds, a matcher say, goes with its state, as do the kernel checks of what it
+added (B759). -/
+private def checkVariableCommand (pre : Command.State) (stx : Syntax) (ctx : Parser.InputContext)
+    (pos : String.Pos.Raw) : IO (Except String MessageLog) := do
+  let context : Command.Context := {
+    fileName := ctx.fileName, fileMap := ctx.fileMap, cmdPos := pos, snap? := none, cancelTk? := none }
+  let check : Command.CommandElabM Unit := do
+    forgetStuckInstances
+    elabCommandUnlinted stx
+  let deferred ← deferredDeclsRef.get
+  let outcome ← withFreshKernelCount ((check.run context |>.run { pre with messages := {} }).toIO')
+  deferredDeclsRef.set deferred
+  match outcome with
+  | .ok (_, after) => return .ok (completedMessages after)
+  | .error e => return .error (← exceptionText e)
+
+/-- `run`, a trusted header's, with its unchecked `variable` commands checked, each in the state before it
+(`checkVariableCommand`), their messages after its own (B759). -/
+private def checkVariableCommands (ctx : Parser.InputContext) (run : Run) : IO Run := do
+  let mut messages := run.messages
+  for (stx, pre, pos) in run.uncheckedVariables do
+    match ← checkVariableCommand pre stx ctx pos with
+    | .ok log => messages := messages ++ log
+    | .error error => return { run with messages, error := some error, uncheckedVariables := #[] }
+  return { run with messages, uncheckedVariables := #[], variablesChecked := true }
+
+/-- A command after which a trusted header's variables are elaborated in what they were declared in: another
+`variable` command, or a `section`, which opens a scope with the same options, namespaces and variables. -/
+private def keepsVariableContext (stx : Syntax) : Bool :=
+  stx.isOfKind ``Parser.Command.«variable» || stx.isOfKind ``Parser.Command.«section»
+
 private structure HeaderStep where
   start : Parser.ModuleParserState
   stop : Parser.ModuleParserState
@@ -758,7 +801,14 @@ private partial def runText (cs : Command.State) (src : String) (header := false
   if let some r := refusal then
     return { state := cs, error := r.message, policy := r.rule.name }
   let (ps, messages) ← if header then headerStart cs ctx else pure (start, startMessages)
-  loop ctx locals ps { state := cs, messages } 0 true #[]
+  let run ← loop ctx locals ps { state := cs, messages } 0 true #[]
+  if !header then return run
+  -- At the end of a trusted header, the variables that a later command made it check where Lean checks them are all
+  -- checked so; if no command did, each is elaborated where it was declared (but for a `section`), and the statement,
+  -- elaborated with them all, reports their errors (`elaborateExpected`, B759).
+  if run.variablesChecked && !run.uncheckedVariables.isEmpty && run.error.isNone then
+    return ← checkVariableCommands ctx run
+  return { run with uncheckedVariables := #[] }
 where
   /-- `cmds` are the commands before `ps`, which `lean` gives each command's elaboration (`elabCheckedCommand`). -/
   loop (ctx : Parser.InputContext) (locals : NameSet) (ps : Parser.ModuleParserState) (run : Run)
@@ -794,6 +844,16 @@ where
     -- suppressed as `lean` suppresses them, a slow one to the deadline, which was then reported in its place (B625).
     if let some error := syntaxError? stx restrictOptions (partialOk := fileHeader && !rl && !stop) then
       return { run with error }
+    -- A trusted header's top-level `variable` commands are not checked where they are declared, as Lean checks them
+    -- (`elabVariable`): with every earlier variable, which each such check elaborates again. A command that may change
+    -- what they are elaborated in, its options, namespaces, universes, variables or environment, checks those before it
+    -- in the state before each, where Lean checks them; the variables are then checked so to the header's end (B759).
+    let run ← if !header || checkHeaderVariables || keepsVariableContext stx then pure run
+      else if !run.uncheckedVariables.isEmpty then checkVariableCommands ctx run
+      else pure { run with variablesChecked := run.variablesChecked ||
+        run.state.scopes.head?.any (!·.varDecls.isEmpty) }
+    if run.error.isSome then return run
+    let unchecked := header && !checkHeaderVariables && stx.isOfKind ``Parser.Command.«variable»
     -- Reparse in the new document: a suffix can extend the previous final command. Source
     -- agreement alone is insufficient, and Syntax equality alone ignores source positions.
     let old? := if reuse then prefix?.bind fun (shared, steps) =>
@@ -807,6 +867,12 @@ where
         pure step.run
       | none =>
         if stop then elaborateStopping run.state stx ctx ps.pos snaps? cmds
+        else if unchecked then do
+          -- With `checkVariableBinders` off for the command, its options put back as they were.
+          let opts := run.state.scopes.head?.map (·.opts) |>.getD {}
+          let result ← elaborate { run.state with scopes := run.state.scopes.modifyHead fun s =>
+            { s with opts := opts.set `checkVariableBinders false } } stx ctx ps.pos snaps? cmds
+          pure { result with state.scopes := result.state.scopes.modifyHead fun s => { s with opts } }
         else elaborate run.state stx ctx ps.pos snaps? cmds
     if let some (limit, steps) := record? then
       let library ← libraryState
@@ -814,7 +880,10 @@ where
         saved.push { start := ps, stop := next, stx, run := { result with library } } else saved
     let result := { result with
       messages := run.messages ++ result.messages,
-      scopeOnly := run.scopeOnly && (!header || isScopeCommand stx) }
+      scopeOnly := run.scopeOnly && (!header || isScopeCommand stx),
+      uncheckedVariables := if unchecked then run.uncheckedVariables.push (stx, run.state, ps.pos)
+        else run.uncheckedVariables,
+      variablesChecked := run.variablesChecked }
     if result.error.isSome || result.ended || (stop && result.messages.hasErrors) then return result
     loop ctx locals next result (index + 1) old?.isSome (cmds.push stx)
 
@@ -944,21 +1013,15 @@ private def sharingInstances (state : Command.State) (scope? : Option Nat) : Com
 after its header, most of it shared with the imports'. -/
 private def scopeHeaderCapacity : Nat := 1024
 
-private builtin_initialize checkHeaderVariables : Bool ←
-  return (← IO.getEnv "LEANER_CHECK_HEADER_VARIABLES") == some "1"
-
 /-- The state a trusted header is elaborated in: `base`, sharing instance answers like the
-candidates elaborated after the header. Its `variable` commands only record their binders: each
-would elaborate all earlier section variables again, while the statement, elaborated after every
-header with all of them, reports their errors (`elaborateExpected`).
-`LEANER_CHECK_HEADER_VARIABLES=1` restores the checks. -/
+candidates elaborated after the header. Its `variable` commands only record their binders (`runText`):
+each would elaborate all earlier section variables again, while the statement, elaborated after every
+header with all of them, reports their errors (`elaborateExpected`), unless a later command may have
+changed what they are elaborated in (B759). `LEANER_CHECK_HEADER_VARIABLES=1` checks each where Lean does. -/
 private def headerBase (base : Command.State) : IO Command.State := do
   -- Info trees are what the linters read; nothing else here does.
   let infoState := { enabled := (← reuseConfigRef.get).linters }
-  let state := sharingInstances { base with infoState } (← instanceScope? base)
-  if checkHeaderVariables then return state
-  return { state with scopes := state.scopes.modifyHead fun s =>
-    { s with opts := s.opts.set `checkVariableBinders false } }
+  return sharingInstances { base with infoState } (← instanceScope? base)
 
 /-- `stx` as text of another file: its positions stay, for messages, but are no longer `original`. -/
 private def foreignSyntax (stx : Syntax) : Syntax :=
@@ -1125,7 +1188,7 @@ private def runHeaderText (base : Command.State) (text : String) (rl : Bool)
         if let some (_, steps) := record? then steps.set #[]
         runText cs text true false rl
       else runText cs text true false rl (prefix? := prefix?) (record? := record?)
-  let run := { run with library := ← libraryState }
+  let run := { run with library := ← libraryState, variablesChecked := run.variablesChecked || checkHeaderVariables }
   if !settled then return { run with unsettled := true }
   if !again then return run
   let scope? ← instanceScope? base
@@ -1525,10 +1588,13 @@ private def orLoggedErrors [Inhabited α] (x : Command.CommandElabM α) : Comman
 -- `bindStatement` checks these types in the replayed kernel environment. Each closure names the open universes
 -- from the same starting state, as the candidate's own elaboration does, and orders the universes the
 -- statement introduced as Lean's list of level names has them, where `Category*` puts `v` before `u`.
-private def elaborateExpected (stx : Syntax) : Command.CommandElabM (AxiomVal × Option AxiomVal) := orLoggedErrors do
+-- The section variables' errors are the header's, which reports them where Lean checks them when it did
+-- (`Run.variablesChecked`): Lean's theorem then reports none of them, nor does the statement (B759).
+private def elaborateExpected (stx : Syntax) (variablesChecked : Bool) :
+    Command.CommandElabM (AxiomVal × Option AxiomVal) := orLoggedErrors do
   forgetStuckInstances
   let scope ← Command.getScope
-  Command.runTermElabMCore (reportVariableErrors := true) fun vars => Term.withDeclName `_turbo_expected do
+  Command.runTermElabMCore (reportVariableErrors := !variablesChecked) fun vars => Term.withDeclName `_turbo_expected do
     let scopeLevels ← Term.getLevelNames
     -- Lean names the open universes of a theorem's statement before those of its section variables.
     let type ← Term.levelMVarToParam (← elabStatementType stx)
@@ -1540,7 +1606,8 @@ private def elaborateExpected (stx : Syntax) : Command.CommandElabM (AxiomVal ×
     let mentioned ← closeStatement scopeLevels userLevels (← Meta.mkForallFVars vars type (usedOnly := true))
     return (mentioned, if inContext.type == mentioned.type then none else some inContext)
 
-private def expectedType (cs : Command.State) (statement : String) (rl := false) : IO Statement := do
+private def expectedType (cs : Command.State) (statement : String) (rl := false) (variablesChecked := false) :
+    IO Statement := do
   let type ← match Parser.runParserCategory cs.env `term statement "<statement>" with
     | .ok stx => pure (⟨stx⟩ : TSyntax `term)
     | .error e => throw <| IO.userError s!"invalid expected statement: {e}"
@@ -1558,7 +1625,7 @@ private def expectedType (cs : Command.State) (statement : String) (rl := false)
     | .ok (_, state) => (completedMessages state).hasErrors
   let (outcome, _, _, settled) ← elaborateDoingTheWork cs rejected (fun _ text => .error (.error .missing text))
     fun _ cs => do
-      let outcome ← ((elaborateExpected type).run context |>.run cs).toIO'
+      let outcome ← ((elaborateExpected type variablesChecked).run context |>.run cs).toIO'
       -- Its tasks end while the log of charges is on, as a command's do (`elaborate`), so that an overflow in one of
       -- them is noted for it (review-c29 D3, B296).
       if let .ok (_, state) := outcome then discard <| tasksEnded state
@@ -1808,7 +1875,7 @@ def prepare (base : Command.State) (target statement : String) (header := "") (r
         throw <| IO.userError "target and statement must be nonempty"
       if holdsTarget run.state.env target.toName then
         throw <| IO.userError "target already exists in the trusted context; the candidate must add it"
-      let expected ← expectedType run.state statement rl
+      let expected ← expectedType run.state statement rl run.variablesChecked
       let names := addedNames base.env expected.env
       let checked ← replayAll base.env expected.env names rl
       discard <| IO.ofExcept <| kernelAdd checked (.axiomDecl expected.mentioned)
@@ -2118,7 +2185,7 @@ def prepareTrusted (base : Command.State) (req : Request) (rl : Bool) : IO Unit 
     let (header, headerResult) ← runTrustedHeader base headerText rl
     unless headerResult.errors.isEmpty do return
     let header ← shareInstances base header
-    let expected ← expectedType header.state req.statement rl
+    let expected ← expectedType header.state req.statement rl header.variablesChecked
     cacheTrusted key { header, headerResult, expected, snaps := ← IO.mkRef {} }
   catch _ => pure ()
 
@@ -2147,7 +2214,7 @@ def prepareTrustedMany (base : Command.State) (reqs : Array Request) (rl : Bool)
       let (header, headerResult) ← runTrustedHeader base headerText rl (reset := false)
       if headerResult.errors.isEmpty then
         let header ← shareInstances base header
-        let expected ← expectedType header.state req.statement rl
+        let expected ← expectedType header.state req.statement rl header.variablesChecked
         prepared := prepared.push (key, { header, headerResult, expected, snaps := ← IO.mkRef {} })
     catch _ => pure ()
   if prepared.isEmpty then return
@@ -2373,7 +2440,7 @@ def check (base : Command.State) (req : Request) (rl : Bool)
         | some ctx => pure (ctx.header, ctx.expected, ctx.snaps)
         | none => outsideTheRequest do
           let header ← shareInstances base header
-          let expected ← expectedType header.state req.statement rl
+          let expected ← expectedType header.state req.statement rl header.variablesChecked
           let snaps ← IO.mkRef {}
           cacheTrusted key { header, headerResult, expected, snaps }
           pure (header, expected, snaps)
