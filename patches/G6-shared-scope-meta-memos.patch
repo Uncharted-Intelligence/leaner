@@ -1511,7 +1511,7 @@ index 0e3d57a..c07a291 100644
  
  /--
 diff --git a/src/Lean/Meta/SynthInstance.lean b/src/Lean/Meta/SynthInstance.lean
-index 6a03f99..d1a273b 100644
+index 6a03f99..79064eb 100644
 --- a/src/Lean/Meta/SynthInstance.lean
 +++ b/src/Lean/Meta/SynthInstance.lean
 @@ -4,15 +4,22 @@ Released under Apache 2.0 license as described in the file LICENSE.
@@ -1763,12 +1763,12 @@ index 6a03f99..d1a273b 100644
 +
 +private def getInstancesCore (type : Expr) (instantiateUniverses : Bool) : MetaM (Array Instance) :=
 +  (·.2) <$> getInstancesWithClass type instantiateUniverses
- 
--def mkGeneratorNode? (key mvar : Expr) : MetaM (Option GeneratorNode) := do
++
 +/-- Return global and local instances that may unify with `type`, with fresh universes. -/
 +def getInstances (type : Expr) : MetaM (Array Instance) :=
 +  getInstancesCore type true
-+
+ 
+-def mkGeneratorNode? (key mvar : Expr) : MetaM (Option GeneratorNode) := do
 +/-- The class of the subgoal and its generator node, if it has candidates. -/
 +private def mkGeneratorNodeWithClass? (key mvar : Expr) : MetaM (Name × Option GeneratorNode) := do
    let mvarType  ← inferType mvar
@@ -2134,14 +2134,13 @@ index 6a03f99..d1a273b 100644
    let (cNode, answer) ← getNextToResume
    match cNode.subgoals with
    | []         => panic! "resume found no remaining subgoals"
-@@ -651,45 +1044,457 @@ def resume : SynthM Unit := do
+@@ -651,45 +1044,597 @@ def resume : SynthM Unit := do
          (fun _ => withMCtx cNode.mctx do
            return m!"propagating {← instantiateMVars answer.resultType} to subgoal {← instantiateMVars subgoal} of {← instantiateMVars goal}") do
        trace[Meta.synthInstance.resume] "size: {cNode.size + answer.size}"
 -      consume { key := cNode.key, mvar := cNode.mvar, subgoals := rest, mctx, size := cNode.size + answer.size }
 +      consumeCore { key := cNode.key, mvar := cNode.mvar, subgoals := rest, mctx, size := consumedSize cNode.size answer.size }
- 
--def step : SynthM Bool := do
++
 +/--
 +  Given `(cNode, answer)` on the top of the resume stack, continue execution by using `answer` to solve the
 +  next subgoal. -/
@@ -2182,6 +2181,147 @@ index 6a03f99..d1a273b 100644
 +def noteHistoryHit : BaseIO Unit := do
 +  let tid ← IO.getTID
 +  historyHitsRef.modify fun m => m.insert tid (m.getD tid 0 + 1)
++
++/-- Whether answers that are not depth-free are kept and replayed (S137); `LEANER_DISABLE_SHARED_REPLAY=1` keeps only
++depth-free answers, as before, and logs nothing. -/
++builtin_initialize sharedReplayEnabled : Bool ←
++  return (← IO.getEnv "LEANER_DISABLE_SHARED_REPLAY") != some "1"
++
++/-- An entry of the log a thread keeps, while a search whose answer the shared scope may keep is open there
++(`openCacheLog`), of what its searches do with Lean's run cache of instances, from which the answer's replay is read
++(`SharedReplayStep`, S137). Maps of the cache are noted by address (`stateAddr`), which holds nothing: a map put back
++or emptied without a note (`savingCache`, `withFreshCache`, `modifyEnv`) shows as a map that no note made. -/
++inductive CacheEvent where
++  /-- A problem's key looked up in the map at `map`: what it held (`none` for nothing), whether the problem has no
++  metavariables, its size limit, and, for an answer found, the number of the settings in place (`answerContext?`). -/
++  | lookup (key : SynthInstanceCacheKey) (found? : Option (Option AbstractMVarsResult)) (noMVars : Bool)
++      (maxResultSize : Nat) (context? : Option UInt64) (map : USize)
++  /-- `value` written under `key`, which made the map at `after` of the one at `before`: by `kind`, the answer to a
++  problem (0), the number of the settings it was found under (1, `rememberContext`), or another entry of the run's
++  own (2). -/
++  | write (key : SynthInstanceCacheKey) (value : Option AbstractMVarsResult) (kind : UInt8) (before after : USize)
++  /-- The problem whose key missed last starts to apply its answer. -/
++  | applying
++  /-- What the problem whose key missed last came to: its answer kept (`true`), or an exception. -/
++  | done (kept : Bool)
++  /-- A memo of the run (`findMemo?`) answered under `key`. -/
++  | memo (key : SynthInstanceCacheKey)
++  deriving Inhabited
++
++/-- A thread's log (`CacheEvent`): how many searches are open, and its generation, which changes where the log is
++dropped while searches are open (`resetCacheLog`), which then read nothing of it. -/
++structure CacheLog where
++  generation : Nat := 0
++  openSearches : Nat := 0
++  events : Array CacheEvent := #[]
++  deriving Inhabited
+ 
+-def step : SynthM Bool := do
++private builtin_initialize cacheLogsRef : IO.Ref (Std.HashMap UInt64 CacheLog) ← IO.mkRef {}
++
++/-- Whether a search is open on the thread `tid` (`openCacheLog`): read without taking the logs. -/
++@[inline] private def cacheLogOpen (tid : UInt64) : BaseIO Bool := do
++  return ((← cacheLogsRef.get)[tid]?.map (·.openSearches != 0)).getD false
++
++/-- Adds `event` to this thread's log where a search is open on it. -/
++def logCacheEvent (event : CacheEvent) : BaseIO Unit := do
++  let tid ← IO.getTID
++  unless ← cacheLogOpen tid do return
++  cacheLogsRef.modify fun m =>
++    match m[tid]? with
++    | some log =>
++      if log.openSearches == 0 then m
++      else
++        let m := m.erase tid
++        let ⟨generation, openSearches, events⟩ := log
++        m.insert tid ⟨generation, openSearches, events.push event⟩
++    | none => m
++
++/-- Adds `events` to this thread's log where a search is open on it. -/
++def logCacheEvents (events : Array CacheEvent) : BaseIO Unit := do
++  if events.isEmpty then return
++  let tid ← IO.getTID
++  unless ← cacheLogOpen tid do return
++  cacheLogsRef.modify fun m =>
++    match m[tid]? with
++    | some log =>
++      if log.openSearches == 0 then m
++      else
++        let m := m.erase tid
++        let ⟨generation, openSearches, logged⟩ := log
++        m.insert tid ⟨generation, openSearches, logged ++ events⟩
++    | none => m
++
++/-!
++The loggers below make their entry themselves, after checking that a search is open on the thread: a caller runs them
++without heartbeats (`withoutHeartbeatsIO`), and passes them only what it holds already, so that a checked run allocates
++in its counted steps what a plain run does (`checkedSynthHeartbeats`).
++-/
++
++/-- Logs a lookup of the run's cache of instances (`CacheEvent.lookup`). -/
++@[noinline] def logLookup (key : SynthInstanceCacheKey) (found? : Option (Option AbstractMVarsResult)) (noMVars : Bool)
++    (maxResultSize : Nat) (context? : Option UInt64) (map : USize) : BaseIO Unit := do
++  unless sharedReplayEnabled do return
++  unless ← cacheLogOpen (← IO.getTID) do return
++  logCacheEvent (.lookup key found? noMVars maxResultSize context? map)
++
++/-- Logs a write to the run's cache of instances (`CacheEvent.write`). -/
++@[noinline] def logWrite (key : SynthInstanceCacheKey) (value : Option AbstractMVarsResult) (kind : UInt8)
++    (before after : USize) : BaseIO Unit := do
++  unless sharedReplayEnabled do return
++  unless ← cacheLogOpen (← IO.getTID) do return
++  logCacheEvent (.write key value kind before after)
++
++/-- Logs that the problem whose key missed last starts to apply its answer (`CacheEvent.applying`). -/
++@[noinline] def logApplying : BaseIO Unit := do
++  unless sharedReplayEnabled do return
++  logCacheEvent .applying
++
++/-- Logs what the problem whose key missed last came to (`CacheEvent.done`). -/
++@[noinline] def logDone (kept : Bool) : BaseIO Unit := do
++  unless sharedReplayEnabled do return
++  unless ← cacheLogOpen (← IO.getTID) do return
++  logCacheEvent (.done kept)
++
++/-- Logs a memo of the run that answered (`CacheEvent.memo`). -/
++@[noinline] def logMemo (key : SynthInstanceCacheKey) : BaseIO Unit := do
++  unless sharedReplayEnabled do return
++  unless ← cacheLogOpen (← IO.getTID) do return
++  logCacheEvent (.memo key)
++
++/-- Opens a search on this thread: the generation of its log, and where the search's entries start. -/
++def openCacheLog : BaseIO (Nat × Nat) := do
++  let tid ← IO.getTID
++  cacheLogsRef.modifyGet fun m =>
++    let log := m.getD tid {}
++    let m := m.erase tid
++    let ⟨generation, openSearches, events⟩ := log
++    ((generation, events.size), m.insert tid ⟨generation, openSearches + 1, events⟩)
++
++/-- Closes the search opened as `(generation, start)` (`openCacheLog`): with `want`, its entries, unless the log was
++dropped meanwhile. A log with no search open is emptied. -/
++def closeCacheLog (generation start : Nat) (want : Bool) : BaseIO (Option (Array CacheEvent)) := do
++  let tid ← IO.getTID
++  cacheLogsRef.modifyGet fun m =>
++    let log := m.getD tid {}
++    let m := m.erase tid
++    let ⟨g, openSearches, events⟩ := log
++    if g != generation || openSearches == 0 || start > events.size then
++      (none, m.insert tid ⟨g, openSearches, events⟩)
++    else
++      let slice := if want then some (events.extract start events.size) else none
++      let openSearches := openSearches - 1
++      (slice, m.insert tid ⟨g, openSearches, if openSearches == 0 then #[] else events⟩)
++
++/-- Drops this thread's log where searches are open on it: called at a problem posed outside instance search, where
++none is, unless an exception skipped closing one (`closeCacheLog`). -/
++def resetCacheLog : BaseIO Unit := do
++  let tid ← IO.getTID
++  unless ← cacheLogOpen tid do return
++  cacheLogsRef.modify fun m =>
++    match m[tid]? with
++    | some log => if log.openSearches == 0 then m else m.insert tid ⟨log.generation + 1, 0, #[]⟩
++    | none => m
 +
 +private unsafe def sameMessageLogUnsafe (a b : @& MessageLog) : Bool := ptrEq a b
 +
@@ -2610,7 +2750,7 @@ index 6a03f99..d1a273b 100644
  
  end SynthInstance
  
-@@ -925,11 +1730,17 @@ private def applyAbstractResult? (type : Expr) (abstResult? : Option AbstractMVa
+@@ -925,11 +1870,17 @@ private def applyAbstractResult? (type : Expr) (abstResult? : Option AbstractMVa
    check result
    return some result
  
@@ -2629,7 +2769,7 @@ index 6a03f99..d1a273b 100644
    let some abstResult := abstResult? | return none
    if abstResult.numMVars == 0 && abstResult.paramNames.isEmpty then
      /-
-@@ -937,29 +1748,741 @@ private def applyCachedAbstractResult? (type : Expr) (abstResult? : Option Abstr
+@@ -937,29 +1888,1006 @@ private def applyCachedAbstractResult? (type : Expr) (abstResult? : Option Abstr
      the `check` at `applyAbstractResult?`.
      This is an optimization.
      -/
@@ -2668,8 +2808,6 @@ index 6a03f99..d1a273b 100644
 -        -- See `applyCachedAbstractResult?` If new metavariables have **not** been introduced,
 -        -- we don't need to perform extra checks again when reusing result.
 -        modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert cacheKey (some { expr := result, paramNames := #[], mvars := #[] }) }
--    else
--      modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert cacheKey (some abstResult) }
 +/-!
 +### Sharing answers across `MetaM` runs
 +
@@ -2685,8 +2823,7 @@ index 6a03f99..d1a273b 100644
 +whatever the scope's guards watch. A run that adds or erases instances, or changes what unfolds, is
 +on its own.
 +-/
- 
--def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : MetaM (Option Expr) := do
++
 +private builtin_initialize goalSupportEnabled : Bool ←
 +  return (← IO.getEnv "LEANER_DISABLE_GOAL_SUPPORT") != some "1"
 +
@@ -2845,8 +2982,30 @@ index 6a03f99..d1a273b 100644
 +  if value.any (·.expr.hasFVar) then return
 +  slot.insert { result? := value, depthFree, cost }
 +
++/-- Keeps an answer that is not depth-free, at its depth, with what its search did with Lean's run cache
++(`replayOf?`), which a run replays as it takes the answer (`replay?`, S137). A full shard starts over, as for
++`SharedSlot.insert`. -/
++private def SharedSlot.storeReplay (slot : SharedSlot) (value : Option AbstractMVarsResult)
++    (steps : Array SharedReplayStep) (context : UInt64) (cost : SharedCost) : BaseIO Unit := do
++  let value := value.map fun r => { r with expr := r.expr.abstract slot.fvars }
++  if value.any (·.expr.hasFVar) then return
++  let answer : SharedSynthInstanceAnswer := { result? := value, depthFree := false, cost, replay? := some (steps, context) }
++  slot.shard.modify fun (size, c) =>
++    if size < sharedSynthInstanceShardCapacity then (size + 1, c.insert slot.key answer)
++    else (1, ({} : PersistentHashMap _ _).insert slot.key answer)
++
++/-- The answer kept for the problem at its depth with what its search did with Lean's run cache
++(`SharedSlot.storeReplay`): with the support's free variables put back, what a run that uses it is charged, the steps,
++and the number of the settings its search ran under. -/
++private def SharedSlot.findReplay? (slot : SharedSlot) :
++    BaseIO (Option (Option AbstractMVarsResult × SharedCost × Array SharedReplayStep × UInt64)) := do
++  let some a := (← slot.shard.get).2.find? slot.key | return none
++  let some (steps, context) := a.replay? | return none
++  return some (a.result?.map fun r => { r with expr := r.expr.instantiateRev slot.fvars }, a.cost, steps, context)
++
 +private builtin_initialize sharedOutcomesEnabled : Bool ←
 +  return (← IO.getEnv "LEANER_DISABLE_SHARED_OUTCOMES") != some "1"
++
 +
 +/-- Whether `n` names a universe metavariable of a table key (see `MkTableKey`), which behaves unlike
 +a universe parameter of the context. -/
@@ -2965,6 +3124,23 @@ index 6a03f99..d1a273b 100644
 +      if a.classSets == #[classes] then return some (slot, a, classes)
 +  return none
 +
++/-- Writes `value` under `key` in the run's cache of instances, between `noteCacheWriting` and `noteCacheWritten`, and in
++a checked run notes the write in the thread's log where a search is open on it (`SynthInstance.CacheEvent.write`, of kind
++`kind`). The note costs no heartbeats, and holds no map. -/
++private def writeInstanceCache (key : SynthInstanceCacheKey) (value : Option AbstractMVarsResult) (kind : UInt8) :
++    MetaM Unit := do
++  unless SynthInstance.sharedReplayEnabled && (← getOptions).natNeZero `synthInstance.sharedScope do
++    noteCacheWriting 2
++    modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert key value }
++    noteCacheWritten 2
++    return
++  let before := stateAddr (← get).cache.synthInstance
++  noteCacheWriting 2
++  modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert key value }
++  noteCacheWritten 2
++  let after := stateAddr (← get).cache.synthInstance
++  withoutHeartbeatsIO <| SynthInstance.logWrite key value kind before after
++
 +/-- What the cache keeps for a problem: the instantiated result when applying it again needs no
 +further checks (see `applyCachedAbstractResult?`), otherwise the abstracted one. -/
 +private def cacheValue (kind : PreprocessKind) (abstResult? : Option AbstractMVarsResult) (result? : Option Expr) : Option AbstractMVarsResult := do
@@ -2977,9 +3153,7 @@ index 6a03f99..d1a273b 100644
 +private def cacheResult (cacheKey : SynthInstanceCacheKey) (kind : PreprocessKind) (abstResult? : Option AbstractMVarsResult)
 +    (result? : Option Expr) : MetaM Unit := do
 +  let value := cacheValue kind abstResult? result?
-+  noteCacheWriting 2
-+  modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert cacheKey value }
-+  noteCacheWritten 2
++  writeInstanceCache cacheKey value 0
 +
 +/-- For each state of the reducibility settings of the module's own declarations (`reducibilityCoreExt`), which
 +`attribute [reducible] d` and a metaprogram's `setReducibilityStatus` change for a `d` of the module: a number, with an
@@ -3072,16 +3246,19 @@ index 6a03f99..d1a273b 100644
 +  let some decls ← memoDecls? key | return none
 +  -- `Expr.equal` also compares binder annotations, which a search reads: an instance-implicit argument is a subgoal.
 +  match value.expr with
-+  | .app _ made => return if made.equal decls then some value else none
++  | .app _ made =>
++    unless made.equal decls do return none
++    -- A search that takes it is replayed only where the search that left it is too (`replayOf?`).
++    if (← getOptions).natNeZero `synthInstance.sharedScope then
++      withoutHeartbeatsIO <| SynthInstance.logMemo key
++    return some value
 +  | _ => return none
 +
 +/-- Keeps `value decls` under the memo key `key` in the run's cache, where `decls` are the declarations the search
 +can read now (`memoDecls?`); nothing where one of them mentions a metavariable. -/
 +private def rememberMemo (key : SynthInstanceCacheKey) (value : Expr → AbstractMVarsResult) : MetaM Unit := do
 +  let some decls ← memoDecls? key | return
-+  noteCacheWriting 2
-+  modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert key (some (value decls)) }
-+  noteCacheWritten 2
++  writeInstanceCache key (some (value decls)) 2
 +
 +/-- What a search reads of the metavariables that `abstractMVars` keeps as they are in the abstracted problem `e`,
 +those of lower depths, beyond their identity: their instantiated types, which assignments change while the problem
@@ -3268,9 +3445,7 @@ index 6a03f99..d1a273b 100644
 +private def rememberReads (key : SynthInstanceCacheKey) (reads? : Option SynthInstance.ReadSet) : MetaM Unit := do
 +  let some reads := reads? | return
 +  let value : AbstractMVarsResult := { paramNames := reads.classes, mvars := #[], expr := mkConst `_instanceReads }
-+  noteCacheWriting 2
-+  modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert (readsKey key) (some value) }
-+  noteCacheWritten 2
++  writeInstanceCache (readsKey key) (some value) 2
 +
 +/-- What the search for `key`, whose answer the run's cache holds, read. -/
 +private def cachedReads? (key : SynthInstanceCacheKey) : MetaM (Option (Array Name)) := do
@@ -3314,16 +3489,242 @@ index 6a03f99..d1a273b 100644
 +private def rememberContext (key : SynthInstanceCacheKey) (context? : Option UInt64) : MetaM Unit := do
 +  let some context := context? | return
 +  let value : AbstractMVarsResult := { paramNames := #[], mvars := #[], expr := mkRawNatLit context.toNat }
-+  noteCacheWriting 2
-+  modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert (contextKey key) (some value) }
-+  noteCacheWritten 2
++  writeInstanceCache (contextKey key) (some value) 1
 +
-+/-- Whether the answer the run's cache holds for `key` is the one a search made now would find (`answerContext?`). -/
-+private def cachedHistoryFree (key : SynthInstanceCacheKey) (maxResultSize : Nat) : MetaM Bool := do
-+  let some context ← answerContext? maxResultSize | return false
++/-- Whether the run's cache notes beside the answer it holds for `key` the settings numbered `context?`
++(`rememberContext`); `false` for `none`. -/
++private def cachedUnder (key : SynthInstanceCacheKey) (context? : Option UInt64) : MetaM Bool := do
++  let some context := context? | return false
 +  return match (← get).cache.synthInstance.find? (contextKey key) with
 +    | some (some r) => r.expr.rawNatLit? == some context.toNat
 +    | _ => false
++
++/-- Whether the answer the run's cache holds for `key` is the one a search made now would find (`answerContext?`). -/
++private def cachedHistoryFree (key : SynthInstanceCacheKey) (maxResultSize : Nat) : MetaM Bool := do
++  cachedUnder key (← answerContext? maxResultSize)
++
++/-!
++### Replaying what a search did with Lean's run cache (S137)
++
++A search that poses nested problems (`synthPending`) reads their answers in Lean's run cache and leaves them there,
++keyed without the settings they were found under, so an answer taken from the scope as it is stands only for a
++depth-free search (`SharedSlot.insert`, B695). The scope keeps an answer that is not depth-free, at its depth, with what
++its search did with the cache (`SharedReplayStep`), read from the thread's log (`replayOf?`): in order, each problem's
++key looked up and what the cache held, and for a problem that missed, what its own search did and the answer it kept,
++with the number of the settings noted beside it (`rememberContext`). A run takes such an answer only where its cache
++holds at each step what the search found there, with the same number beside it, or nothing where the search found
++nothing (`replaySteps`), under the settings the search ran under (`answerContext?`); it then leaves in its cache what
++the search left there. Lean's search in the run would read the same: each of its steps reads what the search read,
++under the same settings and environment, which the scope's key and guards hold. Where the run's cache holds the answer
++to a problem that the search searched for, Lean takes it there and searches no further, and so does the replay, for a
++problem whose answer is applied as Lean applies one it finds there (`alone`). Otherwise the run searches.
++-/
++
++/-- The key of a problem that a search posed in the local context `lctx`, with the search's support `fvars`
++abstracted (`SharedReplayKey`); `some none` where it names a metavariable, or a free variable or local instance that
++`lctx` does not declare, which the search made and no other search can pose; `none` where it names a declaration of
++`lctx` outside the support. -/
++private def replayKey? (lctx : LocalContext) (fvars : Array Expr) (key : SynthInstanceCacheKey) :
++    Option (Option SharedReplayKey) := Id.run do
++  if key.type.hasMVar then return some none
++  let inSupport (id : FVarId) : Bool := fvars.any (·.fvarId! == id)
++  let mut made := false
++  let mut localInsts := #[]
++  for li in key.localInsts do
++    let id := li.fvar.fvarId!
++    match fvars.findIdx? (·.fvarId! == id) with
++    | some i => localInsts := localInsts.push (li.className, i)
++    | none => if lctx.contains id then return none else made := true
++  if key.type.hasFVar then
++    if key.type.hasAnyFVar fun f => f.name != `__wild__ && !inSupport f && lctx.contains f then return none
++    if key.type.hasAnyFVar fun f => f.name != `__wild__ && !inSupport f then made := true
++  if made then return some none
++  return some (some { type := key.type.abstract fvars, localInsts, synthPendingDepth := key.synthPendingDepth })
++
++/-- An answer of the run's cache with the support's free variables `fvars` abstracted; `none` where it names a
++metavariable or another free variable. -/
++private def replayValue? (fvars : Array Expr) (value : Option AbstractMVarsResult) :
++    Option (Option AbstractMVarsResult) :=
++  match value with
++  | none => some none
++  | some r =>
++    if !r.mvars.isEmpty || r.expr.hasMVar then none
+     else
+-      modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert cacheKey (some abstResult) }
++      let expr := r.expr.abstract fvars
++      if expr.hasFVar then none else some (some { r with expr })
++
++/-- A problem whose key missed, while `replayOf?` reads what its search did. -/
++private structure ReplayBlock where
++  key : SynthInstanceCacheKey
++  replayKey? : Option SharedReplayKey
++  noMVars : Bool
++  maxResultSize : Nat
++  steps : Array SharedReplayStep := #[]
++  value? : Option (Option AbstractMVarsResult) := none
++  kept : Bool := false
++  applying : Bool := false
++  posed : Bool := false
++  context? : Option UInt64 := none
++
++/-- The most entries of the thread's log that a kept answer is read from. -/
++private def replayEventLimit : Nat := 4096
++
++/-- Adds `step` to the innermost problem of `blocks`, or to `top`. -/
++@[inline] private def pushReplayStep (blocks : Array ReplayBlock) (top : Array SharedReplayStep)
++    (step : SharedReplayStep) : Array ReplayBlock × Array SharedReplayStep :=
++  if blocks.isEmpty then (blocks, top.push step)
++  else (blocks.modify (blocks.size - 1) fun b => { b with steps := b.steps.push step }, top)
+ 
+-def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : MetaM (Option Expr) := do
++/--
++What a search whose answer the scope may keep did with Lean's run cache (`SharedReplayStep`), read from what the thread
++logged while it was open (`events`), with its support `fvars` abstracted, in its local context `lctx`. `none` where the
++log shows what a replay cannot redo:
++* a map of the cache that no logged write made, from `openAddr`, the map when the search began, to `closeAddr`, the
++  map when it ended: a cache put back or emptied (`savingCache`, `withFreshCache`, `modifyEnv`);
++* a memo of the run that the search did not leave itself (`findMemo?`): with it, the search skipped a search that
++  Lean makes, and the problems that search poses, which the log does not show;
++* a problem posed while the search applied its own answer, which a run that takes the answer applies again
++  (`applyCachedAbstractResult?`);
++* a key that names a declaration outside the support;
++* a problem left without its outcome, after an exception the log does not show.
++-/
++private def replayOf? (events : Array SynthInstance.CacheEvent) (openAddr closeAddr : USize) (lctx : LocalContext)
++    (fvars : Array Expr) : Option (Array SharedReplayStep) := Id.run do
++  if events.size > replayEventLimit then return none
++  let mut expected := openAddr
++  let mut top : Array SharedReplayStep := #[]
++  let mut applying := false
++  let mut blocks : Array ReplayBlock := #[]
++  let mut own : Std.HashSet SynthInstanceCacheKey := {}
++  for event in events do
++    match event with
++    | .lookup key found? noMVars maxResultSize context? map =>
++      if map != expected then return none
++      if let some b := blocks.back? then
++        if b.applying then blocks := blocks.modify (blocks.size - 1) ({ · with posed := true })
++      else if applying then return none
++      let some rk? := replayKey? lctx fvars key | return none
++      match found? with
++      | some value =>
++        let some replayKey := rk? | continue
++        let some value := replayValue? fvars value | return none
++        let some context := context? | return none
++        (blocks, top) := pushReplayStep blocks top (.hit replayKey value maxResultSize context)
++      | none => blocks := blocks.push { key, replayKey? := rk?, noMVars, maxResultSize }
++    | .write key value kind before after =>
++      if before != expected then return none
++      expected := after
++      if kind == 2 then
++        own := own.insert key
++        continue
++      let some b := blocks.back? | return none
++      if kind == 0 then
++        unless b.key == key && !b.kept do return none
++        let some value := (if b.replayKey?.isSome then replayValue? fvars value else some none) | return none
++        blocks := blocks.modify (blocks.size - 1) ({ · with value? := some value, kept := true })
++      else
++        unless contextKey b.key == key && b.kept && b.context?.isNone do return none
++        let some n := value.bind (·.expr.rawNatLit?) | return none
++        blocks := blocks.modify (blocks.size - 1) ({ · with context? := some n.toUInt64 })
++    | .applying =>
++      if blocks.isEmpty then applying := true
++      else blocks := blocks.modify (blocks.size - 1) ({ · with applying := true })
++    | .done kept =>
++      let some b := blocks.back? | return none
++      blocks := blocks.pop
++      unless kept == b.kept do return none
++      let step := SharedReplayStep.search b.replayKey? b.steps (if b.kept then b.value? else none)
++        (b.noMVars && !b.posed) b.maxResultSize b.context?
++      (blocks, top) := pushReplayStep blocks top step
++    | .memo key => unless own.contains key do return none
++  unless blocks.isEmpty && expected == closeAddr do return none
++  return some top
++
++/-- A replay's state: the run's cache of instances as the replayed search leaves it, and what the threads' logs note of
++it (`SynthInstance.CacheEvent`). -/
++private structure ReplayState where
++  map : SynthInstanceCache
++  events : Array SynthInstance.CacheEvent := #[]
++
++private def instReplayKey (fvars : Array Expr) (key : SharedReplayKey) : SynthInstanceCacheKey :=
++  { localInsts := key.localInsts.map fun (className, i) => { className, fvar := fvars[i]! }
++    type := key.type.instantiateRev fvars, synthPendingDepth := key.synthPendingDepth }
++
++private def instReplayValue (fvars : Array Expr) (value : Option AbstractMVarsResult) : Option AbstractMVarsResult :=
++  value.map fun r => { r with expr := r.expr.instantiateRev fvars }
++
++/-- Whether two answers of the run's cache are the same terms, binder annotations included (`Expr.equal`): a replay stands
++for a search only where the cache holds what the search read there. -/
++private def sameAnswer (a b : Option AbstractMVarsResult) : Bool :=
++  match a, b with
++  | none, none => true
++  | some a, some b =>
++    a.paramNames == b.paramNames && a.mvars.size == b.mvars.size &&
++      (a.mvars.zip b.mvars).all (fun (x, y) => x.equal y) && a.expr.equal b.expr
++  | _, _ => false
++
++/-- The number of the settings noted beside the answer `map` holds for `key` (`rememberContext`). -/
++private def contextIn (map : SynthInstanceCache) (key : SynthInstanceCacheKey) : Option Nat :=
++  match map.find? (contextKey key) with
++  | some (some r) => r.expr.rawNatLit?
++  | _ => none
++
++private def replayWrite (key : SynthInstanceCacheKey) (value : Option AbstractMVarsResult) (kind : UInt8) :
++    StateM ReplayState Unit :=
++  modify fun s =>
++    let before := stateAddr s.map
++    let map := s.map.insert key value
++    { map, events := s.events.push (.write key value kind before (stateAddr map)) }
++
++/-- Replays `steps` with the support's free variables `fvars` put back: `false` where the cache does not hold what the
++search found there. -/
++private partial def replaySteps (fvars : Array Expr) (steps : Array SharedReplayStep) : StateM ReplayState Bool := do
++  for step in steps do
++    match step with
++    | .hit key value maxResultSize context =>
++      let key := instReplayKey fvars key
++      let s ← get
++      let found := s.map.find? key
++      let same := match found with
++        | some v => sameAnswer v (instReplayValue fvars value)
++        | none => false
++      unless same && contextIn s.map key == some context.toNat do return false
++      set { s with events := s.events.push (.lookup key found true maxResultSize (some context) (stateAddr s.map)) }
++    | .search none steps .. =>
++      unless (← replaySteps fvars steps) do return false
++    | .search (some key) steps value? alone maxResultSize context? =>
++      let key := instReplayKey fvars key
++      let s ← get
++      match s.map.find? key with
++      | some found =>
++        -- Lean takes the answer the cache holds, and searches no further.
++        let (some value, some context) := (value?, context?) | return false
++        unless alone && sameAnswer found (instReplayValue fvars value) && contextIn s.map key == some context.toNat do
++          return false
++        set { s with events := s.events.push (.lookup key (some found) true maxResultSize (some context) (stateAddr s.map)) }
++      | none =>
++        set { s with events := s.events.push (.lookup key none alone maxResultSize none (stateAddr s.map)) }
++        unless (← replaySteps fvars steps) do return false
++        match value? with
++        | none => modify fun s => { s with events := s.events.push (.done false) }
++        | some value =>
++          modify fun s => { s with events := s.events.push .applying }
++          replayWrite key (instReplayValue fvars value) 0
++          if let some context := context? then
++            replayWrite (contextKey key) (some { paramNames := #[], mvars := #[], expr := mkRawNatLit context.toNat }) 1
++          modify fun s => { s with events := s.events.push (.done true) }
++  return true
++
++/-- Replays an answer's steps (`replaySteps`) against the run's cache, which must be under the settings numbered
++`context` that the answer's search ran under: the cache with what the search left there, and the entries for the
++thread's log; `none` where the settings differ, or the cache does not hold what the search found there. -/
++private def replay? (fvars : Array Expr) (steps : Array SharedReplayStep) (context : UInt64) (maxResultSize : Nat) :
++    MetaM (Option ReplayState) := do
++  unless (← answerContext? maxResultSize) == some context do return none
++  let (ok, s) := Id.run <| (replaySteps fvars steps).run { map := (← get).cache.synthInstance }
++  return if ok then some s else none
 +
 +/-- Records the failures of the closed subgoals an exhausted search leaves without an answer, for the
 +current context (`memoContext?`): in the run's cache, for subgoals made as each was (`shapes`), under the local
@@ -3345,9 +3746,7 @@ index 6a03f99..d1a273b 100644
 +    let cost := costs.getD type {}
 +    -- Kept with what its search cost, which a run that the failure answers is charged (`failureValue`).
 +    unless cost.members.isEmpty do
-+      noteCacheWriting 2
-+      modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert key (some (failureValue cost depthFree decls)) }
-+      noteCacheWritten 2
++      writeInstanceCache key (some (failureValue cost depthFree decls)) 2
 +    -- Only depth-free failures are kept (`SharedSlot.insert`).
 +    if sharedOutcomesEnabled || !depthFree then continue
 +    if let some slot ← sharedSlot? cacheKey maxResultSize (subgoalFailure := true) then slot.store none depthFree cost
@@ -3368,13 +3767,18 @@ index 6a03f99..d1a273b 100644
 +-/
 +@[noinline] private def keepOutcome (cacheKey : SynthInstanceCacheKey) (kind : PreprocessKind)
 +    (outcome : SynthInstance.Outcome) (result? : Option Expr) (heartbeats : Nat) (shared? : Option SharedSlot)
-+    (depthFree : Bool) (maxResultSize : Nat) (historyFree : Bool) : MetaM Unit := do
++    (depthFree : Bool) (maxResultSize : Nat) (historyFree : Bool) (replay? : Option (Array SharedReplayStep)) :
++    MetaM Unit := do
 +  if historyFree then
-+    rememberContext cacheKey (← answerContext? maxResultSize)
++    let context? ← answerContext? maxResultSize
++    rememberContext cacheKey context?
 +    let rootCost := if outcome.rootCost.members.isEmpty then { members := #[cacheKey.type.hash.toNat, heartbeats] }
 +      else outcome.rootCost.addFirst (heartbeats - outcome.attributed)
 +    if let some slot := shared? then
 +      if depthFree then withoutHeartbeatsIO <| slot.store (cacheValue kind outcome.result? result?) depthFree rootCost
++      -- With what its search did with Lean's run cache, which a run that takes it replays (S137).
++      else if let (some steps, some context) := (replay?, context?) then
++        withoutHeartbeatsIO <| slot.storeReplay (cacheValue kind outcome.result? result?) steps context rootCost
 +    rememberFailedSubgoals outcome.failed outcome.costs outcome.shapes maxResultSize depthFree
 +    shareOutcomes outcome.reusable outcome.costs outcome.shapes maxResultSize
 +  rememberReads cacheKey outcome.rootReads?
@@ -3387,7 +3791,14 @@ index 6a03f99..d1a273b 100644
    let opts ← getOptions
    let maxResultSize := maxResultSize?.getD (synthInstance.maxSize.get opts)
    withTraceNode `Meta.synthInstance
-@@ -974,12 +2497,66 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
+@@ -971,15 +2899,109 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
+     let type ← instantiateMVars type
+     let { type, cacheKeyType, kind } ← preprocess type
+     let cacheKey := { localInsts, type := cacheKeyType, synthPendingDepth := (← read).synthPendingDepth }
++    let checked := opts.natNeZero `synthInstance.sharedScope
++    -- What the searches do with Lean's run cache is logged while one whose answer the scope may keep is open on the
++    -- thread (`SynthInstance.CacheEvent`, S137); none is, at a problem posed outside instance search.
++    if checked && !nested then withoutHeartbeatsIO SynthInstance.resetCacheLog
      match (← get).cache.synthInstance.find? cacheKey with
      | some abstResult? =>
        trace[Meta.synthInstance.cache] "cached: {type}"
@@ -3396,12 +3807,18 @@ index 6a03f99..d1a273b 100644
 +        report (← cachedReads? cacheKey)
 +        -- An answer that a search made now need not find makes the searches this one is nested in depend on what the
 +        -- run did before (`answerContext?`).
-+        if nested && opts.natNeZero `synthInstance.sharedScope then
-+          unless (← cachedHistoryFree cacheKey maxResultSize) do SynthInstance.noteHistoryHit
++        if nested && checked then
++          let context? ← answerContext? maxResultSize
++          unless (← cachedUnder cacheKey context?) do SynthInstance.noteHistoryHit
++          SynthInstance.logLookup cacheKey (some abstResult?) (kind matches .noMVars) maxResultSize context?
++            (stateAddr (← get).cache.synthInstance)
 +      let result? ← applyCachedAbstractResult? type kind abstResult?
        trace[Meta.synthInstance] "result {result?} (cached)"
        return result?
      | none =>
++      if checked then
++        withoutHeartbeatsNoThrow do
++          SynthInstance.logLookup cacheKey none (kind matches .noMVars) maxResultSize none (stateAddr (← get).cache.synthInstance)
 +      /- What the scope holds depends on what the runs before shared, so finding, keeping and noting what
 +      it holds is not charged, and an answer of another run is charged as its search was, applying it
 +      included, in full: Lean's own cache missed, so Lean would search now (`chargeFor`). A run's heartbeats
@@ -3416,13 +3833,35 @@ index 6a03f99..d1a273b 100644
 +            -- Lean's own cache missed, so Lean searches now, with a new table: every problem is charged.
 +            chargeFor none cost
 +          Lean.Turbo.charge charged
-+          noteCacheWriting 2
-+          modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert cacheKey abstResult? }
-+          noteCacheWritten 2
++          writeInstanceCache cacheKey abstResult? 0
 +          withoutHeartbeatsNoThrow do rememberContext cacheKey (← answerContext? maxResultSize)
++          withoutHeartbeatsIO SynthInstance.logApplying
 +          let result? ← withoutHeartbeats (applyCachedAbstractResult? type kind abstResult?)
++          withoutHeartbeatsIO <| SynthInstance.logDone true
 +          trace[Meta.synthInstance] "result {result?} (shared)"
 +          return result?
++        -- An answer that is not depth-free, where the run's cache holds what its search found there: the run leaves in
++        -- its cache what the search left there, which the answer's cost counts, as Lean's search would (S137).
++        if SynthInstance.sharedReplayEnabled then
++          if let some (abstResult?, cost, steps, context) ← withoutHeartbeatsIO slot.findReplay? then
++            if let some replayed ← withoutHeartbeatsNoThrow (replay? slot.fvars steps context maxResultSize) then
++              trace[Meta.synthInstance.cache] "shared, replayed: {type}"
++              let charged ← withoutHeartbeatsNoThrow do
++                report none
++                chargeFor none cost
++              Lean.Turbo.charge charged
++              withoutHeartbeatsNoThrow do
++                noteCacheWriting 2
++                modify fun s => { s with cache.synthInstance := replayed.map }
++                noteCacheWritten 2
++                SynthInstance.logCacheEvents replayed.events
++              writeInstanceCache cacheKey abstResult? 0
++              withoutHeartbeatsNoThrow do rememberContext cacheKey (← answerContext? maxResultSize)
++              withoutHeartbeatsIO SynthInstance.logApplying
++              let result? ← withoutHeartbeats (applyCachedAbstractResult? type kind abstResult?)
++              withoutHeartbeatsIO <| SynthInstance.logDone true
++              trace[Meta.synthInstance] "result {result?} (shared, replayed)"
++              return result?
        trace[Meta.synthInstance.cache] "new: {type}"
 -      let abstResult? ← withNewMCtxDepth (allowLevelAssignments := true) do
 +      if let some slot := shared? then
@@ -3441,22 +3880,30 @@ index 6a03f99..d1a273b 100644
 +          withoutHeartbeatsIO (report none)
 +          -- Lean searches this problem again: the run is charged what the search for the one alike took.
 +          Lean.Turbo.charge (value.mvars[0]?.bind (·.rawNatLit?) |>.getD 0)
-+          if stuck then Meta.throwIsDefEqStuck
-+          noteCacheWriting 2
-+          modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert cacheKey none }
-+          noteCacheWritten 2
++          if stuck then
++            if checked then withoutHeartbeatsIO <| SynthInstance.logDone false
++            Meta.throwIsDefEqStuck
++          writeInstanceCache cacheKey none 0
 +          withoutHeartbeatsNoThrow do rememberContext cacheKey (← answerContext? maxResultSize)
++          if checked then withoutHeartbeatsIO <| SynthInstance.logDone true
 +          return none
 +      let synthPendingCount ← SynthInstance.synthPendingCountRef.get
 +      let historyHits ← withoutHeartbeatsIO SynthInstance.historyHits
 +      let messages ← withoutHeartbeatsNoThrow do return (← getThe Core.State).messages
 +      let enclosingReads ← withoutHeartbeatsIO SynthInstance.takeNestedReads
++      -- What the search does with Lean's run cache, for an answer that is not depth-free (S137).
++      let frame? ← if SynthInstance.sharedReplayEnabled && shared?.isSome then
++          withoutHeartbeatsNoThrow do
++            let s ← get
++            let log ← SynthInstance.openCacheLog
++            pure (some (log, stateAddr s.cache.synthInstance))
++        else pure none
 +      let start ← IO.getNumHeartbeats
 +      let outcome ← try withNewMCtxDepth (allowLevelAssignments := true) do
          match kind with
          | .noMVars =>
            /-
-@@ -1001,14 +2578,48 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
+@@ -1001,14 +3023,60 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
            **Note**: We should remove `preprocessOutParam` from the following line as soon as
            Mathlib refactors `OrderDual`.
            -/
@@ -3469,6 +3916,8 @@ index 6a03f99..d1a273b 100644
 +      catch ex =>
 +        let spent := (← IO.getNumHeartbeats) - start
 +        withoutHeartbeats do
++          if let some ((generation, logStart), _) := frame? then
++            discard <| SynthInstance.closeCacheLog generation logStart false
 +          discard SynthInstance.takeNestedReads
 +          report none
 +          if let .internal id _ := ex then
@@ -3476,6 +3925,7 @@ index 6a03f99..d1a273b 100644
 +            if id == isDefEqStuckExceptionId && (← SynthInstance.historyHits) == historyHits &&
 +                (← SynthInstance.quietSince messages) then
 +              rememberStuckProblem stuckKey? true spent
++          if checked then SynthInstance.logDone false
 +        throw ex
 +      let abstResult? := outcome.result?
 +      if abstResult?.isNone then
@@ -3483,6 +3933,7 @@ index 6a03f99..d1a273b 100644
 +        withoutHeartbeatsNoThrow do
 +          if (← SynthInstance.historyHits) == historyHits && (← SynthInstance.quietSince messages) then
 +            rememberStuckProblem stuckKey? false spent
++      if checked then withoutHeartbeatsIO SynthInstance.logApplying
        let result? ← applyAbstractResult? type abstResult?
 +      let heartbeats := (← IO.getNumHeartbeats) - start
        trace[Meta.synthInstance] "result {result?}"
@@ -3491,15 +3942,23 @@ index 6a03f99..d1a273b 100644
 +      -- before it (B687, B694).
 +      let historyFree ← withoutHeartbeatsNoThrow do
 +        return historyHits == (← SynthInstance.historyHits) && (← SynthInstance.quietSince messages)
++      -- What the search did with Lean's run cache, for an answer that is not depth-free (`replayOf?`).
++      let replay? ← match frame?, shared? with
++        | some ((generation, logStart), openAddr), some slot => withoutHeartbeatsNoThrow do
++          let want := !depthFree && historyFree
++          let some events ← SynthInstance.closeCacheLog generation logStart want | return none
++          return replayOf? events openAddr (stateAddr (← get).cache.synthInstance) (← getLCtx) slot.fvars
++        | _, _ => pure none
        cacheResult cacheKey kind abstResult? result?
 +      -- What the search keeps for later searches is not charged (`keepOutcome`).
 +      withoutHeartbeatsNoThrow do
-+        keepOutcome cacheKey kind outcome result? heartbeats shared? depthFree maxResultSize historyFree
++        keepOutcome cacheKey kind outcome result? heartbeats shared? depthFree maxResultSize historyFree replay?
 +        -- What accepting the answer read of nested searches counts too.
 +        let accepted ← SynthInstance.takeNestedReads
 +        report enclosingReads
 +        report (outcome.rootReads?.map (·.classes))
 +        report accepted
++        if checked then SynthInstance.logDone true
        return result?
  
 +def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : MetaM (Option Expr) := do
@@ -3508,7 +3967,7 @@ index 6a03f99..d1a273b 100644
  def synthInstance? (type : Expr) (maxResultSize? : Option Nat := none) : MetaM (Option Expr) := do profileitM Exception "typeclass inference" (← getOptions) (decl := type.getAppFn.constName?.getD .anonymous) do
    synthInstanceCore? type maxResultSize?
  
-@@ -1035,6 +2646,7 @@ def synthInstance (type : Expr) (maxResultSize? : Option Nat := none) : MetaM Ex
+@@ -1035,6 +3103,7 @@ def synthInstance (type : Expr) (maxResultSize? : Option Nat := none) : MetaM Ex
  set_option compiler.ignoreBorrowAnnotation true in
  @[export lean_synth_pending]
  private def synthPendingImp (mvarId : MVarId) : MetaM Bool := withIncRecDepth <| mvarId.withContext do
@@ -3516,7 +3975,7 @@ index 6a03f99..d1a273b 100644
    let mvarDecl ← mvarId.getDecl
    match mvarDecl.kind with
    | .syntheticOpaque => return false
-@@ -1079,5 +2691,6 @@ builtin_initialize
+@@ -1079,5 +3148,6 @@ builtin_initialize
    registerTraceClass `Meta.synthInstance.unusedArgs
    registerTraceClass `Meta.synthInstance.newAnswer
    registerTraceClass `Meta.synthInstance.cache

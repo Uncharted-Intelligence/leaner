@@ -219,6 +219,30 @@ structure SharedCost where
   members : Array Nat := #[]
   deriving Inhabited
 
+/-- The key of a problem of Lean's run cache that a search posed, as the scope keeps it: its type with the free
+variables of the search's support abstracted, its local instances as their classes and positions in the support, and
+its `synthPending` depth. -/
+structure SharedReplayKey where
+  type : Expr
+  localInsts : Array (Name × Nat)
+  synthPendingDepth : Nat
+  deriving Inhabited
+
+/-- One step of what a search did with Lean's run cache, which a run that takes the search's answer from the scope
+replays (`Lean.Meta.SynthInstance`'s `replaySteps`, S137). -/
+inductive SharedReplayStep where
+  /-- The cache held `value` for the problem `key`, posed with the size limit `maxResultSize`, and beside it the
+  number `context` of the settings it was found under (`rememberContext`). -/
+  | hit (key : SharedReplayKey) (value : Option AbstractMVarsResult) (maxResultSize : Nat) (context : UInt64)
+  /-- The cache held nothing for the problem `key`, which was searched for with `steps`, and kept `value?` with the
+  number `context?` beside it; `value?` is `none` where the search threw. `key` is `none` for a problem no other
+  search can pose, whose key names a metavariable, or a free variable or local instance, that the search made.
+  `alone`: the problem has no metavariables, and applying its answer posed no problem, so that a run whose cache
+  already holds the same answer takes it there as the search would have. -/
+  | search (key : Option SharedReplayKey) (steps : Array SharedReplayStep) (value? : Option (Option AbstractMVarsResult))
+      (alone : Bool) (maxResultSize : Nat) (context? : Option UInt64)
+  deriving Inhabited
+
 /-- A shared answer. `depthFree` answers were found without a nested `synthPending` call, the only
 place a search reads its depth, so they hold at every depth and are stored at depth 0. -/
 structure SharedSynthInstanceAnswer where
@@ -229,6 +253,9 @@ structure SharedSynthInstanceAnswer where
   classSets : Array (Array Name) := #[]
   /-- What a run that uses it is charged. -/
   cost : SharedCost := {}
+  /-- For an answer that is not depth-free, kept at its depth: what its search did with Lean's run cache, which a run
+  replays as it takes the answer, and the number of the settings the search ran under (`answerContext?`) (S137). -/
+  replay? : Option (Array SharedReplayStep × UInt64) := none
 
 /-- Instantiated declaration types and values for one exact metavariable context. Holding both the
 context and original expressions keeps their addresses valid; changing or restoring assignments
