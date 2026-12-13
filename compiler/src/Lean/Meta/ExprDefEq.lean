@@ -2578,7 +2578,7 @@ after unfolding whole structure instances, are what a search over such binders r
 -/
 private def sharedDefEqSlot? (t s : Expr) : MetaM (Option SharedDefEqSlot) := do
   if t.approxDepth < 4 && s.approxDepth < 4 then return none
-  let some scope ← sharedScope? | return none
+  let some scope ← cleanSharedScope? | return none
   let localInsts ← getLocalInstances
   -- One temporary application lets the traversals visit subterms shared by the
   -- two sides once. Its children remain at the same binder depth.

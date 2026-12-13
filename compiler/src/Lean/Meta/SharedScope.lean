@@ -410,11 +410,20 @@ private def sharedScopeOf? (opts : Options) (diag : Bool) (ctx : Context) (env :
 
 /-- The run's scope: the registered one when its guards hold for the run's environment, otherwise
 the variant for the run's guard states. Costs no heartbeats: the option is read without allocating
-(`Options.natNeZero`), and finding the scope is not charged. -/
+(`Options.natNeZero`), and finding the scope is not charged. Leaner's own code asks `cleanSharedScope?`,
+which shares nothing while Meta's caches are not clean. This function keeps the parameters it reads, so that
+its reduced-arity version `sharedScope?._redArg`, which separately compiled code calls in its place, keeps
+its signature (`scripts/check-ir-abi.py`, B738). -/
 @[inline] def sharedScope? : MetaM (Option SharedSynthInstanceScope) := do
   let opts ← getOptions
   unless opts.natNeZero `synthInstance.sharedScope do return none
-  -- Nothing is shared while Meta's caches may hold what Lean found under other settings (`cachesClean`, B730).
+  withoutHeartbeatsIO (sharedScopeOf? opts (← readThe Core.Context).diag (← read) (← getEnv))
+
+/-- The run's scope (`sharedScope?`) while Meta's caches are clean: nothing is shared while they may hold what Lean
+found under other settings (`cachesClean`, B730). -/
+@[inline] def cleanSharedScope? : MetaM (Option SharedSynthInstanceScope) := do
+  let opts ← getOptions
+  unless opts.natNeZero `synthInstance.sharedScope do return none
   unless ← cachesCleanUnder opts do return none
   withoutHeartbeatsIO (sharedScopeOf? opts (← readThe Core.Context).diag (← read) (← getEnv))
 

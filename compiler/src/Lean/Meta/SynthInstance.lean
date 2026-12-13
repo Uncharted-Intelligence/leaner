@@ -1888,7 +1888,7 @@ private def sharedSlot? (key : SynthInstanceCacheKey) (maxResultSize : Nat) (sub
     MetaM (Option SharedSlot) := do
   unless (← getOptions).natNeZero `synthInstance.sharedScope do return none
   if key.type.hasMVar then return none
-  let some scope ← sharedScope?
+  let some scope ← cleanSharedScope?
     | trace[Meta.synthInstance.shared] "unshared (guards): {key.type}"; return none
   let some (support, decls) ← sharedDecls? scope.env key
     | trace[Meta.synthInstance.shared] "unshared (declarations): {key.type}"; return none
@@ -2035,7 +2035,7 @@ private def shareOutcomes (outcomes : Array (Expr × Option SynthInstance.Answer
     (costs : Std.HashMap Expr SharedCost) (shapes : Std.HashMap Expr UInt64) (maxResultSize : Nat) : MetaM Unit :=
     withoutHeartbeats do
   unless sharedOutcomesEnabled do return
-  let some scope ← sharedScope? | return
+  let some scope ← cleanSharedScope? | return
   for (type, answer?, reads) in outcomes do
     if answer?.isSome then continue
     -- Only depth-free outcomes are kept (`SharedSlot.insert`); nor are the others indexed.
@@ -2054,7 +2054,7 @@ private def sharedOutcome? (type : Expr) (shape : UInt64) (maxResultSize : Nat) 
     MetaM (Option (SharedSlot × SharedSynthInstanceAnswer × Array Name)) := do
   unless sharedOutcomesEnabled do return none
   unless (← outcomePrintsRef.get).contains (outcomePrint type) do return none
-  let some scope ← sharedScope? | return none
+  let some scope ← cleanSharedScope? | return none
   let some base ← relevantSlot? scope type #[] maxResultSize | return none
   let index := base.tagged scope `_classSets 0
   let some entry := (← index.shard.get).2.find? { index.key with synthPendingDepth := 0 } | return none

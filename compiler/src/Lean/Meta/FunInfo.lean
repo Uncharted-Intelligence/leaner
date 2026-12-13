@@ -61,7 +61,7 @@ private def canonLevels (ls : List Level) : MetaM (List Level) := do
 /-- The `FunInfo` of the constant `c` kept by the run's shared scope, computed by `k` if it has none. `k`
 realizes it in the environment of `c`, the same for all runs of the scope. -/
 private def sharedFunInfo (c : Name) (ls : List Level) (maxArgs? : Option Nat) (k : MetaM FunInfo) : MetaM FunInfo := do
-  let some scope ← sharedScope? | k
+  let some scope ← cleanSharedScope? | k
   unless scope.env.contains c do return ← k
   -- `k` realizes the `FunInfo` in the environment of `c` for no heartbeats (`Environment.realizeValue`),
   -- so finding it here or keeping it is not charged either (`withoutHeartbeats`).
