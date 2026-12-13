@@ -5310,18 +5310,18 @@ class SpeedFeatures(unittest.TestCase):
         # a report for its own block of that number and statement: the block's own tactic, which `lean` rejects, was
         # never run, and the proof was accepted (B624). A pid cannot be made to come round again here, so the reports
         # the ended worker left are put under the name of the spare that takes its place, as a reused pid names them.
-        def blocks(last):
+        def blocks(last, at=5):
             slow = "    run_tac (IO.sleep 300 : IO Unit)\n    trivial\n"
-            return "".join(f"  have h{i} : True := by\n" + slow for i in range(5)) + f"  have h5 : True := by\n{last}"
+            return "".join(f"  have h{i} : True := by\n" + (last if i == at else slow) for i in range(6))
         ended = "".join(f"theorem t{k} : True := by\n" + blocks("    trivial\n") + "  trivial\n" for k in range(2))
         ended += "theorem proof : True := by\n" + blocks("    trivial\n") + "  run_tac (IO.sleep 30000 : IO Unit)\n  trivial\n"
-        # The block that `lean` rejects, still running in its helper when the worker joins the session.
-        later = "theorem proof : True := by\n" + blocks("    run_tac (IO.sleep 2000 : IO Unit)\n    fail \"B624\"\n") + "  trivial\n"
         env = dict(os.environ, LEAN_NUM_THREADS="2", LEANER_BLOCK_FORK_AFTER_MS="200", LEANER_BLOCK_MIN="1",
                    LEANER_BLOCK_MEAN_MS="0", LEANER_PB_TRACE="1")
+        # The time limit ends the worker in the last theorem's sleep, its helpers' reports written about 2-3 s into
+        # the request on a quiet machine: 8 s leaves room under load (B747).
         with tempfile.TemporaryDirectory(prefix="leaner-blocks-") as scratch, tempfile.TemporaryFile("w+t") as log:
             p = subprocess.Popen([LEAN, "-j2", "--turbo", "--imports", "Lean", "--jobs", "1", "--mode", "pool",
-                                  "--stream", "--block-helpers", "3", "--timeout", "5", "--scratch", scratch], env=env,
+                                  "--stream", "--block-helpers", "3", "--timeout", "8", "--scratch", scratch], env=env,
                                  text=True, bufsize=1, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log)
             try:
                 # The worker and the spare that takes its place, both forked before any request.
@@ -5332,30 +5332,41 @@ class SpeedFeatures(unittest.TestCase):
                 self.assertGreaterEqual(len(before), 2, before)
                 p.stdin.write(json.dumps(request("ended", ended)) + "\n")
                 p.stdin.flush()
-                # The reports of the blocks numbered 5, kept as they are written: the pool may remove its files later.
+                # The reports of the blocks numbered 1 to 5, kept as they are written: the pool may remove its files
+                # later.
                 left, end = {}, time.monotonic() + 60
                 while not select.select([p.stdout], [], [], 0.05)[0]:
                     self.assertLess(time.monotonic(), end, "the pool's answer deadline")
                     for own in os.listdir(scratch):
                         folder = os.path.join(scratch, own, "blocks")
                         for name in (os.listdir(folder) if os.path.isdir(folder) else []):
-                            if name.startswith("pb-") and name.endswith("-5.bin") and name not in left:
+                            if (name.startswith("pb-") and name.endswith(".bin") and name not in left
+                                    and name[:-4].rsplit("-", 1)[1] in {"1", "2", "3", "4", "5"}):
                                 try:
                                     left[name] = (folder, Path(folder, name).read_bytes())
                                 except FileNotFoundError:
                                     pass
                 answer = json.loads(p.stdout.readline())
                 self.assertFalse(answer["ok"], answer)
-                self.assertTrue(left, "no helper reported a block 5 before the worker was ended")
-                # `pb-PID-…-S-5.bin`: put under each other process's pid, for every session of the next worker.
+                self.assertTrue(left, "no helper reported a block after the first before the worker was ended")
+                # Each process proves the blocks it reaches first, the worker too, so the worker may have proved block 5
+                # itself and left no report of it (B747): the block taken is the last one a helper reported, 5 where
+                # one did, and the later request's failing block is that one.
+                at = max(int(name[:-4].rsplit("-", 1)[1]) for name in left)
+                # The block that `lean` rejects, still running in its helper when the worker joins the session.
+                later = ("theorem proof : True := by\n"
+                         + blocks("    run_tac (IO.sleep 2000 : IO Unit)\n    fail \"B624\"\n", at) + "  trivial\n")
+                # `pb-PID-…-S-J.bin`: put under each other process's pid, for every session of the next worker.
                 planted = 0
                 for name, (folder, data) in left.items():
+                    if not name.endswith(f"-{at}.bin"):
+                        continue
                     head, _, _ = name.rsplit("-", 2)
                     pid = int(head.split("-")[1])
                     self.assertIn(pid, before, (name, before))
                     for other in before - {pid}:
                         for session in range(1, 9):
-                            again = head.replace(f"pb-{pid}", f"pb-{other}", 1) + f"-{session}-5.bin"
+                            again = head.replace(f"pb-{pid}", f"pb-{other}", 1) + f"-{session}-{at}.bin"
                             Path(folder, again).write_bytes(data)
                             planted += 1
                 answers = []
