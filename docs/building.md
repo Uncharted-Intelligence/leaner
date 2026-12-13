@@ -289,10 +289,14 @@ Lean's releases reports `library not found for -lBogus`.
   scope, and which `Lean.Meta.ExprDefEq`, `Lean.Meta.SynthInstance` and
   `Lean.Meta.FunInfo` import, so a file can import it only in Leaner.
 - **Names.** Leaner declares names of its own in modules that Lean has too,
-  such as `Lean.Turbo.interrupted` and `Lean.Turbo.charge`, and the tactic
-  `turbo_time_limit` (`docs/checking.md`). A file that uses one is rejected by
+  such as `Lean.Turbo.interrupted` and `Lean.Turbo.charge`, `Rat.subMul`
+  (which Leaner's `linarith` calls), and the tactic `turbo_time_limit`
+  (`docs/checking.md`): after `import Mathlib`, 940 public constants that
+  Lean's environment lacks, and more private ones, which a file that is not a
+  module sees too. A file that uses one is rejected by
   Lean and accepted by Leaner, and one that declares one of those names is
-  rejected by Leaner ('has already been declared') and accepted by Lean. Lean
+  rejected by Leaner ('has already been declared') and accepted by Lean. None
+  of them is an axiom, so what such a file proves holds in Lean's logic. Lean
   rejects as unknown the ten options Leaner adds: `synthInstance.sharedScope`,
   `synthInstance.sharedDefEqWorkAdmission`, `synthInstance.stuckMemo`,
   `whnf.openTermCache`, `extraModUses.record`, `checkVariableBinders`,
