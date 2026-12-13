@@ -304,9 +304,8 @@ Lean's releases reports `library not found for -lBogus`.
   `librarySearch.hypothesesFirst`, and the trace option
   `trace.Meta.synthInstance.shared`. Their defaults keep Lean's behavior. A
   file that sets `synthInstance.sharedScope` to a value other than 0 turns on
-  the memos of a checked run (the unifier's remembered failures, `simp`'s
-  rewrites, the constants that unfold, and others), which change its heartbeat
-  counts; it shares no answers outside a scope that the checker registers. The
+  the memos of a checked run (`simp`'s rewrites, the constants that unfold,
+  and others), which change its heartbeat counts; it shares no answers outside a scope that the checker registers. The
   checker (`lean --turbo`) does not know these options either: a file or
   candidate that sets one gets Lean's verdict, the error of an unknown option,
   which a tactic such as `first` can recover from as in Lean. With
@@ -359,13 +358,16 @@ environment variable to `1`:
 | `LEANER_DISABLE_EMPTY_INSTANCE_GOALS` | closing at once an instance subgoal that no instance matches |
 | `LEANER_DISABLE_FUN_INFO_SHARING` | one function information per constant for all its universe levels, realized outside the heartbeat count |
 | `LEANER_DISABLE_SOLVE_BY_ELIM_CACHE` | library search's `solve_by_elim` elaborating its default lemmas once for each local context, with info trees off and shared instances, as in a checked run |
-| `LEANER_DISABLE_DEFEQ_FAILURE_MEMO`, `LEANER_DISABLE_REWRITE_MEMO`, `LEANER_DISABLE_UNFOLDABLE_MEMO`, `LEANER_DISABLE_SHARED_TERMS` | the elaborator's memo tables and shared terms |
+| `LEANER_DISABLE_REWRITE_MEMO`, `LEANER_DISABLE_UNFOLDABLE_MEMO`, `LEANER_DISABLE_SHARED_TERMS` | the elaborator's memo tables and shared terms |
 | `LEANER_DISABLE_BINDER_REUSE`, `LEANER_DISABLE_CLOSURES` | the kernel's reuse of binders and its reduction of closures |
 | `LEANER_DISABLE_SCOPE_VARIANTS`, `LEANER_DISABLE_GOAL_SUPPORT`, `LEANER_DISABLE_SHARED_OUTCOMES` | the instance answers the engine shares between requests (`lean --turbo` only) |
 
 None of them changed a verdict on the 10,000 Mathlib proofs of
 `benchmark/mathlib-10000.jsonl.gz` at Lean's default limits, and turning one off
-cost up to 9% more time per proof there.
+cost up to 9% more time per proof there. The unifier's memo of the unifications
+that failed is off, as it can answer where `lean` finds otherwise
+([performance.md](performance.md)); `LEANER_DEFEQ_FAILURE_MEMO=1` turns it on,
+for measurements.
 
 ### Compiled code and signatures
 

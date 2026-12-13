@@ -354,7 +354,12 @@ extern "C" LEAN_EXPORT uint8_t lean_turbo_defeq_admission_note(
    unification again. A unification does not read binder annotations, and a failure returns no term, so its terms
    compare without them; a table of values compares them too (`m_binders`), since what it returns was built from the
    stored terms, and the binder annotations of a term change what elaborating it gives (`exact h` with
-   `h : ∀ {x}, P x` closes `∀ {x}, P x` and not `∀ x, P x`), as Lean's `Expr.equal` compares them. */
+   `h : ∀ {x}, P x` closes `∀ {x}, P x` and not `∀ x, P x`), as Lean's `Expr.equal` compares them. The memo is off unless
+   `LEANER_DEFEQ_FAILURE_MEMO=1` turns it on, for measurements (`g_defeq_failure_memo_enabled`, B763): Lean's caches can
+   also gain such an entry between a failure and its repeat without being emptied, which no key sees: inside `first`,
+   `delta … at h` gives `h` another type and Lean keeps the type of `h 0` it then infers after `first` puts the state
+   back, with which a failure seen before `first` holds. On the 10,000 Mathlib proofs the memo saved nothing
+   measurable. */
 static uint64_t meta_cache_resets();
 
 class defeq_failure_memo {
@@ -688,7 +693,8 @@ extern "C" LEAN_EXPORT obj_res lean_turbo_shared_forall(obj_arg n, obj_arg t, ob
     return shared_binder(expr_kind::Pi, n, t, b, bi);
 }
 
-static bool g_defeq_failure_memo_enabled = true;
+/* Off unless `LEANER_DEFEQ_FAILURE_MEMO=1` (B763): see `defeq_failure_memo`. */
+static bool g_defeq_failure_memo_enabled = false;
 
 static bool g_rewrite_memo_enabled = true;
 
@@ -1077,7 +1083,8 @@ extern "C" LEAN_EXPORT obj_res lean_turbo_meta_cache_settings_saw(b_obj_arg env,
 }
 
 void initialize_defeq_failure_memo() {
-    g_defeq_failure_memo_enabled = !std::getenv("LEANER_DISABLE_DEFEQ_FAILURE_MEMO");
+    char const * failure_memo = std::getenv("LEANER_DEFEQ_FAILURE_MEMO");
+    g_defeq_failure_memo_enabled = failure_memo && std::strcmp(failure_memo, "1") == 0;
     g_rewrite_memo_enabled = !std::getenv("LEANER_DISABLE_REWRITE_MEMO");
     g_shared_terms_enabled = !std::getenv("LEANER_DISABLE_SHARED_TERMS");
     g_unfoldable_memo_enabled = !std::getenv("LEANER_DISABLE_UNFOLDABLE_MEMO");

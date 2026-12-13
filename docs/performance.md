@@ -173,12 +173,19 @@ searches but its answer, and one that used failures of earlier searches, which
 skips the subproblems their searches posed, is made again without them. An
 instance problem that is stuck exactly as at its last attempt is skipped, and
 charged what that attempt cost, as Lean attempts it again. The unifier's memos
-start empty for each candidate, and a unification that failed is answered from
-them only until Lean's caches are emptied: those caches can hold what was found
-in a state they are not keyed by, such as a hypothesis's type before
-`delta … at h` changed it in place, which Lean reads only until it empties them.
-A candidate whose code writes Lean's caches (`Meta.State.cache`) itself, or puts
-back an earlier copy of them, can be judged otherwise than by `lean`.
+start empty for each candidate. Lean's caches can hold what was found in a
+state they are not keyed by, such as the type of a hypothesis that
+`delta … at h` changed in place, which Lean reads until it empties them, so a
+memo's entry answers only until then. A candidate whose code writes Lean's
+caches (`Meta.State.cache`) itself, or puts back an earlier copy of them, can
+be judged otherwise than by `lean`. The memo of the unifications that failed is
+off: those caches can also gain such an entry between a failure and its repeat,
+as when `delta … at h` inside `first` gives `h` another type and Lean keeps the
+type of a term with `h` that it then infers after `first` puts the state back.
+None of the memo's keys sees that entry, with which the unification can hold
+where the memo answered the failure, and on the 10,000 Mathlib proofs the memo
+saved nothing measurable. `LEANER_DEFEQ_FAILURE_MEMO=1` turns it on, for
+measurements.
 What a candidate's snapshots need, and looking up, reusing or cancelling those
 of the statement's earlier candidates, is not counted, as `lean` makes no
 snapshots; a reused step is charged what elaborating it took.
@@ -229,10 +236,9 @@ count passes half its `maxHeartbeats` while a recorded charge stands, one made s
 started that the second elaboration does not make (a shared answer, a reused
 step, a stuck problem skipped, so with `--no-shared-instances` too), is
 elaborated again in the same way, and the second elaboration decides: the charges would have to stand for
-less than half their work to hide an overflow. The memos of the unifier's
-failures and of the constants that unfold charge what their work took when it
-was done, and arm no second elaboration, although that elaboration, like `lean`, does
-their work again. A typeclass search's own limit
+less than half their work to hide an overflow. The memo of the constants that
+unfold charges what its work took when it was done, and arms no second
+elaboration, although that elaboration, like `lean`, does its work again. A typeclass search's own limit
 (`synthInstance.maxHeartbeats`) is watched so only when it is set away from its
 default (20000): at the default limits, when subproblems' answers were shared
 too, seven of the 10,000 proofs had a search past half its limit with shared
@@ -275,9 +281,8 @@ from `lean`'s; near a limit, past half of it, the proof is elaborated again
 without helpers, as above, and only a count that its charges put below half
 the limit, with work that `lean` takes past the whole of it, could still depend
 on which process proved a block. With shared
-instances, the unifier and `simp` also remember within a candidate the
-unifications that
-failed, what applying a lemma to a term came to, and the constants that unfold
+instances, `simp` and the unifier also remember within a candidate what
+applying a lemma to a term came to and the constants that unfold
 (`--no-shared-instances` turns these memos off too). A repeat is charged
 what the attempt it repeats took, as `lean` makes the attempt again, and where
 the attempt checks the limit as it goes, the limit is checked right after the
@@ -285,9 +290,9 @@ charge. Looking for a repeat or an earlier search's answer, keeping an attempt
 or a search's outcome, and the notes an instance search makes of what it read
 are not charged, so a candidate's work that no memo or shared answer replaces
 costs about what it costs without shared instances: not exactly, as an object a
-memo holds is copied where it would otherwise be changed in place. A failure
-remembered, or a unification answered from an earlier
-candidate's, inside a larger unification took what it took while that
+memo holds is copied where it would otherwise be changed in place. A
+unification answered from an earlier
+candidate's inside a larger unification took what it took while that
 unification's cache of settled checks was warm, which `lean` empties only when
 a unification starts at the top level, so a repeat can be charged much less
 than `lean` spends on it: with shared instances, a candidate can still reach a

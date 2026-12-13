@@ -2820,8 +2820,9 @@ class SpeedFeatures(unittest.TestCase):
             return limit + simp if name == "simp" else probe.format(name=name, limit=limit, **probes[name])
 
         rows = {name: text(name) for name in ("defeq", "appm", "simp")}
-        memos = {"defeq": "LEANER_DISABLE_DEFEQ_FAILURE_MEMO", "simp": "LEANER_DISABLE_REWRITE_MEMO",
-                 "unfold": "LEANER_DISABLE_UNFOLDABLE_MEMO"}
+        # The failure memo is off unless `LEANER_DEFEQ_FAILURE_MEMO=1` (B763): its runs turn it on.
+        memos = {"defeq": ({"LEANER_DEFEQ_FAILURE_MEMO": "1"}, {}), "simp": ({}, {"LEANER_DISABLE_REWRITE_MEMO": "1"}),
+                 "unfold": ({}, {"LEANER_DISABLE_UNFOLDABLE_MEMO": "1"})}
 
         def run(env, *more):
             got = {r["id"]: r for r in batch([request(name, text) for name, text in rows.items()],
@@ -2833,12 +2834,13 @@ class SpeedFeatures(unittest.TestCase):
 
         shared = run({})
         alone = run({}, "--no-shared-instances")
-        for memo, switch in memos.items():
-            without = run({switch: "1"})
+        for memo, (on, off) in memos.items():
+            with_memo = run(on) if on else shared
+            without = run(off)
             for name in rows:
                 # The memo of the row's own step answers most of it, and each row asks `whnf` for constants.
                 with self.subTest(memo=memo, row=name):
-                    self.assertGreaterEqual(shared[name], without[name] * 95 // 100, (shared[name], without[name]))
+                    self.assertGreaterEqual(with_memo[name], without[name] * 95 // 100, (with_memo[name], without[name]))
         for name in rows:
             with self.subTest(row=name):
                 self.assertGreaterEqual(shared[name], alone[name] * 90 // 100, (shared[name], alone[name]))
