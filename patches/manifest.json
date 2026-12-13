@@ -31,6 +31,8 @@
     "compiler/tests/elab/defEqFailureMemoTopLevelCache.lean",
     "compiler/tests/elab/defEqFailureMemoCacheReset.lean",
     "compiler/tests/elab/defEqFailureMemoCacheResetUnshared.lean",
+    "compiler/tests/elab/defEqFailureMemoStaleType.lean",
+    "compiler/tests/elab/defEqFailureMemoStaleTypeUnshared.lean",
     "compiler/tests/elab/exactStarOrder.lean",
     "compiler/tests/elab/expr_abstraction_index.lean",
     "compiler/tests/elab/expr_eq_shared.lean",

@@ -173,7 +173,12 @@ searches but its answer, and one that used failures of earlier searches, which
 skips the subproblems their searches posed, is made again without them. An
 instance problem that is stuck exactly as at its last attempt is skipped, and
 charged what that attempt cost, as Lean attempts it again. The unifier's memos
-start empty for each candidate.
+start empty for each candidate, and a unification that failed is answered from
+them only until Lean's caches are emptied: those caches can hold what was found
+in a state they are not keyed by, such as a hypothesis's type before
+`delta … at h` changed it in place, which Lean reads only until it empties them.
+A candidate whose code writes Lean's caches (`Meta.State.cache`) itself, or puts
+back an earlier copy of them, can be judged otherwise than by `lean`.
 What a candidate's snapshots need, and looking up, reusing or cancelling those
 of the statement's earlier candidates, is not counted, as `lean` makes no
 snapshots; a reused step is charged what elaborating it took.

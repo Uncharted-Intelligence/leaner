@@ -344,13 +344,19 @@ extern "C" LEAN_EXPORT uint8_t lean_turbo_defeq_admission_note(
 /* Unifications that failed, by everything they read: the terms compare structurally, the numbers
    exactly, and the metavariable context, local context, local instances, environment and options by
    address. An entry holds all of them, so their addresses cannot be reused and they cannot be updated
-   in place. The objects may reach compacted regions: the thread freeing a region releases its entries
+   in place. A failure also read Lean's caches, which can hold what was found in a state they are not keyed by, such as
+   the type of `h 0` from before `delta … at h` gave `h` another type under the same free variable (Lean's `inferType`
+   cache is keyed by the term alone). Lean reads such an entry until it empties its caches, and computes it again
+   afterwards, with which a unification that failed can hold: an entry answers only until then (`meta_cache_resets`,
+   B752). The objects may reach compacted regions: the thread freeing a region releases its entries
    first, and other threads abandon theirs without touching them once the region generation changes. An entry
    keeps the heartbeats its failure took, which a check that finds it is charged (`find`): `lean` checks the
    unification again. A unification does not read binder annotations, and a failure returns no term, so its terms
    compare without them; a table of values compares them too (`m_binders`), since what it returns was built from the
    stored terms, and the binder annotations of a term change what elaborating it gives (`exact h` with
    `h : ∀ {x}, P x` closes `∀ {x}, P x` and not `∀ x, P x`), as Lean's `Expr.equal` compares them. */
+static uint64_t meta_cache_resets();
+
 class defeq_failure_memo {
 public:
     static constexpr size_t STATE = 5;
@@ -360,6 +366,8 @@ public:
         uint64_t m_config;
         uint64_t m_extra;
         object * m_state[STATE];
+        // How many times the thread had seen Meta's caches emptied (`meta_cache_resets`, B752).
+        uint64_t m_resets;
     };
 private:
     size_t m_capacity;
@@ -371,6 +379,7 @@ private:
         uint64_t m_config = 0;
         uint64_t m_extra = 0;
         object * m_state[STATE] = {};
+        uint64_t m_resets = 0;
         // what the key maps to, in a table of values
         object * m_value = nullptr;
         // the heartbeats the failure took
@@ -419,6 +428,7 @@ private:
         uint64_t h = lean_uint64_mix_hash(hash(TO_REF(expr, k.m_t)), hash(TO_REF(expr, k.m_s)));
         h = lean_uint64_mix_hash(h, k.m_config ^ k.m_extra);
         for (object * o : k.m_state) h = lean_uint64_mix_hash(h, reinterpret_cast<uint64_t>(o));
+        h = lean_uint64_mix_hash(h, k.m_resets);
         h = lean_uint64_mix_hash(h, m_epoch);
         uint64_t * ways = m_seen.data() + slot(k) * WAYS;
         for (size_t i = 0; i < WAYS; i++)
@@ -432,7 +442,7 @@ private:
         return m_binders ? is_bi_equal(TO_REF(expr, a), TO_REF(expr, b)) : TO_REF(expr, a) == TO_REF(expr, b);
     }
     bool matches(entry const & e, key const & k) const {
-        if (!e.m_t || e.m_config != k.m_config || e.m_extra != k.m_extra) return false;
+        if (!e.m_t || e.m_config != k.m_config || e.m_extra != k.m_extra || e.m_resets != k.m_resets) return false;
         for (size_t i = 0; i < STATE; i++)
             if (e.m_state[i] != k.m_state[i]) return false;
         return same_term(k.m_t, e.m_t) && same_term(k.m_s, e.m_s);
@@ -483,6 +493,7 @@ public:
         e.m_s = k.m_s;
         e.m_config = k.m_config;
         e.m_extra = k.m_extra;
+        e.m_resets = k.m_resets;
         e.m_work = work;
         for (size_t i = 0; i < STATE; i++) {
             lean_inc(k.m_state[i]);
@@ -852,7 +863,7 @@ static void release_run_tables() {
 
 static defeq_failure_memo::key rewrite_memo_key(b_obj_arg e, b_obj_arg proof, uint64_t config, uint64_t extra,
                                                 b_obj_arg insts, b_obj_arg env, b_obj_arg opts) {
-    return {e, proof, config, extra, {lean_box(0), lean_box(0), insts, memo_env(env), opts}};
+    return {e, proof, config, extra, {lean_box(0), lean_box(0), insts, memo_env(env), opts}, meta_cache_resets()};
 }
 
 extern "C" LEAN_EXPORT obj_res lean_turbo_rewrite_memo_find(
@@ -919,8 +930,16 @@ struct meta_cache_state {
     meta_map_seen m_maps[meta_cache_maps];
     std::vector<meta_map_seen> m_kept;
     unsigned m_victim = 0;
+    // How many times the thread saw one of the maps that outlive a unification (`inferType`, `funInfo`,
+    // `synthInstance`, `whnf`: the first `meta_cache_kept_maps`) that held entries replaced by an empty one: Meta's
+    // caches were emptied (`MetaM`'s `modifyEnv`, `withFreshCache`, a new `MetaM` run). The failure and rewrite memos
+    // answer only under the count they were stored under (B752).
+    uint64_t m_resets = 0;
 };
 MK_THREAD_LOCAL_GET_DEF(meta_cache_state, get_meta_cache_state);
+static unsigned const meta_cache_kept_maps = 4;
+
+static uint64_t meta_cache_resets() { return get_meta_cache_state().m_resets; }
 
 /* Whether a node of a `Lean.PersistentHashMap` holds no entry, as `Node.isEmpty` says. An `entries` node (tag 0) holds
    an array of entries, of which `null` (tag 2) is a scalar and `ref` (tag 1) holds a node; a `collision` node is never
@@ -975,6 +994,7 @@ static void meta_map_see(meta_cache_state & s, unsigned i, b_obj_arg map) {
     if (m.m_map == map && m.m_body == body) return;
     meta_map_keep(s, m);
     size_t tag = meta_map_node_empty(map) ? meta_map_empty : meta_map_stale;
+    if (i < meta_cache_kept_maps && m.m_map && m.m_tag != meta_map_empty && tag == meta_map_empty) s.m_resets++;
     uint64_t entries = meta_map_entries(map);
     if (tag != meta_map_empty) {
         meta_map_seen const * set = meta_map_set(s, map);
@@ -1079,7 +1099,8 @@ extern "C" LEAN_EXPORT uint8_t lean_turbo_defeq_failure_find(
         b_obj_arg mctx, b_obj_arg lctx, b_obj_arg insts, b_obj_arg env, b_obj_arg opts) {
     if (!g_defeq_failure_memo_enabled) return false;
     uint64_t work = 0;
-    if (!get_defeq_failure_memo().find({t, s, config, extra, {mctx, lctx, insts, memo_env(env), opts}}, work))
+    if (!get_defeq_failure_memo().find({t, s, config, extra, {mctx, lctx, insts, memo_env(env), opts},
+                                        meta_cache_resets()}, work))
         return false;
     charge_remembered(work);
     return true;
@@ -1090,7 +1111,8 @@ extern "C" LEAN_EXPORT uint8_t lean_turbo_defeq_failure_store(
         b_obj_arg mctx, b_obj_arg lctx, b_obj_arg insts, b_obj_arg env, b_obj_arg opts, uint8_t on_repeat,
         uint64_t work) {
     if (g_defeq_failure_memo_enabled)
-        get_defeq_failure_memo().store({t, s, config, extra, {mctx, lctx, insts, memo_env(env), opts}}, on_repeat, work);
+        get_defeq_failure_memo().store({t, s, config, extra, {mctx, lctx, insts, memo_env(env), opts},
+                                        meta_cache_resets()}, on_repeat, work);
     return true;
 }
 
