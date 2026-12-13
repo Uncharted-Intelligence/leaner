@@ -278,6 +278,8 @@ private def warmState (cfg : Config) (opts : Options) : IO Elab.Command.State :=
   let opts := (heartbeatOptions cfg.heartbeats opts)
     |>.set `autoImplicit false |>.set `relaxedAutoImplicit false
     |>.erase `Elab.async
+  -- On unless the command line sets it, as `lean` sets it for a file (`runFrontend`): `#where` shows it there (B736).
+  let opts := internal.cmdlineSnapshots.setIfNotSet opts true
   -- Every declaration a check adds is replayed through the kernel by `Lean.Turbo.check`, so the
   -- elaborator's own kernel pass would check each proof and auxiliary lemma a second time. A flag tells
   -- `addDecl`, not an option, which a candidate's code would read (B337).

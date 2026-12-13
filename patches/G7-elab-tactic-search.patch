@@ -1,5 +1,5 @@
 diff --git a/src/Lean/Elab/BuiltinCommand.lean b/src/Lean/Elab/BuiltinCommand.lean
-index a996313..821ec7f 100644
+index a996313..3298b68 100644
 --- a/src/Lean/Elab/BuiltinCommand.lean
 +++ b/src/Lean/Elab/BuiltinCommand.lean
 @@ -2,6 +2,7 @@
@@ -41,6 +41,22 @@ index a996313..821ec7f 100644
      -- Remark: if we want to produce error messages when variables shadow existing ones, here is the place to do it.
      for binder in binders do
        let varUIds ← (← getBracketedBinderIds binder) |>.mapM (withFreshMacroScope ∘ MonadQuotation.addMacroScope)
+@@ -698,10 +705,15 @@ where
+   describeOptions (opts : Options) : CommandElabM (Option MessageData) := do
+     let mut lines : Array MessageData := #[]
+     let decls ← getOptionDecls
++    let forgotten ← forgottenOptionsRef.get
+     for (name, val) in opts do
+       -- `#guard_msgs` sets this option internally, we don't want it to end up in its output
+       if name == `Elab.async then
+         continue
++      -- Leaner: the options the checker sets in checked text's scopes, which do not know them (`forgetOptionDecls`):
++      -- Lean, which lacks them, shows nothing for them (B736).
++      if forgotten.contains name && !decls.contains name then
++        continue
+       let (isSet, isUnknown) :=
+         match decls.find? name with
+         | some decl => (decl.defValue != val, false)
 diff --git a/src/Lean/Elab/MutualDef.lean b/src/Lean/Elab/MutualDef.lean
 index 81f3d84..493c51a 100644
 --- a/src/Lean/Elab/MutualDef.lean

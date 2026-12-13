@@ -418,6 +418,32 @@ theorem t : False := by
         result = server.send(request("set_option synthInstance.sharedScope 0 in\ntheorem t : True := by trivial"))
         self.assertIn("reserved for the checker", str(result["errors"]), result)
 
+    def test_where_shows_what_lean_shows(self):
+        # `#where` shows the options set in the scope. `lean` run on a candidate's file as the stock verdicts are made
+        # (`-DautoImplicit=false -DrelaxedAutoImplicit=false`) shows those two and the one it sets for a file
+        # (`internal.cmdlineSnapshots`, `runFrontend`); run on a whole file as `lean FILE`, only that one. Lean lacks
+        # the options the checker sets for itself. So `#guard_msgs in #where` with Lean's output gets Lean's verdict in
+        # every mode: stock v4.33.0, v4.34.0 and v4.35.0 accept the candidate and the file below, which the checker
+        # rejected (B736).
+        lean = ("set_option internal.cmdlineSnapshots true\nset_option relaxedAutoImplicit false\n"
+                "set_option autoImplicit false")
+
+        def guarded(shown, cmd="theorem t : True := by trivial"):
+            return f"/-- info: {shown} -/\n#guard_msgs in\n#where\n\n{cmd}"
+
+        server = Resident()
+        self.addCleanup(server.close)
+        result = server.send(request(guarded(lean)))
+        self.assertTrue(result["ok"], result)
+        for mode in ("pool", "fork", "inline"):
+            got = speed_features.batch([request(guarded(lean)), dict(request(guarded("-- In root namespace with initial "
+                                                                                     "scope")), id="other")],
+                                       "--mode", mode)
+            self.assertEqual({r["id"]: r["ok"] for r in got}, {"test": True, "other": False}, (mode, got))
+        whole = guarded("set_option internal.cmdlineSnapshots true", "theorem t : True := trivial") + "\n"
+        got = speed_features.batch([dict(id="whole", cmd=whole)], "--mode", "pool", "--files", "--jobs", "1")
+        self.assertTrue(got[0]["ok"], got)
+
 
 if __name__ == "__main__":
     unittest.main()

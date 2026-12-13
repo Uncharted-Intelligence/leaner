@@ -151,11 +151,16 @@ def getOptionDecl (name : Name) : IO OptionDecl := do
   let (some decl) ← pure (decls.find? name) | throw $ IO.userError s!"Unknown option `{name}`"
   pure decl
 
+/-- Leaner: the options whose declarations `forgetOptionDecls` forgot. `#where` leaves them out of a scope's options
+while nothing declares them (B736). -/
+builtin_initialize forgottenOptionsRef : IO.Ref (List Name) ← IO.mkRef []
+
 /-- Leaner: forgets the declarations of the options `names`. Setting one of them then fails as setting an option that
 nothing declares fails (`getOptionDecl`), and the declared options that are listed leave it out. A value that `Options`
 holds for it still reads. -/
-def forgetOptionDecls (names : List Name) : IO Unit :=
+def forgetOptionDecls (names : List Name) : IO Unit := do
   optionDeclsRef.modify fun decls => NameMap.filter (fun name _ => !names.contains name) decls
+  forgottenOptionsRef.modify (names ++ ·)
 
 def getOptionDefaultValue (name : Name) : IO DataValue := do
   let decl ← getOptionDecl name

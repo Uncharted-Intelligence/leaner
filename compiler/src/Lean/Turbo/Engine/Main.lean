@@ -1288,6 +1288,9 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
   -- declaration's body and its kernel check would run in a task the batch path never waits for, so a bad proof's
   -- error would arrive after its verdict. See `Lean.Turbo.Engine.Gate`.
   let baseOpts : Options := baseOpts.erase `Elab.async
+  -- On, as `lean` sets it for a file (`runFrontend`): `#where` shows it there (B736). A whole file's scope holds it
+  -- anyway (`withKernelChecks`).
+  let baseOpts : Options := internal.cmdlineSnapshots.setIfNotSet baseOpts true
   -- `checkAgainst` replays every added declaration through the kernel; the elaborator's own
   -- kernel pass would check each proof and auxiliary lemma a second time. A flag tells `addDecl`, not an
   -- option, which a candidate's code would read (B337); a whole file turns it off (`Lean.Turbo.checkFile`).

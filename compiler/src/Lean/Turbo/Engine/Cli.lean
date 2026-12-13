@@ -270,6 +270,8 @@ def runRegular (args : List String) : IO UInt32 := do
   let baseOpts : Options := Lean.Turbo.heartbeatOptions cfg.heartbeats
   let baseOpts : Options := baseOpts.set `autoImplicit cfg.autoImplicit
   let baseOpts : Options := baseOpts.set `relaxedAutoImplicit cfg.autoImplicit
+  -- On, as `lean` sets it for a file (`runFrontend`): `#where` shows it there (B736).
+  let baseOpts : Options := internal.cmdlineSnapshots.setIfNotSet baseOpts true
   -- `checkAgainst` replays every added declaration through the kernel (see `Engine.Main`).
   Lean.Turbo.kernelDeferredRef.set true
   let warm0 := Command.mkState env messages baseOpts
