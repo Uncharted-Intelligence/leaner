@@ -694,6 +694,15 @@ struct turbo_other_thread_heartbeats {
 };
 }
 
+/* A function the compiler keeps out of line: an inlined thread-local read is hoisted out of its caller's loops, and on
+   macOS each read is a call (`_tlv_get_addr`). The task manager's code that runs a task inline is inlined into
+   `lean_dec_ref_cold`, so the read of its heartbeat guard was made at every free. */
+#if defined(_MSC_VER)
+#define LEAN_TURBO_OUT_OF_LINE __declspec(noinline)
+#else
+#define LEAN_TURBO_OUT_OF_LINE __attribute__((noinline))
+#endif
+
 extern "C" LEAN_EXPORT void lean_mark_mt(object * o) {
 #ifndef LEAN_MULTI_THREAD
     return;
@@ -824,6 +833,12 @@ class task_manager {
         return result;
     }
 
+    /* A task of `LEAN_TURBO_INLINE_PRIO`, run on the calling thread, which counts none of its heartbeats (B755). */
+    LEAN_TURBO_OUT_OF_LINE void run_task_inline(unique_lock<mutex> & lock, lean_task_object * t) {
+        turbo_other_thread_heartbeats other(0);
+        run_task(lock, t);
+    }
+
     void enqueue_core(unique_lock<mutex> & lock, lean_task_object * t) {
         lean_task_imp* imp = t->m_imp.load(std::memory_order_relaxed);
         lean_assert(imp);
@@ -833,8 +848,7 @@ class task_manager {
             return;
         }
         if (prio == LEAN_TURBO_INLINE_PRIO) {
-            turbo_other_thread_heartbeats other(0);
-            run_task(lock, t);
+            run_task_inline(lock, t);
             return;
         }
         if (prio > LEAN_MAX_PRIO) {

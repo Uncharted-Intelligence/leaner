@@ -336,6 +336,7 @@
         "src/Lean/Util/InstantiateLevelParams.lean",
         "src/Init/Data/Rat/Basic.lean",
         "src/runtime/alloc.cpp",
+        "src/runtime/mimalloc.cpp",
         "src/runtime/mpz.cpp",
         "src/runtime/mpz.h",
         "src/runtime/object.cpp",
@@ -362,6 +363,11 @@
           "match": ">=4.33.0,<4.35.0",
           "file": "src/runtime/alloc.cpp",
           "patch": "overrides/4.33-4.34/G4-alloc.cpp.patch"
+        },
+        {
+          "match": ">=4.33.0,<4.35.0",
+          "file": "src/runtime/mimalloc.cpp",
+          "absent": true
         },
         {
           "match": ">=4.33.0,<4.33.1",

@@ -181,6 +181,10 @@ def test_f1_patch_files_and_overrides_present_and_well_formed(
         for rel_file in group["files"]:
             assert rel_file in patch_text, f"{rel_file} missing from {group['patch']}"
         for ov in group.get("overrides", []):
+            if ov.get("absent"):
+                # A file that the versions of `match` do not have: its section is not applied there.
+                assert "patch" not in ov and ov["file"] in group["files"], ov
+                continue
             ov_path = patches_dir / ov["patch"]
             assert ov_path.is_file(), f"missing override patch {ov_path}"
             ov_text = ov_path.read_text(encoding="utf-8")
