@@ -1202,6 +1202,13 @@ def openCacheLog : BaseIO (Nat × Nat) := do
     let ⟨generation, openSearches, events⟩ := log
     ((generation, events.size), m.insert tid ⟨generation, openSearches + 1, events⟩)
 
+/-- `openCacheLog`, with the address of the run's cache map: the frame of a search whose answer the scope may keep. A
+call, so that the frame is built in the caller's heartbeat-free window: built in place, as pure code, its pair and its
+boxed address can be made after the window closes, where a checked run is charged for them and a plain run is not
+(v4.33.0's and v4.34.0's compilers do so, B739). -/
+@[noinline] def openCacheFrame (map : USize) : BaseIO (Option ((Nat × Nat) × USize)) := do
+  return some ((← openCacheLog), map)
+
 /-- Closes the search opened as `(generation, start)` (`openCacheLog`): with `want`, its entries, unless the log was
 dropped meanwhile. A log with no search open is emptied. -/
 def closeCacheLog (generation start : Nat) (want : Bool) : BaseIO (Option (Array CacheEvent)) := do
@@ -2226,9 +2233,20 @@ private def sharedOutcome? (type : Expr) (shape : UInt64) (maxResultSize : Nat) 
       if a.classSets == #[classes] then return some (slot, a, classes)
   return none
 
+/-- The address of the run's cache of instances (`stateAddr`) in the state `ref` holds. -/
+@[noinline] private def cacheMapAddrIn (ref : @& ST.Ref IO.RealWorld Meta.State) : BaseIO USize :=
+  return stateAddr (← ref.get).cache.synthInstance
+
+/-- The address of the run's cache of instances (`stateAddr`), read by an action that allocates nothing and leaves the
+caller no reference to Meta's state. Computed in place, as pure code, it can leave one: the v4.33.0 and v4.34.0
+compilers project it where it is used, and keep the state until then, so that a write in between finds the state shared
+and copies it and its cache, which a plain run does not. Read by a `MetaM` call, it leaves the call's result, whose cell
+the caller can reuse for an allocation a plain run makes (B739). -/
+@[inline] private def cacheMapAddr : MetaM USize := fun _ ref => cacheMapAddrIn ref
+
 /-- Writes `value` under `key` in the run's cache of instances, between `noteCacheWriting` and `noteCacheWritten`, and in
 a checked run notes the write in the thread's log where a search is open on it (`SynthInstance.CacheEvent.write`, of kind
-`kind`). The note costs no heartbeats, and holds no map. -/
+`kind`). The note costs no heartbeats, and holds no map (`cacheMapAddr`). -/
 private def writeInstanceCache (key : SynthInstanceCacheKey) (value : Option AbstractMVarsResult) (kind : UInt8) :
     MetaM Unit := do
   unless SynthInstance.sharedReplayEnabled && (← getOptions).natNeZero `synthInstance.sharedScope do
@@ -2236,11 +2254,11 @@ private def writeInstanceCache (key : SynthInstanceCacheKey) (value : Option Abs
     modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert key value }
     noteCacheWritten 2
     return
-  let before := stateAddr (← get).cache.synthInstance
+  let before ← cacheMapAddr
   noteCacheWriting 2
   modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert key value }
   noteCacheWritten 2
-  let after := stateAddr (← get).cache.synthInstance
+  let after ← cacheMapAddr
   withoutHeartbeatsIO <| SynthInstance.logWrite key value kind before after
 
 /-- What the cache keeps for a problem: the instantiated result when applying it again needs no
@@ -2742,6 +2760,12 @@ private def replayOf? (events : Array SynthInstance.CacheEvent) (openAddr closeA
   unless blocks.isEmpty && expected == closeAddr do return none
   return some top
 
+/-- `replayOf?`, as a call: so that the replay is built in the caller's heartbeat-free window, where the compiler cannot
+move it out (`openCacheFrame`, B739). -/
+@[noinline] private def replayOfIn (events : Array SynthInstance.CacheEvent) (openAddr closeAddr : USize)
+    (lctx : LocalContext) (fvars : Array Expr) : BaseIO (Option (Array SharedReplayStep)) :=
+  pure (replayOf? events openAddr closeAddr lctx fvars)
+
 /-- A replay's state: the run's cache of instances as the replayed search leaves it, and what the threads' logs note of
 it (`SynthInstance.CacheEvent`). -/
 private structure ReplayState where
@@ -2995,10 +3019,7 @@ private def synthInstanceCoreAux? (type : Expr) (maxResultSize? : Option Nat) (n
       let enclosingReads ← withoutHeartbeatsIO SynthInstance.takeNestedReads
       -- What the search does with Lean's run cache, for an answer that is not depth-free (S137).
       let frame? ← if SynthInstance.sharedReplayEnabled && shared?.isSome then
-          withoutHeartbeatsNoThrow do
-            let s ← get
-            let log ← SynthInstance.openCacheLog
-            pure (some (log, stateAddr s.cache.synthInstance))
+          withoutHeartbeatsNoThrow do SynthInstance.openCacheFrame (stateAddr (← get).cache.synthInstance)
         else pure none
       let start ← IO.getNumHeartbeats
       let outcome ← try withNewMCtxDepth (allowLevelAssignments := true) do
@@ -3060,7 +3081,7 @@ private def synthInstanceCoreAux? (type : Expr) (maxResultSize? : Option Nat) (n
         | some ((generation, logStart), openAddr), some slot => withoutHeartbeatsNoThrow do
           let want := !depthFree && historyFree
           let some events ← SynthInstance.closeCacheLog generation logStart want | return none
-          return replayOf? events openAddr (stateAddr (← get).cache.synthInstance) (← getLCtx) slot.fvars
+          replayOfIn events openAddr (stateAddr (← get).cache.synthInstance) (← getLCtx) slot.fvars
         | _, _ => pure none
       cacheResult cacheKey kind abstResult? result?
       -- What the search keeps for later searches is not charged (`keepOutcome`).

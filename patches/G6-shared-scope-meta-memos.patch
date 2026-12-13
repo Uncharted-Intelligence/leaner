@@ -1511,7 +1511,7 @@ index 0e3d57a..c07a291 100644
  
  /--
 diff --git a/src/Lean/Meta/SynthInstance.lean b/src/Lean/Meta/SynthInstance.lean
-index 6a03f99..79064eb 100644
+index 6a03f99..787a848 100644
 --- a/src/Lean/Meta/SynthInstance.lean
 +++ b/src/Lean/Meta/SynthInstance.lean
 @@ -4,15 +4,22 @@ Released under Apache 2.0 license as described in the file LICENSE.
@@ -2134,7 +2134,7 @@ index 6a03f99..79064eb 100644
    let (cNode, answer) ← getNextToResume
    match cNode.subgoals with
    | []         => panic! "resume found no remaining subgoals"
-@@ -651,45 +1044,597 @@ def resume : SynthM Unit := do
+@@ -651,45 +1044,604 @@ def resume : SynthM Unit := do
          (fun _ => withMCtx cNode.mctx do
            return m!"propagating {← instantiateMVars answer.resultType} to subgoal {← instantiateMVars subgoal} of {← instantiateMVars goal}") do
        trace[Meta.synthInstance.resume] "size: {cNode.size + answer.size}"
@@ -2297,6 +2297,13 @@ index 6a03f99..79064eb 100644
 +    let m := m.erase tid
 +    let ⟨generation, openSearches, events⟩ := log
 +    ((generation, events.size), m.insert tid ⟨generation, openSearches + 1, events⟩)
++
++/-- `openCacheLog`, with the address of the run's cache map: the frame of a search whose answer the scope may keep. A
++call, so that the frame is built in the caller's heartbeat-free window: built in place, as pure code, its pair and its
++boxed address can be made after the window closes, where a checked run is charged for them and a plain run is not
++(v4.33.0's and v4.34.0's compilers do so, B739). -/
++@[noinline] def openCacheFrame (map : USize) : BaseIO (Option ((Nat × Nat) × USize)) := do
++  return some ((← openCacheLog), map)
 +
 +/-- Closes the search opened as `(generation, start)` (`openCacheLog`): with `want`, its entries, unless the log was
 +dropped meanwhile. A log with no search open is emptied. -/
@@ -2750,7 +2757,7 @@ index 6a03f99..79064eb 100644
  
  end SynthInstance
  
-@@ -925,11 +1870,17 @@ private def applyAbstractResult? (type : Expr) (abstResult? : Option AbstractMVa
+@@ -925,11 +1877,17 @@ private def applyAbstractResult? (type : Expr) (abstResult? : Option AbstractMVa
    check result
    return some result
  
@@ -2769,7 +2776,7 @@ index 6a03f99..79064eb 100644
    let some abstResult := abstResult? | return none
    if abstResult.numMVars == 0 && abstResult.paramNames.isEmpty then
      /-
-@@ -937,29 +1888,1006 @@ private def applyCachedAbstractResult? (type : Expr) (abstResult? : Option Abstr
+@@ -937,29 +1895,1023 @@ private def applyCachedAbstractResult? (type : Expr) (abstResult? : Option Abstr
      the `check` at `applyAbstractResult?`.
      This is an optimization.
      -/
@@ -3124,9 +3131,20 @@ index 6a03f99..79064eb 100644
 +      if a.classSets == #[classes] then return some (slot, a, classes)
 +  return none
 +
++/-- The address of the run's cache of instances (`stateAddr`) in the state `ref` holds. -/
++@[noinline] private def cacheMapAddrIn (ref : @& ST.Ref IO.RealWorld Meta.State) : BaseIO USize :=
++  return stateAddr (← ref.get).cache.synthInstance
++
++/-- The address of the run's cache of instances (`stateAddr`), read by an action that allocates nothing and leaves the
++caller no reference to Meta's state. Computed in place, as pure code, it can leave one: the v4.33.0 and v4.34.0
++compilers project it where it is used, and keep the state until then, so that a write in between finds the state shared
++and copies it and its cache, which a plain run does not. Read by a `MetaM` call, it leaves the call's result, whose cell
++the caller can reuse for an allocation a plain run makes (B739). -/
++@[inline] private def cacheMapAddr : MetaM USize := fun _ ref => cacheMapAddrIn ref
++
 +/-- Writes `value` under `key` in the run's cache of instances, between `noteCacheWriting` and `noteCacheWritten`, and in
 +a checked run notes the write in the thread's log where a search is open on it (`SynthInstance.CacheEvent.write`, of kind
-+`kind`). The note costs no heartbeats, and holds no map. -/
++`kind`). The note costs no heartbeats, and holds no map (`cacheMapAddr`). -/
 +private def writeInstanceCache (key : SynthInstanceCacheKey) (value : Option AbstractMVarsResult) (kind : UInt8) :
 +    MetaM Unit := do
 +  unless SynthInstance.sharedReplayEnabled && (← getOptions).natNeZero `synthInstance.sharedScope do
@@ -3134,11 +3152,11 @@ index 6a03f99..79064eb 100644
 +    modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert key value }
 +    noteCacheWritten 2
 +    return
-+  let before := stateAddr (← get).cache.synthInstance
++  let before ← cacheMapAddr
 +  noteCacheWriting 2
 +  modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert key value }
 +  noteCacheWritten 2
-+  let after := stateAddr (← get).cache.synthInstance
++  let after ← cacheMapAddr
 +  withoutHeartbeatsIO <| SynthInstance.logWrite key value kind before after
 +
 +/-- What the cache keeps for a problem: the instantiated result when applying it again needs no
@@ -3642,6 +3660,12 @@ index 6a03f99..79064eb 100644
 +  unless blocks.isEmpty && expected == closeAddr do return none
 +  return some top
 +
++/-- `replayOf?`, as a call: so that the replay is built in the caller's heartbeat-free window, where the compiler cannot
++move it out (`openCacheFrame`, B739). -/
++@[noinline] private def replayOfIn (events : Array SynthInstance.CacheEvent) (openAddr closeAddr : USize)
++    (lctx : LocalContext) (fvars : Array Expr) : BaseIO (Option (Array SharedReplayStep)) :=
++  pure (replayOf? events openAddr closeAddr lctx fvars)
++
 +/-- A replay's state: the run's cache of instances as the replayed search leaves it, and what the threads' logs note of
 +it (`SynthInstance.CacheEvent`). -/
 +private structure ReplayState where
@@ -3791,7 +3815,7 @@ index 6a03f99..79064eb 100644
    let opts ← getOptions
    let maxResultSize := maxResultSize?.getD (synthInstance.maxSize.get opts)
    withTraceNode `Meta.synthInstance
-@@ -971,15 +2899,109 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
+@@ -971,15 +2923,106 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
      let type ← instantiateMVars type
      let { type, cacheKeyType, kind } ← preprocess type
      let cacheKey := { localInsts, type := cacheKeyType, synthPendingDepth := (← read).synthPendingDepth }
@@ -3893,17 +3917,14 @@ index 6a03f99..79064eb 100644
 +      let enclosingReads ← withoutHeartbeatsIO SynthInstance.takeNestedReads
 +      -- What the search does with Lean's run cache, for an answer that is not depth-free (S137).
 +      let frame? ← if SynthInstance.sharedReplayEnabled && shared?.isSome then
-+          withoutHeartbeatsNoThrow do
-+            let s ← get
-+            let log ← SynthInstance.openCacheLog
-+            pure (some (log, stateAddr s.cache.synthInstance))
++          withoutHeartbeatsNoThrow do SynthInstance.openCacheFrame (stateAddr (← get).cache.synthInstance)
 +        else pure none
 +      let start ← IO.getNumHeartbeats
 +      let outcome ← try withNewMCtxDepth (allowLevelAssignments := true) do
          match kind with
          | .noMVars =>
            /-
-@@ -1001,14 +3023,60 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
+@@ -1001,14 +3044,60 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
            **Note**: We should remove `preprocessOutParam` from the following line as soon as
            Mathlib refactors `OrderDual`.
            -/
@@ -3947,7 +3968,7 @@ index 6a03f99..79064eb 100644
 +        | some ((generation, logStart), openAddr), some slot => withoutHeartbeatsNoThrow do
 +          let want := !depthFree && historyFree
 +          let some events ← SynthInstance.closeCacheLog generation logStart want | return none
-+          return replayOf? events openAddr (stateAddr (← get).cache.synthInstance) (← getLCtx) slot.fvars
++          replayOfIn events openAddr (stateAddr (← get).cache.synthInstance) (← getLCtx) slot.fvars
 +        | _, _ => pure none
        cacheResult cacheKey kind abstResult? result?
 +      -- What the search keeps for later searches is not charged (`keepOutcome`).
@@ -3967,7 +3988,7 @@ index 6a03f99..79064eb 100644
  def synthInstance? (type : Expr) (maxResultSize? : Option Nat := none) : MetaM (Option Expr) := do profileitM Exception "typeclass inference" (← getOptions) (decl := type.getAppFn.constName?.getD .anonymous) do
    synthInstanceCore? type maxResultSize?
  
-@@ -1035,6 +3103,7 @@ def synthInstance (type : Expr) (maxResultSize? : Option Nat := none) : MetaM Ex
+@@ -1035,6 +3124,7 @@ def synthInstance (type : Expr) (maxResultSize? : Option Nat := none) : MetaM Ex
  set_option compiler.ignoreBorrowAnnotation true in
  @[export lean_synth_pending]
  private def synthPendingImp (mvarId : MVarId) : MetaM Bool := withIncRecDepth <| mvarId.withContext do
@@ -3975,7 +3996,7 @@ index 6a03f99..79064eb 100644
    let mvarDecl ← mvarId.getDecl
    match mvarDecl.kind with
    | .syntheticOpaque => return false
-@@ -1079,5 +3148,6 @@ builtin_initialize
+@@ -1079,5 +3169,6 @@ builtin_initialize
    registerTraceClass `Meta.synthInstance.unusedArgs
    registerTraceClass `Meta.synthInstance.newAnswer
    registerTraceClass `Meta.synthInstance.cache
