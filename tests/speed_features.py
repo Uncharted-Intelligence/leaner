@@ -3652,6 +3652,46 @@ class SpeedFeatures(unittest.TestCase):
                 verdict = batch([request("skips", case(low))], "--mode", "pool", "--jobs", "1", *flags)[0]
                 self.assertTrue(verdict["ok"], verdict["errors"])
 
+    def test_a_task_lean_runs_on_another_thread_is_not_counted_in_the_requests_heartbeats(self):
+        # A worker is single-threaded, so it runs on the request's thread the tasks `lean` runs on another thread
+        # (`IO.asTask`, a `mapTask` or `bindTask` that is not `sync`, at once or when what it waits for is resolved),
+        # and what they allocated was counted as the request's heartbeats, which `lean` counts on that other thread.
+        # Under `maxHeartbeats 100`, `lean` accepts a proof that waits for a task allocating a million objects, and
+        # the pool refused it. `simp [f]` on a function `f` the candidate defines realizes `f`'s equation lemmas,
+        # whose kernel check `lean` runs as a task: about 18,000 heartbeats in `lean` and 135,000 in the pool
+        # (v4.35.0), which refused it under `maxHeartbeats 60` (B755). A `sync` map of a finished task runs on the
+        # calling thread in `lean` too, and both refuse that proof.
+        spin = ("def work (n : Nat) : Nat := (List.range n).length\n\n"
+                "open Lean Elab Tactic in\n"
+                "elab \"spin \" k:num : tactic => do\n"
+                "  let n := 1000000 + (← IO.getNumHeartbeats) % 2\n"
+                "  match k.getNat with\n"
+                "  | 0 => discard <| IO.wait (← IO.asTask (do let _ ← IO.monoNanosNow; pure (work n)))\n"
+                "  | 1 => discard <| IO.wait (← IO.mapTask (fun _ => pure (work n)) (Task.pure ()))\n"
+                "  | 2 => discard <| IO.wait (← IO.bindTask (Task.pure ()) (fun _ => pure (Task.pure (.ok (work n)))))\n"
+                "  | 3 =>\n"
+                "    let p ← IO.Promise.new\n"
+                "    let t ← IO.mapTask (fun (_ : Option Unit) => pure (work n)) p.result?\n"
+                "    p.resolve ()\n"
+                "    discard <| IO.wait t\n"
+                "  | _ => discard <| IO.wait (← IO.mapTask (fun _ => pure (work n)) (Task.pure ()) (sync := true))\n"
+                "  Core.checkSystem \"spin\"\n\n")
+        cases = [(name, spin + f"set_option maxHeartbeats 100 in\ntheorem proof : True := by\n  spin {k}\n  trivial")
+                 for k, name in enumerate(("asTask", "mapTask", "bindTask", "promise", "sync"))]
+        cases.append(("simp", "def f : Nat → Nat\n  | 0 => 1\n  | n+1 => f n + 1\n\n"
+                              "set_option maxHeartbeats 60 in\ntheorem proof : True := by\n"
+                              "  have : f 2 = 3 := by simp [f]\n  trivial"))
+        env = {k: v for k, v in os.environ.items() if k not in ("LEAN_PATH", "LEAN_SYSROOT")}
+        with tempfile.TemporaryDirectory(prefix="leaner-tasks-") as directory:
+            for name, text in cases:
+                Path(directory, "A.lean").write_text("import Lean\n" + text + "\n")
+                run = subprocess.run([LEAN, "-DautoImplicit=false", "-DrelaxedAutoImplicit=false", "A.lean"],
+                                     capture_output=True, text=True, timeout=120, env=env, cwd=directory)
+                with self.subTest(case=name):
+                    self.assertEqual(run.returncode == 0, name != "sync", run.stdout)
+                    verdict = batch([request(name, text)], "--mode", "pool", "--jobs", "1")[0]
+                    self.assertEqual(verdict["ok"], run.returncode == 0, verdict["errors"])
+
     def test_a_candidates_heartbeats_do_not_depend_on_the_candidates_of_its_statement_before_it(self):
         # A statement's candidates keep their snapshots for the next (`--candidate-snapshots`), and a candidate that
         # differs from the one before cancels that one's elaboration (`cancelRec`), which allocates as much as that

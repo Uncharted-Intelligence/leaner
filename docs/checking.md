@@ -466,7 +466,11 @@ time by such signals, or eight times in all, whoever sent them, it is answered
 `canceled: true`, undecided, which neither a stream nor a race keeps.
 
 A worker is single-threaded: a task that a candidate starts (`IO.asTask`) runs to
-its end there and then, before the code that started it goes on. A candidate
+its end there and then, before the code that started it goes on. What it
+allocates is not counted as the request's heartbeats, since `lean`, which runs
+it on another thread, does not count it against the command; nor is the
+kernel's check of a constant that Lean realizes, such as the equation lemmas
+of a function for `simp [f]`, which Lean runs as such a task. A candidate
 whose code needs two tasks at once, such as a watchdog that sleeps and then
 cancels the tactic it watches, therefore behaves differently than in `lean`, and
 may run until `--timeout`. Nor can it use libuv's event loop (`Std.Async`'s
