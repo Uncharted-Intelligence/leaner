@@ -1,5 +1,5 @@
 diff --git a/src/Lean/Meta/ExprDefEq.lean b/src/Lean/Meta/ExprDefEq.lean
-index e9f4ab2..9e4a728 100644
+index e9f4ab2..5465a06 100644
 --- a/src/Lean/Meta/ExprDefEq.lean
 +++ b/src/Lean/Meta/ExprDefEq.lean
 @@ -2,10 +2,12 @@
@@ -379,7 +379,7 @@ index e9f4ab2..9e4a728 100644
      | .undef =>
 -      let result ← isExprDefEqExpensive t s
 +      -- In a checked run, the shared scope and the failure memo may answer; without one, nothing can.
-+      let result ← if (← getOptions).natNeZero `synthInstance.sharedScope then
++      let result ← if (← getOptions).natNeZero Options.sharedScopeName then
 +          let step ← isExprDefEqExpensiveChecked t s k.kind numPostponed
 +          IO.setNumHeartbeats step.heartbeats
 +          if step.remembered then

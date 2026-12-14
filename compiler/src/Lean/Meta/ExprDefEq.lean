@@ -2801,7 +2801,7 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
       return false
     | .undef =>
       -- In a checked run, the shared scope and the failure memo may answer; without one, nothing can.
-      let result ← if (← getOptions).natNeZero `synthInstance.sharedScope then
+      let result ← if (← getOptions).natNeZero Options.sharedScopeName then
           let step ← isExprDefEqExpensiveChecked t s k.kind numPostponed
           IO.setNumHeartbeats step.heartbeats
           if step.remembered then

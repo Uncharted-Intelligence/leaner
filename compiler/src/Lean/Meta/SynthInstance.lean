@@ -1607,7 +1607,7 @@ def mainWithFailures (type : Expr) (maxResultSize : Nat) : MetaM Outcome :=
        withoutHeartbeatsNoThrow finish
      let opts ← getOptions
      -- A search shares only where its sizes can be bounded (B385, `boundedSizeLimit`).
-     let shares := opts.natNeZero `synthInstance.sharedScope && maxResultSize ≤ boundedSizeLimit
+     let shares := opts.natNeZero Options.sharedScopeName && maxResultSize ≤ boundedSizeLimit
        && backward.synthInstance.canonInstances.get opts
      let run := do
        -- What a shared search notes of itself is not charged (`noteRead`), nor is the state it notes it in.
@@ -1988,7 +1988,7 @@ as `Attribute.add` adds an instance (the attribute's handler runs `addInstance` 
 kept under the number (`memoContext?`, `answerContext?`, B710). Costs no heartbeats. -/
 def sharedScopeStates? : MetaM (Option Nat) := do
   let opts ← getOptions
-  unless opts.natNeZero `synthInstance.sharedScope do return none
+  unless opts.natNeZero Options.sharedScopeName do return none
   -- Nothing is remembered under the states while Meta's caches may hold what Lean found under others (B730).
   unless ← cachesCleanUnder opts do return none
   let env ← getEnv
@@ -2033,7 +2033,7 @@ private structure SharedSlot where
 
 private def sharedSlot? (key : SynthInstanceCacheKey) (maxResultSize : Nat) (subgoalFailure := false) :
     MetaM (Option SharedSlot) := do
-  unless (← getOptions).natNeZero `synthInstance.sharedScope do return none
+  unless (← getOptions).natNeZero Options.sharedScopeName do return none
   if key.type.hasMVar then return none
   let some scope ← cleanSharedScope?
     | trace[Meta.synthInstance.shared] "unshared (guards): {key.type}"; return none
@@ -2249,7 +2249,7 @@ a checked run notes the write in the thread's log where a search is open on it (
 `kind`). The note costs no heartbeats, and holds no map (`cacheMapAddr`). -/
 private def writeInstanceCache (key : SynthInstanceCacheKey) (value : Option AbstractMVarsResult) (kind : UInt8) :
     MetaM Unit := do
-  unless SynthInstance.sharedReplayEnabled && (← getOptions).natNeZero `synthInstance.sharedScope do
+  unless SynthInstance.sharedReplayEnabled && (← getOptions).natNeZero Options.sharedScopeName do
     noteCacheWriting 2
     modify fun s => { s with cache.synthInstance := s.cache.synthInstance.insert key value }
     noteCacheWritten 2
@@ -2313,7 +2313,7 @@ apart too (`sharedScopeStates?`, B710), and the reducibility settings of the mod
 -/
 private def memoContext? (maxResultSize : Nat) : MetaM (Option UInt64) := do
   let opts ← getOptions
-  unless opts.natNeZero `synthInstance.sharedScope do return none
+  unless opts.natNeZero Options.sharedScopeName do return none
   -- A remembered failure skips the search that a trace or diagnostics report on, as a shared answer
   -- does (`sharedScope?`): such a run searches again where Lean does.
   if opts.hasTrace || (← isDiagnosticsEnabled) then return none
@@ -2369,7 +2369,7 @@ private def findMemo? (key : SynthInstanceCacheKey) : MetaM (Option AbstractMVar
   | .app _ made =>
     unless made.equal decls do return none
     -- A search that takes it is replayed only where the search that left it is too (`replayOf?`).
-    if (← getOptions).natNeZero `synthInstance.sharedScope then
+    if (← getOptions).natNeZero Options.sharedScopeName then
       withoutHeartbeatsIO <| SynthInstance.logMemo key
     return some value
   | _ => return none
@@ -2591,7 +2591,7 @@ counted (`SynthInstance.noteHistoryHit`), so that the searches it is nested in k
 -/
 private def answerContext? (maxResultSize : Nat) : MetaM (Option UInt64) := do
   let opts ← getOptions
-  unless opts.natNeZero `synthInstance.sharedScope do return none
+  unless opts.natNeZero Options.sharedScopeName do return none
   let ctx ← read
   if !ctx.zetaDeltaSet.isEmpty || ctx.hasCustomCanUnfoldPredicate then return none
   let some states ← sharedScopeStates? | return none
@@ -2923,7 +2923,7 @@ private def synthInstanceCoreAux? (type : Expr) (maxResultSize? : Option Nat) (n
     let type ← instantiateMVars type
     let { type, cacheKeyType, kind } ← preprocess type
     let cacheKey := { localInsts, type := cacheKeyType, synthPendingDepth := (← read).synthPendingDepth }
-    let checked := opts.natNeZero `synthInstance.sharedScope
+    let checked := opts.natNeZero Options.sharedScopeName
     -- What the searches do with Lean's run cache is logged while one whose answer the scope may keep is open on the
     -- thread (`SynthInstance.CacheEvent`, S137); none is, at a problem posed outside instance search.
     if checked && !nested then withoutHeartbeatsIO SynthInstance.resetCacheLog

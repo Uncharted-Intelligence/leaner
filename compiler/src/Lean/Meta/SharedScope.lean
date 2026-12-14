@@ -443,14 +443,14 @@ its reduced-arity version `sharedScope?._redArg`, which separately compiled code
 its signature (`scripts/check-ir-abi.py`, B738). -/
 @[inline] def sharedScope? : MetaM (Option SharedSynthInstanceScope) := do
   let opts ← getOptions
-  unless opts.natNeZero `synthInstance.sharedScope do return none
+  unless opts.natNeZero Options.sharedScopeName do return none
   withoutHeartbeatsIO (sharedScopeOf? opts (← readThe Core.Context).diag (← read) (← getEnv))
 
 /-- The run's scope (`sharedScope?`) while Meta's caches are clean: nothing is shared while they may hold what Lean
 found under other settings (`cachesClean`, B730). -/
 @[inline] def cleanSharedScope? : MetaM (Option SharedSynthInstanceScope) := do
   let opts ← getOptions
-  unless opts.natNeZero `synthInstance.sharedScope do return none
+  unless opts.natNeZero Options.sharedScopeName do return none
   unless ← cachesCleanUnder opts do return none
   withoutHeartbeatsIO (sharedScopeOf? opts (← readThe Core.Context).diag (← read) (← getEnv))
 

@@ -741,7 +741,7 @@ under other settings, unless it is empty.
 /-- Whether a run with these options keeps memos beside Meta's caches: a checked run (`synthInstance.sharedScope`), or one
 with `synthInstance.stuckMemo`. Reads the options without allocating. -/
 @[inline] def _root_.Lean.Options.keepsCacheMemos (opts : Options) : Bool :=
-  opts.natNeZero `synthInstance.sharedScope || opts.boolTrue `synthInstance.stuckMemo
+  opts.natNeZero Options.sharedScopeName || opts.boolTrue `synthInstance.stuckMemo
 
 /-- The states of an environment that Meta's caches are kept under, in a run with these options: those its shared scope
 watches, and the module's own reducibility settings. `Lean.Meta.SynthInstance`, which can read them, sets this. Read only
@@ -2758,7 +2758,7 @@ charged. -/
 def DefEqFailureKey.note (key : DefEqFailureKey) (t s : Expr) (numPostponed work minWork : Nat)
     (onRepeat := false) : MetaM Unit := do
   unless work >= minWork && numPostponed == (← getNumPostponed) do return
-  unless key.opts.natNeZero `synthInstance.sharedScope && !key.opts.hasTrace && !(← isDiagnosticsEnabled) do return
+  unless key.opts.natNeZero Options.sharedScopeName && !key.opts.hasTrace && !(← isDiagnosticsEnabled) do return
   unless sameFailureState key.mctx (← getMCtx) && sameFailureState key.env (← getEnv) do return
   -- Meta's caches may have been written under other settings meanwhile (B729).
   unless ← cachesClean do return
@@ -2846,7 +2846,7 @@ def isExprDefEq (t s : Expr) : MetaM Bool := do
   -- The memo's natives are read only in checked runs: the bootstrap compiler interprets this function. With the memo
   -- off, a checked run unifies as an unchecked one does.
   let opts ← getOptions
-  let checked ← if opts.natNeZero `synthInstance.sharedScope then defEqFailureMemoOn else pure false
+  let checked ← if opts.natNeZero Options.sharedScopeName then defEqFailureMemoOn else pure false
   -- A failure is found again, and remembered, only while Meta's caches are clean (`cachesClean`, B729).
   let clean ← if checked then cachesCleanUnder opts else pure false
   if clean then

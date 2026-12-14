@@ -1147,7 +1147,7 @@ private def instanceScope? (base : Command.State) : IO (Option Nat) := do
 private def sharingOpts (opts : Options) (scope? : Option Nat) : Options :=
   let opts := opts.set `synthInstance.stuckMemo true
   match scope? with
-  | some scope => (opts.set `synthInstance.sharedDefEqWorkAdmission true).set `synthInstance.sharedScope scope
+  | some scope => (opts.set `synthInstance.sharedDefEqWorkAdmission true).set Options.sharedScopeName scope
   | none => opts
 
 /-- `state` with the options of its current scope set for the runs elaborated in it: the shared
@@ -1192,7 +1192,7 @@ work these skip and charge. The options are erased, which turns them off (their 
 elaborated again leaves hold only the values the header set itself (`sharingOptsUnset`). -/
 private def withoutSharedScope (cs : Command.State) : Command.State :=
   { cs with scopes := cs.scopes.map fun s =>
-      { s with opts := ((s.opts.erase `synthInstance.sharedScope).erase `synthInstance.sharedDefEqWorkAdmission)
+      { s with opts := ((s.opts.erase Options.sharedScopeName).erase `synthInstance.sharedDefEqWorkAdmission)
         |>.erase `synthInstance.stuckMemo } }
 
 /-- `opts` with each option of `sharingOpts` set where `opts` holds no value for it. The scopes that a header elaborated

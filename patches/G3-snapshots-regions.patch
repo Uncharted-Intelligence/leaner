@@ -1143,7 +1143,7 @@ index ee36b8e..bd8ff01 100644
        pure res)
    IO.setNumHeartbeats heartbeats
 diff --git a/src/Lean/ExtraModUses.lean b/src/Lean/ExtraModUses.lean
-index 34069ca..aa052c0 100644
+index 34069ca..099e75b 100644
 --- a/src/Lean/ExtraModUses.lean
 +++ b/src/Lean/ExtraModUses.lean
 @@ -2,6 +2,7 @@
@@ -1184,7 +1184,7 @@ index 34069ca..aa052c0 100644
        {if hint.isAnonymous then m!"" else m!" of {hint}"}"
 -    modifyEnv (extraModUses.addEntry · entry)
 +    -- The memos' natives are called only in checked runs: the bootstrap compiler interprets this function.
-+    if (← getOptions).natNeZero `synthInstance.sharedScope then
++    if (← getOptions).natNeZero Options.sharedScopeName then
 +      modifyEnv fun env => aliasForMemos env (extraModUses.addEntry env entry)
 +    else
 +      modifyEnv (extraModUses.addEntry · entry)

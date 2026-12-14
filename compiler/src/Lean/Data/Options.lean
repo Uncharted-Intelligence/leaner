@@ -75,6 +75,12 @@ def boolTrue (o : Options) (k : Name) : Bool :=
   | .ofBool b => b
   | _ => false
 
+/-- Leaner (S213): the name of the option `synthInstance.sharedScope`, one object for the readers that check it on
+every unification and for the checker that sets it. A lookup's last comparison, with the key itself, is then a
+pointer comparison (`Name.quickCmp`) rather than one of strings, a component at a time. A key made elsewhere
+(`-DsynthInstance.sharedScope=1`) is still found, by comparing strings. -/
+@[noinline] def sharedScopeName : Name := `synthInstance.sharedScope
+
 @[inline] def insert (o : Options) (k : Name) (v : DataValue) : Options where
   map := o.map.insert k v
   hasTrace := o.hasTrace || (`trace).isPrefixOf k
