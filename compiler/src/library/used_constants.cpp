@@ -9,6 +9,13 @@ Released under Apache 2.0 license as described in the file LICENSE.
 #include <vector>
 #include <unordered_map>
 #include <utility>
+#if defined(_WIN32)
+#include <process.h>
+static int leaner_getpid() { return _getpid(); }
+#else
+#include <unistd.h>
+static int leaner_getpid() { return getpid(); }
+#endif
 #include "runtime/object.h"
 #include "runtime/turbo_compat.h"
 #include "runtime/thread.h"
@@ -1082,6 +1089,170 @@ extern "C" LEAN_EXPORT obj_res lean_turbo_meta_cache_settings_saw(b_obj_arg env,
     return lean_box(0);
 }
 
+/* S212: lookups of imported names (Lean/Environment.lean: `importedConstGet?`, `importedModIdxGet?`). An imported
+   environment is marked persistent (`importModules`, `leakEnv`): its maps have reference count 0, are never updated
+   in place, and are freed only with their compacted region. For such a map and a persistent name, `m[n]?` is fixed;
+   a per-thread direct-mapped table keeps the answer (the value, or none), so that a repeat does not probe the map
+   (buckets, list nodes and stored keys: cache misses in a map of Mathlib's constants). A hit allocates the `some`
+   cell the probe allocates, so heartbeats are the same; the values are persistent or scalars, so no count is raised.
+   With `LEANER_IMPORTED_LOOKUP_STATS=FILE` each process appends its counts to FILE at exit. */
+namespace {
+struct imported_lookup_memo {
+    static constexpr unsigned BITS = 13;
+    static constexpr size_t SIZE = size_t(1) << BITS;
+    struct entry { object * m_map; object * m_name; object * m_value; };
+    entry    m_entries[SIZE];
+    uint64_t m_generation;
+    imported_lookup_memo() { clear(); }
+    void clear() {
+        std::memset(m_entries, 0, sizeof(m_entries));
+        m_generation = compacted_region_generation();
+    }
+};
+}
+MK_THREAD_LOCAL_GET_DEF(imported_lookup_memo, get_imported_lookup_memo);
+
+static bool g_imported_lookup_memo_enabled = true;
+static char const * g_imported_lookup_stats = nullptr;
+// hits, misses kept, lookups not eligible (a map or name not persistent), misses not kept
+static uint64_t g_imported_lookup_counts[4];
+
+static void print_imported_lookup_stats() {
+    if (FILE * f = std::fopen(g_imported_lookup_stats, "a")) {
+        std::fprintf(f, "pid %d imported-lookup hits %llu misses %llu ineligible %llu unkept %llu\n", (int)leaner_getpid(),
+                     (unsigned long long)g_imported_lookup_counts[0], (unsigned long long)g_imported_lookup_counts[1],
+                     (unsigned long long)g_imported_lookup_counts[2], (unsigned long long)g_imported_lookup_counts[3]);
+        std::fclose(f);
+    }
+}
+
+static void imported_lookup_count(unsigned i) {
+    g_imported_lookup_counts[i]++;
+    uint64_t total = g_imported_lookup_counts[0] + g_imported_lookup_counts[1] + g_imported_lookup_counts[2] +
+                     g_imported_lookup_counts[3];
+    if ((total & ((uint64_t(1) << 20) - 1)) == 0) print_imported_lookup_stats();
+}
+
+static inline size_t imported_lookup_slot(object * m, object * n) {
+    uint64_t h = (reinterpret_cast<uint64_t>(n) ^ (reinterpret_cast<uint64_t>(m) << 7)) * 0x9E3779B97F4A7C15ull;
+    return static_cast<size_t>(h >> (64 - imported_lookup_memo::BITS));
+}
+
+/* S212b: an entry whose search answered only whether the name is there (a `contains`) holds `imported_found()` when it
+   is: a lookup that needs the value takes such an entry as a miss and replaces it. */
+static char g_imported_found_tag;
+static inline object * imported_found() { return reinterpret_cast<object *>(&g_imported_found_tag); }
+
+static inline bool imported_lookup_eligible(b_obj_arg m, b_obj_arg n) {
+    return g_imported_lookup_memo_enabled && lean_is_persistent(m) && !lean_is_scalar(n) && lean_is_persistent(n);
+}
+
+static inline imported_lookup_memo::entry & imported_lookup_entry(object * m, object * n) {
+    imported_lookup_memo & memo = get_imported_lookup_memo();
+    if (LEAN_UNLIKELY(memo.m_generation != compacted_region_generation())) memo.clear();
+    return memo.m_entries[imported_lookup_slot(m, n)];
+}
+
+/* `contains`-like lookups: `core` (a closed closure taking the map or array and the name) answers a miss. */
+static inline uint8 imported_contains(b_obj_arg m, b_obj_arg n, b_obj_arg core) {
+    if (!imported_lookup_eligible(m, n)) {
+        if (LEAN_UNLIKELY(g_imported_lookup_stats != nullptr)) imported_lookup_count(2);
+        lean_inc(core); lean_inc(m); lean_inc(n);
+        return lean_unbox(lean_apply_2(core, m, n));
+    }
+    imported_lookup_memo::entry & e = imported_lookup_entry(m, n);
+    if (e.m_map == m && e.m_name == n) {
+        if (LEAN_UNLIKELY(g_imported_lookup_stats != nullptr)) imported_lookup_count(0);
+        return e.m_value != nullptr;
+    }
+    lean_inc(core);  // m and n are persistent
+    uint8 r = lean_unbox(lean_apply_2(core, m, n));
+    e.m_map = m; e.m_name = n; e.m_value = r ? imported_found() : nullptr;
+    if (LEAN_UNLIKELY(g_imported_lookup_stats != nullptr)) imported_lookup_count(1);
+    return r;
+}
+
+/* `binSearch` on entries `(name, value)` sorted by name, for the key `k` (its name is the key): a hit allocates the
+   `some` cell that `binSearch` allocates for a found entry. */
+static inline obj_res imported_entries_find(b_obj_arg as, b_obj_arg k, b_obj_arg core) {
+    object * n = lean_ctor_get(k, 0);
+    if (!imported_lookup_eligible(as, n)) {
+        if (LEAN_UNLIKELY(g_imported_lookup_stats != nullptr)) imported_lookup_count(2);
+        lean_inc(core); lean_inc(as); lean_inc(k);
+        return lean_apply_2(core, as, k);
+    }
+    imported_lookup_memo::entry & e = imported_lookup_entry(as, n);
+    if (e.m_map == as && e.m_name == n && e.m_value != imported_found()) {
+        if (LEAN_UNLIKELY(g_imported_lookup_stats != nullptr)) imported_lookup_count(0);
+        if (e.m_value == nullptr) return lean_box(0);
+        object * r = lean_alloc_ctor(1, 1, 0);
+        lean_ctor_set(r, 0, e.m_value);
+        return r;
+    }
+    lean_inc(core); lean_inc(k);  // `as` is persistent
+    object * r = lean_apply_2(core, as, k);
+    object * v = lean_is_scalar(r) ? nullptr : lean_ctor_get(r, 0);
+    if (v == nullptr || lean_is_persistent(v)) {
+        e.m_map = as; e.m_name = n; e.m_value = v;
+        if (LEAN_UNLIKELY(g_imported_lookup_stats != nullptr)) imported_lookup_count(1);
+    } else if (LEAN_UNLIKELY(g_imported_lookup_stats != nullptr)) {
+        imported_lookup_count(3);
+    }
+    return r;
+}
+
+template<obj_res (*Core)(obj_arg, obj_arg)>
+static inline obj_res imported_lookup(b_obj_arg m, b_obj_arg n) {
+    if (!g_imported_lookup_memo_enabled || !lean_is_persistent(m) || lean_is_scalar(n) || !lean_is_persistent(n)) {
+        if (LEAN_UNLIKELY(g_imported_lookup_stats != nullptr)) imported_lookup_count(2);
+        lean_inc(m); lean_inc(n);  // the exported core takes its arguments
+        return Core(m, n);
+    }
+    imported_lookup_memo & memo = get_imported_lookup_memo();
+    if (LEAN_UNLIKELY(memo.m_generation != compacted_region_generation())) memo.clear();
+    imported_lookup_memo::entry & e = memo.m_entries[imported_lookup_slot(m, n)];
+    if (e.m_map == m && e.m_name == n && e.m_value != imported_found()) {
+        if (LEAN_UNLIKELY(g_imported_lookup_stats != nullptr)) imported_lookup_count(0);
+        if (e.m_value == nullptr) return lean_box(0);
+        object * r = lean_alloc_ctor(1, 1, 0);
+        lean_ctor_set(r, 0, e.m_value);
+        return r;
+    }
+    lean_inc(m); lean_inc(n);  // no-ops: both are persistent
+    object * r = Core(m, n);
+    object * v = lean_is_scalar(r) ? nullptr : lean_ctor_get(r, 0);
+    if (v == nullptr || lean_is_scalar(v) || lean_is_persistent(v)) {
+        e.m_map = m; e.m_name = n; e.m_value = v;
+        if (LEAN_UNLIKELY(g_imported_lookup_stats != nullptr)) imported_lookup_count(1);
+    } else if (LEAN_UNLIKELY(g_imported_lookup_stats != nullptr)) {
+        imported_lookup_count(3);
+    }
+    return r;
+}
+
+extern "C" obj_res lean_turbo_imported_const_get_core(obj_arg m, obj_arg n);
+extern "C" obj_res lean_turbo_imported_mod_idx_get_core(obj_arg m, obj_arg n);
+
+extern "C" LEAN_EXPORT obj_res lean_turbo_imported_const_get(b_obj_arg m, b_obj_arg n) {
+    return imported_lookup<lean_turbo_imported_const_get_core>(m, n);
+}
+
+extern "C" LEAN_EXPORT obj_res lean_turbo_imported_mod_idx_get(b_obj_arg m, b_obj_arg n) {
+    return imported_lookup<lean_turbo_imported_mod_idx_get_core>(m, n);
+}
+
+extern "C" LEAN_EXPORT uint8 lean_turbo_imported_const_contains(b_obj_arg m, b_obj_arg n, b_obj_arg core) {
+    return imported_contains(m, n, core);
+}
+
+extern "C" LEAN_EXPORT uint8 lean_turbo_imported_names_contain(b_obj_arg as, b_obj_arg n, b_obj_arg core) {
+    return imported_contains(as, n, core);
+}
+
+extern "C" LEAN_EXPORT obj_res lean_turbo_imported_entries_find(b_obj_arg as, b_obj_arg k, b_obj_arg core) {
+    return imported_entries_find(as, k, core);
+}
+
 void initialize_defeq_failure_memo() {
     char const * failure_memo = std::getenv("LEANER_DEFEQ_FAILURE_MEMO");
     g_defeq_failure_memo_enabled = failure_memo && std::strcmp(failure_memo, "1") == 0;
@@ -1089,6 +1260,9 @@ void initialize_defeq_failure_memo() {
     g_shared_terms_enabled = !std::getenv("LEANER_DISABLE_SHARED_TERMS");
     g_unfoldable_memo_enabled = !std::getenv("LEANER_DISABLE_UNFOLDABLE_MEMO");
     g_unfoldable_shadow = std::getenv("LEANER_SHADOW_UNFOLDABLE");
+    g_imported_lookup_memo_enabled = !std::getenv("LEANER_DISABLE_IMPORTED_LOOKUP_MEMO");
+    g_imported_lookup_stats = std::getenv("LEANER_IMPORTED_LOOKUP_STATS");
+    if (g_imported_lookup_stats) std::atexit(print_imported_lookup_stats);
     register_region_free_hook(release_run_tables);
 }
 

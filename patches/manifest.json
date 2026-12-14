@@ -216,7 +216,8 @@
     "compiler/tests/pkg/olean_ltar/OleanLtar/Public.lean",
     "compiler/tests/pkg/olean_ltar/lakefile.toml",
     "compiler/tests/pkg/olean_ltar/lean-toolchain",
-    "compiler/tests/pkg/olean_ltar/run_test.sh"
+    "compiler/tests/pkg/olean_ltar/run_test.sh",
+    "compiler/tests/elab/importedLookupMemo.lean"
   ],
   "groups": [
     {
@@ -303,13 +304,21 @@
         "src/Lean/Parser/Module.lean",
         "src/Lean/Compiler/LCNF/Specialize.lean",
         "src/Lean/Compiler/LCNF/PhaseExt.lean",
-        "src/Lean/ExtraModUses.lean"
+        "src/Lean/ExtraModUses.lean",
+        "src/Lean/EnvExtension.lean",
+        "src/Lean/Attributes.lean",
+        "src/Lean/ReducibilityAttrs.lean"
       ],
       "overrides": [
         {
           "match": ">=4.33.0,<4.34.0",
           "file": "src/library/module.cpp",
           "patch": "overrides/4.33/G3-module.cpp.patch"
+        },
+        {
+          "match": ">=4.33.0,<4.34.0",
+          "file": "src/Lean/Attributes.lean",
+          "patch": "overrides/4.33/G3-Attributes.lean.patch"
         }
       ]
     },
