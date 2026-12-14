@@ -156,11 +156,16 @@ has a `status` (`checked`, `timeout`, `canceled`, `worker-exited`,
   definition is unfolded is refused, as `lean` refuses it, although the kernel
   would unfold it, and so is a target whose universes Lean's unifier does not
   determine, such as one that mentions them only within `max`, although the
-  kernel would take it at the statement's universes. The statement keeps the
-  header's options: a limit that the candidate raises for its own theorem
-  (`set_option maxRecDepth 2000 in`) does not apply to the statement, nor to the
-  header's variables elaborated with it, as it does not apply there. The
-  elaborator is asked with `maxHeartbeats` and `maxRecDepth` at most Lean's
+  kernel would take it at the statement's universes. The statement is
+  elaborated in the header's context, before the candidate: the options,
+  instances and notation that the candidate declares, at its top level too, do
+  not apply to it, nor to the header's variables elaborated with it. Appended
+  after the candidate, `theorem _ : statement := @target` is elaborated with
+  them, so a candidate can steer that check: after
+  `instance (priority := high) : Add Nat := ⟨fun _ _ => 3⟩`, `lean` accepts
+  there a target proving `(1 : Nat) + 1 = 3`, which Leaner refuses, and
+  refuses a proof of `∀ n : Nat, n + 0 = n` made before that instance, which
+  Leaner accepts. The elaborator is asked with `maxHeartbeats` and `maxRecDepth` at most Lean's
   defaults; when one of those limits stops it, the kernel binds the target
   first, with no limit, and the elaborator then decides with the candidate's
   own limits. A candidate that lowers a limit below Lean's default has every

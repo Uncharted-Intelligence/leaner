@@ -1172,6 +1172,27 @@ class SpeedFeatures(unittest.TestCase):
             got = {r["id"]: (r["ok"], r["errors"]) for r in batch(rows, "--mode", mode)}
             self.assertEqual(got, want, mode)
 
+    def test_a_candidate_s_instances_and_notation_do_not_change_the_statement(self):
+        # The statement is elaborated in the header's context, before the candidate, so what the candidate declares,
+        # at its top level too, does not change what it states. `theorem _ : statement := @target` appended after the
+        # candidate is elaborated with it: there `lean` accepts a target of `(1 : Nat) + 1 = 3` made after an
+        # instance whose `+` gives 3, and refuses a proof of `∀ n : Nat, n + 0 = n` made before an instance or a
+        # notation that changes `+`. Leaner must refuse the first, whatever the candidate declares (B796).
+        weird = "instance (priority := high) weird : Add Nat := ⟨fun _ _ => 3⟩\n"
+        rows = [
+            dict(request("instance-first", weird + "theorem proof : (1 : Nat) + 1 = 3 := rfl"),
+                 statement="(1 : Nat) + 1 = 3"),
+            dict(request("instance-after", "theorem proof : ∀ n : Nat, n + 0 = n := fun _ => rfl\n" + weird),
+                 statement="∀ n : Nat, n + 0 = n"),
+            dict(request("notation-after", "theorem proof : ∀ n : Nat, n + 0 = n := fun _ => rfl\n"
+                                           "local infixl:65 \" + \" => Nat.mul"),
+                 statement="∀ n : Nat, n + 0 = n"),
+        ]
+        for mode in ("pool", "inline", "fork"):
+            got = {r["id"]: (r["ok"], r["errors"]) for r in batch(rows, "--mode", mode)}
+            self.assertEqual(got, {"instance-first": (False, ["target proof does not prove the expected statement"]),
+                                   "instance-after": (True, []), "notation-after": (True, [])}, mode)
+
     def test_a_target_whose_type_only_coerces_to_the_statement_is_refused(self):
         # Leaner binds the target to the statement by definitional equality, which a coercion is not, although
         # `theorem _ : statement := @target` after the candidate, the check `lean` makes, inserts one where a `Coe`
