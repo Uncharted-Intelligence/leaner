@@ -6325,13 +6325,19 @@ class CancellationTests(unittest.TestCase):
     def test_a_binding_check_that_is_stopped_is_reported_as_stopped(self):
         """A deadline or a cancellation that stops the kernel while it binds the target to the statement is
         what the verdict reports: the kernel found nothing wrong with the proof, so no other error goes with it."""
-        # The kernel takes seconds to see that `slowCount 2000000` is `2000000`; the candidate itself is instant. The
-        # candidate lifts its limits, so Lean's elaborator does not decide the binding within Lean's default limits,
-        # and the kernel binds it first, as long as it takes (B793; with the default limits the elaborator refuses it).
-        slow = dict(header="def slowCount (n : Nat) : Nat := Nat.rec 0 (fun _ acc => acc + 1) n\n",
-                    target="proof", statement="slowCount 2000000 = 2000000",
+        # The kernel takes many seconds to see that `slowTotal` is 134545500, in millions of steps, none of them nested
+        # more than a few hundred deep; the candidate itself is instant. The candidate lifts its limits, so Lean's
+        # elaborator does not decide the binding within Lean's default limits, and the kernel binds it first, as long as
+        # it takes (B793; with the default limits the elaborator refuses it). Not a deep computation: the kernel
+        # recursing two million deep through `Nat.rec` fails on a worker's stack after a few seconds, and a stop that
+        # comes as it fails reports the kernel's error as well (B797: a deadline of 3 s on the v4.33.0 build).
+        slow = dict(header="def slowCountFrom (k n : Nat) : Nat := Nat.rec k (fun _ acc => acc + 1) n\n"
+                           "def slowRow (i : Nat) : Nat :=\n"
+                           "  Nat.rec 0 (fun j acc => acc + slowCountFrom (i * 1000 + j) 300) 300\n"
+                           "def slowTotal : Nat := Nat.rec 0 (fun i acc => acc + slowRow i) 30\n",
+                    target="proof", statement="slowTotal = 134545500",
                     cmd="set_option maxRecDepth 100000000\nset_option maxHeartbeats 0\n"
-                        "theorem proof : 2000000 = 2000000 := rfl")
+                        "theorem proof : 134545500 = 134545500 := rfl")
         got = batch([dict(slow, id="deadline", deadline_ms=3000)], "--mode", "pool", "--jobs", "1")[0]
         self.assertEqual((got["ok"], got["timeout"], got["errors"]), (False, True, ["deadline exceeded"]), got)
         with Server("--mode", "pool", "--stream", "--spares", "0") as server:
