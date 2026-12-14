@@ -1181,6 +1181,39 @@ def Config.exports (c : Config) : Bool :=
 def poolLanes (cfg : Config) (streaming : Bool) (size : Nat) : Nat :=
   if streaming then cfg.jobs else min cfg.jobs (max 1 size)
 
+/-- `LEANER_DISABLE_GROUPED_ORDER=1`: a batch with lanes is dispatched by weight alone (`groupedOrder`), for
+comparisons. -/
+private builtin_initialize groupedOrderEnabled : Bool ←
+  return (← IO.getEnv "LEANER_DISABLE_GROUPED_ORDER") != some "1"
+
+/-- `order` regrouped for a batch with lanes: the namespaces of the requests' targets by their total weight (heaviest
+first), the headers within a namespace by theirs, then the requests by weight; ties by index. A lane takes its requests
+in this order, so a worker checks related statements one after another, and the instance and unification answers they
+share are fresh in what it keeps and in its caches (S224: about 0.5 % fewer cycles on the 10,000 Mathlib proofs at 12
+jobs). The lightest namespaces come last, and the lightest requests last within each, so the batch's tail stays light,
+as by weight alone. -/
+def groupedOrder (reqs : Array Req) (order : Array Nat) : Array Nat := Id.run do
+  let mut spaceWeights : Std.HashMap String Nat := {}
+  let mut headerWeights : Std.HashMap (String × String) Nat := {}
+  for k in order do
+    let r := reqs[k]!
+    let space := r.targetNamespace
+    let header := r.header.getD ""
+    spaceWeights := spaceWeights.alter space fun w? => some (w?.getD 0 + r.weight)
+    headerWeights := headerWeights.alter (space, header) fun w? => some (w?.getD 0 + r.weight)
+  let keyed : Array (Nat × String × Nat × String × Nat × Nat) := order.map fun k =>
+    let r := reqs[k]!
+    let space := r.targetNamespace
+    let header := r.header.getD ""
+    (spaceWeights.getD space 0, space, headerWeights.getD (space, header) 0, header, r.weight, k)
+  let sorted := keyed.qsort fun (sw, s, hw, h, w, k) (sw', s', hw', h', w', k') =>
+    if sw != sw' then sw > sw' else
+    if s != s' then s < s' else
+    if hw != hw' then hw > hw' else
+    if h != h' then h < h' else
+    if w != w' then w > w' else k < k'
+  return sorted.map fun (_, _, _, _, _, k) => k
+
 /-- Identical requests (candidate, header, statement, target, deadline and file) get one check: the first is
 dispatched and its verdict is reported for each of them under their own ids. Only for a batch read
 up front; streamed requests are paired as they come (`StreamKey`, `StreamState`): a repeat waits for the verdict of
@@ -1198,6 +1231,7 @@ def planBatch (cfg : Config) (reqs : Array Req) (lanes : Nat) (dedupe : Bool) : 
   let order := (batchOrder cfg reqs).filter fun k => !plan.dup[k]!
   let homes := if cfg.affinity then lanes else 1
   let homesOf := if cfg.affinity then batchHomes reqs order homes (cfg.headerCache > 0 || cfg.scopeHeaders) else none
+  let order := if groupedOrderEnabled && homesOf.isSome then groupedOrder reqs order else order
   return { plan with order, homesOf }
 
 /-- The batch and, for the pool, its plan. -/

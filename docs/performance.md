@@ -143,6 +143,13 @@ Candidates for the same statement share work automatically:
   12 jobs it saves about 1.3% of the workers' instructions, and the check time
   falls by about 1.2%, as much as two runs of one build differ
   (`LEANER_DISABLE_NAMESPACE_HOMES=1` turns it off for comparisons);
+- a worker then takes its share grouped: the namespaces by their total weight,
+  heaviest first, the headers within a namespace, then the statements by
+  weight, so that related statements are checked one after another, while what
+  they share is fresh in its caches. On the 10,000 Mathlib proofs at 12 jobs it
+  saves about 0.6% of the workers' instructions and 0.5% of their cycles, less
+  than two runs of one build differ in check time
+  (`LEANER_DISABLE_GROUPED_ORDER=1` turns it off for comparisons);
 - closed typeclass problems solved for one candidate are answered for the next
   (`--no-shared-instances` turns this off for comparisons);
 - the elaboration of a candidate's leading commands or tactics that are
