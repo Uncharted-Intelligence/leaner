@@ -238,7 +238,12 @@ proof finds the lemma that `decide +kernel` made for `t0` in Lean's cache, where
 `lean`'s default elaborates each proof apart and makes it again. A typeclass search can count far
 less: three `repr` searches over `List`s nested 100 to 102 deep pass
 `synthInstance.maxHeartbeats` 210 in Leaner's `lean` and 310 in Lean's, which
-rejects them at 308. Every such judgment holds too.
+rejects them at 308. So can a whole proof: measured with `#count_heartbeats in`,
+four Mathlib proofs of the benchmark took 6% to 28% fewer heartbeats in Leaner's
+`lean` than in Lean's (`Cardinal.mk_biUnion_le_of_le_lift` 4,503 thousand
+against 6,227 thousand), and with `set_option maxHeartbeats` between the two
+counts, Leaner's `lean` and the pool accept three that Lean's rejects for its
+heartbeats. Every such judgment holds too.
 With shared instances, a candidate is also charged for work it takes from
 elsewhere, which can be more or less than doing it would cost; one whose count
 overflows a limit only through such charges, or passes half its `maxHeartbeats`
