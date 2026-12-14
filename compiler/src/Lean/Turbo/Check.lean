@@ -1988,14 +1988,35 @@ kernel's exceptions reach the handlers that ask: a candidate's own errors are me
 private def unsettledError? (e : IO.Error) : Bool :=
   e.toString == notElaboratedAgainText
 
+/-- The command state `bindOrRefuse`'s pre-check asks the elaborator in, and whether it lowered a limit: the candidate's,
+with `maxHeartbeats` and `maxRecDepth` at most Lean's defaults. The pre-check decides only whether a target can be
+refused before the kernel is done, so a candidate that lifts its limits must not make it run longer, or recurse deeper,
+than the defaults allow: with `maxHeartbeats 0` and `maxRecDepth 100000000` it overflowed the stack and took down its
+worker (B789). In the candidate's own limits the pre-check is the check `lean` makes, so an error there refuses the
+binding as `lean` does; in lowered ones an error decides nothing. -/
+private def precheckState (cs : Command.State) : Command.State × Bool :=
+  let opts := match cs.scopes with | sc :: _ => sc.opts | [] => {}
+  let hb := maxHeartbeats.get opts
+  let lowerHb := hb == 0 || hb > maxHeartbeats.defValue
+  let lowerDepth := cs.maxRecDepth > maxRecDepth.defValue
+  if !lowerHb && !lowerDepth then (cs, false) else
+  let cap (opts : Options) : Options :=
+    let opts := if lowerHb then maxHeartbeats.set opts maxHeartbeats.defValue else opts
+    if maxRecDepth.get opts > maxRecDepth.defValue then maxRecDepth.set opts maxRecDepth.defValue else opts
+  ({ cs with
+    maxRecDepth := min cs.maxRecDepth maxRecDepth.defValue
+    scopes := match cs.scopes with
+      | sc :: rest => { sc with opts := cap sc.opts } :: rest
+      | [] => [] }, true)
+
 /-- Whether `lean` takes `@target` for a proof of the statement the kernel bound it to (`bindStatement`): the target's
 type at the bound universes is the statement's closure up to the definitional equality of Lean's elaborator, at the
 default transparency, as `theorem _ : statement := @target` after the candidate decides it. The kernel unfolds every
 definition, `@[irreducible]` and `seal`ed ones included: it bound `theorem t : 2 + 2 = 4` to `f 2 = 4` for an
 irreducible `f`, which `lean` refuses (B436). Decided in `cs`, the state the candidate ended in, with its options and
 attributes, as `lean` decides it there. An interruption fails as `interruptedText`. -/
-private def elaboratorBinds (cs : Command.State) (checked : Environment) (target : Name) (binding : Binding) :
-    IO (Except String Unit) := do
+private def elaboratorBinds (cs : Command.State) (checked : Environment) (target : Name) (binding : Binding)
+    (precheck := false) : IO (Except String Unit) := do
   let notBound := "target proof does not prove the expected statement"
   let some (.thmInfo actual) := checked.toKernelEnv.find? target | return .error "target is not a theorem"
   let type := actual.type.instantiateLevelParams actual.levelParams binding.levels
@@ -2003,11 +2024,13 @@ private def elaboratorBinds (cs : Command.State) (checked : Environment) (target
   let input := Parser.mkInputContext "" "<statement>"
   let context : Command.Context := {
     fileName := input.fileName, fileMap := input.fileMap, snap? := none, cancelTk? := none }
+  let (cs, lowered) := if precheck then precheckState cs else (cs, false)
   let outcome ← ((Command.liftTermElabM (Meta.isDefEq type binding.type)).run context |>.run cs).toIO'
+  -- An error in limits the pre-check lowered decides nothing: `undecidedText`.
   let result : Except String Unit := match outcome with
     | .ok (true, _) => .ok ()
     | .ok (false, _) => .error notBound
-    | .error e => .error (if e.isInterrupt then interruptedText else notBound)
+    | .error e => .error (if e.isInterrupt then interruptedText else if lowered then undecidedText else notBound)
   ParallelBlocks.note s!"validate: the elaborator's binding of {target}: {if result matches .ok _ then "yes" else "no"}"
   return result
 
@@ -2030,11 +2053,16 @@ private def bindOrRefuse (cs : Command.State) (checked : Environment) (target : 
       unless bindings.any (fun b => actual.type.instantiateLevelParams actual.levelParams b.levels == b.type) do
         let mut refused := true
         for b in bindings do
-          match ← elaboratorBinds cs checked target b with
+          match ← elaboratorBinds cs checked target b (precheck := true) with
           | .ok () =>
             refused := false
             break
-          | .error err => if err == interruptedText then return .error err
+          | .error err =>
+            if err == interruptedText then return .error err
+            -- Not decided in the pre-check's lowered limits: the kernel decides, as before the pre-check (B789).
+            if err == undecidedText then
+              refused := false
+              break
         if refused then return .error "target proof does not prove the expected statement"
     return bindStatement checked target expected
   | result => return result

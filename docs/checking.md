@@ -157,11 +157,13 @@ has a `status` (`checked`, `timeout`, `canceled`, `worker-exited`,
   unfolded is refused, as `lean` refuses it, although the kernel would unfold
   it. The kernel has 2,000,000 heartbeats for each binding
   (`LEANER_BINDING_BUDGET`, 0 for no limit). A binding it has not decided
-  within them goes to the elaborator first: when that refuses every binding
+  within them goes to the elaborator first, with `maxHeartbeats` and
+  `maxRecDepth` at most Lean's defaults: when that refuses every binding
   the kernel could make, the target is refused, as `lean` refuses it, without
   waiting for the kernel (which had not refused a Mathlib candidate proving
   `ord 1 = 0` for the statement `ord 0 = 0` when a 300-second limit ran out);
-  otherwise the kernel decides with no limit. Unlike that check, Leaner inserts
+  otherwise, or when one of those limits stops the elaborator, the kernel
+  decides with no limit. Unlike that check, Leaner inserts
   no coercion: a type that is not the statement is refused even where a `Coe`
   instance would turn `@target` into a proof of it;
 - under `--strict`, the candidate passed the strict policy and its axioms

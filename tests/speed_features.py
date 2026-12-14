@@ -1100,6 +1100,22 @@ class SpeedFeatures(unittest.TestCase):
                 self.assertEqual((got["ok"], got["timeout"], got["errors"]),
                                  (False, False, ["target proof does not prove the expected statement"]), (mode, got))
 
+    def test_a_binding_the_elaborator_does_not_decide_within_lean_s_default_limits_goes_to_the_kernel(self):
+        # A binding the kernel has not decided within its budget goes to Lean's elaborator first (B783), in the state
+        # the candidate ended in. A candidate that lifts the limits (`maxHeartbeats 0`, `maxRecDepth 100000000`) made
+        # it recurse until the stack overflowed: the pool's worker died, and inline the whole batch ended (`lean`
+        # aborts on this row too). The elaborator is now asked within Lean's default limits, and a binding it does not
+        # decide there goes to the kernel, as before the pre-check (B789).
+        slow = "def slowCount (n : Nat) : Nat := Nat.rec 0 (fun _ acc => acc + 1) n\n"
+        lifted = "set_option maxRecDepth 100000000\nset_option maxHeartbeats 0\n"
+        rows = [dict(request("lifted", lifted + "theorem proof : 2000001 = 2000001 := rfl", header=slow),
+                     statement="slowCount 2000000 = 2000000"),
+                request("after")]
+        for mode in ("pool", "inline", "fork"):
+            got = {r["id"]: (r["ok"], r["errors"]) for r in batch(rows, "--mode", mode)}
+            self.assertEqual(got, {"lifted": (False, ["target proof does not prove the expected statement"]),
+                                   "after": (True, [])}, mode)
+
     def test_a_target_whose_type_only_coerces_to_the_statement_is_refused(self):
         # Leaner binds the target to the statement by definitional equality, which a coercion is not, although
         # `theorem _ : statement := @target` after the candidate, the check `lean` makes, inserts one where a `Coe`
