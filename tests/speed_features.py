@@ -1116,6 +1116,62 @@ class SpeedFeatures(unittest.TestCase):
             self.assertEqual(got, {"lifted": (False, ["target proof does not prove the expected statement"]),
                                    "after": (True, [])}, mode)
 
+    def test_a_target_is_bound_at_the_universes_lean_s_unifier_finds(self):
+        # `lean` checks `theorem _ : statement := @target`: its unifier gives each universe parameter of `@target` a
+        # metavariable, assigns it where it first meets it, postpones `max ?a ?b =?= max u v`, and refuses a target
+        # whose universes it leaves stuck or unassigned. Leaner bound the target at the universes the kernel or a
+        # reading of the two types chose, and asked Lean's elaborator at those: it refused targets `lean` binds at
+        # other universes, and took targets `lean` refuses, which prove the statement at universes of their own (B793).
+        header = ("universe u v\n@[irreducible] def K.{w} (p : Prop) : Prop := (fun (_ : Sort w) => p) PUnit.{w}\n"
+                  "def R.{w} : Prop := (fun (_ : Sort w) => True) PUnit.{w}\n"
+                  "def R2.{w} : Prop := (fun (_ : Sort w) => True) PUnit.{w}\n")
+        not_bound = "target proof does not prove the expected statement"
+        undetermined = "target universe parameters differ from expected statement"
+        def sorts(a, b):
+            return f"∀ (α : Sort {a}) (β : Sort {b}) (x : α) (y : β), x = x ∧ y = y"
+        cases = {
+            # `lean` binds these.
+            "swapped": ("theorem proof.{a, b} : K.{b} True ∧ K.{a} True := by unfold K; exact ⟨trivial, trivial⟩",
+                        "K.{u} True ∧ K.{v} True", None),
+            "in-order": ("theorem proof.{a, b} : K.{a} True ∧ K.{b} True := by unfold K; exact ⟨trivial, trivial⟩",
+                         "K.{u} True ∧ K.{v} True", None),
+            "max-first": ("theorem proof.{a, b} : K.{max a b} True ∧ K.{b} True ∧ K.{a} True := "
+                          "by unfold K; exact ⟨trivial, trivial, trivial⟩",
+                          "K.{max u v} True ∧ K.{u} True ∧ K.{v} True", None),
+            "one-for-two": ("theorem proof.{a} : ∀ (α : Sort (a+1)) (x : α), x = x := fun _ _ => rfl",
+                            "∀ (α : Sort (max (u+1) (v+1))) (x : α), x = x", None),
+            "approximated": ("theorem proof.{a, b} : K.{b} True ∧ ∀ (α : Sort (max a b)) (x : α), x = x := "
+                             "by unfold K; exact ⟨trivial, fun _ _ => rfl⟩",
+                             "K.{u} True ∧ ∀ (α : Sort (max v u)) (x : α), x = x", None),
+            "lowered-enough": (f"theorem proof.{{a, b}} : {sorts('a', 'b')} := fun _ _ _ _ => ⟨rfl, rfl⟩\n"
+                               "set_option maxRecDepth 16", sorts("u", "v"), None),
+            # `lean` refuses these: a universe it commits to first makes the rest differ, or it cannot determine one.
+            "committed": ("theorem proof.{a, b} : R.{b} ∧ K.{a} True ∧ K.{b} True := "
+                          "by unfold K R; exact ⟨trivial, trivial, trivial⟩",
+                          "R.{u} ∧ K.{u} True ∧ K.{v} True", not_bound),
+            "max-committed": ("theorem proof.{a, b} : K.{max a b} True ∧ R.{a} ∧ K.{a} True := "
+                              "by unfold K R; exact ⟨trivial, trivial, trivial⟩",
+                              "K.{max v u} True ∧ R.{u} ∧ K.{v} True", not_bound),
+            "other-constant": ("theorem proof.{a, b} : R.{a} ∧ R.{a} ∧ K.{a} True ∧ K.{b} True := "
+                               "by unfold K R; exact ⟨trivial, trivial, trivial, trivial⟩",
+                               "R2.{v} ∧ R.{u} ∧ K.{v} True ∧ K.{v} True", not_bound),
+            "stuck": ("theorem proof.{a, b} : ∀ (α : Sort (max a b)) (x : α), x = x := fun _ _ => rfl",
+                      "∀ (α : Sort (max u v)) (x : α), x = x", undetermined),
+            "unassigned": ("theorem proof.{a} : (⟨1, (fun (_ : PUnit.{a}) => Nat.one_lt_two) PUnit.unit⟩ : Fin 2) = "
+                           "⟨1, Nat.one_lt_two⟩ := rfl",
+                           "(⟨1, (fun (_ : PUnit.{u}) => Nat.one_lt_two) PUnit.unit⟩ : Fin 2) = ⟨1, Nat.one_lt_two⟩",
+                           undetermined),
+            # A candidate that lowers a limit below Lean's default has the binding checked in that limit, as `lean`
+            # checks it after the candidate: Lean's unifier stops at `maxRecDepth 1`, even for a target in order.
+            "lowered-limit": (f"theorem proof.{{a, b}} : {sorts('a', 'b')} := fun _ _ _ _ => ⟨rfl, rfl⟩\n"
+                              "set_option maxRecDepth 1", sorts("u", "v"), not_bound),
+        }
+        rows = [dict(request(i, cmd, header=header), statement=statement) for i, (cmd, statement, _) in cases.items()]
+        want = {i: (error is None, [] if error is None else [error]) for i, (_, _, error) in cases.items()}
+        for mode in ("pool", "inline", "fork"):
+            got = {r["id"]: (r["ok"], r["errors"]) for r in batch(rows, "--mode", mode)}
+            self.assertEqual(got, want, mode)
+
     def test_a_target_whose_type_only_coerces_to_the_statement_is_refused(self):
         # Leaner binds the target to the statement by definitional equality, which a coercion is not, although
         # `theorem _ : statement := @target` after the candidate, the check `lean` makes, inserts one where a `Coe`
@@ -6248,17 +6304,18 @@ class CancellationTests(unittest.TestCase):
     def test_a_binding_check_that_is_stopped_is_reported_as_stopped(self):
         """A deadline or a cancellation that stops the kernel while it binds the target to the statement is
         what the verdict reports: the kernel found nothing wrong with the proof, so no other error goes with it."""
-        # The kernel takes seconds to see that `slowCount 2000000` is `2000000`; the candidate itself is instant. With
-        # no budget, the kernel alone binds it, as long as it takes (B783: else the elaborator refuses it in its stead).
+        # The kernel takes seconds to see that `slowCount 2000000` is `2000000`; the candidate itself is instant. The
+        # candidate lifts its limits, so Lean's elaborator does not decide the binding within Lean's default limits,
+        # and the kernel binds it first, as long as it takes (B793; with the default limits the elaborator refuses it).
         slow = dict(header="def slowCount (n : Nat) : Nat := Nat.rec 0 (fun _ acc => acc + 1) n\n",
                     target="proof", statement="slowCount 2000000 = 2000000",
-                    cmd="theorem proof : 2000000 = 2000000 := rfl")
-        unlimited = {"LEANER_BINDING_BUDGET": "0"}
-        got = batch([dict(slow, id="deadline", deadline_ms=300)], "--mode", "pool", "--jobs", "1", env=unlimited)[0]
+                    cmd="set_option maxRecDepth 100000000\nset_option maxHeartbeats 0\n"
+                        "theorem proof : 2000000 = 2000000 := rfl")
+        got = batch([dict(slow, id="deadline", deadline_ms=3000)], "--mode", "pool", "--jobs", "1")[0]
         self.assertEqual((got["ok"], got["timeout"], got["errors"]), (False, True, ["deadline exceeded"]), got)
-        with Server("--mode", "pool", "--stream", "--spares", "0", env=unlimited) as server:
+        with Server("--mode", "pool", "--stream", "--spares", "0") as server:
             server.send(dict(slow, id="cancel"))
-            time.sleep(1.0)
+            time.sleep(2.0)
             server.send(dict(op="cancel", id="cancel"))
             got = server.receive()
             self.assertEqual((got["ok"], got["canceled"], got["errors"]), (False, True, ["canceled"]), got)

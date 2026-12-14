@@ -146,24 +146,25 @@ has a `status` (`checked`, `timeout`, `canceled`, `worker-exited`,
   equation lemmas, is checked as `lean` replays it: with no heartbeat limit and
   no recursion limit, only the stack bounding its depth;
 - the target's type is the trusted statement, up to definitional equality and
-  the naming of universe parameters. Under a header with `variable`s, the
-  statement is closed over the variables it uses, as Lean closes a theorem
-  stated there. The kernel checks the equality, and so does Lean's elaborator,
-  as it checks `theorem _ : statement := @target` after the candidate, with the
+  the naming of universe parameters, as `lean` checks
+  `theorem _ : statement := @target` after the candidate. Under a header with
+  `variable`s, the statement is closed over the variables it uses, as Lean
+  closes a theorem stated there. Lean's elaborator unifies the target's type,
+  with a universe metavariable for each of its universe parameters, with the
+  statement, and the kernel then checks the target at the universes found. So
+  a type that is the statement only once an `@[irreducible]` or `seal`ed
+  definition is unfolded is refused, as `lean` refuses it, although the kernel
+  would unfold it, and so is a target whose universes Lean's unifier does not
+  determine, such as one that mentions them only within `max`, although the
+  kernel would take it at the statement's universes. The statement keeps the
   header's options: a limit that the candidate raises for its own theorem
   (`set_option maxRecDepth 2000 in`) does not apply to the statement, nor to the
-  header's variables elaborated with it, as it does not apply there; a type
-  that is the statement only once an `@[irreducible]` or `seal`ed definition is
-  unfolded is refused, as `lean` refuses it, although the kernel would unfold
-  it. The kernel has 2,000,000 heartbeats for each binding
-  (`LEANER_BINDING_BUDGET`, 0 for no limit). A binding it has not decided
-  within them goes to the elaborator first, with `maxHeartbeats` and
-  `maxRecDepth` at most Lean's defaults: when that refuses every binding
-  the kernel could make, the target is refused, as `lean` refuses it, without
-  waiting for the kernel (which had not refused a Mathlib candidate proving
-  `ord 1 = 0` for the statement `ord 0 = 0` when a 300-second limit ran out);
-  otherwise, or when one of those limits stops the elaborator, the kernel
-  decides with no limit. Unlike that check, Leaner inserts
+  header's variables elaborated with it, as it does not apply there. The
+  elaborator is asked with `maxHeartbeats` and `maxRecDepth` at most Lean's
+  defaults; when one of those limits stops it, the kernel binds the target
+  first, with no limit, and the elaborator then decides with the candidate's
+  own limits. A candidate that lowers a limit below Lean's default has every
+  binding decided by the elaborator in that limit. Unlike that check, Leaner inserts
   no coercion: a type that is not the statement is refused even where a `Coe`
   instance would turn `@target` into a proof of it;
 - under `--strict`, the candidate passed the strict policy and its axioms
