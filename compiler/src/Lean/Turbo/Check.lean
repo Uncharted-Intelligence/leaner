@@ -1479,14 +1479,25 @@ deadline fails as `interruptedText`, which `markInterrupted` replaces by what st
 wrong with the declaration. `cancelTk?` stops it too: the tactic server's step deadline (Engine/Tactic.lean). -/
 private def kernelAdd (env : Environment) (d : Declaration) (limits := ownLimits)
     (cancelTk? : Option IO.CancelToken := none) : Except String Environment :=
-  (withFreshKernelHeartbeats fun _ =>
-    env.addDeclCore limits.maxHeartbeats.toUSize limits.maxRecDepth.toUSize d cancelTk?).mapError fun
+  (kernelAddRaw env d limits cancelTk?).mapError fun
     | .interrupted => interruptedText
     | e => s!"kernel rejected `{d.getNames}`: {kernelErrorText e}"
+where
+  /-- The check with the kernel's own exception, for a caller that tells its kinds apart (`bindWith`). -/
+  kernelAddRaw (env : Environment) (d : Declaration) (limits : KernelLimits) (cancelTk? : Option IO.CancelToken) :
+      Except Kernel.Exception Environment :=
+    withFreshKernelHeartbeats fun _ =>
+      env.addDeclCore limits.maxHeartbeats.toUSize limits.maxRecDepth.toUSize d cancelTk?
 
-/-- The error of a first attempt, unless a later attempt was interrupted: that one says nothing yet. -/
+/-- What binding the target to the statement says when the kernel spent the heartbeats it was given on a binding
+without deciding it (`bindWith`'s `budget`): the binding is decided otherwise then (`bindOrRefuse`). Never an error of
+a verdict. -/
+private def undecidedText := "binding not decided within the kernel's budget"
+
+/-- The error of a first attempt, unless a later attempt was interrupted or left undecided: that one says nothing
+yet. -/
 private def firstUnlessInterrupted (first later : String) : String :=
-  if later == interruptedText then later else first
+  if later == interruptedText || later == undecidedText then later else first
 
 private def replayDependencies (ci : ConstantInfo) (index : Std.HashMap Name Nat) : Std.HashSet Nat :=
   let visit n deps := match index[n]? with
@@ -1844,36 +1855,64 @@ def Binding.over (b : Binding) (params : List Name) : Option Expr := do
   return b.type.instantiateLevelParams renamed (params.map mkLevelParam)
 
 /-- Kernel-check that `target`, at the universes `levels`, has the statement's type. `env` is reconstructed by
-`replay`: the target's body has passed the kernel, and only its type is compared here. -/
-private def bindWith (env : Environment) (target : Name) (expected : AxiomVal) (levels : List Level) :
+`replay`: the target's body has passed the kernel, and only its type is compared here. With a `budget`, the kernel
+stops after that many heartbeats, and the binding is then `undecidedText`. -/
+private def bindWith (env : Environment) (target : Name) (expected : AxiomVal) (levels : List Level) (budget := 0) :
     Except String (Environment × Name × Binding) := do
   let fresh := `_turbo_bound
   if env.toKernelEnv.constants.contains fresh then throw "reserved binding-check name is already defined"
   let decl : Declaration := .thmDecl {
     name := fresh, levelParams := expected.levelParams, type := expected.type, value := mkConst target levels }
-  let bound ← kernelAdd env decl |>.mapError
-    (firstUnlessInterrupted "target proof does not prove the expected statement")
+  let bound ← kernelAdd.kernelAddRaw env decl { ownLimits with maxHeartbeats := budget } none |>.mapError fun
+    | .interrupted => interruptedText
+    | .deterministicTimeout => if budget == 0 then "target proof does not prove the expected statement" else undecidedText
+    | _ => "target proof does not prove the expected statement"
   return (bound, fresh, { levelParams := expected.levelParams, type := expected.type, levels })
 
 /-- Bind the target to one closure of the statement: at the statement's universes in order, which is how both
 name them when the candidate states the theorem as the statement does, and otherwise at the universes read off
-the two types. The error is the first attempt's. -/
-private def bindTo (env : Environment) (target : Name) (actual : TheoremVal) (expected : AxiomVal) :
+the two types. The error is the first attempt's. A first attempt left undecided (`budget`) ends the search: the
+kernel might have taken it. -/
+private def bindTo (env : Environment) (target : Name) (actual : TheoremVal) (expected : AxiomVal) (budget := 0) :
     Except String (Environment × Name × Binding) :=
   let inOrder := if actual.levelParams.length == expected.levelParams.length
-    then bindWith env target expected (expected.levelParams.map mkLevelParam)
+    then bindWith env target expected (expected.levelParams.map mkLevelParam) budget
     else throw "target universe parameters differ from expected statement"
   match inOrder, universesFor actual expected with
-  | .error e, some levels => (bindWith env target expected levels).mapError (firstUnlessInterrupted e)
+  | .error e, some levels =>
+    if e == undecidedText then inOrder
+    else (bindWith env target expected levels budget).mapError (firstUnlessInterrupted e)
   | result, _ => result
 
-/-- Bind the target to the statement under either closure; when neither fits, the error is the first one's. -/
-private def bindStatement (env : Environment) (target : Name) (expected : Statement) :
+/-- Bind the target to the statement under either closure; when neither fits, the error is the first one's. With a
+`budget`, a binding the kernel does not decide in that many heartbeats ends the search, `undecidedText`. -/
+private def bindStatement (env : Environment) (target : Name) (expected : Statement) (budget := 0) :
     Except String (Environment × Name × Binding) := do
   let some (.thmInfo actual) := env.toKernelEnv.find? target | throw "target is not a theorem"
-  match bindTo env target actual expected.mentioned, expected.inContext? with
-  | .error e, some inContext => (bindTo env target actual inContext).mapError (firstUnlessInterrupted e)
+  match bindTo env target actual expected.mentioned budget, expected.inContext? with
+  | .error e, some inContext =>
+    if e == undecidedText then throw e
+    else (bindTo env target actual inContext budget).mapError (firstUnlessInterrupted e)
   | result, _ => result
+
+/-- The bindings `bindStatement` may make, in the order it tries them: under each closure of the statement, at its
+universes in order when the target has as many, then at the universes read off the two types. -/
+private def possibleBindings (actual : TheoremVal) (expected : Statement) : Array Binding := Id.run do
+  let mut bindings : Array Binding := #[]
+  for closure in expected.mentioned :: expected.inContext?.toList do
+    let inOrder := closure.levelParams.map mkLevelParam
+    let sameCount := actual.levelParams.length == closure.levelParams.length
+    if sameCount then
+      bindings := bindings.push { levelParams := closure.levelParams, type := closure.type, levels := inOrder }
+    if let some levels := universesFor actual closure then
+      unless sameCount && levels == inOrder do
+        bindings := bindings.push { levelParams := closure.levelParams, type := closure.type, levels }
+  return bindings
+
+/-- The heartbeats the kernel has for each binding of a target to its statement before Lean's elaborator is asked
+(`bindOrRefuse`): `LEANER_BINDING_BUDGET`, 0 for no limit. -/
+private builtin_initialize bindingBudget : Nat ←
+  return ((← IO.getEnv "LEANER_BINDING_BUDGET").bind String.toNat?).getD 2000000
 
 private instance : MonadEnv (StateM Environment) where
   getEnv := get
@@ -1972,6 +2011,34 @@ private def elaboratorBinds (cs : Command.State) (checked : Environment) (target
   ParallelBlocks.note s!"validate: the elaborator's binding of {target}: {if result matches .ok _ then "yes" else "no"}"
   return result
 
+/-- `bindStatement`, the kernel given `bindingBudget` heartbeats for each binding first. When it decides none in them,
+Lean's elaborator is asked, as `lean` asks it before its kernel (`theorem _ : statement := @target`): if it refuses
+every binding `bindStatement` may make, `elaboratorBinds` refuses whichever binding the kernel would take, so the target
+is refused at once, with the error the kernel's binding ends in when the target has as many universes as the statement;
+otherwise the kernel binds with no limit. The verdict is the kernel's binding's: a target stated otherwise than its
+statement, whose binding the kernel took up to the check's time limit to refuse, is refused sooner (B783). -/
+private def bindOrRefuse (cs : Command.State) (checked : Environment) (target : Name) (expected : Statement) :
+    IO (Except String (Environment × Name × Binding)) := do
+  match bindStatement checked target expected bindingBudget with
+  | .error e =>
+    if e != undecidedText then return .error e
+    ParallelBlocks.note s!"validate: the kernel's binding of {target} not decided in {bindingBudget} heartbeats"
+    let some (.thmInfo actual) := checked.toKernelEnv.find? target | return bindStatement checked target expected
+    if actual.levelParams.length == expected.mentioned.levelParams.length then
+      let bindings := possibleBindings actual expected
+      -- A binding to the statement as written, which the elaborator takes at once, is the usual one.
+      unless bindings.any (fun b => actual.type.instantiateLevelParams actual.levelParams b.levels == b.type) do
+        let mut refused := true
+        for b in bindings do
+          match ← elaboratorBinds cs checked target b with
+          | .ok () =>
+            refused := false
+            break
+          | .error err => if err == interruptedText then return .error err
+        if refused then return .error "target proof does not prove the expected statement"
+    return bindStatement checked target expected
+  | result => return result
+
 private def validate (base : Environment) (cs : Command.State) (expected : Statement) (target : Name) (rl : Bool)
     (declsMs : Option (IO.Ref Nat) := none) (axiomsMs : Option (IO.Ref Nat) := none) : IO (Result × Binding) := do
   let env := cs.env
@@ -1981,7 +2048,7 @@ private def validate (base : Environment) (cs : Command.State) (expected : State
     unless names.contains target do throw <| IO.userError "target is not among the declarations added"
     ParallelBlocks.note s!"validate: added {names}"
     let checked ← replayAll base env names rl
-    let (checked, bound, binding) ← IO.ofExcept <| bindStatement checked target expected
+    let (checked, bound, binding) ← IO.ofExcept (← bindOrRefuse cs checked target expected)
     IO.ofExcept (← elaboratorBinds cs checked target binding)
     pure (checked, bound, binding, names)
   timed axiomsMs fun _ => do

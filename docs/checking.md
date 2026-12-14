@@ -155,9 +155,15 @@ has a `status` (`checked`, `timeout`, `canceled`, `worker-exited`,
   header's variables elaborated with it, as it does not apply there; a type
   that is the statement only once an `@[irreducible]` or `seal`ed definition is
   unfolded is refused, as `lean` refuses it, although the kernel would unfold
-  it. Unlike that check, Leaner inserts no coercion: a type that is not the
-  statement is refused even where a `Coe` instance would turn `@target` into a
-  proof of it;
+  it. The kernel has 2,000,000 heartbeats for each binding
+  (`LEANER_BINDING_BUDGET`, 0 for no limit). A binding it has not decided
+  within them goes to the elaborator first: when that refuses every binding
+  the kernel could make, the target is refused, as `lean` refuses it, without
+  waiting for the kernel (which had not refused a Mathlib candidate proving
+  `ord 1 = 0` for the statement `ord 0 = 0` when a 300-second limit ran out);
+  otherwise the kernel decides with no limit. Unlike that check, Leaner inserts
+  no coercion: a type that is not the statement is refused even where a `Coe`
+  instance would turn `@target` into a proof of it;
 - under `--strict`, the candidate passed the strict policy and its axioms
   are among `propext`, `Classical.choice` and `Quot.sound`.
 

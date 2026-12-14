@@ -1084,6 +1084,22 @@ class SpeedFeatures(unittest.TestCase):
             self.assertEqual(got["irreducible"]["errors"], ["target proof does not prove the expected statement"],
                              (mode, got["irreducible"]))
 
+    def test_a_target_proving_another_statement_is_refused_before_the_kernel_is_done(self):
+        # The kernel alone decided the binding first, with no limit, however long it took to refuse it: a target
+        # proving another proposition than the statement held its worker until the kernel was done or the check's
+        # time ran out. A Mathlib candidate proving `ord 1 = 0` for `ord 0 = 0` ran into the 300 s limit, which
+        # `lean`'s elaborator refuses in about a second (B783). Here the kernel unfolds `slowCount` for 10 s; the
+        # elaborator refuses both rows at once, as `lean` does.
+        slow = "def slowCount (n : Nat) : Nat := Nat.rec 0 (fun _ acc => acc + 1) n\n"
+        rows = [dict(request("wrong", "theorem proof : 20000001 = 20000001 := rfl", header=slow, deadline_ms=5000),
+                     statement="slowCount 20000000 = 20000000"),
+                dict(request("computed", "theorem proof : 2000000 = 2000000 := rfl", header=slow, deadline_ms=5000),
+                     statement="slowCount 2000000 = 2000000")]
+        for mode in ("pool", "inline", "fork"):
+            for got in batch(rows, "--mode", mode):
+                self.assertEqual((got["ok"], got["timeout"], got["errors"]),
+                                 (False, False, ["target proof does not prove the expected statement"]), (mode, got))
+
     def test_a_target_whose_type_only_coerces_to_the_statement_is_refused(self):
         # Leaner binds the target to the statement by definitional equality, which a coercion is not, although
         # `theorem _ : statement := @target` after the candidate, the check `lean` makes, inserts one where a `Coe`
@@ -6216,13 +6232,15 @@ class CancellationTests(unittest.TestCase):
     def test_a_binding_check_that_is_stopped_is_reported_as_stopped(self):
         """A deadline or a cancellation that stops the kernel while it binds the target to the statement is
         what the verdict reports: the kernel found nothing wrong with the proof, so no other error goes with it."""
-        # The kernel takes seconds to see that `slowCount 2000000` is `2000000`; the candidate itself is instant.
+        # The kernel takes seconds to see that `slowCount 2000000` is `2000000`; the candidate itself is instant. With
+        # no budget, the kernel alone binds it, as long as it takes (B783: else the elaborator refuses it in its stead).
         slow = dict(header="def slowCount (n : Nat) : Nat := Nat.rec 0 (fun _ acc => acc + 1) n\n",
                     target="proof", statement="slowCount 2000000 = 2000000",
                     cmd="theorem proof : 2000000 = 2000000 := rfl")
-        got = batch([dict(slow, id="deadline", deadline_ms=300)], "--mode", "pool", "--jobs", "1")[0]
+        unlimited = {"LEANER_BINDING_BUDGET": "0"}
+        got = batch([dict(slow, id="deadline", deadline_ms=300)], "--mode", "pool", "--jobs", "1", env=unlimited)[0]
         self.assertEqual((got["ok"], got["timeout"], got["errors"]), (False, True, ["deadline exceeded"]), got)
-        with Server("--mode", "pool", "--stream", "--spares", "0") as server:
+        with Server("--mode", "pool", "--stream", "--spares", "0", env=unlimited) as server:
             server.send(dict(slow, id="cancel"))
             time.sleep(1.0)
             server.send(dict(op="cancel", id="cancel"))
