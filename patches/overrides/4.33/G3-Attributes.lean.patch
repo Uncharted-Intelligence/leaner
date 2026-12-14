@@ -1,31 +1,23 @@
 diff --git a/src/Lean/Attributes.lean b/src/Lean/Attributes.lean
-index a0dedc7..26887c6 100644
+index a0dedc7..14fcb26 100644
 --- a/src/Lean/Attributes.lean
 +++ b/src/Lean/Attributes.lean
-@@ -228,7 +228,7 @@ def setTag  [Monad m] [MonadError m] [MonadEnv m] (attr : TagAttribute) (decl :
+@@ -226,7 +226,17 @@ def setTag  [Monad m] [MonadError m] [MonadEnv m] (attr : TagAttribute) (decl :
+     throwAttrNotInAsyncCtx attr.attr.name decl env.asyncPrefix?
+   modifyEnv fun env => attr.ext.addEntry (asyncDecl := decl) env decl
  
- def hasTag (attr : TagAttribute) (env : Environment) (decl : Name) : Bool :=
-   match env.getModuleIdxFor? decl with
--  | some modIdx => (attr.ext.getModuleEntries env modIdx).binSearchContains decl Name.quickLt
+-def hasTag (attr : TagAttribute) (env : Environment) (decl : Name) : Bool :=
++/-- Leaner (S212, B788): the compiled code of `hasTag`, reached through `l_Lean_TagAttribute_hasTag`
++(`library/used_constants.cpp`), which passes the arguments as stock's compiled `hasTag` takes them: the module's
++entries are searched through `Kernel.importedNamesContain`. `hasTag` keeps stock's definition, which the kernel and the
++elaborator see. -/
++private def hasTagImported (attr : TagAttribute) (env : Environment) (decl : Name) : Bool :=
++  match env.getModuleIdxFor? decl with
 +  | some modIdx => Kernel.importedNamesContain (attr.ext.getModuleEntries env modIdx) decl
-   | none        => (attr.ext.getState (asyncDecl := decl) env).contains decl
- 
- end TagAttribute
-@@ -298,7 +298,7 @@ def getParam? [Inhabited α] (attr : ParametricAttribute α) (env : Environment)
-     let entry? := if attr.preserveOrder then
-       (attr.ext.getModuleEntries env modIdx).find? (·.1 == decl)
-     else
--      (attr.ext.getModuleEntries env modIdx).binSearch (decl, default) (fun a b => Name.quickLt a.1 b.1)
-+      Kernel.importedEntriesFind (attr.ext.getModuleEntries env modIdx) (decl, default)
-     match entry? with
-     | some (_, val) => some val
-     | none          => none
-@@ -369,7 +369,7 @@ namespace EnumAttributes
- def getValue [Inhabited α] (attr : EnumAttributes α) (env : Environment) (decl : Name) : Option α :=
++  | none        => (attr.ext.getState (asyncDecl := decl) env).contains decl
++
++@[extern "l_Lean_TagAttribute_hasTag"]
++def hasTag (attr : @& TagAttribute) (env : Environment) (decl : Name) : Bool :=
    match env.getModuleIdxFor? decl with
-   | some modIdx =>
--    match (attr.ext.getModuleEntries env modIdx).binSearch (decl, default) (fun a b => Name.quickLt a.1 b.1) with
-+    match Kernel.importedEntriesFind (attr.ext.getModuleEntries env modIdx) (decl, default) with
-     | some (_, val) => some val
-     | none          => none
-   | none        => (attr.ext.getState (asyncDecl := decl) env).find? decl
+   | some modIdx => (attr.ext.getModuleEntries env modIdx).binSearchContains decl Name.quickLt
+   | none        => (attr.ext.getState (asyncDecl := decl) env).contains decl

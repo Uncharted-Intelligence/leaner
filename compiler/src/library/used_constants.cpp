@@ -1089,6 +1089,28 @@ extern "C" LEAN_EXPORT obj_res lean_turbo_meta_cache_settings_saw(b_obj_arg env,
     return lean_box(0);
 }
 
+/* B788: `Environment.containsOnBranch`, `Environment.getModuleIdxFor?` and `TagAttribute.hasTag` keep stock's
+   definitions, which the kernel and the elaborator see, and their calls run Leaner's code (S212) through stock's C
+   names (`@[extern]`). Stock's compiled code takes some of their arguments borrowed, while an `@[export]` takes every
+   argument owned, so these forward to Leaner's private definitions, whose compiled code takes them as stock's does
+   (tests/elab/importedLookupDefs.lean checks both signatures). */
+extern "C" uint8_t l___private_Lean_Environment_0__Lean_Environment_containsOnBranchImported(b_obj_arg env, b_obj_arg n);
+extern "C" LEAN_EXPORT uint8_t l_Lean_Environment_containsOnBranch(b_obj_arg env, b_obj_arg n) {
+    return l___private_Lean_Environment_0__Lean_Environment_containsOnBranchImported(env, n);
+}
+
+extern "C" obj_res l___private_Lean_Environment_0__Lean_Environment_getModuleIdxForImported_x3f(b_obj_arg env,
+                                                                                               b_obj_arg n);
+extern "C" LEAN_EXPORT obj_res l_Lean_Environment_getModuleIdxFor_x3f(b_obj_arg env, b_obj_arg n) {
+    return l___private_Lean_Environment_0__Lean_Environment_getModuleIdxForImported_x3f(env, n);
+}
+
+extern "C" uint8_t l___private_Lean_Attributes_0__Lean_TagAttribute_hasTagImported(b_obj_arg attr, obj_arg env,
+                                                                                  obj_arg decl);
+extern "C" LEAN_EXPORT uint8_t l_Lean_TagAttribute_hasTag(b_obj_arg attr, obj_arg env, obj_arg decl) {
+    return l___private_Lean_Attributes_0__Lean_TagAttribute_hasTagImported(attr, env, decl);
+}
+
 /* S212: lookups of imported names (Lean/Environment.lean: `importedConstGet?`, `importedModIdxGet?`). An imported
    environment is marked persistent (`importModules`, `leakEnv`): its maps have reference count 0, are never updated
    in place, and are freed only with their compacted region. For such a map and a persistent name, `m[n]?` is fixed;

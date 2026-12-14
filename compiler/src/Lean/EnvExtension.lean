@@ -118,7 +118,7 @@ def tag (ext : TagDeclarationExtension) (env : Environment) (declName : Name) : 
 def isTagged (ext : TagDeclarationExtension) (env : Environment) (declName : Name)
     (asyncMode := ext.toEnvExtension.asyncMode) : Bool :=
   match env.getModuleIdxFor? declName with
-  | some modIdx => Kernel.importedNamesContain (ext.getModuleEntries env modIdx) declName
+  | some modIdx => (ext.getModuleEntries env modIdx).binSearchContains declName Name.quickLt
   | none        => (ext.getState (asyncMode := asyncMode) (asyncDecl := declName) env).contains declName
 
 end TagDeclarationExtension
@@ -164,7 +164,7 @@ def find? [Inhabited α] (ext : MapDeclarationExtension α) (env : Environment) 
     (asyncMode := ext.toEnvExtension.asyncMode) (level := OLeanLevel.exported) : Option α :=
   match env.getModuleIdxFor? declName with
   | some modIdx =>
-    match Kernel.importedEntriesFind (ext.getModuleEntries (level := level) env modIdx) (declName, default) with
+    match (ext.getModuleEntries (level := level) env modIdx).binSearch (declName, default) (fun a b => Name.quickLt a.1 b.1) with
     | some e => some e.2
     | none   => none
   | none => (ext.getState (asyncMode := asyncMode) (asyncDecl := declName) env).find? declName

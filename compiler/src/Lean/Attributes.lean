@@ -226,9 +226,19 @@ def setTag  [Monad m] [MonadError m] [MonadEnv m] (attr : TagAttribute) (decl : 
     throwAttrNotInAsyncCtx attr.attr.name decl env.asyncPrefix?
   modifyEnv fun env => attr.ext.addEntry (asyncDecl := decl) env decl
 
-def hasTag (attr : TagAttribute) (env : Environment) (decl : Name) : Bool :=
+/-- Leaner (S212, B788): the compiled code of `hasTag`, reached through `l_Lean_TagAttribute_hasTag`
+(`library/used_constants.cpp`), which passes the arguments as stock's compiled `hasTag` takes them: the module's
+entries are searched through `Kernel.importedNamesContain`. `hasTag` keeps stock's definition, which the kernel and the
+elaborator see. -/
+private def hasTagImported (attr : TagAttribute) (env : Environment) (decl : Name) : Bool :=
   match env.getModuleIdxFor? decl with
   | some modIdx => Kernel.importedNamesContain (attr.ext.getModuleEntries env modIdx) decl
+  | none        => (attr.ext.getState (asyncDecl := decl) env).contains decl
+
+@[extern "l_Lean_TagAttribute_hasTag"]
+def hasTag (attr : @& TagAttribute) (env : Environment) (decl : Name) : Bool :=
+  match env.getModuleIdxFor? decl with
+  | some modIdx => (attr.ext.getModuleEntries env modIdx).binSearchContains decl Name.quickLt
   | none        => (attr.ext.getState (asyncDecl := decl) env).contains decl
 
 end TagAttribute
@@ -311,7 +321,7 @@ def getParamFromExt? [Inhabited α]
     let entry? := if preserveOrder then
       (ext.getModuleEntries env modIdx).find? (·.1 == decl)
     else
-      Kernel.importedEntriesFind (ext.getModuleEntries env modIdx) (decl, default)
+      (ext.getModuleEntries env modIdx).binSearch (decl, default) (fun a b => Name.quickLt a.1 b.1)
     match entry? with
     | some (_, val) => some val
     | none          => none
@@ -389,7 +399,7 @@ namespace EnumAttributes
 def getValue [Inhabited α] (attr : EnumAttributes α) (env : Environment) (decl : Name) : Option α :=
   match env.getModuleIdxFor? decl with
   | some modIdx =>
-    match Kernel.importedEntriesFind (attr.ext.getModuleEntries env modIdx) (decl, default) with
+    match (attr.ext.getModuleEntries env modIdx).binSearch (decl, default) (fun a b => Name.quickLt a.1 b.1) with
     | some (_, val) => some val
     | none          => none
   | none        => (attr.ext.getState (asyncDecl := decl) env).find? decl

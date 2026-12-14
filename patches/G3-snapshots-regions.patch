@@ -1,34 +1,26 @@
 diff --git a/src/Lean/Attributes.lean b/src/Lean/Attributes.lean
-index 0dc4a00..46f449c 100644
+index 0dc4a00..83f2d0c 100644
 --- a/src/Lean/Attributes.lean
 +++ b/src/Lean/Attributes.lean
-@@ -228,7 +228,7 @@ def setTag  [Monad m] [MonadError m] [MonadEnv m] (attr : TagAttribute) (decl :
+@@ -226,7 +226,17 @@ def setTag  [Monad m] [MonadError m] [MonadEnv m] (attr : TagAttribute) (decl :
+     throwAttrNotInAsyncCtx attr.attr.name decl env.asyncPrefix?
+   modifyEnv fun env => attr.ext.addEntry (asyncDecl := decl) env decl
  
- def hasTag (attr : TagAttribute) (env : Environment) (decl : Name) : Bool :=
-   match env.getModuleIdxFor? decl with
--  | some modIdx => (attr.ext.getModuleEntries env modIdx).binSearchContains decl Name.quickLt
+-def hasTag (attr : TagAttribute) (env : Environment) (decl : Name) : Bool :=
++/-- Leaner (S212, B788): the compiled code of `hasTag`, reached through `l_Lean_TagAttribute_hasTag`
++(`library/used_constants.cpp`), which passes the arguments as stock's compiled `hasTag` takes them: the module's
++entries are searched through `Kernel.importedNamesContain`. `hasTag` keeps stock's definition, which the kernel and the
++elaborator see. -/
++private def hasTagImported (attr : TagAttribute) (env : Environment) (decl : Name) : Bool :=
++  match env.getModuleIdxFor? decl with
 +  | some modIdx => Kernel.importedNamesContain (attr.ext.getModuleEntries env modIdx) decl
-   | none        => (attr.ext.getState (asyncDecl := decl) env).contains decl
- 
- end TagAttribute
-@@ -311,7 +311,7 @@ def getParamFromExt? [Inhabited α]
-     let entry? := if preserveOrder then
-       (ext.getModuleEntries env modIdx).find? (·.1 == decl)
-     else
--      (ext.getModuleEntries env modIdx).binSearch (decl, default) (fun a b => Name.quickLt a.1 b.1)
-+      Kernel.importedEntriesFind (ext.getModuleEntries env modIdx) (decl, default)
-     match entry? with
-     | some (_, val) => some val
-     | none          => none
-@@ -389,7 +389,7 @@ namespace EnumAttributes
- def getValue [Inhabited α] (attr : EnumAttributes α) (env : Environment) (decl : Name) : Option α :=
++  | none        => (attr.ext.getState (asyncDecl := decl) env).contains decl
++
++@[extern "l_Lean_TagAttribute_hasTag"]
++def hasTag (attr : @& TagAttribute) (env : Environment) (decl : Name) : Bool :=
    match env.getModuleIdxFor? decl with
-   | some modIdx =>
--    match (attr.ext.getModuleEntries env modIdx).binSearch (decl, default) (fun a b => Name.quickLt a.1 b.1) with
-+    match Kernel.importedEntriesFind (attr.ext.getModuleEntries env modIdx) (decl, default) with
-     | some (_, val) => some val
-     | none          => none
-   | none        => (attr.ext.getState (asyncDecl := decl) env).find? decl
+   | some modIdx => (attr.ext.getModuleEntries env modIdx).binSearchContains decl Name.quickLt
+   | none        => (attr.ext.getState (asyncDecl := decl) env).contains decl
 diff --git a/src/Lean/CompactedRegion.lean b/src/Lean/CompactedRegion.lean
 index 4fc00fa..cb1d7ba 100644
 --- a/src/Lean/CompactedRegion.lean
@@ -521,30 +513,8 @@ index 8ec4fec..fcd5c40 100644
      Runtime.forget compactor
  
    -- save full incremental snapshot for next invocation
-diff --git a/src/Lean/EnvExtension.lean b/src/Lean/EnvExtension.lean
-index 8358945..59e5566 100644
---- a/src/Lean/EnvExtension.lean
-+++ b/src/Lean/EnvExtension.lean
-@@ -118,7 +118,7 @@ def tag (ext : TagDeclarationExtension) (env : Environment) (declName : Name) :
- def isTagged (ext : TagDeclarationExtension) (env : Environment) (declName : Name)
-     (asyncMode := ext.toEnvExtension.asyncMode) : Bool :=
-   match env.getModuleIdxFor? declName with
--  | some modIdx => (ext.getModuleEntries env modIdx).binSearchContains declName Name.quickLt
-+  | some modIdx => Kernel.importedNamesContain (ext.getModuleEntries env modIdx) declName
-   | none        => (ext.getState (asyncMode := asyncMode) (asyncDecl := declName) env).contains declName
- 
- end TagDeclarationExtension
-@@ -164,7 +164,7 @@ def find? [Inhabited α] (ext : MapDeclarationExtension α) (env : Environment)
-     (asyncMode := ext.toEnvExtension.asyncMode) (level := OLeanLevel.exported) : Option α :=
-   match env.getModuleIdxFor? declName with
-   | some modIdx =>
--    match (ext.getModuleEntries (level := level) env modIdx).binSearch (declName, default) (fun a b => Name.quickLt a.1 b.1) with
-+    match Kernel.importedEntriesFind (ext.getModuleEntries (level := level) env modIdx) (declName, default) with
-     | some e => some e.2
-     | none   => none
-   | none => (ext.getState (asyncMode := asyncMode) (asyncDecl := declName) env).find? declName
 diff --git a/src/Lean/Environment.lean b/src/Lean/Environment.lean
-index ee36b8e..bd8ff01 100644
+index ee36b8e..b1fe5f8 100644
 --- a/src/Lean/Environment.lean
 +++ b/src/Lean/Environment.lean
 @@ -2,10 +2,12 @@
@@ -560,7 +530,7 @@ index ee36b8e..bd8ff01 100644
  public import Init.Data.Array.BinSearch
  public import Init.Data.Stream
  public import Init.System.Promise
-@@ -277,12 +279,80 @@ inductive Exception where
+@@ -277,9 +279,84 @@ inductive Exception where
    | interrupted
  deriving Nonempty
  
@@ -631,74 +601,130 @@ index ee36b8e..bd8ff01 100644
 +
  namespace Environment
  
++/-- Leaner (S212, B788): the compiled code of `find?`, under the C name of stock's `find?` (`lean_environment_find`):
++`SMap.find?'`, with the imported map probed through `importedConstGet?`. `find?` keeps stock's definition, which the
++kernel and the elaborator see, so what can be proved about it is what stock Lean proves; `@[extern]` makes its calls
++run this code. -/
  @[export lean_environment_find]
- def find? (env : Environment) (n : Name) : Option ConstantInfo :=
--  /- It is safe to use `find'` because we never overwrite imported declarations. -/
--  env.constants.find?' n
-+  /- It is safe to use `find'` because we never overwrite imported declarations. Leaner (S212): `SMap.find?'`, with
-+     the imported map probed through `importedConstGet?`. -/
++private def findImported? (env : Environment) (n : Name) : Option ConstantInfo :=
 +  match env.constants with
 +  | ⟨true, m₁, _⟩ => importedConstGet? m₁ n
 +  | ⟨false, m₁, m₂⟩ => (importedConstGet? m₁ n).orElse fun _ => m₂.find? n
++
++@[extern "lean_environment_find"]
+ def find? (env : Environment) (n : Name) : Option ConstantInfo :=
+   /- It is safe to use `find'` because we never overwrite imported declarations. -/
+   env.constants.find?' n
+@@ -813,6 +890,7 @@ negative lookups are as fast as positive ones.
  
- @[export lean_environment_mark_quot_init]
- private def markQuotInit (env : Environment) : Environment :=
-@@ -815,14 +885,14 @@ Use `findTask` instead if any blocking should be avoided.
+ Use `findTask` instead if any blocking should be avoided.
  -/
++@[extern "l_Lean_Environment_findAsync_x3f"]
  def findAsync? (env : Environment) (n : Name) (skipRealize := false) : Option AsyncConstantInfo := do
    -- Avoid going through `AsyncConstantInfo` for `base` access
--  if let some c := env.base.get env |>.constants.map₁[n]? then
-+  if let some c := Kernel.importedConstGet? (env.base.get env |>.constants.map₁) n then
-     return .ofConstantInfo c
+   if let some c := env.base.get env |>.constants.map₁[n]? then
+@@ -820,6 +898,7 @@ def findAsync? (env : Environment) (n : Name) (skipRealize := false) : Option As
    findAsyncCore? (skipRealize := skipRealize) env n
  
  /-- Like `findAsync?` but returns a task instead of resorting to blocking. -/
++@[extern "l_Lean_Environment_findTask"]
  def findTask (env : Environment) (n : Name) (skipRealize := false) : Task (Option AsyncConstantInfo) := Id.run do
    -- Avoid going through `AsyncConstantInfo` for `base` access
--  if let some c := env.base.get env |>.constants.map₁[n]? then
-+  if let some c := Kernel.importedConstGet? (env.base.get env |>.constants.map₁) n then
-     return .pure <| some <| .ofConstantInfo c
-   findTaskCore (skipRealize := skipRealize) env n
- 
-@@ -832,13 +902,13 @@ through the result.
+   if let some c := env.base.get env |>.constants.map₁[n]? then
+@@ -830,6 +909,7 @@ def findTask (env : Environment) (n : Name) (skipRealize := false) : Task (Optio
+ Like `findAsync` but blocks on everything but the constant's body (if any), which is not accessible
+ through the result.
  -/
++@[extern "l_Lean_Environment_findConstVal_x3f"]
  def findConstVal? (env : Environment) (n : Name) (skipRealize := false) : Option ConstantVal := do
    -- Avoid going through `AsyncConstantInfo` for `base` access
--  if let some c := env.base.get env |>.constants.map₁[n]? then
-+  if let some c := Kernel.importedConstGet? (env.base.get env |>.constants.map₁) n then
-     return c.toConstantVal
+   if let some c := env.base.get env |>.constants.map₁[n]? then
+@@ -837,11 +917,45 @@ def findConstVal? (env : Environment) (n : Name) (skipRealize := false) : Option
    env.findAsyncCore? n (skipRealize := skipRealize) |>.map (·.toConstantVal)
  
  /-- Like `findAsync?`, but blocks until the constant's info is fully available.  -/
++@[extern "l_Lean_Environment_find_x3f"]
  def find? (env : Environment) (n : Name) (skipRealize := false) : Option ConstantInfo := do
--  if let some c := env.base.get env |>.constants.map₁[n]? then
-+  if let some c := Kernel.importedConstGet? (env.base.get env |>.constants.map₁) n then
+   if let some c := env.base.get env |>.constants.map₁[n]? then
      return c
    env.findAsyncCore? n (skipRealize := skipRealize) |>.map (·.toConstantInfo)
  
-@@ -1151,7 +1221,11 @@ Checks whether the given declaration is known on the current branch, in which ca
- not block.
- -/
- def containsOnBranch (env : Environment) (n : Name) : Bool :=
--  (env.asyncConsts.find? n |>.isSome) || (env.base.get env).constants.contains n
++/-
++Leaner (S212, B788): the compiled code of `findAsync?`, `findTask`, `findConstVal?` and `find?`, each under the C name
++of stock's function: the imported map is probed through `Kernel.importedConstGet?`. The four keep stock's
++definitions, which the kernel and the elaborator see, so what can be proved about them is what stock Lean proves;
++`@[extern]` makes their calls run this code.
++-/
++
++@[export l_Lean_Environment_findAsync_x3f]
++private def findAsyncImported? (env : Environment) (n : Name) (skipRealize := false) :
++    Option AsyncConstantInfo := do
++  if let some c := Kernel.importedConstGet? (env.base.get env |>.constants.map₁) n then
++    return .ofConstantInfo c
++  findAsyncCore? (skipRealize := skipRealize) env n
++
++@[export l_Lean_Environment_findTask]
++private def findTaskImported (env : Environment) (n : Name) (skipRealize := false) :
++    Task (Option AsyncConstantInfo) := Id.run do
++  if let some c := Kernel.importedConstGet? (env.base.get env |>.constants.map₁) n then
++    return .pure <| some <| .ofConstantInfo c
++  findTaskCore (skipRealize := skipRealize) env n
++
++@[export l_Lean_Environment_findConstVal_x3f]
++private def findConstValImported? (env : Environment) (n : Name) (skipRealize := false) : Option ConstantVal := do
++  if let some c := Kernel.importedConstGet? (env.base.get env |>.constants.map₁) n then
++    return c.toConstantVal
++  env.findAsyncCore? n (skipRealize := skipRealize) |>.map (·.toConstantVal)
++
++@[export l_Lean_Environment_find_x3f]
++private def findImported? (env : Environment) (n : Name) (skipRealize := false) : Option ConstantInfo := do
++  if let some c := Kernel.importedConstGet? (env.base.get env |>.constants.map₁) n then
++    return c
++  env.findAsyncCore? n (skipRealize := skipRealize) |>.map (·.toConstantInfo)
++
+ /-- Checks if, in the public scope (`Environment.isExporting`), the given name refers to a
+ definition with a visible body, i.e. `ConstantInfo.hasValue`. Recall that outside the module
+ system, this is any definition. -/
+@@ -1146,11 +1260,21 @@ does its own, optimized existence check.
+ def contains (env : Environment) (n : Name) (skipRealize := true) : Bool :=
+   env.findAsync? (skipRealize := skipRealize) n |>.isSome
+ 
++/-- Leaner (S212, B788): the compiled code of `containsOnBranch`, reached through `l_Lean_Environment_containsOnBranch`
++(`library/used_constants.cpp`), which passes the arguments as stock's compiled `containsOnBranch` takes them:
++`SMap.contains`, with the imported map probed through `Kernel.importedConstContains`. -/
++private def containsOnBranchImported (env : Environment) (n : Name) : Bool :=
 +  (env.asyncConsts.find? n |>.isSome) ||
-+    -- Leaner (S212): `SMap.contains`, with the imported map probed through `importedConstContains`.
 +    match (env.base.get env).constants with
 +    | ⟨true, m₁, _⟩ => Kernel.importedConstContains m₁ n
 +    | ⟨false, m₁, m₂⟩ => Kernel.importedConstContains m₁ n || m₂.contains n
++
+ /--
+ Checks whether the given declaration is known on the current branch, in which case `findAsync?` will
+ not block.
+ -/
+-def containsOnBranch (env : Environment) (n : Name) : Bool :=
++@[extern "l_Lean_Environment_containsOnBranch"]
++def containsOnBranch (env : @& Environment) (n : @& Name) : Bool :=
+   (env.asyncConsts.find? n |>.isSome) || (env.base.get env).constants.contains n
  
  /--
- Returns the constants added in the current module, in elaboration tree pre-order: the top-level
-@@ -1195,7 +1269,7 @@ def mainModule (env : Environment) : Name :=
+@@ -1193,7 +1317,14 @@ def setMainModule (env : Environment) (m : Name) : Environment := Id.run do
+ def mainModule (env : Environment) : Name :=
+   env.header.mainModule
  
- def getModuleIdxFor? (env : Environment) (declName : Name) : Option ModuleIdx :=
-   -- async constants are always from the current module
--  env.base.get env |>.const2ModIdx[declName]?
+-def getModuleIdxFor? (env : Environment) (declName : Name) : Option ModuleIdx :=
++/-- Leaner (S212, B788): the compiled code of `getModuleIdxFor?`, reached through
++`l_Lean_Environment_getModuleIdxFor_x3f` (`library/used_constants.cpp`), which passes the arguments as stock's
++compiled `getModuleIdxFor?` takes them: the map is probed through `Kernel.importedModIdxGet?`. -/
++private def getModuleIdxForImported? (env : Environment) (declName : Name) : Option ModuleIdx :=
 +  Kernel.importedModIdxGet? (env.base.get env |>.const2ModIdx) declName
++
++@[extern "l_Lean_Environment_getModuleIdxFor_x3f"]
++def getModuleIdxFor? (env : @& Environment) (declName : @& Name) : Option ModuleIdx :=
+   -- async constants are always from the current module
+   env.base.get env |>.const2ModIdx[declName]?
  
- def isImportedConst (env : Environment) (declName : Name) : Bool :=
-   env.getModuleIdxFor? declName |>.isSome
-@@ -1923,30 +1997,32 @@ We only consider extensions starting with index `>= startingAt`.
+@@ -1923,30 +2054,32 @@ We only consider extensions starting with index `>= startingAt`.
  -/
  def mkExtNameMap (startingAt : Nat) : IO (Std.HashMap Name Nat) := do
    let descrs ← persistentEnvExtensionsRef.get
@@ -746,7 +772,7 @@ index ee36b8e..bd8ff01 100644
    return states
  
  set_option compiler.ignoreBorrowAnnotation true in
-@@ -2076,11 +2152,22 @@ abbrev ImportStateM := StateRefT ImportState IO
+@@ -2076,11 +2209,22 @@ abbrev ImportStateM := StateRefT ImportState IO
  @[inline] nonrec def ImportStateM.run (x : ImportStateM α) (s : ImportState := default) : IO (α × ImportState) :=
    x.run s
  
@@ -774,7 +800,7 @@ index ee36b8e..bd8ff01 100644
    if !main.1.isModule then
      return #[main]
    -- Opportunistically load all available parts.
-@@ -2091,20 +2178,29 @@ private def readModuleDataPartsOfMod (mod : Name) : IO (Array (ModuleData × Com
+@@ -2091,20 +2235,29 @@ private def readModuleDataPartsOfMod (mod : Name) : IO (Array (ModuleData × Com
    let priv ← unsafe CompactedRegion.read (α := ModuleData) pFile #[main.2, server.2]
    return #[main, server, priv]
  
@@ -809,7 +835,7 @@ index ee36b8e..bd8ff01 100644
  partial def importModulesCore
      (imports : Array Import) (globalLevel : OLeanLevel := .private)
      (arts : NameMap ImportArtifacts := {}) (isExported : Bool := globalLevel < .private)
-@@ -2112,7 +2208,9 @@ partial def importModulesCore
+@@ -2112,7 +2265,9 @@ partial def importModulesCore
      -- on imports
      (loadIRSig : Bool := false) :
      ImportStateM Unit := do
@@ -820,7 +846,7 @@ index ee36b8e..bd8ff01 100644
    if globalLevel < .private then
      for i in imports do
        if let some mod := (← get).moduleNameMap[i.module]?.bind (·.mainModule?) then
-@@ -2175,7 +2273,8 @@ When neither `needsIR(A)` nor `A != none` is true, the module is not visited at
+@@ -2175,7 +2330,8 @@ When neither `needsIR(A)` nor `A != none` is true, the module is not visited at
  the module map.
  -/
  where
@@ -830,7 +856,7 @@ index ee36b8e..bd8ff01 100644
      for i in imports do
        -- `B > none`?
        let needsData := needsData && (i.isExported || importAll)
-@@ -2199,7 +2298,7 @@ where
+@@ -2199,7 +2355,7 @@ where
  
        let goRec mod := do
          if let some mod := mod.mainModule? then
@@ -839,7 +865,7 @@ index ee36b8e..bd8ff01 100644
  
        if let some mod := (← get).moduleNameMap[i.module]? then
          -- when module is already imported, bump flags
-@@ -2209,8 +2308,8 @@ where
+@@ -2209,8 +2365,8 @@ where
          let needsIRTrans := needsIRTrans || mod.needsIRTrans
          let needsIR := needsIRTrans || importAll || (loadIRSig && needsData)
          let irPhases := if irPhases == mod.irPhases then irPhases else .all
@@ -850,7 +876,7 @@ index ee36b8e..bd8ff01 100644
          if importAll != mod.importAll || isExported != mod.isExported ||
              needsIRTrans != mod.needsIRTrans || needsData != mod.hasData || irPhases != mod.irPhases then
            modify fun s => { s with moduleNameMap := s.moduleNameMap.insert i.module { mod with
-@@ -2220,8 +2319,8 @@ where
+@@ -2220,8 +2376,8 @@ where
          continue
  
        -- newly discovered module
@@ -861,7 +887,7 @@ index ee36b8e..bd8ff01 100644
        let mod := { i with importAll, isExported, irPhases, parts, irParts, needsIRTrans, hasData := needsData }
        goRec mod
        modify fun s => { s with
-@@ -2229,22 +2328,22 @@ where
+@@ -2229,22 +2385,22 @@ where
          moduleNames := s.moduleNames.push i.module
        }
    -- .olean + .olean.server (optional) + .olean.private (optional)
@@ -888,7 +914,7 @@ index ee36b8e..bd8ff01 100644
  
  /--
  Returns `true` if `cinfo₁` and `cinfo₂` represent the same theorem/axiom, with `cinfo₁` potentially
-@@ -2300,17 +2399,12 @@ where
+@@ -2300,17 +2456,12 @@ where
        p := body
      p.isProp
  
@@ -911,7 +937,7 @@ index ee36b8e..bd8ff01 100644
    let moduleData ← modules.mapM fun mod => do
      let some data := mod.mainModule? |
        throw <| IO.userError s!"missing data file for module {mod.module}"
-@@ -2319,45 +2413,112 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
+@@ -2319,45 +2470,112 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
      let some data := mod.irData? loadIRSig |
        throw <| IO.userError s!"missing IR data file for module {mod.module}"
      return data
@@ -1048,7 +1074,7 @@ index ee36b8e..bd8ff01 100644
  
    let exts ← mkInitialExtensionStates
    let privateConstants : ConstMap := SMap.fromHashMap privateConstantMap false
-@@ -2374,18 +2535,27 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
+@@ -2374,18 +2592,27 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
    }
    let publicConstants : ConstMap := SMap.fromHashMap publicConstantMap false
    let publicBase := { privateBase with constants := publicConstants, header.regions := #[] }
@@ -1081,7 +1107,7 @@ index ee36b8e..bd8ff01 100644
    }
    if leakEnv then
      /- Mark persistent a first time before `finalizePersistentExtensions`, which
-@@ -2417,6 +2587,25 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
+@@ -2417,6 +2644,25 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
      realizeMapRef := (← IO.mkRef {})
    } }
  
@@ -1107,7 +1133,7 @@ index ee36b8e..bd8ff01 100644
  /--
  Creates environment object from given imports.
  
-@@ -2445,8 +2634,9 @@ def importModules (imports : Array Import) (opts : Options) (trustLevel : UInt32
+@@ -2445,8 +2691,9 @@ def importModules (imports : Array Import) (opts : Options) (trustLevel : UInt32
        throw <| IO.userError "import failed, trying to import module with anonymous name"
    withImporting do
      plugins.forM fun {path, initFn?} => Lean.loadPlugin path initFn?
@@ -1119,7 +1145,7 @@ index ee36b8e..bd8ff01 100644
        s imports opts trustLevel
  
  /--
-@@ -2640,6 +2830,10 @@ def hasUnsafe (env : Environment) (e : Expr) : Bool :=
+@@ -2640,6 +2887,10 @@ def hasUnsafe (env : Environment) (e : Expr) : Bool :=
      | _ => false;
    c?.isSome
  
@@ -1130,7 +1156,7 @@ index ee36b8e..bd8ff01 100644
  /-- Plumbing function for `Lean.Meta.realizeValue`; see documentation there. -/
  def realizeValue [BEq α] [Hashable α] [TypeName α] (env : Environment) (forConst : Name) (key : α)
      (realize : Environment → Options → BaseIO Dynamic) : IO Dynamic := do
-@@ -2689,7 +2883,11 @@ def realizeValue [BEq α] [Hashable α] [TypeName α] (env : Environment) (forCo
+@@ -2689,7 +2940,11 @@ def realizeValue [BEq α] [Hashable α] [TypeName α] (env : Environment) (forCo
          localRealizationCtxMap := realizeEnv.localRealizationCtxMap.insert forConst ctx
          importRealizationCtx? := env.importRealizationCtx?
        }
@@ -1378,18 +1404,32 @@ index 4986a2e..2708828 100644
    let tokens := Module.updateTokens (getTokenTable dummyEnv)
    let s   := p.run inputCtx { env := dummyEnv, options := {} } tokens (mkParserState inputCtx.inputString)
 diff --git a/src/Lean/ReducibilityAttrs.lean b/src/Lean/ReducibilityAttrs.lean
-index fe45e3a..5a31d63 100644
+index fe45e3a..fe49516 100644
 --- a/src/Lean/ReducibilityAttrs.lean
 +++ b/src/Lean/ReducibilityAttrs.lean
-@@ -82,7 +82,7 @@ def getReducibilityStatusCore (env : Environment) (declName : Name) : Reducibili
-     status
-   else match env.getModuleIdxFor? declName with
-   | some modIdx =>
--    match (reducibilityCoreExt.getModuleEntries env modIdx).binSearch (declName, .semireducible) (fun a b => Name.quickLt a.1 b.1) with
+@@ -76,6 +76,22 @@ builtin_initialize reducibilityExtraExt : SimpleScopedEnvExtension (Name × Redu
+     finalizeImport := fun d => d.switch
+   }
+ 
++/-- Leaner (S212, B788): the compiled code of `getReducibilityStatusCore`, under the C name of stock's function: the
++module's entries are searched through `Kernel.importedEntriesFind`. `getReducibilityStatusCore` keeps stock's
++definition, which the kernel and the elaborator see; `@[extern]` makes its calls run this code. -/
++@[export l_Lean_getReducibilityStatusCore]
++private def getReducibilityStatusCoreImported (env : Environment) (declName : Name) : ReducibilityStatus :=
++  let m := reducibilityExtraExt.getState env
++  if let some status := m.find? declName then
++    status
++  else match env.getModuleIdxFor? declName with
++  | some modIdx =>
 +    match Kernel.importedEntriesFind (reducibilityCoreExt.getModuleEntries env modIdx) (declName, .semireducible) with
-     | some (_, status) => status
-     | none => .semireducible
-   | none => (reducibilityCoreExt.getState (asyncDecl := declName) env).find? declName |>.getD .semireducible
++    | some (_, status) => status
++    | none => .semireducible
++  | none => (reducibilityCoreExt.getState (asyncDecl := declName) env).find? declName |>.getD .semireducible
++
++@[extern "l_Lean_getReducibilityStatusCore"]
+ def getReducibilityStatusCore (env : Environment) (declName : Name) : ReducibilityStatus :=
+   let m := reducibilityExtraExt.getState env
+   if let some status := m.find? declName then
 diff --git a/src/library/module.cpp b/src/library/module.cpp
 index 402e522..0a91935 100644
 --- a/src/library/module.cpp

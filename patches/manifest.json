@@ -217,7 +217,8 @@
     "compiler/tests/pkg/olean_ltar/lakefile.toml",
     "compiler/tests/pkg/olean_ltar/lean-toolchain",
     "compiler/tests/pkg/olean_ltar/run_test.sh",
-    "compiler/tests/elab/importedLookupMemo.lean"
+    "compiler/tests/elab/importedLookupMemo.lean",
+    "compiler/tests/elab/importedLookupDefs.lean"
   ],
   "groups": [
     {
@@ -305,7 +306,6 @@
         "src/Lean/Compiler/LCNF/Specialize.lean",
         "src/Lean/Compiler/LCNF/PhaseExt.lean",
         "src/Lean/ExtraModUses.lean",
-        "src/Lean/EnvExtension.lean",
         "src/Lean/Attributes.lean",
         "src/Lean/ReducibilityAttrs.lean"
       ],
