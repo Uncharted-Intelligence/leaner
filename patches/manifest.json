@@ -126,6 +126,7 @@
     "compiler/tests/elab/sharedScopeGuards.lean",
     "compiler/tests/elab/sharedScopeTraversal.lean",
     "compiler/tests/elab/sharedScopeVisibility.lean",
+    "compiler/tests/elab/sharedSmartUnfolding.lean",
     "compiler/tests/elab/sharedSupportConstants.lean",
     "compiler/tests/elab/sharedSupportRefresh.lean",
     "compiler/tests/elab/sharedTerms.lean",

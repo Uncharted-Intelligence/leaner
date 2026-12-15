@@ -7,6 +7,8 @@ module
 prelude
 public import Lean.Meta.Basic
 public import Lean.Meta.AbstractMVars
+-- The run's own constants (`Environment.asyncConsts`), for `declaresImportedSmartUnfolding`
+import all Lean.Environment
 import Init.While
 
 public section
@@ -419,6 +421,103 @@ private def variantScope (id : Nat) (scope : SharedSynthInstanceScope) (env : En
     variants.insert (id, values) (env, variant, lastUse)
   return variant
 
+/-!
+## Smart-unfolding definitions that a run declares
+
+Lean's `whnf` unfolds a constant `c` through `c._sunfold` (`mkSmartUnfoldingNameFor c`) where the environment has a
+definition of that name, or leaves it folded (`unfoldDefinition?`). Structural recursion declares `f._sunfold` only for
+its own `f`, but a run can declare `def c._sunfold` for a `c` that all runs share, and `c` then unfolds in this run as it
+does in no other.
+-/
+
+/-- The run's own constants, newest first, for which a question of `declaresSmartUnfolding` last found an answer that
+cannot change, with that answer: a finished branch's constants do not change, and a run only adds constants, so the next
+list usually extends this one. An answer that a branch not yet finished makes `true` is not kept. Held, so that the
+addresses compared are not reused. -/
+private abbrev SmartUnfoldingRead := IO.Ref (List AsyncConst × Bool)
+
+/-- Whether one of the constants `cs`, a run's own, newest first, up to the list `stop`, or one on a branch of theirs, is
+`c._sunfold` for a `c` that `holds`, or may be, as a branch has not finished. Reads each list of constants once. A
+branch's list (`commitConst`'s `nestedConsts`) is the list it started from, the run's list after its constant, extended
+by the constants the branch declared, so it is read only up to there: reading every branch's list to its end reads the
+branches of the constants before it again, once for each later constant whose branch reaches them, exponentially often
+in the number of the run's theorems (a file of 14 theorems took more than 25 s). A reading also stops at a list it read
+already, which a branch that did not start from its constant's list can reach, and at the list read last (`read`), whose
+answer is known. Not counted as heartbeats: how much it reads depends on what was read before, in this run or in another
+one. -/
+private unsafe def declaresSmartUnfolding (read : SmartUnfoldingRead) (cs stop : List AsyncConst) (holds : Name → Bool) :
+    BaseIO Bool := withoutHeartbeatsIO do
+  let (last, lastAnswer) ← read.get
+  if ptrAddrUnsafe cs == ptrAddrUnsafe last then return lastAnswer
+  -- The lists still to read, each with the list after the constant whose branch it is, where its reading stops.
+  let mut todo : Array (List AsyncConst × List AsyncConst) := #[(cs, stop)]
+  let mut seen : Std.HashSet USize := {}
+  repeat
+    let some (l, stop) := todo.back? | break
+    todo := todo.pop
+    let mut l := l
+    repeat
+      let c :: rest := l | break
+      let addr := ptrAddrUnsafe l
+      if addr == ptrAddrUnsafe last then
+        if lastAnswer then
+          read.set (cs, true)
+          return true
+        break
+      if addr == ptrAddrUnsafe stop || seen.contains addr then break
+      seen := seen.insert addr
+      if let .str d "_sunfold" := c.constInfo.name then
+        if holds d then
+          read.set (cs, true)
+          return true
+      unless ← IO.hasFinished c.aconstsImpl do return true
+      todo := todo.push (((c.aconstsImpl.get.get? AsyncConsts).getD default).revList, rest)
+      l := rest
+  read.set (cs, false)
+  return false
+
+private builtin_initialize importedSmartUnfoldingRead : SmartUnfoldingRead ← IO.mkRef ([], false)
+
+private unsafe def declaresImportedSmartUnfoldingUnsafe (env : Environment) : BaseIO Bool :=
+  declaresSmartUnfolding importedSmartUnfoldingRead env.asyncConsts.revList [] fun c => (env.getModuleIdxFor? c).isSome
+
+/-- Whether the run may declare the smart-unfolding definition `c._sunfold` of an imported `c` (`def MySort._sunfold`),
+which the imports' environment, where the `FunInfo` of an imported constant is realized, lacks: Lean's `whnf` then
+leaves `c` folded in the run, and a parameter whose type unfolds through `c` to a proposition is not one there (B246).
+Every constant the run declares is in its `asyncConsts` (`Lean.addDecl` puts there even those it adds synchronously;
+after importing, `base` holds none of the run's), or on the branch of one of them: a constant that the body of a theorem
+elaborated asynchronously declares (`where`, `let rec`, a metaprogram) is on that theorem's branch, and Lean's `whnf`
+finds it there (`Environment.find?` looks in the branch of the run's constant whose name, without its private prefix, is
+the longest prefix of the name it looks up, and waits for that branch to finish). Which of the run's names may hold one
+cannot be told from the names without reading every imported name (a private imported constant's user name, or a prefix
+of an imported name that is neither a namespace nor a constant: `registerNamePrefixes` registers none for a name whose
+last component starts with `_`, and a theorem's `where` clauses register theirs on its branch only), so the
+implementation (`declaresSmartUnfolding`) reads the constants of every finished branch, its own branches' included
+(B250, B250b), and counts a branch that has not finished as declaring one: the run then computes the `FunInfo`, as Lean
+does, whose `whnf` would wait for the branch, on a name generator of its own (`funInfoSource`). This model says that the
+run may always declare one, which only makes the run compute what Lean computes. -/
+@[implemented_by declaresImportedSmartUnfoldingUnsafe]
+def declaresImportedSmartUnfolding (_env : Environment) : BaseIO Bool :=
+  return true
+
+private builtin_initialize scopeSmartUnfoldingRead : SmartUnfoldingRead ← IO.mkRef ([], false)
+
+private unsafe def declaresScopeSmartUnfoldingUnsafe (scope : Environment) (env : Environment) : BaseIO Bool := do
+  unless ptrEq env.base.private.constants scope.base.private.constants &&
+      ptrEq env.base.public.constants scope.base.public.constants do return true
+  declaresSmartUnfolding scopeSmartUnfoldingRead env.asyncConsts.revList scope.asyncConsts.revList (scope.contains ·)
+
+/-- Whether the run whose environment is `env` may declare the smart-unfolding definition of a constant of its scope's
+environment, `scope`. What the scope holds was found without it, by runs that declare none, and what this run finds is
+not theirs: it neither takes nor leaves anything there. Without this, a proof by `rfl` that Lean rejects, as
+`c._sunfold` unfolds to something else, was accepted where another run had found the sides equal (B808). A run declares
+no constant among the imported ones, so these are its scope's, the same objects, but in an environment that
+`Environment.ofKernelEnv` made of a kernel environment, as the message of a kernel error does to print its terms: there
+they hold the run's own, unmarked, and the run may declare any. This model says that the run may always declare one. -/
+@[implemented_by declaresScopeSmartUnfoldingUnsafe]
+private def declaresScopeSmartUnfolding (_scope _env : Environment) : BaseIO Bool :=
+  return true
+
 /-- `sharedScope?` for a run with these options, diagnostics setting, context and environment. -/
 private def sharedScopeOf? (opts : Options) (diag : Bool) (ctx : Context) (env : Environment) :
     BaseIO (Option SharedSynthInstanceScope) := do
@@ -434,6 +533,7 @@ private def sharedScopeOf? (opts : Options) (diag : Bool) (ctx : Context) (env :
   let some scope := (← sharedSynthInstanceScopesRef.get).2.find? id | return none
   -- Exporting mode hides private declarations/instances without changing extension states.
   unless env.isExporting == scope.env.isExporting do return none
+  if ← declaresScopeSmartUnfolding scope.env env then return none
   if sharedGuardsMatch scope.guards scope.guardValues env then return some scope
   unless sharedScopeVariantsEnabled do return none
   return some (← variantScope id scope env)
@@ -459,10 +559,12 @@ found under other settings (`cachesClean`, B730). -/
 
 /-- The number of the guard states of `env` in the scope registered as `id`: 0 for the scope's own states, otherwise
 their variant's (`SharedSynthInstanceScope.variantNumber`); `some none` where they have none
-(`LEANER_DISABLE_SCOPE_VARIANTS`), and `none` where no scope is registered as `id`. The scope, or the variant while it
+(`LEANER_DISABLE_SCOPE_VARIANTS`) or the run declares what changes how the scope's constants unfold
+(`declaresScopeSmartUnfolding`), and `none` where no scope is registered as `id`. The scope, or the variant while it
 lasts, holds an environment with the states, so that no other states get the number. -/
 def registeredScopeStates? (id : Nat) (env : Environment) : BaseIO (Option (Option Nat)) := do
   let some scope := (← sharedSynthInstanceScopesRef.get).2.find? id | return none
+  if ← declaresScopeSmartUnfolding scope.env env then return some none
   if sharedGuardsMatch scope.guards scope.guardValues env then return some (some 0)
   unless sharedScopeVariantsEnabled do return some none
   return some (some (← variantScope id scope env).variantNumber)

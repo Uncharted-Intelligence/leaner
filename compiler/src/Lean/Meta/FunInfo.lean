@@ -8,8 +8,6 @@ module
 
 prelude
 public import Lean.Meta.InferType
--- Leaner: the run's own constants (`Environment.asyncConsts`), for `declaresImportedSmartUnfolding`
-import all Lean.Environment
 import Lean.Meta.SharedScope
 import Lean.Util.CollectFVars
 import Init.Data.Range.Polymorphic.Iterators
@@ -128,77 +126,6 @@ private unsafe def agreesWithImportsCachedUnsafe (env : Environment) (opts : Opt
 @[implemented_by agreesWithImportsCachedUnsafe]
 private def agreesWithImportsCached (env : Environment) (opts : Options) : BaseIO Bool :=
   return agreesWithImports env opts
-
-/-- Whether `n` is `c._sunfold` for an imported `c` (`mkSmartUnfoldingNameFor c`), a smart-unfolding definition whose
-presence makes `whnf` leave `c` folded where the imports alone unfold it (`unfoldDefinition?`). -/
-private def isImportedSmartUnfolding (env : Environment) (n : Name) : Bool :=
-  match n with
-  | .str c s => s == "_sunfold" && (env.getModuleIdxFor? c).isSome
-  | _ => false
-
-/-- The run's own constants, newest first, for which `declaresImportedSmartUnfolding` last found an answer that cannot
-change, with that answer: a finished branch's constants do not change, and a run only adds constants, so the next list
-usually extends this one. An answer that a branch not yet finished makes `true` is not kept. Held, so that the
-addresses compared are not reused. -/
-private builtin_initialize smartUnfoldingRef : IO.Ref (List AsyncConst × Bool) ← IO.mkRef ([], false)
-
-/-- `declaresImportedSmartUnfolding`, reading each list of constants once. A branch's list (`commitConst`'s
-`nestedConsts`) is the list it started from, the run's list after its constant, extended by the constants the branch
-declared, so it is read only up to there: reading every branch's list to its end reads the branches of the constants
-before it again, once for each later constant whose branch reaches them, exponentially often in the number of the
-run's theorems (a file of 14 theorems took more than 25 s). A reading also stops at a list it read already, which a
-branch that did not start from its constant's list can reach, and at the list read last (`smartUnfoldingRef`), whose
-answer is known. Not counted as heartbeats: how much it reads depends on what was read before, in this run or in
-another one. -/
-private unsafe def declaresImportedSmartUnfoldingUnsafe (env : Environment) : BaseIO Bool := withoutHeartbeatsIO do
-  let cs := env.asyncConsts.revList
-  let (last, lastAnswer) ← smartUnfoldingRef.get
-  if ptrAddrUnsafe cs == ptrAddrUnsafe last then return lastAnswer
-  -- The lists still to read, each with the list after the constant whose branch it is, where its reading stops.
-  let mut todo : Array (List AsyncConst × List AsyncConst) := #[(cs, [])]
-  let mut seen : Std.HashSet USize := {}
-  repeat
-    let some (l, stop) := todo.back? | break
-    todo := todo.pop
-    let mut l := l
-    repeat
-      let c :: rest := l | break
-      let addr := ptrAddrUnsafe l
-      if addr == ptrAddrUnsafe last then
-        if lastAnswer then
-          smartUnfoldingRef.set (cs, true)
-          return true
-        break
-      if addr == ptrAddrUnsafe stop || seen.contains addr then break
-      seen := seen.insert addr
-      if isImportedSmartUnfolding env c.constInfo.name then
-        smartUnfoldingRef.set (cs, true)
-        return true
-      unless ← IO.hasFinished c.aconstsImpl do return true
-      todo := todo.push (((c.aconstsImpl.get.get? AsyncConsts).getD default).revList, rest)
-      l := rest
-  smartUnfoldingRef.set (cs, false)
-  return false
-
-/-- Whether the run may declare the smart-unfolding definition `c._sunfold` of an imported `c` (`def MySort._sunfold`),
-which the imports' environment, where the `FunInfo` of an imported constant is realized, lacks: Lean's `whnf` then
-leaves `c` folded in the run, and a parameter whose type unfolds through `c` to a proposition is not one there (B246).
-Structural recursion declares `f._sunfold` only for its own `f`. Every constant the run declares is in its
-`asyncConsts` (`Lean.addDecl` puts there even those it adds synchronously; after importing, `base` holds none of the
-run's), or on the branch of one of them: a constant that the body of a theorem elaborated asynchronously declares
-(`where`, `let rec`, a metaprogram) is on that theorem's branch, and Lean's `whnf` finds it there (`Environment.find?`
-looks in the branch of the run's constant whose name, without its private prefix, is the longest prefix of the name it
-looks up, and waits for that branch to finish). Which of the run's names may hold one cannot be told from the names
-without reading every imported name (a private imported constant's user name, or a prefix of an imported name that is
-neither a namespace nor a constant: `registerNamePrefixes` registers none for a name whose last component starts with
-`_`, and a theorem's `where` clauses register theirs on its branch only), so the implementation
-(`declaresImportedSmartUnfoldingUnsafe`) reads the constants of every finished branch, its own branches' included
-(B250, B250b), and counts a branch that has not finished as declaring one: the run then computes the `FunInfo`, as
-Lean does, whose `whnf` would wait for the branch, on a name generator of its own (`funInfoSource`). This model says
-that the run may always declare one, which only makes the run compute what Lean computes. -/
-@[implemented_by declaresImportedSmartUnfoldingUnsafe]
-private def declaresImportedSmartUnfolding (_env : Environment) : BaseIO Bool :=
-  return true
 
 /-- How the run gets the `FunInfo` of a constant at universe metavariables (`funInfoSource`, `canonFunInfo`). -/
 private inductive FunInfoSource where
