@@ -34,6 +34,22 @@ def addProjectionFnInfo (env : Environment) (projName : Name) (ctorName : Name) 
 
 namespace Environment
 
+/-- Leaner (S247b): the compiled code of `getProjectionFnInfo?`, under the C name of stock's function: the module's
+entries of `projectionFnInfoExt` are searched through `Kernel.importedEntriesFind` (S212), where
+`MapDeclarationExtension.find?`, whose compiled code is stock's (B788), bisects them. `getProjectionFnInfo?` keeps
+stock's definition, which the kernel and the elaborator see; `@[extern]` makes its calls run this code. -/
+@[export l_Lean_Environment_getProjectionFnInfo_x3f]
+private def getProjectionFnInfoImported? (env : Environment) (projName : Name) : Option ProjectionFunctionInfo :=
+  match env.getModuleIdxFor? projName with
+  | some modIdx =>
+    match Kernel.importedEntriesFind (projectionFnInfoExt.getModuleEntries (level := .exported) env modIdx)
+        (projName, default) with
+    | some e => some e.2
+    | none   => none
+  | none => (projectionFnInfoExt.getState (asyncMode := projectionFnInfoExt.toEnvExtension.asyncMode)
+      (asyncDecl := projName) env).find? projName
+
+@[extern "l_Lean_Environment_getProjectionFnInfo_x3f"]
 def getProjectionFnInfo? (env : Environment) (projName : Name) : Option ProjectionFunctionInfo :=
   projectionFnInfoExt.find? env projName
 

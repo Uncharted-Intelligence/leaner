@@ -21,6 +21,32 @@ index 0dc4a00..83f2d0c 100644
    match env.getModuleIdxFor? decl with
    | some modIdx => (attr.ext.getModuleEntries env modIdx).binSearchContains decl Name.quickLt
    | none        => (attr.ext.getState (asyncDecl := decl) env).contains decl
+diff --git a/src/Lean/AuxRecursor.lean b/src/Lean/AuxRecursor.lean
+index b906750..f692ec5 100644
+--- a/src/Lean/AuxRecursor.lean
++++ b/src/Lean/AuxRecursor.lean
+@@ -28,6 +28,21 @@ builtin_initialize auxRecExt : TagDeclarationExtension ← mkTagDeclarationExten
+ def markAuxRecursor (env : Environment) (declName : Name) : Environment :=
+   auxRecExt.tag env declName
+ 
++/-- Leaner (S247b): the compiled code of `isAuxRecursor`, under the C name of stock's function: the module's entries of
++`auxRecExt` are searched through `Kernel.importedNamesContain` (S212), where `TagDeclarationExtension.isTagged`, whose
++compiled code is stock's (B788), bisects them. `isAuxRecursor` keeps stock's definition, which the kernel and the
++elaborator see; `@[extern]` makes its calls run this code. -/
++@[export l_Lean_isAuxRecursor]
++private def isAuxRecursorImported (env : Environment) (declName : Name) : Bool :=
++  (match env.getModuleIdxFor? declName with
++    | some modIdx => Kernel.importedNamesContain (auxRecExt.getModuleEntries env modIdx) declName
++    | none => (auxRecExt.getState (asyncMode := auxRecExt.toEnvExtension.asyncMode) (asyncDecl := declName) env).contains
++        declName)
++  || declName == ``Eq.ndrec
++  || declName == ``Eq.ndrec_symm
++  || declName == ``Eq.ndrecOn
++
++@[extern "l_Lean_isAuxRecursor"]
+ def isAuxRecursor (env : Environment) (declName : Name) : Bool :=
+   auxRecExt.isTagged env declName
+   -- TODO: use `markAuxRecursor` when they are defined
 diff --git a/src/Lean/CompactedRegion.lean b/src/Lean/CompactedRegion.lean
 index 4fc00fa..cb1d7ba 100644
 --- a/src/Lean/CompactedRegion.lean
@@ -1403,6 +1429,33 @@ index 4986a2e..2708828 100644
    let p   := andthenFn whitespace Module.header.fn
    let tokens := Module.updateTokens (getTokenTable dummyEnv)
    let s   := p.run inputCtx { env := dummyEnv, options := {} } tokens (mkParserState inputCtx.inputString)
+diff --git a/src/Lean/ProjFns.lean b/src/Lean/ProjFns.lean
+index f58c99d..b759b8b 100644
+--- a/src/Lean/ProjFns.lean
++++ b/src/Lean/ProjFns.lean
+@@ -34,6 +34,22 @@ def addProjectionFnInfo (env : Environment) (projName : Name) (ctorName : Name)
+ 
+ namespace Environment
+ 
++/-- Leaner (S247b): the compiled code of `getProjectionFnInfo?`, under the C name of stock's function: the module's
++entries of `projectionFnInfoExt` are searched through `Kernel.importedEntriesFind` (S212), where
++`MapDeclarationExtension.find?`, whose compiled code is stock's (B788), bisects them. `getProjectionFnInfo?` keeps
++stock's definition, which the kernel and the elaborator see; `@[extern]` makes its calls run this code. -/
++@[export l_Lean_Environment_getProjectionFnInfo_x3f]
++private def getProjectionFnInfoImported? (env : Environment) (projName : Name) : Option ProjectionFunctionInfo :=
++  match env.getModuleIdxFor? projName with
++  | some modIdx =>
++    match Kernel.importedEntriesFind (projectionFnInfoExt.getModuleEntries (level := .exported) env modIdx)
++        (projName, default) with
++    | some e => some e.2
++    | none   => none
++  | none => (projectionFnInfoExt.getState (asyncMode := projectionFnInfoExt.toEnvExtension.asyncMode)
++      (asyncDecl := projName) env).find? projName
++
++@[extern "l_Lean_Environment_getProjectionFnInfo_x3f"]
+ def getProjectionFnInfo? (env : Environment) (projName : Name) : Option ProjectionFunctionInfo :=
+   projectionFnInfoExt.find? env projName
+ 
 diff --git a/src/Lean/ReducibilityAttrs.lean b/src/Lean/ReducibilityAttrs.lean
 index fe45e3a..fe49516 100644
 --- a/src/Lean/ReducibilityAttrs.lean

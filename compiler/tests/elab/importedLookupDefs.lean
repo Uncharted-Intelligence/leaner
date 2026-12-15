@@ -15,6 +15,10 @@ This test checks three things:
 * each function's compiled declaration is an `extern` whose signature, borrowed arguments included, is that of the
   code it runs: three of them reach their code through a C function in `library/used_constants.cpp` that passes its
   arguments on as it received them.
+
+`TagDeclarationExtension.isTagged` and `MapDeclarationExtension.find?` keep stock's compiled code, since an extern
+cannot keep their defaulted borrowed argument and reduced-arity version; two of their most frequent callers,
+`isAuxRecursor` and `Environment.getProjectionFnInfo?`, reach the memo themselves the same way (S247b).
 -/
 
 theorem kernelFind (env : Kernel.Environment) (n : Name) : env.find? n = env.constants.find?' n := rfl
@@ -38,6 +42,18 @@ theorem reducibilityUnfolds (env : Environment) (n : Name) (i : ModuleIdx)
         | none => .semireducible) := by
   simp only [getReducibilityStatusCore, h₁, h] <;> rfl
 
+theorem isAuxRecursorUnfolds (env : Environment) (n : Name) :
+    isAuxRecursor env n =
+      (auxRecExt.isTagged env n || n == ``Eq.ndrec || n == ``Eq.ndrec_symm || n == ``Eq.ndrecOn) := rfl
+
+theorem isAuxRecursorTagged (env : Environment) (n : Name) (i : ModuleIdx) (h : env.getModuleIdxFor? n = some i)
+    (h₁ : (auxRecExt.getModuleEntries env i).binSearchContains n Name.quickLt = true) :
+    isAuxRecursor env n = true := by
+  simp only [isAuxRecursor, TagDeclarationExtension.isTagged, h, h₁, Bool.true_or]
+
+theorem projectionFnInfoUnfolds (env : Environment) (n : Name) :
+    env.getProjectionFnInfo? n = projectionFnInfoExt.find? env n := rfl
+
 /-- `_private.<mod>.0.<n>`: the name of the private definition `n` of module `mod`. -/
 def privateName (mod n : Name) : Name := Name.mkNum (`_private ++ mod) 0 ++ n
 
@@ -54,7 +70,7 @@ run_meta do
     `Lean.Environment.findConstVal?, `Lean.Environment.find?, `Lean.Environment.containsOnBranch,
     `Lean.Environment.getModuleIdxFor?, `Lean.TagDeclarationExtension.isTagged, `Lean.MapDeclarationExtension.find?,
     `Lean.TagAttribute.hasTag, `Lean.ParametricAttribute.getParam?, `Lean.EnumAttributes.getValue,
-    `Lean.getReducibilityStatusCore] ++
+    `Lean.getReducibilityStatusCore, `Lean.isAuxRecursor, `Lean.Environment.getProjectionFnInfo?] ++
     (if env.contains `Lean.ParametricAttribute.getParamFromExt? then [`Lean.ParametricAttribute.getParamFromExt?]
       else [])
   for f in fns do
@@ -70,7 +86,10 @@ run_meta do
     (`Lean.Environment.containsOnBranch, privateName `Lean.Environment `Lean.Environment.containsOnBranchImported),
     (`Lean.Environment.getModuleIdxFor?, privateName `Lean.Environment `Lean.Environment.getModuleIdxForImported?),
     (`Lean.TagAttribute.hasTag, privateName `Lean.Attributes `Lean.TagAttribute.hasTagImported),
-    (`Lean.getReducibilityStatusCore, privateName `Lean.ReducibilityAttrs `Lean.getReducibilityStatusCoreImported)]
+    (`Lean.getReducibilityStatusCore, privateName `Lean.ReducibilityAttrs `Lean.getReducibilityStatusCoreImported),
+    (`Lean.isAuxRecursor, privateName `Lean.AuxRecursor `Lean.isAuxRecursorImported),
+    (`Lean.Environment.getProjectionFnInfo?,
+      privateName `Lean.ProjFns `Lean.Environment.getProjectionFnInfoImported?)]
   for (f, code) in pairs do
     let some df := IR.findEnvDecl env f | throwError "{f}: no compiled declaration"
     unless df matches .extern .. do throwError "{f}: its compiled declaration is not an extern"
