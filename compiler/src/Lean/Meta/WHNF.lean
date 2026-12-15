@@ -1120,7 +1120,10 @@ private def withWhnfCache (e : Expr) (k : MetaM Expr) : MetaM Expr := do
   let useCache ← useWHNFCache e
   if useCache then
     if let some r ← cached? true e then return r
-    return ← cache true e (← k)
+    let asked ← instancesAsked
+    let r ← cache true e (← k)
+    noteCacheAsked 3 asked
+    return r
   unless ← useOpenWhnfCache e do return ← k
   let key ← mkExprConfigCacheKey e
   if let some c ← openWhnfCacheRef.get then

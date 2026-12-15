@@ -191,9 +191,13 @@ state they are not keyed by, such as the type of a hypothesis that
 `delta … at h` changed in place, which Lean reads until it empties them, so a
 memo's entry answers only until then, and once a candidate has changed the
 declaration of a variable, it shares nothing more that depends on that variable.
-A candidate whose code changes one without Lean's own functions, writes Lean's
-caches (`Meta.State.cache`) itself, or puts back an earlier copy of them, can
-be judged otherwise than by `lean`. The memo of the unifications that failed is
+They also hold what a term reduced to where the reduction asked for an instance,
+as one through a cast does if a unification hint with an instance argument
+unifies the cast's types: from then until Lean empties them, the candidate
+shares nothing. A candidate whose code changes a declaration without Lean's own
+functions, writes Lean's caches (`Meta.State.cache`) itself, or puts back an
+earlier copy of them, can be judged otherwise than by `lean`.
+The memo of the unifications that failed is
 off: those caches can also gain such an entry between a failure and its repeat,
 as when `delta … at h` inside `first` gives `h` another type and Lean keeps the
 type of a term with `h` that it then infers after `first` puts the state back.

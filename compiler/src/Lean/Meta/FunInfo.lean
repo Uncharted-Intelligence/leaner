@@ -226,6 +226,7 @@ Only a constant with universe metavariables, whose `FunInfo` Lean computes in th
   match (← get).cache.funInfo.find? key with
   | some finfo => return finfo
   | none       => do
+    let asked ← instancesAsked
     let finfo ← match fn with
       | .const c ls =>
         -- If `fn` is only a single constant, we can share the result with any thread that can see `c`
@@ -242,6 +243,7 @@ Only a constant with universe metavariables, whose `FunInfo` Lean computes in th
     noteCacheWriting 1
     modify fun s => { s with cache := { s.cache with funInfo := s.cache.funInfo.insert key finfo } }
     noteCacheWritten 1
+    noteCacheAsked 1 asked
     return finfo
 
 @[inline] private def whenHasVar {α} (e : Expr) (deps : α) (k : α → α) : α :=

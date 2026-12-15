@@ -850,6 +850,35 @@ private opaque cacheCleanUnder (cache : @& Cache) (settings : USize) : BaseIO Bo
   let cache := (← get).cache
   noteCacheWrittenIn env opts cache map
 
+/-- How many instance problems the process has posed (`synthInstanceCoreAux?` counts each, the hits of Lean's run
+cache included). A comparison during which the count moved may have read an answer that a search of the run found
+under other settings (B687): it is not shared (B706), and its failure is not remembered (B719, B723). -/
+builtin_initialize instanceProblemsPosedRef : IO.Ref Nat ← IO.mkRef 0
+
+/-- Counts the `synthPending` calls of the process; a search that changes it may depend on its depth. -/
+builtin_initialize SynthInstance.synthPendingCountRef : IO.Ref Nat ← IO.mkRef 0
+
+/-- How many times the process has asked for an instance: the problems it posed and its calls of `synthPending`, which is
+refused below a depth. Allocates nothing. -/
+def instancesAsked : BaseIO Nat := do
+  return (← instanceProblemsPosedRef.get) + (← SynthInstance.synthPendingCountRef.get)
+
+/-- `noteCacheAsked` of Meta's caches `cache`, under the options `opts`. -/
+@[noinline] def noteCacheAskedIn (opts : Options) (cache : Cache) (map : UInt8) : BaseIO Unit := do
+  if (← cacheWatched) || opts.keepsCacheMemos then cacheWritten cache map 0
+
+/-- Right after a write to the map numbered `map` of Meta's caches (`noteCacheWritten`) of something computed since
+`instancesAsked` was `asked`. A reduction can ask for an instance: the type of a cast that `Eq.rec` reduces
+(`toCtorWhenK`) is unified, where a unification hint applies only if there is an instance. What the cache keeps then
+depends on the local instances and on the depth of `synthPending`, which its key lacks, and who finds it there asks for
+nothing. So the caches count as written under other settings from here on, until they are emptied, and nothing that may
+have read the entry is shared or remembered (B812). Changes nothing, and costs no heartbeats. -/
+@[inline] def noteCacheAsked (map : UInt8) (asked : Nat) : MetaM Unit := do
+  if asked != (← instancesAsked) then
+    let opts ← getOptions
+    let cache := (← get).cache
+    noteCacheAskedIn opts cache map
+
 /-- Whether Meta's caches `cache` are clean under `env` and `opts`: whether everything in them was written under the
 settings in place (`noteCacheWritten`). Changes nothing, and costs no heartbeats. In `BaseIO`, whose result is not
 boxed, and not inline, so that asking adds no allocation to its caller's, nor a branch that could make its caller's
@@ -2802,11 +2831,6 @@ def DefEqFailureKey.note (key : DefEqFailureKey) (t s : Expr) (numPostponed work
   unless ← cachesClean do return
   discard <| defEqFailureStore t s key.config key.extra key.mctx key.lctx key.insts key.env key.opts onRepeat
     work.toUInt64
-
-/-- How many instance problems the process has posed (`synthInstanceCoreAux?` counts each, the hits of Lean's run
-cache included). A comparison during which the count moved may have read an answer that a search of the run found
-under other settings (B687): it is not shared (B706), and its failure is not remembered (B719, B723). -/
-builtin_initialize instanceProblemsPosedRef : IO.Ref Nat ← IO.mkRef 0
 
 /-- A bit of `Context.defEqFailureExtra` that tells the failures of top-level unifications (`isExprDefEq`) from those of
 the checks inside them (`isExprDefEqAuxImpl`), which keep what a different computation took. -/

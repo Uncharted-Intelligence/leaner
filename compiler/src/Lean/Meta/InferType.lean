@@ -213,12 +213,14 @@ private def inferFVarType (fvarId : FVarId) : MetaM Expr := do
     | some type => return type
     | none =>
       Core.checkInterrupted
+      let asked ← instancesAsked
       let type ← inferType
       unless type.hasMVar do
         -- Leaner: what it was written under (`noteCacheWriting`, B733).
         noteCacheWriting 0
         modifyInferTypeCache fun c => c.insert key type
         noteCacheWritten 0
+        noteCacheAsked 0 asked
       return type
 
 /--

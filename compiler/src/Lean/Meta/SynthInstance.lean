@@ -436,9 +436,6 @@ private def mkGeneratorNodeWithClass? (key mvar : Expr) : MetaM (Name × Option 
 def mkGeneratorNode? (key mvar : Expr) : MetaM (Option GeneratorNode) :=
   (·.2) <$> mkGeneratorNodeWithClass? key mvar
 
-/-- Counts the `synthPending` calls of the process; a search that changes it may depend on its depth. -/
-builtin_initialize synthPendingCountRef : IO.Ref Nat ← IO.mkRef 0
-
 /-- What earlier searches found out about a subgoal (see `knownOutcome?`). -/
 inductive KnownOutcome where
   | unknown
@@ -596,9 +593,14 @@ private def newSubgoalCore (mctx : MetavarContext) (key : Expr) (mvar : Expr) (w
         return ((), m!"no instances for {key} (known)")
       | .unknown | .answer .. => pure ()
     let start ← IO.getNumHeartbeats
+    let pending ← synthPendingCountRef.get
     let (className, node?) ← mkGeneratorNodeWithClass? key mvar
     if let some ref := share? then
       let spent := (← IO.getNumHeartbeats) - start
+      -- Looking up the candidates reduces the subgoal's type, which can ask for an instance (`noteCacheAsked`). What that
+      -- read is noted of the step that poses the subgoal (`noteReads`), not of the subgoal, so it is not shared (B811).
+      if pending != (← synthPendingCountRef.get) then
+        withoutHeartbeatsIO <| ref.modify fun ss => { ss with unsharedKeys := ss.unsharedKeys.insert key }
       -- A subgoal without candidates is no entry `owner` depends on, so finding none is `owner`'s step.
       let charged := if node?.isSome then key else owner
       -- The search derives a problem without metavariables itself, once: an outcome of an earlier search that

@@ -192,7 +192,7 @@ index 25d2835..ef6ad5f 100644
    Returns the application `constName xs`.
    It tries to fill the implicit arguments before the last element in `xs`.
 diff --git a/src/Lean/Meta/Basic.lean b/src/Lean/Meta/Basic.lean
-index 1791b62..7e0b5d2 100644
+index 1791b62..f4647ef 100644
 --- a/src/Lean/Meta/Basic.lean
 +++ b/src/Lean/Meta/Basic.lean
 @@ -2,6 +2,7 @@
@@ -215,7 +215,7 @@ index 1791b62..7e0b5d2 100644
  /-- Restore backtrackable parts of the state. -/
  def SavedState.restore (b : SavedState) : MetaM Unit := do
    b.core.restore
-@@ -710,6 +716,166 @@ def mkInfoCacheKey (expr : Expr) (nargs? : Option Nat) : MetaM InfoCacheKey :=
+@@ -710,6 +716,195 @@ def mkInfoCacheKey (expr : Expr) (nargs? : Option Nat) : MetaM InfoCacheKey :=
  @[inline] def resetSynthInstanceCache : MetaM Unit :=
    modifyCache fun c => {c with synthInstance := {}}
  
@@ -353,6 +353,35 @@ index 1791b62..7e0b5d2 100644
 +  let cache := (← get).cache
 +  noteCacheWrittenIn env opts cache map
 +
++/-- How many instance problems the process has posed (`synthInstanceCoreAux?` counts each, the hits of Lean's run
++cache included). A comparison during which the count moved may have read an answer that a search of the run found
++under other settings (B687): it is not shared (B706), and its failure is not remembered (B719, B723). -/
++builtin_initialize instanceProblemsPosedRef : IO.Ref Nat ← IO.mkRef 0
++
++/-- Counts the `synthPending` calls of the process; a search that changes it may depend on its depth. -/
++builtin_initialize SynthInstance.synthPendingCountRef : IO.Ref Nat ← IO.mkRef 0
++
++/-- How many times the process has asked for an instance: the problems it posed and its calls of `synthPending`, which is
++refused below a depth. Allocates nothing. -/
++def instancesAsked : BaseIO Nat := do
++  return (← instanceProblemsPosedRef.get) + (← SynthInstance.synthPendingCountRef.get)
++
++/-- `noteCacheAsked` of Meta's caches `cache`, under the options `opts`. -/
++@[noinline] def noteCacheAskedIn (opts : Options) (cache : Cache) (map : UInt8) : BaseIO Unit := do
++  if (← cacheWatched) || opts.keepsCacheMemos then cacheWritten cache map 0
++
++/-- Right after a write to the map numbered `map` of Meta's caches (`noteCacheWritten`) of something computed since
++`instancesAsked` was `asked`. A reduction can ask for an instance: the type of a cast that `Eq.rec` reduces
++(`toCtorWhenK`) is unified, where a unification hint applies only if there is an instance. What the cache keeps then
++depends on the local instances and on the depth of `synthPending`, which its key lacks, and who finds it there asks for
++nothing. So the caches count as written under other settings from here on, until they are emptied, and nothing that may
++have read the entry is shared or remembered (B812). Changes nothing, and costs no heartbeats. -/
++@[inline] def noteCacheAsked (map : UInt8) (asked : Nat) : MetaM Unit := do
++  if asked != (← instancesAsked) then
++    let opts ← getOptions
++    let cache := (← get).cache
++    noteCacheAskedIn opts cache map
++
 +/-- Whether Meta's caches `cache` are clean under `env` and `opts`: whether everything in them was written under the
 +settings in place (`noteCacheWritten`). Changes nothing, and costs no heartbeats. In `BaseIO`, whose result is not
 +boxed, and not inline, so that asking adds no allocation to its caller's, nor a branch that could make its caller's
@@ -382,7 +411,7 @@ index 1791b62..7e0b5d2 100644
  @[inline] def modifyDiag (f : Diagnostics → Diagnostics) : MetaM Unit := do
    if (← isDiagnosticsEnabled) then
      modify fun { mctx, cache, zetaDeltaFVarIds, postponed, diag } => { mctx, cache, zetaDeltaFVarIds, postponed, diag := f diag }
-@@ -1986,7 +2152,44 @@ def withLocalInstancesImp (decls : List LocalDecl) (k : MetaM α) : MetaM α :=
+@@ -1986,7 +2181,44 @@ def withLocalInstancesImp (decls : List LocalDecl) (k : MetaM α) : MetaM α :=
  def withLocalInstances (decls : List LocalDecl) : n α → n α :=
    mapMetaM <| withLocalInstancesImp decls
  
@@ -427,7 +456,7 @@ index 1791b62..7e0b5d2 100644
    let ctx ← read
    let lctx := decls.foldl (fun (lctx : LocalContext) decl => lctx.addDecl decl) ctx.lctx
    withReader (fun ctx => { ctx with lctx := lctx }) do
-@@ -2018,10 +2221,11 @@ Removes `fvarId` from the local context, and replaces occurrences of it with `e`
+@@ -2018,10 +2250,11 @@ Removes `fvarId` from the local context, and replaces occurrences of it with `e`
  It is the responsibility of the caller to ensure that `e` is well-typed in the context
  of any occurrence of `fvarId`.
  -/
@@ -442,7 +471,7 @@ index 1791b62..7e0b5d2 100644
  
  /--
  `withNewMCtxDepth k` executes `k` with a higher metavariable context depth,
-@@ -2173,27 +2377,35 @@ def setInlineAttribute (declName : Name) (kind := Compiler.InlineAttributeKind.i
+@@ -2173,27 +2406,35 @@ def setInlineAttribute (declName : Name) (kind := Compiler.InlineAttributeKind.i
    | .ok env    => setEnv env
    | .error msg => throwError msg
  
@@ -494,7 +523,7 @@ index 1791b62..7e0b5d2 100644
  
  /-- Given `e` of the form `fun (a_1 : A_1) ... (a_n : A_n) => t[a_1, ..., a_n]` and `p_1 : A_1, ... p_n : A_n`, return `t[p_1, ..., p_n]`.
     It uses `whnf` to reduce `e` if it is not a lambda -/
-@@ -2282,7 +2494,7 @@ def ppExprWithInfos (e : Expr) : MetaM FormatWithInfos := do
+@@ -2282,7 +2523,7 @@ def ppExprWithInfos (e : Expr) : MetaM FormatWithInfos := do
  /-- Pretty-print the given expression. -/
  def ppExpr (e : Expr) : MetaM Format := (·.fmt) <$> ppExprWithInfos e
  
@@ -503,7 +532,7 @@ index 1791b62..7e0b5d2 100644
    let s ← saveState
    try x catch _ => s.restore; y ()
  
-@@ -2470,7 +2682,7 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
+@@ -2470,7 +2711,7 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
    are not sure whether `x` really succeeded or not.
  -/
  @[specialize] def checkpointDefEq (x : MetaM Bool) (mayPostpone : Bool := true) : MetaM Bool := do
@@ -512,7 +541,7 @@ index 1791b62..7e0b5d2 100644
    /-
      It is not safe to use the `isDefEq` cache between different `isDefEq` calls.
      Reason: different configuration settings, and result depends on the state of the `MetavarContext`
-@@ -2504,9 +2716,139 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
+@@ -2504,9 +2745,134 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
  def isLevelDefEq (u v : Level) : MetaM Bool :=
    checkpointDefEq (mayPostpone := true) <| Meta.isLevelDefEqAux u v
  
@@ -606,11 +635,6 @@ index 1791b62..7e0b5d2 100644
 +  discard <| defEqFailureStore t s key.config key.extra key.mctx key.lctx key.insts key.env key.opts onRepeat
 +    work.toUInt64
 +
-+/-- How many instance problems the process has posed (`synthInstanceCoreAux?` counts each, the hits of Lean's run
-+cache included). A comparison during which the count moved may have read an answer that a search of the run found
-+under other settings (B687): it is not shared (B706), and its failure is not remembered (B719, B723). -/
-+builtin_initialize instanceProblemsPosedRef : IO.Ref Nat ← IO.mkRef 0
-+
 +/-- A bit of `Context.defEqFailureExtra` that tells the failures of top-level unifications (`isExprDefEq`) from those of
 +the checks inside them (`isExprDefEqAuxImpl`), which keep what a different computation took. -/
 +@[inline] private def topLevelDefEqFailureBit : UInt64 := (1 : UInt64) <<< 63
@@ -655,7 +679,7 @@ index 1791b62..7e0b5d2 100644
      /-
      The following `resetDefEqPermCaches` is a workaround. Without it the test suite fails, and we probably cannot compile complex libraries such as Mathlib.
      TODO: investigate why we need this reset.
-@@ -2528,6 +2870,29 @@ def isExprDefEq (t s : Expr) : MetaM Bool :=
+@@ -2528,6 +2894,29 @@ def isExprDefEq (t s : Expr) : MetaM Bool :=
      -/
      resetDefEqPermCaches
      checkpointDefEq (mayPostpone := true) <| Meta.isExprDefEqAux t s
@@ -1050,7 +1074,7 @@ index 3bc3e69..5556d5b 100644
          trace[Meta.isDefEq.cache] "cache {result} for {t} =?= {s}"
          cacheResult k result
 diff --git a/src/Lean/Meta/FunInfo.lean b/src/Lean/Meta/FunInfo.lean
-index 44ee46c..5cd1051 100644
+index 44ee46c..caed825 100644
 --- a/src/Lean/Meta/FunInfo.lean
 +++ b/src/Lean/Meta/FunInfo.lean
 @@ -2,11 +2,14 @@
@@ -1068,7 +1092,7 @@ index 44ee46c..5cd1051 100644
  import Init.Data.Range.Polymorphic.Iterators
  
  public section
-@@ -19,7 +22,206 @@ private structure FunInfoEnvCacheKey where
+@@ -19,28 +22,235 @@ private structure FunInfoEnvCacheKey where
    maxArgs? : Option Nat
  deriving BEq, Hashable, TypeName
  
@@ -1276,7 +1300,11 @@ index 44ee46c..5cd1051 100644
    let key ← mkInfoCacheKey fn maxArgs?
    match (← get).cache.funInfo.find? key with
    | some finfo => return finfo
-@@ -30,17 +232,23 @@ deriving BEq, Hashable, TypeName
+   | none       => do
++    let asked ← instancesAsked
+     let finfo ← match fn with
+       | .const c ls =>
+         -- If `fn` is only a single constant, we can share the result with any thread that can see `c`
          -- as well.
          if ls.any (·.hasMVar) then
            -- However, if any level mvars are present, other threads should not be able to encounter
@@ -1294,6 +1322,7 @@ index 44ee46c..5cd1051 100644
 +    noteCacheWriting 1
      modify fun s => { s with cache := { s.cache with funInfo := s.cache.funInfo.insert key finfo } }
 +    noteCacheWritten 1
++    noteCacheAsked 1 asked
      return finfo
  
  @[inline] private def whenHasVar {α} (e : Expr) (deps : α) (k : α → α) : α :=
@@ -1304,7 +1333,7 @@ index 44ee46c..5cd1051 100644
  private def collectDeps (fvars : Array Expr) (e : Expr) : Array Nat :=
    let rec visit (e : Expr) (deps : Array Nat) : Array Nat :=
      match e with
-@@ -58,22 +266,46 @@ private def collectDeps (fvars : Array Expr) (e : Expr) : Array Nat :=
+@@ -58,22 +268,46 @@ private def collectDeps (fvars : Array Expr) (e : Expr) : Array Nat :=
    let deps := visit e #[]
    deps.qsort (fun i j => i < j)
  
@@ -1363,7 +1392,7 @@ index 44ee46c..5cd1051 100644
      let fnType ← inferType fn
      withAtLeastTransparency TransparencyMode.default do
        forallBoundedTelescope fnType maxArgs? fun fvars type => do
-@@ -82,7 +314,7 @@ private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
+@@ -82,7 +316,7 @@ private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
          for h : i in *...fvars.size do
            let fvar := fvars[i]
            let decl ← getFVarLocalDecl fvar
@@ -1372,7 +1401,7 @@ index 44ee46c..5cd1051 100644
            let dependsOnHigherOrderOutParam :=
              !higherOrderOutParams.isEmpty
              && Option.isSome (decl.type.find? fun e => e.isFVar && higherOrderOutParams.contains e.fvarId!)
-@@ -130,7 +362,7 @@ private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
+@@ -130,7 +364,7 @@ private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
                        if (← whnf (← inferType arg)).isForall then
                          paramInfo := paramInfo.modify idx fun info => { info with higherOrderOutParam := true }
                          higherOrderOutParams := higherOrderOutParams.insert arg.fvarId!
@@ -1482,22 +1511,26 @@ index 830ee45..a048428 100644
  /--
  As with `getUnfoldableConst?` but return `none` instead of failing if the constant is not found.
 diff --git a/src/Lean/Meta/InferType.lean b/src/Lean/Meta/InferType.lean
-index 0e3d57a..c07a291 100644
+index 0e3d57a..bd58968 100644
 --- a/src/Lean/Meta/InferType.lean
 +++ b/src/Lean/Meta/InferType.lean
-@@ -215,7 +215,10 @@ private def inferFVarType (fvarId : FVarId) : MetaM Expr := do
+@@ -213,9 +213,14 @@ private def inferFVarType (fvarId : FVarId) : MetaM Expr := do
+     | some type => return type
+     | none =>
        Core.checkInterrupted
++      let asked ← instancesAsked
        let type ← inferType
        unless type.hasMVar do
 +        -- Leaner: what it was written under (`noteCacheWriting`, B733).
 +        noteCacheWriting 0
          modifyInferTypeCache fun c => c.insert key type
 +        noteCacheWritten 0
++        noteCacheAsked 0 asked
        return type
  
  /--
 diff --git a/src/Lean/Meta/SynthInstance.lean b/src/Lean/Meta/SynthInstance.lean
-index 6a03f99..c37fca7 100644
+index 6a03f99..6a57882 100644
 --- a/src/Lean/Meta/SynthInstance.lean
 +++ b/src/Lean/Meta/SynthInstance.lean
 @@ -4,15 +4,23 @@ Released under Apache 2.0 license as described in the file LICENSE.
@@ -1741,7 +1774,7 @@ index 6a03f99..c37fca7 100644
          | _ => panic! "global instance is not a constant"
        for linst in localInstances do
          if linst.className == className then
-@@ -238,37 +406,235 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
+@@ -238,37 +406,237 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
              return order
            result := result.push { val := linst.fvar, synthOrder }
        trace[Meta.synthInstance.instances] result.map (·.val)
@@ -1780,9 +1813,6 @@ index 6a03f99..c37fca7 100644
 +
 +def mkGeneratorNode? (key mvar : Expr) : MetaM (Option GeneratorNode) :=
 +  (·.2) <$> mkGeneratorNodeWithClass? key mvar
-+
-+/-- Counts the `synthPending` calls of the process; a search that changes it may depend on its depth. -/
-+builtin_initialize synthPendingCountRef : IO.Ref Nat ← IO.mkRef 0
 +
 +/-- What earlier searches found out about a subgoal (see `knownOutcome?`). -/
 +inductive KnownOutcome where
@@ -1946,9 +1976,14 @@ index 6a03f99..c37fca7 100644
 +        return ((), m!"no instances for {key} (known)")
 +      | .unknown | .answer .. => pure ()
 +    let start ← IO.getNumHeartbeats
++    let pending ← synthPendingCountRef.get
 +    let (className, node?) ← mkGeneratorNodeWithClass? key mvar
 +    if let some ref := share? then
 +      let spent := (← IO.getNumHeartbeats) - start
++      -- Looking up the candidates reduces the subgoal's type, which can ask for an instance (`noteCacheAsked`). What that
++      -- read is noted of the step that poses the subgoal (`noteReads`), not of the subgoal, so it is not shared (B811).
++      if pending != (← synthPendingCountRef.get) then
++        withoutHeartbeatsIO <| ref.modify fun ss => { ss with unsharedKeys := ss.unsharedKeys.insert key }
 +      -- A subgoal without candidates is no entry `owner` depends on, so finding none is `owner`'s step.
 +      let charged := if node?.isSome then key else owner
 +      -- The search derives a problem without metavariables itself, once: an outcome of an earlier search that
@@ -1988,7 +2023,7 @@ index 6a03f99..c37fca7 100644
  def findEntry? (key : Expr) : SynthM (Option TableEntry) := do
    return (← get).tableEntries[key]?
  
-@@ -422,6 +788,259 @@ def tryResolve (mvar : Expr) (inst : Instance) : MetaM (Option (MetavarContext 
+@@ -422,6 +790,259 @@ def tryResolve (mvar : Expr) (inst : Instance) : MetaM (Option (MetavarContext 
        return some ((← getMCtx), subgoals)
      return none
  
@@ -2248,7 +2283,7 @@ index 6a03f99..c37fca7 100644
  /--
    Assign a precomputed answer to `mvar`.
    If it succeeds, the result is a new updated metavariable context and a new list of subgoals. -/
-@@ -460,7 +1079,7 @@ private def mkAnswer (cNode : ConsumerNode) : MetaM Answer :=
+@@ -460,7 +1081,7 @@ private def mkAnswer (cNode : ConsumerNode) : MetaM Answer :=
      trace[Meta.synthInstance.newAnswer] "size: {cNode.size}, val: {val}"
      let result ← abstractMVars val -- assignable metavariables become parameters
      let resultType ← inferType result.expr
@@ -2257,7 +2292,7 @@ index 6a03f99..c37fca7 100644
  
  /--
    Create a new answer after `cNode` resolved all subgoals.
-@@ -468,7 +1087,10 @@ private def mkAnswer (cNode : ConsumerNode) : MetaM Answer :=
+@@ -468,7 +1089,10 @@ private def mkAnswer (cNode : ConsumerNode) : MetaM Answer :=
    And then, store it in the tabled entries map, and wakeup waiters. -/
  def addAnswer (cNode : ConsumerNode) : SynthM Unit := do
    withMCtx cNode.mctx do
@@ -2269,7 +2304,7 @@ index 6a03f99..c37fca7 100644
      trace[Meta.synthInstance.answer] "{crossEmoji} {← instantiateMVars (← inferType cNode.mvar)}{Format.line}(size: {cNode.size} ≥ {(← read).maxResultSize})"
    else
      withTraceNode `Meta.synthInstance.answer
-@@ -534,8 +1156,12 @@ private def removeUnusedArguments? (mctx : MetavarContext) (mvar : Expr) : MetaM
+@@ -534,8 +1158,12 @@ private def removeUnusedArguments? (mctx : MetavarContext) (mvar : Expr) : MetaM
            trace[Meta.synthInstance.unusedArgs] "{mvarType}\nhas unused arguments, reduced type{indentExpr mvarType'}\nTransformer{indentExpr transformer}"
            return some (mvarType', transformer)
  
@@ -2284,7 +2319,7 @@ index 6a03f99..c37fca7 100644
    /- Filter out subgoals that have already been assigned when solving typing constraints.
      This may happen when a local instance type depends on other local instances.
      For example, in Mathlib, we have
-@@ -561,7 +1187,7 @@ def consume (cNode : ConsumerNode) : SynthM Unit := do
+@@ -561,7 +1189,7 @@ def consume (cNode : ConsumerNode) : SynthM Unit := do
       | none       =>
         -- Remove unused arguments and try again, see comment at `removeUnusedArguments?`
         match (← removeUnusedArguments? cNode.mctx mvar) with
@@ -2293,7 +2328,7 @@ index 6a03f99..c37fca7 100644
         | some (mvarType', transformer) =>
           let key' ← withMCtx cNode.mctx <| mkTableKey mvarType'
           match (← findEntry? key') with
-@@ -569,20 +1195,36 @@ def consume (cNode : ConsumerNode) : SynthM Unit := do
+@@ -569,20 +1197,36 @@ def consume (cNode : ConsumerNode) : SynthM Unit := do
             let (mctx', mvar') ← withMCtx cNode.mctx do
               let mvar' ← mkFreshExprMVar mvarType'
               return (← getMCtx, mvar')
@@ -2336,7 +2371,7 @@ index 6a03f99..c37fca7 100644
  
  def getTop : SynthM GeneratorNode :=
    return (← get).generatorStack.back!
-@@ -590,8 +1232,7 @@ def getTop : SynthM GeneratorNode :=
+@@ -590,8 +1234,7 @@ def getTop : SynthM GeneratorNode :=
  @[inline] def modifyTop (f : GeneratorNode → GeneratorNode) : SynthM Unit :=
    modify fun s => { s with generatorStack := s.generatorStack.modify (s.generatorStack.size - 1) f }
  
@@ -2346,7 +2381,7 @@ index 6a03f99..c37fca7 100644
    let gNode ← getTop
    if gNode.currInstanceIdx == 0  then
      modify fun s => { s with generatorStack := s.generatorStack.pop }
-@@ -620,23 +1261,39 @@ def generate : SynthM Unit := do
+@@ -620,23 +1263,39 @@ def generate : SynthM Unit := do
              modify fun s => { s with generatorStack := s.generatorStack.pop }
              return
      discard do withMCtx mctx do
@@ -2391,7 +2426,7 @@ index 6a03f99..c37fca7 100644
    let (cNode, answer) ← getNextToResume
    match cNode.subgoals with
    | []         => panic! "resume found no remaining subgoals"
-@@ -651,45 +1308,610 @@ def resume : SynthM Unit := do
+@@ -651,45 +1310,610 @@ def resume : SynthM Unit := do
          (fun _ => withMCtx cNode.mctx do
            return m!"propagating {← instantiateMVars answer.resultType} to subgoal {← instantiateMVars subgoal} of {← instantiateMVars goal}") do
        trace[Meta.synthInstance.resume] "size: {cNode.size + answer.size}"
@@ -3020,7 +3055,7 @@ index 6a03f99..c37fca7 100644
  
  end SynthInstance
  
-@@ -925,11 +2147,17 @@ private def applyAbstractResult? (type : Expr) (abstResult? : Option AbstractMVa
+@@ -925,11 +2149,17 @@ private def applyAbstractResult? (type : Expr) (abstResult? : Option AbstractMVa
    check result
    return some result
  
@@ -3039,7 +3074,7 @@ index 6a03f99..c37fca7 100644
    let some abstResult := abstResult? | return none
    if abstResult.numMVars == 0 && abstResult.paramNames.isEmpty then
      /-
-@@ -937,29 +2165,1218 @@ private def applyCachedAbstractResult? (type : Expr) (abstResult? : Option Abstr
+@@ -937,29 +2167,1218 @@ private def applyCachedAbstractResult? (type : Expr) (abstResult? : Option Abstr
      the `check` at `applyAbstractResult?`.
      This is an optimization.
      -/
@@ -4274,7 +4309,7 @@ index 6a03f99..c37fca7 100644
    let opts ← getOptions
    let maxResultSize := maxResultSize?.getD (synthInstance.maxSize.get opts)
    withTraceNode `Meta.synthInstance
-@@ -971,15 +3388,110 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
+@@ -971,15 +3390,110 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
      let type ← instantiateMVars type
      let { type, cacheKeyType, kind } ← preprocess type
      let cacheKey := { localInsts, type := cacheKeyType, synthPendingDepth := (← read).synthPendingDepth }
@@ -4387,7 +4422,7 @@ index 6a03f99..c37fca7 100644
          match kind with
          | .noMVars =>
            /-
-@@ -1001,14 +3513,64 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
+@@ -1001,14 +3515,64 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
            **Note**: We should remove `preprocessOutParam` from the following line as soon as
            Mathlib refactors `OrderDual`.
            -/
@@ -4455,7 +4490,7 @@ index 6a03f99..c37fca7 100644
  def synthInstance? (type : Expr) (maxResultSize? : Option Nat := none) : MetaM (Option Expr) := do profileitM Exception "typeclass inference" (← getOptions) (decl := type.getAppFn.constName?.getD .anonymous) do
    synthInstanceCore? type maxResultSize?
  
-@@ -1035,6 +3597,7 @@ def synthInstance (type : Expr) (maxResultSize? : Option Nat := none) : MetaM Ex
+@@ -1035,6 +3599,7 @@ def synthInstance (type : Expr) (maxResultSize? : Option Nat := none) : MetaM Ex
  set_option compiler.ignoreBorrowAnnotation true in
  @[export lean_synth_pending]
  private def synthPendingImp (mvarId : MVarId) : MetaM Bool := withIncRecDepth <| mvarId.withContext do
@@ -4463,7 +4498,7 @@ index 6a03f99..c37fca7 100644
    let mvarDecl ← mvarId.getDecl
    match mvarDecl.kind with
    | .syntheticOpaque => return false
-@@ -1079,5 +3642,6 @@ builtin_initialize
+@@ -1079,5 +3644,6 @@ builtin_initialize
    registerTraceClass `Meta.synthInstance.unusedArgs
    registerTraceClass `Meta.synthInstance.newAnswer
    registerTraceClass `Meta.synthInstance.cache
@@ -4695,7 +4730,7 @@ index 8512275..ad26d67 100644
    let contextual := (← getConfig).contextual
    (← getLCtx).findDeclRevM? fun localDecl => do
 diff --git a/src/Lean/Meta/WHNF.lean b/src/Lean/Meta/WHNF.lean
-index a395af2..9b72e59 100644
+index a395af2..0817d47 100644
 --- a/src/Lean/Meta/WHNF.lean
 +++ b/src/Lean/Meta/WHNF.lean
 @@ -2,6 +2,7 @@
@@ -4716,7 +4751,7 @@ index a395af2..9b72e59 100644
              | some fAuxInfo@(.defnInfo _) =>
                -- We use `preserveMData := true` to make sure the smart unfolding annotation are not erased in an over-application.
                deltaBetaDefinition fAuxInfo fLvls e.getAppRevArgs (preserveMData := true) (fun _ => pure none) fun e₁ => do
-@@ -1052,26 +1054,104 @@ def reduceNat? (e : Expr) : MetaM (Option Expr) :=
+@@ -1052,26 +1054,107 @@ def reduceNat? (e : Expr) : MetaM (Option Expr) :=
  private def cache (useCache : Bool) (e r : Expr) : MetaM Expr := do
    if useCache then
      let key ← mkExprConfigCacheKey e
@@ -4786,7 +4821,10 @@ index a395af2..9b72e59 100644
 +  let useCache ← useWHNFCache e
 +  if useCache then
 +    if let some r ← cached? true e then return r
-+    return ← cache true e (← k)
++    let asked ← instancesAsked
++    let r ← cache true e (← k)
++    noteCacheAsked 3 asked
++    return r
 +  unless ← useOpenWhnfCache e do return ← k
 +  let key ← mkExprConfigCacheKey e
 +  if let some c ← openWhnfCacheRef.get then

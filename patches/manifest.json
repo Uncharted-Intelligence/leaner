@@ -123,6 +123,7 @@
     "compiler/tests/elab/sharedDefEqAdmission.lean",
     "compiler/tests/elab/sharedDefEqPair.lean",
     "compiler/tests/elab/sharedDefEqStaleCache.lean",
+    "compiler/tests/elab/sharedInstanceAsked.lean",
     "compiler/tests/elab/sharedProblemKeys.lean",
     "compiler/tests/elab/sharedRetypedHypothesis.lean",
     "compiler/tests/elab/sharedScopeAssignments.lean",
