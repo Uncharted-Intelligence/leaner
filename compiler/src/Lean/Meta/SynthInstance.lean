@@ -1092,6 +1092,11 @@ depth-free answers, as before, and logs nothing. -/
 builtin_initialize sharedReplayEnabled : Bool ←
   return (← IO.getEnv "LEANER_DISABLE_SHARED_REPLAY") != some "1"
 
+/-- Whether a replay passes a quiet memo of the run that its search did not leave itself (`quietMemo`, S253);
+`LEANER_DISABLE_QUIET_MEMO_REPLAY=1` refuses the replay there, as before, for measurement. -/
+builtin_initialize quietMemoReplayEnabled : Bool ←
+  return (← IO.getEnv "LEANER_DISABLE_QUIET_MEMO_REPLAY") != some "1"
+
 /-- An entry of the log a thread keeps, while a search whose answer the shared scope may keep is open there
 (`openCacheLog`), of what its searches do with Lean's run cache of instances, from which the answer's replay is read
 (`SharedReplayStep`, S137). Maps of the cache are noted by address (`stateAddr`), which holds nothing: a map put back
@@ -1109,8 +1114,9 @@ inductive CacheEvent where
   | applying
   /-- What the problem whose key missed last came to: its answer kept (`true`), or an exception. -/
   | done (kept : Bool)
-  /-- A memo of the run (`findMemo?`) answered under `key`. -/
-  | memo (key : SynthInstanceCacheKey)
+  /-- A memo of the run (`findMemo?`) answered under `key`; `quiet` where the search it stands for posed no problem
+  (`quietMemo`). -/
+  | memo (key : SynthInstanceCacheKey) (quiet : Bool)
   deriving Inhabited
 
 /-- A thread's log (`CacheEvent`): how many searches are open, and its generation, which changes where the log is
@@ -1188,10 +1194,10 @@ in its counted steps what a plain run does (`checkedSynthHeartbeats`).
   logCacheEvent (.done kept)
 
 /-- Logs a memo of the run that answered (`CacheEvent.memo`). -/
-@[noinline] def logMemo (key : SynthInstanceCacheKey) : BaseIO Unit := do
+@[noinline] def logMemo (key : SynthInstanceCacheKey) (quiet : Bool) : BaseIO Unit := do
   unless sharedReplayEnabled do return
   unless ← cacheLogOpen (← IO.getTID) do return
-  logCacheEvent (.memo key)
+  logCacheEvent (.memo key quiet)
 
 /-- Opens a search on this thread: the generation of its log, and where the search's entries start. -/
 def openCacheLog : BaseIO (Nat × Nat) := do
@@ -2359,6 +2365,12 @@ them, as it was when they were headed by a constant of the kind's name, which a 
 private def ownCacheKeyType (kind : Name) (args : Array Expr) : Expr :=
   mkAppN (.bvar 0) (#[mkConst kind] ++ args)
 
+/-- Whether a value of the run's memo (`failureValue`, `stuckValue`) was left by a search that made no `synthPending`
+call: a search that takes it skips one that poses no problem, and so reads and leaves nothing in Lean's run cache of
+instances, which only nested problems reach (`replayOf?`, S253). -/
+private def quietMemo (value : AbstractMVarsResult) : Bool :=
+  value.paramNames.isEmpty
+
 /-- The value the run's cache holds under the memo key `key` (`noInstanceKey`, `stuckProblemKey?`), if it was made
 under the declarations the search can read now (`memoDecls?`). -/
 private def findMemo? (key : SynthInstanceCacheKey) : MetaM (Option AbstractMVarsResult) := do
@@ -2370,7 +2382,7 @@ private def findMemo? (key : SynthInstanceCacheKey) : MetaM (Option AbstractMVar
     unless made.equal decls do return none
     -- A search that takes it is replayed only where the search that left it is too (`replayOf?`).
     if (← getOptions).natNeZero Options.sharedScopeName then
-      withoutHeartbeatsIO <| SynthInstance.logMemo key
+      withoutHeartbeatsIO <| SynthInstance.logMemo key (quietMemo value)
     return some value
   | _ => return none
 
@@ -2449,15 +2461,16 @@ private def stuckProblemKey? (type : Expr) (localInsts : LocalInstances) (maxRes
 
 /-- The cache value under a `stuckProblemKey?`: whether the search got stuck or failed, under the declarations
 `decls` (`memoDecls?`), and the heartbeats it took, which a run is charged when the value answers a problem alike:
-Lean's cache keys a problem with its own metavariables, so Lean searches that problem again. -/
-private def stuckValue (stuck : Bool) (heartbeats : Nat) (decls : Expr) : AbstractMVarsResult :=
-  { paramNames := #[], mvars := #[mkRawNatLit heartbeats],
+Lean's cache keys a problem with its own metavariables, so Lean searches that problem again. `posed`: the search made a
+`synthPending` call (`quietMemo`). -/
+private def stuckValue (stuck : Bool) (heartbeats : Nat) (posed : Bool) (decls : Expr) : AbstractMVarsResult :=
+  { paramNames := if posed then #[`_posedProblems] else #[], mvars := #[mkRawNatLit heartbeats],
     expr := mkApp (mkConst (if stuck then `_stuckProblem else `_failedProblem)) decls }
 
-private def rememberStuckProblem (key? : Option SynthInstanceCacheKey) (stuck : Bool) (heartbeats : Nat) :
-    MetaM Unit := do
+private def rememberStuckProblem (key? : Option SynthInstanceCacheKey) (stuck : Bool) (heartbeats : Nat)
+    (posed : Bool) : MetaM Unit := do
   let some key := key? | return
-  rememberMemo key (stuckValue stuck heartbeats)
+  rememberMemo key (stuckValue stuck heartbeats posed)
 
 /-- Using what a search found under a depth limit makes the current search depend on its depth too. -/
 private def noteDepthRead (a : SharedSynthInstanceAnswer) : BaseIO Unit := do
@@ -2701,8 +2714,10 @@ logged while it was open (`events`), with its support `fvars` abstracted, in its
 log shows what a replay cannot redo:
 * a map of the cache that no logged write made, from `openAddr`, the map when the search began, to `closeAddr`, the
   map when it ended: a cache put back or emptied (`savingCache`, `withFreshCache`, `modifyEnv`);
-* a memo of the run that the search did not leave itself (`findMemo?`): with it, the search skipped a search that
-  Lean makes, and the problems that search poses, which the log does not show;
+* a memo of the run that the search did not leave itself (`findMemo?`), left by a search that posed problems
+  (`quietMemo`): with it, the search skipped a search that Lean makes, and the problems that search poses, which the
+  log does not show. A memo left by a search that posed none stands for a search that reads and leaves nothing in the
+  cache, which a replay skips as the search did, as it does a memo the search left itself (S253);
 * a problem posed while the search applied its own answer, which a run that takes the answer applies again
   (`applyCachedAbstractResult?`);
 * a key that names a declaration outside the support;
@@ -2756,7 +2771,7 @@ private def replayOf? (events : Array SynthInstance.CacheEvent) (openAddr closeA
       let step := SharedReplayStep.search b.replayKey? b.steps (if b.kept then b.value? else none)
         (b.noMVars && !b.posed) b.maxResultSize b.context?
       (blocks, top) := pushReplayStep blocks top step
-    | .memo key => unless own.contains key do return none
+    | .memo key quiet => unless (quiet && SynthInstance.quietMemoReplayEnabled) || own.contains key do return none
   unless blocks.isEmpty && expected == closeAddr do return none
   return some top
 
@@ -3049,6 +3064,9 @@ private def synthInstanceCoreAux? (type : Expr) (maxResultSize? : Option Nat) (n
         | .mvarsOutputParams => SynthInstance.mainWithFailures (← preprocessOutParam type) maxResultSize
       catch ex =>
         let spent := (← IO.getNumHeartbeats) - start
+        -- Whether the search made a `synthPending` call, read before `report`, which counts as one for the enclosing
+        -- search (`reportNestedReads`).
+        let posed := synthPendingCount != (← SynthInstance.synthPendingCountRef.get)
         withoutHeartbeats do
           if let some ((generation, logStart), _) := frame? then
             discard <| SynthInstance.closeCacheLog generation logStart false
@@ -3058,15 +3076,16 @@ private def synthInstanceCoreAux? (type : Expr) (maxResultSize? : Option Nat) (n
             -- Not after taking an answer that a search made now need not find (`keepOutcome`).
             if id == isDefEqStuckExceptionId && (← SynthInstance.historyHits) == historyHits &&
                 (← SynthInstance.quietSince messages) then
-              rememberStuckProblem stuckKey? true spent
+              rememberStuckProblem stuckKey? true spent posed
           if checked then SynthInstance.logDone false
         throw ex
       let abstResult? := outcome.result?
       if abstResult?.isNone then
         let spent := (← IO.getNumHeartbeats) - start
+        let posed := synthPendingCount != (← SynthInstance.synthPendingCountRef.get)
         withoutHeartbeatsNoThrow do
           if (← SynthInstance.historyHits) == historyHits && (← SynthInstance.quietSince messages) then
-            rememberStuckProblem stuckKey? false spent
+            rememberStuckProblem stuckKey? false spent posed
       if checked then withoutHeartbeatsIO SynthInstance.logApplying
       let result? ← applyAbstractResult? type abstResult?
       let heartbeats := (← IO.getNumHeartbeats) - start
