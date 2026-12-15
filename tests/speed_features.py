@@ -3169,6 +3169,51 @@ class SpeedFeatures(unittest.TestCase):
                                      timeout=120, env=env)
             self.assertEqual((checked.returncode, checked.stdout + checked.stderr), (0, ""))
 
+    def test_a_power_refused_while_function_information_is_computed_is_reported_as_lean_reports_it(self):
+        # The parameter `p` of `atHuge` and `atBig` has a type that reduces once a power of 2 is evaluated, which
+        # `exponentiation.threshold` refuses above 256, with a warning. Lean computes the `FunInfo` of a constant at
+        # universe metavariables in the run, where the warning is an error under `warningAsError`. Leaner realized it in
+        # the imports' environment, under the imports' options: `lean` reported a warning only, the checker nothing, and
+        # a power above a threshold that the run had lowered was evaluated (B815).
+        library = ("def Kind (n : Nat) : Type 1 := Nat.rec (motive := fun _ => Type 1) Type (fun _ _ => Type) n\n"
+                   "axiom Fam (n : Nat) : Kind n\n"
+                   "axiom atHuge.{u} (α : Sort u) (p : Fam (Nat.pow 2 300)) : Nat\n"
+                   "axiom atBig.{u} (α : Sort u) (p : Fam (Nat.pow 2 100)) : Nat\n")
+
+        def asks(constant, options):
+            return (f"{options}theorem proof : True := by\n  run_tac do\n"
+                    f"    discard <| Lean.Meta.getFunInfo (.const ``{constant} [← Lean.Meta.mkFreshLevelMVar])\n  trivial\n")
+
+        strict = "set_option warningAsError true\n"
+        lowered = strict + "set_option exponentiation.threshold 50\n"
+        with tempfile.TemporaryDirectory(prefix="leaner-refused-power-") as directory:
+            Path(directory, "Powers.lean").write_text(library)
+            env = dict(os.environ, LEAN_PATH=directory)
+            built = subprocess.run([LEAN, "-o", "Powers.olean", "Powers.lean"], cwd=directory,
+                                   text=True, capture_output=True, timeout=120, env=env)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            rows = []
+            for name, constant, options, refused in (
+                    ("huge", "atHuge", strict, "exponent 300 exceeds the threshold 256"),
+                    ("huge-again", "atHuge", strict, "exponent 300 exceeds the threshold 256"),
+                    ("lowered", "atBig", lowered, "exponent 100 exceeds the threshold 50"), ("big", "atBig", strict, None)):
+                rows.append((request(name, asks(constant, options)), refused))
+                Path(directory, "Run.lean").write_text("import Lean\nimport Powers\n" + asks(constant, options))
+                with self.subTest(lean=name):
+                    done = subprocess.run([LEAN, "Run.lean"], cwd=directory, text=True, capture_output=True,
+                                          timeout=120, env=env)
+                    self.assertEqual(done.returncode, 1 if refused else 0, done.stdout + done.stderr)
+                    self.assertIn(f"error: {refused}" if refused else "", done.stdout)
+            done = subprocess.run([LEAN, "-j2", "--turbo", "--mode", "pool", "--jobs", "1", "--imports", "Lean,Powers"],
+                                  input="".join(json.dumps(row) + "\n" for row, _ in rows), cwd=directory, text=True,
+                                  capture_output=True, timeout=120, env=env)
+            answers = {answer["id"]: answer for answer in map(json.loads, done.stdout.splitlines())}
+            for row, refused in rows:
+                with self.subTest(checker=row["id"]):
+                    answer = answers[row["id"]]
+                    self.assertEqual(answer["ok"], refused is None, answer)
+                    self.assertIn(refused or "", json.dumps(answer["errors"]))
+
     def test_a_smart_unfolding_definition_on_a_theorems_branch_keeps_the_function_information_lean_computes(self):
         # The `FunInfo` of an imported constant at universe metavariables is realized in the imports' environment
         # unless the run declares the smart-unfolding definition `c._sunfold` of an imported `c`, which makes `whnf`

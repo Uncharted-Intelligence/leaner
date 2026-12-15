@@ -10,6 +10,7 @@ prelude
 public import Lean.Meta.InferType
 import Lean.Meta.SharedScope
 import Lean.Util.CollectFVars
+import Lean.Util.SafeExponentiation
 import Init.Data.Range.Polymorphic.Iterators
 
 public section
@@ -89,8 +90,9 @@ private def realizedHere : MetaM Bool := do
 realized, on what computing it reads that a run can change: the reducibility of imported declarations, which
 `attribute [local irreducible] f`, `seal f` or a scoped attribute that `open` brings in change (the run's own
 entries of `reducibilityExtraExt`), which of them are classes and their output parameters (`attribute [class] S`),
-and the options `smartUnfolding` and `backward.whnf.reducibleClassField`, compared with their defaults: a realization
-reads them as the imports were read, with the command line's options, which a checked run leaves at their defaults.
+and the options `smartUnfolding`, `backward.whnf.reducibleClassField` and `exponentiation.threshold`, compared with
+their defaults: a realization reads them as the imports were read, with the command line's options, which a checked run
+leaves at their defaults.
 The test of `LazyDiscrTree.searchContext?`. Also no trace class set: the computation traces in the run, and a
 realization's traces are not the run's (B249). The run's own smart-unfolding definitions of imported constants are
 `declaresImportedSmartUnfolding`'s. -/
@@ -99,6 +101,7 @@ private def agreesWithImports (env : Environment) (opts : Options) : Bool :=
   let changes {β : Type} (m : SMap Name β) : Bool := SMap.foldStage2 (fun acc n _ => acc || imported n) false m
   let classes := classExtension.getState env
   !opts.hasTrace && opts.getBool `smartUnfolding true && opts.getBool `backward.whnf.reducibleClassField true &&
+    exponentiation.threshold.get opts == exponentiation.threshold.defValue &&
     !changes (reducibilityExtraExt.getState env) && !changes classes.outParamMap && !changes classes.outLevelParamMap
 
 /-- The objects `agreesWithImports` read last, with its answer: it folds over the run's own attribute entries, and is
@@ -176,14 +179,28 @@ private def funInfoSource (c : Name) : MetaM FunInfoSource := do
   unless (← agreesWithImportsCached env (← getOptions)) do return .compute
   return (if (← declaresImportedSmartUnfolding env) then .computeAside else .realize)
 
+/-- `k`, failing where it logs a message, as `checkExponent` does about a power that it does not evaluate: Lean, which
+computes the `FunInfo` in the run, logs it there, under the run's options (`warningAsError`), and a run that finds a
+realized `FunInfo` logs nothing (B815). What `k` logged is dropped, as the run logs it. -/
+private def loggingNothing (k : MetaM FunInfo) : MetaM FunInfo := do
+  let log ← Core.getMessageLog
+  tryCatchRuntimeEx
+    (do
+      let finfo ← k
+      if (← Core.getMessageLog).hasUnreported then throwError "the computation logged a message"
+      return finfo)
+    fun ex => do
+      Core.setMessageLog log
+      throw ex
+
 /-- The `FunInfo` of `c` at the universes `ls` that `realizeValue` realizes with `k`, kept by the run's shared scope
 (`sharedFunInfo`), or `none` where the realization failed. `realizeValue` keeps the failure and throws it again at every
 later query, which then computes the `FunInfo` in the run too, as Lean does at every query. -/
 private def realizedFunInfo? (c : Name) (ls : List Level) (maxArgs? : Option Nat) (k : MetaM FunInfo) :
     MetaM (Option FunInfo) :=
   -- Interrupts are thrown on (`tryCatchRuntimeEx`).
-  tryCatchRuntimeEx (some <$> sharedFunInfo c ls maxArgs? (realizeValue c { c, ls, maxArgs? : FunInfoEnvCacheKey } k))
-    fun _ => return none
+  let k := realizeValue c { c, ls, maxArgs? : FunInfoEnvCacheKey } (loggingNothing k)
+  tryCatchRuntimeEx (some <$> sharedFunInfo c ls maxArgs? k) fun _ => return none
 
 /-- The `FunInfo` of `fn`, the constant `c` at the universe arguments `ls`, which have metavariables. Lean
 computes it in the run, counted, and elaboration keeps making constants with fresh universe metavariables,
