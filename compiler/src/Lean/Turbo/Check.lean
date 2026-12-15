@@ -2119,16 +2119,17 @@ private def bindClosure (cs : Command.State) (checked : Environment) (target : N
         return bindWith checked target closure levels limits
 
 /-- The error `lean` reports where `theorem _ : statement := @_root_.target` names a target the candidate deprecated:
-Lean's deprecation linter warns there (`Linter.checkDeprecated`, as `Term.mkConst` calls it), in the options the
-candidate ended with, and `warningAsError` makes the warning an error. Leaner never elaborated the name and took the
-target (B801). The linter is one of Lean's, which the pool's options turn off unless `--linters` is given. -/
+Lean's deprecation linter warns there (`Linter.checkDeprecated`), in the options the candidate ended with, and
+`warningAsError` makes the warning an error. Leaner never elaborated the name and took the target (B801). `Term.mkConst`
+runs the linter here, since the linter's own arguments differ between the supported Leans. The linter is one of Lean's,
+which the pool's options turn off unless `--linters` is given. -/
 private def deprecationError? (cs : Command.State) (target : Name) : IO (Option String) := do
   unless Linter.isDeprecated cs.env target do return none
   let input := Parser.mkInputContext "" "<statement>"
   let context : Command.Context := {
     fileName := input.fileName, fileMap := input.fileMap, snap? := none, cancelTk? := none
     currRecDepth := bindingRecDepth cs }
-  let check := Command.liftTermElabM (Linter.checkDeprecated target (allowSuggestion := false))
+  let check := Command.liftTermElabM (discard <| Term.mkConst target)
   let .ok (_, after) ← (check.run context |>.run { cs with messages := {} }).toIO' | return none
   for msg in after.messages.toList do
     if msg.severity == .error then return some (← msg.data.toString)
