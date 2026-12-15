@@ -1200,6 +1200,18 @@ class SpeedFeatures(unittest.TestCase):
             got = {r["id"]: (r["ok"], r["errors"]) for r in batch(rows, "--mode", mode)}
             self.assertEqual(got, {"n100": (True, []), "n400": (True, []), "n600": refused, "n1000": refused}, mode)
 
+    def test_a_target_the_candidate_deprecates_is_refused_under_warning_as_error(self):
+        # `lean` elaborates `@_root_.target` in `theorem _ : statement := @_root_.target` after the candidate, where its
+        # deprecation linter warns of a deprecated target, an error under `warningAsError`. Leaner never elaborated the
+        # name and took the target (B801). The linter is one of Lean's, which the pool runs with `--linters`.
+        deprecated = '@[deprecated "use other" (since := "2026-01-01")] theorem proof : True := trivial\n'
+        rows = [request("error", deprecated + "set_option warningAsError true"), request("warning", deprecated),
+                request("off", deprecated + "set_option warningAsError true\nset_option linter.deprecated false")]
+        for mode in ("pool", "inline", "fork"):
+            got = {r["id"]: (r["ok"], r["errors"]) for r in batch(rows, "--mode", mode, "--linters")}
+            self.assertEqual(got, {"error": (False, ["`proof` has been deprecated: use other"]), "warning": (True, []),
+                                   "off": (True, [])}, mode)
+
     def test_a_target_is_bound_at_the_universes_lean_s_unifier_finds(self):
         # `lean` checks `theorem _ : statement := @target`: its unifier gives each universe parameter of `@target` a
         # metavariable, assigns it where it first meets it, postpones `max ?a ?b =?= max u v`, and refuses a target
