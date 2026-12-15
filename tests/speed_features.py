@@ -1188,6 +1188,18 @@ class SpeedFeatures(unittest.TestCase):
             got = {r["id"]: (r["ok"], r["errors"]) for r in batch(rows, "--mode", mode)}
             self.assertEqual(got, {"n1": refused, "n101": refused, "n103": refused, "n104": (True, [])}, mode)
 
+    def test_a_binding_lean_s_unifier_cannot_finish_within_max_rec_depth_is_refused(self):
+        # A target stated as the statement is, at its universes in order, was bound without asking Lean's
+        # elaborator, since `lean`'s unifier is sure to meet each universe. It meets it a recursion level for each
+        # nesting on the way, so past about 500 nested `And`s, at the default `maxRecDepth` of 512, `lean` refuses the
+        # target; Leaner took it (B798). Such a binding now goes to the elaborator, which binds `n400` and refuses
+        # `n600` and `n1000`, as `lean` does.
+        rows = [deep_row(f"n{n}", n) for n in (100, 400, 600, 1000)]
+        refused = (False, ["target proof does not prove the expected statement"])
+        for mode in ("pool", "inline", "fork"):
+            got = {r["id"]: (r["ok"], r["errors"]) for r in batch(rows, "--mode", mode)}
+            self.assertEqual(got, {"n100": (True, []), "n400": (True, []), "n600": refused, "n1000": refused}, mode)
+
     def test_a_target_is_bound_at_the_universes_lean_s_unifier_finds(self):
         # `lean` checks `theorem _ : statement := @target`: its unifier gives each universe parameter of `@target` a
         # metavariable, assigns it where it first meets it, postpones `max ?a ?b =?= max u v`, and refuses a target

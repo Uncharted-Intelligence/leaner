@@ -2038,6 +2038,15 @@ private def defaultLimitsOrMore (cs : Command.State) : Bool :=
   let hb := maxHeartbeats.get opts
   (hb == 0 || hb ≥ maxHeartbeats.defValue) && cs.maxRecDepth ≥ maxRecDepth.defValue
 
+/-- Whether Lean's unifier, comparing `type` with itself at other universes, surely stays within the candidate's
+`maxRecDepth`. It descends a level for each node on the way to a universe, at `bindingRecDepth`, and `lean` refuses the
+target where that is too deep: past 500 nested `And`s at the default 512, although the unifier would meet each universe
+(B798). The fast path takes a type whose depth is known (`approxDepth` stops at 255) and at most about half the limit,
+and that holds no `let`, which `isDefEq` instantiates. -/
+private def withinDepth (cs : Command.State) (type : Expr) : Bool :=
+  let d := type.data.approxDepth.toNat
+  d < 255 && 2 * (d + bindingRecDepth cs) + 32 ≤ cs.maxRecDepth && (type.find? Expr.isLet).isNone
+
 /-- The universes `lean` binds `@target` at for the closure `type` of the statement, as
 `theorem _ : statement := @_root_.target` after the candidate elaborates it: a universe metavariable for each universe
 parameter of the target, unified with the statement by `isDefEq` at the default transparency, the statement first, as
@@ -2081,8 +2090,8 @@ private def elaboratorUniverses (cs : Command.State) (target : Name) (actual : T
 /-- Bind the target to the closure `closure` of the statement as `lean` binds `@target` in
 `theorem _ : statement := @_root_.target` after the candidate: at the universes Lean's elaborator finds
 (`elaboratorUniverses`), at which the kernel then checks the binding (`bindWith`). A target stated as the closure is,
-whose universes Lean's unifier is sure to bind in order (`boundInOrder`), is bound in order without asking the
-elaborator. The elaborator is
+whose universes Lean's unifier is sure to bind in order (`boundInOrder`) within its recursion limit (`withinDepth`), is
+bound in order without asking the elaborator. The elaborator is
 asked within Lean's default limits first (`precheckState`), so that a candidate that lifts its limits cannot make
 Leaner's check recurse until the stack overflows (B789): when one of those limits stops it, the kernel binds first
 (`bindTo`), and only a binding the kernel takes is decided by the elaborator in the candidate's own limits, as `lean`
@@ -2092,7 +2101,7 @@ options the candidate ended with, as `lean` checks the appended theorem (B799). 
 private def bindClosure (cs : Command.State) (checked : Environment) (target : Name) (actual : TheoremVal)
     (closure : AxiomVal) : IO (Except String (Environment × Name × Binding)) := do
   let limits := limitsOf (candidateOptions cs)
-  if defaultLimitsOrMore cs && boundInOrder cs.env actual closure then
+  if defaultLimitsOrMore cs && withinDepth cs closure.type && boundInOrder cs.env actual closure then
     return bindWith checked target closure (closure.levelParams.map mkLevelParam) limits
   match ← elaboratorUniverses cs target actual closure.type (precheck := true) with
   | .ok levels => return bindWith checked target closure levels limits
