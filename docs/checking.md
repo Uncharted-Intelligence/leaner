@@ -171,8 +171,11 @@ has a `status` (`checked`, `timeout`, `canceled`, `worker-exited`,
   `instance (priority := high) : Add Nat := ⟨fun _ _ => 3⟩`, `lean` accepts
   there a target proving `(1 : Nat) + 1 = 3`, which Leaner refuses, and
   refuses a proof of `∀ n : Nat, n + 0 = n` made before that instance, which
-  Leaner accepts. The elaborator is asked with `maxHeartbeats` and `maxRecDepth` at most Lean's
-  defaults; when one of those limits stops it, the kernel binds the target
+  Leaner accepts. The elaborator is asked at the recursion depth `lean`'s
+  elaborator has there, two levels into the appended command (three with
+  `autoImplicit` on), first with `maxHeartbeats` and `maxRecDepth` at most
+  Lean's defaults; when one of those limits stops it, the kernel binds the
+  target
   first, and the elaborator then decides with the candidate's own limits. A
   candidate that lowers a limit below Lean's default has every binding decided
   by the elaborator in that limit. The kernel checks the binding under the

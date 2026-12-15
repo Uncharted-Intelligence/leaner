@@ -2000,6 +2000,16 @@ kernel's exceptions reach the handlers that ask: a candidate's own errors are me
 private def unsettledError? (e : IO.Error) : Bool :=
   e.toString == notElaboratedAgainText
 
+/-- The recursion depth at which `lean`'s elaborator unifies `@_root_.target` with the statement in
+`theorem _ : statement := @_root_.target` appended after the candidate: two levels into the command, and one more where
+`autoImplicit` is on, under which Lean elaborates the theorem inside `withAutoBoundImplicit`. Measured with `n` nested
+`And`s before the target's universe, for `n` = 20, 100 and 200: `lean` binds from `maxRecDepth` `n + 4` on (`n + 5` with
+`autoImplicit` on), and Leaner, which unified at depth 0, bound from `n + 2` on (B800). Lean's check stops at the
+depth equal to `maxRecDepth` (`withIncRecDepth`), so below that depth `lean` stops on the way to it: the elaborator then
+starts at `maxRecDepth`, where it stops at once, and not deeper, where the check would never stop it. -/
+private def bindingRecDepth (cs : Command.State) : Nat :=
+  min (if bindsAutoImplicits cs then 3 else 2) cs.maxRecDepth
+
 /-- The command state `bindChecked`'s pre-check asks the elaborator in, and whether it lowered a limit: the candidate's,
 with `maxHeartbeats` and `maxRecDepth` at most Lean's defaults. The pre-check decides only whether a target can be
 refused before the kernel is done, so a candidate that lifts its limits must not make it run longer, or recurse deeper,
@@ -2034,6 +2044,7 @@ parameter of the target, unified with the statement by `isDefEq` at the default 
 `elabAppArgs` propagates an expected type, then the target's type first, as `ensureHasType` checks it; then every
 universe constraint that was postponed is solved, as a theorem's body ends (`processPostponedUniverseConstraints`), and
 no metavariable may be left (`lean`: "stuck at solving universe constraint", "contains universe level metavariables").
+It unifies at the recursion depth `lean` has there (`bindingRecDepth`).
 The kernel unfolds every definition, `@[irreducible]` and `seal`ed ones included: it bound `theorem t : 2 + 2 = 4` to
 `f 2 = 4` for an irreducible `f`, which `lean` refuses (B436). Unlike `lean`, Leaner tries no coercion. Decided in `cs`,
 the state the candidate ended in, with its options and attributes, as `lean` decides it there; with `precheck`, in
@@ -2044,7 +2055,8 @@ private def elaboratorUniverses (cs : Command.State) (target : Name) (actual : T
   let notBound := "target proof does not prove the expected statement"
   let input := Parser.mkInputContext "" "<statement>"
   let context : Command.Context := {
-    fileName := input.fileName, fileMap := input.fileMap, snap? := none, cancelTk? := none }
+    fileName := input.fileName, fileMap := input.fileMap, snap? := none, cancelTk? := none
+    currRecDepth := bindingRecDepth cs }
   let (cs, lowered) := if precheck then precheckState cs else (cs, false)
   let unify : TermElabM (Except String (List Level)) := do
     let levels ← actual.levelParams.mapM fun _ => Meta.mkFreshLevelMVar
