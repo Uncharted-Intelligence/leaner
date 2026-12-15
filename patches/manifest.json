@@ -11,6 +11,8 @@
     "compiler/src/kernel/closure_reduce.h",
     "compiler/src/kernel/flat_expr_map.h",
     "compiler/src/kernel/reduction_rule.h",
+    "compiler/src/library/meta_objects.h",
+    "compiler/src/library/shared_keys.h",
     "compiler/src/library/used_constants.cpp",
     "compiler/src/runtime/turbo.c",
     "compiler/src/runtime/turbo_compat.h"
@@ -121,6 +123,7 @@
     "compiler/tests/elab/sharedDefEqAdmission.lean",
     "compiler/tests/elab/sharedDefEqPair.lean",
     "compiler/tests/elab/sharedDefEqStaleCache.lean",
+    "compiler/tests/elab/sharedProblemKeys.lean",
     "compiler/tests/elab/sharedRetypedHypothesis.lean",
     "compiler/tests/elab/sharedScopeAssignments.lean",
     "compiler/tests/elab/sharedScopeGuards.lean",

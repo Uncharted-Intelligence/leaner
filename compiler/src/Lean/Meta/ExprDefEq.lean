@@ -2579,33 +2579,13 @@ after unfolding whole structure instances, are what a search over such binders r
 private def sharedDefEqSlot? (t s : Expr) : MetaM (Option SharedDefEqSlot) := do
   if t.approxDepth < 4 && s.approxDepth < 4 then return none
   let some scope ← cleanSharedScope? | return none
-  let localInsts ← getLocalInstances
-  -- One temporary application lets the traversals visit subterms shared by the
-  -- two sides once. Its children remain at the same binder depth.
-  let pair := mkApp t s
-  let seeds := localInsts.foldl (fun acc li => fvarsOf li.fvar acc) #[]
-  let some (baseSupport, baseDecls) ← sharedSupportIn? scope.env seeds | return none
-  let extra := (fvarsOf pair #[]).filter (!baseSupport.contains ·)
-  -- Most class comparisons mention only declarations already supporting the
-  -- local instances. Reuse that support independently of expression walk order.
-  let some (support, decls) ← if extra.isEmpty then pure (some (baseSupport, baseDecls))
-    else sharedSupportIn? scope.env (seeds ++ extra)
-    | return none
-  unless constantsIn scope.env pair do
-    return none
-  let fvars := support.map mkFVar
-  let abstracted := pair.abstract fvars
-  let lhs := abstracted.appFn!
-  let rhs := abstracted.appArg!
-  let (lhs, rhs) := if Expr.quickLt lhs rhs then (lhs, rhs) else (rhs, lhs)
-  let localInsts := localInsts.map fun li =>
-    (li.className, (support.findIdx? (· == li.fvar.fvarId!)).getD 0)
   let ctx ← read
+  let some problem ← mkSharedProblem t s #[] (named := true) ctx.lctx (← getMCtx) (← getEnv) scope.env | return none
   let key : SharedDefEqKey := {
-    lhs, rhs, configKey := ctx.configKey, options := ⟨← getOptions⟩,
+    problem, configKey := ctx.configKey, options := ⟨← getOptions⟩,
     inTypeClassResolution := ctx.inTypeClassResolution, univApprox := ctx.univApprox,
-    synthPendingDepth := ctx.synthPendingDepth, localInsts, decls }
-  let some shard := scope.defEqShards[(hash key).toNat % scope.defEqShards.size]? | return none
+    synthPendingDepth := ctx.synthPendingDepth }
+  let some shard := scope.defEqShards[(hash key >>> 32).toNat % scope.defEqShards.size]? | return none
   return some { shard, key }
 
 /-- The stored result, with the heartbeats of the check that settled it. -/

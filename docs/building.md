@@ -360,7 +360,7 @@ environment variable to `1`:
 | `LEANER_DISABLE_SOLVE_BY_ELIM_CACHE` | library search's `solve_by_elim` elaborating its default lemmas once for each local context, with info trees off and shared instances, as in a checked run |
 | `LEANER_DISABLE_REWRITE_MEMO`, `LEANER_DISABLE_UNFOLDABLE_MEMO`, `LEANER_DISABLE_SHARED_TERMS` | the elaborator's memo tables and shared terms |
 | `LEANER_DISABLE_BINDER_REUSE`, `LEANER_DISABLE_CLOSURES` | the kernel's reuse of binders and its reduction of closures |
-| `LEANER_DISABLE_SCOPE_VARIANTS`, `LEANER_DISABLE_GOAL_SUPPORT`, `LEANER_DISABLE_SHARED_OUTCOMES`, `LEANER_DISABLE_ANSWERS_BY_READS` | the instance answers the engine shares between requests (`lean --turbo` only) |
+| `LEANER_DISABLE_SCOPE_VARIANTS`, `LEANER_DISABLE_SHARED_OUTCOMES`, `LEANER_DISABLE_ANSWERS_BY_READS` | the instance answers the engine shares between requests (`lean --turbo` only) |
 | `LEANER_DISABLE_DIRECT_STEPS` | steps of an instance search that substitute the goal's arguments into the instance, without the unifier (`lean --turbo` only) |
 
 None of them changed a verdict on the 10,000 Mathlib proofs of

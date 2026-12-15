@@ -10,6 +10,7 @@ Released under Apache 2.0 license as described in the file LICENSE.
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <algorithm>
 #if defined(_WIN32)
 #include <process.h>
 static int leaner_getpid() { return _getpid(); }
@@ -867,8 +868,11 @@ static void release_unfoldable_memo() {
     if (get_unfoldable_memo_tlocal) current_unfoldable_memo().release();
 }
 
+namespace shared_keys { static void release_all(); }
+
 // The tables hold objects of the run that built them, and of regions that may be unloaded.
 static void release_run_tables() {
+    shared_keys::release_all();
     release_defeq_failure_memo();
     release_shared_terms();
     release_unfoldable_memo();
@@ -1297,7 +1301,11 @@ extern "C" LEAN_EXPORT uint8_t lean_turbo_any_redeclared(b_obj_arg fvars) {
     return false;
 }
 
+}
+#include "library/shared_keys.h"
+namespace lean {
 void initialize_defeq_failure_memo() {
+    shared_keys::initialize();
     char const * failure_memo = std::getenv("LEANER_DEFEQ_FAILURE_MEMO");
     g_defeq_failure_memo_enabled = failure_memo && std::strcmp(failure_memo, "1") == 0;
     g_rewrite_memo_enabled = !std::getenv("LEANER_DISABLE_REWRITE_MEMO");
@@ -1317,6 +1325,7 @@ extern "C" LEAN_EXPORT uint8_t lean_turbo_defeq_failures_release() {
     release_unfoldable_memo();
     release_env_aliases();
     release_redeclared_fvars();
+    shared_keys::release_run();
     return true;
 }
 

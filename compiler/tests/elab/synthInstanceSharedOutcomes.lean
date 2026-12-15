@@ -41,7 +41,7 @@ whole problems (S261), which no subgoal takes. -/
 def sharedOutcomes (scope : Nat) : IO Nat := do
   let some s := (← sharedSynthInstanceScopesRef.get).2.find? scope | return 0
   let ofAnswer (key : SharedSynthInstanceKey) : Bool :=
-    key.localInsts.any fun (mark, _) => mark == `_answer || mark == `_answerClassSets
+    key.mark == `_answer || key.mark == `_answerClassSets
   s.outcomeShards.foldlM (init := 0) fun n shard =>
     return (← shard.get).2.foldl (init := n) fun n key _ => if ofAnswer key then n else n + 1
 

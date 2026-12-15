@@ -164,26 +164,89 @@ structure SharedDecl where
   type : Expr
   value? : Option Expr
   kind : LocalDeclKind
-  deriving Hashable
 
-/-- Shared keys compare their expressions with `Expr.equal`, binder annotations included: `BEq Expr`
-(`Expr.eqv`) ignores them, but a search reads them. An instance-implicit binder in a local instance's type
-or in the problem makes a subgoal, where an explicit one makes a metavariable for unification to assign,
-so `Bar 3` is found under `inst : ∀ n, [Foo n] → Bar n` and not under `inst : ∀ n, Foo n → Bar n`. Keys
-equal this way still hash alike: `Expr.hash` ignores the annotations. -/
+/-- Binder annotations included, as in `SharedProblem`. -/
 instance : BEq SharedDecl where
   beq a b := a.kind == b.kind && a.type.equal b.type && match a.value?, b.value? with
     | some x, some y => x.equal y
     | none, none => true
     | _, _ => false
 
+/-- The declaration of a free variable in a shared problem (`SharedProblem`): its type, its value (as
+`LocalDecl.value?`, which hides that of a `have`) and its kind, which matters because implementation-detail lets unfold
+even when `Config.zetaDelta` is false. What it names stands for what is at the same place in another one's lists. -/
+structure SharedProblemDecl where
+  type : Expr
+  value? : Option Expr
+  /-- The free variables that the type and then the value name, in the order in which they are first met. -/
+  fvars : Array FVarId
+  /-- The universe parameters, likewise. -/
+  levels : Array Name
+  hash : UInt64
+  kind : LocalDeclKind
+
+/-- The declarations that a shared problem (`SharedProblem`) depends on. Those of a run's problems that name the same
+variables are one object. -/
+structure SharedProblemContext where
+  /-- In the order in which the problem's terms, its local instances and the declarations of those before first meet
+  them. -/
+  fvars : Array FVarId
+  /-- The declarations of `fvars`. -/
+  decls : Array SharedProblemDecl
+  /-- The universe parameters, likewise; those of the declarations only where the problem is `named`. -/
+  levels : Array Name
+  /-- The classes of the local instances. -/
+  classes : Array Name
+  /-- The places in `fvars` and `levels` of what each declaration names, and then in `fvars` of the local instances. -/
+  places : ByteArray
+  hash : UInt64
+
 /--
-A shared key: the maximum result size, the `synthPending` depth, the problem and the local instances
-with the declarations they depend on. The free variables of the problem's support are abstracted
-positionally, in the canonical order of `sharedDecls?`, so two runs over the same binders share
-whatever free variable ids their binders got; the answers are abstracted and instantiated alike.
+What a search for an instance, or a comparison without metavariables, is about: its terms, and the declarations of the
+free variables that they name, that its local instances are, and that those declarations name in turn. Free variable ids
+are only unique within a run, so two problems are equal where they agree up to the names of the free variables, which
+stand for those at the same place of the other's list, and, unless `named`, of the universe parameters.
+
+Equality includes the names and annotations of binders, as `Expr.equal` does: `BEq Expr` (`Expr.eqv`) ignores them, but
+a search reads them. An instance-implicit binder in a local instance's type or in the problem makes a subgoal, where an
+explicit one makes a metavariable for unification to assign, so `Bar 3` is found under `inst : ∀ n, [Foo n] → Bar n` and
+not under `inst : ∀ n, Foo n → Bar n`.
+
+Made and compared by `library/shared_keys.h`, in one pass over the terms each, which are kept as the run has them.
 -/
+structure SharedProblem where
+  /-- The problem, or a side of the comparison: which of them comes first does not depend on the order they are in. -/
+  lhs : Expr
+  /-- The other side; `lhs` for a problem. -/
+  rhs : Expr
+  context : SharedProblemContext
+  hash : UInt64
+  /-- Whether universe parameters stand for themselves. -/
+  named : Bool
+
+@[extern "lean_turbo_shared_problem_eq"]
+opaque SharedProblem.beq (a b : @& SharedProblem) : Bool
+
+instance : BEq SharedProblem := ⟨SharedProblem.beq⟩
+instance : Hashable SharedProblem := ⟨SharedProblem.hash⟩
+
+/-- The problem of the terms `lhs` and `rhs`, one term or the sides of a comparison, under the local instances `insts`
+in a run's contexts and its environment `env`, whose scope is for `scope`. `none` where the scope can hold nothing for
+it: the terms have a metavariable, or they or a declaration that they depend on name what the contexts do not declare, a
+metavariable without a value, a constant that `scope` does not have, or a variable that the run declared anew
+(`anyRedeclared`). A problem of thousands of variables or a very large one has none either. -/
+@[extern "lean_turbo_shared_problem"]
+opaque mkSharedProblem (lhs rhs : @& Expr) (insts : @& LocalInstances) (named : Bool) (lctx : @& LocalContext)
+    (mctx : @& MetavarContext) (env scope : @& Environment) : BaseIO (Option SharedProblem)
+
+/-- `base`, which the same run made under no local instances, under the local instances `insts`. -/
+@[extern "lean_turbo_shared_problem_under"]
+opaque SharedProblem.under (base : @& SharedProblem) (insts : @& LocalInstances) (lctx : @& LocalContext)
+    (mctx : @& MetavarContext) (env scope : @& Environment) : BaseIO (Option SharedProblem)
+
+/-- What the scope keeps an answer under: the problem with its local instances, and what else the search reads. -/
 structure SharedSynthInstanceKey where
+  problem : SharedProblem
   options : SharedCacheOptions
   /-- TC search replaces only part of `Meta.Config`; inherited reduction settings still matter. -/
   configKey : UInt64
@@ -191,17 +254,28 @@ structure SharedSynthInstanceKey where
   univApprox : Bool
   maxResultSize : Nat
   synthPendingDepth : Nat
-  type : Expr
-  /-- The class of each local instance and the position of its variable in the support. -/
-  localInsts : Array (Name × Nat)
-  decls : Array SharedDecl
-  deriving Hashable
+  /-- What is kept under the key, where that is not the answer to the whole problem. -/
+  mark : Name := .anonymous
+  /-- A hash of what tells it apart from the others of its mark, which is compared as a number: two that differ there
+  are taken for one where their hashes agree. -/
+  tag : UInt64 := 0
 
-/-- As `SharedDecl`'s: binder annotations included. -/
+/-- The hash of a key without its depth. -/
+def SharedSynthInstanceKey.hashAtAnyDepth (key : SharedSynthInstanceKey) : UInt64 :=
+  mixHash key.problem.hash <| mixHash key.configKey <| mixHash (hash key.maxResultSize) <| mixHash key.mark.hash key.tag
+
+instance : Hashable SharedSynthInstanceKey where
+  hash key := mixHash key.hashAtAnyDepth (hash key.synthPendingDepth)
+
+/-- The shard of a key among `numShards`. It does not depend on the depth, so that an answer that holds at every depth
+is found from each. The maps in the shards use the low bits of their keys' hashes. -/
+def SharedSynthInstanceKey.shard (key : SharedSynthInstanceKey) (numShards : Nat) : Nat :=
+  (key.hashAtAnyDepth >>> 32).toNat % numShards
+
 instance : BEq SharedSynthInstanceKey where
-  beq a b := a.maxResultSize == b.maxResultSize && a.synthPendingDepth == b.synthPendingDepth &&
-    a.configKey == b.configKey && a.univApprox == b.univApprox && a.options == b.options &&
-    a.localInsts == b.localInsts && a.type.equal b.type && a.decls == b.decls
+  beq a b := a.tag == b.tag && a.maxResultSize == b.maxResultSize && a.synthPendingDepth == b.synthPendingDepth &&
+    a.configKey == b.configKey && a.univApprox == b.univApprox && a.mark == b.mark && a.options == b.options &&
+    a.problem == b.problem
 
 /--
 What a run that uses a shared answer is charged, in heartbeats. A search's own steps are counted
@@ -288,28 +362,25 @@ def instantiateDeclExpr (e : Expr) : MetaM Expr := do
       some (mctx, entries.insert addr (e, inst))
   return inst
 
-/-- A shared key of a definitional equality: the two sides, with the free variables of their support
-abstracted positionally and ordered by `Expr.quickLt`, the configuration and the support's
-declarations. -/
+/-- A shared key of a definitional equality: the two sides, in either order where they differ in more than their
+variables, with the declarations that they name, and the configuration. Not the local instances: the results kept are
+those of checks that posed no instance problem, so that they read none, and the same check under others poses none
+either. -/
 structure SharedDefEqKey where
-  lhs : Expr
-  rhs : Expr
+  problem : SharedProblem
   configKey : UInt64
   options : SharedCacheOptions
   inTypeClassResolution : Bool
   univApprox : Bool
   synthPendingDepth : Nat
-  /-- Unification hints may synthesize instances absent from the compared expressions. -/
-  localInsts : Array (Name × Nat)
-  decls : Array SharedDecl
-  deriving Hashable
 
-/-- As `SharedDecl`'s: binder annotations included. -/
+instance : Hashable SharedDefEqKey where
+  hash key := mixHash key.problem.hash key.configKey
+
 instance : BEq SharedDefEqKey where
   beq a b := a.configKey == b.configKey && a.synthPendingDepth == b.synthPendingDepth &&
-    a.inTypeClassResolution == b.inTypeClassResolution && a.univApprox == b.univApprox &&
-    a.options == b.options && a.localInsts == b.localInsts && a.lhs.equal b.lhs && a.rhs.equal b.rhs &&
-    a.decls == b.decls
+    a.inTypeClassResolution == b.inTypeClassResolution && a.univApprox == b.univApprox && a.options == b.options &&
+    a.problem == b.problem
 
 /-- A scope registered with `registerSharedSynthInstanceScope`. -/
 structure SharedSynthInstanceScope where
@@ -593,8 +664,6 @@ private structure SharedSupportEntry where
   resolved : Array (LocalDecl × Expr × Option Expr) := #[]
   support : Array FVarId
   decls : Array SharedDecl
-  /-- Own the environment so the identity key cannot be recycled. -/
-  constants? : Option (Environment × Bool) := none
 
 private builtin_initialize sharedSupportRef :
     IO.Ref (Std.HashMap (Array FVarId) SharedSupportEntry) ← IO.mkRef {}
@@ -614,30 +683,21 @@ private def SharedSupportEntry.valid (entry : SharedSupportEntry)
     | _, _ => return false
   return true
 
-private def storeSharedSupport (seeds : Array FVarId) (entry : SharedSupportEntry)
-    (env? : Option Environment) : BaseIO SharedSupportEntry := do
-  let entry := match env? with
-    | none => entry
-    | some env => { entry with constants? := some (env, entry.decls.all fun d =>
-        constantsIn env d.type && d.value?.all (constantsIn env)) }
+private def storeSharedSupport (seeds : Array FVarId) (entry : SharedSupportEntry) : BaseIO SharedSupportEntry := do
   sharedSupportRef.modify fun entries =>
     let entries := if entries.size < 1024 then entries else {}
     entries.insert seeds entry
   return entry
 
-private def sharedSupportEntry? (seeds : Array FVarId) (env? : Option Environment) :
-    MetaM (Option SharedSupportEntry) := do
+private def sharedSupportEntry? (seeds : Array FVarId) : MetaM (Option SharedSupportEntry) := do
   let lctx ← getLCtx
   if let some entry := (← sharedSupportRef.get)[seeds]? then
     if ← entry.valid lctx (← getMCtx) then
       if ← anyRedeclared entry.support then return none
       let mctx ← getMCtx
-      let entry ← if entry.mctx?.any (fun old => stateAddr old != stateAddr mctx) then
-        storeSharedSupport seeds { entry with mctx? := some mctx } none
-      else pure entry
-      if env?.all (fun env => entry.constants?.any fun (old, _) => stateAddr old == stateAddr env) then
-        return some entry
-      return some (← storeSharedSupport seeds entry env?)
+      if entry.mctx?.any (fun old => stateAddr old != stateAddr mctx) then
+        return some (← storeSharedSupport seeds { entry with mctx? := some mctx })
+      return some entry
   let mut support := seeds
   let mut decls : Array SharedDecl := #[]
   let mut originals : Array LocalDecl := #[]
@@ -665,7 +725,7 @@ private def sharedSupportEntry? (seeds : Array FVarId) (env? : Option Environmen
   -- Owned originals protect identity checks. After a context change, metavariable-bearing
   -- declarations must still resolve to the saved types and values before support can be reused.
   let mctx? ← if needsMCtx then some <$> getMCtx else pure none
-  return some (← storeSharedSupport seeds { originals, mctx?, resolved, support, decls } env?)
+  return some (← storeSharedSupport seeds { originals, mctx?, resolved, support, decls })
 
 /-- The support of `seeds`: their declarations and, transitively, those of the free variables of
 their types and values, in a canonical order, with the types and values abstracted over the support;
@@ -673,16 +733,7 @@ their types and values, in a canonical order, with the types and values abstract
 a variable of the support anew (`anyRedeclared`). -/
 def sharedSupport? (seeds : Array FVarId) : MetaM (Option (Array FVarId × Array SharedDecl)) := withoutHeartbeats do
   if seeds.isEmpty then return some (#[], #[])
-  let some entry ← sharedSupportEntry? seeds none | return none
-  return some (entry.support, entry.decls)
-
-/-- As `sharedSupport?`, requiring all support constants in `env`. Membership is memoized in the
-existing support entry for the exact owned environment, after local/metavariable validation. -/
-def sharedSupportIn? (env : Environment) (seeds : Array FVarId) :
-    MetaM (Option (Array FVarId × Array SharedDecl)) := withoutHeartbeats do
-  if seeds.isEmpty then return some (#[], #[])
-  let some entry ← sharedSupportEntry? seeds (some env) | return none
-  unless entry.constants?.any (·.2) do return none
+  let some entry ← sharedSupportEntry? seeds | return none
   return some (entry.support, entry.decls)
 
 /-- Forgets what runs found beyond the answers of registered scopes: the supports of their free variables, which hold
