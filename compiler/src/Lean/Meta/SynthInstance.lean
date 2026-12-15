@@ -14,6 +14,8 @@ public import Lean.Meta.Instances
 public import Lean.Meta.AbstractMVars
 public import Lean.Meta.Check
 public import Lean.Meta.SharedScope
+-- `DiscrTree.getKeyArgs`, which `findInstances` computes a problem's keys with.
+import all Lean.Meta.DiscrTree.Main
 import Init.While
 import Lean.Util.CollectFVars
 import Lean.Util.CollectLevelParams
@@ -370,6 +372,133 @@ private def sortInstances (instances : Array InstanceEntry) : Array InstanceEntr
       return instances.mergeSort fun a b => a.priority ≤ b.priority
   return instances
 
+/-- What `getInstances` makes of the entries `result` found for a problem: sorted by priority, without those in
+`erasedInstances`. -/
+@[inline] private def mkInstances (env : Environment) (erasedInstances : PHashSet Name) (instantiateUniverses : Bool)
+    (result : Array InstanceEntry) : MetaM (Array Instance) :=
+  (sortInstances result).filterMapM fun e => match e.val with
+    | .const constName _ =>
+      if erasedInstances.contains constName then
+        return none
+      else if env.isExporting && !env.contains constName then
+        -- private instances must not leak into public scope
+        return none
+      else
+        let inst := { val := e.val, synthOrder := e.synthOrder : Instance }
+        return some (← if instantiateUniverses then instantiateInstanceUniverses inst else pure inst)
+    | _ => panic! "global instance is not a constant"
+
+private opaque InstanceWalkPointed : NonemptyType.{0}
+
+/-- A lookup of the instances that may unify with a problem, which follows what earlier ones found out about the walk of
+`DiscrTree.getUnify` over the class's part of the tree (`library/instance_walk.h`). -/
+private def InstanceWalk : Type := InstanceWalkPointed.type
+
+private instance : Nonempty InstanceWalk := InstanceWalkPointed.property
+
+namespace InstanceWalk
+
+/-- A lookup below `root`, the class's node, for the arguments `args` as `DiscrTree.getKeyArgs` gives them; `none` where
+the walk itself is to be made, as for the first problems in a tree. -/
+@[extern "lean_turbo_instance_walk_start"]
+private opaque start? (root : @& DiscrTree.Trie InstanceEntry) (args : @& Array Expr) : BaseIO (Option InstanceWalk)
+
+/-- The argument whose key the walk computes next for the first time; `none` at its end. -/
+@[extern "lean_turbo_instance_walk_next"]
+private opaque next? (walk : @& InstanceWalk) : BaseIO (Option Expr)
+
+/-- Gives that argument's key, the arguments below it, and the heartbeats that computing them took. -/
+@[extern "lean_turbo_instance_walk_read"]
+private opaque read (walk : @& InstanceWalk) (key : @& DiscrTree.Key) (below : @& Array Expr) (heartbeats : UInt64) :
+    BaseIO Unit
+
+/-- At the end: the next argument whose key the walk computes again at a cost that counts. -/
+@[extern "lean_turbo_instance_walk_costly"]
+private opaque costly? (walk : @& InstanceWalk) : BaseIO (Option Expr)
+
+/-- Computing that argument's key once more took the heartbeats counted since `start`, which the thread's are set to:
+the walk's repeats are charged that much each. -/
+@[extern "lean_turbo_instance_walk_price"]
+private opaque price (walk : @& InstanceWalk) (start : UInt64) : BaseIO Unit
+
+/-- Charges what the walk takes before it computes the next key, which failed, computed from `start` heartbeats on. -/
+@[extern "lean_turbo_instance_walk_stuck"]
+private opaque stuck (walk : @& InstanceWalk) (start : UInt64) : BaseIO Unit
+
+/-- At the end: the instances that an earlier lookup with the same keys made (`keep`), charged what the walk and making
+them cost. -/
+@[extern "lean_turbo_instance_walk_known"]
+private opaque known? (walk : @& InstanceWalk) (erased : @& PHashSet Name) : BaseIO (Option (Array Instance))
+
+/-- At the end: the entries found, in the order of `getUnify`, charged what the walk costs. -/
+@[extern "lean_turbo_instance_walk_found"]
+private opaque found (walk : @& InstanceWalk) : BaseIO (Array InstanceEntry)
+
+/-- Keeps the instances made of the entries found, which took `heartbeats`. -/
+@[extern "lean_turbo_instance_walk_keep"]
+private opaque keep (walk : @& InstanceWalk) (erased : @& PHashSet Name) (instances : @& Array Instance)
+    (heartbeats : UInt64) : BaseIO Unit
+
+/-- Computes the keys again whose repeats cost much at what the first time took, when Lean's caches may have been
+filled: the walk does it as well. -/
+private partial def priceRepeats (walk : InstanceWalk) : MetaM Unit := do
+  let some arg ← walk.costly? | return
+  let start ← IO.getNumHeartbeats
+  discard <| DiscrTree.getKeyArgs arg (isMatch := false) (root := false)
+  walk.price start.toUInt64
+  walk.priceRepeats
+
+/-- Reads the keys that the walk needs: whether it came to its end without an effect on the metavariable context, which
+the walk would compute the later keys in. -/
+private partial def follow (walk : InstanceWalk) (mctx : MetavarContext) (postponed : PersistentArray PostponedEntry) :
+    MetaM Bool := do
+  let some arg ← walk.next? | do walk.priceRepeats; return true
+  let before ← IO.getNumHeartbeats
+  let (key, below) ← try DiscrTree.getKeyArgs arg (isMatch := false) (root := false) catch ex => do
+    walk.stuck before.toUInt64
+    throw ex
+  let heartbeats := (← IO.getNumHeartbeats) - before
+  let s ← get
+  unless stateAddr s.mctx == stateAddr mctx && stateAddr s.postponed == stateAddr postponed do return false
+  walk.read key below heartbeats.toUInt64
+  walk.follow mctx postponed
+
+end InstanceWalk
+
+/-- Whether checked runs look instances up without the walk (`findInstances`); `LEANER_DISABLE_INSTANCE_WALKS=1` turns
+it off, for measurement. -/
+private builtin_initialize instanceWalksEnabled : Bool ←
+  return (← IO.getEnv "LEANER_DISABLE_INSTANCE_WALKS") != some "1"
+
+/-- `mkInstances env erased false (← index.getUnify type)`. The walk of `getUnify` computes the key of an argument again
+at every node of the tree that it reaches it at, and enters every branch below a metavariable. What it does next depends
+only on the tree and on the keys it has computed, so that a lookup that meets the keys of an earlier one finds what that
+one found. Each key is computed once, when `getUnify` first does, and the run is charged for the others what the first
+took, or a second time (`priceRepeats`), and for the walk what `getUnify` allocates. -/
+private def findInstances (index : DiscrTree InstanceEntry) (type : Expr) (env : Environment) (erased : PHashSet Name) :
+    MetaM (Array Instance) := do
+  let start ← IO.getNumHeartbeats
+  let asked ← instancesAsked
+  let { mctx, postponed, .. } ← get
+  let walk? ← withReducible do
+    let (key, args) ← DiscrTree.getKeyArgs type (isMatch := false) (root := true)
+    if key == .star || (index.root.find? .star).isSome then return none
+    let some root := index.root.find? key | return none
+    let some walk ← InstanceWalk.start? root args | return none
+    return if ← walk.follow mctx postponed then some walk else none
+  let some walk := walk? | do
+    modify fun s => { s with mctx, postponed }
+    -- The walk computes the keys read so far again. It finds an instance that one of them asked for in Lean's cache, so
+    -- that the search for it is counted here.
+    if asked == (← instancesAsked) then IO.setNumHeartbeats start
+    return ← mkInstances env erased false (← index.getUnify type)
+  if let some instances ← walk.known? erased then return instances
+  let entries ← walk.found
+  let before ← IO.getNumHeartbeats
+  let instances ← mkInstances env erased false entries
+  walk.keep erased instances ((← IO.getNumHeartbeats) - before).toUInt64
+  return instances
+
 /-- The class of `type` and the global and local instances that may unify with it. -/
 private def getInstancesWithClass (type : Expr) (instantiateUniverses : Bool) : MetaM (Name × Array Instance) := do
   -- We must retrieve `localInstances` before we use `forallTelescopeReducing` because it will update the set of local instances
@@ -380,21 +509,17 @@ private def getInstancesWithClass (type : Expr) (instantiateUniverses : Bool) : 
     | none   => throwError "type class instance expected{indentExpr type}"
     | some className =>
       let globalInstances ← getGlobalInstancesIndex
-      let result ← globalInstances.getUnify type
-      let result := sortInstances result
       let erasedInstances ← getErasedInstances
       let env ← getEnv
-      let mut result ← result.filterMapM fun e => match e.val with
-        | .const constName _ =>
-          if erasedInstances.contains constName then
-            return none
-          else if env.isExporting && !env.contains constName then
-            -- private instances must not leak into public scope
-            return none
-          else
-            let inst := { val := e.val, synthOrder := e.synthOrder : Instance }
-            return some (← if instantiateUniverses then instantiateInstanceUniverses inst else pure inst)
-        | _ => panic! "global instance is not a constant"
+      let ctx ← readThe Core.Context
+      -- Only checked runs: plain `lean`, and the elaboration that decides near a limit, make the walk. So do runs that
+      -- print the candidates or count unfoldings, and those whose visible constants decide which instances they see.
+      let mut result ←
+        if instanceWalksEnabled && !instantiateUniverses && ctx.options.natNeZero Options.sharedScopeName &&
+            !env.isExporting && !ctx.options.hasTrace && !(← isDiagnosticsEnabled) then
+          findInstances globalInstances type env erasedInstances
+        else
+          mkInstances env erasedInstances instantiateUniverses (← globalInstances.getUnify type)
       for linst in localInstances do
         if linst.className == className then
           let synthOrder ← forallTelescopeReducing (← inferType linst.fvar) fun xs _ => do

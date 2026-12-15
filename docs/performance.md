@@ -185,7 +185,11 @@ instance problem that is stuck exactly as at its last attempt is skipped, and
 charged what that attempt cost, as Lean attempts it again. Most steps of a search
 only bind the variables of an instance (`[CommRing R] : Ring R`) to the goal's
 arguments: a checked run substitutes the arguments, without the unifier, and
-charges about what Lean's step costs. The unifier's memos
+charges about what Lean's step costs. The instances that may unify with a goal
+are looked up without Lean's walk over their index, which computes the keys of
+the goal's arguments again at each place that it reaches: what the walk finds
+depends only on those keys, so a checked run computes each one once, keeps what
+was found for them, and charges what the walk costs. The unifier's memos
 start empty for each candidate. Lean's caches can hold what was found in a
 state they are not keyed by, such as the type of a hypothesis that
 `delta … at h` changed in place, which Lean reads until it empties them, so a

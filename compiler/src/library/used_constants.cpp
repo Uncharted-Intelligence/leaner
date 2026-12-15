@@ -804,7 +804,8 @@ extern "C" lean_obj_res lean_turbo_note_memo_charge(uint64_t at, uint64_t amount
    recorded charges overflow makes the checker elaborate the candidate again (`runtime/turbo.c`); a count past half a
    limit is not noted for it (`lean_turbo_note_memo_charge`): the memos are emptied after every check, so the charge is
    what this check took the first time it took the step, which that elaboration, without the shared scope that these
-   memos need, takes again, as `lean` does. */
+   memos need, takes again, as `lean` does. (`instance_walk.h` keeps its steps, and charges by what this lookup's keys
+   took.) */
 static void charge_remembered(uint64_t work) {
     if (work == 0) return;
     uint64_t before = get_num_heartbeats();
@@ -869,10 +870,12 @@ static void release_unfoldable_memo() {
 }
 
 namespace shared_keys { static void release_all(); }
+namespace instance_walk { static void release_run(); }
 
 // The tables hold objects of the run that built them, and of regions that may be unloaded.
 static void release_run_tables() {
     shared_keys::release_all();
+    instance_walk::release_run();
     release_defeq_failure_memo();
     release_shared_terms();
     release_unfoldable_memo();
@@ -1303,6 +1306,7 @@ extern "C" LEAN_EXPORT uint8_t lean_turbo_any_redeclared(b_obj_arg fvars) {
 
 }
 #include "library/shared_keys.h"
+#include "library/instance_walk.h"
 namespace lean {
 void initialize_defeq_failure_memo() {
     shared_keys::initialize();

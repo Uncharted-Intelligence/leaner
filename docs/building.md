@@ -362,6 +362,7 @@ environment variable to `1`:
 | `LEANER_DISABLE_BINDER_REUSE`, `LEANER_DISABLE_CLOSURES` | the kernel's reuse of binders and its reduction of closures |
 | `LEANER_DISABLE_SCOPE_VARIANTS`, `LEANER_DISABLE_SHARED_OUTCOMES`, `LEANER_DISABLE_ANSWERS_BY_READS` | the instance answers the engine shares between requests (`lean --turbo` only) |
 | `LEANER_DISABLE_DIRECT_STEPS` | steps of an instance search that substitute the goal's arguments into the instance, without the unifier (`lean --turbo` only) |
+| `LEANER_DISABLE_INSTANCE_WALKS` | finding the instances that may unify with a goal by the keys of its arguments, without Lean's walk over the index (`lean --turbo` only) |
 
 None of them changed a verdict on the 10,000 Mathlib proofs of
 `benchmark/mathlib-10000.jsonl.gz` at Lean's default limits, and turning one off

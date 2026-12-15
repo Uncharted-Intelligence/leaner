@@ -1552,10 +1552,10 @@ index aff0cf2..e41fc97 100644
    visit e := do
      match_expr e with
 diff --git a/src/Lean/Meta/SynthInstance.lean b/src/Lean/Meta/SynthInstance.lean
-index 6a03f99..6a57882 100644
+index 6a03f99..f4f5260 100644
 --- a/src/Lean/Meta/SynthInstance.lean
 +++ b/src/Lean/Meta/SynthInstance.lean
-@@ -4,15 +4,23 @@ Released under Apache 2.0 license as described in the file LICENSE.
+@@ -4,15 +4,25 @@ Released under Apache 2.0 license as described in the file LICENSE.
  Authors: Daniel Selsam, Leonardo de Moura
  
  Type class instance synthesizer using tabled resolution.
@@ -1569,6 +1569,8 @@ index 6a03f99..6a57882 100644
  public import Lean.Meta.AbstractMVars
  public import Lean.Meta.Check
 +public import Lean.Meta.SharedScope
++-- `DiscrTree.getKeyArgs`, which `findInstances` computes a problem's keys with.
++import all Lean.Meta.DiscrTree.Main
  import Init.While
  import Lean.Util.CollectFVars
 +import Lean.Util.CollectLevelParams
@@ -1579,7 +1581,7 @@ index 6a03f99..6a57882 100644
  
  public section
  namespace Lean.Meta
-@@ -27,6 +35,12 @@ register_builtin_option synthInstance.maxSize : Nat := {
+@@ -27,6 +37,12 @@ register_builtin_option synthInstance.maxSize : Nat := {
    descr := "maximum number of instances used to construct a solution in the type class instance synthesis procedure"
  }
  
@@ -1592,7 +1594,7 @@ index 6a03f99..6a57882 100644
  register_builtin_option backward.synthInstance.canonInstances : Bool := {
    defValue := true
    descr := "use optimization that relies on 'morally canonical' instances during type class resolution"
-@@ -191,6 +205,148 @@ structure State where
+@@ -191,6 +207,148 @@ structure State where
  
  abbrev SynthM := ReaderT Context $ StateRefT State MetaM
  
@@ -1741,7 +1743,7 @@ index 6a03f99..6a57882 100644
  def checkSystem : SynthM Unit := do
    Core.checkInterrupted
    Core.checkMaxHeartbeatsCore "typeclass" `synthInstance.maxHeartbeats (← read).maxHeartbeats
-@@ -198,8 +354,24 @@ def checkSystem : SynthM Unit := do
+@@ -198,8 +356,151 @@ def checkSystem : SynthM Unit := do
  instance : Inhabited (SynthM α) where
    default := fun _ _ => default
  
@@ -1763,40 +1765,174 @@ index 6a03f99..6a57882 100644
 +      return instances.mergeSort fun a b => a.priority ≤ b.priority
 +  return instances
 +
++/-- What `getInstances` makes of the entries `result` found for a problem: sorted by priority, without those in
++`erasedInstances`. -/
++@[inline] private def mkInstances (env : Environment) (erasedInstances : PHashSet Name) (instantiateUniverses : Bool)
++    (result : Array InstanceEntry) : MetaM (Array Instance) :=
++  (sortInstances result).filterMapM fun e => match e.val with
++    | .const constName _ =>
++      if erasedInstances.contains constName then
++        return none
++      else if env.isExporting && !env.contains constName then
++        -- private instances must not leak into public scope
++        return none
++      else
++        let inst := { val := e.val, synthOrder := e.synthOrder : Instance }
++        return some (← if instantiateUniverses then instantiateInstanceUniverses inst else pure inst)
++    | _ => panic! "global instance is not a constant"
++
++private opaque InstanceWalkPointed : NonemptyType.{0}
++
++/-- A lookup of the instances that may unify with a problem, which follows what earlier ones found out about the walk of
++`DiscrTree.getUnify` over the class's part of the tree (`library/instance_walk.h`). -/
++private def InstanceWalk : Type := InstanceWalkPointed.type
++
++private instance : Nonempty InstanceWalk := InstanceWalkPointed.property
++
++namespace InstanceWalk
++
++/-- A lookup below `root`, the class's node, for the arguments `args` as `DiscrTree.getKeyArgs` gives them; `none` where
++the walk itself is to be made, as for the first problems in a tree. -/
++@[extern "lean_turbo_instance_walk_start"]
++private opaque start? (root : @& DiscrTree.Trie InstanceEntry) (args : @& Array Expr) : BaseIO (Option InstanceWalk)
++
++/-- The argument whose key the walk computes next for the first time; `none` at its end. -/
++@[extern "lean_turbo_instance_walk_next"]
++private opaque next? (walk : @& InstanceWalk) : BaseIO (Option Expr)
++
++/-- Gives that argument's key, the arguments below it, and the heartbeats that computing them took. -/
++@[extern "lean_turbo_instance_walk_read"]
++private opaque read (walk : @& InstanceWalk) (key : @& DiscrTree.Key) (below : @& Array Expr) (heartbeats : UInt64) :
++    BaseIO Unit
++
++/-- At the end: the next argument whose key the walk computes again at a cost that counts. -/
++@[extern "lean_turbo_instance_walk_costly"]
++private opaque costly? (walk : @& InstanceWalk) : BaseIO (Option Expr)
++
++/-- Computing that argument's key once more took the heartbeats counted since `start`, which the thread's are set to:
++the walk's repeats are charged that much each. -/
++@[extern "lean_turbo_instance_walk_price"]
++private opaque price (walk : @& InstanceWalk) (start : UInt64) : BaseIO Unit
++
++/-- Charges what the walk takes before it computes the next key, which failed, computed from `start` heartbeats on. -/
++@[extern "lean_turbo_instance_walk_stuck"]
++private opaque stuck (walk : @& InstanceWalk) (start : UInt64) : BaseIO Unit
++
++/-- At the end: the instances that an earlier lookup with the same keys made (`keep`), charged what the walk and making
++them cost. -/
++@[extern "lean_turbo_instance_walk_known"]
++private opaque known? (walk : @& InstanceWalk) (erased : @& PHashSet Name) : BaseIO (Option (Array Instance))
++
++/-- At the end: the entries found, in the order of `getUnify`, charged what the walk costs. -/
++@[extern "lean_turbo_instance_walk_found"]
++private opaque found (walk : @& InstanceWalk) : BaseIO (Array InstanceEntry)
++
++/-- Keeps the instances made of the entries found, which took `heartbeats`. -/
++@[extern "lean_turbo_instance_walk_keep"]
++private opaque keep (walk : @& InstanceWalk) (erased : @& PHashSet Name) (instances : @& Array Instance)
++    (heartbeats : UInt64) : BaseIO Unit
++
++/-- Computes the keys again whose repeats cost much at what the first time took, when Lean's caches may have been
++filled: the walk does it as well. -/
++private partial def priceRepeats (walk : InstanceWalk) : MetaM Unit := do
++  let some arg ← walk.costly? | return
++  let start ← IO.getNumHeartbeats
++  discard <| DiscrTree.getKeyArgs arg (isMatch := false) (root := false)
++  walk.price start.toUInt64
++  walk.priceRepeats
++
++/-- Reads the keys that the walk needs: whether it came to its end without an effect on the metavariable context, which
++the walk would compute the later keys in. -/
++private partial def follow (walk : InstanceWalk) (mctx : MetavarContext) (postponed : PersistentArray PostponedEntry) :
++    MetaM Bool := do
++  let some arg ← walk.next? | do walk.priceRepeats; return true
++  let before ← IO.getNumHeartbeats
++  let (key, below) ← try DiscrTree.getKeyArgs arg (isMatch := false) (root := false) catch ex => do
++    walk.stuck before.toUInt64
++    throw ex
++  let heartbeats := (← IO.getNumHeartbeats) - before
++  let s ← get
++  unless stateAddr s.mctx == stateAddr mctx && stateAddr s.postponed == stateAddr postponed do return false
++  walk.read key below heartbeats.toUInt64
++  walk.follow mctx postponed
++
++end InstanceWalk
++
++/-- Whether checked runs look instances up without the walk (`findInstances`); `LEANER_DISABLE_INSTANCE_WALKS=1` turns
++it off, for measurement. -/
++private builtin_initialize instanceWalksEnabled : Bool ←
++  return (← IO.getEnv "LEANER_DISABLE_INSTANCE_WALKS") != some "1"
++
++/-- `mkInstances env erased false (← index.getUnify type)`. The walk of `getUnify` computes the key of an argument again
++at every node of the tree that it reaches it at, and enters every branch below a metavariable. What it does next depends
++only on the tree and on the keys it has computed, so that a lookup that meets the keys of an earlier one finds what that
++one found. Each key is computed once, when `getUnify` first does, and the run is charged for the others what the first
++took, or a second time (`priceRepeats`), and for the walk what `getUnify` allocates. -/
++private def findInstances (index : DiscrTree InstanceEntry) (type : Expr) (env : Environment) (erased : PHashSet Name) :
++    MetaM (Array Instance) := do
++  let start ← IO.getNumHeartbeats
++  let asked ← instancesAsked
++  let { mctx, postponed, .. } ← get
++  let walk? ← withReducible do
++    let (key, args) ← DiscrTree.getKeyArgs type (isMatch := false) (root := true)
++    if key == .star || (index.root.find? .star).isSome then return none
++    let some root := index.root.find? key | return none
++    let some walk ← InstanceWalk.start? root args | return none
++    return if ← walk.follow mctx postponed then some walk else none
++  let some walk := walk? | do
++    modify fun s => { s with mctx, postponed }
++    -- The walk computes the keys read so far again. It finds an instance that one of them asked for in Lean's cache, so
++    -- that the search for it is counted here.
++    if asked == (← instancesAsked) then IO.setNumHeartbeats start
++    return ← mkInstances env erased false (← index.getUnify type)
++  if let some instances ← walk.known? erased then return instances
++  let entries ← walk.found
++  let before ← IO.getNumHeartbeats
++  let instances ← mkInstances env erased false entries
++  walk.keep erased instances ((← IO.getNumHeartbeats) - before).toUInt64
++  return instances
++
 +/-- The class of `type` and the global and local instances that may unify with it. -/
 +private def getInstancesWithClass (type : Expr) (instantiateUniverses : Bool) : MetaM (Name × Array Instance) := do
    -- We must retrieve `localInstances` before we use `forallTelescopeReducing` because it will update the set of local instances
    let localInstances ← getLocalInstances
    forallTelescopeReducing type fun _ type => do
-@@ -209,23 +381,19 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
+@@ -208,25 +509,17 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
+     | none   => throwError "type class instance expected{indentExpr type}"
      | some className =>
        let globalInstances ← getGlobalInstancesIndex
-       let result ← globalInstances.getUnify type
+-      let result ← globalInstances.getUnify type
 -      -- Using insertion sort because it is stable and the array `result` should be mostly sorted.
 -      -- Most instances have default priority.
 -      let result := result.insertionSort fun e₁ e₂ => e₁.priority < e₂.priority
-+      let result := sortInstances result
        let erasedInstances ← getErasedInstances
        let env ← getEnv
-       let mut result ← result.filterMapM fun e => match e.val with
+-      let mut result ← result.filterMapM fun e => match e.val with
 -        | .const constName us =>
-+        | .const constName _ =>
-           if erasedInstances.contains constName then
-             return none
-           else if env.isExporting && !env.contains constName then
-             -- private instances must not leak into public scope
-             return none
-           else
+-          if erasedInstances.contains constName then
+-            return none
+-          else if env.isExporting && !env.contains constName then
+-            -- private instances must not leak into public scope
+-            return none
+-          else
 -            return some {
 -              val := e.val.updateConst! (← us.mapM (fun _ => mkFreshLevelMVar))
 -              synthOrder := e.synthOrder
 -            }
-+            let inst := { val := e.val, synthOrder := e.synthOrder : Instance }
-+            return some (← if instantiateUniverses then instantiateInstanceUniverses inst else pure inst)
-         | _ => panic! "global instance is not a constant"
+-        | _ => panic! "global instance is not a constant"
++      let ctx ← readThe Core.Context
++      -- Only checked runs: plain `lean`, and the elaboration that decides near a limit, make the walk. So do runs that
++      -- print the candidates or count unfoldings, and those whose visible constants decide which instances they see.
++      let mut result ←
++        if instanceWalksEnabled && !instantiateUniverses && ctx.options.natNeZero Options.sharedScopeName &&
++            !env.isExporting && !ctx.options.hasTrace && !(← isDiagnosticsEnabled) then
++          findInstances globalInstances type env erasedInstances
++        else
++          mkInstances env erasedInstances instantiateUniverses (← globalInstances.getUnify type)
        for linst in localInstances do
          if linst.className == className then
-@@ -238,37 +406,237 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
+           let synthOrder ← forallTelescopeReducing (← inferType linst.fvar) fun xs _ => do
+@@ -238,37 +531,237 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
              return order
            result := result.push { val := linst.fvar, synthOrder }
        trace[Meta.synthInstance.instances] result.map (·.val)
@@ -2045,7 +2181,7 @@ index 6a03f99..6a57882 100644
  def findEntry? (key : Expr) : SynthM (Option TableEntry) := do
    return (← get).tableEntries[key]?
  
-@@ -422,6 +790,259 @@ def tryResolve (mvar : Expr) (inst : Instance) : MetaM (Option (MetavarContext 
+@@ -422,6 +915,259 @@ def tryResolve (mvar : Expr) (inst : Instance) : MetaM (Option (MetavarContext 
        return some ((← getMCtx), subgoals)
      return none
  
@@ -2305,7 +2441,7 @@ index 6a03f99..6a57882 100644
  /--
    Assign a precomputed answer to `mvar`.
    If it succeeds, the result is a new updated metavariable context and a new list of subgoals. -/
-@@ -460,7 +1081,7 @@ private def mkAnswer (cNode : ConsumerNode) : MetaM Answer :=
+@@ -460,7 +1206,7 @@ private def mkAnswer (cNode : ConsumerNode) : MetaM Answer :=
      trace[Meta.synthInstance.newAnswer] "size: {cNode.size}, val: {val}"
      let result ← abstractMVars val -- assignable metavariables become parameters
      let resultType ← inferType result.expr
@@ -2314,7 +2450,7 @@ index 6a03f99..6a57882 100644
  
  /--
    Create a new answer after `cNode` resolved all subgoals.
-@@ -468,7 +1089,10 @@ private def mkAnswer (cNode : ConsumerNode) : MetaM Answer :=
+@@ -468,7 +1214,10 @@ private def mkAnswer (cNode : ConsumerNode) : MetaM Answer :=
    And then, store it in the tabled entries map, and wakeup waiters. -/
  def addAnswer (cNode : ConsumerNode) : SynthM Unit := do
    withMCtx cNode.mctx do
@@ -2326,7 +2462,7 @@ index 6a03f99..6a57882 100644
      trace[Meta.synthInstance.answer] "{crossEmoji} {← instantiateMVars (← inferType cNode.mvar)}{Format.line}(size: {cNode.size} ≥ {(← read).maxResultSize})"
    else
      withTraceNode `Meta.synthInstance.answer
-@@ -534,8 +1158,12 @@ private def removeUnusedArguments? (mctx : MetavarContext) (mvar : Expr) : MetaM
+@@ -534,8 +1283,12 @@ private def removeUnusedArguments? (mctx : MetavarContext) (mvar : Expr) : MetaM
            trace[Meta.synthInstance.unusedArgs] "{mvarType}\nhas unused arguments, reduced type{indentExpr mvarType'}\nTransformer{indentExpr transformer}"
            return some (mvarType', transformer)
  
@@ -2341,7 +2477,7 @@ index 6a03f99..6a57882 100644
    /- Filter out subgoals that have already been assigned when solving typing constraints.
      This may happen when a local instance type depends on other local instances.
      For example, in Mathlib, we have
-@@ -561,7 +1189,7 @@ def consume (cNode : ConsumerNode) : SynthM Unit := do
+@@ -561,7 +1314,7 @@ def consume (cNode : ConsumerNode) : SynthM Unit := do
       | none       =>
         -- Remove unused arguments and try again, see comment at `removeUnusedArguments?`
         match (← removeUnusedArguments? cNode.mctx mvar) with
@@ -2350,7 +2486,7 @@ index 6a03f99..6a57882 100644
         | some (mvarType', transformer) =>
           let key' ← withMCtx cNode.mctx <| mkTableKey mvarType'
           match (← findEntry? key') with
-@@ -569,20 +1197,36 @@ def consume (cNode : ConsumerNode) : SynthM Unit := do
+@@ -569,20 +1322,36 @@ def consume (cNode : ConsumerNode) : SynthM Unit := do
             let (mctx', mvar') ← withMCtx cNode.mctx do
               let mvar' ← mkFreshExprMVar mvarType'
               return (← getMCtx, mvar')
@@ -2393,7 +2529,7 @@ index 6a03f99..6a57882 100644
  
  def getTop : SynthM GeneratorNode :=
    return (← get).generatorStack.back!
-@@ -590,8 +1234,7 @@ def getTop : SynthM GeneratorNode :=
+@@ -590,8 +1359,7 @@ def getTop : SynthM GeneratorNode :=
  @[inline] def modifyTop (f : GeneratorNode → GeneratorNode) : SynthM Unit :=
    modify fun s => { s with generatorStack := s.generatorStack.modify (s.generatorStack.size - 1) f }
  
@@ -2403,7 +2539,7 @@ index 6a03f99..6a57882 100644
    let gNode ← getTop
    if gNode.currInstanceIdx == 0  then
      modify fun s => { s with generatorStack := s.generatorStack.pop }
-@@ -620,23 +1263,39 @@ def generate : SynthM Unit := do
+@@ -620,23 +1388,39 @@ def generate : SynthM Unit := do
              modify fun s => { s with generatorStack := s.generatorStack.pop }
              return
      discard do withMCtx mctx do
@@ -2448,13 +2584,14 @@ index 6a03f99..6a57882 100644
    let (cNode, answer) ← getNextToResume
    match cNode.subgoals with
    | []         => panic! "resume found no remaining subgoals"
-@@ -651,45 +1310,610 @@ def resume : SynthM Unit := do
+@@ -651,45 +1435,610 @@ def resume : SynthM Unit := do
          (fun _ => withMCtx cNode.mctx do
            return m!"propagating {← instantiateMVars answer.resultType} to subgoal {← instantiateMVars subgoal} of {← instantiateMVars goal}") do
        trace[Meta.synthInstance.resume] "size: {cNode.size + answer.size}"
 -      consume { key := cNode.key, mvar := cNode.mvar, subgoals := rest, mctx, size := cNode.size + answer.size }
 +      consumeCore { key := cNode.key, mvar := cNode.mvar, subgoals := rest, mctx, size := consumedSize cNode.size answer.size }
-+
+ 
+-def step : SynthM Bool := do
 +/--
 +  Given `(cNode, answer)` on the top of the resume stack, continue execution by using `answer` to solve the
 +  next subgoal. -/
@@ -2570,8 +2707,7 @@ index 6a03f99..6a57882 100644
 +        let ⟨generation, openSearches, logged⟩ := log
 +        m.insert tid ⟨generation, openSearches, logged ++ events⟩
 +    | none => m
- 
--def step : SynthM Bool := do
++
 +/-!
 +The loggers below make their entry themselves, after checking that a search is open on the thread: a caller runs them
 +without heartbeats (`withoutHeartbeatsIO`), and passes them only what it holds already, so that a checked run allocates
@@ -3077,7 +3213,7 @@ index 6a03f99..6a57882 100644
  
  end SynthInstance
  
-@@ -925,11 +2149,17 @@ private def applyAbstractResult? (type : Expr) (abstResult? : Option AbstractMVa
+@@ -925,11 +2274,17 @@ private def applyAbstractResult? (type : Expr) (abstResult? : Option AbstractMVa
    check result
    return some result
  
@@ -3096,7 +3232,7 @@ index 6a03f99..6a57882 100644
    let some abstResult := abstResult? | return none
    if abstResult.numMVars == 0 && abstResult.paramNames.isEmpty then
      /-
-@@ -937,29 +2167,1218 @@ private def applyCachedAbstractResult? (type : Expr) (abstResult? : Option Abstr
+@@ -937,29 +2292,1218 @@ private def applyCachedAbstractResult? (type : Expr) (abstResult? : Option Abstr
      the `check` at `applyAbstractResult?`.
      This is an optimization.
      -/
@@ -4331,7 +4467,7 @@ index 6a03f99..6a57882 100644
    let opts ← getOptions
    let maxResultSize := maxResultSize?.getD (synthInstance.maxSize.get opts)
    withTraceNode `Meta.synthInstance
-@@ -971,15 +3390,110 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
+@@ -971,15 +3515,110 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
      let type ← instantiateMVars type
      let { type, cacheKeyType, kind } ← preprocess type
      let cacheKey := { localInsts, type := cacheKeyType, synthPendingDepth := (← read).synthPendingDepth }
@@ -4444,7 +4580,7 @@ index 6a03f99..6a57882 100644
          match kind with
          | .noMVars =>
            /-
-@@ -1001,14 +3515,64 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
+@@ -1001,14 +3640,64 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
            **Note**: We should remove `preprocessOutParam` from the following line as soon as
            Mathlib refactors `OrderDual`.
            -/
@@ -4512,7 +4648,7 @@ index 6a03f99..6a57882 100644
  def synthInstance? (type : Expr) (maxResultSize? : Option Nat := none) : MetaM (Option Expr) := do profileitM Exception "typeclass inference" (← getOptions) (decl := type.getAppFn.constName?.getD .anonymous) do
    synthInstanceCore? type maxResultSize?
  
-@@ -1035,6 +3599,7 @@ def synthInstance (type : Expr) (maxResultSize? : Option Nat := none) : MetaM Ex
+@@ -1035,6 +3724,7 @@ def synthInstance (type : Expr) (maxResultSize? : Option Nat := none) : MetaM Ex
  set_option compiler.ignoreBorrowAnnotation true in
  @[export lean_synth_pending]
  private def synthPendingImp (mvarId : MVarId) : MetaM Bool := withIncRecDepth <| mvarId.withContext do
@@ -4520,7 +4656,7 @@ index 6a03f99..6a57882 100644
    let mvarDecl ← mvarId.getDecl
    match mvarDecl.kind with
    | .syntheticOpaque => return false
-@@ -1079,5 +3644,6 @@ builtin_initialize
+@@ -1079,5 +3769,6 @@ builtin_initialize
    registerTraceClass `Meta.synthInstance.unusedArgs
    registerTraceClass `Meta.synthInstance.newAnswer
    registerTraceClass `Meta.synthInstance.cache
