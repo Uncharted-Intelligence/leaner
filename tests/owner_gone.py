@@ -117,6 +117,32 @@ class OwnerGone(unittest.TestCase):
                 time.sleep(0.1)
             self.assertEqual(running(worker), [])
 
+    def test_a_run_does_not_wait_for_children_it_did_not_fork(self):
+        # A shell can run `lean` in the place of a process that has children: for an output with two targets (`lean
+        # --turbo … > FILE | tail`), zsh leaves `lean` the child that copies it, which ends only once `lean` has closed
+        # its output. A run waited at its end for every child: for ever, or for the 10 s it waits for a worker (B814).
+        shell = 'sleep 100 < /dev/null > /dev/null 2>&1 & echo $! > "$0"; exec "$@"'
+        row = json.dumps(dict(id="a", cmd="theorem t : True := trivial", target="t", statement="True")) + "\n"
+        for mode in ("pool", "fork"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory(prefix="leaner-owner-") as scratch:
+                left = Path(scratch) / "left"
+                run = subprocess.Popen(["/bin/sh", "-c", shell, str(left), LEAN, "-j2", "--turbo", "--mode", mode,
+                                        "--jobs", "2", "--scratch", scratch, "--imports", "Lean"], env=ENV, text=True,
+                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                self.addCleanup(run.kill)
+                run.stdin.write(row)
+                run.stdin.close()
+                self.assertTrue(json.loads(run.stdout.readline())["ok"])
+                start = time.monotonic()
+                child = int(left.read_text())
+                self.addCleanup(lambda child: [os.kill(pid, signal.SIGKILL) for pid in running([child])], child)
+                self.assertEqual(run.wait(timeout=60), 0)
+                self.assertLess(time.monotonic() - start, 5)
+                self.assertNotIn("still running", run.stderr.read())
+                self.assertEqual(running([child]), [child])
+                run.stdout.close()
+                run.stderr.close()
+
     def test_a_spare_forked_on_demand_ends_with_its_pool(self):
         dies = "theorem t : True := by\n  run_tac (IO.Process.exit 3 : IO Unit)"
         with tempfile.TemporaryDirectory(prefix="leaner-owner-") as scratch:

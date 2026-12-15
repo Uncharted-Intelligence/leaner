@@ -58,6 +58,10 @@ this process has run tasks, with none still running; see
 /-- Non-blocking reap. High 32 bits are `0` when no child has exited. -/
 @[extern "lean_turbo_try_wait_any"] opaque tryWaitAny : IO UInt64
 
+/-- Whether a process that this one forked (`forkProcess`), or one that they forked, is still there; asked by a process
+that forks no more. `tryWaitAny` also sees the children this process had before it was `lean` (B814). -/
+@[extern "lean_turbo_forks_left"] opaque forksLeft : IO Bool
+
 /-- Wait for the child `pid` alone: `0` while it runs (only without `block`), else `1` in the high 32 bits over its
 wait status. A wait for any child takes whichever ended first, which can be one the caller did not fork (B543). -/
 @[extern "lean_turbo_wait_pid"] opaque waitPid (pid : UInt32) (block : Bool) : IO UInt64

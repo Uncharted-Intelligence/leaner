@@ -805,8 +805,13 @@ writer closes stays blocked, though nothing writes to the FIFO any more (a model
 once in 5,000 closes on a loaded Mac, and a `leaner check` waited on such a worker for 17 minutes). So once a
 second while it waits, the pool ends each request FIFO of its scratch directory again (`kickFifo`), which wakes
 such a worker and leaves every other as it is. A worker still running after `limitMs`, for example one waiting
-for a program a candidate started, ends with the pool (`endWith`). -/
-private def waitWorkers (scratch : String) (limitMs : Nat := 10000) : IO Bool := do
+for a program a candidate started, ends with the pool (`endWith`).
+
+`hadChildren`: this process had children when it started, which are not the pool's. A shell can run `lean` in the
+place of a process that has some: for an output with two targets (`lean --turbo … > FILE | tail`), zsh leaves it the
+child that copies the output, which ends only once `lean` has closed it. The pool waited for that child as for a
+worker: for ever at first, then for `limitMs` (B814). Now it waits for the processes it forked, and those they forked. -/
+private def waitWorkers (scratch : String) (hadChildren : Bool) (limitMs : Nat := 10000) : IO Bool := do
   let start ← IO.monoMsNow
   let mut kicked := start
   let mut pause : UInt32 := 1
@@ -817,6 +822,8 @@ private def waitWorkers (scratch : String) (limitMs : Nat := 10000) : IO Bool :=
     if pid != 0 then
       pause := 1
       continue
+    if hadChildren then
+      unless ← forksLeft do return true
     let now ← IO.monoMsNow
     if now - start ≥ limitMs then
       IO.eprintln s!"[leaner] WARNING: a worker was still running {now - start} ms after the batch; the pool ends without it"
@@ -2594,11 +2601,12 @@ def main (args : List String) : IO UInt32 := do
       let scratch ← if cfg0.scratch.isEmpty then toString <$> IO.FS.createTempDir else privateDirIn cfg0.scratch
       ownScratchDir scratch
       let cfg := { cfg0 with scratch, ownScratch := true }
+      let hadChildren := ((← tryWaitAny) >>> 32).toUInt32 != 0xFFFFFFFF
       -- Forked workers leave through `exitNow`, so only this process removes it.
       try runBatch cfg
       finally
         let tWait ← IO.monoMsNow
-        if ← waitWorkers cfg.scratch then
+        if ← waitWorkers cfg.scratch hadChildren then
           IO.eprintln s!"[leaner] workers exited {(← IO.monoMsNow) - tWait} ms after the batch"
         try IO.FS.removeDirAll cfg.scratch catch _ => pure ()
       if ← exhaustedRef.get then

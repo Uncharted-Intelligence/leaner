@@ -15,6 +15,7 @@ LEAN_EXPORT lean_obj_res lean_turbo_own_dir(b_lean_obj_arg dir, lean_obj_arg w) 
 LEAN_EXPORT lean_obj_res lean_turbo_wait_any(lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
 LEAN_EXPORT lean_obj_res lean_turbo_try_wait_any(lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
 LEAN_EXPORT lean_obj_res lean_turbo_kick_fifo(b_lean_obj_arg path, lean_obj_arg w) { (void)path; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
+LEAN_EXPORT lean_obj_res lean_turbo_forks_left(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_exit_now(uint32_t code, lean_obj_arg w) { exit((int)code); }
 LEAN_EXPORT lean_obj_res lean_turbo_end_process_with_thread(uint8_t on, lean_obj_arg w) { (void)on; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_reap_orphans(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
@@ -90,6 +91,7 @@ LEAN_EXPORT uint8_t lean_turbo_is_single_threaded(void) { return 0; }
 #include <lean/lean.h>
 #include "runtime/turbo_compat.h"
 #include <unistd.h>
+#include <poll.h>
 #include <sys/wait.h>
 #include <sys/resource.h>
 #include <sys/time.h>
@@ -239,8 +241,18 @@ static void lean_turbo_forked(void) {
 LEAN_EXPORT int lean_uv_event_loop_before_fork(void);
 LEAN_EXPORT void lean_uv_event_loop_after_fork(int in_child, int held);
 
+/* A pipe nothing is written to, made at this process's first fork: each process it forks holds the write end, and so
+   does each one they fork in turn, until it ends or runs another program. */
+static int g_turbo_forks[2] = {-1, -1};
+static bool g_turbo_has_forked = false;
+
 /* fork(2) for a child that goes on running Lean code. */
 static pid_t lean_turbo_fork_lean(void) {
+  if (!g_turbo_has_forked && pipe(g_turbo_forks) == 0) {
+    fcntl(g_turbo_forks[0], F_SETFD, FD_CLOEXEC);
+    fcntl(g_turbo_forks[1], F_SETFD, FD_CLOEXEC);
+  }
+  g_turbo_has_forked = true;
   (void)pthread_once(&g_turbo_thread_end_once, lean_turbo_thread_end_key);
   int held = lean_uv_event_loop_before_fork();
   pid_t p = fork();
@@ -871,6 +883,20 @@ LEAN_EXPORT lean_obj_res lean_turbo_try_wait_any(lean_obj_arg w) {
   pid_t p = waitpid(-1, &status, WNOHANG);
   uint64_t r = ((uint64_t)(uint32_t)(int32_t)p << 32) | (uint32_t)status;
   return lean_io_result_mk_ok(lean_box_uint64(r));
+}
+
+/* Whether a process that this one forked, or one that they forked, is still there. A wait for any child also sees the
+   children this process had before it was `lean`. For a process that forks no more: it gives up its own write end. */
+LEAN_EXPORT lean_obj_res lean_turbo_forks_left(lean_obj_arg w) {
+  (void)w;
+  bool left = g_turbo_has_forked;
+  if (left && g_turbo_forks[0] >= 0) {
+    struct pollfd end = {.fd = g_turbo_forks[0], .events = POLLIN};
+    if (g_turbo_forks[1] >= 0) close(g_turbo_forks[1]);
+    g_turbo_forks[1] = -1;
+    left = poll(&end, 1, 0) != 1;  /* ready once no write end is open: nobody writes */
+  }
+  return lean_io_result_mk_ok(lean_box(left));
 }
 
 /* End the FIFO at `path` once more: open it for writing without blocking, and close it. Its reader, if it has no
