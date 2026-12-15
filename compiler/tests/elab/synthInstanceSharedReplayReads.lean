@@ -92,15 +92,16 @@ def expect (what : String) (scope : Nat) (insts : Array Name) (found shared : Bo
   expect "none in the cache" scope #[``Unrelated, ``Bar] true true
   unregisterSharedSynthInstanceScope scope
 
--- The run that takes the answer is charged what a search of its own costs, give or take what the worker's caches save.
+-- The run that takes the answer is charged what the search that left it cost, which is what one of its own costs, give
+-- or take what differs when a search is made twice, as caches and hash tables fill up otherwise: up to 150 heartbeats
+-- here.
 #eval show CoreM Unit from do
   let scope ← registerSharedSynthInstanceScope (← getEnv)
-  let own ← solve scope #[``Unrelated, ``Bar]
-  unregisterSharedSynthInstanceScope scope
-  let scope ← registerSharedSynthInstanceScope (← getEnv)
-  discard <| solve scope #[``Bar]
+  let search ← solve scope #[``Bar]
   let run ← solve scope #[``Unrelated, ``Bar]
   unregisterSharedSynthInstanceScope scope
-  unless !own.shared && run.shared do throwError "the shared answer was not taken"
-  unless run.heartbeats ≤ own.heartbeats + 64 && own.heartbeats ≤ run.heartbeats + 64 do
-    throwError "heartbeats: {own.heartbeats} for a search, {run.heartbeats} for the shared answer"
+  let own ← solve 0 #[``Unrelated, ``Bar]
+  unless !search.shared && run.shared do throwError "the shared answer was not taken"
+  for other in [search, own] do
+    unless run.heartbeats ≤ other.heartbeats + 256 && other.heartbeats ≤ run.heartbeats + 256 do
+      throwError "heartbeats: {other.heartbeats} for a search, {run.heartbeats} for the shared answer"
