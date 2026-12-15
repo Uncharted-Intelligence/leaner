@@ -1,5 +1,5 @@
 diff --git a/src/Lean/Meta/WHNF.lean b/src/Lean/Meta/WHNF.lean
-index f31a765..5f87eff 100644
+index f31a765..f703f76 100644
 --- a/src/Lean/Meta/WHNF.lean
 +++ b/src/Lean/Meta/WHNF.lean
 @@ -2,6 +2,7 @@
@@ -20,7 +20,18 @@ index f31a765..5f87eff 100644
              | some fAuxInfo@(.defnInfo _) =>
                -- We use `preserveMData := true` to make sure the smart unfolding annotation are not erased in an over-application.
                deltaBetaDefinition fAuxInfo fLvls e.getAppRevArgs (preserveMData := true) (fun _ => pure none) fun e₁ => do
-@@ -1096,29 +1098,110 @@ def reduceNat? (e : Expr) : MetaM (Option Expr) :=
+@@ -1042,7 +1044,9 @@ def reduceBinNatOp (f : Nat → Nat → Nat) (a b : Expr) : MetaM (Option Expr)
+ def reducePow (a b : Expr) : MetaM (Option Expr) :=
+   withNatValue a fun a =>
+   withNatValue b fun b => OptionT.run do
+-  guard (← checkExponent b)
++  unless ← checkExponent b do
++    noteRefusedPower
++    failure
+   trace[Meta.isDefEq.whnf.reduceBinOp] "{a} ^ {b}"
+   return mkRawNatLit <| a ^ b
+ 
+@@ -1096,29 +1100,110 @@ def reduceNat? (e : Expr) : MetaM (Option Expr) :=
  private def cache (useCache : Bool) (e r : Expr) : MetaM Expr := do
    if useCache then
      let key ← mkExprConfigCacheKey e

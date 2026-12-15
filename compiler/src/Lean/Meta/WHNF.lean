@@ -1000,7 +1000,9 @@ def reduceBinNatOp (f : Nat → Nat → Nat) (a b : Expr) : MetaM (Option Expr) 
 def reducePow (a b : Expr) : MetaM (Option Expr) :=
   withNatValue a fun a =>
   withNatValue b fun b => OptionT.run do
-  guard (← checkExponent b)
+  unless ← checkExponent b do
+    noteRefusedPower
+    failure
   trace[Meta.isDefEq.whnf.reduceBinOp] "{a} ^ {b}"
   return mkRawNatLit <| a ^ b
 

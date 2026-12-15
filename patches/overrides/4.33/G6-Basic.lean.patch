@@ -1,5 +1,5 @@
 diff --git a/src/Lean/Meta/Basic.lean b/src/Lean/Meta/Basic.lean
-index b974385..bfe95ff 100644
+index b974385..5a2665f 100644
 --- a/src/Lean/Meta/Basic.lean
 +++ b/src/Lean/Meta/Basic.lean
 @@ -2,6 +2,7 @@
@@ -22,7 +22,7 @@ index b974385..bfe95ff 100644
  /-- Restore backtrackable parts of the state. -/
  def SavedState.restore (b : SavedState) : MetaM Unit := do
    b.core.restore
-@@ -680,6 +686,195 @@ def mkInfoCacheKey (expr : Expr) (nargs? : Option Nat) : MetaM InfoCacheKey :=
+@@ -680,6 +686,202 @@ def mkInfoCacheKey (expr : Expr) (nargs? : Option Nat) : MetaM InfoCacheKey :=
  @[inline] def resetSynthInstanceCache : MetaM Unit :=
    modifyCache fun c => {c with synthInstance := {}}
  
@@ -173,6 +173,13 @@ index b974385..bfe95ff 100644
 +def instancesAsked : BaseIO Nat := do
 +  return (← instanceProblemsPosedRef.get) + (← SynthInstance.synthPendingCountRef.get)
 +
++/-- Right after `checkExponent` refused a power, of which it logs a warning, at most one in a log. A tactic that
++backtracks takes the warning back, but Lean's caches keep what was reduced and compared, and who finds that there logs
++nothing. So the refusal counts as a problem posed: nothing that may have found it there is shared or remembered (B813).
++Costs no heartbeats. -/
++def noteRefusedPower : BaseIO Unit :=
++  instanceProblemsPosedRef.modify (· + 1)
++
 +/-- `noteCacheAsked` of Meta's caches `cache`, under the options `opts`. -/
 +@[noinline] def noteCacheAskedIn (opts : Options) (cache : Cache) (map : UInt8) : BaseIO Unit := do
 +  if (← cacheWatched) || opts.keepsCacheMemos then cacheWritten cache map 0
@@ -218,7 +225,7 @@ index b974385..bfe95ff 100644
  @[inline] def modifyDiag (f : Diagnostics → Diagnostics) : MetaM Unit := do
    if (← isDiagnosticsEnabled) then
      modify fun { mctx, cache, zetaDeltaFVarIds, postponed, diag } => { mctx, cache, zetaDeltaFVarIds, postponed, diag := f diag }
-@@ -1952,7 +2147,44 @@ def withLocalInstancesImp (decls : List LocalDecl) (k : MetaM α) : MetaM α :=
+@@ -1952,7 +2154,44 @@ def withLocalInstancesImp (decls : List LocalDecl) (k : MetaM α) : MetaM α :=
  def withLocalInstances (decls : List LocalDecl) : n α → n α :=
    mapMetaM <| withLocalInstancesImp decls
  
@@ -263,7 +270,7 @@ index b974385..bfe95ff 100644
    let ctx ← read
    let lctx := decls.foldl (fun (lctx : LocalContext) decl => lctx.addDecl decl) ctx.lctx
    withReader (fun ctx => { ctx with lctx := lctx }) do
-@@ -1984,10 +2216,11 @@ Removes `fvarId` from the local context, and replaces occurrences of it with `e`
+@@ -1984,10 +2223,11 @@ Removes `fvarId` from the local context, and replaces occurrences of it with `e`
  It is the responsibility of the caller to ensure that `e` is well-typed in the context
  of any occurrence of `fvarId`.
  -/
@@ -278,7 +285,7 @@ index b974385..bfe95ff 100644
  
  /--
  `withNewMCtxDepth k` executes `k` with a higher metavariable context depth,
-@@ -2139,27 +2372,35 @@ def setInlineAttribute (declName : Name) (kind := Compiler.InlineAttributeKind.i
+@@ -2139,27 +2379,35 @@ def setInlineAttribute (declName : Name) (kind := Compiler.InlineAttributeKind.i
    | .ok env    => setEnv env
    | .error msg => throwError msg
  
@@ -330,7 +337,7 @@ index b974385..bfe95ff 100644
  
  /-- Given `e` of the form `fun (a_1 : A_1) ... (a_n : A_n) => t[a_1, ..., a_n]` and `p_1 : A_1, ... p_n : A_n`, return `t[p_1, ..., p_n]`.
     It uses `whnf` to reduce `e` if it is not a lambda -/
-@@ -2248,7 +2489,7 @@ def ppExprWithInfos (e : Expr) : MetaM FormatWithInfos := do
+@@ -2248,7 +2496,7 @@ def ppExprWithInfos (e : Expr) : MetaM FormatWithInfos := do
  /-- Pretty-print the given expression. -/
  def ppExpr (e : Expr) : MetaM Format := (·.fmt) <$> ppExprWithInfos e
  
@@ -339,7 +346,7 @@ index b974385..bfe95ff 100644
    let s ← saveState
    try x catch _ => s.restore; y ()
  
-@@ -2436,7 +2677,7 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
+@@ -2436,7 +2684,7 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
    are not sure whether `x` really succeeded or not.
  -/
  @[specialize] def checkpointDefEq (x : MetaM Bool) (mayPostpone : Bool := true) : MetaM Bool := do
@@ -348,7 +355,7 @@ index b974385..bfe95ff 100644
    /-
      It is not safe to use the `isDefEq` cache between different `isDefEq` calls.
      Reason: different configuration settings, and result depends on the state of the `MetavarContext`
-@@ -2470,9 +2711,134 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
+@@ -2470,9 +2718,134 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
  def isLevelDefEq (u v : Level) : MetaM Bool :=
    checkpointDefEq (mayPostpone := true) <| Meta.isLevelDefEqAux u v
  
@@ -486,7 +493,7 @@ index b974385..bfe95ff 100644
      /-
      The following `resetDefEqPermCaches` is a workaround. Without it the test suite fails, and we probably cannot compile complex libraries such as Mathlib.
      TODO: investigate why we need this reset.
-@@ -2494,6 +2860,29 @@ def isExprDefEq (t s : Expr) : MetaM Bool :=
+@@ -2494,6 +2867,29 @@ def isExprDefEq (t s : Expr) : MetaM Bool :=
      -/
      resetDefEqPermCaches
      checkpointDefEq (mayPostpone := true) <| Meta.isExprDefEqAux t s

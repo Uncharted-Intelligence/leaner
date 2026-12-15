@@ -863,6 +863,13 @@ refused below a depth. Allocates nothing. -/
 def instancesAsked : BaseIO Nat := do
   return (← instanceProblemsPosedRef.get) + (← SynthInstance.synthPendingCountRef.get)
 
+/-- Right after `checkExponent` refused a power, of which it logs a warning, at most one in a log. A tactic that
+backtracks takes the warning back, but Lean's caches keep what was reduced and compared, and who finds that there logs
+nothing. So the refusal counts as a problem posed: nothing that may have found it there is shared or remembered (B813).
+Costs no heartbeats. -/
+def noteRefusedPower : BaseIO Unit :=
+  instanceProblemsPosedRef.modify (· + 1)
+
 /-- `noteCacheAsked` of Meta's caches `cache`, under the options `opts`. -/
 @[noinline] def noteCacheAskedIn (opts : Options) (cache : Cache) (map : UInt8) : BaseIO Unit := do
   if (← cacheWatched) || opts.keepsCacheMemos then cacheWritten cache map 0

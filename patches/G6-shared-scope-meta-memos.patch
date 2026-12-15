@@ -192,7 +192,7 @@ index 25d2835..ef6ad5f 100644
    Returns the application `constName xs`.
    It tries to fill the implicit arguments before the last element in `xs`.
 diff --git a/src/Lean/Meta/Basic.lean b/src/Lean/Meta/Basic.lean
-index 1791b62..f4647ef 100644
+index 1791b62..a7ca014 100644
 --- a/src/Lean/Meta/Basic.lean
 +++ b/src/Lean/Meta/Basic.lean
 @@ -2,6 +2,7 @@
@@ -215,7 +215,7 @@ index 1791b62..f4647ef 100644
  /-- Restore backtrackable parts of the state. -/
  def SavedState.restore (b : SavedState) : MetaM Unit := do
    b.core.restore
-@@ -710,6 +716,195 @@ def mkInfoCacheKey (expr : Expr) (nargs? : Option Nat) : MetaM InfoCacheKey :=
+@@ -710,6 +716,202 @@ def mkInfoCacheKey (expr : Expr) (nargs? : Option Nat) : MetaM InfoCacheKey :=
  @[inline] def resetSynthInstanceCache : MetaM Unit :=
    modifyCache fun c => {c with synthInstance := {}}
  
@@ -366,6 +366,13 @@ index 1791b62..f4647ef 100644
 +def instancesAsked : BaseIO Nat := do
 +  return (← instanceProblemsPosedRef.get) + (← SynthInstance.synthPendingCountRef.get)
 +
++/-- Right after `checkExponent` refused a power, of which it logs a warning, at most one in a log. A tactic that
++backtracks takes the warning back, but Lean's caches keep what was reduced and compared, and who finds that there logs
++nothing. So the refusal counts as a problem posed: nothing that may have found it there is shared or remembered (B813).
++Costs no heartbeats. -/
++def noteRefusedPower : BaseIO Unit :=
++  instanceProblemsPosedRef.modify (· + 1)
++
 +/-- `noteCacheAsked` of Meta's caches `cache`, under the options `opts`. -/
 +@[noinline] def noteCacheAskedIn (opts : Options) (cache : Cache) (map : UInt8) : BaseIO Unit := do
 +  if (← cacheWatched) || opts.keepsCacheMemos then cacheWritten cache map 0
@@ -411,7 +418,7 @@ index 1791b62..f4647ef 100644
  @[inline] def modifyDiag (f : Diagnostics → Diagnostics) : MetaM Unit := do
    if (← isDiagnosticsEnabled) then
      modify fun { mctx, cache, zetaDeltaFVarIds, postponed, diag } => { mctx, cache, zetaDeltaFVarIds, postponed, diag := f diag }
-@@ -1986,7 +2181,44 @@ def withLocalInstancesImp (decls : List LocalDecl) (k : MetaM α) : MetaM α :=
+@@ -1986,7 +2188,44 @@ def withLocalInstancesImp (decls : List LocalDecl) (k : MetaM α) : MetaM α :=
  def withLocalInstances (decls : List LocalDecl) : n α → n α :=
    mapMetaM <| withLocalInstancesImp decls
  
@@ -456,7 +463,7 @@ index 1791b62..f4647ef 100644
    let ctx ← read
    let lctx := decls.foldl (fun (lctx : LocalContext) decl => lctx.addDecl decl) ctx.lctx
    withReader (fun ctx => { ctx with lctx := lctx }) do
-@@ -2018,10 +2250,11 @@ Removes `fvarId` from the local context, and replaces occurrences of it with `e`
+@@ -2018,10 +2257,11 @@ Removes `fvarId` from the local context, and replaces occurrences of it with `e`
  It is the responsibility of the caller to ensure that `e` is well-typed in the context
  of any occurrence of `fvarId`.
  -/
@@ -471,7 +478,7 @@ index 1791b62..f4647ef 100644
  
  /--
  `withNewMCtxDepth k` executes `k` with a higher metavariable context depth,
-@@ -2173,27 +2406,35 @@ def setInlineAttribute (declName : Name) (kind := Compiler.InlineAttributeKind.i
+@@ -2173,27 +2413,35 @@ def setInlineAttribute (declName : Name) (kind := Compiler.InlineAttributeKind.i
    | .ok env    => setEnv env
    | .error msg => throwError msg
  
@@ -523,7 +530,7 @@ index 1791b62..f4647ef 100644
  
  /-- Given `e` of the form `fun (a_1 : A_1) ... (a_n : A_n) => t[a_1, ..., a_n]` and `p_1 : A_1, ... p_n : A_n`, return `t[p_1, ..., p_n]`.
     It uses `whnf` to reduce `e` if it is not a lambda -/
-@@ -2282,7 +2523,7 @@ def ppExprWithInfos (e : Expr) : MetaM FormatWithInfos := do
+@@ -2282,7 +2530,7 @@ def ppExprWithInfos (e : Expr) : MetaM FormatWithInfos := do
  /-- Pretty-print the given expression. -/
  def ppExpr (e : Expr) : MetaM Format := (·.fmt) <$> ppExprWithInfos e
  
@@ -532,7 +539,7 @@ index 1791b62..f4647ef 100644
    let s ← saveState
    try x catch _ => s.restore; y ()
  
-@@ -2470,7 +2711,7 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
+@@ -2470,7 +2718,7 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
    are not sure whether `x` really succeeded or not.
  -/
  @[specialize] def checkpointDefEq (x : MetaM Bool) (mayPostpone : Bool := true) : MetaM Bool := do
@@ -541,7 +548,7 @@ index 1791b62..f4647ef 100644
    /-
      It is not safe to use the `isDefEq` cache between different `isDefEq` calls.
      Reason: different configuration settings, and result depends on the state of the `MetavarContext`
-@@ -2504,9 +2745,134 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
+@@ -2504,9 +2752,134 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
  def isLevelDefEq (u v : Level) : MetaM Bool :=
    checkpointDefEq (mayPostpone := true) <| Meta.isLevelDefEqAux u v
  
@@ -679,7 +686,7 @@ index 1791b62..f4647ef 100644
      /-
      The following `resetDefEqPermCaches` is a workaround. Without it the test suite fails, and we probably cannot compile complex libraries such as Mathlib.
      TODO: investigate why we need this reset.
-@@ -2528,6 +2894,29 @@ def isExprDefEq (t s : Expr) : MetaM Bool :=
+@@ -2528,6 +2901,29 @@ def isExprDefEq (t s : Expr) : MetaM Bool :=
      -/
      resetDefEqPermCaches
      checkpointDefEq (mayPostpone := true) <| Meta.isExprDefEqAux t s
@@ -1529,6 +1536,21 @@ index 0e3d57a..bd58968 100644
        return type
  
  /--
+diff --git a/src/Lean/Meta/Offset.lean b/src/Lean/Meta/Offset.lean
+index aff0cf2..e41fc97 100644
+--- a/src/Lean/Meta/Offset.lean
++++ b/src/Lean/Meta/Offset.lean
+@@ -36,7 +36,9 @@ partial def evalNat (e : Expr) : OptionT MetaM Nat := do
+ where
+   evalPow (b n : Expr) : OptionT MetaM Nat := do
+     let n ← evalNat n
+-    guard (← checkExponent n)
++    unless ← checkExponent n do
++      noteRefusedPower
++      failure
+     return (← evalNat b) ^ n
+   visit e := do
+     match_expr e with
 diff --git a/src/Lean/Meta/SynthInstance.lean b/src/Lean/Meta/SynthInstance.lean
 index 6a03f99..6a57882 100644
 --- a/src/Lean/Meta/SynthInstance.lean
@@ -4730,7 +4752,7 @@ index 8512275..ad26d67 100644
    let contextual := (← getConfig).contextual
    (← getLCtx).findDeclRevM? fun localDecl => do
 diff --git a/src/Lean/Meta/WHNF.lean b/src/Lean/Meta/WHNF.lean
-index a395af2..0817d47 100644
+index a395af2..b847c83 100644
 --- a/src/Lean/Meta/WHNF.lean
 +++ b/src/Lean/Meta/WHNF.lean
 @@ -2,6 +2,7 @@
@@ -4751,7 +4773,18 @@ index a395af2..0817d47 100644
              | some fAuxInfo@(.defnInfo _) =>
                -- We use `preserveMData := true` to make sure the smart unfolding annotation are not erased in an over-application.
                deltaBetaDefinition fAuxInfo fLvls e.getAppRevArgs (preserveMData := true) (fun _ => pure none) fun e₁ => do
-@@ -1052,26 +1054,107 @@ def reduceNat? (e : Expr) : MetaM (Option Expr) :=
+@@ -998,7 +1000,9 @@ def reduceBinNatOp (f : Nat → Nat → Nat) (a b : Expr) : MetaM (Option Expr)
+ def reducePow (a b : Expr) : MetaM (Option Expr) :=
+   withNatValue a fun a =>
+   withNatValue b fun b => OptionT.run do
+-  guard (← checkExponent b)
++  unless ← checkExponent b do
++    noteRefusedPower
++    failure
+   trace[Meta.isDefEq.whnf.reduceBinOp] "{a} ^ {b}"
+   return mkRawNatLit <| a ^ b
+ 
+@@ -1052,26 +1056,107 @@ def reduceNat? (e : Expr) : MetaM (Option Expr) :=
  private def cache (useCache : Bool) (e r : Expr) : MetaM Expr := do
    if useCache then
      let key ← mkExprConfigCacheKey e
