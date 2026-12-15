@@ -147,7 +147,12 @@ has a `status` (`checked`, `timeout`, `canceled`, `worker-exited`,
   no recursion limit, only the stack bounding its depth;
 - the target's type is the trusted statement, up to definitional equality and
   the naming of universe parameters, as `lean` checks
-  `theorem _ : statement := @target` after the candidate. Under a header with
+  `theorem _ : statement := @_root_.target` after the candidate. `_root_`
+  names the declaration `target` itself, or the candidate's `private` one of
+  that name, whatever namespace the candidate opens or leaves open: a candidate
+  that ends inside `namespace X` declares `X.target`, which is not the target,
+  and one that declares both `target` and `X.target` has `target` checked.
+  Under a header with
   `variable`s, the statement is closed over the variables it uses, as Lean
   closes a theorem stated there. Lean's elaborator unifies the target's type,
   with a universe metavariable for each of its universe parameters, with the
@@ -160,7 +165,8 @@ has a `status` (`checked`, `timeout`, `canceled`, `worker-exited`,
   elaborated in the header's context, before the candidate: the options,
   instances and notation that the candidate declares, at its top level too, do
   not apply to it, nor to the header's variables elaborated with it. Appended
-  after the candidate, `theorem _ : statement := @target` is elaborated with
+  after the candidate, `theorem _ : statement := @_root_.target` is
+  elaborated with
   them, so a candidate can steer that check: after
   `instance (priority := high) : Add Nat := ⟨fun _ _ => 3⟩`, `lean` accepts
   there a target proving `(1 : Nat) + 1 = 3`, which Leaner refuses, and

@@ -1429,9 +1429,9 @@ private def addsAxiom (base env : Environment) : Bool := Id.run do
     if ci matches .axiomInfo _ && !base.constants.contains n then return true
   return false
 
-/-- The target as Lean resolves its name in the candidate's text: the name as written or, for a target declared
-`private`, the name under the text's private prefix (`private theorem t` adds `_private.….t`, which `t` names in
-the same file). -/
+/-- The target as Lean resolves `_root_.target` in the candidate's text (`resolveExact`): the name as written or, for a
+target declared `private`, the name under the text's private prefix (`private theorem t` adds `_private.….t`, which `t`
+names in the same file). A namespace the candidate opens or leaves open does not change it (B802). -/
 def boundTarget (env : Environment) (target : Name) : Name :=
   if env.contains target then target else
     let p := mkPrivateName env target
@@ -2021,8 +2021,8 @@ private def defaultLimitsOrMore (cs : Command.State) : Bool :=
   (hb == 0 || hb ≥ maxHeartbeats.defValue) && cs.maxRecDepth ≥ maxRecDepth.defValue
 
 /-- The universes `lean` binds `@target` at for the closure `type` of the statement, as
-`theorem _ : statement := @target` after the candidate elaborates it: a universe metavariable for each universe parameter
-of the target, unified with the statement by `isDefEq` at the default transparency, the statement first, as
+`theorem _ : statement := @_root_.target` after the candidate elaborates it: a universe metavariable for each universe
+parameter of the target, unified with the statement by `isDefEq` at the default transparency, the statement first, as
 `elabAppArgs` propagates an expected type, then the target's type first, as `ensureHasType` checks it; then every
 universe constraint that was postponed is solved, as a theorem's body ends (`processPostponedUniverseConstraints`), and
 no metavariable may be left (`lean`: "stuck at solving universe constraint", "contains universe level metavariables").
@@ -2059,9 +2059,10 @@ private def elaboratorUniverses (cs : Command.State) (target : Name) (actual : T
   return result
 
 /-- Bind the target to the closure `closure` of the statement as `lean` binds `@target` in
-`theorem _ : statement := @target` after the candidate: at the universes Lean's elaborator finds (`elaboratorUniverses`),
-at which the kernel then checks the binding (`bindWith`). A target stated as the closure is, whose universes Lean's
-unifier is sure to bind in order (`boundInOrder`), is bound in order without asking the elaborator. The elaborator is
+`theorem _ : statement := @_root_.target` after the candidate: at the universes Lean's elaborator finds
+(`elaboratorUniverses`), at which the kernel then checks the binding (`bindWith`). A target stated as the closure is,
+whose universes Lean's unifier is sure to bind in order (`boundInOrder`), is bound in order without asking the
+elaborator. The elaborator is
 asked within Lean's default limits first (`precheckState`), so that a candidate that lifts its limits cannot make
 Leaner's check recurse until the stack overflows (B789): when one of those limits stops it, the kernel binds first, with
 no limit (`bindTo`), and only a binding the kernel takes is decided by the elaborator in the candidate's own limits, as

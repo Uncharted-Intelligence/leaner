@@ -1058,6 +1058,19 @@ class SpeedFeatures(unittest.TestCase):
             self.assertTrue(got[0]["ok"], got)
             self.assertEqual(len(list(statements.iterdir())), 1)
 
+    def test_the_target_is_named_in_full_whatever_namespace_the_candidate_leaves_open(self):
+        # Leaner binds the declaration `target` itself, or the candidate's private one of that name, as
+        # `theorem _ : statement := @_root_.target` after the candidate does, which is how the negative corpus's stock
+        # check states it. The docs said `@target`, which inside a `namespace X` the candidate leaves open names
+        # `X.target` (B802): there `lean` refuses `root`, whose `X.proof` proves `1 = 1`, and accepts `inside`.
+        rows = [request("root", "theorem proof : True := trivial\nnamespace X\ntheorem proof : 1 = 1 := rfl"),
+                request("inside", "namespace X\ntheorem proof : True := trivial"),
+                dict(request("full", "namespace X\ntheorem proof : True := trivial"), target="X.proof")]
+        for mode in ("pool", "inline", "fork"):
+            got = {r["id"]: (r["ok"], r["errors"]) for r in batch(rows, "--mode", mode)}
+            self.assertEqual(got, {"root": (True, []), "full": (True, []),
+                                   "inside": (False, ["target is not among the declarations added"])}, mode)
+
     def test_a_target_is_bound_as_lean_elaborates_the_binding(self):
         # The kernel alone bound the target to the statement, and it unfolds every definition, `@[irreducible]` and
         # `seal`ed ones included: `theorem proof : 2 + 2 = 4` passed for `f 2 = 4` with `f` irreducible, which `lean`
