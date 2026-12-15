@@ -366,7 +366,8 @@
         "src/runtime/mpz.h",
         "src/runtime/object.cpp",
         "src/runtime/object.h",
-        "src/runtime/sharecommon.cpp"
+        "src/runtime/sharecommon.cpp",
+        "src/runtime/thread.cpp"
       ],
       "overrides": [
         {

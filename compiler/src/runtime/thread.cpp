@@ -14,6 +14,7 @@ Author: Leonardo de Moura
 #include <pthread.h>
 #endif
 #include <lean/config.h>
+#include "runtime/stackinfo.h"
 #include "runtime/thread.h"
 #include "runtime/interrupt.h"
 #include "runtime/exception.h"
@@ -189,7 +190,13 @@ LEAN_EXPORT void run_with_thread_stack(std::function<void()> const & fn) {
         fn();
     } else {
         // Start new thread to use given/default stack size
-        lthread t(fn);
+        lthread t([&]() {
+            // Leaner: the stack is measured from its top, as a task's thread measures its own. The first `check_stack`
+            // would take the place where it is called for the top, and whoever asks above it how much is left
+            // (`get_available_stack_size`) would be told that nothing is (B816).
+            save_stack_info(false);
+            fn();
+        });
         t.join();
     }
 }
