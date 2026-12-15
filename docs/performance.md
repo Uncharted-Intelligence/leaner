@@ -182,7 +182,10 @@ reach the limit, by a bound that holds for any search, keeps nothing for later
 searches but its answer, and one that used failures of earlier searches, which
 skips the subproblems their searches posed, is made again without them. An
 instance problem that is stuck exactly as at its last attempt is skipped, and
-charged what that attempt cost, as Lean attempts it again. The unifier's memos
+charged what that attempt cost, as Lean attempts it again. Most steps of a search
+only bind the variables of an instance (`[CommRing R] : Ring R`) to the goal's
+arguments: a checked run substitutes the arguments, without the unifier, and
+charges about what Lean's step costs. The unifier's memos
 start empty for each candidate. Lean's caches can hold what was found in a
 state they are not keyed by, such as the type of a hypothesis that
 `delta … at h` changed in place, which Lean reads until it empties them, so a

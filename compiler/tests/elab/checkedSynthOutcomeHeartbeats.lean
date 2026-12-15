@@ -81,19 +81,24 @@ def plainAndChecked (inScope : Bool) (setup x : MetaM Unit) : MetaM (Array Nat �
 def clearInstanceCache : MetaM Unit :=
   modifyCache fun c => { c with synthInstance := {} }
 
+/-- The parameters of the instances below have the type `Ty`, which unfolds to the type of `Nat`: a checked search, which
+takes a step that only binds variables without the unifier and charges about what Lean's costs (S269), leaves these steps
+to Lean, so that they cost the same in both runs. -/
+abbrev Ty := Type
+
 /-- No instances: a subgoal of this class has no candidates. -/
 class NoInst (α : Type) : Prop
 
 /-- Its only instance needs a `NoInst`: a search for it fails, with a subgoal. -/
 class NeedsNoInst (α : Type) : Prop
 
-instance needsNoInst [NoInst α] : NeedsNoInst α := ⟨⟩
+instance needsNoInst {α : Ty} [NoInst α] : NeedsNoInst α := ⟨⟩
 
 /-- Two instances that need the same subgoal `NeedsNoInst ?α`, with `?α := α`. -/
 class Twice (α : Type) : Prop
 
-instance twice₁ [NeedsNoInst α] : Twice α := ⟨⟩
-instance twice₂ [NeedsNoInst α] : Twice α := ⟨⟩
+instance twice₁ {α : Ty} [NeedsNoInst α] : Twice α := ⟨⟩
+instance twice₂ {α : Ty} [NeedsNoInst α] : Twice α := ⟨⟩
 
 /-- Needs `NeedsNoInst Nat` as such, a subgoal made of no metavariable, unlike `Twice Nat`'s `NeedsNoInst ?α`. -/
 class NeedsWrap (α : Type) : Prop

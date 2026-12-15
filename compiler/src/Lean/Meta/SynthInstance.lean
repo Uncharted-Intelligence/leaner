@@ -18,6 +18,7 @@ import Init.While
 import Lean.Util.CollectFVars
 import Lean.Util.CollectLevelParams
 import Lean.Meta.CollectMVars
+import Lean.Meta.FunInfo
 import Lean.ReducibilityAttrs
 import Lean.Class
 
@@ -787,6 +788,259 @@ def tryResolve (mvar : Expr) (inst : Instance) : MetaM (Option (MetavarContext �
       return some ((← getMCtx), subgoals)
     return none
 
+/-!
+### Steps that only bind variables
+
+Most instances a search tries say that a class follows from another for any type: `MulZeroClass.toZero`, of type
+`∀ {M₀ : Type u} [MulZeroClass M₀], Zero M₀`. To try one on a goal without metavariables, `Zero R`, `tryResolve` makes
+a metavariable for every universe level and parameter, has the unifier assign the goal's arguments to them, which only
+checks that the types agree, and leaves the assigned metavariables for the rest of the search to instantiate.
+`tryDirect?` substitutes the goal's arguments instead, and makes metavariables for the subgoals alone (S269).
+
+It applies to an instance `c.{vs} : ∀ xs, C.{ws} ys` (`mkDirectInstance?`) where
+* `C` is an inductive type, so that neither the goal nor the instance's conclusion unfolds to anything else;
+* `ys` are distinct variables among `xs`, and every parameter is either one of them or searched for (`synthOrder`), so
+  that the unifier has `y := a` to solve for each argument `a` of the goal, and nothing else;
+* the type of each `y` names only parameters that the unifier has solved for before it, as the unifier checks the type
+  of `a` against it: those whose arguments come earlier in `ys`, as it takes the arguments in their order, but the
+  output parameters that are functions, and what depends on them, last;
+* the type of each `y` holds nothing to unfold or reduce (`isRigidType`): where the unifier compares it with itself at a
+  level still to be solved for, it unfolds an abbreviation on both sides, whatever the size of what that hides;
+* the types of the parameters are small, and so nested less deep than the margin that `tryResolveDirect?` keeps to the
+  recursion limit;
+* `ws` are distinct parameters, all of `vs`, so that each is assigned the goal's level;
+and to a goal `C.{us} as` without metavariables where
+* each level is in normal form, as the unifier assigns a level normalized;
+* no argument is a function, a `let` or an annotated term: `instantiateMVars` reduces an assigned function where it is
+  applied, and the unifier drops the annotations of patterns;
+* the type of each argument is the parameter's, the same term: the unifier compares the two, and whether it finds out
+  that terms which only unfold to each other agree depends on the transparency.
+Then the type of a subgoal is what `instantiateMVars` makes of the one `tryResolve` gives it, which the search looks at
+(`mkTableKeyFor`, `mkGeneratorNode?`), and which the unifier makes before it compares the arguments. A level of a
+parameter's type other than a parameter, a constant or a successor of one is refused: `Level.max` simplifies as it is
+built, so that substituting metavariables first can leave another term.
+
+The step is charged about what `tryResolve` costs for the instance (`DirectInstance.heartbeats`), as an answer of an
+earlier search is charged what its search cost (`Lean.Turbo.charge`). Only searches with a shared scope take it: plain
+`lean` takes Lean's step, and so does the checker where it elaborates a candidate near a heartbeat limit again.
+-/
+
+/-- An instance to which `tryDirect?` applies. -/
+private structure DirectInstance where
+  className : Name
+  /-- For each parameter, the argument of the conclusion that it is; `none` for one that is searched for. -/
+  params : Array (Option Nat)
+  /-- The number of arguments of the conclusion. -/
+  numArgs : Nat
+  /-- For each universe parameter, the level of the conclusion that it is. -/
+  levels : Array Nat
+  /-- What `tryResolve` costs for it, about. -/
+  heartbeats : Nat
+
+/-- Whether `l` is a parameter, a constant or a successor of one. -/
+private def isDirectLevel : Level → Bool
+  | .zero | .param _ => true
+  | .succ l => isDirectLevel l
+  | _ => false
+
+private def hasDirectLevels (e : Expr) : Bool :=
+  !e.hasLevelParam || (e.find? fun
+    | .sort u => !isDirectLevel u
+    | .const _ us => us.any (!isDirectLevel ·)
+    | _ => false).isNone
+
+/-- Whether the unifier has nothing to unfold or reduce where it compares `type` with itself at other metavariables: it
+names only types, their constructors and what has no value, and has no redex, projection or `let`. Then its size says
+what comparing it costs. Of the steps that such instances of Mathlib take in 10,000 of its proofs, 1 in 100 are by an
+instance with another type. -/
+private def isRigidType (env : Environment) (type : Expr) : Bool :=
+  (type.find? fun
+    | .const c _ => !(env.findAsync? c).any (isRigid ·.kind)
+    | .app (.lam ..) _ | .letE .. | .proj .. => true
+    | _ => false).isNone
+where
+  isRigid : ConstantKind → Bool
+    | .induct | .ctor | .axiom | .opaque | .thm => true
+    | .defn | .quot | .recursor => false
+
+/-- The most nodes that the type of a parameter may have. Nearly all such instances of Mathlib have none with more. -/
+private def maxDirectTypeNodes : Nat := 48
+
+/-- The nodes of a type and the sum over its subterms of theirs, or `none` where it has too many. -/
+private def directTypeSize? (e : Expr) : Option (Nat × Nat) :=
+  if e.approxDepth.toNat > maxDirectTypeNodes then none else go e
+where
+  go : Expr → Option (Nat × Nat)
+    | .app a b | .forallE _ a b _ | .lam _ a b _ => do
+      let (n, s) ← go a
+      let (m, t) ← go b
+      add (n + m + 1) (s + t)
+    | .mdata _ a | .proj _ _ a => do
+      let (n, s) ← go a
+      add (n + 2) s
+    | .letE .. => none
+    | _ => some (1, 1)
+  add (n s : Nat) : Option (Nat × Nat) :=
+    if n > maxDirectTypeNodes then none else some (n, s + n)
+
+/-- The heartbeats that `tryResolve` costs a search, about, for an instance with `subgoals` parameters that are searched
+for, whose conclusion's arguments have the types `types`: on 10,000 Mathlib proofs, it took 118, 133 for each argument
+and 28 for each subgoal, within 10 of 285 on average, and instantiating the metavariables it leaves cost the rest of the
+search about 9 more. The type of an argument with a universe level, other than a sort, costs more. Where it is the
+first to name the level, the unifier instantiates what is left of it at each step into it. Over Mathlib's such
+instances, Lean's cost is between 0.85 and 1.2 times the charge for 98 in 100, and at most twice; where inferring the type
+of a goal's argument takes more than usual, `tryDirect?` adds that. `none` where a type is too large. -/
+private def directHeartbeats? (types : Array Expr) (subgoals : Nat) : Option Nat := do
+  let mut cost := 127 + 133 * types.size + 28 * subgoals
+  let mut known : Array Name := #[]
+  for type in types do
+    let (n, sum) ← directTypeSize? type
+    if type.hasLevelParam then
+      let levels := (collectLevelParams {} type).params
+      unless type.isSort do
+        cost := cost + if levels.all known.contains then 50 + 8 * n else 70 + 5 * sum
+      known := known ++ levels
+  return cost
+
+/-- What `tryDirect?` needs to know of the instance `info`, if it applies to it, and the arguments of the conclusion that
+the types of others name: none of those may be one that the unifier solves for last (`directInstance?`). -/
+private def mkDirectInstance? (env : Environment) (info : ConstantVal) (synthOrder : Array Nat) :
+    Option (DirectInstance × Array Nat) := Id.run do
+  let mut type := info.type
+  let mut domains := #[]
+  while type.isForall do
+    unless hasDirectLevels type.bindingDomain! do return none
+    domains := domains.push type.bindingDomain!
+    type := type.bindingBody!
+  let .const className ws := type.getAppFn | return none
+  let some (.inductInfo _) := env.find? className | return none
+  let n := domains.size
+  let args := type.getAppArgs
+  let mut params : Array (Option Nat) := Array.replicate n none
+  for h : k in [0:args.size] do
+    let .bvar i := args[k] | return none
+    unless i < n && params[n - 1 - i]!.isNone do return none
+    params := params.set! (n - 1 - i) (some k)
+  let mut types := Array.replicate args.size default
+  let mut named := #[]
+  for j in [0:n] do
+    let some k := params[j]!
+      | unless synthOrder.contains j && (directTypeSize? domains[j]!).isSome do return none
+    if synthOrder.contains j then return none
+    types := types.set! k domains[j]!
+    -- A type that names neither a parameter nor a level is the same on both sides.
+    if domains[j]!.hasLooseBVars || domains[j]!.hasLevelParam then
+      unless isRigidType env domains[j]! do return none
+    for i in [0:j] do
+      if domains[j]!.hasLooseBVar (j - 1 - i) then
+        -- A parameter that is searched for would be the unifier's to assign, and one that it solves for later is still
+        -- a metavariable when it checks this type (`isDefEqArgsFirstPass`).
+        let some before := params[i]! | return none
+        unless before < k do return none
+        named := named.push before
+  unless synthOrder.all (· < n) do return none
+  let some heartbeats := directHeartbeats? types synthOrder.size | return none
+  let mut levels := #[]
+  for p in info.levelParams do
+    let some k := ws.findIdx? (· == .param p) | return none
+    levels := levels.push k
+  unless ws.length == levels.size do return none
+  return some ({ className, params, numArgs := args.size, levels, heartbeats }, named)
+
+/-- An instance looked at, with what it was looked at with. -/
+private structure DirectInstanceEntry where
+  info : ConstantVal
+  synthOrder : Array Nat
+  direct? : Option DirectInstance
+
+/-- The instances looked at so far. -/
+private builtin_initialize directInstancesRef : IO.Ref (Std.HashMap Name DirectInstanceEntry) ← IO.mkRef {}
+
+private def directInstance? (info : ConstantVal) (synthOrder : Array Nat) : MetaM (Option DirectInstance) := do
+  if let some entry := (← directInstancesRef.get)[info.name]? then
+    if stateAddr entry.info.type == stateAddr info.type && entry.info.levelParams == info.levelParams &&
+        entry.synthOrder == synthOrder then
+      return entry.direct?
+  let mut direct? := none
+  if let some (direct, named) := mkDirectInstance? (← getEnv) info synthOrder then
+    -- Asked only here, where the conclusion is known to be a class applied to arguments: for another, such as a redex,
+    -- `getFunInfo` throws. The answer is not left in Lean's cache, which its own step would not write it to.
+    let last ← if named.isEmpty then pure false else
+      let paramInfo ← savingCache do return (← getFunInfo info.type.getForallBody.getAppFn).paramInfo
+      pure <| named.any fun k => match paramInfo[k]? with
+        | some arg => arg.higherOrderOutParam || arg.dependsOnHigherOrderOutParam
+        | none => true
+    unless last do direct? := some direct
+  -- A process that checks many candidates sees ever more instances of their own.
+  directInstancesRef.modify fun seen =>
+    (if seen.size < 65536 then seen else {}).insert info.name { info, synthOrder, direct? }
+  return direct?
+
+private def isDirectArgument : Expr → Bool
+  | .lam .. | .letE .. | .mdata .. => false
+  | _ => true
+
+/-- `tryResolve` for `inst` and a goal `mvar` whose type has no metavariables but assigned ones, where both are as the
+notes above say, with the heartbeats to charge for it; otherwise `none`, and nothing has changed. -/
+private def tryDirect? (mvar : Expr) (inst : Instance) : MetaM (Option (MetavarContext × List Expr × Nat)) := do
+  let .const c _ := inst.val | return none
+  let info ← getConstVal c
+  let some direct ← directInstance? info inst.synthOrder | return none
+  let type ← instantiateMVars (← mvar.mvarId!.getDecl).type
+  let .const className us := type.getAppFn | return none
+  unless className == direct.className && type.getAppNumArgs == direct.numArgs && !type.hasMVar do return none
+  unless us.all fun u => isDirectLevel u || u.normalize == u do return none
+  let args := type.getAppArgs
+  unless args.all isDirectArgument do return none
+  let us := us.toArray
+  let levels := (direct.levels.map (us[·]!)).toList
+  let mut instType ← instantiateTypeLevelParams info levels
+  -- The parameters' values, a subgoal's still to come: the types of the arguments name none.
+  let mut values := #[]
+  let mut domains := #[]
+  let mut heartbeats := direct.heartbeats
+  for param in direct.params do
+    let .forallE _ d b _ := instType | return none
+    instType := b
+    domains := domains.push d
+    match param with
+    | none => values := values.push mvar
+    | some k =>
+      let a := args[k]!
+      let start ← IO.getNumHeartbeats
+      unless d.instantiateRev values == (← inferType a) do return none
+      -- The charge has what this usually takes.
+      heartbeats := heartbeats + ((← IO.getNumHeartbeats) - start - 32)
+      values := values.push a
+  let lctx ← getLCtx
+  let localInsts ← getLocalInstances
+  for param in direct.params, j in [0:direct.params.size] do
+    if param.isNone then
+      let subgoal ← mkFreshExprMVarAt lctx localInsts (domains[j]!.instantiateRevRange 0 j values)
+      subgoal.mvarId!.markInstanceSubgoal
+      values := values.set! j subgoal
+  mvar.mvarId!.assign (mkAppN (.const c levels) values)
+  -- As every unification does that is none's part (`isExprDefEq`, `checkpointDefEq`).
+  resetDefEqPermCaches
+  modifyDefEqTransientCache fun _ => {}
+  return some (← getMCtx, inst.synthOrder.map (values[·]!) |>.toList, heartbeats)
+
+/-- Whether shared searches take direct steps (`tryDirect?`); `LEANER_DISABLE_DIRECT_STEPS=1` turns them off, for
+measurement. -/
+private builtin_initialize directStepsEnabled : Bool ←
+  return (← IO.getEnv "LEANER_DISABLE_DIRECT_STEPS") != some "1"
+
+/-- `tryDirect?` where a direct step may stand for `tryResolve`: not near the recursion limit, which a direct step cannot
+reach, nor while traces or `diagnostics` report what `tryResolve` does. The caller restores the heartbeats it took, and
+those of its result. -/
+@[noinline] private def tryResolveDirect? (mvar : Expr) (inst : Instance) : MetaM (Option (MetavarContext × List Expr × Nat)) := do
+  let ctx ← readThe Core.Context
+  if directStepsEnabled && ctx.currRecDepth + 32 < ctx.maxRecDepth && !ctx.options.hasTrace &&
+      !(← isDiagnosticsEnabled) then
+    tryDirect? mvar inst
+  else
+    return none
+
 /--
   Assign a precomputed answer to `mvar`.
   If it succeeds, the result is a new updated metavariable context and a new list of subgoals. -/
@@ -1010,6 +1264,16 @@ private def generateCore : SynthShareM Unit := do
       -- Allocate only for the attempted candidate, inside its saved context.
       -- Other candidates and branches must not inherit these metavariables.
       -- While a trace is on, the node's candidates already have theirs (`mkGeneratorNodeWithClass?`).
+      if (← read).isSome && !gNode.typeHasMVars then
+        -- Not charged: where no direct step applies, Lean's step follows, at Lean's cost.
+        let start ← IO.getNumHeartbeats
+        let direct? ← tryResolveDirect? mvar inst
+        IO.setNumHeartbeats start
+        if let some (mctx, subgoals, heartbeats) := direct? then
+          Lean.Turbo.charge heartbeats
+          modifyTop fun gNode => { gNode with currInstanceIdx := idx }
+          consumeCore { key, mvar, subgoals, mctx, size := initialSize true }
+          return some ()
       let inst ← if (← getOptions).hasTrace then pure inst else instantiateInstanceUniverses inst
       withTraceNode `Meta.synthInstance.apply
         (fun _ => return m!"apply {inst.val} to {← instantiateMVars (← inferType mvar)}") do

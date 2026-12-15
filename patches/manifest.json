@@ -172,6 +172,7 @@
     "compiler/tests/elab/stuckMemoCacheReset.lean",
     "compiler/tests/elab/synth1.lean.out.expected",
     "compiler/tests/elab/synthInstanceCandidates.lean",
+    "compiler/tests/elab/synthInstanceDirectSteps.lean",
     "compiler/tests/elab/synthInstanceEmptyGoals.lean",
     "compiler/tests/elab/synthInstanceGoalSupport.lean",
     "compiler/tests/elab/synthInstanceMVarMemo.lean",

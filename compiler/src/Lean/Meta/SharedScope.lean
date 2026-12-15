@@ -595,3 +595,18 @@ def releaseRunState : BaseIO Unit := do
   instantiatedDeclsRef.set none
 
 end Lean.Meta
+
+namespace Lean
+
+/-- Stands for `MVarId.markInstanceTyped` in the versions of Lean before v4.35.0, which have no such mark. -/
+private def markInstanceTyped (_ : MVarId) : MetaM Unit := pure ()
+
+namespace MVarId
+
+/-- Marks the metavariable of an instance search's subgoal as `SynthInstance.tryResolve` does: with
+`MVarId.markInstanceTyped`, where this version of Lean has it. -/
+def markInstanceSubgoal (mvarId : MVarId) : MetaM Unit :=
+  markInstanceTyped mvarId
+
+end MVarId
+end Lean
