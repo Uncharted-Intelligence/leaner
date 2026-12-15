@@ -2,7 +2,7 @@ import Lean
 
 /-! The failures of instance subgoals are shared between runs under the local instances of the
 classes their searches read: a failure found under other local instances is reused, and never for a
-run with a local instance of a class it read. Answers are not shared: Lean's search takes a subgoal's
+run with a local instance of a class it read. Answers of subgoals are not shared: Lean's search takes a subgoal's
 first answer, and which answer comes first depends on the search that poses the subgoal (B402). -/
 
 open Lean Meta
@@ -36,9 +36,14 @@ instance [Right α] : Top α := {}
 def runShared (scope : Nat) (x : MetaM α) : CoreM α :=
   withOptions (synthInstance.sharedScope.set · scope) x.run'
 
+/-- How many outcomes of subgoals the scope holds. In the same shards, under marks of their own, it keeps the answers to
+whole problems (S261), which no subgoal takes. -/
 def sharedOutcomes (scope : Nat) : IO Nat := do
   let some s := (← sharedSynthInstanceScopesRef.get).2.find? scope | return 0
-  s.outcomeShards.foldlM (fun n shard => return n + (← shard.get).1) 0
+  let ofAnswer (key : SharedSynthInstanceKey) : Bool :=
+    key.localInsts.any fun (mark, _) => mark == `_answer || mark == `_answerClassSets
+  s.outcomeShards.foldlM (init := 0) fun n shard =>
+    return (← shard.get).2.foldl (init := n) fun n key _ => if ofAnswer key then n else n + 1
 
 /-- Solves `cls α` for a variable `α`, under local instances of the classes `insts`; whether it found one. -/
 def solve (cls : Name) (scope : Nat) (insts : Array Name) : CoreM Bool :=

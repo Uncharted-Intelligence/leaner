@@ -165,8 +165,11 @@ it would use on a fresh worker. A typeclass answer found by an earlier search is
 charged what finding it cost wherever Lean would search for it again: Lean keeps
 an answer only under the local instances and depth it was found at, and each of
 its searches derives its subproblems anew. An answer or failure found for a
-problem posed on its own serves only that problem posed again, and a failure found
-for a subproblem of a search only subproblems whose types their searches built
+problem posed on its own serves only that problem posed again: under the same
+local instances or, where its search took 512 heartbeats or more, under any that
+agree on the classes that it and the searches it started looked up (they read no
+others, and Lean's search would find the same). A failure found for a
+subproblem of a search serves only subproblems whose types their searches built
 alike from metavariables, as these searches cost differently (unifying `Add ?α`
 with `?α := Nat` takes more than unifying `Add Nat`). An answer found for a
 subproblem serves no other search: Lean takes the first answer its search finds,

@@ -32,10 +32,11 @@ def fooNat : Expr := mkApp (mkConst ``Foo) (mkConst ``Nat)
 def fooKey : MetaM SynthInstanceCacheKey :=
   return { localInsts := ← getLocalInstances, type := fooNat, synthPendingDepth := 1 }
 
-/-- The answers the scope keeps with a replay. -/
+/-- The answers the scope keeps with a replay, under all the local instances or, from a search of 512 heartbeats or more,
+under those of the classes it read (S261). -/
 def replayAnswers (scope : Nat) : IO Nat := do
   let some s := (← sharedSynthInstanceScopesRef.get).2.find? scope | return 0
-  s.shards.foldlM (init := 0) fun n shard =>
+  (s.shards ++ s.outcomeShards).foldlM (init := 0) fun n shard =>
     return (← shard.get).2.foldl (init := n) fun n _ a => if a.replay?.isSome then n + 1 else n
 
 /-- Searches for `K Bool`: the answer, whether a `synthPending` call was made, and what the run's cache then holds for

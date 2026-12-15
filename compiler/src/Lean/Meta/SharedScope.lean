@@ -220,11 +220,12 @@ structure SharedCost where
   deriving Inhabited
 
 /-- The key of a problem of Lean's run cache that a search posed, as the scope keeps it: its type with the free
-variables of the search's support abstracted, its local instances as their classes and positions in the support, and
-its `synthPending` depth. -/
+variables of the search's support abstracted; its local instances, `none` for those that the search's own problem was
+posed under, as nearly all are, and otherwise their classes and positions in the support; and its `synthPending`
+depth. -/
 structure SharedReplayKey where
   type : Expr
-  localInsts : Array (Name × Nat)
+  localInsts? : Option (Array (Name × Nat))
   synthPendingDepth : Nat
   deriving Inhabited
 
@@ -235,12 +236,13 @@ inductive SharedReplayStep where
   number `context` of the settings it was found under (`rememberContext`). -/
   | hit (key : SharedReplayKey) (value : Option AbstractMVarsResult) (maxResultSize : Nat) (context : UInt64)
   /-- The cache held nothing for the problem `key`, which was searched for with `steps`, and kept `value?` with the
-  number `context?` beside it; `value?` is `none` where the search threw. `key` is `none` for a problem no other
+  number `context?` and the classes `reads?` that its search read beside it; `value?` is `none` where the search threw.
+  `key` is `none` for a problem no other
   search can pose, whose key names a metavariable, or a free variable or local instance, that the search made.
   `alone`: the problem has no metavariables, and applying its answer posed no problem, so that a run whose cache
   already holds the same answer takes it there as the search would have. -/
   | search (key : Option SharedReplayKey) (steps : Array SharedReplayStep) (value? : Option (Option AbstractMVarsResult))
-      (alone : Bool) (maxResultSize : Nat) (context? : Option UInt64)
+      (alone : Bool) (maxResultSize : Nat) (context? : Option UInt64) (reads? : Option (Array Name))
   deriving Inhabited
 
 /-- A shared answer. `depthFree` answers were found without a nested `synthPending` call, the only
@@ -248,8 +250,9 @@ place a search reads its depth, so they hold at every depth and are stored at de
 structure SharedSynthInstanceAnswer where
   result? : Option AbstractMVarsResult
   depthFree : Bool
-  /-- The classes whose local instances the search read, for an outcome shared under those instances;
-  for the entry indexing a problem's outcomes, the class sets of the searches recorded for it. -/
+  /-- The classes whose local instances the search read: for an outcome shared under those instances, and for an answer
+  of a problem where its search knew them (S261); for the entry indexing a problem's outcomes, the class sets of the
+  searches recorded for it. -/
   classSets : Array (Array Name) := #[]
   /-- What a run that uses it is charged. -/
   cost : SharedCost := {}
