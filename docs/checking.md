@@ -173,9 +173,13 @@ has a `status` (`checked`, `timeout`, `canceled`, `worker-exited`,
   refuses a proof of `∀ n : Nat, n + 0 = n` made before that instance, which
   Leaner accepts. The elaborator is asked with `maxHeartbeats` and `maxRecDepth` at most Lean's
   defaults; when one of those limits stops it, the kernel binds the target
-  first, with no limit, and the elaborator then decides with the candidate's
-  own limits. A candidate that lowers a limit below Lean's default has every
-  binding decided by the elaborator in that limit. Unlike that check, Leaner inserts
+  first, and the elaborator then decides with the candidate's own limits. A
+  candidate that lowers a limit below Lean's default has every binding decided
+  by the elaborator in that limit. The kernel checks the binding under the
+  limits of the options the candidate ended with, as `lean` checks the appended
+  theorem: a statement whose own type is too deep for the kernel at that
+  `maxRecDepth` is refused, whatever limits the target was checked in. Unlike
+  that check, Leaner inserts
   no coercion: a type that is not the statement is refused even where a `Coe`
   instance would turn `@target` into a proof of it;
 - under `--strict`, the candidate passed the strict policy and its axioms

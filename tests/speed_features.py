@@ -20,6 +20,37 @@ def request(i="proof", cmd="theorem proof : True := by trivial", **kw):
     return dict(id=i, cmd=cmd, target="proof", statement="True", **kw)
 
 
+# A header whose term elaborators build deep terms directly: `deepAnd% n t` is `t` under `n` layers of `And True _`,
+# and `deepPf% n p` its proof from `p` (B798-B800).
+DEEP = ("universe u\n"
+        "open Lean Elab Term Meta in\n"
+        "elab \"deepAnd% \" n:num t:term : term => do\n"
+        "  let mut e ← elabType t\n"
+        "  for _ in [0:n.getNat] do\n"
+        "    e := mkApp2 (mkConst ``And) (mkConst ``True) e\n"
+        "  return e\n"
+        "open Lean Elab Term Meta in\n"
+        "elab \"deepPf% \" n:num t:term : term => do\n"
+        "  let mut p ← elabTerm t none\n"
+        "  let mut ty ← instantiateMVars (← inferType p)\n"
+        "  for _ in [0:n.getNat] do\n"
+        "    p := mkApp4 (mkConst ``And.intro) (mkConst ``True) ty (mkConst ``True.intro) p\n"
+        "    ty := mkApp2 (mkConst ``And) (mkConst ``True) ty\n"
+        "  return p\n")
+
+
+def deep_row(i, nest, tail="", universe=True):
+    """A target stated as `deepAnd% nest (∀ (α : Sort a), True)`, the statement over `u`; `tail` ends the candidate."""
+    if universe:
+        cmd = (f"theorem proof.{{a}} : deepAnd% {nest} (∀ (α : Sort a), True) := "
+               f"deepPf% {nest} (fun (α : Sort a) => trivial)")
+        statement = f"deepAnd% {nest} (∀ (α : Sort u), True)"
+    else:
+        cmd = f"theorem proof : deepAnd% {nest} True := deepPf% {nest} trivial"
+        statement = f"deepAnd% {nest} True"
+    return dict(request(i, cmd + tail, header=DEEP), statement=statement)
+
+
 # A header (review-m24 F3) where a remembered instance failure is charged its first, cold cost inside a later search,
 # where `lean` meets the failure again with its caches warm, so that with `synthInstance.maxHeartbeats 60` the search
 # for `Q` after `W`'s overflows in the pool only, and `F3_FIS`, which `lean` (v4.35.0) rejects since it finds `Q`.
@@ -1128,6 +1159,23 @@ class SpeedFeatures(unittest.TestCase):
             got = {r["id"]: (r["ok"], r["errors"]) for r in batch(rows, "--mode", mode)}
             self.assertEqual(got, {"lifted": (False, ["target proof does not prove the expected statement"]),
                                    "after": (True, [])}, mode)
+
+    def test_the_kernel_binds_the_target_in_the_limits_the_candidate_ends_with(self):
+        # `lean`'s kernel checks `theorem _ : statement := @_root_.target`, appended after the candidate, under the
+        # options the candidate ended with, its statement's own type included: it refuses a statement too deep for
+        # their `maxRecDepth`, whatever limits the target was checked in. Leaner's kernel checked the binding under its
+        # own `maxRecDepth` of 1000 and accepted `deep` and `lowered` (B799), which `lean` refuses for deep recursion;
+        # it takes their controls.
+        rows = [deep_row("deep", 10000, universe=False), deep_row("lowered", 2000, universe=False),
+                deep_row("lifted", 10000, universe=False), deep_row("unlowered", 2000, universe=False)]
+        rows[0]["cmd"] = "set_option maxRecDepth 1000 in\n" + rows[0]["cmd"]
+        rows[1]["cmd"] += "\nset_option maxRecDepth 100"
+        rows[2]["cmd"] = "set_option maxRecDepth 1000\n" + rows[2]["cmd"]
+        refused = (False, ["target proof does not prove the expected statement"])
+        for mode in ("pool", "inline", "fork"):
+            got = {r["id"]: (r["ok"], r["errors"]) for r in batch(rows, "--mode", mode)}
+            self.assertEqual(got, {"deep": refused, "lowered": refused, "lifted": (True, []), "unlowered": (True, [])},
+                             mode)
 
     def test_a_target_is_bound_at_the_universes_lean_s_unifier_finds(self):
         # `lean` checks `theorem _ : statement := @target`: its unifier gives each universe parameter of `@target` a

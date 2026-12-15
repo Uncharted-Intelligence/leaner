@@ -1454,7 +1454,7 @@ private unsafe def kernelErrorTextUnsafe (e : Kernel.Exception) : String :=
 /-- The kernel's own words, for the verdict's error. -/
 @[implemented_by kernelErrorTextUnsafe] private opaque kernelErrorText (e : Kernel.Exception) : String
 
-/-- The kernel limits of a declaration the checker makes itself, such as the binding check's: no heartbeat limit,
+/-- The kernel limits of a declaration the checker makes itself, such as the statement's axiom: no heartbeat limit,
 and a recursion depth of 1000. -/
 def ownLimits : KernelLimits := { maxHeartbeats := 0, maxRecDepth := 1000 }
 
@@ -1472,6 +1472,11 @@ private def limitsIn (env : Environment) (n : Name) : KernelLimits :=
 /-- The kernel limits the options `opts` set, as `lean` hands them to the kernel (`Lean.addDecl`). -/
 private def limitsOf (opts : Options) : KernelLimits :=
   { maxHeartbeats := Core.getMaxHeartbeats opts, maxRecDepth := maxRecDepth.get opts }
+
+/-- The options the candidate ended with, those of its innermost scope: `theorem _ : statement := @_root_.target`
+appended after it is checked under them. -/
+private def candidateOptions (cs : Command.State) : Options :=
+  match cs.scopes with | sc :: _ => sc.opts | [] => {}
 
 /-- Kernel-checks `d` onto `env` under `limits`, which `lean` gives the declaration, its heartbeats counted from 0 as in
 a task `lean` checks a theorem in (B330; `withFreshKernelHeartbeats`). A kernel check stopped by a cancellation or a
@@ -1847,28 +1852,31 @@ def Binding.over (b : Binding) (params : List Name) : Option Expr := do
     renamed := renamed ++ [p]
   return b.type.instantiateLevelParams renamed (params.map mkLevelParam)
 
-/-- Kernel-check that `target`, at the universes `levels`, has the statement's type. `env` is reconstructed by
-`replay`: the target's body has passed the kernel, and only its type is compared here. -/
-private def bindWith (env : Environment) (target : Name) (expected : AxiomVal) (levels : List Level) :
-    Except String (Environment × Name × Binding) := do
+/-- Kernel-check that `target`, at the universes `levels`, has the statement's type, under `limits`: those of the
+options the candidate ended with, under which `lean`'s kernel checks `theorem _ : statement := @_root_.target` appended
+after it (`Lean.addDecl`), the statement's own type included. Under the checker's own limits, `maxRecDepth` 1000 and no
+heartbeat limit, a statement too deep for the kernel at the candidate's `maxRecDepth` was bound (B799). `env` is
+reconstructed by `replay`: the target's body has passed the kernel, and only its type is compared here. -/
+private def bindWith (env : Environment) (target : Name) (expected : AxiomVal) (levels : List Level)
+    (limits : KernelLimits) : Except String (Environment × Name × Binding) := do
   let fresh := `_turbo_bound
   if env.toKernelEnv.constants.contains fresh then throw "reserved binding-check name is already defined"
   let decl : Declaration := .thmDecl {
     name := fresh, levelParams := expected.levelParams, type := expected.type, value := mkConst target levels }
-  let bound ← kernelAdd env decl |>.mapError
+  let bound ← kernelAdd env decl limits |>.mapError
     (firstUnlessInterrupted "target proof does not prove the expected statement")
   return (bound, fresh, { levelParams := expected.levelParams, type := expected.type, levels })
 
 /-- Bind the target to one closure of the statement: at the statement's universes in order, which is how both
 name them when the candidate states the theorem as the statement does, and otherwise at the universes read off
 the two types. The error is the first attempt's. -/
-private def bindTo (env : Environment) (target : Name) (actual : TheoremVal) (expected : AxiomVal) :
-    Except String (Environment × Name × Binding) :=
+private def bindTo (env : Environment) (target : Name) (actual : TheoremVal) (expected : AxiomVal)
+    (limits : KernelLimits) : Except String (Environment × Name × Binding) :=
   let inOrder := if actual.levelParams.length == expected.levelParams.length
-    then bindWith env target expected (expected.levelParams.map mkLevelParam)
+    then bindWith env target expected (expected.levelParams.map mkLevelParam) limits
     else throw "target universe parameters differ from expected statement"
   match inOrder, universesFor actual expected with
-  | .error e, some levels => (bindWith env target expected levels).mapError (firstUnlessInterrupted e)
+  | .error e, some levels => (bindWith env target expected levels limits).mapError (firstUnlessInterrupted e)
   | result, _ => result
 
 /-- Of the universe parameters `left`, those that `isDefEq` is not sure to meet, up to `+ k`, as the universe of a
@@ -1999,7 +2007,7 @@ than the defaults allow: with `maxHeartbeats 0` and `maxRecDepth 100000000` it o
 worker (B789). In the candidate's own limits the pre-check is the check `lean` makes, so an error there refuses the
 binding as `lean` does; in lowered ones an error decides nothing. -/
 private def precheckState (cs : Command.State) : Command.State × Bool :=
-  let opts := match cs.scopes with | sc :: _ => sc.opts | [] => {}
+  let opts := candidateOptions cs
   let hb := maxHeartbeats.get opts
   let lowerHb := hb == 0 || hb > maxHeartbeats.defValue
   let lowerDepth := cs.maxRecDepth > maxRecDepth.defValue
@@ -2016,7 +2024,7 @@ private def precheckState (cs : Command.State) : Command.State × Bool :=
 /-- Whether the candidate's limits are at least Lean's defaults: `maxHeartbeats` 0 or at least its default, and the
 command state's `maxRecDepth`, which the elaborator runs with, at least its default. -/
 private def defaultLimitsOrMore (cs : Command.State) : Bool :=
-  let opts := match cs.scopes with | sc :: _ => sc.opts | [] => {}
+  let opts := candidateOptions cs
   let hb := maxHeartbeats.get opts
   (hb == 0 || hb ≥ maxHeartbeats.defValue) && cs.maxRecDepth ≥ maxRecDepth.defValue
 
@@ -2064,27 +2072,29 @@ private def elaboratorUniverses (cs : Command.State) (target : Name) (actual : T
 whose universes Lean's unifier is sure to bind in order (`boundInOrder`), is bound in order without asking the
 elaborator. The elaborator is
 asked within Lean's default limits first (`precheckState`), so that a candidate that lifts its limits cannot make
-Leaner's check recurse until the stack overflows (B789): when one of those limits stops it, the kernel binds first, with
-no limit (`bindTo`), and only a binding the kernel takes is decided by the elaborator in the candidate's own limits, as
-`lean` decides it. A candidate that lowers a limit below Lean's default always gets the elaborator, in its limits:
-there one of them may stop Lean's unifier even where it would bind in order. -/
+Leaner's check recurse until the stack overflows (B789): when one of those limits stops it, the kernel binds first
+(`bindTo`), and only a binding the kernel takes is decided by the elaborator in the candidate's own limits, as `lean`
+decides it. A candidate that lowers a limit below Lean's default always gets the elaborator, in its limits: there one of
+them may stop Lean's unifier even where it would bind in order. The kernel checks every binding under the limits of the
+options the candidate ended with, as `lean` checks the appended theorem (B799). -/
 private def bindClosure (cs : Command.State) (checked : Environment) (target : Name) (actual : TheoremVal)
     (closure : AxiomVal) : IO (Except String (Environment × Name × Binding)) := do
+  let limits := limitsOf (candidateOptions cs)
   if defaultLimitsOrMore cs && boundInOrder cs.env actual closure then
-    return bindWith checked target closure (closure.levelParams.map mkLevelParam)
+    return bindWith checked target closure (closure.levelParams.map mkLevelParam) limits
   match ← elaboratorUniverses cs target actual closure.type (precheck := true) with
-  | .ok levels => return bindWith checked target closure levels
+  | .ok levels => return bindWith checked target closure levels limits
   | .error e =>
     unless e == undecidedText do return .error e
     ParallelBlocks.note s!"validate: the elaborator did not decide the binding of {target} within Lean's default limits"
-    match bindTo checked target actual closure with
+    match bindTo checked target actual closure limits with
     | .error e => return .error e
     | .ok (bound, fresh, binding) =>
       match ← elaboratorUniverses cs target actual closure.type with
       | .error e => return .error e
       | .ok levels =>
         if levels == binding.levels then return .ok (bound, fresh, binding)
-        return bindWith checked target closure levels
+        return bindWith checked target closure levels limits
 
 /-- Bind the target to the statement (`bindClosure`) under its closure over the variables it mentions, then under the
 closure Lean gives a theorem stated in the header's scope; when neither fits, the error is the first one's. -/
