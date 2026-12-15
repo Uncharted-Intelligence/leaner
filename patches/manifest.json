@@ -121,6 +121,7 @@
     "compiler/tests/elab/sharedDefEqAdmission.lean",
     "compiler/tests/elab/sharedDefEqPair.lean",
     "compiler/tests/elab/sharedDefEqStaleCache.lean",
+    "compiler/tests/elab/sharedRetypedHypothesis.lean",
     "compiler/tests/elab/sharedScopeAssignments.lean",
     "compiler/tests/elab/sharedScopeGuards.lean",
     "compiler/tests/elab/sharedScopeTraversal.lean",
@@ -425,6 +426,7 @@
         "src/Lean/Meta/GetUnfoldableConst.lean",
         "src/Lean/Meta/SynthInstance.lean",
         "src/Lean/Meta/WHNF.lean",
+        "src/Lean/Meta/Tactic/Replace.lean",
         "src/Lean/Meta/Tactic/Simp/Main.lean",
         "src/Lean/Meta/Tactic/Simp/Rewrite.lean"
       ],

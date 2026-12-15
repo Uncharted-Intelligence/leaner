@@ -525,6 +525,7 @@ private def sharedSupportEntry? (seeds : Array FVarId) (env? : Option Environmen
   let lctx ← getLCtx
   if let some entry := (← sharedSupportRef.get)[seeds]? then
     if ← entry.valid lctx (← getMCtx) then
+      if ← anyRedeclared entry.support then return none
       let mctx ← getMCtx
       let entry ← if entry.mctx?.any (fun old => stateAddr old != stateAddr mctx) then
         storeSharedSupport seeds { entry with mctx? := some mctx } none
@@ -552,6 +553,7 @@ private def sharedSupportEntry? (seeds : Array FVarId) (env? : Option Environmen
     decls := decls.push { type, value?, kind := d.kind }
     support := fvarsOf type support
     if let some v := value? then support := fvarsOf v support
+  if ← anyRedeclared support then return none
   let fvars := support.map mkFVar
   decls := decls.map fun d =>
     { d with type := d.type.abstract fvars, value? := d.value?.map (·.abstract fvars) }
@@ -562,7 +564,8 @@ private def sharedSupportEntry? (seeds : Array FVarId) (env? : Option Environmen
 
 /-- The support of `seeds`: their declarations and, transitively, those of the free variables of
 their types and values, in a canonical order, with the types and values abstracted over the support;
-`none` when a declaration is missing from the context or mentions a metavariable. -/
+`none` when a declaration is missing from the context or mentions a metavariable, or when the run declared
+a variable of the support anew (`anyRedeclared`). -/
 def sharedSupport? (seeds : Array FVarId) : MetaM (Option (Array FVarId × Array SharedDecl)) := withoutHeartbeats do
   if seeds.isEmpty then return some (#[], #[])
   let some entry ← sharedSupportEntry? seeds none | return none

@@ -8,6 +8,7 @@ Released under Apache 2.0 license as described in the file LICENSE.
 #include <atomic>
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #if defined(_WIN32)
 #include <process.h>
@@ -1275,6 +1276,27 @@ extern "C" LEAN_EXPORT obj_res lean_turbo_imported_entries_find(b_obj_arg as, b_
     return imported_entries_find(as, k, core);
 }
 
+/* The free variables that the thread's run declared anew, by the hashes of their names, for `Lean.Meta.anyRedeclared`
+   (B805). Two variables taken for one only keep a result from being shared. */
+MK_THREAD_LOCAL_GET_DEF(std::unordered_set<uint64_t>, get_redeclared_fvars);
+
+static void release_redeclared_fvars() {
+    if (get_redeclared_fvars_tlocal) get_redeclared_fvars_tlocal->clear();
+}
+
+extern "C" LEAN_EXPORT obj_res lean_turbo_note_redeclared(b_obj_arg fvar) {
+    get_redeclared_fvars().insert(lean_name_hash(fvar));
+    return lean_box(0);
+}
+
+extern "C" LEAN_EXPORT uint8_t lean_turbo_any_redeclared(b_obj_arg fvars) {
+    std::unordered_set<uint64_t> const & redeclared = get_redeclared_fvars();
+    if (LEAN_LIKELY(redeclared.empty())) return false;
+    for (size_t i = 0; i < lean_array_size(fvars); i++)
+        if (redeclared.count(lean_name_hash(lean_array_get_core(fvars, i)))) return true;
+    return false;
+}
+
 void initialize_defeq_failure_memo() {
     char const * failure_memo = std::getenv("LEANER_DEFEQ_FAILURE_MEMO");
     g_defeq_failure_memo_enabled = failure_memo && std::strcmp(failure_memo, "1") == 0;
@@ -1294,6 +1316,7 @@ extern "C" LEAN_EXPORT uint8_t lean_turbo_defeq_failures_release() {
     release_shared_terms();
     release_unfoldable_memo();
     release_env_aliases();
+    release_redeclared_fvars();
     return true;
 }
 

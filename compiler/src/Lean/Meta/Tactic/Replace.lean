@@ -121,6 +121,7 @@ def _root_.Lean.MVarId.replaceLocalDeclDefEq (mvarId : MVarId) (fvarId : FVarId)
         mvarId.setFVarType fvarId type -- cache the instantiated type
         return mvarId
       else
+        noteRedeclared (← getOptions) fvarId
         let lctxNew := (← getLCtx).setType fvarId typeNew
         withLCtx' lctxNew do
           -- `typeNew` might not be defeq to the old type at reducible transparency (e.g. a definition was unfolded)

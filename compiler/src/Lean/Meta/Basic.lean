@@ -2152,7 +2152,44 @@ def withLocalInstancesImp (decls : List LocalDecl) (k : MetaM α) : MetaM α := 
 def withLocalInstances (decls : List LocalDecl) : n α → n α :=
   mapMetaM <| withLocalInstancesImp decls
 
+/-!
+Leaner: a run can declare a free variable anew, with another type or value. `dsimp at h` and its like change the type of
+`h` in place (`MVarId.replaceLocalDeclDefEq`), and the match compiler declares the variables of a pattern again in each
+case it splits, with what the case says about them in their types (`withExistingLocalDecls`). Lean's caches are keyed by
+terms alone (`h 0`), so they keep what was found under the declaration before, and Lean reads it until it empties them.
+What a run finds in this way holds for no other run, nor for the same run once its caches are empty. So a run with a
+shared scope records these variables, and shares nothing that depends on one (`anyRedeclared`, B805).
+-/
+
+@[extern "lean_turbo_note_redeclared"]
+private opaque noteRedeclaredNative (fvarId : @& FVarId) : BaseIO Unit
+
+/-- Whether this thread's run declared one of the free variables `fvarIds` anew (`noteRedeclared`) since the thread's
+memos were last released (`releaseDefEqFailures`). Emptying Lean's caches does not change that: when the run goes back
+to the declaration before, it is the new entries that are stale. Asked only in runs with a shared scope, as the
+bootstrap compiler, which interprets this module, has no value for it. -/
+@[extern "lean_turbo_any_redeclared"]
+opaque anyRedeclared (fvarIds : @& Array FVarId) : BaseIO Bool
+
+/-- Records that a run with the options `opts` declares the free variable `fvarId` anew. Costs no heartbeats. -/
+@[noinline] def noteRedeclared (opts : Options) (fvarId : FVarId) : BaseIO Unit := do
+  if opts.natNeZero Options.sharedScopeName then noteRedeclaredNative fvarId
+
+/-- `noteRedeclared` for the variables of `decls`. -/
+@[noinline] private def noteRedeclaredDecls (opts : Options) (decls : List LocalDecl) : BaseIO Unit := do
+  if opts.natNeZero Options.sharedScopeName then
+    for d in decls do noteRedeclaredNative d.fvarId
+
+/-- `noteRedeclared` for the variables whose declarations in `lctx` mention `fvarId`. -/
+@[noinline] private def noteRedeclaredDependents (opts : Options) (lctx : LocalContext) (fvarId : FVarId) :
+    BaseIO Unit := do
+  if opts.natNeZero Options.sharedScopeName then
+    for d in lctx do
+      if d.type.containsFVar fvarId || (d.value? (allowNondep := true)).any (·.containsFVar fvarId) then
+        noteRedeclaredNative d.fvarId
+
 private def withExistingLocalDeclsImp (decls : List LocalDecl) (k : MetaM α) : MetaM α := do
+  noteRedeclaredDecls (← getOptions) decls
   let ctx ← read
   let lctx := decls.foldl (fun (lctx : LocalContext) decl => lctx.addDecl decl) ctx.lctx
   withReader (fun ctx => { ctx with lctx := lctx }) do
@@ -2184,10 +2221,11 @@ Removes `fvarId` from the local context, and replaces occurrences of it with `e`
 It is the responsibility of the caller to ensure that `e` is well-typed in the context
 of any occurrence of `fvarId`.
 -/
-def withReplaceFVarId {α} (fvarId : FVarId) (e : Expr) : MetaM α → MetaM α :=
-  withReader fun ctx => { ctx with
+def withReplaceFVarId {α} (fvarId : FVarId) (e : Expr) : MetaM α → MetaM α := fun k => do
+  noteRedeclaredDependents (← getOptions) (← getLCtx) fvarId
+  withReader (fun ctx => { ctx with
     lctx := ctx.lctx.replaceFVarId fvarId e
-    localInstances := ctx.localInstances.erase fvarId }
+    localInstances := ctx.localInstances.erase fvarId }) k
 
 /--
 `withNewMCtxDepth k` executes `k` with a higher metavariable context depth,

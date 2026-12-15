@@ -192,7 +192,7 @@ index 25d2835..ef6ad5f 100644
    Returns the application `constName xs`.
    It tries to fill the implicit arguments before the last element in `xs`.
 diff --git a/src/Lean/Meta/Basic.lean b/src/Lean/Meta/Basic.lean
-index 1791b62..33d7229 100644
+index 1791b62..7e0b5d2 100644
 --- a/src/Lean/Meta/Basic.lean
 +++ b/src/Lean/Meta/Basic.lean
 @@ -2,6 +2,7 @@
@@ -382,7 +382,67 @@ index 1791b62..33d7229 100644
  @[inline] def modifyDiag (f : Diagnostics → Diagnostics) : MetaM Unit := do
    if (← isDiagnosticsEnabled) then
      modify fun { mctx, cache, zetaDeltaFVarIds, postponed, diag } => { mctx, cache, zetaDeltaFVarIds, postponed, diag := f diag }
-@@ -2173,27 +2339,35 @@ def setInlineAttribute (declName : Name) (kind := Compiler.InlineAttributeKind.i
+@@ -1986,7 +2152,44 @@ def withLocalInstancesImp (decls : List LocalDecl) (k : MetaM α) : MetaM α :=
+ def withLocalInstances (decls : List LocalDecl) : n α → n α :=
+   mapMetaM <| withLocalInstancesImp decls
+ 
++/-!
++Leaner: a run can declare a free variable anew, with another type or value. `dsimp at h` and its like change the type of
++`h` in place (`MVarId.replaceLocalDeclDefEq`), and the match compiler declares the variables of a pattern again in each
++case it splits, with what the case says about them in their types (`withExistingLocalDecls`). Lean's caches are keyed by
++terms alone (`h 0`), so they keep what was found under the declaration before, and Lean reads it until it empties them.
++What a run finds in this way holds for no other run, nor for the same run once its caches are empty. So a run with a
++shared scope records these variables, and shares nothing that depends on one (`anyRedeclared`, B805).
++-/
++
++@[extern "lean_turbo_note_redeclared"]
++private opaque noteRedeclaredNative (fvarId : @& FVarId) : BaseIO Unit
++
++/-- Whether this thread's run declared one of the free variables `fvarIds` anew (`noteRedeclared`) since the thread's
++memos were last released (`releaseDefEqFailures`). Emptying Lean's caches does not change that: when the run goes back
++to the declaration before, it is the new entries that are stale. Asked only in runs with a shared scope, as the
++bootstrap compiler, which interprets this module, has no value for it. -/
++@[extern "lean_turbo_any_redeclared"]
++opaque anyRedeclared (fvarIds : @& Array FVarId) : BaseIO Bool
++
++/-- Records that a run with the options `opts` declares the free variable `fvarId` anew. Costs no heartbeats. -/
++@[noinline] def noteRedeclared (opts : Options) (fvarId : FVarId) : BaseIO Unit := do
++  if opts.natNeZero Options.sharedScopeName then noteRedeclaredNative fvarId
++
++/-- `noteRedeclared` for the variables of `decls`. -/
++@[noinline] private def noteRedeclaredDecls (opts : Options) (decls : List LocalDecl) : BaseIO Unit := do
++  if opts.natNeZero Options.sharedScopeName then
++    for d in decls do noteRedeclaredNative d.fvarId
++
++/-- `noteRedeclared` for the variables whose declarations in `lctx` mention `fvarId`. -/
++@[noinline] private def noteRedeclaredDependents (opts : Options) (lctx : LocalContext) (fvarId : FVarId) :
++    BaseIO Unit := do
++  if opts.natNeZero Options.sharedScopeName then
++    for d in lctx do
++      if d.type.containsFVar fvarId || (d.value? (allowNondep := true)).any (·.containsFVar fvarId) then
++        noteRedeclaredNative d.fvarId
++
+ private def withExistingLocalDeclsImp (decls : List LocalDecl) (k : MetaM α) : MetaM α := do
++  noteRedeclaredDecls (← getOptions) decls
+   let ctx ← read
+   let lctx := decls.foldl (fun (lctx : LocalContext) decl => lctx.addDecl decl) ctx.lctx
+   withReader (fun ctx => { ctx with lctx := lctx }) do
+@@ -2018,10 +2221,11 @@ Removes `fvarId` from the local context, and replaces occurrences of it with `e`
+ It is the responsibility of the caller to ensure that `e` is well-typed in the context
+ of any occurrence of `fvarId`.
+ -/
+-def withReplaceFVarId {α} (fvarId : FVarId) (e : Expr) : MetaM α → MetaM α :=
+-  withReader fun ctx => { ctx with
++def withReplaceFVarId {α} (fvarId : FVarId) (e : Expr) : MetaM α → MetaM α := fun k => do
++  noteRedeclaredDependents (← getOptions) (← getLCtx) fvarId
++  withReader (fun ctx => { ctx with
+     lctx := ctx.lctx.replaceFVarId fvarId e
+-    localInstances := ctx.localInstances.erase fvarId }
++    localInstances := ctx.localInstances.erase fvarId }) k
+ 
+ /--
+ `withNewMCtxDepth k` executes `k` with a higher metavariable context depth,
+@@ -2173,27 +2377,35 @@ def setInlineAttribute (declName : Name) (kind := Compiler.InlineAttributeKind.i
    | .ok env    => setEnv env
    | .error msg => throwError msg
  
@@ -434,7 +494,7 @@ index 1791b62..33d7229 100644
  
  /-- Given `e` of the form `fun (a_1 : A_1) ... (a_n : A_n) => t[a_1, ..., a_n]` and `p_1 : A_1, ... p_n : A_n`, return `t[p_1, ..., p_n]`.
     It uses `whnf` to reduce `e` if it is not a lambda -/
-@@ -2282,7 +2456,7 @@ def ppExprWithInfos (e : Expr) : MetaM FormatWithInfos := do
+@@ -2282,7 +2494,7 @@ def ppExprWithInfos (e : Expr) : MetaM FormatWithInfos := do
  /-- Pretty-print the given expression. -/
  def ppExpr (e : Expr) : MetaM Format := (·.fmt) <$> ppExprWithInfos e
  
@@ -443,7 +503,7 @@ index 1791b62..33d7229 100644
    let s ← saveState
    try x catch _ => s.restore; y ()
  
-@@ -2470,7 +2644,7 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
+@@ -2470,7 +2682,7 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
    are not sure whether `x` really succeeded or not.
  -/
  @[specialize] def checkpointDefEq (x : MetaM Bool) (mayPostpone : Bool := true) : MetaM Bool := do
@@ -452,7 +512,7 @@ index 1791b62..33d7229 100644
    /-
      It is not safe to use the `isDefEq` cache between different `isDefEq` calls.
      Reason: different configuration settings, and result depends on the state of the `MetavarContext`
-@@ -2504,9 +2678,139 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
+@@ -2504,9 +2716,139 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
  def isLevelDefEq (u v : Level) : MetaM Bool :=
    checkpointDefEq (mayPostpone := true) <| Meta.isLevelDefEqAux u v
  
@@ -595,7 +655,7 @@ index 1791b62..33d7229 100644
      /-
      The following `resetDefEqPermCaches` is a workaround. Without it the test suite fails, and we probably cannot compile complex libraries such as Mathlib.
      TODO: investigate why we need this reset.
-@@ -2528,6 +2832,29 @@ def isExprDefEq (t s : Expr) : MetaM Bool :=
+@@ -2528,6 +2870,29 @@ def isExprDefEq (t s : Expr) : MetaM Bool :=
      -/
      resetDefEqPermCaches
      checkpointDefEq (mayPostpone := true) <| Meta.isExprDefEqAux t s
@@ -4041,6 +4101,18 @@ index 6a03f99..ed03482 100644
 +  registerTraceClass `Meta.synthInstance.shared
  
  end Lean.Meta
+diff --git a/src/Lean/Meta/Tactic/Replace.lean b/src/Lean/Meta/Tactic/Replace.lean
+index 2a118ef..3a48dd6 100644
+--- a/src/Lean/Meta/Tactic/Replace.lean
++++ b/src/Lean/Meta/Tactic/Replace.lean
+@@ -121,6 +121,7 @@ def _root_.Lean.MVarId.replaceLocalDeclDefEq (mvarId : MVarId) (fvarId : FVarId)
+         mvarId.setFVarType fvarId type -- cache the instantiated type
+         return mvarId
+       else
++        noteRedeclared (← getOptions) fvarId
+         let lctxNew := (← getLCtx).setType fvarId typeNew
+         withLCtx' lctxNew do
+           -- `typeNew` might not be defeq to the old type at reducible transparency (e.g. a definition was unfolded)
 diff --git a/src/Lean/Meta/Tactic/Simp/Main.lean b/src/Lean/Meta/Tactic/Simp/Main.lean
 index b648566..4ad7461 100644
 --- a/src/Lean/Meta/Tactic/Simp/Main.lean

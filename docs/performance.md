@@ -183,7 +183,9 @@ charged what that attempt cost, as Lean attempts it again. The unifier's memos
 start empty for each candidate. Lean's caches can hold what was found in a
 state they are not keyed by, such as the type of a hypothesis that
 `delta … at h` changed in place, which Lean reads until it empties them, so a
-memo's entry answers only until then. A candidate whose code writes Lean's
+memo's entry answers only until then, and once a candidate has changed the
+declaration of a variable, it shares nothing more that depends on that variable.
+A candidate whose code changes one without Lean's own functions, writes Lean's
 caches (`Meta.State.cache`) itself, or puts back an earlier copy of them, can
 be judged otherwise than by `lean`. The memo of the unifications that failed is
 off: those caches can also gain such an entry between a failure and its repeat,
