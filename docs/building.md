@@ -363,11 +363,12 @@ environment variable to `1`:
 | `LEANER_DISABLE_SCOPE_VARIANTS`, `LEANER_DISABLE_SHARED_OUTCOMES`, `LEANER_DISABLE_ANSWERS_BY_READS` | the instance answers the engine shares between requests (`lean --turbo` only) |
 | `LEANER_DISABLE_DIRECT_STEPS` | steps of an instance search that substitute the goal's arguments into the instance, without the unifier (`lean --turbo` only) |
 | `LEANER_DISABLE_INSTANCE_WALKS` | finding the instances that may unify with a goal by the keys of its arguments, without Lean's walk over the index (`lean --turbo` only) |
+| `LEANER_DISABLE_NATIVE_WHNF` | finding in native code the weak-head normal forms of terms about imported constants, and what such a term unfolds to or is stuck on (`lean --turbo` only) |
 | `LEANER_DISABLE_CONSTANT_FACTS` | telling from the declarations of imported constants which terms are proofs, and keeping what is known of a constant's arguments from one check to the next (`lean --turbo` only) |
 
 None of them changed a verdict on the 10,000 Mathlib proofs of
 `benchmark/mathlib-10000.jsonl.gz` at Lean's default limits, and turning one off
-cost up to 9% more time per proof there. The unifier's memo of the unifications
+cost up to 16% more time per proof there. The unifier's memo of the unifications
 that failed is off, as it can answer where `lean` finds otherwise
 ([performance.md](performance.md)); `LEANER_DEFEQ_FAILURE_MEMO=1` turns it on,
 for measurements.

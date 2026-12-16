@@ -2089,6 +2089,38 @@ class SpeedFeatures(unittest.TestCase):
             self.assertTrue(loose["ok"], loose)
             self.assertNotIn("hb_rechecked", loose)
 
+    def test_steps_answered_natively_are_charged_what_they_would_count_and_decide_no_limit(self):
+        # In a checked run, native code finds weak-head normal forms and tells which terms are proofs, and charges about
+        # what Lean's functions would count (`library/weak_head.h`, `library/constant_facts.h`). So a proof made of such
+        # steps counts about as much with them as without, and a count past half its limit is decided by an elaboration
+        # that takes the steps in Lean, as for any recorded charge.
+        proof = ("theorem proof : True :=\n"
+                 + "".join(f"  have _{k} : (List.range 4).map (· + {k}) = [{k}, {k + 1}, {k + 2}, {k + 3}] := rfl\n"
+                           for k in range(30))
+                 + "  trivial")
+        off = {"LEANER_DISABLE_NATIVE_WHNF": "1", "LEANER_DISABLE_CONSTANT_FACTS": "1"}
+
+        def run(limit, env={}):
+            option = f"set_option maxHeartbeats {limit} in\n" if limit is not None else ""
+            return batch([request("proof", option + proof)], "--mode", "pool", "--jobs", "1", "--spares", "0",
+                         env={"LEANER_ROW_HEARTBEATS": "1", **env})[0]
+
+        native, lean = run(None), run(None, off)
+        self.assertTrue(native["ok"] and lean["ok"], (native, lean))
+        self.assertNotIn("hb_rechecked", native)
+        self.assertNotEqual(native["hb"], lean["hb"])
+        self.assertLess(abs(native["hb"] - lean["hb"]), lean["hb"] // 4, (native, lean))
+        # Past half the limit, and within it either way.
+        roomy = run(max(native["hb"], lean["hb"]) * 3 // 2000)
+        self.assertTrue(roomy["ok"], roomy)
+        self.assertIs(roomy.get("hb_rechecked"), True, roomy)
+        # Over the limit in Lean.
+        tight = lean["hb"] * 4 // 5000
+        for env in ({}, off):
+            row = run(tight, env)
+            self.assertFalse(row["ok"], (tight, row))
+            self.assertTrue(any("maximum number of heartbeats" in e for e in row["errors"]), row)
+
     def test_a_typeclass_limit_set_past_half_with_recorded_charges_is_decided_doing_the_work(self):
         # As the test above, for a typeclass search's own limit set away from its default: the later searches took
         # their subgoals' answers from the shared scope (until B402), charged what deriving them cost in the first

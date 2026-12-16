@@ -2621,6 +2621,8 @@ private def SharedDefEqSlot.store (slot : SharedDefEqSlot) (result : Bool) (hear
     else (1, ({} : PersistentHashMap _ _).insert slot.key (result, heartbeats))
 
 private def whnfCoreAtDefEq (e : Expr) : MetaM Expr := do
+  let r ← Lean.Turbo.askReduction 1 e
+  unless r matches .bvar _ do return r
   if backward.isDefEq.lazyWhnfCore.get (← getOptions) then
     withConfig (fun ctx => { ctx with proj := .yesWithDeltaI }) <| whnfCore e
   else

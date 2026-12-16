@@ -885,11 +885,13 @@ static void release_unfoldable_memo() {
 namespace shared_keys { static void release_all(); }
 namespace instance_walk { static void release_run(); }
 namespace constant_facts { static void release_all(); }
+namespace weak_head { static void release_all(); static void release_run(); }
 
 // The tables hold objects of the run that built them, and of regions that may be unloaded.
 static void release_run_tables() {
     shared_keys::release_all();
     instance_walk::release_run();
+    weak_head::release_all();
     constant_facts::release_all();
     release_defeq_failure_memo();
     release_shared_terms();
@@ -1323,10 +1325,12 @@ extern "C" LEAN_EXPORT uint8_t lean_turbo_any_redeclared(b_obj_arg fvars) {
 #include "library/shared_keys.h"
 #include "library/instance_walk.h"
 #include "library/constant_facts.h"
+#include "library/weak_head.h"
 namespace lean {
 void initialize_defeq_failure_memo() {
     shared_keys::initialize();
     constant_facts::initialize();
+    weak_head::initialize();
     char const * failure_memo = std::getenv("LEANER_DEFEQ_FAILURE_MEMO");
     g_defeq_failure_memo_enabled = failure_memo && std::strcmp(failure_memo, "1") == 0;
     g_rewrite_memo_enabled = !std::getenv("LEANER_DISABLE_REWRITE_MEMO");
@@ -1347,6 +1351,7 @@ extern "C" LEAN_EXPORT uint8_t lean_turbo_defeq_failures_release() {
     release_env_aliases();
     release_redeclared_fvars();
     shared_keys::release_run();
+    weak_head::release_run();
     return true;
 }
 

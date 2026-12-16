@@ -717,7 +717,7 @@ index 1791b62..a7ca014 100644
  /--
    Determines whether two expressions are definitionally equal to each other.
 diff --git a/src/Lean/Meta/ExprDefEq.lean b/src/Lean/Meta/ExprDefEq.lean
-index 3bc3e69..2e21970 100644
+index 3bc3e69..ece371e 100644
 --- a/src/Lean/Meta/ExprDefEq.lean
 +++ b/src/Lean/Meta/ExprDefEq.lean
 @@ -2,10 +2,12 @@
@@ -928,7 +928,7 @@ index 3bc3e69..2e21970 100644
    | .transient =>
      /-
      We must ensure that all assigned metavariables in the key are replaced by their current assignments.
-@@ -2475,7 +2571,54 @@ private def cacheResult (keyInfo : DefEqCacheKeyInfo) (result : Bool) : MetaM Un
+@@ -2475,14 +2571,169 @@ private def cacheResult (keyInfo : DefEqCacheKeyInfo) (result : Bool) : MetaM Un
      See issue #1870 for an example.
      -/
      let key ← mkDefEqCacheKey (← instantiateMVars key.lhs) (← instantiateMVars key.rhs)
@@ -982,8 +982,10 @@ index 3bc3e69..2e21970 100644
 +    else (1, ({} : PersistentHashMap _ _).insert slot.key (result, heartbeats))
  
  private def whnfCoreAtDefEq (e : Expr) : MetaM Expr := do
++  let r ← Lean.Turbo.askReduction 1 e
++  unless r matches .bvar _ do return r
    if backward.isDefEq.lazyWhnfCore.get (← getOptions) then
-@@ -2483,6 +2626,112 @@ private def whnfCoreAtDefEq (e : Expr) : MetaM Expr := do
+     withConfig (fun ctx => { ctx with proj := .yesWithDeltaI }) <| whnfCore e
    else
      whnfCore e
  
@@ -1096,7 +1098,7 @@ index 3bc3e69..2e21970 100644
  set_option compiler.ignoreBorrowAnnotation true in
  @[export lean_is_expr_def_eq]
  partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecDepth do
-@@ -2554,7 +2803,16 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
+@@ -2554,7 +2805,16 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
        trace[Meta.isDefEq.cache] "cache hit 'false' for {t} =?= {s}"
        return false
      | .undef =>
@@ -4972,7 +4974,7 @@ index 8512275..ad26d67 100644
    let contextual := (← getConfig).contextual
    (← getLCtx).findDeclRevM? fun localDecl => do
 diff --git a/src/Lean/Meta/WHNF.lean b/src/Lean/Meta/WHNF.lean
-index a395af2..b847c83 100644
+index a395af2..a7389a6 100644
 --- a/src/Lean/Meta/WHNF.lean
 +++ b/src/Lean/Meta/WHNF.lean
 @@ -2,6 +2,7 @@
@@ -4983,7 +4985,82 @@ index a395af2..b847c83 100644
  -/
  module
  
-@@ -851,7 +852,8 @@ mutual
+@@ -287,6 +288,27 @@ private def reduceQuotRec (recVal  : QuotVal) (recArgs : Array Expr) (failK : Un
+   | QuotKind.ind  => process 4 3
+   | _             => failK ()
+ 
++-- ===========================
++/-! # Native reduction -/
++-- ===========================
++
++/-- What the functions below answer about `e`, found natively (`library/weak_head.h`): the very term that they return,
++`.bvar 1` for `none`, or `.bvar 0` where they are to find it, as the answer takes more than reading what the imports
++declare: a constant that the run declared, a type to infer, terms to unify, an instance to find, something to log.
++`op`: 0 `whnfCore`, 1 `whnfCore` as the unifier asks, 2 `whnf`, 3 `unfoldDefinition?`, 4 `unfoldProjInst?`,
++5 `getStuckMVar?`. `zetaDelta`: 1 if variables with a value are unfolded by name, plus 2 if those unfolded are recorded. -/
++@[extern "lean_turbo_reduce"]
++private opaque reduceNative (e : @& Expr) (op zetaDelta : UInt8) (config : UInt64) (lctx : @& LocalContext)
++    (s : @& IO.Ref Meta.State) (cs : @& IO.Ref Core.State) (options : @& Options) (depth maxDepth : @& Nat) : BaseIO Expr
++
++/-- `reduceNative` in the current context. -/
++@[inline] def _root_.Lean.Turbo.askReduction (op : UInt8) (e : Expr) : MetaM Expr := fun ctx s cctx cs => do
++  -- The bootstrap compiler interprets this function, without the native code.
++  if Internal.isStage0 () || ctx.hasCustomCanUnfoldPredicate then return .bvar 0
++  let zetaDelta : UInt8 := if ctx.trackZetaDelta then (if ctx.zetaDeltaSet.isEmpty then 2 else 3)
++    else if ctx.zetaDeltaSet.isEmpty then 0 else 1
++  reduceNative e op zetaDelta ctx.configKey ctx.lctx s cs cctx.options cctx.currRecDepth cctx.maxRecDepth
++
+ -- ===========================
+ /-! # Helper function for extracting "stuck term" -/
+ -- ===========================
+@@ -320,6 +342,10 @@ mutual
+ 
+   /-- Return `some (Expr.mvar mvarId)` if metavariable `mvarId` is blocking reduction. -/
+   partial def getStuckMVar? (e : Expr) : MetaM (Option MVarId) := do
++    match ← Lean.Turbo.askReduction 5 e with
++    | .mvar mvarId => return some mvarId
++    | .bvar 1 => return none
++    | _ => pure ()
+     match e with
+     | .mdata _ e  => getStuckMVar? e
+     | .proj _ _ e => getStuckMVar? (← whnf e)
+@@ -618,7 +644,9 @@ partial def consumeUnusedLet (e : Expr) (consumeNondep : Bool := false) : Expr :
+ Apply beta-reduction, zeta-reduction (i.e., unfold let local-decls), iota-reduction,
+ expand let-expressions, expand assigned meta-variables, unfold aux declarations.
+ -/
+-partial def whnfCore (e : Expr) : MetaM Expr :=
++partial def whnfCore (e : Expr) : MetaM Expr := do
++  let r ← Lean.Turbo.askReduction 0 e
++  unless r matches .bvar _ do return r
+   go e
+ where
+   go (e : Expr) : MetaM Expr := do
+@@ -764,6 +792,10 @@ Unfolding the class field `LE.le` gives `instLENat.1 a b`. This method goes furt
+ reduces the instance projection to return `Nat.le a b`.
+ -/
+ partial def unfoldProjInst? (e : Expr) : MetaM (Option Expr) := do
++  match ← Lean.Turbo.askReduction 4 e with
++  | .bvar 0 => pure ()
++  | .bvar _ => return none
++  | r => return some r
+   let f := e.getAppFn
+   let .const declName us := f | return none
+   unless (← isProjInst declName) do return none
+@@ -841,7 +873,12 @@ mutual
+   Unfold definition using "smart unfolding" if possible.
+   If `ignoreTransparency = true`, then the definition is unfolded even if the transparency setting does not allow it.
+   -/
+-  partial def unfoldDefinition? (e : Expr) (ignoreTransparency := false) : MetaM (Option Expr) :=
++  partial def unfoldDefinition? (e : Expr) (ignoreTransparency := false) : MetaM (Option Expr) := do
++    unless ignoreTransparency do
++      match ← Lean.Turbo.askReduction 3 e with
++      | .bvar 0 => pure ()
++      | .bvar _ => return none
++      | r => return some r
+     match e with
+     | .app f _ =>
+       matchConstAux (ignoreTransparency := ignoreTransparency) f.getAppFn (fun _ => unfoldProjInstWhenInstances? e) fun fInfo fLvls => do
+@@ -851,7 +888,8 @@ mutual
            let unfoldDefault (_ : Unit) : MetaM (Option Expr) :=
              unfoldDefault fInfo fLvls e
            if smartUnfolding.get (← getOptions) then
@@ -4993,7 +5070,7 @@ index a395af2..b847c83 100644
              | some fAuxInfo@(.defnInfo _) =>
                -- We use `preserveMData := true` to make sure the smart unfolding annotation are not erased in an over-application.
                deltaBetaDefinition fAuxInfo fLvls e.getAppRevArgs (preserveMData := true) (fun _ => pure none) fun e₁ => do
-@@ -998,7 +1000,9 @@ def reduceBinNatOp (f : Nat → Nat → Nat) (a b : Expr) : MetaM (Option Expr)
+@@ -998,7 +1036,9 @@ def reduceBinNatOp (f : Nat → Nat → Nat) (a b : Expr) : MetaM (Option Expr)
  def reducePow (a b : Expr) : MetaM (Option Expr) :=
    withNatValue a fun a =>
    withNatValue b fun b => OptionT.run do
@@ -5004,7 +5081,7 @@ index a395af2..b847c83 100644
    trace[Meta.isDefEq.whnf.reduceBinOp] "{a} ^ {b}"
    return mkRawNatLit <| a ^ b
  
-@@ -1052,26 +1056,107 @@ def reduceNat? (e : Expr) : MetaM (Option Expr) :=
+@@ -1052,26 +1092,109 @@ def reduceNat? (e : Expr) : MetaM (Option Expr) :=
  private def cache (useCache : Bool) (e r : Expr) : MetaM Expr := do
    if useCache then
      let key ← mkExprConfigCacheKey e
@@ -5097,7 +5174,10 @@ index a395af2..b847c83 100644
  
  set_option compiler.ignoreBorrowAnnotation true in
  @[export lean_whnf]
- partial def whnfImp (e : Expr) : MetaM Expr :=
+-partial def whnfImp (e : Expr) : MetaM Expr :=
++partial def whnfImp (e : Expr) : MetaM Expr := do
++  let r ← Lean.Turbo.askReduction 2 e
++  unless r matches .bvar _ do return r
    withIncRecDepth <| whnfEasyCases e fun e => do
 -    let useCache ← useWHNFCache e
 -    match (← cached? useCache e) with

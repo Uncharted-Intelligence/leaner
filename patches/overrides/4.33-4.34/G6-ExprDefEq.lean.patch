@@ -1,5 +1,5 @@
 diff --git a/src/Lean/Meta/ExprDefEq.lean b/src/Lean/Meta/ExprDefEq.lean
-index e9f4ab2..201b9b7 100644
+index e9f4ab2..3f754b9 100644
 --- a/src/Lean/Meta/ExprDefEq.lean
 +++ b/src/Lean/Meta/ExprDefEq.lean
 @@ -2,10 +2,12 @@
@@ -219,7 +219,7 @@ index e9f4ab2..201b9b7 100644
    | .transient =>
      /-
      We must ensure that all assigned metavariables in the key are replaced by their current assignments.
-@@ -2272,7 +2371,54 @@ private def cacheResult (keyInfo : DefEqCacheKeyInfo) (result : Bool) : MetaM Un
+@@ -2272,14 +2371,169 @@ private def cacheResult (keyInfo : DefEqCacheKeyInfo) (result : Bool) : MetaM Un
      See issue #1870 for an example.
      -/
      let key ← mkDefEqCacheKey (← instantiateMVars key.lhs) (← instantiateMVars key.rhs)
@@ -273,8 +273,10 @@ index e9f4ab2..201b9b7 100644
 +    else (1, ({} : PersistentHashMap _ _).insert slot.key (result, heartbeats))
  
  private def whnfCoreAtDefEq (e : Expr) : MetaM Expr := do
++  let r ← Lean.Turbo.askReduction 1 e
++  unless r matches .bvar _ do return r
    if backward.isDefEq.lazyWhnfCore.get (← getOptions) then
-@@ -2280,6 +2426,112 @@ private def whnfCoreAtDefEq (e : Expr) : MetaM Expr := do
+     withConfig (fun ctx => { ctx with proj := .yesWithDeltaI }) <| whnfCore e
    else
      whnfCore e
  
@@ -387,7 +389,7 @@ index e9f4ab2..201b9b7 100644
  set_option compiler.ignoreBorrowAnnotation true in
  @[export lean_is_expr_def_eq]
  partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecDepth do
-@@ -2351,7 +2603,16 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
+@@ -2351,7 +2605,16 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
        trace[Meta.isDefEq.cache] "cache hit 'false' for {t} =?= {s}"
        return false
      | .undef =>

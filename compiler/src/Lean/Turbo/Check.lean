@@ -7,6 +7,7 @@ module
 prelude
 public import Lean.Elab.Frontend
 public import Lean.Turbo.Policy
+import Lean.Turbo.ReductionFacts
 import Lean.Turbo.SharedTerms
 import Lean.Elab.DeclUtil
 import Lean.Elab.MutualDef

@@ -160,6 +160,20 @@ The kernel can also answer a closed term's reduction or type from an earlier
 check of the same worker, with `--shared-reductions`, which is off by default
 (see [Switches for comparisons](#switches-for-comparisons)).
 
+What the unifier and `simp` ask at nearly every step is answered in native code
+where it follows from imported declarations: the weak-head normal form of a term,
+what it unfolds to, and what it is stuck on, found without making the terms on
+the way; whether a term is a proof, read off the types of the constants in it;
+and what is known of a constant's arguments, which a worker keeps from one check
+to the next. Each answer is the one that Lean's functions return, or the question
+is left to them: where the candidate declared a constant on the way or changed
+how an imported one unfolds, where a step would infer a type or ask for an
+instance, where the reduction is long or near the recursion limit, and under
+traces and `diagnostics`. On the 10,000 Mathlib proofs, 104 million such answers
+were compared with Lean's, and none differed. They take 19% off the check
+time there (`LEANER_DISABLE_NATIVE_WHNF=1` and
+`LEANER_DISABLE_CONSTANT_FACTS=1` turn them off for comparisons).
+
 Sharing saves time, not heartbeats: a candidate is charged about the heartbeats
 it would use on a fresh worker. A typeclass answer found by an earlier search is
 charged what finding it cost wherever Lean would search for it again: Lean keeps
@@ -189,7 +203,11 @@ charges about what Lean's step costs. The instances that may unify with a goal
 are looked up without Lean's walk over their index, which computes the keys of
 the goal's arguments again at each place that it reaches: what the walk finds
 depends only on those keys, so a checked run computes each one once, keeps what
-was found for them, and charges what the walk costs. The unifier's memos
+was found for them, and charges what the walk costs. A reduction in native code
+is charged so much for each of its steps and for each node that Lean's functions
+would make, an estimate of their count: on the 10,000 Mathlib proofs it was 4%
+above what they count in all, and 98 proofs in 100 counted between 3% less and
+7% more with it (the most, twice as much). The unifier's memos
 start empty for each candidate. Lean's caches can hold what was found in a
 state they are not keyed by, such as the type of a hypothesis that
 `delta … at h` changed in place, which Lean reads until it empties them, so a
@@ -256,8 +274,9 @@ least, 68% of it). When subproblems' answers were shared too, 16 were more than
 10% below, and at `maxHeartbeats` 85% of their count without shared instances,
 the pool accepted 8 of those 16, which `lean` rejects. So a candidate whose
 count passes half its `maxHeartbeats` while a recorded charge stands, one made since the command
-started that the second elaboration does not make (a shared answer, a reused
-step, a stuck problem skipped, so with `--no-shared-instances` too), is
+started that the second elaboration does not make (a shared answer, a reduction
+in native code, a reused step, a stuck problem skipped, so with
+`--no-shared-instances` too), is
 elaborated again in the same way, and the second elaboration decides: the charges would have to stand for
 less than half their work to hide an overflow. The memo of the constants that
 unfold charges what its work took when it was done, and arms no second
