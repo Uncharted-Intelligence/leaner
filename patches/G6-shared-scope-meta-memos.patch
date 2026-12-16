@@ -717,7 +717,7 @@ index 1791b62..a7ca014 100644
  /--
    Determines whether two expressions are definitionally equal to each other.
 diff --git a/src/Lean/Meta/ExprDefEq.lean b/src/Lean/Meta/ExprDefEq.lean
-index 3bc3e69..5556d5b 100644
+index 3bc3e69..2e21970 100644
 --- a/src/Lean/Meta/ExprDefEq.lean
 +++ b/src/Lean/Meta/ExprDefEq.lean
 @@ -2,10 +2,12 @@
@@ -803,8 +803,7 @@ index 3bc3e69..5556d5b 100644
 +
 +@[extern "lean_expr_all_assignment_leaves"]
 +private opaque allAssignmentLeaves (p : @& (Expr → Bool)) (e : @& Expr) : Bool
- 
--def check (hasCtxLocals : Bool) (mctx : MetavarContext) (lctx : LocalContext) (mvarDecl : MetavarDecl) (mvarId : MVarId) (fvars : Array Expr) (e : Expr) : Bool :=
++
 +private unsafe def checkNative
 +    (hasCtxLocals : Bool)
 +    (mctx : @& MetavarContext) (lctx : LocalContext) (mvarDecl : @& MetavarDecl) (mvarId : @& MVarId) (fvars : @& Array Expr) (e : Expr) : Bool :=
@@ -842,12 +841,47 @@ index 3bc3e69..5556d5b 100644
 +    checkNative hasCtxLocals mctx lctx mvarDecl mvarId fvars e
 +  else
 +    checkImplOriginal hasCtxLocals mctx lctx mvarDecl mvarId fvars e
-+
+ 
+-def check (hasCtxLocals : Bool) (mctx : MetavarContext) (lctx : LocalContext) (mvarDecl : MetavarDecl) (mvarId : MVarId) (fvars : Array Expr) (e : Expr) : Bool :=
 +def check (hasCtxLocals : Bool) (mctx : @& MetavarContext) (lctx : LocalContext) (mvarDecl : @& MetavarDecl) (mvarId : @& MVarId) (fvars : @& Array Expr) (e : Expr) : Bool :=
    unsafe checkImpl hasCtxLocals mctx lctx mvarDecl mvarId fvars e
  
  end CheckAssignmentQuick
-@@ -2396,7 +2448,7 @@ private def isDefEqAppFallback (t : Expr) (s : Expr) : MetaM Bool := do
+@@ -1927,9 +1979,32 @@ private def withProofIrrelTransparency (k : MetaM α) : MetaM α := do
+   else
+     withInferTypeConfig k
+ 
++/-- `isProofQuick e` from the declarations of imported constants (`library/constant_facts.h`): 0, 1 and 2 for `false`,
++`true` and `undef`, 4 for `undef` where Lean infers the type of `e` to find that it is no proof, as the declaration of
++the structure says whose field `e` is, and 3 where Lean's function is to answer. -/
++@[extern "lean_turbo_is_proof"]
++private opaque isProofByDecls (e : @& Expr) (env : @& Environment) (lctx : @& LocalContext)
++    (mctx : @& MetavarContext) : BaseIO UInt8
++
++/-- How many recursive calls inferring the type of a field may take: with less room than that below `maxRecDepth`, the
++unifier infers it, as Lean does. -/
++private def fieldTypeDepth : Nat := 128
++
++/-- `isProofQuick e`, or `false` where Lean infers the type of `e` to find that it is no proof. -/
++private def isProofAtDefEq (e : Expr) : MetaM LBool := do
++  if (← getOptions).natNeZero Options.sharedScopeName then
++    let r ← isProofByDecls e (← getEnv) (← getLCtx) (← getMCtx)
++    if r == 0 then return .false
++    if r == 1 then return .true
++    if r == 2 then return .undef
++    if r == 4 then
++      let ctx ← readThe Core.Context
++      return if ctx.currRecDepth + fieldTypeDepth < ctx.maxRecDepth then .false else .undef
++  isProofQuick e
++
+ private def isDefEqProofIrrel (t s : Expr) : MetaM LBool := do
+   if (← getConfig).proofIrrelevance then
+-    match (← isProofQuick t) with
++    match (← isProofAtDefEq t) with
+     | LBool.false =>
+       pure LBool.undef
+     | LBool.true  =>
+@@ -2396,7 +2471,7 @@ private def isDefEqAppFallback (t : Expr) (s : Expr) : MetaM Bool := do
      whenUndefDo (isDefEqLateSpecialCases t s) do
      isDefEqOnFailure t s
    else
@@ -856,7 +890,7 @@ index 3bc3e69..5556d5b 100644
      -- `none` records a deferred `isDefEqStuck`
      let r? ← catchInternalId isDefEqStuckExceptionId (some <$> isDefEqOnFailure t s) fun _ => do
        saved.restore
-@@ -2407,7 +2459,24 @@ private def isDefEqAppFallback (t : Expr) (s : Expr) : MetaM Bool := do
+@@ -2407,7 +2482,24 @@ private def isDefEqAppFallback (t : Expr) (s : Expr) : MetaM Bool := do
        Meta.throwIsDefEqStuck
      return false
  
@@ -881,7 +915,7 @@ index 3bc3e69..5556d5b 100644
    whenUndefDo (isDefEqEta t s) do
    whenUndefDo (isDefEqEta s t) do
    if (← isDefEqProj t s) then return true
-@@ -2467,7 +2536,11 @@ private def getCachedResult (keyInfo : DefEqCacheKeyInfo) : MetaM LBool := do
+@@ -2467,7 +2559,11 @@ private def getCachedResult (keyInfo : DefEqCacheKeyInfo) : MetaM LBool := do
  private def cacheResult (keyInfo : DefEqCacheKeyInfo) (result : Bool) : MetaM Unit := do
    let key := keyInfo.key
    match keyInfo.kind with
@@ -894,7 +928,7 @@ index 3bc3e69..5556d5b 100644
    | .transient =>
      /-
      We must ensure that all assigned metavariables in the key are replaced by their current assignments.
-@@ -2475,7 +2548,54 @@ private def cacheResult (keyInfo : DefEqCacheKeyInfo) (result : Bool) : MetaM Un
+@@ -2475,7 +2571,54 @@ private def cacheResult (keyInfo : DefEqCacheKeyInfo) (result : Bool) : MetaM Un
      See issue #1870 for an example.
      -/
      let key ← mkDefEqCacheKey (← instantiateMVars key.lhs) (← instantiateMVars key.rhs)
@@ -949,7 +983,7 @@ index 3bc3e69..5556d5b 100644
  
  private def whnfCoreAtDefEq (e : Expr) : MetaM Expr := do
    if backward.isDefEq.lazyWhnfCore.get (← getOptions) then
-@@ -2483,6 +2603,112 @@ private def whnfCoreAtDefEq (e : Expr) : MetaM Expr := do
+@@ -2483,6 +2626,112 @@ private def whnfCoreAtDefEq (e : Expr) : MetaM Expr := do
    else
      whnfCore e
  
@@ -1062,7 +1096,7 @@ index 3bc3e69..5556d5b 100644
  set_option compiler.ignoreBorrowAnnotation true in
  @[export lean_is_expr_def_eq]
  partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecDepth do
-@@ -2554,7 +2780,16 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
+@@ -2554,7 +2803,16 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
        trace[Meta.isDefEq.cache] "cache hit 'false' for {t} =?= {s}"
        return false
      | .undef =>
@@ -1081,7 +1115,7 @@ index 3bc3e69..5556d5b 100644
          trace[Meta.isDefEq.cache] "cache {result} for {t} =?= {s}"
          cacheResult k result
 diff --git a/src/Lean/Meta/FunInfo.lean b/src/Lean/Meta/FunInfo.lean
-index 44ee46c..5396eb6 100644
+index 44ee46c..bd02ad1 100644
 --- a/src/Lean/Meta/FunInfo.lean
 +++ b/src/Lean/Meta/FunInfo.lean
 @@ -2,11 +2,15 @@
@@ -1100,7 +1134,7 @@ index 44ee46c..5396eb6 100644
  import Init.Data.Range.Polymorphic.Iterators
  
  public section
-@@ -19,28 +23,251 @@ private structure FunInfoEnvCacheKey where
+@@ -19,28 +23,284 @@ private structure FunInfoEnvCacheKey where
    maxArgs? : Option Nat
  deriving BEq, Hashable, TypeName
  
@@ -1239,6 +1273,13 @@ index 44ee46c..5396eb6 100644
 +    setNGen saved
 +    IO.setNumHeartbeats heartbeats
 +
++/-- Whether the run would compute the `FunInfo` that is realized in the imports' environment for an imported constant
++whose environment can realize values (see `funInfoSource`). -/
++private def computesAsRealized : MetaM Bool := do
++  if !(← realizedHere) || (← isDiagnosticsEnabled) then return false
++  let env ← getEnv
++  return (← agreesWithImportsCached env (← getOptions)) && !(← declaresImportedSmartUnfolding env)
++
 +/-- How the run gets the `FunInfo` of `c` at universe metavariables. It is realized where `realizeValue` realizes the
 +one the run would compute: `c` is imported, so that it is realized in the imports' environment, which agrees with the
 +run's on what the computation reads (`agreesWithImports`), and the run's configuration is the realization's
@@ -1275,6 +1316,19 @@ index 44ee46c..5396eb6 100644
 +      Core.setMessageLog log
 +      throw ex
 +
++/-- What the thread keeps of the arguments of `fn`, an imported constant, the first `nargs?` of which are asked about, as
++`realizeValue` realizes it (`library/constant_facts.h`): the same for every run, and at all universes of which the same
++are zero, as a `FunInfo` reads them only to tell which arguments are proofs. With `fixed`, only where that is the same
++whatever the universe metavariables of `fn` are assigned. -/
++@[extern "lean_turbo_fun_info_find"]
++private opaque keptFunInfo? (fn : @& Expr) (nargs? : @& Option Nat) (env : @& Environment)
++    (mctx : @& MetavarContext) (fixed : Bool) : BaseIO (Option FunInfo)
++
++/-- Keeps `info`, which `realizeValue` gave, for `keptFunInfo?`. -/
++@[extern "lean_turbo_fun_info_keep"]
++private opaque keepFunInfo (fn : @& Expr) (nargs? : @& Option Nat) (env : @& Environment)
++    (mctx : @& MetavarContext) (info : @& FunInfo) : BaseIO Unit
++
 +/-- The `FunInfo` of `c` at the universes `ls` that `realizeValue` realizes with `k`, kept by the run's shared scope
 +(`sharedFunInfo`), or `none` where the realization failed. `realizeValue` keeps the failure and throws it again at every
 +later query, which then computes the `FunInfo` in the run too, as Lean does at every query. -/
@@ -1303,11 +1357,15 @@ index 44ee46c..5396eb6 100644
 +  | .compute => return ← k fn
 +  | .computeAside => return ← withOwnNameGenerator (k fn)
 +  | .realize => pure ()
++  let shared := (← getOptions).natNeZero Options.sharedScopeName
++  if shared then
++    if let some finfo ← keptFunInfo? fn maxArgs? (← getEnv) (← getMCtx) false then return finfo
 +  let ls ← canonLevels ls
 +  let canonFn := mkConst c ls
 +  let key ← mkInfoCacheKey canonFn maxArgs?
 +  if let some finfo := (← get).cache.funInfo.find? key then return finfo
 +  let some finfo ← realizedFunInfo? c ls maxArgs? (k canonFn) | k fn
++  if shared then keepFunInfo fn maxArgs? (← getEnv) (← getMCtx) finfo
 +  -- Leaner: what it was written under (`noteCacheWriting`, B733).
 +  noteCacheWriting 1
 +  modify fun s => { s with cache := { s.cache with funInfo := s.cache.funInfo.insert key finfo } }
@@ -1321,6 +1379,10 @@ index 44ee46c..5396eb6 100644
 +Only a constant with universe metavariables, whose `FunInfo` Lean computes in the run, takes
 +`canonFunInfo`. -/
 +@[inline] private def checkFunInfoCache (fn : Expr) (maxArgs? : Option Nat) (k : Expr → MetaM FunInfo) : MetaM FunInfo := do
++  let shared := fn.isConst && (← getOptions).natNeZero Options.sharedScopeName
++  if shared then
++    if let some finfo ← keptFunInfo? fn maxArgs? (← getEnv) (← getMCtx) true then
++      if !fn.hasLevelMVar || (← computesAsRealized) then return finfo
    let key ← mkInfoCacheKey fn maxArgs?
    match (← get).cache.funInfo.find? key with
    | some finfo => return finfo
@@ -1340,7 +1402,12 @@ index 44ee46c..5396eb6 100644
          else
 -          realizeValue c { c, ls, maxArgs? : FunInfoEnvCacheKey } k
 -      | _ => k
-+          realizeValue c { c, ls, maxArgs? : FunInfoEnvCacheKey } (k fn)
++          let logged := (← getThe Core.State).snapshotTasks.size
++          let finfo ← realizeValue c { c, ls, maxArgs? : FunInfoEnvCacheKey } (k fn)
++          -- A message that the realization logged, the run logs at every query.
++          if shared && logged == (← getThe Core.State).snapshotTasks.size then
++            keepFunInfo fn maxArgs? (← getEnv) (← getMCtx) finfo
++          return finfo
 +      | _ => k fn
 +    -- Leaner: what it was written under (`noteCacheWriting`, B733).
 +    noteCacheWriting 1
@@ -1357,7 +1424,7 @@ index 44ee46c..5396eb6 100644
  private def collectDeps (fvars : Array Expr) (e : Expr) : Array Nat :=
    let rec visit (e : Expr) (deps : Array Nat) : Array Nat :=
      match e with
-@@ -58,22 +285,46 @@ private def collectDeps (fvars : Array Expr) (e : Expr) : Array Nat :=
+@@ -58,22 +318,46 @@ private def collectDeps (fvars : Array Expr) (e : Expr) : Array Nat :=
    let deps := visit e #[]
    deps.qsort (fun i j => i < j)
  
@@ -1416,7 +1483,7 @@ index 44ee46c..5396eb6 100644
      let fnType ← inferType fn
      withAtLeastTransparency TransparencyMode.default do
        forallBoundedTelescope fnType maxArgs? fun fvars type => do
-@@ -82,7 +333,7 @@ private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
+@@ -82,7 +366,7 @@ private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
          for h : i in *...fvars.size do
            let fvar := fvars[i]
            let decl ← getFVarLocalDecl fvar
@@ -1425,7 +1492,7 @@ index 44ee46c..5396eb6 100644
            let dependsOnHigherOrderOutParam :=
              !higherOrderOutParams.isEmpty
              && Option.isSome (decl.type.find? fun e => e.isFVar && higherOrderOutParams.contains e.fvarId!)
-@@ -130,7 +381,7 @@ private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
+@@ -130,7 +414,7 @@ private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
                        if (← whnf (← inferType arg)).isForall then
                          paramInfo := paramInfo.modify idx fun info => { info with higherOrderOutParam := true }
                          higherOrderOutParams := higherOrderOutParams.insert arg.fvarId!

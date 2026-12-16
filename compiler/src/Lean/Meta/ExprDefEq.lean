@@ -1979,9 +1979,32 @@ private def withProofIrrelTransparency (k : MetaM α) : MetaM α := do
   else
     withInferTypeConfig k
 
+/-- `isProofQuick e` from the declarations of imported constants (`library/constant_facts.h`): 0, 1 and 2 for `false`,
+`true` and `undef`, 4 for `undef` where Lean infers the type of `e` to find that it is no proof, as the declaration of
+the structure says whose field `e` is, and 3 where Lean's function is to answer. -/
+@[extern "lean_turbo_is_proof"]
+private opaque isProofByDecls (e : @& Expr) (env : @& Environment) (lctx : @& LocalContext)
+    (mctx : @& MetavarContext) : BaseIO UInt8
+
+/-- How many recursive calls inferring the type of a field may take: with less room than that below `maxRecDepth`, the
+unifier infers it, as Lean does. -/
+private def fieldTypeDepth : Nat := 128
+
+/-- `isProofQuick e`, or `false` where Lean infers the type of `e` to find that it is no proof. -/
+private def isProofAtDefEq (e : Expr) : MetaM LBool := do
+  if (← getOptions).natNeZero Options.sharedScopeName then
+    let r ← isProofByDecls e (← getEnv) (← getLCtx) (← getMCtx)
+    if r == 0 then return .false
+    if r == 1 then return .true
+    if r == 2 then return .undef
+    if r == 4 then
+      let ctx ← readThe Core.Context
+      return if ctx.currRecDepth + fieldTypeDepth < ctx.maxRecDepth then .false else .undef
+  isProofQuick e
+
 private def isDefEqProofIrrel (t s : Expr) : MetaM LBool := do
   if (← getConfig).proofIrrelevance then
-    match (← isProofQuick t) with
+    match (← isProofAtDefEq t) with
     | LBool.false =>
       pure LBool.undef
     | LBool.true  =>

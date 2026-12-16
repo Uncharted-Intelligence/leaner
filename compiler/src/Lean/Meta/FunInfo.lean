@@ -157,6 +157,13 @@ private def withOwnNameGenerator (x : MetaM α) : MetaM α := do
     setNGen saved
     IO.setNumHeartbeats heartbeats
 
+/-- Whether the run would compute the `FunInfo` that is realized in the imports' environment for an imported constant
+whose environment can realize values (see `funInfoSource`). -/
+private def computesAsRealized : MetaM Bool := do
+  if !(← realizedHere) || (← isDiagnosticsEnabled) then return false
+  let env ← getEnv
+  return (← agreesWithImportsCached env (← getOptions)) && !(← declaresImportedSmartUnfolding env)
+
 /-- How the run gets the `FunInfo` of `c` at universe metavariables. It is realized where `realizeValue` realizes the
 one the run would compute: `c` is imported, so that it is realized in the imports' environment, which agrees with the
 run's on what the computation reads (`agreesWithImports`), and the run's configuration is the realization's
@@ -193,6 +200,19 @@ private def loggingNothing (k : MetaM FunInfo) : MetaM FunInfo := do
       Core.setMessageLog log
       throw ex
 
+/-- What the thread keeps of the arguments of `fn`, an imported constant, the first `nargs?` of which are asked about, as
+`realizeValue` realizes it (`library/constant_facts.h`): the same for every run, and at all universes of which the same
+are zero, as a `FunInfo` reads them only to tell which arguments are proofs. With `fixed`, only where that is the same
+whatever the universe metavariables of `fn` are assigned. -/
+@[extern "lean_turbo_fun_info_find"]
+private opaque keptFunInfo? (fn : @& Expr) (nargs? : @& Option Nat) (env : @& Environment)
+    (mctx : @& MetavarContext) (fixed : Bool) : BaseIO (Option FunInfo)
+
+/-- Keeps `info`, which `realizeValue` gave, for `keptFunInfo?`. -/
+@[extern "lean_turbo_fun_info_keep"]
+private opaque keepFunInfo (fn : @& Expr) (nargs? : @& Option Nat) (env : @& Environment)
+    (mctx : @& MetavarContext) (info : @& FunInfo) : BaseIO Unit
+
 /-- The `FunInfo` of `c` at the universes `ls` that `realizeValue` realizes with `k`, kept by the run's shared scope
 (`sharedFunInfo`), or `none` where the realization failed. `realizeValue` keeps the failure and throws it again at every
 later query, which then computes the `FunInfo` in the run too, as Lean does at every query. -/
@@ -221,11 +241,15 @@ build `k` as a closure on every query, hits included. -/
   | .compute => return ← k fn
   | .computeAside => return ← withOwnNameGenerator (k fn)
   | .realize => pure ()
+  let shared := (← getOptions).natNeZero Options.sharedScopeName
+  if shared then
+    if let some finfo ← keptFunInfo? fn maxArgs? (← getEnv) (← getMCtx) false then return finfo
   let ls ← canonLevels ls
   let canonFn := mkConst c ls
   let key ← mkInfoCacheKey canonFn maxArgs?
   if let some finfo := (← get).cache.funInfo.find? key then return finfo
   let some finfo ← realizedFunInfo? c ls maxArgs? (k canonFn) | k fn
+  if shared then keepFunInfo fn maxArgs? (← getEnv) (← getMCtx) finfo
   -- Leaner: what it was written under (`noteCacheWriting`, B733).
   noteCacheWriting 1
   modify fun s => { s with cache := { s.cache with funInfo := s.cache.funInfo.insert key finfo } }
@@ -239,6 +263,10 @@ parameters 6 heartbeats per universe and 8 more than Lean's, and any other first
 Only a constant with universe metavariables, whose `FunInfo` Lean computes in the run, takes
 `canonFunInfo`. -/
 @[inline] private def checkFunInfoCache (fn : Expr) (maxArgs? : Option Nat) (k : Expr → MetaM FunInfo) : MetaM FunInfo := do
+  let shared := fn.isConst && (← getOptions).natNeZero Options.sharedScopeName
+  if shared then
+    if let some finfo ← keptFunInfo? fn maxArgs? (← getEnv) (← getMCtx) true then
+      if !fn.hasLevelMVar || (← computesAsRealized) then return finfo
   let key ← mkInfoCacheKey fn maxArgs?
   match (← get).cache.funInfo.find? key with
   | some finfo => return finfo
@@ -254,7 +282,12 @@ Only a constant with universe metavariables, whose `FunInfo` Lean computes in th
           -- by position instead.)
           canonFunInfo fn c ls maxArgs? k
         else
-          realizeValue c { c, ls, maxArgs? : FunInfoEnvCacheKey } (k fn)
+          let logged := (← getThe Core.State).snapshotTasks.size
+          let finfo ← realizeValue c { c, ls, maxArgs? : FunInfoEnvCacheKey } (k fn)
+          -- A message that the realization logged, the run logs at every query.
+          if shared && logged == (← getThe Core.State).snapshotTasks.size then
+            keepFunInfo fn maxArgs? (← getEnv) (← getMCtx) finfo
+          return finfo
       | _ => k fn
     -- Leaner: what it was written under (`noteCacheWriting`, B733).
     noteCacheWriting 1

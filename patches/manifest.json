@@ -11,6 +11,7 @@
     "compiler/src/kernel/closure_reduce.h",
     "compiler/src/kernel/flat_expr_map.h",
     "compiler/src/kernel/reduction_rule.h",
+    "compiler/src/library/constant_facts.h",
     "compiler/src/library/instance_walk.h",
     "compiler/src/library/meta_objects.h",
     "compiler/src/library/shared_keys.h",
@@ -232,7 +233,8 @@
     "compiler/tests/pkg/olean_ltar/lean-toolchain",
     "compiler/tests/pkg/olean_ltar/run_test.sh",
     "compiler/tests/elab/importedLookupMemo.lean",
-    "compiler/tests/elab/importedLookupDefs.lean"
+    "compiler/tests/elab/importedLookupDefs.lean",
+    "compiler/tests/elab/constantFacts.lean"
   ],
   "groups": [
     {

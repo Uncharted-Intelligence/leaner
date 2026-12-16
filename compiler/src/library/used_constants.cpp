@@ -813,6 +813,19 @@ static void charge_remembered(uint64_t work) {
     lean_turbo_note_memo_charge(before, work);
 }
 
+extern "C" lean_obj_res lean_turbo_note_charge(uint64_t at, uint64_t amount);
+
+/* Charges `work` heartbeats for a question that was answered natively: about what Lean's function takes to answer it.
+   It is logged as a recorded charge, and a count past half a limit is noted for it as for one made by
+   `Lean.Turbo.charge`: the checker then elaborates the candidate again, without the shared scope and so with Lean's
+   functions, and that elaboration decides. */
+static void charge_estimate(uint64_t work) {
+    if (work == 0) return;
+    uint64_t before = get_num_heartbeats();
+    add_heartbeats(work);
+    lean_turbo_note_charge(before, work);
+}
+
 extern "C" LEAN_EXPORT obj_res lean_turbo_unfoldable_find(b_obj_arg n, b_obj_arg env, uint64_t setting) {
     if (!g_unfoldable_memo_enabled) return lean_box(0);
     unfoldable_memo & memo = current_unfoldable_memo();
@@ -871,11 +884,13 @@ static void release_unfoldable_memo() {
 
 namespace shared_keys { static void release_all(); }
 namespace instance_walk { static void release_run(); }
+namespace constant_facts { static void release_all(); }
 
 // The tables hold objects of the run that built them, and of regions that may be unloaded.
 static void release_run_tables() {
     shared_keys::release_all();
     instance_walk::release_run();
+    constant_facts::release_all();
     release_defeq_failure_memo();
     release_shared_terms();
     release_unfoldable_memo();
@@ -1307,9 +1322,11 @@ extern "C" LEAN_EXPORT uint8_t lean_turbo_any_redeclared(b_obj_arg fvars) {
 }
 #include "library/shared_keys.h"
 #include "library/instance_walk.h"
+#include "library/constant_facts.h"
 namespace lean {
 void initialize_defeq_failure_memo() {
     shared_keys::initialize();
+    constant_facts::initialize();
     char const * failure_memo = std::getenv("LEANER_DEFEQ_FAILURE_MEMO");
     g_defeq_failure_memo_enabled = failure_memo && std::strcmp(failure_memo, "1") == 0;
     g_rewrite_memo_enabled = !std::getenv("LEANER_DISABLE_REWRITE_MEMO");
