@@ -705,6 +705,10 @@ def resetCache : MetaM Unit :=
 def mkExprConfigCacheKey (expr : Expr) : MetaM ExprConfigCacheKey :=
   return { expr, configKey := (← read).configKey }
 
+/-- `mkExprConfigCacheKey` under the configuration with the key `configKey`. -/
+def mkExprConfigCacheKeyAt (expr : Expr) (configKey : UInt64) : ExprConfigCacheKey :=
+  { expr, configKey }
+
 def mkDefEqCacheKey (lhs rhs : Expr) : MetaM DefEqCacheKey := do
   let configKey := (← read).configKey
   if Expr.quickLt lhs rhs then

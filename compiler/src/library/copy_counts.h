@@ -27,7 +27,7 @@ private:
     // What is put in, or else for how many variables. `g_all`: every term counts. `g_applied`: those that apply a
     // variable, which the lower bits tell.
     static constexpr uint32_t g_universes = UINT32_MAX, g_metavariables = UINT32_MAX - 1, g_all = UINT32_MAX - 2,
-        g_applied = 1 << 24;
+        g_level_metavariables = UINT32_MAX - 3, g_applied = 1 << 24;
     // Counts are found again by the address of the term, with what is stored in it beside its parts (its hash, its
     // flags and its range of loose variables): for ever where it is a declaration's, which stays, and otherwise for
     // the check.
@@ -68,6 +68,7 @@ private:
         case g_universes: return !has_param_univ(e);
         case g_metavariables: return !has_expr_mvar(e);
         case g_all: return false;
+        case g_level_metavariables: return !has_univ_mvar(e);
         default: return get_loose_bvar_range(e) <= offset;
         }
     }
@@ -106,7 +107,7 @@ private:
             place const & p = place_of(e.raw(), offset);
             if (p.m_stamp == m_run.m_stamp) return p.m_changes;
         }
-        uint32_t below = m_run.m_kind >= g_all ? 0 : offset + 1;
+        uint32_t below = m_run.m_kind >= g_level_metavariables ? 0 : offset + 1;
         bool r = false;
         switch (e.kind()) {
         case expr_kind::App:
@@ -217,7 +218,7 @@ private:
         if (k.m_term == e.raw() && k.m_kind == kind && k.m_data == get_data(e) &&
             (k.m_check == 0 || k.m_check == m_check)) return k.m_count;
         start(kind);
-        if (kind >= g_applied && kind < g_all) count_applied(e, 0, kind & 0xFFF, (kind >> 12) & 0xFFF);
+        if (kind >= g_applied && kind < g_level_metavariables) count_applied(e, 0, kind & 0xFFF, (kind >> 12) & 0xFFF);
         else changes(e, 0);
         uint32_t r = std::min(m_run.m_count, g_many);
         if (!m_run.m_short) k = {e.raw(), get_data(e), lean_is_persistent(e.raw()) ? 0 : m_check, kind, r};
@@ -258,6 +259,8 @@ public:
         for (size_t i = 0; i < n; i++) changes(es[i], 0);
         return std::min(m_run.m_count, g_many);
     }
+    // The terms in `e` that mention a universe metavariable.
+    uint32_t with_level_metavariables(expr const & e) { return has_univ_mvar(e) ? count(e, g_level_metavariables) : 0; }
     // All terms that `e` is made of.
     uint32_t of_all(expr const & e) { return count(e, g_all); }
 
@@ -274,9 +277,13 @@ public:
         mark(k, key);
         return true;
     }
-    // Each question starts with no marks, and takes its own back where nothing is charged for it.
+    // Each question starts with no marks, and takes its own back where nothing is charged for it, or those after the
+    // first `n` where nothing is for a part.
     void start_marks() { m_marks.clear(); }
-    void take_back() { for (; !m_marks.empty(); m_marks.pop_back()) *m_marks.back().m_slot = m_marks.back().m_old; }
+    size_t num_marks() const { return m_marks.size(); }
+    void take_back(size_t n) {
+        for (; m_marks.size() > n; m_marks.pop_back()) *m_marks.back().m_slot = m_marks.back().m_old;
+    }
     void end_check() {
         if (++m_check == 0) { m_check = 1; forget(); }
         std::fill(std::begin(m_once), std::end(m_once), 0);
@@ -311,8 +318,9 @@ public:
         for (marked & m : m_marks) meta_objects::drop(m.m_old.m_term);
         m_marks.clear();
     }
-    void take_back() {
-        for (; !m_marks.empty(); m_marks.pop_back()) {
+    size_t num_marks() const { return m_marks.size(); }
+    void take_back(size_t n) {
+        for (; m_marks.size() > n; m_marks.pop_back()) {
             place & p = *m_marks.back().m_place;
             meta_objects::drop(p.m_term);
             p = m_marks.back().m_old;
@@ -379,8 +387,10 @@ public:
         m_copies.start_marks();
         m_kept.start_marks();
     }
-    // Where nothing is charged for the question
-    void take_back() { m_copies.take_back(); m_kept.take_back(); }
+    // Where nothing is charged for the question, or for what was found since `here`
+    struct position { size_t m_copies, m_kept; };
+    position here() const { return {m_copies.num_marks(), m_kept.num_marks()}; }
+    void take_back(position p = {0, 0}) { m_copies.take_back(p.m_copies); m_kept.take_back(p.m_kept); }
     // Whether `key` is new in this run of `MetaM`.
     bool first(uint64_t key) { return m_copies.first(hash(key, m_meta_run)); }
     // Whether Lean is to find out what it keeps in this run of `e`, under what `key` tells.

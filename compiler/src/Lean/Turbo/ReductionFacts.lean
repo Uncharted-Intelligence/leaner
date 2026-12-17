@@ -81,4 +81,10 @@ def reductionOptions (opts : Options) : UInt64 :=
 @[export lean_turbo_realizing_config]
 def realizingConfig (_ : Unit) : UInt64 := (default : ConfigWithKey).key &&& 0xFE7000
 
+/-- The universe of `(a₁ : α₁) → … → β`, from those of the `αᵢ`, the last one first, and that of `β`
+(`inferForallType` in Lean/Meta/InferType.lean). -/
+@[export lean_turbo_arrow_universe]
+def arrowUniverse (us : List Level) (u : Level) : Level :=
+  (us.foldl (init := u) fun u v => mkLevelIMax' v u).normalize
+
 end Lean.Turbo.ReductionFacts

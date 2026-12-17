@@ -1348,6 +1348,7 @@ extern "C" LEAN_EXPORT uint8_t lean_turbo_any_redeclared(b_obj_arg fvars) {
 #include "library/instance_walk.h"
 #include "library/constant_facts.h"
 #include "library/weak_head.h"
+#include "library/infer_type.h"
 namespace lean {
 void initialize_defeq_failure_memo() {
     shared_keys::initialize();

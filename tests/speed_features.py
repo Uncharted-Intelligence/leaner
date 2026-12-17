@@ -2281,6 +2281,72 @@ class SpeedFeatures(unittest.TestCase):
                                       env=env)
                 self.assertEqual((done.returncode, done.stdout + done.stderr), (0, ""), args)
 
+    def test_types_that_lean_has_kept_decide_as_in_lean(self):
+        # Lean keeps the type of `f n` once it has found it, and finds it again after a tactic has declared `f` anew
+        # with another type, or has taken back what it had found `f`'s type to be. Then no instance for `Nat × Nat` is
+        # found where the type was `Foo` before, and one for `Foo` is, and `apply` fails or not by a type that is wrong
+        # by now. Native code found the type of `f n` as a part of `fun _ => f n` and did not leave it for later.
+        unfolds = ("theorem proof (Q : (Nat → Foo) → Prop) (h : ∀ g, Q g) (f : Nat → Foo) (n : Nat) :\n"
+                   "    Q (fun _ => f n) ∧ {goal} := by\n  constructor\n  · exact h _\n  · {at_f}\n"
+                   "    generalize f n = p\n    {uses}")
+        goals = "∀ (Q : (Nat → Foo) → Prop) (h : ∀ g, Q g) (f : Nat → Foo) (n : Nat), Q (fun _ => f n) ∧ {goal}"
+        foo = "def Foo := Nat × Nat\n"
+        equal, some = "Nonempty (Decidable (f n = f n))", "∃ a : Foo, a = f n"
+        good = ("axiom Good : (T : Type) → T → Prop\naxiom P : (Nat → Nat × Bool) → Prop\n"
+                "axiom viaBool (f : Nat → Nat × Bool) (n : Nat) (h : P (fun _ => f n)) : Good _ f\n"
+                "axiom anyP (g : Nat → Nat × Bool) (h : False) : P g\naxiom R : Nat × Nat → Prop\n"
+                "axiom viaNat (f : Nat → Nat × Nat) (n : Nat) (h : R (f n)) : Good _ f\n"
+                "axiom anyR (p : Nat × Nat) : R p\n")
+        tries = ("theorem proof (n : Nat) : ∃ T : Type, ∀ x : T, Good T x := by\n  apply Exists.intro\n  intro x\n"
+                 "  first\n    | (apply viaBool x n\n       apply anyP\n       fail)\n"
+                 "    | (apply viaNat x n\n       {then})")
+        # The header, the proof, its statement, and what `lean` says
+        expected = {
+            "no instance": (foo, unfolds.format(goal=equal, at_f="dsimp only [Foo] at f", uses=(
+                "have d := decEq p p\n    exact ⟨d⟩")), goals.format(goal=equal), False),
+            "an instance": (foo + "instance : Add Foo := ⟨fun a _ => a⟩\n", unfolds.format(
+                goal=some, at_f="unfold Foo at f", uses="have q := p + p\n    exact ⟨p, rfl⟩"),
+                goals.format(goal=some), True),
+            "fails": (good, tries.replace("{then}", "apply anyR"), "∀ n : Nat, ∃ T : Type, ∀ x : T, Good T x", False),
+            "is to fail": (good, tries.replace("{then}", "fail_if_success apply anyR\n       exact anyR (x n)"),
+                           "∀ n : Nat, ∃ T : Type, ∀ x : T, Good T x", True)}
+        for env in ({}, {"LEANER_DISABLE_NATIVE_WHNF": "1"}):
+            rows = batch([dict(request(i, cmd, header=header), statement=statement)
+                          for i, (header, cmd, statement, _) in expected.items()],
+                         "--mode", "pool", "--jobs", "1", env=env)
+            for row in rows:
+                with self.subTest(row=row["id"], env=env):
+                    self.assertIs(row["ok"], expected[row["id"]][3], row)
+
+    def test_types_are_charged_as_lean_counts_them(self):
+        # Lean counts a heartbeat for each node of a type that it copies, and copies it again where the term has a
+        # metavariable, as it does not keep the type then. Native code copies nothing. It counts what Lean would copy
+        # up to a limit, past which the question is Lean's, and what Lean has kept, which is gone where the caches are
+        # put back as they were. Past the limit on heartbeats, as in `lean`, these proofs fail.
+        large = ("theorem proof : True := by\n  run_tac do\n"
+                 "    let nat := Lean.mkConst ``Nat\n"
+                 "    let sums := (List.range 50000).foldl (init := Lean.Expr.bvar 0) fun e i =>\n"
+                 "      Lean.mkApp2 (Lean.mkConst ``Nat.add) e (Lean.mkRawNatLit i)\n"
+                 "    let type := Lean.Expr.forallE `n nat (.app (Lean.mkConst ``Fin) sums) .default\n"
+                 "    Lean.Meta.withLocalDeclD `h type fun h => do\n"
+                 "        let m ← Lean.Meta.mkFreshExprMVar nat\n        for _ in [0:3000] do\n"
+                 "          discard <| Lean.Meta.inferType (.app h m)\n          Lean.checkSystem \"loop\"\n  trivial")
+        put_back = ("theorem proof : True := by\n  have k := congrArg (fun x => [x]) (Eq.refl 1)\n  run_tac do\n"
+                    "    let nat := Lean.mkConst ``Nat\n"
+                    "    let inst ← Lean.Meta.synthInstance (.app (.const ``Lean.Grind.Semiring [0]) nat)\n"
+                    "    let m ← Lean.Meta.mkFreshExprMVar nat\n"
+                    "    let e := Lean.mkApp2 (.proj ``Lean.Grind.Semiring 20 inst) m (Lean.mkRawNatLit 1)\n"
+                    "    for _ in [0:400000] do\n"
+                    "      Lean.Meta.withoutModifyingMCtx do discard <| Lean.Meta.inferType e\n"
+                    "      Lean.checkSystem \"loop\"\n  trivial")
+        for env in ({}, {"LEANER_DISABLE_NATIVE_WHNF": "1"}):
+            rows = batch([request("large", large), request("put back", put_back)], "--mode", "pool", "--jobs", "2",
+                         env=env)
+            for row in rows:
+                with self.subTest(row=row["id"], env=env):
+                    self.assertFalse(row["ok"], row)
+                    self.assertTrue(any("maximum number of heartbeats (200000)" in e for e in row["errors"]), row)
+
     def test_a_typeclass_limit_set_past_half_with_recorded_charges_is_decided_doing_the_work(self):
         # As the test above, for a typeclass search's own limit set away from its default: the later searches took
         # their subgoals' answers from the shared scope (until B402), charged what deriving them cost in the first

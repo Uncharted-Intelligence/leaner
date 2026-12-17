@@ -162,17 +162,20 @@ check of the same worker, with `--shared-reductions`, which is off by default
 
 What the unifier and `simp` ask at nearly every step is answered in native code
 where it follows from imported declarations: the weak-head normal form of a term,
-what it unfolds to, and what it is stuck on, found without making the terms on
-the way; whether a term is a proof, read off the types of the constants in it;
+what it unfolds to, what it is stuck on, and its type, found without making the
+terms on the way; whether a term is a proof, read off the types of the constants in it;
 and what is known of a constant's arguments, which a worker keeps from one check
 to the next. Each answer is the one that Lean's functions return, or the question
 is left to them: where the candidate declared a constant on the way or changed
-how an imported one unfolds, where a step would infer a type or ask for an
-instance, where a term without variables reduces by what an option says, where a
+how an imported one unfolds, where a reduction would need the type of a term or
+an instance, where a term without variables reduces by what an option says, where
+the type of a term has a `let` or an assigned metavariable to take out, where a
 matcher's universes are unknown, where
-the reduction is long or near the recursion limit, and under
-traces and `diagnostics`. On the 10,000 Mathlib proofs, 100 million such answers
-were compared with Lean's, and none differed. They take 19% off the check
+the question is long or near the recursion limit, and under
+traces and `diagnostics`. A type that was read off the declaration of a variable goes into Lean's cache, as Lean
+keeps it: a tactic can declare the variable anew (`dsimp only … at h`), and Lean then still finds the old type.
+On the 10,000 Mathlib proofs, 109 million such answers
+were compared with Lean's, and none differed. They take 17% off the check
 time there (`LEANER_DISABLE_NATIVE_WHNF=1` and
 `LEANER_DISABLE_CONSTANT_FACTS=1` turn them off for comparisons).
 

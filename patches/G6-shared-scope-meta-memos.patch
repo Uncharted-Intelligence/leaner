@@ -192,7 +192,7 @@ index 25d2835..ef6ad5f 100644
    Returns the application `constName xs`.
    It tries to fill the implicit arguments before the last element in `xs`.
 diff --git a/src/Lean/Meta/Basic.lean b/src/Lean/Meta/Basic.lean
-index 1791b62..bb684f1 100644
+index 1791b62..0102e31 100644
 --- a/src/Lean/Meta/Basic.lean
 +++ b/src/Lean/Meta/Basic.lean
 @@ -2,6 +2,7 @@
@@ -227,7 +227,18 @@ index 1791b62..bb684f1 100644
  /-- Restore backtrackable parts of the state. -/
  def SavedState.restore (b : SavedState) : MetaM Unit := do
    b.core.restore
-@@ -710,6 +721,211 @@ def mkInfoCacheKey (expr : Expr) (nargs? : Option Nat) : MetaM InfoCacheKey :=
+@@ -694,6 +705,10 @@ def resetCache : MetaM Unit :=
+ def mkExprConfigCacheKey (expr : Expr) : MetaM ExprConfigCacheKey :=
+   return { expr, configKey := (← read).configKey }
+ 
++/-- `mkExprConfigCacheKey` under the configuration with the key `configKey`. -/
++def mkExprConfigCacheKeyAt (expr : Expr) (configKey : UInt64) : ExprConfigCacheKey :=
++  { expr, configKey }
++
+ def mkDefEqCacheKey (lhs rhs : Expr) : MetaM DefEqCacheKey := do
+   let configKey := (← read).configKey
+   if Expr.quickLt lhs rhs then
+@@ -710,6 +725,211 @@ def mkInfoCacheKey (expr : Expr) (nargs? : Option Nat) : MetaM InfoCacheKey :=
  @[inline] def resetSynthInstanceCache : MetaM Unit :=
    modifyCache fun c => {c with synthInstance := {}}
  
@@ -439,7 +450,7 @@ index 1791b62..bb684f1 100644
  @[inline] def modifyDiag (f : Diagnostics → Diagnostics) : MetaM Unit := do
    if (← isDiagnosticsEnabled) then
      modify fun { mctx, cache, zetaDeltaFVarIds, postponed, diag } => { mctx, cache, zetaDeltaFVarIds, postponed, diag := f diag }
-@@ -1349,7 +1565,10 @@ Recall that `.none < .reducible < .instances < .implicit < .default < .all`.
+@@ -1349,7 +1569,10 @@ Recall that `.none < .reducible < .instances < .implicit < .default < .all`.
  /-- Save cache, execute `x`, restore cache -/
  @[inline] private def savingCacheImpl (x : MetaM α) : MetaM α := do
    let savedCache := (← get).cache
@@ -451,7 +462,7 @@ index 1791b62..bb684f1 100644
  
  @[inline] def savingCache : n α → n α :=
    mapMetaM savingCacheImpl
-@@ -1986,7 +2205,44 @@ def withLocalInstancesImp (decls : List LocalDecl) (k : MetaM α) : MetaM α :=
+@@ -1986,7 +2209,44 @@ def withLocalInstancesImp (decls : List LocalDecl) (k : MetaM α) : MetaM α :=
  def withLocalInstances (decls : List LocalDecl) : n α → n α :=
    mapMetaM <| withLocalInstancesImp decls
  
@@ -496,7 +507,7 @@ index 1791b62..bb684f1 100644
    let ctx ← read
    let lctx := decls.foldl (fun (lctx : LocalContext) decl => lctx.addDecl decl) ctx.lctx
    withReader (fun ctx => { ctx with lctx := lctx }) do
-@@ -2018,10 +2274,11 @@ Removes `fvarId` from the local context, and replaces occurrences of it with `e`
+@@ -2018,10 +2278,11 @@ Removes `fvarId` from the local context, and replaces occurrences of it with `e`
  It is the responsibility of the caller to ensure that `e` is well-typed in the context
  of any occurrence of `fvarId`.
  -/
@@ -511,7 +522,7 @@ index 1791b62..bb684f1 100644
  
  /--
  `withNewMCtxDepth k` executes `k` with a higher metavariable context depth,
-@@ -2109,6 +2366,8 @@ def withoutModifyingMCtx : n α → n α :=
+@@ -2109,6 +2370,8 @@ def withoutModifyingMCtx : n α → n α :=
        x
      finally
        modify fun s => { s with cache, mctx }
@@ -520,7 +531,7 @@ index 1791b62..bb684f1 100644
  
  /--
  Ensures that the user names of all local declarations after index `idx` have a macro scope.
-@@ -2173,27 +2432,35 @@ def setInlineAttribute (declName : Name) (kind := Compiler.InlineAttributeKind.i
+@@ -2173,27 +2436,35 @@ def setInlineAttribute (declName : Name) (kind := Compiler.InlineAttributeKind.i
    | .ok env    => setEnv env
    | .error msg => throwError msg
  
@@ -572,7 +583,7 @@ index 1791b62..bb684f1 100644
  
  /-- Given `e` of the form `fun (a_1 : A_1) ... (a_n : A_n) => t[a_1, ..., a_n]` and `p_1 : A_1, ... p_n : A_n`, return `t[p_1, ..., p_n]`.
     It uses `whnf` to reduce `e` if it is not a lambda -/
-@@ -2282,7 +2549,7 @@ def ppExprWithInfos (e : Expr) : MetaM FormatWithInfos := do
+@@ -2282,7 +2553,7 @@ def ppExprWithInfos (e : Expr) : MetaM FormatWithInfos := do
  /-- Pretty-print the given expression. -/
  def ppExpr (e : Expr) : MetaM Format := (·.fmt) <$> ppExprWithInfos e
  
@@ -581,7 +592,7 @@ index 1791b62..bb684f1 100644
    let s ← saveState
    try x catch _ => s.restore; y ()
  
-@@ -2470,7 +2737,7 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
+@@ -2470,7 +2741,7 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
    are not sure whether `x` really succeeded or not.
  -/
  @[specialize] def checkpointDefEq (x : MetaM Bool) (mayPostpone : Bool := true) : MetaM Bool := do
@@ -590,7 +601,7 @@ index 1791b62..bb684f1 100644
    /-
      It is not safe to use the `isDefEq` cache between different `isDefEq` calls.
      Reason: different configuration settings, and result depends on the state of the `MetavarContext`
-@@ -2504,9 +2771,134 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
+@@ -2504,9 +2775,134 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
  def isLevelDefEq (u v : Level) : MetaM Bool :=
    checkpointDefEq (mayPostpone := true) <| Meta.isLevelDefEqAux u v
  
@@ -728,7 +739,7 @@ index 1791b62..bb684f1 100644
      /-
      The following `resetDefEqPermCaches` is a workaround. Without it the test suite fails, and we probably cannot compile complex libraries such as Mathlib.
      TODO: investigate why we need this reset.
-@@ -2528,6 +2920,29 @@ def isExprDefEq (t s : Expr) : MetaM Bool :=
+@@ -2528,6 +2924,29 @@ def isExprDefEq (t s : Expr) : MetaM Bool :=
      -/
      resetDefEqPermCaches
      checkpointDefEq (mayPostpone := true) <| Meta.isExprDefEqAux t s
@@ -1679,7 +1690,7 @@ index 830ee45..a048428 100644
  /--
  As with `getUnfoldableConst?` but return `none` instead of failing if the constant is not found.
 diff --git a/src/Lean/Meta/InferType.lean b/src/Lean/Meta/InferType.lean
-index 0e3d57a..bd58968 100644
+index 0e3d57a..86ea55d 100644
 --- a/src/Lean/Meta/InferType.lean
 +++ b/src/Lean/Meta/InferType.lean
 @@ -213,9 +213,14 @@ private def inferFVarType (fvarId : FVarId) : MetaM Expr := do
@@ -1697,6 +1708,84 @@ index 0e3d57a..bd58968 100644
        return type
  
  /--
+@@ -233,9 +238,8 @@ because it overrides unrelated configurations.
+     else
+       withConfig (fun cfg => { cfg with beta := true, iota := true, zeta := true, zetaHave := true, zetaDelta := true, proj := .yesWithDelta, etaStruct := .all }) x
+ 
+-set_option compiler.ignoreBorrowAnnotation true in
+-@[export lean_infer_type]
+-def inferTypeImp (e : Expr) : MetaM Expr :=
++/-- `inferTypeImp`, found here. -/
++private def inferTypeByLean (e : Expr) : MetaM Expr :=
+   let rec infer (e : Expr) :  MetaM Expr := do
+     match e with
+     | .const c []    => inferConstType c []
+@@ -253,6 +257,65 @@ def inferTypeImp (e : Expr) : MetaM Expr :=
+     | .letE ..       => checkInferTypeCache e (inferLambdaType e)
+   withIncRecDepth <| withInferTypeConfig (infer e)
+ 
++/-- The type of `e`, found natively (`library/infer_type.h`): the very term that `inferTypeByLean` returns, or `.bvar 0`
++where that is to find it, as it takes more than reading what the imports and the contexts declare, or throws.
++`zetaDelta`: 1 if variables with a value are unfolded by name, plus 2 if those unfolded are recorded. -/
++@[extern "lean_turbo_infer_type"]
++private opaque inferNative (e : @& Expr) (zetaDelta : UInt8) (config : UInt64) (lctx : @& LocalContext)
++    (s : @& IO.Ref Meta.State) (cs : @& IO.Ref Core.State) (options : @& Options) (depth maxDepth : @& Nat) :
++    BaseIO Expr
++
++/-- Asked right after `inferNative`: the key of the configuration under which what it found is to be kept, or 0 where it
++is kept already, or is not to be. With its highest bit set, the types of parts of the term are to be kept too
++(`inferredParts`), and with the next one only these. -/
++@[extern "lean_turbo_inferred_under"]
++private opaque inferredUnder : BaseIO UInt64
++
++/-- Parts of the term that `inferNative` was asked about, each followed by its type: those that `inferTypeByLean` would
++have kept and that depend on how a variable is declared. It finds them again when the variable is declared anew
++(`replaceLocalDeclDefEq`), or when a metavariable in its type loses the value that it had, so that it must find them after
++a native answer too. -/
++@[extern "lean_turbo_inferred_parts"]
++private opaque inferredParts : BaseIO (Array Expr)
++
++/-- Keeps the types of `inferredParts` as `checkInferTypeCache` does. What this counts was charged with the answer. -/
++@[noinline] private def keepInferredParts (configKey : UInt64) : MetaM Unit := do
++  let start ← IO.getNumHeartbeats
++  let parts ← inferredParts
++  noteCacheWriting 0
++  for i in [0:parts.size / 2] do
++    modifyInferTypeCache fun c => c.insert (mkExprConfigCacheKeyAt parts[2 * i]! configKey) parts[2 * i + 1]!
++  noteCacheWritten 0
++  IO.setNumHeartbeats start
++
++/-- Keeps the type of `e` as `checkInferTypeCache` does, under the configuration that `inferredUnder` tells. -/
++@[noinline] private def keepInferred (e type : Expr) (under : UInt64) : MetaM Unit := do
++  let configKey := under &&& 0x3FFFFFFFFFFFFFFF
++  if under != configKey then keepInferredParts configKey
++  if under &&& 0x4000000000000000 == 0 then
++    let key := mkExprConfigCacheKeyAt e.consumeMData configKey
++    noteCacheWriting 0
++    modifyInferTypeCache fun c => c.insert key type
++    noteCacheWritten 0
++
++set_option compiler.ignoreBorrowAnnotation true in
++@[export lean_infer_type]
++def inferTypeImp (e : Expr) : MetaM Expr := fun ctx s cctx cs => do
++  let asks := match e with
++    | .app .. | .proj .. | .lam .. | .forallE .. | .mdata .. => true
++    | _ => false
++  -- The bootstrap compiler interprets this function, without the native code.
++  if !asks || Internal.isStage0 () || ctx.hasCustomCanUnfoldPredicate then inferTypeByLean e ctx s cctx cs
++  else
++    let zetaDelta : UInt8 := if ctx.trackZetaDelta then (if ctx.zetaDeltaSet.isEmpty then 2 else 3)
++      else if ctx.zetaDeltaSet.isEmpty then 0 else 1
++    let type ← inferNative e zetaDelta ctx.nativeConfigKey ctx.lctx s cs cctx.options cctx.currRecDepth cctx.maxRecDepth
++    if type matches .bvar 0 then inferTypeByLean e ctx s cctx cs
++    else
++      let under ← inferredUnder
++      if under != 0 then keepInferred e type under ctx s cctx cs
++      return type
++
+ /--
+ Return `LBool.true` if given level is always equivalent to universe level zero.
+ 
 diff --git a/src/Lean/Meta/Offset.lean b/src/Lean/Meta/Offset.lean
 index aff0cf2..e41fc97 100644
 --- a/src/Lean/Meta/Offset.lean
