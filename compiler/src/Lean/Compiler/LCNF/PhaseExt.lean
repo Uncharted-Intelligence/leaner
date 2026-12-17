@@ -179,6 +179,9 @@ private def leanerOnlyDecls : NameSet :=
   |>.insert (mkPrivateNameCore `Lean.Environment `Lean.Environment.turboHold)
   |>.insert (mkPrivateNameCore `Lean.ExtraModUses `Lean.aliasForMemos)
   |>.insert (mkPrivateNameCore `Lean.ExtraModUses `Lean.extraModUses.record)
+  |>.insert `Lean.Meta.noteCachePutBack
+  |>.insert `Lean.Meta.noteCountedRead
+  |>.insert `Lean.Meta.readCounts
 
 /-- Leaner: whether `declName`, or the declaration of which it is a compiler-made variant, exists only in Leaner. -/
 private def isLeanerOnlyDecl (declName : Name) : Bool :=

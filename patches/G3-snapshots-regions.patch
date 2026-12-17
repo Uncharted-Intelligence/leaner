@@ -94,7 +94,7 @@ index 4fc00fa..cb1d7ba 100644
 +
  end Lean
 diff --git a/src/Lean/Compiler/LCNF/PhaseExt.lean b/src/Lean/Compiler/LCNF/PhaseExt.lean
-index 1c0e61d..ea890a7 100644
+index 1c0e61d..b98b9a0 100644
 --- a/src/Lean/Compiler/LCNF/PhaseExt.lean
 +++ b/src/Lean/Compiler/LCNF/PhaseExt.lean
 @@ -8,6 +8,7 @@ module
@@ -105,7 +105,7 @@ index 1c0e61d..ea890a7 100644
  
  public section
  
-@@ -150,6 +151,68 @@ def mkSigDeclExt (phase : Phase) (name : Name := by exact decl_name%) :
+@@ -150,6 +151,71 @@ def mkSigDeclExt (phase : Phase) (name : Name := by exact decl_name%) :
  
  builtin_initialize impureSigExt : SigExt .impure ← mkSigDeclExt .impure
  
@@ -137,6 +137,9 @@ index 1c0e61d..ea890a7 100644
 +  |>.insert (mkPrivateNameCore `Lean.Environment `Lean.Environment.turboHold)
 +  |>.insert (mkPrivateNameCore `Lean.ExtraModUses `Lean.aliasForMemos)
 +  |>.insert (mkPrivateNameCore `Lean.ExtraModUses `Lean.extraModUses.record)
++  |>.insert `Lean.Meta.noteCachePutBack
++  |>.insert `Lean.Meta.noteCountedRead
++  |>.insert `Lean.Meta.readCounts
 +
 +/-- Leaner: whether `declName`, or the declaration of which it is a compiler-made variant, exists only in Leaner. -/
 +private def isLeanerOnlyDecl (declName : Name) : Bool :=
@@ -174,7 +177,7 @@ index 1c0e61d..ea890a7 100644
  def getDeclCore? (env : Environment) (ext : DeclExt pu) (declName : Name) : Option (Decl pu) :=
    findExtEntry? env ext declName findDeclAtSorted? (·.find?)
  
-@@ -157,10 +220,12 @@ def getSigCore? (env : Environment) (ext : SigExt pu) (declName : Name) : Option
+@@ -157,10 +223,12 @@ def getSigCore? (env : Environment) (ext : SigExt pu) (declName : Name) : Option
    findExtEntry? env ext declName findSigAtSorted? (·.find?)
  
  def getBaseDecl? (declName : Name) : CoreM (Option (Decl .pure)) := do

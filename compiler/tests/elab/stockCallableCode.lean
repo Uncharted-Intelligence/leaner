@@ -32,13 +32,33 @@ declaration of that name. -/
 def reuseSpecialization (j : Json) : Except String Bool :=
   j.getObjValAs? Bool "b"
 
+/-- `savingCache`, inlined here, called `Lean.Meta.noteCachePutBack`, which tells Leaner's native code that Meta's
+caches were put back (B857). -/
+def inlineSavingCache (x : MetaM Nat) : MetaM Nat :=
+  savingCache x
+
+/-- `withoutModifyingMCtx`, specialized here, called `Lean.Meta.noteCachePutBack` too (B857). -/
+def specWithoutModifyingMCtx (x : MetaM Nat) : MetaM Nat :=
+  withoutModifyingMCtx x
+
+/-- `whnfEasyCases`, specialized here, called `Lean.Meta.readCounts` and `Lean.Meta.noteCountedRead`, which note the
+declarations of the variables that a run reads (B857). -/
+def specWhnfEasyCases (e : Expr) : MetaM Expr :=
+  whnfEasyCases e fun e => return e
+
+/-- Declarations that only Leaner has and that Lean's own functions call (`leanerOnlyDecls` in
+`Lean.Compiler.LCNF.PhaseExt`), each with the variants the compiler makes of it, as `f._boxed`. -/
+def leanerOnly : List Name :=
+  [`Lean.Meta.saveStateUncounted, `Lean.Elab.Term.narrowOldTacSnap, `Lean.Options.natNeZero,
+    `Lean.Meta.noteCachePutBack, `Lean.Meta.noteCountedRead, `Lean.Meta.readCounts]
+
 /-- The declarations of other modules that this file's compiled code calls and that stock Lean may lack: Leaner's own
-(`Lean.Turbo.*`, `instantiateMVarsCoreFast`) and the specializations that other modules made. -/
+(`Lean.Turbo.*`, `instantiateMVarsCoreFast`, `leanerOnly`) and the specializations that other modules made. -/
 def foreignCallees (env : Environment) : Array Name :=
   (IR.collectUsedDecls env (IR.getDecls env)).filter fun n =>
     (env.getModuleIdxFor? n).isSome &&
       ((`Lean.Turbo).isPrefixOf n || n.components.any (· == `instantiateMVarsCoreFast) ||
-        n.components.any (· == `_at_))
+        n.components.any (· == `_at_) || leanerOnly.any (·.isPrefixOf n))
 
 #eval show CoreM Unit from do
   let names := foreignCallees (← getEnv)
