@@ -136,6 +136,8 @@ axiom twice (f : Nat → Nat) : Same ((g : Nat → Nat) → Fin (g (f 0)))
 def Behind (β : Type) : Type 1 := (Nat → Type) → β
 axiom within (n : Nat) : Behind (Nat → Fin n)
 axiom within' (α : Type) : Behind (Nat → α)
+def After (α : Type) : Type := (Nat → Nat) → α
+axiom after (p : Nat → Type) : After (p 3)
 
 unsafe def loadsExtensionsImpl : IO Unit := enableInitializersExecution
 @[implemented_by loadsExtensionsImpl] opaque loadsExtensions : IO Unit
@@ -410,6 +412,26 @@ run_meta withImported do
         for smart in [true, false] do withOptions (smartUnfolding.set · smart) do
           expect s!"the first of {what}" (.proj ``Prod 0 x) answered
           expect s!"a part of the first of {what}" (.proj ``Prod 1 (.proj ``Prod 0 x)) (answered := false)
+
+-- So is the normal form of a type of which a function that is put in drops the only variable.
+run_meta withImported do
+  withLocalDeclD `x nat fun x => do
+    let takes := arrow `p (arrow `a nat (arrow `b nat (mkSort 1))) (mkApp2 (.bvar 0) x (number 3))
+    withLocalDeclD `f takes fun f => do
+      let first (type : Expr) := .proj ``Prod 0 (.app f (fn `a nat (fn `b nat type)))
+      for smart in [true, false] do withOptions (smartUnfolding.set · smart) do
+        expect "the first of a pair with a variable" (first (mkApp2 (mkConst ``Prod [0, 0]) (fin (.bvar 1)) nat))
+        expect "the first of so many pairs" (first (.app (mkConst ``Pairs) (.bvar 0))) (answered := false)
+
+-- A family of types that gives an arrow: what comes after its argument is put in with it, in one step, so that a
+-- constant loses its metadata where Lean puts a function in.
+run_meta withImported do
+  let p := fn `k nat (arrow `g (arrow `a nat nat) (fin (.app (.bvar 0) (number 0))))
+  let succ := mkConst ``Nat.succ
+  for (what, f) in [("a function", fn `x nat (.bvar 0)), ("a constant", succ), ("a marked constant", .mdata {} succ)] do
+    expect s!"a family of arrows applied to {what}" (mkApp2 (mkConst ``after) p f)
+    expect s!"{what} and a marked constant" (mkApp3 (mkConst ``after) p f (.mdata {} succ))
+    expect s!"{what} and a constant" (mkApp3 (mkConst ``after) p f succ)
 
 -- Values in values in values: they are put in as deep as the stack allows, and at most 256 deep.
 run_meta withImported do

@@ -756,7 +756,10 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read_in_memory(b_obj_arg o
 #endif
 }
 
+void drop_region_memos();   // used_constants.cpp
+
 extern "C" LEAN_EXPORT obj_res lean_compacted_region_free(obj_arg region, object *) {
+    drop_region_memos();
     char * buffer = region_buffer(region);
     size_t full_sz = region_size(region);
     bool is_mmap = lean_ctor_get_uint8(region, sizeof(void*) * 5) != 0;

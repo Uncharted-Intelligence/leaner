@@ -1260,6 +1260,8 @@ structure StuckAttempt where
   recDepth : Nat
   maxRecDepth : Nat
   heartbeats : Nat
+  /-- How many times Meta's caches had been emptied (`Meta.cacheResets`). -/
+  resets : UInt64
   /-- The instantiated types and values of the local declarations the search reads, in the order
   `dependenciesWithoutMVars` visits them: a restore can undo an assignment inside one (a let value `x := ?v`) and a
   later step make another, with the free variable and the problem's type unchanged. -/
@@ -1268,6 +1270,8 @@ structure StuckAttempt where
 /-- Instance problems whose last attempt was stuck, by metavariable id. One bounded table per
 process, used with `synthInstance.stuckMemo`. -/
 builtin_initialize stuckInstancesRef : IO.Ref (MVarIdMap StuckAttempt) ← IO.mkRef {}
+
+builtin_initialize Turbo.beforeRegionsFreed do stuckInstancesRef.set {}
 
 /-- The free variables of `e` appended to `acc`, each once. -/
 private partial def fvarsOf (e : Expr) (acc : Array FVarId) : Array FVarId :=
@@ -1281,10 +1285,10 @@ private partial def fvarsOf (e : Expr) (acc : Array FVarId) : Array FVarId :=
   | _ => acc
 
 /-- The local declarations an instance search for `type` can read, instantiated, if none of them mentions a
-metavariable: those of the free variables of `type` and of the local instances, and transitively of their
-types and values, each type followed by its value. The other declarations of the context do not take part in
-the search. A declaration keeps the metavariables of its elaboration (the universe of `[CommRing R]`, assigned
-long ago), so they are instantiated first. -/
+metavariable, and the run has met no variable declared otherwise (`Meta.variablesClosed`): those of the free variables
+of `type` and of the local instances, and transitively of their types and values, each type followed by its value. The
+other declarations of the context do not take part in the search. A declaration keeps the metavariables of its
+elaboration (the universe of `[CommRing R]`, assigned long ago), so they are instantiated first. -/
 private def dependenciesWithoutMVars (decl : MetavarDecl) (type : Expr) : TermElabM (Option (Array Expr)) := do
   let mut todo := decl.localInstances.foldl (fun acc li => fvarsOf li.fvar acc) (fvarsOf type #[])
   let mut decls := #[]
@@ -1301,6 +1305,8 @@ private def dependenciesWithoutMVars (decl : MetavarDecl) (type : Expr) : TermEl
     if let some v := dValue? then
       decls := decls.push v
       todo := fvarsOf v todo
+  if !todo.isEmpty then
+    if ← Meta.variablesClosed then return none
   return some decls
 
 /-- `type` with its metavariables abstracted, their types included, which a search reads too: a
@@ -1358,15 +1364,18 @@ type's metavariables (`stuckClosure?`), the instances, reducibility settings, cl
 hints of the environment, which `open … in` changes for a part of a term and a metaprogram in `CoreM`, and the scope
 of a module (`sameInstanceStates`), and the options, the configuration and the `synthPending` depth, and Lean's caches,
 which can hold an answer found under other settings (B687) until they are emptied, as `open … in` empties them, and Lean
-then searches again (B728). `rememberStuck` records such attempts with all of these, where Meta's caches were clean
-(`Meta.cachesClean`) when the attempt started and when it ended, and this
-skips a repetition only where all of them are the same and the caches are clean. Metavariable ids are only unique within a run,
-but a stale entry with all of these the same describes an attempt that would be stuck as well. A skipped
-repetition also starts no deeper than the attempt, under the same recursion limit: one that starts deeper can
-reach `maxRecDepth` where the attempt did not, and Lean's search then fails, as when a `▸` nested deep in a term
-retries a numeral's `OfNat ?α n` first met where it is written (B327). An attempt that started above its limit is not
-recorded (`rememberStuck`): it could not reach the limit, since `withIncRecDepth` compares for equality, where a
-repetition below the limit can (B331).
+then searches again (B728). The attempt made again also leaves in the emptied caches the types it finds, of `f k` say,
+which Lean goes on reading after a tactic has changed the type of `f` in place: where the problem reads a variable, the
+caches must not have been emptied since (B835). And where `f` is declared as it was again, after a `first` has gone
+back, they can hold the type that `f k` had meanwhile: a run that met a variable declared otherwise skips nothing that
+reads one (B847). `rememberStuck` records such attempts with all of these, where Meta's caches were clean
+(`Meta.cachesClean`) when the attempt started and when it ended, and this skips a repetition only where all of them are
+the same and the caches are clean. Metavariable ids are only unique within a run, but a stale entry with all of these
+the same describes an attempt that would be stuck as well. A skipped repetition also starts no deeper than the attempt,
+under the same recursion limit: one that starts deeper can reach `maxRecDepth` where the attempt did not, and Lean's
+search then fails, as when a `▸` nested deep in a term retries a numeral's `OfNat ?α n` first met where it is written
+(B327). An attempt that started above its limit is not recorded (`rememberStuck`): it could not reach the limit, since
+`withIncRecDepth` compares for equality, where a repetition below the limit can (B331).
 
 Lean attempts the problem again, so a skip returns the heartbeats that the recorded attempt took, for
 the caller to charge: the memo saves time, not heartbeats. Looking up and recording are not charged. -/
@@ -1385,6 +1394,7 @@ private def stuckUnchanged (instMVar : MVarId) (type : Expr) (clean : Bool) : Te
   unless closure.equal s.closure do return none
   let some decls ← dependenciesWithoutMVars (← instMVar.getDecl) type | return none
   unless decls.size == s.decls.size && (decls.zip s.decls).all fun (a, b) => a.equal b do return none
+  unless decls.isEmpty || s.resets == (← Meta.cacheResets) do return none
   return some s.heartbeats
 
 /-- Records a stuck attempt that took `heartbeats`, where Meta's caches were clean when it started (`clean`) and still
@@ -1402,7 +1412,7 @@ private def rememberStuck (instMVar : MVarId) (type : Expr) (heartbeats : Nat) (
   let attempt : StuckAttempt :=
     { depth := (← getMCtx).depth, type, closure, env := ← getEnv, opts, configKey,
       synthPendingDepth, univApprox, recDepth := core.currRecDepth, maxRecDepth := core.maxRecDepth, heartbeats,
-      decls }
+      resets := ← Meta.cacheResets, decls }
   stuckInstancesRef.modify fun m =>
     (if m.size < 4096 then m else {}).insert instMVar attempt
 

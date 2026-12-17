@@ -1484,7 +1484,7 @@ index fe45e3a..fe49516 100644
    let m := reducibilityExtraExt.getState env
    if let some status := m.find? declName then
 diff --git a/src/library/module.cpp b/src/library/module.cpp
-index 402e522..0a91935 100644
+index 402e522..bc890cd 100644
 --- a/src/library/module.cpp
 +++ b/src/library/module.cpp
 @@ -5,9 +5,12 @@ Released under Apache 2.0 license as described in the file LICENSE.
@@ -1798,7 +1798,7 @@ index 402e522..0a91935 100644
          region_reader reader(
              data_section_sz, buffer + data_section_off,
              base_addr + data_section_off,
-@@ -618,6 +742,20 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
+@@ -618,7 +742,24 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
      }
  }
  
@@ -1816,10 +1816,14 @@ index 402e522..0a91935 100644
 +#endif
 +}
 +
++void drop_region_memos();   // used_constants.cpp
++
  extern "C" LEAN_EXPORT obj_res lean_compacted_region_free(obj_arg region, object *) {
++    drop_region_memos();
      char * buffer = region_buffer(region);
      size_t full_sz = region_size(region);
-@@ -628,6 +766,7 @@ extern "C" LEAN_EXPORT obj_res lean_compacted_region_free(obj_arg region, object
+     bool is_mmap = lean_ctor_get_uint8(region, sizeof(void*) * 5) != 0;
+@@ -628,6 +769,7 @@ extern "C" LEAN_EXPORT obj_res lean_compacted_region_free(obj_arg region, object
      // refcount-free buffer object, so it needs no decrement.
      lean_ctor_set(region, 1, lean_box(0));
      lean_dec_ref(region);
@@ -1827,7 +1831,7 @@ index 402e522..0a91935 100644
      if (is_mmap) {
  #if defined(__has_feature)
  #if __has_feature(address_sanitizer)
-@@ -645,4 +784,209 @@ extern "C" LEAN_EXPORT obj_res lean_compacted_region_free(obj_arg region, object
+@@ -645,4 +787,209 @@ extern "C" LEAN_EXPORT obj_res lean_compacted_region_free(obj_arg region, object
      return lean_io_result_mk_ok(lean_box(0));
  }
  

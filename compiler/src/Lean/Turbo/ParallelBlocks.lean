@@ -9,6 +9,7 @@ public import Lean.Elab.SyntheticMVars
 public import Lean.Elab.Tactic.BuiltinTactic
 import Lean.AddDecl
 import Lean.Meta.SharedScope
+import all Lean.ExtraModUses  -- for what a block records of the modules it uses
 import Lean.Util.FoldConsts
 import Lean.Util.CollectLevelParams
 import Std.Data.HashMap
@@ -636,6 +637,17 @@ def localRefs (env : Environment) (lemmas : Array Lemma) (v : Expr) : Array (Nam
       if let some info := env.find? c then refs := refs.push (c, fingerprint info)
   return refs
 
+/-- The module uses (`recordExtraModUse`) that `env` has and `env0` has not. -/
+def addedUses (env0 env : Environment) : Array ExtraModUse :=
+  let known := extraModUses.getState (asyncMode := .local) env0
+  ((extraModUses.getEntries (asyncMode := .local) env).filter (!known.contains ·)).reverse.toArray
+
+/-- Adds the module uses that a block left in another process, where they are missing: the commands after this one find
+them, as in `lean`, and empty no caches by adding them first (B842). Nor does this, as `lean` does nothing here. -/
+def recordUses (uses : Array ExtraModUse) : CoreM Unit :=
+  modify fun s => { s with env := uses.foldl (init := s.env) fun env use =>
+    if (extraModUses.getState (asyncMode := .local) env).contains use then env else extraModUses.addEntry env use }
+
 /-- What a helper reports for a block it proved: the messages the block logged and, when it can be sent,
 its closed proof (an admitted goal's `sorry` included) with the lemmas it made and the constants of this file it
 names (`localRefs`). -/
@@ -671,9 +683,13 @@ def encodeLemma (l : Lemma) : Codec.M Unit := do
   Codec.nat l.limits.maxRecDepth
 
 def encodeReport (messages : Array SerialMessage) (proof? : Option (ByteArray × Array Lemma × Array (Name × UInt64)))
-    (statement : UInt64 := 0) : Except String ByteArray :=
+    (statement : UInt64 := 0) (uses : Array ExtraModUse := #[]) : Except String ByteArray :=
   Codec.runWriter do
     Codec.nat statement.toNat
+    Codec.nat uses.size
+    for u in uses do
+      encodeTerm (.const u.module [])
+      Codec.byte ((if u.isExported then 1 else 0) + (if u.isMeta then 2 else 0))
     Codec.nat messages.size
     for m in messages do Codec.str (toJson m).compress
     match proof? with
@@ -698,7 +714,7 @@ def emitResult (s : Session) (j : Nat) (auxName : Name) (decl : MetavarDecl) (fv
   let report? ← try
       let (messages, proof?) ← blockReport auxName decl fvars mvarId msgs0 env0
       -- The statement the report is for, which the parent compares with the block it settles (B605).
-      pure (encodeReport messages proof? (← closeType decl fvars).hash).toOption
+      pure (encodeReport messages proof? (← closeType decl fvars).hash (addedUses env0 (← getEnv))).toOption
     catch _ => pure none
   -- The charges among them, and an overflow they made, go to the parent, whose elaboration this block is part of: an
   -- overflow there is elaborated again, doing the work, as in one process (B280). Charges the log cannot count are
@@ -764,6 +780,7 @@ def claimOrLeave (s : Session) (mvarId : MVarId) (decl : MetavarDecl) (fvars : A
   let type ← closeType decl fvars
   let params ← theoremLevels s type
   mvarId.assign (← placeholder decl name params fvars)
+  noteLeft (fvars.filterMap (decl.lctx.findFVar? ·)) (← getMCtx)
   leaveToHelper s.id j mvarId decl fvars name type params rerun
   return none
 
@@ -831,6 +848,8 @@ structure Report where
   refs       : Array (Name × UInt64) := #[]
   /-- The hash of the statement of the block the report is for, in the helper (`closeType`); 0 for none. -/
   statement  : UInt64 := 0
+  /-- The module uses that the block recorded (`addedUses`). -/
+  uses       : Array ExtraModUse := #[]
 
 def decodeNames : Codec.D (List Name) := do
   let n ← Codec.rnat
@@ -862,10 +881,22 @@ def decodeMessages : Codec.D (Array SerialMessage) := do
     | .error e => throw e
   return messages
 
-def decodeBody : Codec.D (UInt64 × Array SerialMessage × Option (Expr × Array Lemma) × Array (Name × UInt64)) := do
+def decodeUses : Codec.D (Array ExtraModUse) := do
+  let n ← Codec.rnat
+  let mut uses := #[]
+  for _ in [:n] do
+    let .const module _ ← decodeTerm | throw "bad module"
+    let flags ← Codec.rbyte
+    uses := uses.push { module, isExported := flags &&& 1 != 0, isMeta := flags &&& 2 != 0 }
+  return uses
+
+/-- A report without its heartbeats (`heartbeatHeader`). -/
+def decodeBody : Codec.D Report := do
   let statement := (← Codec.rnat).toUInt64
+  let uses ← decodeUses
   let messages ← decodeMessages
-  if (← Codec.rbyte) == 0 then return (statement, messages, none, #[])
+  let report := { heartbeats := 0, messages, proof? := none, statement, uses }
+  if (← Codec.rbyte) == 0 then return report
   let n ← Codec.rnat
   let mut lemmas := #[]
   for _ in [:n] do lemmas := lemmas.push (← decodeLemma)
@@ -879,14 +910,13 @@ def decodeBody : Codec.D (UInt64 × Array SerialMessage × Option (Expr × Array
   -- Every byte that follows is the proof, and no other: a report cut short is no report (B604).
   if r.pos + size != r.buf.size then throw "truncated"
   let proof ← Codec.decode (r.buf.extract r.pos r.buf.size)
-  return (statement, messages, some (proof, lemmas), refs)
+  return { report with proof? := some (proof, lemmas), refs }
 
 def decodeReport (bytes : ByteArray) : Except String Report := do
   if bytes.size < 16 then throw "short report"
-  let (statement, messages, proof?, refs) ← decodeBody.run' { buf := bytes.extract 16 bytes.size }
+  let report ← decodeBody.run' { buf := bytes.extract 16 bytes.size }
   let word := readWord bytes 8
-  return { heartbeats := readWord bytes 0, charged := word % 2 ^ 63, overflowed := word ≥ 2 ^ 63, messages, proof?,
-           refs, statement }
+  return { report with heartbeats := readWord bytes 0, charged := word % 2 ^ 63, overflowed := word ≥ 2 ^ 63 }
 
 /-- The helper's report on block `p`, if it wrote one. -/
 def helperReport (s : Session) (p : Pending) : TermElabM (Option Report) := do
@@ -1049,6 +1079,7 @@ def settleFromReport (p : Pending) (r : Report) : TermElabM Bool := do
   unless settled do
     Core.setMessageLog log
     return false
+  Meta.withoutHeartbeats (recordUses r.uses)
   chargeReport r
   return true
 
@@ -1218,9 +1249,13 @@ def structural (code : Syntax) : IO Bool := do
   return (haveBlocks code).size ≥ (← configRef.get).structuralBlocks
 
 /-- Whether a block runs here without the claim bookkeeping: in the parent, with no helper alive or due,
-nobody else could take it. Its time still counts towards the fork gate. -/
+nobody else could take it, and where the main block has fewer blocks than call for helpers, every process runs each
+itself. Such a main block leaves snapshots (`runMain`), which a helper's block does not reach: the messages that the
+join logs were lost there, and a later candidate that went on from one, without them, was accepted with a block that
+had failed (B846). Its time still counts towards the fork gate. -/
 def unshared (s : Session) (code : Syntax) : IO Bool := do
   unless code.getPos?.any s.haveBlocks.contains do return false
+  if s.haveBlocks.size < (← configRef.get).minBlocks then return true
   if ← isChildRef.get then return false
   unless (← helpersRef.get).isEmpty do return false
   return (← helpersAllowed s (← configRef.get)) == 0
@@ -1264,7 +1299,8 @@ def caseHook (goal : MVarId) (stx : Syntax) (core : Lean.Elab.Tactic.TacticM Uni
 
 /-- A main block. With helpers, every message stays in the log, where the join puts a block's where the block
 was; tactic snapshots would drain them per tactic, in an order the join cannot enter. The candidate then
-leaves no snapshots for the next one's reuse. -/
+leaves no snapshots of the block for the next one's reuse. Where the block has too few `have` blocks for that, no
+process leaves one of them to another (`unshared`). -/
 def runMain (code : Syntax) (mvarId : MVarId) (core : MVarId → TermElabM Unit) : TermElabM Unit := do
   let cfg ← configRef.get
   let parallel := cfg.helpers > 0 && (← sharedBlocks code).size ≥ cfg.minBlocks

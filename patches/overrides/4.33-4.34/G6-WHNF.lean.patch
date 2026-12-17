@@ -1,5 +1,5 @@
 diff --git a/src/Lean/Meta/WHNF.lean b/src/Lean/Meta/WHNF.lean
-index f31a765..8bb03f1 100644
+index f31a765..7068093 100644
 --- a/src/Lean/Meta/WHNF.lean
 +++ b/src/Lean/Meta/WHNF.lean
 @@ -2,6 +2,7 @@
@@ -56,7 +56,15 @@ index f31a765..8bb03f1 100644
      match e with
      | .mdata _ e  => getStuckMVar? e
      | .proj _ _ e => getStuckMVar? (← whnf e)
-@@ -646,7 +677,7 @@ Apply beta-reduction, zeta-reduction (i.e., unfold let local-decls), iota-reduct
+@@ -406,6 +437,7 @@ end
+           return e
+       if (← read).trackZetaDelta then
+         addZetaDeltaFVarId fvarId
++      noteDeclRead (← getOptions) decl (← getMCtx)
+       whnfEasyCases v k
+     | _ => return e
+   | .mvar mvarId   =>
+@@ -646,7 +678,7 @@ Apply beta-reduction, zeta-reduction (i.e., unfold let local-decls), iota-reduct
  expand let-expressions, expand assigned meta-variables, unfold aux declarations.
  -/
  partial def whnfCore (e : Expr) : MetaM Expr :=
@@ -65,7 +73,7 @@ index f31a765..8bb03f1 100644
  where
    go (e : Expr) : MetaM Expr := do
      whnfEasyCases e fun e => do
-@@ -790,7 +821,8 @@ For example, given `a b : Nat`, the term `a ≤ b` is `LE.le Nat instLENat a b`.
+@@ -790,7 +822,8 @@ For example, given `a b : Nat`, the term `a ≤ b` is `LE.le Nat instLENat a b`.
  Unfolding the class field `LE.le` gives `instLENat.1 a b`. This method goes further and
  reduces the instance projection to return `Nat.le a b`.
  -/
@@ -75,7 +83,7 @@ index f31a765..8bb03f1 100644
    let f := e.getAppFn
    let .const declName us := f | return none
    unless (← isProjInst declName) do return none
-@@ -864,11 +896,9 @@ private def unfoldDefault (fInfo : ConstantInfo) (us : List Level) (e : Expr) :
+@@ -864,11 +897,9 @@ private def unfoldDefault (fInfo : ConstantInfo) (us : List Level) (e : Expr) :
      return none
  
  mutual
@@ -90,7 +98,7 @@ index f31a765..8bb03f1 100644
      match e with
      | .app f _ =>
        matchConstAux (ignoreTransparency := ignoreTransparency) f.getAppFn (fun _ => unfoldProjInstWhenInstances? e) fun fInfo fLvls => do
-@@ -878,7 +908,8 @@ mutual
+@@ -878,7 +909,8 @@ mutual
            let unfoldDefault (_ : Unit) : MetaM (Option Expr) :=
              unfoldDefault fInfo fLvls e
            if smartUnfolding.get (← getOptions) then
@@ -100,7 +108,7 @@ index f31a765..8bb03f1 100644
              | some fAuxInfo@(.defnInfo _) =>
                -- We use `preserveMData := true` to make sure the smart unfolding annotation are not erased in an over-application.
                deltaBetaDefinition fAuxInfo fLvls e.getAppRevArgs (preserveMData := true) (fun _ => pure none) fun e₁ => do
-@@ -955,6 +986,14 @@ mutual
+@@ -955,6 +987,14 @@ mutual
      | _ => return none
  end
  
@@ -115,7 +123,7 @@ index f31a765..8bb03f1 100644
  def unfoldDefinition (e : Expr) : MetaM Expr := do
    let some e ← unfoldDefinition? e | throwError "failed to unfold definition{indentExpr e}"
    return e
-@@ -1042,7 +1081,9 @@ def reduceBinNatOp (f : Nat → Nat → Nat) (a b : Expr) : MetaM (Option Expr)
+@@ -1042,7 +1082,9 @@ def reduceBinNatOp (f : Nat → Nat → Nat) (a b : Expr) : MetaM (Option Expr)
  def reducePow (a b : Expr) : MetaM (Option Expr) :=
    withNatValue a fun a =>
    withNatValue b fun b => OptionT.run do
@@ -126,7 +134,7 @@ index f31a765..8bb03f1 100644
    trace[Meta.isDefEq.whnf.reduceBinOp] "{a} ^ {b}"
    return mkRawNatLit <| a ^ b
  
-@@ -1096,29 +1137,110 @@ def reduceNat? (e : Expr) : MetaM (Option Expr) :=
+@@ -1096,29 +1138,112 @@ def reduceNat? (e : Expr) : MetaM (Option Expr) :=
  private def cache (useCache : Bool) (e r : Expr) : MetaM Expr := do
    if useCache then
      let key ← mkExprConfigCacheKey e
@@ -158,6 +166,8 @@ index f31a765..8bb03f1 100644
 +  size : Nat := 0
 +
 +private builtin_initialize openWhnfCacheRef : IO.Ref (Option OpenWhnfCache) ← IO.mkRef none
++
++builtin_initialize Turbo.beforeRegionsFreed do openWhnfCacheRef.set none
 +
 +register_builtin_option whnf.openTermCache : Bool := {
 +  defValue := false

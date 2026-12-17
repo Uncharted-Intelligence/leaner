@@ -200,7 +200,9 @@ private def inferMVarType (mvarId : MVarId) : MetaM Expr := do
 
 private def inferFVarType (fvarId : FVarId) : MetaM Expr := do
   match (← getLCtx).find? fvarId with
-  | some d => return d.type
+  | some d =>
+    noteDeclRead (← getOptions) d (← getMCtx)
+    return d.type
   | none   => fvarId.throwUnknown
 
 @[inline] private def checkInferTypeCache (e : Expr) (inferType : MetaM Expr) : MetaM Expr := do
@@ -210,17 +212,23 @@ private def inferFVarType (fvarId : FVarId) : MetaM Expr := do
   else
     let key ← mkExprConfigCacheKey e
     match (← get).cache.inferType.find? key with
-    | some type => return type
+    | some type =>
+      noteFound 0 key
+      return type
     | none =>
       Core.checkInterrupted
       let asked ← instancesAsked
+      let outer ← enterKept
+      let begun ← beginToFind
       let type ← inferType
+      leaveKept outer
       unless type.hasMVar do
         -- Leaner: what it was written under (`noteCacheWriting`, B733).
         noteCacheWriting 0
         modifyInferTypeCache fun c => c.insert key type
         noteCacheWritten 0
         noteCacheAsked 0 asked
+        noteKept 0 key begun
       return type
 
 /--
@@ -272,9 +280,10 @@ is kept already, or is not to be. With its highest bit set, the types of parts o
 private opaque inferredUnder : BaseIO UInt64
 
 /-- Parts of the term that `inferNative` was asked about, each followed by its type: those that `inferTypeByLean` would
-have kept and that depend on how a variable is declared. It finds them again when the variable is declared anew
+have kept, and whose type was read off a variable's declaration. It finds them again when the variable is declared anew
 (`replaceLocalDeclDefEq`), or when a metavariable in its type loses the value that it had, so that it must find them after
-a native answer too. -/
+a native answer too. A part whose type follows from what the cache holds is not among them: it follows from that again.
+-/
 @[extern "lean_turbo_inferred_parts"]
 private opaque inferredParts : BaseIO (Array Expr)
 

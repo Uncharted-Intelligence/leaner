@@ -192,7 +192,7 @@ index 25d2835..ef6ad5f 100644
    Returns the application `constName xs`.
    It tries to fill the implicit arguments before the last element in `xs`.
 diff --git a/src/Lean/Meta/Basic.lean b/src/Lean/Meta/Basic.lean
-index 1791b62..0102e31 100644
+index 1791b62..08b246c 100644
 --- a/src/Lean/Meta/Basic.lean
 +++ b/src/Lean/Meta/Basic.lean
 @@ -2,6 +2,7 @@
@@ -238,7 +238,51 @@ index 1791b62..0102e31 100644
  def mkDefEqCacheKey (lhs rhs : Expr) : MetaM DefEqCacheKey := do
    let configKey := (← read).configKey
    if Expr.quickLt lhs rhs then
-@@ -710,6 +725,211 @@ def mkInfoCacheKey (expr : Expr) (nargs? : Option Nat) : MetaM InfoCacheKey :=
+@@ -707,9 +722,263 @@ def mkInfoCacheKey (expr : Expr) (nargs? : Option Nat) : MetaM InfoCacheKey :=
+ @[inline] def resetDefEqPermCaches : MetaM Unit :=
+   modifyDefEqPermCache fun _ => {}
+ 
++/-! Leaner: the caches of comparisons decide what a unification finds: the transient one can say that two sides differ
++which have become equal since, with an assignment. Lean empties both as it begins a unification that is part of no other
++(`isExprDefEq`), and the transient one as it begins some parts of one (`checkpointDefEq`). So what stands for work of
++Lean's, such as an answer that another search found, empties the caches that this work emptied, and no others: the
++unification that it is part of goes on with them (B848, B850). Each emptying counts, so that the caches that a piece of
++work empties can be kept with what it found. -/
++
++@[extern "lean_turbo_note_emptied"] opaque noteEmptiedNative (both : Bool) : BaseIO Unit
++
++/-- Counts that the transient cache of comparisons is emptied, or `both` are. Costs no heartbeats. -/
++@[inline] def noteEmptied (both : Bool) : BaseIO Unit := do
++  unless Internal.isStage0 () do noteEmptiedNative both
++
++/-- Empties both caches of comparisons, as each unification does that is part of no other. -/
++@[inline] def resetDefEqCaches : MetaM Unit := do
++  modifyCache fun ⟨c1, c2, c3, c4, _, _⟩ => ⟨c1, c2, c3, c4, {}, {}⟩
++  noteEmptied true
++
++/-- Which caches of comparisons a piece of work empties. -/
++inductive EmptiedCaches where
++  | none | transient | both
++  deriving Inhabited
++
++/-- How often this thread has emptied the caches of comparisons, to ask later which of them were emptied since
++(`EmptiedCaches.since`). Asked only by runs that share answers or keep memos, as the bootstrap compiler has no value
++for it. -/
++@[extern "lean_turbo_times_emptied"] opaque timesEmptied : BaseIO UInt64
++
++/-- The caches emptied since `timesEmptied` was `before`. -/
++def EmptiedCaches.since (before : UInt64) : BaseIO EmptiedCaches := do
++  let now ← timesEmptied
++  return if now >>> 32 != before >>> 32 then .both else if now != before then .transient else .none
++
++/-- Empties these caches again. -/
++def EmptiedCaches.again : EmptiedCaches → MetaM Unit
++  | .none => pure ()
++  | .transient => do
++    modifyDefEqTransientCache fun _ => {}
++    noteEmptied false
++  | .both => resetDefEqCaches
++
  @[inline] def resetSynthInstanceCache : MetaM Unit :=
    modifyCache fun c => {c with synthInstance := {}}
  
@@ -298,6 +342,8 @@ index 1791b62..0102e31 100644
 +
 +/-- The settings seen lately, oldest first, and the last number given to settings. -/
 +builtin_initialize cacheSettingsRef : IO.Ref (Array CacheSettings × Nat) ← IO.mkRef (#[], 0)
++
++builtin_initialize Turbo.beforeRegionsFreed do cacheSettingsRef.modify fun (_, last) => (#[], last)
 +
 +/-- The number of the settings in place: the same for the same watched states and options, while they are among the 16
 +seen last. -/
@@ -385,6 +431,12 @@ index 1791b62..0102e31 100644
 +@[noinline, inherit_doc cachePutBack] def noteCachePutBack : BaseIO Unit := do
 +  if (← cacheWatched) then cachePutBack
 +
++/-- How many times this thread has seen Meta's caches emptied or put back, as of the last `cachesClean` or write to
++them. What was computed before can then be gone from them, and where Lean computes it again it leaves its entries there
++again, which a memo's answer does not. -/
++@[extern "lean_turbo_meta_cache_resets"]
++opaque cacheResets : BaseIO UInt64
++
 +/-- How many instance problems the process has posed (`synthInstanceCoreAux?` counts each, the hits of Lean's run
 +cache included). A comparison during which the count moved may have read an answer that a search of the run found
 +under other settings (B687): it is not shared (B706), and its failure is not remembered (B719, B723). -/
@@ -450,7 +502,7 @@ index 1791b62..0102e31 100644
  @[inline] def modifyDiag (f : Diagnostics → Diagnostics) : MetaM Unit := do
    if (← isDiagnosticsEnabled) then
      modify fun { mctx, cache, zetaDeltaFVarIds, postponed, diag } => { mctx, cache, zetaDeltaFVarIds, postponed, diag := f diag }
-@@ -1349,7 +1569,10 @@ Recall that `.none < .reducible < .instances < .implicit < .default < .all`.
+@@ -1349,7 +1618,10 @@ Recall that `.none < .reducible < .instances < .implicit < .default < .all`.
  /-- Save cache, execute `x`, restore cache -/
  @[inline] private def savingCacheImpl (x : MetaM α) : MetaM α := do
    let savedCache := (← get).cache
@@ -462,59 +514,125 @@ index 1791b62..0102e31 100644
  
  @[inline] def savingCache : n α → n α :=
    mapMetaM savingCacheImpl
-@@ -1986,7 +2209,44 @@ def withLocalInstancesImp (decls : List LocalDecl) (k : MetaM α) : MetaM α :=
+@@ -1986,7 +2258,110 @@ def withLocalInstancesImp (decls : List LocalDecl) (k : MetaM α) : MetaM α :=
  def withLocalInstances (decls : List LocalDecl) : n α → n α :=
    mapMetaM <| withLocalInstancesImp decls
  
 +/-!
 +Leaner: a run can declare a free variable anew, with another type or value. `dsimp at h` and its like change the type of
-+`h` in place (`MVarId.replaceLocalDeclDefEq`), and the match compiler declares the variables of a pattern again in each
-+case it splits, with what the case says about them in their types (`withExistingLocalDecls`). Lean's caches are keyed by
-+terms alone (`h 0`), so they keep what was found under the declaration before, and Lean reads it until it empties them.
-+What a run finds in this way holds for no other run, nor for the same run once its caches are empty. So a run with a
-+shared scope records these variables, and shares nothing that depends on one (`anyRedeclared`, B805).
++`h` in place (`MVarId.replaceLocalDeclDefEq`), the match compiler declares the variables of a pattern again in each case
++it splits, with what the case says about them in their types (`withExistingLocalDecls`), and where the type is a
++metavariable, one alternative assigns it, fails, and the next one assigns it otherwise. Lean's caches are keyed by terms
++alone (`h 0`), so they keep what was found under the declaration before, and Lean reads it until it empties them. What a
++run finds in this way holds for no other run, nor for the same run once its caches are empty (B805). And which of it the
++caches hold depends on every step that the run made before, also on those that a checked run leaves out, as it takes an
++answer from its scope (B831, B848, B855). So a checked run (`Options.keepsCacheMemos`) records what the declarations
++said that it read for something that Lean keeps (`noteDeclRead`), and with everything that it keeps, which variables it
++read to find it (`noteKept`). Once it reads a variable, or finds something that rests on it (`noteFound`), and the
++variable is declared otherwise than at first, the run is elaborated again, and does all that Lean does: that elaboration
++decides. Until the first one ends, it shares and remembers nothing more that depends on variables (`variablesClosed`).
 +-/
 +
-+@[extern "lean_turbo_note_redeclared"]
-+private opaque noteRedeclaredNative (fvarId : @& FVarId) : BaseIO Unit
++@[extern "lean_turbo_note_redeclared"] private opaque noteRedeclaredNative : BaseIO Unit
 +
-+/-- Whether this thread's run declared one of the free variables `fvarIds` anew (`noteRedeclared`) since the thread's
-+memos were last released (`releaseDefEqFailures`). Emptying Lean's caches does not change that: when the run goes back
-+to the declaration before, it is the new entries that are stale. Asked only in runs with a shared scope, as the
-+bootstrap compiler, which interprets this module, has no value for it. -/
-+@[extern "lean_turbo_any_redeclared"]
-+opaque anyRedeclared (fvarIds : @& Array FVarId) : BaseIO Bool
++/-- Whether this thread shares, and remembers, nothing that depends on free variables: its run is to be elaborated
++again, as it met one of them declared otherwise than at first, or the thread works for a run of another one. Where
++nothing elaborates a run again, as in plain `lean`, it is so once a variable is declared anew. Asked only in runs with a
++shared scope, as the bootstrap compiler, which interprets this module, has no value for it. -/
++@[extern "lean_turbo_variables_closed"]
++opaque variablesClosed : BaseIO Bool
 +
-+/-- Records that a run with the options `opts` declares the free variable `fvarId` anew. Costs no heartbeats. -/
-+@[noinline] def noteRedeclared (opts : Options) (fvarId : FVarId) : BaseIO Unit := do
-+  if opts.natNeZero Options.sharedScopeName then noteRedeclaredNative fvarId
++@[extern "lean_turbo_enter_kept"] opaque enterKeptNative : BaseIO UInt64
++@[extern "lean_turbo_enter_checkpoint"] opaque enterCheckpointNative : BaseIO UInt64
++@[extern "lean_turbo_leave_kept"] opaque leaveKeptNative (outer : UInt64) : BaseIO Unit
 +
-+/-- `noteRedeclared` for the variables of `decls`. -/
-+@[noinline] private def noteRedeclaredDecls (opts : Options) (decls : List LocalDecl) : BaseIO Unit := do
-+  if opts.natNeZero Options.sharedScopeName then
-+    for d in decls do noteRedeclaredNative d.fvarId
++/-- Notes that Lean keeps in its caches what this thread finds until `leaveKept`, which takes what this returns: the
++type of a compound term, whether two terms are equal, what is known of a function's parameters, or an instance. Where an
++exception does not leave it, what is found deeper on the stack is taken for such until another one is left. Costs no
++heartbeats. -/
++@[inline] def enterKept : BaseIO UInt64 := do
++  if Internal.isStage0 () then return 0 else enterKeptNative
++@[inline, inherit_doc enterKept] def leaveKept (outer : UInt64) : BaseIO Unit := do
++  unless Internal.isStage0 () do leaveKeptNative outer
++/-- `enterKept` for what begins with emptying the transient cache of comparisons, which it counts (`EmptiedCaches`). -/
++@[inline] def enterCheckpoint : BaseIO UInt64 := do
++  if Internal.isStage0 () then return 0 else enterCheckpointNative
 +
-+/-- `noteRedeclared` for the variables whose declarations in `lctx` mention `fvarId`. -/
-+@[noinline] private def noteRedeclaredDependents (opts : Options) (lctx : LocalContext) (fvarId : FVarId) :
-+    BaseIO Unit := do
-+  if opts.natNeZero Options.sharedScopeName then
-+    for d in lctx do
-+      if d.type.containsFVar fvarId || (d.value? (allowNondep := true)).any (·.containsFVar fvarId) then
-+        noteRedeclaredNative d.fvarId
++@[extern "lean_turbo_begin_to_find"] private opaque beginToFindNative : BaseIO UInt64
++@[extern "lean_turbo_note_kept"]
++private opaque noteKeptNative {α : Type} (map : UInt8) (key : @& α) (begun : UInt64) : BaseIO Unit
++@[extern "lean_turbo_note_found"]
++private opaque noteFoundNative {α : Type} (map : UInt8) (key : @& α) (lctx : @& LocalContext) (s : @& IO.Ref State) :
++    BaseIO Unit
++
++/-- Notes that this thread begins to find something that Lean keeps in one of its caches, for `noteKept`. Costs no
++heartbeats, as the two below. None of them is inline, for what `cachesCleanIn` says. -/
++@[noinline] def beginToFind : BaseIO UInt64 := do
++  if Internal.isStage0 () then return 0 else beginToFindNative
++
++/-- Notes that the run keeps what it has found since `begun` (`beginToFind`) under `key` in one of Meta's caches: that
++of types (`map` is 0), of `FunInfo`s (1), of instances (2), or one of those of comparisons (4). Finding this again
++counts as reading the declarations again that it read on the way (`noteFound`). -/
++@[noinline] def noteKept {α : Type} (map : UInt8) (key : @& α) (begun : UInt64) : BaseIO Unit := do
++  unless Internal.isStage0 () do noteKeptNative map key begun
++
++@[noinline] private def noteFoundIn {α : Type} (map : UInt8) (key : @& α) (lctx : @& LocalContext)
++    (s : @& IO.Ref State) : BaseIO Unit := do
++  unless Internal.isStage0 () do noteFoundNative map key lctx s
++
++/-- Notes that the run finds what that cache holds under `key` (`noteKept`). -/
++@[inline] def noteFound {α : Type} (map : UInt8) (key : α) : MetaM Unit :=
++  fun ctx s _ _ => noteFoundIn map key ctx.lctx s
++
++@[extern "lean_turbo_read_counts"]
++opaque readCounts (decl : @& LocalDecl) : BaseIO Bool
++@[extern "lean_turbo_note_read"]
++private opaque noteReadNative (decl : @& LocalDecl) (mctx : @& MetavarContext) : BaseIO Unit
++@[noinline] def noteCountedRead (opts : @& Options) (decl : @& LocalDecl) (mctx : @& MetavarContext) : BaseIO Unit := do
++  if opts.keepsCacheMemos then noteReadNative decl mctx
++
++/-- Records that a run with the options `opts` reads `decl`, a declaration of its local context, for what its variable's
++type is, or unfolds to, under the metavariable context `mctx`. Where the variable was declared otherwise when the run
++read it first, the run is elaborated again, as Lean's caches can hold what was found then. A read counts only where Lean
++keeps what depends on the declaration (`enterKept`), and not where the elaborator asks for the type of a variable, as it
++does all the time while it is still finding that type.
++What is realized on the way for a constant has variables and caches of its own (`innerRun`). Costs no heartbeats. -/
++@[inline] def noteDeclRead (opts : Options) (decl : LocalDecl) (mctx : MetavarContext) : BaseIO Unit := do
++  unless Internal.isStage0 () do
++    if ← readCounts decl then noteCountedRead opts decl mctx
++
++@[extern "lean_turbo_begin_inner_run"] private opaque beginInnerRun : BaseIO UInt64
++@[extern "lean_turbo_end_inner_run"] private opaque endInnerRun (run : UInt64) : BaseIO Unit
++
++/-- `x`, which realizes what belongs to a constant in a run of its own inside of the one that asks for it: with empty
++caches, and a name generator that begins anew, so that its variables have the names of those of the run around it. What
++is noted of its variables, and of the caches that it empties, is kept apart from what is noted of that run (B854). Costs
++no heartbeats. -/
++def innerRun (x : BaseIO α) : BaseIO α := do
++  if Internal.isStage0 () then x else
++    let run ← beginInnerRun
++    let a ← x
++    endInnerRun run
++    return a
++
++/-- Notes that a run with the options `opts` declares a free variable anew, with another type or value: where nothing
++elaborates it again, it shares and remembers nothing more that depends on variables. Costs no heartbeats. -/
++@[noinline] def noteRedeclared (opts : @& Options) : BaseIO Unit := do
++  if opts.keepsCacheMemos then noteRedeclaredNative
 +
  private def withExistingLocalDeclsImp (decls : List LocalDecl) (k : MetaM α) : MetaM α := do
-+  noteRedeclaredDecls (← getOptions) decls
++  noteRedeclared (← getOptions)
    let ctx ← read
    let lctx := decls.foldl (fun (lctx : LocalContext) decl => lctx.addDecl decl) ctx.lctx
    withReader (fun ctx => { ctx with lctx := lctx }) do
-@@ -2018,10 +2278,11 @@ Removes `fvarId` from the local context, and replaces occurrences of it with `e`
+@@ -2018,10 +2393,11 @@ Removes `fvarId` from the local context, and replaces occurrences of it with `e`
  It is the responsibility of the caller to ensure that `e` is well-typed in the context
  of any occurrence of `fvarId`.
  -/
 -def withReplaceFVarId {α} (fvarId : FVarId) (e : Expr) : MetaM α → MetaM α :=
 -  withReader fun ctx => { ctx with
 +def withReplaceFVarId {α} (fvarId : FVarId) (e : Expr) : MetaM α → MetaM α := fun k => do
-+  noteRedeclaredDependents (← getOptions) (← getLCtx) fvarId
++  noteRedeclared (← getOptions)
 +  withReader (fun ctx => { ctx with
      lctx := ctx.lctx.replaceFVarId fvarId e
 -    localInstances := ctx.localInstances.erase fvarId }
@@ -522,7 +640,7 @@ index 1791b62..0102e31 100644
  
  /--
  `withNewMCtxDepth k` executes `k` with a higher metavariable context depth,
-@@ -2109,6 +2370,8 @@ def withoutModifyingMCtx : n α → n α :=
+@@ -2109,6 +2485,8 @@ def withoutModifyingMCtx : n α → n α :=
        x
      finally
        modify fun s => { s with cache, mctx }
@@ -531,7 +649,7 @@ index 1791b62..0102e31 100644
  
  /--
  Ensures that the user names of all local declarations after index `idx` have a macro scope.
-@@ -2173,27 +2436,35 @@ def setInlineAttribute (declName : Name) (kind := Compiler.InlineAttributeKind.i
+@@ -2173,27 +2551,35 @@ def setInlineAttribute (declName : Name) (kind := Compiler.InlineAttributeKind.i
    | .ok env    => setEnv env
    | .error msg => throwError msg
  
@@ -583,7 +701,7 @@ index 1791b62..0102e31 100644
  
  /-- Given `e` of the form `fun (a_1 : A_1) ... (a_n : A_n) => t[a_1, ..., a_n]` and `p_1 : A_1, ... p_n : A_n`, return `t[p_1, ..., p_n]`.
     It uses `whnf` to reduce `e` if it is not a lambda -/
-@@ -2282,7 +2553,7 @@ def ppExprWithInfos (e : Expr) : MetaM FormatWithInfos := do
+@@ -2282,7 +2668,7 @@ def ppExprWithInfos (e : Expr) : MetaM FormatWithInfos := do
  /-- Pretty-print the given expression. -/
  def ppExpr (e : Expr) : MetaM Format := (·.fmt) <$> ppExprWithInfos e
  
@@ -592,7 +710,7 @@ index 1791b62..0102e31 100644
    let s ← saveState
    try x catch _ => s.restore; y ()
  
-@@ -2470,7 +2741,7 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
+@@ -2470,7 +2856,7 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
    are not sure whether `x` really succeeded or not.
  -/
  @[specialize] def checkpointDefEq (x : MetaM Bool) (mayPostpone : Bool := true) : MetaM Bool := do
@@ -601,7 +719,28 @@ index 1791b62..0102e31 100644
    /-
      It is not safe to use the `isDefEq` cache between different `isDefEq` calls.
      Reason: different configuration settings, and result depends on the state of the `MetavarContext`
-@@ -2504,9 +2775,134 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
+@@ -2482,8 +2868,11 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
+   -/
+   modifyDefEqTransientCache fun _ => {}
+   let postponed ← getResetPostponed
++  let outer ← enterCheckpoint
+   try
+-    if (← x) then
++    let equal ← x
++    leaveKept outer
++    if equal then
+       if (← processPostponed mayPostpone) then
+         let newPostponed ← getPostponed
+         setPostponed (postponed ++ newPostponed)
+@@ -2495,6 +2884,7 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
+       s.restore
+       return false
+   catch ex =>
++    leaveKept outer
+     s.restore
+     throw ex
+ 
+@@ -2504,9 +2894,134 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
  def isLevelDefEq (u v : Level) : MetaM Bool :=
    checkpointDefEq (mayPostpone := true) <| Meta.isLevelDefEqAux u v
  
@@ -739,9 +878,11 @@ index 1791b62..0102e31 100644
      /-
      The following `resetDefEqPermCaches` is a workaround. Without it the test suite fails, and we probably cannot compile complex libraries such as Mathlib.
      TODO: investigate why we need this reset.
-@@ -2528,6 +2924,29 @@ def isExprDefEq (t s : Expr) : MetaM Bool :=
+@@ -2527,7 +3042,32 @@ def isExprDefEq (t s : Expr) : MetaM Bool :=
+     Remark: the kernel does *not* update the type of variables in the local context.
      -/
      resetDefEqPermCaches
++    noteEmptied true
      checkpointDefEq (mayPostpone := true) <| Meta.isExprDefEqAux t s
 +  if checked && !result then
 +    -- A failure restores the state of `checkpointDefEq`, the state the search started from.
@@ -764,13 +905,32 @@ index 1791b62..0102e31 100644
 +    if ← remembersDefEqFailure t s then
 +      -- Charged what the failure took: the heartbeat limit is checked, as checking the unification again checks it.
 +      checkSystem "isDefEq"
++      resetDefEqCaches
 +      return false
 +  isExprDefEqCore t s checked clean
  
  /--
    Determines whether two expressions are definitionally equal to each other.
+@@ -2679,7 +3219,7 @@ where
+           withoutExporting do
+             realize)
+         <* addTraceAsMessages
+-    let res? ← act |>.run' |>.run coreCtx { env } |>.toBaseIO
++    let res? ← innerRun (act |>.run' |>.run coreCtx { env } |>.toBaseIO)
+     let res ← match res? with
+       | .ok ((output, res?), st) => pure {
+         snap? := (← Core.mkSnapshot? output coreCtx st)
+@@ -2791,7 +3331,7 @@ where
+           if !((← getEnv).setExporting false).contains constName then
+             throwError "Lean.Meta.realizeConst: {constName} was not added to the environment")
+         <* addTraceAsMessages
+-    let res? ← act |>.run' |>.run coreCtx { env } |>.toBaseIO
++    let res? ← innerRun (act |>.run' |>.run coreCtx { env } |>.toBaseIO)
+     match res? with
+     | .ok ((output, err?), st) => pure (st.env, .mk {
+       snap?  := (← Core.mkSnapshot? output coreCtx st)
 diff --git a/src/Lean/Meta/ExprDefEq.lean b/src/Lean/Meta/ExprDefEq.lean
-index 3bc3e69..2fb234a 100644
+index 3bc3e69..2bc5fa4 100644
 --- a/src/Lean/Meta/ExprDefEq.lean
 +++ b/src/Lean/Meta/ExprDefEq.lean
 @@ -2,10 +2,12 @@
@@ -968,8 +1128,19 @@ index 3bc3e69..2fb234a 100644
    whenUndefDo (isDefEqEta t s) do
    whenUndefDo (isDefEqEta s t) do
    if (← isDefEqProj t s) then return true
-@@ -2467,7 +2559,11 @@ private def getCachedResult (keyInfo : DefEqCacheKeyInfo) : MetaM LBool := do
- private def cacheResult (keyInfo : DefEqCacheKeyInfo) (result : Bool) : MetaM Unit := do
+@@ -2461,13 +2553,21 @@ private def getCachedResult (keyInfo : DefEqCacheKeyInfo) : MetaM LBool := do
+     | .transient => pure (← get).cache.defEqTrans
+     | .permanent => pure (← get).cache.defEqPerm
+   match cache.find? keyInfo.key with
+-  | some val => return val.toLBool
++  | some val =>
++    noteFound 4 keyInfo.key
++    return val.toLBool
+   | none => return .undef
+ 
+-private def cacheResult (keyInfo : DefEqCacheKeyInfo) (result : Bool) : MetaM Unit := do
++/-- Leaner: `begun` is where the run began to find `result` (`noteKept`). -/
++private def cacheResult (keyInfo : DefEqCacheKeyInfo) (result : Bool) (begun : UInt64) : MetaM Unit := do
    let key := keyInfo.key
    match keyInfo.kind with
 -  | .permanent => modifyDefEqPermCache fun c => c.insert key result
@@ -978,16 +1149,18 @@ index 3bc3e69..2fb234a 100644
 +    noteCacheWriting 5
 +    modifyDefEqPermCache fun c => c.insert key result
 +    noteCacheWritten 5
++    noteKept 4 key begun
    | .transient =>
      /-
      We must ensure that all assigned metavariables in the key are replaced by their current assignments.
-@@ -2475,14 +2571,167 @@ private def cacheResult (keyInfo : DefEqCacheKeyInfo) (result : Bool) : MetaM Un
+@@ -2475,14 +2575,172 @@ private def cacheResult (keyInfo : DefEqCacheKeyInfo) (result : Bool) : MetaM Un
      See issue #1870 for an example.
      -/
      let key ← mkDefEqCacheKey (← instantiateMVars key.lhs) (← instantiateMVars key.rhs)
 +    noteCacheWriting 4
      modifyDefEqTransientCache fun c => c.insert key result
 +    noteCacheWritten 4
++    noteKept 4 key begun
 +
 +private unsafe def sameAdmissionObjectFast {α : Type} (a b : @& α) : Bool := ptrEq a b
 +
@@ -1004,7 +1177,7 @@ index 3bc3e69..2fb234a 100644
 +
 +/-- Where a run reads and stores one shared definitional equality (see `Lean.Meta.SharedScope`). -/
 +private structure SharedDefEqSlot where
-+  shard : IO.Ref (Nat × PersistentHashMap SharedDefEqKey (Bool × Nat))
++  shard : IO.Ref (Nat × PersistentHashMap SharedDefEqKey (Bool × Nat × EmptiedCaches))
 +  key : SharedDefEqKey
 +
 +/--
@@ -1027,13 +1200,14 @@ index 3bc3e69..2fb234a 100644
 +  return some { shard, key }
 +
 +/-- The stored result, with the heartbeats of the check that settled it. -/
-+private def SharedDefEqSlot.find? (slot : SharedDefEqSlot) : BaseIO (Option (Bool × Nat)) :=
++private def SharedDefEqSlot.find? (slot : SharedDefEqSlot) : BaseIO (Option (Bool × Nat × EmptiedCaches)) :=
 +  return (← slot.shard.get).2.find? slot.key
 +
-+private def SharedDefEqSlot.store (slot : SharedDefEqSlot) (result : Bool) (heartbeats : Nat) : BaseIO Unit :=
++private def SharedDefEqSlot.store (slot : SharedDefEqSlot) (result : Bool) (heartbeats : Nat)
++    (empties : EmptiedCaches) : BaseIO Unit :=
 +  slot.shard.modify fun (size, c) =>
-+    if size < sharedSynthInstanceShardCapacity then (size + 1, c.insert slot.key (result, heartbeats))
-+    else (1, ({} : PersistentHashMap _ _).insert slot.key (result, heartbeats))
++    if size < sharedSynthInstanceShardCapacity then (size + 1, c.insert slot.key (result, heartbeats, empties))
++    else (1, ({} : PersistentHashMap _ _).insert slot.key (result, heartbeats, empties))
 +
 +private def whnfCoreAtDefEq (e : Expr) : MetaM Expr := Lean.Turbo.reduceOr 1 e id do
    if backward.isDefEq.lazyWhnfCore.get (← getOptions) then
@@ -1095,8 +1269,9 @@ index 3bc3e69..2fb234a 100644
 +    else pure 2
 +  let shared? ← if advice == 2 then sharedDefEqSlot? t s else pure none
 +  if let some slot := shared? then
-+    if let some (result, heartbeats) ← slot.find? then
++    if let some (result, heartbeats, empties) ← slot.find? then
 +      trace[Meta.isDefEq.cache] "shared {result} for {t} =?= {s}"
++      empties.again
 +      IO.setNumHeartbeats start
 +      Lean.Turbo.charge (heartbeats - 1)
 +      return { result, heartbeats := ← IO.getNumHeartbeats, remembered := true }
@@ -1111,6 +1286,7 @@ index 3bc3e69..2fb234a 100644
 +  let messages := (← getThe Core.State).messages
 +  let posed ← instanceProblemsPosedRef.get
 +  let untainted ← if eligible || failureKey?.isSome then defEqPermCacheUntainted else pure true
++  let emptied ← timesEmptied
 +  IO.setNumHeartbeats start
 +  let result ← isExprDefEqExpensive t s
 +  let done ← IO.getNumHeartbeats
@@ -1133,7 +1309,8 @@ index 3bc3e69..2fb234a 100644
 +  -- answers a search of the run can have found under other settings (B687): what the check found then depends on
 +  -- what the run did before, and is not shared (B706). Nor is what a check found that could take such a check's result
 +  -- from Lean's permanent cache (`defEqPermCacheUntainted`, B711).
-+  if numPostponed == (← getNumPostponed) && !posedHere && untainted then
++  if numPostponed == (← getNumPostponed) && !posedHere && untainted && eligible then
++    let empties ← EmptiedCaches.since emptied
 +    let shared? ← if advice == 0 then
 +        if ← sharedDefEqAdmissionNote t s config work.toUInt64 then
 +          match before? with
@@ -1144,17 +1321,18 @@ index 3bc3e69..2fb234a 100644
 +          | none => pure none
 +        else pure none
 +      else pure shared?
-+    if let some slot := shared? then slot.store result work
++    if let some slot := shared? then slot.store result work empties
 +  return { result, heartbeats := done, remembered := false }
 +
  set_option compiler.ignoreBorrowAnnotation true in
  @[export lean_is_expr_def_eq]
  partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecDepth do
-@@ -2554,7 +2803,16 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
+@@ -2554,10 +2812,20 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
        trace[Meta.isDefEq.cache] "cache hit 'false' for {t} =?= {s}"
        return false
      | .undef =>
 -      let result ← isExprDefEqExpensive t s
++      let begun ← beginToFind
 +      -- In a checked run, the shared scope and the failure memo may answer; without one, nothing can.
 +      let result ← if (← getOptions).natNeZero Options.sharedScopeName then
 +          let step ← isExprDefEqExpensiveChecked t s k.kind numPostponed
@@ -1167,9 +1345,13 @@ index 3bc3e69..2fb234a 100644
 +          isExprDefEqExpensive t s
        if numPostponed == (← getNumPostponed) then
          trace[Meta.isDefEq.cache] "cache {result} for {t} =?= {s}"
-         cacheResult k result
+-        cacheResult k result
++        cacheResult k result begun
+       return result
+ 
+ builtin_initialize
 diff --git a/src/Lean/Meta/FunInfo.lean b/src/Lean/Meta/FunInfo.lean
-index 44ee46c..83c95e6 100644
+index 44ee46c..a9ec94e 100644
 --- a/src/Lean/Meta/FunInfo.lean
 +++ b/src/Lean/Meta/FunInfo.lean
 @@ -2,11 +2,15 @@
@@ -1188,7 +1370,7 @@ index 44ee46c..83c95e6 100644
  import Init.Data.Range.Polymorphic.Iterators
  
  public section
-@@ -19,28 +23,305 @@ private structure FunInfoEnvCacheKey where
+@@ -19,28 +23,313 @@ private structure FunInfoEnvCacheKey where
    maxArgs? : Option Nat
  deriving BEq, Hashable, TypeName
  
@@ -1279,6 +1461,8 @@ index 44ee46c..83c95e6 100644
 +that their addresses are not reused while compared. -/
 +private builtin_initialize agreesWithImportsRef :
 +    IO.Ref (Option (SMap Name ReducibilityStatus × ClassState × Options × Bool)) ← IO.mkRef none
++
++builtin_initialize Turbo.beforeRegionsFreed do agreesWithImportsRef.set none
 +
 +/-- `agreesWithImports`, answered from `agreesWithImportsRef` when it read the same objects last. Not counted as
 +heartbeats: whether it read them last depends on what was asked before, with other options or in another
@@ -1465,9 +1649,14 @@ index 44ee46c..83c95e6 100644
 +@[inline] private def checkFunInfoCache (fn : Expr) (maxArgs? : Option Nat) (k : Expr → MetaM FunInfo) : MetaM FunInfo := do
    let key ← mkInfoCacheKey fn maxArgs?
    match (← get).cache.funInfo.find? key with
-   | some finfo => return finfo
+-  | some finfo => return finfo
++  | some finfo =>
++    noteFound 1 key
++    return finfo
    | none       => do
 +    let asked ← instancesAsked
++    let outer ← enterKept
++    let begun ← beginToFind
      let finfo ← match fn with
        | .const c ls =>
          -- If `fn` is only a single constant, we can share the result with any thread that can see `c`
@@ -1484,11 +1673,13 @@ index 44ee46c..83c95e6 100644
 -      | _ => k
 +          realizedFunInfo fn { c, ls, maxArgs? } (k fn)
 +      | _ => k fn
++    leaveKept outer
 +    -- Leaner: what it was written under (`noteCacheWriting`, B733).
 +    noteCacheWriting 1
      modify fun s => { s with cache := { s.cache with funInfo := s.cache.funInfo.insert key finfo } }
 +    noteCacheWritten 1
 +    noteCacheAsked 1 asked
++    noteKept 1 key begun
      return finfo
  
  @[inline] private def whenHasVar {α} (e : Expr) (deps : α) (k : α → α) : α :=
@@ -1499,7 +1690,7 @@ index 44ee46c..83c95e6 100644
  private def collectDeps (fvars : Array Expr) (e : Expr) : Array Nat :=
    let rec visit (e : Expr) (deps : Array Nat) : Array Nat :=
      match e with
-@@ -58,22 +339,46 @@ private def collectDeps (fvars : Array Expr) (e : Expr) : Array Nat :=
+@@ -58,22 +347,46 @@ private def collectDeps (fvars : Array Expr) (e : Expr) : Array Nat :=
    let deps := visit e #[]
    deps.qsort (fun i j => i < j)
  
@@ -1560,7 +1751,7 @@ index 44ee46c..83c95e6 100644
      let fnType ← inferType fn
      withAtLeastTransparency TransparencyMode.default do
        forallBoundedTelescope fnType maxArgs? fun fvars type => do
-@@ -82,7 +387,7 @@ private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
+@@ -82,7 +395,7 @@ private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
          for h : i in *...fvars.size do
            let fvar := fvars[i]
            let decl ← getFVarLocalDecl fvar
@@ -1569,7 +1760,7 @@ index 44ee46c..83c95e6 100644
            let dependsOnHigherOrderOutParam :=
              !higherOrderOutParams.isEmpty
              && Option.isSome (decl.type.find? fun e => e.isFVar && higherOrderOutParams.contains e.fvarId!)
-@@ -130,10 +435,18 @@ private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
+@@ -130,10 +443,18 @@ private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
                        if (← whnf (← inferType arg)).isForall then
                          paramInfo := paramInfo.modify idx fun info => { info with higherOrderOutParam := true }
                          higherOrderOutParams := higherOrderOutParams.insert arg.fvarId!
@@ -1690,25 +1881,46 @@ index 830ee45..a048428 100644
  /--
  As with `getUnfoldableConst?` but return `none` instead of failing if the constant is not found.
 diff --git a/src/Lean/Meta/InferType.lean b/src/Lean/Meta/InferType.lean
-index 0e3d57a..86ea55d 100644
+index 0e3d57a..a602533 100644
 --- a/src/Lean/Meta/InferType.lean
 +++ b/src/Lean/Meta/InferType.lean
-@@ -213,9 +213,14 @@ private def inferFVarType (fvarId : FVarId) : MetaM Expr := do
-     | some type => return type
+@@ -200,7 +200,9 @@ private def inferMVarType (mvarId : MVarId) : MetaM Expr := do
+ 
+ private def inferFVarType (fvarId : FVarId) : MetaM Expr := do
+   match (← getLCtx).find? fvarId with
+-  | some d => return d.type
++  | some d =>
++    noteDeclRead (← getOptions) d (← getMCtx)
++    return d.type
+   | none   => fvarId.throwUnknown
+ 
+ @[inline] private def checkInferTypeCache (e : Expr) (inferType : MetaM Expr) : MetaM Expr := do
+@@ -210,12 +212,23 @@ private def inferFVarType (fvarId : FVarId) : MetaM Expr := do
+   else
+     let key ← mkExprConfigCacheKey e
+     match (← get).cache.inferType.find? key with
+-    | some type => return type
++    | some type =>
++      noteFound 0 key
++      return type
      | none =>
        Core.checkInterrupted
 +      let asked ← instancesAsked
++      let outer ← enterKept
++      let begun ← beginToFind
        let type ← inferType
++      leaveKept outer
        unless type.hasMVar do
 +        -- Leaner: what it was written under (`noteCacheWriting`, B733).
 +        noteCacheWriting 0
          modifyInferTypeCache fun c => c.insert key type
 +        noteCacheWritten 0
 +        noteCacheAsked 0 asked
++        noteKept 0 key begun
        return type
  
  /--
-@@ -233,9 +238,8 @@ because it overrides unrelated configurations.
+@@ -233,9 +246,8 @@ because it overrides unrelated configurations.
      else
        withConfig (fun cfg => { cfg with beta := true, iota := true, zeta := true, zetaHave := true, zetaDelta := true, proj := .yesWithDelta, etaStruct := .all }) x
  
@@ -1720,7 +1932,7 @@ index 0e3d57a..86ea55d 100644
    let rec infer (e : Expr) :  MetaM Expr := do
      match e with
      | .const c []    => inferConstType c []
-@@ -253,6 +257,65 @@ def inferTypeImp (e : Expr) : MetaM Expr :=
+@@ -253,6 +265,66 @@ def inferTypeImp (e : Expr) : MetaM Expr :=
      | .letE ..       => checkInferTypeCache e (inferLambdaType e)
    withIncRecDepth <| withInferTypeConfig (infer e)
  
@@ -1739,9 +1951,10 @@ index 0e3d57a..86ea55d 100644
 +private opaque inferredUnder : BaseIO UInt64
 +
 +/-- Parts of the term that `inferNative` was asked about, each followed by its type: those that `inferTypeByLean` would
-+have kept and that depend on how a variable is declared. It finds them again when the variable is declared anew
++have kept, and whose type was read off a variable's declaration. It finds them again when the variable is declared anew
 +(`replaceLocalDeclDefEq`), or when a metavariable in its type loses the value that it had, so that it must find them after
-+a native answer too. -/
++a native answer too. A part whose type follows from what the cache holds is not among them: it follows from that again.
++-/
 +@[extern "lean_turbo_inferred_parts"]
 +private opaque inferredParts : BaseIO (Array Expr)
 +
@@ -1802,7 +2015,7 @@ index aff0cf2..e41fc97 100644
    visit e := do
      match_expr e with
 diff --git a/src/Lean/Meta/SynthInstance.lean b/src/Lean/Meta/SynthInstance.lean
-index 6a03f99..f4f5260 100644
+index 6a03f99..8795cd2 100644
 --- a/src/Lean/Meta/SynthInstance.lean
 +++ b/src/Lean/Meta/SynthInstance.lean
 @@ -4,15 +4,25 @@ Released under Apache 2.0 license as described in the file LICENSE.
@@ -2147,7 +2360,7 @@ index 6a03f99..f4f5260 100644
    -- We must retrieve `localInstances` before we use `forallTelescopeReducing` because it will update the set of local instances
    let localInstances ← getLocalInstances
    forallTelescopeReducing type fun _ type => do
-@@ -208,25 +509,17 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
+@@ -208,28 +509,23 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
      | none   => throwError "type class instance expected{indentExpr type}"
      | some className =>
        let globalInstances ← getGlobalInstancesIndex
@@ -2181,8 +2394,15 @@ index 6a03f99..f4f5260 100644
 +          mkInstances env erasedInstances instantiateUniverses (← globalInstances.getUnify type)
        for linst in localInstances do
          if linst.className == className then
-           let synthOrder ← forallTelescopeReducing (← inferType linst.fvar) fun xs _ => do
-@@ -238,37 +531,237 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
+-          let synthOrder ← forallTelescopeReducing (← inferType linst.fvar) fun xs _ => do
++          let outer ← enterKept
++          let linstType ← inferType linst.fvar
++          leaveKept outer
++          let synthOrder ← forallTelescopeReducing linstType fun xs _ => do
+             if xs.isEmpty then return #[]
+             let mut order := #[]
+             for i in *...xs.size, x in xs do
+@@ -238,37 +534,237 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
              return order
            result := result.push { val := linst.fvar, synthOrder }
        trace[Meta.synthInstance.instances] result.map (·.val)
@@ -2431,7 +2651,17 @@ index 6a03f99..f4f5260 100644
  def findEntry? (key : Expr) : SynthM (Option TableEntry) := do
    return (← get).tableEntries[key]?
  
-@@ -422,6 +915,259 @@ def tryResolve (mvar : Expr) (inst : Instance) : MetaM (Option (MetavarContext 
+@@ -316,7 +812,9 @@ structure SubgoalsResult where
+     - `B (?m_1 xs) ... (?m_n xs)` -/
+ def getSubgoals (lctx : LocalContext) (localInsts : LocalInstances) (xs : Array Expr) (inst : Instance) : MetaM SubgoalsResult := do
+   let mut instVal := inst.val
++  let outer ← enterKept
+   let mut instType ← inferType instVal
++  leaveKept outer
+   let mut mvars := #[]
+   let mut subst := #[]
+   repeat do
+@@ -422,6 +920,257 @@ def tryResolve (mvar : Expr) (inst : Instance) : MetaM (Option (MetavarContext 
        return some ((← getMCtx), subgoals)
      return none
  
@@ -2667,9 +2897,7 @@ index 6a03f99..f4f5260 100644
 +      subgoal.mvarId!.markInstanceSubgoal
 +      values := values.set! j subgoal
 +  mvar.mvarId!.assign (mkAppN (.const c levels) values)
-+  -- As every unification does that is none's part (`isExprDefEq`, `checkpointDefEq`).
-+  resetDefEqPermCaches
-+  modifyDefEqTransientCache fun _ => {}
++  resetDefEqCaches
 +  return some (← getMCtx, inst.synthOrder.map (values[·]!) |>.toList, heartbeats)
 +
 +/-- Whether shared searches take direct steps (`tryDirect?`); `LEANER_DISABLE_DIRECT_STEPS=1` turns them off, for
@@ -2691,7 +2919,7 @@ index 6a03f99..f4f5260 100644
  /--
    Assign a precomputed answer to `mvar`.
    If it succeeds, the result is a new updated metavariable context and a new list of subgoals. -/
-@@ -460,7 +1206,7 @@ private def mkAnswer (cNode : ConsumerNode) : MetaM Answer :=
+@@ -460,7 +1209,7 @@ private def mkAnswer (cNode : ConsumerNode) : MetaM Answer :=
      trace[Meta.synthInstance.newAnswer] "size: {cNode.size}, val: {val}"
      let result ← abstractMVars val -- assignable metavariables become parameters
      let resultType ← inferType result.expr
@@ -2700,7 +2928,7 @@ index 6a03f99..f4f5260 100644
  
  /--
    Create a new answer after `cNode` resolved all subgoals.
-@@ -468,7 +1214,10 @@ private def mkAnswer (cNode : ConsumerNode) : MetaM Answer :=
+@@ -468,7 +1217,10 @@ private def mkAnswer (cNode : ConsumerNode) : MetaM Answer :=
    And then, store it in the tabled entries map, and wakeup waiters. -/
  def addAnswer (cNode : ConsumerNode) : SynthM Unit := do
    withMCtx cNode.mctx do
@@ -2712,7 +2940,7 @@ index 6a03f99..f4f5260 100644
      trace[Meta.synthInstance.answer] "{crossEmoji} {← instantiateMVars (← inferType cNode.mvar)}{Format.line}(size: {cNode.size} ≥ {(← read).maxResultSize})"
    else
      withTraceNode `Meta.synthInstance.answer
-@@ -534,8 +1283,12 @@ private def removeUnusedArguments? (mctx : MetavarContext) (mvar : Expr) : MetaM
+@@ -534,8 +1286,12 @@ private def removeUnusedArguments? (mctx : MetavarContext) (mvar : Expr) : MetaM
            trace[Meta.synthInstance.unusedArgs] "{mvarType}\nhas unused arguments, reduced type{indentExpr mvarType'}\nTransformer{indentExpr transformer}"
            return some (mvarType', transformer)
  
@@ -2727,7 +2955,7 @@ index 6a03f99..f4f5260 100644
    /- Filter out subgoals that have already been assigned when solving typing constraints.
      This may happen when a local instance type depends on other local instances.
      For example, in Mathlib, we have
-@@ -561,7 +1314,7 @@ def consume (cNode : ConsumerNode) : SynthM Unit := do
+@@ -561,7 +1317,7 @@ def consume (cNode : ConsumerNode) : SynthM Unit := do
       | none       =>
         -- Remove unused arguments and try again, see comment at `removeUnusedArguments?`
         match (← removeUnusedArguments? cNode.mctx mvar) with
@@ -2736,7 +2964,7 @@ index 6a03f99..f4f5260 100644
         | some (mvarType', transformer) =>
           let key' ← withMCtx cNode.mctx <| mkTableKey mvarType'
           match (← findEntry? key') with
-@@ -569,20 +1322,36 @@ def consume (cNode : ConsumerNode) : SynthM Unit := do
+@@ -569,20 +1325,36 @@ def consume (cNode : ConsumerNode) : SynthM Unit := do
             let (mctx', mvar') ← withMCtx cNode.mctx do
               let mvar' ← mkFreshExprMVar mvarType'
               return (← getMCtx, mvar')
@@ -2779,7 +3007,7 @@ index 6a03f99..f4f5260 100644
  
  def getTop : SynthM GeneratorNode :=
    return (← get).generatorStack.back!
-@@ -590,8 +1359,7 @@ def getTop : SynthM GeneratorNode :=
+@@ -590,8 +1362,7 @@ def getTop : SynthM GeneratorNode :=
  @[inline] def modifyTop (f : GeneratorNode → GeneratorNode) : SynthM Unit :=
    modify fun s => { s with generatorStack := s.generatorStack.modify (s.generatorStack.size - 1) f }
  
@@ -2789,7 +3017,7 @@ index 6a03f99..f4f5260 100644
    let gNode ← getTop
    if gNode.currInstanceIdx == 0  then
      modify fun s => { s with generatorStack := s.generatorStack.pop }
-@@ -620,23 +1388,39 @@ def generate : SynthM Unit := do
+@@ -620,23 +1391,39 @@ def generate : SynthM Unit := do
              modify fun s => { s with generatorStack := s.generatorStack.pop }
              return
      discard do withMCtx mctx do
@@ -2834,7 +3062,7 @@ index 6a03f99..f4f5260 100644
    let (cNode, answer) ← getNextToResume
    match cNode.subgoals with
    | []         => panic! "resume found no remaining subgoals"
-@@ -651,45 +1435,610 @@ def resume : SynthM Unit := do
+@@ -651,45 +1438,612 @@ def resume : SynthM Unit := do
          (fun _ => withMCtx cNode.mctx do
            return m!"propagating {← instantiateMVars answer.resultType} to subgoal {← instantiateMVars subgoal} of {← instantiateMVars goal}") do
        trace[Meta.synthInstance.resume] "size: {cNode.size + answer.size}"
@@ -3410,7 +3638,9 @@ index 6a03f99..f4f5260 100644
 +         let costs := Id.run do
 +           let mut costs : Std.HashMap Expr SharedCost := {}
 +           for h : i in [0:keptKeys.size] do
-+             costs := costs.insert keptKeys[i] all[i]!
++             -- An entry without waiters is that of a subgoal without instances to try (`newSubgoalCore`).
++             let tried := (s.tableEntries[keptKeys[i]]?.map (!·.waiters.isEmpty)).getD true
++             costs := costs.insert keptKeys[i] { all[i]! with empties := if tried then .both else .none }
 +           return costs
 +         let attributed := ss.keyHeartbeats.fold (init := ss.charged) fun n _ h => n + h
 +         -- The problem's own outcome is not shared for subgoals (`shareOutcomes`), as the problem consults none
@@ -3463,7 +3693,7 @@ index 6a03f99..f4f5260 100644
  
  end SynthInstance
  
-@@ -925,11 +2274,17 @@ private def applyAbstractResult? (type : Expr) (abstResult? : Option AbstractMVa
+@@ -925,11 +2279,17 @@ private def applyAbstractResult? (type : Expr) (abstResult? : Option AbstractMVa
    check result
    return some result
  
@@ -3482,13 +3712,14 @@ index 6a03f99..f4f5260 100644
    let some abstResult := abstResult? | return none
    if abstResult.numMVars == 0 && abstResult.paramNames.isEmpty then
      /-
-@@ -937,29 +2292,1218 @@ private def applyCachedAbstractResult? (type : Expr) (abstResult? : Option Abstr
+@@ -937,29 +2297,1246 @@ private def applyCachedAbstractResult? (type : Expr) (abstResult? : Option Abstr
      the `check` at `applyAbstractResult?`.
      This is an optimization.
      -/
 +    -- For a problem without metavariables, Lean infers the answer's type and unifies the problem's type with it
 +    -- (`assignOutParams`). Where the inferred type is the problem's type itself, Lean's unification is true at once
-+    -- (`isDefEqQuick`) and assigns nothing, so it is skipped while no trace is on (B264), which would show it. The
++    -- (`isDefEqQuick`) and assigns nothing, so it is skipped while no trace is on (B264), which would show it, but for
++    -- the caches that it empties (`resetDefEqCaches`, B848). The
 +    -- type is inferred at every hit, as Lean infers it, and every other answer is unified as Lean unifies it: an
 +    -- answer can be taken under other local declarations than it was found under (a backtracking tactic keeps the
 +    -- cache, and `delta … at h` replaces a declaration under the same free variable), another environment (a
@@ -3498,7 +3729,9 @@ index 6a03f99..f4f5260 100644
 +    if kind matches .noMVars then
 +      unless (← getOptions).hasTrace do
 +        let resultType ← inferType abstResult.expr
-+        if resultType == type then return some abstResult.expr
++        if resultType == type then
++          resetDefEqCaches
++          return some abstResult.expr
 +        unless (← unifyAnswerType type resultType) do
 +          return none
 +        return some abstResult.expr
@@ -4025,6 +4258,11 @@ index 6a03f99..f4f5260 100644
 +`unscopedStatesRef`: states that lost their number get another. -/
 +private builtin_initialize moduleReducibilityStatesRef : IO.Ref (Std.HashMap USize (Environment × Nat)) ← IO.mkRef {}
 +
++builtin_initialize Turbo.beforeRegionsFreed do
++  unscopedStatesRef.set {}
++  moduleReducibilityStatesRef.set {}
++  SynthInstance.directInstancesRef.set {}
++
 +/-- The number of the reducibility settings of the module's own declarations in `env` (`moduleReducibilityStatesRef`).
 +A search for a problem that mentions such a declaration, or under local instances that do, unfolds it or not by them,
 +and a metaprogram can change them in `CoreM` without emptying Meta's cache. A scope's guards watch them only where the
@@ -4076,8 +4314,8 @@ index 6a03f99..f4f5260 100644
 +`stuckProblemKey?`) can read, as one term: those of the problem's free variables and of its local
 +instances and, transitively, those of the free variables of their types and values, instantiated and
 +abstracted over their support in a canonical order (`sharedSupport?`, as a shared answer's key holds
-+them), with their kinds; `none` when one of them mentions a metavariable. A search reads them: it
-+unifies a subgoal with a local instance, infers the type of a free variable, checks the type of an
++them), with their kinds, beside these variables; `none` when one of them mentions a metavariable. A search
++reads them: it unifies a subgoal with a local instance, infers the type of a free variable, checks the type of an
 +assignment. Lean keys its cache by the local instances' free variables only, and searches every problem
 +its cache misses. So what a run remembers beyond that cache answers a problem only under the
 +declarations it was made under, which can change while the free variables stay: a metavariable in one
@@ -4086,11 +4324,11 @@ index 6a03f99..f4f5260 100644
 +replaced under the same free variable (`MVarId.replaceLocalDeclDefEq`, as `delta … at h` does). The
 +free variables `_tc.i` of a table key stand for the search's own metavariables and declare nothing.
 +-/
-+private def memoDecls? (key : SynthInstanceCacheKey) : MetaM (Option Expr) := do
++private def memoDecls? (key : SynthInstanceCacheKey) : MetaM (Option (Array FVarId × Expr)) := do
 +  let seeds := (fvarsOf key.type #[]).filter fun f => f.name != `__wild__ && !isTableKeyName f.name
 +  let seeds := key.localInsts.foldl (fun acc li => fvarsOf li.fvar acc) seeds
-+  let some (_, decls) ← sharedSupport? seeds | return none
-+  return some <| decls.foldl (init := mkConst `_decls) fun acc d =>
++  let some (support, decls) ← sharedSupport? seeds | return none
++  return some <| (support, ·) <| decls.foldl (init := mkConst `_decls) fun acc d =>
 +    let kind := match d.kind with
 +      | .default => 0
 +      | .implDetail => 1
@@ -4113,7 +4351,7 @@ index 6a03f99..f4f5260 100644
 +under the declarations the search can read now (`memoDecls?`). -/
 +private def findMemo? (key : SynthInstanceCacheKey) : MetaM (Option AbstractMVarsResult) := do
 +  let some (some value) := (← get).cache.synthInstance.find? key | return none
-+  let some decls ← memoDecls? key | return none
++  let some (support, decls) ← memoDecls? key | return none
 +  -- `Expr.equal` also compares binder annotations, which a search reads: an instance-implicit argument is a subgoal.
 +  match value.expr with
 +  | .app _ made =>
@@ -4121,13 +4359,18 @@ index 6a03f99..f4f5260 100644
 +    -- A search that takes it is replayed only where the search that left it is too (`replayOf?`).
 +    if (← getOptions).natNeZero Options.sharedScopeName then
 +      withoutHeartbeatsIO <| SynthInstance.logMemo key (quietMemo value)
++    -- What the run finds with it rests on the declarations, as it would with the search that the value stands for.
++    withoutHeartbeatsNoThrow do
++      let lctx ← getLCtx
++      for fvarId in support do
++        if let some decl := lctx.find? fvarId then noteCountedRead (← getOptions) decl (← getMCtx)
 +    return some value
 +  | _ => return none
 +
 +/-- Keeps `value decls` under the memo key `key` in the run's cache, where `decls` are the declarations the search
 +can read now (`memoDecls?`); nothing where one of them mentions a metavariable. -/
 +private def rememberMemo (key : SynthInstanceCacheKey) (value : Expr → AbstractMVarsResult) : MetaM Unit := do
-+  let some decls ← memoDecls? key | return
++  let some (_, decls) ← memoDecls? key | return
 +  writeInstanceCache key (some (value decls)) 2
 +
 +/-- What a search reads of the metavariables that `abstractMVars` keeps as they are in the abstracted problem `e`,
@@ -4200,15 +4443,24 @@ index 6a03f99..f4f5260 100644
 +/-- The cache value under a `stuckProblemKey?`: whether the search got stuck or failed, under the declarations
 +`decls` (`memoDecls?`), and the heartbeats it took, which a run is charged when the value answers a problem alike:
 +Lean's cache keys a problem with its own metavariables, so Lean searches that problem again. `posed`: the search made a
-+`synthPending` call (`quietMemo`). -/
-+private def stuckValue (stuck : Bool) (heartbeats : Nat) (posed : Bool) (decls : Expr) : AbstractMVarsResult :=
-+  { paramNames := if posed then #[`_posedProblems] else #[], mvars := #[mkRawNatLit heartbeats],
++`synthPending` call (`quietMemo`). `empties`: the caches of comparisons that the search emptied. -/
++private def stuckValue (stuck : Bool) (heartbeats : Nat) (posed : Bool) (empties : EmptiedCaches) (decls : Expr) :
++    AbstractMVarsResult :=
++  { paramNames := if posed then #[`_posedProblems] else #[]
++    mvars := #[mkRawNatLit heartbeats, mkRawNatLit (match empties with | .none => 0 | .transient => 1 | .both => 2)]
 +    expr := mkApp (mkConst (if stuck then `_stuckProblem else `_failedProblem)) decls }
 +
++/-- The caches that the search emptied which left `value` (`stuckValue`). -/
++private def stuckEmpties (value : AbstractMVarsResult) : EmptiedCaches :=
++  match value.mvars[1]?.bind (·.rawNatLit?) with
++  | some 0 => .none
++  | some 1 => .transient
++  | _ => .both
++
 +private def rememberStuckProblem (key? : Option SynthInstanceCacheKey) (stuck : Bool) (heartbeats : Nat)
-+    (posed : Bool) : MetaM Unit := do
++    (posed : Bool) (empties : EmptiedCaches) : MetaM Unit := do
 +  let some key := key? | return
-+  rememberMemo key (stuckValue stuck heartbeats posed)
++  rememberMemo key (stuckValue stuck heartbeats posed empties)
 +
 +/-- Using what a search found under a depth limit makes the current search depend on its depth too. -/
 +private def noteDepthRead (a : SharedSynthInstanceAnswer) : BaseIO Unit := do
@@ -4222,11 +4474,11 @@ index 6a03f99..f4f5260 100644
 +  { key with type := ownCacheKeyType `_noInstance #[mkRawNatLit memo.toNat, key.type, mkRawNatLit shape.toNat] }
 +
 +/-- The cache value under `noInstanceKey`: the failure, under the declarations `decls` (`memoDecls?`), and its
-+cost, which a run that the failure answers is charged (`chargeFor`), as Lean would search for it again; and whether the
-+search that found it was depth-free (`depthReadValue`). -/
++cost, which a run that the failure answers is charged (`chargeFor`), as Lean would search for it again; whether the
++search that found it was depth-free (`depthReadValue`); and whether it had an instance to try (`SharedCost.empties`). -/
 +private def failureValue (cost : SharedCost) (depthFree : Bool) (decls : Expr) : AbstractMVarsResult :=
 +  { paramNames := if depthFree then #[] else #[`_depthRead], mvars := cost.members.map mkRawNatLit,
-+    expr := mkApp (mkConst `_noInstance) decls }
++    expr := mkApp (mkConst (if cost.empties matches .none then `_noInstanceToTry else `_noInstance)) decls }
 +
 +/-- Whether the search that found a failure the run remembers (`failureValue`) was not depth-free: a search that
 +takes the failure then depends on its depth as that search did, though it poses no `synthPending` problem (B704). -/
@@ -4235,8 +4487,9 @@ index 6a03f99..f4f5260 100644
 +
 +/-- The cost a `failureValue` keeps; `none` for any other value. -/
 +private def failureCost? (r : AbstractMVarsResult) : Option SharedCost := do
-+  unless r.expr.isAppOf `_noInstance do none
-+  return { members := r.mvars.map (·.rawNatLit?.getD 0) }
++  let empties ← if r.expr.isAppOf `_noInstance then some .both
++    else if r.expr.isAppOf `_noInstanceToTry then some .none else none
++  return { members := r.mvars.map (·.rawNatLit?.getD 0), empties }
 +
 +/-- The heartbeats a run is charged for an outcome or answer of another search, of cost `cost`. Lean derives a
 +problem once per search, in its table, and keeps nothing of a search but the outcome of the problem it was for,
@@ -4260,7 +4513,7 @@ index 6a03f99..f4f5260 100644
 +
 +/-- `cost` with `heartbeats` more for its first problem. -/
 +private def SharedCost.addFirst (cost : SharedCost) (heartbeats : Nat) : SharedCost :=
-+  if cost.members.size < 2 then cost else { members := cost.members.modify 1 (· + heartbeats) }
++  if cost.members.size < 2 then cost else { cost with members := cost.members.modify 1 (· + heartbeats) }
 +
 +/-- Whether the run remembers, or its shared scope holds, a failure for the problem `type` at the
 +current depth and all local instances, in the current context (`memoContext?`), for a subgoal made as `shape` tells,
@@ -4278,12 +4531,14 @@ index 6a03f99..f4f5260 100644
 +    -- As for a failure from the scope (`noteDepthRead`): a failure found under a depth limit makes this search, and
 +    -- the step that takes it (`noteReads`), depend on the depth too (B704).
 +    if depthReadValue value then SynthInstance.synthPendingCountRef.modify (· + 1)
++    cost.empties.again
 +    return some (cost, ← chargeFor (some ss) cost)
 +  if sharedOutcomesEnabled then return none
 +  let some slot ← sharedSlot? cacheKey maxResultSize (subgoalFailure := true) | return none
 +  let some a ← slot.findStored? | return none
 +  unless a.result?.isNone do return none
 +  rememberMemo (noInstanceKey memo shape cacheKey) (failureValue a.cost a.depthFree)
++  a.cost.empties.again
 +  noteDepthRead a
 +  return some (a.cost, ← chargeFor (some ss) a.cost)
 +
@@ -4303,6 +4558,7 @@ index 6a03f99..f4f5260 100644
 +  if SynthInstance.verifyLog?.isSome then
 +    SynthInstance.claimedOutcomesRef.modify (·.push (type, classes, none))
 +    return .unknown
++  a.cost.empties.again
 +  noteDepthRead a
 +  return .failed (some classes) a.cost (← chargeFor (some ss) a.cost)
 +
@@ -4653,7 +4909,7 @@ index 6a03f99..f4f5260 100644
 +    let some shape := shapes[type]? | continue
 +    let cacheKey : SynthInstanceCacheKey := { localInsts, type, synthPendingDepth := (← read).synthPendingDepth }
 +    let key := noInstanceKey memo shape cacheKey
-+    let some decls ← memoDecls? key | continue
++    let some (_, decls) ← memoDecls? key | continue
 +    -- A failure kept under other declarations does not answer now (`findMemo?`): this one replaces it.
 +    if let some (some value) := (← get).cache.synthInstance.find? key then
 +      if let .app _ made := value.expr then
@@ -4681,13 +4937,15 @@ index 6a03f99..f4f5260 100644
 +the cost in the call, not before it.
 +-/
 +@[noinline] private def keepOutcome (cacheKey : SynthInstanceCacheKey) (kind : PreprocessKind)
-+    (outcome : SynthInstance.Outcome) (result? : Option Expr) (heartbeats : Nat) (shared? : Option SharedSlot)
-+    (depthFree : Bool) (maxResultSize : Nat) (historyFree : Bool) (replay? : Option KeptReplay) : MetaM Unit := do
++    (outcome : SynthInstance.Outcome) (result? : Option Expr) (heartbeats : Nat) (empties : EmptiedCaches)
++    (shared? : Option SharedSlot) (depthFree : Bool) (maxResultSize : Nat) (historyFree : Bool)
++    (replay? : Option KeptReplay) : MetaM Unit := do
 +  if historyFree then
 +    let context? ← answerContext? maxResultSize
 +    rememberContext cacheKey context?
 +    let rootCost := if outcome.rootCost.members.isEmpty then { members := #[cacheKey.type.hash.toNat, heartbeats] }
 +      else outcome.rootCost.addFirst (heartbeats - outcome.attributed)
++    let rootCost := { rootCost with empties }
 +    if let some slot := shared? then
 +      let classSets := match outcome.rootReads? with
 +        | some reads => #[reads.classes]
@@ -4717,7 +4975,7 @@ index 6a03f99..f4f5260 100644
    let opts ← getOptions
    let maxResultSize := maxResultSize?.getD (synthInstance.maxSize.get opts)
    withTraceNode `Meta.synthInstance
-@@ -971,15 +3515,110 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
+@@ -971,15 +3548,128 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
      let type ← instantiateMVars type
      let { type, cacheKeyType, kind } ← preprocess type
      let cacheKey := { localInsts, type := cacheKeyType, synthPendingDepth := (← read).synthPendingDepth }
@@ -4729,6 +4987,7 @@ index 6a03f99..f4f5260 100644
      | some abstResult? =>
        trace[Meta.synthInstance.cache] "cached: {type}"
 -      let result? ← applyCachedAbstractResult? type abstResult?
++      noteFound 2 cacheKey
 +      withoutHeartbeatsNoThrow do
 +        report (← cachedReads? cacheKey)
 +        -- An answer that a search made now need not find makes the searches this one is nested in depend on what the
@@ -4742,6 +5001,7 @@ index 6a03f99..f4f5260 100644
        trace[Meta.synthInstance] "result {result?} (cached)"
        return result?
      | none =>
++      let begun ← beginToFind
 +      if checked then
 +        withoutHeartbeatsNoThrow do
 +          SynthInstance.logLookup cacheKey none (kind matches .noMVars) maxResultSize none (stateAddr (← get).cache.synthInstance)
@@ -4756,11 +5016,13 @@ index 6a03f99..f4f5260 100644
 +        if let some { value := abstResult?, cost, reads?, replay? := none } := found? then
 +          trace[Meta.synthInstance.cache] "shared: {type}"
 +          let charged ← withoutHeartbeatsNoThrow do
++            cost.empties.again
 +            report reads?
 +            -- Lean's own cache missed, so Lean searches now, with a new table: every problem is charged.
 +            chargeFor none cost
 +          Lean.Turbo.charge charged
 +          writeInstanceCache cacheKey abstResult? 0
++          noteKept 2 cacheKey begun
 +          withoutHeartbeatsNoThrow do
 +            rememberContext cacheKey (← answerContext? maxResultSize)
 +            rememberReads cacheKey (reads?.map ({ classes := ·, depthFree := true }))
@@ -4775,6 +5037,7 @@ index 6a03f99..f4f5260 100644
 +          if let some replayed ← withoutHeartbeatsNoThrow (replay? at_ steps context maxResultSize) then
 +            trace[Meta.synthInstance.cache] "shared, replayed: {type}"
 +            let charged ← withoutHeartbeatsNoThrow do
++              cost.empties.again
 +              report reads?
 +              chargeFor none cost
 +            Lean.Turbo.charge charged
@@ -4783,7 +5046,10 @@ index 6a03f99..f4f5260 100644
 +              modify fun s => { s with cache.synthInstance := replayed.map }
 +              noteCacheWritten 2
 +              SynthInstance.logCacheEvents replayed.events
++              for event in replayed.events do
++                if let .write key _ 0 .. := event then noteKept 2 key begun
 +            writeInstanceCache cacheKey abstResult? 0
++            noteKept 2 cacheKey begun
 +            withoutHeartbeatsNoThrow do
 +              rememberContext cacheKey (← answerContext? maxResultSize)
 +              rememberReads cacheKey (reads?.map ({ classes := ·, depthFree := false }))
@@ -4798,6 +5064,11 @@ index 6a03f99..f4f5260 100644
 +        trace[Meta.synthInstance.shared] "new: {type} depth {(← read).synthPendingDepth} insts {localInsts.size} support {slot.names.fvars}"
 +      else if !type.hasMVar then
 +        trace[Meta.synthInstance.shared] "new unshared: {type} depth {(← read).synthPendingDepth} insts {localInsts.size}"
++      -- A problem that the scope can hold was noted with every variable that it rests on (`sharedSlot?`); of another
++      -- one, what the search reads itself counts. What accepting the answer reads itself, the type of a local instance
++      -- that is the answer, the search has read.
++      let noted := shared?.isSome
++      let outer ← if noted then pure 0 else enterKept
 +      -- A failure the run remembers for a subgoal (`knownExactFailure?`) does not answer the problem: its cost is that
 +      -- of a subgoal's search, which unifies the subgoal's type as the search that posed it built it, and not that of
 +      -- the search Lean makes here, as its cache missed.
@@ -4807,13 +5078,17 @@ index 6a03f99..f4f5260 100644
 +        if let some value ← withoutHeartbeatsNoThrow (findMemo? stuckKey) then
 +          let stuck := value.expr.isAppOf `_stuckProblem
 +          trace[Meta.synthInstance] "result none (a problem alike failed{if stuck then " stuck" else ""})"
-+          withoutHeartbeatsIO (report none)
++          withoutHeartbeatsNoThrow do
++            report none
++            (stuckEmpties value).again
 +          -- Lean searches this problem again: the run is charged what the search for the one alike took.
 +          Lean.Turbo.charge (value.mvars[0]?.bind (·.rawNatLit?) |>.getD 0)
++          unless noted do leaveKept outer
 +          if stuck then
 +            if checked then withoutHeartbeatsIO <| SynthInstance.logDone false
 +            Meta.throwIsDefEqStuck
 +          writeInstanceCache cacheKey none 0
++          noteKept 2 cacheKey begun
 +          withoutHeartbeatsNoThrow do rememberContext cacheKey (← answerContext? maxResultSize)
 +          if checked then withoutHeartbeatsIO <| SynthInstance.logDone true
 +          return none
@@ -4825,12 +5100,13 @@ index 6a03f99..f4f5260 100644
 +      let frame? ← if SynthInstance.sharedReplayEnabled && shared?.isSome then
 +          withoutHeartbeatsNoThrow do SynthInstance.openCacheFrame (stateAddr (← get).cache.synthInstance)
 +        else pure none
++      let emptied ← if checked || stuckKey?.isSome then timesEmptied else pure 0
 +      let start ← IO.getNumHeartbeats
 +      let outcome ← try withNewMCtxDepth (allowLevelAssignments := true) do
          match kind with
          | .noMVars =>
            /-
-@@ -1001,14 +3640,64 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
+@@ -1001,14 +3691,69 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
            **Note**: We should remove `preprocessOutParam` from the following line as soon as
            Mathlib refactors `OrderDual`.
            -/
@@ -4854,16 +5130,20 @@ index 6a03f99..f4f5260 100644
 +            -- Not after taking an answer that a search made now need not find (`keepOutcome`).
 +            if id == isDefEqStuckExceptionId && (← SynthInstance.historyHits) == historyHits &&
 +                (← SynthInstance.quietSince messages) then
-+              rememberStuckProblem stuckKey? true spent posed
++              rememberStuckProblem stuckKey? true spent posed (← EmptiedCaches.since emptied)
 +          if checked then SynthInstance.logDone false
++        unless noted do leaveKept outer
 +        throw ex
++      unless noted do leaveKept outer
 +      let abstResult? := outcome.result?
 +      if abstResult?.isNone then
 +        let spent := (← IO.getNumHeartbeats) - start
 +        let posed := synthPendingCount != (← SynthInstance.synthPendingCountRef.get)
 +        withoutHeartbeatsNoThrow do
 +          if (← SynthInstance.historyHits) == historyHits && (← SynthInstance.quietSince messages) then
-+            rememberStuckProblem stuckKey? false spent posed
++            rememberStuckProblem stuckKey? false spent posed (← EmptiedCaches.since emptied)
++      -- Of the search alone: applying its answer empties both.
++      let empties ← if checked then EmptiedCaches.since emptied else pure .both
 +      if checked then withoutHeartbeatsIO SynthInstance.logApplying
        let result? ← applyAbstractResult? type abstResult?
 +      let heartbeats := (← IO.getNumHeartbeats) - start
@@ -4881,9 +5161,10 @@ index 6a03f99..f4f5260 100644
 +          keptReplay? events openAddr slot cacheKey.type outcome.rootReads? heartbeats maxResultSize
 +        | _, _ => pure none
        cacheResult cacheKey kind abstResult? result?
++      noteKept 2 cacheKey begun
 +      -- What the search keeps for later searches is not charged (`keepOutcome`).
 +      withoutHeartbeatsNoThrow do
-+        keepOutcome cacheKey kind outcome result? heartbeats shared? depthFree maxResultSize historyFree replay?
++        keepOutcome cacheKey kind outcome result? heartbeats empties shared? depthFree maxResultSize historyFree replay?
 +        -- What accepting the answer read of nested searches counts too.
 +        let accepted ← SynthInstance.takeNestedReads
 +        report enclosingReads
@@ -4898,7 +5179,7 @@ index 6a03f99..f4f5260 100644
  def synthInstance? (type : Expr) (maxResultSize? : Option Nat := none) : MetaM (Option Expr) := do profileitM Exception "typeclass inference" (← getOptions) (decl := type.getAppFn.constName?.getD .anonymous) do
    synthInstanceCore? type maxResultSize?
  
-@@ -1035,6 +3724,7 @@ def synthInstance (type : Expr) (maxResultSize? : Option Nat := none) : MetaM Ex
+@@ -1035,6 +3780,7 @@ def synthInstance (type : Expr) (maxResultSize? : Option Nat := none) : MetaM Ex
  set_option compiler.ignoreBorrowAnnotation true in
  @[export lean_synth_pending]
  private def synthPendingImp (mvarId : MVarId) : MetaM Bool := withIncRecDepth <| mvarId.withContext do
@@ -4906,7 +5187,7 @@ index 6a03f99..f4f5260 100644
    let mvarDecl ← mvarId.getDecl
    match mvarDecl.kind with
    | .syntheticOpaque => return false
-@@ -1079,5 +3769,6 @@ builtin_initialize
+@@ -1079,5 +3825,6 @@ builtin_initialize
    registerTraceClass `Meta.synthInstance.unusedArgs
    registerTraceClass `Meta.synthInstance.newAnswer
    registerTraceClass `Meta.synthInstance.cache
@@ -4914,17 +5195,17 @@ index 6a03f99..f4f5260 100644
  
  end Lean.Meta
 diff --git a/src/Lean/Meta/Tactic/Replace.lean b/src/Lean/Meta/Tactic/Replace.lean
-index 2a118ef..3a48dd6 100644
+index 2a118ef..b63779f 100644
 --- a/src/Lean/Meta/Tactic/Replace.lean
 +++ b/src/Lean/Meta/Tactic/Replace.lean
-@@ -121,6 +121,7 @@ def _root_.Lean.MVarId.replaceLocalDeclDefEq (mvarId : MVarId) (fvarId : FVarId)
-         mvarId.setFVarType fvarId type -- cache the instantiated type
+@@ -122,6 +122,7 @@ def _root_.Lean.MVarId.replaceLocalDeclDefEq (mvarId : MVarId) (fvarId : FVarId)
          return mvarId
        else
-+        noteRedeclared (← getOptions) fvarId
          let lctxNew := (← getLCtx).setType fvarId typeNew
++        noteRedeclared (← getOptions)
          withLCtx' lctxNew do
            -- `typeNew` might not be defeq to the old type at reducible transparency (e.g. a definition was unfolded)
+           -- so it might now be recognized as an instance.
 diff --git a/src/Lean/Meta/Tactic/Simp/Main.lean b/src/Lean/Meta/Tactic/Simp/Main.lean
 index b648566..4ad7461 100644
 --- a/src/Lean/Meta/Tactic/Simp/Main.lean
@@ -4951,7 +5232,7 @@ index b648566..4ad7461 100644
  /--
  We use `withNewLemmas` whenever updating the local context.
 diff --git a/src/Lean/Meta/Tactic/Simp/Rewrite.lean b/src/Lean/Meta/Tactic/Simp/Rewrite.lean
-index 8512275..ad26d67 100644
+index 8512275..3b08556 100644
 --- a/src/Lean/Meta/Tactic/Simp/Rewrite.lean
 +++ b/src/Lean/Meta/Tactic/Simp/Rewrite.lean
 @@ -2,6 +2,7 @@
@@ -4988,7 +5269,7 @@ index 8512275..ad26d67 100644
    withNewMCtxDepth do
      let val  ← thm.getValue
      let type ← inferType val
-@@ -184,6 +190,135 @@ def tryTheoremWithExtraArgs? (e : Expr) (thm : SimpTheorem) (numExtraArgs : Nat)
+@@ -184,6 +190,139 @@ def tryTheoremWithExtraArgs? (e : Expr) (thm : SimpTheorem) (numExtraArgs : Nat)
      let lhs := type.appFn!.appArg!
      tryTheoremCore lhs xs bis val type e thm numExtraArgs
  
@@ -5042,8 +5323,10 @@ index 8512275..ad26d67 100644
 +           extra := (← readThe Meta.Context).defEqFailureExtra, rfl := thm.rfl, backwardRfl := thm.backwardRfl,
 +           perm := thm.perm, implicitDefEqProofs := ctx.config.implicitDefEqProofs }
 +
-+/-- What applying `thm` to `e` came to before, if everything the attempt read is still the same object. Checking
-+that takes a step for each object the attempt read, at most twice the heartbeats it took (`rememberRewrite`). -/
++/-- What applying `thm` to `e` came to before, if everything the attempt read is still the same object, and the run has
++met no variable declared otherwise meanwhile (`variablesClosed`): Lean's caches can hold the type that a term had then,
++inside a `first` that has put the state back since, and the attempt made again reads it (B847). Checking that takes a
++step for each object the attempt read, at most twice the heartbeats it took (`rememberRewrite`). -/
 +private def rememberedRewrite? (e : Expr) (thm : SimpTheorem) (setting : RewriteSetting) (clean : Bool) :
 +    SimpM (Option RememberedRewrite) := do
 +  -- Only where Meta's caches are clean (`cachesClean`, B732).
@@ -5052,6 +5335,8 @@ index 8512275..ad26d67 100644
 +  let some memo ← rewriteMemoFind e thm.proof ctx.configKey (hash setting) ctx.localInstances (← getEnv) (← getOptions)
 +    | return none
 +  unless memo.setting == setting && memo.reads.holds ctx.lctx (← getMCtx) do return none
++  if !memo.reads.decls.isEmpty then
++    if ← variablesClosed then return none
 +  return some memo
 +
 +/-- The least heartbeats an attempt must take to be remembered: finding what it read is not charged, and most
@@ -5124,7 +5409,7 @@ index 8512275..ad26d67 100644
  def tryTheorem? (e : Expr) (thm : SimpTheorem) : SimpM (Option Result) := do
    withNewMCtxDepth do
      let val  ← thm.getValue
-@@ -573,7 +708,12 @@ where
+@@ -573,7 +712,12 @@ where
      | .forallE _ d b _ => (d.isEq || d.isHEq || b.hasLooseBVar 0) && go b
      | _ => e.isFalse
  
@@ -5138,7 +5423,7 @@ index 8512275..ad26d67 100644
    let contextual := (← getConfig).contextual
    (← getLCtx).findDeclRevM? fun localDecl => do
 diff --git a/src/Lean/Meta/WHNF.lean b/src/Lean/Meta/WHNF.lean
-index a395af2..5776957 100644
+index a395af2..151ceef 100644
 --- a/src/Lean/Meta/WHNF.lean
 +++ b/src/Lean/Meta/WHNF.lean
 @@ -2,6 +2,7 @@
@@ -5195,7 +5480,15 @@ index a395af2..5776957 100644
      match e with
      | .mdata _ e  => getStuckMVar? e
      | .proj _ _ e => getStuckMVar? (← whnf e)
-@@ -619,7 +650,7 @@ Apply beta-reduction, zeta-reduction (i.e., unfold let local-decls), iota-reduct
+@@ -406,6 +437,7 @@ end
+           return e
+       if (← read).trackZetaDelta then
+         addZetaDeltaFVarId fvarId
++      noteDeclRead (← getOptions) decl (← getMCtx)
+       whnfEasyCases v k
+     | _ => return e
+   | .mvar mvarId   =>
+@@ -619,7 +651,7 @@ Apply beta-reduction, zeta-reduction (i.e., unfold let local-decls), iota-reduct
  expand let-expressions, expand assigned meta-variables, unfold aux declarations.
  -/
  partial def whnfCore (e : Expr) : MetaM Expr :=
@@ -5204,7 +5497,7 @@ index a395af2..5776957 100644
  where
    go (e : Expr) : MetaM Expr := do
      whnfEasyCases e fun e => do
-@@ -763,7 +794,8 @@ For example, given `a b : Nat`, the term `a ≤ b` is `LE.le Nat instLENat a b`.
+@@ -763,7 +795,8 @@ For example, given `a b : Nat`, the term `a ≤ b` is `LE.le Nat instLENat a b`.
  Unfolding the class field `LE.le` gives `instLENat.1 a b`. This method goes further and
  reduces the instance projection to return `Nat.le a b`.
  -/
@@ -5214,7 +5507,7 @@ index a395af2..5776957 100644
    let f := e.getAppFn
    let .const declName us := f | return none
    unless (← isProjInst declName) do return none
-@@ -837,11 +869,9 @@ private def unfoldDefault (fInfo : ConstantInfo) (us : List Level) (e : Expr) :
+@@ -837,11 +870,9 @@ private def unfoldDefault (fInfo : ConstantInfo) (us : List Level) (e : Expr) :
      return none
  
  mutual
@@ -5229,7 +5522,7 @@ index a395af2..5776957 100644
      match e with
      | .app f _ =>
        matchConstAux (ignoreTransparency := ignoreTransparency) f.getAppFn (fun _ => unfoldProjInstWhenInstances? e) fun fInfo fLvls => do
-@@ -851,7 +881,8 @@ mutual
+@@ -851,7 +882,8 @@ mutual
            let unfoldDefault (_ : Unit) : MetaM (Option Expr) :=
              unfoldDefault fInfo fLvls e
            if smartUnfolding.get (← getOptions) then
@@ -5239,7 +5532,7 @@ index a395af2..5776957 100644
              | some fAuxInfo@(.defnInfo _) =>
                -- We use `preserveMData := true` to make sure the smart unfolding annotation are not erased in an over-application.
                deltaBetaDefinition fAuxInfo fLvls e.getAppRevArgs (preserveMData := true) (fun _ => pure none) fun e₁ => do
-@@ -928,6 +959,14 @@ mutual
+@@ -928,6 +960,14 @@ mutual
      | _ => return none
  end
  
@@ -5254,7 +5547,7 @@ index a395af2..5776957 100644
  def unfoldDefinition (e : Expr) : MetaM Expr := do
    let some e ← unfoldDefinition? e | throwError "failed to unfold definition{indentExpr e}"
    return e
-@@ -998,7 +1037,9 @@ def reduceBinNatOp (f : Nat → Nat → Nat) (a b : Expr) : MetaM (Option Expr)
+@@ -998,7 +1038,9 @@ def reduceBinNatOp (f : Nat → Nat → Nat) (a b : Expr) : MetaM (Option Expr)
  def reducePow (a b : Expr) : MetaM (Option Expr) :=
    withNatValue a fun a =>
    withNatValue b fun b => OptionT.run do
@@ -5265,7 +5558,7 @@ index a395af2..5776957 100644
    trace[Meta.isDefEq.whnf.reduceBinOp] "{a} ^ {b}"
    return mkRawNatLit <| a ^ b
  
-@@ -1052,26 +1093,107 @@ def reduceNat? (e : Expr) : MetaM (Option Expr) :=
+@@ -1052,26 +1094,109 @@ def reduceNat? (e : Expr) : MetaM (Option Expr) :=
  private def cache (useCache : Bool) (e r : Expr) : MetaM Expr := do
    if useCache then
      let key ← mkExprConfigCacheKey e
@@ -5297,6 +5590,8 @@ index a395af2..5776957 100644
 +  size : Nat := 0
 +
 +private builtin_initialize openWhnfCacheRef : IO.Ref (Option OpenWhnfCache) ← IO.mkRef none
++
++builtin_initialize Turbo.beforeRegionsFreed do openWhnfCacheRef.set none
 +
 +register_builtin_option whnf.openTermCache : Bool := {
 +  defValue := false

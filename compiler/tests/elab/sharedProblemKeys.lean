@@ -403,7 +403,7 @@ run_meta do
 -- A variable that the run declared anew (B805), until the run ends.
 run_meta withLocalDeclD `x (mkConst ``Nat) fun x => do
   expectKey "a variable" true x
-  noteRedeclared (synthInstance.sharedScope.set {} 1) x.fvarId!
+  noteRedeclared (synthInstance.sharedScope.set {} 1)
   expectKey "a variable declared anew" false x
   discard releaseDefEqFailures
   expectKey "a variable in the next run" true x

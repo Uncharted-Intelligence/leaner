@@ -56,6 +56,7 @@ LEAN_EXPORT lean_obj_res lean_turbo_note_overflow(uint64_t init, uint64_t now, u
 LEAN_EXPORT lean_obj_res lean_turbo_note_near(uint64_t init) { (void)init; return lean_box(0); }
 LEAN_EXPORT lean_obj_res lean_turbo_note_estimates(uint64_t init, uint64_t now, uint64_t max) { (void)init; (void)now; (void)max; return lean_box(0); }
 LEAN_EXPORT lean_obj_res lean_turbo_note_undecided(void) { return lean_box(0); }
+LEAN_EXPORT void lean_turbo_note_undecided_task(void) {}
 LEAN_EXPORT uint8_t lean_turbo_overflow_noted(void) { return 0; }
 LEAN_EXPORT lean_obj_res lean_turbo_set_overflow_noted(uint8_t on) { (void)on; return lean_box(0); }
 LEAN_EXPORT uint64_t lean_turbo_charged_since(uint64_t init) { (void)init; return 0; }
@@ -1517,6 +1518,16 @@ LEAN_EXPORT lean_obj_res lean_turbo_note_undecided(void) {
   if (g_turbo_charge_on) g_turbo_charge_overflow = 1;
   else if (g_turbo_task_owner != 0) lean_turbo_note_for_owner(g_turbo_task_owner);
   return lean_box(0);
+}
+
+/* The same, only where the thread runs a task of an elaboration on another thread, and once for each such elaboration
+   that it works for. */
+LEAN_EXPORT void lean_turbo_note_undecided_task(void) {
+  static _Thread_local uint64_t noted = 0;
+  uint64_t owner = g_turbo_charge_on ? 0 : g_turbo_task_owner;
+  if (owner == 0 || owner == noted) return;
+  noted = owner;
+  lean_turbo_note_for_owner(owner);
 }
 
 /* Whether, since this thread's log was last turned on, an overflow was noted that the work alone did not reach (in this

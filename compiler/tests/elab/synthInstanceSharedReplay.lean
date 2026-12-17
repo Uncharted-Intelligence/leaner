@@ -47,14 +47,19 @@ def searchK : MetaM (Option Expr × Bool × Option (Option AbstractMVarsResult))
   let searched := before != (← SynthInstance.synthPendingCountRef.get)
   return (answer, searched, (← get).cache.synthInstance.find? (← fooKey))
 
-/-- The heartbeats of the search for `K Bool` in a run of its own, under `opts`, and whether it searched. -/
-def heartbeatsOfK (opts : Options → Options) : CoreM (Nat × Bool) :=
-  withOptions opts <| (show MetaM (Nat × Bool) from do
+/-- The heartbeats of the search for `K Bool` in a run of its own, under `opts`, and whether it searched. Each run
+numbers its variables from 1 on: what adding to Lean's caches costs depends on the variables' names. -/
+def heartbeatsOfK (opts : Options → Options) : CoreM (Nat × Bool) := do
+  let ngen ← getNGen
+  setNGen {}
+  let result ← withOptions opts <| (show MetaM (Nat × Bool) from do
     let before ← SynthInstance.synthPendingCountRef.get
     let h0 ← IO.getNumHeartbeats
     discard <| synthInstance? kBool
     let h1 ← IO.getNumHeartbeats
     return (h1 - h0, before != (← SynthInstance.synthPendingCountRef.get))).run'
+  setNGen ngen
+  return result
 
 #eval show CoreM Unit from do
   let scope ← registerSharedSynthInstanceScope (← getEnv)

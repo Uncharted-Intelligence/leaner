@@ -248,6 +248,8 @@
     "compiler/tests/elab/importedLookupDefs.lean",
     "compiler/tests/elab/constantFacts.lean",
     "compiler/tests/elab/nativeInferType.lean",
+    "compiler/tests/elab/cachedInstanceInUnification.lean",
+    "compiler/tests/elab/freedRegions.lean",
     "compiler/tests/elab/nativeWhnf.lean",
     "compiler/tests/elab/plainReductionHeartbeats.lean",
     "compiler/tests/elab/typeclassLimitEstimates.lean"

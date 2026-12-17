@@ -499,7 +499,9 @@ class reader {
     static expr const * skip_mdata(expr const * t) { while (is_mdata(*t)) t = &mdata_expr(*t); return t; }
     expr const * fvar_type(expr const & e) {
         object * d = meta_objects::find(lean_ctor_get(m_lctx, lctx_decls), fvar_name(e).raw());
-        return d ? &decl_type(d) : nullptr;
+        if (!d) return nullptr;
+        shared_keys::note_read(d, m_mctx, true);        // the unifier asks, and keeps what it finds
+        return &decl_type(d);
     }
     expr const * mvar_type(expr const & e) {
         object * d = meta_objects::find(lean_ctor_get(m_mctx, mctx_decls), mvar_name(e).raw());

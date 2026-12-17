@@ -240,8 +240,10 @@ private def rewriteSetting (thm : SimpTheorem) (numExtraArgs : Nat) : SimpM Rewr
            extra := (← readThe Meta.Context).defEqFailureExtra, rfl := thm.rfl, backwardRfl := thm.backwardRfl,
            perm := thm.perm, implicitDefEqProofs := ctx.config.implicitDefEqProofs }
 
-/-- What applying `thm` to `e` came to before, if everything the attempt read is still the same object. Checking
-that takes a step for each object the attempt read, at most twice the heartbeats it took (`rememberRewrite`). -/
+/-- What applying `thm` to `e` came to before, if everything the attempt read is still the same object, and the run has
+met no variable declared otherwise meanwhile (`variablesClosed`): Lean's caches can hold the type that a term had then,
+inside a `first` that has put the state back since, and the attempt made again reads it (B847). Checking that takes a
+step for each object the attempt read, at most twice the heartbeats it took (`rememberRewrite`). -/
 private def rememberedRewrite? (e : Expr) (thm : SimpTheorem) (setting : RewriteSetting) (clean : Bool) :
     SimpM (Option RememberedRewrite) := do
   -- Only where Meta's caches are clean (`cachesClean`, B732).
@@ -250,6 +252,8 @@ private def rememberedRewrite? (e : Expr) (thm : SimpTheorem) (setting : Rewrite
   let some memo ← rewriteMemoFind e thm.proof ctx.configKey (hash setting) ctx.localInstances (← getEnv) (← getOptions)
     | return none
   unless memo.setting == setting && memo.reads.holds ctx.lctx (← getMCtx) do return none
+  if !memo.reads.decls.isEmpty then
+    if ← variablesClosed then return none
   return some memo
 
 /-- The least heartbeats an attempt must take to be remembered: finding what it read is not charged, and most

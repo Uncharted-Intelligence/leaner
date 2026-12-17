@@ -437,6 +437,7 @@ end
           return e
       if (← read).trackZetaDelta then
         addZetaDeltaFVarId fvarId
+      noteDeclRead (← getOptions) decl (← getMCtx)
       whnfEasyCases v k
     | _ => return e
   | .mvar mvarId   =>
@@ -1121,6 +1122,8 @@ private structure OpenWhnfCache where
   size : Nat := 0
 
 private builtin_initialize openWhnfCacheRef : IO.Ref (Option OpenWhnfCache) ← IO.mkRef none
+
+builtin_initialize Turbo.beforeRegionsFreed do openWhnfCacheRef.set none
 
 register_builtin_option whnf.openTermCache : Bool := {
   defValue := false

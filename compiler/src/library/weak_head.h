@@ -310,6 +310,7 @@ protected:
     arena::mark m_mark;
     // Whether Lean keeps the answer whatever variables are in the term (`inferType`).
     bool m_keeps_answer = false;
+    bool m_is_kept = false;                  // whether the question is such a one
     bool m_read_variable = false;            // whether how a variable is declared was read
 public:
     reason m_reason = answered;
@@ -783,6 +784,7 @@ protected:
                 return m_zeta_delta & some_unfold ? give_up(let_variable) : result::nothing;
             if (m_zeta_delta & recorded) return give_up(let_variable);
             note(ev_assigned);
+            shared_keys::note_read(d, m_mctx, m_keeps_answer || m_is_kept);
             now(s, {decl_value(d).raw(), nullptr});
             return result::done;
         }
@@ -1310,7 +1312,9 @@ protected:
     // Whether variables or metavariables are in what `c` stands for.
     bool is_open(closure c) {
         auto open = [](term t) { return has_fvar(as_expr(t)) || has_expr_mvar(as_expr(t)); };
-        return open(c.m_term) || (c.m_frame && has_loose_bvars(as_expr(c.m_term)) && open(make(c)));
+        if (!c.m_frame || !has_loose_bvars(as_expr(c.m_term))) return open(c.m_term);
+        // A function that was put in may drop what it was applied to.
+        return (open(c.m_term) && !c.m_frame->m_any_beta) || open(make(c));
     }
     // Whether Lean is to take the next step of `s`, as it depends on an option: Lean keeps the normal forms of closed
     // terms, and finds them again when the option has changed.

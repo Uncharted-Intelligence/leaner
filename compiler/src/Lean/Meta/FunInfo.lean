@@ -110,6 +110,8 @@ that their addresses are not reused while compared. -/
 private builtin_initialize agreesWithImportsRef :
     IO.Ref (Option (SMap Name ReducibilityStatus × ClassState × Options × Bool)) ← IO.mkRef none
 
+builtin_initialize Turbo.beforeRegionsFreed do agreesWithImportsRef.set none
+
 /-- `agreesWithImports`, answered from `agreesWithImportsRef` when it read the same objects last. Not counted as
 heartbeats: whether it read them last depends on what was asked before, with other options or in another
 environment, in this command, in an earlier one, or on another thread, so that counting the fold that a miss runs
@@ -295,9 +297,13 @@ Only a constant with universe metavariables, whose `FunInfo` Lean computes in th
 @[inline] private def checkFunInfoCache (fn : Expr) (maxArgs? : Option Nat) (k : Expr → MetaM FunInfo) : MetaM FunInfo := do
   let key ← mkInfoCacheKey fn maxArgs?
   match (← get).cache.funInfo.find? key with
-  | some finfo => return finfo
+  | some finfo =>
+    noteFound 1 key
+    return finfo
   | none       => do
     let asked ← instancesAsked
+    let outer ← enterKept
+    let begun ← beginToFind
     let finfo ← match fn with
       | .const c ls =>
         -- If `fn` is only a single constant, we can share the result with any thread that can see `c`
@@ -310,11 +316,13 @@ Only a constant with universe metavariables, whose `FunInfo` Lean computes in th
         else
           realizedFunInfo fn { c, ls, maxArgs? } (k fn)
       | _ => k fn
+    leaveKept outer
     -- Leaner: what it was written under (`noteCacheWriting`, B733).
     noteCacheWriting 1
     modify fun s => { s with cache := { s.cache with funInfo := s.cache.funInfo.insert key finfo } }
     noteCacheWritten 1
     noteCacheAsked 1 asked
+    noteKept 1 key begun
     return finfo
 
 @[inline] private def whenHasVar {α} (e : Expr) (deps : α) (k : α → α) : α :=

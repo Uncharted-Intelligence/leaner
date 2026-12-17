@@ -10,6 +10,7 @@ public import Lean.Turbo.Policy
 import Lean.Turbo.ReductionFacts
 import Lean.Turbo.SharedTerms
 import Lean.Elab.DeclUtil
+import all Lean.Elab.Command  -- for `recordUsedSyntaxKinds`
 import Lean.Elab.MutualDef
 import Lean.Util.CollectAxioms
 import Lean.Replay
@@ -364,22 +365,31 @@ def withCandidateStreams (x : IO α) : IO α := do
 /-- `Command.elabCommandTopLevel` without the linters. Batch verdicts do not report linter
 advice, and even with every linter disabled the per-command linter setup (state snapshots,
 trace nodes and promises) cost a few percent of a short check. The quotation context, partial
-syntax error suppression and per-command message reset match the top-level elaborator. -/
-private def elabCommandUnlinted (stx : Syntax) : Command.CommandElabM Unit := withRef stx do
+syntax error suppression and per-command message reset match the top-level elaborator. So do the
+modules that declare the command's syntax, recorded in the environment when it ends, unless no
+command follows it (`last`): recorded first within a later proof, one would empty the caches of
+`MetaM` there (`modifyEnv`), with types in them that make Lean refuse the proof (B838). -/
+private def elabCommandUnlinted (stx : Syntax) (last := false) : Command.CommandElabM Unit := withRef stx do
   withReader ({ · with suppressElabErrors :=
     stx.hasMissing && !Command.showPartialSyntaxErrors.get (← getOptions) }) do
   let ss? := stx.getSubstring? (withLeading := false) (withTrailing := false)
   Command.withInitQuotContext (ss?.map (hash ·.toString.trimAscii.copy)) do
   modify fun st => { st with messages := {}, infoState := { enabled := st.infoState.enabled } }
-  Command.elabCommand stx
+  try Command.elabCommand stx finally unless last do Command.recordUsedSyntaxKinds stx
+
+/-- What a run knows of its free variables (`known_variables` in `library/shared_keys.h`): what their declarations said
+where it first read them (`Meta.noteDeclRead`), and what rests on them in Lean's caches (`Meta.noteKept`). In a state of
+the run these hold what was found under those declarations, or lack what Lean's own searches would have left there, and
+nothing in them tells. -/
+private opaque KnownVariables : NonemptyType
 
 /-- What is kept of a candidate's elaboration of one command. -/
 private structure CandidateSnap where
   /-- The candidate's text. -/
   source : String
   snapshot : Language.DynamicSnapshot
-  /-- The variables that the run declared anew until the end of the command (`redeclaredVariables`). -/
-  redeclared : ByteArray
+  /-- What the run knew of its variables at the end of the command. -/
+  variables : KnownVariables.type
 
 /--
 Elaboration snapshots of the previous candidates' commands in one trusted context, by command
@@ -393,13 +403,17 @@ version; the kernel replay of each accepted candidate is unaffected.
 -/
 private abbrev CandidateSnaps := IO.Ref (Std.HashMap Nat (Array CandidateSnap))
 
-/-- The variables that this thread's run declared anew (`Meta.noteRedeclared`), for a run that goes on from a state of
-this one. Lean's caches in that state hold what was found under the declarations before, and nothing in them tells. -/
-@[extern "lean_turbo_redeclared_fvars"] private opaque redeclaredVariables : BaseIO ByteArray
-/-- Records that this thread's run goes on from a state whose run declared the variables `vars` anew, so that it shares
-nothing that depends on one of them (B825). -/
-@[extern "lean_turbo_note_redeclared_fvars"]
-private opaque noteRedeclaredVariables (vars : @& ByteArray) : BaseIO Unit
+private instance : Nonempty KnownVariables.type := KnownVariables.property
+
+/-- What this thread's run knows of its variables, for a run that goes on from a state of this one. -/
+@[extern "lean_turbo_known_variables"] private opaque knownVariables : BaseIO KnownVariables.type
+/-- Has this thread's run know what the run of `variables` knew at a state, once it goes on from this state
+(`Turbo.noteResumed`, B825, B852). -/
+@[extern "lean_turbo_inherit_variables"]
+private opaque inheritVariables (variables : @& KnownVariables.type) : BaseIO Unit
+/-- A run begins on this thread, which knows nothing of its variables, and is to know what it reads of them if
+`watched`. -/
+@[extern "lean_turbo_start_command"] private opaque forgetVariables (watched : Bool) : BaseIO Unit
 
 /-- What checks reuse between the candidates of a trusted context. Set once per process
 (`setReuseConfig`); forked workers inherit it. -/
@@ -434,8 +448,13 @@ checked runs turn on). The table is one per process and keyed by metavariable id
 within a run: every run starts from its warm state's name generator, so a later request's problem can
 have an earlier request's id and type while other instances are in scope, and a restored candidate
 snapshot reuses an earlier candidate's ids. An entry spares only the rounds of one elaboration from
-retrying a problem nothing has changed, so every command, statement and proof starts without one. -/
-private def forgetStuckInstances : IO Unit := Term.stuckInstancesRef.set {}
+retrying a problem nothing has changed, so every command, statement and proof starts without one. Nor does what is known
+of an earlier elaboration's variables (`knownVariables`) tell of those of the next one, which have the same ids, and
+whose caches hold nothing yet (B831). Only one that shares answers or keeps memos (with the options `opts`) is watched: a
+whole file's and a candidate's second elaboration do neither. -/
+private def forgetStuckInstances (opts : Options) : IO Unit := do
+  Term.stuckInstancesRef.set {}
+  forgetVariables opts.keepsCacheMemos
 
 /-- One checked command: through Lean's top-level elaborator, which runs the linters, when they are asked for,
 given `cmds`, the commands before it, as `lean` gives them (a terminal command's module linters read them). In a
@@ -446,9 +465,8 @@ goes on. Unless the command's cancellation token was set first by something othe
 thread (`setElsewhere`): code that `lean` runs in a task, such as a theorem's proof or the linters, which the checker
 runs at once (`Turbo.runEmulated`), or another thread. `lean`'s command may then have gone on past the point where the
 checker's was interrupted, and logged more, so the check fails. -/
-private def elabCheckedCommand (stx : Syntax) (cmds : Array Syntax := #[]) (setElsewhere : BaseIO Bool := pure false) :
-    Command.CommandElabM Unit := do
-  forgetStuckInstances
+private def elabCheckedCommand (stx : Syntax) (cmds : Array Syntax := #[]) (setElsewhere : BaseIO Bool := pure false)
+    (last := false) : Command.CommandElabM Unit := do
   -- Whether `lean` hands the command no incremental snapshot: where `internal.cmdlineSnapshots` is on in the scope
   -- (`doElab`). `lean` turns it on for a file unless its command line sets it or it saves the file's snapshots
   -- (`runFrontend`), and a `set_option` changes it for the commands after it. A whole file's scope holds it as in
@@ -459,7 +477,7 @@ private def elabCheckedCommand (stx : Syntax) (cmds : Array Syntax := #[]) (setE
   let opts := (← get).scopes.head!.opts
   Command.Turbo.cmdlineRecDepthRef.set (opts.getBool `internal.cmdlineSnapshots (← fileExamples.get).isNone)
   let act : Command.CommandElabM Unit :=
-    if (← reuseConfigRef.get).linters then Command.elabCommandTopLevel stx cmds else elabCommandUnlinted stx
+    if (← reuseConfigRef.get).linters then Command.elabCommandTopLevel stx cmds else elabCommandUnlinted stx last
   if (← fileExamples.get).isNone then act else
   fun ctx ref => do
     try act ctx ref
@@ -541,12 +559,14 @@ private def settleCommand (start : Nat) (trees : Array Language.SnapshotTree) (e
   return if interrupted then none else some errors
 
 private def elaborate (cs : Command.State) (stx : Syntax) (ctx : Parser.InputContext)
-    (pos : String.Pos.Raw) (snaps? : Option CandidateSnaps := none) (cmds : Array Syntax := #[]) : IO Run := do
+    (pos : String.Pos.Raw) (snaps? : Option CandidateSnaps := none) (cmds : Array Syntax := #[]) (last := false) :
+    IO Run := do
+  forgetStuckInstances cs.scopes.head!.opts
   let keep := (← reuseConfigRef.get).candidateSnapshots
   let snaps? := if keep == 0 then none else snaps?
   let snap? ← snaps?.mapM fun snaps => do
     let closest? := (← snaps.get)[pos.byteIdx]?.bind (closestSnapshot? · ctx.inputString pos)
-    if let some closest := closest? then noteRedeclaredVariables closest.redeclared
+    if let some closest := closest? then inheritVariables closest.variables
     let old? := closest?.map fun closest =>
       ⟨.missing, { stx? := none, task := .pure closest.snapshot, cancelTk? := none }⟩
     return { old?, new := ← IO.Promise.new : Language.SnapshotBundle Language.DynamicSnapshot }
@@ -579,7 +599,7 @@ private def elaborate (cs : Command.State) (stx : Syntax) (ctx : Parser.InputCon
   -- The declarations whose kernel check `addDecl` defers from here on are this command's (`settleCommand`).
   let start? := (← deferredDeclsRef.get).map (·.size)
   -- `lean` elaborates the command in a task, whose kernel heartbeat count starts at 0 (B341).
-  let outcome ← withFreshKernelCount ((elabCheckedCommand stx cmds setElsewhere).run context |>.run cs).toIO'
+  let outcome ← withFreshKernelCount ((elabCheckedCommand stx cmds setElsewhere last).run context |>.run cs).toIO'
   -- Tasks of the command that had not ended by its deadline (`treeEnded`).
   let mut pending := false
   -- Declaration elaborators resolve the promise; other commands leave it pending. The messages
@@ -605,11 +625,12 @@ private def elaborate (cs : Command.State) (stx : Syntax) (ctx : Parser.InputCon
     -- candidate would restore its outcome, and with it no note of the overflow (B279). Nor is one of a command
     -- whose deferred kernel checks failed: a later candidate would restore its outcome without the declarations
     -- whose checks failed, and so without their checks (B338).
+    -- Asking for what it knows can show that a region was freed meanwhile, which it notes too (B851).
+    let variables ← knownVariables
     unless (← overflowNoted) || !deferred.isEmpty do
-      let redeclared ← redeclaredVariables
       snaps.modify fun m =>
         m.insert pos.byteIdx (rememberSnapshot (m.getD pos.byteIdx #[])
-          { source := ctx.inputString, snapshot := dyn, redeclared } keep)
+          { source := ctx.inputString, snapshot := dyn, variables } keep)
     moved := treeMessages #[Language.toSnapshotTree dyn] deferred
   -- `lean` resolves the file's snapshot once the command returns, if the command did not (`doElab`).
   let mut early : MessageLog := {}
@@ -642,11 +663,11 @@ private partial def isDeclarationCommand (stx : Syntax) : Bool :=
 
 /-- `elaborate` for a run that stops at its first error: the messages of a command stopped there. -/
 private def elaborateStopping (cs : Command.State) (stx : Syntax) (ctx : Parser.InputContext)
-    (pos : String.Pos.Raw) (snaps? : Option CandidateSnaps) (cmds : Array Syntax := #[]) : IO Run := do
+    (pos : String.Pos.Raw) (snaps? : Option CandidateSnaps) (cmds : Array Syntax := #[]) (last := false) : IO Run := do
   Turbo.setSavedStates 0
   Turbo.setTacticBase 0
   Turbo.setStopMode (isDeclarationCommand stx)
-  let run ← try elaborate cs stx ctx pos snaps? cmds finally Turbo.setStopMode false
+  let run ← try elaborate cs stx ctx pos snaps? cmds last finally Turbo.setStopMode false
   match ← Term.stoppedMessagesRef.swap none with
   | some messages => return { state := cs, messages }
   | none => return run
@@ -762,21 +783,21 @@ private def variablesCheckedInPlace : IO Bool :=
   return checkHeaderVariables || (← reuseConfigRef.get).linters
 
 /-- The check Lean makes of the binders of `variable` command `stx` as it declares them (`elabVariable`), made in `pre`,
-the state before the command, which a trusted header elaborated without it (`runText`): the check's messages, or the
-error that ended it. What the check adds, a matcher say, goes with its state, as do the kernel checks of what it
-added (B759). -/
+the state before the command, which a trusted header elaborated without it (`runText`): the check's messages and the
+environment it left, or the error that ended it. What the check adds to that, a matcher say, goes with it, as do the
+kernel checks of what it added (B759), but for the module uses it recorded (`checkVariableCommands`). -/
 private def checkVariableCommand (pre : Command.State) (stx : Syntax) (ctx : Parser.InputContext)
-    (pos : String.Pos.Raw) : IO (Except String MessageLog) := do
+    (pos : String.Pos.Raw) : IO (Except String (MessageLog × Environment)) := do
   let context : Command.Context := {
     fileName := ctx.fileName, fileMap := ctx.fileMap, cmdPos := pos, snap? := none, cancelTk? := none }
   let check : Command.CommandElabM Unit := do
-    forgetStuckInstances
-    elabCommandUnlinted stx
+    forgetStuckInstances (← getOptions)
+    elabCommandUnlinted stx (last := true)
   let deferred ← deferredDeclsRef.get
   let outcome ← withFreshKernelCount ((check.run context |>.run { pre with messages := {} }).toIO')
   deferredDeclsRef.set deferred
   match outcome with
-  | .ok (_, after) => return .ok (completedMessages after)
+  | .ok (_, after) => return .ok (completedMessages after, after.env)
   | .error e => return .error (← exceptionText e)
 
 /-- Elaborates `binders` one command's at a time (`sizes`; with `prior`, the first are the variables declared before
@@ -821,7 +842,8 @@ private def bindsAutoImplicits (cs : Command.State) : Bool :=
   autoImplicit.get (cs.scopes.head?.map (·.opts) |>.getD {})
 
 /-- The checks, made in one pass, of a run of a trusted header's unchecked `variable` commands (`Run.uncheckedVariables`),
-all declared in the scope of `cs`, the state after the last of them, the first at `pos`: their messages, or `none`. The
+all declared in the scope of `cs`, the state after the last of them, the first at `pos`: their messages and the
+environment that the pass left, or `none`. The
 binders of that scope are the variables before the first command's own (`prior` of them, as the first command left them:
 a binder update rewrites an earlier binder, `(a b c : Nat)` into one binder for each name), then each command's own
 (`sizes`). Lean checks each command (`elabVariable`) by elaborating the variables before its own again, settling them
@@ -837,7 +859,7 @@ in one pass as in Lean's checks after it, so such a binder fails in one pass and
 takes over half the heartbeats a check may take (`maxHeartbeats`, under which each check's share then stays), `none`,
 and each command is checked on its own (`checkVariableCommand`) (B767, S153). -/
 private def checkVariablesAtOnce (cs : Command.State) (prior : Nat) (sizes : Array Nat) (pos : String.Pos.Raw)
-    (ctx : Parser.InputContext) : IO (Option MessageLog) := do
+    (ctx : Parser.InputContext) : IO (Option (MessageLog × Environment)) := do
   if bindsAutoImplicits cs then return none
   let binders := scopeBinders cs
   if prior + sizes.foldl (· + ·) 0 != binders.size then return none
@@ -848,7 +870,7 @@ private def checkVariablesAtOnce (cs : Command.State) (prior : Nat) (sizes : Arr
     fileName := ctx.fileName, fileMap := ctx.fileMap, cmdPos := pos, snap? := none, cancelTk? := none }
   -- One level into a command, as `elabCommand` elaborates each `variable` command (B775).
   let check : Command.CommandElabM Bool := withIncRecDepth do
-    forgetStuckInstances
+    forgetStuckInstances (← getOptions)
     let start ← IO.getNumHeartbeats
     let settled ← Command.liftTermElabM <| Term.withAutoBoundImplicit <|
       elabVariablesSettled binders sizes (prior != 0) 0 0
@@ -859,7 +881,7 @@ private def checkVariablesAtOnce (cs : Command.State) (prior : Nat) (sizes : Arr
   match outcome with
   | .ok (true, after) =>
     let log := completedMessages after
-    return if log.hasErrors then none else some log
+    return if log.hasErrors then none else some (log, after.env)
   | _ => return none
 
 /-- How many variables bracketed binder `stx` declares, as `elabVariable` counts them (`getBracketedBinderIds`). -/
@@ -886,12 +908,15 @@ private def ownBinders (pre after : Command.State) : Option Nat := Id.run do
 (`checkVariableCommand`, B759), their messages after its own. They are checked in runs of one pass each
 (`checkVariablesAtOnce`): a run's first command may rewrite the binders before its own (a binder update, `variable
 {x}`), which its check elaborates as it left them, and the others append theirs. A binder update starts a run, so that
-the binders are counted by command (B771). -/
+the binders are counted by command (B771). The header's environment is given the module uses that the checks recorded,
+as in Lean, whose commands leave them there: what is elaborated after the header records none of them again, which would
+empty the caches of `MetaM` where Lean keeps them (B841, `elabCommandUnlinted`). -/
 private def checkVariableCommands (ctx : Parser.InputContext) (run : Run) : IO Run := do
   let unchecked := run.uncheckedVariables
   -- The state after command `i`: the one before the next command, or the header's after the last.
   let after (i : Nat) : Command.State := if let some (_, next, _) := unchecked[i + 1]? then next else run.state
   let mut messages := run.messages
+  let mut env := run.state.env
   let mut i := 0
   while i < unchecked.size do
     let some (_, pre, pos) := unchecked[i]? | break
@@ -913,14 +938,18 @@ private def checkVariableCommands (ctx : Parser.InputContext) (run : Run) : IO R
     let pass ← if j == i then pure none else checkVariablesAtOnce (after (j - 1)) prior sizes pos ctx
     let stop := if j == i then i + 1 else j
     match pass with
-    | some log => messages := messages ++ log
+    | some (log, after) =>
+      messages := messages ++ log
+      env := copyExtraModUses after env
     | none =>
       for (stx, pre, pos) in unchecked.extract i stop do
         match ← checkVariableCommand pre stx ctx pos with
-        | .ok log => messages := messages ++ log
+        | .ok (log, after) =>
+          messages := messages ++ log
+          env := copyExtraModUses after env
         | .error error => return { run with messages, error := some error, uncheckedVariables := #[] }
     i := stop
-  return { run with messages, uncheckedVariables := #[], variablesChecked := true }
+  return { run with state.env := env, messages, uncheckedVariables := #[], variablesChecked := true }
 
 /-- A command after which a trusted header's variables are elaborated in what they were declared in: another
 `variable` command, or a `section`, which opens a scope with the same options, namespaces and variables. -/
@@ -1025,6 +1054,8 @@ where
         run.state.scopes.head?.any (!·.varDecls.isEmpty) }
     if run.error.isSome then return run
     let unchecked := header && !inPlace && stx.isOfKind ``Parser.Command.«variable»
+    -- Whether no command is elaborated after this one: a candidate's follow a header's.
+    let last := !header && next.pos.byteIdx ≥ ctx.inputString.utf8ByteSize
     -- Reparse in the new document: a suffix can extend the previous final command. Source
     -- agreement alone is insufficient, and Syntax equality alone ignores source positions.
     let old? := if reuse then prefix?.bind fun (shared, steps) =>
@@ -1037,14 +1068,14 @@ where
         setLibraryState step.run.library
         pure step.run
       | none =>
-        if stop then elaborateStopping run.state stx ctx ps.pos snaps? cmds
+        if stop then elaborateStopping run.state stx ctx ps.pos snaps? cmds last
         else if unchecked then do
           -- With `checkVariableBinders` off for the command, its options put back as they were.
           let opts := run.state.scopes.head?.map (·.opts) |>.getD {}
           let result ← elaborate { run.state with scopes := run.state.scopes.modifyHead fun s =>
             { s with opts := opts.set `checkVariableBinders false } } stx ctx ps.pos snaps? cmds
           pure { result with state.scopes := result.state.scopes.modifyHead fun s => { s with opts } }
-        else elaborate run.state stx ctx ps.pos snaps? cmds
+        else elaborate run.state stx ctx ps.pos snaps? cmds last
     if let some (limit, steps) := record? then
       let library ← libraryState
       steps.modify fun saved => if saved.size < limit then
@@ -1775,7 +1806,7 @@ private def orLoggedErrors [Inhabited α] (x : Command.CommandElabM α) : Comman
 -- command (B775).
 private def elaborateExpected (stx : Syntax) (variablesChecked : Bool) :
     Command.CommandElabM (AxiomVal × Option AxiomVal) := orLoggedErrors <| withIncRecDepth do
-  forgetStuckInstances
+  forgetStuckInstances (← getOptions)
   let scope ← Command.getScope
   Command.runTermElabMCore (reportVariableErrors := !variablesChecked) fun vars => Term.withDeclName `_turbo_expected do
     let scopeLevels ← Term.getLevelNames
@@ -2325,7 +2356,7 @@ def checkPrepared (prepared : PreparedTheorem) (cmd : String)
 Section variables are binders in that type; the proof must introduce them itself. -/
 private def elaborateProof (prepared : PreparedTheorem) (stx : Syntax) :
     Command.CommandElabM Expr := orLoggedErrors do
-  forgetStuckInstances
+  forgetStuckInstances (← getOptions)
   Command.liftTermElabM <| Term.withDeclName prepared.target <|
     Term.withLevelNames prepared.expected.mentioned.levelParams <| withRef stx do
       let value ← Term.elabTermEnsuringType stx prepared.expected.mentioned.type

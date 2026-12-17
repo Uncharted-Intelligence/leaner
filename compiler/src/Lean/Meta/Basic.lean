@@ -722,6 +722,47 @@ def mkInfoCacheKey (expr : Expr) (nargs? : Option Nat) : MetaM InfoCacheKey :=
 @[inline] def resetDefEqPermCaches : MetaM Unit :=
   modifyDefEqPermCache fun _ => {}
 
+/-! Leaner: the caches of comparisons decide what a unification finds: the transient one can say that two sides differ
+which have become equal since, with an assignment. Lean empties both as it begins a unification that is part of no other
+(`isExprDefEq`), and the transient one as it begins some parts of one (`checkpointDefEq`). So what stands for work of
+Lean's, such as an answer that another search found, empties the caches that this work emptied, and no others: the
+unification that it is part of goes on with them (B848, B850). Each emptying counts, so that the caches that a piece of
+work empties can be kept with what it found. -/
+
+@[extern "lean_turbo_note_emptied"] opaque noteEmptiedNative (both : Bool) : BaseIO Unit
+
+/-- Counts that the transient cache of comparisons is emptied, or `both` are. Costs no heartbeats. -/
+@[inline] def noteEmptied (both : Bool) : BaseIO Unit := do
+  unless Internal.isStage0 () do noteEmptiedNative both
+
+/-- Empties both caches of comparisons, as each unification does that is part of no other. -/
+@[inline] def resetDefEqCaches : MetaM Unit := do
+  modifyCache fun ⟨c1, c2, c3, c4, _, _⟩ => ⟨c1, c2, c3, c4, {}, {}⟩
+  noteEmptied true
+
+/-- Which caches of comparisons a piece of work empties. -/
+inductive EmptiedCaches where
+  | none | transient | both
+  deriving Inhabited
+
+/-- How often this thread has emptied the caches of comparisons, to ask later which of them were emptied since
+(`EmptiedCaches.since`). Asked only by runs that share answers or keep memos, as the bootstrap compiler has no value
+for it. -/
+@[extern "lean_turbo_times_emptied"] opaque timesEmptied : BaseIO UInt64
+
+/-- The caches emptied since `timesEmptied` was `before`. -/
+def EmptiedCaches.since (before : UInt64) : BaseIO EmptiedCaches := do
+  let now ← timesEmptied
+  return if now >>> 32 != before >>> 32 then .both else if now != before then .transient else .none
+
+/-- Empties these caches again. -/
+def EmptiedCaches.again : EmptiedCaches → MetaM Unit
+  | .none => pure ()
+  | .transient => do
+    modifyDefEqTransientCache fun _ => {}
+    noteEmptied false
+  | .both => resetDefEqCaches
+
 @[inline] def resetSynthInstanceCache : MetaM Unit :=
   modifyCache fun c => {c with synthInstance := {}}
 
@@ -781,6 +822,8 @@ structure CacheSettings where
 
 /-- The settings seen lately, oldest first, and the last number given to settings. -/
 builtin_initialize cacheSettingsRef : IO.Ref (Array CacheSettings × Nat) ← IO.mkRef (#[], 0)
+
+builtin_initialize Turbo.beforeRegionsFreed do cacheSettingsRef.modify fun (_, last) => (#[], last)
 
 /-- The number of the settings in place: the same for the same watched states and options, while they are among the 16
 seen last. -/
@@ -867,6 +910,12 @@ private opaque cachePutBack : BaseIO Unit
 
 @[noinline, inherit_doc cachePutBack] def noteCachePutBack : BaseIO Unit := do
   if (← cacheWatched) then cachePutBack
+
+/-- How many times this thread has seen Meta's caches emptied or put back, as of the last `cachesClean` or write to
+them. What was computed before can then be gone from them, and where Lean computes it again it leaves its entries there
+again, which a memo's answer does not. -/
+@[extern "lean_turbo_meta_cache_resets"]
+opaque cacheResets : BaseIO UInt64
 
 /-- How many instance problems the process has posed (`synthInstanceCoreAux?` counts each, the hits of Lean's run
 cache included). A comparison during which the count moved may have read an answer that a search of the run found
@@ -2211,42 +2260,108 @@ def withLocalInstances (decls : List LocalDecl) : n α → n α :=
 
 /-!
 Leaner: a run can declare a free variable anew, with another type or value. `dsimp at h` and its like change the type of
-`h` in place (`MVarId.replaceLocalDeclDefEq`), and the match compiler declares the variables of a pattern again in each
-case it splits, with what the case says about them in their types (`withExistingLocalDecls`). Lean's caches are keyed by
-terms alone (`h 0`), so they keep what was found under the declaration before, and Lean reads it until it empties them.
-What a run finds in this way holds for no other run, nor for the same run once its caches are empty. So a run with a
-shared scope records these variables, and shares nothing that depends on one (`anyRedeclared`, B805).
+`h` in place (`MVarId.replaceLocalDeclDefEq`), the match compiler declares the variables of a pattern again in each case
+it splits, with what the case says about them in their types (`withExistingLocalDecls`), and where the type is a
+metavariable, one alternative assigns it, fails, and the next one assigns it otherwise. Lean's caches are keyed by terms
+alone (`h 0`), so they keep what was found under the declaration before, and Lean reads it until it empties them. What a
+run finds in this way holds for no other run, nor for the same run once its caches are empty (B805). And which of it the
+caches hold depends on every step that the run made before, also on those that a checked run leaves out, as it takes an
+answer from its scope (B831, B848, B855). So a checked run (`Options.keepsCacheMemos`) records what the declarations
+said that it read for something that Lean keeps (`noteDeclRead`), and with everything that it keeps, which variables it
+read to find it (`noteKept`). Once it reads a variable, or finds something that rests on it (`noteFound`), and the
+variable is declared otherwise than at first, the run is elaborated again, and does all that Lean does: that elaboration
+decides. Until the first one ends, it shares and remembers nothing more that depends on variables (`variablesClosed`).
 -/
 
-@[extern "lean_turbo_note_redeclared"]
-private opaque noteRedeclaredNative (fvarId : @& FVarId) : BaseIO Unit
+@[extern "lean_turbo_note_redeclared"] private opaque noteRedeclaredNative : BaseIO Unit
 
-/-- Whether this thread's run declared one of the free variables `fvarIds` anew (`noteRedeclared`) since the thread's
-memos were last released (`releaseDefEqFailures`). Emptying Lean's caches does not change that: when the run goes back
-to the declaration before, it is the new entries that are stale. Asked only in runs with a shared scope, as the
-bootstrap compiler, which interprets this module, has no value for it. -/
-@[extern "lean_turbo_any_redeclared"]
-opaque anyRedeclared (fvarIds : @& Array FVarId) : BaseIO Bool
+/-- Whether this thread shares, and remembers, nothing that depends on free variables: its run is to be elaborated
+again, as it met one of them declared otherwise than at first, or the thread works for a run of another one. Where
+nothing elaborates a run again, as in plain `lean`, it is so once a variable is declared anew. Asked only in runs with a
+shared scope, as the bootstrap compiler, which interprets this module, has no value for it. -/
+@[extern "lean_turbo_variables_closed"]
+opaque variablesClosed : BaseIO Bool
 
-/-- Records that a run with the options `opts` declares the free variable `fvarId` anew. Costs no heartbeats. -/
-@[noinline] def noteRedeclared (opts : Options) (fvarId : FVarId) : BaseIO Unit := do
-  if opts.natNeZero Options.sharedScopeName then noteRedeclaredNative fvarId
+@[extern "lean_turbo_enter_kept"] opaque enterKeptNative : BaseIO UInt64
+@[extern "lean_turbo_enter_checkpoint"] opaque enterCheckpointNative : BaseIO UInt64
+@[extern "lean_turbo_leave_kept"] opaque leaveKeptNative (outer : UInt64) : BaseIO Unit
 
-/-- `noteRedeclared` for the variables of `decls`. -/
-@[noinline] private def noteRedeclaredDecls (opts : Options) (decls : List LocalDecl) : BaseIO Unit := do
-  if opts.natNeZero Options.sharedScopeName then
-    for d in decls do noteRedeclaredNative d.fvarId
+/-- Notes that Lean keeps in its caches what this thread finds until `leaveKept`, which takes what this returns: the
+type of a compound term, whether two terms are equal, what is known of a function's parameters, or an instance. Where an
+exception does not leave it, what is found deeper on the stack is taken for such until another one is left. Costs no
+heartbeats. -/
+@[inline] def enterKept : BaseIO UInt64 := do
+  if Internal.isStage0 () then return 0 else enterKeptNative
+@[inline, inherit_doc enterKept] def leaveKept (outer : UInt64) : BaseIO Unit := do
+  unless Internal.isStage0 () do leaveKeptNative outer
+/-- `enterKept` for what begins with emptying the transient cache of comparisons, which it counts (`EmptiedCaches`). -/
+@[inline] def enterCheckpoint : BaseIO UInt64 := do
+  if Internal.isStage0 () then return 0 else enterCheckpointNative
 
-/-- `noteRedeclared` for the variables whose declarations in `lctx` mention `fvarId`. -/
-@[noinline] private def noteRedeclaredDependents (opts : Options) (lctx : LocalContext) (fvarId : FVarId) :
-    BaseIO Unit := do
-  if opts.natNeZero Options.sharedScopeName then
-    for d in lctx do
-      if d.type.containsFVar fvarId || (d.value? (allowNondep := true)).any (·.containsFVar fvarId) then
-        noteRedeclaredNative d.fvarId
+@[extern "lean_turbo_begin_to_find"] private opaque beginToFindNative : BaseIO UInt64
+@[extern "lean_turbo_note_kept"]
+private opaque noteKeptNative {α : Type} (map : UInt8) (key : @& α) (begun : UInt64) : BaseIO Unit
+@[extern "lean_turbo_note_found"]
+private opaque noteFoundNative {α : Type} (map : UInt8) (key : @& α) (lctx : @& LocalContext) (s : @& IO.Ref State) :
+    BaseIO Unit
+
+/-- Notes that this thread begins to find something that Lean keeps in one of its caches, for `noteKept`. Costs no
+heartbeats, as the two below. None of them is inline, for what `cachesCleanIn` says. -/
+@[noinline] def beginToFind : BaseIO UInt64 := do
+  if Internal.isStage0 () then return 0 else beginToFindNative
+
+/-- Notes that the run keeps what it has found since `begun` (`beginToFind`) under `key` in one of Meta's caches: that
+of types (`map` is 0), of `FunInfo`s (1), of instances (2), or one of those of comparisons (4). Finding this again
+counts as reading the declarations again that it read on the way (`noteFound`). -/
+@[noinline] def noteKept {α : Type} (map : UInt8) (key : @& α) (begun : UInt64) : BaseIO Unit := do
+  unless Internal.isStage0 () do noteKeptNative map key begun
+
+@[noinline] private def noteFoundIn {α : Type} (map : UInt8) (key : @& α) (lctx : @& LocalContext)
+    (s : @& IO.Ref State) : BaseIO Unit := do
+  unless Internal.isStage0 () do noteFoundNative map key lctx s
+
+/-- Notes that the run finds what that cache holds under `key` (`noteKept`). -/
+@[inline] def noteFound {α : Type} (map : UInt8) (key : α) : MetaM Unit :=
+  fun ctx s _ _ => noteFoundIn map key ctx.lctx s
+
+@[extern "lean_turbo_read_counts"]
+opaque readCounts (decl : @& LocalDecl) : BaseIO Bool
+@[extern "lean_turbo_note_read"]
+private opaque noteReadNative (decl : @& LocalDecl) (mctx : @& MetavarContext) : BaseIO Unit
+@[noinline] def noteCountedRead (opts : @& Options) (decl : @& LocalDecl) (mctx : @& MetavarContext) : BaseIO Unit := do
+  if opts.keepsCacheMemos then noteReadNative decl mctx
+
+/-- Records that a run with the options `opts` reads `decl`, a declaration of its local context, for what its variable's
+type is, or unfolds to, under the metavariable context `mctx`. Where the variable was declared otherwise when the run
+read it first, the run is elaborated again, as Lean's caches can hold what was found then. A read counts only where Lean
+keeps what depends on the declaration (`enterKept`), and not where the elaborator asks for the type of a variable, as it
+does all the time while it is still finding that type.
+What is realized on the way for a constant has variables and caches of its own (`innerRun`). Costs no heartbeats. -/
+@[inline] def noteDeclRead (opts : Options) (decl : LocalDecl) (mctx : MetavarContext) : BaseIO Unit := do
+  unless Internal.isStage0 () do
+    if ← readCounts decl then noteCountedRead opts decl mctx
+
+@[extern "lean_turbo_begin_inner_run"] private opaque beginInnerRun : BaseIO UInt64
+@[extern "lean_turbo_end_inner_run"] private opaque endInnerRun (run : UInt64) : BaseIO Unit
+
+/-- `x`, which realizes what belongs to a constant in a run of its own inside of the one that asks for it: with empty
+caches, and a name generator that begins anew, so that its variables have the names of those of the run around it. What
+is noted of its variables, and of the caches that it empties, is kept apart from what is noted of that run (B854). Costs
+no heartbeats. -/
+def innerRun (x : BaseIO α) : BaseIO α := do
+  if Internal.isStage0 () then x else
+    let run ← beginInnerRun
+    let a ← x
+    endInnerRun run
+    return a
+
+/-- Notes that a run with the options `opts` declares a free variable anew, with another type or value: where nothing
+elaborates it again, it shares and remembers nothing more that depends on variables. Costs no heartbeats. -/
+@[noinline] def noteRedeclared (opts : @& Options) : BaseIO Unit := do
+  if opts.keepsCacheMemos then noteRedeclaredNative
 
 private def withExistingLocalDeclsImp (decls : List LocalDecl) (k : MetaM α) : MetaM α := do
-  noteRedeclaredDecls (← getOptions) decls
+  noteRedeclared (← getOptions)
   let ctx ← read
   let lctx := decls.foldl (fun (lctx : LocalContext) decl => lctx.addDecl decl) ctx.lctx
   withReader (fun ctx => { ctx with lctx := lctx }) do
@@ -2279,7 +2394,7 @@ It is the responsibility of the caller to ensure that `e` is well-typed in the c
 of any occurrence of `fvarId`.
 -/
 def withReplaceFVarId {α} (fvarId : FVarId) (e : Expr) : MetaM α → MetaM α := fun k => do
-  noteRedeclaredDependents (← getOptions) (← getLCtx) fvarId
+  noteRedeclared (← getOptions)
   withReader (fun ctx => { ctx with
     lctx := ctx.lctx.replaceFVarId fvarId e
     localInstances := ctx.localInstances.erase fvarId }) k
@@ -2753,8 +2868,11 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
   -/
   modifyDefEqTransientCache fun _ => {}
   let postponed ← getResetPostponed
+  let outer ← enterCheckpoint
   try
-    if (← x) then
+    let equal ← x
+    leaveKept outer
+    if equal then
       if (← processPostponed mayPostpone) then
         let newPostponed ← getPostponed
         setPostponed (postponed ++ newPostponed)
@@ -2766,6 +2884,7 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
       s.restore
       return false
   catch ex =>
+    leaveKept outer
     s.restore
     throw ex
 
@@ -2923,6 +3042,7 @@ private def isExprDefEqCore (t s : Expr) (checked : Bool) (clean : Bool) : MetaM
     Remark: the kernel does *not* update the type of variables in the local context.
     -/
     resetDefEqPermCaches
+    noteEmptied true
     checkpointDefEq (mayPostpone := true) <| Meta.isExprDefEqAux t s
   if checked && !result then
     -- A failure restores the state of `checkpointDefEq`, the state the search started from.
@@ -2945,6 +3065,7 @@ def isExprDefEq (t s : Expr) : MetaM Bool := do
     if ← remembersDefEqFailure t s then
       -- Charged what the failure took: the heartbeat limit is checked, as checking the unification again checks it.
       checkSystem "isDefEq"
+      resetDefEqCaches
       return false
   isExprDefEqCore t s checked clean
 
@@ -3098,7 +3219,7 @@ where
           withoutExporting do
             realize)
         <* addTraceAsMessages
-    let res? ← act |>.run' |>.run coreCtx { env } |>.toBaseIO
+    let res? ← innerRun (act |>.run' |>.run coreCtx { env } |>.toBaseIO)
     let res ← match res? with
       | .ok ((output, res?), st) => pure {
         snap? := (← Core.mkSnapshot? output coreCtx st)
@@ -3210,7 +3331,7 @@ where
           if !((← getEnv).setExporting false).contains constName then
             throwError "Lean.Meta.realizeConst: {constName} was not added to the environment")
         <* addTraceAsMessages
-    let res? ← act |>.run' |>.run coreCtx { env } |>.toBaseIO
+    let res? ← innerRun (act |>.run' |>.run coreCtx { env } |>.toBaseIO)
     match res? with
     | .ok ((output, err?), st) => pure (st.env, .mk {
       snap?  := (← Core.mkSnapshot? output coreCtx st)

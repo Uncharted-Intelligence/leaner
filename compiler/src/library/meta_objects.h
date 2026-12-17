@@ -16,7 +16,7 @@ namespace meta_objects {
 // assigned with a delay.
 enum { mctx_level_values = 7, mctx_values = 8, mctx_delayed = 9 };
 // Of `Lean.LocalDecl`.
-enum { ldecl_index = 0, ldecl_name = 2, ldecl_type = 3, ldecl_value = 4 };
+enum { ldecl_index = 0, ldecl_fvar = 1, ldecl_name = 2, ldecl_type = 3, ldecl_value = 4 };
 // Of `Lean.Environment`, the kernel's environments that it is on top of (`base`: a pair, for code that sees private
 // constants and code that does not), the constants declared on its branch (`asyncConstsMap`), those realized on any
 // branch (`allRealizations`), and the number of its fields, after which `isExporting` is.
@@ -28,6 +28,8 @@ enum { core_env = 0, core_cache = 5, core_cache_types = 0, core_cache_values = 1
 enum { meta_mctx = 0, meta_cache = 1, meta_cache_types = 0, meta_cache_fun_infos = 1 };
 // Of `Lean.Meta.InfoCacheKey`, a field besides these being the configuration's key.
 enum { info_key_expr = 0, info_key_nargs = 1, info_key_fields = 2 };
+// Meta's caches as Lean's side numbers them (`Lean.Meta.noteKept`); the two of comparisons count as one.
+enum { map_types = 0, map_fun_infos = 1, map_instances = 2, map_comparisons = 4 };
 
 static bool same_name(b_obj_arg a, b_obj_arg b) {
     return a == b || (lean_name_hash(a) == lean_name_hash(b) && lean_name_eq(a, b));
@@ -57,6 +59,20 @@ static object * find(b_obj_arg map, b_obj_arg id) {
 // The constants of the one or the other (`i`: 0 or 1) of the kernel's environments that `env` is on top of.
 static object * base_constants(b_obj_arg env, unsigned i) {
     return lean_ctor_get(lean_ctor_get(lean_ctor_get(env, env_base), i), kernel_env_constants);
+}
+
+// The declaration at the place `i` of a local context's `decls`, or `nullptr`.
+static object * decl_at(b_obj_arg decls, size_t i) {
+    size_t tail = lean_unbox(lean_ctor_get(decls, 3));
+    if (i >= lean_unbox(lean_ctor_get(decls, 2))) return nullptr;
+    b_obj_arg node = lean_ctor_get(decls, 0), d;
+    if (i >= tail) d = lean_array_get_core(lean_ctor_get(decls, 1), i - tail);
+    else {
+        for (size_t shift = lean_ctor_get_usize(decls, 4); lean_obj_tag(node) == 0; shift -= 5)
+            node = lean_array_get_core(lean_ctor_get(node, 0), (i >> shift) & 31);
+        d = lean_array_get_core(lean_ctor_get(node, 0), i & 31);
+    }
+    return lean_is_scalar(d) ? nullptr : lean_ctor_get(d, 0);
 }
 
 static object * hold(b_obj_arg o) { lean_inc(o); return o; }

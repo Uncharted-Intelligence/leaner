@@ -2553,10 +2553,13 @@ private def getCachedResult (keyInfo : DefEqCacheKeyInfo) : MetaM LBool := do
     | .transient => pure (← get).cache.defEqTrans
     | .permanent => pure (← get).cache.defEqPerm
   match cache.find? keyInfo.key with
-  | some val => return val.toLBool
+  | some val =>
+    noteFound 4 keyInfo.key
+    return val.toLBool
   | none => return .undef
 
-private def cacheResult (keyInfo : DefEqCacheKeyInfo) (result : Bool) : MetaM Unit := do
+/-- Leaner: `begun` is where the run began to find `result` (`noteKept`). -/
+private def cacheResult (keyInfo : DefEqCacheKeyInfo) (result : Bool) (begun : UInt64) : MetaM Unit := do
   let key := keyInfo.key
   match keyInfo.kind with
   | .permanent =>
@@ -2564,6 +2567,7 @@ private def cacheResult (keyInfo : DefEqCacheKeyInfo) (result : Bool) : MetaM Un
     noteCacheWriting 5
     modifyDefEqPermCache fun c => c.insert key result
     noteCacheWritten 5
+    noteKept 4 key begun
   | .transient =>
     /-
     We must ensure that all assigned metavariables in the key are replaced by their current assignments.
@@ -2574,6 +2578,7 @@ private def cacheResult (keyInfo : DefEqCacheKeyInfo) (result : Bool) : MetaM Un
     noteCacheWriting 4
     modifyDefEqTransientCache fun c => c.insert key result
     noteCacheWritten 4
+    noteKept 4 key begun
 
 private unsafe def sameAdmissionObjectFast {α : Type} (a b : @& α) : Bool := ptrEq a b
 
@@ -2589,7 +2594,7 @@ private opaque sharedDefEqAdmissionNote (t s : @& Expr) (config work : UInt64) :
 
 /-- Where a run reads and stores one shared definitional equality (see `Lean.Meta.SharedScope`). -/
 private structure SharedDefEqSlot where
-  shard : IO.Ref (Nat × PersistentHashMap SharedDefEqKey (Bool × Nat))
+  shard : IO.Ref (Nat × PersistentHashMap SharedDefEqKey (Bool × Nat × EmptiedCaches))
   key : SharedDefEqKey
 
 /--
@@ -2612,13 +2617,14 @@ private def sharedDefEqSlot? (t s : Expr) : MetaM (Option SharedDefEqSlot) := do
   return some { shard, key }
 
 /-- The stored result, with the heartbeats of the check that settled it. -/
-private def SharedDefEqSlot.find? (slot : SharedDefEqSlot) : BaseIO (Option (Bool × Nat)) :=
+private def SharedDefEqSlot.find? (slot : SharedDefEqSlot) : BaseIO (Option (Bool × Nat × EmptiedCaches)) :=
   return (← slot.shard.get).2.find? slot.key
 
-private def SharedDefEqSlot.store (slot : SharedDefEqSlot) (result : Bool) (heartbeats : Nat) : BaseIO Unit :=
+private def SharedDefEqSlot.store (slot : SharedDefEqSlot) (result : Bool) (heartbeats : Nat)
+    (empties : EmptiedCaches) : BaseIO Unit :=
   slot.shard.modify fun (size, c) =>
-    if size < sharedSynthInstanceShardCapacity then (size + 1, c.insert slot.key (result, heartbeats))
-    else (1, ({} : PersistentHashMap _ _).insert slot.key (result, heartbeats))
+    if size < sharedSynthInstanceShardCapacity then (size + 1, c.insert slot.key (result, heartbeats, empties))
+    else (1, ({} : PersistentHashMap _ _).insert slot.key (result, heartbeats, empties))
 
 private def whnfCoreAtDefEq (e : Expr) : MetaM Expr := Lean.Turbo.reduceOr 1 e id do
   if backward.isDefEq.lazyWhnfCore.get (← getOptions) then
@@ -2680,8 +2686,9 @@ private def isExprDefEqExpensiveChecked (t s : Expr) (kind : DefEqCacheKind) (nu
     else pure 2
   let shared? ← if advice == 2 then sharedDefEqSlot? t s else pure none
   if let some slot := shared? then
-    if let some (result, heartbeats) ← slot.find? then
+    if let some (result, heartbeats, empties) ← slot.find? then
       trace[Meta.isDefEq.cache] "shared {result} for {t} =?= {s}"
+      empties.again
       IO.setNumHeartbeats start
       Lean.Turbo.charge (heartbeats - 1)
       return { result, heartbeats := ← IO.getNumHeartbeats, remembered := true }
@@ -2696,6 +2703,7 @@ private def isExprDefEqExpensiveChecked (t s : Expr) (kind : DefEqCacheKind) (nu
   let messages := (← getThe Core.State).messages
   let posed ← instanceProblemsPosedRef.get
   let untainted ← if eligible || failureKey?.isSome then defEqPermCacheUntainted else pure true
+  let emptied ← timesEmptied
   IO.setNumHeartbeats start
   let result ← isExprDefEqExpensive t s
   let done ← IO.getNumHeartbeats
@@ -2718,7 +2726,8 @@ private def isExprDefEqExpensiveChecked (t s : Expr) (kind : DefEqCacheKind) (nu
   -- answers a search of the run can have found under other settings (B687): what the check found then depends on
   -- what the run did before, and is not shared (B706). Nor is what a check found that could take such a check's result
   -- from Lean's permanent cache (`defEqPermCacheUntainted`, B711).
-  if numPostponed == (← getNumPostponed) && !posedHere && untainted then
+  if numPostponed == (← getNumPostponed) && !posedHere && untainted && eligible then
+    let empties ← EmptiedCaches.since emptied
     let shared? ← if advice == 0 then
         if ← sharedDefEqAdmissionNote t s config work.toUInt64 then
           match before? with
@@ -2729,7 +2738,7 @@ private def isExprDefEqExpensiveChecked (t s : Expr) (kind : DefEqCacheKind) (nu
           | none => pure none
         else pure none
       else pure shared?
-    if let some slot := shared? then slot.store result work
+    if let some slot := shared? then slot.store result work empties
   return { result, heartbeats := done, remembered := false }
 
 set_option compiler.ignoreBorrowAnnotation true in
@@ -2803,6 +2812,7 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
       trace[Meta.isDefEq.cache] "cache hit 'false' for {t} =?= {s}"
       return false
     | .undef =>
+      let begun ← beginToFind
       -- In a checked run, the shared scope and the failure memo may answer; without one, nothing can.
       let result ← if (← getOptions).natNeZero Options.sharedScopeName then
           let step ← isExprDefEqExpensiveChecked t s k.kind numPostponed
@@ -2815,7 +2825,7 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
           isExprDefEqExpensive t s
       if numPostponed == (← getNumPostponed) then
         trace[Meta.isDefEq.cache] "cache {result} for {t} =?= {s}"
-        cacheResult k result
+        cacheResult k result begun
       return result
 
 builtin_initialize

@@ -23,6 +23,9 @@ Released under Apache 2.0 license as described in the file LICENSE.
 
 namespace lean {
 extern "C" object * lean_instantiate_expr_mvars(object * m, object * e);
+// runtime/turbo.c: has the checker elaborate again without a scope, and that elaboration decide.
+extern "C" obj_res lean_turbo_note_undecided();
+extern "C" void lean_turbo_note_undecided_task();
 
 namespace shared_keys {
 using namespace meta_objects;
@@ -401,7 +404,7 @@ struct variable {
 /* A metavariable, of a universe level or not, with its value. */
 struct assignment {
     object * m_id;
-    object * m_value;
+    object * m_value;                // or `nullptr` where it has none
     unsigned m_map;                  // the field of the metavariable context that assigns it
 };
 
@@ -412,13 +415,14 @@ class assignment_reader {
     std::unordered_set<object *> m_seen;
     bool m_ok = true;
 
-    // The value of `id` in the map `map`, where it is new.
+    // The value of `id` in the map `map`, where it is new and has one.
     object * value(unsigned map, b_obj_arg id) {
         for (assignment const & a : m_found) if (a.m_map == map && same_name(a.m_id, id)) return nullptr;
         object * v = find(lean_ctor_get(m_mctx, map), id);
-        if (!v || m_found.size() == 64) { m_ok = false; return nullptr; }
-        m_found.push_back({hold(id), hold(v), map});
-        return v;
+        if (m_found.size() >= 64 || (v && map == mctx_delayed)) { m_ok = false; return nullptr; }
+        m_found.push_back({hold(id), v ? hold(v) : nullptr, map});
+        // Without a value it can still be given one with a delay.
+        return v || map != mctx_values ? v : value(mctx_delayed, id);
     }
     void visit(level const & l) {
         if (!m_ok || !has_mvar(l)) return;
@@ -449,7 +453,7 @@ class assignment_reader {
     }
 public:
     assignment_reader(b_obj_arg mctx, std::vector<assignment> & found) : m_mctx(mctx), m_found(found) {}
-    // Whether every metavariable of `e`, and of their values, has a value, and not one given with a delay.
+    // Whether it has found all: they are few, and none was given with a delay.
     bool operator()(expr const & e) { visit(e); return m_ok; }
 };
 
@@ -457,6 +461,7 @@ public:
 struct record {
     object * m_decl = nullptr;       // the `LocalDecl`
     object * m_shared = nullptr;     // its `SharedProblemDecl`, or one that is the same; `nullptr` where it has none
+    bool m_to_close = false;         // whether that is still to be made, from `m_type` and `m_value`
     uint64_t m_hash = 0;             // of `m_shared`
     std::vector<uint32_t> m_fvars;   // the free variables that it names, in the order of `m_shared`'s
     std::vector<uint32_t> m_levels;  // its universe parameters, likewise
@@ -464,10 +469,11 @@ struct record {
     object * m_type = nullptr;       // its type and value as last instantiated, where it has metavariables
     object * m_value = nullptr;
     std::vector<assignment> m_read;  // the assignments that this read, or none where that is not known
+    bool m_is_assigned = false;      // whether one of them has a value, for all that is known
     object * m_env = nullptr;        // the scope's environment that its constants were last looked up in,
     bool m_in_env = false;           // and whether that has them all
     void forget_read() {
-        for (assignment & a : m_read) { lean_dec(a.m_id); lean_dec(a.m_value); }
+        for (assignment & a : m_read) { lean_dec(a.m_id); drop(a.m_value); }
         m_read.clear();
     }
     void release() {
@@ -491,6 +497,13 @@ struct problem_parts {
     uint64_t m_hash;
 };
 
+static void note_read(record const & r, b_obj_arg mctx);
+static bool is_closed();
+
+/* What a declaration says: its type, its value or `nullptr`, and whether it says so by the value of a metavariable,
+   which can be taken back. */
+struct said { expr const * m_type; expr const * m_value; bool m_is_assigned = false; };
+
 /* A thread's declarations, and what making a run's problems needs. */
 class builder {
     // Of the run:
@@ -513,19 +526,6 @@ class builder {
 
     static uint8_t kind_of(b_obj_arg decl) {
         return lean_ctor_get_uint8(decl, lean_ctor_num_objs(decl) * sizeof(void *) + 1);
-    }
-    // As `LocalDecl.value?`, which has none for a `have`.
-    static expr const * value_of(b_obj_arg decl) {
-        if (!is_let_decl(decl) || lean_ctor_get_uint8(decl, lean_ctor_num_objs(decl) * sizeof(void *))) return nullptr;
-        return &decl_value(decl);
-    }
-    static expr instantiate(b_obj_arg mctx, expr const & e) {
-        if (!has_mvar(e)) return e;
-        // The context in which that shortens chains of assignments is dropped.
-        object * r = lean_instantiate_expr_mvars(hold(mctx), e.to_obj_arg());
-        expr result(lean_ctor_get(r, 1), true);
-        lean_dec(r);
-        return result;
     }
 
     /* Makes `r` the record of a declaration of type `type` and value `value` (`nullptr`: none). */
@@ -572,7 +572,7 @@ class builder {
     }
 
     /* Brings the record of a declaration with metavariables up to date with what `mctx` assigns to them: it has no
-       `m_shared` where one is left. */
+       `m_shared` where one is left, or until it is closed. */
     void refresh(record & r, b_obj_arg mctx) {
         bool same = !r.m_read.empty();
         for (assignment const & a : r.m_read) same = same && find(lean_ctor_get(mctx, a.m_map), a.m_id) == a.m_value;
@@ -582,15 +582,16 @@ class builder {
         expr const * v = value_of(r.m_decl);
         expr value = v ? instantiate(mctx, *v) : type;
         if (!r.m_type || !is_bi_equal(TO_REF(expr, r.m_type), type) || !is_bi_equal(TO_REF(expr, r.m_value), value)) {
-            if (has_mvar(type) || has_mvar(value)) drop(r.m_shared);
-            else close(r, type, v ? &value : nullptr, kind_of(r.m_decl));
-            drop(r.m_type); drop(r.m_value);
+            r.m_to_close = !has_mvar(type) && !has_mvar(value);
+            drop(r.m_shared); drop(r.m_type); drop(r.m_value);
             r.m_type = type.to_obj_arg();
             r.m_value = value.to_obj_arg();
         }
         // Last, as it is what tells that the record is up to date.
         assignment_reader read(mctx, r.m_read);
         if (!read(decl_type(r.m_decl)) || (v && !read(*v))) r.forget_read();
+        r.m_is_assigned = r.m_read.empty();
+        for (assignment const & a : r.m_read) r.m_is_assigned |= a.m_value != nullptr;
     }
 
     static bool constants_in(b_obj_arg env, record const & r) {
@@ -668,6 +669,19 @@ class builder {
     }
 
 public:
+    // As `LocalDecl.value?`, which has none for a `have`.
+    static expr const * value_of(b_obj_arg decl) {
+        if (!is_let_decl(decl) || lean_ctor_get_uint8(decl, lean_ctor_num_objs(decl) * sizeof(void *))) return nullptr;
+        return &decl_value(decl);
+    }
+    static expr instantiate(b_obj_arg mctx, expr const & e) {
+        if (!has_mvar(e)) return e;
+        // The context in which that shortens chains of assignments is dropped.
+        object * r = lean_instantiate_expr_mvars(hold(mctx), e.to_obj_arg());
+        expr result(lean_ctor_get(r, 1), true);
+        lean_dec(r);
+        return result;
+    }
     void release_run() {
         abandon_if_regions_freed();
         for (record & r : m_records) r.release();
@@ -682,6 +696,21 @@ public:
         m_num_decls = 0;
     }
     ~builder() { if (compacted_region_generation() == m_generation) release(); }
+
+    // What `decl` says, with the values that `mctx` gives its metavariables, until the builder is asked again.
+    said read(object * decl, b_obj_arg mctx) {
+        if (!decl_has_mvar(decl)) return {&decl_type(decl), value_of(decl)};
+        abandon_if_regions_freed();
+        if (LEAN_UNLIKELY(m_records.size() >= max_records)) release_run();
+        record & r = m_records[record_of(decl)];
+        refresh(r, mctx);
+        return read(r);
+    }
+    // The same for the record of a declaration, which is up to date.
+    static said read(record const & r) {
+        if (!r.m_has_mvar) return {&decl_type(r.m_decl), value_of(r.m_decl)};
+        return {&TO_REF(expr, r.m_type), value_of(r.m_decl) ? &TO_REF(expr, r.m_value) : nullptr, r.m_is_assigned};
+    }
 
     /* Starts on the terms `lhs` and `rhs`. Where they are two, the sides of a comparison, which has no order, the one
        that comes first is chosen by their hashes, which do not depend on the names of variables; universe parameters
@@ -722,8 +751,9 @@ public:
 
     /* The problem of the terms `parts` under the local instances `insts`, with the declarations that they name in the
        local context `lctx`, or `nullptr` where it is none: it names what `lctx` does not declare, a declaration with a
-       metavariable that has no value, or a variable that the run declared anew (`lean_turbo_note_redeclared`); or,
-       where `constants` is an environment, a constant that this does not have. */
+       metavariable that has no value, a variable that the run has read otherwise, or any variable in a thread that
+       shares nothing that depends on one (`known_variables`); or, where `constants` is an environment, a constant that
+       this does not have. */
     object * finish(problem_parts const & parts, bool named, b_obj_arg lctx, b_obj_arg mctx, b_obj_arg insts,
                     b_obj_arg constants) {
         b_obj_arg decls = lean_ctor_get(lctx, 0);
@@ -748,8 +778,14 @@ public:
             record & r = m_records[m_variables[id].m_record];
             if (LEAN_UNLIKELY(r.m_has_mvar)) {
                 refresh(r, mctx);
-                m_variables.resize(m_fvar_names.size());
+                if (r.m_to_close) {
+                    r.m_to_close = false;
+                    said d = read(r);
+                    close(r, *d.m_type, d.m_value, kind_of(r.m_decl));
+                    m_variables.resize(m_fvar_names.size());
+                }
             }
+            note_read(r, mctx);
             if (!r.m_shared) return nullptr;
             if (constants && r.m_env != constants) {
                 r.m_in_env = constants_in(constants, r);
@@ -763,9 +799,7 @@ public:
             h = mix(h, r.m_hash);
         }
         if (m_fvars.size() > max_fvars || m_levels.size() > max_levels) return nullptr;
-        std::unordered_set<uint64_t> const & redeclared = get_redeclared_fvars();
-        if (LEAN_UNLIKELY(!redeclared.empty()))
-            for (uint32_t id : m_fvars.order()) if (redeclared.count(lean_name_hash(m_fvar_names[id]))) return nullptr;
+        if (m_fvars.size() > 0 && is_closed()) return nullptr;
         m_places.insert(m_places.end(), m_inst_places.begin(), m_inst_places.end());
         for (size_t i = 0; i < lean_array_size(insts); i++)
             h = mix(h, lean_name_hash(lean_ctor_get(lean_array_get_core(insts, i), 0)));
@@ -784,8 +818,590 @@ public:
 };
 MK_THREAD_LOCAL_GET_DEF(builder, get_builder);
 
-static void release_run() { if (get_builder_tlocal) get_builder_tlocal->release_run(); }
-static void release_all() { if (get_builder_tlocal) get_builder_tlocal->release(); }
+class known_variables;
+/* What each read of a variable's declaration asks of the thread. */
+struct reading {
+    known_variables * m_known;      // where a run started here that is not undecided
+    /* Where on its stack the thread began something that Lean keeps in its caches: the type of a compound term, a
+       comparison, what it knows of a function's parameters, the search for an instance (`Lean.Meta.enterKept`); 0 where
+       it is in none. What it reads of a declaration outside of these, as where the elaborator asks for the type of a
+       variable, is kept nowhere. An exception leaves the place behind, which then tells only of what is deeper on the
+       stack, and is forgotten where the thread next leaves another one. */
+    uintptr_t m_kept_from;
+    /* How often the thread has emptied the transient cache of comparisons (`checkpointDefEq`), and both caches
+       (`isExprDefEq`), for what later stands for a piece of work to leave them as that did (`EmptiedCaches`, B850). */
+    uint32_t m_checkpoints, m_unifications;
+};
+static __thread reading g_reading = {nullptr, 0, 0, 0};
+/* Whether runs that are watched start in this process, which then checks proofs. A thread that is in none works for a run
+   of another one, or for none that counts. */
+static std::atomic<bool> g_runs_start{false};
+static inline bool is_unknown() { return !g_reading.m_known && g_runs_start.load(std::memory_order_relaxed); }
+static inline uintptr_t enter_kept(void const * here) {
+    reading & r = g_reading;
+    uintptr_t outer = r.m_kept_from, place = reinterpret_cast<uintptr_t>(here);
+    // A function that the caller calls after this one can begin a little above it.
+    if (place >= outer) r.m_kept_from = place + 1024;
+    return outer;
+}
+// `outer` is a place around `here`, or one that an exception left.
+static inline void leave_kept(uintptr_t outer, void const * here) {
+    g_reading.m_kept_from = outer > reinterpret_cast<uintptr_t>(here) ? outer : 0;
+}
+
+/* The free variables of the thread's run, with what their declarations said where the run first read them for something
+   that Lean keeps in its caches by terms alone, as the type of `f k`. A variable can be declared otherwise later: a
+   tactic changes its type in place, the match compiler declares the variables of a pattern again in each case that it
+   splits (B805), or an assignment that gave its type is undone and another one made (B855). Lean then goes on reading
+   what its caches hold, stale or not, and only the same work leaves the same there. A run that has taken an answer from
+   its scope lacks what Lean's search would have left, and for want of it can have computed what Lean finds, and left
+   that (B831, B848); the proof of a block that another process has made left its types there (B832, B842); a memo and
+   native code leave out steps. So the run notes of all that it keeps there which variables it read to find it (`keep`).
+   Where it reads a variable, or finds something that rests on it (`found`), and the variable is declared otherwise than
+   when the run first read it, the run is elaborated again without all these, and that decides (B856). Until then all
+   that Lean's caches and its own hold was found under the same declarations, so that it does not matter which of them
+   hold it.
+   The run counts as having read all that a problem rests on which it looks up in its scope (`builder::finish`), and all
+   that is declared where another process proves a block (`leave`). What it takes in these ways never rests on a
+   declaration that names a metavariable without a value. So what it keeps that rests on one Lean keeps too, and finding
+   that is not compared.
+   In a process where runs start, a thread shares what depends on variables only in a run that started on it, and no
+   more once that is to be elaborated again (B839). What a task of a run reads or finds on another thread is not
+   compared: where it rests on any variable, the run is elaborated again (B826, B840). In plain `lean`, where no run
+   starts and nothing decides again, a variable that is declared anew ends the sharing (`close`). */
+class known_variables {
+    static constexpr uint32_t none = UINT32_MAX;
+    struct variable {
+        uint64_t m_hash;            // of its name
+        object * m_name;            // held
+        object * m_type = nullptr;  // held: what its declaration said
+        object * m_value = nullptr; // held, or `nullptr`
+        object * m_decl = nullptr;  // held, or `nullptr`: the last declaration that was read, which says the same
+        bool m_open = false;        // whether these name metavariables, which had no value
+        bool m_is_fixed = false;    // whether `m_decl` names none, so that it always says what it says
+        uint32_t m_mark = 0;        // for `compact` and `unite`
+        uint64_t m_read_at = 0;     // when it was last read (`m_clock`)
+        variable(uint64_t h, object * n) : m_hash(h), m_name(n) {}
+    };
+    std::vector<variable> m_variables;
+    std::vector<uint32_t> m_index = std::vector<uint32_t>(256, 0);  // their numbers and 1, by their hashes
+    bool m_is_closed = false;                       // whether nothing that depends on variables is shared any more
+    static constexpr size_t num_read = 256;
+    struct last_read { object * m_decl = nullptr; uint32_t m_number = 0; };
+    last_read m_read[num_read];                     // `m_decl` of some of them, where it is fixed, by their hashes
+    // The variables' numbers in the order in which the run has read them. A variable is here again where the run has
+    // begun to find something else to keep since.
+    std::vector<uint32_t> m_log;
+    uint64_t m_log_start = 0;                       // how many it has read before the first one here; never put back
+    uint64_t m_clock = 0;                           // how many things to keep it has begun to find; never put back
+    /* What the run has kept in Lean's caches, by the hashes of the keys there (`key_hash`), and the variables that it
+       rests on: the `m_num` ones from the place `m_first` on in `m_log`, or in `m_sets`, where each is there once if
+       `m_is_compact`. */
+    struct kept_thing {
+        uint64_t m_key = 0;
+        uint32_t m_first = 0;
+        uint32_t m_num : 30, m_in_sets : 1, m_is_compact : 1;
+        kept_thing() : m_num(0), m_in_sets(0), m_is_compact(0) {}
+        kept_thing(uint64_t key, size_t first, size_t num, bool in_sets, bool is_compact):
+            m_key(key), m_first(static_cast<uint32_t>(first)), m_num(static_cast<uint32_t>(num)), m_in_sets(in_sets),
+            m_is_compact(is_compact) {}
+    };
+    std::vector<kept_thing> m_kept = std::vector<kept_thing>(256);      // `m_num` is 0 where there is none
+    size_t m_num_kept = 0;
+    std::vector<uint32_t> m_sets;
+    static constexpr size_t max_read = 1 << 24;     // a run that would have more in either is elaborated again
+    uint32_t m_last_mark = 0;
+    /* How many of the variables were known at the states that another run may go on from (`Core.saveState`,
+       `Core.withRestoreOrSaveFull`), as what was read later is not in the caches that a state has (B852): at a state
+       with the name generator `prefix` and `next`, as many as the last entry says that has this prefix and no later
+       `next`. That is never below what was known there: the numbers grow in the order of the entries, and where more
+       states have the same names, it is the number of the last of them, or of one that is kept after it. */
+    struct state {
+        object * m_prefix, * m_next;                // held
+        size_t m_num;                               // `unknown_num` where the run went on from another state since
+        bool m_is_own;                              // whether no other run's state has it
+    };
+    static constexpr size_t unknown_num = LEAN_MAX_SMALL_NAT;
+    std::vector<state> m_states;
+    // A run that goes on from a state of another one knows what that one knew there.
+    object * m_inherited = nullptr;                 // held: that run's variables, as `to_object` gives them
+    size_t m_num_inherited = 0;                     // how many of them
+    bool m_is_behind = false;                       // whether they are still to be added
+    uint64_t m_generation = compacted_region_generation();
+
+    static size_t place_of(uint64_t h) { return h % num_read; }
+    static uint64_t hash_of(b_obj_arg decl) { return lean_name_hash(lean_ctor_get(decl, ldecl_fvar)); }
+
+    void forget() {
+        if (m_variables.size() * 4 > m_index.size() || m_index.size() <= 1024)
+            std::fill(m_index.begin(), m_index.end(), 0);
+        else std::vector<uint32_t>(256, 0).swap(m_index);
+        m_variables.clear();
+        std::fill(m_read, m_read + num_read, last_read());
+        if (m_num_kept * 4 > m_kept.size() || m_kept.size() <= 1024)
+            std::fill(m_kept.begin(), m_kept.end(), kept_thing());
+        else std::vector<kept_thing>(256).swap(m_kept);
+        m_num_kept = 0;
+        m_log_start += m_log.size();
+        empty(m_log);
+        empty(m_sets);
+    }
+    // A long run's memory is not kept for the next ones.
+    static void empty(std::vector<uint32_t> & numbers) {
+        if (numbers.capacity() <= 1 << 20) numbers.clear(); else std::vector<uint32_t>().swap(numbers);
+    }
+    bool is_here() const { return g_reading.m_known == this; }
+    bool knows() const { return !m_variables.empty() || !m_states.empty() || m_inherited; }
+    // A region was freed, by a thread that may be another: what is held may be its objects, and is left alone. With it
+    // goes what the run knew, so that it is to be elaborated again (B844).
+    void abandon_if_regions_freed() {
+        if (LEAN_LIKELY(m_generation == compacted_region_generation())) return;
+        m_generation = compacted_region_generation();
+        bool knew = knows();
+        forget();
+        m_states.clear();
+        m_inherited = nullptr;
+        m_is_behind = false;
+        if (knew && is_here()) undecided();
+    }
+    void release_variables() {
+        abandon_if_regions_freed();
+        if (m_variables.empty()) return;
+        for (variable & v : m_variables) {
+            lean_dec(v.m_name);
+            drop(v.m_type); drop(v.m_value); drop(v.m_decl);
+        }
+        forget();
+    }
+    void release_states() {
+        for (state & s : m_states) { lean_dec(s.m_prefix); lean_dec(s.m_next); }
+        m_states.clear();
+    }
+    void release_inherited() {
+        drop(m_inherited);
+        m_is_behind = false;
+    }
+    // The run is to be elaborated again: from here on, the thread counts as being in none.
+    void undecided() {
+        lean_dec(lean_turbo_note_undecided());
+        release();
+    }
+
+    // The place of the variable `name` in `m_index`, or where it goes. Two variables taken for one only have a run
+    // elaborated again.
+    size_t place_for(object * name) const {
+        uint64_t h = lean_name_hash(name);
+        size_t mask = m_index.size() - 1, i = h & mask;
+        while (m_index[i] != 0 && m_variables[m_index[i] - 1].m_hash != h) i = (i + 1) & mask;
+        return i;
+    }
+    variable & add(size_t place, object * name, said now) {
+        m_variables.emplace_back(lean_name_hash(name), hold(name));
+        m_index[place] = static_cast<uint32_t>(m_variables.size());
+        if (m_variables.size() * 2 > m_index.size()) {
+            std::vector<uint32_t> next(m_index.size() * 2, 0);
+            size_t mask = next.size() - 1;
+            for (size_t k = 0; k < m_variables.size(); k++) {
+                size_t i = m_variables[k].m_hash & mask;
+                while (next[i] != 0) i = (i + 1) & mask;
+                next[i] = static_cast<uint32_t>(k + 1);
+            }
+            m_index.swap(next);
+        }
+        set(m_variables.back(), now);
+        return m_variables.back();
+    }
+    static void set(variable & v, said now) {
+        object * type = hold(now.m_type->raw()), * value = now.m_value ? hold(now.m_value->raw()) : nullptr;
+        drop(v.m_type); drop(v.m_value);
+        v.m_type = type; v.m_value = value;
+        v.m_open = has_mvar(*now.m_type) || (now.m_value && has_mvar(*now.m_value));
+    }
+    static bool same(said a, said b) {
+        return is_bi_equal(*a.m_type, *b.m_type) && !a.m_value == !b.m_value &&
+            (!a.m_value || is_bi_equal(*a.m_value, *b.m_value));
+    }
+    // Whether what `v` was declared as is what its declaration says now. Metavariables that had no value may have one:
+    // the types that Lean keeps, which name none, are right for them too.
+    static bool holds(variable & v, said now, b_obj_arg mctx) {
+        said before = {&TO_REF(expr, v.m_type), v.m_value ? &TO_REF(expr, v.m_value) : nullptr};
+        if (same(before, now)) return true;
+        if (!v.m_open) return false;
+        expr type = builder::instantiate(mctx, *before.m_type);
+        expr value = before.m_value ? builder::instantiate(mctx, *before.m_value) : type;
+        if (!same({&type, before.m_value ? &value : nullptr}, now)) return false;
+        set(v, now);
+        return true;
+    }
+
+    void catch_up() {
+        abandon_if_regions_freed();
+        if (LEAN_LIKELY(!m_is_behind)) return;
+        m_is_behind = false;
+        for (size_t i = inherited_fields; i < inherited_fields + 3 * m_num_inherited; i += 3) {
+            object * name = lean_array_get_core(m_inherited, i), * type = lean_array_get_core(m_inherited, i + 1);
+            object * value = lean_array_get_core(m_inherited, i + 2);
+            add(place_for(name), name, {&TO_REF(expr, type), lean_is_scalar(value) ? nullptr : &TO_REF(expr, value)});
+        }
+        // What that run kept, without the variables that it read later, which nothing that its state has rests on.
+        uint64_t const * at = reinterpret_cast<uint64_t const *>(lean_sarray_cptr(lean_array_get_core(m_inherited, 1)));
+        size_t num_kept = *at++, num = *at++;
+        uint32_t const * numbers = reinterpret_cast<uint32_t const *>(at + 2 * num_kept);
+        size_t first = m_sets.size();
+        m_sets.insert(m_sets.end(), numbers, numbers + num);
+        for (size_t i = first; i < m_sets.size(); i++) if (m_sets[i] >= m_num_inherited) m_sets[i] = none;
+        for (uint64_t const * end = at + 2 * num_kept; at < end; at += 2)
+            keep(kept_thing(at[0], first + static_cast<uint32_t>(at[1]), at[1] >> 32, true, false));
+    }
+    // The variable numbered `n` is read.
+    void touch(uint32_t n) {
+        variable & v = m_variables[n];
+        if (v.m_read_at == m_clock) return;
+        v.m_read_at = m_clock;
+        m_log.push_back(n);
+    }
+    uint32_t number(kept_thing const & k, size_t i) const { return (k.m_in_sets ? m_sets : m_log)[k.m_first + i]; }
+    kept_thing & kept_under(uint64_t key) {
+        size_t mask = m_kept.size() - 1, i = key & mask;
+        while (m_kept[i].m_num != 0 && m_kept[i].m_key != key) i = (i + 1) & mask;
+        return m_kept[i];
+    }
+    void keep(kept_thing const & now) {
+        kept_thing & k = kept_under(now.m_key);
+        if (k.m_num != 0) return unite(k, now);
+        k = now;
+        if (++m_num_kept * 2 <= m_kept.size()) return;
+        std::vector<kept_thing> before(m_kept.size() * 2);
+        m_kept.swap(before);
+        for (kept_thing const & b : before) if (b.m_num != 0) kept_under(b.m_key) = b;
+    }
+    bool mark(uint32_t n) {
+        if (n == none || m_variables[n].m_mark == m_last_mark) return false;
+        m_variables[n].m_mark = m_last_mark;
+        return true;
+    }
+    // Adds those that `k` rests on to `m_sets` that are not marked, once.
+    void add_unmarked(kept_thing const & k) {
+        for (size_t i = 0; i < k.m_num; i++) {
+            uint32_t n = number(k, i);
+            if (mark(n)) m_sets.push_back(n);
+        }
+    }
+    void compact(kept_thing & k) {
+        m_last_mark++;
+        size_t first = m_sets.size();
+        add_unmarked(k);
+        // Where none is known any more, `none` stands for them.
+        if (m_sets.size() == first) m_sets.push_back(none);
+        k = kept_thing(k.m_key, first, m_sets.size() - first, true, true);
+    }
+    // What is kept under the key of `k` now rests on what `now` rests on. What Lean has put back since under the same
+    // key holds what it held before, so it is the variables of both.
+    void unite(kept_thing & k, kept_thing const & now) {
+        m_last_mark++;
+        for (size_t i = 0; i < k.m_num; i++) mark(number(k, i));
+        size_t i = 0;
+        while (i < now.m_num && !mark(number(now, i))) i++;
+        if (i == now.m_num) return;
+        m_last_mark++;
+        size_t first = m_sets.size();
+        add_unmarked(k);
+        add_unmarked(now);
+        k = kept_thing(k.m_key, first, m_sets.size() - first, true, true);
+    }
+    // The declaration of `v` in the local context `lctx`, or `nullptr`.
+    static object * declared(variable const & v, b_obj_arg lctx) {
+        if (v.m_decl) {
+            object * d = decl_at(lean_ctor_get(lctx, 1), lean_unbox(lean_ctor_get(v.m_decl, ldecl_index)));
+            if (LEAN_LIKELY(d == v.m_decl)) return d;
+        }
+        return find(lean_ctor_get(lctx, 0), v.m_name);
+    }
+    void note(object * name, said now, object * decl, b_obj_arg mctx) {
+        size_t i = place_for(name);
+        if (m_index[i] != 0 && !holds(m_variables[m_index[i] - 1], now, mctx)) return undecided();
+        uint32_t n = m_index[i] != 0 ? m_index[i] - 1 : static_cast<uint32_t>(m_variables.size());
+        variable & v = n < m_variables.size() ? m_variables[n] : add(i, name, now);
+        last_read & l = m_read[place_of(v.m_hash)];
+        if (v.m_decl != decl) {
+            if (l.m_decl == v.m_decl) l = last_read();
+            object * before = v.m_decl;
+            v.m_decl = hold(decl);
+            drop(before);
+        }
+        v.m_is_fixed = !decl_has_mvar(decl);
+        if (v.m_is_fixed) l = {decl, n};
+        // Nothing that the run takes rests on a declaration that names a metavariable without a value.
+        if (v.m_is_fixed || now.m_is_assigned) touch(n);
+    }
+
+public:
+    // A run begins, with caches that hold nothing and variables that are named as the last one's.
+    void start() {
+        release();
+        g_reading.m_known = this;
+        if (!g_runs_start.load(std::memory_order_relaxed)) g_runs_start.store(true, std::memory_order_relaxed);
+    }
+    void release() {
+        release_variables();
+        release_states();
+        release_inherited();
+        g_reading.m_known = nullptr;
+        m_is_closed = false;
+    }
+    // The thread is to free a region, which what is held may be in. The run goes on without it, and is elaborated again
+    // (B851).
+    void regions_go() { if (is_here() && knows()) undecided(); else if (!is_here()) release(); }
+    void close() { m_is_closed = true; }
+    bool is_closed() const { return m_is_closed; }
+    // Whether the declaration `decl` was read before, which it is again.
+    bool read_again(b_obj_arg decl) {
+        last_read const & l = m_read[place_of(hash_of(decl))];
+        if (LEAN_UNLIKELY(l.m_decl != decl)) return false;
+        touch(l.m_number);
+        return true;
+    }
+    void read(object * decl, b_obj_arg mctx) {
+        catch_up();
+        uncounted u;
+        if (is_here()) note(lean_ctor_get(decl, ldecl_fvar), get_builder().read(decl, mctx), decl, mctx);
+    }
+    // The same for the record of a declaration, which is up to date.
+    void read(record const & r, b_obj_arg mctx) {
+        if (LEAN_LIKELY(read_again(r.m_decl)) || (r.m_has_mvar && !r.m_type)) return;
+        catch_up();
+        if (is_here()) note(lean_ctor_get(r.m_decl, ldecl_fvar), builder::read(r), r.m_decl, mctx);
+    }
+    // The run begins to find something that it keeps in Lean's caches: where in the log that is, for `keep`.
+    uint64_t begin() { m_clock++; return m_log_start + m_log.size(); }
+    // Whether it has read a variable since then, for all that this tells.
+    bool has_read_since(uint64_t begun) const { return m_log_start + m_log.size() != begun; }
+    // It keeps that now, under a key with the hash `key`.
+    void keep(uint64_t key, uint64_t begun) {
+        size_t first = begun > m_log_start ? begun - m_log_start : 0;
+        if (first >= m_log.size()) return;
+        keep(kept_thing(key, first, m_log.size() - first, false, false));
+        if (LEAN_UNLIKELY(std::max(m_log.size(), m_sets.size()) > max_read)) undecided();
+    }
+    bool has_kept() const { return m_num_kept != 0 || m_is_behind; }
+    /* It finds, in the local context `lctx`, what it has kept under a key with the hash `key`: that counts as reading
+       the declarations that this rests on, as they are now. A variable that `lctx` does not have was declared on the
+       way. */
+    void found(uint64_t key, b_obj_arg lctx, b_obj_arg mctx) {
+        catch_up();
+        kept_thing & kept = kept_under(key);
+        if (kept.m_num > 8 && !kept.m_is_compact) compact(kept);
+        kept_thing k = kept;
+        for (size_t i = 0; i < k.m_num; i++) {
+            uint32_t n = number(k, i);
+            if (LEAN_UNLIKELY(n == none)) continue;
+            variable const & v = m_variables[n];
+            object * decl = declared(v, lctx);
+            if (!decl) continue;
+            if (LEAN_LIKELY(decl == v.m_decl && v.m_is_fixed)) { touch(n); continue; }
+            read(decl, mctx);
+            if (!is_here()) return;
+        }
+    }
+    // Another process proves a block of the run that has the declarations `decls`, all those of the run's context, and
+    // may read any of them.
+    void leave(b_obj_arg decls, b_obj_arg mctx) {
+        for (size_t i = 0; i < lean_array_size(decls) && is_here(); i++) read(lean_array_get_core(decls, i), mctx);
+    }
+    // The run is in a state with the name generator `prefix` and `next`, which another run may go on from.
+    void save(b_obj_arg prefix, b_obj_arg next) {
+        abandon_if_regions_freed();
+        if (!is_here()) return;
+        size_t num = m_is_behind ? m_num_inherited : m_variables.size();
+        if (!m_states.empty()) {
+            state const & s = m_states.back();
+            if (LEAN_LIKELY(s.m_num == num && lean_nat_le(s.m_next, next) && same_name(s.m_prefix, prefix))) return;
+        }
+        m_states.push_back({hold(prefix), hold(next), num, true});
+    }
+    /* For a run that goes on from a state of this one: the states, three places each; in words of eight bytes the
+       number of kept things and the length of `m_log` and `m_sets`, each kept thing in two words, and then these two;
+       and each variable's name, type and value (0: none), in the order in which they were first read. */
+    static constexpr size_t inherited_fields = 2;
+    object * to_object() {
+        catch_up();
+        uncounted u;
+        object * states = lean_alloc_array(3 * m_states.size(), 3 * m_states.size());
+        size_t i = 0;
+        for (state const & s : m_states) {
+            lean_array_set_core(states, i++, hold(s.m_prefix));
+            lean_array_set_core(states, i++, hold(s.m_next));
+            lean_array_set_core(states, i++, lean_box(s.m_num));
+        }
+        size_t num = m_log.size() + m_sets.size();
+        size_t bytes = (2 + 2 * m_num_kept) * sizeof(uint64_t) + num * sizeof(uint32_t);
+        object * kept = lean_alloc_sarray(1, bytes, bytes);
+        uint64_t * at = reinterpret_cast<uint64_t *>(lean_sarray_cptr(kept));
+        *at++ = m_num_kept;
+        *at++ = num;
+        for (kept_thing const & k : m_kept) {
+            if (k.m_num == 0) continue;
+            *at++ = k.m_key;
+            *at++ = (static_cast<uint64_t>(k.m_num) << 32) | (k.m_first + (k.m_in_sets ? m_log.size() : 0));
+        }
+        std::copy(m_sets.begin(), m_sets.end(),
+                  std::copy(m_log.begin(), m_log.end(), reinterpret_cast<uint32_t *>(at)));
+        size_t size = inherited_fields + 3 * m_variables.size();
+        object * r = lean_alloc_array(size, size);
+        lean_array_set_core(r, 0, states);
+        lean_array_set_core(r, 1, kept);
+        i = inherited_fields;
+        for (variable const & v : m_variables) {
+            lean_array_set_core(r, i++, hold(v.m_name));
+            lean_array_set_core(r, i++, hold(v.m_type));
+            lean_array_set_core(r, i++, v.m_value ? hold(v.m_value) : lean_box(0));
+        }
+        return r;
+    }
+    // This run may go on from a state of the run whose variables these are.
+    void inherit(b_obj_arg variables) {
+        release_inherited();
+        m_inherited = hold(variables);
+    }
+    // It goes on from a state of it, with the state's name generator.
+    void resume(b_obj_arg prefix, b_obj_arg next) {
+        abandon_if_regions_freed();
+        if (!is_here()) return;
+        b_obj_arg states = m_inherited ? lean_array_get_core(m_inherited, 0) : nullptr;
+        size_t i = states ? lean_array_size(states) : 0;
+        while (i > 0 && !(same_name(lean_array_get_core(states, i - 3), prefix) &&
+                          lean_nat_le(lean_array_get_core(states, i - 2), next))) i -= 3;
+        size_t num = i == 0 ? unknown_num : lean_unbox(lean_array_get_core(states, i - 1));
+        if (num == unknown_num) return undecided();
+        // What this run has read since its last state of the other run goes with the caches that it had.
+        release_variables();
+        for (state & s : m_states) if (s.m_is_own) { s.m_num = unknown_num; s.m_is_own = false; }
+        // A third run may go on from this state, or from one that this run went on from before it.
+        m_states.push_back({hold(prefix), hold(next), num, false});
+        m_num_inherited = num;
+        m_is_behind = true;
+    }
+    ~known_variables() { if (compacted_region_generation() == m_generation) release(); }
+};
+MK_THREAD_LOCAL_GET_DEF(known_variables, get_known_variables);
+
+/* Lean realizes what belongs to a constant, such as its equations, in a run of its own inside of the one that asks
+   first: with caches that hold nothing, and with variables that are named from the first number on, as those of the run
+   around it are. So what is known of its variables is kept apart, and so is how often it empties its caches (B854). */
+struct inner_run {
+    known_variables m_known;
+    reading m_outer;                // the thread's when it began
+    inner_run * m_around;           // the inner run that this one is in, or `nullptr`
+};
+static __thread inner_run * g_inner_run = nullptr;
+static inner_run * begin_inner_run() {
+    inner_run * r = new inner_run{{}, g_reading, g_inner_run};
+    g_inner_run = r;
+    if (g_runs_start.load(std::memory_order_relaxed)) r->m_known.start();
+    g_reading.m_kept_from = 0;
+    return r;
+}
+static void end_inner_run(inner_run * r) {
+    if (r != g_inner_run) return;       // a command that began since has ended it
+    bool is_undecided = !g_reading.m_known;
+    reading outer = r->m_outer;
+    g_inner_run = r->m_around;
+    delete r;                           // leaves the thread in no run
+    g_reading = outer;
+    // The run around it, too, is to be elaborated again.
+    if (is_undecided && outer.m_known) outer.m_known->release();
+}
+
+/* Whether the run reads `decl`, a declaration of its local context, for something that Lean keeps, as `kept` tells, or
+   where the thread is, and it was not read before, for all that this thread knows. If it was, this notes it. */
+static inline bool read_counts(b_obj_arg decl, bool kept) {
+    reading const & r = g_reading;
+    if (!kept && reinterpret_cast<uintptr_t>(&decl) >= r.m_kept_from) return false;
+    return LEAN_LIKELY(r.m_known != nullptr) ? !r.m_known->read_again(decl) : is_unknown();
+}
+static inline void note_read(b_obj_arg decl, b_obj_arg mctx, bool kept) {
+    if (LEAN_LIKELY(!read_counts(decl, kept))) return;
+    if (known_variables * k = g_reading.m_known) k->read(const_cast<object *>(decl), mctx);
+    else lean_turbo_note_undecided_task();
+}
+static void note_read(record const & r, b_obj_arg mctx) {
+    if (known_variables * k = g_reading.m_known) k->read(r, mctx);
+}
+/* The hash of a key of one of Meta's caches, which `map` numbers, for `known_variables`; `rests`: whether what is kept
+   under it can rest on variables. */
+static uint64_t key_hash(uint8_t map, b_obj_arg key, bool & rests) {
+    auto is_open = [](expr const & e) { return has_fvar(e) || has_mvar(e); };
+    switch (map) {
+    case map_types: {
+        expr const & e = expr_field(key, 0);
+        rests = is_open(e);
+        return lean_uint64_mix_hash(hash(e), lean_ctor_get_uint64(key, sizeof(void *)));
+    }
+    case map_fun_infos: {
+        expr const & e = expr_field(key, info_key_expr);
+        b_obj_arg n = lean_ctor_get(key, info_key_nargs);
+        rests = is_open(e);
+        return map + lean_uint64_mix_hash(lean_ctor_get_uint64(key, info_key_fields * sizeof(void *)),
+            lean_uint64_mix_hash(hash(e), lean_is_scalar(n) ? 0 : 1 + lean_usize_of_nat(lean_ctor_get(n, 0))));
+    }
+    case map_instances: {       // the problem's type, and the last of the local instances
+        b_obj_arg insts = lean_ctor_get(key, 0);
+        expr const & e = expr_field(key, 1);
+        size_t n = lean_array_size(insts);
+        rests = n > 0 || is_open(e);
+        return map + lean_uint64_mix_hash(hash(e), n > 0 ? hash(expr_field(lean_array_get_core(insts, n - 1), 1)) : n);
+    }
+    default: {
+        expr const & a = expr_field(key, 0), & b = expr_field(key, 1);
+        rests = is_open(a) || is_open(b);
+        uint64_t config = lean_ctor_get_uint64(key, 2 * sizeof(void *));
+        return map + lean_uint64_mix_hash(hash(a), lean_uint64_mix_hash(hash(b), config));
+    }
+    }
+}
+/* The thread finds something in Lean's caches which can rest on variables, under a key with the hash `key`, in the
+   local context `lctx`. */
+static inline void note_found(uint64_t key, b_obj_arg lctx, b_obj_arg mctx) {
+    if (known_variables * k = g_reading.m_known) { if (k->has_kept()) k->found(key, lctx, mctx); }
+    else if (is_unknown()) lean_turbo_note_undecided_task();
+}
+static inline uint64_t begin_to_find() {
+    known_variables * k = g_reading.m_known;
+    return LEAN_LIKELY(k != nullptr) ? k->begin() : 0;
+}
+static inline void note_kept(uint64_t key, uint64_t begun) {
+    if (known_variables * k = g_reading.m_known) k->keep(key, begun);
+}
+// Whether the thread shares, and remembers, nothing that depends on variables.
+static bool is_closed() {
+    if (LEAN_LIKELY(g_reading.m_known != nullptr)) return false;
+    return is_unknown() || (get_known_variables_tlocal && get_known_variables_tlocal->is_closed());
+}
+
+// No inner run goes on after the command in which it began.
+static void end_inner_runs() { while (g_inner_run) end_inner_run(g_inner_run); }
+
+static void start_command(bool watched) {
+    end_inner_runs();
+    if (watched) get_known_variables().start();
+    else if (get_known_variables_tlocal) get_known_variables_tlocal->release();
+    g_reading.m_kept_from = 0;
+}
+static void release_run() {
+    end_inner_runs();
+    if (get_known_variables_tlocal) get_known_variables_tlocal->release();
+    g_reading.m_kept_from = 0;
+    if (get_builder_tlocal) get_builder_tlocal->release_run();
+}
+// Before a region is freed on this thread.
+static void release_all() {
+    if (LEAN_UNLIKELY(g_inner_run != nullptr)) {
+        lean_dec(lean_turbo_note_undecided());
+        for (inner_run * r = g_inner_run; r; r = r->m_around) { r->m_known.release(); r->m_outer.m_known = nullptr; }
+    }
+    if (get_known_variables_tlocal) get_known_variables_tlocal->regions_go();
+    if (get_builder_tlocal) get_builder_tlocal->release();
+}
 
 /* Whether `env`, a run's environment, has the same constants as `scope`, its scope's, so that the run's terms need not
    be read for them: a name that is none of `scope`'s constants is none in `env` either, and a run that declares it has
@@ -830,6 +1446,94 @@ extern "C" LEAN_EXPORT obj_res lean_turbo_shared_problem(b_obj_arg lhs, b_obj_ar
     problem_parts parts;
     if (!b.start(lhs, rhs, named, parts)) return lean_box(0);
     return some_or_none(b.finish(parts, named, lctx, mctx, insts, constants));
+}
+
+/* Another process proves a block of the run, in a context with the declarations `decls`. */
+extern "C" LEAN_EXPORT obj_res lean_turbo_note_left(b_obj_arg decls, b_obj_arg mctx) {
+    if (shared_keys::known_variables * k = shared_keys::g_reading.m_known) k->leave(decls, mctx);
+    return lean_box(0);
+}
+extern "C" LEAN_EXPORT uint64_t lean_turbo_enter_kept() {
+    return shared_keys::enter_kept(__builtin_frame_address(0));
+}
+extern "C" LEAN_EXPORT obj_res lean_turbo_leave_kept(uint64_t outer) {
+    shared_keys::leave_kept(outer, __builtin_frame_address(0));
+    return lean_box(0);
+}
+/* The same for a part of a unification that begins with an empty transient cache. */
+extern "C" LEAN_EXPORT uint64_t lean_turbo_enter_checkpoint() {
+    shared_keys::g_reading.m_checkpoints++;
+    return shared_keys::enter_kept(__builtin_frame_address(0));
+}
+/* The thread empties the transient cache of comparisons, or `both`. */
+extern "C" LEAN_EXPORT obj_res lean_turbo_note_emptied(uint8_t both) {
+    shared_keys::reading & r = shared_keys::g_reading;
+    (both ? r.m_unifications : r.m_checkpoints)++;
+    return lean_box(0);
+}
+/* How often it has done each. */
+extern "C" LEAN_EXPORT uint64_t lean_turbo_times_emptied() {
+    shared_keys::reading const & r = shared_keys::g_reading;
+    return (static_cast<uint64_t>(r.m_unifications) << 32) | r.m_checkpoints;
+}
+/* A run inside of the thread's begins, and ends: `outer` is what its beginning returned. */
+extern "C" LEAN_EXPORT uint64_t lean_turbo_begin_inner_run() {
+    return reinterpret_cast<uintptr_t>(shared_keys::begin_inner_run());
+}
+extern "C" LEAN_EXPORT obj_res lean_turbo_end_inner_run(uint64_t run) {
+    shared_keys::end_inner_run(reinterpret_cast<shared_keys::inner_run *>(static_cast<uintptr_t>(run)));
+    return lean_box(0);
+}
+extern "C" LEAN_EXPORT uint8_t lean_turbo_read_counts(b_obj_arg decl) { return shared_keys::read_counts(decl, false); }
+// Where it does: the run reads the declaration `decl`.
+extern "C" LEAN_EXPORT obj_res lean_turbo_note_read(b_obj_arg decl, b_obj_arg mctx) {
+    shared_keys::note_read(decl, mctx, true);
+    return lean_box(0);
+}
+/* The thread begins to find something that Lean keeps in its caches, and keeps it: `begun` is what its beginning
+   returned, `map` tells the cache, and `key` is the key there. */
+extern "C" LEAN_EXPORT uint64_t lean_turbo_begin_to_find() { return shared_keys::begin_to_find(); }
+extern "C" LEAN_EXPORT obj_res lean_turbo_note_kept(uint8_t map, b_obj_arg key, uint64_t begun) {
+    using namespace shared_keys;
+    known_variables * k = g_reading.m_known;
+    if (!k || !k->has_read_since(begun)) return lean_box(0);
+    bool rests;
+    uint64_t h = key_hash(map, key, rests);
+    if (rests) k->keep(h, begun);
+    return lean_box(0);
+}
+// The thread finds what Lean keeps under `key`, in the local context `lctx` and the state of `MetaM` that `s` holds.
+extern "C" LEAN_EXPORT obj_res lean_turbo_note_found(uint8_t map, b_obj_arg key, b_obj_arg lctx, b_obj_arg s) {
+    using namespace shared_keys;
+    if (LEAN_LIKELY(g_reading.m_known ? !g_reading.m_known->has_kept() : !is_unknown())) return lean_box(0);
+    bool rests;
+    uint64_t h = key_hash(map, key, rests);
+    if (rests) note_found(h, lctx, lean_ctor_get(lean_to_ref(s)->m_value, meta_mctx));
+    return lean_box(0);
+}
+/* The thread declares a variable anew. A run that is watched finds out where it counts (`known_variables`). */
+extern "C" LEAN_EXPORT obj_res lean_turbo_note_redeclared() {
+    if (!shared_keys::g_runs_start.load(std::memory_order_relaxed)) shared_keys::get_known_variables().close();
+    return lean_box(0);
+}
+extern "C" LEAN_EXPORT uint8_t lean_turbo_variables_closed() { return shared_keys::is_closed(); }
+/* What the run knows of its variables, for one that goes on from a state of it (B825). */
+extern "C" LEAN_EXPORT obj_res lean_turbo_known_variables() { return shared_keys::get_known_variables().to_object(); }
+extern "C" LEAN_EXPORT obj_res lean_turbo_inherit_variables(b_obj_arg variables) {
+    shared_keys::get_known_variables().inherit(variables);
+    return lean_box(0);
+}
+/* The run goes on from a state with the name generator `ngen`. */
+extern "C" LEAN_EXPORT obj_res lean_turbo_note_resumed(b_obj_arg ngen) {
+    if (shared_keys::known_variables * k = shared_keys::g_reading.m_known)
+        k->resume(lean_ctor_get(ngen, 0), lean_ctor_get(ngen, 1));
+    return lean_box(0);
+}
+/* The run is in a state with the name generator `ngen`, which another run may go on from. */
+extern "C" LEAN_EXPORT obj_res lean_turbo_note_resumable(b_obj_arg ngen) {
+    if (shared_keys::known_variables * k = shared_keys::g_reading.m_known)
+        k->save(lean_ctor_get(ngen, 0), lean_ctor_get(ngen, 1));
+    return lean_box(0);
 }
 
 /* The problem `base`, which the same run made under no local instances, under `insts`. */

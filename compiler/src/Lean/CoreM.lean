@@ -260,6 +260,21 @@ steps that native code took since the count `init` are charged so much that the 
 count half as much again for each: what they are charged is an estimate. -/
 def noteEstimates (init now max : Nat) : BaseIO Unit :=
   noteEstimatesAt init.toUInt64 now.toUInt64 max.toUInt64
+
+/-- Notes that the run goes on from a state with the name generator `ngen`, of another run with the same beginning. What
+that run knew there of its variables holds for this one too, but not what it read of them later, nor what it knew of
+later ones, whose names this run gives to others (`Lean.Meta.noteDeclRead`). Counts no heartbeats. -/
+@[extern "lean_turbo_note_resumed"] opaque noteResumed (ngen : @& NameGenerator) : BaseIO Unit
+@[extern "lean_turbo_note_resumable"] opaque noteResumableNative (ngen : @& NameGenerator) : BaseIO Unit
+/-- Notes that the run is in a state with the name generator `ngen`, which another run may go on from (`noteResumed`).
+Counts no heartbeats. -/
+@[inline] def noteResumable (ngen : NameGenerator) : BaseIO Unit := do
+  unless Internal.isStage0 () do noteResumableNative ngen
+
+/-- Registers `forget`, which empties memos that can hold an environment or what it imported. It runs before imported
+files are unmapped (`Environment.freeRegions`, `withImportModules`), at any time and on any thread: dropped later, what
+the memos hold would be read from freed memory (B844). For `builtin_initialize`. -/
+@[extern "lean_turbo_before_regions_freed"] opaque beforeRegionsFreed (forget : BaseIO Unit) : BaseIO Unit
 end Turbo
 register_builtin_option diagnostics : Bool := {
   defValue := false
@@ -648,7 +663,9 @@ def saveStateUncounted : CoreM SavedState := do
 
 def saveState : CoreM SavedState := do
   Turbo.noteSavedState
-  saveStateUncounted
+  let s ← saveStateUncounted
+  Turbo.noteResumable s.ngen
+  return s
 
 /--
 Incremental reuse primitive: if `reusableResult?` is `none`, runs `act` and returns its result
@@ -670,12 +687,14 @@ itself after calling `act` as well as by reuse-handling code such as the one sup
     set state.toState
     -- Leaner: a recorded charge (`Turbo.charge`): the work it stands for is not done here.
     Turbo.charge state.passedHeartbeats
+    Turbo.noteResumed state.ngen
     return (val, state)
 
   let startHeartbeats ← IO.getNumHeartbeats
   let a ← act
   let s ← get
   let stopHeartbeats ← IO.getNumHeartbeats
+  Turbo.noteResumable s.ngen
   return (a, { toState := s, passedHeartbeats := stopHeartbeats - startHeartbeats })
 
 /-- Restore backtrackable parts of the state. -/

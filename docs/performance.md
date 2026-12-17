@@ -96,7 +96,8 @@ another process is made again), or less: the heartbeats are added as a charge
 while such a charge stands is elaborated again without helpers, and that
 elaboration decides. So is a proof one of whose blocks is proved again where
 the blocks join, because its helper sent no report that settles it, whatever
-the proof's count. No helper is forked while
+the proof's count, and one that reads a variable under two declarations, if a
+helper proves a block before the second (see "Repeated work"). No helper is forked while
 every hardware thread is busy. On Linux a helper is not held to the CPU its
 worker is pinned to, and runs wherever the pool may. With fewer workers it can
 cost time: with 64 workers on the 64 cores above, `--block-helpers 4` made the
@@ -218,15 +219,26 @@ more than 10% less. The unifier's memos
 start empty for each candidate. Lean's caches can hold what was found in a
 state they are not keyed by, such as the type of a hypothesis that
 `delta … at h` changed in place, which Lean reads until it empties them, so a
-memo's entry answers only until then, and once a candidate has changed the
-declaration of a variable, it shares nothing more that depends on that variable,
-nor does a later candidate that goes on from its snapshots.
-They also hold what a term reduced to where the reduction asked for an instance,
+memo's entry answers only until then. An answer taken from an earlier check
+leaves none of the types in the caches that Lean's own search for it would have
+left, nor does a block that a helper proves, which can also empty the caches in
+`lean`; and for want of them a candidate leaves types there that Lean never
+infers. So a candidate notes what the declaration of a variable says when it is
+first read for something that Lean keeps (the type of a compound term, a
+unification, an instance), and which variables each such thing rests on. Once it
+reads a variable, or finds a thing that rests on it, and the variable is declared
+otherwise, the candidate is elaborated again without shared instances and
+helpers, and that elaboration decides, as below. A tactic can have changed the
+declaration in place, a pattern match can have declared it again in one of its
+cases, and an alternative that gave the variable its type can have been undone.
+Nine of the 10,000 Mathlib proofs are elaborated twice for this.
+Lean's caches also hold what a term reduced to where the reduction asked for an
+instance,
 as one through a cast does if a unification hint with an instance argument
 unifies the cast's types: from then until Lean empties them, the candidate
-shares nothing. A candidate whose code changes a declaration without Lean's own
-functions, writes Lean's caches (`Meta.State.cache`) itself, or puts back an
-earlier copy of them, can be judged otherwise than by `lean`.
+shares nothing. A candidate whose code writes Lean's caches (`Meta.State.cache`)
+itself, or puts back an earlier copy of them, can be judged otherwise than by
+`lean`.
 The memo of the unifications that failed is
 off: those caches can also gain such an entry between a failure and its repeat,
 as when `delta … at h` inside `first` gives `h` another type and Lean keeps the
@@ -323,7 +335,11 @@ resident `--mt-worker`), a task that a candidate starts on another thread, such
 as a theorem's proof under `Elab.async`, logs no charges there, so any overflow
 in such a task, or in a task that one of them starts, has that candidate
 elaborated again; an overflow in a task that an earlier request left running
-does not, nor one in a task of a second elaboration. A task started with
+does not, nor one in a task of a second elaboration. On another thread a task
+shares, and takes, only answers to problems that mention no variable, and a
+candidate one of whose tasks reads a variable there is elaborated again: what
+the task reads is not compared with what the candidate's own thread has read. A
+task started with
 `Task.spawn`, `Task.map` or `Task.bind`, which Lean's elaborator does not start
 for its own code and a candidate without `--strict` can start through `unsafe`,
 belongs to no elaboration, and an overflow in it has every candidate checked

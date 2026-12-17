@@ -96,15 +96,20 @@ protected:
         }
         return false;
     }
+    // The hash of the key under which Lean keeps the type of `e`, which is `shared_keys::key_hash` too.
+    uint64_t kept_hash(term e) const { return lean_uint64_mix_hash(hash(as_expr(e)), m_config); }
     // The type of `e` that Lean has kept, or `nullptr`.
     term kept_type(term e) {
-        uint64_t h = lean_uint64_mix_hash(hash(as_expr(e)), m_config), before = get_num_heartbeats();
+        uint64_t h = kept_hash(e), before = get_num_heartbeats();
         term t = find_key(lean_ctor_get(m_cache, meta_cache_types), h, [&](b_obj_arg k) {
             return lean_ctor_get_uint64(k, sizeof(void *)) == m_config && same_term(expr_field(k, 0), as_expr(e));
         });
         note_counted(before);
+        if (t && has_fvar(as_expr(e))) shared_keys::note_found(h, m_lctx, m_mctx);
         return t;
     }
+    // Lean keeps the type of `e` that was inferred since `begun`.
+    void note_kept(term e, uint64_t begun) { if (has_fvar(as_expr(e))) shared_keys::note_kept(kept_hash(e), begun); }
     // What was counted since the count `before`, by a function that Lean calls too.
     void note_counted(uint64_t before) { m_work += get_num_heartbeats() - before; }
     // Whether Lean is to infer the type of `e`, as it is asked for it for the first time in its run. What
@@ -210,6 +215,7 @@ protected:
         object * d = find(lean_ctor_get(m_lctx, constant_facts::lctx_decls), part(v, 0));
         if (!d) return leave_to_lean(unknown_variable);
         m_read_variable = true;
+        shared_keys::note_read(d, m_mctx, m_keeps_answer || m_is_kept);
         t = {decl_type(d).raw(), nullptr};
         return true;
     }
@@ -242,7 +248,7 @@ protected:
         // The last variables of `t` stand for the arguments from `first` on. Lean puts those from `start` in at once.
         size_t first = 0, start = 0;
         for (size_t i = 0; i < n; i++) {
-            if (!look_up_head(t, first, i)) return false;
+            if (!look_up_head(t, first, i) || !reduce_head(t, first, i)) return false;
             if (kind(t.m_term) != expr_kind::Pi) {
                 if (!put_in(t, first, start, i)) return false;
                 state x = enter(t);
@@ -267,6 +273,17 @@ protected:
             t = s->m_value;
             first = i;
         }
+        return true;
+    }
+    // Where a function that was put in is applied, Lean has reduced it (`frame::m_beta`). If that gives an arrow, it is
+    // the next one, and what was put in from `start` on stays to be put in with the arguments after it.
+    bool reduce_head(closure & t, size_t & first, size_t i) {
+        if (LEAN_LIKELY(!reduces(t.m_term, static_cast<unsigned>(i - first), t.m_frame))) return true;
+        if (first < i) return leave_to_lean(applied_value);
+        state x = enter(t);
+        if (!settle(x)) return false;
+        if (num_args(x) == 0 && kind(x.m_head.m_term) == expr_kind::Pi) t = x.m_head;
+        leave(x);
         return true;
     }
     // Puts the arguments from `first` up to `end` in for the last variables of `t` (`instantiateBetaRevRange`).
@@ -562,11 +579,15 @@ protected:
         while (kind(e) == expr_kind::MData) e = arg_of(e);
         bool keeps = m_keeps_types && !lean::has_mvar(as_expr(e)) && is_cached(e);
         if (keeps) if (term t = kept_type(e)) { note(ev_infer); return hold(t); }
+        m_is_kept = keeps;
+        uint64_t begun = shared_keys::begin_to_find();
         closure t;
         term r = infer_new({e, nullptr}, t) && keep_parts() ? make(t) : nullptr;
         if (m_reason != answered) { close(0); return hold(g->m_ask); }
         bool any = !m_keeper.m_inferred.empty();
+        for (size_t i = 0; i < m_keeper.m_inferred.size(); i += 2) note_kept(m_keeper.m_inferred[i], begun);
         if (keeps && !lean::has_mvar(as_expr(r))) {
+            note_kept(e, begun);
             g_inferred_under = any ? m_config | g_parts : m_config;
             // Lean has kept it, where something was answered natively for which it would have asked for it.
             if (!is_new(e)) { m_work = g_question_prices[op_infer]; m_costs.take_back(); note(ev_infer); }

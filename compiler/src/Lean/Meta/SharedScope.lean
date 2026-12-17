@@ -233,8 +233,11 @@ instance : Hashable SharedProblem := ⟨SharedProblem.hash⟩
 /-- The problem of the terms `lhs` and `rhs`, one term or the sides of a comparison, under the local instances `insts`
 in a run's contexts and its environment `env`, whose scope is for `scope`. `none` where the scope can hold nothing for
 it: the terms have a metavariable, or they or a declaration that they depend on name what the contexts do not declare, a
-metavariable without a value, a constant that `scope` does not have, or a variable that the run declared anew
-(`anyRedeclared`). A problem of thousands of variables or a very large one has none either. -/
+metavariable without a value, a constant that `scope` does not have, or any variable where the thread shares nothing
+that depends on one (`variablesClosed`). A problem of thousands of variables or a very large one has none either. The
+run counts as having read the declarations of the problem's variables (`noteDeclRead`): Lean's own search for an answer
+that the run takes from its scope would leave the types that it infers in the run's caches, by terms alone (`f k :
+Nat`), and Lean would go on reading them where a variable is declared otherwise later (B831). -/
 @[extern "lean_turbo_shared_problem"]
 opaque mkSharedProblem (lhs rhs : @& Expr) (insts : @& LocalInstances) (named : Bool) (lctx : @& LocalContext)
     (mctx : @& MetavarContext) (env scope : @& Environment) : BaseIO (Option SharedProblem)
@@ -243,6 +246,12 @@ opaque mkSharedProblem (lhs rhs : @& Expr) (insts : @& LocalInstances) (named : 
 @[extern "lean_turbo_shared_problem_under"]
 opaque SharedProblem.under (base : @& SharedProblem) (insts : @& LocalInstances) (lctx : @& LocalContext)
     (mctx : @& MetavarContext) (env scope : @& Environment) : BaseIO (Option SharedProblem)
+
+/-- Records that another process proves a block of the run, in a context with the declarations `decls`. The types that
+the block's proof infers stay in that process, and what it adds to the environment, where Lean empties its caches, is
+not known here. So the run counts as having read all of `decls` (`noteDeclRead`, B832, B842). Costs no heartbeats. -/
+@[extern "lean_turbo_note_left"]
+opaque noteLeft (decls : @& Array LocalDecl) (mctx : @& MetavarContext) : BaseIO Unit
 
 /-- What the scope keeps an answer under: the problem with its local instances, and what else the search reads. -/
 structure SharedSynthInstanceKey where
@@ -293,6 +302,9 @@ structure SharedCost where
   /-- Each problem's identity (the hash of its key) and its heartbeats, alternating:
   `#[id₀, h₀, id₁, h₁, …]`. -/
   members : Array Nat := #[]
+  /-- The caches of comparisons that the search empties, as a run that uses its answer does for it (B850): both where it
+  tries an instance, and none where the problem has none. -/
+  empties : EmptiedCaches := .both
   deriving Inhabited
 
 /-- The key of a problem of Lean's run cache that a search posed, as the scope keeps it: its type with the free
@@ -394,8 +406,8 @@ structure SharedSynthInstanceScope where
   same reference, whose `modify` would otherwise make every other reader and writer spin. -/
   shards : Array (IO.Ref (Nat × PersistentHashMap SharedSynthInstanceKey SharedSynthInstanceAnswer))
   /-- Definitional equalities of closed terms, as `shards`, with the heartbeats of the check that
-  settled each (see `withoutHeartbeats`); see `Lean.Meta.ExprDefEq`. -/
-  defEqShards : Array (IO.Ref (Nat × PersistentHashMap SharedDefEqKey (Bool × Nat)))
+  settled each (see `withoutHeartbeats`) and the caches that it emptied; see `Lean.Meta.ExprDefEq`. -/
+  defEqShards : Array (IO.Ref (Nat × PersistentHashMap SharedDefEqKey (Bool × Nat × EmptiedCaches)))
   /-- The outcomes of subgoals under the local instances they read, as `shards`; see
   `Lean.Meta.SynthInstance`. -/
   outcomeShards : Array (IO.Ref (Nat × PersistentHashMap SharedSynthInstanceKey SharedSynthInstanceAnswer))
@@ -693,7 +705,7 @@ private def sharedSupportEntry? (seeds : Array FVarId) : MetaM (Option SharedSup
   let lctx ← getLCtx
   if let some entry := (← sharedSupportRef.get)[seeds]? then
     if ← entry.valid lctx (← getMCtx) then
-      if ← anyRedeclared entry.support then return none
+      if ← variablesClosed then return none
       let mctx ← getMCtx
       if entry.mctx?.any (fun old => stateAddr old != stateAddr mctx) then
         return some (← storeSharedSupport seeds { entry with mctx? := some mctx })
@@ -718,7 +730,7 @@ private def sharedSupportEntry? (seeds : Array FVarId) : MetaM (Option SharedSup
     decls := decls.push { type, value?, kind := d.kind }
     support := fvarsOf type support
     if let some v := value? then support := fvarsOf v support
-  if ← anyRedeclared support then return none
+  if ← variablesClosed then return none
   let fvars := support.map mkFVar
   decls := decls.map fun d =>
     { d with type := d.type.abstract fvars, value? := d.value?.map (·.abstract fvars) }
@@ -729,8 +741,8 @@ private def sharedSupportEntry? (seeds : Array FVarId) : MetaM (Option SharedSup
 
 /-- The support of `seeds`: their declarations and, transitively, those of the free variables of
 their types and values, in a canonical order, with the types and values abstracted over the support;
-`none` when a declaration is missing from the context or mentions a metavariable, or when the run declared
-a variable of the support anew (`anyRedeclared`). -/
+`none` when a declaration is missing from the context or mentions a metavariable, or when the thread shares nothing
+that depends on variables (`variablesClosed`). -/
 def sharedSupport? (seeds : Array FVarId) : MetaM (Option (Array FVarId × Array SharedDecl)) := withoutHeartbeats do
   if seeds.isEmpty then return some (#[], #[])
   let some entry ← sharedSupportEntry? seeds | return none
@@ -746,6 +758,11 @@ def releaseRunState : BaseIO Unit := do
   sharedSupportRef.set {}
   sharedScopeVariantsRef.set {}
   instantiatedDeclsRef.set none
+
+builtin_initialize Turbo.beforeRegionsFreed do
+  releaseRunState
+  importedSmartUnfoldingRead.set ([], false)
+  scopeSmartUnfoldingRead.set ([], false)
 
 end Lean.Meta
 

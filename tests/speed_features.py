@@ -2378,6 +2378,538 @@ class SpeedFeatures(unittest.TestCase):
                 with self.subTest(order=order, row=row["id"]):
                     self.assertIs(row["ok"], candidates[row["id"]][1], row)
 
+    def test_candidates_give_the_names_of_variables_to_others_after_their_common_beginning(self):
+        # A candidate that goes on from the state of an earlier one knows what that one had read of the variables that
+        # the state has (B825, B831). The names of the variables that the earlier one made later come again here, for
+        # others, on which none of its answers rests: no candidate is elaborated twice, and each is decided as alone.
+        types = ("Nat", "Int", "Bool")
+        header = "theorem warm (k : Nat) : True := by\n" + "".join(
+            f"  have {t[0]} : ∀ g : Nat → {t}, Decidable (g k = g k) := fun g => inferInstance\n" for t in types)
+        start = "theorem proof (k : Nat) : True := by\n  have a : True := by\n    trivial\n"
+        rows = [dict(request(f"{t} {i}", f"{start}  have b : ∀ x : Nat → {t}, True := by\n    intro x\n"
+                             "    have e : Decidable (x k = x k) := inferInstance\n    trivial\n  trivial",
+                             header=header + "  trivial\n"), statement="Nat → True")
+                for i in range(2) for t in types]
+        for row in batch(rows, "--mode", "pool", "--jobs", "1", env={"LEANER_ROW_HEARTBEATS": "1"}):
+            with self.subTest(row=row["id"]):
+                self.assertTrue(row["ok"], row)
+                self.assertNotIn("hb_rechecked", row)
+
+    def test_an_answer_taken_from_another_check_leaves_no_proof_that_lean_refuses(self):
+        # Lean's search for an instance leaves the types that it infers on the way in its caches, by terms alone
+        # (`f k : ModuleIdx`), and Lean goes on reading them when a tactic has given `f` another type
+        # (`unfold … at f`), or when an alternative that gave the type of `x` is undone: each proof below whose own
+        # search came before that fails in `lean`.
+        # A run that took the first answer from the shared scope had no such types, and was accepted (B831). Now it
+        # knows what the answer's variables were declared as, and is elaborated again where it reads something else.
+        # The scope shares what names imported constants alone, and an index is a number behind a definition.
+        header = ("theorem warm (g : Nat → Nat) (k : Nat) : True := by\n"
+                  "  first | (have e : Decidable (g k ∈ [g k]) := inferInstance; skip) | skip\n"
+                  "  have d : Decidable (g k = g k) := inferInstance\n  trivial\n"
+                  "def G (T : Type) (_ : T) : Prop := True\n"
+                  "theorem ofIdx (f : Nat → Lean.ModuleIdx) (_ : Nat) (h : False) : G _ f := h.elim\n"
+                  "theorem ofNat (f : Nat → Nat) (k : Nat) [Decidable (f k = f k)] : G _ f := True.intro\n")
+        asks = "first | (have e : Decidable ({0} k ∈ [{0} k]) := inferInstance; skip) | skip\n"
+        kept = ("(f g : Nat → Lean.ModuleIdx) (k : Nat) (H : ∀ g : Nat → Nat, Decidable (g k = g k) → True)",
+                "True")
+        undone = ("(g : Nat → Lean.ModuleIdx) (k : Nat)", "∃ T : Type, ∀ x : T, G T x")
+        changes = "  unfold Lean.ModuleIdx at f\n  refine H f ?_\n  infer_instance"
+        tries = ("  apply Exists.intro\n  intro x\n  first\n    | (apply ofIdx x k\n       " + asks.format("x") +
+                 "       fail)\n    | exact ofNat x k")
+        proofs = {
+            # `g`'s problem is the same as `f`'s: its answer stands for that.
+            "changed in place": (kept, "  " + asks.format("g") + "  " + asks.format("f") + changes, False),
+            "asked by the proof itself": (kept, "  " + asks.format("f") + changes, False),
+            "not asked before": (kept, "  " + asks.format("g") + changes, True),
+            "undone": (undone, "  " + asks.format("g") + tries, False),
+            "undone, asked by the proof itself": (undone, tries, False),
+        }
+
+        def check(name, header):
+            (binders, goal), proof, _ = proofs[name]
+            return dict(request(name, f"theorem proof {binders} : {goal} := by\n{proof}", header=header),
+                        statement=f"∀ {binders}, {goal}")
+
+        for mode in ((), ("--no-shared-instances",)):
+            rows = batch([check(name, header) for name in proofs], "--mode", "pool", "--jobs", "1", *mode)
+            for row in rows:
+                with self.subTest(mode=mode, row=row["id"]):
+                    self.assertIs(row["ok"], proofs[row["id"]][2], row)
+        # And a candidate that goes on from the state of one that took the answer, and then changes the variable.
+        (binders, goal), _, _ = proofs["changed in place"]
+        start = f"theorem proof {binders} : {goal} := by\n  " + asks.format("g") + "  " + asks.format("f")
+        rows = batch([dict(request(name, start + end, header=header), statement=f"∀ {binders}, {goal}")
+                      for name, end in (("takes it", "  exact True.intro"), ("goes on", changes))],
+                     "--mode", "pool", "--jobs", "1")
+        self.assertEqual([row["ok"] for row in rows], [True, False], rows)
+
+    def test_an_answer_taken_after_the_proof_s_own_search_leaves_no_proof_that_lean_refuses(self):
+        # The test above the other way around. Nothing has asked for an index before, so the proof's own search leaves
+        # `x k : ModuleIdx` in Lean's caches. The alternative is undone, `x` is a function to numbers now, and the proof
+        # took the answer that the header's search found for one, where `lean` reads the type from its caches and finds
+        # none (B836). The run now knows that `x` was declared otherwise, and takes no answer that rests on it.
+        header = ("theorem warm (g : Nat → Nat) (k : Nat) : True := by\n"
+                  "  have d : Decidable (g k = g k) := inferInstance\n  trivial\n"
+                  "def G (T : Type) (_ : T) : Prop := True\n"
+                  "theorem ofIdx (f : Nat → Lean.ModuleIdx) (_ : Nat) (h : False) : G _ f := h.elim\n"
+                  "theorem ofNat (f : Nat → Nat) (k : Nat) [Decidable (f k = f k)] : G _ f := True.intro\n")
+        binders, goal = "(k : Nat)", "∃ T : Type, ∀ x : T, G T x"
+        for asked, ok in (("x k ∈ [x k]", False), ("x k ∈ [x k, x 0]", False), ("x k = x k", True)):
+            proof = (f"theorem proof {binders} : {goal} := by\n  apply Exists.intro\n  intro x\n  first\n"
+                     "    | (apply ofIdx x k\n"
+                     f"       first | (have e : Decidable ({asked}) := inferInstance; skip) | skip\n"
+                     "       fail)\n    | exact ofNat x k")
+            row = dict(request("proof", proof, header=header), statement=f"∀ {binders}, {goal}")
+            for mode in ((), ("--no-shared-instances",)):
+                with self.subTest(asked=asked, mode=mode):
+                    result, = batch([row], "--mode", "pool", "--jobs", "1", *mode)
+                    self.assertIs(result["ok"], ok, result)
+
+    def test_a_proof_on_another_thread_takes_no_answer_that_lean_refuses(self):
+        # With `Elab.async` on, Lean elaborates a theorem's proof in a task, which a multi-threaded worker runs on
+        # another thread. There nothing was known of what the proof reads: the proofs of the two tests above were
+        # accepted, and what one found with stale types was shared, so that the next was refused (B840). Now a thread
+        # shares what rests on variables only in a run that started on it.
+        header = ("theorem warm (g : Nat → Nat) (k : Nat) : True := by\n"
+                  "  have d : Decidable (g k = g k) := inferInstance\n  trivial\n"
+                  "def G (T : Type) (_ : T) : Prop := True\n"
+                  "theorem ofIdx (f : Nat → Lean.ModuleIdx) (_ : Nat) (h : False) : G _ f := h.elim\n"
+                  "theorem ofNat (f : Nat → Nat) (k : Nat) [Decidable (f k = f k)] : G _ f := True.intro\n"
+                  "set_option Elab.async true\n")
+        binders, goal = "(k : Nat)", "∃ T : Type, ∀ x : T, G T x"
+        proofs = {"read before": ("x k ∈ [x k]", False), "not read": ("x k = x k", True)}
+        rows = [dict(request(name, f"theorem proof {binders} : {goal} := by\n  apply Exists.intro\n  intro x\n  first\n"
+                             "    | (apply ofIdx x k\n"
+                             f"       first | (have e : Decidable ({asked}) := inferInstance; skip) | skip\n"
+                             "       fail)\n    | exact ofNat x k", header=header), statement=f"∀ {binders}, {goal}")
+                for name, (asked, _) in proofs.items()]
+        for mode in (("--mt-workers",), ()):
+            for first in (0, 1):
+                for row in batch([rows[first], rows[1 - first]], "--mode", "pool", "--jobs", "1", *mode):
+                    with self.subTest(mode=mode, first=rows[first]["id"], row=row["id"]):
+                        self.assertIs(row["ok"], proofs[row["id"]][1], row)
+
+    def test_what_a_task_reads_on_another_thread_leaves_no_proof_that_lean_refuses(self):
+        # A tactic can run others in a task, and goes on from the state that the task ends in, with its caches. In a
+        # multi-threaded worker the task has a thread of its own: an answer was taken before it or after it, and the
+        # variable read under another declaration on the other thread, where neither knew of the other. The proofs were
+        # accepted; `lean` refuses them (B826). Now a proof is elaborated again if a task reads a variable elsewhere.
+        header = ("open Lean Elab Tactic in\nelab \"on_thread \" t:tacticSeq : tactic => do\n"
+                  "  let (_, task) ← TacticM.asTask (evalTactic t)\n  let result ← IO.wait task\n  result\n"
+                  "theorem warm (g : Nat → Nat) (k : Nat) : True := by\n"
+                  "  first | (have e : Decidable (g k ∈ [g k]) := inferInstance; skip) | skip\n"
+                  "  have d : Decidable (g k = g k) := inferInstance\n  on_thread trivial\n")
+        binders = "(f g : Nat → Lean.ModuleIdx) (k : Nat) (H : ∀ g : Nat → Nat, Decidable (g k = g k) → True)"
+        ask = "  first | (have e : Decidable ({0} k ∈ [{0} k]) := inferInstance; skip) | skip\n"
+        change, end = "unfold Lean.ModuleIdx at f\n", "infer_instance"
+        proofs = {
+            "no task": (ask.format("g") + ask.format("f") + f"  {change}  refine H f ?_\n  {end}", False),
+            "the change and the end": (ask.format("g") + ask.format("f") +
+                                       f"  on_thread\n    {change}    refine H f ?_\n    {end}", False),
+            "the end": (ask.format("g") + ask.format("f") + f"  {change}  refine H f ?_\n  on_thread {end}", False),
+            "not asked before": (ask.format("g") + f"  on_thread\n    {change}    refine H f ?_\n    {end}", True)}
+        rows = [dict(request(name, f"theorem proof {binders} : True := by\n{proof}", header=header),
+                     statement=f"∀ {binders}, True") for name, (proof, _) in proofs.items()]
+        for mode in ((), ("--mt-workers",)):
+            for row in batch(rows, "--mode", "pool", "--jobs", "1", *mode):
+                with self.subTest(mode=mode, row=row["id"]):
+                    self.assertIs(row["ok"], proofs[row["id"]][1], row)
+
+    def test_a_proof_finds_the_module_uses_that_the_commands_before_it_left(self):
+        # Where a command ends, `lean` records the modules that declare its syntax, for `shake`. A module that is
+        # recorded first within a proof changes the environment there, which empties Lean's caches. The checker left out
+        # what a command records at its end: the proof below then recorded the list notation itself, in its second
+        # question, and was accepted. `lean` reads the type that `x m` had before in its caches, and refuses it (B838).
+        base = ("def G (T : Type) (_ : T) : Prop := True\n"
+                "theorem ofIdx (f : Nat → Lean.ModuleIdx) (_ : Nat) (h : False) : G _ f := h.elim\n")
+        uses = "theorem uses : True := by first | trivial | (have : [1] = [1] := rfl; trivial)\n"
+        ask = "(first | (have e : Decidable ({}) := inferInstance; skip) | skip); "
+        binders = "(k m : Nat) (N : ∀ x : Nat → Nat, Decidable (x 0 = x m) → G _ x)"
+        goal = "∃ T : Type, ∀ x : T, G T x"
+        proof = (f"theorem proof {binders} : {goal} := by\n  apply Exists.intro\n  intro x\n  first\n"
+                 f"    | (apply ofIdx x k; {ask.format('x m ∈ [x 0, x m]')}{ask.format('x k ∈ [x k]')}fail)\n"
+                 "    | exact N x inferInstance")
+        rows = [dict(request(name, before + proof, header=header), statement=f"∀ {binders}, {goal}")
+                for name, header, before in (("used in the header", base + uses, ""), ("not used", base, ""),
+                                             ("used by the candidate", base, uses))]
+        for mode in ((), ("--no-shared-instances",), ("--linters",)):
+            for row in batch(rows, "--mode", "pool", "--jobs", "1", *mode):
+                with self.subTest(mode=mode, row=row["id"]):
+                    self.assertIs(row["ok"], row["id"] == "not used", row)
+
+    def test_a_proof_finds_the_module_uses_of_section_variables_out_of_scope(self):
+        # The checker elaborates the binders of a header's `variable` commands after the header, in states that it
+        # throws away, and with them went the modules that the binders use, such as that of the cast of `n`. Where the
+        # variables were no longer in scope, the proof below recorded that module first, which empties Lean's caches,
+        # and was accepted. `lean` reads the type that `x m` had before, and refuses it (B841).
+        base = ("def G (T : Type) (_ : T) : Prop := True\n"
+                "theorem ofIdx (f : Nat → Lean.ModuleIdx) (_ : Nat) (h : False) : G _ f := h.elim\n"
+                "theorem uses : True := by first | trivial | (have : [1] = [1] := rfl; trivial)\n")
+        variable = "variable (c : ∀ n : Nat, (n : Int) = n)\n"
+        binders, goal = "(k m : Nat) (N : ∀ x : Nat → Nat, Decidable (x 0 = x m) → G _ x)", "∃ T : Type, ∀ x : T, G T x"
+        proof = (f"theorem proof {binders} : {goal} := by\n  apply Exists.intro\n  intro x\n  first\n"
+                 "    | (apply ofIdx x k\n"
+                 "       first | (have e : Decidable (x m ∈ [x 0, x m]) := inferInstance; skip) | skip\n"
+                 "       first | (have c : ∀ n : Nat, (n : Int) = n := fun _ => rfl; skip) | skip\n"
+                 "       fail)\n    | exact N x inferInstance")
+        sections = {"no section": "", "one variable": f"section\n{variable}end\n",
+                    "two variables": f"section\n{variable}variable (d : Nat)\nend\n",
+                    "beside one in scope": f"variable (q : Nat)\nsection\n{variable}end\n"}
+        rows = [dict(request(name, proof, header=base + text), statement=f"∀ {binders}, {goal}")
+                for name, text in sections.items()]
+        for mode in ((), ("--no-shared-instances",)):
+            for row in batch(rows, "--mode", "pool", "--jobs", "1", *mode):
+                with self.subTest(mode=mode, row=row["id"]):
+                    self.assertIs(row["ok"], row["id"] == "no section", row)
+
+    def test_a_proof_that_is_elaborated_again_leaves_nothing_that_refuses_the_next(self):
+        # The first proof takes an answer about `i`, whose type it then changes, so that it is elaborated again (B831).
+        # Until its end the first elaboration went on to share what it found, and no longer knew which variables had
+        # changed: it found no instance for `f k`, which Lean's caches still held as a `Foo`, and the next proof, which
+        # asks the same about a variable that never changes, took that failure and was refused (B839). The header uses
+        # every tactic first: the first use of one's module empties the caches.
+        ask = "first | (have e : Decidable ({0} k ∈ [{0} k]) := inferInstance; clear e) | skip\n"
+        wants = "(k : Nat) (H : ∀ g : Nat → Nat × Nat, Decidable (g k = g k) → True)"
+        header = ("@[irreducible] def Foo := Nat × Nat\n"
+                  "theorem warm (g : Nat → Nat × Nat) (i : Nat → Lean.ModuleIdx) (k : Nat) : True := by\n  " +
+                  ask.format("g") + "  " + ask.format("i") + "  unfold Lean.ModuleIdx at i\n  trivial\n")
+        proofs = {"elaborated again": (f"(i : Nat → Lean.ModuleIdx) (f : Nat → Foo) {wants}",
+                                       "  " + ask.format("f") + "  unfold Foo at f\n"
+                                       "  " + ask.format("i") + "  unfold Lean.ModuleIdx at i\n"
+                                       "  " + ask.format("i") + "  first | (refine H f ?_; infer_instance) | trivial"),
+                  "next": (f"(f : Nat → Nat × Nat) {wants}", "  refine H f ?_\n  infer_instance")}
+        rows = batch([dict(request(name, f"theorem proof {binders} : True := by\n{proof}", header=header),
+                           statement=f"∀ {binders}, True") for name, (binders, proof) in proofs.items()],
+                     "--mode", "pool", "--jobs", "1", env={"LEANER_ROW_HEARTBEATS": "1"})
+        self.assertEqual([row["ok"] for row in rows], [True, True], rows)
+        self.assertEqual([row.get("hb_rechecked", False) for row in rows], [True, False], rows)
+
+    def test_a_block_left_to_a_helper_leaves_no_proof_that_lean_refuses(self):
+        # A helper's proof of a block leaves the types that it infers in the helper's caches, where `lean` has them in
+        # the one process that it has: `infer_instance` fails in `lean`, which reads the old type of `f k` (B832).
+        header = "open Lean Elab Tactic in\nelab \"wait\" : tactic => IO.sleep 200\n"
+        binders = "(f : Nat → Lean.ModuleIdx) (k : Nat) (H : ∀ g : Nat → Nat, Decidable (g k = g k) → True)"
+        waits = "".join(f"  have b{i} : True := by wait; trivial\n" for i in (1, 2))
+        asks = ("  have b3 : True := by\n    first | (have e : Decidable (f k ∈ [f k]) := inferInstance; skip) | skip\n"
+                "    wait; trivial\n")
+        for name, block, ok in (("asked in the block", asks, False), ("not asked", "", True)):
+            text = (f"theorem proof {binders} : True := by\n{waits}{block}  have b4 : True := by wait; trivial\n"
+                    "  unfold Lean.ModuleIdx at f\n  refine H f ?_\n  infer_instance")
+            row = dict(request(name, text, header=header), statement=f"∀ {binders}, True")
+            for helpers in ((), ("--block-helpers", "1"), ("--block-helpers", "3")):
+                with self.subTest(name=name, helpers=helpers):
+                    result, = batch([row], "--mode", "pool", "--jobs", "1", *helpers)
+                    self.assertIs(result["ok"], ok, result)
+
+    def test_what_a_helper_s_block_records_is_known_where_the_proof_goes_on(self):
+        # A block's first use of a notation records the notation's module, which empties Lean's caches. Where a helper
+        # proved the block, the process that went on with the proof did not know of either: it emptied its caches later
+        # than `lean`, or not at all, and accepted proofs that `lean` refuses, as it reads the type that `x m` had
+        # before, and refused others, as it read the old type of `f k` itself (B842).
+        header = ("open Lean Elab Tactic in\nelab \"wait\" : tactic => IO.sleep 100\n"
+                  "def G (T : Type) (_ : T) : Prop := True\n"
+                  "theorem ofIdx (f : Nat → Lean.ModuleIdx) (_ : Nat) (h : False) : G _ f := h.elim\n"
+                  "theorem uses (f g : Nat → Lean.ModuleIdx) (k : Nat) : True := by\n"
+                  "  first | trivial | (have : [1] = [1] := rfl; wait; trivial)\n")
+        cast, array = "have c : ∀ n : Nat, (n : Int) = n := fun _ => rfl", "have c : #[1] = #[1] := rfl"
+        blocks = lambda *uses: "".join(f"  have b{i} : True := by\n    {use}\n    wait\n    trivial\n"
+                                       for i, use in enumerate(("skip", "skip", *uses)))
+        goal, binders = "∃ T : Type, ∀ x : T, G T x", "(k m : Nat) (N : ∀ x : Nat → Nat, Decidable (x 0 = x m) → G _ x)"
+        new_type = ("  apply Exists.intro\n  intro x\n  first\n    | (apply ofIdx x k\n"
+                    "       first | (have e : Decidable (x m ∈ [x 0, x m]) := inferInstance; skip) | skip\n"
+                    f"       first | ({cast}; skip) | skip\n       first | ({array}; skip) | skip\n       fail)\n"
+                    "    | exact N x inferInstance")
+        of_f = "(f : Nat → Lean.ModuleIdx) (k : Nat) (H : ∀ g : Nat → Nat, Decidable (g k = g k) → True)"
+        ask = ("  first | (have e : Decidable (f k ∈ [f k]) := inferInstance; skip) | skip\n"
+               "  unfold Lean.ModuleIdx at f\n")
+        first = f"theorem first : True := by\n{blocks(cast, array, 'skip')}  trivial\n"
+        proofs = {
+            "no block uses them": (True, binders, goal, "", blocks("skip", "skip", "skip") + new_type),
+            "blocks use them": (False, binders, goal, "", blocks(cast, array, "skip") + new_type),
+            "blocks of the theorem before": (False, binders, goal, first, new_type),
+            "no block empties the caches": (False, of_f, "True", "",
+                                            ask + blocks("skip", "skip", "skip") + "  refine H f ?_\n  infer_instance"),
+            "the third block does": (True, of_f, "True", "",
+                                     ask + blocks(cast, "skip", "skip") + "  refine H f ?_\n  infer_instance"),
+            "the fourth block does": (True, of_f, "True", "",
+                                      ask + blocks("skip", cast, "skip") + "  refine H f ?_\n  infer_instance")}
+        rows = [dict(request(name, f"{before}theorem proof {of} : {claim} := by\n{proof}", header=header),
+                     statement=f"∀ {of}, {claim}") for name, (_, of, claim, before, proof) in proofs.items()]
+        # Each in a pool of its own: an answer that a proof takes from the one before has it elaborated again (B832).
+        for mode in ((), ("--block-helpers", "3"), ("--block-helpers", "3", "--no-shared-instances")):
+            for row in rows:
+                with self.subTest(mode=mode, row=row["id"]):
+                    result, = batch([row], "--mode", "pool", "--jobs", "1", *mode)
+                    self.assertIs(result["ok"], proofs[row["id"]][0], result)
+
+    def test_a_candidate_that_goes_on_after_a_block_left_to_a_helper_is_decided_as_by_lean(self):
+        # The first theorem's six blocks have helpers forked, which then prove blocks of the second theorem too, though
+        # it has fewer than the number that calls for helpers. So it leaves snapshots, and the next candidate goes on
+        # from the last of them: Lean's caches, in `lean`, hold the types that the blocks inferred, and the state does
+        # not. Nothing told the candidate, which was accepted where `lean` refuses it (B843, B832).
+        header = ("open Lean Elab Tactic in\nelab \"wait\" : tactic => IO.sleep 100\n"
+                  "theorem warm (g : Nat → Nat) (h : Nat → Lean.ModuleIdx) (k : Nat)\n"
+                  "    (H : ∀ g : Nat → Nat, Decidable (g k = g k) → True) : True := by\n"
+                  "  first | (have e : Decidable (g k ∈ [g k]) := inferInstance; clear e; skip) | skip\n"
+                  "  have d : Decidable (g k = g k) := inferInstance\n  have b : True := by wait; trivial\n"
+                  "  unfold Lean.ModuleIdx at h\n  first\n  | (refine H h ?_; infer_instance)\n"
+                  "  | (refine H g ?_; infer_instance)\n  | trivial\n")
+        binders = "(f1 f2 f3 f4 : Nat → Lean.ModuleIdx) (k : Nat) (H : ∀ g : Nat → Nat, Decidable (g k = g k) → True)"
+        waits = "".join(f"  have b{i} : True := by wait; trivial\n" for i in range(6))
+        start = (f"theorem first : True := by\n{waits}  trivial\ntheorem proof {binders} : True := by\n" +
+                 "".join(f"  have b{i} : True := by\n"
+                         f"    first | (have e : Decidable (f{i} k ∈ [f{i} k]) := inferInstance; skip) | skip\n"
+                         "    wait\n    trivial\n" for i in range(1, 5)))
+        ends = {"leaves it": "  trivial", "goes on": "  first\n" + "".join(
+            f"  | (unfold Lean.ModuleIdx at f{i}; refine H f{i} ?_; infer_instance)\n" for i in range(1, 5))}
+        rows = [dict(request(name, start + end, header=header), statement=f"∀ {binders}, True")
+                for name, end in ends.items()]
+        eager = dict(LEANER_BLOCK_FORK_AFTER_MS="1", LEANER_BLOCK_MEAN_MS="0", LEANER_BLOCK_MIN="5")
+        for helpers in ((), ("--block-helpers", "1"), ("--block-helpers", "2")):
+            with self.subTest(helpers=helpers):
+                got = batch(rows, "--mode", "pool", "--jobs", "1", *helpers, env=eager)
+                self.assertEqual([row["ok"] for row in got], [True, False], got)
+
+    def test_an_error_in_a_block_left_to_a_helper_is_not_lost(self):
+        # The first theorem's six blocks have helpers forked, which then prove blocks of the second theorem too, though
+        # it has fewer than the number that calls for helpers. With snapshots on, as they are for such a theorem, a
+        # helper's error came after the state that it belongs to had been kept: `a = b` was accepted, with `sorryAx`
+        # among its axioms, by a candidate that went on from that state, and a block with a lemma that does not exist
+        # was accepted without any mark (B846).
+        header = "open Lean Elab Tactic in\nelab \"wait\" : tactic => IO.sleep 100\n"
+        waits = "".join(f"  have b{i} : True := by wait; trivial\n" for i in range(6))
+
+        def proof(goal, at, step, end):
+            blocks = [("True", "trivial")] * 3
+            blocks[at] = (goal, step)
+            return (f"theorem first : True := by\n{waits}  trivial\ntheorem proof (a b : Nat) : {goal} := by\n" +
+                    "".join(f"  have b{i} : {type} := by\n    wait\n    {tactic}\n"
+                            for i, (type, tactic) in enumerate(blocks)) + f"  {end}\n")
+
+        rows = [dict(request(f"{goal} {at} {end}", proof(goal, at, step, end), header=header),
+                     statement=f"∀ a b : Nat, {goal}")
+                for goal, step in (("a = b", "omega"), ("a + 0 = a", "simp [no_such_lemma]"))
+                for at in (1, 2) for end in (f"exact b{at}", f"exact (b{at})")]
+        eager = dict(LEANER_BLOCK_FORK_AFTER_MS="1", LEANER_BLOCK_MEAN_MS="0", LEANER_BLOCK_MIN="5")
+        for helpers in ("1", "3"):
+            for row in batch(rows, "--mode", "pool", "--jobs", "1", "--block-helpers", helpers, env=eager):
+                with self.subTest(helpers=helpers, row=row["id"]):
+                    self.assertFalse(row["ok"], row)
+                    self.assertTrue(row["errors"], row)
+
+    def test_a_memo_answers_only_while_lean_s_caches_hold_what_its_own_work_would_leave(self):
+        # A checked run does not search again for an instance that was stuck or missing, and does not rewrite the same
+        # term again, while all that this depended on is as it was. In `lean` the work leaves the types that it infers
+        # in the caches once more, if they were emptied since, as by the first use of a tactic's module (`omega`): then
+        # it finds the type of `f k` there after `f` has another one (B835). Or it reads there a type that another
+        # alternative left, when `f`'s was open and had another value, and fails (B847). All these were accepted.
+        header = ("def P {α : Type} (_ : α) : Prop := True\ntheorem P_true {α : Type} (x : α) : P x = True := rfl\n"
+                  "def Q (α : Type) (_ : α) : Prop := True\n"
+                  "theorem Q_true (α : Type) (x : α) : Q α x = True := rfl\n"
+                  "inductive W (β : Type) (b : β) : Type | mk\n"
+                  "class C (t : Type) (α : Type) : Type where\n  dummy : Unit\n"
+                  "instance (priority := high) {β : Type} {b : β} {γ : Type} : C (W β b) (List γ) := ⟨()⟩\n"
+                  "instance {t : Type} : C t Nat := ⟨()⟩\n"
+                  "structure K (α : Type) : Type where\n  dummy : Unit\n"
+                  "def use1 {T α : Type} (_ : T) (_ : True) [C T α] : K α := ⟨()⟩\n"
+                  "theorem use2 {α : Type} (_ : K α) (_ : α) : True := trivial\n"
+                  "theorem warm (g : Nat → Nat) (h : Nat → Lean.ModuleIdx) (k : Nat) (w : W Nat (g k))\n"
+                  "    (H : ∀ g : Nat → Nat, Decidable (g k = g k) → True) : True := by\n"
+                  "  have u := use2 (use1 w (by trivial)) (by exact (0 : Nat))\n"
+                  "  have d : Decidable (g k = g k) := inferInstance\n"
+                  "  have f : (n : Nat) → _ := fun n => h n\n  have h1 : P k := by simp only [P_true]\n"
+                  "  have h2 : Q Nat k := by simp only [Q_true]\n  unfold Lean.ModuleIdx at h\n  first\n"
+                  "  | (unfold Lean.ModuleIdx at f; have d : Decidable (f k = f k) := inferInstance; clear d; fail)\n"
+                  "  | (refine H h ?_; infer_instance)\n  | (refine H g ?_; infer_instance)\n  | trivial\n")
+        kept = ("(f : Nat → Lean.ModuleIdx) (k : Nat) (w : W Lean.ModuleIdx (f k)) "
+                "(H : ∀ g : Nat → Nat, Decidable (g k = g k) → True)")
+        stuck = ("  have u := use2 (use1 w (by {0}trivial)) (by exact (0 : Nat))\n"
+                 "  unfold Lean.ModuleIdx at f\n  refine H f ?_\n  infer_instance\n")
+        opened = "(h : Nat → Lean.ModuleIdx) (k : Nat)"
+        rewrites = ("  have f : (n : Nat) → _ := fun n => h n\n  have h1 : {0} (f k) := by simp only [{1}]\n  first\n"
+                    "  | (unfold Lean.ModuleIdx at f; have d : Decidable (f k = f k) := inferInstance; clear d; fail)\n"
+                    "  | skip\n  have h2 : {0} (f k) := by simp only [{1}]\n  trivial\n")
+        proofs = {
+            "stuck, then emptied": (kept, stuck.format("(have t : k ≤ k + 1 := by omega); "), False),
+            "P": (opened, rewrites.format("P", "P_true"), False),
+            "Q": (opened, rewrites.format("Q _", "Q_true"), False),
+            "P once": (opened, rewrites.format("P", "P_true").replace("  have h2 : P (f k) := by simp only [P_true]\n",
+                                                                     ""), True)}
+        rows = [dict(request(name, f"theorem proof {binders} : True := by\n{proof}", header=header),
+                     statement=f"∀ {binders}, True") for name, (binders, proof, _) in proofs.items()]
+        for mode in ((), ("--no-shared-instances",)):
+            for row in batch(rows, "--mode", "pool", "--jobs", "1", *mode):
+                with self.subTest(mode=mode, row=row["id"]):
+                    self.assertIs(row["ok"], proofs[row["id"]][2], row)
+
+    def test_a_type_that_only_the_checker_has_inferred_decides_nothing(self):
+        # The long comparison of `hA` comes again in `hB`, and then its end the other way around, which Lean finds in
+        # its cache of comparisons. A run that took the long one from the shared scope compared the ends itself, and so
+        # left the type of `f k` in its cache of types, where Lean has none. When `f` is declared anew, `apply H` read
+        # it there and failed, where `lean` infers the type that `f k` has now (B848). Now a run knows which variables
+        # each thing rests on that it keeps, and is elaborated again where it finds one whose variable is declared
+        # otherwise by then, also where no tactic of Lean's has done that (B853).
+        own = ("open Lean Meta Elab Tactic in\n"
+               "elab \"declare_anew \" x:ident \" : \" t:term : tactic => withMainContext do\n"
+               "  let (f, g) := (← getFVarId x, ← getMainGoal)\n"
+               "  let (type, decl) := (← elabTerm t none, ← g.getDecl)\n"
+               "  let lctx := decl.lctx.modifyLocalDecl f (·.setType type)\n"
+               "  let new ← mkFreshExprMVarAt lctx decl.localInstances decl.type .syntheticOpaque (← g.getTag)\n"
+               "  g.assign new\n  replaceMainGoal [new.mvarId!]\n")
+        changes = {"unfolded": "unfold id Lean.ModuleIdx at f", "declared anew": "declare_anew f : Nat → Nat"}
+        ks = "[" + ", ".join(["k"] * 12) + "]"
+        left, right = f"List.length ({ks} ++ {ks})", f"List.length ({ks} ++ {ks}).reverse"
+        old, new = "@some Nat (@id Nat (f k))", "@some Nat (f k)"
+        binders = ("(f : Nat → @id Type Lean.ModuleIdx) (k : Nat) (P : Nat → Prop) (H : ∀ n, P n) (hg : P (f k)) "
+                   "(RA : Nat × Option Nat → Prop) (RB : Nat × Option Nat → Option Nat → Prop) "
+                   f"(hA : RA ({left}, {old})) (HA : RA ({right}, {new}) → True) "
+                   f"(hB : RB ({left}, {old}) ({new})) (HB : RB ({right}, {new}) ({old}) → True)")
+        steps = {"A": "  have u1 : True := by\n    refine HA ?_\n    apply hA\n",
+                 "B": "  have u2 : True := by\n    refine HB ?_\n    apply hB\n"}
+        ends = {"applies": "  with_reducible apply H\n",
+                "does not apply": "  fail_if_success with_reducible apply H\n  exact hg\n"}
+        rows = [dict(request(f"{asks}, {how}, {end}", f"theorem proof {binders} : P (f k) := by\n"
+                             "  have t : k ≤ k + 1 := by omega\n" + "".join(steps[s] for s in asks) +
+                             f"  {change}\n" + ends[end], header=own), statement=f"∀ {binders}, P (f k)")
+                for how, change in changes.items() for asks in ("AB", "B") for end in ends]
+        for row in batch(rows, "--mode", "pool", "--jobs", "1"):
+            with self.subTest(row=row["id"]):
+                self.assertIs(row["ok"], row["id"].endswith(", applies"), row)
+
+    def test_a_type_that_an_undone_alternative_gave_a_variable_decides_nothing(self):
+        # `x : ?T`, and one alternative takes `x` for a function into one type, fails, and the next one for a function
+        # into another type. Nothing changes the declaration of `x`: it says what `?T` is assigned to, and within a
+        # nested `by` block Lean has a copy of it that names the type itself. A run that took the long comparison from
+        # the shared scope, as in the test above, kept the type of `x k` in the first alternative, where Lean has none,
+        # and read it in the second one (B855, B856). Now a run knows what each thing rests on that it keeps: one that
+        # finds it where a variable is declared otherwise is elaborated again.
+        ks = "[" + ", ".join(["k"] * 12) + "]"
+        left, right = f"List.length ({ks} ++ {ks})", f"List.length ({ks} ++ {ks}).reverse"
+        old, new = "@some Nat (@id Nat (f k))", "@some Nat (f k)"
+        types = {"Nat": "Nat", "id": "@id Type Nat", "idx": "@id Type Lean.ModuleIdx"}
+        header = "def Holds (T : Type) (_ : T) : Prop := True\n" + "".join(
+            f"theorem {name}{end} (f : Nat → {type_}) (k : Nat) (_ : ∀ (P : Nat → Prop) (_ : ∀ n, P n) (_ : P (f k)) "
+            f"(RA : Nat × Option Nat → Prop) (RB : Nat × Option Nat → Option Nat → Prop) (_ : RA ({left}, {old})) "
+            f"(_ : RA ({right}, {new}) → True) (_ : RB ({left}, {old}) ({new})) "
+            f"(_ : RB ({right}, {new}) ({old}) → True), {goal}) : Holds _ f := True.intro\n"
+            for name, type_ in types.items() for end, goal in (("First", "False"), ("Then", "P (f k)")))
+        ends = {"applies": "with_reducible apply H)\n",
+                "does not apply": "fail_if_success with_reducible apply H\n       exact hg)\n"}
+        blocks = {"a block": "by refine {} ?_; apply {}", "a term": "(by refine {} ?_; apply {})"}
+        rows = [dict(request(f"{first}, {then}, {block}, {end}",
+                             "theorem proof (k : Nat) : ∃ T : Type, ∀ x : T, Holds T x := by\n"
+                             "  apply Exists.intro\n  intro x\n  first\n"
+                             f"    | (apply {first}First x k\n       intro P H hg RA RB hA HA hB HB\n"
+                             f"       have u1 : True := {blocks[block].format('HA', 'hA')}\n"
+                             f"       have u2 : True := {blocks[block].format('HB', 'hB')}\n       fail)\n"
+                             f"    | (apply {then}Then x k\n       intro P H hg RA RB hA HA hB HB\n       {ends[end]}",
+                             header=header), statement="∀ k : Nat, ∃ T : Type, ∀ x : T, Holds T x")
+                for first, then in (("id", "idx"), ("idx", "id"), ("idx", "Nat")) for block in blocks for end in ends]
+        for row in batch(rows, "--mode", "pool", "--jobs", "1"):
+            with self.subTest(row=row["id"]):
+                _, then, _, end = row["id"].split(", ")
+                self.assertIs(row["ok"], (end == "applies") == (then != "idx"), row)
+
+    def test_what_is_taken_leaves_the_caches_of_comparisons_as_lean_s_own_work_does(self):
+        # Lean keeps comparisons in two caches: it empties one wherever a part of a unification begins, and both where a
+        # new unification does. `f1` makes it compare `?i.1` with `Nat` while `?i` is open, and keep that they differ;
+        # then `β` gets its value, and it asks again. It has forgotten the first answer if its work in between unified
+        # something, and `apply h` succeeds; a problem without an instance, or one that is stuck before it can try one,
+        # leaves it there. Where the run had the answer already, or took it from another check, the caches stayed as
+        # they were, and the verdict hung on what had been checked before (B849, B850).
+        header = ("class Bundle (β : Type) where\n  carrier : Type\ninstance : Bundle Unit := ⟨Nat⟩\n"
+                  "def f1 (_ : Type) : Nat := 0\ndef foo2 (_ _ : Nat) : Nat := 0\n"
+                  "@[reducible] def mred (n : Nat) : Prop := match n with | 0 => True | _ + 1 => False\n")
+        listed = "[" + ", ".join(["k"] * 24) + "].length"
+        asks = "first | (have e : {0} := inferInstance; clear e) | skip"
+        stuck = "(n : Nat) (e : Decidable (mred n))", "(@ite Nat (mred n) e 1 2)"
+        # What `h` takes beside the bundle, the work, what it is compared with, a step that does the same before, and
+        # whether `lean` compares `?i.1` with `Nat` anew.
+        works = {
+            "no instance": ("(e : EmptyCollection Nat)", "(@EmptyCollection.emptyCollection Nat e)", "5",
+                            asks.format("EmptyCollection Nat"), False),
+            "an instance that fails": ("(e : Decidable (p ∧ q))", "(@ite Nat (p ∧ q) e 1 2)", "5",
+                                       asks.format("Decidable (p ∧ q)"), True),
+            "an instance": ("[e : Inhabited Nat]", "(@default Nat e)", "0", asks.format("Inhabited Nat"), True),
+            "a stuck problem": (*stuck, "5", "have u : S (foo2 1 5) := (by apply hS; all_goals exact any _)", False),
+            "a comparison": ("", f"({listed})", "24", "have w : Q 24 := by apply hQ", True)}
+        rows, expected = [], {}
+        for work, (more, left, right, before, anew) in works.items():
+            goal = f"R (foo2 (f1 Nat) {right}) Unit Nat"
+            binders = ("(p q : Prop) (k : Nat) (any : ∀ α : Type, α) (Q S : Nat → Prop) "
+                       f"(hQ : Q ({listed})) (hS : ∀ {stuck[0]}, S (foo2 1 {stuck[1]})) "
+                       f"(R : Nat → Type → Type → Prop) (hr : {goal}) (h : ∀ {{β : Type}} [i : Bundle β] {more}, "
+                       f"R (foo2 (f1 (@Bundle.carrier β i)) {left}) β (@Bundle.carrier β i))")
+            for known in (True, False):
+                for applies in (True, False):
+                    name = f"{work}{', known' if known else ''}{', applies' if applies else ', refused'}"
+                    proof = (f"theorem proof {binders} : {goal} := by\n" + (f"  {before}\n" if known else "") +
+                             ("  apply h\n  all_goals exact any _\n" if applies else
+                              "  fail_if_success apply h\n  exact hr\n"))
+                    rows.append(dict(request(name, proof, header=header), statement=f"∀ {binders}, {goal}"))
+                    expected[name] = applies == anew
+        for mode in ((), ("--no-shared-instances",)):
+            for row in batch(rows, "--mode", "pool", "--jobs", "1", *mode):
+                with self.subTest(mode=mode, row=row["id"]):
+                    self.assertIs(row["ok"], expected[row["id"]], row)
+
+    def test_a_proof_whose_code_frees_a_region_is_decided_as_by_lean(self):
+        # `withImportModules` frees the regions of what it has imported. Before that, the thread lets go of all that may
+        # hold objects of them, and with it went what the run knew of its variables: a proof that takes an answer, frees
+        # a region and then changes a variable was accepted, and so were those that went on from its states, without
+        # such a step themselves (B851). Now a run that loses what it knew is elaborated again.
+        header = ("theorem warm (g : Nat → Nat) (k : Nat) : True := by\n"
+                  "  first | (have e : Decidable (g k ∈ [g k]) := inferInstance; skip) | skip\n"
+                  "  have d : Decidable (g k = g k) := inferInstance\n  trivial\n"
+                  "open Lean Elab Tactic in\nunsafe def reimportImpl (onTask : Bool) : TacticM Unit := do\n"
+                  "  let free := withImportModules #[{module := `Init.Prelude}] {} fun _ => pure ()\n"
+                  "  if onTask then IO.ofExcept (← IO.wait (← IO.asTask free)) else free\n"
+                  "open Lean Elab Tactic in\n"
+                  "@[implemented_by reimportImpl] opaque reimport (onTask : Bool) : TacticM Unit\n"
+                  "elab \"reimport\" : tactic => reimport false\nelab \"reimport_task\" : tactic => reimport true\n"
+                  "theorem uses : True := by reimport; reimport_task; trivial\n")
+        binders = "(f g : Nat → Lean.ModuleIdx) (k : Nat) (H : ∀ g : Nat → Nat, Decidable (g k = g k) → True)"
+        ask = "  first | (have e : Decidable ({0} k ∈ [{0} k]) := inferInstance; skip) | skip\n"
+        steps = ("", "  reimport\n", "  reimport_task\n", "  skip\n", "  have : True := trivial\n")
+        rows = [dict(request(f"{i}", f"theorem proof {binders} : True := by\n" + ask.format("g") + ask.format("f") +
+                             f"{step}  unfold Lean.ModuleIdx at f\n  refine H f ?_\n  infer_instance\n", header=header),
+                     statement=f"∀ {binders}, True") for i, step in enumerate(steps)]
+        for order in (rows, rows[1:] + rows[:1]):
+            for mode in ((), ("--mt-workers",)):
+                for row in batch(order, "--mode", "pool", "--jobs", "1", *mode):
+                    with self.subTest(first=order[0]["id"], mode=mode, step=steps[int(row["id"])]):
+                        self.assertFalse(row["ok"], row)
+
+    def test_a_candidate_knows_what_was_read_before_the_state_that_it_goes_on_from(self):
+        # A candidate that goes on from a state of another one knows the variables that this one had read, as their
+        # types are in the caches that it goes on with. It knew also those that were read later, so that each candidate
+        # after one that reads `f` was elaborated twice for its `unfold … at f` (B852).
+        header = ("theorem warm (f : Nat → @id Type Nat) (k : Nat) : True := by\n  unfold id at f\n"
+                  "  have v : f k = f k := rfl\n  trivial\n")
+        binders = "(f : Nat → @id Type Nat) (k : Nat)"
+        start = f"theorem proof {binders} : True := by\n  have h0 : k = k := rfl\n  have h1 : k + 0 = k := rfl\n"
+        ends = ["  have e : f k = f k := rfl\n  trivial\n"] + [
+            f"  unfold id at f\n  have e : f k = f k := rfl\n  have g : {i} = {i} := rfl\n  trivial\n"
+            for i in range(3)]
+        rows = [dict(request(str(i), start + end, header=header), statement=f"∀ {binders}, True")
+                for i, end in enumerate(ends)]
+        for row in batch(rows, "--mode", "pool", "--jobs", "1", env={"LEANER_ROW_HEARTBEATS": "1"}):
+            with self.subTest(end=ends[int(row["id"])]):
+                self.assertTrue(row["ok"], row)
+                self.assertNotIn("hb_rechecked", row)
+
+    def test_what_is_realized_for_a_constant_leaves_the_proof_that_asks_as_it_is(self):
+        # `rw [twice]` is the first to ask for the equations of `twice`. Lean proves them then, in a run of its own,
+        # whose variables are named from the first number on, as those of the proof are. They were taken for variables
+        # of the proof that are declared otherwise, and the proof was elaborated again for nothing (B854).
+        binders, goal = "(n : Nat) (h : n + 0 = n)", "twice (n + 1) = twice n + 2"
+        proof = dict(request("proof", f"theorem proof {binders} : {goal} := by\n  have e : n + 0 = n := h\n"
+                             "  rw [twice]\n", header="def twice : Nat → Nat\n  | 0 => 0\n  | n + 1 => twice n + 2\n"),
+                     statement=f"∀ {binders}, {goal}")
+        row, = batch([proof], "--mode", "pool", "--jobs", "1", env={"LEANER_ROW_HEARTBEATS": "1"})
+        self.assertTrue(row["ok"], row)
+        self.assertNotIn("hb_rechecked", row)
+
     def test_a_typeclass_limit_set_past_half_with_recorded_charges_is_decided_doing_the_work(self):
         # As the test above, for a typeclass search's own limit set away from its default: the later searches took
         # their subgoals' answers from the shared scope (until B402), charged what deriving them cost in the first
@@ -5825,6 +6357,41 @@ class SpeedFeatures(unittest.TestCase):
                 self.assertFalse(got[i]["ok"], got)
                 self.assertIn("unsafe declaration 'lcProof'", got[i]["errors"][0], got)
 
+    def test_shared_reductions_serve_only_environments_with_the_same_imports(self):
+        """A tactic of the header's imports other modules, where `c` is 2, proves `c = 2` there and frees them. With the
+        kernel's shared reductions (`--shared-reductions`, off by default) its terms stayed in the caches of the
+        worker: the next check read freed memory, and the worker died or refused `c = 1` (B845)."""
+        header = ("open Lean Elab Tactic Meta in\nunsafe def elsewhereImpl : TacticM Unit := do\n"
+                  "  withImportModules #[{module := `Init}, {module := `ReductionsB}] {} fun env => do\n"
+                  "    let p := mkApp3 (mkConst ``Eq [1]) (mkConst ``Nat) (mkConst `c) (mkNatLit 2)\n"
+                  "    let d := mkApp2 (mkConst ``Decidable.decide) p\n"
+                  "      (mkApp2 (mkConst ``instDecidableEqNat) (mkConst `c) (mkNatLit 2))\n"
+                  "    let type := mkApp3 (mkConst ``Eq [1]) (mkConst ``Bool) d (mkConst ``Bool.true)\n"
+                  "    let value := mkApp2 (mkConst ``Eq.refl [1]) (mkConst ``Bool) (mkConst ``Bool.true)\n"
+                  "    let decl := .thmDecl { name := `there, levelParams := [], type, value }\n"
+                  "    if let .error _ := env.addDeclCore 0 1000 decl none then throw <| IO.userError \"not added\"\n"
+                  "open Lean Elab Tactic in\n@[implemented_by elsewhereImpl] opaque elsewhere : TacticM Unit\n"
+                  "elab \"elsewhere\" : tactic => elsewhere\n")
+        rows = [dict(id=i, header=header, target="proof", statement=statement,
+                     cmd=f"theorem proof : {statement} := by\n{proof}\n")
+                for i, statement, proof in (("uses it", "True", "  elsewhere\n  trivial"),
+                                            ("false", "c = 2", "  decide +kernel"),
+                                            ("true", "c = 1", "  decide +kernel"))]
+        with tempfile.TemporaryDirectory(prefix="leaner-reductions-") as directory:
+            env = {"LEAN_PATH": directory}
+            for module, text in (("ReductionsA", "def c : Nat := 1\n"), ("ReductionsB", "def c : Nat := 2\n"),
+                                 ("ReductionsL", "import Lean\nimport ReductionsA\n")):
+                Path(directory, f"{module}.lean").write_text(text)
+                built = subprocess.run([LEAN, "-o", f"{module}.olean", f"{module}.lean"], cwd=directory, text=True,
+                                       capture_output=True, env=dict(os.environ, **env))
+                self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            for flags in ((), ("--shared-reductions",)):
+                got = batch(rows, "--mode", "pool", "--jobs", "1", "--imports", "ReductionsL", *flags, env=env)
+                for row in got:
+                    with self.subTest(flags=flags, row=row["id"]):
+                        self.assertIs(row["ok"], row["id"] != "false", row)
+                        self.assertNotIn("worker died", str(row["errors"]), row)
+
     def test_prebuild_search_indexes(self):
         search = dict(id="search", target="proof", statement="∀ n : Nat, 0 < n.succ",
                       cmd="theorem proof (n : Nat) : 0 < n.succ := by exact?")
@@ -6086,41 +6653,6 @@ class SpeedFeatures(unittest.TestCase):
             server.log.seek(0)
             self.assertNotIn("forked helper", server.log.read())
             self.assertEqual(descendants(server.proc.pid), [])
-
-    def test_shared_reductions_serve_only_environments_with_the_same_imports(self):
-        """A tactic of the header's imports other modules, where `c` is 2, proves `c = 2` there and frees them. With the
-        kernel's shared reductions (`--shared-reductions`, off by default) its terms stayed in the caches of the
-        worker: the next check read freed memory, and the worker died or refused `c = 1` (B845)."""
-        header = ("open Lean Elab Tactic Meta in\nunsafe def elsewhereImpl : TacticM Unit := do\n"
-                  "  withImportModules #[{module := `Init}, {module := `ReductionsB}] {} fun env => do\n"
-                  "    let p := mkApp3 (mkConst ``Eq [1]) (mkConst ``Nat) (mkConst `c) (mkNatLit 2)\n"
-                  "    let d := mkApp2 (mkConst ``Decidable.decide) p\n"
-                  "      (mkApp2 (mkConst ``instDecidableEqNat) (mkConst `c) (mkNatLit 2))\n"
-                  "    let type := mkApp3 (mkConst ``Eq [1]) (mkConst ``Bool) d (mkConst ``Bool.true)\n"
-                  "    let value := mkApp2 (mkConst ``Eq.refl [1]) (mkConst ``Bool) (mkConst ``Bool.true)\n"
-                  "    let decl := .thmDecl { name := `there, levelParams := [], type, value }\n"
-                  "    if let .error _ := env.addDeclCore 0 1000 decl none then throw <| IO.userError \"not added\"\n"
-                  "open Lean Elab Tactic in\n@[implemented_by elsewhereImpl] opaque elsewhere : TacticM Unit\n"
-                  "elab \"elsewhere\" : tactic => elsewhere\n")
-        rows = [dict(id=i, header=header, target="proof", statement=statement,
-                     cmd=f"theorem proof : {statement} := by\n{proof}\n")
-                for i, statement, proof in (("uses it", "True", "  elsewhere\n  trivial"),
-                                            ("false", "c = 2", "  decide +kernel"),
-                                            ("true", "c = 1", "  decide +kernel"))]
-        with tempfile.TemporaryDirectory(prefix="leaner-reductions-") as directory:
-            env = {"LEAN_PATH": directory}
-            for module, text in (("ReductionsA", "def c : Nat := 1\n"), ("ReductionsB", "def c : Nat := 2\n"),
-                                 ("ReductionsL", "import Lean\nimport ReductionsA\n")):
-                Path(directory, f"{module}.lean").write_text(text)
-                built = subprocess.run([LEAN, "-o", f"{module}.olean", f"{module}.lean"], cwd=directory, text=True,
-                                       capture_output=True, env=dict(os.environ, **env))
-                self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
-            for flags in ((), ("--shared-reductions",)):
-                got = batch(rows, "--mode", "pool", "--jobs", "1", "--imports", "ReductionsL", *flags, env=env)
-                for row in got:
-                    with self.subTest(flags=flags, row=row["id"]):
-                        self.assertIs(row["ok"], row["id"] != "false", row)
-                        self.assertNotIn("worker died", str(row["errors"]), row)
 
 
 BUSY = ("theorem proof : True := by\n"
