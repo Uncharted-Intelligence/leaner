@@ -775,6 +775,8 @@ def withoutModifyingElabMetaStateWithInfo (x : TermElabM α) : TermElabM α := d
   finally
     set s
     set sMeta
+    -- Leaner: with Meta's caches, of which native code notes what Lean keeps there.
+    Meta.noteCachePutBack
 
 /--
   Execute `x` but discard changes performed to the state.

@@ -200,27 +200,58 @@ private def loggingNothing (k : MetaM FunInfo) : MetaM FunInfo := do
       Core.setMessageLog log
       throw ex
 
-/-- What the thread keeps of the arguments of `fn`, an imported constant, the first `nargs?` of which are asked about, as
-`realizeValue` realizes it (`library/constant_facts.h`): the same for every run, and at all universes of which the same
-are zero, as a `FunInfo` reads them only to tell which arguments are proofs. With `fixed`, only where that is the same
-whatever the universe metavariables of `fn` are assigned. -/
+/-- What the thread keeps of the arguments of `fn`, an imported constant, the first `nargs?` of which are asked about,
+as `realizeValue` realizes it (`library/constant_facts.h`): the same for every run, and at all universes that
+`canonLevels` writes alike. With `fixed`, only where that is the same whatever the universe metavariables of `fn` are
+assigned. -/
 @[extern "lean_turbo_fun_info_find"]
 private opaque keptFunInfo? (fn : @& Expr) (nargs? : @& Option Nat) (env : @& Environment)
     (mctx : @& MetavarContext) (fixed : Bool) : BaseIO (Option FunInfo)
+
+/-- `keptFunInfo?` of `fn` at the present values of its universe metavariables, in a checked run. Not inlined: a run
+that is not checked then counts what it did without this question. -/
+@[noinline] private def keptHere? (fn : Expr) (nargs? : Option Nat) (opts : Options) (env : Environment)
+    (mctx : MetavarContext) : BaseIO (Option FunInfo) :=
+  if opts.natNeZero Options.sharedScopeName then keptFunInfo? fn nargs? env mctx false else return none
 
 /-- Keeps `info`, which `realizeValue` gave, for `keptFunInfo?`. -/
 @[extern "lean_turbo_fun_info_keep"]
 private opaque keepFunInfo (fn : @& Expr) (nargs? : @& Option Nat) (env : @& Environment)
     (mctx : @& MetavarContext) (info : @& FunInfo) : BaseIO Unit
 
+/-- `keepFunInfo` in a checked run. Not inlined, as `keptHere?`. -/
+@[noinline] private def keepHere (fn : Expr) (nargs? : Option Nat) (opts : Options) (env : Environment)
+    (mctx : MetavarContext) (info : FunInfo) : BaseIO Unit :=
+  if opts.natNeZero Options.sharedScopeName then keepFunInfo fn nargs? env mctx info else return ()
+
+/-- `keepHere` where the realization logged no message, which the run logs at every query: `before` is the number of the
+run's snapshot tasks before it. -/
+@[noinline] private def keepUnlogged (fn : Expr) (nargs? : Option Nat) (before : Nat) (s : Core.State) (opts : Options)
+    (mctx : MetavarContext) (info : FunInfo) : BaseIO Unit :=
+  if s.snapshotTasks.size == before then keepHere fn nargs? opts s.env mctx info else return ()
+
+/-- The `FunInfo` of the constant `fn`, which has no universe metavariables, that `realizeValue` realizes with `k`, kept
+for `keptFunInfo?` in a checked run. -/
+private def realizedFunInfo (fn : Expr) (key : FunInfoEnvCacheKey) (k : MetaM FunInfo) : MetaM FunInfo := do
+  let before := (← getThe Core.State).snapshotTasks.size
+  let finfo ← realizeValue key.c key k
+  keepUnlogged fn key.maxArgs? before (← getThe Core.State) (← getOptions) (← getMCtx) finfo
+  return finfo
+
 /-- The `FunInfo` of `c` at the universes `ls` that `realizeValue` realizes with `k`, kept by the run's shared scope
-(`sharedFunInfo`), or `none` where the realization failed. `realizeValue` keeps the failure and throws it again at every
-later query, which then computes the `FunInfo` in the run too, as Lean does at every query. -/
-private def realizedFunInfo? (c : Name) (ls : List Level) (maxArgs? : Option Nat) (k : MetaM FunInfo) :
-    MetaM (Option FunInfo) :=
-  -- Interrupts are thrown on (`tryCatchRuntimeEx`).
+(`sharedFunInfo`) and, in a checked run, for `keptFunInfo?` as that of `fn`, or `none` where the realization failed.
+`realizeValue` keeps the failure and throws it again at every later query, which then computes the `FunInfo` in the run
+too, as Lean does at every query. -/
+private def realizedFunInfo? (fn : Expr) (c : Name) (ls : List Level) (maxArgs? : Option Nat) (k : MetaM FunInfo) :
+    MetaM (Option FunInfo) := do
   let k := realizeValue c { c, ls, maxArgs? : FunInfoEnvCacheKey } (loggingNothing k)
-  tryCatchRuntimeEx (some <$> sharedFunInfo c ls maxArgs? k) fun _ => return none
+  -- Interrupts are thrown on (`tryCatchRuntimeEx`).
+  tryCatchRuntimeEx
+    (do
+      let finfo ← sharedFunInfo c ls maxArgs? k
+      keepHere fn maxArgs? (← getOptions) (← getEnv) (← getMCtx) finfo
+      return some finfo)
+    fun _ => return none
 
 /-- The `FunInfo` of `fn`, the constant `c` at the universe arguments `ls`, which have metavariables. Lean
 computes it in the run, counted, and elaboration keeps making constants with fresh universe metavariables,
@@ -241,20 +272,19 @@ build `k` as a closure on every query, hits included. -/
   | .compute => return ← k fn
   | .computeAside => return ← withOwnNameGenerator (k fn)
   | .realize => pure ()
-  let shared := (← getOptions).natNeZero Options.sharedScopeName
-  if shared then
-    if let some finfo ← keptFunInfo? fn maxArgs? (← getEnv) (← getMCtx) false then return finfo
-  let ls ← canonLevels ls
-  let canonFn := mkConst c ls
-  let key ← mkInfoCacheKey canonFn maxArgs?
-  if let some finfo := (← get).cache.funInfo.find? key then return finfo
-  let some finfo ← realizedFunInfo? c ls maxArgs? (k canonFn) | k fn
-  if shared then keepFunInfo fn maxArgs? (← getEnv) (← getMCtx) finfo
-  -- Leaner: what it was written under (`noteCacheWriting`, B733).
-  noteCacheWriting 1
-  modify fun s => { s with cache := { s.cache with funInfo := s.cache.funInfo.insert key finfo } }
-  noteCacheWritten 1
-  return finfo
+  match ← keptHere? fn maxArgs? (← getOptions) (← getEnv) (← getMCtx) with
+  | some finfo => return finfo
+  | none =>
+    let ls ← canonLevels ls
+    let canonFn := mkConst c ls
+    let key ← mkInfoCacheKey canonFn maxArgs?
+    if let some finfo := (← get).cache.funInfo.find? key then return finfo
+    let some finfo ← realizedFunInfo? fn c ls maxArgs? (k canonFn) | k fn
+    -- Leaner: what it was written under (`noteCacheWriting`, B733).
+    noteCacheWriting 1
+    modify fun s => { s with cache := { s.cache with funInfo := s.cache.funInfo.insert key finfo } }
+    noteCacheWritten 1
+    return finfo
 
 /-- Lean's lookup, by the function itself. A hit costs what it costs in Lean (B198), and so does a miss on a
 function without universe metavariables, which takes Lean's path, keys included: naming the universes of
@@ -263,10 +293,6 @@ parameters 6 heartbeats per universe and 8 more than Lean's, and any other first
 Only a constant with universe metavariables, whose `FunInfo` Lean computes in the run, takes
 `canonFunInfo`. -/
 @[inline] private def checkFunInfoCache (fn : Expr) (maxArgs? : Option Nat) (k : Expr → MetaM FunInfo) : MetaM FunInfo := do
-  let shared := fn.isConst && (← getOptions).natNeZero Options.sharedScopeName
-  if shared then
-    if let some finfo ← keptFunInfo? fn maxArgs? (← getEnv) (← getMCtx) true then
-      if !fn.hasLevelMVar || (← computesAsRealized) then return finfo
   let key ← mkInfoCacheKey fn maxArgs?
   match (← get).cache.funInfo.find? key with
   | some finfo => return finfo
@@ -282,12 +308,7 @@ Only a constant with universe metavariables, whose `FunInfo` Lean computes in th
           -- by position instead.)
           canonFunInfo fn c ls maxArgs? k
         else
-          let logged := (← getThe Core.State).snapshotTasks.size
-          let finfo ← realizeValue c { c, ls, maxArgs? : FunInfoEnvCacheKey } (k fn)
-          -- A message that the realization logged, the run logs at every query.
-          if shared && logged == (← getThe Core.State).snapshotTasks.size then
-            keepFunInfo fn maxArgs? (← getEnv) (← getMCtx) finfo
-          return finfo
+          realizedFunInfo fn { c, ls, maxArgs? } (k fn)
       | _ => k fn
     -- Leaner: what it was written under (`noteCacheWriting`, B733).
     noteCacheWriting 1
@@ -356,7 +377,7 @@ private def updateHasFwdDeps (pinfo : Array ParamInfo) (backDeps : Array Nat) : 
     pinfo.modify i fun info =>
       if info.hasFwdDeps then info else { info with hasFwdDeps := true }
 
-private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
+private def getFunInfoInRun (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
   checkFunInfoCache fn maxArgs? fun fn => do
     let fnType ← inferType fn
     withAtLeastTransparency TransparencyMode.default do
@@ -417,6 +438,14 @@ private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
         let resultDeps ← collectDepsCounted fvars type
         paramInfo := updateHasFwdDeps paramInfo resultDeps
         return { resultDeps, paramInfo }
+
+/-- `getFunInfoInRun`, unless the thread keeps the answer (`keptFunInfo?`), which a checked run asks for first. It is
+asked for here, as the code of Lean's lookup, which every query runs, then counts Lean's heartbeats. -/
+private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo := do
+  if fn.isConst && (← getOptions).natNeZero Options.sharedScopeName then
+    if let some finfo ← keptFunInfo? fn maxArgs? (← getEnv) (← getMCtx) true then
+      if ← pure !fn.hasLevelMVar <||> computesAsRealized then return finfo
+  getFunInfoInRun fn maxArgs?
 
 def getFunInfo (fn : Expr) (maxArgs? : Option Nat := none) : MetaM FunInfo :=
   getFunInfoAux fn maxArgs?

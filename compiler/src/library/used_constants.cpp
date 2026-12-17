@@ -350,25 +350,24 @@ extern "C" LEAN_EXPORT uint8_t lean_turbo_defeq_admission_note(
     return get_defeq_admission_history().note(t, s, config, work);
 }
 
-/* Unifications that failed, by everything they read: the terms compare structurally, the numbers
-   exactly, and the metavariable context, local context, local instances, environment and options by
-   address. An entry holds all of them, so their addresses cannot be reused and they cannot be updated
-   in place. A failure also read Lean's caches, which can hold what was found in a state they are not keyed by, such as
-   the type of `h 0` from before `delta … at h` gave `h` another type under the same free variable (Lean's `inferType`
-   cache is keyed by the term alone). Lean reads such an entry until it empties its caches, and computes it again
-   afterwards, with which a unification that failed can hold: an entry answers only until then (`meta_cache_resets`,
-   B752). The objects may reach compacted regions: the thread freeing a region releases its entries
-   first, and other threads abandon theirs without touching them once the region generation changes. An entry
-   keeps the heartbeats its failure took, which a check that finds it is charged (`find`): `lean` checks the
-   unification again. A unification does not read binder annotations, and a failure returns no term, so its terms
-   compare without them; a table of values compares them too (`m_binders`), since what it returns was built from the
-   stored terms, and the binder annotations of a term change what elaborating it gives (`exact h` with
-   `h : ∀ {x}, P x` closes `∀ {x}, P x` and not `∀ x, P x`), as Lean's `Expr.equal` compares them. The memo is off unless
+/* Unifications that failed, by everything they read: the terms compare structurally, the numbers exactly, and the
+   metavariable context, local context, local instances, environment and options by address. An entry holds all of them,
+   so their addresses cannot be reused and they cannot be updated in place. A failure also read Lean's caches, which can
+   hold what was found in a state they are not keyed by, such as the type of `h 0` from before `delta … at h` gave `h`
+   another type under the same free variable (Lean's `inferType` cache is keyed by the term alone). Lean reads such an
+   entry until it empties its caches, and computes it again afterwards, with which a unification that failed can hold:
+   an entry answers only until then (`meta_cache_resets`, B752). The objects may reach compacted regions: the thread
+   freeing a region releases its entries first, and other threads abandon theirs without touching them once the region
+   generation changes. An entry keeps the heartbeats its failure took, which a check that finds it is charged (`find`):
+   `lean` checks the unification again. A unification does not read binder annotations, and a failure returns no term,
+   so its terms compare without them; a table of values compares them too (`m_binders`), since what it returns was built
+   from the stored terms, and the binder annotations of a term change what elaborating it gives (`exact h` with `h : ∀
+   {x}, P x` closes `∀ {x}, P x` and not `∀ x, P x`), as Lean's `Expr.equal` compares them. The memo is off unless
    `LEANER_DEFEQ_FAILURE_MEMO=1` turns it on, for measurements (`g_defeq_failure_memo_enabled`, B763): Lean's caches can
    also gain such an entry between a failure and its repeat without being emptied, which no key sees: inside `first`,
    `delta … at h` gives `h` another type and Lean keeps the type of `h 0` it then infers after `first` puts the state
-   back, with which a failure seen before `first` holds. On the 10,000 Mathlib proofs the memo saved nothing
-   measurable. */
+   back, with which a failure seen before `first` holds. On the 10,000 Mathlib proofs the memo saved nothing measurable.
+   */
 static uint64_t meta_cache_resets();
 
 class defeq_failure_memo {
@@ -813,7 +812,7 @@ static void charge_remembered(uint64_t work) {
     lean_turbo_note_memo_charge(before, work);
 }
 
-extern "C" lean_obj_res lean_turbo_note_charge(uint64_t at, uint64_t amount);
+extern "C" lean_obj_res lean_turbo_note_estimate(uint64_t at, uint64_t amount);
 
 /* Charges `work` heartbeats for a question that was answered natively: about what Lean's function takes to answer it.
    It is logged as a recorded charge, and a count past half a limit is noted for it as for one made by
@@ -823,7 +822,7 @@ static void charge_estimate(uint64_t work) {
     if (work == 0) return;
     uint64_t before = get_num_heartbeats();
     add_heartbeats(work);
-    lean_turbo_note_charge(before, work);
+    lean_turbo_note_estimate(before, work);
 }
 
 extern "C" LEAN_EXPORT obj_res lean_turbo_unfoldable_find(b_obj_arg n, b_obj_arg env, uint64_t setting) {
@@ -886,6 +885,7 @@ namespace shared_keys { static void release_all(); }
 namespace instance_walk { static void release_run(); }
 namespace constant_facts { static void release_all(); }
 namespace weak_head { static void release_all(); static void release_run(); }
+static void forget_run_costs();
 
 // The tables hold objects of the run that built them, and of regions that may be unloaded.
 static void release_run_tables() {
@@ -893,6 +893,7 @@ static void release_run_tables() {
     instance_walk::release_run();
     weak_head::release_all();
     constant_facts::release_all();
+    forget_run_costs();
     release_defeq_failure_memo();
     release_shared_terms();
     release_unfoldable_memo();
@@ -973,9 +974,11 @@ struct meta_cache_state {
     // caches were emptied (`MetaM`'s `modifyEnv`, `withFreshCache`, a new `MetaM` run). The failure and rewrite memos
     // answer only under the count they were stored under (B752).
     uint64_t m_resets = 0;
+    uint64_t m_moves = 0;       // see `meta_cache_moves`
 };
 MK_THREAD_LOCAL_GET_DEF(meta_cache_state, get_meta_cache_state);
 static unsigned const meta_cache_kept_maps = 4;
+static unsigned const meta_cache_type_map = 0;     // `inferType`'s
 
 static uint64_t meta_cache_resets() { return get_meta_cache_state().m_resets; }
 
@@ -1030,6 +1033,7 @@ static void meta_map_see(meta_cache_state & s, unsigned i, b_obj_arg map) {
     meta_map_seen & m = s.m_maps[i];
     void * body = lean_ctor_get(map, 0);
     if (m.m_map == map && m.m_body == body) return;
+    if (i == meta_cache_type_map) s.m_moves++;
     meta_map_keep(s, m);
     size_t tag = meta_map_node_empty(map) ? meta_map_empty : meta_map_stale;
     if (i < meta_cache_kept_maps && m.m_map && m.m_tag != meta_map_empty && tag == meta_map_empty) s.m_resets++;
@@ -1046,6 +1050,24 @@ static void meta_map_see(meta_cache_state & s, unsigned i, b_obj_arg map) {
     m.m_body = body;
     m.m_entries = entries;
     m.m_tag = tag;
+}
+
+/* How many times the thread saw the map of `inferType` in Meta's caches, of which `cache` is in use, otherwise than its
+   last write left it: emptied, put back or another run's. What a run has found the types of is then not kept. An empty
+   map counts each time, as one that is emptied again does not show it. */
+static uint64_t meta_cache_moves(b_obj_arg cache) {
+    if (!g_meta_cache_watched.load(std::memory_order_relaxed)) g_meta_cache_watched.store(true);
+    meta_cache_state & s = get_meta_cache_state();
+    meta_map_see(s, meta_cache_type_map, lean_ctor_get(cache, meta_cache_type_map));
+    if (LEAN_UNLIKELY(s.m_maps[meta_cache_type_map].m_tag == meta_map_empty)) s.m_moves++;
+    return s.m_moves;
+}
+
+/* Meta's caches are put back as they were (`savingCache`): what was kept there meanwhile is gone, also where that shows
+   in none of the maps, as a native answer writes nothing to them. */
+extern "C" LEAN_EXPORT obj_res lean_turbo_meta_cache_put_back() {
+    get_meta_cache_state().m_moves++;
+    return lean_box(0);
 }
 
 /* Whether writes to Meta's caches are seen (`g_meta_cache_watched`). */
@@ -1351,6 +1373,7 @@ extern "C" LEAN_EXPORT uint8_t lean_turbo_defeq_failures_release() {
     release_env_aliases();
     release_redeclared_fvars();
     shared_keys::release_run();
+    end_run_costs();
     weak_head::release_run();
     return true;
 }

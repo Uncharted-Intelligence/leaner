@@ -9,18 +9,23 @@ Released under Apache 2.0 license as described in the file LICENSE.
    Whether a term is a proof (`Lean.Meta.isProofQuick`) follows from the type of its head. Lean instantiates that type
    at the head's universes, at each step, to see whether it ends in a proposition, which for most constants does not
    depend on them. For a projection it infers the type of the field, though the structure's declaration tells that a
-   field holds data. And what is known of a function's arguments (`Lean.Meta.FunInfo`) depends on its universes only in
-   which arguments are proofs, for most functions not at all.
+   field holds data. And what is known of a function's arguments (`Lean.Meta.FunInfo`) does for most functions not
+   depend on its universes, so that it is known also while these are metavariables.
 
-   Each thread keeps the answers that hold for all universes. The constants and their names are those of an imported
-   environment, which is never changed and is freed only with its region. */
+   Each thread keeps the answers that hold for all universes, and `FunInfo`s by the universes. The constants and their
+   names are those of an imported environment, which is never changed and is freed only with its region. */
 #include <atomic>
 #include <memory>
+#include <unordered_map>
 #include <vector>
+#include "library/copy_counts.h"
 #include "library/meta_objects.h"
 #include "kernel/declaration.h"
 
 namespace lean {
+// `Level.instantiateParams`
+extern "C" object * lean_level_instantiate_params(obj_arg u, obj_arg ps, obj_arg us);
+
 namespace constant_facts {
 using namespace meta_objects;
 
@@ -32,10 +37,17 @@ enum answer : uint8_t { no = 0, yes = 1, undef = 2, ask = 3, by_type = 4, unkept
 // declarations of a local context; the field `importRealizationCtx?` of `Lean.Environment`.
 enum { mctx_decls = 5, mvar_decl_type = 2, lctx_decls = 0, env_realization_ctx = 5 };
 
-/* What the steps answered here allocate in Lean, on average over Mathlib's proofs: `isProofQuick` of an application of
-   a constant, and of anything else, what inferring a type and testing it takes on top, of an application of a constant
-   and of a structure's field, and a `FunInfo`. */
-enum { work_constant = 14, work_other = 5, work_argument = 46, work_field = 133, work_fun_info = 36 };
+/* What the steps answered here allocate in Lean, on average over Mathlib's proofs, beside the terms that it copies,
+   which are counted (`copy_counts`): `isProofQuick` of an application of a constant, and of anything else; keeping a
+   constant's type at new universes; the type of a term where Lean has kept it, and where it has not, of an application
+   and of a projection, with each field before the projected one; putting in a function, which Lean does itself, with a
+   map of what it has copied, at once and more for each term that is copied; whether a type is a proposition; and a
+   `FunInfo`. */
+enum { work_constant = 1, work_other = 1, work_new_type = 5, work_kept_type = 3, work_application = 8,
+    work_projection = 20, work_field = 2, work_function = 8, work_function_term = 4, work_is_prop = 2,
+    work_fun_info = 36 };
+// What it takes Lean more to copy `n` terms where one of the values that it puts in is a function
+static uint64_t function_work(uint32_t n) { return work_function + static_cast<uint64_t>(work_function_term) * n; }
 
 /* The universes that a constant's type is read at: `m_ls`, which are over those of `m_outer`, or the question's where
    that is `nullptr`. */
@@ -50,6 +62,52 @@ struct universes {
         for (; !is_nil(*ps) && !is_nil(*ls); ps = &tail(*ps), ls = &tail(*ls))
             if (head(*ps) == p) return &head(*ls);
         return nullptr;
+    }
+};
+
+/* The universes of a constant in 4 bits a part: 0 to 3 for `zero`, `succ`, `max` and `imax`, and from 4 on the
+   parameters and the metavariables without a value, numbered as they come. Those of two uses of a constant are written
+   alike where they differ only in which these are, which a `FunInfo` does not read (`canonLevels` in
+   Lean/Meta/FunInfo.lean). */
+class level_code {
+    static constexpr unsigned g_parts = 32, g_first_atom = 4, g_max_atoms = 12;
+    b_obj_arg m_mctx;
+    object * m_atoms[g_max_atoms];
+    unsigned m_num_parts = 0, m_num_atoms = 0;
+    bool put(unsigned part) {
+        if (m_num_parts == g_parts) return false;
+        m_code[m_num_parts / 16] |= static_cast<uint64_t>(part) << (4 * (m_num_parts % 16));
+        m_num_parts++;
+        return true;
+    }
+    bool put_atom(object * n) {
+        unsigned i = 0;
+        while (i < m_num_atoms && !same_name(m_atoms[i], n)) i++;
+        if (i == g_max_atoms) return false;
+        if (i == m_num_atoms) m_atoms[m_num_atoms++] = n;
+        return put(g_first_atom + i);
+    }
+    bool put(level const & l) {
+        switch (l.kind()) {
+        case level_kind::Zero: return put(0u);
+        case level_kind::Succ: return put(1u) && put(succ_of(l));
+        case level_kind::Max: return put(2u) && put(level_lhs(l)) && put(level_rhs(l));
+        case level_kind::IMax: return put(3u) && put(level_lhs(l)) && put(level_rhs(l));
+        case level_kind::Param: return put_atom(param_id(l).raw());
+        case level_kind::MVar: {
+            object * n = mvar_id(l).raw(), * v = find(lean_ctor_get(m_mctx, mctx_level_values), n);
+            return v ? put(TO_REF(level, v)) : put_atom(n);
+        }
+        }
+        lean_unreachable();
+    }
+public:
+    uint64_t m_code[2] = {0, 0};
+    explicit level_code(b_obj_arg mctx) : m_mctx(mctx) {}
+    // Whether `ls` fits.
+    bool put_all(levels const & ls) {
+        for (level const & l : ls) if (!put(l)) return false;
+        return true;
     }
 };
 
@@ -98,11 +156,35 @@ public:
 
 /* The imported constants that a thread has asked about, by number, with what it knows of them. */
 class table {
+public:
+    static constexpr uint32_t none = UINT32_MAX, own = UINT32_MAX - 1;
+    /* What is at the end of a type, as a declaration writes it, and after how many arrows (`none` where there is a
+       `let` among them): an application of the constant `m_constant`, with its number, or of a variable to `m_num_args`
+       arguments. That is `own` where the type itself binds it, and else counted from the type outwards. */
+    struct result {
+        expr const * m_constant = nullptr;
+        uint32_t m_id = none, m_num_arrows = none, m_variable = none, m_num_args = 0;
+    };
+    /* A field of a structure: its type, and how many terms Lean makes to infer that from the constructor's type, where
+       it puts in the parameters and then a projection for each field before this one. */
+    struct field { result m_result; expr const * m_type = nullptr; uint32_t m_size = none; bool m_read = false; };
+private:
     static constexpr size_t g_places = 1 << 13, g_answers = 1 << 13, g_fun_infos = 1 << 12;
     static constexpr unsigned g_shift = 64 - 13;
-    struct constant { object * m_info; uint64_t m_proofs; uint32_t m_num_universes; };
+    struct alignas(64) constant {
+        uint64_t m_last_type = 0, m_last_value = 0;     // the universes it was last asked for (`run_costs::is_new`)
+        uint64_t m_asked = 0, m_result_key = 0;         // see `result_key`
+        object * m_info = nullptr;
+        uint64_t m_proofs = ~uint64_t(0);               // see `place`
+        uint32_t m_result_id = none;                    // the constant that its type ends in (`result`)
+        uint16_t m_num_arrows = no_arrows;              // and after how many arrows
+        uint16_t m_type_size = unread;                  // what Lean copies of its type to put universes in
+        uint32_t m_num_universes = 0;
+        bool m_read = false;                            // whether the result has been read
+    };
+    static constexpr uint16_t no_arrows = UINT16_MAX, unread = UINT16_MAX;
     struct kept { uint64_t m_key; uint32_t m_answer; };
-    struct held { uint64_t m_key = 0; object * m_object = nullptr; };
+    struct held { uint64_t m_key = 0, m_levels[2] = {0, 0}; object * m_object = nullptr; };
     object * m_map;                       // the imported constants: persistent
     uint64_t m_number;                    // no other table of the process has it, before or after
     object * m_realizations = nullptr;    // `Environment.importRealizationCtx?`, which the `FunInfo`s were realized in
@@ -110,6 +192,7 @@ class table {
     std::vector<uint32_t> m_index = std::vector<uint32_t>(1 << 10, none);
     std::vector<kept> m_answers = std::vector<kept>(g_answers, kept{0, unkept});
     std::vector<held> m_fun_infos = std::vector<held>(g_fun_infos);
+    std::unordered_map<uint64_t, field> m_fields;   // by the structure's number and the field's
 
     static size_t slot(uint64_t key) { return (key * 0x9E3779B97F4A7C15ull) >> g_shift; }
     object * name_of(uint32_t id) const { return info(id).get_name().raw(); }
@@ -136,13 +219,15 @@ class table {
         if (!ok || m_constants.size() >= (1 << 20)) return none;
         uint32_t id = static_cast<uint32_t>(m_constants.size());
         uint32_t universes = static_cast<uint32_t>(TO_REF(constant_info, info).get_num_lparams());
-        m_constants.push_back({info, ~uint64_t(0), universes});
+        constant c;
+        c.m_info = info;
+        c.m_num_universes = universes;
+        m_constants.push_back(c);
         m_index[i] = id;
         if (m_constants.size() * 2 > m_index.size()) grow();
         return id;
     }
 public:
-    static constexpr uint32_t none = UINT32_MAX;
     // A constant as a name leads to it, with the answers known of it applied to 0, 1, … 15 arguments, 4 bits each.
     struct place { object * m_name; uint64_t m_proofs; uint32_t m_id; uint32_t m_num_universes; };
 private:
@@ -167,6 +252,92 @@ public:
         return &p;
     }
     constant_info const & info(uint32_t id) const { return TO_REF(constant_info, m_constants[id].m_info); }
+    uint64_t & last_type(uint32_t id) { return m_constants[id].m_last_type; }
+    uint64_t & last_value(uint32_t id) { return m_constants[id].m_last_value; }
+    uint32_t type_size(uint32_t id, copy_counts & copies) {
+        static_assert(copy_counts::g_many < unread, "a count fits");
+        uint16_t & n = m_constants[id].m_type_size;
+        if (LEAN_UNLIKELY(n == unread)) n = static_cast<uint16_t>(copies.at_universes(info(id).get_type()));
+        return n;
+    }
+    // What the type `t` ends in. This calls `find`.
+    result read_result(expr const * t) {
+        result r;
+        uint32_t n = 0, lets = 0;
+        while (true) {
+            if (is_mdata(*t)) t = &mdata_expr(*t);
+            else if (is_pi(*t)) { t = &binding_body(*t); n++; }
+            else if (is_let(*t)) { t = &let_body(*t); lets++; }
+            else break;
+        }
+        for (; is_app(*t); r.m_num_args++) t = &app_fn(*t);
+        place const * p = is_const(*t) ? find(const_name(*t)) : nullptr;
+        if (p) { r.m_constant = t; r.m_id = p->m_id; }
+        if (is_bvar(*t) && bvar_idx(*t).is_small()) {
+            size_t i = bvar_idx(*t).get_small_value();
+            r.m_variable = i < n + lets ? own : static_cast<uint32_t>(std::min<size_t>(i - n - lets, own));
+        }
+        if (lets == 0 && n < no_arrows) r.m_num_arrows = n;
+        return r;
+    }
+    // The number of the constant that the type of the constant `id` is an application of when that is applied to `n`
+    // arguments, or `none`.
+    uint32_t result_of(uint32_t id, size_t n) {
+        constant const & c = read(id);
+        return c.m_num_arrows == n ? c.m_result_id : none;
+    }
+    // The number of the constant that the type of `f`, the constant `id`, ends in, or `none`, and the key of its
+    // universes there (`hash`).
+    uint32_t result_key(uint32_t id, expr const & f, uint64_t & key) {
+        constant & c = read(id);
+        if (c.m_result_id == none) return none;
+        uint64_t asked = hash(f) | uint64_t(1) << 32;
+        if (LEAN_UNLIKELY(c.m_asked != asked)) {
+            uncounted u;
+            expr const & r = *read_result(&info(id).get_type()).m_constant;
+            c.m_result_key = hash(r, info(id).get_lparams(), const_levels(f));
+            c.m_asked = asked;
+        }
+        key = c.m_result_key;
+        return c.m_result_id;
+    }
+    // The hash of the constant `n` with the universes `us`, as the term has it (`Expr.mkData`).
+    static uint64_t hash(name const & n, levels const & us) {
+        uint64_t h = 7;
+        for (level const & l : us) h = lean_uint64_mix_hash(h, lean::hash(l));
+        return static_cast<uint32_t>(lean_uint64_mix_hash(5, lean_uint64_mix_hash(lean_name_hash(n.raw()), h)));
+    }
+    static uint64_t hash(expr const & c) { return lean::hash(c); }
+    // That of the constant `c` with the universes `us` for the parameters `ps`.
+    static uint64_t hash(expr const & c, names const & ps, levels const & us) {
+        return has_param_univ(c) ? hash(const_name(c), at_universes(const_levels(c), ps, us)) : hash(c);
+    }
+    // What tells the value of a constant at its universes from the type (`last_value`, `last_type`).
+    static uint64_t value_key(uint64_t hash) { return hash | uint64_t(1) << 32; }
+    static levels at_universes(levels const & ls, names const & ps, levels const & us) {
+        buffer<level> rs;
+        bool same = true;
+        for (level const & l : ls) {
+            if (has_param(l))
+                rs.push_back(level(lean_level_instantiate_params(hold(l.raw()), hold(ps.raw()), hold(us.raw()))));
+            else rs.push_back(l);
+            same = same && is_eqp(rs.back(), l);
+        }
+        return same ? ls : levels(rs);
+    }
+private:
+    constant & read(uint32_t id) {
+        constant & c = m_constants[id];
+        if (LEAN_UNLIKELY(!c.m_read)) {
+            result r = read_result(&info(id).get_type());
+            c.m_result_id = r.m_id;
+            c.m_num_arrows = static_cast<uint16_t>(std::min<uint32_t>(r.m_num_arrows, no_arrows));
+            c.m_read = true;
+        }
+        return c;
+    }
+public:
+    field & field_of(uint32_t id, uint32_t i) { return m_fields[(static_cast<uint64_t>(id) << 32) | i]; }
     void keep_proof(name const & n, uint32_t id, size_t args, answer a) {
         uint64_t & known = m_constants[id].m_proofs;
         known &= ~(static_cast<uint64_t>(unkept ^ a) << (4 * args));
@@ -186,16 +357,24 @@ public:
     }
     void keep(uint64_t key, uint32_t a) { m_answers[slot(key)] = {key, a}; }
 
-    // What Lean realizes of the arguments of a constant in the imports' environment, wrapped in `some`, or `nullptr`.
-    object * fun_info(uint64_t key) const {
-        held const & h = m_fun_infos[slot(key) & (g_fun_infos - 1)];
-        return h.m_key == key ? h.m_object : nullptr;
+private:
+    held & fun_info_place(uint64_t key, uint64_t const (&ls)[2]) {
+        return m_fun_infos[slot(key ^ (ls[0] * 0xD6E8FEB86659FD93ull) ^ (ls[1] * 0xCA5A826395121157ull)) &
+                           (g_fun_infos - 1)];
     }
-    void keep_fun_info(uint64_t key, b_obj_arg info) {
+public:
+    // What Lean realizes of the arguments of a constant in the imports' environment at the universes that `ls` tells
+    // (`level_code`), wrapped in `some`, or `nullptr`.
+    object * fun_info(uint64_t key, uint64_t const (&ls)[2]) {
+        held const & h = fun_info_place(key, ls);
+        return h.m_key == key && h.m_levels[0] == ls[0] && h.m_levels[1] == ls[1] ? h.m_object : nullptr;
+    }
+    void keep_fun_info(uint64_t key, uint64_t const (&ls)[2], b_obj_arg info) {
         uncounted u;
-        held & h = m_fun_infos[slot(key) & (g_fun_infos - 1)];
+        held & h = fun_info_place(key, ls);
         drop(h.m_object);
         h.m_key = key;
+        h.m_levels[0] = ls[0]; h.m_levels[1] = ls[1];
         h.m_object = lean_alloc_ctor(1, 1, 0);
         lean_ctor_set(h.m_object, 0, copy_for_thread(info));
     }
@@ -216,13 +395,18 @@ public:
 
 /* Answers one question, as the functions of InferType.lean named beside each part do. */
 class reader {
-    enum {
-        field_kind = 1, type_kind = 2, field_type_kind = 3, argument_kind = 4, fun_info_kind = 5, fun_info_at_kind = 6
-    };
-    static constexpr size_t g_max_args = (1 << 12) - 1, g_max_universes = 12;
+    enum { field_kind = 1, argument_kind = 2, fun_info_kind = 3 };
+    static constexpr size_t g_max_args = (1 << 12) - 1;
+    static constexpr uint64_t g_all_levels[2] = {~uint64_t(0), ~uint64_t(0)};       // what `level_code` never writes
     table & m_table;
+    run_costs & m_costs;
     b_obj_arg m_lctx, m_mctx;
+    uint64_t m_config;                              // what `inferType` leaves of the configuration, in its cache's keys
+    bool m_keeps;                                   // whether Lean keeps the types it infers here (`is_kept`)
+    uint64_t m_work = 0;                            // what Lean copies, and keeps in its caches, for the answer
     bool m_read_universes = false;                  // whether an answer took what a universe of the question is
+    bool m_declared = false;                        // whether a type is looked at that a declaration gives
+    expr const * m_spine = nullptr;                 // the question, where its arguments are those of its head
     std::vector<expr const *> & m_binders;          // the types of the binders that are passed, or arguments
 
     // `isAlwaysZero` of `l`, its metavariables replaced by their values.
@@ -264,15 +448,55 @@ class reader {
         lean_unreachable();
     }
 
-    // The type of the constant `c`, and the parameters that stand for its universes there.
-    bool constant_type(expr const & c, expr const *& type, names const *& ps) {
+    // The type of the constant `c`, and the parameters that stand for its universes there; with `noted`, `c` stands in
+    // the question itself.
+    bool constant_type(expr const & c, expr const *& type, names const *& ps, bool noted = false) {
         table::place const * p = m_table.find(const_name(c));
         if (!p || !has_length(const_levels(c), p->m_num_universes)) return false;
         constant_info const & info = m_table.info(p->m_id);
+        if (noted) note_type(p->m_id, hash(c));
         type = &info.get_type();
         ps = &info.get_lparams();
         return true;
     }
+    // Lean makes the type of the constant `id` at the universes that `key` tells.
+    void note_type(uint32_t id, uint64_t key) {
+        if (LEAN_UNLIKELY(m_costs.is_new(m_table.last_type(id), key)))
+            m_work += work_new_type + m_table.type_size(id, m_costs.m_copies);
+    }
+    // Lean looks at the type of `f`, the constant `id`, and at the type of what that ends in.
+    void note_constant(expr const & f, uint32_t id) {
+        note_type(id, hash(f));
+        uint64_t key;
+        uint32_t r = m_table.result_key(id, f, key);
+        if (r != table::none) note_type(r, key);
+    }
+    // Lean infers the type of `e`: whether it has kept it, as it does where no metavariable is in `e` or the type.
+    bool is_kept(expr const & e) { return m_keeps && !has_mvar(e) && !m_costs.first(m_config, e); }
+    // Lean puts the `n` last arguments of `e` in for the variables of the type `t` of a function. Where one of them is
+    // written as a function, it does so more slowly, and reduces what applies it, copying the function's body.
+    void note_codomain(expr const * t, expr const & e, size_t n) {
+        if (!t || !(t = codomain(t, n))) return;
+        uint32_t c = m_costs.m_copies.at_values(*t, n);
+        if (c == 0) return;
+        bool functions = false;
+        expr const * f = &e;
+        for (size_t i = 0; i < n; i++, f = &app_fn(*f)) {
+            f = skip_mdata(f);
+            expr const & a = *skip_mdata(&app_arg(*f));
+            if (!is_lambda(a)) continue;
+            functions = true;
+            m_work += reduced(a, m_costs.m_copies.applied(*t, i));
+        }
+        m_work += c + (functions ? function_work(c) : 0);
+    }
+    static expr const * codomain(expr const * t, size_t n) {
+        for (; n > 0 && is_pi(*t); n--) t = &binding_body(*t);
+        return n == 0 ? t : nullptr;
+    }
+    // What Lean copies of the function `f` as it reduces `n` applications of it.
+    uint64_t reduced(expr const & f, uint64_t n) { return n == 0 ? 0 : n * m_costs.m_copies.at_arguments(f); }
+    static expr const * skip_mdata(expr const * t) { while (is_mdata(*t)) t = &mdata_expr(*t); return t; }
     expr const * fvar_type(expr const & e) {
         object * d = meta_objects::find(lean_ctor_get(m_lctx, lctx_decls), fvar_name(e).raw());
         return d ? &decl_type(d) : nullptr;
@@ -304,7 +528,7 @@ class reader {
         switch (f.kind()) {
         case expr_kind::Const: {
             names const * ps;
-            if (!constant_type(f, t, ps)) return ask;
+            if (!constant_type(f, t, ps, us == nullptr && !m_declared)) return ask;
             universes at{*ps, const_levels(f), us};
             return arrow_prop(t, n, &at);
         }
@@ -377,16 +601,17 @@ class reader {
         case expr_kind::Const: {
             table::place const * p = m_table.find(const_name(f));
             if (!p || !has_length(const_levels(f), p->m_num_universes)) return ask;
-            if (LEAN_LIKELY(n < 16)) {
-                answer a = static_cast<answer>((p->m_proofs >> (4 * n)) & 15);
-                if (LEAN_LIKELY(a != unkept)) return a;
-            }
             uint32_t id = p->m_id;
-            constant_info const & info = m_table.info(id);
-            universes us{info.get_lparams(), const_levels(f)};
-            m_read_universes = false;
-            answer a = arrow_proposition(&info.get_type(), n, &us);
-            if (n < 16 && !m_read_universes && a != ask) m_table.keep_proof(const_name(f), id, n, a);
+            answer a = n < 16 ? static_cast<answer>((p->m_proofs >> (4 * n)) & 15) : unkept;
+            if (LEAN_UNLIKELY(a == unkept)) {
+                constant_info const & info = m_table.info(id);
+                universes us{info.get_lparams(), const_levels(f)};
+                m_read_universes = false;
+                a = arrow_proposition(&info.get_type(), n, &us);
+                if (a == ask) return ask;
+                if (n < 16 && !m_read_universes) m_table.keep_proof(const_name(f), id, n, a);
+            }
+            note_constant(f, id);
             return a;
         }
         case expr_kind::FVar: t = fvar_type(f); break;
@@ -414,7 +639,14 @@ class reader {
         if (!at_app()) return undef;
         f = &app_arg(*f);
         for (; args > 0 && is_lambda(*f); args--) f = &binding_body(*f);
-        return (args > 0 ? prop_quick_app(f, args, nullptr) : prop_quick(f, nullptr)) == no ? by_type : undef;
+        uint64_t work = m_work;
+        if ((args > 0 ? prop_quick_app(f, args, nullptr) : prop_quick(f, nullptr)) != no) {
+            m_work = work;
+            return undef;
+        }
+        m_work += work_is_prop + work_kept_type;
+        if (!is_kept(e)) { m_work += work_application; note_codomain(&m_table.info(id).get_type(), e, n); }
+        return by_type;
     }
     /* The argument that something of the type `t` has as its type when applied to `n` arguments: its place, and in the
        lower half the number of arguments that it is applied to there. */
@@ -436,14 +668,213 @@ class reader {
     answer field_head(expr const & p, size_t n) {
         table::place const * s = m_table.find(proj_sname(p));
         nat const & i = proj_idx(p);
-        if (!s || !i.is_small() || i.get_small_value() > g_max_args || n > g_max_args) return undef;
+        if (!m_spine || !s || !i.is_small() || i.get_small_value() > g_max_args || n > g_max_args) return undef;
         uint32_t id = s->m_id, a;
         uint64_t key = table::key(field_kind, id, i.get_small_value(), n);
+        table::field const & f = field_of(id, i.get_small_value());
         if (!m_table.known(key, a)) {
-            expr const * t = field_type(id, i.get_small_value());
+            // A type that ends in a variable of its own is inferred in turn.
+            expr const * t = f.m_result.m_variable == table::own ? nullptr : field_type(id, i.get_small_value());
             m_table.keep(key, a = t && holds_data(t, n) ? no : undef);
         }
-        return a == no && is_declared_as(&proj_expr(p), id) ? by_type : undef;
+        if (a != no || !is_declared_as(&proj_expr(p), id)) return undef;
+        uncounted u;
+        // The type may end in a field before this one, whose type Lean then infers, with that of the arrows that are
+        // left, or in a parameter, of which Lean has to see that it is data.
+        uint32_t other = table::none, k = f.m_result.m_variable;
+        if (k < i.get_small_value()) {
+            if (f.m_result.m_num_arrows != n) return undef;
+            other = i.get_small_value() - 1 - k;
+        } else if (k != table::none && !is_data(variable_of(&p, k), f.m_result.m_num_args)) return undef;
+        bool counted = true;
+        if (n > 0) { m_work += work_kept_type; counted = !is_kept(*m_spine); }
+        levels ls = note_projection(p, id, i.get_small_value(), counted);
+        if (n > 0 && counted) { m_work += work_application; note_field_codomain(p, id, f.m_type, *m_spine, n); }
+        m_work += work_is_prop;
+        if (other != table::none) {
+            m_work += work_kept_type;
+            if (!m_keeps || has_mvar(p) || m_costs.first(hash(other, m_config), proj_expr(p))) {
+                m_work += projection_work(proj_expr(p), id, other);
+                if (f.m_result.m_num_args > 0) m_work += work_application;
+            }
+        }
+        if (f.m_result.m_constant)
+            note_type(f.m_result.m_id, table::hash(*f.m_result.m_constant, m_table.info(id).get_lparams(), ls));
+        return by_type;
+    }
+    /* A term of the question or, where `m_of` is given, a part of the type that the head of `m_of` is declared with,
+       after as many arrows as `m_of` has arguments, which stand for their variables. No term: not known. */
+    struct value { expr const * m_term = nullptr, * m_of = nullptr; };
+    // The head of `t`, with the number of its arguments added to `n`, and the argument of `t` that `skip` others
+    // follow.
+    static expr const * head_of(expr const * t, size_t & n) {
+        for (; is_app(*t) || is_mdata(*t); t = is_app(*t) ? &app_fn(*t) : &mdata_expr(*t)) n += is_app(*t);
+        return t;
+    }
+    static expr const * nth_last(expr const * t, size_t skip) {
+        for (t = skip_mdata(t); skip > 0; skip--) t = skip_mdata(&app_fn(*t));
+        return skip_mdata(&app_arg(*t));
+    }
+    // The argument `k` of the type of `e`, which is an application of a structure (`is_declared_as`).
+    value type_argument(expr const * e, size_t k) {
+        size_t n = 0;
+        expr const * f = head_of(e, n), * t;
+        if (is_const(*f)) t = &m_table.info(m_table.find(const_name(*f))->m_id).get_type();
+        else if (is_proj(*f)) t = field_of(m_table.find(proj_sname(*f))->m_id, proj_idx(*f).get_small_value()).m_type;
+        else t = mvar_type(*f);
+        while (is_pi(*t) || is_mdata(*t)) t = is_pi(*t) ? &binding_body(*t) : &mdata_expr(*t);
+        n = 0;
+        head_of(t, n);
+        if (k >= n) return value();
+        t = nth_last(t, n - 1 - k);
+        return is_bvar(*t) ? variable_of(e, bvar_place(*t)) : value{t, e};
+    }
+    // What stands for the variable `i` in the type of `e` as the head of `e` is declared.
+    value variable_of(expr const * e, size_t i) {
+        size_t n = 0;
+        expr const * f = head_of(e, n);
+        if (i < n) return value{nth_last(e, i)};
+        if (!is_proj(*f)) return value();
+        size_t field = proj_idx(*f).get_small_value();
+        if ((i -= n) < field) return value();
+        size_t num_params = m_table.info(m_table.find(proj_sname(*f))->m_id).to_inductive_val().get_nparams();
+        return type_argument(&proj_expr(*f), num_params - 1 - (i - field));
+    }
+    // Whether `isPropQuick` says of the type `v`, applied to `n` arguments, that it is no proposition.
+    bool is_data(value v, size_t n) {
+        uint64_t before = m_work;
+        while (v.m_term) {
+            expr const * t = v.m_term;
+            size_t below = 0;
+            for (; n > 0 && is_lambda(*t); n--, below++) t = &binding_body(*t);
+            if (v.m_of) {
+                for (; n == 0 && (is_pi(*t) || is_mdata(*t)); t = is_pi(*t) ? &binding_body(*t) : &mdata_expr(*t))
+                    below += is_pi(*t);
+                expr const * h = head_of(t, n);
+                if (is_bvar(*h)) {
+                    size_t i = bvar_place(*h);
+                    if (i < below) break;
+                    v = variable_of(v.m_of, i - below);
+                    continue;
+                }
+                t = h;
+            }
+            m_declared = v.m_of != nullptr;
+            answer a = n > 0 ? prop_quick_app(t, n, nullptr) : prop_quick(t, nullptr);
+            m_declared = false;
+            if (a != no) break;
+            return true;
+        }
+        m_work = before;
+        return false;
+    }
+    table::field const & field_of(uint32_t id, uint32_t i) {
+        table::field & f = m_table.field_of(id, i);
+        if (LEAN_UNLIKELY(!f.m_read)) {
+            f.m_type = field_type(id, i);
+            if (f.m_type) f.m_result = m_table.read_result(f.m_type);
+            f.m_read = true;
+        }
+        return f;
+    }
+    // `table::field::m_size` of the field `i` of the structure `id`.
+    uint32_t field_size(uint32_t id, uint32_t i) {
+        if (LEAN_LIKELY(m_table.field_of(id, i).m_size != table::none)) return m_table.field_of(id, i).m_size;
+        inductive_val const & s = m_table.info(id).to_inductive_val();
+        unsigned num_params = s.get_nparams();
+        expr const * t = fields(id);
+        uint32_t size = 0;
+        for (uint32_t j = 0;; j++, t = &binding_body(*t)) {
+            uint32_t & known = m_table.field_of(id, j).m_size;
+            if (known == table::none)
+                known = size + (j == 0 ? m_costs.m_copies.at_values(*t, num_params) :
+                                work_field + m_costs.m_copies.at_values(*t, 1));
+            size = known;
+            if (j == i) return size;
+        }
+    }
+    // Lean infers the type of the projection `p`, to the field `i` of the structure `id`, where `counted`, and that of
+    // what is projected. The structure's universes there.
+    levels note_projection(expr const & p, uint32_t id, uint32_t i, bool counted) {
+        if (counted) { m_work += work_kept_type; counted = !is_kept(p); }
+        levels ls = note_type_of(proj_expr(p), counted);
+        if (counted) {
+            name const & c = head(m_table.info(id).to_inductive_val().get_cnstrs());
+            note_type(m_table.find(c)->m_id, table::hash(c, ls));
+            m_work += projection_work(proj_expr(p), id, i);
+        }
+        return ls;
+    }
+    // What Lean copies, and makes, to infer the type of the field `i` of `e`, a structure `id`: it puts the parameters
+    // into the types of all fields, and then each field before this one into those that follow. Where a parameter is
+    // written as a function, it does the first more slowly, and copies the function's body wherever it is applied.
+    uint64_t projection_work(expr const & e, uint32_t id, uint32_t i) {
+        uint64_t work = work_projection + field_size(id, i);
+        uint32_t c = field_size(id, 0);
+        if (c == 0) return work;
+        bool functions = false;
+        for_functions(e, id, [&](expr const & a, size_t k) {
+            functions = true;
+            expr const * t = fields(id);
+            uint64_t n = m_costs.m_copies.applied(*t, k);
+            for (uint32_t j = 0; j < i; j++) { t = &binding_body(*t); n += m_costs.m_copies.applied(*t, k + j + 1, 1); }
+            work += reduced(a, n);
+        });
+        return functions ? work + function_work(c) : work;
+    }
+    // The parameters of the type of `e`, a structure `id`, that are written as functions: `k(f, i)` for each, the
+    // variable `i` in the types of the fields.
+    template<typename K> void for_functions(expr const & e, uint32_t id, K const & k) {
+        size_t n = m_table.info(id).to_inductive_val().get_nparams();
+        for (size_t i = 0; i < n; i++) {
+            value v = type_argument(&e, n - 1 - i);
+            if (v.m_term && is_lambda(*v.m_term)) k(*v.m_term, i);
+        }
+    }
+    // The type of the constructor of the structure `id` after its parameters.
+    expr const * fields(uint32_t id) {
+        inductive_val const & s = m_table.info(id).to_inductive_val();
+        return codomain(&m_table.info(m_table.find(head(s.get_cnstrs()))->m_id).get_type(), s.get_nparams());
+    }
+    // Lean puts the `n` last arguments of `e` in for variables of the type `t` of the field at its head, the projection
+    // `p` from a structure `id`.
+    void note_field_codomain(expr const & p, uint32_t id, expr const * t, expr const & e, size_t n) {
+        note_codomain(t, e, n);
+        size_t before = proj_idx(p).get_small_value();
+        if ((t = codomain(t, n))) for_functions(proj_expr(p), id, [&](expr const & a, size_t i) {
+            m_work += reduced(a, m_costs.m_copies.applied(*t, n + before + i, n));
+        });
+    }
+    // The universes of the structure that the type of `e` is an application of, as `is_declared_as` has seen, which
+    // Lean infers where `counted`.
+    levels note_type_of(expr const & e, bool counted) {
+        expr const * f = &e;
+        size_t n = 0;
+        for (; is_app(*f) || is_mdata(*f); f = is_app(*f) ? &app_fn(*f) : &mdata_expr(*f)) n += is_app(*f);
+        // Of a projection alone, `note_projection` asks whether its type is kept.
+        if (counted && (n > 0 || !is_proj(*f))) { m_work += work_kept_type; counted = !is_kept(e); }
+        if (counted && n > 0) m_work += work_application;
+        switch (f->kind()) {
+        case expr_kind::Const: {
+            uint32_t id = m_table.find(const_name(*f))->m_id;
+            constant_info const & info = m_table.info(id);
+            if (counted) { note_type(id, hash(*f)); note_codomain(&info.get_type(), e, n); }
+            expr const & s = *m_table.read_result(&info.get_type()).m_constant;
+            return table::at_universes(const_levels(s), info.get_lparams(), const_levels(*f));
+        }
+        case expr_kind::Proj: {
+            uint32_t id = m_table.find(proj_sname(*f))->m_id, i = proj_idx(*f).get_small_value();
+            levels ls = note_projection(*f, id, i, counted);
+            table::field const & r = field_of(id, i);
+            if (counted && n > 0) note_field_codomain(*f, id, r.m_type, e, n);
+            return table::at_universes(const_levels(*r.m_result.m_constant), m_table.info(id).get_lparams(), ls);
+        }
+        default: {
+            expr const * t = mvar_type(*f);
+            if (counted) note_codomain(t, e, n);
+            return const_levels(*m_table.read_result(t).m_constant);
+        }
+        }
     }
     // The type of the field `i` of the structure `id` in its constructor, whose parameters and fields before it are
     // left in `m_binders`, or `nullptr`.
@@ -526,18 +957,6 @@ class reader {
         lean_unreachable();
     }
 
-    // The constant that the type `t`, applied to `n` arguments, is written as an application of, or `none`.
-    uint32_t written_as(expr const * t, size_t n) {
-        while (true) {
-            if (is_mdata(*t)) t = &mdata_expr(*t);
-            else if (n > 0 && is_pi(*t)) { t = &binding_body(*t); n--; }
-            else break;
-        }
-        if (n > 0) return table::none;
-        while (is_app(*t)) t = &app_fn(*t);
-        table::place const * p = is_const(*t) ? m_table.find(const_name(*t)) : nullptr;
-        return p ? p->m_id : table::none;
-    }
     /* Whether the head of `e` is declared with a type that is written as an application of the structure `s`, and so on
        for what that projects: then Lean infers the type of `e`, and that of its fields. */
     bool is_declared_as(expr const * e, uint32_t s) {
@@ -545,31 +964,28 @@ class reader {
             size_t n = 0;
             for (; is_app(*e) || is_mdata(*e); e = is_app(*e) ? (n++, &app_fn(*e)) : &mdata_expr(*e)) {}
             if (n > g_max_args) return false;
-            uint32_t r;
             switch (e->kind()) {
             case expr_kind::Const: {
                 table::place const * p = m_table.find(const_name(*e));
-                if (!p || !has_length(const_levels(*e), p->m_num_universes)) return false;
-                uint32_t id = p->m_id;
-                uint64_t key = table::key(type_kind, id, n, 0);
-                if (!m_table.known(key, r)) m_table.keep(key, r = written_as(&m_table.info(id).get_type(), n));
-                return r == s;
+                return p && has_length(const_levels(*e), p->m_num_universes) && m_table.result_of(p->m_id, n) == s;
             }
-            case expr_kind::FVar: case expr_kind::MVar: {
-                expr const * t = is_fvar(*e) ? fvar_type(*e) : mvar_type(*e);
-                return t && written_as(t, n) == s;
+            // Lean keeps the type of what is projected from a variable, and finds it again where a tactic has declared
+            // the variable anew. So it is to infer it.
+            case expr_kind::FVar: return false;
+            case expr_kind::MVar: {
+                expr const * t = mvar_type(*e);
+                if (!t) return false;
+                if (has_mvar(*t)) m_keeps = false;
+                table::result r = m_table.read_result(t);
+                return r.m_id == s && r.m_num_arrows == n;
             }
             case expr_kind::Proj: {
                 table::place const * p = m_table.find(proj_sname(*e));
                 nat const & i = proj_idx(*e);
                 if (!p || !i.is_small() || i.get_small_value() > g_max_args) return false;
                 uint32_t id = p->m_id;
-                uint64_t key = table::key(field_type_kind, id, i.get_small_value(), n);
-                if (!m_table.known(key, r)) {
-                    expr const * t = field_type(id, i.get_small_value());
-                    m_table.keep(key, r = t ? written_as(t, n) : table::none);
-                }
-                if (r != s) return false;
+                table::field const & f = field_of(id, i.get_small_value());
+                if (f.m_result.m_id != s || f.m_result.m_num_arrows != n) return false;
                 s = id;
                 e = &proj_expr(*e);
                 break;
@@ -579,17 +995,39 @@ class reader {
         }
     }
 
-    /* Which of the universes of `fn` are zero, where it has `num` and few: a `FunInfo` depends on them only so, through
-       which arguments are proofs. */
-    bool zeros(expr const & fn, uint32_t num, size_t & r) {
-        if (num > g_max_universes || !has_length(const_levels(fn), num)) return false;
-        r = 0;
-        size_t i = 0;
-        for (level const & l : const_levels(fn)) {
-            if (always_zero(l, nullptr)) r |= size_t(1) << i;
-            i++;
+    /* Whether the type `t` ends in a sort, a variable or an inductive type applied to something, after its arrows: but
+       for the annotations of a class's output parameters, Lean reduces nothing to see what it is. */
+    bool is_plain(expr const * t) {
+        while (true) {
+            if (is_mdata(*t)) t = &mdata_expr(*t);
+            else if (is_pi(*t)) t = &binding_body(*t);
+            else if (is_out_param(*t) || is_semi_out_param(*t)) t = &app_arg(*t);
+            else break;
         }
-        return true;
+        while (is_app(*t)) t = &app_fn(*t);
+        if (!is_const(*t)) return is_sort(*t) || is_bvar(*t);
+        table::place const * p = m_table.find(const_name(*t));
+        return p && m_table.info(p->m_id).is_inductive();
+    }
+    static bool is_semi_out_param(expr const & t) {
+        return is_app(t) && is_const(app_fn(t)) && const_name(app_fn(t)) == *g_semi_out_param;
+    }
+    /* Whether the `FunInfo` of something of the type `t`, which has `num` arguments where `asked` were asked about, is
+       the same at all universes. Lean reads these to tell which arguments are proofs, and wherever it reduces a
+       recursor of an inductive proposition or of a structure (`toCtorWhenK`, `toCtorWhenStructure`): so only where each
+       argument is a proof at all or at none, and there is nothing to reduce. */
+    bool same_for_all(expr const * t, size_t num, size_t asked) {
+        m_binders.clear();
+        for (size_t i = 0; i < num; i++) {
+            while (is_mdata(*t)) t = &mdata_expr(*t);
+            if (!is_pi(*t) || !is_plain(&binding_domain(*t))) return false;
+            size_t depth = m_binders.size();
+            if (prop_for_all(&binding_domain(*t)) == undef) return false;
+            m_binders.resize(depth);
+            m_binders.push_back(&binding_domain(*t));
+            t = &binding_body(*t);
+        }
+        return num == asked || is_plain(t);
     }
     static size_t num_args(b_obj_arg nargs) {
         if (lean_is_scalar(nargs)) return g_max_args;
@@ -598,87 +1036,80 @@ class reader {
     }
 
 public:
-    static name * g_out_param;
-    reader(table & t, b_obj_arg lctx, b_obj_arg mctx, std::vector<expr const *> & binders) :
-        m_table(t), m_lctx(lctx), m_mctx(mctx), m_binders(binders) {}
+    static name * g_out_param, * g_semi_out_param;
+    reader(table & t, run_costs & costs, b_obj_arg lctx, b_obj_arg mctx, std::vector<expr const *> & binders,
+        uint64_t config = 0) :
+        m_table(t), m_costs(costs), m_lctx(lctx), m_mctx(mctx), m_config(inferring(config)), m_keeps(config >> 63 == 0),
+        m_binders(binders) {}
+    // `withInferTypeConfig`: at least default transparency (0 is `all`), and all that it reduces anyway
+    static uint64_t inferring(uint64_t config) { return (config & 0xC10FF8) | ((config & 7) == 0 ? 2 : 1); }
 
     /* What is kept of the arguments of the constant `fn` (`FunInfo`), where its first `nargs?` are asked about. With
        `fixed`, only what holds whatever its universe metavariables are assigned: Lean keeps in the run what it finds
        first, so another answer is only for a function that the run has not asked about. */
     object * fun_info(expr const & fn, b_obj_arg nargs, bool fixed) {
         table::place const * p = is_const(fn) ? m_table.find(const_name(fn)) : nullptr;
-        size_t n = num_args(nargs), z;
-        if (!p || n > g_max_args) return nullptr;
-        if (fixed && has_length(const_levels(fn), p->m_num_universes))
-            if (object * r = m_table.fun_info(table::key(fun_info_kind, p->m_id, n, 0))) return r;
+        size_t n = num_args(nargs);
+        if (!p || n > g_max_args || !has_length(const_levels(fn), p->m_num_universes)) return nullptr;
+        uint64_t key = table::key(fun_info_kind, p->m_id, n, 0);
+        if (fixed) if (object * r = m_table.fun_info(key, g_all_levels)) return r;
         if (fixed && has_univ_mvar(fn)) return nullptr;
-        if (!zeros(fn, p->m_num_universes, z)) return nullptr;
-        return m_table.fun_info(table::key(fun_info_at_kind, p->m_id, n, z));
+        level_code ls(m_mctx);
+        return ls.put_all(const_levels(fn)) ? m_table.fun_info(key, ls.m_code) : nullptr;
     }
     void keep_fun_info(expr const & fn, b_obj_arg nargs, b_obj_arg info) {
         table::place const * p = is_const(fn) ? m_table.find(const_name(fn)) : nullptr;
-        size_t n = num_args(nargs), z;
-        if (!p || n > g_max_args || !zeros(fn, p->m_num_universes, z)) return;
+        size_t n = num_args(nargs);
+        if (!p || n > g_max_args || !has_length(const_levels(fn), p->m_num_universes)) return;
         uint32_t id = p->m_id;
-        bool same = same_for_all(&m_table.info(id).get_type(), lean_array_size(lean_ctor_get(info, 0)));
-        uint64_t key = same ? table::key(fun_info_kind, id, n, 0) : table::key(fun_info_at_kind, id, n, z);
-        m_table.keep_fun_info(key, info);
-    }
-    // Whether each of the first `n` arguments of something of the type `t` is a proof at all universes or at none.
-    bool same_for_all(expr const * t, size_t n) {
-        m_binders.clear();
-        for (; n > 0; n--) {
-            while (is_mdata(*t)) t = &mdata_expr(*t);
-            if (!is_pi(*t)) return false;
-            size_t depth = m_binders.size();
-            if (prop_for_all(&binding_domain(*t)) == undef) return false;
-            m_binders.resize(depth);
-            m_binders.push_back(&binding_domain(*t));
-            t = &binding_body(*t);
-        }
-        return true;
+        uint64_t key = table::key(fun_info_kind, id, n, 0);
+        level_code ls(m_mctx);
+        if (same_for_all(&m_table.info(id).get_type(), lean_array_size(lean_ctor_get(info, 0)), n))
+            m_table.keep_fun_info(key, g_all_levels, info);
+        else if (ls.put_all(const_levels(fn))) m_table.keep_fun_info(key, ls.m_code, info);
     }
 
-    // `isProofQuick`, and `isProofQuickApp` below an application. `work`: what it takes in Lean.
-    answer proof(expr const & e0, uint64_t & work) {
+    // What the answer takes in Lean.
+    uint64_t work() const { return m_work; }
+    // `isProofQuick`, and `isProofQuickApp` below an application.
+    answer proof(expr const & e0) {
         expr const * e = &e0;
         size_t n = 0;
-        bool below_app = false, spine = true;       // whether the arguments passed are those of the head
-        work = work_other;
+        bool below_app = false;
+        m_spine = e;
         while (true) {
             switch (e->kind()) {
             case expr_kind::App: below_app = true; e = &app_fn(*e); n++; break;
             case expr_kind::MData: e = &mdata_expr(*e); break;
-            case expr_kind::Let: e = &let_body(*e); spine = false; break;
+            case expr_kind::Let: e = &let_body(*e); m_spine = nullptr; break;
             case expr_kind::Lambda:
                 e = &binding_body(*e);
-                spine = false;
+                m_spine = nullptr;
                 if (below_app) { if (n == 0) below_app = false; else n--; }
                 break;
-            case expr_kind::Lit: case expr_kind::Sort: case expr_kind::Pi: return below_app ? undef : no;
+            case expr_kind::Lit: case expr_kind::Sort: case expr_kind::Pi:
+                m_work += work_other;
+                return below_app ? undef : no;
             case expr_kind::Const: {
-                work = work_constant;
+                m_work += work_constant;
                 answer a = proof_head(*e, n);
-                if (a == undef && n > 0 && spine && (a = proof_by_argument(e0, *e, n)) == by_type)
-                    work += work_argument;
-                return a;
+                return a == undef && n > 0 && m_spine ? proof_by_argument(*m_spine, *e, n) : a;
             }
-            default: {
-                answer a = proof_head(*e, n);
-                if (a == by_type) work = work_field + work_other;
-                return a;
-            }
+            default: m_work += work_other; return proof_head(*e, n);
             }
         }
     }
 };
 name * reader::g_out_param = nullptr;
+name * reader::g_semi_out_param = nullptr;
 
 static bool g_enabled = true;
 
 static void initialize() {
     reader::g_out_param = new name("outParam");
+    reader::g_semi_out_param = new name("semiOutParam");
     mark_persistent(reader::g_out_param->raw());
+    mark_persistent(reader::g_semi_out_param->raw());
     g_enabled = !std::getenv("LEANER_DISABLE_CONSTANT_FACTS");
 }
 
@@ -696,6 +1127,7 @@ class tables {
     }
 public:
     std::vector<expr const *> m_binders;
+    run_costs & m_costs = get_run_costs();
     ~tables() { release(); }
     void release() { clear(compacted_region_generation() == m_generation); }
     // The table of the constants that `env` imports, where it sees private ones, or `nullptr`. It stands until the next
@@ -714,23 +1146,47 @@ public:
         m_tables.push_back(m_last = new table(map));
         return m_last;
     }
+    // In the run with the state `core`, Lean makes the type of the constant `n`, or its value, at the universes `us`,
+    // which it keeps instead of what it made at others.
+    void note_instance(b_obj_arg core, name const & n, levels const & us, bool value) {
+        if (!m_last || !m_costs.is_run(core) || m_generation != compacted_region_generation()) return;
+        table::place const * p = m_last->find(n);
+        if (!p) return;
+        uint64_t key = table::hash(n, us);
+        if (value) m_costs.note_made(m_last->last_value(p->m_id), table::value_key(key));
+        else m_costs.note_made(m_last->last_type(p->m_id), key);
+    }
 };
 MK_THREAD_LOCAL_GET_DEF(tables, get_tables);
 static void release_all() { if (get_tables_tlocal) get_tables().release(); }
 }
 
 /* `Lean.Meta.isProofQuick e`: 0, 1 or 2 for `LBool`'s `false`, `true` and `undef`, 4 for `undef` where Lean then infers
-   the type of `e` and finds that it is no proof, and 3 where Lean is to answer. */
-extern "C" LEAN_EXPORT uint8_t lean_turbo_is_proof(b_obj_arg e, b_obj_arg env, b_obj_arg lctx, b_obj_arg mctx) {
+   the type of `e` and finds that it is no proof, and 3 where Lean is to answer. `config` is the configuration's key,
+   with its highest bit set where `inferType` keeps nothing (`cacheInferType`), `s` and `cs` are the references that
+   hold the states of `MetaM` and `CoreM`. */
+extern "C" LEAN_EXPORT uint8_t lean_turbo_is_proof(b_obj_arg e, uint64_t config, b_obj_arg lctx, b_obj_arg s,
+                                                   b_obj_arg cs) {
     using namespace constant_facts;
-    if (LEAN_UNLIKELY(!g_enabled)) return ask;
+    // Lean reads these states through references of the thread, which nothing changes meanwhile.
+    if (LEAN_UNLIKELY(!g_enabled || !lean_is_st(s) || !lean_is_st(cs))) return ask;
     tables & all = get_tables();
-    table * t = all.of(env);
+    all.m_costs.begin(cs, s);
+    table * t = all.of(lean_ctor_get(lean_to_ref(cs)->m_value, core_env));
     if (!t) return ask;
-    uint64_t work;
-    answer a = reader(*t, lctx, mctx, all.m_binders).proof(TO_REF(expr, e), work);
-    if (a != ask) charge_estimate(work);
+    reader r(*t, all.m_costs, lctx, lean_ctor_get(lean_to_ref(s)->m_value, meta_mctx), all.m_binders, config);
+    answer a = r.proof(TO_REF(expr, e));
+    // A count of copies ends at `g_many`: where one has, Lean counts more than would be charged here.
+    if (LEAN_UNLIKELY(r.work() >= copy_counts::g_many)) a = ask;
+    if (a == ask) all.m_costs.take_back(); else charge_estimate(r.work());
     return a;
+}
+
+// `Lean.Core.noteInstance`
+extern "C" LEAN_EXPORT obj_res lean_turbo_note_instance(b_obj_arg s, b_obj_arg n, b_obj_arg us, uint8_t value) {
+    using namespace constant_facts;
+    if (get_tables_tlocal) get_tables().note_instance(s, TO_REF(name, n), TO_REF(levels, us), value);
+    return lean_box(0);
 }
 
 /* What is known of the arguments of the imported constant `fn` (`Lean.Meta.FunInfo`), where its first `nargs?` are
@@ -743,7 +1199,7 @@ extern "C" LEAN_EXPORT obj_res lean_turbo_fun_info_find(b_obj_arg fn, b_obj_arg 
     tables & all = get_tables();
     table * t = all.of(env);
     if (!t || !t->same_realizations(env)) return lean_box(0);
-    object * r = reader(*t, nullptr, mctx, all.m_binders).fun_info(TO_REF(expr, fn), nargs, fixed);
+    object * r = reader(*t, all.m_costs, nullptr, mctx, all.m_binders).fun_info(TO_REF(expr, fn), nargs, fixed);
     if (!r) return lean_box(0);
     if (fixed) charge_estimate(work_fun_info);
     return hold(r);
@@ -756,7 +1212,7 @@ extern "C" LEAN_EXPORT obj_res lean_turbo_fun_info_keep(b_obj_arg fn, b_obj_arg 
     tables & all = get_tables();
     table * t = all.of(env);
     if (t && t->same_realizations(env))
-        reader(*t, nullptr, mctx, all.m_binders).keep_fun_info(TO_REF(expr, fn), nargs, info);
+        reader(*t, all.m_costs, nullptr, mctx, all.m_binders).keep_fun_info(TO_REF(expr, fn), nargs, info);
     return lean_box(0);
 }
 }

@@ -274,13 +274,14 @@ against 6,227 thousand), and with `set_option maxHeartbeats` between the two
 counts, Leaner's `lean` and the pool accept three that Lean's rejects for its
 heartbeats. Every such judgment holds too.
 With shared instances, a candidate is also charged for work it takes from
-elsewhere, and an estimate for the terms that native code reduces, which can be
+elsewhere, and an estimate for what native code answers, which can be
 more or less than doing it would cost; one whose count
 overflows a limit only through such charges, or passes half its `maxHeartbeats`
 while they stand, is elaborated again doing the work, and that elaboration
 decides ([performance](performance.md#repeated-work)); a typeclass search's own
 limit is watched so only when it is set away from its default, and at its
-default can be met later than in `lean` with such charges.
+default for those estimates alone, so that there it can be met later than in
+`lean` with shared answers.
 
 The engine writes exactly one verdict per request, also when a candidate
 crashes or hangs the worker that checks it: that request fails, and a spare takes

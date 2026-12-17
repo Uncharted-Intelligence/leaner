@@ -1,5 +1,5 @@
 diff --git a/src/Lean/Meta/Basic.lean b/src/Lean/Meta/Basic.lean
-index b974385..5a2665f 100644
+index b974385..d46c657 100644
 --- a/src/Lean/Meta/Basic.lean
 +++ b/src/Lean/Meta/Basic.lean
 @@ -2,6 +2,7 @@
@@ -10,7 +10,19 @@ index b974385..5a2665f 100644
  -/
  module
  
-@@ -590,6 +591,11 @@ instance : AddMessageContext MetaM where
+@@ -525,6 +526,11 @@ deriving Inhabited
+ def Context.config (c : Context) : Config := c.keyedConfig.config
+ def Context.configKey (c : Context) : UInt64 := c.keyedConfig.key
+ 
++/-- `configKey` for native code that answers for Lean (`library/copy_counts.h`): the highest bit is set where the types
++that `inferType` finds are not kept, so that Lean infers them each time. -/
++@[inline] def Context.nativeConfigKey (c : Context) : UInt64 :=
++  if c.cacheInferType then c.configKey else c.configKey ||| ((1 : UInt64) <<< 63)
++
+ /--
+ The `MetaM` monad is a core component of Lean's metaprogramming framework, facilitating the
+ construction and manipulation of expressions (`Lean.Expr`) within Lean.
+@@ -590,6 +596,11 @@ instance : AddMessageContext MetaM where
  protected def saveState : MetaM SavedState :=
    return { core := (← Core.saveState), «meta» := (← get) }
  
@@ -22,7 +34,7 @@ index b974385..5a2665f 100644
  /-- Restore backtrackable parts of the state. -/
  def SavedState.restore (b : SavedState) : MetaM Unit := do
    b.core.restore
-@@ -680,6 +686,202 @@ def mkInfoCacheKey (expr : Expr) (nargs? : Option Nat) : MetaM InfoCacheKey :=
+@@ -680,6 +691,211 @@ def mkInfoCacheKey (expr : Expr) (nargs? : Option Nat) : MetaM InfoCacheKey :=
  @[inline] def resetSynthInstanceCache : MetaM Unit :=
    modifyCache fun c => {c with synthInstance := {}}
  
@@ -160,6 +172,15 @@ index b974385..5a2665f 100644
 +  let cache := (← get).cache
 +  noteCacheWrittenIn env opts cache map
 +
++/-- Notes that Meta's caches are as they were before something was asked. Native code that answers for Lean counts which
++types Lean has kept there meanwhile (`library/copy_counts.h`), and they are gone, which the caches do not show where
++nothing was written to them. -/
++@[extern "lean_turbo_meta_cache_put_back"]
++private opaque cachePutBack : BaseIO Unit
++
++@[noinline, inherit_doc cachePutBack] def noteCachePutBack : BaseIO Unit := do
++  if (← cacheWatched) then cachePutBack
++
 +/-- How many instance problems the process has posed (`synthInstanceCoreAux?` counts each, the hits of Lean's run
 +cache included). A comparison during which the count moved may have read an answer that a search of the run found
 +under other settings (B687): it is not shared (B706), and its failure is not remembered (B719, B723). -/
@@ -225,7 +246,19 @@ index b974385..5a2665f 100644
  @[inline] def modifyDiag (f : Diagnostics → Diagnostics) : MetaM Unit := do
    if (← isDiagnosticsEnabled) then
      modify fun { mctx, cache, zetaDeltaFVarIds, postponed, diag } => { mctx, cache, zetaDeltaFVarIds, postponed, diag := f diag }
-@@ -1952,7 +2154,44 @@ def withLocalInstancesImp (decls : List LocalDecl) (k : MetaM α) : MetaM α :=
+@@ -1315,7 +1531,10 @@ Recall that `.none < .reducible < .instances < .implicit < .default < .all`.
+ /-- Save cache, execute `x`, restore cache -/
+ @[inline] private def savingCacheImpl (x : MetaM α) : MetaM α := do
+   let savedCache := (← get).cache
+-  try x finally modify fun s => { s with cache := savedCache }
++  try x finally
++    modify fun s => { s with cache := savedCache }
++    -- Leaner: native code counts what Lean keeps in these caches (`noteCachePutBack`).
++    noteCachePutBack
+ 
+ @[inline] def savingCache : n α → n α :=
+   mapMetaM savingCacheImpl
+@@ -1952,7 +2171,44 @@ def withLocalInstancesImp (decls : List LocalDecl) (k : MetaM α) : MetaM α :=
  def withLocalInstances (decls : List LocalDecl) : n α → n α :=
    mapMetaM <| withLocalInstancesImp decls
  
@@ -270,7 +303,7 @@ index b974385..5a2665f 100644
    let ctx ← read
    let lctx := decls.foldl (fun (lctx : LocalContext) decl => lctx.addDecl decl) ctx.lctx
    withReader (fun ctx => { ctx with lctx := lctx }) do
-@@ -1984,10 +2223,11 @@ Removes `fvarId` from the local context, and replaces occurrences of it with `e`
+@@ -1984,10 +2240,11 @@ Removes `fvarId` from the local context, and replaces occurrences of it with `e`
  It is the responsibility of the caller to ensure that `e` is well-typed in the context
  of any occurrence of `fvarId`.
  -/
@@ -285,7 +318,16 @@ index b974385..5a2665f 100644
  
  /--
  `withNewMCtxDepth k` executes `k` with a higher metavariable context depth,
-@@ -2139,27 +2379,35 @@ def setInlineAttribute (declName : Name) (kind := Compiler.InlineAttributeKind.i
+@@ -2075,6 +2332,8 @@ def withoutModifyingMCtx : n α → n α :=
+       x
+     finally
+       modify fun s => { s with cache, mctx }
++      -- Leaner: native code counts what Lean keeps in these caches (`noteCachePutBack`).
++      noteCachePutBack
+ 
+ /--
+ Ensures that the user names of all local declarations after index `idx` have a macro scope.
+@@ -2139,27 +2398,35 @@ def setInlineAttribute (declName : Name) (kind := Compiler.InlineAttributeKind.i
    | .ok env    => setEnv env
    | .error msg => throwError msg
  
@@ -337,7 +379,7 @@ index b974385..5a2665f 100644
  
  /-- Given `e` of the form `fun (a_1 : A_1) ... (a_n : A_n) => t[a_1, ..., a_n]` and `p_1 : A_1, ... p_n : A_n`, return `t[p_1, ..., p_n]`.
     It uses `whnf` to reduce `e` if it is not a lambda -/
-@@ -2248,7 +2496,7 @@ def ppExprWithInfos (e : Expr) : MetaM FormatWithInfos := do
+@@ -2248,7 +2515,7 @@ def ppExprWithInfos (e : Expr) : MetaM FormatWithInfos := do
  /-- Pretty-print the given expression. -/
  def ppExpr (e : Expr) : MetaM Format := (·.fmt) <$> ppExprWithInfos e
  
@@ -346,7 +388,7 @@ index b974385..5a2665f 100644
    let s ← saveState
    try x catch _ => s.restore; y ()
  
-@@ -2436,7 +2684,7 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
+@@ -2436,7 +2703,7 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
    are not sure whether `x` really succeeded or not.
  -/
  @[specialize] def checkpointDefEq (x : MetaM Bool) (mayPostpone : Bool := true) : MetaM Bool := do
@@ -355,7 +397,7 @@ index b974385..5a2665f 100644
    /-
      It is not safe to use the `isDefEq` cache between different `isDefEq` calls.
      Reason: different configuration settings, and result depends on the state of the `MetavarContext`
-@@ -2470,9 +2718,134 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
+@@ -2470,9 +2737,134 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
  def isLevelDefEq (u v : Level) : MetaM Bool :=
    checkpointDefEq (mayPostpone := true) <| Meta.isLevelDefEqAux u v
  
@@ -493,7 +535,7 @@ index b974385..5a2665f 100644
      /-
      The following `resetDefEqPermCaches` is a workaround. Without it the test suite fails, and we probably cannot compile complex libraries such as Mathlib.
      TODO: investigate why we need this reset.
-@@ -2494,6 +2867,29 @@ def isExprDefEq (t s : Expr) : MetaM Bool :=
+@@ -2494,6 +2886,29 @@ def isExprDefEq (t s : Expr) : MetaM Bool :=
      -/
      resetDefEqPermCaches
      checkpointDefEq (mayPostpone := true) <| Meta.isExprDefEqAux t s

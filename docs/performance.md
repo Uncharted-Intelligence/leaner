@@ -168,8 +168,10 @@ and what is known of a constant's arguments, which a worker keeps from one check
 to the next. Each answer is the one that Lean's functions return, or the question
 is left to them: where the candidate declared a constant on the way or changed
 how an imported one unfolds, where a step would infer a type or ask for an
-instance, where the reduction is long or near the recursion limit, and under
-traces and `diagnostics`. On the 10,000 Mathlib proofs, 104 million such answers
+instance, where a term without variables reduces by what an option says, where a
+matcher's universes are unknown, where
+the reduction is long or near the recursion limit, and under
+traces and `diagnostics`. On the 10,000 Mathlib proofs, 100 million such answers
 were compared with Lean's, and none differed. They take 19% off the check
 time there (`LEANER_DISABLE_NATIVE_WHNF=1` and
 `LEANER_DISABLE_CONSTANT_FACTS=1` turn them off for comparisons).
@@ -203,11 +205,13 @@ charges about what Lean's step costs. The instances that may unify with a goal
 are looked up without Lean's walk over their index, which computes the keys of
 the goal's arguments again at each place that it reaches: what the walk finds
 depends only on those keys, so a checked run computes each one once, keeps what
-was found for them, and charges what the walk costs. A reduction in native code
-is charged so much for each of its steps and for each node that Lean's functions
-would make, an estimate of their count: on the 10,000 Mathlib proofs it was 4%
-above what they count in all, and 98 proofs in 100 counted between 3% less and
-7% more with it (the most, twice as much). The unifier's memos
+was found for them, and charges what the walk costs. An answer of native code
+is charged so much for the question, for each of its steps, and for each node of
+a term that Lean's functions would copy and do not have from before, an estimate
+of their count. With the native code, 98 of 100 of the 10,000 Mathlib proofs
+counted between 2% and 26% more than without it (half of them less than 6%
+more), 10 more than half as much again (the most, 2.6 times as much), and none
+more than 10% less. The unifier's memos
 start empty for each candidate. Lean's caches can hold what was found in a
 state they are not keyed by, such as the type of a hypothesis that
 `delta … at h` changed in place, which Lean reads until it empties them, so a
@@ -285,7 +289,10 @@ elaboration, although that elaboration, like `lean`, does its work again. A type
 default (20000): at the default limits, when subproblems' answers were shared
 too, seven of the 10,000 proofs had a search past half its limit with shared
 answers, each accepted without them as well, and elaborating those seven twice
-would have added 2.6% to the time of all; so at the
+would have added 2.6% to the time of all. At the default limit only the
+estimates of native code are watched: a candidate with a search that would have
+passed it, did each of them stand for half as much again, is elaborated again
+too. So at the
 default limit, with shared instances, a search can stay within the limit where
 `lean`'s, doing the work, runs out. None of the 10,000 proofs sets that limit,
 and at the default limits none of them is elaborated twice for this. That second elaboration must end before the

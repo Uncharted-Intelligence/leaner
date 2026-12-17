@@ -2065,10 +2065,14 @@ class SpeedFeatures(unittest.TestCase):
                                   text=True, env=dict(os.environ, LEAN_PATH=lib), timeout=120)
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
+            # Without native steps, whose own charges are estimates and would hide the difference.
+            env = {"LEANER_ROW_HEARTBEATS": "1", "LEAN_PATH": lib, "LEANER_DISABLE_NATIVE_WHNF": "1",
+                   "LEANER_DISABLE_CONSTANT_FACTS": "1"}
+
             def run(limit, *more):
                 option = f"set_option maxHeartbeats {limit} in\n" if limit is not None else ""
                 return batch([request("proof", option + proof)], "--mode", "pool", "--jobs", "1", "--spares", "0",
-                             "--imports", "Charges", *more, env={"LEANER_ROW_HEARTBEATS": "1", "LEAN_PATH": lib})[0]
+                             "--imports", "Charges", *more, env=env)[0]
 
             shared, alone = run(None), run(None, "--no-shared-instances")
             self.assertTrue(shared["ok"] and alone["ok"], (shared, alone))
@@ -2121,6 +2125,162 @@ class SpeedFeatures(unittest.TestCase):
             self.assertFalse(row["ok"], (tight, row))
             self.assertTrue(any("maximum number of heartbeats" in e for e in row["errors"]), row)
 
+    def test_steps_that_copy_much_are_charged_for_it_where_native_code_takes_them(self):
+        # Lean copies the body of a function at each step that applies it, a heartbeat for each node, also where nothing
+        # needs the copy. Native code copies nothing, and charges what Lean would have copied. Both proofs here hold
+        # once the failing alternative is skipped, which `first` and `have` do not where the heartbeats run out: one
+        # passes `maxHeartbeats`, the other `synthInstance.maxHeartbeats`, both at their defaults.
+        def tree(n):
+            return "n" if n == 1 else f"({tree(n // 2)} + {tree(n - n // 2)})"
+
+        table = ("theorem proof : True := by\n  first\n"
+                 "  | have h : ((List.range 30).map fun i => (List.range 30).map fun j =>\n"
+                 "        (Nat.rec (motive := fun _ => Nat) ((i + j) * 0) (fun n ih => (fun _ => ih) "
+                 f"{tree(1024)}) 60 : Nat)) =\n"
+                 "        List.replicate 30 (List.replicate 30 0) := rfl\n"
+                 "    fail\n  | trivial")
+        pairs = range(12)
+        search = (f"class P ({' '.join(f'a{i} b{i}' for i in pairs)} : Nat) : Prop where\n  out : True\n"
+                  "class C (a b : Nat) : Prop where\n  out : True\n"
+                  "instance (a : Nat) : C a a := ⟨trivial⟩\n"
+                  f"instance {{{' '.join(f'a{i} b{i}' for i in pairs)} : Nat}} "
+                  f"{' '.join(f'[C a{i} b{i}]' for i in pairs)} : "
+                  f"P {' '.join(f'a{i} b{i}' for i in pairs)} := ⟨trivial⟩\n"
+                  "theorem proof : True := by\n"
+                  "  have h : (fun f : Nat → Nat => "
+                  f"P {' '.join(f'(f (nat_lit {90 + i})) (nat_lit 0)' for i in pairs)})\n"
+                  "      (fun s => Nat.rec (motive := fun _ => Nat) (nat_lit 0) "
+                  f"(fun n ih => (fun _ => ih) {tree(4096)}) s) := by\n"
+                  f"    show P {' '.join(['_ _'] * len(pairs))}\n    infer_instance\n  trivial")
+        off = {"LEANER_DISABLE_NATIVE_WHNF": "1", "LEANER_DISABLE_CONSTANT_FACTS": "1"}
+        for env in ({}, off):
+            rows = batch([request("table", table), request("search", search)], "--mode", "pool", "--jobs", "1",
+                         env={"LEANER_ROW_HEARTBEATS": "1", **env})
+            for row, reason in zip(sorted(rows, key=lambda row: row["id"], reverse=True),
+                                   ("maximum number of heartbeats (200000)", "failed to synthesize")):
+                with self.subTest(row=row["id"], env=env):
+                    self.assertFalse(row["ok"], row)
+                    self.assertTrue(any(reason in error for error in row["errors"]), row["errors"])
+
+    def test_what_is_read_off_the_declarations_is_charged_as_if_it_were_inferred(self):
+        # To see that a term is no proof, Lean copies the type of a constant at its universes, and infers that of a
+        # field of a structure. Native code reads both off the declarations, and charges what Lean would have copied.
+        # Here this is asked again and again of a constant at two sets of universes in turn, where Lean keeps the last,
+        # and of a field whose type has a metavariable, which Lean does not keep: each of these steps is next to nothing
+        # but for that. Past the limit, as in `lean`, the proof fails.
+        proof = ("set_option maxHeartbeats {limit} in\ntheorem proof : True := by\n  run_tac do\n"
+                 "    let beta (e : Lean.Expr) : Lean.Expr :=\n"
+                 "      .app (.lam `n (.const ``Nat []) e .default) (.lit (.natVal 0))\n"
+                 "    let compare (a b a' b' : Lean.Expr) : Lean.MetaM Unit := do\n"
+                 "      for _ in [0:8000] do\n"
+                 "        discard <| Lean.Meta.isExprDefEqAux a a'\n"
+                 "        discard <| Lean.Meta.isExprDefEqAux b b'\n{steps}  trivial")
+        constants = ("    let large (u : Lean.Level) : Lean.Expr :=\n"
+                     "      .const `Lean.Meta.Grind.Arith.Cutsat.EqCnstr.brecOn.go [u]\n"
+                     "    compare (large 1) (large 2) (beta (large 1)) (beta (large 2))\n")
+        fields = ("    let u ← Lean.Meta.mkFreshLevelMVar\n"
+                  "    Lean.Meta.withLocalDeclD `α (.sort (.succ u)) fun α =>\n"
+                  "      Lean.Meta.withLocalDeclD `x (.app (.const ``Lean.Grind.Semiring [u]) α) fun x => do\n"
+                  "        let field (i : Nat) := Lean.Expr.proj ``Lean.Grind.Semiring i x\n"
+                  "        compare (field 5) (field 4) (beta (field 5)) (beta (field 4))\n")
+        for env in ({}, {"LEANER_DISABLE_NATIVE_WHNF": "1", "LEANER_DISABLE_CONSTANT_FACTS": "1"}):
+            rows = batch([request(f"{what} {limit}", proof.format(limit=limit, steps=steps)) for limit in (8000, 16000)
+                          for what, steps in (("constants", constants), ("fields", fields))],
+                         "--mode", "pool", "--jobs", "1", env=env)
+            for row in rows:
+                with self.subTest(row=row["id"], env=env):
+                    self.assertIs(row["ok"], row["id"].endswith("16000"), row)
+                    if not row["ok"]:
+                        self.assertTrue(any("maximum number of heartbeats (8000)" in e for e in row["errors"]), row)
+
+    def test_native_steps_leave_verdicts_as_they_are(self):
+        # What native code reads otherwise than Lean's functions changes which proofs are accepted, in both directions.
+        # First, `Nat.succ ?n` where `?n` has the value `Nat.succ k`, as the number that a recursor matches on: Lean
+        # leaves `?n` in the result, where `rw` then finds one pattern and not the other.
+        major = ("theorem proof (k : Nat) (c : Nat → Prop) (hc : c (Nat.succ k)) (h : ∀ n, c n → Nat.rec "
+                 "(motive := fun _ => Prop) True (fun n _ => ∀ x : Nat, x = n → x = Nat.succ k) (Nat.succ n) → False) "
+                 ": False := by\n  exact h _ hc (fun x hx => by rw [Nat.{}] at hx; exact hx)")
+        # Then normal forms that Lean found, or did not, before an option changed, and finds again after it.
+        kept = ("theorem proof : 2 ^ 3000 % 7 = 1 ∧ 2 ^ 3000 % 7 ≠ 5 := by\n  constructor\n"
+                "  · set_option exponentiation.threshold 3000 in decide\n  · decide")
+        missed = ("theorem proof : Nat.lor (Nat.pow 2 300) 1 = Nat.lor 1 (Nat.pow 4 150) := by\n  first\n"
+                  "    | with_reducible_and_instances exact rfl\n    | set_option exponentiation.threshold 400 in "
+                  "with_reducible_and_instances exact rfl")
+        expected = {"found": (major.format("add_one"), True), "not-found": (major.format("succ_eq_add_one"), False),
+                    "kept": (kept, True), "missed": (missed, False)}
+        statements = {"kept": "2 ^ 3000 % 7 = 1 ∧ 2 ^ 3000 % 7 ≠ 5",
+                      "missed": "Nat.lor (Nat.pow 2 300) 1 = Nat.lor 1 (Nat.pow 4 150)"}
+        any_major = major[len("theorem proof "):major.index(" := by")]
+        goal = "∀ " + any_major[:any_major.rindex(" : False")] + ", False"
+        off = {"LEANER_DISABLE_NATIVE_WHNF": "1", "LEANER_DISABLE_CONSTANT_FACTS": "1"}
+        for env in ({}, off):
+            rows = batch([dict(request(i, cmd), statement=statements.get(i, goal))
+                          for i, (cmd, _) in expected.items()], "--mode", "pool", "--jobs", "1", env=env)
+            for row in rows:
+                with self.subTest(row=row["id"], env=env):
+                    self.assertIs(row["ok"], expected[row["id"]][1], row)
+
+    def test_what_is_known_of_a_constant_s_arguments_goes_by_its_universes(self):
+        # `k` has an instance argument at the universes 2 and 1, where `max 2 1` is 2 and the argument's type reduces to
+        # `Inhabited Nat`, and an argument that is no instance at 1 and 2, where that recursion is stuck. `simp`
+        # rewrites an instance only, so that it proves one of these and not the other, whichever the worker checks
+        # first: what a thread keeps of a constant's arguments from one check to the next must not be taken for other
+        # universes.
+        library = ("@[reducible] def A.{u, v} : Prop := Nonempty (ULift.{max u v} Nat)\n"
+                   "@[reducible] def B.{v} : Prop := Nonempty (ULift.{v} Nat)\n"
+                   "theorem ab.{u, v} : A.{u, v} = B.{v} := propext ⟨fun _ => ⟨⟨0⟩⟩, fun _ => ⟨⟨0⟩⟩⟩\n"
+                   "@[reducible] noncomputable def C.{u, v} : Type :=\n"
+                   "  Eq.rec (motive := fun _ _ => Type) (Inhabited Nat) ab.{u, v}\n"
+                   "theorem C_eq.{u, v} : C.{u, v} = Inhabited Nat := by\n  unfold C\n"
+                   "  generalize ab.{u, v} = h\n  revert h\n  generalize B.{v} = b\n  intro h\n  subst h\n  rfl\n"
+                   "noncomputable def c.{u, v} : C.{u, v} := cast C_eq.{u, v}.symm ⟨0⟩\n"
+                   "set_option checkBinderAnnotations false in\n"
+                   "def k.{u, v} [_i : C.{u, v}] (n : Nat) : Nat := n\n"
+                   "noncomputable def d.{u, v} : C.{u, v} := c.{u, v}\n"
+                   "theorem d_eq.{u, v} : d.{u, v} = c.{u, v} := rfl\n")
+
+        def row(us):
+            statement = f"@k.{{{us}}} d.{{{us}}} 5 = @k.{{{us}}} c.{{{us}}} 5"
+            return dict(request(us, f"theorem proof : {statement} := by simp only [d_eq]"), statement=statement)
+
+        with tempfile.TemporaryDirectory(prefix="leaner-fun-info-universes-") as directory:
+            Path(directory, "Universes.lean").write_text(library)
+            env = {"LEAN_PATH": directory}
+            built = subprocess.run([LEAN, "-o", "Universes.olean", "Universes.lean"], cwd=directory, text=True,
+                                   capture_output=True, timeout=120, env=dict(os.environ, **env))
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            for order in (("2, 1", "1, 2"), ("1, 2", "2, 1")):
+                rows = batch([row(us) for us in order], "--mode", "pool", "--jobs", "1", "--spares", "0",
+                             "--imports", "Universes", env=env)
+                for answer in rows:
+                    with self.subTest(order=order, row=answer["id"]):
+                        self.assertIs(answer["ok"], answer["id"] == "2, 1", answer)
+
+    def test_diagnostics_count_what_is_unfolded_to_see_that_a_field_is_no_proof(self):
+        # `val` of `p : S A` is no proof as `A` is a type, for which `MyType` is unfolded. Native code sees that from
+        # the declarations, so that nothing is unfolded, and leaves the question to Lean where unfoldings are counted.
+        library = ("def MyType : Type 1 := Type\naxiom A : MyType\nstructure S (α : Type) where\n  val : α\n"
+                   "axiom p : S A\naxiom q : S A\n")
+        probe = ("import Lean\nimport Fields\nopen Lean Meta\n"
+                 "def unfoldings (scope : Nat) : CoreM Nat :=\n"
+                 "  withOptions (fun o => diagnostics.set (synthInstance.sharedScope.set o scope) true) <| (do\n"
+                 "    discard <| isDefEq (.proj ``S 0 (.const ``p [])) (.proj ``S 0 (.const ``q []))\n"
+                 "    return ((← get).diag.unfoldCounter.find? ``MyType).getD 0 : MetaM Nat).run'\n"
+                 "run_meta do\n"
+                 "  let scope ← registerSharedSynthInstanceScope (← getEnv)\n"
+                 "  let own ← unfoldings 0\n"
+                 "  let shared ← unfoldings scope\n"
+                 "  unregisterSharedSynthInstanceScope scope\n"
+                 "  unless own > 0 && shared == own do throwError \"{own} and {shared}\"\n")
+        with tempfile.TemporaryDirectory(prefix="leaner-diagnostics-") as directory:
+            Path(directory, "Fields.lean").write_text(library)
+            Path(directory, "Probe.lean").write_text(probe)
+            env = dict(os.environ, LEAN_PATH=directory)
+            for args in (["-o", "Fields.olean", "Fields.lean"], ["Probe.lean"]):
+                done = subprocess.run([LEAN, *args], cwd=directory, text=True, capture_output=True, timeout=120,
+                                      env=env)
+                self.assertEqual((done.returncode, done.stdout + done.stderr), (0, ""), args)
+
     def test_a_typeclass_limit_set_past_half_with_recorded_charges_is_decided_doing_the_work(self):
         # As the test above, for a typeclass search's own limit set away from its default: the later searches took
         # their subgoals' answers from the shared scope (until B402), charged what deriving them cost in the first
@@ -2130,7 +2290,7 @@ class SpeedFeatures(unittest.TestCase):
         # Leaner's own elaboration rejects (B374). Now a search past half such a limit while recorded charges stand is
         # elaborated again without sharing, and that run decides; from 210 Leaner accepts, as its `lean` does, because
         # it allocates less than Lean (docs/building.md, Heartbeats). At the default limit, which no row of Mathlib's
-        # 10k changes, it is not watched (docs/performance.md).
+        # 10k changes, only the estimates of native code are watched (docs/performance.md).
         def nest(depth):
             return "List (" * depth + "UInt8" + ")" * depth
 

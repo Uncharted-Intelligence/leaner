@@ -1,5 +1,5 @@
 diff --git a/src/Lean/Meta/ExprDefEq.lean b/src/Lean/Meta/ExprDefEq.lean
-index e9f4ab2..3f754b9 100644
+index e9f4ab2..9c8cd5d 100644
 --- a/src/Lean/Meta/ExprDefEq.lean
 +++ b/src/Lean/Meta/ExprDefEq.lean
 @@ -2,10 +2,12 @@
@@ -85,8 +85,7 @@ index e9f4ab2..3f754b9 100644
 +
 +@[extern "lean_expr_all_assignment_leaves"]
 +private opaque allAssignmentLeaves (p : @& (Expr → Bool)) (e : @& Expr) : Bool
- 
--def check (hasCtxLocals : Bool) (mctx : MetavarContext) (lctx : LocalContext) (mvarDecl : MetavarDecl) (mvarId : MVarId) (fvars : Array Expr) (e : Expr) : Bool :=
++
 +private unsafe def checkNative
 +    (hasCtxLocals : Bool)
 +    (mctx : @& MetavarContext) (lctx : LocalContext) (mvarDecl : @& MetavarDecl) (mvarId : @& MVarId) (fvars : @& Array Expr) (e : Expr) : Bool :=
@@ -124,7 +123,8 @@ index e9f4ab2..3f754b9 100644
 +    checkNative hasCtxLocals mctx lctx mvarDecl mvarId fvars e
 +  else
 +    checkImplOriginal hasCtxLocals mctx lctx mvarDecl mvarId fvars e
-+
+ 
+-def check (hasCtxLocals : Bool) (mctx : MetavarContext) (lctx : LocalContext) (mvarDecl : MetavarDecl) (mvarId : MVarId) (fvars : Array Expr) (e : Expr) : Bool :=
 +def check (hasCtxLocals : Bool) (mctx : @& MetavarContext) (lctx : LocalContext) (mvarDecl : @& MetavarDecl) (mvarId : @& MVarId) (fvars : @& Array Expr) (e : Expr) : Bool :=
    unsafe checkImpl hasCtxLocals mctx lctx mvarDecl mvarId fvars e
  
@@ -137,24 +137,24 @@ index e9f4ab2..3f754b9 100644
 +`true` and `undef`, 4 for `undef` where Lean infers the type of `e` to find that it is no proof, as the declaration of
 +the structure says whose field `e` is, and 3 where Lean's function is to answer. -/
 +@[extern "lean_turbo_is_proof"]
-+private opaque isProofByDecls (e : @& Expr) (env : @& Environment) (lctx : @& LocalContext)
-+    (mctx : @& MetavarContext) : BaseIO UInt8
++private opaque isProofByDecls (e : @& Expr) (configKey : UInt64) (lctx : @& LocalContext) (s : @& IO.Ref Meta.State)
++    (cs : @& IO.Ref Core.State) : BaseIO UInt8
 +
 +/-- How many recursive calls inferring the type of a field may take: with less room than that below `maxRecDepth`, the
 +unifier infers it, as Lean does. -/
 +private def fieldTypeDepth : Nat := 128
 +
-+/-- `isProofQuick e`, or `false` where Lean infers the type of `e` to find that it is no proof. -/
-+private def isProofAtDefEq (e : Expr) : MetaM LBool := do
-+  if (← getOptions).natNeZero Options.sharedScopeName then
-+    let r ← isProofByDecls e (← getEnv) (← getLCtx) (← getMCtx)
++/-- `isProofQuick e`, or `false` where Lean infers the type of `e` to find that it is no proof. Lean finds it where it
++traces or counts what it unfolds on the way. -/
++private def isProofAtDefEq (e : Expr) : MetaM LBool := fun ctx s cctx cs => do
++  let opts := cctx.options
++  if opts.natNeZero Options.sharedScopeName && !opts.hasTrace && !cctx.diag then
++    let r ← isProofByDecls e ctx.nativeConfigKey ctx.lctx s cs
 +    if r == 0 then return .false
 +    if r == 1 then return .true
 +    if r == 2 then return .undef
-+    if r == 4 then
-+      let ctx ← readThe Core.Context
-+      return if ctx.currRecDepth + fieldTypeDepth < ctx.maxRecDepth then .false else .undef
-+  isProofQuick e
++    if r == 4 then return if cctx.currRecDepth + fieldTypeDepth < cctx.maxRecDepth then .false else .undef
++  isProofQuick e ctx s cctx cs
 +
  private def isDefEqProofIrrel (t s : Expr) : MetaM LBool := do
    if (← getConfig).proofIrrelevance then
@@ -219,7 +219,7 @@ index e9f4ab2..3f754b9 100644
    | .transient =>
      /-
      We must ensure that all assigned metavariables in the key are replaced by their current assignments.
-@@ -2272,14 +2371,169 @@ private def cacheResult (keyInfo : DefEqCacheKeyInfo) (result : Bool) : MetaM Un
+@@ -2272,14 +2371,167 @@ private def cacheResult (keyInfo : DefEqCacheKeyInfo) (result : Bool) : MetaM Un
      See issue #1870 for an example.
      -/
      let key ← mkDefEqCacheKey (← instantiateMVars key.lhs) (← instantiateMVars key.rhs)
@@ -231,7 +231,8 @@ index e9f4ab2..3f754b9 100644
 +
 +@[implemented_by sameAdmissionObjectFast]
 +private def sameAdmissionObject {α : Type} (_a _b : @& α) : Bool := false
-+
+ 
+-private def whnfCoreAtDefEq (e : Expr) : MetaM Expr := do
 +/-- 0 observes the comparison, 1 skips the shared cache, 2 tries its full key and guards. -/
 +@[extern "lean_turbo_defeq_admission_probe"]
 +private opaque sharedDefEqAdmissionProbe (t s : @& Expr) (config : UInt64) : BaseIO UInt8
@@ -271,10 +272,8 @@ index e9f4ab2..3f754b9 100644
 +  slot.shard.modify fun (size, c) =>
 +    if size < sharedSynthInstanceShardCapacity then (size + 1, c.insert slot.key (result, heartbeats))
 +    else (1, ({} : PersistentHashMap _ _).insert slot.key (result, heartbeats))
- 
- private def whnfCoreAtDefEq (e : Expr) : MetaM Expr := do
-+  let r ← Lean.Turbo.askReduction 1 e
-+  unless r matches .bvar _ do return r
++
++private def whnfCoreAtDefEq (e : Expr) : MetaM Expr := Lean.Turbo.reduceOr 1 e id do
    if backward.isDefEq.lazyWhnfCore.get (← getOptions) then
      withConfig (fun ctx => { ctx with proj := .yesWithDeltaI }) <| whnfCore e
    else
@@ -389,7 +388,7 @@ index e9f4ab2..3f754b9 100644
  set_option compiler.ignoreBorrowAnnotation true in
  @[export lean_is_expr_def_eq]
  partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecDepth do
-@@ -2351,7 +2605,16 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
+@@ -2351,7 +2603,16 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
        trace[Meta.isDefEq.cache] "cache hit 'false' for {t} =?= {s}"
        return false
      | .undef =>

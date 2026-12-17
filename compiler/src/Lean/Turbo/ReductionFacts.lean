@@ -11,8 +11,9 @@ import Lean.Meta.WHNF
 import Lean.Meta.ExprDefEq
 import Lean.Meta.SharedScope
 
-/-! What the native weak-head reduction (`library/weak_head.h`) reads of an environment and of options, as Lean's functions
-find it. Each thread asks once about a constant, an environment and an `Options` object, and keeps the answer. -/
+/-! What the native weak-head reduction (`library/weak_head.h`) reads of an environment and of options, as Lean's
+functions find it. Each thread asks once about a constant, an environment and an `Options` object, and keeps the
+answer. -/
 
 public section
 namespace Lean.Turbo.ReductionFacts
@@ -54,9 +55,9 @@ def reductionFacts (env : Environment) (c : Name) : BaseIO (Array Nat) := inEnv 
   | some i => return #[unfolds, projection, i.numParams, 1, i.numDiscrs, i.numAlts, 0, recArg]
   | none => return #[unfolds, projection, params, 0, 0, 0, if isAuxRecursor env c then 1 else 0, recArg]
 
-/-- Whether `env` unfolds the constants that it imports as any environment on the same imports does that declares nothing
-about them: no `reducible`, `irreducible` or such attribute given to one after the imports, and no definition for its smart
-unfolding. -/
+/-- Whether `env` unfolds the constants that it imports as any environment on the same imports does that declares
+nothing about them: no `reducible`, `irreducible` or such attribute given to one after the imports, and no definition
+for its smart unfolding. -/
 @[export lean_turbo_unfolds_as_imported]
 def unfoldsAsImported (env : Environment) : BaseIO Bool := do
   unless (reducibilityExtraExt.getState env).map₂.isEmpty do return false
@@ -64,13 +65,20 @@ def unfoldsAsImported (env : Environment) : BaseIO Bool := do
 
 /-- Bit 0: whether reductions under these options may be answered natively: in a checked run, without traces and
 diagnostics. Bits 1 to 3: the options `smartUnfolding`, `backward.whnf.reducibleClassField` and
-`backward.isDefEq.lazyWhnfCore`. From bit 8 on: the greatest exponent that is evaluated, at most 4096. -/
+`backward.isDefEq.lazyWhnfCore`. Bit 4: whether a `FunInfo` can be realized as they are (`agreesWithImports` in
+Lean/Meta/FunInfo.lean). -/
 @[export lean_turbo_reduction_options]
 def reductionOptions (opts : Options) : UInt64 :=
   let bit (b : Bool) (n : Nat) : Nat := if b then 1 <<< n else 0
   (bit (opts.natNeZero Options.sharedScopeName && !opts.hasTrace && !diagnostics.get opts) 0 |||
     bit (smartUnfolding.get opts) 1 ||| bit (backward.whnf.reducibleClassField.get opts) 2 |||
     bit (backward.isDefEq.lazyWhnfCore.get opts) 3 |||
-    (min (exponentiation.threshold.get opts) 4096) <<< 8).toUInt64
+    bit (smartUnfolding.get opts && backward.whnf.reducibleClassField.get opts &&
+      exponentiation.threshold.get opts == exponentiation.threshold.defValue) 4).toUInt64
+
+/-- What `whnf` reads, besides the transparency, of the configuration under which a `FunInfo` is realized
+(`whnfConfigBits` in Lean/Meta/FunInfo.lean). -/
+@[export lean_turbo_realizing_config]
+def realizingConfig (_ : Unit) : UInt64 := (default : ConfigWithKey).key &&& 0xFE7000
 
 end Lean.Turbo.ReductionFacts

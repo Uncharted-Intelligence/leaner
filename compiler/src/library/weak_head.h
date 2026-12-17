@@ -14,8 +14,8 @@ Released under Apache 2.0 license as described in the file LICENSE.
 
    Lean makes the term that each step gives. Here a term on the way is a head and a stack of arguments, each with a
    frame that says what its loose variables and universe parameters stand for; only the answer is made. */
+#include <atomic>
 #include <memory>
-#include <unordered_set>
 #include <vector>
 #include "library/constant_facts.h"
 #include "kernel/instantiate.h"
@@ -24,12 +24,13 @@ Released under Apache 2.0 license as described in the file LICENSE.
 namespace lean {
 // Lean's `Expr.instantiateLevelParams` (kernel/instantiate.cpp).
 extern "C" object * lean_expr_instantiate_level_params(b_obj_arg e, obj_arg ps, obj_arg us);
-// `Level.instantiateParams`
-extern "C" object * lean_level_instantiate_params(obj_arg u, obj_arg ps, obj_arg us);
 // Lean/Turbo/ReductionFacts.lean
 extern "C" object * lean_turbo_reduction_facts(obj_arg env, obj_arg n);
 extern "C" uint8_t lean_turbo_unfolds_as_imported(obj_arg env);
 extern "C" uint64_t lean_turbo_reduction_options(obj_arg opts);
+extern "C" uint64_t lean_turbo_realizing_config(obj_arg);
+// runtime/turbo.c: has the checker elaborate again without this code, and that elaboration decide.
+extern "C" obj_res lean_turbo_note_undecided();
 
 namespace weak_head {
 using namespace meta_objects;
@@ -47,9 +48,9 @@ enum reason : uint8_t {
     answered, off, exporting, other_unfolding, option_set, not_imported, unknown_variable, let_variable,
     loose_variable, delayed,
     matcher_shape, k_recursor, string_literal, nat_offset, structure_eta, no_beta, nat_mvar,
-    large_number, smart_binder, smart_stuck,
-    many_alternatives, deep, long_run, projected_literal, stuck_binder, odd_levels, compiled_code,
-    seen_long, in_vain, num_reasons
+    smart_binder, smart_stuck,
+    open_matcher, many_alternatives, deep, long_run, projected_literal, stuck_binder, odd_levels, compiled_code,
+    seen_long, in_vain, applied_value, fun_info, option_read, near_limit, type_reduced, num_reasons
 };
 
 // A term that stands at least until the end of the question: part of the question, of a declaration, or made for it.
@@ -69,10 +70,9 @@ enum proj_kind : unsigned { proj_no = 0, proj_yes = 1, proj_delta = 2, proj_inst
 enum config_bit : unsigned { iota_bit = 12, beta_bit = 13, zeta_bit = 14, zeta_delta_bit = 15,
     eta_shift = 17, proj_shift = 19,
     zeta_have_bit = 21, zeta_unused_bit = 22, at_matcher_bit = 23 };
-// The bits of `reductionOptions`: whether these options allow an answer at all, and the options read here. Above them
-// the greatest exponent.
+// The bits of `reductionOptions`: whether these options allow an answer at all, and the options read here.
 enum option_bit : uint64_t { opt_answers = 1, opt_smart_unfolding = 2, opt_reducible_class_field = 4, opt_lazy_core = 8,
-    opt_exponent_shift = 8 };
+    opt_realizes = 16 };
 
 // What `whnfCore` does with an application of a constant.
 enum head_kind : uint8_t { unread = 0, unknown, inert, matcher, recursor, quotient, auxiliary };
@@ -92,9 +92,16 @@ struct facts {
     uint32_t m_rec_arg = 0;             // one more than the argument that structural recursion is on
     uint32_t m_smart = table::none;     // the constant's `_sunfold`, where that is a definition
     bool m_has_smart = false;           // whether there is one, whatever it is
+    uint8_t m_long_name = 0;            // what Lean counts to see that there is none, beyond that for a short name
     object * m_value = nullptr;         // a matcher's value without `dite`
-    uint32_t m_nodes = 0;               // what Lean makes as it unfolds the constant, if `m_weighed`
-    bool m_weighed = false;
+    // Of the variables of a matcher's alternatives: whether the type of one may be reduced at `reducible`, the
+    // parameters that are the head of such a type, as bits, and how many there are.
+    bool m_read_variables = false, m_variables_reduce = false;
+    uint32_t m_variable_params = 0, m_num_variables = 0;
+    // Of a matcher: its type from the alternatives on, and in terms, what Lean makes of that, its value with the types
+    // of the variables, and what it goes through to unfold `dite`.
+    expr const * m_alts = nullptr;
+    uint32_t m_alts_size = 0, m_value_size = 0, m_dite_size = 0;
 };
 
 /* What is reduced, and what its parts stand for. All of it stands until the end of the question. */
@@ -103,7 +110,7 @@ struct frame;
 struct closure { term m_term; frame * m_frame; };
 // What the universe parameters of a declaration stand for: the levels of a constant in its frame, made once they are
 // read.
-struct universes { object * m_params; closure m_constant; object * m_levels; };
+struct universes { object * m_params; closure m_constant; object * m_levels; uint64_t m_key; bool m_open; };
 // What the loose variables of a term stand for: the last one bound is the last of the innermost frame.
 struct frame {
     struct slot { closure m_value; object * m_made; };
@@ -151,6 +158,7 @@ struct statics {
     expr m_nat_zero, m_nat_succ, m_true, m_false;
     name m_names[num_ops], m_dite, m_match, m_match_alt, m_acc_rec, m_wf_rec,
          m_alt, m_of_nat, m_neg, m_add, m_hadd;
+    name m_annotations[4];          // `Expr.consumeTypeAnnotations`
     std::vector<expr> m_alts;
     object * m_ask, * m_none;
 };
@@ -167,12 +175,15 @@ class keeper {
     unsigned m_next_options = 0, m_next_env = 0;
     uint64_t m_generation = compacted_region_generation();
     uint64_t m_facts_of = 0;                 // the number of the table whose constants `m_facts` is about
+    uint32_t m_ended = 0;                    // `run_costs::num_ended` at the last question
+    bool m_ends_checks = false;              // whether checks end on this thread
 public:
     std::vector<object *> m_made;
     std::vector<closure> m_stack;
     arena m_arena;
     steady<facts> m_facts;                   // by a constant's number in its table
-    // Of this check, all of it 0 before its first question:
+    run_costs & m_costs = get_run_costs();
+    // Of this check, all of it 0 before its first question on this thread:
     size_t m_floor = 0;                      // `shared_keys::stack_floor`, below which the recursion does not go
     uint64_t m_began = 0;                    // the heartbeats counted at the first question
     uint64_t m_in_vain = 0;                  // and those that questions would have taken that were then left to Lean
@@ -185,15 +196,22 @@ public:
         m_in_vain = 0;
         memset(m_long, 0, sizeof(m_long));
     }
-    // What is held may reach into a region that has been freed since: then it is left alone.
+    // What is held may reach into a region that has been freed since: then it is left alone. A thread on which no check
+    // ends, as one that runs tasks, starts anew once any check has ended.
     void check() {
-        if (LEAN_LIKELY(m_generation == compacted_region_generation())) return;
+        uint32_t ended = run_costs::num_ended();
+        if (LEAN_LIKELY(m_generation == compacted_region_generation())) {
+            if (LEAN_UNLIKELY(m_ended != ended)) { m_ended = ended; if (!m_ends_checks) { uncounted u; clear(true); } }
+            return;
+        }
+        m_ended = ended;
         clear(false);
         m_facts.clear();
         m_facts_of = 0;
         m_generation = compacted_region_generation();
     }
     void release() { uncounted u; check(); clear(true); m_arena.trim(); }
+    void end_check() { m_ends_checks = true; release(); }
     void forget() {
         release();
         for (size_t i = 0; i < m_facts.size(); i++) if (m_facts[i].m_value) lean_dec(m_facts[i].m_value);
@@ -219,6 +237,11 @@ public:
         why = other_unfolding;
         return nullptr;
     }
+    // Whether the constant `c` is known to be one that `whnfCore` does nothing with.
+    bool is_inert(table & t, term c) const {
+        table::place const * p = t.find(const_name(as_expr(c)));
+        return p && p->m_id < m_facts.size() && m_facts[p->m_id].m_head == inert;
+    }
 private:
     bool unfolds_as_imported(b_obj_arg env) {
         for (environment & e : m_envs) if (LEAN_LIKELY(e.m_env == env)) return e.m_as_imported;
@@ -231,17 +254,21 @@ private:
 };
 MK_THREAD_LOCAL_GET_DEF(keeper, get_keeper);
 // At the end of a check: what is held of it. And all, as a region is freed.
-static void release_run() { if (get_keeper_tlocal) get_keeper().release(); }
+static void release_run() { if (get_keeper_tlocal) get_keeper().end_check(); }
 static void release_all() { if (get_keeper_tlocal) get_keeper().forget(); }
 
-/* What Lean's functions would count, in heartbeats, is estimated: so much for each question, and for each step, read
-   off the questions of 10,000 proofs of Mathlib, which Lean answered too. There the estimate is 4 % above Lean's count
-   in sum. Of 100 proofs, 98 are counted between 3 % too low and 7 % too high, all that a proof counts included. */
+/* What Lean's functions would count, in heartbeats: so much for each question and each kind of step, and one for each
+   term that Lean copies (`copy_counts`), but for what it has kept (`run_costs`). Over the questions of 10,000 proofs of
+   Mathlib, which Lean answered too, this is 10 % above Lean's count in sum. Of 100 proofs, it counts 98 between 1 % too
+   low and 10 % too high, all that a proof counts included. */
 enum event : unsigned { ev_const_app, ev_other_app, ev_assigned, ev_let, ev_beta, ev_matcher, ev_proj,
     ev_rec, ev_whnf, ev_nat, ev_unfold_try, ev_unfold,
-    ev_unfold_proj, ev_smart, ev_smart_node, ev_stuck, ev_stuck_args, ev_nodes, num_events };
-static constexpr uint8_t g_prices[num_events] = {7, 6, 4, 15, 6, 60, 2, 40, 5, 20, 5, 6, 20, 40, 3, 2, 50, 1};
-static constexpr uint8_t g_question_prices[num_questions] = {1, 2, 2, 1, 3, 1};
+    ev_unfold_proj, ev_smart, ev_smart_node, ev_stuck, ev_stuck_args, ev_alternative, ev_dite_term, ev_matcher_type,
+    ev_matcher_type_term, ev_stuck_arg, ev_smart_below, ev_smart_binder, ev_fun_info,
+    ev_instance_term, ev_term, ev_class, ev_class_variable, num_events };
+static constexpr uint8_t g_prices[num_events] = {6, 3, 4, 4, 5, 55, 6, 10, 5, 17, 5, 8, 33, 10, 2, 2, 5, 29, 9, 17,
+    3, 1, 1, 19, 45, 1, 1, 25, 17};
+static constexpr uint8_t g_question_prices[num_questions] = {1, 2, 2, 1, 3, 3};
 
 // What a step gives: the question is Lean's, there is nothing to be done, or it was done.
 enum class result { failed, nothing, done };
@@ -254,14 +281,17 @@ class reducer {
     static constexpr size_t g_room = 128;
     // How deep the values of variables may be nested in one another where a term is made.
     static constexpr unsigned g_max_nesting = 256;
+    static constexpr uint64_t g_keeps_nothing = uint64_t(1) << 63;      // set in the configuration
     keeper & m_keeper;
+    run_costs & m_costs;
     table & m_table;
     std::vector<closure> & m_stack;
-    b_obj_arg m_env, m_lctx, m_mctx;
+    b_obj_arg m_env, m_lctx, m_mctx, m_fun_infos;
     uint64_t m_options, m_config;
+    bool m_keeps_types;                      // whether Lean keeps the types it infers (`cacheInferType`)
     size_t m_depth, m_max_depth;
     uint8_t m_zeta_delta;
-    unsigned m_next_alt = 0, m_nesting = 0;
+    unsigned m_next_alt = 0, m_nesting = 0, m_normalizing = 0;
     uint64_t m_work = 0;
     size_t m_first_made, m_first_arg;
     arena::mark m_mark;
@@ -275,7 +305,39 @@ private:
     static result as_result(bool ok) { return ok ? result::done : result::failed; }
     term made(object * o) { m_keeper.m_made.push_back(o); return o; }
     term made(expr && e) { return made(e.steal()); }
-    void note(event v, unsigned n = 1) { m_work += static_cast<uint64_t>(n) * g_prices[v]; }
+    void note(event v, size_t n = 1) {
+        m_work += static_cast<uint64_t>(n) * g_prices[v];
+    }
+    // What Lean copies of `t` as it puts in values for the `n` variables last bound around it.
+    void note_values(term t, size_t n) { note(ev_term, m_costs.m_copies.at_values(as_expr(t), n)); }
+    // And of the `n` terms `ts` as it puts in the values of metavariables (`instantiateMVars`).
+    uint32_t note_instantiated(term const * ts, size_t n) {
+        uint32_t c = m_costs.m_copies.at_metavariables(as_exprs(ts), n, [](void const * who, object * m) {
+            reducer const & r = *static_cast<reducer const *>(who);
+            object * v = r.assigned(m);
+            return v || !r.is_delayed(m) ? v : g->m_ask;
+        }, this);
+        note(ev_term, c);
+        return c;
+    }
+    // Tells the universes of the constant in `c` from others, with the constant.
+    static uint64_t universes_key(closure c) {
+        uint64_t h = table::value_key(hash(as_expr(c.m_term)));
+        bool below = c.m_frame && c.m_frame->m_universes && has_param_univ(as_expr(c.m_term));
+        return below ? hash(h, c.m_frame->m_universes->m_key) | 1 : h;
+    }
+    static bool open_universes(closure c) {
+        return has_univ_mvar(as_expr(c.m_term)) ||
+            (c.m_frame && c.m_frame->m_universes && c.m_frame->m_universes->m_open &&
+             has_param_univ(as_expr(c.m_term)));
+    }
+    // Lean keeps the value `v` of the constant `id` at the universes that it was last asked for
+    // (`Core.instantiateValueLevelParams`).
+    void note_instance(uint32_t id, term v, closure c) {
+        if (!has_param_univ(as_expr(v)) || is_nil(const_levels(as_expr(c.m_term)))) return;
+        if (m_costs.is_new(m_table.last_value(id), universes_key(c)))
+            note(ev_instance_term, m_costs.m_copies.at_universes(as_expr(v)));
+    }
     // Whether to go on: every loop and every recursion here asks, after it noted a step.
     LEAN_ALWAYS_INLINE bool step() {
         if (LEAN_LIKELY(m_work <= g_max_work && shared_keys::stack_here() >= m_keeper.m_floor)) return true;
@@ -318,6 +380,12 @@ private:
                                                                      hold(const_levels(m).raw()))));
         });
     }
+    // Lean looks for a constant that is not there under each part of its name. A name of four parts is in the prices.
+    static uint8_t long_name(object * n) {
+        unsigned parts = 0;
+        for (; !lean_is_scalar(n); n = lean_ctor_get(n, 0)) parts++;
+        return static_cast<uint8_t>(std::min(2 * std::max(parts, 4u) - 8, 255u));
+    }
     void read(uint32_t id, facts & f) {
         constant_info const & info = m_table.info(id);
         f.m_head = inert;
@@ -327,9 +395,9 @@ private:
             f.m_constructor = true;
             f.m_num_params = info.to_constructor_val().get_nparams();
             f.m_num_fields = info.to_constructor_val().get_nfields();
-        } else if (info.is_definition() || info.is_theorem()) {
-            // Theorems are not unfolded, but the fields of a class that is a proposition are theorems
-            // (`getStuckMVar?`).
+        } else if (!info.is_inductive()) {
+            // Only definitions are unfolded, but a projection of a class can be a theorem, where the class is a
+            // proposition, or an axiom, where a module shows no value of it (`getStuckMVar?`).
             f.m_definition = info.is_definition();
             // `Lean.Turbo.ReductionFacts.reductionFacts`
             object * r = lean_turbo_reduction_facts(hold(m_env), hold(info.get_name().raw()));
@@ -351,17 +419,34 @@ private:
             if (table::place const * p = m_table.find(name(info.get_name(), "_sunfold"))) {
                 f.m_has_smart = true;
                 if (m_table.info(p->m_id).is_definition()) f.m_smart = p->m_id;
+            } else {
+                f.m_long_name = long_name(info.get_name().raw());
             }
             if (f.m_head == matcher) {
                 table::place const * p = m_table.find(g->m_dite);
                 expr v = info.get_value();
                 if (p) v = without_dite(v, m_table.info(p->m_id));
+                if (!is_eqp(v, info.get_value())) f.m_dite_size = m_costs.m_copies.of_all(info.get_value());
                 f.m_value = v.steal();
+                weigh_matcher(info, f);
             }
         }
         for (unsigned i = 1; i < num_ops; i++) {
             if (info.get_name() == g->m_names[i]) f.m_nat_op = static_cast<nat_op>(i);
         }
+    }
+    // What Lean copies of a matcher's type and of the types of its variables, as it finds the types of the
+    // alternatives.
+    void weigh_matcher(constant_info const & info, facts & f) {
+        expr value = info.get_value();
+        expr const * t = &info.get_type(), * v = &value;
+        size_t n = 0, prefix = f.m_num_params + 1 + f.m_num_discrs;
+        for (; n < prefix && is_pi(*t); n++) t = &binding_body(*t);
+        copy_counts & c = m_costs.m_copies;
+        f.m_alts = t;
+        f.m_alts_size = c.at_values(*t, n);
+        for (n = 0; is_lambda(*v); n++) { f.m_value_size += c.at_values(binding_domain(*v), n); v = &binding_body(*v); }
+        f.m_value_size += c.at_values(*v, n);
     }
     // Whether `levels` has the length that the constant `id` has universe parameters.
     bool fits(uint32_t id, term c) const {
@@ -390,7 +475,7 @@ private:
     closure value_at(uint32_t id, object * v, closure c) {
         if (!has_param_univ(as_expr(v)) || is_nil(const_levels(as_expr(c.m_term)))) return {v, nullptr};
         universes * u = static_cast<universes *>(m_keeper.m_arena.allocate(sizeof(universes)));
-        *u = {m_table.info(id).get_lparams().raw(), c, nullptr};
+        *u = {m_table.info(id).get_lparams().raw(), c, nullptr, universes_key(c), open_universes(c)};
         frame * f = new_frame(0, nullptr);
         f->m_universes = u;
         return {v, f};
@@ -541,6 +626,15 @@ private:
             } else { s.m_head = c; return true; }
         }
     }
+    // What `c` is, where it is a variable of a frame, or has metadata.
+    static closure looked_up(closure c) {
+        while (true) {
+            if (kind(c.m_term) == expr_kind::MData) c.m_term = arg_of(c.m_term);
+            else if (kind(c.m_term) != expr_kind::BVar) return c;
+            else if (frame::slot * v = slot_of(as_expr(c.m_term), 0, c.m_frame)) c = v->m_value;
+            else return c;
+        }
+    }
     // `betaRev`: the head takes the arguments that it has binders for.
     void bind(state & s, bool preserve_data = false) {
         size_t n = num_args(s), k = 0;
@@ -552,6 +646,8 @@ private:
             else if (kind(t) == expr_kind::MData && !preserve_data) t = arg_of(t);
             else break;
         }
+        note_values(t, k);
+        note(ev_term, n - k);
         frame * f = s.m_head.m_frame;
         if (k > 0) {
             f = new_frame(k, f);
@@ -643,6 +739,7 @@ private:
                 expr_kind k = kind(s.m_head.m_term);
                 if (alone && k == expr_kind::Lambda) { bind(s); continue; }
                 if (alone && k == expr_kind::MVar && is_delayed(s.m_head.m_term)) return leave_to_lean(delayed);
+                if (h.m_changed) note(ev_term, num_args(s));
                 if (k != expr_kind::Const) return true;
             } else note(ev_const_app);
             if (!config(iota_bit)) return true;
@@ -661,9 +758,9 @@ private:
     }
     result unfold_at(state & s, uint32_t id, bool preserve_data = false) {
         if (!fits(id, s.m_head.m_term)) return result::nothing;
-        weigh(id);
-        s.m_head = value_at(id, m_table.info(id).get_value().raw(), s.m_head);
-        now(s, s.m_head);
+        term v = m_table.info(id).get_value().raw();
+        note_instance(id, v, s.m_head);
+        now(s, value_at(id, v, s.m_head));
         bind(s, preserve_data);
         return result::done;
     }
@@ -672,14 +769,26 @@ private:
     result reduce_let(state & s) {
         term t = s.m_head.m_term;
         frame * f = s.m_head.m_frame;
-        expr const & l = as_expr(t);
-        if (!(config(zeta_bit) && (config(zeta_have_bit) || !let_nondep(l))) &&
-            (!config(zeta_unused_bit) || (has_loose_bvars(let_body(l)) && has_loose_bvar(let_body(l), 0))))
+        auto expands = [&](term e) {
+            return kind(e) == expr_kind::Let && config(zeta_bit) && (config(zeta_have_bit) || !let_nondep(as_expr(e)));
+        };
+        bool all = expands(t);
+        if (!all && (!config(zeta_unused_bit) ||
+                     (has_loose_bvars(let_body(as_expr(t))) && has_loose_bvar(let_body(as_expr(t)), 0))))
             return result::nothing;
         note(ev_let);
-        frame * b = new_frame(1, f);
-        b->m_slots[0] = {{let_value(l).raw(), f}, nullptr};
-        now(s, {let_body(l).raw(), b});
+        // Lean puts the values of `let`s in a row into the last body at once, and the first ones into the others.
+        size_t n = 0;
+        do {
+            if (n > 0) { note_values(let_value(as_expr(t)).raw(), n); if (!step()) return result::failed; }
+            frame * b = new_frame(1, f);
+            b->m_slots[0] = {{let_value(as_expr(t)).raw(), f}, nullptr};
+            f = b;
+            t = let_body(as_expr(t)).raw();
+            n++;
+        } while (all && expands(t));
+        note_values(t, n);
+        now(s, {t, f});
         return result::done;
     }
 
@@ -715,30 +824,130 @@ private:
         return result::done;
     }
 
+    // Whether `isClass?` may reduce the type `c`, which is below `offset` binders of its frame, and not only look at
+    // its head, `head` if that is a constant. It reduces at `reducible`.
+    bool type_reduces(closure c, unsigned offset, facts const * & head) {
+        while (true) {
+            switch (kind(c.m_term)) {
+            case expr_kind::App: c.m_term = fn_of(c.m_term); break;
+            case expr_kind::Pi: c.m_term = part(c.m_term, 2); offset++; break;
+            case expr_kind::FVar: case expr_kind::Sort: case expr_kind::Lit: return false;
+            case expr_kind::MVar: return assigned(c.m_term);
+            case expr_kind::BVar: {
+                frame::slot const * v = slot_of(as_expr(c.m_term), offset, c.m_frame);
+                if (!v) return true;
+                c = v->m_value;
+                offset = 0;
+                break;
+            }
+            case expr_kind::Const: {
+                uint32_t id;
+                head = facts_of(c.m_term, id);
+                return !head || ((head->m_unfolds >> (2 * reducible)) & 1);
+            }
+            default: return true;
+            }
+        }
+    }
+    // Whether that holds of the type of a variable of the alternatives of the matcher `id`, whose parameters are the
+    // first arguments on the stack.
+    bool variables_reduce(uint32_t id) {
+        facts & f = *const_cast<facts *>(facts_at(id));
+        if (!f.m_read_variables) read_variables(id, f);
+        if (f.m_variables_reduce) return true;
+        facts const * head;
+        for (uint32_t i = 0, ps = f.m_variable_params; ps; i++, ps >>= 1)
+            if ((ps & 1) && type_reduces(arg(i), 0, head)) return true;
+        return false;
+    }
+    // Looks for the parameters that are such a type's head, and whether another head may be reduced.
+    void read_variables(uint32_t id, facts & f) {
+        f.m_read_variables = true;
+        expr const * t = &m_table.info(id).get_type();
+        size_t prefix = f.m_num_params + 1 + f.m_num_discrs;
+        for (size_t n = 0; n < prefix + f.m_num_alts && is_pi(*t); n++, t = &binding_body(*t)) {
+            if (n < prefix) continue;
+            size_t k = n;
+            for (expr const * a = &binding_domain(*t); is_pi(*a); a = &binding_body(*a), k++) {
+                f.m_num_variables++;
+                expr const * d = &binding_domain(*a);
+                size_t m = k;
+                for (; is_pi(*d); d = &binding_body(*d)) m++;
+                d = &get_app_fn(*d);
+                if (is_sort(*d)) continue;
+                if (is_bvar(*d) && bvar_idx(*d).is_small() && bvar_idx(*d).get_small_value() < m) {
+                    size_t i = m - 1 - bvar_idx(*d).get_small_value();
+                    if (i >= n) continue;       // a variable of the alternative
+                    if (i < f.m_num_params && i < 32) { f.m_variable_params |= 1u << i; continue; }
+                } else if (kind(d->raw()) == expr_kind::Const) {
+                    facts const * head;
+                    if (!type_reduces({d->raw(), nullptr}, 0, head)) continue;
+                }
+                f.m_variables_reduce = true;
+            }
+        }
+    }
     // `reduceMatcher?` of an application of the matcher `id`. With `in_smart`, what blocks it is looked at too.
     result reduce_matcher(state & s, uint32_t id, bool in_smart) {
-        note(ev_matcher);
         facts const f = *facts_at(id);
         size_t n = num_args(s), prefix = f.m_num_params + 1 + f.m_num_discrs, total = prefix + f.m_num_alts;
         if (n < total) return result::nothing;
         if (!fits(id, s.m_head.m_term)) return give_up(odd_levels);
         if (!config(beta_bit)) return give_up(no_beta);
         if (m_next_alt + f.m_num_alts > g_num_alts) return give_up(many_alternatives);
+        // Lean infers the type of the matcher's value. Where it keeps no types of parts, as of those with metavariables
+        // in their universes, it may infer them again and again, and the declaration does not tell how often.
+        if (!m_keeps_types || open_universes(s.m_head)) return give_up(open_matcher);
         unsigned t = get_transparency();
         bool low = t == reducible || t == instances || t == implicit;
+        note(ev_matcher);
+        note(ev_alternative, f.m_num_alts);
+        if (low) note(ev_dite_term, f.m_dite_size);
+        note_instance(id, m_table.info(id).get_value().raw(), s.m_head);
+        closure motive = looked_up(arg(f.m_num_params));
+        size_t binders = 0;
+        for (; kind(motive.m_term) == expr_kind::Lambda; binders++) motive.m_term = part(motive.m_term, 2);
+        // As Lean makes a variable for an alternative, it asks whether the variable's type is a class, for which it may
+        // reduce this type. Where it does not know by the head, it also makes the alternative's own variables, puts
+        // them into the types, and asks about theirs.
+        facts const * head = nullptr;
+        if (type_reduces(motive, binders, head)) return give_up(type_reduced);
+        bool asks = head && head->m_definition && (t == by_default || t == all);
+        if (asks) {
+            if (variables_reduce(id)) return give_up(type_reduced);
+            note(ev_class, f.m_num_alts);
+            note(ev_class_variable, facts_at(id)->m_num_variables);
+            note(ev_term, f.m_alts_size);
+        }
+        // It finds these types in the matcher's, in which it puts in the arguments before the alternatives, and
+        // reduces what applies one that is a function, as the motive: each time it copies the function's body.
+        note(ev_term, total + f.m_alts_size);
+        for (size_t i = 0; i < prefix; i++) {
+            closure a = looked_up(arg(i));
+            if (kind(a.m_term) != expr_kind::Lambda) continue;
+            size_t k = m_costs.m_copies.applied(*f.m_alts, prefix - 1 - i);
+            if (asks) k = i == f.m_num_params ? 2 * k - 1 : 2 * k;      // once the motive gives the type of the result
+            if (k > 0) note(ev_term, k * m_costs.m_copies.at_arguments(as_expr(a.m_term)));
+        }
+        // The type of the value at these universes is kept.
+        uint64_t inferring = constant_facts::reader::inferring(m_config);
+        if (m_costs.first(hash(universes_key(s.m_head), inferring))) {
+            note(ev_matcher_type, total);
+            note(ev_matcher_type_term, f.m_value_size);
+        }
         closure v = value_at(id, low ? f.m_value : m_table.info(id).get_value().raw(), s.m_head);
-        weigh(id);
         // Lean makes a variable for each alternative that the type of the value, applied to the prefix, has.
         for (size_t i = 0; i < total; i++) {
             if (kind(v.m_term) != expr_kind::Lambda) return give_up(matcher_shape);
             v.m_term = part(v.m_term, 2);
         }
-        unsigned first = m_next_alt;
+        unsigned first_alt = m_next_alt;
         m_next_alt += f.m_num_alts;
+        note_values(v.m_term, total);
         v.m_frame = new_frame(total, v.m_frame);
         for (size_t i = 0; i < prefix; i++) v.m_frame->m_slots[i] = {arg(i), nullptr};
         for (size_t i = 0; i < f.m_num_alts; i++)
-            v.m_frame->m_slots[prefix + i] = {{g->m_alts[first + i].raw(), nullptr}, nullptr};
+            v.m_frame->m_slots[prefix + i] = {{g->m_alts[first_alt + i].raw(), nullptr}, nullptr};
         state x = enter(v);
         {
             saved_config c(*this);
@@ -748,19 +957,21 @@ private:
         term h = x.m_head.m_term;
         if (kind(h) == expr_kind::FVar && is_alt(h)) {
             for (size_t i = 0; i < f.m_num_alts; i++) {
-                if (h != g->m_alts[first + i].raw()) continue;
+                if (h != g->m_alts[first_alt + i].raw()) continue;
+                note(ev_term, num_args(x) + (n - total));
                 // The alternative takes the arguments that it got before those behind the matcher's own.
                 closure a = m_stack[x.m_base - 1 - (prefix + i)];
                 m_stack.erase(m_stack.begin() + (x.m_base - total), m_stack.begin() + x.m_base);
-                m_next_alt = first;     // the variables are gone
+                m_next_alt = first_alt;     // the variables are gone
                 now(s, a);
                 return as_result(head_beta(s));
             }
         }
-        if (!in_smart) { leave(x); m_next_alt = first; return result::nothing; }
+        if (!in_smart) { leave(x); m_next_alt = first_alt; return result::nothing; }
         term m;
         result r = stuck(x, m);
         leave(x);
+        m_next_alt = first_alt;
         // An instance may be found for the metavariable.
         return r == result::done ? give_up(smart_stuck) : r;
     }
@@ -788,19 +999,22 @@ private:
     static bool is_sum(term c) {
         return is_constant(c, name_of(op_add)) || is_constant(c, g->m_add) || is_constant(c, g->m_hadd);
     }
+    // Whether `isOffset?` may find a sum with `h` at its head, or find something else there: it goes past metadata and
+    // annotations, and puts in the value of a metavariable.
+    bool may_be_sum(term h) const {
+        if (kind(h) == expr_kind::MData) return true;
+        if (kind(h) == expr_kind::MVar) return assigned(h) || is_delayed(h);
+        if (kind(h) != expr_kind::Const) return false;
+        for (name const & n : g->m_annotations) if (is_constant(h, n)) return true;
+        return is_sum(h);
+    }
     // Whether `cleanupNatOffsetMajor` may change `x`.
     bool may_be_offset(state & x, bool & r) {
-        r = false;
-        term h = x.m_head.m_term;
-        if (kind(h) == expr_kind::MData) { r = true; return true; }
-        if (kind(h) != expr_kind::Const) return true;
-        if (is_sum(h)) { r = true; return true; }
-        if (!is_constant(h, name_of(op_succ)) || num_args(x) == 0) return true;
+        r = may_be_sum(x.m_head.m_term);
+        if (r || !is_constant(x.m_head.m_term, name_of(op_succ)) || num_args(x) == 0) return true;
         state y = enter(m_stack[x.m_base]);
         if (!settle(y)) return false;
-        h = y.m_head.m_term;
-        r = kind(h) == expr_kind::MData ||
-            (kind(h) == expr_kind::Const && (is_constant(h, name_of(op_succ)) || is_sum(h)));
+        r = may_be_sum(y.m_head.m_term) || is_constant(y.m_head.m_term, name_of(op_succ));
         leave(y);
         return true;
     }
@@ -854,6 +1068,8 @@ private:
         for (size_t i = first; i > 0; i--) rev.push_back(m_stack[x.m_base - i]);
         m_stack.resize(x.m_base - (major_idx + 1));
         for (closure const & a : rev) m_stack.push_back(a);
+        note(ev_term, m_costs.m_copies.at_universes(rule.get_rhs()));
+        note(ev_term, num_args(s));
         now(s, value_at(id, rule.get_rhs().raw(), s.m_head));
         bind(s);
         return result::done;
@@ -891,9 +1107,10 @@ private:
     // `whnf`
     bool whnf(state & s) {
         size_t depth = m_depth;
+        m_normalizing++;
         while (true) {
             // Each step is a recursive call in Lean.
-            if (m_max_depth != 0 && m_depth + g_room >= m_max_depth) return leave_to_lean(deep);
+            if (m_max_depth != 0 && m_depth + g_room >= m_max_depth) return leave_to_lean(near_limit);
             m_depth++;
             if (!easy(s)) return false;
             expr_kind k = kind(s.m_head.m_term);
@@ -909,6 +1126,7 @@ private:
             break;
         }
         m_depth = depth;
+        m_normalizing--;
         return true;
     }
 
@@ -938,6 +1156,7 @@ private:
     result nat_value(closure c, term & v) {
         term a = make(c);
         if (has_expr_mvar(as_expr(a))) {
+            note_instantiated(&a, 1);
             unsigned budget = 64;
             return stays_open(a, budget) ? result::nothing : give_up(nat_mvar);
         }
@@ -965,6 +1184,8 @@ private:
         if (o == no_op) return result::nothing;
         // Up to v4.34.0 Lean runs the compiled code of the argument (`reduceNative?`).
         if (o == op_compiled_bool || o == op_compiled_nat) return give_up(compiled_code);
+        // The greatest exponent is an option (`checkExponent`).
+        if (o == op_pow || o == op_shl) return give_up(option_read);
         if ((o == op_succ) != (n == 1)) return result::nothing;
         note(ev_nat);
         term a, b;
@@ -990,11 +1211,6 @@ private:
             case op_shr: v = of(lean_nat_shiftr(x.raw(), y.raw())); break;
             case op_beq: v = lean_nat_eq(x.raw(), y.raw()) ? g->m_true.raw() : g->m_false.raw(); break;
             case op_ble: v = lean_nat_le(x.raw(), y.raw()) ? g->m_true.raw() : g->m_false.raw(); break;
-            case op_pow: case op_shl:
-                if (!y.is_small() || y.get_small_value() > std::min<uint64_t>(m_options >> opt_exponent_shift, 4096))
-                    return give_up(large_number);
-                v = of(o == op_pow ? lean_nat_pow(x.raw(), y.raw()) : lean_nat_shiftl(x.raw(), y.raw()));
-                break;
             default: return result::nothing;
             }
         }
@@ -1004,49 +1220,19 @@ private:
     }
 
     bool unfolds(facts const & f) const { return (f.m_unfolds >> setting()) & 1; }
-    // Notes how many nodes Lean makes as it puts arguments and universes into the value of the constant `id`.
-    void weigh(uint32_t id) {
-        facts & f = m_keeper.m_facts[id];
-        if (LEAN_UNLIKELY(!f.m_weighed)) {
-            f.m_weighed = true;
-            f.m_nodes = count_nodes(m_table.info(id).get_value());
-        }
-        note(ev_nodes, f.m_nodes);
+    // Whether variables or metavariables are in what `c` stands for.
+    bool is_open(closure c) {
+        auto open = [](term t) { return has_fvar(as_expr(t)) || has_expr_mvar(as_expr(t)); };
+        return open(c.m_term) || (c.m_frame && has_loose_bvars(as_expr(c.m_term)) && open(make(c)));
     }
-    // The nodes of a value's body with loose variables, and half of those with universe parameters: often the instance
-    // of the constant at its universes is in Lean's cache.
-    static uint32_t count_nodes(expr const & v) {
-        uint32_t loose = 0, with_params = 0;
-        std::unordered_set<object *> seen;
-        buffer<expr const *> todo;
-        expr const * b = &v;
-        while (is_lambda(*b)) b = &binding_body(*b);
-        todo.push_back(b);
-        while (!todo.empty() && seen.size() < 4096) {
-            expr const & e = *todo.back();
-            todo.pop_back();
-            if (!(has_loose_bvars(e) || has_param_univ(e)) || is_bvar(e) || !seen.insert(e.raw()).second) continue;
-            loose += has_loose_bvars(e);
-            with_params += has_param_univ(e);
-            switch (e.kind()) {
-            case expr_kind::App: todo.push_back(&app_fn(e)); todo.push_back(&app_arg(e)); break;
-            case expr_kind::Lambda: case expr_kind::Pi:
-                todo.push_back(&binding_domain(e));
-                todo.push_back(&binding_body(e));
-                break;
-            case expr_kind::Let:
-                todo.push_back(&let_type(e));
-                todo.push_back(&let_value(e));
-                todo.push_back(&let_body(e));
-                break;
-            case expr_kind::MData: todo.push_back(&mdata_expr(e)); break;
-            case expr_kind::Proj: todo.push_back(&proj_expr(e)); break;
-            default: break;
-            }
-        }
-        return loose + (with_params + 1) / 2;
+    // Whether Lean is to take the next step of `s`, as it depends on an option: Lean keeps the normal forms of closed
+    // terms, and finds them again when the option has changed.
+    bool is_kept(state const & s) {
+        if (m_normalizing == 0) return false;
+        if (s.m_whole.m_term ? is_open(s.m_whole) : is_open(s.m_head)) return false;
+        if (!s.m_whole.m_term) for (size_t i = s.m_base; i < m_stack.size(); i++) if (is_open(m_stack[i])) return false;
+        return !leave_to_lean(option_read);
     }
-
     // `unfoldDefinition?` of a settled state
     result unfold(state & s) {
         term f = s.m_head.m_term;
@@ -1056,8 +1242,12 @@ private:
         facts const * p = facts_of(f, id);
         if (!p) return result::failed;
         if (num_args(s) == 0) {
-            if (!p->m_definition || !unfolds(*p) || ((m_options & opt_smart_unfolding) && p->m_has_smart))
-                return result::nothing;
+            if (!p->m_definition || !unfolds(*p)) return result::nothing;
+            if (m_options & opt_smart_unfolding) note(ev_term, p->m_long_name);
+            if (p->m_has_smart) {
+                if (is_kept(s)) return result::failed;
+                if (m_options & opt_smart_unfolding) return result::nothing;
+            }
             note(ev_unfold);
             return unfold_at(s, id);
         }
@@ -1066,14 +1256,20 @@ private:
             return t == instances || t == implicit ? unfold_proj(s) : result::nothing;
         }
         if (!fits(id, f)) return result::nothing;
-        if (m_options & opt_smart_unfolding) {
-            if (p->m_smart != table::none) return unfold_smart(s, *p);
-            if (p->m_head == matcher) return result::nothing;
+        if (m_options & opt_smart_unfolding) note(ev_term, p->m_long_name);
+        if (p->m_smart != table::none || p->m_head == matcher) {
+            if (is_kept(s)) return result::failed;
+            if (m_options & opt_smart_unfolding) {
+                if (p->m_head != matcher) return unfold_smart(s, *p);
+                note(ev_term, 19);      // what Lean knows of the matcher, which it looks up
+                return result::nothing;
+            }
         }
         // `unfoldDefault`
         note(ev_unfold);
-        bool further = (m_options & opt_reducible_class_field) && get_transparency() == reducible &&
-            p->m_class_projection;
+        bool further = get_transparency() == reducible && p->m_class_projection;
+        if (further && is_kept(s)) return result::failed;
+        further = further && (m_options & opt_reducible_class_field);
         unfold_at(s, id);
         return further && project_instance(s) == result::failed ? result::failed : result::done;
     }
@@ -1101,9 +1297,12 @@ private:
         uint32_t id;
         facts const * p = facts_of(s.m_head.m_term, id);
         if (!p) return result::failed;
-        if (!p->m_definition || !p->m_class_projection ||
-            !((p->m_unfolds >> (by_default * 2 + config(at_matcher_bit))) & 1) ||
-            !fits(id, s.m_head.m_term)) return result::nothing;
+        if (!p->m_class_projection) return result::nothing;
+        if (!p->m_definition || !((p->m_unfolds >> (by_default * 2 + config(at_matcher_bit))) & 1) ||
+            !fits(id, s.m_head.m_term)) {
+            note(ev_term, 10);      // what Lean takes to find that it is a theorem or not to be unfolded
+            return result::nothing;
+        }
         note(ev_unfold_proj);
         // `s` stays where the instance does not reduce to a constructor.
         state x = {s.m_head, m_stack.size(), {nullptr, nullptr}, false};
@@ -1175,22 +1374,32 @@ private:
         replace_by(s, x);
         return result::done;
     }
+    // What `stays` has gone through, as Lean does each time, of which there may be so much.
+    struct passed { unsigned m_terms = 0, m_below = 0, m_binders = 0; };
+    static constexpr unsigned g_max_passed = 256;
+    void note_passed(passed const & p) {
+        note(ev_smart_node, p.m_terms);
+        note(ev_smart_below, p.m_below);
+        note(ev_smart_binder, p.m_binders);
+    }
     // Where the arguments of the constant that is unfolded are on the stack, and which of them are known to stay
     // (`stays`).
-    struct smart_arguments { size_t m_begin, m_end; buffer<term, 16> m_stay; };
+    struct smart_arguments { size_t m_begin, m_end; buffer<std::pair<term, passed>, 16> m_stay; };
     // Whether `smartUnfoldingReduce?.go` rebuilds `e` as it is: it holds no mark, and no binder that making a function
     // again changes (a type that is beta-reduced, a `let` whose variable is not used, or values put in for
     // metavariables).
-    bool stays(term e, bool below_binder, unsigned & budget) {
+    bool stays(term e, bool below_binder, passed & so_far) {
         while (true) {
-            if (budget == 0) return false;
-            budget--;
+            if (so_far.m_terms == g_max_passed) return false;
+            so_far.m_terms++;
+            so_far.m_below += below_binder;
             switch (kind(e)) {
-            case expr_kind::App: if (!stays(arg_of(e), below_binder, budget)) return false; e = fn_of(e); break;
+            case expr_kind::App: if (!stays(arg_of(e), below_binder, so_far)) return false; e = fn_of(e); break;
             case expr_kind::Proj: e = part(e, 2); break;
             case expr_kind::MData: if (annotated(e, g->m_match)) return false; e = arg_of(e); break;
             case expr_kind::Lambda: {
                 if (!below_binder && has_expr_mvar(as_expr(e))) return false;
+                so_far.m_binders++;
                 below_binder = true;
                 term t = head_of(part(e, 1));
                 while (kind(t) == expr_kind::MData) t = arg_of(t);
@@ -1246,19 +1455,20 @@ private:
     term smart_rebuild(term e, smart_arguments & a) {
         if (!step()) return nullptr;
         note(ev_smart_node);
-        for (term x : a.m_stay) if (x == e) return e;
+        for (auto const & x : a.m_stay) if (x.first == e) { note_passed(x.second); return e; }
         for (size_t i = a.m_begin; i < a.m_end; i++) {
             if (m_stack[i].m_term != e || m_stack[i].m_frame) continue;
-            unsigned budget = 256;
-            if (!stays(e, false, budget)) break;
-            a.m_stay.push_back(e);
+            passed p;
+            if (!stays(e, false, p)) break;
+            note_passed(p);
+            a.m_stay.push_back({e, p});
             return e;
         }
         switch (kind(e)) {
         case expr_kind::Let: m_reason = smart_binder; return nullptr;
         case expr_kind::Lambda: {
-            unsigned budget = 256;
-            if (stays(e, false, budget)) return e;
+            passed p;
+            if (stays(e, false, p)) { note_passed(p); return e; }
             m_reason = smart_binder;
             return nullptr;
         }
@@ -1307,9 +1517,10 @@ private:
             case expr_kind::Proj: if (!go_to(s, {part(t, 2), s.m_head.m_frame})) return result::failed; break;
             case expr_kind::MVar: {
                 object * v = assigned(t);
+                note_instantiated(&t, 1);
+                note_arguments(s);
                 if (!v) { m = t; return is_delayed(t) ? give_up(delayed) : result::done; }
-                now(s, {v, nullptr});
-                if (num_args(s) > 0 && !head_beta(s)) return result::failed;
+                if (!take_value(s, v)) return result::failed;
                 break;
             }
             case expr_kind::Const: {
@@ -1322,6 +1533,49 @@ private:
             default: return result::nothing;
             }
         }
+    }
+    // `instantiateMVars` where `v` is the value of the metavariable at the head of `s`: a function takes the arguments.
+    bool take_value(state & s, term v) {
+        now(s, {v, nullptr});
+        size_t n = num_args(s), k = 0;
+        if (n == 0) return true;
+        term t = v;
+        while (k < n && (kind(t) == expr_kind::Lambda || kind(t) == expr_kind::MData)) {
+            k += kind(t) == expr_kind::Lambda;
+            t = part(t, kind(t) == expr_kind::Lambda ? 2 : 1);
+        }
+        if (k < n) {
+            // Lean goes on past a `let`, and reduces an application of a metavariable with a value by itself first.
+            term h = head_of(t);
+            if (kind(t) == expr_kind::Let || (h != t && kind(h) == expr_kind::MVar && (assigned(h) || is_delayed(h))))
+                return leave_to_lean(applied_value);
+        }
+        bind(s);
+        return true;
+    }
+    // What `instantiateMVars` copies of the arguments of `s`
+    void note_arguments(state & s) {
+        buffer<term, 24> as;
+        for (size_t i = s.m_base; i < m_stack.size(); i++) {
+            if (has_mvar(m_stack[i])) as.push_back(make(m_stack[i]));
+        }
+        if (!as.empty() && note_instantiated(as.data(), as.size()) > 0) note(ev_term, num_args(s));
+    }
+    // Lean asks for the `FunInfo` of the constant at the head of `s` here, which it keeps for the run of `MetaM`. Where
+    // it would not realize one but compute it, counting each step, it is Lean's to do so.
+    bool note_fun_info(state const & s) {
+        static constexpr uint64_t read_bits = 0xFE7000;
+        static uint64_t const realizing = lean_turbo_realizing_config(lean_box(0));
+        if ((m_options & opt_realizes) && get_transparency() != all && (m_config & read_bits) == realizing) {
+            if (open_universes(s.m_head) && m_costs.first(hash(universes_key(s.m_head), m_config))) note(ev_fun_info);
+            return true;
+        }
+        term f = make(s.m_head);
+        uint64_t h = lean_uint64_mix_hash(m_config, lean_uint64_mix_hash(hash(as_expr(f)), 11));
+        return find_key(m_fun_infos, h, [&](b_obj_arg k) {
+            return lean_ctor_get_uint64(k, info_key_fields * sizeof(void *)) == m_config &&
+                lean_is_scalar(lean_ctor_get(k, info_key_nargs)) && expr_field(k, info_key_expr) == as_expr(f);
+        }) || leave_to_lean(fun_info);
     }
     // `s` becomes the weak-head normal form of its part `c`.
     bool go_to(state & s, closure c) {
@@ -1364,10 +1618,13 @@ private:
             if (r != result::nothing) return r;
         }
         if (!of_class) return result::nothing;
+        if (!fits(id, s.m_head.m_term)) return give_up(odd_levels);
         note(ev_stuck_args);
+        if (!note_fun_info(s)) return result::failed;
         // The explicit arguments, as the type of the constant has them.
         expr const * t = &m_table.info(id).get_type();
         for (size_t i = 0; i < n; i++) {
+            note(ev_stuck_arg);
             while (is_mdata(*t)) t = &mdata_expr(*t);
             if (!is_pi(*t)) return give_up(stuck_binder);
             if (binding_info(*t) == binder_info::Default) {
@@ -1382,10 +1639,12 @@ private:
     }
 
 public:
-    reducer(keeper & k, table & t, b_obj_arg env, b_obj_arg lctx, b_obj_arg mctx, uint64_t options, uint64_t config,
-            size_t depth, size_t max_depth, uint8_t zeta_delta) :
-        m_keeper(k), m_table(t), m_stack(k.m_stack), m_env(env), m_lctx(lctx), m_mctx(mctx),
-        m_options(options), m_config(config),
+    reducer(keeper & k, table & t, b_obj_arg env, b_obj_arg lctx, b_obj_arg meta_state, uint64_t options,
+            uint64_t config, size_t depth, size_t max_depth, uint8_t zeta_delta) :
+        m_keeper(k), m_costs(k.m_costs), m_table(t), m_stack(k.m_stack), m_env(env), m_lctx(lctx),
+        m_mctx(lean_ctor_get(meta_state, meta_mctx)),
+        m_fun_infos(lean_ctor_get(lean_ctor_get(meta_state, meta_cache), meta_cache_fun_infos)),
+        m_options(options), m_config(config & ~g_keeps_nothing), m_keeps_types(!(config & g_keeps_nothing)),
         m_depth(depth), m_max_depth(max_depth), m_zeta_delta(zeta_delta),
         m_first_made(k.m_made.size()), m_first_arg(k.m_stack.size()),
         m_mark(k.m_arena.now()) {
@@ -1404,18 +1663,6 @@ public:
     // The answer to `o` about `e`, to be kept by the caller.
     object * answer(op o, term e) {
         m_work = g_question_prices[o];
-        if (o <= op_core_at_def_eq) {
-            // Most questions: a constant, or an application of one, that nothing reduces
-            term h = head_of(e);
-            if (kind(h) == expr_kind::Const) {
-                if (h == e || !config(iota_bit)) return hold(e);
-                note(ev_const_app);
-                uint32_t id;
-                facts const * p = facts_of(h, id);
-                if (!p) return hold(g->m_ask);
-                if (p->m_head == inert) return hold(e);
-            }
-        }
         // The values put in for loose variables must not have any themselves.
         if (has_loose_bvars(as_expr(e))) { m_reason = loose_variable; return hold(g->m_ask); }
         // Where Lean answers, it asks again at each step of its own, about what is left to do. So little is spent in
@@ -1435,8 +1682,19 @@ public:
             }
         }
         object * r = reduce(o, e);
-        if (LEAN_UNLIKELY(m_reason != answered)) m_keeper.m_in_vain += m_work;
-        else if (LEAN_UNLIKELY(m_work > g_long && key != 0)) m_keeper.m_long[(key >> 1) & 255] = key;
+        // A count of copies ends at `copy_counts::g_many`: where one has, Lean counts more than is charged here.
+        static_assert(copy_counts::g_many >= g_max_work);
+        if (LEAN_UNLIKELY(m_reason == answered && m_work >= g_max_work)) {
+            m_reason = long_run;
+            lean_dec(r);
+            r = hold(g->m_ask);
+        }
+        if (LEAN_UNLIKELY(m_reason != answered)) {
+            m_keeper.m_in_vain += m_work;
+            m_costs.take_back();
+        } else if (LEAN_UNLIKELY(m_work > g_long && key != 0)) {
+            m_keeper.m_long[(key >> 1) & 255] = key;
+        }
         return r;
     }
 private:
@@ -1478,8 +1736,8 @@ static void initialize() {
     g->m_nat_succ = mk_const(name{"Nat", "succ"});
     g->m_true = mk_const(name{"Bool", "true"});
     g->m_false = mk_const(name{"Bool", "false"});
-    char const * ops[] = {"", "succ", "add", "sub", "mul", "div", "mod", "pow", "gcd", "beq", "ble", "land", "lor", "xor",
-                          "shiftLeft", "shiftRight"};
+    char const * ops[] = {"", "succ", "add", "sub", "mul", "div", "mod", "pow", "gcd", "beq", "ble", "land", "lor",
+                          "xor", "shiftLeft", "shiftRight"};
     for (unsigned i = 1; i < op_compiled_bool; i++) g->m_names[i] = name{"Nat", ops[i]};
     g->m_names[op_compiled_bool] = name{"Lean", "reduceBool"};
     g->m_names[op_compiled_nat] = name{"Lean", "reduceNat"};
@@ -1503,6 +1761,11 @@ static void initialize() {
     for (object * o : {g->m_nat_zero.raw(), g->m_nat_succ.raw(), g->m_true.raw(), g->m_false.raw(), g->m_ask,
                        g->m_none})
         mark_persistent(o);
+    g->m_annotations[0] = name("outParam");
+    g->m_annotations[1] = name("semiOutParam");
+    g->m_annotations[2] = name("optParam");
+    g->m_annotations[3] = name("autoParam");
+    for (name const & n : g->m_annotations) mark_persistent(n.raw());
     for (name const * n : {&g->m_dite, &g->m_match, &g->m_match_alt, &g->m_acc_rec, &g->m_wf_rec,
                            &g->m_of_nat, &g->m_neg, &g->m_add, &g->m_hadd})
         mark_persistent(n->raw());
@@ -1521,20 +1784,33 @@ static object * answer(op o, b_obj_arg e, uint64_t config, uint8_t zeta_delta, b
     k.check();
     uint64_t opts = k.options_of(options);
     if (!(opts & opt_answers)) { why = option_set; return g->m_ask; }
-    object * env = lean_ctor_get(lean_to_ref(core_state)->m_value, 0);
+    object * env = lean_ctor_get(lean_to_ref(core_state)->m_value, core_env);
     table * t = k.table_of(env, why);
     if (!t) return g->m_ask;
-    object * mctx = lean_ctor_get(lean_to_ref(meta_state)->m_value, 0);
-    reducer r(k, *t, env, lctx, mctx, opts, config, lean_unbox(depth), lean_unbox(max_depth), zeta_delta);
+    if (o <= op_core_at_def_eq) {
+        // Most questions: a constant, or an application of one, that nothing reduces.
+        term h = head_of(e);
+        if (kind(h) == expr_kind::Const && (h == e || k.is_inert(*t, h))) {
+            why = answered;
+            work = g_question_prices[o] + (h == e ? 0 : g_prices[ev_const_app]);
+            return hold(e);
+        }
+    }
+    k.m_costs.begin(core_state, meta_state);
+    reducer r(k, *t, env, lctx, lean_to_ref(meta_state)->m_value, opts, config, lean_unbox(depth),
+              lean_unbox(max_depth), zeta_delta);
     object * a = r.answer(o, e);
     why = a == g->m_ask ? r.m_reason : answered;
+    // Lean may have kept the answer to a question of the same kind that was answered here, and then needs no recursion.
+    if (LEAN_UNLIKELY(why == near_limit)) lean_dec(lean_turbo_note_undecided());
     work = r.work();
     return a;
 }
 }
 
 /* Answers a question about the reduction of `e` as `Lean.Meta` does (`weak_head::op`): the term, `Expr.bvar 1` for
-   `none`, or `Expr.bvar 0` where Lean's function is to answer. `s` and `cs` are the references that hold the states of
+   `none`, or `Expr.bvar 0` where Lean's function is to answer. `config` is the configuration's key, with its highest
+   bit set where `inferType` keeps nothing (`cacheInferType`), `s` and `cs` are the references that hold the states of
    `MetaM` and `CoreM`. */
 extern "C" LEAN_EXPORT obj_res lean_turbo_reduce(b_obj_arg e, uint8_t op, uint8_t zeta_delta, uint64_t config,
                                                  b_obj_arg lctx,

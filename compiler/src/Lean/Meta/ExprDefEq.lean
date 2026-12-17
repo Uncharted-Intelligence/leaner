@@ -1983,24 +1983,24 @@ private def withProofIrrelTransparency (k : MetaM α) : MetaM α := do
 `true` and `undef`, 4 for `undef` where Lean infers the type of `e` to find that it is no proof, as the declaration of
 the structure says whose field `e` is, and 3 where Lean's function is to answer. -/
 @[extern "lean_turbo_is_proof"]
-private opaque isProofByDecls (e : @& Expr) (env : @& Environment) (lctx : @& LocalContext)
-    (mctx : @& MetavarContext) : BaseIO UInt8
+private opaque isProofByDecls (e : @& Expr) (configKey : UInt64) (lctx : @& LocalContext) (s : @& IO.Ref Meta.State)
+    (cs : @& IO.Ref Core.State) : BaseIO UInt8
 
 /-- How many recursive calls inferring the type of a field may take: with less room than that below `maxRecDepth`, the
 unifier infers it, as Lean does. -/
 private def fieldTypeDepth : Nat := 128
 
-/-- `isProofQuick e`, or `false` where Lean infers the type of `e` to find that it is no proof. -/
-private def isProofAtDefEq (e : Expr) : MetaM LBool := do
-  if (← getOptions).natNeZero Options.sharedScopeName then
-    let r ← isProofByDecls e (← getEnv) (← getLCtx) (← getMCtx)
+/-- `isProofQuick e`, or `false` where Lean infers the type of `e` to find that it is no proof. Lean finds it where it
+traces or counts what it unfolds on the way. -/
+private def isProofAtDefEq (e : Expr) : MetaM LBool := fun ctx s cctx cs => do
+  let opts := cctx.options
+  if opts.natNeZero Options.sharedScopeName && !opts.hasTrace && !cctx.diag then
+    let r ← isProofByDecls e ctx.nativeConfigKey ctx.lctx s cs
     if r == 0 then return .false
     if r == 1 then return .true
     if r == 2 then return .undef
-    if r == 4 then
-      let ctx ← readThe Core.Context
-      return if ctx.currRecDepth + fieldTypeDepth < ctx.maxRecDepth then .false else .undef
-  isProofQuick e
+    if r == 4 then return if cctx.currRecDepth + fieldTypeDepth < cctx.maxRecDepth then .false else .undef
+  isProofQuick e ctx s cctx cs
 
 private def isDefEqProofIrrel (t s : Expr) : MetaM LBool := do
   if (← getConfig).proofIrrelevance then
@@ -2620,9 +2620,7 @@ private def SharedDefEqSlot.store (slot : SharedDefEqSlot) (result : Bool) (hear
     if size < sharedSynthInstanceShardCapacity then (size + 1, c.insert slot.key (result, heartbeats))
     else (1, ({} : PersistentHashMap _ _).insert slot.key (result, heartbeats))
 
-private def whnfCoreAtDefEq (e : Expr) : MetaM Expr := do
-  let r ← Lean.Turbo.askReduction 1 e
-  unless r matches .bvar _ do return r
+private def whnfCoreAtDefEq (e : Expr) : MetaM Expr := Lean.Turbo.reduceOr 1 e id do
   if backward.isDefEq.lazyWhnfCore.get (← getOptions) then
     withConfig (fun ctx => { ctx with proj := .yesWithDeltaI }) <| whnfCore e
   else

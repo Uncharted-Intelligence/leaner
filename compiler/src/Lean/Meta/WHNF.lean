@@ -296,18 +296,26 @@ private def reduceQuotRec (recVal  : QuotVal) (recArgs : Array Expr) (failK : Un
 `.bvar 1` for `none`, or `.bvar 0` where they are to find it, as the answer takes more than reading what the imports
 declare: a constant that the run declared, a type to infer, terms to unify, an instance to find, something to log.
 `op`: 0 `whnfCore`, 1 `whnfCore` as the unifier asks, 2 `whnf`, 3 `unfoldDefinition?`, 4 `unfoldProjInst?`,
-5 `getStuckMVar?`. `zetaDelta`: 1 if variables with a value are unfolded by name, plus 2 if those unfolded are recorded. -/
+5 `getStuckMVar?`. `zetaDelta`: 1 if variables with a value are unfolded by name, plus 2 if those unfolded are
+recorded. -/
 @[extern "lean_turbo_reduce"]
 private opaque reduceNative (e : @& Expr) (op zetaDelta : UInt8) (config : UInt64) (lctx : @& LocalContext)
-    (s : @& IO.Ref Meta.State) (cs : @& IO.Ref Core.State) (options : @& Options) (depth maxDepth : @& Nat) : BaseIO Expr
+    (s : @& IO.Ref Meta.State) (cs : @& IO.Ref Core.State) (options : @& Options) (depth maxDepth : @& Nat) :
+    BaseIO Expr
 
-/-- `reduceNative` in the current context. -/
-@[inline] def _root_.Lean.Turbo.askReduction (op : UInt8) (e : Expr) : MetaM Expr := fun ctx s cctx cs => do
+/-- `found` of what `reduceNative` answers about `e` in the current context, or `k`, Lean's function, where it is to
+find the answer, or where `asks` is false. Nothing is allocated on the way to `k`, not even a result of `MetaM`, so that
+a run that is answered nothing natively counts Lean's heartbeats. -/
+@[inline] def _root_.Lean.Turbo.reduceOr (op : UInt8) (e : Expr) (found : Expr → α) (k : MetaM α) (asks := true) :
+    MetaM α := fun ctx s cctx cs => do
   -- The bootstrap compiler interprets this function, without the native code.
-  if Internal.isStage0 () || ctx.hasCustomCanUnfoldPredicate then return .bvar 0
-  let zetaDelta : UInt8 := if ctx.trackZetaDelta then (if ctx.zetaDeltaSet.isEmpty then 2 else 3)
-    else if ctx.zetaDeltaSet.isEmpty then 0 else 1
-  reduceNative e op zetaDelta ctx.configKey ctx.lctx s cs cctx.options cctx.currRecDepth cctx.maxRecDepth
+  if !asks || Internal.isStage0 () || ctx.hasCustomCanUnfoldPredicate then k ctx s cctx cs
+  else
+    let zetaDelta : UInt8 := if ctx.trackZetaDelta then (if ctx.zetaDeltaSet.isEmpty then 2 else 3)
+      else if ctx.zetaDeltaSet.isEmpty then 0 else 1
+    let r ← reduceNative e op zetaDelta ctx.nativeConfigKey ctx.lctx s cs cctx.options cctx.currRecDepth
+      cctx.maxRecDepth
+    if r matches .bvar 0 then k ctx s cctx cs else return found r
 
 -- ===========================
 /-! # Helper function for extracting "stuck term" -/
@@ -341,11 +349,8 @@ mutual
     | _             => return none
 
   /-- Return `some (Expr.mvar mvarId)` if metavariable `mvarId` is blocking reduction. -/
-  partial def getStuckMVar? (e : Expr) : MetaM (Option MVarId) := do
-    match ← Lean.Turbo.askReduction 5 e with
-    | .mvar mvarId => return some mvarId
-    | .bvar 1 => return none
-    | _ => pure ()
+  partial def getStuckMVar? (e : Expr) : MetaM (Option MVarId) :=
+    Lean.Turbo.reduceOr 5 e (fun r => if let .mvar mvarId := r then some mvarId else none) do
     match e with
     | .mdata _ e  => getStuckMVar? e
     | .proj _ _ e => getStuckMVar? (← whnf e)
@@ -644,10 +649,8 @@ partial def consumeUnusedLet (e : Expr) (consumeNondep : Bool := false) : Expr :
 Apply beta-reduction, zeta-reduction (i.e., unfold let local-decls), iota-reduction,
 expand let-expressions, expand assigned meta-variables, unfold aux declarations.
 -/
-partial def whnfCore (e : Expr) : MetaM Expr := do
-  let r ← Lean.Turbo.askReduction 0 e
-  unless r matches .bvar _ do return r
-  go e
+partial def whnfCore (e : Expr) : MetaM Expr :=
+  Lean.Turbo.reduceOr 0 e id (go e)
 where
   go (e : Expr) : MetaM Expr := do
     whnfEasyCases e fun e => do
@@ -791,11 +794,8 @@ For example, given `a b : Nat`, the term `a ≤ b` is `LE.le Nat instLENat a b`.
 Unfolding the class field `LE.le` gives `instLENat.1 a b`. This method goes further and
 reduces the instance projection to return `Nat.le a b`.
 -/
-partial def unfoldProjInst? (e : Expr) : MetaM (Option Expr) := do
-  match ← Lean.Turbo.askReduction 4 e with
-  | .bvar 0 => pure ()
-  | .bvar _ => return none
-  | r => return some r
+partial def unfoldProjInst? (e : Expr) : MetaM (Option Expr) :=
+  Lean.Turbo.reduceOr 4 e (fun r => if r matches .bvar _ then none else some r) do
   let f := e.getAppFn
   let .const declName us := f | return none
   unless (← isProjInst declName) do return none
@@ -869,16 +869,9 @@ private def unfoldDefault (fInfo : ConstantInfo) (us : List Level) (e : Expr) : 
     return none
 
 mutual
-  /--
-  Unfold definition using "smart unfolding" if possible.
-  If `ignoreTransparency = true`, then the definition is unfolded even if the transparency setting does not allow it.
-  -/
-  partial def unfoldDefinition? (e : Expr) (ignoreTransparency := false) : MetaM (Option Expr) := do
-    unless ignoreTransparency do
-      match ← Lean.Turbo.askReduction 3 e with
-      | .bvar 0 => pure ()
-      | .bvar _ => return none
-      | r => return some r
+  /-- Lean's `unfoldDefinition?`, apart from the question to the native code, with which one of its paths would count a
+  heartbeat more. -/
+  private partial def unfoldDefinitionByLean? (e : Expr) (ignoreTransparency : Bool) : MetaM (Option Expr) :=
     match e with
     | .app f _ =>
       matchConstAux (ignoreTransparency := ignoreTransparency) f.getAppFn (fun _ => unfoldProjInstWhenInstances? e) fun fInfo fLvls => do
@@ -965,6 +958,14 @@ mutual
           (fun e => do recordUnfold declName; pure (some e))
     | _ => return none
 end
+
+/--
+Unfold definition using "smart unfolding" if possible.
+If `ignoreTransparency = true`, then the definition is unfolded even if the transparency setting does not allow it.
+-/
+partial def unfoldDefinition? (e : Expr) (ignoreTransparency := false) : MetaM (Option Expr) :=
+  Lean.Turbo.reduceOr 3 e (fun r => if r matches .bvar _ then none else some r) (asks := !ignoreTransparency) <|
+    unfoldDefinitionByLean? e ignoreTransparency
 
 def unfoldDefinition (e : Expr) : MetaM Expr := do
   let some e ← unfoldDefinition? e | throwError "failed to unfold definition{indentExpr e}"
@@ -1181,10 +1182,8 @@ private def withWhnfCache (e : Expr) (k : MetaM Expr) : MetaM Expr := do
 
 set_option compiler.ignoreBorrowAnnotation true in
 @[export lean_whnf]
-partial def whnfImp (e : Expr) : MetaM Expr := do
-  let r ← Lean.Turbo.askReduction 2 e
-  unless r matches .bvar _ do return r
-  withIncRecDepth <| whnfEasyCases e fun e => do
+partial def whnfImp (e : Expr) : MetaM Expr :=
+  Lean.Turbo.reduceOr 2 e id <| withIncRecDepth <| whnfEasyCases e fun e => do
     withWhnfCache e do
       withTraceNode `Meta.whnf (fun _ => return m!"Non-easy whnf: {e}") do
         checkSystem "whnf"

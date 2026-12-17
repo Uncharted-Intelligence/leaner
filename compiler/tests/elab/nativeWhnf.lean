@@ -6,7 +6,8 @@ A checked run asks native code for the weak-head normal forms of terms about imp
 native code cannot tell, it leaves the question to them. Both are asked here about the types and values of constants
 all over Lean's library, opened with variables and with metavariables, at each transparency; and then about what the
 native code must leave to Lean, or read as Lean does: constants and attributes of the run, options, the recursion
-limit, variables with values, metavariables with values, literals, and long reductions.
+limit, variables with values, metavariables with values, literals, and long reductions. An answer is also charged what
+Lean's function would count, as an estimate: at least half of it.
 -/
 open Lean Meta
 
@@ -16,7 +17,8 @@ set_option Elab.async false
 elab "private_of% " m:ident x:ident : term => return mkConst (mkPrivateNameCore m.getId x.getId)
 
 def whnfCoreAtDefEq := private_of% Lean.Meta.ExprDefEq Lean.Meta.whnfCoreAtDefEq
-def isProofByDecls := private_of% Lean.Meta.ExprDefEq Lean.Meta.isProofByDecls
+def isProofByDecls (e : Expr) : MetaM UInt8 := fun ctx s _ cs =>
+  (private_of% Lean.Meta.ExprDefEq Lean.Meta.isProofByDecls) e ctx.nativeConfigKey ctx.lctx s cs
 
 /-- The questions, in the order of `weak_head::op`. -/
 def questions : Array String :=
@@ -36,7 +38,7 @@ def byLean (op : UInt8) (e : Expr) : MetaM Expr :=
 
 /-- What the native code answers: `.bvar 0` where it leaves the question to Lean. -/
 def byNative (op : UInt8) (e : Expr) : MetaM Expr :=
-  withOptions (synthInstance.sharedScope.set · 1) <| Lean.Turbo.askReduction op e
+  withOptions (synthInstance.sharedScope.set · 1) <| Lean.Turbo.reduceOr op e id (return .bvar 0)
 
 /-- How many questions were asked and how many of them answered, by kind. -/
 abbrev Counts := IO.Ref (Array (Nat × Nat))
@@ -175,27 +177,24 @@ run_meta discard <| library 200
 -- Literals, arithmetic on them, and what reduces to them.
 run_meta do
   expectTerm "a sum" whnf? `(3 + 4) (ts := every)
-  expectTerm "a power" whnf? `(2 ^ 100) (ts := every)
   expectTerm "a comparison" whnf? `(Nat.ble 3 4) (ts := every)
   expectTerm "a remainder" whnf? `(17 % 5 * 3 - 2)
-  expectTerm "a shift" whnf? `(Nat.shiftLeft 1 200)
   expectTerm "a decision" whnf? `(decide (10 < 20))
   expectTerm "an instance of `Decidable`" whnf? `((inferInstance : Decidable (3 ∣ 9)))
   expectTerm "a successor" whnf? `(Nat.succ (Nat.succ 3))
-  -- A power that Lean refuses, with a message.
-  expectTerm "a large power" whnf? `(2 ^ 100000) (answered := false)
-  withOptions (exponentiation.threshold.set · 8) do
-    expectTerm "a power at the limit" whnf? `(2 ^ 8)
-    expectTerm "a power above the limit" whnf? `(2 ^ 9) (answered := false)
+  -- An option says how large a power Lean computes, and Lean finds what it has computed whatever the option says since.
+  expectTerm "a power" whnf? `(Nat.pow 2 100) (answered := false) (ts := every)
+  expectTerm "a shift" whnf? `(Nat.shiftLeft 1 200) (answered := false) (ts := every)
+  expectTerm "a power below a constructor" whnf? `(some (2 ^ 100)) (ts := every)
 
--- Matchers, structural and well-founded recursion, recursors, quotients, projections, `let`s.
-run_meta do
-  expectTerm "a match" whnf? `(Option.getD (some 3) 4) (ts := every)
-  expectTerm "a match on two values" whnf? `(Option.or none (some 3)) (ts := every)
-  expectTerm "a match with a default" whnf? `(List.headD [3, 4] 5) (ts := every)
-  expectTerm "structural recursion" whnf? `(List.map (· + 1) [1, 2, 3]) (ts := every)
-  expectTerm "structural recursion on a variable" whnf? `(fun xs : List Nat => List.map (· + 1) xs)
-  expectTerm "a fold" whnf? `(List.foldl (· + ·) 0 [1, 2, 3, 4])
+-- Matchers, structural and well-founded recursion, recursors, quotients, projections, `let`s; `x` is a variable.
+set_option hygiene false in
+run_meta withLocalDeclD `x (mkConst ``Nat) fun _ => do
+  expectTerm "a match" whnf? `(Option.getD (some x) 4) (ts := every)
+  expectTerm "a match on two values" whnf? `(Option.or none (some x)) (ts := every)
+  expectTerm "a match with a default" whnf? `(List.headD [x, 4] 5) (ts := every)
+  expectTerm "structural recursion" whnf? `(List.map (· + x) [1, 2, 3]) (ts := every)
+  expectTerm "a fold" whnf? `(List.foldl (· + ·) x [1, 2, 3, 4])
   expectTerm "well-founded recursion" whnf? `(Nat.gcd 12 18) (ts := every)
   expectTerm "a recursor" whnf? `(Nat.rec (motive := fun _ => Nat) 1 (fun _ n => n + 1) 5) (ts := [.all])
   expectTerm "a quotient" whnf? `(Quot.lift (r := fun _ _ : Nat => True) (fun _ => 0) (fun _ _ _ => rfl) (Quot.mk _ 3))
@@ -203,22 +202,36 @@ run_meta do
   expectTerm "a projection of an instance" whnf? `(HAdd.hAdd (3 : Int)) (ts := every)
   expectTerm "a `let`" whnf? `(let x := 3; x + x) (ts := every)
   expectTerm "a `have`" whnf? `(have x := 3; x + x) (ts := every)
-  -- The second list decides only whether the recursion, which is on it, is unfolded at all.
-  expectTerm "recursion on a variable" whnf? `(fun l : List Nat => List.isSublist [] l)
+  withLocalDeclD `xs (← mkAppM ``List #[mkConst ``Nat]) fun _ => do
+    expectTerm "structural recursion on a variable" whnf? `(List.map (· + 1) xs) (ts := every)
+    -- The second list decides only whether the recursion, which is on it, is unfolded at all.
+    expectTerm "recursion with another argument" whnf? `(List.isSublist [] xs) (ts := every)
   let l ← mkFreshExprMVar (← mkAppM ``List #[mkConst ``Nat])
   let nil ← mkAppOptM ``List.nil #[mkConst ``Nat]
   expect "recursion on a metavariable" whnf? (← mkAppM ``List.isSublist #[nil, l]) true
   -- The proof of accessibility is unfolded whatever the transparency.
-  expectTerm "recursion on accessibility" whnf? `(Acc.rec (motive := fun _ _ => Nat) (fun x _ _ => Nat.succ x)
+  expectTerm "recursion on accessibility" whnf? `(Acc.rec (motive := fun _ _ => Nat) (fun y _ _ => Nat.add y x)
     (Nat.div.inductionOn (motive := fun _ _ => Acc Nat.lt 0) 0 0 (fun _ _ _ ih => ih)
       (fun _ _ _ => Acc.intro 0 fun y h => absurd h (Nat.not_lt_zero y))))
-  -- A class field that is reducible: the instance behind it is too.
-  for b in [true, false] do
-    withOptions (backward.whnf.reducibleClassField.set · b) do
-      expectTerm "a reducible class field" whnf? `(([1] : List Nat) ≈ [2]) (ts := every)
 
--- A match looks further into what it matches on than the transparency says: at `Fin.ofNat`, `Char.ofNat` and others.
-run_meta do
+-- Lean keeps the normal forms of closed terms while a check runs, and finds them again when an option that they depend
+-- on has changed. So a step that depends on one is Lean's in such a term, and only there.
+set_option hygiene false in
+run_meta withLocalDeclD `x (mkConst ``Nat) fun _ => do
+  for b in [true, false] do
+    withOptions (smartUnfolding.set · b) do
+      expectTerm "a smart unfolding in a closed term" whnf? `(List.map (· + 1) [1, 2]) (answered := false)
+      expectTerm "a smart unfolding in an open term" whnf? `(List.map (· + x) [1, 2]) (ts := every)
+      expectTerm "a smart unfolding that is asked for" 3 `(List.map (· + 1) [1, 2]) (ts := every)
+    -- A class field that is reducible: the instance behind it is too.
+    withOptions (backward.whnf.reducibleClassField.set · b) do
+      expectTerm "a class field in a closed term" whnf? `(([1] : List Nat) ≈ [2]) (answered := false)
+        (ts := [.reducible])
+      expectTerm "a class field in an open term" whnf? `(([x] : List Nat) ≈ [2]) (ts := every)
+
+/-- The match of an imported declaration on a number, with a number as its result, where that is 0 and where it is
+another one. -/
+def matchOnNumber (n zero succ : Expr) : MetaM Expr := do
   let env ← getEnv
   let type ← elabbed `((motive : Nat → Type) → (n : Nat) → (Unit → motive 0) → ((n : Nat) → motive n.succ) → motive n)
   let some matcher := env.constants.map₁.fold (init := none) fun found? c info =>
@@ -227,13 +240,19 @@ run_meta do
       else if info.toConstantVal.instantiateTypeLevelParams [1] == type then some c else none
     | throwError "no match on a number"
   let nat := mkConst ``Nat
+  return mkApp4 (mkConst matcher [1]) (.lam `n nat nat .default) n (.lam `u (mkConst ``Unit) zero .default) succ
+
+-- A match looks further into what it matches on than the transparency says: at `Fin.ofNat`, `Char.ofNat` and others.
+run_meta do
+  let counts ← IO.mkRef (Array.replicate 6 (0, 0))
   for n in #[mkNatLit 0, mkNatLit 2, ← elabbed `((Fin.ofNat 5 7).val), ← elabbed `((Fin.ofNat 5 5).val),
       ← elabbed `(('a').val.toNat), ← elabbed `(7 % 4)] do
-    let e := mkApp4 (mkConst matcher [1]) (.lam `n nat nat .default) n (.lam `u (mkConst ``Unit) (mkNatLit 7) .default)
-      (.lam `n nat (.bvar 0) .default)
+    let e ← matchOnNumber n (mkNatLit 7) (.lam `n (mkConst ``Nat) (.bvar 0) .default)
     for t in every do
       withTransparency t do
-        for op in [0, 1, 2] do expect "a match on a number" op e true
+        for op in ([0, 1, 2] : List UInt8) do
+          -- At `reducible` an option says whether the instance behind a numeral is unfolded.
+          if t matches .reducible then check counts op e else expect "a match on a number" op e true
 
 -- Variables with a value, as `zetaDelta` and its tracking say.
 run_meta do
@@ -272,6 +291,56 @@ run_meta do
     let later := mkApp (← mkLambdaFVars #[y] k) one
     expect "a metavariable under a binder" whnf? (← instantiateMVars later) false
 
+-- Numbers that are a sum with a literal, or a successor, only once the value of a metavariable is put in: Lean looks at
+-- them as they are when it matches on them (`evalNat`, `isOffset?`), and puts the value in elsewhere.
+run_meta do
+  let nat := mkConst ``Nat
+  let arrow ← mkArrow nat nat
+  let counts ← IO.mkRef (Array.replicate 6 (0, 0))
+  withLocalDeclD `k nat fun k => withLocalDeclD `g arrow fun g => do
+    let succ := mkApp (mkConst ``Nat.succ)
+    let add (a : Expr) (n : Nat) := mkApp2 (mkConst ``Nat.add) a (mkRawNatLit n)
+    let plus (a : Expr) (n : Nat) := mkAppM ``HAdd.hAdd #[a, mkNatLit n]
+    let valued (v type : Expr) : MetaM Expr := do
+      let m ← mkFreshExprMVar type
+      m.mvarId!.assign v
+      return m
+    let motive := Expr.lam `n nat nat .default
+    let step := Expr.lam `n nat (.lam `r nat (.app g (.bvar 1)) .default) .default
+    let list ← mkAppM ``List.cons #[k, ← mkAppOptM ``List.nil #[nat]]
+    for v in #[succ k, ← plus k 1, add k 2, k, mkRawNatLit 3, mkNatLit 3, mkApp2 (mkConst ``id [1]) nat (succ k),
+        ← valued (succ k) nat, .app (← valued (.lam `x nat (succ (.bvar 0)) .default) arrow) k] do
+      let m ← valued v nat
+      for n in #[m, succ m, succ (succ m), add m 1, ← plus m 1, .mdata {} (succ m), succ (.mdata {} m)] do
+        compare counts (mkApp4 (mkConst ``Nat.rec [1]) motive k step n)
+        compare counts (mkApp4 (mkConst ``Nat.casesOn [1]) motive n k g)
+        for c in [``List.drop, ``List.take] do compare counts (← mkAppM c #[n, list])
+        compare counts (mkApp2 (mkConst ``Nat.ble) n (mkRawNatLit 5))
+
+/-- A class with a function, so that an application of it can be stuck. -/
+class Blocked where f : Nat → Nat
+
+-- What blocks an application of a metavariable whose value is a function only once it is reduced, or is no function at
+-- all: Lean puts arguments into a value that is one, and otherwise looks at the application.
+run_meta do
+  let nat := mkConst ``Nat
+  let arrow ← mkArrow nat nat
+  let counts ← IO.mkRef (Array.replicate 6 (0, 0))
+  withLocalDeclD `k nat fun k => do
+    let inst ← mkFreshExprMVar (← mkAppM ``Inhabited #[arrow])
+    let stuck := mkApp2 (mkConst ``Inhabited.default [1]) arrow inst
+    let eta := Expr.lam `y nat (.app stuck (.bvar 0)) .default
+    let zero := mkRawNatLit 0
+    for v in #[stuck, eta, .mdata {} eta, .letE `x nat zero stuck false, .letE `x nat zero stuck true,
+        .letE `x nat zero eta false, .app (.lam `b nat stuck .default) zero, .app (.lam `b nat eta .default) zero,
+        mkApp2 (mkConst ``id [1]) arrow stuck, mkConst ``Nat.succ] do
+      let m ← mkFreshExprMVar arrow
+      m.mvarId!.assign v
+      compare counts (.app m k)
+      compare counts (.app (.mdata {} m) k)
+  unless (← counts.get).all fun (asked, answered) => answered * 2 ≥ asked do
+    throwError "of these questions only so many were answered: {← counts.get}"
+
 -- What the run itself declares is Lean's to look at: constants, attributes, and the smart unfolding of an imported one.
 def mine (n : Nat) : Nat := n + 1
 run_meta do
@@ -282,16 +351,20 @@ run_meta do
 section
 set_option allowUnsafeReducibility true
 attribute [local irreducible] List.map
-run_meta expectTerm "beside a constant made irreducible" whnf? `(List.map (· + 1) [1]) (answered := false)
+set_option hygiene false in
+run_meta withLocalDeclD `x (mkConst ``Nat) fun _ => do
+  expectTerm "beside a constant made irreducible" whnf? `(List.map (· + x) [1]) (answered := false)
 end
-run_meta expectTerm "after that" whnf? `(List.map (· + 1) [1])
+set_option hygiene false in
+run_meta withLocalDeclD `x (mkConst ``Nat) fun _ => do
+  expectTerm "after that" whnf? `(List.map (· + x) [1])
 
 /-! ## When nothing is answered natively -/
 
--- Options that change what reduction does are read; under others Lean's functions say what they do.
-run_meta do
-  let map := `(List.map (· + 1) [1, 2])
-  withOptions (smartUnfolding.set · false) do expectTerm "without smart unfolding" whnf? map (ts := every)
+-- An option of the unifier's is read; under others Lean's functions say what they do.
+set_option hygiene false in
+run_meta withLocalDeclD `x (mkConst ``Nat) fun _ => do
+  let map := `(List.map (· + x) [1, 2])
   withOptions (backward.isDefEq.lazyWhnfCore.set · false) do
     expectTerm "with eager projections" 1 `((1, 2).2)
   let e ← elabbed map
@@ -304,8 +377,8 @@ run_meta do
   depth (· - 200) do expectTerm "further from it" whnf? map
   withOptions (maxRecDepth.set · 0) do depth (fun _ => 5000) do expectTerm "without a limit" whnf? map
 
-/-- `last y`, where `y` is a variable whose value is `add` of another such variable, and so on `n` times, down to `first`.
-A term of `let`s, so that the values nest as deep as that when it is reduced. -/
+/-- `last y`, where `y` is a variable whose value is `add` of another such variable, and so on `n` times, down to
+`first`. A term of `let`s, so that the values nest as deep as that when it is reduced. -/
 def nested (n : Nat) (first : Expr) (add last : Expr → Expr) : Expr :=
   let type := mkConst ``Nat
   let body := n.fold (init := last (.bvar 0)) fun _ _ body => .letE `x type (add (.bvar 0)) body false
@@ -329,11 +402,11 @@ run_meta do
       expect "a blocked sum of values that nest" 5 (blocked 100) true
       expect "a blocked sum of values that nest too deep" 5 (blocked 300) false
 
-/-- A sum that takes about as many steps as `n`. -/
-def long (n : Nat) : MetaM Expr := do
-  let range ← mkAppM ``List.range #[mkNatLit n]
-  let first := .lam `a (mkConst ``Nat) (.lam `b (mkConst ``Nat) (.bvar 1) .default) .default
-  mkAppM ``List.foldl #[first, mkNatLit 0, range]
+/-- A closed number that takes `n` steps, none of which an option changes. -/
+def long (n : Nat) : Expr :=
+  let nat := mkConst ``Nat
+  let step := .lam `n nat (.lam `r nat (.bvar 0) .default) .default
+  mkApp4 (mkConst ``Nat.rec [1]) (.lam `n nat nat .default) (mkRawNatLit 0) step (mkRawNatLit n)
 
 /-- The heartbeats that `x` is charged. -/
 def charge (x : MetaM Unit) : MetaM Nat := do
@@ -342,27 +415,315 @@ def charge (x : MetaM Unit) : MetaM Nat := do
   return (← IO.getNumHeartbeats) - h
 
 run_meta do
-  let short ← mkAppM ``List.map #[mkConst ``Nat.succ, ← mkAppM ``List.range #[mkNatLit 2]]
+  let short := long 2
   discard releaseDefEqFailures
   expect "a short reduction" whnf? short true
   -- A long reduction is Lean's, which looks at its limits as it goes.
-  expect "a long reduction" whnf? (← long 1000) false
+  expect "a long reduction" whnf? (long 1000) false
   -- A closed one that is less long is Lean's when it comes again, as Lean keeps what it finds.
-  let sum ← long 4
-  expect "a reduction of some length" whnf? sum true
-  expect "the same again" whnf? sum false
+  let some_steps := long 40
+  expect "a reduction of some length" whnf? some_steps true
+  expect "the same again" whnf? some_steps false
   -- It is charged about what Lean counts for it.
   discard releaseDefEqFailures
-  let native ← charge do discard <| byNative whnf? sum
+  let native ← charge do discard <| byNative whnf? some_steps
   modify ({ · with cache := {} })
-  let own ← charge do discard <| byLean whnf? sum
+  let own ← charge do discard <| byLean whnf? some_steps
   if native > 2 * own || own > 2 * native then throwError "{native} heartbeats charged, and Lean counts {own}"
   -- What is tried in vain is bounded by what the check counts, and starts anew in the next check.
-  for i in [0:200] do expect "another long reduction" whnf? (← long (1000 + i)) false
-  for i in [0:200] do discard <| byNative whnf? (← long (2000 + i))
+  for i in [0:200] do expect "another long reduction" whnf? (long (1000 + i)) false
+  for i in [0:200] do discard <| byNative whnf? (long (2000 + i))
   expect "after much was tried in vain" whnf? short false
   discard releaseDefEqFailures
   expect "in the next check" whnf? short true
+
+/-! ## What is charged for an answer -/
+
+/-- The heartbeats that `x` is charged, with nothing kept from before. -/
+def fresh (x : MetaM α) : MetaM (α × Nat) := do
+  discard releaseDefEqFailures
+  modify ({ · with cache := {} })
+  modifyThe Core.State ({ · with cache := {} })
+  let h ← IO.getNumHeartbeats
+  let a ← x
+  return (a, (← IO.getNumHeartbeats) - h)
+
+/-- An answer to `op` about `e` must be charged at least half of what Lean's function counts, apart from a few
+heartbeats. A limit on heartbeats relies on that. And not many times as much, so that it is seldom decided anew. With
+`nearly` it must be charged as much, but for a fifth. -/
+def checkCharge (what : MessageData) (op : UInt8) (e : Expr) (answered := true) (most := 4) (nearly := false) :
+    MetaM Unit := do
+  let (a, native) ← fresh (byNative op e)
+  if a == .bvar 0 then
+    if answered then throwError "{what}: {questions[op.toNat]!} was left to Lean"
+    return
+  let own? ← withTheReader Core.Context ({ · with maxHeartbeats := 2000000 }) <| withCurrHeartbeats <|
+    tryCatchRuntimeEx (some <$> fresh (byLean op e)) fun _ => return none
+  let some (_, own) := own? | return
+  if 2 * native + 40 < own || native > most * own + 200 ||
+      nearly && (5 * native + 50 < 4 * own || 4 * native > 5 * own + 50) then
+    throwError "{what}: {questions[op.toNat]!} at {repr (← getTransparency)} is charged {native}, and Lean counts {own}"
+
+/-- `n` times the variable `x`, `f` applied to pairs of them, none of them shared. -/
+partial def manyOf (f x : Expr) (n : Nat) : Expr :=
+  if n ≤ 1 then x else mkApp2 f (manyOf f x (n / 2)) (manyOf f x (n - n / 2))
+
+-- Lean copies what is below a binder as it puts a value in, and natively nothing is copied: the size of what Lean would
+-- have copied is charged, also where the copy is not used.
+run_meta do
+  let nat := mkConst ``Nat
+  let zero := mkRawNatLit 0
+  withLocalDeclD `x nat fun x => do withLocalDeclD `f (← mkArrow nat (← mkArrow nat nat)) fun f => do
+    let sumOf := manyOf f
+    for n in [1, 10, 100, 1000] do
+      let fn (body : Expr) := Expr.lam `y nat body .default
+      let unused (e : Expr) := .app (.lam `z nat (e.liftLooseBVars 0 1) .default) (sumOf (.bvar 0) n)
+      for (what, e) in [("a function", Expr.app (fn (sumOf (.bvar 0) n)) x),
+          ("a function whose argument is not used", .app (fn (unused (.bvar 0))) x),
+          ("a `let`", .letE `y nat x (unused (.bvar 0)) false),
+          ("a `let` in a `let`", .letE `y nat x (.letE `z nat (sumOf (.bvar 0) n) (.bvar 1) false) false),
+          ("a recursor", mkApp4 (mkConst ``Nat.rec [1]) (fn nat) zero (fn (.lam `r nat (unused (.bvar 0)) .default))
+            (mkRawNatLit 2)),
+          ("a match", ← matchOnNumber (mkRawNatLit 5) zero (fn (unused (.bvar 0)))),
+          ("a projection", .proj ``Prod 0 (.app (fn (mkApp4 (mkConst ``Prod.mk [0, 0]) nat nat (.bvar 0)
+            (sumOf (.bvar 0) n))) x))] do
+        for op in [0, 1, 2] do checkCharge m!"{what} over {n} terms" op e
+      -- A value that Lean copies as it puts in those of the metavariables in it.
+      let m ← mkFreshExprMVar nat
+      m.mvarId!.assign x
+      let h ← mkFreshExprMVar (← mkArrow nat nat)
+      h.mvarId!.assign (fn (sumOf m n))
+      let g ← mkFreshExprMVar (← mkArrow nat nat)
+      g.mvarId!.assign (fn (unused (.bvar 0)))
+      for op in [0, 1, 2, 5] do
+        checkCharge m!"a function with metavariables over {n} terms" op (.app h x)
+        checkCharge m!"a function that a metavariable stands for over {n} terms" op (.app g x)
+
+-- For each alternative of a match Lean looks whether its type is a class, for which it unfolds abbreviations: these
+-- types are.
+run_meta do
+  for c in [``Std.Do.SPred.conjunction, ``Lean.Elab.Tactic.Simp.DischargeWrapper.with, ``Lean.IR.EmitLLVM.toLLVMType] do
+    let info ← getConstInfo c
+    for seed in [none, some 0, some 1, some 5] do
+      let us ← mkFreshLevelMVars info.numLevelParams
+      let (e, _) ← opened (mkConst c us) (info.toConstantVal.instantiateTypeLevelParams us) seed
+      for op in [2, 3] do checkCharge m!"{e}" op e (answered := false)
+
+/-- `x` with `n` different numbers added, of which nothing can be shared. -/
+def sumOf (x : Expr) (n : Nat) : Expr :=
+  (List.range n).foldl (init := x) fun e i => mkApp2 (mkConst ``Nat.add) e (mkRawNatLit i)
+
+-- Lean copies the motive of a match for each alternative, and other parameters that are functions where they are
+-- applied in the types of its variables. It reduces the motive where it gives an abbreviation, and the types of the
+-- variables where it gives a definition.
+def Named (n : Nat) : Type := Fin n
+def matchOnNat (n : Nat) : Nat := match n with | 0 => 0 | n + 1 => n
+def matchOnSome {α : Type} (x : Option α) : Nat := match x with | some _ => 1 | none => 0
+def matchOnPair {α β : Type} (x : α × β) (f : α → Nat) : Nat := match x with | (x, _) => f x
+inductive Tree | one (n : Nat) | two (m n : Nat) (l : List Nat) | nodes (s t : Tree) (f : Nat → Tree) (n : Nat)
+def matchOnTree (x : Tree) : Nat := match x with | .one n => n | .two m _ _ => m | .nodes _ _ _ n => n
+def matchOnSubtype {α : Type} {p : α → Prop} (x : Subtype p) (f : α → Nat) : Nat := match x with | ⟨x, _⟩ => f x
+
+unsafe def loadsExtensionsImpl : IO Unit := enableInitializersExecution
+@[implemented_by loadsExtensionsImpl] opaque loadsExtensions : IO Unit
+
+/-- Runs `k` where the constants declared in this file so far are imported ones. -/
+def withImported (k : MetaM Unit) : MetaM Unit := do
+  loadsExtensions
+  let env ← IO.FS.withTempDir fun dir => do
+    writeModule (← getEnv) (dir / "Declared.olean")
+    searchPathRef.modify (dir :: ·)
+    importModules #[{ module := `Declared }] {} (leakEnv := true) (loadExts := true)
+  have : Inhabited Environment := ⟨env⟩
+  withEnv env k
+
+run_meta withImported do
+  let nat := mkConst ``Nat
+  let five := mkRawNatLit 5
+  let deep := (List.range 200).foldl (init := nat) fun t _ => .app (mkConst ``outParam [2]) t
+  let large := sumOf (.bvar 0) 200
+  let holds (e : Expr) := Expr.lam `n nat (mkApp3 (mkConst ``Eq [1]) nat e five) .default
+  -- A match on `x` with any alternatives. `result`, the type of its results, is about a number, which is `number`.
+  let ask (what : String) (matcher : Name) (params : Array Expr) (x number result : Expr) : MetaM Unit := do
+    let motive := Expr.lam `x (← inferType x) (result.instantiate1 number) .default
+    let e := mkAppN (mkConst matcher [1]) (params ++ #[motive, x])
+    forallTelescope (← inferType e) fun alts _ => do
+      for t in every do withTransparency t do
+        for op in [0, 1, 2] do checkCharge what op (mkAppN e alts) (answered := false) (nearly := true)
+  withLocalDeclD `n nat fun n => withLocalDeclD `d deep fun d => do
+    for (what, result) in [("a number", nat), ("a large type", .app (mkConst ``Fin) large), ("an abbreviation", deep),
+        ("a definition", .app (mkConst ``Named) (.bvar 0)), ("a large definition", .app (mkConst ``Named) large)] do
+      ask s!"a match on a number, to {what}" ``matchOnNat.match_1 #[] five (.bvar 0) result
+      ask s!"a match on a tree, to {what}" ``matchOnTree.match_1 #[] (mkApp (mkConst ``Tree.one) five)
+        (mkApp (mkConst ``matchOnTree) (.bvar 0)) result
+      for (of, x, type) in [("a number", n, nat), ("an abbreviation", d, deep)] do
+        ask s!"a match on an option of {of}, to {what}" ``matchOnSome.match_1 #[type]
+          (mkApp2 (mkConst ``some [0]) type x) (mkApp2 (mkConst ``matchOnSome) type (.bvar 0)) result
+        ask s!"a match on a pair of {of}, to {what}" ``matchOnPair.match_1 #[type, nat]
+          (mkApp4 (mkConst ``Prod.mk [0, 0]) type nat x five) (.proj ``Prod 1 (.bvar 0)) result
+      for (of, p) in [("with a large type", holds large), ("with a small type", holds (.bvar 0))] do
+        withLocalDeclD `h (.app p n) fun h => do
+          ask s!"a match on a pair with a proof {of}, to {what}" ``matchOnSubtype.match_1 #[nat, p]
+            (mkApp4 (mkConst ``Subtype.mk [1]) nat p n h) (.proj ``Subtype 0 (.bvar 0)) result
+
+-- What is unfolded at new universes, and all else that the constants of the library do.
+run_meta do
+  for info in (← getEnv).constants.map₁.fold (init := #[]) fun found c info =>
+      if hash c.toString % 401 == 0 && !c.isInternalDetail then found.push info else found do
+    for seed in [none, some 1] do
+      withNewMCtxDepth do
+        let us ← mkFreshLevelMVars info.numLevelParams
+        let (e, _) ← opened (mkConst info.name us) (info.toConstantVal.instantiateTypeLevelParams us) seed
+        for t in [TransparencyMode.reducible, .instances, .default] do
+          withTransparency t do
+            for op in [0:6] do checkCharge m!"{info.name}" op.toUInt8 e (answered := false) (most := 8)
+
+/-- Questions asked one after the other, each in what its function makes of the context, or does instead: Lean keeps the
+value of a constant at its last universes, and the types that it infers, until the caches are emptied or put back.
+`counts` counts the questions, and those charged more than twice what Lean counts. Returns whether the native code
+answers them. -/
+def checkCharges (counts : IO.Ref (Nat × Nat)) (what : MessageData) (op : UInt8)
+    (asks : List (Expr × (MetaM Unit → MetaM Unit))) : MetaM Bool := do
+  for (e, _) in asks do if (← byNative op e) == .bvar 0 then return false
+  let charges (ask : Expr → MetaM Unit) : MetaM (List Nat) := do
+    discard <| fresh (return ())
+    asks.mapM fun (e, around) => do
+      let before ← IO.getNumHeartbeats
+      around (ask e)
+      return (← IO.getNumHeartbeats) - before
+  let leanCounts := charges fun e => discard <| byLean op e
+  discard leanCounts
+  let counted ← leanCounts
+  -- Lean answers what is left to it.
+  let charged ← charges fun e => do if (← byNative op e) == .bvar 0 then discard <| byLean op e
+  for n in charged, l in counted, i in [0:asks.length] do
+    if 2 * n + 40 < l then
+      throwError "{what}, {questions[op.toNat]!} number {i} is charged {n}, and Lean counts {l}: {charged}, {counted}"
+    counts.modify fun (asked, above) => (asked + 1, if n > 2 * l + 60 then above + 1 else above)
+  return true
+
+-- Lean puts the values of metavariables into that of another one only once, and keeps the result, but not where the
+-- unifier goes back to the state before.
+run_meta do
+  let nat := mkConst ``Nat
+  let counts ← IO.mkRef (0, 0)
+  withLocalDeclD `x nat fun x => do withLocalDeclD `f (← mkArrow nat (← mkArrow nat nat)) fun f => do
+    let m ← mkFreshExprMVar nat
+    m.mvarId!.assign x
+    let e ← mkFreshExprMVar nat
+    e.mvarId!.assign (manyOf f (mkApp2 f m x) 200)
+    let back (k : MetaM Unit) : MetaM Unit := do let mctx ← getMCtx; k; setMCtx mctx
+    for op in [0, 1, 2, 5] do
+      unless ← checkCharges counts "a term with metavariables" op [(e, back), (e, back), (e, back)] do
+        throwError "{questions[op.toNat]!} was left to Lean"
+
+/-- Empties the caches, and has Lean keep a type there. -/
+def emptied (k : MetaM Unit) : MetaM Unit := do
+  modify ({ · with cache := {} })
+  discard <| inferType (mkApp (mkConst ``Nat.succ) (mkRawNatLit 0))
+  k
+
+run_meta do
+  let env ← getEnv
+  let matchers := env.constants.map₁.fold (init := #[]) fun found c info =>
+    if hash c.toString % 40 == 0 && (Meta.Match.Extension.getMatcherInfo? env c).isSome then found.push info else found
+  let mut answered := 0
+  let counts ← IO.mkRef (0, 0)
+  for info in matchers ++ [← getConstInfo ``Lean.Meta.Grind.Arith.Cutsat.EqCnstr.brecOn.go] do
+    let us := info.levelParams.map .param
+    let vs := info.levelParams.map fun _ => mkLevelSucc .zero
+    let all ← forallTelescope info.type fun xs _ => do
+      let e := mkAppN (mkConst info.name us) xs
+      -- The same constant at other universes, applied to as many things of the same type.
+      let (ys, _, _) ← forallMetaTelescope (info.toConstantVal.instantiateTypeLevelParams vs)
+      let other := mkAppN (mkConst info.name vs) ys
+      -- Lean itself copies the type and the value at these universes, which it then keeps instead of the last ones.
+      let copying : MetaM Unit := do
+        discard <| instantiateTypeLevelParams info.toConstantVal vs
+        discard <| instantiateValueLevelParams info vs
+      [0, 3].allM fun op =>
+        checkCharges counts m!"{info.name}" op [(e, emptied), (e, id), (other, id), (e, id), (e, fun _ => copying),
+          (e, id), (e, approxDefEq), (e, approxDefEq), (e, emptied), (e, id), (e, fun k => emptied (savingCache k)),
+          (e, id), (e, fun k => emptied (withoutModifyingMCtx k)), (e, id),
+          (e, withReader ({ · with cacheInferType := false })), (e, withReader ({ · with cacheInferType := false }))]
+    if all then answered := answered + 1
+  unless 3 * answered ≥ 2 * matchers.size do throwError "only {answered} of {matchers.size} were answered"
+  -- What Lean has kept is noted in a small table, where one thing can take another's place.
+  let (asked, above) ← counts.get
+  unless 100 * above < asked do throwError "{above} of {asked} are charged more than twice what Lean counts"
+
+-- Where a matcher's universes have metavariables, Lean keeps no types of the parts of its value, and infers some again
+-- and again. And it looks a matcher up each time that it is not to unfold it.
+run_meta do
+  let counts ← IO.mkRef (0, 0)
+  for c in [``Std.Do.SPred.entails.match_1, ``Std.Do.SPred.not.match_1, ``Std.Do.SPred.exists.match_1,
+      ``Std.Do.SVal.uncurry.match_3] do
+    let info ← getConstInfo c
+    let us ← mkFreshLevelMVars info.numLevelParams
+    forallTelescope (info.toConstantVal.instantiateTypeLevelParams us) fun xs _ => do
+      let e := mkAppN (mkConst c us) xs
+      discard <| checkCharges counts m!"{c}, at unknown universes" 0 [(e, emptied), (e, id), (e, id)]
+  let info ← getConstInfo ``Nat.add.match_1
+  forallTelescope info.type fun xs _ => do
+    let e := mkAppN (mkConst info.name (info.levelParams.map .param)) xs
+    let often (k : MetaM Unit) : MetaM Unit := do for _ in [0:20] do k
+    unless ← checkCharges counts "a matcher that is not unfolded" 3 [(e, often)] do throwError "it was left to Lean"
+
+-- A field of a class that is a proposition is projected by a theorem, which Lean asks for a definition to unfold: what
+-- that takes, beside a question about a variable.
+run_meta do
+  for c in [``LawfulFunctor.id_map, ``Std.Associative.assoc], op in [3, 4] do
+    let info ← getConstInfo c
+    forallTelescope info.type fun xs _ => withReducibleAndInstances do
+      let e := mkAppN (mkConst c (info.levelParams.map .param)) xs
+      let count (ask : Expr → MetaM Unit) : MetaM Nat := do
+        let hundred (e : Expr) : MetaM Nat := do
+          let before ← IO.getNumHeartbeats
+          for _ in [0:100] do ask e
+          return (← IO.getNumHeartbeats) - before
+        return (← hundred e) - (← hundred xs.back!)
+      let counted ← count fun e => discard <| byLean op e
+      let charged ← count fun e => do if (← byNative op e) == .bvar 0 then throwError "it was left to Lean"
+      unless 2 * charged ≥ counted do
+        throwError "{questions[op.toNat]!} of {c}, a theorem, is charged {charged}, and Lean counts {counted}"
+
+-- A question that native code gives up leaves nothing behind. Lean's function then asks about its own steps, which must
+-- be charged as if nobody had asked: here about the pair, whose definition is copied at its universes before it is seen
+-- that it is no written pair.
+run_meta do
+  let info ← getConstInfo ``Lean.Meta.Grind.Arith.Cutsat.EqCnstr.brecOn.go
+  forallTelescope info.type fun xs type => do
+    let pair := mkAppN (mkConst info.name (info.levelParams.map .param)) xs
+    let nat := mkConst ``Nat
+    let first ← withLocalDeclD `p type fun p => mkLambdaFVars #[p] nat
+    let some (α, β) := type.app2? ``PProd | throwError "{info.name} is no pair but a {type}"
+    let minor ← withLocalDeclD `a α fun a => withLocalDeclD `b β fun b => mkLambdaFVars #[a, b] (mkRawNatLit 0)
+    let e ← mkAppOptM ``PProd.rec #[none, none, some first, some minor, some pair]
+    let (_, counted) ← fresh (byLean 3 pair)
+    for op in [0, 1, 2] do
+      let ((), charged) ← fresh do
+        -- The run has kept something. Else it would not show whether its caches are emptied in between.
+        discard <| instantiateTypeLevelParams (← getConstVal ``List.map) [.zero, .zero]
+        unless (← byNative op e) == .bvar 0 do throwError "{questions[op.toNat]!} of{indentExpr e}\nwas answered"
+        discard <| byNative 3 pair
+      unless 2 * charged + 40 ≥ counted do
+        throwError "after {questions[op.toNat]!} the step is charged {charged}, and Lean counts {counted}"
+
+-- In the view of the modules that import a module, definitions can be axioms: also projections of classes.
+run_meta do
+  let env ← importModules #[{ module := `Init }] {} (leakEnv := true) (level := .exported)
+  have : Inhabited Environment := ⟨env⟩
+  withEnv env do
+    discard <| library 197 (least := 0)
+    let counts ← IO.mkRef (Array.replicate 6 (0, 0))
+    let projections := env.constants.map₁.fold (init := #[]) fun found c info =>
+      if (env.getProjectionFnInfo? c).any (·.fromClass) then found.push info else found
+    let axioms := projections.filter (· matches .axiomInfo _)
+    if axioms.isEmpty then throwError "no projection of a class is an axiom among {projections.size}"
+    for info in axioms, _ in [0:200] do
+      let us ← mkFreshLevelMVars info.numLevelParams
+      withNewMCtxDepth do
+        compare counts (← opened (mkConst info.name us) (info.toConstantVal.instantiateTypeLevelParams us) none).1
 
 -- A thread knows the constants of two sets of imports at a time, by numbers, and forgets both as a third comes. So what
 -- is kept beside them must not be taken for that of the same numbers, or places, in another set.
@@ -375,7 +736,7 @@ run_meta do
     withEnv envs[i % 4]! do discard <| library (97 + i.toUInt64) (least := 90)
     -- The other native part looks at the next sets, and the thread then forgets this one.
     for j in [i+1:i+3] do
-      withEnv envs[j % 4]! do discard <| isProofByDecls (mkConst ``rfl [1]) (← getEnv) (← getLCtx) (← getMCtx)
+      withEnv envs[j % 4]! do discard <| isProofByDecls (mkConst ``rfl [1])
     withEnv envs[i % 4]! do
       expect "again in the first set" whnf? (mkApp2 (mkConst ``Nat.add) (mkRawNatLit 1) (mkRawNatLit 2)) true
       discard releaseDefEqFailures

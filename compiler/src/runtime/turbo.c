@@ -50,9 +50,12 @@ LEAN_EXPORT uint64_t lean_turbo_tactic_base(void) { return 0; }
 LEAN_EXPORT lean_obj_res lean_turbo_set_tactic_base(uint64_t n) { (void)n; return lean_box(0); }
 LEAN_EXPORT uint8_t lean_turbo_set_charge_log(uint8_t on) { (void)on; return 0; }
 LEAN_EXPORT lean_obj_res lean_turbo_note_charge(uint64_t at, uint64_t amount) { (void)at; (void)amount; return lean_box(0); }
+LEAN_EXPORT lean_obj_res lean_turbo_note_estimate(uint64_t at, uint64_t amount) { (void)at; (void)amount; return lean_box(0); }
 LEAN_EXPORT lean_obj_res lean_turbo_note_memo_charge(uint64_t at, uint64_t amount) { (void)at; (void)amount; return lean_box(0); }
 LEAN_EXPORT lean_obj_res lean_turbo_note_overflow(uint64_t init, uint64_t now, uint64_t max) { (void)init; (void)now; (void)max; return lean_box(0); }
 LEAN_EXPORT lean_obj_res lean_turbo_note_near(uint64_t init) { (void)init; return lean_box(0); }
+LEAN_EXPORT lean_obj_res lean_turbo_note_estimates(uint64_t init, uint64_t now, uint64_t max) { (void)init; (void)now; (void)max; return lean_box(0); }
+LEAN_EXPORT lean_obj_res lean_turbo_note_undecided(void) { return lean_box(0); }
 LEAN_EXPORT uint8_t lean_turbo_overflow_noted(void) { return 0; }
 LEAN_EXPORT lean_obj_res lean_turbo_set_overflow_noted(uint8_t on) { (void)on; return lean_box(0); }
 LEAN_EXPORT uint64_t lean_turbo_charged_since(uint64_t init) { (void)init; return 0; }
@@ -1218,12 +1221,13 @@ LEAN_EXPORT lean_obj_res lean_turbo_set_tactic_base(uint64_t n) { g_turbo_tactic
    does for one that found no free slot: more re-elaboration, never less (review-c31 E2).
    Memo answers charge often and little (`library/used_constants.cpp`), so charges made within
    `LEAN_TURBO_CHARGE_SPAN` heartbeats of the first of them, the count never going back in between, share an entry:
-   `first` and `last` are the counts before the first and the last of them, `amount` their sum. An overflow counts an
-   entry as made in its scope if its last charge was, so a scope that began inside an entry's span also counts the
-   entry's charges made before it began: more re-elaboration, never less. */
+   `first` and `last` are the counts before the first and the last of them, `amount` their sum, `estimated` that of the
+   estimates among them (`lean_turbo_note_estimate`). An overflow counts an entry as made in its scope if its last
+   charge was, so a scope that began inside an entry's span also counts the entry's charges made before it began: more
+   re-elaboration, never less. */
 #define LEAN_TURBO_CHARGE_LOG_MAX ((size_t)1 << 20)
 #define LEAN_TURBO_CHARGE_SPAN ((uint64_t)4096)
-typedef struct { uint64_t first; uint64_t last; uint64_t amount; } lean_turbo_charge_entry;
+typedef struct { uint64_t first; uint64_t last; uint64_t amount; uint64_t estimated; } lean_turbo_charge_entry;
 static _Thread_local uint8_t g_turbo_charge_on = 0;
 static _Thread_local uint8_t g_turbo_charge_full = 0;
 static _Thread_local uint8_t g_turbo_charge_overflow = 0;
@@ -1359,14 +1363,16 @@ LEAN_EXPORT uint8_t lean_turbo_set_charge_log(uint8_t on) {
   return overflowed;
 }
 
-/* Logs a charge of `amount` heartbeats, made when the thread's count was `at`, if the log is on. */
-static void lean_turbo_log_charge(uint64_t at, uint64_t amount) {
+/* Logs a charge of `amount` heartbeats, `estimated` of them an estimate, made when the thread's count was `at`, if the
+   log is on. */
+static void lean_turbo_log_charge(uint64_t at, uint64_t amount, uint64_t estimated) {
   if (!g_turbo_charge_on || g_turbo_charge_full || amount == 0) return;
   if (g_turbo_charges_n > 0) {
     lean_turbo_charge_entry * entry = &g_turbo_charges[g_turbo_charges_n - 1];
     if (at >= entry->last && at - entry->first <= LEAN_TURBO_CHARGE_SPAN) {
       entry->last = at;
       entry->amount += amount;
+      entry->estimated += estimated;
       return;
     }
   }
@@ -1381,14 +1387,26 @@ static void lean_turbo_log_charge(uint64_t at, uint64_t amount) {
   g_turbo_charges[g_turbo_charges_n].first = at;
   g_turbo_charges[g_turbo_charges_n].last = at;
   g_turbo_charges[g_turbo_charges_n].amount = amount;
+  g_turbo_charges[g_turbo_charges_n].estimated = estimated;
   g_turbo_charges_n++;
+}
+
+static lean_obj_res lean_turbo_note_any_charge(uint64_t at, uint64_t amount, uint64_t estimated) {
+  if (amount != 0 && at + 1 > g_turbo_last_charge) g_turbo_last_charge = at + 1;
+  lean_turbo_log_charge(at, amount, estimated);
+  return lean_box(0);
 }
 
 /* A charge of `amount` heartbeats through `Lean.Turbo.charge`, made when the thread's count was `at`. */
 LEAN_EXPORT lean_obj_res lean_turbo_note_charge(uint64_t at, uint64_t amount) {
-  if (amount != 0 && at + 1 > g_turbo_last_charge) g_turbo_last_charge = at + 1;
-  lean_turbo_log_charge(at, amount);
-  return lean_box(0);
+  return lean_turbo_note_any_charge(at, amount, 0);
+}
+
+/* The same for a step of Lean's that native code took (`library/weak_head.h`, `library/constant_facts.h`): no
+   measurement of that step or of one like it, but an estimate, which for some steps is less than what Lean counts,
+   though not less than half of it. */
+LEAN_EXPORT lean_obj_res lean_turbo_note_estimate(uint64_t at, uint64_t amount) {
+  return lean_turbo_note_any_charge(at, amount, amount);
 }
 
 /* A memo's answer charged `amount` heartbeats at the count `at` (`library/used_constants.cpp`): logged as any charge,
@@ -1397,7 +1415,7 @@ LEAN_EXPORT lean_obj_res lean_turbo_note_charge(uint64_t at, uint64_t amount) {
    time it took the step, which the second elaboration, without the shared scope that the memos need, takes again, as
    plain `lean` does (see `g_turbo_last_charge`). */
 LEAN_EXPORT lean_obj_res lean_turbo_note_memo_charge(uint64_t at, uint64_t amount) {
-  lean_turbo_log_charge(at, amount);
+  lean_turbo_log_charge(at, amount, 0);
   return lean_box(0);
 }
 
@@ -1465,6 +1483,39 @@ LEAN_EXPORT lean_obj_res lean_turbo_note_near(uint64_t init) {
   g_turbo_near_owner = owner;
   g_turbo_near_init = init;
   lean_turbo_note_for_owner(owner);
+  return lean_box(0);
+}
+
+/* The count `now` passed half the limit `max` of a typeclass search at its default, where charges alone are not noted
+   (B374), in a scope that began at the count `init`: noted, as `lean_turbo_note_near` notes a half, if the count would
+   be past the limit with each estimate made since then (`lean_turbo_note_estimate`) standing for half as much again.
+   The sum of these is kept for the scope and added up again only where it could have grown enough for that. A thread
+   whose log is off does not know them, and notes any charge. */
+static _Thread_local struct { uint64_t owner; uint64_t init; uint64_t spent; uint64_t sum; } g_turbo_estimates;
+LEAN_EXPORT lean_obj_res lean_turbo_note_estimates(uint64_t init, uint64_t now, uint64_t max) {
+  if (!g_turbo_charge_on) return lean_turbo_note_near(init);
+  uint64_t spent = now > init ? now - init : 0, sum = 0, most = spent;
+  if (g_turbo_estimates.owner == g_turbo_log_owner && g_turbo_estimates.init == init &&
+      g_turbo_estimates.spent <= spent)
+    most = g_turbo_estimates.sum + (spent - g_turbo_estimates.spent);
+  if (spent + most / 2 <= max) return lean_box(0);
+  for (size_t i = 0; i < g_turbo_charges_n; i++)
+    if (g_turbo_charges[i].last >= init) sum += g_turbo_charges[i].estimated;
+  g_turbo_estimates.owner = g_turbo_log_owner;
+  g_turbo_estimates.init = init;
+  g_turbo_estimates.spent = spent;
+  g_turbo_estimates.sum = sum;
+  if (g_turbo_charge_full || spent + sum / 2 > max) g_turbo_charge_overflow = 1;
+  return lean_box(0);
+}
+
+/* An answer of this thread's elaboration may not be the one that Lean finds, as native code cannot tell
+   (`library/weak_head.h`): noted as an overflow that the work alone did not reach (`lean_turbo_note_overflow`), so that
+   the checker elaborates the candidate again, without the shared scope that such answers need, and that elaboration
+   decides. In a thread whose log is off it is noted for the elaboration that owns the task the thread runs. */
+LEAN_EXPORT lean_obj_res lean_turbo_note_undecided(void) {
+  if (g_turbo_charge_on) g_turbo_charge_overflow = 1;
+  else if (g_turbo_task_owner != 0) lean_turbo_note_for_owner(g_turbo_task_owner);
   return lean_box(0);
 }
 

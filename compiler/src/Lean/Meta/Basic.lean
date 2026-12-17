@@ -556,6 +556,11 @@ deriving Inhabited
 def Context.config (c : Context) : Config := c.keyedConfig.config
 def Context.configKey (c : Context) : UInt64 := c.keyedConfig.key
 
+/-- `configKey` for native code that answers for Lean (`library/copy_counts.h`): the highest bit is set where the types
+that `inferType` finds are not kept, so that Lean infers them each time. -/
+@[inline] def Context.nativeConfigKey (c : Context) : UInt64 :=
+  if c.cacheInferType then c.configKey else c.configKey ||| ((1 : UInt64) <<< 63)
+
 /--
 The `MetaM` monad is a core component of Lean's metaprogramming framework, facilitating the
 construction and manipulation of expressions (`Lean.Expr`) within Lean.
@@ -849,6 +854,15 @@ private opaque cacheCleanUnder (cache : @& Cache) (settings : USize) : BaseIO Bo
   let opts ← getOptions
   let cache := (← get).cache
   noteCacheWrittenIn env opts cache map
+
+/-- Notes that Meta's caches are as they were before something was asked. Native code that answers for Lean counts which
+types Lean has kept there meanwhile (`library/copy_counts.h`), and they are gone, which the caches do not show where
+nothing was written to them. -/
+@[extern "lean_turbo_meta_cache_put_back"]
+private opaque cachePutBack : BaseIO Unit
+
+@[noinline, inherit_doc cachePutBack] def noteCachePutBack : BaseIO Unit := do
+  if (← cacheWatched) then cachePutBack
 
 /-- How many instance problems the process has posed (`synthInstanceCoreAux?` counts each, the hits of Lean's run
 cache included). A comparison during which the count moved may have read an answer that a search of the run found
@@ -1551,7 +1565,10 @@ Recall that `.none < .reducible < .instances < .implicit < .default < .all`.
 /-- Save cache, execute `x`, restore cache -/
 @[inline] private def savingCacheImpl (x : MetaM α) : MetaM α := do
   let savedCache := (← get).cache
-  try x finally modify fun s => { s with cache := savedCache }
+  try x finally
+    modify fun s => { s with cache := savedCache }
+    -- Leaner: native code counts what Lean keeps in these caches (`noteCachePutBack`).
+    noteCachePutBack
 
 @[inline] def savingCache : n α → n α :=
   mapMetaM savingCacheImpl
@@ -2349,6 +2366,8 @@ def withoutModifyingMCtx : n α → n α :=
       x
     finally
       modify fun s => { s with cache, mctx }
+      -- Leaner: native code counts what Lean keeps in these caches (`noteCachePutBack`).
+      noteCachePutBack
 
 /--
 Ensures that the user names of all local declarations after index `idx` have a macro scope.
