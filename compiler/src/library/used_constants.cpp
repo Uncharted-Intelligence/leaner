@@ -1335,6 +1335,26 @@ extern "C" LEAN_EXPORT obj_res lean_turbo_note_redeclared(b_obj_arg fvar) {
     return lean_box(0);
 }
 
+/* These variables, for a run that goes on from a state of this one: a byte array that holds the hashes. */
+extern "C" LEAN_EXPORT obj_res lean_turbo_redeclared_fvars() {
+    std::unordered_set<uint64_t> const & redeclared = get_redeclared_fvars();
+    size_t size = redeclared.size() * sizeof(uint64_t);
+    object * r = lean_alloc_sarray(1, size, size);
+    uint8_t * at = lean_sarray_cptr(r);
+    for (uint64_t h : redeclared) { memcpy(at, &h, sizeof(h)); at += sizeof(h); }
+    return r;
+}
+
+extern "C" LEAN_EXPORT obj_res lean_turbo_note_redeclared_fvars(b_obj_arg vars) {
+    uint8_t const * at = lean_sarray_cptr(const_cast<object *>(vars));
+    for (size_t n = lean_sarray_size(vars) / sizeof(uint64_t); n > 0; n--, at += sizeof(uint64_t)) {
+        uint64_t h;
+        memcpy(&h, at, sizeof(h));
+        get_redeclared_fvars().insert(h);
+    }
+    return lean_box(0);
+}
+
 extern "C" LEAN_EXPORT uint8_t lean_turbo_any_redeclared(b_obj_arg fvars) {
     std::unordered_set<uint64_t> const & redeclared = get_redeclared_fvars();
     if (LEAN_LIKELY(redeclared.empty())) return false;

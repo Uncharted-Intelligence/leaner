@@ -373,8 +373,16 @@ private def elabCommandUnlinted (stx : Syntax) : Command.CommandElabM Unit := wi
   modify fun st => { st with messages := {}, infoState := { enabled := st.infoState.enabled } }
   Command.elabCommand stx
 
+/-- What is kept of a candidate's elaboration of one command. -/
+private structure CandidateSnap where
+  /-- The candidate's text. -/
+  source : String
+  snapshot : Language.DynamicSnapshot
+  /-- The variables that the run declared anew until the end of the command (`redeclaredVariables`). -/
+  redeclared : ByteArray
+
 /--
-Elaboration snapshots of the previous candidate's commands in one trusted context, by command
+Elaboration snapshots of the previous candidates' commands in one trusted context, by command
 position. Handed to the elaborator as `Command.Context.snap?`, they let a candidate reuse the
 previous one's results where the incremental elaborator's own rules allow it: a declaration header
 whose syntax, positions included, equals the previous candidate's restores that header's elaboration
@@ -383,7 +391,15 @@ restores the state after its longest identical prefix. Every candidate of a trus
 from the same immutable command state, which is what the elaborator assumes of a previous document
 version; the kernel replay of each accepted candidate is unaffected.
 -/
-private abbrev CandidateSnaps := IO.Ref (Std.HashMap Nat (Array (String × Language.DynamicSnapshot)))
+private abbrev CandidateSnaps := IO.Ref (Std.HashMap Nat (Array CandidateSnap))
+
+/-- The variables that this thread's run declared anew (`Meta.noteRedeclared`), for a run that goes on from a state of
+this one. Lean's caches in that state hold what was found under the declarations before, and nothing in them tells. -/
+@[extern "lean_turbo_redeclared_fvars"] private opaque redeclaredVariables : BaseIO ByteArray
+/-- Records that this thread's run goes on from a state whose run declared the variables `vars` anew, so that it shares
+nothing that depends on one of them (B825). -/
+@[extern "lean_turbo_note_redeclared_fvars"]
+private opaque noteRedeclaredVariables (vars : @& ByteArray) : BaseIO Unit
 
 /-- What checks reuse between the candidates of a trusted context. Set once per process
 (`setReuseConfig`); forked workers inherit it. -/
@@ -456,21 +472,21 @@ private def elabCheckedCommand (stx : Syntax) (cmds : Array Syntax := #[]) (setE
 /-- The recent snapshot sharing the longest source prefix with `text`, among those whose source
 agrees with it up to `pos`, the command's start: the elaborator reuses a snapshot assuming the
 state before the command is the previous one's, which only the same preceding commands give. -/
-private def closestSnapshot? (recent : Array (String × Language.DynamicSnapshot)) (text : String)
-    (pos : String.Pos.Raw) : Option Language.DynamicSnapshot := Id.run do
-  let mut best : Option (Nat × Language.DynamicSnapshot) := none
-  for (src, dyn) in recent do
-    let shared := (src.firstDiffPos text).byteIdx
-    if shared ≥ pos.byteIdx && best.all (·.1 ≤ shared) then best := some (shared, dyn)
+private def closestSnapshot? (recent : Array CandidateSnap) (text : String) (pos : String.Pos.Raw) :
+    Option CandidateSnap := Id.run do
+  let mut best : Option (Nat × CandidateSnap) := none
+  for snap in recent do
+    let shared := (snap.source.firstDiffPos text).byteIdx
+    if shared ≥ pos.byteIdx && best.all (·.1 ≤ shared) then best := some (shared, snap)
   return best.map (·.2)
 
-/-- `recent` with `dyn` as its newest snapshot and at most `keep` of them; a snapshot of the same
+/-- `recent` with `snap` as its newest snapshot and at most `keep` of them; a snapshot of the same
 source text is replaced. -/
-private def rememberSnapshot (recent : Array (String × Language.DynamicSnapshot)) (text : String)
-    (dyn : Language.DynamicSnapshot) (keep : Nat) : Array (String × Language.DynamicSnapshot) :=
-  let recent := recent.filter (·.1 != text)
+private def rememberSnapshot (recent : Array CandidateSnap) (snap : CandidateSnap) (keep : Nat) :
+    Array CandidateSnap :=
+  let recent := recent.filter (·.source != snap.source)
   let recent := if recent.size < keep then recent else recent.extract (recent.size + 1 - keep) recent.size
-  recent.push (text, dyn)
+  recent.push snap
 
 /-- What a check reports for an elaboration that an interruption ended; `markInterrupted` says which kind. -/
 private def interruptedText := "interrupted"
@@ -529,8 +545,10 @@ private def elaborate (cs : Command.State) (stx : Syntax) (ctx : Parser.InputCon
   let keep := (← reuseConfigRef.get).candidateSnapshots
   let snaps? := if keep == 0 then none else snaps?
   let snap? ← snaps?.mapM fun snaps => do
-    let old? := (← snaps.get)[pos.byteIdx]?.bind (closestSnapshot? · ctx.inputString pos) |>.map fun dyn =>
-      ⟨.missing, { stx? := none, task := .pure dyn, cancelTk? := none }⟩
+    let closest? := (← snaps.get)[pos.byteIdx]?.bind (closestSnapshot? · ctx.inputString pos)
+    if let some closest := closest? then noteRedeclaredVariables closest.redeclared
+    let old? := closest?.map fun closest =>
+      ⟨.missing, { stx? := none, task := .pure closest.snapshot, cancelTk? := none }⟩
     return { old?, new := ← IO.Promise.new : Language.SnapshotBundle Language.DynamicSnapshot }
   -- A whole file's command gets the snapshot `lean` gives it where the file has `internal.cmdlineSnapshots` off when
   -- the command starts (`doElab`): a declaration's header, body and tactics then move their messages into it, out of
@@ -588,8 +606,10 @@ private def elaborate (cs : Command.State) (stx : Syntax) (ctx : Parser.InputCon
     -- whose deferred kernel checks failed: a later candidate would restore its outcome without the declarations
     -- whose checks failed, and so without their checks (B338).
     unless (← overflowNoted) || !deferred.isEmpty do
+      let redeclared ← redeclaredVariables
       snaps.modify fun m =>
-        m.insert pos.byteIdx (rememberSnapshot (m.getD pos.byteIdx #[]) ctx.inputString dyn keep)
+        m.insert pos.byteIdx (rememberSnapshot (m.getD pos.byteIdx #[])
+          { source := ctx.inputString, snapshot := dyn, redeclared } keep)
     moved := treeMessages #[Language.toSnapshotTree dyn] deferred
   -- `lean` resolves the file's snapshot once the command returns, if the command did not (`doElab`).
   let mut early : MessageLog := {}

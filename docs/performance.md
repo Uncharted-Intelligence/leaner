@@ -219,7 +219,8 @@ start empty for each candidate. Lean's caches can hold what was found in a
 state they are not keyed by, such as the type of a hypothesis that
 `delta … at h` changed in place, which Lean reads until it empties them, so a
 memo's entry answers only until then, and once a candidate has changed the
-declaration of a variable, it shares nothing more that depends on that variable.
+declaration of a variable, it shares nothing more that depends on that variable,
+nor does a later candidate that goes on from its snapshots.
 They also hold what a term reduced to where the reduction asked for an instance,
 as one through a cast does if a unification hint with an instance argument
 unifies the cast's types: from then until Lean empties them, the candidate

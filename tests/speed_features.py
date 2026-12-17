@@ -2347,6 +2347,37 @@ class SpeedFeatures(unittest.TestCase):
                     self.assertFalse(row["ok"], row)
                     self.assertTrue(any("maximum number of heartbeats (200000)" in e for e in row["errors"]), row)
 
+    def test_a_candidate_that_goes_on_from_another_s_state_is_decided_as_alone(self):
+        # `unfold Foo at f` gives `f` another type, and Lean's caches keep what was found under the one before. Nothing
+        # that rests on it is shared between checks (B805), as the run notes `f`. A candidate with the same beginning as
+        # an earlier one goes on from that one's state, caches and all, after the step, and did not note `f` again: it
+        # gave later candidates an instance problem as unsolvable that has an answer, and took an answer that its own
+        # run does not find (B825). Each candidate here is decided as alone, and as in `lean`, whatever came before.
+        header = ("@[irreducible] def Foo := Nat × Nat\n"
+                  "theorem warm (g : Nat → Nat × Nat) (k : Nat) : True := by\n"
+                  "  first | (have e : Decidable (g k ∈ [g k]) := inferInstance; skip) | skip\n"
+                  "  have d : Decidable (g k = g k) := inferInstance\n  trivial\n")
+        statement = ("∀ (f : Nat → Foo) (k : Nat) (H : ∀ g : Nat → Nat × Nat, Decidable (g k = g k) → True), True")
+        start = ("theorem proof (f : Nat → Foo) (k : Nat) (H : ∀ g : Nat → Nat × Nat, Decidable (g k = g k) → True) :"
+                 " True := by\n")
+        keeps = "  first | (have e : Decidable (f k ∈ [f k]) := inferInstance; skip) | skip\n"
+        unfolds, asks = "  unfold Foo at f\n", "  refine H f ?_\n  infer_instance"
+        candidates = {
+            "keeps": (start + keeps + unfolds + "  exact True.intro", True),
+            "keeps and asks": (start + keeps + unfolds + asks, False),
+            "unfolds": (start + unfolds + "  exact True.intro", True),
+            "unfolds and asks": (start + unfolds + asks, True),
+            "asks": (start + "  have i : ∀ (g : Nat → Nat × Nat) (k : Nat), Decidable (g k = g k) :=\n"
+                     "    fun g k => inferInstance\n  trivial", True)}
+        for order in (("keeps", "keeps and asks", "asks"), ("asks", "keeps", "keeps and asks"),
+                      ("keeps", "keeps and asks", "unfolds", "unfolds and asks"),
+                      ("unfolds", "unfolds and asks", "keeps", "keeps and asks")):
+            rows = batch([dict(request(i, candidates[i][0], header=header), statement=statement) for i in order],
+                         "--mode", "pool", "--jobs", "1")
+            for row in rows:
+                with self.subTest(order=order, row=row["id"]):
+                    self.assertIs(row["ok"], candidates[row["id"]][1], row)
+
     def test_a_typeclass_limit_set_past_half_with_recorded_charges_is_decided_doing_the_work(self):
         # As the test above, for a typeclass search's own limit set away from its default: the later searches took
         # their subgoals' answers from the shared scope (until B402), charged what deriving them cost in the first
