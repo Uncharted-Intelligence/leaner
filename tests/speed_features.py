@@ -6087,6 +6087,41 @@ class SpeedFeatures(unittest.TestCase):
             self.assertNotIn("forked helper", server.log.read())
             self.assertEqual(descendants(server.proc.pid), [])
 
+    def test_shared_reductions_serve_only_environments_with_the_same_imports(self):
+        """A tactic of the header's imports other modules, where `c` is 2, proves `c = 2` there and frees them. With the
+        kernel's shared reductions (`--shared-reductions`, off by default) its terms stayed in the caches of the
+        worker: the next check read freed memory, and the worker died or refused `c = 1` (B845)."""
+        header = ("open Lean Elab Tactic Meta in\nunsafe def elsewhereImpl : TacticM Unit := do\n"
+                  "  withImportModules #[{module := `Init}, {module := `ReductionsB}] {} fun env => do\n"
+                  "    let p := mkApp3 (mkConst ``Eq [1]) (mkConst ``Nat) (mkConst `c) (mkNatLit 2)\n"
+                  "    let d := mkApp2 (mkConst ``Decidable.decide) p\n"
+                  "      (mkApp2 (mkConst ``instDecidableEqNat) (mkConst `c) (mkNatLit 2))\n"
+                  "    let type := mkApp3 (mkConst ``Eq [1]) (mkConst ``Bool) d (mkConst ``Bool.true)\n"
+                  "    let value := mkApp2 (mkConst ``Eq.refl [1]) (mkConst ``Bool) (mkConst ``Bool.true)\n"
+                  "    let decl := .thmDecl { name := `there, levelParams := [], type, value }\n"
+                  "    if let .error _ := env.addDeclCore 0 1000 decl none then throw <| IO.userError \"not added\"\n"
+                  "open Lean Elab Tactic in\n@[implemented_by elsewhereImpl] opaque elsewhere : TacticM Unit\n"
+                  "elab \"elsewhere\" : tactic => elsewhere\n")
+        rows = [dict(id=i, header=header, target="proof", statement=statement,
+                     cmd=f"theorem proof : {statement} := by\n{proof}\n")
+                for i, statement, proof in (("uses it", "True", "  elsewhere\n  trivial"),
+                                            ("false", "c = 2", "  decide +kernel"),
+                                            ("true", "c = 1", "  decide +kernel"))]
+        with tempfile.TemporaryDirectory(prefix="leaner-reductions-") as directory:
+            env = {"LEAN_PATH": directory}
+            for module, text in (("ReductionsA", "def c : Nat := 1\n"), ("ReductionsB", "def c : Nat := 2\n"),
+                                 ("ReductionsL", "import Lean\nimport ReductionsA\n")):
+                Path(directory, f"{module}.lean").write_text(text)
+                built = subprocess.run([LEAN, "-o", f"{module}.olean", f"{module}.lean"], cwd=directory, text=True,
+                                       capture_output=True, env=dict(os.environ, **env))
+                self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            for flags in ((), ("--shared-reductions",)):
+                got = batch(rows, "--mode", "pool", "--jobs", "1", "--imports", "ReductionsL", *flags, env=env)
+                for row in got:
+                    with self.subTest(flags=flags, row=row["id"]):
+                        self.assertIs(row["ok"], row["id"] != "false", row)
+                        self.assertNotIn("worker died", str(row["errors"]), row)
+
 
 BUSY = ("theorem proof : True := by\n"
         "  run_tac do\n"

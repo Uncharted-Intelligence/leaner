@@ -35,7 +35,9 @@ namespace lean {
    declaration adds can be unfolded or typed through them: `environment.cpp` records the name of
    every constant added once the sharing starts, and a term mentioning one is not shared. The
    caches serve only a single-threaded process (`lean_set_single_threaded`), such as a forked
-   checker worker. */
+   checker worker, and there only environments that extend the shared one: checked code can import
+   other modules, which may declare a constant of the same name otherwise, and free them with
+   the terms that the caches would hold (B845). */
 void shared_reductions_start();
 bool shared_reductions_added(name const & n);
 
@@ -44,7 +46,14 @@ static expr_map<expr> * g_shared_whnf = nullptr;
 static expr_map<expr> * g_shared_infer[2] = {nullptr, nullptr};
 static size_t const g_shared_capacity = 1 << 19;
 
-static bool shared_reductions_on() { return g_shared_on && lean_is_single_threaded(); }
+/* The imported constants (`Kernel.Environment.constants.map₁`) of the shared environment, held.
+   Every environment that extends it has the same map, and no other one has. */
+static lean_object * g_shared_constants = nullptr;
+static lean_object * imported_constants(lean_object * env) { return lean_ctor_get(lean_ctor_get(env, 0), 0); }
+
+static bool shared_reductions_on(lean_object * env) {
+    return g_shared_on && imported_constants(env) == g_shared_constants && lean_is_single_threaded();
+}
 
 /* Terms larger than this, as trees, are not shared: a whole proof term is mostly unique to its
    declaration, and its reductions cost less than the lookups, while the closed types and
@@ -58,13 +67,17 @@ static void shared_insert(expr_map<expr> * m, expr const & e, expr const & r) {
     (*m)[e] = r;
 }
 
-extern "C" LEAN_EXPORT lean_object * lean_kernel_set_shared_reduction_env(lean_object *, lean_object *) {
+extern "C" LEAN_EXPORT lean_object * lean_kernel_set_shared_reduction_env(b_lean_obj_arg env, lean_object *) {
     if (!g_shared_whnf) {
         g_shared_whnf = new expr_map<expr>();
         g_shared_infer[0] = new expr_map<expr>();
         g_shared_infer[1] = new expr_map<expr>();
     }
     g_shared_whnf->clear(); g_shared_infer[0]->clear(); g_shared_infer[1]->clear();
+    lean_object * constants = imported_constants(env);
+    lean_inc(constants);
+    if (g_shared_constants) lean_dec(g_shared_constants);
+    g_shared_constants = constants;
     shared_reductions_start();
     g_shared_on = true;
     return lean_io_result_mk_ok(lean_box(0));
@@ -506,7 +519,7 @@ expr type_checker::infer_type_core(expr const & e, bool infer_only) {
     if (lean_object * cached = m_st->m_infer_type[infer_only].find(e))
         return expr(cached, true);
 
-    bool share = shared_reductions_on() && shareable(shareable_size(e));
+    bool share = shared_reductions_on(env().raw()) && shareable(shareable_size(e));
     if (share) {
         auto it = g_shared_infer[infer_only]->find(e);
         if (it != g_shared_infer[infer_only]->end()) {
@@ -1032,7 +1045,7 @@ expr type_checker::whnf(expr const & e) {
     if (lean_object * cached = m_st->m_whnf.find(e))
         return expr(cached, true);
 
-    bool share = shared_reductions_on() && shareable(shareable_size(e));
+    bool share = shared_reductions_on(env().raw()) && shareable(shareable_size(e));
     if (share) {
         auto it = g_shared_whnf->find(e);
         if (it != g_shared_whnf->end()) {

@@ -1869,7 +1869,7 @@ index ed2d8f9..fbd1fb7 100644
  }
  }
 diff --git a/src/kernel/type_checker.cpp b/src/kernel/type_checker.cpp
-index a735a6e..72e54b8 100644
+index a735a6e..e98beea 100644
 --- a/src/kernel/type_checker.cpp
 +++ b/src/kernel/type_checker.cpp
 @@ -3,6 +3,7 @@ Copyright (c) 2013-14 Microsoft Corporation. All rights reserved.
@@ -1880,7 +1880,7 @@ index a735a6e..72e54b8 100644
  */
  #include <utility>
  #include <vector>
-@@ -16,6 +17,59 @@ Author: Leonardo de Moura
+@@ -16,6 +17,72 @@ Author: Leonardo de Moura
  #include "kernel/type_checker.h"
  #include "kernel/expr_maps.h"
  #include "kernel/instantiate.h"
@@ -1902,7 +1902,9 @@ index a735a6e..72e54b8 100644
 +   declaration adds can be unfolded or typed through them: `environment.cpp` records the name of
 +   every constant added once the sharing starts, and a term mentioning one is not shared. The
 +   caches serve only a single-threaded process (`lean_set_single_threaded`), such as a forked
-+   checker worker. */
++   checker worker, and there only environments that extend the shared one: checked code can import
++   other modules, which may declare a constant of the same name otherwise, and free them with
++   the terms that the caches would hold (B845). */
 +void shared_reductions_start();
 +bool shared_reductions_added(name const & n);
 +
@@ -1911,7 +1913,14 @@ index a735a6e..72e54b8 100644
 +static expr_map<expr> * g_shared_infer[2] = {nullptr, nullptr};
 +static size_t const g_shared_capacity = 1 << 19;
 +
-+static bool shared_reductions_on() { return g_shared_on && lean_is_single_threaded(); }
++/* The imported constants (`Kernel.Environment.constants.map₁`) of the shared environment, held.
++   Every environment that extends it has the same map, and no other one has. */
++static lean_object * g_shared_constants = nullptr;
++static lean_object * imported_constants(lean_object * env) { return lean_ctor_get(lean_ctor_get(env, 0), 0); }
++
++static bool shared_reductions_on(lean_object * env) {
++    return g_shared_on && imported_constants(env) == g_shared_constants && lean_is_single_threaded();
++}
 +
 +/* Terms larger than this, as trees, are not shared: a whole proof term is mostly unique to its
 +   declaration, and its reductions cost less than the lookups, while the closed types and
@@ -1925,13 +1934,17 @@ index a735a6e..72e54b8 100644
 +    (*m)[e] = r;
 +}
 +
-+extern "C" LEAN_EXPORT lean_object * lean_kernel_set_shared_reduction_env(lean_object *, lean_object *) {
++extern "C" LEAN_EXPORT lean_object * lean_kernel_set_shared_reduction_env(b_lean_obj_arg env, lean_object *) {
 +    if (!g_shared_whnf) {
 +        g_shared_whnf = new expr_map<expr>();
 +        g_shared_infer[0] = new expr_map<expr>();
 +        g_shared_infer[1] = new expr_map<expr>();
 +    }
 +    g_shared_whnf->clear(); g_shared_infer[0]->clear(); g_shared_infer[1]->clear();
++    lean_object * constants = imported_constants(env);
++    lean_inc(constants);
++    if (g_shared_constants) lean_dec(g_shared_constants);
++    g_shared_constants = constants;
 +    shared_reductions_start();
 +    g_shared_on = true;
 +    return lean_io_result_mk_ok(lean_box(0));
@@ -1940,7 +1953,7 @@ index a735a6e..72e54b8 100644
  #include "kernel/kernel_exception.h"
  #include "kernel/abstract.h"
  #include "kernel/replace_fn.h"
-@@ -54,6 +108,56 @@ static expr * g_nat_shiftRight = nullptr;
+@@ -54,6 +121,56 @@ static expr * g_nat_shiftRight = nullptr;
  type_checker::state::state(environment const & env):
      m_env(env), m_ngen(*g_kernel_fresh) {}
  
@@ -1997,7 +2010,7 @@ index a735a6e..72e54b8 100644
  /** \brief Make sure \c e "is" a sort, and return the corresponding sort.
      If \c e is not a sort, then the whnf procedure is invoked.
  
-@@ -123,6 +227,7 @@ expr type_checker::infer_constant(expr const & e, bool infer_only) {
+@@ -123,6 +240,7 @@ expr type_checker::infer_constant(expr const & e, bool infer_only) {
  }
  
  expr type_checker::infer_lambda(expr const & _e, bool infer_only) {
@@ -2005,7 +2018,7 @@ index a735a6e..72e54b8 100644
      flet<local_ctx> save_lctx(m_lctx, m_lctx);
      buffer<expr> fvars;
      expr e = _e;
-@@ -132,7 +237,7 @@ expr type_checker::infer_lambda(expr const & _e, bool infer_only) {
+@@ -132,7 +250,7 @@ expr type_checker::infer_lambda(expr const & _e, bool infer_only) {
              ensure_sort_core(infer_type_core(d, infer_only), d);
          }
          /* Extend the local context only after `d` has been checked, as `infer_pi` does. */
@@ -2014,7 +2027,7 @@ index a735a6e..72e54b8 100644
          fvars.push_back(fvar);
          e = binding_body(e);
      }
-@@ -142,6 +247,7 @@ expr type_checker::infer_lambda(expr const & _e, bool infer_only) {
+@@ -142,6 +260,7 @@ expr type_checker::infer_lambda(expr const & _e, bool infer_only) {
  }
  
  expr type_checker::infer_pi(expr const & _e, bool infer_only) {
@@ -2022,7 +2035,7 @@ index a735a6e..72e54b8 100644
      flet<local_ctx> save_lctx(m_lctx, m_lctx);
      buffer<expr> fvars;
      buffer<level> us;
-@@ -150,7 +256,7 @@ expr type_checker::infer_pi(expr const & _e, bool infer_only) {
+@@ -150,7 +269,7 @@ expr type_checker::infer_pi(expr const & _e, bool infer_only) {
          expr d  = instantiate_rev(binding_domain(e), fvars.size(), fvars.data());
          expr t1 = ensure_sort_core(infer_type_core(d, infer_only), d);
          us.push_back(sort_level(t1));
@@ -2031,7 +2044,7 @@ index a735a6e..72e54b8 100644
          fvars.push_back(fvar);
          e = binding_body(e);
      }
-@@ -167,24 +273,54 @@ expr type_checker::infer_pi(expr const & _e, bool infer_only) {
+@@ -167,24 +286,54 @@ expr type_checker::infer_pi(expr const & _e, bool infer_only) {
  
  /* Returns `true` if `e` is of the form `eagerReduce _ _` */
  static bool is_eager_reduce(expr const & e) {
@@ -2098,7 +2111,7 @@ index a735a6e..72e54b8 100644
      } else {
          buffer<expr> args;
          expr const & f = get_app_args(e, args);
-@@ -206,6 +342,7 @@ expr type_checker::infer_app(expr const & e, bool infer_only) {
+@@ -206,6 +355,7 @@ expr type_checker::infer_app(expr const & e, bool infer_only) {
  }
  
  expr type_checker::infer_let(expr const & _e, bool infer_only) {
@@ -2106,7 +2119,7 @@ index a735a6e..72e54b8 100644
      flet<local_ctx> save_lctx(m_lctx, m_lctx);
      buffer<expr> fvars;
      expr e = _e;
-@@ -265,13 +402,47 @@ expr type_checker::infer_proj(expr const & e, bool infer_only) {
+@@ -265,13 +415,47 @@ expr type_checker::infer_proj(expr const & e, bool infer_only) {
  
      constant_info c_info = env().get(head(I_val.get_cnstrs()));
      expr r = instantiate_type_lparams(c_info, const_levels(I));
@@ -2157,7 +2170,7 @@ index a735a6e..72e54b8 100644
      for (unsigned i = 0; i < idx; i++) {
          r = whnf(r);
          if (!is_pi(r)) throw invalid_proj_exception(env(), m_lctx, e);
-@@ -329,9 +500,20 @@ expr type_checker::infer_type_core(expr const & e, bool infer_only) {
+@@ -329,9 +513,20 @@ expr type_checker::infer_type_core(expr const & e, bool infer_only) {
      scope_rec_depth guard;
      check_system("type checker", /* do_check_interrupted */ true);
  
@@ -2170,7 +2183,7 @@ index a735a6e..72e54b8 100644
 +    if (lean_object * cached = m_st->m_infer_type[infer_only].find(e))
 +        return expr(cached, true);
 +
-+    bool share = shared_reductions_on() && shareable(shareable_size(e));
++    bool share = shared_reductions_on(env().raw()) && shareable(shareable_size(e));
 +    if (share) {
 +        auto it = g_shared_infer[infer_only]->find(e);
 +        if (it != g_shared_infer[infer_only]->end()) {
@@ -2181,7 +2194,7 @@ index a735a6e..72e54b8 100644
  
      expr r;
      switch (e.kind()) {
-@@ -353,7 +535,10 @@ expr type_checker::infer_type_core(expr const & e, bool infer_only) {
+@@ -353,7 +548,10 @@ expr type_checker::infer_type_core(expr const & e, bool infer_only) {
      case expr_kind::Let:      r = infer_let(e, infer_only);            break;
      }
  
@@ -2193,7 +2206,7 @@ index a735a6e..72e54b8 100644
      return r;
  }
  
-@@ -363,11 +548,13 @@ expr type_checker::infer_type(expr const & e) {
+@@ -363,11 +561,13 @@ expr type_checker::infer_type(expr const & e) {
  
  expr type_checker::check(expr const & e, names const & lps) {
      flet<names const *> updt(m_lparams, &lps);
@@ -2207,7 +2220,7 @@ index a735a6e..72e54b8 100644
      return infer_type_core(e, false);
  }
  
-@@ -420,8 +607,13 @@ expr type_checker::whnf_fvar(expr const & e, bool cheap_rec, bool cheap_proj) {
+@@ -420,8 +620,13 @@ expr type_checker::whnf_fvar(expr const & e, bool cheap_rec, bool cheap_proj) {
  optional<expr> type_checker::reduce_proj_core(expr c, name const & sname, unsigned idx) {
      if (is_string_lit(c))
          c = whnf(string_lit_to_constructor(c));
@@ -2223,7 +2236,7 @@ index a735a6e..72e54b8 100644
      if (!is_constant(mk))
          return none_expr();
      constant_info mk_info = env().get(const_name(mk));
-@@ -434,10 +626,13 @@ optional<expr> type_checker::reduce_proj_core(expr c, name const & sname, unsign
+@@ -434,10 +639,13 @@ optional<expr> type_checker::reduce_proj_core(expr c, name const & sname, unsign
      if (mk_val.get_induct() != sname)
          return none_expr();
      unsigned nparams = mk_val.get_nparams();
@@ -2240,7 +2253,7 @@ index a735a6e..72e54b8 100644
  }
  
  /* If `cheap == true`, then we don't perform delta-reduction when reducing major premise. */
-@@ -488,12 +683,19 @@ expr type_checker::whnf_core(expr const & e, bool cheap_rec, bool cheap_proj) {
+@@ -488,12 +696,19 @@ expr type_checker::whnf_core(expr const & e, bool cheap_rec, bool cheap_proj) {
      }
  
      // check cache
@@ -2263,7 +2276,7 @@ index a735a6e..72e54b8 100644
      switch (e.kind()) {
      case expr_kind::BVar:  case expr_kind::Sort:  case expr_kind::MVar:
      case expr_kind::Pi:    case expr_kind::Const: case expr_kind::Lambda:
-@@ -509,12 +711,25 @@ expr type_checker::whnf_core(expr const & e, bool cheap_rec, bool cheap_proj) {
+@@ -509,12 +724,25 @@ expr type_checker::whnf_core(expr const & e, bool cheap_rec, bool cheap_proj) {
          break;
      }
      case expr_kind::App: {
@@ -2292,7 +2305,7 @@ index a735a6e..72e54b8 100644
              while (is_lambda(binding_body(f)) && m < num_args) {
                  f = binding_body(f);
                  m++;
-@@ -535,17 +750,34 @@ expr type_checker::whnf_core(expr const & e, bool cheap_rec, bool cheap_proj) {
+@@ -535,17 +763,34 @@ expr type_checker::whnf_core(expr const & e, bool cheap_rec, bool cheap_proj) {
                  return e;
              }
          } else {
@@ -2330,7 +2343,7 @@ index a735a6e..72e54b8 100644
      }
      return r;
  }
-@@ -571,11 +803,10 @@ optional<expr> type_checker::unfold_definition_core(expr const & e) {
+@@ -571,11 +816,10 @@ optional<expr> type_checker::unfold_definition_core(expr const & e) {
                  m_diag->record_unfold(d->get_name());
              }
              if (len > 0) {
@@ -2345,7 +2358,7 @@ index a735a6e..72e54b8 100644
                  return some_expr(result);
              } else {
                  return some_expr(instantiate_value_lparams(*d, us));
-@@ -587,11 +818,30 @@ optional<expr> type_checker::unfold_definition_core(expr const & e) {
+@@ -587,11 +831,30 @@ optional<expr> type_checker::unfold_definition_core(expr const & e) {
  
  /* Unfold head(e) if it is a constant */
  optional<expr> type_checker::unfold_definition(expr const & e) {
@@ -2376,7 +2389,7 @@ index a735a6e..72e54b8 100644
              return some_expr(mk_rev_app(*f, args));
          } else {
              return none_expr();
-@@ -670,9 +920,10 @@ template<typename F> optional<expr> type_checker::reduce_bin_nat_pred(F const &
+@@ -670,9 +933,10 @@ template<typename F> optional<expr> type_checker::reduce_bin_nat_pred(F const &
  }
  
  optional<expr> type_checker::reduce_nat(expr const & e) {
@@ -2390,7 +2403,7 @@ index a735a6e..72e54b8 100644
          if (f == *g_nat_succ) {
              expr arg = whnf(app_arg(e));
              if (!is_nat_lit_ext(arg)) return none_expr();
-@@ -681,8 +932,8 @@ optional<expr> type_checker::reduce_nat(expr const & e) {
+@@ -681,8 +945,8 @@ optional<expr> type_checker::reduce_nat(expr const & e) {
              check_nat_size(env(), nat_size_in_bytes(v));
              return some_expr(mk_lit(literal(v)));
          }
@@ -2401,7 +2414,7 @@ index a735a6e..72e54b8 100644
          if (!is_constant(f)) return none_expr();
          if (f == *g_nat_add) return reduce_bin_nat_op(nat_add, e, /* check_size */ true);
          if (f == *g_nat_sub) return reduce_bin_nat_op(nat_sub, e, /* check_size */ true);
-@@ -702,6 +953,62 @@ optional<expr> type_checker::reduce_nat(expr const & e) {
+@@ -702,6 +966,62 @@ optional<expr> type_checker::reduce_nat(expr const & e) {
      return none_expr();
  }
  
@@ -2464,7 +2477,7 @@ index a735a6e..72e54b8 100644
  /** \brief Put expression \c t in weak head normal form */
  expr type_checker::whnf(expr const & e) {
      // Do not cache easy cases
-@@ -722,24 +1029,35 @@ expr type_checker::whnf(expr const & e) {
+@@ -722,24 +1042,35 @@ expr type_checker::whnf(expr const & e) {
      }
  
      // check cache
@@ -2474,7 +2487,7 @@ index a735a6e..72e54b8 100644
 +    if (lean_object * cached = m_st->m_whnf.find(e))
 +        return expr(cached, true);
 +
-+    bool share = shared_reductions_on() && shareable(shareable_size(e));
++    bool share = shared_reductions_on(env().raw()) && shareable(shareable_size(e));
 +    if (share) {
 +        auto it = g_shared_whnf->find(e);
 +        if (it != g_shared_whnf->end()) {
@@ -2509,7 +2522,7 @@ index a735a6e..72e54b8 100644
  }
  
  /** \brief Given lambda/Pi expressions \c t and \c s, return true iff \c t is def eq to \c s.
-@@ -752,6 +1070,7 @@ expr type_checker::whnf(expr const & e) {
+@@ -752,6 +1083,7 @@ expr type_checker::whnf(expr const & e) {
  bool type_checker::is_def_eq_binding(expr t, expr s) {
      lean_assert(t.kind() == s.kind());
      lean_assert(is_binding(t));
@@ -2517,7 +2530,7 @@ index a735a6e..72e54b8 100644
      flet<local_ctx> save_lctx(m_lctx, m_lctx);
      expr_kind k = t.kind();
      buffer<expr> subst;
-@@ -767,7 +1086,7 @@ bool type_checker::is_def_eq_binding(expr t, expr s) {
+@@ -767,7 +1099,7 @@ bool type_checker::is_def_eq_binding(expr t, expr s) {
              // free variable is used inside t or s
              if (!var_s_type)
                  var_s_type = instantiate_rev(binding_domain(s), subst.size(), subst.data());
@@ -2526,7 +2539,7 @@ index a735a6e..72e54b8 100644
          } else {
              subst.push_back(*g_dont_care); // don't care
          }
-@@ -825,12 +1144,110 @@ lbool type_checker::quick_is_def_eq(expr const & t, expr const & s) {
+@@ -825,12 +1157,110 @@ lbool type_checker::quick_is_def_eq(expr const & t, expr const & s) {
      return l_undef; // This is not an "easy case"
  }
  
@@ -2642,7 +2655,7 @@ index a735a6e..72e54b8 100644
          t = app_fn(t);
          s = app_fn(s);
      }
-@@ -907,40 +1324,36 @@ lbool type_checker::is_def_eq_proof_irrel(expr const & t, expr const & s) {
+@@ -907,40 +1337,36 @@ lbool type_checker::is_def_eq_proof_irrel(expr const & t, expr const & s) {
  
  bool type_checker::failed_before(expr const & t, expr const & s) const {
      if (hash(t) < hash(s)) {
@@ -2693,7 +2706,7 @@ index a735a6e..72e54b8 100644
  }
  
  /**
-@@ -980,21 +1393,21 @@ auto type_checker::lazy_delta_reduction_step(expr & t_n, expr & s_n) -> reductio
+@@ -980,21 +1406,21 @@ auto type_checker::lazy_delta_reduction_step(expr & t_n, expr & s_n) -> reductio
          if (auto s_n_new = try_unfold_proj_app(s_n)) {
              s_n = *s_n_new;
          } else {
@@ -2719,7 +2732,7 @@ index a735a6e..72e54b8 100644
          } else {
              if (is_app(t_n) && is_app(s_n) && is_eqp(*d_t, *d_s) && d_t->get_hints().is_regular()) {
                  // Optimization:
-@@ -1003,15 +1416,15 @@ auto type_checker::lazy_delta_reduction_step(expr & t_n, expr & s_n) -> reductio
+@@ -1003,15 +1429,15 @@ auto type_checker::lazy_delta_reduction_step(expr & t_n, expr & s_n) -> reductio
                  // skip the delta-reduction step.
                  if (!failed_before(t_n, s_n)) {
                      if (is_def_eq(const_levels(get_app_fn(t_n)), const_levels(get_app_fn(s_n))) &&
@@ -2738,7 +2751,7 @@ index a735a6e..72e54b8 100644
          }
      }
      switch (quick_is_def_eq(t_n, s_n)) {
-@@ -1034,7 +1447,7 @@ inline optional<expr> is_nat_succ(expr const & t) {
+@@ -1034,7 +1460,7 @@ inline optional<expr> is_nat_succ(expr const & t) {
          }
      }
  
@@ -2747,7 +2760,7 @@ index a735a6e..72e54b8 100644
          return some_expr(app_arg(t));
      }
      return none_expr();
-@@ -1215,11 +1628,12 @@ bool type_checker::is_def_eq(expr const & t, expr const & s) {
+@@ -1215,11 +1641,12 @@ bool type_checker::is_def_eq(expr const & t, expr const & s) {
  
  expr type_checker::eta_expand(expr const & e) {
      buffer<expr> fvars;
@@ -2761,7 +2774,7 @@ index a735a6e..72e54b8 100644
          it     = binding_body(it);
      }
      it = instantiate_rev(it, fvars.size(), fvars.data());
-@@ -1227,7 +1641,7 @@ expr type_checker::eta_expand(expr const & e) {
+@@ -1227,7 +1654,7 @@ expr type_checker::eta_expand(expr const & e) {
      if (!is_pi(it_type)) return e;
      buffer<expr> args;
      while (is_pi(it_type)) {
@@ -2770,7 +2783,7 @@ index a735a6e..72e54b8 100644
          args.push_back(arg);
          fvars.push_back(arg);
          it_type  = whnf(instantiate(binding_body(it_type), arg));
-@@ -1248,13 +1662,103 @@ type_checker::type_checker(state & st, local_ctx const & lctx, definition_safety
+@@ -1248,13 +1675,103 @@ type_checker::type_checker(state & st, local_ctx const & lctx, definition_safety
  
  type_checker::type_checker(type_checker && src) noexcept:
      m_st_owner(src.m_st_owner), m_st(src.m_st), m_diag(src.m_diag), m_lctx(std::move(src.m_lctx)),
