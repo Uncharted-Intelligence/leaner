@@ -180,7 +180,11 @@ has a `status` (`checked`, `timeout`, `canceled`, `worker-exited`,
   recurses as deep as its stack holds. A `maxRecDepth` of 0, which Lean reads
   as no limit (`set_option maxRecDepth 0`, `unlock_limits`), is above both.
   A candidate that lowers a limit below Lean's default has every binding
-  decided by the elaborator in that limit.
+  decided by the elaborator in that limit. The statement's own elaboration,
+  made in the header's context, is not counted in it: a candidate proving
+  `2 + 2 = 4` that ends with `set_option maxHeartbeats 5` or
+  `set_option maxRecDepth 8` is accepted, where `lean` stops at the statement
+  of the appended theorem.
   The kernel checks the binding under the
   limits of the options the candidate ended with, as `lean` checks the appended
   theorem: a statement whose own type is too deep for the kernel at that

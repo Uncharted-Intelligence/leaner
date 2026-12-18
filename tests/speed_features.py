@@ -1307,7 +1307,10 @@ class SpeedFeatures(unittest.TestCase):
         # at its top level too, does not change what it states. `theorem _ : statement := @target` appended after the
         # candidate is elaborated with it: there `lean` accepts a target of `(1 : Nat) + 1 = 3` made after an
         # instance whose `+` gives 3, and refuses a proof of `∀ n : Nat, n + 0 = n` made before an instance or a
-        # notation that changes `+`. Leaner must refuse the first, whatever the candidate declares (B796).
+        # notation that changes `+`. Leaner must refuse the first, whatever the candidate declares (B796). Nor do the
+        # candidate's limits apply to the statement: `lean` stops at `2 + 2 = 4` after a candidate that ends with
+        # `set_option maxHeartbeats 5` or `set_option maxRecDepth 8`, and Leaner, which binds the target within them,
+        # accepts it (B869).
         weird = "instance (priority := high) weird : Add Nat := ⟨fun _ _ => 3⟩\n"
         rows = [
             dict(request("instance-first", weird + "theorem proof : (1 : Nat) + 1 = 3 := rfl"),
@@ -1317,11 +1320,16 @@ class SpeedFeatures(unittest.TestCase):
             dict(request("notation-after", "theorem proof : ∀ n : Nat, n + 0 = n := fun _ => rfl\n"
                                            "local infixl:65 \" + \" => Nat.mul"),
                  statement="∀ n : Nat, n + 0 = n"),
+            dict(request("heartbeats-after", "theorem proof : 2 + 2 = 4 := rfl\nset_option maxHeartbeats 5"),
+                 statement="2 + 2 = 4"),
+            dict(request("depth-after", "theorem proof : 2 + 2 = 4 := rfl\nset_option maxRecDepth 8"),
+                 statement="2 + 2 = 4"),
         ]
         for mode in ("pool", "inline", "fork"):
             got = {r["id"]: (r["ok"], r["errors"]) for r in batch(rows, "--mode", mode)}
             self.assertEqual(got, {"instance-first": (False, ["target proof does not prove the expected statement"]),
-                                   "instance-after": (True, []), "notation-after": (True, [])}, mode)
+                                   "instance-after": (True, []), "notation-after": (True, []),
+                                   "heartbeats-after": (True, []), "depth-after": (True, [])}, mode)
 
     def test_a_target_whose_type_only_coerces_to_the_statement_is_refused(self):
         # Leaner binds the target to the statement by definitional equality, which a coercion is not, although
