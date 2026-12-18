@@ -191,18 +191,34 @@ public:
     bool operator()(expr const & a, expr const & b) { return apply(a, b, true); }
 };
 
+/* Leaner: an `expr_eq_fn` is made only here, out of line. It holds `expr_pair_set`'s inline table (1 KB): inlined,
+   the table was part of the caller's frame, and the kernel's recursive functions (`whnf`, `whnf_core`,
+   `lazy_delta_reduction_step`, ...) inline `is_equal` (ThinLTO), so each level of a nested reduction took one or more
+   tables, and the kernel ran out of stack about half as deep as Lean's (B866). Equal pointers are answered before the
+   call, as `apply` answers them, so a caller may still inline that. */
+#if defined(_MSC_VER)
+#define LEAN_EXPR_EQ_OUT_OF_LINE __declspec(noinline)
+#else
+#define LEAN_EXPR_EQ_OUT_OF_LINE __attribute__((noinline))
+#endif
+
+template<bool CompareBinderInfo>
+LEAN_EXPR_EQ_OUT_OF_LINE static bool expr_eq_core(expr const & a, expr const & b) {
+    return expr_eq_fn<CompareBinderInfo>()(a, b);
+}
+
 bool is_equal(expr const & a, expr const & b) {
-    return expr_eq_fn<false>()(a, b);
+    return is_eqp(a, b) || expr_eq_core<false>(a, b);
 }
 bool is_bi_equal(expr const & a, expr const & b) {
-    return expr_eq_fn<true>()(a, b);
+    return is_eqp(a, b) || expr_eq_core<true>(a, b);
 }
 
 extern "C" LEAN_EXPORT uint8 lean_expr_eqv(b_obj_arg a, b_obj_arg b) {
-    return expr_eq_fn<false>()(TO_REF(expr, a), TO_REF(expr, b));
+    return a == b || expr_eq_core<false>(TO_REF(expr, a), TO_REF(expr, b));
 }
 
 extern "C" LEAN_EXPORT uint8 lean_expr_equal(b_obj_arg a, b_obj_arg b) {
-    return expr_eq_fn<true>()(TO_REF(expr, a), TO_REF(expr, b));
+    return a == b || expr_eq_core<true>(TO_REF(expr, a), TO_REF(expr, b));
 }
 }

@@ -252,7 +252,9 @@
     "compiler/tests/elab/freedRegions.lean",
     "compiler/tests/elab/nativeWhnf.lean",
     "compiler/tests/elab/plainReductionHeartbeats.lean",
-    "compiler/tests/elab/typeclassLimitEstimates.lean"
+    "compiler/tests/elab/typeclassLimitEstimates.lean",
+    "compiler/tests/elab/kernelReductionStack.lean",
+    "compiler/tests/elab/kernelReductionStack.lean.init.sh"
   ],
   "groups": [
     {
