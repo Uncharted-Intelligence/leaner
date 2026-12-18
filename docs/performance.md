@@ -326,7 +326,11 @@ little time was left to elaborate again doing the work" (for the blocks, see
 "Long proofs").
 No cache keeps it. An elaboration made again runs its commands again, so their
 effects outside Lean's state (a file that `#eval` or `run_cmd` writes, for
-example) happen twice, and its first elaboration leaves no snapshot of the
+example) happen twice: code that tells its two runs apart can be judged
+otherwise than by `lean`, either way, and code that cancels its own command in
+its second run ends the candidate or the file there, as `lean` ends a file at
+such a command, leaving the rest unchecked (`--strict` refuses such code). The
+first elaboration leaves no snapshot of the
 command that overflowed, or of those after it, for later candidates. A trusted header or
 statement is elaborated again in the same way, outside the request as its first
 elaboration is: in a pool and in `leaner check`, the request's deadline does not
