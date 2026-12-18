@@ -1233,8 +1233,12 @@ def request [Monad m] [MonadLiftT IO m] [MonadFinally m] (x : m α) (helpers := 
     (requestRef.set false : IO Unit)
     (requestDone : IO Unit)
 
-/-- Whether this process may fork helpers for a request: some are configured, and it runs single-threaded. -/
-def mayFork : IO Bool := return (← configRef.get).helpers > 0 && (← isSingleThreaded)
+/-- Runs `x`, a part of a request, as code whose blocks have no helpers, after those that the request has are let go: a
+helper leaves here. The request may then fork others. -/
+def withoutHelpers (x : IO α) : IO α := do
+  let allowed ← requestRef.swap false
+  requestDone
+  try x finally requestRef.set allowed
 
 /-- A session: the blocks under `code` are claimed at depth one while `core` runs, and settled when it ends.
 `mainMVar?` is a main block's goal, whose final term is checked for theorems to restore. -/

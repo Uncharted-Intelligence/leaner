@@ -153,6 +153,10 @@ Candidates for the same statement share work automatically:
   (`LEANER_DISABLE_GROUPED_ORDER=1` turns it off for comparisons);
 - closed typeclass problems solved for one candidate are answered for the next
   (`--no-shared-instances` turns this off for comparisons);
+- whole files (`--files`) share such answers with one another too, and each
+  command of a file counts as a candidate does below: it is charged for what it
+  takes from elsewhere, and where a candidate would be elaborated again, the
+  command is, before the next one begins;
 - the elaboration of a candidate's leading commands or tactics that are
   identical to a recent candidate's is reused, under Lean's own incremental rules
   (`--candidate-snapshots N`, default 4 per statement).

@@ -173,6 +173,16 @@ def Turbo.resetLinters : IO Unit := do
     statefulLintersRef.set statefulLinters
   | none => Turbo.firstLinters.set (some (← lintersRef.get, ← moduleLintersRef.get, ← statefulLintersRef.get))
 
+/-- Leaner: what puts the linter registries back as they are now, for a checker that elaborates a command again. -/
+def Turbo.keepLinters : IO (IO Unit) := do
+  let linters ← lintersRef.get
+  let moduleLinters ← moduleLintersRef.get
+  let statefulLinters ← statefulLintersRef.get
+  return do
+    lintersRef.set linters
+    moduleLintersRef.set moduleLinters
+    statefulLintersRef.set statefulLinters
+
 def addLinter (l : Linter) : IO Unit := do
   let ls ← lintersRef.get
   lintersRef.set (ls.push l)

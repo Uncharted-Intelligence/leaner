@@ -2435,6 +2435,13 @@ class SpeedFeatures(unittest.TestCase):
             for row in rows:
                 with self.subTest(mode=mode, row=row["id"]):
                     self.assertIs(row["ok"], proofs[row["id"]][2], row)
+        # Whole files share answers too (S298): those of the file that holds the header alone, and those of one another.
+        files = [dict(id="header", cmd=header)]
+        for name, ((binders, goal), proof, _) in proofs.items():
+            files.append(dict(id=name, cmd=f"{header}theorem proof {binders} : {goal} := by\n{proof}\n"))
+        for row in batch(files, "--mode", "pool", "--files", "--jobs", "1")[1:]:
+            with self.subTest(mode="files", row=row["id"]):
+                self.assertIs(row["ok"], proofs[row["id"]][2], row)
         # And a candidate that goes on from the state of one that took the answer, and then changes the variable.
         (binders, goal), _, _ = proofs["changed in place"]
         start = f"theorem proof {binders} : {goal} := by\n  " + asks.format("g") + "  " + asks.format("f")
@@ -2464,6 +2471,73 @@ class SpeedFeatures(unittest.TestCase):
                 with self.subTest(asked=asked, mode=mode):
                     result, = batch([row], "--mode", "pool", "--jobs", "1", *mode)
                     self.assertIs(result["ok"], ok, result)
+
+    def test_whole_files_share_the_answers_to_instance_problems(self):
+        # A worker answers a whole file's instance problems from those of the files before it, whatever they are called,
+        # as it does a candidate's (S298): the first file below takes over ten times as long as each of the others.
+        proof = "theorem proof : True := by\n" + "".join(
+            f"  have _a{d}_{base} : Repr ({'List (' * d + base + ')' * d}) := inferInstance\n" for d in (60, 90)
+            for base in ("Nat", "Int", "Bool", "String", "Char", "UInt8", "UInt16", "UInt32")) + "  trivial\n"
+        # Two files with the same text would be checked once.
+        rows = [dict(id="first", cmd=proof), dict(id="second", cmd=proof + "-- Second.\n"),
+                dict(id="third", cmd=proof, file="Sub/Third.lean")]
+        got = batch(rows, "--mode", "pool", "--files", "--jobs", "1")
+        self.assertTrue(all(row["ok"] for row in got), got)
+        times = [row["ms"] for row in got]
+        self.assertLess(3 * max(times[1:]), times[0], times)
+
+    def test_a_command_of_a_whole_file_near_its_heartbeat_limit_is_elaborated_again_without_sharing(self):
+        # What a whole file takes from others, and what native code does of its work, is charged by estimates (S298): a
+        # command whose count passes half of its limit with such charges is elaborated again doing the work, and that
+        # decides, as for a candidate.
+        nest = "List (" * 100 + "Nat" + ")" * 100
+        proof = f"theorem proof : True := by\n  have _a : Repr ({nest}) := inferInstance\n  trivial\n"
+
+        def run(limit, *more):
+            option = f"set_option maxHeartbeats {limit} in\n" if limit else ""
+            return batch([dict(id=str(i), cmd=option + proof) for i in range(2)],
+                         "--mode", "pool", "--files", "--jobs", "1", *more, env={"LEANER_ROW_HEARTBEATS": "1"})
+
+        alone = run(None, "--no-shared-instances")[0]["hb"]
+        for share, ok in ((400, True), (140, True), (70, False)):
+            for more in ((), ("--no-shared-instances",)):
+                for row in run(alone * share // 100_000, *more):
+                    with self.subTest(share=share, more=more, row=row["id"]):
+                        self.assertIs(row["ok"], ok, row)
+                        self.assertEqual(not more and share < 200, "hb_rechecked" in row, row)
+                        if not ok:
+                            self.assertTrue(any("maximum number of heartbeats" in e for e in row["errors"]), row)
+
+    def test_only_the_command_in_doubt_of_a_whole_file_is_elaborated_again(self):
+        # Each command of a whole file is decided before the next one begins (S298): the commands around the one whose
+        # count passes half of its limit run once. That one's first elaboration leaves nothing behind but what its code
+        # wrote: no declaration, no message and no `example`.
+        nest = "List (" * 100 + "Nat" + ")" * 100
+        with tempfile.TemporaryDirectory(prefix="leaner-file-") as directory:
+            def check(limit, name):
+                log = Path(directory, name)
+                write = f"let h ← IO.FS.Handle.mk {json.dumps(str(log))} .append; h.putStr"
+                text = (f"elab \"log \" s:str : tactic => do {write} s.getString\n"
+                        f"run_cmd do {write} \"first \"\n"
+                        f"set_option maxHeartbeats {limit} in\nexample : True := by\n  log \"doubt \"\n"
+                        f"  have _a : Repr ({nest}) := inferInstance\n  trivial\n"
+                        f"set_option maxHeartbeats {limit} in\ntheorem proof : True := by\n  log \"doubt \"\n"
+                        f"  have _a : Repr ({nest}) := inferInstance\n  trace \"said\"\n  trivial\n"
+                        f"run_cmd do {write} \"last \"\n")
+                row, = batch([dict(id=name, cmd=text)], "--mode", "pool", "--files", "--jobs", "1",
+                             env={"LEANER_ROW_HEARTBEATS": "1"})
+                return row, log.read_text()
+
+            alone = batch([dict(id="alone", cmd=f"theorem proof : True := by\n  have _a : Repr ({nest}) := "
+                                "inferInstance\n  trivial\n")], "--mode", "pool", "--files", "--jobs", "1",
+                          "--no-shared-instances", env={"LEANER_ROW_HEARTBEATS": "1"})[0]["hb"]
+            for share, times in ((1000, 1), (140, 2)):
+                with self.subTest(share=share):
+                    row, log = check(alone * share // 100_000, f"log{share}")
+                    self.assertTrue(row["ok"], row)
+                    self.assertFalse(row["used_sorry"], row)
+                    self.assertEqual(log, "first " + "doubt " * 2 * times + "last ", row)
+                    self.assertEqual(times > 1, "hb_rechecked" in row, row)
 
     def test_a_proof_on_another_thread_takes_no_answer_that_lean_refuses(self):
         # With `Elab.async` on, Lean elaborates a theorem's proof in a task, which a multi-threaded worker runs on

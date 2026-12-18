@@ -314,19 +314,20 @@ path (`file`), it gets the main module and the file name `lean FILE` gives it, r
 store of realizations of its own (`withOwnRealizations`). -/
 def checkWholeFile (cmdState : Command.State) (src : String) (strict : Bool) (file : Option String := none) :
     IO CheckResult := do
+  let warm := cmdState
   let cmdState ← match file with
     | some path => do
       let cs := withMainModule cmdState (← mainModuleOfFile path)
       pure { cs with env := ← withOwnRealizations cs.env }
     | none => pure cmdState
   let r ← Lean.Turbo.withCandidateStreams <|
-    Lean.Turbo.checkFile cmdState src strict (fileName := file.getD "<check>")
+    Lean.Turbo.checkFile cmdState src strict (fileName := file.getD "<check>") (warm := warm)
   let stub := r.usedSorry || r.axioms.contains "sorryAx"
     || r.warnings.any (fun w => w.endsWith "declaration uses `sorry`" || w.endsWith "declaration uses 'sorry'")
   return { ok := r.ok, errors := r.errors, warnings := r.warnings, decls := r.decls, axioms := r.axioms,
            badAxioms := r.badAxioms, usedSorry := stub, declaredAxiom := r.declaredAxiom, policy := r.policy,
            canceled := r.canceled, timedOut := r.timedOut, elapsedMs := r.elapsedMs, msElab := r.elapsedMs,
-           srcChars := src.length }
+           heartbeats := r.heartbeats, rechecked := r.rechecked, srcChars := src.length }
 
 def CheckResult.toJson (r : CheckResult) (id : String) : Lean.Json :=
   Lean.Json.mkObj ([

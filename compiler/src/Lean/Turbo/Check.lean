@@ -965,11 +965,13 @@ private structure HeaderStep where
 private def sameParserState (a b : Parser.ModuleParserState) : Bool :=
   a.pos == b.pos && a.recovering == b.recovering && a.hasLeading == b.hasLeading
 
+/-- `each` elaborates a command in a state, with the function that it is given for that (`elaborateFileCommand`). -/
 private partial def runText (cs : Command.State) (src : String) (header := false)
     (rl := false) (restrictOptions := rl) (snaps? : Option CandidateSnaps := none)
     (prefix? : Option (Nat × Array HeaderStep) := none)
     (record? : Option (Nat × IO.Ref (Array HeaderStep)) := none)
-    (fileName := "<check>") (fileHeader := false) (lead := "") : IO Run := do
+    (fileName := "<check>") (fileHeader := false) (lead := "")
+    (each : (Command.State → IO Run) → Command.State → IO Run := fun elaborate cs => elaborate cs) : IO Run := do
   if src.isEmpty then return { state := cs }
   -- A candidate is read after `lead`, its trusted header's text, as `lean` reads the two in one file: the positions
   -- that its commands, their linters and its messages are given follow the header's, so what compares a declaration's
@@ -1018,7 +1020,7 @@ where
     if stx.isOfKind ``Parser.Command.eoi then
       -- A whole file's end of input is a command, as in `lean`: its linters, a module linter among them, run there.
       unless fileHeader do return run
-      let result ← elaborate run.state stx ctx ps.pos (cmds := cmds)
+      let result ← each (elaborate · stx ctx ps.pos (cmds := cmds)) run.state
       return { result with messages := run.messages ++ result.messages, scopeOnly := run.scopeOnly }
     if !rl && Parser.isTerminalCommand stx then
       -- An `import` after the file's start is Lean's error, which a whole file's report gives at the `import`, as
@@ -1031,7 +1033,7 @@ where
           else lateImport
         return { run with error }
       if header then return run
-      let result ← elaborate run.state stx ctx ps.pos snaps? cmds
+      let result ← each (elaborate · stx ctx ps.pos snaps? cmds) run.state
       return { result with messages := run.messages ++ result.messages, scopeOnly := run.scopeOnly }
     if rl then
       if let some r := Policy.checkCommand locals stx then
@@ -1068,14 +1070,14 @@ where
         setLibraryState step.run.library
         pure step.run
       | none =>
-        if stop then elaborateStopping run.state stx ctx ps.pos snaps? cmds last
+        if stop then each (elaborateStopping · stx ctx ps.pos snaps? cmds last) run.state
         else if unchecked then do
           -- With `checkVariableBinders` off for the command, its options put back as they were.
           let opts := run.state.scopes.head?.map (·.opts) |>.getD {}
           let result ← elaborate { run.state with scopes := run.state.scopes.modifyHead fun s =>
             { s with opts := opts.set `checkVariableBinders false } } stx ctx ps.pos snaps? cmds
           pure { result with state.scopes := result.state.scopes.modifyHead fun s => { s with opts } }
-        else elaborate run.state stx ctx ps.pos snaps? cmds last
+        else each (elaborate · stx ctx ps.pos snaps? cmds last) run.state
     if let some (limit, steps) := record? then
       let library ← libraryState
       steps.modify fun saved => if saved.size < limit then
@@ -2919,35 +2921,59 @@ private def kernelMisses (env : Environment) (before? : Option Environment := no
           `{c.name}` is an axiom there"
   return misses
 
+/-- One command of a whole file, which `elaborate` elaborates in the state `cs` of a run that shares instance answers
+(`sharingInstances`), as a candidate's are: where it must be elaborated again, doing the work (`elaborateDoingTheWork`),
+it is before the next one begins, so that the file's other commands are elaborated once (S298). The second elaboration
+finds the thread's memos empty and the linters and the libraries' references as the first found them; the `example`s of
+the first are forgotten, and its helpers let go. `charged` adds up the heartbeats of the elaborations that decide, and
+`rechecked` is set if a command was elaborated twice. -/
+private def elaborateFileCommand (scope? : Option Nat) (charged : IO.Ref Nat) (rechecked : IO.Ref Bool)
+    (elaborate : Command.State → IO Run) (cs : Command.State) : IO Run := do
+  discard Meta.releaseDefEqFailures
+  let library ← libraryState
+  let putBackLinters ← Command.Turbo.keepLinters
+  let examples := (← fileExamples.get).elim 0 (·.size)
+  let putBack : IO Unit := do
+    setLibraryState library
+    putBackLinters
+    fileExamples.modify (·.map (·.extract 0 examples))
+  let (run, spent, again, settled) ← elaborateDoingTheWork cs (fun run => run.error.isSome || run.messages.hasErrors)
+    (fun run text => { run with error := some text }) (beforeAgain := putBack) fun again cs =>
+      if again then ParallelBlocks.withoutHelpers (elaborate cs) else elaborate cs
+  charged.modify (· + spent)
+  unless settled do return { run with error := some (run.error.getD notElaboratedAgainText), unsettled := true }
+  unless again do return run
+  rechecked.set true
+  return { run with state.scopes := run.state.scopes.map fun s => { s with opts := sharingOptsUnset s.opts scope? } }
+
 /-- Checks a whole file as `lean` checks it: its header is read as `lean` reads it, and a file with a header
 must have `base`'s, whose environment it is checked in (`headerStart`); every declaration and `example`
-after it is elaborated and checked by Lean's kernel, and there is no statement to bind. A file with no
+after it is elaborated and checked by Lean's kernel, and there is no statement to bind. It shares the answers to its
+instance problems with the files checked in the state `warm`, which `base` is but for the file's main module and
+realizations, and what depends on that is decided as for a candidate (`elaborateFileCommand`). A file with no
 command after its header, only whitespace and comments, has nothing to check, as in `lean`. The file is
 accepted when it has no errors, Lean's kernel accepted all of it (`kernelMisses`) and, under `rl`, its
 declarations' and `example`s' axioms are the trusted ones. `fileName` is the name its messages and `getFileName`
 give, as `lean FILE` gives the path. The linters a file registers are dropped before the next file of the
 process (`Command.Turbo.resetLinters`), as each `lean FILE` starts with its imports' linters, and so are the
 values a file leaves in the references of the imported libraries (`resetLibraryRefs`). -/
-def checkFile (base : Command.State) (src : String) (rl : Bool) (fileName := "<check>") : IO Result := do
+def checkFile (base : Command.State) (src : String) (rl : Bool) (fileName := "<check>") (warm := base) :
+    IO Result := do
   let start ← IO.monoMsNow
   let result ← try
     let reset := do
       Command.Turbo.resetLinters
       resetLibraryRefs base.env
-    let elaborateFile (again : Bool) (cs : Command.State) :=
-      withFileExamples <| withKernelChecked <| ParallelBlocks.request (helpers := !again) <|
-        runText cs src false rl (fileName := fileName) (fileHeader := true)
     reset
-    -- The heartbeats of a block that a helper proved are a charge (`ParallelBlocks.chargeReport`): where helpers can
-    -- fork, a file is elaborated as a candidate is (`elaborateDoingTheWork`), and one whose count such charges took past
-    -- a limit, or past half of one, is elaborated again without helpers, which decides (B653).
-    let ((run, examples), settled) ← if ← ParallelBlocks.mayFork then do
-        let (value, _, _, settled) ← elaborateDoingTheWork (withKernelChecks base)
-          (fun (run, _) => run.error.isSome || run.messages.hasErrors)
-          (fun (run, examples) text => ({ run with error := some text }, examples)) (beforeAgain := reset) elaborateFile
-        pure (value, settled)
-      else pure (← elaborateFile false (withKernelChecks base), true)
-    let result := { (← fileMessages run) with unsettled := !settled }
+    let scope? ← instanceScope? warm
+    let charged ← IO.mkRef 0
+    let rechecked ← IO.mkRef false
+    let (run, examples) ← withFileExamples <| withKernelChecked <| ParallelBlocks.request <|
+      runText (sharingInstances (withKernelChecks base) scope?) src false rl (fileName := fileName) (fileHeader := true)
+        (each := elaborateFileCommand scope? charged rechecked)
+    let result := { (← fileMessages run) with
+      unsettled := run.unsettled, rechecked := ← rechecked.get
+      heartbeats := ← if rowHeartbeats then some <$> charged.get else pure none }
     if !result.errors.isEmpty then pure result else
     let mut misses ← kernelMisses run.state.env
     for (beforeEnv, exEnv) in examples do

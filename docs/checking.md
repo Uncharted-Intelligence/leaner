@@ -225,7 +225,8 @@ options of Leaner's checked run, which `set_option` cannot change there and
 `internal.cmdlineSnapshots` on, as `lean` sets it for a file, but not
 `Elab.async`, which `lean` sets too (unset, it reads as off, and Leaner
 elaborates so). Code that branches on these options can be judged otherwise
-than by `lean`. A whole file (`--files`) finds `Elab.async` on too, as in `lean`.
+than by `lean`. A whole file (`--files`) finds Leaner's options too, and
+`Elab.async` on, as in `lean`.
 
 Leaner's kernel reaches some judgments by a shorter path than Lean's: for
 example, it does not compare the arguments of a definition's parameter that its
