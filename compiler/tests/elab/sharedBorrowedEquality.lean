@@ -7,21 +7,27 @@ open Lean Meta
 
 @[noinline] private def indirect [BEq α] (eq : α → α → Bool) (a b : α) := eq a b
 
-#eval show IO Unit from do
+#eval show CoreM Unit from do
+  let env ← getEnv
+  let some problem ← mkSharedProblem (mkConst ``Nat) (mkConst ``Bool) #[] true {} {} env env | throwError "no key"
+  let some other ← mkSharedProblem (mkConst ``Nat) (mkConst ``Int) #[] true {} {} env env | throwError "no key"
   for i in [:512] do
     let a : SharedCacheOptions := ⟨(({} : Options).set `borrowed.value i).setBool `borrowed.flag true⟩
     let b : SharedCacheOptions := ⟨(({} : Options).setBool `borrowed.flag true).set `borrowed.value i⟩
     let c : SharedCacheOptions := ⟨b.value.set `borrowed.value (i + 1)⟩
-    unless a == a && a == b && !(a == c) do throw <| IO.userError "option equality changed"
+    unless a == a && a == b && !(a == c) do throwError "option equality changed"
     unless indirect sharedCacheOptionsBEq a a && indirect sharedCacheOptionsBEq a b &&
-        !(indirect sharedCacheOptionsBEq a c) do throw <| IO.userError "boxed option equality changed"
+        !(indirect sharedCacheOptionsBEq a c) do throwError "boxed option equality changed"
     let key : SharedDefEqKey := {
-      lhs := mkConst ``Nat, rhs := mkConst ``Bool, configKey := 0, options := a
-      inTypeClassResolution := false, univApprox := false, synthPendingDepth := i
-      localInsts := #[(`className, i)], decls := #[⟨mkConst ``Nat, none, .default⟩] }
+      problem, configKey := 0, options := a, inTypeClassResolution := false, univApprox := false
+      synthPendingDepth := i }
     let equal := { key with options := b }
-    let different := { key with options := c }
-    unless key == equal && indirect BEq.beq key equal && !(indirect BEq.beq key different) do
-      throw <| IO.userError "boxed key equality changed"
-    unless key.localInsts == #[(`className, i)] && key.options.value.get `borrowed.value (0 : Nat) == i do
-      throw <| IO.userError "comparison damaged a retained key"
+    unless key == equal && indirect BEq.beq key equal do throwError "key equality changed"
+    let deeper := { key with synthPendingDepth := i + 1 }
+    for different in #[{ key with options := c }, { key with problem := other }, deeper] do
+      unless !(key == different) && !(indirect BEq.beq key different) do throwError "boxed key equality changed"
+    unless indirect SharedProblem.beq problem problem && !(indirect SharedProblem.beq problem other) do
+      throwError "boxed equality of problems changed"
+    unless #[key.problem.lhs, key.problem.rhs].contains (mkConst ``Bool) &&
+        key.options.value.get `borrowed.value (0 : Nat) == i do
+      throwError "comparison damaged a retained key"

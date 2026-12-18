@@ -49,7 +49,8 @@ LEAN_PATH="$FUNPROP_OVERLAY/lean:$LEAN_PATH" \
 Use the same `LEAN_PATH` and `--native-tactics "$NATIVE_BUNDLE"` when checking
 proofs. The native builder discovers active overlay records automatically and
 refuses changed C, different active artifacts, or incompatible initializer names.
-Older overlays without `native.json` must be rebuilt to use this path. Loading
+Older overlays, without `native.json` or with one of format v1, which does not
+record the Lean build that made them, must be rebuilt to use this path. Loading
 native code remains optional and does not bypass proof validation.
 
 It pays off for proofs where `fun_prop` spends its time unfolding: one Mathlib

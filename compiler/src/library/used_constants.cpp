@@ -5,9 +5,19 @@ Released under Apache 2.0 license as described in the file LICENSE.
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
+#include <algorithm>
+#if defined(_WIN32)
+#include <process.h>
+static int leaner_getpid() { return _getpid(); }
+#else
+#include <unistd.h>
+static int leaner_getpid() { return getpid(); }
+#endif
 #include "runtime/object.h"
 #include "runtime/turbo_compat.h"
 #include "runtime/thread.h"
@@ -340,16 +350,26 @@ extern "C" LEAN_EXPORT uint8_t lean_turbo_defeq_admission_note(
     return get_defeq_admission_history().note(t, s, config, work);
 }
 
-/* Unifications that failed, by everything they read: the terms compare structurally, the numbers
-   exactly, and the metavariable context, local context, local instances, environment and options by
-   address. An entry holds all of them, so their addresses cannot be reused and they cannot be updated
-   in place. The objects may reach compacted regions: the thread freeing a region releases its entries
-   first, and other threads abandon theirs without touching them once the region generation changes. An entry
-   keeps the heartbeats its failure took, which a check that finds it is charged (`find`): `lean` checks the
-   unification again. A unification does not read binder annotations, and a failure returns no term, so its terms
-   compare without them; a table of values compares them too (`m_binders`), since what it returns was built from the
-   stored terms, and the binder annotations of a term change what elaborating it gives (`exact h` with
-   `h : ∀ {x}, P x` closes `∀ {x}, P x` and not `∀ x, P x`), as Lean's `Expr.equal` compares them. */
+/* Unifications that failed, by everything they read: the terms compare structurally, the numbers exactly, and the
+   metavariable context, local context, local instances, environment and options by address. An entry holds all of them,
+   so their addresses cannot be reused and they cannot be updated in place. A failure also read Lean's caches, which can
+   hold what was found in a state they are not keyed by, such as the type of `h 0` from before `delta … at h` gave `h`
+   another type under the same free variable (Lean's `inferType` cache is keyed by the term alone). Lean reads such an
+   entry until it empties its caches, and computes it again afterwards, with which a unification that failed can hold:
+   an entry answers only until then (`meta_cache_resets`, B752). The objects may reach compacted regions: the thread
+   freeing a region releases its entries first, and other threads abandon theirs without touching them once the region
+   generation changes. An entry keeps the heartbeats its failure took, which a check that finds it is charged (`find`):
+   `lean` checks the unification again. A unification does not read binder annotations, and a failure returns no term,
+   so its terms compare without them; a table of values compares them too (`m_binders`), since what it returns was built
+   from the stored terms, and the binder annotations of a term change what elaborating it gives (`exact h` with `h : ∀
+   {x}, P x` closes `∀ {x}, P x` and not `∀ x, P x`), as Lean's `Expr.equal` compares them. The memo is off unless
+   `LEANER_DEFEQ_FAILURE_MEMO=1` turns it on, for measurements (`g_defeq_failure_memo_enabled`, B763): Lean's caches can
+   also gain such an entry between a failure and its repeat without being emptied, which no key sees: inside `first`,
+   `delta … at h` gives `h` another type and Lean keeps the type of `h 0` it then infers after `first` puts the state
+   back, with which a failure seen before `first` holds. On the 10,000 Mathlib proofs the memo saved nothing measurable.
+   */
+static uint64_t meta_cache_resets();
+
 class defeq_failure_memo {
 public:
     static constexpr size_t STATE = 5;
@@ -359,6 +379,8 @@ public:
         uint64_t m_config;
         uint64_t m_extra;
         object * m_state[STATE];
+        // How many times the thread had seen Meta's caches emptied (`meta_cache_resets`, B752).
+        uint64_t m_resets;
     };
 private:
     size_t m_capacity;
@@ -370,6 +392,7 @@ private:
         uint64_t m_config = 0;
         uint64_t m_extra = 0;
         object * m_state[STATE] = {};
+        uint64_t m_resets = 0;
         // what the key maps to, in a table of values
         object * m_value = nullptr;
         // the heartbeats the failure took
@@ -418,6 +441,7 @@ private:
         uint64_t h = lean_uint64_mix_hash(hash(TO_REF(expr, k.m_t)), hash(TO_REF(expr, k.m_s)));
         h = lean_uint64_mix_hash(h, k.m_config ^ k.m_extra);
         for (object * o : k.m_state) h = lean_uint64_mix_hash(h, reinterpret_cast<uint64_t>(o));
+        h = lean_uint64_mix_hash(h, k.m_resets);
         h = lean_uint64_mix_hash(h, m_epoch);
         uint64_t * ways = m_seen.data() + slot(k) * WAYS;
         for (size_t i = 0; i < WAYS; i++)
@@ -431,7 +455,7 @@ private:
         return m_binders ? is_bi_equal(TO_REF(expr, a), TO_REF(expr, b)) : TO_REF(expr, a) == TO_REF(expr, b);
     }
     bool matches(entry const & e, key const & k) const {
-        if (!e.m_t || e.m_config != k.m_config || e.m_extra != k.m_extra) return false;
+        if (!e.m_t || e.m_config != k.m_config || e.m_extra != k.m_extra || e.m_resets != k.m_resets) return false;
         for (size_t i = 0; i < STATE; i++)
             if (e.m_state[i] != k.m_state[i]) return false;
         return same_term(k.m_t, e.m_t) && same_term(k.m_s, e.m_s);
@@ -482,6 +506,7 @@ public:
         e.m_s = k.m_s;
         e.m_config = k.m_config;
         e.m_extra = k.m_extra;
+        e.m_resets = k.m_resets;
         e.m_work = work;
         for (size_t i = 0; i < STATE; i++) {
             lean_inc(k.m_state[i]);
@@ -676,7 +701,8 @@ extern "C" LEAN_EXPORT obj_res lean_turbo_shared_forall(obj_arg n, obj_arg t, ob
     return shared_binder(expr_kind::Pi, n, t, b, bi);
 }
 
-static bool g_defeq_failure_memo_enabled = true;
+/* Off unless `LEANER_DEFEQ_FAILURE_MEMO=1` (B763): see `defeq_failure_memo`. */
+static bool g_defeq_failure_memo_enabled = false;
 
 static bool g_rewrite_memo_enabled = true;
 
@@ -775,12 +801,28 @@ extern "C" lean_obj_res lean_turbo_note_memo_charge(uint64_t at, uint64_t amount
 /* Charges `work` heartbeats for a step that a memo answered and `lean` takes again: what the step took when it was
    taken. As `Lean.Turbo.charge` (CoreM.lean), it is logged as a recorded charge, so that a heartbeat limit that only
    recorded charges overflow makes the checker elaborate the candidate again (`runtime/turbo.c`); a count past half a
-   limit is not noted for it (`lean_turbo_note_memo_charge`), since that elaboration takes these memos' answers too. */
+   limit is not noted for it (`lean_turbo_note_memo_charge`): the memos are emptied after every check, so the charge is
+   what this check took the first time it took the step, which that elaboration, without the shared scope that these
+   memos need, takes again, as `lean` does. (`instance_walk.h` keeps its steps, and charges by what this lookup's keys
+   took.) */
 static void charge_remembered(uint64_t work) {
     if (work == 0) return;
     uint64_t before = get_num_heartbeats();
     add_heartbeats(work);
     lean_turbo_note_memo_charge(before, work);
+}
+
+extern "C" lean_obj_res lean_turbo_note_estimate(uint64_t at, uint64_t amount);
+
+/* Charges `work` heartbeats for a question that was answered natively: about what Lean's function takes to answer it.
+   It is logged as a recorded charge, and a count past half a limit is noted for it as for one made by
+   `Lean.Turbo.charge`: the checker then elaborates the candidate again, without the shared scope and so with Lean's
+   functions, and that elaboration decides. */
+static void charge_estimate(uint64_t work) {
+    if (work == 0) return;
+    uint64_t before = get_num_heartbeats();
+    add_heartbeats(work);
+    lean_turbo_note_estimate(before, work);
 }
 
 extern "C" LEAN_EXPORT obj_res lean_turbo_unfoldable_find(b_obj_arg n, b_obj_arg env, uint64_t setting) {
@@ -839,8 +881,19 @@ static void release_unfoldable_memo() {
     if (get_unfoldable_memo_tlocal) current_unfoldable_memo().release();
 }
 
+namespace shared_keys { static void release_all(); }
+namespace instance_walk { static void release_run(); }
+namespace constant_facts { static void release_all(); }
+namespace weak_head { static void release_all(); static void release_run(); }
+static void forget_run_costs();
+
 // The tables hold objects of the run that built them, and of regions that may be unloaded.
 static void release_run_tables() {
+    shared_keys::release_all();
+    instance_walk::release_run();
+    weak_head::release_all();
+    constant_facts::release_all();
+    forget_run_costs();
     release_defeq_failure_memo();
     release_shared_terms();
     release_unfoldable_memo();
@@ -849,7 +902,7 @@ static void release_run_tables() {
 
 static defeq_failure_memo::key rewrite_memo_key(b_obj_arg e, b_obj_arg proof, uint64_t config, uint64_t extra,
                                                 b_obj_arg insts, b_obj_arg env, b_obj_arg opts) {
-    return {e, proof, config, extra, {lean_box(0), lean_box(0), insts, memo_env(env), opts}};
+    return {e, proof, config, extra, {lean_box(0), lean_box(0), insts, memo_env(env), opts}, meta_cache_resets()};
 }
 
 extern "C" LEAN_EXPORT obj_res lean_turbo_rewrite_memo_find(
@@ -872,12 +925,465 @@ extern "C" LEAN_EXPORT uint8_t lean_turbo_rewrite_memo_store(
     return true;
 }
 
+/* What Meta's caches were written under, as the memos beside them ask (`Lean.Meta.cachesCleanIn`, B728-B730, B732,
+   B733). A memo is remembered, and answers, only while everything in the caches was written under the settings in
+   place. This is kept beside Lean's state, which is not changed for it: an entry in the caches themselves made a
+   checked run's later writes copy less than a plain run's, and count fewer heartbeats (B733). For each of the six maps
+   of `Lean.Meta.Cache` (a `Lean.PersistentHashMap`, which is its root node), the thread keeps the map it saw last, the
+   map's array of entries, and what the map was written under since it was empty: nothing (`meta_map_empty`), different
+   settings (`meta_map_stale`), or the settings numbered `n` (`n + 1`). A write is seen right before
+   (`lean_turbo_meta_cache_writing`) and right after (`lean_turbo_meta_cache_written`) it is made: the map after it is
+   the one seen before it, changed in place, or one that the write made from it. The maps that the thread moves away
+   from are kept in a table, so that caches put back (`savingCache`, `withFreshCache`, a restored state) are known
+   again. The table holds addresses only, and no reference: a map is taken for one kept before only with the same
+   address, the same array and the same entries in it (`meta_map_entries`, read while the map is in use), which a map
+   made at the addresses of a freed one does not have. A map that is neither the thread's nor kept, and is not empty,
+   counts as written under different settings. Nothing here allocates Lean objects. */
+static size_t const meta_map_empty = 0;
+static size_t const meta_map_stale = 1;
+static unsigned const meta_cache_maps = 6;
+static size_t const meta_map_sets = 2048;
+static unsigned const meta_map_ways = 4;
+
+/* Whether writes are seen: from the first write or question of a run that keeps memos on, in every thread. */
+static std::atomic<bool> g_meta_cache_watched(false);
+
+struct meta_map_seen {
+    void * m_map = nullptr;
+    void * m_body = nullptr;
+    uint64_t m_entries = 0;
+    size_t m_tag = meta_map_empty;
+};
+
+/* The settings numbered for an environment and options, which are held, so that their addresses name them. */
+struct meta_settings_seen {
+    lean_object * m_env = nullptr;
+    lean_object * m_opts = nullptr;
+    size_t m_settings = 0;
+};
+static unsigned const meta_settings_kept = 4;
+
+struct meta_cache_state {
+    meta_settings_seen m_settings[meta_settings_kept];
+    unsigned m_settings_next = 0;
+    uint64_t m_generation = compacted_region_generation();
+    meta_map_seen m_maps[meta_cache_maps];
+    std::vector<meta_map_seen> m_kept;
+    unsigned m_victim = 0;
+    // How many times the thread saw one of the maps that outlive a unification (`inferType`, `funInfo`,
+    // `synthInstance`, `whnf`: the first `meta_cache_kept_maps`) that held entries replaced by another than its last
+    // write left: Meta's caches were emptied (`MetaM`'s `modifyEnv`, `withFreshCache`, a new `MetaM` run), or put back
+    // as they were before (`withoutModifyingMCtx`). The failure and rewrite memos answer only under the count they were
+    // stored under (B752), and the stuck memo, which Lean keeps, where the problem reads variables
+    // (`Lean.Meta.cacheResets`, B835).
+    uint64_t m_resets = 0;
+    uint64_t m_moves = 0;       // see `meta_cache_moves`
+    // Forgets the settings kept: released, unless a region has been freed since (by another thread), which what they
+    // hold may reach into (B844).
+    void forget_settings() {
+        bool drops = m_generation == compacted_region_generation();
+        m_generation = compacted_region_generation();
+        for (meta_settings_seen & e : m_settings) {
+            if (drops && e.m_env) lean_dec(e.m_env);
+            if (drops && e.m_opts) lean_dec(e.m_opts);
+            e = meta_settings_seen();
+        }
+    }
+    void sync() { if (LEAN_UNLIKELY(m_generation != compacted_region_generation())) forget_settings(); }
+};
+MK_THREAD_LOCAL_GET_DEF(meta_cache_state, get_meta_cache_state);
+static unsigned const meta_cache_kept_maps = 4;
+static unsigned const meta_cache_type_map = 0;     // `inferType`'s
+
+static uint64_t meta_cache_resets() { return get_meta_cache_state().m_resets; }
+extern "C" LEAN_EXPORT uint64_t lean_turbo_meta_cache_resets() { return meta_cache_resets(); }
+
+/* Whether a node of a `Lean.PersistentHashMap` holds no entry, as `Node.isEmpty` says. An `entries` node (tag 0) holds
+   an array of entries, of which `null` (tag 2) is a scalar and `ref` (tag 1) holds a node; a `collision` node is never
+   empty. */
+static bool meta_map_node_empty(b_obj_arg node) {
+    if (lean_obj_tag(node) != 0) return false;
+    b_obj_arg es = lean_ctor_get(node, 0);
+    size_t n = lean_array_size(es);
+    for (size_t i = 0; i < n; i++) {
+        b_obj_arg e = lean_array_get_core(es, i);
+        if (lean_is_scalar(e)) continue;
+        if (lean_obj_tag(e) == 1 && meta_map_node_empty(lean_ctor_get(e, 0))) continue;
+        return false;
+    }
+    return true;
+}
+
+/* The entries of a map's root node, by address: the same for a map and itself while its root does not change. Read only
+from a map in use, which is alive. */
+static uint64_t meta_map_entries(b_obj_arg map) {
+    uint64_t h = 0;
+    if (lean_obj_tag(map) != 0) return reinterpret_cast<uintptr_t>(lean_ctor_get(map, 0));
+    b_obj_arg es = lean_ctor_get(map, 0);
+    size_t n = lean_array_size(es);
+    for (size_t i = 0; i < n; i++)
+        h = ((h << 7) | (h >> 57)) ^ static_cast<uint64_t>(reinterpret_cast<uintptr_t>(lean_array_get_core(es, i)));
+    return h;
+}
+
+static meta_map_seen * meta_map_set(meta_cache_state & s, void * map) {
+    if (s.m_kept.empty()) s.m_kept.resize(meta_map_sets * meta_map_ways);
+    uint64_t h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(map)) * 0x9E3779B97F4A7C15ull;
+    return &s.m_kept[(static_cast<size_t>(h >> 40) & (meta_map_sets - 1)) * meta_map_ways];
+}
+
+/* Keeps what the thread's map `m`, which it moves away from, was written under, for when caches that hold it are put
+   back. An empty map needs nothing. */
+static void meta_map_keep(meta_cache_state & s, meta_map_seen const & m) {
+    if (!m.m_map || m.m_tag == meta_map_empty) return;
+    meta_map_seen * set = meta_map_set(s, m.m_map);
+    for (unsigned w = 0; w < meta_map_ways; w++)
+        if (set[w].m_map == m.m_map) { set[w] = m; return; }
+    for (unsigned w = 0; w < meta_map_ways; w++)
+        if (!set[w].m_map) { set[w] = m; return; }
+    set[s.m_victim++ % meta_map_ways] = m;
+}
+
+/* Makes the thread's map `i` the map `map` of the caches in use, with what it was written under. */
+static void meta_map_see(meta_cache_state & s, unsigned i, b_obj_arg map) {
+    meta_map_seen & m = s.m_maps[i];
+    void * body = lean_ctor_get(map, 0);
+    if (m.m_map == map && m.m_body == body) return;
+    if (i == meta_cache_type_map) s.m_moves++;
+    meta_map_keep(s, m);
+    size_t tag = meta_map_node_empty(map) ? meta_map_empty : meta_map_stale;
+    if (i < meta_cache_kept_maps && m.m_map && m.m_tag != meta_map_empty) s.m_resets++;
+    uint64_t entries = meta_map_entries(map);
+    if (tag != meta_map_empty) {
+        meta_map_seen const * set = meta_map_set(s, map);
+        for (unsigned w = 0; w < meta_map_ways; w++)
+            if (set[w].m_map == map && set[w].m_body == body) {
+                if (set[w].m_entries == entries) tag = set[w].m_tag;
+                break;
+            }
+    }
+    m.m_map = map;
+    m.m_body = body;
+    m.m_entries = entries;
+    m.m_tag = tag;
+}
+
+/* How many times the thread saw the map of `inferType` in Meta's caches, of which `cache` is in use, otherwise than its
+   last write left it: emptied, put back or another run's. What a run has found the types of is then not kept. An empty
+   map counts each time, as one that is emptied again does not show it. */
+static uint64_t meta_cache_moves(b_obj_arg cache) {
+    if (!g_meta_cache_watched.load(std::memory_order_relaxed)) g_meta_cache_watched.store(true);
+    meta_cache_state & s = get_meta_cache_state();
+    meta_map_see(s, meta_cache_type_map, lean_ctor_get(cache, meta_cache_type_map));
+    if (LEAN_UNLIKELY(s.m_maps[meta_cache_type_map].m_tag == meta_map_empty)) s.m_moves++;
+    return s.m_moves;
+}
+
+/* Meta's caches are put back as they were (`savingCache`): what was kept there meanwhile is gone, also where that shows
+   in none of the maps, as a native answer writes nothing to them. */
+extern "C" LEAN_EXPORT obj_res lean_turbo_meta_cache_put_back() {
+    get_meta_cache_state().m_moves++;
+    return lean_box(0);
+}
+
+/* Whether writes to Meta's caches are seen (`g_meta_cache_watched`). */
+extern "C" LEAN_EXPORT uint8_t lean_turbo_meta_cache_watched() {
+    return g_meta_cache_watched.load(std::memory_order_relaxed);
+}
+
+/* Right before a write to the map `i` of Meta's caches `cache`. */
+extern "C" LEAN_EXPORT obj_res lean_turbo_meta_cache_writing(b_obj_arg cache, uint8_t i) {
+    if (!g_meta_cache_watched.load(std::memory_order_relaxed)) g_meta_cache_watched.store(true);
+    meta_map_see(get_meta_cache_state(), i, lean_ctor_get(cache, i));
+    return lean_box(0);
+}
+
+/* Right after a write to the map `i` of Meta's caches `cache`, made under the settings numbered `settings`. */
+extern "C" LEAN_EXPORT obj_res lean_turbo_meta_cache_written(b_obj_arg cache, uint8_t i, size_t settings) {
+    meta_cache_state & s = get_meta_cache_state();
+    b_obj_arg map = lean_ctor_get(cache, i);
+    meta_map_seen & m = s.m_maps[i];
+    void * body = lean_ctor_get(map, 0);
+    if (m.m_map != map || m.m_body != body) {
+        meta_map_keep(s, m);
+        m.m_map = map;
+        m.m_body = body;
+    }
+    m.m_entries = meta_map_entries(map);
+    size_t tag = settings + 1;
+    if (m.m_tag != meta_map_empty && m.m_tag != tag) tag = meta_map_stale;
+    m.m_tag = tag;
+    return lean_box(0);
+}
+
+/* Whether everything in Meta's caches `cache` was written under the settings numbered `settings`. */
+extern "C" LEAN_EXPORT uint8_t lean_turbo_meta_cache_clean(b_obj_arg cache, size_t settings) {
+    if (!g_meta_cache_watched.load(std::memory_order_relaxed)) g_meta_cache_watched.store(true);
+    meta_cache_state & s = get_meta_cache_state();
+    bool clean = true;
+    for (unsigned i = 0; i < meta_cache_maps; i++) {
+        meta_map_see(s, i, lean_ctor_get(cache, i));
+        size_t tag = s.m_maps[i].m_tag;
+        if (tag != meta_map_empty && tag != settings + 1) clean = false;
+    }
+    return clean;
+}
+
+/* The number of the settings in place that the thread keeps with `env` and `opts`, and 0 where it keeps none. Runs
+   alternate between a few of them, such as a command's and those of the realizations it asks for. */
+extern "C" LEAN_EXPORT size_t lean_turbo_meta_cache_settings(b_obj_arg env, b_obj_arg opts) {
+    meta_cache_state & s = get_meta_cache_state();
+    s.sync();
+    for (unsigned k = 0; k < meta_settings_kept; k++)
+        if (s.m_settings[k].m_env == env && s.m_settings[k].m_opts == opts) return s.m_settings[k].m_settings;
+    return 0;
+}
+
+/* Keeps `settings` as the number of the settings in place with `env` and `opts`, in place of the oldest kept. */
+extern "C" LEAN_EXPORT obj_res lean_turbo_meta_cache_settings_saw(b_obj_arg env, b_obj_arg opts, size_t settings) {
+    meta_cache_state & s = get_meta_cache_state();
+    s.sync();
+    meta_settings_seen & e = s.m_settings[s.m_settings_next++ % meta_settings_kept];
+    lean_inc(env);
+    lean_inc(opts);
+    if (e.m_env) lean_dec(e.m_env);
+    if (e.m_opts) lean_dec(e.m_opts);
+    e.m_env = env;
+    e.m_opts = opts;
+    e.m_settings = settings;
+    return lean_box(0);
+}
+
+/* What Lean's side remembers between runs can hold an environment, and so what it imported. Where a program frees the
+   files it imported (`Environment.freeRegions`, `withImportModules`), nobody but the memos knows of that, and dropping
+   it later read freed memory, in whatever the process did next (B844). So each module with such memos registers what
+   empties them, with `Lean.Turbo.beforeRegionsFreed`, and this runs, with nothing counted, before a region is freed.
+   The tables of threads here ask for themselves whether one has been freed since (`compacted_region_generation`). */
+static std::vector<object *> & region_memos() {
+    static std::vector<object *> * memos = new std::vector<object *>();
+    return *memos;
+}
+
+/* `forget : BaseIO Unit`; called as modules are initialized, by one thread. */
+extern "C" LEAN_EXPORT obj_res lean_turbo_before_regions_freed(obj_arg forget) {
+    lean_mark_persistent(forget);
+    region_memos().push_back(forget);
+    return lean_box(0);
+}
+
+void drop_region_memos() {
+    uint64_t start = get_num_heartbeats();
+    if (get_meta_cache_state_tlocal) get_meta_cache_state().forget_settings();
+    for (object * forget : region_memos()) lean_dec(lean_apply_1(forget, lean_box(0)));
+    add_heartbeats(start - get_num_heartbeats());
+}
+
+/* B788: `Environment.containsOnBranch`, `Environment.getModuleIdxFor?` and `TagAttribute.hasTag` keep stock's
+   definitions, which the kernel and the elaborator see, and their calls run Leaner's code (S212) through stock's C
+   names (`@[extern]`). Stock's compiled code takes some of their arguments borrowed, while an `@[export]` takes every
+   argument owned, so these forward to Leaner's private definitions, whose compiled code takes them as stock's does
+   (tests/elab/importedLookupDefs.lean checks both signatures). */
+extern "C" uint8_t l___private_Lean_Environment_0__Lean_Environment_containsOnBranchImported(b_obj_arg env, b_obj_arg n);
+extern "C" LEAN_EXPORT uint8_t l_Lean_Environment_containsOnBranch(b_obj_arg env, b_obj_arg n) {
+    return l___private_Lean_Environment_0__Lean_Environment_containsOnBranchImported(env, n);
+}
+
+extern "C" obj_res l___private_Lean_Environment_0__Lean_Environment_getModuleIdxForImported_x3f(b_obj_arg env,
+                                                                                               b_obj_arg n);
+extern "C" LEAN_EXPORT obj_res l_Lean_Environment_getModuleIdxFor_x3f(b_obj_arg env, b_obj_arg n) {
+    return l___private_Lean_Environment_0__Lean_Environment_getModuleIdxForImported_x3f(env, n);
+}
+
+extern "C" uint8_t l___private_Lean_Attributes_0__Lean_TagAttribute_hasTagImported(b_obj_arg attr, obj_arg env,
+                                                                                  obj_arg decl);
+extern "C" LEAN_EXPORT uint8_t l_Lean_TagAttribute_hasTag(b_obj_arg attr, obj_arg env, obj_arg decl) {
+    return l___private_Lean_Attributes_0__Lean_TagAttribute_hasTagImported(attr, env, decl);
+}
+
+/* S212: lookups of imported names (Lean/Environment.lean: `importedConstGet?`, `importedModIdxGet?`). An imported
+   environment is marked persistent (`importModules`, `leakEnv`): its maps have reference count 0, are never updated
+   in place, and are freed only with their compacted region. For such a map and a persistent name, `m[n]?` is fixed;
+   a per-thread direct-mapped table keeps the answer (the value, or none), so that a repeat does not probe the map
+   (buckets, list nodes and stored keys: cache misses in a map of Mathlib's constants). A hit allocates the `some`
+   cell the probe allocates, so heartbeats are the same; the values are persistent or scalars, so no count is raised.
+   With `LEANER_IMPORTED_LOOKUP_STATS=FILE` each process appends its counts to FILE at exit. */
+namespace {
+struct imported_lookup_memo {
+    static constexpr unsigned BITS = 13;
+    static constexpr size_t SIZE = size_t(1) << BITS;
+    struct entry { object * m_map; object * m_name; object * m_value; };
+    entry    m_entries[SIZE];
+    uint64_t m_generation;
+    imported_lookup_memo() { clear(); }
+    void clear() {
+        std::memset(m_entries, 0, sizeof(m_entries));
+        m_generation = compacted_region_generation();
+    }
+};
+}
+MK_THREAD_LOCAL_GET_DEF(imported_lookup_memo, get_imported_lookup_memo);
+
+static bool g_imported_lookup_memo_enabled = true;
+static char const * g_imported_lookup_stats = nullptr;
+// hits, misses kept, lookups not eligible (a map or name not persistent), misses not kept
+static uint64_t g_imported_lookup_counts[4];
+
+static void print_imported_lookup_stats() {
+    if (FILE * f = std::fopen(g_imported_lookup_stats, "a")) {
+        std::fprintf(f, "pid %d imported-lookup hits %llu misses %llu ineligible %llu unkept %llu\n", (int)leaner_getpid(),
+                     (unsigned long long)g_imported_lookup_counts[0], (unsigned long long)g_imported_lookup_counts[1],
+                     (unsigned long long)g_imported_lookup_counts[2], (unsigned long long)g_imported_lookup_counts[3]);
+        std::fclose(f);
+    }
+}
+
+static void imported_lookup_count(unsigned i) {
+    g_imported_lookup_counts[i]++;
+    uint64_t total = g_imported_lookup_counts[0] + g_imported_lookup_counts[1] + g_imported_lookup_counts[2] +
+                     g_imported_lookup_counts[3];
+    if ((total & ((uint64_t(1) << 20) - 1)) == 0) print_imported_lookup_stats();
+}
+
+static inline size_t imported_lookup_slot(object * m, object * n) {
+    uint64_t h = (reinterpret_cast<uint64_t>(n) ^ (reinterpret_cast<uint64_t>(m) << 7)) * 0x9E3779B97F4A7C15ull;
+    return static_cast<size_t>(h >> (64 - imported_lookup_memo::BITS));
+}
+
+/* S212b: an entry whose search answered only whether the name is there (a `contains`) holds `imported_found()` when it
+   is: a lookup that needs the value takes such an entry as a miss and replaces it. */
+static char g_imported_found_tag;
+static inline object * imported_found() { return reinterpret_cast<object *>(&g_imported_found_tag); }
+
+static inline bool imported_lookup_eligible(b_obj_arg m, b_obj_arg n) {
+    return g_imported_lookup_memo_enabled && lean_is_persistent(m) && !lean_is_scalar(n) && lean_is_persistent(n);
+}
+
+static inline imported_lookup_memo::entry & imported_lookup_entry(object * m, object * n) {
+    imported_lookup_memo & memo = get_imported_lookup_memo();
+    if (LEAN_UNLIKELY(memo.m_generation != compacted_region_generation())) memo.clear();
+    return memo.m_entries[imported_lookup_slot(m, n)];
+}
+
+/* `contains`-like lookups: `core` (a closed closure taking the map or array and the name) answers a miss. */
+static inline uint8 imported_contains(b_obj_arg m, b_obj_arg n, b_obj_arg core) {
+    if (!imported_lookup_eligible(m, n)) {
+        if (LEAN_UNLIKELY(g_imported_lookup_stats != nullptr)) imported_lookup_count(2);
+        lean_inc(core); lean_inc(m); lean_inc(n);
+        return lean_unbox(lean_apply_2(core, m, n));
+    }
+    imported_lookup_memo::entry & e = imported_lookup_entry(m, n);
+    if (e.m_map == m && e.m_name == n) {
+        if (LEAN_UNLIKELY(g_imported_lookup_stats != nullptr)) imported_lookup_count(0);
+        return e.m_value != nullptr;
+    }
+    lean_inc(core);  // m and n are persistent
+    uint8 r = lean_unbox(lean_apply_2(core, m, n));
+    e.m_map = m; e.m_name = n; e.m_value = r ? imported_found() : nullptr;
+    if (LEAN_UNLIKELY(g_imported_lookup_stats != nullptr)) imported_lookup_count(1);
+    return r;
+}
+
+/* `binSearch` on entries `(name, value)` sorted by name, for the key `k` (its name is the key): a hit allocates the
+   `some` cell that `binSearch` allocates for a found entry. */
+static inline obj_res imported_entries_find(b_obj_arg as, b_obj_arg k, b_obj_arg core) {
+    object * n = lean_ctor_get(k, 0);
+    if (!imported_lookup_eligible(as, n)) {
+        if (LEAN_UNLIKELY(g_imported_lookup_stats != nullptr)) imported_lookup_count(2);
+        lean_inc(core); lean_inc(as); lean_inc(k);
+        return lean_apply_2(core, as, k);
+    }
+    imported_lookup_memo::entry & e = imported_lookup_entry(as, n);
+    if (e.m_map == as && e.m_name == n && e.m_value != imported_found()) {
+        if (LEAN_UNLIKELY(g_imported_lookup_stats != nullptr)) imported_lookup_count(0);
+        if (e.m_value == nullptr) return lean_box(0);
+        object * r = lean_alloc_ctor(1, 1, 0);
+        lean_ctor_set(r, 0, e.m_value);
+        return r;
+    }
+    lean_inc(core); lean_inc(k);  // `as` is persistent
+    object * r = lean_apply_2(core, as, k);
+    object * v = lean_is_scalar(r) ? nullptr : lean_ctor_get(r, 0);
+    if (v == nullptr || lean_is_persistent(v)) {
+        e.m_map = as; e.m_name = n; e.m_value = v;
+        if (LEAN_UNLIKELY(g_imported_lookup_stats != nullptr)) imported_lookup_count(1);
+    } else if (LEAN_UNLIKELY(g_imported_lookup_stats != nullptr)) {
+        imported_lookup_count(3);
+    }
+    return r;
+}
+
+template<obj_res (*Core)(obj_arg, obj_arg)>
+static inline obj_res imported_lookup(b_obj_arg m, b_obj_arg n) {
+    if (!g_imported_lookup_memo_enabled || !lean_is_persistent(m) || lean_is_scalar(n) || !lean_is_persistent(n)) {
+        if (LEAN_UNLIKELY(g_imported_lookup_stats != nullptr)) imported_lookup_count(2);
+        lean_inc(m); lean_inc(n);  // the exported core takes its arguments
+        return Core(m, n);
+    }
+    imported_lookup_memo & memo = get_imported_lookup_memo();
+    if (LEAN_UNLIKELY(memo.m_generation != compacted_region_generation())) memo.clear();
+    imported_lookup_memo::entry & e = memo.m_entries[imported_lookup_slot(m, n)];
+    if (e.m_map == m && e.m_name == n && e.m_value != imported_found()) {
+        if (LEAN_UNLIKELY(g_imported_lookup_stats != nullptr)) imported_lookup_count(0);
+        if (e.m_value == nullptr) return lean_box(0);
+        object * r = lean_alloc_ctor(1, 1, 0);
+        lean_ctor_set(r, 0, e.m_value);
+        return r;
+    }
+    lean_inc(m); lean_inc(n);  // no-ops: both are persistent
+    object * r = Core(m, n);
+    object * v = lean_is_scalar(r) ? nullptr : lean_ctor_get(r, 0);
+    if (v == nullptr || lean_is_scalar(v) || lean_is_persistent(v)) {
+        e.m_map = m; e.m_name = n; e.m_value = v;
+        if (LEAN_UNLIKELY(g_imported_lookup_stats != nullptr)) imported_lookup_count(1);
+    } else if (LEAN_UNLIKELY(g_imported_lookup_stats != nullptr)) {
+        imported_lookup_count(3);
+    }
+    return r;
+}
+
+extern "C" obj_res lean_turbo_imported_const_get_core(obj_arg m, obj_arg n);
+extern "C" obj_res lean_turbo_imported_mod_idx_get_core(obj_arg m, obj_arg n);
+
+extern "C" LEAN_EXPORT obj_res lean_turbo_imported_const_get(b_obj_arg m, b_obj_arg n) {
+    return imported_lookup<lean_turbo_imported_const_get_core>(m, n);
+}
+
+extern "C" LEAN_EXPORT obj_res lean_turbo_imported_mod_idx_get(b_obj_arg m, b_obj_arg n) {
+    return imported_lookup<lean_turbo_imported_mod_idx_get_core>(m, n);
+}
+
+extern "C" LEAN_EXPORT uint8 lean_turbo_imported_const_contains(b_obj_arg m, b_obj_arg n, b_obj_arg core) {
+    return imported_contains(m, n, core);
+}
+
+extern "C" LEAN_EXPORT uint8 lean_turbo_imported_names_contain(b_obj_arg as, b_obj_arg n, b_obj_arg core) {
+    return imported_contains(as, n, core);
+}
+
+extern "C" LEAN_EXPORT obj_res lean_turbo_imported_entries_find(b_obj_arg as, b_obj_arg k, b_obj_arg core) {
+    return imported_entries_find(as, k, core);
+}
+
+}
+#include "library/shared_keys.h"
+#include "library/instance_walk.h"
+#include "library/constant_facts.h"
+#include "library/weak_head.h"
+#include "library/infer_type.h"
+namespace lean {
 void initialize_defeq_failure_memo() {
-    g_defeq_failure_memo_enabled = !std::getenv("LEANER_DISABLE_DEFEQ_FAILURE_MEMO");
+    shared_keys::initialize();
+    constant_facts::initialize();
+    weak_head::initialize();
+    char const * failure_memo = std::getenv("LEANER_DEFEQ_FAILURE_MEMO");
+    g_defeq_failure_memo_enabled = failure_memo && std::strcmp(failure_memo, "1") == 0;
     g_rewrite_memo_enabled = !std::getenv("LEANER_DISABLE_REWRITE_MEMO");
     g_shared_terms_enabled = !std::getenv("LEANER_DISABLE_SHARED_TERMS");
     g_unfoldable_memo_enabled = !std::getenv("LEANER_DISABLE_UNFOLDABLE_MEMO");
     g_unfoldable_shadow = std::getenv("LEANER_SHADOW_UNFOLDABLE");
+    g_imported_lookup_memo_enabled = !std::getenv("LEANER_DISABLE_IMPORTED_LOOKUP_MEMO");
+    g_imported_lookup_stats = std::getenv("LEANER_IMPORTED_LOOKUP_STATS");
+    if (g_imported_lookup_stats) std::atexit(print_imported_lookup_stats);
     register_region_free_hook(release_run_tables);
 }
 
@@ -887,7 +1393,22 @@ extern "C" LEAN_EXPORT uint8_t lean_turbo_defeq_failures_release() {
     release_shared_terms();
     release_unfoldable_memo();
     release_env_aliases();
+    shared_keys::release_run();
+    end_run_costs();
+    weak_head::release_run();
     return true;
+}
+
+/* A command begins, with caches that hold nothing, and numbers its variables as the one before did: what is known of
+   those does not concern it. What it reads of its own is known if it is `watched`. */
+extern "C" LEAN_EXPORT obj_res lean_turbo_start_command(uint8_t watched) {
+    shared_keys::start_command(watched);
+    return lean_box(0);
+}
+
+/* Whether the failure memo is on (`LEANER_DEFEQ_FAILURE_MEMO=1`): off, the unifier builds no key for it (S165). */
+extern "C" LEAN_EXPORT uint8_t lean_turbo_defeq_failure_memo_on() {
+    return g_defeq_failure_memo_enabled;
 }
 
 extern "C" LEAN_EXPORT uint8_t lean_turbo_defeq_failure_find(
@@ -895,7 +1416,8 @@ extern "C" LEAN_EXPORT uint8_t lean_turbo_defeq_failure_find(
         b_obj_arg mctx, b_obj_arg lctx, b_obj_arg insts, b_obj_arg env, b_obj_arg opts) {
     if (!g_defeq_failure_memo_enabled) return false;
     uint64_t work = 0;
-    if (!get_defeq_failure_memo().find({t, s, config, extra, {mctx, lctx, insts, memo_env(env), opts}}, work))
+    if (!get_defeq_failure_memo().find({t, s, config, extra, {mctx, lctx, insts, memo_env(env), opts},
+                                        meta_cache_resets()}, work))
         return false;
     charge_remembered(work);
     return true;
@@ -906,7 +1428,8 @@ extern "C" LEAN_EXPORT uint8_t lean_turbo_defeq_failure_store(
         b_obj_arg mctx, b_obj_arg lctx, b_obj_arg insts, b_obj_arg env, b_obj_arg opts, uint8_t on_repeat,
         uint64_t work) {
     if (g_defeq_failure_memo_enabled)
-        get_defeq_failure_memo().store({t, s, config, extra, {mctx, lctx, insts, memo_env(env), opts}}, on_repeat, work);
+        get_defeq_failure_memo().store({t, s, config, extra, {mctx, lctx, insts, memo_env(env), opts},
+                                        meta_cache_resets()}, on_repeat, work);
     return true;
 }
 

@@ -25,7 +25,7 @@ from typing import Any
 from .batch import RequestLike, _coerce
 from .binary import LeanerEnv
 from .errors import LeanerError, LeanerUsageError
-from .options import strict_args
+from .options import json_line, strict_args
 from .results import CheckResult, GraphVerdict
 
 _INTERNED = re.compile(r"interned (\d+) declarations in (\d+) ms, wrote in (\d+) ms")
@@ -98,6 +98,7 @@ class LeanToolbox:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",  # whatever the locale (B663)
             cwd=self.env.cwd,
             env=self.env.environ(),
             timeout=self.timeout,
@@ -193,7 +194,7 @@ class LeanToolbox:
             ["--mode", "encode", "--imports", self.imports], self._names_payload(names)
         )
         rows = []
-        for line in out.splitlines():
+        for line in out.split("\n"):  # not `splitlines` (B656, `BatchChecker._run`)
             line = line.strip()
             if line:
                 rows.append(json.loads(line))
@@ -209,7 +210,7 @@ class LeanToolbox:
             ["--mode", "replay", "--imports", self.imports, "--export-terms", str(directory)]
         )
         results = []
-        for line in out.splitlines():
+        for line in out.split("\n"):  # not `splitlines` (B656, `BatchChecker._run`)
             if not line.strip():
                 continue
             d = json.loads(line)
@@ -243,7 +244,7 @@ class LeanToolbox:
             args.append("--quiet")
         out = self._run(args, allow_nonzero=True)
         verdicts = []
-        for line in out.splitlines():
+        for line in out.split("\n"):  # not `splitlines` (B656, `BatchChecker._run`)
             if not line.strip():
                 continue
             d = json.loads(line)
@@ -310,12 +311,12 @@ class LeanToolbox:
                     row["target"] = target
                 if statement is not None and "statement" not in row:
                     row["statement"] = statement
-                rows.append(json.dumps(row, ensure_ascii=False) + "\n")
+                rows.append(json_line(row, f"request {req.id!r}"))
             payload = "".join(rows)
         out = self._run(args, payload, allow_nonzero=True)
         results = [
             CheckResult.from_json(json.loads(line))
-            for line in out.splitlines() if line.strip()
+            for line in out.split("\n") if line.strip()
         ]
         self._finished("the regular validator", len(results), 1 if file is not None else len(rows))
         return results

@@ -200,6 +200,20 @@ extern "C" LEAN_EXPORT void lean_uv_event_loop_after_fork(int in_child, int held
         event_loop_unlock(&global_ev);
 }
 
+/* Leaner: whether the loop holds something of a file's or request's: a handle that is active and referenced other
+   than the loop's own wakeup handle (a timer, a socket, a signal watcher), or a request under way (a DNS lookup).
+   A pool's worker that finds one after a file or request ends once it has answered, as `lean` ends them with the
+   file's process (`Lean.Turbo.Engine.tasksLeft`, B531). False in a process that has not used the loop since its
+   fork, whose loop holds nothing of its own, and in a single-threaded one, which cannot use it. */
+extern "C" LEAN_EXPORT bool lean_is_single_threaded();  // runtime/object.cpp; no header declares it
+extern "C" LEAN_EXPORT uint8_t lean_turbo_loop_busy() {
+    if (g_loop_after_fork.load(std::memory_order_acquire) != 0 || lean_is_single_threaded()) return 0;
+    event_loop_lock(&global_ev);
+    bool busy = global_ev.loop->active_handles > 1 || global_ev.loop->active_reqs.count > 0;
+    event_loop_unlock(&global_ev);
+    return busy;
+}
+
 /* Std.Internal.UV.Loop.configure (options : Loop.Options) : BaseIO Unit */
 extern "C" LEAN_EXPORT lean_obj_res lean_uv_event_loop_configure(b_obj_arg options) {
     bool accum = lean_ctor_get_uint8(options, 0);
@@ -238,6 +252,12 @@ void initialize_libuv_loop() {
 }
 
 #else
+
+/* Leaner: see above; there is no loop here (the stub is first, before upstream's, whose text differs
+   between versions). */
+extern "C" LEAN_EXPORT uint8_t lean_turbo_loop_busy() {
+    return 0;
+}
 
 /* Std.Internal.UV.Loop.configure (options : Loop.Options) : BaseIO Unit */
 extern "C" LEAN_EXPORT lean_obj_res lean_uv_event_loop_configure(b_obj_arg options) {

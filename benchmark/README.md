@@ -100,9 +100,9 @@ the theorem's own: `simp`, `simp_all`, `simpa`, `norm_num`, `omega`, `decide`,
 `linarith`, `nlinarith`, `positivity`, `ring`, `field_simp`, `aesop`, `tauto`,
 `grind`, `exact?`, `rfl` (as a tactic and as a term), `infer_instance`,
 `trivial`, or `intros` then `simp [*] at *`. Nobody knows their verdicts in
-advance: most fail, many at their heartbeat limit, and standard Lean's kept
-verdicts decide. They come from 1,200 of the corpus's theorems, most of them
-tried by two tactics, so that what the pool shares between requests is exercised
+advance: most fail (with seed 0, 1,868 of the 2,150, 3 of them at their
+heartbeat limit), and standard Lean's kept verdicts decide. With seed 0 they
+come from 1,155 of the corpus's theorems, 995 of them tried by two tactics, so that what the pool shares between requests is exercised
 on failures and on goals that two requests try in the same worker. Theorems
 proved by a structure's fields after `where`, or stated with a `let` or `have`,
 are left out. With seed 0, standard Lean accepts 282 of them: `exact?` 143 of

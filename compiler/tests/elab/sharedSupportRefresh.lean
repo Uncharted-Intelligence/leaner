@@ -1,15 +1,28 @@
 module
 import Lean
 
-/-! Refreshing shared support follows resolved declaration types and values across unrelated
-assignments, backtracking, delayed assignments, universe changes and missing declarations. -/
+/-! The key of a shared problem holds the declarations that the problem depends on with what their metavariables stand
+for now, across unrelated assignments, backtracking, delayed assignments, universe changes and missing declarations. So
+do the declarations that a run's own memos keep (`sharedSupport?`). -/
 open Lean Meta
 
+/-- The declaration of `x` in the key of the problem `x`, which the support of `x` agrees with; `none` if there is no
+key and no support. -/
+private def declOf? (x : Expr) : MetaM (Option (Expr × Option Expr)) := do
+  let env ← getEnv
+  let key? ← mkSharedProblem x x #[] true (← getLCtx) (← getMCtx) env env
+  let decl? := key?.bind (·.context.decls[0]?) |>.map fun d => (d.type, d.value?)
+  let support? := (← sharedSupport? #[x.fvarId!]).bind (·.2[0]?) |>.map fun d => (d.type, d.value?)
+  unless decl?.isSome == support?.isSome do throwError "a key or a support only"
+  if let some (t, v?) := decl? then
+    let (t', v'?) := support?.get!
+    unless t.equal t' && v?.isSome == v'?.isSome && (v?.getD t).equal (v'?.getD t') do
+      throwError "the key and the support differ"
+  return decl?
+
 private def checkType (x : Expr) (expected : Expr) : MetaM Unit := do
-  let some (_, ds) ← sharedSupportIn? (← getEnv) #[x.fvarId!]
-    | throwError "missing support"
-  let some d := ds[0]? | throwError "empty support"
-  unless d.type.equal expected do throwError "stale support type"
+  let some (type, _) ← declOf? x | throwError "missing declaration"
+  unless type.equal expected do throwError "stale type"
 
 private def perturb : MetaM Unit := do
   let unrelated ← mkFreshExprMVar (mkConst ``Nat)
@@ -28,8 +41,8 @@ run_meta do
         checkType x (mkApp (mkConst ``List [0]) (mkConst name))
         perturb
     setMCtx saved
-    unless (← sharedSupport? #[x.fvarId!]).isNone do
-      throwError "unresolved support reused"
+    unless (← declOf? x).isNone do
+      throwError "unresolved declaration reused"
 
 run_meta do
   let type ← mkFreshExprMVar (mkSort 1)
@@ -65,10 +78,8 @@ run_meta do
         setMCtx saved
         pending.mvarId!.assign (mkRawNatLit n)
         for _ in [:3] do
-          let some (_, ds) ← sharedSupportIn? (← getEnv) #[x.fvarId!]
-            | throwError "missing delayed support"
-          let some d := ds[0]? | throwError "empty support"
-          unless d.value? == some (mkRawNatLit n) do
+          let some (_, value?) ← declOf? x | throwError "missing delayed declaration"
+          unless value? == some (mkRawNatLit n) do
             throwError "stale delayed value"
           perturb
 
@@ -84,4 +95,4 @@ run_meta do
       perturb
       checkType (mkFVar id) (mkConst expected)
   withLCtx base #[] do
-    unless (← sharedSupport? #[id]).isNone do throwError "removed declaration reused"
+    unless (← declOf? (mkFVar id)).isNone do throwError "removed declaration reused"

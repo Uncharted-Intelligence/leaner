@@ -279,9 +279,84 @@ inductive Exception where
   | interrupted
 deriving Nonempty
 
+/-!
+Leaner (S212): lookups of imported names through a per-thread native memo. `importModules` marks an imported
+environment persistent (`leakEnv`), so its maps have reference count 0: they are never updated in place and are freed
+only with their compacted region, which empties the memo. For such a map and a persistent name, `m[n]?` is fixed: the
+memo (`library/used_constants.cpp`) answers a repeat without probing the map, and a hit allocates what the probe
+allocates (the `some` cell, none for a miss), so heartbeats are the same. Other maps and names are probed.
+`LEANER_DISABLE_IMPORTED_LOOKUP_MEMO` turns it off. Stage0's interpreter, which runs this code while stage1 is built,
+has no native code for the memo, so there the map is probed directly (`Internal.isStage0`, as in `Lean.Parser`).
+-/
+
+@[export lean_turbo_imported_const_get_core]
+private def importedConstGetCore (m : Std.HashMap Name ConstantInfo) (n : Name) : Option ConstantInfo :=
+  m[n]?
+
+@[extern "lean_turbo_imported_const_get"]
+opaque importedConstGetMemo? (m : @& Std.HashMap Name ConstantInfo) (n : @& Name) : Option ConstantInfo
+
+/-- `m[n]?`, answered by the memo when `m` and `n` are persistent (S212). -/
+@[inline] def importedConstGet? (m : Std.HashMap Name ConstantInfo) (n : Name) : Option ConstantInfo :=
+  if Internal.isStage0 () then m[n]? else importedConstGetMemo? m n
+
+@[export lean_turbo_imported_mod_idx_get_core]
+private def importedModIdxGetCore (m : Std.HashMap Name ModuleIdx) (n : Name) : Option ModuleIdx :=
+  m[n]?
+
+@[extern "lean_turbo_imported_mod_idx_get"]
+opaque importedModIdxGetMemo? (m : @& Std.HashMap Name ModuleIdx) (n : @& Name) : Option ModuleIdx
+
+/-- `m[n]?`, answered by the memo when `m` and `n` are persistent (S212). -/
+@[inline] def importedModIdxGet? (m : Std.HashMap Name ModuleIdx) (n : Name) : Option ModuleIdx :=
+  if Internal.isStage0 () then m[n]? else importedModIdxGetMemo? m n
+
+@[extern "lean_turbo_imported_const_contains"]
+opaque importedConstContainsMemo (m : @& Std.HashMap Name ConstantInfo) (n : @& Name)
+    (core : @& (Std.HashMap Name ConstantInfo → Name → Bool)) : Bool
+
+/-- `m.contains n`, answered by the memo when `m` and `n` are persistent (S212). -/
+@[inline] def importedConstContains (m : Std.HashMap Name ConstantInfo) (n : Name) : Bool :=
+  if Internal.isStage0 () then m.contains n else importedConstContainsMemo m n fun m n => m.contains n
+
+@[extern "lean_turbo_imported_names_contain"]
+opaque importedNamesContainMemo (as : @& Array Name) (n : @& Name) (core : @& (Array Name → Name → Bool)) : Bool
+
+/-- `as.binSearchContains n Name.quickLt`, answered by the memo when `as` and `n` are persistent (S212): the entries
+of an imported module, sorted by name. Most modules have no entries in a given extension: an empty `as` is answered
+here, without the call. -/
+@[inline] def importedNamesContain (as : Array Name) (n : Name) : Bool :=
+  if as.isEmpty then false
+  else if Internal.isStage0 () then as.binSearchContains n Name.quickLt
+  else importedNamesContainMemo as n fun as n => as.binSearchContains n Name.quickLt
+
+@[extern "lean_turbo_imported_entries_find"]
+opaque importedEntriesFindMemo {α : Type} (as : @& Array (Name × α)) (k : @& (Name × α))
+    (core : @& (Array (Name × α) → Name × α → Option (Name × α))) : Option (Name × α)
+
+/-- `as.binSearch k (fun a b => Name.quickLt a.1 b.1)`, answered by the memo when `as` and `k.1` are persistent
+(S212): the entries of an imported module, sorted by name. An empty `as` is answered first, as `binSearch` answers
+it before it uses `k`: inlined, a caller then builds its key `(name, default)` only for a nonempty `as`, as it did
+with `binSearch`, so it allocates, and counts heartbeats, the same (most modules have no entries in a given
+extension; built for every lookup, the key cost up to 0.25 % more heartbeats per row). -/
+@[inline] def importedEntriesFind {α : Type} (as : Array (Name × α)) (k : Name × α) : Option (Name × α) :=
+  if as.isEmpty then none
+  else if Internal.isStage0 () then as.binSearch k (fun a b => Name.quickLt a.1 b.1)
+  else importedEntriesFindMemo as k fun as k => as.binSearch k (fun a b => Name.quickLt a.1 b.1)
+
 namespace Environment
 
+/-- Leaner (S212, B788): the compiled code of `find?`, under the C name of stock's `find?` (`lean_environment_find`):
+`SMap.find?'`, with the imported map probed through `importedConstGet?`. `find?` keeps stock's definition, which the
+kernel and the elaborator see, so what can be proved about it is what stock Lean proves; `@[extern]` makes its calls
+run this code. -/
 @[export lean_environment_find]
+private def findImported? (env : Environment) (n : Name) : Option ConstantInfo :=
+  match env.constants with
+  | ⟨true, m₁, _⟩ => importedConstGet? m₁ n
+  | ⟨false, m₁, m₂⟩ => (importedConstGet? m₁ n).orElse fun _ => m₂.find? n
+
+@[extern "lean_environment_find"]
 def find? (env : Environment) (n : Name) : Option ConstantInfo :=
   /- It is safe to use `find'` because we never overwrite imported declarations. -/
   env.constants.find?' n
@@ -815,6 +890,7 @@ negative lookups are as fast as positive ones.
 
 Use `findTask` instead if any blocking should be avoided.
 -/
+@[extern "l_Lean_Environment_findAsync_x3f"]
 def findAsync? (env : Environment) (n : Name) (skipRealize := false) : Option AsyncConstantInfo := do
   -- Avoid going through `AsyncConstantInfo` for `base` access
   if let some c := env.base.get env |>.constants.map₁[n]? then
@@ -822,6 +898,7 @@ def findAsync? (env : Environment) (n : Name) (skipRealize := false) : Option As
   findAsyncCore? (skipRealize := skipRealize) env n
 
 /-- Like `findAsync?` but returns a task instead of resorting to blocking. -/
+@[extern "l_Lean_Environment_findTask"]
 def findTask (env : Environment) (n : Name) (skipRealize := false) : Task (Option AsyncConstantInfo) := Id.run do
   -- Avoid going through `AsyncConstantInfo` for `base` access
   if let some c := env.base.get env |>.constants.map₁[n]? then
@@ -832,6 +909,7 @@ def findTask (env : Environment) (n : Name) (skipRealize := false) : Task (Optio
 Like `findAsync` but blocks on everything but the constant's body (if any), which is not accessible
 through the result.
 -/
+@[extern "l_Lean_Environment_findConstVal_x3f"]
 def findConstVal? (env : Environment) (n : Name) (skipRealize := false) : Option ConstantVal := do
   -- Avoid going through `AsyncConstantInfo` for `base` access
   if let some c := env.base.get env |>.constants.map₁[n]? then
@@ -839,8 +917,42 @@ def findConstVal? (env : Environment) (n : Name) (skipRealize := false) : Option
   env.findAsyncCore? n (skipRealize := skipRealize) |>.map (·.toConstantVal)
 
 /-- Like `findAsync?`, but blocks until the constant's info is fully available.  -/
+@[extern "l_Lean_Environment_find_x3f"]
 def find? (env : Environment) (n : Name) (skipRealize := false) : Option ConstantInfo := do
   if let some c := env.base.get env |>.constants.map₁[n]? then
+    return c
+  env.findAsyncCore? n (skipRealize := skipRealize) |>.map (·.toConstantInfo)
+
+/-
+Leaner (S212, B788): the compiled code of `findAsync?`, `findTask`, `findConstVal?` and `find?`, each under the C name
+of stock's function: the imported map is probed through `Kernel.importedConstGet?`. The four keep stock's
+definitions, which the kernel and the elaborator see, so what can be proved about them is what stock Lean proves;
+`@[extern]` makes their calls run this code.
+-/
+
+@[export l_Lean_Environment_findAsync_x3f]
+private def findAsyncImported? (env : Environment) (n : Name) (skipRealize := false) :
+    Option AsyncConstantInfo := do
+  if let some c := Kernel.importedConstGet? (env.base.get env |>.constants.map₁) n then
+    return .ofConstantInfo c
+  findAsyncCore? (skipRealize := skipRealize) env n
+
+@[export l_Lean_Environment_findTask]
+private def findTaskImported (env : Environment) (n : Name) (skipRealize := false) :
+    Task (Option AsyncConstantInfo) := Id.run do
+  if let some c := Kernel.importedConstGet? (env.base.get env |>.constants.map₁) n then
+    return .pure <| some <| .ofConstantInfo c
+  findTaskCore (skipRealize := skipRealize) env n
+
+@[export l_Lean_Environment_findConstVal_x3f]
+private def findConstValImported? (env : Environment) (n : Name) (skipRealize := false) : Option ConstantVal := do
+  if let some c := Kernel.importedConstGet? (env.base.get env |>.constants.map₁) n then
+    return c.toConstantVal
+  env.findAsyncCore? n (skipRealize := skipRealize) |>.map (·.toConstantVal)
+
+@[export l_Lean_Environment_find_x3f]
+private def findImported? (env : Environment) (n : Name) (skipRealize := false) : Option ConstantInfo := do
+  if let some c := Kernel.importedConstGet? (env.base.get env |>.constants.map₁) n then
     return c
   env.findAsyncCore? n (skipRealize := skipRealize) |>.map (·.toConstantInfo)
 
@@ -1148,11 +1260,21 @@ does its own, optimized existence check.
 def contains (env : Environment) (n : Name) (skipRealize := true) : Bool :=
   env.findAsync? (skipRealize := skipRealize) n |>.isSome
 
+/-- Leaner (S212, B788): the compiled code of `containsOnBranch`, reached through `l_Lean_Environment_containsOnBranch`
+(`library/used_constants.cpp`), which passes the arguments as stock's compiled `containsOnBranch` takes them:
+`SMap.contains`, with the imported map probed through `Kernel.importedConstContains`. -/
+private def containsOnBranchImported (env : Environment) (n : Name) : Bool :=
+  (env.asyncConsts.find? n |>.isSome) ||
+    match (env.base.get env).constants with
+    | ⟨true, m₁, _⟩ => Kernel.importedConstContains m₁ n
+    | ⟨false, m₁, m₂⟩ => Kernel.importedConstContains m₁ n || m₂.contains n
+
 /--
 Checks whether the given declaration is known on the current branch, in which case `findAsync?` will
 not block.
 -/
-def containsOnBranch (env : Environment) (n : Name) : Bool :=
+@[extern "l_Lean_Environment_containsOnBranch"]
+def containsOnBranch (env : @& Environment) (n : @& Name) : Bool :=
   (env.asyncConsts.find? n |>.isSome) || (env.base.get env).constants.contains n
 
 /--
@@ -1195,7 +1317,14 @@ def setMainModule (env : Environment) (m : Name) : Environment := Id.run do
 def mainModule (env : Environment) : Name :=
   env.header.mainModule
 
-def getModuleIdxFor? (env : Environment) (declName : Name) : Option ModuleIdx :=
+/-- Leaner (S212, B788): the compiled code of `getModuleIdxFor?`, reached through
+`l_Lean_Environment_getModuleIdxFor_x3f` (`library/used_constants.cpp`), which passes the arguments as stock's
+compiled `getModuleIdxFor?` takes them: the map is probed through `Kernel.importedModIdxGet?`. -/
+private def getModuleIdxForImported? (env : Environment) (declName : Name) : Option ModuleIdx :=
+  Kernel.importedModIdxGet? (env.base.get env |>.const2ModIdx) declName
+
+@[extern "l_Lean_Environment_getModuleIdxFor_x3f"]
+def getModuleIdxFor? (env : @& Environment) (declName : @& Name) : Option ModuleIdx :=
   -- async constants are always from the current module
   env.base.get env |>.const2ModIdx[declName]?
 

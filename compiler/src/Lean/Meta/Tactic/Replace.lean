@@ -122,6 +122,7 @@ def _root_.Lean.MVarId.replaceLocalDeclDefEq (mvarId : MVarId) (fvarId : FVarId)
         return mvarId
       else
         let lctxNew := (← getLCtx).setType fvarId typeNew
+        noteRedeclared (← getOptions)
         withLCtx' lctxNew do
           -- `typeNew` might not be defeq to the old type at reducible transparency (e.g. a definition was unfolded)
           -- so it might now be recognized as an instance.

@@ -1979,9 +1979,32 @@ private def withProofIrrelTransparency (k : MetaM α) : MetaM α := do
   else
     withInferTypeConfig k
 
+/-- `isProofQuick e` from the declarations of imported constants (`library/constant_facts.h`): 0, 1 and 2 for `false`,
+`true` and `undef`, 4 for `undef` where Lean infers the type of `e` to find that it is no proof, as the declaration of
+the structure says whose field `e` is, and 3 where Lean's function is to answer. -/
+@[extern "lean_turbo_is_proof"]
+private opaque isProofByDecls (e : @& Expr) (configKey : UInt64) (lctx : @& LocalContext) (s : @& IO.Ref Meta.State)
+    (cs : @& IO.Ref Core.State) : BaseIO UInt8
+
+/-- How many recursive calls inferring the type of a field may take: with less room than that below `maxRecDepth`, the
+unifier infers it, as Lean does. -/
+private def fieldTypeDepth : Nat := 128
+
+/-- `isProofQuick e`, or `false` where Lean infers the type of `e` to find that it is no proof. Lean finds it where it
+traces or counts what it unfolds on the way. -/
+private def isProofAtDefEq (e : Expr) : MetaM LBool := fun ctx s cctx cs => do
+  let opts := cctx.options
+  if opts.natNeZero Options.sharedScopeName && !opts.hasTrace && !cctx.diag then
+    let r ← isProofByDecls e ctx.nativeConfigKey ctx.lctx s cs
+    if r == 0 then return .false
+    if r == 1 then return .true
+    if r == 2 then return .undef
+    if r == 4 then return if cctx.currRecDepth + fieldTypeDepth < cctx.maxRecDepth then .false else .undef
+  isProofQuick e ctx s cctx cs
+
 private def isDefEqProofIrrel (t s : Expr) : MetaM LBool := do
   if (← getConfig).proofIrrelevance then
-    match (← isProofQuick t) with
+    match (← isProofAtDefEq t) with
     | LBool.false =>
       pure LBool.undef
     | LBool.true  =>
@@ -2530,13 +2553,21 @@ private def getCachedResult (keyInfo : DefEqCacheKeyInfo) : MetaM LBool := do
     | .transient => pure (← get).cache.defEqTrans
     | .permanent => pure (← get).cache.defEqPerm
   match cache.find? keyInfo.key with
-  | some val => return val.toLBool
+  | some val =>
+    noteFound 4 keyInfo.key
+    return val.toLBool
   | none => return .undef
 
-private def cacheResult (keyInfo : DefEqCacheKeyInfo) (result : Bool) : MetaM Unit := do
+/-- Leaner: `begun` is where the run began to find `result` (`noteKept`). -/
+private def cacheResult (keyInfo : DefEqCacheKeyInfo) (result : Bool) (begun : UInt64) : MetaM Unit := do
   let key := keyInfo.key
   match keyInfo.kind with
-  | .permanent => modifyDefEqPermCache fun c => c.insert key result
+  | .permanent =>
+    -- Leaner: what it was written under (`noteCacheWriting`, B733).
+    noteCacheWriting 5
+    modifyDefEqPermCache fun c => c.insert key result
+    noteCacheWritten 5
+    noteKept 4 key begun
   | .transient =>
     /-
     We must ensure that all assigned metavariables in the key are replaced by their current assignments.
@@ -2544,7 +2575,10 @@ private def cacheResult (keyInfo : DefEqCacheKeyInfo) (result : Bool) : MetaM Un
     See issue #1870 for an example.
     -/
     let key ← mkDefEqCacheKey (← instantiateMVars key.lhs) (← instantiateMVars key.rhs)
+    noteCacheWriting 4
     modifyDefEqTransientCache fun c => c.insert key result
+    noteCacheWritten 4
+    noteKept 4 key begun
 
 private unsafe def sameAdmissionObjectFast {α : Type} (a b : @& α) : Bool := ptrEq a b
 
@@ -2560,7 +2594,7 @@ private opaque sharedDefEqAdmissionNote (t s : @& Expr) (config work : UInt64) :
 
 /-- Where a run reads and stores one shared definitional equality (see `Lean.Meta.SharedScope`). -/
 private structure SharedDefEqSlot where
-  shard : IO.Ref (Nat × PersistentHashMap SharedDefEqKey (Bool × Nat))
+  shard : IO.Ref (Nat × PersistentHashMap SharedDefEqKey (Bool × Nat × EmptiedCaches))
   key : SharedDefEqKey
 
 /--
@@ -2572,50 +2606,57 @@ after unfolding whole structure instances, are what a search over such binders r
 -/
 private def sharedDefEqSlot? (t s : Expr) : MetaM (Option SharedDefEqSlot) := do
   if t.approxDepth < 4 && s.approxDepth < 4 then return none
-  let some scope ← sharedScope? | return none
-  let localInsts ← getLocalInstances
-  -- One temporary application lets the traversals visit subterms shared by the
-  -- two sides once. Its children remain at the same binder depth.
-  let pair := mkApp t s
-  let seeds := localInsts.foldl (fun acc li => fvarsOf li.fvar acc) #[]
-  let some (baseSupport, baseDecls) ← sharedSupportIn? scope.env seeds | return none
-  let extra := (fvarsOf pair #[]).filter (!baseSupport.contains ·)
-  -- Most class comparisons mention only declarations already supporting the
-  -- local instances. Reuse that support independently of expression walk order.
-  let some (support, decls) ← if extra.isEmpty then pure (some (baseSupport, baseDecls))
-    else sharedSupportIn? scope.env (seeds ++ extra)
-    | return none
-  unless constantsIn scope.env pair do
-    return none
-  let fvars := support.map mkFVar
-  let abstracted := pair.abstract fvars
-  let lhs := abstracted.appFn!
-  let rhs := abstracted.appArg!
-  let (lhs, rhs) := if Expr.quickLt lhs rhs then (lhs, rhs) else (rhs, lhs)
-  let localInsts := localInsts.map fun li =>
-    (li.className, (support.findIdx? (· == li.fvar.fvarId!)).getD 0)
+  let some scope ← cleanSharedScope? | return none
   let ctx ← read
+  let some problem ← mkSharedProblem t s #[] (named := true) ctx.lctx (← getMCtx) (← getEnv) scope.env | return none
   let key : SharedDefEqKey := {
-    lhs, rhs, configKey := ctx.configKey, options := ⟨← getOptions⟩,
+    problem, configKey := ctx.configKey, options := ⟨← getOptions⟩,
     inTypeClassResolution := ctx.inTypeClassResolution, univApprox := ctx.univApprox,
-    synthPendingDepth := ctx.synthPendingDepth, localInsts, decls }
-  let some shard := scope.defEqShards[(hash key).toNat % scope.defEqShards.size]? | return none
+    synthPendingDepth := ctx.synthPendingDepth }
+  let some shard := scope.defEqShards[(hash key >>> 32).toNat % scope.defEqShards.size]? | return none
   return some { shard, key }
 
 /-- The stored result, with the heartbeats of the check that settled it. -/
-private def SharedDefEqSlot.find? (slot : SharedDefEqSlot) : BaseIO (Option (Bool × Nat)) :=
+private def SharedDefEqSlot.find? (slot : SharedDefEqSlot) : BaseIO (Option (Bool × Nat × EmptiedCaches)) :=
   return (← slot.shard.get).2.find? slot.key
 
-private def SharedDefEqSlot.store (slot : SharedDefEqSlot) (result : Bool) (heartbeats : Nat) : BaseIO Unit :=
+private def SharedDefEqSlot.store (slot : SharedDefEqSlot) (result : Bool) (heartbeats : Nat)
+    (empties : EmptiedCaches) : BaseIO Unit :=
   slot.shard.modify fun (size, c) =>
-    if size < sharedSynthInstanceShardCapacity then (size + 1, c.insert slot.key (result, heartbeats))
-    else (1, ({} : PersistentHashMap _ _).insert slot.key (result, heartbeats))
+    if size < sharedSynthInstanceShardCapacity then (size + 1, c.insert slot.key (result, heartbeats, empties))
+    else (1, ({} : PersistentHashMap _ _).insert slot.key (result, heartbeats, empties))
 
-private def whnfCoreAtDefEq (e : Expr) : MetaM Expr := do
+private def whnfCoreAtDefEq (e : Expr) : MetaM Expr := Lean.Turbo.reduceOr 1 e id do
   if backward.isDefEq.lazyWhnfCore.get (← getOptions) then
     withConfig (fun ctx => { ctx with proj := .yesWithDeltaI }) <| whnfCore e
   else
     whnfCore e
+
+private builtin_initialize taintedDefEqPermKeyRef : IO.Ref (Option DefEqCacheKey) ← IO.mkRef none
+
+/-- A key of Lean's permanent cache of comparisons that no comparison reads (its terms are the same, which
+`isDefEqQuick` settles first), under the default configuration, so that every check finds it. -/
+private def taintedDefEqPermKey : MetaM DefEqCacheKey := do
+  if let some key ← taintedDefEqPermKeyRef.get then return key
+  let key ← withConfig (fun _ => {}) <|
+    mkDefEqCacheKey (mkConst `_defEqPermTainted) (mkConst `_defEqPermTainted)
+  taintedDefEqPermKeyRef.set (some key)
+  return key
+
+/-- Marks Lean's permanent cache of comparisons as holding what a check found during which an instance problem was
+posed, until the cache is emptied, which every top-level `isExprDefEq` does (`resetDefEqPermCaches`): the problem's
+answer can come from Lean's run cache, found under other settings (B687), and a check that takes such a result from
+the cache depends on it too (B711). -/
+private def taintDefEqPermCache : MetaM Unit := do
+  let key ← taintedDefEqPermKey
+  noteCacheWriting 5
+  modifyDefEqPermCache (·.insert key true)
+  noteCacheWritten 5
+
+/-- Whether Lean's permanent cache of comparisons holds nothing that a check found during which an instance problem was
+posed (`taintDefEqPermCache`). -/
+private def defEqPermCacheUntainted : MetaM Bool := do
+  return !(← get).cache.defEqPerm.contains (← taintedDefEqPermKey)
 
 /-- What the `.undef` step of a checked run counts: the result, the heartbeat count to set afterward, and whether a
 remembered answer stood for the check, which then checks the heartbeat limit. -/
@@ -2645,8 +2686,9 @@ private def isExprDefEqExpensiveChecked (t s : Expr) (kind : DefEqCacheKind) (nu
     else pure 2
   let shared? ← if advice == 2 then sharedDefEqSlot? t s else pure none
   if let some slot := shared? then
-    if let some (result, heartbeats) ← slot.find? then
+    if let some (result, heartbeats, empties) ← slot.find? then
       trace[Meta.isDefEq.cache] "shared {result} for {t} =?= {s}"
+      empties.again
       IO.setNumHeartbeats start
       Lean.Turbo.charge (heartbeats - 1)
       return { result, heartbeats := ← IO.getNumHeartbeats, remembered := true }
@@ -2658,13 +2700,34 @@ private def isExprDefEqExpensiveChecked (t s : Expr) (kind : DefEqCacheKind) (nu
       return { result := false, heartbeats := ← IO.getNumHeartbeats, remembered := true }
   -- A first observation may build its key afterward only when mutable key inputs stayed fixed.
   let before? ← if advice == 0 then pure (some ((← getMCtx), (← getEnv))) else pure none
+  let messages := (← getThe Core.State).messages
+  let posed ← instanceProblemsPosedRef.get
+  let untainted ← if eligible || failureKey?.isSome then defEqPermCacheUntainted else pure true
+  let emptied ← timesEmptied
   IO.setNumHeartbeats start
   let result ← isExprDefEqExpensive t s
   let done ← IO.getNumHeartbeats
   let work := done - start
+  let posedHere := posed != (← instanceProblemsPosedRef.get)
+  -- The result, which Lean's permanent cache is about to keep, read the problem's answer (B711). Not charged: the
+  -- caller sets the count to `done`.
+  if posedHere && (kind matches .permanent) then taintDefEqPermCache
+  -- An answer stands for the check only where the check did nothing but answer (B691): a message it logged, such
+  -- as `checkExponent`'s warning, Lean logs at every sight, after a backtracking tactic undid it too; and where that
+  -- warning was logged before, the check logged nothing though it may have reached it (`logMessageKind`).
+  unless sameAdmissionObject messages (← getThe Core.State).messages &&
+      !messages.loggedKinds.contains `unsafe.exponentiation do
+    return { result, heartbeats := done, remembered := false }
+  -- A failure is remembered only as a result is shared (below): a check that takes it poses nothing and reads no
+  -- result of Lean's permanent cache, and would be shared itself where what it took depends on the run's past (B719).
   if let some key := failureKey? then
-    if !result && work >= 2048 then key.note t s numPostponed (work - 1) (minWork := 0)
-  if numPostponed == (← getNumPostponed) then
+    if !result && work >= 2048 && !posedHere && untainted then key.note t s numPostponed (work - 1) (minWork := 0)
+  -- An instance problem the check posed (a unification hint's instance-implicit variable) read Lean's run cache, whose
+  -- answers a search of the run can have found under other settings (B687): what the check found then depends on
+  -- what the run did before, and is not shared (B706). Nor is what a check found that could take such a check's result
+  -- from Lean's permanent cache (`defEqPermCacheUntainted`, B711).
+  if numPostponed == (← getNumPostponed) && !posedHere && untainted && eligible then
+    let empties ← EmptiedCaches.since emptied
     let shared? ← if advice == 0 then
         if ← sharedDefEqAdmissionNote t s config work.toUInt64 then
           match before? with
@@ -2675,7 +2738,7 @@ private def isExprDefEqExpensiveChecked (t s : Expr) (kind : DefEqCacheKind) (nu
           | none => pure none
         else pure none
       else pure shared?
-    if let some slot := shared? then slot.store result work
+    if let some slot := shared? then slot.store result work empties
   return { result, heartbeats := done, remembered := false }
 
 set_option compiler.ignoreBorrowAnnotation true in
@@ -2749,8 +2812,9 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
       trace[Meta.isDefEq.cache] "cache hit 'false' for {t} =?= {s}"
       return false
     | .undef =>
+      let begun ← beginToFind
       -- In a checked run, the shared scope and the failure memo may answer; without one, nothing can.
-      let result ← if (← getOptions).natNeZero `synthInstance.sharedScope then
+      let result ← if (← getOptions).natNeZero Options.sharedScopeName then
           let step ← isExprDefEqExpensiveChecked t s k.kind numPostponed
           IO.setNumHeartbeats step.heartbeats
           if step.remembered then
@@ -2761,7 +2825,7 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
           isExprDefEqExpensive t s
       if numPostponed == (← getNumPostponed) then
         trace[Meta.isDefEq.cache] "cache {result} for {t} =?= {s}"
-        cacheResult k result
+        cacheResult k result begun
       return result
 
 builtin_initialize

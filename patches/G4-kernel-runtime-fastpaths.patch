@@ -1869,7 +1869,7 @@ index ed2d8f9..fbd1fb7 100644
  }
  }
 diff --git a/src/kernel/type_checker.cpp b/src/kernel/type_checker.cpp
-index a735a6e..66a4b32 100644
+index a735a6e..e98beea 100644
 --- a/src/kernel/type_checker.cpp
 +++ b/src/kernel/type_checker.cpp
 @@ -3,6 +3,7 @@ Copyright (c) 2013-14 Microsoft Corporation. All rights reserved.
@@ -1880,7 +1880,7 @@ index a735a6e..66a4b32 100644
  */
  #include <utility>
  #include <vector>
-@@ -16,6 +17,59 @@ Author: Leonardo de Moura
+@@ -16,6 +17,72 @@ Author: Leonardo de Moura
  #include "kernel/type_checker.h"
  #include "kernel/expr_maps.h"
  #include "kernel/instantiate.h"
@@ -1902,7 +1902,9 @@ index a735a6e..66a4b32 100644
 +   declaration adds can be unfolded or typed through them: `environment.cpp` records the name of
 +   every constant added once the sharing starts, and a term mentioning one is not shared. The
 +   caches serve only a single-threaded process (`lean_set_single_threaded`), such as a forked
-+   checker worker. */
++   checker worker, and there only environments that extend the shared one: checked code can import
++   other modules, which may declare a constant of the same name otherwise, and free them with
++   the terms that the caches would hold (B845). */
 +void shared_reductions_start();
 +bool shared_reductions_added(name const & n);
 +
@@ -1911,7 +1913,14 @@ index a735a6e..66a4b32 100644
 +static expr_map<expr> * g_shared_infer[2] = {nullptr, nullptr};
 +static size_t const g_shared_capacity = 1 << 19;
 +
-+static bool shared_reductions_on() { return g_shared_on && lean_is_single_threaded(); }
++/* The imported constants (`Kernel.Environment.constants.map₁`) of the shared environment, held.
++   Every environment that extends it has the same map, and no other one has. */
++static lean_object * g_shared_constants = nullptr;
++static lean_object * imported_constants(lean_object * env) { return lean_ctor_get(lean_ctor_get(env, 0), 0); }
++
++static bool shared_reductions_on(lean_object * env) {
++    return g_shared_on && imported_constants(env) == g_shared_constants && lean_is_single_threaded();
++}
 +
 +/* Terms larger than this, as trees, are not shared: a whole proof term is mostly unique to its
 +   declaration, and its reductions cost less than the lookups, while the closed types and
@@ -1925,13 +1934,17 @@ index a735a6e..66a4b32 100644
 +    (*m)[e] = r;
 +}
 +
-+extern "C" LEAN_EXPORT lean_object * lean_kernel_set_shared_reduction_env(lean_object *, lean_object *) {
++extern "C" LEAN_EXPORT lean_object * lean_kernel_set_shared_reduction_env(b_lean_obj_arg env, lean_object *) {
 +    if (!g_shared_whnf) {
 +        g_shared_whnf = new expr_map<expr>();
 +        g_shared_infer[0] = new expr_map<expr>();
 +        g_shared_infer[1] = new expr_map<expr>();
 +    }
 +    g_shared_whnf->clear(); g_shared_infer[0]->clear(); g_shared_infer[1]->clear();
++    lean_object * constants = imported_constants(env);
++    lean_inc(constants);
++    if (g_shared_constants) lean_dec(g_shared_constants);
++    g_shared_constants = constants;
 +    shared_reductions_start();
 +    g_shared_on = true;
 +    return lean_io_result_mk_ok(lean_box(0));
@@ -1940,7 +1953,7 @@ index a735a6e..66a4b32 100644
  #include "kernel/kernel_exception.h"
  #include "kernel/abstract.h"
  #include "kernel/replace_fn.h"
-@@ -54,6 +108,56 @@ static expr * g_nat_shiftRight = nullptr;
+@@ -54,6 +121,56 @@ static expr * g_nat_shiftRight = nullptr;
  type_checker::state::state(environment const & env):
      m_env(env), m_ngen(*g_kernel_fresh) {}
  
@@ -1997,7 +2010,7 @@ index a735a6e..66a4b32 100644
  /** \brief Make sure \c e "is" a sort, and return the corresponding sort.
      If \c e is not a sort, then the whnf procedure is invoked.
  
-@@ -123,6 +227,7 @@ expr type_checker::infer_constant(expr const & e, bool infer_only) {
+@@ -123,6 +240,7 @@ expr type_checker::infer_constant(expr const & e, bool infer_only) {
  }
  
  expr type_checker::infer_lambda(expr const & _e, bool infer_only) {
@@ -2005,7 +2018,7 @@ index a735a6e..66a4b32 100644
      flet<local_ctx> save_lctx(m_lctx, m_lctx);
      buffer<expr> fvars;
      expr e = _e;
-@@ -132,7 +237,7 @@ expr type_checker::infer_lambda(expr const & _e, bool infer_only) {
+@@ -132,7 +250,7 @@ expr type_checker::infer_lambda(expr const & _e, bool infer_only) {
              ensure_sort_core(infer_type_core(d, infer_only), d);
          }
          /* Extend the local context only after `d` has been checked, as `infer_pi` does. */
@@ -2014,7 +2027,7 @@ index a735a6e..66a4b32 100644
          fvars.push_back(fvar);
          e = binding_body(e);
      }
-@@ -142,6 +247,7 @@ expr type_checker::infer_lambda(expr const & _e, bool infer_only) {
+@@ -142,6 +260,7 @@ expr type_checker::infer_lambda(expr const & _e, bool infer_only) {
  }
  
  expr type_checker::infer_pi(expr const & _e, bool infer_only) {
@@ -2022,7 +2035,7 @@ index a735a6e..66a4b32 100644
      flet<local_ctx> save_lctx(m_lctx, m_lctx);
      buffer<expr> fvars;
      buffer<level> us;
-@@ -150,7 +256,7 @@ expr type_checker::infer_pi(expr const & _e, bool infer_only) {
+@@ -150,7 +269,7 @@ expr type_checker::infer_pi(expr const & _e, bool infer_only) {
          expr d  = instantiate_rev(binding_domain(e), fvars.size(), fvars.data());
          expr t1 = ensure_sort_core(infer_type_core(d, infer_only), d);
          us.push_back(sort_level(t1));
@@ -2031,7 +2044,7 @@ index a735a6e..66a4b32 100644
          fvars.push_back(fvar);
          e = binding_body(e);
      }
-@@ -167,24 +273,54 @@ expr type_checker::infer_pi(expr const & _e, bool infer_only) {
+@@ -167,24 +286,54 @@ expr type_checker::infer_pi(expr const & _e, bool infer_only) {
  
  /* Returns `true` if `e` is of the form `eagerReduce _ _` */
  static bool is_eager_reduce(expr const & e) {
@@ -2098,7 +2111,7 @@ index a735a6e..66a4b32 100644
      } else {
          buffer<expr> args;
          expr const & f = get_app_args(e, args);
-@@ -206,6 +342,7 @@ expr type_checker::infer_app(expr const & e, bool infer_only) {
+@@ -206,6 +355,7 @@ expr type_checker::infer_app(expr const & e, bool infer_only) {
  }
  
  expr type_checker::infer_let(expr const & _e, bool infer_only) {
@@ -2106,7 +2119,7 @@ index a735a6e..66a4b32 100644
      flet<local_ctx> save_lctx(m_lctx, m_lctx);
      buffer<expr> fvars;
      expr e = _e;
-@@ -265,13 +402,47 @@ expr type_checker::infer_proj(expr const & e, bool infer_only) {
+@@ -265,13 +415,47 @@ expr type_checker::infer_proj(expr const & e, bool infer_only) {
  
      constant_info c_info = env().get(head(I_val.get_cnstrs()));
      expr r = instantiate_type_lparams(c_info, const_levels(I));
@@ -2157,7 +2170,7 @@ index a735a6e..66a4b32 100644
      for (unsigned i = 0; i < idx; i++) {
          r = whnf(r);
          if (!is_pi(r)) throw invalid_proj_exception(env(), m_lctx, e);
-@@ -329,9 +500,20 @@ expr type_checker::infer_type_core(expr const & e, bool infer_only) {
+@@ -329,9 +513,20 @@ expr type_checker::infer_type_core(expr const & e, bool infer_only) {
      scope_rec_depth guard;
      check_system("type checker", /* do_check_interrupted */ true);
  
@@ -2170,7 +2183,7 @@ index a735a6e..66a4b32 100644
 +    if (lean_object * cached = m_st->m_infer_type[infer_only].find(e))
 +        return expr(cached, true);
 +
-+    bool share = shared_reductions_on() && shareable(shareable_size(e));
++    bool share = shared_reductions_on(env().raw()) && shareable(shareable_size(e));
 +    if (share) {
 +        auto it = g_shared_infer[infer_only]->find(e);
 +        if (it != g_shared_infer[infer_only]->end()) {
@@ -2181,7 +2194,7 @@ index a735a6e..66a4b32 100644
  
      expr r;
      switch (e.kind()) {
-@@ -353,7 +535,10 @@ expr type_checker::infer_type_core(expr const & e, bool infer_only) {
+@@ -353,7 +548,10 @@ expr type_checker::infer_type_core(expr const & e, bool infer_only) {
      case expr_kind::Let:      r = infer_let(e, infer_only);            break;
      }
  
@@ -2193,7 +2206,7 @@ index a735a6e..66a4b32 100644
      return r;
  }
  
-@@ -363,11 +548,13 @@ expr type_checker::infer_type(expr const & e) {
+@@ -363,11 +561,13 @@ expr type_checker::infer_type(expr const & e) {
  
  expr type_checker::check(expr const & e, names const & lps) {
      flet<names const *> updt(m_lparams, &lps);
@@ -2207,7 +2220,7 @@ index a735a6e..66a4b32 100644
      return infer_type_core(e, false);
  }
  
-@@ -420,8 +607,13 @@ expr type_checker::whnf_fvar(expr const & e, bool cheap_rec, bool cheap_proj) {
+@@ -420,8 +620,13 @@ expr type_checker::whnf_fvar(expr const & e, bool cheap_rec, bool cheap_proj) {
  optional<expr> type_checker::reduce_proj_core(expr c, name const & sname, unsigned idx) {
      if (is_string_lit(c))
          c = whnf(string_lit_to_constructor(c));
@@ -2223,7 +2236,7 @@ index a735a6e..66a4b32 100644
      if (!is_constant(mk))
          return none_expr();
      constant_info mk_info = env().get(const_name(mk));
-@@ -434,10 +626,13 @@ optional<expr> type_checker::reduce_proj_core(expr c, name const & sname, unsign
+@@ -434,10 +639,13 @@ optional<expr> type_checker::reduce_proj_core(expr c, name const & sname, unsign
      if (mk_val.get_induct() != sname)
          return none_expr();
      unsigned nparams = mk_val.get_nparams();
@@ -2240,7 +2253,7 @@ index a735a6e..66a4b32 100644
  }
  
  /* If `cheap == true`, then we don't perform delta-reduction when reducing major premise. */
-@@ -488,12 +683,19 @@ expr type_checker::whnf_core(expr const & e, bool cheap_rec, bool cheap_proj) {
+@@ -488,12 +696,19 @@ expr type_checker::whnf_core(expr const & e, bool cheap_rec, bool cheap_proj) {
      }
  
      // check cache
@@ -2263,7 +2276,7 @@ index a735a6e..66a4b32 100644
      switch (e.kind()) {
      case expr_kind::BVar:  case expr_kind::Sort:  case expr_kind::MVar:
      case expr_kind::Pi:    case expr_kind::Const: case expr_kind::Lambda:
-@@ -509,12 +711,25 @@ expr type_checker::whnf_core(expr const & e, bool cheap_rec, bool cheap_proj) {
+@@ -509,12 +724,25 @@ expr type_checker::whnf_core(expr const & e, bool cheap_rec, bool cheap_proj) {
          break;
      }
      case expr_kind::App: {
@@ -2292,7 +2305,7 @@ index a735a6e..66a4b32 100644
              while (is_lambda(binding_body(f)) && m < num_args) {
                  f = binding_body(f);
                  m++;
-@@ -535,17 +750,34 @@ expr type_checker::whnf_core(expr const & e, bool cheap_rec, bool cheap_proj) {
+@@ -535,17 +763,34 @@ expr type_checker::whnf_core(expr const & e, bool cheap_rec, bool cheap_proj) {
                  return e;
              }
          } else {
@@ -2330,7 +2343,7 @@ index a735a6e..66a4b32 100644
      }
      return r;
  }
-@@ -571,11 +803,10 @@ optional<expr> type_checker::unfold_definition_core(expr const & e) {
+@@ -571,11 +816,10 @@ optional<expr> type_checker::unfold_definition_core(expr const & e) {
                  m_diag->record_unfold(d->get_name());
              }
              if (len > 0) {
@@ -2345,7 +2358,7 @@ index a735a6e..66a4b32 100644
                  return some_expr(result);
              } else {
                  return some_expr(instantiate_value_lparams(*d, us));
-@@ -587,11 +818,30 @@ optional<expr> type_checker::unfold_definition_core(expr const & e) {
+@@ -587,11 +831,30 @@ optional<expr> type_checker::unfold_definition_core(expr const & e) {
  
  /* Unfold head(e) if it is a constant */
  optional<expr> type_checker::unfold_definition(expr const & e) {
@@ -2376,7 +2389,7 @@ index a735a6e..66a4b32 100644
              return some_expr(mk_rev_app(*f, args));
          } else {
              return none_expr();
-@@ -670,9 +920,10 @@ template<typename F> optional<expr> type_checker::reduce_bin_nat_pred(F const &
+@@ -670,9 +933,10 @@ template<typename F> optional<expr> type_checker::reduce_bin_nat_pred(F const &
  }
  
  optional<expr> type_checker::reduce_nat(expr const & e) {
@@ -2390,7 +2403,7 @@ index a735a6e..66a4b32 100644
          if (f == *g_nat_succ) {
              expr arg = whnf(app_arg(e));
              if (!is_nat_lit_ext(arg)) return none_expr();
-@@ -681,8 +932,8 @@ optional<expr> type_checker::reduce_nat(expr const & e) {
+@@ -681,8 +945,8 @@ optional<expr> type_checker::reduce_nat(expr const & e) {
              check_nat_size(env(), nat_size_in_bytes(v));
              return some_expr(mk_lit(literal(v)));
          }
@@ -2401,7 +2414,7 @@ index a735a6e..66a4b32 100644
          if (!is_constant(f)) return none_expr();
          if (f == *g_nat_add) return reduce_bin_nat_op(nat_add, e, /* check_size */ true);
          if (f == *g_nat_sub) return reduce_bin_nat_op(nat_sub, e, /* check_size */ true);
-@@ -702,6 +953,62 @@ optional<expr> type_checker::reduce_nat(expr const & e) {
+@@ -702,6 +966,62 @@ optional<expr> type_checker::reduce_nat(expr const & e) {
      return none_expr();
  }
  
@@ -2464,7 +2477,7 @@ index a735a6e..66a4b32 100644
  /** \brief Put expression \c t in weak head normal form */
  expr type_checker::whnf(expr const & e) {
      // Do not cache easy cases
-@@ -722,24 +1029,35 @@ expr type_checker::whnf(expr const & e) {
+@@ -722,24 +1042,35 @@ expr type_checker::whnf(expr const & e) {
      }
  
      // check cache
@@ -2474,7 +2487,7 @@ index a735a6e..66a4b32 100644
 +    if (lean_object * cached = m_st->m_whnf.find(e))
 +        return expr(cached, true);
 +
-+    bool share = shared_reductions_on() && shareable(shareable_size(e));
++    bool share = shared_reductions_on(env().raw()) && shareable(shareable_size(e));
 +    if (share) {
 +        auto it = g_shared_whnf->find(e);
 +        if (it != g_shared_whnf->end()) {
@@ -2509,7 +2522,7 @@ index a735a6e..66a4b32 100644
  }
  
  /** \brief Given lambda/Pi expressions \c t and \c s, return true iff \c t is def eq to \c s.
-@@ -752,6 +1070,7 @@ expr type_checker::whnf(expr const & e) {
+@@ -752,6 +1083,7 @@ expr type_checker::whnf(expr const & e) {
  bool type_checker::is_def_eq_binding(expr t, expr s) {
      lean_assert(t.kind() == s.kind());
      lean_assert(is_binding(t));
@@ -2517,7 +2530,7 @@ index a735a6e..66a4b32 100644
      flet<local_ctx> save_lctx(m_lctx, m_lctx);
      expr_kind k = t.kind();
      buffer<expr> subst;
-@@ -767,7 +1086,7 @@ bool type_checker::is_def_eq_binding(expr t, expr s) {
+@@ -767,7 +1099,7 @@ bool type_checker::is_def_eq_binding(expr t, expr s) {
              // free variable is used inside t or s
              if (!var_s_type)
                  var_s_type = instantiate_rev(binding_domain(s), subst.size(), subst.data());
@@ -2526,7 +2539,7 @@ index a735a6e..66a4b32 100644
          } else {
              subst.push_back(*g_dont_care); // don't care
          }
-@@ -825,12 +1144,110 @@ lbool type_checker::quick_is_def_eq(expr const & t, expr const & s) {
+@@ -825,12 +1157,110 @@ lbool type_checker::quick_is_def_eq(expr const & t, expr const & s) {
      return l_undef; // This is not an "easy case"
  }
  
@@ -2642,7 +2655,7 @@ index a735a6e..66a4b32 100644
          t = app_fn(t);
          s = app_fn(s);
      }
-@@ -907,40 +1324,36 @@ lbool type_checker::is_def_eq_proof_irrel(expr const & t, expr const & s) {
+@@ -907,40 +1337,36 @@ lbool type_checker::is_def_eq_proof_irrel(expr const & t, expr const & s) {
  
  bool type_checker::failed_before(expr const & t, expr const & s) const {
      if (hash(t) < hash(s)) {
@@ -2693,7 +2706,7 @@ index a735a6e..66a4b32 100644
  }
  
  /**
-@@ -980,21 +1393,21 @@ auto type_checker::lazy_delta_reduction_step(expr & t_n, expr & s_n) -> reductio
+@@ -980,21 +1406,21 @@ auto type_checker::lazy_delta_reduction_step(expr & t_n, expr & s_n) -> reductio
          if (auto s_n_new = try_unfold_proj_app(s_n)) {
              s_n = *s_n_new;
          } else {
@@ -2719,7 +2732,7 @@ index a735a6e..66a4b32 100644
          } else {
              if (is_app(t_n) && is_app(s_n) && is_eqp(*d_t, *d_s) && d_t->get_hints().is_regular()) {
                  // Optimization:
-@@ -1003,15 +1416,15 @@ auto type_checker::lazy_delta_reduction_step(expr & t_n, expr & s_n) -> reductio
+@@ -1003,15 +1429,15 @@ auto type_checker::lazy_delta_reduction_step(expr & t_n, expr & s_n) -> reductio
                  // skip the delta-reduction step.
                  if (!failed_before(t_n, s_n)) {
                      if (is_def_eq(const_levels(get_app_fn(t_n)), const_levels(get_app_fn(s_n))) &&
@@ -2738,7 +2751,7 @@ index a735a6e..66a4b32 100644
          }
      }
      switch (quick_is_def_eq(t_n, s_n)) {
-@@ -1034,7 +1447,7 @@ inline optional<expr> is_nat_succ(expr const & t) {
+@@ -1034,7 +1460,7 @@ inline optional<expr> is_nat_succ(expr const & t) {
          }
      }
  
@@ -2747,7 +2760,7 @@ index a735a6e..66a4b32 100644
          return some_expr(app_arg(t));
      }
      return none_expr();
-@@ -1215,11 +1628,12 @@ bool type_checker::is_def_eq(expr const & t, expr const & s) {
+@@ -1215,11 +1641,12 @@ bool type_checker::is_def_eq(expr const & t, expr const & s) {
  
  expr type_checker::eta_expand(expr const & e) {
      buffer<expr> fvars;
@@ -2761,7 +2774,7 @@ index a735a6e..66a4b32 100644
          it     = binding_body(it);
      }
      it = instantiate_rev(it, fvars.size(), fvars.data());
-@@ -1227,7 +1641,7 @@ expr type_checker::eta_expand(expr const & e) {
+@@ -1227,7 +1654,7 @@ expr type_checker::eta_expand(expr const & e) {
      if (!is_pi(it_type)) return e;
      buffer<expr> args;
      while (is_pi(it_type)) {
@@ -2770,7 +2783,7 @@ index a735a6e..66a4b32 100644
          args.push_back(arg);
          fvars.push_back(arg);
          it_type  = whnf(instantiate(binding_body(it_type), arg));
-@@ -1248,7 +1662,12 @@ type_checker::type_checker(state & st, local_ctx const & lctx, definition_safety
+@@ -1248,13 +1675,103 @@ type_checker::type_checker(state & st, local_ctx const & lctx, definition_safety
  
  type_checker::type_checker(type_checker && src) noexcept:
      m_st_owner(src.m_st_owner), m_st(src.m_st), m_diag(src.m_diag), m_lctx(std::move(src.m_lctx)),
@@ -2784,6 +2797,99 @@ index a735a6e..66a4b32 100644
      src.m_st_owner = false;
  }
  
++extern "C" uint8_t lean_turbo_interrupt_thrown(void);
++extern "C" void lean_turbo_clear_interrupt_thrown(void);
++
++/* Leaner (B399, B403, B403b): the states of the type checkers that this thread kept while deferral was on
++   (`lean_turbo_defer_kernel_frees`), which `lean_turbo_free_deferred_kernel_states` frees. A state holds the caches
++   of all that its check reduced, and freeing them takes about two thirds as long as filling them did, with no
++   interruption point: freed where the kernel stopped, or where a check ended just before its deadline, they kept the
++   answer for seconds past the deadline, and outlasted the tactic server's grace, which then ended the server
++   although the step had stopped in time. With deferral on, a state that an interruption unwinds is kept whole; any
++   other whose check can be stopped (`lean_turbo_stop_possible`) is freed a piece at a time, and what is left of it
++   is kept once the check is asked to stop (`lean_turbo_stop_requested`). A pool worker and the tactic server free
++   what they kept once they have answered, a lane of the tactic server, on whose thread it is kept, once the lane's
++   watchdog is disarmed. Only a stop keeps a state: after one, every later check of the request or step stops at
++   once, while a kernel error may be followed by more checks, whose states would then pile up. */
++LEAN_THREAD_VALUE(bool, g_defer_kernel_frees, false);
++LEAN_THREAD_PTR(std::vector<type_checker::state *>, g_deferred_states);
++
++/* The list, made when a first state is kept and deleted with the states, so that a thread that keeps none, such as
++   each lane's, leaves nothing behind. */
++static void free_deferred_states() {
++    if (std::vector<type_checker::state *> * states = g_deferred_states) {
++        g_deferred_states = nullptr;
++        for (type_checker::state * st : *states)
++            delete st;
++        delete states;
++    }
++}
++
++extern "C" uint8_t lean_turbo_stop_possible(void);
++extern "C" uint8_t lean_turbo_stop_requested(void);
++
++/* Release a cache of a type checker's state a piece at a time, asking between pieces whether the check has been asked
++   to stop; false once it has, with the rest of the cache left in it (B403). */
++template<class M> static bool release_unless_stopped(M & m) {
++    static constexpr unsigned piece = 1u << 12;
++    for (unsigned i = m.release(0, piece); i != 0; i = m.release(i, piece))
++        if (lean_turbo_stop_requested())
++            return false;
++    return true;
++}
++
+ type_checker::~type_checker() {
+-    if (m_st_owner)
+-        delete m_st;
++    if (!m_st_owner)
++        return;
++    /* An interruption unwinds the checker: its state is kept whole. Otherwise, if the check can be stopped, by a
++       deadline, a cancellation token or a worker's cancellation signal, the caches, which make most of a state, are
++       freed a piece at a time, in the order in which `~state` frees them, and what is left is kept once the check is
++       asked to stop: a check that ended just before its deadline or cancellation would otherwise free them past it
++       (B403, B403b). */
++    if (g_defer_kernel_frees &&
++        ((std::uncaught_exceptions() > 0 && lean_turbo_interrupt_thrown()) ||
++         (lean_turbo_stop_possible() &&
++          !(release_unless_stopped(m_st->m_unfold) && release_unless_stopped(m_st->m_failure) &&
++            release_unless_stopped(m_st->m_success) && release_unless_stopped(m_st->m_whnf) &&
++            release_unless_stopped(m_st->m_whnf_core) && release_unless_stopped(m_st->m_infer_type[1]) &&
++            release_unless_stopped(m_st->m_infer_type[0]))))) {
++        try {
++            if (!g_deferred_states)
++                g_deferred_states = new std::vector<type_checker::state *>();
++            g_deferred_states->push_back(m_st);
++            return;
++        } catch (...) {
++            // No room to keep it: freed here, as without deferral.
++        }
++    }
++    delete m_st;
++}
++
++/* Turn deferral on or off for this thread. What it kept stays kept until `lean_turbo_free_deferred_kernel_states`;
++   turning it on forgets an interruption from before. */
++extern "C" LEAN_EXPORT obj_res lean_turbo_defer_kernel_frees(uint8 on, obj_arg) {
++    if (on)
++        lean_turbo_clear_interrupt_thrown();
++    g_defer_kernel_frees = on != 0;
++    return lean_io_result_mk_ok(lean_box(0));
++}
++
++/* Free the states this thread kept, and forget the interruption that kept them. */
++extern "C" LEAN_EXPORT obj_res lean_turbo_free_deferred_kernel_states(obj_arg) {
++    free_deferred_states();
++    lean_turbo_clear_interrupt_thrown();
++    return lean_io_result_mk_ok(lean_box(0));
++}
++
++/* Whether this thread keeps states for `lean_turbo_free_deferred_kernel_states` to free, whatever stopped their checks:
++   a deadline, a cancellation signal or a cancellation token (B410c). */
++extern "C" LEAN_EXPORT uint8_t lean_turbo_kernel_states_kept(void) {
++    return g_deferred_states != nullptr;
+ }
+ 
+ inline static expr * new_persistent_expr_const(name const & n) {
 diff --git a/src/kernel/type_checker.h b/src/kernel/type_checker.h
 index 0625c7c..7427493 100644
 --- a/src/kernel/type_checker.h
@@ -2967,6 +3073,71 @@ index 18f5e20..042595e 100644
  #endif
  }
  
+diff --git a/src/runtime/mimalloc.cpp b/src/runtime/mimalloc.cpp
+index 9a4d944..2fba8de 100644
+--- a/src/runtime/mimalloc.cpp
++++ b/src/runtime/mimalloc.cpp
+@@ -32,12 +32,59 @@ extern "C" __declspec(thread) lean_runtime_tls lean_g_tls = { 0, (mi_theap_t*)&_
+ extern "C" __thread lean_runtime_tls lean_g_tls = { 0, (mi_theap_t*)&_mi_theap_empty };
+ #endif
+ 
++#if defined(__APPLE__) && defined(__aarch64__) && MI_HAS_TLS_SLOT
++#include <pthread.h>
++#include "runtime/thread.h"
++/* On macOS, code in a shared library reaches a `__thread` variable through a call (`_tlv_get_addr`) at every use, and
++   the allocation fast path below runs for every small object. As mimalloc does for its own thread-locals on Apple
++   arm64 (`_mi_theap_default`), a thread keeps the address of its `lean_g_tls` in a pthread key's slot, read inline
++   from the thread's TSD base, so that its fast path makes no call. The key is made by the main thread's first
++   `lean_mi_theap_cache_init` (from `initialize_alloc`, before any other thread runs Lean code), and each thread sets
++   its slot in its own (`lean_initialize_thread`). The main thread's thread-locals live as long as the process; a
++   forked child's only thread, a copy of it, keeps the slot, which names the same address in the child (a pool's
++   workers). Another thread empties its slot in its thread finalizers (`lean_finalize_thread`, the last of them to
++   run), before its thread-locals are freed, so that no slot outlives the thread-local it names: a thread whose slot is
++   empty takes `&lean_g_tls`, as the fast path always did. */
++static pthread_key_t g_lean_tls_key;
++static bool g_lean_tls_key_valid = false;
++
++/* Not inlined: an inlined thread-local read can be hoisted above the branch that avoids it. */
++static __attribute__((noinline)) lean_runtime_tls * lean_runtime_tls_unslotted() {
++    return &lean_g_tls;
++}
++
++static inline lean_runtime_tls * lean_runtime_tls_get() {
++    if (LEAN_LIKELY(g_lean_tls_key_valid)) {
++        lean_runtime_tls * tls = (lean_runtime_tls *)mi_prim_tls_slot(g_lean_tls_key);
++        if (LEAN_LIKELY(tls != nullptr)) return tls;
++    }
++    return lean_runtime_tls_unslotted();
++}
++
++static void lean_runtime_tls_unslot(void *) {
++    pthread_setspecific(g_lean_tls_key, nullptr);
++}
++#else
++static inline lean_runtime_tls * lean_runtime_tls_get() { return &lean_g_tls; }
++#endif
++
+ extern "C" void lean_mi_theap_cache_init(void) {
++#if defined(__APPLE__) && defined(__aarch64__) && MI_HAS_TLS_SLOT
++    static bool made = false;
++    bool is_main = pthread_main_np() != 0;
++    if (is_main && !made) {
++        made = true;
++        g_lean_tls_key_valid = pthread_key_create(&g_lean_tls_key, nullptr) == 0;
++    }
++    if (g_lean_tls_key_valid && pthread_getspecific(g_lean_tls_key) == nullptr &&
++        pthread_setspecific(g_lean_tls_key, &lean_g_tls) == 0 && !is_main)
++        lean::register_thread_finalizer(lean_runtime_tls_unslot, nullptr);
++#endif
+     lean_g_tls.mi_theap_default = mi_theap_get_default();
+ }
+ 
+ extern "C" LEAN_EXPORT LEAN_ATTR_MALLOC lean_object * lean_alloc_small_object_core(unsigned sz) {
+-    lean_runtime_tls * tls = &lean_g_tls;
++    lean_runtime_tls * tls = lean_runtime_tls_get();
+     tls->heartbeat++;
+     lean_assert(sz > 0 && sz % LEAN_OBJECT_SIZE_DELTA == 0 && sz <= MI_SMALL_SIZE_MAX);
+     /* Feeding the cached theap into mimalloc saves the load of mimalloc's own thread-local: the
 diff --git a/src/runtime/mpz.cpp b/src/runtime/mpz.cpp
 index 2be1405..bd0d62e 100644
 --- a/src/runtime/mpz.cpp
@@ -3068,7 +3239,7 @@ index d3c3330..7116b52 100644
      int get_int() const;
      unsigned int get_unsigned_int() const;
 diff --git a/src/runtime/object.cpp b/src/runtime/object.cpp
-index 9ed9039..fbe33f2 100644
+index 9ed9039..ba883cf 100644
 --- a/src/runtime/object.cpp
 +++ b/src/runtime/object.cpp
 @@ -3,15 +3,19 @@ Copyright (c) 2018 Microsoft Corporation. All rights reserved.
@@ -3099,7 +3270,17 @@ index 9ed9039..fbe33f2 100644
  #include "runtime/hash.h"
  
  #if defined(__GLIBC__) || defined(__APPLE__)
-@@ -565,12 +570,26 @@ static obj_res mark_persistent_fn(obj_arg o) {
+@@ -70,6 +75,9 @@ __attribute__((weak)) void free_sized(void *ptr, size_t) {
+ // see `Task.Priority.max`
+ #define LEAN_MAX_PRIO 8
+ #define LEAN_SYNC_PRIO std::numeric_limits<unsigned>::max()
++// Leaner (B755): a task that `lean` runs on another thread and a single-threaded process runs on the thread that
++// resolves what it depends on (see `turbo_other_thread_heartbeats`).
++#define LEAN_TURBO_INLINE_PRIO (std::numeric_limits<unsigned>::max() - 1)
+ 
+ namespace lean {
+ 
+@@ -565,12 +573,26 @@ static obj_res mark_persistent_fn(obj_arg o) {
  #endif
  
  extern "C" LEAN_EXPORT void lean_mark_persistent(object * o) {
@@ -3128,7 +3309,7 @@ index 9ed9039..fbe33f2 100644
              lean_internal_set_rc(o, 0);
  #if defined(__has_feature)
  #if __has_feature(address_sanitizer)
-@@ -586,7 +605,7 @@ extern "C" LEAN_EXPORT void lean_mark_persistent(object * o) {
+@@ -586,7 +608,7 @@ extern "C" LEAN_EXPORT void lean_mark_persistent(object * o) {
              if (tag <= LeanMaxCtorTag) {
                  object ** it  = lean_ctor_obj_cptr(o);
                  object ** end = it + lean_ctor_num_objs(o);
@@ -3137,7 +3318,7 @@ index 9ed9039..fbe33f2 100644
              } else {
                  switch (tag) {
                  case LeanScalarArray:
-@@ -600,29 +619,29 @@ extern "C" LEAN_EXPORT void lean_mark_persistent(object * o) {
+@@ -600,29 +622,29 @@ extern "C" LEAN_EXPORT void lean_mark_persistent(object * o) {
                      break;
                  }
                  case LeanTask:
@@ -3174,7 +3355,7 @@ index 9ed9039..fbe33f2 100644
                      break;
                  default:
                      lean_unreachable();
-@@ -651,11 +670,19 @@ static inline bool is_unshared(object * o) {
+@@ -651,11 +673,41 @@ static inline bool is_unshared(object * o) {
      return rc > 0 || rc <= LEAN_RC_STUCK_ST;
  }
  
@@ -3186,6 +3367,28 @@ index 9ed9039..fbe33f2 100644
 +extern "C" LEAN_EXPORT void lean_set_single_threaded(bool on) { g_single_threaded = on; }
 +extern "C" LEAN_EXPORT bool lean_is_single_threaded() { return g_single_threaded; }
 +
++/* Leaner (B755): single-threaded, a task runs on the calling thread where `lean` runs it on another: a spawned task,
++   and a map or bind that is not `sync`. `lean` counts what such a task allocates as heartbeats of that other thread,
++   so the calling thread's count is set back after it, plus what `lean` allocates on the calling thread to start it
++   (`charged`: the task and its `imp`, and the closure of a map or bind). Counted, a request's heartbeat limit was
++   reached by work `lean` does not count against it, such as the kernel's check of a realized constant. */
++namespace {
++struct turbo_other_thread_heartbeats {
++    uint64_t m_after;
++    explicit turbo_other_thread_heartbeats(uint64_t charged) : m_after(get_num_heartbeats() + charged) {}
++    ~turbo_other_thread_heartbeats() { set_heartbeats(m_after); }
++};
++}
++
++/* A function the compiler keeps out of line: an inlined thread-local read is hoisted out of its caller's loops, and on
++   macOS each read is a call (`_tlv_get_addr`). The task manager's code that runs a task inline is inlined into
++   `lean_dec_ref_cold`, so the read of its heartbeat guard was made at every free. */
++#if defined(_MSC_VER)
++#define LEAN_TURBO_OUT_OF_LINE __declspec(noinline)
++#else
++#define LEAN_TURBO_OUT_OF_LINE __attribute__((noinline))
++#endif
++
  extern "C" LEAN_EXPORT void lean_mark_mt(object * o) {
  #ifndef LEAN_MULTI_THREAD
      return;
@@ -3195,7 +3398,31 @@ index 9ed9039..fbe33f2 100644
  
      buffer<object*> todo;
      todo.push_back(o);
-@@ -797,10 +824,24 @@ class task_manager {
+@@ -781,6 +833,12 @@ class task_manager {
+         return result;
+     }
+ 
++    /* A task of `LEAN_TURBO_INLINE_PRIO`, run on the calling thread, which counts none of its heartbeats (B755). */
++    LEAN_TURBO_OUT_OF_LINE void run_task_inline(unique_lock<mutex> & lock, lean_task_object * t) {
++        turbo_other_thread_heartbeats other(0);
++        run_task(lock, t);
++    }
++
+     void enqueue_core(unique_lock<mutex> & lock, lean_task_object * t) {
+         lean_task_imp* imp = t->m_imp.load(std::memory_order_relaxed);
+         lean_assert(imp);
+@@ -789,6 +847,10 @@ class task_manager {
+             run_task(lock, t);
+             return;
+         }
++        if (prio == LEAN_TURBO_INLINE_PRIO) {
++            run_task_inline(lock, t);
++            return;
++        }
+         if (prio > LEAN_MAX_PRIO) {
+             spawn_dedicated_worker(t);
+             return;
+@@ -797,10 +859,24 @@ class task_manager {
              m_max_prio = prio;
          m_queues[prio].push_back(t);
          m_queues_size++;
@@ -3223,7 +3450,7 @@ index 9ed9039..fbe33f2 100644
      }
  
      void deactivate_task_core(unique_lock<mutex> & lock, lean_task_object * t) {
-@@ -922,7 +963,7 @@ class task_manager {
+@@ -922,7 +998,7 @@ class task_manager {
      void resolve_core(unique_lock<mutex> & lock, lean_task_object * t, object * v) {
          mark_mt(v);
          t->m_value = v;
@@ -3232,7 +3459,31 @@ index 9ed9039..fbe33f2 100644
          handle_finished(lock, t, imp);
          /* After the task has been finished and we propagated
             dependencies, we can release `imp` and keep just the value */
-@@ -1053,6 +1094,16 @@ public:
+@@ -964,6 +1040,13 @@ public:
+         m_max_std_workers(max_std_workers) {
+     }
+ 
++    /* Leaner: the tasks queued or running, dedicated ones included (`lean_turbo_live_tasks`). */
++    unsigned live_tasks() {
++        unique_lock<mutex> lock(m_mutex);
++        return m_queues_size + static_cast<unsigned>(m_std_workers.size() - m_idle_std_workers) +
++            m_num_dedicated_workers;
++    }
++
+     ~task_manager() {
+         {
+             unique_lock<mutex> lock(m_mutex);
+@@ -1025,7 +1108,8 @@ public:
+             return;
+         // see `Task.get`
+         bool in_pool = g_current_task_object && g_current_task_object->m_imp.load(std::memory_order_relaxed)->m_prio <= LEAN_MAX_PRIO;
+-        if (g_current_task_object && g_current_task_object->m_imp.load(std::memory_order_relaxed)->m_prio == LEAN_SYNC_PRIO) {
++        if (g_current_task_object && (g_current_task_object->m_imp.load(std::memory_order_relaxed)->m_prio == LEAN_SYNC_PRIO ||
++                                      g_current_task_object->m_imp.load(std::memory_order_relaxed)->m_prio == LEAN_TURBO_INLINE_PRIO)) {
+             lean_panic("`Task.get` called from a `(sync := true)` task");
+         }
+         if (in_pool) {
+@@ -1053,6 +1137,16 @@ public:
      }
  
      void deactivate_task(lean_task_object * t) {
@@ -3249,43 +3500,69 @@ index 9ed9039..fbe33f2 100644
          unique_lock<mutex> lock(m_mutex);
          if (object * v = t->m_value) {
              lean_assert(t->m_imp.load(std::memory_order_relaxed) == nullptr);
-@@ -1182,7 +1233,7 @@ static lean_task_object * alloc_task(obj_arg v) {
+@@ -1128,6 +1222,13 @@ extern "C" LEAN_EXPORT void lean_finalize_task_manager() {
+     }
+ }
  
- 
++/* Leaner: how many tasks are queued or running in this process, dedicated ones included; 0 without a task
++   manager. A pool's worker that finds one left after a file or request ends once it has answered, as `lean` ends
++   such a task with the file's process (`Lean.Turbo.Engine.tasksLeft`). */
++extern "C" LEAN_EXPORT uint32_t lean_turbo_live_tasks() {
++    return g_task_manager ? g_task_manager->live_tasks() : 0;
++}
++
+ scoped_task_manager::scoped_task_manager(unsigned num_workers) {
+     lean_assert(g_task_manager == nullptr);
+ #if defined(LEAN_MULTI_THREAD)
+@@ -1184,6 +1285,14 @@ static lean_task_object * alloc_task(obj_arg v) {
  extern "C" LEAN_EXPORT obj_res lean_task_spawn_core(obj_arg c, unsigned prio, bool keep_alive) {
--    if (!g_task_manager) {
-+    if (!g_task_manager || g_single_threaded) {
+     if (!g_task_manager) {
          return lean_task_pure(apply_1(c, box(0)));
++    } else if (g_single_threaded) {
++        object * v;
++        {
++            // `lean` allocates the task and its `imp` here, `lean_task_pure` below the task.
++            turbo_other_thread_heartbeats other(1);
++            v = apply_1(c, box(0));
++        }
++        return lean_task_pure(v);
      } else {
          lean_task_object * new_task = alloc_task(c, prio, keep_alive);
-@@ -1205,10 +1256,11 @@ static obj_res task_map_fn(obj_arg f, obj_arg t, obj_arg w) {
- 
- extern "C" LEAN_EXPORT obj_res lean_task_map_core(obj_arg f, obj_arg t, unsigned prio,
+         g_task_manager->enqueue(new_task);
+@@ -1207,8 +1316,17 @@ extern "C" LEAN_EXPORT obj_res lean_task_map_core(obj_arg f, obj_arg t, unsigned
        bool sync, bool keep_alive) {
--    if (!g_task_manager || (sync && lean_to_task(t)->m_value)) {
-+    if (!g_task_manager || ((sync || g_single_threaded) && lean_to_task(t)->m_value)) {
+     if (!g_task_manager || (sync && lean_to_task(t)->m_value)) {
          return lean_task_pure(apply_1(f, lean_task_get_own(t)));
++    } else if (g_single_threaded && lean_to_task(t)->m_value) {
++        object * v;
++        {
++            // `lean` allocates the closure, the task and its `imp` here, `lean_task_pure` below the task.
++            turbo_other_thread_heartbeats other(2);
++            v = apply_1(f, lean_task_get_own(t));
++        }
++        return lean_task_pure(v);
      } else {
 -        lean_task_object * new_task = alloc_task(mk_closure_3_2(task_map_fn, f, t), sync ? LEAN_SYNC_PRIO : prio, keep_alive);
 +        // Single-threaded: the dependent runs on the thread resolving `t`, as a sync task does.
-+        lean_task_object * new_task = alloc_task(mk_closure_3_2(task_map_fn, f, t), sync || g_single_threaded ? LEAN_SYNC_PRIO : prio, keep_alive);
++        lean_task_object * new_task = alloc_task(mk_closure_3_2(task_map_fn, f, t), sync ? LEAN_SYNC_PRIO : g_single_threaded ? LEAN_TURBO_INLINE_PRIO : prio, keep_alive);
          g_task_manager->add_dep(lean_to_task(t), new_task);
          return (lean_object*)new_task;
      }
-@@ -1267,10 +1319,10 @@ static obj_res task_bind_fn1(obj_arg x, obj_arg f, obj_arg) {
- 
- extern "C" LEAN_EXPORT obj_res lean_task_bind_core(obj_arg x, obj_arg f, unsigned prio,
+@@ -1269,8 +1387,12 @@ extern "C" LEAN_EXPORT obj_res lean_task_bind_core(obj_arg x, obj_arg f, unsigne
        bool sync, bool keep_alive) {
--    if (!g_task_manager || (sync && lean_to_task(x)->m_value)) {
-+    if (!g_task_manager || ((sync || g_single_threaded) && lean_to_task(x)->m_value)) {
+     if (!g_task_manager || (sync && lean_to_task(x)->m_value)) {
          return apply_1(f, lean_task_get_own(x));
++    } else if (g_single_threaded && lean_to_task(x)->m_value) {
++        // `lean` allocates the closure, the task and its `imp` here.
++        turbo_other_thread_heartbeats other(3);
++        return apply_1(f, lean_task_get_own(x));
      } else {
 -        lean_task_object * new_task = alloc_task(mk_closure_3_2(task_bind_fn1, x, f), sync ? LEAN_SYNC_PRIO : prio, keep_alive);
-+        lean_task_object * new_task = alloc_task(mk_closure_3_2(task_bind_fn1, x, f), sync || g_single_threaded ? LEAN_SYNC_PRIO : prio, keep_alive);
++        lean_task_object * new_task = alloc_task(mk_closure_3_2(task_bind_fn1, x, f), sync ? LEAN_SYNC_PRIO : g_single_threaded ? LEAN_TURBO_INLINE_PRIO : prio, keep_alive);
          g_task_manager->add_dep(lean_to_task(x), new_task);
          return (lean_object*)new_task;
      }
-@@ -1643,7 +1695,8 @@ extern "C" LEAN_EXPORT lean_obj_res lean_nat_powmod(b_lean_obj_arg b, b_lean_obj
+@@ -1643,7 +1765,8 @@ extern "C" LEAN_EXPORT lean_obj_res lean_nat_powmod(b_lean_obj_arg b, b_lean_obj
  extern "C" LEAN_EXPORT lean_obj_res lean_nat_gcd(b_lean_obj_arg a1, b_lean_obj_arg a2) {
      if (lean_is_scalar(a1)) {
        if (lean_is_scalar(a2))
@@ -3295,7 +3572,7 @@ index 9ed9039..fbe33f2 100644
        else
          return mpz_to_nat(gcd(mpz::of_size_t(lean_unbox(a1)), mpz_value(a2)));
      } else {
-@@ -1654,6 +1707,235 @@ extern "C" LEAN_EXPORT lean_obj_res lean_nat_gcd(b_lean_obj_arg a1, b_lean_obj_a
+@@ -1654,6 +1777,235 @@ extern "C" LEAN_EXPORT lean_obj_res lean_nat_gcd(b_lean_obj_arg a1, b_lean_obj_a
      }
  }
  
@@ -3531,7 +3808,7 @@ index 9ed9039..fbe33f2 100644
  extern "C" LEAN_EXPORT lean_obj_res lean_nat_log2(b_lean_obj_arg a) {
      if (lean_is_scalar(a)) {
        unsigned res = 0;
-@@ -2820,11 +3102,27 @@ extern "C" LEAN_EXPORT object * lean_array_push(obj_arg a, obj_arg v) {
+@@ -2820,11 +3172,27 @@ extern "C" LEAN_EXPORT object * lean_array_push(obj_arg a, obj_arg v) {
  // =======================================
  // Name primitives
  
@@ -3564,7 +3841,7 @@ index 9ed9039..fbe33f2 100644
      while (true) {
          lean_assert(!lean_is_scalar(n1));
          lean_assert(!lean_is_scalar(n2));
-@@ -2851,6 +3149,41 @@ extern "C" LEAN_EXPORT uint8 lean_name_eq(b_lean_obj_arg n1, b_lean_obj_arg n2)
+@@ -2851,6 +3219,41 @@ extern "C" LEAN_EXPORT uint8 lean_name_eq(b_lean_obj_arg n1, b_lean_obj_arg n2)
          */
      }
  }
@@ -3673,4 +3950,31 @@ index 84f0efa..1e8f3ec 100644
 +    a = *m_set.insert(a).first;
      lean_inc_ref(a);
      return a;
+ }
+diff --git a/src/runtime/thread.cpp b/src/runtime/thread.cpp
+index 19bc812..48826fb 100644
+--- a/src/runtime/thread.cpp
++++ b/src/runtime/thread.cpp
+@@ -14,6 +14,7 @@ Author: Leonardo de Moura
+ #include <pthread.h>
+ #endif
+ #include <lean/config.h>
++#include "runtime/stackinfo.h"
+ #include "runtime/thread.h"
+ #include "runtime/interrupt.h"
+ #include "runtime/exception.h"
+@@ -189,7 +190,13 @@ LEAN_EXPORT void run_with_thread_stack(std::function<void()> const & fn) {
+         fn();
+     } else {
+         // Start new thread to use given/default stack size
+-        lthread t(fn);
++        lthread t([&]() {
++            // Leaner: the stack is measured from its top, as a task's thread measures its own. The first `check_stack`
++            // would take the place where it is called for the top, and whoever asks above it how much is left
++            // (`get_available_stack_size`) would be told that nothing is (B816).
++            save_stack_info(false);
++            fn();
++        });
+         t.join();
+     }
  }

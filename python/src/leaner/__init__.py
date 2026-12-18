@@ -6,10 +6,12 @@ Two things you probably want:
 workers, and returns one verdict per fragment -- even when a proof kills the
 worker checking it.
 
-    from leaner import BatchChecker
+    from leaner import BatchChecker, CheckRequest
 
     checker = BatchChecker(jobs=32)
-    for r in checker.check([("t1", "theorem t1 : 1 + 1 = 2 := by norm_num")]):
+    request = CheckRequest(id="t1", cmd="theorem t1 : 1 + 1 = 2 := by norm_num",
+                           target="t1", statement="1 + 1 = 2")
+    for r in checker.check([request]):
         print(r.id, r.ok, r.failure_reason)
 
 **Search, one tactic at a time.** A persistent server holds proof states between

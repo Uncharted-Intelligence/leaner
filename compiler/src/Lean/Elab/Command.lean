@@ -580,6 +580,24 @@ private def Turbo.linterLog : CommandElabM MessageLog := do
   let tree : Language.SnapshotTree := .mk { diagnostics := .empty } ((← get).snapshotTasks ++ (← Turbo.snapTasks))
   return (← Turbo.endedMessages tree).markAllReported
 
+/-- Leaner: `Turbo.inOrderAsync`. `s.substituteLazy`, as a task that has already ended where every lazy assignment has:
+`s` itself when there is none, or the substitution computed on this thread, its allocations not charged as heartbeats,
+as they are not on `lean`'s main thread, which leaves it to a task. `substituteLazy` spawns a task in either case
+(`Task.mapList` without `sync` spawns one even for no tasks), and `Turbo.waitEnded`, which cannot block on it, slept a
+millisecond or more before it saw it end, twice for each command of a whole file (B485). -/
+private def Turbo.substituteLazyNow (s : InfoState) : BaseIO (Task InfoState) := do
+  if s.lazyAssignment.isEmpty then return .pure s
+  unless ← s.lazyAssignment.toList.allM fun (_, t) => IO.hasFinished t do return s.substituteLazy
+  let heartbeats ← IO.getNumHeartbeats
+  -- Through a reference, so that the substitution is made before the count is put back.
+  let ref ← IO.mkRef s
+  ref.modify fun s => { s with
+    trees := s.trees.map (·.substitute <| s.lazyAssignment.map (·.get))
+    lazyAssignment := {} }
+  let s ← ref.get
+  IO.setNumHeartbeats heartbeats
+  return .pure s
+
 /-- Leaner: `Turbo.inOrderAsync`. Runs `act`, a linter task of `wrapAsyncAsSnapshot` with its own cancellation token
 `cancelTk`, as `lean` makes it, at once on the command's info state with its holes filled, as `lean` runs it; logs
 its tree, with that token, as the command's snapshot task, as `lean` logs the task; and puts back the thread's
@@ -587,7 +605,7 @@ heartbeat counter: the linters' heartbeats are not the command's, as on `lean`'s
 private def Turbo.runLinterTask (act : InfoState → BaseIO Language.SnapshotTree) (cancelTk : IO.CancelToken) :
     CommandElabM Unit := do
   -- Until the check's deadline or cancellation (`Turbo.waitEnded`).
-  let infoSt := (← getInfoState).substituteLazy
+  let infoSt ← Turbo.substituteLazyNow (← getInfoState)
   unless ← Turbo.waitEnded infoSt do throwInterruptException
   let infoSt := infoSt.get
   let heartbeats ← IO.getNumHeartbeats
@@ -1103,7 +1121,7 @@ def elabCommandTopLevel (stx : Syntax) (cmds : Array Syntax := #[]) : CommandEla
         -- Until the check's deadline or cancellation, which ends the command: a task may never end, such as one
         -- that waits for what a later command does (`Turbo.waitEnded`).
         unless ← Turbo.waitEnded (← tree.waitAll) do throwInterruptException
-        let infoState := (← getInfoState).substituteLazy
+        let infoState ← Turbo.substituteLazyNow (← getInfoState)
         unless ← Turbo.waitEnded infoState do throwInterruptException
         modify fun st => { st with infoState := infoState.get }
 

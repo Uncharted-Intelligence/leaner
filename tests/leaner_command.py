@@ -25,6 +25,12 @@ FILES = {
     "notes.txt": "not a proof\n",
 }
 
+# A file whose code refuses the variables that `leaner` and the Python package add to start the engine on macOS.
+LAUNCH = ("def launchedAsLean : IO Unit := do\n"
+          "  for name in [\"OBJC_DISABLE_INITIALIZE_FORK_SAFETY\", \"LEANER_ADDED_FORK_SWITCH\"] do\n"
+          "    if let some value ← IO.getEnv name then throw <| IO.userError s!\"{name}={value}, which lean does not set\"\n\n"
+          "#eval launchedAsLean\n")
+
 
 def leaner(*args, cwd=None, stdin=None, timeout=120):
     return subprocess.run([str(LEANER), *args], cwd=cwd, input=stdin, text=True, capture_output=True,
@@ -108,6 +114,155 @@ class LeanerCheck(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertTrue(done.stdout.startswith("1 of 1 correct ("), done.stdout + done.stderr)
 
+    def test_a_file_whose_code_looks_up_a_host_name_is_correct(self):
+        # On macOS the resolver loads Foundation at a process's first lookup of a name that is not local, and the
+        # Objective-C runtime aborts a process that initializes a class after a fork from a process with threads,
+        # which every worker is: 'worker died', where `lean` exits 0. A `.invalid` name needs no network, and the
+        # lookup's answer does not matter.
+        (self.dir / "lookup.lean").write_text(
+            "import Std.Async\n\n"
+            "open Std.Async\n\n"
+            "def lookUp : IO Unit := do\n"
+            "  try discard <| (DNS.getAddrInfo \"leaner-test.invalid\" \"http\").toIO >>= AsyncTask.block\n"
+            "  catch _ => pure ()\n\n"
+            "#eval lookUp\n")
+        done = leaner("check", "lookup.lean", "--jobs", "1", "--timeout", "60", cwd=self.dir)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertTrue(done.stdout.startswith("1 of 1 correct ("), done.stdout + done.stderr)
+
+    def test_a_files_code_sees_no_variable_that_leaner_adds_to_start_the_engine(self):
+        # On macOS `leaner` starts the engine with OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES, which the Objective-C
+        # runtime reads only when a process starts, so that a worker may look up a host name. A file's code saw it,
+        # where `lean` does not give it, and a file that refuses it was wrong. The engine removes it, and the variable
+        # that says that `leaner` added it, before it checks; one that the user gives is theirs, and is left.
+        (self.dir / "launch.lean").write_text(LAUNCH)
+        names = ("OBJC_DISABLE_INITIALIZE_FORK_SAFETY", "LEANER_ADDED_FORK_SWITCH")
+        env = {k: v for k, v in ENV.items() if k not in names}
+        done = subprocess.run([str(LEANER), "check", "launch.lean", "--jobs", "1"], cwd=self.dir, text=True,
+                              capture_output=True, env=env, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertTrue(done.stdout.startswith("1 of 1 correct ("), done.stdout + done.stderr)
+
+    def test_a_file_begins_with_the_folder_and_environment_lean_gives_it_whatever_was_checked_before(self):
+        # A worker checks one file after another, and a file's code can change the working directory and the
+        # environment variables: the next file on that worker began with those it left, where `lean FILE` begins
+        # every file with those it was started with. A file that read a file beside it failed, and one that panicked
+        # after another had set LEAN_ABORT_ON_PANIC ended its worker. Each file here finds what `lean` gives it and
+        # then changes both, so whichever is checked second fails if they are left to it.
+        (self.dir / "beside.txt").write_text("beside\n")
+        for name in ("first", "second"):
+            (self.dir / f"{name}.lean").write_text(
+                "import Std\n\n"
+                f"def {name} : IO Unit := do\n"
+                "  unless (← IO.FS.readFile \"beside.txt\") == \"beside\\n\" do throw <| IO.userError \"another folder\"\n"
+                "  if (← IO.getEnv \"LEANER_TEST_VARIABLE\").isSome then throw <| IO.userError \"another environment\"\n"
+                "  IO.Process.setCurrentDir \"/\"\n"
+                f"  Std.Async.System.setEnvVar \"LEANER_TEST_VARIABLE\" \"{name}\"\n\n"
+                f"#eval {name}\n")
+        done = leaner("check", "first.lean", "second.lean", "--jobs", "1", "--timeout", "60", cwd=self.dir)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertTrue(done.stdout.startswith("2 of 2 correct ("), done.stdout + done.stderr)
+
+    def test_a_file_begins_with_the_registries_lean_has_after_its_imports_whatever_was_checked_before(self):
+        # `Lean.registerInternalExceptionId` adds to a registry of Lean's own outside initialization too, and refuses
+        # a name it has: of two files that register one name, the one checked second on a worker was refused (B473),
+        # where `lean FILE` begins every file with the names its imports registered.
+        for name in ("first", "second"):
+            (self.dir / f"{name}.lean").write_text(
+                "import Lean\n\n#eval discard <| Lean.registerInternalExceptionId `leanerTestException\n\n"
+                f"theorem {name} : True := trivial\n")
+        done = leaner("check", "first.lean", "second.lean", "--jobs", "1", "--timeout", "60", cwd=self.dir)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertTrue(done.stdout.startswith("2 of 2 correct ("), done.stdout + done.stderr)
+
+    def test_a_file_is_linted_with_the_tactic_kinds_lean_has_after_its_imports_whatever_was_checked_before(self):
+        # `Lean.Linter.Extra.UnreachableTactic.addIgnoreTacticKind` adds to a reference of an `initialize` of Lean's
+        # own outside initialization too: after a file that told the linter to look into no `<;>`, the next file on
+        # its worker, whose `done` never runs, was correct under `warningAsError` (B473), where `lean FILE` rejects
+        # it whatever was checked before.
+        (self.dir / "ignores.lean").write_text(
+            "import Lean\n\n#eval Lean.Linter.Extra.UnreachableTactic.addIgnoreTacticKind "
+            "``Lean.Parser.Tactic.«tactic_<;>_»\n\ntheorem ignores : True := trivial\n")
+        (self.dir / "unreachable.lean").write_text(
+            "import Lean\n\nset_option linter.extra.unreachableTactic true\nset_option warningAsError true\n\n"
+            "theorem unreachable : True := by trivial <;> done\n")
+        done = leaner("check", "--json", "ignores.lean", "unreachable.lean", "--jobs", "1", "--timeout", "60",
+                      cwd=self.dir)
+        verdicts = {row["id"]: row for row in map(json.loads, done.stdout.splitlines()) if row.get("id")}
+        self.assertTrue(verdicts.get("ignores.lean", {}).get("ok"), done.stdout + done.stderr)
+        row = verdicts.get("unreachable.lean")
+        self.assertIsNotNone(row, done.stdout + done.stderr)
+        self.assertFalse(row["ok"], row)
+        self.assertIn("this tactic is never executed", " ".join(row["errors"]), row)
+
+    def test_a_file_finds_modules_through_the_search_path_lean_starts_with_whatever_was_checked_before(self):
+        # A file's code can set the search path that Lean finds modules through (`Lean.searchPathRef`, which
+        # `initSearchPath` sets before `importModules`): the next file on that worker found modules through the path it
+        # left, and one that finds `Init.Prelude`'s `.olean` was refused (B476), where `lean FILE` begins every file
+        # with the path it was started with. Each file here finds it and then sets the path to a missing folder, so
+        # whichever is checked second fails if the path is left to it.
+        for name in ("first", "second"):
+            (self.dir / f"{name}.lean").write_text(
+                "import Lean\n\n#eval show IO Unit from do\n  let p ← Lean.findOLean `Init.Prelude\n"
+                "  unless ← p.pathExists do throw <| IO.userError s!\"no {p}\"\n"
+                "  Lean.searchPathRef.set [\"/nonexistent-leaner-test\"]\n\n"
+                f"theorem {name} : True := trivial\n")
+        done = leaner("check", "first.lean", "second.lean", "--jobs", "1", "--timeout", "60", cwd=self.dir)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertTrue(done.stdout.startswith("2 of 2 correct ("), done.stdout + done.stderr)
+
+    def test_a_file_draws_random_numbers_as_lean_starts_whatever_was_checked_before(self):
+        # `IO.rand` draws from a generator (`IO.stdGenRef`) that `lean` seeds at random as it starts and that a file's
+        # code can seed again (`IO.setRandSeed`): the next file on that worker drew from the state it left (B478),
+        # where the first number of every `lean FILE` is random. Each file here fails if its first number is the first
+        # that seed 42 gives, and then seeds 42, so whichever is checked second fails if the state is left to it.
+        for name in ("first", "second"):
+            (self.dir / f"{name}.lean").write_text(
+                "import Lean\n\n#eval show IO Unit from do\n  let r ← IO.rand 0 1000000000000\n"
+                "  if r == (randNat (mkStdGen 42) 0 1000000000000).1 then throw <| IO.userError \"seeded\"\n"
+                "  IO.setRandSeed 42\n\n"
+                f"theorem {name} : True := trivial\n")
+        done = leaner("check", "first.lean", "second.lean", "--jobs", "1", "--timeout", "60", cwd=self.dir)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertTrue(done.stdout.startswith("2 of 2 correct ("), done.stdout + done.stderr)
+
+    def test_a_file_is_held_to_its_heartbeat_limit_whatever_was_checked_before(self):
+        # A worker checks one file after another, and a file's code can set the heartbeat count of the thread that
+        # checks it: the next file counted from it, where `lean FILE` begins every file at the count its import left.
+        # Set near 2^64, the count wrapped around during the next file, whose heartbeat limits then never fired, and
+        # `leaner check` reported correct a proof that `lean` stops at its limit (B469). Where the count wraps depends
+        # on how much the checker allocates in between, so each victim follows a file that sets it a different
+        # distance below 2^64, 10,000 to 2,560,000 heartbeats: each victim's limit is 1,000,000, so one of them meets
+        # the wrap after its limit's count began.
+        victim = ("set_option maxRecDepth 100000 in\nset_option maxHeartbeats 1000 in\n"
+                  "theorem t (a : Nat) : a" + " + 0" * 300 + " = a := by simp\n")
+        names = []
+        for i in range(9):
+            (self.dir / f"set{i}.lean").write_text(f"#eval IO.setNumHeartbeats (2^64 - {10_000 * 2 ** i})\n")
+            (self.dir / f"victim{i}.lean").write_text(victim)
+            names += [f"set{i}.lean", f"victim{i}.lean"]
+        done = leaner("check", "--json", *names, "--jobs", "1", "--spares", "0", "--timeout", "60", cwd=self.dir)
+        verdicts = {row["id"]: row for row in map(json.loads, done.stdout.splitlines()) if row.get("id")}
+        for i in range(9):
+            row = verdicts.get(f"victim{i}.lean")
+            self.assertIsNotNone(row, done.stdout + done.stderr)
+            self.assertFalse(row["ok"], row)
+            self.assertIn("maximum number of heartbeats (1000)", " ".join(row["errors"]), row)
+
+    def test_a_file_realizes_from_its_imports_for_itself_whatever_was_checked_before(self):
+        # What a file realizes from imported declarations, the equations of an imported `match` say, is named under
+        # its module when private. A worker kept what one file realized for the files it checked next: the next file
+        # that realized the same took the first one's equations, and adding its own panicked (B539). With
+        # LEAN_ABORT_ON_PANIC set, as Lean's own tests set it, that file's worker died, where `lean FILE` checks
+        # every file with what that file realizes.
+        for name in ("first", "second"):
+            (self.dir / f"{name}.lean").write_text("example (a : Nat) : Nat.add a 2 = a + 2 := by\n  conv => lhs; cbv\n")
+        done = subprocess.run([str(LEANER), "check", "first.lean", "second.lean", "--jobs", "1", "--timeout", "60"],
+                              cwd=self.dir, capture_output=True, text=True, env=dict(ENV, LEAN_ABORT_ON_PANIC="1"),
+                              timeout=120)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertTrue(done.stdout.startswith("2 of 2 correct ("), done.stdout + done.stderr)
+
     def check_tasks_at_once(self, n, threads="4"):
         # n tasks queued at once (the dependents of one promise), each waiting up to 5 s for all n to start. Four
         # threads wherever it runs (`LEAN_NUM_THREADS`, which Leaner reads for a whole file's worker; `lean` gives a
@@ -179,6 +334,58 @@ class LeanerCheck(unittest.TestCase):
         self.assertIn("✗ waits.lean: took longer than 5 s", done.stdout)
         self.assertTrue(done.stdout.splitlines()[-1].startswith("1 of 2 correct, 1 wrong"), done.stdout)
 
+    def test_a_task_that_a_file_leaves_running_ends_with_its_worker(self):
+        # `lean` ends a task that a file starts and leaves running with the file's process, run or not. The file's
+        # worker went on to the next file with the task still running, and what the task did then, here register a
+        # linter two seconds on, failed that file (B520). The worker now ends once it has answered such a file, and a
+        # spare takes its place without counting against `--spares`: with one spare, the second such file still has
+        # one (B154).
+        left = ("import Lean\nopen Lean Elab Command\n\n"
+                "#eval show IO Unit from do\n  let _ ← IO.asTask (prio := .dedicated) do\n    IO.sleep 2000\n"
+                "    addLinter { run := fun _ => logError \"a linter that an earlier file's task registered\" }\n"
+                "  pure ()\n\ntheorem a : True := trivial\n")
+        (self.dir / "a1.lean").write_text(left)
+        (self.dir / "a2.lean").write_text(left)
+        (self.dir / "b.lean").write_text("import Lean\n\ntheorem b : True := by\n  sleep 3000\n  trivial\n\n"
+                                         "theorem b2 : True := trivial\n")
+        done = leaner("check", "a1.lean", "a2.lean", "b.lean", "--jobs", "1", "--spares", "1", cwd=self.dir)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertTrue(done.stdout.splitlines()[-1].startswith("3 of 3 correct"), done.stdout)
+
+    def test_a_worker_that_no_spare_can_replace_checks_the_files_after_its_own(self):
+        # Once a crash has used the only spare, a worker whose file leaves a task running cannot be replaced: spares
+        # are forked from spares. It ended anyway, its lane with it, and the file after it was not checked:
+        # "1 of 3 correct, 1 wrong, 1 not checked", where `lean` accepts left.lean and good.lean and the pool checked
+        # both before B154 (B532, a regression of B154). The worker now goes on, as it did then. The largest file is
+        # checked first: ends.lean, then left.lean, then good.lean.
+        (self.dir / "ends.lean").write_text("-- " + "x" * 3000 + "\n#eval (IO.Process.exit 1 : IO Unit)\n")
+        (self.dir / "left.lean").write_text(
+            "-- " + "y" * 1500 + "\n#eval show IO Unit from do\n"
+            "  let _ ← IO.asTask (prio := .dedicated) (IO.sleep 2000)\n  pure ()\n\ntheorem l : True := trivial\n")
+        (self.dir / "good.lean").write_text("theorem g : True := trivial\n")
+        done = leaner("check", "--jobs", "1", "--spares", "1", "ends.lean", "left.lean", "good.lean", cwd=self.dir)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertEqual([line.split(":")[0] for line in done.stdout.splitlines() if line.startswith("✗")],
+                         ["✗ ends.lean"], done.stdout)
+        self.assertTrue(done.stdout.splitlines()[-1].startswith("2 of 3 correct, 1 wrong ("), done.stdout)
+
+    def test_a_timer_that_a_file_leaves_on_the_event_loop_ends_with_its_worker(self):
+        # The same for what a file leaves on libuv's event loop: a timer, and a task that follows its promise, which is
+        # not a task queued or running until the timer fires. The worker kept them for the next file, which then failed
+        # with the linter that the task registers two seconds on, where `lean` accepts both (B531). The worker now ends
+        # after such a file too.
+        (self.dir / "a.lean").write_text(
+            "import Lean\nopen Lean Elab Command\n\n"
+            "#eval show IO Unit from do\n  let t ← Std.Internal.UV.Timer.mk 2000 false\n  let p ← t.next\n"
+            "  let _ ← IO.mapTask (t := p.result?) fun _ =>\n"
+            "    addLinter { run := fun _ => logError \"a linter that an earlier file's timer registered\" }\n"
+            "  pure ()\n\ntheorem a : True := trivial\n")
+        (self.dir / "b.lean").write_text("import Lean\n\ntheorem b : True := by\n  sleep 3000\n  trivial\n\n"
+                                         "theorem b2 : True := trivial\n")
+        done = leaner("check", "a.lean", "b.lean", "--jobs", "1", cwd=self.dir)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertTrue(done.stdout.splitlines()[-1].startswith("2 of 2 correct"), done.stdout)
+
     def test_a_proof_list_is_bound_to_its_statements(self):
         rows = [dict(id="right", target="t", statement="2 + 2 = 4", cmd="theorem t : 2 + 2 = 4 := by decide"),
                 dict(id="other", target="t", statement="2 + 2 = 4", cmd="theorem t : 3 = 3 := rfl")]
@@ -201,6 +408,122 @@ class LeanerCheck(unittest.TestCase):
         self.assertEqual(done.returncode, 1)
         self.assertIn("✗ missing.lean: no such file or directory", done.stdout)
         self.assertIn("✗ notes.txt: not a .lean file, a directory or a .jsonl list", done.stdout)
+
+    def test_an_error_in_the_header_or_a_late_import_is_reported_as_lean_reports_it(self):
+        # `lean` gives each of these files one error and its place. `leaner check` reported a header that Lean cannot
+        # read as "its imports cannot be read", even where the error is no import (a tab on the line after the
+        # header, a comment that never ends), and an `import` after the header without its place (B615).
+        cases = {
+            "tab.lean": ("import Init\n\ttheorem t : 1 = 1 := rfl\n",
+                         "2:0: tabs are not allowed; please configure your editor to expand them"),
+            "number.lean": ("import Init\nimport 3\ntheorem t : 1 = 1 := rfl\n",
+                            "2:6: unexpected token; expected identifier"),
+            "comment.lean": ("/- never ends\nimport Init\ntheorem t : 1 = 1 := rfl\n", "4:0: unterminated comment"),
+            "late.lean": ("import Init\ntheorem t : 1 = 1 := rfl\nimport Init\n",
+                          "3:0: invalid 'import' command, it must be used in the beginning of the file"),
+        }
+        for name, (text, _) in cases.items():
+            (self.dir / name).write_text(text)
+        done = leaner("check", *cases, "--json", cwd=self.dir)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        verdicts = {v["id"]: v for v in map(json.loads, done.stdout.splitlines())}
+        for name, (_, error) in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual((verdicts[name]["ok"], verdicts[name]["errors"]), (False, [error]))
+        done = leaner("check", "tab.lean", "late.lean", cwd=self.dir)
+        self.assertIn("✗ tab.lean:2:0: tabs are not allowed; please configure your editor to expand them",
+                      done.stdout.splitlines())
+        self.assertIn("✗ late.lean:3:0: invalid 'import' command, it must be used in the beginning of the file",
+                      done.stdout.splitlines())
+
+    def test_a_syntax_error_leaves_the_rest_of_the_file_checked_as_lean_checks_it(self):
+        # `lean` reports a command that its parser recovered over, and goes on to the commands after it, whose errors
+        # it reports too. `leaner check` stopped there, with an error of its own and without a place, "syntax error:
+        # parser recovered over missing input", and reported nothing of the rest (B616).
+        (self.dir / "syntax.lean").write_text("theorem t : 1 = 1 := by\n  exact (rfl\n\ntheorem u : 2 = 3 := rfl\n")
+        done = leaner("check", "syntax.lean", "--json", cwd=self.dir)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        verdict = json.loads(done.stdout)
+        self.assertEqual((verdict["ok"], [error.split("\n")[0] for error in verdict["errors"]]),
+                         (False, ["2:12: unexpected token 'theorem'; expected ')', ',' or ':'",
+                                  "4:0: Not a definitional equality: the left-hand side", "4:21: Type mismatch"]))
+
+    def test_a_syntax_error_ends_a_file_at_once_under_stop_at_first_error(self):
+        # Under `--stop-at-first-error` the parser's error decides the file, and the command the parser recovered over
+        # is not elaborated, as it is without the flag (B616): there its errors are suppressed, as `lean` suppresses
+        # them, and a slow one ran on to the deadline, which was reported in place of the parser's error (B625).
+        (self.dir / "stop.lean").write_text("theorem t : True := by\n  sleep 12000\n  exact (rfl\n\n"
+                                            "theorem u : 2 = 3 := rfl\n")
+        done = leaner("check", "stop.lean", "--json", "--stop-at-first-error", "--timeout", "5", cwd=self.dir)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        verdict = json.loads(done.stdout)
+        self.assertEqual((verdict["ok"], [error.split("\n")[0] for error in verdict["errors"]]),
+                         (False, ["3:12: unexpected token 'theorem'; expected ')', ',' or ':'",
+                                  "syntax error: parser recovered over missing input"]))
+
+    def test_the_end_of_a_file_is_where_lean_puts_it(self):
+        # `lean` puts an error at the end of a file's input at the file's end: 2:0 after a last line that ends with a
+        # newline, as for Lean's own test elab_fail/eoi.lean, and at the last line's end without one. `leaner check`
+        # read a file with a newline after it, as it reads a candidate, and put the error a line past (B620).
+        expected = "unexpected end of input; expected ':=', 'where' or '|'"
+        (self.dir / "newline.lean").write_text("def foo : Nat\n")
+        (self.dir / "bare.lean").write_text("def foo : Nat")
+        done = leaner("check", "newline.lean", "bare.lean", "--json", cwd=self.dir)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        verdicts = {v["id"]: v for v in map(json.loads, done.stdout.splitlines())}
+        for name, place in (("newline.lean", "2:0"), ("bare.lean", "1:13")):
+            with self.subTest(name=name):
+                self.assertEqual((verdicts[name]["ok"], verdicts[name]["errors"]), (False, [f"{place}: {expected}"]))
+
+    def test_a_list_that_cannot_be_read_leaves_the_other_inputs_checked(self):
+        # A proof list that does not exist, or has a line that is not a JSON object, is an error (exit 2), and its
+        # proofs are not checked; the other files and lists still are, as docs/cli.md says. One such list ended the
+        # run before it checked anything, with no summary (B591).
+        (self.dir / "good.jsonl").write_text(json.dumps(
+            dict(id="good", target="t", statement="True", cmd="theorem t : True := trivial")) + "\n")
+        (self.dir / "broken.jsonl").write_text('{"id": "a", "cmd": "theorem a : True := trivial"}\nnot json\n')
+        done = leaner("check", "good.jsonl", "broken.jsonl", "missing.jsonl", "--imports", "Init", cwd=self.dir)
+        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+        self.assertIn("broken.jsonl:2: not a JSON object", done.stderr)
+        self.assertIn("missing.jsonl", done.stderr)
+        self.assertTrue(done.stdout.splitlines()[-1].startswith("1 of 3 correct, 2 not checked ("),
+                        done.stdout + done.stderr)
+
+    def test_a_list_that_cannot_be_read_is_named_in_its_error(self):
+        # Reading a directory fails with an error that names no file ("inappropriate type"), so the report did not
+        # say which input it was about (B597).
+        (self.dir / "dir.jsonl").mkdir()
+        done = leaner("check", "dir.jsonl", "--imports", "Init", cwd=self.dir)
+        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+        self.assertIn("leaner check: dir.jsonl: ", done.stderr)
+
+    def test_a_file_or_folder_that_cannot_be_read_leaves_the_other_inputs_checked(self):
+        # A .lean file that cannot be read (no permission, or a link to nothing in a folder) and a folder that cannot
+        # be listed are wrong proofs, as a file that does not exist is, and the other inputs are still checked: either
+        # ended the whole run with its error, nothing checked (B598).
+        if os.geteuid() == 0:
+            self.skipTest("root reads what permissions forbid")
+        locked = self.dir / "locked.lean"
+        locked.write_text("theorem locked : True := trivial\n")
+        shut = self.dir / "shut"
+        shut.mkdir()
+        (shut / "inner.lean").write_text("theorem inner : True := trivial\n")
+        folder = self.dir / "folder"
+        folder.mkdir()
+        (folder / "fine.lean").write_text("theorem fine : True := trivial\n")
+        (folder / "gone.lean").symlink_to(self.dir / "nowhere.lean")
+        locked.chmod(0)
+        shut.chmod(0)
+        try:
+            done = leaner("check", "good.lean", "locked.lean", "shut", "folder", cwd=self.dir)
+        finally:
+            locked.chmod(0o644)
+            shut.chmod(0o755)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        lines = done.stdout.splitlines()
+        for name in ("locked.lean", "shut", "folder/gone.lean"):
+            self.assertTrue(any(line.startswith(f"✗ {name}: ") for line in lines), done.stdout + done.stderr)
+        self.assertTrue(lines[-1].startswith("2 of 5 correct, 3 wrong ("), done.stdout + done.stderr)
 
     def test_a_proof_whose_error_mentions_imports_is_judged_as_a_proof(self):
         # Only imports that did not load are a setup error. A proof whose own error reads "failed to import"
@@ -233,7 +556,9 @@ class LeanerCheck(unittest.TestCase):
         (self.dir / "deadline.jsonl").write_text(
             '{"id":"p1","target":"t","statement":"1 = 1","cmd":"theorem t : 1 = 1 := rfl","deadline_ms":%s}\n' % big)
         refused = leaner("check", "deadline.jsonl", "--imports", "Init", cwd=self.dir)
-        self.assertEqual((refused.returncode, refused.stdout), (2, ""), refused.stdout + refused.stderr)
+        self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+        # Its proof is counted as not checked (B591).
+        self.assertTrue(refused.stdout.startswith("0 of 1 correct, 1 not checked ("), refused.stdout + refused.stderr)
         self.assertIn("deadline.jsonl:1:", refused.stderr)
 
     def test_a_proof_lists_op_and_alternatives_are_left_out_of_the_check(self):
@@ -258,6 +583,139 @@ class LeanerCheck(unittest.TestCase):
         done = leaner("check", "linked", "--json", cwd=self.dir, timeout=60)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertEqual([json.loads(line)["id"] for line in done.stdout.splitlines()], ["linked/a.lean"])
+
+    def test_a_file_is_named_and_checked_once_however_it_is_given(self):
+        # A folder given with a `/` at its end, as `leaner check Solutions/`, named its files `Solutions//a.lean`, and
+        # `./` named them `/a.lean`; a file or list given twice, or a file given and in a folder given, was checked and
+        # reported once for each time, under one name (B609).
+        folder = self.dir / "named"
+        folder.mkdir()
+        (folder / "a.lean").write_text("theorem t : 1 = 1 := rfl\n")
+        (folder / "l.jsonl").write_text(json.dumps(dict(id="p", target="t", statement="1 = 1",
+                                                         cmd="theorem t : 1 = 1 := rfl")) + "\n")
+        for cwd, args, ids in ((folder, ["./"], ["a.lean"]),
+                               (self.dir, ["named/"], ["named/a.lean"]),
+                               (self.dir, [".//named//"], ["named/a.lean"]),
+                               (self.dir, ["named/a.lean", "named/a.lean"], ["named/a.lean"]),
+                               (self.dir, ["named", "./named/a.lean"], ["named/a.lean"]),
+                               (folder, ["l.jsonl", "./l.jsonl"], ["p"])):
+            with self.subTest(args=args):
+                done = leaner("check", *args, "--json", "--imports", "Init", cwd=cwd, timeout=60)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertEqual([json.loads(line)["id"] for line in done.stdout.splitlines()], ids)
+
+    def test_a_signal_or_a_kill_that_ends_leaner_check_ends_its_pools(self):
+        # `leaner check` runs each group's pool as a child with pipes. Ended by SIGTERM or SIGKILL, as a program ends a
+        # check it started, `leaner` left the pool and its workers running until their next verdict, whose write to the
+        # gone `leaner` failed: for a proof that never looks up, until `--timeout` ended it, a minute by default (B611).
+        if shutil.which("pgrep") is None:
+            self.skipTest("needs pgrep")
+
+        def default_signals():
+            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                signal.signal(sig, signal.SIG_DFL)
+
+        def descendants(pid):
+            found, parents = [], [pid]
+            while parents:
+                parents = [int(child) for parent in parents
+                           for child in subprocess.run(["pgrep", "-P", str(parent)], text=True,
+                                                       capture_output=True).stdout.split()]
+                found += parents
+            return found
+
+        def running(pids):
+            # A zombie has ended; one whose parent is gone stays so where nothing reaps it, as in some containers.
+            if not pids:
+                return []
+            listed = subprocess.run(["ps", "-o", "pid=,stat=", "-p", ",".join(map(str, pids))], text=True,
+                                    capture_output=True)
+            return [int(row.split()[0]) for row in listed.stdout.splitlines()
+                    if len(row.split()) == 2 and not row.split()[1].startswith("Z")]
+
+        # A proof that never ends and never looks up: only its worker's end ends it.
+        stuck = ("import Lean\n\ntheorem t : True := by\n  run_tac do\n    let mut i := 0\n    while true do\n"
+                 "      i := i + 1\n  trivial\n")
+        (self.dir / "stuck").mkdir()
+        for name in ("one.lean", "two.lean"):
+            (self.dir / "stuck" / name).write_text(stuck)
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            with self.subTest(signal=sig.name), tempfile.TemporaryDirectory(prefix="leaner-tmp-") as tmp:
+                # The pool makes its own directory there, and removes it as it ends.
+                proc = subprocess.Popen([str(LEANER), "check", "stuck", "--jobs", "2"], cwd=self.dir,
+                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                                        env=dict(ENV, TMPDIR=tmp), preexec_fn=default_signals)
+                under = []
+                try:
+                    # The pool and its two workers, once they run, and a moment for the workers to reach the proofs.
+                    deadline = time.monotonic() + 60
+                    while len(descendants(proc.pid)) < 3 and time.monotonic() < deadline:
+                        time.sleep(0.1)
+                    time.sleep(3)
+                    under = descendants(proc.pid)
+                    self.assertGreaterEqual(len(under), 3, "the pool and its workers did not start")
+                    proc.send_signal(sig)
+                    proc.wait(timeout=30)
+                    deadline = time.monotonic() + 20
+                    while running(under) and time.monotonic() < deadline:
+                        time.sleep(0.1)
+                    self.assertEqual(running(under), [], f"still running after {sig.name} ended leaner check")
+                    self.assertEqual(os.listdir(tmp), [])
+                finally:
+                    for pid in running(under):
+                        try:
+                            os.kill(pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+                    proc.stdout.close()
+
+    def test_pools_that_can_run_side_by_side_do_not_pin_their_workers(self):
+        # On Linux a pool pins its worker i to the i-th CPU of one order, the same for every pool, and `leaner check`
+        # runs the pools of files with other imports side by side: their workers were pinned to the same CPUs, two to a
+        # CPU while others stood idle (B612). A pool that another can run beside is given `--no-pin`, which shows in its
+        # arguments on any system.
+        if shutil.which("pgrep") is None:
+            self.skipTest("needs pgrep")
+        slow = "theorem t : True := by\n  run_tac (IO.sleep 3000 : IO Unit)\n  trivial\n"
+        (self.dir / "pins" / "lean").mkdir(parents=True)
+        (self.dir / "pins" / "std").mkdir(parents=True)
+        for name in ("one.lean", "two.lean"):
+            (self.dir / "pins" / "lean" / name).write_text("import Lean\n\n" + slow)
+        (self.dir / "pins" / "std" / "three.lean").write_text("import Lean\nimport Std\n\n" + slow)
+
+        def pools(folder):
+            """The arguments of each pool that `leaner check FOLDER --jobs 8` runs, by pid."""
+            proc = subprocess.Popen([str(LEANER), "check", folder, "--jobs", "8"], cwd=self.dir,
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=ENV)
+            seen = {}
+            try:
+                while proc.poll() is None:
+                    for pid in subprocess.run(["pgrep", "-P", str(proc.pid)], text=True,
+                                              capture_output=True).stdout.split():
+                        if pid not in seen:
+                            args = subprocess.run(["ps", "-ww", "-o", "command=", "-p", pid], text=True,
+                                                  capture_output=True).stdout.split()
+                            if "--mode" in args and "pool" in args:
+                                seen[pid] = args
+                    time.sleep(0.1)
+                out, _ = proc.communicate(timeout=120)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+            self.assertEqual(proc.returncode, 0, out)
+            return list(seen.values())
+
+        side_by_side = pools("pins")
+        self.assertEqual(len(side_by_side), 2, side_by_side)
+        for args in side_by_side:
+            self.assertIn("--no-pin", args)
+        alone = pools("pins/lean")
+        self.assertEqual(len(alone), 1, alone)
+        self.assertNotIn("--no-pin", alone[0])
 
     def test_a_file_that_is_not_utf8_is_read_as_lean_reads_it(self):
         # `lean` reads bytes that are not UTF-8 as U+FFFD; here they stand in a comment, so the file is correct.
@@ -315,13 +773,18 @@ class LeanerCheck(unittest.TestCase):
         # `--deadline-ms` or the proof's own `deadline_ms` had been.
         slow = ("theorem t : True := by\n  run_tac (do for _ in [0:100] do IO.sleep 100; Lean.Core.checkSystem \"slow\""
                 " : Lean.Elab.Tactic.TacticM Unit)\n  trivial")
+        # A deadline written with a zero fraction, as Python's `json` writes a float, is the engine's deadline too, and
+        # was reported as `--deadline-ms`'s (B579).
         rows = [dict(id="flag", target="t", statement="True", cmd=slow),
-                dict(id="own", target="t", statement="True", cmd=slow, deadline_ms=300)]
+                dict(id="own", target="t", statement="True", cmd=slow, deadline_ms=300),
+                dict(id="float", target="t", statement="True", cmd=slow, deadline_ms=0.3 * 1000)]
         (self.dir / "slow.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
-        done = leaner("check", "slow.jsonl", "--imports", "Lean", "--deadline-ms", "500", "--jobs", "2", cwd=self.dir)
+        self.assertIn('"deadline_ms": 300.0', (self.dir / "slow.jsonl").read_text())
+        done = leaner("check", "slow.jsonl", "--imports", "Lean", "--deadline-ms", "500", "--jobs", "3", cwd=self.dir)
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
         self.assertIn("✗ flag: took longer than 500 ms", done.stdout)
         self.assertIn("✗ own: took longer than 300 ms", done.stdout)
+        self.assertIn("✗ float: took longer than 300 ms", done.stdout)
 
     def test_a_proof_is_named_by_its_own_id_a_number_too(self):
         # A number as `id` was replaced by the line number, which can be another proof's id: line 1's wrong proof
@@ -342,6 +805,25 @@ class LeanerCheck(unittest.TestCase):
         done = leaner("check", "missing.lean", "std.lean", cwd=self.dir)
         self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
         self.assertIn("cannot import NoSuchModule", done.stderr)
+        lines = done.stdout.splitlines()
+        self.assertTrue(any(line.startswith("✗ std.lean:2:") for line in lines), done.stdout)
+        self.assertTrue(lines[-1].startswith("0 of 2 correct, 1 wrong, 1 not checked ("), done.stdout)
+
+    def test_a_standard_error_with_no_reader_does_not_change_the_exit_status(self):
+        # `leaner check` wrote why proofs were not checked with Init's `IO.eprintln`, which throws where standard
+        # error has no reader: the run then ended with 1, which says a proof is wrong, in place of 2, and without its
+        # summary (B561). Here standard error is a pipe whose reading end is closed.
+        (self.dir / "missing.lean").write_text("import NoSuchModule\ntheorem m : 1 = 1 := rfl\n")
+        (self.dir / "std.lean").write_text("import Std\ntheorem s : 1 = 2 := rfl\n")
+        unread, err = os.pipe()
+        os.close(unread)
+        try:
+            done = subprocess.run([str(LEANER), "check", "missing.lean", "std.lean"], cwd=self.dir, env=ENV,
+                                  text=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err,
+                                  timeout=120)
+        finally:
+            os.close(err)
+        self.assertEqual(done.returncode, 2, done.stdout)
         lines = done.stdout.splitlines()
         self.assertTrue(any(line.startswith("✗ std.lean:2:") for line in lines), done.stdout)
         self.assertTrue(lines[-1].startswith("0 of 2 correct, 1 wrong, 1 not checked ("), done.stdout)
@@ -432,6 +914,21 @@ class LeanerCheck(unittest.TestCase):
         done = leaner("check", "--jobs", "1", "--spares", "1", "ends.lean", "good.lean", cwd=self.dir)
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
         self.assertTrue(done.stdout.splitlines()[-1].startswith("1 of 2 correct, 1 wrong ("), done.stdout)
+
+    def test_a_file_whose_code_ends_the_process_with_status_0_is_wrong(self):
+        # `lean` stops at the `#eval`, without checking the false theorem after it or the one before it in another
+        # thread, and exits with the status given: 0, as for a correct file. Leaner reports the file wrong, as a worker
+        # that died (docs/cli.md), from a command and from a tactic alike, and checks the files after it.
+        (self.dir / "exits.lean").write_text("#eval (IO.Process.exit 0 : IO Unit)\ntheorem bad : 1 = 2 := rfl\n")
+        (self.dir / "exits_tactic.lean").write_text(
+            "import Lean\ntheorem bad : 1 = 2 := by\n  run_tac (IO.Process.exit 0 : IO Unit)\n")
+        done = leaner("check", "--jobs", "1", "--json", "exits.lean", "exits_tactic.lean", "good.lean", cwd=self.dir)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        verdicts = {v["id"]: v for v in map(json.loads, done.stdout.splitlines())}
+        self.assertEqual({k: v["ok"] for k, v in verdicts.items()},
+                         {"exits.lean": False, "exits_tactic.lean": False, "good.lean": True}, done.stdout)
+        for name in ("exits.lean", "exits_tactic.lean"):
+            self.assertTrue(any("worker died" in e for e in verdicts[name]["errors"]), verdicts[name])
 
     def test_a_file_runs_its_tasks_alongside_it(self):
         # In `lean`, a task that a file starts runs on a thread of its own, alongside the code that started it.
@@ -933,6 +1430,231 @@ class LeanerCheck(unittest.TestCase):
         verdicts = {v["id"]: v["ok"] for v in map(json.loads, done.stdout.splitlines())}
         self.assertEqual(verdicts, {"a.lean": True, "b.lean": True}, done.stdout + done.stderr)
 
+    def test_a_file_starts_with_what_its_imports_left_in_a_librarys_mutexes(self):
+        # A library can keep a file's state in a mutex of its own (`Std.Mutex`, which holds it in a reference), as
+        # Mathlib's `linter.style.header` keeps whether the file is imported in its library's root. A worker checks
+        # one file after another, and such a mutex kept what the file before had put there: `b.lean`, whose tactic
+        # needs a flag that only `a.lean` sets, was correct after it (B479), where `lean` rejects it.
+        lib = ("import Lean\nopen Lean Elab Command Tactic\n\n"
+               "initialize flag : Std.Mutex Bool ← Std.Mutex.new false\n\n"
+               "elab \"set_flag\" : command => flag.atomically (set true)\n\n"
+               "elab \"flagged\" : tactic => do\n"
+               "  unless ← flag.atomically get do throwError \"the flag is not set\"\n"
+               "  evalTactic (← `(tactic| trivial))\n")
+        (self.dir / "Flag.lean").write_text(lib)
+        comp = subprocess.run([str(LEAN), "-o", "Flag.olean", "Flag.lean"], cwd=self.dir, capture_output=True,
+                              text=True, env=ENV)
+        self.assertEqual(comp.returncode, 0, comp.stdout + comp.stderr)
+        env = dict(ENV, LEAN_PATH=str(self.dir))
+        files = {"a.lean": ("import Flag\n\nset_flag\n\ntheorem a : True := by flagged\n", True),
+                 "b.lean": ("import Flag\n\ntheorem b : True := by flagged\n", False)}
+        for name, (text, ok) in files.items():
+            (self.dir / name).write_text(text)
+            done = subprocess.run([str(LEAN), name], cwd=self.dir, capture_output=True, text=True, env=env)
+            self.assertEqual(done.returncode == 0, ok, (name, done.stdout + done.stderr))
+        done = subprocess.run([str(LEANER), "check", "--json", "--jobs", "1", *files], cwd=self.dir,
+                              capture_output=True, text=True, env=env, timeout=120)
+        verdicts = {v["id"]: v["ok"] for v in map(json.loads, done.stdout.splitlines())}
+        self.assertEqual(verdicts, {"a.lean": True, "b.lean": False}, done.stdout + done.stderr)
+
+    def test_a_file_starts_with_what_its_imports_left_in_a_librarys_recursive_and_shared_mutexes(self):
+        # A library's recursive and shared mutexes (`Std.RecursiveMutex`, `Std.SharedMutex`) hold their state in a
+        # reference too, as `Std.Mutex` does, but were not among the state put back before each file (B479): `b.lean`
+        # and `c.lean`, whose tactics need a flag that only `a.lean` sets, were correct after it (B486), where `lean`
+        # rejects them.
+        lib = ("import Lean\nopen Lean Elab Command Tactic\n\n"
+               "initialize rflag : Std.RecursiveMutex Bool ← Std.RecursiveMutex.new false\n"
+               "initialize sflag : Std.SharedMutex Bool ← Std.SharedMutex.new false\n\n"
+               "elab \"set_flags\" : command => do\n"
+               "  rflag.atomically (set true)\n"
+               "  sflag.atomically (set true)\n\n"
+               "elab \"rflagged\" : tactic => do\n"
+               "  unless ← rflag.atomically get do throwError \"the recursive mutex's flag is not set\"\n"
+               "  evalTactic (← `(tactic| trivial))\n\n"
+               "elab \"sflagged\" : tactic => do\n"
+               "  unless ← sflag.atomically get do throwError \"the shared mutex's flag is not set\"\n"
+               "  evalTactic (← `(tactic| trivial))\n")
+        (self.dir / "Flags.lean").write_text(lib)
+        comp = subprocess.run([str(LEAN), "-o", "Flags.olean", "Flags.lean"], cwd=self.dir, capture_output=True,
+                              text=True, env=ENV)
+        self.assertEqual(comp.returncode, 0, comp.stdout + comp.stderr)
+        env = dict(ENV, LEAN_PATH=str(self.dir))
+        files = {"a.lean": ("import Flags\n\nset_flags\n\ntheorem a : True := by rflagged\n\n"
+                            "theorem a' : True := by sflagged\n", True),
+                 "b.lean": ("import Flags\n\ntheorem b : True := by rflagged\n", False),
+                 "c.lean": ("import Flags\n\ntheorem c : True := by sflagged\n", False)}
+        for name, (text, ok) in files.items():
+            (self.dir / name).write_text(text)
+            done = subprocess.run([str(LEAN), name], cwd=self.dir, capture_output=True, text=True, env=env)
+            self.assertEqual(done.returncode == 0, ok, (name, done.stdout + done.stderr))
+        done = subprocess.run([str(LEANER), "check", "--json", "--jobs", "1", *files], cwd=self.dir,
+                              capture_output=True, text=True, env=env, timeout=120)
+        verdicts = {v["id"]: v["ok"] for v in map(json.loads, done.stdout.splitlines())}
+        self.assertEqual(verdicts, {"a.lean": True, "b.lean": False, "c.lean": False}, done.stdout + done.stderr)
+
+    def test_a_file_starts_with_what_its_imports_left_in_references_named_through_an_abbrev(self):
+        # A library can name the type of its reference or its mutex through an `abbrev` (`abbrev FlagRef := IO.Ref
+        # Bool`), which the scan of its `initialize` declarations read only by the type's head: `b.lean` and `c.lean`,
+        # whose tactics need a flag that only `a.lean` sets, were correct after it (B487), where `lean` rejects them.
+        lib = ("import Lean\nopen Lean Elab Command Tactic\n\n"
+               "abbrev FlagRef := IO.Ref Bool\n"
+               "abbrev FlagMutex := Std.Mutex Bool\n\n"
+               "initialize rflag : FlagRef ← IO.mkRef false\n"
+               "initialize mflag : FlagMutex ← Std.Mutex.new false\n\n"
+               "elab \"set_flags\" : command => do\n"
+               "  (rflag : IO.Ref Bool).set true\n"
+               "  (mflag : Std.Mutex Bool).atomically (set true)\n\n"
+               "elab \"rflagged\" : tactic => do\n"
+               "  unless ← (rflag : IO.Ref Bool).get do throwError \"the reference's flag is not set\"\n"
+               "  evalTactic (← `(tactic| trivial))\n\n"
+               "elab \"mflagged\" : tactic => do\n"
+               "  unless ← (mflag : Std.Mutex Bool).atomically get do throwError \"the mutex's flag is not set\"\n"
+               "  evalTactic (← `(tactic| trivial))\n")
+        (self.dir / "Flags.lean").write_text(lib)
+        comp = subprocess.run([str(LEAN), "-o", "Flags.olean", "Flags.lean"], cwd=self.dir, capture_output=True,
+                              text=True, env=ENV)
+        self.assertEqual(comp.returncode, 0, comp.stdout + comp.stderr)
+        env = dict(ENV, LEAN_PATH=str(self.dir))
+        files = {"a.lean": ("import Flags\n\nset_flags\n\ntheorem a : True := by rflagged\n\n"
+                            "theorem a' : True := by mflagged\n", True),
+                 "b.lean": ("import Flags\n\ntheorem b : True := by rflagged\n", False),
+                 "c.lean": ("import Flags\n\ntheorem c : True := by mflagged\n", False)}
+        for name, (text, ok) in files.items():
+            (self.dir / name).write_text(text)
+            done = subprocess.run([str(LEAN), name], cwd=self.dir, capture_output=True, text=True, env=env)
+            self.assertEqual(done.returncode == 0, ok, (name, done.stdout + done.stderr))
+        done = subprocess.run([str(LEANER), "check", "--json", "--jobs", "1", *files], cwd=self.dir,
+                              capture_output=True, text=True, env=env, timeout=120)
+        verdicts = {v["id"]: v["ok"] for v in map(json.loads, done.stdout.splitlines())}
+        self.assertEqual(verdicts, {"a.lean": True, "b.lean": False, "c.lean": False}, done.stdout + done.stderr)
+
+    def test_a_file_starts_with_what_its_imports_left_in_a_librarys_extension_reference(self):
+        # A library can keep a file's state in a reference that is the state of an environment extension it registers
+        # (`registerEnvExtension (IO.mkRef ...)`), as Mathlib's `rw??` keeps its index of imported lemmas: every
+        # environment made from the imported one holds that same reference. A worker checks one file after another,
+        # and the reference kept what the file before had put there: `b.lean`, whose tactic needs a flag that only
+        # `a.lean` sets, was correct after it (B502), where `lean` rejects it.
+        lib = ("import Lean\nopen Lean Elab Command Tactic\n\n"
+               "initialize defaultFlag : IO.Ref Bool ← IO.mkRef false\n"
+               "instance : Inhabited (IO.Ref Bool) := ⟨defaultFlag⟩\n\n"
+               "initialize flagExt : EnvExtension (IO.Ref Bool) ← registerEnvExtension (IO.mkRef false)\n\n"
+               "elab \"set_flag\" : command => do (flagExt.getState (← getEnv)).set true\n\n"
+               "elab \"flagged\" : tactic => do\n"
+               "  unless ← (flagExt.getState (← getEnv)).get do throwError \"the flag is not set\"\n"
+               "  evalTactic (← `(tactic| trivial))\n")
+        (self.dir / "ExtFlag.lean").write_text(lib)
+        comp = subprocess.run([str(LEAN), "-o", "ExtFlag.olean", "ExtFlag.lean"], cwd=self.dir, capture_output=True,
+                              text=True, env=ENV)
+        self.assertEqual(comp.returncode, 0, comp.stdout + comp.stderr)
+        env = dict(ENV, LEAN_PATH=str(self.dir))
+        files = {"a.lean": ("import ExtFlag\n\nset_flag\n\ntheorem a : True := by flagged\n", True),
+                 "b.lean": ("import ExtFlag\n\ntheorem b : True := by flagged\n", False)}
+        for name, (text, ok) in files.items():
+            (self.dir / name).write_text(text)
+            done = subprocess.run([str(LEAN), name], cwd=self.dir, capture_output=True, text=True, env=env)
+            self.assertEqual(done.returncode == 0, ok, (name, done.stdout + done.stderr))
+        done = subprocess.run([str(LEANER), "check", "--json", "--jobs", "1", *files], cwd=self.dir,
+                              capture_output=True, text=True, env=env, timeout=120)
+        verdicts = {v["id"]: v["ok"] for v in map(json.loads, done.stdout.splitlines())}
+        self.assertEqual(verdicts, {"a.lean": True, "b.lean": False}, done.stdout + done.stderr)
+
+    def test_a_file_starts_with_leans_references_as_the_imports_left_them(self):
+        # A file's code can write Lean's own public references directly (`#eval`), and the elaboration of every later
+        # file reads them. A worker checks one file after another, and the next file began with what the one before had
+        # left there (B504): `b.lean`'s `native_decide` failed after `a.lean` replaced the compiler, and `d.lean`'s
+        # false statement was correct after `c.lean` set the tactic block hook to one that closes each goal with a new
+        # axiom, where `lean` accepts `b.lean` and rejects `d.lean`.
+        files = {
+            "a.lean": ("import Lean\n\n#eval show IO Unit from Lean.compileDeclsRef.set fun _ _ => pure ()\n", True),
+            "b.lean": ("import Lean\n\ntheorem t : 2 + 2 = 4 := by native_decide\n", True),
+            "c.lean": ("import Lean\n\n#eval show IO Unit from Lean.Elab.Term.tacticBlockHookRef.set (some {\n"
+                       "  run := fun goal _ _ _ _ => do\n"
+                       "    let type ← Lean.instantiateMVars (← goal.getType)\n"
+                       "    let name := ((← Lean.Elab.Term.getDeclName?).getD `hook) ++ `hookAxiom\n"
+                       "    Lean.addDecl (.axiomDecl { name := name, levelParams := [], type := type, isUnsafe := false })\n"
+                       "    goal.assign (Lean.mkConst name) })\n", True),
+            "d.lean": ("import Lean\n\ntheorem t : 2 + 2 = 5 := by decide\n", False),
+        }
+        for name, (text, ok) in files.items():
+            (self.dir / name).write_text(text)
+            done = subprocess.run([str(LEAN), name], cwd=self.dir, capture_output=True, text=True, env=ENV)
+            self.assertEqual(done.returncode == 0, ok, (name, done.stdout + done.stderr))
+        # One worker for each pair, so that what the first pair leaves cannot hide what the second shows.
+        for pair in (["a.lean", "b.lean"], ["c.lean", "d.lean"]):
+            with self.subTest(pair=pair):
+                done = leaner("check", "--json", "--jobs", "1", *pair, cwd=self.dir)
+                verdicts = {v["id"]: v["ok"] for v in map(json.loads, done.stdout.splitlines())}
+                self.assertEqual(verdicts, {name: files[name][1] for name in pair}, done.stdout + done.stderr)
+
+    def test_a_file_starts_with_the_registries_of_docstrings_as_the_imports_left_them(self):
+        # Lean's registries of the code blocks, directives, commands and suggestions of docstrings, of builtin
+        # docstrings and of Markdown renderers take additions outside initialization too, and a worker's next file began
+        # with what the one before had added (B512): `uses.lean`, whose docstring names a code block that no import
+        # registers, was correct after `registers.lean` registered it, where `lean` rejects it, and `observes.lean`
+        # found all eight additions.
+        registers = ("import Lean\nopen Lean Doc\n\n#eval show IO Unit from do\n"
+                     "  addBuiltinDocCodeBlock `leanerB512 `leanerB512 fun _ => pure (.para #[])\n"
+                     "  addBuiltinDocDirective `leanerB512 `leanerB512 fun _ => pure (.para #[])\n"
+                     "  addBuiltinDocCommand `leanerB512 `leanerB512 (pure (.para #[]))\n"
+                     "  addBuiltinCodeSuggestion `leanerB512 fun _ => pure #[]\n"
+                     "  addBuiltinCodeBlockSuggestion `leanerB512 fun _ => pure #[]\n"
+                     "  addBuiltinDocString `leanerB512 \"added\"\n"
+                     "  addBuiltinInlineMdRenderer `leanerB512 fun _ _ _ => pure #[]\n"
+                     "  addBuiltinBlockMdRenderer `leanerB512 fun _ _ _ _ => pure #[]\n\n"
+                     "theorem registers : True := trivial\n")
+        observes = ("import Lean\nopen Lean Doc\n\nunsafe def added : CoreM (List String) := do\n"
+                    "  let md := mkPrivateNameCore `Lean.DocString.Markdown\n"
+                    "  let inline ← evalConst (IO.Ref (NameMap Unit)) (md `Lean.Doc.builtinInlineMdRenderers)\n"
+                    "  let block ← evalConst (IO.Ref (NameMap Unit)) (md `Lean.Doc.builtinBlockMdRenderers)\n"
+                    "  let found := [(\"code block\", (← builtinDocCodeBlocks.get).contains `leanerB512),\n"
+                    "    (\"directive\", (← builtinDocDirectives.get).contains `leanerB512),\n"
+                    "    (\"command\", (← builtinDocCommands.get).contains `leanerB512),\n"
+                    "    (\"code suggestion\", (← builtinCodeSuggestions.get).any (·.1 == `leanerB512)),\n"
+                    "    (\"code block suggestion\", (← builtinCodeBlockSuggestions.get).any (·.1 == `leanerB512)),\n"
+                    "    (\"docstring\", (← findDocString? (← getEnv) `leanerB512).isSome),\n"
+                    "    (\"inline renderer\", (← inline.get).contains `leanerB512),\n"
+                    "    (\"block renderer\", (← block.get).contains `leanerB512)]\n"
+                    "  return found.filterMap fun (what, here) => if here then some what else none\n\n"
+                    "#eval show CoreM Unit from do\n  let found ← unsafe added\n"
+                    "  unless found.isEmpty do throwError \"added by an earlier file: {found}\"\n\n"
+                    "theorem observes : True := trivial\n")
+        uses = ("import Lean\nset_option doc.verso true\n\n/--\nSome text.\n\n```leanerB512\nanything\n```\n-/\n"
+                "theorem uses : True := trivial\n")
+        files = {"registers.lean": (registers, True), "uses.lean": (uses, False), "observes.lean": (observes, True)}
+        for name, (text, ok) in files.items():
+            (self.dir / name).write_text(text)
+            done = subprocess.run([str(LEAN), name], cwd=self.dir, capture_output=True, text=True, env=ENV)
+            self.assertEqual(done.returncode == 0, ok, (name, done.stdout + done.stderr))
+        for second in ("uses.lean", "observes.lean"):
+            with self.subTest(second=second):
+                done = leaner("check", "--json", "--jobs", "1", "registers.lean", second, cwd=self.dir)
+                verdicts = {v["id"]: v["ok"] for v in map(json.loads, done.stdout.splitlines())}
+                self.assertEqual(verdicts, {"registers.lean": True, second: files[second][1]},
+                                 done.stdout + done.stderr)
+
+    def test_a_file_that_declares_an_axiom_of_its_own_says_so(self):
+        # README tells a program that reads `leaner check --json` to refuse a proof that declares an axiom of its own
+        # and uses it, which `declared_axiom` reports, as `lean` accepts it. A whole file's verdict never set it: a file
+        # that declares `axiom ax : False` and proves `1 = 2` with it was correct with `declared_axiom` false (B505), and
+        # so was one whose metaprogram adds an axiom while a proof is elaborated, in a theorem or in an `example`.
+        by_axiom = ("import Lean\nopen Lean Elab Tactic\n\nelab \"by_axiom\" : tactic => do\n"
+                    "  let goal ← getMainGoal\n  let type ← instantiateMVars (← goal.getType)\n"
+                    "  let name := ((← Term.getDeclName?).getD `anonymous) ++ `byAxiom\n"
+                    "  addDecl (.axiomDecl { name := name, levelParams := [], type := type, isUnsafe := false })\n"
+                    "  goal.assign (mkConst name)\n\n")
+        files = {"declares.lean": ("axiom ax : False\n\ntheorem t : 1 = 2 := ax.elim\n", True),
+                 "adds.lean": (by_axiom + "theorem t : 2 + 2 = 5 := by by_axiom\n", True),
+                 "example_adds.lean": (by_axiom + "example : 2 + 2 = 5 := by by_axiom\n", True),
+                 "plain.lean": ("theorem t : 2 + 2 = 4 := by decide\n", False)}
+        for name, (text, _) in files.items():
+            (self.dir / name).write_text(text)
+            done = subprocess.run([str(LEAN), name], cwd=self.dir, capture_output=True, text=True, env=ENV)
+            self.assertEqual(done.returncode, 0, (name, done.stdout + done.stderr))
+        done = leaner("check", "--json", *files, cwd=self.dir)
+        verdicts = {v["id"]: (v["ok"], v["declared_axiom"]) for v in map(json.loads, done.stdout.splitlines())}
+        self.assertEqual(verdicts, {name: (True, declares) for name, (_, declares) in files.items()},
+                         done.stdout + done.stderr)
+
     def test_a_file_that_turns_off_leans_snapshot_option_is_checked_as_lean_checks_it(self):
         # The checker elaborated a whole file as `lean` does (linters on a copy of the command's state, a theorem's
         # messages kept in its task) only in options with `internal.cmdlineSnapshots` on, which it sets for a file as
@@ -1285,11 +2007,88 @@ class LeanerCommands(unittest.TestCase):
         self.assertTrue(leaner("version").stdout.startswith("Leaner "))
         self.assertIn("leaner check FILE...", leaner("help").stdout)
 
+    def test_help_after_a_command_prints_the_usage(self):
+        # `leaner check --help` was refused as an unknown option, with exit status 2, a usage error's (B703).
+        for args in (("check", "--help"), ("check", "-h"), ("check", "--jobs", "2", "--help"), ("serve", "--help"),
+                     ("tactics", "-h"), ("snapshot", "--help"), ("doctor", "--help"), ("version", "-h")):
+            done = leaner(*args)
+            self.assertEqual(done.returncode, 0, (args, done.stderr))
+            self.assertIn("leaner check FILE...", done.stdout, args)
+            self.assertEqual(done.stderr, "", args)
+
     def test_serve_answers_a_request(self):
         request = dict(id="a", target="t", statement="1 + 1 = 2", cmd="theorem t : 1 + 1 = 2 := rfl")
         done = leaner("serve", "--imports", "Lean", "--jobs", "1", stdin=json.dumps(request) + "\n")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertTrue(json.loads(done.stdout)["ok"], done.stdout)
+
+    def test_a_signal_or_a_kill_that_ends_leaner_ends_its_engine(self):
+        # `leaner serve` and `leaner tactics` ran the engine as a child and waited for it, so that SIGTERM or SIGKILL,
+        # as a program ends a server it started, ended `leaner` alone: the engine, with its workers, went on answering
+        # on the same input and output for as long as the program kept them open (B606).
+        if shutil.which("pgrep") is None:
+            self.skipTest("needs pgrep")
+
+        def default_signals():
+            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                signal.signal(sig, signal.SIG_DFL)
+
+        def descendants(pid):
+            found, parents = [], [pid]
+            while parents:
+                parents = [int(child) for parent in parents
+                           for child in subprocess.run(["pgrep", "-P", str(parent)], text=True,
+                                                       capture_output=True).stdout.split()]
+                found += parents
+            return found
+
+        def running(pids):
+            # A zombie has ended; one whose parent is gone stays so where nothing reaps it, as in some containers.
+            if not pids:
+                return []
+            listed = subprocess.run(["ps", "-o", "pid=,stat=", "-p", ",".join(map(str, pids))], text=True,
+                                    capture_output=True)
+            return [int(row.split()[0]) for row in listed.stdout.splitlines()
+                    if len(row.split()) == 2 and not row.split()[1].startswith("Z")]
+
+        serve = (("serve", "--imports", "Init", "--jobs", "1"),
+                 dict(id="a", target="t", statement="1 + 1 = 2", cmd="theorem t : 1 + 1 = 2 := rfl"))
+        tactics = (("tactics", "--imports", "Init"), dict(id="a", op="stats"))
+        for args, request in (serve, tactics):
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                with self.subTest(command=args[0], signal=sig.name), \
+                        tempfile.TemporaryDirectory(prefix="leaner-tmp-") as tmp:
+                    # The engine makes its own directory there; nothing removes it after SIGKILL.
+                    proc = subprocess.Popen([str(LEANER), *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                            stderr=subprocess.DEVNULL, text=True, env=dict(ENV, TMPDIR=tmp),
+                                            preexec_fn=default_signals)
+                    under = []
+                    try:
+                        proc.stdin.write(json.dumps(request) + "\n")
+                        proc.stdin.flush()
+                        self.assertEqual(json.loads(proc.stdout.readline())["id"], "a")
+                        under = descendants(proc.pid)
+                        proc.send_signal(sig)
+                        proc.wait(timeout=30)
+                        # The pipes stay open at this end, as they do in a program that goes on.
+                        deadline = time.monotonic() + 30
+                        while running(under) and time.monotonic() < deadline:
+                            time.sleep(0.1)
+                        self.assertEqual(running(under), [], f"still running after {sig.name} ended leaner")
+                        if sig == signal.SIGTERM:
+                            # The engine itself took the signal, and removed its directory as it ended (B601).
+                            self.assertEqual(os.listdir(tmp), [])
+                    finally:
+                        for pid in running(under):
+                            try:
+                                os.kill(pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                        if proc.poll() is None:
+                            proc.kill()
+                            proc.wait()
+                        proc.stdin.close()
+                        proc.stdout.close()
 
     def test_build_runs_lake_and_check_imports_the_project_from_a_subfolder(self):
         with tempfile.TemporaryDirectory(prefix="leaner-build-") as project:
@@ -1301,6 +2100,35 @@ class LeanerCommands(unittest.TestCase):
             Path(project, "Exercises", "Use.lean").write_text("import Demo\n\nexample : 1 = 1 := demo\n")
             done = leaner("check", "Use.lean", cwd=Path(project, "Exercises"))
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+
+    def test_a_run_asks_lake_for_the_search_path_once(self):
+        # In a Lake project without LEAN_PATH, the search path is `lake env`'s. Each group of files with other imports
+        # asked for it again, so three import sets ran `lake env` three times, and a project whose configuration Lake
+        # cannot read had its error printed three times (S119).
+        with tempfile.TemporaryDirectory(prefix="leaner-lake-env-") as project:
+            Path(project, "lakefile.toml").write_text('name = "demo"\n[[lean_lib\n')
+            for name, header, statement in (("A", "import Lean.Data.Json\n\n", "1 = 1"),
+                                            ("B", "import Std.Data.HashMap\n\n", "2 = 2"), ("C", "", "3 = 3")):
+                Path(project, name + ".lean").write_text(f"{header}theorem t{name} : {statement} := rfl\n")
+            done = leaner("check", "A.lean", "B.lean", "C.lean", cwd=project, timeout=300)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertIn("3 of 3 correct", done.stdout)
+            self.assertEqual(done.stderr.count("`lake env` failed"), 1, done.stderr)
+
+    def test_a_search_path_that_cannot_be_found_leaves_the_files_checked(self):
+        # Without LEAN_PATH the search path is looked for from the working folder. An error there, as in a folder that
+        # was removed, left the proofs not checked when each group asked for the path. Asked for once per run (S119),
+        # it must not end the run with exit 1, a wrong proof's status, and no summary: it is said, and Lean's own
+        # search path is used, as when `lake env` fails (B626).
+        with tempfile.TemporaryDirectory(prefix="leaner-gone-") as work:
+            Path(work, "A.lean").write_text("theorem tA : 1 = 1 := rfl\n")
+            Path(work, "gone").mkdir()
+            done = subprocess.run(["/bin/sh", "-c", 'cd "$1" && rmdir "$1" && exec "$2" check "$3"', "sh",
+                                   str(Path(work, "gone")), str(LEANER), str(Path(work, "A.lean"))],
+                                  text=True, capture_output=True, env=ENV, timeout=120)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertIn("1 of 1 correct", done.stdout)
+            self.assertIn("leaner: the search path could not be found", done.stderr)
 
     def test_a_malformed_proof_list_is_a_usage_error(self):
         with tempfile.TemporaryDirectory(prefix="leaner-list-") as work:
@@ -1400,6 +2228,48 @@ class LeanerCommands(unittest.TestCase):
         done = leaner("version", "extra")
         self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
         self.assertIn("leaner version: unexpected argument `extra`", done.stderr)
+
+    def test_commands_refuse_options_they_do_not_take(self):
+        # Every command read every option and used those it takes: `leaner tactics --deadline-ms 500` ran each step
+        # up to `--timeout`, `leaner tactics --jobs 8` one step at a time, `leaner serve --isolate-tactics` as without
+        # it, all without a word (B576).
+        with tempfile.TemporaryDirectory(prefix="leaner-options-") as work:
+            Path(work, "good.lean").write_text("theorem two : 2 + 2 = 4 := by decide\n")
+            for args, flag, takers in ((("tactics", "--deadline-ms", "500"), "--deadline-ms", "check and serve"),
+                                       (("tactics", "--jobs", "8"), "--jobs", "check and serve"),
+                                       (("serve", "--isolate-tactics"), "--isolate-tactics", "tactics"),
+                                       (("serve", "--json"), "--json", "check"),
+                                       (("check", "good.lean", "--tactic-lanes", "2"), "--tactic-lanes", "tactics"),
+                                       (("snapshot", "init.snap", "--timeout", "5"), "--timeout",
+                                        "check, serve and tactics")):
+                done = leaner(*args, "--imports", "Init", cwd=work, stdin="")
+                self.assertEqual(done.returncode, 2, (args, done.stdout + done.stderr))
+                self.assertIn(f"leaner {args[0]}: unexpected argument `{flag}` (an option of {takers}, "
+                              f"not of {args[0]})", done.stderr)
+            self.assertFalse(Path(work, "init.snap").exists())
+            # The options a command takes are still taken.
+            done = leaner("tactics", "--timeout", "5", "--strict", "--imports", "Init", cwd=work, stdin="")
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            done = leaner("check", "good.lean", "--jobs", "1", "--deadline-ms", "60000", "--json", "--imports", "Init",
+                          cwd=work)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+
+    def test_options_a_command_takes_but_not_together_are_refused_in_leaners_words(self):
+        # The engine refused them, in its own words: a flag of its own (`--multi-file-snapshot`) and `run
+        # \`lean --turbo help\` for usage`, a command not run (B614).
+        with tempfile.TemporaryDirectory(prefix="leaner-options-") as work:
+            for args, words in ((("tactics", "--tactic-lanes", "2", "--isolate-tactics"),
+                                 "leaner tactics: --tactic-lanes above 1 cannot be combined with --isolate-tactics"),
+                                (("snapshot", "init.snap", "--multi-file", "--prebuild-search"),
+                                 "leaner snapshot: --prebuild-search saves its indexes beside a snapshot image, which "
+                                 "--multi-file does not write")):
+                with self.subTest(args=args):
+                    done = leaner(*args, "--imports", "Init", cwd=work, stdin="")
+                    self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+                    self.assertIn(words, done.stderr)
+                    self.assertNotIn("lean --turbo", done.stderr)
+                    self.assertNotIn("--multi-file-snapshot", done.stderr)
+            self.assertEqual(os.listdir(work), [])
 
     def test_the_proofs_of_a_list_have_names_of_their_own(self):
         # Two proofs of one name could not be told apart: the report named both alike, and `check`, which

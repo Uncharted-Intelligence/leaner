@@ -175,14 +175,16 @@ def replaceStuck : MetaM (List String) := do
       let r2 ← trySynthInstance (← eProblem)
       return [outcome r1, outcome r2]
 
-/-- The memos in the run's cache, with their problems: a key's arguments are the context number, the problem,
-and for `_stuckProblem` what the search reads of lower-depth metavariables. -/
+/-- The memos in the run's cache, with their problems: a key's type is headed by a loose bound variable, and its
+arguments are the memo's kind, the context number, the problem, and for `_stuckProblem` what the search reads of
+lower-depth metavariables. -/
 def memoKeys : MetaM (List String) := do
   let mut out := #[]
   for (k, _) in (← get).cache.synthInstance.toList do
-    if let .const n _ := k.type.getAppFn then
-      if n == `_noInstance || n == `_stuckProblem then
-        out := out.push s!"{n} {k.type.getArg! 1}"
+    if k.type.getAppFn.isBVar then
+      if let .const n _ := k.type.getArg! 0 then
+        if n == `_noInstance || n == `_stuckProblem then
+          out := out.push s!"{n} {k.type.getArg! 2}"
   return out.qsort (· < ·) |>.toList
 
 /-- With every declaration resolved, the memos are made: `Goal3 0` fails, and with it its subgoals

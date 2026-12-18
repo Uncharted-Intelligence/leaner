@@ -233,6 +233,7 @@ limit overflowed that the work alone does not reach. -/
 @[extern "lean_turbo_note_charge"] opaque noteCharge : UInt64 → UInt64 → BaseIO Unit
 @[extern "lean_turbo_note_overflow"] opaque noteOverflowAt : UInt64 → UInt64 → UInt64 → BaseIO Unit
 @[extern "lean_turbo_note_near"] opaque noteNearAt : UInt64 → BaseIO Unit
+@[extern "lean_turbo_note_estimates"] opaque noteEstimatesAt : UInt64 → UInt64 → UInt64 → BaseIO Unit
 
 /-- Charges `heartbeats` for work done elsewhere, as `IO.addHeartbeats` does, and logs the charge if the log is on. -/
 def charge (heartbeats : Nat) : BaseIO Unit := do
@@ -250,9 +251,30 @@ def noteOverflow (init now max : Nat) : BaseIO Unit :=
 elaborator's heartbeat limit (`maxHeartbeats`), in the scope that began at the count `init`, when a charge was made
 since then: a charge can stand for less work than doing it here takes, so the checker elaborates the candidate again
 doing the work, and that elaboration decides (B371). A typeclass search's own limit (`synthInstance.maxHeartbeats`) is
-watched so only when it is set, not at its default (B374, `docs/performance.md`). -/
+watched so only when it is set, not at its default (B374, `docs/performance.md`; see `noteEstimates`). -/
 def noteNear (init : Nat) : BaseIO Unit :=
   noteNearAt init.toUInt64
+
+/-- Notes, as `noteNear` does, that the count `now` passed half a typeclass search's limit `max` at its default, if
+steps that native code took since the count `init` are charged so much that the count would be past the limit did Lean
+count half as much again for each: what they are charged is an estimate. -/
+def noteEstimates (init now max : Nat) : BaseIO Unit :=
+  noteEstimatesAt init.toUInt64 now.toUInt64 max.toUInt64
+
+/-- Notes that the run goes on from a state with the name generator `ngen`, of another run with the same beginning. What
+that run knew there of its variables holds for this one too, but not what it read of them later, nor what it knew of
+later ones, whose names this run gives to others (`Lean.Meta.noteDeclRead`). Counts no heartbeats. -/
+@[extern "lean_turbo_note_resumed"] opaque noteResumed (ngen : @& NameGenerator) : BaseIO Unit
+@[extern "lean_turbo_note_resumable"] opaque noteResumableNative (ngen : @& NameGenerator) : BaseIO Unit
+/-- Notes that the run is in a state with the name generator `ngen`, which another run may go on from (`noteResumed`).
+Counts no heartbeats. -/
+@[inline] def noteResumable (ngen : NameGenerator) : BaseIO Unit := do
+  unless Internal.isStage0 () do noteResumableNative ngen
+
+/-- Registers `forget`, which empties memos that can hold an environment or what it imported. It runs before imported
+files are unmapped (`Environment.freeRegions`, `withImportModules`), at any time and on any thread: dropped later, what
+the memos hold would be read from freed memory (B844). For `builtin_initialize`. -/
+@[extern "lean_turbo_before_regions_freed"] opaque beforeRegionsFreed (forget : BaseIO Unit) : BaseIO Unit
 end Turbo
 register_builtin_option diagnostics : Bool := {
   defValue := false
@@ -590,11 +612,18 @@ instance : Elab.MonadInfoTree CoreM where
 @[inline] def modifyInstLevelValueCache (f : InstantiateLevelCache → InstantiateLevelCache) : CoreM Unit :=
   modifyCache fun ⟨c₁, c₂⟩ => ⟨c₁, f c₂⟩
 
+/-- Notes for native code that answers for Lean, and charges what Lean would count (`library/copy_counts.h`), that the
+run with the state `s` is to keep the type of the constant `c`, or its value, at the universes `us`, in place of that at
+others. -/
+@[extern "lean_turbo_note_instance"]
+private opaque noteInstance (s : @& IO.Ref State) (c : @& Name) (us : @& List Level) (value : Bool) : BaseIO Unit
+
 def instantiateTypeLevelParams (c : ConstantVal) (us : List Level) : CoreM Expr := do
   if let some (us', r) := (← get).cache.instLevelType.find? c.name then
     if us == us' then
       return r
   let r := c.instantiateTypeLevelParams us
+  fun _ s => noteInstance s c.name us (value := false)
   modifyInstLevelTypeCache fun s => s.insert c.name (us, r)
   return r
 
@@ -605,6 +634,7 @@ def instantiateValueLevelParams (c : ConstantInfo) (us : List Level) (allowOpaqu
   unless c.hasValue (allowOpaque := allowOpaque) do
     throwError "Not a definition or theorem: {.ofConstName c.name}"
   let r := c.instantiateValueLevelParams! us (allowOpaque := allowOpaque)
+  fun _ s => noteInstance s c.name us (value := true)
   modifyInstLevelValueCache fun s => s.insert c.name (us, r)
   return r
 
@@ -633,7 +663,9 @@ def saveStateUncounted : CoreM SavedState := do
 
 def saveState : CoreM SavedState := do
   Turbo.noteSavedState
-  saveStateUncounted
+  let s ← saveStateUncounted
+  Turbo.noteResumable s.ngen
+  return s
 
 /--
 Incremental reuse primitive: if `reusableResult?` is `none`, runs `act` and returns its result
@@ -655,12 +687,14 @@ itself after calling `act` as well as by reuse-handling code such as the one sup
     set state.toState
     -- Leaner: a recorded charge (`Turbo.charge`): the work it stands for is not done here.
     Turbo.charge state.passedHeartbeats
+    Turbo.noteResumed state.ngen
     return (val, state)
 
   let startHeartbeats ← IO.getNumHeartbeats
   let a ← act
   let s ← get
   let stopHeartbeats ← IO.getNumHeartbeats
+  Turbo.noteResumable s.ngen
   return (a, { toState := s, passedHeartbeats := stopHeartbeats - startHeartbeats })
 
 /-- Restore backtrackable parts of the state. -/
@@ -753,11 +787,14 @@ def checkMaxHeartbeatsCore (moduleName : String) (optionName : Name) (max : Nat)
       -- Leaner: whether recorded charges alone made the limit overflow, for the checker (`Turbo.noteOverflow`).
       Turbo.noteOverflow (← read).initHeartbeats numHeartbeats max
       throwMaxHeartbeat (.mkSimple moduleName) optionName max
-    else if 2 * (numHeartbeats - (← read).initHeartbeats) > max && (optionName == `maxHeartbeats ||
-        optionName == `synthInstance.maxHeartbeats && max != 20000 * 1000) then
+    else if 2 * (numHeartbeats - (← read).initHeartbeats) > max then
       -- Leaner: past half the elaborator's limit, or a typeclass limit set away from its default (20000), whether
-      -- recorded charges stand, for the checker (`Turbo.noteNear`).
-      Turbo.noteNear (← read).initHeartbeats
+      -- recorded charges stand, for the checker (`Turbo.noteNear`), and at that default, whether estimates do that
+      -- could hide an overflow (`Turbo.noteEstimates`).
+      if optionName == `maxHeartbeats || optionName == `synthInstance.maxHeartbeats && max != 20000 * 1000 then
+        Turbo.noteNear (← read).initHeartbeats
+      else if optionName == `synthInstance.maxHeartbeats then
+        Turbo.noteEstimates (← read).initHeartbeats numHeartbeats max
 
 def checkMaxHeartbeats (moduleName : String) : CoreM Unit := do
   checkMaxHeartbeatsCore moduleName `maxHeartbeats (← read).maxHeartbeats

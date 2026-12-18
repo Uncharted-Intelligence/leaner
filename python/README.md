@@ -33,7 +33,8 @@ It locates the engine in this order:
    `leaner` is the standalone `~/.leaner/bin/leaner` dispatcher),
    `$LEANER_HOME/current/bin/lean`, or the highest installed `>= v4.33.0`
    toolchain under `$LEANER_HOME/toolchains/<version>/bin/lean` (`$LEANER_HOME`
-   defaults to `~/.leaner`).
+   defaults to the installation of the `leaner` on `PATH`, the folder above its
+   `bin/` when that folder holds `toolchains/`, and otherwise to `~/.leaner`).
 
 If `$LEANER_TOOLCHAIN` or `lean-toolchain` names an unsupported channel, a
 version below `v4.33.0`, or a version that is not installed, `find_binary` raises
@@ -93,8 +94,12 @@ with ResidentChecker(imports="Lean", use_lake_env=False, jobs=4) as checker:
 
 `check` returns one verdict per request, in request order, and raises if the
 engine breaks that guarantee. `check_unordered` yields verdicts as they finish;
-a batch you stop reading is cancelled before the next one is sent. Request ids
-must be unique within a batch. A request may carry `deadline_ms`, which stops
+a batch you stop reading is cancelled before the next one is sent, and read
+again it gives its other verdicts, `canceled=True` for the requests that were
+stopped. Request ids
+must be unique within a batch. A request may also be a mapping with the same
+fields, or an `(id, cmd, target, statement)` tuple; an `(id, cmd)` pair has no
+target or statement, so Leaner refuses it whatever its proof. A request may carry `deadline_ms`, which stops
 its check after that many milliseconds and answers with `timeout=True`.
 
 `ResidentChecker` keeps one Leaner process, with its imports loaded, for the
@@ -111,7 +116,7 @@ timings, and `raw`, the engine's answer as it came.
 | argument | default | meaning |
 |---|---|---|
 | `jobs` | 8 | worker processes, each checking one proof at a time; more help up to the number of hardware threads ([running Leaner fast](../docs/performance.md#workers)) |
-| `spares` | `max(2, jobs // 2)` | how many workers may be replaced, after a proof crashes or hangs one, before the run gives up |
+| `spares` | `max(2, workers // 2)`, `workers` being `jobs` (for a `BatchChecker`, the number of requests when a call has fewer) | how many workers may be replaced after a proof crashes or hangs one; past that the workers left check the rest, and a request no worker is left to check comes back with `checked=False` |
 | `heartbeats` | 200000 | elaboration budget per check; 0 is unlimited |
 | `timeout_s` | 60 | wall-clock cap per check; a worker past it is replaced |
 | `strict` | `False` | `True` for the strict verdict above |
@@ -142,18 +147,29 @@ restarts the server. Whenever a server process ends (a timeout, a crash, or
 `close`), the states it issued are refused afterwards, never sent to the
 process that replaces it.
 
-The client waits `request_timeout_s` (120 s) for each answer; keep it above the
-server's own `timeout_s`. A new process answers nothing until its imports are
+The client waits `request_timeout_s` (120 s) for each answer; keep it more than
+30 s above the server's own `timeout_s`, since the server answers a step whose
+kernel call is still unwinding up to 30 s past its timeout. A new process answers nothing until its imports are
 loaded, so the first request after a start waits for that under
 `start_timeout_s` (600 s) instead.
 
 `done` means that no goals are left; `proved` means that the finished proof also
-passed Lean's kernel. Neither excludes `sorry`, which closes every goal: count a
-step as a proof when `proved` is true and `used_sorry` is not, or open the server
-with `strict=True`, which refuses `sorry`.
+passed Lean's kernel. Neither excludes `sorry`, which closes every goal, nor an
+axiom that the proof declared itself (`declared_axiom`; a step's `run_tac` can
+declare one): count a step as a proof when `proved` is true and neither
+`used_sorry` nor `declared_axiom` is, or open the server with `strict=True`,
+which refuses both. `closed_the_proof`, which the example above reads, counts
+a step by this rule (a step's `is_complete`, as a verdict's, does not look at
+`declared_axiom`).
 
 `TacticServerPool` shares a few server processes among many searches, and
 `leaner.aio` has `AsyncTacticServer` and `AsyncTacticServerPool` for asyncio.
+A step whose caller is cancelled (by `asyncio.wait_for`, say) returns at once.
+When the step has a time limit (`request_timeout_s`, or the call's `timeout_s`,
+above 0; before the server is ready, `start_timeout_s` above 0 too) and its
+answer comes within it, the client reads that answer before the next request
+and keeps every other search's states. Otherwise it ends the server process,
+and the states of every search on it go with it.
 
 ## Checking files and folders
 

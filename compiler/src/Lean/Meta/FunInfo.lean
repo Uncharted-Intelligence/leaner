@@ -8,10 +8,9 @@ module
 
 prelude
 public import Lean.Meta.InferType
--- Leaner: the run's own constants (`Environment.asyncConsts`), for `declaresImportedSmartUnfolding`
-import all Lean.Environment
 import Lean.Meta.SharedScope
 import Lean.Util.CollectFVars
+import Lean.Util.SafeExponentiation
 import Init.Data.Range.Polymorphic.Iterators
 
 public section
@@ -61,7 +60,7 @@ private def canonLevels (ls : List Level) : MetaM (List Level) := do
 /-- The `FunInfo` of the constant `c` kept by the run's shared scope, computed by `k` if it has none. `k`
 realizes it in the environment of `c`, the same for all runs of the scope. -/
 private def sharedFunInfo (c : Name) (ls : List Level) (maxArgs? : Option Nat) (k : MetaM FunInfo) : MetaM FunInfo := do
-  let some scope ← sharedScope? | k
+  let some scope ← cleanSharedScope? | k
   unless scope.env.contains c do return ← k
   -- `k` realizes the `FunInfo` in the environment of `c` for no heartbeats (`Environment.realizeValue`),
   -- so finding it here or keeping it is not charged either (`withoutHeartbeats`).
@@ -91,8 +90,9 @@ private def realizedHere : MetaM Bool := do
 realized, on what computing it reads that a run can change: the reducibility of imported declarations, which
 `attribute [local irreducible] f`, `seal f` or a scoped attribute that `open` brings in change (the run's own
 entries of `reducibilityExtraExt`), which of them are classes and their output parameters (`attribute [class] S`),
-and the options `smartUnfolding` and `backward.whnf.reducibleClassField`, compared with their defaults: a realization
-reads them as the imports were read, with the command line's options, which a checked run leaves at their defaults.
+and the options `smartUnfolding`, `backward.whnf.reducibleClassField` and `exponentiation.threshold`, compared with
+their defaults: a realization reads them as the imports were read, with the command line's options, which a checked run
+leaves at their defaults.
 The test of `LazyDiscrTree.searchContext?`. Also no trace class set: the computation traces in the run, and a
 realization's traces are not the run's (B249). The run's own smart-unfolding definitions of imported constants are
 `declaresImportedSmartUnfolding`'s. -/
@@ -101,6 +101,7 @@ private def agreesWithImports (env : Environment) (opts : Options) : Bool :=
   let changes {β : Type} (m : SMap Name β) : Bool := SMap.foldStage2 (fun acc n _ => acc || imported n) false m
   let classes := classExtension.getState env
   !opts.hasTrace && opts.getBool `smartUnfolding true && opts.getBool `backward.whnf.reducibleClassField true &&
+    exponentiation.threshold.get opts == exponentiation.threshold.defValue &&
     !changes (reducibilityExtraExt.getState env) && !changes classes.outParamMap && !changes classes.outLevelParamMap
 
 /-- The objects `agreesWithImports` read last, with its answer: it folds over the run's own attribute entries, and is
@@ -108,6 +109,8 @@ asked at every `FunInfo` of an imported constant at universe metavariables that 
 that their addresses are not reused while compared. -/
 private builtin_initialize agreesWithImportsRef :
     IO.Ref (Option (SMap Name ReducibilityStatus × ClassState × Options × Bool)) ← IO.mkRef none
+
+builtin_initialize Turbo.beforeRegionsFreed do agreesWithImportsRef.set none
 
 /-- `agreesWithImports`, answered from `agreesWithImportsRef` when it read the same objects last. Not counted as
 heartbeats: whether it read them last depends on what was asked before, with other options or in another
@@ -129,101 +132,127 @@ private unsafe def agreesWithImportsCachedUnsafe (env : Environment) (opts : Opt
 private def agreesWithImportsCached (env : Environment) (opts : Options) : BaseIO Bool :=
   return agreesWithImports env opts
 
-/-- Whether `n` is `c._sunfold` for an imported `c` (`mkSmartUnfoldingNameFor c`), a smart-unfolding definition whose
-presence makes `whnf` leave `c` folded where the imports alone unfold it (`unfoldDefinition?`). -/
-private def isImportedSmartUnfolding (env : Environment) (n : Name) : Bool :=
-  match n with
-  | .str c s => s == "_sunfold" && (env.getModuleIdxFor? c).isSome
-  | _ => false
+/-- How the run gets the `FunInfo` of a constant at universe metavariables (`funInfoSource`, `canonFunInfo`). -/
+private inductive FunInfoSource where
+  /-- Realized in the constant's environment (`realizeValue`), drawing no name from the run's generator. -/
+  | realize
+  /-- Computed in the run, as Lean computes it. -/
+  | compute
+  /-- Computed in the run, as Lean computes it, on a name generator of its own (`withOwnNameGenerator`). -/
+  | computeAside
 
-/-- The run's own constants, newest first, for which `declaresImportedSmartUnfolding` last found an answer that cannot
-change, with that answer: a finished branch's constants do not change, and a run only adds constants, so the next list
-usually extends this one. An answer that a branch not yet finished makes `true` is not kept. Held, so that the
-addresses compared are not reused. -/
-private builtin_initialize smartUnfoldingRef : IO.Ref (List AsyncConst × Bool) ← IO.mkRef ([], false)
+/-- How many name generators `withOwnNameGenerator` has made in this process. -/
+private builtin_initialize ownNameGeneratorsRef : IO.Ref Nat ← IO.mkRef 0
 
-/-- `declaresImportedSmartUnfolding`, reading each list of constants once. A branch's list (`commitConst`'s
-`nestedConsts`) is the list it started from, the run's list after its constant, extended by the constants the branch
-declared, so it is read only up to there: reading every branch's list to its end reads the branches of the constants
-before it again, once for each later constant whose branch reaches them, exponentially often in the number of the
-run's theorems (a file of 14 theorems took more than 25 s). A reading also stops at a list it read already, which a
-branch that did not start from its constant's list can reach, and at the list read last (`smartUnfoldingRef`), whose
-answer is known. Not counted as heartbeats: how much it reads depends on what was read before, in this run or in
-another one. -/
-private unsafe def declaresImportedSmartUnfoldingUnsafe (env : Environment) : BaseIO Bool := withoutHeartbeatsIO do
-  let cs := env.asyncConsts.revList
-  let (last, lastAnswer) ← smartUnfoldingRef.get
-  if ptrAddrUnsafe cs == ptrAddrUnsafe last then return lastAnswer
-  -- The lists still to read, each with the list after the constant whose branch it is, where its reading stops.
-  let mut todo : Array (List AsyncConst × List AsyncConst) := #[(cs, [])]
-  let mut seen : Std.HashSet USize := {}
-  repeat
-    let some (l, stop) := todo.back? | break
-    todo := todo.pop
-    let mut l := l
-    repeat
-      let c :: rest := l | break
-      let addr := ptrAddrUnsafe l
-      if addr == ptrAddrUnsafe last then
-        if lastAnswer then
-          smartUnfoldingRef.set (cs, true)
-          return true
-        break
-      if addr == ptrAddrUnsafe stop || seen.contains addr then break
-      seen := seen.insert addr
-      if isImportedSmartUnfolding env c.constInfo.name then
-        smartUnfoldingRef.set (cs, true)
-        return true
-      unless ← IO.hasFinished c.aconstsImpl do return true
-      todo := todo.push (((c.aconstsImpl.get.get? AsyncConsts).getD default).revList, rest)
-      l := rest
-  smartUnfoldingRef.set (cs, false)
-  return false
+/-- `x` on a name generator of its own, whose prefix (`_funInfoNames.n`) no other generator of the process uses, and
+the run's generator put back after it, so that the run draws the same names after `x` as after a `FunInfo` that is
+realized. For a computation whose result holds none of the names it draws, as a `FunInfo` holds none. Making the
+generator and putting the run's back are not charged as heartbeats: `lean` does neither. -/
+private def withOwnNameGenerator (x : MetaM α) : MetaM α := do
+  let heartbeats ← IO.getNumHeartbeats
+  let n ← ownNameGeneratorsRef.modifyGet fun n => (n, n + 1)
+  let saved ← getNGen
+  setNGen { namePrefix := .num `_funInfoNames n }
+  IO.setNumHeartbeats heartbeats
+  try x finally
+    let heartbeats ← IO.getNumHeartbeats
+    setNGen saved
+    IO.setNumHeartbeats heartbeats
 
-/-- Whether the run may declare the smart-unfolding definition `c._sunfold` of an imported `c` (`def MySort._sunfold`),
-which the imports' environment, where the `FunInfo` of an imported constant is realized, lacks: Lean's `whnf` then
-leaves `c` folded in the run, and a parameter whose type unfolds through `c` to a proposition is not one there (B246).
-Structural recursion declares `f._sunfold` only for its own `f`. Every constant the run declares is in its
-`asyncConsts` (`Lean.addDecl` puts there even those it adds synchronously; after importing, `base` holds none of the
-run's), or on the branch of one of them: a constant that the body of a theorem elaborated asynchronously declares
-(`where`, `let rec`, a metaprogram) is on that theorem's branch, and Lean's `whnf` finds it there (`Environment.find?`
-looks in the branch of the run's constant whose name, without its private prefix, is the longest prefix of the name it
-looks up, and waits for that branch to finish). Which of the run's names may hold one cannot be told from the names
-without reading every imported name (a private imported constant's user name, or a prefix of an imported name that is
-neither a namespace nor a constant: `registerNamePrefixes` registers none for a name whose last component starts with
-`_`, and a theorem's `where` clauses register theirs on its branch only), so the implementation
-(`declaresImportedSmartUnfoldingUnsafe`) reads the constants of every finished branch, its own branches' included
-(B250, B250b), and counts a branch that has not finished as declaring one: the run then computes the `FunInfo`, as
-Lean does, whose `whnf` would wait for the branch. This model says that the run may always declare one, which only
-makes the run compute what Lean computes. -/
-@[implemented_by declaresImportedSmartUnfoldingUnsafe]
-private def declaresImportedSmartUnfolding (_env : Environment) : BaseIO Bool :=
-  return true
+/-- Whether the run would compute the `FunInfo` that is realized in the imports' environment for an imported constant
+whose environment can realize values (see `funInfoSource`). -/
+private def computesAsRealized : MetaM Bool := do
+  if !(← realizedHere) || (← isDiagnosticsEnabled) then return false
+  let env ← getEnv
+  return (← agreesWithImportsCached env (← getOptions)) && !(← declaresImportedSmartUnfolding env)
 
-/-- Whether the `FunInfo` of `c` that `realizeValue` realizes is the one the run would compute: `c` is imported, so
-that it is realized in the imports' environment, which agrees with the run's on what the computation reads
-(`agreesWithImports`), and the run's configuration is the realization's (`realizedHere`). A constant declared in the
-run's environment is realized in the environment right after its declaration, which later attributes can change
-(`attribute [irreducible] D` makes a parameter of type `D` no longer a proposition), and a realization in the
-imports' environment ignores the run's own attributes, so in either case the run computes the `FunInfo`, as Lean
-computes it at universe metavariables (B238). So it does where the run declares a smart-unfolding definition of an
-imported constant (`declaresImportedSmartUnfolding`, B246), and with diagnostics on, which count the computation's
-unfoldings in the run (B249). -/
-private def realizedAsHere (c : Name) : MetaM Bool := do
+/-- How the run gets the `FunInfo` of `c` at universe metavariables. It is realized where `realizeValue` realizes the
+one the run would compute: `c` is imported, so that it is realized in the imports' environment, which agrees with the
+run's on what the computation reads (`agreesWithImports`), and the run's configuration is the realization's
+(`realizedHere`). A constant declared in the run's environment is realized in the environment right after its
+declaration, which later attributes can change (`attribute [irreducible] D` makes a parameter of type `D` no longer a
+proposition), and a realization in the imports' environment ignores the run's own attributes, so in either case the
+run computes the `FunInfo`, as Lean computes it at universe metavariables (B238). So it does with diagnostics on, which
+count the computation's unfoldings in the run (B249), and where the run may declare a smart-unfolding definition of an
+imported constant (`declaresImportedSmartUnfolding`, B246), but there on a name generator of its own: that answer
+depends on whether the run's theorems have ended, so on its task threads (with one, an earlier theorem's proof has not
+ended when the next command asks), and the names the computation drew from the run's generator made the run's later
+names, and so the compiled code's names in its `.olean`, depend on them too: `lean -j1` wrote another `.olean` than
+`lean -j4`, and Lake's resident worker another than `lake --fresh` (B523). Whenever the proofs end, the `FunInfo` is
+the one Lean computes. -/
+private def funInfoSource (c : Name) : MetaM FunInfoSource := do
   let env ← getEnv
   unless (env.getModuleIdxFor? c).isSome && env.areRealizationsEnabledForConst c && (← realizedHere) do
-    return false
-  if (← isDiagnosticsEnabled) then return false
-  unless (← agreesWithImportsCached env (← getOptions)) do return false
-  return !(← declaresImportedSmartUnfolding env)
+    return .compute
+  if (← isDiagnosticsEnabled) then return .compute
+  unless (← agreesWithImportsCached env (← getOptions)) do return .compute
+  return (if (← declaresImportedSmartUnfolding env) then .computeAside else .realize)
+
+/-- `k`, failing where it logs a message, as `checkExponent` does about a power that it does not evaluate: Lean, which
+computes the `FunInfo` in the run, logs it there, under the run's options (`warningAsError`), and a run that finds a
+realized `FunInfo` logs nothing (B815). What `k` logged is dropped, as the run logs it. -/
+private def loggingNothing (k : MetaM FunInfo) : MetaM FunInfo := do
+  let log ← Core.getMessageLog
+  tryCatchRuntimeEx
+    (do
+      let finfo ← k
+      if (← Core.getMessageLog).hasUnreported then throwError "the computation logged a message"
+      return finfo)
+    fun ex => do
+      Core.setMessageLog log
+      throw ex
+
+/-- What the thread keeps of the arguments of `fn`, an imported constant, the first `nargs?` of which are asked about,
+as `realizeValue` realizes it (`library/constant_facts.h`): the same for every run, and at all universes that
+`canonLevels` writes alike. With `fixed`, only where that is the same whatever the universe metavariables of `fn` are
+assigned. -/
+@[extern "lean_turbo_fun_info_find"]
+private opaque keptFunInfo? (fn : @& Expr) (nargs? : @& Option Nat) (env : @& Environment)
+    (mctx : @& MetavarContext) (fixed : Bool) : BaseIO (Option FunInfo)
+
+/-- `keptFunInfo?` of `fn` at the present values of its universe metavariables, in a checked run. Not inlined: a run
+that is not checked then counts what it did without this question. -/
+@[noinline] private def keptHere? (fn : Expr) (nargs? : Option Nat) (opts : Options) (env : Environment)
+    (mctx : MetavarContext) : BaseIO (Option FunInfo) :=
+  if opts.natNeZero Options.sharedScopeName then keptFunInfo? fn nargs? env mctx false else return none
+
+/-- Keeps `info`, which `realizeValue` gave, for `keptFunInfo?`. -/
+@[extern "lean_turbo_fun_info_keep"]
+private opaque keepFunInfo (fn : @& Expr) (nargs? : @& Option Nat) (env : @& Environment)
+    (mctx : @& MetavarContext) (info : @& FunInfo) : BaseIO Unit
+
+/-- `keepFunInfo` in a checked run. Not inlined, as `keptHere?`. -/
+@[noinline] private def keepHere (fn : Expr) (nargs? : Option Nat) (opts : Options) (env : Environment)
+    (mctx : MetavarContext) (info : FunInfo) : BaseIO Unit :=
+  if opts.natNeZero Options.sharedScopeName then keepFunInfo fn nargs? env mctx info else return ()
+
+/-- `keepHere` where the realization logged no message, which the run logs at every query: `before` is the number of the
+run's snapshot tasks before it. -/
+@[noinline] private def keepUnlogged (fn : Expr) (nargs? : Option Nat) (before : Nat) (s : Core.State) (opts : Options)
+    (mctx : MetavarContext) (info : FunInfo) : BaseIO Unit :=
+  if s.snapshotTasks.size == before then keepHere fn nargs? opts s.env mctx info else return ()
+
+/-- The `FunInfo` of the constant `fn`, which has no universe metavariables, that `realizeValue` realizes with `k`, kept
+for `keptFunInfo?` in a checked run. -/
+private def realizedFunInfo (fn : Expr) (key : FunInfoEnvCacheKey) (k : MetaM FunInfo) : MetaM FunInfo := do
+  let before := (← getThe Core.State).snapshotTasks.size
+  let finfo ← realizeValue key.c key k
+  keepUnlogged fn key.maxArgs? before (← getThe Core.State) (← getOptions) (← getMCtx) finfo
+  return finfo
 
 /-- The `FunInfo` of `c` at the universes `ls` that `realizeValue` realizes with `k`, kept by the run's shared scope
-(`sharedFunInfo`), or `none` where the realization failed. `realizeValue` keeps the failure and throws it again at every
-later query, which then computes the `FunInfo` in the run too, as Lean does at every query. -/
-private def realizedFunInfo? (c : Name) (ls : List Level) (maxArgs? : Option Nat) (k : MetaM FunInfo) :
-    MetaM (Option FunInfo) :=
+(`sharedFunInfo`) and, in a checked run, for `keptFunInfo?` as that of `fn`, or `none` where the realization failed.
+`realizeValue` keeps the failure and throws it again at every later query, which then computes the `FunInfo` in the run
+too, as Lean does at every query. -/
+private def realizedFunInfo? (fn : Expr) (c : Name) (ls : List Level) (maxArgs? : Option Nat) (k : MetaM FunInfo) :
+    MetaM (Option FunInfo) := do
+  let k := realizeValue c { c, ls, maxArgs? : FunInfoEnvCacheKey } (loggingNothing k)
   -- Interrupts are thrown on (`tryCatchRuntimeEx`).
-  tryCatchRuntimeEx (some <$> sharedFunInfo c ls maxArgs? (realizeValue c { c, ls, maxArgs? : FunInfoEnvCacheKey } k))
+  tryCatchRuntimeEx
+    (do
+      let finfo ← sharedFunInfo c ls maxArgs? k
+      keepHere fn maxArgs? (← getOptions) (← getEnv) (← getMCtx) finfo
+      return some finfo)
     fun _ => return none
 
 /-- The `FunInfo` of `fn`, the constant `c` at the universe arguments `ls`, which have metavariables. Lean
@@ -232,7 +261,7 @@ each a miss by its own name. Leaner looks it up by `c` with its universes named 
 (`canonLevels`), which a query at other metavariables may have answered already, and otherwise realizes it
 in the environment of `c` for no heartbeats, as Lean realizes the `FunInfo` of a constant without universe
 metavariables, and keeps it under that key too. Only where the realization computes what the run would
-(`realizedAsHere`): otherwise, as for a constant whose environment cannot realize values (a recursor of a
+(`funInfoSource`): otherwise, as for a constant whose environment cannot realize values (a recursor of a
 local inductive type, say), `fn` is computed as Lean computes it, as it is when sharing is off. So it is where
 the realization fails: it runs under the `maxRecDepth` of the options the imports were read with (512 by default)
 and Lean's default `maxHeartbeats` (200000), counted from its own start, and a file that raises them computes in
@@ -240,15 +269,24 @@ the run a `FunInfo` that Lean finds and the realization does not (B252). Inlined
 build `k` as a closure on every query, hits included. -/
 @[inline] private def canonFunInfo (fn : Expr) (c : Name) (ls : List Level) (maxArgs? : Option Nat)
     (k : Expr → MetaM FunInfo) : MetaM FunInfo := do
-  unless funInfoSharingEnabled && (← realizedAsHere c) do
-    return ← k fn
-  let ls ← canonLevels ls
-  let canonFn := mkConst c ls
-  let key ← mkInfoCacheKey canonFn maxArgs?
-  if let some finfo := (← get).cache.funInfo.find? key then return finfo
-  let some finfo ← realizedFunInfo? c ls maxArgs? (k canonFn) | k fn
-  modify fun s => { s with cache := { s.cache with funInfo := s.cache.funInfo.insert key finfo } }
-  return finfo
+  unless funInfoSharingEnabled do return ← k fn
+  match ← funInfoSource c with
+  | .compute => return ← k fn
+  | .computeAside => return ← withOwnNameGenerator (k fn)
+  | .realize => pure ()
+  match ← keptHere? fn maxArgs? (← getOptions) (← getEnv) (← getMCtx) with
+  | some finfo => return finfo
+  | none =>
+    let ls ← canonLevels ls
+    let canonFn := mkConst c ls
+    let key ← mkInfoCacheKey canonFn maxArgs?
+    if let some finfo := (← get).cache.funInfo.find? key then return finfo
+    let some finfo ← realizedFunInfo? fn c ls maxArgs? (k canonFn) | k fn
+    -- Leaner: what it was written under (`noteCacheWriting`, B733).
+    noteCacheWriting 1
+    modify fun s => { s with cache := { s.cache with funInfo := s.cache.funInfo.insert key finfo } }
+    noteCacheWritten 1
+    return finfo
 
 /-- Lean's lookup, by the function itself. A hit costs what it costs in Lean (B198), and so does a miss on a
 function without universe metavariables, which takes Lean's path, keys included: naming the universes of
@@ -259,8 +297,13 @@ Only a constant with universe metavariables, whose `FunInfo` Lean computes in th
 @[inline] private def checkFunInfoCache (fn : Expr) (maxArgs? : Option Nat) (k : Expr → MetaM FunInfo) : MetaM FunInfo := do
   let key ← mkInfoCacheKey fn maxArgs?
   match (← get).cache.funInfo.find? key with
-  | some finfo => return finfo
+  | some finfo =>
+    noteFound 1 key
+    return finfo
   | none       => do
+    let asked ← instancesAsked
+    let outer ← enterKept
+    let begun ← beginToFind
     let finfo ← match fn with
       | .const c ls =>
         -- If `fn` is only a single constant, we can share the result with any thread that can see `c`
@@ -271,9 +314,15 @@ Only a constant with universe metavariables, whose `FunInfo` Lean computes in th
           -- by position instead.)
           canonFunInfo fn c ls maxArgs? k
         else
-          realizeValue c { c, ls, maxArgs? : FunInfoEnvCacheKey } (k fn)
+          realizedFunInfo fn { c, ls, maxArgs? } (k fn)
       | _ => k fn
+    leaveKept outer
+    -- Leaner: what it was written under (`noteCacheWriting`, B733).
+    noteCacheWriting 1
     modify fun s => { s with cache := { s.cache with funInfo := s.cache.funInfo.insert key finfo } }
+    noteCacheWritten 1
+    noteCacheAsked 1 asked
+    noteKept 1 key begun
     return finfo
 
 @[inline] private def whenHasVar {α} (e : Expr) (deps : α) (k : α → α) : α :=
@@ -336,7 +385,7 @@ private def updateHasFwdDeps (pinfo : Array ParamInfo) (backDeps : Array Nat) : 
     pinfo.modify i fun info =>
       if info.hasFwdDeps then info else { info with hasFwdDeps := true }
 
-private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
+private def getFunInfoInRun (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
   checkFunInfoCache fn maxArgs? fun fn => do
     let fnType ← inferType fn
     withAtLeastTransparency TransparencyMode.default do
@@ -397,6 +446,14 @@ private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
         let resultDeps ← collectDepsCounted fvars type
         paramInfo := updateHasFwdDeps paramInfo resultDeps
         return { resultDeps, paramInfo }
+
+/-- `getFunInfoInRun`, unless the thread keeps the answer (`keptFunInfo?`), which a checked run asks for first. It is
+asked for here, as the code of Lean's lookup, which every query runs, then counts Lean's heartbeats. -/
+private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo := do
+  if fn.isConst && (← getOptions).natNeZero Options.sharedScopeName then
+    if let some finfo ← keptFunInfo? fn maxArgs? (← getEnv) (← getMCtx) true then
+      if ← pure !fn.hasLevelMVar <||> computesAsRealized then return finfo
+  getFunInfoInRun fn maxArgs?
 
 def getFunInfo (fn : Expr) (maxArgs? : Option Nat := none) : MetaM FunInfo :=
   getFunInfoAux fn maxArgs?

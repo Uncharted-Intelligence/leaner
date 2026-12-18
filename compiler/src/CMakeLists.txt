@@ -1186,6 +1186,35 @@ if(STAGE GREATER 0 AND CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin)$" AND NOT CMAK
   install(DIRECTORY "${resident_dest}/" DESTINATION libexec/leaner/lake USE_SOURCE_PERMISSIONS)
 endif()
 
+# The objects of Lean's generated C are made by rules that see the C file and `lean.h` only, not how it is compiled:
+# `LEANC_OPTS`, where a profile-guided optimization profile's flags go, and `leanc.sh`. When either changes, every
+# generated C file is marked as changed, so that each object is compiled again with the new configuration instead of
+# those of unchanged modules keeping their old flags or profile. Runs once the directory is configured, after
+# `stdlib.make` is written. Stage 0 compiles the C of compiler/stage0, which is left alone.
+function(leaner_mark_generated_c)
+  set(stamp "${CMAKE_BINARY_DIR}/lib/temp/.leanc-config")
+  file(SHA256 "${CMAKE_BINARY_DIR}/stdlib.make" config)
+  if(EXISTS "${CMAKE_BINARY_DIR}/leanc.sh")
+    file(SHA256 "${CMAKE_BINARY_DIR}/leanc.sh" leanc_hash)
+    string(APPEND config " ${leanc_hash}")
+  endif()
+  set(old "")
+  if(EXISTS "${stamp}")
+    file(READ "${stamp}" old)
+  endif()
+  if(NOT old STREQUAL config)
+    file(GLOB_RECURSE generated "${CMAKE_BINARY_DIR}/lib/temp/*.c")
+    if(generated)
+      file(TOUCH ${generated})
+    endif()
+    file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/lib/temp")
+    file(WRITE "${stamp}" "${config}")
+  endif()
+endfunction()
+if(STAGE GREATER 0)
+  cmake_language(DEFER CALL leaner_mark_generated_c)
+endif()
+
 file(COPY ${LEAN_SOURCE_DIR}/bin/leanmake DESTINATION ${CMAKE_BINARY_DIR}/bin)
 file(COPY ${LEAN_SOURCE_DIR}/bin/leaner DESTINATION ${CMAKE_BINARY_DIR}/bin)
 
