@@ -43,7 +43,7 @@ index 228b06a..ad561b7 100644
  @[export lean_ir_find_env_decl_boxed]
  private def findInterpDeclBoxed (env : Environment) (declName : Name) : Option Decl :=
 diff --git a/src/library/ir_interpreter.cpp b/src/library/ir_interpreter.cpp
-index c1912d9..32276ff 100644
+index c1912d9..19d908e 100644
 --- a/src/library/ir_interpreter.cpp
 +++ b/src/library/ir_interpreter.cpp
 @@ -25,10 +25,17 @@ code by checking for the mangled symbol via dlsym/GetProcAddress, which is also
@@ -97,10 +97,27 @@ index c1912d9..32276ff 100644
  };
  
  // Caches native symbol lookup successes _and_ failures; we assume no native code is loaded or
-@@ -377,20 +398,247 @@ struct native_symbol_cache_entry {
+@@ -377,20 +398,264 @@ struct native_symbol_cache_entry {
  name_hash_map<native_symbol_cache_entry> * g_native_symbol_cache;
  std::shared_mutex * g_native_symbol_cache_mutex;
  
++/* Leaner: a key for `g_native_symbol_cache`, which the process keeps, made of objects of its own. The name a
++   lookup is asked with is mostly one of an imported module's IR, in a compacted region, and the region can be
++   freed while the process runs on (`Environment.freeRegions`, which `withImportModules` calls): a key that is
++   that name would then be read, by the next lookup of a name with the same hash, after it was freed (B860).
++   `none` for a name with a number too large for a scalar, which is then not kept. */
++static optional<name> owned_symbol_key(name const & n) {
++    if (n.is_anonymous()) return optional<name>(name());
++    optional<name> prefix = owned_symbol_key(n.get_prefix());
++    if (!prefix) return prefix;
++    if (n.is_string()) {
++        string_ref const & s = n.get_string();
++        return optional<name>(name(*prefix, string_ref(std::string(s.data(), s.num_bytes()))));
++    }
++    if (!n.get_numeral().is_small()) return optional<name>();
++    return optional<name>(name(*prefix, n.get_numeral()));
++}
++
 +extern "C" object * lean_ir_find_imported_env_decl(object * env, object * n);
 +extern "C" object * lean_ir_imported_module_init_symbols(object * env, object * n);
 +// Whether an imported module has native code in the process, by its `.all` initializer symbol;
@@ -348,7 +365,7 @@ index c1912d9..32276ff 100644
      elab_environment const & m_env;
      options const & m_opts;
      // if `false`, use IR code where possible
-@@ -409,6 +657,33 @@ class interpreter {
+@@ -409,6 +674,33 @@ class interpreter {
      };
      // caches symbol lookup successes _and_ failures
      name_hash_map<symbol_cache_entry> m_symbol_cache;
@@ -382,7 +399,7 @@ index c1912d9..32276ff 100644
  
      /** \brief Get current stack frame */
      inline frame & get_frame() {
-@@ -418,7 +693,7 @@ class interpreter {
+@@ -418,7 +710,7 @@ class interpreter {
      /** \brief Get reference to stack slot of IR variable */
      inline value & var(var_id const & v) {
          // variables are 1-indexed
@@ -391,7 +408,7 @@ index c1912d9..32276ff 100644
          // we don't know the frame size (unless we do an additional IR pass), so we extend it dynamically
          if (i >= m_arg_stack.size()) {
              m_arg_stack.resize(i + 1);
-@@ -443,7 +718,7 @@ public:
+@@ -443,7 +735,7 @@ public:
      }
  
  private:
@@ -400,7 +417,7 @@ index c1912d9..32276ff 100644
          // an "irrelevant" argument is type- or proof-erased; we can use an arbitrary value for it
          return arg_is_irrelevant(a) ? box(0) : var(arg_var_id(a));
      }
-@@ -632,7 +907,7 @@ private:
+@@ -632,7 +924,7 @@ private:
              ss << ex.what() << "\n";
              ss << "interpreter stacktrace:\n";
              for (unsigned i = 0; i < m_call_stack.size(); i++) {
@@ -409,7 +426,7 @@ index c1912d9..32276ff 100644
              }
              throw throwable(ss);
          }
-@@ -651,9 +926,10 @@ private:
+@@ -651,9 +943,10 @@ private:
                      expr const & e = fn_body_vdecl_expr(b);
                      fn_body const & cont = fn_body_vdecl_cont(b);
                      // tail recursion?
@@ -422,7 +439,7 @@ index c1912d9..32276ff 100644
                          // tail recursion! copy argument values to parameter slots and reset `b`
                          array_ref<arg> const & args = expr_fap_args(e);
                          // argument and parameter slots may overlap, so first copy arguments to end of stack
-@@ -808,12 +1084,14 @@ private:
+@@ -808,12 +1101,14 @@ private:
                         tout() << "\n";);
          });
          m_call_stack.emplace_back(decl_fun_id(d), arg_bp, m_jp_stack.size());
@@ -438,7 +455,7 @@ index c1912d9..32276ff 100644
          DEBUG_CODE({
              lean_trace(*g_interpreter_call,
                         tout() << std::string(m_call_stack.size(), ' ')
-@@ -823,8 +1101,36 @@ private:
+@@ -823,8 +1118,36 @@ private:
         });
      }
  
@@ -476,7 +493,7 @@ index c1912d9..32276ff 100644
          auto e = m_symbol_cache.find(fn);
          if (e != m_symbol_cache.end()) {
              return e->second;
-@@ -833,19 +1139,21 @@ private:
+@@ -833,19 +1156,21 @@ private:
          auto ne = g_native_symbol_cache->find(fn);
          if (ne != g_native_symbol_cache->end()) {
              symbol_cache_entry e_new { get_decl(fn), ne->second };
@@ -503,15 +520,16 @@ index c1912d9..32276ff 100644
              string_ref mangled = get_symbol_stem(m_env, fn);
              string_ref boxed_mangled = mk_mangled_boxed_name(mangled);
              // check for boxed version first
-@@ -863,13 +1171,16 @@ private:
+@@ -863,13 +1188,16 @@ private:
                  }
              }
          }
-+        if (e_new.m_native.m_boxed && decl_tag(e_new.m_decl) == decl_kind::Extern)
-+            e_new.m_native.m_primitive = find_primitive(e_new.m_decl);
-         g_native_symbol_cache->insert({ fn, e_new.m_native });
+-        g_native_symbol_cache->insert({ fn, e_new.m_native });
 -        m_symbol_cache.insert({ fn, e_new });
 -        return e_new;
++        if (e_new.m_native.m_boxed && decl_tag(e_new.m_decl) == decl_kind::Extern)
++            e_new.m_native.m_primitive = find_primitive(e_new.m_decl);
++        if (optional<name> key = owned_symbol_key(fn)) g_native_symbol_cache->insert({ *key, e_new.m_native });
 +        set_heartbeats(heartbeats);
 +        return m_symbol_cache.insert({ fn, e_new }).first->second;
      }
@@ -522,7 +540,7 @@ index c1912d9..32276ff 100644
          option_ref<decl> d = find_ir_decl(m_env, fn);
          if (!d) {
              throw exception(sstream() << "(interpreter) unknown declaration '" << fn << "'");
-@@ -890,6 +1201,15 @@ private:
+@@ -890,6 +1218,15 @@ private:
              auto o = o_entry->second;
              return type_is_scalar(t) ? unbox_t(o, t) : o;
          }
@@ -538,7 +556,7 @@ index c1912d9..32276ff 100644
  
          symbol_cache_entry e = lookup_symbol(fn);
          if (e.m_native.m_addr) {
-@@ -926,19 +1246,36 @@ private:
+@@ -926,19 +1263,36 @@ private:
          // initializer, suggesting some incorrect `meta` phase setup. Let's make sure we give a
          // better signal than a segfault in that case.
          lean_always_assert(fn_body_tag(decl_fun_body(e.m_decl)) != fn_body_kind::Unreachable);
@@ -577,7 +595,7 @@ index c1912d9..32276ff 100644
                  type t = param_type(decl_params(e.m_decl)[i]);
                  args2[i] = box_t(eval_arg(args[i]), t);
                  if (e.m_native.m_boxed && param_borrow(decl_params(e.m_decl)[i])) {
-@@ -1053,6 +1390,7 @@ public:
+@@ -1053,6 +1407,7 @@ public:
      interpreter(interpreter const &) = delete;
  
      ~interpreter() {
@@ -585,7 +603,7 @@ index c1912d9..32276ff 100644
          for (auto& it: m_constant_cache) {
              auto e = it.second;
              if (!e.m_is_scalar) {
-@@ -1208,6 +1546,7 @@ extern "C" LEAN_EXPORT object * lean_run_init(object * env, object * opts, objec
+@@ -1208,6 +1563,7 @@ extern "C" LEAN_EXPORT object * lean_run_init(object * env, object * opts, objec
  }
  
  void initialize_ir_interpreter() {
@@ -593,7 +611,7 @@ index c1912d9..32276ff 100644
      ir::g_interpreter_prefer_native = new name({"interpreter", "prefer_native"});
      ir::g_init_globals = new name_hash_map<object *>();
      register_bool_option(*ir::g_interpreter_prefer_native, LEAN_DEFAULT_INTERPRETER_PREFER_NATIVE, "(interpreter) whether to use precompiled code where available");
-@@ -1219,11 +1558,13 @@ void initialize_ir_interpreter() {
+@@ -1219,11 +1575,13 @@ void initialize_ir_interpreter() {
      });
      ir::g_native_symbol_cache = new name_hash_map<ir::native_symbol_cache_entry>();
      ir::g_native_symbol_cache_mutex = new std::shared_mutex();

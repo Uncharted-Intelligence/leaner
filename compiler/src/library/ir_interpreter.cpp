@@ -398,6 +398,23 @@ struct native_symbol_cache_entry {
 name_hash_map<native_symbol_cache_entry> * g_native_symbol_cache;
 std::shared_mutex * g_native_symbol_cache_mutex;
 
+/* Leaner: a key for `g_native_symbol_cache`, which the process keeps, made of objects of its own. The name a
+   lookup is asked with is mostly one of an imported module's IR, in a compacted region, and the region can be
+   freed while the process runs on (`Environment.freeRegions`, which `withImportModules` calls): a key that is
+   that name would then be read, by the next lookup of a name with the same hash, after it was freed (B860).
+   `none` for a name with a number too large for a scalar, which is then not kept. */
+static optional<name> owned_symbol_key(name const & n) {
+    if (n.is_anonymous()) return optional<name>(name());
+    optional<name> prefix = owned_symbol_key(n.get_prefix());
+    if (!prefix) return prefix;
+    if (n.is_string()) {
+        string_ref const & s = n.get_string();
+        return optional<name>(name(*prefix, string_ref(std::string(s.data(), s.num_bytes()))));
+    }
+    if (!n.get_numeral().is_small()) return optional<name>();
+    return optional<name>(name(*prefix, n.get_numeral()));
+}
+
 extern "C" object * lean_ir_find_imported_env_decl(object * env, object * n);
 extern "C" object * lean_ir_imported_module_init_symbols(object * env, object * n);
 // Whether an imported module has native code in the process, by its `.all` initializer symbol;
@@ -1173,7 +1190,7 @@ private:
         }
         if (e_new.m_native.m_boxed && decl_tag(e_new.m_decl) == decl_kind::Extern)
             e_new.m_native.m_primitive = find_primitive(e_new.m_decl);
-        g_native_symbol_cache->insert({ fn, e_new.m_native });
+        if (optional<name> key = owned_symbol_key(fn)) g_native_symbol_cache->insert({ *key, e_new.m_native });
         set_heartbeats(heartbeats);
         return m_symbol_cache.insert({ fn, e_new }).first->second;
     }
