@@ -2028,9 +2028,17 @@ private def unsettledError? (e : IO.Error) : Bool :=
 `And`s before the target's universe, for `n` = 20, 100 and 200: `lean` binds from `maxRecDepth` `n + 4` on (`n + 5` with
 `autoImplicit` on), and Leaner, which unified at depth 0, bound from `n + 2` on (B800). Lean's check stops at the
 depth equal to `maxRecDepth` (`withIncRecDepth`), so below that depth `lean` stops on the way to it: the elaborator then
-starts at `maxRecDepth`, where it stops at once, and not deeper, where the check would never stop it. -/
+starts at `maxRecDepth`, where it stops at once, and not deeper, where the check would never stop it. A `maxRecDepth`
+of 0 is no limit, under which `lean` gets there (B868). -/
 private def bindingRecDepth (cs : Command.State) : Nat :=
-  min (if bindsAutoImplicits cs then 3 else 2) cs.maxRecDepth
+  let depth := if bindsAutoImplicits cs then 3 else 2
+  if cs.maxRecDepth == 0 then depth else min depth cs.maxRecDepth
+
+/-- Whether a `maxRecDepth` of `n` lets Lean's elaborator recurse deeper than `depth`. 0 is no limit
+(`withIncRecDepth`), deeper than any: `set_option maxRecDepth 0` and `unlock_limits` set it, and the binding's caps,
+which read it as below them, left the elaborator to recurse until the stack overflowed (B868). -/
+private def recDepthAbove (n depth : Nat) : Bool :=
+  n == 0 || n > depth
 
 /-- The command state `bindChecked`'s pre-check asks the elaborator in, and whether it lowered a limit: the candidate's,
 with `maxHeartbeats` and `maxRecDepth` at most Lean's defaults. The pre-check decides only whether a target can be
@@ -2042,13 +2050,13 @@ private def precheckState (cs : Command.State) : Command.State × Bool :=
   let opts := candidateOptions cs
   let hb := maxHeartbeats.get opts
   let lowerHb := hb == 0 || hb > maxHeartbeats.defValue
-  let lowerDepth := cs.maxRecDepth > maxRecDepth.defValue
+  let lowerDepth := recDepthAbove cs.maxRecDepth maxRecDepth.defValue
   if !lowerHb && !lowerDepth then (cs, false) else
   let cap (opts : Options) : Options :=
     let opts := if lowerHb then maxHeartbeats.set opts maxHeartbeats.defValue else opts
-    if maxRecDepth.get opts > maxRecDepth.defValue then maxRecDepth.set opts maxRecDepth.defValue else opts
+    if recDepthAbove (maxRecDepth.get opts) maxRecDepth.defValue then maxRecDepth.set opts maxRecDepth.defValue else opts
   ({ cs with
-    maxRecDepth := min cs.maxRecDepth maxRecDepth.defValue
+    maxRecDepth := if lowerDepth then maxRecDepth.defValue else cs.maxRecDepth
     scopes := match cs.scopes with
       | sc :: rest => { sc with opts := cap sc.opts } :: rest
       | [] => [] }, true)
@@ -2056,8 +2064,9 @@ private def precheckState (cs : Command.State) : Command.State × Bool :=
 /-- `cs` with its `maxRecDepth` at most `depth`, in the command state, which the elaborator runs with, and in the
 innermost scope's options, and whether that lowered it. -/
 private def withRecDepthAtMost (cs : Command.State) (depth : Nat) : Command.State × Bool :=
-  if cs.maxRecDepth ≤ depth then (cs, false) else
-  let cap (opts : Options) : Options := if maxRecDepth.get opts > depth then maxRecDepth.set opts depth else opts
+  if !recDepthAbove cs.maxRecDepth depth then (cs, false) else
+  let cap (opts : Options) : Options :=
+    if recDepthAbove (maxRecDepth.get opts) depth then maxRecDepth.set opts depth else opts
   ({ cs with maxRecDepth := depth, scopes := cs.scopes.modifyHead fun sc => { sc with opts := cap sc.opts } }, true)
 
 /-- Whether the candidate's limits are at least Lean's defaults: `maxHeartbeats` 0 or at least its default, and the

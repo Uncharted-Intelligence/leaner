@@ -1170,6 +1170,30 @@ class SpeedFeatures(unittest.TestCase):
             self.assertEqual(got, {"swapped": (True, False, []), "deep": (False, True, deeper),
                                    "lifted": (False, True, deeper), "after": (True, False, [])}, mode)
 
+    def test_a_binding_without_a_recursion_limit_is_capped_as_a_deeper_one(self):
+        # `maxRecDepth` 0 is no limit in Lean (`withIncRecDepth` stops only at a limit other than 0), and
+        # `set_option maxRecDepth 0` and `unlock_limits` set it. The binding's caps, Lean's default in the pre-check
+        # (B789) and 1,000,000 levels after it (B803), read 0 as below them and kept it: Lean's elaborator recursed
+        # until the stack overflowed, the pool lost a worker and inline the whole batch ended (B868). `lean` overflows
+        # on `zero` and `unlocked` too; Leaner leaves them undecided, as it leaves a binding with the limit lifted, and
+        # binds `shallow`, as `lean` does.
+        slow = "def slowCount (n : Nat) : Nat := Nat.rec 0 (fun _ acc => acc + 1) n\n"
+        zero = "set_option maxRecDepth 0\nset_option maxHeartbeats 0\n"
+        rows = [dict(request("shallow", zero + "theorem proof : 1000 = 1000 := rfl", header=slow),
+                     statement="slowCount 1000 = 1000"),
+                dict(request("zero", zero + "theorem proof : 2000000 = 2000000 := rfl", header=slow),
+                     statement="slowCount 2000000 = 2000000"),
+                request("after"),
+                dict(request("unlocked", "unlock_limits\ntheorem proof : 2000000 = 2000000 := rfl", header=slow),
+                     statement="slowCount 2000000 = 2000000"),
+                request("after2")]
+        deeper = ["binding not decided: Lean's elaborator would recurse deeper than 1000000 levels for it"]
+        for mode in ("pool", "inline", "fork"):
+            got = {r["id"]: (r["ok"], r["timeout"], r["errors"]) for r in batch(rows, "--mode", mode)}
+            self.assertEqual(got, {"shallow": (True, False, []), "zero": (False, True, deeper),
+                                   "after": (True, False, []), "unlocked": (False, True, deeper),
+                                   "after2": (True, False, [])}, mode)
+
     def test_the_kernel_binds_the_target_in_the_limits_the_candidate_ends_with(self):
         # `lean`'s kernel checks `theorem _ : statement := @_root_.target`, appended after the candidate, under the
         # options the candidate ended with, its statement's own type included: it refuses a statement too deep for

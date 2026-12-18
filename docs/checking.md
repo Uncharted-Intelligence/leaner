@@ -177,8 +177,10 @@ has a `status` (`checked`, `timeout`, `canceled`, `worker-exited`,
   Lean's defaults; when one of those limits stops it, the elaborator decides
   with the candidate's own limits, but with `maxRecDepth` at most 1,000,000: a
   binding it would decide only deeper is undecided (`timeout`), where `lean`
-  recurses as deep as its stack holds. A candidate that lowers a limit below
-  Lean's default has every binding decided by the elaborator in that limit.
+  recurses as deep as its stack holds. A `maxRecDepth` of 0, which Lean reads
+  as no limit (`set_option maxRecDepth 0`, `unlock_limits`), is above both.
+  A candidate that lowers a limit below Lean's default has every binding
+  decided by the elaborator in that limit.
   The kernel checks the binding under the
   limits of the options the candidate ended with, as `lean` checks the appended
   theorem: a statement whose own type is too deep for the kernel at that
