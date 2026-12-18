@@ -174,11 +174,12 @@ has a `status` (`checked`, `timeout`, `canceled`, `worker-exited`,
   Leaner accepts. The elaborator is asked at the recursion depth `lean`'s
   elaborator has there, two levels into the appended command (three with
   `autoImplicit` on), first with `maxHeartbeats` and `maxRecDepth` at most
-  Lean's defaults; when one of those limits stops it, the kernel binds the
-  target
-  first, and the elaborator then decides with the candidate's own limits. A
-  candidate that lowers a limit below Lean's default has every binding decided
-  by the elaborator in that limit. The kernel checks the binding under the
+  Lean's defaults; when one of those limits stops it, the elaborator decides
+  with the candidate's own limits, but with `maxRecDepth` at most 1,000,000: a
+  binding it would decide only deeper is undecided (`timeout`), where `lean`
+  recurses as deep as its stack holds. A candidate that lowers a limit below
+  Lean's default has every binding decided by the elaborator in that limit.
+  The kernel checks the binding under the
   limits of the options the candidate ended with, as `lean` checks the appended
   theorem: a statement whose own type is too deep for the kernel at that
   `maxRecDepth` is refused, whatever limits the target was checked in. A

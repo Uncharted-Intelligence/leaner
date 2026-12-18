@@ -1144,21 +1144,31 @@ class SpeedFeatures(unittest.TestCase):
                 self.assertEqual((got["ok"], got["timeout"], got["errors"]),
                                  (False, False, ["target proof does not prove the expected statement"]), (mode, got))
 
-    def test_a_binding_the_elaborator_does_not_decide_within_lean_s_default_limits_goes_to_the_kernel(self):
+    def test_a_binding_lean_s_default_limits_leave_undecided_is_decided_in_the_candidate_s_below_a_depth_cap(self):
         # A binding the kernel has not decided within its budget goes to Lean's elaborator first (B783), in the state
         # the candidate ended in. A candidate that lifts the limits (`maxHeartbeats 0`, `maxRecDepth 100000000`) made
         # it recurse until the stack overflowed: the pool's worker died, and inline the whole batch ended (`lean`
-        # aborts on this row too). The elaborator is now asked within Lean's default limits, and a binding it does not
-        # decide there goes to the kernel, as before the pre-check (B789).
+        # aborts on `lifted` and `deep` too). The elaborator was then asked within Lean's default limits, and a binding
+        # it did not decide there went to the kernel at two guesses of the universes (B789): the kernel refused
+        # `swapped`, which `lean` binds at `[v, u]`, and `deep`, which it could not reduce (B803). The elaborator now
+        # decides those in the candidate's limits with `maxRecDepth` at most 1,000,000, and a binding it would decide
+        # only deeper is undecided.
         slow = "def slowCount (n : Nat) : Nat := Nat.rec 0 (fun _ acc => acc + 1) n\n"
         lifted = "set_option maxRecDepth 100000000\nset_option maxHeartbeats 0\n"
-        rows = [dict(request("lifted", lifted + "theorem proof : 2000001 = 2000001 := rfl", header=slow),
+        swapped = ("set_option maxRecDepth 100000\ntheorem proof.{a, b} : 1000 = 1000 ∧ ∀ (α : Sort (max a b)) "
+                   "(β : Sort a), True := ⟨rfl, fun _ _ => trivial⟩")
+        rows = [dict(request("swapped", swapped, header="universe u v\n" + slow),
+                     statement="slowCount 1000 = 1000 ∧ ∀ (α : Sort (max u v)) (β : Sort v), True"),
+                dict(request("deep", lifted + "theorem proof : 2000000 = 2000000 := rfl", header=slow),
+                     statement="slowCount 2000000 = 2000000"),
+                dict(request("lifted", lifted + "theorem proof : 2000001 = 2000001 := rfl", header=slow),
                      statement="slowCount 2000000 = 2000000"),
                 request("after")]
+        deeper = ["binding not decided: Lean's elaborator would recurse deeper than 1000000 levels for it"]
         for mode in ("pool", "inline", "fork"):
-            got = {r["id"]: (r["ok"], r["errors"]) for r in batch(rows, "--mode", mode)}
-            self.assertEqual(got, {"lifted": (False, ["target proof does not prove the expected statement"]),
-                                   "after": (True, [])}, mode)
+            got = {r["id"]: (r["ok"], r["timeout"], r["errors"]) for r in batch(rows, "--mode", mode)}
+            self.assertEqual(got, {"swapped": (True, False, []), "deep": (False, True, deeper),
+                                   "lifted": (False, True, deeper), "after": (True, False, [])}, mode)
 
     def test_the_kernel_binds_the_target_in_the_limits_the_candidate_ends_with(self):
         # `lean`'s kernel checks `theorem _ : statement := @_root_.target`, appended after the candidate, under the
@@ -7418,14 +7428,15 @@ class CancellationTests(unittest.TestCase):
         self.assertEqual((got["short"]["timeout"], got["long"]["ok"]), (True, True), got)
 
     def test_a_binding_check_that_is_stopped_is_reported_as_stopped(self):
-        """A deadline or a cancellation that stops the kernel while it binds the target to the statement is
-        what the verdict reports: the kernel found nothing wrong with the proof, so no other error goes with it."""
-        # The kernel takes many seconds to see that `slowTotal` is 134545500, in millions of steps, none of them nested
-        # more than a few hundred deep; the candidate itself is instant. The candidate lifts its limits, so Lean's
-        # elaborator does not decide the binding within Lean's default limits, and the kernel binds it first, as long as
-        # it takes (B793; with the default limits the elaborator refuses it). Not a deep computation: the kernel
-        # recursing two million deep through `Nat.rec` fails on a worker's stack after a few seconds, and a stop that
-        # comes as it fails reports the kernel's error as well (B797: a deadline of 3 s on the v4.33.0 build).
+        """A deadline or a cancellation that stops the binding of the target to the statement is what the verdict
+        reports: nothing was found wrong with the proof, so no other error goes with it."""
+        # Seeing that `slowTotal` is 134545500 takes millions of steps, none of them nested more than a few hundred deep;
+        # the candidate itself is instant. The candidate lifts its limits, so Lean's elaborator does not decide the
+        # binding within Lean's default limits, and decides it in the candidate's (B803), as long as it takes: the
+        # deadline stops it (the whole binding, the kernel's check included, takes 22 s on an M5 Max; with the default
+        # limits the elaborator refuses it). Until B803 the kernel bound it first; recursing two million deep through
+        # `Nat.rec` it fails on a worker's stack, and a stop that came as it failed reported the kernel's error as well
+        # (B797: a deadline of 3 s on the v4.33.0 build).
         slow = dict(header="def slowCountFrom (k n : Nat) : Nat := Nat.rec k (fun _ acc => acc + 1) n\n"
                            "def slowRow (i : Nat) : Nat :=\n"
                            "  Nat.rec 0 (fun j acc => acc + slowCountFrom (i * 1000 + j) 300) 300\n"

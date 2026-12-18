@@ -1542,9 +1542,21 @@ private def kernelAdd (env : Environment) (d : Declaration) (limits := ownLimits
     | .interrupted => interruptedText
     | e => s!"kernel rejected `{d.getNames}`: {kernelErrorText e}"
 
-/-- What Lean's elaborator says of a binding of the target to the statement when a limit that the pre-check lowered
-stopped it (`precheckState`): the binding is decided otherwise then (`bindChecked`). Never an error of a verdict. -/
+/-- What Lean's elaborator says of a binding of the target to the statement when a limit that Leaner lowered stopped it
+(`precheckState`, `withRecDepthAtMost`): it decides nothing (`bindClosure`). Never an error of a verdict. -/
 private def undecidedText := "binding not decided within Lean's default limits"
+
+/-- The deepest recursion Leaner lets Lean's elaborator go to when it binds a target in limits the candidate lifted
+(`bindClosure`). `lean` recurses as deep as its stack holds there, and a candidate with `maxRecDepth` 100000000 took
+the stack, and its worker, down (B789). A binding of `slowCount n` takes about two levels a step and 440 bytes of
+stack a level: at this cap, 440 MB of a worker's 1 GB. `lean`, in a stack of the same size, binds `slowCount 1000000`
+there and overflows at `slowCount 2000000`. -/
+private def bindingRecDepthCap : Nat := 1000000
+
+/-- The error of a binding that Lean's elaborator would decide only past `bindingRecDepthCap`: undecided, a timeout
+(`unsettledError?`), as `lean`, recursing deeper, may take the target there. -/
+private def deeperText :=
+  s!"binding not decided: Lean's elaborator would recurse deeper than {bindingRecDepthCap} levels for it"
 
 /-- The error of a first attempt, unless a later attempt was interrupted: that one says nothing yet. -/
 private def firstUnlessInterrupted (first later : String) : String :=
@@ -1854,38 +1866,6 @@ private def expectedType (cs : Command.State) (statement : String) (rl := false)
     unless result.errors.isEmpty do throw <| IO.userError (String.intercalate "\n" result.errors.toList)
     return { mentioned := value.1, inContext? := value.2, aux := addedNames cs.env state.env, env := state.env }
 
-/-- What a universe parameter of the target stands for, where a level of the target's type and one of the
-statement's run in parallel. The first place a parameter is met decides. -/
-private partial def matchLevel (p l : Level) (found : NameMap Level) : NameMap Level :=
-  match p, l with
-  | .param n, l => if found.contains n then found else found.insert n l
-  | .succ p, .succ l => matchLevel p l found
-  | .max p q, .max l m | .imax p q, .imax l m => matchLevel q m (matchLevel p l found)
-  | _, _ => found
-
-/-- `matchLevel` wherever the target's type and the statement's run in parallel, within a budget of nodes. Where
-the two part nothing is read: this only proposes universes for the target, and the kernel judges the proposal. -/
-private partial def matchLevels (p e : Expr) : StateM (NameMap Level × Nat) Unit := do
-  let (found, budget) ← get
-  if budget == 0 then return
-  set (found, budget - 1)
-  match p, e with
-  | .sort u, .sort v => modify fun (found, n) => (matchLevel u v found, n)
-  | .const _ us, .const _ vs => modify fun (found, n) => ((us.zip vs).foldl (fun f (u, v) => matchLevel u v f) found, n)
-  | .app f a, .app g b => matchLevels f g; matchLevels a b
-  | .forallE _ d b _, .forallE _ d' b' _ | .lam _ d b _, .lam _ d' b' _ => matchLevels d d'; matchLevels b b'
-  | .letE _ t v b _, .letE _ t' v' b' _ => matchLevels t t'; matchLevels v v'; matchLevels b b'
-  | .mdata _ p, e | p, .mdata _ e => matchLevels p e
-  | .proj _ _ p, .proj _ _ e => matchLevels p e
-  | _, _ => pure ()
-
-/-- Universe arguments for the target under which its type may be the statement's, read off the two types. A
-candidate may name its universes in another order than the statement does, or keep apart universes the statement
-identifies. `none` when a parameter of the target stands nowhere the statement has a level. -/
-private def universesFor (actual : TheoremVal) (expected : AxiomVal) : Option (List Level) :=
-  let found := ((matchLevels actual.type expected.type).run ({}, 100000)).2.1
-  actual.levelParams.mapM found.find?
-
 /-- The trusted statement a check bound its target to: the kernel checked that `@target.{levels}` has type `type`,
 a closure of the statement over the universes `levelParams`. -/
 structure Binding where
@@ -1919,18 +1899,6 @@ private def bindWith (env : Environment) (target : Name) (expected : AxiomVal) (
   let bound ← kernelAdd env decl limits |>.mapError
     (firstUnlessInterrupted "target proof does not prove the expected statement")
   return (bound, fresh, { levelParams := expected.levelParams, type := expected.type, levels })
-
-/-- Bind the target to one closure of the statement: at the statement's universes in order, which is how both
-name them when the candidate states the theorem as the statement does, and otherwise at the universes read off
-the two types. The error is the first attempt's. -/
-private def bindTo (env : Environment) (target : Name) (actual : TheoremVal) (expected : AxiomVal)
-    (limits : KernelLimits) : Except String (Environment × Name × Binding) :=
-  let inOrder := if actual.levelParams.length == expected.levelParams.length
-    then bindWith env target expected (expected.levelParams.map mkLevelParam) limits
-    else throw "target universe parameters differ from expected statement"
-  match inOrder, universesFor actual expected with
-  | .error e, some levels => (bindWith env target expected levels limits).mapError (firstUnlessInterrupted e)
-  | result, _ => result
 
 /-- Of the universe parameters `left`, those that `isDefEq` is not sure to meet, up to `+ k`, as the universe of a
 sort or a universe argument of a type former, when it compares `e` with `e` at other universes (`boundInOrder`). It is
@@ -2048,10 +2016,11 @@ private def markInterrupted (r : Result) : IO Result := do
     if r.unsettled then return { r with ok := false, timedOut := true }
     return r
 
-/-- Whether `e` is the failure of a statement that is not settled (`expectedType`). Only the trusted context's and the
-kernel's exceptions reach the handlers that ask: a candidate's own errors are messages (`diagnostics`). -/
+/-- Whether `e` is the failure of a statement that is not settled (`expectedType`), or of a binding (`deeperText`). Only
+the trusted context's, the binding's and the kernel's exceptions reach the handlers that ask: a candidate's own errors
+are messages (`diagnostics`). -/
 private def unsettledError? (e : IO.Error) : Bool :=
-  e.toString == notElaboratedAgainText
+  e.toString == notElaboratedAgainText || e.toString == deeperText
 
 /-- The recursion depth at which `lean`'s elaborator unifies `@_root_.target` with the statement in
 `theorem _ : statement := @_root_.target` appended after the candidate: two levels into the command, and one more where
@@ -2084,6 +2053,13 @@ private def precheckState (cs : Command.State) : Command.State × Bool :=
       | sc :: rest => { sc with opts := cap sc.opts } :: rest
       | [] => [] }, true)
 
+/-- `cs` with its `maxRecDepth` at most `depth`, in the command state, which the elaborator runs with, and in the
+innermost scope's options, and whether that lowered it. -/
+private def withRecDepthAtMost (cs : Command.State) (depth : Nat) : Command.State × Bool :=
+  if cs.maxRecDepth ≤ depth then (cs, false) else
+  let cap (opts : Options) : Options := if maxRecDepth.get opts > depth then maxRecDepth.set opts depth else opts
+  ({ cs with maxRecDepth := depth, scopes := cs.scopes.modifyHead fun sc => { sc with opts := cap sc.opts } }, true)
+
 /-- Whether the candidate's limits are at least Lean's defaults: `maxHeartbeats` 0 or at least its default, and the
 command state's `maxRecDepth`, which the elaborator runs with, at least its default. -/
 private def defaultLimitsOrMore (cs : Command.State) : Bool :=
@@ -2110,16 +2086,19 @@ It unifies at the recursion depth `lean` has there (`bindingRecDepth`).
 The kernel unfolds every definition, `@[irreducible]` and `seal`ed ones included: it bound `theorem t : 2 + 2 = 4` to
 `f 2 = 4` for an irreducible `f`, which `lean` refuses (B436). Unlike `lean`, Leaner tries no coercion. Decided in `cs`,
 the state the candidate ended in, with its options and attributes, as `lean` decides it there; with `precheck`, in
-`precheckState`'s limits, where an error that a lowered limit may have caused decides nothing (`undecidedText`). An
-interruption fails as `interruptedText`. -/
+`precheckState`'s limits, where an error that a lowered limit may have caused decides nothing (`undecidedText`); with
+`depthCap`, in the candidate's limits with `maxRecDepth` at most that, where reaching a lowered `maxRecDepth` decides
+nothing. An interruption fails as `interruptedText`. -/
 private def elaboratorUniverses (cs : Command.State) (target : Name) (actual : TheoremVal) (type : Expr)
-    (precheck := false) : IO (Except String (List Level)) := do
+    (precheck := false) (depthCap : Option Nat := none) : IO (Except String (List Level)) := do
   let notBound := "target proof does not prove the expected statement"
   let input := Parser.mkInputContext "" "<statement>"
   let context : Command.Context := {
     fileName := input.fileName, fileMap := input.fileMap, snap? := none, cancelTk? := none
     currRecDepth := bindingRecDepth cs }
-  let (cs, lowered) := if precheck then precheckState cs else (cs, false)
+  let (cs, lowered) := if precheck then precheckState cs else match depthCap with
+    | some depth => withRecDepthAtMost cs depth
+    | none => (cs, false)
   let unify : TermElabM (Except String (List Level)) := do
     let levels ← actual.levelParams.mapM fun _ => Meta.mkFreshLevelMVar
     let actualType := actual.type.instantiateLevelParams actual.levelParams levels
@@ -2133,7 +2112,9 @@ private def elaboratorUniverses (cs : Command.State) (target : Name) (actual : T
   let outcome ← ((Command.liftTermElabM unify).run context |>.run cs).toIO'
   let result : Except String (List Level) := match outcome with
     | .ok (result, _) => result
-    | .error e => .error (if e.isInterrupt then interruptedText else if lowered then undecidedText else notBound)
+    | .error e =>
+      .error (if e.isInterrupt then interruptedText
+        else if lowered && (precheck || e.isMaxRecDepth) then undecidedText else notBound)
   let said := match result with
     | .ok levels => s!"at {levels}"
     | .error e => e
@@ -2144,13 +2125,14 @@ private def elaboratorUniverses (cs : Command.State) (target : Name) (actual : T
 `theorem _ : statement := @_root_.target` after the candidate: at the universes Lean's elaborator finds
 (`elaboratorUniverses`), at which the kernel then checks the binding (`bindWith`). A target stated as the closure is,
 whose universes Lean's unifier is sure to bind in order (`boundInOrder`) within its recursion limit (`withinDepth`), is
-bound in order without asking the elaborator. The elaborator is
-asked within Lean's default limits first (`precheckState`), so that a candidate that lifts its limits cannot make
-Leaner's check recurse until the stack overflows (B789): when one of those limits stops it, the kernel binds first
-(`bindTo`), and only a binding the kernel takes is decided by the elaborator in the candidate's own limits, as `lean`
-decides it. A candidate that lowers a limit below Lean's default always gets the elaborator, in its limits: there one of
-them may stop Lean's unifier even where it would bind in order. The kernel checks every binding under the limits of the
-options the candidate ended with, as `lean` checks the appended theorem (B799). -/
+bound in order without asking the elaborator. The elaborator is asked within Lean's default limits first
+(`precheckState`), so that a candidate that lifts its limits cannot make Leaner's check recurse until the stack
+overflows (B789). When one of those limits stops it, it decides in the candidate's own limits, with `maxRecDepth` at
+most `bindingRecDepthCap`, and a binding it would decide only deeper is undecided (`deeperText`). The kernel's two
+guesses at the universes, which decided first there, refused targets that `lean` binds at other universes (B803). A
+candidate that lowers a limit below Lean's default always gets the elaborator, in its limits: there one of them may
+stop Lean's unifier even where it would bind in order. The kernel checks every binding under the limits of the options
+the candidate ended with, as `lean` checks the appended theorem (B799). -/
 private def bindClosure (cs : Command.State) (checked : Environment) (target : Name) (actual : TheoremVal)
     (closure : AxiomVal) : IO (Except String (Environment × Name × Binding)) := do
   let limits := limitsOf (candidateOptions cs)
@@ -2161,14 +2143,9 @@ private def bindClosure (cs : Command.State) (checked : Environment) (target : N
   | .error e =>
     unless e == undecidedText do return .error e
     ParallelBlocks.note s!"validate: the elaborator did not decide the binding of {target} within Lean's default limits"
-    match bindTo checked target actual closure limits with
-    | .error e => return .error e
-    | .ok (bound, fresh, binding) =>
-      match ← elaboratorUniverses cs target actual closure.type with
-      | .error e => return .error e
-      | .ok levels =>
-        if levels == binding.levels then return .ok (bound, fresh, binding)
-        return bindWith checked target closure levels limits
+    match ← elaboratorUniverses cs target actual closure.type (depthCap := some bindingRecDepthCap) with
+    | .ok levels => return bindWith checked target closure levels limits
+    | .error e => return .error (if e == undecidedText then deeperText else e)
 
 /-- The error `lean` reports where `theorem _ : statement := @_root_.target` names a target the candidate deprecated:
 Lean's deprecation linter warns there (`Linter.checkDeprecated`), in the options the candidate ended with, and
@@ -2188,7 +2165,8 @@ private def deprecationError? (cs : Command.State) (target : Name) : IO (Option 
   return none
 
 /-- Bind the target to the statement (`bindClosure`) under its closure over the variables it mentions, then under the
-closure Lean gives a theorem stated in the header's scope; when neither fits, the error is the first one's. -/
+closure Lean gives a theorem stated in the header's scope; when neither fits, the error is the first one's, unless
+one of them is not decided (`deeperText`): then neither is. -/
 private def bindChecked (cs : Command.State) (checked : Environment) (target : Name) (expected : Statement) :
     IO (Except String (Environment × Name × Binding)) := do
   let some (.thmInfo actual) := checked.toKernelEnv.find? target | return .error "target is not a theorem"
@@ -2199,7 +2177,7 @@ private def bindChecked (cs : Command.State) (checked : Environment) (target : N
     | .ok bound => return .ok bound
     | .error e =>
       if e == interruptedText then return .error e
-      if first.isNone then first := some e
+      if first.isNone || e == deeperText then first := some e
   return .error (first.getD "target proof does not prove the expected statement")
 
 private def validate (base : Environment) (cs : Command.State) (expected : Statement) (target : Name) (rl : Bool)
@@ -2349,7 +2327,7 @@ def checkPrepared (prepared : PreparedTheorem) (cmd : String)
       if checked.ok then onAccepted run.state.env (prepared.headerNames ++ addedNames prepared.checked run.state.env)
       pure { checked with
         decls, axioms, warnings := result.warnings ++ header.warnings }
-  catch e => pure { errors := #[e.toString] }
+  catch e => pure { errors := #[e.toString], unsettled := unsettledError? e }
   markInterrupted { result with elapsedMs := (← IO.monoMsNow) - start }
 
 /-- Elaborate against the already closed trusted type without registering the target.
