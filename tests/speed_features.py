@@ -2508,6 +2508,30 @@ class SpeedFeatures(unittest.TestCase):
                         if not ok:
                             self.assertTrue(any("maximum number of heartbeats" in e for e in row["errors"]), row)
 
+    def test_what_lean_realizes_for_a_declared_constant_counts_as_without_shared_instances(self):
+        # Lean realizes what a later command needs of a constant (the equation lemmas of `simp [h]`, a matcher's
+        # splitter, a functional induction principle) under the options the constant was declared with, and keeps it, a
+        # failure included, for the process. Those were the shared scope's options for the commands of a whole file
+        # (S298) and of a trusted header, so estimates were charged against the declaration's `maxHeartbeats`, and the
+        # command elaborated again doing the work took the failure that was kept: with `h` at a limit of 550, `lean`
+        # accepts the file and the header's candidate, which Leaner refused (B863: the file; B864: the header). A
+        # candidate that declares `h` itself declares it again when elaborated again. At every limit, each verdict is
+        # now the one without shared instances.
+        arms = "".join(f"  | {9000 + i} => {i}\n" for i in range(12))
+        proof = "theorem t : h 5 = 1000 := by simp [h]"
+        files, requests = [], []
+        for limit in range(400, 800, 25):
+            h = f"set_option maxHeartbeats {limit} in\ndef h : Nat → Nat\n" + arms + "  | _ => 1000\n"
+            files.append(dict(id=f"file{limit}", cmd="import Lean\n" + h + proof + "\n"))
+            requests += [dict(id=f"header{limit}", header=h, statement="h 5 = 1000", target="t", cmd=proof),
+                         dict(id=f"candidate{limit}", statement="True", target="t",
+                              cmd=h + "theorem t : True := by\n  have : h 5 = 1000 := by simp [h]\n  trivial")]
+        for rows, flags in ((files, ("--files",)), (requests, ())):
+            shared, plain = ({r["id"]: r["ok"] for r in batch(rows, "--mode", "pool", "--jobs", "1", *flags, *more)}
+                             for more in ((), ("--no-shared-instances",)))
+            self.assertEqual(shared, plain, flags)
+            self.assertEqual(set(plain.values()), {False, True}, plain)
+
     def test_only_the_command_in_doubt_of_a_whole_file_is_elaborated_again(self):
         # Each command of a whole file is decided before the next one begins (S298): the commands around the one whose
         # count passes half of its limit run once. That one's first elaboration leaves nothing behind but what its code

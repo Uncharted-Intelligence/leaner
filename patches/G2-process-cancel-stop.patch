@@ -294,7 +294,7 @@ index 512ba0f..40a6d13 100644
          setEnv env
          return
 diff --git a/src/Lean/CoreM.lean b/src/Lean/CoreM.lean
-index ce7c637..9468354 100644
+index ce7c637..608eac5 100644
 --- a/src/Lean/CoreM.lean
 +++ b/src/Lean/CoreM.lean
 @@ -2,6 +2,7 @@
@@ -688,6 +688,34 @@ index ce7c637..9468354 100644
    let t ← BaseIO.mapTask checkAct env.checked
    -- Do not display reporting range; most uses of `addDecl` are for registering auxiliary decls
    -- users should not worry about and other callers can add a separate task with ranges
+@@ -858,9 +1158,26 @@ def logMessageKind (kind : Name) : CoreM Bool := do
+     modify fun s => { s with messages.loggedKinds := s.messages.loggedKinds.insert kind }
+     return true
+ 
++/-- Leaner: `opts` without the options of a checked run (`synthInstance.sharedScope`,
++`synthInstance.sharedDefEqWorkAdmission`, `synthInstance.stuckMemo`), which take answers from elsewhere and charge
++estimates for them: as `lean` has them. `opts` itself where it holds none of them, as in `lean`: erasing an option
++makes the options again, and every object made counts as a heartbeat. -/
++def _root_.Lean.Options.withoutSharing (opts : Options) : Options :=
++  let erase (o : Options) (k : Name) : Options := if o.contains k then o.erase k else o
++  erase (erase (erase opts Options.sharedScopeName) `synthInstance.sharedDefEqWorkAdmission) `synthInstance.stuckMemo
++
++-- Leaner: a constant's realizations (equation lemmas, splitters, functional induction) run under the options of its
++-- declaration without those of a checked run (`Options.withoutSharing`), so that they count heartbeats as `lean` does.
++-- What one realizes is kept for the process, a failure included, and a command elaborated again doing the work
++-- (`Lean.Turbo`'s near-limit rule) does not realize it again: the second elaboration took a failure that estimates in
++-- the declaration's limit had made (B863, B864). Erasing them is no work of `lean`'s: not counted as heartbeats.
+ @[inherit_doc Environment.enableRealizationsForConst]
+ def enableRealizationsForConst (n : Name) : CoreM Unit := do
+-  let env ← (← getEnv).enableRealizationsForConst (← getOptions) n
++  let opts ← getOptions
++  let heartbeats ← IO.getNumHeartbeats
++  let opts := opts.withoutSharing
++  IO.setNumHeartbeats heartbeats
++  let env ← (← getEnv).enableRealizationsForConst opts n
+   setEnv env
+ 
+ private def mapErrorImp (x : CoreM α) (f : MessageData → MessageData) : CoreM α := do
 diff --git a/src/Lean/Elab/Command.lean b/src/Lean/Elab/Command.lean
 index d1bb776..313eadf 100644
 --- a/src/Lean/Elab/Command.lean

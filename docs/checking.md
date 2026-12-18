@@ -279,7 +279,12 @@ elsewhere, and an estimate for what native code answers, which can be
 more or less than doing it would cost; one whose count
 overflows a limit only through such charges, or passes half its `maxHeartbeats`
 while they stand, is elaborated again doing the work, and that elaboration
-decides ([performance](performance.md#repeated-work)); a typeclass search's own
+decides ([performance](performance.md#repeated-work)). What Lean realizes for a
+constant that a candidate, its header or a file declares (the equation lemmas
+`simp [f]` uses, a matcher's splitter, a functional induction principle) is
+realized without such charges, as `lean` realizes it: Lean keeps a realization,
+a failure included, for the rest of the process, so a command elaborated again
+would not realize it again. A typeclass search's own
 limit is watched so only when it is set away from its default, and at its
 default for those estimates alone, so that there it can be met later than in
 `lean` with shared answers.

@@ -1246,9 +1246,7 @@ is elaborated in with `--no-shared-instances`), nor the stuck memo (`synthInstan
 work these skip and charge. The options are erased, which turns them off (their defaults), so that the scopes a header
 elaborated again leaves hold only the values the header set itself (`sharingOptsUnset`). -/
 private def withoutSharedScope (cs : Command.State) : Command.State :=
-  { cs with scopes := cs.scopes.map fun s =>
-      { s with opts := ((s.opts.erase Options.sharedScopeName).erase `synthInstance.sharedDefEqWorkAdmission)
-        |>.erase `synthInstance.stuckMemo } }
+  { cs with scopes := cs.scopes.map fun s => { s with opts := s.opts.withoutSharing } }
 
 /-- `opts` with each option of `sharingOpts` set where `opts` holds no value for it. The scopes that a header elaborated
 again without the shared scope leaves (`withoutSharedScope` erased these options) then share as those of its first
