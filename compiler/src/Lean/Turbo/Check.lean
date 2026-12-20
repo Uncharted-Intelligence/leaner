@@ -1113,6 +1113,12 @@ which read them (B937). -/
 def keepsInfoTrees (text lead : String) : IO Bool :=
   return readsInfoTrees text || readsInfoTrees lead || (← reuseConfigRef.get).linters
 
+/-- `act` with `infoTreesKept` set to `kept` on this thread, and put back after: by each path that elaborates a text, a
+candidate's (`runText`), a proof's (`checkProofOfMentioned`) or a tactic server's request (`Engine.runCmdM`), B944. -/
+def withInfoTreesKept (kept : Bool) (act : IO α) : IO α := do
+  let saved ← swapInfoTreesKept kept
+  try act finally discard <| swapInfoTreesKept saved
+
 /-- `each` elaborates a command in a state, with the function that it is given for that (`elaborateFileCommand`). -/
 private partial def runTextIn (cs : Command.State) (src : String) (header := false)
     (rl := false) (restrictOptions := rl) (snaps? : Option CandidateSnaps := none)
@@ -1252,9 +1258,8 @@ private def runText (cs : Command.State) (src : String) (header := false)
     (record? : Option (Nat × IO.Ref (Array HeaderStep)) := none)
     (fileName := "<check>") (fileHeader := false) (lead := "")
     (each : (Command.State → IO Run) → Command.State → IO Run := fun elaborate cs => elaborate cs) : IO Run := do
-  let saved ← swapInfoTreesKept (← keepsInfoTrees src lead)
-  try runTextIn cs src header rl restrictOptions snaps? prefix? record? fileName fileHeader lead each
-  finally discard <| swapInfoTreesKept saved
+  withInfoTreesKept (← keepsInfoTrees src lead) <|
+    runTextIn cs src header rl restrictOptions snaps? prefix? record? fileName fileHeader lead each
 
 private def diagnostics (run : Run) : IO Result := do
   let mut result : Result := { policy := run.policy, unsettled := run.unsettled }
@@ -2596,18 +2601,21 @@ private def checkProofOfMentioned (prepared : PreparedTheorem) (proof : String)
     let trees := reads || prepared.state.infoState.enabled
     let initial := if reads && !prepared.state.infoState.enabled then
       { prepared.state with infoState.enabled := true } else prepared.state
-    let (elaborated, _, _, settled) ← elaborateDoingTheWork initial
-      (fun | .ok (_, state) => state.messages.hasErrors | .error _ => true)
-      (fun _ text => .error (.error .missing text)) (beforeAgain := setLibraryState prepared.library)
-      fun again state => withDeferredProofDecls do
-        -- `lean` elaborates a theorem's proof in a task, whose kernel heartbeat count starts at 0 (B341). Made again,
-        -- it has no helpers (B653).
-        let outcome ← withFreshKernelCount <|
-          ParallelBlocks.request (helpers := !again && !trees) ((elaborateProof prepared stx).run context |>.run state).toIO'
-        -- Its tasks end while the log of charges is on, as a command's do (`elaborate`), so that an overflow in one
-        -- of them is noted for it (review-c29 D3, B296).
-        if let .ok (_, state) := outcome then discard <| tasksEnded state
-        return outcome
+    -- Where its code turns them off, its tactics keep the goals they solved, as `lean`'s do (B944).
+    let (elaborated, _, _, settled) ← withInfoTreesKept (← keepsInfoTrees proof prepared.lead) <|
+      elaborateDoingTheWork initial
+        (fun | .ok (_, state) => state.messages.hasErrors | .error _ => true)
+        (fun _ text => .error (.error .missing text)) (beforeAgain := setLibraryState prepared.library)
+        fun again state => withDeferredProofDecls do
+          -- `lean` elaborates a theorem's proof in a task, whose kernel heartbeat count starts at 0 (B341). Made again,
+          -- it has no helpers (B653).
+          let outcome ← withFreshKernelCount <|
+            ParallelBlocks.request (helpers := !again && !trees)
+              ((elaborateProof prepared stx).run context |>.run state).toIO'
+          -- Its tasks end while the log of charges is on, as a command's do (`elaborate`), so that an overflow in one
+          -- of them is noted for it (review-c29 D3, B296).
+          if let .ok (_, state) := outcome then discard <| tasksEnded state
+          return outcome
     unsettled.set !settled
     match elaborated with
     | .error e => pure { errors := #[← exceptionText e] }

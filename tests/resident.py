@@ -622,6 +622,20 @@ class BatchTests(unittest.TestCase):
                                        proof=proof.format("close_all")))
         self.assertTrue(closed["ok"], closed)
 
+    def test_a_proof_checked_alone_keeps_the_goals_it_solved_where_code_turned_info_trees_off(self):
+        # As `SpeedFeatures.test_a_tactic_keeps_the_goals_it_solved_where_code_turned_info_trees_off_as_in_lean`, for
+        # `check-proof`, which did not set `Lean.Turbo.infoTreesKept` for a proof that names what reads info trees
+        # (B944).
+        header = ('open Lean Elab Tactic in\nelab "expect_unpruned " t:tactic : tactic => do\n  evalTactic t\n'
+                  '  if (← getGoals).isEmpty then throwError "the solved goal was pruned"\n')
+        prepared = self.server.send(dict(id="p", op="prepare", target="proof", statement="∃ n : Nat, n = 2",
+                                         header=header))
+        self.assertEqual(prepared["status"], "prepared", prepared)
+        proof = ("by\n  run_tac Lean.Elab.modifyInfoState fun s => { s with enabled := false }\n"
+                 "  apply Exists.intro\n  expect_unpruned (exact rfl)")
+        checked = self.server.send(dict(id="c", op="check-proof", handle=prepared["handle"], proof=proof))
+        self.assertTrue(checked["ok"], checked)
+
     def test_a_proof_may_use_the_instance_variables_a_theorem_takes(self):
         # Lean gives a theorem the instance variables that depend only on variables it takes, also when its
         # statement does not mention them: the proof of `check-proof` may need one, as a candidate's may.

@@ -273,10 +273,11 @@ did, as `lean` elaborates such a proof in a task that starts with them, and
 whole files always have them. Code that reaches one of these through a name it
 builds, or that reads the trees, or whether they are on, without naming them
 (through a numbered field of `Core.State`, say), finds none, and can be judged
-otherwise than by `lean`. Without the trees, a tactic still drops the goals it
-solved when it ends, as `lean`'s does where it records the tactic in them, so
-that code that reads the goals after running a tactic finds those that `lean`
-leaves. A candidate's main module has no name, where `lean FILE`
+otherwise than by `lean`. Where the checker leaves the trees out, a tactic still
+drops the goals it solved when it ends, as `lean`'s does where it records the
+tactic in them, so that code that reads the goals after running a tactic finds
+those that `lean` leaves; where code of a text that has them turned them off,
+its tactics keep those goals, as `lean`'s do. A candidate's main module has no name, where `lean FILE`
 names it after the file's path: a hygienic name that a macro introduces, as `+`
 does, carries the module's name, at about 70 heartbeats for each part of it. What the snapshots
 the checker keeps of a candidate need (`--candidate-snapshots`) is not counted,

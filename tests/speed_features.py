@@ -7525,6 +7525,28 @@ class SpeedFeatures(unittest.TestCase):
                 if tactic == "close_all":
                     self.assertTrue(step.get("proved"), step)
 
+    def test_a_tactic_keeps_the_goals_it_solved_where_code_turned_info_trees_off_as_in_lean(self):
+        # Where code of a text that has info trees where `lean` has them turned them off, `lean`'s tactics record
+        # nothing and leave the goals they solved, as the checker's do in a candidate, which sets
+        # `Lean.Turbo.infoTreesKept` for its length (B939). The tactic server did not set it for a step that names what
+        # reads them, and its tactics dropped those goals: one of the proof's own that expects a goal left refused a
+        # proof that `lean` accepts (B944); nor did `check-proof` (`resident.py`,
+        # `BatchTests.test_a_proof_checked_alone_keeps_the_goals_it_solved_where_code_turned_info_trees_off`).
+        tactics = ('open Lean Elab Tactic in\nelab "expect_unpruned " t:tactic : tactic => do\n  evalTactic t\n'
+                   '  if (← getGoals).isEmpty then throwError "the solved goal was pruned"\n')
+        # `modifyInfoState` names what reads them (`Lean.Turbo.readsInfoTrees`).
+        steps = ("run_tac Lean.Elab.modifyInfoState fun s => { s with enabled := false }\n"
+                 "  apply Exists.intro\n  expect_unpruned (exact rfl)")
+        row = dict(id="candidate", target="proof", statement="∃ n : Nat, n = 2",
+                   cmd=tactics + "\ntheorem proof : ∃ n : Nat, n = 2 := by\n  " + steps)
+        verdict, = batch([row], "--mode", "pool", "--jobs", "1")
+        self.assertTrue(verdict["ok"], verdict)
+        with Server("--mode", "tactic") as p:
+            root = p.call(op="init", decl="theorem proof : ∃ n : Nat, n = 2 := by", preamble=tactics)
+            step = p.call(op="apply", state=root["state"], tactic=steps.replace("\n  ", "\n"))
+            self.assertNotIn("error", step, step)
+            self.assertTrue(step.get("proved"), step)
+
 
 BUSY = ("theorem proof : True := by\n"
         "  run_tac do\n"
