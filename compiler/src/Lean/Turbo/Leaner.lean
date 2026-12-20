@@ -274,10 +274,6 @@ private def firstError (v : Json) : String :=
   | some e => e.trimAscii.toString
   | none => "rejected"
 
-/-- How the engine's error for a binding it leaves undecided begins (`deeperText` and `undecidedText` in
-`Lean.Turbo.Check`): one that Lean's elaborator would decide only deeper than Leaner lets it recurse. -/
-def bindingNotDecided := "binding not decided"
-
 /-- A time limit as the report gives it: in seconds when it is whole seconds, else in milliseconds. -/
 def limitText (ms : Nat) : String :=
   if ms % 1000 == 0 then s!"{ms / 1000} s" else s!"{ms} ms"
@@ -294,7 +290,9 @@ whatever `--deadline-ms` or the proof's own `deadline_ms` had been. A proof with
 `timeout` only in the second case, when too little was left before its worker's hard limit, `--timeout` + 30 s: the
 report said it took longer than 0 s (B593). A binding that Lean's elaborator would decide only deeper than Leaner
 lets it recurse is undecided too, and answered `timeout`, however early: the report gives the engine's error for it,
-which says so (`bindingNotDecided`), where it said the proof took longer than its deadline (B872).
+which says so, where it said the proof took longer than its deadline (B872). The engine flags such a verdict
+(`undecided_binding`); the report went by whether the first error began with "binding not decided", which in an
+unsettled run (B281, B288) is the candidate's own message, and gave a candidate's message as the reason (B884).
 
 Two answers are not verdicts, and leave the proof not checked: the engine's own, `"checked": false`, for a proof that
 no worker was left to check, once crashes and `--timeout` kills had used up its spares; and `canceled`, a check that
@@ -308,8 +306,7 @@ def readVerdict (line : String) (deadlineMs : String → Nat) : Except String Ve
     return { id, outcome := .unchecked, reason := noWorkerLeft }
   if get "canceled" then return { id, outcome := .unchecked, reason := firstError v }
   if get "timeout" then
-    let error := firstError v
-    if error.startsWith bindingNotDecided then return { id, outcome := .wrong, reason := error }
+    if get "undecided_binding" then return { id, outcome := .wrong, reason := firstError v }
     let ms := deadlineMs id
     let reason := if ms == 0 then "was not decided before its worker's hard limit, `--timeout` + 30 s"
       else s!"took longer than {limitText ms}"

@@ -148,6 +148,7 @@ private def resultJson (id : Json) (r : Result) (status := "checked") : Json :=
     ("axioms", toJson r.axioms), ("bad_axioms", toJson r.badAxioms),
     ("used_sorry", toJson (r.axioms.contains "sorryAx")),
     ("canceled", toJson r.canceled), ("timeout", toJson r.timedOut)] ++
+    (if r.undecidedBinding then [("undecided_binding", toJson true)] else []) ++
     (r.policy.toList.map fun p => ("policy", toJson p))
 
 private def decodeRequest (json : Json) : Except String Request := do

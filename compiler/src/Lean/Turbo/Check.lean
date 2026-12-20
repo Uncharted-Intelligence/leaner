@@ -80,6 +80,11 @@ structure Result where
   the check was being stopped: a rejection that may be false, or an acceptance refused (`elaborateDoingTheWork`). The
   check is then undecided, a timeout (`markInterrupted`; B281, B288). -/
   unsettled : Bool := false
+  /-- The binding of the target is undecided: Lean's elaborator would decide it only deeper than Leaner lets it recurse
+  (`deeperText`). Set where the binding's exception is caught, which a candidate's errors never reach, and cleared where
+  a deadline or a cancellation stopped the check, which is then its reason (`markInterrupted`). Reports tell such a
+  timeout by this flag, not by the text of the first error, which in an unsettled run is the candidate's own (B884). -/
+  undecidedBinding : Bool := false
 
 /-- The references in which a file's or a request's commands can keep state for the commands after them, outside Lean's
 command state: those that the imported libraries made with `initialize` (an `[init]` declaration of type `IO.Ref` or
@@ -2006,9 +2011,11 @@ private def markInterrupted (r : Result) : IO Result := do
   -- past its deadline unseen. Read here, the deadline stops it all the same.
   let seen ← Lean.Turbo.interrupted
   let stopped := if seen == 0 && (← Lean.Turbo.deadlinePassed) then 2 else seen
+  -- What stopped the check is then its reason, not a binding it left undecided (`Result.undecidedBinding`).
   match stopped with
-  | 1 => return { r with ok := false, canceled := true, errors := #["canceled"] ++ errors }
-  | 2 => return { r with ok := false, timedOut := true, errors := #["deadline exceeded"] ++ errors }
+  | 1 => return { r with ok := false, canceled := true, undecidedBinding := false, errors := #["canceled"] ++ errors }
+  | 2 =>
+    return { r with ok := false, timedOut := true, undecidedBinding := false, errors := #["deadline exceeded"] ++ errors }
   | _ =>
     -- A verdict that rests on an elaboration not made again doing the work, an acceptance refused or a rejection, is
     -- undecided, as a check that its deadline stopped is (B281, B288): by the run's flag, not by the text of its
@@ -2021,6 +2028,11 @@ the trusted context's, the binding's and the kernel's exceptions reach the handl
 are messages (`diagnostics`). -/
 private def unsettledError? (e : IO.Error) : Bool :=
   e.toString == notElaboratedAgainText || e.toString == deeperText
+
+/-- The result of a check that `e` ended, which says whether it is not settled (`unsettledError?`) and whether its
+binding is undecided (`Result.undecidedBinding`), by the exception, which a candidate's errors never are. -/
+private def failedResult (e : IO.Error) : Result :=
+  { errors := #[e.toString], unsettled := unsettledError? e, undecidedBinding := e.toString == deeperText }
 
 /-- The recursion depth at which `lean`'s elaborator unifies `@_root_.target` with the statement in
 `theorem _ : statement := @_root_.target` appended after the candidate: two levels into the command, and one more where
@@ -2258,7 +2270,7 @@ def prepare (base : Command.State) (target statement : String) (header := "") (r
         state := expected.after run.state, checked, expected, target := target.toName, rl, headerResult := result,
         headerNames := names, snaps, library := run.library, lead := headerLead header : PreparedTheorem } else none
       pure (result, prepared)
-  catch e => pure ({ errors := #[e.toString], unsettled := unsettledError? e }, none)
+  catch e => pure (failedResult e, none)
   let result := { result with elapsedMs := (← IO.monoMsNow) - start }
   -- A preparation that a deadline or a cancellation stopped says so, as a check does; one that finished
   -- is kept, whatever the clock says now.
@@ -2336,7 +2348,7 @@ def checkPrepared (prepared : PreparedTheorem) (cmd : String)
       if checked.ok then onAccepted run.state.env (prepared.headerNames ++ addedNames prepared.checked run.state.env)
       pure { checked with
         decls, axioms, warnings := result.warnings ++ header.warnings }
-  catch e => pure { errors := #[e.toString], unsettled := unsettledError? e }
+  catch e => pure (failedResult e)
   markInterrupted { result with elapsedMs := (← IO.monoMsNow) - start }
 
 /-- Elaborate against the already closed trusted type without registering the target.
@@ -2828,7 +2840,7 @@ def check (base : Command.State) (req : Request) (rl : Bool)
         if checked.ok then
           timed (some axiomsMs) fun _ => onAccepted run.state.env (addedNames base.env run.state.env) binding
         pure { checked with warnings := result.warnings ++ headerResult.warnings }
-  catch e => pure { errors := #[e.toString], unsettled := unsettledError? e }
+  catch e => pure (failedResult e)
   ParallelBlocks.requestDone
   let elapsed := (← IO.monoMsNow) - start
   let elaboration ← elabMs.get

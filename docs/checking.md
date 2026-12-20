@@ -124,7 +124,8 @@ declarations the candidate added (`decls`), their axiom closure (`axioms`),
 milliseconds (`ms`). A pool's verdict also has `declared_axiom` and the time
 split into `t_setup`, `t_elab`, `t_decls` and `t_axioms`; the resident checker's
 has a `status` (`checked`, `timeout`, `canceled`, `worker-exited`,
-`invalid-request`, ...) and the `worker_pid`.
+`invalid-request`, ...) and the `worker_pid`. A `timeout` that is an undecided
+binding of the target (below) has `undecided_binding` too.
 
 `ok` is true when all of these hold:
 
@@ -176,8 +177,8 @@ has a `status` (`checked`, `timeout`, `canceled`, `worker-exited`,
   `autoImplicit` on), first with `maxHeartbeats` and `maxRecDepth` at most
   Lean's defaults; when one of those limits stops it, the elaborator decides
   with the candidate's own limits, but with `maxRecDepth` at most 1,000,000: a
-  binding it would decide only deeper is undecided (`timeout`), where `lean`
-  recurses as deep as its stack holds. A `maxRecDepth` of 0, which Lean reads
+  binding it would decide only deeper is undecided (`timeout`, with
+  `undecided_binding`), where `lean` recurses as deep as its stack holds. A `maxRecDepth` of 0, which Lean reads
   as no limit (`set_option maxRecDepth 0`, `unlock_limits`), is above both.
   A candidate that lowers a limit below Lean's default has every binding
   decided by the elaborator in that limit. The statement's own elaboration,

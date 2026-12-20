@@ -96,6 +96,9 @@ structure CheckResult where
   heartbeats : Option Nat := none
   /-- The candidate was elaborated again without shared instances (`Lean.Turbo.Result.rechecked`). -/
   rechecked : Bool := false
+  /-- The binding of the target is undecided (`Lean.Turbo.Result.undecidedBinding`): `undecided_binding`, written only
+  when true. -/
+  undecidedBinding : Bool := false
   deriving Inhabited
 
 private abbrev SizeM := StateM (Std.HashMap Expr Nat)
@@ -284,6 +287,7 @@ def checkAgainst (cmdState : Command.State) (src : String) (_fileName : String :
     msDecls := result.msDecls, msAxioms := result.msAxioms,
     msKernel := ← kernelUs.get, nKernel := if kernelBench then result.decls.size else 0,
     srcChars := src.length, termNodes := ← nodes.get, heartbeats := result.heartbeats, rechecked := result.rechecked,
+    undecidedBinding := result.undecidedBinding,
     termsFile := if exported then exportPath else none,
     deltaFile := if exported then deltaPath else none,
     statementFile := if exported then statementPath else none }
@@ -327,7 +331,8 @@ def checkWholeFile (cmdState : Command.State) (src : String) (strict : Bool) (fi
   return { ok := r.ok, errors := r.errors, warnings := r.warnings, decls := r.decls, axioms := r.axioms,
            badAxioms := r.badAxioms, usedSorry := stub, declaredAxiom := r.declaredAxiom, policy := r.policy,
            canceled := r.canceled, timedOut := r.timedOut, elapsedMs := r.elapsedMs, msElab := r.elapsedMs,
-           heartbeats := r.heartbeats, rechecked := r.rechecked, srcChars := src.length }
+           heartbeats := r.heartbeats, rechecked := r.rechecked, undecidedBinding := r.undecidedBinding,
+           srcChars := src.length }
 
 def CheckResult.toJson (r : CheckResult) (id : String) : Lean.Json :=
   Lean.Json.mkObj ([
@@ -346,7 +351,8 @@ def CheckResult.toJson (r : CheckResult) (id : String) : Lean.Json :=
     ("bad_axioms", .arr (r.badAxioms.map .str)),
     ("declared_axiom", .bool r.declaredAxiom),
     ("canceled", .bool r.canceled), ("timeout", .bool r.timedOut)
-  ] ++ (match r.termsFile with
+  ] ++ (if r.undecidedBinding then [("undecided_binding", .bool true)] else [])
+    ++ (match r.termsFile with
         | some path => [("terms", .str path)]
         | none => [])
     ++ (match r.deltaFile with

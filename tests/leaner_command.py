@@ -798,6 +798,11 @@ class LeanerCheck(unittest.TestCase):
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
         self.assertIn("✗ deep: binding not decided: Lean's elaborator would recurse deeper than 1000000 levels for it",
                       done.stdout)
+        # The engine flags the verdict, and the report goes by the flag: it went by the first error's text, which in an
+        # unsettled run is the candidate's own message (B884; `elab/leanerTimeoutReason` reads such lines).
+        done = leaner("check", "deep.jsonl", "--imports", "Init", "--deadline-ms", "600000", "--json", cwd=self.dir)
+        verdict = json.loads(done.stdout.strip().splitlines()[-1])
+        self.assertEqual((verdict["timeout"], verdict.get("undecided_binding")), (True, True), done.stdout)
 
     def test_a_proof_is_named_by_its_own_id_a_number_too(self):
         # A number as `id` was replaced by the line number, which can be another proof's id: line 1's wrong proof
