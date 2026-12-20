@@ -130,8 +130,9 @@ worker forks them, so not under `--mt-workers`, nor for a whole file without
 `--linters`: the linters read a command's info trees, and a block a helper
 proves leaves none in its worker, so their warnings about what is in it, which
 `warningAsError` makes errors and `#guard_msgs` compares, would be missed. Nor
-for a candidate, proof or file whose text names what reads them for a verdict,
-such as `says` or `try?` ([checking](checking.md)).
+for a candidate, proof or file whose text, or whose header's, names what reads
+them for a verdict, such as `says` or `try?` ([checking](checking.md)), nor
+where its header left them on.
 With helpers, what a block handed to a helper declares is named under the
 block, wherever it is proved: the axiom `native_decide` declares in such a
 block is `proof._pb.1.1._native.native_decide.ax_1` where `lean` names it

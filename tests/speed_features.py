@@ -7388,6 +7388,23 @@ class SpeedFeatures(unittest.TestCase):
         self.assertTrue(after["reads"]["ok"], after["reads"])
         self.assertEqual(after["other"]["ok"], alone["other"]["ok"], (after["other"], alone["other"]))
 
+    def test_a_header_borrows_no_step_made_without_info_trees(self):
+        # The mirror of the test before: a header that names what reads info trees resumes from no step of a cached
+        # header that names nothing, made without them, and so goes on with them, its candidates too, as alone (B932).
+        # Here the candidate reads them through a name it builds, as `lean` gives them: on.
+        flags = ("--mode", "pool", "--jobs", "1", "--header-cache", "8", "--header-prefixes", "8")
+        probe = ('open Lean Elab Command in\nrun_cmd do\n'
+                 '  let text := "run_cmd do if !(← Lean.Elab.getInfo" ++ "State).enabled then throwError \\"off\\""\n'
+                 '  elabCommand (← ofExcept (Parser.runParserCategory (← getEnv) `command text))\n'
+                 'theorem p : True := trivial')
+        other = dict(id="other", target="q", statement="True", cmd="theorem q : True := trivial",
+                     header="def a : Nat := 1\ndef b : Nat := 2")
+        reads = dict(id="reads", target="p", statement="True", cmd=probe,
+                     header="def a : Nat := 1\ntheorem helper (hint : True) : True := hint")
+        after = {v["id"]: v for v in batch([other, reads], *flags)}
+        self.assertTrue(after["other"]["ok"], after["other"])
+        self.assertTrue(after["reads"]["ok"], after["reads"])
+
     def test_every_step_of_a_proof_whose_preamble_names_what_reads_info_trees_has_them(self):
         # The tactic server gave a step info trees only where its own text named what reads them, so a macro of the
         # preamble that runs `try?` ran it without them, and found no suggestion, where `lean` closes the goal (B933).
