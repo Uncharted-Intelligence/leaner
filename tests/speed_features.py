@@ -7368,6 +7368,25 @@ class SpeedFeatures(unittest.TestCase):
         for name in ("first", "reads"):
             self.assertTrue(verdicts[name]["ok"], (name, verdicts[name]["errors"]))
 
+    def test_a_header_lends_the_steps_it_made_with_info_trees_to_none_that_has_none(self):
+        # With `--header-prefixes`, a header resumes from the steps of a cached one that it begins as; the steps of a
+        # header that names what reads info trees have them, and a header that names nothing went on with them, its
+        # candidates too, where alone it had none: a candidate's verdict depended on the header checked before it
+        # (B932). Here the candidate reads the trees through a name it builds, which no text test sees, so it is judged
+        # otherwise than by `lean` (docs/checking.md): the same way after `reads` as alone.
+        flags = ("--mode", "pool", "--jobs", "1", "--header-cache", "8", "--header-prefixes", "8")
+        probe = ('open Lean Elab Command in\nrun_cmd do\n'
+                 '  let text := "run_cmd do if (← Lean.Elab.getInfo" ++ "State).enabled then throwError \\"on\\""\n'
+                 '  elabCommand (← ofExcept (Parser.runParserCategory (← getEnv) `command text))\n'
+                 'theorem q : True := trivial')
+        reads = dict(id="reads", target="p", statement="True", cmd="theorem p : True := trivial",
+                     header="def a : Nat := 1\ntheorem helper (hint : True) : True := hint")
+        other = dict(id="other", target="q", statement="True", cmd=probe, header="def a : Nat := 1\ndef b : Nat := 2")
+        after = {v["id"]: v for v in batch([reads, other], *flags)}
+        alone = {v["id"]: v for v in batch([other], *flags)}
+        self.assertTrue(after["reads"]["ok"], after["reads"])
+        self.assertEqual(after["other"]["ok"], alone["other"]["ok"], (after["other"], alone["other"]))
+
 
 BUSY = ("theorem proof : True := by\n"
         "  run_tac do\n"

@@ -1212,8 +1212,9 @@ where
       | some step =>
         -- The libraries' references as elaborating the step would have left them (B472).
         setLibraryState step.run.library
-        -- A step of a header that names nothing that reads info trees ends without them (`readsInfoTrees`, B916).
-        pure (if readsInfoTrees src then { step.run with state.infoState.enabled := true } else step.run)
+        -- A step of a header that started with info trees as this one (`closestHeaderPrefix`), and ended with them as
+        -- its own commands left them (B932).
+        pure step.run
       | none =>
         if stop then each (elaborateStopping · stx ctx ps.pos snaps? cmds last) run.state
         else if unchecked then do
@@ -1299,7 +1300,9 @@ private def closestHeaderPrefix (cache : HeaderCache) (key : HeaderKey) : Option
   let mut best := none
   let input := key.2.1 ++ "\n"
   for (other, entry) in cache.entries do
-    if other.1 == key.1 && other.2.2 == key.2.2 && !entry.steps.isEmpty then
+    -- Only a header that starts with info trees as this one does: its steps carry them (`readsInfoTrees`, B932).
+    if other.1 == key.1 && other.2.2 == key.2.2 && !entry.steps.isEmpty
+        && readsInfoTrees other.2.1 == readsInfoTrees key.2.1 then
       let shared := ((other.2.1 ++ "\n").firstDiffPos input).byteIdx
       if shared > 0 && best.all (·.1 < shared) then best := some (shared, entry.steps)
   return best
