@@ -56,8 +56,9 @@ footprint of 3.5 GB, most of it by the 4,096th; with `--candidate-snapshots 0`
 it held 1.5 GB at the 5,000th. Twelve workers given a batch of 84,506 proofs
 filled a 64 GB Mac until it stopped. A worker that has grown by more than its
 memory budget (`--worker-memory-mb`; by default half the machine's memory
-shared among its hardware threads, 1.8 GB on a 64 GB Mac with 18) now ends once
-it has answered, and a spare takes its place with its caches empty. What counts
+shared among its pool's workers or its hardware threads, whichever are more,
+1.8 GB on a 64 GB Mac with 18) now ends once it has answered, when a spare can
+take its place with its caches empty; without one, it goes on. What counts
 as growth differs by system: on macOS, a page that the worker shares with the
 pool counts once the worker has touched it, even only to read it; on Linux,
 every such page counts from the fork on, and the copy the worker makes when it
@@ -66,8 +67,10 @@ writes one adds nothing. Over the 10,000 proofs with Mathlib at 12 jobs on the
 
 ## Workers
 
-On Linux, workers are pinned to CPUs: one per physical core first, spread over
-the NUMA nodes, then on the cores' second hardware threads; on other systems,
+On Linux, workers are pinned to CPUs: the fastest cores first (by
+`cpuinfo_max_freq`, where cores report different speeds), then, among cores of
+one speed, one per physical core first, spread over the NUMA nodes, then on the
+cores' second hardware threads; on other systems,
 macOS among them, they are not pinned. `leaner check` pins a pool's workers only
 when no other pool runs beside it: when it checks one set of imports, or the
 pool takes all of `--jobs`; pools side by side are not pinned, since each would
@@ -96,7 +99,9 @@ candidate that recovers from an error is still accepted.
 
 `--block-helpers N` lets a worker that proves a candidate with at least four
 `have … := by` or `calc` blocks fork up to `N` helpers, into hardware threads
-no worker is using, which prove blocks in parallel. The kernel checks every
+no worker of its pool is using (pools that `leaner check` runs side by side
+each count their own workers, and the resident checker forks them whatever the
+load), which prove blocks in parallel. The kernel checks every
 block's proof as `lean` does: as part of the proof that contains it, under that
 declaration's limits and in its heartbeat count, and a lemma a block makes
 under the limits in force where the block made it. A block's elaboration counts
@@ -111,8 +116,8 @@ while such a charge stands is elaborated again without helpers, and that
 elaboration decides. So is a proof one of whose blocks is proved again where
 the blocks join, because its helper sent no report that settles it, whatever
 the proof's count, and one that reads a variable under two declarations, if a
-helper proves a block before the second (see "Repeated work"). No helper is forked while
-every hardware thread is busy. On Linux a helper is not held to the CPU its
+helper proves a block before the second (see "Repeated work"). In a pool, no
+helper is forked while every hardware thread is busy. On Linux a helper is not held to the CPU its
 worker is pinned to, and runs wherever the pool may. With fewer workers it can
 cost time: with 64 workers on the 64 cores above, `--block-helpers 4` made the
 300 slowest of the 10,000 Mathlib proofs 39% slower to check and all of them 4%
@@ -125,11 +130,16 @@ worker forks them, so not under `--mt-workers`, nor for a whole file without
 `--linters`: the linters read a command's info trees, and a block a helper
 proves leaves none in its worker, so their warnings about what is in it, which
 `warningAsError` makes errors and `#guard_msgs` compares, would be missed.
-With helpers, what a block declares is named under the block, wherever it is
-proved: the axiom `native_decide` declares in a block is
-`proof._pb.1.1._native.native_decide.ax_1` where `lean` names it
+With helpers, what a block handed to a helper declares is named under the
+block, wherever it is proved: the axiom `native_decide` declares in such a
+block is `proof._pb.1.1._native.native_decide.ax_1` where `lean` names it
 `proof._native.native_decide.ax_1`, a verdict's `axioms` names it so, and its
-`decls` leaves it out, as it leaves out the blocks' own theorems. A message
+`decls` leaves it out, as it leaves out the blocks' own theorems. The first
+number counts the sets of blocks the worker process has handed out since it
+started, the second the block within its set, so the same proof's `axioms` can
+name another number in another run or worker. A block that is not handed out
+(one proved before helpers are due, under `try` or `first`, or one that cannot
+be shared) keeps `lean`'s names. A message
 can name an anonymous metavariable by a number other than `lean`'s (`?m.18`
 for `?m.14`): the number counts the metavariables made before it in the
 process that proved the block, which follows other work than in `lean` when
@@ -147,7 +157,9 @@ Candidates for the same statement share work automatically:
   `open`, `variable`, `universe`, `set_option`), as every header of the 10,000
   Mathlib proofs is, is elaborated once per worker for all the statements under
   it, and a batch sends a header's statements to one worker while they fit in
-  its share of the batch. Such a header leaves nothing but the state it
+  its share of the batch (in a pool that routes by affinity: `leaner check`
+  passes `--no-affinity`, which turns off this routing and the two below). Such a
+  header leaves nothing but the state it
   elaborates to, so sharing it changes no answer. On those proofs it saves about
   3% of the workers' instructions (`--no-scope-header-cache` turns it off for
   comparisons);
@@ -166,7 +178,9 @@ Candidates for the same statement share work automatically:
   than two runs of one build differ in check time
   (`LEANER_DISABLE_GROUPED_ORDER=1` turns it off for comparisons);
 - closed typeclass problems solved for one candidate are answered for the next
-  (`--no-shared-instances` turns this off for comparisons);
+  (`--no-shared-instances` turns this off for comparisons, and with it the
+  native answers below, the instance lookups without Lean's walk over the
+  index, and the direct steps of an instance search, which all depend on it);
 - whole files (`--files`) share such answers with one another too, and each
   command of a file counts as a candidate does below: it is charged for what it
   takes from elsewhere, and where a candidate would be elaborated again, the
@@ -432,7 +446,10 @@ few hundred heartbeats for each such path it shares with them.
 `--header-cache N` keeps the elaboration of up to N identical trusted headers of
 any kind across different statements; it helps when many statements share one
 large header with other commands, and it means a cached header's own side
-effects do not run again.
+effects do not run again. It replaces the automatic cache of up to 1,024
+headers made only of scope commands, which `--linters` (or
+`LEANER_CHECK_HEADER_VARIABLES=1`) turns off when no `--header-cache` is
+given.
 
 A trusted header's `variable` commands are checked as `lean` checks each when
 it is declared, with every variable before it, but not where they are declared:
@@ -443,8 +460,8 @@ binders, a command's at a time, when it leaves nothing to settle between two
 commands (a postponed problem or universe constraint, or a metavariable in a
 variable's type) and reports no error, so that each command's check sees what
 the pass sees there; otherwise one by one, each in the state it was declared
-in. A binder update, such as `variable {x}`, is checked on its own, and the
-commands after it in another pass. With `autoImplicit` on, each command is
+in. A binder update, such as `variable {x}`, ends the pass before it and
+starts one with the commands after it. With `autoImplicit` on, each command is
 checked on its own. The statement then reports none of their errors, as
 `lean`'s theorem reports none, nor those of variables declared inside another
 command, such as `#guard_msgs in variable`, which that command checked. A single
@@ -481,7 +498,9 @@ image (not with `--multi-file-snapshot`, which writes no image).
 
 An image is tied to the compiler and the library it was saved with: one whose
 dependencies changed, or that was cut short, is refused. Save it again after
-rebuilding either. It is also tied to its imports: it serves only the imports it
+rebuilding either. It is tied as well to the native-tactic bundle it was saved
+with (`--native-tactics`), or to having none: a checker given another bundle,
+or none where the image had one, refuses it. It is also tied to its imports: it serves only the imports it
 was saved for, so that a proof sees exactly the modules its imports provide
 (`leaner check` checks files with other imports without it).
 

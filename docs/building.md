@@ -30,9 +30,11 @@ command, beside `bin/lean`, `bin/lake` and `bin/leanc`; add that `bin` folder to
 your `PATH` to use it. `scripts/package.sh OUT` packs a toolchain (`LEANER_STAGE`,
 defaulting to `compiler/build/release/stage1`) into `OUT/leaner-<lean_version>.tar.gz`
 (with `manifest.json` and `share/leaner/leaner-dispatch`) and `OUT/archive.json`.
-`scripts/check.sh install ARCHIVE` installs such an archive with `install.sh`
-into `$LEANER_HOME/toolchains/<version>`, `$LEANER_HOME/current`, and
-`$LEANER_HOME/bin/leaner`, as a user would, and verifies multi-version dispatch.
+`scripts/check.sh install ARCHIVE` installs such an archive with `install.sh`, as
+a user would, into a temporary `LEANER_HOME` that it removes afterwards, checks
+its `toolchains/<version>`, `current` and `bin/leaner`, has the installed
+`leaner` check a right and a wrong proof, and checks that it picks its version
+by `+<version>` and by a `lean-toolchain` file and refuses one below `v4.33.0`.
 `JOBS` defaults to 2; `CMAKE` may name the CMake to use, and arguments are
 passed on to CMake. On macOS the script finds Homebrew's dependencies itself. If
 `ccache` is installed, the build uses it.
@@ -208,13 +210,14 @@ checks again when they name another.
 
 ### How `lean` and `lake` differ from Lean's
 
-Leaner's `lean` accepts and rejects what Lean's does, except in four cases
+Leaner's `lean` accepts and rejects what Lean's does, except in five cases
 below: elaboration or a kernel check that runs out of heartbeats in Lean can
 finish in Leaner (**Heartbeats**), a kernel check deeper than Lean's recursion
 limit can pass in Leaner, and a recursion nearly as deep as Lean's stack allows
 can stop sooner (**Deep recursion**), a check of output ordered by internal
-names can fail (**Internal names**), and a file can use or declare a name that
-Leaner adds (**Names**). Some of what it shows along the way differs
+names can fail (**Internal names**), a file can use or declare a name that
+Leaner adds (**Names**), and a file can import a module that Leaner adds
+(**Modules**). Some of what it shows along the way differs
 too, and upstream's full test suite says so: on `v4.35.0`, every test in
 `compiler/tests`, Leaner's own among them, passes but six, which show these
 differences. On macOS two more can fail, for reasons outside Leaner's
@@ -366,8 +369,12 @@ v4.35.0 and the packages it uses call none of them, which
 `scripts/check-ir-abi.py --uses` checks (below). Within Leaner, `lake build` and `lake
 build --fresh` write the same bytes.
 
-To compare with Lean's behavior, each shortcut can be turned off by setting an
-environment variable to `1`:
+To compare with Lean's behavior, these shortcuts can be turned off by setting an
+environment variable to `1`; those marked * are off once the variable is set,
+to any value, `0` included. Two of the kernel's shortcuts have no switch: it
+substitutes a chain of `let`s at once, where Lean substitutes them one by one,
+and it beta-reduces an unfolded definition with its arguments at once, where
+Lean first rebuilds the application.
 
 | variable | turns off |
 |---|---|
@@ -376,14 +383,17 @@ environment variable to `1`:
 | `LEANER_DISABLE_DIRECT_MVARS` | the native `instantiateMVars` |
 | `LEANER_DISABLE_EMPTY_INSTANCE_GOALS` | closing at once an instance subgoal that no instance matches |
 | `LEANER_DISABLE_FUN_INFO_SHARING` | one function information per constant for all its universe levels, realized outside the heartbeat count |
-| `LEANER_DISABLE_SOLVE_BY_ELIM_CACHE` | library search's `solve_by_elim` elaborating its default lemmas once for each local context, with info trees off and shared instances, as in a checked run |
-| `LEANER_DISABLE_REWRITE_MEMO`, `LEANER_DISABLE_UNFOLDABLE_MEMO`, `LEANER_DISABLE_SHARED_TERMS` | the elaborator's memo tables and shared terms |
-| `LEANER_DISABLE_BINDER_REUSE`, `LEANER_DISABLE_CLOSURES` | the kernel's reuse of binders and its reduction of closures |
+| `LEANER_DISABLE_SOLVE_BY_ELIM_CACHE`* | library search's `solve_by_elim` elaborating its default lemmas once for each local context, with info trees off and shared instances, as in a checked run |
+| `LEANER_DISABLE_REWRITE_MEMO`*, `LEANER_DISABLE_UNFOLDABLE_MEMO`*, `LEANER_DISABLE_SHARED_TERMS`* | the elaborator's memo tables and shared terms |
+| `LEANER_DISABLE_IMPORTED_LOOKUP_MEMO`* | the memo of lookups of imported names, which answers a repeated lookup without probing the imported map |
+| `LEANER_DISABLE_BINDER_REUSE`*, `LEANER_DISABLE_CLOSURES`* | the kernel's reuse of binders and its reduction of closures |
 | `LEANER_DISABLE_SCOPE_VARIANTS`, `LEANER_DISABLE_SHARED_OUTCOMES`, `LEANER_DISABLE_ANSWERS_BY_READS` | the instance answers the engine shares between requests (`lean --turbo` only) |
+| `LEANER_DISABLE_SHARED_REPLAY` | keeping and replaying the instance answers that are not depth-free, which are then not shared (`lean --turbo` only) |
+| `LEANER_DISABLE_QUIET_MEMO_REPLAY` | replaying an answer past a quiet memo of the run that its search did not leave itself (`lean --turbo` only) |
 | `LEANER_DISABLE_DIRECT_STEPS` | steps of an instance search that substitute the goal's arguments into the instance, without the unifier (`lean --turbo` only) |
 | `LEANER_DISABLE_INSTANCE_WALKS` | finding the instances that may unify with a goal by the keys of its arguments, without Lean's walk over the index (`lean --turbo` only) |
-| `LEANER_DISABLE_NATIVE_WHNF` | finding in native code the weak-head normal forms and the types of terms about imported constants, and what such a term unfolds to or is stuck on (`lean --turbo` only) |
-| `LEANER_DISABLE_CONSTANT_FACTS` | telling from the declarations of imported constants which terms are proofs, and keeping what is known of a constant's arguments from one check to the next (`lean --turbo` only) |
+| `LEANER_DISABLE_NATIVE_WHNF`* | finding in native code the weak-head normal forms and the types of terms about imported constants, and what such a term unfolds to or is stuck on (`lean --turbo` only) |
+| `LEANER_DISABLE_CONSTANT_FACTS`* | telling from the declarations of imported constants which terms are proofs, and keeping what is known of a constant's arguments from one check to the next (`lean --turbo` only) |
 
 None of them changed a verdict on the 10,000 Mathlib proofs of
 `benchmark/mathlib-10000.jsonl.gz` at Lean's default limits, and turning one off
@@ -451,7 +461,12 @@ git subtree pull --prefix=compiler https://github.com/leanprover/lean4.git <rele
 ```
 
 in a change of its own, and record the new upstream commit and tree in
-[UPSTREAM.json](../UPSTREAM.json). Native bundles, overlays and snapshot images
+[UPSTREAM.json](../UPSTREAM.json). The patch groups are made against the
+version `compiler/` holds: set `base_upstream_version` in
+`patches/manifest.json` (and `default_version` in `lean-versions.json`) to the
+new release, and make the groups again against it
+([patches/README.md](../patches/README.md)), or `scripts/build-version.sh` stops
+at its check that the assembled `src/` is `compiler/src`. Native bundles, overlays and snapshot images
 are built for one exact compiler and must be built again after any update.
 
 ### Supporting a new Lean release (`>= v4.33.0`)

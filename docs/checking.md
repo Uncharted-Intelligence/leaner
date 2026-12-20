@@ -79,7 +79,7 @@ request in a process of its own.
 | `target` | required | the name of the theorem the candidate must declare |
 | `statement` | required | the type `target` must have, as a closed Lean term |
 | `header` | optional | trusted commands elaborated before the statement: `open`, `set_option`, `variable`, helper definitions |
-| `deadline_ms` | optional | stop the check after this much wall-clock time |
+| `deadline_ms` | optional | stop the check after this much wall-clock time, in milliseconds; `0` means none, overriding the pool's `--deadline-ms` |
 | `metadata` | optional | caller-owned data ignored by the pool (the resident checker refuses it) |
 
 The `header`, `statement` and `target` come from your dataset and are trusted.

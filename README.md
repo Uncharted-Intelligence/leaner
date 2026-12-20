@@ -34,8 +34,8 @@ Use it to check:
 - tactics one step at a time, for proof search.
 
 Proofs are checked by Leaner's modified Lean 4 kernel (matching upstream Lean's
-checking rules, with `--export-delta` available when you want independent
-verification by stock Lean), and each installed toolchain is binary-compatible
+checking rules; a pool can write what it accepted for stock Lean to check
+again), and each installed toolchain is binary-compatible
 with its upstream Lean 4 release (`>= v4.33.0`): `lean` works as Lean's does,
 and so does `lake`, except that `lake build` compiles files that share `Mathlib`
 as their leading import in processes that loaded it once (`lake build --fresh`
@@ -47,7 +47,8 @@ declarations that a Leaner up to its release `leaner-2026-12-01-73098b0` (0.7.0)
 built: run `lake clean` before building such a project with stock Lean.
 
 > Leaner is an independent open-source project by Uncharted Intelligence and is
-> not affiliated with or endorsed by the Lean FRO. This describes version 0.7.0.
+> not affiliated with or endorsed by the Lean FRO. This describes Leaner after its
+> release 0.7.0.
 
 ## Install
 
@@ -170,14 +171,15 @@ trusts compiled code, or by an axiom it declares itself, is correct. With
 `Classical.choice` and `Quot.sound`), and may only state and prove theorems: it
 is refused if it uses `sorry`, `native_decide`, `#eval`, `run_tac`, `set_option`,
 search tactics such as `exact?`, or commands other than `theorem`, `lemma`,
-`example`, `def`, `abbrev`, `open`, `namespace`, `section`, `variable` and
-`universe`. [The strict policy](docs/checking.md#the-strict-policy) lists it
+`example`, `def`, `abbrev`, `open`, `namespace`, `section`, `end`, `variable`,
+`universe` and comments. [The strict policy](docs/checking.md#the-strict-policy) lists it
 all. Use `--strict` for proofs you do not trust, and read [what Leaner
 trusts](#what-leaner-trusts).
 
 ## More
 
-- `leaner check --json` writes one JSON verdict per proof, for programs. Its
+- `leaner check --json` writes one JSON verdict per proof it checked, for
+  programs (one it could not check has none, and standard error says why). Its
   `ok` is Lean's verdict, so a proof with `sorry` has `ok` true and `used_sorry`
   true. `leaner check` counts a proof as correct when `ok` is true and
   `used_sorry` is not, as Lean does, and so does the Python package's
@@ -216,8 +218,11 @@ machine.
 
 ## What Leaner trusts
 
-Leaner checks proofs with its modified Lean 4 kernel (use `--export-delta` if
-you want to re-check accepted proof terms with an unmodified stock `lean`). Your files are
+Leaner checks proofs with its modified Lean 4 kernel. To check the accepted
+proofs again with an unmodified stock `lean`, run the pool (`lean --turbo --mode
+pool`) with `--export-terms DIR`, then `lean --run benchmark/stock_replay.lean
+DIR` (`--export-delta` writes lean4export files for an independent kernel;
+`leaner check` offers neither). Your files are
 trusted, and so, in a proof list, are each `statement` and `target`; only the
 proof (`cmd`) is not. Lean runs code while it checks, in tactics and `#eval`
 for example, so check text you do not trust with `--strict`, which refuses such
