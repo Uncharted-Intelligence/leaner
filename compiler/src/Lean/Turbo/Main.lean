@@ -444,9 +444,12 @@ reply says in a field of the worker protocol, removed here. -/
 private def dispatch (worker : Worker) (line : String) (id : Json) (timeoutMs graceMs : Nat) :
     IO (Json × Bool × Bool) := do
   -- Writing to a worker that exited after `serve` looked fails, the runtime ignoring SIGPIPE, and the error ended the
-  -- resident checker (B420): the request is answered as one whose worker exits during its check.
+  -- resident checker (B420): the request is answered as one whose worker exits during its check, with
+  -- `checked: false` and no `worker_pid`, as one for which no worker starts (`serve`): the worker had ended, and
+  -- never read it.
   try send worker line
-  catch _ => return (withPid (resultJson id { errors := #["worker-exited"] } "worker-exited") worker.child.pid, true, false)
+  catch _ => return ((resultJson id { errors := #["worker-exited"] } "worker-exited").setObjVal! "checked" (toJson false),
+    true, false)
   let reply ← awaitReply worker timeoutMs graceMs
   match reply with
   | .ok json =>
@@ -477,6 +480,15 @@ private def serve (cfg : Config) (args : List String) (forwarded : Array String)
   let current ← IO.mkRef (← start cfg args forwarded)
   let output ← IO.getStdout
   let input ← IO.getStdin
+  -- Puts a new worker in place of the current one. One that did not start, as when it exits while it loads its
+  -- imports, ended the resident checker with status 2, and the request in hand got no answer (B899). Now the error is
+  -- returned, and the current worker, stopped, stays in place until a later request starts another.
+  let replace : IO (Option String) := do
+    stop (← current.get)
+    try
+      current.set (← start cfg args forwarded)
+      return none
+    catch e => return some (toString e)
   try
     writeJson output <| withPid (Json.mkObj [("event", toJson "ready"), ("protocol", toJson (1 : Nat)),
       ("imports", toJson cfg.imports)]) (← current.get).child.pid
@@ -497,23 +509,30 @@ private def serve (cfg : Config) (args : List String) (forwarded : Array String)
           -- for a stopped check (B410); a worker that does not report it in time is replaced. The report is awaited
           -- only once there is a request to send, so that neither a client that closes stdin (B410b) nor a request
           -- refused here (B416) waits for the free; waiting takes the worker's next line, the one after its reply.
+          let mut failed : Option String := none
           if ← freeing.swap false then
             unless ← awaitFreed (← current.get) (cfg.timeoutMs + cfg.cancelGraceMs) do
-              stop (← current.get)
-              current.set (← start cfg args forwarded)
+              failed ← replace
           -- A worker that exited between requests, killed by the system for instance, is replaced before the request
-          -- is sent: writing to it ended the resident checker (B420).
-          if ← (← current.get).exited.get then
-            stop (← current.get)
-            current.set (← start cfg args forwarded)
+          -- is sent: writing to it ended the resident checker (B420). So is a stopped one, which a worker that did not
+          -- start in its place left.
           let worker ← current.get
-          let (reply, restart, frees) ← dispatch worker line id cfg.timeoutMs cfg.cancelGraceMs
-          writeJson output reply
-          if restart then
-            stop worker
-            current.set (← start cfg args forwarded)
+          if failed.isNone && ((← worker.exited.get) || (← worker.stopped.get)) then
+            failed ← replace
+          if let some e := failed then
+            -- No worker took the request: it is answered as one whose worker exits during its check, with
+            -- `checked: false`, as a pool answers a request that no worker took: the answer says nothing of the
+            -- request, which can be sent again, where a worker that exits during a check may have been ended by it.
+            writeJson output <| (resultJson id { errors := #[e] } "worker-exited").setObjVal! "checked" (toJson false)
           else
-            freeing.set frees
+            let worker ← current.get
+            let (reply, restart, frees) ← dispatch worker line id cfg.timeoutMs cfg.cancelGraceMs
+            writeJson output reply
+            if restart then
+              -- A worker that does not start here is started again for the next request.
+              discard replace
+            else
+              freeing.set frees
     return 0
   finally stop (← current.get)
 

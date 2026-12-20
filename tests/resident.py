@@ -27,11 +27,11 @@ SUCCS = ('open Lean in\nelab "succs%" n:num : term => do\n'
 
 
 class Resident:
-    def __init__(self, *args):
+    def __init__(self, *args, env=ENV):
         self.proc = subprocess.Popen(
             [LEAN, "-j1", "--turbo", "--imports", "Lean", *args],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, env=ENV,
+            text=True, env=env,
         )
         self.selector = selectors.DefaultSelector()
         self.selector.register(self.proc.stdout, selectors.EVENT_READ)
@@ -689,6 +689,81 @@ class BatchTests(unittest.TestCase):
             raced = self.server.send(request())
             self.assertTrue(raced["ok"] or raced["status"] == "worker-exited", raced)
             replaced = self.check(request(), True)
+
+    def test_a_worker_that_does_not_start_in_place_of_one_that_ended_leaves_the_checker_going(self):
+        # A worker started in place of one that ended during a check or between requests, and that did not start, as
+        # when it exits while it loads its imports, ended the resident checker with status 2, and the request in hand
+        # got no answer (B899). Now that request is answered `worker-exited`, and the next request starts another.
+        # Here the module the workers import goes away once the first worker has loaded it, and comes back.
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        directory = Path(holder.name)
+        env = dict(ENV, LEAN_PATH=str(directory))
+        (directory / "Gone.lean").write_text("def gone : Nat := 1\n")
+        built = subprocess.run([LEAN, "-o", "Gone.olean", "Gone.lean"], cwd=directory, text=True, capture_output=True,
+                               env=env, timeout=120)
+        self.assertEqual(built.returncode, 0, built.stderr)
+        server = Resident("--imports", "Gone", env=env)
+        self.addCleanup(server.close)
+        uses = request("theorem t : gone = 1 := rfl", "gone = 1")
+        current = server.send(uses)
+        self.assertTrue(current["ok"], current)
+        olean, away = directory / "Gone.olean", directory / "Gone.olean.away"
+        for ending in ("a crash", "a kill between requests"):
+            olean.rename(away)
+            if ending == "a crash":
+                crashed = server.send(request("#eval (IO.Process.exit 1 : IO Unit)\n\ntheorem t : True := trivial"))
+                self.assertEqual(crashed["status"], "worker-exited", crashed)
+            else:
+                os.kill(current["worker_pid"], signal.SIGKILL)
+                time.sleep(0.5)
+            unanswered = server.send(uses)
+            if ending == "a kill between requests" and "worker startup failed" not in " ".join(unanswered["errors"]):
+                # The request was sent to the killed worker before the checker saw it go, a matter of scheduling:
+                # answered `worker-exited`, and the worker started in its place did not start, which the next request
+                # meets.
+                self.assertEqual((unanswered["ok"], unanswered["status"]), (False, "worker-exited"), unanswered)
+                self.assertIs(unanswered.get("checked"), False, unanswered)
+                self.assertNotIn("worker_pid", unanswered)
+                unanswered = server.send(uses)
+            self.assertEqual((unanswered["ok"], unanswered["status"]), (False, "worker-exited"), (ending, unanswered))
+            self.assertIn("worker startup failed", " ".join(unanswered["errors"]), unanswered)
+            # No worker checked it: it says so, as a pool's answer for a request no worker took does.
+            self.assertIs(unanswered.get("checked"), False, unanswered)
+            self.assertNotIn("worker_pid", unanswered)
+            away.rename(olean)
+            current = server.send(uses)
+            self.assertTrue(current["ok"], (ending, current))
+
+    def test_a_request_written_to_a_worker_that_had_ended_says_no_worker_checked_it(self):
+        # A request whose write failed, its worker having ended after the checker last looked, was answered
+        # `worker-exited` with the ended worker's `worker_pid` and no `checked`, as if that worker had taken it (B899).
+        # Here the worker is stopped, so that the checker finds it running and its write of a request longer than a
+        # pipe holds waits, and is then killed: the write fails every time. The request after it gets another worker.
+        server = Resident()
+        self.addCleanup(server.close)
+        first = server.send(request())
+        self.assertTrue(first["ok"], first)
+        pid = first["worker_pid"]
+        def kill():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        self.addCleanup(kill)
+        os.kill(pid, signal.SIGSTOP)
+        server.proc.stdin.write(json.dumps(request("theorem t : True := by trivial\n-- " + "x" * (1 << 20))) + "\n")
+        server.proc.stdin.flush()
+        time.sleep(0.5)
+        kill()
+        unanswered = server.read()
+        self.assertEqual((unanswered["ok"], unanswered["status"]), (False, "worker-exited"), unanswered)
+        self.assertNotIn("worker startup failed", " ".join(unanswered["errors"]), unanswered)
+        self.assertIs(unanswered.get("checked"), False, unanswered)
+        self.assertNotIn("worker_pid", unanswered)
+        again = server.send(request())
+        self.assertTrue(again["ok"], again)
+        self.assertNotEqual(again["worker_pid"], pid)
 
 
 class LimitsAndPolicyTests(unittest.TestCase):

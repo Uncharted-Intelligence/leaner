@@ -124,8 +124,9 @@ declarations the candidate added (`decls`), their axiom closure (`axioms`),
 milliseconds (`ms`). A pool's verdict also has `declared_axiom` and the time
 split into `t_setup`, `t_elab`, `t_decls` and `t_axioms`; the resident checker's
 has a `status` (`checked`, `timeout`, `canceled`, `worker-exited`,
-`invalid-request`, ...) and the `worker_pid`. A `timeout` that is an undecided
-binding of the target (below) has `undecided_binding` too.
+`invalid-request`, ...) and, when a worker took the request, its `worker_pid`.
+A `timeout` that is an undecided binding of the target (below) has
+`undecided_binding` too.
 
 `ok` is true when all of these hold:
 
@@ -364,6 +365,11 @@ request as it comes. A supervisor process keeps one worker; a worker that crashe
 or does not stop in time is replaced, and the request it was checking is
 answered with `status: "worker-exited"` or `"timeout"`. One that exits between
 requests is replaced when the next request comes, and the new worker checks it.
+A request for which no worker starts, as when one started in place of another
+exits while it loads its imports, is answered with `worker-exited` too, and
+`checked: false`: no worker checked it, and it can be sent again; so is one
+written to a worker that had exited before the checker saw it go. The next
+request starts another worker.
 
 Besides plain checks it keeps prepared statements:
 
