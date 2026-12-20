@@ -271,7 +271,9 @@ turn them off for the commands after it as in `lean`, and forks no block
 helpers; each of its theorems' proofs has them whatever the commands before it
 did, as `lean` elaborates such a proof in a task that starts with them, and
 whole files always have them. Code that reaches one of these through a name it
-builds finds none, and can be judged otherwise than by `lean`. A candidate's main module has no name, where `lean FILE`
+builds, or that reads the trees, or whether they are on, without naming them
+(through a numbered field of `Core.State`, say), finds none, and can be judged
+otherwise than by `lean`. A candidate's main module has no name, where `lean FILE`
 names it after the file's path: a hygienic name that a macro introduces, as `+`
 does, carries the module's name, at about 70 heartbeats for each part of it. What the snapshots
 the checker keeps of a candidate need (`--candidate-snapshots`) is not counted,
