@@ -9,9 +9,10 @@
 
 Leaner checks [Lean 4](https://lean-lang.org) proofs, fast.
 
-It is a modified distribution of Lean 4 supporting releases from `v4.33.0` onward
-(`v4.33.0`, `v4.34.0`, `v4.35.0`, and future `>= v4.33.0` releases; `v4.35.0` is
-the in-tree default) with compiler, runtime, and kernel fast paths and the
+It is a modified distribution of Lean 4 for releases from `v4.33.0` onward
+(`v4.33.0`, `v4.34.0` and `v4.35.0`, `v4.35.0` the in-tree default; a later one is
+added as [building.md](docs/building.md#supporting-a-new-lean-release--v4330)
+describes) with compiler, runtime, and kernel fast paths and the
 `leaner` command, which loads your imports, such as Mathlib, once, and then
 checks many files or proofs at a time against them. Plain `lean` loads the
 imports again for every file, which for Mathlib takes several seconds each time.
