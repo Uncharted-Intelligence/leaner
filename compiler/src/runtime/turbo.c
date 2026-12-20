@@ -15,6 +15,8 @@ LEAN_EXPORT lean_obj_res lean_turbo_own_dir(b_lean_obj_arg dir, lean_obj_arg w) 
 LEAN_EXPORT lean_obj_res lean_turbo_wait_any(lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
 LEAN_EXPORT lean_obj_res lean_turbo_try_wait_any(lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
 LEAN_EXPORT lean_obj_res lean_turbo_kick_fifo(b_lean_obj_arg path, lean_obj_arg w) { (void)path; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
+LEAN_EXPORT lean_obj_res lean_turbo_meet_fifo(b_lean_obj_arg path, lean_obj_arg w) { (void)path; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
+LEAN_EXPORT lean_obj_res lean_turbo_pid_ended(uint32_t pid, lean_obj_arg w) { (void)pid; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_forks_left(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_exit_now(uint32_t code, lean_obj_arg w) { exit((int)code); }
 LEAN_EXPORT lean_obj_res lean_turbo_end_process_with_thread(uint8_t on, lean_obj_arg w) { (void)on; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
@@ -921,6 +923,61 @@ LEAN_EXPORT lean_obj_res lean_turbo_kick_fifo(b_lean_obj_arg path, lean_obj_arg 
     if (fd >= 0) close(fd);
   }
   return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* Open the FIFO at `path` at both ends without waiting, and close them again: a process waiting in its own open of
+   either end, for a peer that ended before it opened the other, gets past it, and then reads the end of the FIFO's
+   input or, writing, finds no reader. The read end is opened first, which lets the write end open at once. A path
+   that is no FIFO is left as it is (B891). */
+LEAN_EXPORT lean_obj_res lean_turbo_meet_fifo(b_lean_obj_arg path, lean_obj_arg w) {
+  (void)w;
+  struct stat st;
+  const char *p = lean_string_cstr(path);
+  if (stat(p, &st) == 0 && S_ISFIFO(st.st_mode)) {
+    int rd = open(p, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    int wr = open(p, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+    if (wr >= 0) close(wr);
+    if (rd >= 0) close(rd);
+  }
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* Whether the process `pid` has ended: it is gone, or it is a zombie that its parent has not waited for. `kill(pid, 0)`
+   succeeds on a zombie, and a spare forked on demand is waited for by the worker that forked it, only once that worker
+   ends: until then a spare that died is a zombie (B891). A process this one may not signal is taken to be running. */
+LEAN_EXPORT lean_obj_res lean_turbo_pid_ended(uint32_t pid, lean_obj_arg w) {
+  (void)w;
+  bool ended = false;
+  if (pid == 0) {
+    ended = true;
+  } else if (kill((pid_t)pid, 0) != 0) {
+    ended = errno == ESRCH;
+  } else {
+#ifdef __APPLE__
+    struct kinfo_proc kp;
+    size_t len = sizeof kp;
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid };
+    if (sysctl(mib, 4, &kp, &len, NULL, 0) == 0)
+      ended = len == 0 || kp.kp_proc.p_stat == SZOMB;
+#elif defined(__linux__)
+    char path[64], buf[512];
+    snprintf(path, sizeof path, "/proc/%u/stat", (unsigned)pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+      ended = errno == ENOENT;
+    } else {
+      ssize_t n = read(fd, buf, sizeof buf - 1);
+      close(fd);
+      if (n > 0) {
+        buf[n] = 0;
+        /* The state follows the command's name, which is in parentheses and may hold any character. */
+        char *q = strrchr(buf, ')');
+        ended = q != NULL && q[1] == ' ' && (q[2] == 'Z' || q[2] == 'X');
+      }
+    }
+#endif
+  }
+  return lean_io_result_mk_ok(lean_box(ended ? 1 : 0));
 }
 
 /* _exit(2): leave immediately without running atexit handlers or flushing the

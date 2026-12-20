@@ -1103,8 +1103,13 @@ partial def spawnWorkers (base count : Nat) : IO (Option Nat) := do
   return some base
 
 /-- Have the spare behind `hw`/`hr`, taken over and still pristine, fork worker `j` on fresh fifos: its
-handles and pid, or `none` when the fork failed. The spare's reply comes before the fifos are opened, in
-the order the worker opens them. -/
+handles and pid, or `none` when the fork failed or the worker ended before it gave its pid. The spare's reply
+comes before the fifos are opened, in the order the worker opens them.
+
+Each open waits for the worker's open of the other end, and a worker that ended before it opened both, killed from
+outside or out of file descriptors, left the pool waiting in that open for ever (B891). So while the pool opens them, a
+task watches the worker, by the pid in the spare's reply, and once it has ended opens their other ends itself
+(`meetFifo`): the pool's opens return, and the worker's first line, its pid, reads empty. -/
 def forkSpareFrom (cfg : Config) (hw hr : IO.FS.Handle) (j : Nat) (cpu : Option UInt32)
     : IO (Option (IO.FS.Handle × IO.FS.Handle × UInt32)) := do
   let rp := s!"{cfg.scratch}/w{j}.req"
@@ -1119,14 +1124,38 @@ def forkSpareFrom (cfg : Config) (hw hr : IO.FS.Handle) (j : Nat) (cpu : Option 
     ("cpu", (cpu.map (fun c => .num c.toNat)).getD .null),
     ("index", .num j)
   ]
+  -- A fork that failed leaves no fifos behind, in a pool that may run for days.
+  let removeFifos : IO Unit := do
+    for path in [rp, sp] do
+      try IO.FS.removeFile path catch _ => pure ()
   hw.putStr s!"#spawn {payload.compress}\n"
   hw.flush
   let reply := (← hr.getLine).trimAscii.toString
-  unless reply.startsWith "spawned " && reply != "spawned 0" do return none
-  let hw' ← IO.FS.Handle.mk rp IO.FS.Mode.write
-  let hr' ← IO.FS.Handle.mk sp IO.FS.Mode.read
-  let pid := ((← hr'.getLine).trimAscii.toString.toNat?.getD 0).toUInt32
-  return some (hw', hr', pid)
+  unless reply.startsWith "spawned " && reply != "spawned 0" do
+    removeFifos
+    return none
+  let child := (((reply.splitOn " ").getD 1 "").toNat?.getD 0).toUInt32
+  let opened ← IO.mkRef false
+  if child != 0 then
+    let _ ← IO.asTask (prio := Task.Priority.dedicated) do
+      while !(← opened.get) do
+        if ← pidEnded child then
+          meetFifo rp
+          meetFifo sp
+        IO.sleep 5
+  try
+    let hw' ← IO.FS.Handle.mk rp IO.FS.Mode.write
+    let hr' ← IO.FS.Handle.mk sp IO.FS.Mode.read
+    let pid := ((← hr'.getLine).trimAscii.toString.toNat?.getD 0).toUInt32
+    if pid == 0 then
+      removeFifos
+      return none
+    return some (hw', hr', pid)
+  catch e =>
+    removeFifos
+    throw e
+  finally
+    opened.set true
 
 /-- A pool that cannot open the fifos of a worker it forked says so and ends, and its workers with it.
 The worker waits in its own open for ever, so the pool waited for it at its end: with too few file

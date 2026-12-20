@@ -71,6 +71,15 @@ sees the end of its input again. A FIFO with another writer or no reader, or a p
 was (`lean_turbo_kick_fifo` in `runtime/turbo.c`). -/
 @[extern "lean_turbo_kick_fifo"] opaque kickFifo (path : @& String) : IO Unit
 
+/-- Open the FIFO at `path` at both ends without waiting, and close them again: a process waiting in its own open of
+either end, for a peer that ended before it opened the other, gets past it (B891; `lean_turbo_meet_fifo` in
+`runtime/turbo.c`). A path that is no FIFO is left as it was. -/
+@[extern "lean_turbo_meet_fifo"] opaque meetFifo (path : @& String) : IO Unit
+
+/-- Whether the process `pid` has ended: it is gone, or it is a zombie that its parent has not waited for, as a spare
+forked on demand is until the worker that forked it ends (B891). -/
+@[extern "lean_turbo_pid_ended"] opaque pidEnded (pid : UInt32) : IO Bool
+
 /-- `_exit(2)`: never returns, and never flushes buffers inherited from the parent. -/
 @[extern "lean_turbo_exit_now"] opaque exitNow : UInt32 → IO Unit
 
