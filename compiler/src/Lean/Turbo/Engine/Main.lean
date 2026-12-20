@@ -1053,10 +1053,16 @@ on the child's own, and ends the process. -/
 def runWorker (cfg : Config) (warm : Command.State) (reqs : Array Req)
     (reqPath resPath : String) (cpu : Option UInt32) : IO Unit := do
   let mut fifos := (reqPath, resPath, cpu)
-  repeat
-    match ← workerLoop cfg warm reqs fifos.1 fifos.2.1 fifos.2.2 with
-    | some next => fifos := next
-    | none => break
+  -- An error ends the worker here. Raised further, back through the code that forked it, it ran what follows there in
+  -- this process, down to the removal of the pool's scratch directory with every worker's fifos in it (B895).
+  try
+    repeat
+      match ← workerLoop cfg warm reqs fifos.1 fifos.2.1 fifos.2.2 with
+      | some next => fifos := next
+      | none => break
+  catch e =>
+    try IO.eprintln s!"[leaner] a worker ends: {e}" catch _ => pure ()
+    exitNow 1
   exitNow 0
 
 /-- The slot of a worker that `spawnWorkers` could not fork (`startPidSet`): it never exists. -/
@@ -2789,9 +2795,18 @@ def main (args : List String) : IO UInt32 := do
       ownScratchDir scratch
       let cfg := { cfg0 with scratch, ownScratch := true }
       let hadChildren := ((← tryWaitAny) >>> 32).toUInt32 != 0xFFFFFFFF
+      let poolPid ← IO.Process.getPID
       -- Forked workers leave through `exitNow`, so only this process removes it.
       try runBatch cfg
+      catch e =>
+        if (← IO.Process.getPID) != poolPid then
+          try IO.eprintln s!"[leaner] a forked process ends: {e}" catch _ => pure ()
+        throw e
       finally
+        -- A forked process that comes back here ends at once: only the pool waits for its workers and removes its
+        -- scratch directory. One that an error brought back removed it, with every worker's fifos in it, and the pool
+        -- waited for ever in its open of a spare's (B895).
+        if (← IO.Process.getPID) != poolPid then exitNow 1
         let tWait ← IO.monoMsNow
         if ← waitWorkers cfg.scratch hadChildren then
           IO.eprintln s!"[leaner] workers exited {(← IO.monoMsNow) - tWait} ms after the batch"

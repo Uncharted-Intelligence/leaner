@@ -183,9 +183,10 @@ FD_ROWS, FD_LIMIT = 60, 64
 
 # B891: a library that, loaded into a pool (`DYLD_INSERT_LIBRARIES`, `LD_PRELOAD`), ends any process forked from it when
 # that process opens a path ending in $DIE_OPENING, after writing the path to $DIE_MARK.
-FAULTS_C = r"""/* A process forked from the one that loaded this library ends when it opens a path that ends in $DIE_OPENING.
-   A process that the first one forked ends at its first fork(2) with $DIE_FORKING set, and cannot fork with
-   $FAIL_FORKING set. Each time, it writes the path, or `fork`, to $DIE_MARK. */
+FAULTS_C = r"""/* A process forked from the one that loaded this library ends when it opens a path that ends in $DIE_OPENING,
+   and fails to open one that ends in $FAIL_OPENING, as out of file descriptors. A process that the first one forked ends
+   at its first fork(2) with $DIE_FORKING set, and cannot fork with $FAIL_FORKING set. Each time, it writes the path, or
+   `fork`, to $DIE_MARK. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -215,6 +216,7 @@ static int ends_with(const char *path, const char *end) {
 static int fault_at_open(const char *path) {
   if (getpid() == first) return 0;
   if (ends_with(path, getenv("DIE_OPENING"))) { note(path); _exit(9); }
+  if (ends_with(path, getenv("FAIL_OPENING"))) { note(path); errno = EMFILE; return -1; }
   return 0;
 }
 
@@ -3913,6 +3915,25 @@ class SpeedFeatures(unittest.TestCase):
             self.assertEqual({k: v["ok"] for k, v in got.items()}, {"g1": False, "g2": False, "g3": False}, (got, err))
             self.assertIn("[leaner] worker 0 ended before it opened its fifos", err)
             self.assertIn("[leaner] worker 1 was never forked", err)
+
+    def test_a_spare_that_cannot_open_its_fifos_leaves_the_pool_going(self):
+        # A spare forked on demand that could not open its fifos, out of file descriptors, raised an error that went back
+        # up through the code that had forked it, to the end of the pool's own: there it removed the pool's scratch
+        # directory, with every fifo in it. The pool, waiting in its open of the spare's, could then not meet them, and
+        # the batch never ended (B895, found by a review of the fixes). Now a worker ends where its error is raised. As
+        # for B891, `boom` ends worker 0, spare 1 takes over and forks spare 2, whose first or second open fails.
+        rows = [dict(id="boom", statement="True", target="t0",
+                     cmd="#eval (IO.Process.exit 1 : IO Unit)\n\ntheorem t0 : True := trivial\n")]
+        rows += [dict(id=f"g{i}", statement=f"({i} : Nat) = {i}", target=f"g{i}",
+                      cmd=f"theorem g{i} : ({i} : Nat) = {i} := rfl\n") for i in (1, 2, 3)]
+        with tempfile.TemporaryDirectory(prefix="leaner-die-") as directory:
+            for end in ("/w2.req", "/w2.res"):
+                got, err, marks = self.faulty_pool(directory, {"FAIL_OPENING": end}, rows, "--spares", "2")
+                self.assertEqual([m.rsplit("/", 1)[-1] for m in marks], [end[1:]], err)
+                self.assertEqual({k: v["ok"] for k, v in got.items()},
+                                 {"boom": False, "g1": True, "g2": True, "g3": True}, (end, got, err))
+                self.assertIn("[leaner] a worker ends:", err, end)
+                self.assertIn("[leaner] spare 1 could not fork a replacement", err, end)
 
     def test_a_worker_that_dies_with_no_spare_left_hands_its_requests_to_the_other_workers(self):
         # Once the spares were used up, a worker that died failed the requests it held behind the one it died on: they
