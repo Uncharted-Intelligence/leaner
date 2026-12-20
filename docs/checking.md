@@ -355,7 +355,12 @@ too), before anything of it runs:
   `sorry`, `admit`, `stop`, `native_decide`,
   network tactics (`polyrith`, the `#search` family) and search tactics
   (`exact?`, `apply?`, `rw?`, `hint`, `suggestions`, every tactic ending in `?`,
-  and `∎`, which runs `try?`);
+  `simpa ?`, `∎`, which runs `try?`, and those that suggest the proof they ran:
+  Batteries' `squeeze_scope` and Mathlib's `try_this`);
+- options that search the library, suggest a proof or evaluate natively
+  (`suggestions`, Aesop's `traceScript`, `native`), however they are reached,
+  under a parent's path (`toConfig.suggestions`) too, and an option set by its
+  field's number (`{ 4 := true }`), which names no field;
 - tactic options whose value Lean evaluates natively, unless the value is a
   literal or a name the candidate did not declare.
 

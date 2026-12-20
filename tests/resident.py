@@ -944,6 +944,13 @@ class LimitsAndPolicyTests(unittest.TestCase):
                    ("theorem t : True := by ∎", "True", "search"), ("theorem t : True := ∎", "True", "search"),
                    # Lean's `suggestions` lists the lemmas its library suggestion engine selects (B936).
                    ("theorem t : True := by\n  suggestions\n  trivial", "True", "search"),
+                   # An option set by its field's number, or under its parent's path; `simpa?`'s `?` as a token of its
+                   # own (B940).
+                   ("theorem t : True := by grind (config := { 4 := true })", "True", "option-value"),
+                   ("theorem t : (3 : Int) ≤ 5 := by lia (config := { toConfig.suggestions := true })",
+                    "(3 : Int) ≤ 5", "search"),
+                   ("theorem t : True := by grind +toConfig.suggestions", "True", "search"),
+                   ("theorem t : 2 + 2 = 4 := by simpa ? using (rfl : 2 + 2 = 4)", "2 + 2 = 4", "search"),
                    (four.format("⟨false, true, true, false⟩"), "(2 : Nat) + 2 = 4", "option-value"),
                    (alias, "(2 : Nat) + 2 = 4", "option-value")]
         for cmd, statement, rule in refused:
@@ -951,6 +958,8 @@ class LimitsAndPolicyTests(unittest.TestCase):
             self.assertFalse(result["ok"], result)
             self.assertEqual(result.get("policy"), rule, result)
         allowed = [("theorem t : True := by grind -suggestions", "True"),
+                   ("theorem t : True := by grind (config := { suggestions := false })", "True"),
+                   ("theorem t : 2 + 2 = 4 := by simpa using (rfl : 2 + 2 = 4)", "2 + 2 = 4"),
                    ("open Nat renaming succ_pos → sp in\ntheorem t : True := by\n  have := sp 0\n  trivial", "True"),
                    ("theorem t : True := by\n  have : ∃ n : Nat, n = 2 := ⟨2, rfl⟩\n  trivial", "True"),
                    (four.format("{}"), "(2 : Nat) + 2 = 4")]

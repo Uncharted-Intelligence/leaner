@@ -177,6 +177,11 @@ private def deniedKinds : List (Name × Rule × String) := [
   (`Mathlib.Tactic.Find.tacticFind, .search, "`find`"),
   -- Lists the lemmas the library suggestion engine selects for the goal, as messages (B936).
   (`Lean.Parser.Tactic.suggestions, .search, "`suggestions`"),
+  -- Suggest the proof they ran, as `simp?` does: Batteries' `squeeze_scope` the `simp` calls in it, Mathlib's
+  -- `try_this` its tactic (B940).
+  (`Batteries.Tactic.squeezeScope, .search, "`squeeze_scope`"),
+  (`Mathlib.Tactic.tacticTry_this__, .search, "`try_this`"),
+  (`Mathlib.Tactic.convTry_this__, .search, "`try_this`"),
   -- Attributes change how everything after them elaborates.
   (`Lean.Parser.Term.attributes, .attribute, "an attribute"),
   -- Commands that run code, refused by name so the verdict says why.
@@ -274,13 +279,20 @@ private partial def isFalse (stx : Syntax) : Bool :=
   | _ => false
 
 /-- The refusal for an option `name := value`, before the value's own check. `suggestions` has `grind` and
-`solve_by_elim` take their lemmas from a search of the library. -/
+`solve_by_elim` take their lemmas from a search of the library, and Aesop's `traceScript` has it suggest the proof it
+found, as `aesop?` does. The name is read by its last component, which a parent's path, as in
+`toConfig.suggestions`, leaves the option's (B940). -/
 private def optionNameRefusal? (name : Name) (value : Option Syntax) : Option Refusal :=
   let off := value.map isFalse |>.getD false
-  if name == `native && !off then
+  let last := match name.eraseMacroScopes with
+    | .str _ s => s
+    | _ => ""
+  if last == "native" && !off then
     some { rule := .unsound, construct := "a `native` option (native evaluation)" }
-  else if name == `suggestions && !off then
+  else if last == "suggestions" && !off then
     some { rule := .search, construct := "a `suggestions` option (library search)" }
+  else if last == "traceScript" && !off then
+    some { rule := .search, construct := "a `traceScript` option (suggests the proof found)" }
   else if isBudgetOption name then
     some { rule := .budget, construct := s!"the option `{name}`" }
   else none
@@ -322,7 +334,10 @@ partial def optionValueRefusal? (locals : NameSet) (stx : Syntax) : Option Refus
       -- `x` from a variable of that name.
       let name := firstIdentDeep? (args.getD 0 Syntax.missing)
       let rest := args.getD 1 Syntax.missing
-      if rest.getNumArgs == 0 then
+      -- `4 := v` or `toConfig.4 := v` set a field by its number, which no name rule reads: `{ 4 := true }` is
+      -- `grind`'s `suggestions` (B940).
+      if hasFieldIdx (args.getD 0 Syntax.missing) then bad "set by a field's number, which names no field"
+      else if rest.getNumArgs == 0 then
         name.bind (optionNameRefusal? · none)
       else if !(rest.getArg 0).isNone then bad "with binders, which make it a function"
       else
@@ -351,6 +366,9 @@ where
     | .ident _ _ n _ => some n.eraseMacroScopes
     | .node _ _ args => args.findSome? firstIdentDeep?
     | _ => none
+  hasFieldIdx : Syntax → Bool
+    | .node _ kind args => kind == fieldIdxKind || args.any hasFieldIdx
+    | _ => false
 
 /-- Option clauses whose value is a term: Lean's `(name := value)` config items
 and old-style `(config := value)`, and Aesop's `(config := …)` and
@@ -384,7 +402,12 @@ partial def scan (locals : NameSet) (stx : Syntax) : Option Refusal :=
     | none =>
       -- `+native`, `-native` and the option names of `(name := value)`.
       let configRefusal :=
-        if kind == `Lean.Parser.Tactic.posConfigItem then
+        -- `simpa ?`: the `?` of `simpa?`, which suggests the `simpa only` call it made, as a token of its own, which
+        -- `atomRefusal?` leaves to `?_` (B940).
+        if (kind == `Lean.Parser.Tactic.simpa || kind == `Lean.Parser.Tactic.simpaUsingBang) &&
+            !((args[1]?.map (·.isNone)).getD true) then
+          some { rule := .search, construct := "`simpa ?`" }
+        else if kind == `Lean.Parser.Tactic.posConfigItem then
           firstIdent? args |>.bind (optionNameRefusal? · none)
         else if kind == `Lean.Parser.Tactic.negConfigItem then
           firstIdent? args |>.bind fun n => if isBudgetOption n then optionNameRefusal? n none else none
