@@ -85,7 +85,7 @@ lists it). The installer downloads and unpacks inside `LEANER_HOME`, not in
 release's.
 
 Releases are built for Linux on x86_64 and ARM64, with glibc 2.39 or
-newer (such as Ubuntu 24.04), and for macOS on Apple silicon. They need GMP,
+newer (such as Ubuntu 24.04), and for macOS 15 or newer on Apple silicon. They need GMP,
 libuv and OpenSSL 3, and Python 3 for `leaner build`:
 
 ```sh
