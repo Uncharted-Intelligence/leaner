@@ -175,6 +175,8 @@ private def deniedKinds : List (Name × Rule × String) := [
   (`Mathlib.Tactic.ExtractGoal.extractGoal, .search, "`extract_goal`"),
   -- Lists the library's lemmas that apply to the goal, as messages.
   (`Mathlib.Tactic.Find.tacticFind, .search, "`find`"),
+  -- Lists the lemmas the library suggestion engine selects for the goal, as messages (B936).
+  (`Lean.Parser.Tactic.suggestions, .search, "`suggestions`"),
   -- Attributes change how everything after them elaborates.
   (`Lean.Parser.Term.attributes, .attribute, "an attribute"),
   -- Commands that run code, refused by name so the verdict says why.

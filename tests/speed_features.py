@@ -5364,7 +5364,7 @@ class SpeedFeatures(unittest.TestCase):
     def test_tactic_strict_policy_is_the_batch_strict_policy(self):
         # Spellings of library search and native evaluation that name neither in a keyword.
         refused = {"exact exact?%": "search", "grind +suggestions": "search", "solve_by_elim +suggestions": "search",
-                   "∎": "search", "decide (config := ⟨false, true, true, false⟩)": "option-value"}
+                   "∎": "search", "suggestions": "search", "decide (config := ⟨false, true, true, false⟩)": "option-value"}
         with Server("--mode", "tactic", "--strict") as p:
             root = p.call(op="init", decl="theorem sum : (2 : Nat) + 2 = 4 := by")
             for tactic, rule in refused.items():

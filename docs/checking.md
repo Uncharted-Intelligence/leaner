@@ -346,8 +346,8 @@ too), before anything of it runs:
   such as `wait_for_unblock_async`, which wait for an editor without end),
   `sorry`, `admit`, `stop`, `native_decide`,
   network tactics (`polyrith`, the `#search` family) and search tactics
-  (`exact?`, `apply?`, `rw?`, `hint`, every tactic ending in `?`, and `∎`,
-  which runs `try?`);
+  (`exact?`, `apply?`, `rw?`, `hint`, `suggestions`, every tactic ending in `?`,
+  and `∎`, which runs `try?`);
 - tactic options whose value Lean evaluates natively, unless the value is a
   literal or a name the candidate did not declare.
 
