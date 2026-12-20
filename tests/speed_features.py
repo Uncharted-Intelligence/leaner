@@ -7460,6 +7460,32 @@ class SpeedFeatures(unittest.TestCase):
             self.assertFalse(verdicts[name]["ok"], verdicts[name])
             self.assertIn("fail_if_success", verdicts[name]["errors"][0], verdicts[name])
 
+    def test_headers_prepared_at_once_each_keep_their_own_info_trees(self):
+        # `--warm-contexts` elaborates a batch's trusted headers on several threads of one process before the workers
+        # fork. Whether the text being elaborated has info trees where `lean` has them (`Lean.Turbo.infoTreesKept`) was
+        # the process's, which each header set for its length and then put back: a header that names `try?` and turns
+        # them off found it unset by the headers beside it when it proved a theorem, whose proof `lean` elaborates with
+        # them, so that `fail_if_success try?` succeeded, and its candidate, which `lean` refuses, was accepted (B943).
+        suggest = ('open Lean Elab Tactic in\nelab "suggest_rfl" : tactic => do\n'
+                   '  Lean.Meta.Tactic.TryThis.addSuggestion (← getRef) (← `(tactic| rfl))\n\n'
+                   'register_try?_tactic suggest_rfl\n\nset_option debug.tactic.try.onlyUserSuggestions true\n')
+        off = "\nopen Lean Elab Command in\nrun_cmd modifyInfoState fun s => { s with enabled := false }\n\n"
+        guarded = (suggest + off
+                   + "run_cmd IO.sleep 1500\n\ntheorem guarded : 2 + 2 = 4 := by\n  fail_if_success try?\n  rfl\n")
+        # Two threads take the headers in turn: one `guarded`, then `third`; the other `short`, which puts back what it
+        # found when it ends, then `long`, which unsets it while `guarded` proves its theorem, whichever began first.
+        headers = [("guarded", guarded), ("short", "run_cmd IO.sleep 500\n"), ("third", "def third := 3\n"),
+                   ("long", "run_cmd IO.sleep 3000\n")]
+        rows = [dict(id=name, target="t", statement="True", header=header, cmd="theorem t : True := trivial")
+                for name, header in headers]
+        for flags in ([], ["--warm-contexts"]):
+            with self.subTest(flags=flags):
+                verdicts = {v["id"]: v for v in batch(rows, "--mode", "pool", *flags)}
+                self.assertFalse(verdicts["guarded"]["ok"], verdicts["guarded"])
+                self.assertIn("fail_if_success", str(verdicts["guarded"]["errors"]), verdicts["guarded"])
+                for name in ("short", "third", "long"):
+                    self.assertTrue(verdicts[name]["ok"], verdicts[name])
+
     def test_a_tactic_drops_the_goals_it_solved_as_in_lean(self):
         # A tactic drops the goals that it solved when it ends, where `lean` records it in the info trees, which the
         # checker leaves out: without them, a goal that `exact rfl` solved by unification stayed in the list after it,

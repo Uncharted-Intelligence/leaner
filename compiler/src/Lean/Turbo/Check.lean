@@ -1108,7 +1108,7 @@ def readsInfoTrees (text : String) : Bool :=
     (text.splitOn name).length > 1
 
 /-- Whether a text that follows `lead`, its trusted header's text, has info trees where `lean` has them
-(`Lean.Turbo.infoTreesRef`): where it or its lead names what reads them (`readsInfoTrees`), or where the linters run,
+(`Lean.Turbo.infoTreesKept`): where it or its lead names what reads them (`readsInfoTrees`), or where the linters run,
 which read them (B937). -/
 def keepsInfoTrees (text lead : String) : IO Bool :=
   return readsInfoTrees text || readsInfoTrees lead || (← reuseConfigRef.get).linters
@@ -1244,16 +1244,17 @@ where
     if result.error.isSome || result.ended || (stop && result.messages.hasErrors) then return result
     loop ctx locals next result (index + 1) old?.isSome (cmds.push stx)
 
-/-- `runTextIn`, with `infoTreesRef` set where the text has info trees where `lean` has them (`keepsInfoTrees`). -/
+/-- `runTextIn`, with `infoTreesKept` set on this thread where the text has info trees where `lean` has them
+(`keepsInfoTrees`). -/
 private def runText (cs : Command.State) (src : String) (header := false)
     (rl := false) (restrictOptions := rl) (snaps? : Option CandidateSnaps := none)
     (prefix? : Option (Nat × Array HeaderStep) := none)
     (record? : Option (Nat × IO.Ref (Array HeaderStep)) := none)
     (fileName := "<check>") (fileHeader := false) (lead := "")
     (each : (Command.State → IO Run) → Command.State → IO Run := fun elaborate cs => elaborate cs) : IO Run := do
-  let saved ← infoTreesRef.swap (← keepsInfoTrees src lead)
+  let saved ← swapInfoTreesKept (← keepsInfoTrees src lead)
   try runTextIn cs src header rl restrictOptions snaps? prefix? record? fileName fileHeader lead each
-  finally infoTreesRef.set saved
+  finally discard <| swapInfoTreesKept saved
 
 private def diagnostics (run : Run) : IO Result := do
   let mut result : Result := { policy := run.policy, unsettled := run.unsettled }
@@ -2454,7 +2455,7 @@ private def runCandidate (cs : Command.State) (cmd : String) (rl : Bool) (snaps 
   -- where the other candidates of its context do not makes its snapshots in a store of its own: restored, theirs end
   -- without them (B916).
   let reads := readsInfoTrees cmd
-  -- Its theorems' proofs have them wherever it keeps them, whatever its header's code did (`infoTreesRef`, B937).
+  -- Its theorems' proofs have them wherever it keeps them, whatever its header's code did (`infoTreesKept`, B937).
   let trees := (← keepsInfoTrees cmd lead) || cs.infoState.enabled
   let own := reads && !cs.infoState.enabled
   let (run, spent, again, settled) ← elaborateDoingTheWork cs (fun run => run.error.isSome || run.messages.hasErrors)

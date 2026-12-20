@@ -189,14 +189,25 @@ count that the kernel's heartbeat limit reads, which `lean` starts at 0 in each 
 @[extern "lean_turbo_swap_kernel_heartbeats"]
 opaque swapKernelHeartbeats (n : USize) : BaseIO USize
 
-/-- Whether the text that the checker elaborates has info trees where `lean` has them: where it, or the trusted header
+@[extern "lean_turbo_info_trees_kept"] opaque infoTreesKeptNative : BaseIO Bool
+@[extern "lean_turbo_swap_info_trees_kept"] opaque swapInfoTreesKeptNative (kept : Bool) : BaseIO Bool
+
+/-- Whether the text that this thread elaborates has info trees where `lean` has them: where it, or the trusted header
 it follows, names what reads them for a verdict (`Lean.Turbo.readsInfoTrees`), or where the linters run, which read
 them. Elsewhere the checker leaves them out from the start, for speed, where `lean` has them, and their bookkeeping is
 done without them where it decides a verdict: a tactic drops the goals it solved, as `lean`'s does where it records
 the tactic's info (`Elab.Tactic.withTacticInfoContext`, B939). Where this is set and code of the text turned them
 off, a theorem's proof has them still, as the task in which `lean` elaborates it, which starts with them whatever
-the commands before it did (`elabMutualDef`, B937). Set for the length of a text (`Lean.Turbo.runText`). -/
-builtin_initialize infoTreesRef : IO.Ref Bool ← IO.mkRef false
+the commands before it did (`elabMutualDef`, B937). Set for the length of a text (`Lean.Turbo.runText`) on the thread
+that elaborates it, each thread having its own: one process elaborates texts on several threads at once, as a batch's
+trusted headers before its workers fork (`--warm-contexts`, B943). The bootstrap compiler, which interprets this
+module, has none. -/
+@[inline] def infoTreesKept : BaseIO Bool :=
+  if Internal.isStage0 () then pure false else infoTreesKeptNative
+
+/-- Sets `infoTreesKept` for this thread to `kept`, and returns what it was. -/
+@[inline] def swapInfoTreesKept (kept : Bool) : BaseIO Bool :=
+  if Internal.isStage0 () then pure false else swapInfoTreesKeptNative kept
 
 /-- `x` with this thread's kernel heartbeat count started at 0, and put back after: where `lean` starts a task, for a
 command or a theorem's proof, whose count starts at 0, and the checker runs its code on this thread. The kernel's

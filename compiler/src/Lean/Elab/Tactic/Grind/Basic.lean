@@ -137,7 +137,7 @@ def mkInitialTacticInfo (stx : Syntax) : GrindTacticM (GrindTacticM Info) := do
   let mkInfo ← mkInitialTacticInfo stx
   -- Leaner: as `Lean.Elab.Tactic.withTacticInfoContext`, where the checker leaves out the info trees that `lean` has,
   -- the tactic drops the goals that it solved, and those found inconsistent, when it ends, as `mkInfo` does (B939).
-  if !(← getInfoState).enabled && !(← Turbo.infoTreesRef.get) then
+  if !(← getInfoState).enabled && !(← Turbo.infoTreesKept) then
     try x finally pruneSolvedGoals
   else
     withInfoContext x mkInfo

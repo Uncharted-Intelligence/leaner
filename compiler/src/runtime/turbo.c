@@ -1833,3 +1833,16 @@ LEAN_EXPORT lean_obj_res lean_turbo_unpin_cpu(lean_obj_arg w) {
 }
 
 #endif
+
+/* Whether the text that this thread elaborates has info trees where `lean` has them (`Lean.Turbo.infoTreesKept`): the
+   thread's own, as one process elaborates texts on several threads at once, as a batch's trusted headers before its
+   workers fork (`--warm-contexts`), and each text sets it for its length (B943). A process that forks keeps the forking
+   thread's. */
+#include <lean/lean.h>
+static __thread uint8_t g_turbo_info_trees_kept = 0;
+LEAN_EXPORT uint8_t lean_turbo_info_trees_kept(void) { return g_turbo_info_trees_kept; }
+LEAN_EXPORT uint8_t lean_turbo_swap_info_trees_kept(uint8_t kept) {
+  uint8_t was = g_turbo_info_trees_kept;
+  g_turbo_info_trees_kept = kept;
+  return was;
+}
