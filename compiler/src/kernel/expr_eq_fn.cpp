@@ -194,8 +194,9 @@ public:
 /* Leaner: an `expr_eq_fn` is made only here, out of line. It holds `expr_pair_set`'s inline table (1 KB): inlined,
    the table was part of the caller's frame, and the kernel's recursive functions (`whnf`, `whnf_core`,
    `lazy_delta_reduction_step`, ...) inline `is_equal` (ThinLTO), so each level of a nested reduction took one or more
-   tables, and the kernel ran out of stack about half as deep as Lean's (B866). Equal pointers are answered before the
-   call, as `apply` answers them, so a caller may still inline that. */
+   tables, and the kernel ran out of stack far sooner than Lean's: with a 64 MB stack, after about a ninth of Lean's
+   depth on a `Nat.add` chain (B866). Equal pointers are answered before the call, as `apply` answers them, so a caller
+   may still inline that. */
 #if defined(_MSC_VER)
 #define LEAN_EXPR_EQ_OUT_OF_LINE __declspec(noinline)
 #else

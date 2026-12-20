@@ -389,6 +389,8 @@
         "src/runtime/object.cpp",
         "src/runtime/object.h",
         "src/runtime/sharecommon.cpp",
+        "src/runtime/stackinfo.cpp",
+        "src/runtime/stackinfo.h",
         "src/runtime/thread.cpp"
       ],
       "overrides": [

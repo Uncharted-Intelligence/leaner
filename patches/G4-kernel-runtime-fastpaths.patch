@@ -393,7 +393,7 @@ index ea5ce81..19842fa 100644
  struct expr_hash { unsigned operator()(expr const & e) const { return hash(e); } };
  struct expr_pair_hash {
 diff --git a/src/kernel/expr_eq_fn.cpp b/src/kernel/expr_eq_fn.cpp
-index fc157a3..a7f37d0 100644
+index fc157a3..f45314a 100644
 --- a/src/kernel/expr_eq_fn.cpp
 +++ b/src/kernel/expr_eq_fn.cpp
 @@ -3,9 +3,12 @@ Copyright (c) 2014 Microsoft Corporation. All rights reserved.
@@ -560,7 +560,7 @@ index fc157a3..a7f37d0 100644
              while (true) {
                  if (!is_app(*curr_a)) break;
                  if (!is_app(*curr_b)) return false;
-@@ -97,41 +169,56 @@ class expr_eq_fn {
+@@ -97,41 +169,57 @@ class expr_eq_fn {
          }
          case expr_kind::Lambda: case expr_kind::Pi:
              return
@@ -595,8 +595,9 @@ index fc157a3..a7f37d0 100644
 +/* Leaner: an `expr_eq_fn` is made only here, out of line. It holds `expr_pair_set`'s inline table (1 KB): inlined,
 +   the table was part of the caller's frame, and the kernel's recursive functions (`whnf`, `whnf_core`,
 +   `lazy_delta_reduction_step`, ...) inline `is_equal` (ThinLTO), so each level of a nested reduction took one or more
-+   tables, and the kernel ran out of stack about half as deep as Lean's (B866). Equal pointers are answered before the
-+   call, as `apply` answers them, so a caller may still inline that. */
++   tables, and the kernel ran out of stack far sooner than Lean's: with a 64 MB stack, after about a ninth of Lean's
++   depth on a `Nat.add` chain (B866). Equal pointers are answered before the call, as `apply` answers them, so a caller
++   may still inline that. */
 +#if defined(_MSC_VER)
 +#define LEAN_EXPR_EQ_OUT_OF_LINE __declspec(noinline)
 +#else
@@ -3987,6 +3988,92 @@ index 84f0efa..1e8f3ec 100644
 +    a = *m_set.insert(a).first;
      lean_inc_ref(a);
      return a;
+ }
+diff --git a/src/runtime/stackinfo.cpp b/src/runtime/stackinfo.cpp
+index 4865565..cf1bd55 100644
+--- a/src/runtime/stackinfo.cpp
++++ b/src/runtime/stackinfo.cpp
+@@ -3,6 +3,7 @@ Copyright (c) 2013 Microsoft Corporation. All rights reserved.
+ Released under Apache 2.0 license as described in the file LICENSE.
+ 
+ Author: Leonardo de Moura
++Modified by Uncharted Intelligence for Leaner (see NOTICE).
+ */
+ #include <memory.h>
+ #include <iostream>
+@@ -94,6 +95,16 @@ LEAN_THREAD_VALUE(bool, g_stack_info_init, false);
+ LEAN_THREAD_VALUE(size_t, g_stack_size, 0);
+ LEAN_THREAD_VALUE(size_t, g_stack_base, 0);
+ LEAN_THREAD_VALUE(size_t, g_stack_threshold, 0);
++/* Leaner: the address below which `check_kernel_stack` throws (B874). */
++LEAN_THREAD_VALUE(size_t, g_kernel_stack_threshold, 0);
++
++/* Leaner: the kernel keeps 1 / `g_kernel_stack_reserve` of the stack that `check_stack` allows (B874). Lean's kernel
++   recurses until `check_stack` throws. Leaner's kernel functions take less stack than Lean's on some paths, so at the
++   same limit its kernel went deeper than Lean's, and accepted declarations that `lean` refuses with "(kernel) deep
++   recursion detected": measured with a 64 MB stack on arm64, 13.6 % deeper on a `Nat.pow` chain on v4.35.0 and on a
++   `Nat.add` chain on v4.33.0, 6 % on v4.35.0's `Nat.add`. A quarter kept leaves room for builds whose frames differ
++   more; on other paths, Leaner's frames are larger than Lean's, and its kernel stopped sooner already. */
++static constexpr size_t g_kernel_stack_reserve = 4;
+ 
+ void save_stack_info(bool main) {
+     g_stack_info_init = true;
+@@ -105,6 +116,9 @@ void save_stack_info(bool main) {
+         // negative overflow
+         g_stack_threshold = 0;
+     }
++    /* Leaner: `g_stack_threshold` is `g_stack_base` less the usable size, unless it overflowed (B874). */
++    size_t usable = g_stack_size > LEAN_STACK_BUFFER_SPACE ? g_stack_size - LEAN_STACK_BUFFER_SPACE : 0;
++    g_kernel_stack_threshold = g_stack_threshold == 0 ? 0 : g_stack_threshold + usable / g_kernel_stack_reserve;
+ }
+ 
+ size_t get_used_stack_size() {
+@@ -132,5 +146,13 @@ void check_stack(char const * component_name) {
+     if (curr_stack < g_stack_threshold)
+         throw_stack_space_exception(component_name);
+ }
++
++void check_kernel_stack(char const * component_name) {
++    if (!g_stack_info_init)
++        save_stack_info(false);
++    size_t curr_stack = reinterpret_cast<size_t>(get_stack_pointer());
++    if (curr_stack < g_kernel_stack_threshold)
++        throw_stack_space_exception(component_name);
++}
+ }
+ #endif
+diff --git a/src/runtime/stackinfo.h b/src/runtime/stackinfo.h
+index 0181a53..a891899 100644
+--- a/src/runtime/stackinfo.h
++++ b/src/runtime/stackinfo.h
+@@ -3,6 +3,7 @@ Copyright (c) 2013 Microsoft Corporation. All rights reserved.
+ Released under Apache 2.0 license as described in the file LICENSE.
+ 
+ Author: Leonardo de Moura
++Modified by Uncharted Intelligence for Leaner (see NOTICE).
+ */
+ #pragma once
+ #include <cstdlib>
+@@ -16,6 +17,7 @@ inline size_t get_stack_size(bool ) { return 8192*1024; }
+ inline void save_stack_info(bool = true) {}
+ inline size_t get_used_stack_size() { return 0; }
+ inline size_t get_available_stack_size() { return 8192*1024; }
++inline void check_kernel_stack(char const * ) { }
+ #else
+ LEAN_EXPORT size_t get_stack_size(bool main);
+ LEAN_EXPORT void save_stack_info(bool main = true);
+@@ -28,6 +30,12 @@ LEAN_EXPORT size_t get_available_stack_size();
+    user which module is the potential offender.
+ */
+ LEAN_EXPORT void check_stack(char const * component_name);
++/**
++   \brief Leaner: as `check_stack`, but throw once a quarter of the stack that `check_stack` allows is all that is
++   left. The kernel checks it where it nests (`scope_rec_depth`), so that it stops a deep recursion no later than
++   Lean's kernel does (B874).
++*/
++LEAN_EXPORT void check_kernel_stack(char const * component_name);
+ #endif
+ 
  }
 diff --git a/src/runtime/thread.cpp b/src/runtime/thread.cpp
 index 19bc812..48826fb 100644
