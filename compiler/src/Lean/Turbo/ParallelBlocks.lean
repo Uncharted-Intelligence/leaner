@@ -417,9 +417,11 @@ def setTop (s : Session) : IO Unit := sessionsRef.modify fun
   | _ :: rest => s :: rest
   | [] => [s]
 
-/-- Whether `n` names a block theorem `decl._pb.s.j`, or an auxiliary lemma a block made under that name. -/
+/-- Whether `n` names a block theorem `decl._pb.s.j`, or an auxiliary lemma a block made under that name. Its two
+numbers, which no source text can write, tell it from a candidate's own name with a `_pb` part, which counted too
+(found by an audit of the docs). -/
 def isAux : Name → Bool
-  | .str p "_pb" => p != .anonymous
+  | .num (.num (.str p "_pb") _) _ => p != .anonymous
   | .str p _ | .num p _ => isAux p
   | .anonymous => false
 

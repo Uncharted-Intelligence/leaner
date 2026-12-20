@@ -4802,6 +4802,18 @@ class SpeedFeatures(unittest.TestCase):
         self.assertIn("t", got["decls"])
         self.assertEqual([d for d in got["decls"] if "_pb" in d.split(".")], [])
 
+    def test_a_candidates_own_names_with_a_pb_part_are_in_its_decls(self):
+        # Only a block's theorem (`t._pb.1.3`, whose numbers no source text can write) and what is named under it are
+        # left out of `decls`: any name with a `_pb` part was, a candidate's own `proof._pb.x` too (found by an audit
+        # of the docs).
+        cmd = "theorem proof._pb.x : True := trivial\ntheorem proof : True := proof._pb.x"
+        for args in ((), ("--files",)):
+            with self.subTest(args=args):
+                [got] = batch([request(cmd=cmd) if not args else dict(id="file", cmd=cmd)],
+                              "--mode", "pool", "--jobs", "1", *args)
+                self.assertTrue(got["ok"], got["errors"])
+                self.assertEqual(sorted(got["decls"]), ["proof", "proof._pb.x"], got)
+
     def test_block_helpers_drop_a_block_whose_branch_is_rolled_back(self):
         # `any_goals` runs its tactic on each goal and restores the state, messages included, where it fails. Here the
         # block fails on the first goal (`h : b = false`), its error logged as `have` logs it, and `exact Or.inl rfl`
