@@ -239,6 +239,14 @@ running (B532), or for the memory it owns (B804). -/
 @[extern "lean_turbo_spares_set"] opaque sparesSet (n : UInt32) : IO Unit
 @[extern "lean_turbo_spares_get"] opaque sparesGet : IO UInt32
 
+/-- The pids of the workers a pool forks at its start, by worker index (B894), on pages that the pool maps before it
+forks them (`startPidsInit n`, room for `n`) and so shares with them: the process that forks worker `i` writes its pid
+there (`startPidSet`), and the pool reads it while it waits to open the worker's fifos (`startPidGet`; 0 until written).
+-/
+@[extern "lean_turbo_start_pids_init"] opaque startPidsInit (n : UInt32) : IO Unit
+@[extern "lean_turbo_start_pid_set"] opaque startPidSet (i pid : UInt32) : IO Unit
+@[extern "lean_turbo_start_pid_get"] opaque startPidGet (i : UInt32) : IO UInt32
+
 /-- Make this process the canceller of the workers it forks from now on: their checks tell its cancellation signals
 from any other process's (`cancelStray`). -/
 @[extern "lean_turbo_mark_canceller"] opaque markCanceller : IO Unit

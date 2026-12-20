@@ -1059,6 +1059,21 @@ def runWorker (cfg : Config) (warm : Command.State) (reqs : Array Req)
     | none => break
   exitNow 0
 
+/-- The slot of a worker that `spawnWorkers` could not fork (`startPidSet`): it never exists. -/
+def neverForked : UInt32 := 0xFFFFFFFF
+
+/-- For each worker of `[base, base + count)`, the worker that forks it in `spawnWorkers`' tree, `parent` for `base`
+itself (`none`: this process, the pool); `acc` holds the other workers'. -/
+partial def forkersOf (base count : Nat) (parent : Option Nat) (acc : Array (Option Nat)) : Array (Option Nat) := Id.run do
+  if count == 0 then return acc
+  let mut acc := acc.set! base parent
+  let mut owned := count
+  while owned > 1 do
+    let half := owned / 2
+    owned := owned - half
+    acc := forkersOf (base + owned) half (some base) acc
+  return acc
+
 /--
 Fork workers `[base, base + count)`, as a tree rather than a chain.
 
@@ -1084,21 +1099,29 @@ way (the median 390 ms), and 335 ms after it this way (the median 334 ms).
 Returns `none` in the process that should carry on as the parent, and
 `some i` in each child, naming the worker it has become.
 -/
-partial def spawnWorkers (base count : Nat) : IO (Option Nat) := do
+partial def spawnWorkers (base count : Nat) (inWorker : Bool := false) : IO (Option Nat) := do
   if count == 0 then return none
   let pid ← forkProcess
   if pid == 0xFFFFFFFF then
-    throw (IO.userError s!"fork failed while spawning worker {base}")
-  if pid != 0 then
+    unless inWorker do throw (IO.userError s!"fork failed while spawning worker {base}")
+    -- A worker that cannot fork its subtree goes on as itself. The workers of the subtree never exist, and their
+    -- slots say so, for the pool's watch of the first opens (B894).
+    for k in [base:base + count] do startPidSet k.toUInt32 neverForked
     return none
-  -- Child: it owns `[base, base + count)`. While it owns more than itself, it forks the upper half
+  if pid != 0 then
+    -- The child becomes worker `base`: its pid, for the pool's watch of the first opens (B894).
+    startPidSet base.toUInt32 pid
+    return none
+  -- Child: its pid too, which the process that forked it may have ended before writing.
+  startPidSet base.toUInt32 (← IO.Process.getPID)
+  -- It owns `[base, base + count)`. While it owns more than itself, it forks the upper half
   -- of what it owns as a subtree of its own. Each recursive call returns `none` here, in the forking
   -- process; the processes it creates return their own index up through it.
   let mut owned := count
   while owned > 1 do
     let half := owned / 2
     owned := owned - half
-    if let some i := (← spawnWorkers (base + owned) half) then
+    if let some i := (← spawnWorkers (base + owned) half (inWorker := true)) then
       return some i
   return some base
 
@@ -1663,6 +1686,8 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     -- Before the workers fork, so they share it: how many spares can take a worker's place (B532).
     sparesInit
     sparesSet resident.toUInt32
+    -- Before the workers fork, so they share it: their pids, written by the processes that fork them (B894).
+    startPidsInit total.toUInt32
 
     let tFifo0 ← IO.monoMsNow
     let mut paths : Array (String × String) := #[]
@@ -1707,11 +1732,55 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     -- Open the parent ends in the same order the workers do, or both block. One thread per
     -- worker: 96 rendezvous in sequence with freshly forked workers took 165 ms.
     -- Each worker's first line is its pid, which cancellation signals go to.
-    let opens ← paths.mapM fun (rp, sp) => IO.asTask (prio := Task.Priority.dedicated) do
-      let hw ← IO.FS.Handle.mk rp IO.FS.Mode.write
-      let hr ← IO.FS.Handle.mk sp IO.FS.Mode.read
-      let line ← hr.getLine
-      return (hw, hr, (line.trimAscii.toString.toNat?.getD 0).toUInt32, (← IO.monoMsNow) - tFork)
+    -- A worker that ended before it opened its own ends, killed from outside or by an out-of-memory killer, left its
+    -- open, and so the pool, waiting for ever (B894). While the opens wait, a task watches the workers whose pids the
+    -- processes that forked them have written (`startPidSet`), and opens both ends of the fifos of one that has ended
+    -- (`meetFifo`, as for a spare forked on demand, B891): its open returns, and its first line reads empty, pid 0.
+    -- A worker whose forker ended before forking it, or could not fork it, never exists, and is met so too: its slot
+    -- says so, or stays empty once its forker has ended or never existed itself. A forker that ended just after its
+    -- fork leaves its child to write its own pid, so an empty slot counts only after a second.
+    let forkers := forkersOf n resident none (forkersOf 0 n none (Array.replicate total none))
+    let opened ← paths.mapM fun _ => IO.mkRef false
+    let opens ← (paths.zip opened).mapM fun ((rp, sp), done) => IO.asTask (prio := Task.Priority.dedicated) do
+      try
+        let hw ← IO.FS.Handle.mk rp IO.FS.Mode.write
+        let hr ← IO.FS.Handle.mk sp IO.FS.Mode.read
+        let line ← hr.getLine
+        return (hw, hr, (line.trimAscii.toString.toNat?.getD 0).toUInt32, (← IO.monoMsNow) - tFork)
+      finally
+        done.set true
+    let _ ← IO.asTask (prio := Task.Priority.dedicated) do
+      let mut emptySince : Std.HashMap Nat Nat := {}
+      repeat
+        let mut waiting : Array Nat := #[]
+        for i in [0:paths.size] do
+          if let some done := opened[i]? then
+            unless ← done.get do waiting := waiting.push i
+        if waiting.isEmpty then break
+        -- A forker's index is below those of the workers it forks, so one pass in index order settles each worker:
+        -- `never`, it will not exist; `ended`, it existed and has ended.
+        let now ← IO.monoMsNow
+        let mut never := Array.replicate total false
+        let mut ended := Array.replicate total false
+        for i in [0:total] do
+          let pid ← startPidGet i.toUInt32
+          if pid == neverForked then
+            never := never.set! i true
+          else if pid != 0 then
+            ended := ended.set! i (← pidEnded pid)
+          else if let some (some f) := forkers[i]? then
+            if never[f]! then
+              never := never.set! i true
+            else if ended[f]! then
+              let since := emptySince.getD i now
+              emptySince := emptySince.insert i since
+              if now - since ≥ 1000 then never := never.set! i true
+        for i in waiting do
+          if never[i]! || ended[i]! then
+            let some (rp, sp) := paths[i]? | continue
+            meetFifo rp
+            meetFifo sp
+        IO.sleep 20
     let mut hs : Array (IO.FS.Handle × IO.FS.Handle) := #[]
     let mut pids : Array UInt32 := #[]
     let mut readyAt : Array Nat := #[]
@@ -1724,9 +1793,28 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
       readyAt := readyAt.push ready
     let sortedReady := readyAt.qsort (· < ·)
     IO.eprintln s!"[leaner] workers ready {(← IO.monoMsNow) - tFork} ms after the fork (first {sortedReady[0]?.getD 0}, median {sortedReady[sortedReady.size / 2]?.getD 0}, last {sortedReady.back?.getD 0} ms)"
+    -- The workers that ended before they opened their fifos, or were never forked (B894): the pool goes on without
+    -- them. A spare among them is not among the free spares, and its place goes back to the spares forked on demand,
+    -- which a spare still there forks; an active one's lane takes a spare before it sends anything, as for a worker
+    -- that died (`runLane`). A pid of 0 is never signalled: `kill(0, …)` reaches the whole process group.
+    let deadAtStart : Std.HashSet Nat := Std.HashSet.ofList ((List.range pids.size).filter fun i => pids[i]! == 0)
+    let deadSpares := ((List.range total).drop n).countP deadAtStart.contains
+    for i in [0:total] do
+      if deadAtStart.contains i then
+        let slot ← startPidGet i.toUInt32
+        if slot == 0 || slot == neverForked then
+          IO.eprintln s!"[leaner] worker {i} was never forked; the pool goes on without it"
+        else
+          IO.eprintln s!"[leaner] worker {i} ended before it opened its fifos; the pool goes on without it"
+        if i ≥ n then
+          for path in [s!"{cfg.scratch}/w{i}.req", s!"{cfg.scratch}/w{i}.res"] do
+            try IO.FS.removeFile path catch _ => pure ()
+    if deadSpares > 0 then sparesSet (resident - deadSpares).toUInt32
     -- Grown by the spares forked on demand; indexed by worker number.
-    let hsRef ← IO.mkRef (Std.HashMap.ofList (hs.toList.zipIdx.map fun (h, i) => (i, h)))
-    let pidsRef ← IO.mkRef (Std.HashMap.ofList (pids.toList.zipIdx.map fun (p, i) => (i, p)))
+    let hsRef ← IO.mkRef (Std.HashMap.ofList
+      ((hs.toList.zipIdx.filter fun (_, i) => !deadAtStart.contains i).map fun (h, i) => (i, h)))
+    let pidsRef ← IO.mkRef (Std.HashMap.ofList
+      ((pids.toList.zipIdx.filter fun (_, i) => !deadAtStart.contains i).map fun (p, i) => (i, p)))
 
     -- The work queue is a channel of request indices plus a retry list: indices
     -- a lane claimed but whose worker died before answering them. Retries come
@@ -1974,7 +2062,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     -- Grown as requests arrive, so it serves streaming and batch alike.
     -- Workers that were forked but are not dispatching. A lane claims one when
     -- its own worker dies. This is what `--spares` has always promised.
-    let freeRef ← Lean.Turbo.Engine.Mutex.new ((List.range total).drop n)
+    let freeRef ← Lean.Turbo.Engine.Mutex.new (((List.range total).drop n).filter (!deadAtStart.contains ·))
 
     -- `stop` is the lane's own death flag: a writer waiting on an open but
     -- empty feed leaves as soon as its reader raises it. See `Chan.recvUnless`.
@@ -2033,7 +2121,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
         retryRef.atomically (modify (left.toList ++ ·) : Lean.Turbo.Engine.AtomicT (List Nat) IO Unit)
 
     -- Spares still to fork and forks under way: a lane finding no spare waits for one in flight.
-    let demandRef ← Lean.Turbo.Engine.Mutex.new (total, spares - resident, 0)
+    let demandRef ← Lean.Turbo.Engine.Mutex.new (total, spares - resident + deadSpares, 0)
     -- The spares that can take a worker's place now, free or being forked, for the workers to read (B532).
     let publishSpares : IO Unit := do
       let free ← freeRef.atomically (do return (← get).length : Lean.Turbo.Engine.AtomicT (List Nat) IO Nat)
@@ -2311,7 +2399,8 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     let runLane : Nat → Nat → IO (Bool × Array Nat × Option String × Nat) := fun lane wi => do
       -- `hs[wi]?`, not `hs[wi]!`: `IO.FS.Handle` has no `Inhabited` instance,
       -- so there is no panic value to fall back on.
-      let some (hw, hr) := (← hsRef.get)[wi]? | return (false, #[], none, 0)
+      -- A worker that ended before it opened its fifos has none: its lane takes a spare, as for one that died (B894).
+      let some (hw, hr) := (← hsRef.get)[wi]? | return (deadAtStart.contains wi, #[], none, 0)
       -- Bounded: `send` blocks once `window` requests are outstanding.
       let inflight ← Lean.Turbo.Engine.Chan.new (cfg.fixedWindow?.getD 4)
       let orphans ← IO.mkRef (#[] : Array Nat)

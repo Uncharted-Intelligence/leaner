@@ -86,6 +86,9 @@ LEAN_EXPORT lean_obj_res lean_turbo_load_clear(uint32_t slot, lean_obj_arg w) { 
 LEAN_EXPORT lean_obj_res lean_turbo_spares_init(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_spares_set(uint32_t n, lean_obj_arg w) { (void)n; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_spares_get(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box_uint32(0xFFFFFFFFu)); }
+LEAN_EXPORT lean_obj_res lean_turbo_start_pids_init(uint32_t n, lean_obj_arg w) { (void)n; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
+LEAN_EXPORT lean_obj_res lean_turbo_start_pid_set(uint32_t i, uint32_t pid, lean_obj_arg w) { (void)i; (void)pid; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
+LEAN_EXPORT lean_obj_res lean_turbo_start_pid_get(uint32_t i, lean_obj_arg w) { (void)i; (void)w; return lean_io_result_mk_ok(lean_box_uint32(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_exec(b_lean_obj_arg cmd, b_lean_obj_arg args, b_lean_obj_arg env, lean_obj_arg w) { (void)cmd; (void)args; (void)env; (void)w; return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("not on Windows"))); }
 LEAN_EXPORT uint8_t lean_turbo_is_single_threaded(void) { return 0; }
 LEAN_EXPORT uint64_t lean_turbo_private_bytes(void) { return 0; }
@@ -671,6 +674,39 @@ LEAN_EXPORT lean_obj_res lean_turbo_spares_get(lean_obj_arg w) {
   return lean_io_result_mk_ok(lean_box_uint32((uint32_t)atomic_load(g_turbo_spares)));
 }
 
+/* The pid of each worker a pool forks at its start, by worker index, on pages the pool maps before it forks them and so
+   shares with them: the process that forks a worker writes the worker's pid there (`spawnWorkers`), and while the pool
+   waits to open the workers' fifos it watches the pids written, so that a worker that ended before it opened its own
+   does not leave the pool waiting for ever (B894). 0 until written. */
+static _Atomic uint32_t *g_turbo_start_pids = NULL;
+static uint32_t g_turbo_start_pids_n = 0;
+
+LEAN_EXPORT lean_obj_res lean_turbo_start_pids_init(uint32_t n, lean_obj_arg w) {
+  (void)w;
+  if (g_turbo_start_pids && n <= g_turbo_start_pids_n) {
+    for (uint32_t i = 0; i < g_turbo_start_pids_n; i++) atomic_store(&g_turbo_start_pids[i], 0);
+    return lean_io_result_mk_ok(lean_box(0));
+  }
+  size_t bytes = ((size_t)(n ? n : 1) * sizeof(uint32_t) + 4095) & ~(size_t)4095;
+  void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  if (p == MAP_FAILED) return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(strerror(errno))));
+  g_turbo_start_pids = (_Atomic uint32_t *)p;
+  g_turbo_start_pids_n = (uint32_t)(bytes / sizeof(uint32_t));
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res lean_turbo_start_pid_set(uint32_t i, uint32_t pid, lean_obj_arg w) {
+  (void)w;
+  if (g_turbo_start_pids && i < g_turbo_start_pids_n) atomic_store(&g_turbo_start_pids[i], pid);
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res lean_turbo_start_pid_get(uint32_t i, lean_obj_arg w) {
+  (void)w;
+  uint32_t pid = (g_turbo_start_pids && i < g_turbo_start_pids_n) ? atomic_load(&g_turbo_start_pids[i]) : 0;
+  return lean_io_result_mk_ok(lean_box_uint32(pid));
+}
+
 /* `_exit(2)`: a helper leaves without flushing the buffers it inherited, which the parent still owns. */
 LEAN_EXPORT lean_obj_res lean_turbo_exit_quick(uint32_t code, lean_obj_arg w) {
   (void)w;
@@ -948,7 +984,8 @@ LEAN_EXPORT lean_obj_res lean_turbo_meet_fifo(b_lean_obj_arg path, lean_obj_arg 
 LEAN_EXPORT lean_obj_res lean_turbo_pid_ended(uint32_t pid, lean_obj_arg w) {
   (void)w;
   bool ended = false;
-  if (pid == 0) {
+  if (pid == 0 || (pid_t)pid < 0) {
+    /* No process: `kill` would take 0 for this process's group and -1 for every process it may signal. */
     ended = true;
   } else if (kill((pid_t)pid, 0) != 0) {
     ended = errno == ESRCH;

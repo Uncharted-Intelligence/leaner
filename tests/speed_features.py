@@ -183,10 +183,12 @@ FD_ROWS, FD_LIMIT = 60, 64
 
 # B891: a library that, loaded into a pool (`DYLD_INSERT_LIBRARIES`, `LD_PRELOAD`), ends any process forked from it when
 # that process opens a path ending in $DIE_OPENING, after writing the path to $DIE_MARK.
-DIE_OPENING_C = r"""/* A process forked from the one that loaded this library ends when it opens a path that ends in
-   $DIE_OPENING, after writing that path to $DIE_MARK. */
+FAULTS_C = r"""/* A process forked from the one that loaded this library ends when it opens a path that ends in $DIE_OPENING.
+   A process that the first one forked ends at its first fork(2) with $DIE_FORKING set, and cannot fork with
+   $FAIL_FORKING set. Each time, it writes the path, or `fork`, to $DIE_MARK. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -198,34 +200,58 @@ DIE_OPENING_C = r"""/* A process forked from the one that loaded this library en
 static pid_t first;
 __attribute__((constructor)) static void remember(void) { first = getpid(); }
 
-static void maybe_die(const char *path) {
-  const char *end = getenv("DIE_OPENING");
-  if (!end || !*end || !path || getpid() == first) return;
-  size_t n = strlen(path), m = strlen(end);
-  if (n < m || strcmp(path + n - m, end) != 0) return;
+static void note(const char *what) {
   const char *mark = getenv("DIE_MARK");
-  if (mark) { FILE *f = fopen(mark, "a"); if (f) { fprintf(f, "%s\n", path); fclose(f); } }
-  _exit(9);
+  if (mark) { FILE *f = fopen(mark, "a"); if (f) { fprintf(f, "%s\n", what); fclose(f); } }
+}
+
+static int ends_with(const char *path, const char *end) {
+  if (!end || !*end || !path) return 0;
+  size_t n = strlen(path), m = strlen(end);
+  return n >= m && strcmp(path + n - m, end) == 0;
+}
+
+/* -1, with errno set, for an open that is to fail. */
+static int fault_at_open(const char *path) {
+  if (getpid() == first) return 0;
+  if (ends_with(path, getenv("DIE_OPENING"))) { note(path); _exit(9); }
+  return 0;
+}
+
+/* -1, with errno set, for a fork that is to fail. */
+static int fault_at_fork(void) {
+  if (getpid() == first || getppid() != first) return 0;
+  if (getenv("DIE_FORKING")) { note("fork"); _exit(9); }
+  if (getenv("FAIL_FORKING")) { note("fork"); errno = EAGAIN; return -1; }
+  return 0;
 }
 
 #ifdef __APPLE__
-static int open_or_die(const char *path, int flags, ...) {
+static int open_or_fault(const char *path, int flags, ...) {
   int mode = 0;
   if (flags & O_CREAT) { va_list ap; va_start(ap, flags); mode = va_arg(ap, int); va_end(ap); }
-  maybe_die(path);
+  if (fault_at_open(path) < 0) return -1;
   return open(path, flags, mode);
 }
+static pid_t fork_or_fault(void) { return fault_at_fork() < 0 ? -1 : fork(); }
 __attribute__((used)) static struct { const void *replacement, *replacee; } interpose[]
-  __attribute__((section("__DATA,__interpose"))) = { { (const void *)open_or_die, (const void *)open } };
+  __attribute__((section("__DATA,__interpose"))) = {
+    { (const void *)open_or_fault, (const void *)open },
+    { (const void *)fork_or_fault, (const void *)fork } };
 #else
 static int forward(const char *name, const char *path, int flags, va_list ap) {
   int mode = (flags & O_CREAT) ? va_arg(ap, int) : 0;
-  maybe_die(path);
+  if (fault_at_open(path) < 0) return -1;
   int (*real)(const char *, int, ...) = (int (*)(const char *, int, ...))dlsym(RTLD_NEXT, name);
   return real(path, flags, mode);
 }
 int open(const char *path, int flags, ...) { va_list ap; va_start(ap, flags); int r = forward("open", path, flags, ap); va_end(ap); return r; }
 int open64(const char *path, int flags, ...) { va_list ap; va_start(ap, flags); int r = forward("open64", path, flags, ap); va_end(ap); return r; }
+pid_t fork(void) {
+  if (fault_at_fork() < 0) return -1;
+  pid_t (*real)(void) = (pid_t (*)(void))dlsym(RTLD_NEXT, "fork");
+  return real();
+}
 #endif
 """
 
@@ -3785,29 +3811,30 @@ class SpeedFeatures(unittest.TestCase):
         self.assertIn("[leaner] spare 2 had ended before it was needed; another takes its place", err)
         self.assertIn("; spare 3 takes over", err)
 
-    def die_opening(self, directory, end, rows, *args):
-        """Runs a one-worker pool over `rows` with a library loaded into it (`DIE_OPENING_C`) that ends the forked process
-        that opens a path ending in `end`: the pool's output and log, after checking that a process did end so. Skips
-        where the library cannot be built or loaded; fails if the pool is still running after a minute."""
+    def faulty_pool(self, directory, faults, rows, *args, jobs=1):
+        """Runs a pool of `jobs` workers over `rows` with a library loaded into it (`FAULTS_C`) that makes the processes
+        it forks fail as the environment variables `faults` say: the pool's output, its log, and what the library did,
+        a line each. Skips where the library cannot be built or loaded, or did nothing; fails if the pool is still
+        running after a minute."""
         system = os.uname().sysname
         compiler = shutil.which("cc") or shutil.which("clang")
         if compiler is None or system not in ("Darwin", "Linux"):
-            self.skipTest("no C compiler for the library that ends a worker")
-        source, library = Path(directory) / "dieopen.c", Path(directory) / "dieopen.so"
+            self.skipTest("no C compiler for the library that makes a worker fail")
+        source, library = Path(directory) / "faults.c", Path(directory) / "faults.so"
         if not library.exists():
-            source.write_text(DIE_OPENING_C)
+            source.write_text(FAULTS_C)
             flags = ["-dynamiclib"] if system == "Darwin" else ["-shared", "-fPIC"]
             built = subprocess.run([compiler, *flags, "-o", str(library), str(source)] + (["-ldl"] if system == "Linux" else []),
                                    capture_output=True, text=True)
             if built.returncode != 0:
-                self.skipTest("the library that ends a worker does not build: " + built.stderr[-500:])
-        mark = Path(directory) / ("mark" + end.replace("/", "-"))
+                self.skipTest("the library that makes a worker fail does not build: " + built.stderr[-500:])
+        mark = Path(directory) / "mark"
         mark.unlink(missing_ok=True)
-        env = dict(os.environ, LEAN_NUM_THREADS="2", DIE_OPENING=end, DIE_MARK=str(mark))
+        env = dict(os.environ, LEAN_NUM_THREADS="2", DIE_MARK=str(mark), **faults)
         env["DYLD_INSERT_LIBRARIES" if system == "Darwin" else "LD_PRELOAD"] = str(library)
         with tempfile.TemporaryDirectory(prefix="leaner-batch-") as scratch:
             proc = subprocess.Popen([LEAN, "-j2", "--turbo", "--imports", "Init", "--mode", "pool", "--mt-workers",
-                                     "--jobs", "1", "--window", "1", "--no-affinity", "--scratch", scratch, *args],
+                                     "--jobs", str(jobs), "--window", "1", "--no-affinity", "--scratch", scratch, *args],
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                     text=True, env=env)
             try:
@@ -3820,11 +3847,17 @@ class SpeedFeatures(unittest.TestCase):
                         pass
                 proc.kill()
                 out, err = proc.communicate()
-                self.fail(f"the pool waited for a worker that ended opening {end}, for a minute: {err[-1500:]}")
+                self.fail(f"the pool was still running a minute after a worker failed ({faults}): {err[-1500:]}")
         if not mark.exists():
-            self.skipTest("the library was not loaded into the pool: no worker ended")
-        self.assertEqual(mark.read_text().split()[0].rsplit("/", 1)[-1], end[1:])
-        return {r["id"]: r for r in map(json.loads, out.splitlines())}, err
+            self.skipTest("the library was not loaded into the pool: no worker failed")
+        return {r["id"]: r for r in map(json.loads, out.splitlines())}, err, mark.read_text().split()
+
+    def die_opening(self, directory, end, rows, *args):
+        """`faulty_pool` with one worker, whose forked processes end when they open a path that ends in `end`: the
+        pool's output and log, after checking that a process did end so."""
+        got, err, marks = self.faulty_pool(directory, {"DIE_OPENING": end}, rows, *args)
+        self.assertEqual(marks[0].rsplit("/", 1)[-1], end[1:])
+        return got, err
 
     def test_a_spare_that_ends_before_it_opens_its_fifos_leaves_the_pool_going(self):
         # A spare forked on demand opens its two fifos as the pool opens their other ends, each waiting in its open for
@@ -3842,6 +3875,44 @@ class SpeedFeatures(unittest.TestCase):
                 self.assertEqual({k: v["ok"] for k, v in got.items()},
                                  {"boom": False, "g1": True, "g2": True, "g3": True}, (end, got, err))
                 self.assertIn("[leaner] spare 1 could not fork a replacement", err, end)
+
+    def test_a_worker_that_ends_before_it_opens_its_fifos_at_the_start_leaves_the_pool_going(self):
+        # The pool opens the fifos of the workers it forks at its start as they open theirs, and a worker that ended
+        # before it had opened both left the pool waiting at its start for ever: nothing was answered (B894). The
+        # library ends worker 0 at its first open, whose lane then takes spare 1 before it sends anything, or spare 1 at
+        # its second, which the pool then leaves out of its spares. Without a spare, the lane of a worker that ended
+        # has nothing to send to, and the requests are answered as left unchecked, at once.
+        rows = [dict(id=f"g{i}", statement=f"({i} : Nat) = {i}", target=f"g{i}",
+                     cmd=f"theorem g{i} : ({i} : Nat) = {i} := rfl\n") for i in (1, 2, 3)]
+        with tempfile.TemporaryDirectory(prefix="leaner-die-") as directory:
+            for end, worker in (("/w0.req", 0), ("/w1.res", 1)):
+                got, err = self.die_opening(directory, end, rows, "--spares", "1")
+                self.assertEqual({k: v["ok"] for k, v in got.items()}, {"g1": True, "g2": True, "g3": True},
+                                 (end, got, err))
+                self.assertIn(f"[leaner] worker {worker} ended before it opened its fifos", err, end)
+            got, err = self.die_opening(directory, "/w0.req", rows, "--spares", "0")
+            self.assertEqual({k: v["ok"] for k, v in got.items()}, {"g1": False, "g2": False, "g3": False}, (got, err))
+            self.assertIn("[leaner] worker 0 ended before it opened its fifos", err)
+
+    def test_a_worker_that_is_never_forked_at_the_start_leaves_the_pool_going(self):
+        # The pool forks its workers as a tree: of two, worker 0 forks worker 1. A worker that could not fork raised an
+        # error, and one killed as it forked left the slot of the worker it was to fork empty, which the pool's watch
+        # passed over: either way the pool waited for ever for worker 1's fifos (B894, found by a review of the fixes).
+        # Now a worker that cannot fork goes on alone, and the pool goes on without the workers that were never forked:
+        # with worker 0 when it could not fork worker 1; without a worker when worker 0 ended forking it, the requests
+        # then answered as left unchecked.
+        rows = [dict(id=f"g{i}", statement=f"({i} : Nat) = {i}", target=f"g{i}",
+                     cmd=f"theorem g{i} : ({i} : Nat) = {i} := rfl\n") for i in (1, 2, 3)]
+        with tempfile.TemporaryDirectory(prefix="leaner-die-") as directory:
+            got, err, marks = self.faulty_pool(directory, {"FAIL_FORKING": "1"}, rows, "--spares", "0", jobs=2)
+            self.assertEqual(marks, ["fork"], err)
+            self.assertEqual({k: v["ok"] for k, v in got.items()}, {"g1": True, "g2": True, "g3": True}, (got, err))
+            self.assertIn("[leaner] worker 1 was never forked", err)
+            got, err, marks = self.faulty_pool(directory, {"DIE_FORKING": "1"}, rows, "--spares", "0", jobs=2)
+            self.assertEqual(marks, ["fork"], err)
+            self.assertEqual({k: v["ok"] for k, v in got.items()}, {"g1": False, "g2": False, "g3": False}, (got, err))
+            self.assertIn("[leaner] worker 0 ended before it opened its fifos", err)
+            self.assertIn("[leaner] worker 1 was never forked", err)
 
     def test_a_worker_that_dies_with_no_spare_left_hands_its_requests_to_the_other_workers(self):
         # Once the spares were used up, a worker that died failed the requests it held behind the one it died on: they
