@@ -211,10 +211,19 @@ is active, or a request under way. False in a process that has not used the loop
 single-threaded one. -/
 @[extern "lean_turbo_loop_busy"] opaque loopBusy : BaseIO Bool
 
+/-- The memory this process holds of its own, in bytes: its physical footprint on macOS, its anonymous resident pages
+on Linux, which include those it still shares with the process it was forked from; the `.olean` pages that every
+worker maps count in neither. 0 where it cannot be read. A pool worker compares what it has added since it began
+with its memory budget after each request (`--worker-memory-mb`, B804). -/
+@[extern "lean_turbo_private_bytes"] opaque privateBytes : BaseIO UInt64
+
+/-- The machine's physical memory in bytes; 0 where it cannot be read. -/
+@[extern "lean_turbo_physical_bytes"] opaque physicalBytes : BaseIO UInt64
+
 /-- How many spares can take a pool worker's place now, free or being forked, on a page that the pool maps before
 forking its workers (`sparesInit`) and so shares with them: the pool sets it (`sparesSet`), a worker reads it
 (`sparesGet`, `0xFFFFFFFF` in a process that no pool forked) before it ends for a task its file or request left
-running (B532). -/
+running (B532), or for the memory it owns (B804). -/
 @[extern "lean_turbo_spares_init"] opaque sparesInit : IO Unit
 @[extern "lean_turbo_spares_set"] opaque sparesSet (n : UInt32) : IO Unit
 @[extern "lean_turbo_spares_get"] opaque sparesGet : IO UInt32

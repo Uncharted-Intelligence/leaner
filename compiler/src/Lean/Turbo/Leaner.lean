@@ -42,6 +42,8 @@ structure Settings where
   timeoutS : Nat := 60
   deadlineMs : Option Nat := none
   spares : Option Nat := none
+  /-- `--worker-memory-mb`: the memory a worker may own before a spare takes its place (B804). -/
+  workerMemoryMb : Option Nat := none
   strict : Bool := false
   stopAtFirstError : Bool := false
   blockHelpers : Option Nat := none
@@ -74,7 +76,7 @@ private def nonNeg (flag value : String) : Except String Nat :=
   | none => throw s!"{flag} needs a non-negative number, not `{value}`"
 
 private def valueFlags : List String :=
-  ["--jobs", "--timeout", "--deadline-ms", "--spares", "--block-helpers", "--header-cache",
+  ["--jobs", "--timeout", "--deadline-ms", "--spares", "--worker-memory-mb", "--block-helpers", "--header-cache",
    "--snapshot", "--native-tactics", "--tactic-lanes", "--imports"]
 
 private def parseSettings : List String → Settings → Except String Settings
@@ -92,6 +94,8 @@ private def parseSettings : List String → Settings → Except String Settings
   | "--timeout" :: v :: rest, s => do parseSettings rest { s with timeoutS := ← positive "--timeout" v }
   | "--deadline-ms" :: v :: rest, s => do parseSettings rest { s with deadlineMs := some (← nonNeg "--deadline-ms" v) }
   | "--spares" :: v :: rest, s => do parseSettings rest { s with spares := some (← nonNeg "--spares" v) }
+  | "--worker-memory-mb" :: v :: rest, s => do
+      parseSettings rest { s with workerMemoryMb := some (← nonNeg "--worker-memory-mb" v) }
   | "--block-helpers" :: v :: rest, s => do parseSettings rest { s with blockHelpers := some (← nonNeg "--block-helpers" v) }
   | "--header-cache" :: v :: rest, s => do parseSettings rest { s with headerCache := some (← nonNeg "--header-cache" v) }
   | "--snapshot" :: v :: rest, s => parseSettings rest { s with snapshot := some v }
@@ -361,6 +365,7 @@ def budgetArgs (s : Settings) : Array String :=
     ++ (if s.strict then #["--strict"] else #[])
     ++ (if s.stopAtFirstError then #["--stop-at-first-error"] else #[])
     ++ (match s.spares with | some n => #["--spares", toString n] | none => #[])
+    ++ (match s.workerMemoryMb with | some n => #["--worker-memory-mb", toString n] | none => #[])
     ++ (match s.blockHelpers with | some n => #["--block-helpers", toString n] | none => #[])
     ++ (match s.headerCache with | some n => #["--header-cache", toString n] | none => #[])
     ++ (match s.nativeTactics with | some d => #["--native-tactics", d] | none => #[])
@@ -879,6 +884,9 @@ Options of check, serve, tactics and snapshot:
   --timeout S             seconds a proof, or a tactic step, may take (default 60; check, serve, tactics)
   --deadline-ms N         cooperative wall-clock limit per proof in ms (check, serve)
   --spares N              replacement workers on crash/timeout (check, serve)
+  --worker-memory-mb N    memory in MB a worker may add before a spare takes its place (default: half the
+                          machine's over --jobs or its hardware threads, whichever are more, at least
+                          1024; 0 for none; check, serve)
   --strict                accept only proofs from Lean's standard axioms that run no code (check, serve, tactics)
   --stop-at-first-error   stop checking a proof on its first error (check, serve)
   --block-helpers N       fork up to N helpers for long proofs' have/calc blocks (check, serve)
@@ -909,12 +917,12 @@ def unexpected (command arg : String) (why := "") : IO UInt32 := do
 
 /-- The options each command takes, as `help` gives them. -/
 private def optionsOf : String → List String
-  | "check" => ["--jobs", "--timeout", "--deadline-ms", "--spares", "--strict", "--stop-at-first-error",
-      "--block-helpers", "--header-cache", "--snapshot", "--snapshot-in-memory", "--native-tactics",
-      "--prebuild-search", "--imports", "--json", "--quiet"]
-  | "serve" => ["--jobs", "--timeout", "--deadline-ms", "--spares", "--strict", "--stop-at-first-error",
-      "--block-helpers", "--header-cache", "--snapshot", "--snapshot-in-memory", "--native-tactics",
-      "--prebuild-search", "--imports"]
+  | "check" => ["--jobs", "--timeout", "--deadline-ms", "--spares", "--worker-memory-mb", "--strict",
+      "--stop-at-first-error", "--block-helpers", "--header-cache", "--snapshot", "--snapshot-in-memory",
+      "--native-tactics", "--prebuild-search", "--imports", "--json", "--quiet"]
+  | "serve" => ["--jobs", "--timeout", "--deadline-ms", "--spares", "--worker-memory-mb", "--strict",
+      "--stop-at-first-error", "--block-helpers", "--header-cache", "--snapshot", "--snapshot-in-memory",
+      "--native-tactics", "--prebuild-search", "--imports"]
   | "tactics" => ["--timeout", "--strict", "--snapshot", "--snapshot-in-memory", "--native-tactics",
       "--prebuild-search", "--tactic-lanes", "--isolate-tactics", "--imports"]
   | "snapshot" => ["--imports", "--tactics", "--multi-file", "--prebuild-search", "--native-tactics"]

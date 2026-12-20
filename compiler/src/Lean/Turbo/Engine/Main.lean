@@ -104,6 +104,13 @@ structure Config where
       "pick a default from `--jobs`"; `some 0` means none at all. Kept an
       `Option` because `--spares 0` and an absent flag have to differ. -/
   spares     : Option Nat := none
+  /-- The memory a pool worker may add to what it held when it began, in MiB (`privateBytes`), past which it ends once
+      it has answered and a spare takes its place, so that its caches start again empty: a worker that checks thousands
+      of distinct statements keeps their trusted contexts and candidate snapshots, about 3.5 GB at their bound of 4,096
+      statements, and twelve such workers took a 64 GB Mac down (B804). `none` means half the machine's memory shared
+      among `--jobs` workers or its hardware threads, whichever are more, at least 1,024 (`workerMemoryBudgetMb`);
+      `some 0` means no budget. -/
+  workerMemoryMb : Option Nat := none
   /-- Pin each worker to its own CPU, fastest cores first. -/
   pin        : Bool := true
   /-- Requests a pool lane hands its worker before the first is answered. A
@@ -264,7 +271,7 @@ private def modeArg : String → Except String Mode
 /-- Flags that take a value, so a trailing one can say "missing value" rather
 than "unknown argument". -/
 private def valueFlags : List String :=
-  ["--imports", "--jobs", "--mem-mb", "--timeout", "--scratch", "--spares",
+  ["--imports", "--jobs", "--mem-mb", "--timeout", "--scratch", "--spares", "--worker-memory-mb",
    "--window", "--export-terms", "--heartbeats", "--mode", "--tactic-lanes", "--native-tactics",
    "--export-delta", "--delta-base-id", "--export-statements", "--snapshot",
    "--save-snapshot", "--candidate-snapshots", "--header-cache", "--header-prefixes", "--deadline-ms",
@@ -290,6 +297,8 @@ def parseArgs (args : List String) : Except String Config := do
     | "--timeout" :: v :: t => c := { c with timeoutS := ← natArg "--timeout" v }; rest := t
     | "--scratch" :: v :: t => c := { c with scratch := v }; rest := t
     | "--spares" :: v :: t  => c := { c with spares := some (← natArg "--spares" v) }; rest := t
+    | "--worker-memory-mb" :: v :: t =>
+      c := { c with workerMemoryMb := some (← natArg "--worker-memory-mb" v) }; rest := t
     | "--no-axioms" :: t    => c := { c with axioms := false }; rest := t
     | "--auto-implicit" :: _ => throw "--auto-implicit is incompatible with trusted statement binding"
     | "--no-pin" :: t       => c := { c with pin := false }; rest := t
@@ -884,11 +893,30 @@ def tasksLeft : IO Bool := do
     IO.sleep 1
   return (← liveTasks) != 0 || (← loopBusy)
 
-/-- Whether a worker's answer says that the worker ends after it (`tasksLeft`, B154). A message's own quotes are
-escaped in the answer, so the text is read only where the field's own text is found. -/
-def retiringAnswer (resp : String) : Bool :=
-  (resp.splitOn "\"retiring\":true").length > 1 &&
-    ((Json.parse resp.trimAscii.toString).toOption.bind fun j => (j.getObjValAs? Bool "retiring").toOption) == some true
+/-- Why a worker ends once it has answered, for the memory it has added to the `baseBytes` it held when it began:
+more than `budgetMb` MiB (`privateBytes`, `Config.workerMemoryMb`, B804); `none` within it, or without a budget (`0`).
+What it held when it began is left out because on Linux it includes the pages it still shares with the process it was
+forked from. -/
+def overMemoryBudget? (budgetMb : Nat) (baseBytes : UInt64) : BaseIO (Option String) := do
+  if budgetMb == 0 then return none
+  let mb := ((← privateBytes).toNat - baseBytes.toNat) / 1048576
+  return if mb > budgetMb then some s!"it has grown by {mb} MB, over its memory budget of {budgetMb} MB" else none
+
+/-- The memory budget of a pool's workers in MiB (`Config.workerMemoryMb`): by default half the machine's memory
+shared among `--jobs` workers or its hardware threads, whichever are more, at least 1,024, and none where the machine's
+memory cannot be read. By the threads too, so that pools side by side, as `leaner check` runs them with a share of its
+`--jobs` each, keep to about half the machine's memory together. -/
+def workerMemoryBudgetMb (cfg : Config) : BaseIO Nat := do
+  if let some mb := cfg.workerMemoryMb then return mb
+  let machine := (← physicalBytes).toNat / 1048576
+  let threads := (System.Platform.Internal.getHardwareConcurrency ()).toNat
+  return if machine == 0 then 0 else max 1024 (machine / (2 * (max cfg.jobs threads).max 1))
+
+/-- Why a worker's answer says that the worker ends after it (`tasksLeft`, B154; `overMemoryBudget?`, B804), if it
+does. A message's own quotes are escaped in the answer, so the text is read only where the field's own text is found. -/
+def retiringReason? (resp : String) : Option String :=
+  if (resp.splitOn "\"retiring\":").length ≤ 1 then none else
+    (Json.parse resp.trimAscii.toString).toOption.bind fun j => (j.getObjValAs? String "retiring").toOption
 
 /-- The loop a forked worker runs: read a request, check it, write the result. A spare that is taken over
 first reads `#spawn JSON`: having run no task yet, it forks the next spare as safely as the parent
@@ -922,6 +950,11 @@ partial def workerLoop (cfg : Config) (warm : Command.State) (reqs : Array Req)
   -- what the next file or request reads (B520), and the pool takes a spare for it (B154). Not without spares, where
   -- the pool could not replace it, nor in a single-threaded worker, which runs each task to its end at once.
   let mayRetire := !cfg.singleThreaded && cfg.spares != some 0
+  -- A worker that has grown by more than its memory budget ends too once it has answered, single-threaded or not, so
+  -- that its caches start again empty in the spare that takes its place (B804).
+  let budgetMb ← workerMemoryBudgetMb cfg
+  let mayRetireForMemory := cfg.spares != some 0 && budgetMb != 0
+  let baseBytes ← if mayRetireForMemory then privateBytes else pure 0
   repeat
     let line ← hIn.getLine
     if line.isEmpty then break          -- parent closed the pipe: shut down
@@ -982,11 +1015,16 @@ partial def workerLoop (cfg : Config) (warm : Command.State) (reqs : Array Req)
         -- The alarm is disarmed first: the wait for what the request left is the pool's, not the check's, and a check
         -- that ended within `--timeout` was killed in it, its verdict lost (B537).
         if cfg.timeoutS > 0 && mayRetire then setLimits 0 0
-        let retire ← if !mayRetire then pure false else do
-          if !(← tasksLeft) then pure false else
-            let n ← sparesGet
-            pure (n != 0)
-        pure ((if retire then answer.setObjVal! "retiring" (.bool true) else answer).compress, retire)
+        let tasks ← if mayRetire then tasksLeft else pure false
+        let why? ← if tasks then pure (some "its request left a task running")
+          else if mayRetireForMemory then overMemoryBudget? budgetMb baseBytes
+          else pure none
+        let why? ← match why? with
+          | some why => pure (if (← sparesGet) != 0 then some why else none)
+          | none => pure none
+        match why? with
+        | some why => pure ((answer.setObjVal! "retiring" (.str why)).compress, true)
+        | none => pure (answer.compress, false)
     if cfg.timeoutS > 0 then setLimits 0 0   -- disarm before blocking on read
     -- A cancellation of this request is spent. Cleared before the answer and not before the next request:
     -- the pool signals for a request once it has read the answer to the one before, which can be before the
@@ -2221,13 +2259,14 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     --
     -- Returns whether the worker died, and the indices this lane claimed but
     -- could not get an answer for, which are still owed a result by someone, and
-    -- whether the worker ended because its request left a task running (B154).
+    -- why the worker ended after an answer, if it did: its request left a task running (B154), or it had grown by more
+    -- than its memory budget (B804).
     -- A death need not leave any: with a window of 1 the request that killed
     -- the worker was its only one, and that one is already reported failed.
-    let runLane : Nat → Nat → IO (Bool × Array Nat × Bool × Nat) := fun lane wi => do
+    let runLane : Nat → Nat → IO (Bool × Array Nat × Option String × Nat) := fun lane wi => do
       -- `hs[wi]?`, not `hs[wi]!`: `IO.FS.Handle` has no `Inhabited` instance,
       -- so there is no panic value to fall back on.
-      let some (hw, hr) := (← hsRef.get)[wi]? | return (false, #[], false, 0)
+      let some (hw, hr) := (← hsRef.get)[wi]? | return (false, #[], none, 0)
       -- Bounded: `send` blocks once `window` requests are outstanding.
       let inflight ← Lean.Turbo.Engine.Chan.new (cfg.fixedWindow?.getD 4)
       let orphans ← IO.mkRef (#[] : Array Nat)
@@ -2237,8 +2276,8 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
       -- `claim` counted it in `held` already.
       let hold : IO Unit := mine.inc
       let release : IO Unit := do mine.dec; held.dec
-      -- Raised by the reader when the worker answers that it ends after that answer (B154).
-      let retired ← IO.mkRef false
+      -- Set by the reader when the worker answers that it ends after that answer, to why (B154, B804).
+      let retired ← IO.mkRef (none : Option String)
       -- Raised by the reader when the worker's pipe closes; read by the writer
       -- both in `claim` and before every send, so a request claimed in the
       -- moment of death is handed back rather than written to a dead pipe.
@@ -2401,11 +2440,12 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
                 emit k resp.trimAscii.toString true
                 release
                 answer := some resp
-                -- Its request left a task running, and the worker ends now (B154): what it was sent after that
-                -- request goes to another worker, as when a worker dies, but no request failed.
-                if retiringAnswer resp then
+                -- Its request left a task running (B154), or it has grown by more than its memory budget (B804), and
+                -- the worker ends now: what it was sent after that request goes to another worker, as when a worker
+                -- dies, but no request failed.
+                if let some why := retiringReason? resp then
                   dead := true
-                  retired.set true
+                  retired.set (some why)
                   stop.set true
                   Lean.Turbo.ParallelBlocks.loadClear (Lean.Turbo.ParallelBlocks.workerSlot wi)
                   tickets.poke
@@ -2447,12 +2487,14 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
         let mut wi := i
         repeat
           laneWorker.modify (·.set! i wi)
-          let (died, orphaned, retired, left) ← runLane i wi
+          let (died, orphaned, retiredWhy, left) ← runLane i wi
+          let retired := retiredWhy.isSome
           if !died then
             held.sub left
             break
           -- Not a crash: `takeSpare` gives the spare back to the budget before it claims the next one's fork, so
-          -- files that leave tasks running do not use up the spares that crashes need (B154).
+          -- files that leave tasks running, and workers over their memory budget, do not use up the spares that
+          -- crashes need (B154, B804).
           let mut taken ← takeSpare retired
           -- A spare that died while it waited is passed over for the next free one: the first request sent to it was
           -- blamed for its death (B538).
@@ -2474,9 +2516,8 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
             held.sub left
             for d in dead do note s!"[leaner] spare {d} had ended before it was needed; another takes its place"
             if forkFailed then note s!"[leaner] spare {wi'} could not fork a replacement"
-            if retired then
-              note s!"[leaner] worker {wi} ended: its request left a task running; spare {wi'} takes over, \
-                {orphaned.size} requests requeued"
+            if let some why := retiredWhy then
+              note s!"[leaner] worker {wi} ended: {why}; spare {wi'} takes over, {orphaned.size} requests requeued"
             else
               note s!"[leaner] worker {wi} died; spare {wi'} takes over, {orphaned.size} requests requeued"
             wi := wi'
@@ -2491,9 +2532,8 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
             requeue orphaned
             held.sub left
             for d in dead do note s!"[leaner] spare {d} had ended before it was needed"
-            if retired then
-              note s!"[leaner] worker {wi} ended: its request left a task running, and no spare was left; \
-                {orphaned.size} requests requeued"
+            if let some why := retiredWhy then
+              note s!"[leaner] worker {wi} ended: {why}, and no spare was left; {orphaned.size} requests requeued"
             else
               note s!"[leaner] worker {wi} died with no spare left; {orphaned.size} requests requeued"
             break

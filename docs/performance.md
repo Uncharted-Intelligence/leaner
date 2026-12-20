@@ -50,6 +50,15 @@ recent candidates of each statement were kept (`--candidate-snapshots`, 4 by
 default). With `--candidate-snapshots 0` they grew from 9 GB to 12 GB over six
 passes, and each pass took 4.3 s instead of 3.4 s.
 
+A worker keeps the trusted contexts and recent candidates of up to 4,096
+statements. Given 8,000 distinct statements of the 10,000, one worker grew to a
+footprint of 3.5 GB, most of it by the 4,096th; with `--candidate-snapshots 0`
+it held 1.5 GB at the 5,000th. Twelve workers given a batch of 84,506 proofs
+filled a 64 GB Mac until it stopped. A worker that has grown by more than its
+memory budget (`--worker-memory-mb`; by default half the machine's memory
+shared among its hardware threads, 1.8 GB on a 64 GB Mac with 18) now ends once
+it has answered, and a spare takes its place with its caches empty.
+
 ## Workers
 
 On Linux, workers are pinned to CPUs: one per physical core first, spread over

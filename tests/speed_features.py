@@ -3309,6 +3309,35 @@ class SpeedFeatures(unittest.TestCase):
         self.assertFalse(got["once"]["ok"], got["once"])
         self.assertIn("the first run fails", " ".join(got["once"]["errors"]), got["once"])
 
+    def test_a_worker_over_its_memory_budget_ends_and_a_spare_takes_its_place(self):
+        # A worker keeps the trusted contexts and recent candidates of up to 4,096 statements, about 3.5 GB, and twelve
+        # workers given a batch of 84,506 proofs took a 64 GB Mac down (B804). A worker that has grown by more than its
+        # memory budget now ends once it has answered, single-threaded or not, and a spare takes its place without using
+        # up `--spares`: with a budget of 1 MB, after every answer here, where each request builds a list of a million
+        # elements; with none (0), never.
+        rows = [request(f"r{i}", f"#eval (List.replicate 1000000 {i}).length\n\ntheorem proof : True := by trivial")
+                for i in range(4)]
+
+        def run(*args):
+            with tempfile.TemporaryDirectory(prefix="leaner-batch-") as scratch:
+                done = subprocess.run([LEAN, "-j2", "--turbo", "--imports", "Lean", "--mode", "pool", "--jobs", "1",
+                                       "--spares", "1", "--scratch", scratch, *args],
+                                      input="".join(json.dumps(r) + "\n" for r in rows), text=True, capture_output=True,
+                                      timeout=60, env=dict(os.environ, LEAN_NUM_THREADS="2"))
+            self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+            got = {r["id"]: r["ok"] for r in map(json.loads, done.stdout.splitlines())}
+            self.assertEqual(got, {r["id"]: True for r in rows}, done.stdout + done.stderr[-3000:])
+            self.assertNotIn("retiring", done.stdout)
+            return re.findall(r" ended: it has grown by (\d+) MB, over its memory budget of (\d+) MB; spare ",
+                              done.stderr)
+
+        for extra in ((), ("--mt-workers",)):
+            with self.subTest(workers=" ".join(extra) or "single-threaded"):
+                ended = run("--worker-memory-mb", "1", *extra)
+                self.assertGreaterEqual(len(ended), len(rows) - 1, ended)
+                self.assertTrue(all(int(mb) > 1 and budget == "1" for mb, budget in ended), ended)
+                self.assertEqual(run("--worker-memory-mb", "0", *extra), [])
+
     def test_a_task_that_a_request_leaves_running_ends_with_its_worker(self):
         # The same for a pool's multi-threaded workers as for whole files (leaner_command.py's
         # test_a_task_that_a_file_leaves_running_ends_with_its_worker): what a task that a request left running did

@@ -520,6 +520,10 @@ def usage : String :=
   "               [--timeout S]        # hard limit per check in seconds; the worker is replaced\n" ++
   "                                    # (default 60; 0 for none)\n" ++
   "               [--spares N]         # replacements for workers that die (default max(2, workers/2))\n" ++
+  "               [--worker-memory-mb N] # pool: a worker that grows by more ends once it has answered,\n" ++
+  "                                    # and a spare takes its place (default: half the machine's\n" ++
+  "                                    # memory over --jobs or its hardware threads, whichever are\n" ++
+  "                                    # more, at least 1024; 0 for none)\n" ++
   "               [--mem-mb N]         # address-space limit per worker (pool/fork/kernel; not\n" ++
   "                                    # enforced on macOS)\n" ++
   "               [--no-pin]           # do not pin workers to CPUs\n" ++

@@ -86,6 +86,8 @@ LEAN_EXPORT lean_obj_res lean_turbo_spares_set(uint32_t n, lean_obj_arg w) { (vo
 LEAN_EXPORT lean_obj_res lean_turbo_spares_get(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box_uint32(0xFFFFFFFFu)); }
 LEAN_EXPORT lean_obj_res lean_turbo_exec(b_lean_obj_arg cmd, b_lean_obj_arg args, b_lean_obj_arg env, lean_obj_arg w) { (void)cmd; (void)args; (void)env; (void)w; return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("not on Windows"))); }
 LEAN_EXPORT uint8_t lean_turbo_is_single_threaded(void) { return 0; }
+LEAN_EXPORT uint64_t lean_turbo_private_bytes(void) { return 0; }
+LEAN_EXPORT uint64_t lean_turbo_physical_bytes(void) { return 0; }
 #else
 // Low-level process primitives for the fork server of `lean --turbo`.
 // The parent imports Mathlib once; every proof check runs in a forked child so
@@ -123,6 +125,8 @@ LEAN_EXPORT uint8_t lean_turbo_is_single_threaded(void) { return 0; }
 #ifdef __APPLE__
 /* A shared library on macOS reaches the environment through `_NSGetEnviron`, not `environ`. */
 #include <crt_externs.h>
+#include <mach/mach.h>
+#include <sys/sysctl.h>
 #define TURBO_ENVIRON (*_NSGetEnviron())
 #else
 extern char **environ;
@@ -1163,6 +1167,44 @@ LEAN_EXPORT lean_obj_res lean_turbo_set_deadline(uint64_t ns) {
 /* The current deadline against the clock now, not the rationed reading. */
 LEAN_EXPORT uint8_t lean_turbo_deadline_passed(void) {
   return (g_turbo_armed && g_turbo_deadline_ns != 0 && lean_turbo_now_ns() >= g_turbo_deadline_ns) ? 1 : 0;
+}
+
+/* The memory this process holds of its own, in bytes: its physical footprint on macOS (`phys_footprint`, which
+   `footprint` and Activity Monitor report), its anonymous resident pages on Linux (`/proc/self/statm`'s resident less
+   shared), which include those it still shares with the process it was forked from; the `.olean` pages that every
+   worker maps count in neither. 0 where it cannot be read. A pool worker compares what it has added since it began with
+   its memory budget after each request (`--worker-memory-mb`, B804). */
+LEAN_EXPORT uint64_t lean_turbo_private_bytes(void) {
+#if defined(__APPLE__)
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS) return 0;
+    return (uint64_t)info.phys_footprint;
+#elif defined(__linux__)
+    FILE * f = fopen("/proc/self/statm", "r");
+    if (!f) return 0;
+    unsigned long size = 0, resident = 0, shared = 0;
+    int n = fscanf(f, "%lu %lu %lu", &size, &resident, &shared);
+    fclose(f);
+    long page = sysconf(_SC_PAGESIZE);
+    if (n != 3 || shared > resident || page <= 0) return 0;
+    return (uint64_t)(resident - shared) * (uint64_t)page;
+#else
+    return 0;
+#endif
+}
+
+/* The machine's physical memory in bytes; 0 where it cannot be read. */
+LEAN_EXPORT uint64_t lean_turbo_physical_bytes(void) {
+#if defined(__APPLE__)
+    uint64_t mem = 0;
+    size_t len = sizeof(mem);
+    if (sysctlbyname("hw.memsize", &mem, &len, NULL, 0) != 0) return 0;
+    return mem;
+#else
+    long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
+    return pages > 0 && page > 0 ? (uint64_t)pages * (uint64_t)page : 0;
+#endif
 }
 
 /* The time left before the alarm that `lean_turbo_set_limits` armed for this request ends the process, by the wall

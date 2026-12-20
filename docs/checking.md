@@ -466,6 +466,7 @@ checked as a request, with a warning, as one with an unknown field is.
 |---|---|---|
 | `--jobs N` | 2 | workers (one per request when a batch has fewer) |
 | `--spares N` | `max(2, workers / 2)` | replacements for workers that die |
+| `--worker-memory-mb N` | half the machine's memory over `--jobs` or its hardware threads, whichever are more, at least 1024 | memory a worker may add to what it held when it began (its physical footprint on macOS, its anonymous resident memory on Linux); one that has grown by more ends once it has answered, and a spare takes its place; 0 for none |
 | `--timeout S` | 60 | hard wall-clock limit per check, in seconds, however many threads its code runs on; the worker is replaced; 0 for none |
 | `--deadline-ms N` | none | default `deadline_ms`; the worker stops the check and goes on |
 | `--heartbeats N` | 200000 | elaboration budget per command, and the kernel's per declaration, as `maxHeartbeats`; 0 for none |
