@@ -176,8 +176,8 @@ usage error (exit 2), rather than run without it.
 | `--timeout S` | 60 | the seconds a proof may take; a proof that takes longer is wrong (`check`, `serve`; in `tactics`, a tactic step). A proof's own `deadline_ms`, or `--deadline-ms`, replaces that limit, but not the hard one: a worker still checking a proof `S` + 30 seconds after it began is replaced, using one of the `--spares`, and the proof is reported as one whose worker died; a proof that may take longer needs a larger `--timeout` |
 | `--deadline-ms N` | `timeout * 1000` | cooperative wall-clock limit per proof in milliseconds, unless the proof gives its own `deadline_ms`; a proof past it is wrong (`check`, `serve`) |
 | `--spares N` | `max(2, jobs / 2)` | replacement workers on crash or hard timeout (`check`, `serve`); `check` gives `N` to each set of imports, which a process of its own loads, `jobs` being the files of that set it checks at once; once they are used up, a worker that dies is not replaced: the proof it died on fails, and the other workers check the rest, the proofs it held included; once no worker is left, the proofs that remain are reported as not checked |
-| `--worker-memory-mb N` | half the machine's memory over `--jobs` or its hardware threads, whichever are more, at least 1024 | the memory in MB a worker may add to what it held when it began: its physical footprint on macOS, its anonymous resident memory on Linux; a worker that has grown by more ends once it has answered, and a spare takes its place with empty caches, without using up `--spares`; 0 for none (`check`, `serve`) |
-| `--strict` | off | accept only proofs that depend on Lean's three standard axioms and only state and prove theorems: `sorry`, `native_decide`, `#eval`, `run_tac`, `set_option`, search tactics such as `exact?`, and commands other than `theorem`, `lemma`, `example`, `def`, `abbrev`, `open`, `namespace`, `section`, `variable` and `universe` are refused ([the strict policy](checking.md#the-strict-policy)) (`check`, `serve`, `tactics`) |
+| `--worker-memory-mb N` | half the machine's memory over a pool's workers (in `check`, those of a set of imports) or the hardware threads, whichever are more, at least 1024; with `--jobs` above the hardware threads, sets of imports checked side by side can take more than half together | the memory in MB a worker may add to what it held when it began: its physical footprint on macOS, its anonymous resident memory on Linux; a worker that has grown by more ends once it has answered, when a spare can take its place, which it does with empty caches, without using up `--spares`; never with `--spares 0`, nor once the spares are used up: it goes on; 0 for none (`check`, `serve`) |
+| `--strict` | off | accept only proofs that depend on Lean's three standard axioms and only state and prove theorems: `sorry`, `native_decide`, `#eval`, `run_tac`, `set_option`, search tactics such as `exact?`, and commands other than `theorem`, `lemma`, `example`, `def`, `abbrev`, `open`, `namespace`, `section`, `end`, `variable`, `universe` and comments are refused ([the strict policy](checking.md#the-strict-policy)) (`check`, `serve`, `tactics`) |
 | `--stop-at-first-error` | off | stop checking a proof on its first error (`check`, `serve`) |
 | `--block-helpers N` | 0 | fork up to `N` helpers for long proofs' `have`/`calc` blocks (`check`, `serve`) |
 | `--header-cache N` | 0 | cache up to `N` elaborated trusted headers across statements (`check`, `serve`) |
@@ -188,7 +188,7 @@ usage error (exit 2), rather than run without it.
 | `--tactic-lanes N` | 1 | concurrent candidates for `apply_many`, 1..4 (`tactics`), one after another where metaprogramming is involved ([the tactic server](checking.md#the-tactic-server)); more than 1 cannot be combined with `--isolate-tactics` |
 | `--isolate-tactics` | off | run each tactic candidate in a forked process (`tactics`) |
 | `--imports M,...` | `Mathlib` | the modules proof lists and snapshots use; files use their own `import` lines (`check`, `serve`, `tactics`, `snapshot`) |
-| `--json` | off | write one JSON verdict per proof instead of the report, as [checking.md](checking.md#verdicts) describes; `ok` is Lean's verdict, so a proof with `sorry` has `ok` and `used_sorry` both true, and a proof that is not checked has none (`check`) |
+| `--json` | off | write one JSON verdict per proof instead of the report, as [checking.md](checking.md#verdicts) describes; `ok` is Lean's verdict, so a proof with `sorry` has `ok` and `used_sorry` both true, and a proof that is not checked has none; an input that never reaches a checker, as a missing file or one whose header Lean cannot parse, has only `id`, `ok` and `errors` (`check`) |
 | `--quiet` | off | write only the summary (`check`) |
 
 `leaner check` exits with 0 when every proof is correct, 1 when one is not, and
@@ -223,7 +223,8 @@ on its standard input, and read one JSON verdict per line on its standard
 output, in the order the checks end. Requests have the fields of a proof list,
 except that an `id` must be a string, as in the pool's requests, and may be sent
 again, naming the latest request sent under it (see
-[checking.md](checking.md)); the checker stops when its input closes. It runs
+[checking.md](checking.md)); a request without one is named `req-N`, where N
+lines that are not blank came before it; the checker stops when its input closes. It runs
 in `leaner serve`'s own process, so a signal or a kill meant for `leaner serve`
 ends the checker and its workers.
 
@@ -233,7 +234,7 @@ echo '{"id": "a", "target": "t", "statement": "1 + 1 = 2", "cmd": "theorem t : 1
 ```
 
 It takes the options of `check` but `--json` and `--quiet`: `--jobs`,
-`--timeout`, `--deadline-ms`, `--spares`, `--strict`, `--stop-at-first-error`,
+`--timeout`, `--deadline-ms`, `--spares`, `--worker-memory-mb`, `--strict`, `--stop-at-first-error`,
 `--block-helpers`, `--header-cache`, `--snapshot`, `--snapshot-in-memory`,
 `--native-tactics`, `--prebuild-search` and `--imports`. [Checking proofs
 from programs](checking.md) describes the requests, verdicts, cancellation and
