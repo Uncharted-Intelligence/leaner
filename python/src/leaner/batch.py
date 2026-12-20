@@ -265,7 +265,8 @@ class BatchChecker:
         # Behind a launcher or `lake env`, a signal that ended the engine shows as an exit status above 128 (B927), but
         # two such statuses are no signal's: the engine's own exit at its CPU time limit, 128 + SIGXCPU, which it makes
         # as it makes it without a launcher, and a 255 of `ssh` that failed before the engine wrote its first `[leaner]`
-        # line, where its standard error was read here (B934).
+        # line, where its standard error was read here (B934), which the engine writes as it starts, before its import
+        # (B941).
         failed = code == 255 and handle is None and "[leaner]" not in self.last_stderr
         wrapped = code > 128 and code != 128 + _SIGXCPU and not failed and self.env.wrapped()
         if not rows and (code < 0 or wrapped):

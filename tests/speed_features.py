@@ -7400,6 +7400,16 @@ class SpeedFeatures(unittest.TestCase):
             step = p.call(op="apply", state=root["state"], tactic="auto")
             self.assertEqual((step["ok"], step.get("proved")), (True, True), step)
 
+    def test_the_engine_says_it_started_before_its_import(self):
+        # Behind `ssh`, whose own failure to start the engine exits 255 as the engine's end by a signal or a dropped
+        # connection does, a client tells them apart by the engine's first `[leaner]` line, which it wrote only after
+        # its import: an engine that ended during a long import was reported as `ssh`'s failure, no broken stream
+        # (B941). An import that fails ends it before that.
+        run = subprocess.run([LEAN, "-j1", "--turbo", "--imports", "No.Such.Module", "--mode", "pool", "--jobs", "1"],
+                             input="", capture_output=True, text=True, timeout=120)
+        self.assertNotEqual(run.returncode, 0, run)
+        self.assertTrue(run.stderr.startswith("[leaner] importing 'No.Such.Module'\n"), run.stderr[:500])
+
     def test_a_proof_has_info_trees_where_its_text_has_them_whatever_its_commands_turned_off(self):
         # `lean` elaborates a theorem's proof in a task whose info state is its own: it starts with info trees whatever
         # the commands before it did, and the commands after it go on without them where they were off. The checker
