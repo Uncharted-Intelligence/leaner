@@ -584,6 +584,21 @@ def test_non_json_output_is_an_error(fake: Path) -> None:
         checker(fake).check([("a", "GARBAGE"), ("b", "theorem b : True := trivial")])
 
 
+def test_a_batch_a_signal_ends_before_any_verdict_is_a_broken_stream(fake: Path) -> None:
+    """An engine that a signal ends (the out-of-memory killer, `kill -9`) breaks the stream whether or not it wrote a
+    verdict first; with none written it was reported as a plain `LeanerError`, which a client that catches
+    `LeanerProtocolError` to send the batch again did not catch (B921)."""
+    with pytest.raises(LeanerProtocolError, match="signal 9"):
+        checker(fake).check([("a", "theorem a : True := trivial"), ("b", "KILLED")])
+    with pytest.raises(LeanerProtocolError, match="signal 9"):
+        list(checker(fake).check_unordered([("b", "KILLED")]))
+    # An engine that exits with a status of its own and no verdict, as for imports it cannot load, is not a broken
+    # stream, as before.
+    with pytest.raises(LeanerError, match="exited 3 with no results") as raised:
+        checker(fake).check([("c", "DIE")])
+    assert not isinstance(raised.value, LeanerProtocolError)
+
+
 def test_empty_batch_is_not_a_subprocess(fake: Path) -> None:
     assert checker(fake).check([]) == []
 

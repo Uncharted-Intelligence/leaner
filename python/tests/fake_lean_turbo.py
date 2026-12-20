@@ -12,11 +12,13 @@ client actually depends on, and nothing about Lean:
 * a `cmd` or tactic containing `BOOM` fails, `HANG` never answers, `HARD_EXIT`
   answers with an error and `"exit": 124` and then exits with that status, as the
   server's watchdog does for a step that does not stop, `SILENT_EXIT` exits with
-  it without an answer, and `GARBAGE` emits a line that is not JSON -- the ways
-  the real thing goes wrong;
+  it without an answer, `GARBAGE` emits a line that is not JSON, and in a batch
+  `KILLED` ends the process with SIGKILL, as the out-of-memory killer would --
+  the ways the real thing goes wrong;
 * with `--stream` (pool mode) each verdict is written as its request is read,
   and the process stays up until stdin closes; a `cmd` containing `DIE` makes
-  it exit mid-batch, which is what a pool that has lost every worker does. A
+  it exit mid-batch (status 3; without `--stream`, before any verdict), which is
+  what a pool that has lost every worker does. A
   `cmd` containing `SLOW` is answered after a second, the time a long check
   takes, and nothing else is read meanwhile; one containing `HOLD` is answered
   only when a cancel names it (`canceled`), or when stdin closes; one containing
@@ -42,6 +44,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import sys
 import tempfile
 import time
@@ -174,7 +177,11 @@ def run_batch(stream: bool = False, kernel: bool = False) -> None:
             # Answer nothing at all: this is the shape of the guarantee the
             # client is supposed to notice being broken.
             continue
-        if stream and "DIE" in cmd:
+        if "KILLED" in cmd:
+            # Ended by a signal; without `--stream` no verdict was written yet.
+            sys.stdout.flush()
+            os.kill(os.getpid(), signal.SIGKILL)
+        if "DIE" in cmd:
             raise SystemExit(3)
         if stream and exhausted:
             print(json.dumps({"id": rid, "ok": False, "ms": 0, "checked": False,

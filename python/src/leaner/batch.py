@@ -257,6 +257,13 @@ class BatchChecker:
                 raise LeanerProtocolError(f"Leaner emitted a non-JSON line: {line[:200]}") from exc
             if isinstance(obj, dict):
                 rows.append(obj)
+        if not rows and proc.returncode < 0:
+            # A signal ended it before its first verdict: the stream broke at its start, as it does when it ends
+            # with some verdicts written and others missing, which is a `LeanerProtocolError` too (B921).
+            raise LeanerProtocolError(
+                f"Leaner was ended by signal {-proc.returncode} before it wrote a result. "
+                f"stderr: {self.last_stderr.strip()[:500]}"
+            )
         if not rows and proc.returncode != 0:
             raise LeanerError(
                 f"Leaner exited {proc.returncode} with no results. "
