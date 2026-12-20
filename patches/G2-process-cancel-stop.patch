@@ -1218,7 +1218,7 @@ index 7b7f039..a474d6c 100644
         trace[Elab.postpone] if succeeded then format "succeeded" else format "not ready yet"
         pure !succeeded
 diff --git a/src/Lean/Elab/Tactic/Basic.lean b/src/Lean/Elab/Tactic/Basic.lean
-index fc1cef6..ad5655d 100644
+index fc1cef6..223d326 100644
 --- a/src/Lean/Elab/Tactic/Basic.lean
 +++ b/src/Lean/Elab/Tactic/Basic.lean
 @@ -2,6 +2,7 @@
@@ -1229,7 +1229,7 @@ index fc1cef6..ad5655d 100644
  -/
  module
  
-@@ -188,6 +189,10 @@ structure EvalTacticFailure where
+@@ -188,6 +189,22 @@ structure EvalTacticFailure where
    exception : Exception
    state : SavedState
  
@@ -1237,10 +1237,22 @@ index fc1cef6..ad5655d 100644
 +@[inline] private def fallbackIf (more : Bool) (x : TacticM Unit) : TacticM Unit :=
 +  if more then Turbo.asAttempt x else x
 +
++/-- Whether `evalFn`, the elaborator of `stx`, may set the message log itself, rather than restore a saved state, and
++so drop an error logged while it runs, which `lean` would then accept: one that the text under check declared, which
++no one has read, and Mathlib's `says`, which drops the messages of the tactic whose suggestion it reads
++(`withResetServerInfo`). In stop mode it runs as an attempt (B915). An elaborator declared in this module is
++`isBuiltin` too (`KeyedDeclsAttribute`), as are Lean's own, whose declarations an environment that imports only `Init`
++lacks: one the text declared is in the environment and in no imported module. -/
++private def mayDropMessages (evalFn : KeyedDeclsAttribute.AttributeEntry Tactic) (stx : Syntax) : TacticM Bool := do
++  if !(← Turbo.stopMode) then return false
++  if stx.isOfKind `Mathlib.Tactic.Says.says then return true
++  let env ← getEnv
++  return env.contains evalFn.declName && (env.getModuleIdxFor? evalFn.declName).isNone
++
  partial def evalTactic (stx : Syntax) : TacticM Unit := do
    checkSystem "tactic execution"
    profileitM Exception "tactic execution" (decl := stx.getKind) (← getOptions) <|
-@@ -208,8 +213,10 @@ partial def evalTactic (stx : Syntax) : TacticM Unit := do
+@@ -208,8 +225,10 @@ partial def evalTactic (stx : Syntax) : TacticM Unit := do
          let macros  := macroAttribute.getEntries (← getEnv) stx.getKind
          if evalFns.isEmpty && macros.isEmpty then
            throwErrorAt stx "Tactic `{stx.getKind}` has not been implemented"
@@ -1253,7 +1265,7 @@ index fc1cef6..ad5655d 100644
      | .missing => pure ()
      | _ => throwError m!"Unexpected tactic{indentD stx}"
  where
-@@ -250,13 +257,16 @@ where
+@@ -250,13 +269,16 @@ where
        | [] => eval s evalFns failures
        | m :: ms =>
          try
@@ -1271,7 +1283,7 @@ index fc1cef6..ad5655d 100644
                    let nextMacroScope := (← getThe Core.State).nextMacroScope
                    let traceState ← getTraceState
                    let old? := do
-@@ -283,7 +293,7 @@ where
+@@ -283,7 +305,7 @@ where
                        inner? := none
                        finished := .finished stx' {
                          diagnostics := .empty
@@ -1280,7 +1292,7 @@ index fc1cef6..ad5655d 100644
                          moreSnaps := #[]
                        }
                      }
-@@ -297,6 +307,7 @@ where
+@@ -297,6 +319,7 @@ where
                        -- (access to `raw`: as above)
                        return ⟨old.transformed.raw.stx, (← old.next[0]?)⟩
                    } }) do
@@ -1288,7 +1300,7 @@ index fc1cef6..ad5655d 100644
                      evalTactic stx'
                    return
                evalTactic stx'
-@@ -308,7 +319,7 @@ where
+@@ -308,10 +331,11 @@ where
        | evalFn::evalFns => do
          try
            -- prevent unsupported tactics from accidentally accessing `Term.Context.tacSnap?`
@@ -1296,8 +1308,13 @@ index fc1cef6..ad5655d 100644
 +          fallbackIf (!evalFns.isEmpty) <| Term.withoutTacticIncrementality (!(← isIncrementalElab evalFn.declName)) do
            withReader ({ · with elaborator := evalFn.declName }) do
            withTacticInfoContext stx do
-             evalFn.value stx
-@@ -357,6 +368,7 @@ def closeUsingOrAdmit (tac : TacticM Unit) : TacticM Unit := do
+-            evalFn.value stx
++            -- An error logged while it runs stops the command once the tactic has ended, if it is still logged.
++            if ← mayDropMessages evalFn stx then Turbo.asAttempt (evalFn.value stx) else evalFn.value stx
+             if !evalFn.isBuiltin then
+               recordExtraModUseFromDecl (isMeta := true) evalFn.declName
+         catch ex => handleEx evalFn.declName s failures ex (eval s evalFns)
+@@ -357,6 +381,7 @@ def closeUsingOrAdmit (tac : TacticM Unit) : TacticM Unit := do
      fun ex => do
        if (← read).recover then
          logException ex
@@ -1305,7 +1322,7 @@ index fc1cef6..ad5655d 100644
          admitGoal mvarId
          setGoals mvarIds
        else
-@@ -399,7 +411,7 @@ def withRecover (recover : Bool) (x : TacticM α) : TacticM α :=
+@@ -399,7 +424,7 @@ def withRecover (recover : Bool) (x : TacticM α) : TacticM α :=
  def withSuppressedMessages (action : TacticM α) : TacticM α := do
    let initialLog ← Core.getMessageLog
    try
@@ -1314,7 +1331,7 @@ index fc1cef6..ad5655d 100644
    finally
      Core.setMessageLog initialLog
  
-@@ -409,7 +421,7 @@ def withSuppressedMessages (action : TacticM α) : TacticM α := do
+@@ -409,7 +434,7 @@ def withSuppressedMessages (action : TacticM α) : TacticM α := do
  def withCapturedMessages (action : TacticM α) : TacticM (α × List Message) := do
    let initialLog ← Core.getMessageLog
    let initialMsgCount := initialLog.toList.length

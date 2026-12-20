@@ -193,6 +193,18 @@ structure EvalTacticFailure where
 @[inline] private def fallbackIf (more : Bool) (x : TacticM Unit) : TacticM Unit :=
   if more then Turbo.asAttempt x else x
 
+/-- Whether `evalFn`, the elaborator of `stx`, may set the message log itself, rather than restore a saved state, and
+so drop an error logged while it runs, which `lean` would then accept: one that the text under check declared, which
+no one has read, and Mathlib's `says`, which drops the messages of the tactic whose suggestion it reads
+(`withResetServerInfo`). In stop mode it runs as an attempt (B915). An elaborator declared in this module is
+`isBuiltin` too (`KeyedDeclsAttribute`), as are Lean's own, whose declarations an environment that imports only `Init`
+lacks: one the text declared is in the environment and in no imported module. -/
+private def mayDropMessages (evalFn : KeyedDeclsAttribute.AttributeEntry Tactic) (stx : Syntax) : TacticM Bool := do
+  if !(← Turbo.stopMode) then return false
+  if stx.isOfKind `Mathlib.Tactic.Says.says then return true
+  let env ← getEnv
+  return env.contains evalFn.declName && (env.getModuleIdxFor? evalFn.declName).isNone
+
 partial def evalTactic (stx : Syntax) : TacticM Unit := do
   checkSystem "tactic execution"
   profileitM Exception "tactic execution" (decl := stx.getKind) (← getOptions) <|
@@ -322,7 +334,8 @@ where
           fallbackIf (!evalFns.isEmpty) <| Term.withoutTacticIncrementality (!(← isIncrementalElab evalFn.declName)) do
           withReader ({ · with elaborator := evalFn.declName }) do
           withTacticInfoContext stx do
-            evalFn.value stx
+            -- An error logged while it runs stops the command once the tactic has ended, if it is still logged.
+            if ← mayDropMessages evalFn stx then Turbo.asAttempt (evalFn.value stx) else evalFn.value stx
             if !evalFn.isBuiltin then
               recordExtraModUseFromDecl (isMeta := true) evalFn.declName
         catch ex => handleEx evalFn.declName s failures ex (eval s evalFns)
