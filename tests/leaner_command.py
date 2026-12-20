@@ -176,6 +176,33 @@ class LeanerCheck(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertTrue(done.stdout.startswith("2 of 2 correct ("), done.stdout + done.stderr)
 
+    def test_a_file_begins_with_the_caches_of_library_suggestions_empty_whatever_was_checked_before(self):
+        # Lean's library suggestions build caches on first use that stay for the rest of the process: on v4.35.0 the
+        # relevant constants of the imported theorems, their frequencies and the "sine qua non" triggers; on v4.33.0
+        # and v4.34.0 also the frequencies of the file's own theorems. A file found those that the files checked before
+        # built, and a command elaborated again (as MetaM work in a task's thread makes it) those that its first
+        # elaboration built, so that Lean's own test that they are built only when asked for failed (B889).
+        head = ("module\n\nimport Lean.LibrarySuggestions.Default\nimport all Lean.LibrarySuggestions.SymbolFrequency\n"
+                "import all Lean.LibrarySuggestions.SineQuaNon\n\nopen Lean LibrarySuggestions SineQuaNon\n\n")
+        lazy = ("run_meta do\n"
+                "  unless (← symbolFrequencyMapRef.get).isNone && (← sineQuaNonTriggersRef.get).isNone do\n"
+                "    throwError \"built before the file asked for them\"\n"
+                "  let _ ← symbolFrequencyMap\n"
+                "  unless (← sineQuaNonTriggersRef.get).isNone do\n"
+                "    throwError \"triggers built before they were asked for\"\n"
+                "  let _ ← sineQuaNonTheorems `HAppend.hAppend\n")
+        files = {"first.lean": (head + lazy, True), "second.lean": (head + lazy, True)}
+        version = subprocess.run([str(LEAN), "--version"], capture_output=True, text=True, env=ENV).stdout
+        if not version.startswith("Lean (version 4.35."):
+            ask = ("run_meta do\n"
+                   "  if (← localSymbolFrequency `ownPred) == 0 then throwError \"another file's frequencies\"\n")
+            # Public: a private theorem is no premise.
+            own = ("public def ownPred (n : Nat) : Prop := n = 1\n"
+                   "public theorem ownThm : ownPred 1 := by unfold ownPred; rfl\n\n")
+            files["other.lean"] = (head + (own + ask).replace("own", "other"), True)
+            files["own.lean"] = (head + own + ask, True)
+        self.check_as_lean(files, "--jobs", "1")
+
     def test_a_file_is_linted_with_the_tactic_kinds_lean_has_after_its_imports_whatever_was_checked_before(self):
         # `Lean.Linter.Extra.UnreachableTactic.addIgnoreTacticKind` adds to a reference of an `initialize` of Lean's
         # own outside initialization too: after a file that told the linter to look into no `<;>`, the next file on

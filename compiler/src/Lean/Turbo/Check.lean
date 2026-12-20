@@ -95,8 +95,9 @@ keeps a file's own state (`#allow_unused_tactic`, the `linter.minImports` linter
 the file imported in its library's root, the index of imported lemmas that `rw??` builds and extends as it searches)
 and the hooks of its tactics (`ring_nf`'s cleanup, `linarith`'s preprocessing), Lean's
 own registries that code can add to after the imports (`leanRegistries`), its settings that `lean` sets once, as it
-starts (`leanSettings`), and its other public references that what is elaborated later reads, which code can write
-directly (`leanPublicRefs`). A process that checks one file or request after another keeps what each leaves in them,
+starts (`leanSettings`), its other public references that what is elaborated later reads, which code can write
+directly (`leanPublicRefs`), and the caches that its library suggestions build on first use (`leanSuggestionCaches`). A
+process that checks one file or request after another keeps what each leaves in them,
 where `lean` begins every file with the values that the imports left. Each is listed with that value, recorded by the
 first `resetLibraryRefs`. A value is held as a `Nat`, a type whose values may be scalars, and is only put back or
 compared by its address, never read. -/
@@ -158,6 +159,22 @@ private def leanPublicRefs : Array Name :=
     `Lean.PrettyPrinter.Parenthesizer.parenthesizerAliasesRef, `Lean.inheritedTraceOptions,
     `Lean.Elab.Term.tacticBlockHookRef, `Lean.Elab.Tactic.caseBlockHookRef,
     `Lean.Meta.LazyDiscrTree.sharedImportTreesRef]
+
+/-- The caches that Lean's library suggestions build on first use and keep for the rest of the process (`grind
++suggestions`, `try?`, `simp?`, `solve_by_elim +suggestions`): on v4.35.0 the relevant constants of the imported theorems,
+their symbol frequencies and the "sine qua non" triggers; on v4.33.0 and v4.34.0 the frequencies, the triggers, and the
+symbol frequencies of the file's own theorems, cached when first asked for. `lean FILE` begins without them, and here a
+file or request found those of the ones checked before: the frequencies of another file's theorems, which rank the
+suggestions, and caches that code can see filled (Lean's own test of v4.35.0's that they are built only when asked
+for). Under a second elaboration (`elaborateDoingTheWork`), which MetaM work in a task's thread brings on (the variables
+it reads are not known there), a command found them as its first elaboration left them, and that test failed (B889).
+Each file and request now begins with them as the imports left them and builds them again where it asks, as `lean`
+does; only those that ask for suggestions pay for it. They are private to their modules, on every supported Lean. -/
+private def leanSuggestionCaches : Array Name :=
+  #[mkPrivateNameCore `Lean.LibrarySuggestions.SymbolFrequency `Lean.LibrarySuggestions.importedRelevantConstantsRef,
+    mkPrivateNameCore `Lean.LibrarySuggestions.SymbolFrequency `Lean.LibrarySuggestions.symbolFrequencyMapRef,
+    mkPrivateNameCore `Lean.LibrarySuggestions.SymbolFrequency `Lean.LibrarySuggestions.localSymbolFrequencyMapRef,
+    mkPrivateNameCore `Lean.LibrarySuggestions.SineQuaNon `Lean.LibrarySuggestions.SineQuaNon.sineQuaNonTriggersRef]
 
 /-- `type` with the reducible definitions at its head unfolded, at most `fuel` of them, so that the type of an
 `initialize` that names a reference or a mutex through an `abbrev` is seen as one, as Lean's own `IO.Ref`, an `abbrev`
@@ -221,7 +238,7 @@ private unsafe def importedLibraryRefsUnsafe (env : Environment) : IO (Array (IO
           else pure none
         if let some ref := ref? then
           refs := refs.push (ref, ← ref.get)
-  for decl in leanRegistries ++ leanSettings ++ leanPublicRefs do
+  for decl in leanRegistries ++ leanSettings ++ leanPublicRefs ++ leanSuggestionCaches do
     -- Only a reference is read as one, on every supported Lean.
     let some ci := env'.find? decl | continue
     let type := unfoldReducibleHead env' ci.type 8
