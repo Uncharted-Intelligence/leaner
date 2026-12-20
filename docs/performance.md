@@ -298,14 +298,15 @@ holds the environment and options under which Meta's caches were last written,
 so Lean's next change to that environment copies it where `lean` changes it in
 place, a few heartbeats more.
 On 240 Mathlib proofs, each counted alone and
-after the others on one worker, nine counts in ten moved by less than 1%, and
-none by more than 10%. With `--no-shared-instances`, the largest change on the
-same proofs was 0.55%: use it when counts should stay as close as possible to a
-fresh worker's. Near a heartbeat limit, such a change can turn a verdict. At
-`--heartbeats 200`, which about half of the 10,000 Mathlib proofs exceed,
-checking them on one worker in their order and in reverse gave the same
-verdicts, with shared instances and without, and both accepted the same 4,611
-proofs. A charge for
+after the others on one worker, more than nineteen counts in twenty moved by
+less than 1%, and none by more than 4%. With `--no-shared-instances`, the
+largest change on the same proofs was 0.48%: use it when counts should stay as
+close as possible to a fresh worker's. Near a heartbeat limit, such a change can
+turn a verdict. At `--heartbeats 200`, which about half of the 10,000 Mathlib
+proofs exceed, checking them on one worker in their order and in reverse gave
+the same verdicts, with shared instances and without; 4,604 proofs were
+accepted with them and 4,605 without: one more, which `lean` rejects at that
+limit, as the checker does with them. A charge for
 work taken from elsewhere can also be more than doing the work would cost the
 candidate (`lean` checks a definitional equality again with its other caches
 warm, for about half of the first check). So a candidate, or a `check-proof`
