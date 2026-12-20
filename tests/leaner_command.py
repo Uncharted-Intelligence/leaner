@@ -786,6 +786,19 @@ class LeanerCheck(unittest.TestCase):
         self.assertIn("✗ own: took longer than 300 ms", done.stdout)
         self.assertIn("✗ float: took longer than 300 ms", done.stdout)
 
+    def test_an_undecided_binding_is_reported_as_one(self):
+        # A binding that Lean's elaborator would decide only deeper than 1,000,000 levels is undecided (B803), and was
+        # reported as taking longer than its deadline, whatever time it took (B872).
+        slow = "def slowCount (n : Nat) : Nat := Nat.rec 0 (fun _ acc => acc + 1) n\n"
+        lifted = "set_option maxRecDepth 100000000\nset_option maxHeartbeats 0\n"
+        rows = [dict(id="deep", target="proof", header=slow, statement="slowCount 2000000 = 2000000",
+                     cmd=lifted + "theorem proof : 2000000 = 2000000 := rfl")]
+        (self.dir / "deep.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        done = leaner("check", "deep.jsonl", "--imports", "Init", "--deadline-ms", "600000", cwd=self.dir)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("✗ deep: binding not decided: Lean's elaborator would recurse deeper than 1000000 levels for it",
+                      done.stdout)
+
     def test_a_proof_is_named_by_its_own_id_a_number_too(self):
         # A number as `id` was replaced by the line number, which can be another proof's id: line 1's wrong proof
         # was reported as `1`, the id of line 2's correct one, and no verdict was named `2`.
