@@ -1149,5 +1149,26 @@ class InstallShTests(unittest.TestCase):
         self.assertIn("usage:", p_usage.stderr)
 
 
+class BuildShTests(unittest.TestCase):
+    def test_a_relative_pgo_profile_reaches_the_compiler_as_an_absolute_path(self) -> None:
+        # The compiler reads `-fprofile-use` from each object's build directory, where a path relative to the caller's
+        # directory names nothing, and the build failed (B913). A stand-in `cmake` records its arguments and stops.
+        with tempfile.TemporaryDirectory(prefix="leaner-pgo-") as tmp:
+            work = Path(tmp).resolve()
+            (work / "profiles").mkdir()
+            (work / "profiles" / "lean.profdata").write_bytes(b"")
+            record = work / "cmake-args.txt"
+            stub = work / "cmake"
+            stub.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$@\" > {record}\nexit 3\n")
+            stub.chmod(0o755)
+            env = dict(os.environ, CMAKE=str(stub), LEANER_LTO="off", LEANER_PGO_PROFILE="profiles/lean.profdata",
+                       JOBS="1")
+            p = subprocess.run(["bash", str(REPO_ROOT / "scripts" / "build.sh")], cwd=work, env=env,
+                               capture_output=True, text=True, timeout=120)
+            self.assertEqual(p.returncode, 3, p.stderr)
+            flags = [a for a in record.read_text().splitlines() if a.startswith("-DSTAGE1_LEAN_EXTRA_CXX_FLAGS=")]
+            self.assertEqual(flags, [f"-DSTAGE1_LEAN_EXTRA_CXX_FLAGS=-fprofile-use={work}/profiles/lean.profdata"])
+
+
 if __name__ == "__main__":
     unittest.main()

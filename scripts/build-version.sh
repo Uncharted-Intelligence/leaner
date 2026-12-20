@@ -219,6 +219,8 @@ case "${LEANER_LTO:-thin-cxx}" in
 esac
 if [[ -n ${LEANER_PGO_PROFILE:-} ]]; then
   [[ -f $LEANER_PGO_PROFILE ]] || die_usage "LEANER_PGO_PROFILE is not a file: $LEANER_PGO_PROFILE"
+  # The compiler reads it from each object's build directory: a path relative to here named nothing there (B913).
+  LEANER_PGO_PROFILE=$(cd "$(dirname "$LEANER_PGO_PROFILE")" && pwd -P)/$(basename "$LEANER_PGO_PROFILE")
 fi
 case "${LEANER_PGO:-auto}" in
   auto|off) ;;

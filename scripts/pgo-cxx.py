@@ -123,6 +123,8 @@ def parse_arguments():
     parser.add_argument("--profdata", help="llvm-profdata")
     args = parser.parse_args()
     args.build = args.build.resolve()
+    # The profiles' paths go into compiler flags that run in the build's directories (B913).
+    args.output = args.output.resolve()
     args.output.mkdir(parents=True, exist_ok=True)
     cache = args.build / "CMakeCache.txt"
     args.cmake = args.cmake or cache_value(cache, "CMAKE_COMMAND")
