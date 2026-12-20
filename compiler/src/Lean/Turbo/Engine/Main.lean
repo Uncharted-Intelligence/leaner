@@ -2481,6 +2481,15 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     -- ended the lane, and with one worker the rest of the batch went unanswered.
     -- Each death permanently resolves at least the request that caused it, and
     -- each takeover consumes a spare, so this terminates.
+    -- A worker that has ended, or a spare found dead, is forgotten: its pipes closed (by dropping their handles), its
+    -- fifos removed and its pid dropped. Each worker that ended kept two file descriptors open, so a pool that replaces
+    -- its workers for hours, as B804's memory budget makes it, ran out of them and could fork no more spares; and a
+    -- pid kept was killed when the output went away, by then perhaps another process's (B887).
+    let forget : Nat → IO Unit := fun wi => do
+      hsRef.modify (·.erase wi)
+      pidsRef.modify (·.erase wi)
+      for path in [s!"{cfg.scratch}/w{wi}.req", s!"{cfg.scratch}/w{wi}.res"] do
+        try IO.FS.removeFile path catch _ => pure ()
     let mut lanes := #[]
     for i in [0:n] do
       let lane ← IO.asTask (prio := Task.Priority.dedicated) do
@@ -2520,6 +2529,8 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
               note s!"[leaner] worker {wi} ended: {why}; spare {wi'} takes over, {orphaned.size} requests requeued"
             else
               note s!"[leaner] worker {wi} died; spare {wi'} takes over, {orphaned.size} requests requeued"
+            forget wi
+            for d in dead do forget d
             wi := wi'
           | none =>
             -- Reserve exhausted. Nothing about the requests it held behind the one it ended on is known to be wrong:
@@ -2536,6 +2547,8 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
               note s!"[leaner] worker {wi} ended: {why}, and no spare was left; {orphaned.size} requests requeued"
             else
               note s!"[leaner] worker {wi} died with no spare left; {orphaned.size} requests requeued"
+            forget wi
+            for d in dead do forget d
             break
       lanes := lanes.push lane
 

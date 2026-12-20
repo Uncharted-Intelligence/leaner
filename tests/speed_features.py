@@ -177,6 +177,10 @@ def batch(rows, *args, env=None, status=0):
 # What lets checked text set the options Leaner adds, which it does not know otherwise, as Lean does not (B734).
 ADDED_OPTIONS = {"LEANER_ADDED_OPTIONS": "1"}
 
+# B887: requests whose workers each end once they have answered, and the file descriptors the pool may have:
+# before the fix, two more stayed open for each worker that ended.
+FD_ROWS, FD_LIMIT = 60, 64
+
 
 def write_graph(directory, decls):
     """Writes the files `--mode dag` writes (Engine/Dag.lean) for declarations given as (name, kind, levels, type,
@@ -3337,6 +3341,34 @@ class SpeedFeatures(unittest.TestCase):
                 self.assertGreaterEqual(len(ended), len(rows) - 1, ended)
                 self.assertTrue(all(int(mb) > 1 and budget == "1" for mb, budget in ended), ended)
                 self.assertEqual(run("--worker-memory-mb", "0", *extra), [])
+
+    def test_a_pool_that_replaces_its_workers_many_times_keeps_its_file_descriptors(self):
+        # The pool kept the two pipes of every worker that ended, and its pid: a pool that replaces its workers for
+        # hours, as the memory budget makes it (B804), ran out of file descriptors and could fork no more spares, so
+        # workers that should end went on, and one that died had no spare to take its place; and a kept pid was killed
+        # when the output went away, by then perhaps another process's (B887). Here every request leaves a task
+        # running, so its worker ends once it has answered (B154), FD_ROWS times under a limit of FD_LIMIT file
+        # descriptors: before the fix, a spare could not fork a replacement after 24 of them, and the requests after
+        # ran in a worker that no longer ended.
+        rows = [dict(id=f"t{i}", statement="True", target="a", cmd=(
+            f"#eval show IO Unit from do\n  let _ ← IO.asTask (prio := .dedicated) (IO.sleep {2000 + i})\n  pure ()\n\n"
+            "theorem a : True := trivial\n")) for i in range(FD_ROWS)]
+
+        def limit():
+            import resource
+            resource.setrlimit(resource.RLIMIT_NOFILE, (FD_LIMIT, FD_LIMIT))
+
+        with tempfile.TemporaryDirectory(prefix="leaner-batch-") as scratch:
+            done = subprocess.run([LEAN, "-j2", "--turbo", "--imports", "Lean", "--mode", "pool", "--mt-workers",
+                                   "--jobs", "1", "--spares", "1", "--scratch", scratch],
+                                  input="".join(json.dumps(r) + "\n" for r in rows), text=True, capture_output=True,
+                                  timeout=600, preexec_fn=limit, env=dict(os.environ, LEAN_NUM_THREADS="2"))
+        self.assertEqual(done.returncode, 0, done.stderr[-3000:] + done.stdout[-2000:])
+        got = {r["id"]: r["ok"] for r in map(json.loads, done.stdout.splitlines())}
+        self.assertEqual(got, {r["id"]: True for r in rows}, done.stderr[-3000:])
+        self.assertNotIn("could not fork", done.stderr)
+        self.assertGreaterEqual(done.stderr.count(" ended: its request left a task running; spare "), len(rows) - 2,
+                                done.stderr[-3000:])
 
     def test_a_task_that_a_request_leaves_running_ends_with_its_worker(self):
         # The same for a pool's multi-threaded workers as for whole files (leaner_command.py's
