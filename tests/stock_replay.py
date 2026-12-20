@@ -23,6 +23,22 @@ ONE = dict(id="plain/one", target="proof", statement="2 + 2 = 4", cmd="theorem p
 TWO = dict(id="two", target="two", header="universe u", statement="∀ (α : Sort u) (a : α), a = a",
            cmd="theorem two.{v} (β : Sort v) (b : β) : b = b := rfl")
 WRONG = dict(id="wrong", target="proof", statement="2 + 2 = 5", cmd="theorem proof : 2 + 2 = 5 := rfl")
+# A target whose universes run in another order than the statement's: `lean` binds it, and the kernel takes it at
+# `[v, u]`, where matching the two types puts `a := u` first.
+SWAPPED = dict(id="swapped", target="swapped", header="universe u v",
+               statement="∀ (α : Sort (max u v)) (β : Sort v), True",
+               cmd="theorem swapped.{a, b} : ∀ (α : Sort (max a b)) (β : Sort a), True := fun _ _ => trivial")
+# The same with two universes in front: `lean` binds it at `[u1, u2, u4, u3]`, which a search that varies the first
+# parameter's level fastest reaches only at its 81st list.
+SWAPPED4 = dict(id="swapped4", target="swapped4", header="universe u1 u2 u3 u4",
+                statement="∀ (α : Sort (max u3 u4)) (β1 : Sort u1) (β2 : Sort u2) (β3 : Sort u4) (β4 : Sort u3), True",
+                cmd="theorem swapped4.{a1, a2, a3, a4} : ∀ (α : Sort (max a3 a4)) (β1 : Sort a1) (β2 : Sort a2) "
+                    "(β3 : Sort a3) (β4 : Sort a4), True := fun _ _ _ _ _ => trivial")
+# A binding that the kernel reduces deeper than its guard allows in Lean's default limits (16 times `maxRecDepth`,
+# counted where `whnf_core` nests: here each step's major premise is the step before), which the candidate lifts.
+DEEP = dict(id="deep", target="deep",
+            header="def chain (n : Nat) : Nat := Nat.rec 0 (fun _ acc => Nat.rec 0 (fun k _ => k + 1) acc) n",
+            statement="chain 20000 = 0", cmd="set_option maxRecDepth 1000000\ntheorem deep : 0 = 0 := rfl")
 # Two requests under one id, as several corpora have: each has an export of its own.
 SHARED = [dict(id="shared", target="proof", statement="True", cmd="theorem proof : True := trivial"),
           dict(id="shared", target="proof", statement="1 = 1", cmd="theorem proof : 1 = 1 := rfl")]
@@ -32,7 +48,7 @@ DUP = [dict(id="dup", target="proof", statement="1 = 1", cmd="theorem proof : 1 
 # Ids that are unusual as file names: one that ends like a pid and a time, a leading `.`, more than 80
 # characters, and none at all.
 ODD = [dict(ONE, id=i) for i in ("x-12-34", ".hidden", "long-" + "a" * 90, "")]
-REQUESTS = [ONE, TWO, WRONG, *SHARED, *DUP, *ODD]
+REQUESTS = [ONE, TWO, WRONG, SWAPPED, SWAPPED4, DEEP, *SHARED, *DUP, *ODD]
 
 
 def version():
@@ -86,6 +102,30 @@ class StockReplay(unittest.TestCase):
                                      "exports_without_row"),
                          dict(files=2, bound=2, unbound=0, refused=0, rows=3, rows_without_export=1,
                               exports_without_row=len(self.files) - 2), (summary, lines, stderr))
+        self.assertEqual((code, lines), (0, []), stderr)
+
+    def test_a_target_is_bound_at_universes_in_another_order(self):
+        # The levels each parameter matched first, `[u, v]`, and the statement's in order, the same, do not prove the
+        # statement (B871).
+        code, summary, lines, stderr = self.replay([SWAPPED])
+        self.assertEqual(self.counts(summary, "files", "bound", "refused"), dict(files=1, bound=1, refused=0),
+                         (summary, lines, stderr))
+        self.assertEqual((code, lines), (0, []), stderr)
+
+    def test_a_target_is_bound_at_universes_far_from_those_matched_first(self):
+        # Lists of levels are tried nearest first to those each parameter matched first: `[u1, u2, u4, u3]` is 2
+        # positions away from `[u1, u2, u3, u4]` (B871).
+        code, summary, lines, stderr = self.replay([SWAPPED4])
+        self.assertEqual(self.counts(summary, "files", "bound", "refused"), dict(files=1, bound=1, refused=0),
+                         (summary, lines, stderr))
+        self.assertEqual((code, lines), (0, []), stderr)
+
+    def test_a_binding_is_checked_without_a_depth_limit(self):
+        # The kernel's guard stops at 16 times `maxRecDepth`, 8,192 levels in Lean's default limits, and `chain 20000`
+        # nests 20,000 deep: the binding is checked with no limit, as the export's replay is (B871).
+        code, summary, lines, stderr = self.replay([DEEP])
+        self.assertEqual(self.counts(summary, "files", "bound", "refused"), dict(files=1, bound=1, refused=0),
+                         (summary, lines, stderr))
         self.assertEqual((code, lines), (0, []), stderr)
 
     def test_requests_that_share_an_id_have_their_exports_bound(self):

@@ -14,8 +14,11 @@ modules named in `STOCK_REPLAY_IMPORTS` (separated by spaces or commas), as its 
 
 With `ROWS`, the requests as JSON lines (`id`, `target`, `statement`, `header`), each export is also bound to
 its row's statement as standard Lean elaborates it: after the row's header, as Lean closes a theorem stated
-there, in the imported environment. The theorem `statement := @target`, at the statement's universes, then goes
-through the kernel as well. So neither Leaner's kernel nor its elaborator of the statement is trusted for what
+there, in the imported environment. The theorem `statement := @target` then goes through the kernel as well, at
+the statement's universes: the target's at those in order, or else at levels that the two types match or the
+statement's universes, nearest first to those matched first (`bindStatement`). Lean's elaborator binds the target
+where unification puts its universes, which the kernel does not search for; whatever levels the kernel takes, the
+target proves the statement. So neither Leaner's kernel nor its elaborator of the statement is trusted for what
 this accepts.
 
 The export of the request `id` is the file `{safeFileName id}-{pid}-{time}.olean`
@@ -96,16 +99,19 @@ def statementOf (env : Environment) (header statement : String) : IO (Except Str
     return .ok (info.levelParams, info.type)
   | _ => return .error "the statement was not added"
 
-/-- What the universe parameters of a pattern stand for, where its levels and another term's run in parallel. -/
-partial def matchLevel (p l : Level) (found : NameMap Level) : NameMap Level :=
+/-- What the universe parameters of a pattern may stand for, where its levels and another term's run in parallel:
+every level found for each, in the order found. -/
+partial def matchLevel (p l : Level) (found : NameMap (Array Level)) : NameMap (Array Level) :=
   match p, l with
-  | .param n, l => if found.contains n then found else found.insert n l
+  | .param n, l =>
+    let levels := found.getD n #[]
+    if levels.contains l then found else found.insert n (levels.push l)
   | .succ p, .succ l => matchLevel p l found
   | .max p q, .max l m | .imax p q, .imax l m => matchLevel q m (matchLevel p l found)
   | _, _ => found
 
 /-- `matchLevel` over two terms of the same shape, for at most `budget` nodes. -/
-partial def matchLevels (p e : Expr) : StateM (NameMap Level × Nat) Unit := do
+partial def matchLevels (p e : Expr) : StateM (NameMap (Array Level) × Nat) Unit := do
   let (found, budget) ← get
   if budget == 0 then return
   set (found, budget - 1)
@@ -122,27 +128,50 @@ partial def matchLevels (p e : Expr) : StateM (NameMap Level × Nat) Unit := do
   | _, _ => pure ()
 
 /-- Adds `theorem _stock_bound.{params} : type := @target.{levels}` to `env`: the kernel decides whether the
-target proves the statement. -/
+target proves the statement, with no limit on heartbeats or depth, as `Kernel.Environment.replay` checks the export
+(the candidate may have lifted `maxRecDepth` for what its proof needs: B871). -/
 def bind (env : Kernel.Environment) (target : Name) (params : List Name) (type : Expr) (levels : List Level) :
     IO (Except String Unit) := do
   let decl := Declaration.thmDecl { name := `_stock_bound, levelParams := params, type, value := mkConst target levels }
-  match env.addDecl (Lean.Option.set {} maxHeartbeats 0) decl with
+  match env.addDecl (Lean.Option.set (Lean.Option.set {} maxHeartbeats 0) maxRecDepth 0) decl with
   | .ok _ => return .ok ()
   | .error e => return .error s!"the target does not prove the statement: {← (e.toMessageData {}).toString}"
 
-/-- Binds `target`, a theorem of `env`, to the statement: at the statement's universes in order, as Leaner
-proposes first, or else at those its type matches. -/
+/-- How many lists of levels `bindStatement` tries at most after the statement's universes in order. -/
+def maxLevelTries := 16
+
+/-- The lists of positions, one below each of `sizes`, that add up to `sum`. -/
+def positionsSummingTo : List Nat → Nat → List (List Nat)
+  | [], sum => if sum == 0 then [[]] else []
+  | size :: rest, sum =>
+    (List.range (min size (sum + 1))).flatMap fun i => (positionsSummingTo rest (sum - i)).map (i :: ·)
+
+/-- Binds `target`, a theorem of `env`, to the statement: at the statement's universes in order, or else at levels
+that its type matches or the statement's universes, at most `maxLevelTries` lists of them, nearest first to the levels
+each parameter matched first (by the sum of their positions among each parameter's choices). Lean's elaborator binds
+the target where unification puts its universes: `max a b` against `max u v` and `a` against `v` give `[v, u]`, where
+matching keeps `a := u` first (B871). -/
 def bindStatement (env : Kernel.Environment) (target : Name) (actual : TheoremVal) (params : List Name)
     (type : Expr) : IO (Except String Unit) := do
-  let inOrder : Except String Unit ← if actual.levelParams.length == params.length
-    then bind env target params type (params.map mkLevelParam)
+  let inOrder := params.map mkLevelParam
+  let first : Except String Unit ← if actual.levelParams.length == params.length
+    then bind env target params type inOrder
     else pure (.error "the target's universe parameters differ in number from the statement's")
-  let .error e := inOrder | return .ok ()
+  let .error e := first | return .ok ()
   let found := ((matchLevels actual.type type).run ({}, 100000)).2.1
-  let some levels := actual.levelParams.mapM found.find? | return .error e
-  return match ← bind env target params type levels with
-    | .ok () => .ok ()
-    | .error _ => .error e
+  let choices := actual.levelParams.map fun p =>
+    inOrder.foldl (fun levels l => if levels.contains l then levels else levels.push l) (found.getD p #[])
+  if choices.any (·.isEmpty) then return .error e
+  let sizes := choices.map (·.size)
+  let mut tried := 0
+  for sum in [0:sizes.foldl (· + · - 1) 0 + 1] do
+    for positions in positionsSummingTo sizes sum do
+      if tried == maxLevelTries then return .error e
+      let levels := (choices.zip positions).map fun (c, i) => c[i]!
+      if levels == inOrder then continue
+      tried := tried + 1
+      if let .ok () ← bind env target params type levels then return .ok ()
+  return .error e
 
 /-- Kuhn's augmenting path from the export `f` along `edges` (for each export, the rows it may be paired with):
 whether `f` was paired, with `seen` (the rows this search visited, marked `stamp`) and `exportOf` (each row's
