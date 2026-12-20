@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -1069,6 +1070,29 @@ class LeanerCheck(unittest.TestCase):
         self.assertEqual({name: (v["ok"] and not v["used_sorry"]) for name, v in verdicts.items()},
                          {name: name == "fine.lean" for name in files}, verdicts)
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+
+    def test_a_traced_instance_search_shows_the_sizes_lean_shows(self):
+        # A search that shares answers codes a bound above each size Lean counts (B385), and the traces of
+        # `trace.Meta.synthInstance` showed the coded number (`size: 2305843013508661249` for Lean's `size: 1`): a
+        # `#guard_msgs` expecting Lean's trace failed in a file (as `elab/stored_traces.lean` of Lean's tests did) or a
+        # proof list, and one expecting the coded number passed, which `lean` refuses (B888).
+        traced = ("set_option trace.Meta.synthInstance.resume true in\n"
+                  "example : Inhabited (Nat × Bool) := inferInstance\n")
+        (self.dir / "traced.lean").write_text(traced)
+        # `lean` prints the trace without a position; `#guard_msgs` expects it after `trace: `.
+        done = subprocess.run([str(LEAN), "traced.lean"], cwd=self.dir, capture_output=True, text=True, env=ENV)
+        text = "trace: " + done.stdout.rstrip("\n")
+        self.assertEqual(re.findall(r"size: (\d+)", text), ["1", "2"], done.stdout + done.stderr)
+        coded = re.sub(r"size: (\d+)", lambda m: f"size: {2 ** 61 + (2 ** 32 + 1) * int(m[1])}", text)
+        files = {"lean_text.lean": (f"/--\n{text}\n-/\n#guard_msgs in\n{traced}", True),
+                 "coded_text.lean": (f"/--\n{coded}\n-/\n#guard_msgs in\n{traced}", False)}
+        self.check_as_lean(files)
+        rows = [dict(id=name, target="t", statement="True", cmd=f"{cmd}\ntheorem t : True := trivial\n")
+                for name, (cmd, _) in files.items()]
+        (self.dir / "traced.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        done = leaner("check", "--json", "traced.jsonl", "--imports", "Lean", cwd=self.dir)
+        self.assertEqual({v["id"]: v["ok"] for v in map(json.loads, done.stdout.splitlines())},
+                         {name: accepted for name, (_, accepted) in files.items()}, done.stdout + done.stderr)
 
     def check_as_lean(self, files, *args):
         """Writes `files` ({name: (text, whether `lean` accepts it)}), checks that plain `lean` gives each its

@@ -2015,7 +2015,7 @@ index aff0cf2..e41fc97 100644
    visit e := do
      match_expr e with
 diff --git a/src/Lean/Meta/SynthInstance.lean b/src/Lean/Meta/SynthInstance.lean
-index 6a03f99..8795cd2 100644
+index 6a03f99..9a1620c 100644
 --- a/src/Lean/Meta/SynthInstance.lean
 +++ b/src/Lean/Meta/SynthInstance.lean
 @@ -4,15 +4,25 @@ Released under Apache 2.0 license as described in the file LICENSE.
@@ -2057,7 +2057,7 @@ index 6a03f99..8795cd2 100644
  register_builtin_option backward.synthInstance.canonInstances : Bool := {
    defValue := true
    descr := "use optimization that relies on 'morally canonical' instances during type class resolution"
-@@ -191,6 +207,148 @@ structure State where
+@@ -191,6 +207,153 @@ structure State where
  
  abbrev SynthM := ReaderT Context $ StateRefT State MetaM
  
@@ -2156,6 +2156,11 @@ index 6a03f99..8795cd2 100644
 +@[noinline] private def consumerSize (size : Nat) : Nat :=
 +  if size < sizeMarked then size else size % sizeUnit
 +
++/-- A consumer's or an answer's size as Lean's search has it, for the traces that show it: without the mark and the
++bound above it, which an answer's size holds too. The traces showed the coded number, so a `#guard_msgs` that expected
++Lean's text failed, and one that expected the coded number passed (B888). -/
++@[noinline] private def tracedSize (size : Nat) : Nat := size % sizeUnit
++
 +/-- The bound of a consumer's size. -/
 +@[noinline] private def consumerBound (size : Nat) : Nat :=
 +  size / sizeUnit % (sizeMarked / sizeUnit)
@@ -2206,7 +2211,7 @@ index 6a03f99..8795cd2 100644
  def checkSystem : SynthM Unit := do
    Core.checkInterrupted
    Core.checkMaxHeartbeatsCore "typeclass" `synthInstance.maxHeartbeats (← read).maxHeartbeats
-@@ -198,8 +356,151 @@ def checkSystem : SynthM Unit := do
+@@ -198,8 +361,151 @@ def checkSystem : SynthM Unit := do
  instance : Inhabited (SynthM α) where
    default := fun _ _ => default
  
@@ -2360,7 +2365,7 @@ index 6a03f99..8795cd2 100644
    -- We must retrieve `localInstances` before we use `forallTelescopeReducing` because it will update the set of local instances
    let localInstances ← getLocalInstances
    forallTelescopeReducing type fun _ type => do
-@@ -208,28 +509,23 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
+@@ -208,28 +514,23 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
      | none   => throwError "type class instance expected{indentExpr type}"
      | some className =>
        let globalInstances ← getGlobalInstancesIndex
@@ -2402,7 +2407,7 @@ index 6a03f99..8795cd2 100644
              if xs.isEmpty then return #[]
              let mut order := #[]
              for i in *...xs.size, x in xs do
-@@ -238,37 +534,237 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
+@@ -238,37 +539,237 @@ def getInstances (type : Expr) : MetaM (Array Instance) := do
              return order
            result := result.push { val := linst.fvar, synthOrder }
        trace[Meta.synthInstance.instances] result.map (·.val)
@@ -2411,12 +2416,12 @@ index 6a03f99..8795cd2 100644
 +
 +private def getInstancesCore (type : Expr) (instantiateUniverses : Bool) : MetaM (Array Instance) :=
 +  (·.2) <$> getInstancesWithClass type instantiateUniverses
- 
--def mkGeneratorNode? (key mvar : Expr) : MetaM (Option GeneratorNode) := do
++
 +/-- Return global and local instances that may unify with `type`, with fresh universes. -/
 +def getInstances (type : Expr) : MetaM (Array Instance) :=
 +  getInstancesCore type true
-+
+ 
+-def mkGeneratorNode? (key mvar : Expr) : MetaM (Option GeneratorNode) := do
 +/-- The class of the subgoal and its generator node, if it has candidates. -/
 +private def mkGeneratorNodeWithClass? (key mvar : Expr) : MetaM (Name × Option GeneratorNode) := do
    let mvarType  ← inferType mvar
@@ -2651,7 +2656,7 @@ index 6a03f99..8795cd2 100644
  def findEntry? (key : Expr) : SynthM (Option TableEntry) := do
    return (← get).tableEntries[key]?
  
-@@ -316,7 +812,9 @@ structure SubgoalsResult where
+@@ -316,7 +817,9 @@ structure SubgoalsResult where
      - `B (?m_1 xs) ... (?m_n xs)` -/
  def getSubgoals (lctx : LocalContext) (localInsts : LocalInstances) (xs : Array Expr) (inst : Instance) : MetaM SubgoalsResult := do
    let mut instVal := inst.val
@@ -2661,7 +2666,7 @@ index 6a03f99..8795cd2 100644
    let mut mvars := #[]
    let mut subst := #[]
    repeat do
-@@ -422,6 +920,257 @@ def tryResolve (mvar : Expr) (inst : Instance) : MetaM (Option (MetavarContext 
+@@ -422,6 +925,257 @@ def tryResolve (mvar : Expr) (inst : Instance) : MetaM (Option (MetavarContext 
        return some ((← getMCtx), subgoals)
      return none
  
@@ -2919,8 +2924,12 @@ index 6a03f99..8795cd2 100644
  /--
    Assign a precomputed answer to `mvar`.
    If it succeeds, the result is a new updated metavariable context and a new list of subgoals. -/
-@@ -460,7 +1209,7 @@ private def mkAnswer (cNode : ConsumerNode) : MetaM Answer :=
-     trace[Meta.synthInstance.newAnswer] "size: {cNode.size}, val: {val}"
+@@ -457,10 +1211,10 @@ def isNewAnswer (oldAnswers : Array Answer) (answer : Answer) : Bool :=
+ private def mkAnswer (cNode : ConsumerNode) : MetaM Answer :=
+   withMCtx cNode.mctx do
+     let val ← instantiateMVars cNode.mvar
+-    trace[Meta.synthInstance.newAnswer] "size: {cNode.size}, val: {val}"
++    trace[Meta.synthInstance.newAnswer] "size: {tracedSize cNode.size}, val: {val}"
      let result ← abstractMVars val -- assignable metavariables become parameters
      let resultType ← inferType result.expr
 -    return { result, resultType, size := cNode.size + 1 }
@@ -2928,19 +2937,21 @@ index 6a03f99..8795cd2 100644
  
  /--
    Create a new answer after `cNode` resolved all subgoals.
-@@ -468,7 +1217,10 @@ private def mkAnswer (cNode : ConsumerNode) : MetaM Answer :=
+@@ -468,8 +1222,11 @@ private def mkAnswer (cNode : ConsumerNode) : MetaM Answer :=
    And then, store it in the tabled entries map, and wakeup waiters. -/
  def addAnswer (cNode : ConsumerNode) : SynthM Unit := do
    withMCtx cNode.mctx do
 -  if cNode.size ≥ (← read).maxResultSize then
+-    trace[Meta.synthInstance.answer] "{crossEmoji} {← instantiateMVars (← inferType cNode.mvar)}{Format.line}(size: {cNode.size} ≥ {(← read).maxResultSize})"
 +  -- Lean's search may drop this answer at the limit, which a consumer with a bound notes (B385).
 +  if sizeAtRisk cNode.size (← read).maxResultSize then
 +    withoutHeartbeatsIO <| sizeRiskRef.modify (· + 1)
 +  if consumerSize cNode.size ≥ (← read).maxResultSize then
-     trace[Meta.synthInstance.answer] "{crossEmoji} {← instantiateMVars (← inferType cNode.mvar)}{Format.line}(size: {cNode.size} ≥ {(← read).maxResultSize})"
++    trace[Meta.synthInstance.answer] "{crossEmoji} {← instantiateMVars (← inferType cNode.mvar)}{Format.line}(size: {tracedSize cNode.size} ≥ {(← read).maxResultSize})"
    else
      withTraceNode `Meta.synthInstance.answer
-@@ -534,8 +1286,12 @@ private def removeUnusedArguments? (mctx : MetavarContext) (mvar : Expr) : MetaM
+       (fun _ => return m!"{← instantiateMVars (← inferType cNode.mvar)}") do
+@@ -534,8 +1291,12 @@ private def removeUnusedArguments? (mctx : MetavarContext) (mvar : Expr) : MetaM
            trace[Meta.synthInstance.unusedArgs] "{mvarType}\nhas unused arguments, reduced type{indentExpr mvarType'}\nTransformer{indentExpr transformer}"
            return some (mvarType', transformer)
  
@@ -2955,7 +2966,7 @@ index 6a03f99..8795cd2 100644
    /- Filter out subgoals that have already been assigned when solving typing constraints.
      This may happen when a local instance type depends on other local instances.
      For example, in Mathlib, we have
-@@ -561,7 +1317,7 @@ def consume (cNode : ConsumerNode) : SynthM Unit := do
+@@ -561,7 +1322,7 @@ def consume (cNode : ConsumerNode) : SynthM Unit := do
       | none       =>
         -- Remove unused arguments and try again, see comment at `removeUnusedArguments?`
         match (← removeUnusedArguments? cNode.mctx mvar) with
@@ -2964,7 +2975,7 @@ index 6a03f99..8795cd2 100644
         | some (mvarType', transformer) =>
           let key' ← withMCtx cNode.mctx <| mkTableKey mvarType'
           match (← findEntry? key') with
-@@ -569,20 +1325,36 @@ def consume (cNode : ConsumerNode) : SynthM Unit := do
+@@ -569,20 +1330,36 @@ def consume (cNode : ConsumerNode) : SynthM Unit := do
             let (mctx', mvar') ← withMCtx cNode.mctx do
               let mvar' ← mkFreshExprMVar mvarType'
               return (← getMCtx, mvar')
@@ -3007,7 +3018,7 @@ index 6a03f99..8795cd2 100644
  
  def getTop : SynthM GeneratorNode :=
    return (← get).generatorStack.back!
-@@ -590,8 +1362,7 @@ def getTop : SynthM GeneratorNode :=
+@@ -590,8 +1367,7 @@ def getTop : SynthM GeneratorNode :=
  @[inline] def modifyTop (f : GeneratorNode → GeneratorNode) : SynthM Unit :=
    modify fun s => { s with generatorStack := s.generatorStack.modify (s.generatorStack.size - 1) f }
  
@@ -3017,7 +3028,7 @@ index 6a03f99..8795cd2 100644
    let gNode ← getTop
    if gNode.currInstanceIdx == 0  then
      modify fun s => { s with generatorStack := s.generatorStack.pop }
-@@ -620,23 +1391,39 @@ def generate : SynthM Unit := do
+@@ -620,23 +1396,39 @@ def generate : SynthM Unit := do
              modify fun s => { s with generatorStack := s.generatorStack.pop }
              return
      discard do withMCtx mctx do
@@ -3062,14 +3073,15 @@ index 6a03f99..8795cd2 100644
    let (cNode, answer) ← getNextToResume
    match cNode.subgoals with
    | []         => panic! "resume found no remaining subgoals"
-@@ -651,45 +1438,612 @@ def resume : SynthM Unit := do
+@@ -650,46 +1442,613 @@ def resume : SynthM Unit := do
+       withTraceNode `Meta.synthInstance.resume
          (fun _ => withMCtx cNode.mctx do
            return m!"propagating {← instantiateMVars answer.resultType} to subgoal {← instantiateMVars subgoal} of {← instantiateMVars goal}") do
-       trace[Meta.synthInstance.resume] "size: {cNode.size + answer.size}"
+-      trace[Meta.synthInstance.resume] "size: {cNode.size + answer.size}"
 -      consume { key := cNode.key, mvar := cNode.mvar, subgoals := rest, mctx, size := cNode.size + answer.size }
++      trace[Meta.synthInstance.resume] "size: {tracedSize cNode.size + tracedSize answer.size}"
 +      consumeCore { key := cNode.key, mvar := cNode.mvar, subgoals := rest, mctx, size := consumedSize cNode.size answer.size }
- 
--def step : SynthM Bool := do
++
 +/--
 +  Given `(cNode, answer)` on the top of the resume stack, continue execution by using `answer` to solve the
 +  next subgoal. -/
@@ -3156,7 +3168,8 @@ index 6a03f99..8795cd2 100644
 +/-- Whether a search is open on the thread `tid` (`openCacheLog`): read without taking the logs. -/
 +@[inline] private def cacheLogOpen (tid : UInt64) : BaseIO Bool := do
 +  return ((← cacheLogsRef.get)[tid]?.map (·.openSearches != 0)).getD false
-+
+ 
+-def step : SynthM Bool := do
 +/-- Adds `event` to this thread's log where a search is open on it. -/
 +def logCacheEvent (event : CacheEvent) : BaseIO Unit := do
 +  let tid ← IO.getTID
@@ -3693,7 +3706,7 @@ index 6a03f99..8795cd2 100644
  
  end SynthInstance
  
-@@ -925,11 +2279,17 @@ private def applyAbstractResult? (type : Expr) (abstResult? : Option AbstractMVa
+@@ -925,11 +2284,17 @@ private def applyAbstractResult? (type : Expr) (abstResult? : Option AbstractMVa
    check result
    return some result
  
@@ -3712,7 +3725,7 @@ index 6a03f99..8795cd2 100644
    let some abstResult := abstResult? | return none
    if abstResult.numMVars == 0 && abstResult.paramNames.isEmpty then
      /-
-@@ -937,29 +2297,1246 @@ private def applyCachedAbstractResult? (type : Expr) (abstResult? : Option Abstr
+@@ -937,29 +2302,1246 @@ private def applyCachedAbstractResult? (type : Expr) (abstResult? : Option Abstr
      the `check` at `applyAbstractResult?`.
      This is an optimization.
      -/
@@ -4975,7 +4988,7 @@ index 6a03f99..8795cd2 100644
    let opts ← getOptions
    let maxResultSize := maxResultSize?.getD (synthInstance.maxSize.get opts)
    withTraceNode `Meta.synthInstance
-@@ -971,15 +3548,128 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
+@@ -971,15 +3553,128 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
      let type ← instantiateMVars type
      let { type, cacheKeyType, kind } ← preprocess type
      let cacheKey := { localInsts, type := cacheKeyType, synthPendingDepth := (← read).synthPendingDepth }
@@ -5106,7 +5119,7 @@ index 6a03f99..8795cd2 100644
          match kind with
          | .noMVars =>
            /-
-@@ -1001,14 +3691,69 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
+@@ -1001,14 +3696,69 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
            **Note**: We should remove `preprocessOutParam` from the following line as soon as
            Mathlib refactors `OrderDual`.
            -/
@@ -5179,7 +5192,7 @@ index 6a03f99..8795cd2 100644
  def synthInstance? (type : Expr) (maxResultSize? : Option Nat := none) : MetaM (Option Expr) := do profileitM Exception "typeclass inference" (← getOptions) (decl := type.getAppFn.constName?.getD .anonymous) do
    synthInstanceCore? type maxResultSize?
  
-@@ -1035,6 +3780,7 @@ def synthInstance (type : Expr) (maxResultSize? : Option Nat := none) : MetaM Ex
+@@ -1035,6 +3785,7 @@ def synthInstance (type : Expr) (maxResultSize? : Option Nat := none) : MetaM Ex
  set_option compiler.ignoreBorrowAnnotation true in
  @[export lean_synth_pending]
  private def synthPendingImp (mvarId : MVarId) : MetaM Bool := withIncRecDepth <| mvarId.withContext do
@@ -5187,7 +5200,7 @@ index 6a03f99..8795cd2 100644
    let mvarDecl ← mvarId.getDecl
    match mvarDecl.kind with
    | .syntheticOpaque => return false
-@@ -1079,5 +3825,6 @@ builtin_initialize
+@@ -1079,5 +3830,6 @@ builtin_initialize
    registerTraceClass `Meta.synthInstance.unusedArgs
    registerTraceClass `Meta.synthInstance.newAnswer
    registerTraceClass `Meta.synthInstance.cache

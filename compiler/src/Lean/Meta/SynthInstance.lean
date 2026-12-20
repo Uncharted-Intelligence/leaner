@@ -302,6 +302,11 @@ private def boundedSizeLimit : Nat := 1048576 -- 2 ^ 20
 @[noinline] private def consumerSize (size : Nat) : Nat :=
   if size < sizeMarked then size else size % sizeUnit
 
+/-- A consumer's or an answer's size as Lean's search has it, for the traces that show it: without the mark and the
+bound above it, which an answer's size holds too. The traces showed the coded number, so a `#guard_msgs` that expected
+Lean's text failed, and one that expected the coded number passed (B888). -/
+@[noinline] private def tracedSize (size : Nat) : Nat := size % sizeUnit
+
 /-- The bound of a consumer's size. -/
 @[noinline] private def consumerBound (size : Nat) : Nat :=
   size / sizeUnit % (sizeMarked / sizeUnit)
@@ -1206,7 +1211,7 @@ def isNewAnswer (oldAnswers : Array Answer) (answer : Answer) : Bool :=
 private def mkAnswer (cNode : ConsumerNode) : MetaM Answer :=
   withMCtx cNode.mctx do
     let val ← instantiateMVars cNode.mvar
-    trace[Meta.synthInstance.newAnswer] "size: {cNode.size}, val: {val}"
+    trace[Meta.synthInstance.newAnswer] "size: {tracedSize cNode.size}, val: {val}"
     let result ← abstractMVars val -- assignable metavariables become parameters
     let resultType ← inferType result.expr
     return { result, resultType, size := answerSize cNode.size }
@@ -1221,7 +1226,7 @@ def addAnswer (cNode : ConsumerNode) : SynthM Unit := do
   if sizeAtRisk cNode.size (← read).maxResultSize then
     withoutHeartbeatsIO <| sizeRiskRef.modify (· + 1)
   if consumerSize cNode.size ≥ (← read).maxResultSize then
-    trace[Meta.synthInstance.answer] "{crossEmoji} {← instantiateMVars (← inferType cNode.mvar)}{Format.line}(size: {cNode.size} ≥ {(← read).maxResultSize})"
+    trace[Meta.synthInstance.answer] "{crossEmoji} {← instantiateMVars (← inferType cNode.mvar)}{Format.line}(size: {tracedSize cNode.size} ≥ {(← read).maxResultSize})"
   else
     withTraceNode `Meta.synthInstance.answer
       (fun _ => return m!"{← instantiateMVars (← inferType cNode.mvar)}") do
@@ -1437,7 +1442,7 @@ private def resumeCore : SynthShareM Unit := do
       withTraceNode `Meta.synthInstance.resume
         (fun _ => withMCtx cNode.mctx do
           return m!"propagating {← instantiateMVars answer.resultType} to subgoal {← instantiateMVars subgoal} of {← instantiateMVars goal}") do
-      trace[Meta.synthInstance.resume] "size: {cNode.size + answer.size}"
+      trace[Meta.synthInstance.resume] "size: {tracedSize cNode.size + tracedSize answer.size}"
       consumeCore { key := cNode.key, mvar := cNode.mvar, subgoals := rest, mctx, size := consumedSize cNode.size answer.size }
 
 /--
