@@ -3349,7 +3349,10 @@ class SpeedFeatures(unittest.TestCase):
         # when the output went away, by then perhaps another process's (B887). Here every request leaves a task
         # running, so its worker ends once it has answered (B154), FD_ROWS times under a limit of FD_LIMIT file
         # descriptors: before the fix, a spare could not fork a replacement after 24 of them, and the requests after
-        # ran in a worker that no longer ended.
+        # ran in a worker that no longer ended. And the pool kept one descriptor of each worker that ended, on
+        # /dev/null, since `detachHandle` kept a reference to its handle; and each spare, forked by the one before
+        # it, kept that one's two pipes, and those it had kept: after 26 the next could not open its fifos, and the
+        # pool waited for it for ever (B890).
         rows = [dict(id=f"t{i}", statement="True", target="a", cmd=(
             f"#eval show IO Unit from do\n  let _ ← IO.asTask (prio := .dedicated) (IO.sleep {2000 + i})\n  pure ()\n\n"
             "theorem a : True := trivial\n")) for i in range(FD_ROWS)]
@@ -3362,7 +3365,7 @@ class SpeedFeatures(unittest.TestCase):
             done = subprocess.run([LEAN, "-j2", "--turbo", "--imports", "Lean", "--mode", "pool", "--mt-workers",
                                    "--jobs", "1", "--spares", "1", "--scratch", scratch],
                                   input="".join(json.dumps(r) + "\n" for r in rows), text=True, capture_output=True,
-                                  timeout=600, preexec_fn=limit, env=dict(os.environ, LEAN_NUM_THREADS="2"))
+                                  timeout=240, preexec_fn=limit, env=dict(os.environ, LEAN_NUM_THREADS="2"))
         self.assertEqual(done.returncode, 0, done.stderr[-3000:] + done.stdout[-2000:])
         got = {r["id"]: r["ok"] for r in map(json.loads, done.stdout.splitlines())}
         self.assertEqual(got, {r["id"]: True for r in rows}, done.stderr[-3000:])

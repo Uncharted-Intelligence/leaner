@@ -105,11 +105,13 @@ report through `SIGXCPU` on their way out. `0` disarms. -/
 Calling the syscall rather than spawning `mkfifo(1)`: each spawn is a fork+exec
 of a process holding the whole warm environment, and the pool needs two FIFOs
 per worker. -/
-@[extern "lean_turbo_mkfifo"] opaque mkFifo : String → IO Unit
+@[extern "lean_turbo_mkfifo"] opaque mkFifo (path : @& String) : IO Unit
 
 /-- Point a handle inherited across `forkProcess` at `/dev/null`: the child then holds no end of the
-pipes the forking process reads and writes, whose closing the parent takes as its death. -/
-@[extern "lean_turbo_detach_handle"] opaque detachHandle : IO.FS.Handle → IO Unit
+pipes the forking process reads and writes, whose closing the parent takes as its death. The handle stays open
+until it is dropped, on `/dev/null`. Borrowed, as the C function takes it: declared owned, each call kept a
+reference, so a detached handle was never closed (B890). -/
+@[extern "lean_turbo_detach_handle"] opaque detachHandle (h : @& IO.FS.Handle) : IO Unit
 
 /-- From here on a process this one forks, to go on as one of the engine's or to run a program a candidate
 names, begins with no standard input and with its standard output on this process's standard error: it

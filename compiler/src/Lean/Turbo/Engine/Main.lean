@@ -922,9 +922,14 @@ def retiringReason? (resp : String) : Option String :=
 first reads `#spawn JSON`: having run no task yet, it forks the next spare as safely as the parent
 forked it, answers `spawned PID` and only then takes requests; the child becomes the worker on those fifos.
 Or it reads `#alive`, the pool's look at whether it still runs, and answers `alive` (B538).
-`#spawn` and `#alive` are read only before the first request: a line that comes after one is a request. -/
+`#spawn` and `#alive` are read only before the first request: a line that comes after one is a request.
+
+A worker never returns: it ends the process. The child of a `#spawn` returns its fifos and its CPU instead, and
+`runWorker` runs this loop again on them. Leaving its parent's loop drops the parent's handles, which closes them:
+run inside that loop, each spare kept its parent's two, and those its parent kept, so that a pool that replaced its
+workers long enough forked a spare that could not open its fifos, and waited for it for ever (B890). -/
 partial def workerLoop (cfg : Config) (warm : Command.State) (reqs : Array Req)
-    (reqPath resPath : String) (cpu : Option UInt32) : IO Unit := do
+    (reqPath resPath : String) (cpu : Option UInt32) : IO (Option (String × String × Option UInt32)) := do
   if cfg.singleThreaded then setSingleThreaded true
   if let some c := cpu then
     try pinCpu c catch e =>
@@ -975,7 +980,7 @@ partial def workerLoop (cfg : Config) (warm : Command.State) (reqs : Array Req)
         let .ok index := j.getObjValAs? Nat "index" | exitNow 1
         let cpu := (j.getObjValAs? Nat "cpu").toOption.map (·.toUInt32)
         Lean.Turbo.ParallelBlocks.helperSlotRef.set (Lean.Turbo.ParallelBlocks.workerSlot index)
-        workerLoop cfg warm reqs rp sp cpu
+        return some (rp, sp, cpu)
       hOut.putStr s!"spawned {if pid == 0xFFFFFFFF then 0 else pid}\n"
       hOut.flush
       continue
@@ -1040,6 +1045,18 @@ partial def workerLoop (cfg : Config) (warm : Command.State) (reqs : Array Req)
     freeDeferredKernelStates
     restoreKeptState
   unless cfg.orphansReaped do waitChildren
+  exitNow 0
+  return none
+
+/-- Runs `workerLoop` on the fifos `reqPath` and `resPath`, then, in the child of each `#spawn` that returns from it,
+on the child's own, and ends the process. -/
+def runWorker (cfg : Config) (warm : Command.State) (reqs : Array Req)
+    (reqPath resPath : String) (cpu : Option UInt32) : IO Unit := do
+  let mut fifos := (reqPath, resPath, cpu)
+  repeat
+    match ← workerLoop cfg warm reqs fifos.1 fifos.2.1 fifos.2.2 with
+    | some next => fifos := next
+    | none => break
   exitNow 0
 
 /--
@@ -1648,8 +1665,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
       let (rp, sp) := paths[i]!
       let cpu := if cpus.isEmpty then none else some cpus[i % cpus.size]!
       Lean.Turbo.ParallelBlocks.helperSlotRef.set (Lean.Turbo.ParallelBlocks.workerSlot i)
-      workerLoop cfg warm reqs rp sp cpu
-      exitNow 0
+      runWorker cfg warm reqs rp sp cpu
       return
     | none => pure ()
     -- Run by `leaner check`, the pool ends when `leaner` is gone, its workers with it. Killed, `leaner` left them
