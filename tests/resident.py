@@ -604,6 +604,24 @@ class BatchTests(unittest.TestCase):
         self.assertFalse(guarded["ok"], guarded)
         self.assertIn("fail_if_success", guarded["errors"][0], guarded)
 
+    def test_a_tactic_of_a_proof_checked_alone_drops_the_goals_it_solved(self):
+        # As `SpeedFeatures.test_a_tactic_drops_the_goals_it_solved_as_in_lean`, for `check-proof` (B939).
+        header = ('open Lean Elab Tactic in\nelab "expect_unpruned " t:tactic : tactic => do\n  evalTactic t\n'
+                  '  if (← getGoals).isEmpty then throwError "the solved goal was pruned"\n\n'
+                  'open Lean Elab Tactic in\nelab "close_all " t:tactic : tactic => do\n  evalTactic t\n'
+                  '  unless (← getGoals).isEmpty do throwError "close_all: {(← getGoals).length} goal(s) left"\n')
+        prepared = self.server.send(dict(id="p", op="prepare", target="proof", statement="∃ n : Nat, n = 2",
+                                         header=header))
+        self.assertEqual(prepared["status"], "prepared", prepared)
+        proof = "by\n  apply Exists.intro\n  {} (exact rfl)"
+        left = self.server.send(dict(id="c", op="check-proof", handle=prepared["handle"],
+                                     proof=proof.format("expect_unpruned")))
+        self.assertFalse(left["ok"], left)
+        self.assertIn("the solved goal was pruned", left["errors"][0], left)
+        closed = self.server.send(dict(id="c", op="check-proof", handle=prepared["handle"],
+                                       proof=proof.format("close_all")))
+        self.assertTrue(closed["ok"], closed)
+
     def test_a_proof_may_use_the_instance_variables_a_theorem_takes(self):
         # Lean gives a theorem the instance variables that depend only on variables it takes, also when its
         # statement does not mention them: the proof of `check-proof` may need one, as a candidate's may.

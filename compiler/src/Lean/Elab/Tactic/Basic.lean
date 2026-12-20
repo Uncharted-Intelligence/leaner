@@ -173,7 +173,14 @@ def mkInitialTacticInfo (stx : Syntax) : TacticM (TacticM Info) := do
   return mkTacticInfo mctxBefore goalsBefore stx
 
 @[inline] def withTacticInfoContext (stx : Syntax) (x : TacticM α) : TacticM α := do
-  withInfoContext x (← mkInitialTacticInfo stx)
+  let mkInfo ← mkInitialTacticInfo stx
+  -- Leaner: where the checker leaves out the info trees that `lean` has (`Turbo.infoTreesRef`), the tactic drops the
+  -- goals that it solved when it ends, also by an exception, as `mkInfo` drops them where `lean` records its info: code
+  -- that reads the goals after it, as a tactic of the text's own may, finds those that `lean` leaves (B939).
+  if !(← getInfoState).enabled && !(← Turbo.infoTreesRef.get) then
+    try x finally pruneSolvedGoals
+  else
+    withInfoContext x mkInfo
 
 /-!
 Important: we must define `evalTactic` before we define

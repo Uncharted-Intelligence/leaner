@@ -191,10 +191,11 @@ opaque swapKernelHeartbeats (n : USize) : BaseIO USize
 
 /-- Whether the text that the checker elaborates has info trees where `lean` has them: where it, or the trusted header
 it follows, names what reads them for a verdict (`Lean.Turbo.readsInfoTrees`), or where the linters run, which read
-them. Elsewhere the checker leaves them out from the start, for speed, where `lean` has them. Where this is set and code
-of the text turned them off, a theorem's proof has them still, as the task in which `lean` elaborates it, which starts
-with them whatever the commands before it did (`elabMutualDef`, B937). Set for the length of a text
-(`Lean.Turbo.runText`). -/
+them. Elsewhere the checker leaves them out from the start, for speed, where `lean` has them, and their bookkeeping is
+done without them where it decides a verdict: a tactic drops the goals it solved, as `lean`'s does where it records
+the tactic's info (`Elab.Tactic.withTacticInfoContext`, B939). Where this is set and code of the text turned them
+off, a theorem's proof has them still, as the task in which `lean` elaborates it, which starts with them whatever
+the commands before it did (`elabMutualDef`, B937). Set for the length of a text (`Lean.Turbo.runText`). -/
 builtin_initialize infoTreesRef : IO.Ref Bool ← IO.mkRef false
 
 /-- `x` with this thread's kernel heartbeat count started at 0, and put back after: where `lean` starts a task, for a

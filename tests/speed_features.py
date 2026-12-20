@@ -7432,6 +7432,45 @@ class SpeedFeatures(unittest.TestCase):
             self.assertFalse(verdicts[name]["ok"], verdicts[name])
             self.assertIn("fail_if_success", verdicts[name]["errors"][0], verdicts[name])
 
+    def test_a_tactic_drops_the_goals_it_solved_as_in_lean(self):
+        # A tactic drops the goals that it solved when it ends, where `lean` records it in the info trees, which the
+        # checker leaves out: without them, a goal that `exact rfl` solved by unification stayed in the list after it,
+        # and a tactic of the text's own that reads the list after running another (`evalTactic`) found it there, where
+        # `lean` does not. One that expects every goal closed was refused, one that expects a goal left accepted, in a
+        # candidate or a trusted header, under `--strict` too, by `check-proof` and by the tactic server (B939).
+        tactics = ('open Lean Elab Tactic in\nelab "expect_unpruned " t:tactic : tactic => do\n  evalTactic t\n'
+                   '  if (← getGoals).isEmpty then throwError "the solved goal was pruned"\n\n'
+                   'open Lean Elab Tactic in\nelab "close_all " t:tactic : tactic => do\n  evalTactic t\n'
+                   '  unless (← getGoals).isEmpty do throwError "close_all: {(← getGoals).length} goal(s) left"\n')
+        steps = "apply Exists.intro\n  {} (exact rfl)"
+        proof = "theorem proof : ∃ n : Nat, n = 2 := by\n  " + steps
+
+        def check(name, verdict, closes):
+            if closes:
+                self.assertTrue(verdict["ok"], (name, verdict))
+            else:
+                self.assertFalse(verdict["ok"], (name, verdict))
+                self.assertIn("the solved goal was pruned", str(verdict.get("errors") or verdict.get("error")), verdict)
+
+        rows = [dict(id=f"{where} {tactic}", target="proof", statement="∃ n : Nat, n = 2",
+                     **(dict(header=tactics, cmd=proof.format(tactic)) if where == "header"
+                        else dict(cmd=tactics + "\n" + proof.format(tactic))))
+                for where in ("inline", "header") for tactic in ("expect_unpruned", "close_all")]
+        for flags in ([], ["--strict"]):
+            with self.subTest(flags=flags):
+                # Under `--strict` a candidate may not declare a tactic; a trusted header may.
+                chosen = [row for row in rows if not flags or row["id"].startswith("header")]
+                verdicts = {v["id"]: v for v in batch(chosen, "--mode", "pool", "--jobs", "1", *flags)}
+                for row in chosen:
+                    check(row["id"], verdicts[row["id"]], row["id"].endswith("close_all"))
+        with Server("--mode", "tactic") as p:
+            root = p.call(op="init", decl="theorem proof : ∃ n : Nat, n = 2 := by", preamble=tactics)
+            for tactic in ("expect_unpruned", "close_all"):
+                step = p.call(op="apply", state=root["state"], tactic=steps.format(tactic).replace("\n  ", "\n"))
+                check(tactic, step, tactic == "close_all")
+                if tactic == "close_all":
+                    self.assertTrue(step.get("proved"), step)
+
 
 BUSY = ("theorem proof : True := by\n"
         "  run_tac do\n"

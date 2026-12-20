@@ -2,6 +2,7 @@
 Copyright (c) 2025 Amazon.com, Inc. or its affiliates. All Rights Reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 prelude
@@ -133,7 +134,13 @@ def mkInitialTacticInfo (stx : Syntax) : GrindTacticM (GrindTacticM Info) := do
   return mkTacticInfo mctxBefore goalsBefore stx
 
 @[inline] def withTacticInfoContext (stx : Syntax) (x : GrindTacticM α) : GrindTacticM α := do
-  withInfoContext x (← mkInitialTacticInfo stx)
+  let mkInfo ← mkInitialTacticInfo stx
+  -- Leaner: as `Lean.Elab.Tactic.withTacticInfoContext`, where the checker leaves out the info trees that `lean` has,
+  -- the tactic drops the goals that it solved, and those found inconsistent, when it ends, as `mkInfo` does (B939).
+  if !(← getInfoState).enabled && !(← Turbo.infoTreesRef.get) then
+    try x finally pruneSolvedGoals
+  else
+    withInfoContext x mkInfo
 
 structure EvalTacticFailure where
   exception : Exception
