@@ -443,6 +443,7 @@ must be replaced; then whether the worker is freeing what the kernel kept for a 
 reply says in a field of the worker protocol, removed here. -/
 private def dispatch (worker : Worker) (line : String) (id : Json) (timeoutMs graceMs : Nat) :
     IO (Json × Bool × Bool) := do
+  let start ← IO.monoMsNow
   -- Writing to a worker that exited after `serve` looked fails, the runtime ignoring SIGPIPE, and the error ended the
   -- resident checker (B420): the request is answered as one whose worker exits during its check, with
   -- `checked: false` and no `worker_pid`, as one for which no worker starts (`serve`): the worker had ended, and
@@ -463,7 +464,12 @@ private def dispatch (worker : Worker) (line : String) (id : Json) (timeoutMs gr
     return (withPid (resultJson id { errors := #["invalid worker response"] } "worker-protocol-error") worker.child.pid,
       true, false)
   | .error e =>
-    return (withPid (resultJson id { errors := #[e] } e) worker.child.pid, true, false)
+    -- A check whose worker was ended at its timeout is undecided, as one that its deadline stopped is: `timeout`
+    -- says so, where it said `false`, as for a refusal. The answer says how long the request took, where it said 0
+    -- (found by an audit of the docs).
+    let elapsedMs := (← IO.monoMsNow) - start
+    return (withPid (resultJson id { errors := #[e], timedOut := e == "timeout", elapsedMs } e) worker.child.pid,
+      true, false)
 
 /-- After a reply that said the worker frees what the kernel kept for a stopped check: whether the worker reported the
 free done within `boundMs`. The free takes about two thirds as long as the check took to fill what it frees, and the

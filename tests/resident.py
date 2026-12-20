@@ -781,6 +781,10 @@ class LimitsAndPolicyTests(unittest.TestCase):
         ))
         self.assertFalse(result["ok"], result)
         self.assertEqual(result["status"], "timeout", result)
+        # Undecided, as a check that its own deadline stopped: the field said `false`, as if the proof were refused, and
+        # the time said 0 (found by an audit of the docs).
+        self.assertIs(result["timeout"], True, result)
+        self.assertGreaterEqual(result["ms"], 500, result)
         recovered = server.send(request())
         self.assertTrue(recovered["ok"], recovered)
         self.assertNotEqual(result["worker_pid"], recovered["worker_pid"])
