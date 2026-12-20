@@ -206,8 +206,8 @@ private def nestedTacticKinds : List Name :=
 
 A tactic whose keyword ends in `?` searches for a proof or suggests one
 (`exact?`, `simp?`, `aesop?`, `rw??`, `try?`, `by?` and some forty more in
-Mathlib), and so does the term `exact?%`; `?` alone is the synthetic hole `?_`
-and stays allowed. A keyword
+Mathlib), and so does the term `exact?%`, and `∎`, which runs `try?` (B935);
+`?` alone is the synthetic hole `?_` and stays allowed. A keyword
 that starts with `#` and a letter is a query or a diagnostic (`#check`,
 `#find`, `#count_heartbeats` in tactic position); `#[` and `#v[` are array
 and vector literals. `tactic` is Aesop's rule builder, which runs the named
@@ -218,6 +218,8 @@ def atomRefusal? (val : String) : Option Refusal :=
   let v := val.trimAscii.toString
   if v.length > 1 && (v.endsWith "?" || v.endsWith "?!" || v.endsWith "?%") then
     some { rule := .search, construct := s!"`{v}`" }
+  else if v == "∎" then
+    some { rule := .search, construct := "`∎`, which runs `try?`" }
   else if (match v.toList with | '#' :: c :: _ => c.isAlpha | _ => false) && !v.endsWith "[" then
     some { rule := .search, construct := s!"`{v}`" }
   else if v == "tactic" then

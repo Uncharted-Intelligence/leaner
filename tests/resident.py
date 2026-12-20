@@ -903,6 +903,8 @@ class LimitsAndPolicyTests(unittest.TestCase):
                  "open N renaming c → d\n" + four.format("d"))
         refused = [("theorem t : True := exact?%", "True", "search"),
                    ("theorem t : True := by grind +suggestions", "True", "search"),
+                   # `∎` runs `try?`, in a tactic block and as a term (B935).
+                   ("theorem t : True := by ∎", "True", "search"), ("theorem t : True := ∎", "True", "search"),
                    (four.format("⟨false, true, true, false⟩"), "(2 : Nat) + 2 = 4", "option-value"),
                    (alias, "(2 : Nat) + 2 = 4", "option-value")]
         for cmd, statement, rule in refused:
