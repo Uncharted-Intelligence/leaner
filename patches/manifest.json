@@ -254,7 +254,8 @@
     "compiler/tests/elab/plainReductionHeartbeats.lean",
     "compiler/tests/elab/typeclassLimitEstimates.lean",
     "compiler/tests/elab/kernelReductionStack.lean",
-    "compiler/tests/elab/kernelReductionStack.lean.init.sh"
+    "compiler/tests/elab/kernelReductionStack.lean.init.sh",
+    "compiler/tests/elab/kernelShortPaths.lean"
   ],
   "groups": [
     {

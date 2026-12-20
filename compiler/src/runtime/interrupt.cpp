@@ -92,8 +92,8 @@ LEAN_EXPORT scope_max_rec_depth::scope_max_rec_depth(size_t max) :
     m_max(g_max_rec_depth, max), m_curr(g_rec_depth, 0) {}
 
 LEAN_EXPORT scope_rec_depth::scope_rec_depth() {
-    /* Leaner: the kernel also stops where a quarter of its stack is all that is left, so that it goes no deeper than
-       Lean's, whose frames are larger on some paths (`check_kernel_stack`, B874). */
+    /* Leaner: the kernel also stops where a quarter of its stack is all that is left, as its frames are smaller than
+       Lean's on some paths (`check_kernel_stack`). Paths that nest fewer levels than Lean's still go deeper. */
     check_kernel_stack("type checker");
     g_rec_depth++;
     if (g_max_rec_depth > 0 && g_rec_depth > g_max_rec_depth * g_kernel_rec_depth_factor) {

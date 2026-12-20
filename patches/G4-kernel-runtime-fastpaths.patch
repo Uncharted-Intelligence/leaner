@@ -4043,7 +4043,7 @@ index 4865565..cf1bd55 100644
  }
  #endif
 diff --git a/src/runtime/stackinfo.h b/src/runtime/stackinfo.h
-index 0181a53..a891899 100644
+index 0181a53..3a69bef 100644
 --- a/src/runtime/stackinfo.h
 +++ b/src/runtime/stackinfo.h
 @@ -3,6 +3,7 @@ Copyright (c) 2013 Microsoft Corporation. All rights reserved.
@@ -4068,8 +4068,8 @@ index 0181a53..a891899 100644
  LEAN_EXPORT void check_stack(char const * component_name);
 +/**
 +   \brief Leaner: as `check_stack`, but throw once a quarter of the stack that `check_stack` allows is all that is
-+   left. The kernel checks it where it nests (`scope_rec_depth`), so that it stops a deep recursion no later than
-+   Lean's kernel does (B874).
++   left. The kernel checks it where it nests (`scope_rec_depth`), so that where the stack limits a recursion, it stops
++   before Lean's kernel on the paths measured (B874).
 +*/
 +LEAN_EXPORT void check_kernel_stack(char const * component_name);
  #endif

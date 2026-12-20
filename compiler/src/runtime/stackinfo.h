@@ -32,8 +32,8 @@ LEAN_EXPORT size_t get_available_stack_size();
 LEAN_EXPORT void check_stack(char const * component_name);
 /**
    \brief Leaner: as `check_stack`, but throw once a quarter of the stack that `check_stack` allows is all that is
-   left. The kernel checks it where it nests (`scope_rec_depth`), so that it stops a deep recursion no later than
-   Lean's kernel does (B874).
+   left. The kernel checks it where it nests (`scope_rec_depth`), so that where the stack limits a recursion, it stops
+   before Lean's kernel on the paths measured (B874).
 */
 LEAN_EXPORT void check_kernel_stack(char const * component_name);
 #endif
