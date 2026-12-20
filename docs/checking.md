@@ -209,8 +209,8 @@ change what the process reports, for its own proof and for the ones after it.
 Check text you do not trust with `--strict` and in a sandbox
 ([What Leaner trusts](../README.md#what-leaner-trusts)). The pool does not run
 Lean's linters unless `--linters` is given, so their warnings, which `set_option
-warningAsError true` would make errors in `lean`, are neither reported nor errors.
-Whole files (`--files`) run them, as `lean` does, unless `--strict` is given.
+warningAsError true` would make errors in `lean`, are neither reported nor errors,
+and a `#guard_msgs` does not see them. Whole files (`--files`) run them, as `lean` does, unless `--strict` is given.
 
 Leaner elaborates a theorem's statement and proof together, as
 `lean -DElab.async=false` does. `lean`'s default elaborates the proof after the
