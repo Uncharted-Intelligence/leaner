@@ -244,6 +244,11 @@ exponent of 2^32 or more) can therefore pass in Leaner, as
 `theorem t : ignoreSnd 0 (2 ^ 2 ^ 40) = ignoreSnd 0 (2 ^ 2 ^ 40 + 1) := rfl` does
 for `def ignoreSnd (x _y : Nat) : Nat := x`. Every such judgment holds; no
 statement passes that Lean's kernel would reject on its merits.
+Leaner's kernel stops a recursion sooner than Lean's, though, once a quarter
+of its stack is left, and its elaborator runs out of stack sooner, so a
+proof that recurses nearly as deep as Lean's stack allows, under a raised
+`maxRecDepth`, can be refused where `lean` accepts it (**Deep recursion** in
+[building](building.md#how-lean-and-lake-differ-from-leans)).
 
 Elaboration's heartbeats count allocations, and the checker allocates less than
 `lean` for the same text, so near `maxHeartbeats` it can accept a proof that

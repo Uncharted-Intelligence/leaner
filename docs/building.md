@@ -208,19 +208,21 @@ checks again when they name another.
 
 ### How `lean` and `lake` differ from Lean's
 
-Leaner's `lean` accepts and rejects what Lean's does, except in three cases
+Leaner's `lean` accepts and rejects what Lean's does, except in four cases
 below: elaboration or a kernel check that runs out of heartbeats in Lean can
-finish in Leaner (**Heartbeats**), a check of output ordered by internal names can fail
-(**Internal names**), and a file can use or declare a name that Leaner adds
-(**Names**). Some of what it shows along the way differs too, and upstream's
-full test suite says so: on `v4.35.0`, every test in `compiler/tests`, Leaner's
-own among them, passes but six, which show these differences. On macOS two more
-can fail, for reasons outside Leaner's elaborator: `elab/async_systems_info` in
-a sandbox that denies its system queries ('permission denied', with stock
-`lean` too), and `tests/lake/tests/precompileLink`, which expects the linker's
-error to name `-lBogus`: Leaner's toolchain links with the system's linker
-there, which reports `library 'Bogus' not found`, where the LLVM linker in
-Lean's releases reports `library not found for -lBogus`.
+finish in Leaner (**Heartbeats**), a recursion nearly as deep as Lean's stack
+allows can stop sooner in Leaner (**Deep recursion**), a check of output ordered
+by internal names can fail (**Internal names**), and a file can use or declare a
+name that Leaner adds (**Names**). Some of what it shows along the way differs
+too, and upstream's full test suite says so: on `v4.35.0`, every test in
+`compiler/tests`, Leaner's own among them, passes but six, which show these
+differences. On macOS two more can fail, for reasons outside Leaner's
+elaborator: `elab/async_systems_info` in a sandbox that denies its system
+queries ('permission denied', with stock `lean` too), and
+`tests/lake/tests/precompileLink`, which expects the linker's error to name
+`-lBogus`: Leaner's toolchain links with the system's linker there, which
+reports `library 'Bogus' not found`, where the LLVM linker in Lean's releases
+reports `library not found for -lBogus`.
 
 - **Heartbeats.** `maxHeartbeats` counts allocations, and Leaner's unifier and
   `instantiateMVars` allocate less, interpreted code calls the arithmetic and
@@ -257,6 +259,17 @@ Lean's releases reports `library not found for -lBogus`.
   reduces an unfolded definition applied to arguments in place, among other
   shortcuts), so a declaration that Lean's kernel rejects with `(kernel)
   deterministic timeout` can pass Leaner's.
+- **Deep recursion.** Leaner's kernel takes less stack than Lean's on some
+  paths and more on others, so it stops a recursion once a quarter of its
+  stack is all that is left: with `maxRecDepth` raised so far that the stack,
+  not the depth, stops the kernel, a declaration that Lean's kernel checks can
+  be refused with `(kernel) deep recursion detected`
+  (`elab/kernelReductionStack`). On the chains of `Nat` operations measured,
+  Leaner's kernel stops at 39% to 85% of the depth Lean's reaches, never past
+  it. Leaner's elaborator takes more stack than Lean's, so elaboration that
+  recurses almost as deep as Lean's stack allows, under `maxRecDepth 0`, can
+  run out of stack in Leaner where it does not in Lean: on such a chain,
+  `whnf` at 64% to 73% of Lean's depth and `isDefEq` at 86% to 97%.
 - **Internal names.** Leaner's elaborator draws fewer fresh names, so the
   `_uniq.N` names in info trees and in the language server's completion data
   are numbered differently (`elab/info_trees`,
