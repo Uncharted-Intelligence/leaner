@@ -31,6 +31,7 @@ In `pool` mode results arrive as workers finish, which is not request order.
 from __future__ import annotations
 
 import json
+import signal
 import subprocess
 import threading
 import time
@@ -46,6 +47,9 @@ from .binary import LeanerEnv
 from .errors import LeanerError, LeanerProtocolError, LeanerTimeout, LeanerUsageError
 from .options import BatchOptions, json_line, make_scratch, remove_scratch
 from .results import CheckResult, TermResult
+
+# The engine exits with 128 + SIGXCPU itself at its CPU time limit (`runtime/turbo.c`), with no signal (B934).
+_SIGXCPU = getattr(signal, "SIGXCPU", 24)
 
 
 @dataclass(frozen=True, slots=True)
@@ -258,10 +262,15 @@ class BatchChecker:
             if isinstance(obj, dict):
                 rows.append(obj)
         code = proc.returncode
-        if not rows and (code < 0 or (code > 128 and self.env.wrapped())):
+        # Behind a launcher or `lake env`, a signal that ended the engine shows as an exit status above 128 (B927), but
+        # two such statuses are no signal's: the engine's own exit at its CPU time limit, 128 + SIGXCPU, which it makes
+        # as it makes it without a launcher, and a 255 of `ssh` that failed before the engine wrote its first `[leaner]`
+        # line, where its standard error was read here (B934).
+        failed = code == 255 and handle is None and "[leaner]" not in self.last_stderr
+        wrapped = code > 128 and code != 128 + _SIGXCPU and not failed and self.env.wrapped()
+        if not rows and (code < 0 or wrapped):
             # A signal ended it before its first verdict: the stream broke at its start, as it does when it ends
-            # with some verdicts written and others missing, which is a `LeanerProtocolError` too (B921). Behind a
-            # launcher or `lake env`, the signal shows as an exit status above 128 (B927).
+            # with some verdicts written and others missing, which is a `LeanerProtocolError` too (B921).
             ended = (f"signal {-code}" if code < 0 else f"signal {code - 128}" if code <= 128 + 64
                      else f"the process that ran it, which exited {code}")
             raise LeanerProtocolError(

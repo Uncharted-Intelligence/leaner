@@ -13,7 +13,8 @@ client actually depends on, and nothing about Lean:
   answers with an error and `"exit": 124` and then exits with that status, as the
   server's watchdog does for a step that does not stop, `SILENT_EXIT` exits with
   it without an answer, `GARBAGE` emits a line that is not JSON, and in a batch
-  `KILLED` ends the process with SIGKILL, as the out-of-memory killer would --
+  `KILLED` ends the process with SIGKILL, as the out-of-memory killer would, and
+  `CPULIMIT` exits with 128 + SIGXCPU, as the engine at its CPU time limit does --
   the ways the real thing goes wrong;
 * with `--stream` (pool mode) each verdict is written as its request is read,
   and the process stays up until stdin closes; a `cmd` containing `DIE` makes
@@ -183,6 +184,10 @@ def run_batch(stream: bool = False, kernel: bool = False) -> None:
             os.kill(os.getpid(), signal.SIGKILL)
         if "DIE" in cmd:
             raise SystemExit(3)
+        if "CPULIMIT" in cmd:
+            # As the engine ends itself at its CPU time limit: 128 + SIGXCPU, with no signal.
+            sys.stdout.flush()
+            os._exit(128 + signal.SIGXCPU)
         if stream and exhausted:
             print(json.dumps({"id": rid, "ok": False, "ms": 0, "checked": False,
                               "errors": ["not attempted (all workers exhausted)"]}), flush=True)

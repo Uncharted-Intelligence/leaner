@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import os
+import signal
 import sys
 import textwrap
 import threading
@@ -609,6 +610,21 @@ def test_a_batch_a_signal_ends_behind_a_launcher_is_a_broken_stream(fake: Path) 
     with pytest.raises(LeanerError, match="exited 3 with no results") as raised:
         run.check([("c", "DIE")])
     assert not isinstance(raised.value, LeanerProtocolError)
+
+
+def test_a_launcher_that_failed_or_an_engine_at_its_cpu_limit_is_no_broken_stream(fake: Path) -> None:
+    """Two exit statuses above 128 behind a launcher are no signal's: `ssh`'s 255 where it failed before the engine
+    started, and the engine's own exit at its CPU time limit, which without a launcher is no broken stream either. Both
+    were reported as one, which a client sends again, though it can only fail again (B934)."""
+    refused = ("/bin/sh", "-c", 'echo "ssh: connect to host h port 22: Connection refused" >&2; exit 255', "sh")
+    with pytest.raises(LeanerError, match="exited 255 with no results") as raised:
+        BatchChecker(binary=fake, launcher=refused, use_lake_env=False).check([("a", "theorem a : True := trivial")])
+    assert not isinstance(raised.value, LeanerProtocolError)
+    shell = ("/bin/sh", "-c", '"$@"; exit $?', "sh", sys.executable)
+    for run in (checker(fake), BatchChecker(binary=fake, launcher=shell, use_lake_env=False)):
+        with pytest.raises(LeanerError, match=f"exited {128 + signal.SIGXCPU} with no results") as raised:
+            run.check([("c", "CPULIMIT")])
+        assert not isinstance(raised.value, LeanerProtocolError)
 
 
 def test_empty_batch_is_not_a_subprocess(fake: Path) -> None:
