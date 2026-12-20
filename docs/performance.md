@@ -57,7 +57,12 @@ it held 1.5 GB at the 5,000th. Twelve workers given a batch of 84,506 proofs
 filled a 64 GB Mac until it stopped. A worker that has grown by more than its
 memory budget (`--worker-memory-mb`; by default half the machine's memory
 shared among its hardware threads, 1.8 GB on a 64 GB Mac with 18) now ends once
-it has answered, and a spare takes its place with its caches empty.
+it has answered, and a spare takes its place with its caches empty. What counts
+as growth differs by system: on macOS, a page that the worker shares with the
+pool counts once the worker has touched it, even only to read it; on Linux,
+every such page counts from the fork on, and the copy the worker makes when it
+writes one adds nothing. Over the 10,000 proofs with Mathlib at 12 jobs on the
+64 GB Mac, no worker reached its budget.
 
 ## Workers
 

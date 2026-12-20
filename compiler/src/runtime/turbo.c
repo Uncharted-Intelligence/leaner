@@ -1265,9 +1265,10 @@ LEAN_EXPORT uint8_t lean_turbo_deadline_passed(void) {
 
 /* The memory this process holds of its own, in bytes: its physical footprint on macOS (`phys_footprint`, which
    `footprint` and Activity Monitor report), its anonymous resident pages on Linux (`/proc/self/statm`'s resident less
-   shared), which include those it still shares with the process it was forked from; the `.olean` pages that every
-   worker maps count in neither. 0 where it cannot be read. A pool worker compares what it has added since it began with
-   its memory budget after each request (`--worker-memory-mb`, B804). */
+   shared); the `.olean` pages that every worker maps count in neither. 0 where it cannot be read. A pool worker compares
+   what it has added since it began with its memory budget after each request (`--worker-memory-mb`, B804). Of the pages
+   it shares with the process it was forked from, macOS counts one once the worker has touched it, even only to read it;
+   Linux counts them all from the fork on, so that the copy the worker makes when it writes one adds nothing (B896). */
 LEAN_EXPORT uint64_t lean_turbo_private_bytes(void) {
 #if defined(__APPLE__)
     task_vm_info_data_t info;

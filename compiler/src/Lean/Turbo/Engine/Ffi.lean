@@ -223,9 +223,10 @@ single-threaded one. -/
 @[extern "lean_turbo_loop_busy"] opaque loopBusy : BaseIO Bool
 
 /-- The memory this process holds of its own, in bytes: its physical footprint on macOS, its anonymous resident pages
-on Linux, which include those it still shares with the process it was forked from; the `.olean` pages that every
-worker maps count in neither. 0 where it cannot be read. A pool worker compares what it has added since it began
-with its memory budget after each request (`--worker-memory-mb`, B804). -/
+on Linux; the `.olean` pages that every worker maps count in neither. 0 where it cannot be read. A pool worker compares
+what it has added since it began with its memory budget after each request (`--worker-memory-mb`, B804). Of the pages
+it shares with the process it was forked from, macOS counts one once the worker has touched it, even only to read it;
+Linux counts them all from the fork on, so that the copy the worker makes when it writes one adds nothing (B896). -/
 @[extern "lean_turbo_private_bytes"] opaque privateBytes : BaseIO UInt64
 
 /-- The machine's physical memory in bytes; 0 where it cannot be read. -/
