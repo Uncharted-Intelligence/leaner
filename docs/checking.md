@@ -307,12 +307,15 @@ The engine writes exactly one verdict per request, also when a candidate
 crashes or hangs the worker that checks it: that request fails, and a spare takes
 the worker's place while any is left (`--mode inline`, which has no workers, is
 the exception; see below). Its exit status says whether the
-service ran to the end of its input, not whether the proofs passed. A request
+service ran to the end of its input, not whether the proofs passed: an input
+whose read fails, as one left non-blocking with no line ready, ends a streaming
+pool with the requests it read answered, the error on stderr and status 1. A request
 that no worker checked, because the spares were used up and no worker was left
 to take it ([the pool](#the-pool)), is
 answered by the engine itself with `ok: false`, the reason, and `checked: false`,
-which no other verdict has: such an answer says nothing of the proof, which you
-can send again. `leaner check` counts it as not checked.
+which no other verdict has (a race's says so when no worker checked any of its
+alternatives): such an answer says nothing of the proof, which you can send
+again. `leaner check` counts it as not checked.
 
 ## The strict policy
 
@@ -431,7 +434,15 @@ are used up, a worker that dies is not replaced, and the requests it held behind
 the one it died on go to the other workers. When no worker is left, the pool
 answers what is left itself and exits with status 1: those requests with
 `worker died and no spare was available`, the rest with `not attempted (all
-workers exhausted)`. Both answers say `checked: false` ([Verdicts](#verdicts)). For a long stream of untrusted
+workers exhausted)`. Both answers say `checked: false` ([Verdicts](#verdicts)), and
+so does that of a race whose alternatives no worker checked. A streaming pool
+answers every line it reads so (a repeat of a request already checked gets its
+verdict, and a line it cannot read is refused), for as long as lines come:
+until its input ends or, while its input stays open, until it has waited 0.1
+seconds for a line, counted from its last worker's end at the earliest. It then
+ends, saying on stderr that its input was still open, and lines sent after that
+get no answer. The Python package's `ResidentChecker` starts another pool for
+its next call once one answers `checked: false` or ends. For a long stream of untrusted
 candidates, give a generous `--spares`, and prefer `deadline_ms`, which stops a
 check without losing its worker, to `--timeout`. A request whose
 worker died is answered with an error, not retried. Requests of one statement

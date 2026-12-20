@@ -380,9 +380,12 @@ class ResidentChecker:
     and this object correlates them by id. Mathlib is imported once, when the
     first batch is checked (or on `start()`).
 
-    Not thread-safe: one `check` at a time. If the engine exits -- every worker
-    lost, or killed from outside -- the call in progress raises `LeanerError`
-    and the next call starts a fresh process.
+    Not thread-safe: one `check` at a time. Once every worker is lost, the engine
+    answers each request it reads with `checked: false` (`CheckResult.checked`)
+    and ends once it has waited 0.1 s for one; the next call starts a fresh
+    process. If the engine ends while a call waits for its verdicts -- every
+    worker lost, or killed from outside -- the call raises `LeanerError`, and the
+    next call starts a fresh process.
 
     `stderr_path` is worth setting: the engine's own diagnostics (which worker
     died, why) go there. Without it they are discarded, because a pipe nobody
@@ -439,6 +442,9 @@ class ResidentChecker:
         #: know them yet, so their cancels are sent right after the batch. Both under `_write_lock`.
         self._announced: set[str] = set()
         self._cancel_after_write: set[str] = set()
+        #: Set once the engine answered a request that no worker checked (`checked: false`): it has no worker left
+        #: and answers every request so until it ends, so the next batch starts another engine (B898).
+        self._exhausted = False
         #: Batches checked and verdicts returned by this object, for monitoring.
         self.batches = 0
         self.verdicts = 0
@@ -489,6 +495,7 @@ class ResidentChecker:
         long check waited 30 s, then killed the engine, and the check blamed it (B666). Their verdicts, cancelled,
         still reach the batch."""
         proc, self._proc = self._proc, None
+        self._exhausted = False
         if self._finalizer is not None:
             self._finalizer.detach()
             self._finalizer = None
@@ -563,6 +570,8 @@ class ResidentChecker:
                 obj = json.loads(line)
             except json.JSONDecodeError:
                 continue
+            if isinstance(obj, dict) and obj.get("checked") is False:
+                self._exhausted = True
             if isinstance(obj, dict) and str(obj.get("id")) in batch.pending:
                 batch.pending.discard(str(obj.get("id")))
                 batch.early.append(obj)
@@ -587,6 +596,9 @@ class ResidentChecker:
 
     def _send_and_read(self, lines: list[str], ids: list[str]) -> Iterator[dict[str, Any]]:
         self._drain()
+        if self._exhausted:
+            # No worker is left in it: it would answer this batch `checked: false` too.
+            self.close()
         self.start()
         proc = self._proc
         assert proc is not None and proc.stdin is not None and proc.stdout is not None
@@ -630,6 +642,8 @@ class ResidentChecker:
                 raise LeanerError(f"Leaner emitted a non-JSON line: {line[:200]}") from exc
             if not isinstance(obj, dict):
                 continue
+            if obj.get("checked") is False:
+                self._exhausted = True
             rid = str(obj.get("id"))
             if rid not in pending:
                 if rid.startswith("parse-error-") and obj.get("ok") is False:

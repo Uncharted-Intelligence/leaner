@@ -131,6 +131,8 @@ def run_batch(stream: bool = False, kernel: bool = False) -> None:
     time.sleep(float(os.environ.get("FAKE_LEANER_STARTUP_S", "0")))
     out = []
     held: dict[str, dict[str, object]] = {}
+    # As a streaming pool whose last worker is gone: every request from then on is answered `checked: false`.
+    exhausted = False
     n = -1
     for line in sys.stdin:
         line = line.strip()
@@ -174,6 +176,16 @@ def run_batch(stream: bool = False, kernel: bool = False) -> None:
             continue
         if stream and "DIE" in cmd:
             raise SystemExit(3)
+        if stream and exhausted:
+            print(json.dumps({"id": rid, "ok": False, "ms": 0, "checked": False,
+                              "errors": ["not attempted (all workers exhausted)"]}), flush=True)
+            continue
+        if stream and "EXHAUST" in cmd:
+            # As a request that ends the last worker: answered so, and the pool has no worker left.
+            exhausted = True
+            print(json.dumps({"id": rid, "ok": False, "ms": 0, "errors": ["worker died (crash, timeout, or memory limit)"]}),
+                  flush=True)
+            continue
         ok = "BOOM" not in cmd and cmd.strip() != ""
         row = {
             "id": rid, "ok": ok, "ms": 1, "used_sorry": False,

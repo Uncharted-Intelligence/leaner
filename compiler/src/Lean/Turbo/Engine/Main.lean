@@ -462,6 +462,9 @@ structure RaceGroup where
   /-- An alternative was undecided: stopped by its deadline or a cancellation, or answered by the pool rather than
   checked. When none passes, the race is then undecided too, a timeout, not a conclusive failure (B289). -/
   undecided : Bool := false
+  /-- An alternative was answered other than as one that no worker took. When none was, the race's answer says
+  `checked: false`, as that of a request no worker took does (B898). -/
+  checked : Bool := false
   deriving Inhabited
 
 /-- What a race keeps once its verdict is given or it is cancelled: the verdicts of the alternatives still being
@@ -739,6 +742,19 @@ def failJson (id reason : String) (canceled := false) (unchecked := false) : Str
     ("declared_axiom", .bool false), ("canceled", .bool canceled), ("timeout", .bool false),
     ("t_setup", .num 0), ("t_elab", .num 0), ("t_decls", .num 0), ("t_axioms", .num 0)
   ] ++ (if unchecked then [("checked", .bool false)] else []))).compress
+
+/-- A race's answer when none of its `n` alternatives passed and none passed with `sorry`: `failures` says why each
+failed, `undecided`, which an alternative that was stopped or not checked makes, is its `timeout`, and `unchecked`
+says that no worker checked any. -/
+def raceFailedLine (id : String) (n : Nat) (failures : Array String) (undecided : Bool) (unchecked := false) :
+    String :=
+  (Json.mkObj ([("id", .str id), ("ok", .bool false), ("ms", .num 0),
+    ("alternative", .null), ("alternatives", .num n), ("used_sorry", .bool false),
+    ("errors", .arr (failures.map .str)), ("warnings", .arr #[]), ("decls", .arr #[]),
+    ("axioms", .arr #[]), ("bad_axioms", .arr #[]), ("declared_axiom", .bool false),
+    ("canceled", .bool false), ("timeout", .bool undecided),
+    ("t_setup", .num 0), ("t_elab", .num 0), ("t_decls", .num 0), ("t_axioms", .num 0)]
+    ++ (if unchecked then [("checked", .bool false)] else []))).compress
 
 /-- The id an answer from a worker carries: every answer outside kernel mode is a JSON object with its request's. -/
 def answerId (text : String) : Option String :=
@@ -1502,6 +1518,9 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
   let reqs := (← reqsRef.get).toArray
   -- The clock starts before the prebuild, so the reported time includes it.
   let tStart ← IO.monoMsNow
+  -- Lines a streaming pool's reader answered itself once no worker was left (B898), each race counted by its
+  -- alternatives as `reqsRef` counts them: they are checks of the run, as those swept are.
+  let lateChecks ← IO.mkRef 0
   -- Before any fork: see `prebuildSearchIndexes`. Only the modes that fork
   -- gain from it, and only when something will search; then always, pinned or
   -- not. A worker builds an index alone, single-threaded (4 to 5 s on the Mac,
@@ -1859,6 +1878,23 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     let streamHits ← IO.mkRef 0
     -- Whether a stream's input has ended: a pool whose lanes end before it has no worker left.
     let inputEnded ← IO.mkRef false
+    -- The error its reader stopped at, if any: its input then ended without its end being read.
+    let readFailed ← IO.mkRef (none : Option String)
+    -- A pool whose last worker is gone answers every line its reader takes until its input ends, or until the reader
+    -- has waited `quietMs` for a line (B898). The reader handles each line under `readLock`, so that the pool's look at
+    -- its requests comes before or after a line, never inside one: a request half registered, a race whose
+    -- alternatives are not yet its own, a repeat answered from the stream's verdicts but not yet marked answered.
+    -- Once `closing` is set (the lanes ended), the reader answers what it takes itself, through `say`; once
+    -- `readStopped` is set (the pool ends with its input open), it takes nothing more. `readerBusy`: whether the reader
+    -- holds a line it took; `lastDoneAt`: when it last finished one, or when `closing` was set if that is later
+    -- (`IO.monoMsNow`).
+    let readLock ← Lean.Turbo.Engine.Mutex.new ()
+    let closing ← IO.mkRef false
+    let readStopped ← IO.mkRef false
+    let readerBusy ← IO.mkRef false
+    let lastDoneAt ← IO.mkRef 0
+    -- Requests the reader answered itself as not attempted once the lanes had ended, a race by its alternatives.
+    let lateFailed ← IO.mkRef 0
     let streamKey : Req → StreamKey := fun r =>
       (r.cmd, r.header.getD "", r.statement.getD "", r.target.getD "", r.file, r.unreadable, r.deadlineMs)
     -- A queue per lane: a request goes to the lane its header and statement hash to, so one
@@ -1945,18 +1981,9 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
       let stdin ← IO.getStdin
       let seenUnknown ← IO.mkRef ({} : Std.HashSet String)
       let lineNo ← IO.mkRef 0
-      -- `.dedicated`: it spends its life blocked on stdin.
-      let _ ← IO.asTask (prio := Task.Priority.dedicated) do
-        repeat
-          let line ← stdin.getLine
-          if line.isEmpty then break
-          let t := line.trimAscii.toString
-          if t.isEmpty then continue
-          -- What names a line without an `id` (`req-N`, `parse-error-N`, `race-N`): its position among the lines,
-          -- as in a batch, where races and cancels count as one line each.
-          let n ← lineNo.modifyGet fun i => (i, i + 1)
-          let json? := (parseJson t).toOption
-          let op? := json?.bind fun j => (j.getObjValAs? String "op").toOption
+      -- One line's handling, under `readLock`. `n`: what names a line without an `id` (`req-N`, `parse-error-N`,
+      -- `race-N`), its position among the lines, as in a batch, where races and cancels count as one line each.
+      let handle : String → Nat → Option Json → Option String → IO Unit := fun t n json? op? => do
           if op? == some "cancel" then
             let id := (json?.bind fun j => (j.getObjValAs? String "id").toOption).getD ""
             match (← raceIds.get).find? id with
@@ -1973,7 +2000,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
                 for m in members do cancelRequest m
             | none =>
               if let some k := (← idIndex.get).find? id then cancelRequest k
-            continue
+            return
           if op? == some "race" then
             let j := json?.get!
             -- An `id` that is no string is refused as a plain request's is (`requestId`), under its own text, rather
@@ -1981,28 +2008,37 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
             if let .ok other := j.getObjVal? "id" then
               unless (other matches .str _ | .null) do
                 say (failJson other.compress "`id` must be a string")
-                continue
+                return
             let id := (j.getObjValAs? String "id").toOption.getD s!"race-{n}"
             -- Kernel mode's lines are terms, and a race's alternatives are proof texts.
             if cfg.mode == .kernel then
               say ({ id, ok := false, error := some "`race` takes proof texts: in kernel mode, send each term as a line of its own" : TermResult }).toJson.compress
-              continue
+              return
             let alts? := (j.getObjValAs? (Array String) "alternatives").toOption
             if alts?.isNone && (j.getObjVal? "alternatives").toOption.isSome then
               say (failJson id "`alternatives` must be a list of strings")
-              continue
+              return
             let alts := alts?.getD #[]
             if alts.isEmpty then
               say (failJson id "race without alternatives")
-              continue
+              return
             if let some why := textFieldError? j ["header", "statement", "target"] then
               say (failJson id why)
-              continue
+              return
             let header := (j.getObjValAs? String "header").toOption
             let statement := (j.getObjValAs? String "statement").toOption
             let target := (j.getObjValAs? String "target").toOption
             let .ok deadlineMs := budgetField? j "deadline_ms"
-              | say (failJson id "`deadline_ms` must be a natural number"); continue
+              | say (failJson id "`deadline_ms` must be a natural number"); return
+            if ← closing.get then
+              -- No worker is left: answered as the race whose alternatives no worker took is (`emitRace`, B898), and
+              -- counted by its alternatives, as a race the pool swept is.
+              lateFailed.modify (· + alts.size)
+              lateChecks.modify (· + alts.size)
+              say (raceFailedLine id alts.size
+                ((Array.range alts.size).map (s!"alternative {·}: not attempted (all workers exhausted)")) true
+                (unchecked := true))
+              return
             let mut members := #[]
             for i in [0:alts.size] do
               let member : Req := { id := s!"{id}#{i}", cmd := alts[i]!, header, statement, target, deadlineMs }
@@ -2022,10 +2058,28 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
             for k in members do
               feed k ((g + i) % homes)
               i := i + 1
-            continue
-          if cfg.mode != .kernel then
-            warnUnknownFields t seenUnknown cfg.files
-            if let some op := op? then warnUnknownOp op seenUnknown
+            return
+          if ← closing.get then
+            -- No worker is left: a line that cannot be read is refused as a worker refuses it, a repeat of an
+            -- answered request has its verdict, as before, and anything else is answered as a request no worker
+            -- took (B898).
+            let r := parseReq t n
+            lateChecks.modify (· + 1)
+            if let some why := r.unreadable then
+              say (if cfg.mode == .kernel then kernelVerdict r "" else failJson r.id why)
+              return
+            let known? ← if cfg.mode != .pool || cfg.exports then pure none else
+              streamState.atomically (do return (← get).answered.find? (streamKey r)
+                : Lean.Turbo.Engine.AtomicT StreamState IO (Option String))
+            match known? with
+            | some text =>
+              streamHits.modify (· + 1)
+              say (withId text r.id)
+            | none =>
+              lateFailed.modify (· + 1)
+              let text := failJson r.id "not attempted (all workers exhausted)" (unchecked := true)
+              say (if cfg.mode == .kernel then kernelVerdict r text else text)
+            return
           let k ← reqsRef.modifyGet fun a => (a.size, a.push (parseReq t n))
           let r := (← reqsRef.get).get! k
           idIndex.modify (·.insert r.id k)
@@ -2058,8 +2112,47 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
           -- is then checked itself (B299).
           | some none => pure ()
           | none => feed k (homeOf r)
-        inputEnded.set true
-        try tickets.close catch _ => pure ()
+      -- `.dedicated`: it spends its life blocked on stdin.
+      let _ ← IO.asTask (prio := Task.Priority.dedicated) do
+        -- However the reading ends, an error included, the input counts as ended: the lanes and the pool's end wait
+        -- for that (rev-m80 A4).
+        try
+          repeat
+            let line ← stdin.getLine
+            if line.isEmpty then break
+            -- Busy from the moment a line is in hand, so that the pool does not end while it is handled; the pool can
+            -- still end between the line's arrival and this mark, which bounds its wait for a line (B898).
+            readerBusy.set true
+            let t := line.trimAscii.toString
+            if t.isEmpty then
+              readerBusy.set false
+              continue
+            let n ← lineNo.modifyGet fun i => (i, i + 1)
+            let json? := (parseJson t).toOption
+            let op? := json?.bind fun j => (j.getObjValAs? String "op").toOption
+            -- Written outside the lock: a client that is slow to read standard error holds only the reader. A
+            -- standard error that cannot be written to stops nothing.
+            if cfg.mode != .kernel && op? != some "cancel" && op? != some "race" then
+              try
+                warnUnknownFields t seenUnknown cfg.files
+                if let some op := op? then warnUnknownOp op seenUnknown
+              catch _ => pure ()
+            let stopped ← readLock.atomically (do
+              if ← readStopped.get then return true
+              handle t n json? op?
+              return false : Lean.Turbo.Engine.AtomicT Unit IO Bool)
+            lastDoneAt.set (← IO.monoMsNow)
+            readerBusy.set false
+            if stopped then break
+        catch e =>
+          -- An input whose read fails, as a non-blocking one with no line ready does, has not ended: the pool says so
+          -- at its end, and exits 1 (found by a review of the fixes).
+          readFailed.set (some (toString e))
+        finally
+          readerBusy.set false
+          -- Under the lock, so that the pool's decision that its input stayed open is not overtaken by its end.
+          readLock.atomically (inputEnded.set true : Lean.Turbo.Engine.AtomicT Unit IO Unit)
+          try tickets.close catch _ => pure ()
     else
       for k in plan.order do
         feed k (match plan.homesOf with | some hs => hs[k]! | none => homeOf reqs[k]!)
@@ -2276,7 +2369,11 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
         if passed then
           settle
           return (some line, grp.members.filter (· != k))
+        -- An alternative the pool answered because no worker was left to take it says `checked: false`; one whose
+        -- worker died during its check does not, as a request's does not: the alternative may have ended it.
         let grp := { grp with pending := grp.pending - 1,
+                              checked := grp.checked ||
+                                (verdict?.bind fun j => (j.getObjValAs? Bool "checked").toOption) != some false,
                               undecided := grp.undecided || flag "timeout" || flag "canceled" || !conclusive }
         let grp := if ok then
             if grp.fallback.any (·.1 < pos) then grp else { grp with fallback := some (pos, line) }
@@ -2294,13 +2391,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
             | .ok j => (j.setObjVal! "timeout" (.bool true)).compress
             | .error _ => line
           return (some line, #[])
-        let line := (Json.mkObj [("id", .str grp.id), ("ok", .bool false), ("ms", .num 0),
-          ("alternative", .null), ("alternatives", .num grp.members.size), ("used_sorry", .bool false),
-          ("errors", .arr (grp.failures.map .str)), ("warnings", .arr #[]), ("decls", .arr #[]),
-          ("axioms", .arr #[]), ("bad_axioms", .arr #[]), ("declared_axiom", .bool false),
-          ("canceled", .bool false), ("timeout", .bool grp.undecided),
-          ("t_setup", .num 0), ("t_elab", .num 0), ("t_decls", .num 0), ("t_axioms", .num 0)]).compress
-        return (some line, #[]) : Lean.Turbo.Engine.AtomicT (PersistentArray RaceGroup) IO (Option String × Array Nat))
+        return (some (raceFailedLine grp.id grp.members.size grp.failures grp.undecided (unchecked := !grp.checked)), #[]) : Lean.Turbo.Engine.AtomicT (PersistentArray RaceGroup) IO (Option String × Array Nat))
       emitLine k text false conclusive
       if let some line := line? then printLine line
       for m in losers do cancelRequest m
@@ -2696,9 +2787,6 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
       match ← IO.wait t with
       | .ok _ => pure ()
       | .error e => note s!"[leaner] dispatch task failed: {e}"
-    -- The reader ended before the lanes did: what it said is written before the pool goes on.
-    said.close
-    discard <| IO.wait sayer
 
     if cfg.fixedWindow?.isNone then
       let (p, s) ← claimStats.atomically (get : Lean.Turbo.Engine.AtomicT (Nat × Nat) IO (Nat × Nat))
@@ -2706,38 +2794,70 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
 
     if dedupe && firstOf.size < reqs.size then
       IO.eprintln s!"[leaner] {reqs.size - firstOf.size} duplicate requests share the verdicts of {dupsOf.size} representatives"
-    if (← streamHits.get) > 0 then
-      IO.eprintln s!"[leaner] {← streamHits.get} streamed requests repeated an answered one and got its verdict"
-
     -- Guarantee one result per request even if every worker died. Through `emit`: a race whose alternatives
     -- were never attempted is answered under its own id, and a repeat waiting on such a request with it.
-    let reqs := (← reqsRef.get).toArray
+    -- A streaming pool's lanes end once its last worker is gone, while its reader may still be taking lines: a batch
+    -- the client sent, or the end of its input. The pool looks at its requests once more, under `readLock`, and from
+    -- that look on the reader answers each line it takes itself (`closing`), until the input ends or the reader has
+    -- waited `quietMs` for a line with nothing in hand (B898). While lines keep coming the pool answers them, a batch
+    -- however long; the Python client starts another pool once one answers that no worker checked a request.
+    let quietMs := 100
     let noSpare ← noSpareRef.atomically get
     let mut dropped := 0
+    -- The wait for a line counts from here at the earliest: a client whose last request ended the last worker gets
+    -- its answer and has `quietMs` to send the next, which is answered `checked: false` (rev-m80 A1).
+    let reqs ← readLock.atomically (do
+      closing.set true
+      lastDoneAt.set (← IO.monoMsNow)
+      reqsRef.get : Lean.Turbo.Engine.AtomicT Unit IO (PersistentArray Req))
     for k in [0:reqs.size] do
       let done ← doneRef.atomically get
       unless done.contains k do
         dropped := dropped + 1
         let why := if noSpare.contains k then "worker died and no spare was available"
           else "not attempted (all workers exhausted)"
-        emit k (failJson reqs[k]!.id why (unchecked := true)) false
+        emit k (failJson (reqs.get! k).id why (unchecked := true)) false
+    let mut inputOpen := false
+    if streaming then
+      repeat
+        if ← inputEnded.get then break
+        if !(← readerBusy.get) && (← IO.monoMsNow) - (← lastDoneAt.get) ≥ quietMs then
+          -- The reader waits for a line: the pool ends here, unless the reader took one, handled one or reached the end
+          -- meanwhile (rev-m80 A2).
+          let ends ← readLock.atomically (do
+            if (← inputEnded.get) || (← readerBusy.get) then return false
+            if (← IO.monoMsNow) - (← lastDoneAt.get) < quietMs then return false
+            readStopped.set true
+            return true : Lean.Turbo.Engine.AtomicT Unit IO Bool)
+          if ends then
+            inputOpen := true
+            break
+        IO.sleep 5
+    -- What the reader said is written before the pool goes on: all of it.
+    said.close
+    discard <| IO.wait sayer
+    if (← streamHits.get) > 0 then
+      IO.eprintln s!"[leaner] {← streamHits.get} streamed requests repeated an answered one and got its verdict"
+    dropped := dropped + (← lateFailed.get)
     if dropped > 0 then
       IO.eprintln s!"[leaner] WARNING: {dropped} requests never attempted"
-    let inputOpen := streaming && !(← inputEnded.get)
     if inputOpen then
       IO.eprintln "[leaner] every worker is gone and no spare is left: the pool ends with its input still open"
+    let readError ← readFailed.get
+    if let some e := readError then
+      IO.eprintln s!"[leaner] reading the input stopped at an error: {e}"
     -- Either way the pool did not check what it was given, and its exit status says so: a batch too, whose
     -- other answers are all there.
-    if dropped > 0 || inputOpen then
+    if dropped > 0 || inputOpen || readError.isSome then
       exhaustedRef.set true
     for (_, (hw, _)) in (← hsRef.get) do
       try hw.flush catch _ => pure ()
 
   let tEnd ← IO.monoMsNow
   let elapsed := tEnd - tStart
-  let reqs := (← reqsRef.get).toArray
-  let rate := if elapsed == 0 then 0 else (reqs.size * 1000) / elapsed
-  IO.eprintln s!"[leaner] {reqs.size} checks in {elapsed} ms = {rate} checks/s (import excluded)"
+  let checks := (← reqsRef.get).size + (← lateChecks.get)
+  let rate := if elapsed == 0 then 0 else (checks * 1000) / elapsed
+  IO.eprintln s!"[leaner] {checks} checks in {elapsed} ms = {rate} checks/s (import excluded)"
 
 /-- A directory of this process's own inside `parent`, made by `mkdir`, which fails where the name is taken, so no two
 processes get the same one, whatever directory they were given (B545). -/

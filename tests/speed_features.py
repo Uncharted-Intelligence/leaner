@@ -6175,6 +6175,233 @@ class SpeedFeatures(unittest.TestCase):
                 self.assertIn("worker died", got["errors"][0], got)
             self.assertEqual(server.proc.wait(timeout=20), 1)
 
+    def test_a_streaming_pool_answers_every_line_it_read_once_its_last_worker_is_gone(self):
+        # Such a pool answers the requests it holds, while its reader goes on reading. It looked at its requests once
+        # and then at whether its input had ended: the lines it read and the end of the input it reached while those
+        # answers waited on the client got no answer, and the pool said nothing of them (B898). Here the client sends a
+        # thousand requests, the second of which ends the only worker (the first gives the reader the time to take them
+        # all), reads nothing until it has sent five more and closed its input, and then reads.
+        def row(i, cmd=None):
+            return dict(id=f"r{i}", statement=f"({i} : Nat) = {i}", target=f"p{i}",
+                        cmd=(cmd or "") + f"theorem p{i} : ({i} : Nat) = {i} := rfl")
+        rows = [row(0, "#eval (IO.sleep 500 : IO Unit)\n\n"), row(1, "#eval (IO.Process.exit 1 : IO Unit)\n\n")]
+        rows += [row(i) for i in range(2, 1000)]
+        more = [row(i) for i in range(1000, 1005)]
+        with tempfile.TemporaryDirectory(prefix="leaner-speed-") as scratch:
+            p = subprocess.Popen([LEAN, "-j2", "--turbo", "--imports", "Init", "--mode", "pool", "--stream", "--jobs", "1",
+                                  "--spares", "0", "--window", "1", "--scratch", scratch], stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                 env=dict(os.environ, LEAN_NUM_THREADS="2"))
+            err, gone = [], threading.Event()
+            def read_err():
+                for line in p.stderr:
+                    err.append(line)
+                    if "died with no spare left" in line:
+                        gone.set()
+            threading.Thread(target=read_err, daemon=True).start()
+            def write(rows):
+                p.stdin.write("".join(json.dumps(r) + "\n" for r in rows))
+                p.stdin.flush()
+            writer = threading.Thread(target=write, args=(rows,), daemon=True)
+            writer.start()
+            try:
+                self.assertTrue(gone.wait(60), "".join(err))
+                # The pool answers what it holds, and those answers fill the pipe the client does not read.
+                time.sleep(1)
+                writer.join(30)
+                write(more)
+                p.stdin.close()
+                time.sleep(1)
+                out = p.stdout.read()
+                self.assertEqual(p.wait(timeout=60), 1, "".join(err))
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+            got = [json.loads(line) for line in out.splitlines()]
+            self.assertEqual(sorted(r["id"] for r in got), sorted(r["id"] for r in rows + more), "".join(err))
+            for r in got:
+                if r["id"] == "r0":
+                    self.assertTrue(r["ok"], r)
+                else:
+                    self.assertFalse(r["ok"], r)
+                    self.assertTrue(r.get("checked") is False or "worker died" in r["errors"][0], r)
+            self.assertNotIn("ends with its input still open", "".join(err))
+
+    def test_a_streaming_pool_answers_a_whole_batch_once_its_last_worker_is_gone(self):
+        # 20,000 requests sent at once, the first of which ends the only worker: the pool answered those its reader had
+        # taken by then, about 1,300 on a Mac, and ended saying its input was still open, the rest unanswered (B898):
+        # with the input closed, as `leaner serve` gets a file, and held open, as `ResidentChecker` holds it. The
+        # client writes the whole batch before it reads, as `ResidentChecker` does: the answers to the requests taken
+        # by then fill the pipe it does not read yet, so the pool cannot end while the client still writes, as it
+        # would, by design, once it had waited 0.1 s for a line from a client slowed by the machine's load (found by a
+        # review of the fixes).
+        rows = [dict(id="r0", statement="True", target="t0",
+                     cmd="#eval (IO.Process.exit 1 : IO Unit)\n\ntheorem t0 : True := trivial")]
+        rows += [dict(id=f"r{i}", statement=f"({i} : Nat) = {i}", target=f"t{i}",
+                      cmd=f"theorem t{i} : ({i} : Nat) = {i} := rfl") for i in range(1, 20000)]
+        text = "".join(json.dumps(r) + "\n" for r in rows)
+        for closed in (True, False):
+            with tempfile.TemporaryDirectory(prefix="leaner-speed-") as scratch:
+                p = subprocess.Popen([LEAN, "-j2", "--turbo", "--imports", "Init", "--mode", "pool", "--stream",
+                                      "--jobs", "1", "--spares", "0", "--scratch", scratch], stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                     env=dict(os.environ, LEAN_NUM_THREADS="2"))
+                errs = []
+                errors = threading.Thread(target=lambda: errs.extend(p.stderr), daemon=True)
+                errors.start()
+                try:
+                    try:
+                        p.stdin.write(text)
+                        p.stdin.flush()
+                        if closed:
+                            p.stdin.close()
+                    except BrokenPipeError:
+                        pass
+                    out = p.stdout.read()
+                    self.assertEqual(p.wait(timeout=60), 1, "".join(errs))
+                finally:
+                    if p.poll() is None:
+                        p.kill()
+                        p.wait()
+                    try:
+                        p.stdin.close()
+                    except BrokenPipeError:
+                        pass
+                errors.join(10)
+                err = "".join(errs)
+                got = [json.loads(line) for line in out.splitlines()]
+                self.assertEqual(len(got), len(rows), (closed, err))
+                self.assertEqual({r["id"] for r in got}, {r["id"] for r in rows}, closed)
+                self.assertTrue(all(r["ok"] is False and (r.get("checked") is False or r["id"] == "r0") for r in got), closed)
+                self.assertEqual("ends with its input still open" in err, not closed, err)
+
+    def test_a_streaming_pool_answers_a_batch_it_takes_long_to_read_once_its_last_worker_is_gone(self):
+        # A client that writes a whole batch before it reads, as `ResidentChecker` does, and holds its input open: the
+        # pool's answers fill the pipe it does not read yet. Before B898 the pool answered what its reader had taken
+        # when its last worker went, and the rest of the batch got no answer. Here the first thousand lines, the first
+        # of which ends the only worker, are written at once, so that their answers fill the pipe, and the rest over
+        # about 3 s, in parts 20 ms apart; then the client reads.
+        rows = [dict(id="r0", statement="True", target="t0",
+                     cmd="#eval (IO.Process.exit 1 : IO Unit)\n\ntheorem t0 : True := trivial")]
+        rows += [dict(id=f"r{i}", statement=f"({i} : Nat) = {i}", target=f"t{i}",
+                      cmd=f"theorem t{i} : ({i} : Nat) = {i} := rfl") for i in range(1, 9000)]
+        with tempfile.TemporaryDirectory(prefix="leaner-speed-") as scratch:
+            p = subprocess.Popen([LEAN, "-j2", "--turbo", "--imports", "Init", "--mode", "pool", "--stream",
+                                  "--jobs", "1", "--spares", "0", "--scratch", scratch], stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                 env=dict(os.environ, LEAN_NUM_THREADS="2"))
+            err = []
+            threading.Thread(target=lambda: err.extend(p.stderr), daemon=True).start()
+            try:
+                t0 = time.monotonic()
+                try:
+                    p.stdin.write("".join(json.dumps(r) + "\n" for r in rows[:1000]))
+                    p.stdin.flush()
+                    for k in range(1000, len(rows), 50):
+                        time.sleep(0.02)
+                        p.stdin.write("".join(json.dumps(r) + "\n" for r in rows[k:k + 50]))
+                        p.stdin.flush()
+                except BrokenPipeError:
+                    pass
+                took = time.monotonic() - t0
+                out = p.stdout.read()
+                self.assertEqual(p.wait(timeout=60), 1, "".join(err))
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+                try:
+                    p.stdin.close()
+                except BrokenPipeError:
+                    pass
+            got = [json.loads(line) for line in out.splitlines()]
+            self.assertEqual(sorted(r["id"] for r in got), sorted(r["id"] for r in rows), "".join(err)[-2000:])
+            self.assertTrue(all(r["ok"] is False and (r.get("checked") is False or r["id"] == "r0") for r in got))
+            self.assertIn("ends with its input still open", "".join(err))
+            self.assertGreater(took, 2.5)
+
+    def test_a_streaming_pool_answers_each_line_once_once_its_last_worker_is_gone(self):
+        # Repeats of a checked proof, other requests and races of six alternatives, sent in one write after a request
+        # that ends the only worker, while the client reads: the pool takes many of them after its last worker is
+        # gone, and must give every line one answer, under its own id (B898). Before B898 the lines its reader took
+        # after that got no answer. The client then closes its input, so that the pool ends at its end, not once it
+        # has waited 0.1 s for a line from a client slowed by the machine's load (found by a review of the fixes).
+        ok = dict(statement="True", target="t", cmd="theorem t : True := trivial")
+        alternatives = ["theorem t : True := by\n" + "  skip\n" * j + "  trivial" for j in range(6)]
+        lines = [dict(id="ends", statement="True", target="t",
+                      cmd="#eval (IO.Process.exit 1 : IO Unit)\n\ntheorem t : True := trivial")]
+        for i in range(1, 15000):
+            if i % 3 == 0:
+                lines.append(dict(ok, id=f"again{i}"))
+            elif i % 3 == 1:
+                lines.append(dict(id=f"new{i}", statement=f"({i} : Nat) = {i}", target=f"t{i}",
+                                  cmd=f"theorem t{i} : ({i} : Nat) = {i} := rfl"))
+            else:
+                lines.append(dict(op="race", id=f"race{i}", statement="True", target="t", alternatives=alternatives))
+        with tempfile.TemporaryDirectory(prefix="leaner-speed-") as scratch:
+            p = subprocess.Popen([LEAN, "-j2", "--turbo", "--imports", "Init", "--mode", "pool", "--stream",
+                                  "--jobs", "1", "--spares", "0", "--scratch", scratch], stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                 env=dict(os.environ, LEAN_NUM_THREADS="2"))
+            err = []
+            threading.Thread(target=lambda: err.extend(p.stderr), daemon=True).start()
+            def write():
+                try:
+                    p.stdin.write("".join(json.dumps(r) + "\n" for r in lines))
+                    p.stdin.flush()
+                    p.stdin.close()
+                except (BrokenPipeError, ValueError):
+                    pass
+            try:
+                p.stdin.write(json.dumps(dict(ok, id="first")) + "\n")
+                p.stdin.flush()
+                self.assertTrue(json.loads(p.stdout.readline())["ok"])
+                writer = threading.Thread(target=write, daemon=True)
+                writer.start()
+                out = p.stdout.read()
+                self.assertEqual(p.wait(timeout=60), 1, "".join(err)[-2000:])
+                writer.join(10)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+                try:
+                    p.stdin.close()
+                except BrokenPipeError:
+                    pass
+            got = [json.loads(line) for line in out.splitlines()]
+            ids = [r["id"] for r in got]
+            self.assertEqual(sorted(ids), sorted(r["id"] for r in lines), "".join(err)[-2000:])
+            for r in got:
+                if r["id"].startswith("again") and r["ok"]:
+                    continue
+                self.assertFalse(r["ok"], r)
+                if r["id"] != "ends":
+                    self.assertIs(r.get("checked"), False, r)
+
+    def test_a_streaming_pool_whose_input_cannot_be_read_says_so(self):
+        # An input whose read fails, here one left non-blocking with no line ready, ended a streaming pool as if it had
+        # ended: silently, and with status 0, which says that the pool ran to the end of its input (found by a review
+        # of the fixes; before B898 the pool waited for ever). It answers the request it read, says that reading
+        # stopped at an error, and exits 1.
+        r, w = os.pipe()
+        try:
+            os.write(w, (json.dumps(dict(id="read", statement="True", target="t", cmd="theorem t : True := trivial"))
+                         + "\n").encode())
+            os.set_blocking(r, False)
+            with tempfile.TemporaryDirectory(prefix="leaner-speed-") as scratch:
+                p = subprocess.run([LEAN, "-j2", "--turbo", "--imports", "Init", "--mode", "pool", "--stream",
+                                    "--jobs", "1", "--scratch", scratch], stdin=r, capture_output=True, text=True,
+                                   timeout=60, env=dict(os.environ, LEAN_NUM_THREADS="2"))
+        finally:
+            os.close(r)
+            os.close(w)
+        got = [json.loads(line) for line in p.stdout.splitlines()]
+        self.assertEqual([(v["id"], v["ok"]) for v in got], [("read", True)], p.stderr)
+        self.assertIn("reading the input stopped at an error", p.stderr)
+        self.assertEqual(p.returncode, 1, p.stderr)
+
     def test_candidates_reuse_header_and_tactic_prefix(self):
         statement = "∀ n : Nat, n + 0 = n"
         head = "theorem proof (n : Nat) : n + 0 = n := by\n"

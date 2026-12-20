@@ -111,7 +111,9 @@ another thread.
 
 A verdict carries `ok`, `failure_reason`, `errors`, `warnings`, `decls`,
 `axioms`, `bad_axioms`, `declared_axiom`, `used_sorry`, `canceled`, `timeout`,
-timings, and `raw`, the engine's answer as it came.
+timings, `checked`, false when no worker was left to check the request, which
+says nothing of its proof (a `ResidentChecker` starts another process for its
+next call), and `raw`, the engine's answer as it came.
 
 | argument | default | meaning |
 |---|---|---|

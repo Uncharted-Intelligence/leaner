@@ -412,6 +412,57 @@ def test_resident_checker_restarts_after_the_engine_exits(fake: Path) -> None:
         rc.close()
 
 
+def test_resident_checker_starts_another_engine_once_one_has_no_worker_left(fake: Path) -> None:
+    # An engine whose last worker is gone answers every request it reads `checked: false` until it ends, which it
+    # does once its input ends or it has waited a while for a line (B898): a batch sent soon after got the same.
+    rc = resident(fake)
+    try:
+        first = rc.check([("x", "EXHAUST"), ("y", "theorem y : 1 = 1 := rfl")])
+        assert [(v.id, v.ok, v.checked) for v in first] == [("x", False, True), ("y", False, False)]
+        pid = rc._proc.pid
+        again = rc.check([("z", "theorem z : 1 = 1 := rfl")])
+        assert [(v.id, v.ok, v.checked) for v in again] == [("z", True, True)]
+        assert rc._proc.pid != pid
+    finally:
+        rc.close()
+
+
+def test_resident_checker_starts_another_engine_after_one_request_per_call_meets_no_worker(fake: Path) -> None:
+    # One request per call: the request that ends the last worker is answered as a crash, which says nothing of the
+    # pool; the next one, sent while the engine waits for lines, is answered `checked: false`, and the call after that
+    # starts another engine (rev-m80 A1).
+    rc = resident(fake)
+    try:
+        assert [(v.ok, v.checked) for v in rc.check([("x", "EXHAUST")])] == [(False, True)]
+        pid = rc._proc.pid
+        assert [(v.ok, v.checked) for v in rc.check([("y", "theorem y : 1 = 1 := rfl")])] == [(False, False)]
+        assert rc._proc.pid == pid
+        assert [(v.ok, v.checked) for v in rc.check([("z", "theorem z : 1 = 1 := rfl")])] == [(True, True)]
+        assert rc._proc.pid != pid
+    finally:
+        rc.close()
+
+
+def test_resident_checker_starts_another_engine_after_an_abandoned_batch_met_no_worker(fake: Path) -> None:
+    # A batch read in part and then left, on an engine whose last worker is gone: the next call reads its other
+    # answers off first, `checked: false`, and must then start another engine, not send its own batch to that one,
+    # which would answer it `checked: false` too (found by a review of the fixes).
+    rc = resident(fake)
+    try:
+        left = rc.check_unordered([("x", "EXHAUST"), ("y", "theorem y : 1 = 1 := rfl"),
+                                   ("w", "theorem w : 1 = 1 := rfl")])
+        first = next(left)
+        assert (first.id, first.ok, first.checked) == ("x", False, True)
+        pid = rc._proc.pid
+        again = rc.check([("z", "theorem z : 1 = 1 := rfl")])
+        assert [(v.id, v.ok, v.checked) for v in again] == [("z", True, True)]
+        assert rc._proc.pid != pid
+        # The answers read off for the batch left are still its own.
+        assert sorted((v.id, v.checked) for v in left) == [("w", False), ("y", False)]
+    finally:
+        rc.close()
+
+
 def test_resident_checker_refuses_duplicate_ids_and_ordered_modes(fake: Path) -> None:
     with resident(fake) as rc:
         with pytest.raises(LeanerUsageError, match="unique"):
