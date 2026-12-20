@@ -72,5 +72,62 @@ class MathlibCommands(unittest.TestCase):
         self.assertEqual(counts, {False: 2, True: 1})
 
 
+    def test_says_reads_the_suggestion_it_checks_as_in_lean(self):
+        """Mathlib's `says` reads the suggestion of the tactic it runs from the info trees, which a checked run does not
+        keep: it refused every proof whose suggestion it checks, with `says.verify`, with `CI` set as CI services set
+        it, or with no tactic after it, where `lean` accepts them (B916). Two rows of the 10,000 Mathlib proofs were
+        refused with `CI` set. The error of the tactic it runs, which it drops, stops nothing (B915). A candidate that
+        names `says` has info trees from its first command, as each command has them in `lean`, so code of its own that
+        turns them off around `says` leaves it no suggestion, as in `lean`, which refuses the proof (B924)."""
+        add_zero = "theorem t (a : Nat) : a + 0 = a := by\n  simp? says simp only [{}]"
+        rows = [dict(id="verified", target="t", statement="∀ (a : Nat), a + 0 = a",
+                     cmd="set_option says.verify true in\n" + add_zero.format("add_zero")),
+                dict(id="in CI", target="t", statement="∀ (a : Nat), a + 0 = a", cmd=add_zero.format("add_zero")),
+                dict(id="no tactic after it", target="t", statement="1 + 1 = 2",
+                     cmd="theorem t : 1 + 1 = 2 := by\n  simp? [unknownName] says"),
+                dict(id="not the suggestion", target="t", statement="∀ (a : Nat), a + 0 = a",
+                     cmd="set_option says.verify true in\n" + add_zero.format("Nat.add_zero")),
+                dict(id="turned off", target="t", statement="1 + 1 = 2",
+                     cmd='open Lean Elab Tactic in\nelab "noinfo " t:tactic : tactic => '
+                         'withEnableInfoTree false (evalTactic t)\n\ntheorem t : 1 + 1 = 2 := by\n  noinfo (simp? says)')]
+        for flags in ([], ["--stop-at-first-error"]):
+            for ci in (False, True):
+                env = {k: v for k, v in os.environ.items() if k != "CI"} | ({"CI": "true"} if ci else {})
+                with self.subTest(flags=flags, ci=ci):
+                    run = subprocess.run([LEAN, "-j1", "--turbo", "--worker", "--imports", "Mathlib", *flags],
+                                         input="".join(json.dumps(row) + "\n" for row in rows),
+                                         capture_output=True, text=True, env=env, timeout=600)
+                    self.assertEqual(run.returncode, 0, run.stderr[-2000:])
+                    verdicts = {v["id"]: v for v in map(json.loads, run.stdout.splitlines()[1:])}
+                    for name in ("verified", "in CI", "no tactic after it"):
+                        self.assertTrue(verdicts[name]["ok"], verdicts[name])
+                    wrong = verdicts["not the suggestion"]
+                    self.assertFalse(wrong["ok"], wrong)
+                    self.assertIn("but was expecting it to produce `simp only [Nat.add_zero]`", wrong["errors"][0])
+                    off = verdicts["turned off"]
+                    self.assertFalse(off["ok"], off)
+                    self.assertIn("did not produce a 'Try this:' suggestion", off["errors"][0])
+
+    def test_hint_suggests_what_its_tactics_suggest_as_in_lean(self):
+        """Mathlib's `hint` reports, for each tactic it runs, the suggestion that tactic left in the info trees, or,
+        where it finds none, the tactic itself: in a checked run, which keeps none, its message named `suggest_rfl` where
+        `lean`'s names `rfl`, and `#guard_msgs`, given `lean`'s message, refused the proof that `lean` accepts (B926). A
+        candidate that names `hint` has them. Stock v4.35.0 accepts this text with this message."""
+        cmd = ('open Lean Elab Tactic in\nelab "suggest_rfl" : tactic => do\n'
+               '  Lean.Meta.Tactic.TryThis.addSuggestion (← getRef) (← `(tactic| rfl))\n'
+               '  evalTactic (← `(tactic| rfl))\n\nregister_hint 1000000 suggest_rfl\n\n'
+               '/--\ninfo: Try these:\n  [apply] \U0001F389\uFE0F rfl\n-/\n#guard_msgs in\n'
+               'theorem t : 2 + 2 = 4 := by\n  hint')
+        rows = [dict(id="hint", target="t", statement="2 + 2 = 4", cmd=cmd)]
+        for flags in ([], ["--stop-at-first-error"]):
+            with self.subTest(flags=flags):
+                run = subprocess.run([LEAN, "-j1", "--turbo", "--worker", "--imports", "Mathlib", *flags],
+                                     input="".join(json.dumps(row) + "\n" for row in rows),
+                                     capture_output=True, text=True, timeout=600)
+                self.assertEqual(run.returncode, 0, run.stderr[-2000:])
+                verdict = json.loads(run.stdout.splitlines()[1])
+                self.assertTrue(verdict["ok"], verdict)
+
+
 if __name__ == "__main__":
     unittest.main()

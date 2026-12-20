@@ -7295,6 +7295,47 @@ class SpeedFeatures(unittest.TestCase):
             self.assertNotIn("forked helper", server.log.read())
             self.assertEqual(descendants(server.proc.pid), [])
 
+    def test_try_tries_the_suggestions_of_a_tactic_registered_for_it_as_in_lean(self):
+        # `try?` runs each tactic that `register_try?_tactic` registered and also tries the "Try this" suggestions it
+        # reads from the info trees, which a checked run does not keep: it found none, and refused a proof that only
+        # such a suggestion closes, which `lean` accepts (B916). The tactic here suggests `rfl` and leaves the goal, and
+        # `debug.tactic.try.onlyUserSuggestions` leaves `try?` nothing else to try. A text that names `try?` has info
+        # trees from its first command, as each command has them in `lean`: code of its own that turns them off around
+        # `try?` leaves it no suggestion, and the proof is refused, as `lean` refuses it, where turning them on for
+        # `try?` alone accepted it (B924). So in the tactic server, for a step that names it.
+        header = ('open Lean Elab Tactic in\nelab "suggest_rfl" : tactic => do\n'
+                  '  Lean.Meta.Tactic.TryThis.addSuggestion (← getRef) (← `(tactic| rfl))\n\n'
+                  'register_try?_tactic suggest_rfl\n')
+        noinfo = 'open Lean Elab Tactic in\nelab "noinfo " t:tactic : tactic => withEnableInfoTree false (evalTactic t)\n\n'
+        cmd = "set_option debug.tactic.try.onlyUserSuggestions true in\ntheorem proof : 2 + 2 = 4 := by\n  {}try?"
+        rows = [dict(id="header", target="proof", statement="2 + 2 = 4", header=header, cmd=cmd.format("")),
+                dict(id="text", target="proof", statement="2 + 2 = 4", cmd=header + "\n" + cmd.format("")),
+                dict(id="turned off", target="proof", statement="2 + 2 = 4", header=header,
+                     cmd=noinfo + cmd.format("noinfo "))]
+        for flags in ([], ["--stop-at-first-error"]):
+            with self.subTest(flags=flags):
+                verdicts = {v["id"]: v for v in batch(rows, "--mode", "pool", *flags)}
+                for name in ("header", "text"):
+                    self.assertTrue(verdicts[name]["ok"], (name, verdicts[name]["errors"]))
+                off = verdicts["turned off"]
+                self.assertFalse(off["ok"], off)
+                self.assertIn("Tactic `try?` failed", off["errors"][0])
+        with Server("--mode", "tactic") as p:
+            root = p.call(op="init", decl="theorem proof : 2 + 2 = 4 := by", preamble=header)
+            step = p.call(op="apply", state=root["state"],
+                          tactic="set_option debug.tactic.try.onlyUserSuggestions true in try?")
+            self.assertEqual((step["ok"], step.get("proved")), (True, True), step)
+
+    def test_info_trees_runs_as_in_lean(self):
+        # `#info_trees` refuses to run without info trees, which a checked run does not keep: the command it was given
+        # was never elaborated, and its theorem never declared, where `lean` accepts it (B925). A text that names it has
+        # them.
+        rows = [dict(id="info trees", target="t", statement="1 = 1", cmd="#info_trees in\ntheorem t : 1 = 1 := rfl")]
+        for flags in ([], ["--stop-at-first-error"]):
+            with self.subTest(flags=flags):
+                for v in batch(rows, "--mode", "pool", *flags):
+                    self.assertTrue(v["ok"], (v["id"], v["errors"]))
+
 
 BUSY = ("theorem proof : True := by\n"
         "  run_tac do\n"

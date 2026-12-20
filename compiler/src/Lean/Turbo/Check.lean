@@ -987,6 +987,121 @@ private structure HeaderStep where
 private def sameParserState (a b : Parser.ModuleParserState) : Bool :=
   a.pos == b.pos && a.recovering == b.recovering && a.hasLeading == b.hasLeading
 
+/-- Whether the byte `b` continues an identifier, as far as one byte tells: an ASCII letter or digit, `_`, `'`, `!` or
+`?`. A byte of a character beyond ASCII does not, so that a name next to one counts as a name: an index built for
+nothing, never one missed. -/
+private def identByte (b : UInt8) : Bool :=
+  (97 ≤ b && b ≤ 122) || (65 ≤ b && b ≤ 90) || (48 ≤ b && b ≤ 57) || b == 95 || b == 39 || b == 33 || b == 63
+
+/-- The number of bytes of the UTF-8 character that begins with the byte `b`. -/
+private def utf8Width (b : UInt8) : Nat :=
+  if b < 0x80 then 1 else if b < 0xE0 then 2 else if b < 0xF0 then 3 else 4
+
+/-- Where the character literal that begins at byte `i` of `s` ends (the byte after its closing `'`), if one does:
+`'x'` (one character), `'\n'` and the other one-letter escapes, `'\xHH'` and `'\u{H…}'`. -/
+private def charLiteralEnd? (s : ByteArray) (i : Nat) : Option Nat := Id.run do
+  let get := fun (k : Nat) => if k < s.size then s[k]! else (0 : UInt8)
+  let mut close := i + 1 + utf8Width (get (i + 1))
+  if get (i + 1) == 92 then
+    close := i + 3
+    if get (i + 2) == 120 then
+      close := i + 5
+    else if get (i + 2) == 117 && get (i + 3) == 123 then
+      let mut k := i + 4
+      while k < i + 11 && get k != 125 do k := k + 1
+      close := k + 1
+  return if get close == 39 then some (close + 1) else none
+
+/-- Which of `names` occur in `text` as tokens of their own outside comments: not inside a longer identifier (`entry?`
+holds no `try?`, `rw??` no `rw?`, `register_try?_tactic` no `try?`; `observe?` holds `observe`, as a name that does
+not end in `?` counts with one after it), and not in a `--` or a `/- … -/` comment,
+docstrings and nested comments included. A name in a string literal counts, since code can parse a string and run it
+as a tactic; string and character literals are followed only so that a comment marker inside one starts no comment. -/
+def namesOutsideComments (text : String) (names : Array String) : Array Bool := Id.run do
+  let s := text.toUTF8
+  let n := s.size
+  let pats := names.map String.toUTF8
+  let get := fun (i : Nat) => if i < n then s[i]! else (0 : UInt8)
+  let mut found := names.map fun _ => false
+  let mut i := 0
+  -- Inside `"…"`, or inside a raw string `r#"…"#` with its number of `#`s.
+  let mut inString := false
+  let mut raw : Option Nat := none
+  while i < n do
+    let c := s[i]!
+    if i == 0 || !identByte (get (i - 1)) then
+      for k in [0:pats.size] do
+        let p := pats[k]!
+        let after := get (i + p.size)
+        -- A `?` after a name that does not end in one makes another tactic of the family: `observe?`.
+        if !found[k]! && p.size > 0 && c == p[0]! && (!identByte after || (after == 63 && p[p.size - 1]! != 63)) then
+          let mut same := true
+          for j in [1:p.size] do
+            if get (i + j) != p[j]! then
+              same := false
+              break
+          if same then found := found.set! k true
+    if let some h := raw then
+      -- No escapes: the string ends at a `"` followed by as many `#`s as began it.
+      let mut closes := c == 34
+      for j in [0:h] do
+        if get (i + 1 + j) != 35 then closes := false
+      if closes then
+        raw := none
+        i := i + 1 + h
+      else
+        i := i + 1
+    else if inString then
+      if c == 92 then
+        i := i + 2
+      else
+        if c == 34 then inString := false
+        i := i + 1
+    else if c == 45 && get (i + 1) == 45 then
+      i := i + 2
+      while i < n && s[i]! != 10 do i := i + 1
+    else if c == 47 && get (i + 1) == 45 then
+      i := i + 2
+      let mut depth := 1
+      while i < n && depth > 0 do
+        if s[i]! == 47 && get (i + 1) == 45 then
+          depth := depth + 1
+          i := i + 2
+        else if s[i]! == 45 && get (i + 1) == 47 then
+          depth := depth - 1
+          i := i + 2
+        else
+          i := i + 1
+    else if c == 34 then
+      inString := true
+      i := i + 1
+    else if c == 114 && (i == 0 || !identByte (get (i - 1))) && (get (i + 1) == 34 || get (i + 1) == 35) then
+      let mut h := 0
+      while get (i + 1 + h) == 35 do h := h + 1
+      if get (i + 1 + h) == 34 then
+        raw := some h
+        i := i + 2 + h
+      else
+        i := i + 1
+    else if c == 39 && (i == 0 || !identByte (get (i - 1))) then
+      -- A character literal is skipped whole, so that `'"'` begins no string.
+      i := (charLiteralEnd? s i).getD (i + 1)
+    else
+      i := i + 1
+  return found
+
+/-- Whether `text` names a tactic or command that reads, from the info trees of what it runs, what decides a verdict,
+as `namesOutsideComments` finds names: Mathlib's `says`, which checks the suggestion of the tactic it runs and refuses
+the proof where it finds none; `try?`, which `∎` and `+try?` run too, and which also tries the suggestions of the
+tactics registered for it; Mathlib's `hint`, whose suggestions, which `#guard_msgs` can compare, are those it finds
+there; and `#info_trees`, which refuses to run without them. A checked run keeps no info trees but for such a text,
+which it elaborates with them from its first command, as `lean` elaborates every command (`runText`, B916): code of its
+own that turns them off around one of these turns them off as in `lean`. Of the 10,000 benchmark proofs, 10 name one:
+2 `says`, and 8 a hypothesis `hint`, a false positive that only costs the info trees. -/
+def readsInfoTrees (text : String) : Bool :=
+  let names := #["says", "try?", "∎", "#info_trees", "hint"].filter fun name => (text.splitOn name).length > 1
+  !names.isEmpty && (namesOutsideComments text names).any id
+
 /-- `each` elaborates a command in a state, with the function that it is given for that (`elaborateFileCommand`). -/
 private partial def runText (cs : Command.State) (src : String) (header := false)
     (rl := false) (restrictOptions := rl) (snaps? : Option CandidateSnaps := none)
@@ -995,6 +1110,9 @@ private partial def runText (cs : Command.State) (src : String) (header := false
     (fileName := "<check>") (fileHeader := false) (lead := "")
     (each : (Command.State → IO Run) → Command.State → IO Run := fun elaborate cs => elaborate cs) : IO Run := do
   if src.isEmpty then return { state := cs }
+  -- A text that names what reads info trees for a verdict has them from its first command, as each of `lean`'s commands
+  -- has them unless an earlier one turned them off (`readsInfoTrees`, B916).
+  let cs := if !cs.infoState.enabled && readsInfoTrees src then { cs with infoState.enabled := true } else cs
   -- A candidate is read after `lead`, its trusted header's text, as `lean` reads the two in one file: the positions
   -- that its commands, their linters and its messages are given follow the header's, so what compares a declaration's
   -- position with a command's, such as `dupNamespace`'s `getNamesFrom`, finds the header's declarations before the
@@ -1090,7 +1208,8 @@ where
       | some step =>
         -- The libraries' references as elaborating the step would have left them (B472).
         setLibraryState step.run.library
-        pure step.run
+        -- A step of a header that names nothing that reads info trees ends without them (`readsInfoTrees`, B916).
+        pure (if readsInfoTrees src then { step.run with state.infoState.enabled := true } else step.run)
       | none =>
         if stop then each (elaborateStopping · stx ctx ps.pos snaps? cmds last) run.state
         else if unchecked then do
@@ -1245,7 +1364,8 @@ each would elaborate all earlier section variables again, while the statement, e
 header with all of them, reports their errors (`elaborateExpected`), unless a later command may have
 changed what they are elaborated in (B759). `LEANER_CHECK_HEADER_VARIABLES=1` checks each where Lean does. -/
 private def headerBase (base : Command.State) : IO Command.State := do
-  -- Info trees are what the linters read; nothing else here does.
+  -- Info trees are what the linters read; a text that names what else reads them for a verdict has them (`runText`,
+  -- B916).
   let infoState := { enabled := (← reuseConfigRef.get).linters }
   return sharingInstances { base with infoState } (← instanceScope? base)
 
@@ -2304,11 +2424,18 @@ private def runCandidate (cs : Command.State) (cmd : String) (rl : Bool) (snaps 
     (library : Array Nat) (lead : String) : IO (Run × Nat × Bool) := do
   setLibraryState library
   let compares := comparesMessages cmd
+  -- A candidate whose run keeps info trees, as `runText` keeps them for one that names what reads them
+  -- (`readsInfoTrees`), forks no helpers: a block that another process proved leaves none here. One that keeps them
+  -- where the other candidates of its context do not makes its snapshots in a store of its own: restored, theirs end
+  -- without them (B916).
+  let reads := readsInfoTrees cmd
+  let trees := reads || cs.infoState.enabled
+  let own := reads && !cs.infoState.enabled
   let (run, spent, again, settled) ← elaborateDoingTheWork cs (fun run => run.error.isSome || run.messages.hasErrors)
     (fun run text => { run with error := some text }) (beforeAgain := setLibraryState library) fun again cs => do
-    let snaps ← if again then IO.mkRef {} else pure snaps
+    let snaps ← if again || own then IO.mkRef {} else pure snaps
     -- Made again, it has no helpers: their blocks' heartbeats are charges, which the work done here decides (B653).
-    withDeferredDecls fun _ => ParallelBlocks.request (helpers := !again && !compares) <|
+    withDeferredDecls fun _ => ParallelBlocks.request (helpers := !again && !compares && !trees) <|
       runText cs cmd false rl (snaps? := some snaps) (lead := lead)
   return ({ run with unsettled := !settled }, spent, again)
 where
@@ -2635,109 +2762,6 @@ def dropPreparedIfLibraryChanged (env : Environment) : IO Bool := do
   resetLibraryRefs env
   return true
 
-/-- Whether the byte `b` continues an identifier, as far as one byte tells: an ASCII letter or digit, `_`, `'`, `!` or
-`?`. A byte of a character beyond ASCII does not, so that a name next to one counts as a name: an index built for
-nothing, never one missed. -/
-private def identByte (b : UInt8) : Bool :=
-  (97 ≤ b && b ≤ 122) || (65 ≤ b && b ≤ 90) || (48 ≤ b && b ≤ 57) || b == 95 || b == 39 || b == 33 || b == 63
-
-/-- The number of bytes of the UTF-8 character that begins with the byte `b`. -/
-private def utf8Width (b : UInt8) : Nat :=
-  if b < 0x80 then 1 else if b < 0xE0 then 2 else if b < 0xF0 then 3 else 4
-
-/-- Where the character literal that begins at byte `i` of `s` ends (the byte after its closing `'`), if one does:
-`'x'` (one character), `'\n'` and the other one-letter escapes, `'\xHH'` and `'\u{H…}'`. -/
-private def charLiteralEnd? (s : ByteArray) (i : Nat) : Option Nat := Id.run do
-  let get := fun (k : Nat) => if k < s.size then s[k]! else (0 : UInt8)
-  let mut close := i + 1 + utf8Width (get (i + 1))
-  if get (i + 1) == 92 then
-    close := i + 3
-    if get (i + 2) == 120 then
-      close := i + 5
-    else if get (i + 2) == 117 && get (i + 3) == 123 then
-      let mut k := i + 4
-      while k < i + 11 && get k != 125 do k := k + 1
-      close := k + 1
-  return if get close == 39 then some (close + 1) else none
-
-/-- Which of `names` occur in `text` as tokens of their own outside comments: not inside a longer identifier (`entry?`
-holds no `try?`, `rw??` no `rw?`, `register_try?_tactic` no `try?`; `observe?` holds `observe`, as a name that does
-not end in `?` counts with one after it), and not in a `--` or a `/- … -/` comment,
-docstrings and nested comments included. A name in a string literal counts, since code can parse a string and run it
-as a tactic; string and character literals are followed only so that a comment marker inside one starts no comment. -/
-def namesOutsideComments (text : String) (names : Array String) : Array Bool := Id.run do
-  let s := text.toUTF8
-  let n := s.size
-  let pats := names.map String.toUTF8
-  let get := fun (i : Nat) => if i < n then s[i]! else (0 : UInt8)
-  let mut found := names.map fun _ => false
-  let mut i := 0
-  -- Inside `"…"`, or inside a raw string `r#"…"#` with its number of `#`s.
-  let mut inString := false
-  let mut raw : Option Nat := none
-  while i < n do
-    let c := s[i]!
-    if i == 0 || !identByte (get (i - 1)) then
-      for k in [0:pats.size] do
-        let p := pats[k]!
-        let after := get (i + p.size)
-        -- A `?` after a name that does not end in one makes another tactic of the family: `observe?`.
-        if !found[k]! && p.size > 0 && c == p[0]! && (!identByte after || (after == 63 && p[p.size - 1]! != 63)) then
-          let mut same := true
-          for j in [1:p.size] do
-            if get (i + j) != p[j]! then
-              same := false
-              break
-          if same then found := found.set! k true
-    if let some h := raw then
-      -- No escapes: the string ends at a `"` followed by as many `#`s as began it.
-      let mut closes := c == 34
-      for j in [0:h] do
-        if get (i + 1 + j) != 35 then closes := false
-      if closes then
-        raw := none
-        i := i + 1 + h
-      else
-        i := i + 1
-    else if inString then
-      if c == 92 then
-        i := i + 2
-      else
-        if c == 34 then inString := false
-        i := i + 1
-    else if c == 45 && get (i + 1) == 45 then
-      i := i + 2
-      while i < n && s[i]! != 10 do i := i + 1
-    else if c == 47 && get (i + 1) == 45 then
-      i := i + 2
-      let mut depth := 1
-      while i < n && depth > 0 do
-        if s[i]! == 47 && get (i + 1) == 45 then
-          depth := depth + 1
-          i := i + 2
-        else if s[i]! == 45 && get (i + 1) == 47 then
-          depth := depth - 1
-          i := i + 2
-        else
-          i := i + 1
-    else if c == 34 then
-      inString := true
-      i := i + 1
-    else if c == 114 && (i == 0 || !identByte (get (i - 1))) && (get (i + 1) == 34 || get (i + 1) == 35) then
-      let mut h := 0
-      while get (i + 1 + h) == 35 do h := h + 1
-      if get (i + 1 + h) == 34 then
-        raw := some h
-        i := i + 2 + h
-      else
-        i := i + 1
-    else if c == 39 && (i == 0 || !identByte (get (i - 1))) then
-      -- A character literal is skipped whole, so that `'"'` begins no string.
-      i := (charLiteralEnd? s i).getD (i + 1)
-    else
-      i := i + 1
-  return found
-
 /-- Which of Lean's two lazily built, process-wide search indexes a fragment may need: LibrarySearch's (`exact?`,
 `apply?`, `try?`) and Rewrites' (`rw?`). A textual test on the `?` tactics only: `hint` searches the library too,
 but the word is a common hypothesis name (11 of the 10,000 benchmark proofs, no `hint` tactic among them), and in
@@ -2982,7 +3006,10 @@ def checkFile (base : Command.State) (src : String) (rl : Bool) (fileName := "<c
     let scope? ← instanceScope? warm
     let charged ← IO.mkRef 0
     let rechecked ← IO.mkRef false
-    let (run, examples) ← withFileExamples <| withKernelChecked <| ParallelBlocks.request <|
+    -- A file that names what reads info trees, which `runText` keeps for it (`readsInfoTrees`), forks no helpers: a
+    -- block that another process proved leaves none here (B916).
+    let helpers := !readsInfoTrees src
+    let (run, examples) ← withFileExamples <| withKernelChecked <| ParallelBlocks.request (helpers := helpers) <|
       runText (sharingInstances (withKernelChecks base) scope?) src false rl (fileName := fileName) (fileHeader := true)
         (each := elaborateFileCommand scope? charged rechecked)
     let result := { (← fileMessages run) with

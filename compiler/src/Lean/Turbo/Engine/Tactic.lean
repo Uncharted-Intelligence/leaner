@@ -345,10 +345,11 @@ private def loggedErrors (st : Command.State) : IO (Option String) := do
 discarding the environment it produces. Errors logged as messages are promoted
 to failures -- elaboration reports most problems that way rather than by
 throwing, and a search server that ignored them would hand back states built on
-errors. -/
+errors. It runs without info trees, as a checked run does, unless `text` (the request's source) names what reads them
+for a verdict (`Lean.Turbo.readsInfoTrees`, B916). -/
 def runCmdM (warm : Command.State) (fresh : Fresh) (proof? : Option ProofState)
     (tk? : Option IO.CancelToken) (x : Command.CommandElabM α) (source : String := "")
-    (setLibrary : Bool := true) : IO (Except String α) := do
+    (setLibrary : Bool := true) (text : String := source) : IO (Except String α) := do
   -- Diagnostics and tactic suggestions use syntax offsets into this source.
   -- An empty map makes valid UTF-8 offsets panic while rendering suggestions.
   let ictx := Parser.mkInputContext source "<leaner>"
@@ -359,7 +360,7 @@ def runCmdM (warm : Command.State) (fresh : Fresh) (proof? : Option ProofState)
     | some ps => ps.env
   let cs : Command.State := { warm with
     env := env
-    messages := {}, infoState.enabled := false
+    messages := {}, infoState.enabled := Lean.Turbo.readsInfoTrees text
     ngen := ngen, nextMacroScope := macroScope }
   -- Reset to the warm context, then put the *proof's* context back. Both halves
   -- matter: resetting stops one request's definitions/options/opens leaking into
@@ -541,7 +542,7 @@ def initState (warm : Command.State) (fresh : Fresh) (preamble decl : String) (r
   capturedState.set none
   let auto := autoImplicitOn warm
   -- No scope to restore yet: this is the request that establishes one.
-  let opened ← runCmdM warm fresh none none do
+  let opened ← runCmdM warm fresh none none (text := preamble ++ "\n" ++ decl) do
     let metaSeen ← elabText preamble auto rl false
     elabOpening decl auto rl metaSeen
   match opened with
