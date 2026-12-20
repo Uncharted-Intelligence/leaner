@@ -351,7 +351,9 @@ Build outputs differ in their bytes too: Leaner's `lean` maps each module's
 allocator uses, so its `.olean` files differ from Lean's byte for byte, as do
 the hashes Lake records for them. Each toolchain reads the other's files, and
 stock Lean runs the code of the modules that Leaner's `lean` compiles for a
-package: such a module inlines or specializes none of Lean's functions whose
+package, for a toolchain whose `.olean` files carry the upstream tag's commit
+(above; stock Lean refuses the files of a `scripts/build.sh` build, `incompatible
+header`, as it refuses those of any other commit): such a module inlines or specializes none of Lean's functions whose
 bodies call declarations that only Leaner has, and reuses no specialization that
 an imported module made, as under the module system, so it calls only
 declarations that stock Lean has too (`scripts/check-ir-abi.py` checks this
