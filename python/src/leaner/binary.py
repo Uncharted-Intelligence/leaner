@@ -472,6 +472,13 @@ class LeanerEnv:
             )
         return (*self.launcher, lake_for(self.binary), "env", *engine, *args)
 
+    def wrapped(self) -> bool:
+        """Whether `command` runs the engine as the child of another process, a `launcher` or `lake env`, whose exit
+        status shows a signal that ended the engine as one above 128: 128 plus its number, as a shell and Lean's own
+        `IO.Process.wait` report it, or 255, as `ssh` reports a lost connection (B927)."""
+        self.resolve()
+        return bool(self.launcher) or (self._lean_path is None and self.use_lake_env)
+
     def environ(self) -> dict[str, str]:
         """Environment for the child process."""
         self.resolve()

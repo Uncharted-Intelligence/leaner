@@ -599,6 +599,18 @@ def test_a_batch_a_signal_ends_before_any_verdict_is_a_broken_stream(fake: Path)
     assert not isinstance(raised.value, LeanerProtocolError)
 
 
+def test_a_batch_a_signal_ends_behind_a_launcher_is_a_broken_stream(fake: Path) -> None:
+    """Behind a launcher or `lake env`, which run the engine as their child, a signal that ends the engine before its
+    first verdict shows as an exit status above 128, and was reported as a plain `LeanerError` (B927)."""
+    shell = ("/bin/sh", "-c", '"$@"; exit $?', "sh", sys.executable)
+    run = BatchChecker(binary=fake, launcher=shell, use_lake_env=False)
+    with pytest.raises(LeanerProtocolError, match="signal 9"):
+        run.check([("b", "KILLED")])
+    with pytest.raises(LeanerError, match="exited 3 with no results") as raised:
+        run.check([("c", "DIE")])
+    assert not isinstance(raised.value, LeanerProtocolError)
+
+
 def test_empty_batch_is_not_a_subprocess(fake: Path) -> None:
     assert checker(fake).check([]) == []
 

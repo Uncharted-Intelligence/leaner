@@ -257,11 +257,15 @@ class BatchChecker:
                 raise LeanerProtocolError(f"Leaner emitted a non-JSON line: {line[:200]}") from exc
             if isinstance(obj, dict):
                 rows.append(obj)
-        if not rows and proc.returncode < 0:
+        code = proc.returncode
+        if not rows and (code < 0 or (code > 128 and self.env.wrapped())):
             # A signal ended it before its first verdict: the stream broke at its start, as it does when it ends
-            # with some verdicts written and others missing, which is a `LeanerProtocolError` too (B921).
+            # with some verdicts written and others missing, which is a `LeanerProtocolError` too (B921). Behind a
+            # launcher or `lake env`, the signal shows as an exit status above 128 (B927).
+            ended = (f"signal {-code}" if code < 0 else f"signal {code - 128}" if code <= 128 + 64
+                     else f"the process that ran it, which exited {code}")
             raise LeanerProtocolError(
-                f"Leaner was ended by signal {-proc.returncode} before it wrote a result. "
+                f"Leaner was ended by {ended} before it wrote a result. "
                 f"stderr: {self.last_stderr.strip()[:500]}"
             )
         if not rows and proc.returncode != 0:
