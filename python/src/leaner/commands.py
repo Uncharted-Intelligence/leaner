@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .binary import LeanerEnv, find_binary, find_project, lake_for, turbo_prefix
-from .errors import LeanerError, LeanerNotFound, LeanerUsageError
+from .errors import LeanerError, LeanerNotFound, LeanerProtocolError, LeanerUsageError
 from .results import CheckResult
 
 
@@ -187,7 +187,7 @@ def check_files(
         try:
             row = json.loads(line)
         except json.JSONDecodeError as exc:
-            raise LeanerError(f"`leaner check` wrote a line that is not JSON: {line[:200]}") from exc
+            raise LeanerProtocolError(f"`leaner check` wrote a line that is not JSON: {line[:200]}") from exc
         if isinstance(row, dict):
             results.append(CheckResult.from_json(row))
     report = CheckReport(sorted(results, key=lambda r: r.id))

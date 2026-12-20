@@ -403,11 +403,26 @@ def test_resident_checker_restarts_after_the_engine_exits(fake: Path) -> None:
     try:
         assert rc.check([("a", "theorem a : 1 = 1 := rfl")])[0].ok
         pid = rc._proc.pid
-        with pytest.raises(LeanerError, match="outstanding"):
+        # A broken stream, which a client catches to send the batch again (B911).
+        with pytest.raises(LeanerProtocolError, match="outstanding"):
             rc.check([("x", "DIE"), ("y", "theorem y : 1 = 1 := rfl")])
         assert not rc.running
         again = rc.check([("z", "theorem z : 1 = 1 := rfl")])
         assert again[0].ok and rc.running and rc._proc.pid != pid
+    finally:
+        rc.close()
+
+
+def test_resident_checker_reports_a_line_that_is_not_json_as_a_broken_stream(fake: Path) -> None:
+    # As `LeanerProtocolError` says: a client that catches it to send the batch again caught none of the resident
+    # checker's broken streams, which were plain `LeanerError`s (B911).
+    rc = resident(fake)
+    try:
+        with pytest.raises(LeanerProtocolError, match="non-JSON"):
+            rc.check([("a", "GARBAGE"), ("b", "theorem b : True := trivial")])
+        assert not rc.running
+        again = rc.check([("c", "theorem c : 1 = 1 := rfl")])
+        assert again[0].ok and rc.running
     finally:
         rc.close()
 
@@ -525,7 +540,7 @@ def test_check_terms_returns_the_order_of_the_lines(fake: Path) -> None:
         checker(fake).check_terms([json.dumps({"id": 7})])
     with pytest.raises(LeanerUsageError, match="not JSON"):
         checker(fake).check_terms(["{not json"])
-    with pytest.raises(LeanerError, match="one-result-per-request"):
+    with pytest.raises(LeanerProtocolError, match="one-result-per-request"):
         checker(fake).check_terms([json.dumps({"id": "gone", "value": "DROPME"}), json.dumps({"id": "kept"})])
 
 
@@ -547,20 +562,16 @@ def test_duplicate_ids_are_refused(fake: Path) -> None:
 def test_missing_verdict_is_an_error_not_a_short_list(fake: Path) -> None:
     """One result per request is the engine's guarantee; a gap must not be
     silently returned as a shorter list a caller might zip against inputs."""
-    from leaner.errors import LeanerError
-
-    with pytest.raises(LeanerError, match="one-result-per-request"):
+    with pytest.raises(LeanerProtocolError, match="one-result-per-request"):
         checker(fake).check([("a", "DROPME"), ("b", "theorem b : True := trivial")])
 
 
 def test_unordered_checks_keep_the_same_guarantees(fake: Path) -> None:
     """`check_unordered` matches verdicts to requests by id as `check` does: it refuses repeated ids,
     and a request without a verdict is an error, not a shorter stream."""
-    from leaner.errors import LeanerError
-
     with pytest.raises(LeanerUsageError, match="unique"):
         list(checker(fake).check_unordered([("same", "a"), ("same", "b")]))
-    with pytest.raises(LeanerError, match="one-result-per-request"):
+    with pytest.raises(LeanerProtocolError, match="one-result-per-request"):
         list(checker(fake).check_unordered([("a", "DROPME"), ("b", "theorem b : True := trivial")]))
     results = list(checker(fake).check_unordered([("x", "theorem x : True := trivial"), ("y", "BOOM")]))
     assert sorted(r.id for r in results) == ["x", "y"]
@@ -569,9 +580,7 @@ def test_unordered_checks_keep_the_same_guarantees(fake: Path) -> None:
 def test_non_json_output_is_an_error(fake: Path) -> None:
     """A line that is not JSON means the stream cannot be trusted to be
     verdicts, so it is reported rather than skipped."""
-    from leaner.errors import LeanerError
-
-    with pytest.raises(LeanerError, match="non-JSON"):
+    with pytest.raises(LeanerProtocolError, match="non-JSON"):
         checker(fake).check([("a", "GARBAGE"), ("b", "theorem b : True := trivial")])
 
 

@@ -253,7 +253,8 @@ class BatchChecker:
             try:
                 obj = json.loads(line)
             except json.JSONDecodeError as exc:
-                raise LeanerError(f"Leaner emitted a non-JSON line: {line[:200]}") from exc
+                # The stream is broken, as for the resident checker (B911).
+                raise LeanerProtocolError(f"Leaner emitted a non-JSON line: {line[:200]}") from exc
             if isinstance(obj, dict):
                 rows.append(obj)
         if not rows and proc.returncode != 0:
@@ -285,7 +286,7 @@ class BatchChecker:
         if missing:
             asked = set(ids)
             extra = [f"{k}: {'; '.join(_errors_of(row))}" for k, row in by_id.items() if k not in asked]
-            raise LeanerError(
+            raise LeanerProtocolError(
                 f"Leaner returned no verdict for {len(missing)} request(s), which breaks its "
                 f"one-result-per-request guarantee; first missing: {missing[0]!r}"
                 + (f"; verdicts for no request: {'; '.join(extra[:3])}" if extra else "")
@@ -363,7 +364,7 @@ class BatchChecker:
         missing = [i for i in ids if i not in by_id]
         if missing:
             extra = [f"{k}: {row.get('error')}" for k, row in by_id.items() if k not in asked]
-            raise LeanerError(
+            raise LeanerProtocolError(
                 f"Leaner returned no verdict for {len(missing)} term(s), which breaks its "
                 f"one-result-per-request guarantee; first missing: {missing[0]!r}"
                 + (f"; verdicts for no term: {'; '.join(extra[:3])}" if extra else "")
@@ -613,7 +614,9 @@ class ResidentChecker:
                 proc.stdin.flush()
         except (BrokenPipeError, OSError) as exc:
             self.close()
-            raise LeanerError(
+            # A broken stream is a `LeanerProtocolError`, as the README and the class say: a client that catches it
+            # to send the batch again caught none of these, which were plain `LeanerError`s (B911).
+            raise LeanerProtocolError(
                 "Leaner exited before the batch could be sent; it is restarted on the next call"
             ) from exc
         batch = self._batch = _Batch(ids)
@@ -626,7 +629,7 @@ class ResidentChecker:
                     break
                 code = proc.poll()
                 self.close()
-                raise LeanerError(
+                raise LeanerProtocolError(
                     f"Leaner exited (status {code}) with {len(pending)} verdict(s) outstanding, "
                     f"which breaks its one-result-per-request guarantee; it is restarted on the "
                     f"next call. First missing: {sorted(pending)[0]!r}"
@@ -639,7 +642,7 @@ class ResidentChecker:
             except json.JSONDecodeError as exc:
                 if batch.lost is None:
                     self.close()
-                raise LeanerError(f"Leaner emitted a non-JSON line: {line[:200]}") from exc
+                raise LeanerProtocolError(f"Leaner emitted a non-JSON line: {line[:200]}") from exc
             if not isinstance(obj, dict):
                 continue
             if obj.get("checked") is False:
@@ -667,7 +670,7 @@ class ResidentChecker:
             self.verdicts += 1
             yield batch.early.pop(0)
         if pending:
-            raise LeanerError(
+            raise LeanerProtocolError(
                 f"{len(pending)} verdict(s) of this batch were lost: {batch.lost}. "
                 f"First missing: {sorted(pending)[0]!r}"
             )
