@@ -7336,6 +7336,38 @@ class SpeedFeatures(unittest.TestCase):
                 for v in batch(rows, "--mode", "pool", *flags):
                     self.assertTrue(v["ok"], (v["id"], v["errors"]))
 
+    def test_a_text_that_hides_what_reads_info_trees_from_a_scan_of_its_tokens_has_them(self):
+        # Whether a text keeps info trees was decided by a scan of its tokens outside comments, which takes `/-` in the
+        # name `«/-»` for the start of a comment that hides the rest of the text: `try?` then found no suggestion, and a
+        # proof that only one closes was refused, and one that `fail_if_success` expects to fail accepted, the
+        # reverse of `lean` (B931). Any occurrence of the name counts.
+        header = ('open Lean Elab Tactic in\nelab "suggest_rfl" : tactic => do\n'
+                  '  Lean.Meta.Tactic.TryThis.addSuggestion (← getRef) (← `(tactic| rfl))\n\n'
+                  'register_try?_tactic suggest_rfl\n')
+        hide = "def «/-» : Nat := 0\n" + header + "\nset_option debug.tactic.try.onlyUserSuggestions true in\n"
+        rows = [dict(id="hidden", target="proof", statement="2 + 2 = 4",
+                     cmd=hide + "theorem proof : 2 + 2 = 4 := by\n  try?"),
+                dict(id="guarded", target="proof", statement="2 + 2 = 4",
+                     cmd=hide + "theorem proof : 2 + 2 = 4 := by\n  fail_if_success try?\n  rfl")]
+        for flags in ([], ["--stop-at-first-error"]):
+            with self.subTest(flags=flags):
+                verdicts = {v["id"]: v for v in batch(rows, "--mode", "pool", *flags)}
+                self.assertTrue(verdicts["hidden"]["ok"], verdicts["hidden"])
+                self.assertFalse(verdicts["guarded"]["ok"], verdicts["guarded"])
+                self.assertIn("fail_if_success", verdicts["guarded"]["errors"][0], verdicts["guarded"])
+
+    def test_a_candidate_that_reads_info_trees_reuses_no_snapshot_made_without_them(self):
+        # A candidate that names what reads info trees has them where the others of its statement do not, and so makes
+        # its snapshots in a store of its own: restored, a snapshot of theirs (`skip`, which both begin with) would end
+        # without them, and the candidate, which checks that it has them as `lean` gives them, would be refused (B916).
+        reads = ("theorem proof : True := by\n  skip\n  run_tac do\n"
+                 "    unless (← Lean.Elab.getInfoState).enabled do throwError \"no info trees\"\n  trivial")
+        rows = [dict(id="first", target="proof", statement="True", cmd="theorem proof : True := by\n  skip\n  trivial"),
+                dict(id="reads", target="proof", statement="True", cmd=reads)]
+        verdicts = {v["id"]: v for v in batch(rows, "--mode", "pool", "--jobs", "1")}
+        for name in ("first", "reads"):
+            self.assertTrue(verdicts[name]["ok"], (name, verdicts[name]["errors"]))
+
 
 BUSY = ("theorem proof : True := by\n"
         "  run_tac do\n"

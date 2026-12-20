@@ -111,22 +111,32 @@ class MathlibCommands(unittest.TestCase):
     def test_hint_suggests_what_its_tactics_suggest_as_in_lean(self):
         """Mathlib's `hint` reports, for each tactic it runs, the suggestion that tactic left in the info trees, or,
         where it finds none, the tactic itself: in a checked run, which keeps none, its message named `suggest_rfl` where
-        `lean`'s names `rfl`, and `#guard_msgs`, given `lean`'s message, refused the proof that `lean` accepts (B926). A
-        candidate that names `hint` has them. Stock v4.35.0 accepts this text with this message."""
-        cmd = ('open Lean Elab Tactic in\nelab "suggest_rfl" : tactic => do\n'
-               '  Lean.Meta.Tactic.TryThis.addSuggestion (← getRef) (← `(tactic| rfl))\n'
-               '  evalTactic (← `(tactic| rfl))\n\nregister_hint 1000000 suggest_rfl\n\n'
-               '/--\ninfo: Try these:\n  [apply] \U0001F389\uFE0F rfl\n-/\n#guard_msgs in\n'
-               'theorem t : 2 + 2 = 4 := by\n  hint')
-        rows = [dict(id="hint", target="t", statement="2 + 2 = 4", cmd=cmd)]
+        `lean`'s names `rfl`, and `#guard_msgs`, given `lean`'s message, refused the proof that `lean` accepts (B926),
+        and accepted the one given its own message, which `lean` refuses. A candidate that names `hint` has them, also
+        where a scan of its tokens found none, as in a theorem named `«t--»`, which it read as a comment (B931). Stock
+        v4.35.0 accepts the first text and refuses the two others."""
+        elab = ('open Lean Elab Tactic in\nelab "suggest_rfl" : tactic => do\n'
+                '  Lean.Meta.Tactic.TryThis.addSuggestion (← getRef) (← `(tactic| rfl))\n'
+                '  evalTactic (← `(tactic| rfl))\n\nregister_hint 1000000 suggest_rfl\n\n')
+        message = '/--\ninfo: Try these:\n  [apply] \U0001F389\uFE0F {}\n-/\n#guard_msgs in\n'
+        rows = [dict(id="hint", target="t", statement="2 + 2 = 4",
+                     cmd=elab + message.format("rfl") + "theorem t : 2 + 2 = 4 := by\n  hint"),
+                dict(id="its own message", target="t", statement="2 + 2 = 4",
+                     cmd=elab + message.format("suggest_rfl") + "theorem t : 2 + 2 = 4 := by\n  hint"),
+                dict(id="hidden", target="t", statement="2 + 2 = 4",
+                     cmd=elab + message.format("suggest_rfl") + "theorem «t--» : 2 + 2 = 4 := by hint\n\n"
+                     "theorem t : 2 + 2 = 4 := «t--»")]
         for flags in ([], ["--stop-at-first-error"]):
             with self.subTest(flags=flags):
                 run = subprocess.run([LEAN, "-j1", "--turbo", "--worker", "--imports", "Mathlib", *flags],
                                      input="".join(json.dumps(row) + "\n" for row in rows),
                                      capture_output=True, text=True, timeout=600)
                 self.assertEqual(run.returncode, 0, run.stderr[-2000:])
-                verdict = json.loads(run.stdout.splitlines()[1])
-                self.assertTrue(verdict["ok"], verdict)
+                verdicts = {v["id"]: v for v in map(json.loads, run.stdout.splitlines()[1:])}
+                self.assertTrue(verdicts["hint"]["ok"], verdicts["hint"])
+                for name in ("its own message", "hidden"):
+                    self.assertFalse(verdicts[name]["ok"], verdicts[name])
+                    self.assertIn("Docstring on `#guard_msgs` does not match", verdicts[name]["errors"][0], verdicts[name])
 
 
 if __name__ == "__main__":

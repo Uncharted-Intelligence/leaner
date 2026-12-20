@@ -1090,17 +1090,21 @@ def namesOutsideComments (text : String) (names : Array String) : Array Bool := 
       i := i + 1
   return found
 
-/-- Whether `text` names a tactic or command that reads, from the info trees of what it runs, what decides a verdict,
-as `namesOutsideComments` finds names: Mathlib's `says`, which checks the suggestion of the tactic it runs and refuses
-the proof where it finds none; `try?`, which `∎` and `+try?` run too, and which also tries the suggestions of the
-tactics registered for it; Mathlib's `hint`, whose suggestions, which `#guard_msgs` can compare, are those it finds
-there; and `#info_trees`, which refuses to run without them. A checked run keeps no info trees but for such a text,
-which it elaborates with them from its first command, as `lean` elaborates every command (`runText`, B916): code of its
-own that turns them off around one of these turns them off as in `lean`. Of the 10,000 benchmark proofs, 10 name one:
-2 `says`, and 8 a hypothesis `hint`, a false positive that only costs the info trees. -/
+/-- Whether `text` may run what reads, from the info trees of what it runs, what decides a verdict: Mathlib's `says`,
+which checks the suggestion of the tactic it runs and refuses the proof where it finds none; `try?`, which `∎` and
+`+try?` run too, and which also tries the suggestions of the tactics registered for it; Mathlib's `hint`, whose
+suggestions, which `#guard_msgs` can compare, are those it finds there; `#info_trees`, which refuses to run without
+them; and code of its own that reads them, or whether they are on, which names them (`InfoTree`, `InfoState`,
+`infoState`, `TryThis`). A checked run keeps no info trees but for such a text, which it elaborates with them from its
+first command, as `lean` elaborates every command (`runText`, B916): code of its own that turns them off around one of
+these turns them off as in `lean`. Any occurrence counts, in a comment, a string or another name too: a scan of Lean's
+tokens (`namesOutsideComments`) found none in texts that Lean reads otherwise, such as one with a name `«t--»` or a
+string inside an interpolation, and such a text was judged by what trees it lacked (B931). Of the 10,000 benchmark
+proofs, 15 contain one, 2 of which run it (`says`): each of the 15 keeps the info trees, forks no helpers, and reuses no
+snapshot of its statement's other candidates. -/
 def readsInfoTrees (text : String) : Bool :=
-  let names := #["says", "try?", "∎", "#info_trees", "hint"].filter fun name => (text.splitOn name).length > 1
-  !names.isEmpty && (namesOutsideComments text names).any id
+  #["says", "try?", "∎", "#info_trees", "hint", "InfoTree", "InfoState", "infoState", "TryThis"].any fun name =>
+    (text.splitOn name).length > 1
 
 /-- `each` elaborates a command in a state, with the function that it is given for that (`elaborateFileCommand`). -/
 private partial def runText (cs : Command.State) (src : String) (header := false)
@@ -3006,8 +3010,8 @@ def checkFile (base : Command.State) (src : String) (rl : Bool) (fileName := "<c
     let scope? ← instanceScope? warm
     let charged ← IO.mkRef 0
     let rechecked ← IO.mkRef false
-    -- A file that names what reads info trees, which `runText` keeps for it (`readsInfoTrees`), forks no helpers: a
-    -- block that another process proved leaves none here (B916).
+    -- A whole file keeps info trees, as in `lean`; one that names what reads them for a verdict (`readsInfoTrees`) forks
+    -- no helpers: a block that another process proved leaves none here (B916).
     let helpers := !readsInfoTrees src
     let (run, examples) ← withFileExamples <| withKernelChecked <| ParallelBlocks.request (helpers := helpers) <|
       runText (sharingInstances (withKernelChecks base) scope?) src false rl (fileName := fileName) (fileHeader := true)

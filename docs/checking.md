@@ -258,14 +258,16 @@ Elaboration's heartbeats count allocations, and the checker allocates less than
 `lean` rejects for its heartbeats, as Leaner's `lean` can where Lean's runs out
 ([building](building.md#how-lean-and-lake-differ-from-leans)). A candidate is
 elaborated without info trees unless `--linters` is given, as only the linters
-read them, or it names, outside a comment, what else reads them for a verdict:
-Mathlib's `says`, which reads the suggestion it checks from them, `try?` (or
-`∎`), which also tries those of the tactics registered for it, Mathlib's `hint`,
-whose suggestions `#guard_msgs` can compare, or `#info_trees`. Such a candidate,
-whole file or tactic step has them from its first command, as each of `lean`'s
-commands has them, so that its own code can turn them off as in `lean`; code
-that runs one of these through a name it builds finds none, and can be judged
-otherwise than by `lean`. A candidate's main module has no name, where `lean FILE`
+read them, or its text or its header's contains, anywhere, in a comment or a
+string too, the name of what else reads them for a verdict: Mathlib's `says`,
+which reads the suggestion it checks from them, `try?` (or `∎`), which also
+tries those of the tactics registered for it, Mathlib's `hint`, whose
+suggestions `#guard_msgs` can compare, `#info_trees`, or what code names to
+read them (`InfoTree`, `InfoState`, `infoState`, `TryThis`). Such a candidate
+or tactic step has them from its first command, as each of `lean`'s commands
+has them, so that its own code can turn them off as in `lean`, and forks no
+block helpers; whole files always have them. Code that reaches one of these
+through a name it builds finds none, and can be judged otherwise than by `lean`. A candidate's main module has no name, where `lean FILE`
 names it after the file's path: a hygienic name that a macro introduces, as `+`
 does, carries the module's name, at about 70 heartbeats for each part of it. What the snapshots
 the checker keeps of a candidate need (`--candidate-snapshots`) is not counted,
