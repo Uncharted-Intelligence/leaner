@@ -1096,8 +1096,9 @@ which checks the suggestion of the tactic it runs and refuses the proof where it
 suggestions, which `#guard_msgs` can compare, are those it finds there; `#info_trees`, which refuses to run without
 them; and code of its own that reads them, or whether they are on, which names them (`InfoTree`, `InfoState`,
 `infoState`, `TryThis`). A checked run keeps no info trees but for such a text, which it elaborates with them from its
-first command, as `lean` elaborates every command (`runText`, B916): code of its own that turns them off around one of
-these turns them off as in `lean`. Any occurrence counts, in a comment, a string or another name too: a scan of Lean's
+first command, as `lean` elaborates every command (`runText`, B916): code of its own that turns them off turns them
+off for the commands after it as in `lean`, though not for a theorem's proof, which `lean` elaborates in a task that
+starts with them (`keepsInfoTrees`, B937). Any occurrence counts, in a comment, a string or another name too: a scan of Lean's
 tokens (`namesOutsideComments`) found none in texts that Lean reads otherwise, such as one with a name `«t--»` or a
 string inside an interpolation, and such a text was judged by what trees it lacked (B931). Of the 10,000 benchmark
 proofs, 15 contain one, 2 of which run it (`says`): each of the 15 keeps the info trees, forks no helpers, and reuses no
@@ -1106,8 +1107,14 @@ def readsInfoTrees (text : String) : Bool :=
   #["says", "try?", "∎", "#info_trees", "hint", "InfoTree", "InfoState", "infoState", "TryThis"].any fun name =>
     (text.splitOn name).length > 1
 
+/-- Whether a text that follows `lead`, its trusted header's text, has info trees where `lean` has them
+(`Lean.Turbo.infoTreesRef`): where it or its lead names what reads them (`readsInfoTrees`), or where the linters run,
+which read them (B937). -/
+def keepsInfoTrees (text lead : String) : IO Bool :=
+  return readsInfoTrees text || readsInfoTrees lead || (← reuseConfigRef.get).linters
+
 /-- `each` elaborates a command in a state, with the function that it is given for that (`elaborateFileCommand`). -/
-private partial def runText (cs : Command.State) (src : String) (header := false)
+private partial def runTextIn (cs : Command.State) (src : String) (header := false)
     (rl := false) (restrictOptions := rl) (snaps? : Option CandidateSnaps := none)
     (prefix? : Option (Nat × Array HeaderStep) := none)
     (record? : Option (Nat × IO.Ref (Array HeaderStep)) := none)
@@ -1236,6 +1243,17 @@ where
       variablesChecked := run.variablesChecked }
     if result.error.isSome || result.ended || (stop && result.messages.hasErrors) then return result
     loop ctx locals next result (index + 1) old?.isSome (cmds.push stx)
+
+/-- `runTextIn`, with `infoTreesRef` set where the text has info trees where `lean` has them (`keepsInfoTrees`). -/
+private def runText (cs : Command.State) (src : String) (header := false)
+    (rl := false) (restrictOptions := rl) (snaps? : Option CandidateSnaps := none)
+    (prefix? : Option (Nat × Array HeaderStep) := none)
+    (record? : Option (Nat × IO.Ref (Array HeaderStep)) := none)
+    (fileName := "<check>") (fileHeader := false) (lead := "")
+    (each : (Command.State → IO Run) → Command.State → IO Run := fun elaborate cs => elaborate cs) : IO Run := do
+  let saved ← infoTreesRef.swap (← keepsInfoTrees src lead)
+  try runTextIn cs src header rl restrictOptions snaps? prefix? record? fileName fileHeader lead each
+  finally infoTreesRef.set saved
 
 private def diagnostics (run : Run) : IO Result := do
   let mut result : Result := { policy := run.policy, unsettled := run.unsettled }
@@ -2436,7 +2454,8 @@ private def runCandidate (cs : Command.State) (cmd : String) (rl : Bool) (snaps 
   -- where the other candidates of its context do not makes its snapshots in a store of its own: restored, theirs end
   -- without them (B916).
   let reads := readsInfoTrees cmd
-  let trees := reads || cs.infoState.enabled
+  -- Its theorems' proofs have them wherever it keeps them, whatever its header's code did (`infoTreesRef`, B937).
+  let trees := (← keepsInfoTrees cmd lead) || cs.infoState.enabled
   let own := reads && !cs.infoState.enabled
   let (run, spent, again, settled) ← elaborateDoingTheWork cs (fun run => run.error.isSome || run.messages.hasErrors)
     (fun run text => { run with error := some text }) (beforeAgain := setLibraryState library) fun again cs => do
@@ -2569,9 +2588,10 @@ private def checkProofOfMentioned (prepared : PreparedTheorem) (proof : String)
     discard Meta.releaseDefEqFailures
     -- What the header left in the libraries' references (B472).
     setLibraryState prepared.library
-    -- A proof that names what reads info trees for a verdict has them, and forks no helpers, as a candidate (`runText`,
-    -- `runCandidate`, B930).
-    let reads := readsInfoTrees proof
+    -- A proof that names what reads info trees for a verdict, or whose header does, has them, and forks no helpers, as a
+    -- candidate (`runText`, `runCandidate`, B930): `lean` elaborates a theorem's proof in a task, which starts with them
+    -- whatever the header's commands did (B937).
+    let reads := readsInfoTrees proof || readsInfoTrees prepared.lead
     let trees := reads || prepared.state.infoState.enabled
     let initial := if reads && !prepared.state.infoState.enabled then
       { prepared.state with infoState.enabled := true } else prepared.state

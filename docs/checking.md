@@ -265,8 +265,11 @@ tries those of the tactics registered for it, Mathlib's `hint`, whose
 suggestions `#guard_msgs` can compare, `#info_trees`, or what code names to
 read them (`InfoTree`, `InfoState`, `infoState`, `TryThis`). Such a candidate,
 `check-proof` proof or tactic step (or every step of a proof whose `init` names
-one) has them from its first command, as each of `lean`'s commands has them, so
-that its own code can turn them off as in `lean`, and forks no block helpers;
+one, or every candidate and proof of a header that names one) has them from its
+first command, as each of `lean`'s commands has them, so that its own code can
+turn them off for the commands after it as in `lean`, and forks no block
+helpers; each of its theorems' proofs has them whatever the commands before it
+did, as `lean` elaborates such a proof in a task that starts with them, and
 whole files always have them. Code that reaches one of these through a name it
 builds finds none, and can be judged otherwise than by `lean`. A candidate's main module has no name, where `lean FILE`
 names it after the file's path: a hygienic name that a macro introduces, as `+`

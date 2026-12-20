@@ -294,7 +294,7 @@ index 512ba0f..40a6d13 100644
          setEnv env
          return
 diff --git a/src/Lean/CoreM.lean b/src/Lean/CoreM.lean
-index ce7c637..608eac5 100644
+index ce7c637..9978bb6 100644
 --- a/src/Lean/CoreM.lean
 +++ b/src/Lean/CoreM.lean
 @@ -2,6 +2,7 @@
@@ -305,7 +305,7 @@ index ce7c637..608eac5 100644
  -/
  module
  
-@@ -15,6 +16,266 @@ import Lean.Compiler.NoncomputableAttr
+@@ -15,6 +16,274 @@ import Lean.Compiler.NoncomputableAttr
  public section
  
  namespace Lean
@@ -482,6 +482,14 @@ index ce7c637..608eac5 100644
 +@[extern "lean_turbo_swap_kernel_heartbeats"]
 +opaque swapKernelHeartbeats (n : USize) : BaseIO USize
 +
++/-- Whether the text that the checker elaborates has info trees where `lean` has them: where it, or the trusted header
++it follows, names what reads them for a verdict (`Lean.Turbo.readsInfoTrees`), or where the linters run, which read
++them. Elsewhere the checker leaves them out from the start, for speed, where `lean` has them. Where this is set and code
++of the text turned them off, a theorem's proof has them still, as the task in which `lean` elaborates it, which starts
++with them whatever the commands before it did (`elabMutualDef`, B937). Set for the length of a text
++(`Lean.Turbo.runText`). -/
++builtin_initialize infoTreesRef : IO.Ref Bool ← IO.mkRef false
++
 +/-- `x` with this thread's kernel heartbeat count started at 0, and put back after: where `lean` starts a task, for a
 +command or a theorem's proof, whose count starts at 0, and the checker runs its code on this thread. The kernel's
 +checks that `lean` makes in such a task (`Lean.Turbo.checkedAtOnce`) then count on from where they count in `lean`
@@ -572,7 +580,7 @@ index ce7c637..608eac5 100644
  register_builtin_option diagnostics : Bool := {
    defValue := false
    descr    := "collect diagnostic information"
-@@ -351,11 +612,18 @@ instance : Elab.MonadInfoTree CoreM where
+@@ -351,11 +620,18 @@ instance : Elab.MonadInfoTree CoreM where
  @[inline] def modifyInstLevelValueCache (f : InstantiateLevelCache → InstantiateLevelCache) : CoreM Unit :=
    modifyCache fun ⟨c₁, c₂⟩ => ⟨c₁, f c₂⟩
  
@@ -591,7 +599,7 @@ index ce7c637..608eac5 100644
    modifyInstLevelTypeCache fun s => s.insert c.name (us, r)
    return r
  
-@@ -366,6 +634,7 @@ def instantiateValueLevelParams (c : ConstantInfo) (us : List Level) (allowOpaqu
+@@ -366,6 +642,7 @@ def instantiateValueLevelParams (c : ConstantInfo) (us : List Level) (allowOpaqu
    unless c.hasValue (allowOpaque := allowOpaque) do
      throwError "Not a definition or theorem: {.ofConstName c.name}"
    let r := c.instantiateValueLevelParams! us (allowOpaque := allowOpaque)
@@ -599,7 +607,7 @@ index ce7c637..608eac5 100644
    modifyInstLevelValueCache fun s => s.insert c.name (us, r)
    return r
  
-@@ -386,10 +655,18 @@ structure SavedState extends State where
+@@ -386,10 +663,18 @@ structure SavedState extends State where
    passedHeartbeats : Nat
  deriving Nonempty
  
@@ -619,7 +627,7 @@ index ce7c637..608eac5 100644
  /--
  Incremental reuse primitive: if `reusableResult?` is `none`, runs `act` and returns its result
  together with the saved monadic state after `act` including the heartbeats used by it. If
-@@ -408,13 +685,16 @@ itself after calling `act` as well as by reuse-handling code such as the one sup
+@@ -408,13 +693,16 @@ itself after calling `act` as well as by reuse-handling code such as the one sup
      (act : CoreM α) : CoreM (α × SavedState) := do
    if let some (val, state) := reusableResult? then
      set state.toState
@@ -637,7 +645,7 @@ index ce7c637..608eac5 100644
    return (a, { toState := s, passedHeartbeats := stopHeartbeats - startHeartbeats })
  
  /-- Restore backtrackable parts of the state. -/
-@@ -478,6 +758,8 @@ heartbeat tracking (e.g. `SynthInstance`).
+@@ -478,6 +766,8 @@ heartbeat tracking (e.g. `SynthInstance`).
    if let some tk := (← read).cancelTk? then
      if (← tk.isSet) then
        throwInterruptException
@@ -646,7 +654,7 @@ index ce7c637..608eac5 100644
  
  /-- withIncRecDepth for a monad `m` such that `[MonadControlT CoreM n]`.
  Also checks for cancellation, so that recursive elaboration functions
-@@ -502,7 +784,17 @@ def checkMaxHeartbeatsCore (moduleName : String) (optionName : Name) (max : Nat)
+@@ -502,7 +792,17 @@ def checkMaxHeartbeatsCore (moduleName : String) (optionName : Name) (max : Nat)
    unless max == 0 do
      let numHeartbeats ← IO.getNumHeartbeats
      if numHeartbeats - (← read).initHeartbeats > max then
@@ -664,7 +672,7 @@ index ce7c637..608eac5 100644
  
  def checkMaxHeartbeats (moduleName : String) : CoreM Unit := do
    checkMaxHeartbeatsCore moduleName `maxHeartbeats (← read).maxHeartbeats
-@@ -743,7 +1035,9 @@ private def compileDeclsImpl (declNames : Array Name) : CoreM Unit := do
+@@ -743,7 +1043,9 @@ private def compileDeclsImpl (declNames : Array Name) : CoreM Unit := do
  -- `ref?` is used for error reporting if available
  def compileDecls (decls : Array Name) (logErrors := true) : CoreM Unit := do
    let env ← getEnv
@@ -675,7 +683,7 @@ index ce7c637..608eac5 100644
      let _ ← traceBlock "compiler env" (← getEnv).checked
      doCompile
      return
-@@ -757,6 +1051,12 @@ def compileDecls (decls : Array Name) (logErrors := true) : CoreM Unit := do
+@@ -757,6 +1059,12 @@ def compileDecls (decls : Array Name) (logErrors := true) : CoreM Unit := do
        doCompile
      finally
        res.commitChecked (← getEnv)
@@ -688,7 +696,7 @@ index ce7c637..608eac5 100644
    let t ← BaseIO.mapTask checkAct env.checked
    -- Do not display reporting range; most uses of `addDecl` are for registering auxiliary decls
    -- users should not worry about and other callers can add a separate task with ranges
-@@ -858,9 +1158,26 @@ def logMessageKind (kind : Name) : CoreM Bool := do
+@@ -858,9 +1166,26 @@ def logMessageKind (kind : Name) : CoreM Bool := do
      modify fun s => { s with messages.loggedKinds := s.messages.loggedKinds.insert kind }
      return true
  

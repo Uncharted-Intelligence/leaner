@@ -585,6 +585,25 @@ class BatchTests(unittest.TestCase):
         self.assertFalse(refuses["ok"], refuses)
         self.assertIn("info trees", refuses["errors"][0], refuses)
 
+    def test_a_proof_checked_alone_has_info_trees_where_its_header_names_what_reads_them(self):
+        # `lean` elaborates a theorem's proof in a task that starts with info trees, whatever the header's commands did;
+        # `check-proof` gave the proof those of the header's end: after code of the header that turned them off, its
+        # macro that runs `try?` found no suggestion, and a proof that only it closes was refused, one that
+        # `fail_if_success` expects to fail accepted (B937).
+        header = ('open Lean Elab Tactic in\nelab "suggest_rfl" : tactic => do\n'
+                  '  Lean.Meta.Tactic.TryThis.addSuggestion (← getRef) (← `(tactic| rfl))\n\n'
+                  'register_try?_tactic suggest_rfl\n\nset_option debug.tactic.try.onlyUserSuggestions true\n'
+                  'macro "auto" : tactic => `(tactic| try?)\n\n'
+                  'open Lean Elab Command in\nrun_cmd modifyInfoState fun s => { s with enabled := false }\n')
+        prepared = self.server.send(dict(id="p", op="prepare", target="proof", statement="2 + 2 = 4", header=header))
+        self.assertEqual(prepared["status"], "prepared", prepared)
+        closes = self.server.send(dict(id="c", op="check-proof", handle=prepared["handle"], proof="by\n  auto"))
+        self.assertTrue(closes["ok"], closes)
+        guarded = self.server.send(dict(id="c", op="check-proof", handle=prepared["handle"],
+                                        proof="by\n  fail_if_success auto\n  rfl"))
+        self.assertFalse(guarded["ok"], guarded)
+        self.assertIn("fail_if_success", guarded["errors"][0], guarded)
+
     def test_a_proof_may_use_the_instance_variables_a_theorem_takes(self):
         # Lean gives a theorem the instance variables that depend only on variables it takes, also when its
         # statement does not mention them: the proof of `check-proof` may need one, as a candidate's may.

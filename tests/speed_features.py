@@ -7399,6 +7399,39 @@ class SpeedFeatures(unittest.TestCase):
             step = p.call(op="apply", state=root["state"], tactic="auto")
             self.assertEqual((step["ok"], step.get("proved")), (True, True), step)
 
+    def test_a_proof_has_info_trees_where_its_text_has_them_whatever_its_commands_turned_off(self):
+        # `lean` elaborates a theorem's proof in a task whose info state is its own: it starts with info trees whatever
+        # the commands before it did, and the commands after it go on without them where they were off. The checker
+        # elaborates the proof at once, and it kept the command's: after code that turned them off, `try?` found no
+        # suggestion in a text that names it, or in the proof of a header's macro that runs it, and a proof that only it
+        # closes was refused, one that `fail_if_success` expects to fail accepted (B937).
+        suggest = ('open Lean Elab Tactic in\nelab "suggest_rfl" : tactic => do\n'
+                   '  Lean.Meta.Tactic.TryThis.addSuggestion (← getRef) (← `(tactic| rfl))\n\n'
+                   'register_try?_tactic suggest_rfl\n\nset_option debug.tactic.try.onlyUserSuggestions true\n')
+        off = "\nopen Lean Elab Command in\nrun_cmd modifyInfoState fun s => { s with enabled := false }\n\n"
+        flag = 'open Lean Elab Command in\nrun_cmd do\n  if (← getInfoState).enabled then throwError "{} has them"\n\n'
+        reads = "by\n  run_tac do\n    {} (← Lean.Elab.getInfoState).enabled then throwError \"{}\"\n  trivial\n\n"
+        mechanism = (off + flag.format("the command before")
+                     + "theorem proof : True := " + reads.format("if !", "the proof has none")
+                     + flag.format("the command after") + "set_option Elab.async false in\ntheorem other : True := "
+                     + reads.format("if", "a proof that no task elaborates has them"))
+        header = suggest + 'macro "auto" : tactic => `(tactic| try?)\n' + off
+        rows = [dict(id="mechanism", target="proof", statement="True", cmd=mechanism),
+                dict(id="own", target="proof", statement="2 + 2 = 4",
+                     cmd=suggest + off + "theorem proof : 2 + 2 = 4 := by\n  try?"),
+                dict(id="own-guarded", target="proof", statement="2 + 2 = 4",
+                     cmd=suggest + off + "theorem proof : 2 + 2 = 4 := by\n  fail_if_success try?\n  rfl"),
+                dict(id="header", target="proof", statement="2 + 2 = 4", header=header,
+                     cmd="theorem proof : 2 + 2 = 4 := by\n  auto"),
+                dict(id="header-guarded", target="proof", statement="2 + 2 = 4", header=header,
+                     cmd="theorem proof : 2 + 2 = 4 := by\n  fail_if_success auto\n  rfl")]
+        verdicts = {v["id"]: v for v in batch(rows, "--mode", "pool", "--jobs", "1")}
+        for name in ("mechanism", "own", "header"):
+            self.assertTrue(verdicts[name]["ok"], (name, verdicts[name]["errors"]))
+        for name in ("own-guarded", "header-guarded"):
+            self.assertFalse(verdicts[name]["ok"], verdicts[name])
+            self.assertIn("fail_if_success", verdicts[name]["errors"][0], verdicts[name])
+
 
 BUSY = ("theorem proof : True := by\n"
         "  run_tac do\n"
