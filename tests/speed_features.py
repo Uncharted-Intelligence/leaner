@@ -7387,6 +7387,18 @@ class SpeedFeatures(unittest.TestCase):
         self.assertTrue(after["reads"]["ok"], after["reads"])
         self.assertEqual(after["other"]["ok"], alone["other"]["ok"], (after["other"], alone["other"]))
 
+    def test_every_step_of_a_proof_whose_preamble_names_what_reads_info_trees_has_them(self):
+        # The tactic server gave a step info trees only where its own text named what reads them, so a macro of the
+        # preamble that runs `try?` ran it without them, and found no suggestion, where `lean` closes the goal (B933).
+        preamble = ('open Lean Elab Tactic in\nelab "suggest_rfl" : tactic => do\n'
+                    '  Lean.Meta.Tactic.TryThis.addSuggestion (← getRef) (← `(tactic| rfl))\n\n'
+                    'register_try?_tactic suggest_rfl\n\nset_option debug.tactic.try.onlyUserSuggestions true\n'
+                    'macro "auto" : tactic => `(tactic| try?)\n')
+        with Server("--mode", "tactic") as p:
+            root = p.call(op="init", decl="theorem proof : 2 + 2 = 4 := by", preamble=preamble)
+            step = p.call(op="apply", state=root["state"], tactic="auto")
+            self.assertEqual((step["ok"], step.get("proved")), (True, True), step)
+
 
 BUSY = ("theorem proof : True := by\n"
         "  run_tac do\n"
