@@ -2566,14 +2566,20 @@ private def checkProofOfMentioned (prepared : PreparedTheorem) (proof : String)
     discard Meta.releaseDefEqFailures
     -- What the header left in the libraries' references (B472).
     setLibraryState prepared.library
-    let (elaborated, _, _, settled) ← elaborateDoingTheWork prepared.state
+    -- A proof that names what reads info trees for a verdict has them, and forks no helpers, as a candidate (`runText`,
+    -- `runCandidate`, B930).
+    let reads := readsInfoTrees proof
+    let trees := reads || prepared.state.infoState.enabled
+    let initial := if reads && !prepared.state.infoState.enabled then
+      { prepared.state with infoState.enabled := true } else prepared.state
+    let (elaborated, _, _, settled) ← elaborateDoingTheWork initial
       (fun | .ok (_, state) => state.messages.hasErrors | .error _ => true)
       (fun _ text => .error (.error .missing text)) (beforeAgain := setLibraryState prepared.library)
       fun again state => withDeferredProofDecls do
         -- `lean` elaborates a theorem's proof in a task, whose kernel heartbeat count starts at 0 (B341). Made again,
         -- it has no helpers (B653).
         let outcome ← withFreshKernelCount <|
-          ParallelBlocks.request (helpers := !again) ((elaborateProof prepared stx).run context |>.run state).toIO'
+          ParallelBlocks.request (helpers := !again && !trees) ((elaborateProof prepared stx).run context |>.run state).toIO'
         -- Its tasks end while the log of charges is on, as a command's do (`elaborate`), so that an overflow in one
         -- of them is noted for it (review-c29 D3, B296).
         if let .ok (_, state) := outcome then discard <| tasksEnded state

@@ -571,6 +571,20 @@ class BatchTests(unittest.TestCase):
             self.assertEqual((result["ok"], "internal exception" in result["errors"][0]), (False, False), result)
         self.assertTrue(self.server.send(dict(id="c", op="check-proof", handle=prepared["handle"], proof="fun _ => rfl"))["ok"])
 
+    def test_a_proof_checked_alone_has_info_trees_where_it_names_what_reads_them(self):
+        # `check-proof` elaborated every proof without info trees, whatever it named, where a candidate that names what
+        # reads them has them as in `lean`: a proof that needs them was refused, and one that needs them off accepted,
+        # which `lean` refuses (B930). Each reads whether it has them, as `lean` gives them to every proof.
+        prepared = self.server.send(dict(id="p", op="prepare", target="proof", statement="True"))
+        read = "by\n  run_tac do\n    {} (← Lean.Elab.getInfoState).enabled then throwError \"{}\"\n  trivial"
+        needs = self.server.send(dict(id="c", op="check-proof", handle=prepared["handle"],
+                                      proof=read.format("if !", "no info trees")))
+        self.assertTrue(needs["ok"], needs)
+        refuses = self.server.send(dict(id="c", op="check-proof", handle=prepared["handle"],
+                                        proof=read.format("if", "info trees")))
+        self.assertFalse(refuses["ok"], refuses)
+        self.assertIn("info trees", refuses["errors"][0], refuses)
+
     def test_a_proof_may_use_the_instance_variables_a_theorem_takes(self):
         # Lean gives a theorem the instance variables that depend only on variables it takes, also when its
         # statement does not mention them: the proof of `check-proof` may need one, as a candidate's may.
