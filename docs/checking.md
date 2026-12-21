@@ -266,9 +266,13 @@ suggestions `#guard_msgs` can compare, `#info_trees`, or what code names to
 read them (`InfoTree`, `InfoState`, `infoState`, `TryThis`), or of what runs
 library code that turns them off around tactics of its own: `deriving` or
 `Deriving`, for the deriving handlers of `DecidableEq`, `Countable` and
-`Encodable` (as in `applyDerivingHandlers` or `Mathlib.Deriving`), and `verso`,
+`Encodable` (as in `applyDerivingHandlers` or `Mathlib.Deriving`), `verso`,
 `Verso` or `DocStringOf`, for Verso docstrings (as in `doc.verso`,
-`docs_to_verso` or `addDocStringOf`). Such a candidate, trusted statement,
+`docs_to_verso` or `addDocStringOf`), and `uggestion`, for the code
+suggesters of documentation that the text registers (as in
+`doc_code_suggestions` or `CodeSuggestion`), which Lean runs with them off on
+the code elements that `Lean.Doc.elabInline` and `elabBlock` elaborate. Such a
+candidate, trusted statement,
 `check-proof` proof or tactic step (or every step of a proof whose `init` or an earlier step names
 one, or every candidate and proof of a header that names one) has them as
 `lean` has them: from its first command, unless its header's code turned them

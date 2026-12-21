@@ -6,7 +6,7 @@ open Lean.Turbo
 
 /-! Each name, alone, at the start, in the middle and at the end of a text. -/
 #guard #["says", "try?", "∎", "#info_trees", "hint", "InfoTree", "InfoState", "infoState", "TryThis", "deriving",
-  "Deriving", "verso", "Verso", "DocStringOf"].all fun name =>
+  "Deriving", "verso", "Verso", "DocStringOf", "uggestion"].all fun name =>
     readsInfoTrees name && readsInfoTrees s!"{name} x" && readsInfoTrees s!"x {name} y" && readsInfoTrees s!"x {name}"
 
 /-! Inside another name, a comment or a string: it counts. -/
@@ -15,6 +15,7 @@ open Lean.Turbo
 #guard readsInfoTrees "namespace Mathlib.Deriving.Countable"
 #guard readsInfoTrees "def hints := 0"
 #guard readsInfoTrees "#eval \"InfoTree\""
+#guard readsInfoTrees "open Lean Elab Term Doc in\n@[doc_code_suggestions]\ndef f (_ : StrLit) : DocM (Array CodeSuggestion) := pure #[]"
 
 /-! After a partial match: `∈` and `∎` share their first two bytes. -/
 #guard readsInfoTrees "sasays"

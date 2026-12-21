@@ -1127,7 +1127,7 @@ def TextNames.occursIn (names : TextNames) (text : String) : Bool :=
 /-- What `readsInfoTrees` looks for. -/
 private def infoTreeReaders : TextNames := .ofArray
   #["says", "try?", "∎", "#info_trees", "hint", "InfoTree", "InfoState", "infoState", "TryThis", "deriving", "Deriving",
-    "verso", "Verso", "DocStringOf"]
+    "verso", "Verso", "DocStringOf", "uggestion"]
 
 /-- Whether `text` may run what reads, from the info trees of what it runs, what decides a verdict: Mathlib's `says`,
 which checks the suggestion of the tactic it runs and refuses the proof where it finds none; `try?`, which `∎` and
@@ -1145,8 +1145,11 @@ snapshot of its statement's other candidates. A text that names what runs librar
 region in which tactics run counts too: a deriving handler, Lean's for `DecidableEq` or Mathlib's for `Countable` or
 `Encodable` (`deriving`, or `Deriving`, as in `applyDerivingHandlers` or `Mathlib.Deriving`), or a Verso docstring
 (`verso`, or `Verso`, as in `doc.verso`, `docs_to_verso` or `makeDocStringVerso`, or `DocStringOf`, as in
-`addDocStringOf`). There `lean`'s tactics keep the goals they solved, which those of a text whose trees the checker left
-out drop, as `lean`'s do where it has them (B939, B952, B960); 2 of the 10,000 benchmark proofs name one (a namespace
+`addDocStringOf`), or a code suggester of its own for documentation, which Lean runs with them off for each code
+element that `Lean.Doc.elabInline` or `elabBlock` elaborates (`uggestion`, as in `doc_code_suggestions`,
+`doc_code_block_suggestions` or `CodeSuggestion`: Lean's own suggesters run none of the text's tactics). There
+`lean`'s tactics keep the goals they solved, which those of a text whose trees the checker left out drop, as `lean`'s
+do where it has them (B939, B952, B960, B967); 2 of the 10,000 benchmark proofs name one (a namespace
 `Mathlib.Deriving.Countable` and a comment). -/
 def readsInfoTrees (text : String) : Bool :=
   infoTreeReaders.occursIn text

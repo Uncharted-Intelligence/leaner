@@ -7719,6 +7719,44 @@ class SpeedFeatures(unittest.TestCase):
             self.assertIn("the command in the task failed", str(verdicts["expect_unpruned"]["errors"]), mode)
             self.assertTrue(verdicts["expect_pruned"]["ok"], (mode, verdicts["expect_pruned"]))
 
+    def test_a_suggester_s_tactics_keep_the_goals_they_solved_as_in_lean(self):
+        # Lean runs the code suggesters of documentation with the info trees off, for each code element that
+        # `Lean.Doc.elabInline` or `elabBlock` elaborates, so their tactics keep the goals they solved. A text reached
+        # them through a suggester of its own (`@[doc_code_suggestions]`) and `Lean.Doc.elabInline`, with none of the
+        # names that `readsInfoTrees` looks for, and the checker, which had left the trees out, dropped those goals: a
+        # candidate that `lean` accepts was refused, and one that it refuses accepted (B967). A text that registers a
+        # suggester names `uggestion`, which now keeps the trees. Stock v4.35.0 accepts the `expect_unpruned` file
+        # (warning that the code element could be more specific) and refuses the `expect_pruned` one ("the solved goal
+        # was kept").
+        suggester = (
+                     "-- A suggester for the code elements of documentation, of the text's own: it elaborates a term whose tactic "
+                     "block reads\n"
+                     "-- the goals, and logs what that block threw.\n"
+                     "open Lean Elab Term Doc in\n"
+                     "@[doc_code_suggestions]\n"
+                     "def runsTactics (_code : StrLit) : DocM (Array CodeSuggestion) := do\n"
+                     "  try\n"
+                     "    discard <| elabTermAndSynthesize (← `((by TACTIC push_solved; exact 0 : Nat))) none\n"
+                     "  catch e => logError e.toMessageData\n"
+                     "  return #[]\n"
+                     "\n"
+                     "-- Elaborates a documentation code element, as Lean elaborates one of a docstring: Lean runs the suggesters "
+                     "with the info\n"
+                     "-- trees turned off around them.\n"
+                     "open Lean Elab Term Doc in\n"
+                     "open scoped Lean.Doc.Syntax in\n"
+                     "run_cmd Command.liftTermElabM do\n"
+                     "  discard <| (elabInline (← `(inline|code(\"x\")))).exec ``Nat.zero (mkNullNode #[])\n"
+                     "\n"
+                     "theorem t : True := trivial\n")
+        rows = [dict(id=tactic, target="t", statement="True",
+                     cmd=DERIVING_TACTICS + suggester.replace("TACTIC", tactic))
+                for tactic in ("expect_unpruned", "expect_pruned")]
+        verdicts = {v["id"]: v for v in batch(rows, "--mode", "pool", "--jobs", "1")}
+        self.assertTrue(verdicts["expect_unpruned"]["ok"], verdicts["expect_unpruned"])
+        self.assertFalse(verdicts["expect_pruned"]["ok"], verdicts["expect_pruned"])
+        self.assertIn("the solved goal was kept", str(verdicts["expect_pruned"]["errors"]))
+
     def test_a_tactic_server_step_after_code_turned_info_trees_off_keeps_the_goals_it_solves_as_in_lean(self):
         # In `lean`, the tactics after code that turned the info trees off keep the goals they solved, for the rest of
         # the proof. The tactic server began each step with them on only where the proof's text named what reads them,
