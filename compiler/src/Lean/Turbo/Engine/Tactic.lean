@@ -134,10 +134,15 @@ structure ProofState where
   each step that led to this state left there after them: every step on this state begins with it (`runCmdM`),
   whatever the steps on other states left there (B472, B519). -/
   library : Array Nat := #[]
-  /-- Whether the preamble or the declaration names what reads info trees for a verdict (`Lean.Turbo.readsInfoTrees`),
-  as a macro of the preamble that runs `try?` does: every step on this state then has them, as every command after
-  such a text has them in `lean`, whatever the step names (B933). -/
+  /-- Whether the preamble, the declaration or a step that led to this state names what reads info trees for a verdict
+  (`Lean.Turbo.readsInfoTrees`), as a macro of the preamble that runs `try?` does: every step on this state then has
+  them, as every command after such a text has them in `lean`, whatever the step names (B933, B953). -/
   readsTrees : Bool := false
+  /-- Whether this state's proof has its info trees off where the server keeps them (`readsTrees`): code of the
+  preamble, the declaration or a step turned them off, and every step on this state begins with them off, its tactics
+  keeping the goals they solve, as the tactics after it in `lean`'s proof (B953). For the declaration, they are those
+  of its tactic block (`CapturedScope.infoTrees`). -/
+  treesOff : Bool := false
 
 /-- A finished term's kernel result and selected-policy verdict. `done` only
 counts goals; `proved` also requires a closed, kernel-checked root term and,
@@ -349,9 +354,9 @@ private def loggedErrors (st : Command.State) : IO (Option String) := do
 discarding the environment it produces. Errors logged as messages are promoted
 to failures -- elaboration reports most problems that way rather than by
 throwing, and a search server that ignored them would hand back states built on
-errors. It runs without info trees, as a checked run does, unless `text` (the request's source) or the proof's `init`
-names what reads them for a verdict (`Lean.Turbo.readsInfoTrees`, B916, B933), and then keeps them as a candidate does
-(`Lean.Turbo.withInfoTreesLeftOut`, B944). -/
+errors. It runs without info trees, as a checked run does, unless `text` (the request's source) or the proof's
+earlier text names what reads them for a verdict (`Lean.Turbo.readsInfoTrees`, B916, B933), and then keeps them as a
+candidate does (`Lean.Turbo.withInfoTreesLeftOut`, B944): off where code of the proof turned them off (B953). -/
 def runCmdM (warm : Command.State) (fresh : Fresh) (proof? : Option ProofState)
     (tk? : Option IO.CancelToken) (x : Command.CommandElabM α) (source : String := "")
     (setLibrary : Bool := true) (text : String := source) : IO (Except String α) := do
@@ -363,10 +368,10 @@ def runCmdM (warm : Command.State) (fresh : Fresh) (proof? : Option ProofState)
   let env := match proof? with
     | none    => warm.env
     | some ps => ps.env
-  let trees := proof?.any (·.readsTrees) || Lean.Turbo.readsInfoTrees text
+  let kept := proof?.any (fun ps => ps.readsTrees || ps.treesOff) || Lean.Turbo.readsInfoTrees text
   let cs : Command.State := { warm with
     env := env
-    messages := {}, infoState.enabled := trees
+    messages := {}, infoState.enabled := kept && !proof?.any (·.treesOff)
     ngen := ngen, nextMacroScope := macroScope }
   -- Reset to the warm context, then put the *proof's* context back. Both halves
   -- matter: resetting stops one request's definitions/options/opens leaking into
@@ -389,7 +394,7 @@ def runCmdM (warm : Command.State) (fresh : Fresh) (proof? : Option ProofState)
                    openDecls := ps.scope.openDecls, levelNames := ps.scope.levelNames } }
   -- On this thread, which may be one of a request's lanes: where code of the step turns them off, its tactics keep the
   -- goals they solved, as `lean`'s do (B944).
-  match ← Lean.Turbo.withInfoTreesLeftOut (!trees) (((logging x).run cmdCtx).run cs).toIO' with
+  match ← Lean.Turbo.withInfoTreesLeftOut (!kept) (((logging x).run cmdCtx).run cs).toIO' with
   | .ok (a?, st) =>
     fresh.set (st.ngen, st.nextMacroScope)
     match a?, ← loggedErrors st with
@@ -560,7 +565,8 @@ def initState (warm : Command.State) (fresh : Fresh) (preamble decl : String) (r
     match ← openCaptured warm metaSeen with
     | .error e => return .error e
     | .ok ps =>
-      let ps := { ps with library, readsTrees := Lean.Turbo.readsInfoTrees (preamble ++ "\n" ++ decl) }
+      let readsTrees := Lean.Turbo.readsInfoTrees (preamble ++ "\n" ++ decl)
+      let ps := { ps with library, readsTrees, treesOff := readsTrees && !ps.scope.infoTrees }
       match ← renderState warm fresh ps with
       | .error e => return .error e
       | .ok s    => return .ok (ps, s)
@@ -770,7 +776,12 @@ private def stepTacticCore (warm : Command.State) (fresh : Fresh) (ps : ProofSta
         -- made. `root` rides along in `ps`, unchanged, which is the point of it.
         let env ← getEnv
         let mctx ← getMCtx
-        return ({ ps with env := env, goals := goals, mctx := mctx, recheck := recheck },
+        -- Code of the step that turned the info trees off where the server keeps them turns them off for the steps
+        -- after it, as for the tactics after it in `lean`'s proof (B953).
+        let treesOff := !(← getInfoState).enabled && !(← Lean.Turbo.infoTreesLeftOut)
+        return ({ ps with
+                  env := env, goals := goals, mctx := mctx, recheck := recheck,
+                  readsTrees := ps.readsTrees || Lean.Turbo.readsInfoTrees tacticSrc, treesOff := treesOff },
                 rendered, verdict)
   -- What the step left in the libraries' references and Lean's registries travels with the state too, as in `lean`,
   -- which checks the steps that led to a state as one proof: the steps on this state begin with it, the steps on any

@@ -7613,6 +7613,44 @@ class SpeedFeatures(unittest.TestCase):
         for row in rows:
             self.assertEqual(verdicts[row["id"]]["ok"], row["id"].endswith("p1"), verdicts[row["id"]])
 
+    def test_a_tactic_server_step_after_code_turned_info_trees_off_keeps_the_goals_it_solves_as_in_lean(self):
+        # In `lean`, the tactics after code that turned the info trees off keep the goals they solved, for the rest of
+        # the proof. The tactic server began each step with them on only where the proof's text named what reads them,
+        # and left them out elsewhere, where its tactics drop those goals: after a step that turned them off, a proof
+        # that `lean` refuses was proved, and one that it accepts refused. So too in a proof whose declaration `lean`
+        # elaborates in the command, after a preamble that turned them off (`Elab.async false`), whose steps began with
+        # them on (B953). Stock v4.35.0 gives the same verdicts on the preamble, declaration and steps as a file.
+        tactics = ('open Lean Elab Tactic in\nelab "expect_unpruned " t:tactic : tactic => do\n  evalTactic t\n'
+                   '  if (← getGoals).isEmpty then throwError "the solved goal was pruned"\n\n'
+                   'open Lean Elab Tactic in\nelab "close_all " t:tactic : tactic => do\n  evalTactic t\n'
+                   '  unless (← getGoals).isEmpty do throwError "close_all: {(← getGoals).length} goal(s) left"\n')
+        off = "\nopen Lean Elab Command in\nrun_cmd modifyInfoState fun s => { s with enabled := false }\n\n"
+        decl = "theorem proof : ∃ n : Nat, n = 2 := by"
+
+        def check(name, step, kept):
+            if kept == (name == "expect_unpruned"):
+                self.assertNotIn("error", step, (name, step))
+                self.assertTrue(step.get("proved"), (name, step))
+            else:
+                self.assertIn("goal", str(step.get("error")), (name, step))
+                self.assertFalse(step.get("proved"), (name, step))
+
+        with Server("--mode", "tactic") as p:
+            root = p.call(op="init", decl=decl, preamble=tactics)
+            turned_off = p.call(op="apply", state=root["state"],
+                                tactic="run_tac Lean.Elab.modifyInfoState fun s => { s with enabled := false }")
+            self.assertNotIn("error", turned_off, turned_off)
+            for tactic in ("expect_unpruned", "close_all"):
+                check(tactic, p.call(op="apply", state=turned_off["state"],
+                                     tactic=f"apply Exists.intro\n{tactic} (exact rfl)"), True)
+            # The declaration's tactic block has the trees of its command where `lean` elaborates it there, and those of
+            # the task in which `lean` elaborates a theorem's proof otherwise, which starts with them.
+            for option, kept in (("set_option Elab.async false\n", True), ("", False)):
+                root = p.call(op="init", decl=decl, preamble=tactics + off + option)
+                for tactic in ("expect_unpruned", "close_all"):
+                    check(tactic, p.call(op="apply", state=root["state"],
+                                         tactic=f"apply Exists.intro\n{tactic} (exact rfl)"), kept)
+
 
 BUSY = ("theorem proof : True := by\n"
         "  run_tac do\n"
