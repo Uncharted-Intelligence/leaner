@@ -5,8 +5,8 @@ one pass over the text's bytes (`TextNames.occursIn`, S320): any occurrence of a
 open Lean.Turbo
 
 /-! Each name, alone, at the start, in the middle and at the end of a text. -/
-#guard #["says", "try?", "∎", "#info_trees", "hint", "InfoTree", "InfoState", "infoState", "TryThis", "ServerInfo",
-  "deriving", "Deriving", "verso", "Verso", "DocStringOf"].all fun name =>
+#guard #["says", "try?", "∎", "#info_trees", "hint", "InfoTree", "infoTree", "InfoState", "infoState", "TryThis",
+  "ServerInfo", "deriving", "Deriving", "verso", "Verso", "DocStringOf"].all fun name =>
     readsInfoTrees name && readsInfoTrees s!"{name} x" && readsInfoTrees s!"x {name} y" && readsInfoTrees s!"x {name}"
 
 /-! Inside another name, a comment or a string: it counts. -/
@@ -15,6 +15,7 @@ open Lean.Turbo
 #guard readsInfoTrees "namespace Mathlib.Deriving.Countable"
 #guard readsInfoTrees "def hints := 0"
 #guard readsInfoTrees "#eval \"InfoTree\""
+#guard readsInfoTrees "match snap.elabSnap.infoTreeSnap.get.infoTree? with"
 
 /-! After a partial match: `∈` and `∎` share their first two bytes. -/
 #guard readsInfoTrees "sasays"

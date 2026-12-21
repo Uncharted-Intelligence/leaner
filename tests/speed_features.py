@@ -7377,6 +7377,30 @@ class SpeedFeatures(unittest.TestCase):
                 for v in batch(rows, "--mode", "pool", *flags):
                     self.assertTrue(v["ok"], (v["id"], v["errors"]))
 
+    def test_code_that_runs_leans_frontend_finds_the_info_trees_it_reports_as_in_lean(self):
+        # Lean's frontend reports the info trees of what it elaborates in its snapshots' field `infoTree?`, a name that
+        # none of those the checker looked for matched (`InfoTree` has a capital): a text that runs the frontend from
+        # its own state, as `Language.Lean.processCommands` does, found no tactic in the tree it reported and was
+        # refused, where `lean` accepts it, and one that expects none was accepted, where `lean` refuses it (B986).
+        run = ('open Lean Elab Command in\nrun_cmd do\n'
+               '  let inputCtx := Parser.mkInputContext "theorem x : True := by trivial\\n" "<sub>"\n'
+               '  let snap := (← Language.Lean.processCommands inputCtx {} (← get)).get\n'
+               '  match snap.elabSnap.infoTreeSnap.get.infoTree? with\n'
+               '  | none => throwError "no tree"\n'
+               '  | some tree =>\n'
+               '    let n := tree.foldInfo (fun _ i n => if i matches .ofTacticInfo _ then n + 1 else n) 0\n'
+               '    CHECK\n\ntheorem t : True := trivial')
+        rows = [dict(id="a tactic", target="t", statement="True",
+                     cmd=run.replace("CHECK", 'if n == 0 then throwError "no tactic in the tree"')),
+                dict(id="none", target="t", statement="True",
+                     cmd=run.replace("CHECK", 'if n != 0 then throwError "a tactic in the tree"'))]
+        for flags in ([], ["--mt-workers"]):
+            with self.subTest(flags=flags):
+                verdicts = {v["id"]: v for v in batch(rows, "--mode", "pool", *flags)}
+                self.assertTrue(verdicts["a tactic"]["ok"], verdicts["a tactic"])
+                self.assertFalse(verdicts["none"]["ok"], verdicts["none"])
+                self.assertIn("a tactic in the tree", verdicts["none"]["errors"][0], verdicts["none"])
+
     def test_a_text_that_hides_what_reads_info_trees_from_a_scan_of_its_tokens_has_them(self):
         # Whether a text keeps info trees was decided by a scan of its tokens outside comments, which takes `/-` in the
         # name `«/-»` for the start of a comment that hides the rest of the text: `try?` then found no suggestion, and a

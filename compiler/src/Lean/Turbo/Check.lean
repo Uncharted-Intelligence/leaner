@@ -1126,33 +1126,34 @@ def TextNames.occursIn (names : TextNames) (text : String) : Bool :=
 
 /-- What `readsInfoTrees` looks for. -/
 private def infoTreeReaders : TextNames := .ofArray
-  #["says", "try?", "∎", "#info_trees", "hint", "InfoTree", "InfoState", "infoState", "TryThis", "ServerInfo",
-    "deriving", "Deriving", "verso", "Verso", "DocStringOf"]
+  #["says", "try?", "∎", "#info_trees", "hint", "InfoTree", "infoTree", "InfoState", "infoState", "TryThis",
+    "ServerInfo", "deriving", "Deriving", "verso", "Verso", "DocStringOf"]
 
 /-- Whether `text` may run what reads, from the info trees of what it runs, what decides a verdict: Mathlib's `says`,
 which checks the suggestion of the tactic it runs and refuses the proof where it finds none; `try?`, which `∎` and
 `+try?` run too, and which also tries the suggestions of the tactics registered for it; Mathlib's `hint`, whose
 suggestions, which `#guard_msgs` can compare, are those it finds there; `#info_trees`, which refuses to run without
-them; and code of its own that reads them, or whether they are on, which names them (`InfoTree`, `InfoState`,
-`infoState`, `TryThis`, or `ServerInfo`, as in Mathlib's `withResetServerInfo`, which returns those of a tactic it runs:
-B975). A checked run keeps no info trees but for such a text, which it elaborates with them from its first command, as
-`lean` elaborates every command (`runText`, B916): code of its own that turns them off turns them off for the commands
-after it as in `lean`, though not for a theorem's proof, which `lean` elaborates in a task that starts with them
-(`keepsInfoTrees`, B937). Any occurrence counts, in a comment, a string or another name too: a scan of Lean's
-tokens (`namesOutsideComments`) found none in texts that Lean reads otherwise, such as one with a name `«t--»` or a
-string inside an interpolation, and such a text was judged by what trees it lacked (B931). Of the 10,000 benchmark
-proofs, 15 contain one, 2 of which run it (`says`): each of the 15 keeps the info trees, forks no helpers, and reuses no
-snapshot of its statement's other candidates. A text that names what runs library code that turns them off for a
-region in which tactics run counts too: a deriving handler, Lean's for `DecidableEq` or Mathlib's for `Countable` or
+them; and code of its own that reads them, or whether they are on, which names them (`InfoTree`, `infoTree`, as in the
+field `infoTree?` of the snapshots of Lean's frontend, which `Language.Lean.processCommands` fills from the state it is
+given: B986, `InfoState`, `infoState`, `TryThis`, or `ServerInfo`, as in Mathlib's `withResetServerInfo`, which returns
+those of a tactic it runs: B975). A checked run keeps no info trees but for such a text, which it elaborates with them
+from its first command, as `lean` elaborates every command (`runText`, B916): code of its own that turns them off turns
+them off for the commands after it as in `lean`, though not for a theorem's proof, which `lean` elaborates in a task
+that starts with them (`keepsInfoTrees`, B937). Any occurrence counts, in a comment, a string or another name too: a
+scan of Lean's tokens (`namesOutsideComments`) found none in texts that Lean reads otherwise, such as one with a name
+`«t--»` or a string inside an interpolation, and such a text was judged by what trees it lacked (B931). Of the 10,000
+benchmark proofs, 15 contain one, 2 of which run it (`says`): each of the 15 keeps the info trees, forks no helpers, and
+reuses no snapshot of its statement's other candidates. A text that names what runs library code that turns them off for
+a region in which tactics run counts too: a deriving handler, Lean's for `DecidableEq` or Mathlib's for `Countable` or
 `Encodable` (`deriving`, or `Deriving`, as in `applyDerivingHandlers` or `Mathlib.Deriving`), or a Verso docstring
 (`verso`, or `Verso`, as in `doc.verso`, `docs_to_verso` or `makeDocStringVerso`, or `DocStringOf`, as in
-`addDocStringOf`). There `lean`'s tactics keep the goals they solved, which those of a text whose trees the checker
-left out drop, as `lean`'s do where it has them (B939, B952, B960); 2 of the 10,000 benchmark proofs name one (a
-namespace `Mathlib.Deriving.Countable` and a comment). The code suggesters of documentation need no name, though Lean
-runs them with the trees off for each code element that `Lean.Doc.elabInline` or `elabBlock` elaborates, and their
-tactics run there, those of a suggester of the text's own, or, through Lean's `suggestLean` and
-`suggestLeanTermBlock`, which elaborate a code element that is one name, those of the auto-params of the constant it
-names: there the checker leaves no trees out (`Lean.Turbo.withInfoTreesNotLeftOut`, B967, B972). -/
+`addDocStringOf`). There `lean`'s tactics keep the goals they solved, which those of a text whose trees the checker left
+out drop, as `lean`'s do where it has them (B939, B952, B960); 2 of the 10,000 benchmark proofs name one (a namespace
+`Mathlib.Deriving.Countable` and a comment). The code suggesters of documentation need no name, though Lean runs them
+with the trees off for each code element that `Lean.Doc.elabInline` or `elabBlock` elaborates, and their tactics run
+there, those of a suggester of the text's own, or, through Lean's `suggestLean` and `suggestLeanTermBlock`, which
+elaborate a code element that is one name, those of the auto-params of the constant it names: there the checker leaves
+no trees out (`Lean.Turbo.withInfoTreesNotLeftOut`, B967, B972). -/
 def readsInfoTrees (text : String) : Bool :=
   infoTreeReaders.occursIn text
 
