@@ -1476,16 +1476,22 @@ class SpeedFeatures(unittest.TestCase):
         self.assertEqual([r["ok"] for r in got], [True, True], got)
 
     def test_batch_metadata_and_diagnostics(self):
-        header = '''run_cmd do
-  if (← Lean.Elab.getInfoState).enabled then
-    throwError "batch checking is collecting editor metadata"
-'''
-        good = request("good", "theorem proof : True := by trace_state; trivial", header=header)
+        # A batch leaves the info trees out of a text that names nothing that reads them. A text that names what it
+        # reads them by has them, as in `lean` (B931), so the probe of `good` builds that name: it named it, and was
+        # refused since B931 (B958).
+        probe = ('run_cmd do\n  if (← {}).enabled then\n'
+                 '    throwError "batch checking is collecting editor metadata"\n')
+        built = ('open Lean in\nmacro "info_state%" : term => `($(mkIdent ("Lean.Elab.getInfo" ++ "State").toName))\n'
+                 + probe.format("info_state%"))
+        good = request("good", "theorem proof : True := by trace_state; trivial", header=built)
+        named = request("named", "theorem proof : True := trivial", header=probe.format("Lean.Elab.getInfoState"))
         bad = request("bad", "theorem proof : True := by exact False.elim")
         for mode in ("pool", "inline", "fork"):
-            got = {r["id"]: r for r in batch([good, bad], "--mode", mode)}
+            got = {r["id"]: r for r in batch([good, named, bad], "--mode", mode)}
             self.assertTrue(got["good"]["ok"], got)
             self.assertTrue(got["good"]["warnings"], got)
+            self.assertFalse(got["named"]["ok"], got)
+            self.assertIn("batch checking is collecting editor metadata", "".join(got["named"]["errors"]), got)
             self.assertFalse(got["bad"]["ok"], got)
             self.assertTrue(got["bad"]["errors"], got)
 
