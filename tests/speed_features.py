@@ -7695,6 +7695,30 @@ class SpeedFeatures(unittest.TestCase):
             self.assertNotIn("error", kept, kept)
             self.assertTrue(p.call(op="apply", state=kept["state"], tactic="trivial").get("proved"), kept)
 
+    def test_a_command_run_in_a_task_on_another_thread_drops_the_goals_its_tactics_solved_as_in_lean(self):
+        # `Command.wrapAsync` makes its task's closure itself, not through `Core.wrapAsync`: a command that a text ran
+        # in such a task, started with `EIO.asTask`, ran on another thread with `infoTreesLeftOut` unset, where the
+        # checker had left the info trees out of the text, and its tactics kept the goals they solved, where `lean`'s
+        # drop them. With `--mt-workers`, a candidate that `lean` refuses was accepted, and one that it accepts refused
+        # (B966). Stock v4.35.0 refuses the `expect_unpruned` file ("the command in the task failed") and accepts the
+        # `expect_pruned` one.
+        in_cmd_task = ("-- Elaborates the command `c` in a task made by `Command.wrapAsync` (as "
+                       "`Command.wrapAsyncAsSnapshot` makes the linters'\n-- tasks), waits for it, and fails where the "
+                       "command logged an error.\nopen Lean Elab Command in\nelab \"in_cmd_task \" c:command : command => do\n"
+                       "  let act ← wrapAsync (fun (_ : Unit) => do\n"
+                       "      modify fun s => { s with messages := MessageLog.empty }\n      elabCommand c\n"
+                       "      if (← get).messages.hasErrors then throwError \"the command in the task failed\") none\n"
+                       "  match ← IO.wait (← EIO.asTask (act ())) with\n  | .ok _ => pure ()\n  | .error e => throw e\n\n")
+        rows = [dict(id=tactic, target="t", statement="True",
+                     cmd=DERIVING_TACTICS + in_cmd_task + f"in_cmd_task example : True := by\n  {tactic} push_solved\n"
+                     "  trivial\n\ntheorem t : True := trivial\n")
+                for tactic in ("expect_unpruned", "expect_pruned")]
+        for mode in (("--mode", "pool", "--mt-workers"), ("--mode", "pool")):
+            verdicts = {v["id"]: v for v in batch(rows, *mode, "--jobs", "1")}
+            self.assertFalse(verdicts["expect_unpruned"]["ok"], (mode, verdicts["expect_unpruned"]))
+            self.assertIn("the command in the task failed", str(verdicts["expect_unpruned"]["errors"]), mode)
+            self.assertTrue(verdicts["expect_pruned"]["ok"], (mode, verdicts["expect_pruned"]))
+
     def test_a_tactic_server_step_after_code_turned_info_trees_off_keeps_the_goals_it_solves_as_in_lean(self):
         # In `lean`, the tactics after code that turned the info trees off keep the goals they solved, for the rest of
         # the proof. The tactic server began each step with them on only where the proof's text named what reads them,

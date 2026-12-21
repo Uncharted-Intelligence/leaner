@@ -509,7 +509,9 @@ def wrapAsync {α β : Type} (act : α → CommandElabM β) (cancelTk? : Option 
   setDeclNGen parentDeclNGen
   let st ← get
   let st := { st with auxDeclNGen := childDeclNGen, ngen := childNGen }
-  return (act · |>.run ctx |>.run' st)
+  -- Leaner: the task runs with this thread's `infoTreesLeftOut`, as one made by `Core.wrapAsync` does (B962, B966).
+  let leftOut ← Turbo.infoTreesLeftOut
+  return fun a => Turbo.withInfoTreesLeftOutOf leftOut (act a |>.run ctx |>.run' st)
 
 open Language in
 @[inherit_doc Core.wrapAsyncAsSnapshot]

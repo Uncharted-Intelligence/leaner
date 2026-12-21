@@ -284,10 +284,10 @@ trees out, a tactic still drops the goals it solved when it ends, in a trusted
 statement too, as `lean`'s does where it records the tactic in them, so that code that reads the goals
 after running a tactic finds those that `lean` leaves; where code turned them
 off, its tactics keep those goals, as `lean`'s do. So do the tactics of a task
-that its code starts through `Core.wrapAsync` (`asTask`, `TacticM.par`), on
-whatever thread it runs; a task that it starts with `IO.asTask` or `Task.spawn`
-of a monad that it runs by hand keeps the goals it solved, and can be judged
-otherwise than by `lean`. Leaner's `lean`, `lake` and
+that its code starts through `Core.wrapAsync` (`asTask`, `TacticM.par`) or
+`Command.wrapAsync`, on whatever thread it runs; a task that it starts with
+`IO.asTask` or `Task.spawn` of a monad that it runs by hand keeps the goals it
+solved, and can be judged otherwise than by `lean`. Leaner's `lean`, `lake` and
 language server keep Lean's info trees, and their tactics drop and keep goals
 as Lean's. A candidate's main module has no name, where `lean FILE`
 names it after the file's path: a hygienic name that a macro introduces, as `+`
