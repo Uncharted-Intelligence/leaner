@@ -313,7 +313,7 @@ reports `library not found for -lBogus`.
 - **Names.** Leaner declares names of its own in modules that Lean has too,
   such as `Lean.Turbo.interrupted` and `Lean.Turbo.charge`, `Rat.subMul`
   (which Leaner's `linarith` calls), and the tactic `turbo_time_limit`
-  (`docs/checking.md`): after `import Mathlib`, 940 public constants that
+  (`docs/checking.md`): after `import Mathlib`, about 1,100 public constants that
   Lean's environment lacks, and more private ones, which a file that is not a
   module sees too. A file that uses one is rejected by
   Lean and accepted by Leaner, and one that declares one of those names is
