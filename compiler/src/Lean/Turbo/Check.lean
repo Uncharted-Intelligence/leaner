@@ -2601,10 +2601,14 @@ private def checkProofOfMentioned (prepared : PreparedTheorem) (proof : String)
     setLibraryState prepared.library
     -- A proof that names what reads info trees for a verdict, or whose header does, has them, and forks no helpers, as a
     -- candidate (`runText`, `runCandidate`, B930): `lean` elaborates a theorem's proof in a task, which starts with them
-    -- whatever the header's commands did (B937).
+    -- whatever the header's commands did (B937), where `Elab.async` is on, as `elabMutualDef` decides. Where it is off,
+    -- `lean` elaborates it in the command, after the header, where they are off only if the header's code turned them
+    -- off, or where the checker left them out of a header that names no reader (B954).
     let reads := readsInfoTrees proof || readsInfoTrees prepared.lead
     let trees := reads || prepared.state.infoState.enabled
-    let initial := if reads && !prepared.state.infoState.enabled then
+    let opts := prepared.state.scopes.head!.opts
+    let inTask := opts.getBool `Elab.async true && !opts.getBool `deprecated.oldSectionVars false
+    let initial := if reads && !prepared.state.infoState.enabled && (inTask || !(← keepsInfoTrees "" prepared.lead)) then
       { prepared.state with infoState.enabled := true } else prepared.state
     -- Where its code turns them off, its tactics keep the goals they solved, as `lean`'s do (B944).
     let (elaborated, _, _, settled) ← withInfoTreesLeftOut (!(← keepsInfoTrees proof prepared.lead)) <|

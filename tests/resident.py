@@ -636,6 +636,27 @@ class BatchTests(unittest.TestCase):
         checked = self.server.send(dict(id="c", op="check-proof", handle=prepared["handle"], proof=proof))
         self.assertTrue(checked["ok"], checked)
 
+    def test_a_proof_checked_alone_has_the_info_trees_of_the_command_where_its_header_sets_elab_async_off(self):
+        # `lean` elaborates a theorem's proof in a task that starts with info trees only where `Elab.async` is on; where a
+        # header sets it off, it elaborates the proof in the command, after the header, whose code may have turned them
+        # off. `check-proof` gave a proof info trees wherever it or its header named what reads them: its header's macro
+        # that runs `try?` found the suggestion that `lean`'s does not find, and a proof that `lean` refuses was
+        # accepted, one that it accepts refused (B954). Stock v4.35.0 refuses `auto` and accepts the guarded proof.
+        header = ('open Lean Elab Tactic in\nelab "suggest_rfl" : tactic => do\n'
+                  '  Lean.Meta.Tactic.TryThis.addSuggestion (← getRef) (← `(tactic| rfl))\n\n'
+                  'register_try?_tactic suggest_rfl\n\nset_option debug.tactic.try.onlyUserSuggestions true\n'
+                  'macro "auto" : tactic => `(tactic| try?)\n\n'
+                  'open Lean Elab Command in\nrun_cmd modifyInfoState fun s => { s with enabled := false }\n\n'
+                  'set_option Elab.async false\n')
+        prepared = self.server.send(dict(id="p", op="prepare", target="proof", statement="2 + 2 = 4", header=header))
+        self.assertEqual(prepared["status"], "prepared", prepared)
+        refused = self.server.send(dict(id="c", op="check-proof", handle=prepared["handle"], proof="by\n  auto"))
+        self.assertFalse(refused["ok"], refused)
+        self.assertIn("try?", refused["errors"][0], refused)
+        guarded = self.server.send(dict(id="c", op="check-proof", handle=prepared["handle"],
+                                        proof="by\n  fail_if_success auto\n  rfl"))
+        self.assertTrue(guarded["ok"], guarded)
+
     def test_a_proof_may_use_the_instance_variables_a_theorem_takes(self):
         # Lean gives a theorem the instance variables that depend only on variables it takes, also when its
         # statement does not mention them: the proof of `check-proof` may need one, as a candidate's may.
