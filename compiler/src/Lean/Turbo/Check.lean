@@ -1102,10 +1102,14 @@ starts with them (`keepsInfoTrees`, B937). Any occurrence counts, in a comment, 
 tokens (`namesOutsideComments`) found none in texts that Lean reads otherwise, such as one with a name `«t--»` or a
 string inside an interpolation, and such a text was judged by what trees it lacked (B931). Of the 10,000 benchmark
 proofs, 15 contain one, 2 of which run it (`says`): each of the 15 keeps the info trees, forks no helpers, and reuses no
-snapshot of its statement's other candidates. -/
+snapshot of its statement's other candidates. A text that names what runs library code that turns them off for a
+region in which tactics run counts too: a deriving handler, Lean's for `DecidableEq` or Mathlib's for `Countable` or
+`Encodable` (`deriving`), or a Verso docstring (`doc.verso`). There `lean`'s tactics keep the goals they solved, which
+those of a text whose trees the checker left out drop, as `lean`'s do where it has them (B939, B952); none of the
+10,000 benchmark proofs names either. -/
 def readsInfoTrees (text : String) : Bool :=
-  #["says", "try?", "∎", "#info_trees", "hint", "InfoTree", "InfoState", "infoState", "TryThis"].any fun name =>
-    (text.splitOn name).length > 1
+  #["says", "try?", "∎", "#info_trees", "hint", "InfoTree", "InfoState", "infoState", "TryThis", "deriving",
+    "doc.verso"].any fun name => (text.splitOn name).length > 1
 
 /-- Whether a text that follows `lead`, its trusted header's text, has info trees where `lean` has them: where it or its
 lead names what reads them (`readsInfoTrees`), or where the linters run, which read them (B937). Elsewhere the checker

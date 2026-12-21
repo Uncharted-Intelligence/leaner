@@ -7597,6 +7597,22 @@ class SpeedFeatures(unittest.TestCase):
                                          capture_output=True, text=True, timeout=300)
                     self.assertEqual(run.returncode == 0, ok, (name, run.stdout[-2000:], run.stderr[-2000:]))
 
+    def test_a_tactic_keeps_the_goals_it_solved_where_a_deriving_handler_turned_info_trees_off_as_in_lean(self):
+        # `deriving DecidableEq` elaborates its script with info trees off, where `lean`'s tactics keep the goals they
+        # solved. The checker, which leaves the trees out of a text that names nothing that reads them, dropped them
+        # there, and a tactic of the text's own that the script runs saw a list that `lean`'s does not: a candidate that
+        # `lean` refuses was accepted, and one that it accepts refused, its tactics in the candidate or in the trusted
+        # header (B952). A text that names `deriving` has the trees where `lean` has them. Stock v4.35.0 refuses p0 and
+        # accepts p1.
+        rows = []
+        for name, tactic in (("p0", "expect_unpruned"), ("p1", "expect_pruned")):
+            text = DERIVING_TACTICS + DERIVING_OVERRIDE.format(tactic)
+            rows.append(dict(id=f"inline {name}", target="t", statement="True", cmd=text + DERIVING))
+            rows.append(dict(id=f"header {name}", target="t", statement="True", header=text, cmd=DERIVING))
+        verdicts = {v["id"]: v for v in batch(rows, "--mode", "pool", "--jobs", "1")}
+        for row in rows:
+            self.assertEqual(verdicts[row["id"]]["ok"], row["id"].endswith("p1"), verdicts[row["id"]])
+
 
 BUSY = ("theorem proof : True := by\n"
         "  run_tac do\n"
