@@ -1838,7 +1838,8 @@ LEAN_EXPORT lean_obj_res lean_turbo_unpin_cpu(lean_obj_arg w) {
    (`Lean.Turbo.infoTreesLeftOut`): the thread's own, as one process elaborates texts on several threads at once, as a
    batch's trusted headers before its workers fork (`--warm-contexts`), and each text sets it for its length (B943). It
    is 0 wherever the checker sets nothing, as in Leaner's `lean`, `lake` and language server, which keep Lean's info
-   trees as stock does (B951). A process that forks keeps the forking thread's. */
+   trees as stock does (B951). A process that forks keeps the forking thread's, and a task started through
+   `IO.asTask`, `IO.mapTask` or `IO.bindTask` runs with that of the thread that starts it (`runtime/io.cpp`, B978). */
 #include <lean/lean.h>
 static __thread uint8_t g_turbo_info_trees_left_out = 0;
 LEAN_EXPORT uint8_t lean_turbo_info_trees_left_out(void) { return g_turbo_info_trees_left_out; }

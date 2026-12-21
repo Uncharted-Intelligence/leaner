@@ -7719,6 +7719,50 @@ class SpeedFeatures(unittest.TestCase):
             self.assertIn("the command in the task failed", str(verdicts["expect_unpruned"]["errors"]), mode)
             self.assertTrue(verdicts["expect_pruned"]["ok"], (mode, verdicts["expect_pruned"]))
 
+    def test_a_tactic_run_by_hand_in_an_io_task_on_another_thread_drops_the_goals_it_solved_as_in_lean(self):
+        # A task that a text's code starts by hand, with `IO.asTask`, `IO.mapTask` or `IO.bindTask` of a monad that it
+        # runs itself with a copy of its state, ran on another thread with `infoTreesLeftOut` unset, where the checker
+        # had left the info trees out of the text: its tactics kept the goals they solved, where `lean`'s, whose copy of
+        # the state has the trees, drop them. Where tasks run on other threads (the pool with `--mt-workers`,
+        # `--mode inline`, the tactic server), a candidate that `lean` refuses was accepted, and one that it accepts
+        # refused (B978). Such a task now runs with the flag of the thread that started it (`runtime/io.cpp`). Stock
+        # v4.35.0 refuses the `expect_unpruned` file ("in the task: the solved goal was pruned") and accepts the
+        # `expect_pruned` one.
+        in_io_task = (
+            "-- `t` run on a goal of its own, by hand, with a copy of the state, as code that runs a monad by hand "
+            "does: an action that\n-- fails where `t` failed.\n"
+            "open Lean Elab Tactic Meta Term in\ndef byHand (t : Syntax) : TacticM (IO Unit) := do\n"
+            "  let ctx ← readThe Core.Context\n  let st ← getThe Core.State\n"
+            "  let act : TermElabM Unit := do\n    let g ← mkFreshExprMVar (mkConst ``True)\n"
+            "    discard <| Tactic.run g.mvarId! (evalTactic t)\n"
+            "  return do\n    let (_, st') ← ((act.run {} {}).run {} {}).toIO ctx st\n"
+            "    for m in st'.messages.toList do\n"
+            "      if m.severity == .error then throw (IO.userError (← m.data.toString))\n\n"
+            "-- Runs `t` that way in tasks started with `IO.asTask`, `IO.mapTask` and `IO.bindTask`, and fails where "
+            "it failed.\n"
+            "open Lean Elab Tactic in\nelab \"in_io_task \" t:tactic : tactic => do\n  let io ← byHand t\n"
+            "  let starts : List (BaseIO (Task (Except IO.Error Unit))) := [IO.asTask io,\n"
+            "    IO.mapTask (fun _ => io) (.pure ()), IO.bindTask (.pure ()) (fun _ => do io; return .pure (.ok ()))]\n"
+            "  for start in starts do\n"
+            "    if let .error e := (← IO.wait (← start)) then throwError m!\"in the task: {e}\"\n\n")
+        rows = [dict(id=tactic, target="t", statement="True",
+                     cmd=DERIVING_TACTICS + in_io_task + f"theorem t : True := by\n  in_io_task {tactic} push_solved\n"
+                     "  trivial\n")
+                for tactic in ("expect_unpruned", "expect_pruned")]
+        for mode in (("--mode", "pool", "--mt-workers"), ("--mode", "inline"), ("--mode", "pool")):
+            verdicts = {v["id"]: v for v in batch(rows, *mode, "--jobs", "1")}
+            self.assertFalse(verdicts["expect_unpruned"]["ok"], (mode, verdicts["expect_unpruned"]))
+            self.assertIn("the solved goal was pruned", str(verdicts["expect_unpruned"]["errors"]), mode)
+            self.assertTrue(verdicts["expect_pruned"]["ok"], (mode, verdicts["expect_pruned"]))
+        with Server("--mode", "tactic") as p:
+            root = p.call(op="init", decl="theorem t : True := by", preamble=DERIVING_TACTICS + in_io_task)
+            refused = p.call(op="apply", state=root["state"], tactic="in_io_task expect_unpruned push_solved")
+            self.assertIn("error", refused, refused)
+            self.assertIn("the solved goal was pruned", str(refused), refused)
+            kept = p.call(op="apply", state=root["state"], tactic="in_io_task expect_pruned push_solved")
+            self.assertNotIn("error", kept, kept)
+            self.assertTrue(p.call(op="apply", state=kept["state"], tactic="trivial").get("proved"), kept)
+
     def test_a_suggester_s_tactics_keep_the_goals_they_solved_as_in_lean(self):
         # Lean runs the code suggesters of documentation with the info trees off, for each code element that
         # `Lean.Doc.elabInline` or `elabBlock` elaborates, so their tactics keep the goals they solved. A text reached

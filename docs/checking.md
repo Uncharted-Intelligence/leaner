@@ -291,12 +291,14 @@ suggester of the text's own, and, through Lean's `suggestLean` and
 `suggestLeanTermBlock`, which elaborate a code element that is one name, those
 of the auto-params of the constant it names. So do the tactics of a task
 that its code starts through `Core.wrapAsync` (`asTask`, `TacticM.par`) or
-`Command.wrapAsync`, on whatever thread it runs; a task that it starts with
-`IO.asTask` or `Task.spawn` of a monad that it runs by hand does so too where
-tasks run on the thread that starts them, as in a pool's workers, but keeps the
-goals it solved where it runs on another thread (`--mt-workers`, the resident
-checker's `--mt-worker`, the tactic server), and can there be judged otherwise
-than by `lean`. Leaner's `lean`, `lake` and
+`Command.wrapAsync`, or by hand with `IO.asTask`, `IO.mapTask` or
+`IO.bindTask`, on whatever thread it runs; a task that it starts with
+`Task.spawn`, `Task.map` or `Task.bind`, of a pure function that runs a monad
+by hand, does so too where tasks run on the thread that starts them, as in a
+pool's workers, but keeps the goals it solved where it runs on another thread
+(`--mt-workers`, `--mode inline`, the resident checker's `--mt-worker`, the
+tactic server), and can there be judged otherwise than by `lean`. Leaner's
+`lean`, `lake` and
 language server keep Lean's info trees, and their tactics drop and keep goals
 as Lean's. A candidate's main module has no name, where `lean FILE`
 names it after the file's path: a hygienic name that a macro introduces, as `+`

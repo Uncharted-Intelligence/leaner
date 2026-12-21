@@ -294,7 +294,7 @@ index 512ba0f..40a6d13 100644
          setEnv env
          return
 diff --git a/src/Lean/CoreM.lean b/src/Lean/CoreM.lean
-index ce7c637..cfea7c5 100644
+index ce7c637..7a17ac9 100644
 --- a/src/Lean/CoreM.lean
 +++ b/src/Lean/CoreM.lean
 @@ -2,6 +2,7 @@
@@ -305,7 +305,7 @@ index ce7c637..cfea7c5 100644
  -/
  module
  
-@@ -15,6 +16,320 @@ import Lean.Compiler.NoncomputableAttr
+@@ -15,6 +16,322 @@ import Lean.Compiler.NoncomputableAttr
  public section
  
  namespace Lean
@@ -498,12 +498,14 @@ index ce7c637..cfea7c5 100644
 +(`Engine.runCmdM`) or a trusted statement (`expectedType`, B961), on the thread that elaborates it, each thread having
 +its own: one process elaborates texts on several threads at once, as a batch's trusted headers before its workers fork
 +(`--warm-contexts`, B943). A task made by `Core.wrapAsync` (`asTask`, `TacticM.par`, a theorem's proof) or
-+`Command.wrapAsync` runs with the flag of the thread that made it (`withInfoTreesLeftOutOf`, B962, B966); one that code
-+starts otherwise, with `IO.asTask` or `Task.spawn` of a monad that it runs by hand, has the flag of the thread that
-+made it where tasks run on that thread, as in a pool's workers, but has it unset where it runs on another
-+(`--mt-workers`, the resident checker's `--mt-worker`, the tactic server), and there its tactics keep the goals they
-+solved where `lean`'s drop them (B968). Elsewhere, in Leaner's `lean`, `lake` and language server, nothing sets it, and
-+Lean's info trees are as stock's (B951). The bootstrap compiler, which interprets this module, has none. -/
++`Command.wrapAsync` runs with the flag of the thread that made it (`withInfoTreesLeftOutOf`, B962, B966), and so does
++one that code starts by hand with `IO.asTask`, `IO.mapTask` or `IO.bindTask` (`runtime/io.cpp`, B978). One started
++with `Task.spawn`, `Task.map` or `Task.bind`, of a pure function that runs a monad by hand, has the flag of the thread
++that made it where tasks run on that thread, as in a pool's workers, but has it unset where they run on another
++(`--mt-workers`, `--mode inline`, the resident checker's `--mt-worker`, the tactic server), and there its tactics keep
++the goals they solved where `lean`'s drop them (B968, B976). Elsewhere, in Leaner's `lean`, `lake` and language server,
++nothing sets it, and Lean's info trees are as stock's (B951). The bootstrap compiler, which interprets this module, has
++none. -/
 +@[inline] def infoTreesLeftOut : BaseIO Bool :=
 +  if Internal.isStage0 () then pure false else infoTreesLeftOutNative
 +
@@ -626,7 +628,7 @@ index ce7c637..cfea7c5 100644
  register_builtin_option diagnostics : Bool := {
    defValue := false
    descr    := "collect diagnostic information"
-@@ -351,11 +666,18 @@ instance : Elab.MonadInfoTree CoreM where
+@@ -351,11 +668,18 @@ instance : Elab.MonadInfoTree CoreM where
  @[inline] def modifyInstLevelValueCache (f : InstantiateLevelCache → InstantiateLevelCache) : CoreM Unit :=
    modifyCache fun ⟨c₁, c₂⟩ => ⟨c₁, f c₂⟩
  
@@ -645,7 +647,7 @@ index ce7c637..cfea7c5 100644
    modifyInstLevelTypeCache fun s => s.insert c.name (us, r)
    return r
  
-@@ -366,6 +688,7 @@ def instantiateValueLevelParams (c : ConstantInfo) (us : List Level) (allowOpaqu
+@@ -366,6 +690,7 @@ def instantiateValueLevelParams (c : ConstantInfo) (us : List Level) (allowOpaqu
    unless c.hasValue (allowOpaque := allowOpaque) do
      throwError "Not a definition or theorem: {.ofConstName c.name}"
    let r := c.instantiateValueLevelParams! us (allowOpaque := allowOpaque)
@@ -653,7 +655,7 @@ index ce7c637..cfea7c5 100644
    modifyInstLevelValueCache fun s => s.insert c.name (us, r)
    return r
  
-@@ -386,10 +709,18 @@ structure SavedState extends State where
+@@ -386,10 +711,18 @@ structure SavedState extends State where
    passedHeartbeats : Nat
  deriving Nonempty
  
@@ -673,7 +675,7 @@ index ce7c637..cfea7c5 100644
  /--
  Incremental reuse primitive: if `reusableResult?` is `none`, runs `act` and returns its result
  together with the saved monadic state after `act` including the heartbeats used by it. If
-@@ -408,13 +739,16 @@ itself after calling `act` as well as by reuse-handling code such as the one sup
+@@ -408,13 +741,16 @@ itself after calling `act` as well as by reuse-handling code such as the one sup
      (act : CoreM α) : CoreM (α × SavedState) := do
    if let some (val, state) := reusableResult? then
      set state.toState
@@ -691,7 +693,7 @@ index ce7c637..cfea7c5 100644
    return (a, { toState := s, passedHeartbeats := stopHeartbeats - startHeartbeats })
  
  /-- Restore backtrackable parts of the state. -/
-@@ -478,6 +812,8 @@ heartbeat tracking (e.g. `SynthInstance`).
+@@ -478,6 +814,8 @@ heartbeat tracking (e.g. `SynthInstance`).
    if let some tk := (← read).cancelTk? then
      if (← tk.isSet) then
        throwInterruptException
@@ -700,7 +702,7 @@ index ce7c637..cfea7c5 100644
  
  /-- withIncRecDepth for a monad `m` such that `[MonadControlT CoreM n]`.
  Also checks for cancellation, so that recursive elaboration functions
-@@ -502,7 +838,17 @@ def checkMaxHeartbeatsCore (moduleName : String) (optionName : Name) (max : Nat)
+@@ -502,7 +840,17 @@ def checkMaxHeartbeatsCore (moduleName : String) (optionName : Name) (max : Nat)
    unless max == 0 do
      let numHeartbeats ← IO.getNumHeartbeats
      if numHeartbeats - (← read).initHeartbeats > max then
@@ -718,7 +720,7 @@ index ce7c637..cfea7c5 100644
  
  def checkMaxHeartbeats (moduleName : String) : CoreM Unit := do
    checkMaxHeartbeatsCore moduleName `maxHeartbeats (← read).maxHeartbeats
-@@ -584,12 +930,14 @@ def wrapAsync {α : Type} (act : α → CoreM β) (cancelTk? : Option IO.CancelT
+@@ -584,12 +932,14 @@ def wrapAsync {α : Type} (act : α → CoreM β) (cancelTk? : Option IO.CancelT
    let ctx ← read
    let ctx := { ctx with cancelTk? }
    let heartbeats := (← IO.getNumHeartbeats) - ctx.initHeartbeats
@@ -735,7 +737,7 @@ index ce7c637..cfea7c5 100644
  
  /-- Option for capturing output to stderr during elaboration. -/
  register_builtin_option stderrAsMessages : Bool := {
-@@ -743,7 +1091,9 @@ private def compileDeclsImpl (declNames : Array Name) : CoreM Unit := do
+@@ -743,7 +1093,9 @@ private def compileDeclsImpl (declNames : Array Name) : CoreM Unit := do
  -- `ref?` is used for error reporting if available
  def compileDecls (decls : Array Name) (logErrors := true) : CoreM Unit := do
    let env ← getEnv
@@ -746,7 +748,7 @@ index ce7c637..cfea7c5 100644
      let _ ← traceBlock "compiler env" (← getEnv).checked
      doCompile
      return
-@@ -757,6 +1107,12 @@ def compileDecls (decls : Array Name) (logErrors := true) : CoreM Unit := do
+@@ -757,6 +1109,12 @@ def compileDecls (decls : Array Name) (logErrors := true) : CoreM Unit := do
        doCompile
      finally
        res.commitChecked (← getEnv)
@@ -759,7 +761,7 @@ index ce7c637..cfea7c5 100644
    let t ← BaseIO.mapTask checkAct env.checked
    -- Do not display reporting range; most uses of `addDecl` are for registering auxiliary decls
    -- users should not worry about and other callers can add a separate task with ranges
-@@ -858,9 +1214,26 @@ def logMessageKind (kind : Name) : CoreM Bool := do
+@@ -858,9 +1216,26 @@ def logMessageKind (kind : Name) : CoreM Bool := do
      modify fun s => { s with messages.loggedKinds := s.messages.loggedKinds.insert kind }
      return true
  
@@ -2285,7 +2287,7 @@ index 4cc6fac..a8c2e20 100644
          }
      }
 diff --git a/src/runtime/io.cpp b/src/runtime/io.cpp
-index 422e31c..a71763c 100644
+index 422e31c..a70bf0c 100644
 --- a/src/runtime/io.cpp
 +++ b/src/runtime/io.cpp
 @@ -1286,6 +1286,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_create_tempfile(lean_object * /* w */) {
@@ -2331,43 +2333,61 @@ index 422e31c..a71763c 100644
      } else {
          obj_res res = lean_io_result_mk_ok(mk_string(req.path));
          uv_fs_req_cleanup(&req);
-@@ -1547,10 +1554,45 @@ static obj_res lean_io_as_task_fn(obj_arg act, obj_arg) {
+@@ -1547,10 +1554,63 @@ static obj_res lean_io_as_task_fn(obj_arg act, obj_arg) {
      return object_ref(r.raw(), true).steal();
  }
  
 +/* Leaner (B294): a task started while a checked elaboration logs its charges, or by a task that belongs to one, belongs
 +   to that elaboration, so that a heartbeat limit's overflow in it counts for that elaboration only (`runtime/turbo.c`).
-+   Without an owner (always in plain `lean`) a task is started as in Lean. */
++   Leaner (B978): a task runs with the `infoTreesLeftOut` flag of the thread that started it (`runtime/turbo.c`), as a
++   task that `Core.wrapAsync` makes does (`Lean.Turbo.withInfoTreesLeftOutOf`): where the checker leaves out of a text
++   the info trees that `lean` has, a task that the text's code started by hand (`IO.asTask` of a monad that it runs
++   itself) ran on another thread with the flag unset, and its tactics kept the goals they solved where `lean`'s, whose
++   copy of the state has the trees, drop them. Without an owner and with the flag unset (always in plain `lean`) a task
++   is started as in Lean. */
 +extern "C" uint64_t lean_turbo_charge_owner(void);
 +extern "C" uint64_t lean_turbo_swap_charge_owner(uint64_t owner);
++extern "C" uint8_t lean_turbo_info_trees_left_out(void);
++extern "C" uint8_t lean_turbo_swap_info_trees_left_out(uint8_t left_out);
 +
 +namespace {
++/* What a task takes from the thread that started it, `tag` = 2 * owner + flag: its owner, where it has one, and the
++   flag, each set for the task's length. */
 +struct turbo_owned_task_scope {
-+    uint64_t m_previous;
-+    explicit turbo_owned_task_scope(b_obj_arg owner) : m_previous(lean_turbo_swap_charge_owner(lean_unbox(owner))) {}
-+    ~turbo_owned_task_scope() { lean_turbo_swap_charge_owner(m_previous); }
++    uint64_t m_owner;
++    uint64_t m_previous_owner = 0;
++    uint8_t m_previous_left_out;
++    explicit turbo_owned_task_scope(b_obj_arg tag) : m_owner(lean_unbox(tag) >> 1) {
++        if (m_owner != 0) m_previous_owner = lean_turbo_swap_charge_owner(m_owner);
++        m_previous_left_out = lean_turbo_swap_info_trees_left_out(lean_unbox(tag) & 1);
++    }
++    ~turbo_owned_task_scope() {
++        lean_turbo_swap_info_trees_left_out(m_previous_left_out);
++        if (m_owner != 0) lean_turbo_swap_charge_owner(m_previous_owner);
++    }
 +};
 +}
 +
-+/* {α : Type} (act : BaseIO α) (owner : USize) (_ : IO.RealWorld) : α */
-+static obj_res lean_io_as_task_owned_fn(obj_arg act, obj_arg owner, obj_arg) {
-+    turbo_owned_task_scope scope(owner);
++/* {α : Type} (act : BaseIO α) (tag : USize) (_ : IO.RealWorld) : α */
++static obj_res lean_io_as_task_owned_fn(obj_arg act, obj_arg tag, obj_arg) {
++    turbo_owned_task_scope scope(tag);
 +    object_ref r(apply_1(act, io_mk_world()));
 +    return object_ref(r.raw(), true).steal();
 +}
 +
-+/* The closure of `fn` (arity 2) on `f`, or, when the calling thread's elaboration owns the task it starts, the closure
-+   of `owned_fn` (arity 3) on `f` and that owner. */
++/* The closure of `fn` (arity 2) on `f`, or, when the calling thread's elaboration owns the task it starts or the
++   thread's `infoTreesLeftOut` is set, the closure of `owned_fn` (arity 3) on `f` and what the task takes from it. */
 +static object * turbo_task_closure(void * fn, void * owned_fn, obj_arg f) {
 +    uint64_t owner = lean_turbo_charge_owner();
-+    if (owner == 0) {
++    uint8_t left_out = lean_turbo_info_trees_left_out();
++    if (owner == 0 && left_out == 0) {
 +        object * c = lean_alloc_closure(fn, 2, 1);
 +        lean_closure_set(c, 0, f);
 +        return c;
 +    }
 +    object * c = lean_alloc_closure(owned_fn, 3, 2);
 +    lean_closure_set(c, 0, f);
-+    lean_closure_set(c, 1, lean_box(owner));
++    lean_closure_set(c, 1, lean_box(owner * 2 + (left_out != 0)));
 +    return c;
 +}
 +
@@ -2379,13 +2399,13 @@ index 422e31c..a71763c 100644
      object * t = lean_task_spawn_core(c, lean_unbox(prio), /* keep_alive */ true);
      return t;
  }
-@@ -1561,18 +1603,23 @@ static obj_res lean_io_bind_task_fn(obj_arg f, obj_arg a) {
+@@ -1561,18 +1621,23 @@ static obj_res lean_io_bind_task_fn(obj_arg f, obj_arg a) {
      return object_ref(r.raw(), true).steal();
  }
  
-+/* {α β : Type} (f : α → BaseIO β) (owner : USize) (a : α) : β */
-+static obj_res lean_io_bind_task_owned_fn(obj_arg f, obj_arg owner, obj_arg a) {
-+    turbo_owned_task_scope scope(owner);
++/* {α β : Type} (f : α → BaseIO β) (tag : USize) (a : α) : β */
++static obj_res lean_io_bind_task_owned_fn(obj_arg f, obj_arg tag, obj_arg a) {
++    turbo_owned_task_scope scope(tag);
 +    object_ref r(apply_2(f, a, io_mk_world()));
 +    return object_ref(r.raw(), true).steal();
 +}
