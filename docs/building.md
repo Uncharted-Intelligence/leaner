@@ -318,7 +318,12 @@ reports `library not found for -lBogus`.
   module sees too. A file that uses one is rejected by
   Lean and accepted by Leaner, and one that declares one of those names is
   rejected by Leaner ('has already been declared') and accepted by Lean. None
-  of them is an axiom, so what such a file proves holds in Lean's logic. Lean
+  of them is an axiom, so what such a file proves holds in Lean's logic.
+  Leaner lacks a few of Lean's constants in turn: after `import Lean`, the
+  public `Lean.Meta.SynthInstance.synth._unsafe_rec`, as Leaner's `synth` no
+  longer calls itself, and after `import Mathlib` 104 private ones, most of
+  them matchers and auxiliary definitions of functions that Leaner changed. A
+  file that uses one is rejected by Leaner and accepted by Lean. Lean
   rejects as unknown the ten options Leaner adds: `synthInstance.sharedScope`,
   `synthInstance.sharedDefEqWorkAdmission`, `synthInstance.stuckMemo`,
   `whnf.openTermCache`, `extraModUses.record`, `checkVariableBinders`,
