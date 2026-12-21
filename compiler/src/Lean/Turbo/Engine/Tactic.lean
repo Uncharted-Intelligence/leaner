@@ -351,7 +351,7 @@ to failures -- elaboration reports most problems that way rather than by
 throwing, and a search server that ignored them would hand back states built on
 errors. It runs without info trees, as a checked run does, unless `text` (the request's source) or the proof's `init`
 names what reads them for a verdict (`Lean.Turbo.readsInfoTrees`, B916, B933), and then keeps them as a candidate does
-(`Lean.Turbo.withInfoTreesKept`, B944). -/
+(`Lean.Turbo.withInfoTreesLeftOut`, B944). -/
 def runCmdM (warm : Command.State) (fresh : Fresh) (proof? : Option ProofState)
     (tk? : Option IO.CancelToken) (x : Command.CommandElabM α) (source : String := "")
     (setLibrary : Bool := true) (text : String := source) : IO (Except String α) := do
@@ -389,7 +389,7 @@ def runCmdM (warm : Command.State) (fresh : Fresh) (proof? : Option ProofState)
                    openDecls := ps.scope.openDecls, levelNames := ps.scope.levelNames } }
   -- On this thread, which may be one of a request's lanes: where code of the step turns them off, its tactics keep the
   -- goals they solved, as `lean`'s do (B944).
-  match ← Lean.Turbo.withInfoTreesKept trees (((logging x).run cmdCtx).run cs).toIO' with
+  match ← Lean.Turbo.withInfoTreesLeftOut (!trees) (((logging x).run cmdCtx).run cs).toIO' with
   | .ok (a?, st) =>
     fresh.set (st.ngen, st.nextMacroScope)
     match a?, ← loggedErrors st with

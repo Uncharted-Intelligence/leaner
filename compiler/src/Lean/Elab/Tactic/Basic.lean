@@ -174,10 +174,11 @@ def mkInitialTacticInfo (stx : Syntax) : TacticM (TacticM Info) := do
 
 @[inline] def withTacticInfoContext (stx : Syntax) (x : TacticM α) : TacticM α := do
   let mkInfo ← mkInitialTacticInfo stx
-  -- Leaner: where the checker leaves out the info trees that `lean` has (`Turbo.infoTreesKept`), the tactic drops the
+  -- Leaner: where the checker leaves out the info trees that `lean` has (`Turbo.infoTreesLeftOut`), the tactic drops the
   -- goals that it solved when it ends, also by an exception, as `mkInfo` drops them where `lean` records its info: code
-  -- that reads the goals after it, as a tactic of the text's own may, finds those that `lean` leaves (B939).
-  if !(← getInfoState).enabled && !(← Turbo.infoTreesKept) then
+  -- that reads the goals after it, as a tactic of the text's own may, finds those that `lean` leaves (B939). Elsewhere,
+  -- as in Leaner's `lean`, it keeps them where the trees are off, as stock's does (B951).
+  if !(← getInfoState).enabled && (← Turbo.infoTreesLeftOut) then
     try x finally pruneSolvedGoals
   else
     withInfoContext x mkInfo

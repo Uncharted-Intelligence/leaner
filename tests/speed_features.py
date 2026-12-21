@@ -111,6 +111,25 @@ CHARGES_LIB = ("class Deep (α : Type) : Prop\nclass Goal (α : Type) : Prop\n"
                "    if k % 2 == 1 then `(Array (nest% $m)) else `(List (nest% $m))\n")
 
 
+# A tactic of the text's own that `deriving DecidableEq`'s script runs, through `macro_rules` on `subst`: `{}` is
+# `expect_unpruned` or `expect_pruned`, which reads the goals after `push_solved` adds one that it solved (B951, B952).
+DERIVING_TACTICS = ('open Lean Elab Tactic Meta in\n'
+                    'elab "push_solved" : tactic => do\n'
+                    '  let m ← mkFreshExprMVar (some (mkConst ``Nat))\n'
+                    '  m.mvarId!.assign (mkNatLit 0)\n'
+                    '  setGoals ((← getGoals) ++ [m.mvarId!])\n\n'
+                    'open Lean Elab Tactic in\n'
+                    'elab "expect_unpruned " t:tactic : tactic => do\n'
+                    '  evalTactic t\n'
+                    '  if (← getGoals).length < 2 then throwError "the solved goal was pruned"\n\n'
+                    'open Lean Elab Tactic in\n'
+                    'elab "expect_pruned " t:tactic : tactic => do\n'
+                    '  evalTactic t\n'
+                    '  if (← getGoals).length ≥ 2 then throwError "the solved goal was kept"\n\n')
+DERIVING_OVERRIDE = 'macro_rules\n  | `(tactic| subst $hs*) => `(tactic| {} push_solved)\n\n'
+DERIVING = 'inductive T where\n  | mk (n : Nat)\n  deriving DecidableEq\n\ntheorem t : True := trivial'
+
+
 class Server:
     def __init__(self, *args, env=None):
         self.scratch = tempfile.TemporaryDirectory(prefix="leaner-speed-")
@@ -7462,7 +7481,7 @@ class SpeedFeatures(unittest.TestCase):
 
     def test_headers_prepared_at_once_each_keep_their_own_info_trees(self):
         # `--warm-contexts` elaborates a batch's trusted headers on several threads of one process before the workers
-        # fork. Whether the text being elaborated has info trees where `lean` has them (`Lean.Turbo.infoTreesKept`) was
+        # fork. Whether the text being elaborated has info trees where `lean` has them (`Lean.Turbo.infoTreesLeftOut`) was
         # the process's, which each header set for its length and then put back: a header that names `try?` and turns
         # them off found it unset by the headers beside it when it proved a theorem, whose proof `lean` elaborates with
         # them, so that `fail_if_success try?` succeeded, and its candidate, which `lean` refuses, was accepted (B943).
@@ -7528,7 +7547,7 @@ class SpeedFeatures(unittest.TestCase):
     def test_a_tactic_keeps_the_goals_it_solved_where_code_turned_info_trees_off_as_in_lean(self):
         # Where code of a text that has info trees where `lean` has them turned them off, `lean`'s tactics record
         # nothing and leave the goals they solved, as the checker's do in a candidate, which sets
-        # `Lean.Turbo.infoTreesKept` for its length (B939). The tactic server did not set it for a step that names what
+        # `Lean.Turbo.infoTreesLeftOut` for its length (B939). The tactic server did not set it for a step that names what
         # reads them, and its tactics dropped those goals: one of the proof's own that expects a goal left refused a
         # proof that `lean` accepts (B944); nor did `check-proof` (`resident.py`,
         # `BatchTests.test_a_proof_checked_alone_keeps_the_goals_it_solved_where_code_turned_info_trees_off`).
@@ -7546,6 +7565,37 @@ class SpeedFeatures(unittest.TestCase):
             step = p.call(op="apply", state=root["state"], tactic=steps.replace("\n  ", "\n"))
             self.assertNotIn("error", step, step)
             self.assertTrue(step.get("proved"), step)
+
+    def test_leaners_lean_keeps_the_goals_a_tactic_solved_where_info_trees_are_off_as_lean_does(self):
+        # Outside the checker, as in Leaner's own `lean`, nothing leaves the info trees out, and a tactic drops the goals
+        # it solved only where it records itself in them, as Lean's does. B939's rule dropped them wherever the trees were
+        # off but where the checker had said that it kept them, which it never says there: after code turned them off,
+        # in a theorem's proof or in the commands before one that no task elaborates, and where `deriving DecidableEq`
+        # elaborates its script with them off, a file that Lean refuses compiled and one that it accepts failed (B951).
+        # The verdicts are stock v4.35.0's on the same files.
+        tactics = ('open Lean Elab Tactic in\nelab "expect_unpruned " t:tactic : tactic => do\n  evalTactic t\n'
+                   '  if (← getGoals).isEmpty then throwError "the solved goal was pruned"\n\n'
+                   'open Lean Elab Tactic in\nelab "close_all " t:tactic : tactic => do\n  evalTactic t\n'
+                   '  unless (← getGoals).isEmpty do throwError "close_all: {(← getGoals).length} goal(s) left"\n')
+        off = "\nopen Lean Elab Command in\nrun_cmd modifyInfoState fun s => { s with enabled := false }\n\n"
+        proof = "theorem proof : ∃ n : Nat, n = 2 := by\n  {}apply Exists.intro\n  {} (exact rfl)\n"
+        files = {}
+        for tactic, kept in (("close_all", False), ("expect_unpruned", True)):
+            turned_off = "run_tac Lean.Elab.modifyInfoState fun s => { s with enabled := false }\n  "
+            files[f"proof-{tactic}"] = (tactics + "\n" + proof.format(turned_off, tactic), kept)
+            files[f"command-{tactic}"] = (tactics + off + "set_option Elab.async false\n\n" + proof.format("", tactic), kept)
+            # A theorem's proof that a task elaborates has them, whatever the commands before it did.
+            files[f"task-{tactic}"] = (tactics + off + proof.format("", tactic), not kept)
+        for name, tactic in (("p0", "expect_unpruned"), ("p1", "expect_pruned")):
+            files[f"deriving-{name}"] = (DERIVING_TACTICS + DERIVING_OVERRIDE.format(tactic) + DERIVING + "\n", name == "p1")
+        with tempfile.TemporaryDirectory(prefix="leaner-trees-") as directory:
+            for name, (text, ok) in files.items():
+                with self.subTest(file=name):
+                    path = os.path.join(directory, name + ".lean")
+                    Path(path).write_text("import Lean\n" + text)
+                    run = subprocess.run([LEAN, "-j1", "-DautoImplicit=false", "-DrelaxedAutoImplicit=false", path],
+                                         capture_output=True, text=True, timeout=300)
+                    self.assertEqual(run.returncode == 0, ok, (name, run.stdout[-2000:], run.stderr[-2000:]))
 
 
 BUSY = ("theorem proof : True := by\n"

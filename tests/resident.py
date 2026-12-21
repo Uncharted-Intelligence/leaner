@@ -624,7 +624,7 @@ class BatchTests(unittest.TestCase):
 
     def test_a_proof_checked_alone_keeps_the_goals_it_solved_where_code_turned_info_trees_off(self):
         # As `SpeedFeatures.test_a_tactic_keeps_the_goals_it_solved_where_code_turned_info_trees_off_as_in_lean`, for
-        # `check-proof`, which did not set `Lean.Turbo.infoTreesKept` for a proof that names what reads info trees
+        # `check-proof`, which did not set `Lean.Turbo.infoTreesLeftOut` for a proof that names what reads info trees
         # (B944).
         header = ('open Lean Elab Tactic in\nelab "expect_unpruned " t:tactic : tactic => do\n  evalTactic t\n'
                   '  if (← getGoals).isEmpty then throwError "the solved goal was pruned"\n')

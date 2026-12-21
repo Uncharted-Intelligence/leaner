@@ -1107,17 +1107,18 @@ def readsInfoTrees (text : String) : Bool :=
   #["says", "try?", "∎", "#info_trees", "hint", "InfoTree", "InfoState", "infoState", "TryThis"].any fun name =>
     (text.splitOn name).length > 1
 
-/-- Whether a text that follows `lead`, its trusted header's text, has info trees where `lean` has them
-(`Lean.Turbo.infoTreesKept`): where it or its lead names what reads them (`readsInfoTrees`), or where the linters run,
-which read them (B937). -/
+/-- Whether a text that follows `lead`, its trusted header's text, has info trees where `lean` has them: where it or its
+lead names what reads them (`readsInfoTrees`), or where the linters run, which read them (B937). Elsewhere the checker
+leaves them out (`Lean.Turbo.infoTreesLeftOut`). -/
 def keepsInfoTrees (text lead : String) : IO Bool :=
   return readsInfoTrees text || readsInfoTrees lead || (← reuseConfigRef.get).linters
 
-/-- `act` with `infoTreesKept` set to `kept` on this thread, and put back after: by each path that elaborates a text, a
-candidate's (`runText`), a proof's (`checkProofOfMentioned`) or a tactic server's request (`Engine.runCmdM`), B944. -/
-def withInfoTreesKept (kept : Bool) (act : IO α) : IO α := do
-  let saved ← swapInfoTreesKept kept
-  try act finally discard <| swapInfoTreesKept saved
+/-- `act` with `infoTreesLeftOut` set to `leftOut` on this thread, and put back after: by each path that elaborates a
+text, a candidate's (`runText`), a proof's (`checkProofOfMentioned`) or a tactic server's request (`Engine.runCmdM`),
+B944, B951. -/
+def withInfoTreesLeftOut (leftOut : Bool) (act : IO α) : IO α := do
+  let saved ← swapInfoTreesLeftOut leftOut
+  try act finally discard <| swapInfoTreesLeftOut saved
 
 /-- `each` elaborates a command in a state, with the function that it is given for that (`elaborateFileCommand`). -/
 private partial def runTextIn (cs : Command.State) (src : String) (header := false)
@@ -1250,15 +1251,15 @@ where
     if result.error.isSome || result.ended || (stop && result.messages.hasErrors) then return result
     loop ctx locals next result (index + 1) old?.isSome (cmds.push stx)
 
-/-- `runTextIn`, with `infoTreesKept` set on this thread where the text has info trees where `lean` has them
-(`keepsInfoTrees`). -/
+/-- `runTextIn`, with `infoTreesLeftOut` set on this thread where the checker leaves out the info trees that `lean` has
+in the text (where it does not keep them, `keepsInfoTrees`). -/
 private def runText (cs : Command.State) (src : String) (header := false)
     (rl := false) (restrictOptions := rl) (snaps? : Option CandidateSnaps := none)
     (prefix? : Option (Nat × Array HeaderStep) := none)
     (record? : Option (Nat × IO.Ref (Array HeaderStep)) := none)
     (fileName := "<check>") (fileHeader := false) (lead := "")
     (each : (Command.State → IO Run) → Command.State → IO Run := fun elaborate cs => elaborate cs) : IO Run := do
-  withInfoTreesKept (← keepsInfoTrees src lead) <|
+  withInfoTreesLeftOut (!(← keepsInfoTrees src lead)) <|
     runTextIn cs src header rl restrictOptions snaps? prefix? record? fileName fileHeader lead each
 
 private def diagnostics (run : Run) : IO Result := do
@@ -2460,7 +2461,7 @@ private def runCandidate (cs : Command.State) (cmd : String) (rl : Bool) (snaps 
   -- where the other candidates of its context do not makes its snapshots in a store of its own: restored, theirs end
   -- without them (B916).
   let reads := readsInfoTrees cmd
-  -- Its theorems' proofs have them wherever it keeps them, whatever its header's code did (`infoTreesKept`, B937).
+  -- Its theorems' proofs have them wherever it keeps them, whatever its header's code did (`infoTreesLeftOut`, B937).
   let trees := (← keepsInfoTrees cmd lead) || cs.infoState.enabled
   let own := reads && !cs.infoState.enabled
   let (run, spent, again, settled) ← elaborateDoingTheWork cs (fun run => run.error.isSome || run.messages.hasErrors)
@@ -2602,7 +2603,7 @@ private def checkProofOfMentioned (prepared : PreparedTheorem) (proof : String)
     let initial := if reads && !prepared.state.infoState.enabled then
       { prepared.state with infoState.enabled := true } else prepared.state
     -- Where its code turns them off, its tactics keep the goals they solved, as `lean`'s do (B944).
-    let (elaborated, _, _, settled) ← withInfoTreesKept (← keepsInfoTrees proof prepared.lead) <|
+    let (elaborated, _, _, settled) ← withInfoTreesLeftOut (!(← keepsInfoTrees proof prepared.lead)) <|
       elaborateDoingTheWork initial
         (fun | .ok (_, state) => state.messages.hasErrors | .error _ => true)
         (fun _ text => .error (.error .missing text)) (beforeAgain := setLibraryState prepared.library)
