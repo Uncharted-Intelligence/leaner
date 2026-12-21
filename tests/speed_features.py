@@ -7619,6 +7619,25 @@ class SpeedFeatures(unittest.TestCase):
         for row in rows:
             self.assertEqual(verdicts[row["id"]]["ok"], row["id"].endswith("p1"), verdicts[row["id"]])
 
+    def test_a_tactic_keeps_the_goals_it_solved_where_library_code_reached_by_other_names_turned_info_trees_off(self):
+        # B952 kept the info trees for a text that names `deriving` or `doc.verso`, which run library code that turns
+        # them off around tactics, but a text reaches that code by other names: `Lean.Elab.applyDerivingHandlers` runs
+        # `DecidableEq`'s handler, and `docs_to_verso` elaborates a docstring's `{given}` terms as Verso. There the
+        # checker's tactics dropped the goals they solved, where `lean`'s keep them: a candidate that `lean` refuses
+        # was accepted, and one that it accepts refused (B960). The names now match in any case, with `DocStringOf`.
+        # Stock v4.35.0 gave these verdicts to these texts after `import Lean`.
+        verso = ('/-- {{given}}`x := (by {} push_solved; exact 0) : Nat` -/\ndef foo := 1\n\ndocs_to_verso foo\n\n'
+                 'theorem t : True := trivial\n')
+        apply = (DERIVING_OVERRIDE + 'inductive T where\n  | mk (n : Nat)\n\n'
+                 'run_cmd Lean.Elab.applyDerivingHandlers ``DecidableEq #[``T]\n\ntheorem t : True := trivial\n')
+        stock = {"verso expect_unpruned": True, "verso expect_pruned": False,
+                 "apply expect_unpruned": False, "apply expect_pruned": True}
+        rows = [dict(id=f"{kind} {tactic}", target="t", statement="True", cmd=DERIVING_TACTICS + text.format(tactic))
+                for kind, text in (("verso", verso), ("apply", apply)) for tactic in ("expect_unpruned", "expect_pruned")]
+        verdicts = {v["id"]: v for v in batch(rows, "--mode", "pool", "--jobs", "1")}
+        for row in rows:
+            self.assertEqual(verdicts[row["id"]]["ok"], stock[row["id"]], verdicts[row["id"]])
+
     def test_a_tactic_server_step_after_code_turned_info_trees_off_keeps_the_goals_it_solves_as_in_lean(self):
         # In `lean`, the tactics after code that turned the info trees off keep the goals they solved, for the rest of
         # the proof. The tactic server began each step with them on only where the proof's text named what reads them,

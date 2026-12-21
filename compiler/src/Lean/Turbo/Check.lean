@@ -1104,12 +1104,14 @@ string inside an interpolation, and such a text was judged by what trees it lack
 proofs, 15 contain one, 2 of which run it (`says`): each of the 15 keeps the info trees, forks no helpers, and reuses no
 snapshot of its statement's other candidates. A text that names what runs library code that turns them off for a
 region in which tactics run counts too: a deriving handler, Lean's for `DecidableEq` or Mathlib's for `Countable` or
-`Encodable` (`deriving`), or a Verso docstring (`doc.verso`). There `lean`'s tactics keep the goals they solved, which
-those of a text whose trees the checker left out drop, as `lean`'s do where it has them (B939, B952); none of the
-10,000 benchmark proofs names either. -/
+`Encodable` (`deriving`, or `Deriving`, as in `applyDerivingHandlers` or `Mathlib.Deriving`), or a Verso docstring
+(`verso`, or `Verso`, as in `doc.verso`, `docs_to_verso` or `makeDocStringVerso`, or `DocStringOf`, as in
+`addDocStringOf`). There `lean`'s tactics keep the goals they solved, which those of a text whose trees the checker left
+out drop, as `lean`'s do where it has them (B939, B952, B960); 2 of the 10,000 benchmark proofs name one (a namespace
+`Mathlib.Deriving.Countable` and a comment). -/
 def readsInfoTrees (text : String) : Bool :=
-  #["says", "try?", "∎", "#info_trees", "hint", "InfoTree", "InfoState", "infoState", "TryThis", "deriving",
-    "doc.verso"].any fun name => (text.splitOn name).length > 1
+  #["says", "try?", "∎", "#info_trees", "hint", "InfoTree", "InfoState", "infoState", "TryThis", "deriving", "Deriving",
+    "verso", "Verso", "DocStringOf"].any fun name => (text.splitOn name).length > 1
 
 /-- Whether a text that follows `lead`, its trusted header's text, has info trees where `lean` has them: where it or its
 lead names what reads them (`readsInfoTrees`), or where the linters run, which read them (B937). Elsewhere the checker
