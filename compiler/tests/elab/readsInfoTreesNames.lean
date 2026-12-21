@@ -5,8 +5,8 @@ one pass over the text's bytes (`TextNames.occursIn`, S320): any occurrence of a
 open Lean.Turbo
 
 /-! Each name, alone, at the start, in the middle and at the end of a text. -/
-#guard #["says", "try?", "∎", "#info_trees", "hint", "InfoTree", "InfoState", "infoState", "TryThis", "deriving",
-  "Deriving", "verso", "Verso", "DocStringOf"].all fun name =>
+#guard #["says", "try?", "∎", "#info_trees", "hint", "InfoTree", "InfoState", "infoState", "TryThis", "ServerInfo",
+  "deriving", "Deriving", "verso", "Verso", "DocStringOf"].all fun name =>
     readsInfoTrees name && readsInfoTrees s!"{name} x" && readsInfoTrees s!"x {name} y" && readsInfoTrees s!"x {name}"
 
 /-! Inside another name, a comment or a string: it counts. -/

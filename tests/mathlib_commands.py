@@ -108,6 +108,30 @@ class MathlibCommands(unittest.TestCase):
                     self.assertFalse(off["ok"], off)
                     self.assertIn("did not produce a 'Try this:' suggestion", off["errors"][0])
 
+    def test_code_that_reads_the_trees_through_withResetServerInfo_finds_them_as_in_lean(self):
+        """Mathlib's `withResetServerInfo` runs a tactic and returns the info trees it made, which a checked run keeps
+        only for a text that names what reads them, and its name held none of those names: a tactic of the text's own
+        that decided from those trees found none where `lean` finds some, and the pool refused a proof that `lean`
+        accepts and accepted one that it refuses, with `--jobs 1` and with `--mt-workers` (B975). A text that names
+        `ServerInfo` now has them. Stock v4.35.0 accepts the `needs trees` proof and refuses the `needs none` one
+        ("trees")."""
+        check = ('open Lean Elab Tactic in\nelab "check_trees " t:tactic : tactic => do\n'
+                 '  let r ← Mathlib.Tactic.withResetServerInfo (evalTactic t)\n  if {} then throwError "{}"\n\n'
+                 'theorem t : True := by check_trees trivial\n')
+        rows = [dict(id="needs trees", target="t", statement="True", cmd=check.format("r.trees.isEmpty", "no trees")),
+                dict(id="needs none", target="t", statement="True", cmd=check.format("!r.trees.isEmpty", "trees"))]
+        for flags in ([], ["--mt-workers"]):
+            with self.subTest(flags=flags), tempfile.TemporaryDirectory(prefix="leaner-b975-") as scratch:
+                run = subprocess.run([LEAN, "-j2", "--turbo", "--imports", "Mathlib", "--mode", "pool", "--jobs", "1",
+                                      "--scratch", scratch, *flags],
+                                     input="".join(json.dumps(row) + "\n" for row in rows),
+                                     capture_output=True, text=True, timeout=600)
+                self.assertEqual(run.returncode, 0, run.stderr[-2000:])
+                verdicts = {v["id"]: v for v in map(json.loads, run.stdout.splitlines())}
+                self.assertTrue(verdicts["needs trees"]["ok"], verdicts["needs trees"])
+                self.assertFalse(verdicts["needs none"]["ok"], verdicts["needs none"])
+                self.assertIn("trees", str(verdicts["needs none"]["errors"]))
+
     def test_hint_suggests_what_its_tactics_suggest_as_in_lean(self):
         """Mathlib's `hint` reports, for each tactic it runs, the suggestion that tactic left in the info trees, or,
         where it finds none, the tactic itself: in a checked run, which keeps none, its message named `suggest_rfl` where

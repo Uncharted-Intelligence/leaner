@@ -263,8 +263,9 @@ string too, the name of what else reads them for a verdict: Mathlib's `says`,
 which reads the suggestion it checks from them, `try?` (or `∎`), which also
 tries those of the tactics registered for it, Mathlib's `hint`, whose
 suggestions `#guard_msgs` can compare, `#info_trees`, or what code names to
-read them (`InfoTree`, `InfoState`, `infoState`, `TryThis`), or of what runs
-library code that turns them off around tactics of its own: `deriving` or
+read them (`InfoTree`, `InfoState`, `infoState`, `TryThis`, or `ServerInfo`, as
+in Mathlib's `withResetServerInfo`, which returns those of a tactic it runs), or
+of what runs library code that turns them off around tactics of its own: `deriving` or
 `Deriving`, for the deriving handlers of `DecidableEq`, `Countable` and
 `Encodable` (as in `applyDerivingHandlers` or `Mathlib.Deriving`), and `verso`,
 `Verso` or `DocStringOf`, for Verso docstrings (as in `doc.verso`,

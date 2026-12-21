@@ -1126,18 +1126,19 @@ def TextNames.occursIn (names : TextNames) (text : String) : Bool :=
 
 /-- What `readsInfoTrees` looks for. -/
 private def infoTreeReaders : TextNames := .ofArray
-  #["says", "try?", "∎", "#info_trees", "hint", "InfoTree", "InfoState", "infoState", "TryThis", "deriving", "Deriving",
-    "verso", "Verso", "DocStringOf"]
+  #["says", "try?", "∎", "#info_trees", "hint", "InfoTree", "InfoState", "infoState", "TryThis", "ServerInfo",
+    "deriving", "Deriving", "verso", "Verso", "DocStringOf"]
 
 /-- Whether `text` may run what reads, from the info trees of what it runs, what decides a verdict: Mathlib's `says`,
 which checks the suggestion of the tactic it runs and refuses the proof where it finds none; `try?`, which `∎` and
 `+try?` run too, and which also tries the suggestions of the tactics registered for it; Mathlib's `hint`, whose
 suggestions, which `#guard_msgs` can compare, are those it finds there; `#info_trees`, which refuses to run without
 them; and code of its own that reads them, or whether they are on, which names them (`InfoTree`, `InfoState`,
-`infoState`, `TryThis`). A checked run keeps no info trees but for such a text, which it elaborates with them from its
-first command, as `lean` elaborates every command (`runText`, B916): code of its own that turns them off turns them
-off for the commands after it as in `lean`, though not for a theorem's proof, which `lean` elaborates in a task that
-starts with them (`keepsInfoTrees`, B937). Any occurrence counts, in a comment, a string or another name too: a scan of Lean's
+`infoState`, `TryThis`, or `ServerInfo`, as in Mathlib's `withResetServerInfo`, which returns those of a tactic it runs:
+B975). A checked run keeps no info trees but for such a text, which it elaborates with them from its first command, as
+`lean` elaborates every command (`runText`, B916): code of its own that turns them off turns them off for the commands
+after it as in `lean`, though not for a theorem's proof, which `lean` elaborates in a task that starts with them
+(`keepsInfoTrees`, B937). Any occurrence counts, in a comment, a string or another name too: a scan of Lean's
 tokens (`namesOutsideComments`) found none in texts that Lean reads otherwise, such as one with a name `«t--»` or a
 string inside an interpolation, and such a text was judged by what trees it lacked (B931). Of the 10,000 benchmark
 proofs, 15 contain one, 2 of which run it (`says`): each of the 15 keeps the info trees, forks no helpers, and reuses no
