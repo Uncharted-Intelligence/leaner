@@ -1090,6 +1090,45 @@ def namesOutsideComments (text : String) (names : Array String) : Array Bool := 
       i := i + 1
   return found
 
+/-- Names to look for in texts (`TextNames.occursIn`), each under its first byte. -/
+structure TextNames where
+  /-- For each byte, the names whose UTF-8 encoding starts with it. -/
+  byFirstByte : Array (Array String)
+
+/-- `names` as `TextNames`; an empty name occurs nowhere, as `splitOn` finds it nowhere. -/
+def TextNames.ofArray (names : Array String) : TextNames := Id.run do
+  let mut byFirstByte : Array (Array String) := .replicate 256 #[]
+  for name in names do
+    if h : 0 < name.utf8ByteSize then
+      byFirstByte := byFirstByte.modify (name.getUTF8Byte ⟨0⟩ h).toNat (·.push name)
+  return { byFirstByte }
+
+/-- Whether the bytes of `name` from its `k`th on are those of `text` from its `i + k`th on. -/
+private partial def bytesAt (text name : String) (i k : Nat) : Bool :=
+  if h : k < name.utf8ByteSize then
+    if h' : i + k < text.utf8ByteSize then
+      text.getUTF8Byte ⟨i + k⟩ h' == name.getUTF8Byte ⟨k⟩ h && bytesAt text name i (k + 1)
+    else false
+  else true
+
+/-- Whether one of `names` starts at a byte of `text` from its `i`th on. -/
+private partial def TextNames.occursFrom (names : TextNames) (text : String) (i : Nat) : Bool :=
+  if h : i < text.utf8ByteSize then
+    (names.byFirstByte[(text.getUTF8Byte ⟨i⟩ h).toNat]!).any (bytesAt text · i 0) || names.occursFrom text (i + 1)
+  else false
+
+/-- Whether one of `names` occurs in `text`, as `(text.splitOn name).length > 1` tells for each, in one pass over the
+text's bytes, where `splitOn` makes one per name, of about 80 instructions a byte on the Mac, and copies the text. A
+name's bytes occur only where the name does: UTF-8 encodes no character's first byte as another's later one. The
+checker tests each candidate's text, its statement and its header's text several times (`readsInfoTrees`, S320). -/
+def TextNames.occursIn (names : TextNames) (text : String) : Bool :=
+  names.occursFrom text 0
+
+/-- What `readsInfoTrees` looks for. -/
+private def infoTreeReaders : TextNames := .ofArray
+  #["says", "try?", "∎", "#info_trees", "hint", "InfoTree", "InfoState", "infoState", "TryThis", "deriving", "Deriving",
+    "verso", "Verso", "DocStringOf"]
+
 /-- Whether `text` may run what reads, from the info trees of what it runs, what decides a verdict: Mathlib's `says`,
 which checks the suggestion of the tactic it runs and refuses the proof where it finds none; `try?`, which `∎` and
 `+try?` run too, and which also tries the suggestions of the tactics registered for it; Mathlib's `hint`, whose
@@ -1110,8 +1149,7 @@ region in which tactics run counts too: a deriving handler, Lean's for `Decidabl
 out drop, as `lean`'s do where it has them (B939, B952, B960); 2 of the 10,000 benchmark proofs name one (a namespace
 `Mathlib.Deriving.Countable` and a comment). -/
 def readsInfoTrees (text : String) : Bool :=
-  #["says", "try?", "∎", "#info_trees", "hint", "InfoTree", "InfoState", "infoState", "TryThis", "deriving", "Deriving",
-    "verso", "Verso", "DocStringOf"].any fun name => (text.splitOn name).length > 1
+  infoTreeReaders.occursIn text
 
 /-- Whether a text that follows `lead`, its trusted header's text, has info trees where `lean` has them: where it or its
 lead names what reads them (`readsInfoTrees`), or where the linters run, which read them (B937). Elsewhere the checker
@@ -2460,6 +2498,9 @@ def prepare (base : Command.State) (target statement : String) (header := "") (r
   -- is kept, whatever the clock says now.
   return (← if prepared.isNone then markInterrupted result else pure result, prepared)
 
+/-- What `runCandidate.comparesMessages` looks for. -/
+private def guardMsgsNames : TextNames := .ofArray #["guard_msgs", "guardMsgs"]
+
 /-- Elaborates the candidate `cmd` in `cs` as `elaborateDoingTheWork` does, reusing recent candidates' snapshots
 (`snaps`) the first time only; returns its run, the heartbeats it was charged, and whether it was elaborated again. The
 second time it makes its snapshots in a store of its own, empty, as a first elaboration makes them in `snaps`: without
@@ -2493,7 +2534,7 @@ where
   no helpers. A test of the text, as `searchIndexesUsed`'s: a false positive only costs the helpers, and a candidate
   that runs the command under a name it builds can only refuse itself. -/
   comparesMessages (cmd : String) : Bool :=
-    (cmd.splitOn "guard_msgs").length > 1 || (cmd.splitOn "guardMsgs").length > 1
+    guardMsgsNames.occursIn cmd
   /-- `act ()`, an elaboration of the candidate's commands, collecting the declarations whose kernel check `addDecl`
   defers where `lean` checks them in a task (`deferredDeclsRef`): each command checks those it added and did not keep
   (`settleCommand`). At the end, those that a command kept and a later one dropped (a metaprogram can set any

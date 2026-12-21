@@ -232,6 +232,7 @@
     "compiler/tests/elab/parallelBlocksSettle.lean",
     "compiler/tests/elab/parallelBlocksReport.lean",
     "compiler/tests/elab/parallelBlocksStatement.lean",
+    "compiler/tests/elab/readsInfoTreesNames.lean",
     "compiler/tests/pkg/module/Module.lean",
     "compiler/tests/pkg/parser_entries/ParserEntries.lean",
     "compiler/tests/pkg/parser_entries/ParserEntries/Syntax.lean",
