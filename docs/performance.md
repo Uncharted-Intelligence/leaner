@@ -323,12 +323,13 @@ skipped stuck problem is charged) is in practice elaborated twice, the second
 time at the cost of doing the work. A charge can also be less than doing the work
 would cost: a subproblem that failed in an earlier search is charged what that
 search spent on it, where Lean searches it again with more of its caches
-grown. On the 10,000 Mathlib proofs at 12 jobs, nine counts in ten with shared
-instances were between the count without them and 7% above it, 653 were more
-than 10% above (the most, 5.9 times), and 10 were more than 10% below (the
-least, 68% of it). When subproblems' answers were shared too, 16 were more than
-10% below, and at `maxHeartbeats` 85% of their count without shared instances,
-the pool accepted 8 of those 16, which `lean` rejects. So a candidate whose
+grown. On the 10,000 Mathlib proofs at 12 jobs, of the 9,989 not elaborated
+twice, 58% counted with shared instances between the count without them and 7%
+above it, 2,091 more than 10% above (the most, 6.6 times), and 26 less than
+without them, none by more than 10% (the least, 90% of it). When subproblems'
+answers were shared too, at an earlier milestone, 16 were more than 10% below,
+and at `maxHeartbeats` 85% of their count without shared instances, the pool
+accepted 8 of those 16, which `lean` rejects. So a candidate whose
 count passes half its `maxHeartbeats` while a recorded charge stands, one made since the command
 started that the second elaboration does not make (a shared answer, a reduction
 in native code, a reused step, a stuck problem skipped, so with
