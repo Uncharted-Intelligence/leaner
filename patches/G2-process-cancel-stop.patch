@@ -294,7 +294,7 @@ index 512ba0f..40a6d13 100644
          setEnv env
          return
 diff --git a/src/Lean/CoreM.lean b/src/Lean/CoreM.lean
-index ce7c637..9a1ec32 100644
+index ce7c637..cfea7c5 100644
 --- a/src/Lean/CoreM.lean
 +++ b/src/Lean/CoreM.lean
 @@ -2,6 +2,7 @@
@@ -501,9 +501,9 @@ index ce7c637..9a1ec32 100644
 +`Command.wrapAsync` runs with the flag of the thread that made it (`withInfoTreesLeftOutOf`, B962, B966); one that code
 +starts otherwise, with `IO.asTask` or `Task.spawn` of a monad that it runs by hand, has the flag of the thread that
 +made it where tasks run on that thread, as in a pool's workers, but has it unset where it runs on another
-+(`--mt-workers`, the tactic server), and there its tactics keep the goals they solved where `lean`'s drop them (B968).
-+Elsewhere, in Leaner's `lean`, `lake` and language server, nothing sets it, and Lean's info trees are as stock's
-+(B951). The bootstrap compiler, which interprets this module, has none. -/
++(`--mt-workers`, the resident checker's `--mt-worker`, the tactic server), and there its tactics keep the goals they
++solved where `lean`'s drop them (B968). Elsewhere, in Leaner's `lean`, `lake` and language server, nothing sets it, and
++Lean's info trees are as stock's (B951). The bootstrap compiler, which interprets this module, has none. -/
 +@[inline] def infoTreesLeftOut : BaseIO Bool :=
 +  if Internal.isStage0 () then pure false else infoTreesLeftOutNative
 +
