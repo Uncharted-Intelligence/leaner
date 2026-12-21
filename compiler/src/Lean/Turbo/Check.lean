@@ -1133,8 +1133,11 @@ private partial def runTextIn (cs : Command.State) (src : String) (header := fal
     (each : (Command.State → IO Run) → Command.State → IO Run := fun elaborate cs => elaborate cs) : IO Run := do
   if src.isEmpty then return { state := cs }
   -- A text that names what reads info trees for a verdict has them from its first command, as each of `lean`'s commands
-  -- has them unless an earlier one turned them off (`readsInfoTrees`, B916).
-  let cs := if !cs.infoState.enabled && readsInfoTrees src then { cs with infoState.enabled := true } else cs
+  -- has them unless an earlier one turned them off (`readsInfoTrees`, B916): where the checker left them out of its
+  -- lead, the trusted header it follows. Where it kept them there, the lead's code turned them off, and they stay off
+  -- for the text, as for `lean`'s commands after it (B955).
+  let cs := if !cs.infoState.enabled && readsInfoTrees src && !(← keepsInfoTrees "" lead) then
+    { cs with infoState.enabled := true } else cs
   -- A candidate is read after `lead`, its trusted header's text, as `lean` reads the two in one file: the positions
   -- that its commands, their linters and its messages are given follow the header's, so what compares a declaration's
   -- position with a command's, such as `dupNamespace`'s `getNamesFrom`, finds the header's declarations before the

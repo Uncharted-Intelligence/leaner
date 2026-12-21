@@ -7651,6 +7651,25 @@ class SpeedFeatures(unittest.TestCase):
                     check(tactic, p.call(op="apply", state=root["state"],
                                          tactic=f"apply Exists.intro\n{tactic} (exact rfl)"), kept)
 
+    def test_a_candidate_after_a_header_that_turned_info_trees_off_has_none_where_lean_has_none(self):
+        # A candidate that names what reads info trees was given them from its first command, also after a trusted
+        # header that names one and whose code turned them off, where `lean` elaborates the commands after the header
+        # without them (but for a theorem's proof, which a task elaborates): an `example` whose `try?` found the
+        # suggestion that `lean`'s does not find was accepted, and one that `fail_if_success` expects to fail refused
+        # (B955). Stock v4.35.0 refuses `ex` and accepts `ex-guarded`.
+        suggest = ('open Lean Elab Tactic in\nelab "suggest_rfl" : tactic => do\n'
+                   '  Lean.Meta.Tactic.TryThis.addSuggestion (← getRef) (← `(tactic| rfl))\n\n'
+                   'register_try?_tactic suggest_rfl\n\nset_option debug.tactic.try.onlyUserSuggestions true\n')
+        off = "\nopen Lean Elab Command in\nrun_cmd modifyInfoState fun s => { s with enabled := false }\n\n"
+        rows = [dict(id="ex", target="proof", statement="2 + 2 = 4", header=suggest + off,
+                     cmd="example : 2 + 2 = 4 := by\n  try?\n\ntheorem proof : 2 + 2 = 4 := rfl"),
+                dict(id="ex-guarded", target="proof", statement="2 + 2 = 4", header=suggest + off,
+                     cmd="example : 2 + 2 = 4 := by\n  fail_if_success try?\n  rfl\n\ntheorem proof : 2 + 2 = 4 := rfl")]
+        verdicts = {v["id"]: v for v in batch(rows, "--mode", "pool", "--jobs", "1")}
+        self.assertFalse(verdicts["ex"]["ok"], verdicts["ex"])
+        self.assertIn("try?", str(verdicts["ex"]["errors"]), verdicts["ex"])
+        self.assertTrue(verdicts["ex-guarded"]["ok"], verdicts["ex-guarded"])
+
 
 BUSY = ("theorem proof : True := by\n"
         "  run_tac do\n"
