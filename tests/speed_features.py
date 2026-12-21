@@ -129,6 +129,21 @@ DERIVING_TACTICS = ('open Lean Elab Tactic Meta in\n'
 DERIVING_OVERRIDE = 'macro_rules\n  | `(tactic| subst $hs*) => `(tactic| {} push_solved)\n\n'
 DERIVING = 'inductive T where\n  | mk (n : Nat)\n  deriving DecidableEq\n\ntheorem t : True := trivial'
 
+# A trusted header whose tactic `goals_after_push` makes a term of the number of goals after `push_solved` adds one that
+# it solved: 1 where the solved goal is dropped, 2 where it is kept (B961).
+STATEMENT_TACTICS = ('open Lean Elab Tactic Meta in\n'
+                     'elab "push_solved" : tactic => do\n'
+                     '  let m ← mkFreshExprMVar (some (mkConst ``Nat))\n'
+                     '  m.mvarId!.assign (mkNatLit 0)\n'
+                     '  setGoals ((← getGoals) ++ [m.mvarId!])\n\n'
+                     '-- The number of goals that a tactic leaves after `push_solved`: 1 where the solved goal is '
+                     'dropped, 2 where it is kept.\n'
+                     'open Lean Elab Tactic in\n'
+                     'elab "goals_after_push" : tactic => do\n'
+                     '  let g ← getMainGoal\n'
+                     '  evalTactic (← `(tactic| push_solved))\n'
+                     '  g.assign (mkNatLit (← getGoals).length)\n\n')
+
 
 class Server:
     def __init__(self, *args, env=None):
@@ -7637,6 +7652,23 @@ class SpeedFeatures(unittest.TestCase):
         verdicts = {v["id"]: v for v in batch(rows, "--mode", "pool", "--jobs", "1")}
         for row in rows:
             self.assertEqual(verdicts[row["id"]]["ok"], stock[row["id"]], verdicts[row["id"]])
+
+    def test_a_trusted_statement_s_tactics_drop_the_goals_they_solved_as_in_lean(self):
+        # `lean` elaborates the statement of `theorem proof : statement := …` with info trees, where its tactics drop
+        # the goals they solved. The checker elaborated a trusted statement with the trees left out and without
+        # `infoTreesLeftOut`, where its tactics kept those goals, and a statement that reads the goal list was another
+        # proposition than in `lean`: `(by goals_after_push : Nat) = 2` was `2 = 2`, where `lean` reads `1 = 2`, and
+        # a proof of `2 = 2` was accepted for it; the `= 1` that `lean` accepts was refused (B961). Stock v4.35.0
+        # accepts `theorem proof : (by goals_after_push : Nat) = 1 := rfl` after this header, and refuses
+        # `example : (by goals_after_push : Nat) = 2 := proof` for a `proof : 2 = 2`.
+        rows = [dict(id="restated", target="proof", header=STATEMENT_TACTICS, statement="(by goals_after_push : Nat) = 1",
+                     cmd="theorem proof : (by goals_after_push : Nat) = 1 := rfl"),
+                dict(id="other", target="proof", header=STATEMENT_TACTICS, statement="(by goals_after_push : Nat) = 2",
+                     cmd="theorem proof : 2 = 2 := rfl")]
+        for mode in ("pool", "inline"):
+            verdicts = {v["id"]: v for v in batch(rows, "--mode", mode, "--jobs", "1")}
+            self.assertTrue(verdicts["restated"]["ok"], (mode, verdicts["restated"]))
+            self.assertFalse(verdicts["other"]["ok"], (mode, verdicts["other"]))
 
     def test_a_tactic_server_step_after_code_turned_info_trees_off_keeps_the_goals_it_solves_as_in_lean(self):
         # In `lean`, the tactics after code that turned the info trees off keep the goals they solved, for the rest of

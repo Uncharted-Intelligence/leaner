@@ -657,6 +657,24 @@ class BatchTests(unittest.TestCase):
                                         proof="by\n  fail_if_success auto\n  rfl"))
         self.assertTrue(guarded["ok"], guarded)
 
+    def test_a_prepared_statement_s_tactics_drop_the_goals_they_solved_as_in_lean(self):
+        # `prepare` elaborated the statement with the info trees left out and without `infoTreesLeftOut`, where its
+        # tactics kept the goals they solved, which `lean`'s drop: `(by goals_after_push : Nat) = 2` was `2 = 2`, which
+        # `rfl` proves, where `lean` reads `1 = 2` (B961). Stock v4.35.0 refuses
+        # `theorem proof : (by goals_after_push : Nat) = 2 := rfl` after this header.
+        header = ('open Lean Elab Tactic Meta in\nelab "push_solved" : tactic => do\n'
+                  '  let m ← mkFreshExprMVar (some (mkConst ``Nat))\n  m.mvarId!.assign (mkNatLit 0)\n'
+                  '  setGoals ((← getGoals) ++ [m.mvarId!])\n\n'
+                  '-- The number of goals that a tactic leaves after `push_solved`: 1 where the solved goal is dropped, '
+                  '2 where it is kept.\n'
+                  'open Lean Elab Tactic in\nelab "goals_after_push" : tactic => do\n  let g ← getMainGoal\n'
+                  '  evalTactic (← `(tactic| push_solved))\n  g.assign (mkNatLit (← getGoals).length)\n\n')
+        prepared = self.server.send(dict(id="p", op="prepare", target="proof", header=header,
+                                         statement="(by goals_after_push : Nat) = 2"))
+        self.assertEqual(prepared["status"], "prepared", prepared)
+        result = self.server.send(dict(id="c", op="check-proof", handle=prepared["handle"], proof="rfl"))
+        self.assertFalse(result["ok"], result)
+
     def test_a_proof_may_use_the_instance_variables_a_theorem_takes(self):
         # Lean gives a theorem the instance variables that depend only on variables it takes, also when its
         # statement does not mention them: the proof of `check-proof` may need one, as a candidate's may.

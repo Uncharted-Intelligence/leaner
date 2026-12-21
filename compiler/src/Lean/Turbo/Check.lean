@@ -1120,8 +1120,8 @@ def keepsInfoTrees (text lead : String) : IO Bool :=
   return readsInfoTrees text || readsInfoTrees lead || (← reuseConfigRef.get).linters
 
 /-- `act` with `infoTreesLeftOut` set to `leftOut` on this thread, and put back after: by each path that elaborates a
-text, a candidate's (`runText`), a proof's (`checkProofOfMentioned`) or a tactic server's request (`Engine.runCmdM`),
-B944, B951. -/
+text, a candidate's (`runText`), a proof's (`checkProofOfMentioned`), a tactic server's request (`Engine.runCmdM`) or a
+trusted statement (`expectedType`), B944, B951, B961. -/
 def withInfoTreesLeftOut (leftOut : Bool) (act : IO α) : IO α := do
   let saved ← swapInfoTreesLeftOut leftOut
   try act finally discard <| swapInfoTreesLeftOut saved
@@ -2015,7 +2015,7 @@ private def elaborateExpected (stx : Syntax) (variablesChecked : Bool) :
     let mentioned ← closeStatement scopeLevels userLevels (← Meta.mkForallFVars vars type (usedOnly := true))
     return (mentioned, if inContext.type == mentioned.type then none else some inContext)
 
-private def expectedType (cs : Command.State) (statement : String) (rl := false) (variablesChecked := false) :
+private def expectedType (cs : Command.State) (statement lead : String) (rl := false) (variablesChecked := false) :
     IO Statement := do
   let type ← match Parser.runParserCategory cs.env `term statement "<statement>" with
     | .ok stx => pure (⟨stx⟩ : TSyntax `term)
@@ -2032,8 +2032,14 @@ private def expectedType (cs : Command.State) (statement : String) (rl := false)
   let rejected : Except Exception ((AxiomVal × Option AxiomVal) × Command.State) → Bool
     | .error _ => true
     | .ok (_, state) => (completedMessages state).hasErrors
-  let (outcome, _, _, settled) ← elaborateDoingTheWork cs rejected (fun _ text => .error (.error .missing text))
-    fun _ cs => do
+  -- The statement, which follows its header's text `lead`, has the info trees that `lean` gives it, and its tactics
+  -- drop the goals they solved as `lean`'s do, as a text's (`runText`): it has them where it names what reads them and
+  -- the checker left them out of the header, and where the checker leaves them out, `infoTreesLeftOut` is set (B961).
+  let cs := if !cs.infoState.enabled && readsInfoTrees statement && !(← keepsInfoTrees "" lead) then
+    { cs with infoState.enabled := true } else cs
+  let leftOut := !(← keepsInfoTrees statement lead)
+  let (outcome, _, _, settled) ← withInfoTreesLeftOut leftOut <|
+    elaborateDoingTheWork cs rejected (fun _ text => .error (.error .missing text)) fun _ cs => do
       let outcome ← ((elaborateExpected type variablesChecked).run context |>.run cs).toIO'
       -- Its tasks end while the log of charges is on, as a command's do (`elaborate`), so that an overflow in one of
       -- them is noted for it (review-c29 D3, B296).
@@ -2433,7 +2439,7 @@ def prepare (base : Command.State) (target statement : String) (header := "") (r
         throw <| IO.userError "target and statement must be nonempty"
       if holdsTarget run.state.env target.toName then
         throw <| IO.userError "target already exists in the trusted context; the candidate must add it"
-      let expected ← expectedType run.state statement rl run.variablesChecked
+      let expected ← expectedType run.state statement (headerLead header) rl run.variablesChecked
       let names := addedNames base.env expected.env
       let checked ← replayAll base.env expected.env names rl
       discard <| IO.ofExcept <| kernelAdd checked (.axiomDecl expected.mentioned)
@@ -2765,7 +2771,7 @@ def prepareTrusted (base : Command.State) (req : Request) (rl : Bool) : IO Unit 
     let (header, headerResult) ← runTrustedHeader base headerText rl
     unless headerResult.errors.isEmpty do return
     let header ← shareInstances base header
-    let expected ← expectedType header.state req.statement rl header.variablesChecked
+    let expected ← expectedType header.state req.statement (headerLead headerText) rl header.variablesChecked
     cacheTrusted key { header, headerResult, expected, snaps := ← IO.mkRef {} }
   catch _ => pure ()
 
@@ -2794,7 +2800,7 @@ def prepareTrustedMany (base : Command.State) (reqs : Array Request) (rl : Bool)
       let (header, headerResult) ← runTrustedHeader base headerText rl (reset := false)
       if headerResult.errors.isEmpty then
         let header ← shareInstances base header
-        let expected ← expectedType header.state req.statement rl header.variablesChecked
+        let expected ← expectedType header.state req.statement (headerLead headerText) rl header.variablesChecked
         prepared := prepared.push (key, { header, headerResult, expected, snaps := ← IO.mkRef {} })
     catch _ => pure ()
   if prepared.isEmpty then return
@@ -2917,7 +2923,7 @@ def check (base : Command.State) (req : Request) (rl : Bool)
         | some ctx => pure (ctx.header, ctx.expected, ctx.snaps)
         | none => outsideTheRequest do
           let header ← shareInstances base header
-          let expected ← expectedType header.state req.statement rl header.variablesChecked
+          let expected ← expectedType header.state req.statement (headerLead headerText) rl header.variablesChecked
           let snaps ← IO.mkRef {}
           cacheTrusted key { header, headerResult, expected, snaps }
           pure (header, expected, snaps)

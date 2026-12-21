@@ -268,8 +268,8 @@ library code that turns them off around tactics of its own: `deriving` or
 `Deriving`, for the deriving handlers of `DecidableEq`, `Countable` and
 `Encodable` (as in `applyDerivingHandlers` or `Mathlib.Deriving`), and `verso`,
 `Verso` or `DocStringOf`, for Verso docstrings (as in `doc.verso`,
-`docs_to_verso` or `addDocStringOf`). Such a candidate, `check-proof` proof or
-tactic step (or every step of a proof whose `init` or an earlier step names
+`docs_to_verso` or `addDocStringOf`). Such a candidate, trusted statement,
+`check-proof` proof or tactic step (or every step of a proof whose `init` or an earlier step names
 one, or every candidate and proof of a header that names one) has them as
 `lean` has them: from its first command, unless its header's code turned them
 off, so that its own code can turn them off for the commands after it, and for
@@ -280,8 +280,8 @@ each of its theorems' proofs has them whatever the commands before it did, as
 these through a name it builds, or that reads the trees, or whether they are
 on, without naming them (through a numbered field of `Core.State`, say), finds
 none, and can be judged otherwise than by `lean`. Where the checker leaves the
-trees out, a tactic still drops the goals it solved when it ends, as `lean`'s
-does where it records the tactic in them, so that code that reads the goals
+trees out, a tactic still drops the goals it solved when it ends, in a trusted
+statement too, as `lean`'s does where it records the tactic in them, so that code that reads the goals
 after running a tactic finds those that `lean` leaves; where code turned them
 off, its tactics keep those goals, as `lean`'s do. Leaner's `lean`, `lake` and
 language server keep Lean's info trees, and their tactics drop and keep goals
