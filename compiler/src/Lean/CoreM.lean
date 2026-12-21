@@ -205,9 +205,11 @@ statement (`expectedType`, B961), on the thread that elaborates it, each thread 
 texts on several threads at once, as a batch's trusted headers before its workers fork (`--warm-contexts`, B943). A
 task made by `Core.wrapAsync` (`asTask`, `TacticM.par`, a theorem's proof) or `Command.wrapAsync` runs with the flag of
 the thread that made it (`withInfoTreesLeftOutOf`, B962, B966); one that code starts otherwise, with `IO.asTask` or
-`Task.spawn` of a monad that it runs by hand, has it unset, and its tactics keep the goals they solved where `lean`'s
-drop them. Elsewhere, in Leaner's `lean`, `lake` and language server, nothing sets it, and Lean's info trees are as
-stock's (B951). The bootstrap compiler, which interprets this module, has none. -/
+`Task.spawn` of a monad that it runs by hand, has the flag of the thread that made it where tasks run on that thread,
+as in a pool's workers, but has it unset where it runs on another (`--mt-workers`, the tactic server), and there its
+tactics keep the goals they solved where `lean`'s drop them (B968). Elsewhere, in Leaner's `lean`, `lake` and
+language server, nothing sets it, and Lean's info trees are as stock's (B951). The bootstrap compiler, which
+interprets this module, has none. -/
 @[inline] def infoTreesLeftOut : BaseIO Bool :=
   if Internal.isStage0 () then pure false else infoTreesLeftOutNative
 
