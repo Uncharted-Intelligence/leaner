@@ -7754,11 +7754,12 @@ class SpeedFeatures(unittest.TestCase):
 
     def test_the_engine_says_it_imports_the_modules_of_a_snapshot_it_saves(self):
         # A run that saves a snapshot imports the modules it names, and one that loads a snapshot imports it: the first
-        # said that it imported the snapshot it was to write (B956).
+        # said that it imported the snapshot it was to write (B956). A snapshot is loaded for the imports it was saved
+        # for, which the default `Std` is not.
         with tempfile.TemporaryDirectory(prefix="leaner-snapshot-") as directory:
             snap = os.path.join(directory, "init.snap")
             for args, line in ((["--imports", "Init", "--save-snapshot", snap], "[leaner] importing 'Init'\n"),
-                               (["--snapshot", snap], f"[leaner] importing snapshot {snap}\n")):
+                               (["--imports", "Init", "--snapshot", snap], f"[leaner] importing snapshot {snap}\n")):
                 run = subprocess.run([LEAN, "-j1", "--turbo", *args, "--mode", "pool", "--jobs", "1", "--spares", "0"],
                                      input="", capture_output=True, text=True, timeout=120)
                 self.assertEqual(run.returncode, 0, run.stderr[-2000:])
