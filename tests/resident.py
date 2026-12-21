@@ -661,7 +661,8 @@ class BatchTests(unittest.TestCase):
         # `prepare` elaborated the statement with the info trees left out and without `infoTreesLeftOut`, where its
         # tactics kept the goals they solved, which `lean`'s drop: `(by goals_after_push : Nat) = 2` was `2 = 2`, which
         # `rfl` proves, where `lean` reads `1 = 2` (B961). Stock v4.35.0 refuses
-        # `theorem proof : (by goals_after_push : Nat) = 2 := rfl` after this header.
+        # `theorem proof : (by goals_after_push : Nat) = 2 := rfl` after this header, and accepts the same with `= 1`,
+        # which shows that the fix does not over-correct (B969).
         header = ('open Lean Elab Tactic Meta in\nelab "push_solved" : tactic => do\n'
                   '  let m ← mkFreshExprMVar (some (mkConst ``Nat))\n  m.mvarId!.assign (mkNatLit 0)\n'
                   '  setGoals ((← getGoals) ++ [m.mvarId!])\n\n'
@@ -674,6 +675,11 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(prepared["status"], "prepared", prepared)
         result = self.server.send(dict(id="c", op="check-proof", handle=prepared["handle"], proof="rfl"))
         self.assertFalse(result["ok"], result)
+        prepared = self.server.send(dict(id="p1", op="prepare", target="proof", header=header,
+                                         statement="(by goals_after_push : Nat) = 1"))
+        self.assertEqual(prepared["status"], "prepared", prepared)
+        result = self.server.send(dict(id="c1", op="check-proof", handle=prepared["handle"], proof="rfl"))
+        self.assertTrue(result["ok"], result)
 
     def test_a_proof_may_use_the_instance_variables_a_theorem_takes(self):
         # Lean gives a theorem the instance variables that depend only on variables it takes, also when its
