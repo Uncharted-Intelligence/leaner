@@ -7670,6 +7670,31 @@ class SpeedFeatures(unittest.TestCase):
             self.assertTrue(verdicts["restated"]["ok"], (mode, verdicts["restated"]))
             self.assertFalse(verdicts["other"]["ok"], (mode, verdicts["other"]))
 
+    def test_a_tactic_run_in_a_task_on_another_thread_drops_the_goals_it_solved_as_in_lean(self):
+        # A task's code ran on a thread whose `infoTreesLeftOut` was unset, where the checker had left the info trees
+        # out of the text: its tactics kept the goals they solved, where `lean`'s, whose task has the trees of the code
+        # that made it, drop them. In a process that runs tasks on other threads, the pool with `--mt-workers` or the
+        # tactic server, a candidate that `lean` refuses was accepted, and one that it accepts refused (B962). A task
+        # made by `Core.wrapAsync` (`asTask`, `TacticM.par*`) runs with the flag of the thread that made it. Stock
+        # v4.35.0 refuses the `expect_unpruned` file (`All parallel tasks failed`) and accepts the `expect_pruned` one.
+        in_task = ('-- Runs `t` in a task, as `TacticM.par`, `parFirst` and `asTask` do, with a copy of the state.\n'
+                   'open Lean Elab Tactic in\nelab "in_task " t:tactic : tactic => do\n  TacticM.parFirst [evalTactic t]\n\n')
+        rows = [dict(id=tactic, target="t", statement="True",
+                     cmd=DERIVING_TACTICS + in_task + f"theorem t : True := by\n  in_task {tactic} push_solved\n  trivial\n")
+                for tactic in ("expect_unpruned", "expect_pruned")]
+        for mode in (("--mode", "pool", "--mt-workers"), ("--mode", "pool")):
+            verdicts = {v["id"]: v for v in batch(rows, *mode, "--jobs", "1")}
+            self.assertFalse(verdicts["expect_unpruned"]["ok"], (mode, verdicts["expect_unpruned"]))
+            self.assertTrue(verdicts["expect_pruned"]["ok"], (mode, verdicts["expect_pruned"]))
+        with Server("--mode", "tactic") as p:
+            root = p.call(op="init", decl="theorem t : True := by", preamble=DERIVING_TACTICS + in_task)
+            refused = p.call(op="apply", state=root["state"], tactic="in_task expect_unpruned push_solved")
+            self.assertIn("error", refused, refused)
+            self.assertFalse(refused.get("proved"), refused)
+            kept = p.call(op="apply", state=root["state"], tactic="in_task expect_pruned push_solved")
+            self.assertNotIn("error", kept, kept)
+            self.assertTrue(p.call(op="apply", state=kept["state"], tactic="trivial").get("proved"), kept)
+
     def test_a_tactic_server_step_after_code_turned_info_trees_off_keeps_the_goals_it_solves_as_in_lean(self):
         # In `lean`, the tactics after code that turned the info trees off keep the goals they solved, for the rest of
         # the proof. The tactic server began each step with them on only where the proof's text named what reads them,

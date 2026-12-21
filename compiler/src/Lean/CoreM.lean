@@ -200,17 +200,33 @@ where it records the tactic's info (`Elab.Tactic.withTacticInfoContext`, B939), 
 the task in which `lean` elaborates it would start with them (`elabMutualDef`, B937); where it keeps them and code
 turned them off, a tactic keeps the goals it solved, as `lean`'s does without them, and a theorem's proof has them
 again, as in that task. The checker sets it for the length of each text it elaborates, a candidate's
-(`Lean.Turbo.runText`), a proof's (`checkProofOfMentioned`) or a tactic server's step (`Engine.runCmdM`), on the
-thread that elaborates it, each thread having its own: one process elaborates texts on several threads at once, as a
-batch's trusted headers before its workers fork (`--warm-contexts`, B943). Elsewhere, in Leaner's `lean`, `lake` and
-language server, nothing sets it, and Lean's info trees are as stock's (B951). The bootstrap compiler, which
-interprets this module, has none. -/
+(`Lean.Turbo.runText`), a proof's (`checkProofOfMentioned`), a tactic server's step (`Engine.runCmdM`) or a trusted
+statement (`expectedType`, B961), on the thread that elaborates it, each thread having its own: one process elaborates
+texts on several threads at once, as a batch's trusted headers before its workers fork (`--warm-contexts`, B943). A
+task made by `Core.wrapAsync` (`asTask`, `TacticM.par`, a theorem's proof) runs with the flag of the thread that made
+it (`withInfoTreesLeftOutOf`, B962); one that code starts otherwise, with `IO.asTask` or `Task.spawn` of a monad that it
+runs by hand, has it unset, and its tactics keep the goals they solved where `lean`'s drop them. Elsewhere, in
+Leaner's `lean`, `lake` and language server, nothing sets it, and Lean's info trees are as stock's (B951). The
+bootstrap compiler, which interprets this module, has none. -/
 @[inline] def infoTreesLeftOut : BaseIO Bool :=
   if Internal.isStage0 () then pure false else infoTreesLeftOutNative
 
 /-- Sets `infoTreesLeftOut` for this thread to `leftOut`, and returns what it was. -/
 @[inline] def swapInfoTreesLeftOut (leftOut : Bool) : BaseIO Bool :=
   if Internal.isStage0 () then pure false else swapInfoTreesLeftOutNative leftOut
+
+/-- `act`, the code of a task, with this thread's `infoTreesLeftOut` set to `leftOut`, that of the thread that made the
+task, and put back after (`Core.wrapAsync`). In `lean`, the task's copy of the state has the info trees where the
+code that made it has them, and its tactics drop and keep the goals they solved as that code's do; on another thread,
+whose flag is unset, the checker's tactics kept the goals that `lean`'s drop where the checker left the trees out of the
+text (B962). Where the flag is already `leftOut`, as on the thread that made the task or everywhere in Leaner's `lean`,
+it runs `act` alone. -/
+@[inline] def withInfoTreesLeftOutOf {ε α : Type} (leftOut : Bool) (act : EIO ε α) : EIO ε α := do
+  if (← infoTreesLeftOut) == leftOut then
+    act
+  else
+    let saved ← swapInfoTreesLeftOut leftOut
+    try act finally discard (swapInfoTreesLeftOut saved : BaseIO Bool)
 
 /-- `x` with this thread's kernel heartbeat count started at 0, and put back after: where `lean` starts a task, for a
 command or a theorem's proof, whose count starts at 0, and the checker runs its code on this thread. The kernel's
@@ -899,12 +915,14 @@ def wrapAsync {α : Type} (act : α → CoreM β) (cancelTk? : Option IO.CancelT
   let ctx ← read
   let ctx := { ctx with cancelTk? }
   let heartbeats := (← IO.getNumHeartbeats) - ctx.initHeartbeats
-  return fun a => withCurrHeartbeats (do
+  -- Leaner: the task runs with this thread's `infoTreesLeftOut` (B962).
+  let leftOut ← Turbo.infoTreesLeftOut
+  return fun a => Turbo.withInfoTreesLeftOutOf leftOut (withCurrHeartbeats (do
       -- include heartbeats since start of elaboration in new thread as well such that forking off
       -- an action doesn't suddenly allow it to succeed from a lower heartbeat count
       IO.addHeartbeats heartbeats
       act a : CoreM _)
-    |>.run' ctx st
+    |>.run' ctx st)
 
 /-- Option for capturing output to stderr during elaboration. -/
 register_builtin_option stderrAsMessages : Bool := {
