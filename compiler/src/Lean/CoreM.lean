@@ -199,17 +199,18 @@ their bookkeeping is done without them where it decides a verdict: a tactic drop
 where it records the tactic's info (`Elab.Tactic.withTacticInfoContext`, B939), and a theorem's proof has none, where
 the task in which `lean` elaborates it would start with them (`elabMutualDef`, B937); where it keeps them and code
 turned them off, a tactic keeps the goals it solved, as `lean`'s does without them, and a theorem's proof has them
-again, as in that task. The checker sets it for the length of each text it elaborates, a candidate's
-(`Lean.Turbo.runText`), a proof's (`checkProofOfMentioned`), a tactic server's step (`Engine.runCmdM`) or a trusted
-statement (`expectedType`, B961), on the thread that elaborates it, each thread having its own: one process elaborates
-texts on several threads at once, as a batch's trusted headers before its workers fork (`--warm-contexts`, B943). A
-task made by `Core.wrapAsync` (`asTask`, `TacticM.par`, a theorem's proof) or `Command.wrapAsync` runs with the flag of
-the thread that made it (`withInfoTreesLeftOutOf`, B962, B966); one that code starts otherwise, with `IO.asTask` or
-`Task.spawn` of a monad that it runs by hand, has the flag of the thread that made it where tasks run on that thread,
-as in a pool's workers, but has it unset where it runs on another (`--mt-workers`, the tactic server), and there its
-tactics keep the goals they solved where `lean`'s drop them (B968). Elsewhere, in Leaner's `lean`, `lake` and
-language server, nothing sets it, and Lean's info trees are as stock's (B951). The bootstrap compiler, which
-interprets this module, has none. -/
+again, as in that task. Where `lean`'s own code turns them off around tactics of the text, in the documentation's code
+suggesters, the checker leaves none out (`withInfoTreesNotLeftOut`, B972). The checker sets it for the length of each
+text it elaborates, a candidate's (`Lean.Turbo.runText`), a proof's (`checkProofOfMentioned`), a tactic server's step
+(`Engine.runCmdM`) or a trusted statement (`expectedType`, B961), on the thread that elaborates it, each thread having
+its own: one process elaborates texts on several threads at once, as a batch's trusted headers before its workers fork
+(`--warm-contexts`, B943). A task made by `Core.wrapAsync` (`asTask`, `TacticM.par`, a theorem's proof) or
+`Command.wrapAsync` runs with the flag of the thread that made it (`withInfoTreesLeftOutOf`, B962, B966); one that code
+starts otherwise, with `IO.asTask` or `Task.spawn` of a monad that it runs by hand, has the flag of the thread that
+made it where tasks run on that thread, as in a pool's workers, but has it unset where it runs on another
+(`--mt-workers`, the tactic server), and there its tactics keep the goals they solved where `lean`'s drop them (B968).
+Elsewhere, in Leaner's `lean`, `lake` and language server, nothing sets it, and Lean's info trees are as stock's
+(B951). The bootstrap compiler, which interprets this module, has none. -/
 @[inline] def infoTreesLeftOut : BaseIO Bool :=
   if Internal.isStage0 () then pure false else infoTreesLeftOutNative
 
@@ -229,6 +230,18 @@ it runs `act` alone. -/
   else
     let saved ← swapInfoTreesLeftOut leftOut
     try act finally discard (swapInfoTreesLeftOut saved : BaseIO Bool)
+
+/-- `x` with this thread's `infoTreesLeftOut` unset, and put back after: where `lean`'s own code turns its info trees off
+around code that can run tactics of the text, the code suggesters of documentation (`Lean.Doc.elabInline`, `elabBlock`).
+There `lean` has no info trees, so the checker leaves none out, and the tactics that run there keep the goals they
+solved, as `lean`'s do (B972). Where the flag is unset, as everywhere in Leaner's `lean`, it runs `x` alone. -/
+def withInfoTreesNotLeftOut {m : Type → Type} [Monad m] [MonadLiftT BaseIO m] [MonadFinally m] {α : Type}
+    (x : m α) : m α := do
+  if (← (infoTreesLeftOut : BaseIO Bool)) then
+    let saved ← (swapInfoTreesLeftOut false : BaseIO Bool)
+    try x finally discard (swapInfoTreesLeftOut saved : BaseIO Bool)
+  else
+    x
 
 /-- `x` with this thread's kernel heartbeat count started at 0, and put back after: where `lean` starts a task, for a
 command or a theorem's proof, whose count starts at 0, and the checker runs its code on this thread. The kernel's

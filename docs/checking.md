@@ -266,13 +266,9 @@ suggestions `#guard_msgs` can compare, `#info_trees`, or what code names to
 read them (`InfoTree`, `InfoState`, `infoState`, `TryThis`), or of what runs
 library code that turns them off around tactics of its own: `deriving` or
 `Deriving`, for the deriving handlers of `DecidableEq`, `Countable` and
-`Encodable` (as in `applyDerivingHandlers` or `Mathlib.Deriving`), `verso`,
+`Encodable` (as in `applyDerivingHandlers` or `Mathlib.Deriving`), and `verso`,
 `Verso` or `DocStringOf`, for Verso docstrings (as in `doc.verso`,
-`docs_to_verso` or `addDocStringOf`), and `uggestion`, for the code
-suggesters of documentation that the text registers (as in
-`doc_code_suggestions` or `CodeSuggestion`), which Lean runs with them off on
-the code elements that `Lean.Doc.elabInline` and `elabBlock` elaborate. Such a
-candidate, trusted statement,
+`docs_to_verso` or `addDocStringOf`). Such a candidate, trusted statement,
 `check-proof` proof or tactic step (or every step of a proof whose `init` or an earlier step names
 one, or every candidate and proof of a header that names one) has them as
 `lean` has them: from its first command, unless its header's code turned them
@@ -287,7 +283,12 @@ none, and can be judged otherwise than by `lean`. Where the checker leaves the
 trees out, a tactic still drops the goals it solved when it ends, in a trusted
 statement too, as `lean`'s does where it records the tactic in them, so that code that reads the goals
 after running a tactic finds those that `lean` leaves; where code turned them
-off, its tactics keep those goals, as `lean`'s do. So do the tactics of a task
+off, its tactics keep those goals, as `lean`'s do, and so do the tactics that
+the code suggesters of documentation run, which Lean runs with them off on the
+code elements that `Lean.Doc.elabInline` and `elabBlock` elaborate: those of a
+suggester of the text's own, and, through Lean's `suggestLean` and
+`suggestLeanTermBlock`, which elaborate a code element that is one name, those
+of the auto-params of the constant it names. So do the tactics of a task
 that its code starts through `Core.wrapAsync` (`asTask`, `TacticM.par`) or
 `Command.wrapAsync`, on whatever thread it runs; a task that it starts with
 `IO.asTask` or `Task.spawn` of a monad that it runs by hand does so too where

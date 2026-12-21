@@ -1513,7 +1513,9 @@ public partial def elabInline (stx : TSyntax `inline) : DocM (Inline ElabInline)
         let suggesters ← codeSuggestions
         let mut suggestions := #[]
         for suggest in suggesters do
-          try suggestions := suggestions ++ (← withEnableInfoTree false <| suggest s)
+          -- Leaner: `lean` has no info trees here, so the checker leaves none out: the tactics that a suggester runs,
+          -- the text's own or the auto-params' of a constant that Lean's elaborate, keep the goals they solved (B972).
+          try suggestions := suggestions ++ (← withEnableInfoTree false <| Turbo.withInfoTreesNotLeftOut <| suggest s)
           catch | _ => pure ()
         unless suggestions.isEmpty do
           let text ← getFileMap
@@ -1634,7 +1636,9 @@ public partial def elabBlock (stx : TSyntax `block) : DocM (Block ElabInline Ela
         let suggesters ← codeBlockSuggestions
         let mut suggestions := #[]
         for suggest in suggesters do
-          try suggestions := suggestions ++ (← withEnableInfoTree false <| suggest s)
+          -- Leaner: `lean` has no info trees here, so the checker leaves none out: the tactics that a suggester runs,
+          -- the text's own or the auto-params' of a constant that Lean's elaborate, keep the goals they solved (B972).
+          try suggestions := suggestions ++ (← withEnableInfoTree false <| Turbo.withInfoTreesNotLeftOut <| suggest s)
           catch | _ => pure ()
         unless suggestions.isEmpty do
           let text ← getFileMap

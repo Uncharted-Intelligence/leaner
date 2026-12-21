@@ -7724,10 +7724,10 @@ class SpeedFeatures(unittest.TestCase):
         # `Lean.Doc.elabInline` or `elabBlock` elaborates, so their tactics keep the goals they solved. A text reached
         # them through a suggester of its own (`@[doc_code_suggestions]`) and `Lean.Doc.elabInline`, with none of the
         # names that `readsInfoTrees` looks for, and the checker, which had left the trees out, dropped those goals: a
-        # candidate that `lean` accepts was refused, and one that it refuses accepted (B967). A text that registers a
-        # suggester names `uggestion`, which now keeps the trees. Stock v4.35.0 accepts the `expect_unpruned` file
-        # (warning that the code element could be more specific) and refuses the `expect_pruned` one ("the solved goal
-        # was kept").
+        # candidate that `lean` accepts was refused, and one that it refuses accepted (B967). The checker now leaves no
+        # trees out where Lean runs the suggesters (B972). Stock v4.35.0 accepts the `expect_unpruned` file (warning
+        # that the code element could be more specific) and refuses the `expect_pruned` one ("the solved goal was
+        # kept").
         suggester = (
                      "-- A suggester for the code elements of documentation, of the text's own: it elaborates a term whose tactic "
                      "block reads\n"
@@ -7756,6 +7756,35 @@ class SpeedFeatures(unittest.TestCase):
         self.assertTrue(verdicts["expect_unpruned"]["ok"], verdicts["expect_unpruned"])
         self.assertFalse(verdicts["expect_pruned"]["ok"], verdicts["expect_pruned"])
         self.assertIn("the solved goal was kept", str(verdicts["expect_pruned"]["errors"]))
+
+    def test_lean_s_own_code_suggesters_run_the_text_s_tactics_as_in_lean(self):
+        # Lean runs the code suggesters of documentation with the info trees off, for each code element that
+        # `Lean.Doc.elabInline` or `elabBlock` elaborates, and its own `suggestLean` and `suggestLeanTermBlock`
+        # elaborate a code element that is one name, which runs the tactics of the auto-params of the constant it
+        # names: there they keep the goals they solved. A text reached them with none of the names that
+        # `readsInfoTrees` looks for, and the checker, which had left the trees out, dropped those goals: a candidate
+        # that `lean` accepts was refused, and one that it refuses accepted, in every mode (B972). The checker now
+        # leaves no trees out where Lean runs the suggesters. The tactics log what they find, as `suggestLean`
+        # swallows what they throw. Stock v4.33.0, v4.34.0 and v4.35.0 accept each `expect_unpruned` file (warning
+        # that the code could be more specific) and refuse each `expect_pruned` one ("the solved goal was kept").
+        elaborate = {"inline": "elabInline (← `(inline|code(\"foo\")))",
+                     "block": "elabBlock (← `(block| ``` | \"foo\" ```))"}
+        rows = [dict(id=f"{kind}-{tactic}", target="t", statement="True",
+                     cmd=DERIVING_TACTICS.replace("throwError", "logError")
+                     + f"def foo (_h : True := by {tactic} push_solved; trivial) : Nat := 0\n\n"
+                     "-- Elaborates a documentation code element that names `foo`, as Lean elaborates one of a "
+                     "docstring.\n"
+                     "open Lean Elab Term Doc in\nopen scoped Lean.Doc.Syntax in\nrun_cmd Command.liftTermElabM do\n"
+                     f"  discard <| ({elaborate[kind]}).exec ``Nat.zero (mkNullNode #[])\n\n"
+                     "theorem t : True := trivial\n")
+                for kind in elaborate for tactic in ("expect_unpruned", "expect_pruned")]
+        for mode in (("--mode", "pool"), ("--mode", "pool", "--mt-workers")):
+            verdicts = {v["id"]: v for v in batch(rows, *mode, "--jobs", "1")}
+            for kind in elaborate:
+                unpruned, pruned = verdicts[f"{kind}-expect_unpruned"], verdicts[f"{kind}-expect_pruned"]
+                self.assertTrue(unpruned["ok"], (mode, unpruned))
+                self.assertFalse(pruned["ok"], (mode, pruned))
+                self.assertIn("the solved goal was kept", str(pruned["errors"]), mode)
 
     def test_a_tactic_server_step_after_code_turned_info_trees_off_keeps_the_goals_it_solves_as_in_lean(self):
         # In `lean`, the tactics after code that turned the info trees off keep the goals they solved, for the rest of

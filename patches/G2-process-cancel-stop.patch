@@ -294,7 +294,7 @@ index 512ba0f..40a6d13 100644
          setEnv env
          return
 diff --git a/src/Lean/CoreM.lean b/src/Lean/CoreM.lean
-index ce7c637..a7b5635 100644
+index ce7c637..9a1ec32 100644
 --- a/src/Lean/CoreM.lean
 +++ b/src/Lean/CoreM.lean
 @@ -2,6 +2,7 @@
@@ -305,7 +305,7 @@ index ce7c637..a7b5635 100644
  -/
  module
  
-@@ -15,6 +16,307 @@ import Lean.Compiler.NoncomputableAttr
+@@ -15,6 +16,320 @@ import Lean.Compiler.NoncomputableAttr
  public section
  
  namespace Lean
@@ -492,17 +492,18 @@ index ce7c637..a7b5635 100644
 +where it records the tactic's info (`Elab.Tactic.withTacticInfoContext`, B939), and a theorem's proof has none, where
 +the task in which `lean` elaborates it would start with them (`elabMutualDef`, B937); where it keeps them and code
 +turned them off, a tactic keeps the goals it solved, as `lean`'s does without them, and a theorem's proof has them
-+again, as in that task. The checker sets it for the length of each text it elaborates, a candidate's
-+(`Lean.Turbo.runText`), a proof's (`checkProofOfMentioned`), a tactic server's step (`Engine.runCmdM`) or a trusted
-+statement (`expectedType`, B961), on the thread that elaborates it, each thread having its own: one process elaborates
-+texts on several threads at once, as a batch's trusted headers before its workers fork (`--warm-contexts`, B943). A
-+task made by `Core.wrapAsync` (`asTask`, `TacticM.par`, a theorem's proof) or `Command.wrapAsync` runs with the flag of
-+the thread that made it (`withInfoTreesLeftOutOf`, B962, B966); one that code starts otherwise, with `IO.asTask` or
-+`Task.spawn` of a monad that it runs by hand, has the flag of the thread that made it where tasks run on that thread,
-+as in a pool's workers, but has it unset where it runs on another (`--mt-workers`, the tactic server), and there its
-+tactics keep the goals they solved where `lean`'s drop them (B968). Elsewhere, in Leaner's `lean`, `lake` and
-+language server, nothing sets it, and Lean's info trees are as stock's (B951). The bootstrap compiler, which
-+interprets this module, has none. -/
++again, as in that task. Where `lean`'s own code turns them off around tactics of the text, in the documentation's code
++suggesters, the checker leaves none out (`withInfoTreesNotLeftOut`, B972). The checker sets it for the length of each
++text it elaborates, a candidate's (`Lean.Turbo.runText`), a proof's (`checkProofOfMentioned`), a tactic server's step
++(`Engine.runCmdM`) or a trusted statement (`expectedType`, B961), on the thread that elaborates it, each thread having
++its own: one process elaborates texts on several threads at once, as a batch's trusted headers before its workers fork
++(`--warm-contexts`, B943). A task made by `Core.wrapAsync` (`asTask`, `TacticM.par`, a theorem's proof) or
++`Command.wrapAsync` runs with the flag of the thread that made it (`withInfoTreesLeftOutOf`, B962, B966); one that code
++starts otherwise, with `IO.asTask` or `Task.spawn` of a monad that it runs by hand, has the flag of the thread that
++made it where tasks run on that thread, as in a pool's workers, but has it unset where it runs on another
++(`--mt-workers`, the tactic server), and there its tactics keep the goals they solved where `lean`'s drop them (B968).
++Elsewhere, in Leaner's `lean`, `lake` and language server, nothing sets it, and Lean's info trees are as stock's
++(B951). The bootstrap compiler, which interprets this module, has none. -/
 +@[inline] def infoTreesLeftOut : BaseIO Bool :=
 +  if Internal.isStage0 () then pure false else infoTreesLeftOutNative
 +
@@ -522,6 +523,18 @@ index ce7c637..a7b5635 100644
 +  else
 +    let saved ← swapInfoTreesLeftOut leftOut
 +    try act finally discard (swapInfoTreesLeftOut saved : BaseIO Bool)
++
++/-- `x` with this thread's `infoTreesLeftOut` unset, and put back after: where `lean`'s own code turns its info trees off
++around code that can run tactics of the text, the code suggesters of documentation (`Lean.Doc.elabInline`, `elabBlock`).
++There `lean` has no info trees, so the checker leaves none out, and the tactics that run there keep the goals they
++solved, as `lean`'s do (B972). Where the flag is unset, as everywhere in Leaner's `lean`, it runs `x` alone. -/
++def withInfoTreesNotLeftOut {m : Type → Type} [Monad m] [MonadLiftT BaseIO m] [MonadFinally m] {α : Type}
++    (x : m α) : m α := do
++  if (← (infoTreesLeftOut : BaseIO Bool)) then
++    let saved ← (swapInfoTreesLeftOut false : BaseIO Bool)
++    try x finally discard (swapInfoTreesLeftOut saved : BaseIO Bool)
++  else
++    x
 +
 +/-- `x` with this thread's kernel heartbeat count started at 0, and put back after: where `lean` starts a task, for a
 +command or a theorem's proof, whose count starts at 0, and the checker runs its code on this thread. The kernel's
@@ -613,7 +626,7 @@ index ce7c637..a7b5635 100644
  register_builtin_option diagnostics : Bool := {
    defValue := false
    descr    := "collect diagnostic information"
-@@ -351,11 +653,18 @@ instance : Elab.MonadInfoTree CoreM where
+@@ -351,11 +666,18 @@ instance : Elab.MonadInfoTree CoreM where
  @[inline] def modifyInstLevelValueCache (f : InstantiateLevelCache → InstantiateLevelCache) : CoreM Unit :=
    modifyCache fun ⟨c₁, c₂⟩ => ⟨c₁, f c₂⟩
  
@@ -632,7 +645,7 @@ index ce7c637..a7b5635 100644
    modifyInstLevelTypeCache fun s => s.insert c.name (us, r)
    return r
  
-@@ -366,6 +675,7 @@ def instantiateValueLevelParams (c : ConstantInfo) (us : List Level) (allowOpaqu
+@@ -366,6 +688,7 @@ def instantiateValueLevelParams (c : ConstantInfo) (us : List Level) (allowOpaqu
    unless c.hasValue (allowOpaque := allowOpaque) do
      throwError "Not a definition or theorem: {.ofConstName c.name}"
    let r := c.instantiateValueLevelParams! us (allowOpaque := allowOpaque)
@@ -640,7 +653,7 @@ index ce7c637..a7b5635 100644
    modifyInstLevelValueCache fun s => s.insert c.name (us, r)
    return r
  
-@@ -386,10 +696,18 @@ structure SavedState extends State where
+@@ -386,10 +709,18 @@ structure SavedState extends State where
    passedHeartbeats : Nat
  deriving Nonempty
  
@@ -660,7 +673,7 @@ index ce7c637..a7b5635 100644
  /--
  Incremental reuse primitive: if `reusableResult?` is `none`, runs `act` and returns its result
  together with the saved monadic state after `act` including the heartbeats used by it. If
-@@ -408,13 +726,16 @@ itself after calling `act` as well as by reuse-handling code such as the one sup
+@@ -408,13 +739,16 @@ itself after calling `act` as well as by reuse-handling code such as the one sup
      (act : CoreM α) : CoreM (α × SavedState) := do
    if let some (val, state) := reusableResult? then
      set state.toState
@@ -678,7 +691,7 @@ index ce7c637..a7b5635 100644
    return (a, { toState := s, passedHeartbeats := stopHeartbeats - startHeartbeats })
  
  /-- Restore backtrackable parts of the state. -/
-@@ -478,6 +799,8 @@ heartbeat tracking (e.g. `SynthInstance`).
+@@ -478,6 +812,8 @@ heartbeat tracking (e.g. `SynthInstance`).
    if let some tk := (← read).cancelTk? then
      if (← tk.isSet) then
        throwInterruptException
@@ -687,7 +700,7 @@ index ce7c637..a7b5635 100644
  
  /-- withIncRecDepth for a monad `m` such that `[MonadControlT CoreM n]`.
  Also checks for cancellation, so that recursive elaboration functions
-@@ -502,7 +825,17 @@ def checkMaxHeartbeatsCore (moduleName : String) (optionName : Name) (max : Nat)
+@@ -502,7 +838,17 @@ def checkMaxHeartbeatsCore (moduleName : String) (optionName : Name) (max : Nat)
    unless max == 0 do
      let numHeartbeats ← IO.getNumHeartbeats
      if numHeartbeats - (← read).initHeartbeats > max then
@@ -705,7 +718,7 @@ index ce7c637..a7b5635 100644
  
  def checkMaxHeartbeats (moduleName : String) : CoreM Unit := do
    checkMaxHeartbeatsCore moduleName `maxHeartbeats (← read).maxHeartbeats
-@@ -584,12 +917,14 @@ def wrapAsync {α : Type} (act : α → CoreM β) (cancelTk? : Option IO.CancelT
+@@ -584,12 +930,14 @@ def wrapAsync {α : Type} (act : α → CoreM β) (cancelTk? : Option IO.CancelT
    let ctx ← read
    let ctx := { ctx with cancelTk? }
    let heartbeats := (← IO.getNumHeartbeats) - ctx.initHeartbeats
@@ -722,7 +735,7 @@ index ce7c637..a7b5635 100644
  
  /-- Option for capturing output to stderr during elaboration. -/
  register_builtin_option stderrAsMessages : Bool := {
-@@ -743,7 +1078,9 @@ private def compileDeclsImpl (declNames : Array Name) : CoreM Unit := do
+@@ -743,7 +1091,9 @@ private def compileDeclsImpl (declNames : Array Name) : CoreM Unit := do
  -- `ref?` is used for error reporting if available
  def compileDecls (decls : Array Name) (logErrors := true) : CoreM Unit := do
    let env ← getEnv
@@ -733,7 +746,7 @@ index ce7c637..a7b5635 100644
      let _ ← traceBlock "compiler env" (← getEnv).checked
      doCompile
      return
-@@ -757,6 +1094,12 @@ def compileDecls (decls : Array Name) (logErrors := true) : CoreM Unit := do
+@@ -757,6 +1107,12 @@ def compileDecls (decls : Array Name) (logErrors := true) : CoreM Unit := do
        doCompile
      finally
        res.commitChecked (← getEnv)
@@ -746,7 +759,7 @@ index ce7c637..a7b5635 100644
    let t ← BaseIO.mapTask checkAct env.checked
    -- Do not display reporting range; most uses of `addDecl` are for registering auxiliary decls
    -- users should not worry about and other callers can add a separate task with ranges
-@@ -858,9 +1201,26 @@ def logMessageKind (kind : Name) : CoreM Bool := do
+@@ -858,9 +1214,26 @@ def logMessageKind (kind : Name) : CoreM Bool := do
      modify fun s => { s with messages.loggedKinds := s.messages.loggedKinds.insert kind }
      return true
  
@@ -1151,6 +1164,32 @@ index d1bb776..9b00326 100644
  private def liftAttrM {α} (x : AttrM α) : CommandElabM α := do
    liftCoreM x
  
+diff --git a/src/Lean/Elab/DocString.lean b/src/Lean/Elab/DocString.lean
+index e6af048..cf6f704 100644
+--- a/src/Lean/Elab/DocString.lean
++++ b/src/Lean/Elab/DocString.lean
+@@ -1513,7 +1513,9 @@ public partial def elabInline (stx : TSyntax `inline) : DocM (Inline ElabInline)
+         let suggesters ← codeSuggestions
+         let mut suggestions := #[]
+         for suggest in suggesters do
+-          try suggestions := suggestions ++ (← withEnableInfoTree false <| suggest s)
++          -- Leaner: `lean` has no info trees here, so the checker leaves none out: the tactics that a suggester runs,
++          -- the text's own or the auto-params' of a constant that Lean's elaborate, keep the goals they solved (B972).
++          try suggestions := suggestions ++ (← withEnableInfoTree false <| Turbo.withInfoTreesNotLeftOut <| suggest s)
+           catch | _ => pure ()
+         unless suggestions.isEmpty do
+           let text ← getFileMap
+@@ -1634,7 +1636,9 @@ public partial def elabBlock (stx : TSyntax `block) : DocM (Block ElabInline Ela
+         let suggesters ← codeBlockSuggestions
+         let mut suggestions := #[]
+         for suggest in suggesters do
+-          try suggestions := suggestions ++ (← withEnableInfoTree false <| suggest s)
++          -- Leaner: `lean` has no info trees here, so the checker leaves none out: the tactics that a suggester runs,
++          -- the text's own or the auto-params' of a constant that Lean's elaborate, keep the goals they solved (B972).
++          try suggestions := suggestions ++ (← withEnableInfoTree false <| Turbo.withInfoTreesNotLeftOut <| suggest s)
+           catch | _ => pure ()
+         unless suggestions.isEmpty do
+           let text ← getFileMap
 diff --git a/src/Lean/Elab/GuardMsgs.lean b/src/Lean/Elab/GuardMsgs.lean
 index d5bdd00..330880a 100644
 --- a/src/Lean/Elab/GuardMsgs.lean
