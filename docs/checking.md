@@ -329,7 +329,7 @@ less: three `repr` searches over `List`s nested 100 to 102 deep pass
 `synthInstance.maxHeartbeats` 210 in Leaner's `lean` and 310 in Lean's, which
 rejects them at 308. So can a whole proof: measured with `#count_heartbeats in`,
 four Mathlib proofs of the benchmark took 6% to 28% fewer heartbeats in Leaner's
-`lean` than in Lean's (`Cardinal.mk_biUnion_le_of_le_lift` 4,503 thousand
+`lean` than in Lean's (`Cardinal.mk_biUnion_le_of_le_lift` 4,506 thousand
 against 6,227 thousand), and with `set_option maxHeartbeats` between the two
 counts, Leaner's `lean` and the pool accept three that Lean's rejects for its
 heartbeats. Every such judgment holds too.
