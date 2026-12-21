@@ -55,8 +55,10 @@ product: the hints given to the tactic are the products needed. `runLinarith` no
 facts without it, and runs it on the branch's facts only when they do not refute. The second attempt is Mathlib's
 run exactly: the same preprocessor on the same list, with the failed attempt rolled back and its heartbeats given
 back, so the budget is the one it has today. A refutation without the products is a refutation with them, since
-the facts only grow, and the certificate found is the same one (the products had zero coefficients): the 45 proofs
-of the benchmark corpus that use `linarith` export the same declarations, proofs included, either way. On one
+the facts only grow, but the certificate found can differ, since Mathlib's oracle may give a product a coefficient
+where a certificate without it exists. In one comparison, the 45 proofs of the benchmark corpus that use `linarith`
+or `nlinarith` (5 use `nlinarith`, the only one that forms products) exported the same declarations, proofs included,
+either way; `tests/linarith_overlay.py` compares the terms with the products formed first only. On one
 binary the 180 CI proofs execute
 5.8% fewer instructions (333.9 → 314.5 G) and take 4.7% less time (23.06 → 21.98 s), with the same verdicts and
 error messages; the 400 Mathlib proofs and the six slow requests are unchanged (+0.2%, −0.4%).
@@ -256,8 +258,8 @@ axioms checked: a stale result can lose a proof, not accept a wrong one.
   another place.
 - The proof terms are the same. `tests/linarith_overlay.py` exports an accepted proof with and without the
   overlay, the products formed first, and compares the declarations, theorems' proofs included
-  (`tests/same_exported_terms.lean`); so do the 45 proofs of `benchmark/mathlib-10000.jsonl.gz` that use
-  `linarith`, with the products formed first and deferred. An earlier comparison left theorems' proofs out, and
+  (`tests/same_exported_terms.lean`); so did the 45 proofs of `benchmark/mathlib-10000.jsonl.gz` that use
+  `linarith` or `nlinarith`, with the products formed first and deferred, in one comparison. An earlier comparison left theorems' proofs out, and
   missed that the final `Eq.mp` took the certificate's comparison where Mathlib takes the side of the rewrite's
   proof, whose sum is `ring`'s and can carry another instance of `+`: 43 of those 45 proofs differed in that term
   until it was fixed.

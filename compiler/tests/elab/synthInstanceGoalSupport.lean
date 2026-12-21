@@ -21,7 +21,6 @@ private def checked (goal : Expr) : MetaM Unit := do
   unless ← isDefEq (← inferType val) goal do throwError "shared answer has the wrong type"
 
 private def checkReuse : CoreM Unit := do
-  let enabled := (← IO.getEnv "LEANER_DISABLE_GOAL_SUPPORT") != some "1"
   let scope ← registerSharedSynthInstanceScope (← getEnv)
   try
     for _ in [:2] do
@@ -29,7 +28,7 @@ private def checkReuse : CoreM Unit := do
         withLocalDeclD `α (mkSort 1) fun α =>
           withLocalDeclD `a α fun a =>
             checked (mkApp2 (mkConst ``GoalSupportProbe) α a)
-    unless (← sharedAnswers scope) == (if enabled then 1 else 0) do
+    unless (← sharedAnswers scope) == 1 do
       throwError "dependent proof-local binders did not share exactly one answer: {← sharedAnswers scope}"
     -- The same variable identifier with different transitive let values must get distinct keys.
     let savedNgen := (← get).ngen
@@ -39,7 +38,7 @@ private def checkReuse : CoreM Unit := do
         withLetDecl `n (mkConst ``Nat) (mkRawNatLit n) fun x =>
           withLetDecl `m (mkConst ``Nat) x fun y =>
             checked (mkApp2 (mkConst ``GoalSupportProbe) (mkConst ``Nat) y)
-    unless (← sharedAnswers scope) == (if enabled then 3 else 0) do
+    unless (← sharedAnswers scope) == 3 do
       throwError "changed transitive values were conflated or not reused: {← sharedAnswers scope}"
     runShared scope do
       withLocalDeclD `n (mkConst ``Nat) fun n => do

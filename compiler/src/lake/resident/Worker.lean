@@ -28,6 +28,13 @@ opaque redirectChild (stdout stderr : @& String) : IO Unit
 @[extern "leanker_restore_stack_env"]
 opaque restoreStackEnvironment (present : Bool) (old : @& String) : IO Unit
 
+/-- Remove `OBJC_DISABLE_INITIALIZE_FORK_SAFETY`, which the broker adds on macOS when Lake's environment lacks it:
+the Objective-C runtime aborts a child forked from this process when the child initializes a class, as the resolver
+does at a file's first lookup of a host name that is not local, unless the switch was set when this process
+started. -/
+@[extern "leanker_restore_fork_env"]
+opaque restoreForkEnvironment : IO Unit
+
 /-- Finish the same extension initialization as Lean.finalizeImport in the file's
 own process. An imported initializer may observe the process ID or write output.
 The shared base only contains the imported declarations and serialized entries. -/
@@ -270,7 +277,7 @@ end Leanker
 
 public def main (args : List String) : IO UInt32 := do
   if args == ["--worker-protocol"] then
-    IO.println "3"
+    IO.println "4"
     return 0
   if args == ["--githash"] then
     IO.println Lean.githash
@@ -283,6 +290,9 @@ public def main (args : List String) : IO UInt32 := do
   let args := if concurrent then args.drop 1 else args
   let usePrefix := args.head? == some "--prefix"
   let args := if usePrefix then args.drop 1 else args
+  let restoreFork := args.head? == some "--restore-fork-env"
+  let args := if restoreFork then args.drop 1 else args
+  if restoreFork then Leanker.restoreForkEnvironment
   let group ← match args with
     | [group] => pure group
     | [group, "--restore-stack-env"] =>

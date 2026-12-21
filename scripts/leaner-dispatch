@@ -1,6 +1,8 @@
 #!/bin/sh
 # SPDX-License-Identifier: Apache-2.0
 # Elan-style multi-version dispatcher for Leaner (>= v4.33.0).
+# leaner-dispatch revision 1
+# (install.sh replaces an installed dispatcher only with one whose revision is not lower: raise it with every change.)
 set -eu
 
 if [ -n "${ZSH_VERSION:-}" ]; then
@@ -12,8 +14,24 @@ fail() {
   exit 2
 }
 
+# The installation this dispatcher belongs to: $LEANER_HOME if set, else the folder above the `bin/` it was
+# installed in (`install.sh` puts it in $LEANER_HOME/bin), found through any symbolic links to it, when that
+# folder holds toolchains, else ~/.leaner. Without the second, an installation in another folder was found only
+# while LEANER_HOME named it (B681).
+_self=$0
+case $_self in */*) ;; *) _self=./$_self ;; esac
+_links=0
+while [ -L "$_self" ] && [ "$_links" -lt 40 ]; do
+  _link=$(readlink "$_self" 2>/dev/null) || break
+  case $_link in /*) _self=$_link ;; *) _self=${_self%/*}/$_link ;; esac
+  _links=$((_links + 1))
+done
+_self_home=$(cd -P "${_self%/*}/.." 2>/dev/null && pwd -P) || _self_home=''
+
 if [ -n "${LEANER_HOME:-}" ]; then
   home=$LEANER_HOME
+elif [ -n "$_self_home" ] && [ -d "$_self_home/toolchains" ]; then
+  home=$_self_home
 elif [ -n "${HOME:-}" ]; then
   home="$HOME/.leaner"
 else
@@ -269,7 +287,8 @@ case ${1-} in
 esac
 
 # 2. $LEANER_TOOLCHAIN if non-empty
-if [ -z "$target" ] && [ -n "${LEANER_TOOLCHAIN:-}" ]; then
+#    ("all", which tells install.sh to install every version, is not a version to run: B686)
+if [ -z "$target" ] && [ -n "${LEANER_TOOLCHAIN:-}" ] && [ "$LEANER_TOOLCHAIN" != all ]; then
   resolve_explicit_version "$LEANER_TOOLCHAIN" '$LEANER_TOOLCHAIN'
   target=$_resolved_target
 fi

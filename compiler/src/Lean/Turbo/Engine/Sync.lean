@@ -231,6 +231,34 @@ def Counter.waitBelowUnless (c : Counter) (limit : Nat) (stop : IO.Ref Bool) : B
     condvarWait c.cv c.mutex
   baseMutexUnlock c.mutex
 
+/-- The count now: a snapshot, as `Chan.size` is. -/
+def Counter.get (c : Counter) : BaseIO Nat := do
+  baseMutexLock c.mutex
+  let n ← c.n.get
+  baseMutexUnlock c.mutex
+  return n
+
+/-- Take `k` off the count at once, waking every waiter. -/
+def Counter.sub (c : Counter) (k : Nat) : BaseIO Unit := do
+  baseMutexLock c.mutex
+  c.n.modify (· - k)
+  condvarNotifyAll c.cv
+  baseMutexUnlock c.mutex
+
+/-- Block until the count is zero or `ready` returns `true`, and return whether `ready` did. `ready` runs under the
+counter's lock: whoever makes it true and then changes the count, or pokes, wakes the waiter. -/
+def Counter.waitZeroOr (c : Counter) (ready : BaseIO Bool) : BaseIO Bool := do
+  baseMutexLock c.mutex
+  let mut r := false
+  repeat
+    if ← ready then
+      r := true
+      break
+    if (← c.n.get) == 0 then break
+    condvarWait c.cv c.mutex
+  baseMutexUnlock c.mutex
+  return r
+
 /-- Wake every receiver so it re-examines its `stop` flag. Every other waiter
 goes straight back to sleep, so a spurious wake costs nothing but a check. -/
 def Chan.poke (ch : Chan α) : BaseIO Unit := do

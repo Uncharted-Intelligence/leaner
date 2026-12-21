@@ -5,9 +5,11 @@ import os
 from pathlib import Path
 import re
 import selectors
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 LEAN = str(Path(sys.argv.pop(1)).resolve()) if len(sys.argv) > 1 else "lean"
@@ -25,11 +27,11 @@ SUCCS = ('open Lean in\nelab "succs%" n:num : term => do\n'
 
 
 class Resident:
-    def __init__(self, *args):
+    def __init__(self, *args, env=ENV):
         self.proc = subprocess.Popen(
             [LEAN, "-j1", "--turbo", "--imports", "Lean", *args],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, env=ENV,
+            text=True, env=env,
         )
         self.selector = selectors.DefaultSelector()
         self.selector.register(self.proc.stdout, selectors.EVENT_READ)
@@ -569,6 +571,116 @@ class BatchTests(unittest.TestCase):
             self.assertEqual((result["ok"], "internal exception" in result["errors"][0]), (False, False), result)
         self.assertTrue(self.server.send(dict(id="c", op="check-proof", handle=prepared["handle"], proof="fun _ => rfl"))["ok"])
 
+    def test_a_proof_checked_alone_has_info_trees_where_it_names_what_reads_them(self):
+        # `check-proof` elaborated every proof without info trees, whatever it named, where a candidate that names what
+        # reads them has them as in `lean`: a proof that needs them was refused, and one that needs them off accepted,
+        # which `lean` refuses (B930). Each reads whether it has them, as `lean` gives them to every proof.
+        prepared = self.server.send(dict(id="p", op="prepare", target="proof", statement="True"))
+        read = "by\n  run_tac do\n    {} (← Lean.Elab.getInfoState).enabled then throwError \"{}\"\n  trivial"
+        needs = self.server.send(dict(id="c", op="check-proof", handle=prepared["handle"],
+                                      proof=read.format("if !", "no info trees")))
+        self.assertTrue(needs["ok"], needs)
+        refuses = self.server.send(dict(id="c", op="check-proof", handle=prepared["handle"],
+                                        proof=read.format("if", "info trees")))
+        self.assertFalse(refuses["ok"], refuses)
+        self.assertIn("info trees", refuses["errors"][0], refuses)
+
+    def test_a_proof_checked_alone_has_info_trees_where_its_header_names_what_reads_them(self):
+        # `lean` elaborates a theorem's proof in a task that starts with info trees, whatever the header's commands did;
+        # `check-proof` gave the proof those of the header's end: after code of the header that turned them off, its
+        # macro that runs `try?` found no suggestion, and a proof that only it closes was refused, one that
+        # `fail_if_success` expects to fail accepted (B937).
+        header = ('open Lean Elab Tactic in\nelab "suggest_rfl" : tactic => do\n'
+                  '  Lean.Meta.Tactic.TryThis.addSuggestion (← getRef) (← `(tactic| rfl))\n\n'
+                  'register_try?_tactic suggest_rfl\n\nset_option debug.tactic.try.onlyUserSuggestions true\n'
+                  'macro "auto" : tactic => `(tactic| try?)\n\n'
+                  'open Lean Elab Command in\nrun_cmd modifyInfoState fun s => { s with enabled := false }\n')
+        prepared = self.server.send(dict(id="p", op="prepare", target="proof", statement="2 + 2 = 4", header=header))
+        self.assertEqual(prepared["status"], "prepared", prepared)
+        closes = self.server.send(dict(id="c", op="check-proof", handle=prepared["handle"], proof="by\n  auto"))
+        self.assertTrue(closes["ok"], closes)
+        guarded = self.server.send(dict(id="c", op="check-proof", handle=prepared["handle"],
+                                        proof="by\n  fail_if_success auto\n  rfl"))
+        self.assertFalse(guarded["ok"], guarded)
+        self.assertIn("fail_if_success", guarded["errors"][0], guarded)
+
+    def test_a_tactic_of_a_proof_checked_alone_drops_the_goals_it_solved(self):
+        # As `SpeedFeatures.test_a_tactic_drops_the_goals_it_solved_as_in_lean`, for `check-proof` (B939).
+        header = ('open Lean Elab Tactic in\nelab "expect_unpruned " t:tactic : tactic => do\n  evalTactic t\n'
+                  '  if (← getGoals).isEmpty then throwError "the solved goal was pruned"\n\n'
+                  'open Lean Elab Tactic in\nelab "close_all " t:tactic : tactic => do\n  evalTactic t\n'
+                  '  unless (← getGoals).isEmpty do throwError "close_all: {(← getGoals).length} goal(s) left"\n')
+        prepared = self.server.send(dict(id="p", op="prepare", target="proof", statement="∃ n : Nat, n = 2",
+                                         header=header))
+        self.assertEqual(prepared["status"], "prepared", prepared)
+        proof = "by\n  apply Exists.intro\n  {} (exact rfl)"
+        left = self.server.send(dict(id="c", op="check-proof", handle=prepared["handle"],
+                                     proof=proof.format("expect_unpruned")))
+        self.assertFalse(left["ok"], left)
+        self.assertIn("the solved goal was pruned", left["errors"][0], left)
+        closed = self.server.send(dict(id="c", op="check-proof", handle=prepared["handle"],
+                                       proof=proof.format("close_all")))
+        self.assertTrue(closed["ok"], closed)
+
+    def test_a_proof_checked_alone_keeps_the_goals_it_solved_where_code_turned_info_trees_off(self):
+        # As `SpeedFeatures.test_a_tactic_keeps_the_goals_it_solved_where_code_turned_info_trees_off_as_in_lean`, for
+        # `check-proof`, which did not set `Lean.Turbo.infoTreesLeftOut` for a proof that names what reads info trees
+        # (B944).
+        header = ('open Lean Elab Tactic in\nelab "expect_unpruned " t:tactic : tactic => do\n  evalTactic t\n'
+                  '  if (← getGoals).isEmpty then throwError "the solved goal was pruned"\n')
+        prepared = self.server.send(dict(id="p", op="prepare", target="proof", statement="∃ n : Nat, n = 2",
+                                         header=header))
+        self.assertEqual(prepared["status"], "prepared", prepared)
+        proof = ("by\n  run_tac Lean.Elab.modifyInfoState fun s => { s with enabled := false }\n"
+                 "  apply Exists.intro\n  expect_unpruned (exact rfl)")
+        checked = self.server.send(dict(id="c", op="check-proof", handle=prepared["handle"], proof=proof))
+        self.assertTrue(checked["ok"], checked)
+
+    def test_a_proof_checked_alone_has_the_info_trees_of_the_command_where_its_header_sets_elab_async_off(self):
+        # `lean` elaborates a theorem's proof in a task that starts with info trees only where `Elab.async` is on; where a
+        # header sets it off, it elaborates the proof in the command, after the header, whose code may have turned them
+        # off. `check-proof` gave a proof info trees wherever it or its header named what reads them: its header's macro
+        # that runs `try?` found the suggestion that `lean`'s does not find, and a proof that `lean` refuses was
+        # accepted, one that it accepts refused (B954). Stock v4.35.0 refuses `auto` and accepts the guarded proof.
+        header = ('open Lean Elab Tactic in\nelab "suggest_rfl" : tactic => do\n'
+                  '  Lean.Meta.Tactic.TryThis.addSuggestion (← getRef) (← `(tactic| rfl))\n\n'
+                  'register_try?_tactic suggest_rfl\n\nset_option debug.tactic.try.onlyUserSuggestions true\n'
+                  'macro "auto" : tactic => `(tactic| try?)\n\n'
+                  'open Lean Elab Command in\nrun_cmd modifyInfoState fun s => { s with enabled := false }\n\n'
+                  'set_option Elab.async false\n')
+        prepared = self.server.send(dict(id="p", op="prepare", target="proof", statement="2 + 2 = 4", header=header))
+        self.assertEqual(prepared["status"], "prepared", prepared)
+        refused = self.server.send(dict(id="c", op="check-proof", handle=prepared["handle"], proof="by\n  auto"))
+        self.assertFalse(refused["ok"], refused)
+        self.assertIn("try?", refused["errors"][0], refused)
+        guarded = self.server.send(dict(id="c", op="check-proof", handle=prepared["handle"],
+                                        proof="by\n  fail_if_success auto\n  rfl"))
+        self.assertTrue(guarded["ok"], guarded)
+
+    def test_a_prepared_statement_s_tactics_drop_the_goals_they_solved_as_in_lean(self):
+        # `prepare` elaborated the statement with the info trees left out and without `infoTreesLeftOut`, where its
+        # tactics kept the goals they solved, which `lean`'s drop: `(by goals_after_push : Nat) = 2` was `2 = 2`, which
+        # `rfl` proves, where `lean` reads `1 = 2` (B961). Stock v4.35.0 refuses
+        # `theorem proof : (by goals_after_push : Nat) = 2 := rfl` after this header, and accepts the same with `= 1`,
+        # which shows that the fix does not over-correct (B969).
+        header = ('open Lean Elab Tactic Meta in\nelab "push_solved" : tactic => do\n'
+                  '  let m ← mkFreshExprMVar (some (mkConst ``Nat))\n  m.mvarId!.assign (mkNatLit 0)\n'
+                  '  setGoals ((← getGoals) ++ [m.mvarId!])\n\n'
+                  '-- The number of goals that a tactic leaves after `push_solved`: 1 where the solved goal is dropped, '
+                  '2 where it is kept.\n'
+                  'open Lean Elab Tactic in\nelab "goals_after_push" : tactic => do\n  let g ← getMainGoal\n'
+                  '  evalTactic (← `(tactic| push_solved))\n  g.assign (mkNatLit (← getGoals).length)\n\n')
+        prepared = self.server.send(dict(id="p", op="prepare", target="proof", header=header,
+                                         statement="(by goals_after_push : Nat) = 2"))
+        self.assertEqual(prepared["status"], "prepared", prepared)
+        result = self.server.send(dict(id="c", op="check-proof", handle=prepared["handle"], proof="rfl"))
+        self.assertFalse(result["ok"], result)
+        prepared = self.server.send(dict(id="p1", op="prepare", target="proof", header=header,
+                                         statement="(by goals_after_push : Nat) = 1"))
+        self.assertEqual(prepared["status"], "prepared", prepared)
+        result = self.server.send(dict(id="c1", op="check-proof", handle=prepared["handle"], proof="rfl"))
+        self.assertTrue(result["ok"], result)
+
     def test_a_proof_may_use_the_instance_variables_a_theorem_takes(self):
         # Lean gives a theorem the instance variables that depend only on variables it takes, also when its
         # statement does not mention them: the proof of `check-proof` may need one, as a candidate's may.
@@ -672,6 +784,97 @@ class BatchTests(unittest.TestCase):
         recovered = self.check(request(), True)
         self.assertNotEqual(result["worker_pid"], recovered["worker_pid"])
 
+    def test_a_worker_that_exits_between_requests_is_replaced(self):
+        # A worker that exited between requests, killed by the system's memory killer for instance, ended the resident
+        # checker: the supervisor wrote the next request to a pipe that nobody read, and the error, SIGPIPE being
+        # ignored, ended the process with status 2. The supervisor now starts another worker, which checks the
+        # request; one that exits as the request is sent is answered `worker-exited`, as during a check, and replaced.
+        first = self.check(request(), True)
+        os.kill(first["worker_pid"], signal.SIGKILL)
+        time.sleep(0.5)
+        replaced = self.check(request(), True)
+        self.assertNotEqual(first["worker_pid"], replaced["worker_pid"])
+        for _ in range(3):
+            os.kill(replaced["worker_pid"], signal.SIGKILL)
+            raced = self.server.send(request())
+            self.assertTrue(raced["ok"] or raced["status"] == "worker-exited", raced)
+            replaced = self.check(request(), True)
+
+    def test_a_worker_that_does_not_start_in_place_of_one_that_ended_leaves_the_checker_going(self):
+        # A worker started in place of one that ended during a check or between requests, and that did not start, as
+        # when it exits while it loads its imports, ended the resident checker with status 2, and the request in hand
+        # got no answer (B899). Now that request is answered `worker-exited`, and the next request starts another.
+        # Here the module the workers import goes away once the first worker has loaded it, and comes back.
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        directory = Path(holder.name)
+        env = dict(ENV, LEAN_PATH=str(directory))
+        (directory / "Gone.lean").write_text("def gone : Nat := 1\n")
+        built = subprocess.run([LEAN, "-o", "Gone.olean", "Gone.lean"], cwd=directory, text=True, capture_output=True,
+                               env=env, timeout=120)
+        self.assertEqual(built.returncode, 0, built.stderr)
+        server = Resident("--imports", "Gone", env=env)
+        self.addCleanup(server.close)
+        uses = request("theorem t : gone = 1 := rfl", "gone = 1")
+        current = server.send(uses)
+        self.assertTrue(current["ok"], current)
+        olean, away = directory / "Gone.olean", directory / "Gone.olean.away"
+        for ending in ("a crash", "a kill between requests"):
+            olean.rename(away)
+            if ending == "a crash":
+                crashed = server.send(request("#eval (IO.Process.exit 1 : IO Unit)\n\ntheorem t : True := trivial"))
+                self.assertEqual(crashed["status"], "worker-exited", crashed)
+            else:
+                os.kill(current["worker_pid"], signal.SIGKILL)
+                time.sleep(0.5)
+            unanswered = server.send(uses)
+            if ending == "a kill between requests" and "worker startup failed" not in " ".join(unanswered["errors"]):
+                # The request was sent to the killed worker before the checker saw it go, a matter of scheduling:
+                # answered `worker-exited`, and the worker started in its place did not start, which the next request
+                # meets.
+                self.assertEqual((unanswered["ok"], unanswered["status"]), (False, "worker-exited"), unanswered)
+                self.assertIs(unanswered.get("checked"), False, unanswered)
+                self.assertNotIn("worker_pid", unanswered)
+                unanswered = server.send(uses)
+            self.assertEqual((unanswered["ok"], unanswered["status"]), (False, "worker-exited"), (ending, unanswered))
+            self.assertIn("worker startup failed", " ".join(unanswered["errors"]), unanswered)
+            # No worker checked it: it says so, as a pool's answer for a request no worker took does.
+            self.assertIs(unanswered.get("checked"), False, unanswered)
+            self.assertNotIn("worker_pid", unanswered)
+            away.rename(olean)
+            current = server.send(uses)
+            self.assertTrue(current["ok"], (ending, current))
+
+    def test_a_request_written_to_a_worker_that_had_ended_says_no_worker_checked_it(self):
+        # A request whose write failed, its worker having ended after the checker last looked, was answered
+        # `worker-exited` with the ended worker's `worker_pid` and no `checked`, as if that worker had taken it (B899).
+        # Here the worker is stopped, so that the checker finds it running and its write of a request longer than a
+        # pipe holds waits, and is then killed: the write fails every time. The request after it gets another worker.
+        server = Resident()
+        self.addCleanup(server.close)
+        first = server.send(request())
+        self.assertTrue(first["ok"], first)
+        pid = first["worker_pid"]
+        def kill():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        self.addCleanup(kill)
+        os.kill(pid, signal.SIGSTOP)
+        server.proc.stdin.write(json.dumps(request("theorem t : True := by trivial\n-- " + "x" * (1 << 20))) + "\n")
+        server.proc.stdin.flush()
+        time.sleep(0.5)
+        kill()
+        unanswered = server.read()
+        self.assertEqual((unanswered["ok"], unanswered["status"]), (False, "worker-exited"), unanswered)
+        self.assertNotIn("worker startup failed", " ".join(unanswered["errors"]), unanswered)
+        self.assertIs(unanswered.get("checked"), False, unanswered)
+        self.assertNotIn("worker_pid", unanswered)
+        again = server.send(request())
+        self.assertTrue(again["ok"], again)
+        self.assertNotEqual(again["worker_pid"], pid)
+
 
 class LimitsAndPolicyTests(unittest.TestCase):
     def test_final_line_without_newline(self):
@@ -688,6 +891,10 @@ class LimitsAndPolicyTests(unittest.TestCase):
         ))
         self.assertFalse(result["ok"], result)
         self.assertEqual(result["status"], "timeout", result)
+        # Undecided, as a check that its own deadline stopped: the field said `false`, as if the proof were refused, and
+        # the time said 0 (found by an audit of the docs).
+        self.assertIs(result["timeout"], True, result)
+        self.assertGreaterEqual(result["ms"], 500, result)
         recovered = server.send(request())
         self.assertTrue(recovered["ok"], recovered)
         self.assertNotEqual(result["worker_pid"], recovered["worker_pid"])
@@ -792,6 +999,17 @@ class LimitsAndPolicyTests(unittest.TestCase):
                  "open N renaming c → d\n" + four.format("d"))
         refused = [("theorem t : True := exact?%", "True", "search"),
                    ("theorem t : True := by grind +suggestions", "True", "search"),
+                   # `∎` runs `try?`, in a tactic block and as a term (B935).
+                   ("theorem t : True := by ∎", "True", "search"), ("theorem t : True := ∎", "True", "search"),
+                   # Lean's `suggestions` lists the lemmas its library suggestion engine selects (B936).
+                   ("theorem t : True := by\n  suggestions\n  trivial", "True", "search"),
+                   # An option set by its field's number, or under its parent's path; `simpa?`'s `?` as a token of its
+                   # own (B940).
+                   ("theorem t : True := by grind (config := { 4 := true })", "True", "option-value"),
+                   ("theorem t : (3 : Int) ≤ 5 := by lia (config := { toConfig.suggestions := true })",
+                    "(3 : Int) ≤ 5", "search"),
+                   ("theorem t : True := by grind +toConfig.suggestions", "True", "search"),
+                   ("theorem t : 2 + 2 = 4 := by simpa ? using (rfl : 2 + 2 = 4)", "2 + 2 = 4", "search"),
                    (four.format("⟨false, true, true, false⟩"), "(2 : Nat) + 2 = 4", "option-value"),
                    (alias, "(2 : Nat) + 2 = 4", "option-value")]
         for cmd, statement, rule in refused:
@@ -799,6 +1017,8 @@ class LimitsAndPolicyTests(unittest.TestCase):
             self.assertFalse(result["ok"], result)
             self.assertEqual(result.get("policy"), rule, result)
         allowed = [("theorem t : True := by grind -suggestions", "True"),
+                   ("theorem t : True := by grind (config := { suggestions := false })", "True"),
+                   ("theorem t : 2 + 2 = 4 := by simpa using (rfl : 2 + 2 = 4)", "2 + 2 = 4"),
                    ("open Nat renaming succ_pos → sp in\ntheorem t : True := by\n  have := sp 0\n  trivial", "True"),
                    ("theorem t : True := by\n  have : ∃ n : Nat, n = 2 := ⟨2, rfl⟩\n  trivial", "True"),
                    (four.format("{}"), "(2 : Nat) + 2 = 4")]
@@ -831,6 +1051,34 @@ class LimitsAndPolicyTests(unittest.TestCase):
             self.assertEqual(proc.wait(timeout=30), 0)
             proc.stdout.close()
             self.assertEqual(os.listdir(tmp), [])
+
+    def test_a_supervisor_ended_by_a_signal_leaves_no_directory(self):
+        # The directory of the block helpers is removed when the supervisor's input ends, as above, and now also when
+        # SIGTERM (from what runs the checker), SIGINT (a terminal) or SIGHUP ends it: each such end left it (B602).
+        def default_signals():
+            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                signal.signal(sig, signal.SIG_DFL)
+
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            with self.subTest(signal=sig.name), tempfile.TemporaryDirectory(prefix="turbo-tmp-") as tmp:
+                proc = subprocess.Popen([LEAN, "-j1", "--turbo", "--imports", "Lean", "--block-helpers", "2"],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                        text=True, env=dict(ENV, TMPDIR=tmp), preexec_fn=default_signals)
+                try:
+                    self.assertEqual(json.loads(proc.stdout.readline())["event"], "ready")
+                    self.assertEqual(len(os.listdir(tmp)), 1)
+                    proc.stdin.write(json.dumps(request()) + "\n")
+                    proc.stdin.flush()
+                    self.assertTrue(json.loads(proc.stdout.readline())["ok"])
+                    proc.send_signal(sig)
+                    self.assertEqual(proc.wait(timeout=30), -sig)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+                    proc.stdin.close()
+                    proc.stdout.close()
+                self.assertEqual(os.listdir(tmp), [])
 
     def test_block_helpers_end_with_their_request(self):
         # Only a statement's check let its block helpers go. Those forked for a prepared candidate or proof went

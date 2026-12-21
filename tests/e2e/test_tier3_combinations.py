@@ -347,7 +347,7 @@ def test_t3_f1_f2_versions_patches_and_abi_contract(
             timeout=120,
         )
         assert abi_proc.returncode == 0, abi_proc.stdout + abi_proc.stderr
-        assert "0 removed, 0 changed" in abi_proc.stdout
+        assert "0 removed (0 reduced-arity versions), 0 changed" in abi_proc.stdout
         checked_pairs += 1
 
     strict_or_skip(

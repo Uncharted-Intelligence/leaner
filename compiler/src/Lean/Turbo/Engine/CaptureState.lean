@@ -31,6 +31,9 @@ structure CapturedScope where
   openDecls     : List OpenDecl
   /-- The universe names a tactic may write: the declaration's own and those of `universe` commands. -/
   levelNames    : List Name := []
+  /-- Whether the declaration's tactic block has info trees: those of its command, or, for a theorem's proof that `lean`
+  elaborates in a task, the task's, which starts with them (`elabMutualDef`, B937, B953). -/
+  infoTrees     : Bool := true
   deriving Inhabited
 
 /-- Where `turbo_capture` deposits the environment, goals, metavariable

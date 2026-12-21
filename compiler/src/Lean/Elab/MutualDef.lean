@@ -1275,10 +1275,25 @@ where
         elabAsync headers[0]! view declId
       -- Leaner: where `lean` elaborates the proof in a task (`Elab.async` on, as `lean` sets it for a file) and the
       -- checker, which leaves `Elab.async` unset, elaborates it here, the kernel's heartbeat count starts at 0 for it, as
-      -- in that task: the kernel's checks of what the proof adds at once count on from there (B341).
+      -- in that task: the kernel's checks of what the proof adds at once count on from there (B341). That task has
+      -- an info state of its own, which starts with info trees whatever the commands before it did: the command goes
+      -- on with its own after the proof, and the proof has them where the checker does not leave them out
+      -- (`Turbo.infoTreesLeftOut`), as where the checked text may read them. Their node then takes the place of the
+      -- hole that `lean` leaves for them in the command's trees, which it leaves whether or not the command has info
+      -- trees (B937).
       else if (← Turbo.kernelDeferredRef.get) && (← getOptions).getBool `Elab.async true && view.kind.isTheorem &&
           !deprecated.oldSectionVars.get (← getOptions) && !headers[0]!.type.hasMVar then
-        Turbo.withFreshKernelCount (elabSync headers)
+        let info ← getInfoState
+        if info.enabled || (← Turbo.infoTreesLeftOut) then
+          try Turbo.withFreshKernelCount (elabSync headers)
+          finally modifyInfoState ({ · with enabled := info.enabled })
+        else
+          modifyInfoState fun _ => {}
+          try Turbo.withFreshKernelCount (elabSync headers)
+          finally
+            let body := .ofCustomInfo { stx := headers[0]!.value, value := .mk (α := AsyncBodyInfo) {} }
+            let tree := .context (.commandCtx (← CommandContextInfo.save)) <| .node body (← getInfoTrees)
+            modifyInfoState fun _ => { info with trees := info.trees.push tree }
       else elabSync headers
     else elabSync headers
 

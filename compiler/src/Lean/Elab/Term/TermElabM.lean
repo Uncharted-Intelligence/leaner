@@ -775,6 +775,8 @@ def withoutModifyingElabMetaStateWithInfo (x : TermElabM α) : TermElabM α := d
   finally
     set s
     set sMeta
+    -- Leaner: with Meta's caches, of which native code notes what Lean keeps there.
+    Meta.noteCachePutBack
 
 /--
   Execute `x` but discard changes performed to the state.
@@ -1258,6 +1260,8 @@ structure StuckAttempt where
   recDepth : Nat
   maxRecDepth : Nat
   heartbeats : Nat
+  /-- How many times Meta's caches had been emptied (`Meta.cacheResets`). -/
+  resets : UInt64
   /-- The instantiated types and values of the local declarations the search reads, in the order
   `dependenciesWithoutMVars` visits them: a restore can undo an assignment inside one (a let value `x := ?v`) and a
   later step make another, with the free variable and the problem's type unchanged. -/
@@ -1266,6 +1270,8 @@ structure StuckAttempt where
 /-- Instance problems whose last attempt was stuck, by metavariable id. One bounded table per
 process, used with `synthInstance.stuckMemo`. -/
 builtin_initialize stuckInstancesRef : IO.Ref (MVarIdMap StuckAttempt) ← IO.mkRef {}
+
+builtin_initialize Turbo.beforeRegionsFreed do stuckInstancesRef.set {}
 
 /-- The free variables of `e` appended to `acc`, each once. -/
 private partial def fvarsOf (e : Expr) (acc : Array FVarId) : Array FVarId :=
@@ -1279,10 +1285,10 @@ private partial def fvarsOf (e : Expr) (acc : Array FVarId) : Array FVarId :=
   | _ => acc
 
 /-- The local declarations an instance search for `type` can read, instantiated, if none of them mentions a
-metavariable: those of the free variables of `type` and of the local instances, and transitively of their
-types and values, each type followed by its value. The other declarations of the context do not take part in
-the search. A declaration keeps the metavariables of its elaboration (the universe of `[CommRing R]`, assigned
-long ago), so they are instantiated first. -/
+metavariable, and the run has met no variable declared otherwise (`Meta.variablesClosed`): those of the free variables
+of `type` and of the local instances, and transitively of their types and values, each type followed by its value. The
+other declarations of the context do not take part in the search. A declaration keeps the metavariables of its
+elaboration (the universe of `[CommRing R]`, assigned long ago), so they are instantiated first. -/
 private def dependenciesWithoutMVars (decl : MetavarDecl) (type : Expr) : TermElabM (Option (Array Expr)) := do
   let mut todo := decl.localInstances.foldl (fun acc li => fvarsOf li.fvar acc) (fvarsOf type #[])
   let mut decls := #[]
@@ -1299,6 +1305,8 @@ private def dependenciesWithoutMVars (decl : MetavarDecl) (type : Expr) : TermEl
     if let some v := dValue? then
       decls := decls.push v
       todo := fvarsOf v todo
+  if !todo.isEmpty then
+    if ← Meta.variablesClosed then return none
   return some decls
 
 /-- `type` with its metavariables abstracted, their types included, which a search reads too: a
@@ -1319,14 +1327,18 @@ private def stuckClosure? (type : Expr) : TermElabM (Option Expr) := do
 
 /-- Whether a search in `env` reads the same instances, reducibility settings, classes and unification
 hints as one in `old`: the states a shared instance scope guards, which `open … in`, `classical` and
-`addInstance` change, in the same scope of a module: its public scope (`Environment.isExporting`) does not
-see private instances, with every state the same. -/
+`addInstance` change, and the reducibility settings of the module's own declarations, which a shared scope
+reads only where no problem it shares can mention them (B638) but a stuck problem can, and which a metaprogram
+can change in `CoreM` while a term is elaborated (B726); in the same scope of a module: its public scope
+(`Environment.isExporting`) does not see private instances, with every state the same. -/
 private def sameInstanceStates (old env : Environment) : Bool :=
   Meta.stateAddr old == Meta.stateAddr env ||
     old.isExporting == env.isExporting &&
     (Meta.sharedSynthInstanceGuards.all fun g => g old == g env) &&
       Meta.stateAddr (Meta.unificationHintExtension.getState old) ==
-        Meta.stateAddr (Meta.unificationHintExtension.getState env)
+        Meta.stateAddr (Meta.unificationHintExtension.getState env) &&
+      Meta.stateAddr (reducibilityCoreExt.getState (asyncMode := .local) old) ==
+        Meta.stateAddr (reducibilityCoreExt.getState (asyncMode := .local) env)
 
 /-- The options, the configuration key, the `synthPending` depth and the universe approximation mode
 under which `synthInstance.stuckMemo` remembers and skips attempts; `none` where it does neither: with
@@ -1349,20 +1361,28 @@ changed. A search gets stuck when it would have to assign a metavariable of an o
 local declaration it reads can spare it while none of them mentions a metavariable. Its outcome then
 depends on the instantiated type and the depth, and on what else the search reads: the types of the
 type's metavariables (`stuckClosure?`), the instances, reducibility settings, classes and unification
-hints of the environment, which `open … in` changes for a part of a term, and the scope of a module
-(`sameInstanceStates`), and the options, the configuration and the `synthPending` depth. `rememberStuck` records such attempts with all of these, and this
-skips a repetition only where all of them are the same. Metavariable ids are only unique within a run,
-but a stale entry with all of these the same describes an attempt that would be stuck as well. A skipped
-repetition also starts no deeper than the attempt, under the same recursion limit: one that starts deeper can
-reach `maxRecDepth` where the attempt did not, and Lean's search then fails, as when a `▸` nested deep in a term
-retries a numeral's `OfNat ?α n` first met where it is written (B327). An attempt that started above its limit is not
-recorded (`rememberStuck`): it could not reach the limit, since `withIncRecDepth` compares for equality, where a
-repetition below the limit can (B331).
+hints of the environment, which `open … in` changes for a part of a term and a metaprogram in `CoreM`, and the scope
+of a module (`sameInstanceStates`), and the options, the configuration and the `synthPending` depth, and Lean's caches,
+which can hold an answer found under other settings (B687) until they are emptied, as `open … in` empties them, and Lean
+then searches again (B728). The attempt made again also leaves in the emptied caches the types it finds, of `f k` say,
+which Lean goes on reading after a tactic has changed the type of `f` in place: where the problem reads a variable, the
+caches must not have been emptied since (B835). And where `f` is declared as it was again, after a `first` has gone
+back, they can hold the type that `f k` had meanwhile: a run that met a variable declared otherwise skips nothing that
+reads one (B847). `rememberStuck` records such attempts with all of these, where Meta's caches were clean
+(`Meta.cachesClean`) when the attempt started and when it ended, and this skips a repetition only where all of them are
+the same and the caches are clean. Metavariable ids are only unique within a run, but a stale entry with all of these
+the same describes an attempt that would be stuck as well. A skipped repetition also starts no deeper than the attempt,
+under the same recursion limit: one that starts deeper can reach `maxRecDepth` where the attempt did not, and Lean's
+search then fails, as when a `▸` nested deep in a term retries a numeral's `OfNat ?α n` first met where it is written
+(B327). An attempt that started above its limit is not recorded (`rememberStuck`): it could not reach the limit, since
+`withIncRecDepth` compares for equality, where a repetition below the limit can (B331).
 
 Lean attempts the problem again, so a skip returns the heartbeats that the recorded attempt took, for
 the caller to charge: the memo saves time, not heartbeats. Looking up and recording are not charged. -/
-private def stuckUnchanged (instMVar : MVarId) (type : Expr) : TermElabM (Option Nat) := Meta.withoutHeartbeats do
+private def stuckUnchanged (instMVar : MVarId) (type : Expr) (clean : Bool) : TermElabM (Option Nat) :=
+    Meta.withoutHeartbeats do
   let some (opts, configKey, synthPendingDepth, univApprox) ← stuckMemoContext? | return none
+  unless clean do return none
   let some s := (← stuckInstancesRef.get).get? instMVar | return none
   let core ← readThe Core.Context
   unless s.depth == (← getMCtx).depth && s.configKey == configKey && s.synthPendingDepth == synthPendingDepth &&
@@ -1374,9 +1394,14 @@ private def stuckUnchanged (instMVar : MVarId) (type : Expr) : TermElabM (Option
   unless closure.equal s.closure do return none
   let some decls ← dependenciesWithoutMVars (← instMVar.getDecl) type | return none
   unless decls.size == s.decls.size && (decls.zip s.decls).all fun (a, b) => a.equal b do return none
+  unless decls.isEmpty || s.resets == (← Meta.cacheResets) do return none
   return some s.heartbeats
 
-private def rememberStuck (instMVar : MVarId) (type : Expr) (heartbeats : Nat) : TermElabM Unit := Meta.withoutHeartbeats do
+/-- Records a stuck attempt that took `heartbeats`, where Meta's caches were clean when it started (`clean`) and still
+are: then it read only what Lean finds again (B728). -/
+private def rememberStuck (instMVar : MVarId) (type : Expr) (heartbeats : Nat) (clean : Bool) : TermElabM Unit :=
+    Meta.withoutHeartbeats do
+  unless clean && (← Meta.cachesClean) do return
   let some (opts, configKey, synthPendingDepth, univApprox) ← stuckMemoContext? | return
   let some decls ← dependenciesWithoutMVars (← instMVar.getDecl) type | return
   let some closure ← stuckClosure? type | return
@@ -1387,7 +1412,7 @@ private def rememberStuck (instMVar : MVarId) (type : Expr) (heartbeats : Nat) :
   let attempt : StuckAttempt :=
     { depth := (← getMCtx).depth, type, closure, env := ← getEnv, opts, configKey,
       synthPendingDepth, univApprox, recDepth := core.currRecDepth, maxRecDepth := core.maxRecDepth, heartbeats,
-      decls }
+      resets := ← Meta.cacheResets, decls }
   stuckInstancesRef.modify fun m =>
     (if m.size < 4096 then m else {}).insert instMVar attempt
 
@@ -1407,7 +1432,9 @@ def synthesizeInstMVarCore (instMVar : MVarId) (maxResultSize? : Option Nat := n
   let instMVarDecl ← getMVarDecl instMVar
   let type := instMVarDecl.type
   let type ← instantiateMVars type
-  if let some heartbeats ← stuckUnchanged instMVar type then
+  -- Leaner: the stuck memo answers, and records, only while Meta's caches are clean (B728). Costs no heartbeats.
+  let clean ← Meta.cachesClean
+  if let some heartbeats ← stuckUnchanged instMVar type clean then
     -- Leaner: charged what the attempt it repeats took (`Lean.Turbo.charge`: a limit that only such charges
     -- overflow makes the checker elaborate the candidate again, without the memo).
     Lean.Turbo.charge heartbeats
@@ -1451,7 +1478,7 @@ def synthesizeInstMVarCore (instMVar : MVarId) (maxResultSize? : Option Nat := n
         throwError "failed to assign synthesized type class instance{indentExpr val}{extraErrorMsg}"
     return true
   | .undef =>
-    rememberStuck instMVar type ((← IO.getNumHeartbeats) - start)
+    rememberStuck instMVar type ((← IO.getNumHeartbeats) - start) clean
     return false -- we will try later
   | .none  =>
     if (← read).ignoreTCFailures then

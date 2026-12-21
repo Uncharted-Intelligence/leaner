@@ -173,7 +173,15 @@ def mkInitialTacticInfo (stx : Syntax) : TacticM (TacticM Info) := do
   return mkTacticInfo mctxBefore goalsBefore stx
 
 @[inline] def withTacticInfoContext (stx : Syntax) (x : TacticM α) : TacticM α := do
-  withInfoContext x (← mkInitialTacticInfo stx)
+  let mkInfo ← mkInitialTacticInfo stx
+  -- Leaner: where the checker leaves out the info trees that `lean` has (`Turbo.infoTreesLeftOut`), the tactic drops the
+  -- goals that it solved when it ends, also by an exception, as `mkInfo` drops them where `lean` records its info: code
+  -- that reads the goals after it, as a tactic of the text's own may, finds those that `lean` leaves (B939). Elsewhere,
+  -- as in Leaner's `lean`, it keeps them where the trees are off, as stock's does (B951).
+  if !(← getInfoState).enabled && (← Turbo.infoTreesLeftOut) then
+    try x finally pruneSolvedGoals
+  else
+    withInfoContext x mkInfo
 
 /-!
 Important: we must define `evalTactic` before we define
@@ -192,6 +200,18 @@ structure EvalTacticFailure where
 /-- An attempt of `evalTactic` that another macro or elaborator takes over from when it fails. -/
 @[inline] private def fallbackIf (more : Bool) (x : TacticM Unit) : TacticM Unit :=
   if more then Turbo.asAttempt x else x
+
+/-- Whether `evalFn`, the elaborator of `stx`, may set the message log itself, rather than restore a saved state, and
+so drop an error logged while it runs, which `lean` would then accept: one that the text under check declared, which
+no one has read, and Mathlib's `says`, which drops the messages of the tactic whose suggestion it reads
+(`withResetServerInfo`). In stop mode it runs as an attempt (B915). An elaborator declared in this module is
+`isBuiltin` too (`KeyedDeclsAttribute`), as are Lean's own, whose declarations an environment that imports only `Init`
+lacks: one the text declared is in the environment and in no imported module. -/
+private def mayDropMessages (evalFn : KeyedDeclsAttribute.AttributeEntry Tactic) (stx : Syntax) : TacticM Bool := do
+  if !(← Turbo.stopMode) then return false
+  if stx.isOfKind `Mathlib.Tactic.Says.says then return true
+  let env ← getEnv
+  return env.contains evalFn.declName && (env.getModuleIdxFor? evalFn.declName).isNone
 
 partial def evalTactic (stx : Syntax) : TacticM Unit := do
   checkSystem "tactic execution"
@@ -322,7 +342,8 @@ where
           fallbackIf (!evalFns.isEmpty) <| Term.withoutTacticIncrementality (!(← isIncrementalElab evalFn.declName)) do
           withReader ({ · with elaborator := evalFn.declName }) do
           withTacticInfoContext stx do
-            evalFn.value stx
+            -- An error logged while it runs stops the command once the tactic has ended, if it is still logged.
+            if ← mayDropMessages evalFn stx then Turbo.asAttempt (evalFn.value stx) else evalFn.value stx
             if !evalFn.isBuiltin then
               recordExtraModUseFromDecl (isMeta := true) evalFn.declName
         catch ex => handleEx evalFn.declName s failures ex (eval s evalFns)

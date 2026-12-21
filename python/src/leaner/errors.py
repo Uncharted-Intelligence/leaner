@@ -69,8 +69,10 @@ class LeanerStateAffinityError(LeanerError):
     """A proof state was used on the wrong process, or after a restart.
 
     Lean proof states are process-local `MVarId` handles with no meaning in
-    another process. A handle carries the server and epoch that produced it so
-    that using it elsewhere is an error here rather than a wrong answer there.
+    another process. A handle carries the server object and epoch that produced
+    it so that using it elsewhere is an error here rather than a wrong answer
+    there: the server object, not only its `server_id`, which is a pool's index
+    and 0 for every server on its own.
     """
 
 

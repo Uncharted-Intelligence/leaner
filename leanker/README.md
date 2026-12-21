@@ -53,6 +53,13 @@ child that imports Mathlib can take several GB of memory. With 64 workers or
 more, several shared processes load the same imports, one per 32 workers
 (rounded down), since each starts its children one at a time.
 
+On macOS, the Objective-C runtime aborts a child forked from a process with
+threads when the child initializes a class, as the resolver does at a file's
+first lookup of a host name that is not local. So each shared process starts
+with `OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES`, unless your environment sets
+it, and removes it before compiling, so that a file's code sees the
+environment it would see in a `lean` process of its own.
+
 ## Checking that files share their imports
 
 ```sh

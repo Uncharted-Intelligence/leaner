@@ -18,6 +18,18 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def build_digest(lean):
+    """What a native overlay of format v2 records of the Lean build that made it: `lean` and the runtime and core
+    libraries beside it."""
+    lean = Path(lean).resolve()
+    lib = lean.parent.parent / 'lib' / 'lean'
+    result = hashlib.sha256(f'lean {digest(lean)}\n'.encode())
+    for path in sorted(lib.iterdir()) if lib.is_dir() else []:
+        if path.name.startswith(('libleanshared', 'libInit_shared')) and path.suffix in ('.dylib', '.so'):
+            result.update(f'{path.name} {digest(path)}\n'.encode())
+    return result.hexdigest()
+
+
 class NativeOverlay(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -34,7 +46,7 @@ class NativeOverlay(unittest.TestCase):
         self.module.write_bytes(b'overlay olean')
         self.ir = self.module.with_suffix('.ir')
         self.ir.write_bytes(b'overlay ir')
-        self.manifest = dict(format='leaner-native-overlay/v1', lean_sha256=digest(self.lean),
+        self.manifest = dict(format='leaner-native-overlay/v2', lean_build_sha256=build_digest(self.lean),
             modules={'Pkg.Tactic': dict(c='ir/Pkg/Tactic.c', sha256=digest(self.c),
                 artifacts={'Pkg/Tactic.olean': digest(self.module), 'Pkg/Tactic.ir': digest(self.ir)})})
         self.write_manifest()
@@ -65,6 +77,32 @@ class NativeOverlay(unittest.TestCase):
         self.lean.write_bytes(b'different compiler')
         with self.assertRaisesRegex(ValueError, 'compiler'):
             self.load()
+
+    def test_an_overlay_made_by_another_build_is_refused(self):
+        # Every Leaner build of a Lean release has the same `lean`, a launcher; the code is in the libraries beside
+        # it. Recording `lean`'s digest alone, an overlay made by one build was compiled into a bundle by another,
+        # with its generated C's copies of the first build's code where it specializes it (B618).
+        builds = []
+        for name, code in (('one', b'one build'), ('two', b'another build')):
+            lean = self.root / name / 'bin' / 'lean'
+            lean.parent.mkdir(parents=True)
+            lean.write_bytes(b'launcher')
+            (self.root / name / 'lib' / 'lean').mkdir(parents=True)
+            (self.root / name / 'lib' / 'lean' / 'libleanshared.dylib').write_bytes(code)
+            builds.append(lean)
+        load = lambda lean: builder.read_overlay(self.overlay, lean, [self.overlay / 'lean'])
+        # Format v1, `lean`'s digest alone: the same for both builds.
+        self.manifest = dict(self.manifest, format='leaner-native-overlay/v1', lean_sha256=digest(builds[0]))
+        self.manifest.pop('lean_build_sha256', None)
+        self.write_manifest()
+        with self.assertRaises(ValueError):
+            load(builds[1])
+        self.manifest = dict(self.manifest, format='leaner-native-overlay/v2', lean_build_sha256=build_digest(builds[0]))
+        self.manifest.pop('lean_sha256')
+        self.write_manifest()
+        load(builds[0])
+        with self.assertRaisesRegex(ValueError, 'another Lean build'):
+            load(builds[1])
 
     def test_shadowed_package_cannot_fall_through(self):
         first = self.root / 'first'

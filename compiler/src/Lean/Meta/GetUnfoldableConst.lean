@@ -105,7 +105,7 @@ and which of the two predicates decides. Zero if the answer is not to be remembe
 where the caller supplies the predicate. -/
 @[inline] private def unfoldableSetting : MetaM UInt64 := do
   -- The memo's natives are read only in checked runs: the bootstrap compiler interprets this function.
-  unless (← getOptions).natNeZero `synthInstance.sharedScope do return 0
+  unless (← getOptions).natNeZero Options.sharedScopeName do return 0
   let ctx ← read
   if ctx.hasCustomCanUnfoldPredicate then return 0
   return (1 : UInt64) + ctx.unfoldableSettingBits
@@ -140,7 +140,7 @@ A constant that is not there takes the longest search, through the asynchronous 
     MetaM (Option ConstantInfo) := do
   let env ← getEnv
   -- The memo's natives are read only in checked runs: the bootstrap compiler interprets this function.
-  unless (← getOptions).natNeZero `synthInstance.sharedScope do return find env
+  unless (← getOptions).natNeZero Options.sharedScopeName do return find env
   if let some answer ← unfoldableFind declName env lookup then return answer
   let start ← IO.getNumHeartbeats
   let answer := find env

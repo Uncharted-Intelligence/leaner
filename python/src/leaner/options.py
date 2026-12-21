@@ -8,8 +8,13 @@ instead of arriving as a non-zero exit from a subprocess.
 
 from __future__ import annotations
 
+import json
+import shutil
+import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from .errors import LeanerUsageError
 
@@ -24,6 +29,43 @@ ALL_MODES = (
 #: `kernel` belongs here: the binary dispatches it to the pool, so its checks run
 #: in forked workers where the cap is armed.
 _FORKING_MODES = ("pool", "fork", "kernel")
+
+
+def json_line(row: Mapping[str, Any], what: str) -> str:
+    """`row` as the line of JSON the engine reads, or a `LeanerUsageError` that names `what`.
+
+    Python's `json` writes a float NaN or infinity as `NaN` or `Infinity`, which is not JSON. The engine
+    cannot read such a line, and answers it under `parse-error-N` (a tactic server under `parse-error`),
+    never under the request's id: a resident checker waited forever for the request's verdict, a batch
+    checker reported that Leaner had broken its one-result-per-request guarantee, and a tactic server was
+    restarted as desynchronised (B584). Such a request is refused before anything is sent, as the engine
+    would refuse it. So is one with a lone surrogate, which `json.loads` makes of `"\\ud83d"` (model output
+    cut mid-character, say): it has no UTF-8 form for the engine's pipe, and the sync tactic server failed to
+    send it on its reader thread and restarted, losing every state (B660).
+    """
+    try:
+        line = json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n"
+        line.encode("utf-8")
+        return line
+    except (TypeError, ValueError) as exc:  # UnicodeEncodeError is a ValueError
+        raise LeanerUsageError(f"{what} cannot be sent as JSON: {exc}") from exc
+
+
+def make_scratch() -> str:
+    """A directory of the client's own for one engine process, to pass as `--scratch` (B586).
+
+    The engine makes a directory of its own for each process, inside `--scratch DIR` or else in the
+    system's temporary directory, and removes it on its way out, which a process killed with SIGKILL never
+    takes. The package kills a tactic server's process on every close and restart, and a checker's when it
+    does not end in time; each left a directory behind. So the client gives each process this one to make
+    its own in, and removes it once the process is gone (`remove_scratch`)."""
+    return tempfile.mkdtemp(prefix="leaner-client-")
+
+
+def remove_scratch(path: str | None) -> None:
+    """Remove a directory `make_scratch` made, with what the process left in it."""
+    if path is not None:
+        shutil.rmtree(path, ignore_errors=True)
 
 
 def strict_args(strict: bool) -> list[str]:
@@ -45,7 +87,8 @@ class BatchOptions:
     #: Active workers. Beyond ~32 on one host, memory bandwidth is the limit.
     jobs: int = 8
     #: Workers held back to replace ones that die. `None` means the binary's
-    #: default, `max(2, jobs // 2)`. This bounds how many worker deaths a batch
+    #: default, `max(2, workers // 2)`, `workers` being `jobs`, or the number of
+    #: requests when a batch has fewer. This bounds how many worker deaths a batch
     #: survives, so raise it for untrusted input.
     spares: int | None = None
     #: Requests handed to a worker before the first is answered. `None` leaves
@@ -83,6 +126,8 @@ class BatchOptions:
     #: Pin workers to cores, fastest first. Reads sysfs; harmless where absent.
     pin: bool = True
     imports: str = "Mathlib"
+    #: Directory in which each engine makes a directory of its own for its FIFOs and per-request files, removed
+    #: when it ends (default: the system's temporary directory); engines may share it.
     scratch: str | None = None
     #: Also time a pure-kernel recheck of each accepted proof term.
     kernel_bench: bool = False

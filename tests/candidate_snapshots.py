@@ -121,7 +121,8 @@ def elabAssertSnapshot : CommandElab := fun _ => do
     def test_an_unchanged_alternative_is_reused_after_the_same_split(self):
         # The guard against another split must not cost the reuse it protects: a split on a hypothesis is
         # the same in every candidate, and one on `Decidable.em p` is the same from the second candidate
-        # on, once the instance problem is answered from the shared cache in each.
+        # on, once the instance problem is answered from the shared cache in each. A checker whose shared
+        # results took its main thread's stack for used up searched in each instead (B816): one run here.
         with tempfile.TemporaryDirectory(prefix="turbo-alternative-reuse-") as directory:
             for split, runs in (("cases h with", 1), ("cases Decidable.em p with", 2)):
                 path = Path(directory) / "runs"

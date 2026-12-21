@@ -57,10 +57,32 @@ def moduleStamp (moduleName : String) : IO ModuleStamp := do
     serverPart := ← optionalStamp (System.FilePath.mk (path.toString ++ ".server"))
     ir := ← optionalStamp (path.withExtension "ir") }
 
+/-- This Lean's own code: its executable and the runtime and core libraries beside its library (`lib/lean`), each
+with its size and modification time, as the other stamps. `Lean.githash` is the upstream release's commit in every
+Leaner build of the release, so it does not tell two builds apart, and a bundle made by one build was loaded into
+another (B617). -/
+def leanStamp : IO String := do
+  let app ← IO.FS.realPath (← IO.appPath)
+  let lib := (app.parent.bind (·.parent)).getD "." / "lib" / "lean"
+  let ext := if System.Platform.isOSX then ".dylib" else ".so"
+  let names ← try
+      pure <| (← lib.readDir).filterMap fun entry =>
+        let name := entry.fileName
+        if name.endsWith ext && (name.startsWith "libleanshared" || name.startsWith "libInit_shared") then some name
+        else none
+    catch _ => pure #[]
+  let mut parts := #[s!"lean {← fileStamp app}"]
+  for name in names.qsort (· < ·) do
+    parts := parts.push s!"{name} {← fileStamp (lib / name)}"
+  return ", ".intercalate parts.toList
+
+/-- Format 2 records the build of Lean the bundle was made for (`leanStamp`); a bundle of format 1 does not, so it
+cannot be told to be this build's. -/
 structure Manifest where
-  format : Nat := 1
+  format : Nat := 2
   leanVersion : String := Lean.versionString
   leanCommit : String := Lean.githash
+  leanStamp : String
   target : String := System.Platform.target
   library : String := libraryName
   libraryStamp : String
@@ -70,17 +92,23 @@ structure Manifest where
 def makeManifest (directory : System.FilePath) (modules : Array String) : IO Manifest := do
   unless supported do throw (IO.userError s!"native tactics require Lean 4.35.0 (found {Lean.versionString})")
   let stamps ← modules.mapM moduleStamp
-  return { libraryStamp := ← fileStamp (directory / libraryName), modules := stamps }
+  return { leanStamp := ← leanStamp, libraryStamp := ← fileStamp (directory / libraryName), modules := stamps }
 
 private def validate (directory : System.FilePath) : IO System.FilePath := do
   unless supported do throw (IO.userError s!"unsupported Lean {Lean.versionString}; native tactics require 4.35.0")
   let raw ← IO.FS.readFile (directory / "manifest.json")
   let parsed ← IO.ofExcept (parseJson raw)
+  let format := (parsed.getObjValAs? Nat "format").toOption
+  unless format == some 2 do
+    throw (IO.userError s!"bundle format {format.map toString |>.getD "unknown"} is not 2, which records the Lean build \
+      it was made for: build the bundle again")
   let manifest : Manifest ← IO.ofExcept (fromJson? parsed)
-  unless manifest.format == 1 && manifest.leanVersion == Lean.versionString &&
+  unless manifest.leanVersion == Lean.versionString &&
       manifest.leanCommit == Lean.githash && manifest.target == System.Platform.target &&
       manifest.library == libraryName do
-    throw (IO.userError "bundle Lean version, commit, platform or format does not match")
+    throw (IO.userError "bundle Lean version, commit, platform or library name does not match")
+  unless manifest.leanStamp == (← leanStamp) do
+    throw (IO.userError "bundle was made for another build of this Lean version: build the bundle again")
   if manifest.modules.isEmpty then throw (IO.userError "bundle manifest has no modules")
   for expected in manifest.modules do
     unless (← moduleStamp expected.moduleName) == expected do
@@ -94,14 +122,17 @@ private def validate (directory : System.FilePath) : IO System.FilePath := do
 only after all checks pass. An unexpected loader/initializer error is fatal: once
 initialization has begun it is unsafe to pretend that no global state changed. -/
 def load (directory : String) : IO (Option String) := do
+  -- Its lines are the engine's log, which cannot fail the run: `logStream` in Turbo/Check.lean, which this module does
+  -- not import, so that `IO.eprintln` here is Init's, which throws where standard error has no reader, and a pool with a
+  -- bundle exited without an answer (B551).
   let path? ← try
       pure (some (← validate directory))
     catch e =>
-      IO.eprintln s!"[leaner] native tactics disabled: {e}"
+      try IO.eprintln s!"[leaner] native tactics disabled: {e}" catch _ => pure ()
       pure none
   if let some path := path? then
     Lean.withImporting (Lean.loadPlugin path (some "initialize_LeanTurboNative"))
-    IO.eprintln s!"[leaner] native tactics loaded: {path}"
+    try IO.eprintln s!"[leaner] native tactics loaded: {path}" catch _ => pure ()
     return some directory
   return none
 

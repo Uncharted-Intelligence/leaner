@@ -35,7 +35,9 @@ namespace lean {
    declaration adds can be unfolded or typed through them: `environment.cpp` records the name of
    every constant added once the sharing starts, and a term mentioning one is not shared. The
    caches serve only a single-threaded process (`lean_set_single_threaded`), such as a forked
-   checker worker. */
+   checker worker, and there only environments that extend the shared one: checked code can import
+   other modules, which may declare a constant of the same name otherwise, and free them with
+   the terms that the caches would hold (B845). */
 void shared_reductions_start();
 bool shared_reductions_added(name const & n);
 
@@ -44,7 +46,14 @@ static expr_map<expr> * g_shared_whnf = nullptr;
 static expr_map<expr> * g_shared_infer[2] = {nullptr, nullptr};
 static size_t const g_shared_capacity = 1 << 19;
 
-static bool shared_reductions_on() { return g_shared_on && lean_is_single_threaded(); }
+/* The imported constants (`Kernel.Environment.constants.map₁`) of the shared environment, held.
+   Every environment that extends it has the same map, and no other one has. */
+static lean_object * g_shared_constants = nullptr;
+static lean_object * imported_constants(lean_object * env) { return lean_ctor_get(lean_ctor_get(env, 0), 0); }
+
+static bool shared_reductions_on(lean_object * env) {
+    return g_shared_on && imported_constants(env) == g_shared_constants && lean_is_single_threaded();
+}
 
 /* Terms larger than this, as trees, are not shared: a whole proof term is mostly unique to its
    declaration, and its reductions cost less than the lookups, while the closed types and
@@ -58,13 +67,17 @@ static void shared_insert(expr_map<expr> * m, expr const & e, expr const & r) {
     (*m)[e] = r;
 }
 
-extern "C" LEAN_EXPORT lean_object * lean_kernel_set_shared_reduction_env(lean_object *, lean_object *) {
+extern "C" LEAN_EXPORT lean_object * lean_kernel_set_shared_reduction_env(b_lean_obj_arg env, lean_object *) {
     if (!g_shared_whnf) {
         g_shared_whnf = new expr_map<expr>();
         g_shared_infer[0] = new expr_map<expr>();
         g_shared_infer[1] = new expr_map<expr>();
     }
     g_shared_whnf->clear(); g_shared_infer[0]->clear(); g_shared_infer[1]->clear();
+    lean_object * constants = imported_constants(env);
+    lean_inc(constants);
+    if (g_shared_constants) lean_dec(g_shared_constants);
+    g_shared_constants = constants;
     shared_reductions_start();
     g_shared_on = true;
     return lean_io_result_mk_ok(lean_box(0));
@@ -506,7 +519,7 @@ expr type_checker::infer_type_core(expr const & e, bool infer_only) {
     if (lean_object * cached = m_st->m_infer_type[infer_only].find(e))
         return expr(cached, true);
 
-    bool share = shared_reductions_on() && shareable(shareable_size(e));
+    bool share = shared_reductions_on(env().raw()) && shareable(shareable_size(e));
     if (share) {
         auto it = g_shared_infer[infer_only]->find(e);
         if (it != g_shared_infer[infer_only]->end()) {
@@ -1032,7 +1045,7 @@ expr type_checker::whnf(expr const & e) {
     if (lean_object * cached = m_st->m_whnf.find(e))
         return expr(cached, true);
 
-    bool share = shared_reductions_on() && shareable(shareable_size(e));
+    bool share = shared_reductions_on(env().raw()) && shareable(shareable_size(e));
     if (share) {
         auto it = g_shared_whnf->find(e);
         if (it != g_shared_whnf->end()) {
@@ -1671,9 +1684,94 @@ type_checker::type_checker(type_checker && src) noexcept:
     src.m_st_owner = false;
 }
 
+extern "C" uint8_t lean_turbo_interrupt_thrown(void);
+extern "C" void lean_turbo_clear_interrupt_thrown(void);
+
+/* Leaner (B399, B403, B403b): the states of the type checkers that this thread kept while deferral was on
+   (`lean_turbo_defer_kernel_frees`), which `lean_turbo_free_deferred_kernel_states` frees. A state holds the caches
+   of all that its check reduced, and freeing them takes about two thirds as long as filling them did, with no
+   interruption point: freed where the kernel stopped, or where a check ended just before its deadline, they kept the
+   answer for seconds past the deadline, and outlasted the tactic server's grace, which then ended the server
+   although the step had stopped in time. With deferral on, a state that an interruption unwinds is kept whole; any
+   other whose check can be stopped (`lean_turbo_stop_possible`) is freed a piece at a time, and what is left of it
+   is kept once the check is asked to stop (`lean_turbo_stop_requested`). A pool worker and the tactic server free
+   what they kept once they have answered, a lane of the tactic server, on whose thread it is kept, once the lane's
+   watchdog is disarmed. Only a stop keeps a state: after one, every later check of the request or step stops at
+   once, while a kernel error may be followed by more checks, whose states would then pile up. */
+LEAN_THREAD_VALUE(bool, g_defer_kernel_frees, false);
+LEAN_THREAD_PTR(std::vector<type_checker::state *>, g_deferred_states);
+
+/* The list, made when a first state is kept and deleted with the states, so that a thread that keeps none, such as
+   each lane's, leaves nothing behind. */
+static void free_deferred_states() {
+    if (std::vector<type_checker::state *> * states = g_deferred_states) {
+        g_deferred_states = nullptr;
+        for (type_checker::state * st : *states)
+            delete st;
+        delete states;
+    }
+}
+
+extern "C" uint8_t lean_turbo_stop_possible(void);
+extern "C" uint8_t lean_turbo_stop_requested(void);
+
+/* Release a cache of a type checker's state a piece at a time, asking between pieces whether the check has been asked
+   to stop; false once it has, with the rest of the cache left in it (B403). */
+template<class M> static bool release_unless_stopped(M & m) {
+    static constexpr unsigned piece = 1u << 12;
+    for (unsigned i = m.release(0, piece); i != 0; i = m.release(i, piece))
+        if (lean_turbo_stop_requested())
+            return false;
+    return true;
+}
+
 type_checker::~type_checker() {
-    if (m_st_owner)
-        delete m_st;
+    if (!m_st_owner)
+        return;
+    /* An interruption unwinds the checker: its state is kept whole. Otherwise, if the check can be stopped, by a
+       deadline, a cancellation token or a worker's cancellation signal, the caches, which make most of a state, are
+       freed a piece at a time, in the order in which `~state` frees them, and what is left is kept once the check is
+       asked to stop: a check that ended just before its deadline or cancellation would otherwise free them past it
+       (B403, B403b). */
+    if (g_defer_kernel_frees &&
+        ((std::uncaught_exceptions() > 0 && lean_turbo_interrupt_thrown()) ||
+         (lean_turbo_stop_possible() &&
+          !(release_unless_stopped(m_st->m_unfold) && release_unless_stopped(m_st->m_failure) &&
+            release_unless_stopped(m_st->m_success) && release_unless_stopped(m_st->m_whnf) &&
+            release_unless_stopped(m_st->m_whnf_core) && release_unless_stopped(m_st->m_infer_type[1]) &&
+            release_unless_stopped(m_st->m_infer_type[0]))))) {
+        try {
+            if (!g_deferred_states)
+                g_deferred_states = new std::vector<type_checker::state *>();
+            g_deferred_states->push_back(m_st);
+            return;
+        } catch (...) {
+            // No room to keep it: freed here, as without deferral.
+        }
+    }
+    delete m_st;
+}
+
+/* Turn deferral on or off for this thread. What it kept stays kept until `lean_turbo_free_deferred_kernel_states`;
+   turning it on forgets an interruption from before. */
+extern "C" LEAN_EXPORT obj_res lean_turbo_defer_kernel_frees(uint8 on, obj_arg) {
+    if (on)
+        lean_turbo_clear_interrupt_thrown();
+    g_defer_kernel_frees = on != 0;
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* Free the states this thread kept, and forget the interruption that kept them. */
+extern "C" LEAN_EXPORT obj_res lean_turbo_free_deferred_kernel_states(obj_arg) {
+    free_deferred_states();
+    lean_turbo_clear_interrupt_thrown();
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* Whether this thread keeps states for `lean_turbo_free_deferred_kernel_states` to free, whatever stopped their checks:
+   a deadline, a cancellation signal or a cancellation token (B410c). */
+extern "C" LEAN_EXPORT uint8_t lean_turbo_kernel_states_kept(void) {
+    return g_deferred_states != nullptr;
 }
 
 inline static expr * new_persistent_expr_const(name const & n) {

@@ -102,7 +102,8 @@ meta def evalLeanpoolCapture : Tactic := fun _ => do
     opts          := ← getOptions
     currNamespace := ← getCurrNamespace
     openDecls     := ← getOpenDecls
-    levelNames    := ← Term.getLevelNames }
+    levelNames    := ← Term.getLevelNames
+    infoTrees     := (← getInfoState).enabled }
   capturedState.set (some (env, gs, mctx, scope))
   for g in gs do
     unless (← g.isAssigned) do

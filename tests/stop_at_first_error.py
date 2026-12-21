@@ -38,8 +38,9 @@ ROLLED_BACK = {
 
 # Tactics and a term elaborator a trusted header may define, each discarding an error that was logged with
 # recovery on: a tactic's `try` restores its state when the body throws afterwards; so does a state saved and
-# restored by hand, the form separately compiled code has inlined; and a term that postpones is elaborated
-# again from the state saved at its start, when a subterm had already failed.
+# restored by hand, the form separately compiled code has inlined; a tactic may set the message log itself, as
+# Mathlib's `says` does (B915); and a term that postpones is elaborated again from the state saved at its start,
+# when a subterm had already failed.
 DISCARDING = '''open Lean Elab Tactic Term Meta
 elab "attempt " t:term : tactic => do
   try
@@ -50,6 +51,10 @@ elab "attempt' " t:term : tactic => do
   let s ← saveState
   Tactic.tryCatch (do discard <| Lean.Elab.Tactic.elabTerm t none; throwError "attempt failed")
     fun _ => s.restore
+elab "quietly " t:tactic : tactic => do
+  let saved ← modifyGetThe Core.State fun st => (st.messages, { st with messages := {} })
+  evalTactic t
+  modifyThe Core.State fun st => { st with messages := saved }
 elab "fn% " t:term:max : term => do
   let e ← elabTerm t none
   let type ← whnf (← instantiateMVars (← inferType e))
@@ -61,6 +66,8 @@ elab "fn% " t:term:max : term => do
 DISCARDED = {
     "tactic try": ("1 = 1", "theorem t : 1 = 1 := by\n  attempt unknownName\n  rfl"),
     "state saved by hand": ("1 = 1", "theorem t : 1 = 1 := by\n  attempt' unknownName\n  rfl"),
+    # `simp` logs the error of an argument it cannot read and goes on; `quietly` then drops it.
+    "message log set by hand": ("1 = 1", "theorem t : 1 = 1 := by\n  quietly simp [unknownName]"),
     "postponed term": ("∀ {f : Nat → Nat} {x : Nat}, f x = id f x",
                        "theorem t : ∀ {f x}, (fn% f) x = id (f : Nat → Nat) x := by\n  intro f x\n  rfl"),
     # The attempt's state is restored, and the error after it is the one that counts.

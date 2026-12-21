@@ -30,9 +30,11 @@ command, beside `bin/lean`, `bin/lake` and `bin/leanc`; add that `bin` folder to
 your `PATH` to use it. `scripts/package.sh OUT` packs a toolchain (`LEANER_STAGE`,
 defaulting to `compiler/build/release/stage1`) into `OUT/leaner-<lean_version>.tar.gz`
 (with `manifest.json` and `share/leaner/leaner-dispatch`) and `OUT/archive.json`.
-`scripts/check.sh install ARCHIVE` installs such an archive with `install.sh`
-into `$LEANER_HOME/toolchains/<version>`, `$LEANER_HOME/current`, and
-`$LEANER_HOME/bin/leaner`, as a user would, and verifies multi-version dispatch.
+`scripts/check.sh install ARCHIVE` installs such an archive with `install.sh`, as
+a user would, into a temporary `LEANER_HOME` that it removes afterwards, checks
+its `toolchains/<version>`, `current` and `bin/leaner`, has the installed
+`leaner` check a right and a wrong proof, and checks that it picks its version
+by `+<version>` and by a `lean-toolchain` file and refuses one below `v4.33.0`.
 `JOBS` defaults to 2; `CMAKE` may name the CMake to use, and arguments are
 passed on to CMake. On macOS the script finds Homebrew's dependencies itself. If
 `ccache` is installed, the build uses it.
@@ -109,7 +111,7 @@ earlier, and so partly out of date, saved 10.1% on the same machine when it was
 quiet (29,800 against 33,096 and 33,176 ms, A/A spread 0.24%; 3.9% fewer
 instructions and 8.8% fewer cycles; 706 against 704 s to build at 4 jobs).
 The profile in the repository was last trained on the compiler sources of
-milestone 30, which added it in place of the first. On 05e37e53, a profile
+8c98f33e, and ee38dfeb added it in place of the first. On 05e37e53, a profile
 trained on its own tree checked the 10,000 proofs 2.7% to 2.9% faster than the
 one trained on the tree of cdee6ef4, the commit that added the first profile
 (seven rotating rounds each).
@@ -126,10 +128,11 @@ without one; the rest still applies. The converted profile is named by its
 contents, so a new profile changes the build's flags, and a configured build
 directory compiles its C++ and the runtime's C again with it: a ThinLTO link
 fails on objects compiled with two profiles. Lean's generated C, whose make
-rules do not depend on its flags (as upstream), keeps the profile it was
-compiled with until it changes. A fresh build applies a new profile everywhere;
-with `LEANER_LTO=thin`, which makes that C ThinLTO bitcode too, a new profile
-needs one.
+rules do not depend on its flags (as upstream), is marked as changed whenever
+the configuration that compiles it (`LEANC_OPTS`, which holds the profile's
+flags, or `leanc.sh`) changes, so it is compiled again with the new profile
+too, under `LEANER_LTO=thin` as well: a configured build directory then holds
+the objects a fresh build would make.
 
 Refresh the profile after large changes. `ENV.json` holds the environment the
 training runs see, with Mathlib's `LEAN_PATH` (`{"LEAN_PATH": "..."}`):
@@ -207,19 +210,23 @@ checks again when they name another.
 
 ### How `lean` and `lake` differ from Lean's
 
-Leaner's `lean` accepts and rejects what Lean's does, except in three cases
+Leaner's `lean` accepts and rejects what Lean's does, except in five cases
 below: elaboration or a kernel check that runs out of heartbeats in Lean can
-finish in Leaner (**Heartbeats**), a check of output ordered by internal names can fail
-(**Internal names**), and a file can use or declare a name that Leaner adds
-(**Names**). Some of what it shows along the way differs too, and upstream's
-full test suite says so: on `v4.35.0`, every test in `compiler/tests`, Leaner's
-own among them, passes but six, which show these differences. On macOS two more
-can fail, for reasons outside Leaner's elaborator: `elab/async_systems_info` in
-a sandbox that denies its system queries ('permission denied', with stock
-`lean` too), and `tests/lake/tests/precompileLink`, which expects the linker's
-error to name `-lBogus`: Leaner's toolchain links with the system's linker
-there, which reports `library 'Bogus' not found`, where the LLVM linker in
-Lean's releases reports `library not found for -lBogus`.
+finish in Leaner (**Heartbeats**), a kernel check deeper than Lean's recursion
+limit can pass in Leaner, and a recursion nearly as deep as Lean's stack allows
+can stop sooner (**Deep recursion**), a check of output ordered by internal
+names can fail (**Internal names**), a file can use or declare a name that
+Leaner adds (**Names**), and a file can import a module that Leaner adds
+(**Modules**). Some of what it shows along the way differs
+too, and upstream's full test suite says so: on `v4.35.0`, every test in
+`compiler/tests`, Leaner's own among them, passes but six, which show these
+differences. On macOS two more can fail, for reasons outside Leaner's
+elaborator: `elab/async_systems_info` in a sandbox that denies its system
+queries ('permission denied', with stock `lean` too), and
+`tests/lake/tests/precompileLink`, which expects the linker's error to name
+`-lBogus`: Leaner's toolchain links with the system's linker there, which
+reports `library 'Bogus' not found`, where the LLVM linker in Lean's releases
+reports `library not found for -lBogus`.
 
 - **Heartbeats.** `maxHeartbeats` counts allocations, and Leaner's unifier and
   `instantiateMVars` allocate less, interpreted code calls the arithmetic and
@@ -241,7 +248,11 @@ Lean's releases reports `library not found for -lBogus`.
   and the dependencies of a parameter on a term whose shared subterms Lean's
   traversal would visit more than 4,096 times are found outside the count,
   `elab/funInfoDependencies`), so a limit is reached later: elaboration that
-  runs out of heartbeats in Lean can finish in Leaner (`elab/try_heartbeats`). A realization
+  runs out of heartbeats in Lean can finish in Leaner (`elab/try_heartbeats`).
+  Whether an earlier theorem's proof is still being elaborated when a command
+  asks depends on how many task threads `lean` has (`-j`), so that command's
+  count can too, by what computing the function information allocates; Lean's
+  own counts depend on the task threads by a few allocations. A realization
   does not count toward the command's recursion depth either, so elaboration
   that reaches `maxRecDepth` in Lean only while computing such function
   information can finish in Leaner. A realization runs under the `maxRecDepth`
@@ -252,6 +263,22 @@ Lean's releases reports `library not found for -lBogus`.
   reduces an unfolded definition applied to arguments in place, among other
   shortcuts), so a declaration that Lean's kernel rejects with `(kernel)
   deterministic timeout` can pass Leaner's.
+- **Deep recursion.** Leaner's kernel nests fewer levels than Lean's on some
+  paths: it substitutes a whole chain of `let`s at once, reduces an unfolded
+  definition applied to its arguments in place, and checks the arguments of an
+  application in one loop. So a declaration that Lean's kernel refuses with
+  `(kernel) deep recursion detected` can pass Leaner's, at the default
+  `maxRecDepth` too: a chain of 9,000 `let`s does, and so does an application
+  to 9,000 arguments (`elab/kernelShortPaths`). Leaner's kernel also takes less
+  stack than Lean's on some paths and more on others, so it stops a recursion
+  once a quarter of its stack is all that is left: with `maxRecDepth` raised so
+  far that the stack, not the depth, stops the kernel, a declaration that
+  Lean's kernel checks can be refused with `(kernel) deep recursion detected`
+  (`elab/kernelReductionStack`). On the chains of `Nat` operations measured,
+  Leaner's kernel stops at 39% to 85% of the depth Lean's reaches. Leaner's elaborator takes more stack than Lean's, so elaboration that
+  recurses almost as deep as Lean's stack allows, under `maxRecDepth 0`, can
+  run out of stack in Leaner where it does not in Lean: on such a chain,
+  `whnf` at 64% to 73% of Lean's depth and `isDefEq` at 86% to 97%.
 - **Internal names.** Leaner's elaborator draws fewer fresh names, so the
   `_uniq.N` names in info trees and in the language server's completion data
   are numbered differently (`elab/info_trees`,
@@ -259,7 +286,12 @@ Lean's releases reports `library not found for -lBogus`.
   names can come out in another order too, such as the steps `aesop?`
   suggests, so a `#guard_msgs` that expects Lean's order can fail (Aesop's
   own test `AesopTest/205.lean`). Lean's order there is no more stable: an
-  unrelated declaration added before the proof changes it as well.
+  unrelated declaration added before the proof changes it as well. As in
+  Lean, they do not depend on how many task threads `lean` has (`-j`): where
+  a file may declare a smart-unfolding definition, as while a theorem's proof
+  is still being elaborated (see Heartbeats), the function information that
+  Leaner computes takes its names from a generator of its own, so a module's
+  `.olean` is the same at any thread count.
 - **Kernel diagnostics.** The unfolding counts that `set_option diagnostics
   true` reports for the kernel differ, because Leaner's kernel takes other
   steps (`elab/structuralNamedF`).
@@ -279,10 +311,19 @@ Lean's releases reports `library not found for -lBogus`.
   scope, and which `Lean.Meta.ExprDefEq`, `Lean.Meta.SynthInstance` and
   `Lean.Meta.FunInfo` import, so a file can import it only in Leaner.
 - **Names.** Leaner declares names of its own in modules that Lean has too,
-  such as `Lean.Turbo.interrupted` and `Lean.Turbo.charge`, and the tactic
-  `turbo_time_limit` (`docs/checking.md`). A file that uses one is rejected by
+  such as `Lean.Turbo.interrupted` and `Lean.Turbo.charge`, `Rat.subMul`
+  (which Leaner's `linarith` calls), and the tactic `turbo_time_limit`
+  (`docs/checking.md`): after `import Mathlib`, about 1,100 public constants that
+  Lean's environment lacks, and more private ones, which a file that is not a
+  module sees too. A file that uses one is rejected by
   Lean and accepted by Leaner, and one that declares one of those names is
-  rejected by Leaner ('has already been declared') and accepted by Lean. Lean
+  rejected by Leaner ('has already been declared') and accepted by Lean. None
+  of them is an axiom, so what such a file proves holds in Lean's logic.
+  Leaner lacks a few of Lean's constants in turn: after `import Lean`, the
+  public `Lean.Meta.SynthInstance.synth._unsafe_rec`, as Leaner's `synth` no
+  longer calls itself, and after `import Mathlib` 104 private ones, most of
+  them matchers and auxiliary definitions of functions that Leaner changed. A
+  file that uses one is rejected by Leaner and accepted by Lean. Lean
   rejects as unknown the ten options Leaner adds: `synthInstance.sharedScope`,
   `synthInstance.sharedDefEqWorkAdmission`, `synthInstance.stuckMemo`,
   `whnf.openTermCache`, `extraModUses.record`, `checkVariableBinders`,
@@ -290,10 +331,13 @@ Lean's releases reports `library not found for -lBogus`.
   `librarySearch.hypothesesFirst`, and the trace option
   `trace.Meta.synthInstance.shared`. Their defaults keep Lean's behavior. A
   file that sets `synthInstance.sharedScope` to a value other than 0 turns on
-  the memos of a checked run (the unifier's remembered failures, `simp`'s
-  rewrites, the constants that unfold, and others), which change its heartbeat
-  counts; it shares no answers outside a scope that the checker registers, and
-  the checker refuses a file or candidate that sets it.
+  the memos of a checked run (`simp`'s rewrites, the constants that unfold,
+  and others), which change its heartbeat counts; it shares no answers outside a scope that the checker registers. The
+  checker (`lean --turbo`) does not know these options either: a file or
+  candidate that sets one gets Lean's verdict, the error of an unknown option,
+  which a tactic such as `first` can recover from as in Lean. With
+  `LEANER_ADDED_OPTIONS=1` in its environment, checked text may set them, except
+  `synthInstance.sharedScope`, which the checker then refuses.
 - **Command line.** `lean --help` lists the option `--turbo` (`docs/checking.md`),
   and `lean --version` and `Lean.githash` give the commit of the tree that was
   built: Leaner's for `scripts/build.sh`, and the upstream tag's for
@@ -310,11 +354,34 @@ Lean's releases reports `library not found for -lBogus`.
 Build outputs differ in their bytes too: Leaner's `lean` maps each module's
 `.olean` data at other addresses than Lean's, clear of the ranges its memory
 allocator uses, so its `.olean` files differ from Lean's byte for byte, as do
-the hashes Lake records for them. Each toolchain reads the other's files. Within
-Leaner, `lake build` and `lake build --fresh` write the same bytes.
+the hashes Lake records for them. Each toolchain reads the other's files, and
+stock Lean runs the code of the modules that Leaner's `lean` compiles for a
+package, for a toolchain whose `.olean` files carry the upstream tag's commit
+(above; stock Lean refuses the files of a `scripts/build.sh` build, `incompatible
+header`, as it refuses those of any other commit): such a module inlines or specializes none of Lean's functions whose
+bodies call declarations that only Leaner has, and reuses no specialization that
+an imported module made, as under the module system, so it calls only
+declarations that stock Lean has too (`scripts/check-ir-abi.py` checks this
+against stock Lean when a toolchain is built). Lake compiles every module of a
+package, in a build and in the editor, with the package's id, which is how
+`lean` tells. A file compiled outside a package, such as `lean Foo.lean` or a
+proof that Leaner checks, is compiled by the rules stock Lean compiles by, with
+the specializations its imports made, so its code may call declarations that
+only Leaner has: only Leaner runs it. The other way round, a module that stock
+Lean compiled without the module system can call a specialization that Lean's
+own code makes in stock Lean but not in Leaner, whose code differs: Leaner then
+stops with `unknown declaration` when it runs that code, or, for a few of them,
+calls a different specialization that has the same name in Leaner. Mathlib for
+v4.35.0 and the packages it uses call none of them, which
+`scripts/check-ir-abi.py --uses` checks (below). Within Leaner, `lake build` and `lake
+build --fresh` write the same bytes.
 
-To compare with Lean's behavior, each shortcut can be turned off by setting an
-environment variable to `1`:
+To compare with Lean's behavior, these shortcuts can be turned off by setting an
+environment variable to `1`; those marked * are off once the variable is set,
+to any value, `0` included. Two of the kernel's shortcuts have no switch: it
+substitutes a chain of `let`s at once, where Lean substitutes them one by one,
+and it beta-reduces an unfolded definition with its arguments at once, where
+Lean first rebuilds the application.
 
 | variable | turns off |
 |---|---|
@@ -323,14 +390,24 @@ environment variable to `1`:
 | `LEANER_DISABLE_DIRECT_MVARS` | the native `instantiateMVars` |
 | `LEANER_DISABLE_EMPTY_INSTANCE_GOALS` | closing at once an instance subgoal that no instance matches |
 | `LEANER_DISABLE_FUN_INFO_SHARING` | one function information per constant for all its universe levels, realized outside the heartbeat count |
-| `LEANER_DISABLE_SOLVE_BY_ELIM_CACHE` | library search's `solve_by_elim` elaborating its default lemmas once for each local context, with info trees off and shared instances, as in a checked run |
-| `LEANER_DISABLE_DEFEQ_FAILURE_MEMO`, `LEANER_DISABLE_REWRITE_MEMO`, `LEANER_DISABLE_UNFOLDABLE_MEMO`, `LEANER_DISABLE_SHARED_TERMS` | the elaborator's memo tables and shared terms |
-| `LEANER_DISABLE_BINDER_REUSE`, `LEANER_DISABLE_CLOSURES` | the kernel's reuse of binders and its reduction of closures |
-| `LEANER_DISABLE_SCOPE_VARIANTS`, `LEANER_DISABLE_GOAL_SUPPORT`, `LEANER_DISABLE_SHARED_OUTCOMES` | the instance answers the engine shares between requests (`lean --turbo` only) |
+| `LEANER_DISABLE_SOLVE_BY_ELIM_CACHE`* | library search's `solve_by_elim` elaborating its default lemmas once for each local context, with info trees off and shared instances, as in a checked run |
+| `LEANER_DISABLE_REWRITE_MEMO`*, `LEANER_DISABLE_UNFOLDABLE_MEMO`*, `LEANER_DISABLE_SHARED_TERMS`* | the elaborator's memo tables and shared terms |
+| `LEANER_DISABLE_IMPORTED_LOOKUP_MEMO`* | the memo of lookups of imported names, which answers a repeated lookup without probing the imported map |
+| `LEANER_DISABLE_BINDER_REUSE`*, `LEANER_DISABLE_CLOSURES`* | the kernel's reuse of binders and its reduction of closures |
+| `LEANER_DISABLE_SCOPE_VARIANTS`, `LEANER_DISABLE_SHARED_OUTCOMES`, `LEANER_DISABLE_ANSWERS_BY_READS` | the instance answers the engine shares between requests (`lean --turbo` only) |
+| `LEANER_DISABLE_SHARED_REPLAY` | keeping and replaying the instance answers that are not depth-free, which are then not shared (`lean --turbo` only) |
+| `LEANER_DISABLE_QUIET_MEMO_REPLAY` | replaying an answer past a quiet memo of the run that its search did not leave itself (`lean --turbo` only) |
+| `LEANER_DISABLE_DIRECT_STEPS` | steps of an instance search that substitute the goal's arguments into the instance, without the unifier (`lean --turbo` only) |
+| `LEANER_DISABLE_INSTANCE_WALKS` | finding the instances that may unify with a goal by the keys of its arguments, without Lean's walk over the index (`lean --turbo` only) |
+| `LEANER_DISABLE_NATIVE_WHNF`* | finding in native code the weak-head normal forms and the types of terms about imported constants, and what such a term unfolds to or is stuck on (`lean --turbo` only) |
+| `LEANER_DISABLE_CONSTANT_FACTS`* | telling from the declarations of imported constants which terms are proofs, and keeping what is known of a constant's arguments from one check to the next (`lean --turbo` only) |
 
 None of them changed a verdict on the 10,000 Mathlib proofs of
 `benchmark/mathlib-10000.jsonl.gz` at Lean's default limits, and turning one off
-cost up to 9% more time per proof there.
+cost up to 18% more time per proof there. The unifier's memo of the unifications
+that failed is off, as it can answer where `lean` finds otherwise
+([performance.md](performance.md)); `LEANER_DEFEQ_FAILURE_MEMO=1` turns it on,
+for measurements.
 
 ### Compiled code and signatures
 
@@ -340,8 +417,10 @@ signature of a function in Lean's core, or to the ownership the compiler infers
 for one of its parameters, is no compile error but a crash at run time, and only
 for the requests that reach that code. For a change to the compiler's Lean or
 runtime sources, compare the compiled signatures against both stock upstream
-Lean of the same version (checked automatically by `scripts/build-version.sh`)
-and the previous build:
+Lean of the same version (checked automatically by `scripts/build-version.sh`,
+whose stock `lean` is `build/upstream/<version>/bin/lean` when it downloaded
+one, and elan's toolchain of that version when elan has it) and the previous
+build:
 
 ```sh
 python3 scripts/check-ir-abi.py --base build/upstream/v4.35.0/bin/lean --head build/versions/v4.35.0/build/release/stage1/bin/lean
@@ -356,8 +435,28 @@ and every Mathlib worker died). With Mathlib built, `--uses` compares exactly
 what its compiled code calls, importing it with each compiler:
 
 ```sh
-python3 scripts/check-ir-abi.py --base build/upstream/v4.35.0/bin/lean --head compiler/build/release/stage1/bin/lean --uses "$MATHLIB_LEAN_PATH"
+MATHLIB_PATHS=$(cd "$MATHLIB" && lake env printenv LEAN_PATH)
+python3 scripts/check-ir-abi.py --base build/upstream/v4.35.0/bin/lean --head compiler/build/release/stage1/bin/lean --uses "$MATHLIB_PATHS"
 ```
+
+A specialization that the compiled code calls, `f._at_.g.spec_N`, must also be
+the specialization of the same thing in both, the key under which each
+compiler's specialization cache keeps it: a change to Lean's own code can make
+the head number its specializations of `f` in `g` another way, so that the name
+stands for another one. With `--stock`, the keys are compared with stock Lean's
+as well.
+
+The check also looks the other way: a module that the head compiles for a
+package copies bodies of Lean's own functions into its code, those the compiler
+inlines or specializes there or unfolds as instances, and every declaration such
+a body calls must exist in the base too, or the base cannot run the module's
+code. A function of Lean's whose body in Leaner calls one of Leaner's own
+declarations is therefore never copied into such a module: `leanerOnlyDecls` in
+`compiler/src/Lean/Compiler/LCNF/PhaseExt.lean` lists those declarations, besides
+`Lean.Turbo.*`, and against stock Lean the check fails on any other. Against a
+Leaner build as the base, pass `--stock` with stock Lean's `lean` of the same
+version: only the bodies of functions that stock Lean has count then, since no
+module outside Leaner calls Leaner's own functions.
 
 ## Updating upstream Lean
 
@@ -369,7 +468,12 @@ git subtree pull --prefix=compiler https://github.com/leanprover/lean4.git <rele
 ```
 
 in a change of its own, and record the new upstream commit and tree in
-[UPSTREAM.json](../UPSTREAM.json). Native bundles, overlays and snapshot images
+[UPSTREAM.json](../UPSTREAM.json). The patch groups are made against the
+version `compiler/` holds: set `base_upstream_version` in
+`patches/manifest.json` (and `default_version` in `lean-versions.json`) to the
+new release, and make the groups again against it
+([patches/README.md](../patches/README.md)), or `scripts/build-version.sh` stops
+at its check that the assembled `src/` is `compiler/src`. Native bundles, overlays and snapshot images
 are built for one exact compiler and must be built again after any update.
 
 ### Supporting a new Lean release (`>= v4.33.0`)
