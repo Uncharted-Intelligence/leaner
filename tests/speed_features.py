@@ -7670,6 +7670,18 @@ class SpeedFeatures(unittest.TestCase):
         self.assertIn("try?", str(verdicts["ex"]["errors"]), verdicts["ex"])
         self.assertTrue(verdicts["ex-guarded"]["ok"], verdicts["ex-guarded"])
 
+    def test_the_engine_says_it_imports_the_modules_of_a_snapshot_it_saves(self):
+        # A run that saves a snapshot imports the modules it names, and one that loads a snapshot imports it: the first
+        # said that it imported the snapshot it was to write (B956).
+        with tempfile.TemporaryDirectory(prefix="leaner-snapshot-") as directory:
+            snap = os.path.join(directory, "init.snap")
+            for args, line in ((["--imports", "Init", "--save-snapshot", snap], "[leaner] importing 'Init'\n"),
+                               (["--snapshot", snap], f"[leaner] importing snapshot {snap}\n")):
+                run = subprocess.run([LEAN, "-j1", "--turbo", *args, "--mode", "pool", "--jobs", "1", "--spares", "0"],
+                                     input="", capture_output=True, text=True, timeout=120)
+                self.assertEqual(run.returncode, 0, run.stderr[-2000:])
+                self.assertTrue(run.stderr.startswith(line), (line, run.stderr[:500]))
+
 
 BUSY = ("theorem proof : True := by\n"
         "  run_tac do\n"

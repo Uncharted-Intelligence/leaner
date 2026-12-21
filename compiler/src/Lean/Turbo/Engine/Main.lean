@@ -1413,8 +1413,9 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
   -- Its first `[leaner]` line, before the import, which can take minutes: behind `ssh`, which exits 255 as its own
   -- failure to start the engine does where the engine ends by a signal or the connection drops, a client tells the two
   -- apart by it (`python/src/leaner/batch.py`, B941).
-  IO.eprintln s!"[leaner] importing {match cfg.saveSnapshot <|> cfg.snapshot with
-    | some file => s!"snapshot {file}" | none => s!"'{cfg.imports}'"}"
+  -- A run that saves a snapshot imports the modules it names, and one that loads a snapshot imports it (B956).
+  IO.eprintln s!"[leaner] importing {match cfg.saveSnapshot, cfg.snapshot with
+    | none, some file => s!"snapshot {file}" | _, _ => s!"'{cfg.imports}'"}"
   let t0 ← IO.monoMsNow
   let bundle? ← match cfg.nativeTactics with
     | some directory => Lean.Turbo.Engine.Native.load directory
