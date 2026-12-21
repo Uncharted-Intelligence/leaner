@@ -1561,7 +1561,8 @@ static obj_res lean_io_as_task_fn(obj_arg act, obj_arg) {
    the info trees that `lean` has, a task that the text's code started by hand (`IO.asTask` of a monad that it runs
    itself) ran on another thread with the flag unset, and its tactics kept the goals they solved where `lean`'s, whose
    copy of the state has the trees, drop them. Without an owner and with the flag unset (always in plain `lean`) a task
-   is started as in Lean. */
+   is started as in Lean, and runs with the flag of the thread that runs it, as a `sync` map does on the thread that
+   resolves what it maps (B987). */
 extern "C" uint64_t lean_turbo_charge_owner(void);
 extern "C" uint64_t lean_turbo_swap_charge_owner(uint64_t owner);
 extern "C" uint8_t lean_turbo_info_trees_left_out(void);

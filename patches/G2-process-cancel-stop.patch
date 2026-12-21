@@ -294,7 +294,7 @@ index 512ba0f..40a6d13 100644
          setEnv env
          return
 diff --git a/src/Lean/CoreM.lean b/src/Lean/CoreM.lean
-index ce7c637..7a17ac9 100644
+index ce7c637..294ba67 100644
 --- a/src/Lean/CoreM.lean
 +++ b/src/Lean/CoreM.lean
 @@ -2,6 +2,7 @@
@@ -305,7 +305,7 @@ index ce7c637..7a17ac9 100644
  -/
  module
  
-@@ -15,6 +16,322 @@ import Lean.Compiler.NoncomputableAttr
+@@ -15,6 +16,324 @@ import Lean.Compiler.NoncomputableAttr
  public section
  
  namespace Lean
@@ -499,13 +499,15 @@ index ce7c637..7a17ac9 100644
 +its own: one process elaborates texts on several threads at once, as a batch's trusted headers before its workers fork
 +(`--warm-contexts`, B943). A task made by `Core.wrapAsync` (`asTask`, `TacticM.par`, a theorem's proof) or
 +`Command.wrapAsync` runs with the flag of the thread that made it (`withInfoTreesLeftOutOf`, B962, B966), and so does
-+one that code starts by hand with `IO.asTask`, `IO.mapTask` or `IO.bindTask` (`runtime/io.cpp`, B978). One started
-+with `Task.spawn`, `Task.map` or `Task.bind`, of a pure function that runs a monad by hand, has the flag of the thread
-+that made it where tasks run on that thread, as in a pool's workers, but has it unset where they run on another
-+(`--mt-workers`, `--mode inline`, the resident checker's `--mt-worker`, the tactic server), and there its tactics keep
-+the goals they solved where `lean`'s drop them (B968, B976). Elsewhere, in Leaner's `lean`, `lake` and language server,
-+nothing sets it, and Lean's info trees are as stock's (B951). The bootstrap compiler, which interprets this module, has
-+none. -/
++one that code starts by hand with `IO.asTask`, `IO.mapTask` or `IO.bindTask` where the thread that starts it has the
++flag set or belongs to an elaboration that logs its charges (`runtime/io.cpp`, B978); elsewhere such a task runs with
++the flag of the thread that runs it, as in Lean (B987). One started with `Task.spawn`, `Task.map` or `Task.bind`, of a
++pure function that runs a monad by hand, has the flag of the thread that made it where tasks run on that thread, as in a
++pool's workers, but has it unset where they run on another (`--mt-workers`, `--mode inline`, the resident checker's
++`--mt-worker`, the tactic server, a batch's trusted headers and statements with `--warm-contexts`), and there its
++tactics keep the goals they solved where `lean`'s drop them (B968, B976, B987). Elsewhere, in Leaner's `lean`, `lake`
++and language server, nothing sets it, and Lean's info trees are as stock's (B951). The bootstrap compiler, which
++interprets this module, has none. -/
 +@[inline] def infoTreesLeftOut : BaseIO Bool :=
 +  if Internal.isStage0 () then pure false else infoTreesLeftOutNative
 +
@@ -628,7 +630,7 @@ index ce7c637..7a17ac9 100644
  register_builtin_option diagnostics : Bool := {
    defValue := false
    descr    := "collect diagnostic information"
-@@ -351,11 +668,18 @@ instance : Elab.MonadInfoTree CoreM where
+@@ -351,11 +670,18 @@ instance : Elab.MonadInfoTree CoreM where
  @[inline] def modifyInstLevelValueCache (f : InstantiateLevelCache → InstantiateLevelCache) : CoreM Unit :=
    modifyCache fun ⟨c₁, c₂⟩ => ⟨c₁, f c₂⟩
  
@@ -647,7 +649,7 @@ index ce7c637..7a17ac9 100644
    modifyInstLevelTypeCache fun s => s.insert c.name (us, r)
    return r
  
-@@ -366,6 +690,7 @@ def instantiateValueLevelParams (c : ConstantInfo) (us : List Level) (allowOpaqu
+@@ -366,6 +692,7 @@ def instantiateValueLevelParams (c : ConstantInfo) (us : List Level) (allowOpaqu
    unless c.hasValue (allowOpaque := allowOpaque) do
      throwError "Not a definition or theorem: {.ofConstName c.name}"
    let r := c.instantiateValueLevelParams! us (allowOpaque := allowOpaque)
@@ -655,7 +657,7 @@ index ce7c637..7a17ac9 100644
    modifyInstLevelValueCache fun s => s.insert c.name (us, r)
    return r
  
-@@ -386,10 +711,18 @@ structure SavedState extends State where
+@@ -386,10 +713,18 @@ structure SavedState extends State where
    passedHeartbeats : Nat
  deriving Nonempty
  
@@ -675,7 +677,7 @@ index ce7c637..7a17ac9 100644
  /--
  Incremental reuse primitive: if `reusableResult?` is `none`, runs `act` and returns its result
  together with the saved monadic state after `act` including the heartbeats used by it. If
-@@ -408,13 +741,16 @@ itself after calling `act` as well as by reuse-handling code such as the one sup
+@@ -408,13 +743,16 @@ itself after calling `act` as well as by reuse-handling code such as the one sup
      (act : CoreM α) : CoreM (α × SavedState) := do
    if let some (val, state) := reusableResult? then
      set state.toState
@@ -693,7 +695,7 @@ index ce7c637..7a17ac9 100644
    return (a, { toState := s, passedHeartbeats := stopHeartbeats - startHeartbeats })
  
  /-- Restore backtrackable parts of the state. -/
-@@ -478,6 +814,8 @@ heartbeat tracking (e.g. `SynthInstance`).
+@@ -478,6 +816,8 @@ heartbeat tracking (e.g. `SynthInstance`).
    if let some tk := (← read).cancelTk? then
      if (← tk.isSet) then
        throwInterruptException
@@ -702,7 +704,7 @@ index ce7c637..7a17ac9 100644
  
  /-- withIncRecDepth for a monad `m` such that `[MonadControlT CoreM n]`.
  Also checks for cancellation, so that recursive elaboration functions
-@@ -502,7 +840,17 @@ def checkMaxHeartbeatsCore (moduleName : String) (optionName : Name) (max : Nat)
+@@ -502,7 +842,17 @@ def checkMaxHeartbeatsCore (moduleName : String) (optionName : Name) (max : Nat)
    unless max == 0 do
      let numHeartbeats ← IO.getNumHeartbeats
      if numHeartbeats - (← read).initHeartbeats > max then
@@ -720,7 +722,7 @@ index ce7c637..7a17ac9 100644
  
  def checkMaxHeartbeats (moduleName : String) : CoreM Unit := do
    checkMaxHeartbeatsCore moduleName `maxHeartbeats (← read).maxHeartbeats
-@@ -584,12 +932,14 @@ def wrapAsync {α : Type} (act : α → CoreM β) (cancelTk? : Option IO.CancelT
+@@ -584,12 +934,14 @@ def wrapAsync {α : Type} (act : α → CoreM β) (cancelTk? : Option IO.CancelT
    let ctx ← read
    let ctx := { ctx with cancelTk? }
    let heartbeats := (← IO.getNumHeartbeats) - ctx.initHeartbeats
@@ -737,7 +739,7 @@ index ce7c637..7a17ac9 100644
  
  /-- Option for capturing output to stderr during elaboration. -/
  register_builtin_option stderrAsMessages : Bool := {
-@@ -743,7 +1093,9 @@ private def compileDeclsImpl (declNames : Array Name) : CoreM Unit := do
+@@ -743,7 +1095,9 @@ private def compileDeclsImpl (declNames : Array Name) : CoreM Unit := do
  -- `ref?` is used for error reporting if available
  def compileDecls (decls : Array Name) (logErrors := true) : CoreM Unit := do
    let env ← getEnv
@@ -748,7 +750,7 @@ index ce7c637..7a17ac9 100644
      let _ ← traceBlock "compiler env" (← getEnv).checked
      doCompile
      return
-@@ -757,6 +1109,12 @@ def compileDecls (decls : Array Name) (logErrors := true) : CoreM Unit := do
+@@ -757,6 +1111,12 @@ def compileDecls (decls : Array Name) (logErrors := true) : CoreM Unit := do
        doCompile
      finally
        res.commitChecked (← getEnv)
@@ -761,7 +763,7 @@ index ce7c637..7a17ac9 100644
    let t ← BaseIO.mapTask checkAct env.checked
    -- Do not display reporting range; most uses of `addDecl` are for registering auxiliary decls
    -- users should not worry about and other callers can add a separate task with ranges
-@@ -858,9 +1216,26 @@ def logMessageKind (kind : Name) : CoreM Bool := do
+@@ -858,9 +1218,26 @@ def logMessageKind (kind : Name) : CoreM Bool := do
      modify fun s => { s with messages.loggedKinds := s.messages.loggedKinds.insert kind }
      return true
  
@@ -2287,7 +2289,7 @@ index 4cc6fac..a8c2e20 100644
          }
      }
 diff --git a/src/runtime/io.cpp b/src/runtime/io.cpp
-index 422e31c..a70bf0c 100644
+index 422e31c..511f8a5 100644
 --- a/src/runtime/io.cpp
 +++ b/src/runtime/io.cpp
 @@ -1286,6 +1286,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_create_tempfile(lean_object * /* w */) {
@@ -2333,7 +2335,7 @@ index 422e31c..a70bf0c 100644
      } else {
          obj_res res = lean_io_result_mk_ok(mk_string(req.path));
          uv_fs_req_cleanup(&req);
-@@ -1547,10 +1554,63 @@ static obj_res lean_io_as_task_fn(obj_arg act, obj_arg) {
+@@ -1547,10 +1554,64 @@ static obj_res lean_io_as_task_fn(obj_arg act, obj_arg) {
      return object_ref(r.raw(), true).steal();
  }
  
@@ -2344,7 +2346,8 @@ index 422e31c..a70bf0c 100644
 +   the info trees that `lean` has, a task that the text's code started by hand (`IO.asTask` of a monad that it runs
 +   itself) ran on another thread with the flag unset, and its tactics kept the goals they solved where `lean`'s, whose
 +   copy of the state has the trees, drop them. Without an owner and with the flag unset (always in plain `lean`) a task
-+   is started as in Lean. */
++   is started as in Lean, and runs with the flag of the thread that runs it, as a `sync` map does on the thread that
++   resolves what it maps (B987). */
 +extern "C" uint64_t lean_turbo_charge_owner(void);
 +extern "C" uint64_t lean_turbo_swap_charge_owner(uint64_t owner);
 +extern "C" uint8_t lean_turbo_info_trees_left_out(void);
@@ -2399,7 +2402,7 @@ index 422e31c..a70bf0c 100644
      object * t = lean_task_spawn_core(c, lean_unbox(prio), /* keep_alive */ true);
      return t;
  }
-@@ -1561,18 +1621,23 @@ static obj_res lean_io_bind_task_fn(obj_arg f, obj_arg a) {
+@@ -1561,18 +1622,23 @@ static obj_res lean_io_bind_task_fn(obj_arg f, obj_arg a) {
      return object_ref(r.raw(), true).steal();
  }
  

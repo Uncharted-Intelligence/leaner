@@ -298,7 +298,8 @@ that its code starts through `Core.wrapAsync` (`asTask`, `TacticM.par`) or
 by hand, does so too where tasks run on the thread that starts them, as in a
 pool's workers, but keeps the goals it solved where it runs on another thread
 (`--mt-workers`, `--mode inline`, the resident checker's `--mt-worker`, the
-tactic server), and can there be judged otherwise than by `lean`. Leaner's
+tactic server, and a batch's trusted headers and statements with
+`--warm-contexts`), and can there be judged otherwise than by `lean`. Leaner's
 `lean`, `lake` and
 language server keep Lean's info trees, and their tactics drop and keep goals
 as Lean's. A candidate's main module has no name, where `lean FILE`

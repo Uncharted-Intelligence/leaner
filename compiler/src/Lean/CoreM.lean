@@ -206,13 +206,15 @@ text it elaborates, a candidate's (`Lean.Turbo.runText`), a proof's (`checkProof
 its own: one process elaborates texts on several threads at once, as a batch's trusted headers before its workers fork
 (`--warm-contexts`, B943). A task made by `Core.wrapAsync` (`asTask`, `TacticM.par`, a theorem's proof) or
 `Command.wrapAsync` runs with the flag of the thread that made it (`withInfoTreesLeftOutOf`, B962, B966), and so does
-one that code starts by hand with `IO.asTask`, `IO.mapTask` or `IO.bindTask` (`runtime/io.cpp`, B978). One started
-with `Task.spawn`, `Task.map` or `Task.bind`, of a pure function that runs a monad by hand, has the flag of the thread
-that made it where tasks run on that thread, as in a pool's workers, but has it unset where they run on another
-(`--mt-workers`, `--mode inline`, the resident checker's `--mt-worker`, the tactic server), and there its tactics keep
-the goals they solved where `lean`'s drop them (B968, B976). Elsewhere, in Leaner's `lean`, `lake` and language server,
-nothing sets it, and Lean's info trees are as stock's (B951). The bootstrap compiler, which interprets this module, has
-none. -/
+one that code starts by hand with `IO.asTask`, `IO.mapTask` or `IO.bindTask` where the thread that starts it has the
+flag set or belongs to an elaboration that logs its charges (`runtime/io.cpp`, B978); elsewhere such a task runs with
+the flag of the thread that runs it, as in Lean (B987). One started with `Task.spawn`, `Task.map` or `Task.bind`, of a
+pure function that runs a monad by hand, has the flag of the thread that made it where tasks run on that thread, as in a
+pool's workers, but has it unset where they run on another (`--mt-workers`, `--mode inline`, the resident checker's
+`--mt-worker`, the tactic server, a batch's trusted headers and statements with `--warm-contexts`), and there its
+tactics keep the goals they solved where `lean`'s drop them (B968, B976, B987). Elsewhere, in Leaner's `lean`, `lake`
+and language server, nothing sets it, and Lean's info trees are as stock's (B951). The bootstrap compiler, which
+interprets this module, has none. -/
 @[inline] def infoTreesLeftOut : BaseIO Bool :=
   if Internal.isStage0 () then pure false else infoTreesLeftOutNative
 
