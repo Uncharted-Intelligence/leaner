@@ -40,9 +40,6 @@ open Lean
 
 namespace Lean.Turbo.Engine.GraphIn
 
-/-- The trusted axioms, shared with every other checking path. -/
-def trustedAxioms : Array Name := Lean.Turbo.Engine.trustedAxiomNames
-
 /-! ## Level parsing -/
 
 /--
@@ -387,7 +384,7 @@ def validateDecl (env : Environment) (suffix : String) (d : Decl)
     match axs? with
     | none => stamp false (some "axiom walk failed") #[]
     | some axs =>
-      let bad := if rl then axs.filter (fun a => !trustedAxioms.contains a) else #[]
+      let bad := if rl then untrustedAxioms axs else #[]
       stamp bad.isEmpty
         (if bad.isEmpty then none else some s!"depends on untrusted axioms: {bad.toList}")
         (axs.map (·.toString))

@@ -20,6 +20,7 @@ import Init.Data.String.Legacy
 import Lean.Turbo.ParallelBlocks
 import Lean.Compiler.InitAttr
 import Lean.Compiler.MetaAttr
+public import Lean.Turbo.Engine.Axioms
 
 /-! Resident checking. Each call starts from the warm
 command state. All new declarations are replayed through the kernel, and the
@@ -1455,7 +1456,7 @@ private def validate (base env : Environment) (expected : Statement) (target : N
     pure (checked, bound, binding, names)
   timed axiomsMs fun _ => do
     let axioms := axiomClosure checked (names.push bound)
-    let bad := if rl then axioms.filter (fun n => ![``propext, ``Classical.choice, ``Quot.sound].contains n) else #[]
+    let bad := if rl then Engine.untrustedAxioms axioms else #[]
     return ({
       ok := bad.isEmpty
       decls := expected.reported names
@@ -1492,7 +1493,7 @@ def prepare (base : Command.State) (target statement : String) (header := "") (r
       let checked ← replayAll base.env expected.env names rl
       discard <| IO.ofExcept <| kernelAdd checked (.axiomDecl expected.mentioned)
       let axioms := axiomClosure checked (names ++ expected.usedConstants)
-      let bad := if rl then axioms.filter (fun n => ![``propext, ``Classical.choice, ``Quot.sound].contains n) else #[]
+      let bad := if rl then Engine.untrustedAxioms axioms else #[]
       let result := { result with
         ok := bad.isEmpty, decls := expected.reported names,
         axioms := axioms.map toString, badAxioms := bad.map toString,
@@ -1603,7 +1604,7 @@ private def validateProof (prepared : PreparedTheorem) (env : Environment) (valu
     type := prepared.expected.mentioned.type, value }) (limitsOf prepared.state.scopes.head!.opts)
   let names := names.push prepared.target
   let axioms := axiomClosure checked names
-  let bad := if prepared.rl then axioms.filter (fun n => ![``propext, ``Classical.choice, ``Quot.sound].contains n) else #[]
+  let bad := if prepared.rl then Engine.untrustedAxioms axioms else #[]
   return ({
     ok := bad.isEmpty, decls := (names.filter (!ParallelBlocks.isAux ·)).map toString,
     axioms := axioms.map toString, badAxioms := bad.map toString,
@@ -2067,7 +2068,7 @@ def checkFile (base : Command.State) (src : String) (rl : Bool) (fileName := "<c
           allAxioms := allAxioms.insert a
     let axioms := allAxioms.toArray.qsort Name.lt
     let usedSorry := result.usedSorry || allAxioms.contains ``sorryAx
-    let mut bad := if rl then axioms.filter (fun n => ![``propext, ``Classical.choice, ``Quot.sound].contains n) else #[]
+    let mut bad := if rl then Engine.untrustedAxioms axioms else #[]
     if rl && usedSorry && !bad.contains ``sorryAx then
       bad := bad.push ``sorryAx
     pure { result with ok := bad.isEmpty, usedSorry, decls := names.map toString, axioms := axioms.map toString,

@@ -163,9 +163,6 @@ partial def decodeExpr (j : Json) : Except String Expr := do
   | "fvar" | "mvar" => .error "free and meta variables are not allowed: a declaration must be closed"
   | t => .error s!"unknown expr tag '{t}'"
 
-/-- The axiom allowlist under `--strict`. See `Lean.Turbo.Engine.Check`. -/
-def trustedAxiomNames : Array Name := #[``propext, ``Classical.choice, ``Quot.sound]
-
 /--
 Decode and kernel-check one declaration. No elaboration is performed anywhere in
 this function; `addDeclCore` runs the kernel's type checker directly.
@@ -223,7 +220,7 @@ def checkTerm (env : Environment) (line : String) (checkAxioms : Bool := true) (
         let axs? ← if !checkAxioms && !rl then pure (some #[]) else
           try (some <$> Lean.Turbo.Engine.collectAxiomsOf env' boundName) catch _ => pure none
         let some axs := axs? | fail id "axiom walk failed"
-        let bad := if rl then axs.filter (fun a => !trustedAxiomNames.contains a) else #[]
+        let bad := if rl then untrustedAxioms axs else #[]
         let t1 ← IO.monoNanosNow
         return { id, ok := bad.isEmpty, micros := (t1 - t0) / 1000
                  decodeUs := (tDec - t0) / 1000, kernelUs := (tK1 - tK0) / 1000
