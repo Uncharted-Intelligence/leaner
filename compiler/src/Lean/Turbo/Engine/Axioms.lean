@@ -26,6 +26,9 @@ def collectAxiomsOfExpr (env : Environment) (e : Expr) : IO (Array Name) := do
       unless axioms.contains a do axioms := axioms.push a
   return axioms.qsort Name.lt
 
+/-- The axiom allowlist used only by the opt-in strict policy, on every checking path. -/
+def trustedAxioms : Array Name := #[``propext, ``Classical.choice, ``Quot.sound]
+
 def untrustedAxioms (axioms : Array Name) : Array Name :=
-  axioms.filter fun a => ![``propext, ``Classical.choice, ``Quot.sound].contains a
+  axioms.filter fun a => !trustedAxioms.contains a
 end Lean.Turbo.Engine
