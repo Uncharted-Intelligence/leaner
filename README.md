@@ -16,6 +16,8 @@ the in-tree default) with compiler, runtime, and kernel fast paths and the
 checks many files or proofs at a time against them. Plain `lean` loads the
 imports again for every file, which for Mathlib takes several seconds each time.
 
+Read [how Leaner checked 10,000 proofs in four seconds](https://www.unchartedintelligence.ai/blog/leaner) for the benchmark setup and the effect of sharing Mathlib imports.
+
 ```console
 $ leaner check examples/first-steps
 ! examples/first-steps/unfinished.lean: uses sorry
