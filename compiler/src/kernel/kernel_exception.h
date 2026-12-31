@@ -3,6 +3,7 @@ Copyright (c) 2013 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 
 Author: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 */
 #pragma once
 #include "kernel/environment.h"
@@ -149,6 +150,19 @@ public:
     expr const & get_proj() const { return m_proj; }
 };
 
+extern "C" LEAN_EXPORT void lean_turbo_kernel_call_begin(void);
+extern "C" LEAN_EXPORT void lean_turbo_kernel_call_end(void);
+
+/* Leaner: a kernel call from Lean, counted from its start until the exception that ends it, if any, has unwound it,
+   for `lean_turbo_kernel_busy` (B412). */
+class scope_kernel_call {
+public:
+    scope_kernel_call() { lean_turbo_kernel_call_begin(); }
+    ~scope_kernel_call() { lean_turbo_kernel_call_end(); }
+    scope_kernel_call(scope_kernel_call const &) = delete;
+    scope_kernel_call & operator=(scope_kernel_call const &) = delete;
+};
+
 /*
 Helper function for interfacing C++ code with code written in Lean.
 It executes closure `f` which produces an object_ref of type `A` and may throw
@@ -159,6 +173,7 @@ are not `kernel_exception`.
 */
 template<typename A>
 object * catch_kernel_exceptions(std::function<A()> const & f) {
+    scope_kernel_call call;
     try {
         A a = f();
         return mk_cnstr(1, a).steal();

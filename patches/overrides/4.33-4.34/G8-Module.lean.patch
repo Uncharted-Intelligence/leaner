@@ -1,5 +1,4 @@
 diff --git a/src/lake/Lake/Build/Module.lean b/src/lake/Lake/Build/Module.lean
-index 7db6575..8df302c 100644
 --- a/src/lake/Lake/Build/Module.lean
 +++ b/src/lake/Lake/Build/Module.lean
 @@ -2,6 +2,7 @@
@@ -10,7 +9,7 @@ index 7db6575..8df302c 100644
  -/
  module
  
-@@ -15,6 +16,7 @@ import Lake.Build.Job.Register
+@@ -15,6 +16,7 @@
  import Lake.Build.Common
  import Lake.Build.Target
  import Init.Omega
@@ -18,17 +17,18 @@ index 7db6575..8df302c 100644
  
  /-! # Module Build Definitions -/
  
-@@ -388,11 +390,20 @@ def Package.discriminant (self : Package) :=
+@@ -375,12 +377,21 @@
+     self.prettyName
    else
      s!"{self.prettyName}@{self.version}"
- 
++
 +/-- The modules that another module of the builds in this process imports, and so waits for. -/
 +private builtin_initialize importedModules : IO.Ref NameSet ← IO.mkRef {}
 +
 +/-- Frequency of each leading non-`Init` import seen across module headers in the current build,
 +used by auto-prefix discovery to detect shared prefixes beyond `Mathlib`. -/
 +private builtin_initialize firstImportCounts : IO.Ref (NameMap Nat) ← IO.mkRef {}
-+
+ 
  set_option linter.unusedVariables.funArgs false in
  def fetchImportInfo
    (fileName : String) (pkgName modName : Name) (header : ModuleHeader)
@@ -39,7 +39,7 @@ index 7db6575..8df302c 100644
    let nonModule := !header.isModule
    let info := ModuleImportInfo.nil modName
    let impArtsJob : Job ModuleImportInfo := .pure info
-@@ -415,6 +426,7 @@ def fetchImportInfo
+@@ -403,6 +414,7 @@
        return s
      else if n = 1 then -- common fast path
        let mod := mods[0]
@@ -47,7 +47,7 @@ index 7db6575..8df302c 100644
        -- Remark: We've decided to disable this check for now
        -- if imp.importAll && !mod.allowImportAll && pkgName != mod.pkg.keyName then
        --   logError s!"{fileName}: cannot `import all` \
-@@ -644,10 +656,8 @@ public def Module.depHashFacetConfig : ModuleFacetConfig depHashFacet :=
+@@ -632,10 +644,8 @@
  public def Module.depsFacetConfig : ModuleFacetConfig depsFacet :=
    mkFacetJobConfig fun mod => (·.toOpaque) <$> mod.presetup.fetch
  
@@ -60,7 +60,7 @@ index 7db6575..8df302c 100644
      name := mod.name
      isModule := presetup.isModule
      package? := mod.pkg.id?
-@@ -658,6 +668,280 @@ def mkModuleSetup (mod : Module) (presetup : ModulePreSetup) : FetchM ModuleSetu
+@@ -646,6 +656,282 @@
      options := presetup.leanOptions
    }
  
@@ -212,7 +212,9 @@ index 7db6575..8df302c 100644
 +/-- Connection to the worker broker owned by this specific Lake build. -/
 +public structure ResidentBuildSession where
 +  client : FilePath
-+  getSocket : IO String
++  /-- The broker's socket, which starts it the first time; `none` once it failed to start and the build goes
++  on without sharing imports. -/
++  getSocket : IO (Option String)
 +  group : String
 +  isPrefix : Bool
 +
@@ -341,7 +343,7 @@ index 7db6575..8df302c 100644
  /-- Recursively compute the contents of a `setup.json` for the module. -/
  def Module.recFetchSetup (mod : Module) : FetchM (Job ModuleSetup) := ensureJob do
    withRegisterJob s!"{mod.name}:setup" do
-@@ -983,11 +1267,56 @@ def Module.buildLean
+@@ -971,11 +1257,56 @@
  : JobM ModuleOutputArtifacts := do buildAction (← getTrace) mod.traceFile do
    let args := mod.weakLeanArgs ++ mod.leanArgs
    let relSrcFile := relPathFrom mod.pkg.dir presetup.srcFile
@@ -389,7 +391,7 @@ index 7db6575..8df302c 100644
 +        pure <| deps?.map fun d => (d.hash, presetup.directImports)
 +    let some (deps, header) := keys? | pure (lean, args)
 +    let config := (toJson (header.map (·.toImport), setup.options, setup.isModule, setup.package?)).compress
-+    let socket ← resident.getSocket
++    let some socket ← resident.getSocket | pure (lean, args)
 +    let mut rArgs := #["--socket", socket, lean.toString, deps.hex, (Hash.ofString config).hex,
 +      "--resident-group", resolvedGroup,
 +      if resolvedIsPrefix then "--resident-prefix" else "--resident-exact"]
@@ -401,7 +403,7 @@ index 7db6575..8df302c 100644
    mod.clearOutputHashes
    mod.computeArtifacts setup.isModule
  
-@@ -1004,13 +1333,23 @@ def Module.recBuildLean (mod : Module) : FetchM (Job ModuleOutputArtifacts) := d
+@@ -992,13 +1323,23 @@
    -/
    withRegisterJob mod.name.toString do
    let presetupJob ← mod.presetup.fetch
@@ -430,7 +432,7 @@ index 7db6575..8df302c 100644
    fetchFromCache? presetup savedTrace restoreAll : JobM (ModuleOutputArtifacts ⊕ SavedTrace) := do
      let inputHash := (← getTrace).hash
      let some ltarOrArts ← getArtifacts? inputHash savedTrace mod.pkg
-@@ -1048,7 +1387,9 @@ where
+@@ -1036,7 +1377,9 @@
          else
            mod.restoreNeededArtifacts arts
        return .inl arts
@@ -441,7 +443,7 @@ index 7db6575..8df302c 100644
      let depTrace ← getTrace
      have : GetMTime Module := ⟨Module.getMTime (isModule := presetup.isModule)⟩
      have : CheckExists Module := ⟨Module.checkExists (isModule := presetup.isModule)⟩
-@@ -1057,7 +1398,7 @@ where
+@@ -1045,7 +1388,7 @@
        let restore ← mod.pkg.restoreAllArtifacts
        match (← fetchFromCache? presetup savedTrace restore) with
        | .inl arts =>
@@ -450,7 +452,7 @@ index 7db6575..8df302c 100644
        | .inr savedTrace =>
          let status ← savedTrace.replayIfUpToDate' (oldTrace := presetup.srcMTime) mod depTrace
          if status.isUpToDate then
-@@ -1070,13 +1411,14 @@ where
+@@ -1058,13 +1401,14 @@
              else
                discard <| mod.buildLean presetup
          else
@@ -467,7 +469,7 @@ index 7db6575..8df302c 100644
      else
        let status ← savedTrace.replayIfUpToDate' (oldTrace := presetup.srcMTime) mod depTrace
        if status.isUpToDate then
-@@ -1087,19 +1429,21 @@ where
+@@ -1075,19 +1419,21 @@
              mod.unpackLtar mod.ltarFile depTrace.hash
            else
              discard <| mod.buildLean presetup
@@ -494,7 +496,7 @@ index 7db6575..8df302c 100644
    trackOutputsIfEnabled arts : JobM ModuleOutputArtifacts := do
      if mod.pkg.isRoot then
        if let some ref := (← getBuildContext).outputsRef? then
-@@ -1376,6 +1720,7 @@ public def Module.initFacetConfigs : DNameMap ModuleFacetConfig :=
+@@ -1364,6 +1710,7 @@
    |>.insert depsFacet depsFacetConfig
    |>.insert leanArtsFacet leanArtsFacetConfig
    |>.insert importArtsFacet importArtsFacetConfig

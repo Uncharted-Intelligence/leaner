@@ -135,15 +135,17 @@ private unsafe def sameEnvUnsafe (a b : @& Environment) : Bool := ptrEq a b
 @[implemented_by sameEnvUnsafe]
 private def sameEnv (_a _b : @& Environment) : Bool := false
 
-private builtin_initialize semiOutParamCacheRef : IO.Ref (Option (Environment × Std.HashMap Name (Array Nat))) ← IO.mkRef none
+private builtin_initialize semiOutParamCacheRef : IO.Ref (Option (Environment × Nat × PersistentHashMap Name (Array Nat))) ← IO.mkRef none
+
+builtin_initialize Turbo.beforeRegionsFreed do semiOutParamCacheRef.set none
 
 private def getSemiOutParamPositionsForClass (className : Name) (fn : Expr) : MetaM (Array Nat) := do
   let canCache := !(← read).hasCustomCanUnfoldPredicate && !(← isDiagnosticsEnabled)
   let env ← getEnv
   if canCache then
-    if let some (cachedEnv, map) ← semiOutParamCacheRef.get then
+    if let some (cachedEnv, _, map) ← semiOutParamCacheRef.get then
       if sameEnv cachedEnv env then
-        if let some pos := map[className]? then
+        if let some pos := map.find? className then
           return pos
   let pos ← forallTelescopeReducing (← inferType fn) fun args _ => do
     let mut pos := (getOutParamPositions? env className).getD #[]
@@ -155,11 +157,11 @@ private def getSemiOutParamPositionsForClass (className : Name) (fn : Expr) : Me
     let envAfter ← getEnv
     if sameEnv env envAfter then
       semiOutParamCacheRef.modify fun cached =>
-        let map := match cached with
-          | some (cachedEnv, map) =>
-            if sameEnv cachedEnv envAfter && map.size < 4096 then map else {}
-          | none => {}
-        some (envAfter, map.insert className pos)
+        let (count, map) := match cached with
+          | some (cachedEnv, count, map) =>
+            if sameEnv cachedEnv envAfter && count < 4096 then (count + 1, map) else (1, {})
+          | none => (1, {})
+        some (envAfter, count, map.insert className pos)
   return pos
 
 /--
@@ -348,11 +350,12 @@ private def warnClassDefReducibility : Lean.Option Bool := {
 def addInstance (declName : Name) (attrKind : AttributeKind) (prio : Nat) : MetaM Unit := do
   let cinfo ← getConstInfo declName
   let c := mkConst declName (cinfo.levelParams.map mkLevelParam)
+  let type ← inferType c
   -- If there is a sorry, we skip the `NonClassInstance` and `ImpossibleInstance` checks completely
   unless cinfo.type.hasSorry do
-    checkNonClassInstanceCore c cinfo.type
+    checkNonClassInstanceCore c type
     checkImpossibleInstance cinfo
-  let keys ← mkInstanceKeyCore cinfo.type
+  let keys ← mkInstanceKeyCore type
   let status ← getReducibilityStatus declName
   if status == .semireducible then do
     if cinfo.isDefinition then
@@ -364,7 +367,7 @@ this warning can be disabled with `set_option warn.classDefReducibility false`."
     else if wasOriginallyDefn (← getEnv) declName then
       logWarning m!"instance `{declName}` must be marked with `@[expose]`"
   let projInfo? ← getProjectionFnInfo? declName
-  let synthOrder ← computeSynthOrderCore c cinfo.type projInfo?
+  let synthOrder ← computeSynthOrderCore c type projInfo?
   instanceExtension.add { keys, val := c, priority := prio, globalName? := declName, attrKind, synthOrder } attrKind
 
 /-

@@ -267,7 +267,7 @@ run_cmd do
           | _ => false) do
         throwError "expected CoeExpansionTrace when infoState.enabled := true"
     let _ := envOn
-  checkPair (← `(command| theorem _w3_info_tac (n : Nat) : n + 0 = n := by { · exact Nat.add_zero n })) true false
+  checkPair (← `(command| set_option Elab.async false in theorem _w3_info_tac (n : Nat) : n + 0 = n := by { · exact Nat.add_zero n })) true false
   checkPair (← `(command| def _w3_info_coe (n : Nat) : Int := n + (1 : Int))) false true
 
 -- Verify impure custom `term_elab` in `variable` is NEVER cached by `Command.runTermElabMCore`

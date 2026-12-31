@@ -1,5 +1,4 @@
 diff --git a/src/Lean/Elab/Import.lean b/src/Lean/Elab/Import.lean
-index 1335a89..24b0f2d 100644
 --- a/src/Lean/Elab/Import.lean
 +++ b/src/Lean/Elab/Import.lean
 @@ -2,6 +2,7 @@
@@ -10,7 +9,7 @@ index 1335a89..24b0f2d 100644
  -/
  module
  
-@@ -138,6 +139,28 @@ where
+@@ -138,6 +139,28 @@
        go parent messages
      | .num parent _, messages => go parent messages
  
@@ -39,7 +38,7 @@ index 1335a89..24b0f2d 100644
  def processHeaderCore
      (startPos : String.Pos.Raw) (imports : Array Import) (isModule : Bool)
      (opts : Options) (messages : MessageLog) (inputCtx : Parser.InputContext)
-@@ -155,7 +178,17 @@ def processHeaderCore
+@@ -155,7 +178,17 @@
    else
      .private
    let (env, messages) ← try
@@ -59,7 +58,6 @@ index 1335a89..24b0f2d 100644
          imports opts trustLevel plugins arts
      pure (env, messages)
 diff --git a/src/lake/Lake/Build/Actions.lean b/src/lake/Lake/Build/Actions.lean
-index 88a4677..489ddfb 100644
 --- a/src/lake/Lake/Build/Actions.lean
 +++ b/src/lake/Lake/Build/Actions.lean
 @@ -2,6 +2,7 @@
@@ -70,7 +68,7 @@ index 88a4677..489ddfb 100644
  -/
  module
  
-@@ -26,9 +27,10 @@ open Lean hiding SearchPath
+@@ -26,9 +27,10 @@
  
  namespace Lake
  
@@ -82,7 +80,7 @@ index 88a4677..489ddfb 100644
    (arts : ModuleArtifacts)
    (leanArgs : Array String := #[])
    (leanPath : SearchPath := [])
-@@ -52,7 +54,11 @@ public def compileLeanModule
+@@ -52,7 +54,11 @@
      createParentDirs bcFile
      args := args ++ #["-b", bcFile.toString]
    createParentDirs setupFile
@@ -95,7 +93,7 @@ index 88a4677..489ddfb 100644
    args := args ++ #["--setup", setupFile.toString]
    args := args.push "--json"
    withLogErrorPos do
-@@ -108,6 +114,30 @@ public def compileLeanModule
+@@ -108,6 +114,30 @@
            removeFileIfExists oleanFile
          throw e
  
@@ -126,8 +124,38 @@ index 88a4677..489ddfb 100644
  public def compileO
    (oFile srcFile : FilePath)
    (moreArgs : Array String := #[]) (compiler : FilePath := "cc")
+@@ -134,6 +164,12 @@
+     h.putStr s!"\"{arg}\"\n"
+   return #[s!"@{rspFile}"]
+ 
++/-- Whether `ar` is LLVM's archiver, which reads the response files of `mkArgs`. Lean's releases bundle it;
++a toolchain without it leaves Lake the system's `ar`, and the `ar` of macOS takes `@file` for the name of a
++member. -/
++private def isLlvmAr (ar : FilePath) : Bool :=
++  ar.fileStem.any (·.startsWith "llvm-ar")
++
+ public def compileStaticLib
+   (libFile : FilePath) (oFiles : Array FilePath)
+   (ar : FilePath := "ar") (thin := false)
+@@ -141,6 +177,17 @@
+   createParentDirs libFile
+   -- `ar rcs` does not remove old files from the archive, so it must be deleted first
+   removeFileIfExists libFile
++  if Platform.isOSX && !thin && !isLlvmAr ar then
++    -- As Lake's bootstrap build does (`Lake.Build.Library`): `libtool` reads the files from a list.
++    -- Without dates, the archive is the same bytes on every build, as `llvm-ar` writes it.
++    let filelistPath := libFile.addExtension "filelist"
++    IO.FS.writeFile filelistPath <| oFiles.foldl (fun list file => list ++ file.toString ++ "\n") ""
++    proc {
++      cmd := "libtool"
++      args := #["-static", "-o", libFile.toString, "-filelist", filelistPath.toString]
++      env := #[("ZERO_AR_DATE", some "1")]
++    }
++    return
+   let args := #["rcs"]
+   let args := if thin then args.push "--thin" else args
+   let args := args.push libFile.toString ++ (← mkArgs libFile <| oFiles.map toString)
 diff --git a/src/lake/Lake/Build/Job/Basic.lean b/src/lake/Lake/Build/Job/Basic.lean
-index ec9922e..30f02a6 100644
 --- a/src/lake/Lake/Build/Job/Basic.lean
 +++ b/src/lake/Lake/Build/Job/Basic.lean
 @@ -2,6 +2,7 @@
@@ -138,7 +166,7 @@ index ec9922e..30f02a6 100644
  -/
  module
  
-@@ -150,6 +151,13 @@ public protected def cast (self : Job α) (h : ¬ self.kind.isAnonymous) : Job (
+@@ -150,6 +151,13 @@
        rw [wf h]
    cast h self
  
@@ -152,7 +180,7 @@ index ec9922e..30f02a6 100644
  @[inline] public def ofTask [OptDataKind α] (task : JobTask α) (caption := "") : Job α :=
    {task, caption}
  
-@@ -188,12 +196,12 @@ Useful if the job is already known to be completed.
+@@ -188,12 +196,12 @@
  
  @[inline] public def mapResult
    [OptDataKind β] (f : JobResult α → JobResult β) (self : Job α)
@@ -167,7 +195,7 @@ index ec9922e..30f02a6 100644
  : Job β :=
    self.mapResult (prio := prio) (sync := sync) fun
      | .ok a s => f a s
-@@ -201,7 +209,7 @@ Useful if the job is already known to be completed.
+@@ -201,7 +209,7 @@
  
  @[inline] public protected def map
    [OptDataKind β] (f : α → β) (self : Job α)
@@ -177,7 +205,6 @@ index ec9922e..30f02a6 100644
  
  public instance : Functor Job where map := Job.map
 diff --git a/src/lake/Lake/Build/Job/Monad.lean b/src/lake/Lake/Build/Job/Monad.lean
-index 0c43490..9c57a77 100644
 --- a/src/lake/Lake/Build/Job/Monad.lean
 +++ b/src/lake/Lake/Build/Job/Monad.lean
 @@ -2,6 +2,7 @@
@@ -188,7 +215,7 @@ index 0c43490..9c57a77 100644
  -/
  module
  
-@@ -167,7 +168,7 @@ namespace Job
+@@ -167,7 +168,7 @@
  
  /-- Spawn a job that asynchronously performs `act`. -/
  @[nospecialize] public protected def async
@@ -197,7 +224,7 @@ index 0c43490..9c57a77 100644
  : SpawnM (Job α) := .ofFn fun fetch pkg? stack store ctx _ =>
    .ofTask (caption := caption) <$> BaseIO.asTask (prio := prio) do
      (withLoggedIO act).toFn fetch pkg? stack store ctx {}
-@@ -221,7 +222,7 @@ If the build's cancellation token is set, errors without running `f`.
+@@ -221,7 +222,7 @@
  -/
  @[nospecialize] public protected def mapM
    [kind : OptDataKind β] (self : Job α) (f : α → JobM β)
@@ -206,7 +233,7 @@ index 0c43490..9c57a77 100644
  : SpawnM (Job β) := .ofFn fun fetch pkg? stack store ctx trace => do
    self.bindTask fun task => do
    BaseIO.mapTask (t := task) (prio := prio) (sync := sync) fun
-@@ -239,7 +240,7 @@ If the build's cancellation token is set, errors without running `f`.
+@@ -239,7 +240,7 @@
  -/
  @[nospecialize] public def bindM
    [kind : OptDataKind β] (self : Job α) (f : α → JobM (Job β))
@@ -215,7 +242,7 @@ index 0c43490..9c57a77 100644
  : SpawnM (Job β) := .ofFn fun fetch pkg? stack store ctx trace => do
    self.bindTask fun task => do
    BaseIO.bindTask task (prio := prio) (sync := sync) fun
-@@ -261,7 +262,7 @@ results of `a` and `b`. The job `c` errors if either `a` or `b` error.
+@@ -261,7 +262,7 @@
  -/
  @[inline] public def zipResultWith
    [OptDataKind γ] (f : JobResult α → JobResult β → JobResult γ) (self : Job α) (other : Job β)
@@ -224,7 +251,7 @@ index 0c43490..9c57a77 100644
  : Job γ := Job.ofTask $
    self.task.bind (prio := prio) (sync := true) fun rx =>
    other.task.map (prio := prio) (sync := sync) fun ry =>
-@@ -273,7 +274,7 @@ results of `a` and `b`. The job `c` errors if either `a` or `b` error.
+@@ -273,7 +274,7 @@
  -/
  @[inline] public def zipWith
    [OptDataKind γ] (f : α → β → γ) (self : Job α) (other : Job β)
@@ -234,7 +261,6 @@ index 0c43490..9c57a77 100644
    self.zipResultWith (other := other) (prio := prio) (sync := sync) fun
    | .ok a sa, .ok b sb => .ok (f a b) (sa.merge sb)
 diff --git a/src/lake/Lake/Build/Module.lean b/src/lake/Lake/Build/Module.lean
-index 2c82aef..d889227 100644
 --- a/src/lake/Lake/Build/Module.lean
 +++ b/src/lake/Lake/Build/Module.lean
 @@ -2,6 +2,7 @@
@@ -245,7 +271,7 @@ index 2c82aef..d889227 100644
  -/
  module
  
-@@ -15,6 +16,7 @@ import Lake.Build.Job.Register
+@@ -15,6 +16,7 @@
  import Lake.Build.Common
  import Lake.Build.Target
  import Init.Omega
@@ -253,17 +279,18 @@ index 2c82aef..d889227 100644
  
  /-! # Module Build Definitions -/
  
-@@ -400,11 +402,20 @@ def Package.discriminant (self : Package) :=
+@@ -399,12 +401,21 @@
+     self.prettyName
    else
      s!"{self.prettyName}@{self.version}"
- 
++
 +/-- The modules that another module of the builds in this process imports, and so waits for. -/
 +private builtin_initialize importedModules : IO.Ref NameSet ← IO.mkRef {}
 +
 +/-- Frequency of each leading non-`Init` import seen across module headers in the current build,
 +used by auto-prefix discovery to detect shared prefixes beyond `Mathlib`. -/
 +private builtin_initialize firstImportCounts : IO.Ref (NameMap Nat) ← IO.mkRef {}
-+
+ 
  set_option linter.unusedVariables.funArgs false in
  def fetchImportInfo
    (fileName : String) (pkgName modName : Name) (header : ModuleHeader)
@@ -274,7 +301,7 @@ index 2c82aef..d889227 100644
    let nonModule := !header.isModule
    let info := ModuleImportInfo.nil modName
    let impArtsJob : Job ModuleImportInfo := .pure info
-@@ -427,6 +438,7 @@ def fetchImportInfo
+@@ -427,6 +438,7 @@
        return s
      else if n = 1 then -- common fast path
        let mod := mods[0]
@@ -282,7 +309,7 @@ index 2c82aef..d889227 100644
        -- Remark: We've decided to disable this check for now
        -- if imp.importAll && !mod.allowImportAll && pkgName != mod.pkg.keyName then
        --   logError s!"{fileName}: cannot `import all` \
-@@ -656,10 +668,8 @@ public def Module.depHashFacetConfig : ModuleFacetConfig depHashFacet :=
+@@ -656,10 +668,8 @@
  public def Module.depsFacetConfig : ModuleFacetConfig depsFacet :=
    mkFacetJobConfig fun mod => (·.toOpaque) <$> mod.presetup.fetch
  
@@ -295,7 +322,7 @@ index 2c82aef..d889227 100644
      name := mod.name
      isModule := presetup.isModule
      package? := mod.pkg.id?
-@@ -670,6 +680,280 @@ def mkModuleSetup (mod : Module) (presetup : ModulePreSetup) : FetchM ModuleSetu
+@@ -670,6 +680,282 @@
      options := presetup.leanOptions
    }
  
@@ -447,7 +474,9 @@ index 2c82aef..d889227 100644
 +/-- Connection to the worker broker owned by this specific Lake build. -/
 +public structure ResidentBuildSession where
 +  client : FilePath
-+  getSocket : IO String
++  /-- The broker's socket, which starts it the first time; `none` once it failed to start and the build goes
++  on without sharing imports. -/
++  getSocket : IO (Option String)
 +  group : String
 +  isPrefix : Bool
 +
@@ -576,7 +605,7 @@ index 2c82aef..d889227 100644
  /-- Recursively compute the contents of a `setup.json` for the module. -/
  def Module.recFetchSetup (mod : Module) : FetchM (Job ModuleSetup) := ensureJob do
    withRegisterJob s!"{mod.name}:setup" do
-@@ -995,11 +1279,56 @@ def Module.buildLean
+@@ -995,11 +1281,56 @@
  : JobM ModuleOutputArtifacts := do buildAction (← getTrace) mod.traceFile do
    let args := mod.weakLeanArgs ++ mod.leanArgs
    let relSrcFile := relPathFrom mod.pkg.dir presetup.srcFile
@@ -624,7 +653,7 @@ index 2c82aef..d889227 100644
 +        pure <| deps?.map fun d => (d.hash, presetup.directImports)
 +    let some (deps, header) := keys? | pure (lean, args)
 +    let config := (toJson (header.map (·.toImport), setup.options, setup.isModule, setup.package?)).compress
-+    let socket ← resident.getSocket
++    let some socket ← resident.getSocket | pure (lean, args)
 +    let mut rArgs := #["--socket", socket, lean.toString, deps.hex, (Hash.ofString config).hex,
 +      "--resident-group", resolvedGroup,
 +      if resolvedIsPrefix then "--resident-prefix" else "--resident-exact"]
@@ -636,7 +665,7 @@ index 2c82aef..d889227 100644
    mod.clearOutputHashes
    mod.computeArtifacts setup.isModule
  
-@@ -1016,13 +1345,23 @@ def Module.recBuildLean (mod : Module) : FetchM (Job ModuleOutputArtifacts) := d
+@@ -1016,13 +1347,23 @@
    -/
    withRegisterJob mod.name.toString do
    let presetupJob ← mod.presetup.fetch
@@ -665,7 +694,7 @@ index 2c82aef..d889227 100644
    fetchFromCache? presetup savedTrace restoreAll : JobM (ModuleOutputArtifacts ⊕ SavedTrace) := do
      let inputHash := (← getTrace).hash
      let some ltarOrArts ← getArtifacts? inputHash savedTrace mod.pkg
-@@ -1060,7 +1399,9 @@ where
+@@ -1060,7 +1401,9 @@
          else
            mod.restoreNeededArtifacts arts
        return .inl arts
@@ -676,7 +705,7 @@ index 2c82aef..d889227 100644
      let depTrace ← getTrace
      have : GetMTime Module := ⟨Module.getMTime (isModule := presetup.isModule)⟩
      have : CheckExists Module := ⟨Module.checkExists (isModule := presetup.isModule)⟩
-@@ -1069,7 +1410,7 @@ where
+@@ -1069,7 +1412,7 @@
        let restore ← mod.pkg.restoreAllArtifacts
        match (← fetchFromCache? presetup savedTrace restore) with
        | .inl arts =>
@@ -685,7 +714,7 @@ index 2c82aef..d889227 100644
        | .inr savedTrace =>
          let status ← savedTrace.replayIfUpToDate' (oldTrace := presetup.srcMTime) mod depTrace
          if status.isUpToDate then
-@@ -1082,13 +1423,14 @@ where
+@@ -1082,13 +1425,14 @@
              else
                discard <| mod.buildLean presetup
          else
@@ -702,7 +731,7 @@ index 2c82aef..d889227 100644
      else
        let status ← savedTrace.replayIfUpToDate' (oldTrace := presetup.srcMTime) mod depTrace
        if status.isUpToDate then
-@@ -1099,19 +1441,21 @@ where
+@@ -1099,19 +1443,21 @@
              mod.unpackLtar mod.ltarFile depTrace.hash
            else
              discard <| mod.buildLean presetup
@@ -729,7 +758,7 @@ index 2c82aef..d889227 100644
    trackOutputsIfEnabled arts : JobM ModuleOutputArtifacts := do
      if let some ref ← Internal.getOutputsRef? mod.pkg then
        let inputHash := (← getTrace).hash
-@@ -1395,6 +1739,7 @@ public def Module.initFacetConfigs : DNameMap ModuleFacetConfig :=
+@@ -1395,6 +1741,7 @@
    |>.insert depsFacet depsFacetConfig
    |>.insert leanArtsFacet leanArtsFacetConfig
    |>.insert importArtsFacet importArtsFacetConfig
@@ -737,62 +766,7 @@ index 2c82aef..d889227 100644
    |>.insert importAllArtsFacet importAllArtsFacetConfig
    |>.insert exportInfoFacet exportInfoFacetConfig
    |>.insert ltarFacet ltarFacetConfig
-diff --git a/src/lake/Lake/Build/Run.lean b/src/lake/Lake/Build/Run.lean
-index 9b9c876..396f198 100644
---- a/src/lake/Lake/Build/Run.lean
-+++ b/src/lake/Lake/Build/Run.lean
-@@ -168,17 +168,17 @@ def scanJobs (new unfinished : Array OpaqueJob) : MonitorM (Array OpaqueJob × A
-   let r ← unfinished.foldlM pollJobs (#[], #[])
-   new.foldlM pollJobs r
- 
--def sleep : MonitorM PUnit := do
-+def sleep (pollFrequency : Nat) : MonitorM PUnit := do
-   let now ← IO.monoMsNow
-   let lastUpdate := (← get).lastUpdate
--  let sleepTime : Nat := (← read).updateFrequency - (now - lastUpdate)
-+  let sleepTime : Nat := pollFrequency - (now - lastUpdate)
-   if sleepTime > 0 then
-     IO.sleep sleepTime.toUInt32
-   let now ← IO.monoMsNow
-   modify fun s => {s with lastUpdate := now}
- 
- partial def loop
--  (new unfinished : Array OpaqueJob)
-+  (new unfinished : Array OpaqueJob) (lastRender : Nat := 0)
- : MonitorM PUnit := do
-   let (running, unfinished) ← scanJobs new unfinished
-   let ctx ← read
-@@ -187,16 +187,24 @@ partial def loop
-       unless (← get).failures.isEmpty do
-         tk.set
-   if h : 0 < unfinished.size then
--    renderProgress running unfinished h
--    sleep
-+    let now ← IO.monoMsNow
-+    let lastRender ←
-+      if lastRender == 0 || now - lastRender ≥ ctx.updateFrequency then
-+        renderProgress running unfinished h
-+        pure now
-+      else
-+        pure lastRender
-+    -- Wake up within 10ms to observe finished jobs promptly while keeping ANSI redraws at
-+    -- `ctx.updateFrequency` (100ms).
-+    sleep (min ctx.updateFrequency 10)
-     let new ← drainQueue
--    loop new unfinished
-+    loop new unfinished lastRender
-   else
-     -- Must recheck queue for new tasks before terminating the loop.
-     -- Finished tasks may have registered new tasks.
-     let new ← drainQueue
-     if 0 < new.size then
--      loop new unfinished
-+      loop new unfinished lastRender
- 
- def main (init : Array OpaqueJob) : MonitorM PUnit := do
-   let new ← drainQueue
 diff --git a/src/lake/Lake/Build/Trace.lean b/src/lake/Lake/Build/Trace.lean
-index de10607..8023950 100644
 --- a/src/lake/Lake/Build/Trace.lean
 +++ b/src/lake/Lake/Build/Trace.lean
 @@ -2,6 +2,7 @@
@@ -803,7 +777,7 @@ index de10607..8023950 100644
  -/
  module
  
-@@ -153,7 +154,7 @@ public def ofDecimal? (s : String) : Option Hash :=
+@@ -153,7 +154,7 @@
  
  /-- Load a hash from a `.hash` file. -/
  public def load? (hashFile : FilePath) : BaseIO (Option Hash) :=
@@ -813,7 +787,6 @@ index de10607..8023950 100644
  @[inline] public def mix (h1 h2 : Hash) : Hash :=
    mk <| mixHash h1.val h2.val
 diff --git a/src/lake/Lake/CLI/Help.lean b/src/lake/Lake/CLI/Help.lean
-index 30af835..d8d09b6 100644
 --- a/src/lake/Lake/CLI/Help.lean
 +++ b/src/lake/Lake/CLI/Help.lean
 @@ -2,6 +2,7 @@
@@ -824,7 +797,7 @@ index 30af835..d8d09b6 100644
  -/
  module
  
-@@ -58,6 +59,7 @@ BASIC OPTIONS:
+@@ -58,6 +59,7 @@
    --reconfigure, -R     elaborate configuration files instead of using OLeans
    --keep-toolchain      do not update toolchain on workspace update
    --allow-empty         accept bare builds with no default targets configured
@@ -832,7 +805,7 @@ index 30af835..d8d09b6 100644
    --no-build            exit immediately if a build target is not up-to-date
    --fail-fast           stop scheduling new build jobs after the first required failure
    --no-cache            build packages locally; do not download build caches
-@@ -120,6 +122,17 @@ def helpBuild :=
+@@ -120,6 +122,17 @@
  USAGE:
    lake build [<targets>...] [-o <mappings>] [--package <name>]
  
@@ -851,7 +824,6 @@ index 30af835..d8d09b6 100644
  
    [@[<package>]/][<target>|[+]<module>][:<facet>]
 diff --git a/src/lake/Lake/CLI/Main.lean b/src/lake/Lake/CLI/Main.lean
-index e5aa137..1c3e21e 100644
 --- a/src/lake/Lake/CLI/Main.lean
 +++ b/src/lake/Lake/CLI/Main.lean
 @@ -2,6 +2,7 @@
@@ -862,7 +834,7 @@ index e5aa137..1c3e21e 100644
  -/
  module
  
-@@ -13,6 +14,8 @@ public import Lake.CLI.Shake
+@@ -13,6 +14,8 @@
  public import Lake.CLI.Check
  import Lake.Version
  import Lake.Build.Run
@@ -871,10 +843,11 @@ index e5aa137..1c3e21e 100644
  import Lake.Build.Infos
  import Lake.Build.Targets
  import Lake.Build.Target.Fetch
-@@ -42,7 +45,18 @@ namespace Lake
+@@ -41,8 +44,19 @@
+ namespace Lake
  
  /-! ## General options for top-level `lake` -/
- 
++
 +public structure ResidentBuildOptions where
 +  turbo : Bool := false
 +  fresh : Bool := false
@@ -883,14 +856,14 @@ index e5aa137..1c3e21e 100644
 +  workers? : Option Nat := none
 +  separateParents : Bool := false
 +  deriving Inhabited, BEq
-+
+ 
  public structure LakeOptions where
 +  resident : ResidentBuildOptions := {}
 +  command? : Option String := none
    args : List String := []
    rootDir : FilePath := "."
    configFile : FilePath := defaultConfigFile
-@@ -288,6 +302,22 @@ def parseLintersSpec (spec : String) : CliM PUnit := do
+@@ -288,6 +302,22 @@
      { opts with runBuiltinLint := true, builtinLint.linterOverrides :=
          opts.builtinLint.linterOverrides ++ entries }
  
@@ -913,7 +886,7 @@ index e5aa137..1c3e21e 100644
  def lakeLongOption : (opt : String) → CliM PUnit
  | "--quiet"       => modifyThe LakeOptions ({· with verbosity := .quiet})
  | "--verbose"     => modifyThe LakeOptions ({· with verbosity := .verbose})
-@@ -298,6 +328,17 @@ def lakeLongOption : (opt : String) → CliM PUnit
+@@ -298,6 +328,17 @@
  | "--text"        => modifyThe LakeOptions ({· with outFormat := .text})
  | "--json"        => modifyThe LakeOptions ({· with outFormat := .json})
  | "--allow-empty" => modifyThe LakeOptions ({· with allowEmpty := true})
@@ -931,10 +904,11 @@ index e5aa137..1c3e21e 100644
  | "--no-build"    => modifyThe LakeOptions ({· with noBuild := true})
  | "--fail-fast"   => modifyThe LakeOptions ({· with failFast := true})
  | "--no-cache"    => modifyThe LakeOptions ({· with noCache := true})
-@@ -959,6 +1000,103 @@ protected def init : CliM PUnit := do
+@@ -958,6 +999,110 @@
+   let name := ← takeArgD "."
    let (tmp, lang) ← parseTemplateLangSpec <| ← takeArgD ""
    noArgsRem do init name tmp lang (← opts.computeEnv) opts.rootDir opts.offline
- 
++
 +/-- Wait for the private broker to bind its socket before scheduling any source jobs. -/
 +private def readResidentEndpoint (out : IO.FS.Handle) : IO String := do
 +  let ready ← IO.asTask out.getLine (prio := .dedicated)
@@ -968,20 +942,27 @@ index e5aa137..1c3e21e 100644
 +    unless code == 0 do throw <| IO.userError s!"resident build broker exited with code {code}"
 +  return (socket, close)
 +
-+private def getResidentSocket (state : Std.Mutex ResidentBrokerState) (args : Array String) : IO String :=
++/-- The broker's socket, starting the broker the first time. A broker that cannot start (no Python 3, say)
++costs the build its sharing, not its files: they compile in plain `lean` processes, as with `--fresh`, unless
++`required` (`--turbo`), which makes it an error for every file that would have shared. -/
++private def getResidentSocket (state : Std.Mutex ResidentBrokerState) (args : Array String) (required : Bool) :
++    IO (Option String) :=
 +  state.atomically do
 +    match ← get with
-+    | .running socket _ => return socket
++    | .running socket _ => return some socket
 +    | .closed => throw <| IO.userError "resident build has ended"
-+    | .failed e => throw e
++    | .failed e => if required then throw e else return none
 +    | .idle =>
 +      try
 +        let (socket, close) ← startResidentBroker args
 +        set (ResidentBrokerState.running socket close)
-+        return socket
++        return some socket
 +      catch e =>
 +        set (ResidentBrokerState.failed e)
-+        throw e
++        if required then throw e
++        IO.eprintln s!"warning: the resident build broker did not start ({e}); files compile in their own \
++          `lean` processes, without shared imports (`lake build --turbo` makes this an error)"
++        return none
 +
 +private def closeResidentBroker (state : Std.Mutex ResidentBrokerState) : IO Unit := do
 +  let previous ← state.atomically <| modifyGet fun s => (s, .closed)
@@ -1024,18 +1005,17 @@ index e5aa137..1c3e21e 100644
 +  if isPrefix then args := args.push "--prefix"
 +  if opts.separateParents then args := args.push "--separate-parents"
 +  let state ← Std.Mutex.new ResidentBrokerState.idle
-+  let session := {client, group, isPrefix, getSocket := getResidentSocket state args}
++  let session := {client, group, isPrefix, getSocket := getResidentSocket state args opts.turbo}
 +  try
 +    ws.runBuild (withResidentBuildSession session build) config
 +  catch e =>
 +    discard <| (closeResidentBroker state).toBaseIO
 +    throw e
 +  closeResidentBroker state
-+
+ 
  protected def build : CliM PUnit := do
    processOptions lakeOption
-   let opts ← getThe LakeOptions
-@@ -982,7 +1120,7 @@ protected def build : CliM PUnit := do
+@@ -982,7 +1127,7 @@
      | none, some _ => error "`--package` requires `-o`"
      | none, none => return none
    let buildConfig := mkBuildConfig opts (out := .stdout) (showSuccess := true) outputsPackage?
@@ -1044,7 +1024,7 @@ index e5aa137..1c3e21e 100644
  
  protected def checkBuild : CliM PUnit := do
    processOptions lakeOption
-@@ -1422,6 +1560,9 @@ def lake : CliM PUnit := do
+@@ -1422,6 +1567,9 @@
    | _ => -- normal CLI
      processLeadingOptions lakeOption -- between `lake` and command
      if let some cmd ← takeArg? then
@@ -1054,3 +1034,56 @@ index e5aa137..1c3e21e 100644
        processLeadingOptions lakeOption -- between `lake <cmd>` and args
        if (← getWantsHelp) then
          IO.println <| help cmd
+diff --git a/src/lake/Lake/Build/Run.lean b/src/lake/Lake/Build/Run.lean
+--- a/src/lake/Lake/Build/Run.lean
++++ b/src/lake/Lake/Build/Run.lean
+@@ -168,17 +168,17 @@
+   let r ← unfinished.foldlM pollJobs (#[], #[])
+   new.foldlM pollJobs r
+ 
+-def sleep : MonitorM PUnit := do
++def sleep (pollFrequency : Nat) : MonitorM PUnit := do
+   let now ← IO.monoMsNow
+   let lastUpdate := (← get).lastUpdate
+-  let sleepTime : Nat := (← read).updateFrequency - (now - lastUpdate)
++  let sleepTime : Nat := pollFrequency - (now - lastUpdate)
+   if sleepTime > 0 then
+     IO.sleep sleepTime.toUInt32
+   let now ← IO.monoMsNow
+   modify fun s => {s with lastUpdate := now}
+ 
+ partial def loop
+-  (new unfinished : Array OpaqueJob)
++  (new unfinished : Array OpaqueJob) (lastRender : Nat := 0)
+ : MonitorM PUnit := do
+   let (running, unfinished) ← scanJobs new unfinished
+   let ctx ← read
+@@ -187,16 +187,24 @@
+       unless (← get).failures.isEmpty do
+         tk.set
+   if h : 0 < unfinished.size then
+-    renderProgress running unfinished h
+-    sleep
++    let now ← IO.monoMsNow
++    let lastRender ←
++      if lastRender == 0 || now - lastRender ≥ ctx.updateFrequency then
++        renderProgress running unfinished h
++        pure now
++      else
++        pure lastRender
++    -- Wake up within 10ms to observe finished jobs promptly while keeping ANSI redraws at
++    -- `ctx.updateFrequency` (100ms).
++    sleep (min ctx.updateFrequency 10)
+     let new ← drainQueue
+-    loop new unfinished
++    loop new unfinished lastRender
+   else
+     -- Must recheck queue for new tasks before terminating the loop.
+     -- Finished tasks may have registered new tasks.
+     let new ← drainQueue
+     if 0 < new.size then
+-      loop new unfinished
++      loop new unfinished lastRender
+ 
+ def main (init : Array OpaqueJob) : MonitorM PUnit := do
+   let new ← drainQueue

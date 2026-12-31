@@ -279,6 +279,9 @@ def ScopedEnvExtension.getState [Inhabited σ] (ext : ScopedEnvExtension α β �
   | top :: _ => top.state
   | _        => unreachable!
 
+@[extern "lean_turbo_before_regions_freed"]
+private opaque beforeRegionsFreedNative (forget : BaseIO Unit) : BaseIO Unit
+
 /-- Activations of namespaces with scoped entries, by the addresses of the state they started from
 and of the entries added, holding both and the result. -/
 private builtin_initialize activationsRef :
@@ -291,14 +294,20 @@ private def storeActivation (key : USize × USize) (value : NonScalar × NonScal
   activationsRef.modify fun m => (if m.size < 1024 then m else {}).insert key value
 
 private unsafe def addScopedEntriesUnsafe {σ β : Type} (addEntry : σ → β → σ) (state : σ) (bs : PArray β) : σ :=
-  let key := (ptrAddrUnsafe state, ptrAddrUnsafe bs)
-  match unsafeBaseIO (findActivation key) with
-  | some (_, _, result) => unsafeCast result
-  | none =>
-    let result := bs.foldl addEntry state
-    unsafeBaseIO do
-      storeActivation key (unsafeCast state, unsafeCast bs, unsafeCast result)
-      return result
+  unsafeBaseIO do
+    -- A kept activation is found for no heartbeats by later requests that open the namespace in the same state,
+    -- so making it costs none either: a request's heartbeats do not depend on what the requests before it opened
+    -- (as `Environment.realizeValue` keeps a realization's from depending on which thread made it first).
+    let start ← IO.getNumHeartbeats
+    let key := (ptrAddrUnsafe state, ptrAddrUnsafe bs)
+    let result : σ ← match ← findActivation key with
+      | some (_, _, result) => pure (unsafeCast result)
+      | none =>
+        let result := bs.foldl addEntry state
+        storeActivation key (unsafeCast state, unsafeCast bs, unsafeCast result)
+        pure result
+    IO.setNumHeartbeats start
+    return result
 
 /-- `state` with the scoped entries `bs` of a namespace added. Activating the same namespace in the
 same state gives the same state object again, so that consumers telling extension states apart by
@@ -312,6 +321,12 @@ repeated `open scoped` activations in the same base environment at identical add
 `SharedScope` guards while retaining key objects against ABA reuse. -/
 private builtin_initialize lazyActivationsRef :
     IO.Ref (Std.HashMap (USize × USize) (NonScalar × NonScalar × NonScalar)) ← IO.mkRef {}
+
+builtin_initialize
+  if hasTurboRuntime then
+    beforeRegionsFreedNative do
+      activationsRef.set {}
+      lazyActivationsRef.set {}
 
 private def findLazyActivation (key : USize × USize) : BaseIO (Option (NonScalar × NonScalar × NonScalar)) :=
   return (← lazyActivationsRef.get)[key]?
@@ -342,16 +357,19 @@ private unsafe def activateScopedLazySlot (ext : ScopedEnvExtension α β σ)
     (thunk : Thunk EnvExtensionState)
     (parent? : Option EnvExtensionState)
     (rawSlot : EnvExtensionState) : EnvExtensionState :=
-  let key := (ptrAddrUnsafe rawSlot, ptrAddrUnsafe namespaceName)
-  match unsafeBaseIO (findLazyActivation key) with
-  | some (_, _, cached) => unsafeCast cached
-  | none =>
-    let nextThunk := mapLazySlotThunk thunk fun st =>
-      unsafeCast (activateScopedStack ext namespaceName (unsafeCast st : StateStack α β σ))
-    let nextSlot := mkLazyExtSlot importedEntries nextThunk parent?
-    unsafeBaseIO do
-      storeLazyActivation key (unsafeCast rawSlot, unsafeCast namespaceName, unsafeCast nextSlot)
-      return nextSlot
+  unsafeBaseIO do
+    let start ← IO.getNumHeartbeats
+    let key := (ptrAddrUnsafe rawSlot, ptrAddrUnsafe namespaceName)
+    let result : EnvExtensionState ← match ← findLazyActivation key with
+      | some (_, _, cached) => pure (unsafeCast cached)
+      | none =>
+        let nextThunk := mapLazySlotThunk thunk fun st =>
+          unsafeCast (activateScopedStack ext namespaceName (unsafeCast st : StateStack α β σ))
+        let nextSlot := mkLazyExtSlot importedEntries nextThunk parent?
+        storeLazyActivation key (unsafeCast rawSlot, unsafeCast namespaceName, unsafeCast nextSlot)
+        pure nextSlot
+    IO.setNumHeartbeats start
+    return result
 
 def ScopedEnvExtension.activateScoped (ext : ScopedEnvExtension α β σ) (env : Environment) (namespaceName : Name) : Environment :=
   ext.ext.toEnvExtension.modifyLazyOrForced (asyncMode := .local) env

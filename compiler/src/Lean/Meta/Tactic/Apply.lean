@@ -39,7 +39,12 @@ private def throwApplyError {α} (mvarId : MVarId)
     let note := if conclusionType?.isSome then .note m!"The full type of {term?.getD "the term"} is{indentExpr eType}" else m!""
     let (conclusionType, targetType) ← addPPExplicitToExposeDiff conclusionType targetType
     let conclusion := if conclusionType?.isNone then "type" else "conclusion"
-    addMessageContext m!"could not unify the {conclusion} of {term?.getD "the term"}{indentExpr conclusionType}\n\
+    let env ← getEnv
+    let mctx ← getMCtx
+    let lctx ← getLCtx
+    let opts ← getOptions
+    return MessageData.withContext { env, mctx, lctx, opts }
+      m!"could not unify the {conclusion} of {term?.getD "the term"}{indentExpr conclusionType}\n\
       with the goal{indentExpr targetType}{note}{← mkUnfoldAxiomsNote conclusionType targetType}"
 
 def synthAppInstances (tacticName : Name) (mvarId : MVarId) (mvarsNew : Array Expr) (binderInfos : Array BinderInfo)
@@ -149,8 +154,10 @@ private partial def collectExprMVarsExcluding (exclude : MVarId) (e : Expr) (acc
 /-- Partitions the given mvars in to two arrays (non-deps, deps)
 according to whether the given mvar depends on other mvars in the array.-/
 private def partitionDependentMVars (mvars : Array Expr) : MetaM (Array MVarId × Array MVarId) := do
-  if mvars.size ≤ 1 then
-    return (mvars.map (·.mvarId!), #[])
+  if mvars.size == 0 then
+    return (#[], #[])
+  if mvars.size == 1 then
+    return (#[mvars[0]!.mvarId!], #[])
   let mut depSet : MVarIdSet := {}
   for otherMVar in mvars do
     let otherType ← inferType otherMVar

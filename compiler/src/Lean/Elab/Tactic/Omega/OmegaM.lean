@@ -84,6 +84,8 @@ private def ptrEqAtomsMap (_ _ : @& Std.HashMap Expr Nat) : Bool := false
 
 private builtin_initialize atomsCacheRef : IO.Ref (Option AtomsCache) ← IO.mkRef none
 
+builtin_initialize Turbo.beforeRegionsFreed do atomsCacheRef.set none
+
 private def mkIntListExpr (as : Array Expr) : Expr :=
   let nilExpr := mkApp (.const ``List.nil [Level.zero]) Lean.Int.mkType
   let consFn := mkApp (.const ``List.cons [Level.zero]) Lean.Int.mkType
@@ -118,11 +120,17 @@ def atoms : OmegaM (Array Expr) := do
 
 /-- Return the `Expr` representing the list of atoms. -/
 def atomsList : OmegaM Expr := do
-  return (← getAtomsCache).list
+  if (← getOptions).hasTrace then
+    mkListLit (.const ``Int []) (← atoms).toList
+  else
+    return (← getAtomsCache).list
 
 /-- Return the `Expr` representing the list of atoms as a `Coeffs`. -/
 def atomsCoeffs : OmegaM Expr := do
-  return (← getAtomsCache).coeffs
+  if (← getOptions).hasTrace then
+    return .app (.const ``Coeffs.ofList []) (← atomsList)
+  else
+    return (← getAtomsCache).coeffs
 
 /-- Run an `OmegaM` computation, restoring the state afterwards depending on the result. -/
 def commitWhen (t : OmegaM (α × Bool)) : OmegaM α := do

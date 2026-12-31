@@ -6,6 +6,7 @@ module
 
 prelude
 public import Lean.Turbo.Engine.Prelude
+import Lean.CoreM
 import Lean.Util.CollectAxioms
 
 public section
@@ -79,6 +80,8 @@ private structure ImportedAxiomCache where
 private def importedAxiomCacheCapacity : Nat := 65536
 
 private builtin_initialize importedAxiomCacheRef : IO.Ref ImportedAxiomCache ← IO.mkRef {}
+
+builtin_initialize Turbo.beforeRegionsFreed do importedAxiomCacheRef.set {}
 
 private unsafe def sameModuleDataUnsafe (a b : Array ModuleData) : Bool := ptrEq a b
 
@@ -182,6 +185,9 @@ def collectAxiomsOfExprs (env : Environment) (es : Array Expr) : IO (Array Name)
     roots := roots ++ usedConstants e
   axiomClosureIO env roots
 
+/-- The axiom allowlist used only by the opt-in strict policy, on every checking path. -/
+def trustedAxioms : Array Name := #[``propext, ``Classical.choice, ``Quot.sound]
+
 def untrustedAxioms (axioms : Array Name) : Array Name :=
-  axioms.filter fun a => ![``propext, ``Classical.choice, ``Quot.sound].contains a
+  axioms.filter fun a => !trustedAxioms.contains a
 end Lean.Turbo.Engine

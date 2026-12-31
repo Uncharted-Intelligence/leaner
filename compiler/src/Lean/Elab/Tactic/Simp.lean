@@ -531,16 +531,18 @@ private structure SimpOnlyBuiltinsCache where
 
 private builtin_initialize simpOnlyBuiltinsCacheRef : IO.Ref (Option SimpOnlyBuiltinsCache) ← IO.mkRef none
 
-private def getSimpOnlyBuiltins : MetaM SimpTheorems := do
+builtin_initialize Turbo.beforeRegionsFreed do simpOnlyBuiltinsCacheRef.set none
+
+private def getSimpOnlyBuiltins? : MetaM (Option SimpTheorems × Bool × Environment × Bool) := do
   let opts ← getOptions
+  let env ← getEnv
+  let useDefEqAttr := backward.dsimp.useDefEqAttr.get opts
   if !simp.rfl.checkTransparency.get opts && !(← isDiagnosticsEnabled) && !opts.hasTrace &&
       !(← read).hasCustomCanUnfoldPredicate then
-    let env ← getEnv
-    let useDefEqAttr := backward.dsimp.useDefEqAttr.get opts
     if let some c ← simpOnlyBuiltinsCacheRef.get then
       if c.useDefEqAttr == useDefEqAttr then
         if sameObj c.env env then
-          return c.thms
+          return (some c.thms, true, env, useDefEqAttr)
         if useDefEqAttr && c.env.isExporting == env.isExporting &&
             sameObj (reducibilityExtraExt.getState c.env) (reducibilityExtraExt.getState env) &&
             env.contains ``eq_self && env.contains ``iff_self &&
@@ -548,22 +550,23 @@ private def getSimpOnlyBuiltins : MetaM SimpTheorems := do
             defeqAttr.hasTag env ``iff_self == c.iffSelfRfl &&
             backwardDefeqAttr.hasTag env ``eq_self == c.eqSelfBackwardRfl &&
             backwardDefeqAttr.hasTag env ``iff_self == c.iffSelfBackwardRfl then
-          return c.thms
-    let thms ← simpOnlyBuiltins.foldlM (·.addConst ·) ({} : SimpTheorems)
-    let envAfter ← getEnv
-    if sameObj env envAfter then
-      simpOnlyBuiltinsCacheRef.set <| some {
-        env := envAfter
-        useDefEqAttr
-        eqSelfRfl := defeqAttr.hasTag envAfter ``eq_self
-        iffSelfRfl := defeqAttr.hasTag envAfter ``iff_self
-        eqSelfBackwardRfl := backwardDefeqAttr.hasTag envAfter ``eq_self
-        iffSelfBackwardRfl := backwardDefeqAttr.hasTag envAfter ``iff_self
-        thms
-      }
-    return thms
+          return (some c.thms, true, env, useDefEqAttr)
+    return (none, true, env, useDefEqAttr)
   else
-    simpOnlyBuiltins.foldlM (·.addConst ·) ({} : SimpTheorems)
+    return (none, false, env, useDefEqAttr)
+
+private def storeSimpOnlyBuiltins (envBefore : Environment) (useDefEqAttr : Bool) (thms : SimpTheorems) : MetaM Unit := do
+  let envAfter ← getEnv
+  if sameObj envBefore envAfter then
+    simpOnlyBuiltinsCacheRef.set <| some {
+      env := envAfter
+      useDefEqAttr
+      eqSelfRfl := defeqAttr.hasTag envAfter ``eq_self
+      iffSelfRfl := defeqAttr.hasTag envAfter ``iff_self
+      eqSelfBackwardRfl := backwardDefeqAttr.hasTag envAfter ``eq_self
+      iffSelfBackwardRfl := backwardDefeqAttr.hasTag envAfter ``iff_self
+      thms
+    }
 
 structure MkSimpContextResult where
   ctx              : Simp.Context
@@ -615,8 +618,15 @@ def mkSimpContext (stx : Syntax) (eraseLocal : Bool) (kind := SimpKind.simp)
       throwError "Tactic `dsimp` does not support the `discharger` option"
   let dischargeWrapper ← mkDischargeWrapper stx[2]
   let simpOnly := !stx[simpOnlyPos].isNone
-  let mut simpTheorems ← if simpOnly then
-    getSimpOnlyBuiltins
+  let mut simpTheorems ← if simpOnly then do
+    let (cached?, canCache, envBefore, useDefEqAttr) ← getSimpOnlyBuiltins?
+    match cached? with
+    | some thms => pure thms
+    | none =>
+      let thms ← simpOnlyBuiltins.foldlM (·.addConst ·) ({} : SimpTheorems)
+      if canCache then
+        storeSimpOnlyBuiltins envBefore useDefEqAttr thms
+      pure thms
   else
     simpTheorems
   let simprocs ← if simpOnly then pure {} else Simp.getSimprocs

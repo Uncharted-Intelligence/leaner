@@ -10,6 +10,7 @@ import Lean.Turbo.Engine.Main
 import Lean.Turbo.ParallelBlocks
 import Lean.Turbo.Leaner
 import Init.Data.String.Legacy
+import Lean.Turbo.Json
 
 /-! JSONL batch mode compiled into Lean. A supervisor owns the protocol and a
 replaceable worker owns the warm imports. Hard deadlines cover
@@ -21,8 +22,8 @@ namespace Lean.Turbo
 @[extern "lean_turbo_handle_fd"]
 private opaque handleFd (h : @& IO.FS.Handle) : IO UInt32
 
-@[extern "lean_turbo_poll_fd"]
-private opaque pollFd (fd timeoutMs : UInt32) : IO UInt8
+@[extern "lean_turbo_poll_handle"]
+private opaque pollHandle (h : @& IO.FS.Handle) (timeoutMs : UInt32) : IO UInt8
 
 private structure Config where
   imports : String := "Std"
@@ -42,9 +43,14 @@ private structure Config where
   candidateSnapshots : Nat := 4
   stopAtFirstError : Bool := false
   headerCache : Nat := 0
+  /-- Share the trusted headers made only of scope commands across statements (`ReuseConfig.scopeHeaders`). -/
+  scopeHeaders : Bool := true
   headerPrefixes : Nat := 0
   singleThreaded : Bool := true
-  sharedReductions : Bool := true
+  /-- `--shared-reductions`: the kernel answers a closed term's reduction or type from an earlier check of the worker
+      (`setSharedReductionEnv`). Off by default: such an answer skips the heartbeats and recursion depth that `lean`'s
+      kernel spends on it, so a check could pass under limits `lean` exceeds (B335). -/
+  sharedReductions : Bool := false
   /-- `--deadline-ms N`: a check stops once `N` ms have passed unless its request names its own
       `deadline_ms`; `0` for none. The worker answers `"status": "timeout"` and keeps its state. -/
   deadlineMs : Nat := 0
@@ -100,7 +106,9 @@ private def parseArgs : List String → Config → Except String Config
   | "--worker" :: rest, cfg => parseArgs rest { cfg with worker := true }
   | "--snapshot-in-memory" :: rest, cfg => parseArgs rest { cfg with snapshotInMemory := true }
   | "--no-shared-instances" :: rest, cfg => parseArgs rest { cfg with sharedInstances := false }
+  | "--no-scope-header-cache" :: rest, cfg => parseArgs rest { cfg with scopeHeaders := false }
   | "--mt-worker" :: rest, cfg => parseArgs rest { cfg with singleThreaded := false }
+  | "--shared-reductions" :: rest, cfg => parseArgs rest { cfg with sharedReductions := true }
   | "--no-shared-reductions" :: rest, cfg => parseArgs rest { cfg with sharedReductions := false }
   | flag :: value :: rest, cfg => do parseArgs rest (← option cfg flag value)
   | [flag], _ => throw s!"missing value for turbo option `{flag}`"
@@ -118,16 +126,19 @@ private def help : String :=
   --candidate-snapshots N    recent candidates kept per statement (default 4; 0 disables reuse)\n\
   --header-prefixes N        parsed command checkpoints per cached header (default 0)\n\
   --header-cache N           identical trusted headers retained across statements (default 0)\n\
+  --no-scope-header-cache    elaborate even a header of scope commands (namespace, section, end, open,\n\
+                             variable, universe, set_option) again for each statement\n\
   --block-helpers N          processes forked per candidate to prove its have-blocks alongside the\n\
                              worker (default 0: in order)\n\
   --mt-worker                keep the worker in multi-threaded mode (atomic reference counts)\n\
-  --no-shared-reductions     do not let the kernel share closed-term reductions across checks\n\
+  --shared-reductions        let the kernel share closed-term reductions across checks (off by default:\n\
+                             a shared answer skips the heartbeats Lean's kernel spends)\n\
   --heartbeats N             per-command heartbeat budget (default 200000)\n\
   --timeout-ms N             per-request wall deadline (default 60000); past it the worker is asked\n\
                              to stop the check and keeps its state (status timeout or canceled)\n\
   --cancel-grace-ms N        how long to wait for that before killing the worker (default 3000)\n\
   --deadline-ms N            every check's own wall-clock budget, unless the request names\n\
-                             deadline_ms (default none)\n\
+                             deadline_ms (default none); a prepare takes only its own\n\
   --startup-timeout-ms N     import/restart deadline (default 120000)\n\
   --max-prepared N           retained theorem limit (default 64); drop/reset release them\n\
   --stop-at-first-error      end a candidate at its first error; reports only that one\n\
@@ -161,6 +172,7 @@ private def resultBodyStr (r : Result) (status := "checked") (extra : String := 
   let acc := pushBool (acc ++ ",\"used_sorry\":") (r.axioms.contains "sorryAx")
   let acc := pushBool (acc ++ ",\"canceled\":") r.canceled
   let acc := pushBool (acc ++ ",\"timeout\":") r.timedOut
+  let acc := if r.undecidedBinding then acc ++ ",\"undecided_binding\":true" else acc
   let acc := match r.policy with
     | some p => pushJsonStr (acc ++ ",\"policy\":") p
     | none => acc
@@ -195,7 +207,7 @@ private inductive Operation where
 
 private def decodeOperation (json : Json) : Except String (Operation × Option Nat) := do
   let fields ← json.getObj?
-  let deadlineMs ← Engine.budgetField? json "deadline_ms"
+  let deadlineMs ← budgetField? json "deadline_ms"
   if !(fields.contains "op") then return (.check (← decodeRequest json), deadlineMs)
   let op ← json.getObjValAs? String "op"
   let allowed ← match op with
@@ -324,7 +336,7 @@ private def blocksDir (cfg : Config) : IO System.FilePath :=
   | none => if cfg.blockHelpers > 0 then IO.FS.createTempDir else pure "/tmp"
 
 private def warmState (cfg : Config) (opts : Options) : IO Elab.Command.State := do
-  setReuseConfig { sharedInstances := cfg.sharedInstances, candidateSnapshots := cfg.candidateSnapshots, stopAtFirstError := cfg.stopAtFirstError, headerCache := cfg.headerCache, headerPrefixes := cfg.headerPrefixes }
+  setReuseConfig { sharedInstances := cfg.sharedInstances, candidateSnapshots := cfg.candidateSnapshots, stopAtFirstError := cfg.stopAtFirstError, headerCache := cfg.headerCache, scopeHeaders := cfg.scopeHeaders, headerPrefixes := cfg.headerPrefixes }
   ParallelBlocks.install cfg.blockHelpers (← blocksDir cfg)
   let bundle? ← match cfg.nativeTactics with
     | some directory => Engine.Native.load directory
@@ -332,12 +344,17 @@ private def warmState (cfg : Config) (opts : Options) : IO Elab.Command.State :=
   if let some file := cfg.snapshot then Lean.Turbo.Engine.Native.checkSnapshotBundle file bundle?
   -- Loading the bundle ran under `withImporting`, which clears the flag the snapshot load needs.
   unsafe enableInitializersExecution
-  let opts := opts.set `maxHeartbeats cfg.heartbeats
+  -- `Elab.async` unset, so off (its default), not set off: a site that sets it off, where `lean` checks a declaration
+  -- at once in the kernel, can then be told apart (`Lean.Turbo.checkedAtOnce`, B338).
+  let opts := (heartbeatOptions cfg.heartbeats opts)
     |>.set `autoImplicit false |>.set `relaxedAutoImplicit false
-    |>.set `Elab.async false
-    -- Every declaration a check adds is replayed through the kernel by `Lean.Turbo.check`, so the
-    -- elaborator's own kernel pass would check each proof and auxiliary lemma a second time.
-    |>.set `debug.skipKernelTC true
+    |>.erase `Elab.async
+  -- On unless the command line sets it, as `lean` sets it for a file (`runFrontend`): `#where` shows it there (B736).
+  let opts := internal.cmdlineSnapshots.setIfNotSet opts true
+  -- Every declaration a check adds is replayed through the kernel by `Lean.Turbo.check`, so the
+  -- elaborator's own kernel pass would check each proof and auxiliary lemma a second time. A flag tells
+  -- `addDecl`, not an option, which a candidate's code would read (B337).
+  kernelDeferredRef.set true
   -- Mark the warm environment persistent: it lives for the worker's lifetime, skips RC writes on
   -- every read, and keeps `--block-helpers` forks copy-on-write clean.
   let warm ← Engine.Cli.warmEnv cfg.imports cfg.snapshot opts (leakEnv := true)
@@ -353,31 +370,51 @@ private def workerMain (cfg : Config) (opts : Options) : IO UInt32 := do
   if cfg.sharedReductions then setSharedReductionEnv base.env
   -- The supervisor stops an overlong check with a signal; see `awaitReply`.
   try Engine.installCancelHandler catch e => IO.eprintln s!"[leaner] WARNING: the worker cannot be cancelled ({e})"
+  -- What the kernel built for a check that a deadline or the supervisor's signal stops is freed after the answer, as in
+  -- the pool: freed where the kernel stopped, it held back the answer by seconds, past `--cancel-grace-ms` (B404).
+  Engine.deferKernelFrees true
+  -- Each request begins in the folder and with the environment variables the worker began with, as `lean FILE`
+  -- begins every file (B462, B463).
+  Engine.keepCheckingState
   writeJson output <| Json.mkObj [("event", toJson "ready"), ("protocol", toJson (1 : Nat))]
   let store ← IO.mkRef { nonce := toString (← IO.getRandomBytes 16).data.toList : PreparedStore }
   let input ← IO.getStdin
   repeat
     let line ← input.getLine
     if line.isEmpty then break
-    let response ← withCandidateStreams do
-      match Json.parse line with
-      | .error e => pure <| resultJsonLine .null { errors := #[e] } "invalid-request"
+    let (response, freeing) ← withCandidateStreams do
+      match parseJson line with
+      | .error e => pure (resultJsonLine .null { errors := #[e] } "invalid-request", false)
       | .ok json =>
         match decodeOperation json with
-        | .error e => pure <| resultJsonLine .null { errors := #[e] } "invalid-request"
+        | .error e => pure (resultJsonLine .null { errors := #[e] } "invalid-request", false)
         | .ok (op, deadlineMs?) =>
           Engine.cancelReset
-          Engine.setDeadlineMs (deadlineMs?.getD cfg.deadlineMs)
+          -- `--deadline-ms` is each check's budget. A `prepare` builds what later checks use, which is not
+          -- charged to them, so it takes only a deadline it names itself.
+          Engine.setDeadlineMs (if op matches .prepare .. then deadlineMs?.getD 0 else deadlineMs?.getD cfg.deadlineMs)
           let response ← execute base cfg store op
+          -- The kernel keeps what it built only for a check that a stop reached: the deadline, the supervisor's
+          -- signal, or a cancellation token, such as one that the candidate's code passes to the kernel itself (B410c).
+          let freeing ← Engine.kernelStatesKept
           Engine.setDeadlineMs 0
-          pure response
-    writeLine output response
+          pure (response, freeing)
+    -- After such a check the worker says it frees what the kernel kept, and reports when it is done: the supervisor
+    -- sends the next request only then, so that the free, which takes seconds after a long reduction, does not count
+    -- against that request's `--timeout-ms` (B410).
+    let wireResponse :=
+      if freeing && response.endsWith "}" then
+        String.Pos.Raw.extract response 0 ⟨response.utf8ByteSize - 1⟩ ++ ",\"freeing\":true}"
+      else response
+    writeLine output wireResponse
+    Engine.freeDeferredKernelStates
+    if freeing then writeLine output "{\"event\":\"freed\"}"
+    Engine.restoreKeptState
   if cfg.blocksDir.isNone then ParallelBlocks.removeOwnFiles
   return 0
 
 private structure Worker where
   child : IO.Process.Child { stdin := .piped, stdout := .piped, stderr := .inherit }
-  outFd : UInt32
   stopped : IO.Ref Bool
 
 private def stop (worker : Worker) : IO Unit := do
@@ -386,15 +423,21 @@ private def stop (worker : Worker) : IO Unit := do
   try worker.child.kill catch _ => pure ()
   discard <| worker.child.wait
 
-/-- Reads the worker's next reply line using POSIX `poll(2)`, returning `none` if `timeoutMs`
-elapses before data or EOF arrives. Avoids background reader/timer threads and per-request
-`Promise`/`waitAny` allocations. -/
+/-- Reads the worker's next reply line using `pollHandle` (checks `FILE*` read-ahead buffer first,
+then POSIX `poll(2)`), returning `none` if `timeoutMs` elapses before data or EOF arrives. Avoids
+background reader/timer threads and per-request `Promise`/`waitAny` allocations. -/
 private def readLineUntil (worker : Worker) (timeoutMs : Nat) : IO (Option String) := do
   let ms : UInt32 := if timeoutMs ≥ 0xFFFFFFFE then 0xFFFFFFFE else timeoutMs.toUInt32
-  let ready ← pollFd worker.outFd ms
+  let ready ← pollHandle worker.child.stdout ms
   if ready == 0 then return none
   let line ← try worker.child.stdout.getLine catch _ => pure ""
   return some line
+
+/-- Whether the worker has already stopped or closed its stdout pipe (e.g. killed between requests, B420). -/
+private def workerExited (worker : Worker) : IO Bool := do
+  if ← worker.stopped.get then return true
+  try return (← pollHandle worker.child.stdout 0) != 0
+  catch _ => return true
 
 /-- Waits for the worker's next raw reply line. Past `timeoutMs` the worker is asked to stop its
 check (`Engine.signalCancel`): it answers with status `canceled` at its next interruption point and
@@ -421,8 +464,8 @@ private def start (cfg : Config) (args : List String) (forwarded : Array String)
     cmd := (← IO.appPath).toString
     args := #["-j1"] ++ forwarded ++ #["--turbo", "--worker", "--owner", toString (← Engine.ownerPipe)] ++ args.toArray
     stdin := .piped, stdout := .piped, stderr := .inherit, setsid := true }
-  let outFd ← handleFd child.stdout
-  let worker : Worker := { child, outFd, stopped := ← IO.mkRef false }
+  discard <| handleFd child.stdout
+  let worker : Worker := { child, stopped := ← IO.mkRef false }
   match ← awaitReplyLine worker cfg.startupTimeoutMs 0 with
   | .ok line =>
     match Json.parse line with
@@ -447,68 +490,140 @@ private def withPid (json : Json) (pid : UInt32) : Json :=
   json.setObjVal! "worker_pid" (toJson pid.toNat)
 
 /-- Splices `"worker_pid"` into the worker's canonical `{"id":...,"ok":true|false,...}` line in O(|id|)
-without re-parsing or re-serializing; falls back to full `Json.parse` for any non-canonical reply. -/
-private def injectPidFast (line : String) (id : Json) (pid : UInt32) : Option String :=
+without re-parsing or re-serializing, also stripping the worker-private `"freeing":true` marker if
+present; falls back to full `Json.parse` for any non-canonical reply. -/
+private def injectPidFast (line : String) (id : Json) (pid : UInt32) : Option (String × Bool) :=
   let t := line.trimAscii.toString
   if t.endsWith "}" then
     let pfx := "{\"id\":" ++ id.compress ++ ",\"ok\":"
     if t.startsWith (pfx ++ "true,") || t.startsWith (pfx ++ "false,") then
-      let body := String.Pos.Raw.extract t 0 ⟨t.utf8ByteSize - 1⟩
-      some (body ++ ",\"worker_pid\":" ++ toString pid.toNat ++ "}")
+      let freeingSuffix := ",\"freeing\":true}"
+      let (body, freeing) :=
+        if t.endsWith freeingSuffix then
+          (String.Pos.Raw.extract t 0 ⟨t.utf8ByteSize - freeingSuffix.utf8ByteSize⟩, true)
+        else
+          (String.Pos.Raw.extract t 0 ⟨t.utf8ByteSize - 1⟩, false)
+      some (body ++ ",\"worker_pid\":" ++ toString pid.toNat ++ "}", freeing)
     else none
   else none
 
-private def dispatch (worker : Worker) (line : String) (req : Json) (timeoutMs graceMs : Nat) : IO (String × Bool) := do
-  let id := (req.getObjVal? "id").toOption.getD .null
-  match decodeOperation req with
-  | .error e => return (resultJsonLine id { errors := #[e] } "invalid-request", false)
-  | .ok _ =>
-    send worker line
-    match ← awaitReplyLine worker timeoutMs graceMs with
-    | .ok rawLine =>
-      if let some fast := injectPidFast rawLine id worker.child.pid then
-        return (fast, false)
-      match Json.parse rawLine with
-      | .ok json =>
-        if (json.getObjVal? "id").toOption == some id && (json.getObjValAs? Bool "ok").isOk then
-          return ((withPid json worker.child.pid).compress, false)
-        return (resultJsonLine id { errors := #["invalid worker response"] } "worker-protocol-error"
-          (",\"worker_pid\":" ++ toString worker.child.pid.toNat), true)
-      | .error _ =>
-        return (resultJsonLine id { errors := #["worker-protocol-error"] } "worker-protocol-error"
-          (",\"worker_pid\":" ++ toString worker.child.pid.toNat), true)
-    | .error e =>
-      return (resultJsonLine id { errors := #[e] } e
-        (",\"worker_pid\":" ++ toString worker.child.pid.toNat), true)
+/-- Sends a request that `decodeOperation` accepted, whose id is `id`. Returns the reply line for the client,
+whether the worker must be replaced, and whether the worker is freeing what the kernel kept for a stopped check
+(`awaitFreed`), which its reply says in a field of the worker protocol, removed here. -/
+private def dispatch (worker : Worker) (line : String) (id : Json) (timeoutMs graceMs : Nat) :
+    IO (String × Bool × Bool) := do
+  let start ← IO.monoMsNow
+  -- Writing to a worker that exited after `serve` looked fails, the runtime ignoring SIGPIPE, and the error ended the
+  -- resident checker (B420): the request is answered as one whose worker exits during its check, with
+  -- `checked: false` and no `worker_pid`, as one for which no worker starts (`serve`): the worker had ended, and
+  -- never read it.
+  try send worker line
+  catch _ =>
+    return (resultJsonLine id { errors := #["worker-exited"] } "worker-exited" ",\"checked\":false", true, false)
+  match ← awaitReplyLine worker timeoutMs graceMs with
+  | .ok rawLine =>
+    if let some (fast, frees) := injectPidFast rawLine id worker.child.pid then
+      return (fast, false, frees)
+    match Json.parse rawLine with
+    | .ok json =>
+      if (json.getObjVal? "id").toOption == some id && (json.getObjValAs? Bool "ok").isOk then
+        match json with
+        | .obj fields =>
+          if (json.getObjValAs? Bool "freeing").toOption == some true then
+            return ((withPid (.obj (fields.erase "freeing")) worker.child.pid).compress, false, true)
+        | _ => pure ()
+        return ((withPid json worker.child.pid).compress, false, false)
+      return (resultJsonLine id { errors := #["invalid worker response"] } "worker-protocol-error"
+        (",\"worker_pid\":" ++ toString worker.child.pid.toNat), true, false)
+    | .error _ =>
+      return (resultJsonLine id { errors := #["worker-protocol-error"] } "worker-protocol-error"
+        (",\"worker_pid\":" ++ toString worker.child.pid.toNat), true, false)
+  | .error e =>
+    -- A check whose worker was ended at its timeout is undecided, as one that its deadline stopped is: `timeout`
+    -- says so, where it said `false`, as for a refusal. The answer says how long the request took, where it said 0
+    -- (found by an audit of the docs).
+    let elapsedMs := (← IO.monoMsNow) - start
+    return (resultJsonLine id { errors := #[e], timedOut := e == "timeout", elapsedMs } e
+      (",\"worker_pid\":" ++ toString worker.child.pid.toNat), true, false)
+
+/-- After a reply that said the worker frees what the kernel kept for a stopped check: whether the worker reported the
+free done within `boundMs`. The free takes about two thirds as long as the check took to fill what it frees, and the
+check ran for at most `--timeout-ms` and `--cancel-grace-ms`, which is the bound the caller gives. -/
+private def awaitFreed (worker : Worker) (boundMs : Nat) : IO Bool := do
+  match ← readLineUntil worker boundMs with
+  | some line =>
+    match Json.parse line with
+    | .ok json => return (json.getObjValAs? String "event").toOption == some "freed"
+    | .error _ => return false
+  | none => return false
 
 private def serve (cfg : Config) (args : List String) (forwarded : Array String) : IO UInt32 := do
   let current ← IO.mkRef (← start cfg args forwarded)
   let output ← IO.getStdout
   let input ← IO.getStdin
+  -- Puts a new worker in place of the current one. One that did not start, as when it exits while it loads its
+  -- imports, ended the resident checker with status 2, and the request in hand got no answer (B899). Now the error is
+  -- returned, and the current worker, stopped, stays in place until a later request starts another.
+  let replace : IO (Option String) := do
+    stop (← current.get)
+    try
+      current.set (← start cfg args forwarded)
+      return none
+    catch e => return some (toString e)
   try
     writeJson output <| withPid (Json.mkObj [("event", toJson "ready"), ("protocol", toJson (1 : Nat)),
       ("imports", toJson cfg.imports)]) (← current.get).child.pid
+    -- Whether the worker is freeing what the kernel kept for a stopped check, as its last reply said.
+    let freeing ← IO.mkRef false
     repeat
       let line ← input.getLine
       if line.isEmpty then break
       if line.trimAscii.isEmpty then continue
-      match Json.parse line with
+      match parseJson line with
       | .error e => writeLine output <| resultJsonLine .null { errors := #[e] } "invalid-request"
       | .ok req =>
-        let worker ← current.get
-        let (reply, restart) ← dispatch worker line req cfg.timeoutMs cfg.cancelGraceMs
-        writeLine output reply
-        if restart then
-          stop worker
-          current.set (← start cfg args forwarded)
+        let id := (req.getObjVal? "id").toOption.getD .null
+        match decodeOperation req with
+        | .error e => writeLine output <| resultJsonLine id { errors := #[e] } "invalid-request"
+        | .ok _ =>
+          -- The next request is sent, and its `--timeout-ms` begins, once the worker has freed what the kernel kept
+          -- for a stopped check (B410); a worker that does not report it in time is replaced. The report is awaited
+          -- only once there is a request to send, so that neither a client that closes stdin (B410b) nor a request
+          -- refused here (B416) waits for the free; waiting takes the worker's next line, the one after its reply.
+          let mut failed : Option String := none
+          if ← freeing.swap false then
+            unless ← awaitFreed (← current.get) (cfg.timeoutMs + cfg.cancelGraceMs) do
+              failed ← replace
+          -- A worker that exited between requests, killed by the system for instance, is replaced before the request
+          -- is sent: writing to it ended the resident checker (B420). So is a stopped one, which a worker that did not
+          -- start in its place left.
+          let worker ← current.get
+          if failed.isNone && (← workerExited worker) then
+            failed ← replace
+          if let some e := failed then
+            -- No worker took the request: it is answered as one whose worker exits during its check, with
+            -- `checked: false`, as a pool answers a request that no worker took: the answer says nothing of the
+            -- request, which can be sent again, where a worker that exits during a check may have been ended by it.
+            writeLine output <| resultJsonLine id { errors := #[e] } "worker-exited" ",\"checked\":false"
+          else
+            let worker ← current.get
+            let (reply, restart, frees) ← dispatch worker line id cfg.timeoutMs cfg.cancelGraceMs
+            writeLine output reply
+            if restart then
+              -- A worker that does not start here is started again for the next request.
+              discard replace
+            else
+              freeing.set frees
     return 0
   finally stop (← current.get)
 
 /-- `serve`, with one directory for the block helpers of its workers when there are helpers. A worker is
-stopped by a signal and cleans nothing up, so the directory is the supervisor's to remove. -/
+stopped by a signal and cleans nothing up, so the directory is the supervisor's to remove: when its input ends, and
+when SIGTERM, SIGINT or SIGHUP ends the supervisor itself, which left it behind (B602). -/
 private def supervise (cfg : Config) (args : List String) (forwarded : Array String) : IO UInt32 := do
   if cfg.blockHelpers == 0 then return ← serve cfg args forwarded
   let dir ← IO.FS.createTempDir
+  Engine.ownScratchDir dir.toString
   try serve cfg (args ++ ["--blocks-dir", dir.toString]) forwarded
   finally try IO.FS.removeDirAll dir catch _ => pure ()
 
@@ -517,7 +632,13 @@ private def supervise (cfg : Config) (args : List String) (forwarded : Array Str
 def main (args : List String) (opts : Options) (forwarded : Array String) : IO UInt32 := do
   -- The `leaner` command runs no checked code itself, and hands the terminal to what it starts.
   if args.head? == some "leaner" then return ← Leaner.main args.tail
+  -- Checked text does not know the options Leaner adds, as Lean does not (`addedOptionsKnown`). The command line's
+  -- were read before.
+  unless addedOptionsKnown do forgetOptionDecls addedOptions
   Engine.keepStreams
+  -- Every mode checks many requests in one process: the search tactics' import trees must serve each of them as a
+  -- tree of its own would.
+  Lean.Meta.LazyDiscrTree.setSharedImportTrees true
   if args == ["--help"] then
     IO.println (help ++ "\nUse --mode pool|tactic|kernel|replay|encode|dag for the migrated engine; `help` lists its flags.")
     return 0

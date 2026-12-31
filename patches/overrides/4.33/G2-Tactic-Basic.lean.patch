@@ -1,5 +1,4 @@
 diff --git a/src/Lean/Elab/Tactic/Basic.lean b/src/Lean/Elab/Tactic/Basic.lean
-index 3b69aa6..4757564 100644
 --- a/src/Lean/Elab/Tactic/Basic.lean
 +++ b/src/Lean/Elab/Tactic/Basic.lean
 @@ -2,6 +2,7 @@
@@ -10,11 +9,12 @@ index 3b69aa6..4757564 100644
  -/
  module
  
-@@ -167,12 +168,17 @@ def mkTacticInfo (mctxBefore : MetavarContext) (goalsBefore : List MVarId) (stx
+@@ -167,12 +168,26 @@
    }
  
  def mkInitialTacticInfo (stx : Syntax) : TacticM (TacticM Info) := do
 +  unless (← getInfoState).enabled do
++    pruneSolvedGoals
 +    return pure default
    let mctxBefore  ← getMCtx
    let goalsBefore ← getUnsolvedGoals
@@ -24,12 +24,20 @@ index 3b69aa6..4757564 100644
 -  withInfoContext x (← mkInitialTacticInfo stx)
 +  if (← getInfoState).enabled then
 +    withInfoContext x (← mkInitialTacticInfo stx)
++  else if ← Turbo.infoTreesLeftOut then
++    -- Leaner: where the checker leaves out the info trees that `lean` has (`Turbo.infoTreesLeftOut`), the tactic drops the
++    -- goals that it solved when it ends, also by an exception, as `mkInfo` drops them where `lean` records its info: code
++    -- that reads the goals after it, as a tactic of the text's own may, finds those that `lean` leaves (B939). Elsewhere,
++    -- as in Leaner's `lean`, it keeps them where the trees are off, as stock's does (B951).
++    pruneSolvedGoals
++    try x finally pruneSolvedGoals
 +  else
++    pruneSolvedGoals
 +    x
  
  /-!
  Important: we must define `evalTactic` before we define
-@@ -188,6 +194,10 @@ structure EvalTacticFailure where
+@@ -188,6 +203,22 @@
    exception : Exception
    state : SavedState
  
@@ -37,10 +45,22 @@ index 3b69aa6..4757564 100644
 +@[inline] private def fallbackIf (more : Bool) (x : TacticM Unit) : TacticM Unit :=
 +  if more then Turbo.asAttempt x else x
 +
++/-- Whether `evalFn`, the elaborator of `stx`, may set the message log itself, rather than restore a saved state, and
++so drop an error logged while it runs, which `lean` would then accept: one that the text under check declared, which
++no one has read, and Mathlib's `says`, which drops the messages of the tactic whose suggestion it reads
++(`withResetServerInfo`). In stop mode it runs as an attempt (B915). An elaborator declared in this module is
++`isBuiltin` too (`KeyedDeclsAttribute`), as are Lean's own, whose declarations an environment that imports only `Init`
++lacks: one the text declared is in the environment and in no imported module. -/
++private def mayDropMessages (evalFn : KeyedDeclsAttribute.AttributeEntry Tactic) (stx : Syntax) : TacticM Bool := do
++  if !(← Turbo.stopMode) then return false
++  if stx.isOfKind `Mathlib.Tactic.Says.says then return true
++  let env ← getEnv
++  return env.contains evalFn.declName && (env.getModuleIdxFor? evalFn.declName).isNone
++
  partial def evalTactic (stx : Syntax) : TacticM Unit := do
    checkSystem "tactic execution"
    profileitM Exception "tactic execution" (decl := stx.getKind) (← getOptions) <|
-@@ -201,14 +211,25 @@ partial def evalTactic (stx : Syntax) : TacticM Unit := do
+@@ -201,14 +232,25 @@
          -- exactly one info tree, which is necessary for using `getInfoTreeWithContext`.
          Term.withoutTacticIncrementality true <| withTacticInfoContext stx do
            stx.getArgs.forM evalTactic
@@ -74,7 +94,7 @@ index 3b69aa6..4757564 100644
      | .missing => pure ()
      | _ => throwError m!"Unexpected tactic{indentD stx}"
  where
-@@ -249,7 +270,7 @@ where
+@@ -249,13 +291,16 @@
        | [] => eval s evalFns failures
        | m :: ms =>
          try
@@ -83,7 +103,16 @@ index 3b69aa6..4757564 100644
              withTacticInfoContext stx do
                let stx' ← adaptMacro m.value stx
                recordExtraModUseFromDecl (isMeta := true) m.declName
-@@ -282,7 +303,7 @@ where
+               -- Support incrementality; see also Note [Incremental Macros]
+               if evalFns.isEmpty && ms.isEmpty then  -- Only try incrementality in one branch
+                 if let some snap := (← readThe Term.Context).tacSnap? then
++                  -- Leaner: storing the unfolding is not counted as heartbeats, as `lean` makes no
++                  -- snapshots (`internal.cmdlineSnapshots`) and evaluates `stx'` right away (B283).
++                  let start ← IO.getNumHeartbeats
+                   let nextMacroScope := (← getThe Core.State).nextMacroScope
+                   let traceState ← getTraceState
+                   let old? := do
+@@ -282,7 +327,7 @@
                        inner? := none
                        finished := .finished stx' {
                          diagnostics := .empty
@@ -92,16 +121,23 @@ index 3b69aa6..4757564 100644
                          moreSnaps := #[]
                        }
                      }
-@@ -301,13 +322,38 @@ where
+@@ -296,10 +341,37 @@
+                       -- (access to `raw`: as above)
+                       return ⟨old.transformed.raw.stx, (← old.next[0]?)⟩
+                   } }) do
++                    IO.setNumHeartbeats start
+                     evalTactic stx'
+                   return
                evalTactic stx'
          catch ex => handleEx m.declName s failures ex (expandEval s ms evalFns)
- 
++
 +    evalSingle (evalFn : KeyedDeclsAttribute.AttributeEntry Tactic) : TacticM Unit := do
 +      try
 +        Term.withoutTacticIncrementality (!(← isIncrementalElab evalFn.declName)) do
 +        withReader ({ · with elaborator := evalFn.declName }) do
 +        withTacticInfoContext stx do
-+          evalFn.value stx
++          -- An error logged while it runs stops the command once the tactic has ended, if it is still logged (B915).
++          if ← mayDropMessages evalFn stx then Turbo.asAttempt (evalFn.value stx) else evalFn.value stx
 +          if !evalFn.isBuiltin then
 +            recordExtraModUseFromDecl (isMeta := true) evalFn.declName
 +      catch ex =>
@@ -120,10 +156,10 @@ index 3b69aa6..4757564 100644
 +            throw ex
 +          else
 +            throw ex
-+
+ 
      eval (s : SavedState) (evalFns : List _) (failures : Array EvalTacticFailure) : TacticM Unit := do
        match evalFns with
-       | []              => throwExs failures
+@@ -307,10 +379,11 @@
        | evalFn::evalFns => do
          try
            -- prevent unsupported tactics from accidentally accessing `Term.Context.tacSnap?`
@@ -131,8 +167,13 @@ index 3b69aa6..4757564 100644
 +          fallbackIf (!evalFns.isEmpty) <| Term.withoutTacticIncrementality (!(← isIncrementalElab evalFn.declName)) do
            withReader ({ · with elaborator := evalFn.declName }) do
            withTacticInfoContext stx do
-             evalFn.value stx
-@@ -356,6 +402,7 @@ def closeUsingOrAdmit (tac : TacticM Unit) : TacticM Unit := do
+-            evalFn.value stx
++            -- An error logged while it runs stops the command once the tactic has ended, if it is still logged.
++            if ← mayDropMessages evalFn stx then Turbo.asAttempt (evalFn.value stx) else evalFn.value stx
+             if !evalFn.isBuiltin then
+               recordExtraModUseFromDecl (isMeta := true) evalFn.declName
+         catch ex => handleEx evalFn.declName s failures ex (eval s evalFns)
+@@ -356,6 +429,7 @@
      fun ex => do
        if (← read).recover then
          logException ex
@@ -140,7 +181,7 @@ index 3b69aa6..4757564 100644
          admitGoal mvarId
          setGoals mvarIds
        else
-@@ -398,7 +445,7 @@ def withRecover (recover : Bool) (x : TacticM α) : TacticM α :=
+@@ -398,7 +472,7 @@
  def withSuppressedMessages (action : TacticM α) : TacticM α := do
    let initialLog ← Core.getMessageLog
    try
@@ -149,7 +190,7 @@ index 3b69aa6..4757564 100644
    finally
      Core.setMessageLog initialLog
  
-@@ -408,7 +455,7 @@ def withSuppressedMessages (action : TacticM α) : TacticM α := do
+@@ -408,7 +482,7 @@
  def withCapturedMessages (action : TacticM α) : TacticM (α × List Message) := do
    let initialLog ← Core.getMessageLog
    let initialMsgCount := initialLog.toList.length
@@ -158,15 +199,15 @@ index 3b69aa6..4757564 100644
    let newMsgs := (← Core.getMessageLog).toList.drop initialMsgCount
    Core.setMessageLog initialLog
    return (result, newMsgs)
-@@ -448,8 +495,9 @@ instance : Alternative TacticM where
-   We use this method to save the tactic state at punctuation such as `;`
+@@ -449,7 +523,10 @@
  -/
  def saveTacticInfoForToken (stx : Syntax) : TacticM Unit := do
--  unless stx.getPos?.isNone do
+   unless stx.getPos?.isNone do
 -    withTacticInfoContext stx (pure ())
-+  if (← getInfoState).enabled then
-+    unless stx.getPos?.isNone do
++    if (← getInfoState).enabled then
 +      withTacticInfoContext stx (pure ())
++    else
++      pruneSolvedGoals
  
  /-- Elaborate `x` with `stx` on the macro stack -/
  @[inline]

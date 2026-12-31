@@ -1,5 +1,4 @@
 diff --git a/src/Lean/Meta/DiscrTree/Main.lean b/src/Lean/Meta/DiscrTree/Main.lean
-index bdfbcdf..8dcc283 100644
 --- a/src/Lean/Meta/DiscrTree/Main.lean
 +++ b/src/Lean/Meta/DiscrTree/Main.lean
 @@ -2,12 +2,15 @@
@@ -18,7 +17,7 @@ index bdfbcdf..8dcc283 100644
  public section
  namespace Lean.Meta.DiscrTree
  /-!
-@@ -139,30 +142,20 @@ private partial def isNumeral (e : Expr) : Bool :=
+@@ -139,31 +142,21 @@
        else if fName == ``Nat.zero && e.getAppNumArgs == 0 then true
        else false
  
@@ -55,19 +54,27 @@ index bdfbcdf..8dcc283 100644
 +    | none   => none
 +  | .app (.app (.app (.const ``OfNat.ofNat _) _) n) _ => toNatLitAux? n
 +  | _ => none
-+
+ 
 +private def toNatLit? (e : Expr) : Option Literal :=
 +  match toNatLitAux? e with
 +  | some n => some (.natVal n)
 +  | none   => none
- 
++
  private def isNatType (e : Expr) : MetaM Bool :=
    return (← whnf e).isConstOf ``Nat
-@@ -347,146 +340,310 @@ def insertIfSpecific [BEq α] (d : DiscrTree α) (e : Expr) (v : α) (noIndexAtA
+ 
+@@ -347,146 +340,312 @@
    else
      return d.insertKeyValue keys v
  
 -private def getKeyArgs (e : Expr) (isMatch root : Bool) : MetaM (Key × Array Expr) := do
+-  let e ← reduceDT e root
+-  unless root do
+-    -- See pushArgs
+-    if let some v := toNatLit? e then
+-      return (.lit v, #[])
+-  match e.getAppFn with
+-  | .lit v         => return (.lit v, #[])
 +private unsafe def sameEnvUnsafe (a b : @& Environment) : Bool := ptrEq a b
 +
 +@[implemented_by sameEnvUnsafe]
@@ -91,11 +98,14 @@ index bdfbcdf..8dcc283 100644
 +  isExporting : Bool := false
 +  redState    : SMap Name ReducibilityStatus := {}
 +  auxRecState : NameSet := {}
-+  table       : Array (Name × UInt8) := #[]
++  count       : Nat := 0
++  table       : PersistentHashMap Name UInt8 := {}
 +
 +private instance : Inhabited RigidConstCache := ⟨{}⟩
 +
 +private builtin_initialize rigidConstCacheRef : IO.Ref RigidConstCache ← IO.mkRef {}
++
++builtin_initialize Turbo.beforeRegionsFreed do rigidConstCacheRef.set {}
 +
 +private def rigidConstCacheSize : Nat := 4096
 +
@@ -112,19 +122,17 @@ index bdfbcdf..8dcc283 100644
 +  let envHeader := env.header
 +  let envExp := env.isExporting
 +  let redState := reducibilityExtraExt.getState env
-+  let auxState := auxRecExt.getState env
-+  let idx := ((hash c) &&& (UInt64.ofNat (rigidConstCacheSize - 1))).toNat
++  let auxState := auxRecExt.getState (asyncMode := .local) env
 +  let cache ← rigidConstCacheRef.get
 +  let sameHeader := match cache.header? with
 +    | some h =>
 +      sameObjDT h envHeader && cache.isExporting == envExp &&
-+      sameObjDT cache.redState redState && sameObjDT cache.auxRecState auxState &&
-+      cache.table.size == rigidConstCacheSize
++      sameObjDT cache.redState redState && sameObjDT cache.auxRecState auxState
 +    | none => false
 +  if sameHeader then
-+    let entry := cache.table[idx]!
-+    if entry.2 != 0 && entry.1 == c then
-+      return entry.2 == 1
++    if let some tag := cache.table.find? c then
++      return tag == 1
++  let hb ← IO.getNumHeartbeats
 +  let rigid := match env.find? c with
 +    | some (.inductInfo _) | some (.ctorInfo _) | some (.thmInfo _)
 +    | some (.opaqueInfo _) | some (.axiomInfo _) =>
@@ -140,11 +148,12 @@ index bdfbcdf..8dcc283 100644
 +        | some h =>
 +          sameObjDT h envHeader && cur.isExporting == envExp &&
 +          sameObjDT cur.redState redState && sameObjDT cur.auxRecState auxState &&
-+          cur.table.size == rigidConstCacheSize
++          cur.count < rigidConstCacheSize
 +        | none => false
-+      let table := if same then cur.table else Array.replicate rigidConstCacheSize (Name.anonymous, (0 : UInt8))
++      let (count, table) := if same then (cur.count + 1, cur.table) else (1, {})
 +      { header? := some envHeader, isExporting := envExp, redState, auxRecState := auxState,
-+        table := table.set! idx (c, tag) }
++        count, table := table.insert c tag }
++    IO.setNumHeartbeats hb
 +  return rigid
 +
 +private def isNonUnfoldingFVar (fvarId : FVarId) : MetaM Bool := do
@@ -174,13 +183,8 @@ index bdfbcdf..8dcc283 100644
 +    | _ => todo
 +
 +private def getKeyExprSlow (e : Expr) (isMatch root : Bool) : MetaM (Key × Expr) := do
-   let e ← reduceDT e root
--  unless root do
--    -- See pushArgs
--    if let some v := toNatLit? e then
--      return (.lit v, #[])
-   match e.getAppFn with
--  | .lit v         => return (.lit v, #[])
++  let e ← reduceDT e root
++  match e.getAppFn with
 +  | .lit v         => return (.lit v, e)
    | .const c _     =>
 +    if !root && (c == ``Nat.succ || c == ``OfNat.ofNat || c == ``Nat.zero) then
@@ -254,21 +258,14 @@ index bdfbcdf..8dcc283 100644
 -    return (.proj s i nargs, #[a] ++ e.getAppRevArgs)
 -  | .forallE _ d _ _ => return (.arrow, #[d])
 -  | _ => return (.other, #[])
--
--private abbrev getMatchKeyArgs (e : Expr) (root : Bool) : MetaM (Key × Array Expr) :=
--  getKeyArgs e (isMatch := true) (root := root)
--
--private abbrev getUnifyKeyArgs (e : Expr) (root : Bool) : MetaM (Key × Array Expr) :=
--  getKeyArgs e (isMatch := false) (root := root)
--
--private def getStarResult (d : DiscrTree α) : Array α :=
--  let result : Array α := .mkEmpty initCapacity
 +        return (.star, e)
 +  | .proj s i _ .. =>
 +    return (.proj s i e.getAppNumArgs, e)
 +  | .forallE .. => return (.arrow, e)
 +  | _ => return (.other, e)
-+
+ 
+-private abbrev getMatchKeyArgs (e : Expr) (root : Bool) : MetaM (Key × Array Expr) :=
+-  getKeyArgs e (isMatch := true) (root := root)
 +private def getKeyExpr (e : Expr) (isMatch root : Bool) : MetaM (Key × Expr) := do
 +  match e with
 +  | .lit v => return (.lit v, e)
@@ -299,20 +296,28 @@ index bdfbcdf..8dcc283 100644
 +      getKeyExprSlow e isMatch root
 +    | _ => getKeyExprSlow e isMatch root
 +  | _ => getKeyExprSlow e isMatch root
-+
+ 
+-private abbrev getUnifyKeyArgs (e : Expr) (root : Bool) : MetaM (Key × Array Expr) :=
+-  getKeyArgs e (isMatch := false) (root := root)
 +private abbrev getMatchKeyExpr (e : Expr) (root : Bool) : MetaM (Key × Expr) :=
 +  getKeyExpr e (isMatch := true) (root := root)
-+
-+private abbrev getUnifyKeyExpr (e : Expr) (root : Bool) : MetaM (Key × Expr) :=
-+  getKeyExpr e (isMatch := false) (root := root)
-+
-+private def getStarResult (d : @& DiscrTree α) : Array α :=
-   match d.root.find? .star with
+ 
+-private def getStarResult (d : DiscrTree α) : Array α :=
+-  let result : Array α := .mkEmpty initCapacity
+-  match d.root.find? .star with
 -  | none                  => result
 -  | some (.node vs _) => result ++ vs
++private abbrev getUnifyKeyExpr (e : Expr) (root : Bool) : MetaM (Key × Expr) :=
++  getKeyExpr e (isMatch := false) (root := root)
+ 
+-private abbrev findKey (cs : Array (Key × Trie α)) (k : Key) : Option (Key × Trie α) :=
+-  cs.binSearch (k, default) (fun a b => a.1 < b.1)
++private def getStarResult (d : @& DiscrTree α) : Array α :=
++  match d.root.find? .star with
 +  | none              => #[]
 +  | some (.node vs _) => vs
-+
+ 
+-private partial def getMatchLoop (todo : Array Expr) (c : Trie α) (result : Array α) : MetaM (Array α) := do
 +private def cmpLiteral : Literal → Literal → Ordering
 +  | .natVal v₁, .natVal v₂ => compare v₁ v₂
 +  | .strVal v₁, .strVal v₂ => compare v₁ v₂
@@ -351,9 +356,7 @@ index bdfbcdf..8dcc283 100644
 +    | .eq => some p.2
 +  else
 +    none
- 
--private abbrev findKey (cs : Array (Key × Trie α)) (k : Key) : Option (Key × Trie α) :=
--  cs.binSearch (k, default) (fun a b => a.1 < b.1)
++
 +private def findKey (cs : Array (Key × Trie α)) (k : Key) : Option (Trie α) :=
 +  if cs.size <= 4 then
 +    loopLinear 0
@@ -370,8 +373,7 @@ index bdfbcdf..8dcc283 100644
 +    else
 +      none
 +  termination_by cs.size - i
- 
--private partial def getMatchLoop (todo : Array Expr) (c : Trie α) (result : Array α) : MetaM (Array α) := do
++
 +private partial def getMatchLoop (canSkipStar : Bool) (todo : Array Expr) (c : Trie α) (result : Array α) : MetaM (Array α) := do
    match c with
    | .node vs cs =>
@@ -403,13 +405,6 @@ index bdfbcdf..8dcc283 100644
 -      match k with
 -      | .star  => return result
 -      | _      => visitNonStar k args result
--
--private def getMatchRoot (d : DiscrTree α) (k : Key) (args : Array Expr) (result : Array α) : MetaM (Array α) :=
--  match d.root.find? k with
--  | none   => return result
--  | some c => getMatchLoop args c result
--
--private def getMatchCore (d : DiscrTree α) (e : Expr) : MetaM (Key × Array α) :=
 +      if canSkipStar && cs.size == 1 && first.1 == .star then
 +        getMatchLoop canSkipStar todo.pop first.2 result
 +      else
@@ -434,7 +429,13 @@ index bdfbcdf..8dcc283 100644
 +            else
 +              pure result
 +          getMatchLoop canSkipStar (pushKeyArgs k e' todo) child result
-+
+ 
+-private def getMatchRoot (d : DiscrTree α) (k : Key) (args : Array Expr) (result : Array α) : MetaM (Array α) :=
+-  match d.root.find? k with
+-  | none   => return result
+-  | some c => getMatchLoop args c result
+-
+-private def getMatchCore (d : DiscrTree α) (e : Expr) : MetaM (Key × Array α) :=
 +private def getMatchCore (d : @& DiscrTree α) (e : Expr) : MetaM (Key × Array α) :=
    withReducible do
      let result := getStarResult d
@@ -469,7 +470,7 @@ index bdfbcdf..8dcc283 100644
    let (k, result) ← getMatchCore d e
    let result := result.map (·, 0)
    if !e.isApp then
-@@ -519,6 +676,27 @@ where
+@@ -519,6 +678,27 @@
  Return the root symbol for `e`, and the number of arguments after `reduceDT`.
  -/
  def getMatchKeyRootFor (e : Expr) : MetaM (Key × Nat) := do
@@ -497,7 +498,7 @@ index bdfbcdf..8dcc283 100644
    let e ← reduceDT e (root := true)
    let numArgs := e.getAppNumArgs
    let key := match e.getAppFn with
-@@ -537,7 +715,7 @@ def getMatchKeyRootFor (e : Expr) : MetaM (Key × Nat) := do
+@@ -537,7 +717,7 @@
  /--
  Get all results under key `k`.
  -/
@@ -506,7 +507,7 @@ index bdfbcdf..8dcc283 100644
    match d.root.find? k with
    | none      => result
    | some trie => go trie result
-@@ -557,6 +735,8 @@ We use this method to simulate Lean 3's indexing.
+@@ -557,6 +737,8 @@
  The natural number in the result is the number of arguments in `e` after `reduceDT`.
  -/
  def getMatchLiberal (d : DiscrTree α) (e : Expr) : MetaM (Array α × Nat) := do
@@ -515,7 +516,7 @@ index bdfbcdf..8dcc283 100644
    withReducible do
      let result := getStarResult d
      let (k, numArgs) ← getMatchKeyRootFor e
-@@ -564,45 +744,100 @@ def getMatchLiberal (d : DiscrTree α) (e : Expr) : MetaM (Array α × Nat) := d
+@@ -564,45 +746,94 @@
      | .star  => return (result, numArgs)
      | _      => return (getAllValuesForKey d k result, numArgs)
  
@@ -558,14 +559,10 @@ index bdfbcdf..8dcc283 100644
        | none   => return result
 -      | some c => process 0 args c result
 +      | some c =>
-+        let noSideEffects := !(← isDiagnosticsEnabled) && !(← read).trackZetaDelta
-+        let alwaysSkipStar := noSideEffects && !isStuckEx
-+        let skipNoMVarStar := noSideEffects && isStuckEx && (!e'.hasFVar || !lctxHasLetWithExprMVar (← getLCtx))
 +        let args := pushKeyArgs k e' (.mkEmpty initCapacity)
-+        process alwaysSkipStar skipNoMVarStar 0 args c result
++        process 0 args c result
  where
--  process (skip : Nat) (todo : Array Expr) (c : Trie α) (result : Array α) : MetaM (Array α) := do
-+  process (alwaysSkipStar skipNoMVarStar : Bool) (skip : Nat) (todo : Array Expr) (c : Trie α) (result : Array α) : MetaM (Array α) := do
+   process (skip : Nat) (todo : Array Expr) (c : Trie α) (result : Array α) : MetaM (Array α) := do
      match skip, c with
      | skip+1, .node _  cs =>
 -      if cs.isEmpty then
@@ -577,7 +574,7 @@ index bdfbcdf..8dcc283 100644
 -        cs.foldlM (init := result) fun result ⟨k, c⟩ => process (skip + k.arity) todo c result
 +        let mut result := result
 +        for (k, child) in cs do
-+          result ← process alwaysSkipStar skipNoMVarStar (skip + k.arity) todo child result
++          result ← process (skip + k.arity) todo child result
 +        return result
      | 0, .node vs cs => do
        if todo.isEmpty then
@@ -588,54 +585,46 @@ index bdfbcdf..8dcc283 100644
        else if cs.isEmpty then
          return result
        else
--        let e     := todo.back!
--        let todo  := todo.pop
++        let first := cs[0]!
+         let e     := todo.back!
+         let todo  := todo.pop
 -        let (k, args) ← getUnifyKeyArgs e (root := false)
 -        let visitStar (result : Array α) : MetaM (Array α) :=
 -          let first := cs[0]!
 -          if first.1 == .star then
 -            process 0 todo first.2 result
--          else
--            return result
++        let (k, e') ← getUnifyKeyExpr e (root := false)
++        match k with
++        | .star  =>
++          if todo.isEmpty then
++            let mut result := result
++            for (ck, child) in cs do
++              result := collectSkipPure ck.arity child result
++            return result
+           else
++            let mut result := result
++            for (ck, child) in cs do
++              result ← process ck.arity todo child result
+             return result
 -        let visitNonStar (k : Key) (args : Array Expr) (result : Array α) : MetaM (Array α) :=
--          match findKey cs k with
++        | _      =>
+           match findKey cs k with
 -          | none   => return result
 -          | some c => process 0 (todo ++ args) c.2 result
 -        match k with
 -        | .star  => cs.foldlM (init := result) fun result ⟨k, c⟩ => process k.arity todo c result
 -        | _      => visitNonStar k args (← visitStar result)
-+        let first := cs[0]!
-+        if cs.size == 1 && first.1 == .star && (alwaysSkipStar || (skipNoMVarStar && !todo.back!.hasExprMVar)) then
-+          process alwaysSkipStar skipNoMVarStar 0 todo.pop first.2 result
-+        else
-+          let e     := todo.back!
-+          let todo  := todo.pop
-+          let (k, e') ← getUnifyKeyExpr e (root := false)
-+          match k with
-+          | .star  =>
-+            if todo.isEmpty then
-+              let mut result := result
-+              for (ck, child) in cs do
-+                result := collectSkipPure ck.arity child result
-+              return result
++          | none =>
++            if first.1 == .star then
++              process 0 todo first.2 result
 +            else
-+              let mut result := result
-+              for (ck, child) in cs do
-+                result ← process alwaysSkipStar skipNoMVarStar ck.arity todo child result
 +              return result
-+          | _      =>
-+            match findKey cs k with
-+            | none =>
++          | some child =>
++            let result ←
 +              if first.1 == .star then
-+                process alwaysSkipStar skipNoMVarStar 0 todo first.2 result
++                process 0 todo first.2 result
 +              else
-+                return result
-+            | some child =>
-+              let result ←
-+                if first.1 == .star then
-+                  process alwaysSkipStar skipNoMVarStar 0 todo first.2 result
-+                else
-+                  pure result
-+              process alwaysSkipStar skipNoMVarStar 0 (pushKeyArgs k e' todo) child result
++                pure result
++            process 0 (pushKeyArgs k e' todo) child result
  
  end Lean.Meta.DiscrTree

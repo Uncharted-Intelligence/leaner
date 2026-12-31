@@ -14,6 +14,7 @@ import Lean.Compiler.LCNF.ToExpr
 import Lean.Compiler.LCNF.Level
 import Lean.Compiler.LCNF.Closure
 import Lean.Meta.Transform
+import Lean.Compiler.ModPkgExt
 import Init.Omega
 namespace Lean.Compiler.LCNF
 namespace Specialize
@@ -26,7 +27,8 @@ public structure CacheEntry where
 /--
 Specialization cache. The imported entries are indexed on first lookup rather than at import time:
 indexing them eagerly was the largest single `finalizeImport` cost for `import Lean`, and only
-compilations that specialize ever consult the cache.
+compilations that specialize ever consult the cache. Making the index costs no heartbeats, as Lean
+makes it at import, before any command counts them (`indexImportedUncounted`).
 -/
 public structure Cache where
   /-- Index of all imported entries, built by the first lookup. -/
@@ -57,22 +59,51 @@ private def indexImported (es : Array (Array CacheEntry)) : Std.HashMap Expr Nam
   es.foldl (init := Std.HashMap.emptyWithCapacity size) fun m entries =>
     entries.foldl (init := m) fun m e => m.insert e.key e.declName
 
+private unsafe def indexImportedUncountedUnsafe (es : Array (Array CacheEntry)) : Std.HashMap Expr Name :=
+  unsafeBaseIO do
+    let start ← IO.getNumHeartbeats
+    -- The index is made as `IO.mkRef`'s argument, so before the count is set back.
+    let index ← (← IO.mkRef (indexImported es)).get
+    IO.setNumHeartbeats start
+    return index
+
+/-- `indexImported es`, without counting its allocations as heartbeats: Lean indexes the imported
+entries at import, before any command counts heartbeats, so the command whose lookup makes the index
+here is not charged for it either, and a command's count does not depend on whether a command before
+it looked up the cache. -/
+@[implemented_by indexImportedUncountedUnsafe]
+private def indexImportedUncounted (es : Array (Array CacheEntry)) : Std.HashMap Expr Name :=
+  indexImported es
+
 builtin_initialize specCacheExt : SimplePersistentEnvExtension CacheEntry Cache ←
   registerSimplePersistentEnvExtension {
     addEntryFn    := addEntry
-    addImportedFn := fun es => { imported := Thunk.mk fun _ => indexImported es, current := {} }
+    addImportedFn := fun es => { imported := Thunk.mk fun _ => indexImportedUncounted es, current := {} }
     exportEntriesFnEx? := some fun _ _ entries =>
       { exported := #[], server := #[], «private» := entries.toArray }
     asyncMode     := .sync
+    -- Leaner: an entry made elsewhere for this module is kept unless this module has one for its key; an imported
+    -- one does not count, as a module of a package reuses none (`findSpecCache?`).
     replay?       := some <| SimplePersistentEnvExtension.replayOfFilter
-      (!·.contains ·.key) addEntry
+      (!·.current.contains ·.key) addEntry
   }
 
 public def cacheSpec (key : Expr) (declName : Name) : CoreM Unit :=
   modifyEnv fun env => specCacheExt.addEntry env { key, declName }
 
-public def findSpecCache? (key : Expr) : CoreM (Option Name) :=
-  return specCacheExt.getState (← getEnv) |>.find? key
+/--
+The specialization for `key` that this module or one it imports already made. Leaner: a module of a package reuses only
+its own, as a module under the module system, which imports no entry of this cache. Reusing another would make the
+module's code call it by name, and the specializations that Lean's own modules make in Leaner are not all those that
+they make in stock Lean, which runs the code of the modules Leaner compiles for a package: Leaner changed some of the
+functions that make them (see `hideLeanerCalls`, `PhaseExt.lean`).
+-/
+public def findSpecCache? (key : Expr) : CoreM (Option Name) := do
+  let env ← getEnv
+  let cache := specCacheExt.getState env
+  if env.getModulePackage?.isSome then
+    return cache.current.find? key
+  return cache.find? key
 
 structure Context where
   /--

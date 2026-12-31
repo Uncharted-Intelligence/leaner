@@ -363,11 +363,14 @@ private structure RigidConstCache where
   isExporting : Bool := false
   redState    : SMap Name ReducibilityStatus := {}
   auxRecState : NameSet := {}
-  table       : Array (Name × UInt8) := #[]
+  count       : Nat := 0
+  table       : PersistentHashMap Name UInt8 := {}
 
 private instance : Inhabited RigidConstCache := ⟨{}⟩
 
 private builtin_initialize rigidConstCacheRef : IO.Ref RigidConstCache ← IO.mkRef {}
+
+builtin_initialize Turbo.beforeRegionsFreed do rigidConstCacheRef.set {}
 
 private def rigidConstCacheSize : Nat := 4096
 
@@ -385,19 +388,17 @@ def isRigidConstAtReducible (c : Name) : MetaM Bool := do
   let envHeader := env.header
   let envExp := env.isExporting
   let redState := reducibilityExtraExt.getState env
-  let auxState := auxRecExt.getState env
-  let idx := ((hash c) &&& (UInt64.ofNat (rigidConstCacheSize - 1))).toNat
+  let auxState := auxRecExt.getState (asyncMode := .local) env
   let cache ← rigidConstCacheRef.get
   let sameHeader := match cache.header? with
     | some h =>
       sameObjDT h envHeader && cache.isExporting == envExp &&
-      sameObjDT cache.redState redState && sameObjDT cache.auxRecState auxState &&
-      cache.table.size == rigidConstCacheSize
+      sameObjDT cache.redState redState && sameObjDT cache.auxRecState auxState
     | none => false
   if sameHeader then
-    let entry := cache.table[idx]!
-    if entry.2 != 0 && entry.1 == c then
-      return entry.2 == 1
+    if let some tag := cache.table.find? c then
+      return tag == 1
+  let hb ← IO.getNumHeartbeats
   let rigid := match env.find? c with
     | some (.inductInfo _) | some (.ctorInfo _) | some (.thmInfo _)
     | some (.opaqueInfo _) | some (.axiomInfo _) =>
@@ -413,11 +414,12 @@ def isRigidConstAtReducible (c : Name) : MetaM Bool := do
         | some h =>
           sameObjDT h envHeader && cur.isExporting == envExp &&
           sameObjDT cur.redState redState && sameObjDT cur.auxRecState auxState &&
-          cur.table.size == rigidConstCacheSize
+          cur.count < rigidConstCacheSize
         | none => false
-      let table := if same then cur.table else Array.replicate rigidConstCacheSize (Name.anonymous, (0 : UInt8))
+      let (count, table) := if same then (cur.count + 1, cur.table) else (1, {})
       { header? := some envHeader, isExporting := envExp, redState, auxRecState := auxState,
-        table := table.set! idx (c, tag) }
+        count, table := table.insert c tag }
+    IO.setNumHeartbeats hb
   return rigid
 
 private def isNonUnfoldingFVar (fvarId : FVarId) : MetaM Bool := do
@@ -781,13 +783,10 @@ partial def getUnify (d : DiscrTree α) (e : Expr) : MetaM (Array α) :=
       match d.root.find? k with
       | none   => return result
       | some c =>
-        let noSideEffects := !(← isDiagnosticsEnabled) && !(← read).trackZetaDelta
-        let alwaysSkipStar := noSideEffects && !isStuckEx
-        let skipNoMVarStar := noSideEffects && isStuckEx && (!e'.hasFVar || !lctxHasLetWithExprMVar (← getLCtx))
         let args := pushKeyArgs k e' (.mkEmpty initCapacity)
-        process alwaysSkipStar skipNoMVarStar 0 args c result
+        process 0 args c result
 where
-  process (alwaysSkipStar skipNoMVarStar : Bool) (skip : Nat) (todo : Array Expr) (c : Trie α) (result : Array α) : MetaM (Array α) := do
+  process (skip : Nat) (todo : Array Expr) (c : Trie α) (result : Array α) : MetaM (Array α) := do
     match skip, c with
     | skip+1, .node _  cs =>
       if todo.isEmpty then
@@ -797,7 +796,7 @@ where
       else
         let mut result := result
         for (k, child) in cs do
-          result ← process alwaysSkipStar skipNoMVarStar (skip + k.arity) todo child result
+          result ← process (skip + k.arity) todo child result
         return result
     | 0, .node vs cs => do
       if todo.isEmpty then
@@ -808,37 +807,34 @@ where
         return result
       else
         let first := cs[0]!
-        if cs.size == 1 && first.1 == .star && (alwaysSkipStar || (skipNoMVarStar && !todo.back!.hasExprMVar)) then
-          process alwaysSkipStar skipNoMVarStar 0 todo.pop first.2 result
-        else
-          let e     := todo.back!
-          let todo  := todo.pop
-          let (k, e') ← getUnifyKeyExpr e (root := false)
-          match k with
-          | .star  =>
-            if todo.isEmpty then
-              let mut result := result
-              for (ck, child) in cs do
-                result := collectSkipPure ck.arity child result
-              return result
+        let e     := todo.back!
+        let todo  := todo.pop
+        let (k, e') ← getUnifyKeyExpr e (root := false)
+        match k with
+        | .star  =>
+          if todo.isEmpty then
+            let mut result := result
+            for (ck, child) in cs do
+              result := collectSkipPure ck.arity child result
+            return result
+          else
+            let mut result := result
+            for (ck, child) in cs do
+              result ← process ck.arity todo child result
+            return result
+        | _      =>
+          match findKey cs k with
+          | none =>
+            if first.1 == .star then
+              process 0 todo first.2 result
             else
-              let mut result := result
-              for (ck, child) in cs do
-                result ← process alwaysSkipStar skipNoMVarStar ck.arity todo child result
               return result
-          | _      =>
-            match findKey cs k with
-            | none =>
+          | some child =>
+            let result ←
               if first.1 == .star then
-                process alwaysSkipStar skipNoMVarStar 0 todo first.2 result
+                process 0 todo first.2 result
               else
-                return result
-            | some child =>
-              let result ←
-                if first.1 == .star then
-                  process alwaysSkipStar skipNoMVarStar 0 todo first.2 result
-                else
-                  pure result
-              process alwaysSkipStar skipNoMVarStar 0 (pushKeyArgs k e' todo) child result
+                pure result
+            process 0 (pushKeyArgs k e' todo) child result
 
 end Lean.Meta.DiscrTree

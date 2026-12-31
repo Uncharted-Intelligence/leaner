@@ -324,14 +324,30 @@ public:
     }
 };
 
+/* Leaner: an `expr_eq_fn` is made only here, out of line. It holds `expr_pair_set`'s inline table (1 KB): inlined,
+   the table was part of the caller's frame, and the kernel's recursive functions (`whnf`, `whnf_core`,
+   `lazy_delta_reduction_step`, ...) inline `is_equal` (ThinLTO), so each level of a nested reduction took one or more
+   tables, and the kernel ran out of stack far sooner than Lean's: with a 64 MB stack, after about a ninth of Lean's
+   depth on a `Nat.add` chain (B866). Pointer/tag/hash checks happen in the inline wrappers (`expr_eq_fn.h`) and below
+   before the out-of-line call. */
+#if defined(_MSC_VER)
+#define LEAN_EXPR_EQ_OUT_OF_LINE __declspec(noinline)
+#else
+#define LEAN_EXPR_EQ_OUT_OF_LINE __attribute__((noinline))
+#endif
+
 template<bool CompareBinderInfo>
-__attribute__((noinline))
-static uint8 is_equal_dispatch_raw(lean_object * a, lean_object * b) {
+LEAN_EXPR_EQ_OUT_OF_LINE static uint8 expr_eq_compound(lean_object * a, lean_object * b, expr_kind k) {
+    return expr_eq_fn<CompareBinderInfo>()(a, b, k);
+}
+
+template<bool CompareBinderInfo>
+LEAN_EXPR_EQ_OUT_OF_LINE static uint8 is_equal_dispatch_raw(lean_object * a, lean_object * b) {
     // Caller already verified `a != b`, `hash(a) == hash(b)`, and `tag(a) == tag(b)`.
     expr_kind k = static_cast<expr_kind>(lean_ptr_tag(a));
     if (k <= expr_kind::Const || k == expr_kind::Lit)
         return eq_leaf_raw(a, b, k);
-    return expr_eq_fn<CompareBinderInfo>()(a, b, k);
+    return expr_eq_compound<CompareBinderInfo>(a, b, k);
 }
 
 bool is_equal_core(expr const & a, expr const & b) {

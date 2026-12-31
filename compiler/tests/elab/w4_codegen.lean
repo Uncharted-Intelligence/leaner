@@ -208,7 +208,6 @@ def runAll : IO Unit := do
   assert! m0 25 == 26
   assert! checkedHelper [1, 2, 3, 4] == 20
   assert! checksum > 0
-  IO.println "w4_codegen ok"
 
 #eval runAll
 

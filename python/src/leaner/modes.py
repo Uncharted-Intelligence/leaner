@@ -5,8 +5,11 @@ rendering types for premise retrieval, hash-consing declarations into a shared
 `Expr` DAG -- plus the three standalone validators, which each answer whether one
 input form validates.
 
-All of them mean the same thing by "validates": the term is accepted *and* its
-axiom closure stays inside {propext, Classical.choice, Quot.sound}.
+All of them mean what Lean means by "accepted": a proof by `sorry`, an axiom
+the input declares or `native_decide` is accepted, and reported in the verdict
+(`used_sorry`, `declared_axiom`, `axioms`). With `strict=True` a proof validates
+only when its axiom closure stays inside {propext, Classical.choice, Quot.sound},
+which is what proof search and training data usually want.
 """
 
 from __future__ import annotations
@@ -22,13 +25,15 @@ from typing import Any
 from .batch import RequestLike, _coerce
 from .binary import LeanerEnv
 from .errors import LeanerError, LeanerUsageError
-from .options import strict_args
+from .options import json_line, strict_args
 from .results import CheckResult, GraphVerdict
 
 _INTERNED = re.compile(r"interned (\d+) declarations in (\d+) ms, wrote in (\d+) ms")
 _NODES = re.compile(r"tree nodes (\d+) -> unique nodes (\d+)")
 _WROTE_N = re.compile(r"wrote (\d+) constants")
 _RENDERED = re.compile(r"rendered (\d+)/(\d+) types")
+#: The summary a validator prints when it has checked everything it was given.
+_FINISHED = re.compile(r"\] \d+ validated, \d+ rejected")
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,6 +98,7 @@ class LeanToolbox:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",  # whatever the locale (B663)
             cwd=self.env.cwd,
             env=self.env.environ(),
             timeout=self.timeout,
@@ -101,11 +107,24 @@ class LeanToolbox:
         if proc.returncode == 2:
             first = self.last_stderr.strip().splitlines()
             raise LeanerUsageError(first[0] if first else "Leaner refused its arguments")
-        if proc.returncode != 0 and not allow_nonzero:
+        # A validator exits 1 when it rejected something; any other status (a signal such as its own
+        # `--timeout`, an abort) means it stopped before it was done.
+        if proc.returncode != 0 and not (allow_nonzero and proc.returncode == 1):
             raise LeanerError(
                 f"Leaner exited {proc.returncode}: {self.last_stderr.strip()[:500]}"
             )
         return proc.stdout or ""
+
+    def _finished(self, what: str, answered: int, expected: int | None = None) -> None:
+        """Raise unless the validator's last run checked everything: it printed its summary and, when
+        the count is known, a verdict for each input. A run that stopped early (imports that would not
+        load, a crash) must not read as a list of verdicts with nothing in it."""
+        if _FINISHED.search(self.last_stderr) and (expected is None or answered == expected):
+            return
+        of = "" if expected is None else f" of {expected}"
+        raise LeanerError(
+            f"{what} stopped after {answered}{of} verdicts: {self.last_stderr.strip()[-500:]}"
+        )
 
     @staticmethod
     def _names_payload(names: Iterable[str]) -> str:
@@ -175,7 +194,7 @@ class LeanToolbox:
             ["--mode", "encode", "--imports", self.imports], self._names_payload(names)
         )
         rows = []
-        for line in out.splitlines():
+        for line in out.split("\n"):  # not `splitlines` (B656, `BatchChecker._run`)
             line = line.strip()
             if line:
                 rows.append(json.loads(line))
@@ -191,7 +210,7 @@ class LeanToolbox:
             ["--mode", "replay", "--imports", self.imports, "--export-terms", str(directory)]
         )
         results = []
-        for line in out.splitlines():
+        for line in out.split("\n"):  # not `splitlines` (B656, `BatchChecker._run`)
             if not line.strip():
                 continue
             d = json.loads(line)
@@ -205,20 +224,27 @@ class LeanToolbox:
 
     # ----------------------------------------------------------- validators --
     def validate_graph(
-        self, directory: str | Path, *, suffix: str = "_chk", quiet: bool = False
+        self,
+        directory: str | Path,
+        *,
+        suffix: str = "_chk",
+        quiet: bool = False,
+        strict: bool = False,
     ) -> list[GraphVerdict]:
-        """Read a hash-consed DAG back and kernel-check every declaration.
+        """Read a hash-consed DAG back and kernel-check every declaration, against
+        the toolbox's `imports`.
 
         `suffix` is renaming, not decoration: re-validating Mathlib's own
         declarations without it makes the kernel reject each as already
         declared, which says nothing about whether the term is valid.
         """
-        args = ["graph", "--graph", str(directory), "--suffix", suffix]
+        args = ["graph", "--graph", str(directory), "--suffix", suffix, "--imports", self.imports]
+        args += strict_args(strict)
         if quiet:
             args.append("--quiet")
         out = self._run(args, allow_nonzero=True)
         verdicts = []
-        for line in out.splitlines():
+        for line in out.split("\n"):  # not `splitlines` (B656, `BatchChecker._run`)
             if not line.strip():
                 continue
             d = json.loads(line)
@@ -227,6 +253,7 @@ class LeanToolbox:
             elif d.get("ok") is False:
                 # A graph that cannot be rebuilt gets one verdict for the file.
                 raise LeanerError(f"graph could not be rebuilt: {d.get('error')}")
+        self._finished("the graph validator", len(verdicts))
         return verdicts
 
     def validate_source(
@@ -284,10 +311,12 @@ class LeanToolbox:
                     row["target"] = target
                 if statement is not None and "statement" not in row:
                     row["statement"] = statement
-                rows.append(json.dumps(row, ensure_ascii=False) + "\n")
+                rows.append(json_line(row, f"request {req.id!r}"))
             payload = "".join(rows)
         out = self._run(args, payload, allow_nonzero=True)
-        return [
+        results = [
             CheckResult.from_json(json.loads(line))
-            for line in out.splitlines() if line.strip()
+            for line in out.split("\n") if line.strip()
         ]
+        self._finished("the regular validator", len(results), 1 if file is not None else len(rows))
+        return results

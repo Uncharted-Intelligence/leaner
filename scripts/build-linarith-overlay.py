@@ -32,7 +32,7 @@ DISABLE = "LEANER_DISABLE_LINARITH_MEMO"
 
 
 def shared():
-    """The helpers of the fun_prop overlay builder: `digest` and `link_package`."""
+    """The helpers of the fun_prop overlay builder: `digest`, `build_digest` and `link_package`."""
     path = Path(__file__).with_name("build-funprop-overlay.py")
     spec = importlib.util.spec_from_file_location("funprop_overlay", path)
     module = importlib.util.module_from_spec(spec)
@@ -148,7 +148,7 @@ def run_checks(lean, output, env):
     return checks
 
 
-def write_manifests(output, lean, version, revision, artifacts, checks, seconds, digest):
+def write_manifests(output, lean, version, revision, artifacts, checks, seconds, digest, build_digest):
     sources = {name: digest(output / "source" / source(name)) for name in MODULES}
     manifest = {"format": "leaner-linarith-overlay/v2", "lean_version": version,
                 "lean_sha256": digest(lean), "mathlib_revision": revision,
@@ -162,7 +162,7 @@ def write_manifests(output, lean, version, revision, artifacts, checks, seconds,
         own = {stem + suffix for suffix in SUFFIXES}
         modules[name] = {"c": str(native_c.relative_to(output)), "sha256": digest(native_c),
                          "artifacts": {k: v for k, v in artifacts.items() if k in own}}
-    native = {"format": "leaner-native-overlay/v1", "lean_sha256": digest(lean), "modules": modules}
+    native = {"format": "leaner-native-overlay/v2", "lean_build_sha256": build_digest(lean), "modules": modules}
     (output / "native.json").write_text(json.dumps(native, indent=2) + "\n")
 
 
@@ -182,7 +182,8 @@ def main():
     if not originals_match(mathlib, helpers.digest) or dependency_digests(mathlib, helpers.digest) != dependency:
         raise SystemExit("The Mathlib checkout changed during the build")
     artifacts = built_artifacts(output, helpers.digest)
-    write_manifests(output, lean, version, revision, artifacts, checks, time.monotonic() - started, helpers.digest)
+    write_manifests(output, lean, version, revision, artifacts, checks, time.monotonic() - started, helpers.digest,
+                    helpers.build_digest)
     print(f"Built {root}; the focused checks passed with the memo and failed without it.")
     print("Prepend that directory to LEAN_PATH when launching Turbo.")
 

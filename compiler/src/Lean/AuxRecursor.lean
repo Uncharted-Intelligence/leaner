@@ -28,6 +28,21 @@ builtin_initialize auxRecExt : TagDeclarationExtension ← mkTagDeclarationExten
 def markAuxRecursor (env : Environment) (declName : Name) : Environment :=
   auxRecExt.tag env declName
 
+/-- Leaner (S247b): the compiled code of `isAuxRecursor`, under the C name of stock's function: the module's entries of
+`auxRecExt` are searched through `Kernel.importedNamesContain` (S212), where `TagDeclarationExtension.isTagged`, whose
+compiled code is stock's (B788), bisects them. `isAuxRecursor` keeps stock's definition, which the kernel and the
+elaborator see; `@[extern]` makes its calls run this code. -/
+@[export l_Lean_isAuxRecursor]
+private def isAuxRecursorImported (env : Environment) (declName : Name) : Bool :=
+  (match env.getModuleIdxFor? declName with
+    | some modIdx => Kernel.importedNamesContain (auxRecExt.getModuleEntries env modIdx) declName
+    | none => (auxRecExt.getState (asyncMode := auxRecExt.toEnvExtension.asyncMode) (asyncDecl := declName) env).contains
+        declName)
+  || declName == ``Eq.ndrec
+  || declName == ``Eq.ndrec_symm
+  || declName == ``Eq.ndrecOn
+
+@[extern "l_Lean_isAuxRecursor"]
 def isAuxRecursor (env : Environment) (declName : Name) : Bool :=
   auxRecExt.isTagged env declName
   -- TODO: use `markAuxRecursor` when they are defined

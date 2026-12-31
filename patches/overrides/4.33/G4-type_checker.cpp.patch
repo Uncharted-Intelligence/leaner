@@ -1,8 +1,7 @@
 diff --git a/src/kernel/type_checker.cpp b/src/kernel/type_checker.cpp
-index 5287d22..10fb565 100644
 --- a/src/kernel/type_checker.cpp
 +++ b/src/kernel/type_checker.cpp
-@@ -3,6 +3,7 @@ Copyright (c) 2013-14 Microsoft Corporation. All rights reserved.
+@@ -3,6 +3,7 @@
  Released under Apache 2.0 license as described in the file LICENSE.
  
  Author: Leonardo de Moura
@@ -10,7 +9,7 @@ index 5287d22..10fb565 100644
  */
  #include <utility>
  #include <vector>
-@@ -14,6 +15,59 @@ Author: Leonardo de Moura
+@@ -14,6 +15,72 @@
  #include "kernel/type_checker.h"
  #include "kernel/expr_maps.h"
  #include "kernel/instantiate.h"
@@ -32,7 +31,9 @@ index 5287d22..10fb565 100644
 +   declaration adds can be unfolded or typed through them: `environment.cpp` records the name of
 +   every constant added once the sharing starts, and a term mentioning one is not shared. The
 +   caches serve only a single-threaded process (`lean_set_single_threaded`), such as a forked
-+   checker worker. */
++   checker worker, and there only environments that extend the shared one: checked code can import
++   other modules, which may declare a constant of the same name otherwise, and free them with
++   the terms that the caches would hold (B845). */
 +void shared_reductions_start();
 +bool shared_reductions_added(name const & n);
 +
@@ -41,7 +42,14 @@ index 5287d22..10fb565 100644
 +static flat_expr_map_large * g_shared_infer[2] = {nullptr, nullptr};
 +static size_t const g_shared_capacity = 1 << 19;
 +
-+static bool shared_reductions_on() { return g_shared_on && lean_is_single_threaded(); }
++/* The imported constants (`Kernel.Environment.constants.map₁`) of the shared environment, held.
++   Every environment that extends it has the same map, and no other one has. */
++static lean_object * g_shared_constants = nullptr;
++static lean_object * imported_constants(lean_object * env) { return lean_ctor_get(lean_ctor_get(env, 0), 0); }
++
++static bool shared_reductions_on(lean_object * env) {
++    return g_shared_on && imported_constants(env) == g_shared_constants && lean_is_single_threaded();
++}
 +
 +/* Terms larger than this, as trees, are not shared: a whole proof term is mostly unique to its
 +   declaration, and its reductions cost less than the lookups, while the closed types and
@@ -55,13 +63,17 @@ index 5287d22..10fb565 100644
 +    m->insert(e, r);
 +}
 +
-+extern "C" LEAN_EXPORT lean_object * lean_kernel_set_shared_reduction_env(lean_object *, lean_object *) {
++extern "C" LEAN_EXPORT lean_object * lean_kernel_set_shared_reduction_env(b_lean_obj_arg env, lean_object *) {
 +    if (!g_shared_whnf) {
 +        g_shared_whnf = new flat_expr_map_large();
 +        g_shared_infer[0] = new flat_expr_map_large();
 +        g_shared_infer[1] = new flat_expr_map_large();
 +    }
 +    g_shared_whnf->clear(); g_shared_infer[0]->clear(); g_shared_infer[1]->clear();
++    lean_object * constants = imported_constants(env);
++    lean_inc(constants);
++    if (g_shared_constants) lean_dec(g_shared_constants);
++    g_shared_constants = constants;
 +    shared_reductions_start();
 +    g_shared_on = true;
 +    return lean_io_result_mk_ok(lean_box(0));
@@ -70,7 +82,7 @@ index 5287d22..10fb565 100644
  #include "kernel/kernel_exception.h"
  #include "kernel/abstract.h"
  #include "kernel/replace_fn.h"
-@@ -26,6 +80,7 @@ static name * g_kernel_fresh = nullptr;
+@@ -26,6 +93,7 @@
  static expr * g_dont_care    = nullptr;
  static name * g_bool_true    = nullptr;
  static name * g_eager_reduce = nullptr;
@@ -78,13 +90,13 @@ index 5287d22..10fb565 100644
  static expr * g_nat_zero     = nullptr;
  static expr * g_nat_succ     = nullptr;
  static expr * g_nat_add      = nullptr;
-@@ -44,7 +99,65 @@ static expr * g_nat_shiftLeft  = nullptr;
+@@ -44,8 +112,66 @@
  static expr * g_nat_shiftRight = nullptr;
  
  type_checker::state::state(environment const & env):
 -    m_env(env), m_ngen(*g_kernel_fresh) {}
 +    m_env(env), m_ngen(*g_kernel_fresh), m_quot_init(env.is_quot_initialized()) {}
-+
+ 
 +static bool reuse_binders_enabled() {
 +    static bool enabled = std::getenv("LEANER_DISABLE_BINDER_REUSE") == nullptr;
 +    return enabled;
@@ -142,10 +154,11 @@ index 5287d22..10fb565 100644
 +    }
 +    return result;
 +}
- 
++
  /** \brief Make sure \c e "is" a sort, and return the corresponding sort.
      If \c e is not a sort, then the whnf procedure is invoked.
-@@ -58,7 +171,7 @@ expr type_checker::ensure_sort_core(expr e, expr const & s) {
+ 
+@@ -58,7 +184,7 @@
      if (is_sort(new_e)) {
          return new_e;
      } else {
@@ -154,7 +167,7 @@ index 5287d22..10fb565 100644
      }
  }
  
-@@ -70,7 +183,7 @@ expr type_checker::ensure_pi_core(expr e, expr const & s) {
+@@ -70,7 +196,7 @@
      if (is_pi(new_e)) {
          return new_e;
      } else {
@@ -163,7 +176,7 @@ index 5287d22..10fb565 100644
      }
  }
  
-@@ -83,21 +196,23 @@ void type_checker::check_level(level const & l) {
+@@ -83,21 +209,23 @@
  }
  
  expr type_checker::infer_fvar(expr const & e) {
@@ -193,7 +206,7 @@ index 5287d22..10fb565 100644
      if (!infer_only) {
          if (info.is_unsafe() && m_definition_safety != definition_safety::unsafe) {
              throw kernel_exception(env(), sstream() << "invalid declaration, it uses unsafe declaration '"
-@@ -115,39 +230,51 @@ expr type_checker::infer_constant(expr const & e, bool infer_only) {
+@@ -115,39 +243,51 @@
  }
  
  expr type_checker::infer_lambda(expr const & _e, bool infer_only) {
@@ -261,7 +274,7 @@ index 5287d22..10fb565 100644
      level r = sort_level(s);
      unsigned i = fvars.size();
      while (i > 0) {
-@@ -159,31 +286,83 @@ expr type_checker::infer_pi(expr const & _e, bool infer_only) {
+@@ -159,31 +299,83 @@
  
  /* Returns `true` if `e` is of the form `eagerReduce _ _` */
  static bool is_eager_reduce(expr const & e) {
@@ -304,7 +317,9 @@ index 5287d22..10fb565 100644
 +                f_type = instantiate_rev(f_type, i - j, args.data() + j);
 +                f_type = ensure_pi_core(f_type, app);
 +                j = i;
-+            }
+             }
+-        } else if (!is_def_eq(a_type, d_type)) {
+-            throw app_type_mismatch_exception(env(), m_lctx, e, f_type, a_type);
 +            expr d_type = instantiate_rev(binding_domain(f_type), i - j, args.data() + j);
 +            expr a_type = infer_type_core(args[i], false);
 +            bool eq;
@@ -322,9 +337,7 @@ index 5287d22..10fb565 100644
 +                f_type = instantiate_rev(f_type, i + 1 - j, args.data() + j);
 +                m_st->m_infer_type[false].insert(app, f_type);
 +                j = i + 1;
-             }
--        } else if (!is_def_eq(a_type, d_type)) {
--            throw app_type_mismatch_exception(env(), m_lctx, e, f_type, a_type);
++            }
          }
 -        return instantiate(binding_body(f_type), app_arg(e));
 +        return instantiate_rev(f_type, args.size() - j, args.data() + j);
@@ -362,7 +375,7 @@ index 5287d22..10fb565 100644
              if (is_pi(f_type)) {
                  f_type = binding_body(f_type);
              } else {
-@@ -198,27 +377,40 @@ expr type_checker::infer_app(expr const & e, bool infer_only) {
+@@ -198,27 +390,40 @@
  }
  
  expr type_checker::infer_let(expr const & _e, bool infer_only) {
@@ -413,7 +426,7 @@ index 5287d22..10fb565 100644
  }
  
  /*
-@@ -240,46 +432,80 @@ expr type_checker::infer_proj(expr const & e, bool infer_only) {
+@@ -240,46 +445,80 @@
      expr type = whnf(infer_type_core(proj_expr(e), infer_only));
      unsigned idx;
      if (!to_proj_idx(proj_idx(e), idx))
@@ -509,7 +522,7 @@ index 5287d22..10fb565 100644
      return r;
  }
  
-@@ -289,12 +515,33 @@ expr type_checker::infer_type_core(expr const & e, bool infer_only) {
+@@ -289,13 +528,34 @@
      if (has_loose_bvars(e))
          throw kernel_exception(env(), "type checker does not support loose bound variables, replace them with free variables before invoking it");
  
@@ -531,8 +544,8 @@ index 5287d22..10fb565 100644
 +        if (lean_object * cached = m_st->m_infer_type[false].find(e))
 +            return expr(cached, true);
 +    }
-+
-+    bool share = shared_reductions_on() && shareable(shareable_size(e));
+ 
++    bool share = shared_reductions_on(env().raw()) && shareable(shareable_size(e));
 +    if (share) {
 +        lean_object * shared_hit = g_shared_infer[infer_only]->find(e);
 +        if (!shared_hit && infer_only)
@@ -543,10 +556,11 @@ index 5287d22..10fb565 100644
 +            return res;
 +        }
 +    }
- 
++
      expr r;
      switch (e.kind()) {
-@@ -316,7 +563,10 @@ expr type_checker::infer_type_core(expr const & e, bool infer_only) {
+     case expr_kind::Lit:      r = lit_type(lit_value(e)); break;
+@@ -316,7 +576,10 @@
      case expr_kind::Let:      r = infer_let(e, infer_only);            break;
      }
  
@@ -558,7 +572,7 @@ index 5287d22..10fb565 100644
      return r;
  }
  
-@@ -326,11 +576,13 @@ expr type_checker::infer_type(expr const & e) {
+@@ -326,11 +589,13 @@
  
  expr type_checker::check(expr const & e, names const & lps) {
      flet<names const *> updt(m_lparams, &lps);
@@ -572,7 +586,7 @@ index 5287d22..10fb565 100644
      return infer_type_core(e, false);
  }
  
-@@ -344,6 +596,20 @@ expr type_checker::ensure_pi(expr const & e, expr const & s) {
+@@ -344,6 +609,20 @@
  
  /** \brief Return true iff \c e is a proposition */
  bool type_checker::is_prop(expr const & e) {
@@ -593,7 +607,7 @@ index 5287d22..10fb565 100644
      expr s = whnf(infer_type(e));
      // The level must be tested for zero up to normalization: `imax 1 0` denotes `Prop` without
      // being syntactically `zero`. Comparing `s` against `Prop` syntactically instead would let
-@@ -353,27 +619,43 @@ bool type_checker::is_prop(expr const & e) {
+@@ -353,27 +632,43 @@
  
  /** \brief Apply normalizer extensions to \c e.
      If `cheap == true`, then we don't perform delta-reduction when reducing major premise. */
@@ -648,7 +662,7 @@ index 5287d22..10fb565 100644
      }
      return e;
  }
-@@ -382,11 +664,16 @@ expr type_checker::whnf_fvar(expr const & e, bool cheap_rec, bool cheap_proj) {
+@@ -382,11 +677,16 @@
  optional<expr> type_checker::reduce_proj_core(expr c, name const & sname, unsigned idx) {
      if (is_string_lit(c))
          c = whnf(string_lit_to_constructor(c));
@@ -668,7 +682,7 @@ index 5287d22..10fb565 100644
      if (!mk_info.is_constructor())
          return none_expr();
      constructor_val mk_val = mk_info.to_constructor_val();
-@@ -396,10 +683,13 @@ optional<expr> type_checker::reduce_proj_core(expr c, name const & sname, unsign
+@@ -396,10 +696,13 @@
      if (mk_val.get_induct() != sname)
          return none_expr();
      unsigned nparams = mk_val.get_nparams();
@@ -685,7 +699,7 @@ index 5287d22..10fb565 100644
  }
  
  /* If `cheap == true`, then we don't perform delta-reduction when reducing major premise. */
-@@ -415,47 +705,54 @@ optional<expr> type_checker::reduce_proj(expr const & e, bool cheap_rec, bool ch
+@@ -415,47 +718,54 @@
      return reduce_proj_core(c, proj_sname(e), idx);
  }
  
@@ -704,14 +718,13 @@ index 5287d22..10fb565 100644
 -expr type_checker::whnf_core(expr const & e, bool cheap_rec, bool cheap_proj) {
 -    scope_rec_depth guard;
 -    check_system("type checker: whnf", /* do_check_interrupted */ true);
--
--    // handle easy cases
 +expr type_checker::whnf_core(expr const & e0, bool cheap_rec, bool cheap_proj) {
 +    expr const * cur = &e0;
 +    while (is_mdata(*cur))
 +        cur = &mdata_expr(*cur);
 +    expr const & e = *cur;
-+
+ 
+-    // handle easy cases
 +    // Handle non-recursive easy cases before recursion-depth / system-check overhead.
 +    // Charge 1 heartbeat to stay calibrated with stock Lean's `maxHeartbeats` accounting
 +    // (e.g. `elab/kernel_maxheartbeats.lean`) while avoiding `scope_rec_depth` & stack/mem checks.
@@ -762,7 +775,7 @@ index 5287d22..10fb565 100644
      switch (e.kind()) {
      case expr_kind::BVar:  case expr_kind::Sort:  case expr_kind::MVar:
      case expr_kind::Pi:    case expr_kind::Const: case expr_kind::Lambda:
-@@ -471,12 +768,53 @@ expr type_checker::whnf_core(expr const & e, bool cheap_rec, bool cheap_proj) {
+@@ -471,12 +781,53 @@
          break;
      }
      case expr_kind::App: {
@@ -820,7 +833,7 @@ index 5287d22..10fb565 100644
              while (is_lambda(binding_body(f)) && m < num_args) {
                  f = binding_body(f);
                  m++;
-@@ -484,85 +822,143 @@ expr type_checker::whnf_core(expr const & e, bool cheap_rec, bool cheap_proj) {
+@@ -484,85 +835,143 @@
              lean_assert(m <= num_args);
              r = whnf_core(mk_rev_app(instantiate(binding_body(f), m, args.data() + (num_args - m)), num_args - m, args.data()),
                            cheap_rec, cheap_proj);
@@ -1000,7 +1013,7 @@ index 5287d22..10fb565 100644
  static expr * g_lean_reduce_bool = nullptr;
  static expr * g_lean_reduce_nat  = nullptr;
  
-@@ -596,11 +992,14 @@ optional<expr> reduce_native(environment const & env, expr const & e) {
+@@ -596,11 +1005,14 @@
      return none_expr();
  }
  
@@ -1018,7 +1031,7 @@ index 5287d22..10fb565 100644
  }
  
  template<typename F> optional<expr> type_checker::reduce_bin_nat_op(F const & f, expr const & e) {
-@@ -637,77 +1036,174 @@ template<typename F> optional<expr> type_checker::reduce_bin_nat_pred(F const &
+@@ -637,77 +1049,174 @@
  }
  
  optional<expr> type_checker::reduce_nat(expr const & e) {
@@ -1190,8 +1203,8 @@ index 5287d22..10fb565 100644
 -        return it->second;
 +    if (lean_object * cached = m_st->m_whnf.find(e))
 +        return expr(cached, true);
-+
-+    bool share = shared_reductions_on() && shareable(shareable_size(e));
+ 
++    bool share = shared_reductions_on(env().raw()) && shareable(shareable_size(e));
 +    if (share) {
 +        if (lean_object * shared_hit = g_shared_whnf->find(e)) {
 +            expr res(shared_hit, true);
@@ -1199,7 +1212,7 @@ index 5287d22..10fb565 100644
 +            return res;
 +        }
 +    }
- 
++
 +    expr r = e;
      expr t = e;
      while (true) {
@@ -1231,7 +1244,7 @@ index 5287d22..10fb565 100644
  }
  
  /** \brief Given lambda/Pi expressions \c t and \c s, return true iff \c t is def eq to \c s.
-@@ -720,7 +1216,8 @@ expr type_checker::whnf(expr const & e) {
+@@ -720,7 +1229,8 @@
  bool type_checker::is_def_eq_binding(expr t, expr s) {
      lean_assert(t.kind() == s.kind());
      lean_assert(is_binding(t));
@@ -1241,7 +1254,7 @@ index 5287d22..10fb565 100644
      expr_kind k = t.kind();
      buffer<expr> subst;
      do {
-@@ -735,7 +1232,7 @@ bool type_checker::is_def_eq_binding(expr t, expr s) {
+@@ -735,7 +1245,7 @@
              // free variable is used inside t or s
              if (!var_s_type)
                  var_s_type = instantiate_rev(binding_domain(s), subst.size(), subst.data());
@@ -1250,7 +1263,7 @@ index 5287d22..10fb565 100644
          } else {
              subst.push_back(*g_dont_care); // don't care
          }
-@@ -792,12 +1289,110 @@ lbool type_checker::quick_is_def_eq(expr const & t, expr const & s, bool use_has
+@@ -792,12 +1302,110 @@
      return l_undef; // This is not an "easy case"
  }
  
@@ -1366,7 +1379,7 @@ index 5287d22..10fb565 100644
          t = app_fn(t);
          s = app_fn(s);
      }
-@@ -821,13 +1416,13 @@ bool type_checker::try_eta_expansion_core(expr const & t, expr const & s) {
+@@ -821,13 +1429,13 @@
  
  /** \brief check whether \c s is of the form <tt>mk t.1 ... t.n</tt> */
  bool type_checker::try_eta_struct_core(expr const & t, expr const & s) {
@@ -1383,7 +1396,7 @@ index 5287d22..10fb565 100644
      if (!is_def_eq(infer_type(t), infer_type(s))) return false;
      buffer<expr> s_args;
      get_app_args(s, s_args);
-@@ -844,18 +1439,29 @@ bool type_checker::try_eta_struct_core(expr const & t, expr const & s) {
+@@ -844,18 +1452,29 @@
      Return false otherwise. */
  bool type_checker::is_def_eq_app(expr const & t, expr const & s) {
      if (is_app(t) && is_app(s)) {
@@ -1424,7 +1437,7 @@ index 5287d22..10fb565 100644
          }
      }
      return false;
-@@ -865,6 +1471,18 @@ bool type_checker::is_def_eq_app(expr const & t, expr const & s) {
+@@ -865,6 +1484,18 @@
      Return false otherwise. */
  lbool type_checker::is_def_eq_proof_irrel(expr const & t, expr const & s) {
      // Proof irrelevance support for Prop (aka Type.{0})
@@ -1443,7 +1456,7 @@ index 5287d22..10fb565 100644
      expr t_type = infer_type(t);
      if (!is_prop(t_type))
          return l_undef;
-@@ -873,22 +1491,11 @@ lbool type_checker::is_def_eq_proof_irrel(expr const & t, expr const & s) {
+@@ -873,22 +1504,11 @@
  }
  
  bool type_checker::failed_before(expr const & t, expr const & s) const {
@@ -1468,7 +1481,7 @@ index 5287d22..10fb565 100644
  }
  
  /**
-@@ -912,8 +1519,10 @@ optional<expr> type_checker::try_unfold_proj_app(expr const & e) {
+@@ -912,8 +1532,10 @@
  
       \remark t_n, s_n and cs are updated. */
  auto type_checker::lazy_delta_reduction_step(expr & t_n, expr & s_n) -> reduction_status {
@@ -1481,7 +1494,7 @@ index 5287d22..10fb565 100644
      if (!d_t && !d_s) {
          return reduction_status::DefUnknown;
      } else if (d_t && !d_s) {
-@@ -928,21 +1537,21 @@ auto type_checker::lazy_delta_reduction_step(expr & t_n, expr & s_n) -> reductio
+@@ -928,21 +1550,21 @@
          if (auto s_n_new = try_unfold_proj_app(s_n)) {
              s_n = *s_n_new;
          } else {
@@ -1507,7 +1520,7 @@ index 5287d22..10fb565 100644
          } else {
              if (is_app(t_n) && is_app(s_n) && is_eqp(*d_t, *d_s) && d_t->get_hints().is_regular()) {
                  // Optimization:
-@@ -950,16 +1559,16 @@ auto type_checker::lazy_delta_reduction_step(expr & t_n, expr & s_n) -> reductio
+@@ -950,16 +1572,16 @@
                  // If they are, then t_n and s_n must be definitionally equal, and we can
                  // skip the delta-reduction step.
                  if (!failed_before(t_n, s_n)) {
@@ -1528,7 +1541,7 @@ index 5287d22..10fb565 100644
          }
      }
      switch (quick_is_def_eq(t_n, s_n)) {
-@@ -971,30 +1580,61 @@ auto type_checker::lazy_delta_reduction_step(expr & t_n, expr & s_n) -> reductio
+@@ -971,31 +1593,62 @@
  }
  
  inline bool is_nat_zero(expr const & t) {
@@ -1566,7 +1579,7 @@ index 5287d22..10fb565 100644
 +    while (is_nat_succ_app(*tp)) {
 +        tp = &app_arg(*tp);
 +        kt++;
-+    }
+     }
 +    unsigned ks = 0;
 +    expr const * sp = &s;
 +    while (is_nat_succ_app(*sp)) {
@@ -1604,25 +1617,26 @@ index 5287d22..10fb565 100644
 +        nat const & vs = lit_value(s).get_nat();
 +        if (!vt.is_zero() && !vs.is_zero())
 +            return to_lbool(vt == vs);
-     }
++    }
      return l_undef;
  }
-@@ -1072,18 +1712,28 @@ lbool type_checker::try_string_lit_expansion(expr const & t, expr const & s) {
+ 
+@@ -1072,18 +1725,28 @@
  
  /* Return `true` if the types of the given expressions is an inductive datatype with an inductive datatype with a single constructor with no fields. */
  bool type_checker::is_def_eq_unit_like(expr const & t, expr const & s) {
--    expr t_type = whnf(infer_type(t));
++    if (is_sort(t) || is_pi(t) || is_lambda(t) || is_lit(t))
++        return false;
+     expr t_type = whnf(infer_type(t));
 -    expr I = get_app_fn(t_type);
 -    if (!is_constant(I) || !is_non_rec_structure(env(), const_name(I)))
-+    if (is_sort(t) || is_pi(t) || is_lambda(t) || is_lit(t))
++    expr const & I = get_app_fn(t_type);
++    if (!is_constant(I) || !m_st->m_const_cache.is_unit_like_inductive(env(), const_name(I)))
          return false;
 -    name ctor_name = head(env().get(const_name(I)).to_inductive_val().get_cnstrs());
 -    constructor_val ctor_val = env().get(ctor_name).to_constructor_val();
 -    if (ctor_val.get_nfields() != 0)
-+    expr t_type = whnf(infer_type(t));
-+    expr const & I = get_app_fn(t_type);
-+    if (!is_constant(I) || !m_st->m_const_cache.is_unit_like_inductive(env(), const_name(I)))
-         return false;
+-        return false;
      return is_def_eq_core(t_type, infer_type(s));
  }
  
@@ -1642,7 +1656,7 @@ index 5287d22..10fb565 100644
      scope_rec_depth guard;
      check_system("is_definitionally_equal", /* do_check_interrupted */ true);
      bool use_hash = true;
-@@ -1136,9 +1786,9 @@ bool type_checker::is_def_eq_core(expr const & t, expr const & s) {
+@@ -1136,9 +1799,9 @@
              return true;
      }
  
@@ -1655,7 +1669,7 @@ index 5287d22..10fb565 100644
      if (!is_eqp(t_n_n, t_n) || !is_eqp(s_n_n, s_n))
          return is_def_eq_core(t_n_n, s_n_n);
  
-@@ -1170,11 +1820,13 @@ bool type_checker::is_def_eq(expr const & t, expr const & s) {
+@@ -1170,11 +1833,13 @@
  
  expr type_checker::eta_expand(expr const & e) {
      buffer<expr> fvars;
@@ -1671,7 +1685,7 @@ index 5287d22..10fb565 100644
          it     = binding_body(it);
      }
      it = instantiate_rev(it, fvars.size(), fvars.data());
-@@ -1182,13 +1834,13 @@ expr type_checker::eta_expand(expr const & e) {
+@@ -1182,13 +1847,13 @@
      if (!is_pi(it_type)) return e;
      buffer<expr> args;
      while (is_pi(it_type)) {
@@ -1687,7 +1701,7 @@ index 5287d22..10fb565 100644
  }
  
  type_checker::type_checker(environment const & env, local_ctx const & lctx, diagnostics * diag, definition_safety ds):
-@@ -1196,14 +1848,23 @@ type_checker::type_checker(environment const & env, local_ctx const & lctx, diag
+@@ -1196,22 +1861,116 @@
      m_lctx(lctx), m_definition_safety(ds), m_lparams(nullptr) {
  }
  
@@ -1714,7 +1728,102 @@ index 5287d22..10fb565 100644
      src.m_st_owner = false;
  }
  
-@@ -1225,6 +1886,8 @@ void initialize_type_checker() {
++extern "C" uint8_t lean_turbo_interrupt_thrown(void);
++extern "C" void lean_turbo_clear_interrupt_thrown(void);
++
++/* Leaner (B399, B403, B403b): the states of the type checkers that this thread kept while deferral was on
++   (`lean_turbo_defer_kernel_frees`), which `lean_turbo_free_deferred_kernel_states` frees. A state holds the caches
++   of all that its check reduced, and freeing them takes about two thirds as long as filling them did, with no
++   interruption point: freed where the kernel stopped, or where a check ended just before its deadline, they kept the
++   answer for seconds past the deadline, and outlasted the tactic server's grace, which then ended the server
++   although the step had stopped in time. With deferral on, a state that an interruption unwinds is kept whole; any
++   other whose check can be stopped (`lean_turbo_stop_possible`) is freed a piece at a time, and what is left of it
++   is kept once the check is asked to stop (`lean_turbo_stop_requested`). A pool worker and the tactic server free
++   what they kept once they have answered, a lane of the tactic server, on whose thread it is kept, once the lane's
++   watchdog is disarmed. Only a stop keeps a state: after one, every later check of the request or step stops at
++   once, while a kernel error may be followed by more checks, whose states would then pile up. */
++LEAN_THREAD_VALUE(bool, g_defer_kernel_frees, false);
++LEAN_THREAD_PTR(std::vector<type_checker::state *>, g_deferred_states);
++
++/* The list, made when a first state is kept and deleted with the states, so that a thread that keeps none, such as
++   each lane's, leaves nothing behind. */
++static void free_deferred_states() {
++    if (std::vector<type_checker::state *> * states = g_deferred_states) {
++        g_deferred_states = nullptr;
++        for (type_checker::state * st : *states)
++            delete st;
++        delete states;
++    }
++}
++
++extern "C" uint8_t lean_turbo_stop_possible(void);
++extern "C" uint8_t lean_turbo_stop_requested(void);
++
++/* Release a cache of a type checker's state a piece at a time, asking between pieces whether the check has been asked
++   to stop; false once it has, with the rest of the cache left in it (B403). */
++template<class M> static bool release_unless_stopped(M & m) {
++    static constexpr unsigned piece = 1u << 12;
++    for (unsigned i = m.release(0, piece); i != 0; i = m.release(i, piece))
++        if (lean_turbo_stop_requested())
++            return false;
++    return true;
++}
++
+ type_checker::~type_checker() {
+-    if (m_st_owner)
+-        delete m_st;
++    if (!m_st_owner)
++        return;
++    /* An interruption unwinds the checker: its state is kept whole. Otherwise, if the check can be stopped, by a
++       deadline, a cancellation token or a worker's cancellation signal, the caches, which make most of a state, are
++       freed a piece at a time, in the order in which `~state` frees them, and what is left is kept once the check is
++       asked to stop: a check that ended just before its deadline or cancellation would otherwise free them past it
++       (B403, B403b). */
++    if (g_defer_kernel_frees &&
++        ((std::uncaught_exceptions() > 0 && lean_turbo_interrupt_thrown()) ||
++         (lean_turbo_stop_possible() &&
++          !(release_unless_stopped(m_st->m_rec_rule_rhs) && release_unless_stopped(m_st->m_unfold) &&
++            release_unless_stopped(m_st->m_failure) && release_unless_stopped(m_st->m_whnf) &&
++            release_unless_stopped(m_st->m_whnf_core) && release_unless_stopped(m_st->m_infer_type[1]) &&
++            release_unless_stopped(m_st->m_infer_type[0]))))) {
++        try {
++            if (!g_deferred_states)
++                g_deferred_states = new std::vector<type_checker::state *>();
++            g_deferred_states->push_back(m_st);
++            return;
++        } catch (...) {
++            // No room to keep it: freed here, as without deferral.
++        }
++    }
++    delete m_st;
+ }
+ 
++/* Turn deferral on or off for this thread. What it kept stays kept until `lean_turbo_free_deferred_kernel_states`;
++   turning it on forgets an interruption from before. */
++extern "C" LEAN_EXPORT obj_res lean_turbo_defer_kernel_frees(uint8 on, obj_arg) {
++    if (on)
++        lean_turbo_clear_interrupt_thrown();
++    g_defer_kernel_frees = on != 0;
++    return lean_io_result_mk_ok(lean_box(0));
++}
++
++/* Free the states this thread kept, and forget the interruption that kept them. */
++extern "C" LEAN_EXPORT obj_res lean_turbo_free_deferred_kernel_states(obj_arg) {
++    free_deferred_states();
++    lean_turbo_clear_interrupt_thrown();
++    return lean_io_result_mk_ok(lean_box(0));
++}
++
++/* Whether this thread keeps states for `lean_turbo_free_deferred_kernel_states` to free, whatever stopped their checks:
++   a deadline, a cancellation signal or a cancellation token (B410c). */
++extern "C" LEAN_EXPORT uint8_t lean_turbo_kernel_states_kept(void) {
++    return g_deferred_states != nullptr;
++}
++
+ inline static expr * new_persistent_expr_const(name const & n) {
+     expr * e = new expr(mk_const(n));
+     mark_persistent(e->raw());
+@@ -1225,6 +1984,8 @@
      mark_persistent(g_bool_true->raw());
      g_eager_reduce = new name{"eagerReduce"};
      g_dont_care    = new_persistent_expr_const("dontcare");
@@ -1723,7 +1832,7 @@ index 5287d22..10fb565 100644
      g_nat_zero     = new_persistent_expr_const({"Nat", "zero"});
      g_nat_succ     = new_persistent_expr_const({"Nat", "succ"});
      g_nat_add      = new_persistent_expr_const({"Nat", "add"});
-@@ -1252,6 +1915,7 @@ void finalize_type_checker() {
+@@ -1252,6 +2013,7 @@
      delete g_bool_true;
      delete g_eager_reduce;
      delete g_dont_care;

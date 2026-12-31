@@ -40,9 +40,6 @@ open Lean
 
 namespace Lean.Turbo.Engine.GraphIn
 
-/-- The trusted axioms, shared with every other checking path. -/
-def trustedAxioms : Array Name := Lean.Turbo.Engine.trustedAxiomNames
-
 /-! ## Level parsing -/
 
 private partial def scanToRParen (s : String) (p : String.Pos.Raw) : String.Pos.Raw :=
@@ -406,8 +403,8 @@ def validateDecl (env : Environment) (suffix : String) (d : Decl)
       .thmDecl { name := nm, levelParams := d.levels, type := ty, value := val }
   match kernelAdd env decl with
   | .error ex =>
-    let msg ← (ex.toMessageData {}).toString
-    stamp false (some s!"kernel rejected: {msg}") #[]
+    -- In the kernel's words, without the pretty printer: the graph is the client's, and may be ill-typed.
+    stamp false (some s!"kernel rejected: {kernelRejection ex}") #[]
   | .ok env' =>
     -- `decl` already kernel-checked `val : ty`; bind `nm` to `expected` by checking
     -- `mkConst nm (d.levels.map mkLevelParam) : expected` instead of re-checking `val` a second time.
@@ -425,7 +422,7 @@ def validateDecl (env : Environment) (suffix : String) (d : Decl)
     match axs? with
     | none => stamp false (some "axiom walk failed") #[]
     | some axs =>
-      let bad := if rl then axs.filter (fun a => !trustedAxioms.contains a) else #[]
+      let bad := if rl then untrustedAxioms axs else #[]
       stamp bad.isEmpty
         (if bad.isEmpty then none else some s!"depends on untrusted axioms: {bad.toList}")
         (axs.map (·.toString))

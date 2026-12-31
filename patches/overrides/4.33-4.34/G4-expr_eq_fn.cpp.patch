@@ -1,8 +1,7 @@
 diff --git a/src/kernel/expr_eq_fn.cpp b/src/kernel/expr_eq_fn.cpp
-index fc157a3..03ca5fb 100644
 --- a/src/kernel/expr_eq_fn.cpp
 +++ b/src/kernel/expr_eq_fn.cpp
-@@ -3,10 +3,14 @@ Copyright (c) 2014 Microsoft Corporation. All rights reserved.
+@@ -3,10 +3,14 @@
  Released under Apache 2.0 license as described in the file LICENSE.
  
  Author: Leonardo de Moura
@@ -17,7 +16,7 @@ index fc157a3..03ca5fb 100644
  #include "runtime/interrupt.h"
  #include "runtime/thread.h"
  #include "kernel/expr.h"
-@@ -14,6 +18,140 @@ Author: Leonardo de Moura
+@@ -14,7 +18,141 @@
  #include "util/alloc.h"
  
  namespace lean {
@@ -68,7 +67,7 @@ index fc157a3..03ca5fb 100644
 +}
 +} // namespace
 +
-+/**
+ /**
 +\brief Set of already compared expression pairs. The table starts inline so that comparing small
 +terms never touches the heap; it only spills to the heap for large shared DAGs.
 +*/
@@ -155,10 +154,11 @@ index fc157a3..03ca5fb 100644
 +    }
 +};
 +
- /**
++/**
  \brief Functional object for comparing expressions.
  
-@@ -22,116 +160,199 @@ binder information attached to lambda and Pi expressions
+ Remark if CompareBinderInfo is true, then functional object will also compare
+@@ -22,116 +160,215 @@
  */
  template<bool CompareBinderInfo>
  class expr_eq_fn {
@@ -181,7 +181,23 @@ index fc157a3..03ca5fb 100644
 -            return true;
 -        m_cache->insert(key);
 -        return false;
--    }
++
++    /* Subterms shallower than this are recompared rather than cached: the bookkeeping costs
++       more than the comparison, and the recomparison of such a node is bounded by its size. */
++    static constexpr unsigned CACHE_MIN_DEPTH = 3;
++
++    inline bool apply_child(lean_object * ca, lean_object * cb) {
++        if (ca == cb) return true;
++        uint64_t da = expr_data_raw(ca);
++        uint64_t db = expr_data_raw(cb);
++        if (static_cast<uint32_t>(da) != static_cast<uint32_t>(db)) return false;
++        uint8_t ka = lean_ptr_tag(ca);
++        if (ka != lean_ptr_tag(cb)) return false;
++        expr_kind k = static_cast<expr_kind>(ka);
++        if (k <= expr_kind::Const || k == expr_kind::Lit)
++            return eq_leaf_raw(ca, cb, k);
++        return apply_compound(ca, cb, k, static_cast<unsigned>((da >> 32) & 255), false);
+     }
 -    bool apply(expr const & a, expr const & b, bool root = false) {
 -        if (is_eqp(a, b))          return true;
 -        if (hash(a) != hash(b))    return false;
@@ -234,23 +250,6 @@ index fc157a3..03ca5fb 100644
 -                curr_a = &app_fn(*curr_a);
 -                curr_b = &app_fn(*curr_b);
 +
-+    /* Subterms shallower than this are recompared rather than cached: the bookkeeping costs
-+       more than the comparison, and the recomparison of such a node is bounded by its size. */
-+    static constexpr unsigned CACHE_MIN_DEPTH = 3;
-+
-+    inline bool apply_child(lean_object * ca, lean_object * cb) {
-+        if (ca == cb) return true;
-+        uint64_t da = expr_data_raw(ca);
-+        uint64_t db = expr_data_raw(cb);
-+        if (static_cast<uint32_t>(da) != static_cast<uint32_t>(db)) return false;
-+        uint8_t ka = lean_ptr_tag(ca);
-+        if (ka != lean_ptr_tag(cb)) return false;
-+        expr_kind k = static_cast<expr_kind>(ka);
-+        if (k <= expr_kind::Const || k == expr_kind::Lit)
-+            return eq_leaf_raw(ca, cb, k);
-+        return apply_compound(ca, cb, k, static_cast<unsigned>((da >> 32) & 255), false);
-+    }
-+
 +    // Precondition: `a != b`, `hash(a) == hash(b)`, `kind(a) == kind(b) == k`, and `k` is compound.
 +    bool apply_compound(lean_object * a, lean_object * b, expr_kind k, unsigned depth, bool root) {
 +        while (true) {
@@ -258,7 +257,8 @@ index fc157a3..03ca5fb 100644
 +                !lean_is_exclusive(a) && !lean_is_exclusive(b) &&
 +                m_cache.insert(a, b)) {
 +                return true;
-+            }
+             }
+-            return apply(*curr_a, *curr_b);
 +            /*
 +               We increase the number of heartbeats here because some code (e.g., `simp`) may spend a lot of time comparing
 +               `Expr`s (e.g., checking a cache with many collisions) without allocating any significant amount of memory.
@@ -383,9 +383,8 @@ index fc157a3..03ca5fb 100644
 +            }
 +            default:
 +                lean_unreachable(); // LCOV_EXCL_LINE
-             }
--            return apply(*curr_a, *curr_b);
--        }
++            }
+         }
 -        case expr_kind::Lambda: case expr_kind::Pi:
 -            return
 -                apply(binding_domain(a), binding_domain(b)) &&
@@ -399,7 +398,7 @@ index fc157a3..03ca5fb 100644
 -                apply(let_body(a), let_body(b)) &&
 -                let_nondep(a) == let_nondep(b) &&
 -                (!CompareBinderInfo || let_name(a) == let_name(b));
-         }
+-        }
 -        lean_unreachable(); // LCOV_EXCL_LINE
      }
  public:
@@ -408,34 +407,50 @@ index fc157a3..03ca5fb 100644
 -        if (m_cache) delete m_cache;
 -        if (m_counter > 0) add_heartbeats(m_counter);
 +        if (m_counter > 0) lean_get_tls()->heartbeat += m_counter;
-+    }
-+    bool operator()(lean_object * a, lean_object * b, expr_kind k) {
-+        return apply_compound(a, b, k, 0, true);
      }
 -    bool operator()(expr const & a, expr const & b) { return apply(a, b, true); }
++    bool operator()(lean_object * a, lean_object * b, expr_kind k) {
++        return apply_compound(a, b, k, 0, true);
++    }
  };
  
 -bool is_equal(expr const & a, expr const & b) {
 -    return expr_eq_fn<false>()(a, b);
++/* Leaner: an `expr_eq_fn` is made only here, out of line. It holds `expr_pair_set`'s inline table (1 KB): inlined,
++   the table was part of the caller's frame, and the kernel's recursive functions (`whnf`, `whnf_core`,
++   `lazy_delta_reduction_step`, ...) inline `is_equal` (ThinLTO), so each level of a nested reduction took one or more
++   tables, and the kernel ran out of stack far sooner than Lean's: with a 64 MB stack, after about a ninth of Lean's
++   depth on a `Nat.add` chain (B866). Pointer/tag/hash checks happen in the inline wrappers (`expr_eq_fn.h`) and below
++   before the out-of-line call. */
++#if defined(_MSC_VER)
++#define LEAN_EXPR_EQ_OUT_OF_LINE __declspec(noinline)
++#else
++#define LEAN_EXPR_EQ_OUT_OF_LINE __attribute__((noinline))
++#endif
++
 +template<bool CompareBinderInfo>
-+__attribute__((noinline))
-+static uint8 is_equal_dispatch_raw(lean_object * a, lean_object * b) {
++LEAN_EXPR_EQ_OUT_OF_LINE static uint8 expr_eq_compound(lean_object * a, lean_object * b, expr_kind k) {
++    return expr_eq_fn<CompareBinderInfo>()(a, b, k);
+ }
+-bool is_bi_equal(expr const & a, expr const & b) {
+-    return expr_eq_fn<true>()(a, b);
++
++template<bool CompareBinderInfo>
++LEAN_EXPR_EQ_OUT_OF_LINE static uint8 is_equal_dispatch_raw(lean_object * a, lean_object * b) {
 +    // Caller already verified `a != b`, `hash(a) == hash(b)`, and `tag(a) == tag(b)`.
 +    expr_kind k = static_cast<expr_kind>(lean_ptr_tag(a));
 +    if (k <= expr_kind::Const || k == expr_kind::Lit)
 +        return eq_leaf_raw(a, b, k);
-+    return expr_eq_fn<CompareBinderInfo>()(a, b, k);
-+}
-+
-+bool is_equal_core(expr const & a, expr const & b) {
-+    return is_equal_dispatch_raw<false>(a.raw(), b.raw());
- }
--bool is_bi_equal(expr const & a, expr const & b) {
--    return expr_eq_fn<true>()(a, b);
-+bool is_bi_equal_core(expr const & a, expr const & b) {
-+    return is_equal_dispatch_raw<true>(a.raw(), b.raw());
++    return expr_eq_compound<CompareBinderInfo>(a, b, k);
  }
  
++bool is_equal_core(expr const & a, expr const & b) {
++    return is_equal_dispatch_raw<false>(a.raw(), b.raw());
++}
++bool is_bi_equal_core(expr const & a, expr const & b) {
++    return is_equal_dispatch_raw<true>(a.raw(), b.raw());
++}
++
  extern "C" LEAN_EXPORT uint8 lean_expr_eqv(b_obj_arg a, b_obj_arg b) {
 -    return expr_eq_fn<false>()(TO_REF(expr, a), TO_REF(expr, b));
 +    if (a == b) return 1;

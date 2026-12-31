@@ -23,18 +23,6 @@ private unsafe def ptrEqFastUnsafe {α : Type} (a b : @& α) : Bool := ptrEq a b
 @[implemented_by ptrEqFastUnsafe]
 private def ptrEqFast {α : Type} (_a _b : @& α) : Bool := false
 
-private builtin_initialize inSharedScopeCacheRef : IO.Ref (Options × Bool) ← IO.mkRef ({}, false)
-
-/-- Fast check for `synthInstance.sharedScope != 0` with a 1-slot pointer-identity cache.
-Stage0-safe: never invokes any native `lean_turbo_*` symbol. -/
-private def inSharedScope (opts : Options) : BaseIO Bool := do
-  let (lastOpts, lastVal) ← inSharedScopeCacheRef.get
-  if ptrEqFast lastOpts opts then
-    return lastVal
-  let v := opts.get `synthInstance.sharedScope (0 : Nat) != 0
-  inSharedScopeCacheRef.set (opts, v)
-  return v
-
 namespace Simp
 
 register_builtin_option backward.dsimp.proofs : Bool := {
@@ -273,7 +261,7 @@ private def reduceStep (e : Expr) : SimpM Expr := do
       if inner'.isApp then
         if let .const fName _ := inner'.getAppFn then
           let mayIota ←
-            if ← inSharedScope (← getOptions) then
+            if Lean.hasTurboRuntime then
               pure ((← Lean.Meta.getConstKindFlags (← getEnv) fName) &&& (0x06 : UInt8) != 0)
             else
               pure true
@@ -288,7 +276,7 @@ private def reduceStep (e : Expr) : SimpM Expr := do
     let mayUnfoldCfg := cfg.autoUnfold || ctx.isDeclToUnfold fName
     if !cfg.proj && !mayUnfoldCfg then
       return e
-    if ← inSharedScope (← getOptions) then
+    if Lean.hasTurboRuntime then
       let flags ← Lean.Meta.getConstKindFlags (← getEnv) fName
       let isProj := flags &&& (0x01 : UInt8) != 0
       let mayProj := cfg.proj && isProj
@@ -337,7 +325,7 @@ private def reduceStep (e : Expr) : SimpM Expr := do
     let mayUnfoldCfg := cfg.autoUnfold || ctx.isDeclToUnfold fName
     if !cfg.proj && !cfg.iota && !mayUnfoldCfg then
       return e
-    if ← inSharedScope (← getOptions) then
+    if Lean.hasTurboRuntime then
       let flags ← Lean.Meta.getConstKindFlags (← getEnv) fName
       let isProj := flags &&& (0x01 : UInt8) != 0
       let isRecOrMatch := flags &&& (0x06 : UInt8) != 0
@@ -911,150 +899,10 @@ def simpCore (e : Expr) (ctx : Simp.Context) (simprocs : SimprocsArray := #[]) (
   | none   => Simp.mainCore e ctx s (methods := Simp.mkDefaultMethodsCore simprocs)
   | some d => Simp.mainCore e ctx s (methods := Simp.mkMethods simprocs d (wellBehavedDischarge := false))
 
-@[extern "lean_turbo_same_structure"]
-private opaque sameStructure {α : Type} (a b : @& α) : Bool
-
-@[extern "lean_turbo_structure_hash"]
-private opaque structureHash {α : Type} (a : @& α) : UInt64
-
-/-- What `simp` returned, with what it read: `ctx` without its local context indices.
-Holding `lctx`, `eAssign`, and `lAssign` keeps their addresses alive for O(1) pointer-equality validation. -/
-private structure SimpMemo where
-  ctx : Simp.Context
-  insts : LocalInstances
-  opts : Options
-  lctx : LocalContext
-  eAssign : PHashMap MVarId Expr
-  lAssign : PHashMap LMVarId Level
-  reads : ObjectReads
-  result : Simp.Result
-  used : Simp.UsedSimps
-
-@[extern "lean_turbo_app_memo_find"]
-private opaque simpMemoFind (t : @& Expr) (config extra : UInt64) (insts : @& LocalInstances)
-    (env : @& Environment) (opts : @& Options) : BaseIO (Option SimpMemo)
-
-@[extern "lean_turbo_app_memo_store"]
-private opaque simpMemoStore (t : @& Expr) (config extra : UInt64) (insts : @& LocalInstances)
-    (env : @& Environment) (opts : @& Options) (value : @& SimpMemo) : BaseIO Bool
-
-/-- The fixed key parts of the table, which `SimpMemo.holds` compares by data instead. -/
-private def simpMemoInsts : LocalInstances := #[]
-private def simpMemoOpts : Options := {}
-
-/-- The number in the key: fresh simp sets of equal data have equal hashes. The top bit keeps these entries
-apart from those of `mkAppM`, in the same table. -/
-private def simpMemoExtra (ctx : Simp.Context) (mcfg : Context) : UInt64 :=
-  mixHash mcfg.defEqFailureExtra (structureHash ctx) ||| ((1 : UInt64) <<< 63)
-
-private def SimpMemo.holds (memo : SimpMemo) (ctx : Simp.Context) (mcfg : Context) (opts : Options)
-    (mctx : MetavarContext) : Bool :=
-  (ptrEqFast memo.ctx ctx || sameStructure memo.ctx ctx) &&
-  (ptrEqFast memo.insts mcfg.localInstances || sameStructure memo.insts mcfg.localInstances) &&
-  (ptrEqFast memo.opts opts || sameStructure memo.opts opts) &&
-  (if ptrEqFast memo.lctx mcfg.lctx then
-    (memo.reads.exprs.isEmpty && memo.reads.levels.isEmpty) ||
-    (ptrEqFast memo.eAssign mctx.eAssignment && ptrEqFast memo.lAssign mctx.lAssignment) ||
-    memo.reads.holds mcfg.lctx mctx
-  else
-    memo.reads.holds mcfg.lctx mctx)
-
-/-- Bounded pointer-keyed cache for `PHashSet Origin` global-only checks. Owning each cached set
-keeps its address alive while cached. -/
-private builtin_initialize globalLemmasCacheRef :
-    IO.Ref (Array (PHashSet Origin × Bool)) ← IO.mkRef #[]
-
-private def lemmaNamesGlobalOnly (s : PHashSet Origin) : BaseIO Bool := do
-  let cache ← globalLemmasCacheRef.get
-  for (cached, ok) in cache do
-    if ptrEqFast cached s then
-      return ok
-  let ok : Bool := Id.run do
-    for o in s do
-      unless o matches .decl .. do
-        return false
-    return true
-  globalLemmasCacheRef.modify fun cache =>
-    let cache := if cache.size >= 16 then #[] else cache
-    if cache.any (fun (c, _) => ptrEqFast c s) then cache else cache.push (s, ok)
-  return ok
-
-/-- Whether all lemmas of `ctx` are global: a local one could read any local declaration. -/
-private def globalLemmasOnly (ctx : Simp.Context) : BaseIO Bool := do
-  for thms in ctx.simpTheorems do
-    unless ← lemmaNamesGlobalOnly thms.lemmaNames do
-      return false
-  return true
-
-/-- Keeps what `simp` returned for a term without metavariables. -/
-private def rememberSimp (e : Expr) (ctx : Simp.Context) (extra : UInt64) (env : Environment)
-    (numPostponed lctxReads : Nat) (r : Simp.Result) (used : Simp.UsedSimps) : MetaM Unit := do
-  let opts ← getOptions
-  if r.expr.hasMVar || (r.proof?.any (·.hasMVar)) || numPostponed != (← getNumPostponed) then return
-  if opts.hasTrace || (unsafe !ptrEq env (← getEnv)) then return
-  if lctxReads != (← Simp.simpLCtxReadsRef.get) then return
-  let mcfg ← read
-  let mctx ← getMCtx
-  let seeds := #[e, r.expr] ++ r.proof?.toArray ++ mcfg.localInstances.map (·.fvar)
-  let some reads := readsOf? mcfg.lctx mctx seeds | return
-  let memo : SimpMemo := {
-    ctx, insts := mcfg.localInstances, opts,
-    lctx := mcfg.lctx, eAssign := mctx.eAssignment, lAssign := mctx.lAssignment,
-    reads, result := r, used
-  }
-  discard <| simpMemoStore e mcfg.configKey extra simpMemoInsts env simpMemoOpts memo
-
-/-- What `simp` returned for `e` if all it read is unchanged. -/
-private def rememberedSimp? (e : Expr) (ctx : Simp.Context) (extra : UInt64) : MetaM (Option SimpMemo) := do
-  let mcfg ← read
-  let some memo ← simpMemoFind e mcfg.configKey extra simpMemoInsts (← getEnv) simpMemoOpts
-    | return none
-  return if memo.holds ctx mcfg (← getOptions) (← getMCtx) then some memo else none
-
-/-- Whether this call of `simp` may be remembered: in a checked run, on a term without metavariables, with no
-simproc to run (`simp only` passes an empty set) and no discharger, which could read anything. The options are
-read first: the bootstrap compiler interprets `simp`, and has none of the memo's natives. -/
-private def simpMemoApplies (e : Expr) (simprocs : SimprocsArray) (discharge? : Option Simp.Discharge) : MetaM Bool := do
-  if discharge?.isSome || e.hasMVar then return false
-  unless ← inSharedScope (← getOptions) do return false
-  unless simprocs.all (fun s => s.pre.root.isEmpty && s.post.root.isEmpty) do return false
-  return (← read).keepsDefEqFailures && !(← isDiagnosticsEnabled)
-
-/-- `simpCore` starting from no used lemmas, finding or keeping its outcome. -/
-private def simpRemembering (e : Expr) (ctx : Simp.Context) (simprocs : SimprocsArray) (discharge? : Option Simp.Discharge)
-    (diag : Simp.Diagnostics) : MetaM (Simp.Result × Stats) := do
-  unless ← globalLemmasOnly ctx do
-    let (r, s) ← simpCore e ctx simprocs discharge? { diag }
-    return (r, { s with })
-  let keyCtx := ctx.withoutLctxInitIndices
-  let extra := simpMemoExtra keyCtx (← read)
-  if let some memo ← rememberedSimp? e keyCtx extra then return (memo.result, { usedTheorems := memo.used, diag })
-  let env ← getEnv
-  let numPostponed ← getNumPostponed
-  let lctxReads ← Simp.simpLCtxReadsRef.get
-  let (r, s) ← simpCore e ctx simprocs discharge? { diag }
-  rememberSimp e keyCtx extra env numPostponed lctxReads r s.usedTheorems
-  return (r, { s with })
-
-/-- `init` with the lemmas of `stats` after its own, as recording them along the way would have it. Lemmas used
-are only reported, so a run does not depend on those it starts from. -/
-private def addUsed (init : Simp.State) (stats : Stats) : MetaM Stats := do
-  if init.usedTheorems.size == 0 then return stats
-  let usedTheorems := stats.usedTheorems.toArray.foldl Simp.UsedSimps.insert init.usedTheorems
-  Simp.recordSimpUses { usedTheorems }
-  return { stats with usedTheorems }
-
-private def simpMemoizing (e : Expr) (ctx : Simp.Context) (simprocs : SimprocsArray) (discharge? : Option Simp.Discharge)
-    (init : Simp.State) : MetaM (Simp.Result × Stats) := do
-  unless ← simpMemoApplies e simprocs discharge? do
-    let (r, s) ← simpCore e ctx simprocs discharge? init
-    return (r, { s with })
-  let (r, stats) ← simpRemembering e ctx simprocs discharge? init.diag
-  return (r, ← addUsed init stats)
-
 def simp (e : Expr) (ctx : Simp.Context) (simprocs : SimprocsArray := #[]) (discharge? : Option Simp.Discharge := none)
     (stats : Stats := {}) : MetaM (Simp.Result × Stats) := do profileitM Exception "simp" (← getOptions) do
-  simpMemoizing e ctx simprocs discharge? { stats with }
+  let (r, s) ← simpCore e ctx simprocs discharge? { stats with }
+  return (r, { s with })
 
 def dsimp (e : Expr) (ctx : Simp.Context) (simprocs : SimprocsArray := #[])
     (stats : Stats := {}) : MetaM (Expr × Stats) := do profileitM Exception "dsimp" (← getOptions) do

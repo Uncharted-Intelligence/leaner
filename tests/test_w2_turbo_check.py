@@ -293,11 +293,12 @@ class TacticEngineTests(unittest.TestCase):
             # Server still works after timeout and proves the goal cleanly.
             ok = p.call(op="apply", state=root["state"], tactic="trivial", timeout_ms=5000)
             self.assertTrue(ok.get("proved"), ok)
-            # `synthInstance.sharedScope` is blocked in tactic candidates even without --strict.
+            # `synthInstance.sharedScope` is hidden/blocked in tactic candidates even without --strict (B734).
             bad_opt = p.call(op="apply", state=root["state"],
                              tactic="set_option synthInstance.sharedScope 0 in trivial")
             self.assertFalse(bad_opt["ok"], bad_opt)
-            self.assertIn("reserved", bad_opt.get("error", ""), bad_opt)
+            err_lower = bad_opt.get("error", "").lower()
+            self.assertTrue("unknown option" in err_lower or "reserved" in err_lower, bad_opt)
 
     def test_incremental_ppgoal_and_lazy_render_and_mvar_invalidation(self) -> None:
         with TacticClient() as p:

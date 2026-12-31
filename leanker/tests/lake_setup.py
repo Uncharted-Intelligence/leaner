@@ -43,10 +43,10 @@ def snapshot(project):
     return result
 
 
-def exercise(project, command):
+def exercise(project, command, extra_env=None):
     shutil.rmtree(project / ".lake/build", ignore_errors=True)
     base = project / "Base.lean"
-    env = dict(os.environ, LAKE_ARTIFACT_CACHE="false", LEAN_NUM_THREADS="2")
+    env = dict(os.environ, LAKE_ARTIFACT_CACHE="false", LEAN_NUM_THREADS="2", **(extra_env or {}))
     states = []
     for n in (1, 2):
         base.write_text(f"module\npublic def base : Nat := {n}\n")
@@ -103,12 +103,19 @@ def exercise_providers(project, command, *, warm=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lake", required=True, type=Path)
-    parser.add_argument("--reference-lake", type=Path, help="unmodified SDK Lake for an independent setup comparison")
+    parser.add_argument("--reference-lake", type=Path,
+                        help="Lean's own Lake of the same version, run with this toolchain's lean, for an independent "
+                             "comparison of setup files and outputs")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="leanker-lake-setup-") as path:
         project = Path(path)
         setup_project(project)
-        stock = exercise(project, [args.reference_lake.resolve(strict=True)]) if args.reference_lake else []
+        # The reference Lake runs this toolchain's `lean` (Lake's own LAKE_OVERRIDE_LEAN), so that only the Lakes
+        # differ: Lean's `lean` maps `.olean` data at other addresses than Leaner's, so its files never match.
+        sysroot = args.lake.resolve().parent.parent
+        reference_env = {"LAKE_OVERRIDE_LEAN": "true", "LEAN_SYSROOT": str(sysroot)}
+        stock = (exercise(project, [args.reference_lake.resolve(strict=True)], reference_env)
+                 if args.reference_lake else [])
         baseline = exercise(project, [args.lake.resolve(), "--fresh"])
         shared = exercise(project, [args.lake.resolve(), "--warm-prefix", "Common", "--workers", "2"])
         for index, (a, b) in enumerate(zip(stock, shared)):

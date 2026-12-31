@@ -29,6 +29,9 @@ Plain `lean` never sets either, and reads a zero.
 /-- `0`: not interrupted; `1`: cancelled by signal; `2`: the deadline has passed. -/
 @[extern "lean_turbo_interrupted"] opaque interrupted : BaseIO UInt8
 @[extern "lean_turbo_cancel_requested"] opaque cancelRequested : BaseIO Bool
+/-- Whether this process can be interrupted: a checker's worker, which installed the cancellation handler. Otherwise,
+as in plain `lean`, `interrupted` is always `0`. -/
+@[extern "lean_turbo_armed"] opaque armed : BaseIO Bool
 /-- The monotonic clock the deadlines are instants of, in nanoseconds. -/
 @[extern "lean_turbo_clock_ns"] opaque clockNs : BaseIO UInt64
 /-- The instant `ms` milliseconds from now on the clock of `clockNs`. A span that clock's 64 bits cannot hold
@@ -103,6 +106,236 @@ restored until it ends. -/
   scopeSavedStates do
     (noteSavedState : BaseIO Unit)
     x
+
+/--
+`some` while the checker checks a whole file (`Lean.Turbo.checkFile`): the `example`s elaborated so far, each
+with the environment before it and the one it was added to, which `example` then discards. The checker reads
+their axioms, as it reads those of the file's declarations, whatever command elaborated them (`#guard_msgs in`,
+a macro). Plain `lean` never sets it.
+-/
+builtin_initialize fileExamples : IO.Ref (Option (Array (Environment × Environment))) ← IO.mkRef none
+
+/--
+Whether a theorem is elaborated as `lean` elaborates it with `Elab.async` on (`elabAsync`), though in order, and a
+command's linters run as `lean` runs them then. That is so while the checker checks a whole file (`fileExamples` is
+set), wherever the file's own options have `Elab.async` on: `lean` turns it on for a file (`runFrontend`), and so
+does the checker (`Lean.Turbo.checkFile`), so a file's code that reads it finds it on, and a file that turns it off,
+or erases it from its scope's options (a metaprogram, Mathlib's `unset_option`), is elaborated synchronously from
+there on, as in `lean`. Each reader of the option that starts a task in `lean` (`addDecl`, `compileDecls`,
+`elabMutualDef`, `runLintersAsync`, `runStatefulLintersAsync`) takes this path first. Options a metaprogram builds
+for itself (`CoreM.toIO` with `{}`) have it off, and run synchronously, as they do in `lean`: a kernel error there
+is the exception it is in `lean`, not a task's message that the metaprogram's state discards. On that path a
+theorem's signature, universe levels included, is fixed before its proof, and a private theorem is exported under
+the command's `backward.privateInPublic`. Its proof is elaborated by the task `lean` would start, run on this thread
+before the theorem's attributes are applied: in a copy of the command's state, with the exception that ends the
+proof logged as `lean` logs it; an interruption that the checker made (`Turbo.interrupted`) ends the command, one
+that the proof's own code threw is dropped there, as in `lean`. The proof's info trees then take the place of their
+hole, and its messages are the task's snapshot, as in `lean`. The attributes are not charged the proof's heartbeats.
+Every declaration is added and compiled by the task `lean` starts for it (`addDecl`, `compileDecls`), run at once:
+the name generators fork for it, so the names generated after it are `lean`'s, and its messages, an error that ends
+it included, are its snapshot, as in `lean`. A command's linters run in the task `lean` starts for them, run here at
+once when the command's snapshot tasks have ended (`Elab.Command.elabCommandTopLevel`, `runLintersAsync`), and as
+`lean` runs it while one of them has not, such as a task of an enclosing command, which may end only after this one:
+on a copy of its state whose log holds its messages and its tasks', marked reported, so the linters see what they
+see in `lean`, cannot erase it, and report only their own messages, after the command's. Snapshot tasks keep their
+messages, as in `lean`, so a command that elaborates others (`elabCommandTopLevel` twice) cannot erase a proof's.
+-/
+def inOrderAsync (opts : Options) : IO Bool :=
+  return opts.getBool `Elab.async && (← fileExamples.get).isSome
+
+/--
+Whether `t` has ended, waiting for it until it does or the check is interrupted (`interrupted`: its deadline or a
+cancellation). `IO.wait` and `Task.get` cannot be interrupted, and a task may never end, such as one that waits for
+what a later command does: a check that waits for its tasks (`Lean.Elab.Command.elabCommandTopLevel`,
+`Lean.Turbo.checkFile`) would wait past its deadline until its worker was killed. Not charged as heartbeats: polling
+is no work of `lean`'s.
+-/
+def waitEnded (t : Task α) : BaseIO Bool := do
+  if ← IO.hasFinished t then return true
+  let heartbeats ← IO.getNumHeartbeats
+  let mut ended := false
+  repeat
+    if ← IO.hasFinished t then
+      ended := true
+      break
+    if (← interrupted) != 0 then break
+    IO.sleep 1
+  IO.setNumHeartbeats heartbeats
+  return ended
+
+/--
+How many runs of the code of a task that `lean` starts each thread (by `IO.getTID`) is in, run at once
+(`inOrderAsync`, `runEmulated`). A cancellation token set by such a run is set in `lean` by the task, on another
+thread, after the command has returned and `lean` has read the token (`Lean.Turbo.checkFile` ends a file at a
+command that sets its own token, as `lean` does).
+-/
+builtin_initialize emulatedDepthsRef : IO.Ref (Array (UInt64 × Nat)) ← IO.mkRef #[]
+
+/-- Counts this thread into a run of `runEmulated` (`up`) or out of one. Not charged as heartbeats: it is no work of
+`lean`'s. -/
+private def changeEmulatedDepth (up : Bool) : BaseIO Unit := do
+  let heartbeats ← IO.getNumHeartbeats
+  let tid ← IO.getTID
+  emulatedDepthsRef.modify fun depths =>
+    match depths.findIdx? (·.1 == tid), up with
+    | some i, true => depths.set! i (tid, depths[i]!.2 + 1)
+    | some i, false => if depths[i]!.2 ≤ 1 then depths.eraseIdx! i else depths.set! i (tid, depths[i]!.2 - 1)
+    | none, true => depths.push (tid, 1)
+    | none, false => depths
+  IO.setNumHeartbeats heartbeats
+
+/-- Sets this thread's kernel heartbeat count to `n` and returns the count it replaces (`runtime/interrupt.cpp`): the
+count that the kernel's heartbeat limit reads, which `lean` starts at 0 in each task. -/
+@[extern "lean_turbo_swap_kernel_heartbeats"]
+opaque swapKernelHeartbeats (n : USize) : BaseIO USize
+
+@[extern "lean_turbo_info_trees_left_out"] opaque infoTreesLeftOutNative : BaseIO Bool
+@[extern "lean_turbo_swap_info_trees_left_out"] opaque swapInfoTreesLeftOutNative (leftOut : Bool) : BaseIO Bool
+
+/-- Whether the checker leaves out, in the text that this thread elaborates, the info trees that `lean` has there. It
+leaves them out from the start, for speed, except where the text, or the trusted header it follows, names what reads
+them for a verdict (`Lean.Turbo.readsInfoTrees`), or where the linters run, which read them. Where it leaves them out,
+their bookkeeping is done without them where it decides a verdict: a tactic drops the goals it solved, as `lean`'s does
+where it records the tactic's info (`Elab.Tactic.withTacticInfoContext`, B939), and a theorem's proof has none, where
+the task in which `lean` elaborates it would start with them (`elabMutualDef`, B937); where it keeps them and code
+turned them off, a tactic keeps the goals it solved, as `lean`'s does without them, and a theorem's proof has them
+again, as in that task. Where `lean`'s own code turns them off around tactics of the text, in the documentation's code
+suggesters, the checker leaves none out (`withInfoTreesNotLeftOut`, B972). The checker sets it for the length of each
+text it elaborates, a candidate's (`Lean.Turbo.runText`), a proof's (`checkProofOfMentioned`), a tactic server's step
+(`Engine.runCmdM`) or a trusted statement (`expectedType`, B961), on the thread that elaborates it, each thread having
+its own: one process elaborates texts on several threads at once, as a batch's trusted headers before its workers fork
+(`--warm-contexts`, B943). A task made by `Core.wrapAsync` (`asTask`, `TacticM.par`, a theorem's proof) or
+`Command.wrapAsync` runs with the flag of the thread that made it (`withInfoTreesLeftOutOf`, B962, B966), and so does
+one that code starts by hand with `IO.asTask`, `IO.mapTask` or `IO.bindTask` where the thread that starts it has the
+flag set or belongs to an elaboration that logs its charges (`runtime/io.cpp`, B978); elsewhere such a task runs with
+the flag of the thread that runs it, as in Lean (B987). One started with `Task.spawn`, `Task.map` or `Task.bind`, of a
+pure function that runs a monad by hand, has the flag of the thread that made it where tasks run on that thread, as in a
+pool's workers, but has it unset where they run on another (`--mt-workers`, `--mode inline`, the resident checker's
+`--mt-worker`, the tactic server, a batch's trusted headers and statements with `--warm-contexts`), and there its
+tactics keep the goals they solved where `lean`'s drop them (B968, B976, B987). Elsewhere, in Leaner's `lean`, `lake`
+and language server, nothing sets it, and Lean's info trees are as stock's (B951). The bootstrap compiler, which
+interprets this module, has none. -/
+@[inline] def infoTreesLeftOut : BaseIO Bool :=
+  if !hasTurboRuntime then pure false else infoTreesLeftOutNative
+
+/-- Sets `infoTreesLeftOut` for this thread to `leftOut`, and returns what it was. -/
+@[inline] def swapInfoTreesLeftOut (leftOut : Bool) : BaseIO Bool :=
+  if !hasTurboRuntime then pure false else swapInfoTreesLeftOutNative leftOut
+
+/-- `act`, the code of a task, with this thread's `infoTreesLeftOut` set to `leftOut`, that of the thread that made the
+task, and put back after (`Core.wrapAsync`). In `lean`, the task's copy of the state has the info trees where the
+code that made it has them, and its tactics drop and keep the goals they solved as that code's do; on another thread,
+whose flag is unset, the checker's tactics kept the goals that `lean`'s drop where the checker left the trees out of the
+text (B962). Where the flag is already `leftOut`, as on the thread that made the task or everywhere in Leaner's `lean`,
+it runs `act` alone. -/
+@[inline] def withInfoTreesLeftOutOf {ε α : Type} (leftOut : Bool) (act : EIO ε α) : EIO ε α := do
+  if (← infoTreesLeftOut) == leftOut then
+    act
+  else
+    let saved ← swapInfoTreesLeftOut leftOut
+    try act finally discard (swapInfoTreesLeftOut saved : BaseIO Bool)
+
+/-- `x` with this thread's `infoTreesLeftOut` unset, and put back after: where `lean`'s own code turns its info trees off
+around code that can run tactics of the text, the code suggesters of documentation (`Lean.Doc.elabInline`, `elabBlock`).
+There `lean` has no info trees, so the checker leaves none out, and the tactics that run there keep the goals they
+solved, as `lean`'s do (B972). Where the flag is unset, as everywhere in Leaner's `lean`, it runs `x` alone. -/
+def withInfoTreesNotLeftOut {m : Type → Type} [Monad m] [MonadLiftT BaseIO m] [MonadFinally m] {α : Type}
+    (x : m α) : m α := do
+  if (← (infoTreesLeftOut : BaseIO Bool)) then
+    let saved ← (swapInfoTreesLeftOut false : BaseIO Bool)
+    try x finally discard (swapInfoTreesLeftOut saved : BaseIO Bool)
+  else
+    x
+
+/-- `x` with this thread's kernel heartbeat count started at 0, and put back after: where `lean` starts a task, for a
+command or a theorem's proof, whose count starts at 0, and the checker runs its code on this thread. The kernel's
+checks that `lean` makes in such a task (`Lean.Turbo.checkedAtOnce`) then count on from where they count in `lean`
+(B341). -/
+def withFreshKernelCount {m : Type → Type} [Monad m] [MonadLiftT BaseIO m] [MonadFinally m] {α : Type}
+    (x : m α) : m α := do
+  if !hasTurboRuntime then x else
+    let saved ← (swapKernelHeartbeats 0 : BaseIO USize)
+    try x finally discard (swapKernelHeartbeats saved : BaseIO USize)
+
+/-- Runs `act`, the code of a task that `lean` starts, at once on this thread (`inOrderAsync`), counted in
+`emulatedDepthsRef`. -/
+def runEmulated (act : BaseIO α) : BaseIO α := do
+  changeEmulatedDepth true
+  let a ← act
+  changeEmulatedDepth false
+  return a
+
+/-- Whether this thread is running the code of a task that `lean` starts (`runEmulated`). Not charged as
+heartbeats. -/
+def inEmulated : BaseIO Bool := do
+  let heartbeats ← IO.getNumHeartbeats
+  let tid ← IO.getTID
+  let inside := (← emulatedDepthsRef.get).any (·.1 == tid)
+  IO.setNumHeartbeats heartbeats
+  return inside
+
+/-!
+Recorded charges: heartbeats added for work the elaboration did not do, such as a shared instance answer charged
+what its search cost where it was found, or a reused snapshot what its elaboration cost. A charge stands for that
+work measured where it was done, which can be more than doing it here costs (`lean` checks a definitional equality
+again with its caches warm). While the checker elaborates a candidate, the runtime keeps the charges (`setChargeLog`),
+and an overflow of a heartbeat limit that the work alone does not reach is noted (`noteOverflow`), as is a count past
+half the elaborator's limit while charges stand (`noteNear`), since a charge can also be less than doing the work here
+costs, so that the checker elaborates the candidate again, doing the work (`Lean.Turbo.check`). Plain `lean` never
+turns the log on.
+-/
+
+/-- Turns this thread's log of recorded charges on (empty) or off. Returns whether, since it was turned on, a heartbeat
+limit overflowed that the work alone does not reach. -/
+@[extern "lean_turbo_set_charge_log"] opaque setChargeLog : Bool → BaseIO Bool
+/-- Logs a charge of the given heartbeats (second), made when the thread's count was the first. -/
+@[extern "lean_turbo_note_charge"] opaque noteCharge : UInt64 → UInt64 → BaseIO Unit
+@[extern "lean_turbo_note_overflow"] opaque noteOverflowAt : UInt64 → UInt64 → UInt64 → BaseIO Unit
+@[extern "lean_turbo_note_near"] opaque noteNearAt : UInt64 → BaseIO Unit
+@[extern "lean_turbo_note_estimates"] opaque noteEstimatesAt : UInt64 → UInt64 → UInt64 → BaseIO Unit
+
+/-- Charges `heartbeats` for work done elsewhere, as `IO.addHeartbeats` does, and logs the charge if the log is on. -/
+def charge (heartbeats : Nat) : BaseIO Unit := do
+  let before ← IO.getNumHeartbeats
+  IO.setNumHeartbeats (before + heartbeats)
+  if hasTurboRuntime then noteCharge before.toUInt64 heartbeats.toUInt64
+
+/-- Notes, if the log is on, that the heartbeat limit `max` overflowed at the count `now`, in the scope that began at
+the count `init`, when the work alone (the heartbeats since `init` without the charges made since then) is within
+`max`. -/
+def noteOverflow (init now max : Nat) : BaseIO Unit :=
+  if hasTurboRuntime then noteOverflowAt init.toUInt64 now.toUInt64 max.toUInt64 else pure ()
+
+/-- Notes, as `noteOverflow` notes an overflow that the work alone does not reach, that the count passed half the
+elaborator's heartbeat limit (`maxHeartbeats`), in the scope that began at the count `init`, when a charge was made
+since then: a charge can stand for less work than doing it here takes, so the checker elaborates the candidate again
+doing the work, and that elaboration decides (B371). A typeclass search's own limit (`synthInstance.maxHeartbeats`) is
+watched so only when it is set, not at its default (B374, `docs/performance.md`; see `noteEstimates`). -/
+def noteNear (init : Nat) : BaseIO Unit :=
+  if hasTurboRuntime then noteNearAt init.toUInt64 else pure ()
+
+/-- Notes, as `noteNear` does, that the count `now` passed half a typeclass search's limit `max` at its default, if
+steps that native code took since the count `init` are charged so much that the count would be past the limit did Lean
+count half as much again for each: what they are charged is an estimate. -/
+def noteEstimates (init now max : Nat) : BaseIO Unit :=
+  if hasTurboRuntime then noteEstimatesAt init.toUInt64 now.toUInt64 max.toUInt64 else pure ()
+
+/-- Notes that the run goes on from a state with the name generator `ngen`, of another run with the same beginning. What
+that run knew there of its variables holds for this one too, but not what it read of them later, nor what it knew of
+later ones, whose names this run gives to others (`Lean.Meta.noteDeclRead`). Counts no heartbeats. -/
+@[extern "lean_turbo_note_resumed"] opaque noteResumed (ngen : @& NameGenerator) : BaseIO Unit
+@[extern "lean_turbo_note_resumable"] opaque noteResumableNative (ngen : @& NameGenerator) : BaseIO Unit
+/-- Notes that the run is in a state with the name generator `ngen`, which another run may go on from (`noteResumed`).
+Counts no heartbeats. -/
+@[inline] def noteResumable (ngen : NameGenerator) : BaseIO Unit := do
+  if hasTurboRuntime then noteResumableNative ngen
+
+@[extern "lean_turbo_before_regions_freed"] private opaque beforeRegionsFreedNative (forget : BaseIO Unit) : BaseIO Unit
+/-- Registers `forget`, which empties memos that can hold an environment or what it imported. It runs before imported
+files are unmapped (`Environment.freeRegions`, `withImportModules`), at any time and on any thread: dropped later, what
+the memos hold would be read from freed memory (B844). For `builtin_initialize`. -/
+def beforeRegionsFreed (forget : BaseIO Unit) : BaseIO Unit :=
+  if hasTurboRuntime then beforeRegionsFreedNative forget else pure ()
 end Turbo
 register_builtin_option diagnostics : Bool := {
   defValue := false
@@ -440,27 +673,29 @@ instance : Elab.MonadInfoTree CoreM where
 @[inline] def modifyInstLevelValueCache (f : InstantiateLevelCache → InstantiateLevelCache) : CoreM Unit :=
   modifyCache fun ⟨c₁, c₂⟩ => ⟨c₁, f c₂⟩
 
+/-- Notes for native code that answers for Lean, and charges what Lean would count (`library/copy_counts.h`), that the
+run with the state `s` is to keep the type of the constant `c`, or its value, at the universes `us`, in place of that at
+others. -/
+@[extern "lean_turbo_note_instance"]
+private opaque noteInstance (s : @& IO.Ref State) (c : @& Name) (us : @& List Level) (value : Bool) : BaseIO Unit
+
 def instantiateTypeLevelParams (c : ConstantVal) (us : List Level) : CoreM Expr := do
-  if us.isEmpty then
-    return c.type
   if let some (us', r) := (← get).cache.instLevelType.find? c.name then
     if us == us' then
       return r
   let r := c.instantiateTypeLevelParams us
+  if hasTurboRuntime then fun _ s => noteInstance s c.name us (value := false)
   modifyInstLevelTypeCache fun s => s.insert c.name (us, r)
   return r
 
 def instantiateValueLevelParams (c : ConstantInfo) (us : List Level) (allowOpaque := false) : CoreM Expr := do
-  if us.isEmpty then
-    unless c.hasValue (allowOpaque := allowOpaque) do
-      throwError "Not a definition or theorem: {.ofConstName c.name}"
-    return c.instantiateValueLevelParams! us (allowOpaque := allowOpaque)
   if let some (us', r) := (← get).cache.instLevelValue.find? c.name then
     if us == us' then
       return r
   unless c.hasValue (allowOpaque := allowOpaque) do
     throwError "Not a definition or theorem: {.ofConstName c.name}"
   let r := c.instantiateValueLevelParams! us (allowOpaque := allowOpaque)
+  if hasTurboRuntime then fun _ s => noteInstance s c.name us (value := true)
   modifyInstLevelValueCache fun s => s.insert c.name (us, r)
   return r
 
@@ -497,7 +732,9 @@ def saveStateUncounted : CoreM SavedState := do
 
 def saveState : CoreM SavedState := do
   Turbo.noteSavedState
-  saveStateUncounted
+  let s ← saveStateUncounted
+  Turbo.noteResumable s.ngen
+  return s
 
 /--
 Incremental reuse primitive: if `reusableResult?` is `none`, runs `act` and returns its result
@@ -517,13 +754,16 @@ itself after calling `act` as well as by reuse-handling code such as the one sup
     (act : CoreM α) : CoreM (α × SavedState) := do
   if let some (val, state) := reusableResult? then
     set state.toState
-    IO.addHeartbeats state.passedHeartbeats
+    -- Leaner: a recorded charge (`Turbo.charge`): the work it stands for is not done here.
+    Turbo.charge state.passedHeartbeats
+    Turbo.noteResumed state.ngen
     return (val, state)
 
   let startHeartbeats ← IO.getNumHeartbeats
   let a ← act
   let s ← get
   let stopHeartbeats ← IO.getNumHeartbeats
+  Turbo.noteResumable s.ngen
   return (a, { toState := s, passedHeartbeats := stopHeartbeats - startHeartbeats })
 
 /-- Restore backtrackable parts of the state. -/
@@ -617,7 +857,17 @@ def checkMaxHeartbeatsCore (moduleName : String) (optionName : Name) (max : Nat)
   unless max == 0 do
     let numHeartbeats ← IO.getNumHeartbeats
     if numHeartbeats - (← read).initHeartbeats > max then
+      -- Leaner: whether recorded charges alone made the limit overflow, for the checker (`Turbo.noteOverflow`).
+      Turbo.noteOverflow (← read).initHeartbeats numHeartbeats max
       throwMaxHeartbeat (.mkSimple moduleName) optionName max
+    else if 2 * (numHeartbeats - (← read).initHeartbeats) > max then
+      -- Leaner: past half the elaborator's limit, or a typeclass limit set away from its default (20000), whether
+      -- recorded charges stand, for the checker (`Turbo.noteNear`), and at that default, whether estimates do that
+      -- could hide an overflow (`Turbo.noteEstimates`).
+      if optionName == `maxHeartbeats || optionName == `synthInstance.maxHeartbeats && max != 20000 * 1000 then
+        Turbo.noteNear (← read).initHeartbeats
+      else if optionName == `synthInstance.maxHeartbeats then
+        Turbo.noteEstimates (← read).initHeartbeats numHeartbeats max
 
 def checkMaxHeartbeats (moduleName : String) : CoreM Unit := do
   checkMaxHeartbeatsCore moduleName `maxHeartbeats (← read).maxHeartbeats
@@ -699,12 +949,14 @@ def wrapAsync {α : Type} (act : α → CoreM β) (cancelTk? : Option IO.CancelT
   let ctx ← read
   let ctx := { ctx with cancelTk? }
   let heartbeats := (← IO.getNumHeartbeats) - ctx.initHeartbeats
-  return fun a => withCurrHeartbeats (do
+  -- Leaner: the task runs with this thread's `infoTreesLeftOut` (B962).
+  let leftOut ← Turbo.infoTreesLeftOut
+  return fun a => Turbo.withInfoTreesLeftOutOf leftOut (withCurrHeartbeats (do
       -- include heartbeats since start of elaboration in new thread as well such that forking off
       -- an action doesn't suddenly allow it to succeed from a lower heartbeat count
       IO.addHeartbeats heartbeats
       act a : CoreM _)
-    |>.run' ctx st
+    |>.run' ctx st)
 
 /-- Option for capturing output to stderr during elaboration. -/
 register_builtin_option stderrAsMessages : Bool := {
@@ -858,7 +1110,9 @@ private def compileDeclsImpl (declNames : Array Name) : CoreM Unit := do
 -- `ref?` is used for error reporting if available
 def compileDecls (decls : Array Name) (logErrors := true) : CoreM Unit := do
   let env ← getEnv
-  if !Elab.async.get (← getOptions) then
+  -- Leaner: `Turbo.inOrderAsync`: the task below, run at once, as in `addDecl`.
+  let inOrder ← Turbo.inOrderAsync (← getOptions)
+  if !Elab.async.get (← getOptions) && !inOrder then
     let _ ← traceBlock "compiler env" (← getEnv).checked
     doCompile
     return
@@ -872,6 +1126,12 @@ def compileDecls (decls : Array Name) (logErrors := true) : CoreM Unit := do
       doCompile
     finally
       res.commitChecked (← getEnv)
+  if inOrder then
+    let heartbeats ← IO.getNumHeartbeats
+    let tree ← Turbo.runEmulated (checkAct env.checked.get)
+    IO.setNumHeartbeats heartbeats
+    Core.logSnapshotTask { stx? := none, reportingRange := .skip, task := .pure tree, cancelTk? := cancelTk }
+    return
   let t ← BaseIO.mapTask checkAct env.checked
   -- Do not display reporting range; most uses of `addDecl` are for registering auxiliary decls
   -- users should not worry about and other callers can add a separate task with ranges
@@ -973,9 +1233,26 @@ def logMessageKind (kind : Name) : CoreM Bool := do
     modify fun s => { s with messages.loggedKinds := s.messages.loggedKinds.insert kind }
     return true
 
+/-- Leaner: `opts` without the options of a checked run (`synthInstance.sharedScope`,
+`synthInstance.sharedDefEqWorkAdmission`, `synthInstance.stuckMemo`), which take answers from elsewhere and charge
+estimates for them: as `lean` has them. `opts` itself where it holds none of them, as in `lean`: erasing an option
+makes the options again, and every object made counts as a heartbeat. -/
+def _root_.Lean.Options.withoutSharing (opts : Options) : Options :=
+  let erase (o : Options) (k : Name) : Options := if o.contains k then o.erase k else o
+  erase (erase (erase opts Options.sharedScopeName) `synthInstance.sharedDefEqWorkAdmission) `synthInstance.stuckMemo
+
+-- Leaner: a constant's realizations (equation lemmas, splitters, functional induction) run under the options of its
+-- declaration without those of a checked run (`Options.withoutSharing`), so that they count heartbeats as `lean` does.
+-- What one realizes is kept for the process, a failure included, and a command elaborated again doing the work
+-- (`Lean.Turbo`'s near-limit rule) does not realize it again: the second elaboration took a failure that estimates in
+-- the declaration's limit had made (B863, B864). Erasing them is no work of `lean`'s: not counted as heartbeats.
 @[inherit_doc Environment.enableRealizationsForConst]
 def enableRealizationsForConst (n : Name) : CoreM Unit := do
-  let env ← (← getEnv).enableRealizationsForConst (← getOptions) n
+  let opts ← getOptions
+  let heartbeats ← IO.getNumHeartbeats
+  let opts := opts.withoutSharing
+  IO.setNumHeartbeats heartbeats
+  let env ← (← getEnv).enableRealizationsForConst opts n
   setEnv env
 
 private def mapErrorImp (x : CoreM α) (f : MessageData → MessageData) : CoreM α := do

@@ -455,7 +455,9 @@ private def sameEnv (_a _b : @& Environment) : Bool := false
 /-- Cross-call cache for pure `mkSimpTheoremFromConst` (when `!inv`, `!checkLhs`,
 `!shouldPreprocess`, no env mutation, no diagnostics/tracing). Keyed by `(declName, useDefEqAttr)`
 under the exact immutable `Environment` object; `post` and `priority` are applied on hit. -/
-private builtin_initialize pureSimpThmCacheRef : IO.Ref (Option (Environment × Std.HashMap (Name × Bool) SimpTheorem)) ← IO.mkRef none
+private builtin_initialize pureSimpThmCacheRef : IO.Ref (Option (Environment × Nat × PersistentHashMap (Name × Bool) SimpTheorem)) ← IO.mkRef none
+
+builtin_initialize Turbo.beforeRegionsFreed do pureSimpThmCacheRef.set none
 
 /--
 Creates a `SimpTheorem` from a global theorem.
@@ -469,9 +471,9 @@ def mkSimpTheoremFromConst (declName : Name) (post := true) (inv := false)
   let useDefEqAttr := backward.dsimp.useDefEqAttr.get opts
   let envBefore ← getEnv
   if canCache then
-    if let some (cachedEnv, map) ← pureSimpThmCacheRef.get then
+    if let some (cachedEnv, _, map) ← pureSimpThmCacheRef.get then
       if sameEnv cachedEnv envBefore then
-        if let some thm := map[(declName, useDefEqAttr)]? then
+        if let some thm := map.find? (declName, useDefEqAttr) then
           return #[{ thm with origin := .decl declName post false, post, priority := prio }]
   let cinfo ← getConstVal declName
   let us := cinfo.levelParams.map mkLevelParam
@@ -496,11 +498,11 @@ def mkSimpTheoremFromConst (declName : Name) (post := true) (inv := false)
         let envAfter ← getEnv
         if sameEnv envBefore envAfter then
           pureSimpThmCacheRef.modify fun cached =>
-            let map := match cached with
-              | some (cachedEnv, map) =>
-                if sameEnv cachedEnv envAfter && map.size < 4096 then map else {}
-              | none => {}
-            some (envAfter, map.insert (declName, useDefEqAttr) thm)
+            let (count, map) := match cached with
+              | some (cachedEnv, count, map) =>
+                if sameEnv cachedEnv envAfter && count < 4096 then (count + 1, map) else (1, {})
+              | none => (1, {})
+            some (envAfter, count, map.insert (declName, useDefEqAttr) thm)
       return #[thm]
 
 def SimpTheorem.getValue (simpThm : SimpTheorem) : MetaM Expr := do

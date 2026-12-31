@@ -17,7 +17,8 @@ project's `lean-toolchain` and runs the matching
 `~/.leaner/toolchains/<version>/bin/lake`—or run that version's `lake`
 directly (`~/.leaner/toolchains/<version>/bin/lake`, or
 `~/.leaner/current/bin/lake` for the newest installed version `>= v4.33.0`). It
-needs Python 3.
+needs Python 3 to share imports; without it, Lake says so and compiles every
+file in its own `lean` process, unless you pass `--turbo`.
 
 ## Which files share their imports
 
@@ -48,9 +49,16 @@ lake build --warm-prefix Mathlib --workers 4
 
 `--workers` and `LEAN_NUM_THREADS` are different limits: the first is how many
 files compile at once, the second how many threads each of them may use. Each
-child that imports Mathlib can take several GB of memory. With more than 32
-workers, several shared processes load the same imports, one per 32 workers,
-since each starts its children one at a time.
+child that imports Mathlib can take several GB of memory. With 64 workers or
+more, several shared processes load the same imports, one per 32 workers
+(rounded down), since each starts its children one at a time.
+
+On macOS, the Objective-C runtime aborts a child forked from a process with
+threads when the child initializes a class, as the resolver does at a file's
+first lookup of a host name that is not local. So each shared process starts
+with `OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES`, unless your environment sets
+it, and removes it before compiling, so that a file's code sees the
+environment it would see in a `lean` process of its own.
 
 ## Checking that files share their imports
 
@@ -66,8 +74,9 @@ the file ran, the build fails, so that a file is never compiled twice.
 
 ## For contributors
 
-The code is here, in `leanker/` (the worker Lake starts, and a broker and client
-in Python), and in Lake itself, under `compiler/src/lake/resident/`.
+The code is in `compiler/src/lake/resident/` (the worker Lake starts, and a
+broker and client in Python) and in Lake itself, under `compiler/src/lake/`;
+`leanker/` holds the scripts that build and install these parts, and their tests.
 `lake build --separate-parents` gives each child its own shared process, to
 compare against. `leanker/install.py --stage DIR --output DIR` adds these parts
 to a copy of any built toolchain stage (`>= v4.33.0`, for example

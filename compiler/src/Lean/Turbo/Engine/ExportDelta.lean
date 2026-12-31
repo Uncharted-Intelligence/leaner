@@ -323,21 +323,22 @@ def exportDelta (base env : Environment) (added : Array Name) (baseId : String)
   let (_, st) ← (act.run { base, env, added }).run {}
   writeLines baseId st.lines path
 
-/-- Write the type of `n` as a challenge: the statement a candidate's target must
-match, as an `axiom` line plus the names, levels and expressions it uses. The
-checker matches against its base alone, so a statement may mention only base
-constants; one that leans on a definition its own text introduced is refused. -/
-def exportStatement (base env : Environment) (n : Name) (baseId : String)
+/-- Write `type`, the trusted statement over the universe parameters of `n`, as a
+challenge: the statement a candidate's target must match, as an `axiom` line named
+`n` plus the names, levels and expressions it uses. The checker matches against
+its base alone, so a statement may mention only base constants; one that leans on
+a definition its own text introduced is refused. -/
+def exportStatement (base env : Environment) (n : Name) (type : Expr) (baseId : String)
     (path : System.FilePath) : IO Unit := do
   let some ci := env.find? n
     | throw (IO.userError s!"`{n}` is not in the environment")
-  for c in Lean.Turbo.Engine.usedConstants ci.type do
+  for c in Lean.Turbo.Engine.usedConstants type do
     unless base.constants.map₁.contains c do
       throw (IO.userError s!"the statement of `{n}` mentions `{c}`, which is not in the base")
   let act : M Unit := do
     let nameIdx ← dumpName n
     let lps ← dumpUparams ci.levelParams
-    let ty ← dumpExpr ci.type
+    let ty ← dumpExpr type
     emitRaw s!"\{\"axiom\":\{\"name\":{nameIdx},\"levelParams\":{lps},\"type\":{ty},\"isUnsafe\":false}}"
   let (_, st) ← (act.run { base, env, added := #[] }).run {}
   writeLines baseId st.lines path

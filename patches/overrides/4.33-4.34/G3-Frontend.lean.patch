@@ -1,5 +1,4 @@
 diff --git a/src/Lean/Elab/Frontend.lean b/src/Lean/Elab/Frontend.lean
-index 965a761..41d8a45 100644
 --- a/src/Lean/Elab/Frontend.lean
 +++ b/src/Lean/Elab/Frontend.lean
 @@ -2,6 +2,7 @@
@@ -10,7 +9,7 @@ index 965a761..41d8a45 100644
  -/
  module
  
-@@ -147,14 +148,318 @@ private partial def collectCommandLints (t : Language.SnapshotTree) (cmdStx? : O
+@@ -147,15 +148,319 @@
    t.children.foldl (init := acc) fun acc child =>
      collectCommandLints child.get (child.stx? <|> cmdStx?) acc
  
@@ -21,7 +20,7 @@ index 965a761..41d8a45 100644
 +  nsec : Nat
 +  deriving ToJson, FromJson
 +
-+/--
+ /--
 +Contents of the `<snapshot>.deps` helper file: the dep regions grouped per module, and one stamp per
 +file of each module's `oleanParts ++ irParts`. Files written before stamps existed are a bare array
 +of artifacts and load without the check.
@@ -34,7 +33,7 @@ index 965a761..41d8a45 100644
 +  image     : Bool := false
 +  deriving ToJson, FromJson
 +
- /--
++/--
  On-disk wrapper for `--incr-(header-)save`: bundles the snapshot with the indices
  `runInitAttrsForModules` walks on load so we skip page-faulting dep-region `Name`s for modules
 -without `[init]` work.
@@ -44,7 +43,7 @@ index 965a761..41d8a45 100644
    snap        : Language.Lean.InitialSnapshot
    initModIdxs : Array Nat
 +  deps        : IncrDeps := {}
-+
+ 
 +@[extern "lean_pack_snapshot_image"]
 +private opaque packSnapshotImage (image snapshot : @& String) (groups : @& Array (Array String)) :
 +    IO Unit
@@ -327,10 +326,11 @@ index 965a761..41d8a45 100644
 +      return sidecarDeps
 +  let rawBytes ← IO.FS.readBinFile depsFile
 +  parseIncrDepsRawBytes depsFile rawBytes
- 
++
  /--
  Assembles `ModuleArtifacts`, the `--incr-save` helper file's format, from flat regions so that
-@@ -182,25 +487,52 @@ private def regionsToModuleArtifacts (regions : Array CompactedRegion) : Array M
+ loading can be optimized. This is a subset of `.setup.json` but we don't want to demand `--setup`
+@@ -182,25 +487,52 @@
  
  private unsafe def readModuleArtifactRegions (arts : ModuleArtifacts) :
      IO (Array CompactedRegion) := do
@@ -400,7 +400,7 @@ index 965a761..41d8a45 100644
    -- Modules are mutually independent (cross-module references go through the constant map, not
    -- region pointers), so read them in parallel. Spawn exactly `numWorkers` striped tasks.
    -- Parallelism overlaps each region's cold root-page fault I/O: for an `import Mathlib` snapshot,
-@@ -218,6 +550,8 @@ private unsafe def loadIncrSnapshot (fname : System.FilePath) :
+@@ -218,6 +550,8 @@
        let mut regions : Array CompactedRegion := #[]
        let mut i := w
        while i < moduleArts.size do
@@ -409,14 +409,14 @@ index 965a761..41d8a45 100644
          regions := regions ++ (← readModuleArtifactRegions moduleArts[i]!)
          i := i + numWorkers
        return regions))
-@@ -226,13 +560,103 @@ private unsafe def loadIncrSnapshot (fname : System.FilePath) :
+@@ -226,13 +560,113 @@
      depRegions := depRegions ++ (← IO.ofExcept t.get)
    -- The snapshot region itself references every loaded dep region.
    let (data, _region) ← CompactedRegion.read (α := IncrSnapshot) fname depRegions
 -  return data
 +  return (data, none)
-+
-+/--
+ 
+ /--
 +Packs a snapshot written by `--incr-header-save` together with every dependency region it maps
 +into one image file: each region is rebased into a single address range, so loading the image is
 +one `mmap` instead of one per region file, and no region can land away from its saved address
@@ -424,18 +424,28 @@ index 965a761..41d8a45 100644
 +removed; the dependency stamps travel inside the image and are checked on load as before.
 +-/
 +def packIncrSnapshot (snapshot image : System.FilePath) : IO Unit := do
-+  let deps ← parseIncrDeps (snapshot.addExtension "deps")
++  let snapshotDepsFile := snapshot.addExtension "deps"
++  let snapshotDepsBinFile := snapshotDepsFile.addExtension "bin"
++  let imageDepsFile := image.addExtension "deps"
++  let imageDepsBinFile := imageDepsFile.addExtension "bin"
++  let deps ← parseIncrDeps snapshotDepsFile
 +  -- Dependency chains as the loader maps them: a module's `.olean` parts, and its IR parts.
 +  let groups := deps.artifacts.flatMap fun a =>
 +    #[a.oleanParts.map (·.toString), a.irParts.map (·.toString)].filter (!·.isEmpty)
-+  packSnapshotImage image.toString snapshot.toString groups
-+  let imageDepsFile := image.addExtension "deps"
-+  IO.FS.writeFile imageDepsFile (toJson { image := true : IncrDeps }).compress
-+  writeIncrDepsBin imageDepsFile { deps with image := true }
-+  IO.FS.removeFile snapshot
-+  IO.FS.removeFile (snapshot.addExtension "deps")
++  -- The image is in place once packed: if packing or writing its stamps fails, remove the image,
++  -- its stamps, and the temporary `.deps.bin` sidecar of `snapshot` (Leaner: B678).
 +  try
-+    IO.FS.removeFile ((snapshot.addExtension "deps").addExtension "bin")
++    packSnapshotImage image.toString snapshot.toString groups
++    IO.FS.writeFile imageDepsFile (toJson { image := true : IncrDeps }).compress
++    writeIncrDepsBin imageDepsFile { deps with image := true }
++  catch e =>
++    for f in [image, imageDepsFile, imageDepsBinFile, snapshotDepsBinFile] do
++      try IO.FS.removeFile f catch _ => pure ()
++    throw e
++  IO.FS.removeFile snapshot
++  IO.FS.removeFile snapshotDepsFile
++  try
++    IO.FS.removeFile snapshotDepsBinFile
 +  catch
 +    | .noFileOrDirectory .. => pure ()
 +    | e => throw e
@@ -471,8 +481,8 @@ index 965a761..41d8a45 100644
 +    | throw <| IO.userError s!"snapshot '{fname}' holds no processed header"
 +  runSnapshotInitializers incr opts
 +  return (res.cmdState.env, region?)
- 
- /--
++
++/--
  Resolves every `SnapshotTask.cancelTk?` reachable from the given snapshot tree so that the
  unresolved `CancelToken.promise` tasks they would otherwise leave behind don't block the
  compactor's traversal during the subsequent save.
@@ -514,7 +524,7 @@ index 965a761..41d8a45 100644
  private partial def resolveCancelTokensForSave (s : Language.SnapshotTree) : BaseIO Unit := do
    for child in s.children do
      if let some tk := child.cancelTk? then
-@@ -312,26 +736,12 @@ def runFrontend
+@@ -312,26 +746,12 @@
          mainModuleName, opts, trustLevel, plugins
        }
    let old? ← incrLoadFileName?.mapM fun incrFile => do
@@ -544,12 +554,7 @@ index 965a761..41d8a45 100644
    let processor := Language.Lean.process
    let snap ← processor setup old? ctx
    let snaps := Language.toSnapshotTree snap
-@@ -342,20 +752,26 @@ def runFrontend
- 
-   let some cmdState := Language.Lean.waitForFinalCmdState? snap
-     | return none
-+
-   let env := cmdState.env
+@@ -346,16 +766,21 @@
    let finalOpts := cmdState.scopes[0]!.opts
  
    -- Saves `snapToSave` wrapped with the init-mod indices used by `runInitAttrsForModules` on load.

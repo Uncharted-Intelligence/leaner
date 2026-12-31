@@ -48,6 +48,35 @@ def checkPair (a b : Rat) : Except String Unit := do
   unless values.size == vs.size && (values.zip vs).all (fun (x, y) => x.num == y.num && x.den == y.den) do
     throw (IO.userError "an argument changed")
 
+/-- A step of a fixed linear congruential generator, for reproducible random values. -/
+def nextRandom (s : UInt64) : UInt64 := s * 6364136223846793005 + 1442695040888963407
+
+/-- A random rational from `s`: numerator and denominator of a random size up to 100 bits, so every fast path
+(31 bits, a machine word) and the general one are taken, with denominators that share factors as often as not. -/
+def randomRat (s : UInt64) : Rat × UInt64 := Id.run do
+  let s1 := nextRandom s; let s2 := nextRandom s1; let s3 := nextRandom s2; let s4 := nextRandom s3
+  let wide (a b : UInt64) : Nat := a.toNat * 2 ^ 64 + b.toNat
+  let sizes := [0, 4, 30, 31, 32, 62, 63, 64, 100]
+  let numBits := sizes[(s1 >>> 40).toNat % sizes.length]!
+  let denBits := sizes[(s1 >>> 20).toNat % sizes.length]!
+  let num : Int := wide s2 s3 % 2 ^ numBits
+  let num := if s1 &&& 1 == 0 then num else -num
+  -- A power of two or of three times the rest, as often as not, so that denominators share factors.
+  let den := wide s3 s4 % 2 ^ denBits + 1
+  let den := if s4 &&& 1 == 0 then den else den * 2 ^ (s4 >>> 58).toNat * 3 ^ ((s4 >>> 52).toNat % 8)
+  return (mkRat num den, s4)
+
+/- Random pairs, from a fixed seed. -/
+#eval show IO Unit from do
+  let mut s : UInt64 := 20261202
+  for _ in [0:20000] do
+    let (a, s') := randomRat s
+    let (b, s'') := randomRat s'
+    s := s''
+    match checkPair a b with
+    | .ok _ => pure ()
+    | .error e => throw (IO.userError e)
+
 /-- A fresh rational, which the native functions may update in place. -/
 @[noinline] def fresh (n : Int) (d : Nat) : Rat := mkRat n d
 

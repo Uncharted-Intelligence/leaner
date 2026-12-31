@@ -23,7 +23,10 @@ private def expectValue (type : Expr) (expected : Nat) : MetaM Unit := do
   unless ← isDefEq value (mkNatLit expected) do
     throwError "wrong instance selected: {value}, expected {expected}"
 
-#eval show CoreM Unit from (do
+-- In a checked run (`synthInstance.sharedScope` nonzero), where a search keeps its failed subgoals and the memo
+-- remembers them: a search without a shared scope keeps none (`mainWithFailures`).
+#eval show CoreM Unit from withTheReader Core.Context
+    (fun ctx => { ctx with options := ctx.options.set `synthInstance.sharedScope (1 : Nat) }) (do
   let target := mkApp (mkConst ``Answer) (mkConst ``Nat)
   let missing := mkApp (mkConst ``Missing) (mkConst ``Nat)
   let outcome ← withNewMCtxDepth <| SynthInstance.mainWithFailures target 128

@@ -149,12 +149,23 @@ def incPrio : Nat → Name × RwDirection → Name × Bool × Nat
   | .forward => (nm, false, 2 * q)
   | .backward => (nm, true, q)
 
+/-- Leaner: the import tree of searches in another context than the imports' own, in a process whose import trees
+serve many requests (`LazyDiscrTree.searchRefs`). -/
+private builtin_initialize contextTrees : IO.Ref (Option (LazyDiscrTree.ContextTrees (Name × RwDirection))) ←
+  IO.mkRef .none
+
+/-- Leaner: `rw?` keeps no dropped entries; `searchRefs` takes a ref for them all the same. -/
+private builtin_initialize noDropped : IO.Ref (Option (Array (Name × RwDirection))) ← IO.mkRef .none
+
 /-- Create function for finding relevant declarations. -/
 def rwFindDecls (moduleRef : LazyDiscrTree.ModuleDiscrTreeRef (Name × RwDirection)) : Expr → MetaM (Array (Name × Bool × Nat)) :=
-  LazyDiscrTree.findMatchesExt moduleRef ext addImport
+  fun ty => do
+  -- Leaner: the search's context picks the tree.
+  let (tree, _) ← LazyDiscrTree.searchRefs ext noDropped contextTrees
+  LazyDiscrTree.findMatchesExt moduleRef tree addImport
       (droppedKeys := droppedKeys)
       (constantsPerTask := constantsPerImportTask)
-      (adjustResult := incPrio)
+      (adjustResult := incPrio) (ty := ty)
 
 /-- Data structure recording a potential rewrite to report from the `rw?` tactic. -/
 structure RewriteResult where
@@ -194,6 +205,44 @@ inductive SideConditions
 | none
 | assumption
 | solveByElim
+
+/-- The term elaborators and macros for identifiers of Lean's builtin tables when this process made its first
+environment, which it makes before any command can run: Lean's own. Read once, because any code can write the tables
+later (`KeyedDeclsAttribute.addBuiltin`), and a table written by one request of a pool would pass for Lean's in the
+requests after it (B276). -/
+private builtin_initialize identsOfLeanFirst :
+    IO.Ref (Option (List (KeyedDeclsAttribute.AttributeEntry Elab.Term.TermElab) ×
+      List (KeyedDeclsAttribute.AttributeEntry Macro))) ← IO.mkRef none
+
+/-- `identsOfLeanFirst`, in every environment: its state is made with the environment. -/
+private builtin_initialize identsOfLeanExt :
+    EnvExtension (List (KeyedDeclsAttribute.AttributeEntry Elab.Term.TermElab) ×
+      List (KeyedDeclsAttribute.AttributeEntry Macro)) ←
+  registerEnvExtension do
+    if let some first ← identsOfLeanFirst.get then return first
+    let first := ((← Elab.Term.termElabAttribute.tableRef.get).findD identKind [],
+      (← Elab.macroAttribute.tableRef.get).findD identKind [])
+    identsOfLeanFirst.set (some first)
+    return first
+
+private unsafe def sameEntryUnsafe {γ : Type} (a b : KeyedDeclsAttribute.AttributeEntry γ) : Bool :=
+  ptrAddrUnsafe a == ptrAddrUnsafe b
+
+/-- Whether `a` is the entry `b` itself, not one made like it. -/
+@[implemented_by sameEntryUnsafe]
+private def sameEntry {γ : Type} (_a _b : KeyedDeclsAttribute.AttributeEntry γ) : Bool := false
+
+/-- Whether every term elaborator and macro for `ident` of `env` is one of Lean's own (`identsOfLeanExt`). -/
+private def identsOfLean (env : Environment) : Bool :=
+  let (elabs, macros) := identsOfLeanExt.getState env
+  (Elab.Term.termElabAttribute.getEntries env identKind).all (fun e => elabs.any (sameEntry e)) &&
+    (Elab.macroAttribute.getEntries env identKind).all (fun e => macros.any (sameEntry e))
+
+/-- Whether identifiers elaborate as Lean elaborates them (`B270`/`B276`): guards `SolveByElim.solveByElimWith`
+in `findRewrites` just as `LibrarySearch.identsElaborateAsLean` guards it in `exact?`/`apply?`. -/
+private def identsElaborateAsLean : MetaM Bool := do
+  let env ← getEnv
+  withoutHeartbeatsIO (pure (identsOfLean env))
 
 private def solveByElimCached (cache? : Option SolveByElim.ContextCache)
     (goals : List MVarId) (depth : Nat := 6) : MetaM PUnit := do
@@ -414,7 +463,7 @@ def findRewrites (hyps : Array (Expr × Bool × Nat))
           pure <| leavePercentHeartbeats * (← getRemainingHeartbeats) / 100
   let cfg : RewriteResultConfig :=
         { stopAtRfl, minHeartbeats, max, mctx, goal, target, side }
-  let cache ← IO.mkRef #[]
-  return (← takeListAuxCached (some cache) cfg {} (Array.mkEmpty max) candidates.toList).toList
+  let cache? ← if ← identsElaborateAsLean then some <$> IO.mkRef #[] else pure none
+  return (← takeListAuxCached cache? cfg {} (Array.mkEmpty max) candidates.toList).toList
 
 end Lean.Meta.Rewrites

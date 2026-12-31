@@ -83,7 +83,9 @@ def Refusal.message (r : Refusal) : String :=
   s!"refused by --strict: {r.construct}"
 
 /-- Syntax kinds refused wherever they occur. The names are Lean's and Mathlib's;
-each line says why. -/
+each line says why. `grind =>` and `sym =>` blocks read a tactic language of their own (the `grind` syntax
+category), whose `set_option … in`, `sorry`, `admit`, `show_term`, `bv_decide` and `bv_check` are kinds of their
+own (`Grind.setOption` and so on), listed next to the tactic-level ones (B245). -/
 private def deniedKinds : List (Name × Rule × String) := [
   -- Run code at elaboration time, read host files or start processes.
   (`Lean.Parser.Tactic.runTac, .codeExecution, "`run_tac`"),
@@ -93,6 +95,12 @@ private def deniedKinds : List (Name × Rule × String) := [
   (`Lean.Parser.Term.elabToSyntax, .codeExecution, "`elabToSyntax%`"),
   (`Mathlib.Meta.eval_expr, .codeExecution, "`eval%`"),
   (`Mathlib.Tactic.Conv.convRun_conv_, .codeExecution, "`run_conv`"),
+  -- Qq's `by_elab` and `run_tac`, which `open Qq in` makes available: they run a `TermElabM` or `TacticM`
+  -- program the candidate writes, with that monad's access to files and processes.
+  (`Qq.termBy_elabq_, .codeExecution, "`by_elabq`"),
+  (`Qq.«tacticRun_tacq_=>_», .codeExecution, "`run_tacq`"),
+  -- Evaluates the widget instances it is given, props included, natively.
+  (`ProofWidgets.withPanelWidgetsTacticStx, .codeExecution, "`with_panel_widgets`"),
   -- Mathlib's `trace e` evaluates `toString e` natively; core's `trace "msg"`
   -- (`traceMessage`) takes a string literal and stays allowed.
   (`Lean.Parser.Tactic.trace, .codeExecution, "`trace` with a term"),
@@ -107,6 +115,9 @@ private def deniedKinds : List (Name × Rule × String) := [
   (`Lean.Parser.Tactic.bvDecide, .codeExecution, "`bv_decide`"),
   -- Reads an LRAT proof from a file on the host.
   (`Lean.Parser.Tactic.bvCheck, .codeExecution, "`bv_check`"),
+  -- The same in `grind =>` and `sym =>` blocks (Lean v4.34.0 and later).
+  (`Lean.Parser.Tactic.Grind.bvDecide, .codeExecution, "`bv_decide`"),
+  (`Lean.Parser.Tactic.Grind.bvCheck, .codeExecution, "`bv_check`"),
   (`Lean.Parser.Term.idbg, .codeExecution, "`idbg`"),
   (`Lean.Parser.Term.doIdbg, .codeExecution, "`idbg`"),
   (`Lean.Parser.Tactic.dbgTrace, .codeExecution, "`dbg_trace`"),
@@ -116,15 +127,29 @@ private def deniedKinds : List (Name × Rule × String) := [
   (`Lean.Parser.Command.set_option, .budget, "`set_option`"),
   (`Lean.Parser.Tactic.set_option, .budget, "`set_option … in`"),
   (`Lean.Parser.Term.set_option, .budget, "`set_option … in`"),
+  (`Lean.Parser.Tactic.Grind.setOption, .budget, "`set_option … in`"),
   (`termSudoSet_option___In_, .budget, "`sudo set_option`"),
   (`commandSudoSet_option___, .budget, "`sudo set_option`"),
   (`Lean.Parser.Command.unlock_limits, .budget, "`unlock_limits`"),
   (`Lean.Parser.Tactic.sleep, .budget, "`sleep`"),
   (`tacticSleep_heartbeats_, .budget, "`sleep_heartbeats`"),
+  -- Lean's server test tactics (`Lean.Server.Test.Cancel`, which `import Lean` brings in): each waits, without an
+  -- interruption point, for an editor's next version to unblock or cancel it, which a check never has. A worker that
+  -- runs one is held past the check's deadline until `--timeout` ends it.
+  (`Lean.Server.Test.Cancel.tacticWait_for_unblock_async, .budget, "`wait_for_unblock_async`"),
+  (`Lean.Server.Test.Cancel.tacticWait_for_unblock, .budget, "`wait_for_unblock`"),
+  (`Lean.Server.Test.Cancel.tacticWait_for_cancel_once, .budget, "`wait_for_cancel_once`"),
+  (`Lean.Server.Test.Cancel.tacticWait_for_cancel_once_async, .budget, "`wait_for_cancel_once_async`"),
+  (`Lean.Server.Test.Cancel.tacticWait_for_main_cancel_once_async, .budget, "`wait_for_main_cancel_once_async`"),
+  (`Lean.Server.Test.Cancel.tacticWait_for_test_task_, .budget, "`wait_for_test_task`"),
+  (`Lean.Server.Test.Cancel.tacticWait_for_sync_, .budget, "`wait_for_sync`"),
+  (`Lean.Server.Test.Cancel.tacticBlock_until_cancelled_, .budget, "`block_until_cancelled`"),
   -- Give up, or prove by native evaluation.
   (`Lean.Parser.Tactic.tacticSorry, .unsound, "`sorry`"),
   (`Lean.Parser.Term.sorry, .unsound, "`sorry`"),
   (`Lean.Parser.Tactic.tacticAdmit, .unsound, "`admit`"),
+  (`Lean.Parser.Tactic.Grind.sorry, .unsound, "`sorry`"),
+  (`Lean.Parser.Tactic.Grind.grindAdmit, .unsound, "`admit`"),
   (`Lean.Parser.Tactic.tacticStop_, .unsound, "`stop`"),
   (`CategoryTheory.sorryIfSorry, .unsound, "`sorry_if_sorry`"),
   (`Lean.Parser.Tactic.nativeDecide, .unsound, "`native_decide`"),
@@ -145,10 +170,18 @@ private def deniedKinds : List (Name × Rule × String) := [
   (`Mathlib.Tactic.Hint.hintStx, .search, "`hint`"),
   (`Lean.Parser.Tactic.showTerm, .search, "`show_term`"),
   (`Lean.Parser.Tactic.showTermElab, .search, "`show_term`"),
+  (`Lean.Parser.Tactic.Grind.showTerm, .search, "`show_term`"),
   (`Lean.Parser.Term.showTermElabImpl, .search, "`show_term_elab`"),
   (`Mathlib.Tactic.ExtractGoal.extractGoal, .search, "`extract_goal`"),
   -- Lists the library's lemmas that apply to the goal, as messages.
   (`Mathlib.Tactic.Find.tacticFind, .search, "`find`"),
+  -- Lists the lemmas the library suggestion engine selects for the goal, as messages (B936).
+  (`Lean.Parser.Tactic.suggestions, .search, "`suggestions`"),
+  -- Suggest the proof they ran, as `simp?` does: Batteries' `squeeze_scope` the `simp` calls in it, Mathlib's
+  -- `try_this` its tactic (B940).
+  (`Batteries.Tactic.squeezeScope, .search, "`squeeze_scope`"),
+  (`Mathlib.Tactic.tacticTry_this__, .search, "`try_this`"),
+  (`Mathlib.Tactic.convTry_this__, .search, "`try_this`"),
   -- Attributes change how everything after them elaborates.
   (`Lean.Parser.Term.attributes, .attribute, "an attribute"),
   -- Commands that run code, refused by name so the verdict says why.
@@ -165,6 +198,8 @@ private inductive NodeAction where
   | posConfig
   | negConfig
   | valConfig
+  | simpa
+  | nestedTactic
 
 /-- Kinds whose atoms are text, not syntax: a string, a docstring or a comment
 that happens to read `exact?` must not trip the atom rules. -/
@@ -173,15 +208,26 @@ private def textKinds : List Name :=
    `Lean.Parser.Command.docComment, `Lean.Parser.Command.moduleDoc,
    `Lean.Parser.Term.quotedName, `Lean.Parser.Term.doubleQuotedName]
 
+/-- Kinds whose keyword `tactic` only opens a tactic block: `conv`'s
+`tactic => …` and the `tactic => …` step of `grind =>` and `sym =>` blocks.
+`scan` skips that keyword, which is not Aesop's rule builder, and reads the
+block like any other. -/
+private def nestedTacticKinds : List Name :=
+  [`Lean.Parser.Tactic.Conv.nestedTactic, `Lean.Parser.Tactic.Grind.nestedTacticCore]
+
 private def nodeActionTable : Std.HashMap Name NodeAction := Id.run do
   let mut m : Std.HashMap Name NodeAction := Std.HashMap.emptyWithCapacity 128
   for k in textKinds do
     m := m.insert k .text
   for (k, r, s) in deniedKinds do
     m := m.insert k (.deny r s)
+  for k in nestedTacticKinds do
+    m := m.insert k .nestedTactic
   m := m.insert `Lean.Parser.Tactic.posConfigItem .posConfig
   m := m.insert `Lean.Parser.Tactic.negConfigItem .negConfig
   m := m.insert `Lean.Parser.Tactic.valConfigItem .valConfig
+  m := m.insert `Lean.Parser.Tactic.simpa .simpa
+  m := m.insert `Lean.Parser.Tactic.simpaUsingBang .simpa
   return m
 
 private def textKindSet : Std.HashSet Name :=
@@ -191,18 +237,21 @@ private def textKindSet : Std.HashSet Name :=
 
 A tactic whose keyword ends in `?` searches for a proof or suggests one
 (`exact?`, `simp?`, `aesop?`, `rw??`, `try?`, `by?` and some forty more in
-Mathlib), and so does the term `exact?%`; `?` alone is the synthetic hole `?_`
-and stays allowed. A keyword
+Mathlib), and so does the term `exact?%`, and `∎`, which runs `try?` (B935);
+`?` alone is the synthetic hole `?_` and stays allowed. A keyword
 that starts with `#` and a letter is a query or a diagnostic (`#check`,
 `#find`, `#count_heartbeats` in tactic position); `#[` and `#v[` are array
 and vector literals. `tactic` is Aesop's rule builder, which runs the named
-declaration as a tactic: outside Aesop it only occurs in commands that are
-refused anyway. -/
+declaration as a tactic: outside Aesop it is the keyword of the blocks of
+`nestedTacticKinds`, which `scan` does not pass here, and it occurs in commands
+that are refused anyway. -/
 def atomRefusal? (val : String) : Option Refusal :=
   let v := val.trimAscii
   let sz := v.utf8ByteSize
   if sz > 1 && (v.endsWith "?" || v.endsWith "?!" || v.endsWith "?%") then
     some { rule := .search, construct := s!"`{v}`" }
+  else if sz == 3 && v == "∎".toSlice then
+    some { rule := .search, construct := "`∎`, which runs `try?`" }
   else if sz > 1 && v.startsWith "#" && ((v.drop 1).front?.map Char.isAlpha |>.getD false) && !v.endsWith "[" then
     some { rule := .search, construct := s!"`{v}`" }
   else if sz == 6 && v == "tactic".toSlice then
@@ -234,6 +283,11 @@ def identRefusal? (n : Name) : Option Refusal :=
           some { rule := .unsound, construct := s!"`{n}` (native evaluation)" }
         | "sorryAx" =>
           some { rule := .unsound, construct := s!"`{n}`" }
+        -- For `autoParam α stx` the elaborator evaluates the constant `stx` and runs the tactic it evaluates to,
+        -- and a candidate's own `def stx : Syntax` can build any tactic out of names it only quotes, which this
+        -- scan reads as text. A binder's `:= by tac` makes its own constant, of the `tac` scanned here.
+        | "autoParam" =>
+          some { rule := .codeExecution, construct := s!"`{n}` (runs the tactic a syntax constant evaluates to)" }
         | "unsafeBaseIO" | "unsafeIO" | "unsafeEIO" | "unsafePerformIO" | "unsafeCast"
         | "ptrAddrUnsafe" | "withPtrAddrUnsafe" =>
           some { rule := .codeExecution, construct := s!"`{n}` (IO)" }
@@ -264,13 +318,20 @@ private partial def isFalse (stx : Syntax) : Bool :=
   | _ => false
 
 /-- The refusal for an option `name := value`, before the value's own check. `suggestions` has `grind` and
-`solve_by_elim` take their lemmas from a search of the library. -/
+`solve_by_elim` take their lemmas from a search of the library, and Aesop's `traceScript` has it suggest the proof it
+found, as `aesop?` does. The name is read by its last component, which a parent's path, as in
+`toConfig.suggestions`, leaves the option's (B940). -/
 private def optionNameRefusal? (name : Name) (value : Option Syntax) : Option Refusal :=
   let off := value.map isFalse |>.getD false
-  if name == `native && !off then
+  let last := match name.eraseMacroScopes with
+    | .str _ s => s
+    | _ => ""
+  if last == "native" && !off then
     some { rule := .unsound, construct := "a `native` option (native evaluation)" }
-  else if name == `suggestions && !off then
+  else if last == "suggestions" && !off then
     some { rule := .search, construct := "a `suggestions` option (library search)" }
+  else if last == "traceScript" && !off then
+    some { rule := .search, construct := "a `traceScript` option (suggests the proof found)" }
   else if isBudgetOption name then
     some { rule := .budget, construct := s!"the option `{name}`" }
   else none
@@ -312,7 +373,10 @@ partial def optionValueRefusal? (locals : NameSet) (stx : Syntax) : Option Refus
       -- `x` from a variable of that name.
       let name := firstIdentDeep? (args.getD 0 Syntax.missing)
       let rest := args.getD 1 Syntax.missing
-      if rest.getNumArgs == 0 then
+      -- `4 := v` or `toConfig.4 := v` set a field by its number, which no name rule reads: `{ 4 := true }` is
+      -- `grind`'s `suggestions` (B940).
+      if hasFieldIdx (args.getD 0 Syntax.missing) then bad "set by a field's number, which names no field"
+      else if rest.getNumArgs == 0 then
         name.bind (optionNameRefusal? · none)
       else if !(rest.getArg 0).isNone then bad "with binders, which make it a function"
       else
@@ -341,6 +405,9 @@ where
     | .ident _ _ n _ => some n.eraseMacroScopes
     | .node _ _ args => args.findSome? firstIdentDeep?
     | _ => none
+  hasFieldIdx : Syntax → Bool
+    | .node _ kind args => kind == fieldIdxKind || args.any hasFieldIdx
+    | _ => false
 
 /-- Check old-style `(config := value)` and Aesop `(simp_config := value)` clauses without
 allocating strings on non-matching nodes. -/
@@ -367,6 +434,18 @@ partial def scanWith (locals : Thunk NameSet) (stx : Syntax) : Option Refusal :=
     match nodeActionTable[kind]? with
     | some .text => none
     | some (.deny rule construct) => some { rule, construct }
+    | some .simpa =>
+      -- `simpa ?`: the `?` of `simpa?`, which suggests the `simpa only` call it made, as a token of its own, which
+      -- `atomRefusal?` leaves to `?_` (B940).
+      if !((args[1]?.map (·.isNone)).getD true) then
+        some { rule := .search, construct := "`simpa ?`" }
+      else
+        args.findSome? (scanWith locals)
+    | some .nestedTactic =>
+      -- The keyword of `tactic => …` in `conv`, `grind =>` and `sym =>`; what follows it is scanned.
+      let args := if (args[0]?.map (·.isToken "tactic")).getD false then
+        args.extract 1 args.size else args
+      args.findSome? (scanWith locals)
     | some .posConfig =>
       match firstIdent? args |>.bind (optionNameRefusal? · none) with
       | some r => some r

@@ -623,8 +623,12 @@ if(CMAKE_SYSTEM_NAME MATCHES "Linux")
     string(APPEND LEANC_SHARED_LINKER_FLAGS " -Wl,-Bsymbolic")
     string(APPEND TOOLCHAIN_SHARED_LINKER_FLAGS " -Wl,-Bsymbolic")
   endif()
-  string(APPEND CMAKE_CXX_FLAGS " -fPIC -ftls-model=initial-exec")
+  # The runtime's C (`runtime/turbo.c`) goes into `leanshared` with the C++, so it is compiled the same way. Built
+  # as the compiler's default position-independent executable code instead, it is still linked, but with
+  # `LEANER_LTO=thin` ThinLTO imports its functions into the C++ runtime's modules together with its PIE flag, and
+  # their initial-exec thread-locals become local-exec, which a shared library cannot hold.
   string(APPEND CMAKE_C_FLAGS " -fPIC -ftls-model=initial-exec")
+  string(APPEND CMAKE_CXX_FLAGS " -fPIC -ftls-model=initial-exec")
   string(APPEND LEANC_EXTRA_CC_FLAGS " -fPIC")
   string(APPEND TOOLCHAIN_SHARED_LINKER_FLAGS " -Wl,-rpath=\\$$ORIGIN/..:\\$$ORIGIN")
   string(APPEND INIT_SHARED_LINKER_FLAGS " -Wl,-soname=libInit_shared.so")
@@ -1234,7 +1238,7 @@ if(STAGE GREATER 0)
 endif()
 if(STAGE GREATER 0 AND NOT "${LEANER_HOT_LTO_FLAGS}" STREQUAL "")
   configure_file("${LEAN_SOURCE_DIR}/bin/leanc.in" "${CMAKE_BINARY_DIR}/leanc-base.sh" @ONLY)
-  file(WRITE "${CMAKE_BINARY_DIR}/leanc.sh"
+  set(_leaner_leanc_wrapper
 "#!/usr/bin/env bash
 # Selective ThinLTO/PGO wrapper used only for building Lean stage1 itself (never installed).
 root=\$(dirname \"\$0\")
@@ -1278,11 +1282,18 @@ fi
 exec \"\$root/leanc-base.sh\" \"\$@\"
 "
   )
-  file(CHMOD "${CMAKE_BINARY_DIR}/leanc.sh" PERMISSIONS
-    OWNER_READ OWNER_WRITE OWNER_EXECUTE
-    GROUP_READ GROUP_EXECUTE
-    WORLD_READ WORLD_EXECUTE
-  )
+  set(_leaner_leanc_prev "")
+  if(EXISTS "${CMAKE_BINARY_DIR}/leanc.sh")
+    file(READ "${CMAKE_BINARY_DIR}/leanc.sh" _leaner_leanc_prev)
+  endif()
+  if(NOT "${_leaner_leanc_prev}" STREQUAL "${_leaner_leanc_wrapper}")
+    file(WRITE "${CMAKE_BINARY_DIR}/leanc.sh" "${_leaner_leanc_wrapper}")
+    file(CHMOD "${CMAKE_BINARY_DIR}/leanc.sh" PERMISSIONS
+      OWNER_READ OWNER_WRITE OWNER_EXECUTE
+      GROUP_READ GROUP_EXECUTE
+      WORLD_READ WORLD_EXECUTE
+    )
+  endif()
 else()
   configure_file("${LEAN_SOURCE_DIR}/bin/leanc.in" "${CMAKE_BINARY_DIR}/leanc.sh" @ONLY)
 endif()
@@ -1307,11 +1318,12 @@ if(STAGE GREATER 0 AND CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin)$" AND NOT CMAK
   foreach(helper broker.py)
     configure_file("${resident_source}/${helper}" "${resident_dest}/${helper}" COPYONLY)
   endforeach()
+  # Linked like Lean's own executables, with `LEANC_OPTS`: a profiling or LTO build's flags reach this link too.
   add_custom_command(
     OUTPUT "${resident_dest}/worker" "${resident_dest}/client"
     COMMAND "${Python3_EXECUTABLE}" "${resident_source}/build-worker.py"
             --in-tree --stage "${CMAKE_BINARY_DIR}" --output "${resident_dest}/worker"
-            "--linker-flags=${LEAN_EXTRA_LINKER_FLAGS}"
+            "--linker-flags=${LEAN_EXTRA_LINKER_FLAGS} ${LEANC_OPTS}"
     DEPENDS "${resident_source}/build-worker.py" "${resident_source}/Worker.lean" "${resident_source}/io.c"
             "${resident_source}/client.c"
             "${CMAKE_BINARY_DIR}/lib/lean/libLean.a" "${CMAKE_BINARY_DIR}/bin/lean"
@@ -1324,6 +1336,35 @@ if(STAGE GREATER 0 AND CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin)$" AND NOT CMAK
   add_dependencies(lake-resident-worker lean leanc)
   add_dependencies(lake lake-resident-worker)
   install(DIRECTORY "${resident_dest}/" DESTINATION libexec/leaner/lake USE_SOURCE_PERMISSIONS)
+endif()
+
+# The objects of Lean's generated C are made by rules that see the C file and `lean.h` only, not how it is compiled:
+# `LEANC_OPTS`, where a profile-guided optimization profile's flags go, and `leanc.sh`. When either changes, every
+# generated C file is marked as changed, so that each object is compiled again with the new configuration instead of
+# those of unchanged modules keeping their old flags or profile. Runs once the directory is configured, after
+# `stdlib.make` is written. Stage 0 compiles the C of compiler/stage0, which is left alone.
+function(leaner_mark_generated_c)
+  set(stamp "${CMAKE_BINARY_DIR}/lib/temp/.leanc-config")
+  file(SHA256 "${CMAKE_BINARY_DIR}/stdlib.make" config)
+  if(EXISTS "${CMAKE_BINARY_DIR}/leanc.sh")
+    file(SHA256 "${CMAKE_BINARY_DIR}/leanc.sh" leanc_hash)
+    string(APPEND config " ${leanc_hash}")
+  endif()
+  set(old "")
+  if(EXISTS "${stamp}")
+    file(READ "${stamp}" old)
+  endif()
+  if(NOT old STREQUAL config)
+    file(GLOB_RECURSE generated "${CMAKE_BINARY_DIR}/lib/temp/*.c")
+    if(generated)
+      file(TOUCH ${generated})
+    endif()
+    file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/lib/temp")
+    file(WRITE "${stamp}" "${config}")
+  endif()
+endfunction()
+if(STAGE GREATER 0)
+  cmake_language(DEFER CALL leaner_mark_generated_c)
 endif()
 
 file(COPY ${LEAN_SOURCE_DIR}/bin/leanmake DESTINATION ${CMAKE_BINARY_DIR}/bin)

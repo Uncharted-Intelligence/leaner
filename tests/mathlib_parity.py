@@ -68,6 +68,9 @@ def main():
     parser.add_argument("--native", type=Path)
     args = parser.parse_args()
     lean = str(args.lean.resolve())
+    # `exact_search_at_limit` (B377): `exact?` on a Mathlib theorem, which runs out of its 200,000 heartbeats in
+    # `lean` (and at 400,000). With shared instances, dev's pool and resident checker accepted it: a shared answer
+    # is charged what its search cost where it was found, which can be less than doing the work (B371).
     rows = [json.loads(line) for line in Path(__file__).with_name("mathlib-corpus.jsonl").read_text().splitlines()]
     payload = "".join(json.dumps({k: v for k, v in r.items() if k != "ok"}) + "\n" for r in rows)
     modes = {"resident": [lean, "-j2", "--turbo"],

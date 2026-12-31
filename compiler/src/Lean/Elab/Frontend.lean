@@ -570,18 +570,28 @@ one `mmap` instead of one per region file, and no region can land away from its 
 removed; the dependency stamps travel inside the image and are checked on load as before.
 -/
 def packIncrSnapshot (snapshot image : System.FilePath) : IO Unit := do
-  let deps ← parseIncrDeps (snapshot.addExtension "deps")
+  let snapshotDepsFile := snapshot.addExtension "deps"
+  let snapshotDepsBinFile := snapshotDepsFile.addExtension "bin"
+  let imageDepsFile := image.addExtension "deps"
+  let imageDepsBinFile := imageDepsFile.addExtension "bin"
+  let deps ← parseIncrDeps snapshotDepsFile
   -- Dependency chains as the loader maps them: a module's `.olean` parts, and its IR parts.
   let groups := deps.artifacts.flatMap fun a =>
     #[a.oleanParts.map (·.toString), a.irParts.map (·.toString)].filter (!·.isEmpty)
-  packSnapshotImage image.toString snapshot.toString groups
-  let imageDepsFile := image.addExtension "deps"
-  IO.FS.writeFile imageDepsFile (toJson { image := true : IncrDeps }).compress
-  writeIncrDepsBin imageDepsFile { deps with image := true }
-  IO.FS.removeFile snapshot
-  IO.FS.removeFile (snapshot.addExtension "deps")
+  -- The image is in place once packed: if packing or writing its stamps fails, remove the image,
+  -- its stamps, and the temporary `.deps.bin` sidecar of `snapshot` (Leaner: B678).
   try
-    IO.FS.removeFile ((snapshot.addExtension "deps").addExtension "bin")
+    packSnapshotImage image.toString snapshot.toString groups
+    IO.FS.writeFile imageDepsFile (toJson { image := true : IncrDeps }).compress
+    writeIncrDepsBin imageDepsFile { deps with image := true }
+  catch e =>
+    for f in [image, imageDepsFile, imageDepsBinFile, snapshotDepsBinFile] do
+      try IO.FS.removeFile f catch _ => pure ()
+    throw e
+  IO.FS.removeFile snapshot
+  IO.FS.removeFile snapshotDepsFile
+  try
+    IO.FS.removeFile snapshotDepsBinFile
   catch
     | .noFileOrDirectory .. => pure ()
     | e => throw e

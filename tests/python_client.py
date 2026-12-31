@@ -8,7 +8,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "python/src"))
-from leaner import BatchChecker, LeanerError, ResidentChecker, TacticServer, build, check_files, lake
+from leaner import (BatchChecker, LeanerError, LeanerTimeout, LeanerUsageError, ResidentChecker, TacticServer, build,
+                    check_files, lake)
 from leaner.aio import AsyncTacticServer
 
 
@@ -47,6 +48,29 @@ def commands():
             raise AssertionError("imports that cannot be loaded were not reported")
         except LeanerError as error:
             assert "cannot import NoSuchModule" in str(error), error
+
+        # On macOS a worker's first lookup of a host name that is not local initializes Objective-C classes, which a
+        # process forked from one with threads may do only when the runtime's check is off, as the package starts
+        # the engine. A `.invalid` name needs no network.
+        (work / "files" / "lookup.lean").write_text(
+            "import Std.Async\n\nopen Std.Async\n\n"
+            "def lookUp : IO Unit := do\n"
+            "  try discard <| (DNS.getAddrInfo \"leaner-test.invalid\" \"http\").toIO >>= AsyncTask.block\n"
+            "  catch _ => pure ()\n\n#eval lookUp\n")
+        looked_up = check_files("lookup.lean")
+        assert looked_up.all_correct, looked_up
+        # The package starts the engine with that switch, and with a variable that says that it added it: the engine
+        # removes both before it checks, so that a file's code sees the environment `lean` gives it. A switch of the
+        # caller's own would be left to the code, so none is given here.
+        for name in ("OBJC_DISABLE_INITIALIZE_FORK_SAFETY", "LEANER_ADDED_FORK_SWITCH"):
+            os.environ.pop(name, None)
+        (work / "files" / "launch.lean").write_text(
+            "def launchedAsLean : IO Unit := do\n"
+            "  for name in [\"OBJC_DISABLE_INITIALIZE_FORK_SAFETY\", \"LEANER_ADDED_FORK_SWITCH\"] do\n"
+            "    if let some value ← IO.getEnv name then throw <| IO.userError s!\"{name}={value}\"\n\n"
+            "#eval launchedAsLean\n")
+        launched = check_files("launch.lean")
+        assert launched.all_correct, launched
 
         # A project built with `build` gives its modules to files checked from anywhere.
         project = work / "demo"
@@ -88,11 +112,33 @@ def main():
             break
         assert first.ok
         assert not any(r.ok for r in checker.check([dict(row, id=str(i), statement="False") for i in range(4)]))
+        # A float NaN is written as `NaN`, which is not JSON: the engine answered the line under `parse-error-N`,
+        # and the request's own verdict was waited for forever. It is refused before it is sent (B584).
+        try:
+            checker.check([dict(row, id="nan", metadata={"score": float("nan")})])
+            raise AssertionError("a request holding a NaN was sent")
+        except LeanerUsageError as error:
+            assert "cannot be sent as JSON" in str(error), error
+        assert checker.check([row])[0].ok
     with TacticServer(**common) as server:
         state = server.init("theorem clientState : True := by")
         steps = server.apply_many(state, ["trivial", "trivial", "sorry"])
-        assert [s.closed_the_proof for s in steps] == [True, True, True]
-        assert steps[-1].state.used_sorry
+        # Without `strict` the server reports a proof by `sorry` as `proved`, with `used_sorry`, as Lean compiles it
+        # with a warning; it does not close the proof for a search (B583).
+        assert [s.closed_the_proof for s in steps] == [True, True, False]
+        assert steps[-1].state.proved and steps[-1].state.used_sorry
+        assert steps[-1].state.rejection == "no goals left, but the proof depends on sorryAx"
+    # A step can declare its goal as an axiom and close the goal with it, which Lean accepts: `proved`, with
+    # `declared_axiom`. It does not close the proof for a search either, though the statement is false (B583).
+    by_axiom = ("run_tac do\n  let g ← Lean.Elab.Tactic.getMainGoal\n"
+                "  let ty ← Lean.instantiateMVars (← g.getType)\n"
+                "  Lean.addDecl (.axiomDecl { name := `clientAx, levelParams := [], type := ty, isUnsafe := false })\n"
+                "  g.assign (Lean.mkConst `clientAx)")
+    with TacticServer(**dict(common, imports="Lean")) as server:
+        step = server.apply_many(server.init("theorem clientFalse : 2 + 2 = 5 := by"), [by_axiom])[0]
+        assert step.state.proved and step.state.declared_axiom and not step.state.used_sorry
+        assert not step.closed_the_proof
+        assert step.state.rejection == "no goals left, but the proof rests on an axiom that it declared"
     # By default a stub is reported as using sorry; only `strict=True` refuses it.
     stub = dict(row, cmd="theorem clientProof : True := by sorry")
     assert BatchChecker(**common, jobs=1, spares=0).check([stub])[0].used_sorry
@@ -102,21 +148,76 @@ def main():
         state = server.init("theorem clientState : True := by")
         assert server.try_apply(state, "sorry").policy == "unsound"
         assert server.try_apply(state, "trivial").closed_the_proof
+    # The server gives each distinct candidate a deadline of its own, one after another: three that each run past
+    # theirs take three times one. The client waited `request_timeout_s` for the whole request, then killed the server
+    # and its states (B585).
+    with TacticServer(**common, timeout_s=1, request_timeout_s=3) as server:
+        state = server.init("theorem clientSlow : True := by")
+        epoch = server.epoch
+        steps = server.apply_many(state, [f"run_tac do IO.sleep {1500 + i}" for i in range(3)])
+        assert [s.ok for s in steps] == [False, False, False], steps
+        assert all("deadline" in s.error for s in steps), steps
+        assert server.epoch == epoch and server.apply(state, "trivial").proved
+    # A step that never stops: the server answers it with `"exit": 124` and ends, its states with it. That is a hard
+    # timeout, after which the client starts a new server, not a tactic that failed on a server still there (B575).
+    spin = "partial def spin (n : Nat) : Bool := spin (n + 1)"
+    with TacticServer(**common, timeout_s=1) as server:
+        state = server.init("theorem clientSpin : spin 0 = true := by", preamble=spin)
+        epoch = server.epoch
+        try:
+            step = server.try_apply(state, "native_decide", timeout_ms=200)
+            raise AssertionError(f"a step that never stops was answered as a step: {step}")
+        except LeanerTimeout as error:
+            assert "did not stop within" in str(error), error
+        assert server.epoch > epoch
+        assert server.init("theorem clientAfter : True := by").n_goals == 1
+
+    # The engine makes a directory of its own for each process and removes it on its way out, which a process killed
+    # with SIGKILL never takes; the client kills a tactic server's process on every close and restart, and each left a
+    # directory in TMPDIR (B586).
+    with tempfile.TemporaryDirectory(prefix="leaner-client-test-") as private:
+        saved = os.environ.get("TMPDIR")
+        os.environ["TMPDIR"] = private
+        tempfile.tempdir = None
+        try:
+            with TacticServer(**common) as server:
+                server.init("theorem clientTmp : True := by")
+                server.restart()
+                server.init("theorem clientTmp2 : True := by")
+            with ResidentChecker(**common, jobs=1, spares=0) as checker:
+                assert checker.check([row])[0].ok
+            assert os.listdir(private) == [], os.listdir(private)
+        finally:
+            if saved is None:
+                os.environ.pop("TMPDIR", None)
+            else:
+                os.environ["TMPDIR"] = saved
+            tempfile.tempdir = None
 
     async def check_async():
         async with AsyncTacticServer(**common) as server:
             state = await server.init("theorem asyncState : True := by")
             steps = await server.apply_many(state, ["trivial", "sorry"])
-            assert [s.closed_the_proof for s in steps] == [True, True]
-            assert steps[-1].state.used_sorry
+            assert [s.closed_the_proof for s in steps] == [True, False]
+            assert steps[-1].state.proved and steps[-1].state.used_sorry
         async with AsyncTacticServer(**common, strict=True) as server:
             state = await server.init("theorem asyncState : True := by")
             assert (await server.try_apply(state, "sorry")).policy == "unsound"
+        async with AsyncTacticServer(**common, timeout_s=1) as server:
+            state = await server.init("theorem asyncSpin : spin 0 = true := by", preamble=spin)
+            epoch = server.epoch
+            try:
+                step = await server.try_apply(state, "native_decide", timeout_ms=200)
+                raise AssertionError(f"a step that never stops was answered as a step: {step}")
+            except LeanerTimeout as error:
+                assert "did not stop within" in str(error.__cause__), (error, error.__cause__)
+            assert server.epoch > epoch
+            assert (await server.init("theorem asyncAfter : True := by")).n_goals == 1
 
     asyncio.run(check_async())
     commands()
-    print("PASS: batch, resident pool, sync and async tactic clients; trusted statement preserved; "
-          "files, folders and lists checked, a project built and imported")
+    print("PASS: batch, resident pool, sync and async tactic clients, a step that never stops; trusted statement "
+          "preserved; files, folders and lists checked, a project built and imported")
 
 
 if __name__ == "__main__":

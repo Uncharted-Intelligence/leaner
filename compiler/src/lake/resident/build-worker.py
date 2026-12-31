@@ -23,8 +23,8 @@ def verify_worker(stage, worker, built_here=False):
     revision = query(stage / 'bin/lean', '--githash')
     if (not revision and not built_here) or query(worker, '--githash') != revision:
         raise ValueError('worker and Leaner SDK have different revisions')
-    if query(worker, '--worker-protocol') != b'3':
-        raise ValueError('worker lacks the native Lake source compilation protocol (v3)')
+    if query(worker, '--worker-protocol') != b'4':
+        raise ValueError('worker lacks the native Lake source compilation protocol (v4)')
 
 
 def build_client(output, src=None, env=None):

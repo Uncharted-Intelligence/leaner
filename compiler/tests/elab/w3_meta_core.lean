@@ -205,13 +205,16 @@ instance : OfNat CustomNum n where
   let e2 := mkApp4 (mkConst ``polyPair [Level.zero, Level.zero])
     (mkConst ``Nat) (mkConst ``Bool) (mkNatLit 1) (mkConst ``true)
   assert! (← inferType e2) == mkApp2 (mkConst ``Pair [Level.zero, Level.zero]) (mkConst ``Nat) (mkConst ``Bool)
-  -- `isProofQuick` on `.proj`:
+  -- `isProof` on `.proj` (while `isProofQuick` stays `.undef` per `constantFacts.lean`;
+  -- `isDefEqProofIrrel` runs `isFieldPropQuick` on `.undef`):
   -- 1) `PropAndData.prop` (idx 1) is definitely a Prop (`0 = 0`)
   -- 2) `PropAndData.addInst` (idx 2) is definitely NOT a Prop (`Add α : Type u`)
   -- 3) `Box.val` (idx 0) has universe-polymorphic `α : Sort u` -> MUST be `.undef` (NOT `.false`!)
   withLocalDeclD `pd (mkApp (mkConst ``PropAndData [Level.zero]) (mkConst ``Nat)) fun pd => do
-    assert! (← isProofQuick (mkProj ``PropAndData 1 pd)) == .true
-    assert! (← isProofQuick (mkProj ``PropAndData 2 pd)) == .false
+    assert! (← isProofQuick (mkProj ``PropAndData 1 pd)) == .undef
+    assert! (← isProof (mkProj ``PropAndData 1 pd)) == true
+    assert! (← isProofQuick (mkProj ``PropAndData 2 pd)) == .undef
+    assert! (← isProof (mkProj ``PropAndData 2 pd)) == false
   withLocalDeclD `bp (mkApp (mkConst ``Box [Level.zero]) (mkConst ``True)) fun bp => do
     assert! (← isProofQuick (mkProj ``Box 0 bp)) == .undef
     assert! (← isProof (mkProj ``Box 0 bp)) == true

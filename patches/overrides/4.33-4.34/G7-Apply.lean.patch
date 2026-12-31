@@ -1,8 +1,7 @@
 diff --git a/src/Lean/Meta/Tactic/Apply.lean b/src/Lean/Meta/Tactic/Apply.lean
-index 0b1ce93..65d26d0 100644
 --- a/src/Lean/Meta/Tactic/Apply.lean
 +++ b/src/Lean/Meta/Tactic/Apply.lean
-@@ -27,14 +27,19 @@ def getExpectedNumArgs (e : Expr) : MetaM Nat := do
+@@ -27,14 +27,24 @@
    pure numArgs
  
  private def throwApplyError {α} (mvarId : MVarId)
@@ -20,11 +19,16 @@ index 0b1ce93..65d26d0 100644
      let (conclusionType, targetType) ← addPPExplicitToExposeDiff conclusionType targetType
      let conclusion := if conclusionType?.isNone then "type" else "conclusion"
 -    return m!"could not unify the {conclusion} of {term?.getD "the term"}{indentExpr conclusionType}\n\
-+    addMessageContext m!"could not unify the {conclusion} of {term?.getD "the term"}{indentExpr conclusionType}\n\
++    let env ← getEnv
++    let mctx ← getMCtx
++    let lctx ← getLCtx
++    let opts ← getOptions
++    return MessageData.withContext { env, mctx, lctx, opts }
++      m!"could not unify the {conclusion} of {term?.getD "the term"}{indentExpr conclusionType}\n\
        with the goal{indentExpr targetType}{note}{← mkUnfoldAxiomsNote conclusionType targetType}"
  
  def synthAppInstances (tacticName : Name) (mvarId : MVarId) (mvarsNew : Array Expr) (binderInfos : Array BinderInfo)
-@@ -129,23 +134,37 @@ def postprocessAppMVars (tacticName : Name) (mvarId : MVarId) (newMVars : Array
+@@ -129,23 +139,39 @@
    synthAppInstances tacticName mvarId newMVars binderInfos synthAssignedInstances allowSynthFailures
    -- TODO: default and auto params
  
@@ -52,8 +56,10 @@ index 0b1ce93..65d26d0 100644
 -private def partitionDependentMVars (mvars : Array Expr) : MetaM (Array MVarId × Array MVarId) :=
 -  mvars.foldlM (init := (#[], #[])) fun (nonDeps, deps) mvar => do
 +private def partitionDependentMVars (mvars : Array Expr) : MetaM (Array MVarId × Array MVarId) := do
-+  if mvars.size ≤ 1 then
-+    return (mvars.map (·.mvarId!), #[])
++  if mvars.size == 0 then
++    return (#[], #[])
++  if mvars.size == 1 then
++    return (#[mvars[0]!.mvarId!], #[])
 +  let mut depSet : MVarIdSet := {}
 +  for otherMVar in mvars do
 +    let otherType ← inferType otherMVar
@@ -74,7 +80,7 @@ index 0b1ce93..65d26d0 100644
  
  private def reorderGoals (mvars : Array Expr) : ApplyNewGoals → MetaM (List MVarId)
    | ApplyNewGoals.nonDependentFirst => do
-@@ -163,6 +182,64 @@ private def isDefEqApply (approx : Bool) (a b : Expr) : MetaM Bool := do
+@@ -163,6 +189,64 @@
    else
      isDefEqGuarded a b
  
@@ -139,7 +145,7 @@ index 0b1ce93..65d26d0 100644
  /--
  Close the given goal using `apply e`.
  -/
-@@ -172,52 +249,7 @@ def _root_.Lean.MVarId.apply (mvarId : MVarId) (e : Expr) (cfg : ApplyConfig :=
+@@ -172,52 +256,7 @@
      mvarId.checkNotAssigned `apply
      let targetType ← mvarId.getType
      let eType      ← inferType e

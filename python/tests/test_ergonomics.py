@@ -19,6 +19,21 @@ from leaner import (
 from leaner.batch import _coerce
 
 
+def test_version_is_the_release_version() -> None:
+    """`leaner.__version__` is the version pyproject.toml publishes, and the repository's `VERSION` when the
+    package is tested from a checkout."""
+    import tomllib
+
+    import leaner
+
+    here = Path(__file__).resolve().parents[1]
+    published = tomllib.loads((here / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+    assert leaner.__version__ == published
+    release = here.parent / "VERSION"
+    if release.is_file():
+        assert release.read_text(encoding="utf-8").strip() == published
+
+
 def test_check_result_is_complete() -> None:
     assert CheckResult(id="ok", ok=True).is_complete is True
     assert CheckResult(id="sorry", ok=True, used_sorry=True).is_complete is False

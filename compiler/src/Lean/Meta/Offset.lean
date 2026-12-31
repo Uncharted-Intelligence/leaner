@@ -36,7 +36,9 @@ partial def evalNat (e : Expr) : OptionT MetaM Nat := do
 where
   evalPow (b n : Expr) : OptionT MetaM Nat := do
     let n ← evalNat n
-    guard (← checkExponent n)
+    unless ← checkExponent n do
+      noteRefusedPower
+      failure
     return (← evalNat b) ^ n
   visit e := do
     match_expr e with
@@ -92,11 +94,17 @@ partial def isOffset? (e : Expr) : OptionT MetaM (Expr × Nat) := do
     let (s, k) ← getOffset a
     return (s, k+v)
   let addWithInst (i inst a b : Expr) := do
-    if i == inst then
+    if (← getOptions).hasTrace then
+      guard (← matchesInstance i inst)
+      add a b
+    else if i == inst then
+      -- `matchesInstance` calls `isDefEq`, which empties both defEq caches (`EmptiedCaches.both`, B849/B850).
+      EmptiedCaches.both.again
       add a b
     else if !i.hasExprMVar || !(← getConfig).isDefEqStuckEx then
       -- Check `evalNat b` first so non-Nat additions (`ℝ`, `ℤ`, `ℚ`, rings) reject in O(1)
-      -- without running full `isDefEq` on the typeclass instance.
+      -- without running full `isDefEq` on the typeclass instance, while still emptying caches as `isDefEq` does.
+      EmptiedCaches.both.again
       let v ← evalNat b
       guard (← matchesInstance i inst)
       let (s, k) ← getOffset a

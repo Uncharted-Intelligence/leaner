@@ -1,5 +1,4 @@
 diff --git a/src/Lean/Meta/GetUnfoldableConst.lean b/src/Lean/Meta/GetUnfoldableConst.lean
-index 3fae729..5b5d5b3 100644
 --- a/src/Lean/Meta/GetUnfoldableConst.lean
 +++ b/src/Lean/Meta/GetUnfoldableConst.lean
 @@ -2,6 +2,7 @@
@@ -10,7 +9,7 @@ index 3fae729..5b5d5b3 100644
  -/
  module
  prelude
-@@ -37,6 +38,35 @@ def canUnfold (info : ConstantInfo) : MetaM Bool := do
+@@ -37,6 +38,48 @@
    else
      canUnfoldDefault cfg info
  
@@ -24,21 +23,34 @@ index 3fae729..5b5d5b3 100644
 +/-- What `getUnfoldableConst?` answered for this constant in this very environment under this setting, wrapped in
 +`some`, if the thread remembers it. `whnf` and the unifier ask for the constant at the head of every term they
 +look at, and an answer takes a search of the environment, of its asynchronous constants and of the reducibility
-+attributes. -/
++attributes. An answer found is charged the heartbeats kept with it (as a recorded charge, `Lean.Turbo.charge`): what
++finding it took, less a result object that the caller allocates in place of the search's (`rememberUnfoldable`), so
++that a repeat costs what `lean`'s search does. -/
 +@[extern "lean_turbo_unfoldable_find"]
 +private opaque unfoldableFind (constName : @& Name) (env : @& Environment) (setting : UInt64) :
 +    BaseIO (Option (Option ConstantInfo))
 +
 +@[extern "lean_turbo_unfoldable_store"]
 +private opaque unfoldableStore (constName : @& Name) (env : @& Environment) (setting : UInt64)
-+    (answer : @& Option ConstantInfo) : BaseIO Bool
++    (answer : @& Option ConstantInfo) (work : UInt64) : BaseIO Bool
++
++/-- Keeps `answer`, found for `declName` from the count `start` until now, without charging for keeping it: the store
++allocates the `some` it keeps it in, and in `BaseIO`, nothing is allocated after the counter is restored. With
++`resultReplaced`, a repeat allocates a result of its own in place of one that the search allocated, so it is charged one
++heartbeat less than the search took. -/
++private def rememberUnfoldable (declName : Name) (env : Environment) (setting : UInt64) (answer : Option ConstantInfo)
++    (start : Nat) (resultReplaced : Bool) : BaseIO Unit := do
++  let done ← IO.getNumHeartbeats
++  let work := done - start
++  discard <| unfoldableStore declName env setting answer (if resultReplaced then work - 1 else work).toUInt64
++  IO.setNumHeartbeats done
 +
 +/-- What an answer of `getUnfoldableConst?` depends on besides the constant and the environment: the transparency
 +and which of the two predicates decides. Zero if the answer is not to be remembered: outside a checked run, or
 +where the caller supplies the predicate. -/
 +@[inline] private def unfoldableSetting : MetaM UInt64 := do
 +  -- The memo's natives are read only in checked runs: the bootstrap compiler interprets this function.
-+  unless (← getOptions).get `synthInstance.sharedScope (0 : Nat) != 0 do return 0
++  unless hasTurboRuntime && (← getOptions).natNeZero Options.sharedScopeName do return 0
 +  let ctx ← read
 +  if ctx.hasCustomCanUnfoldPredicate then return 0
 +  return (1 : UInt64) + ctx.unfoldableSettingBits
@@ -46,7 +58,7 @@ index 3fae729..5b5d5b3 100644
  /--
  Look up a constant name, returning the `ConstantInfo`
  if it is a def/theorem that should be unfolded at the current reducibility settings,
-@@ -46,20 +76,52 @@ This is part of the implementation of `whnf`.
+@@ -46,20 +89,64 @@
  External users wanting to look up names should be using `Lean.getConstInfo`.
  -/
  def getUnfoldableConst? (constName : Name) : MetaM (Option ConstantInfo) := do
@@ -58,9 +70,11 @@ index 3fae729..5b5d5b3 100644
 +  let setting ← unfoldableSetting
 +  if setting == 0 then return ← getUnfoldableConstCore? constName
 +  let env ← getEnv
++  -- A repeat returns a result object of its own, where the search returned its own (`resultReplaced`).
 +  if let some answer ← unfoldableFind constName env setting then return answer
++  let start ← IO.getNumHeartbeats
 +  let answer ← getUnfoldableConstCore? constName
-+  discard <| unfoldableStore constName env setting answer
++  rememberUnfoldable constName env setting answer start (resultReplaced := true)
 +  return answer
  
 -/--
@@ -78,10 +92,11 @@ index 3fae729..5b5d5b3 100644
 +    MetaM (Option ConstantInfo) := do
 +  let env ← getEnv
 +  -- The memo's natives are read only in checked runs: the bootstrap compiler interprets this function.
-+  unless (← getOptions).get `synthInstance.sharedScope (0 : Nat) != 0 do return find env
++  unless hasTurboRuntime && (← getOptions).natNeZero Options.sharedScopeName do return find env
 +  if let some answer ← unfoldableFind declName env lookup then return answer
++  let start ← IO.getNumHeartbeats
 +  let answer := find env
-+  discard <| unfoldableStore declName env lookup answer
++  rememberUnfoldable declName env lookup answer start (resultReplaced := false)
 +  return answer
 +
 +private def getUnfoldableConstNoExCore? (constName : Name) : MetaM (Option ConstantInfo) := do
@@ -91,20 +106,29 @@ index 3fae729..5b5d5b3 100644
    | some (.axiomInfo _)       => recordUnfoldAxiom constName; return none
    | _                         => return none
  
++/-- Setting for `getUnfoldableConstNoEx?`: offset by 16 (disjoint from `getUnfoldableConst?`
++settings 1..12 and `smartUnfoldingLookup` 32) so missing-constant `none` entries never mask
++`getUnfoldableConst?` unknown-constant errors. Returns 0 outside checked runs, when diagnostics
++are enabled (so `recordUnfoldAxiom` is not skipped), or when a custom predicate is installed. -/
++@[inline] private def unfoldableSettingNoEx : MetaM UInt64 := do
++  -- The memo's natives are read only in checked runs: the bootstrap compiler interprets this function.
++  unless hasTurboRuntime && (← getOptions).natNeZero Options.sharedScopeName do return 0
++  if (← readThe Core.Context).diag then return 0
++  let ctx ← read
++  if ctx.hasCustomCanUnfoldPredicate then return 0
++  return (17 : UInt64) + ctx.unfoldableSettingBits
++
 +/--
 +As with `getUnfoldableConst?` but return `none` instead of failing if the constant is not found.
 +-/
 +def getUnfoldableConstNoEx? (constName : Name) : MetaM (Option ConstantInfo) := do
-+  let setting ← unfoldableSetting
-+  if setting == 0 || (← isDiagnosticsEnabled) then
-+    return ← getUnfoldableConstNoExCore? constName
-+  -- Offset by 16 (disjoint from `getUnfoldableConst?` settings 1..12 and `smartUnfoldingLookup` 32)
-+  -- so missing-constant `none` entries never mask `getUnfoldableConst?` unknown-constant errors.
-+  let noExSetting := setting + 16
++  let setting ← unfoldableSettingNoEx
++  if setting == 0 then return ← getUnfoldableConstNoExCore? constName
 +  let env ← getEnv
-+  if let some answer ← unfoldableFind constName env noExSetting then return answer
++  if let some answer ← unfoldableFind constName env setting then return answer
++  let start ← IO.getNumHeartbeats
 +  let answer ← getUnfoldableConstNoExCore? constName
-+  discard <| unfoldableStore constName env noExSetting answer
++  rememberUnfoldable constName env setting answer start (resultReplaced := true)
 +  return answer
 +
  end Meta

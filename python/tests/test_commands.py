@@ -313,3 +313,23 @@ def test_check_files_and_lake_reject_bad_or_uninstalled_project_toolchain(
 
     (proj / "lean-toolchain").write_text("v4.35.0\n")
     assert check_files(proj / "good.lean", project=proj).all_correct
+
+
+def test_snapshot_saves_one_for_tactic_servers_when_asked(lean: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+
+    import leaner
+
+    commands = []
+
+    def run(command, **kwargs):
+        commands.append(list(command))
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    leaner.snapshot("checks.snap", imports="Init", binary=lean)
+    leaner.snapshot("tactics.snap", imports="Init", tactics=True, binary=lean)
+    assert [c[c.index("snapshot"):] for c in commands] == [
+        ["snapshot", "checks.snap", "--imports", "Init"],
+        ["snapshot", "tactics.snap", "--imports", "Init", "--tactics"],
+    ]

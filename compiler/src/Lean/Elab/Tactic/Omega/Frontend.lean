@@ -91,11 +91,25 @@ private def mkIntListFrom (as : Array Expr) (start : Nat) : Expr := Id.run do
 
 /-- Construct the `rfl` proof that `lc.eval atoms = e`. -/
 def mkEvalRflProof (e : Expr) (lc : LinearCombo) : OmegaM Expr := do
-  return mkIntEqReflWithExpectedType e (mkEvalExpr lc (← atomsCoeffs))
+  if (← getOptions).hasTrace then
+    mkEqReflWithExpectedType e (mkApp2 (.const ``LinearCombo.eval []) (toExpr lc) (← atomsCoeffs))
+  else
+    return mkIntEqReflWithExpectedType e (mkEvalExpr lc (← atomsCoeffs))
 
 /-- If `e : Expr` is the `n`-th atom, construct the proof that
 `e = (coordinate n).eval atoms`. -/
 def mkCoordinateEvalAtomsEq (e : Expr) (n : Nat) : OmegaM Expr := do
+  if (← getOptions).hasTrace then
+    if n < 10 then
+      let atoms ← atoms
+      let tail ← mkListLit (.const ``Int []) atoms[n<...*].toArray.toList
+      let lem := .str ``LinearCombo s!"coordinate_eval_{n}"
+      return ← mkEqSymm (mkAppN (.const lem []) (atoms[*...=n].toArray.push tail))
+    else
+      let atoms ← atomsCoeffs
+      let n := toExpr n
+      let eq ← mkEqReflWithExpectedType e (mkApp2 (.const ``Coeffs.get []) atoms n)
+      return ← mkEqTrans eq (← mkEqSymm (mkApp2 (.const ``LinearCombo.coordinate_eval []) n atoms))
   if n < 10 then
     let as ← atoms
     let tail := mkIntListFrom as (n + 1)
@@ -122,8 +136,10 @@ def mkAtomLinearCombo (e : Expr) : OmegaM (LinearCombo × OmegaM Expr × List Ex
   return ⟨LinearCombo.coordinate n, mkCoordinateEvalAtomsEq e n, facts.getD ∅⟩
 
 /-- Directly build `Eq.trans congr (Eq.symm eval)` over `Int` given the known sides `lhs = mid`
-(for `congr`) and `rhs = mid` (for `eval`), without calling `inferType` or `whnfD`. -/
-private def mkIntCongrTrans (lhs mid rhs congr eval : Expr) : Expr :=
+(for `congr`) and `rhs = mid` (for `eval`), without calling `inferType` or `whnfD`.
+Callers check `(← getOptions).hasTrace` first to take Lean's `mkAppM`/`mkEqTrans`/`mkEqSymm` path
+while a trace is on (B266). -/
+@[inline] private def mkIntCongrTrans (lhs mid rhs congr eval : Expr) : Expr :=
   let symm := mkApp4 (.const ``Eq.symm [Level.one]) Lean.Int.mkType rhs mid eval
   mkApp6 (.const ``Eq.trans [Level.one]) Lean.Int.mkType lhs mid rhs congr symm
 
@@ -183,10 +199,14 @@ partial def asLinearComboImpl (e : Expr) : OmegaM (LinearCombo × OmegaM Expr ×
     let l := l₁ + l₂
     let prf : OmegaM Expr := do
       let v ← atomsCoeffs
+      let add_eval := mkApp3 (.const ``LinearCombo.add_eval []) (toExpr l₁) (toExpr l₂) v
+      let h₁ ← prf₁
+      let h₂ ← prf₂
+      if (← getOptions).hasTrace then
+        return ← mkEqTrans (← mkAppM ``Int.add_congr #[h₁, h₂]) (← mkEqSymm add_eval)
       let b := mkEvalExpr l₁ v
       let d := mkEvalExpr l₂ v
-      let congr := mkApp6 (.const ``Int.add_congr []) e₁ b e₂ d (← prf₁) (← prf₂)
-      let add_eval := mkApp3 (.const ``LinearCombo.add_eval []) (toExpr l₁) (toExpr l₂) v
+      let congr := mkApp6 (.const ``Int.add_congr []) e₁ b e₂ d h₁ h₂
       return mkIntCongrTrans (Lean.mkIntAdd e₁ e₂) (Lean.mkIntAdd b d) (mkEvalExpr l v) congr add_eval
     pure (l, prf, facts₁ ++ facts₂)
   | HSub.hSub _ _ _ _ e₁ e₂ => do
@@ -195,10 +215,14 @@ partial def asLinearComboImpl (e : Expr) : OmegaM (LinearCombo × OmegaM Expr ×
     let l := l₁ - l₂
     let prf : OmegaM Expr := do
       let v ← atomsCoeffs
+      let sub_eval := mkApp3 (.const ``LinearCombo.sub_eval []) (toExpr l₁) (toExpr l₂) v
+      let h₁ ← prf₁
+      let h₂ ← prf₂
+      if (← getOptions).hasTrace then
+        return ← mkEqTrans (← mkAppM ``Int.sub_congr #[h₁, h₂]) (← mkEqSymm sub_eval)
       let b := mkEvalExpr l₁ v
       let d := mkEvalExpr l₂ v
-      let congr := mkApp6 (.const ``Int.sub_congr []) e₁ b e₂ d (← prf₁) (← prf₂)
-      let sub_eval := mkApp3 (.const ``LinearCombo.sub_eval []) (toExpr l₁) (toExpr l₂) v
+      let congr := mkApp6 (.const ``Int.sub_congr []) e₁ b e₂ d h₁ h₂
       return mkIntCongrTrans (Lean.mkIntSub e₁ e₂) (Lean.mkIntSub b d) (mkEvalExpr l v) congr sub_eval
     pure (l, prf, facts₁ ++ facts₂)
   | Neg.neg _ _ e' => do
@@ -206,9 +230,12 @@ partial def asLinearComboImpl (e : Expr) : OmegaM (LinearCombo × OmegaM Expr ×
     let l' := -l
     let prf' : OmegaM Expr := do
       let v ← atomsCoeffs
-      let b := mkEvalExpr l v
-      let congr := mkApp3 (.const ``Int.neg_congr []) e' b (← prf)
       let neg_eval := mkApp2 (.const ``LinearCombo.neg_eval []) (toExpr l) v
+      let h ← prf
+      if (← getOptions).hasTrace then
+        return ← mkEqTrans (← mkAppM ``Int.neg_congr #[h]) (← mkEqSymm neg_eval)
+      let b := mkEvalExpr l v
+      let congr := mkApp3 (.const ``Int.neg_congr []) e' b h
       return mkIntCongrTrans (Lean.mkIntNeg e') (Lean.mkIntNeg b) (mkEvalExpr l' v) congr neg_eval
     pure (l', prf', facts)
   | HMul.hMul _ _ _ _ x y =>
@@ -222,13 +249,17 @@ partial def asLinearComboImpl (e : Expr) : OmegaM (LinearCombo × OmegaM Expr ×
         let l := LinearCombo.mul xl yl
         let prf : OmegaM Expr := do
           let v ← atomsCoeffs
-          let b := mkEvalExpr xl v
-          let d := mkEvalExpr yl v
           let h ← mkDecideProof (mkApp2 (.const ``Or [])
             (.app (.const ``Coeffs.isZero []) (toExpr xl.coeffs))
             (.app (.const ``Coeffs.isZero []) (toExpr yl.coeffs)))
-          let congr := mkApp6 (.const ``Int.mul_congr []) x b y d (← xprf) (← yprf)
           let mul_eval := mkApp4 (.const ``LinearCombo.mul_eval []) (toExpr xl) (toExpr yl) v h
+          let h₁ ← xprf
+          let h₂ ← yprf
+          if (← getOptions).hasTrace then
+            return ← mkEqTrans (← mkAppM ``Int.mul_congr #[h₁, h₂]) (← mkEqSymm mul_eval)
+          let b := mkEvalExpr xl v
+          let d := mkEvalExpr yl v
+          let congr := mkApp6 (.const ``Int.mul_congr []) x b y d h₁ h₂
           return mkIntCongrTrans (Lean.mkIntMul x y) (Lean.mkIntMul b d) (mkEvalExpr l v) congr mul_eval
         pure (some (l, prf, xfacts ++ yfacts), true)
       else
@@ -240,15 +271,18 @@ partial def asLinearComboImpl (e : Expr) : OmegaM (LinearCombo × OmegaM Expr ×
     match groundNat? k with
     | some k' => do
       let k' := toExpr (k' : Int)
-      let lhs := Lean.mkIntMod n k'
-      let rhs := Lean.mkIntSub n (Lean.mkIntMul k' (Lean.mkIntDiv n k'))
-      rewriteTo lhs rhs (mkApp2 (.const ``Int.emod_def []) n k')
+      if (← getOptions).hasTrace then
+        rewrite (← mkAppM ``HMod.hMod #[n, k']) (mkApp2 (.const ``Int.emod_def []) n k')
+      else
+        let lhs := Lean.mkIntMod n k'
+        let rhs := Lean.mkIntSub n (Lean.mkIntMul k' (Lean.mkIntDiv n k'))
+        rewriteTo lhs rhs (mkApp2 (.const ``Int.emod_def []) n k')
     | none => mkAtomLinearCombo e
   | HDiv.hDiv _ _ _ _ x z =>
     match groundInt? z with
     | some 0 => rewriteTo e (Lean.mkIntLit 0) (mkApp (.const ``Int.ediv_zero []) x)
     | some i => do
-      let e' := Lean.mkIntDiv x (toExpr i)
+      let e' ← if (← getOptions).hasTrace then mkAppM ``HDiv.hDiv #[x, toExpr i] else pure (Lean.mkIntDiv x (toExpr i))
       if i < 0 then
         let negI := toExpr (-i)
         rewriteTo e' (Lean.mkIntNeg (Lean.mkIntDiv x negI)) (mkApp2 (.const ``Int.ediv_neg []) x negI)
@@ -433,10 +467,14 @@ def addIntEquality (p : MetaProblem) (h x : Expr) : OmegaM MetaProblem := do
     facts := newFacts ++ p.facts
     problem := ← (p.problem.addEquality lc.const lc.coeffs
       (some do
-        let v ← atomsCoeffs
-        let lhs := mkEvalExpr lc v
-        let symm := mkApp4 (.const ``Eq.symm [Level.one]) Lean.Int.mkType x lhs (← prf)
-        return mkApp6 (.const ``Eq.trans [Level.one]) Lean.Int.mkType lhs x (Lean.mkIntLit 0) symm h)) |>.solveEqualities }
+        let p ← prf
+        if (← getOptions).hasTrace then
+          mkEqTrans (← mkEqSymm p) h
+        else
+          let v ← atomsCoeffs
+          let lhs := mkEvalExpr lc v
+          let symm := mkApp4 (.const ``Eq.symm [Level.one]) Lean.Int.mkType x lhs p
+          return mkApp6 (.const ``Eq.trans [Level.one]) Lean.Int.mkType lhs x (Lean.mkIntLit 0) symm h)) |>.solveEqualities }
 
 /--
 Add an integer inequality to the `Problem`.
@@ -452,9 +490,13 @@ def addIntInequality (p : MetaProblem) (h y : Expr) : OmegaM MetaProblem := do
     facts := newFacts ++ p.facts
     problem := ← (p.problem.addInequality lc.const lc.coeffs
       (some do
-        let v ← atomsCoeffs
-        return mkAppN (.const ``le_of_le_of_eq [Level.zero])
-          #[Lean.Int.mkType, Lean.mkIntLit 0, y, mkEvalExpr lc v, Lean.Int.mkInstLE, h, ← prf])) |>.solveEqualities }
+        let p ← prf
+        if (← getOptions).hasTrace then
+          mkAppM ``le_of_le_of_eq #[h, p]
+        else
+          let v ← atomsCoeffs
+          return mkAppN (.const ``le_of_le_of_eq [Level.zero])
+            #[Lean.Int.mkType, Lean.mkIntLit 0, y, mkEvalExpr lc v, Lean.Int.mkInstLE, h, p])) |>.solveEqualities }
 
 /-- Given a fact `h` with type `¬ P`, return a more useful fact obtained by pushing the negation. -/
 def pushNot (h P : Expr) : MetaM (Option Expr) := do

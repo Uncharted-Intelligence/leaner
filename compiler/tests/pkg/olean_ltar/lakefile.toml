@@ -1,0 +1,5 @@
+name = "olean_ltar"
+defaultTargets = ["OleanLtar"]
+
+[[lean_lib]]
+name = "OleanLtar"

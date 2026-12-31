@@ -45,4 +45,22 @@ def main : IO Unit := do
   let repeats := (Array.range many).map fun i => ({ id := s!"r{i}", cmd := "x" } : Req)
   unless ((← planInTime "repeats of one request" repeats).dupsOf.getD 0 #[]).size == many - 1 do
     throw <| IO.userError "planning lost a repeat"
+  -- The candidates of one statement share a lane, also with headers shared (the default) when the batch has
+  -- no header, or one header for all its statements: grouped by header alone, such a batch was one group,
+  -- heavier than a lane's share, and was dealt out request by request.
+  for header in #[none, some "open Nat"] do
+    let reqs := (Array.range 24).map fun i =>
+      ({ id := s!"q{i}", cmd := s!"-- {i % 10}", header := header, statement := some s!"s{i % 6}" } : Req)
+    let some homes := (planBatch {} reqs 4 true).homesOf | throw <| IO.userError "a batch without homes"
+    for s in [0:6] do
+      let lanes := ((Array.range 24).filter (· % 6 == s)).map fun i => homes[i]!
+      unless lanes.all (· == lanes[0]!) do
+        throw <| IO.userError s!"the candidates of statement s{s} (header {header}) are on lanes {lanes}"
+  -- With headers shared, the statements under one header share a lane while they fit in a lane's share.
+  let reqs := (Array.range 8).map fun i =>
+    ({ id := s!"h{i}", cmd := "x", header := some s!"open H{i % 4}", statement := some s!"t{i}" } : Req)
+  let some homes := (planBatch {} reqs 4 true).homesOf | throw <| IO.userError "a batch without homes"
+  for h in [0:4] do
+    unless homes[h]! == homes[h + 4]! do
+      throw <| IO.userError s!"the statements under header H{h} are on lanes {homes[h]!} and {homes[h + 4]!}"
   IO.println "PASS: batch scheduling and stable request indices"

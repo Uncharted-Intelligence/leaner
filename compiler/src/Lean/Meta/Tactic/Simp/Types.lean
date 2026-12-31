@@ -196,10 +196,6 @@ def Context.setSimpTheorems (c : Context) (simpTheorems : SimpTheoremsArray) : C
 def Context.setLctxInitIndices (c : Context) : MetaM Context :=
   return { c with lctxInitIndices := (← getLCtx).numIndices }
 
-/-- `c` without what only discharging by assumption reads (see `simpLCtxReadsRef`). -/
-def Context.withoutLctxInitIndices (c : Context) : Context :=
-  { c with lctxInitIndices := 0 }
-
 def Context.setAutoUnfold (c : Context) : Context :=
   { c with config.autoUnfold := true }
 
@@ -652,18 +648,6 @@ private unsafe def ptrEqFastUnsafe {α : Type} (a b : @& α) : Bool := ptrEq a b
 @[implemented_by ptrEqFastUnsafe]
 private def ptrEqFast {α : Type} (_a _b : @& α) : Bool := false
 
-private builtin_initialize inSharedScopeCacheRef : IO.Ref (Options × Bool) ← IO.mkRef ({}, false)
-
-/-- Fast check for `synthInstance.sharedScope != 0` with a 1-slot pointer-identity cache.
-Stage0-safe: never invokes any native `lean_turbo_*` symbol. -/
-private def inSharedScope (opts : Options) : BaseIO Bool := do
-  let (lastOpts, lastVal) ← inSharedScopeCacheRef.get
-  if ptrEqFast lastOpts opts then
-    return lastVal
-  let v := opts.get `synthInstance.sharedScope (0 : Nat) != 0
-  inSharedScopeCacheRef.set (opts, v)
-  return v
-
 /-- Smallest argument index `k < numArgs` where argument `k` of `e = f a₀ ... a_{numArgs-1}`
 is a lambda (modulo `mdata`), or `numArgs` if none is. Used to prove `Expr.instantiateBetaRevRange`
 cannot beta-reduce a syntactic `.forallE` body and eliminate loose bvar `0`. -/
@@ -891,13 +875,16 @@ private structure CongrSimpCacheEntry where
   opts : Options
   localInstIndependent : Bool
   result : Option CongrTheorem
+  work : Nat
 
 private builtin_initialize congrSimpCacheRef :
     IO.Ref (Std.HashMap CongrSimpCacheKey CongrSimpCacheEntry) ← IO.mkRef {}
 
+builtin_initialize Turbo.beforeRegionsFreed do congrSimpCacheRef.set {}
+
 private def congrSimpCacheCapacity : Nat := 4096
 
-private def congrSimpCrossCacheLookup? (f : Expr) : SimpM (Option (Option CongrTheorem)) := do
+private def congrSimpCrossCacheLookup? (f : Expr) : SimpM (Option (Option CongrTheorem × Nat)) := do
   let .const declName us := f | return none
   if f.hasLevelMVar then return none
   let opts ← getOptions
@@ -912,6 +899,7 @@ private def congrSimpCrossCacheLookup? (f : Expr) : SimpM (Option (Option CongrT
   let some entry := (← congrSimpCacheRef.get)[key]? | return none
   unless entry.localInstIndependent || mctx.localInstances.isEmpty do return none
   let env ← getEnv
+  unless entry.env.isExporting == env.isExporting do return none
   let sameEnv := ptrEqFast entry.env env
   let sameScope ←
     if sameEnv then
@@ -930,31 +918,32 @@ private def congrSimpCrossCacheLookup? (f : Expr) : SimpM (Option (Option CongrT
   let optsMatch ←
     if ptrEqFast entry.opts opts then
       pure true
-    else if sameScope then
+    else if sameScope || entry.scope?.isSome then
       let c := (← sharedCacheOptions opts).value
       pure (ptrEqFast entry.opts c || entry.opts == c)
     else
       pure (entry.opts == opts)
   unless optsMatch do return none
   match entry.result with
-  | none => return some none
+  | none => return some (none, entry.work)
   | some thm =>
     if sameEnv || !congrConsts then
-      return some (some thm)
+      return some (some thm, entry.work)
     else
       match thm.proof.getAppFn with
       | .const thmName _ =>
-        if env.containsOnBranch thmName then return some (some thm)
+        if env.containsOnBranch thmName then return some (some thm, entry.work)
         else return none
-      | _ => return some (some thm)
+      | _ => return some (some thm, entry.work)
 
 private def congrSimpCrossCacheStore (f : Expr) (thm? : Option CongrTheorem)
-    (localInstIndependent : Bool) : SimpM Unit := do
+    (localInstIndependent : Bool) (work : Nat) : SimpM Unit := do
   let .const declName us := f | return
   if f.hasLevelMVar then return
   let opts ← getOptions
   if opts.hasTrace then return
   if ← isDiagnosticsEnabled then return
+  unless ← cachesClean do return
   let mctx ← readThe Meta.Context
   if mctx.trackZetaDelta || !mctx.zetaDeltaSet.isEmpty || mctx.hasCustomCanUnfoldPredicate then
     return
@@ -974,7 +963,7 @@ private def congrSimpCrossCacheStore (f : Expr) (thm? : Option CongrTheorem)
     | none =>
       pure (false, opts)
   let entry : CongrSimpCacheEntry := {
-    env, scope?, inScopeEnv, opts := storeOpts, localInstIndependent, result := thm?
+    env, scope?, inScopeEnv, opts := storeOpts, localInstIndependent, result := thm?, work
   }
   congrSimpCacheRef.modify fun m =>
     (if m.size >= congrSimpCacheCapacity then {} else m).insert key entry
@@ -991,7 +980,7 @@ def mkCongrSimp? (f : Expr) : SimpM (Option CongrTheorem) := do
   | none => profileitM Exception "congr simp thm" (← getOptions) do
     if let .const declName _ := f then
       let isM ←
-        if ← inSharedScope (← getOptions) then
+        if Lean.hasTurboRuntime then
           pure ((← Lean.Meta.getConstKindFlags (← getEnv) declName) &&& (0x02 : UInt8) != 0)
         else
           isMatcher declName
@@ -999,11 +988,18 @@ def mkCongrSimp? (f : Expr) : SimpM (Option CongrTheorem) := do
         -- We always use simple congruence theorems for auxiliary match applications
         modify fun s => { s with congrCache := s.congrCache.insert f none }
         return none
-    if let some thm? ← congrSimpCrossCacheLookup? f then
-      modify fun s => { s with congrCache := s.congrCache.insert f thm? }
-      return thm?
+    let clean ← cachesClean
+    if clean then
+      if let some (thm?, work) ← withoutHeartbeatsNoThrow (congrSimpCrossCacheLookup? f) then
+        if (← getOptions).natNeZero Options.sharedScopeName then
+          Lean.Turbo.charge work
+        modify fun s => { s with congrCache := s.congrCache.insert f thm? }
+        return thm?
+    let start ← IO.getNumHeartbeats
     let (thm?, localInstIndependent) ← go?
-    congrSimpCrossCacheStore f thm? localInstIndependent
+    let work := (← IO.getNumHeartbeats) - start
+    if clean then
+      withoutHeartbeatsNoThrow (congrSimpCrossCacheStore f thm? localInstIndependent work)
     modify fun s => { s with congrCache := s.congrCache.insert f thm? }
     return thm?
 where

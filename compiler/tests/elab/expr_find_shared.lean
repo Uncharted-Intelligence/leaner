@@ -27,10 +27,9 @@ open Lean
   assert! (dag.findExt? fun e => if e == b then .found else .visit) == some b
   assert! (dag.findExt? fun _ => .visit) == none
 
-/--
-error: (kernel) invalid occurrence of datatype 'TraversalOffset' being declared: it must be applied to the parameters and universe levels of the mutual declaration
--/
-#guard_msgs in
+/- The kernel refuses this type: under `x`, the shared field's occurrence is applied to `x`, not to the
+parameter. Lean 4.34 and later find that occurrence; Lean 4.33 refuses the nested occurrence earlier, for the
+local variable in its parameter. -/
 run_meta do
   let name := `TraversalOffset
   let type := mkForall `α .default (mkSort 1) (mkSort 1)
@@ -39,5 +38,14 @@ run_meta do
   let ctor := mkForall `α .default (mkSort 1) <|
     mkForall `x .default field <|
       mkForall `y .default field (mkApp (mkConst name) (mkBVar 2))
-  addDecl <| .inductDecl [] 1 [
-    { name, type, ctors := [{ name := `TraversalOffset.mk, type := ctor }] }] false
+  let refusal := if Lean.version.minor < 34 then
+      "(kernel) invalid nested inductive datatype 'List', nested inductive datatypes parameters cannot contain local variables."
+    else
+      "(kernel) invalid occurrence of datatype 'TraversalOffset' being declared: it must be applied to the parameters and universe levels of the mutual declaration"
+  try
+    addDecl <| .inductDecl [] 1 [
+      { name, type, ctors := [{ name := `TraversalOffset.mk, type := ctor }] }] false
+    throwError "the kernel accepted an occurrence that is not applied to the parameters"
+  catch e =>
+    let said ← e.toMessageData.toString
+    unless said == refusal do throwError "expected the kernel's refusal `{refusal}`, got `{said}`"

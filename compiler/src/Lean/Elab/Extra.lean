@@ -464,7 +464,7 @@ mutual
 
           Remark: We assume `binrel%` elaborator is only used with homogeneous predicates.
         -/
-        if isPred || (← hasHomogeneousInstanceCached cacheRef f) then
+        if (← pure isPred <||> hasHomogeneousInstanceCached cacheRef f) then
           return .binop ref kind f (← go cacheRef lhs f true false) (← go cacheRef rhs f false false)
         else
           let r ← withRef ref do

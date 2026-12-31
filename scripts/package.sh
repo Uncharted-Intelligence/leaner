@@ -178,7 +178,13 @@ with open(path, "w", encoding="utf-8") as fh:
     fh.write("\n")
 PY
 
-COPYFILE_DISABLE=1 tar -C "$work" -czf "$archive_tmp" leaner
+# The files are root's in the archive, not the builder's, which tar run as root restores (B686).
+if tar --version 2>/dev/null | grep -q 'GNU tar'; then
+  owner_flags="--owner=0 --group=0 --numeric-owner"
+else
+  owner_flags="--uid 0 --gid 0 --uname root --gname root"
+fi
+COPYFILE_DISABLE=1 tar $owner_flags -C "$work" -czf "$archive_tmp" leaner
 mv -f "$archive_tmp" "$out/$archive_name"
 
 python3 - "$out" "$archive_name" "$lean_version" "$archive_json_tmp" <<'PY'

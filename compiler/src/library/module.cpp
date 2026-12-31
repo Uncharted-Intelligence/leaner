@@ -20,6 +20,8 @@ Modified by Uncharted Intelligence for Leaner (see NOTICE).
 #include <sys/stat.h>
 #include <cerrno>
 #include <cstring>
+#include <climits>
+#include <cstdlib>
 #include "runtime/thread.h"
 #include "runtime/interrupt.h"
 #include "runtime/sstream.h"
@@ -687,6 +689,36 @@ static bool read_parallel(int fd, char * buffer, size_t size) {
 }
 #endif
 
+#ifndef LEAN_WINDOWS
+/* An import maps each part of every module it reads (`.olean`, and for a module of the module system or a file importing
+   with IR its `.olean.server`, `.olean.private`, `.ir.sig` and `.ir`) and takes the pages by faults, one at a time on the
+   importing thread. Files that are not in the page cache (after a reboot, a build or a copy) then cost an import several
+   times its warm time: `import Mathlib` took 34-42 s cold against 2 s warm, 12 s with every part read ahead (S108d). So
+   each part is advised to the kernel as a whole when it is opened, to be read asynchronously: the reads of all the parts
+   an import opens overlap. The advice changes nothing that is read; `LEAN_OLEAN_READAHEAD=0` turns it off. */
+static bool readahead_enabled() {
+    static bool const enabled = [] {
+        char const * v = getenv("LEAN_OLEAN_READAHEAD");
+        return v == nullptr || (strcmp(v, "0") != 0 && strcmp(v, "false") != 0);
+    }();
+    return enabled;
+}
+
+static void advise_readahead(int fd, size_t size) {
+    if (size == 0 || !readahead_enabled()) return;
+#if defined(F_RDADVISE)
+    struct radvisory ra;
+    ra.ra_offset = 0;
+    ra.ra_count = static_cast<int>(std::min<size_t>(size, static_cast<size_t>(INT_MAX)));
+    (void)fcntl(fd, F_RDADVISE, &ra);
+#elif defined(POSIX_FADV_WILLNEED)
+    (void)posix_fadvise(fd, 0, static_cast<off_t>(size), POSIX_FADV_WILLNEED);
+#else
+    (void)fd;
+#endif
+}
+#endif
+
 namespace {
 struct loaded_region {
     char *   buffer    = nullptr;
@@ -786,6 +818,10 @@ static object * load_region_core(b_obj_arg ofname, b_obj_arg odep_regions,
             return io_result_mk_error((sstream() << "failed to stat file '" << olean_fn << "': " << strerror(errno)).str());
         }
         size_t size = static_cast<size_t>(st.st_size);
+#ifndef LEAN_WINDOWS
+        // `in_memory` reads the whole file below anyway, in parallel.
+        if (!in_memory) advise_readahead(fd.get(), size);
+#endif
 
         olean_header default_header = {};
         olean_header header;
@@ -1050,7 +1086,10 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read_in_memory(b_obj_arg o
 #endif
 }
 
+void drop_region_memos();   // used_constants.cpp
+
 extern "C" LEAN_EXPORT obj_res lean_compacted_region_free(obj_arg region, object *) {
+    drop_region_memos();
     char * buffer = region_buffer(region);
     size_t full_sz = region_size(region);
     bool is_mmap = lean_ctor_get_uint8(region, sizeof(void*) * 5) != 0;
@@ -1271,6 +1310,7 @@ extern "C" LEAN_EXPORT object * lean_pack_snapshot_image(b_obj_arg oimage, b_obj
         size_t image_fn_len = strlen(image_fn);
         char * arena = reserve_image_arena(
             hash_str(image_fn_len, reinterpret_cast<unsigned char const *>(image_fn), 11), map_size);
+        // Unmapped on every way out, a failure to read a part or to write the image included (B644).
         arena_guard arena_cleanup{arena, map_size};
         char * data = arena + header_size;
 
@@ -1390,6 +1430,8 @@ extern "C" LEAN_EXPORT object * lean_pack_snapshot_image(b_obj_arg oimage, b_obj
             if (n) append_bytes(trailer, closure_offsets.data(), closure_offsets.size() * sizeof(uint64_t));
             append_lib_table(trailer, used);
 
+            // The reason goes into the message (B644): a full disk, a missing or read-only directory and a file size
+            // limit otherwise all read "failed to write the image file".
             int raw_fd = open(tmp_fn.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
             if (raw_fd < 0) {
                 throw exception((sstream() << "failed to create the image file: " << strerror(errno)).str());
@@ -1404,12 +1446,17 @@ extern "C" LEAN_EXPORT object * lean_pack_snapshot_image(b_obj_arg oimage, b_obj
             }
             if (!ok) {
                 std::remove(tmp_fn.c_str());
-                throw exception((sstream() << "failed to write the image file: " << strerror(write_err)).str());
+                if (write_err != 0)
+                    throw exception((sstream() << "failed to write the image file: " << strerror(write_err)).str());
+                throw exception("failed to write the image file");
             }
         }
         arena_cleanup.reset();
-        if (std::rename(tmp_fn.c_str(), image_fn) != 0)
-            throw exception((sstream() << "failed to rename '" << tmp_fn << "': " << strerror(errno)).str());
+        if (std::rename(tmp_fn.c_str(), image_fn) != 0) {
+            int err = errno;
+            std::remove(tmp_fn.c_str());
+            throw exception((sstream() << "failed to rename '" << tmp_fn << "': " << strerror(err)).str());
+        }
         return io_result_mk_ok(box(0));
     } catch (exception & ex) {
         return io_result_mk_error((sstream() << "failed to pack '" << image_fn << "': " << ex.what()).str());

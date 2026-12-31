@@ -13,11 +13,33 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def build_digest(lean):
+    """What a native overlay of format v2 records of the Lean build that made it: `lean` and the runtime and core
+    libraries beside it."""
+    lean = Path(lean).resolve()
+    lib = lean.parent.parent / 'lib' / 'lean'
+    result = hashlib.sha256(f'lean {digest(lean)}\n'.encode())
+    for path in sorted(lib.iterdir()) if lib.is_dir() else []:
+        if path.name.startswith(('libleanshared', 'libInit_shared')) and path.suffix in ('.dylib', '.so'):
+            result.update(f'{path.name} {digest(path)}\n'.encode())
+    return result.hexdigest()
+
+
 def main():
     lean = Path(sys.argv[1]).resolve()
     tool = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory(prefix='turbo-native-overlay-') as directory:
         root = Path(directory)
+        # Native bundles are built for Lean 4.35.0 only: on another version the builder refuses and writes nothing.
+        version = subprocess.run([str(lean), '--version'], capture_output=True, text=True, timeout=30).stdout
+        if not version.startswith('Lean (version 4.35.0,'):
+            refused = subprocess.run([sys.executable, str(tool / 'scripts/build-native-tactics.py'), '--lean', str(lean),
+                                      '--root', 'TurboOverlayRoot', '--ir-dir', str(root), '--output', str(root / 'bundle')],
+                                     capture_output=True, text=True, timeout=120)
+            assert refused.returncode != 0 and 'requires this fork of Lean 4.35.0' in refused.stderr, refused.stderr
+            assert not (root / 'bundle').exists()
+            print(f"PASS: native overlays need Lean 4.35.0; the builder refuses {version.split(',')[0]}) and writes nothing")
+            return
         original, overlay = root / 'original', root / 'overlay'
         original.mkdir()
         (overlay / 'lean').mkdir(parents=True)
@@ -52,7 +74,7 @@ def main():
         run([lean, '-j1', '--setup', setup, '-o', compiled, '-c', c, replacement], cwd=overlay)
         artifacts = {p.name: digest(p) for p in (overlay / 'lean').iterdir() if p.is_file()}
         (overlay / 'native.json').write_text(json.dumps(dict(
-            format='leaner-native-overlay/v1', lean_sha256=digest(lean),
+            format='leaner-native-overlay/v2', lean_build_sha256=build_digest(lean),
             modules={'TurboOverlayFixture': dict(c='ir/TurboOverlayFixture.c', sha256=digest(c),
                                                 artifacts=artifacts)})))
         env['LEAN_PATH'] = str(overlay / 'lean') + os.pathsep + str(original)

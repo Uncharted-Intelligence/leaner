@@ -14,6 +14,7 @@ public import Lean.Turbo.Engine.Gate
 public import Lean.Turbo.Policy
 public import Lean.Turbo.Engine.Sync
 import Lean.Turbo.Check
+import Lean.Turbo.Json
 
 public section
 
@@ -78,8 +79,10 @@ runs several against the same state in one round trip (what node expansion
 actually wants), `drop` releases a state, `stats` reports how many are live.
 
 `apply` and `apply_many` accept `heartbeats` (elaboration budget) and
-`timeout_ms` (wall clock) per request; both fall back to what the server was
-started with, and `0` means unlimited.
+`timeout_ms` (wall clock) per request. Both fall back to what the server was
+started with when absent; `heartbeats` 0 does too (`withBudget`), so no request
+lifts the server's budget to unlimited, while `timeout_ms` 0 gives the step no
+deadline (B587).
 
 Single process, single environment. See `serverLoop` for why that is the right
 shape here rather than a worker pool.
@@ -110,8 +113,9 @@ structure ProofState where
   entire term, holes included. See `Verdict`. -/
   root  : List MVarId
   /-- The environment `init` opened the proof in, after the kernel replayed everything the
-  preamble and statement added to the warm one. Elaboration runs with `debug.skipKernelTC`, so a
-  declaration a tactic adds after this point is unchecked until the proof is judged. -/
+  preamble and statement added to the warm one. Elaboration leaves the kernel's check to the checker
+  (`Lean.Turbo.kernelDeferredRef`), so a declaration a tactic adds after this point is unchecked until
+  the proof is judged. -/
   opened : Environment
   /-- Whether the preamble, the declaration or any tactic applied on the way
   here could have run code at elaboration time, in which case the finished
@@ -128,6 +132,20 @@ structure ProofState where
   /-- Cached `ppGoal` strings for goals in this state, reused by child states
   for untouched ground sibling goals (`ptrEq` on `env`, `opts`, and `MetavarDecl`). -/
   goalStrings : Std.HashMap MVarId String := {}
+  /-- What the preamble and the declaration left in the imported libraries' references and Lean's linter registries
+  (`Lean.Turbo.libraryState`), where `init` began with what the imports left there, as `lean FILE` begins, and what
+  each step that led to this state left there after them: every step on this state begins with it (`runCmdM`),
+  whatever the steps on other states left there (B472, B519). -/
+  library : Array Nat := #[]
+  /-- Whether the preamble, the declaration or a step that led to this state names what reads info trees for a verdict
+  (`Lean.Turbo.readsInfoTrees`), as a macro of the preamble that runs `try?` does: every step on this state then has
+  them, as every command after such a text has them in `lean`, whatever the step names (B933, B953). -/
+  readsTrees : Bool := false
+  /-- Whether this state's proof has its info trees off where the server keeps them (`readsTrees`): code of the
+  preamble, the declaration or a step turned them off, and every step on this state begins with them off, its tactics
+  keeping the goals they solve, as the tactics after it in `lean`'s proof (B953). For the declaration, they are those
+  of its tactic block (`CapturedScope.infoTrees`). -/
+  treesOff : Bool := false
 
 /-- A finished term's kernel result and selected-policy verdict. `done` only
 counts goals; `proved` also requires a closed, kernel-checked root term and,
@@ -166,6 +184,10 @@ structure Verdict where
   reason : String := ""
   /-- Closed kernel-checked term satisfying the selected axiom policy. -/
   proved : Bool := false
+  /-- The finished proof rests on an axiom declared after the imports, by the preamble, the declaration or a step's
+  code, which Lean accepts as the pool does (its `declared_axiom`): a proof that counts only if its own axioms do (B506).
+  `--strict` refuses it (`bad`). -/
+  declaredAxiom : Bool := false
 
 /-- Modules the runtime environment must import for this mode to work.
 `Lean.Turbo.Engine.Capture` is required: the sentinel tactic has to be resolvable in the
@@ -176,9 +198,10 @@ def defaultImports : String := "Mathlib,Lean.Turbo.Engine.Capture"
 abbrev Fresh := IO.Ref (NameGenerator × Nat)
 
 /-- What the watchdog is watching: the cooperative and hard deadlines in
-monotonic ms, plus the token to trip at the first one. Named so `none` never
-needs annotating at a use site. -/
-private abbrev Deadline := Option (Nat × Nat × IO.CancelToken)
+monotonic ms, the token to trip at the first one, and the id of the request the
+step serves with the step's budget in ms, for the answer the server gives as it
+exits. Named so `none` never needs annotating at a use site. -/
+private abbrev Deadline := Option (Nat × Nat × IO.CancelToken × String × Nat)
 
 /-- Exit status used when a tactic ignores cooperative cancellation. 124 is the
 conventional timeout status, and lets clients distinguish this deliberate
@@ -192,6 +215,18 @@ immediately. Some native or long-running tactic paths do not. They cannot be
 safely interrupted in-process, so after this grace period the watchdog exits
 the server and the client replaces it. -/
 private def hardTimeoutGraceMs : Nat := 1000
+
+/-- How long past its deadline a step may run while a kernel call is still running or unwinding (B412).
+
+The kernel stops at its next interruption point, but a check stopped deep in a recursion then unwinds it one C++
+frame at a time, which can take as long as the recursion did: `decide +kernel` on a count by `Nat.rec` to 1,000,000,
+stopped 3.5 s into the step, outlasted the grace above, and the watchdog ended the server, although the step was
+stopping. The deepest recursion the kernel's stack allows unwinds in seconds, so while a kernel call runs, the step's
+grace of `hardTimeoutGraceMs` runs from the last tick of the watchdog that saw one, so from about when the call ends,
+and the step ends at most this long past its deadline. The count is the process's: a kernel call that nothing stops,
+such as `Lean.Kernel.isDefEq` or `Lean.Kernel.whnf`, which take no cancellation token, holds the step the same way, and
+so does a kernel call in another lane. -/
+private def kernelGraceMs : Nat := 30000
 
 /--
 A wall-clock deadline for whatever step is running.
@@ -209,6 +244,13 @@ unwound. If it is still running after a short grace period, the watchdog exits
 with status 124. The clients already restart on EOF and invalidate process-local
 state handles; this bounds the wall-clock timeout instead of hanging forever.
 
+Before it exits, the watchdog answers the request whose step will not stop, with
+an error that says so and `"exit": 124`, and writes the reason to standard
+error: a client then learns from the server, not from a closed pipe alone, which
+request took it down. The main thread is inside that request's step and writes
+nothing meanwhile; a step that ends now finds the deadline cell held and never
+writes its own answer.
+
 Heartbeats cannot do this job: they count elaboration work, not seconds, so the
 same budget is a different amount of time on different goals.
 
@@ -220,9 +262,34 @@ structure Watchdog where
   when no step is in flight. -/
   private cell : Lean.Turbo.Engine.Mutex Deadline
   private stop : Lean.Turbo.Engine.Mutex Bool
+  /-- The protocol's output and the server's log, as the thread that made the watchdog had them: a request's
+  own streams are the candidate's (`withCandidateStreams`), never these. -/
+  private out : IO.FS.Stream
+  private err : IO.FS.Stream
+  /-- The server's own directory, which the process removes at its end: the watchdog removes it before it ends the
+  process, which `exitNow` ends before that cleanup, so each such end left the directory behind (B577). -/
+  private dir : Option String := none
 
-def Watchdog.new : IO Watchdog :=
-  return { cell := ← Lean.Turbo.Engine.Mutex.new none, stop := ← Lean.Turbo.Engine.Mutex.new false }
+def Watchdog.new (dir : Option String := none) : IO Watchdog :=
+  return { cell := ← Lean.Turbo.Engine.Mutex.new none, stop := ← Lean.Turbo.Engine.Mutex.new false,
+           out := ← IO.getStdout, err := ← IO.getStderr, dir }
+
+/-- The answer to request `id`, whose step is still running `late` ms after its deadline of `ms`, and the reason on
+standard error; the server exits next. -/
+private def Watchdog.lastWords (w : Watchdog) (id : String) (ms late : Nat) : IO Unit := do
+  let why := s!"tactic exceeded its {ms} ms deadline and did not stop within {late} ms; \
+    the server exits with status {hardTimeoutExitCode}, and its proof states with it"
+  -- The answer first, each write on its own: a standard error with no reader made the first write fail, and the
+  -- client got no answer, only the end of the server's output (B562).
+  try
+    w.out.putStrLn (Json.mkObj [("id", Json.str id), ("ok", Json.bool false), ("error", Json.str why),
+      ("exit", Json.num (JsonNumber.fromNat hardTimeoutExitCode.toNat))]).compress
+    w.out.flush
+  catch _ => pure ()
+  try
+    w.err.putStrLn s!"[leaner] request {id}: {why}"
+    w.err.flush
+  catch _ => pure ()
 
 /-- Poll until stopped. 20 ms granularity: fine against timeouts written in
 seconds, and cheap enough to ignore.
@@ -238,18 +305,28 @@ def Watchdog.run (w : Watchdog) : IO Unit := do
     let tick : IO Unit := w.cell.atomically do
       match ← (get : Lean.Turbo.Engine.AtomicT Deadline IO Deadline) with
       | none => pure ()
-      | some (softDeadline, hardDeadline, tk) =>
-        if now ≥ hardDeadline then
-          exitNow hardTimeoutExitCode
-        else if now ≥ softDeadline then
-          tk.set
+      | some (softDeadline, hardDeadline, tk, id, ms) =>
+        if now ≥ softDeadline then
+          -- A kernel call still running or unwinding will end: on every tick that sees one, the step's grace runs
+          -- from now, up to `kernelGraceMs` past its deadline (B412).
+          let cap := softDeadline + kernelGraceMs
+          let busy ← if now < cap then (kernelBusy : IO Bool) else pure false
+          let hard := if busy then max hardDeadline (min (now + hardTimeoutGraceMs) cap) else hardDeadline
+          if now ≥ hard then
+            w.lastWords id ms (now - softDeadline)
+            if let some dir := w.dir then try IO.FS.removeDirAll dir catch _ => pure ()
+            exitNow hardTimeoutExitCode
+          else
+            if hard != hardDeadline then
+              (set (some (softDeadline, hard, tk, id, ms) : Deadline) : Lean.Turbo.Engine.AtomicT Deadline IO Unit)
+            tk.set
     tick
 
 def Watchdog.shutdown (w : Watchdog) : IO Unit :=
   w.stop.atomically (set true : Lean.Turbo.Engine.AtomicT Bool IO Unit)
 
-/-- Arm the deadline and hand back the token to elaborate under. `0` disarms. -/
-def Watchdog.arm (w : Watchdog) (ms : Nat) : IO (Option IO.CancelToken) := do
+/-- Arm the deadline of a step of request `id` and hand back the token to elaborate under. `0` disarms. -/
+def Watchdog.arm (w : Watchdog) (ms : Nat) (id : String := "?") : IO (Option IO.CancelToken) := do
   let clear : IO Unit :=
     w.cell.atomically (set (none : Deadline) : Lean.Turbo.Engine.AtomicT Deadline IO Unit)
   if ms == 0 then
@@ -258,7 +335,7 @@ def Watchdog.arm (w : Watchdog) (ms : Nat) : IO (Option IO.CancelToken) := do
   let tk ← IO.CancelToken.new
   let now ← IO.monoMsNow
   w.cell.atomically
-    (set (some (now + ms, now + ms + hardTimeoutGraceMs, tk) : Deadline) :
+    (set (some (now + ms, now + ms + hardTimeoutGraceMs, tk, id, ms) : Deadline) :
       Lean.Turbo.Engine.AtomicT Deadline IO Unit)
   return some tk
 
@@ -290,10 +367,12 @@ private opaque envAddr (env : Environment) : USize
 discarding the environment it produces. Errors logged as messages are promoted
 to failures -- elaboration reports most problems that way rather than by
 throwing, and a search server that ignored them would hand back states built on
-errors. -/
+errors. It runs without info trees, as a checked run does, unless `text` (the request's source) or the proof's
+earlier text names what reads them for a verdict (`Lean.Turbo.readsInfoTrees`, B916, B933), and then keeps them as a
+candidate does (`Lean.Turbo.withInfoTreesLeftOut`, B944): off where code of the proof turned them off (B953). -/
 def runCmdM (warm : Command.State) (fresh : Fresh) (proof? : Option ProofState)
-    (tk? : Option IO.CancelToken) (x : Command.CommandElabM α) (source : String := "") :
-    IO (Except String α) := do
+    (tk? : Option IO.CancelToken) (x : Command.CommandElabM α) (source : String := "")
+    (setLibrary : Bool := true) (text : String := source) : IO (Except String α) := do
   -- Diagnostics and tactic suggestions use syntax offsets into this source.
   -- An empty map makes valid UTF-8 offsets panic while rendering suggestions.
   let ictx := Lean.Turbo.mkFastInputContext source "<leaner>"
@@ -302,13 +381,20 @@ def runCmdM (warm : Command.State) (fresh : Fresh) (proof? : Option ProofState)
   let env := match proof? with
     | none    => warm.env
     | some ps => ps.env
+  let kept := proof?.any (fun ps => ps.readsTrees || ps.treesOff) || Lean.Turbo.readsInfoTrees text
   let cs : Command.State := { warm with
     env := env
-    messages := {}, infoState.enabled := false
+    messages := {}, infoState.enabled := kept && !proof?.any (·.treesOff)
     ngen := ngen, nextMacroScope := macroScope }
   -- Reset to the warm context, then put the *proof's* context back. Both halves
   -- matter: resetting stops one request's definitions/options/opens leaking into
   -- the next, and restoring lets a proof's own preamble reach its tactic steps.
+  -- So too for the state the imported libraries keep (B472), except for a candidate in a lane: the lanes set it once for
+  -- all their candidates, before any begins, so that none puts back what another wrote while that one runs (B519b).
+  if setLibrary then
+    match proof? with
+    | none => Lean.Turbo.resetLibraryRefs warm.env
+    | some ps => Lean.Turbo.setLibraryState ps.library
   let cs := match proof? with
     | none    => cs
     | some ps =>
@@ -319,7 +405,14 @@ def runCmdM (warm : Command.State) (fresh : Fresh) (proof? : Option ProofState)
         scopes := cs.scopes.map fun s =>
           { s with opts := ps.scope.opts, currNamespace := ps.scope.currNamespace,
                    openDecls := ps.scope.openDecls, levelNames := ps.scope.levelNames } }
-  match ← (((logging x).run cmdCtx).run cs).toIO' with
+  -- On this thread, which may be one of a request's lanes: where code of the step turns them off, its tactics keep the
+  -- goals they solved, as `lean`'s do (B944).
+  let runOpts := cs.scopes.head?.map (·.opts) |>.getD {}
+  if setLibrary then
+    Lean.Turbo.forgetStuckInstances runOpts
+  else
+    Lean.Turbo.forgetThreadVariables runOpts
+  match ← Lean.Turbo.withInfoTreesLeftOut (!kept) (((logging x).run cmdCtx).run cs).toIO' with
   | .ok (a?, st) =>
     fresh.set (st.ngen, st.nextMacroScope)
     match a?, ← loggedErrors st with
@@ -410,10 +503,17 @@ private def elabChecked (stx : Syntax) (autoImplicit rl : Bool) : Command.Comman
   if rl then
     if let some opt := forbiddenOption? stx autoImplicit then
       throwError "option `{opt}` is not allowed in checked text"
-  if (← Lean.Turbo.reuseConfigRef.get).linters then
-    Command.elabCommandTopLevel stx
-  else
-    Lean.Turbo.elabCommandUnlinted stx (hasMissingKnownFalse := true)
+  -- `elabCommandTopLevel` and `elabCommandUnlinted` start each command's messages afresh, as Lean reports them
+  -- command by command: those of the commands before are kept, so that `runCmdM` finds an error of any of them,
+  -- not only of the last (B345).
+  let before := (← get).messages
+  try
+    if (← Lean.Turbo.reuseConfigRef.get).linters then
+      Command.elabCommandTopLevel stx
+    else
+      Lean.Turbo.elabCommandUnlinted stx (hasMissingKnownFalse := true)
+  finally
+    modify fun s => { s with messages := before ++ s.messages }
   return usesMetaprogramming stx || (forbiddenOption? stx autoImplicit).isSome
 
 /-- Elaborate every command in `src`, in sequence, at command level. Returns
@@ -539,17 +639,19 @@ def initState (warm : Command.State) (fresh : Fresh) (preamble decl : String) (r
     IO (Except String (ProofState × String)) := do
   capturedState.set none
   let auto := autoImplicitOn warm
-  -- Single `runCmdM`: elaborate preamble + declaration, then immediately render the
-  -- captured goals in the captured scope; `openCaptured` still kernel-replays before
-  -- any `ProofState` is returned.
-  let opened : Except String (Bool × Option (String × Std.HashMap MVarId String)) ←
-    runCmdM warm fresh none none do
+  -- Single `runCmdM`: elaborate preamble + declaration, capture library state, then
+  -- immediately render the captured goals in the captured scope; `openCaptured` still
+  -- kernel-replays before any `ProofState` is returned.
+  let fullText := preamble ++ "\n" ++ decl
+  let opened : Except String (Bool × Array Nat × Option (String × Std.HashMap MVarId String)) ←
+    runCmdM warm fresh none none (text := fullText) do
     let metaSeen ← elabText preamble auto rl false
     let metaSeen ← elabOpening decl auto rl metaSeen
+    let library ← Lean.Turbo.libraryState
     if (Lean.Turbo.completedMessages (← get)).hasErrors then
-      return (metaSeen, none)
+      return (metaSeen, library, none)
     match ← capturedState.get with
-    | none => return (metaSeen, none)
+    | none => return (metaSeen, library, none)
     | some (cEnv, cGoals, cMctx, cScope) =>
       modify fun cs => { cs with
         env := cEnv
@@ -560,13 +662,15 @@ def initState (warm : Command.State) (fresh : Fresh) (preamble decl : String) (r
       let rendered ← Command.liftTermElabM do
         modifyThe Meta.State fun s => { s with mctx := cMctx }
         ppGoalsCached none cGoals
-      return (metaSeen, some rendered)
+      return (metaSeen, library, some rendered)
   match opened with
   | .error e => return .error e
-  | .ok (metaSeen, rendered?) =>
+  | .ok (metaSeen, library, rendered?) =>
     match ← openCaptured warm metaSeen with
     | .error e => return .error e
     | .ok ps =>
+      let readsTrees := Lean.Turbo.readsInfoTrees fullText
+      let ps := { ps with library, readsTrees, treesOff := readsTrees && !ps.scope.infoTrees }
       match rendered? with
       | some (s, goalStrings) => return .ok ({ ps with goalStrings }, s)
       | none =>
@@ -592,10 +696,13 @@ private def withBudget (heartbeats : Nat) (k : TermElabM α) : TermElabM α :=
   else withTheReader Core.Context
     (fun c => { c with maxHeartbeats := heartbeats * 1000 }) k
 
+-- Text after the tactics is said to be there as Lean's `runParserCategory` says it: `eoiFn`'s message is "expected
+-- end of file", to which every parse error's text adds its own "expected" ("expected expected end of file", B619).
 private def tacticSeqParserFn : Parser.ParserFn :=
+  let eoi : Parser.ParserFn := fun c s => if c.atEnd s.pos then s else s.mkError "end of input"
   Parser.andthenFn Parser.whitespace <|
     Parser.andthenFn Parser.Tactic.tacticSeq.fn <|
-      Parser.andthenFn Parser.whitespace Parser.eoiFn
+      Parser.andthenFn Parser.whitespace eoi
 
 /-- Parse a complete tactic sequence without rewriting the submitted source.
 
@@ -681,7 +788,9 @@ the declaration was written as, and the universe parameters are collected from t
 result rather than assumed empty, since a proof about a polymorphic type mentions them.
 
 Errors are reported as one line without the kernel's own text; the batch checker
-prints the detail when a proof needs diagnosing. -/
+prints the detail when a proof needs diagnosing. The step's cancellation token stops the kernel, as it stops the
+tactic: without it a long check of a finished proof ran on past the step's deadline, and the watchdog ended the
+server with every state it held. -/
 private def kernelAccepts (m : MVarId) (proof : Expr) (kenv : Environment) :
     TermElabM (Except String Unit) :=
   m.withContext do
@@ -689,8 +798,9 @@ private def kernelAccepts (m : MVarId) (proof : Expr) (kenv : Environment) :
       let (type, value) ← closeTheorem m proof
       let us := (collectLevelParams (collectLevelParams {} type) value).params
       let decl : Declaration := .thmDecl { name := `_leaner_kernel_check, levelParams := us.toList, type, value }
-      match kernelAdd kenv decl with
+      match kernelAdd kenv decl (← readThe Core.Context).cancelTk? with
       | .ok _    => return .ok ()
+      | .error .interrupted => return .error "the kernel's check of the finished term was interrupted"
       | .error _ => return .error "the kernel rejected the finished term as a proof of the goal"
     catch e =>
       return .error s!"could not hand the finished term to the kernel: {← e.toMessageData.toString}"
@@ -713,10 +823,11 @@ private def finishedTerms (root : List MVarId) :
 
 /-- Why the kernel refuses the finished proof, if it does. Every declaration added since `since`
 is replayed first, in dependency order, and the root terms are then checked in the environment
-that replay built, so a term naming an auxiliary lemma no longer vouches for the lemma. -/
+that replay built, so a term naming an auxiliary lemma no longer vouches for the lemma. The step's
+cancellation token stops the replay too (see `kernelAccepts`). -/
 private def kernelRefusal (terms : Array (MVarId × Expr)) (since : Environment) (rl : Bool) :
     TermElabM (Option String) := do
-  match ← replayAdded since (← getEnv) rl with
+  match ← replayAdded since (← getEnv) rl (← readThe Core.Context).cancelTk? with
   | .error e => return some s!"kernel re-check: {e}"
   | .ok kenv =>
     for (m, e) in terms do
@@ -753,7 +864,7 @@ private def judge (ps : ProofState) (goals : List MVarId) (warm : Environment) (
     else kernelErr.getD ""
   return { axioms := axs, bad := bad, openMVars := holes,
            kernelOk := kernelErr.isNone && !holes, reason := reason,
-           proved := bad.isEmpty && !holes && kernelErr.isNone }
+           proved := bad.isEmpty && !holes && kernelErr.isNone, declaredAxiom := axs.any (!warm.contains ·) }
 
 /-- Run `k` in the local context of the goal the proof opened with, where Lean runs every tactic of a `by`
 block: a tactic that elaborates a term before entering its goal still finds the theorem's variables. -/
@@ -780,9 +891,9 @@ comparable with runs recorded earlier. -/
 private def stepTacticCore (warm : Command.State) (fresh : Fresh) (ps : ProofState)
     (tacticSrc : String) (heartbeats : Nat := 0)
     (tk? : Option IO.CancelToken := none) (prepared? : Option PreparedTactic := none)
-    (render : Bool := true) :
-    IO (Except String (ProofState × String × Verdict)) :=
-  runCmdM warm fresh (some ps) tk? (source := tacticSrc) do
+    (render : Bool := true) (inLane : Bool := false) :
+    IO (Except String (ProofState × String × Verdict)) := do
+  let stepped ← runCmdM warm fresh (some ps) tk? (source := tacticSrc) (setLibrary := !inLane) do
     let env ← getEnv
     let auto := autoImplicitOn warm
     let (tactics, usesMeta, reservedOpt, forbiddenOpt) ← match prepared? with
@@ -835,9 +946,20 @@ private def stepTacticCore (warm : Command.State) (fresh : Fresh) (ps : ProofSta
       -- made. `root` rides along in `ps`, unchanged, which is the point of it.
       let env ← getEnv
       let mctx ← getMCtx
-      return ({ ps with env := env, goals := goals, mctx := mctx, recheck := recheck,
-                        goalStrings := nextGoalStrings },
+      -- Code of the step that turned the info trees off where the server keeps them turns them off for the steps
+      -- after it, as for the tactics after it in `lean`'s proof (B953).
+      let treesOff := !(← getInfoState).enabled && !(← Lean.Turbo.infoTreesLeftOut)
+      return ({ ps with
+                env := env, goals := goals, mctx := mctx, recheck := recheck,
+                goalStrings := nextGoalStrings,
+                readsTrees := ps.readsTrees || Lean.Turbo.readsInfoTrees tacticSrc, treesOff := treesOff },
               rendered, verdict)
+  -- What the step left in the libraries' references and Lean's registries travels with the state too, as in `lean`,
+  -- which checks the steps that led to a state as one proof: the steps on this state begin with it, the steps on any
+  -- other state with what led there (B519). Read once the step is over, so that no heartbeat of the step counts it.
+  match stepped with
+  | .ok (next, rendered, verdict) => return .ok ({ next with library := ← Lean.Turbo.libraryState }, rendered, verdict)
+  | .error e => return .error e
 
 /-- Direct callers always parse and check their own source. Only the private
 protocol path can reuse syntax it has already checked for this proof state. -/
@@ -849,12 +971,15 @@ def stepTactic (warm : Command.State) (fresh : Fresh) (ps : ProofState)
 
 /-- The budget of an isolated child. Its alarm takes whole seconds, so it is rounded up, never to the 0 that
 means no limit, and is the backstop; the deadline of the budget itself is the cooperative one a pool worker has,
-which a forked child, the only thread of its process, may arm. -/
+which a forked child, the only thread of its process, may arm. What the kernel built for a check that the deadline
+stops is kept, not freed before the answer, and the child ends without freeing it: freed where the kernel stopped,
+it held back the answer until the alarm (B411, as B399 for the server's own steps). -/
 private def boundIsolated (timeoutMs : Nat) (timeoutSecs : UInt32) : IO Unit := do
   if timeoutMs == 0 then return
   setAlarm timeoutSecs
   try installCancelHandler catch _ => return
   setDeadlineMs timeoutMs
+  deferKernelFrees true
 
 /-- The isolated child's answer for a step that ended with `error?`. Past its budget by the clock, the step is
 stopped by it: whether it failed, as an interruption does, or ended without having looked at the clock, which
@@ -888,7 +1013,6 @@ private def probeTactics (warm : Command.State) (fresh : Fresh) (ps : ProofState
   -- Capped, not taken modulo 2^32: a huge budget must not become a short alarm.
   let timeoutSecs := UInt32.ofNat (min ((timeoutMs + 999) / 1000) 0xFFFFFFFF)
   let mut probes : Array (String × Option UInt32) := #[]
-  let mut launched := 0
   -- Fork the whole expansion before waiting. Failed candidates are the common
   -- case in search, and their deadlines must overlap rather than turning a
   -- width-eight expansion into eight serial wall-clock timeouts.
@@ -910,12 +1034,17 @@ private def probeTactics (warm : Command.State) (fresh : Fresh) (ps : ProofState
       exitNow 0
       return #[]
     else
-      launched := launched + 1
       probes := probes.push (out, some pid)
 
+  -- Each probe's own child, by its pid. A child of the server that is not a probe, such as a process that a tactic
+  -- replayed here started and did not wait for, was reaped as one of them, and a probe still running was then read
+  -- before it had answered: `could not reap isolated tactic child` (B543).
   let mut exits : Array ChildExit := #[]
-  for _ in [0:launched] do
-    if let some status := decodeWait (← waitAny) then
+  for (_, pid?) in probes do
+    let some pid := pid? | continue
+    let packed ← try waitPid pid true catch _ => pure 0
+    if packed == 0 then continue
+    if let some status := decodeWait ((pid.toUInt64 <<< 32) ||| (packed &&& 0xFFFFFFFF)) then
       exits := exits.push status
 
   let mut results : Array (Except String Unit) := #[]
@@ -973,6 +1102,34 @@ private def probeTacticsBounded (warm : Command.State) (fresh : Fresh) (ps : Pro
     offset := stop
   return results
 
+/-- Replay in the server a step its isolated child completed, under a budget of its own of `timeoutMs`.
+
+The probe and the replay begin with byte-for-byte equivalent persistent state, and ordinary Lean tactic
+evaluation is deterministic, so the replay follows the successful path while allocating its result in the
+server. Nothing makes it take the child's time, though: a tactic that reads the clock or the file system can
+take another path, and a replay without a limit would hold the server, which isolation is there to prevent.
+No watchdog thread runs in this mode (see `probeTactics`), so the limit is the cooperative deadline, which the
+server's one thread reads at its interruption points; it is cleared again before the next request. -/
+private def replayIsolated (timeoutMs : Nat) (replay : IO (Except String (ProofState × String × Verdict))) :
+    IO (Except String (ProofState × String × Verdict)) := do
+  if timeoutMs == 0 then return ← replay
+  try installCancelHandler catch _ => return ← replay
+  -- As for the server's own steps, what the kernel built for a check that the deadline stops is freed once the step
+  -- is answered (`serverLoop`), and an earlier candidate's of `apply_many` here, before this replay's budget starts,
+  -- so that the free does not count against it (B411, B411b).
+  freeDeferredKernelStates
+  cancelReset
+  setDeadlineMs timeoutMs
+  deferKernelFrees true
+  try
+    let r ← replay
+    if ← Lean.Turbo.deadlinePassed then
+      return .error s!"tactic exceeded its {timeoutMs} ms deadline"
+    return r
+  finally
+    deferKernelFrees false
+    setDeadlineMs 0
+
 private def isolatedStep (warm : Command.State) (fresh : Fresh) (ps : ProofState)
     (tacticSrc : String) (heartbeats timeoutMs : Nat) (scratch : String)
     (prepared? : Option PreparedTactic := none) (render : Bool := true) :
@@ -981,11 +1138,7 @@ private def isolatedStep (warm : Command.State) (fresh : Fresh) (ps : ProofState
   | none => return .error "isolated tactic probe returned no result"
   | some probe => match probe with
     | .error e => return .error e
-    | .ok _ =>
-      -- The probe and replay begin with byte-for-byte equivalent persistent
-      -- state. Ordinary Lean tactic evaluation is deterministic, so the replay
-      -- follows the successful path while allocating its result in the parent.
-      stepTacticCore warm fresh ps tacticSrc heartbeats none prepared? render
+    | .ok _ => replayIsolated timeoutMs (stepTacticCore warm fresh ps tacticSrc heartbeats none prepared? render)
 
 private abbrev CandidateOutcome := Except String (ProofState × String × Verdict) × Nat
 
@@ -1020,11 +1173,13 @@ private def prepareLanes (warm : Command.State) (ps : ProofState) (tactics : Arr
 /-- Run independent candidates, joining every task before publishing any state.
 Only the request thread touches the public state array and global name generator.
 Each distinct candidate gets a deterministic, disjoint child generator before
-work is scheduled, so task completion order cannot change state handles/names. -/
+work is scheduled, so task completion order cannot change state handles/names.
+`none` when a candidate wrote in the libraries' references, which the candidates
+share while they run: the caller runs them again one after another (B519b). -/
 private def stepCandidates (warm : Command.State) (fresh : Fresh) (ps : ProofState)
     (tactics : Array String) (hb timeoutMs : Nat) (watchdogs : Array Watchdog)
-    (prepared : Array (Option PreparedTactic)) (render : Bool := true) :
-    IO (Array CandidateOutcome) := do
+    (prepared : Array (Option PreparedTactic)) (render : Bool := true) (id : String := "?") :
+    IO (Option (Array CandidateOutcome)) := do
   let (ngen, scope) ← fresh.get
   let mut parent := ngen
   let mut children : Array (Fresh × Name) := #[]
@@ -1033,6 +1188,9 @@ private def stepCandidates (warm : Command.State) (fresh : Fresh) (ps : ProofSta
     parent := rest
     children := children.push (← IO.mkRef (child, scope), child.namePrefix)
   fresh.set (parent, scope)
+  -- The libraries' references hold the state's values for the whole batch: set here, once, and not by each candidate,
+  -- whose putting them back could undo what a candidate beside it wrote while that one runs (B519b).
+  Lean.Turbo.setLibraryState ps.library
   let cursor ← Mutex.new 0
   let mut tasks : Array (Task (Except IO.Error (Array (Nat × CandidateOutcome)))) := #[]
   for wd in watchdogs do
@@ -1046,13 +1204,22 @@ private def stepCandidates (warm : Command.State) (fresh : Fresh) (ps : ProofSta
         if i ≥ tactics.size then break
         let some (child, pfx) := children[i]?
           | throw (IO.userError "candidate generator missing")
+        -- Each candidate begins with the heartbeat count of the lane's thread that no candidate before it set (B469).
+        restoreHeartbeats
         let ts ← IO.monoMsNow
-        let token ← wd.arm timeoutMs
+        -- As for a single step, what the kernel built for a check that the deadline stops is kept past the
+        -- watchdog, but freed here, on this lane's thread, which ends with the request (B399).
+        deferKernelFrees true
+        let token ← wd.arm timeoutMs id
         let stepped ← try
             -- Auxiliary declarations, `native_decide`'s included, get the candidate's own prefix.
-            stepTacticCore { warm with auxDeclNGen := Lean.DeclNameGenerator.ofPrefix pfx } child ps tactics[i]! hb token (prepared.getD i none) render
+            stepTacticCore { warm with auxDeclNGen := Lean.DeclNameGenerator.ofPrefix pfx } child ps tactics[i]! hb token
+              (prepared.getD i none) render (inLane := true)
           catch e => pure (.error e.toString)
-          finally wd.disarm
+          finally
+            wd.disarm
+            deferKernelFrees false
+            freeDeferredKernelStates
         let mut result := stepped
         if let some tk := token then
           if ← tk.isSet then
@@ -1074,7 +1241,12 @@ private def stepCandidates (warm : Command.State) (fresh : Fresh) (ps : ProofSta
     nextScope := nextScope.max (← child.get).2
   fresh.set (parent, nextScope)
   if let some e := failure then throw e
-  return outcomes
+  -- A candidate wrote in the libraries' references, through an imported tactic that `canUseLanes` cannot see: the
+  -- references are the process's, so what the candidates beside it read there, and what their states took when their
+  -- steps ended (B519), can be what it wrote. The batch runs again one candidate after another, each beginning with the
+  -- state's values, as with one lane. A value written and put back within one step goes unseen here.
+  if ← Lean.Turbo.libraryDiffers ps.library then return none
+  return some outcomes
 
 /- ---------------------------------------------------------------- protocol -/
 
@@ -1094,6 +1266,7 @@ private def verdictFields (v : Verdict) : List (String × Json) :=
    ("axioms", names v.axioms),
    ("bad_axioms", names v.bad),
    ("used_sorry", Json.bool (v.axioms.contains ``sorryAx)),
+   ("declared_axiom", Json.bool v.declaredAxiom),
    ("open_mvars", Json.bool v.openMVars),
    ("kernel_ok", Json.bool v.kernelOk),
    ("reason", Json.str v.reason)]
@@ -1128,17 +1301,40 @@ private def preparePolicyTactic (warm : Command.State) (ps : ProofState) (src : 
 
 private def badState : String := "`state` must be the state id an earlier response returned"
 
+/-- The states a server holds, by id: the state with id `base + i` is `slots[i]`, `none` once dropped. Ids are never
+reused. `reset` drops every state, so it moves `base` past the ids handed out and empties `slots`: a server that
+resets between searches keeps no slot for each state it ever made. -/
+structure StateTable where
+  base : Nat := 0
+  slots : Array (Option ProofState) := #[]
+
+/-- The state with id `sid`, unless it was never made or has been dropped. -/
+def StateTable.get? (t : StateTable) (sid : Nat) : Option ProofState :=
+  if sid < t.base then none else t.slots[sid - t.base]?.join
+
+/-- What the server's thread keeps of a session's proofs beyond their states, released when `reset` drops the
+states: the memos that runs with `synthInstance.sharedScope` set fill, which the checker releases after each
+request (`Meta.releaseDefEqFailures`), what the shared scope's code found for those runs
+(`Meta.releaseRunState`), and the last opening captured. They hold the metavariable contexts and environments
+of the dropped states, which no later request can reach: a client that sets the option in its preambles grew
+by about 0.36 MB a session, though every session repeated an earlier one. The memos of lanes die with their
+threads, which end with each `apply_many`. -/
+private def releaseSession : IO Unit := do
+  discard Meta.releaseDefEqFailures
+  Meta.releaseRunState
+  capturedState.set none
+
 /-- The proof state (and id) a request names. `state` has no default: a request built wrong must fail,
 not be answered against the first proof opened. -/
-private def requestedStateWithId (states : IO.Ref (Array (Option ProofState))) (j : Json) :
+private def requestedStateWithId (states : IO.Ref StateTable) (j : Json) :
     IO (Except String (Nat × ProofState)) := do
   match j.getObjValAs? Nat "state" with
   | .error _ => return .error badState
-  | .ok sid => match (← states.get)[sid]?.join with
+  | .ok sid => match (← states.get).get? sid with
     | some ps => return .ok (sid, ps)
     | none => return .error s!"no such state: {sid}"
 
-private def requestedState (states : IO.Ref (Array (Option ProofState))) (j : Json) :
+private def requestedState (states : IO.Ref StateTable) (j : Json) :
     IO (Except String ProofState) := do
   match ← requestedStateWithId states j with
   | .ok (_, ps) => return .ok ps
@@ -1159,10 +1355,10 @@ private def refusalJson (id : String) (r : Policy.Refusal) : Json :=
 a search driver holding a stale handle should get an error line, not a dead server. -/
 def handle (warm : Command.State) (fresh : Fresh) (wd : Watchdog)
     (defaultTimeoutMs : Nat) (isolateTactics : Bool) (scratch : String)
-    (states : IO.Ref (Array (Option ProofState))) (line : String)
+    (states : IO.Ref StateTable) (line : String)
     (laneWatchdogs : Array Watchdog := #[]) (strict : Bool := false)
     (useCWatchdog : Bool := false) : IO Json := do
-  match Json.parse line with
+  match parseJson line with
   | .error e => return errJson "parse-error" e
   | .ok j =>
     let id := getStr j "id" "?"
@@ -1171,10 +1367,10 @@ def handle (warm : Command.State) (fresh : Fresh) (wd : Watchdog)
     let alloc (ps : ProofState) : IO Nat := do
       -- Taking the ref's value lets push reuse its backing storage. A get/set
       -- pair retains the old array and copies all previously allocated slots.
-      states.modifyGet fun arr => (arr.size, arr.push (some ps))
+      states.modifyGet fun ⟨base, slots⟩ => (base + slots.size, ⟨base, slots.push (some ps)⟩)
     -- A request may set its own wall-clock cap; `0` disarms, an absent field
-    -- inherits `--timeout`. Same shape as `heartbeats`, and for the same
-    -- reason: a search tightens a step without restarting the server.
+    -- inherits `--timeout`. As `heartbeats` (whose `0` inherits instead), and
+    -- for the same reason: a search tightens a step without restarting the server.
     let (timeoutMs, hb) ← match budgetField? j "timeout_ms", budgetField? j "heartbeats" with
       | .ok t, .ok h => pure (t.getD defaultTimeoutMs, h.getD 0)
       | .error e, _ | _, .error e => return errJson id e
@@ -1189,13 +1385,21 @@ def handle (warm : Command.State) (fresh : Fresh) (wd : Watchdog)
       Lean.Turbo.ensureSearchIndexes warm.env tac (step := true)
       if isolateTactics then
         return ← isolatedStep warm fresh ps tac hb timeoutMs scratch prepared? render
+      -- What the kernel built for a check that the deadline stops is freed once the step is answered (`serverLoop`):
+      -- freed where the kernel stops, it held back the answer, and could take longer than the grace and end the
+      -- server (B399). An earlier candidate's of `apply_many` is freed first, so that one at a time is kept (and
+      -- `apply_many` frees it before the candidate's clock starts).
+      freeDeferredKernelStates
       if useCWatchdog then
         cancelReset
+        deferKernelFrees true
         if timeoutMs > 0 then
-          tacticWatchdogArm (UInt64.ofNat timeoutMs)
+          tacticWatchdogArm (UInt64.ofNat timeoutMs) id
         let r ← try
             stepTacticCore warm fresh ps tac hb none prepared? render
           catch e => pure (.error e.toString)
+          finally
+            deferKernelFrees false
         let timedOut := timeoutMs > 0 && ((← Lean.Turbo.interrupted) == 2 || (← Lean.Turbo.deadlinePassed))
         if timeoutMs > 0 then
           tacticWatchdogDisarm
@@ -1203,9 +1407,13 @@ def handle (warm : Command.State) (fresh : Fresh) (wd : Watchdog)
         if timedOut then
           return .error s!"tactic exceeded its {timeoutMs} ms deadline"
         else return r
-      let tk? ← wd.arm timeoutMs
-      let r ← stepTacticCore warm fresh ps tac hb tk? prepared? render
-      wd.disarm
+      deferKernelFrees true
+      let tk? ← wd.arm timeoutMs id
+      let r ← try
+          stepTacticCore warm fresh ps tac hb tk? prepared? render
+        finally
+          wd.disarm
+          deferKernelFrees false
       match tk? with
       | some tk =>
         if ← tk.isSet then
@@ -1288,12 +1496,22 @@ def handle (warm : Command.State) (fresh : Fresh) (wd : Watchdog)
             prepareLanes warm ps toRun prepared
           else
             pure (false, prepared)
-        let ran ← if useLanes then
-          stepCandidates warm fresh ps toRun hb timeoutMs laneWatchdogs lanePrepared render
-        else do
+        -- Lanes answer `none` for a batch whose candidates wrote in the libraries' references: it runs again here (B519b).
+        let laned ← if useLanes then
+          stepCandidates warm fresh ps toRun hb timeoutMs laneWatchdogs lanePrepared render id
+        else
+          pure none
+        let ran ← if let some outcomes := laned then pure outcomes else do
           let mut outcomes : Array CandidateOutcome := Array.mkEmpty toRun.size
           for i in [0:toRun.size] do
             let tac := toRun[i]!
+            -- What the kernel kept for the candidate before, stopped in the kernel, is freed before this one's clock
+            -- starts, so that this one's `ms` is what it took (B417). The last one's is freed once all are answered.
+            freeDeferredKernelStates
+            -- And it begins with the working directory and the environment variables the server began with, which
+            -- the one before may have changed (B462); lanes, which run candidates at once, get them back after the
+            -- request.
+            restoreKeptState
             let ts ← IO.monoMsNow
             -- Per tactic, not per request: a batch of 32 candidates should not
             -- give one runaway 32 times the budget.
@@ -1302,7 +1520,7 @@ def handle (warm : Command.State) (fresh : Fresh) (wd : Watchdog)
                 | none => pure (.error "isolated tactic probe returned no result")
                 | some probe => match probe with
                   | .error e => pure (.error e)
-                  | .ok _ => stepTacticCore warm fresh ps tac hb none (prepared.getD i none) render
+                  | .ok _ => replayIsolated timeoutMs (stepTacticCore warm fresh ps tac hb none (prepared.getD i none) render)
               else
                 stepped ps tac hb (prepared.getD i none) render
             outcomes := outcomes.push (outcome, (← IO.monoMsNow) - ts)
@@ -1352,12 +1570,13 @@ def handle (warm : Command.State) (fresh : Fresh) (wd : Watchdog)
         match ← renderStateWithCache warm fresh ps with
         | .error e => return errJson id e
         | .ok (rendered, goalStrings) =>
-          states.modify fun arr =>
-            if sid < arr.size then
-              match arr[sid]! with
-              | some cur => arr.set! sid (some { cur with goalStrings })
-              | none => arr
-            else arr
+          states.modify fun ⟨base, slots⟩ =>
+            if base ≤ sid && sid - base < slots.size then
+              let idx := sid - base
+              match slots[idx]! with
+              | some cur => ⟨base, slots.set! idx (some { cur with goalStrings })⟩
+              | none => ⟨base, slots⟩
+            else ⟨base, slots⟩
           let n := ps.goals.length
           return Json.mkObj [
             ("id", Json.str id), ("ok", Json.bool true), ("state", jnat sid),
@@ -1366,30 +1585,33 @@ def handle (warm : Command.State) (fresh : Fresh) (wd : Watchdog)
     | "drop" =>
       let .ok sid := j.getObjValAs? Nat "state" | return errJson id badState
       -- Keep ids stable: a dropped slot is never reused for another state.
-      states.modify fun arr => if sid < arr.size then arr.set! sid none else arr
+      states.modify fun ⟨base, slots⟩ =>
+        if base ≤ sid && sid - base < slots.size then ⟨base, slots.set! (sid - base) none⟩ else ⟨base, slots⟩
       return Json.mkObj [("id", Json.str id), ("ok", Json.bool true)]
     | "drop_many" =>
       let .ok sids := j.getObjValAs? (Array Nat) "states"
         | return errJson id "`states` must be an array of state ids"
-      let dropped ← states.modifyGet fun arr => Id.run do
-        let mut arr := arr
+      let dropped ← states.modifyGet fun ⟨base, slots⟩ => Id.run do
+        let mut slots := slots
         let mut count := 0
         for sid in sids do
-          if sid < arr.size && arr[sid]!.isSome then
-            arr := arr.set! sid none
-            count := count + 1
-        return (count, arr)
+          if base ≤ sid && sid - base < slots.size then
+            let idx := sid - base
+            if slots[idx]!.isSome then
+              slots := slots.set! idx none
+              count := count + 1
+        return (count, ⟨base, slots⟩)
       return Json.mkObj [("id", Json.str id), ("ok", Json.bool true), ("dropped", jnat dropped)]
     | "reset" =>
-      states.modify (·.map fun _ => none)
+      states.modify fun ⟨base, slots⟩ => ⟨base + slots.size, #[]⟩
       tacticParseCacheRef.set {}
-      discard Meta.releaseDefEqFailures
+      releaseSession
       return Json.mkObj [("id", Json.str id), ("ok", Json.bool true)]
     | "stats" =>
-      let arr ← states.get
-      let live := arr.foldl (fun acc o => if o.isSome then acc + 1 else acc) 0
+      let t ← states.get
+      let live := t.slots.foldl (fun acc o => if o.isSome then acc + 1 else acc) 0
       return Json.mkObj [("id", Json.str id), ("ok", Json.bool true),
-                         ("allocated", jnat arr.size), ("live", jnat live)]
+                         ("allocated", jnat (t.base + t.slots.size)), ("live", jnat live)]
     | _ => return errJson id s!"unknown op '{op}'"
 
 /-- Read requests until stdin closes, answering each immediately.
@@ -1404,21 +1626,24 @@ state is not transferable, since an `MVarId` means nothing in another process's
 context. Run one server per search thread instead; they share nothing. -/
 partial def serverLoop (warm : Command.State) (timeoutMs : Nat := 0)
     (isolateTactics : Bool := false) (scratch : String := "/tmp/leaner")
-    (tacticLanes : Nat := 1) (strict : Bool := false) : IO Unit := do
+    (tacticLanes : Nat := 1) (strict : Bool := false) (ownScratch : Bool := false) : IO Unit := do
   let stdin ← IO.getStdin
   let stdout ← IO.getStdout
+  -- `scratch` is removed with the process only where it is the process's own (B577).
+  let ownDir := if ownScratch then some scratch else none
   let warm ← Lean.Turbo.withSharedInstances warm
   let useCWatchdog ← if tacticLanes ≤ 1 && !isolateTactics then
       try
-        tacticWatchdogStart (UInt64.ofNat hardTimeoutGraceMs)
+        tacticWatchdogStart (UInt64.ofNat hardTimeoutGraceMs) (UInt64.ofNat kernelGraceMs) (ownDir.getD "")
         setSingleThreaded true
-        Lean.Turbo.setSharedReductionEnv warm.env
+        -- Shared kernel reductions stay off by default (B335); `Engine/Main.lean` enables them when
+        -- `--shared-reductions` is passed, and `type_checker.cpp` activates them once single-threaded.
         pure true
       catch _ => pure false
     else pure false
-  let states ← IO.mkRef (#[] : Array (Option ProofState))
+  let states ← IO.mkRef ({} : StateTable)
   let fresh : Fresh ← IO.mkRef (warm.ngen, warm.nextMacroScope)
-  let wd ← Watchdog.new
+  let wd ← Watchdog.new ownDir
   -- `.dedicated`: it spends its life asleep, and a default-priority task would
   -- hold a slot in the task thread pool to do it. When `useCWatchdog` is active,
   -- the pure-C pthread handles deadlines with zero Lean runtime threads.
@@ -1429,9 +1654,12 @@ partial def serverLoop (warm : Command.State) (timeoutMs : Nat := 0)
   let mut lanePollers := #[]
   if tacticLanes > 1 then
     for _ in [:tacticLanes] do
-      let lane ← Watchdog.new
+      let lane ← Watchdog.new ownDir
       laneWatchdogs := laneWatchdogs.push lane
       lanePollers := lanePollers.push (← IO.asTask (prio := Task.Priority.dedicated) lane.run)
+  -- A step's code can change the working directory and the environment variables: each step begins with those the
+  -- server began with (B462, B463).
+  keepCheckingState
   let rec go : IO Unit := do
     let line ← stdin.getLine
     if line.isEmpty then
@@ -1442,9 +1670,16 @@ partial def serverLoop (warm : Command.State) (timeoutMs : Nat := 0)
                  catch e => pure (errJson "?" e.toString)
       stdout.putStrLn resp.compress
       stdout.flush
+      -- What the kernel built for a step that its deadline stopped, kept until the step was answered (B399).
+      freeDeferredKernelStates
+      restoreKeptState
     go
+  -- An exception no Lean code catches unwinds past the `finally` below, which stops the watchdogs, and ends this
+  -- thread: the process ends with it, rather than wait for a watchdog that polls on (B367).
+  endProcessWithThread true
   try go
   finally
+    endProcessWithThread false
     if useCWatchdog then
       try tacticWatchdogDisarm catch _ => pure ()
     for lane in laneWatchdogs do lane.shutdown

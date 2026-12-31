@@ -41,5 +41,32 @@ run_cmd Lean.Elab.Command.liftTermElabM do
     unless decl.type == mkConst ``Nat && (decl.lctx.get! x.fvarId!).type == mkConst ``Nat do
       throwError "goal or local declaration type was not instantiated"
 
+-- A context with holes (an erased declaration) is rebuilt even without metavariables, as Lean
+-- always does: the rebuild compacts it, and tactics such as `grind` index hypotheses by their
+-- position in `decls`, counting on a tactic block's goal having no holes.
+run_cmd Lean.Elab.Command.liftTermElabM do
+  withLocalDeclD `a (mkConst ``Nat) fun a => do
+  withLocalDeclD `b (mkConst ``Nat) fun b => do
+    withLCtx ((← getLCtx).erase a.fvarId!) #[] do
+      let goal ← mkFreshExprMVar (mkConst ``True)
+      instantiateMVarDeclMVars goal.mvarId!
+      let lctx := (← goal.mvarId!.getDecl).lctx
+      if lctx.decls.any (·.isNone) then
+        throwError "a context with holes was kept: {lctx.decls.size} entries"
+      unless (lctx.get! b.fvarId!).index == lctx.decls.size - 1 do
+        throwError "the rebuilt context was not compacted"
+
+-- Unused section variables are erased from a theorem's context; its tactic block must not see
+-- the holes they leave.
+section
+variable (a b : Nat) (h : a = b)
+theorem noHolesAtTacticStart (n : Nat) : n = n := by
+  run_tac do
+    let lctx := (← (← Lean.Elab.Tactic.getMainGoal).getDecl).lctx
+    if lctx.decls.any (·.isNone) then
+      throwError "the tactic block's goal has holes: {lctx.decls.size} entries"
+  rfl
+end
+
 example (n : Nat) : n + 0 = n := by simp
 example : ∃ n : Nat, n = 1 := by exact ⟨1, by rfl⟩

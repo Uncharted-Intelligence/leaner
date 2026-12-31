@@ -193,18 +193,6 @@ private unsafe def ptrEqFastUnsafe {α : Type} (a b : @& α) : Bool := ptrEq a b
 @[implemented_by ptrEqFastUnsafe]
 private def ptrEqFast {α : Type} (_a _b : @& α) : Bool := false
 
-private builtin_initialize inSharedScopeCacheRef : IO.Ref (Options × Bool) ← IO.mkRef ({}, false)
-
-/-- Fast check for `synthInstance.sharedScope != 0` with a 1-slot pointer-identity cache.
-Stage0-safe: never invokes any native `lean_turbo_*` symbol. -/
-private def inSharedScope (opts : Options) : BaseIO Bool := do
-  let (lastOpts, lastVal) ← inSharedScopeCacheRef.get
-  if ptrEqFast lastOpts opts then
-    return lastVal
-  let v := opts.get `synthInstance.sharedScope (0 : Nat) != 0
-  inSharedScopeCacheRef.set (opts, v)
-  return v
-
 /-- Pre-parsed global equational simp lemma (`∀ ..., Eq α lhs rhs`) so failed candidate attempts
 avoid `getValue`/`inferType`/`forallMetaTelescopeReducing`/`whnf` and can be rejected before
 allocating any metavariables. -/
@@ -286,6 +274,8 @@ private structure PreparedLemmaCache where
 private instance : Inhabited PreparedLemmaCache := ⟨{}⟩
 
 private builtin_initialize preparedLemmaCacheRef : IO.Ref PreparedLemmaCache ← IO.mkRef {}
+
+builtin_initialize Turbo.beforeRegionsFreed do preparedLemmaCacheRef.set {}
 
 private def getPreparedSimpLemma? (env : Environment) (thm : SimpTheorem) :
     BaseIO (Option (Name × FastSimpLemma)) := do
@@ -594,7 +584,7 @@ private def tryFastLemmaWithExtraArgsCore (fl : FastSimpLemma) (declName : Name)
   let eTarget := stripExtraArgs e numExtraArgs
   let opts ← getOptions
   if !opts.hasTrace then
-    let useFlags ← inSharedScope opts
+    let useFlags := Lean.hasTurboRuntime
     unless ← canUnifyRigid (← getEnv) (← getLCtx) useFlags fl.lhs eTarget fl.repeatedBVarMask do
       return none
   withNewMCtxDepth do
@@ -679,8 +669,10 @@ private structure RewriteSetting where
   implicitDefEqProofs : Bool
   deriving BEq, Hashable
 
-/-- What applying a lemma to a term came to, `none` if it did not apply, with what the attempt read.
-Holding `lctx`, `eAssign`, and `lAssign` keeps their addresses alive for O(1) pointer-equality validation. -/
+/-- What applying a lemma to a term came to, `none` if it did not apply, with what the attempt read and what a repeat
+is charged: the heartbeats the attempt took, less the result object of the `checkSystem` with which a repeat checks
+the limit, which stands in for the attempt's. Holding `lctx`, `eAssign`, and `lAssign` keeps their addresses alive
+for O(1) pointer-equality validation. -/
 private structure RememberedRewrite where
   setting : RewriteSetting
   lctx : LocalContext
@@ -688,14 +680,11 @@ private structure RememberedRewrite where
   lAssign : PHashMap LMVarId Level
   reads : ObjectReads
   result? : Option Result
+  work : Nat
 
 @[extern "lean_turbo_rewrite_memo_find"]
 private opaque rewriteMemoFind (e proof : @& Expr) (config extra : UInt64) (insts : @& LocalInstances)
     (env : @& Environment) (opts : @& Options) : BaseIO (Option RememberedRewrite)
-
-@[extern "lean_turbo_rewrite_memo_seen"]
-private opaque rewriteMemoSeen (e proof : @& Expr) (config extra : UInt64) (insts : @& LocalInstances)
-    (env : @& Environment) (opts : @& Options) : BaseIO Bool
 
 @[extern "lean_turbo_rewrite_memo_store"]
 private opaque rewriteMemoStore (e proof : @& Expr) (config extra : UInt64) (insts : @& LocalInstances)
@@ -721,19 +710,12 @@ private def readsHoldFast (reads : ObjectReads) (savedLCtx : LocalContext)
   else
     reads.holds lctx mctx
 
-/-- Lazily cached `readsOf?` for `[e] ++ localInstances` across global lemma candidates in one
-`rewriteUsingIndex?` call. -/
-private structure BaseReadsCache where
-  eAssign : PHashMap MVarId Expr
-  lAssign : PHashMap LMVarId Level
-  reads? : Option ObjectReads
-
 /-- Whether attempts are remembered: in a checked run that reports to no trace or diagnostics, where the
 unifier holds no closure and records nothing it unfolds. The options are read first: the bootstrap compiler
 interprets `simp`, and has none of the memo's natives. -/
 private def remembersRewrites : SimpM Bool := do
   let opts ← getOptions
-  unless ← inSharedScope opts do return false
+  unless opts.natNeZero Options.sharedScopeName do return false
   return !opts.hasTrace && (← readThe Meta.Context).keepsDefEqFailures && !(← isDiagnosticsEnabled)
 
 private def rewriteSettingFrom (simpCtx : Simp.Context) (mcfg : Meta.Context)
@@ -742,73 +724,92 @@ private def rewriteSettingFrom (simpCtx : Simp.Context) (mcfg : Meta.Context)
     extra := mcfg.defEqFailureExtra, rfl := thm.rfl, backwardRfl := thm.backwardRfl,
     perm := thm.perm, implicitDefEqProofs := simpCtx.config.implicitDefEqProofs }
 
-/-- What applying `thm` to `e` came to before, if everything the attempt read is still the same object. -/
+/-- What applying `thm` to `e` came to before, if everything the attempt read is still the same object, and the run has
+met no variable declared otherwise meanwhile (`variablesClosed`): Lean's caches can hold the type that a term had then,
+inside a `first` that has put the state back since, and the attempt made again reads it (B847). Checking that takes a
+step for each object the attempt read, at most twice the heartbeats it took (`rememberRewrite`), with an O(1)
+pointer-equality fastpath when `lctx`/`mctx` are unchanged (`readsHoldFast`). -/
 private def rememberedRewriteFast? (e : Expr) (thm : SimpTheorem) (setting : RewriteSetting)
-    (settingHash : UInt64) (mcfg : Meta.Context) (env : Environment) (opts : Options) :
-    SimpM (Option (Option Result)) := do
+    (settingHash : UInt64) (mcfg : Meta.Context) (env : Environment) (opts : Options) (clean : Bool) :
+    SimpM (Option RememberedRewrite) := do
+  -- Only where Meta's caches are clean (`cachesClean`, B732).
+  unless clean do return none
   let some memo ← rewriteMemoFind e thm.proof mcfg.configKey settingHash mcfg.localInstances env opts
     | return none
   unless memo.setting == setting &&
       readsHoldFast memo.reads memo.lctx memo.eAssign memo.lAssign mcfg.lctx (← getMCtx) do
     return none
-  return some memo.result?
+  if !memo.reads.decls.isEmpty then
+    if ← variablesClosed then return none
+  return some memo
 
-/-- Remembers what applying `thm` to `e` came to, if the attempt asked no discharger and left the environment as
-it was, gated on success, high work (`>= 64` heartbeats), or a repeated attempt (`rewriteMemoSeen`).
-Reuses lazily cached base `readsOf?` across global lemmas in `rewriteUsingIndex?`. -/
-private def rememberRewriteFast (e : Expr) (thm : SimpTheorem) (setting : RewriteSetting)
-    (settingHash : UInt64) (mcfg : Meta.Context) (env : Environment) (opts : Options)
-    (discharges : Nat) (work : Nat) (result? : Option Result)
-    (baseCache? : Option BaseReadsCache) : SimpM (Option BaseReadsCache) := do
-  unless discharges == (← dischargeCallsRef.get) && sameEnvironment env (← getEnv) do
-    return baseCache?
-  let admit ←
-    if result?.isSome || work >= 64 then
-      pure true
-    else
-      rewriteMemoSeen e thm.proof mcfg.configKey settingHash mcfg.localInstances env opts
-  unless admit do return baseCache?
-  let mctx ← getMCtx
-  let (reads?, baseCacheNew?) :=
-    if !thm.proof.hasFVar && !thm.proof.hasMVar then
-      match baseCache? with
-      | some bc =>
-        if ptrEqFast bc.eAssign mctx.eAssignment && ptrEqFast bc.lAssign mctx.lAssignment then
-          (bc.reads?, baseCache?)
-        else
-          let seeds := #[e] ++ mcfg.localInstances.map (·.fvar)
-          let r? := readsOf? mcfg.lctx mctx seeds
-          (r?, some { eAssign := mctx.eAssignment, lAssign := mctx.lAssignment, reads? := r? })
-      | none =>
-        let seeds := #[e] ++ mcfg.localInstances.map (·.fvar)
-        let r? := readsOf? mcfg.lctx mctx seeds
-        (r?, some { eAssign := mctx.eAssignment, lAssign := mctx.lAssignment, reads? := r? })
-    else
-      let seeds := #[e, thm.proof] ++ mcfg.localInstances.map (·.fvar)
-      (readsOf? mcfg.lctx mctx seeds, baseCache?)
-  let some reads := reads? | return baseCacheNew?
-  discard <| rewriteMemoStore e thm.proof mcfg.configKey settingHash mcfg.localInstances env opts
-    { setting, lctx := mcfg.lctx, eAssign := mctx.eAssignment, lAssign := mctx.lAssignment, reads, result? }
-  return baseCacheNew?
+/-- The least heartbeats an attempt must take to be remembered: finding what it read is not charged, and most
+attempts take fewer. -/
+private def rewriteMemoMinWork : Nat := 64
+
+/-- Remembers what applying the lemma of `proof` to `e` came to (`result?`), measured from the count `start` until now,
+without charging for it: in `BaseIO`, nothing is allocated after the count is set back. Only an attempt that took
+`rewriteMemoMinWork` heartbeats or more is remembered, and finding what it read visits at most twice as many subterms
+and declarations as it took heartbeats, so that the work done uncharged stays within a constant times the work
+charged. An attempt is remembered if it asked no discharger and left the environment as it was (`unchanged`). It
+then read the term, the lemma, the local instances, what these depend on, and `setting`, and a result is built from
+these alone. Nothing is kept if one of them holds a metavariable without an assignment, which could be assigned
+later. The attempt also read Lean's caches, which can hold an answer found under other settings until they are emptied,
+as `classical` empties them: it is remembered only where they were clean when it started (`clean`) and Meta's caches,
+`cache` after it, still are (`cachesCleanIn`, B732). -/
+private def rememberRewrite (e proof : Expr) (setting : RewriteSetting) (settingHash : UInt64) (config : UInt64)
+    (insts : LocalInstances) (lctx : LocalContext) (mctx : MetavarContext) (env : Environment) (opts : Options)
+    (discharges : Nat) (clean unchanged : Bool) (cache : Meta.Cache) (result? : Option Result) (start : Nat) :
+    BaseIO Unit := do
+  let done ← IO.getNumHeartbeats
+  let work := done - start
+  let fuel := 2 * work
+  if work >= rewriteMemoMinWork && clean && unchanged && discharges == (← dischargeCallsRef.get) &&
+      insts.size + 2 <= fuel then
+    if ← cachesCleanIn env opts cache then
+      if let some reads := readsWithin? lctx mctx (#[e, proof] ++ insts.map (·.fvar)) fuel then
+        discard <| rewriteMemoStore e proof config settingHash insts env opts
+          { setting, lctx, eAssign := mctx.eAssignment, lAssign := mctx.lAssignment, reads, result?, work := work - 1 }
+  IO.setNumHeartbeats done
+
+/-- The environment, taken out of the core state here. Read with `getEnv`, it is taken out only where it is used, which
+the compilers of v4.33 and v4.34 put after the attempt: the whole state was held meanwhile, so the attempt's first
+change to it copied it, a heartbeat that a plain run does not spend (B313). -/
+@[noinline] private def environmentNow : CoreM Environment := getEnv
+
+/-- `tryTheoremWithExtraArgsCore`, in a run that remembers attempts: a repeat is charged what the attempt took, and
+neither looking for a repeat nor remembering an attempt is charged. The count is read on entry and set back to it after
+the lookup; after an attempt, `rememberRewrite` sets it to where the attempt left it, and the attempt's own result
+object is returned. Nothing the attempt changes is held across it but the environment (`environmentNow`). -/
+private def tryTheoremRememberingWith (simpCtx : Simp.Context) (mcfg : Meta.Context) (opts : Options)
+    (e : Expr) (thm : SimpTheorem) (numExtraArgs : Nat) : SimpM (Option Result) := do
+  let start ← IO.getNumHeartbeats
+  -- An attempt read Lean's caches, which can hold an answer found under other settings until they are emptied, as
+  -- `classical` empties them: it is found again, and remembered, only while Meta's caches are clean (`cachesClean`, B732).
+  let clean ← cachesClean
+  let setting := rewriteSettingFrom simpCtx mcfg thm numExtraArgs
+  let settingHash := hash setting
+  let env ← environmentNow
+  let memo? ← rememberedRewriteFast? e thm setting settingHash mcfg env opts clean
+  -- An attempt that applies the lemma records its use, and nothing else outside its result; `memo.work` counts it.
+  if let some memo := memo? then
+    if memo.result?.isSome then recordSimpTheorem thm.origin
+  let discharges ← dischargeCallsRef.get
+  IO.setNumHeartbeats start
+  if let some memo := memo? then
+    -- `lean` makes the attempt again: the repeat is charged what the attempt took (a recorded charge), and the
+    -- heartbeat limit is checked, as the attempt checks it.
+    Lean.Turbo.charge memo.work
+    checkSystem "simp"
+    return memo.result?
+  let r ← tryTheoremWithExtraArgsCore e thm numExtraArgs
+  rememberRewrite e thm.proof setting settingHash mcfg.configKey mcfg.localInstances mcfg.lctx (← getMCtx) env opts
+    discharges clean (sameEnvironment env (← getEnv)) (← getThe Meta.State).cache r start
+  return r
 
 def tryTheoremWithExtraArgs? (e : Expr) (thm : SimpTheorem) (numExtraArgs : Nat) : SimpM (Option Result) := do
   unless ← remembersRewrites do return ← tryTheoremWithExtraArgsCore e thm numExtraArgs
-  let simpCtx ← readThe Simp.Context
-  let mcfg ← readThe Meta.Context
-  let env ← getEnv
-  let opts ← getOptions
-  let setting := rewriteSettingFrom simpCtx mcfg thm numExtraArgs
-  let settingHash := hash setting
-  if let some remembered ← rememberedRewriteFast? e thm setting settingHash mcfg env opts then
-    -- An attempt that applies the lemma records its use, and nothing else outside its result.
-    if remembered.isSome then recordSimpTheorem thm.origin
-    return remembered
-  let discharges ← dischargeCallsRef.get
-  let start ← IO.getNumHeartbeats
-  let r ← tryTheoremWithExtraArgsCore e thm numExtraArgs
-  let work := (← IO.getNumHeartbeats) - start
-  discard <| rememberRewriteFast e thm setting settingHash mcfg env opts discharges work r none
-  return r
+  tryTheoremRememberingWith (← readThe Simp.Context) (← readThe Meta.Context) (← getOptions) e thm numExtraArgs
 
 def tryTheorem? (e : Expr) (thm : SimpTheorem) : SimpM (Option Result) := do
   if let some (declName, fl) ← getPreparedSimpLemma? (← getEnv) thm then
@@ -878,7 +879,6 @@ where
       let remembers ← remembersRewrites
       let simpCtx ← readThe Simp.Context
       let mcfg ← readThe Meta.Context
-      let mut baseCache? : Option BaseReadsCache := none
       for (thm, numExtraArgs) in candidates do
         checkSystem "simp"
         if checkDefEqAttr then
@@ -893,19 +893,7 @@ where
           if !remembers then
             tryTheoremWithExtraArgsCore e thm numExtraArgs
           else
-            let env ← getEnv
-            let setting := rewriteSettingFrom simpCtx mcfg thm numExtraArgs
-            let settingHash := hash setting
-            if let some remembered ← rememberedRewriteFast? e thm setting settingHash mcfg env opts then
-              if remembered.isSome then recordSimpTheorem thm.origin
-              pure remembered
-            else
-              let discharges ← dischargeCallsRef.get
-              let start ← IO.getNumHeartbeats
-              let r ← tryTheoremWithExtraArgsCore e thm numExtraArgs
-              let work := (← IO.getNumHeartbeats) - start
-              baseCache? ← rememberRewriteFast e thm setting settingHash mcfg env opts discharges work r baseCache?
-              pure r
+            tryTheoremRememberingWith simpCtx mcfg opts e thm numExtraArgs
         if let some result := result? then
           trace[Debug.Meta.Tactic.simp] "rewrite result {e} => {result.expr}"
           if rflOnly && !thm.rfl && thm.backwardRfl then
@@ -1056,7 +1044,7 @@ def simpMatch : Simproc := fun e => do
   let .const declName _ := (if isApp then e'.getAppFn else e')
     | return .continue
   let flags : UInt8 ←
-    if ← inSharedScope (← getOptions) then
+    if Lean.hasTurboRuntime then
       Lean.Meta.getConstKindFlags (← getEnv) declName
     else
       pure (0x06 : UInt8)

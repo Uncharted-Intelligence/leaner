@@ -88,10 +88,11 @@ private def sharedAnswers (scope : Nat) : IO Nat := do
     solve `v `w false
     let c2 ← sharedAnswers scope
     unless c1 == c2 do throwError "prefix canonicalization missed shard: {c1} vs {c2}"
-    -- Swapped order (`[v, u]` in goal vs `[u, v]` in decls -> permutation merge path!)
+    -- Swapped order (`[v, u]` in goal vs `[u, v]` in decls -> permutation merge path,
+    -- preserving `Name.lt` order `u < v` and `w < x` per `synthInstanceSharedAnswerReads.lean`!)
     solve `u `v true
     let c3 ← sharedAnswers scope
-    solve `w `u true
+    solve `w `x true
     let c4 ← sharedAnswers scope
     unless c3 == c4 do throwError "permuted canonicalization missed shard: {c3} vs {c4}"
   finally

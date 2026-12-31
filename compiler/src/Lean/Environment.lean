@@ -186,6 +186,19 @@ The index of a module name in the array equals the `ModuleIdx` for the same modu
 def EnvironmentHeader.moduleNames (header : EnvironmentHeader) : Array Name :=
   header.modules.map (·.module)
 
+/-- `true` iff the running process has Leaner's native `lean_turbo_*` and runtime fast-path
+symbols. Returns `false` in `stage0` (`LEAN_IS_STAGE0=1`) and when a stock upstream Lean binary
+compiles `stage1` under `scripts/build-version.sh` (`LEANER_STAGE0=1`). Compiled into a static
+`uint8_t` constant initialized once at startup (single L1 load, zero allocation, zero `IO.Ref`). -/
+private unsafe def hasTurboRuntimeUnsafe : Bool :=
+  if Internal.isStage0 () then
+    false
+  else
+    unsafeBaseIO (IO.getEnv "LEANER_STAGE0") != some "1"
+
+@[implemented_by hasTurboRuntimeUnsafe]
+def hasTurboRuntime : Bool := false
+
 namespace Kernel
 
 structure Diagnostics where
@@ -281,9 +294,84 @@ inductive Exception where
   | interrupted
 deriving Nonempty
 
+/-!
+Leaner (S212): lookups of imported names through a per-thread native memo. `importModules` marks an imported
+environment persistent (`leakEnv`), so its maps have reference count 0: they are never updated in place and are freed
+only with their compacted region, which empties the memo. For such a map and a persistent name, `m[n]?` is fixed: the
+memo (`library/used_constants.cpp`) answers a repeat without probing the map, and a hit allocates what the probe
+allocates (the `some` cell, none for a miss), so heartbeats are the same. Other maps and names are probed.
+`LEANER_DISABLE_IMPORTED_LOOKUP_MEMO` turns it off. Stage0's interpreter, which runs this code while stage1 is built,
+has no native code for the memo, so there the map is probed directly (`Internal.isStage0`, as in `Lean.Parser`).
+-/
+
+@[export lean_turbo_imported_const_get_core]
+private def importedConstGetCore (m : Std.HashMap Name ConstantInfo) (n : Name) : Option ConstantInfo :=
+  m[n]?
+
+@[extern "lean_turbo_imported_const_get"]
+opaque importedConstGetMemo? (m : @& Std.HashMap Name ConstantInfo) (n : @& Name) : Option ConstantInfo
+
+/-- `m[n]?`, answered by the memo when `m` and `n` are persistent (S212). -/
+@[inline] def importedConstGet? (m : Std.HashMap Name ConstantInfo) (n : Name) : Option ConstantInfo :=
+  if !hasTurboRuntime then m[n]? else importedConstGetMemo? m n
+
+@[export lean_turbo_imported_mod_idx_get_core]
+private def importedModIdxGetCore (m : Std.HashMap Name ModuleIdx) (n : Name) : Option ModuleIdx :=
+  m[n]?
+
+@[extern "lean_turbo_imported_mod_idx_get"]
+opaque importedModIdxGetMemo? (m : @& Std.HashMap Name ModuleIdx) (n : @& Name) : Option ModuleIdx
+
+/-- `m[n]?`, answered by the memo when `m` and `n` are persistent (S212). -/
+@[inline] def importedModIdxGet? (m : Std.HashMap Name ModuleIdx) (n : Name) : Option ModuleIdx :=
+  if !hasTurboRuntime then m[n]? else importedModIdxGetMemo? m n
+
+@[extern "lean_turbo_imported_const_contains"]
+opaque importedConstContainsMemo (m : @& Std.HashMap Name ConstantInfo) (n : @& Name)
+    (core : @& (Std.HashMap Name ConstantInfo → Name → Bool)) : Bool
+
+/-- `m.contains n`, answered by the memo when `m` and `n` are persistent (S212). -/
+@[inline] def importedConstContains (m : Std.HashMap Name ConstantInfo) (n : Name) : Bool :=
+  if !hasTurboRuntime then m.contains n else importedConstContainsMemo m n fun m n => m.contains n
+
+@[extern "lean_turbo_imported_names_contain"]
+opaque importedNamesContainMemo (as : @& Array Name) (n : @& Name) (core : @& (Array Name → Name → Bool)) : Bool
+
+/-- `as.binSearchContains n Name.quickLt`, answered by the memo when `as` and `n` are persistent (S212): the entries
+of an imported module, sorted by name. Most modules have no entries in a given extension: an empty `as` is answered
+here, without the call. -/
+@[inline] def importedNamesContain (as : Array Name) (n : Name) : Bool :=
+  if as.isEmpty then false
+  else if !hasTurboRuntime then as.binSearchContains n Name.quickLt
+  else importedNamesContainMemo as n fun as n => as.binSearchContains n Name.quickLt
+
+@[extern "lean_turbo_imported_entries_find"]
+opaque importedEntriesFindMemo {α : Type} (as : @& Array (Name × α)) (k : @& (Name × α))
+    (core : @& (Array (Name × α) → Name × α → Option (Name × α))) : Option (Name × α)
+
+/-- `as.binSearch k (fun a b => Name.quickLt a.1 b.1)`, answered by the memo when `as` and `k.1` are persistent
+(S212): the entries of an imported module, sorted by name. An empty `as` is answered first, as `binSearch` answers
+it before it uses `k`: inlined, a caller then builds its key `(name, default)` only for a nonempty `as`, as it did
+with `binSearch`, so it allocates, and counts heartbeats, the same (most modules have no entries in a given
+extension; built for every lookup, the key cost up to 0.25 % more heartbeats per row). -/
+@[inline] def importedEntriesFind {α : Type} (as : Array (Name × α)) (k : Name × α) : Option (Name × α) :=
+  if as.isEmpty then none
+  else if !hasTurboRuntime then as.binSearch k (fun a b => Name.quickLt a.1 b.1)
+  else importedEntriesFindMemo as k fun as k => as.binSearch k (fun a b => Name.quickLt a.1 b.1)
+
 namespace Environment
 
+/-- Leaner (S212, B788): the compiled code of `find?`, under the C name of stock's `find?` (`lean_environment_find`):
+`SMap.find?'`, with the imported map probed through `importedConstGet?`. `find?` keeps stock's definition, which the
+kernel and the elaborator see, so what can be proved about it is what stock Lean proves; `@[extern]` makes its calls
+run this code. -/
 @[export lean_environment_find]
+private def findImported? (env : Environment) (n : Name) : Option ConstantInfo :=
+  match env.constants with
+  | ⟨true, m₁, _⟩ => importedConstGet? m₁ n
+  | ⟨false, m₁, m₂⟩ => (importedConstGet? m₁ n).orElse fun _ => m₂.find? n
+
+@[extern "lean_environment_find"]
 def find? (env : Environment) (n : Name) : Option ConstantInfo :=
   /- It is safe to use `find'` because we never overwrite imported declarations. -/
   env.constants.find?' n
@@ -817,6 +905,7 @@ negative lookups are as fast as positive ones.
 
 Use `findTask` instead if any blocking should be avoided.
 -/
+@[extern "l_Lean_Environment_findAsync_x3f"]
 def findAsync? (env : Environment) (n : Name) (skipRealize := false) : Option AsyncConstantInfo := do
   -- Avoid going through `AsyncConstantInfo` for `base` access
   if let some c := env.base.get env |>.constants.map₁[n]? then
@@ -824,6 +913,7 @@ def findAsync? (env : Environment) (n : Name) (skipRealize := false) : Option As
   findAsyncCore? (skipRealize := skipRealize) env n
 
 /-- Like `findAsync?` but returns a task instead of resorting to blocking. -/
+@[extern "l_Lean_Environment_findTask"]
 def findTask (env : Environment) (n : Name) (skipRealize := false) : Task (Option AsyncConstantInfo) := Id.run do
   -- Avoid going through `AsyncConstantInfo` for `base` access
   if let some c := env.base.get env |>.constants.map₁[n]? then
@@ -834,6 +924,7 @@ def findTask (env : Environment) (n : Name) (skipRealize := false) : Task (Optio
 Like `findAsync` but blocks on everything but the constant's body (if any), which is not accessible
 through the result.
 -/
+@[extern "l_Lean_Environment_findConstVal_x3f"]
 def findConstVal? (env : Environment) (n : Name) (skipRealize := false) : Option ConstantVal := do
   -- Avoid going through `AsyncConstantInfo` for `base` access
   if let some c := env.base.get env |>.constants.map₁[n]? then
@@ -841,8 +932,42 @@ def findConstVal? (env : Environment) (n : Name) (skipRealize := false) : Option
   env.findAsyncCore? n (skipRealize := skipRealize) |>.map (·.toConstantVal)
 
 /-- Like `findAsync?`, but blocks until the constant's info is fully available.  -/
+@[extern "l_Lean_Environment_find_x3f"]
 def find? (env : Environment) (n : Name) (skipRealize := false) : Option ConstantInfo := do
   if let some c := env.base.get env |>.constants.map₁[n]? then
+    return c
+  env.findAsyncCore? n (skipRealize := skipRealize) |>.map (·.toConstantInfo)
+
+/-
+Leaner (S212, B788): the compiled code of `findAsync?`, `findTask`, `findConstVal?` and `find?`, each under the C name
+of stock's function: the imported map is probed through `Kernel.importedConstGet?`. The four keep stock's
+definitions, which the kernel and the elaborator see, so what can be proved about them is what stock Lean proves;
+`@[extern]` makes their calls run this code.
+-/
+
+@[export l_Lean_Environment_findAsync_x3f]
+private def findAsyncImported? (env : Environment) (n : Name) (skipRealize := false) :
+    Option AsyncConstantInfo := do
+  if let some c := Kernel.importedConstGet? (env.base.get env |>.constants.map₁) n then
+    return .ofConstantInfo c
+  findAsyncCore? (skipRealize := skipRealize) env n
+
+@[export l_Lean_Environment_findTask]
+private def findTaskImported (env : Environment) (n : Name) (skipRealize := false) :
+    Task (Option AsyncConstantInfo) := Id.run do
+  if let some c := Kernel.importedConstGet? (env.base.get env |>.constants.map₁) n then
+    return .pure <| some <| .ofConstantInfo c
+  findTaskCore (skipRealize := skipRealize) env n
+
+@[export l_Lean_Environment_findConstVal_x3f]
+private def findConstValImported? (env : Environment) (n : Name) (skipRealize := false) : Option ConstantVal := do
+  if let some c := Kernel.importedConstGet? (env.base.get env |>.constants.map₁) n then
+    return c.toConstantVal
+  env.findAsyncCore? n (skipRealize := skipRealize) |>.map (·.toConstantVal)
+
+@[export l_Lean_Environment_find_x3f]
+private def findImported? (env : Environment) (n : Name) (skipRealize := false) : Option ConstantInfo := do
+  if let some c := Kernel.importedConstGet? (env.base.get env |>.constants.map₁) n then
     return c
   env.findAsyncCore? n (skipRealize := skipRealize) |>.map (·.toConstantInfo)
 
@@ -1150,11 +1275,21 @@ does its own, optimized existence check.
 def contains (env : Environment) (n : Name) (skipRealize := true) : Bool :=
   env.findAsync? (skipRealize := skipRealize) n |>.isSome
 
+/-- Leaner (S212, B788): the compiled code of `containsOnBranch`, reached through `l_Lean_Environment_containsOnBranch`
+(`library/used_constants.cpp`), which passes the arguments as stock's compiled `containsOnBranch` takes them:
+`SMap.contains`, with the imported map probed through `Kernel.importedConstContains`. -/
+private def containsOnBranchImported (env : Environment) (n : Name) : Bool :=
+  (env.asyncConsts.find? n |>.isSome) ||
+    match (env.base.get env).constants with
+    | ⟨true, m₁, _⟩ => Kernel.importedConstContains m₁ n
+    | ⟨false, m₁, m₂⟩ => Kernel.importedConstContains m₁ n || m₂.contains n
+
 /--
 Checks whether the given declaration is known on the current branch, in which case `findAsync?` will
 not block.
 -/
-def containsOnBranch (env : Environment) (n : Name) : Bool :=
+@[extern "l_Lean_Environment_containsOnBranch"]
+def containsOnBranch (env : @& Environment) (n : @& Name) : Bool :=
   (env.asyncConsts.find? n |>.isSome) || (env.base.get env).constants.contains n
 
 /--
@@ -1197,7 +1332,14 @@ def setMainModule (env : Environment) (m : Name) : Environment := Id.run do
 def mainModule (env : Environment) : Name :=
   env.header.mainModule
 
-def getModuleIdxFor? (env : Environment) (declName : Name) : Option ModuleIdx :=
+/-- Leaner (S212, B788): the compiled code of `getModuleIdxFor?`, reached through
+`l_Lean_Environment_getModuleIdxFor_x3f` (`library/used_constants.cpp`), which passes the arguments as stock's
+compiled `getModuleIdxFor?` takes them: the map is probed through `Kernel.importedModIdxGet?`. -/
+private def getModuleIdxForImported? (env : Environment) (declName : Name) : Option ModuleIdx :=
+  Kernel.importedModIdxGet? (env.base.get env |>.const2ModIdx) declName
+
+@[extern "l_Lean_Environment_getModuleIdxFor_x3f"]
+def getModuleIdxFor? (env : @& Environment) (declName : @& Name) : Option ModuleIdx :=
   -- async constants are always from the current module
   env.base.get env |>.const2ModIdx[declName]?
 
@@ -1343,19 +1485,6 @@ private opaque isLazyExtSlot (slot : @& EnvExtensionState) (sentinel : @& NonSca
 
 @[extern "lean_turbo_is_lazy_ext_slot_forced"]
 private opaque isLazyExtSlotForced (slot : @& EnvExtensionState) (sentinel : @& NonScalar) : Bool
-
-/-- `true` iff the running process has Leaner's native `lean_turbo_*` and runtime fast-path
-symbols. Returns `false` in `stage0` (`LEAN_IS_STAGE0=1`) and when a stock upstream Lean binary
-compiles `stage1` under `scripts/build-version.sh` (`LEANER_STAGE0=1`). Compiled into a static
-`uint8_t` constant initialized once at startup (single L1 load, zero allocation, zero `IO.Ref`). -/
-private unsafe def hasTurboRuntimeUnsafe : Bool :=
-  if Internal.isStage0 () then
-    false
-  else
-    unsafeBaseIO (IO.getEnv "LEANER_STAGE0") != some "1"
-
-@[implemented_by hasTurboRuntimeUnsafe]
-def hasTurboRuntime : Bool := false
 
 /-- Stage0-safe O(1) lazy-slot check: returns `false` when interpreted by `stage0` or stock
 upstream `PREV_STAGE` (`!hasTurboRuntime`) so the interpreter never touches the new
@@ -1833,19 +1962,20 @@ details. When using the module system, `level` can be used to select the level o
 but is limited to the maximum level actually imported: `exported` on the cmdline and `server` in the
 language server. Higher levels will return the data of the maximum imported level.
 -/
-private unsafe def getModuleEntriesRawImpl {α σ : Type} [Inhabited σ]
+@[noinline] private unsafe def getModuleEntriesRawImpl {α σ : Type}
+    [Inhabited (PersistentEnvExtensionState α σ)]
     (ext : EnvExtension (PersistentEnvExtensionState α σ)) (exts : Array EnvExtensionState) :
-    PersistentEnvExtensionState α σ :=
+    Array (Array α) :=
   if h : ext.idx < exts.size then
     let slot := exts[ext.idx]
     if isLazyExtSlotSafe slot then
       match (unsafeCast slot : LazyExtSlot) with
-      | .lazy importedEntries _ _ _ => { importedEntries := unsafeCast importedEntries, state := default }
-      | .dummy => default
+      | .lazy importedEntries _ _ _ => unsafeCast importedEntries
+      | .dummy => (default : PersistentEnvExtensionState α σ).importedEntries
     else
-      unsafeCast slot
+      (unsafeCast slot : PersistentEnvExtensionState α σ).importedEntries
   else
-    panic! "invalid environment extension has been accessed"
+    (panic! "invalid environment extension has been accessed" : PersistentEnvExtensionState α σ).importedEntries
 
 def getModuleEntries {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ)
     (env : Environment) (m : ModuleIdx) (level := OLeanLevel.exported) : Array α :=
@@ -1853,13 +1983,13 @@ def getModuleEntries {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtens
     | .exported => env.base.private.extensions
     | _         => env.serverBaseExts
   -- safety: reads `importedEntries` (field 0) directly without forcing lazy extension slots
-  unsafe (getModuleEntriesRawImpl ext.toEnvExtension exts).importedEntries[m]!
+  unsafe (getModuleEntriesRawImpl ext.toEnvExtension exts)[m]!
 
 /-- Retrieves additional IR extension state for the interpreter. -/
 def getModuleIREntries {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ)
     (env : Environment) (m : ModuleIdx) : Array α :=
   -- safety: reads `importedEntries` (field 0) directly without forcing lazy extension slots
-  unsafe (getModuleEntriesRawImpl ext.toEnvExtension env.base.private.irBaseExts).importedEntries[m]!
+  unsafe (getModuleEntriesRawImpl ext.toEnvExtension env.base.private.irBaseExts)[m]!
 
 def addEntry {α β σ : Type} (ext : PersistentEnvExtension α β σ) (env : Environment) (b : β)
     (asyncMode := ext.toEnvExtension.asyncMode) (asyncDecl : Name := .anonymous) : Environment :=
@@ -1960,30 +2090,6 @@ unsafe def registerPersistentEnvExtensionUnsafe {α β σ : Type} [Inhabited σ]
 opaque registerPersistentEnvExtension {α β σ : Type} [Inhabited σ] (descr : PersistentEnvExtensionDescr α β σ) : IO (PersistentEnvExtension α β σ)
 
 /--
-Objects to compact before the module data itself, in this order: the constant names, the types and
-values of all constants, and the payloads of the extension entries. The names, the `ConstantInfo`
-objects and the extension entry tables then each end up contiguous in the file instead of
-interleaved with expression trees, so importing the module touches few of its pages while indexing
-the constants and distributing the entries.
--/
-private unsafe def compactionPreludeUnsafe (data : ModuleData) : Array NonScalar := Id.run do
-  let mut objs : Array NonScalar :=
-    Array.emptyWithCapacity (3 * data.constants.size + data.entries.size)
-  for n in data.constNames do
-    objs := objs.push (unsafeCast n)
-  for c in data.constants do
-    objs := objs.push (unsafeCast c.type)
-    if let some v := c.value? (allowOpaque := true) then
-      objs := objs.push (unsafeCast v)
-  for (_, entries) in data.entries do
-    for e in entries do
-      objs := objs.push (unsafeCast e)
-  return objs
-
-@[implemented_by compactionPreludeUnsafe]
-private opaque compactionPrelude (data : ModuleData) : Array NonScalar
-
-/--
 Stores each given module data in the respective file name. Objects shared with prior parts are not
 duplicated. Thus the data cannot be loaded with individual `readModuleData` calls but must loaded by
 passing (a prefix of) the file names to `readModuleDataParts`. `mod` is used to determine an
@@ -1993,7 +2099,7 @@ def saveModuleDataParts (mod : Name) (parts : Array (System.FilePath × ModuleDa
   let mut cs : Option Compactor := none
   for h : i in [:parts.size] do
     let (fname, data) := parts[i]
-    cs := some (← unsafe CompactedRegion.saveOrdered fname mod data #[] cs (first := compactionPrelude data))
+    cs := some (← unsafe CompactedRegion.save fname mod data #[] cs)
 
 /--
 Loads the module data from the given file names. The files must be (a prefix of) the result of a
@@ -2014,7 +2120,7 @@ def readModuleDataParts (fnames : Array System.FilePath) :
   | none => unreachable!
 
 def saveModuleData (fname : System.FilePath) (mod : Name) (data : ModuleData) : IO Unit := do
-  let _ ← unsafe CompactedRegion.saveOrdered fname mod data #[] none (first := compactionPrelude data)
+  let _ ← unsafe CompactedRegion.save fname mod data #[] none
 
 def readModuleData (fname : @& System.FilePath) : IO (ModuleData × CompactedRegion) :=
   unsafe CompactedRegion.read fname #[]

@@ -614,6 +614,11 @@ deriving Inhabited
 def Context.config (c : Context) : Config := c.keyedConfig.config
 def Context.configKey (c : Context) : UInt64 := c.keyedConfig.key
 
+/-- `configKey` for native code that answers for Lean (`library/copy_counts.h`): the highest bit is set where the types
+that `inferType` finds are not kept, so that Lean infers them each time. -/
+@[inline] def Context.nativeConfigKey (c : Context) : UInt64 :=
+  if c.cacheInferType then c.configKey else c.configKey ||| ((1 : UInt64) <<< 63)
+
 /--
 The `MetaM` monad is a core component of Lean's metaprogramming framework, facilitating the
 construction and manipulation of expressions (`Lean.Expr`) within Lean.
@@ -768,6 +773,10 @@ def resetCache : MetaM Unit :=
 def mkExprConfigCacheKey (expr : Expr) : MetaM ExprConfigCacheKey :=
   return { expr, configKey := (← read).configKey }
 
+/-- `mkExprConfigCacheKey` under the configuration with the key `configKey`. -/
+def mkExprConfigCacheKeyAt (expr : Expr) (configKey : UInt64) : ExprConfigCacheKey :=
+  { expr, configKey }
+
 def mkDefEqCacheKey (lhs rhs : Expr) : MetaM DefEqCacheKey := do
   let configKey := (← read).configKey
   if Expr.quickLt lhs rhs then
@@ -786,8 +795,272 @@ def mkInfoCacheKey (expr : Expr) (nargs? : Option Nat) : MetaM InfoCacheKey :=
   unless sameFailureState st.cache.defEqPerm emptyDefEqCache do
     modifyDefEqPermCache fun _ => emptyDefEqCache
 
+/-! Leaner: the caches of comparisons decide what a unification finds: the transient one can say that two sides differ
+which have become equal since, with an assignment. Lean empties both as it begins a unification that is part of no other
+(`isExprDefEq`), and the transient one as it begins some parts of one (`checkpointDefEq`). So what stands for work of
+Lean's, such as an answer that another search found, empties the caches that this work emptied, and no others: the
+unification that it is part of goes on with them (B848, B850). Each emptying counts, so that the caches that a piece of
+work empties can be kept with what it found. -/
+
+@[extern "lean_turbo_note_emptied"] opaque noteEmptiedNative (both : Bool) : BaseIO Unit
+
+/-- Counts that the transient cache of comparisons is emptied, or `both` are. Costs no heartbeats. -/
+@[inline] def noteEmptied (both : Bool) : BaseIO Unit := do
+  if hasTurboRuntime then noteEmptiedNative both
+
+/-- Empties both caches of comparisons, as each unification does that is part of no other. -/
+@[inline] def resetDefEqCaches : MetaM Unit := do
+  let st ← get
+  unless sameFailureState st.cache.defEqTrans emptyDefEqCache && sameFailureState st.cache.defEqPerm emptyDefEqCache do
+    modifyCache fun ⟨c1, c2, c3, c4, _, _⟩ => ⟨c1, c2, c3, c4, emptyDefEqCache, emptyDefEqCache⟩
+  noteEmptied true
+
+/-- Which caches of comparisons a piece of work empties. -/
+inductive EmptiedCaches where
+  | none | transient | both
+  deriving Inhabited
+
+@[extern "lean_turbo_times_emptied"] private opaque timesEmptiedNative : BaseIO UInt64
+
+/-- How often this thread has emptied the caches of comparisons, to ask later which of them were emptied since
+(`EmptiedCaches.since`). -/
+@[inline] def timesEmptied : BaseIO UInt64 :=
+  if !hasTurboRuntime then return 0 else timesEmptiedNative
+
+/-- The caches emptied since `timesEmptied` was `before`. -/
+def EmptiedCaches.since (before : UInt64) : BaseIO EmptiedCaches := do
+  let now ← timesEmptied
+  return if now >>> 32 != before >>> 32 then .both else if now != before then .transient else .none
+
+/-- Empties these caches again. -/
+def EmptiedCaches.again : EmptiedCaches → MetaM Unit
+  | .none => pure ()
+  | .transient => do
+    let st ← get
+    unless sameFailureState st.cache.defEqTrans emptyDefEqCache do
+      modifyDefEqTransientCache fun _ => emptyDefEqCache
+    noteEmptied false
+  | .both => resetDefEqCaches
+
 @[inline] def resetSynthInstanceCache : MetaM Unit :=
   modifyCache fun c => {c with synthInstance := {}}
+
+/-!
+Leaner: Meta's caches, as the memos beside them see them (B728-B730, B732, B733). A run that keeps memos beside Meta's
+caches (`Options.keepsCacheMemos`) remembers what read them: the failures of unifications (`isExprDefEq`), the instance
+problems that were stuck (`synthInstance.stuckMemo`), what applying a `simp` lemma came to, and in a shared scope the
+answers it shares with other runs. Lean's caches are keyed by terms and configuration alone, and keep what Lean found
+under the settings in place when it found it: the states of the environment that a shared scope watches and the
+module's own reducibility settings, which a metaprogram can change in `CoreM` and a backtracking tactic restore, and
+options such as `synthInstance.maxSize`. Lean finds such an entry again under other settings, until the caches are
+emptied, and a memo's answer, found with other entries, can then differ from Lean's. So a memo is remembered and
+answers, and the run shares, only while the caches are clean (`cachesClean`): while everything they hold was found
+under the settings now in place.
+
+What each of the caches' six maps was written under is kept beside them, by the thread (`library/used_constants.cpp`),
+and Lean's state is not changed for it: Lean's own functions keep their bodies and compiled signatures, on which
+separately compiled code relies, and an entry kept in the caches themselves made a checked run's later writes copy less
+than a plain run's, and count fewer heartbeats (B733). Each write to the caches is seen before and after it is made
+(`noteCacheWriting`, `noteCacheWritten`), from the first write or question of a run that keeps memos on, in every run
+of the process. The thread keeps what the maps it moves away from were written under, by address, so that caches put
+back (`savingCache`, `withFreshCache`, a restored state) are known again; a map that it does not know counts as written
+under other settings, unless it is empty.
+-/
+
+/-- Whether a run with these options keeps memos beside Meta's caches: a checked run (`synthInstance.sharedScope`), or one
+with `synthInstance.stuckMemo`. Reads the options without allocating. -/
+@[inline] def _root_.Lean.Options.keepsCacheMemos (opts : Options) : Bool :=
+  opts.natNeZero Options.sharedScopeName || opts.boolTrue `synthInstance.stuckMemo
+
+/-- The states of an environment that Meta's caches are kept under, in a run with these options: those its shared scope
+watches, and the module's own reducibility settings. `Lean.Meta.SynthInstance`, which can read them, sets this. Read only
+where `Options.keepsCacheMemos`: the bootstrap compiler, which interprets this module, has no value for it. -/
+builtin_initialize cacheGuardStatesRef : IO.Ref (Options → Environment → BaseIO (Array USize)) ←
+  IO.mkRef fun _ _ => pure #[]
+
+/-- Options that change nothing Meta's caches keep: limits that end a computation with an exception, which no cache keeps;
+the options of output, of linters and of the memos themselves; and options that only elaboration around Meta reads,
+which elaboration sets around parts of a command (S136): a theorem's body is elaborated with
+`backward.privateInPublic` set (name resolution, as `SharedScope`'s keys note), a trusted header's `variable` commands
+with `checkVariableBinders`, binders with `autoImplicit` and `relaxedAutoImplicit`, and a tactic's new hypotheses are
+named under `tactic.hygienic`. -/
+private def cacheIgnoresOption (n : Name) : Bool :=
+  n == `maxHeartbeats || n == `maxRecDepth || n == `synthInstance.maxHeartbeats || n == `Elab.async ||
+    n == `synthInstance.sharedScope || n == `synthInstance.stuckMemo || n == `synthInstance.sharedDefEqWorkAdmission ||
+    n == `backward.privateInPublic || n == `backward.privateInPublic.warn || n == `checkVariableBinders ||
+    n == `autoImplicit || n == `relaxedAutoImplicit || n == `tactic.hygienic || (`trace).isPrefixOf n ||
+    (`pp).isPrefixOf n || (`linter).isPrefixOf n || (`profiler).isPrefixOf n || (`diagnostics).isPrefixOf n
+
+/-- Settings that Meta's caches were written under: the watched states of an environment, which is held so that their
+addresses name them, and the options that matter to the caches. -/
+structure CacheSettings where
+  id : Nat
+  env : Environment
+  states : Array USize
+  options : Array (Name × DataValue)
+
+/-- The settings seen lately, oldest first, and the last number given to settings. -/
+builtin_initialize cacheSettingsRef : IO.Ref (Array CacheSettings × Nat) ← IO.mkRef (#[], 0)
+
+builtin_initialize Turbo.beforeRegionsFreed do cacheSettingsRef.modify fun (_, last) => (#[], last)
+
+/-- The number of the settings in place: the same for the same watched states and options, while they are among the 16
+seen last. -/
+private def cacheSettingsOf (env : Environment) (opts : Options) : BaseIO Nat := do
+  let states ← (← cacheGuardStatesRef.get) opts env
+  let options := Id.run do
+    let mut options : Array (Name × DataValue) := #[]
+    for (n, v) in opts do
+      unless cacheIgnoresOption n do options := options.push (n, v)
+    return options
+  cacheSettingsRef.modifyGet fun (seen, last) =>
+    match seen.find? fun s => s.states == states && s.options == options with
+    | some s => (s.id, seen, last)
+    | none =>
+      let seen := if seen.size < 16 then seen else seen.extract 1 seen.size
+      (last + 1, seen.push { id := last + 1, env, states, options }, last + 1)
+
+/-- The number of the settings in place that the thread keeps with this environment and these options
+(`cacheSettingsSaw`), and 0 where it keeps none. -/
+@[extern "lean_turbo_meta_cache_settings"]
+private opaque cacheSettingsSeen (env : @& Environment) (opts : @& Options) : BaseIO USize
+
+/-- Keeps `settings` as the number of the settings in place with this environment and these options, which the thread
+holds, so that their addresses name them. -/
+@[extern "lean_turbo_meta_cache_settings_saw"]
+private opaque cacheSettingsSaw (env : @& Environment) (opts : @& Options) (settings : USize) : BaseIO Unit
+
+/-- The number of the settings in place (`cacheSettingsOf`), compared only where the thread does not keep it with this
+environment and these options. Costs no heartbeats: the count is set back after a comparison. -/
+private def cacheSettingsNow (env : Environment) (opts : Options) : BaseIO USize := do
+  let seen ← cacheSettingsSeen env opts
+  if seen != 0 then return seen
+  let start ← IO.getNumHeartbeats
+  let settings := (← cacheSettingsOf env opts).toUSize
+  cacheSettingsSaw env opts settings
+  IO.setNumHeartbeats start
+  return settings
+
+/-- Whether writes to Meta's caches are seen: from the first write or question of a run that keeps memos beside them
+on, in every run of the process, so that no write made between two such runs goes unseen. -/
+@[extern "lean_turbo_meta_cache_watched"]
+private opaque cacheWatched : BaseIO Bool
+
+/-- Before a write to the map numbered `map` (`Cache`'s fields, from 0) of Meta's caches `cache`. -/
+@[extern "lean_turbo_meta_cache_writing"]
+private opaque cacheWriting (cache : @& Cache) (map : UInt8) : BaseIO Unit
+
+/-- After a write to the map numbered `map` of Meta's caches `cache`, made under the settings numbered `settings`. -/
+@[extern "lean_turbo_meta_cache_written"]
+private opaque cacheWritten (cache : @& Cache) (map : UInt8) (settings : USize) : BaseIO Unit
+
+/-- Whether everything in Meta's caches `cache` was written under the settings numbered `settings`. -/
+@[extern "lean_turbo_meta_cache_clean"]
+private opaque cacheCleanUnder (cache : @& Cache) (settings : USize) : BaseIO Bool
+
+/-- `noteCacheWriting` of Meta's caches `cache`, under the options `opts`. -/
+@[noinline] def noteCacheWritingIn (opts : Options) (cache : Cache) (map : UInt8) : BaseIO Unit := do
+  if hasTurboRuntime && ((← cacheWatched) || opts.keepsCacheMemos) then cacheWriting cache map
+
+/-- `noteCacheWritten` of Meta's caches `cache`, under `env` and `opts`. -/
+@[noinline] def noteCacheWrittenIn (env : Environment) (opts : Options) (cache : Cache) (map : UInt8) : BaseIO Unit := do
+  if hasTurboRuntime && ((← cacheWatched) || opts.keepsCacheMemos) then cacheWritten cache map (← cacheSettingsNow env opts)
+
+/-- Right before a write to the map numbered `map` (`Cache`'s fields, from 0) of Meta's caches, which
+`noteCacheWritten` follows right after it. Changes nothing, and costs no heartbeats: a single call, in `BaseIO`. -/
+@[inline] def noteCacheWriting (map : UInt8) : MetaM Unit := do
+  let opts ← getOptions
+  let cache := (← get).cache
+  noteCacheWritingIn opts cache map
+
+/-- Right after a write to the map numbered `map` of Meta's caches, made under the settings in place
+(`noteCacheWriting`). Changes nothing, and costs no heartbeats: a single call, in `BaseIO`. -/
+@[inline] def noteCacheWritten (map : UInt8) : MetaM Unit := do
+  let env ← getEnv
+  let opts ← getOptions
+  let cache := (← get).cache
+  noteCacheWrittenIn env opts cache map
+
+/-- Notes that Meta's caches are as they were before something was asked. Native code that answers for Lean counts which
+types Lean has kept there meanwhile (`library/copy_counts.h`), and they are gone, which the caches do not show where
+nothing was written to them. -/
+@[extern "lean_turbo_meta_cache_put_back"]
+private opaque cachePutBack : BaseIO Unit
+
+@[noinline, inherit_doc cachePutBack] def noteCachePutBack : BaseIO Unit := do
+  if hasTurboRuntime && (← cacheWatched) then cachePutBack
+
+@[extern "lean_turbo_meta_cache_resets"]
+private opaque cacheResetsNative : BaseIO UInt64
+
+/-- How many times this thread has seen Meta's caches emptied or put back, as of the last `cachesClean` or write to
+them. What was computed before can then be gone from them, and where Lean computes it again it leaves its entries there
+again, which a memo's answer does not. -/
+@[inline] def cacheResets : BaseIO UInt64 :=
+  if !hasTurboRuntime then return 0 else cacheResetsNative
+
+/-- How many instance problems the process has posed (`synthInstanceCoreAux?` counts each, the hits of Lean's run
+cache included). A comparison during which the count moved may have read an answer that a search of the run found
+under other settings (B687): it is not shared (B706), and its failure is not remembered (B719, B723). -/
+builtin_initialize instanceProblemsPosedRef : IO.Ref Nat ← IO.mkRef 0
+
+/-- Counts the `synthPending` calls of the process; a search that changes it may depend on its depth. -/
+builtin_initialize SynthInstance.synthPendingCountRef : IO.Ref Nat ← IO.mkRef 0
+
+/-- How many times the process has asked for an instance: the problems it posed and its calls of `synthPending`, which is
+refused below a depth. Allocates nothing. -/
+def instancesAsked : BaseIO Nat := do
+  return (← instanceProblemsPosedRef.get) + (← SynthInstance.synthPendingCountRef.get)
+
+/-- Right after `checkExponent` refused a power, of which it logs a warning, at most one in a log. A tactic that
+backtracks takes the warning back, but Lean's caches keep what was reduced and compared, and who finds that there logs
+nothing. So the refusal counts as a problem posed: nothing that may have found it there is shared or remembered (B813).
+Costs no heartbeats. -/
+def noteRefusedPower : BaseIO Unit :=
+  instanceProblemsPosedRef.modify (· + 1)
+
+/-- `noteCacheAsked` of Meta's caches `cache`, under the options `opts`. -/
+@[noinline] def noteCacheAskedIn (opts : Options) (cache : Cache) (map : UInt8) : BaseIO Unit := do
+  if hasTurboRuntime && ((← cacheWatched) || opts.keepsCacheMemos) then cacheWritten cache map 0
+
+/-- Right after a write to the map numbered `map` of Meta's caches (`noteCacheWritten`) of something computed since
+`instancesAsked` was `asked`. A reduction can ask for an instance: the type of a cast that `Eq.rec` reduces
+(`toCtorWhenK`) is unified, where a unification hint applies only if there is an instance. What the cache keeps then
+depends on the local instances and on the depth of `synthPending`, which its key lacks, and who finds it there asks for
+nothing. So the caches count as written under other settings from here on, until they are emptied, and nothing that may
+have read the entry is shared or remembered (B812). Changes nothing, and costs no heartbeats. -/
+@[inline] def noteCacheAsked (map : UInt8) (asked : Nat) : MetaM Unit := do
+  if asked != (← instancesAsked) then
+    let opts ← getOptions
+    let cache := (← get).cache
+    noteCacheAskedIn opts cache map
+
+/-- Whether Meta's caches `cache` are clean under `env` and `opts`: whether everything in them was written under the
+settings in place (`noteCacheWritten`). Changes nothing, and costs no heartbeats. In `BaseIO`, whose result is not
+boxed, and not inline, so that asking adds no allocation to its caller's, nor a branch that could make its caller's
+compiled code allocate where it did not. Asked only in runs that keep memos. -/
+@[noinline] def cachesCleanIn (env : Environment) (opts : Options) (cache : Cache) : BaseIO Bool := do
+  if !hasTurboRuntime then return true
+  cacheCleanUnder cache (← cacheSettingsNow env opts)
+
+/-- `cachesClean` in a run that keeps memos beside Meta's caches, under the options `opts` in place. -/
+@[inline] def cachesCleanUnder (opts : Options) : MetaM Bool := do
+  let env ← getEnv
+  let cache := (← get).cache
+  cachesCleanIn env opts cache
+
+/-- `cachesClean` of Meta's caches `cache` under `env` and `opts`. -/
+@[noinline] def cachesCleanFor (env : Environment) (opts : Options) (cache : Cache) : BaseIO Bool :=
+  if opts.keepsCacheMemos then cachesCleanIn env opts cache else return true
+
+/-- Whether the memos beside Meta's caches can be remembered and answer, and answers be shared: in a run that keeps them
+(`Options.keepsCacheMemos`), whether the caches are clean (`cachesCleanIn`). Costs no heartbeats, and is a single call,
+without a branch in its caller's compiled code. -/
+@[inline] def cachesClean : MetaM Bool := do
+  let env ← getEnv
+  let opts ← getOptions
+  let cache := (← get).cache
+  cachesCleanFor env opts cache
 
 @[inline] def modifyDiag (f : Diagnostics → Diagnostics) : MetaM Unit := do
   if (← isDiagnosticsEnabled) then
@@ -1435,7 +1708,10 @@ Recall that `.none < .reducible < .instances < .implicit < .default < .all`.
 /-- Save cache, execute `x`, restore cache -/
 @[inline] private def savingCacheImpl (x : MetaM α) : MetaM α := do
   let savedCache := (← get).cache
-  try x finally modify fun s => { s with cache := savedCache }
+  try x finally
+    modify fun s => { s with cache := savedCache }
+    -- Leaner: native code counts what Lean keeps in these caches (`noteCachePutBack`).
+    noteCachePutBack
 
 @[inline] def savingCache : n α → n α :=
   mapMetaM savingCacheImpl
@@ -2072,7 +2348,112 @@ def withLocalInstancesImp (decls : List LocalDecl) (k : MetaM α) : MetaM α := 
 def withLocalInstances (decls : List LocalDecl) : n α → n α :=
   mapMetaM <| withLocalInstancesImp decls
 
+/-!
+Leaner: a run can declare a free variable anew, with another type or value. `dsimp at h` and its like change the type of
+`h` in place (`MVarId.replaceLocalDeclDefEq`), the match compiler declares the variables of a pattern again in each case
+it splits, with what the case says about them in their types (`withExistingLocalDecls`), and where the type is a
+metavariable, one alternative assigns it, fails, and the next one assigns it otherwise. Lean's caches are keyed by terms
+alone (`h 0`), so they keep what was found under the declaration before, and Lean reads it until it empties them. What a
+run finds in this way holds for no other run, nor for the same run once its caches are empty (B805). And which of it the
+caches hold depends on every step that the run made before, also on those that a checked run leaves out, as it takes an
+answer from its scope (B831, B848, B855). So a checked run (`Options.keepsCacheMemos`) records what the declarations
+said that it read for something that Lean keeps (`noteDeclRead`), and with everything that it keeps, which variables it
+read to find it (`noteKept`). Once it reads a variable, or finds something that rests on it (`noteFound`), and the
+variable is declared otherwise than at first, the run is elaborated again, and does all that Lean does: that elaboration
+decides. Until the first one ends, it shares and remembers nothing more that depends on variables (`variablesClosed`).
+-/
+
+@[extern "lean_turbo_note_redeclared"] private opaque noteRedeclaredNative : BaseIO Unit
+
+@[extern "lean_turbo_variables_closed"]
+private opaque variablesClosedNative : BaseIO Bool
+
+/-- Whether this thread shares, and remembers, nothing that depends on free variables: its run is to be elaborated
+again, as it met one of them declared otherwise than at first, or the thread works for a run of another one. Where
+nothing elaborates a run again, as in plain `lean`, it is so once a variable is declared anew. -/
+@[inline] def variablesClosed : BaseIO Bool :=
+  if !hasTurboRuntime then return false else variablesClosedNative
+
+@[extern "lean_turbo_enter_kept"] opaque enterKeptNative : BaseIO UInt64
+@[extern "lean_turbo_enter_checkpoint"] opaque enterCheckpointNative : BaseIO UInt64
+@[extern "lean_turbo_leave_kept"] opaque leaveKeptNative (outer : UInt64) : BaseIO Unit
+
+/-- Notes that Lean keeps in its caches what this thread finds until `leaveKept`, which takes what this returns: the
+type of a compound term, whether two terms are equal, what is known of a function's parameters, or an instance. Where an
+exception does not leave it, what is found deeper on the stack is taken for such until another one is left. Costs no
+heartbeats. -/
+@[inline] def enterKept : BaseIO UInt64 := do
+  if !hasTurboRuntime then return 0 else enterKeptNative
+@[inline, inherit_doc enterKept] def leaveKept (outer : UInt64) : BaseIO Unit := do
+  if hasTurboRuntime then leaveKeptNative outer
+/-- `enterKept` for what begins with emptying the transient cache of comparisons, which it counts (`EmptiedCaches`). -/
+@[inline] def enterCheckpoint : BaseIO UInt64 := do
+  if !hasTurboRuntime then return 0 else enterCheckpointNative
+
+@[extern "lean_turbo_begin_to_find"] private opaque beginToFindNative : BaseIO UInt64
+@[extern "lean_turbo_note_kept"]
+private opaque noteKeptNative {α : Type} (map : UInt8) (key : @& α) (begun : UInt64) : BaseIO Unit
+@[extern "lean_turbo_note_found"]
+private opaque noteFoundNative {α : Type} (map : UInt8) (key : @& α) (lctx : @& LocalContext) (s : @& IO.Ref State) :
+    BaseIO Unit
+
+/-- Notes that this thread begins to find something that Lean keeps in one of its caches, for `noteKept`. Costs no
+heartbeats, as the two below. None of them is inline, for what `cachesCleanIn` says. -/
+@[noinline] def beginToFind : BaseIO UInt64 := do
+  if !hasTurboRuntime then return 0 else beginToFindNative
+
+/-- Notes that the run keeps what it has found since `begun` (`beginToFind`) under `key` in one of Meta's caches: that
+of types (`map` is 0), of `FunInfo`s (1), of instances (2), or one of those of comparisons (4). Finding this again
+counts as reading the declarations again that it read on the way (`noteFound`). -/
+@[noinline] def noteKept {α : Type} (map : UInt8) (key : @& α) (begun : UInt64) : BaseIO Unit := do
+  if hasTurboRuntime then noteKeptNative map key begun
+
+@[noinline] private def noteFoundIn {α : Type} (map : UInt8) (key : @& α) (lctx : @& LocalContext)
+    (s : @& IO.Ref State) : BaseIO Unit := do
+  if hasTurboRuntime then noteFoundNative map key lctx s
+
+/-- Notes that the run finds what that cache holds under `key` (`noteKept`). -/
+@[inline] def noteFound {α : Type} (map : UInt8) (key : α) : MetaM Unit :=
+  fun ctx s _ _ => noteFoundIn map key ctx.lctx s
+
+@[extern "lean_turbo_read_counts"]
+opaque readCounts (decl : @& LocalDecl) : BaseIO Bool
+@[extern "lean_turbo_note_read"]
+private opaque noteReadNative (decl : @& LocalDecl) (mctx : @& MetavarContext) : BaseIO Unit
+@[noinline] def noteCountedRead (opts : @& Options) (decl : @& LocalDecl) (mctx : @& MetavarContext) : BaseIO Unit := do
+  if hasTurboRuntime && opts.keepsCacheMemos then noteReadNative decl mctx
+
+/-- Records that a run with the options `opts` reads `decl`, a declaration of its local context, for what its variable's
+type is, or unfolds to, under the metavariable context `mctx`. Where the variable was declared otherwise when the run
+read it first, the run is elaborated again, as Lean's caches can hold what was found then. A read counts only where Lean
+keeps what depends on the declaration (`enterKept`), and not where the elaborator asks for the type of a variable, as it
+does all the time while it is still finding that type.
+What is realized on the way for a constant has variables and caches of its own (`innerRun`). Costs no heartbeats. -/
+@[inline] def noteDeclRead (opts : Options) (decl : LocalDecl) (mctx : MetavarContext) : BaseIO Unit := do
+  if hasTurboRuntime then
+    if ← readCounts decl then noteCountedRead opts decl mctx
+
+@[extern "lean_turbo_begin_inner_run"] private opaque beginInnerRun : BaseIO UInt64
+@[extern "lean_turbo_end_inner_run"] private opaque endInnerRun (run : UInt64) : BaseIO Unit
+
+/-- `x`, which realizes what belongs to a constant in a run of its own inside of the one that asks for it: with empty
+caches, and a name generator that begins anew, so that its variables have the names of those of the run around it. What
+is noted of its variables, and of the caches that it empties, is kept apart from what is noted of that run (B854). Costs
+no heartbeats. -/
+def innerRun (x : BaseIO α) : BaseIO α := do
+  if !hasTurboRuntime then x else
+    let run ← beginInnerRun
+    let a ← x
+    endInnerRun run
+    return a
+
+/-- Notes that a run with the options `opts` declares a free variable anew, with another type or value: where nothing
+elaborates it again, it shares and remembers nothing more that depends on variables. Costs no heartbeats. -/
+@[noinline] def noteRedeclared (opts : @& Options) : BaseIO Unit := do
+  if hasTurboRuntime && opts.keepsCacheMemos then noteRedeclaredNative
+
 private def withExistingLocalDeclsImp (decls : List LocalDecl) (k : MetaM α) : MetaM α := do
+  noteRedeclared (← getOptions)
   let ctx ← read
   let lctx := decls.foldl (fun (lctx : LocalContext) decl => lctx.addDecl decl) ctx.lctx
   withReader (fun ctx => { ctx with lctx := lctx }) do
@@ -2104,10 +2485,11 @@ Removes `fvarId` from the local context, and replaces occurrences of it with `e`
 It is the responsibility of the caller to ensure that `e` is well-typed in the context
 of any occurrence of `fvarId`.
 -/
-def withReplaceFVarId {α} (fvarId : FVarId) (e : Expr) : MetaM α → MetaM α :=
-  withReader fun ctx => { ctx with
+def withReplaceFVarId {α} (fvarId : FVarId) (e : Expr) : MetaM α → MetaM α := fun k => do
+  noteRedeclared (← getOptions)
+  withReader (fun ctx => { ctx with
     lctx := ctx.lctx.replaceFVarId fvarId e
-    localInstances := ctx.localInstances.erase fvarId }
+    localInstances := ctx.localInstances.erase fvarId }) k
 
 /--
 `withNewMCtxDepth k` executes `k` with a higher metavariable context depth,
@@ -2195,6 +2577,8 @@ def withoutModifyingMCtx : n α → n α :=
       x
     finally
       modify fun s => { s with cache, mctx }
+      -- Leaner: native code counts what Lean keeps in these caches (`noteCachePutBack`).
+      noteCachePutBack
 
 /--
 Ensures that the user names of all local declarations after index `idx` have a macro scope.
@@ -2579,8 +2963,11 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
   unless sameFailureState st.cache.defEqTrans emptyDefEqCache do
     modifyDefEqTransientCache fun _ => emptyDefEqCache
   let postponed ← getResetPostponed
+  let outer ← enterCheckpoint
   try
-    if (← x) then
+    let equal ← x
+    leaveKept outer
+    if equal then
       if (← processPostponed mayPostpone) then
         unless postponed.isEmpty do
           let newPostponed ← getPostponed
@@ -2596,6 +2983,7 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
       s.restore
       return false
   catch ex =>
+    leaveKept outer
     s.restore
     throw ex
 
@@ -2605,6 +2993,9 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
 def isLevelDefEq (u v : Level) : MetaM Bool :=
   checkpointDefEq (mayPostpone := true) <| Meta.isLevelDefEqAux u v
 
+/-- Whether a failure of `t =?= s` is remembered in this state. A remembered failure is charged the heartbeats kept with
+it (as a recorded charge, `Lean.Turbo.charge`), as `lean` checks the unification again: what the failure took, less
+the result of the `checkSystem` with which the finder checks the limit. -/
 @[extern "lean_turbo_defeq_failure_find"]
 private opaque defEqFailureFind (t s : @& Expr) (config extra : UInt64) (mctx : @& MetavarContext)
     (lctx : @& LocalContext) (insts : @& LocalInstances) (env : @& Environment) (opts : @& Options) : BaseIO Bool
@@ -2612,7 +3003,13 @@ private opaque defEqFailureFind (t s : @& Expr) (config extra : UInt64) (mctx : 
 @[extern "lean_turbo_defeq_failure_store"]
 private opaque defEqFailureStore (t s : @& Expr) (config extra : UInt64) (mctx : @& MetavarContext)
     (lctx : @& LocalContext) (insts : @& LocalInstances) (env : @& Environment) (opts : @& Options)
-    (onRepeat : Bool) : BaseIO Bool
+    (onRepeat : Bool) (work : UInt64) : BaseIO Bool
+
+/-- Whether the failure memo is on: off unless `LEANER_DEFEQ_FAILURE_MEMO=1`, read once by the native side (B763). Off,
+nothing is computed for it: no key, no clean check, and no context held across a unification, which can make Lean copy
+one it would update in place. Asked only in checked runs, as the memo's other natives are. -/
+@[extern "lean_turbo_defeq_failure_memo_on"]
+opaque defEqFailureMemoOn : BaseIO Bool
 
 /-- Releases this thread's remembered failures. They hold objects of the run that made them, and no other
 run has these objects to find them with. -/
@@ -2626,13 +3023,15 @@ private opaque hotOptsFind (opts : @& Options) : BaseIO UInt64
 private opaque hotOptsStore (opts : @& Options) (packed : UInt64) : BaseIO Bool
 
 @[inline] def isCheckedRun (opts : Options) : Bool :=
-  opts.get `synthInstance.sharedScope (0 : Nat) != 0
+  opts.natNeZero Options.sharedScopeName
 
 /-- Packed hot `MetaM` option flags for checked runs (`synthInstance.sharedScope != 0`).
-Bit 0 is always 1 (non-zero sentinel); bits 1..9 cache hot `Options` lookups per `Options` pointer. -/
+Bit 0 is always 1 (non-zero sentinel); bits 1..9 cache hot `Options` lookups per `Options` pointer.
+Costs no heartbeats so checked runs match plain runs' heartbeat counts. -/
 def getHotMetaOpts (opts : Options) : BaseIO UInt64 := do
   let cached ← hotOptsFind opts
   if cached != 0 then return cached
+  let start ← IO.getNumHeartbeats
   let mut bits : UInt64 := 1
   if opts.getBool `backward.isDefEq.lazyWhnfCore true then bits := bits ||| ((1 : UInt64) <<< 1)
   if opts.getBool `backward.isDefEq.respectTransparency true then bits := bits ||| ((1 : UInt64) <<< 2)
@@ -2644,10 +3043,11 @@ def getHotMetaOpts (opts : Options) : BaseIO UInt64 := do
   if opts.getBool `synthInstance.sharedDefEqWorkAdmission false then bits := bits ||| ((1 : UInt64) <<< 8)
   if opts.getBool `whnf.openTermCache false then bits := bits ||| ((1 : UInt64) <<< 9)
   discard <| hotOptsStore opts bits
+  IO.setNumHeartbeats start
   return bits
 
 @[inline] def getHotMetaOptsIfChecked (opts : Options) : BaseIO UInt64 :=
-  if isCheckedRun opts then getHotMetaOpts opts else return 0
+  if hasTurboRuntime then getHotMetaOpts opts else return 0
 
 /-- Cross-version helper: whether a custom unfolding predicate is active in `ctx`. -/
 @[inline] def Context.hasCustomCanUnfoldPredicate (ctx : Context) : Bool :=
@@ -2679,10 +3079,15 @@ nothing it records or unfolds by name. -/
   let flags := (ctx.univApprox.toUInt64 <<< 2) ||| (ctx.inTypeClassResolution.toUInt64 <<< 1) ||| ctx.cacheInferType.toUInt64
   (ctx.synthPendingDepth.toUInt64 <<< 3) ||| flags
 
-/-- The key of a unification in this context, if its failure can be remembered. -/
+/-- The key of a unification in this context, if its failure can be remembered: in a checked run, which alone remembers
+failures (`DefEqFailureKey.note`), only while Meta's caches are clean (`cachesClean`). A failure that read an entry of
+Lean's caches found under other settings, which Lean finds again until the caches are emptied, as `classical` empties
+them, was found again afterward, where Lean computes the entry again and the unification can hold (B729). -/
 def defEqFailureKey? : MetaM (Option DefEqFailureKey) := do
   let ctx ← read
-  unless ctx.keepsDefEqFailures do return none
+  unless hasTurboRuntime && ctx.keepsDefEqFailures do return none
+  unless ← defEqFailureMemoOn do return none
+  unless ← cachesClean do return none
   return some { config := ctx.configKey, extra := ctx.defEqFailureExtra, mctx := ← getMCtx, lctx := ctx.lctx,
                 insts := ctx.localInstances, env := ← getEnv, opts := ← getOptions }
 
@@ -2691,31 +3096,58 @@ def DefEqFailureKey.find (key : DefEqFailureKey) (t s : Expr) : BaseIO Bool :=
 
 /-- Remembers a failure in a checked run: one that took work, and left the state as it found it, as a hit
 will. The options of a trace or of diagnostics, which hits would not report to, are never remembered.
-With `onRepeat`, the table takes it only when it is seen again. -/
+With `onRepeat`, the table takes it only when it is seen again. The table keeps `work`, which a check that finds it is
+charged. -/
 def DefEqFailureKey.note (key : DefEqFailureKey) (t s : Expr) (numPostponed work minWork : Nat)
     (onRepeat := false) : MetaM Unit := do
   unless work >= minWork && numPostponed == (← getNumPostponed) do return
-  unless key.opts.get `synthInstance.sharedScope (0 : Nat) != 0 && !key.opts.hasTrace && !(← isDiagnosticsEnabled) do return
+  unless key.opts.natNeZero Options.sharedScopeName && !key.opts.hasTrace && !(← isDiagnosticsEnabled) do return
   unless sameFailureState key.mctx (← getMCtx) && sameFailureState key.env (← getEnv) do return
+  -- Meta's caches may have been written under other settings meanwhile (B729).
+  unless ← cachesClean do return
   discard <| defEqFailureStore t s key.config key.extra key.mctx key.lctx key.insts key.env key.opts onRepeat
+    work.toUInt64
+
+/-- A bit of `Context.defEqFailureExtra` that tells the failures of top-level unifications (`isExprDefEq`) from those of
+the checks inside them (`isExprDefEqAuxImpl`), which keep what a different computation took. -/
+@[inline] private def topLevelDefEqFailureBit : UInt64 := (1 : UInt64) <<< 63
 
 /-- Whether a failure of `t =?= s` is remembered in this state, without building a key: metaprograms pose
-millions of these. -/
-private def remembersDefEqFailure (t s : Expr) : MetaM Bool := do
+millions of these. A remembered failure is charged what it took. Inline, so that asking allocates nothing. -/
+@[inline] private def remembersDefEqFailure (t s : Expr) : MetaM Bool := do
   let ctx ← read
   unless ctx.keepsDefEqFailures do return false
-  defEqFailureFind t s ctx.configKey ctx.defEqFailureExtra (← getMCtx) ctx.lctx ctx.localInstances (← getEnv) (← getOptions)
+  defEqFailureFind t s ctx.configKey (ctx.defEqFailureExtra ||| topLevelDefEqFailureBit) (← getMCtx) ctx.lctx
+    ctx.localInstances (← getEnv) (← getOptions)
 
-/-- See `isDefEq`. -/
-def isExprDefEq (t s : Expr) : MetaM Bool := do
-  let opts ← getOptions
-  if !opts.hasTrace && (sameFailureState t s || t == s) then
-    return true
-  -- The memo's natives are read only in checked runs: the bootstrap compiler interprets this function.
-  let checked := isCheckedRun opts
-  if checked then
-    if ← remembersDefEqFailure t s then return false
-  let start ← if checked then IO.getNumHeartbeats else pure 0
+/-- Remembers, when it took 64 heartbeats or more, the failure of a top-level unification that started at `start`,
+in the state it restored, without charging for it: in `BaseIO`, so that nothing is allocated after the counter is
+restored. A repeat is charged one heartbeat less than the failure took, for the result of its `checkSystem`, which
+takes the place of the check's own result. The options of a trace or of diagnostics, which repeats would not report
+to, are never remembered. With `onRepeat`, the table takes it only when it is seen again. A unification during which
+an instance problem was posed (`instanceProblemsPosedRef` moved from `posed`) read Lean's run cache, which the state
+does not hold: a backtracking tactic restores the state and keeps the cache, which `MetaM`'s `modifyEnv` empties
+(`classical` inside `first`). Its failure is not remembered (B723). Nor is one where Meta's caches, `cache` after the
+unification, are not clean (`cachesCleanIn`): its caller asks only where they were clean before it, and then it read only
+what Lean finds (B729). -/
+private def noteTopLevelDefEqFailure (t s : Expr) (start posed : Nat) (config extra : UInt64) (mctx : MetavarContext)
+    (lctx : LocalContext) (insts : LocalInstances) (env : Environment) (opts : Options) (diag : Bool) (cache : Cache) :
+    BaseIO Unit := do
+  let noted ← IO.getNumHeartbeats
+  let work := noted - start
+  if work >= 64 && !opts.hasTrace && !diag && posed == (← instanceProblemsPosedRef.get) then
+    if ← cachesCleanIn env opts cache then
+      discard <| defEqFailureStore t s config extra mctx lctx insts env opts (onRepeat := true) (work - 1).toUInt64
+  IO.setNumHeartbeats noted
+
+/-- `isExprDefEq` past the failure memo's lookup. A function of its own, called last, so that the result of the check
+is what it returns in a checked run too: the note, which allocates nothing after the counter is restored, then costs
+nothing at all. -/
+private def isExprDefEqCore (t s : Expr) (checked : Bool) (clean : Bool) : MetaM Bool := do
+  let start ← IO.getNumHeartbeats
+  -- Not charged: Lean has no such count.
+  let posed ← if checked then instanceProblemsPosedRef.get else pure 0
+  if checked then IO.setNumHeartbeats start
   let result ← withReader (fun ctx => { ctx with defEqCtx? := some { lhs := t, rhs := s, lctx := ctx.lctx, localInstances := ctx.localInstances } }) do
     /-
     The following `resetDefEqPermCaches` is a workaround. Without it the test suite fails, and we probably cannot compile complex libraries such as Mathlib.
@@ -2737,12 +3169,35 @@ def isExprDefEq (t s : Expr) : MetaM Bool := do
     Remark: the kernel does *not* update the type of variables in the local context.
     -/
     resetDefEqPermCaches
+    noteEmptied true
     checkpointDefEq (mayPostpone := true) <| Meta.isExprDefEqAux t s
   if checked && !result then
     -- A failure restores the state of `checkpointDefEq`, the state the search started from.
-    if let some key ← defEqFailureKey? then
-      key.note t s (← getNumPostponed) ((← IO.getNumHeartbeats) - start) (minWork := 64) (onRepeat := true)
+    let ctx ← read
+    -- Only where Meta's caches were clean when it started, and still are (B729).
+    if ctx.keepsDefEqFailures && clean then
+      noteTopLevelDefEqFailure t s start posed ctx.configKey (ctx.defEqFailureExtra ||| topLevelDefEqFailureBit)
+        (← getMCtx) ctx.lctx ctx.localInstances (← getEnv) (← getOptions) (← readThe Core.Context).diag (← get).cache
   return result
+
+/-- See `isDefEq`. -/
+def isExprDefEq (t s : Expr) : MetaM Bool := do
+  let opts ← getOptions
+  if !opts.hasTrace && (sameFailureState t s || t == s) then
+    resetDefEqCaches
+    return true
+  -- The memo's natives are read only in checked runs: the bootstrap compiler interprets this function. With the memo
+  -- off, a checked run unifies as an unchecked one does.
+  let checked ← if hasTurboRuntime && opts.natNeZero Options.sharedScopeName then defEqFailureMemoOn else pure false
+  -- A failure is found again, and remembered, only while Meta's caches are clean (`cachesClean`, B729).
+  let clean ← if checked then cachesCleanUnder opts else pure false
+  if clean then
+    if ← remembersDefEqFailure t s then
+      -- Charged what the failure took: the heartbeat limit is checked, as checking the unification again checks it.
+      checkSystem "isDefEq"
+      resetDefEqCaches
+      return false
+  isExprDefEqCore t s checked clean
 
 /--
   Determines whether two expressions are definitionally equal to each other.
@@ -2894,7 +3349,7 @@ where
           withoutExporting do
             realize)
         <* addTraceAsMessages
-    let res? ← act |>.run' |>.run coreCtx { env } |>.toBaseIO
+    let res? ← innerRun (act |>.run' |>.run coreCtx { env } |>.toBaseIO)
     let res ← match res? with
       | .ok ((output, res?), st) => pure {
         snap? := (← Core.mkSnapshot? output coreCtx st)
@@ -3006,7 +3461,7 @@ where
           if !((← getEnv).setExporting false).contains constName then
             throwError "Lean.Meta.realizeConst: {constName} was not added to the environment")
         <* addTraceAsMessages
-    let res? ← act |>.run' |>.run coreCtx { env } |>.toBaseIO
+    let res? ← innerRun (act |>.run' |>.run coreCtx { env } |>.toBaseIO)
     match res? with
     | .ok ((output, err?), st) => pure (st.env, .mk {
       snap?  := (← Core.mkSnapshot? output coreCtx st)

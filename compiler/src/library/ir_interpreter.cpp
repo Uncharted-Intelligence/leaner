@@ -50,6 +50,7 @@ Modified by Uncharted Intelligence for Leaner (see NOTICE).
 #include "runtime/option_ref.h"
 #include "runtime/array_ref.h"
 #include "runtime/compact.h"
+#include "runtime/alloc.h"
 #include "kernel/trace.h"
 #include "library/constants.h"
 #include "library/time_task.h"
@@ -397,6 +398,23 @@ struct native_symbol_cache_entry {
 name_hash_map<native_symbol_cache_entry> * g_native_symbol_cache;
 std::shared_mutex * g_native_symbol_cache_mutex;
 
+/* Leaner: a key for `g_native_symbol_cache`, which the process keeps, made of objects of its own. The name a
+   lookup is asked with is mostly one of an imported module's IR, in a compacted region, and the region can be
+   freed while the process runs on (`Environment.freeRegions`, which `withImportModules` calls): a key that is
+   that name would then be read, by the next lookup of a name with the same hash, after it was freed (B860).
+   `none` for a name with a number too large for a scalar, which is then not kept. */
+static optional<name> owned_symbol_key(name const & n) {
+    if (n.is_anonymous()) return optional<name>(name());
+    optional<name> prefix = owned_symbol_key(n.get_prefix());
+    if (!prefix) return prefix;
+    if (n.is_string()) {
+        string_ref const & s = n.get_string();
+        return optional<name>(name(*prefix, string_ref(std::string(s.data(), s.num_bytes()))));
+    }
+    if (!n.get_numeral().is_small()) return optional<name>();
+    return optional<name>(name(*prefix, n.get_numeral()));
+}
+
 extern "C" object * lean_ir_find_imported_env_decl(object * env, object * n);
 extern "C" object * lean_ir_imported_module_init_symbols(object * env, object * n);
 // Whether an imported module has native code in the process, by its `.all` initializer symbol;
@@ -697,7 +715,11 @@ class interpreter {
         imported_interp_cache & c = imported_cache();
         auto it = c.m_decls->find(fn);
         if (it != c.m_decls->end()) return optional<decl>(it->second);
+        // Kept for the thread's later instances, which find it for no heartbeats, so finding it costs none
+        // either (see `load`).
+        uint64_t heartbeats = get_num_heartbeats();
         option_ref<decl> d(lean_ir_find_imported_env_decl(m_env.to_obj_arg(), fn.to_obj_arg()));
+        set_heartbeats(heartbeats);
         if (!d) return optional<decl>();
         decl r = d.get().value();
         c.m_decls->insert({ fn, r });
@@ -2374,12 +2396,16 @@ private:
         }
         bool is_imported = false;
         decl d = get_decl(fn, is_imported);
-        bool must_native = decl_tag(d) == decl_kind::Extern || has_init_attribute(m_env, fn);
-        if (!must_native && !m_prefer_native) {
-            symbol_cache_entry e_new;
-            e_new.m_decl = std::move(d);
-            e_new.m_is_imported = is_imported;
-            return m_symbol_cache.emplace(fn, std::move(e_new)).first->second;
+        if (!m_prefer_native) {
+            uint64_t heartbeats = get_num_heartbeats();
+            bool must_native = decl_tag(d) == decl_kind::Extern || has_init_attribute(m_env, fn);
+            set_heartbeats(heartbeats);
+            if (!must_native) {
+                symbol_cache_entry e_new;
+                e_new.m_decl = std::move(d);
+                e_new.m_is_imported = is_imported;
+                return m_symbol_cache.emplace(fn, std::move(e_new)).first->second;
+            }
         }
 
         {
@@ -2403,9 +2429,12 @@ private:
             e_new.m_is_imported = is_imported;
             return m_symbol_cache.emplace(fn, std::move(e_new)).first->second;
         }
-
+        // Kept for the process's later lookups, which find it for no heartbeats, so resolving it costs none either
+        // (see `load`); `get_decl` is charged on both paths.
+        uint64_t heartbeats = get_num_heartbeats();
         native_symbol_cache_entry native;
-        if (must_native || module_may_be_native(fn)) {
+        if (!m_prefer_native || decl_tag(d) == decl_kind::Extern || module_may_be_native(fn) ||
+                has_init_attribute(m_env, fn)) {
             string_ref stem = get_symbol_stem(m_env, fn);
             string_ref boxed_mangled = mk_mangled_boxed_name(stem);
             string_ref unboxed_mangled = stem;
@@ -2438,7 +2467,8 @@ private:
                 }
             }
         }
-        g_native_symbol_cache->insert({ fn, native });
+        if (optional<name> key = owned_symbol_key(fn)) g_native_symbol_cache->insert({ *key, native });
+        set_heartbeats(heartbeats);
         symbol_cache_entry e_new;
         e_new.m_decl = std::move(d);
         e_new.m_native = native;
@@ -2502,6 +2532,7 @@ private:
         // initializer, suggesting some incorrect `meta` phase setup. Let's make sure we give a
         // better signal than a segfault in that case.
         lean_always_assert(fn_body_tag(decl_fun_body(e.m_decl)) != fn_body_kind::Unreachable);
+        uint64_t heartbeats = get_num_heartbeats();
         value r;
         if (use_vm()) {
             if (compiled_fn * cf = get_compiled_for_entry(const_cast<symbol_cache_entry &>(e))) {
@@ -2517,6 +2548,11 @@ private:
         if (!type_is_scalar(t) && e.m_is_imported && is_plain_value(r.m_obj)) {
             inc(r.m_obj);
             imported_cache().m_values->insert({ fn, r.m_obj });
+            /* The thread's later instances find the value for no heartbeats, so making it costs none
+               either: `maxHeartbeats` limits what a command allocates, and a command's count must not depend
+               on which commands the thread ran before (as `Environment.realizeValue` keeps it from
+               depending on which thread realized a value first). */
+            set_heartbeats(heartbeats);
         }
         return r;
     }

@@ -26,8 +26,13 @@ def checkUniverses : MetaM Unit := do
   expectFlags "a successor" (mkConst ``id [Level.one]) #[false, false]
   let u ← mkFreshLevelMVar
   expectFlags "an unassigned metavariable" (mkConst ``id [u]) #[false, false]
+  let z ← mkFreshLevelMVar
+  assignLevelMVar z.mvarId! Level.zero
+  expectFlags "a metavariable assigned zero" (mkConst ``id [z]) #[false, true]
+  -- A function already in the run's cache is answered from it, as Lean answers it, even after its
+  -- universe metavariable is assigned (B198).
   assignLevelMVar u.mvarId! Level.zero
-  expectFlags "a metavariable assigned zero" (mkConst ``id [u]) #[false, true]
+  expectFlags "a metavariable assigned zero after its first query" (mkConst ``id [u]) #[false, false]
   let v ← mkFreshLevelMVar
   expectFlags "another unassigned metavariable" (mkConst ``id [v]) #[false, false]
 
@@ -36,7 +41,7 @@ def checkUniverses : MetaM Unit := do
 #eval show CoreM Unit from do
   let scope ← registerSharedSynthInstanceScope (← getEnv)
   runShared scope checkUniverses
-  -- Metavariables and parameters of any names share one entry per pattern.
+  -- Metavariables of any names share one entry per pattern; parameters take Lean's path and add none.
   let entries ← funInfoEntries scope
   runShared scope do
     discard <| getFunInfo (mkConst ``id [mkLevelParam `w])

@@ -1,8 +1,7 @@
 diff --git a/src/library/module.cpp b/src/library/module.cpp
-index be31567..248e4e8 100644
 --- a/src/library/module.cpp
 +++ b/src/library/module.cpp
-@@ -5,9 +5,13 @@ Released under Apache 2.0 license as described in the file LICENSE.
+@@ -5,9 +5,13 @@
  Authors: Leonardo de Moura, Gabriel Ebner, Sebastian Ullrich
  
  .olean serialization and deserialization.
@@ -16,7 +15,16 @@ index be31567..248e4e8 100644
  #include <utility>
  #include <string>
  #include <sstream>
-@@ -64,7 +68,8 @@ namespace {
+@@ -16,6 +20,8 @@
+ #include <sys/stat.h>
+ #include <cerrno>
+ #include <cstring>
++#include <climits>
++#include <cstdlib>
+ #include "runtime/thread.h"
+ #include "runtime/interrupt.h"
+ #include "runtime/sstream.h"
+@@ -64,7 +70,8 @@
  ssize_t readn(int fd, void * buf, size_t n) {
      size_t bytes_read_total = 0;
      while (bytes_read_total < n) {
@@ -26,7 +34,7 @@ index be31567..248e4e8 100644
          if (bytes_read < 0) {
              if (errno == EINTR) continue;
              return -1;
-@@ -72,10 +77,63 @@ ssize_t readn(int fd, void * buf, size_t n) {
+@@ -72,12 +79,65 @@
          if (bytes_read == 0) {
              break;
          }
@@ -53,8 +61,8 @@ index be31567..248e4e8 100644
 +        n -= static_cast<size_t>(w);
 +    }
 +    return true;
-+}
-+
+ }
+ 
 +/** Read exactly `n` bytes from `fd` at `off` into `buf` without modifying the file offset. */
 +bool pread_all(int fd, void * buf, size_t n, off_t off) {
 +    char * p = static_cast<char *>(buf);
@@ -89,10 +97,12 @@ index be31567..248e4e8 100644
 +    }
 +}
 +#endif
- }
- 
++}
++
  /** Trivial RAII wrapper for file descriptors so we don't have to worry about `close` management. */
-@@ -208,6 +266,7 @@ static std::vector<region_view> extract_dep_regions(b_obj_arg odep_regions) {
+ class file_descriptor {
+ private:
+@@ -208,6 +268,7 @@
  
  // --- Lib table helpers for closure fn ptr relocation ---
  
@@ -100,7 +110,7 @@ index be31567..248e4e8 100644
  static void write_lib_table(std::ostream & out, std::vector<lib_info> const & libs) {
      uint32_t n = libs.size();
      out.write(reinterpret_cast<char const *>(&n), sizeof(n));
-@@ -218,6 +277,7 @@ static void write_lib_table(std::ostream & out, std::vector<lib_info> const & li
+@@ -218,6 +279,7 @@
          out.write(lib.id.data(), len);
      }
  }
@@ -108,9 +118,11 @@ index be31567..248e4e8 100644
  
  static size_t lib_table_size(std::vector<lib_info> const & libs) {
      size_t sz = sizeof(uint32_t); // num_libs
-@@ -228,36 +288,60 @@ static size_t lib_table_size(std::vector<lib_info> const & libs) {
+@@ -226,38 +288,62 @@
+     }
+     return sz;
  }
- 
++
  
 +// The `n` bytes at `p`, which is then past them. A file that was cut short, by a copy that did not
 +// finish, still has its header, and what that says the file holds ends after the file does at `end`.
@@ -121,7 +133,7 @@ index be31567..248e4e8 100644
 +    p += n;
 +    return taken;
 +}
-+
+ 
  // Parse the closure fn-pointer relocation table from `p` (pointing at `num_libs` in the loaded
  // file) into sorted `(saved_base, delta)` pairs. `memcpy` keeps the loads alignment-safe.
 -static std::vector<std::pair<size_t, ptrdiff_t>> read_lib_table_from_buffer(char const * p) {
@@ -184,7 +196,7 @@ index be31567..248e4e8 100644
          ptrdiff_t delta = static_cast<ptrdiff_t>(new_base) - static_cast<ptrdiff_t>(old_base);
          relocs.push_back({old_base, delta});
      }
-@@ -265,9 +349,27 @@ static std::vector<std::pair<size_t, ptrdiff_t>> read_lib_table_from_buffer(char
+@@ -265,9 +351,27 @@
      return relocs;
  }
  
@@ -215,7 +227,7 @@ index be31567..248e4e8 100644
      // `mmap` addresses must be page-aligned. The default (non-huge) page size on x86-64 is 4KB;
      // `MapViewOfFileEx` addresses must be aligned to the "memory allocation granularity" (64KB).
      const size_t ALIGN = 1LL<<16;
-@@ -287,10 +389,12 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
+@@ -287,10 +391,12 @@
          // 64-bit output.
          size_t base_addr = name(mod, true).hash();
          // x86-64 user space is currently limited to the lower 47 bits
@@ -232,7 +244,7 @@ index be31567..248e4e8 100644
          base_addr = base_addr & ~(ALIGN - 1);
          std::vector<region_view> dep_regions = extract_dep_regions(odep_regions);
          cs_obj = object_ref(mk_compactor(reinterpret_cast<void *>(base_addr),
-@@ -311,6 +415,7 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
+@@ -311,6 +417,7 @@
      std::string olean_tmp_fn = std::string(olean_fn) + ".tmp." + std::to_string(pid);
  
      try {
@@ -240,7 +252,7 @@ index be31567..248e4e8 100644
          std::ofstream out(olean_tmp_fn, std::ios_base::binary);
  
          if (!allow_closures) {
-@@ -320,9 +425,6 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
+@@ -320,9 +427,6 @@
                  compactor.alloc(ALIGN - (compactor.size() % ALIGN));
              }
              size_t file_offset = compactor.size();
@@ -250,7 +262,7 @@ index be31567..248e4e8 100644
              compactor.alloc(sizeof(olean_header));
              olean_header header = {};
              header.version = 2;
-@@ -331,19 +433,10 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
+@@ -331,19 +435,10 @@
              strncpy(header.githash, LEAN_GITHASH, sizeof(header.githash));
              out.write(reinterpret_cast<char *>(&header), sizeof(header));
  
@@ -271,7 +283,7 @@ index be31567..248e4e8 100644
              if (compactor.size() % ALIGN != 0) {
                  compactor.alloc(ALIGN - (compactor.size() % ALIGN));
              }
-@@ -357,32 +450,24 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
+@@ -357,32 +452,24 @@
              strncpy(header.githash, LEAN_GITHASH, sizeof(header.githash));
              out.write(reinterpret_cast<char *>(&header), sizeof(header));
  
@@ -306,7 +318,7 @@ index be31567..248e4e8 100644
              uint32_t num_closure_offsets = static_cast<uint32_t>(file_offsets.size());
              compactor.alloc(sizeof(num_closure_offsets));
              out.write(reinterpret_cast<char const *>(&num_closure_offsets), sizeof(num_closure_offsets));
-@@ -392,15 +477,118 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
+@@ -392,15 +479,118 @@
                            file_offsets.size() * sizeof(uint64_t));
              }
  
@@ -331,17 +343,18 @@ index be31567..248e4e8 100644
 +            header.base_addr = reinterpret_cast<size_t>(compactor.base_addr()) + file_offset;
 +            strncpy(header.lean_version, get_short_version_string().c_str(), sizeof(header.lean_version));
 +            strncpy(header.githash, LEAN_GITHASH, sizeof(header.githash));
-+
-+            compactor(odata, ofirst);
-+            size_t data_offset = file_offset + sizeof(olean_header);
-+            size_t data_size = compactor.size() - data_offset;
  
 -            if (out.fail()) {
 -                throw exception((sstream() << "failed to create file '" << olean_fn << "'").str());
++            compactor(odata, ofirst);
++            size_t data_offset = file_offset + sizeof(olean_header);
++            size_t data_size = compactor.size() - data_offset;
++
 +            int raw_fd = open(olean_tmp_fn.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
 +            if (raw_fd < 0) {
 +                throw exception((sstream() << "failed to create file: " << strerror(errno)).str());
-+            }
+             }
+-            out.close();
 +            bool ok = write_all(raw_fd, &header, sizeof(header))
 +                   && write_all(raw_fd, static_cast<char const *>(compactor.data()) + data_offset, data_size);
 +            int write_err = ok ? 0 : errno;
@@ -422,14 +435,13 @@ index be31567..248e4e8 100644
 +            }
 +            if (!ok) {
 +                throw exception((sstream() << "failed to write file: " << strerror(write_err)).str());
-             }
--            out.close();
++            }
          }
 +#endif
      } catch (exception & ex) {
          std::remove(olean_tmp_fn.c_str());
          return io_result_mk_error((sstream() << "failed to write '" << olean_fn << "': " << ex.what()).str());
-@@ -430,6 +618,18 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
+@@ -430,6 +620,18 @@
      return io_result_mk_ok(cs_obj.steal());
  }
  
@@ -448,12 +460,14 @@ index be31567..248e4e8 100644
  static object * mk_compacted_region(b_obj_arg ofname, object * root,
                                      char * buffer, size_t base_addr, size_t full_sz, bool is_mmap) {
      object * r = lean_alloc_ctor(0, 2, sizeof(size_t) * 3 + 1);
-@@ -451,14 +651,113 @@ static object * mk_compacted_region(b_obj_arg ofname, object * root,
+@@ -451,14 +653,143 @@
  // root to be interpreted as — the C side does no type checking and the caller is responsible for
  // using a type compatible with what was saved (see `CompactedRegion.read`).
  // Supports both `v2` and `v3` formats.
 -extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_obj_arg odep_regions, object *) {
 -    std::string olean_fn(lean_string_cstr(ofname));
+-    try {
+-        std::vector<region_view> dep_regions = extract_dep_regions(odep_regions);
 +#if defined(LEAN_MMAP) && !defined(LEAN_WINDOWS)
 +/* Reads `size` bytes at offset 0 of `fd` into `buffer` across hardware threads using 2 MB-aligned
 +   chunks so adjacent threads never split a 2 MB transparent huge page folio. */
@@ -490,6 +504,36 @@ index be31567..248e4e8 100644
 +}
 +#endif
 +
++#ifndef LEAN_WINDOWS
++/* An import maps each part of every module it reads (`.olean`, and for a module of the module system or a file importing
++   with IR its `.olean.server`, `.olean.private`, `.ir.sig` and `.ir`) and takes the pages by faults, one at a time on the
++   importing thread. Files that are not in the page cache (after a reboot, a build or a copy) then cost an import several
++   times its warm time: `import Mathlib` took 34-42 s cold against 2 s warm, 12 s with every part read ahead (S108d). So
++   each part is advised to the kernel as a whole when it is opened, to be read asynchronously: the reads of all the parts
++   an import opens overlap. The advice changes nothing that is read; `LEAN_OLEAN_READAHEAD=0` turns it off. */
++static bool readahead_enabled() {
++    static bool const enabled = [] {
++        char const * v = getenv("LEAN_OLEAN_READAHEAD");
++        return v == nullptr || (strcmp(v, "0") != 0 && strcmp(v, "false") != 0);
++    }();
++    return enabled;
++}
++
++static void advise_readahead(int fd, size_t size) {
++    if (size == 0 || !readahead_enabled()) return;
++#if defined(F_RDADVISE)
++    struct radvisory ra;
++    ra.ra_offset = 0;
++    ra.ra_count = static_cast<int>(std::min<size_t>(size, static_cast<size_t>(INT_MAX)));
++    (void)fcntl(fd, F_RDADVISE, &ra);
++#elif defined(POSIX_FADV_WILLNEED)
++    (void)posix_fadvise(fd, 0, static_cast<off_t>(size), POSIX_FADV_WILLNEED);
++#else
++    (void)fd;
++#endif
++}
++#endif
++
 +namespace {
 +struct loaded_region {
 +    char *   buffer    = nullptr;
@@ -502,7 +546,8 @@ index be31567..248e4e8 100644
 +static void release_region_buffer(char * buffer, size_t full_sz, bool is_mmap) {
 +    if (!buffer) return;
 +    if (is_mmap) {
-+#ifdef LEAN_WINDOWS
+ #ifdef LEAN_WINDOWS
+-        HANDLE h_file = CreateFile(olean_fn.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
 +        lean_always_assert(UnmapViewOfFile(buffer));
 +#else
 +        lean_always_assert(munmap(buffer, full_sz) == 0);
@@ -551,10 +596,8 @@ index be31567..248e4e8 100644
 +                                 loaded_region & out, bool & out_missing) {
 +    out_missing = false;
 +    char const * olean_fn = lean_string_cstr(ofname);
-     try {
--        std::vector<region_view> dep_regions = extract_dep_regions(odep_regions);
- #ifdef LEAN_WINDOWS
--        HANDLE h_file = CreateFile(olean_fn.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
++    try {
++#ifdef LEAN_WINDOWS
 +        HANDLE h_file = CreateFile(olean_fn, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
          if (h_file == INVALID_HANDLE_VALUE) {
 -            return io_result_mk_error((sstream() << "failed to open file '" << olean_fn << "': " << GetLastError()).str());
@@ -567,7 +610,7 @@ index be31567..248e4e8 100644
          }
          int raw_fd = _open_osfhandle((intptr_t)h_file, _O_RDONLY);
          if (raw_fd == -1) {
-@@ -467,8 +766,17 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
+@@ -467,8 +798,17 @@
          }
          file_descriptor fd(raw_fd);
  #else
@@ -586,16 +629,20 @@ index be31567..248e4e8 100644
              return io_result_mk_error((sstream() << "failed to open file '" << olean_fn << "': " << strerror(errno)).str());
          }
  #endif
-@@ -477,7 +785,7 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
+@@ -477,7 +817,11 @@
          if (fstat(fd.get(), &st) == -1) {
              return io_result_mk_error((sstream() << "failed to stat file '" << olean_fn << "': " << strerror(errno)).str());
          }
 -        size_t size = st.st_size;
 +        size_t size = static_cast<size_t>(st.st_size);
++#ifndef LEAN_WINDOWS
++        // `in_memory` reads the whole file below anyway, in parallel.
++        if (!in_memory) advise_readahead(fd.get(), size);
++#endif
  
          olean_header default_header = {};
          olean_header header;
-@@ -485,7 +793,7 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
+@@ -485,7 +829,7 @@
          if (read_size < 0) {
              return io_result_mk_error((sstream() << "failed to read file '" << olean_fn << "': " << strerror(errno)).str());
          }
@@ -604,7 +651,7 @@ index be31567..248e4e8 100644
              || memcmp(header.marker, default_header.marker, sizeof(header.marker)) != 0) {
              return io_result_mk_error((sstream() << "failed to read file '" << olean_fn << "', invalid header").str());
          }
-@@ -500,6 +808,7 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
+@@ -500,6 +844,7 @@
  
          char * buffer = nullptr;
          bool is_mmap = false;
@@ -612,7 +659,7 @@ index be31567..248e4e8 100644
  
          // Map file COW-writable. The fallback walk in `region_reader::read()` writes
          // fixed pointers back into the region's memory when any dep region didn't land at its
-@@ -508,6 +817,7 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
+@@ -508,6 +853,7 @@
          // `MAP_PRIVATE` regardless of protection, so `PROT_WRITE` is free when no fixup happens.
  #ifdef LEAN_MMAP
  #ifdef LEAN_WINDOWS
@@ -620,7 +667,7 @@ index be31567..248e4e8 100644
          HANDLE h_map = CreateFileMapping(h_file, NULL, PAGE_WRITECOPY, 0, 0, NULL);
          if (h_map != NULL) {
              // `FILE_MAP_COPY` already implies read+copy-on-write; OR'ing with `FILE_MAP_READ`
-@@ -532,48 +842,63 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
+@@ -532,48 +878,63 @@
              | MAP_FIXED_NOREPLACE
  #endif
              ;
@@ -658,8 +705,10 @@ index be31567..248e4e8 100644
 +            }
          }
  #endif
--#endif
--
++#else
++        (void)in_memory;
+ #endif
+ 
 -        // A `--incr-load` snapshot bakes the whole environment into the region, including mutable
 -        // `IO.Ref`s (e.g. each `RealizationContext.realizeMapRef`). Realizing on top of a loaded
 -        // snapshot stores freshly heap-allocated objects through such a ref; their only root is the
@@ -671,10 +720,8 @@ index be31567..248e4e8 100644
 -        if (is_mmap)
 -            __lsan_register_root_region(buffer, size);
 -#endif
-+#else
-+        (void)in_memory;
- #endif
- 
+-#endif
+-
          if (!buffer) {
              buffer = static_cast<char *>(malloc(size));
 +            if (!buffer) lean_internal_panic_out_of_memory();
@@ -714,7 +761,7 @@ index be31567..248e4e8 100644
          }
  
          // v3 format, default data otherwise
-@@ -582,24 +907,20 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
+@@ -582,45 +943,153 @@
          size_t data_section_off = sizeof(olean_header);
          size_t data_section_sz = size - sizeof(olean_header);
          if (header.version == 3) {
@@ -740,17 +787,18 @@ index be31567..248e4e8 100644
 -            }
 +            take(p, buffer + size, data_size);
 +            read_v3_trailer(p, buffer + size, closure_offsets, lib_relocs);
-+        }
-+
+         }
+ 
 +        std::vector<region_view> dep_regions;
 +        if (deps_views) {
 +            dep_regions.assign(deps_views, deps_views + deps_count);
 +        } else {
 +            dep_regions = extract_dep_regions(odep_regions);
-         }
- 
++        }
++
          region_reader reader(
-@@ -608,18 +929,127 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
+             data_section_sz, buffer + data_section_off,
+             base_addr + data_section_off,
              std::move(dep_regions),
              std::move(lib_relocs), std::move(closure_offsets));
          object * mod = reader.read();
@@ -882,10 +930,14 @@ index be31567..248e4e8 100644
 +#endif
 +}
 +
++void drop_region_memos();   // used_constants.cpp
++
  extern "C" LEAN_EXPORT obj_res lean_compacted_region_free(obj_arg region, object *) {
++    drop_region_memos();
      char * buffer = region_buffer(region);
      size_t full_sz = region_size(region);
-@@ -630,6 +1060,7 @@ extern "C" LEAN_EXPORT obj_res lean_compacted_region_free(obj_arg region, object
+     bool is_mmap = lean_ctor_get_uint8(region, sizeof(void*) * 5) != 0;
+@@ -630,6 +1099,7 @@
      // refcount-free buffer object, so it needs no decrement.
      lean_ctor_set(region, 1, lean_box(0));
      lean_dec_ref(region);
@@ -893,10 +945,12 @@ index be31567..248e4e8 100644
      if (is_mmap) {
  #if defined(__has_feature)
  #if __has_feature(address_sanitizer)
-@@ -647,4 +1078,348 @@ extern "C" LEAN_EXPORT obj_res lean_compacted_region_free(obj_arg region, object
+@@ -645,6 +1115,358 @@
+         free_sized(buffer, full_sz);
+     }
      return lean_io_result_mk_ok(lean_box(0));
- }
- 
++}
++
 +#if !defined(LEAN_WINDOWS)
 +namespace {
 +/* One region file of a snapshot image: a dependency `.olean` part or the snapshot itself. */
@@ -992,8 +1046,8 @@ index be31567..248e4e8 100644
 +    }
 +    ~arena_guard() { reset(); }
 +};
-+}
-+
+ }
+ 
 +/* Implements `Lean.Elab.packSnapshotImage`: rebases every region file of `ogroups` (each inner
 +   array a dependency chain, in load order) and then the snapshot `osnapshot`, which depends on all
 +   of them, into one v3 region file at `oimage`. The image maps with a single `mmap` and, at its
@@ -1090,6 +1144,7 @@ index be31567..248e4e8 100644
 +        size_t image_fn_len = strlen(image_fn);
 +        char * arena = reserve_image_arena(
 +            hash_str(image_fn_len, reinterpret_cast<unsigned char const *>(image_fn), 11), map_size);
++        // Unmapped on every way out, a failure to read a part or to write the image included (B644).
 +        arena_guard arena_cleanup{arena, map_size};
 +        char * data = arena + header_size;
 +
@@ -1209,6 +1264,8 @@ index be31567..248e4e8 100644
 +            if (n) append_bytes(trailer, closure_offsets.data(), closure_offsets.size() * sizeof(uint64_t));
 +            append_lib_table(trailer, used);
 +
++            // The reason goes into the message (B644): a full disk, a missing or read-only directory and a file size
++            // limit otherwise all read "failed to write the image file".
 +            int raw_fd = open(tmp_fn.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
 +            if (raw_fd < 0) {
 +                throw exception((sstream() << "failed to create the image file: " << strerror(errno)).str());
@@ -1223,17 +1280,22 @@ index be31567..248e4e8 100644
 +            }
 +            if (!ok) {
 +                std::remove(tmp_fn.c_str());
-+                throw exception((sstream() << "failed to write the image file: " << strerror(write_err)).str());
++                if (write_err != 0)
++                    throw exception((sstream() << "failed to write the image file: " << strerror(write_err)).str());
++                throw exception("failed to write the image file");
 +            }
 +        }
 +        arena_cleanup.reset();
-+        if (std::rename(tmp_fn.c_str(), image_fn) != 0)
-+            throw exception((sstream() << "failed to rename '" << tmp_fn << "': " << strerror(errno)).str());
++        if (std::rename(tmp_fn.c_str(), image_fn) != 0) {
++            int err = errno;
++            std::remove(tmp_fn.c_str());
++            throw exception((sstream() << "failed to rename '" << tmp_fn << "': " << strerror(err)).str());
++        }
 +        return io_result_mk_ok(box(0));
 +    } catch (exception & ex) {
 +        return io_result_mk_error((sstream() << "failed to pack '" << image_fn << "': " << ex.what()).str());
 +    }
-+}
+ }
 +#else
 +extern "C" LEAN_EXPORT object * lean_pack_snapshot_image(b_obj_arg oimage, b_obj_arg, b_obj_arg, object *) {
 +    return io_result_mk_error((sstream() << "failed to pack '" << lean_string_cstr(oimage)
@@ -1241,4 +1303,4 @@ index be31567..248e4e8 100644
 +}
 +#endif
 +
- }
++}

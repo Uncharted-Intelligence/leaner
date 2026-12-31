@@ -1,5 +1,4 @@
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 3e6ae3d..f929c21 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -1,3 +1,4 @@
@@ -7,11 +6,10 @@ index 3e6ae3d..f929c21 100644
  cmake_minimum_required(VERSION 3.21)
  if(NOT CMAKE_GENERATOR MATCHES "Unix Makefiles")
    message(FATAL_ERROR "The only supported CMake generator at the moment is 'Unix Makefiles'")
-@@ -59,6 +60,18 @@ set(
-   CACHE STRING
+@@ -60,6 +61,18 @@
    "Additional flags used by the C++ compiler. Unlike `CMAKE_CXX_FLAGS`, these will not be used to build e.g. cadical."
  )
-+set(
+ set(
 +  LEANER_HOT_LTO_FLAGS
 +  ""
 +  CACHE STRING
@@ -23,10 +21,11 @@ index 3e6ae3d..f929c21 100644
 +  CACHE PATH
 +  "Optional ThinLTO cache directory for linking stage1 shared libraries (never embedded into installed leanc)."
 +)
- set(
++set(
    LEAN_TEST_VARS
    "LEAN_CC=${CMAKE_C_COMPILER}"
-@@ -235,6 +248,8 @@ set(
+   CACHE STRING
+@@ -235,6 +248,8 @@
    CMAKE_CXX_FLAGS
    "${CMAKE_CXX_FLAGS} ${LEAN_EXTRA_CXX_FLAGS} -DLEAN_BUILD_TYPE=\"${CMAKE_BUILD_TYPE}\" -DLEAN_EXPORTING"
  )
@@ -35,7 +34,7 @@ index 3e6ae3d..f929c21 100644
  set(CMAKE_CXX_FLAGS_DEBUG "-DLEAN_DEBUG")
  set(CMAKE_CXX_FLAGS_MINSIZEREL "-DNDEBUG")
  set(CMAKE_CXX_FLAGS_RELEASE "-DNDEBUG")
-@@ -257,6 +272,10 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU")
+@@ -257,6 +272,10 @@
    if(NOT (GCC_VERSION VERSION_GREATER 4.9 OR GCC_VERSION VERSION_EQUAL 4.9))
      message(FATAL_ERROR "${PROJECT_NAME} requires g++ 4.9 or greater.")
    endif()
@@ -46,7 +45,7 @@ index 3e6ae3d..f929c21 100644
  elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
    string(APPEND CMAKE_CXX_FLAGS " -D__CLANG__")
  elseif(MSVC)
-@@ -275,6 +294,11 @@ else()
+@@ -275,6 +294,11 @@
    message(FATAL_ERROR "Unsupported compiler: ${CMAKE_CXX_COMPILER_ID}")
  endif()
  
@@ -58,15 +57,19 @@ index 3e6ae3d..f929c21 100644
  if(NOT MSVC)
    set(CMAKE_CXX_FLAGS "-Wall -Wextra -std=c++20 ${CMAKE_CXX_FLAGS}")
    set(CMAKE_CXX_FLAGS_DEBUG "-g3 ${CMAKE_CXX_FLAGS_DEBUG}")
-@@ -599,6 +623,7 @@ if(CMAKE_SYSTEM_NAME MATCHES "Linux")
+@@ -598,6 +622,11 @@
+     string(APPEND LEANC_SHARED_LINKER_FLAGS " -Wl,-Bsymbolic")
      string(APPEND TOOLCHAIN_SHARED_LINKER_FLAGS " -Wl,-Bsymbolic")
    endif()
-   string(APPEND CMAKE_CXX_FLAGS " -fPIC -ftls-model=initial-exec")
++  # The runtime's C (`runtime/turbo.c`) goes into `leanshared` with the C++, so it is compiled the same way. Built
++  # as the compiler's default position-independent executable code instead, it is still linked, but with
++  # `LEANER_LTO=thin` ThinLTO imports its functions into the C++ runtime's modules together with its PIE flag, and
++  # their initial-exec thread-locals become local-exec, which a shared library cannot hold.
 +  string(APPEND CMAKE_C_FLAGS " -fPIC -ftls-model=initial-exec")
+   string(APPEND CMAKE_CXX_FLAGS " -fPIC -ftls-model=initial-exec")
    string(APPEND LEANC_EXTRA_CC_FLAGS " -fPIC")
    string(APPEND TOOLCHAIN_SHARED_LINKER_FLAGS " -Wl,-rpath=\\$$ORIGIN/..:\\$$ORIGIN")
-   string(APPEND INIT_SHARED_LINKER_FLAGS " -Wl,-soname=libInit_shared.so")
-@@ -612,6 +637,7 @@ if(CMAKE_SYSTEM_NAME MATCHES "Linux")
+@@ -612,6 +641,7 @@
    string(APPEND CMAKE_EXE_LINKER_FLAGS " -Wl,-rpath=$ORIGIN/../lib:$ORIGIN/../lib/lean")
  elseif(CMAKE_SYSTEM_NAME MATCHES "Darwin")
    string(APPEND CMAKE_CXX_FLAGS " -ftls-model=initial-exec")
@@ -74,14 +77,14 @@ index 3e6ae3d..f929c21 100644
    string(APPEND INIT_SHARED_LINKER_FLAGS " -install_name @rpath/libInit_shared.dylib")
    string(APPEND LEANSHARED_1_LINKER_FLAGS " -install_name @rpath/libleanshared_1.dylib")
    string(APPEND LEANSHARED_2_LINKER_FLAGS " -install_name @rpath/libleanshared_2.dylib")
-@@ -641,9 +667,27 @@ if(NOT CMAKE_SYSTEM_NAME MATCHES "Windows" AND NOT CMAKE_SYSTEM_NAME MATCHES "Em
+@@ -641,7 +671,25 @@
    string(APPEND CMAKE_EXE_LINKER_FLAGS " -rdynamic")
    # hide all other symbols
    string(APPEND CMAKE_CXX_FLAGS " -fvisibility=hidden -fvisibility-inlines-hidden")
 +  string(APPEND CMAKE_C_FLAGS " -fvisibility=hidden")
    string(APPEND LEANC_EXTRA_CC_FLAGS " -fvisibility=hidden")
- endif()
- 
++endif()
++
 +# Enable incremental ThinLTO caching on stage1 shared-library links only (never embedded into installed leanc).
 +if(STAGE GREATER 0 AND NOT "${LEANER_LTO_CACHE_DIR}" STREQUAL "OFF")
 +  if(LEAN_EXTRA_CXX_FLAGS MATCHES "-flto=thin" OR LEANER_HOT_LTO_FLAGS MATCHES "-flto=thin" OR LEANC_OPTS MATCHES "-flto=thin")
@@ -97,12 +100,10 @@ index 3e6ae3d..f929c21 100644
 +      string(APPEND LEANSHARED_LINKER_FLAGS " -Wl,--thinlto-cache-dir=${_leaner_lto_cache}")
 +    endif()
 +  endif()
-+endif()
-+
+ endif()
+ 
  # On Windows, add bcrypt for random number generation
- if(CMAKE_SYSTEM_NAME MATCHES "Windows")
-   string(APPEND LEAN_EXTRA_LINKER_FLAGS " -lbcrypt")
-@@ -1035,7 +1079,109 @@ if(NOT CMAKE_SYSTEM_NAME MATCHES "Emscripten")
+@@ -1035,7 +1083,116 @@
  endif()
  
  # use Bash version for building, use Lean version in bin/ for tests & distribution
@@ -158,7 +159,7 @@ index 3e6ae3d..f929c21 100644
 +endif()
 +if(STAGE GREATER 0 AND NOT "${LEANER_HOT_LTO_FLAGS}" STREQUAL "")
 +  configure_file("${LEAN_SOURCE_DIR}/bin/leanc.in" "${CMAKE_BINARY_DIR}/leanc-base.sh" @ONLY)
-+  file(WRITE "${CMAKE_BINARY_DIR}/leanc.sh"
++  set(_leaner_leanc_wrapper
 +"#!/usr/bin/env bash
 +# Selective ThinLTO/PGO wrapper used only for building Lean stage1 itself (never installed).
 +root=\$(dirname \"\$0\")
@@ -202,18 +203,25 @@ index 3e6ae3d..f929c21 100644
 +exec \"\$root/leanc-base.sh\" \"\$@\"
 +"
 +  )
-+  file(CHMOD "${CMAKE_BINARY_DIR}/leanc.sh" PERMISSIONS
-+    OWNER_READ OWNER_WRITE OWNER_EXECUTE
-+    GROUP_READ GROUP_EXECUTE
-+    WORLD_READ WORLD_EXECUTE
-+  )
++  set(_leaner_leanc_prev "")
++  if(EXISTS "${CMAKE_BINARY_DIR}/leanc.sh")
++    file(READ "${CMAKE_BINARY_DIR}/leanc.sh" _leaner_leanc_prev)
++  endif()
++  if(NOT "${_leaner_leanc_prev}" STREQUAL "${_leaner_leanc_wrapper}")
++    file(WRITE "${CMAKE_BINARY_DIR}/leanc.sh" "${_leaner_leanc_wrapper}")
++    file(CHMOD "${CMAKE_BINARY_DIR}/leanc.sh" PERMISSIONS
++      OWNER_READ OWNER_WRITE OWNER_EXECUTE
++      GROUP_READ GROUP_EXECUTE
++      WORLD_READ WORLD_EXECUTE
++    )
++  endif()
 +else()
 +  configure_file("${LEAN_SOURCE_DIR}/bin/leanc.in" "${CMAKE_BINARY_DIR}/leanc.sh" @ONLY)
 +endif()
  if(STAGE GREATER 0 AND NOT CMAKE_SYSTEM_NAME MATCHES "Emscripten")
    configure_file("${LEAN_SOURCE_DIR}/Leanc.lean" "${CMAKE_BINARY_DIR}/leanc/Leanc.lean" @ONLY)
    add_custom_target(
-@@ -1048,7 +1194,36 @@ if(STAGE GREATER 0 AND NOT CMAKE_SYSTEM_NAME MATCHES "Emscripten")
+@@ -1048,7 +1205,66 @@
    )
  endif()
  
@@ -226,11 +234,12 @@ index 3e6ae3d..f929c21 100644
 +  foreach(helper broker.py)
 +    configure_file("${resident_source}/${helper}" "${resident_dest}/${helper}" COPYONLY)
 +  endforeach()
++  # Linked like Lean's own executables, with `LEANC_OPTS`: a profiling or LTO build's flags reach this link too.
 +  add_custom_command(
 +    OUTPUT "${resident_dest}/worker" "${resident_dest}/client"
 +    COMMAND "${Python3_EXECUTABLE}" "${resident_source}/build-worker.py"
 +            --in-tree --stage "${CMAKE_BINARY_DIR}" --output "${resident_dest}/worker"
-+            "--linker-flags=${LEAN_EXTRA_LINKER_FLAGS}"
++            "--linker-flags=${LEAN_EXTRA_LINKER_FLAGS} ${LEANC_OPTS}"
 +    DEPENDS "${resident_source}/build-worker.py" "${resident_source}/Worker.lean" "${resident_source}/io.c"
 +            "${resident_source}/client.c"
 +            "${CMAKE_BINARY_DIR}/lib/lean/libLean.a" "${CMAKE_BINARY_DIR}/bin/lean"
@@ -243,6 +252,35 @@ index 3e6ae3d..f929c21 100644
 +  add_dependencies(lake-resident-worker lean leanc)
 +  add_dependencies(lake lake-resident-worker)
 +  install(DIRECTORY "${resident_dest}/" DESTINATION libexec/leaner/lake USE_SOURCE_PERMISSIONS)
++endif()
++
++# The objects of Lean's generated C are made by rules that see the C file and `lean.h` only, not how it is compiled:
++# `LEANC_OPTS`, where a profile-guided optimization profile's flags go, and `leanc.sh`. When either changes, every
++# generated C file is marked as changed, so that each object is compiled again with the new configuration instead of
++# those of unchanged modules keeping their old flags or profile. Runs once the directory is configured, after
++# `stdlib.make` is written. Stage 0 compiles the C of compiler/stage0, which is left alone.
++function(leaner_mark_generated_c)
++  set(stamp "${CMAKE_BINARY_DIR}/lib/temp/.leanc-config")
++  file(SHA256 "${CMAKE_BINARY_DIR}/stdlib.make" config)
++  if(EXISTS "${CMAKE_BINARY_DIR}/leanc.sh")
++    file(SHA256 "${CMAKE_BINARY_DIR}/leanc.sh" leanc_hash)
++    string(APPEND config " ${leanc_hash}")
++  endif()
++  set(old "")
++  if(EXISTS "${stamp}")
++    file(READ "${stamp}" old)
++  endif()
++  if(NOT old STREQUAL config)
++    file(GLOB_RECURSE generated "${CMAKE_BINARY_DIR}/lib/temp/*.c")
++    if(generated)
++      file(TOUCH ${generated})
++    endif()
++    file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/lib/temp")
++    file(WRITE "${stamp}" "${config}")
++  endif()
++endfunction()
++if(STAGE GREATER 0)
++  cmake_language(DEFER CALL leaner_mark_generated_c)
 +endif()
 +
  file(COPY ${LEAN_SOURCE_DIR}/bin/leanmake DESTINATION ${CMAKE_BINARY_DIR}/bin)

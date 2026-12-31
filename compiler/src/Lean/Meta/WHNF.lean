@@ -100,7 +100,7 @@ private def computeConstKindFlags (env : Environment) (name : Name) : UInt8 :=
       | .recInfo _    => 0x04
       | .quotInfo _   => 0x04
       | _             => 0
-    let f := if (f &&& 0x04) == 0 && isAuxRecursor env name then f ||| 0x04 else f
+    let f := if (f &&& 0x40) != 0 && isAuxRecursor env name then f ||| 0x04 else f
     let f := if env.isProjectionFn name then f ||| 0x01 else f
     if isMatcherCore env name then f ||| 0x02 else f
 
@@ -108,25 +108,32 @@ private structure ConstKindTier2Cache where
   header?     : Option EnvironmentHeader := none
   isExporting : Bool := false
   auxRecState : NameSet := {}
-  map         : Std.HashMap Name UInt8 := {}
+  size        : Nat := 0
+  map         : PersistentHashMap Name UInt8 := {}
 
 private instance : Inhabited ConstKindTier2Cache := ⟨{}⟩
 
 private builtin_initialize constKindTier2Ref : IO.Ref ConstKindTier2Cache ← IO.mkRef {}
 
+builtin_initialize Turbo.beforeRegionsFreed do constKindTier2Ref.set {}
+
 /-- Persistent Tier-2 cache for imported constant kind flags across requests and local `addDecl`s.
-Owns `header` and `auxRecState` (so pointers stay valid and `markAuxRecursor` invalidates cleanly). -/
+Owns `header` and `auxRecState` (so pointers stay valid and `markAuxRecursor` invalidates cleanly).
+Uses `asyncMode := .local` to avoid blocking on in-flight async tasks, and `PersistentHashMap`
+so MT `IO.Ref.modify` stays O(1) without bucket-array copying. -/
 private def getConstKindFlagsTier2 (env : Environment) (name : Name) : BaseIO UInt8 := do
+  let start ← IO.getNumHeartbeats
   let cache ← constKindTier2Ref.get
   let envHeader := env.header
   let envExp := env.isExporting
-  let auxState := auxRecExt.getState env
+  let auxState := auxRecExt.getState (asyncMode := .local) env
   let sameHeader := match cache.header? with
     | some h => sameObject h envHeader && cache.isExporting == envExp && sameObject cache.auxRecState auxState
     | none => false
   if sameHeader then
-    if let some flags := cache.map[name]? then
+    if let some flags := cache.map.find? name then
       discard <| constKindStore name env flags
+      IO.setNumHeartbeats start
       return flags
   let flags := computeConstKindFlags env name
   if flags != 0 then
@@ -136,26 +143,22 @@ private def getConstKindFlagsTier2 (env : Environment) (name : Name) : BaseIO UI
         let same := match c.header? with
           | some h => sameObject h envHeader && c.isExporting == envExp && sameObject c.auxRecState auxState
           | none => false
-        let m := if same && c.map.size < 32768 then c.map else {}
-        { header? := some envHeader, isExporting := envExp, auxRecState := auxState, map := m.insert name flags }
+        if same && c.size < 32768 then
+          { c with size := c.size + 1, map := c.map.insert name flags }
+        else
+          { header? := some envHeader, isExporting := envExp, auxRecState := auxState,
+            size := 1, map := ({} : PersistentHashMap _ _).insert name flags }
+  IO.setNumHeartbeats start
   return flags
 
 set_option compiler.ignoreBorrowAnnotation true in
 @[export lean_meta_get_const_kind_flags]
 def getConstKindFlagsImp (env : Environment) (name : Name) : BaseIO UInt8 := do
+  if !hasTurboRuntime then
+    return computeConstKindFlags env name
   let cached ← constKindFind name env
   if cached != 0 then return cached
   getConstKindFlagsTier2 env name
-
-@[extern "lean_turbo_whnf_memo_find"]
-private opaque whnfMemoFind (e : @& Expr) (config extra : UInt64)
-    (lctx : @& LocalContext) (mctx : @& MetavarContext) (insts : @& LocalInstances)
-    (env : @& Environment) (opts : @& Options) : BaseIO (Option Expr)
-
-@[extern "lean_turbo_whnf_memo_store"]
-private opaque whnfMemoStore (e : @& Expr) (config extra : UInt64)
-    (lctx : @& LocalContext) (mctx : @& MetavarContext) (insts : @& LocalInstances)
-    (env : @& Environment) (opts : @& Options) (result : @& Expr) : BaseIO Bool
 
 def isAuxDef (constName : Name) : MetaM Bool := do
   let env ← getEnv
@@ -369,6 +372,35 @@ private def reduceQuotRec (recVal  : QuotVal) (recArgs : Array Expr) (failK : Un
   | _             => failK ()
 
 -- ===========================
+/-! # Native reduction -/
+-- ===========================
+
+/-- What the functions below answer about `e`, found natively (`library/weak_head.h`): the very term that they return,
+`.bvar 1` for `none`, or `.bvar 0` where they are to find it, as the answer takes more than reading what the imports
+declare: a constant that the run declared, a type to infer, terms to unify, an instance to find, something to log.
+`op`: 0 `whnfCore`, 1 `whnfCore` as the unifier asks, 2 `whnf`, 3 `unfoldDefinition?`, 4 `unfoldProjInst?`,
+5 `getStuckMVar?`. `zetaDelta`: 1 if variables with a value are unfolded by name, plus 2 if those unfolded are
+recorded. -/
+@[extern "lean_turbo_reduce"]
+private opaque reduceNative (e : @& Expr) (op zetaDelta : UInt8) (config : UInt64) (lctx : @& LocalContext)
+    (s : @& IO.Ref Meta.State) (cs : @& IO.Ref Core.State) (options : @& Options) (depth maxDepth : @& Nat) :
+    BaseIO Expr
+
+/-- `found` of what `reduceNative` answers about `e` in the current context, or `k`, Lean's function, where it is to
+find the answer, or where `asks` is false. Nothing is allocated on the way to `k`, not even a result of `MetaM`, so that
+a run that is answered nothing natively counts Lean's heartbeats. -/
+@[inline] def _root_.Lean.Turbo.reduceOr (op : UInt8) (e : Expr) (found : Expr → α) (k : MetaM α) (asks := true) :
+    MetaM α := fun ctx s cctx cs => do
+  -- The bootstrap compiler interprets this function, without the native code.
+  if !asks || !hasTurboRuntime || ctx.hasCustomCanUnfoldPredicate then k ctx s cctx cs
+  else
+    let zetaDelta : UInt8 := if ctx.trackZetaDelta then (if ctx.zetaDeltaSet.isEmpty then 2 else 3)
+      else if ctx.zetaDeltaSet.isEmpty then 0 else 1
+    let r ← reduceNative e op zetaDelta ctx.nativeConfigKey ctx.lctx s cs cctx.options cctx.currRecDepth
+      cctx.maxRecDepth
+    if r matches .bvar 0 then k ctx s cctx cs else return found r
+
+-- ===========================
 /-! # Helper function for extracting "stuck term" -/
 -- ===========================
 
@@ -400,9 +432,11 @@ mutual
     | _             => return none
 
   /-- Return `some (Expr.mvar mvarId)` if metavariable `mvarId` is blocking reduction. -/
-  partial def getStuckMVar? (e : Expr) : MetaM (Option MVarId) := do
+  partial def getStuckMVar? (e : Expr) : MetaM (Option MVarId) :=
     if !e.hasExprMVar && !e.hasFVar then
       return none
+    else
+      Lean.Turbo.reduceOr 5 e (fun r => if let .mvar mvarId := r then some mvarId else none) do
     match e with
     | .mdata _ e  => getStuckMVar? e
     | .proj _ _ e => getStuckMVar? (← whnf e)
@@ -420,14 +454,6 @@ mutual
         | .mvar mvarId => return some mvarId
         | _ => getStuckMVar? e
       | .const fName _ =>
-        if isCheckedRun (← getOptions) then
-          let flags ← getConstKindFlagsImp (← getEnv) fName
-          if !e.hasExprMVar then
-            if (flags &&& 0x04) == 0 then return none
-          else
-            -- Skip absent constants and `.axiomInfo`/`.ctorInfo`/`.inductInfo`, while still allowing
-            -- `.thmInfo`/`.opaqueInfo` `Prop`-valued copied-parent projections in `auxParentProjInfoExt`.
-            if flags == 0 || ((flags &&& 0x38) != 0 && (flags &&& 0x05) == 0) then return none
         match (← getEnv).find? fName with
         | some <| .recInfo recVal  => isRecStuck? recVal e.getAppArgs
         | some <| .quotInfo recVal => isQuotRecStuck? recVal e.getAppArgs
@@ -497,6 +523,7 @@ end
           return e
       if (← read).trackZetaDelta then
         addZetaDeltaFVarId fvarId
+      noteDeclRead (← getOptions) decl (← getMCtx)
       whnfEasyCases v k
     | _ => return e
   | .mvar mvarId   =>
@@ -516,52 +543,6 @@ end
   if c.levelParams.length != lvls.length then
     failK ()
   else
-    let sz := revArgs.size
-    if sz > 0 then
-      if let some rawVal := c.value? (allowOpaque := false) then
-        let rec peel (e : Expr) (i : Nat) : Expr × Nat :=
-          match e with
-          | .lam _ _ b _ =>
-            if i + 1 < sz then peel b (i + 1) else (b, sz)
-          | .mdata _ b =>
-            if preserveMData then (e, i) else peel b i
-          | _ => (e, i)
-        let (body, peeled) := peel rawVal 0
-        if peeled > 0 && (lvls.isEmpty || !body.hasLevelParam || body.approxDepth <= 4) then
-          let body := if lvls.isEmpty || !body.hasLevelParam then body else body.instantiateLevelParams c.levelParams lvls
-          let val :=
-            match body with
-            | .proj s idx (.bvar vidx) =>
-              if vidx < peeled then
-                if peeled == sz then
-                  mkProj s idx revArgs[vidx]!
-                else
-                  let n := sz - peeled
-                  Expr.mkAppRevRange (mkProj s idx revArgs[n + vidx]!) 0 n revArgs
-              else if peeled == sz then
-                body.instantiate revArgs
-              else
-                let n := sz - peeled
-                Expr.mkAppRevRange (body.instantiateRange n sz revArgs) 0 n revArgs
-            | .bvar vidx =>
-              if vidx < peeled then
-                if peeled == sz then
-                  revArgs[vidx]!
-                else
-                  let n := sz - peeled
-                  Expr.mkAppRevRange revArgs[n + vidx]! 0 n revArgs
-              else if peeled == sz then
-                body.instantiate revArgs
-              else
-                let n := sz - peeled
-                Expr.mkAppRevRange (body.instantiateRange n sz revArgs) 0 n revArgs
-            | _ =>
-              if peeled == sz then
-                body.instantiate revArgs
-              else
-                let n := sz - peeled
-                Expr.mkAppRevRange (body.instantiateRange n sz revArgs) 0 n revArgs
-          return ← successK val
     let val ← instantiateValueLevelParams c lvls
     let val := val.betaRev revArgs (preserveMData := preserveMData)
     successK val
@@ -756,7 +737,7 @@ Apply beta-reduction, zeta-reduction (i.e., unfold let local-decls), iota-reduct
 expand let-expressions, expand assigned meta-variables, unfold aux declarations.
 -/
 partial def whnfCore (e : Expr) : MetaM Expr :=
-  go e
+  Lean.Turbo.reduceOr 0 e id (go e)
 where
   go (e : Expr) : MetaM Expr := do
     whnfEasyCases e fun e => do
@@ -774,35 +755,43 @@ where
       | .app f ..       =>
         let cfg ← getConfig
         let f := f.getAppFn
-        let opts ← getOptions
-        match f with
-        | .const cname lvls =>
-          if opts.hasTrace then
-            trace[Meta.whnf] f
-          unless cfg.iota do return e
-          reduceAppConst e cname lvls opts
-        | _ =>
-          let f' ← go f
-          /-
-          If `f'` is a lambda, then we perform beta-reduction here IF
-          1- `cfg.beta` is enabled, OR
-          2- `f` was not a lambda expression. That is, `f` was reduced, and the beta-reduction step is part
-             of this step. This is similar to allowing beta-reduction while unfolding expressions even if `cfg.beta := false`.
+        let f' ← go f
+        /-
+        If `f'` is a lambda, then we perform beta-reduction here IF
+        1- `cfg.beta` is enabled, OR
+        2- `f` was not a lambda expression. That is, `f` was reduced, and the beta-reduction step is part
+           of this step. This is similar to allowing beta-reduction while unfolding expressions even if `cfg.beta := false`.
 
-          We added case 2 because a failure at `norm_cast`. See test `6123_mod_cast.lean`.
-          Another possible fix to this test is to set `beta := true` at the `Simp.Config` value at
-          `NormCast.lean`.
-          -/
-          if f'.isLambda && (cfg.beta || !f.isLambda) then
-            let revArgs := e.getAppRevArgs
-            go <| f'.betaRev revArgs
-          else if let some eNew ← whnfDelayedAssigned? f' e then
-            go eNew
-          else
-            let e := if sameObject f f' || f == f' then e else e.updateFn f'
-            unless cfg.iota do return e
+        We added case 2 because a failure at `norm_cast`. See test `6123_mod_cast.lean`.
+        Another possible fix to this test is to set `beta := true` at the `Simp.Config` value at
+        `NormCast.lean`.
+        -/
+        if f'.isLambda && (cfg.beta || !f.isLambda) then
+          let revArgs := e.getAppRevArgs
+          go <| f'.betaRev revArgs
+        else if let some eNew ← whnfDelayedAssigned? f' e then
+          go eNew
+        else
+          let e := if sameObject f f' || f == f' then e else e.updateFn f'
+          unless cfg.iota do return e
+          match (← reduceMatcher? e) with
+          | .reduced eNew => go eNew
+          | .partialApp   => pure e
+          | .stuck _      => pure e
+          | .notMatcher   =>
             let .const cname lvls := f'.getAppFn | return e
-            reduceAppConst e cname lvls opts
+            let some cinfo := (← getEnv).find? cname | return e
+            match cinfo with
+            | .recInfo rec    => reduceRec rec lvls e.getAppArgs (fun _ => return e) (fun e => do recordUnfold cinfo.name; go e)
+            | .quotInfo rec   => reduceQuotRec rec e.getAppArgs (fun _ => return e) (fun e => do recordUnfold cinfo.name; go e)
+            | c@(.defnInfo _) => do
+              if (← isAuxDef c.name) then
+                recordUnfold c.name
+                deltaBetaDefinition c lvls e.getAppRevArgs (fun _ => return e) go
+              else
+                return e
+            | .axiomInfo val => recordUnfoldAxiom val.name; return e
+            | _ => return e
       | .proj _ i c =>
         let k (c : Expr) := do
           match (← projectCore? c i) with
@@ -815,37 +804,6 @@ where
         -- Remark: If the current transparency setting is `reducible`, we should not increase it to `instances`
         | .yesWithDeltaI => k (← whnfAtMostI c)
       | _ => unreachable!
-  reduceAppConst (e : Expr) (cname : Name) (lvls : List Level) (opts : Options) : MetaM Expr := do
-    if isCheckedRun opts then
-      let flags ← getConstKindFlagsImp (← getEnv) cname
-      if (flags &&& 0x06) == 0 then
-        if (flags &&& 0x20) != 0 then
-          recordUnfoldAxiom cname
-        return e
-      if (flags &&& 0x02) != 0 then
-        match (← reduceMatcher? e) with
-        | .reduced eNew => return ← go eNew
-        | .partialApp   => return e
-        | .stuck _      => return e
-        | .notMatcher   => pure ()
-    else
-      match (← reduceMatcher? e) with
-      | .reduced eNew => return ← go eNew
-      | .partialApp   => return e
-      | .stuck _      => return e
-      | .notMatcher   => pure ()
-    let some cinfo := (← getEnv).find? cname | return e
-    match cinfo with
-    | .recInfo rec    => reduceRec rec lvls e.getAppArgs (fun _ => return e) (fun e => do recordUnfold cinfo.name; go e)
-    | .quotInfo rec   => reduceQuotRec rec e.getAppArgs (fun _ => return e) (fun e => do recordUnfold cinfo.name; go e)
-    | c@(.defnInfo _) => do
-      if (← isAuxDef c.name) then
-        recordUnfold c.name
-        deltaBetaDefinition c lvls e.getAppRevArgs (fun _ => return e) go
-      else
-        return e
-    | .axiomInfo val => recordUnfoldAxiom val.name; return e
-    | _ => return e
 
 /--
   Recall that `_sunfold` auxiliary definitions contains the markers: `markSmartUnfoldingMatch` (*) and `markSmartUnfoldingMatchAlt` (**).
@@ -913,9 +871,6 @@ where
 Returns `true` if `declName` is the name of class field.
 -/
 private def isProjInst (declName : Name) : MetaM Bool := do
-  if isCheckedRun (← getOptions) then
-    let flags ← getConstKindFlagsImp (← getEnv) declName
-    if (flags &&& 0x01) == 0 then return false
   let some { fromClass := true, .. } ← getProjectionFnInfo? declName | return false
   return true
 
@@ -926,7 +881,8 @@ For example, given `a b : Nat`, the term `a ≤ b` is `LE.le Nat instLENat a b`.
 Unfolding the class field `LE.le` gives `instLENat.1 a b`. This method goes further and
 reduces the instance projection to return `Nat.le a b`.
 -/
-partial def unfoldProjInst? (e : Expr) : MetaM (Option Expr) := do
+partial def unfoldProjInst? (e : Expr) : MetaM (Option Expr) :=
+  Lean.Turbo.reduceOr 4 e (fun r => if r matches .bvar _ then none else some r) do
   let f := e.getAppFn
   let .const declName us := f | return none
   unless (← isProjInst declName) do return none
@@ -1003,11 +959,9 @@ private def unfoldDefault (fInfo : ConstantInfo) (us : List Level) (e : Expr) : 
     return none
 
 mutual
-  /--
-  Unfold definition using "smart unfolding" if possible.
-  If `ignoreTransparency = true`, then the definition is unfolded even if the transparency setting does not allow it.
-  -/
-  partial def unfoldDefinition? (e : Expr) (ignoreTransparency := false) : MetaM (Option Expr) :=
+  /-- Lean's `unfoldDefinition?`, apart from the question to the native code, with which one of its paths would count a
+  heartbeat more. -/
+  private partial def unfoldDefinitionByLean? (e : Expr) (ignoreTransparency : Bool) : MetaM (Option Expr) :=
     match e with
     | .app f _ =>
       matchConstAux (ignoreTransparency := ignoreTransparency) f.getAppFn (fun _ => unfoldProjInstWhenInstances? e) fun fInfo fLvls => do
@@ -1102,6 +1056,14 @@ mutual
     | _ => return none
 end
 
+/--
+Unfold definition using "smart unfolding" if possible.
+If `ignoreTransparency = true`, then the definition is unfolded even if the transparency setting does not allow it.
+-/
+partial def unfoldDefinition? (e : Expr) (ignoreTransparency := false) : MetaM (Option Expr) :=
+  Lean.Turbo.reduceOr 3 e (fun r => if r matches .bvar _ then none else some r) (asks := !ignoreTransparency) <|
+    unfoldDefinitionByLean? e ignoreTransparency
+
 def unfoldDefinition (e : Expr) : MetaM Expr := do
   let some e ← unfoldDefinition? e | throwError "failed to unfold definition{indentExpr e}"
   return e
@@ -1134,16 +1096,8 @@ def reduceRecMatcher? (e : Expr) : MetaM (Option Expr) := do
     return none
   else
     let .const cname lvls := e.getAppFn | return none
-    if isCheckedRun (← getOptions) then
-      let flags ← getConstKindFlagsImp (← getEnv) cname
-      if (flags &&& 0x06) == 0 then
-        return none
-      if (flags &&& 0x02) != 0 then
-        if let .reduced e := (← reduceMatcher? e) then
-          return e
-    else
-      if let .reduced e := (← reduceMatcher? e) then
-        return e
+    if let .reduced e := (← reduceMatcher? e) then
+      return e
     let some cinfo := (← getEnv).find? cname | return none
     match cinfo with
     | .recInfo «rec»  => reduceRec «rec» lvls e.getAppArgs (fun _ => pure none) (fun e => do recordUnfold cinfo.name; pure (some e))
@@ -1180,7 +1134,9 @@ def reduceBinNatOp (f : Nat → Nat → Nat) (a b : Expr) : MetaM (Option Expr) 
 def reducePow (a b : Expr) : MetaM (Option Expr) :=
   withNatValue a fun a =>
   withNatValue b fun b => OptionT.run do
-  guard (← checkExponent b)
+  unless ← checkExponent b do
+    noteRefusedPower
+    failure
   trace[Meta.isDefEq.whnf.reduceBinOp] "{a} ^ {b}"
   return mkRawNatLit <| a ^ b
 
@@ -1234,7 +1190,10 @@ def reduceNat? (e : Expr) : MetaM (Option Expr) :=
 private def cache (useCache : Bool) (e r : Expr) : MetaM Expr := do
   if useCache then
     let key ← mkExprConfigCacheKey e
+    -- Leaner: what it was written under (`noteCacheWriting`, B733).
+    noteCacheWriting 3
     modify fun s => { s with cache.whnf := s.cache.whnf.insert key r }
+    noteCacheWritten 3
   return r
 
 /-- Retaining every context object makes identity comparisons valid across backtracking,
@@ -1254,6 +1213,8 @@ private structure OpenWhnfCache where
   size : Nat := 0
 
 private builtin_initialize openWhnfCacheRef : IO.Ref (Option OpenWhnfCache) ← IO.mkRef none
+
+builtin_initialize Turbo.beforeRegionsFreed do openWhnfCacheRef.set none
 
 register_builtin_option whnf.openTermCache : Bool := {
   defValue := false
@@ -1292,22 +1253,10 @@ private def withWhnfCache (e : Expr) (k : MetaM Expr) : MetaM Expr := do
   let useCache ← useWHNFCache e
   if useCache then
     if let some r ← cached? true e then return r
-    return ← cache true e (← k)
-  let opts ← getOptions
-  if isCheckedRun opts then
-    let ctx ← read
-    if ctx.keepsDefEqFailures && !opts.hasTrace && !(← isDiagnosticsEnabled) then
-      let mctxBefore ← getMCtx
-      let envBefore ← getEnv
-      if let some r ← whnfMemoFind e ctx.configKey ctx.defEqFailureExtra ctx.lctx mctxBefore ctx.localInstances envBefore opts then
-        return r
-      let postponedBefore ← getNumPostponed
-      let r ← k
-      if sameObject mctxBefore (← getMCtx) && sameObject envBefore (← getEnv) && postponedBefore == (← getNumPostponed) then
-        discard <| whnfMemoStore e ctx.configKey ctx.defEqFailureExtra ctx.lctx mctxBefore ctx.localInstances envBefore opts r
-      return r
-    else
-      return ← k
+    let asked ← instancesAsked
+    let r ← cache true e (← k)
+    noteCacheAsked 3 asked
+    return r
   unless ← useOpenWhnfCache e do return ← k
   let key ← mkExprConfigCacheKey e
   if let some c ← openWhnfCacheRef.get then
@@ -1328,7 +1277,7 @@ private def withWhnfCache (e : Expr) (k : MetaM Expr) : MetaM Expr := do
 set_option compiler.ignoreBorrowAnnotation true in
 @[export lean_whnf]
 partial def whnfImp (e : Expr) : MetaM Expr :=
-  withIncRecDepth <| whnfEasyCases e fun e => do
+  Lean.Turbo.reduceOr 2 e id <| withIncRecDepth <| whnfEasyCases e fun e => do
     withWhnfCache e do
       withTraceNode `Meta.whnf (fun _ => return m!"Non-easy whnf: {e}") do
         checkSystem "whnf"

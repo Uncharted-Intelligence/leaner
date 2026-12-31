@@ -12,6 +12,7 @@ public import Lean.CoreM
 public import Lean.Turbo.Engine.Axioms
 import Lean.Turbo.SharedTerms
 public import Lean.Data.Json
+import Lean.Turbo.Json
 
 public section
 
@@ -178,9 +179,6 @@ private partial def decodeExprM (j : Json) : DecodeM Expr := do
 def decodeExpr (j : Json) : Except String Expr :=
   (decodeExprM j).run' {}
 
-/-- The axiom allowlist under `--strict`. See `Lean.Turbo.Engine.Check`. -/
-def trustedAxiomNames : Array Name := #[``propext, ``Classical.choice, ``Quot.sound]
-
 /--
 Decode and kernel-check one declaration. No elaboration is performed anywhere in
 this function; `addDeclCore` runs the kernel's type checker directly.
@@ -190,7 +188,7 @@ def checkTerm (env : Environment) (line : String) (checkAxioms : Bool := true) (
   let fail (id : String) (m : String) : IO TermResult := do
     let t1 ← IO.monoNanosNow
     return { id, ok := false, error := some m, micros := (t1 - t0) / 1000 }
-  match Json.parse line with
+  match parseJson line with
   | .error e => fail "?" s!"malformed json: {e}"
   | .ok j =>
     let id := (j.getObjValAs? String "id").toOption.getD "?"
@@ -223,8 +221,8 @@ def checkTerm (env : Environment) (line : String) (checkAxioms : Bool := true) (
       let tK0 ← IO.monoNanosNow
       match kernelAdd env decl with
       | .error ex =>
-        let msg ← (ex.toMessageData {}).toString
-        fail id s!"kernel rejected: {msg}"
+        -- In the kernel's words, without the pretty printer: the term is the client's, and may be ill-typed.
+        fail id s!"kernel rejected: {kernelRejection ex}"
       | .ok env' =>
         -- Avoid re-typechecking the entire proof term `val` a second time: when `ty == expected`,
         -- `decl` already kernel-checked `val : expected`; otherwise check `isDefEq ty expected`
@@ -249,7 +247,7 @@ def checkTerm (env : Environment) (line : String) (checkAxioms : Bool := true) (
         let axs? ← if !checkAxioms && !rl then pure (some #[]) else
           try (some <$> Lean.Turbo.Engine.collectAxiomsOf env' checkName) catch _ => pure none
         let some axs := axs? | fail id "axiom walk failed"
-        let bad := if rl then axs.filter (fun a => !trustedAxiomNames.contains a) else #[]
+        let bad := if rl then untrustedAxioms axs else #[]
         let t1 ← IO.monoNanosNow
         return { id, ok := bad.isEmpty, micros := (t1 - t0) / 1000
                  decodeUs := (tDec - t0) / 1000, kernelUs := (tK1 - tK0) / 1000

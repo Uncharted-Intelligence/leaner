@@ -14,6 +14,9 @@ public import Lean.Turbo.Engine.Axioms
 public import Lean.Turbo.Engine.Gate
 public import Lean.Turbo.Policy
 public import Lean.Turbo.Engine.ExportDelta
+import Lean.Turbo.Json
+-- Leaner: a file's own store of realizations (`Environment.importRealizationCtx?`), for `withOwnRealizations`
+import all Lean.Environment
 
 public section
 
@@ -43,9 +46,6 @@ open Lean Elab
 
 namespace Lean.Turbo.Engine
 
-/-- The axiom allowlist used only by the opt-in strict policy. -/
-def trustedAxioms : Array Name := #[``propext, ``Classical.choice, ``Quot.sound]
-
 structure CheckResult where
   ok        : Bool
   errors    : Array String := #[]
@@ -58,8 +58,11 @@ structure CheckResult where
   /-- Axioms outside the trusted set that the proof depends on. Non-empty means
       the proof is unsound as a training signal. -/
   badAxioms : Array String := #[]
-  /-- An accepted request added an `axiom` of its own to the warm environment, in its header or its candidate. -/
+  /-- An accepted request added an `axiom` of its own to the warm environment, in its header or its candidate; a whole
+  file, in its text or its `example`s (B505). -/
   declaredAxiom : Bool := false
+  /-- Where `--export-terms` wrote this request's declarations and challenge, if it did. -/
+  termsFile : Option String := none
   /-- Where `--export-delta` wrote this request's declarations, if it did. -/
   deltaFile : Option String := none
   /-- Where `--export-statements` wrote this request's target statement, if it did. -/
@@ -86,6 +89,13 @@ structure CheckResult where
   /-- Nodes in the elaborated proof term, i.e. the size of the `Expr` a model
       would have to emit instead of the tactic script. -/
   termNodes : Nat := 0
+  /-- The heartbeats that the candidate's elaboration was charged (`LEANER_ROW_HEARTBEATS`). -/
+  heartbeats : Option Nat := none
+  /-- The candidate was elaborated again without shared instances (`Lean.Turbo.Result.rechecked`). -/
+  rechecked : Bool := false
+  /-- The binding of the target is undecided (`Lean.Turbo.Result.undecidedBinding`): `undecided_binding`, written only
+  when true. -/
+  undecidedBinding : Bool := false
   deriving Inhabited
 
 private abbrev SizeM := StateM (Std.HashMap Expr Nat)
@@ -184,24 +194,32 @@ def replayFile (base : Environment) (path : String) (rl := false) : IO ReplayRes
     | .error _ => pure (0, base)
   let mut badN := if okN == 0 then max md.constants.size 1 else 0
   if rl && okN != 0 then badN := badN + (← untrustedCount env md.constants)
-  let challenge ← IO.ofExcept (Json.parse (← IO.FS.readFile (path ++ ".challenge.json")))
+  let challenge ← IO.ofExcept (parseJson (← IO.FS.readFile (path ++ ".challenge.json")))
   let target ← IO.ofExcept (challenge.getObjValAs? String "target")
   let expected ← IO.ofExcept (challenge.getObjVal? "type" >>= decodeExpr)
   let levels ← IO.ofExcept (challenge.getObjValAs? (Array String) "levels")
-  let target := nameOfString target
+  -- As `decodeLevel` reads the universe names in `expected`.
+  let params := levels.toList.map Name.mkSimple
+  -- The target's universes, as the statement's: what the check bound it at. A challenge without them names the
+  -- target's own universes in `levels`.
+  let inst ← match challenge.getObjVal? "instance" with
+    | .ok (.arr ls) => some <$> IO.ofExcept (ls.toList.mapM decodeLevel)
+    | _ => pure none
+  let target := Lean.Turbo.boundTarget env (nameOfString target)
   match env.toKernelEnv.find? target with
   | some (.thmInfo actual) =>
-    if base.contains target || actual.levelParams.length != levels.size then badN := badN + 1
+    let inst := inst.getD (params.map mkLevelParam)
+    if base.contains target || actual.levelParams.length != inst.length then badN := badN + 1
     else
-      -- As `decodeLevel` reads the universe names in `expected`.
-      -- `replayExported` already kernel-checked `target`; bind via `mkConst target` so the kernel
+      -- `replayExported` already kernel-checked `target`; bind via `mkConst target inst` so the kernel
       -- verifies `isDefEq` against `expected` without re-checking the entire proof term `actual.value`.
-      let params := levels.toList.map Name.mkSimple
+      -- Under the limits the constants were replayed under (`replayLimits`): the value is the target's, which
+      -- passed there.
       let boundName := target.appendAfter "_turbo_replay_bound"
       let bound : Declaration := .thmDecl {
         name := boundName, levelParams := params, type := expected,
-        value := mkConst target (params.map mkLevelParam) }
-      match kernelAdd env bound with
+        value := mkConst target inst }
+      match env.addDeclCore 0 0 bound none with
       | .error _ => badN := badN + 1
       | .ok checked =>
         if rl then
@@ -209,14 +227,6 @@ def replayFile (base : Environment) (path : String) (rl := false) : IO ReplayRes
   | _ => badN := badN + 1
   let t1 ← IO.monoNanosNow
   return { file := path, checked := okN, rejected := badN, micros := (t1 - t0) / 1000 }
-
-/-- What `cmd` is for a request that could not be read: a comment starting with this, then the reason. A
-comment, so that the request shares no check and no kept verdict with a readable one of the same text. -/
-def unreadableMark : String := "-- unreadable request: "
-
-/-- Why the request `cmd` stands for could not be read, when it could not. -/
-def unreadable? (cmd : String) : Option String :=
-  if cmd.startsWith unreadableMark then some (cmd.drop unreadableMark.length).toString else none
 
 /-- Whole-proof fast modes share the resident mode's mandatory validation. -/
 def checkAgainst (cmdState : Command.State) (src : String) (_fileName : String := "<check>")
@@ -229,7 +239,6 @@ def checkAgainst (cmdState : Command.State) (src : String) (_fileName : String :
     (useSnaps : Bool := true) (cacheTrusted : Bool := true) : IO CheckResult := do
   if strict && (!collectAx || autoImplicit) then
     return { ok := false, errors := #["--strict requires axiom checking and explicit binders"] }
-  if let some why := unreadable? src then return { ok := false, errors := #[why] }
   let some target := target | return { ok := false, errors := #["missing trusted target"] }
   let some statement := statement | return { ok := false, errors := #["missing trusted statement"] }
   if target.isEmpty || statement.trimAscii.isEmpty then
@@ -239,27 +248,34 @@ def checkAgainst (cmdState : Command.State) (src : String) (_fileName : String :
   let accepted ← IO.mkRef false
   let declared ← IO.mkRef false
   let result ← Lean.Turbo.withCandidateStreams <| Lean.Turbo.check cmdState { id := "", cmd := src, target, statement, header } strict
-    (fun env names => do
+    (fun env names binding => do
       declared.set (names.any fun name => (env.find? name).any (· matches .axiomInfo _))
       if kernelBench then
         let start ← IO.monoNanosNow
-        -- The checker's own replay, a second time: it takes every kind of declaration the first took.
+        -- The checker's own replay, a second time: it takes every kind of declaration the first took, under Lean's
+        -- replay limits (`replayLimits`), which take what passed under the limits `lean` gave each.
         if let .error e ← Lean.Turbo.replayConstants cmdState.env env.find? names strict then throw <| IO.userError e
         kernelUs.set (((← IO.monoNanosNow) - start) / 1000)
         for name in names do
           if let some ci := env.find? name then
             if let some value := ci.value? then nodes.modify (· + exprSize value)
       accepted.set true
+      -- The exports state what the target was checked to prove, the trusted statement, not the target's own type:
+      -- the kernel took the two to be the same, and a check of the exports checks that again.
       if let some path := exportPath then
-        let some ci := env.find? target.toName | throw <| IO.userError "missing export target"
-        let challenge := Json.mkObj [("target", toJson target), ("type", encodeExpr ci.type),
-          ("levels", toJson (ci.levelParams.map toString))]
+        let challenge := Json.mkObj [("target", toJson target), ("type", encodeExpr binding.type),
+          ("levels", toJson (binding.levelParams.map toString)),
+          ("instance", .arr (binding.levels.toArray.map encodeLevel))]
         exportTerms env names path
         IO.FS.writeFile (path ++ ".challenge.json") challenge.compress
       if let some path := deltaPath then
         ExportDelta.exportDelta cmdState.env env names deltaBaseId path
       if let some path := statementPath then
-        ExportDelta.exportStatement cmdState.env env target.toName deltaBaseId path)
+        let bound := Lean.Turbo.boundTarget env target.toName
+        let some ci := env.find? bound | throw <| IO.userError "missing export target"
+        let some type := binding.over ci.levelParams | throw (IO.userError
+          "the target's universe parameters do not stand one to one for the statement's: no statement export states it")
+        ExportDelta.exportStatement cmdState.env env bound type deltaBaseId path)
     (useSnaps := useSnaps) (cacheTrusted := cacheTrusted)
   let exported := result.ok && (← accepted.get)
   if (← accepted.get) && !exported then
@@ -272,20 +288,53 @@ def checkAgainst (cmdState : Command.State) (src : String) (_fileName : String :
     elapsedMs := result.elapsedMs, msSetup := result.msSetup, msElab := result.msElab,
     msDecls := result.msDecls, msAxioms := result.msAxioms,
     msKernel := ← kernelUs.get, nKernel := if kernelBench then result.decls.size else 0,
-    srcChars := src.length, termNodes := ← nodes.get,
+    srcChars := src.length, termNodes := ← nodes.get, heartbeats := result.heartbeats, rechecked := result.rechecked,
+    undecidedBinding := result.undecidedBinding,
+    termsFile := if exported then exportPath else none,
     deltaFile := if exported then deltaPath else none,
     statementFile := if exported then statementPath else none }
 
-/-- A whole file, after its imports, checked as `lean` checks it (`Lean.Turbo.checkFile`): there is no
-target or statement to bind, and a `sorry` anywhere in it, an `example`'s included, is reported. -/
-def checkWholeFile (cmdState : Command.State) (src : String) (strict : Bool) : IO CheckResult := do
-  if let some why := unreadable? src then return { ok := false, errors := #[why] }
-  let r ← Lean.Turbo.withCandidateStreams <| Lean.Turbo.checkFile cmdState src strict
+/-- The main module `lean FILE` gives a file (`Lean.Shell`): its path relative to the working directory, read
+as a module name, or `_stdin` when the file is outside that directory. -/
+def mainModuleOfFile (path : String) : IO Name := do
+  try moduleNameOfFileName path none catch _ => pure `_stdin
+
+/-- `cs` with `m` as its main module, as `lean` starts a file's commands (`Command.mkState`): private names
+and auxiliary declarations are then named under `m`, and `getMainModule` answers `m`. -/
+def withMainModule (cs : Command.State) (m : Name) : Command.State :=
+  let env := cs.env.setMainModule m
+  { cs with env, auxDeclNGen := .ofPrefix (mkPrivateName env .anonymous) }
+
+/-- `env` with a store of its own for what it realizes from imported declarations (`Environment.realizeConst`), as
+`lean` has one for each file. A worker's requests share the store of the environment they start from, which holds
+while they share its main module; but a realization names the private declarations it makes under its module, so a
+file checked after another in the same worker took that one's (the match equations of an imported matcher, say),
+and its own then panicked in `AsyncConsts.add` and were dropped (B539). -/
+def withOwnRealizations (env : Environment) : BaseIO Environment := do
+  let some ctx := env.importRealizationCtx? | return env
+  return { env with importRealizationCtx? := some { ctx with realizeMapRef := ← IO.mkRef {} } }
+
+/-- A whole file checked as `lean` checks it, its header included (`Lean.Turbo.checkFile`): there is no
+target or statement to bind, and a `sorry` anywhere in it, an `example`'s included, is reported. With its
+path (`file`), it gets the main module and the file name `lean FILE` gives it, run from the same directory, and a
+store of realizations of its own (`withOwnRealizations`). -/
+def checkWholeFile (cmdState : Command.State) (src : String) (strict : Bool) (file : Option String := none) :
+    IO CheckResult := do
+  let warm := cmdState
+  let cmdState ← match file with
+    | some path => do
+      let cs := withMainModule cmdState (← mainModuleOfFile path)
+      pure { cs with env := ← withOwnRealizations cs.env }
+    | none => pure cmdState
+  let r ← Lean.Turbo.withCandidateStreams <|
+    Lean.Turbo.checkFile cmdState src strict (fileName := file.getD "<check>") (warm := warm)
   let stub := r.usedSorry || r.axioms.contains "sorryAx"
     || r.warnings.any (fun w => w.endsWith "declaration uses `sorry`" || w.endsWith "declaration uses 'sorry'")
   return { ok := r.ok, errors := r.errors, warnings := r.warnings, decls := r.decls, axioms := r.axioms,
-           badAxioms := r.badAxioms, usedSorry := stub, policy := r.policy, canceled := r.canceled,
-           timedOut := r.timedOut, elapsedMs := r.elapsedMs, msElab := r.elapsedMs, srcChars := src.length }
+           badAxioms := r.badAxioms, usedSorry := stub, declaredAxiom := r.declaredAxiom, policy := r.policy,
+           canceled := r.canceled, timedOut := r.timedOut, elapsedMs := r.elapsedMs, msElab := r.elapsedMs,
+           heartbeats := r.heartbeats, rechecked := r.rechecked, undecidedBinding := r.undecidedBinding,
+           srcChars := src.length }
 
 def CheckResult.toJson (r : CheckResult) (id : String) : Lean.Json :=
   Lean.Json.mkObj ([
@@ -304,11 +353,18 @@ def CheckResult.toJson (r : CheckResult) (id : String) : Lean.Json :=
     ("bad_axioms", .arr (r.badAxioms.map .str)),
     ("declared_axiom", .bool r.declaredAxiom),
     ("canceled", .bool r.canceled), ("timeout", .bool r.timedOut)
-  ] ++ (match r.deltaFile with
+  ] ++ (if r.undecidedBinding then [("undecided_binding", .bool true)] else [])
+    ++ (match r.termsFile with
+        | some path => [("terms", .str path)]
+        | none => [])
+    ++ (match r.deltaFile with
         | some path => [("delta", .str path)]
         | none => [])
     ++ (match r.statementFile with
         | some path => [("statement", .str path)]
+        | none => [])
+    ++ (match r.heartbeats with
+        | some n => [("hb", .num n)] ++ (if r.rechecked then [("hb_rechecked", .bool true)] else [])
         | none => [])
     ++ (match r.policy with
         | some rule => [("policy", .str rule)]
