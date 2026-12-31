@@ -168,12 +168,17 @@ def mkTacticInfo (mctxBefore : MetavarContext) (goalsBefore : List MVarId) (stx 
   }
 
 def mkInitialTacticInfo (stx : Syntax) : TacticM (TacticM Info) := do
+  unless (← getInfoState).enabled do
+    return pure default
   let mctxBefore  ← getMCtx
   let goalsBefore ← getUnsolvedGoals
   return mkTacticInfo mctxBefore goalsBefore stx
 
 @[inline] def withTacticInfoContext (stx : Syntax) (x : TacticM α) : TacticM α := do
-  withInfoContext x (← mkInitialTacticInfo stx)
+  if (← getInfoState).enabled then
+    withInfoContext x (← mkInitialTacticInfo stx)
+  else
+    x
 
 /-!
 Important: we must define `evalTactic` before we define
@@ -206,17 +211,26 @@ partial def evalTactic (stx : Syntax) : TacticM Unit := do
         -- exactly one info tree, which is necessary for using `getInfoTreeWithContext`.
         Term.withoutTacticIncrementality true <| withTacticInfoContext stx do
           stx.getArgs.forM evalTactic
-      else withTraceNode `Elab.step (fun _ => return stx) (tag := stx.getKind.toString) do
-        if (← readThe Term.Context).checkDeprecated then
-          checkDeprecatedSyntax stx (← readThe Term.Context).macroStack
-        let evalFns := tacticElabAttribute.getEntries (← getEnv) stx.getKind
-        let macros  := macroAttribute.getEntries (← getEnv) stx.getKind
-        if evalFns.isEmpty && macros.isEmpty then
-          throwErrorAt stx "Tactic `{stx.getKind}` has not been implemented"
-        -- `s` is restored only for another macro or elaborator to take over, which `fallbackIf` accounts for.
-        let s ← Turbo.scopeSavedStates Tactic.saveState
-        Turbo.tacticScope (expandEval s macros evalFns #[])
-        Term.stopAfterLoggedError
+      else do
+        let runStep : TacticM Unit := do
+          if (← readThe Term.Context).checkDeprecated then
+            checkDeprecatedSyntax stx (← readThe Term.Context).macroStack
+          let evalFns := tacticElabAttribute.getEntries (← getEnv) stx.getKind
+          let macros  := macroAttribute.getEntries (← getEnv) stx.getKind
+          if evalFns.isEmpty && macros.isEmpty then
+            throwErrorAt stx "Tactic `{stx.getKind}` has not been implemented"
+          match macros, evalFns with
+          | [], [evalFn] =>
+            Turbo.tacticScope (evalSingle evalFn)
+          | _, _ =>
+            -- `s` is restored only for another macro or elaborator to take over, which `fallbackIf` accounts for.
+            let s ← Turbo.scopeSavedStates Tactic.saveState
+            Turbo.tacticScope (expandEval s macros evalFns #[])
+          Term.stopAfterLoggedError
+        if (← getOptions).hasTrace then
+          withTraceNode `Elab.step (fun _ => return stx) (tag := stx.getKind.toString) runStep
+        else
+          runStep
     | .missing => pure ()
     | _ => throwError m!"Unexpected tactic{indentD stx}"
 where
@@ -308,6 +322,31 @@ where
                   return
               evalTactic stx'
         catch ex => handleEx m.declName s failures ex (expandEval s ms evalFns)
+
+    evalSingle (evalFn : KeyedDeclsAttribute.AttributeEntry Tactic) : TacticM Unit := do
+      try
+        Term.withoutTacticIncrementality (!(← isIncrementalElab evalFn.declName)) do
+        withReader ({ · with elaborator := evalFn.declName }) do
+        withTacticInfoContext stx do
+          evalFn.value stx
+          if !evalFn.isBuiltin then
+            recordExtraModUseFromDecl (isMeta := true) evalFn.declName
+      catch ex =>
+        match ex with
+        | .error .. =>
+          if (← getOptions).hasTrace && !noFallbackAttr.hasTag (← getEnv) evalFn.declName then
+            trace[Elab.tactic.backtrack] ex.toMessageData
+          throw ex
+        | .internal id _ =>
+          if id == unsupportedSyntaxExceptionId then
+            throwErrorAt stx "Unexpected syntax{indentD stx}"
+          else if id == abortTacticExceptionId then
+            if (← getOptions).hasTrace && !noFallbackAttr.hasTag (← getEnv) evalFn.declName then
+              for msg in (← Core.getMessageLog).toList do
+                trace[Elab.tactic.backtrack] msg.data
+            throw ex
+          else
+            throw ex
 
     eval (s : SavedState) (evalFns : List _) (failures : Array EvalTacticFailure) : TacticM Unit := do
       match evalFns with
@@ -457,8 +496,9 @@ instance : Alternative TacticM where
   We use this method to save the tactic state at punctuation such as `;`
 -/
 def saveTacticInfoForToken (stx : Syntax) : TacticM Unit := do
-  unless stx.getPos?.isNone do
-    withTacticInfoContext stx (pure ())
+  if (← getInfoState).enabled then
+    unless stx.getPos?.isNone do
+      withTacticInfoContext stx (pure ())
 
 /-- Elaborate `x` with `stx` on the macro stack -/
 @[inline]

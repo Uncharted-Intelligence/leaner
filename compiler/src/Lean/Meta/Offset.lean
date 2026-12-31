@@ -91,13 +91,26 @@ partial def isOffset? (e : Expr) : OptionT MetaM (Expr × Nat) := do
     let v ← evalNat b
     let (s, k) ← getOffset a
     return (s, k+v)
+  let addWithInst (i inst a b : Expr) := do
+    if i == inst then
+      add a b
+    else if !i.hasExprMVar || !(← getConfig).isDefEqStuckEx then
+      -- Check `evalNat b` first so non-Nat additions (`ℝ`, `ℤ`, `ℚ`, rings) reject in O(1)
+      -- without running full `isDefEq` on the typeclass instance.
+      let v ← evalNat b
+      guard (← matchesInstance i inst)
+      let (s, k) ← getOffset a
+      return (s, k+v)
+    else
+      guard (← matchesInstance i inst)
+      add a b
   match_expr e with
   | Nat.succ a =>
     let (s, k) ← getOffset a
     return (s, k+1)
   | Nat.add a b => add a b
-  | Add.add _ i a b => guard (← matchesInstance i Nat.mkInstAdd); add a b
-  | HAdd.hAdd _ _ _ i a b => guard (← matchesInstance i Nat.mkInstHAdd); add a b
+  | Add.add _ i a b => addWithInst i Nat.mkInstAdd a b
+  | HAdd.hAdd _ _ _ i a b => addWithInst i Nat.mkInstHAdd a b
   | _ => failure
 
 end

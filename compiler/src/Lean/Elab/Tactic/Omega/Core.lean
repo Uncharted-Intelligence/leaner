@@ -123,6 +123,61 @@ def proof (v : Expr) (assumptions : Array Proof) : Justification s c → Proof
     return comboProof s t a x b y v (← proof v assumptions j) (← proof v assumptions k)
   | @bmod m r i x j => do bmodProof m r i x v (← proof v assumptions j)
 
+private unsafe def justAddrImpl {s c} (j : @& Justification s c) : USize :=
+  ptrAddrUnsafe j
+
+@[implemented_by justAddrImpl]
+private def justAddr {s c} (_ : @& Justification s c) : USize := 0
+
+mutual
+
+private partial def proofMemoAux (v : Expr) (assumptions : Array Proof)
+    (assumCache : IO.Ref (Array (Option Expr)))
+    (nodeCache : IO.Ref (Std.HashMap USize Expr))
+    : {s : Constraint} → {c : Coeffs} → Justification s c → OmegaM Expr
+  | _, _, .assumption _ _ i => do
+    if let some (some e) := (← assumCache.get)[i]? then
+      return e
+    let e ← assumptions[i]!
+    assumCache.modify fun a => if i < a.size then a.set! i (some e) else a
+    return e
+  | _, _, j => do
+    let addr := justAddr j
+    if addr != 0 then
+      if let some e := (← nodeCache.get)[addr]? then
+        return e
+    let e ← proofMemoStep v assumptions assumCache nodeCache j
+    if addr != 0 then
+      nodeCache.modify fun m => m.insert addr e
+    return e
+
+private partial def proofMemoStep (v : Expr) (assumptions : Array Proof)
+    (assumCache : IO.Ref (Array (Option Expr)))
+    (nodeCache : IO.Ref (Std.HashMap USize Expr))
+    : {s : Constraint} → {c : Coeffs} → Justification s c → OmegaM Expr
+  | _, _, .assumption _ _ _ => unreachable!
+  | _, _, @tidy s' c' j' =>
+    return tidyProof s' c' v (← proofMemoAux v assumptions assumCache nodeCache j')
+  | _, _, @combine s' t' c' j' k' =>
+    return combineProof s' t' c' v
+      (← proofMemoAux v assumptions assumCache nodeCache j')
+      (← proofMemoAux v assumptions assumCache nodeCache k')
+  | _, _, @combo s' t' x' y' a j' b k' =>
+    return comboProof s' t' a x' b y' v
+      (← proofMemoAux v assumptions assumCache nodeCache j')
+      (← proofMemoAux v assumptions assumCache nodeCache k')
+  | _, _, @bmod m r i x' j' => do
+    bmodProof m r i x' v (← proofMemoAux v assumptions assumCache nodeCache j')
+
+end
+
+/-- DAG-memoized proof construction: evaluates each assumption and shared justification node once,
+preserving pointer sharing across the resulting `Expr`. -/
+private def proofMemo {s c} (j : Justification s c) (v : Expr) (assumptions : Array Proof) : Proof := do
+  let assumCache ← IO.mkRef (Array.replicate assumptions.size none)
+  let nodeCache ← IO.mkRef ({} : Std.HashMap USize Expr)
+  proofMemoAux v assumptions assumCache nodeCache j
+
 end Justification
 
 /-- A `Justification` bundled together with its parameters. -/
@@ -217,7 +272,7 @@ and constructs a proof of `False`.
 -/
 def proveFalse {s x} (j : Justification s x) (assumptions : Array Proof) : Proof := do
   let v := ← atomsCoeffs
-  let prf ← j.proof v assumptions
+  let prf ← j.proofMemo v assumptions
   let x := toExpr x
   let s := toExpr s
   let impossible ←
@@ -531,21 +586,85 @@ def fourierMotzkinSelect (data : Array FourierMotzkinData) : MetaM FourierMotzki
   trace[omega] "Selected variable {data[bestIdx]!.var}."
   return data[bestIdx]!
 
+private def fourierMotzkinFast (p : Problem) : MetaM Problem := do
+  let n := p.numVars
+  let mut lowerCount := Array.replicate n 0
+  let mut upperCount := Array.replicate n 0
+  let mut lowerExact := Array.replicate n true
+  let mut upperExact := Array.replicate n true
+  for (_, ⟨xs, s, _⟩) in p.constraints do
+    let hasLo := s.lowerBound.isSome
+    let hasHi := s.upperBound.isSome
+    let mut i := 0
+    for x in xs do
+      if x != 0 && i < n then
+        let isUnit := x.natAbs == 1
+        let pos := x > 0
+        if (if pos then hasLo else hasHi) then
+          let c := lowerCount[i]!
+          lowerCount := lowerCount.set! i (c + 1)
+          if !isUnit then lowerExact := lowerExact.set! i false
+        if (if pos then hasHi else hasLo) then
+          let c := upperCount[i]!
+          upperCount := upperCount.set! i (c + 1)
+          if !isUnit then upperExact := upperExact.set! i false
+      i := i + 1
+  if ← isTracingEnabledFor `omega then
+    let mut triples : Array (Nat × Nat × Bool) := #[]
+    for i in *...n do
+      let lc := lowerCount[i]!
+      let uc := upperCount[i]!
+      if lc > 0 || uc > 0 then
+        triples := triples.push (i, lc * uc, lowerExact[i]! || upperExact[i]!)
+    trace[omega] "Selecting variable to eliminate from (idx, size, exact) triples:\n{triples}"
+  let mut bestVar := 0
+  let mut bestSize := 0
+  let mut bestExact := false
+  let mut found := false
+  for i in *...n do
+    let lc := lowerCount[i]!
+    let uc := upperCount[i]!
+    if lc > 0 || uc > 0 then
+      let size := lc * uc
+      let exact := lowerExact[i]! || upperExact[i]!
+      if size == 0 then
+        bestVar := i
+        found := true
+        break
+      if !found || (!bestExact && exact) || (bestExact == exact && size < bestSize) then
+        bestVar := i
+        bestSize := size
+        bestExact := exact
+        found := true
+  let mut r : Problem := { assumptions := p.assumptions, eliminations := p.eliminations }
+  if !found then
+    return r
+  trace[omega] "Selected variable {bestVar}."
+  let mut lower : Array (Fact × Int) := Array.mkEmpty lowerCount[bestVar]!
+  let mut upper : Array (Fact × Int) := Array.mkEmpty upperCount[bestVar]!
+  for (_, f@⟨xs, s, _⟩) in p.constraints do
+    let x := Coeffs.get xs bestVar
+    if x == 0 then
+      r := r.insertConstraint f
+    else
+      let pos := x > 0
+      if (if pos then s.lowerBound.isSome else s.upperBound.isSome) then
+        lower := lower.push (f, x)
+      if (if pos then s.upperBound.isSome else s.lowerBound.isSome) then
+        upper := upper.push (f, x)
+  for (f, b) in lower do
+    for (g, a) in upper do
+      r := r.addConstraint (Fact.combo a f (-b) g).tidy
+      if !r.possible then
+        return r
+  return r
+
 /--
 Run Fourier-Motzkin elimination on one variable.
 -/
 -- This is only in MetaM to enable tracing.
-def fourierMotzkin (p : Problem) : MetaM Problem := do
-  let data := p.fourierMotzkinData
-  -- Now perform the elimination.
-  let ⟨_, irrelevant, lower, upper, _, _⟩ ← fourierMotzkinSelect data
-  let mut r : Problem := { assumptions := p.assumptions, eliminations := p.eliminations }
-  for f in irrelevant do
-    r := r.insertConstraint f
-  for ⟨f, b⟩ in lower do
-    for ⟨g, a⟩ in upper do
-      r := r.addConstraint (Fact.combo a f (-b) g).tidy
-  return r
+def fourierMotzkin (p : Problem) : MetaM Problem :=
+  p.fourierMotzkinFast
 
 mutual
 

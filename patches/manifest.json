@@ -14,6 +14,7 @@
     "compiler/src/kernel/flat_expr_map.h",
     "compiler/src/kernel/kernel_lctx.h",
     "compiler/src/kernel/reduction_rule.h",
+    "compiler/src/library/import_constants.cpp",
     "compiler/src/library/ir_bytecode.h",
     "compiler/src/library/phashmap_lookup.h",
     "compiler/src/library/used_constants.cpp",

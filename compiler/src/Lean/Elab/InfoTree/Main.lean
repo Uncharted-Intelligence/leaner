@@ -232,13 +232,14 @@ def addCompletionInfo (info : CompletionInfo) : m Unit := do
 
 def addConstInfo [MonadEnv m] [MonadError m]
     (stx : Syntax) (n : Name) (expectedType? : Option Expr := none) : m Unit := do
-  pushInfoLeaf <| .ofTermInfo {
-    elaborator := .anonymous
-    lctx := .empty
-    expr := (← mkConstWithLevelParams n)
-    stx
-    expectedType?
-  }
+  if (← getInfoState).enabled then
+    pushInfoLeaf <| .ofTermInfo {
+      elaborator := .anonymous
+      lctx := .empty
+      expr := (← mkConstWithLevelParams n)
+      stx
+      expectedType?
+    }
 
 /-- This does the same job as `realizeGlobalConstNoOverload`; resolving an identifier
 syntax to a unique fully resolved name or throwing if there are ambiguities.

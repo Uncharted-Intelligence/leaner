@@ -79,9 +79,15 @@ def fixLevelParams (preDefs : Array PreDefinition) (scopeLevelNames allUserLevel
       let levelParams ← getLevelParamsPreDecls preDefs scopeLevelNames allUserLevelNames
       let us := levelParams.map mkLevelParam
       let fixExpr (e : Expr) : Expr :=
-        e.replace fun c => match c with
-          | Expr.const declName _ => if preDefs.any fun preDef => preDef.declName == declName then some $ Lean.mkConst declName us else none
-          | _ => none
+        if preDefs.size == 1 then
+          let targetName := preDefs[0]!.declName
+          e.replace fun c => match c with
+            | Expr.const declName _ => if declName == targetName then some (Lean.mkConst declName us) else none
+            | _ => none
+        else
+          e.replace fun c => match c with
+            | Expr.const declName _ => if preDefs.any fun preDef => preDef.declName == declName then some $ Lean.mkConst declName us else none
+            | _ => none
       return preDefs.map fun preDef =>
         { preDef with
           type        := fixExpr preDef.type,
@@ -172,8 +178,9 @@ Adds constant info to the definition name. This should occur after executing pos
 attributes, in case they have an effect on hovers.
 -/
 def addPreDefInfo (preDef : PreDefinition) : TermElabM Unit := do
-  withSaveInfoContext do  -- save new env that includes docstring and constant
-    addTermInfo' preDef.ref (← mkConstWithLevelParams preDef.declName) (isBinder := true)
+  if (← getInfoState).enabled then
+    withSaveInfoContext do  -- save new env that includes docstring and constant
+      addTermInfo' preDef.ref (← mkConstWithLevelParams preDef.declName) (isBinder := true)
 
 
 private def addNonRecAux (docCtx : LocalContext × LocalInstances) (preDef : PreDefinition) (compile : Bool)

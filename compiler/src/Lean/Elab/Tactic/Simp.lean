@@ -13,6 +13,8 @@ public import Lean.Elab.BuiltinNotation
 public import Lean.Elab.Tactic.Location
 import Lean.Meta.Check
 import Lean.Elab.ConfigEval
+import Lean.DefEqAttrib
+import Lean.ReducibilityAttrs
 
 public section
 
@@ -481,16 +483,16 @@ where
   /-- If `zetaDelta := false`, create a `FVarId` set with all local let declarations in the `simp` argument list. -/
   toZetaDeltaSet (stx : Syntax) (ctx : Simp.Context) : TacticM FVarIdSet := do
     if ctx.config.zetaDelta then return {}
-    Term.withoutCheckDeprecated do -- We do not want to report deprecated constants in the first pass
-      let mut s : FVarIdSet := {}
-      for arg in stx[1].getSepArgs do
-        if arg.getKind == ``Lean.Parser.Tactic.simpLemma then
-          if arg[0].isNone && arg[1].isNone then
-            let term := arg[2]
-            let .expr (.fvar fvarId) ← resolveSimpIdTheorem? term | pure ()
-            if (← fvarId.getDecl).isLet then
-              s := s.insert fvarId
-      return s
+    let mut s : FVarIdSet := {}
+    for arg in stx[1].getSepArgs do
+      if arg.getKind == ``Lean.Parser.Tactic.simpLemma then
+        if arg[0].isNone && arg[1].isNone then
+          let term := arg[2]
+          if let .ident _ _ _ [] := term then
+            if let some (.fvar fvarId) ← Term.isLocalIdent? term then
+              if (← fvarId.getDecl).isLet then
+                s := s.insert fvarId
+    return s
 
 /-- Position for the `[..]` child syntax in the `simp` tactic. -/
 def simpParamsPos := 4
@@ -512,6 +514,56 @@ def setSimpParams (stx : TSyntax `tactic) (params : Array Syntax) : TSyntax `tac
     ⟨stx.raw.setArg simpParamsPos (mkNullNode paramsStx)⟩
 
 @[inline] def simpOnlyBuiltins : List Name := [``eq_self, ``iff_self]
+
+private unsafe def sameObjUnsafe {α : Type u} (a b : @& α) : Bool := ptrEq a b
+
+@[implemented_by sameObjUnsafe]
+private def sameObj {α : Type u} (_a _b : @& α) : Bool := false
+
+private structure SimpOnlyBuiltinsCache where
+  env : Environment
+  useDefEqAttr : Bool
+  eqSelfRfl : Bool
+  iffSelfRfl : Bool
+  eqSelfBackwardRfl : Bool
+  iffSelfBackwardRfl : Bool
+  thms : SimpTheorems
+
+private builtin_initialize simpOnlyBuiltinsCacheRef : IO.Ref (Option SimpOnlyBuiltinsCache) ← IO.mkRef none
+
+private def getSimpOnlyBuiltins : MetaM SimpTheorems := do
+  let opts ← getOptions
+  if !simp.rfl.checkTransparency.get opts && !(← isDiagnosticsEnabled) && !opts.hasTrace &&
+      !(← read).hasCustomCanUnfoldPredicate then
+    let env ← getEnv
+    let useDefEqAttr := backward.dsimp.useDefEqAttr.get opts
+    if let some c ← simpOnlyBuiltinsCacheRef.get then
+      if c.useDefEqAttr == useDefEqAttr then
+        if sameObj c.env env then
+          return c.thms
+        if useDefEqAttr && c.env.isExporting == env.isExporting &&
+            sameObj (reducibilityExtraExt.getState c.env) (reducibilityExtraExt.getState env) &&
+            env.contains ``eq_self && env.contains ``iff_self &&
+            defeqAttr.hasTag env ``eq_self == c.eqSelfRfl &&
+            defeqAttr.hasTag env ``iff_self == c.iffSelfRfl &&
+            backwardDefeqAttr.hasTag env ``eq_self == c.eqSelfBackwardRfl &&
+            backwardDefeqAttr.hasTag env ``iff_self == c.iffSelfBackwardRfl then
+          return c.thms
+    let thms ← simpOnlyBuiltins.foldlM (·.addConst ·) ({} : SimpTheorems)
+    let envAfter ← getEnv
+    if sameObj env envAfter then
+      simpOnlyBuiltinsCacheRef.set <| some {
+        env := envAfter
+        useDefEqAttr
+        eqSelfRfl := defeqAttr.hasTag envAfter ``eq_self
+        iffSelfRfl := defeqAttr.hasTag envAfter ``iff_self
+        eqSelfBackwardRfl := backwardDefeqAttr.hasTag envAfter ``eq_self
+        iffSelfBackwardRfl := backwardDefeqAttr.hasTag envAfter ``iff_self
+        thms
+      }
+    return thms
+  else
+    simpOnlyBuiltins.foldlM (·.addConst ·) ({} : SimpTheorems)
 
 structure MkSimpContextResult where
   ctx              : Simp.Context
@@ -564,7 +616,7 @@ def mkSimpContext (stx : Syntax) (eraseLocal : Bool) (kind := SimpKind.simp)
   let dischargeWrapper ← mkDischargeWrapper stx[2]
   let simpOnly := !stx[simpOnlyPos].isNone
   let mut simpTheorems ← if simpOnly then
-    simpOnlyBuiltins.foldlM (·.addConst ·) ({} : SimpTheorems)
+    getSimpOnlyBuiltins
   else
     simpTheorems
   let simprocs ← if simpOnly then pure {} else Simp.getSimprocs

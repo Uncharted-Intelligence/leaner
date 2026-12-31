@@ -2,6 +2,7 @@
 Copyright (c) 2019 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 prelude
@@ -92,20 +93,74 @@ def Instances.erase [Monad m] [MonadError m] (d : Instances) (declName : Name) :
     throwError "`{.ofConstName declName}` does not have [instance] attribute"
   return d.eraseCore declName
 
+private def addImportedInstances (as : Array (Array (ScopedEnvExtension.Entry InstanceEntry))) : Instances := Id.run do
+  let mut total := 0
+  for a in as do
+    for e in a do
+      if e matches .global _ then
+        total := total + 1
+  let mut entries : Array (Array InstanceKey × InstanceEntry) := Array.mkEmpty total
+  let mut instanceNames : PHashMap Name InstanceEntry := {}
+  for a in as do
+    for e in a do
+      if let .global inst := e then
+        entries := entries.push (inst.keys, inst)
+        if let some n := inst.globalName? then
+          instanceNames := instanceNames.insert n inst
+  return {
+    discrTree := DiscrTree.insertImportedBulk entries
+    instanceNames
+    erased := {}
+  }
+
 builtin_initialize instanceExtension : SimpleScopedEnvExtension InstanceEntry Instances ←
-  registerSimpleScopedEnvExtension {
+  registerSimpleScopedEnvExtensionWithBulk {
     initial  := {}
     addEntry := addInstanceEntry
     exportEntry? := fun _ e =>
       if e.globalName?.any (!isPrivateName ·) then .uniform (some e)
       else ⟨none, none, some e⟩
-  }
+  } addImportedInstances
 
-private def mkInstanceKey (e : Expr) : MetaM (Array InstanceKey) := do
-  let type ← inferType e
+private def mkInstanceKeyCore (type : Expr) : MetaM (Array InstanceKey) := do
   withNewMCtxDepth do
     let (_, _, type) ← forallMetaTelescopeReducing type
     DiscrTree.mkPath type
+
+private def mkInstanceKey (e : Expr) : MetaM (Array InstanceKey) := do
+  mkInstanceKeyCore (← inferType e)
+
+private unsafe def sameEnvUnsafe (a b : @& Environment) : Bool := ptrEq a b
+
+@[implemented_by sameEnvUnsafe]
+private def sameEnv (_a _b : @& Environment) : Bool := false
+
+private builtin_initialize semiOutParamCacheRef : IO.Ref (Option (Environment × Std.HashMap Name (Array Nat))) ← IO.mkRef none
+
+private def getSemiOutParamPositionsForClass (className : Name) (fn : Expr) : MetaM (Array Nat) := do
+  let canCache := !(← read).hasCustomCanUnfoldPredicate && !(← isDiagnosticsEnabled)
+  let env ← getEnv
+  if canCache then
+    if let some (cachedEnv, map) ← semiOutParamCacheRef.get then
+      if sameEnv cachedEnv env then
+        if let some pos := map[className]? then
+          return pos
+  let pos ← forallTelescopeReducing (← inferType fn) fun args _ => do
+    let mut pos := (getOutParamPositions? env className).getD #[]
+    for arg in args, i in *...args.size do
+      if (← inferType arg).isAppOf ``semiOutParam then
+        pos := pos.push i
+    return pos
+  if canCache then
+    let envAfter ← getEnv
+    if sameEnv env envAfter then
+      semiOutParamCacheRef.modify fun cached =>
+        let map := match cached with
+          | some (cachedEnv, map) =>
+            if sameEnv cachedEnv envAfter && map.size < 4096 then map else {}
+          | none => {}
+        some (envAfter, map.insert className pos)
+  return pos
 
 /--
 Compute the order the arguments of `inst` should be synthesized.
@@ -147,20 +202,15 @@ To ensure `computeSynthOrder` works as expected, we should take
 this change into account while processing field `self`.
 This field is the one at position `projInfo?.numParams`.
 -/
-private partial def computeSynthOrder (inst : Expr) (projInfo? : Option ProjectionFunctionInfo) : MetaM (Array Nat) :=
+private partial def computeSynthOrderCore (inst : Expr) (instTy : Expr) (projInfo? : Option ProjectionFunctionInfo) : MetaM (Array Nat) :=
   withReducible do
-  let instTy ← inferType inst
 
   -- Gets positions of all out- and semi-out-params of `classTy`
   -- (where `classTy` is e.g. something like `Inhabited Nat`)
-  let rec getSemiOutParamPositionsOf (classTy : Expr) : MetaM (Array Nat) := do
-    if let .const className .. := classTy.getAppFn then
-      forallTelescopeReducing (← inferType classTy.getAppFn) fun args _ => do
-      let mut pos := (getOutParamPositions? (← getEnv) className).getD #[]
-      for arg in args, i in *...args.size do
-        if (← inferType arg).isAppOf ``semiOutParam then
-          pos := pos.push i
-      return pos
+  let getSemiOutParamPositionsOf (classTy : Expr) : MetaM (Array Nat) := do
+    let fn := classTy.getAppFn
+    if let .const className .. := fn then
+      getSemiOutParamPositionsForClass className fn
     else
       return #[]
 
@@ -171,13 +221,26 @@ private partial def computeSynthOrder (inst : Expr) (projInfo? : Option Projecti
   let (argMVars, argBIs, ty) ← forallMetaTelescopeReducing instTy
   let ty ← whnf ty
   forallTelescopeReducing instTy fun argVars _ => do
+  let argMVarMap : Std.HashMap MVarId Nat := Id.run do
+    if argMVars.size <= 8 then
+      return {}
+    let mut m : Std.HashMap MVarId Nat := .emptyWithCapacity argMVars.size
+    for h : i in *...argMVars.size do
+      m := m.insert argMVars[i].mvarId! i
+    return m
+  let findArgMVarIdx (mvarId : MVarId) : Option Nat :=
+    if argMVars.size <= 8 then
+      argMVars.findIdx? (·.mvarId! == mvarId)
+    else
+      argMVarMap[mvarId]?
 
   -- Assigns all mvars from argMVars in e by the corresponding fvar.
   let rec assignMVarsIn (e : Expr) : MetaM Unit := do
     for mvarId in ← getMVars e do
-      if let some i := argMVars.findIdx? (·.mvarId! == mvarId) then
-        mvarId.assign argVars[i]!
-      assignMVarsIn (← inferType (.mvar mvarId))
+      unless ← mvarId.isAssigned do
+        if let some i := findArgMVarIdx mvarId then
+          mvarId.assign argVars[i]!
+        assignMVarsIn (← inferType (.mvar mvarId))
 
   -- We start by assigning all metavariables in non-out-params of the return value.
   -- These are assumed to not be mvars during TC search (or at least not assignable)
@@ -267,12 +330,14 @@ def checkImpossibleInstance (cinfo : ConstantInfo): MetaM Unit := do
         typeclass synthesis."
       if cinfo.type.hasSorry then logWarning msg else throwError msg
 
-def checkNonClassInstance (c : Expr) : MetaM Unit := do
-  let type ← inferType c
+private def checkNonClassInstanceCore (c : Expr) (type : Expr) : MetaM Unit := do
   forallTelescopeReducing type fun _ target => do
     unless (← isClass? target).isSome do
       throwError m!"The declaration `{c}` should not be an instance as its return type `{target}` \
       is not a type class."
+
+def checkNonClassInstance (c : Expr) : MetaM Unit := do
+  checkNonClassInstanceCore c (← inferType c)
 
 -- This option is registered in Lean.Elab.MutualDef.
 private def warnClassDefReducibility : Lean.Option Bool := {
@@ -281,17 +346,16 @@ private def warnClassDefReducibility : Lean.Option Bool := {
 }
 
 def addInstance (declName : Name) (attrKind : AttributeKind) (prio : Nat) : MetaM Unit := do
-  let c ← mkConstWithLevelParams declName
   let cinfo ← getConstInfo declName
+  let c := mkConst declName (cinfo.levelParams.map mkLevelParam)
   -- If there is a sorry, we skip the `NonClassInstance` and `ImpossibleInstance` checks completely
   unless cinfo.type.hasSorry do
-    checkNonClassInstance c
+    checkNonClassInstanceCore c cinfo.type
     checkImpossibleInstance cinfo
-  let keys ← mkInstanceKey c
+  let keys ← mkInstanceKeyCore cinfo.type
   let status ← getReducibilityStatus declName
   if status == .semireducible then do
-    let info ← getConstInfo declName
-    if info.isDefinition then
+    if cinfo.isDefinition then
       if warnClassDefReducibility.get (← getOptions) then
         logWarning m!"Definition `{declName}` of class type is semireducible. \
 Most type class instances should be instance-reducible, so consider marking this
@@ -300,7 +364,7 @@ this warning can be disabled with `set_option warn.classDefReducibility false`."
     else if wasOriginallyDefn (← getEnv) declName then
       logWarning m!"instance `{declName}` must be marked with `@[expose]`"
   let projInfo? ← getProjectionFnInfo? declName
-  let synthOrder ← computeSynthOrder c projInfo?
+  let synthOrder ← computeSynthOrderCore c cinfo.type projInfo?
   instanceExtension.add { keys, val := c, priority := prio, globalName? := declName, attrKind, synthOrder } attrKind
 
 /-

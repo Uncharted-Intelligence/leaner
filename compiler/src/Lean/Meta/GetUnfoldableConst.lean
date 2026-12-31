@@ -131,14 +131,27 @@ A constant that is not there takes the longest search, through the asynchronous 
   discard <| unfoldableStore declName env lookup answer
   return answer
 
-/--
-As with `getUnfoldableConst?` but return `none` instead of failing if the constant is not found.
--/
-def getUnfoldableConstNoEx? (constName : Name) : MetaM (Option ConstantInfo) := do
+private def getUnfoldableConstNoExCore? (constName : Name) : MetaM (Option ConstantInfo) := do
   match (← getEnv).find? constName with
   | some (.thmInfo _)          => return none
   | some (info@(.defnInfo _)) => if (← canUnfold info) then return info else return none
   | some (.axiomInfo _)       => recordUnfoldAxiom constName; return none
   | _                         => return none
+
+/--
+As with `getUnfoldableConst?` but return `none` instead of failing if the constant is not found.
+-/
+def getUnfoldableConstNoEx? (constName : Name) : MetaM (Option ConstantInfo) := do
+  let setting ← unfoldableSetting
+  if setting == 0 || (← isDiagnosticsEnabled) then
+    return ← getUnfoldableConstNoExCore? constName
+  -- Offset by 16 (disjoint from `getUnfoldableConst?` settings 1..12 and `smartUnfoldingLookup` 32)
+  -- so missing-constant `none` entries never mask `getUnfoldableConst?` unknown-constant errors.
+  let noExSetting := setting + 16
+  let env ← getEnv
+  if let some answer ← unfoldableFind constName env noExSetting then return answer
+  let answer ← getUnfoldableConstNoExCore? constName
+  discard <| unfoldableStore constName env noExSetting answer
+  return answer
 
 end Meta

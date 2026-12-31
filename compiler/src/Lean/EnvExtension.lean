@@ -41,8 +41,10 @@ def SimplePersistentEnvExtension.replayOfFilter (p : σ → α → Bool)
     let newEntries := newEntries.filter (p s)
     (newEntries, newEntries.foldl (init := s) addEntryFn)
 
-def registerSimplePersistentEnvExtension {α σ : Type} [Inhabited σ] (descr : SimplePersistentEnvExtensionDescr α σ) : IO (SimplePersistentEnvExtension α σ) :=
-  registerPersistentEnvExtension {
+private def registerSimplePersistentEnvExtensionCore {α σ : Type} [Inhabited σ]
+    (descr : SimplePersistentEnvExtensionDescr α σ) (registerPure : Bool) :
+    IO (SimplePersistentEnvExtension α σ) := do
+  let ext ← registerPersistentEnvExtension {
     name            := descr.name,
     mkInitial       := pure ([], descr.addImportedFn #[]),
     addImportedFn   := fun as => pure ([], descr.addImportedFn as),
@@ -58,6 +60,15 @@ def registerSimplePersistentEnvExtension {α σ : Type} [Inhabited σ] (descr : 
       let (newEntries, s) := replay newEntries newState.2 s
       (newEntries ++ entries, s)
   }
+  if registerPure then
+    registerPurePersistentEnvExtension descr.name
+      (addImportedPure := fun as => unsafe unsafeCast (([] : List α), descr.addImportedFn (unsafe unsafeCast as)))
+      (isScoped := false)
+      (emptyExportWhenUntouched := false)
+  return ext
+
+def registerSimplePersistentEnvExtension {α σ : Type} [Inhabited σ] (descr : SimplePersistentEnvExtensionDescr α σ) : IO (SimplePersistentEnvExtension α σ) :=
+  registerSimplePersistentEnvExtensionCore descr (registerPure := true)
 
 namespace SimplePersistentEnvExtension
 
@@ -91,7 +102,8 @@ end SimplePersistentEnvExtension
 
 def mkTagDeclarationExtension (name : Name := by exact decl_name%)
   (asyncMode : EnvExtension.AsyncMode := .mainOnly) : IO TagDeclarationExtension :=
-  registerSimplePersistentEnvExtension {
+  -- `addImportedFn` is a constant `{}`; skip lazy thunk overhead.
+  registerSimplePersistentEnvExtensionCore (registerPure := false) {
     name          := name,
     addImportedFn := fun _ => {},
     addEntryFn    := fun s n => s.insert n,

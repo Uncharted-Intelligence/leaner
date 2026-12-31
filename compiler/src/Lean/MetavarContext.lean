@@ -591,12 +591,21 @@ To avoid this term eta-expanded term, we apply beta-reduction when instantiating
 This operation is performed at `instantiateExprMVars`, `elimMVarDeps`, and `levelMVarToParam`.
 -/
 
+private unsafe def sameMCtxUnsafe (a b : @& MetavarContext) : Bool := ptrEq a b
+
+@[implemented_by sameMCtxUnsafe]
+private def sameMCtx (_a _b : @& MetavarContext) : Bool := false
+
 @[extern "lean_instantiate_level_mvars"]
 opaque instantiateLevelMVarsImp (mctx : MetavarContext) (l : Level) : MetavarContext × Level
 
 partial def instantiateLevelMVars [Monad m] [MonadMCtx m] (l : Level) : m Level := do
-  let (mctx, lNew) := instantiateLevelMVarsImp (← getMCtx) l
-  setMCtx mctx
+  if !l.hasMVar then
+    return l
+  let mctx0 ← getMCtx
+  let (mctx, lNew) := instantiateLevelMVarsImp mctx0 l
+  unless sameMCtx mctx0 mctx do
+    setMCtx mctx
   return lNew
 
 @[extern "lean_instantiate_expr_mvars"]
@@ -604,8 +613,12 @@ opaque instantiateExprMVarsImp (mctx : MetavarContext) (e : Expr) : MetavarConte
 
 /-- instantiateExprMVars main function -/
 def instantiateExprMVars [Monad m] [MonadMCtx m] (e : Expr) : m Expr := do
-  let (mctx, eNew) := instantiateExprMVarsImp (← getMCtx) e
-  setMCtx mctx
+  if !e.hasMVar then
+    return e
+  let mctx0 ← getMCtx
+  let (mctx, eNew) := instantiateExprMVarsImp mctx0 e
+  unless sameMCtx mctx0 mctx do
+    setMCtx mctx
   return eNew
 
 instance : MonadMCtx (StateRefT MetavarContext (ST ω)) where
@@ -664,8 +677,10 @@ def instantiateMVars [Monad m] [MonadMCtx m] (e : Expr) : m Expr := do
   if !e.hasMVar then
     return e
   else
-    let (r, mctx) := instantiateMVarsCore (← getMCtx) e
-    modifyMCtx fun _ => mctx
+    let mctx0 ← getMCtx
+    let (r, mctx) := instantiateMVarsCore mctx0 e
+    unless sameMCtx mctx0 mctx do
+      modifyMCtx fun _ => mctx
     return r
 
 def instantiateLCtxMVars [Monad m] [MonadMCtx m] (lctx : LocalContext) : m LocalContext :=

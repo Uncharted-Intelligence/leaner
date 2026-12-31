@@ -115,30 +115,20 @@ partial def isNumeral (e : Expr) : Bool :=
       else if fName == ``Nat.zero && e.getAppNumArgs == 0 then true
       else false
 
+private partial def toNatLitAux? : Expr → Option Nat
+  | .lit (.natVal n) => some n
+  | .const ``Nat.zero _ => some 0
+  | .app (.const ``Nat.succ _) a =>
+    match toNatLitAux? a with
+    | some r => some (r + 1)
+    | none   => none
+  | .app (.app (.app (.const ``OfNat.ofNat _) _) n) _ => toNatLitAux? n
+  | _ => none
+
 partial def toNatLit? (e : Expr) : Option Literal :=
-  if isNumeral e then
-    if let some n := loop e then
-      some (.natVal n)
-    else
-      none
-  else
-    none
-where
-  loop (e : Expr) : OptionT Id Nat := do
-    let f := e.getAppFn
-    match f with
-    | .lit (.natVal n) => return n
-    | .const fName .. =>
-      if fName == ``Nat.succ && e.getAppNumArgs == 1 then
-        let r ← loop e.appArg!
-        return r+1
-      else if fName == ``OfNat.ofNat && e.getAppNumArgs == 3 then
-        loop (e.getArg! 1)
-      else if fName == ``Nat.zero && e.getAppNumArgs == 0 then
-        return 0
-      else
-        failure
-    | _ => failure
+  match toNatLitAux? e with
+  | some n => some (.natVal n)
+  | none   => none
 
 def isNatType (e : Expr) : MetaM Bool :=
   return (← whnf e).isConstOf ``Nat
@@ -190,16 +180,113 @@ def elimLooseBVarsByBeta (e : Expr) : CoreM Expr :=
       else
         return .continue)
 
+private def isNonUnfoldingFVar (fvarId : FVarId) : MetaM Bool := do
+  let decl ← fvarId.getDecl
+  match decl with
+  | .ldecl (nondep := false) .. =>
+    if decl.isImplementationDetail then return false
+    if (← getConfig).zetaDelta then return false
+    return !(← read).zetaDeltaSet.contains fvarId
+  | _ => return true
+
+private def pushAppRevArgs : Expr → Array Expr → Array Expr
+  | .app f a, todo => pushAppRevArgs f (todo.push a)
+  | _, todo        => todo
+
+private def getMatchKeyExprSlow (e : Expr) (root : Bool) : MetaM (Key × Expr × Expr) := do
+  let e ← DiscrTree.reduceDT e root
+  match e.getAppFn with
+  | .lit v         => return (.lit v, e, e)
+  | .const c _     =>
+    if !root && (c == ``Nat.succ || c == ``OfNat.ofNat || c == ``Nat.zero) then
+      if let some v := toNatLit? e then
+        return (.lit v, e, e)
+    if (← getConfig).isDefEqStuckEx && e.hasExprMVar then
+      if (← isReducible c) then
+        Meta.throwIsDefEqStuck
+      else if let some matcherInfo := isMatcherAppCore? (← getEnv) e then
+        let args := e.getAppArgs
+        let start := matcherInfo.getFirstDiscrPos
+        for arg in args[start...(start + matcherInfo.numDiscrs)] do
+          if arg.hasExprMVar then
+            Meta.throwIsDefEqStuck
+      else if (← isRec c) then
+        Meta.throwIsDefEqStuck
+    return (.const c e.getAppNumArgs, e, e)
+  | .fvar fvarId   =>
+    return (.fvar fvarId e.getAppNumArgs, e, e)
+  | .mvar _        =>
+    return (.other, e, e)
+  | .proj s i _ .. =>
+    return (.proj s i e.getAppNumArgs, e, e)
+  | .forallE _ _ b _ =>
+    let b ← if b.hasLooseBVars then elimLooseBVarsByBeta b else pure b
+    if b.hasLooseBVars then
+      return (.other, e, e)
+    else
+      return (.arrow, e, b)
+  | _ =>
+    return (.other, e, e)
+
+/-- Returns `(key, reducedExpr, extra)` where for `.arrow`, `extra` is the beta-reduced body `b`. -/
+private def getMatchKeyExpr (e : Expr) (root : Bool) : MetaM (Key × Expr × Expr) := do
+  match e with
+  | .lit v => return (.lit v, e, e)
+  | .sort _ => return (.other, e, e)
+  | .forallE _ _ b _ =>
+    let b ← if b.hasLooseBVars then elimLooseBVarsByBeta b else pure b
+    if b.hasLooseBVars then
+      return (.other, e, e)
+    else
+      return (.arrow, e, b)
+  | .fvar fvarId =>
+    if ← isNonUnfoldingFVar fvarId then
+      return (.fvar fvarId 0, e, e)
+    getMatchKeyExprSlow e root
+  | .const c _ =>
+    if ← DiscrTree.isRigidConstAtReducible c then
+      if !root && c == ``Nat.zero then
+        return (.lit (.natVal 0), e, e)
+      return (.const c 0, e, e)
+    getMatchKeyExprSlow e root
+  | .app .. =>
+    match e.getAppFn with
+    | .const c _ =>
+      if ← DiscrTree.isRigidConstAtReducible c then
+        if !root && (c == ``Nat.succ || c == ``OfNat.ofNat) then
+          if let some v := toNatLit? e then
+            return (.lit v, e, e)
+        return (.const c e.getAppNumArgs, e, e)
+      getMatchKeyExprSlow e root
+    | .fvar fvarId =>
+      if (← getConfig).transparency == .reducible && (← isNonUnfoldingFVar fvarId) then
+        return (.fvar fvarId e.getAppNumArgs, e, e)
+      getMatchKeyExprSlow e root
+    | _ => getMatchKeyExprSlow e root
+  | _ => getMatchKeyExprSlow e root
+
+private def pushLazyKeyArgs (k : Key) (e extra : Expr) (todo : Array Expr) : Array Expr :=
+  match k with
+  | .const _ 0 | .fvar _ 0 | .lit _ | .star | .other => todo
+  | .const _ _ | .fvar _ _ => pushAppRevArgs e todo
+  | .arrow =>
+    match e with
+    | .forallE _ d _ _ => (todo.push d).push extra
+    | _ => todo
+  | .proj _ _ _ =>
+    match e.getAppFn with
+    | .proj _ _ a => pushAppRevArgs e (todo.push a)
+    | _ => todo
+
 def getKeyArgs (e : Expr) (isMatch root : Bool) :
     MetaM (Key × Array Expr) := do
   let e ← DiscrTree.reduceDT e root
-  unless root do
-    -- See pushArgs
-    if let some v := toNatLit? e then
-      return (.lit v, #[])
   match e.getAppFn with
   | .lit v         => return (.lit v, #[])
   | .const c _     =>
+    if !root && (c == ``Nat.succ || c == ``OfNat.ofNat || c == ``Nat.zero) then
+      if let some v := toNatLit? e then
+        return (.lit v, #[])
     if (← getConfig).isDefEqStuckEx && e.hasExprMVar then
       if (← isReducible c) then
         /- `e` is a term `c ...` s.t. `c` is reducible and `e` has metavariables, but it was not
@@ -599,43 +686,40 @@ structure PartialMatch where
   c : TrieIndex
   deriving Inhabited
 
-/--
-Evaluate all partial matches and add resulting matches to `MatchResult`.
+private partial def advanceStarOnly (todo : Array Expr) (c : TrieIndex)
+    : MatchM α (Array Expr × Array α × TrieIndex × Std.HashMap Key TrieIndex) := do
+  let (vs, star, cs) ← evalNode c
+  if !todo.isEmpty && cs.isEmpty && star != 0 then
+    advanceStarOnly todo.pop star
+  else
+    return (todo, vs, star, cs)
 
-The partial matches are stored in an array that is used as a stack. When adding
-multiple partial matches to explore next, to ensure the order of results matches
-user expectations, this code must add paths we want to prioritize and return
-results earlier are added last.
--/
-partial def getMatchLoop (cases : Array PartialMatch) (result : MatchResult α) : MatchM α (MatchResult α) := do
+private partial def getMatchLoopAux (canSkipStar : Bool) (cases : Array PartialMatch) (result : MatchResult α) : MatchM α (MatchResult α) := do
   if cases.isEmpty then
     pure result
   else do
     let ca := cases.back!
     let cases := cases.pop
-    let (vs, star, cs) ← evalNode ca.c
-    if ca.todo.isEmpty then
+    let (todo, vs, star, cs) ←
+      if canSkipStar then
+        advanceStarOnly ca.todo ca.c
+      else
+        let (vs, star, cs) ← evalNode ca.c
+        pure (ca.todo, vs, star, cs)
+    if todo.isEmpty then
       let result := result.push ca.score vs
-      getMatchLoop cases result
+      getMatchLoopAux canSkipStar cases result
     else if star == 0 && cs.isEmpty then
-      getMatchLoop cases result
+      getMatchLoopAux canSkipStar cases result
     else
-      let e     := ca.todo.back!
-      let todo  := ca.todo.pop
-      /- We must always visit `Key.star` edges since they are wildcards.
-          Thus, `todo` is not used linearly when there is `Key.star` edge
-          and there is an edge for `k` and `k != Key.star`. -/
-      let pushStar (cases : Array PartialMatch) :=
-        if star = 0 then
+      let e     := todo.back!
+      let todo  := todo.pop
+      let (k, e', extra) ← MatchClone.getMatchKeyExpr e (root := false)
+      let cases :=
+        if star == 0 then
           cases
         else
           cases.push { todo, score := ca.score, c := star }
-      let pushNonStar (k : Key) (args : Array Expr) (cases : Array PartialMatch) :=
-        match cs[k]? with
-        | none   => cases
-        | some c => cases.push { todo := todo ++ args, score := ca.score + 1, c }
-      let cases := pushStar cases
-      let (k, args) ← MatchClone.getMatchKeyArgs e (root := false) (← read)
       let cases :=
         match k with
         | .star  => cases
@@ -647,11 +731,29 @@ partial def getMatchLoop (cases : Array PartialMatch) (result : MatchResult α) 
           Thus, we also visit the `Key.other` child.
         -/
         | .arrow =>
-          cases |> pushNonStar .other #[]
-                |> pushNonStar k args
+          let cases := match cs[Key.other]? with
+            | none   => cases
+            | some c => cases.push { todo, score := ca.score + 1, c }
+          match cs[k]? with
+          | none   => cases
+          | some c => cases.push { todo := MatchClone.pushLazyKeyArgs k e' extra todo, score := ca.score + 1, c }
         | _      =>
-          cases |> pushNonStar k args
-      getMatchLoop cases result
+          match cs[k]? with
+          | none   => cases
+          | some c => cases.push { todo := MatchClone.pushLazyKeyArgs k e' extra todo, score := ca.score + 1, c }
+      getMatchLoopAux canSkipStar cases result
+
+/--
+Evaluate all partial matches and add resulting matches to `MatchResult`.
+
+The partial matches are stored in an array that is used as a stack. When adding
+multiple partial matches to explore next, to ensure the order of results matches
+user expectations, this code must add paths we want to prioritize and return
+results earlier are added last.
+-/
+partial def getMatchLoop (cases : Array PartialMatch) (result : MatchResult α) : MatchM α (MatchResult α) := do
+  let canSkipStar := !(← getConfig).isDefEqStuckEx && !(← isDiagnosticsEnabled) && !(← readThe Meta.Context).trackZetaDelta
+  getMatchLoopAux canSkipStar cases result
 
 def getStarResult (root : Std.HashMap Key TrieIndex) : MatchM α (MatchResult α) :=
   match root[Key.star]? with
@@ -675,18 +777,26 @@ def pushRootCase (r : Std.HashMap Key TrieIndex) (k : Key) (args : Array Expr)
 -/
 def getMatchCore (root : Std.HashMap Key TrieIndex) (e : Expr) :
     MatchM α (MatchResult α) := do
+  if root.isEmpty then
+    return {}
   let result ← getStarResult root
-  let (k, args) ← MatchClone.getMatchKeyArgs e (root := true) (← read)
+  let (k, e', extra) ← MatchClone.getMatchKeyExpr e (root := true)
   let cases :=
     match k with
     | .star  =>
       #[]
     /- See note about "dep-arrow vs arrow" at `getMatchLoop` -/
     | .arrow =>
-      #[] |> pushRootCase root .other #[]
-          |> pushRootCase root k args
+      let cases := match root[Key.other]? with
+        | none   => #[]
+        | some c => #[{ todo := #[], score := 1, c }]
+      match root[k]? with
+      | none   => cases
+      | some c => cases.push { todo := MatchClone.pushLazyKeyArgs k e' extra (.mkEmpty initCapacity), score := 1, c }
     | _ =>
-      #[] |> pushRootCase root k args
+      match root[k]? with
+      | none   => #[]
+      | some c => #[{ todo := MatchClone.pushLazyKeyArgs k e' extra (.mkEmpty initCapacity), score := 1, c }]
   getMatchLoop cases result
 
 /--
@@ -1004,6 +1114,31 @@ def extractKeys (t : LazyDiscrTree α) (keys : List (List LazyDiscrTree.Key)) :
 def logImportFailure [Monad m] [MonadLog m] [AddMessageContext m] [MonadOptions m] (f : ImportFailure) : m Unit :=
   logError m!"Processing failure with {f.const} in {f.module}:\n  {f.exception.toMessageData}"
 
+/-- Two-pass pre-sized merge of `InitResults` tasks avoiding O(T*N) repeated reallocations on hot keys. -/
+def combinePreDiscrTrees (tasks : Array (Task (InitResults α))) : InitResults α := Id.run do
+  let results := tasks.map (·.get)
+  let mut errors : Array ImportFailure := #[]
+  let mut roots : Std.HashMap Key Nat := {}
+  let mut counts : Array Nat := #[]
+  for res in results do
+    if !res.errors.isEmpty then
+      errors := errors ++ res.errors
+    for (k, yi) in res.tree.roots do
+      let n := res.tree.tries[yi]!.size
+      match roots[k]? with
+      | none =>
+        roots := roots.insert k counts.size
+        counts := counts.push n
+      | some idx =>
+        counts := counts.modify idx (· + n)
+  let mut tries : Array (Array (LazyEntry α)) := counts.map Array.mkEmpty
+  for res in results do
+    for (k, yi) in res.tree.roots do
+      let idx := roots[k]!
+      let chunk := res.tree.tries[yi]!
+      tries := tries.modify idx (· ++ chunk)
+  return { tree := { roots, tries }, errors }
+
 /-- Create a discriminator tree for imported environment. -/
 def createImportedDiscrTree [Monad m] [MonadLog m] [AddMessageContext m] [MonadOptions m] [MonadLiftT BaseIO m]
     (cctx : Core.Context) (ngen : NameGenerator) (env : Environment)
@@ -1032,7 +1167,7 @@ def createImportedDiscrTree [Monad m] [MonadLog m] [AddMessageContext m] [MonadO
           pure tasks
     termination_by env.header.moduleData.size - idx
   let tasks ← go ngen #[] 0 0 0
-  let r := combineGet default tasks
+  let r := combinePreDiscrTrees tasks
   r.errors.forM logImportFailure
   pure <| r.tree.toLazy
 

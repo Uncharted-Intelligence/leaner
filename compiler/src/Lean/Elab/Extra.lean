@@ -205,12 +205,16 @@ where
         go e
     | _ =>
       withRef s do
-        match (← liftMacroM <| expandMacroImpl? (← getEnv) s) with
-        | some (macroName, s?) =>
-          let s' ← liftMacroM <| liftExcept s?
-          withPushMacroExpansionStack s s' do
-            return .macroExpansion macroName s s' (← go s')
-        | none => processLeaf s
+        let env ← getEnv
+        if (macroAttribute.getEntries env s.getKind).isEmpty then
+          processLeaf s
+        else
+          match (← liftMacroM <| expandMacroImpl? env s) with
+          | some (macroName, s?) =>
+            let s' ← liftMacroM <| liftExcept s?
+            withPushMacroExpansionStack s s' do
+              return .macroExpansion macroName s s' (← go s')
+          | none => processLeaf s
 
   processBinOp (ref : Syntax) (kind : BinOpKind) (f lhs rhs : Syntax) := do
     let some f ← resolveId? f | throwUnknownConstantAt f f.getId
@@ -225,7 +229,7 @@ where
 
   processLeaf (s : Syntax) := do
     let e ← elabTerm s none
-    let info ← getResetInfoTrees
+    let info ← if (← getInfoState).enabled then getResetInfoTrees else pure {}
     return .term s info e
 
 -- Auxiliary function used at `analyze`
@@ -245,6 +249,10 @@ private structure AnalyzeResult where
   hasUncomparable : Bool := false
   /-- `true` if there are any leaf terms with an unknown type (according to `isUnknown`). -/
   hasUnknown      : Bool := false
+  /-- `true` if at least one leaf needed a coercion to reach `max?`. -/
+  hasNeededCoe    : Bool := false
+  /-- `true` if any leaf type or expected type contains a metavariable. -/
+  hasMVar         : Bool := false
 
 private def isUnknown : Expr → Bool
   | .mvar ..        => true
@@ -254,13 +262,13 @@ private def isUnknown : Expr → Bool
   | _               => false
 
 private def analyze (t : Tree) (expectedType? : Option Expr) : TermElabM AnalyzeResult := do
-  let max? ←
+  let (max?, hasMVar) ←
     match expectedType? with
-    | none => pure none
+    | none => pure (none, false)
     | some expectedType =>
       let expectedType := (← instantiateMVars expectedType).cleanupAnnotations
-      if isUnknown expectedType then pure none else pure (some expectedType)
-  (go t *> get).run' { max? }
+      if isUnknown expectedType then pure (none, false) else pure (some expectedType, expectedType.hasMVar)
+  (go t *> get).run' { max?, hasMVar }
 where
    go (t : Tree) : StateRefT AnalyzeResult TermElabM Unit := do
      unless (← get).hasUncomparable do
@@ -275,9 +283,13 @@ where
          if isUnknown type then
            modify fun s => { s with hasUnknown := true }
          else
+           if type.hasMVar then
+             modify fun s => { s with hasMVar := true }
            match (← get).max? with
            | none     => modify fun s => { s with max? := type }
            | some max =>
+             if max == type then
+               return ()
              /-
               Remark: Previously, we used `withNewMCtxDepth` to prevent metavariables in `max` and `type` from being assigned.
 
@@ -306,9 +318,10 @@ where
              -/
              unless (← withNewMCtxDepth <| withConfig (fun config => { config with isDefEqStuckEx := true }) <| isDefEqGuarded max type) do
                if (← hasCoe type max) then
+                 modify fun s => { s with hasNeededCoe := true }
                  return ()
                else if (← hasCoe max type) then
-                 modify fun s => { s with max? := type }
+                 modify fun s => { s with max? := type, hasNeededCoe := true }
                else
                  trace[Elab.binop] "uncomparable types: {max}, {type}"
                  modify fun s => { s with hasUncomparable := true }
@@ -325,7 +338,9 @@ private def mkUnOp (f : Expr) (arg : Expr) : TermElabM Expr := do
 private def toExprCore (t : Tree) : TermElabM Expr := do
   match t with
   | .term _ trees e =>
-    modifyInfoState (fun s => { s with trees := s.trees ++ trees }); return e
+    unless trees.isEmpty do
+      modifyInfoState (fun s => { s with trees := s.trees ++ trees })
+    return e
   | .binop ref kind f lhs rhs =>
     withRef ref <|
       withTermInfoContext' .anonymous ref do
@@ -384,11 +399,22 @@ private def hasHeterogeneousDefaultInstances (f : Expr) (maxType : Expr) (lhs : 
   For example, suppose `maxType` is `Int`, and `f` is `HPow.hPow`. Then,
   adding coercions to `maxType` only make sense if we have an instance `HPow Int Int Int`.
 -/
+private def isStdHeteroBinOpClass (className : Name) : Bool :=
+  className == ``HAdd || className == ``HSub || className == ``HMul ||
+  className == ``HDiv || className == ``HMod || className == ``HPow ||
+  className == ``HAnd || className == ``HOr || className == ``HXor ||
+  className == ``HShiftLeft || className == ``HShiftRight || className == ``HAppend
+
 private def hasHomogeneousInstance (f : Expr) (maxType : Expr) : MetaM Bool := do
   let .const fName .. := f | return false
   let className := fName.getPrefix
   try
-    let inst ← mkAppM className #[maxType, maxType, maxType]
+    let inst ←
+      if isStdHeteroBinOpClass className then
+        let u ← getDecLevel maxType
+        pure <| mkApp3 (.const className [u, u, u]) maxType maxType maxType
+      else
+        mkAppM className #[maxType, maxType, maxType]
     return (← trySynthInstance inst) matches .some _
   catch _ =>
     return false
@@ -413,14 +439,24 @@ mutual
     Remark: if `hasHeterogeneousDefaultInstances` implementation is not good enough we should refine it in the future.
   -/
   private partial def applyCoe (t : Tree) (maxType : Expr) (isPred : Bool) : TermElabM Tree := do
-    go t none false isPred
+    let cacheRef ← IO.mkRef (#[] : Array (Name × Bool))
+    go cacheRef t none false isPred
   where
-    go (t : Tree) (f? : Option Expr) (lhs : Bool) (isPred : Bool) : TermElabM Tree := do
+    hasHomogeneousInstanceCached (cacheRef : IO.Ref (Array (Name × Bool))) (f : Expr) : TermElabM Bool := do
+      let .const fName .. := f | return false
+      let className := fName.getPrefix
+      if let some (_, res) := (← cacheRef.get).find? (·.1 == className) then
+        return res
+      let res ← hasHomogeneousInstance f maxType
+      cacheRef.modify (·.push (className, res))
+      return res
+
+    go (cacheRef : IO.Ref (Array (Name × Bool))) (t : Tree) (f? : Option Expr) (lhs : Bool) (isPred : Bool) : TermElabM Tree := do
       match t with
       | .binop ref .leftact f lhs rhs =>
-        return .binop ref .leftact f lhs (← go rhs none false false)
+        return .binop ref .leftact f lhs (← go cacheRef rhs none false false)
       | .binop ref .rightact f lhs rhs =>
-        return .binop ref .rightact f (← go lhs none false false) rhs
+        return .binop ref .rightact f (← go cacheRef lhs none false false) rhs
       | .binop ref kind f lhs rhs =>
         /-
           We only keep applying coercions to `maxType` if `f` is predicate or
@@ -428,18 +464,20 @@ mutual
 
           Remark: We assume `binrel%` elaborator is only used with homogeneous predicates.
         -/
-        if (← pure isPred <||> hasHomogeneousInstance f maxType) then
-          return .binop ref kind f (← go lhs f true false) (← go rhs f false false)
+        if isPred || (← hasHomogeneousInstanceCached cacheRef f) then
+          return .binop ref kind f (← go cacheRef lhs f true false) (← go cacheRef rhs f false false)
         else
           let r ← withRef ref do
             mkBinOp (kind == .lazy) f (← toExpr lhs none) (← toExpr rhs none)
-          let infoTrees ← getResetInfoTrees
+          let infoTrees ← if (← getInfoState).enabled then getResetInfoTrees else pure {}
           return .term ref infoTrees r
       | .unop ref f arg =>
-        return .unop ref f (← go arg none false false)
+        return .unop ref f (← go cacheRef arg none false false)
       | .term ref trees e =>
         let type := (← instantiateMVars (← inferType e)).cleanupAnnotations
         trace[Elab.binop] "visiting {e} : {type} =?= {maxType}"
+        if maxType == type then
+          return t
         if isUnknown type then
           if let some f := f? then
             if (← hasHeterogeneousDefaultInstances f maxType lhs) then
@@ -452,7 +490,7 @@ mutual
           withRef ref <| return .term ref trees (← mkCoe maxType e)
       | .macroExpansion macroName stx stx' nested =>
         withRef stx <| withPushMacroExpansionStack stx stx' do
-          return .macroExpansion macroName stx stx' (← go nested f? lhs isPred)
+          return .macroExpansion macroName stx stx' (← go cacheRef nested f? lhs isPred)
 
   private partial def toExpr (tree : Tree) (expectedType? : Option Expr) : TermElabM Expr := do
     let r ← analyze tree expectedType?
@@ -461,12 +499,17 @@ mutual
       let result ← toExprCore tree
       ensureHasType expectedType? result
     else
-      let result ← toExprCore (← applyCoe tree r.max?.get! (isPred := false))
+      let maxType := r.max?.get!
+      let result ←
+        if !r.hasUnknown && !r.hasNeededCoe && !r.hasMVar && !(← getInfoState).enabled then
+          toExprCore tree
+        else
+          toExprCore (← applyCoe tree maxType (isPred := false))
       unless r.hasUnknown do
         -- Record the resulting maxType calculation.
         -- We can do this when all the types are known, since in this case `hasUncomparable` is valid.
         -- If they're not known, recording maxType like this can lead to heterogeneous operations failing to elaborate.
-        discard <| isDefEqGuarded (← inferType result) r.max?.get!
+        discard <| isDefEqGuarded (← inferType result) maxType
       trace[Elab.binop] "result: {result}"
       ensureHasType expectedType? result
 
@@ -544,11 +587,17 @@ def elabBinRelCore (noProp : Bool) (stx : Syntax) (expectedType? : Option Expr) 
       elabAppArgs f #[] #[Arg.expr lhs, Arg.expr rhs] expectedType? (explicit := false) (ellipsis := false) (resultIsOutParamSupport := false)
     else
       let mut maxType := r.max?.get!
+      let mut changedToBool := false
       /- If `noProp == true` and `maxType` is `Prop`, then set `maxType := Bool`. `See toBoolIfNecessary` -/
       if noProp then
         if (← withNewMCtxDepth <| isDefEq maxType (mkSort Level.zero)) then
           maxType := Lean.mkConst ``Bool
-      let result ← toExprCore (← applyCoe tree maxType (isPred := true))
+          changedToBool := true
+      let result ←
+        if !r.hasUnknown && !r.hasNeededCoe && !r.hasMVar && !changedToBool && !(← getInfoState).enabled then
+          toExprCore tree
+        else
+          toExprCore (← applyCoe tree maxType (isPred := true))
       trace[Elab.binrel] "result: {result}"
       return result
   | none   => throwUnknownConstantAt stx[1] stx[1].getId

@@ -59,9 +59,18 @@ def ScopedEntries.insert (scopedEntries : ScopedEntries β) (ns : Name) (b : β)
   | none    => { map := scopedEntries.map.insert ns <| ({} : PArray β).push b }
   | some bs => { map := scopedEntries.map.insert ns <| bs.push b }
 
+private def toBulkScopedEntries {β : Type} (scopedMap : Std.HashMap Name (Array β)) : ScopedEntries β :=
+  if scopedMap.isEmpty then
+    { map := SMap.empty.switch }
+  else Id.run do
+    let mut pmap : Std.HashMap Name (PArray β) := Std.HashMap.emptyWithCapacity scopedMap.size
+    for (ns, bs) in scopedMap do
+      pmap := pmap.insert ns (Lean.Array.toPArray' bs)
+    return { map := SMap.fromHashMap pmap false }
+
 def addImportedFn (descr : Descr α β σ) (as : Array (Array (Entry α))) : ImportM (StateStack α β σ) := do
   let mut s ← descr.mkInitial
-  let mut scopedEntries : ScopedEntries β := {}
+  let mut scopedMap : Std.HashMap Name (Array β) := {}
   for a in as do
     for e in a do
       match e with
@@ -70,9 +79,37 @@ def addImportedFn (descr : Descr α β σ) (as : Array (Array (Entry α))) : Imp
         s := descr.addEntry s b
       | Entry.scoped ns a =>
         let b ← descr.ofOLeanEntry s a
-        scopedEntries := scopedEntries.insert ns b
+        scopedMap := scopedMap.alter ns fun
+          | none => some #[b]
+          | some bs => some (bs.push b)
   s := descr.finalizeImport s
-  return { stateStack := [ { state := s } ], scopedEntries := scopedEntries }
+  return { stateStack := [ { state := s } ], scopedEntries := toBulkScopedEntries scopedMap }
+
+private def buildBulkScopedEntriesPure {α : Type} (as : Array (Array (Entry α))) : ScopedEntries α := Id.run do
+  let mut scopedMap : Std.HashMap Name (Array α) := {}
+  for a in as do
+    for e in a do
+      if let Entry.scoped ns a := e then
+        scopedMap := scopedMap.alter ns fun
+          | none => some #[a]
+          | some bs => some (bs.push a)
+  return toBulkScopedEntries scopedMap
+
+private def addImportedSimplePure {α σ : Type}
+    (initial : σ) (addEntry : σ → α → σ) (finalizeImport : σ → σ)
+    (as : Array (Array (Entry α))) : StateStack α α σ := Id.run do
+  let mut s := initial
+  let mut scopedMap : Std.HashMap Name (Array α) := {}
+  for a in as do
+    for e in a do
+      match e with
+      | Entry.global a => s := addEntry s a
+      | Entry.scoped ns a =>
+        scopedMap := scopedMap.alter ns fun
+          | none => some #[a]
+          | some bs => some (bs.push a)
+  s := finalizeImport s
+  return { stateStack := [ { state := s } ], scopedEntries := toBulkScopedEntries scopedMap }
 
 def addEntryFn (descr : Descr α β σ) (s : StateStack α β σ) (e : Entry β) : StateStack α β σ :=
   match s with
@@ -123,11 +160,12 @@ structure ScopedEnvExtension (α : Type) (β : Type) (σ : Type) where
 
 builtin_initialize scopedEnvExtensionsRef : IO.Ref (Array (ScopedEnvExtension EnvExtensionEntry EnvExtensionEntry EnvExtensionState)) ← IO.mkRef #[]
 
-unsafe def registerScopedEnvExtensionUnsafe (descr : Descr α β σ) : IO (ScopedEnvExtension α β σ) := do
+private unsafe def registerScopedEnvExtensionWithAddImportedUnsafe (descr : Descr α β σ)
+    (addImported : Array (Array (Entry α)) → ImportM (StateStack α β σ)) : IO (ScopedEnvExtension α β σ) := do
   let ext ← registerPersistentEnvExtension {
     name            := descr.name
     mkInitial       := mkInitial descr
-    addImportedFn   := addImportedFn descr
+    addImportedFn   := addImported
     addEntryFn      := addEntryFn descr
     exportEntriesFnEx := exportEntriesFn descr
     statsFn         := fun s => format "number of local entries: " ++ format s.newEntries.length
@@ -141,28 +179,60 @@ unsafe def registerScopedEnvExtensionUnsafe (descr : Descr α β σ) : IO (Scope
   scopedEnvExtensionsRef.modify fun exts => exts.push (unsafeCast ext)
   return ext
 
+@[implemented_by registerScopedEnvExtensionWithAddImportedUnsafe]
+private opaque registerScopedEnvExtensionWithAddImported (descr : Descr α β σ)
+    (addImported : Array (Array (Entry α)) → ImportM (StateStack α β σ)) : IO (ScopedEnvExtension α β σ)
+
+unsafe def registerScopedEnvExtensionUnsafe (descr : Descr α β σ) : IO (ScopedEnvExtension α β σ) :=
+  registerScopedEnvExtensionWithAddImportedUnsafe descr (addImportedFn descr)
+
 @[implemented_by registerScopedEnvExtensionUnsafe]
 opaque registerScopedEnvExtension (descr : Descr α β σ) : IO (ScopedEnvExtension α β σ)
 
+private def pushScopeStack (s : StateStack α β σ) : StateStack α β σ :=
+  match s.stateStack with
+  | [] => s
+  | state :: stack => { s with stateStack := { state with delimitsLocal := true } :: state :: stack }
+
+private def popScopeStack (s : StateStack α β σ) : StateStack α β σ :=
+  match s.stateStack with
+  | _ :: state₂ :: stack => { s with stateStack := state₂ :: stack }
+  | _ => s
+
 def ScopedEnvExtension.pushScope (ext : ScopedEnvExtension α β σ) (env : Environment) : Environment :=
-  ext.ext.modifyState (asyncMode := .local) env fun s =>
-    match s.stateStack with
-    | [] => s
-    | state :: stack => { s with stateStack := { state with delimitsLocal := true } :: state :: stack }
+  ext.ext.toEnvExtension.modifyLazyOrForced (asyncMode := .local) env
+    (fun importedEntries thunk _ rawSlot =>
+      let nextThunk := unsafe mapLazySlotThunk thunk fun st =>
+        unsafeCast (pushScopeStack (unsafeCast st : StateStack α β σ))
+      unsafe mkLazyExtSlot importedEntries nextThunk (some rawSlot))
+    (fun ps => { ps with state := pushScopeStack ps.state })
 
 def ScopedEnvExtension.popScope (ext : ScopedEnvExtension α β σ) (env : Environment) : Environment :=
-  ext.ext.modifyState (asyncMode := .local) env fun s =>
-    match s.stateStack with
-    | _      :: state₂ :: stack => { s with stateStack := state₂ :: stack }
-    | _ => s
+  ext.ext.toEnvExtension.modifyLazyOrForced (asyncMode := .local) env
+    (fun importedEntries thunk parent? _ =>
+      match parent? with
+      | some prevSlot => prevSlot
+      | none =>
+        let nextThunk := unsafe mapLazySlotThunk thunk fun st =>
+          unsafeCast (popScopeStack (unsafeCast st : StateStack α β σ))
+        unsafe mkLazyExtSlot importedEntries nextThunk none)
+    (fun ps => { ps with state := popScopeStack ps.state })
 
 /-- Modifies `delimitsLocal` flag to `false` on the top `depth` entries of the state stack,
 to turn off delimiting of local entries across multiple implicit scope levels
 (e.g. those introduced by compound `namespace A.B.C` expansions).
 -/
 def ScopedEnvExtension.setDelimitsLocal (ext : ScopedEnvExtension α β σ) (env : Environment) (depth : Nat) : Environment :=
-  ext.ext.modifyState (asyncMode := .local) env fun s =>
-    {s with stateStack := go depth s.stateStack}
+  if depth == 0 then env
+  else
+    ext.ext.toEnvExtension.modifyLazyOrForced (asyncMode := .local) env
+      (fun importedEntries thunk parent? _ =>
+        let nextParent? := if depth == 1 then parent? else none
+        let nextThunk := unsafe mapLazySlotThunk thunk fun st =>
+          let s : StateStack α β σ := unsafeCast st
+          unsafeCast ({ s with stateStack := go depth s.stateStack } : StateStack α β σ)
+        unsafe mkLazyExtSlot importedEntries nextThunk nextParent?)
+      (fun ps => { ps with state := { ps.state with stateStack := go depth ps.state.stateStack } })
 where
   go : Nat → List (State σ) → List (State σ)
     | 0, stack => stack
@@ -237,22 +307,57 @@ address, such as batch checkers sharing instance answers between runs, see the s
 private def addScopedEntries {σ β : Type} (addEntry : σ → β → σ) (state : σ) (bs : PArray β) : σ :=
   bs.foldl addEntry state
 
+/-- Pointer-stable cache for deferred `activateScoped` transitions on lazy slots, keeping
+repeated `open scoped` activations in the same base environment at identical addresses for
+`SharedScope` guards while retaining key objects against ABA reuse. -/
+private builtin_initialize lazyActivationsRef :
+    IO.Ref (Std.HashMap (USize × USize) (NonScalar × NonScalar × NonScalar)) ← IO.mkRef {}
+
+private def findLazyActivation (key : USize × USize) : BaseIO (Option (NonScalar × NonScalar × NonScalar)) :=
+  return (← lazyActivationsRef.get)[key]?
+
+private def storeLazyActivation (key : USize × USize) (value : NonScalar × NonScalar × NonScalar) : BaseIO Unit :=
+  lazyActivationsRef.modify fun m => (if m.size < 2048 then m else {}).insert key value
+
+private def activateScopedStack (ext : ScopedEnvExtension α β σ) (namespaceName : Name)
+    (s : StateStack α β σ) : StateStack α β σ :=
+  match s.stateStack with
+  | top :: stack =>
+    if top.activeScopes.contains namespaceName then
+      s
+    else
+      let activeScopes := top.activeScopes.insert namespaceName
+      let top :=
+        match s.scopedEntries.map.find? namespaceName with
+        | none =>
+          { top with activeScopes := activeScopes }
+        | some bs =>
+          { state := addScopedEntries ext.descr.addEntry top.state bs, activeScopes := activeScopes }
+      { s with stateStack := top :: stack }
+  | _ => s
+
+private unsafe def activateScopedLazySlot (ext : ScopedEnvExtension α β σ)
+    (namespaceName : Name)
+    (importedEntries : Array (Array EnvExtensionEntry))
+    (thunk : Thunk EnvExtensionState)
+    (parent? : Option EnvExtensionState)
+    (rawSlot : EnvExtensionState) : EnvExtensionState :=
+  let key := (ptrAddrUnsafe rawSlot, ptrAddrUnsafe namespaceName)
+  match unsafeBaseIO (findLazyActivation key) with
+  | some (_, _, cached) => unsafeCast cached
+  | none =>
+    let nextThunk := mapLazySlotThunk thunk fun st =>
+      unsafeCast (activateScopedStack ext namespaceName (unsafeCast st : StateStack α β σ))
+    let nextSlot := mkLazyExtSlot importedEntries nextThunk parent?
+    unsafeBaseIO do
+      storeLazyActivation key (unsafeCast rawSlot, unsafeCast namespaceName, unsafeCast nextSlot)
+      return nextSlot
+
 def ScopedEnvExtension.activateScoped (ext : ScopedEnvExtension α β σ) (env : Environment) (namespaceName : Name) : Environment :=
-  ext.ext.modifyState (asyncMode := .local) env fun s =>
-    match s.stateStack with
-    | top :: stack =>
-      if top.activeScopes.contains namespaceName then
-        s
-      else
-        let activeScopes := top.activeScopes.insert namespaceName
-        let top :=
-          match s.scopedEntries.map.find? namespaceName with
-          | none =>
-            { top with activeScopes := activeScopes }
-          | some bs =>
-            { state := addScopedEntries ext.descr.addEntry top.state bs, activeScopes := activeScopes }
-        { s with stateStack := top :: stack }
-    | _ => s
+  ext.ext.toEnvExtension.modifyLazyOrForced (asyncMode := .local) env
+    (fun importedEntries thunk parent? rawSlot =>
+      unsafe activateScopedLazySlot ext namespaceName importedEntries thunk parent? rawSlot)
+    (fun ps => { ps with state := activateScopedStack ext namespaceName ps.state })
 
 def ScopedEnvExtension.modifyState (ext : ScopedEnvExtension α β σ) (env : Environment) (f : σ → σ) : Environment :=
   ext.ext.modifyState env fun s =>
@@ -289,7 +394,8 @@ structure SimpleScopedEnvExtension.Descr (α : Type) (σ : Type) where
   exportEntry?   : Environment → α → OLeanEntries (Option α) := fun _ a => .uniform (some a)
 
 def registerSimpleScopedEnvExtension (descr : SimpleScopedEnvExtension.Descr α σ) : IO (SimpleScopedEnvExtension α σ) := do
-  registerScopedEnvExtension {
+  let addImportedPure := addImportedSimplePure descr.initial descr.addEntry descr.finalizeImport
+  let ext ← registerScopedEnvExtensionWithAddImported {
     name           := descr.name
     mkInitial      := return descr.initial
     addEntry       := descr.addEntry
@@ -297,6 +403,37 @@ def registerSimpleScopedEnvExtension (descr : SimpleScopedEnvExtension.Descr α 
     ofOLeanEntry   := fun _ a => return a
     finalizeImport := descr.finalizeImport
     exportEntry?   := descr.exportEntry?
-  }
+  } (fun as => return addImportedPure as)
+  registerPurePersistentEnvExtension descr.name
+    (addImportedPure := fun as => unsafe unsafeCast (addImportedPure (unsafe unsafeCast as)))
+    (isScoped := true)
+    (emptyExportWhenUntouched := true)
+  return ext
+
+/-- Like `registerSimpleScopedEnvExtension`, but uses a caller-supplied bulk builder
+`addImportedGlobal` for imported global entries (e.g. `DiscrTree.insertImportedBulk`) while still
+using bulk `ScopedEntries` construction and pure Tier-1/Tier-2 finalization. -/
+def registerSimpleScopedEnvExtensionWithBulk {α σ : Type}
+    (descr : SimpleScopedEnvExtension.Descr α σ)
+    (addImportedGlobal : Array (Array (ScopedEnvExtension.Entry α)) → σ)
+    : IO (SimpleScopedEnvExtension α σ) := do
+  let addImportedPure (as : Array (Array (Entry α))) : StateStack α α σ :=
+    let s := descr.finalizeImport (addImportedGlobal as)
+    let scopedEntries := buildBulkScopedEntriesPure as
+    { stateStack := [ { state := s } ], scopedEntries }
+  let ext ← registerScopedEnvExtensionWithAddImported {
+    name           := descr.name
+    mkInitial      := return descr.initial
+    addEntry       := descr.addEntry
+    toOLeanEntry   := id
+    ofOLeanEntry   := fun _ a => return a
+    finalizeImport := descr.finalizeImport
+    exportEntry?   := descr.exportEntry?
+  } (fun as => return addImportedPure as)
+  registerPurePersistentEnvExtension descr.name
+    (addImportedPure := fun as => unsafe unsafeCast (addImportedPure (unsafe unsafeCast as)))
+    (isScoped := true)
+    (emptyExportWhenUntouched := true)
+  return ext
 
 end Lean

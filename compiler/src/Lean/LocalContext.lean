@@ -545,11 +545,19 @@ partial def isSubPrefixOfAux (a₁ a₂ : PArray (Option LocalDecl)) (exceptFVar
       else false
   else true
 
+private unsafe def sameLCtxUnsafe (a b : @& LocalContext) : Bool := ptrEq a b
+
+@[implemented_by sameLCtxUnsafe]
+private def sameLCtx (_a _b : @& LocalContext) : Bool := false
+
 /-- Given `lctx₁ - exceptFVars` of the form `(x_1 : A_1) ... (x_n : A_n)`, then return true
    iff there is a local context `B_1* (x_1 : A_1) ... B_n* (x_n : A_n)` which is a prefix
    of `lctx₂` where `B_i`'s are (possibly empty) sequences of local declarations. -/
 def isSubPrefixOf (lctx₁ lctx₂ : LocalContext) (exceptFVars : Array Expr := #[]) : Bool :=
-  isSubPrefixOfAux lctx₁.decls lctx₂.decls exceptFVars 0 0
+  if sameLCtx lctx₁ lctx₂ || lctx₁.decls.size == 0 then
+    true
+  else
+    isSubPrefixOfAux lctx₁.decls lctx₂.decls exceptFVars 0 0
 
 @[inline] def mkBinding (isLambda : Bool) (lctx : LocalContext) (xs : Array Expr) (b : Expr) (usedLetOnly : Bool := true) (generalizeNondepLet := false) : Expr :=
   let b := b.abstract xs

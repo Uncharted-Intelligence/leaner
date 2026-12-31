@@ -2,6 +2,7 @@
 Copyright (c) 2020 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 prelude
@@ -9,6 +10,11 @@ public import Lean.Meta.FunInfo
 import Init.Data.Range.Polymorphic.Iterators
 public section
 namespace Lean
+
+private unsafe def sameExprUnsafe (a b : @& Expr) : Bool := ptrEq a b
+
+@[implemented_by sameExprUnsafe]
+private def sameExpr (_a _b : @& Expr) : Bool := false
 
 inductive TransformStep where
   /-- Return expression without visiting any subexpressions. -/
@@ -65,7 +71,17 @@ partial def transform {m} [Monad m] [MonadLiftT CoreM m] [MonadControlT CoreM m]
         | .forallE _ d b _ => visitPost (e.updateForallE! (← visit d) (← visit b))
         | .lam _ d b _     => visitPost (e.updateLambdaE! (← visit d) (← visit b))
         | .letE _ t v b _  => visitPost (e.updateLetE! (← visit t) (← visit v) (← visit b))
-        | .app ..          => e.withApp fun f args => do visitPost (mkAppN (← visit f) (← args.mapM visit))
+        | .app ..          => e.withApp fun f args => do
+          let f' ← visit f
+          let mut changed := !sameExpr f f'
+          let mut args' := args.toVector
+          for h : i in *...args.size do
+            let arg := args'[i]
+            let arg' ← visit arg
+            if !sameExpr arg arg' then
+              changed := true
+              args' := args'.set i arg'
+          visitPost (if changed then mkAppN f' args'.toArray else e)
         | .mdata _ b       => visitPost (e.updateMData! (← visit b))
         | .proj _ _ b      => visitPost (e.updateProj! (← visit b))
         | _                => visitPost e
@@ -134,9 +150,10 @@ partial def transformWithCache {m} [Monad m] [MonadLiftT MetaM m] [MonadControlT
         | e => visitPost (← mkLetFVars (usedLetOnly := usedLetOnly) (generalizeNondepLet := false) fvars (← visit (e.instantiateRev fvars)))
       let visitApp (e : Expr) : MonadCacheT ExprStructEq Expr m Expr :=
         e.withApp fun f args => do
-        let f ← if skipConstInApp && f.isConst then pure f else visit f
+        let f' ← if skipConstInApp && f.isConst then pure f else visit f
+        let mut changed := !sameExpr f f'
         if skipInstances then
-          let infos := (← getFunInfoNArgs f args.size).paramInfo
+          let infos := (← getFunInfoNArgs f' args.size).paramInfo
           let mut args := args.toVector
           for h : i in *...args.size do
             let arg := args[i]
@@ -144,12 +161,25 @@ partial def transformWithCache {m} [Monad m] [MonadLiftT MetaM m] [MonadControlT
               let info := infos[i]
               if skipInstances && info.isInstance then
                 continue
-              args := args.set i (← visit arg)
+              let arg' ← visit arg
+              if !sameExpr arg arg' then
+                changed := true
+                args := args.set i arg'
             else
-              args := args.set i (← visit arg)
-          visitPost (mkAppN f args.toArray)
+              let arg' ← visit arg
+              if !sameExpr arg arg' then
+                changed := true
+                args := args.set i arg'
+          visitPost (if changed then mkAppN f' args.toArray else e)
         else
-          visitPost (mkAppN f (← args.mapM visit))
+          let mut args := args.toVector
+          for h : i in *...args.size do
+            let arg := args[i]
+            let arg' ← visit arg
+            if !sameExpr arg arg' then
+              changed := true
+              args := args.set i arg'
+          visitPost (if changed then mkAppN f' args.toArray else e)
       match (← pre e) with
       | .done e  => pure e
       | .visit e => visit e

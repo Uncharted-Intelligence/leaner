@@ -22,6 +22,12 @@ private structure FunInfoEnvCacheKey where
   maxArgs? : Option Nat
 deriving BEq, Hashable, TypeName
 
+private def funInfoLevel0 : Level := mkLevelParam (Name.mkNum `_funInfo 0)
+private def funInfoLevel1 : Level := mkLevelParam (Name.mkNum `_funInfo 1)
+private def funInfoLevelList0 : List Level := [funInfoLevel0]
+private def funInfoLevelList00 : List Level := [funInfoLevel0, funInfoLevel0]
+private def funInfoLevelList01 : List Level := [funInfoLevel0, funInfoLevel1]
+
 /-- `u` with its universe parameters and metavariables named by position in `atoms`. -/
 private def canonLevel (u : Level) (atoms : Array Level) : Level × Array Level :=
   match u with
@@ -39,7 +45,8 @@ private def canonLevel (u : Level) (atoms : Array Level) : Level × Array Level 
     (mkLevelIMax v w, atoms)
   | _ =>
     let i := atoms.idxOf u
-    (mkLevelParam (Name.mkNum `_funInfo i), if i < atoms.size then atoms else atoms.push u)
+    let lvl := if i == 0 then funInfoLevel0 else if i == 1 then funInfoLevel1 else mkLevelParam (Name.mkNum `_funInfo i)
+    (lvl, if i < atoms.size then atoms else atoms.push u)
 
 private builtin_initialize funInfoSharingEnabled : Bool ←
   return (← IO.getEnv "LEANER_DISABLE_FUN_INFO_SHARING") != some "1"
@@ -50,27 +57,62 @@ elaboration keeps making constants with fresh universe metavariables, each a mis
 private def canonFn (fn : Expr) : MetaM Expr := do
   let .const c ls := fn | return fn
   unless funInfoSharingEnabled && (fn.hasLevelParam || fn.hasLevelMVar) do return fn
-  let mut atoms := #[]
-  let mut canon := #[]
-  for u in ls do
-    let (u, atoms') := canonLevel (← instantiateLevelMVars u) atoms
-    atoms := atoms'
-    canon := canon.push u
-  return .const c canon.toList
+  match ls with
+  | [u] =>
+    let u ← if u.hasMVar then instantiateLevelMVars u else pure u
+    match u with
+    | .param _ | .mvar _ => return .const c funInfoLevelList0
+    | .zero => return .const c [Level.zero]
+    | _ =>
+      let (u, _) := canonLevel u #[]
+      return .const c [u]
+  | [u₁, u₂] =>
+    let u₁ ← if u₁.hasMVar then instantiateLevelMVars u₁ else pure u₁
+    let u₂ ← if u₂.hasMVar then instantiateLevelMVars u₂ else pure u₂
+    match u₁, u₂ with
+    | .param _, .param _ | .param _, .mvar _ | .mvar _, .param _ | .mvar _, .mvar _ =>
+      return .const c (if u₁ == u₂ then funInfoLevelList00 else funInfoLevelList01)
+    | _, _ =>
+      let (u₁, atoms) := canonLevel u₁ #[]
+      let (u₂, _) := canonLevel u₂ atoms
+      return .const c [u₁, u₂]
+  | _ =>
+    let mut atoms := #[]
+    let mut canon := #[]
+    for u in ls do
+      let u ← if u.hasMVar then instantiateLevelMVars u else pure u
+      let (u, atoms') := canonLevel u atoms
+      atoms := atoms'
+      canon := canon.push u
+    return .const c canon.toList
+
+/-- Normalized `configKey` for `FunInfo` caching: `getFunInfoAux` always runs under
+`withAtLeastTransparency .default`, so transparencies `< .default` share one entry; and when
+`!fn.hasMVar`, mvar-only unification flags cannot affect the result. -/
+private def funInfoConfigKey (ctx : Context) (fn : Expr) : UInt64 :=
+  let raw := ctx.configKey
+  let transp : UInt64 := if (raw &&& 7) == 0 then 0 else 1
+  if fn.hasMVar then
+    ((raw >>> 3) <<< 3) ||| transp
+  else
+    let keepMask : UInt64 := ((1 : UInt64) <<< 9) ||| ((0xF : UInt64) <<< 12) ||| ((0x7F : UInt64) <<< 17)
+    (raw &&& keepMask) ||| transp
 
 /-- The `FunInfo` of the constant `c` kept by the run's shared scope, computed by `k` if it has none. `k`
 realizes it in the environment of `c`, the same for all runs of the scope. -/
-private def sharedFunInfo (c : Name) (ls : List Level) (maxArgs? : Option Nat) (k : MetaM FunInfo) : MetaM FunInfo := do
+private def sharedFunInfo (c : Name) (ls : List Level) (maxArgs? : Option Nat) (configKey : UInt64) (k : MetaM FunInfo) : MetaM FunInfo := do
+  unless isCheckedRun (← getOptions) do return ← k
   let some scope ← sharedScope? | k
   unless scope.env.contains c do return ← k
-  let key := (c, ls, maxArgs?, (← read).configKey)
+  let key := (c, ls, maxArgs?, configKey)
   if let some info := (← scope.funInfos.get)[key]? then return info
   let info ← k
   scope.funInfos.modify fun m => (if m.size < 65536 then m else {}).insert key info
   return info
 
 @[inline] private def checkFunInfoCache (fn : Expr) (maxArgs? : Option Nat) (k : MetaM FunInfo) : MetaM FunInfo := do
-  let key ← mkInfoCacheKey fn maxArgs?
+  let configKey := funInfoConfigKey (← read) fn
+  let key := mkInfoCacheKeyWith configKey fn maxArgs?
   match (← get).cache.funInfo.find? key with
   | some finfo => return finfo
   | none       => do
@@ -83,7 +125,7 @@ private def sharedFunInfo (c : Name) (ls : List Level) (maxArgs? : Option Nat) (
           -- the same `fn` and sharing would just waste time. (`canonFn` leaves none when sharing.)
           k
         else if funInfoSharingEnabled then
-          sharedFunInfo c ls maxArgs? (realizeValue c { c, ls, maxArgs? : FunInfoEnvCacheKey } k)
+          sharedFunInfo c ls maxArgs? configKey (realizeValue c { c, ls, maxArgs? : FunInfoEnvCacheKey } k)
         else
           realizeValue c { c, ls, maxArgs? : FunInfoEnvCacheKey } k
       | _ => k
@@ -119,6 +161,40 @@ private def updateHasFwdDeps (pinfo : Array ParamInfo) (backDeps : Array Nat) : 
   backDeps.foldl (init := pinfo) fun pinfo i =>
     pinfo.modify i fun info =>
       if info.hasFwdDeps then info else { info with hasFwdDeps := true }
+
+/-- Fast syntactic filter for `isDecInst` before falling back to `forallTelescopeReducing`.
+Avoids allocating a `LocalContext` and running `whnf` on inductive/type-var parameters. -/
+private def isDecInstQuick (e : Expr) : MetaM Bool := do
+  let rec peel : Expr → Expr
+    | .forallE _ _ b _ => peel b
+    | .mdata _ b => peel b
+    | b => b
+  let b := peel e
+  match b with
+  | .sort .. | .lit .. | .lam .. | .bvar .. => return false
+  | .fvar fvarId =>
+    if (← fvarId.isLetVar (allowNondep := true)) then
+      forallTelescopeReducing e fun _ type => return type.isAppOf ``Decidable
+    else
+      return false
+  | .const c _ =>
+    if c == ``Decidable then return true
+    if (← getEnv).find? c matches some (.inductInfo _) then return false
+    forallTelescopeReducing e fun _ type => return type.isAppOf ``Decidable
+  | .app .. =>
+    match b.getAppFn with
+    | .const c _ =>
+      if c == ``Decidable then return true
+      if (← getEnv).find? c matches some (.inductInfo _) then return false
+      forallTelescopeReducing e fun _ type => return type.isAppOf ``Decidable
+    | .bvar .. => return false
+    | .fvar fvarId =>
+      if (← fvarId.isLetVar (allowNondep := true)) then
+        forallTelescopeReducing e fun _ type => return type.isAppOf ``Decidable
+      else
+        return false
+    | _ => forallTelescopeReducing e fun _ type => return type.isAppOf ``Decidable
+  | _ => forallTelescopeReducing e fun _ type => return type.isAppOf ``Decidable
 
 private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo := do
   let fn ← canonFn fn
@@ -164,7 +240,7 @@ private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
             backDeps, dependsOnHigherOrderOutParam, isInstance
             binderInfo := decl.binderInfo
             isProp     := (← isProp decl.type)
-            isDecInst  := (← forallTelescopeReducing decl.type fun _ type => return type.isAppOf ``Decidable)
+            isDecInst  := (← isDecInstQuick decl.type)
           }
           if isInstance then
             /- Collect higher order output parameters of this class IF `isInstance` is `true` -/

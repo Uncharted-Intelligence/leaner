@@ -569,12 +569,16 @@ private def elabFunValues (headers : Array DefViewElabHeader) (vars : Array Expr
           withExporting do
             let type ← instantiateMVars type
             Meta.check type
-        if Linter.getLinterValue linter.unusedSectionVars (← Linter.getLinterOptions) && !header.type.hasSorry && !val.hasSorry then
+        if !vars.isEmpty && Linter.getLinterValue linter.unusedSectionVars (← Linter.getLinterOptions) && !header.type.hasSorry && !val.hasSorry then
+          let mut used : CollectFVars.State := {}
+          used := collectFVars used header.type
+          used := collectFVars used val
+          for v in vars do
+            used := collectFVars used (← v.fvarId!.getType)
           let unusedVars ← vars.filterMapM fun var => do
             let varDecl ← var.fvarId!.getDecl
             return if sc.includedVars.contains varDecl.userName ||
-                header.type.containsFVar var.fvarId! || val.containsFVar var.fvarId! ||
-                (← vars.anyM (fun v => return (← v.fvarId!.getType).containsFVar var.fvarId!)) then
+                used.fvarSet.contains var.fvarId! then
               none
             else
               if varDecl.userName.hasMacroScopes && varDecl.binderInfo.isInstImplicit then
@@ -1310,12 +1314,16 @@ this warning can be disabled with `set_option warn.classDefReducibility false`."
     let header := { header with modifiers.attrs := #[] }
 
     -- insert a hole for the proof info trees in the main info tree
-    let infoHole ← mkFreshMVarId
-    let infoPromise ← IO.Promise.new
-    modifyInfoState fun s => { s with
-      trees := s.trees.push <| .hole infoHole
-      lazyAssignment := s.lazyAssignment.insert infoHole <| infoPromise.resultD default
-    }
+    let infoPromise? ← if (← getInfoState).enabled then
+      let infoHole ← mkFreshMVarId
+      let infoPromise ← IO.Promise.new
+      modifyInfoState fun s => { s with
+        trees := s.trees.push <| .hole infoHole
+        lazyAssignment := s.lazyAssignment.insert infoHole <| infoPromise.resultD default
+      }
+      pure (some infoPromise)
+    else
+      pure none
 
     -- now start new thread for body elaboration, then nested thread for kernel checking
     let cancelTk ← IO.CancelToken.new
@@ -1331,10 +1339,11 @@ this warning can be disabled with `set_option warn.classDefReducibility false`."
         finishElab #[header]
       finally
         reportDiag
-        -- must introduce node to fill `infoHole` with multiple info trees
-        let info := .ofCustomInfo { stx := header.value, value := .mk (α := AsyncBodyInfo) {} }
-        let ctx ← CommandContextInfo.save
-        infoPromise.resolve <| .context (.commandCtx ctx) <| .node info (← getInfoTrees)
+        if let some infoPromise := infoPromise? then
+          -- must introduce node to fill `infoHole` with multiple info trees
+          let info := .ofCustomInfo { stx := header.value, value := .mk (α := AsyncBodyInfo) {} }
+          let ctx ← CommandContextInfo.save
+          infoPromise.resolve <| .context (.commandCtx ctx) <| .node info (← getInfoTrees)
       async.commitConst (← getEnv)
       processDeriving #[header]
       async.commitCheckEnv (← getEnv)

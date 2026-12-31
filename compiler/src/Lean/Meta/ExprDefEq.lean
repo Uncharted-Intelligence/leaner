@@ -327,16 +327,15 @@ implicit and instance-implict arguments as well as assigned mvar types. Bumps tr
 least `.implicit`, so both `[instance_reducible]` and `[implicit_reducible]` unfold.
 -/
 @[inline] def withImplicitConfig (x : MetaM α) : MetaM α := do
-  let old ← getTransparency
-  if old.lt .implicit then
-    trace[Meta.isDefEq.transparency]
-      "raising transparency {toString old} → implicit"
-  withAtLeastTransparency .implicit do
-    let cfg ← getConfig
-    if cfg.beta && cfg.iota && cfg.zeta && cfg.zetaHave && cfg.zetaDelta && cfg.proj == .yesWithDelta then
-      x
-    else
-      withConfig (fun cfg => { cfg with beta := true, iota := true, zeta := true, zetaHave := true, zetaDelta := true, proj := .yesWithDelta }) x
+  let ctx ← read
+  if ctx.keyedConfig.hasImplicitConfig then
+    x
+  else
+    let old := ctx.config.transparency
+    if old.lt .implicit then
+      trace[Meta.isDefEq.transparency]
+        "raising transparency {toString old} → implicit"
+    withReader (fun ctx => { ctx with keyedConfig := ctx.keyedConfig.withImplicitConfig }) x
 
 /--
   First pass for `isDefEqArgs`. We unify explicit arguments, *and* easy cases
@@ -370,18 +369,23 @@ least `.implicit`, so both `[instance_reducible]` and `[implicit_reducible]` unf
   See `DefEqArgsFirstPassResult` for additional information.
 -/
 private def isDefEqArgsFirstPass
-    (paramInfo : Array ParamInfo) (args₁ args₂ : Array Expr) : MetaM DefEqArgsFirstPassResult := do
-  let opts ← getOptions
-  let respectTransparency := backward.isDefEq.respectTransparency.get opts
-  let implicitBump := backward.isDefEq.implicitBump.get opts
+    (paramInfo : Array ParamInfo) (args₁ args₂ : Array Expr)
+    (respectTransparency implicitBump hasTrace : Bool) : MetaM DefEqArgsFirstPassResult := do
   let mut postponedImplicit := #[]
   let mut postponedHO := #[]
   for h : i in *...paramInfo.size do
     let info := paramInfo[i]
     let a₁ := args₁[i]!
     let a₂ := args₂[i]!
-    -- Closed identical arguments cannot assign metavariables or trigger pending synthesis.
-    if (unsafe ptrEq a₁ a₂) && !a₁.hasMVar && !a₁.hasFVar then
+    -- Identical non-instImplicit arguments always succeed without assigning mvars or pending synth.
+    -- For instImplicit arguments, keep closed guard so `trySynthPending` still runs on mvar/fvar terms.
+    if !hasTrace then
+      if info.binderInfo.isInstImplicit then
+        if (unsafe ptrEq a₁ a₂) && !a₁.hasMVar && !a₁.hasFVar then
+          continue
+      else if (unsafe ptrEq a₁ a₂) || a₁ == a₂ then
+        continue
+    else if (unsafe ptrEq a₁ a₂) && !a₁.hasMVar && !a₁.hasFVar then
       continue
     if info.dependsOnHigherOrderOutParam || info.higherOrderOutParam then
       trace[Meta.isDefEq] "found messy {a₁} =?= {a₂}"
@@ -423,23 +427,24 @@ metavariable assignments must preserve the type at `.instances` even when the am
 transparency is higher.
 -/
 @[inline] def withExactInstancesConfig (x : MetaM α) : MetaM α := do
-  withTransparency .instances do
-    let cfg ← getConfig
-    if cfg.beta && cfg.iota && cfg.zeta && cfg.zetaHave && cfg.zetaDelta && cfg.proj == .yesWithDelta then
-      x
-    else
-      withConfig (fun cfg => { cfg with beta := true, iota := true, zeta := true, zetaHave := true, zetaDelta := true, proj := .yesWithDelta }) x
+  let ctx ← read
+  if ctx.keyedConfig.hasExactInstancesConfig then
+    x
+  else
+    withReader (fun ctx => { ctx with keyedConfig := ctx.keyedConfig.withExactInstancesConfig }) x
 
 private partial def isDefEqArgs (f : Expr) (args₁ args₂ : Array Expr) : MetaM Bool := do
   unless args₁.size == args₂.size do return false
   let finfo ← getFunInfoNArgs f args₁.size
-  let .ok postponedImplicit postponedHO ← isDefEqArgsFirstPass finfo.paramInfo args₁ args₂ | pure false
+  let opts ← getOptions
+  let hotOpts ← getHotMetaOptsIfChecked opts
+  let respectTransparency := if hotOpts != 0 then (hotOpts &&& ((1 : UInt64) <<< 2)) != 0 else backward.isDefEq.respectTransparency.get opts
+  let implicitBump := if hotOpts != 0 then (hotOpts &&& ((1 : UInt64) <<< 3)) != 0 else backward.isDefEq.implicitBump.get opts
+  let .ok postponedImplicit postponedHO ← isDefEqArgsFirstPass finfo.paramInfo args₁ args₂ respectTransparency implicitBump opts.hasTrace | pure false
   -- finfo.paramInfo.size may be smaller than args₁.size
   for i in finfo.paramInfo.size...args₁.size do
     unless (← Meta.isExprDefEqAux args₁[i]! args₂[i]!) do
       return false
-  let respectTransparency := backward.isDefEq.respectTransparency.get (← getOptions)
-  let implicitBump := backward.isDefEq.implicitBump.get (← getOptions)
   for i in postponedImplicit do
     /- Second pass: unify implicit arguments.
        When `respectTransparency` is `false` (old behavior), we bump to `.default` so that
@@ -1298,6 +1303,43 @@ unsafe def checkImpl
 def check (hasCtxLocals : Bool) (mctx : @& MetavarContext) (lctx : LocalContext) (mvarDecl : @& MetavarDecl) (mvarId : @& MVarId) (fvars : @& Array Expr) (e : Expr) : Bool :=
   unsafe checkImpl hasCtxLocals mctx lctx mvarDecl mvarId fvars e
 
+/-- Fused `CheckAssignmentQuick` + `typeOccursCheck` in a single native DAG walk:
+checks every `.fvar` and `.mvar` leaf once, avoiding the second traversal and `PtrSet` allocation
+of `typeOccursCheck` on the ~95% fast path. -/
+private unsafe def checkWithTypeOccursNative
+    (hasCtxLocals : Bool)
+    (mctx : @& MetavarContext) (lctx : LocalContext) (mvarDecl : @& MetavarDecl) (mvarId : @& MVarId) (fvars : @& Array Expr) (e : Expr) : Bool :=
+  if !e.hasExprMVar && !e.hasFVar then true else
+  allAssignmentLeaves (fun e => Id.run do
+    match e with
+    | .fvar fvarId ..  =>
+      if mvarDecl.lctx.contains fvarId then
+        return true
+      if let some (LocalDecl.ldecl (nondep := false) ..) := lctx.find? fvarId then
+        return false
+      if fvars.any fun x => x.fvarId! == fvarId then
+        return true
+      return false
+    | .mvar mvarId'    =>
+      let none := mctx.getExprAssignmentCore? mvarId' | return false
+      if mvarId' == mvarId then return false
+      let some mvarDecl' := mctx.findDecl? mvarId' | return false
+      if hasCtxLocals then return false
+      if !mvarDecl'.lctx.isSubPrefixOf mvarDecl.lctx fvars then return false
+      let none := mctx.getDelayedMVarAssignmentCore? mvarId' | return false
+      if mvarDecl'.type.hasExprMVar then
+        let go : StateM MetavarContext Bool := Lean.occursCheck mvarId mvarDecl'.type
+        let ok : Bool := go.run' mctx
+        unless ok do return false
+      return true
+    | _ => return true) e
+
+private def checkWithTypeOccurs (hasCtxLocals : Bool) (mctx : @& MetavarContext) (lctx : LocalContext) (mvarDecl : @& MetavarDecl) (mvarId : @& MVarId) (fvars : @& Array Expr) (e : Expr) : Bool :=
+  if nativeAssignmentEnabled then
+    unsafe checkWithTypeOccursNative hasCtxLocals mctx lctx mvarDecl mvarId fvars e
+  else
+    false
+
 end CheckAssignmentQuick
 
 /-- `typeOccursCheck` implementation using unsafe (i.e., pointer equality) features. -/
@@ -1367,8 +1409,10 @@ def checkAssignment (mvarId : MVarId) (fvars : Array Expr) (v : Expr) : MetaM (O
   /- Check whether `mvarId` occurs in the type of `fvars` or not. If it does, return `none`
      to prevent us from creating the cyclic assignment `?m := fun fvars => v` -/
   for fvar in fvars do
-    unless (← occursCheck mvarId (← inferType fvar)) do
-      return none
+    let fvarType ← inferType fvar
+    if fvarType.hasExprMVar then
+      unless (← occursCheck mvarId fvarType) do
+        return none
   if !v.hasExprMVar && !v.hasFVar then
     pure (some v)
   else
@@ -1376,7 +1420,9 @@ def checkAssignment (mvarId : MVarId) (fvars : Array Expr) (v : Expr) : MetaM (O
     let hasCtxLocals := fvars.any fun fvar => mvarDecl.lctx.containsFVar fvar
     let ctx ← read
     let mctx ← getMCtx
-    let v ← if CheckAssignmentQuick.check hasCtxLocals mctx ctx.lctx mvarDecl mvarId fvars v then
+    if CheckAssignmentQuick.checkWithTypeOccurs hasCtxLocals mctx ctx.lctx mvarDecl mvarId fvars v then
+      return some v
+    let v ← if !CheckAssignmentQuick.nativeAssignmentEnabled && CheckAssignmentQuick.check hasCtxLocals mctx ctx.lctx mvarDecl mvarId fvars v then
       pure v
     else if let some v ← CheckAssignment.checkAssignmentAux mvarId fvars hasCtxLocals (← instantiateMVars v) then
       pure v
@@ -1973,13 +2019,17 @@ private def etaEq (t s : Expr) : Bool :=
   performance foot-gun. Users can use the backward compatibility flag to restore the old behavior.
 -/
 private def withProofIrrelTransparency (k : MetaM α) : MetaM α := do
-  if backward.isDefEq.respectTransparency.get (← getOptions) then
+  let opts ← getOptions
+  let hotOpts ← getHotMetaOptsIfChecked opts
+  let respectTransparency := if hotOpts != 0 then (hotOpts &&& ((1 : UInt64) <<< 2)) != 0 else backward.isDefEq.respectTransparency.get opts
+  if respectTransparency then
     k
   else
     withInferTypeConfig k
 
 private def isDefEqProofIrrel (t s : Expr) : MetaM LBool := do
-  if (← getConfig).proofIrrelevance then
+  let cfg ← getConfig
+  if cfg.proofIrrelevance then
     match (← isProofQuick t) with
     | LBool.false =>
       pure LBool.undef
@@ -1988,6 +2038,9 @@ private def isDefEqProofIrrel (t s : Expr) : MetaM LBool := do
       let sType ← inferType s
       toLBoolM <| withProofIrrelTransparency <| Meta.isExprDefEqAux tType sType
     | LBool.undef =>
+      if !cfg.isDefEqStuckEx || (!t.hasExprMVar && !s.hasExprMVar) then
+        if (← isProofQuick s) == LBool.false then
+          return LBool.undef
       let tType ← inferType t
       if (← isProp tType) then
         let sType ← inferType s
@@ -2442,7 +2495,10 @@ succeed.
 See `tests/elab/isDefEqProjInstWithMVar.lean` for an example that fails with the old behavior.
 -/
 private def isDefEqAppFallback (t : Expr) (s : Expr) : MetaM Bool := do
-  if backward.isDefEq.throwOnStuckAfterApp.get (← getOptions) then
+  let opts ← getOptions
+  let hotOpts ← getHotMetaOptsIfChecked opts
+  let throwOnStuck := if hotOpts != 0 then (hotOpts &&& ((1 : UInt64) <<< 5)) != 0 else backward.isDefEq.throwOnStuckAfterApp.get opts
+  if throwOnStuck then
     if (← isDefEqOnFailure t s) then return true
     whenUndefDo (isDefEqLateSpecialCases t s) do
     isDefEqOnFailure t s
@@ -2461,27 +2517,96 @@ private def isDefEqAppFallback (t : Expr) (s : Expr) : MetaM Bool := do
 private builtin_initialize rigidApplicationsEnabled : Bool ←
   return (← IO.getEnv "LEANER_DISABLE_RIGID_APPLICATIONS") != some "1"
 
-private def isExprDefEqExpensive (t : Expr) (s : Expr) : MetaM Bool := do
-  if rigidApplicationsEnabled && t.isApp && s.isApp then
+private def noUnificationHintFor (env : Environment) (cfg : Config)
+    (tName : Name) (tArity : Nat) (sName : Name) (sArity : Nat) : Bool :=
+  if !cfg.unificationHints then
+    true
+  else
+    let root := (unificationHintExtension.getState env).discrTree.root
+    (root.find? .star).isNone &&
+    (root.find? (.const tName tArity)).isNone &&
+    (root.find? (.const sName sArity)).isNone
+
+/-- True when `e` is guaranteed unchanged by `whnfCore` after `whnfCoreAtDefEq` already ran on it
+(and `instantiateMVars` did not change `e`). -/
+private def isWhnfCoreDone (e : Expr) (env : Environment) (checked : Bool) : BaseIO Bool := do
+  match e with
+  | .const .. | .sort .. | .lit .. | .lam .. | .forallE .. => return true
+  | .app .. =>
+    if let .const cname _ := e.getAppFn then
+      if checked then
+        let flags ← getConstKindFlags env cname
+        return (flags &&& 0x18) != 0 && (flags &&& 0x67) == 0
+    return false
+  | _ => return false
+
+private unsafe def sameAdmissionObjectFast {α : Type} (a b : @& α) : Bool := ptrEq a b
+
+@[implemented_by sameAdmissionObjectFast]
+private def sameAdmissionObject {α : Type} (_a _b : @& α) : Bool := false
+
+private def isExprDefEqExpensive (t : Expr) (s : Expr) (tChanged sChanged : Bool := true) : MetaM Bool := do
+  let opts ← getOptions
+  let checked := isCheckedRun opts
+  let env ← getEnv
+  if rigidApplicationsEnabled && (t.isApp || t.isConst) && (s.isApp || s.isConst) then
     let tFn := t.getAppFn
     let sFn := s.getAppFn
-    if tFn.isConst && sFn.isConst && tFn.constName! == sFn.constName! then
-      let rigid := match (← getConstInfo tFn.constName!) with
-        | .inductInfo _ | .axiomInfo _ => true
-        | .ctorInfo info => info.induct != ``Nat
-        | _ => false
-      if rigid then
-        -- These heads do not reduce, and two constructors cannot trigger structure eta.
-        -- Nat constructors retain their offset-solving path.
-        trace[Meta.isDefEq.rigidApp] "compare rigid arguments"
-        if (← isDefEqApp t s) then return true
-        return ← isDefEqAppFallback t s
+    if let (.const tName _, .const sName _) := (tFn, sFn) then
+      if tName == sName then
+        if t.isApp && s.isApp then
+          let rigid ←
+            if checked then
+              let flags ← getConstKindFlags env tName
+              pure <| (flags &&& 0x28) != 0 || ((flags &&& 0x10) != 0 && tName != ``Nat.zero && tName != ``Nat.succ)
+            else
+              pure <| match env.find? tName with
+                | some (.inductInfo _) | some (.axiomInfo _) => true
+                | some (.ctorInfo info) => info.induct != ``Nat
+                | _ => false
+          if rigid then
+            -- These heads do not reduce, and two constructors cannot trigger structure eta.
+            -- Nat constructors retain their offset-solving path.
+            trace[Meta.isDefEq.rigidApp] "compare rigid arguments"
+            if (← isDefEqApp t s) then return true
+            return ← isDefEqAppFallback t s
+        else if t.isConst && s.isConst then
+          let rigid ←
+            if checked then
+              let flags ← getConstKindFlags env tName
+              pure <| (flags &&& 0x38) != 0
+            else
+              pure <| match env.find? tName with
+                | some (.inductInfo _) | some (.axiomInfo _) | some (.ctorInfo _) => true
+                | _ => false
+          if rigid then
+            return ← isListLevelDefEqAux t.constLevels! s.constLevels!
+      else if tName != ``Nat.zero && tName != ``Nat.succ && sName != ``Nat.zero && sName != ``Nat.succ then
+        -- Distinct rigid `.inductInfo`/`.ctorInfo` heads (excluding `.axiomInfo` and `Nat` ctors)
+        -- can only unify via a unification hint (proof-irrelevance already ran above).
+        let bothRigidIndOrCtor ←
+          if checked then
+            let tf ← getConstKindFlags env tName
+            if (tf &&& 0x18) != 0 then
+              let sf ← getConstKindFlags env sName
+              pure <| (sf &&& 0x18) != 0
+            else
+              pure false
+          else
+            pure <| match env.find? tName with
+              | some (.inductInfo _) | some (.ctorInfo _) =>
+                match env.find? sName with
+                | some (.inductInfo _) | some (.ctorInfo _) => true
+                | _ => false
+              | _ => false
+        if bothRigidIndOrCtor && noUnificationHintFor env (← getConfig) tName t.getAppNumArgs sName s.getAppNumArgs then
+          return false
   whenUndefDo (isDefEqEta t s) do
   whenUndefDo (isDefEqEta s t) do
   if (← isDefEqProj t s) then return true
-  let t' ← whnfCore t
-  let s' ← whnfCore s
-  if t != t' || s != s' then
+  let t' ← if !opts.hasTrace && !tChanged && (← isWhnfCoreDone t env checked) then pure t else whnfCore t
+  let s' ← if !opts.hasTrace && !sChanged && (← isWhnfCoreDone s env checked) then pure s else whnfCore s
+  if (!sameAdmissionObject t t' && t != t') || (!sameAdmissionObject s s' && s != s') then
     Meta.isExprDefEqAux t' s'
   else
     whenUndefDo (isDefEqNat t s) do
@@ -2545,11 +2670,6 @@ private def cacheResult (keyInfo : DefEqCacheKeyInfo) (result : Bool) : MetaM Un
     let key ← mkDefEqCacheKey (← instantiateMVars key.lhs) (← instantiateMVars key.rhs)
     modifyDefEqTransientCache fun c => c.insert key result
 
-private unsafe def sameAdmissionObjectFast {α : Type} (a b : @& α) : Bool := ptrEq a b
-
-@[implemented_by sameAdmissionObjectFast]
-private def sameAdmissionObject {α : Type} (_a _b : @& α) : Bool := false
-
 /-- 0 observes the comparison, 1 skips the shared cache, 2 tries its full key and guards. -/
 @[extern "lean_turbo_defeq_admission_probe"]
 private opaque sharedDefEqAdmissionProbe (t s : @& Expr) (config : UInt64) : BaseIO UInt8
@@ -2594,8 +2714,9 @@ private def sharedDefEqSlot? (t s : Expr) : MetaM (Option SharedDefEqSlot) := do
   let localInsts := localInsts.map fun li =>
     (li.className, (support.findIdx? (· == li.fvar.fvarId!)).getD 0)
   let ctx ← read
+  let options ← sharedCacheOptions (← getOptions)
   let key : SharedDefEqKey := {
-    lhs, rhs, configKey := ctx.configKey, options := ⟨← getOptions⟩,
+    lhs, rhs, configKey := ctx.configKey, options,
     inTypeClassResolution := ctx.inTypeClassResolution, univApprox := ctx.univApprox,
     synthPendingDepth := ctx.synthPendingDepth, localInsts, decls }
   let some shard := scope.defEqShards[(hash key).toNat % scope.defEqShards.size]? | return none
@@ -2610,10 +2731,20 @@ private def SharedDefEqSlot.store (slot : SharedDefEqSlot) (result : Bool) : Bas
     else (1, ({} : PersistentHashMap _ _).insert slot.key result)
 
 private def whnfCoreAtDefEq (e : Expr) : MetaM Expr := do
-  if backward.isDefEq.lazyWhnfCore.get (← getOptions) then
-    withConfig (fun ctx => { ctx with proj := .yesWithDeltaI }) <| whnfCore e
-  else
-    whnfCore e
+  match e with
+  | .forallE .. | .lam .. | .sort .. | .lit .. | .const .. => return e
+  | _ =>
+    let opts ← getOptions
+    let hotOpts ← getHotMetaOptsIfChecked opts
+    let lazy := if hotOpts != 0 then (hotOpts &&& ((1 : UInt64) <<< 1)) != 0 else backward.isDefEq.lazyWhnfCore.get opts
+    if lazy then
+      let ctx ← read
+      if ctx.config.proj == .yesWithDeltaI then
+        whnfCore e
+      else
+        withReader (fun ctx => { ctx with keyedConfig := ctx.keyedConfig.setProj .yesWithDeltaI }) <| whnfCore e
+    else
+      whnfCore e
 
 set_option compiler.ignoreBorrowAnnotation true in
 @[export lean_is_expr_def_eq]
@@ -2663,7 +2794,7 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
   -/
   let t' ← whnfCoreAtDefEq t
   let s' ← whnfCoreAtDefEq s
-  if t != t' || s != s' then
+  if (!sameAdmissionObject t t' && t != t') || (!sameAdmissionObject s s' && s != s') then
     isExprDefEqAuxImpl t' s'
   else
     /-
@@ -2674,8 +2805,14 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
       outer invocations or not. It is not perfect (we may assign mvars in nested calls), but it should work well enough in practice,
       and prevent repeated traversals in nested calls.
     -/
-    let t ← instantiateMVars t
-    let s ← instantiateMVars s
+    let tNew ← instantiateMVars t
+    let sNew ← instantiateMVars s
+    let tChanged := !sameAdmissionObject t tNew
+    let sChanged := !sameAdmissionObject s sNew
+    if (tChanged || sChanged) && (sameAdmissionObject tNew sNew || tNew == sNew) then
+      return true
+    let t := tNew
+    let s := sNew
     let numPostponed ← getNumPostponed
     let k ← mkCacheKey t s
     match (← getCachedResult k) with
@@ -2686,12 +2823,18 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
       trace[Meta.isDefEq.cache] "cache hit 'false' for {t} =?= {s}"
       return false
     | .undef =>
+      let opts ← getOptions
+      let hotOpts ← getHotMetaOptsIfChecked opts
+      if hotOpts == 0 then
+        let result ← isExprDefEqExpensive t s tChanged sChanged
+        if numPostponed == (← getNumPostponed) then
+          trace[Meta.isDefEq.cache] "cache {result} for {t} =?= {s}"
+          cacheResult k result
+        return result
       let eligible := (k.kind matches .permanent) && (t.approxDepth >= 4 || s.approxDepth >= 4)
       let config := (← read).configKey
-      let opts ← getOptions
       let advice ← if !eligible then pure 1
-        else if synthInstance.sharedDefEqWorkAdmission.get opts &&
-            synthInstance.sharedScope.get opts != 0 then
+        else if (hotOpts &&& ((1 : UInt64) <<< 8)) != 0 then
           sharedDefEqAdmissionProbe t s config
         else pure 2
       let shared? ← if advice == 2 then sharedDefEqSlot? t s else pure none
@@ -2708,7 +2851,7 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
       -- A first observation may build its key afterward only when mutable key inputs stayed fixed.
       let before? ← if advice == 0 then pure (some ((← getMCtx), (← getEnv))) else pure none
       let start ← if advice == 0 || failureKey?.isSome then IO.getNumHeartbeats else pure 0
-      let result ← isExprDefEqExpensive t s
+      let result ← isExprDefEqExpensive t s tChanged sChanged
       let work ← if advice == 0 || failureKey?.isSome then pure ((← IO.getNumHeartbeats) - start) else pure 0
       if let some key := failureKey? then
         unless result do key.note t s numPostponed work (minWork := 2048)

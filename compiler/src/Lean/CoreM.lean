@@ -441,6 +441,8 @@ instance : Elab.MonadInfoTree CoreM where
   modifyCache fun ⟨c₁, c₂⟩ => ⟨c₁, f c₂⟩
 
 def instantiateTypeLevelParams (c : ConstantVal) (us : List Level) : CoreM Expr := do
+  if us.isEmpty then
+    return c.type
   if let some (us', r) := (← get).cache.instLevelType.find? c.name then
     if us == us' then
       return r
@@ -449,6 +451,10 @@ def instantiateTypeLevelParams (c : ConstantVal) (us : List Level) : CoreM Expr 
   return r
 
 def instantiateValueLevelParams (c : ConstantInfo) (us : List Level) (allowOpaque := false) : CoreM Expr := do
+  if us.isEmpty then
+    unless c.hasValue (allowOpaque := allowOpaque) do
+      throwError "Not a definition or theorem: {.ofConstName c.name}"
+    return c.instantiateValueLevelParams! us (allowOpaque := allowOpaque)
   if let some (us', r) := (← get).cache.instLevelValue.find? c.name then
     if us == us' then
       return r
@@ -475,11 +481,19 @@ structure SavedState extends State where
   passedHeartbeats : Nat
 deriving Nonempty
 
+private def emptyCoreCache : Cache := {}
+
+private unsafe def sameCoreObjUnsafe {α : Type} (a b : @& α) : Bool := ptrEq a b
+
+@[implemented_by sameCoreObjUnsafe]
+private def sameCoreObj {α : Type} (_a _b : @& α) : Bool := false
+
 /-- `saveState` for a state whose restoring discards no message, which a command that stops at its first error
-does not count (`Turbo.savedStates`). -/
+does not count (`Turbo.savedStates`). Drops `cache` (never restored by `SavedState.restore`) so live
+`Core.State.cache` maps keep RC=1 for in-place updates. -/
 def saveStateUncounted : CoreM SavedState := do
   let s ← get
-  return { toState := s, passedHeartbeats := 0 }
+  return { toState := { s with cache := emptyCoreCache }, passedHeartbeats := 0 }
 
 def saveState : CoreM SavedState := do
   Turbo.noteSavedState
@@ -513,7 +527,11 @@ itself after calling `act` as well as by reuse-handling code such as the one sup
   return (a, { toState := s, passedHeartbeats := stopHeartbeats - startHeartbeats })
 
 /-- Restore backtrackable parts of the state. -/
-def SavedState.restore (b : SavedState) : CoreM Unit :=
+def SavedState.restore (b : SavedState) : CoreM Unit := do
+  let s ← get
+  if sameCoreObj s.env b.env && sameCoreObj s.messages b.messages &&
+     sameCoreObj s.infoState b.infoState && sameCoreObj s.snapshotTasks b.snapshotTasks then
+    return ()
   modify fun s => { s with
       env := b.env, messages := b.messages, infoState := b.infoState
       snapshotTasks := b.snapshotTasks }

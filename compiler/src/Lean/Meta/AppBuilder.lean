@@ -351,6 +351,8 @@ structure ObjectReads where
 
 /-- What `mkAppM` built, with what it read. -/
 private structure MkAppMMemo where
+  lctx : LocalContext
+  mctx : MetavarContext
   reads : ObjectReads
   result : Expr
 
@@ -366,6 +368,16 @@ private opaque appMemoSeen (t : @& Expr) (config extra : UInt64) (insts : @& Loc
 private opaque appMemoStore (t : @& Expr) (config extra : UInt64) (insts : @& LocalInstances)
     (env : @& Environment) (opts : @& Options) (value : @& MkAppMMemo) : BaseIO Bool
 
+@[extern "lean_turbo_reads_hold"]
+private opaque readsHoldNative (reads : @& ObjectReads) (lctx : @& LocalContext) (mctx : @& MetavarContext) : Bool
+
+@[extern "lean_turbo_reads_of"]
+private opaque readsOfNative? (lctx : @& LocalContext) (mctx : @& MetavarContext) (seeds : @& Array Expr) :
+    Option ObjectReads
+
+private builtin_initialize nativeReadsEnabled : Bool ←
+  return !Internal.isStage0 () && (← IO.getEnv "LEANER_DISABLE_NATIVE_READS") != some "1"
+
 private unsafe def sameObjectUnsafe {α : Type} (a b : @& α) : Bool := ptrEq a b
 
 @[implemented_by sameObjectUnsafe]
@@ -373,15 +385,18 @@ private def sameObject {α : Type} (_a _b : @& α) : Bool := false
 
 /-- Whether everything read is still the very same object. -/
 def ObjectReads.holds (reads : ObjectReads) (lctx : LocalContext) (mctx : MetavarContext) : Bool :=
-  reads.decls.all (fun d => match lctx.find? d.fvarId with
-    | some d' => sameObject d d'
-    | none => false) &&
-  reads.exprs.all (fun (m, v) => match mctx.eAssignment.find? m with
-    | some v' => sameObject v v'
-    | none => false) &&
-  reads.levels.all fun (m, v) => match mctx.lAssignment.find? m with
-    | some v' => sameObject v v'
-    | none => false
+  if nativeReadsEnabled then
+    readsHoldNative reads lctx mctx
+  else
+    reads.decls.all (fun d => match lctx.find? d.fvarId with
+      | some d' => sameObject d d'
+      | none => false) &&
+    reads.exprs.all (fun (m, v) => match mctx.eAssignment.find? m with
+      | some v' => sameObject v v'
+      | none => false) &&
+    reads.levels.all fun (m, v) => match mctx.lAssignment.find? m with
+      | some v' => sameObject v v'
+      | none => false
 
 /-- A traversal collecting `ObjectReads`. It fails on a metavariable without an assignment. -/
 private structure ReadsWalk where
@@ -410,6 +425,8 @@ private def ReadsWalk.add (r : ReadsWalk) (mctx : MetavarContext) (e : Expr) : O
 /-- Everything `seeds` read, transitively, or `none` if a declaration is missing or a metavariable has no
 assignment: what is built from them could then depend on more than these objects. -/
 partial def readsOf? (lctx : LocalContext) (mctx : MetavarContext) (seeds : Array Expr) : Option ObjectReads := do
+  if nativeReadsEnabled then
+    return ← readsOfNative? lctx mctx seeds
   let r ← go (← seeds.foldlM (·.add mctx ·) ({} : ReadsWalk)) 0
   return r.reads
 where
@@ -434,9 +451,11 @@ private def rememberMkAppM (key : Expr) (ctx : Context) (env : Environment) (opt
     (xs : Array Expr) (result : Expr) : MetaM Unit := do
   if result.hasMVar || numPostponed != (← getNumPostponed) || opts.hasTrace || (← isDiagnosticsEnabled) then return
   unless ← appMemoSeen key ctx.configKey ctx.defEqFailureExtra ctx.localInstances env opts do return
+  let mctx ← getMCtx
   let seeds := xs.push result ++ ctx.localInstances.map (·.fvar)
-  let some reads := readsOf? ctx.lctx (← getMCtx) seeds | return
-  discard <| appMemoStore key ctx.configKey ctx.defEqFailureExtra ctx.localInstances env opts { reads, result }
+  let some reads := readsOf? ctx.lctx mctx seeds | return
+  discard <| appMemoStore key ctx.configKey ctx.defEqFailureExtra ctx.localInstances env opts
+    { lctx := ctx.lctx, mctx, reads, result }
 
 /-- `build`, the application of `constName` to `xs`, found again if all it read is unchanged. -/
 private def memoizingMkAppM (constName : Name) (xs : Array Expr) (build : MetaM Expr) : MetaM Expr := do
@@ -446,7 +465,9 @@ private def memoizingMkAppM (constName : Name) (xs : Array Expr) (build : MetaM 
   let env ← getEnv
   let opts ← getOptions
   if let some memo ← appMemoFind key ctx.configKey ctx.defEqFailureExtra ctx.localInstances env opts then
-    if memo.reads.holds ctx.lctx (← getMCtx) then return memo.result
+    let mctx ← getMCtx
+    if (sameObject memo.lctx ctx.lctx && sameObject memo.mctx mctx) || memo.reads.holds ctx.lctx mctx then
+      return memo.result
   let numPostponed ← getNumPostponed
   let result ← build
   rememberMkAppM key ctx env opts numPostponed xs result

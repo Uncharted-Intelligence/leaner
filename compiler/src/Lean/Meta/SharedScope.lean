@@ -79,14 +79,31 @@ build equal options separately: giving keys the same object keeps comparing them
 path. Holding the options keeps their addresses valid. -/
 private builtin_initialize sharedOptionsRef : IO.Ref (Options × Options × Array Options) ← IO.mkRef ({}, {}, #[{}])
 
+@[extern "lean_turbo_shared_opts_l1_find"]
+private opaque sharedOptsL1Find (opts : @& Options) : BaseIO (Option Options)
+
+@[extern "lean_turbo_shared_opts_l1_store"]
+private opaque sharedOptsL1Store (opts : @& Options) (repr : @& Options) : BaseIO Bool
+
 /-- The options to key shared answers with: an object equal to `opts`, the same for all equal options. -/
 def sharedCacheOptions (opts : Options) : BaseIO SharedCacheOptions := do
+  -- Gate the native L1 table on an active shared scope so stock stage0 never calls it.
+  let useL1 := opts.get `synthInstance.sharedScope (0 : Nat) != 0
+  if useL1 then
+    if let some repr ← sharedOptsL1Find opts then
+      return ⟨repr⟩
   let (last, repr, reprs) ← sharedOptionsRef.get
-  if stateAddr last == stateAddr opts then return ⟨repr⟩
-  -- Sets of options stay few: runs differ by the options their commands set.
-  let repr := (reprs.find? (· == opts)).getD opts
-  let reprs := if reprs.any (stateAddr · == stateAddr repr) || reprs.size ≥ 64 then reprs else reprs.push repr
-  sharedOptionsRef.set (opts, repr, reprs)
+  let repr ←
+    if stateAddr last == stateAddr opts then
+      pure repr
+    else
+      -- Sets of options stay few: runs differ by the options their commands set.
+      let repr := (reprs.find? (· == opts)).getD opts
+      let reprs := if reprs.any (stateAddr · == stateAddr repr) || reprs.size ≥ 64 then reprs else reprs.push repr
+      sharedOptionsRef.set (opts, repr, reprs)
+      pure repr
+  if useL1 then
+    discard <| sharedOptsL1Store opts repr
   return ⟨repr⟩
 
 /-- The semantic support of a local variable. `value?` hides nondependent let values, as
@@ -250,6 +267,14 @@ private def variantScope (id : Nat) (scope : SharedSynthInstanceScope) (env : En
     (if m.size < sharedScopeVariantCapacity then m else {}).insert (id, values) (env, variant)
   return variant
 
+@[extern "lean_turbo_shared_scope_l1_find"]
+private opaque sharedScopeL1Find (env : @& Environment) (scopeId : UInt64) :
+    BaseIO (Option (Option SharedSynthInstanceScope))
+
+@[extern "lean_turbo_shared_scope_l1_store"]
+private opaque sharedScopeL1Store (env : @& Environment) (scopeId : UInt64)
+    (scope? : @& Option SharedSynthInstanceScope) : BaseIO Bool
+
 /-- The run's scope: the registered one when its guards hold for the run's environment, otherwise
 the variant for the run's guard states. -/
 def sharedScope? : MetaM (Option SharedSynthInstanceScope) := do
@@ -262,11 +287,22 @@ def sharedScope? : MetaM (Option SharedSynthInstanceScope) := do
     return none
   let some scope := (← sharedSynthInstanceScopesRef.get).2.find? id | return none
   let env ← getEnv
-  -- Exporting mode hides private declarations/instances without changing extension states.
-  unless env.isExporting == scope.env.isExporting do return none
-  if sharedGuardsMatch scope.guards scope.guardValues env then return some scope
-  unless sharedScopeVariantsEnabled do return none
-  return some (← variantScope id scope env)
+  let l1Key := mixHash (mixHash id.toUInt64 (stateAddr scope).toUInt64)
+    (mixHash (stateAddr scope.guardValues).toUInt64 scope.guardValues.size.toUInt64)
+  if let some cached ← sharedScopeL1Find env l1Key then
+    return cached
+  let res ←
+    -- Exporting mode hides private declarations/instances without changing extension states.
+    if env.isExporting != scope.env.isExporting then
+      pure none
+    else if sharedGuardsMatch scope.guards scope.guardValues env then
+      pure (some scope)
+    else if !sharedScopeVariantsEnabled then
+      pure none
+    else
+      some <$> variantScope id scope env
+  discard <| sharedScopeL1Store env l1Key res
+  return res
 
 @[export lean_turbo_env_contains]
 private def envContains (env : Environment) (name : Name) : Bool :=
@@ -282,6 +318,8 @@ def constantsIn (env : Environment) : Expr → Bool
 
 private structure SharedSupportEntry where
   originals : Array LocalDecl
+  /-- Last validated local context; owning it makes pointer equality an O(1) validation shortcut. -/
+  lastLCtx : LocalContext
   mctx? : Option MetavarContext
   resolved : Array (LocalDecl × Expr × Option Expr) := #[]
   support : Array FVarId
@@ -294,9 +332,10 @@ private builtin_initialize sharedSupportRef :
 
 private def SharedSupportEntry.valid (entry : SharedSupportEntry)
     (lctx : LocalContext) (mctx : MetavarContext) : MetaM Bool := do
-  unless entry.originals.all (fun old =>
-      (lctx.find? old.fvarId).any fun current => stateAddr old == stateAddr current) do
-    return false
+  if stateAddr entry.lastLCtx != stateAddr lctx then
+    unless entry.originals.all (fun old =>
+        (lctx.find? old.fvarId).any fun current => stateAddr old == stateAddr current) do
+      return false
   if entry.mctx?.all (fun old => stateAddr old == stateAddr mctx) then return true
   -- Unrelated assignments need not rebuild closed declaration support.
   for (original, type, value?) in entry.resolved do
@@ -324,8 +363,11 @@ private def sharedSupportEntry? (seeds : Array FVarId) (env? : Option Environmen
   if let some entry := (← sharedSupportRef.get)[seeds]? then
     if ← entry.valid lctx (← getMCtx) then
       let mctx ← getMCtx
-      let entry ← if entry.mctx?.any (fun old => stateAddr old != stateAddr mctx) then
-        storeSharedSupport seeds { entry with mctx? := some mctx } none
+      let lctxChanged := stateAddr entry.lastLCtx != stateAddr lctx
+      let mctxChanged := entry.mctx?.any (fun old => stateAddr old != stateAddr mctx)
+      let entry ← if lctxChanged || mctxChanged then
+        let mctx? := if mctxChanged then some mctx else entry.mctx?
+        storeSharedSupport seeds { entry with lastLCtx := lctx, mctx? } none
       else pure entry
       if env?.all (fun env => entry.constants?.any fun (old, _) => stateAddr old == stateAddr env) then
         return some entry
@@ -356,7 +398,7 @@ private def sharedSupportEntry? (seeds : Array FVarId) (env? : Option Environmen
   -- Owned originals protect identity checks. After a context change, metavariable-bearing
   -- declarations must still resolve to the saved types and values before support can be reused.
   let mctx? ← if needsMCtx then some <$> getMCtx else pure none
-  return some (← storeSharedSupport seeds { originals, mctx?, resolved, support, decls } env?)
+  return some (← storeSharedSupport seeds { originals, lastLCtx := lctx, mctx?, resolved, support, decls } env?)
 
 /-- The support of `seeds`: their declarations and, transitively, those of the free variables of
 their types and values, in a canonical order, with the types and values abstracted over the support;
@@ -374,5 +416,50 @@ def sharedSupportIn? (env : Environment) (seeds : Array FVarId) :
   let some entry ← sharedSupportEntry? seeds (some env) | return none
   unless entry.constants?.any (·.2) do return none
   return some (entry.support, entry.decls)
+
+/-- Precomputed base support for a `LocalInstances` array in a fixed `(lctx, mctx, env)`. -/
+structure SharedInstsSupport where
+  seeds      : Array FVarId
+  support    : Array FVarId
+  decls      : Array SharedDecl
+  fvars      : Array Expr
+  localInsts : Array (Name × Nat)
+
+private def emptySharedInstsSupport : SharedInstsSupport :=
+  { seeds := #[], support := #[], decls := #[], fvars := #[], localInsts := #[] }
+
+@[extern "lean_turbo_shared_support_l1_find"]
+private opaque sharedSupportL1Find (insts : @& LocalInstances) (lctx : @& LocalContext)
+    (mctx : @& MetavarContext) (env : @& Environment) :
+    BaseIO (Option (Option SharedInstsSupport))
+
+@[extern "lean_turbo_shared_support_l1_store"]
+private opaque sharedSupportL1Store (insts : @& LocalInstances) (lctx : @& LocalContext)
+    (mctx : @& MetavarContext) (env : @& Environment)
+    (val : @& Option SharedInstsSupport) : BaseIO Bool
+
+/-- Support of `localInsts` with precomputed `fvars` and instance indices, cached in the per-thread
+native L1 table keyed by exact `(localInsts, lctx, mctx, env)` pointers. -/
+def sharedLocalInstsSupportIn? (env : Environment) (localInsts : LocalInstances) :
+    MetaM (Option SharedInstsSupport) := do
+  if localInsts.isEmpty then return some emptySharedInstsSupport
+  let lctx ← getLCtx
+  let mctx ← getMCtx
+  let useL1 := (← getOptions).get `synthInstance.sharedScope (0 : Nat) != 0
+  if useL1 then
+    if let some cached ← sharedSupportL1Find localInsts lctx mctx env then
+      return cached
+  let seeds := localInsts.foldl (fun acc li => fvarsOf li.fvar acc) #[]
+  let some (support, decls) ← sharedSupportIn? env seeds | return none
+  let fvars := support.map mkFVar
+  let mapped := localInsts.map fun li =>
+    (li.className, (support.findIdx? (· == li.fvar.fvarId!)).getD 0)
+  let res : SharedInstsSupport := { seeds, support, decls, fvars, localInsts := mapped }
+  if useL1 then
+    discard <| sharedSupportL1Store localInsts lctx mctx env (some res)
+    let mctx' ← getMCtx
+    if stateAddr mctx' != stateAddr mctx then
+      discard <| sharedSupportL1Store localInsts lctx mctx' env (some res)
+  return some res
 
 end Lean.Meta

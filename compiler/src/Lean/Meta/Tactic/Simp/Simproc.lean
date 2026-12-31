@@ -2,6 +2,7 @@
 Copyright (c) 2023 Amazon.com, Inc. or its affiliates. All Rights Reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 
@@ -228,6 +229,8 @@ extra arguments recorded for each of them only makes sense for `e`. The simplifi
 candidates afresh when it revisits the rewritten expression.
 -/
 def simprocCore (post : Bool) (s : SimprocTree) (erased : PHashSet Name) (e : Expr) : SimpM Step := do
+  if s.root.isEmpty then
+    return .continue
   let candidates ← withSimpIndexConfig <| s.getMatchWithExtra e
   if candidates.isEmpty then
     let tag := if post then "post" else "pre"
@@ -248,6 +251,8 @@ def simprocCore (post : Bool) (s : SimprocTree) (erased : PHashSet Name) (e : Ex
 
 /-- Similar to `simprocCore`, but for `DSimproc`s. -/
 def dsimprocCore (post : Bool) (s : SimprocTree) (erased : PHashSet Name) (e : Expr) : SimpM DStep := do
+  if s.root.isEmpty then
+    return .continue
   let candidates ← withSimpIndexConfig <| s.getMatchWithExtra e
   if candidates.isEmpty then
     let tag := if post then "post" else "pre"
@@ -322,19 +327,43 @@ register_builtin_option simprocs : Bool := {
   descr    := "Enable/disable `simproc`s (simplification procedures)."
 }
 
+private def allPreEmpty (ss : @& SimprocsArray) : Bool :=
+  loop 0
+where
+  loop (i : Nat) : Bool :=
+    if h : i < ss.size then
+      if ss[i].pre.root.isEmpty then loop (i + 1) else false
+    else
+      true
+  termination_by ss.size - i
+
+private def allPostEmpty (ss : @& SimprocsArray) : Bool :=
+  loop 0
+where
+  loop (i : Nat) : Bool :=
+    if h : i < ss.size then
+      if ss[i].post.root.isEmpty then loop (i + 1) else false
+    else
+      true
+  termination_by ss.size - i
+
 def userPreSimprocs (s : SimprocsArray) : Simproc := fun e => do
+  if allPreEmpty s then return .continue
   unless simprocs.get (← getOptions) do return .continue
   simprocArrayCore (post := false) s e
 
 def userPostSimprocs (s : SimprocsArray) : Simproc := fun e => do
+  if allPostEmpty s then return .continue
   unless simprocs.get (← getOptions) do return .continue
   simprocArrayCore (post := true) s e
 
 def userPreDSimprocs (s : SimprocsArray) : DSimproc := fun e => do
+  if allPreEmpty s then return .continue
   unless simprocs.get (← getOptions) do return .continue
   dsimprocArrayCore (post := false) s e
 
 def userPostDSimprocs (s : SimprocsArray) : DSimproc := fun e => do
+  if allPostEmpty s then return .continue
   unless simprocs.get (← getOptions) do return .continue
   dsimprocArrayCore (post := true) s e
 

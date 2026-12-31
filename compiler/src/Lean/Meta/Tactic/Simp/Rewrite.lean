@@ -181,7 +181,473 @@ private def tryTheoremCore (lhs : Expr) (xs : Array Expr) (bis : Array BinderInf
       return none
     r.addExtraArgs extraArgs
 
-private def tryTheoremWithExtraArgsCore (e : Expr) (thm : SimpTheorem) (numExtraArgs : Nat) : SimpM (Option Result) :=
+private unsafe def ptrEqFastUnsafe {α : Type} (a b : @& α) : Bool := ptrEq a b
+
+@[implemented_by ptrEqFastUnsafe]
+private def ptrEqFast {α : Type} (_a _b : @& α) : Bool := false
+
+private builtin_initialize inSharedScopeCacheRef : IO.Ref (Options × Bool) ← IO.mkRef ({}, false)
+
+/-- Fast check for `synthInstance.sharedScope != 0` with a 1-slot pointer-identity cache.
+Stage0-safe: never invokes any native `lean_turbo_*` symbol. -/
+private def inSharedScope (opts : Options) : BaseIO Bool := do
+  let (lastOpts, lastVal) ← inSharedScopeCacheRef.get
+  if ptrEqFast lastOpts opts then
+    return lastVal
+  let v := opts.get `synthInstance.sharedScope (0 : Nat) != 0
+  inSharedScopeCacheRef.set (opts, v)
+  return v
+
+/-- Pre-parsed global equational simp lemma (`∀ ..., Eq α lhs rhs`) so failed candidate attempts
+avoid `getValue`/`inferType`/`forallMetaTelescopeReducing`/`whnf` and can be rejected before
+allocating any metavariables. -/
+private structure FastSimpLemma where
+  levelParams : List Name
+  binderNames : Array Name
+  binderTypes : Array Expr
+  binderInfos : Array BinderInfo
+  lhs : Expr
+  rhs : Expr
+  hasBinderNameHint : Bool
+  lhsNumArgs : Nat
+  lhsIsBVar : Bool
+  repeatedBVarMask : UInt64
+
+private def computeRepeatedBVarMask (e : Expr) : UInt64 :=
+  (go e 0 0 0).2
+where
+  go (e : Expr) (depth : Nat) (seen repeated : UInt64) : UInt64 × UInt64 :=
+    match e with
+    | .mdata _ b => go b depth seen repeated
+    | .bvar i =>
+      if i >= depth then
+        let k := i - depth
+        if k < 64 then
+          let bit : UInt64 := (1 : UInt64) <<< k.toUInt64
+          if seen &&& bit != 0 then (seen, repeated ||| bit)
+          else (seen ||| bit, repeated)
+        else (seen, repeated)
+      else (seen, repeated)
+    | .app f a =>
+      let (seen, repeated) := go f depth seen repeated
+      go a depth seen repeated
+    | .forallE _ d b _ =>
+      if !b.hasLooseBVar 0 then
+        let (seen, repeated) := go d depth seen repeated
+        go b (depth + 1) seen repeated
+      else
+        (seen, repeated)
+    | _ => (seen, repeated)
+
+private def prepareFastSimpLemma (cval : ConstantVal) : Option FastSimpLemma :=
+  go cval.type #[] #[] #[]
+where
+  go (t : Expr) (names : Array Name) (types : Array Expr) (infos : Array BinderInfo) : Option FastSimpLemma :=
+    match t with
+    | .forallE n d b bi =>
+      go b (names.push n) (types.push d) (infos.push bi)
+    | _ =>
+      if t.isAppOfArity ``Eq 3 then
+        let lhs := t.appFn!.appArg!
+        let rhs := t.appArg!
+        some {
+          levelParams := cval.levelParams
+          binderNames := names
+          binderTypes := types
+          binderInfos := infos
+          lhs
+          rhs
+          hasBinderNameHint := t.hasBinderNameHint
+          lhsNumArgs := lhs.getAppNumArgs
+          lhsIsBVar := lhs.isBVar
+          repeatedBVarMask := computeRepeatedBVarMask lhs
+        }
+      else
+        none
+
+/-- Two-tier cache for `FastSimpLemma`:
+- Tier 1 (imported constants): keyed by `(env.header, env.isExporting)`, never invalidated by local `addDecl`.
+- Tier 2 (local constants): keyed by exact `Environment` pointer.
+Uses `env.findConstVal?` and `env.isImportedConst` so it never forces async theorem bodies. -/
+private structure PreparedLemmaCache where
+  header? : Option EnvironmentHeader := none
+  isExporting : Bool := false
+  imported : Std.HashMap Name (Option FastSimpLemma) := {}
+  localEnv? : Option Environment := none
+  localMap : Std.HashMap Name (Option FastSimpLemma) := {}
+
+private instance : Inhabited PreparedLemmaCache := ⟨{}⟩
+
+private builtin_initialize preparedLemmaCacheRef : IO.Ref PreparedLemmaCache ← IO.mkRef {}
+
+private def getPreparedSimpLemma? (env : Environment) (thm : SimpTheorem) :
+    BaseIO (Option (Name × FastSimpLemma)) := do
+  let .const declName [] := thm.proof | return none
+  unless thm.levelParams.isEmpty do return none
+  let cache ← preparedLemmaCacheRef.get
+  let envHeader := env.header
+  let envExp := env.isExporting
+  let sameHeader := match cache.header? with
+    | some h => ptrEqFast h envHeader && cache.isExporting == envExp
+    | none => false
+  if sameHeader then
+    if let some entry := cache.imported[declName]? then
+      return entry.map (declName, ·)
+  if let some lenv := cache.localEnv? then
+    if ptrEqFast lenv env then
+      if let some entry := cache.localMap[declName]? then
+        return entry.map (declName, ·)
+  let some cval := env.findConstVal? declName | return none
+  let prepared := prepareFastSimpLemma cval
+  if env.isImportedConst declName then
+    preparedLemmaCacheRef.modify fun c =>
+      let same := match c.header? with
+        | some h => ptrEqFast h envHeader && c.isExporting == envExp
+        | none => false
+      let imp := if same && c.imported.size < 16384 then c.imported else {}
+      { c with header? := some envHeader, isExporting := envExp, imported := imp.insert declName prepared }
+  else
+    preparedLemmaCacheRef.modify fun c =>
+      let lmap := match c.localEnv? with
+        | some lenv => if ptrEqFast lenv env && c.localMap.size < 2048 then c.localMap else {}
+        | none => {}
+      { c with localEnv? := some env, localMap := lmap.insert declName prepared }
+  return prepared.map (declName, ·)
+
+/-- Returns `true` if `ival` is an inductive whose return sort is provably never `Prop` (`Sort 0`). -/
+private def isNonPropInductInfo (ival : InductiveVal) : Bool :=
+  go ival.type
+where
+  go : Expr → Bool
+    | .forallE _ _ b _ => go b
+    | .sort u => u.isNeverZero
+    | _ => false
+
+/-- 1-constructor primitive types known to carry a non-`Prop` field (so two distinct non-let free
+variables of these types are never definitionally equal by structure-eta). -/
+private def isNonZeroFieldPrimitive (c : Name) : Bool :=
+  c == ``String || c == ``Char || c == ``Array || c == ``Fin || c == ``BitVec ||
+  c == ``UInt8 || c == ``UInt16 || c == ``UInt32 || c == ``UInt64 || c == ``USize || c == ``Float
+
+/-- Classify `c` as rigid inductive (`1`), rigid non-`Prop` constructor (`2`), or flexible (`0`).
+When `useFlags` is true (shared scope active), consults `getConstKindFlags` first so non-induct/ctor
+constants exit in one lookup. Uses `findAsync?` to avoid blocking on async theorem/def bodies. -/
+private def rigidConstKind (env : Environment) (useFlags : Bool) (c : Name) : BaseIO UInt8 := do
+  if useFlags then
+    let flags ← Lean.Meta.getConstKindFlags env c
+    if flags &&& (0x18 : UInt8) == 0 then
+      return 0
+    if flags &&& (0x08 : UInt8) != 0 then
+      return 1
+  match env.findAsync? c with
+  | some aci =>
+    match aci.kind with
+    | .induct => return 1
+    | .ctor =>
+      match aci.toConstantInfo with
+      | .ctorInfo cval =>
+        match env.findAsync? cval.induct with
+        | some iaci =>
+          if iaci.kind == .induct then
+            match iaci.toConstantInfo with
+            | .inductInfo ival => return if isNonPropInductInfo ival then 2 else 0
+            | _ => return 0
+          else return 0
+        | none => return 0
+      | _ => return 0
+    | _ => return 0
+  | none => return 0
+
+private def isStringCtor (env : Environment) (c : Name) : Bool :=
+  match env.findAsync? c with
+  | some aci =>
+    if aci.kind == .ctor then
+      match aci.toConstantInfo with
+      | .ctorInfo cval => cval.induct == ``String
+      | _ => false
+    else false
+  | none => false
+
+private def isDistinctFVarType (env : Environment) (lctx : LocalContext) (t : Expr) : Bool :=
+  match t.consumeMData.getAppFn.consumeMData with
+  | .sort _ => true
+  | .fvar α =>
+    match lctx.find? α with
+    | some d => !d.hasValue (allowNondep := true) && match d.type.consumeMData with
+      | .sort u => u.isNeverZero
+      | _ => false
+    | none => false
+  | .const c _ =>
+    match env.findAsync? c with
+    | some aci =>
+      if aci.kind == .induct then
+        match aci.toConstantInfo with
+        | .inductInfo ival =>
+          isNonPropInductInfo ival && (ival.numCtors >= 2 || isNonZeroFieldPrimitive c)
+        | _ => false
+      else false
+    | none => false
+  | _ => false
+
+private def appHeadAndNumArgs (e : Expr) : Expr × Nat :=
+  go e 0
+where
+  go (e : Expr) (n : Nat) : Expr × Nat :=
+    match e with
+    | .app f _ => go f (n + 1)
+    | .mdata _ b => go b n
+    | _ => (e, n)
+
+private def rigidConstMatchesLit (env : Environment) (c : Name) (cKind : UInt8) (numArgs : Nat)
+    (lit : Literal) : Bool :=
+  if cKind == 1 then
+    false
+  else
+    match lit with
+    | .natVal 0 => c == ``Nat.zero && numArgs == 0
+    | .natVal _ => c == ``Nat.succ && numArgs == 1
+    | .strVal _ => isStringCtor env c
+
+/-- Sound rigid non-defeq check for two closed terms `a`, `b`: returns `true` ONLY when `isDefEq a b`
+is guaranteed to return `false` under any transparency/etaStruct/proofIrrelevance configuration. -/
+private partial def cannotBeDefEqRigid (env : Environment) (lctx : LocalContext) (useFlags : Bool)
+    (a b : Expr) : BaseIO Bool := do
+  if ptrEqFast a b || a == b then
+    return false
+  let (af, aN) := appHeadAndNumArgs a
+  let (bf, bN) := appHeadAndNumArgs b
+  match af, bf with
+  | .mvar _, _ | _, .mvar _ => return false
+  | .fvar fa, .fvar fb =>
+    if aN != 0 || bN != 0 || fa == fb then
+      return false
+    match lctx.find? fa, lctx.find? fb with
+    | some da, some db =>
+      if !da.hasValue (allowNondep := true) && !db.hasValue (allowNondep := true) then
+        return isDistinctFVarType env lctx da.type || isDistinctFVarType env lctx db.type
+      else
+        return false
+    | _, _ => return false
+  | .lit la, .lit lb =>
+    return aN == 0 && bN == 0 && la != lb
+  | .const ca _, .const cb _ =>
+    let ka ← rigidConstKind env useFlags ca
+    if ka == 0 then return false
+    let kb ← rigidConstKind env useFlags cb
+    if kb == 0 then return false
+    if ca != cb then return true
+    if aN != bN then return true
+    goArgs a b aN
+  | .const ca _, .lit lb =>
+    if bN != 0 then return false
+    let ka ← rigidConstKind env useFlags ca
+    if ka == 0 then return false
+    return !rigidConstMatchesLit env ca ka aN lb
+  | .lit la, .const cb _ =>
+    if aN != 0 then return false
+    let kb ← rigidConstKind env useFlags cb
+    if kb == 0 then return false
+    return !rigidConstMatchesLit env cb kb bN la
+  | .const ca _, .sort _ | .const ca _, .forallE .. =>
+    if bN != 0 then return false
+    return (← rigidConstKind env useFlags ca) != 0
+  | .sort _, .const cb _ | .forallE .., .const cb _ =>
+    if aN != 0 then return false
+    return (← rigidConstKind env useFlags cb) != 0
+  | .lit _, .sort _ | .lit _, .forallE .. | .lit _, .lam ..
+  | .sort _, .lit _ | .forallE .., .lit _ | .lam .., .lit _
+  | .sort _, .forallE .. | .sort _, .lam ..
+  | .forallE .., .sort _ | .lam .., .sort _ =>
+    return aN == 0 && bN == 0
+  | .forallE _ ad ab _, .forallE _ bd bb _ =>
+    if aN != 0 || bN != 0 then return false
+    if !ab.hasLooseBVars && !bb.hasLooseBVars then
+      if ← cannotBeDefEqRigid env lctx useFlags ad bd then return true
+      cannotBeDefEqRigid env lctx useFlags ab bb
+    else
+      return false
+  | _, _ => return false
+where
+  goArgs (a b : Expr) (n : Nat) : BaseIO Bool := do
+    if n == 0 then return false
+    match a.consumeMData, b.consumeMData with
+    | .app af aa, .app bf ba =>
+      if ← cannotBeDefEqRigid env lctx useFlags aa ba then return true
+      goArgs af bf (n - 1)
+    | _, _ => return false
+
+private structure RigidBindings where
+  slot0Idx : Nat := 64
+  slot0Val : Expr := default
+  extra : Array (Nat × Expr) := #[]
+
+/-- Stage 1 zero-MVar rigid pre-filter: returns `false` ONLY when `pat` (whose loose bvars stand for
+unassigned metavariables) cannot possibly unify with `term` under `isDefEq`. -/
+private partial def canUnifyRigid (env : Environment) (lctx : LocalContext) (useFlags : Bool)
+    (pat term : Expr) (repeatedMask : UInt64) : BaseIO Bool := do
+  return (← go pat term 0 {}).isSome
+where
+  bindRepeated (k : Nat) (term : Expr) (b : RigidBindings) : BaseIO (Option RigidBindings) := do
+    if k >= 64 || (repeatedMask &&& ((1 : UInt64) <<< k.toUInt64)) == 0 then
+      return some b
+    if b.slot0Idx == 64 then
+      return some { b with slot0Idx := k, slot0Val := term }
+    if b.slot0Idx == k then
+      if ← cannotBeDefEqRigid env lctx useFlags b.slot0Val term then
+        return none
+      else
+        return some b
+    for (idx, prev) in b.extra do
+      if idx == k then
+        if ← cannotBeDefEqRigid env lctx useFlags prev term then
+          return none
+        else
+          return some b
+    return some { b with extra := b.extra.push (k, term) }
+
+  goArgs (p t : Expr) (n depth : Nat) (b : RigidBindings) : BaseIO (Option RigidBindings) := do
+    if n == 0 then return some b
+    match p.consumeMData, t.consumeMData with
+    | .app pf pa, .app tf ta =>
+      let some b ← go pa ta depth b | return none
+      goArgs pf tf (n - 1) depth b
+    | _, _ => return some b
+
+  go (p t : Expr) (depth : Nat) (b : RigidBindings) : BaseIO (Option RigidBindings) := do
+    let (pf, pN) := appHeadAndNumArgs p
+    let (tf, tN) := appHeadAndNumArgs t
+    match pf with
+    | .bvar i =>
+      if pN == 0 && i >= depth then
+        bindRepeated (i - depth) t b
+      else
+        return some b
+    | _ =>
+      match tf with
+      | .mvar _ | .bvar _ => return some b
+      | _ =>
+        match pf, tf with
+        | .const pc _, .const tc _ =>
+          let pk ← rigidConstKind env useFlags pc
+          if pk == 0 then return some b
+          let tk ← rigidConstKind env useFlags tc
+          if tk == 0 then return some b
+          if pc != tc then return none
+          if pN != tN then return none
+          goArgs p t pN depth b
+        | .const pc _, .lit tl =>
+          if tN != 0 then return some b
+          let pk ← rigidConstKind env useFlags pc
+          if pk == 0 then return some b
+          if rigidConstMatchesLit env pc pk pN tl then return some b else return none
+        | .lit pl, .const tc _ =>
+          if pN != 0 then return some b
+          let tk ← rigidConstKind env useFlags tc
+          if tk == 0 then return some b
+          if rigidConstMatchesLit env tc tk tN pl then return some b else return none
+        | .lit pl, .lit tl =>
+          if pN == 0 && tN == 0 && pl != tl then return none else return some b
+        | .const pc _, .sort _ | .const pc _, .forallE .. =>
+          if tN != 0 then return some b
+          if (← rigidConstKind env useFlags pc) != 0 then return none else return some b
+        | .sort _, .const tc _ | .forallE .., .const tc _ =>
+          if pN != 0 then return some b
+          if (← rigidConstKind env useFlags tc) != 0 then return none else return some b
+        | .lit _, .sort _ | .lit _, .forallE .. | .lit _, .lam ..
+        | .sort _, .lit _ | .forallE .., .lit _ | .lam .., .lit _
+        | .sort _, .forallE .. | .sort _, .lam ..
+        | .forallE .., .sort _ | .lam .., .sort _ =>
+          if pN == 0 && tN == 0 then return none else return some b
+        | .forallE _ pd pb _, .forallE _ td tb _ =>
+          if pN == 0 && tN == 0 && !pb.hasLooseBVar 0 && !tb.hasLooseBVars then
+            let some b ← go pd td depth b | return none
+            go pb tb (depth + 1) b
+          else
+            return some b
+        | _, _ => return some b
+
+private def stripExtraArgs (e : Expr) (numExtraArgs : Nat) : Expr :=
+  match numExtraArgs with
+  | 0 => e
+  | n + 1 => stripExtraArgs e.appFn! n
+
+private def collectExtraArgs (e : Expr) (numExtraArgs : Nat) : Array Expr := Id.run do
+  let mut extraArgs := Array.mkEmpty numExtraArgs
+  let mut cur := e
+  for _ in *...numExtraArgs do
+    extraArgs := extraArgs.push cur.appArg!
+    cur := cur.appFn!
+  return extraArgs.reverse
+
+private def tryFastLemmaWithExtraArgsCore (fl : FastSimpLemma) (declName : Name)
+    (e : Expr) (thm : SimpTheorem) (numExtraArgs : Nat) (recordTried : Bool := true) :
+    SimpM (Option Result) := do
+  if recordTried then
+    recordTriedSimpTheorem thm.origin
+  let eTarget := stripExtraArgs e numExtraArgs
+  let opts ← getOptions
+  if !opts.hasTrace then
+    let useFlags ← inSharedScope opts
+    unless ← canUnifyRigid (← getEnv) (← getLCtx) useFlags fl.lhs eTarget fl.repeatedBVarMask do
+      return none
+  withNewMCtxDepth do
+    let hasLevels := !fl.levelParams.isEmpty
+    let us ← if hasLevels then fl.levelParams.mapM fun _ => mkFreshLevelMVar else pure []
+    let numBinders := fl.binderTypes.size
+    let mut xs := Array.mkEmpty numBinders
+    for h : i in *...numBinders do
+      let d := fl.binderTypes[i]
+      let d := if hasLevels then d.instantiateLevelParams fl.levelParams us else d
+      let d := d.instantiateRev xs
+      let bi := fl.binderInfos[i]!
+      let k := if bi.isInstImplicit then MetavarKind.synthetic else MetavarKind.natural
+      let mvar ← mkFreshExprMVar d k fl.binderNames[i]!
+      xs := xs.push mvar
+    let lhs := if hasLevels then fl.lhs.instantiateLevelParams fl.levelParams us else fl.lhs
+    let lhs := lhs.instantiateRev xs
+    trace[Debug.Meta.Tactic.simp] "trying {← ppSimpTheorem thm} to rewrite{indentExpr eTarget}"
+    if (← withSimpMetaConfig <| isDefEq lhs eTarget) then
+      unless (← synthesizeArgs thm.origin fl.binderInfos xs) do
+        return none
+      let proof? ← if (← useImplicitDefEqProof thm) then
+        pure none
+      else
+        let val := if hasLevels then mkConst declName us else thm.proof
+        let proof ← instantiateMVars (mkAppN val xs)
+        if (← hasAssignableMVar proof) then
+          trace[Meta.Tactic.simp.rewrite] "{← ppSimpTheorem thm}, has unassigned metavariables after unification"
+          return none
+        pure <| some proof
+      let rhs := if hasLevels then fl.rhs.instantiateLevelParams fl.levelParams us else fl.rhs
+      let rhs ← instantiateMVars (rhs.instantiateRev xs)
+      if (← instantiateMVars eTarget) == rhs then
+        trace[Debug.Meta.Tactic.simp] "Not applying {← ppSimpTheorem thm} with rhs\
+          {indentExpr rhs}\nto{indentExpr eTarget}\nas the result is structurally equal \
+          to the original expression"
+        return none
+      if thm.perm then
+        if !(← acLt rhs eTarget .reduceSimpleOnly) then
+          trace[Meta.Tactic.simp.rewrite] "{← ppSimpTheorem thm}, perm rejected {eTarget} ==> {rhs}"
+          return none
+      trace[Meta.Tactic.simp.rewrite] "{← ppSimpTheorem thm}:{indentExpr eTarget}\n==>{indentExpr rhs}"
+      let rhs ← if fl.hasBinderNameHint then rhs.resolveBinderNameHint else pure rhs
+      recordSimpTheorem thm.origin
+      if (← hasAssignableMVar rhs) then
+        trace[Meta.Tactic.simp.rewrite] "{← ppSimpTheorem thm}, resulting expression has unassigned metavariables"
+        return none
+      let r : Result := { expr := rhs, proof? }
+      if numExtraArgs == 0 then
+        return some r
+      else
+        r.addExtraArgs (collectExtraArgs e numExtraArgs)
+    else
+      unless fl.lhsIsBVar do
+        trace[Meta.Tactic.simp.unify] "{← ppSimpTheorem thm}, failed to unify{indentExpr lhs}\nwith{indentExpr eTarget}"
+      return none
+
+private def tryTheoremWithExtraArgsCore (e : Expr) (thm : SimpTheorem) (numExtraArgs : Nat) : SimpM (Option Result) := do
+  if let some (declName, fl) ← getPreparedSimpLemma? (← getEnv) thm then
+    return ← tryFastLemmaWithExtraArgsCore fl declName e thm numExtraArgs
   withNewMCtxDepth do
     let val  ← thm.getValue
     let type ← inferType val
@@ -204,15 +670,23 @@ private structure RewriteSetting where
   implicitDefEqProofs : Bool
   deriving BEq, Hashable
 
-/-- What applying a lemma to a term came to, `none` if it did not apply, with what the attempt read. -/
+/-- What applying a lemma to a term came to, `none` if it did not apply, with what the attempt read.
+Holding `lctx`, `eAssign`, and `lAssign` keeps their addresses alive for O(1) pointer-equality validation. -/
 private structure RememberedRewrite where
   setting : RewriteSetting
+  lctx : LocalContext
+  eAssign : PHashMap MVarId Expr
+  lAssign : PHashMap LMVarId Level
   reads : ObjectReads
   result? : Option Result
 
 @[extern "lean_turbo_rewrite_memo_find"]
 private opaque rewriteMemoFind (e proof : @& Expr) (config extra : UInt64) (insts : @& LocalInstances)
     (env : @& Environment) (opts : @& Options) : BaseIO (Option RememberedRewrite)
+
+@[extern "lean_turbo_rewrite_memo_seen"]
+private opaque rewriteMemoSeen (e proof : @& Expr) (config extra : UInt64) (insts : @& LocalInstances)
+    (env : @& Environment) (opts : @& Options) : BaseIO Bool
 
 @[extern "lean_turbo_rewrite_memo_store"]
 private opaque rewriteMemoStore (e proof : @& Expr) (config extra : UInt64) (insts : @& LocalInstances)
@@ -223,56 +697,121 @@ private unsafe def sameEnvironmentUnsafe (a b : @& Environment) : Bool := ptrEq 
 @[implemented_by sameEnvironmentUnsafe]
 private def sameEnvironment (_a _b : @& Environment) : Bool := false
 
+/-- O(1) pointer-equality fastpath for `ObjectReads.holds` when `lctx` (and `eAssignment`/`lAssignment`
+if any mvars were read) are unchanged objects. -/
+private def readsHoldFast (reads : ObjectReads) (savedLCtx : LocalContext)
+    (savedEAssign : PHashMap MVarId Expr) (savedLAssign : PHashMap LMVarId Level)
+    (lctx : LocalContext) (mctx : MetavarContext) : Bool :=
+  if ptrEqFast savedLCtx lctx then
+    if reads.exprs.isEmpty && reads.levels.isEmpty then
+      true
+    else if ptrEqFast savedEAssign mctx.eAssignment && ptrEqFast savedLAssign mctx.lAssignment then
+      true
+    else
+      reads.holds lctx mctx
+  else
+    reads.holds lctx mctx
+
+/-- Lazily cached `readsOf?` for `[e] ++ localInstances` across global lemma candidates in one
+`rewriteUsingIndex?` call. -/
+private structure BaseReadsCache where
+  eAssign : PHashMap MVarId Expr
+  lAssign : PHashMap LMVarId Level
+  reads? : Option ObjectReads
+
 /-- Whether attempts are remembered: in a checked run that reports to no trace or diagnostics, where the
 unifier holds no closure and records nothing it unfolds. The options are read first: the bootstrap compiler
 interprets `simp`, and has none of the memo's natives. -/
 private def remembersRewrites : SimpM Bool := do
   let opts ← getOptions
-  unless opts.get `synthInstance.sharedScope (0 : Nat) != 0 do return false
+  unless ← inSharedScope opts do return false
   return !opts.hasTrace && (← readThe Meta.Context).keepsDefEqFailures && !(← isDiagnosticsEnabled)
 
-private def rewriteSetting (thm : SimpTheorem) (numExtraArgs : Nat) : SimpM RewriteSetting := do
-  let ctx ← readThe Simp.Context
-  return { levelParams := thm.levelParams, numExtraArgs, simpConfig := ctx.metaConfig.key,
-           extra := (← readThe Meta.Context).defEqFailureExtra, rfl := thm.rfl, backwardRfl := thm.backwardRfl,
-           perm := thm.perm, implicitDefEqProofs := ctx.config.implicitDefEqProofs }
+private def rewriteSettingFrom (simpCtx : Simp.Context) (mcfg : Meta.Context)
+    (thm : SimpTheorem) (numExtraArgs : Nat) : RewriteSetting :=
+  { levelParams := thm.levelParams, numExtraArgs, simpConfig := simpCtx.metaConfig.key,
+    extra := mcfg.defEqFailureExtra, rfl := thm.rfl, backwardRfl := thm.backwardRfl,
+    perm := thm.perm, implicitDefEqProofs := simpCtx.config.implicitDefEqProofs }
 
 /-- What applying `thm` to `e` came to before, if everything the attempt read is still the same object. -/
-private def rememberedRewrite? (e : Expr) (thm : SimpTheorem) (setting : RewriteSetting) :
+private def rememberedRewriteFast? (e : Expr) (thm : SimpTheorem) (setting : RewriteSetting)
+    (settingHash : UInt64) (mcfg : Meta.Context) (env : Environment) (opts : Options) :
     SimpM (Option (Option Result)) := do
-  let ctx ← readThe Meta.Context
-  let some memo ← rewriteMemoFind e thm.proof ctx.configKey (hash setting) ctx.localInstances (← getEnv) (← getOptions)
+  let some memo ← rewriteMemoFind e thm.proof mcfg.configKey settingHash mcfg.localInstances env opts
     | return none
-  unless memo.setting == setting && memo.reads.holds ctx.lctx (← getMCtx) do return none
+  unless memo.setting == setting &&
+      readsHoldFast memo.reads memo.lctx memo.eAssign memo.lAssign mcfg.lctx (← getMCtx) do
+    return none
   return some memo.result?
 
 /-- Remembers what applying `thm` to `e` came to, if the attempt asked no discharger and left the environment as
-it was. It then read the term, the lemma, the local instances, what these depend on, and `setting`, and a result
-is built from these alone. Nothing is kept if one of them holds a metavariable without an assignment, which
-could be assigned later. -/
-private def rememberRewrite (e : Expr) (thm : SimpTheorem) (setting : RewriteSetting) (env : Environment)
-    (discharges : Nat) (result? : Option Result) : SimpM Unit := do
-  unless discharges == (← dischargeCallsRef.get) && sameEnvironment env (← getEnv) do return
-  let ctx ← readThe Meta.Context
-  let seeds := #[e, thm.proof] ++ ctx.localInstances.map (·.fvar)
-  let some reads := readsOf? ctx.lctx (← getMCtx) seeds | return
-  discard <| rewriteMemoStore e thm.proof ctx.configKey (hash setting) ctx.localInstances env (← getOptions)
-    { setting, reads, result? }
+it was, gated on success, high work (`>= 64` heartbeats), or a repeated attempt (`rewriteMemoSeen`).
+Reuses lazily cached base `readsOf?` across global lemmas in `rewriteUsingIndex?`. -/
+private def rememberRewriteFast (e : Expr) (thm : SimpTheorem) (setting : RewriteSetting)
+    (settingHash : UInt64) (mcfg : Meta.Context) (env : Environment) (opts : Options)
+    (discharges : Nat) (work : Nat) (result? : Option Result)
+    (baseCache? : Option BaseReadsCache) : SimpM (Option BaseReadsCache) := do
+  unless discharges == (← dischargeCallsRef.get) && sameEnvironment env (← getEnv) do
+    return baseCache?
+  let admit ←
+    if result?.isSome || work >= 64 then
+      pure true
+    else
+      rewriteMemoSeen e thm.proof mcfg.configKey settingHash mcfg.localInstances env opts
+  unless admit do return baseCache?
+  let mctx ← getMCtx
+  let (reads?, baseCacheNew?) :=
+    if !thm.proof.hasFVar && !thm.proof.hasMVar then
+      match baseCache? with
+      | some bc =>
+        if ptrEqFast bc.eAssign mctx.eAssignment && ptrEqFast bc.lAssign mctx.lAssignment then
+          (bc.reads?, baseCache?)
+        else
+          let seeds := #[e] ++ mcfg.localInstances.map (·.fvar)
+          let r? := readsOf? mcfg.lctx mctx seeds
+          (r?, some { eAssign := mctx.eAssignment, lAssign := mctx.lAssignment, reads? := r? })
+      | none =>
+        let seeds := #[e] ++ mcfg.localInstances.map (·.fvar)
+        let r? := readsOf? mcfg.lctx mctx seeds
+        (r?, some { eAssign := mctx.eAssignment, lAssign := mctx.lAssignment, reads? := r? })
+    else
+      let seeds := #[e, thm.proof] ++ mcfg.localInstances.map (·.fvar)
+      (readsOf? mcfg.lctx mctx seeds, baseCache?)
+  let some reads := reads? | return baseCacheNew?
+  discard <| rewriteMemoStore e thm.proof mcfg.configKey settingHash mcfg.localInstances env opts
+    { setting, lctx := mcfg.lctx, eAssign := mctx.eAssignment, lAssign := mctx.lAssignment, reads, result? }
+  return baseCacheNew?
 
 def tryTheoremWithExtraArgs? (e : Expr) (thm : SimpTheorem) (numExtraArgs : Nat) : SimpM (Option Result) := do
   unless ← remembersRewrites do return ← tryTheoremWithExtraArgsCore e thm numExtraArgs
-  let setting ← rewriteSetting thm numExtraArgs
-  if let some remembered ← rememberedRewrite? e thm setting then
+  let simpCtx ← readThe Simp.Context
+  let mcfg ← readThe Meta.Context
+  let env ← getEnv
+  let opts ← getOptions
+  let setting := rewriteSettingFrom simpCtx mcfg thm numExtraArgs
+  let settingHash := hash setting
+  if let some remembered ← rememberedRewriteFast? e thm setting settingHash mcfg env opts then
     -- An attempt that applies the lemma records its use, and nothing else outside its result.
     if remembered.isSome then recordSimpTheorem thm.origin
     return remembered
-  let env ← getEnv
   let discharges ← dischargeCallsRef.get
+  let start ← IO.getNumHeartbeats
   let r ← tryTheoremWithExtraArgsCore e thm numExtraArgs
-  rememberRewrite e thm setting env discharges r
+  let work := (← IO.getNumHeartbeats) - start
+  discard <| rememberRewriteFast e thm setting settingHash mcfg env opts discharges work r none
   return r
 
 def tryTheorem? (e : Expr) (thm : SimpTheorem) : SimpM (Option Result) := do
+  if let some (declName, fl) ← getPreparedSimpLemma? (← getEnv) thm then
+    match (← tryFastLemmaWithExtraArgsCore fl declName e thm 0) with
+    | some result => return some result
+    | none =>
+      let eNumArgs := e.getAppNumArgs
+      if eNumArgs > fl.lhsNumArgs then
+        return ← tryFastLemmaWithExtraArgsCore fl declName e thm (eNumArgs - fl.lhsNumArgs)
+          (recordTried := false)
+      else
+        return none
   withNewMCtxDepth do
     let val  ← thm.getValue
     let type ← inferType val
@@ -305,21 +844,60 @@ where
       trace[Debug.Meta.Tactic.simp] "no theorems found for {tag}-rewriting {e}"
       return none
     else
-      let candidates := candidates.insertionSort fun e₁ e₂ => e₁.1.priority > e₂.1.priority
-      let useBackward := backward.defeqAttrib.useBackward.get (← getOptions)
+      let opts ← getOptions
+      let useBackward := backward.defeqAttrib.useBackward.get opts
+      let checkDefEqAttr := rflOnly && debug.tactic.simp.checkDefEqAttr.get opts &&
+        backward.dsimp.useDefEqAttr.get opts
+      let candidates ←
+        if !checkDefEqAttr then
+          let mut filtered := Array.mkEmpty candidates.size
+          for c in candidates do
+            let thm := c.1
+            if !inErasedSet thm && (!rflOnly || thm.rfl || (useBackward && thm.backwardRfl)) then
+              filtered := filtered.push c
+          if filtered.isEmpty then
+            return none
+          if filtered.size <= 1 then
+            pure filtered
+          else
+            pure (filtered.insertionSort fun e₁ e₂ => e₁.1.priority > e₂.1.priority)
+        else
+          if candidates.size <= 1 then
+            pure candidates
+          else
+            pure (candidates.insertionSort fun e₁ e₂ => e₁.1.priority > e₂.1.priority)
+      let remembers ← remembersRewrites
+      let simpCtx ← readThe Simp.Context
+      let mcfg ← readThe Meta.Context
+      let mut baseCache? : Option BaseReadsCache := none
       for (thm, numExtraArgs) in candidates do
         checkSystem "simp"
-        if inErasedSet thm then continue
-        if rflOnly then
+        if checkDefEqAttr then
+          if inErasedSet thm then continue
           unless thm.rfl || (useBackward && thm.backwardRfl) do
-            if debug.tactic.simp.checkDefEqAttr.get (← getOptions) &&
-               backward.dsimp.useDefEqAttr.get (← getOptions) then
-              let isRflOld ← withOptions (backward.dsimp.useDefEqAttr.set · false) do
-                isRflProof thm.proof
-              if isRflOld then
-                logWarning m!"theorem {thm.proof} is no longer rfl"
+            let isRflOld ← withOptions (backward.dsimp.useDefEqAttr.set · false) do
+              isRflProof thm.proof
+            if isRflOld then
+              logWarning m!"theorem {thm.proof} is no longer rfl"
             continue
-        if let some result ← tryTheoremWithExtraArgs? e thm numExtraArgs then
+        let result? ←
+          if !remembers then
+            tryTheoremWithExtraArgsCore e thm numExtraArgs
+          else
+            let env ← getEnv
+            let setting := rewriteSettingFrom simpCtx mcfg thm numExtraArgs
+            let settingHash := hash setting
+            if let some remembered ← rememberedRewriteFast? e thm setting settingHash mcfg env opts then
+              if remembered.isSome then recordSimpTheorem thm.origin
+              pure remembered
+            else
+              let discharges ← dischargeCallsRef.get
+              let start ← IO.getNumHeartbeats
+              let r ← tryTheoremWithExtraArgsCore e thm numExtraArgs
+              let work := (← IO.getNumHeartbeats) - start
+              baseCache? ← rememberRewriteFast e thm setting settingHash mcfg env opts discharges work r baseCache?
+              pure r
+        if let some result := result? then
           trace[Debug.Meta.Tactic.simp] "rewrite result {e} => {result.expr}"
           if rflOnly && !thm.rfl && thm.backwardRfl then
             trace[Meta.Tactic.simp.backwardDefEq]
@@ -464,8 +1042,22 @@ def simpMatchCore (matcherName : Name) (e : Expr) : SimpM Step := do
 def simpMatch : Simproc := fun e => do
   unless (← getConfig).iota do
     return .continue
-  if let some e ← withSimpMetaConfig <| reduceRecMatcher? e then
-    return .visit { expr := e }
+  let e' := e.consumeMData
+  let isApp := e'.isApp
+  let .const declName _ := (if isApp then e'.getAppFn else e')
+    | return .continue
+  let flags : UInt8 ←
+    if ← inSharedScope (← getOptions) then
+      Lean.Meta.getConstKindFlags (← getEnv) declName
+    else
+      pure (0x06 : UInt8)
+  if flags &&& (0x06 : UInt8) == 0 then
+    return .continue
+  if isApp then
+    if let some e ← withSimpMetaConfig <| reduceRecMatcher? e then
+      return .visit { expr := e }
+  if flags &&& (0x02 : UInt8) == 0 then
+    return .continue
   let .const declName _ := e.getAppFn
     | return .continue
   let some info ← getMatcherInfo? declName

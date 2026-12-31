@@ -167,11 +167,15 @@ def evalTacticSeq1Indented : Tactic :=
 
 @[builtin_tactic tacticSeqBracketed, builtin_incremental]
 def evalTacticSeqBracketed : Tactic := fun stx => do
-  let initInfo ← mkInitialTacticInfo stx[0]
-  withRef stx[2] <| closeUsingOrAdmit do
-    -- save state before/after entering focus on `{`
-    withInfoContext (pure ()) initInfo
-    Term.withNarrowedArgTacticReuse (argIdx := 1) evalSepTactics stx
+  if (← getInfoState).enabled then
+    let initInfo ← mkInitialTacticInfo stx[0]
+    withRef stx[2] <| closeUsingOrAdmit do
+      -- save state before/after entering focus on `{`
+      withInfoContext (pure ()) initInfo
+      Term.withNarrowedArgTacticReuse (argIdx := 1) evalSepTactics stx
+  else
+    withRef stx[2] <| closeUsingOrAdmit do
+      Term.withNarrowedArgTacticReuse (argIdx := 1) evalSepTactics stx
 
 @[builtin_tactic Lean.cdot, builtin_incremental]
 def evalTacticCDot : Tactic := fun stx => do
@@ -179,18 +183,26 @@ def evalTacticCDot : Tactic := fun stx => do
   -- ``| `(tactic| $cdot:cdotTk $tacs) => `(tactic| {%$cdot ($tacs) }%$cdot)``
   -- but the token antiquotation does not copy trailing whitespace, leading to
   -- differences in the goal display (#2153)
-  let initInfo ← mkInitialTacticInfo stx[0]
-  withCaseRef stx[0] stx[1] <| closeUsingOrAdmit do
-    -- save state before/after entering focus on `·`
-    withInfoContext (pure ()) initInfo
-    Term.withNarrowedArgTacticReuse (argIdx := 1) evalTactic stx
+  if (← getInfoState).enabled then
+    let initInfo ← mkInitialTacticInfo stx[0]
+    withCaseRef stx[0] stx[1] <| closeUsingOrAdmit do
+      -- save state before/after entering focus on `·`
+      withInfoContext (pure ()) initInfo
+      Term.withNarrowedArgTacticReuse (argIdx := 1) evalTactic stx
+  else
+    withCaseRef stx[0] stx[1] <| closeUsingOrAdmit do
+      Term.withNarrowedArgTacticReuse (argIdx := 1) evalTactic stx
 
 @[builtin_tactic Parser.Tactic.focus, builtin_incremental] def evalFocus : Tactic := fun stx => do
-  let mkInfo ← mkInitialTacticInfo stx[0]
-  focus do
-    -- show focused state on `focus`
-    withInfoContext (pure ()) mkInfo
-    Term.withNarrowedArgTacticReuse (argIdx := 1) evalTactic stx
+  if (← getInfoState).enabled then
+    let mkInfo ← mkInitialTacticInfo stx[0]
+    focus do
+      -- show focused state on `focus`
+      withInfoContext (pure ()) mkInfo
+      Term.withNarrowedArgTacticReuse (argIdx := 1) evalTactic stx
+  else
+    focus do
+      Term.withNarrowedArgTacticReuse (argIdx := 1) evalTactic stx
 
 private def getOptRotation (stx : Syntax) : Nat :=
   if stx.isNone then 1 else stx[0].toNat

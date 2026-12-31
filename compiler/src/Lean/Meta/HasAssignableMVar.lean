@@ -22,32 +22,49 @@ def hasAssignableLevelMVar : Level → MetaM Bool
   | .zero           => return false
   | .param _        => return false
 
-/-- Return `true` iff expression contains a metavariable that can be assigned. -/
-partial def hasAssignableMVar (e : Expr) : MetaM Bool :=
-  if !e.hasMVar then
-    return false
-  else
-    go e |>.run' {}
+private unsafe def hasAssignableMVarImp (e : Expr) : MetaM Bool := do
+  checkSystem "hasAssignableMVar"
+  go e |>.run' (mkPtrSet 64, 0)
 where
-  go (e : Expr) : StateRefT ExprSet MetaM Bool :=
+  stepCheck : StateRefT (PtrSet Expr × UInt32) MetaM Unit := do
+    let (visited, steps) ← get
+    let steps := steps + 1
+    if (steps &&& 255) == 0 then
+      set (visited, steps)
+      checkSystem "hasAssignableMVar"
+    else
+      set (visited, steps)
+  go (e : Expr) : StateRefT (PtrSet Expr × UInt32) MetaM Bool :=
     match e with
-    | .const _ lvls    => lvls.anyM (liftM <| hasAssignableLevelMVar ·)
-    | .sort lvl        => liftM <| hasAssignableLevelMVar lvl
-    | .app f a         => do checkSystem "hasAssignableMVar"; visit f <||> visit a
-    | .letE _ t v b _  => do checkSystem "hasAssignableMVar"; visit t <||> visit v <||> visit b
-    | .forallE _ d b _ => do checkSystem "hasAssignableMVar"; visit d <||> visit b
-    | .lam _ d b _     => do checkSystem "hasAssignableMVar"; visit d <||> visit b
+    | .const _ lvls    => lvls.anyM fun lvl => if lvl.hasMVar then hasAssignableLevelMVar lvl else return false
+    | .sort lvl        => hasAssignableLevelMVar lvl
+    | .app f a         => do stepCheck; visit f <||> visit a
+    | .letE _ t v b _  => do stepCheck; visit t <||> visit v <||> visit b
+    | .forallE _ d b _ => do stepCheck; visit d <||> visit b
+    | .lam _ d b _     => do stepCheck; visit d <||> visit b
     | .fvar _          => return false
     | .bvar _          => return false
     | .lit _           => return false
     | .mdata _ e       => visit e
     | .proj _ _ e      => visit e
     | .mvar mvarId     => mvarId.isAssignable
-  visit (e : Expr) : StateRefT ExprSet MetaM Bool := do
+  visit (e : Expr) : StateRefT (PtrSet Expr × UInt32) MetaM Bool := do
     if !e.hasMVar then return false
-    if (← get).contains e then return false
-    modify fun s => s.insert e
+    let (visited, steps) ← get
+    if visited.contains e then return false
+    set (visited.insert e, steps)
     go e
+
+/-- Return `true` iff expression contains a metavariable that can be assigned. -/
+partial def hasAssignableMVar (e : Expr) : MetaM Bool :=
+  if !e.hasMVar then
+    return false
+  else
+    match e with
+    | .mvar mvarId  => mvarId.isAssignable
+    | .sort lvl     => hasAssignableLevelMVar lvl
+    | .const _ lvls => lvls.anyM fun lvl => if lvl.hasMVar then hasAssignableLevelMVar lvl else return false
+    | _             => unsafe hasAssignableMVarImp e
 
 end Lean.Meta
 
