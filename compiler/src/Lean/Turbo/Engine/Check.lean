@@ -46,9 +46,6 @@ open Lean Elab
 
 namespace Lean.Turbo.Engine
 
-/-- The axiom allowlist used only by the opt-in strict policy. -/
-def trustedAxioms : Array Name := #[``propext, ``Classical.choice, ``Quot.sound]
-
 structure CheckResult where
   ok        : Bool
   errors    : Array String := #[]
