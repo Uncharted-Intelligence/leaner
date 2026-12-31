@@ -20,27 +20,51 @@ else
   fail "neither LEANER_HOME nor HOME is set; set LEANER_HOME to your Leaner installation directory."
 fi
 
-_cr=$(printf '\r')
-_tab=$(printf '\t')
+_cr=''
+_tab='	'
 _nl='
 '
+
+_init_cr() {
+  if [ -z "$_cr" ]; then
+    _cr=$(printf '\r')
+  fi
+}
 
 # Trim leading/trailing ASCII whitespace (space, tab, CR, LF) into $_trimmed.
 # Does not strip quotes or other punctuation.
 trim_ws() {
   _t=$1
-  while [ -n "$_t" ]; do
-    case $_t in
-      ' '*|"${_tab}"*|"${_cr}"*|"${_nl}"*) _t=${_t#?} ;;
-      *) break ;;
-    esac
-  done
-  while [ -n "$_t" ]; do
-    case $_t in
-      *' '|*"${_tab}"|*"${_cr}"|*"${_nl}") _t=${_t%?} ;;
-      *) break ;;
-    esac
-  done
+  case $_t in
+    [[:space:]]*|*[[:space:]])
+      while [ -n "$_t" ]; do
+        case $_t in
+          ' '*|"${_tab}"*|"${_nl}"*) _t=${_t#?} ;;
+          [[:space:]]*)
+            _init_cr
+            case $_t in
+              "${_cr}"*) _t=${_t#?} ;;
+              *) break ;;
+            esac
+            ;;
+          *) break ;;
+        esac
+      done
+      while [ -n "$_t" ]; do
+        case $_t in
+          *' '|*"${_tab}"|*"${_nl}") _t=${_t%?} ;;
+          *[[:space:]])
+            _init_cr
+            case $_t in
+              *"${_cr}") _t=${_t%?} ;;
+              *) break ;;
+            esac
+            ;;
+          *) break ;;
+        esac
+      done
+      ;;
+  esac
   _trimmed=$_t
 }
 
@@ -166,6 +190,26 @@ parse_version() {
   return 0
 }
 
+# Pure-POSIX ASCII ordering for pre-release identifiers (valid chars: [-0-9A-Z_a-z]).
+_ascii_str_gt() {
+  _s1=$1 _s2=$2
+  _ord='-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz'
+  while [ -n "$_s1" ] && [ -n "$_s2" ]; do
+    _c1=${_s1%"${_s1#?}"}
+    _c2=${_s2%"${_s2#?}"}
+    if [ "$_c1" != "$_c2" ]; then
+      _after=${_ord#*"$_c1"}
+      case $_after in
+        *"$_c2"*) return 1 ;;
+        *)        return 0 ;;
+      esac
+    fi
+    _s1=${_s1#?}
+    _s2=${_s2#?}
+  done
+  [ -n "$_s1" ]
+}
+
 # Compare parsed version A ($1..$4) > parsed version B ($5..$8).
 semver_gt() {
   if [ "$1" -ne "$5" ]; then [ "$1" -gt "$5" ]; return $?; fi
@@ -174,27 +218,40 @@ semver_gt() {
   if [ -z "$4" ] && [ -n "$8" ]; then return 0; fi
   if [ -n "$4" ] && [ -z "$8" ]; then return 1; fi
   if [ -z "$4" ] && [ -z "$8" ]; then return 1; fi
-  LC_ALL=C awk -v a="$4" -v b="$8" '
-    BEGIN {
-      na = split(a, pa, "."); nb = split(b, pb, ".");
-      n = (na < nb) ? na : nb;
-      for (i = 1; i <= n; i++) {
-        ia = pa[i]; ib = pb[i];
-        da = (ia ~ /^[0-9]+$/); db = (ib ~ /^[0-9]+$/);
-        if (da && db) {
-          sub(/^0+/, "", ia); if (ia == "") ia = "0";
-          sub(/^0+/, "", ib); if (ib == "") ib = "0";
-          if (length(ia) != length(ib)) exit ((length(ia) > length(ib)) ? 0 : 1);
-          if (("_" ia) != ("_" ib)) exit ((("_" ia) > ("_" ib)) ? 0 : 1);
-        } else if (da != db) {
-          exit (da ? 1 : 0);
-        } else {
-          if (("_" ia) != ("_" ib)) exit ((("_" ia) > ("_" ib)) ? 0 : 1);
-        }
-      }
-      exit ((na > nb) ? 0 : 1);
-    }
-  '
+  _sa=$4 _sb=$8
+  while [ -n "$_sa" ] && [ -n "$_sb" ]; do
+    case $_sa in
+      *.*) _ia=${_sa%%.*}; _sa=${_sa#*.} ;;
+      *)   _ia=$_sa; _sa='' ;;
+    esac
+    case $_sb in
+      *.*) _ib=${_sb%%.*}; _sb=${_sb#*.} ;;
+      *)   _ib=$_sb; _sb='' ;;
+    esac
+    if is_digits "$_ia"; then _da=1; else _da=0; fi
+    if is_digits "$_ib"; then _db=1; else _db=0; fi
+    if [ "$_da" -eq 1 ] && [ "$_db" -eq 1 ]; then
+      strip_zeros "$_ia"; _ia=$_stripped
+      strip_zeros "$_ib"; _ib=$_stripped
+      if [ "${#_ia}" -ne "${#_ib}" ]; then
+        [ "${#_ia}" -gt "${#_ib}" ]
+        return $?
+      fi
+      if [ "$_ia" != "$_ib" ]; then
+        _ascii_str_gt "$_ia" "$_ib"
+        return $?
+      fi
+    elif [ "$_da" -ne "$_db" ]; then
+      [ "$_da" -eq 0 ]
+      return $?
+    else
+      if [ "$_ia" != "$_ib" ]; then
+        _ascii_str_gt "$_ia" "$_ib"
+        return $?
+      fi
+    fi
+  done
+  [ -n "$_sa" ]
 }
 
 list_installed_toolchains() {
@@ -212,7 +269,13 @@ list_installed_toolchains() {
 
 _tc_file=''
 find_lean_toolchain() {
-  _dir=$(pwd -P)
+  _saved_pwd=${PWD:-}
+  if CDPATH= cd -P . 2>/dev/null; then
+    _dir=$PWD
+    if [ -n "$_saved_pwd" ]; then PWD=$_saved_pwd; fi
+  else
+    _dir=$(pwd -P)
+  fi
   while :; do
     if [ "$_dir" = "/" ]; then
       _cand="/lean-toolchain"
@@ -230,6 +293,57 @@ find_lean_toolchain() {
     [ -n "$_parent" ] || _parent='/'
     _dir=$_parent
   done
+}
+
+# Read a toolchain file into $tc_raw without forking cat(1).
+read_toolchain_file() {
+  tc_raw=''
+  _first=1
+  while IFS= read -r _line || [ -n "$_line" ]; do
+    if [ "$_first" -eq 1 ]; then
+      tc_raw=$_line
+      _first=0
+    else
+      tc_raw="${tc_raw}${_nl}${_line}"
+    fi
+  done < "$1"
+}
+
+# Extract "lean_version" string value from manifest.json into $_cur_mv without forking tr/sed.
+read_manifest_lean_version() {
+  _cur_mv=''
+  _mstate=0
+  while IFS= read -r _mline || [ -n "$_mline" ]; do
+    case $_mline in
+      *'"lean_version"'*)
+        _after=${_mline#*'"lean_version"'}
+        _mstate=1
+        ;;
+      *)
+        if [ "$_mstate" -eq 0 ]; then continue; fi
+        _after=$_mline
+        ;;
+    esac
+    if [ "$_mstate" -eq 1 ]; then
+      case $_after in
+        *:*)
+          _after=${_after#*:}
+          _mstate=2
+          ;;
+        *) continue ;;
+      esac
+    fi
+    if [ "$_mstate" -eq 2 ]; then
+      case $_after in
+        *'"'*'"'*)
+          _after=${_after#*'"'}
+          _cur_mv=${_after%%'"'*}
+          return 0
+          ;;
+      esac
+    fi
+  done < "$1"
+  return 0
 }
 
 _resolved_target=''
@@ -280,7 +394,7 @@ if [ -z "$target" ]; then
     if [ ! -r "$_tc_file" ]; then
       fail "cannot read toolchain file $_tc_file"
     fi
-    tc_raw=$(cat "$_tc_file")
+    read_toolchain_file "$_tc_file"
     resolve_explicit_version "$tc_raw" "$_tc_file"
     target=$_resolved_target
   fi
@@ -300,7 +414,7 @@ if [ -z "$target" ]; then
           ;;
       esac
       if [ "$_cur_ok" -eq 1 ] && [ -f "$_cur_dir/manifest.json" ]; then
-        _cur_mv=$(tr '\n\r' '  ' < "$_cur_dir/manifest.json" | sed -n 's/.*"lean_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+        read_manifest_lean_version "$_cur_dir/manifest.json"
         if [ -n "$_cur_mv" ] && ! parse_version "$_cur_mv" "$_cur_dir/manifest.json"; then
           _cur_ok=0
         fi

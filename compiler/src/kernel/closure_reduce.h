@@ -4,6 +4,7 @@ Released under Apache 2.0 license as described in the file LICENSE.
 */
 #pragma once
 #include <cstdint>
+#include <utility>
 #include "runtime/flet.h"
 #include "runtime/interrupt.h"
 #include "kernel/instantiate.h"
@@ -23,6 +24,10 @@ class closure_reducer {
         uint16_t m_parent;
         uint16_t m_depth;
         uint16_t m_result;
+        /* Skew-binary random-access jump pointer (Myers stack): O(log depth) lookup even under
+           arbitrary branching closures, and O(1) when index == 0. */
+        uint16_t m_jump;
+        uint16_t m_jump_depth;
     };
     struct exhausted {};
     buffer<binding> m_bindings;
@@ -33,13 +38,38 @@ class closure_reducer {
     unsigned depth(unsigned env) const { return env ? m_bindings[env - 1].m_depth : 0; }
     unsigned bind(closure value, unsigned parent) {
         if (m_bindings.size() == MAX_BINDINGS) throw exhausted();
+        uint16_t p = static_cast<uint16_t>(parent);
+        uint16_t d = static_cast<uint16_t>(depth(parent) + 1);
+        uint16_t jump = p;
+        uint16_t jump_depth = static_cast<uint16_t>(d - 1);
+        if (p != 0) {
+            uint16_t pj = m_bindings[p - 1].m_jump;
+            if (pj != 0) {
+                uint16_t pj2 = m_bindings[pj - 1].m_jump;
+                unsigned pd = m_bindings[p - 1].m_depth;
+                unsigned pjd = m_bindings[pj - 1].m_depth;
+                unsigned pj2d = pj2 ? m_bindings[pj2 - 1].m_depth : 0;
+                if ((pd - pjd) == (pjd - pj2d)) {
+                    jump = pj2;
+                    jump_depth = static_cast<uint16_t>(pj2d);
+                }
+            }
+        }
         m_bindings.push_back({value.m_expr, static_cast<uint16_t>(value.m_env),
-            static_cast<uint16_t>(parent), static_cast<uint16_t>(depth(parent) + 1), 0});
+            p, d, 0, jump, jump_depth});
         return m_bindings.size();
     }
     unsigned lookup(unsigned env, unsigned index) const {
-        while (index--) env = m_bindings[env - 1].m_parent;
-        return env;
+        if (index == 0) return env;
+        unsigned target = depth(env) - index;
+        while (true) {
+            binding const & b = m_bindings[env - 1];
+            if (b.m_depth == target) return env;
+            if (b.m_jump != 0 && b.m_jump_depth >= target)
+                env = b.m_jump;
+            else
+                env = b.m_parent;
+        }
     }
     expr force(unsigned env) {
         binding & b = m_bindings[env - 1];
@@ -58,8 +88,12 @@ class closure_reducer {
         return replace_pruned(*c.m_expr, [&](expr const & e, unsigned offset) -> optional<expr> {
             if (!is_bvar(e) || bvar_idx(e) < offset) return none_expr();
             nat index = bvar_idx(e) - nat(offset);
-            if (index.is_small() && index.get_small_value() < n)
-                return some_expr(lift_loose_bvars(force(lookup(c.m_env, index.get_small_value())), offset));
+            if (index.is_small() && index.get_small_value() < n) {
+                expr forced = force(lookup(c.m_env, index.get_small_value()));
+                if (offset == 0 || !has_loose_bvars(forced))
+                    return some_expr(std::move(forced));
+                return some_expr(lift_loose_bvars(forced, offset));
+            }
             return some_expr(mk_bvar(bvar_idx(e) - nat(n)));
         }, [](expr const & e, unsigned offset) { return offset >= get_loose_bvar_range(e); });
     }

@@ -20,6 +20,8 @@ Modified by Uncharted Intelligence for Leaner (see NOTICE).
 #include "kernel/expr_maps.h"
 #include "kernel/flat_expr_map.h"
 #include "kernel/reduction_rule.h"
+#include "kernel/kernel_lctx.h"
+#include "kernel/const_cache.h"
 
 namespace lean {
 /** \brief Lean Type Checker. It can also be used to infer types, check whether a
@@ -31,12 +33,14 @@ public:
         typedef flat_expr_pair_set expr_pair_set;
         environment               m_env;
         name_generator            m_ngen;
+        bool                      m_quot_init;
+        const_cache               m_const_cache;
         infer_cache               m_infer_type[2];
         flat_expr_map             m_whnf_core;
         flat_expr_map             m_whnf;
         /* Node counts of the terms the shared reduction caches may hold (0: may not), by object,
            for this declaration; see `shareable_size`. */
-        std::unordered_map<lean_object *, unsigned> m_share;
+        flat_ptr_uint_map         m_share;
         /* Positive and negative caches for `is_def_eq`. Since kernel expressions contain no
            metavariables and free variables are globally unique with fixed types, the result of
            `is_def_eq` is a function of its two arguments, so both results can be cached and shared
@@ -47,8 +51,9 @@ public:
         expr_pair_set             m_success;
         expr_pair_set             m_failure;
         flat_expr_map             m_unfold;
-        expr_map<reduction_rule>   m_reduction_rules;
-        std::unordered_map<name, uint64_t, name_hash_fn, name_eq_fn> m_unused_args;
+        flat_rec_rhs_cache        m_rec_rule_rhs;
+        expr_map<reduction_rule>  m_reduction_rules;
+        lean::unordered_map<name, uint64_t, name_hash_fn, name_eq_fn> m_unused_args;
         friend type_checker;
     public:
         state(environment const & env);
@@ -60,7 +65,7 @@ private:
     bool                      m_st_owner;
     state *                   m_st;
     diagnostics *             m_diag;
-    local_ctx                 m_lctx;
+    kernel_lctx               m_lctx;
     definition_safety         m_definition_safety;
     /*
     `m_eager_reduce` is set to true whenever we are type checking an application argument that has been
@@ -78,7 +83,7 @@ private:
     uint64_t                  m_next_binder_scope = 0;
     struct binder_name_pool {
         static constexpr unsigned num_kinds = static_cast<unsigned>(binder_info::Rec) + 1;
-        buffer<std::pair<name, binder_info>> m_names;
+        buffer<std::pair<expr, binder_info>> m_fvars;
         uint64_t m_scope = 0;
         unsigned m_next[num_kinds] = {};
         void set_scope(uint64_t scope) {
@@ -108,12 +113,15 @@ private:
     expr infer_type(expr const & e);
 
     enum class reduction_status { Continue, DefUnknown, DefEqual, DefDiff };
-    optional<expr> reduce_recursor(expr const & e, bool cheap_rec, bool cheap_proj);
+    optional<expr> reduce_recursor(expr const & e, expr const & f0, unsigned num_args, bool cheap_rec, bool cheap_proj);
     optional<expr> reduce_proj_core(expr c, name const & sname, unsigned idx);
     optional<expr> reduce_proj(expr const & e, bool cheap_rec, bool cheap_proj);
     expr whnf_fvar(expr const & e, bool cheap_rec, bool cheap_proj);
+    optional<constant_info> is_delta_with_fn(expr const & e, expr const *& out_fn) const;
     optional<constant_info> is_delta(expr const & e) const;
+    optional<expr> unfold_definition_core(expr const & e, constant_info const & d);
     optional<expr> unfold_definition_core(expr const & e);
+    optional<expr> unfold_definition_with_info(expr const & e, expr const & f0, constant_info const & d, bool beta);
     optional<expr> unfold_definition(expr const & e, bool beta);
 
     bool is_def_eq_binding(expr t, expr s);
@@ -154,9 +162,10 @@ private:
     optional<expr> reduce_shiftLeft(expr const & e);
     optional<expr> reduce_nat(expr const & e);
 public:
+    type_checker(state & st, local_ctx const & lctx, diagnostics * diag, definition_safety ds = definition_safety::safe);
     // The following two constructor are used only by the old compiler and should be deleted with it
     type_checker(state & st, local_ctx const & lctx, definition_safety ds = definition_safety::safe);
-    type_checker(state & st, definition_safety ds = definition_safety::safe):type_checker(st, local_ctx(), ds) {}
+    type_checker(state & st, definition_safety ds = definition_safety::safe):type_checker(st, local_ctx(), nullptr, ds) {}
     type_checker(environment const & env, local_ctx const & lctx, diagnostics * diag = nullptr, definition_safety ds = definition_safety::safe);
     type_checker(environment const & env, diagnostics * diag = nullptr, definition_safety ds = definition_safety::safe):type_checker(env, local_ctx(), diag, ds) {}
     type_checker(type_checker &&) noexcept;

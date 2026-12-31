@@ -38,6 +38,7 @@ def baseMutexUnlock (m : BaseMutex) : BaseIO Unit := m.unlock
 
 def condvarNew : BaseIO Condvar := Std.Condvar.new
 def condvarWait (c : Condvar) (m : BaseMutex) : BaseIO Unit := c.wait m
+def condvarNotifyOne (c : Condvar) : BaseIO Unit := c.notifyOne
 def condvarNotifyAll (c : Condvar) : BaseIO Unit := c.notifyAll
 
 /-! ### A mutex carrying a value, as `Std.Mutex` does, on the raw lock the channel uses. -/
@@ -67,33 +68,49 @@ def Mutex.atomically [Monad m] [MonadLiftT BaseIO m] [MonadFinally m]
 /-! ### A bounded, closeable channel. -/
 
 private structure ChanState (α : Type) where
-  /-- Items not yet taken. A persistent queue: the state lives in a reference shared between
-  threads, so an array in it could never be updated in place and was copied on every send,
-  quadratic in the backlog of an unbounded queue. -/
-  queue   : Std.Queue α := Std.Queue.empty
-  pending : Nat := 0
-  closed  : Bool := false
+  /-- Double-ended two-list queue: `send` pushes to `back`, `recv` pops from `front`, and
+  `tryRecvBack` steals from `back` (amortized O(1) each). Kept behind `modifyGet` so the
+  container updates in place without copying the backlog. -/
+  front       : List α := []
+  back        : List α := []
+  pending     : Nat := 0
+  recvWaiters : Nat := 0
+  sendWaiters : Nat := 0
+  closed      : Bool := false
 
 /-- A channel holding at most `cap` undelivered items.
 
 `send` blocks while the channel is full, `recv` blocks while it is empty, and
 `close` releases everyone. A `cap` of 0 means unbounded. -/
 structure Chan (α : Type) where private mk ::
-  private cap   : Nat
-  private mutex : BaseMutex
-  private cv    : Condvar
-  private st    : IO.Ref (ChanState α)
+  private cap      : Nat
+  private mutex    : BaseMutex
+  private notEmpty : Condvar
+  private notFull  : Condvar
+  private st       : IO.Ref (ChanState α)
 
 def Chan.new (cap : Nat := 0) : BaseIO (Chan α) :=
-  return { cap, mutex := ← baseMutexNew, cv := ← condvarNew, st := ← IO.mkRef {} }
+  return { cap, mutex := ← baseMutexNew, notEmpty := ← condvarNew, notFull := ← condvarNew, st := ← IO.mkRef {} }
 
 private def Chan.pending (s : ChanState α) : Nat := s.pending
 
-/-- Take the next item from a state known to have one. -/
-private def ChanState.take (s : ChanState α) : Option α × ChanState α :=
-  match s.queue.dequeue? with
-  | some (v, queue) => (some v, { s with queue, pending := s.pending - 1 })
-  | none => (none, s)
+/-- Take the oldest item from a state known to have one. -/
+private def ChanState.takeFront (s : ChanState α) : Option α × ChanState α :=
+  match s.front with
+  | v :: rest => (some v, { s with front := rest, pending := s.pending - 1 })
+  | [] =>
+    match s.back.reverse with
+    | v :: rest => (some v, { s with front := rest, back := [], pending := s.pending - 1 })
+    | [] => (none, s)
+
+/-- Take the newest item (for work-stealing from the back of a lane's queue). -/
+private def ChanState.takeBack (s : ChanState α) : Option α × ChanState α :=
+  match s.back with
+  | v :: rest => (some v, { s with back := rest, pending := s.pending - 1 })
+  | [] =>
+    match s.front.reverse with
+    | v :: rest => (some v, { s with front := [], back := rest, pending := s.pending - 1 })
+    | [] => (none, s)
 
 /-- Send one item, blocking while the channel is full.
 
@@ -103,22 +120,22 @@ def Chan.send (ch : Chan α) (v : α) : BaseIO (Task (Except IO.Error Unit)) := 
   baseMutexLock ch.mutex
   let mut res : Except IO.Error Unit := .ok ()
   repeat
-    -- `modifyGet` hands the state over uniquely, so the push is in place. Reading the state
-    -- first and setting a copy back made every send copy the whole buffer, which was quadratic
-    -- in the size of an unbounded queue.
-    let outcome ← ch.st.modifyGet fun s =>
+    let (outcome, wakeRecv) ← ch.st.modifyGet fun s =>
       if s.closed then
-        (some (.error (IO.userError "send on closed channel")), s)
-      else if ch.cap == 0 || Chan.pending s < ch.cap then
-        (some (.ok ()), { s with queue := s.queue.enqueue v, pending := s.pending + 1 })
+        ((some (.error (IO.userError "send on closed channel")), false), s)
+      else if ch.cap == 0 || s.pending < ch.cap then
+        ((some (.ok ()), s.recvWaiters > 0), { s with back := v :: s.back, pending := s.pending + 1 })
       else
-        (none, s)
+        ((none, false), { s with sendWaiters := s.sendWaiters + 1 })
     match outcome with
-    | some r => res := r; break
+    | some r =>
+      res := r
+      if wakeRecv then condvarNotifyOne ch.notEmpty
+      break
     | none =>
       -- Full: release the lock and wait for a reader to drain one.
-      condvarWait ch.cv ch.mutex
-  condvarNotifyAll ch.cv
+      condvarWait ch.notFull ch.mutex
+      ch.st.modify fun s => { s with sendWaiters := s.sendWaiters - 1 }
   baseMutexUnlock ch.mutex
   return Task.pure res
 
@@ -128,16 +145,22 @@ def Chan.recv (ch : Chan α) : BaseIO (Task (Option α)) := do
   baseMutexLock ch.mutex
   let mut out : Option α := none
   repeat
-    let s ← ch.st.get
-    if Chan.pending s > 0 then
-      let (v, s) := s.take
+    let (outcome, wakeSend) ← ch.st.modifyGet fun s =>
+      if s.pending > 0 then
+        let (v, s') := s.takeFront
+        ((some v, ch.cap > 0 && s'.sendWaiters > 0), s')
+      else if s.closed then
+        ((some none, false), s)
+      else
+        ((none, false), { s with recvWaiters := s.recvWaiters + 1 })
+    match outcome with
+    | some v =>
       out := v
-      ch.st.set s
+      if wakeSend then condvarNotifyOne ch.notFull
       break
-    if s.closed then
-      break
-    condvarWait ch.cv ch.mutex
-  condvarNotifyAll ch.cv
+    | none =>
+      condvarWait ch.notEmpty ch.mutex
+      ch.st.modify fun s => { s with recvWaiters := s.recvWaiters - 1 }
   baseMutexUnlock ch.mutex
   return Task.pure out
 
@@ -153,31 +176,52 @@ def Chan.recvUnless (ch : Chan α) (stop : IO.Ref Bool) : BaseIO (Task (Option �
   baseMutexLock ch.mutex
   let mut out : Option α := none
   repeat
-    let s ← ch.st.get
-    if Chan.pending s > 0 then
-      let (v, s) := s.take
+    let (outcome, wakeSend) ← ch.st.modifyGet fun s =>
+      if s.pending > 0 then
+        let (v, s') := s.takeFront
+        ((some v, ch.cap > 0 && s'.sendWaiters > 0), s')
+      else if s.closed then
+        ((some none, false), s)
+      else
+        ((none, false), s)
+    match outcome with
+    | some v =>
       out := v
-      ch.st.set s
+      if wakeSend then condvarNotifyOne ch.notFull
       break
-    if s.closed then
-      break
-    if ← stop.get then
-      break
-    condvarWait ch.cv ch.mutex
-  condvarNotifyAll ch.cv
+    | none =>
+      if ← stop.get then
+        break
+      ch.st.modify fun s => { s with recvWaiters := s.recvWaiters + 1 }
+      condvarWait ch.notEmpty ch.mutex
+      ch.st.modify fun s => { s with recvWaiters := s.recvWaiters - 1 }
   baseMutexUnlock ch.mutex
   return Task.pure out
 
-/-- Take one item if the channel has one, without waiting. -/
+/-- Take the oldest item if the channel has one, without waiting. -/
 def Chan.tryRecv (ch : Chan α) : BaseIO (Option α) := do
   baseMutexLock ch.mutex
-  let s ← ch.st.get
-  let out ← if Chan.pending s > 0 then
-      let (v, s) := s.take
-      ch.st.set s
-      pure v
-    else pure none
-  if out.isSome then condvarNotifyAll ch.cv
+  let (out, wakeSend) ← ch.st.modifyGet fun s =>
+    if s.pending > 0 then
+      let (v, s') := s.takeFront
+      ((v, ch.cap > 0 && s'.sendWaiters > 0), s')
+    else
+      ((none, false), s)
+  if wakeSend then condvarNotifyOne ch.notFull
+  baseMutexUnlock ch.mutex
+  return out
+
+/-- Take the newest item (from the back) if the channel has one, without waiting.
+Used for work-stealing so the victim lane keeps its active front header/statement group warm. -/
+def Chan.tryRecvBack (ch : Chan α) : BaseIO (Option α) := do
+  baseMutexLock ch.mutex
+  let (out, wakeSend) ← ch.st.modifyGet fun s =>
+    if s.pending > 0 then
+      let (v, s') := s.takeBack
+      ((v, ch.cap > 0 && s'.sendWaiters > 0), s')
+    else
+      ((none, false), s)
+  if wakeSend then condvarNotifyOne ch.notFull
   baseMutexUnlock ch.mutex
   return out
 
@@ -199,26 +243,27 @@ polling. -/
 structure Counter where private mk ::
   private mutex : BaseMutex
   private cv    : Condvar
-  private n     : IO.Ref Nat
+  private st    : IO.Ref (Nat × Nat)  -- (count, waiters)
 
 def Counter.new : BaseIO Counter :=
-  return { mutex := ← baseMutexNew, cv := ← condvarNew, n := ← IO.mkRef 0 }
+  return { mutex := ← baseMutexNew, cv := ← condvarNew, st := ← IO.mkRef (0, 0) }
 
 def Counter.inc (c : Counter) : BaseIO Unit := do
   baseMutexLock c.mutex
-  c.n.modify (· + 1)
+  c.st.modify fun (n, w) => (n + 1, w)
   baseMutexUnlock c.mutex
 
 def Counter.dec (c : Counter) : BaseIO Unit := do
   baseMutexLock c.mutex
-  c.n.modify (· - 1)
-  condvarNotifyAll c.cv
+  let wake ← c.st.modifyGet fun (n, w) => (w != 0, (n - 1, w))
+  if wake then condvarNotifyAll c.cv
   baseMutexUnlock c.mutex
 
 /-- Wake a waiter so it re-examines its `stop` flag. -/
 def Counter.poke (c : Counter) : BaseIO Unit := do
   baseMutexLock c.mutex
-  condvarNotifyAll c.cv
+  let wake := (← c.st.get).2 > 0
+  if wake then condvarNotifyAll c.cv
   baseMutexUnlock c.mutex
 
 /-- Block until the count is below `limit` or `stop` reads `true`. Whoever sets
@@ -226,23 +271,28 @@ def Counter.poke (c : Counter) : BaseIO Unit := do
 def Counter.waitBelowUnless (c : Counter) (limit : Nat) (stop : IO.Ref Bool) : BaseIO Unit := do
   baseMutexLock c.mutex
   repeat
-    if (← c.n.get) < limit then break
+    if (← c.st.get).1 < limit then break
     if ← stop.get then break
+    c.st.modify fun (n, w) => (n, w + 1)
     condvarWait c.cv c.mutex
+    c.st.modify fun (n, w) => (n, w - 1)
   baseMutexUnlock c.mutex
 
 /-- Wake every receiver so it re-examines its `stop` flag. Every other waiter
 goes straight back to sleep, so a spurious wake costs nothing but a check. -/
 def Chan.poke (ch : Chan α) : BaseIO Unit := do
   baseMutexLock ch.mutex
-  condvarNotifyAll ch.cv
+  let wake := (← ch.st.get).recvWaiters > 0
+  if wake then condvarNotifyAll ch.notEmpty
   baseMutexUnlock ch.mutex
 
 /-- Close the channel, waking every blocked sender and receiver. Idempotent. -/
 def Chan.close (ch : Chan α) : BaseIO Unit := do
   baseMutexLock ch.mutex
-  ch.st.modify fun s => { s with closed := true }
-  condvarNotifyAll ch.cv
+  let (wakeR, wakeS) ← ch.st.modifyGet fun s =>
+    ((s.recvWaiters != 0, s.sendWaiters != 0), { s with closed := true })
+  if wakeR then condvarNotifyAll ch.notEmpty
+  if wakeS then condvarNotifyAll ch.notFull
   baseMutexUnlock ch.mutex
 
 end Lean.Turbo.Engine

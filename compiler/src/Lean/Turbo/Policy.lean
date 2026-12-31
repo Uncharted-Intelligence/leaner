@@ -159,8 +159,12 @@ private def deniedKinds : List (Name × Rule × String) := [
   (`Lean.runMeta, .codeExecution, "`run_meta`"),
   (`Lean.Parser.Command.initialize, .codeExecution, "`initialize`")]
 
-private def deniedTable : NameMap (Rule × String) :=
-  deniedKinds.foldl (fun m (k, r, s) => m.insert k (r, s)) {}
+private inductive NodeAction where
+  | text
+  | deny (rule : Rule) (construct : String)
+  | posConfig
+  | negConfig
+  | valConfig
 
 /-- Kinds whose atoms are text, not syntax: a string, a docstring or a comment
 that happens to read `exact?` must not trip the atom rules. -/
@@ -168,6 +172,20 @@ private def textKinds : List Name :=
   [strLitKind, charLitKind, numLitKind, scientificLitKind, nameLitKind,
    `Lean.Parser.Command.docComment, `Lean.Parser.Command.moduleDoc,
    `Lean.Parser.Term.quotedName, `Lean.Parser.Term.doubleQuotedName]
+
+private def nodeActionTable : Std.HashMap Name NodeAction := Id.run do
+  let mut m : Std.HashMap Name NodeAction := Std.HashMap.emptyWithCapacity 128
+  for k in textKinds do
+    m := m.insert k .text
+  for (k, r, s) in deniedKinds do
+    m := m.insert k (.deny r s)
+  m := m.insert `Lean.Parser.Tactic.posConfigItem .posConfig
+  m := m.insert `Lean.Parser.Tactic.negConfigItem .negConfig
+  m := m.insert `Lean.Parser.Tactic.valConfigItem .valConfig
+  return m
+
+private def textKindSet : Std.HashSet Name :=
+  textKinds.foldl (fun s k => s.insert k) (Std.HashSet.emptyWithCapacity 16)
 
 /-- Refusals read off an atom alone.
 
@@ -181,14 +199,20 @@ and vector literals. `tactic` is Aesop's rule builder, which runs the named
 declaration as a tactic: outside Aesop it only occurs in commands that are
 refused anyway. -/
 def atomRefusal? (val : String) : Option Refusal :=
-  let v := val.trimAscii.toString
-  if v.length > 1 && (v.endsWith "?" || v.endsWith "?!" || v.endsWith "?%") then
+  let v := val.trimAscii
+  let sz := v.utf8ByteSize
+  if sz > 1 && (v.endsWith "?" || v.endsWith "?!" || v.endsWith "?%") then
     some { rule := .search, construct := s!"`{v}`" }
-  else if (match v.toList with | '#' :: c :: _ => c.isAlpha | _ => false) && !v.endsWith "[" then
+  else if sz > 1 && v.startsWith "#" && ((v.drop 1).front?.map Char.isAlpha |>.getD false) && !v.endsWith "[" then
     some { rule := .search, construct := s!"`{v}`" }
-  else if v == "tactic" then
+  else if sz == 6 && v == "tactic".toSlice then
     some { rule := .codeExecution, construct := "an Aesop `tactic` rule" }
   else none
+
+private def hasIOComponent : Name → Bool
+  | .str p s => s == "IO" || s == "EIO" || s == "BaseIO" || hasIOComponent p
+  | .num p _ => hasIOComponent p
+  | .anonymous => false
 
 /-- Identifiers native evaluation goes through, and the `IO` namespaces.
 
@@ -200,18 +224,27 @@ second barrier: nothing in a proof needs them, and an `IO` action is what a
 missed evaluation path would run. -/
 def identRefusal? (n : Name) : Option Refusal :=
   let n := n.eraseMacroScopes
-  let last := match n with
-    | .str _ s => s
-    | _ => ""
-  if ["reduceBool", "reduceNat", "ofReduceBool", "ofReduceNat", "trustCompiler"].contains last then
-    some { rule := .unsound, construct := s!"`{n}` (native evaluation)" }
-  else if last == "sorryAx" then
-    some { rule := .unsound, construct := s!"`{n}`" }
-  else if ["unsafeBaseIO", "unsafeIO", "unsafeEIO", "unsafePerformIO", "unsafeCast",
-           "ptrAddrUnsafe", "withPtrAddrUnsafe"].contains last
-       || n.components.any (fun c => c == `IO || c == `EIO || c == `BaseIO) then
-    some { rule := .codeExecution, construct := s!"`{n}` (IO)" }
-  else none
+  let leafRefusal : Option Refusal :=
+    match n with
+    | .str _ last =>
+      let sz := last.utf8ByteSize
+      if sz < 7 || sz > 17 then none
+      else match last with
+        | "reduceBool" | "reduceNat" | "ofReduceBool" | "ofReduceNat" | "trustCompiler" =>
+          some { rule := .unsound, construct := s!"`{n}` (native evaluation)" }
+        | "sorryAx" =>
+          some { rule := .unsound, construct := s!"`{n}`" }
+        | "unsafeBaseIO" | "unsafeIO" | "unsafeEIO" | "unsafePerformIO" | "unsafeCast"
+        | "ptrAddrUnsafe" | "withPtrAddrUnsafe" =>
+          some { rule := .codeExecution, construct := s!"`{n}` (IO)" }
+        | _ => none
+    | _ => none
+  match leafRefusal with
+  | some r => some r
+  | none =>
+    if hasIOComponent n then
+      some { rule := .codeExecution, construct := s!"`{n}` (IO)" }
+    else none
 
 /-- The identifier of a node such as `posConfigItem` (`+native`), if any. -/
 private def firstIdent? (args : Array Syntax) : Option Name :=
@@ -266,7 +299,7 @@ partial def optionValueRefusal? (locals : NameSet) (stx : Syntax) : Option Refus
           bad s!"naming `{n}`, which the checked text declares" else none
       | _ => none
   | .node _ kind args =>
-    if textKinds.contains kind then none
+    if textKindSet.contains kind then none
     else if kind == `Lean.Parser.Term.dotIdent then
       match firstIdent? args with
       | some (.str _ s) => if locals.contains (Name.mkSimple s) then
@@ -309,48 +342,59 @@ where
     | .node _ _ args => args.findSome? firstIdentDeep?
     | _ => none
 
-/-- Option clauses whose value is a term: Lean's `(name := value)` config items
-and old-style `(config := value)`, and Aesop's `(config := …)` and
-`(simp_config := …)`, which are atoms followed by `:=`. Returns the option's
-name and its value. -/
-private def optionClause? (kind : Name) (args : Array Syntax) : Option (Name × Syntax) :=
-  if kind == `Lean.Parser.Tactic.valConfigItem then
-    match firstIdent? args, args[3]? with
-    | some n, some v => some (n, v)
-    | _, _ => none
-  else
-    -- `(` `config` `:=` value `)`, with `config` an atom (non-reserved symbol).
-    let atomAt (i : Nat) : String := match args[i]? with
-      | some (.atom _ v) => v.trimAscii.toString
-      | _ => ""
-    if atomAt 0 == "(" && atomAt 2 == ":=" && ["config", "simp_config"].contains (atomAt 1) then
-      args[3]?.map (Name.mkSimple (atomAt 1), ·)
-    else none
+/-- Check old-style `(config := value)` and Aesop `(simp_config := value)` clauses without
+allocating strings on non-matching nodes. -/
+private def aesopOptionClause? (args : Array Syntax) : Option (Name × Syntax) :=
+  if args.size < 4 then none
+  else match (args[0]? : Option Syntax), (args[2]? : Option Syntax), (args[1]? : Option Syntax), (args[3]? : Option Syntax) with
+    | some (.atom _ v0), some (.atom _ v2), some (.atom _ v1), some v3 =>
+      if v0.trimAscii == "(".toSlice && v2.trimAscii == ":=".toSlice then
+        let s1 := v1.trimAscii
+        if s1 == "config".toSlice then some (`config, v3)
+        else if s1 == "simp_config".toSlice then some (`simp_config, v3)
+        else none
+      else none
+    | _, _, _, _ => none
 
-/-- The first refused construct anywhere in `stx`. `locals` holds the last
-components of the names the checked text declares (see `declaredNames`). -/
-partial def scan (locals : NameSet) (stx : Syntax) : Option Refusal :=
+/-- The first refused construct anywhere in `stx`, evaluating `locals` lazily only when an
+option clause actually requires checking declared names. -/
+partial def scanWith (locals : Thunk NameSet) (stx : Syntax) : Option Refusal :=
   match stx with
   | .missing => none
   | .atom _ v => atomRefusal? v
   | .ident _ _ n _ => identRefusal? n
   | .node _ kind args =>
-    if textKinds.contains kind then none
-    else match deniedTable.find? kind with
-    | some (rule, construct) => some { rule, construct }
-    | none =>
-      -- `+native`, `-native` and the option names of `(name := value)`.
-      let configRefusal :=
-        if kind == `Lean.Parser.Tactic.posConfigItem then
-          firstIdent? args |>.bind (optionNameRefusal? · none)
-        else if kind == `Lean.Parser.Tactic.negConfigItem then
-          firstIdent? args |>.bind fun n => if isBudgetOption n then optionNameRefusal? n none else none
-        else match optionClause? kind args with
-          | some (n, v) => (optionNameRefusal? n (some v)).orElse fun _ => optionValueRefusal? locals v
-          | none => none
+    match nodeActionTable[kind]? with
+    | some .text => none
+    | some (.deny rule construct) => some { rule, construct }
+    | some .posConfig =>
+      match firstIdent? args |>.bind (optionNameRefusal? · none) with
+      | some r => some r
+      | none => args.findSome? (scanWith locals)
+    | some .negConfig =>
+      match firstIdent? args |>.bind fun n => if isBudgetOption n then optionNameRefusal? n none else none with
+      | some r => some r
+      | none => args.findSome? (scanWith locals)
+    | some .valConfig =>
+      let configRefusal := match firstIdent? args, args[3]? with
+        | some n, some v =>
+          (optionNameRefusal? n (some v)).orElse fun _ => optionValueRefusal? locals.get v
+        | _, _ => none
       match configRefusal with
       | some r => some r
-      | none => args.findSome? (scan locals)
+      | none => args.findSome? (scanWith locals)
+    | none =>
+      match aesopOptionClause? args with
+      | some (n, v) =>
+        match (optionNameRefusal? n (some v)).orElse fun _ => optionValueRefusal? locals.get v with
+        | some r => some r
+        | none => args.findSome? (scanWith locals)
+      | none => args.findSome? (scanWith locals)
+
+/-- The first refused construct anywhere in `stx`. `locals` holds the last
+components of the names the checked text declares (see `declaredNames`). -/
+def scan (locals : NameSet) (stx : Syntax) : Option Refusal :=
+  scanWith (Thunk.pure locals) stx
 
 /-- Last components of every name the checked text declares: the declaration
 ids of its commands, the names of its `let rec` and `where` functions, and the
@@ -408,9 +452,9 @@ private def modifiersRefusal? (mods : Syntax) : Option Refusal :=
   else none
 
 /-- The inner declaration kinds the allowlist accepts. -/
-private def allowedDecls : List Name :=
-  [`Lean.Parser.Command.theorem, `Lean.Parser.Command.definition,
-   `Lean.Parser.Command.abbrev, `Lean.Parser.Command.example]
+private def isAllowedDecl (k : Name) : Bool :=
+  k == `Lean.Parser.Command.theorem || k == `Lean.Parser.Command.definition ||
+  k == `Lean.Parser.Command.abbrev || k == `Lean.Parser.Command.example
 
 /-- Whether `cmd`, a whole command, is on the allowlist. The deny walk
 (`scan`) runs over it separately. -/
@@ -424,7 +468,7 @@ partial def commandRefusal? (cmd : Syntax) : Option Refusal :=
       | some r => some r
       | none =>
         let inner := args[1]?.getD .missing
-        if !allowedDecls.contains inner.getKind then refuse .command
+        if !isAllowedDecl inner.getKind then refuse .command
         -- `def … deriving C`: a deriving handler adds instances.
         else if inner.isOfKind `Lean.Parser.Command.definition && !(inner.getArg 4).isNone then
           some { rule := .command, construct := "`deriving`" }
@@ -443,17 +487,21 @@ partial def commandRefusal? (cmd : Syntax) : Option Refusal :=
       if !(header.getArg 0).isNone then some { rule := .attribute, construct := "`@[expose]`" }
       else if !(header.getArg 3).isNone then some { rule := .codeExecution, construct := "`meta section`" }
       else none
-    else if [`Lean.Parser.Command.namespace, `Lean.Parser.Command.end,
-             `Lean.Parser.Command.variable, `Lean.Parser.Command.universe,
-             `Lean.Parser.Command.moduleDoc].contains kind then none
+    else if kind == `Lean.Parser.Command.namespace || kind == `Lean.Parser.Command.end ||
+            kind == `Lean.Parser.Command.variable || kind == `Lean.Parser.Command.universe ||
+            kind == `Lean.Parser.Command.moduleDoc then none
     else refuse .command
   | _ => refuse .command
+
+/-- The first refusal for a whole command of checked text, with lazy `locals` computation. -/
+def checkCommandLazy (locals : Thunk NameSet) (cmd : Syntax) : Option Refusal :=
+  (scanWith locals cmd).orElse fun _ => commandRefusal? cmd
 
 /-- The first refusal for a whole command of checked text: the deny walk first,
 so that `set_option … in theorem …` says `budget` rather than `command`, then
 the allowlist. -/
 def checkCommand (locals : NameSet) (cmd : Syntax) : Option Refusal :=
-  (scan locals cmd).orElse fun _ => commandRefusal? cmd
+  checkCommandLazy (Thunk.pure locals) cmd
 
 /-- `declaredNames` as a set. -/
 def nameSet (names : Array Name) : NameSet :=
@@ -461,6 +509,6 @@ def nameSet (names : Array Name) : NameSet :=
 
 /-- The first refusal for a tactic sequence of checked text. -/
 def checkTactics (tactics : Syntax) : Option Refusal :=
-  scan (nameSet (declaredNames tactics)) tactics
+  scanWith (Thunk.mk fun _ => nameSet (declaredNames tactics)) tactics
 
 end Lean.Turbo.Policy

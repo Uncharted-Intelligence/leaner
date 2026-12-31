@@ -3,8 +3,10 @@ Copyright (c) 2018 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 
 Author: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 */
 #include <algorithm>
+#include <memory>
 #include "runtime/sstream.h"
 #include "runtime/utf8.h"
 #include "util/name_generator.h"
@@ -142,17 +144,23 @@ static void check_uniform_ind_occs(environment const & env, inductive_decl const
     for (inductive_type const & ind_type : d.get_types()) {
         for (constructor const & cnstr : ind_type.get_cnstrs()) {
             for_each(constructor_type(cnstr), [&](expr const & t, unsigned offset) {
-                    buffer<expr> args;
-                    expr const & fn = get_app_args(t, args);
+                    expr const & fn = get_app_fn(t);
                     if (!is_constant(fn) || std::find(ind_names.begin(), ind_names.end(), const_name(fn)) == ind_names.end())
                         return true;
+                    unsigned nargs = get_app_num_args(t);
                     /* Over-applied: descend, so that occurrences in the indices are checked too. The
                        parameter application itself is visited as a subterm of `t` and checked below. */
-                    if (args.size() > nparams)
+                    if (nargs > nparams)
                         return true;
-                    bool ok = args.size() == nparams && offset >= nparams && const_levels(fn) == lvls;
-                    for (unsigned i = 0; ok && i < nparams; i++)
-                        ok = is_bvar(args[i], offset - 1 - i);
+                    bool ok = nargs == nparams && offset >= nparams && const_levels(fn) == lvls;
+                    if (ok) {
+                        expr const * curr = &t;
+                        for (unsigned i = nparams; ok && i > 0; ) {
+                            --i;
+                            ok = is_bvar(app_arg(*curr), offset - 1 - i);
+                            curr = &app_fn(*curr);
+                        }
+                    }
                     if (!ok)
                         throw kernel_exception(env, sstream() << "invalid occurrence of datatype '" << const_name(fn)
                                                << "' being declared: it must be applied to the parameters and universe "
@@ -200,6 +208,10 @@ class add_inductive_fn {
     /* We have an entry for each inductive datatype being declared,
        and for nested inductive datatypes. */
     buffer<rec_info>       m_rec_infos;
+    /* Reused across checks within a phase where `m_env` is unchanged; reset on every `m_env` mutation. */
+    std::unique_ptr<type_checker::state> m_tc_st;
+
+    void reset_tc_state() { m_tc_st.reset(); }
 
 public:
     add_inductive_fn(environment const & env, diagnostics * diag, inductive_decl const & decl, unsigned nnested):
@@ -211,7 +223,14 @@ public:
         to_buffer(decl.get_types(), m_ind_types);
     }
 
-    type_checker tc() { return type_checker(m_env, m_lctx, m_diag, m_is_unsafe ? definition_safety::unsafe : definition_safety::safe); }
+    type_checker tc() {
+        definition_safety ds = m_is_unsafe ? definition_safety::unsafe : definition_safety::safe;
+        if (m_diag)
+            return type_checker(m_env, m_lctx, m_diag, ds);
+        if (!m_tc_st || !is_eqp(m_tc_st->env(), m_env))
+            m_tc_st = std::make_unique<type_checker::state>(m_env);
+        return type_checker(*m_tc_st, m_lctx, nullptr, ds);
+    }
 
     /** Return type of the parameter at position `i` */
     expr get_param_type(unsigned i) const {
@@ -361,6 +380,7 @@ public:
         bool rec       = is_rec();
         bool reflexive = is_reflexive();
         names all = get_all_inductive_names();
+        reset_tc_state();
         for (unsigned idx = 0; idx < m_ind_types.size(); idx++) {
             inductive_type const & ind_type = m_ind_types[idx];
             name const & n = ind_type.get_name();
@@ -497,6 +517,7 @@ public:
     }
 
     void declare_constructors() {
+        reset_tc_state();
         for (unsigned idx = 0; idx < m_ind_types.size(); idx++) {
             inductive_type const & ind_type = m_ind_types[idx];
             unsigned cidx = 0;
@@ -812,6 +833,7 @@ public:
             name rec_name         = mk_rec_name(m_ind_types[d_idx].get_name());
             names rec_lparams     = get_rec_lparams();
             m_env.check_name(rec_name);
+            reset_tc_state();
             m_env.add_core(constant_info(recursor_val(rec_name, rec_lparams, rec_ty, all,
                                                       m_nparams, m_nindices[d_idx], nmotives, nminors,
                                                       rules, m_K_target, m_is_unsafe)));

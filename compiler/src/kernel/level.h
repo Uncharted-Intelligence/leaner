@@ -3,6 +3,7 @@ Copyright (c) 2013 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 
 Author: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 */
 #pragma once
 #include <iostream>
@@ -76,7 +77,33 @@ public:
 typedef list_ref<level> levels;
 typedef pair<level, level> level_pair;
 
-bool operator==(level const & l1, level const & l2);
+unsigned level_hash_core(level const & l);
+unsigned level_depth_core(level const & l);
+bool level_has_mvar_core(level const & l);
+bool level_has_param_core(level const & l);
+bool level_eq_core(level const & l1, level const & l2);
+
+inline uint64_t get_level_data(level const & l) {
+    if (lean_is_scalar(l.raw()))
+        return 2221ULL;
+    return lean_ctor_get_uint64(l.raw(), lean_ctor_num_objs(l.raw()) * sizeof(object *));
+}
+
+inline unsigned level::hash() const {
+    unsigned r = static_cast<unsigned>(get_level_data(*this));
+    lean_assert(r == level_hash_core(*this));
+    return r;
+}
+
+inline bool operator==(level const & l1, level const & l2) {
+    if (is_eqp(l1, l2))
+        return true;
+    if (l1.kind() != l2.kind())
+        return false;
+    if (get_level_data(l1) != get_level_data(l2))
+        return false;
+    return level_eq_core(l1, l2);
+}
 inline bool operator!=(level const & l1, level const & l2) { return !operator==(l1, l2); }
 
 struct level_hash { unsigned operator()(level const & n) const { return n.hash(); } };
@@ -111,7 +138,11 @@ inline bool is_max(level const & l)    { return l.is_max(); }
 inline bool is_imax(level const & l)   { return l.is_imax(); }
 bool is_one(level const & l);
 
-unsigned get_depth(level const & l);
+inline unsigned get_depth(level const & l) {
+    unsigned r = static_cast<unsigned>(get_level_data(l) >> 40);
+    lean_assert(r == level_depth_core(l));
+    return r;
+}
 
 /** \brief Return true iff \c l is an explicit level.
     We say a level l is explicit iff
@@ -122,9 +153,17 @@ bool is_explicit(level const & l);
     \pre is_explicit(l) */
 unsigned to_explicit(level const & l);
 /** \brief Return true iff \c l contains placeholder (aka meta parameters). */
-bool has_mvar(level const & l);
+inline bool has_mvar(level const & l) {
+    bool r = ((get_level_data(l) >> 32) & 1) != 0;
+    lean_assert(r == level_has_mvar_core(l));
+    return r;
+}
 /** \brief Return true iff \c l contains parameters */
-bool has_param(level const & l);
+inline bool has_param(level const & l) {
+    bool r = ((get_level_data(l) >> 33) & 1) != 0;
+    lean_assert(r == level_has_param_core(l));
+    return r;
+}
 
 /** \brief Return a new level expression based on <tt>l == succ(arg)</tt>, where \c arg is replaced with
     \c new_arg.

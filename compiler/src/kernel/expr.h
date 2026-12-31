@@ -21,7 +21,6 @@ Modified by Uncharted Intelligence for Leaner (see NOTICE).
 #include "util/kvmap.h"
 #include "util/list_fn.h"
 #include "kernel/level.h"
-#include "kernel/expr_eq_fn.h"
 
 namespace lean {
 /* Binder annotations for Pi/lambda expressions */
@@ -147,7 +146,11 @@ inline bool has_univ_mvar(expr const & e) {
     lean_assert(r == has_univ_mvar_core(e)); // ensure the C++ implementation matches the Lean one.
     return r;
 }
-inline bool has_mvar(expr const & e) { return has_expr_mvar(e) || has_univ_mvar(e); }
+inline bool has_mvar(expr const & e) {
+    bool r = ((get_data(e) >> 41) & 3) != 0;
+    lean_assert(r == (has_expr_mvar_core(e) || has_univ_mvar_core(e)));
+    return r;
+}
 /* This is the implementation in Lean */
 bool has_fvar_core(expr const & e);
 inline bool has_fvar(expr const & e) {
@@ -155,10 +158,34 @@ inline bool has_fvar(expr const & e) {
     lean_assert(r == has_fvar_core(e)); // ensure the C++ implementation matches the Lean one.
     return r;
 }
-bool has_univ_param(expr const & e);
-unsigned get_loose_bvar_range(expr const & e);
+bool has_univ_param_core(expr const & e);
+inline bool has_univ_param(expr const & e) {
+    bool r = ((get_data(e) >> 43) & 1) == 1;
+    lean_assert(r == has_univ_param_core(e));
+    return r;
+}
+unsigned get_loose_bvar_range_core(expr const & e);
+inline unsigned get_loose_bvar_range(expr const & e) {
+    unsigned r = static_cast<unsigned>(get_data(e) >> 44);
+    lean_assert(r == get_loose_bvar_range_core(e));
+    return r;
+}
 /* Saturating depth estimate maintained by `Expr.mkData`; leaves have depth 0. */
 inline unsigned get_approx_depth(expr const & e) { return static_cast<unsigned>((get_data(e) >> 32) & 255); }
+
+inline uint64_t mk_app_data_inline(uint64_t fData, uint64_t aData) {
+    uint32_t depth = std::max(static_cast<uint32_t>((fData >> 32) & 255),
+                              static_cast<uint32_t>((aData >> 32) & 255)) + 1;
+    if (depth > 255) depth = 255;
+    uint32_t range = std::max(static_cast<uint32_t>(fData >> 44), static_cast<uint32_t>(aData >> 44));
+    uint32_t h = static_cast<uint32_t>(hash(fData, aData));
+    return ((fData | aData) & (15ULL << 40)) | static_cast<uint64_t>(h) |
+           (static_cast<uint64_t>(depth) << 32) | (static_cast<uint64_t>(range) << 44);
+}
+
+inline bool is_equal(expr const & a, expr const & b);
+inline bool operator==(expr const & a, expr const & b);
+inline bool operator!=(expr const & a, expr const & b);
 
 struct expr_hash { unsigned operator()(expr const & e) const { return hash(e); } };
 struct expr_pair_hash {
@@ -199,7 +226,7 @@ expr mk_mdata(kvmap const & d, expr const & e);
 expr mk_proj(name const & s, nat const & idx, expr const & e);
 inline expr mk_proj(name const & s, unsigned idx, expr const & e) { return mk_proj(s, nat(idx), e); }
 expr mk_bvar(nat const & idx);
-inline expr mk_bvar(unsigned idx) { return mk_bvar(nat(idx)); }
+expr mk_bvar(unsigned idx);
 expr mk_fvar(name const & n);
 expr mk_const(name const & n, levels const & ls);
 inline expr mk_const(name const & n) { return mk_const(n, levels()); }
@@ -257,7 +284,14 @@ inline expr const &    app_arg(expr const & e)               { lean_assert(is_ap
 inline name const &    binding_name(expr const & e)          { lean_assert(is_binding(e)); return static_cast<name const &>(cnstr_get_ref(e, 0)); }
 inline expr const &    binding_domain(expr const & e)        { lean_assert(is_binding(e)); return static_cast<expr const &>(cnstr_get_ref(e, 1)); }
 inline expr const &    binding_body(expr const & e)          { lean_assert(is_binding(e)); return static_cast<expr const &>(cnstr_get_ref(e, 2)); }
-binder_info binding_info(expr const & e);
+binder_info binding_info_core(expr const & e);
+inline binder_info binding_info(expr const & e) {
+    binder_info r = is_binding(e)
+        ? static_cast<binder_info>(lean_ctor_get_uint8(e.raw(), 3 * sizeof(object *) + sizeof(uint64_t)))
+        : binder_info::Default;
+    lean_assert(r == binding_info_core(e));
+    return r;
+}
 inline name const &    let_name(expr const & e)              { lean_assert(is_let(e)); return static_cast<name const &>(cnstr_get_ref(e, 0)); }
 inline expr const &    let_type(expr const & e)              { lean_assert(is_let(e)); return static_cast<expr const &>(cnstr_get_ref(e, 1)); }
 inline expr const &    let_value(expr const & e)             { lean_assert(is_let(e)); return static_cast<expr const &>(cnstr_get_ref(e, 2)); }
@@ -391,3 +425,4 @@ inline bool is_likely_unshared(expr const & e) {
 }
 
 }
+#include "kernel/expr_eq_fn.h"

@@ -194,10 +194,13 @@ def replayFile (base : Environment) (path : String) (rl := false) : IO ReplayRes
     if base.contains target || actual.levelParams.length != levels.size then badN := badN + 1
     else
       -- As `decodeLevel` reads the universe names in `expected`.
+      -- `replayExported` already kernel-checked `target`; bind via `mkConst target` so the kernel
+      -- verifies `isDefEq` against `expected` without re-checking the entire proof term `actual.value`.
       let params := levels.toList.map Name.mkSimple
-      let value := actual.value.instantiateLevelParams actual.levelParams (params.map mkLevelParam)
       let boundName := target.appendAfter "_turbo_replay_bound"
-      let bound : Declaration := .thmDecl { name := boundName, levelParams := params, type := expected, value }
+      let bound : Declaration := .thmDecl {
+        name := boundName, levelParams := params, type := expected,
+        value := mkConst target (params.map mkLevelParam) }
       match kernelAdd env bound with
       | .error _ => badN := badN + 1
       | .ok checked =>
@@ -222,7 +225,8 @@ def checkAgainst (cmdState : Command.State) (src : String) (_fileName : String :
     (target : Option String := none) (statement : Option String := none)
     (deltaPath : Option String := none) (deltaBaseId : String := "")
     (statementPath : Option String := none)
-    (header : Option String := none) (strict : Bool := false) : IO CheckResult := do
+    (header : Option String := none) (strict : Bool := false)
+    (useSnaps : Bool := true) (cacheTrusted : Bool := true) : IO CheckResult := do
   if strict && (!collectAx || autoImplicit) then
     return { ok := false, errors := #["--strict requires axiom checking and explicit binders"] }
   if let some why := unreadable? src then return { ok := false, errors := #[why] }
@@ -235,7 +239,7 @@ def checkAgainst (cmdState : Command.State) (src : String) (_fileName : String :
   let accepted ← IO.mkRef false
   let declared ← IO.mkRef false
   let result ← Lean.Turbo.withCandidateStreams <| Lean.Turbo.check cmdState { id := "", cmd := src, target, statement, header } strict
-    fun env names => do
+    (fun env names => do
       declared.set (names.any fun name => (env.find? name).any (· matches .axiomInfo _))
       if kernelBench then
         let start ← IO.monoNanosNow
@@ -255,7 +259,8 @@ def checkAgainst (cmdState : Command.State) (src : String) (_fileName : String :
       if let some path := deltaPath then
         ExportDelta.exportDelta cmdState.env env names deltaBaseId path
       if let some path := statementPath then
-        ExportDelta.exportStatement cmdState.env env target.toName deltaBaseId path
+        ExportDelta.exportStatement cmdState.env env target.toName deltaBaseId path)
+    (useSnaps := useSnaps) (cacheTrusted := cacheTrusted)
   let exported := result.ok && (← accepted.get)
   if (← accepted.get) && !exported then
     retractExports [exportPath, exportPath.map (· ++ ".challenge.json"), deltaPath, statementPath]

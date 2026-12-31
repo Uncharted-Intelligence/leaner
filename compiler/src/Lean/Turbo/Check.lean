@@ -8,6 +8,7 @@ prelude
 public import Lean.Elab.Frontend
 public import Lean.Turbo.Policy
 import Lean.Turbo.SharedTerms
+import Lean.Turbo.Engine.Axioms
 import Lean.Elab.DeclUtil
 import Lean.Elab.MutualDef
 import Lean.Util.CollectAxioms
@@ -30,8 +31,8 @@ open Elab
 /-- The distinct constants `e` refers to, collected by a native traversal (see
 `library/used_constants.cpp`). `Expr.getUsedConstants` keeps its visited set in a Lean hash map,
 which dominates the axiom check of the large proof terms decision procedures produce. -/
-@[extern "lean_turbo_expr_used_constants"]
-private opaque usedConstants (e : @& Expr) : Array Name
+private def usedConstants (e : Expr) : Array Name :=
+  Lean.Turbo.Engine.usedConstants e
 
 structure Request where
   id : String
@@ -66,10 +67,17 @@ structure Run where
   error : Option String := none
   policy : Option String := none
   exampleEnvs : Array (Environment × Environment) := #[]
+  /-- Tracks whether the header's `variable` binders have already been validated for this cached
+  header state so repeated `type_of%` statements sharing the header skip `runTermElabMCore`. -/
+  varsValidated? : Option (IO.Ref Bool) := none
+
+private def isSetOptionKind : Name → Bool
+  | .str _ s => s.endsWith "set_option" || s.endsWith "setOption"
+  | _ => false
 
 private def optionName? (stx : Syntax) : Option Name := do
   let .node _ kind args := stx | none
-  guard (kind.toString.endsWith "set_option" || kind.toString.endsWith "setOption")
+  guard (isSetOptionKind kind)
   args.findSome? fun a => if a.isIdent then some a.getId else none
 
 private def setsToFalse (stx : Syntax) : Bool :=
@@ -80,11 +88,16 @@ private def setsToFalse (stx : Syntax) : Bool :=
       | _ => false
     | _ => false
 
+private def isForbiddenOptionName (n : Name) : Bool :=
+  n.getRoot == `debug || n == `Elab.async || n == `autoImplicit || n == `relaxedAutoImplicit
+
 private partial def forbiddenOption? (stx : Syntax) : Option Name :=
-  let here := (optionName? stx).filter fun n =>
-    !setsToFalse stx &&
-      (n.getRoot == `debug || n == `Elab.async || n == `autoImplicit || n == `relaxedAutoImplicit)
+  let here := (optionName? stx).filter fun n => !setsToFalse stx && isForbiddenOptionName n
   here.orElse fun _ => stx.getArgs.findSome? forbiddenOption?
+
+/-- Avoid double `FileMap.ofString` + `crlfToLf` when the input contains no `\r`. -/
+def mkFastInputContext (src : String) (fileName : String) : Parser.InputContext :=
+  Parser.mkInputContext src fileName (normalizeLineEndings := src.contains '\r')
 
 /-- Join asynchronous elaboration before deciding whether a request succeeded. -/
 def completedMessages (state : Command.State) : MessageLog :=
@@ -112,15 +125,40 @@ def withCandidateStreams (x : IO α) : IO α := do
   let log ← logStream
   IO.withStdin (IO.FS.Stream.ofBuffer (← IO.mkRef {})) <| IO.withStdout log <| IO.withStderr log x
 
+@[inline] private def byteAt (s : String) (i : Nat) : UInt8 :=
+  if h : (⟨i⟩ : String.Pos.Raw) < s.rawEndPos then s.getUTF8Byte ⟨i⟩ h else 0
+
+/-- Hash a trimmed raw substring slice without copying the entire command string. -/
+private def hashSubstringTrimmed (ss : Substring.Raw) : UInt64 := Id.run do
+  let s := ss.str
+  let sz := s.utf8ByteSize
+  let mut lo := min ss.startPos.byteIdx sz
+  let mut hi := min ss.stopPos.byteIdx sz
+  while lo < hi do
+    let b := byteAt s lo
+    if b == 32 || b == 9 || b == 10 || b == 13 then lo := lo + 1 else break
+  while lo < hi do
+    let b := byteAt s (hi - 1)
+    if b == 32 || b == 9 || b == 10 || b == 13 then hi := hi - 1 else break
+  let mut h : UInt64 := 14695981039346656037
+  let mut i := lo
+  while i < hi do
+    h := (h ^^^ (byteAt s i).toUInt64) * 1099511628211
+    i := i + 1
+  return h
+
 /-- `Command.elabCommandTopLevel` without the linters. Batch verdicts do not report linter
 advice, and even with every linter disabled the per-command linter setup (state snapshots,
 trace nodes and promises) cost a few percent of a short check. The quotation context, partial
 syntax error suppression and per-command message reset match the top-level elaborator. -/
-private def elabCommandUnlinted (stx : Syntax) : Command.CommandElabM Unit := withRef stx do
-  withReader ({ · with suppressElabErrors :=
-    stx.hasMissing && !Command.showPartialSyntaxErrors.get (← getOptions) }) do
+def elabCommandUnlinted (stx : Syntax) (hasMissingKnownFalse : Bool := false) :
+    Command.CommandElabM Unit := withRef stx do
+  let suppress ←
+    if hasMissingKnownFalse then pure false
+    else pure (stx.hasMissing && !Command.showPartialSyntaxErrors.get (← getOptions))
+  withReader ({ · with suppressElabErrors := suppress }) do
   let ss? := stx.getSubstring? (withLeading := false) (withTrailing := false)
-  Command.withInitQuotContext (ss?.map (hash ·.toString.trimAscii.copy)) do
+  Command.withInitQuotContext (ss?.map hashSubstringTrimmed) do
   modify fun st => { st with messages := {}, infoState := { enabled := st.infoState.enabled } }
   Command.elabCommand stx
 
@@ -161,8 +199,10 @@ builtin_initialize reuseConfigRef : IO.Ref ReuseConfig ← IO.mkRef {}
 def setReuseConfig (config : ReuseConfig) : IO Unit := reuseConfigRef.set config
 
 /-- One checked command: through Lean's top-level elaborator, which runs the linters, when they are asked for. -/
-private def elabCheckedCommand (stx : Syntax) : Command.CommandElabM Unit := do
-  if (← reuseConfigRef.get).linters then Command.elabCommandTopLevel stx else elabCommandUnlinted stx
+private def elabCheckedCommand (stx : Syntax) (hasMissingKnownFalse : Bool := false) :
+    Command.CommandElabM Unit := do
+  if (← reuseConfigRef.get).linters then Command.elabCommandTopLevel stx
+  else elabCommandUnlinted stx hasMissingKnownFalse
 
 /-- The recent snapshot sharing the longest source prefix with `text`, among those whose source
 agrees with it up to `pos`, the command's start: the elaborator reuses a snapshot assuming the
@@ -190,17 +230,32 @@ private def interruptedText := "interrupted"
 private def exceptionText (e : Exception) : IO String :=
   if e.isInterrupt then pure interruptedText else e.toMessageData.toString
 
+/-- Built-in commands that never register `@[incremental]` elaborators and never consume `snap?`.
+Skipping `IO.Promise` allocation for them avoids wasted promises (e.g. trailing `end`s). -/
+private def isNonIncrementalCommand (stx : Syntax) : Bool :=
+  match stx with
+  | .node _ kind _ =>
+    kind == ``Parser.Command.end || kind == ``Parser.Command.namespace ||
+    kind == ``Parser.Command.section || kind == ``Parser.Command.open ||
+    kind == ``Parser.Command.variable || kind == ``Parser.Command.universe ||
+    kind == ``Parser.Command.moduleDoc
+  | _ => false
+
+private def msgLogEmpty (m : MessageLog) : Bool :=
+  m.reported.isEmpty && m.unreported.isEmpty && m.loggedKinds.isEmpty
+
 private def elaborate (cs : Command.State) (stx : Syntax) (ctx : Parser.InputContext)
-    (pos : String.Pos.Raw) (snaps? : Option CandidateSnaps := none) : IO Run := do
+    (pos : String.Pos.Raw) (snaps? : Option CandidateSnaps := none)
+    (hasMissingKnownFalse : Bool := false) : IO Run := do
   let keep := (← reuseConfigRef.get).candidateSnapshots
-  let snaps? := if keep == 0 then none else snaps?
+  let snaps? := if keep == 0 || isNonIncrementalCommand stx then none else snaps?
   let snap? ← snaps?.mapM fun snaps => do
     let old? := (← snaps.get)[pos.byteIdx]?.bind (closestSnapshot? · ctx.inputString pos) |>.map fun dyn =>
       ⟨.missing, { stx? := none, task := .pure dyn, cancelTk? := none }⟩
     return { old?, new := ← IO.Promise.new : Language.SnapshotBundle Language.DynamicSnapshot }
   let context : Command.Context := {
     fileName := ctx.fileName, fileMap := ctx.fileMap, cmdPos := pos, snap?, cancelTk? := none }
-  let outcome ← ((elabCheckedCommand stx).run context |>.run cs).toIO'
+  let outcome ← ((elabCheckedCommand stx hasMissingKnownFalse).run context |>.run cs).toIO'
   let mut moved : MessageLog := {}
   if let (some snaps, some snap) := (snaps?, snap?) then
     -- Declaration elaborators resolve the promise; other commands leave it pending. The messages
@@ -210,7 +265,8 @@ private def elaborate (cs : Command.State) (stx : Syntax) (ctx : Parser.InputCon
       if let some dyn := snap.new.result?.get then
         snaps.modify fun m =>
           m.insert pos.byteIdx (rememberSnapshot (m.getD pos.byteIdx #[]) ctx.inputString dyn keep)
-        moved := (Language.toSnapshotTree dyn).getAll.foldl (fun log s => log ++ s.diagnostics.msgLog) {}
+        moved := (Language.toSnapshotTree dyn).getAll.foldl
+          (fun log s => if msgLogEmpty s.diagnostics.msgLog then log else log ++ s.diagnostics.msgLog) {}
   match outcome with
   | .ok (_, state) => return {
       state := { state with messages := {}, snapshotTasks := #[] },
@@ -225,11 +281,12 @@ private partial def isDeclarationCommand (stx : Syntax) : Bool :=
 
 /-- `elaborate` for a run that stops at its first error: the messages of a command stopped there. -/
 private def elaborateStopping (cs : Command.State) (stx : Syntax) (ctx : Parser.InputContext)
-    (pos : String.Pos.Raw) (snaps? : Option CandidateSnaps) : IO Run := do
+    (pos : String.Pos.Raw) (snaps? : Option CandidateSnaps)
+    (hasMissingKnownFalse : Bool := false) : IO Run := do
   Turbo.setSavedStates 0
   Turbo.setTacticBase 0
   Turbo.setStopMode (isDeclarationCommand stx)
-  let run ← try elaborate cs stx ctx pos snaps? finally Turbo.setStopMode false
+  let run ← try elaborate cs stx ctx pos snaps? hasMissingKnownFalse finally Turbo.setStopMode false
   match ← Term.stoppedMessagesRef.swap none with
   | some messages => return { state := cs, messages }
   | none => return run
@@ -252,35 +309,83 @@ private def headerStart (cs : Command.State) (ctx : Parser.InputContext) :
 /-- Lean's message for an `import` that is not at the start of a file. -/
 private def lateImport : String := "invalid 'import' command, it must be used in the beginning of the file"
 
-/-- Parse all candidate commands for the opt-in policy before executing any of them. -/
+private structure PrepassCmd where
+  start : Parser.ModuleParserState
+  stop : Parser.ModuleParserState
+  stx : Syntax
+  messages : MessageLog
+  currNamespace : Name
+  openDecls : List OpenDecl
+
+/-- Parse all candidate commands for the opt-in policy before executing any of them, retaining
+the parsed commands so `runText.loop` avoids re-parsing and re-scanning under `--strict`. -/
 private def prepass (cs : Command.State) (ctx : Parser.InputContext) :
-    IO (Option Policy.Refusal × NameSet) := do
+    IO (Option Policy.Refusal × Thunk NameSet × Array PrepassCmd) := do
   let mut scratch := cs
   let mut ps : Parser.ModuleParserState := {}
-  let mut commands := #[]
+  let mut parsed : Array PrepassCmd := #[]
   repeat
-    let pos := ps.pos
-    let (stx, next, _) := parseNext scratch ctx ps
+    let scope := scratch.scopes.head!
+    let start := ps
+    let (stx, next, messages) := parseNext scratch ctx ps
     ps := next
     if stx.isOfKind ``Parser.Command.eoi then break
-    commands := commands.push stx
+    parsed := parsed.push {
+      start, stop := next, stx, messages,
+      currNamespace := scope.currNamespace, openDecls := scope.openDecls }
     if Parser.isTerminalCommand stx || stx.hasMissing then break
     if [``Parser.Command.open, ``Parser.Command.namespace, ``Parser.Command.section,
         ``Parser.Command.end].any stx.isOfKind && (Policy.checkCommand {} stx).isNone then
-      scratch := (← elaborate scratch stx ctx pos).state
-  let locals := Policy.nameSet (commands.flatMap Policy.declaredNames)
-  return (commands.findSome? (Policy.checkCommand locals), locals)
+      scratch := (← elaborate scratch stx ctx start.pos none (hasMissingKnownFalse := true)).state
+  let locals : Thunk NameSet := Thunk.mk fun _ =>
+    Policy.nameSet (parsed.flatMap fun p => Policy.declaredNames p.stx)
+  let refusal := parsed.findSome? fun p => Policy.checkCommandLazy locals p.stx
+  return (refusal, locals, parsed)
 
 /-- The instance scope is the checker's: a candidate may not join another context's. -/
 private partial def reservedOption? (stx : Syntax) : Option Name :=
   let here := (optionName? stx).filter (· == `synthInstance.sharedScope)
   here.orElse fun _ => stx.getArgs.findSome? reservedOption?
 
-private def syntaxError? (stx : Syntax) (rl := false) : Option String :=
-  if stx.hasMissing then some "syntax error: parser recovered over missing input"
-  else if rl && Parser.isTerminalCommand stx then some "terminal command is not allowed in checked text"
-  else if let some n := reservedOption? stx then some s!"option `{n}` is reserved for the checker"
-  else if !rl then none else (forbiddenOption? stx).map fun n => s!"option `{n}` is not allowed in checked text"
+/-- Public wrapper for `Engine/Tactic.lean` to block `synthInstance.sharedScope` in tactics. -/
+def hasReservedOption (stx : Syntax) : Option Name :=
+  reservedOption? stx
+
+/-- Single-pass check for missing nodes, reserved options, and (when `rl` is true) forbidden
+options. Priority matches `hasMissing` > `reservedOption?` > `forbiddenOption?`. -/
+private partial def scanSyntaxErrorAux (rl : Bool) (stx : Syntax)
+    (reserved? : Option Name) (forbidden? : Option Name) :
+    Bool × Option Name × Option Name :=
+  match stx with
+  | .missing => (true, reserved?, forbidden?)
+  | .node _ kind args =>
+    let (reserved?, forbidden?) :=
+      if isSetOptionKind kind then
+        match args.findSome? fun a => if a.isIdent then some a.getId else none with
+        | some n =>
+          let reserved? := if reserved?.isNone && n == `synthInstance.sharedScope then some n else reserved?
+          let forbidden? :=
+            if rl && forbidden?.isNone && !setsToFalse stx && isForbiddenOptionName n then some n else forbidden?
+          (reserved?, forbidden?)
+        | none => (reserved?, forbidden?)
+      else (reserved?, forbidden?)
+    args.foldl (init := (false, reserved?, forbidden?)) fun (miss, res, forb) child =>
+      if miss then (true, res, forb)
+      else scanSyntaxErrorAux rl child res forb
+  | _ => (false, reserved?, forbidden?)
+
+private def syntaxError? (stx : Syntax) (rl := false) (policyChecked := false) : Option String :=
+  if policyChecked then
+    if stx.hasMissing then some "syntax error: parser recovered over missing input"
+    else if rl && Parser.isTerminalCommand stx then some "terminal command is not allowed in checked text"
+    else none
+  else
+    let (hasMissing, reserved?, forbidden?) := scanSyntaxErrorAux rl stx none none
+    if hasMissing then some "syntax error: parser recovered over missing input"
+    else if rl && Parser.isTerminalCommand stx then some "terminal command is not allowed in checked text"
+    else if let some n := reserved? then some s!"option `{n}` is reserved for the checker"
+    else if !rl then none
+    else forbidden?.map fun n => s!"option `{n}` is not allowed in checked text"
 
 private structure HeaderStep where
   start : Parser.ModuleParserState
@@ -306,32 +411,75 @@ private partial def collectInfoTreeEnvs (t : InfoTree) (acc : Array Environment)
   | .node _ children => children.toArray.foldl (fun a c => collectInfoTreeEnvs c a) acc
   | .hole _ => acc
 
+private unsafe def sameMap2Unsafe (a b : PHashMap Name ConstantInfo) : Bool := ptrEq a b
+
+@[implemented_by sameMap2Unsafe]
+private def sameMap2 (_a _b : PHashMap Name ConstantInfo) : Bool := false
+
+/-- Strictly side-effect-free header commands safe to cache by default when no diagnostics or
+declarations are produced. Never includes `run_cmd`, `def`, `theorem`, `elab`, `macro`, `attribute`,
+or `… in`. -/
+private def isPureHeaderCommand (stx : Syntax) (allowVariable : Bool) : Bool :=
+  match stx with
+  | .node _ kind args =>
+    if kind == ``Parser.Command.universe || kind == ``Parser.Command.open ||
+       kind == ``Parser.Command.namespace || kind == ``Parser.Command.end ||
+       kind == ``Parser.Command.moduleDoc || kind == ``Parser.Command.set_option then
+      true
+    else if kind == ``Parser.Command.variable then
+      allowVariable
+    else if kind == ``Parser.Command.section then
+      let hdr := args[0]?.getD .missing
+      hdr.getKind == ``Parser.Command.sectionHeader &&
+        (hdr.getArg 0).isNone && (hdr.getArg 1).isNone && (hdr.getArg 3).isNone
+    else false
+  | _ => false
+
+/-- Optional callback used by the pure-header command trie to record pure steps as `runText` runs. -/
+private structure PureRecord where
+  allowVariable : Bool
+  steps : IO.Ref (Array (Parser.ModuleParserState × Parser.ModuleParserState × Command.State))
+  allPure : IO.Ref Bool
+
 private partial def runText (cs : Command.State) (src : String) (header := false)
     (rl := false) (restrictOptions := rl) (snaps? : Option CandidateSnaps := none)
     (prefix? : Option (Nat × Array HeaderStep) := none)
     (record? : Option (Nat × IO.Ref (Array HeaderStep)) := none)
-    (captureExamples := false) : IO Run := do
+    (captureExamples := false)
+    (startPs? : Option Parser.ModuleParserState := none)
+    (pureRecord? : Option PureRecord := none) : IO Run := do
   if src.isEmpty then return { state := cs }
-  let ctx := Parser.mkInputContext (src ++ "\n") (if header then "<header>" else "<check>")
-  let (refusal, locals) ← if rl then prepass cs ctx else pure (none, {})
+  let ctx := mkFastInputContext (src ++ "\n") (if header then "<header>" else "<check>")
+  let (refusal, locals, prepassCmds) ← if rl then prepass cs ctx else pure (none, Thunk.pure {}, #[])
   if let some r := refusal then
     return { state := cs, error := r.message, policy := r.rule.name }
-  let (ps, messages) ← if header then headerStart cs ctx else pure ({}, {})
-  loop ctx locals ps { state := cs, messages } 0 true
+  let (ps, messages) ← match startPs? with
+    | some startPs => pure (startPs, {})
+    | none => if header then headerStart cs ctx else pure ({}, {})
+  loop ctx locals prepassCmds ps { state := cs, messages } 0 true
 where
-  loop (ctx : Parser.InputContext) (locals : NameSet) (ps : Parser.ModuleParserState) (run : Run)
-      (index : Nat) (reuse : Bool) : IO Run := do
+  loop (ctx : Parser.InputContext) (locals : Thunk NameSet) (prepassCmds : Array PrepassCmd)
+      (ps : Parser.ModuleParserState) (run : Run) (index : Nat) (reuse : Bool) : IO Run := do
     let stop := !header && (← reuseConfigRef.get).stopAtFirstError
-    let (stx, next, messages) := parseNext run.state ctx ps
-    let run := { run with messages := run.messages ++ messages }
+    let scope := run.state.scopes.head!
+    let cachedPrepass? := if rl then
+      prepassCmds[index]?.filter fun p =>
+        sameParserState ps p.start && scope.currNamespace == p.currNamespace && scope.openDecls == p.openDecls
+      else none
+    let (stx, next, messages, policyChecked) := match cachedPrepass? with
+      | some p => (p.stx, p.stop, p.messages, true)
+      | none =>
+        let (stx, next, messages) := parseNext run.state ctx ps
+        (stx, next, messages, false)
+    let run := { run with messages := if msgLogEmpty messages then run.messages else run.messages ++ messages }
     if stx.isOfKind ``Parser.Command.eoi then return run
     if !rl && Parser.isTerminalCommand stx then
       -- `#exit` ends the text, as in a file; an `import` after the file's start is Lean's error.
       return if stx.isOfKind ``Parser.Command.import then { run with error := lateImport } else run
-    if rl then
-      if let some r := Policy.checkCommand locals stx then
+    if rl && !policyChecked then
+      if let some r := Policy.checkCommandLazy locals stx then
         return { run with error := r.message, policy := r.rule.name }
-    if let some error := syntaxError? stx restrictOptions then return { run with error }
+    if let some error := syntaxError? stx restrictOptions policyChecked then return { run with error }
     -- Reparse in the new document: a suffix can extend the previous final command. Source
     -- agreement alone is insufficient, and Syntax equality alone ignores source positions.
     let old? := if reuse then prefix?.bind fun (shared, steps) =>
@@ -351,8 +499,8 @@ where
     let rawResult ← match old? with
       | some step => pure step.run
       | none =>
-        if stop then elaborateStopping elabState stx ctx ps.pos snaps?
-        else elaborate elabState stx ctx ps.pos snaps?
+        if stop then elaborateStopping elabState stx ctx ps.pos snaps? (hasMissingKnownFalse := true)
+        else elaborate elabState stx ctx ps.pos snaps? (hasMissingKnownFalse := true)
     let mut newExampleEnvs := run.exampleEnvs
     let mut result := rawResult
     if trackExample then
@@ -371,11 +519,19 @@ where
     if let some (limit, steps) := record? then
       steps.modify fun saved => if saved.size < limit then
         saved.push { start := ps, stop := next, stx, run := result } else saved
+    if let some pr := pureRecord? then
+      if ← pr.allPure.get then
+        if isPureHeaderCommand stx pr.allowVariable && result.error.isNone &&
+           msgLogEmpty result.messages && msgLogEmpty messages &&
+           sameMap2 beforeEnv.constants.map₂ result.state.env.constants.map₂ then
+          pr.steps.modify (·.push (ps, next, result.state))
+        else
+          pr.allPure.set false
     result := { result with
-      messages := run.messages ++ result.messages,
+      messages := if msgLogEmpty result.messages then run.messages else run.messages ++ result.messages,
       exampleEnvs := newExampleEnvs }
     if result.error.isSome || (stop && result.messages.hasErrors) then return result
-    loop ctx locals next result (index + 1) old?.isSome
+    loop ctx locals prepassCmds next result (index + 1) old?.isSome
 
 private def diagnostics (run : Run) : IO Result := do
   let mut result : Result := { policy := run.policy }
@@ -389,6 +545,21 @@ private def diagnostics (run : Run) : IO Result := do
   return result
 
 private abbrev HeaderKey := USize × String × Bool
+
+private structure FifoQueue (α : Type) where
+  slots : Array (Option α) := #[]
+  head : Nat := 0
+  deriving Inhabited
+
+private def FifoQueue.pushEvict (q : FifoQueue α) (item : α) (capacity : Nat) :
+    FifoQueue α × Option α :=
+  if capacity == 0 then (q, some item)
+  else if q.slots.size < capacity then
+    ({ q with slots := q.slots.push (some item) }, none)
+  else
+    let idx := q.head % q.slots.size
+    let evicted := q.slots[idx]!
+    ({ slots := q.slots.set! idx (some item), head := (idx + 1) % q.slots.size }, evicted)
 
 private structure HeaderCheckpoint where
   /-- Retaining the complete input state prevents identity reuse and includes scopes/options. -/
@@ -404,16 +575,38 @@ private abbrev HeaderPromise := IO.Promise (Except IO.Error HeaderCheckpoint)
 
 private structure HeaderCache where
   entries : Std.HashMap HeaderKey HeaderCheckpoint := {}
-  order : Array HeaderKey := #[]
+  order : FifoQueue HeaderKey := {}
   pending : Std.HashMap HeaderKey HeaderPromise := {}
   generation : Nat := 0
   deriving Inhabited
 
+private structure PureHeaderEntry where
+  base : Command.State
+  run : Run
+  result : Result
+
+private structure PureTrieNode where
+  base : Command.State
+  state : Command.State
+  stop : Parser.ModuleParserState
+
+private structure PureHeaderCache where
+  exact : Std.HashMap HeaderKey PureHeaderEntry := {}
+  order : FifoQueue HeaderKey := {}
+  edges : Std.HashMap (USize × Bool × Nat × String) Nat := {}
+  nodes : Array PureTrieNode := #[]
+  deriving Inhabited
+
+private def pureHeaderExactCapacity : Nat := 2048
+private def pureHeaderTrieCapacity : Nat := 8192
+
 private builtin_initialize headerCacheRef : IO.Ref HeaderCache ← IO.mkRef {}
+private builtin_initialize pureHeaderCacheRef : IO.Ref PureHeaderCache ← IO.mkRef {}
 
 /-- Release elaborated header checkpoints. Existing prepared theorem handles own their states. -/
-def clearHeaderCache : IO Unit := headerCacheRef.modify fun cache =>
-  { generation := cache.generation + 1 }
+def clearHeaderCache : IO Unit := do
+  headerCacheRef.modify fun cache => { generation := cache.generation + 1 }
+  pureHeaderCacheRef.set {}
 
 private unsafe def headerKeyUnsafe (base : Command.State) (text : String) (rl : Bool) : HeaderKey :=
   (ptrAddrUnsafe base, text, rl)
@@ -427,20 +620,112 @@ private inductive HeaderClaim where
   | owner (generation : Nat)
 
 private def HeaderCache.insert (cache : HeaderCache) (key : HeaderKey)
-    (entry : HeaderCheckpoint) (capacity : Nat) : HeaderCache := Id.run do
+    (entry : HeaderCheckpoint) (capacity : Nat) : HeaderCache :=
+  if cache.entries.contains key then
+    { cache with entries := cache.entries.insert key entry }
+  else
+    let (entries, order) :=
+      if cache.order.slots.size > capacity then ({}, {})
+      else (cache.entries, cache.order)
+    let (order, evicted?) := order.pushEvict key capacity
+    let entries := match evicted? with
+      | some old => entries.erase old
+      | none => entries
+    { cache with entries := entries.insert key entry, order }
+
+private def PureHeaderCache.insertExact (cache : PureHeaderCache) (key : HeaderKey)
+    (entry : PureHeaderEntry) : PureHeaderCache :=
+  if cache.exact.contains key then
+    { cache with exact := cache.exact.insert key entry }
+  else
+    let (order, evicted?) := cache.order.pushEvict key pureHeaderExactCapacity
+    let exact := match evicted? with
+      | some old => cache.exact.erase old
+      | none => cache.exact
+    { cache with exact := exact.insert key entry, order }
+
+private def PureHeaderCache.recordSteps (cache : PureHeaderCache) (base : Command.State)
+    (baseAddr : USize) (rl : Bool) (startNode : Nat) (input : String)
+    (steps : Array (Parser.ModuleParserState × Parser.ModuleParserState × Command.State))
+    (nextBoundaryFn : String → Nat → Nat) : PureHeaderCache := Id.run do
   let mut cache := cache
-  while cache.order.size ≥ capacity do
-    cache := { cache with entries := cache.entries.erase cache.order[0]!, order := cache.order.eraseIdx! 0 }
-  return { cache with entries := cache.entries.insert key entry, order := cache.order.push key }
+  if cache.nodes.size + steps.size > pureHeaderTrieCapacity then
+    cache := { cache with edges := {}, nodes := #[] }
+    if startNode != 0 then return cache
+  let mut cur := startNode
+  for (ps, next, st) in steps do
+    if ps.recovering || ps.hasLeading || next.recovering || next.hasLeading then break
+    let boundary := nextBoundaryFn input ps.pos.byteIdx
+    if next.pos.byteIdx != boundary then break
+    let chunk := String.Pos.Raw.extract input ps.pos next.pos
+    let edgeKey := (baseAddr, rl, cur, chunk)
+    match cache.edges[edgeKey]? with
+    | some childId => cur := childId
+    | none =>
+      let childId := cache.nodes.size + 1
+      cache := { cache with
+        edges := cache.edges.insert edgeKey childId,
+        nodes := cache.nodes.push { base, state := st, stop := next } }
+      cur := childId
+  return cache
+
+/-- Shared prefix length of `a ++ "\n"` and `b ++ "\n"` without allocating temporary strings. -/
+private def sharedLinePrefixLen (a b : String) : Nat :=
+  let d := (a.firstDiffPos b).byteIdx
+  if d == a.utf8ByteSize && d == b.utf8ByteSize then d + 1
+  else d
 
 private def closestHeaderPrefix (cache : HeaderCache) (key : HeaderKey) : Option (Nat × Array HeaderStep) := Id.run do
   let mut best := none
-  let input := key.2.1 ++ "\n"
+  let target := key.2.1
   for (other, entry) in cache.entries do
     if other.1 == key.1 && other.2.2 == key.2.2 && !entry.steps.isEmpty then
-      let shared := ((other.2.1 ++ "\n").firstDiffPos input).byteIdx
+      let shared := sharedLinePrefixLen other.2.1 target
       if shared > 0 && best.all (·.1 < shared) then best := some (shared, entry.steps)
   return best
+
+/-- Whether bytes at `pos` in `input` start with ASCII literal `lit`. Zero allocation. -/
+private def startsWithAt (input : String) (pos : Nat) (lit : String) : Bool := Id.run do
+  let lsz := lit.utf8ByteSize
+  if pos + lsz > input.utf8ByteSize then return false
+  for i in [:lsz] do
+    if byteAt input (pos + i) != byteAt lit i then return false
+  return true
+
+/-- Reserved top-level command keywords that can never extend a preceding pure header command
+(`universe`, `open`, `namespace`, `section`, `end`, `variable`, `set_option`). Never includes `in`. -/
+private def isSafeNextHeaderCmd (input : String) (pos : Nat) : Bool :=
+  if pos ≥ input.utf8ByteSize then true
+  else
+    let b := byteAt input pos
+    match b with
+    | 117 => startsWithAt input pos "universe "       -- 'u'
+    | 111 => startsWithAt input pos "open "           -- 'o'
+    | 110 => startsWithAt input pos "namespace " || startsWithAt input pos "noncomputable " -- 'n'
+    | 115 => startsWithAt input pos "section " || startsWithAt input pos "section\n" ||
+             startsWithAt input pos "set_option "     -- 's'
+    | 101 => startsWithAt input pos "end " || startsWithAt input pos "end\n" -- 'e'
+    | 118 => startsWithAt input pos "variable "       -- 'v'
+    | _ => false
+
+/-- Next safe command boundary at or after `pos` in `input` (which ends with `\n`). -/
+private def nextPureHeaderBoundary (input : String) (pos : Nat) : Nat := Id.run do
+  let sz := input.utf8ByteSize
+  let mut i := pos
+  while i < sz do
+    if byteAt input i == 10 then -- '\n'
+      i := i + 1
+      while i < sz && byteAt input i == 10 do
+        i := i + 1
+      if isSafeNextHeaderCmd input i then
+        return i
+    else
+      i := i + 1
+  return sz
+
+private def startsWithImportLike (text : String) : Bool :=
+  let s := text.trimAsciiStart
+  s.startsWith "import " || s.startsWith "module" || s.startsWith "prelude" || s.startsWith "public "
 
 /-- One `Meta.registerSharedSynthInstanceScope` scope per warm environment, by the environment's
 address (`TrustedKey.1`); a scope holds its environment, so the address is not reused. -/
@@ -475,6 +760,10 @@ private def sharingInstances (state : Command.State) (scope? : Option Nat) : Com
       | none => opts
     { s with opts }
   { state with scopes }
+
+/-- Enable shared instance/defeq/funInfo scopes and stuck-problem memos on `base` (for tactic mode). -/
+def withSharedInstances (base : Command.State) : IO Command.State := do
+  return sharingInstances base (← instanceScope? base)
 
 private builtin_initialize checkHeaderVariables : Bool ←
   return (← IO.getEnv "LEANER_CHECK_HEADER_VARIABLES") == some "1"
@@ -514,16 +803,72 @@ private def elaborateTrustedHeader (base : Command.State) (text : String) (rl : 
       pure (closestHeaderPrefix cache key)
   let steps ← IO.mkRef #[]
   let record? := if prefixes == 0 then none else some (prefixes, steps)
-  let run := afterHeader (← runText (← headerBase base) text true false rl
-    (prefix? := prefix?) (record? := record?)) (← reuseConfigRef.get).linters
+  let varsValidated ← IO.mkRef false
+  let run := { afterHeader (← runText (← headerBase base) text true false rl
+    (prefix? := prefix?) (record? := record?)) (← reuseConfigRef.get).linters with
+    varsValidated? := some varsValidated }
   return { base, run, result := ← diagnostics run, steps := ← steps.get }
+
+/-- Default purity-guarded header cache + command-prefix trie. Only strictly pure, diagnostic-free
+headers (`universe`, `open`, `namespace`, `section`, `end`, `variable`, `set_option`, `moduleDoc`)
+with zero added declarations are cached here; any header with `run_cmd`, `def`, `theorem`, `elab`,
+etc. is never cached under `--header-cache 0`. -/
+private def runPureCachedHeader (base : Command.State) (text : String) (rl : Bool) :
+    IO (Run × Result) := do
+  let key := headerKey base text rl
+  let cache ← pureHeaderCacheRef.get
+  if let some entry := cache.exact[key]? then
+    return (entry.run, entry.result)
+  let input := text ++ "\n"
+  let baseAddr := key.1
+  let mut curNode := 0
+  let mut pos := 0
+  let mut startState? : Option Command.State := none
+  let mut startPs? : Option Parser.ModuleParserState := none
+  let sz := input.utf8ByteSize
+  while pos < sz do
+    let nextPos := nextPureHeaderBoundary input pos
+    let chunk := String.Pos.Raw.extract input ⟨pos⟩ ⟨nextPos⟩
+    match cache.edges[(baseAddr, rl, curNode, chunk)]? with
+    | some childId =>
+      match cache.nodes[childId - 1]? with
+      | some node =>
+        curNode := childId
+        pos := nextPos
+        startState? := some node.state
+        startPs? := some node.stop
+      | none => break
+    | none => break
+  let hbase ← match startState? with
+    | some st => pure st
+    | none => headerBase base
+  let recSteps ← IO.mkRef #[]
+  let allPure ← IO.mkRef true
+  let pr : PureRecord := { allowVariable := !checkHeaderVariables, steps := recSteps, allPure }
+  let rawRun ← runText hbase text true false rl (startPs? := startPs?) (pureRecord? := some pr)
+  let diag ← diagnostics rawRun
+  let recorded ← recSteps.get
+  let isAllPure := (← allPure.get) && diag.errors.isEmpty && diag.warnings.isEmpty
+  let varsValidated? ← if isAllPure then some <$> IO.mkRef false else pure none
+  let run := { afterHeader rawRun false with varsValidated? }
+  if !recorded.isEmpty || isAllPure then
+    pureHeaderCacheRef.modify fun c =>
+      let c := if recorded.isEmpty then c else
+        c.recordSteps base baseAddr rl curNode input recorded nextPureHeaderBoundary
+      if isAllPure then c.insertExact key { base, run, result := diag } else c
+  return (run, diag)
 
 /-- Reuse trusted elaboration in the identical input command state and policy, never proof
 acceptance. Concurrent misses share a promise without holding the cache lock during elaboration. -/
 private def runTrustedHeader (base : Command.State) (text : String) (rl : Bool) : IO (Run × Result) := do
   let config ← reuseConfigRef.get
   let capacity := config.headerCache
-  if capacity == 0 || text.isEmpty then
+  if text.isEmpty then
+    let run := afterHeader (← runText (← headerBase base) text true false rl) config.linters
+    return (run, ← diagnostics run)
+  if capacity == 0 then
+    if !config.linters && !text.contains '\r' && !startsWithImportLike text then
+      return ← runPureCachedHeader base text rl
     let run := afterHeader (← runText (← headerBase base) text true false rl) config.linters
     return (run, ← diagnostics run)
   let key := headerKey base text rl
@@ -557,6 +902,7 @@ private def runTrustedHeader (base : Command.State) (text : String) (rl : Bool) 
     return (entry.run, entry.result)
 
 private def addedNames (base env : Environment) : Array Name := Id.run do
+  if sameMap2 base.constants.map₂ env.constants.map₂ then return #[]
   let mut names := #[]
   for (n, _) in env.constants.map₂ do
     unless base.constants.contains n do names := names.push n
@@ -775,14 +1121,153 @@ private def elaborateExpected (stx : Syntax) : Command.CommandElabM (AxiomVal ×
     let mentioned ← closeStatement scopeLevels userLevels (← Meta.mkForallFVars vars type (usedOnly := true))
     return (mentioned, if inContext.type == mentioned.type then none else some inContext)
 
-private def expectedType (cs : Command.State) (statement : String) (rl := false) : IO Statement := do
+/-- Strictly parse `type_of% @_root_.<Const>` or `type_of% @_root_.<Const>.{<u1>, ...}` without
+invoking Lean's parser. Returns `none` on any non-standard syntax so the caller falls back to full
+`Parser.runParserCategory` + `elaborateExpected`. -/
+private def isSimpleIdentComponent (s : String) : Bool :=
+  !s.isEmpty && !s.all Char.isDigit && s.all fun c =>
+    !c.isWhitespace && c != '.' && c != '{' && c != '}' && c != ',' && c != '(' && c != ')' &&
+    c != '[' && c != ']' && c != ':' && c != ';' && c != '«' && c != '»' && c != '@' &&
+    c != '#' && c != '$' && c != '"' && c != '`' && c != '\\' && c != '/'
+
+private def parseTypeOfConst? (statement : String) : Option (Name × List Name) := do
+  let trimmed := statement.trimAscii
+  guard (trimmed.startsWith "type_of%")
+  let afterKw := trimmed.drop 8
+  guard (afterKw.front?.any Char.isWhitespace)
+  let body := afterKw.trimAsciiStart
+  guard (body.startsWith "@_root_.")
+  let rest := (body.drop 8).copy
+  let (namePart, levelsPart?) := match rest.splitOn ".{" with
+    | [n] => (n, none)
+    | [n, lvls] => (n, some lvls)
+    | _ => ("", none)
+  guard (!namePart.isEmpty)
+  let parts := namePart.splitOn "."
+  let mut constName := Name.anonymous
+  for p in parts do
+    guard (isSimpleIdentComponent p)
+    constName := Name.str constName p
+  guard (!constName.isAnonymous)
+  match levelsPart? with
+  | none => return (constName, [])
+  | some lvls =>
+    guard (lvls.endsWith "}")
+    let inner := (lvls.dropEnd 1).trimAscii.copy
+    if inner.isEmpty then return (constName, [])
+    let mut levels : List Name := []
+    for raw in inner.splitOn "," do
+      let u := raw.trimAscii.copy
+      guard (isSimpleIdentComponent u)
+      levels := levels ++ [Name.mkSimple u]
+    return (constName, levels)
+
+private partial def mentionsAnyVarNoBinders (seen : Std.HashSet Name) (stx : Syntax) : Bool :=
+  match stx with
+  | .ident _ _ n _ =>
+    match n.eraseMacroScopes with
+    | .str .anonymous s => seen.contains (Name.mkSimple s)
+    | _ => false
+  | .node _ kind args =>
+    if kind == ``Parser.Term.«forall» || kind == ``Parser.Term.depArrow ||
+       kind == ``Parser.Term.«fun» || kind == ``Parser.Term.«let» then
+      false
+    else
+      args.any (mentionsAnyVarNoBinders seen)
+  | _ => false
+
+/-- Conservative check: `true` if any `[...]` binder in `varDecls` might have zero free-variable
+dependencies on earlier section variables (so `withTheoremSecVars` could include it in `inContext?`). -/
+private def hasPossibleGroundInstBinder (varDecls : Array (TSyntax ``Parser.Term.bracketedBinder)) : Bool := Id.run do
+  let mut seen : Std.HashSet Name := {}
+  for bStx in varDecls do
+    let b := bStx.raw
+    let k := b.getKind
+    if k == ``Parser.Term.explicitBinder || k == ``Parser.Term.implicitBinder ||
+       k == ``Parser.Term.strictImplicitBinder then
+      for idStx in (b.getArg 1).getArgs do
+        match idStx with
+        | .ident _ _ n _ =>
+          if let .str .anonymous s := n.eraseMacroScopes then
+            seen := seen.insert (Name.mkSimple s)
+        | _ => pure ()
+    else if k == ``Parser.Term.instBinder then
+      if !mentionsAnyVarNoBinders seen (b.getArg 2) then
+        return true
+      if let .ident _ _ n _ := (b.getArg 1).getArg 0 then
+        if let .str .anonymous s := n.eraseMacroScopes then
+          seen := seen.insert (Name.mkSimple s)
+    else
+      return true
+  return false
+
+/-- Validate deferred `variable` binders of a header once (`reportVariableErrors := true`). -/
+private def validateHeaderVars (cs : Command.State) : IO (Except String Command.State) := do
+  let scope := cs.scopes.head!
+  if scope.varDecls.isEmpty then return .ok cs
+  let ctx := mkFastInputContext "" "<statement>"
+  let context : Command.Context := {
+    fileName := ctx.fileName, fileMap := ctx.fileMap, snap? := none, cancelTk? := none }
+  let act : Command.CommandElabM Unit := orLoggedErrors <|
+    Command.runTermElabMCore (reportVariableErrors := true) fun _ => pure ()
+  match ← (act.run context |>.run cs).toIO' with
+  | .error e => return .error (← exceptionText e)
+  | .ok (_, state) =>
+    let result ← diagnostics { state, messages := completedMessages state }
+    if !result.errors.isEmpty then
+      return .error (String.intercalate "\n" result.errors.toList)
+    return .ok state
+
+/-- Fast `<5 µs` resolution for `type_of% @_root_.Const.{u1, ...}` when the constant is directly
+visible, safe, non-private, universe arity/names match `scope.levelNames`, no `include`/ground
+`[inst]` section variable can alter `inContext?`, and header `variable`s have been validated. -/
+private def tryFastTypeOfExpected (cs : Command.State) (statement : String)
+    (varsValidated? : Option (IO.Ref Bool)) : IO (Option Statement) := do
+  let some (constName, levels) := parseTypeOfConst? statement | return none
+  if cs.env.contains `_turbo_expected then return none
+  if isPrivateName constName then return none
+  let some ci := cs.env.find? constName | return none
+  if ci.isUnsafe then return none
+  if ci.levelParams.length != levels.length then return none
+  let scope := cs.scopes.head!
+  if !scope.includedVars.isEmpty then return none
+  if !levels.all scope.levelNames.contains then return none
+  if ci.type.hasMVar || ci.type.hasFVar then return none
+  if hasPossibleGroundInstBinder scope.varDecls then return none
+  let type := ci.instantiateTypeLevelParams (levels.map mkLevelParam)
+  let used := (collectLevelParams {} type).params
+  let sortedLevels ← match sortDeclLevelParams scope.levelNames scope.levelNames used with
+    | .ok ls => pure ls
+    | .error _ => return none
+  if !scope.varDecls.isEmpty then
+    let alreadyValid ← match varsValidated? with
+      | some r => r.get
+      | none => pure false
+    if !alreadyValid then
+      match ← validateHeaderVars cs with
+      | .error e => throw <| IO.userError e
+      | .ok state =>
+        -- If elaborating header `variable`s added auxiliary constants (e.g. matchers), fall back to
+        -- full `elaborateExpected` so `aux` and `env` match identically.
+        if !(addedNames cs.env state.env).isEmpty then return none
+        if let some r := varsValidated? then r.set true
+  return some {
+    mentioned := { name := `_turbo_expected, type, levelParams := sortedLevels, isUnsafe := false }
+    inContext? := none
+    aux := #[]
+    env := cs.env }
+
+private def expectedType (cs : Command.State) (statement : String) (rl := false)
+    (varsValidated? : Option (IO.Ref Bool) := none) : IO Statement := do
+  if let some fast ← tryFastTypeOfExpected cs statement varsValidated? then
+    return fast
   let type ← match Parser.runParserCategory cs.env `term statement "<statement>" with
     | .ok stx => pure (⟨stx⟩ : TSyntax `term)
     | .error e => throw <| IO.userError s!"invalid expected statement: {e}"
   let name := `_turbo_expected
   if cs.env.contains name then throw <| IO.userError "reserved name `_turbo_expected` is already defined"
   if let some error := syntaxError? type rl then throw <| IO.userError error
-  let ctx := Parser.mkInputContext statement "<statement>"
+  let ctx := mkFastInputContext statement "<statement>"
   let context : Command.Context := {
     fileName := ctx.fileName, fileMap := ctx.fileMap, snap? := none, cancelTk? := none }
   match ← ((elaborateExpected type).run context |>.run cs).toIO' with
@@ -790,7 +1275,10 @@ private def expectedType (cs : Command.State) (statement : String) (rl := false)
   | .ok (value, state) =>
     let result ← diagnostics { state, messages := completedMessages state }
     unless result.errors.isEmpty do throw <| IO.userError (String.intercalate "\n" result.errors.toList)
-    return { mentioned := value.1, inContext? := value.2, aux := addedNames cs.env state.env, env := state.env }
+    let aux := addedNames cs.env state.env
+    if aux.isEmpty then
+      if let some r := varsValidated? then r.set true
+    return { mentioned := value.1, inContext? := value.2, aux, env := state.env }
 
 /-- What a universe parameter of the target stands for, where a level of the target's type and one of the
 statement's run in parallel. The first place a parameter is met decides. -/
@@ -801,28 +1289,44 @@ private partial def matchLevel (p l : Level) (found : NameMap Level) : NameMap L
   | .max p q, .max l m | .imax p q, .imax l m => matchLevel q m (matchLevel p l found)
   | _, _ => found
 
-/-- `matchLevel` wherever the target's type and the statement's run in parallel, within a budget of nodes. Where
-the two part nothing is read: this only proposes universes for the target, and the kernel judges the proposal. -/
-private partial def matchLevels (p e : Expr) : StateM (NameMap Level × Nat) Unit := do
-  let (found, budget) ← get
-  if budget == 0 then return
-  set (found, budget - 1)
+private unsafe def exprPairAddrUnsafe (p e : Expr) : USize × USize :=
+  (ptrAddrUnsafe p, ptrAddrUnsafe e)
+
+@[implemented_by exprPairAddrUnsafe]
+private opaque exprPairAddr (p e : Expr) : USize × USize
+
+/-- `matchLevel` wherever the target's type and the statement's run in parallel, within a budget of nodes
+and with DAG memoization + early exit once every universe parameter of the target is found. -/
+private partial def matchLevels (targetCount : Nat) (p e : Expr) :
+    StateM (NameMap Level × Nat × Std.HashSet (USize × USize)) Unit := do
+  let (found, budget, visited) ← get
+  if budget == 0 || found.size ≥ targetCount then return
+  let key := exprPairAddr p e
+  let (seen, visited) := visited.containsThenInsert key
+  if seen then return
+  set (found, budget - 1, visited)
   match p, e with
-  | .sort u, .sort v => modify fun (found, n) => (matchLevel u v found, n)
-  | .const _ us, .const _ vs => modify fun (found, n) => ((us.zip vs).foldl (fun f (u, v) => matchLevel u v f) found, n)
-  | .app f a, .app g b => matchLevels f g; matchLevels a b
-  | .forallE _ d b _, .forallE _ d' b' _ | .lam _ d b _, .lam _ d' b' _ => matchLevels d d'; matchLevels b b'
-  | .letE _ t v b _, .letE _ t' v' b' _ => matchLevels t t'; matchLevels v v'; matchLevels b b'
-  | .mdata _ p, e | p, .mdata _ e => matchLevels p e
-  | .proj _ _ p, .proj _ _ e => matchLevels p e
+  | .sort u, .sort v => modify fun (found, n, v') => (matchLevel u v found, n, v')
+  | .const _ us, .const _ vs =>
+    modify fun (found, n, v') => ((us.zip vs).foldl (fun f (u, v) => matchLevel u v f) found, n, v')
+  | .app f a, .app g b => matchLevels targetCount f g; matchLevels targetCount a b
+  | .forallE _ d b _, .forallE _ d' b' _ | .lam _ d b _, .lam _ d' b' _ =>
+    matchLevels targetCount d d'; matchLevels targetCount b b'
+  | .letE _ t v b _, .letE _ t' v' b' _ =>
+    matchLevels targetCount t t'; matchLevels targetCount v v'; matchLevels targetCount b b'
+  | .mdata _ p, e | p, .mdata _ e => matchLevels targetCount p e
+  | .proj _ _ p, .proj _ _ e => matchLevels targetCount p e
   | _, _ => pure ()
 
 /-- Universe arguments for the target under which its type may be the statement's, read off the two types. A
 candidate may name its universes in another order than the statement does, or keep apart universes the statement
 identifies. `none` when a parameter of the target stands nowhere the statement has a level. -/
 private def universesFor (actual : TheoremVal) (expected : AxiomVal) : Option (List Level) :=
-  let found := ((matchLevels actual.type expected.type).run ({}, 100000)).2.1
-  actual.levelParams.mapM found.find?
+  let targetCount := actual.levelParams.length
+  if targetCount == 0 then some []
+  else
+    let found := ((matchLevels targetCount actual.type expected.type).run ({}, 100000, {})).2.1
+    actual.levelParams.mapM found.find?
 
 /-- Kernel-check that `target`, at the universes `levels`, has the statement's type. `env` is reconstructed by
 `replay`: the target's body has passed the kernel, and only its type is compared here. -/
@@ -851,49 +1355,23 @@ private def bindTo (env : Environment) (target : Name) (actual : TheoremVal) (ex
 private def bindStatement (env : Environment) (target : Name) (expected : Statement) :
     Except String (Environment × Name) := do
   let some (.thmInfo actual) := env.toKernelEnv.find? target | throw "target is not a theorem"
-  match bindTo env target actual expected.mentioned, expected.inContext? with
-  | .error e, some inContext => (bindTo env target actual inContext).mapError fun _ => e
-  | result, _ => result
+  match expected.inContext? with
+  | some inContext =>
+    if actual.levelParams.length != expected.mentioned.levelParams.length &&
+       actual.levelParams.length == inContext.levelParams.length then
+      match bindTo env target actual inContext with
+      | .ok r => .ok r
+      | .error _ => bindTo env target actual expected.mentioned
+    else
+      match bindTo env target actual expected.mentioned with
+      | .error e => (bindTo env target actual inContext).mapError fun _ => e
+      | ok => ok
+  | none => bindTo env target actual expected.mentioned
 
-private instance : MonadEnv (StateM Environment) where
-  getEnv := get
-  modifyEnv := modify
-
-/-- The constants `collectAxioms` walks from `ci`: its type, its value and, for an inductive type,
-its constructors. -/
-private def constantDeps (ci : ConstantInfo) : Array Name :=
-  match ci with
-  | .quotInfo _ => #[]
-  | .inductInfo v => usedConstants v.type ++ v.ctors
-  | .defnInfo v => usedConstants v.type ++ usedConstants v.value
-  | .thmInfo v => usedConstants v.type ++ usedConstants v.value
-  | .opaqueInfo v => usedConstants v.type ++ usedConstants v.value
-  | .axiomInfo v => usedConstants v.type
-  | .ctorInfo v => usedConstants v.type
-  | .recInfo v => usedConstants v.type
-
-/-- The axioms `names` transitively use in `env`, sorted. Imported constants go through
-`collectAxioms`, which has their axioms precomputed per module; constants the header or the
-candidate added are walked here with the native collector, once each across all of `names`. -/
-private def axiomClosure (env : Environment) (names : Array Name) : Array Name := Id.run do
-  let mut axioms : NameSet := {}
-  let mut visited : Std.HashSet Name := {}
-  let mut stack := names.toList
-  while true do
-    match stack with
-    | [] => break
-    | n :: rest =>
-      stack := rest
-      let (seen, nextVisited) := visited.containsThenInsert n
-      visited := nextVisited
-      if seen then continue
-      if (env.getModuleIdxFor? n).isSome then
-        for a in Id.run ((collectAxioms n : StateM Environment (Array Name)).run' env) do
-          axioms := axioms.insert a
-      else if let some ci := env.toKernelEnv.find? n then
-        if ci matches .axiomInfo _ then axioms := axioms.insert n
-        for d in constantDeps ci do stack := d :: stack
-  return axioms.toArray.qsort Name.lt
+/-- The axioms `names` transitively use in `env`, sorted. Pure wrapper over
+`Lean.Turbo.Engine.axiomClosurePure`; IO callers use `axiomClosureIO` for per-worker caching. -/
+private def axiomClosure (env : Environment) (names : Array Name) : Array Name :=
+  Lean.Turbo.Engine.axiomClosurePure env names
 
 /-- The action is a thunk: an `IO` argument is built before `timed` runs, so the pure prefix of
 its `do` block (e.g. an axiom closure) would be computed outside the timer and show up as setup. -/
@@ -904,11 +1382,14 @@ private def timed (counter : Option (IO.Ref Nat)) (action : Unit → IO α) : IO
     let elapsed := (← IO.monoMsNow) - start
     counter.modify (· + elapsed)
 
+@[extern "lean_turbo_request_memos_release"]
+private opaque releaseRequestMemos : BaseIO Bool
+
 /-- A check stopped by a cancellation signal or a wall-clock deadline (`Lean.Turbo.interrupted`)
 reports that, whatever error the interruption surfaced as; the worker resets the flags before its
 next request. -/
 private def markInterrupted (r : Result) : IO Result := do
-  discard Meta.releaseDefEqFailures
+  discard releaseRequestMemos
   let errors := r.errors.filter (· != interruptedText)
   -- A check looks at the clock at every sixty-fourth interruption point, so one with few of them left runs
   -- past its deadline unseen. Read here, the deadline stops it all the same.
@@ -920,7 +1401,8 @@ private def markInterrupted (r : Result) : IO Result := do
   | _ => return r
 
 private def validate (base env : Environment) (expected : Statement) (target : Name) (rl : Bool)
-    (declsMs : Option (IO.Ref Nat) := none) (axiomsMs : Option (IO.Ref Nat) := none) : IO Result := do
+    (declsMs : Option (IO.Ref Nat) := none) (axiomsMs : Option (IO.Ref Nat) := none)
+    (extraAxioms : Array Name := #[]) : IO Result := do
   let (checked, bound, names) ← timed declsMs fun _ => do
     let names := addedNames base env
     unless names.contains target do throw <| IO.userError "target is not among the declarations added"
@@ -929,7 +1411,14 @@ private def validate (base env : Environment) (expected : Statement) (target : N
     let (checked, bound) ← IO.ofExcept <| bindStatement checked target expected
     pure (checked, bound, names)
   timed axiomsMs fun _ => do
-    let axioms := axiomClosure checked (names.push bound)
+    let candAxioms ← Lean.Turbo.Engine.axiomClosureIO checked (names.push bound)
+    let axioms :=
+      if extraAxioms.isEmpty then candAxioms
+      else Id.run do
+        let mut merged : NameSet := {}
+        for a in extraAxioms do merged := merged.insert a
+        for a in candAxioms do merged := merged.insert a
+        return merged.toArray.qsort Name.lt
     let bad := if rl then axioms.filter (fun n => ![``propext, ``Classical.choice, ``Quot.sound].contains n) else #[]
     return {
       ok := bad.isEmpty
@@ -962,11 +1451,11 @@ def prepare (base : Command.State) (target statement : String) (header := "") (r
         throw <| IO.userError "target and statement must be nonempty"
       if run.state.env.contains target.toName then
         throw <| IO.userError "target already exists in the trusted context; the candidate must add it"
-      let expected ← expectedType run.state statement rl
+      let expected ← expectedType run.state statement rl run.varsValidated?
       let names := addedNames base.env expected.env
       let checked ← replayAll base.env expected.env names rl
       discard <| IO.ofExcept <| kernelAdd checked (.axiomDecl expected.mentioned)
-      let axioms := axiomClosure checked (names ++ expected.usedConstants)
+      let axioms ← Lean.Turbo.Engine.axiomClosureIO checked (names ++ expected.usedConstants)
       let bad := if rl then axioms.filter (fun n => ![``propext, ``Classical.choice, ``Quot.sound].contains n) else #[]
       let result := { result with
         ok := bad.isEmpty, decls := expected.reported names,
@@ -1019,8 +1508,15 @@ private def elaborateProof (prepared : PreparedTheorem) (stx : Syntax) :
         throwError "proof contains unresolved metavariables or free variables"
       return value
 
-private def validateProof (prepared : PreparedTheorem) (env : Environment) (value : Expr) :
-    Except String (Result × Environment × Array Name) := do
+private def validateProofResult (prepared : PreparedTheorem) (names : Array Name)
+    (checked : Environment) (axioms : Array Name) : Result × Environment × Array Name :=
+  let bad := if prepared.rl then axioms.filter (fun n => ![``propext, ``Classical.choice, ``Quot.sound].contains n) else #[]
+  ({ ok := bad.isEmpty, decls := (names.filter (!ParallelBlocks.isAux ·)).map toString,
+     axioms := axioms.map toString, badAxioms := bad.map toString,
+     errors := if bad.isEmpty then #[] else #["proof depends on untrusted axioms"] }, checked, names)
+
+private def validateProofChecked (prepared : PreparedTheorem) (env : Environment) (value : Expr) :
+    Except String (Environment × Array Name) := do
   if env.contains prepared.target then throw "proof elaboration must not register the target"
   let names := addedNames prepared.checked env
   let checked ← replay prepared.checked env names prepared.rl
@@ -1028,13 +1524,20 @@ private def validateProof (prepared : PreparedTheorem) (env : Environment) (valu
   let checked ← kernelAdd checked (.thmDecl {
     name := prepared.target, levelParams := prepared.expected.mentioned.levelParams,
     type := prepared.expected.mentioned.type, value })
-  let names := names.push prepared.target
-  let axioms := axiomClosure checked names
-  let bad := if prepared.rl then axioms.filter (fun n => ![``propext, ``Classical.choice, ``Quot.sound].contains n) else #[]
-  return ({
-    ok := bad.isEmpty, decls := (names.filter (!ParallelBlocks.isAux ·)).map toString,
-    axioms := axioms.map toString, badAxioms := bad.map toString,
-    errors := if bad.isEmpty then #[] else #["proof depends on untrusted axioms"] }, checked, names)
+  return (checked, names.push prepared.target)
+
+private def validateProof (prepared : PreparedTheorem) (env : Environment) (value : Expr) :
+    Except String (Result × Environment × Array Name) := do
+  let (checked, names) ← validateProofChecked prepared env value
+  return validateProofResult prepared names checked (Lean.Turbo.Engine.axiomClosurePure checked names)
+
+private def validateProofIO (prepared : PreparedTheorem) (env : Environment) (value : Expr) :
+    IO (Except String (Result × Environment × Array Name)) := do
+  match validateProofChecked prepared env value with
+  | .error e => return .error e
+  | .ok (checked, names) =>
+    let axioms ← Lean.Turbo.Engine.axiomClosureIO checked names
+    return .ok (validateProofResult prepared names checked axioms)
 
 /-- Check a proof term or tactic block against the statement closed over the variables it mentions.
 Independently replay every auxiliary, then kernel-check the target once. The acceptance
@@ -1047,8 +1550,9 @@ private def checkProofOfMentioned (prepared : PreparedTheorem) (proof : String)
     if prepared.rl then
       if let some r := Policy.checkTactics stx then
         return { errors := #[r.message], policy := r.rule.name, elapsedMs := (← IO.monoMsNow) - start }
-    if let some error := syntaxError? stx prepared.rl then throw <| IO.userError error
-    let ctx := Parser.mkInputContext proof "<proof>"
+    if let some error := syntaxError? stx prepared.rl (policyChecked := prepared.rl) then
+      throw <| IO.userError error
+    let ctx := mkFastInputContext proof "<proof>"
     let context : Command.Context := {
       fileName := ctx.fileName, fileMap := ctx.fileMap, snap? := none, cancelTk? := none }
     match ← ((elaborateProof prepared stx).run context |>.run prepared.state).toIO' with
@@ -1056,7 +1560,7 @@ private def checkProofOfMentioned (prepared : PreparedTheorem) (proof : String)
     | .ok (value, state) =>
       let result ← diagnostics { state, messages := completedMessages state }
       if !result.errors.isEmpty then pure result else
-        match validateProof prepared state.env value with
+        match ← validateProofIO prepared state.env value with
         | .error error => pure { result with errors := #[error] }
         | .ok (checked, env, names) => do
           let header := prepared.headerResult
@@ -1088,22 +1592,23 @@ def checkProof (prepared : PreparedTheorem) (proof : String)
   return if inContext.errors.isEmpty || wantsInstance mentioned then inContext else mentioned
 
 /-- The trusted part of a one-shot request after elaboration: the header's command state and
-diagnostics, and the elaborated expected statement. -/
+diagnostics, the elaborated expected statement, and lazily kernel-replayed header state. -/
 private structure TrustedContext where
   header : Run
   headerResult : Result
   expected : Statement
   snaps : CandidateSnaps
+  checkedHeader : IO.Ref (Option (Except String (Environment × Array Name × Array Name)))
 
 private abbrev TrustedKey := USize × String × String × Bool
 
 /-- Per-process cache of trusted contexts, keyed by the identity of the warm environment, the
 header text, the statement text and the policy. Batch clients send many candidates for one theorem
 through the one-shot protocol, which otherwise re-elaborates the same header and statement for each
-candidate. Entries are evicted in insertion order. -/
+candidate. Entries are evicted in O(1) insertion order. -/
 private structure TrustedCache where
   entries : Std.HashMap TrustedKey TrustedContext := {}
-  order : Array TrustedKey := #[]
+  order : FifoQueue TrustedKey := {}
 
 private instance : Inhabited TrustedCache := ⟨{}⟩
 
@@ -1136,9 +1641,14 @@ private unsafe def trustedKeyUnsafe (base : Command.State) (header statement : S
 private opaque trustedKey (base : Command.State) (header statement : String) (rl : Bool) : TrustedKey
 
 private def TrustedCache.insert (c : TrustedCache) (key : TrustedKey) (ctx : TrustedContext) : TrustedCache :=
-  let c := if c.order.size < trustedCacheCapacity then c else
-    { entries := c.entries.erase c.order[0]!, order := c.order.eraseIdx! 0 }
-  { entries := c.entries.insert key ctx, order := c.order.push key }
+  if c.entries.contains key then
+    { c with entries := c.entries.insert key ctx }
+  else
+    let (order, evicted?) := c.order.pushEvict key trustedCacheCapacity
+    let entries := match evicted? with
+      | some old => c.entries.erase old
+      | none => c.entries
+    { entries := entries.insert key ctx, order }
 
 private def cacheTrusted (key : TrustedKey) (ctx : TrustedContext) : IO Unit :=
   trustedCacheRef.modify (·.insert key ctx)
@@ -1161,8 +1671,8 @@ def prepareTrusted (base : Command.State) (req : Request) (rl : Bool) : IO Unit 
     let (header, headerResult) ← runTrustedHeader base headerText rl
     unless headerResult.errors.isEmpty do return
     let header ← shareInstances base header
-    let expected ← expectedType header.state req.statement rl
-    cacheTrusted key { header, headerResult, expected, snaps := ← IO.mkRef {} }
+    let expected ← expectedType header.state req.statement rl header.varsValidated?
+    cacheTrusted key { header, headerResult, expected, snaps := ← IO.mkRef {}, checkedHeader := ← IO.mkRef none }
   catch _ => pure ()
 
 @[extern "lean_kernel_set_shared_reduction_env"]
@@ -1188,8 +1698,9 @@ def prepareTrustedMany (base : Command.State) (reqs : Array Request) (rl : Bool)
       let (header, headerResult) ← runTrustedHeader base headerText rl
       if headerResult.errors.isEmpty then
         let header ← shareInstances base header
-        let expected ← expectedType header.state req.statement rl
-        prepared := prepared.push (key, { header, headerResult, expected, snaps := ← IO.mkRef {} })
+        let expected ← expectedType header.state req.statement rl header.varsValidated?
+        prepared := prepared.push (key, {
+          header, headerResult, expected, snaps := ← IO.mkRef {}, checkedHeader := ← IO.mkRef none })
     catch _ => pure ()
   if prepared.isEmpty then return
   if (← trustedBatchRef.get).isSome then
@@ -1205,12 +1716,12 @@ def prepareTrustedMany (base : Command.State) (reqs : Array Request) (rl : Bool)
 but the word is a common hypothesis name (11 of the 10,000 benchmark proofs, no `hint` tactic among them), and in
 the pool one false positive charges every candidate a 10 s build; a `hint` proof builds the index lazily instead. -/
 def searchIndexesUsed (cmd : String) (step := false) : Bool × Bool :=
-  let has := fun (t : String) => (cmd.splitOn t).length > 1
+  let s := cmd.toSlice
   -- A tactic server pays for an index once, and loses every state it holds to a search that builds one
   -- past a step's budget: for a step the tactics that search under another name count too.
-  if step && ["hint", "observe"].any has then (true, has "rw?")
-  else if !cmd.any (· == '?') then (false, false) else
-  (["exact?", "apply?", "try?"].any has, has "rw?")
+  if step && (s.contains "hint" || s.contains "observe") then (true, s.contains "rw?")
+  else if !s.contains "?" then (false, false) else
+  (s.contains "exact?" || s.contains "apply?" || s.contains "try?", s.contains "rw?")
 
 /-- The two import trees, built by one lookup in each (`libSearchFindDecls`, `rwFindDecls`): the lookup of `True`
 makes the tree process every imported declaration, which is the whole cost of a first `exact?` or `rw?`, and tries no
@@ -1246,9 +1757,12 @@ private def outsideTheRequest (build : IO α) : IO α := do
     if deadline != 0 then Turbo.setDeadline (if later < deadline then deadline else later)
 
 def ensureSearchIndexes (env : Environment) (cmd : String) (step := false) : IO Unit := do
-  let (exact, rw) := searchIndexesUsed cmd step
-  let exact := exact && (← Meta.LibrarySearch.getImportCaches).1.isNone
-  let rw := rw && (← Meta.Rewrites.getImportCache).isNone
+  let needExact := (← Meta.LibrarySearch.getImportCaches).1.isNone
+  let needRw := (← Meta.Rewrites.getImportCache).isNone
+  unless needExact || needRw do return
+  let (wantExact, wantRw) := searchIndexesUsed cmd step
+  let exact := wantExact && needExact
+  let rw := wantRw && needRw
   if exact || rw then
     let t0 ← IO.monoMsNow
     try
@@ -1256,9 +1770,28 @@ def ensureSearchIndexes (env : Environment) (cmd : String) (step := false) : IO 
       IO.eprintln s!"[leaner] built the library-search indexes for this request (exact?: {exact}, rw?: {rw}) in {(← IO.monoMsNow) - t0} ms"
     catch e => IO.eprintln s!"[leaner] WARNING: could not build the library-search indexes ({e}); the search builds them"
 
+/-- Lazily kernel-replay header + statement auxiliary declarations onto `base` once per
+`TrustedContext`, caching both success (with its header axioms) and kernel refusal. -/
+private def getCheckedHeader (base : Environment) (expected : Statement) (rl : Bool)
+    (ref : IO.Ref (Option (Except String (Environment × Array Name × Array Name)))) :
+    IO (Except String (Environment × Array Name × Array Name)) := do
+  if let some res ← ref.get then return res
+  let res ← try
+      let hNames := addedNames base expected.env
+      if hNames.isEmpty then
+        pure (.ok (base, #[], #[]))
+      else
+        let hChecked ← replayAll base expected.env hNames rl
+        let hAxioms ← Lean.Turbo.Engine.axiomClosureIO hChecked hNames
+        pure (.ok (hChecked, hNames, hAxioms))
+    catch e => pure (.error e.toString)
+  ref.set (some res)
+  return res
+
 /-- `header` and `statement` must come from the trusted harness; only `cmd` is candidate text. -/
 def check (base : Command.State) (req : Request) (rl : Bool)
-    (onAccepted : Environment → Array Name → IO Unit := fun _ _ => pure ()) : IO Result := do
+    (onAccepted : Environment → Array Name → IO Unit := fun _ _ => pure ())
+    (useSnaps : Bool := true) (cacheTrusted : Bool := true) : IO Result := do
   let start ← IO.monoMsNow
   ensureSearchIndexes base.env req.cmd
   let elabMs ← IO.mkRef 0
@@ -1276,21 +1809,38 @@ def check (base : Command.State) (req : Request) (rl : Bool)
     if !headerResult.errors.isEmpty then pure headerResult else do
       if header.state.env.contains req.target.toName then
         throw <| IO.userError "target already exists in the trusted context; the candidate must add it"
-      let (header, expected, snaps) ← match cached with
-        | some ctx => pure (ctx.header, ctx.expected, ctx.snaps)
+      let (header, expected, snaps?, checkedHeaderRef?) ← match cached with
+        | some ctx => pure (ctx.header, ctx.expected, if useSnaps then some ctx.snaps else none, some ctx.checkedHeader)
         | none => outsideTheRequest do
           let header ← shareInstances base header
-          let expected ← expectedType header.state req.statement rl
-          let snaps ← IO.mkRef {}
-          cacheTrusted key { header, headerResult, expected, snaps }
-          pure (header, expected, snaps)
+          let expected ← expectedType header.state req.statement rl header.varsValidated?
+          if cacheTrusted then
+            let snaps ← IO.mkRef {}
+            let checkedHeader ← IO.mkRef none
+            Lean.Turbo.cacheTrusted key { header, headerResult, expected, snaps, checkedHeader }
+            pure (header, expected, if useSnaps then some snaps else none, some checkedHeader)
+          else
+            let snaps? ← if useSnaps then some <$> IO.mkRef {} else pure none
+            pure (header, expected, snaps?, none)
       let (run, result) ← timed (some elabMs) fun _ => do
-        let run ← runText (expected.after header.state) req.cmd false rl (snaps? := some snaps)
+        let run ← runText (expected.after header.state) req.cmd false rl (snaps? := snaps?)
         -- Elaboration is over: a block helper leaves here, before the validation it has no part in.
         ParallelBlocks.requestDone
         pure (run, ← diagnostics run)
       if !result.errors.isEmpty then pure result else do
-        let checked ← validate base.env run.state.env expected req.target.toName rl (some declsMs) (some axiomsMs)
+        let checked ← match checkedHeaderRef? with
+          | some hRef =>
+            unless run.state.env.contains req.target.toName do
+              throw <| IO.userError "target is not among the declarations added"
+            let (hChecked, hNames, hAxioms) ← timed (some declsMs) fun _ => do
+              IO.ofExcept (← getCheckedHeader base.env expected rl hRef)
+            if hNames.isEmpty then
+              validate hChecked run.state.env expected req.target.toName rl (some declsMs) (some axiomsMs)
+            else
+              let cand ← validate hChecked run.state.env expected req.target.toName rl (some declsMs) (some axiomsMs) hAxioms
+              pure { cand with decls := expected.reported hNames ++ cand.decls }
+          | none =>
+            validate base.env run.state.env expected req.target.toName rl (some declsMs) (some axiomsMs)
         if checked.ok then
           timed (some axiomsMs) fun _ => onAccepted run.state.env (addedNames base.env run.state.env)
         pure { checked with warnings := result.warnings ++ headerResult.warnings }
@@ -1331,12 +1881,12 @@ def checkFile (base : Command.State) (src : String) (rl : Bool) : IO Result := d
     if !result.errors.isEmpty then pure result else
     let names := addedNames base.env run.state.env
     let mut allAxioms : NameSet := {}
-    for a in axiomClosure run.state.env names do
+    for a in ← Lean.Turbo.Engine.axiomClosureIO run.state.env names do
       allAxioms := allAxioms.insert a
     for (beforeEnv, exEnv) in run.exampleEnvs do
       let exNames := addedNames beforeEnv exEnv
       if !exNames.isEmpty then
-        for a in axiomClosure exEnv exNames do
+        for a in ← Lean.Turbo.Engine.axiomClosureIO exEnv exNames do
           allAxioms := allAxioms.insert a
     let axioms := allAxioms.toArray.qsort Name.lt
     let usedSorry := result.usedSorry || allAxioms.contains ``sorryAx

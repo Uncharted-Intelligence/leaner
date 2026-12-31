@@ -641,10 +641,31 @@ extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_write(b_obj_arg h, b_obj_arg 
 
 #endif
 
-/* Handle.getLine : (@& Handle) → IO Unit */
+/* Handle.getLine : (@& Handle) → IO String */
 extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_get_line(b_obj_arg h) {
     FILE * fp = io_get_handle(h);
-
+#ifndef LEAN_WINDOWS
+    char * line = nullptr;
+    size_t cap = 0;
+    errno = 0;
+    ssize_t n = ::getline(&line, &cap, fp);
+    if (n >= 0) {
+        // Construct from exact byte count `n` (not `strlen`) to preserve embedded NUL bytes.
+        obj_res s = lean_mk_string_from_bytes(line, static_cast<size_t>(n));
+        std::free(line);
+        if (std::feof(fp)) {
+            clearerr(fp);
+        }
+        return io_result_mk_ok(s);
+    }
+    int err = errno;
+    std::free(line);
+    if (std::ferror(fp) || err == ENOMEM) {
+        return io_result_mk_error(decode_io_error(err ? err : EIO, nullptr));
+    }
+    clearerr(fp);
+    return io_result_mk_ok(lean_mk_string_unchecked("", 0, 0));
+#else
     std::string result;
     int c; // Note: int, not char, required to handle EOF
     LEAN_IO_LOCK_FILE(fp);
@@ -665,6 +686,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_prim_handle_get_line(b_obj_arg h) {
         obj_res ret = io_result_mk_ok(mk_string(result));
         return ret;
     }
+#endif
 }
 
 /* Handle.putStr : (@& Handle) → (@& String) → IO Unit */
@@ -1454,7 +1476,9 @@ static inline atomic<object*> * mt_ref_val_addr(object * o) {
   object as we do for multi-threaded `ST.Ref`s. It makes sense since
   the global `ST.Ref` may be used to communicate data between threads.
 */
-static inline bool ref_maybe_mt(b_obj_arg ref) { return lean_is_mt(ref) || lean_is_persistent(ref); }
+static inline bool ref_maybe_mt(b_obj_arg ref) {
+    return lean_g_st_tls == nullptr && (lean_is_mt(ref) || lean_is_persistent(ref));
+}
 
 extern "C" LEAN_EXPORT obj_res lean_st_ref_get(b_obj_arg ref) {
     if (ref_maybe_mt(ref)) {

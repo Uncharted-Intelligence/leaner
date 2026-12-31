@@ -33,6 +33,22 @@ class visited_set {
     static size_t hash_key(lean_object * k, unsigned offset) {
         return hash((size_t)k >> 3, offset);
     }
+    static void * table_calloc(size_t n, size_t sz) {
+#ifdef LEAN_MIMALLOC
+        void * p = mi_calloc(n, sz);
+#else
+        void * p = calloc(n, sz);
+#endif
+        if (LEAN_UNLIKELY(!p)) lean_internal_panic_out_of_memory();
+        return p;
+    }
+    static void table_free(void * p) {
+#ifdef LEAN_MIMALLOC
+        mi_free(p);
+#else
+        free(p);
+#endif
+    }
     void init() {
         memset(m_inline, 0, sizeof(m_inline));
         m_table    = m_inline;
@@ -42,7 +58,7 @@ class visited_set {
         entry * old_table = m_table;
         unsigned old_capacity = m_capacity;
         m_capacity *= 2;
-        m_table = static_cast<entry *>(calloc(m_capacity, sizeof(entry)));
+        m_table = static_cast<entry *>(table_calloc(m_capacity, sizeof(entry)));
         unsigned mask = m_capacity - 1;
         for (unsigned i = 0; i < old_capacity; i++) {
             if (old_table[i].m_key == nullptr) continue;
@@ -50,14 +66,14 @@ class visited_set {
             while (m_table[j].m_key != nullptr) j = (j + 1) & mask;
             m_table[j] = old_table[i];
         }
-        if (old_table != m_inline) free(old_table);
+        if (old_table != m_inline) table_free(old_table);
     }
 public:
     visited_set() {}
     visited_set(visited_set const &) = delete;
     visited_set & operator=(visited_set const &) = delete;
     ~visited_set() {
-        if (m_table != nullptr && m_table != m_inline) free(m_table);
+        if (m_table != nullptr && m_table != m_inline) table_free(m_table);
     }
     /** Insert the pair, returning true if it was already present. */
     bool insert(lean_object * k, unsigned offset) {
@@ -157,9 +173,14 @@ public:
     void operator()(expr const & e) { apply(e); }
 };
 
-template<typename F> class for_each_offset_fn {
+struct never_skip_offset_visit {
+    bool operator()(expr const &, unsigned) const { return false; }
+};
+
+template<typename F, typename Skip = never_skip_offset_visit> class for_each_offset_fn {
     visited_set m_cache;
     F const &   m_f;
+    Skip        m_skip;
 
     bool visited(expr const & e, unsigned offset) {
         if (is_likely_unshared(e)) return false;
@@ -167,6 +188,7 @@ template<typename F> class for_each_offset_fn {
     }
 
     void apply(expr const & e, unsigned offset) {
+        if (m_skip(e, offset)) return;
         switch (e.kind()) {
         case expr_kind::Const: case expr_kind::BVar: case expr_kind::Sort:
         case expr_kind::Lit:   case expr_kind::MVar: case expr_kind::FVar:
@@ -210,13 +232,17 @@ template<typename F> class for_each_offset_fn {
     }
 
 public:
-    for_each_offset_fn(F const & f):m_f(f) {}
+    for_each_offset_fn(F const & f, Skip skip = {}):m_f(f), m_skip(skip) {}
     void operator()(expr const & e) { apply(e, 0); }
 };
 
 /** Prune subtrees before consulting the visited set. */
 template<typename F, typename Skip> void for_each_pruned(expr const & e, F const & f, Skip skip) {
-    for_each_fn<true, F, Skip>(f, skip)(e);
+    if constexpr (std::is_invocable_v<F const &, expr const &, unsigned>) {
+        for_each_offset_fn<F, Skip>(f, skip)(e);
+    } else {
+        for_each_fn<true, F, Skip>(f, skip)(e);
+    }
 }
 
 /**

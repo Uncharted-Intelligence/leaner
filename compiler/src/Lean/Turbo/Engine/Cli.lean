@@ -216,7 +216,7 @@ def runRegular (args : List String) : IO UInt32 := do
     | .ok c => pure c
 
   let t0 ← IO.monoMsNow
-  let { env, messages, .. } ← warmEnv cfg.imports (leakEnv := false)
+  let { env, messages, .. } ← warmEnv cfg.imports (leakEnv := true)
   -- Bake the budget into the warm scope, so every fragment inherits it without
   -- rebuilding options per check.
   let baseOpts : Options := ({} : Options).set `maxHeartbeats cfg.heartbeats
@@ -224,7 +224,7 @@ def runRegular (args : List String) : IO UInt32 := do
   let baseOpts : Options := baseOpts.set `relaxedAutoImplicit cfg.autoImplicit
   -- `checkAgainst` replays every added declaration through the kernel (see `Engine.Main`).
   let baseOpts : Options := baseOpts.set `debug.skipKernelTC true
-  let warm0 := Command.mkState env messages baseOpts
+  let warm0 := { Command.mkState env messages baseOpts with infoState.enabled := false }
   let warm := { warm0 with scopes := warm0.scopes.map (fun sc => { sc with opts := baseOpts }) }
   let t1 ← IO.monoMsNow
   IO.eprintln s!"[lean-regular-turbo] imported '{cfg.imports}' in {t1 - t0} ms ({env.header.moduleNames.size} modules)"
@@ -314,7 +314,7 @@ def runElaborated (args : List String) : IO UInt32 := do
                     |> String.intercalate "\n") ++ "\n"
   let inputCtx := Parser.mkInputContext headerSrc "<header>"
   let (hdr, _, messages) ← Parser.parseHeader inputCtx
-  let (env, messages) ← Elab.processHeader hdr {} messages inputCtx
+  let (env, messages) ← Elab.processHeader hdr {} messages inputCtx (leakEnv := true)
   if messages.hasErrors then
     for m in messages.toList do IO.eprintln (← m.data.toString)
     throw (IO.userError "failed to import requested modules")
@@ -392,7 +392,7 @@ def runGraph (args : List String) : IO UInt32 := do
                     |> String.intercalate "\n") ++ "\n"
   let inputCtx := Parser.mkInputContext headerSrc "<header>"
   let (hdr, _, messages) ← Parser.parseHeader inputCtx
-  let (env, messages) ← Elab.processHeader hdr {} messages inputCtx
+  let (env, messages) ← Elab.processHeader hdr {} messages inputCtx (leakEnv := true)
   if messages.hasErrors then
     for m in messages.toList do IO.eprintln (← m.data.toString)
     throw (IO.userError "failed to import requested modules")

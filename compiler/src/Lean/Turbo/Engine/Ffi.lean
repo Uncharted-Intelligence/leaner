@@ -103,6 +103,19 @@ for the previous one may arrive late. -/
 /-- Send a worker the cancellation signal. -/
 @[extern "lean_turbo_signal_cancel"] opaque signalCancel : UInt32 → IO Unit
 
+/-- Start the single-threaded tactic server's pure-C watchdog thread (`graceMs` ms after soft
+deadline, exits with status 124). Touches no Lean objects and sets `g_turbo_armed = 1`. -/
+@[extern "lean_turbo_tactic_watchdog_start"]
+opaque tacticWatchdogStart (graceMs : UInt64) : IO Unit
+
+/-- Arm the single-threaded tactic C watchdog for `softMs` ms (`0` disarms). -/
+@[extern "lean_turbo_tactic_watchdog_arm"]
+opaque tacticWatchdogArm (softMs : UInt64) : IO Unit
+
+/-- Disarm the single-threaded tactic C watchdog and clear the deadline. -/
+@[extern "lean_turbo_tactic_watchdog_disarm"]
+opaque tacticWatchdogDisarm : IO Unit
+
 /-- The budget a request gives under `key`: a natural number, also when written with a zero fraction, as
 `1500.0`. An absent field or `null` gives none. Anything else is an error, not an absent field: read as absent, it
 leaves the request without the limit its caller set. -/

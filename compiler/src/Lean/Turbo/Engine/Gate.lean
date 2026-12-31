@@ -21,6 +21,10 @@ open Lean
 
 namespace Lean.Turbo.Engine
 
+private def isSetOptionKind : Name → Bool
+  | .str _ s => s == "set_option" || s == "setOption" || s.endsWith "set_option" || s.endsWith "setOption"
+  | _ => false
+
 /-- The option name of a `set_option` node, at any of its three levels. The
 command, term and tactic forms all read `"set_option " ident …`, so the name is
 the first identifier child; the kind check keeps `set_option` appearing in,
@@ -28,7 +32,7 @@ say, a string or a `notation` from matching. -/
 private def setOptionName? (stx : Syntax) : Option Name :=
   match stx with
   | .node _ kind args =>
-    if kind.toString.endsWith "set_option" || kind.toString.endsWith "setOption" then
+    if isSetOptionKind kind then
       args.findSome? fun a => match a with
         | .ident _ _ n _ => some n
         | _ => none
@@ -40,9 +44,9 @@ value is the atom after the name, sometimes wrapped in a node of its own. -/
 private def setsToFalse (stx : Syntax) : Bool :=
   match stx with
   | .node _ _ args => args.any fun a => match a with
-    | .atom _ v => v.trimAscii.toString == "false"
+    | .atom _ v => v.trimAscii == "false"
     | .node _ _ inner => inner.any fun b => match b with
-      | .atom _ v => v.trimAscii.toString == "false"
+      | .atom _ v => v.trimAscii == "false"
       | _ => false
     | _ => false
   | _ => false
@@ -80,10 +84,16 @@ private def metaKeywords : List String :=
    "run_elab", "by_elab", "simproc", "dsimproc", "simproc_decl", "dsimproc_decl",
    "initialize", "builtin_initialize", "unsafe", "implemented_by", "extern"]
 
+private def metaKeywordsSet : Std.HashSet String :=
+  Std.HashSet.ofList metaKeywords
+
 /-- Whether `stx` contains any of `metaKeywords` as an atom. -/
 partial def usesMetaprogramming (stx : Syntax) : Bool :=
   match stx with
-  | .atom _ val => metaKeywords.contains val.trimAscii.toString
+  | .atom _ val =>
+    let t := val.trimAscii
+    let len := t.utf8ByteSize
+    len ≥ 4 && len ≤ 18 && metaKeywordsSet.contains t.toString
   | .node _ _ args => args.any usesMetaprogramming
   | _ => false
 

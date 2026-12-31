@@ -4,7 +4,9 @@ Released under Apache 2.0 license as described in the file LICENSE.
 
 Author: Leonardo de Moura
 */
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include "runtime/debug.h"
 #include "runtime/optional.h"
@@ -32,29 +34,31 @@ unsigned get_utf8_size(unsigned char c) {
         return 1; /* invalid */
 }
 
-extern "C" LEAN_EXPORT size_t lean_utf8_strlen(char const * str) {
-    size_t r = 0;
-    while (*str != 0) {
-        unsigned sz = get_utf8_size(*str);
-        r++;
-        str += sz;
-    }
-    return r;
-}
-
-size_t utf8_strlen(char const * str) {
-    return lean_utf8_strlen(str);
-}
-
 extern "C" LEAN_EXPORT size_t lean_utf8_n_strlen(char const * str, size_t sz) {
     size_t r = 0;
     size_t i = 0;
     while (i < sz) {
-        unsigned d = get_utf8_size(str[i]);
+        while (i + 8 <= sz) {
+            uint64_t w;
+            memcpy(&w, str + i, 8);
+            if ((w & 0x8080808080808080ULL) != 0) break;
+            i += 8;
+            r += 8;
+        }
+        if (i >= sz) break;
+        unsigned d = get_utf8_size(static_cast<unsigned char>(str[i]));
         r++;
         i += d;
     }
     return r;
+}
+
+extern "C" LEAN_EXPORT size_t lean_utf8_strlen(char const * str) {
+    return lean_utf8_n_strlen(str, strlen(str));
+}
+
+size_t utf8_strlen(char const * str) {
+    return lean_utf8_strlen(str);
 }
 
 size_t utf8_strlen(char const * str, size_t sz) {
@@ -269,6 +273,14 @@ bool validate_utf8_one(uint8_t const * str, size_t size, size_t & pos) {
 
 bool validate_utf8(uint8_t const * str, size_t size, size_t & pos, size_t & i) {
     while (pos < size) {
+        while (pos + 8 <= size) {
+            uint64_t w;
+            memcpy(&w, str + pos, 8);
+            if ((w & 0x8080808080808080ULL) != 0) break;
+            pos += 8;
+            i += 8;
+        }
+        if (pos >= size) break;
         if (!validate_utf8_one(str, size, pos)) return false;
         i++;
     }

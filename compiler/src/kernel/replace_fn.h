@@ -36,6 +36,22 @@ class replace_cache {
     static size_t hash_key(lean_object * k, unsigned offset) {
         return hash((size_t)k >> 3, offset);
     }
+    static void * table_calloc(size_t n, size_t sz) {
+#ifdef LEAN_MIMALLOC
+        void * p = mi_calloc(n, sz);
+#else
+        void * p = calloc(n, sz);
+#endif
+        if (LEAN_UNLIKELY(!p)) lean_internal_panic_out_of_memory();
+        return p;
+    }
+    static void table_free(void * p) {
+#ifdef LEAN_MIMALLOC
+        mi_free(p);
+#else
+        free(p);
+#endif
+    }
     void init() {
         memset(m_inline, 0, sizeof(m_inline));
         m_table    = m_inline;
@@ -45,7 +61,7 @@ class replace_cache {
         entry * old_table = m_table;
         unsigned old_capacity = m_capacity;
         m_capacity *= 2;
-        m_table = static_cast<entry *>(calloc(m_capacity, sizeof(entry)));
+        m_table = static_cast<entry *>(table_calloc(m_capacity, sizeof(entry)));
         unsigned mask = m_capacity - 1;
         for (unsigned i = 0; i < old_capacity; i++) {
             if (old_table[i].m_key == nullptr) continue;
@@ -53,7 +69,7 @@ class replace_cache {
             while (m_table[j].m_key != nullptr) j = (j + 1) & mask;
             m_table[j] = old_table[i];
         }
-        if (old_table != m_inline) free(old_table);
+        if (old_table != m_inline) table_free(old_table);
     }
 public:
     replace_cache() {}
@@ -63,7 +79,7 @@ public:
         if (m_table == nullptr) return;
         for (unsigned i = 0; i < m_capacity; i++)
             if (m_table[i].m_key != nullptr) lean_dec(m_table[i].m_val);
-        if (m_table != m_inline) free(m_table);
+        if (m_table != m_inline) table_free(m_table);
     }
     /** Return the cached result (borrowed) or `nullptr`. */
     lean_object * find(lean_object * k, unsigned offset) const {

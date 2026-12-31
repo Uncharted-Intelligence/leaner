@@ -38,6 +38,22 @@ class expr_pair_set {
     static size_t hash_pair(lean_object * a, lean_object * b) {
         return hash((size_t)a >> 3, (size_t)b >> 3);
     }
+    static void * table_calloc(size_t n, size_t sz) {
+#ifdef LEAN_MIMALLOC
+        void * p = mi_calloc(n, sz);
+#else
+        void * p = calloc(n, sz);
+#endif
+        if (LEAN_UNLIKELY(!p)) lean_internal_panic_out_of_memory();
+        return p;
+    }
+    static void table_free(void * p) {
+#ifdef LEAN_MIMALLOC
+        mi_free(p);
+#else
+        free(p);
+#endif
+    }
     void init() {
         memset(m_inline, 0, sizeof(m_inline));
         m_table    = m_inline;
@@ -47,7 +63,7 @@ class expr_pair_set {
         entry * old_table = m_table;
         unsigned old_capacity = m_capacity;
         m_capacity *= 2;
-        m_table = static_cast<entry *>(calloc(m_capacity, sizeof(entry)));
+        m_table = static_cast<entry *>(table_calloc(m_capacity, sizeof(entry)));
         unsigned mask = m_capacity - 1;
         for (unsigned i = 0; i < old_capacity; i++) {
             if (old_table[i].m_a == nullptr) continue;
@@ -55,11 +71,11 @@ class expr_pair_set {
             while (m_table[j].m_a != nullptr) j = (j + 1) & mask;
             m_table[j] = old_table[i];
         }
-        if (old_table != m_inline) free(old_table);
+        if (old_table != m_inline) table_free(old_table);
     }
 public:
     ~expr_pair_set() {
-        if (m_table != nullptr && m_table != m_inline) free(m_table);
+        if (m_table != nullptr && m_table != m_inline) table_free(m_table);
     }
     /** Insert the pair, returning true if it was already present. */
     bool insert(lean_object * a, lean_object * b) {
@@ -78,6 +94,7 @@ public:
             i = (i + 1) & mask;
         }
     }
+    bool empty() const { return m_table == nullptr; }
     bool contains(lean_object * a, lean_object * b) const {
         if (m_table == nullptr) return false;
         unsigned mask = m_capacity - 1;
@@ -155,10 +172,14 @@ class expr_eq_fn {
             if (!apply(app_arg(a), app_arg(b))) return false;
             expr const * curr_a = &app_fn(a);
             expr const * curr_b = &app_fn(b);
-            // The argument comparison may already have visited the shared function.
-            if (is_eqp(*curr_a, *curr_b) || m_cache.contains(curr_a->raw(), curr_b->raw()))
-                return true;
             while (true) {
+                if (is_eqp(*curr_a, *curr_b)) return true;
+                if (hash(*curr_a) != hash(*curr_b)) return false;
+                if (!m_cache.empty() &&
+                    get_approx_depth(*curr_a) >= CACHE_MIN_DEPTH &&
+                    is_shared(*curr_a) && is_shared(*curr_b) &&
+                    m_cache.contains(curr_a->raw(), curr_b->raw()))
+                    return true;
                 if (!is_app(*curr_a)) break;
                 if (!is_app(*curr_b)) return false;
                 if (!apply(app_arg(*curr_a), app_arg(*curr_b))) return false;
@@ -191,18 +212,36 @@ public:
     bool operator()(expr const & a, expr const & b) { return apply(a, b, true); }
 };
 
-bool is_equal(expr const & a, expr const & b) {
-    return expr_eq_fn<false>()(a, b);
+template<bool CompareBinderInfo>
+static bool is_equal_dispatch(expr const & a, expr const & b) {
+    // Caller already verified `!is_eqp(a, b)`, `hash(a) == hash(b)`, and `a.kind() == b.kind()`.
+    switch (a.kind()) {
+    case expr_kind::BVar: return bvar_idx(a) == bvar_idx(b);
+    case expr_kind::Lit:  return lit_value(a) == lit_value(b);
+    case expr_kind::MVar: return mvar_name(a) == mvar_name(b);
+    case expr_kind::FVar: return fvar_name(a) == fvar_name(b);
+    case expr_kind::Sort: return sort_level(a) == sort_level(b);
+    case expr_kind::Const:
+        return
+            const_name(a) == const_name(b) &&
+            compare(const_levels(a), const_levels(b), [](level const & l1, level const & l2) { return l1 == l2; });
+    default:
+        return expr_eq_fn<CompareBinderInfo>()(a, b);
+    }
 }
-bool is_bi_equal(expr const & a, expr const & b) {
-    return expr_eq_fn<true>()(a, b);
+
+bool is_equal_core(expr const & a, expr const & b) {
+    return is_equal_dispatch<false>(a, b);
+}
+bool is_bi_equal_core(expr const & a, expr const & b) {
+    return is_equal_dispatch<true>(a, b);
 }
 
 extern "C" LEAN_EXPORT uint8 lean_expr_eqv(b_obj_arg a, b_obj_arg b) {
-    return expr_eq_fn<false>()(TO_REF(expr, a), TO_REF(expr, b));
+    return is_equal(TO_REF(expr, a), TO_REF(expr, b));
 }
 
 extern "C" LEAN_EXPORT uint8 lean_expr_equal(b_obj_arg a, b_obj_arg b) {
-    return expr_eq_fn<true>()(TO_REF(expr, a), TO_REF(expr, b));
+    return is_bi_equal(TO_REF(expr, a), TO_REF(expr, b));
 }
 }

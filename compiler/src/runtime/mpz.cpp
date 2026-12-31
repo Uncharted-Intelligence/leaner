@@ -267,32 +267,30 @@ void div2k(mpz & a, mpz const & b, unsigned k) {
     mpz_tdiv_q_2exp(a.m_val, b.m_val, k);
 }
 
+uint64 mpz::mod64() const {
+    if constexpr (sizeof(mp_limb_t) >= 8) {
+        // `mpz_getlimbn` returns 0 when `m_val == 0` (index out of range).
+        // For negative `x`, `x mod 2^64 = (2^64 - (|x| mod 2^64)) mod 2^64 = -(|x| mod 2^64)`.
+        uint64 w = static_cast<uint64>(mpz_getlimbn(m_val, 0));
+        return is_neg() ? -w : w;
+    } else {
+        uint64 lo = static_cast<uint64>(mpz_getlimbn(m_val, 0));
+        uint64 hi = static_cast<uint64>(mpz_getlimbn(m_val, 1));
+        uint64 w = lo | (hi << 32);
+        return is_neg() ? -w : w;
+    }
+}
+
 uint8 mpz::mod8() const {
-    mpz a;
-    mpz_fdiv_r_2exp(a.m_val, m_val, 8);
-    return static_cast<uint8>(a.get_unsigned_int());
+    return static_cast<uint8>(mod64());
 }
 
 uint16 mpz::mod16() const {
-    mpz a;
-    mpz_fdiv_r_2exp(a.m_val, m_val, 16);
-    return static_cast<uint16>(a.get_unsigned_int());
+    return static_cast<uint16>(mod64());
 }
 
 uint32 mpz::mod32() const {
-    mpz a;
-    mpz_fdiv_r_2exp(a.m_val, m_val, 32);
-    return static_cast<uint32>(a.get_unsigned_int());
-}
-
-uint64 mpz::mod64() const {
-    mpz r;
-    mpz_fdiv_r_2exp(r.m_val, m_val, 64);
-    mpz l;
-    mpz_fdiv_r_2exp(l.m_val, r.m_val, 32);
-    mpz h;
-    mpz_fdiv_q_2exp(h.m_val, r.m_val, 32);
-    return (static_cast<uint64>(h.get_unsigned_int()) << 32) + static_cast<uint64>(l.get_unsigned_int());
+    return static_cast<uint32>(mod64());
 }
 
 int8 mpz::smod8() const {
@@ -316,6 +314,18 @@ void power(mpz & a, mpz const & b, unsigned k) {
 }
 
 void gcd(mpz & g, mpz const & a, mpz const & b) {
+    if constexpr (sizeof(unsigned long) >= sizeof(mp_limb_t)) {
+        if (mpz_size(b.m_val) <= 1) {
+            unsigned long ub = static_cast<unsigned long>(mpz_getlimbn(b.m_val, 0));
+            mpz_gcd_ui(g.m_val, a.m_val, ub);
+            return;
+        }
+        if (mpz_size(a.m_val) <= 1) {
+            unsigned long ua = static_cast<unsigned long>(mpz_getlimbn(a.m_val, 0));
+            mpz_gcd_ui(g.m_val, b.m_val, ua);
+            return;
+        }
+    }
     mpz_gcd(g.m_val, a.m_val, b.m_val);
 }
 

@@ -1,11 +1,45 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # The leaner command: Leaner's lean, beside this script, runs it (`lean --turbo leaner ...`).
-set -euo pipefail
-source=${BASH_SOURCE[0]}
-while [[ -L $source ]]; do
-  dir=$(cd -P "$(dirname "$source")" && pwd)
-  source=$(readlink "$source")
-  [[ $source == /* ]] || source=$dir/$source
-done
-bin=$(cd -P "$(dirname "$source")" && pwd)
-exec "$bin/lean" --turbo leaner "$@"
+set -eu
+source=$0
+if [ -L "$source" ]; then
+  while [ -L "$source" ]; do
+    case $source in
+      */*) dir=${source%/*}; [ -n "$dir" ] || dir=/ ;;
+      *)   dir=. ;;
+    esac
+    dir=$(CDPATH= cd -P -- "$dir" && pwd -P)
+    source=$(readlink "$source")
+    case $source in
+      /*) ;;
+      *)  source="$dir/$source" ;;
+    esac
+  done
+  case $source in
+    */*) bin=${source%/*}; [ -n "$bin" ] || bin=/ ;;
+    *)   bin=. ;;
+  esac
+  bin=$(CDPATH= cd -P -- "$bin" && pwd -P)
+else
+  case $source in
+    */*)
+      bin=${source%/*}
+      [ -n "$bin" ] || bin=/
+      case $bin in
+        /*) ;;
+        *)  bin=$(CDPATH= cd -P -- "$bin" && pwd -P) ;;
+      esac
+      ;;
+    *)
+      bin=$(CDPATH= cd -P -- . && pwd -P)
+      ;;
+  esac
+fi
+if [ "${1-}" = "build" ] && [ -x "$bin/lake" ]; then
+  exec "$bin/lake" "$@"
+fi
+if [ "$#" -gt 0 ]; then
+  exec "$bin/lean" --turbo leaner "$@"
+else
+  exec "$bin/lean" --turbo leaner
+fi

@@ -34,8 +34,10 @@ def fileStamp (path : System.FilePath) : IO String := do
   return s!"{m.byteSize}:{m.modified.sec}.{m.modified.nsec}"
 
 private def optionalStamp (path : System.FilePath) : IO (Option String) := do
-  if ← path.pathExists then return some (← fileStamp path)
-  return none
+  try return some (← fileStamp path)
+  catch
+    | .noFileOrDirectory .. => return none
+    | e => throw e
 
 structure ModuleStamp where
   moduleName : String
@@ -45,16 +47,42 @@ structure ModuleStamp where
   ir : Option String
   deriving FromJson, ToJson, BEq
 
-/-- Resolve through the actual runtime search path, not an absolute build path.
-All current olean partitions and the interpreted code are part of the identity. -/
-def moduleStamp (moduleName : String) : IO ModuleStamp := do
-  let path ← Lean.findOLean moduleName.toName
+private def moduleStampAt (moduleName : String) (path : System.FilePath) : IO ModuleStamp := do
   return {
     moduleName
     olean := ← fileStamp path
     privatePart := ← optionalStamp (System.FilePath.mk (path.toString ++ ".private"))
     serverPart := ← optionalStamp (System.FilePath.mk (path.toString ++ ".server"))
     ir := ← optionalStamp (path.withExtension "ir") }
+
+/-- Resolve a module's `.olean` path using a cached per-package root table matching `Lean.findOLean`. -/
+private def resolveModulePaths (modules : Array String) : IO (Array (String × System.FilePath)) := do
+  let sp ← Lean.searchPathRef.get
+  let mut pkgRoots : Std.HashMap String System.FilePath := {}
+  let mut out : Array (String × System.FilePath) := Array.mkEmpty modules.size
+  for moduleName in modules do
+    let mod := moduleName.toName
+    let pkg := mod.getRoot.toString (escape := false)
+    let root ← match pkgRoots[pkg]? with
+      | some r => pure r
+      | none =>
+        match ← sp.findM? fun p =>
+            (p / pkg).isDir <||> ((p / pkg).addExtension "olean").pathExists with
+        | some r =>
+          pkgRoots := pkgRoots.insert pkg r
+          pure r
+        | none =>
+          throw <| IO.userError s!"unknown module prefix '{pkg}'\n\n\
+            No directory '{pkg}' or file '{pkg}.olean' in the search path entries:\n\
+            {"\n".intercalate <| sp.map (·.toString)}"
+    out := out.push (moduleName, Lean.modToFilePath root mod "olean")
+  return out
+
+/-- Resolve through the actual runtime search path, not an absolute build path.
+All current olean partitions and the interpreted code are part of the identity. -/
+def moduleStamp (moduleName : String) : IO ModuleStamp := do
+  let path ← Lean.findOLean moduleName.toName
+  moduleStampAt moduleName path
 
 structure Manifest where
   format : Nat := 1
@@ -68,8 +96,44 @@ structure Manifest where
 
 def makeManifest (directory : System.FilePath) (modules : Array String) : IO Manifest := do
   unless supported do throw (IO.userError s!"native tactics require Lean 4.35.0 (found {Lean.versionString})")
-  let stamps ← modules.mapM moduleStamp
+  let resolved ← resolveModulePaths modules
+  let stamps ← resolved.mapM fun (name, path) => moduleStampAt name path
   return { libraryStamp := ← fileStamp (directory / libraryName), modules := stamps }
+
+private def validateModules (expected : Array ModuleStamp) : IO Unit := do
+  let resolved ← resolveModulePaths (expected.map (·.moduleName))
+  let n := expected.size
+  if n < 32 then
+    for i in [:n] do
+      if let (some (name, path), some exp) := (resolved[i]?, expected[i]?) then
+        unless (← moduleStampAt name path) == exp do
+          throw (IO.userError s!"bundle module differs from this build: {name}")
+    return
+  let workers := min 8 ((n + 31) / 32)
+  let chunk := (n + workers - 1) / workers
+  let mut tasks : Array (Task (Except IO.Error (Option String))) := Array.mkEmpty workers
+  for w in [:workers] do
+    let lo := w * chunk
+    let hi := min n (lo + chunk)
+    if lo < hi then
+      let task ← IO.asTask (prio := .dedicated) do
+        for i in [lo:hi] do
+          if let (some (name, path), some exp) := (resolved[i]?, expected[i]?) then
+            unless (← moduleStampAt name path) == exp do
+              return some name
+        return none
+      tasks := tasks.push task
+  let mut mismatch? : Option String := none
+  let mut err? : Option IO.Error := none
+  for task in tasks do
+    match ← IO.wait task with
+    | .ok (some name) => if mismatch?.isNone then mismatch? := some name
+    | .ok none => pure ()
+    | .error e => if err?.isNone then err? := some e
+  if let some name := mismatch? then
+    throw (IO.userError s!"bundle module differs from this build: {name}")
+  if let some e := err? then
+    throw e
 
 private def validate (directory : System.FilePath) : IO System.FilePath := do
   unless supported do throw (IO.userError s!"unsupported Lean {Lean.versionString}; native tactics require 4.35.0")
@@ -81,9 +145,7 @@ private def validate (directory : System.FilePath) : IO System.FilePath := do
       manifest.library == libraryName do
     throw (IO.userError "bundle Lean version, commit, platform or format does not match")
   if manifest.modules.isEmpty then throw (IO.userError "bundle manifest has no modules")
-  for expected in manifest.modules do
-    unless (← moduleStamp expected.moduleName) == expected do
-      throw (IO.userError s!"bundle module differs from this build: {expected.moduleName}")
+  validateModules manifest.modules
   let path ← IO.FS.realPath (directory / libraryName)
   unless (← fileStamp path) == manifest.libraryStamp do
     throw (IO.userError "bundle library fingerprint does not match")

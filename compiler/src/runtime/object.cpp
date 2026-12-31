@@ -272,6 +272,25 @@ static inline void lean_dealloc(lean_object * o, size_t sz) {
 #endif
 }
 
+static void deactivate_task(lean_task_object * t);
+static void deactivate_promise(lean_promise_object * t);
+
+#ifdef LEAN_MIMALLOC
+/* With mimalloc, `lean_alloc_object`, `lean_free_object`, and `lean_dec_ref_cold` are fused
+   into `runtime/mimalloc.cpp` so mimalloc's page/free-list fast paths inline directly. These
+   internal hooks handle tags whose teardown needs C++ destructors or `g_task_manager`. */
+extern "C" void lean_del_mpz_body(lean_object * o) {
+    to_mpz(o)->m_value.~mpz();
+}
+
+extern "C" void lean_deactivate_task(lean_task_object * t) {
+    deactivate_task(t);
+}
+
+extern "C" void lean_deactivate_promise(lean_promise_object * p) {
+    deactivate_promise(p);
+}
+#else
 extern "C" LEAN_EXPORT void lean_free_object(lean_object * o) {
     switch (lean_ptr_tag(o)) {
     case LeanArray:       return lean_dealloc(o, lean_array_byte_size(o));
@@ -336,53 +355,46 @@ static inline lean_object * pop_back(lean_object * & todo) {
     return r;
 }
 
-static inline void dec(lean_object * o, lean_object* & todo) {
+static inline void dec_child(lean_object * o, lean_object * & next_o, lean_object * & todo) {
     if (lean_is_scalar(o))
         return;
-    if (LEAN_LIKELY(lean_internal_get_rc(o) > 1)) {
+    int rc = lean_internal_get_rc(o);
+    if (LEAN_LIKELY(rc > 1)) {
         lean_internal_sub_rc(o, 1);
-    } else if (lean_internal_get_rc(o) == 1) {
-        push_back(todo, o);
+    } else if (rc == 1) {
+        if (next_o == nullptr)
+            next_o = o;
+        else
+            push_back(todo, o);
     } else if (lean_is_never_freed(o)) {
         return;
     } else if (std::atomic_fetch_add_explicit(lean_get_rc_mt_addr(o), 1, std::memory_order_acq_rel) == -1) {
-        push_back(todo, o);
+        if (next_o == nullptr)
+            next_o = o;
+        else
+            push_back(todo, o);
     }
 }
 
 extern "C" LEAN_EXPORT lean_object * lean_alloc_object(size_t sz) {
-#ifdef LEAN_MIMALLOC
-    void * r = mi_malloc(sz);
-    if (r == nullptr) lean_internal_panic_out_of_memory();
-    lean_object * o = (lean_object*)r;
-    // not a small object
-    o->m_cs_sz = 0;
-    return o;
-#else
     void * r = malloc(sz);
     if (r == nullptr) lean_internal_panic_out_of_memory();
     return (lean_object*)r;
-#endif
 }
 
-static void deactivate_task(lean_task_object * t);
-static void deactivate_promise(lean_promise_object * t);
-
-/* The deletion worklist is passed by value and returned rather than by reference so that it can
-   live in a register across the constructor loop, which is by far the hottest deletion path. */
-static object * lean_del_core_other(object * o, uint8 tag, object * todo) {
+static void lean_del_core_other(object * o, uint8 tag, object * & next_o, object * & todo) {
     switch (tag) {
     case LeanClosure: {
         object ** it  = lean_closure_arg_cptr(o);
         object ** end = it + lean_closure_num_fixed(o);
-        for (; it != end; ++it) dec(*it, todo);
+        for (; it != end; ++it) dec_child(*it, next_o, todo);
         lean_dealloc(o, lean_closure_byte_size(o));
         break;
     }
     case LeanArray: {
         object ** it  = lean_array_cptr(o);
         object ** end = it + lean_array_size(o);
-        for (; it != end; ++it) dec(*it, todo);
+        for (; it != end; ++it) dec_child(*it, next_o, todo);
         lean_dealloc(o, lean_array_byte_size(o));
         break;
     }
@@ -397,12 +409,12 @@ static object * lean_del_core_other(object * o, uint8 tag, object * todo) {
         lean_free_small_object(o);
         break;
     case LeanThunk:
-        if (object * c = lean_to_thunk(o)->m_closure) dec(c, todo);
-        if (object * v = lean_to_thunk(o)->m_value) dec(v, todo);
+        if (object * c = lean_to_thunk(o)->m_closure) dec_child(c, next_o, todo);
+        if (object * v = lean_to_thunk(o)->m_value) dec_child(v, next_o, todo);
         lean_free_small_object(o);
         break;
     case LeanRef:
-        if (object * v = lean_to_ref(o)->m_value) dec(v, todo);
+        if (object * v = lean_to_ref(o)->m_value) dec_child(v, next_o, todo);
         lean_free_small_object(o);
         break;
     case LeanTask:
@@ -418,21 +430,40 @@ static object * lean_del_core_other(object * o, uint8 tag, object * todo) {
     default:
         lean_unreachable();
     }
-    return todo;
 }
 
-static object * lean_del_core(object * o, object * todo) {
-    uint8 tag = lean_ptr_tag(o);
-    if (LEAN_LIKELY(tag <= LeanMaxCtorTag)) {
-        object ** it  = lean_ctor_obj_cptr(o);
-        object ** end = it + lean_ctor_num_objs(o);
-        for (; it != end; ++it) dec(*it, todo);
-        lean_free_small_object(o);
-        return todo;
-    } else {
-        return lean_del_core_other(o, tag, todo);
+// sync with tests/elab/rc_model.lean (`decRefCold`)
+extern "C" LEAN_EXPORT void lean_dec_ref_cold(lean_object * o) {
+    // `rc == 1` is the hot single-threaded free path and can never be sticky, so the sticky check
+    // is kept out of it.
+    if (lean_internal_get_rc(o) != 1) {
+        if (LEAN_UNLIKELY(lean_is_never_freed(o)))
+            return;
+        if (std::atomic_fetch_add_explicit(lean_get_rc_mt_addr(o), 1, std::memory_order_acq_rel) != -1)
+            return;
+    }
+    object * todo = nullptr;
+    while (true) {
+        object * next_o = nullptr;
+        uint8 tag = lean_ptr_tag(o);
+        if (LEAN_LIKELY(tag <= LeanMaxCtorTag)) {
+            object ** it  = lean_ctor_obj_cptr(o);
+            object ** end = it + lean_ctor_num_objs(o);
+            for (; it != end; ++it) dec_child(*it, next_o, todo);
+            lean_free_small_object(o);
+        } else {
+            lean_del_core_other(o, tag, next_o, todo);
+        }
+        if (next_o != nullptr) {
+            o = next_o;
+            continue;
+        }
+        if (todo == nullptr)
+            return;
+        o = pop_back(todo);
     }
 }
+#endif // LEAN_MIMALLOC
 
 // sync with tests/elab/rc_model.lean (`incRefHugeN`)
 extern "C" LEAN_EXPORT void lean_inc_ref_huge_n(lean_object * o, size_t n) {
@@ -453,25 +484,6 @@ extern "C" LEAN_EXPORT void lean_inc_ref_huge_n(lean_object * o, size_t n) {
                                            std::memory_order_relaxed);
             n -= chunk;
         }
-    }
-}
-
-// sync with tests/elab/rc_model.lean (`decRefCold`)
-extern "C" LEAN_EXPORT void lean_dec_ref_cold(lean_object * o) {
-    // `rc == 1` is the hot single-threaded free path and can never be sticky, so the sticky check
-    // is kept out of it.
-    if (lean_internal_get_rc(o) != 1) {
-        if (LEAN_UNLIKELY(lean_is_never_freed(o)))
-            return;
-        if (std::atomic_fetch_add_explicit(lean_get_rc_mt_addr(o), 1, std::memory_order_acq_rel) != -1)
-            return;
-    }
-    object * todo = nullptr;
-    while (true) {
-        todo = lean_del_core(o, todo);
-        if (todo == nullptr)
-            return;
-        o = pop_back(todo);
     }
 }
 
@@ -675,7 +687,10 @@ static inline bool is_unshared(object * o) {
    on the calling thread, at `Task.spawn` or when the task it depends on is resolved. */
 static bool g_single_threaded = false;
 
-extern "C" LEAN_EXPORT void lean_set_single_threaded(bool on) { g_single_threaded = on; }
+extern "C" LEAN_EXPORT void lean_set_single_threaded(bool on) {
+    g_single_threaded = on;
+    lean_g_st_tls = on ? &lean_g_tls : nullptr;
+}
 extern "C" LEAN_EXPORT bool lean_is_single_threaded() { return g_single_threaded; }
 
 extern "C" LEAN_EXPORT void lean_mark_mt(object * o) {
@@ -684,12 +699,21 @@ extern "C" LEAN_EXPORT void lean_mark_mt(object * o) {
 #endif
     if (g_single_threaded || lean_is_scalar(o) || !is_unshared(o)) return;
 
+    compacted_region_lookup regions;
+    object * last_shared = nullptr;
+    auto unshared = [&](object * c) {
+        if (lean_is_scalar(c) || c == last_shared || regions.contains(c)) return false;
+        if (is_unshared(c)) return true;
+        last_shared = c;
+        return false;
+    };
     buffer<object*> todo;
+    auto push = [&](object * c) { if (unshared(c)) todo.push_back(c); };
     todo.push_back(o);
     while (!todo.empty()) {
         object * o = todo.back();
         todo.pop_back();
-        if (!lean_is_scalar(o) && is_unshared(o)) {
+        if (is_unshared(o)) {
             // A count that overflowed, or is too large for the live thread-shared range, freezes at
             // `LEAN_RC_STICKY`, where no later `lean_mark_mt` takes it for an unshared one.
             // sync with tests/elab/rc_model.lean (`markMtRc`)
@@ -699,7 +723,7 @@ extern "C" LEAN_EXPORT void lean_mark_mt(object * o) {
             if (tag <= LeanMaxCtorTag) {
                 object ** it  = lean_ctor_obj_cptr(o);
                 object ** end = it + lean_ctor_num_objs(o);
-                for (; it != end; ++it) todo.push_back(*it);
+                for (; it != end; ++it) push(*it);
             } else {
                 switch (tag) {
                 case LeanScalarArray:
@@ -713,29 +737,29 @@ extern "C" LEAN_EXPORT void lean_mark_mt(object * o) {
                     break;
                 }
                 case LeanTask:
-                    todo.push_back(lean_task_get(o));
+                    push(lean_task_get(o));
                     break;
                 case LeanPromise:
-                    todo.push_back((lean_object *)lean_to_promise(o)->m_result);
+                    push((lean_object *)lean_to_promise(o)->m_result);
                     break;
                 case LeanClosure: {
                     object ** it  = lean_closure_arg_cptr(o);
                     object ** end = it + lean_closure_num_fixed(o);
-                    for (; it != end; ++it) todo.push_back(*it);
+                    for (; it != end; ++it) push(*it);
                     break;
                 }
                 case LeanArray: {
                     object ** it  = lean_array_cptr(o);
                     object ** end = it + lean_array_size(o);
-                    for (; it != end; ++it) todo.push_back(*it);
+                    for (; it != end; ++it) push(*it);
                     break;
                 }
                 case LeanThunk:
-                    if (object * c = lean_to_thunk(o)->m_closure) todo.push_back(c);
-                    if (object * v = lean_to_thunk(o)->m_value) todo.push_back(v);
+                    if (object * c = lean_to_thunk(o)->m_closure) push(c);
+                    if (object * v = lean_to_thunk(o)->m_value) push(v);
                     break;
                 case LeanRef:
-                    if (object * v = lean_to_ref(o)->m_value) todo.push_back(v);
+                    if (object * v = lean_to_ref(o)->m_value) push(v);
                     break;
                 default:
                     lean_unreachable();
@@ -1406,9 +1430,23 @@ object * alloc_mpz(mpz const & m) {
     return (lean_object*)o;
 }
 
+static object * alloc_mpz_move(mpz && m) {
+    void * mem = lean_alloc_small_object(sizeof(mpz_object));
+#ifdef LEAN_MIMALLOC
+    unsigned sz = ((lean_object *)mem)->m_cs_sz;
+#endif
+    mpz_object * o = new (mem) mpz_object();
+    swap(o->m_value, m);
+#ifdef LEAN_MIMALLOC
+    o->m_header.m_cs_sz = sz;
+#endif
+    lean_set_st_header((lean_object*)o, LeanMPZ, 0);
+    return (lean_object*)o;
+}
+
 #ifdef LEAN_USE_GMP
 extern "C" LEAN_EXPORT lean_object * lean_alloc_mpz(mpz_t v) {
-    return alloc_mpz(mpz(v));
+    return alloc_mpz_move(mpz(v));
 }
 
 extern "C" LEAN_EXPORT void lean_extract_mpz_value(lean_object * o, mpz_t v) {
@@ -1421,11 +1459,16 @@ object * mpz_to_nat_core(mpz const & m) {
     return alloc_mpz(m);
 }
 
-static inline obj_res mpz_to_nat(mpz const & m) {
+static inline object * mpz_to_nat_core(mpz && m) {
+    lean_assert(!m.is_size_t() || m.get_size_t() > LEAN_MAX_SMALL_NAT);
+    return alloc_mpz_move(std::move(m));
+}
+
+static inline obj_res mpz_to_nat(mpz && m) {
     if (m.is_size_t() && m.get_size_t() <= LEAN_MAX_SMALL_NAT)
         return lean_box(m.get_size_t());
     else
-        return mpz_to_nat_core(m);
+        return mpz_to_nat_core(std::move(m));
 }
 
 extern "C" LEAN_EXPORT object * lean_cstr_to_nat(char const * n) {
@@ -1489,6 +1532,23 @@ extern "C" LEAN_EXPORT object * lean_nat_big_mul(object * a1, object * a2) {
 }
 
 extern "C" LEAN_EXPORT object * lean_nat_overflow_mul(size_t a1, size_t a2) {
+#if defined(__SIZEOF_INT128__)
+    if constexpr (sizeof(size_t) == 8) {
+        unsigned __int128 p = static_cast<unsigned __int128>(a1) * a2;
+        if (p <= LEAN_MAX_SMALL_NAT) {
+            return lean_box(static_cast<size_t>(p));
+        }
+        uint64_t hi = static_cast<uint64_t>(p >> 64);
+        uint64_t lo = static_cast<uint64_t>(p);
+        if (hi == 0) {
+            return alloc_mpz_move(mpz(lo));
+        }
+        mpz r(hi);
+        mul2k(r, r, 64);
+        r += lo;
+        return alloc_mpz_move(std::move(r));
+    }
+#endif
     return mpz_to_nat(mpz::of_size_t(a1) * mpz::of_size_t(a2));
 }
 
@@ -1609,19 +1669,32 @@ extern "C" LEAN_EXPORT object * lean_nat_big_xor(object * a1, object * a2) {
 }
 
 extern "C" LEAN_EXPORT lean_obj_res lean_nat_shiftl(b_lean_obj_arg a1, b_lean_obj_arg a2) {
-    // Special case for shifted value is 0.
-    if (lean_is_scalar(a1) && lean_unbox(a1) == 0) {
-        return lean_box(0);
+    if (lean_is_scalar(a1)) {
+        size_t n1 = lean_unbox(a1);
+        if (n1 == 0) {
+            return lean_box(0);
+        }
+        if (!lean_is_scalar(a2) || lean_unbox(a2) > UINT_MAX) {
+            lean_internal_panic("Nat.shiftl exponent is too big");
+        }
+        unsigned s = static_cast<unsigned>(lean_unbox(a2));
+        if (s == 0) {
+            return a1;
+        }
+        constexpr unsigned small_bits = sizeof(size_t) * 8 - 1;
+        if (s < small_bits && n1 <= (LEAN_MAX_SMALL_NAT >> s)) {
+            return lean_box(n1 << s);
+        }
+        mpz r = mpz::of_size_t(n1);
+        mul2k(r, r, s);
+        return mpz_to_nat(std::move(r));
     }
-    auto a = lean_is_scalar(a1)
-           ? mpz::of_size_t(lean_unbox(a1))
-           : mpz_value(a1);
     if (!lean_is_scalar(a2) || lean_unbox(a2) > UINT_MAX) {
         lean_internal_panic("Nat.shiftl exponent is too big");
     }
     mpz r;
-    mul2k(r, a, lean_unbox(a2));
-    return mpz_to_nat(r);
+    mul2k(r, mpz_value(a1), static_cast<unsigned>(lean_unbox(a2)));
+    return mpz_to_nat(std::move(r));
 }
 
 extern "C" LEAN_EXPORT lean_obj_res lean_nat_big_shiftr(b_lean_obj_arg a1, b_lean_obj_arg a2) {
@@ -1643,7 +1716,7 @@ extern "C" LEAN_EXPORT lean_obj_res lean_nat_big_shiftr(b_lean_obj_arg a1, b_lea
     }
     mpz r;
     div2k(r, a, s);
-    return mpz_to_nat(r);
+    return mpz_to_nat(std::move(r));
 }
 
 extern "C" LEAN_EXPORT lean_obj_res lean_nat_pow(b_lean_obj_arg a1, b_lean_obj_arg a2) {
@@ -1658,19 +1731,71 @@ extern "C" LEAN_EXPORT lean_obj_res lean_nat_pow(b_lean_obj_arg a1, b_lean_obj_a
         }
         lean_internal_panic("Nat.pow exponent is too big");
     }
-    if (lean_is_scalar(a1))
-        return mpz_to_nat(mpz::of_size_t(lean_unbox(a1)).pow(lean_unbox(a2)));
-    else
-        return mpz_to_nat(mpz_value(a1).pow(lean_unbox(a2)));
+    unsigned e = static_cast<unsigned>(lean_unbox(a2));
+    if (e == 0) return lean_box(1);
+    if (e == 1) { lean_inc(a1); return a1; }
+    if (lean_is_scalar(a1)) {
+        size_t b = lean_unbox(a1);
+        if (b <= 1) return a1;
+        if (b == 2 && e < sizeof(size_t) * 8 - 1) {
+            return lean_box(size_t(1) << e);
+        }
+#if defined(__GNUC__) || defined(__clang__)
+        size_t res = 1;
+        size_t base = b;
+        unsigned exp = e;
+        bool ok = true;
+        while (exp > 0) {
+            if (exp & 1) {
+                if (__builtin_mul_overflow(res, base, &res) || res > LEAN_MAX_SMALL_NAT) {
+                    ok = false;
+                    break;
+                }
+            }
+            exp >>= 1;
+            if (exp > 0) {
+                if (__builtin_mul_overflow(base, base, &base) || base > LEAN_MAX_SMALL_NAT) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if (ok) return lean_box(res);
+#endif
+        return mpz_to_nat(mpz::of_size_t(b).pow(e));
+    } else {
+        return mpz_to_nat(mpz_value(a1).pow(e));
+    }
 }
 
 extern "C" LEAN_EXPORT lean_obj_res lean_nat_powmod(b_lean_obj_arg b, b_lean_obj_arg e, b_lean_obj_arg m) {
-    if (lean_is_scalar(m) && lean_unbox(m) == 0) {
-        // Lean convention: `_ % 0 = _`, so `Nat.powMod b e 0 = b ^ e`.
-        // Defer to `lean_nat_pow`, which (like `Nat.pow`) panics on an exponent
-        // that does not fit in a machine word rather than attempting a hopeless
-        // computation.
-        return lean_nat_pow(b, e);
+    if (lean_is_scalar(m)) {
+        size_t mod = lean_unbox(m);
+        if (mod == 0) {
+            // Lean convention: `_ % 0 = _`, so `Nat.powMod b e 0 = b ^ e`.
+            // Defer to `lean_nat_pow`, which (like `Nat.pow`) panics on an exponent
+            // that does not fit in a machine word rather than attempting a hopeless
+            // computation.
+            return lean_nat_pow(b, e);
+        }
+        if (mod == 1) return lean_box(0);
+#if defined(__SIZEOF_INT128__)
+        if (lean_is_scalar(b) && lean_is_scalar(e)) {
+            size_t base = lean_unbox(b) % mod;
+            size_t exp = lean_unbox(e);
+            size_t res = 1;
+            while (exp > 0) {
+                if (exp & 1) {
+                    res = static_cast<size_t>((static_cast<unsigned __int128>(res) * base) % mod);
+                }
+                exp >>= 1;
+                if (exp > 0) {
+                    base = static_cast<size_t>((static_cast<unsigned __int128>(base) * base) % mod);
+                }
+            }
+            return lean_box(res);
+        }
+#endif
     }
     mpz mb = lean_is_scalar(b) ? mpz::of_size_t(lean_unbox(b)) : mpz_value(b);
     mpz me = lean_is_scalar(e) ? mpz::of_size_t(lean_unbox(e)) : mpz_value(e);
@@ -1680,16 +1805,21 @@ extern "C" LEAN_EXPORT lean_obj_res lean_nat_powmod(b_lean_obj_arg b, b_lean_obj
 
 extern "C" LEAN_EXPORT lean_obj_res lean_nat_gcd(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     if (lean_is_scalar(a1)) {
+      size_t n1 = lean_unbox(a1);
       if (lean_is_scalar(a2))
         // The result fits in a scalar too; no multiprecision temporaries are needed.
-        return lean_box(std::gcd(lean_unbox(a1), lean_unbox(a2)));
-      else
-        return mpz_to_nat(gcd(mpz::of_size_t(lean_unbox(a1)), mpz_value(a2)));
+        return lean_box(std::gcd(n1, lean_unbox(a2)));
+      if (n1 == 0) { lean_inc(a2); return a2; }
+      if (n1 == 1) return lean_box(1);
+      return mpz_to_nat(gcd(mpz::of_size_t(n1), mpz_value(a2)));
     } else {
-      if (lean_is_scalar(a2))
-        return mpz_to_nat(gcd(mpz_value(a1), mpz::of_size_t(lean_unbox(a2))));
-      else
-        return mpz_to_nat(gcd(mpz_value(a1), mpz_value(a2)));
+      if (lean_is_scalar(a2)) {
+        size_t n2 = lean_unbox(a2);
+        if (n2 == 0) { lean_inc(a1); return a1; }
+        if (n2 == 1) return lean_box(1);
+        return mpz_to_nat(gcd(mpz_value(a1), mpz::of_size_t(n2)));
+      }
+      return mpz_to_nat(gcd(mpz_value(a1), mpz_value(a2)));
     }
 }
 
@@ -1828,43 +1958,60 @@ inline obj_res word_rat_in(obj_arg cell, word_rat r) {
     return cell;
 }
 
-inline object_ref nat_as_int(b_obj_arg n) {
-    lean_inc(n);
-    return object_ref(lean_nat_to_int(n));
+inline mpz obj_to_int_mpz(b_obj_arg x) {
+    return lean_is_scalar(x) ? mpz(lean_scalar_to_int(x)) : mpz_value(x);
 }
 
-// `n` times the natural number `d`.
-inline object_ref int_mul_nat(b_obj_arg n, b_obj_arg d) {
-    object_ref i = nat_as_int(d);
-    return object_ref(lean_int_mul(n, i.raw()));
+inline mpz obj_to_nat_mpz(b_obj_arg x) {
+    return lean_is_scalar(x) ? mpz::of_size_t(lean_unbox(x)) : mpz_value(x);
+}
+
+inline object * mpz_to_int_move(mpz && m) {
+    if (m < LEAN_MIN_SMALL_INT || m > LEAN_MAX_SMALL_INT)
+        return alloc_mpz_move(std::move(m));
+    else
+        return lean_box(static_cast<unsigned>(m.get_int()));
 }
 
 obj_res rat_add_big(b_obj_arg a, b_obj_arg b, bool subtract) {
-    object_ref g(lean_nat_gcd(rat_den(a), rat_den(b)));
-    object_ref a_den(lean_nat_div(rat_den(a), g.raw()));
-    object_ref b_den(lean_nat_div(rat_den(b), g.raw()));
-    object_ref left = int_mul_nat(rat_num(a), b_den.raw());
-    object_ref right = int_mul_nat(rat_num(b), a_den.raw());
-    object_ref num(subtract ? lean_int_sub(left.raw(), right.raw()) : lean_int_add(left.raw(), right.raw()));
-    object_ref den(lean_nat_mul(a_den.raw(), rat_den(b)));
-    object_ref abs(lean_nat_abs(num.raw()));
-    object_ref g1(lean_nat_gcd(abs.raw(), g.raw()));
-    object_ref g1_int = nat_as_int(g1.raw());
-    return mk_rat(lean_int_div_exact(num.raw(), g1_int.raw()), lean_nat_div_exact(den.raw(), g1.raw()));
+    mpz an = obj_to_int_mpz(rat_num(a));
+    mpz bn = obj_to_int_mpz(rat_num(b));
+    mpz ad = obj_to_nat_mpz(rat_den(a));
+    mpz bd = obj_to_nat_mpz(rat_den(b));
+    mpz g = gcd(ad, bd);
+    if (g == 1u) {
+        mpz num = subtract ? (an * bd - bn * ad) : (an * bd + bn * ad);
+        mpz den = ad * bd;
+        return mk_rat(mpz_to_int_move(std::move(num)), mpz_to_nat(std::move(den)));
+    }
+    mpz ad_g = mpz::divexact(ad, g);
+    mpz bd_g = mpz::divexact(bd, g);
+    mpz num = subtract ? (an * bd_g - bn * ad_g) : (an * bd_g + bn * ad_g);
+    mpz den = ad_g * bd;
+    mpz g1 = gcd(abs(num), g);
+    if (g1 != 1u) {
+        num = mpz::divexact(num, g1);
+        den = mpz::divexact(den, g1);
+    }
+    return mk_rat(mpz_to_int_move(std::move(num)), mpz_to_nat(std::move(den)));
 }
 
 obj_res rat_mul_big(b_obj_arg a, b_obj_arg b) {
-    object_ref a_abs(lean_nat_abs(rat_num(a)));
-    object_ref b_abs(lean_nat_abs(rat_num(b)));
-    object_ref g1(lean_nat_gcd(a_abs.raw(), rat_den(b)));
-    object_ref g2(lean_nat_gcd(b_abs.raw(), rat_den(a)));
-    object_ref g1_int = nat_as_int(g1.raw());
-    object_ref g2_int = nat_as_int(g2.raw());
-    object_ref a_num(lean_int_div_exact(rat_num(a), g1_int.raw()));
-    object_ref b_num(lean_int_div_exact(rat_num(b), g2_int.raw()));
-    object_ref a_den(lean_nat_div_exact(rat_den(a), g2.raw()));
-    object_ref b_den(lean_nat_div_exact(rat_den(b), g1.raw()));
-    return mk_rat(lean_int_mul(a_num.raw(), b_num.raw()), lean_nat_mul(a_den.raw(), b_den.raw()));
+    mpz an = obj_to_int_mpz(rat_num(a));
+    mpz bn = obj_to_int_mpz(rat_num(b));
+    mpz ad = obj_to_nat_mpz(rat_den(a));
+    mpz bd = obj_to_nat_mpz(rat_den(b));
+    mpz g1 = gcd(abs(an), bd);
+    mpz g2 = gcd(abs(bn), ad);
+    if (g1 != 1u) {
+        an = mpz::divexact(an, g1);
+        bd = mpz::divexact(bd, g1);
+    }
+    if (g2 != 1u) {
+        bn = mpz::divexact(bn, g2);
+        ad = mpz::divexact(ad, g2);
+    }
+    return mk_rat(mpz_to_int_move(an * bn), mpz_to_nat(ad * bd));
 }
 
 obj_res rat_add_owned(obj_arg a, obj_arg b, bool subtract) {
@@ -1918,19 +2065,19 @@ extern "C" LEAN_EXPORT obj_res lean_turbo_rat_sub_mul(obj_arg a, b_obj_arg c, b_
         word_rat difference;
         if (word_rat_add({x.num, x.den}, {negated.num, negated.den}, difference)) return word_rat_in(a, difference);
     }
+    word_rat wa, wc, wb, product, difference;
+    if (get_word_rat(a, wa) && get_word_rat(c, wc) && get_word_rat(b, wb) &&
+        word_rat_mul(wc, wb, product) &&
+        word_rat_add(wa, { -product.num, product.den }, difference)) {
+        return word_rat_in(a, difference);
+    }
     lean_inc(b);
     return l_Rat_sub(a, l_Rat_mul(c, b));
 }
 
 extern "C" LEAN_EXPORT lean_obj_res lean_nat_log2(b_lean_obj_arg a) {
     if (lean_is_scalar(a)) {
-      unsigned res = 0;
-      size_t n = lean_unbox(a);
-      while (n >= 2) {
-        res++;
-        n /= 2;
-      }
-      return lean_box(res);
+      return lean_box(lean_usize_log2(lean_unbox(a)));
     } else {
       return lean_box(mpz_value(a).log2());
     }
@@ -1950,18 +2097,27 @@ inline object * mpz_to_int_core(mpz const & m) {
     return alloc_mpz(m);
 }
 
-static object * mpz_to_int(mpz const & m) {
+inline object * mpz_to_int_core(mpz && m) {
+    lean_assert(m < LEAN_MIN_SMALL_INT || m > LEAN_MAX_SMALL_INT);
+    return alloc_mpz_move(std::move(m));
+}
+
+static object * mpz_to_int(mpz && m) {
     if (m < LEAN_MIN_SMALL_INT || m > LEAN_MAX_SMALL_INT)
-        return mpz_to_int_core(m);
+        return mpz_to_int_core(std::move(m));
     else
         return lean_box(static_cast<unsigned>(m.get_int()));
 }
 
 extern "C" LEAN_EXPORT lean_obj_res lean_big_int_to_nat(lean_obj_arg a) {
     lean_assert(!lean_is_scalar(a));
-    mpz m = mpz_value(a);
-    lean_dec(a);
-    return mpz_to_nat(m);
+    mpz const & m = mpz_value(a);
+    if (m.is_size_t() && m.get_size_t() <= LEAN_MAX_SMALL_NAT) {
+        size_t v = m.get_size_t();
+        lean_dec_ref(a);
+        return lean_box(v);
+    }
+    return a;
 }
 
 extern "C" LEAN_EXPORT object * lean_cstr_to_int(char const * n) {
@@ -1969,11 +2125,11 @@ extern "C" LEAN_EXPORT object * lean_cstr_to_int(char const * n) {
 }
 
 extern "C" LEAN_EXPORT object * lean_big_int_to_int(int n) {
-    return alloc_mpz(mpz(n));
+    return alloc_mpz_move(mpz(n));
 }
 
 extern "C" LEAN_EXPORT object * lean_big_size_t_to_int(size_t n) {
-    return alloc_mpz(mpz::of_size_t(n));
+    return alloc_mpz_move(mpz::of_size_t(n));
 }
 
 extern "C" LEAN_EXPORT object * lean_big_int64_to_int(int64_t n) {
@@ -1985,10 +2141,20 @@ extern "C" LEAN_EXPORT object * lean_big_int64_to_int(int64_t n) {
 }
 
 extern "C" LEAN_EXPORT object * lean_int_big_neg(object * a) {
+    int64_t x;
+    if (int_word(a, x)) {
+        return lean_int64_to_int(-x);
+    }
     return mpz_to_int(neg(mpz_value(a)));
 }
 
 extern "C" LEAN_EXPORT object * lean_int_big_add(object * a1, object * a2) {
+#if defined(__GNUC__) || defined(__clang__)
+    int64_t x, y, r;
+    if (int_word(a1, x) && int_word(a2, y) && !__builtin_add_overflow(x, y, &r)) {
+        return lean_int64_to_int(r);
+    }
+#endif
     if (lean_is_scalar(a1))
         return mpz_to_int(lean_scalar_to_int(a1) + mpz_value(a2));
     else if (lean_is_scalar(a2))
@@ -1998,6 +2164,12 @@ extern "C" LEAN_EXPORT object * lean_int_big_add(object * a1, object * a2) {
 }
 
 extern "C" LEAN_EXPORT object * lean_int_big_sub(object * a1, object * a2) {
+#if defined(__GNUC__) || defined(__clang__)
+    int64_t x, y, r;
+    if (int_word(a1, x) && int_word(a2, y) && !__builtin_sub_overflow(x, y, &r)) {
+        return lean_int64_to_int(r);
+    }
+#endif
     if (lean_is_scalar(a1))
         return mpz_to_int(lean_scalar_to_int(a1) - mpz_value(a2));
     else if (lean_is_scalar(a2))
@@ -2007,6 +2179,12 @@ extern "C" LEAN_EXPORT object * lean_int_big_sub(object * a1, object * a2) {
 }
 
 extern "C" LEAN_EXPORT object * lean_int_big_mul(object * a1, object * a2) {
+#if defined(__GNUC__) || defined(__clang__)
+    int64_t x, y, r;
+    if (int_word(a1, x) && int_word(a2, y) && !__builtin_mul_overflow(x, y, &r)) {
+        return lean_int64_to_int(r);
+    }
+#endif
     if (lean_is_scalar(a1))
         return mpz_to_int(lean_scalar_to_int(a1) * mpz_value(a2));
     else if (lean_is_scalar(a2))
@@ -2016,6 +2194,10 @@ extern "C" LEAN_EXPORT object * lean_int_big_mul(object * a1, object * a2) {
 }
 
 extern "C" LEAN_EXPORT object * lean_int_big_div(object * a1, object * a2) {
+    int64_t x, y;
+    if (int_word(a1, x) && int_word(a2, y)) {
+        return y == 0 ? lean_box(0) : lean_int64_to_int(x / y);
+    }
     if (lean_is_scalar(a1)) {
         return mpz_to_int(lean_scalar_to_int(a1) / mpz_value(a2));
     } else if (lean_is_scalar(a2)) {
@@ -2031,6 +2213,11 @@ extern "C" LEAN_EXPORT object * lean_int_big_div(object * a1, object * a2) {
 
 extern "C" LEAN_EXPORT object * lean_int_big_div_exact(object * a1, object * a2) {
     lean_assert(!lean_is_scalar(a1) || !lean_is_scalar(a2));
+    int64_t x, y;
+    if (int_word(a1, x) && int_word(a2, y)) {
+        lean_assert(y != 0);
+        return lean_int64_to_int(x / y);
+    }
     if (lean_is_scalar(a1)) {
         // a1 is scalar, a2 isn't but a2 divides a1
         // two possibilities:
@@ -2048,6 +2235,14 @@ extern "C" LEAN_EXPORT object * lean_int_big_div_exact(object * a1, object * a2)
 }
 
 extern "C" LEAN_EXPORT object * lean_int_big_mod(object * a1, object * a2) {
+    int64_t x, y;
+    if (int_word(a1, x) && int_word(a2, y)) {
+        if (y == 0) {
+            lean_inc(a1);
+            return a1;
+        }
+        return lean_int64_to_int(x % y);
+    }
     if (lean_is_scalar(a1)) {
         return mpz_to_int(mpz(lean_scalar_to_int(a1)) % mpz_value(a2));
     } else if (lean_is_scalar(a2)) {
@@ -2064,6 +2259,14 @@ extern "C" LEAN_EXPORT object * lean_int_big_mod(object * a1, object * a2) {
 }
 
 extern "C" LEAN_EXPORT object * lean_int_big_ediv(object * a1, object * a2) {
+    int64_t x, y;
+    if (int_word(a1, x) && int_word(a2, y)) {
+        if (y == 0) return lean_box(0);
+        int64_t q = x / y;
+        int64_t r = x % y;
+        if (r < 0) q += (y > 0 ? -1 : 1);
+        return lean_int64_to_int(q);
+    }
     if (lean_is_scalar(a1)) {
         return mpz_to_int(mpz::ediv(lean_scalar_to_int(a1), mpz_value(a2)));
     } else if (lean_is_scalar(a2)) {
@@ -2078,6 +2281,16 @@ extern "C" LEAN_EXPORT object * lean_int_big_ediv(object * a1, object * a2) {
 }
 
 extern "C" LEAN_EXPORT object * lean_int_big_emod(object * a1, object * a2) {
+    int64_t x, y;
+    if (int_word(a1, x) && int_word(a2, y)) {
+        if (y == 0) {
+            lean_inc(a1);
+            return a1;
+        }
+        int64_t r = x % y;
+        if (r < 0) r += (y > 0 ? y : -y);
+        return lean_int64_to_int(r);
+    }
     if (lean_is_scalar(a1)) {
         return mpz_to_int(mpz::emod(lean_scalar_to_int(a1), mpz_value(a2)));
     } else if (lean_is_scalar(a2)) {
@@ -2101,11 +2314,19 @@ extern "C" LEAN_EXPORT bool lean_int_big_eq(object * a1, object * a2) {
         lean_assert(mpz_value(a1) != lean_scalar_to_int(a2))
         return false;
     } else {
+        int64_t x, y;
+        if (int_word(a1, x) && int_word(a2, y)) {
+            return x == y;
+        }
         return mpz_value(a1) == mpz_value(a2);
     }
 }
 
 extern "C" LEAN_EXPORT bool lean_int_big_le(object * a1, object * a2) {
+    int64_t x, y;
+    if (int_word(a1, x) && int_word(a2, y)) {
+        return x <= y;
+    }
     if (lean_is_scalar(a1)) {
         return lean_scalar_to_int(a1) <= mpz_value(a2);
     } else if (lean_is_scalar(a2)) {
@@ -2116,6 +2337,10 @@ extern "C" LEAN_EXPORT bool lean_int_big_le(object * a1, object * a2) {
 }
 
 extern "C" LEAN_EXPORT bool lean_int_big_lt(object * a1, object * a2) {
+    int64_t x, y;
+    if (int_word(a1, x) && int_word(a2, y)) {
+        return x < y;
+    }
     if (lean_is_scalar(a1)) {
         return lean_scalar_to_int(a1) < mpz_value(a2);
     } else if (lean_is_scalar(a2)) {
@@ -3095,17 +3320,20 @@ namespace {
    of imported constants are compared against the (structurally equal) name objects the importing
    modules carry for them on every environment lookup, so the same pairs recur. */
 struct name_eq_cache {
-    static constexpr size_t SIZE = 4096;
+    static constexpr size_t NUM_SETS = 2048;
     struct entry { lean_object * m_a; lean_object * m_b; };
-    entry    m_table[SIZE];
+    struct set { entry m_way[2]; };
+    set      m_sets[NUM_SETS];
     uint64_t m_generation;
 };
 std::atomic<uint64_t> g_name_eq_generation{0};
+name_eq_cache g_st_name_eq_cache = {};
 LEAN_THREAD_VALUE(name_eq_cache, g_name_eq_cache, {});
 
-inline size_t name_eq_slot(lean_object * a, lean_object * b) {
-    size_t h = (reinterpret_cast<size_t>(a) >> 4) * 0x9E3779B97F4A7C15ull ^ (reinterpret_cast<size_t>(b) >> 4);
-    return (h >> 12) & (name_eq_cache::SIZE - 1);
+inline size_t name_eq_set_idx(lean_object * a, lean_object * b) {
+    size_t h = ((reinterpret_cast<size_t>(a) >> 4) * 0x9E3779B97F4A7C15ull) ^
+               ((reinterpret_cast<size_t>(b) >> 4) * 0xBF58476D1CE4E5B9ull);
+    return (h >> 12) & (name_eq_cache::NUM_SETS - 1);
 }
 
 bool name_eq_core(b_lean_obj_arg n1, b_lean_obj_arg n2) {
@@ -3151,24 +3379,33 @@ extern "C" LEAN_EXPORT uint8 lean_name_eq(b_lean_obj_arg n1, b_lean_obj_arg n2) 
     if (lean_is_scalar(n1) != lean_is_scalar(n2) || lean_name_hash_ptr(n1) != lean_name_hash_ptr(n2))
         return false;
     // both are non-scalar here: the only scalar name is `anonymous`, and two of it are pointer-equal
-    bool cacheable = lean_is_persistent(n1) && lean_is_persistent(n2);
-    name_eq_cache & cache = g_name_eq_cache;
-    size_t slot = name_eq_slot(n1, n2);
-    uint64_t generation = g_name_eq_generation.load(std::memory_order_relaxed);
-    if (cacheable && cache.m_generation == generation) {
-        name_eq_cache::entry const & e = cache.m_table[slot];
-        if (e.m_a == n1 && e.m_b == n2)
-            return true;
-    }
-    bool r = name_eq_core(n1, n2);
-    if (r && cacheable) {
-        if (cache.m_generation != generation) {
-            memset(cache.m_table, 0, sizeof(cache.m_table));
-            cache.m_generation = generation;
+    if (LEAN_LIKELY(lean_is_persistent(n1) && lean_is_persistent(n2))) {
+        lean_object * a = n1 < n2 ? n1 : n2;
+        lean_object * b = n1 < n2 ? n2 : n1;
+        name_eq_cache & cache = LEAN_LIKELY(g_single_threaded) ? g_st_name_eq_cache : g_name_eq_cache;
+        size_t idx = name_eq_set_idx(a, b);
+        uint64_t generation = g_name_eq_generation.load(std::memory_order_relaxed);
+        name_eq_cache::set & s = cache.m_sets[idx];
+        if (LEAN_LIKELY(cache.m_generation == generation)) {
+            if (s.m_way[0].m_a == a && s.m_way[0].m_b == b)
+                return true;
+            if (s.m_way[1].m_a == a && s.m_way[1].m_b == b) {
+                std::swap(s.m_way[0], s.m_way[1]);
+                return true;
+            }
         }
-        cache.m_table[slot] = name_eq_cache::entry { n1, n2 };
+        bool r = name_eq_core(n1, n2);
+        if (r) {
+            if (LEAN_UNLIKELY(cache.m_generation != generation)) {
+                memset(cache.m_sets, 0, sizeof(cache.m_sets));
+                cache.m_generation = generation;
+            }
+            s.m_way[1] = s.m_way[0];
+            s.m_way[0] = name_eq_cache::entry { a, b };
+        }
+        return r;
     }
-    return r;
+    return name_eq_core(n1, n2);
 }
 
 // =======================================
@@ -3259,10 +3496,10 @@ void unlock_simple_atomic(std::atomic<int>& lock) {
 
 extern "C" LEAN_EXPORT lean_object* lean_obj_once_cold(lean_object** loc, lean_once_cell_t* tok, lean_object* (*init)(void)) {
     lock_simple_atomic(tok->lock);
-    if (tok->state.load() != 1) {
+    if (tok->state.load(std::memory_order_relaxed) != 1) {
         *loc = init();
         lean_mark_persistent(*loc);
-        tok->state.store(1);
+        tok->state.store(1, std::memory_order_release);
     }
     unlock_simple_atomic(tok->lock);
     return *loc;
@@ -3270,9 +3507,9 @@ extern "C" LEAN_EXPORT lean_object* lean_obj_once_cold(lean_object** loc, lean_o
 
 extern "C" LEAN_EXPORT uint8_t lean_uint8_once_cold(uint8_t* loc, lean_once_cell_t* tok, uint8_t (*init)(void)) {
     lock_simple_atomic(tok->lock);
-    if (tok->state.load() != 1) {
+    if (tok->state.load(std::memory_order_relaxed) != 1) {
         *loc = init();
-        tok->state.store(1);
+        tok->state.store(1, std::memory_order_release);
     }
     unlock_simple_atomic(tok->lock);
     return *loc;
@@ -3280,9 +3517,9 @@ extern "C" LEAN_EXPORT uint8_t lean_uint8_once_cold(uint8_t* loc, lean_once_cell
 
 extern "C" LEAN_EXPORT uint16_t lean_uint16_once_cold(uint16_t* loc, lean_once_cell_t* tok, uint16_t (*init)(void)) {
     lock_simple_atomic(tok->lock);
-    if (tok->state.load() != 1) {
+    if (tok->state.load(std::memory_order_relaxed) != 1) {
         *loc = init();
-        tok->state.store(1);
+        tok->state.store(1, std::memory_order_release);
     }
     unlock_simple_atomic(tok->lock);
     return *loc;
@@ -3290,9 +3527,9 @@ extern "C" LEAN_EXPORT uint16_t lean_uint16_once_cold(uint16_t* loc, lean_once_c
 
 extern "C" LEAN_EXPORT uint32_t lean_uint32_once_cold(uint32_t* loc, lean_once_cell_t* tok, uint32_t (*init)(void)) {
     lock_simple_atomic(tok->lock);
-    if (tok->state.load() != 1) {
+    if (tok->state.load(std::memory_order_relaxed) != 1) {
         *loc = init();
-        tok->state.store(1);
+        tok->state.store(1, std::memory_order_release);
     }
     unlock_simple_atomic(tok->lock);
     return *loc;
@@ -3300,9 +3537,9 @@ extern "C" LEAN_EXPORT uint32_t lean_uint32_once_cold(uint32_t* loc, lean_once_c
 
 extern "C" LEAN_EXPORT uint64_t lean_uint64_once_cold(uint64_t* loc, lean_once_cell_t* tok, uint64_t (*init)(void)) {
     lock_simple_atomic(tok->lock);
-    if (tok->state.load() != 1) {
+    if (tok->state.load(std::memory_order_relaxed) != 1) {
         *loc = init();
-        tok->state.store(1);
+        tok->state.store(1, std::memory_order_release);
     }
     unlock_simple_atomic(tok->lock);
     return *loc;
@@ -3310,9 +3547,9 @@ extern "C" LEAN_EXPORT uint64_t lean_uint64_once_cold(uint64_t* loc, lean_once_c
 
 extern "C" LEAN_EXPORT size_t lean_usize_once_cold(size_t* loc, lean_once_cell_t* tok, size_t (*init)(void)) {
     lock_simple_atomic(tok->lock);
-    if (tok->state.load() != 1) {
+    if (tok->state.load(std::memory_order_relaxed) != 1) {
         *loc = init();
-        tok->state.store(1);
+        tok->state.store(1, std::memory_order_release);
     }
     unlock_simple_atomic(tok->lock);
     return *loc;
@@ -3320,9 +3557,9 @@ extern "C" LEAN_EXPORT size_t lean_usize_once_cold(size_t* loc, lean_once_cell_t
 
 extern "C" LEAN_EXPORT float lean_float32_once_cold(float* loc, lean_once_cell_t* tok, float (*init)(void)) {
     lock_simple_atomic(tok->lock);
-    if (tok->state.load() != 1) {
+    if (tok->state.load(std::memory_order_relaxed) != 1) {
         *loc = init();
-        tok->state.store(1);
+        tok->state.store(1, std::memory_order_release);
     }
     unlock_simple_atomic(tok->lock);
     return *loc;
@@ -3330,9 +3567,9 @@ extern "C" LEAN_EXPORT float lean_float32_once_cold(float* loc, lean_once_cell_t
 
 extern "C" LEAN_EXPORT double lean_float_once_cold(double* loc, lean_once_cell_t* tok, double (*init)(void)) {
     lock_simple_atomic(tok->lock);
-    if (tok->state.load() != 1) {
+    if (tok->state.load(std::memory_order_relaxed) != 1) {
         *loc = init();
-        tok->state.store(1);
+        tok->state.store(1, std::memory_order_release);
     }
     unlock_simple_atomic(tok->lock);
     return *loc;

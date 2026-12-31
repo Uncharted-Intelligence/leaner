@@ -500,6 +500,11 @@ Requires `sz` to be a positive multiple of `LEAN_OBJECT_SIZE_DELTA` of at most
 `MI_SMALL_SIZE_MAX`. Initializes `m_cs_sz`.
 */
 LEAN_EXPORT LEAN_ATTR_MALLOC lean_object * lean_alloc_small_object_core(unsigned sz);
+#if defined(MI_MALLOC_VERSION) && MI_MALLOC_VERSION >= 30000
+/* Same fast path as `lean_alloc_small_object_core` without incrementing the heartbeat counter
+   and with `m_cs_sz = 0` (used for small closures). */
+LEAN_EXPORT LEAN_ATTR_MALLOC lean_object * lean_alloc_small_object_no_hb(unsigned sz);
+#endif
 #endif
 
 #ifndef __cplusplus
@@ -847,13 +852,28 @@ static inline b_lean_obj_res lean_ctor_get(b_lean_obj_arg o, unsigned i) {
 
 static inline void lean_dec_ref_known(lean_object * o, unsigned objs) {
     assert(!lean_is_scalar(o));
-    if (lean_is_exclusive(o)) {
-        for(unsigned i = 0; i < objs; i++) {
-            lean_dec(lean_ctor_get(o, i));
+    int rc = lean_internal_get_rc(o);
+    if (LEAN_LIKELY(rc > 1)) {
+        lean_internal_sub_rc(o, 1);
+    } else if (rc == 1) {
+        if (objs <= 2) {
+            for (unsigned i = 0; i < objs; i++) {
+                lean_dec(lean_ctor_get(o, i));
+            }
+#if defined(LEAN_MIMALLOC) && defined(MI_MALLOC_VERSION) && MI_MALLOC_VERSION >= 30000
+            if (LEAN_LIKELY((unsigned)(o->m_cs_sz - 1) < MI_SMALL_SIZE_MAX)) {
+                mi_free_small((void *)o);
+            } else {
+                mi_free((void *)o);
+            }
+#else
+            lean_free_small_object(o);
+#endif
+        } else {
+            lean_dec_ref_cold(o);
         }
-        lean_free_object(o);
-    } else {
-        lean_dec_ref(o);
+    } else if (rc != 0) {
+        lean_dec_ref_cold(o);
     }
 }
 
@@ -957,7 +977,17 @@ static inline lean_object ** lean_closure_arg_cptr(lean_object * o) { return lea
 static inline lean_obj_res lean_alloc_closure(void * fun, unsigned arity, unsigned num_fixed) {
     assert(arity > 0);
     assert(num_fixed < arity);
-    lean_closure_object * o = (lean_closure_object*)lean_alloc_object(lean_usize_add_checked(sizeof(lean_closure_object), lean_usize_mul_checked(sizeof(void*), num_fixed)));
+    size_t sz = lean_usize_add_checked(sizeof(lean_closure_object), lean_usize_mul_checked(sizeof(void*), num_fixed));
+#if defined(LEAN_MIMALLOC) && defined(MI_MALLOC_VERSION) && MI_MALLOC_VERSION >= 30000
+    lean_closure_object * o;
+    if (LEAN_LIKELY(sz <= MI_SMALL_SIZE_MAX)) {
+        o = (lean_closure_object*)lean_alloc_small_object_no_hb((unsigned)sz);
+    } else {
+        o = (lean_closure_object*)lean_alloc_object(sz);
+    }
+#else
+    lean_closure_object * o = (lean_closure_object*)lean_alloc_object(sz);
+#endif
     lean_set_st_header((lean_object*)o, LeanClosure, 0);
     o->m_fun = fun;
     o->m_arity = arity;
@@ -1495,7 +1525,11 @@ LEAN_EXPORT lean_obj_res lean_string_utf8_extract(b_lean_obj_arg s, b_lean_obj_a
 static inline lean_obj_res lean_string_utf8_byte_size(b_lean_obj_arg s) { return lean_box(lean_string_size(s) - 1); }
 LEAN_EXPORT bool lean_string_eq_cold(b_lean_obj_arg s1, b_lean_obj_arg s2);
 static inline bool lean_string_eq(b_lean_obj_arg s1, b_lean_obj_arg s2) {
-    return s1 == s2 || (lean_string_size(s1) == lean_string_size(s2) && lean_string_eq_cold(s1, s2));
+    if (s1 == s2) return true;
+    size_t sz = lean_string_size(s1);
+    if (sz != lean_string_size(s2)) return false;
+    if (lean_string_cstr(s1)[0] != lean_string_cstr(s2)[0]) return false;
+    return sz <= 2 || lean_string_eq_cold(s1, s2);
 }
 static inline bool lean_string_ne(b_lean_obj_arg s1, b_lean_obj_arg s2) { return !lean_string_eq(s1, s2); }
 LEAN_EXPORT bool lean_string_lt(b_lean_obj_arg s1, b_lean_obj_arg s2);
@@ -1656,10 +1690,19 @@ static inline lean_obj_res lean_nat_succ(b_lean_obj_arg a) {
 }
 
 static inline LEAN_ALWAYS_INLINE lean_obj_res lean_nat_add(b_lean_obj_arg a1, b_lean_obj_arg a2) {
-    if (LEAN_LIKELY(lean_is_scalar(a1) && lean_is_scalar(a2)))
+    if (LEAN_LIKELY(lean_is_scalar(a1) && lean_is_scalar(a2))) {
+#if defined(__GNUC__) || defined(__clang__)
+        size_t r;
+        if (LEAN_LIKELY(!__builtin_add_overflow((size_t)a1 - 1, (size_t)a2, &r)))
+            return (lean_object *)r;
+        else
+            return lean_big_usize_to_nat(lean_unbox(a1) + lean_unbox(a2));
+#else
         return lean_usize_to_nat(lean_unbox(a1) + lean_unbox(a2));
-    else
+#endif
+    } else {
         return lean_nat_big_add(a1, a2);
+    }
 }
 
 static inline LEAN_ALWAYS_INLINE lean_obj_res lean_nat_sub(b_lean_obj_arg a1, b_lean_obj_arg a2) {
@@ -1677,6 +1720,14 @@ static inline LEAN_ALWAYS_INLINE lean_obj_res lean_nat_sub(b_lean_obj_arg a1, b_
 
 static inline LEAN_ALWAYS_INLINE lean_obj_res lean_nat_mul(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     if (LEAN_LIKELY(lean_is_scalar(a1) && lean_is_scalar(a2))) {
+#if defined(__GNUC__) || defined(__clang__)
+        size_t n2 = lean_unbox(a2);
+        size_t r2;
+        if (LEAN_LIKELY(!__builtin_mul_overflow((size_t)a1 - 1, n2, &r2)))
+            return (lean_object *)(r2 | 1);
+        else
+            return lean_nat_overflow_mul(lean_unbox(a1), n2);
+#else
         size_t n1 = lean_unbox(a1);
         if (n1 == 0)
             return a1;
@@ -1686,6 +1737,7 @@ static inline LEAN_ALWAYS_INLINE lean_obj_res lean_nat_mul(b_lean_obj_arg a1, b_
             return lean_box(r);
         else
             return lean_nat_overflow_mul(n1, n2);
+#endif
     } else {
         return lean_nat_big_mul(a1, a2);
     }
@@ -2168,12 +2220,16 @@ static inline uint8_t lean_uint8_shift_right(uint8_t a, uint8_t b) { return a >>
 static inline uint8_t lean_uint8_complement(uint8_t a) { return ~a; }
 static inline uint8_t lean_uint8_neg(uint8_t a) { return -a; }
 static inline uint8_t lean_uint8_log2(uint8_t a) {
+#if defined(__GNUC__) || defined(__clang__)
+    return a < 2 ? 0 : (uint8_t)((sizeof(unsigned) * 8 - 1) - (unsigned)__builtin_clz((unsigned)a));
+#else
     uint8_t res = 0;
     while (a >= 2) {
         res++;
         a /= 2;
     }
     return res;
+#endif
 }
 static inline uint8_t lean_uint8_dec_eq(uint8_t a1, uint8_t a2) { return a1 == a2; }
 static inline uint8_t lean_uint8_dec_lt(uint8_t a1, uint8_t a2) { return a1 < a2; }
@@ -2206,12 +2262,16 @@ static inline uint16_t lean_uint16_shift_right(uint16_t a, uint16_t b) { return 
 static inline uint16_t lean_uint16_complement(uint16_t a) { return ~a; }
 static inline uint16_t lean_uint16_neg(uint16_t a) { return -a; }
 static inline uint16_t lean_uint16_log2(uint16_t a) {
+#if defined(__GNUC__) || defined(__clang__)
+    return a < 2 ? 0 : (uint16_t)((sizeof(unsigned) * 8 - 1) - (unsigned)__builtin_clz((unsigned)a));
+#else
     uint16_t res = 0;
     while (a >= 2) {
         res++;
         a /= 2;
     }
     return res;
+#endif
 }
 static inline uint8_t lean_uint16_dec_eq(uint16_t a1, uint16_t a2) { return a1 == a2; }
 static inline uint8_t lean_uint16_dec_lt(uint16_t a1, uint16_t a2) { return a1 < a2; }
@@ -2243,12 +2303,16 @@ static inline uint32_t lean_uint32_shift_right(uint32_t a, uint32_t b) { return 
 static inline uint32_t lean_uint32_complement(uint32_t a) { return ~a; }
 static inline uint32_t lean_uint32_neg(uint32_t a) { return -a; }
 static inline uint32_t lean_uint32_log2(uint32_t a) {
+#if defined(__GNUC__) || defined(__clang__)
+    return a < 2 ? 0 : (uint32_t)((sizeof(unsigned) * 8 - 1) - (unsigned)__builtin_clz((unsigned)a));
+#else
     uint32_t res = 0;
     while (a >= 2) {
         res++;
         a /= 2;
     }
     return res;
+#endif
 }
 static inline uint8_t lean_uint32_dec_eq(uint32_t a1, uint32_t a2) { return a1 == a2; }
 static inline uint8_t lean_uint32_dec_lt(uint32_t a1, uint32_t a2) { return a1 < a2; }
@@ -2280,12 +2344,16 @@ static inline uint64_t lean_uint64_shift_right(uint64_t a, uint64_t b) { return 
 static inline uint64_t lean_uint64_complement(uint64_t a) { return ~a; }
 static inline uint64_t lean_uint64_neg(uint64_t a) { return -a; }
 static inline uint64_t lean_uint64_log2(uint64_t a) {
+#if defined(__GNUC__) || defined(__clang__)
+    return a < 2 ? 0 : (uint64_t)((sizeof(unsigned long long) * 8 - 1) - (unsigned)__builtin_clzll((unsigned long long)a));
+#else
     uint64_t res = 0;
     while (a >= 2) {
         res++;
         a /= 2;
     }
     return res;
+#endif
 }
 static inline uint8_t lean_uint64_dec_eq(uint64_t a1, uint64_t a2) { return a1 == a2; }
 static inline uint8_t lean_uint64_dec_lt(uint64_t a1, uint64_t a2) { return a1 < a2; }
@@ -2326,12 +2394,16 @@ static inline size_t lean_usize_shift_right(size_t a, size_t b) { return a >> (b
 static inline size_t lean_usize_complement(size_t a) { return ~a; }
 static inline size_t lean_usize_neg(size_t a) { return -a; }
 static inline size_t lean_usize_log2(size_t a) {
+#if defined(__GNUC__) || defined(__clang__)
+    return a < 2 ? 0 : (size_t)((sizeof(unsigned long long) * 8 - 1) - (unsigned)__builtin_clzll((unsigned long long)a));
+#else
     size_t res = 0;
     while (a >= 2) {
         res++;
         a /= 2;
     }
     return res;
+#endif
 }
 static inline uint8_t lean_usize_dec_eq(size_t a1, size_t a2) { return a1 == a2; }
 static inline uint8_t lean_usize_dec_lt(size_t a1, size_t a2) { return a1 < a2; }
@@ -3511,10 +3583,18 @@ typedef struct {
 
 #define LEAN_ONCE_CELL_INITIALIZER { .state = 0, .lock = 0 }
 
+static inline int lean_once_cell_load_acquire(lean_once_cell_t * tok) {
+#ifdef __cplusplus
+    return tok->state.load(std::memory_order_acquire);
+#else
+    return atomic_load_explicit(&tok->state, memory_order_acquire);
+#endif
+}
+
 LEAN_EXPORT lean_object* lean_obj_once_cold(lean_object** loc, lean_once_cell_t* tok, lean_object* (*init)(void));
 
 static inline lean_object* lean_obj_once(lean_object** loc, lean_once_cell_t* tok, lean_object* (*init)(void)) {
-    if (LEAN_LIKELY(tok->state == 1)) {
+    if (LEAN_LIKELY(lean_once_cell_load_acquire(tok) == 1)) {
         return *loc;
     }
     return lean_obj_once_cold(loc, tok, init);
@@ -3523,7 +3603,7 @@ static inline lean_object* lean_obj_once(lean_object** loc, lean_once_cell_t* to
 LEAN_EXPORT uint8_t lean_uint8_once_cold(uint8_t* loc, lean_once_cell_t* tok, uint8_t (*init)(void));
 
 static inline uint8_t lean_uint8_once(uint8_t* loc, lean_once_cell_t* tok, uint8_t (*init)(void)) {
-    if (LEAN_LIKELY(tok->state == 1)) {
+    if (LEAN_LIKELY(lean_once_cell_load_acquire(tok) == 1)) {
         return *loc;
     }
     return lean_uint8_once_cold(loc, tok, init);
@@ -3532,7 +3612,7 @@ static inline uint8_t lean_uint8_once(uint8_t* loc, lean_once_cell_t* tok, uint8
 LEAN_EXPORT uint16_t lean_uint16_once_cold(uint16_t* loc, lean_once_cell_t* tok, uint16_t (*init)(void));
 
 static inline uint16_t lean_uint16_once(uint16_t* loc, lean_once_cell_t* tok, uint16_t (*init)(void)) {
-    if (LEAN_LIKELY(tok->state == 1)) {
+    if (LEAN_LIKELY(lean_once_cell_load_acquire(tok) == 1)) {
         return *loc;
     }
     return lean_uint16_once_cold(loc, tok, init);
@@ -3541,7 +3621,7 @@ static inline uint16_t lean_uint16_once(uint16_t* loc, lean_once_cell_t* tok, ui
 LEAN_EXPORT uint32_t lean_uint32_once_cold(uint32_t* loc, lean_once_cell_t* tok, uint32_t (*init)(void));
 
 static inline uint32_t lean_uint32_once(uint32_t* loc, lean_once_cell_t* tok, uint32_t (*init)(void)) {
-    if (LEAN_LIKELY(tok->state == 1)) {
+    if (LEAN_LIKELY(lean_once_cell_load_acquire(tok) == 1)) {
         return *loc;
     }
     return lean_uint32_once_cold(loc, tok, init);
@@ -3550,7 +3630,7 @@ static inline uint32_t lean_uint32_once(uint32_t* loc, lean_once_cell_t* tok, ui
 LEAN_EXPORT uint64_t lean_uint64_once_cold(uint64_t* loc, lean_once_cell_t* tok, uint64_t (*init)(void));
 
 static inline uint64_t lean_uint64_once(uint64_t* loc, lean_once_cell_t* tok, uint64_t (*init)(void)) {
-    if (LEAN_LIKELY(tok->state == 1)) {
+    if (LEAN_LIKELY(lean_once_cell_load_acquire(tok) == 1)) {
         return *loc;
     }
     return lean_uint64_once_cold(loc, tok, init);
@@ -3559,7 +3639,7 @@ static inline uint64_t lean_uint64_once(uint64_t* loc, lean_once_cell_t* tok, ui
 LEAN_EXPORT size_t lean_usize_once_cold(size_t* loc, lean_once_cell_t* tok, size_t (*init)(void));
 
 static inline size_t lean_usize_once(size_t* loc, lean_once_cell_t* tok, size_t (*init)(void)) {
-    if (LEAN_LIKELY(tok->state == 1)) {
+    if (LEAN_LIKELY(lean_once_cell_load_acquire(tok) == 1)) {
         return *loc;
     }
     return lean_usize_once_cold(loc, tok, init);
@@ -3568,7 +3648,7 @@ static inline size_t lean_usize_once(size_t* loc, lean_once_cell_t* tok, size_t 
 LEAN_EXPORT float lean_float32_once_cold(float* loc, lean_once_cell_t* tok, float (*init)(void));
 
 static inline float lean_float32_once(float* loc, lean_once_cell_t* tok, float (*init)(void)) {
-    if (LEAN_LIKELY(tok->state == 1)) {
+    if (LEAN_LIKELY(lean_once_cell_load_acquire(tok) == 1)) {
         return *loc;
     }
     return lean_float32_once_cold(loc, tok, init);
@@ -3577,7 +3657,7 @@ static inline float lean_float32_once(float* loc, lean_once_cell_t* tok, float (
 LEAN_EXPORT double lean_float_once_cold(double* loc, lean_once_cell_t* tok, double (*init)(void));
 
 static inline double lean_float_once(double* loc, lean_once_cell_t* tok, double (*init)(void)) {
-    if (LEAN_LIKELY(tok->state == 1)) {
+    if (LEAN_LIKELY(lean_once_cell_load_acquire(tok) == 1)) {
         return *loc;
     }
     return lean_float_once_cold(loc, tok, init);
