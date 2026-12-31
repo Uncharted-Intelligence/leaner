@@ -1,0 +1,358 @@
+diff --git a/src/Lean/Elab/Term/TermElabM.lean b/src/Lean/Elab/Term/TermElabM.lean
+index 4d848e0..bc0066f 100644
+--- a/src/Lean/Elab/Term/TermElabM.lean
++++ b/src/Lean/Elab/Term/TermElabM.lean
+@@ -2,6 +2,7 @@
+ Copyright (c) 2019-2025 Microsoft Corporation. All rights reserved.
+ Released under Apache 2.0 license as described in the file LICENSE.
+ Authors: Leonardo de Moura, Sebastian Ullrich
++Modified by Uncharted Intelligence for Leaner (see NOTICE).
+ -/
+ module
+ 
+@@ -762,7 +763,7 @@ def withoutModifyingElabMetaStateWithInfo (x : TermElabM α) : TermElabM α := d
+   Execute `x` but discard changes performed to the state.
+   However, the info trees and messages are not discarded. -/
+ private def withoutModifyingStateWithInfoAndMessagesImpl (x : TermElabM α) : TermElabM α := do
+-  let saved ← saveState
++  let saved ← Turbo.scopeSavedStates saveState
+   try
+     withSaveInfoContext x
+   finally
+@@ -1218,6 +1219,47 @@ Returns whether `className` has a `deriving` handler installed.
+ def hasDerivingHandler (className : Name) : IO Bool := do
+   return (← derivableRef.get).contains className
+ 
++/-- Instance problems whose last attempt was stuck, by metavariable id: the metavariable context
++depth and the instantiated type of that attempt. One bounded table per process, used with
++`synthInstance.stuckMemo`. -/
++builtin_initialize stuckInstancesRef : IO.Ref (MVarIdMap (Nat × Expr)) ← IO.mkRef {}
++
++/-- With `synthInstance.stuckMemo`, whether the local declarations an instance search for `type`
++can read mention no metavariable: those of the free variables of `type` and of the local instances,
++and transitively of their types and values. Uses the DAG-safe `Lean.Meta.fvarsOf` and the cached
++`Lean.Meta.sharedSupport?` so repeated stuck checks across elaboration rounds stay O(|DAG|). -/
++private def dependenciesWithoutMVars (decl : MetavarDecl) (type : Expr) : TermElabM Bool := do
++  let seeds := decl.localInstances.foldl (fun acc li => Meta.fvarsOf li.fvar acc) (Meta.fvarsOf type #[])
++  if seeds.isEmpty then return true
++  let ok ←
++    if Meta.stateAddr (← getLCtx) == Meta.stateAddr decl.lctx then
++      Meta.sharedSupport? seeds
++    else
++      Meta.withLCtx decl.lctx decl.localInstances (Meta.sharedSupport? seeds)
++  return ok.isSome
++
++/-- With `synthInstance.stuckMemo`, whether `instMVar : type` was already stuck at this depth with
++this very type, so that attempting it again cannot help.
++
++Every round of `synthesizeSyntheticMVars` retries each pending instance problem; in a long arithmetic
++expression every numeral's `OfNat ?α n` is attempted again and again while nothing it depends on has
++changed. A search gets stuck when it would have to assign a metavariable of an outer depth, which no
++local declaration it reads can spare it while none of them mentions a metavariable; the outcome is
++then a function of the instantiated type and the depth alone, so `rememberStuck` records such
++attempts and this skips their repetitions. Metavariable ids are only unique within a run, but a stale
++entry with the same type and depth describes an attempt that would be stuck as well. -/
++private def stuckUnchanged (instMVar : MVarId) (type : Expr) : TermElabM Bool := do
++  unless synthInstance.stuckMemo.get (← getOptions) do return false
++  let some (depth, prev) := (← stuckInstancesRef.get).get? instMVar | return false
++  unless depth == (← getMCtx).depth && prev == type do return false
++  dependenciesWithoutMVars (← instMVar.getDecl) type
++
++private def rememberStuck (instMVar : MVarId) (type : Expr) : TermElabM Unit := do
++  unless synthInstance.stuckMemo.get (← getOptions) do return
++  unless ← dependenciesWithoutMVars (← instMVar.getDecl) type do return
++  let depth := (← getMCtx).depth
++  stuckInstancesRef.modify fun m => (if m.size < 4096 then m else {}).insert instMVar (depth, type)
++
+ /--
+   Try to synthesize metavariable using type class resolution.
+   This method assumes the local context and local instances of `instMVar` coincide
+@@ -1234,6 +1276,7 @@ def synthesizeInstMVarCore (instMVar : MVarId) (maxResultSize? : Option Nat := n
+   let instMVarDecl ← getMVarDecl instMVar
+   let type := instMVarDecl.type
+   let type ← instantiateMVars type
++  if ← stuckUnchanged instMVar type then return false
+   let result ← trySynthInstance type maxResultSize?
+   match result with
+   | LOption.some val =>
+@@ -1271,7 +1314,9 @@ def synthesizeInstMVarCore (instMVar : MVarId) (maxResultSize? : Option Nat := n
+       unless (← isDefEq (mkMVar instMVar) val) do
+         throwError "failed to assign synthesized type class instance{indentExpr val}{extraErrorMsg}"
+     return true
+-  | .undef => return false -- we will try later
++  | .undef =>
++    rememberStuck instMVar type
++    return false -- we will try later
+   | .none  =>
+     if (← read).ignoreTCFailures then
+       return false
+@@ -1297,18 +1342,27 @@ def mkCoe (expectedType : Expr) (e : Expr) (f? : Option Expr := none) (errorMsgH
+   withTraceNode `Elab.coe (fun _ => return m!"adding coercion for {e} : {← inferType e} =?= {expectedType}") do
+   try
+     withoutMacroStackAtErr do
+-      match ← coerceCollectingNames? e expectedType with
+-      | .some (eNew, expandedCoeDecls) =>
+-        pushInfoLeaf (.ofCustomInfo {
+-          stx := ← getRef
+-          value := Dynamic.mk <| CoeExpansionTrace.mk expandedCoeDecls
+-        })
+-        return eNew
+-      | .none => failure
+-      | .undef =>
+-        let mvarAux ← mkFreshExprMVar expectedType MetavarKind.syntheticOpaque
+-        registerSyntheticMVarWithCurrRef mvarAux.mvarId! (.coe errorMsgHeader? expectedType e f? mkErrorMsg?)
+-        return mvarAux
++      if (← getInfoState).enabled then
++        match ← coerceCollectingNames? e expectedType with
++        | .some (eNew, expandedCoeDecls) =>
++          pushInfoLeaf (.ofCustomInfo {
++            stx := ← getRef
++            value := Dynamic.mk <| CoeExpansionTrace.mk expandedCoeDecls
++          })
++          return eNew
++        | .none => failure
++        | .undef =>
++          let mvarAux ← mkFreshExprMVar expectedType MetavarKind.syntheticOpaque
++          registerSyntheticMVarWithCurrRef mvarAux.mvarId! (.coe errorMsgHeader? expectedType e f? mkErrorMsg?)
++          return mvarAux
++      else
++        match ← coerce? e expectedType with
++        | .some eNew => return eNew
++        | .none => failure
++        | .undef =>
++          let mvarAux ← mkFreshExprMVar expectedType MetavarKind.syntheticOpaque
++          registerSyntheticMVarWithCurrRef mvarAux.mvarId! (.coe errorMsgHeader? expectedType e f? mkErrorMsg?)
++          return mvarAux
+   catch
+     | .error _ msg =>
+       if let some mkImmedErrorMsg := mkImmedErrorMsg? then
+@@ -1358,12 +1412,35 @@ private def mkSyntheticSorryFor (expectedType? : Option Expr) : TermElabM Expr :
+     | some expectedType => pure expectedType
+   mkLabeledSorry expectedType (synthetic := true) (unique := false)
+ 
++/-- The messages of the command `stopAfterLoggedError` stopped. -/
++builtin_initialize stoppedMessagesRef : IO.Ref (Option MessageLog) ← IO.mkRef none
++
++/-- `log` up to its first error, which is what a command stopped there reports. -/
++def throughFirstError (log : MessageLog) : MessageLog :=
++  let all := log.reported.toArray ++ log.unreported.toArray
++  match all.findIdx? (·.severity == .error) with
++  | some i => { log with reported := {}, unreported := (all.extract 0 (i + 1)).foldl (·.push ·) {} }
++  | none => log
++
++/--
++Ends a command in stop mode (`Turbo.stopMode`) once an error is logged that nothing can discard: no state saved
++before it is left to restore (`Turbo.savedStates`), so the candidate is rejected whatever follows. Called where
++an error has just been logged with recovery on, and where a scope of saved states ends. An interrupt passes
++through every handler, which do not run on it.
++-/
++def stopAfterLoggedError : TermElabM Unit := do
++  unless ← Turbo.stopMode do return
++  unless (← Turbo.savedStates) == 0 && (← MonadLog.hasErrors) do return
++  stoppedMessagesRef.set (some (throughFirstError (← Core.getMessageLog)))
++  throw <| .internal interruptExceptionId
++
+ /--
+   Log the given exception, and create a synthetic sorry for representing the failed
+   elaboration step with exception `ex`.
+ -/
+ def exceptionToSorry (ex : Exception) (expectedType? : Option Expr) : TermElabM Expr := do
+   logException ex
++  stopAfterLoggedError
+   mkSyntheticSorryFor expectedType?
+ 
+ /-- If `mayPostpone == true`, throw `Exception.postpone`. -/
+@@ -1554,12 +1631,14 @@ def addTermInfo (stx : Syntax) (e : Expr) (expectedType? : Option Expr := none)
+     (isBinder := false) (force := false) (isDisplayableTerm := false): TermElabM Expr := do
+   if (← read).inPattern && !force then
+     return mkPatternWithRef e stx
+-  else
++  else if (← getInfoState).enabled then
+     discard <| withInfoContext'
+       (pure ())
+       (fun _ => mkTermInfo elaborator stx e expectedType? lctx? isBinder isDisplayableTerm)
+       (mkPartialTermInfo elaborator stx expectedType? lctx?)
+     return e
++  else
++    return e
+ 
+ def addTermInfo' (stx : Syntax) (e : Expr) (expectedType? : Option Expr := none)
+     (lctx? : Option LocalContext := none) (elaborator := Name.anonymous) (isBinder := false)
+@@ -1594,11 +1673,14 @@ def getBodyInfo? : Info → Option BodyInfo
+ def withTermInfoContext' (elaborator : Name) (stx : Syntax) (x : TermElabM Expr)
+     (expectedType? : Option Expr := none) (lctx? : Option LocalContext := none)
+     (isBinder : Bool := false) (isDisplayableTerm : Bool := false):
+-    TermElabM Expr :=
+-  withInfoContext' stx x
+-    (mkTermInfo elaborator stx (expectedType? := expectedType?) (lctx? := lctx?)
+-      (isBinder := isBinder) (isDisplayableTerm := isDisplayableTerm))
+-    (mkPartialTermInfo elaborator stx (expectedType? := expectedType?) (lctx? := lctx?))
++    TermElabM Expr := do
++  if !(← getInfoState).enabled && !(← read).inPattern then
++    x
++  else
++    withInfoContext' stx x
++      (mkTermInfo elaborator stx (expectedType? := expectedType?) (lctx? := lctx?)
++        (isBinder := isBinder) (isDisplayableTerm := isDisplayableTerm))
++      (mkPartialTermInfo elaborator stx (expectedType? := expectedType?) (lctx? := lctx?))
+ 
+ /--
+ Postpone the elaboration of `stx`, return a metavariable that acts as a placeholder, and
+@@ -1660,12 +1742,52 @@ private def elabUsingElabFnsAux (s : SavedState) (stx : Syntax) (expectedType? :
+           throw ex
+       | _ => throw ex
+ 
++private def elabSingleBuiltinElabFn (elabFn : KeyedDeclsAttribute.AttributeEntry TermElab)
++    (stx : Syntax) (expectedType? : Option Expr) : TermElabM Expr :=
++  try
++    withTermInfoContext' elabFn.declName stx (expectedType? := expectedType?)
++      (try
++        elabFn.value stx expectedType?
++      catch ex => match ex with
++        | .error .. =>
++          if (← read).errToSorry then
++            exceptionToSorry ex expectedType?
++          else
++            throw ex
++        | .internal id _ =>
++          if (← read).errToSorry && id == abortTermExceptionId then
++            exceptionToSorry ex expectedType?
++          else
++            throw ex)
++  catch ex => match ex with
++    | .internal id _ =>
++      if id == unsupportedSyntaxExceptionId then
++        throwError "unexpected syntax{indentD stx}"
++      else
++        throw ex
++    | _ => throw ex
++
+ private def elabUsingElabFns (stx : Syntax) (expectedType? : Option Expr) (catchExPostpone : Bool) : TermElabM Expr := do
+-  let s ← saveState
++  -- `s` is restored when the term postpones or another elaborator takes over, with what its subterms logged.
+   let k := stx.getKind
+   match termElabAttribute.getEntries (← getEnv) k with
+-  | []      => throwError "elaboration function for `{k}` has not been implemented{indentD stx}"
+-  | elabFns => elabUsingElabFnsAux s stx expectedType? catchExPostpone elabFns
++  | [] => throwError "elaboration function for `{k}` has not been implemented{indentD stx}"
++  | [elabFn] =>
++    let e ←
++      if elabFn.isBuiltin && !(catchExPostpone && (← read).mayPostpone) then
++        elabSingleBuiltinElabFn elabFn stx expectedType?
++      else
++        Turbo.scopeSavedStates do
++          let s ← saveState
++          elabUsingElabFnsAux s stx expectedType? catchExPostpone [elabFn]
++    stopAfterLoggedError
++    return e
++  | elabFns =>
++    let e ← Turbo.scopeSavedStates do
++      let s ← saveState
++      elabUsingElabFnsAux s stx expectedType? catchExPostpone elabFns
++    stopAfterLoggedError
++    return e
+ 
+ instance : MonadMacroAdapter TermElabM where
+   getNextMacroScope := return (← getThe Core.State).nextMacroScope
+@@ -1823,41 +1945,51 @@ where
+ private partial def elabTermAux (expectedType? : Option Expr) (catchExPostpone : Bool) (implicitLambda : Bool) : Syntax → TermElabM Expr
+   | .missing => mkSyntheticSorryFor expectedType?
+   | stx => withFreshMacroScope <| withIncRecDepth do
+-    withTraceNode `Elab.step (fun _ => return m!"expected type: {expectedType?}, term\n{stx}")
+-      (tag := stx.getKind.toString) do
+-    checkSystem "elaborator"
+-    checkDeprecatedSyntax stx (← read).macroStack
+-    let env ← getEnv
+-    let result ← match (← liftMacroM (expandMacroImpl? env stx)) with
+-    | some (decl, stxNew?) =>
+-      let stxNew ← liftMacroM <| liftExcept stxNew?
+-      withTermInfoContext' decl stx (expectedType? := expectedType?) <|
+-        withMacroExpansion stx stxNew <|
+-          withRef stxNew <|
+-            elabTermAux expectedType? catchExPostpone implicitLambda stxNew
+-    | _ =>
+-      let useImplicitResult ← if implicitLambda && (← read).implicitLambda then useImplicitLambda stx expectedType? else pure .no
+-      match useImplicitResult with
+-      | .yes expectedType => elabImplicitLambda stx catchExPostpone expectedType
+-      | .no => elabUsingElabFns stx expectedType? catchExPostpone
+-      | .postpone =>
+-        /-
+-        Try to postpone elaboration, and if we cannot postpone anymore disable implicit lambdas.
+-        See comment at `useImplicitLambda`.
+-        -/
+-        if (← read).mayPostpone then
+-          if catchExPostpone then
+-            postponeElabTerm stx expectedType?
+-          else
+-            throwPostpone
++    let runStep : TermElabM Expr := do
++      checkSystem "elaborator"
++      checkDeprecatedSyntax stx (← read).macroStack
++      let env ← getEnv
++      let macroRes? ←
++        if (macroAttribute.getEntries env stx.getKind).isEmpty then
++          pure none
+         else
+-          elabUsingElabFns stx expectedType? catchExPostpone
+-    trace[Elab.step.result] result
+-    pure result
++          liftMacroM (expandMacroImpl? env stx)
++      let result ← match macroRes? with
++      | some (decl, stxNew?) =>
++        let stxNew ← liftMacroM <| liftExcept stxNew?
++        withTermInfoContext' decl stx (expectedType? := expectedType?) <|
++          withMacroExpansion stx stxNew <|
++            withRef stxNew <|
++              elabTermAux expectedType? catchExPostpone implicitLambda stxNew
++      | _ =>
++        let useImplicitResult ← if implicitLambda && (← read).implicitLambda then useImplicitLambda stx expectedType? else pure .no
++        match useImplicitResult with
++        | .yes expectedType => elabImplicitLambda stx catchExPostpone expectedType
++        | .no => elabUsingElabFns stx expectedType? catchExPostpone
++        | .postpone =>
++          /-
++          Try to postpone elaboration, and if we cannot postpone anymore disable implicit lambdas.
++          See comment at `useImplicitLambda`.
++          -/
++          if (← read).mayPostpone then
++            if catchExPostpone then
++              postponeElabTerm stx expectedType?
++            else
++              throwPostpone
++          else
++            elabUsingElabFns stx expectedType? catchExPostpone
++      trace[Elab.step.result] result
++      pure result
++    if (← getOptions).hasTrace then
++      withTraceNode `Elab.step (fun _ => return m!"expected type: {expectedType?}, term\n{stx}")
++        (tag := stx.getKind.toString) runStep
++    else
++      runStep
+ 
+ /-- Store in the `InfoTree` that `e` is a "dot"-completion target. `stx` should cover the entire term. -/
+ def addDotCompletionInfo (stx : Syntax) (e : Expr) (expectedType? : Option Expr) : TermElabM Unit := do
+-  addCompletionInfo <| CompletionInfo.dot { expr := e, stx, lctx := (← getLCtx), elaborator := .anonymous, expectedType? } (expectedType? := expectedType?)
++  if (← getInfoState).enabled then
++    addCompletionInfo <| CompletionInfo.dot { expr := e, stx, lctx := (← getLCtx), elaborator := .anonymous, expectedType? } (expectedType? := expectedType?)
+ 
+ /--
+   Main function for elaborating terms.
+@@ -2020,6 +2152,8 @@ The inserted inlay hint has a hover that denotes the type of the auto-implicit (
+ and can be inserted at `inlayHintPos`.
+ -/
+ def addAutoBoundImplicitsInlayHint (autos : Array Expr) (inlayHintPos : String.Pos.Raw) : TermElabM Unit := do
++  unless (← getInfoState).enabled do
++    return
+   -- If the list of auto-implicits contains a non-type fvar, then the list of auto-implicits will
+   -- also contain an mvar that denotes the type of the non-type fvar.
+   -- For example, the auto-implicit `x` in a type `Foo x` for `Foo.{u} {α : Sort u} (x : α) : Type`
+@@ -2168,7 +2302,8 @@ def throwInvalidExplicitUniversesForLocal {α} (e : Expr) : TermElabM α :=
+   In that case, the third component of the tuple is `explicitLevels`.
+ -/
+ def resolveName (stx : Syntax) (n : Name) (preresolved : List Syntax.Preresolved) (explicitLevels : List Level) (expectedType? : Option Expr := none) : TermElabM (List (Expr × List String × List Level)) := do
+-  addCompletionInfo <| CompletionInfo.id stx stx.getId (danglingDot := false) (← getLCtx) expectedType?
++  if (← getInfoState).enabled then
++    addCompletionInfo <| CompletionInfo.id stx stx.getId (danglingDot := false) (← getLCtx) expectedType?
+   let processLocal (e : Expr) (projs : List String) := do
+     if projs.isEmpty then
+       if explicitLevels.isEmpty then

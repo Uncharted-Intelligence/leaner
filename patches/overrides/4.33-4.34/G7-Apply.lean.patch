@@ -1,0 +1,195 @@
+diff --git a/src/Lean/Meta/Tactic/Apply.lean b/src/Lean/Meta/Tactic/Apply.lean
+index 0b1ce93..65d26d0 100644
+--- a/src/Lean/Meta/Tactic/Apply.lean
++++ b/src/Lean/Meta/Tactic/Apply.lean
+@@ -27,14 +27,19 @@ def getExpectedNumArgs (e : Expr) : MetaM Nat := do
+   pure numArgs
+ 
+ private def throwApplyError {α} (mvarId : MVarId)
+-    (eType : Expr) (conclusionType? : Option Expr) (targetType : Expr)
++    (eType : Expr) (lowerNumArgs : Nat) (targetType : Expr)
+     (term? : Option MessageData) : MetaM α := do
+   throwTacticEx `apply mvarId <| MessageData.ofLazyM (es := #[eType, targetType]) do
++    let conclusionType? ← if lowerNumArgs == 0 then
++      pure none
++    else
++      let (_, _, r) ← forallMetaTelescopeReducing eType (some lowerNumArgs)
++      pure (some r)
+     let conclusionType := conclusionType?.getD eType
+     let note := if conclusionType?.isSome then .note m!"The full type of {term?.getD "the term"} is{indentExpr eType}" else m!""
+     let (conclusionType, targetType) ← addPPExplicitToExposeDiff conclusionType targetType
+     let conclusion := if conclusionType?.isNone then "type" else "conclusion"
+-    return m!"could not unify the {conclusion} of {term?.getD "the term"}{indentExpr conclusionType}\n\
++    addMessageContext m!"could not unify the {conclusion} of {term?.getD "the term"}{indentExpr conclusionType}\n\
+       with the goal{indentExpr targetType}{note}{← mkUnfoldAxiomsNote conclusionType targetType}"
+ 
+ def synthAppInstances (tacticName : Name) (mvarId : MVarId) (mvarsNew : Array Expr) (binderInfos : Array BinderInfo)
+@@ -129,23 +134,37 @@ def postprocessAppMVars (tacticName : Name) (mvarId : MVarId) (newMVars : Array
+   synthAppInstances tacticName mvarId newMVars binderInfos synthAssignedInstances allowSynthFailures
+   -- TODO: default and auto params
+ 
+-private def dependsOnOthers (mvar : Expr) (otherMVars : Array Expr) : MetaM Bool :=
+-  otherMVars.anyM fun otherMVar => do
+-    if mvar == otherMVar then
+-      return false
+-    else
+-      let otherMVarType ← inferType otherMVar
+-      return (otherMVarType.findMVar? fun mvarId => mvarId == mvar.mvarId!).isSome
++private partial def collectExprMVarsExcluding (exclude : MVarId) (e : Expr) (acc : MVarIdSet) : MVarIdSet :=
++  if !e.hasExprMVar then acc
++  else match e with
++  | .mvar id => if id == exclude then acc else acc.insert id
++  | .app f a => collectExprMVarsExcluding exclude a (collectExprMVarsExcluding exclude f acc)
++  | .lam _ d b _ | .forallE _ d b _ =>
++    collectExprMVarsExcluding exclude b (collectExprMVarsExcluding exclude d acc)
++  | .letE _ t v b _ =>
++    collectExprMVarsExcluding exclude b (collectExprMVarsExcluding exclude v (collectExprMVarsExcluding exclude t acc))
++  | .mdata _ b | .proj _ _ b => collectExprMVarsExcluding exclude b acc
++  | _ => acc
+ 
+ /-- Partitions the given mvars in to two arrays (non-deps, deps)
+ according to whether the given mvar depends on other mvars in the array.-/
+-private def partitionDependentMVars (mvars : Array Expr) : MetaM (Array MVarId × Array MVarId) :=
+-  mvars.foldlM (init := (#[], #[])) fun (nonDeps, deps) mvar => do
++private def partitionDependentMVars (mvars : Array Expr) : MetaM (Array MVarId × Array MVarId) := do
++  if mvars.size ≤ 1 then
++    return (mvars.map (·.mvarId!), #[])
++  let mut depSet : MVarIdSet := {}
++  for otherMVar in mvars do
++    let otherType ← inferType otherMVar
++    if otherType.hasExprMVar then
++      depSet := collectExprMVarsExcluding otherMVar.mvarId! otherType depSet
++  let mut nonDeps := Array.mkEmpty mvars.size
++  let mut deps := #[]
++  for mvar in mvars do
+     let currMVarId := mvar.mvarId!
+-    if (← dependsOnOthers mvar mvars) then
+-      return (nonDeps, deps.push currMVarId)
++    if depSet.contains currMVarId then
++      deps := deps.push currMVarId
+     else
+-      return (nonDeps.push currMVarId, deps)
++      nonDeps := nonDeps.push currMVarId
++  return (nonDeps, deps)
+ 
+ private def reorderGoals (mvars : Array Expr) : ApplyNewGoals → MetaM (List MVarId)
+   | ApplyNewGoals.nonDependentFirst => do
+@@ -163,6 +182,64 @@ private def isDefEqApply (approx : Bool) (a b : Expr) : MetaM Bool := do
+   else
+     isDefEqGuarded a b
+ 
++private def applyMatch (mvarId : MVarId) (eType targetType : Expr) (approx : Bool)
++    (term? : Option MessageData) : MetaM (Array Expr × Array BinderInfo) := do
++  -- Fast path: at default transparency with a non-forall target, only a single full telescope
++  -- (`numArgs - 0 = numArgs`) is ever tried, so we avoid running `forallTelescopeReducing` twice.
++  if (← getTransparency) == .default then
++    let targetIsForall ←
++      if targetType.isForall then pure true
++      else pure (← whnfD targetType).isForall
++    if !targetIsForall then
++      let s ← saveState
++      let (newMVars, binderInfos, body) ← forallMetaTelescopeReducing eType
++      let body := if newMVars.isEmpty then eType else body
++      if (← isDefEqApply approx body targetType) then
++        return (newMVars, binderInfos)
++      else
++        s.restore
++        throwApplyError mvarId eType newMVars.size targetType term?
++  let (numArgs, hasMVarHead) ← getExpectedNumArgsAux eType
++  /-
++  The `apply` tactic adds `_`s to `e`, and some of these `_`s become new goals.
++  When `hasMVarHead` is `false` we try different numbers, until we find a type compatible with `targetType`.
++  We used to try only `numArgs-targetTypeNumArgs` when `hasMVarHead = false`, but this is not always correct.
++  For example, consider the following example
++  ```
++  example {α β} [LE_trans β] (x y z : α → β) (h₀ : x ≤ y) (h₁ : y ≤ z) : x ≤ z := by
++    apply le_trans
++    assumption
++    assumption
++  ```
++  In this example, `targetTypeNumArgs = 1` because `LE` for functions is defined as
++  ```
++  instance {α : Type u} {β : Type v} [LE β] : LE (α → β) where
++    le f g := ∀ i, f i ≤ g i
++  ```
++  -/
++  let rangeNumArgs ← if hasMVarHead then
++    pure (numArgs...(numArgs+1))
++  else
++    let targetTypeNumArgs ← getExpectedNumArgs targetType
++    pure ((numArgs - targetTypeNumArgs)...(numArgs+1))
++  /-
++  Auxiliary function for trying to add `n` underscores where `n ∈ [i: rangeNumArgs.stop)`
++  See comment above
++  -/
++  let rec go (i : Nat) : MetaM (Array Expr × Array BinderInfo) := do
++    if i < rangeNumArgs.upper then
++      let s ← saveState
++      let (newMVars, binderInfos, eType) ← forallMetaTelescopeReducing eType i
++      if (← isDefEqApply approx eType targetType) then
++        return (newMVars, binderInfos)
++      else
++        s.restore
++        go (i+1)
++    else
++      throwApplyError mvarId eType rangeNumArgs.lower targetType term?
++    termination_by rangeNumArgs.upper - i
++  go rangeNumArgs.lower
++
+ /--
+ Close the given goal using `apply e`.
+ -/
+@@ -172,52 +249,7 @@ def _root_.Lean.MVarId.apply (mvarId : MVarId) (e : Expr) (cfg : ApplyConfig :=
+     mvarId.checkNotAssigned `apply
+     let targetType ← mvarId.getType
+     let eType      ← inferType e
+-    let (numArgs, hasMVarHead) ← getExpectedNumArgsAux eType
+-    /-
+-    The `apply` tactic adds `_`s to `e`, and some of these `_`s become new goals.
+-    When `hasMVarHead` is `false` we try different numbers, until we find a type compatible with `targetType`.
+-    We used to try only `numArgs-targetTypeNumArgs` when `hasMVarHead = false`, but this is not always correct.
+-    For example, consider the following example
+-    ```
+-    example {α β} [LE_trans β] (x y z : α → β) (h₀ : x ≤ y) (h₁ : y ≤ z) : x ≤ z := by
+-      apply le_trans
+-      assumption
+-      assumption
+-    ```
+-    In this example, `targetTypeNumArgs = 1` because `LE` for functions is defined as
+-    ```
+-    instance {α : Type u} {β : Type v} [LE β] : LE (α → β) where
+-      le f g := ∀ i, f i ≤ g i
+-    ```
+-    -/
+-    let rangeNumArgs ← if hasMVarHead then
+-      pure numArgs...(numArgs+1)
+-    else
+-      let targetTypeNumArgs ← getExpectedNumArgs targetType
+-      pure (numArgs - targetTypeNumArgs)...(numArgs+1)
+-    /-
+-    Auxiliary function for trying to add `n` underscores where `n ∈ [i: rangeNumArgs.stop)`
+-    See comment above
+-    -/
+-    let rec go (i : Nat) : MetaM (Array Expr × Array BinderInfo) := do
+-      if i < rangeNumArgs.upper then
+-        let s ← saveState
+-        let (newMVars, binderInfos, eType) ← forallMetaTelescopeReducing eType i
+-        if (← isDefEqApply cfg.approx eType targetType) then
+-          return (newMVars, binderInfos)
+-        else
+-          s.restore
+-          go (i+1)
+-      else
+-
+-        let conclusionType? ← if rangeNumArgs.lower = 0 then
+-          pure none
+-        else
+-          let (_, _, r) ← forallMetaTelescopeReducing eType (some rangeNumArgs.lower)
+-          pure (some r)
+-        throwApplyError mvarId eType conclusionType? targetType term?
+-      termination_by rangeNumArgs.upper - i
+-    let (newMVars, binderInfos) ← go rangeNumArgs.lower
++    let (newMVars, binderInfos) ← applyMatch mvarId eType targetType cfg.approx term?
+     postprocessAppMVars `apply mvarId newMVars binderInfos cfg.synthAssignedInstances cfg.allowSynthFailures
+     let e ← instantiateMVars e
+     mvarId.assign (mkAppN e newMVars)

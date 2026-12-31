@@ -120,7 +120,7 @@ neither. -/
 @[extern "lean_turbo_hold"] private opaque turboHold (on : Bool) : BaseIO Unit
 
 @[inline] private def turboHoldSafe (on : Bool) : BaseIO Unit :=
-  if Internal.isStage0 () then pure () else turboHold on
+  if !hasTurboRuntime then pure () else turboHold on
 
 /-- Representation-safe opaque carrier compiled as `IRType.tobject` (safe for both scalars and
 heap objects under boxed `lean_apply_1` dispatch). -/

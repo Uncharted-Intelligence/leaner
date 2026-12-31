@@ -1,0 +1,14 @@
+diff --git a/src/runtime/mimalloc.cpp b/src/runtime/mimalloc.cpp
+new file mode 100644
+index 0000000..60383b1
+--- /dev/null
++++ b/src/runtime/mimalloc.cpp
+@@ -0,0 +1,8 @@
++/*
++Copyright (c) 2026 Uncharted Intelligence. All rights reserved.
++Released under Apache 2.0 license as described in the file LICENSE.
++
++Unused on Lean 4.33-4.34 (which link mimalloc v2's `static.c` directly in
++`src/runtime/CMakeLists.txt`). Allocator, TLS, and cascade-free fast paths for
++4.33-4.34 live in `src/runtime/alloc.cpp` and `src/runtime/object.cpp`.
++*/

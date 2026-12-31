@@ -40,7 +40,7 @@ private opaque fastExitCore (code : UInt32) : IO Unit
 /-- Flush stdio and exit immediately via `_exit(2)` (falling back to normal `exit` in stage0 or
 under ASan/LSan) to skip ~180 ms of multi-GB VMA teardown on clean pool/worker exit. -/
 private def fastExit (code : UInt32) : IO Unit := do
-  if Lean.Internal.isStage0 () then IO.Process.exit code.toUInt8
+  if !Lean.hasTurboRuntime then IO.Process.exit code.toUInt8
   else fastExitCore code
 
 /-!

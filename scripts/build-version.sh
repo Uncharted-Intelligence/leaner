@@ -765,7 +765,7 @@ for ver in "${versions[@]}"; do
     cd "$ver_dir"
     "$cmake_bin" --preset release -DUSE_LAKE=OFF -DCHECK_OLEAN_VERSION=ON "${dep_args[@]}" ${lto_args[@]+"${lto_args[@]}"}
     cache_mimalloc_after_configure "$ver_dir"
-    make -j"$jobs" -C build/release stage1
+    LEANER_STAGE0=1 make -j"$jobs" -C build/release stage1
   )
 
   for tool in lean leaner lake; do

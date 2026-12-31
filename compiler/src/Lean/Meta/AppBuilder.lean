@@ -375,8 +375,11 @@ private opaque readsHoldNative (reads : @& ObjectReads) (lctx : @& LocalContext)
 private opaque readsOfNative? (lctx : @& LocalContext) (mctx : @& MetavarContext) (seeds : @& Array Expr) :
     Option ObjectReads
 
-private builtin_initialize nativeReadsEnabled : Bool ←
-  return !Internal.isStage0 () && (← IO.getEnv "LEANER_DISABLE_NATIVE_READS") != some "1"
+private unsafe def nativeReadsEnabledUnsafe : Bool :=
+  hasTurboRuntime && unsafeBaseIO (IO.getEnv "LEANER_DISABLE_NATIVE_READS") != some "1"
+
+@[implemented_by nativeReadsEnabledUnsafe]
+private def nativeReadsEnabled : Bool := false
 
 private unsafe def sameObjectUnsafe {α : Type} (a b : @& α) : Bool := ptrEq a b
 

@@ -360,7 +360,7 @@ neither. -/
 @[extern "lean_turbo_hold"] private opaque turboHold (on : Bool) : BaseIO Unit
 
 @[inline] private def turboHoldSafe (on : Bool) : BaseIO Unit :=
-  if Internal.isStage0 () then pure () else turboHold on
+  if !hasTurboRuntime then pure () else turboHold on
 
 /--
 Evaluates the parser declaration on first use. Imported parsers are numerous and mostly unused by

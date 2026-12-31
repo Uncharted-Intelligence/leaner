@@ -487,7 +487,7 @@ private def regionsToModuleArtifacts (regions : Array CompactedRegion) : Array M
 
 private unsafe def readModuleArtifactRegions (arts : ModuleArtifacts) :
     IO (Array CompactedRegion) := do
-  if Internal.isStage0 () then
+  if !hasTurboRuntime then
     let mut oleanRegions : Array CompactedRegion := #[]
     for partPath in arts.oleanParts do
       let (_, region) ← CompactedRegion.read (α := ModuleData) partPath oleanRegions

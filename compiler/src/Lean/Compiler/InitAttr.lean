@@ -215,7 +215,7 @@ private unsafe def runInitAttrForMod
 private unsafe def runInitAttrs (env : Environment) (opts : Options) : IO Unit := do
   if !(← isInitializerExecutionEnabled) then
     throw <| IO.userError "`enableInitializersExecution` must be run before calling `importModules (loadExts := true)`"
-  let userDynlibs ← if Internal.isStage0 () then pure true else hasUserDynlibs
+  let userDynlibs ← if !hasTurboRuntime then pure true else hasUserDynlibs
   for mod in env.header.modules, modIdx in 0...* do
     let checkNative := userDynlibs || isBuiltinNativeRoot mod.module
     runInitAttrForMod env opts mod modIdx checkNative

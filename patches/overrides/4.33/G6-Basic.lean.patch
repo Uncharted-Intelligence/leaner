@@ -1,5 +1,5 @@
 diff --git a/src/Lean/Meta/Basic.lean b/src/Lean/Meta/Basic.lean
-index b974385..87d771d 100644
+index b974385..b732694 100644
 --- a/src/Lean/Meta/Basic.lean
 +++ b/src/Lean/Meta/Basic.lean
 @@ -2,6 +2,7 @@
@@ -10,19 +10,182 @@ index b974385..87d771d 100644
  -/
  module
  
-@@ -590,6 +591,11 @@ instance : AddMessageContext MetaM where
- protected def saveState : MetaM SavedState :=
-   return { core := (← Core.saveState), «meta» := (← get) }
+@@ -230,6 +231,51 @@ instance : Inhabited ConfigWithKey where  -- #9463
+ def Config.toConfigWithKey (c : Config) : ConfigWithKey :=
+   { config := c }
  
-+/-- `saveState` outside the count a command that stops at its first error keeps (`Core.saveStateUncounted`):
-+for unification, which logs no message a restore would discard. -/
-+def saveStateUncounted : MetaM SavedState :=
-+  return { core := (← Core.saveStateUncounted), «meta» := (← get) }
++@[inline] def ConfigWithKey.setProj (proj : ProjReductionKind) (c : ConfigWithKey) : ConfigWithKey :=
++  { config := { c.config with proj }
++    key := (c.key &&& (~~~((3 : UInt64) <<< 19))) ||| (proj.toUInt64 <<< 19) }
 +
++private abbrev inferTypeKeyMask : UInt64 :=
++  ((0xF : UInt64) <<< 12) ||| ((0x3 : UInt64) <<< 17) ||| ((0x3 : UInt64) <<< 19) ||| ((1 : UInt64) <<< 21)
++
++private abbrev inferTypeKeyTarget : UInt64 :=
++  ((0xF : UInt64) <<< 12) ||| ((2 : UInt64) <<< 19) ||| ((1 : UInt64) <<< 21)
++
++private abbrev implicitKeyMask : UInt64 :=
++  ((0xF : UInt64) <<< 12) ||| ((0x3 : UInt64) <<< 19) ||| ((1 : UInt64) <<< 21)
++
++private abbrev implicitKeyTarget : UInt64 :=
++  ((0xF : UInt64) <<< 12) ||| ((2 : UInt64) <<< 19) ||| ((1 : UInt64) <<< 21)
++
++@[inline] def ConfigWithKey.hasInferTypeConfig (c : ConfigWithKey) : Bool :=
++  (c.key &&& 7) <= 1 && (c.key &&& inferTypeKeyMask) == inferTypeKeyTarget
++
++@[inline] def ConfigWithKey.withInferTypeConfig (c : ConfigWithKey) : ConfigWithKey :=
++  let transp := if (c.key &&& 7) <= 1 then c.config.transparency else .default
++  { config := { c.config with
++      transparency := transp, beta := true, iota := true, zeta := true,
++      zetaHave := true, zetaDelta := true, proj := .yesWithDelta, etaStruct := .all }
++    key := (c.key &&& (~~~(7 ||| inferTypeKeyMask))) ||| transp.toUInt64 ||| inferTypeKeyTarget }
++
++@[inline] def ConfigWithKey.hasImplicitConfig (c : ConfigWithKey) : Bool :=
++  !c.config.transparency.lt .implicit && (c.key &&& implicitKeyMask) == implicitKeyTarget
++
++@[inline] def ConfigWithKey.withImplicitConfig (c : ConfigWithKey) : ConfigWithKey :=
++  let transp := if c.config.transparency.lt .implicit then .implicit else c.config.transparency
++  { config := { c.config with
++      transparency := transp, beta := true, iota := true, zeta := true,
++      zetaHave := true, zetaDelta := true, proj := .yesWithDelta }
++    key := (c.key &&& (~~~(7 ||| implicitKeyMask))) ||| transp.toUInt64 ||| implicitKeyTarget }
++
++@[inline] def ConfigWithKey.hasExactInstancesConfig (c : ConfigWithKey) : Bool :=
++  (c.key &&& 7) == 3 && (c.key &&& implicitKeyMask) == implicitKeyTarget
++
++@[inline] def ConfigWithKey.withExactInstancesConfig (c : ConfigWithKey) : ConfigWithKey :=
++  { config := { c.config with
++      transparency := .instances, beta := true, iota := true, zeta := true,
++      zetaHave := true, zetaDelta := true, proj := .yesWithDelta }
++    key := (c.key &&& (~~~(7 ||| implicitKeyMask))) ||| 3 ||| implicitKeyTarget }
++
+ /--
+ Function parameter information cache.
+ -/
+@@ -324,6 +370,11 @@ structure InfoCacheKey where
+ instance : Hashable InfoCacheKey where
+   hash := private fun { configKey, expr, nargs? } => mixHash (hash configKey) <| mixHash (hash expr) (hash nargs?)
+ 
++private unsafe def sameFailureStateUnsafe {α : Type} (a b : @& α) : Bool := ptrEq a b
++
++@[implemented_by sameFailureStateUnsafe]
++private def sameFailureState {α : Type} (_a _b : @& α) : Bool := false
++
+ -- Remark: we don't need to store `Config.toKey` because typeclass resolution uses a fixed configuration.
+ structure SynthInstanceCacheKey where
+   localInsts        : LocalInstances
+@@ -333,7 +384,15 @@ structure SynthInstanceCacheKey where
+   See issue #2522.
+   -/
+   synthPendingDepth : Nat
+-  deriving Hashable, BEq
++  deriving Hashable
++
++def instBEqSynthInstanceCacheKey.beq (a b : SynthInstanceCacheKey) : Bool :=
++  a.synthPendingDepth == b.synthPendingDepth &&
++  a.type == b.type &&
++  (sameFailureState a.localInsts b.localInsts || a.localInsts == b.localInsts)
++
++instance instBEqSynthInstanceCacheKey : BEq SynthInstanceCacheKey where
++  beq := instBEqSynthInstanceCacheKey.beq
+ 
+ /-- Resulting type for `abstractMVars` -/
+ structure AbstractMVarsResult where
+@@ -580,6 +639,10 @@ instance : MonadMCtx MetaM where
+   getMCtx    := return (← get).mctx
+   modifyMCtx f := modify fun s => { s with mctx := f s.mctx }
+ 
++private def emptyDefEqCache : DefEqCache := {}
++private def emptyMetaCache : Cache := {}
++private def emptyPostponed : PersistentArray PostponedEntry := {}
++
+ instance : MonadEnv MetaM where
+   getEnv      := return (← getThe Core.State).env
+   modifyEnv f := do modifyThe Core.State fun s => { s with env := f s.env, cache := {} }; modify fun s => { s with cache := {} }
+@@ -588,11 +651,22 @@ instance : AddMessageContext MetaM where
+   addMessageContext := addMessageContextFull
+ 
+ protected def saveState : MetaM SavedState :=
+-  return { core := (← Core.saveState), «meta» := (← get) }
++  return { core := (← Core.saveState), «meta» := { (← get) with cache := emptyMetaCache } }
++
++/-- `saveState` outside the count a command that stops at its first error keeps (`Core.saveStateUncounted`):
++for unification, which logs no message a restore would discard. Drops `cache` (never restored by
++`SavedState.restore`) so live `Meta.State.cache` maps keep RC=1 for in-place updates. -/
++def saveStateUncounted : MetaM SavedState :=
++  return { core := (← Core.saveStateUncounted), «meta» := { (← get) with cache := emptyMetaCache } }
+ 
  /-- Restore backtrackable parts of the state. -/
  def SavedState.restore (b : SavedState) : MetaM Unit := do
    b.core.restore
-@@ -2139,27 +2145,35 @@ def setInlineAttribute (declName : Name) (kind := Compiler.InlineAttributeKind.i
++  let s ← get
++  if sameFailureState s.mctx b.meta.mctx &&
++     sameFailureState s.zetaDeltaFVarIds b.meta.zetaDeltaFVarIds &&
++     sameFailureState s.postponed b.meta.postponed then
++    return ()
+   modify fun s => { s with mctx := b.meta.mctx, zetaDeltaFVarIds := b.meta.zetaDeltaFVarIds, postponed := b.meta.postponed }
+ 
+ @[specialize, inherit_doc Core.withRestoreOrSaveFull]
+@@ -650,7 +724,7 @@ variable [MonadControlT MetaM n] [Monad n]
+   modify fun { mctx, cache, zetaDeltaFVarIds, postponed, diag } => { mctx, cache := f cache, zetaDeltaFVarIds, postponed, diag }
+ 
+ def resetCache : MetaM Unit :=
+-  modifyCache fun _ => {}
++  modifyCache fun _ => emptyMetaCache
+ 
+ @[inline] def modifyInferTypeCache (f : InferTypeCache → InferTypeCache) : MetaM Unit :=
+   modifyCache fun ⟨ic, c1, c2, c3, c4, c5⟩ => ⟨f ic, c1, c2, c3, c4, c5⟩
+@@ -674,8 +748,13 @@ def mkDefEqCacheKey (lhs rhs : Expr) : MetaM DefEqCacheKey := do
+ def mkInfoCacheKey (expr : Expr) (nargs? : Option Nat) : MetaM InfoCacheKey :=
+   return { expr, nargs?, configKey := (← read).configKey }
+ 
+-@[inline] def resetDefEqPermCaches : MetaM Unit :=
+-  modifyDefEqPermCache fun _ => {}
++@[inline] def mkInfoCacheKeyWith (configKey : UInt64) (expr : Expr) (nargs? : Option Nat) : InfoCacheKey :=
++  { expr, nargs?, configKey }
++
++@[inline] def resetDefEqPermCaches : MetaM Unit := do
++  let st ← get
++  unless sameFailureState st.cache.defEqPerm emptyDefEqCache do
++    modifyDefEqPermCache fun _ => emptyDefEqCache
+ 
+ @[inline] def resetSynthInstanceCache : MetaM Unit :=
+   modifyCache fun c => {c with synthInstance := {}}
+@@ -730,7 +809,7 @@ def getConfig : MetaM Config :=
+ 
+ @[inline]
+ def getConfigWithKey : MetaM ConfigWithKey :=
+-  return (← getConfig).toConfigWithKey
++  return (← read).keyedConfig
+ 
+ /-- Return the array of postponed universe level constraints. -/
+ @[inline]
+@@ -839,6 +918,14 @@ set_option compiler.ignoreBorrowAnnotation true in
+ set_option compiler.ignoreBorrowAnnotation true in
+ @[extern "lean_synth_pending"] protected opaque synthPending : MVarId → MetaM Bool
+ 
++set_option compiler.ignoreBorrowAnnotation true in
++/-- Fast per-thread cached constant-kind bitmask (callers MUST gate on `synthInstance.sharedScope != 0`
++for stage0 bootstrap safety).
++Bitmask: `0x80` present | `0x01` isProjFn | `0x02` isMatcher | `0x04` isRecOrQuotOrAux |
++`0x08` isInduct | `0x10` isCtor | `0x20` isAxiom | `0x40` isDefn. Returns `0` if absent. -/
++@[extern "lean_meta_get_const_kind_flags"]
++opaque getConstKindFlags (env : Environment) (name : Name) : BaseIO UInt8
++
+ def whnfForall (e : Expr) : MetaM Expr := do
+   let e' ← whnf e
+   if e'.isForall then pure e' else pure e
+@@ -1168,8 +1255,7 @@ def elimMVarDeps (xs : Array Expr) (e : Expr) (preserveOrder : Bool := false) :
+ 
+ @[inline] def withConfigWithKey (c : ConfigWithKey) : n α → n α :=
+   mapMetaM <| withReader fun ctx =>
+-    let config := c.config
+-    { ctx with keyedConfig := { config } }
++    { ctx with keyedConfig := c }
+ 
+ @[inline] def withCanUnfoldPred (p : Config → ConstantInfo → CoreM Bool) : n α → n α :=
+   mapMetaM <| withReader (fun ctx => { ctx with canUnfold? := p })
+@@ -2139,27 +2225,35 @@ def setInlineAttribute (declName : Name) (kind := Compiler.InlineAttributeKind.i
    | .ok env    => setEnv env
    | .error msg => throwError msg
  
@@ -74,7 +237,7 @@ index b974385..87d771d 100644
  
  /-- Given `e` of the form `fun (a_1 : A_1) ... (a_n : A_n) => t[a_1, ..., a_n]` and `p_1 : A_1, ... p_n : A_n`, return `t[p_1, ..., p_n]`.
     It uses `whnf` to reduce `e` if it is not a lambda -/
-@@ -2248,7 +2262,7 @@ def ppExprWithInfos (e : Expr) : MetaM FormatWithInfos := do
+@@ -2248,7 +2342,7 @@ def ppExprWithInfos (e : Expr) : MetaM FormatWithInfos := do
  /-- Pretty-print the given expression. -/
  def ppExpr (e : Expr) : MetaM Format := (·.fmt) <$> ppExprWithInfos e
  
@@ -83,7 +246,17 @@ index b974385..87d771d 100644
    let s ← saveState
    try x catch _ => s.restore; y ()
  
-@@ -2436,7 +2450,7 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
+@@ -2354,7 +2448,8 @@ def getNumPostponed : MetaM Nat := do
+ 
+ def getResetPostponed : MetaM (PersistentArray PostponedEntry) := do
+   let ps ← getPostponed
+-  setPostponed {}
++  unless ps.isEmpty do
++    setPostponed emptyPostponed
+   return ps
+ 
+ /-- Annotate any constant and sort in `e` that satisfies `p` with `pp.universes true` -/
+@@ -2436,7 +2531,7 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
    are not sure whether `x` really succeeded or not.
  -/
  @[specialize] def checkpointDefEq (x : MetaM Bool) (mayPostpone : Bool := true) : MetaM Bool := do
@@ -92,7 +265,30 @@ index b974385..87d771d 100644
    /-
      It is not safe to use the `isDefEq` cache between different `isDefEq` calls.
      Reason: different configuration settings, and result depends on the state of the `MetavarContext`
-@@ -2470,9 +2484,90 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
+@@ -2446,13 +2541,19 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
+     See issue #1102 for an example that triggers an exponential blowup if we don't use this more
+     aggressive form of caching.
+   -/
+-  modifyDefEqTransientCache fun _ => {}
++  let st ← get
++  unless sameFailureState st.cache.defEqTrans emptyDefEqCache do
++    modifyDefEqTransientCache fun _ => emptyDefEqCache
+   let postponed ← getResetPostponed
+   try
+     if (← x) then
+       if (← processPostponed mayPostpone) then
+-        let newPostponed ← getPostponed
+-        setPostponed (postponed ++ newPostponed)
++        unless postponed.isEmpty do
++          let newPostponed ← getPostponed
++          if newPostponed.isEmpty then
++            setPostponed postponed
++          else
++            setPostponed (postponed ++ newPostponed)
+         return true
+       else
+         s.restore
+@@ -2470,9 +2571,118 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
  def isLevelDefEq (u v : Level) : MetaM Bool :=
    checkpointDefEq (mayPostpone := true) <| Meta.isLevelDefEqAux u v
  
@@ -110,10 +306,35 @@ index b974385..87d771d 100644
 +@[extern "lean_turbo_defeq_failures_release"]
 +opaque releaseDefEqFailures : BaseIO Bool
 +
-+private unsafe def sameFailureStateUnsafe {α : Type} (a b : @& α) : Bool := ptrEq a b
++@[extern "lean_turbo_hot_opts_find"]
++private opaque hotOptsFind (opts : @& Options) : BaseIO UInt64
 +
-+@[implemented_by sameFailureStateUnsafe]
-+private def sameFailureState {α : Type} (_a _b : @& α) : Bool := false
++@[extern "lean_turbo_hot_opts_store"]
++private opaque hotOptsStore (opts : @& Options) (packed : UInt64) : BaseIO Bool
++
++@[inline] def isCheckedRun (opts : Options) : Bool :=
++  opts.get `synthInstance.sharedScope (0 : Nat) != 0
++
++/-- Packed hot `MetaM` option flags for checked runs (`synthInstance.sharedScope != 0`).
++Bit 0 is always 1 (non-zero sentinel); bits 1..9 cache hot `Options` lookups per `Options` pointer. -/
++def getHotMetaOpts (opts : Options) : BaseIO UInt64 := do
++  let cached ← hotOptsFind opts
++  if cached != 0 then return cached
++  let mut bits : UInt64 := 1
++  if opts.getBool `backward.isDefEq.lazyWhnfCore true then bits := bits ||| ((1 : UInt64) <<< 1)
++  if opts.getBool `backward.isDefEq.respectTransparency true then bits := bits ||| ((1 : UInt64) <<< 2)
++  if opts.getBool `backward.isDefEq.implicitBump true then bits := bits ||| ((1 : UInt64) <<< 3)
++  if opts.getBool `backward.isDefEq.respectTransparency.types true then bits := bits ||| ((1 : UInt64) <<< 4)
++  if opts.getBool `backward.isDefEq.throwOnStuckAfterApp false then bits := bits ||| ((1 : UInt64) <<< 5)
++  if opts.getBool `smartUnfolding true then bits := bits ||| ((1 : UInt64) <<< 6)
++  if opts.getBool `backward.whnf.reducibleClassField true then bits := bits ||| ((1 : UInt64) <<< 7)
++  if opts.getBool `synthInstance.sharedDefEqWorkAdmission false then bits := bits ||| ((1 : UInt64) <<< 8)
++  if opts.getBool `whnf.openTermCache false then bits := bits ||| ((1 : UInt64) <<< 9)
++  discard <| hotOptsStore opts bits
++  return bits
++
++@[inline] def getHotMetaOptsIfChecked (opts : Options) : BaseIO UInt64 :=
++  if isCheckedRun opts then getHotMetaOpts opts else return 0
 +
 +/-- Cross-version helper: whether a custom unfolding predicate is active in `ctx`. -/
 +@[inline] def Context.hasCustomCanUnfoldPredicate (ctx : Context) : Bool :=
@@ -176,16 +397,19 @@ index b974385..87d771d 100644
 -def isExprDefEq (t s : Expr) : MetaM Bool :=
 -  withReader (fun ctx => { ctx with defEqCtx? := some { lhs := t, rhs := s, lctx := ctx.lctx, localInstances := ctx.localInstances } }) do
 +def isExprDefEq (t s : Expr) : MetaM Bool := do
++  let opts ← getOptions
++  if !opts.hasTrace && (sameFailureState t s || t == s) then
++    return true
 +  -- The memo's natives are read only in checked runs: the bootstrap compiler interprets this function.
-+  let checked := (← getOptions).get `synthInstance.sharedScope (0 : Nat) != 0
++  let checked := isCheckedRun opts
 +  if checked then
 +    if ← remembersDefEqFailure t s then return false
-+  let start ← IO.getNumHeartbeats
++  let start ← if checked then IO.getNumHeartbeats else pure 0
 +  let result ← withReader (fun ctx => { ctx with defEqCtx? := some { lhs := t, rhs := s, lctx := ctx.lctx, localInstances := ctx.localInstances } }) do
      /-
      The following `resetDefEqPermCaches` is a workaround. Without it the test suite fails, and we probably cannot compile complex libraries such as Mathlib.
      TODO: investigate why we need this reset.
-@@ -2494,6 +2589,11 @@ def isExprDefEq (t s : Expr) : MetaM Bool :=
+@@ -2494,6 +2704,11 @@ def isExprDefEq (t s : Expr) : MetaM Bool :=
      -/
      resetDefEqPermCaches
      checkpointDefEq (mayPostpone := true) <| Meta.isExprDefEqAux t s

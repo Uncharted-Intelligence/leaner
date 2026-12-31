@@ -1,0 +1,14 @@
+diff --git a/src/Lean/Elab/Tactic/Rewrite.lean b/src/Lean/Elab/Tactic/Rewrite.lean
+index 1b3cfa8..f456dc9 100644
+--- a/src/Lean/Elab/Tactic/Rewrite.lean
++++ b/src/Lean/Elab/Tactic/Rewrite.lean
+@@ -96,7 +96,8 @@ def withRWRulesSeq (token : Syntax) (rwRulesSeqStx : Syntax) (x : (symm : Bool)
+             let rec go : List Name →  TacticM Unit
+               | [] => throwError m!"Failed to rewrite using equation theorems for `{.ofConstName declName}`" ++ hint
+               | eqThm::eqThms => (x symm (mkCIdentFrom id eqThm)) <|> go eqThms
+-            discard <| Term.addTermInfo id (← mkConstWithFreshMVarLevels declName) (lctx? := ← getLCtx)
++            if (← getInfoState).enabled then
++              discard <| Term.addTermInfo id (← mkConstWithFreshMVarLevels declName) (lctx? := ← getLCtx)
+             go eqThms.toList
+         match term with
+         | `($id:ident)  => processId id

@@ -1344,15 +1344,28 @@ private opaque isLazyExtSlot (slot : @& EnvExtensionState) (sentinel : @& NonSca
 @[extern "lean_turbo_is_lazy_ext_slot_forced"]
 private opaque isLazyExtSlotForced (slot : @& EnvExtensionState) (sentinel : @& NonScalar) : Bool
 
-/-- Stage0-safe O(1) lazy-slot check: in `stage0`, `Internal.isStage0 ()` is `true` so the
-interpreter never touches the new `lean_turbo_is_lazy_ext_slot` extern; in `stage1`, it
-constant-folds to `false` with zero runtime overhead. -/
+/-- `true` iff the running process has Leaner's native `lean_turbo_*` and runtime fast-path
+symbols. Returns `false` in `stage0` (`LEAN_IS_STAGE0=1`) and when a stock upstream Lean binary
+compiles `stage1` under `scripts/build-version.sh` (`LEANER_STAGE0=1`). Compiled into a static
+`uint8_t` constant initialized once at startup (single L1 load, zero allocation, zero `IO.Ref`). -/
+private unsafe def hasTurboRuntimeUnsafe : Bool :=
+  if Internal.isStage0 () then
+    false
+  else
+    unsafeBaseIO (IO.getEnv "LEANER_STAGE0") != some "1"
+
+@[implemented_by hasTurboRuntimeUnsafe]
+def hasTurboRuntime : Bool := false
+
+/-- Stage0-safe O(1) lazy-slot check: returns `false` when interpreted by `stage0` or stock
+upstream `PREV_STAGE` (`!hasTurboRuntime`) so the interpreter never touches the new
+`lean_turbo_is_lazy_ext_slot` extern; in compiled `stage1`, checks a single L1 static byte. -/
 @[inline] private def isLazyExtSlotSafe (slot : @& EnvExtensionState) : Bool :=
-  if Internal.isStage0 () then false else isLazyExtSlot slot lazyExtSlotSentinel
+  if hasTurboRuntime then isLazyExtSlot slot lazyExtSlotSentinel else false
 
 /-- Stage0-safe O(1) check whether a `LazyExtSlot` has already been evaluated. -/
 @[inline] private def isLazyExtSlotForcedSafe (slot : @& EnvExtensionState) : Bool :=
-  if Internal.isStage0 () then false else isLazyExtSlotForced slot lazyExtSlotSentinel
+  if hasTurboRuntime then isLazyExtSlotForced slot lazyExtSlotSentinel else false
 
 /--
 Private wrapper stored in `Kernel.Environment.extensions[idx]` for Tier-2 pure persistent extensions
@@ -1886,7 +1899,7 @@ and defer Tier-2 extensions lazily via `LazyExtSlot`. -/
 def registerPurePersistentEnvExtension (name : Name)
     (addImportedPure : Array (Array EnvExtensionEntry) → EnvExtensionState)
     (isScoped := false) (emptyExportWhenUntouched := false) : IO Unit := do
-  if Internal.isStage0 () then return
+  if !hasTurboRuntime then return
   pureExtInfoRef.modify (·.insert name { addImportedPure, isScoped, emptyExportWhenUntouched })
 
 -- Helper structure to enable cyclic default values of `exportEntriesFn` and `exportEntriesFnEx`.
@@ -1988,7 +2001,7 @@ Loads the module data from the given file names. The files must be (a prefix of)
 -/
 def readModuleDataParts (fnames : Array System.FilePath) :
     IO (Array (ModuleData × CompactedRegion)) := do
-  if Internal.isStage0 () then
+  if !hasTurboRuntime then
     let mut depRegions : Array CompactedRegion := #[]
     let mut result : Array (ModuleData × CompactedRegion) := #[]
     for fname in fnames do
@@ -2048,7 +2061,7 @@ Returns an `OLeanEntries` of arrays mapping extension names to their exported da
 private def computeExtEntries (env : Environment) :
     IO (OLeanEntries (Array (Name × Array EnvExtensionEntry))) := do
   let pExts ← persistentEnvExtensionsRef.get
-  let pureInfo ← if Internal.isStage0 () then pure {} else pureExtInfoRef.get
+  let pureInfo ← if !hasTurboRuntime then pure {} else pureExtInfoRef.get
   let allEntries := pExts.map fun (pExt : PersistentEnvExtension EnvExtensionEntry EnvExtensionEntry EnvExtensionState) =>
     let asyncMode := match pExt.toEnvExtension.asyncMode with
       | .async _ => .sync
@@ -2322,7 +2335,7 @@ private partial def finalizePersistentExtensions (env : Environment) (mods : Arr
     (leakEnv : Bool := false)
     (unmatched? : Option (Array (Nat × Name × Array EnvExtensionEntry)) := none) : IO Environment := do
   let pExtDescrs0 ← persistentEnvExtensionsRef.get
-  let pureInfo0 ← if Internal.isStage0 () then pure {} else pureExtInfoRef.get
+  let pureInfo0 ← if !hasTurboRuntime then pure {} else pureExtInfoRef.get
   let parallel := mods.size ≥ 16
   -- Find `regularInitAttr` boundary so Phase A Tier-1 tasks run before `runInitAttrs` and
   -- Phase C Tier-1 tasks (`instanceExtension`, `simpExtension`, `congrExtension`, ...) overlap
@@ -2386,7 +2399,7 @@ where
           env := env.setCheckedSync { env.base.private with extensions := exts }
           -- See comment at `updateEnvAttributesRef`
           env ← updateEnvAttributes env
-          pureInfo ← if Internal.isStage0 () then pure {} else pureExtInfoRef.get
+          pureInfo ← if !hasTurboRuntime then pure {} else pureExtInfoRef.get
         if extDescr.name == `Lean.regularInitAttr then
           let pExtDescrsNow ← persistentEnvExtensionsRef.get
           tier1Tasks ← launchTier1Tasks env pExtDescrsNow pureInfo (i + 1) pExtDescrsNow.size parallel
@@ -2479,7 +2492,7 @@ private def readRegionIfExists (fname : System.FilePath) (deps : Array Compacted
 
 private def readModuleDataPartsOfMod (mod : Name) (mFile : System.FilePath) :
     IO (Array (ModuleData × CompactedRegion)) := do
-  if Internal.isStage0 () then
+  if !hasTurboRuntime then
     let some main ← readRegionIfExists mFile #[]
       | throw <| IO.userError s!"object file '{mFile}' of module {mod} does not exist"
     if !main.1.isModule then
@@ -2506,7 +2519,7 @@ private def readModuleDataPartsOfMod (mod : Name) (mFile : System.FilePath) :
 private def readIRPartsOfMod (mFile : System.FilePath) : IO (Array (ModuleData × CompactedRegion)) := do
   let irSigFile := mFile.withExtension "ir.sig"
   let irFile := mFile.withExtension "ir"
-  if Internal.isStage0 () then
+  if !hasTurboRuntime then
     let some irSig ← readRegionIfExists irSigFile #[] | return #[]
     let ir ← unsafe CompactedRegion.read (α := ModuleData) irFile #[irSig.2]
     return #[irSig, ir]
@@ -2980,7 +2993,7 @@ private opaque buildImportConstantsNative
 exact `Std.HashMap` bucket counts, `AssocList.cons` order, and duplicate resolution. -/
 private def buildFreshImportConstants (s : ImportState) (moduleData irData : Array ModuleData)
     (numConsts numExtra : Nat) (premarkPersistent : Bool) : IO ImportConstantMaps := do
-  if Internal.isStage0 () then
+  if !hasTurboRuntime then
     return ← appendImportConstants s moduleData irData 0 (emptyImportConstantMaps numConsts numExtra)
   let numConstBuckets := (Std.DHashMap.Internal.numBucketsForCapacity numConsts).nextPowerOfTwo
   let numIdxBuckets := (Std.DHashMap.Internal.numBucketsForCapacity (numConsts + numExtra)).nextPowerOfTwo

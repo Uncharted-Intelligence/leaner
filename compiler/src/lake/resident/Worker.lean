@@ -83,7 +83,7 @@ private partial def finishRemainingExtensionsInChild
     (env : Environment) (mods : Array ModuleData) (opts : Options)
     (preFinalized : Array Bool) (initModIdxs : Array Nat)
     (unmatched : Array (Nat × Name × Array EnvExtensionEntry)) : IO Environment := do
-  let pureInfo0 ← if Internal.isStage0 () then pure {} else pureExtInfoRef.get
+  let pureInfo0 ← if !hasTurboRuntime then pure {} else pureExtInfoRef.get
   loop 0 env pureInfo0
 where
   loop (i : Nat) (env : Environment) (pureInfo : Std.HashMap Name PureExtInfo) : IO Environment := do
@@ -124,7 +124,7 @@ where
           let exts ← setImportedEntriesFromUnmatched env.base.private.extensions mods.size prevSize unmatched
           env := env.setCheckedSync { env.base.private with extensions := exts }
           env ← updateEnvAttributes env
-          pureInfo ← if Internal.isStage0 () then pure {} else pureExtInfoRef.get
+          pureInfo ← if !hasTurboRuntime then pure {} else pureExtInfoRef.get
       loop (i + 1) env pureInfo
     else
       return env
@@ -283,7 +283,7 @@ private def prepareExactParent (s : ImportState) (imports : Array Import) (_opts
   }
   let initModIdxs := getRegularInitAttrModIdxs env
   let pExtDescrs ← persistentEnvExtensionsRef.get
-  let pureInfo ← if Internal.isStage0 () then pure {} else pureExtInfoRef.get
+  let pureInfo ← if !hasTurboRuntime then pure {} else pureExtInfoRef.get
   let parallel := moduleData.size ≥ 16
   let tier1Tasks ← launchTier1Tasks env pExtDescrs pureInfo 0 pExtDescrs.size parallel
   let mut preFinalized := Array.replicate pExtDescrs.size false
@@ -358,7 +358,7 @@ private def buildPrefixState (prefixImports : Array Import) (level : OLeanLevel)
       else false
     if hasMain || hasIR then
       prefixInitModIdxs := prefixInitModIdxs.push modIdx
-  let pureInfo ← if Internal.isStage0 () then pure {} else pureExtInfoRef.get
+  let pureInfo ← if !hasTurboRuntime then pure {} else pureExtInfoRef.get
   let parallel := moduleData.size ≥ 16
   let mut tasks : Std.HashMap Nat (Task EnvExtensionState) := {}
   if parallel then
@@ -541,7 +541,7 @@ private def finalizePrefixInChild (saved : PrefixState) (traversal : ImportState
   -- Pre-populate pure builtin extensions using parent's cached states (O(1) when untouched by
   -- suffix, O(|suffix|) incremental fold for `instanceExtension`/`simpExtension`/`coeExt`), and
   -- lazy-slot Tier-2 pure extensions before running the remaining non-pure + user `[init]` loop.
-  let pureInfo ← if Internal.isStage0 () then pure {} else pureExtInfoRef.get
+  let pureInfo ← if !hasTurboRuntime then pure {} else pureExtInfoRef.get
   let mut preFinalized := Array.replicate pExtDescrs.size false
   for h : i in *...pExtDescrs.size do
     let extDescr := pExtDescrs[i]

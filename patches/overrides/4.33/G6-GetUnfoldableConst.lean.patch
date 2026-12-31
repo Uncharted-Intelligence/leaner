@@ -1,5 +1,5 @@
 diff --git a/src/Lean/Meta/GetUnfoldableConst.lean b/src/Lean/Meta/GetUnfoldableConst.lean
-index 3fae729..951b10f 100644
+index 3fae729..5b5d5b3 100644
 --- a/src/Lean/Meta/GetUnfoldableConst.lean
 +++ b/src/Lean/Meta/GetUnfoldableConst.lean
 @@ -2,6 +2,7 @@
@@ -46,7 +46,7 @@ index 3fae729..951b10f 100644
  /--
  Look up a constant name, returning the `ConstantInfo`
  if it is a def/theorem that should be unfolded at the current reducibility settings,
-@@ -46,11 +76,30 @@ This is part of the implementation of `whnf`.
+@@ -46,20 +76,52 @@ This is part of the implementation of `whnf`.
  External users wanting to look up names should be using `Lean.getConstInfo`.
  -/
  def getUnfoldableConst? (constName : Name) : MetaM (Option ConstantInfo) := do
@@ -62,7 +62,11 @@ index 3fae729..951b10f 100644
 +  let answer ← getUnfoldableConstCore? constName
 +  discard <| unfoldableStore constName env setting answer
 +  return answer
-+
+ 
+-/--
+-As with `getUnfoldableConst?` but return `none` instead of failing if the constant is not found.
+--/
+-def getUnfoldableConstNoEx? (constName : Name) : MetaM (Option ConstantInfo) := do
 +/-- The setting under which the memo keeps the smart unfolding definition of a constant. The settings of
 +`getUnfoldableConst?` are below it. -/
 +def smartUnfoldingLookup : UInt64 := 32
@@ -79,6 +83,28 @@ index 3fae729..951b10f 100644
 +  let answer := find env
 +  discard <| unfoldableStore declName env lookup answer
 +  return answer
++
++private def getUnfoldableConstNoExCore? (constName : Name) : MetaM (Option ConstantInfo) := do
+   match (← getEnv).find? constName with
+   | some (.thmInfo _)          => return none
+   | some (info@(.defnInfo _)) => if (← canUnfold info) then return info else return none
+   | some (.axiomInfo _)       => recordUnfoldAxiom constName; return none
+   | _                         => return none
  
- /--
- As with `getUnfoldableConst?` but return `none` instead of failing if the constant is not found.
++/--
++As with `getUnfoldableConst?` but return `none` instead of failing if the constant is not found.
++-/
++def getUnfoldableConstNoEx? (constName : Name) : MetaM (Option ConstantInfo) := do
++  let setting ← unfoldableSetting
++  if setting == 0 || (← isDiagnosticsEnabled) then
++    return ← getUnfoldableConstNoExCore? constName
++  -- Offset by 16 (disjoint from `getUnfoldableConst?` settings 1..12 and `smartUnfoldingLookup` 32)
++  -- so missing-constant `none` entries never mask `getUnfoldableConst?` unknown-constant errors.
++  let noExSetting := setting + 16
++  let env ← getEnv
++  if let some answer ← unfoldableFind constName env noExSetting then return answer
++  let answer ← getUnfoldableConstNoExCore? constName
++  discard <| unfoldableStore constName env noExSetting answer
++  return answer
++
+ end Meta
