@@ -176,12 +176,21 @@ private def leanerOnlyDecls : NameSet :=
   |>.insert `Lean.Options.natNeZero
   |>.insert `Lake.Job.taskPrio
   |>.insert (mkPrivateNameCore `Lean.MetavarContext `Lean.instantiateMVarsCoreFast)
-  |>.insert (mkPrivateNameCore `Lean.Environment `Lean.Environment.turboHold)
+  |>.insert (mkPrivateNameCore `Lean.MetavarContext `Lean.sameMCtxUnsafe)
+  |>.insert (mkPrivateNameCore `Lean.Environment `Lean.turboHold)
   |>.insert (mkPrivateNameCore `Lean.ExtraModUses `Lean.aliasForMemos)
   |>.insert (mkPrivateNameCore `Lean.ExtraModUses `Lean.extraModUses.record)
   |>.insert `Lean.Meta.noteCachePutBack
   |>.insert `Lean.Meta.noteCountedRead
   |>.insert `Lean.Meta.readCounts
+  |>.insert `Lean.Meta.LazyDiscrTree.combinePreDiscrTrees
+  |>.insert (mkPrivateNameCore `Lean.Elab.Tactic.Omega.Core `Lean.Elab.Tactic.Omega.Problem.fourierMotzkinFast)
+  |>.insert (mkPrivateNameCore `Lean.Meta.Basic `Lean.Meta.emptyDefEqCache)
+  |>.insert (mkPrivateNameCore `Lean.Meta.Basic `Lean.Meta.sameFailureStateUnsafe)
+  |>.insert (mkPrivateNameCore `Lean.Meta.Coe `Lean.Meta.coerceSimpleNoNames?)
+  |>.insert (mkPrivateNameCore `Lean.Meta.DiscrTree.Basic `Lean.Meta.DiscrTree.insertAux.search)
+  |>.insert (mkPrivateNameCore `Lean.Meta.SynthInstance `Lean.Meta.SynthInstance.mkTableKeyCore)
+  |>.insert (mkPrivateNameCore `Lean.Meta.Transform `Lean.sameExprUnsafe)
 
 /-- Leaner: whether `declName`, or the declaration of which it is a compiler-made variant, exists only in Leaner. -/
 private def isLeanerOnlyDecl (declName : Name) : Bool :=

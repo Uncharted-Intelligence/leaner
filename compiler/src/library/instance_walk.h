@@ -215,7 +215,8 @@ class table {
             l.m_todo.pop_back();
             if (p.m_skip != 0) {
                 if (lean_array_size(cs) == 0) continue;
-                l.m_work++;
+                // `DiscrTree.getUnify` runs zero-alloc `collectSkipPure` when `todo.isEmpty` (`p.m_argument == g_end`).
+                if (p.m_argument != g_end) l.m_work++;
                 enter_all(l, cs, p.m_argument, p.m_skip - 1);
             } else if (p.m_argument == g_end) {
                 l.m_work++;
@@ -224,7 +225,8 @@ class table {
                 argument const & a = args[p.m_argument];
                 l.m_reads[p.m_argument]++;
                 if (a.m_key == g_star) {
-                    l.m_work++;
+                    // `DiscrTree.getUnify` runs zero-alloc `collectSkipPure` when `todo.isEmpty` (`a.m_next == g_end`).
+                    if (a.m_next != g_end) l.m_work++;
                     enter_all(l, cs, a.m_next, 0);
                     continue;
                 }

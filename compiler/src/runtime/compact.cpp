@@ -41,57 +41,172 @@ Modified by Uncharted Intelligence for Leaner (see NOTICE).
 #include <shared_mutex>
 #include <thread>
 
-#define LEAN_COMPACTOR_INIT_SZ 1024*1024
-#define LEAN_MAX_SHARING_TABLE_INITIAL_SIZE 1024*1024
+#define LEAN_COMPACTOR_INIT_SZ (64 * 1024)
 
 // uncomment to track the number of each kind of object in an .olean file
 // #define LEAN_TAG_COUNTERS
 
 namespace lean {
 
-struct max_sharing_key {
-    size_t m_offset;
-    size_t m_size;
-    max_sharing_key(size_t offset, size_t sz):m_offset(offset), m_size(sz) {}
-};
+static inline size_t ctor_byte_size(object * o) {
+    return o->m_cs_sz != 0 ? static_cast<size_t>(o->m_cs_sz)
+                           : static_cast<size_t>(lean_small_object_size(o));
+}
 
-struct max_sharing_hash {
-    object_compactor * m;
-    max_sharing_hash(object_compactor * manager):m(manager) {}
-    unsigned operator()(max_sharing_key const & k) const {
-        return hash_str(k.m_size, reinterpret_cast<unsigned char const *>(m->m_begin) + k.m_offset, 17);
+static inline size_t ptr_hash_slot(object * k, size_t mask) {
+    uint64_t h = (reinterpret_cast<uintptr_t>(k) >> 3) * 0x9E3779B97F4A7C15ULL;
+    return static_cast<size_t>((h ^ (h >> 32)) & mask);
+}
+
+static inline uint64_t hash_bytes_fast(unsigned char const * data, size_t len) {
+    constexpr uint64_t m = 0xc6a4a7935bd1e995ULL;
+    constexpr int r = 47;
+    if ((len & 7) == 0 && len <= 64) {
+        uint64_t h = 17ULL ^ (len * m);
+        unsigned char const * end = data + len;
+        while (data != end) {
+            uint64_t k;
+            memcpy(&k, data, 8);
+            data += 8;
+            k *= m;
+            k ^= k >> r;
+            k *= m;
+            h ^= k;
+            h *= m;
+        }
+        h ^= h >> r;
+        h *= m;
+        h ^= h >> r;
+        return h;
     }
-};
+    return hash_str(len, data, 17);
+}
 
-struct max_sharing_eq {
-    object_compactor * m;
-    max_sharing_eq(object_compactor * manager):m(manager) {}
-    bool operator()(max_sharing_key const & k1, max_sharing_key const & k2) const {
-        if (k1.m_size != k2.m_size) return false;
-        return memcmp(reinterpret_cast<char*>(m->m_begin) + k1.m_offset, reinterpret_cast<char*>(m->m_begin) + k2.m_offset, k1.m_size) == 0;
+object_compactor::obj_table::~obj_table() {
+    free(m_entries);
+}
+
+void object_compactor::obj_table::grow() {
+    size_t new_cap = m_cap == 0 ? 1024 : m_cap * 2;
+    entry * ne = static_cast<entry *>(calloc(new_cap, sizeof(entry)));
+    if (LEAN_UNLIKELY(!ne)) lean_internal_panic_out_of_memory();
+    size_t mask = new_cap - 1;
+    for (size_t i = 0; i < m_cap; i++) {
+        object * k = m_entries[i].key;
+        if (k != nullptr) {
+            size_t idx = ptr_hash_slot(k, mask);
+            while (ne[idx].key != nullptr) idx = (idx + 1) & mask;
+            ne[idx] = m_entries[i];
+        }
     }
-};
+    free(m_entries);
+    m_entries = ne;
+    m_cap = new_cap;
+}
 
+inline bool object_compactor::obj_table::find(object * k, object_offset & out) const {
+    if (LEAN_UNLIKELY(m_size == 0)) return false;
+    size_t mask = m_cap - 1;
+    size_t idx = ptr_hash_slot(k, mask);
+    while (true) {
+        object * ek = m_entries[idx].key;
+        if (ek == k) {
+            out = m_entries[idx].val;
+            return true;
+        }
+        if (ek == nullptr) return false;
+        idx = (idx + 1) & mask;
+    }
+}
+
+inline void object_compactor::obj_table::insert(object * k, object_offset v) {
+    if (LEAN_UNLIKELY(m_size * 2 >= m_cap)) grow();
+    size_t mask = m_cap - 1;
+    size_t idx = ptr_hash_slot(k, mask);
+    while (true) {
+        object * ek = m_entries[idx].key;
+        if (ek == nullptr) {
+            m_entries[idx].key = k;
+            m_entries[idx].val = v;
+            m_size++;
+            return;
+        }
+        if (ek == k) return;
+        idx = (idx + 1) & mask;
+    }
+}
 
 struct object_compactor::max_sharing_table {
-    lean::unordered_set<max_sharing_key, max_sharing_hash, max_sharing_eq> m_table;
-    max_sharing_table(object_compactor * manager):
-        m_table(LEAN_MAX_SHARING_TABLE_INITIAL_SIZE, max_sharing_hash(manager), max_sharing_eq(manager)) {
+    struct entry {
+        uint64_t m_hash; // 0 = empty; real hashes map 0 -> 1
+        size_t   m_offset;
+        size_t   m_size;
+    };
+    entry * m_entries = nullptr;
+    size_t  m_cap     = 0;
+    size_t  m_size    = 0;
+
+    max_sharing_table() = default;
+    ~max_sharing_table() { free(m_entries); }
+    max_sharing_table(max_sharing_table const &) = delete;
+    max_sharing_table & operator=(max_sharing_table const &) = delete;
+
+    void grow() {
+        size_t new_cap = m_cap == 0 ? 2048 : m_cap * 2;
+        entry * ne = static_cast<entry *>(calloc(new_cap, sizeof(entry)));
+        if (LEAN_UNLIKELY(!ne)) lean_internal_panic_out_of_memory();
+        size_t mask = new_cap - 1;
+        for (size_t i = 0; i < m_cap; i++) {
+            uint64_t h = m_entries[i].m_hash;
+            if (h != 0) {
+                size_t idx = static_cast<size_t>(h) & mask;
+                while (ne[idx].m_hash != 0) idx = (idx + 1) & mask;
+                ne[idx] = m_entries[i];
+            }
+        }
+        free(m_entries);
+        m_entries = ne;
+        m_cap = new_cap;
+    }
+
+    std::pair<size_t, bool> find_or_insert(char const * base, size_t off, size_t sz) {
+        char const * cand = base + off;
+        uint64_t h = hash_bytes_fast(reinterpret_cast<unsigned char const *>(cand), sz);
+        if (LEAN_UNLIKELY(h == 0)) h = 1;
+        if (LEAN_UNLIKELY(m_size * 5 >= m_cap * 3)) grow();
+        size_t mask = m_cap - 1;
+        size_t idx = static_cast<size_t>(h) & mask;
+        while (true) {
+            entry & e = m_entries[idx];
+            if (e.m_hash == 0) {
+                e.m_hash   = h;
+                e.m_offset = off;
+                e.m_size   = sz;
+                m_size++;
+                return {off, false};
+            }
+            if (e.m_hash == h && e.m_size == sz && memcmp(base + e.m_offset, cand, sz) == 0) {
+                return {e.m_offset, true};
+            }
+            idx = (idx + 1) & mask;
+        }
     }
 };
 
-#if !defined(LEAN_WINDOWS)
 // A library's path extended with its file size and modification time: a process running another
 // build of the library at the same path then refuses a snapshot's closures instead of calling into
 // the wrong code.
-static std::string stamp_lib_id(std::string const & path) {
+LEAN_EXPORT std::string stamp_lib_id(std::string const & path) {
+#if !defined(LEAN_WINDOWS)
     struct stat st;
     if (path.empty() || stat(path.c_str(), &st) != 0) return path;
     return path + "|" + std::to_string(st.st_size) + "|" + std::to_string(st.st_mtime);
-}
+#else
+    return path;
 #endif
+}
 
-LEAN_EXPORT std::vector<lib_info> get_loaded_libs() {
+LEAN_EXPORT std::vector<lib_info> get_loaded_libs_raw() {
     std::vector<lib_info> libs;
 #ifdef LEAN_WINDOWS
     HANDLE proc = GetCurrentProcess();
@@ -116,6 +231,7 @@ LEAN_EXPORT std::vector<lib_info> get_loaded_libs() {
     }
 #elif defined(__APPLE__)
     uint32_t n = _dyld_image_count();
+    libs.reserve(n);
     for (uint32_t i = 0; i < n; i++) {
         const struct mach_header * hdr = _dyld_get_image_header(i);
         if (!hdr) continue;
@@ -132,44 +248,56 @@ LEAN_EXPORT std::vector<lib_info> get_loaded_libs() {
         return 0;
     }, &libs);
 #endif
-#if !defined(LEAN_WINDOWS)
-    for (lib_info & lib : libs) lib.id = stamp_lib_id(lib.id);
-#endif
     std::sort(libs.begin(), libs.end(), [](lib_info const & a, lib_info const & b) { return a.base_addr < b.base_addr; });
     return libs;
 }
 
+LEAN_EXPORT std::vector<lib_info> get_loaded_libs() {
+    std::vector<lib_info> libs = get_loaded_libs_raw();
+#if !defined(LEAN_WINDOWS)
+    for (lib_info & lib : libs) lib.id = stamp_lib_id(lib.id);
+#endif
+    return libs;
+}
+
 std::vector<lib_info> object_compactor::used_libs() const {
+    if (m_closure_offsets.empty()) return {};
+    // Lazily query loaded libraries and only `stat()` the libraries actually referenced by
+    // compacted closures (typically 1-3 out of ~500 on macOS).
+    std::vector<lib_info> libs = get_loaded_libs_raw();
     // Mark each loaded library that contains a compacted closure's `m_fun` pointer. The recorded
     // offsets are relative to `m_begin`, and `m_fun` still holds the raw (un-relocated) code
     // pointer at this point, so it identifies the library directly.
-    std::vector<bool> used(m_libs.size(), false);
+    std::vector<bool> used(libs.size(), false);
     for (size_t off : m_closure_offsets) {
         size_t fn = reinterpret_cast<size_t>(
             *reinterpret_cast<void * const *>(static_cast<char const *>(m_begin) + off));
         std::vector<lib_info>::const_iterator it =
-            std::upper_bound(m_libs.begin(), m_libs.end(), fn,
+            std::upper_bound(libs.begin(), libs.end(), fn,
                 [](size_t addr, lib_info const & lib) { return addr < lib.base_addr; });
-        if (it == m_libs.begin())
+        if (it == libs.begin())
             throw exception("closure function pointer does not belong to any loaded library");
-        used[(it - 1) - m_libs.begin()] = true;
+        used[(it - 1) - libs.begin()] = true;
     }
     std::vector<lib_info> result;
-    for (size_t i = 0; i < m_libs.size(); i++)
-        if (used[i]) result.push_back(m_libs[i]);
+    for (size_t i = 0; i < libs.size(); i++) {
+        if (used[i]) {
+            result.push_back({libs[i].base_addr, stamp_lib_id(libs[i].id)});
+        }
+    }
     return result;
 }
 
 object_compactor::object_compactor(void * base_addr, std::vector<region_view> dep_regions,
                                    bool allow_closures):
-    m_max_sharing_table(new max_sharing_table(this)),
+    m_max_sharing_table(new max_sharing_table()),
     m_dep_regions(std::move(dep_regions)),
-    m_libs(get_loaded_libs()),
     m_allow_closures(allow_closures),
     m_base_addr(base_addr),
     m_begin(malloc(LEAN_COMPACTOR_INIT_SZ)),
     m_end(m_begin),
     m_capacity(static_cast<char*>(m_begin) + LEAN_COMPACTOR_INIT_SZ) {
+    if (LEAN_UNLIKELY(!m_begin)) lean_internal_panic_out_of_memory();
     // Sort dep regions by `begin` address for binary search in `to_offset`.
     std::sort(m_dep_regions.begin(), m_dep_regions.end(),
               [](region_view const & a, region_view const & b) { return a.begin < b.begin; });
@@ -186,41 +314,49 @@ object_compactor::~object_compactor() {
 */
 object_offset g_null_offset = reinterpret_cast<object_offset>(static_cast<size_t>(-1) - 1);
 
-void * object_compactor::alloc(size_t sz) {
-    size_t rem = sz % sizeof(void*);
-    if (rem != 0)
-        sz = sz + sizeof(void*) - rem;
-    while (static_cast<char*>(m_end) + sz > m_capacity) {
-        size_t new_capacity = capacity()*2;
-        void * new_begin = malloc(new_capacity);
-        memcpy(new_begin, m_begin, size());
-        m_end      = static_cast<char*>(new_begin) + size();
-        m_capacity = static_cast<char*>(new_begin) + new_capacity;
-        free(m_begin);
+void * object_compactor::alloc_uninit(size_t sz) {
+    size_t aligned_sz = (sz + sizeof(void*) - 1) & ~(sizeof(void*) - 1);
+    size_t used = size();
+    if (LEAN_UNLIKELY(used + aligned_sz > capacity())) {
+        size_t new_capacity = capacity();
+        while (used + aligned_sz > new_capacity) {
+            new_capacity *= 2;
+        }
+        void * new_begin = realloc(m_begin, new_capacity);
+        if (LEAN_UNLIKELY(!new_begin)) lean_internal_panic_out_of_memory();
         m_begin    = new_begin;
+        m_end      = static_cast<char*>(new_begin) + used;
+        m_capacity = static_cast<char*>(new_begin) + new_capacity;
     }
     void * r = m_end;
-    memset(r, 0, sz);
-    m_end = static_cast<char*>(m_end) + sz;
+    if (aligned_sz > sz) {
+        memset(static_cast<char*>(r) + sz, 0, aligned_sz - sz);
+    }
+    m_end = static_cast<char*>(m_end) + aligned_sz;
     lean_assert(m_end <= m_capacity);
+    return r;
+}
+
+void * object_compactor::alloc(size_t sz) {
+    size_t aligned_sz = (sz + sizeof(void*) - 1) & ~(sizeof(void*) - 1);
+    void * r = alloc_uninit(aligned_sz);
+    memset(r, 0, aligned_sz);
     return r;
 }
 
 object_offset object_compactor::save(object * o, object * new_o) {
     lean_assert(m_begin <= new_o && new_o < m_end);
     object_offset off = reinterpret_cast<object_offset>(reinterpret_cast<char*>(new_o) - reinterpret_cast<char*>(m_begin) + reinterpret_cast<size_t>(m_base_addr));
-    m_obj_table.insert(std::make_pair(o, off));
+    m_obj_table.insert(o, off);
     return off;
 }
 
 object_offset object_compactor::save_max_sharing(object * o, object * new_o, size_t new_o_sz) {
-    max_sharing_key k(reinterpret_cast<char*>(new_o) - reinterpret_cast<char*>(m_begin), new_o_sz);
-    auto it = m_max_sharing_table->m_table.find(k);
-    if (it != m_max_sharing_table->m_table.end()) {
+    size_t off = static_cast<size_t>(reinterpret_cast<char*>(new_o) - reinterpret_cast<char*>(m_begin));
+    auto res = m_max_sharing_table->find_or_insert(static_cast<char const *>(m_begin), off, new_o_sz);
+    if (res.second) {
         m_end = new_o;
-        new_o = reinterpret_cast<lean_object*>(reinterpret_cast<char*>(m_begin) + it->m_offset);
-    } else {
-        m_max_sharing_table->m_table.insert(k);
+        new_o = reinterpret_cast<lean_object*>(reinterpret_cast<char*>(m_begin) + res.first);
     }
     return save(o, new_o);
 }
@@ -229,27 +365,39 @@ object_offset object_compactor::to_offset(object * o) {
     if (lean_is_scalar(o)) {
         return o;
     } else {
-        auto it = m_obj_table.find(o);
-        if (it != m_obj_table.end()) {
-            return it->second;
+        object_offset cached;
+        if (m_obj_table.find(o, cached)) {
+            return cached;
         }
         // Only check dep regions for non-heap objects
         if (!m_dep_regions.empty() && !lean_has_rc(o)) {
-            // Binary search dep regions (sorted by begin)
-            char * addr = reinterpret_cast<char *>(o);
-            // Find the first region whose begin > addr, then step back
-            std::vector<region_view>::iterator upper = std::upper_bound(
-                m_dep_regions.begin(), m_dep_regions.end(), addr,
-                [](char * a, region_view const & r) { return a < static_cast<char *>(r.begin); });
-            if (upper != m_dep_regions.begin()) {
-                region_view const & region = *(upper - 1);
-                char * region_end = static_cast<char *>(region.begin) + region.size;
-                if (addr < region_end) {
-                    // Object is in this dep region, compute its base_addr-relative pointer
-                    object_offset off = reinterpret_cast<object_offset>(
-                        reinterpret_cast<size_t>(region.base_addr) + (addr - static_cast<char *>(region.begin)));
-                    m_obj_table.insert(std::make_pair(o, off));
-                    return off;
+            uintptr_t addr = reinterpret_cast<uintptr_t>(o);
+            // MRU check first
+            region_view const & mru = m_dep_regions[m_last_dep_idx];
+            uintptr_t mru_begin = reinterpret_cast<uintptr_t>(mru.begin);
+            if (addr - mru_begin < mru.size) {
+                object_offset off = reinterpret_cast<object_offset>(
+                    reinterpret_cast<uintptr_t>(mru.base_addr) + (addr - mru_begin));
+                m_obj_table.insert(o, off);
+                return off;
+            }
+            if (m_dep_regions.size() > 1) {
+                char * addr_ptr = reinterpret_cast<char *>(o);
+                // Binary search dep regions (sorted by begin)
+                std::vector<region_view>::iterator upper = std::upper_bound(
+                    m_dep_regions.begin(), m_dep_regions.end(), addr_ptr,
+                    [](char * a, region_view const & r) { return a < static_cast<char *>(r.begin); });
+                if (upper != m_dep_regions.begin()) {
+                    size_t idx = static_cast<size_t>((upper - 1) - m_dep_regions.begin());
+                    region_view const & region = m_dep_regions[idx];
+                    uintptr_t r_begin = reinterpret_cast<uintptr_t>(region.begin);
+                    if (addr - r_begin < region.size) {
+                        m_last_dep_idx = idx;
+                        object_offset off = reinterpret_cast<object_offset>(
+                            reinterpret_cast<uintptr_t>(region.base_addr) + (addr - r_begin));
+                        m_obj_table.insert(o, off);
+                        return off;
+                    }
                 }
             }
         }
@@ -280,7 +428,7 @@ object_offset object_compactor::compact(object * o) {
 
 object * object_compactor::copy_object(object * o, size_t sz) {
     if (sz == 0) sz = lean_object_byte_size(o);
-    void * mem = alloc(sz);
+    void * mem = alloc_uninit(sz);
     memcpy(mem, o, sz);
     object * r = static_cast<object*>(mem);
     lean_set_non_heap_header(r, sz, lean_ptr_tag(o), lean_ptr_other(o));
@@ -294,7 +442,7 @@ object_offset object_compactor::insert_sarray(object * o) {
     size_t sz        = lean_sarray_size(o);
     unsigned elem_sz = lean_sarray_elem_size(o);
     size_t obj_sz = lean_usize_add_checked(sizeof(lean_sarray_object), lean_usize_mul_checked(elem_sz, sz));
-    lean_sarray_object * new_o = (lean_sarray_object*)alloc(obj_sz);
+    lean_sarray_object * new_o = (lean_sarray_object*)alloc_uninit(obj_sz);
     lean_set_non_heap_header_for_big((lean_object*)new_o, LeanScalarArray, elem_sz);
     new_o->m_size     = sz;
     new_o->m_capacity = sz;
@@ -306,7 +454,7 @@ object_offset object_compactor::insert_string(object * o) {
     size_t sz        = lean_string_size(o);
     size_t len       = lean_string_len(o);
     size_t obj_sz = lean_usize_add_checked(sizeof(lean_string_object), sz);
-    lean_string_object * new_o = (lean_string_object*)alloc(obj_sz);
+    lean_string_object * new_o = (lean_string_object*)alloc_uninit(obj_sz);
     lean_set_non_heap_header_for_big((lean_object*)new_o, LeanString, 0);
     new_o->m_size     = sz;
     new_o->m_capacity = sz;
@@ -328,11 +476,13 @@ object_offset object_compactor::insert_constructor(object * o) {
         object_offset c = to_offset(cnstr_get(o, i));
         m_tmp[base + i] = c;
     }
-    object * new_o = copy_object(o);
-    for (unsigned i = 0; i < num_objs; i++)
-        lean_ctor_set(new_o, i, m_tmp[base + i]);
+    size_t sz = ctor_byte_size(o);
+    object * new_o = copy_object(o, sz);
+    if (num_objs > 0) {
+        memcpy(lean_ctor_obj_cptr(new_o), &m_tmp[base], num_objs * sizeof(object_offset));
+    }
     m_tmp.resize(base);
-    return save_max_sharing(o, new_o, lean_object_byte_size(o));
+    return save_max_sharing(o, new_o, sz);
 }
 
 object_offset object_compactor::insert_array(object * o) {
@@ -344,12 +494,13 @@ object_offset object_compactor::insert_array(object * o) {
         m_tmp[base + i] = c;
     }
     size_t obj_sz = lean_usize_add_checked(sizeof(lean_array_object), lean_usize_mul_checked(sizeof(void*), sz));
-    lean_array_object * new_o = (lean_array_object*)alloc(obj_sz);
+    lean_array_object * new_o = (lean_array_object*)alloc_uninit(obj_sz);
     lean_set_non_heap_header_for_big((lean_object*)new_o, LeanArray, 0);
     new_o->m_size     = sz;
     new_o->m_capacity = sz;
-    for (size_t i = 0; i < sz; i++)
-        lean_array_set_core((lean_object*)new_o, i, m_tmp[base + i]);
+    if (sz > 0) {
+        memcpy(lean_array_cptr((lean_object*)new_o), &m_tmp[base], sz * sizeof(object_offset));
+    }
     m_tmp.resize(base);
     return save_max_sharing(o, (lean_object*)new_o, obj_sz);
 }
@@ -418,7 +569,7 @@ object_offset object_compactor::insert_mpz(object * o) {
     size_t nlimbs = mpz_size(to_mpz(o)->m_value.m_val);
     size_t data_sz = lean_usize_mul_checked(sizeof(mp_limb_t), nlimbs);
     size_t sz = lean_usize_add_checked(sizeof(mpz_object), data_sz);
-    mpz_object * new_o = (mpz_object *)alloc(sz);
+    mpz_object * new_o = (mpz_object *)alloc_uninit(sz);
     memcpy((void*)new_o, to_mpz(o), sizeof(mpz_object));
     lean_set_non_heap_header((lean_object*)new_o, sz, LeanMPZ, 0);
     __mpz_struct & m = new_o->m_value.m_val[0];
@@ -431,10 +582,10 @@ object_offset object_compactor::insert_mpz(object * o) {
 #else
     size_t data_sz = lean_usize_mul_checked(sizeof(mpn_digit), to_mpz(o)->m_value.m_size);
     size_t sz      = lean_usize_add_checked(sizeof(mpz_object), data_sz);
-    mpz_object * new_o = (mpz_object *)alloc(sz);
-    // Manually copy the `mpz_object` to ensure `mpz` struct padding is left as
-    // zero as prepared by `object_compactor::alloc`. `memcpy` would copy the
-    // padding and lead to non-deterministic outputs.
+    mpz_object * new_o = (mpz_object *)alloc_uninit(sz);
+    // Zero the `mpz_object` header+struct so `mpz` struct padding is left as zero for
+    // deterministic outputs.
+    memset(static_cast<void*>(new_o), 0, sizeof(mpz_object));
     new_o->m_header = to_mpz(o)->m_header;
     new_o->m_value.m_sign = to_mpz(o)->m_value.m_sign;
     new_o->m_value.m_size = to_mpz(o)->m_value.m_size;
@@ -572,10 +723,8 @@ inline object * region_reader::fix_object_ptr(object * o) {
 
 inline void region_reader::move(size_t d) {
     lean_assert(m_next < m_end);
-    size_t rem = d % sizeof(void*);
-    if (rem != 0)
-        d = d + sizeof(void*) - rem;
-    m_next = static_cast<char*>(m_next) + d;
+    size_t aligned = (d + sizeof(void*) - 1) & ~(sizeof(void*) - 1);
+    m_next = static_cast<char*>(m_next) + aligned;
 }
 
 inline void region_reader::move(object * o) {
@@ -643,6 +792,66 @@ void region_reader::fix_closure(object * o) {
     move(o);
 }
 
+template<typename FixPtr>
+object * region_reader::walk_with(FixPtr && fix_ptr) {
+    object * root = fix_ptr(*static_cast<object_offset *>(m_next));
+    move(sizeof(object_offset));
+
+    while (m_next < m_end) {
+        object * curr = reinterpret_cast<object*>(m_next);
+        uint8 tag = lean_ptr_tag(curr);
+        if (LEAN_LIKELY(tag <= LeanMaxCtorTag)) {
+            lean_assert(!lean_has_rc(curr));
+            object ** it  = lean_ctor_obj_cptr(curr);
+            object ** end = it + lean_ctor_num_objs(curr);
+            for (; it != end; it++) {
+                *it = fix_ptr(*it);
+            }
+            lean_assert(curr->m_cs_sz != 0 && curr->m_cs_sz < 4192);
+            move(curr->m_cs_sz);
+        } else {
+            switch (tag) {
+            case LeanClosure: {
+                object ** it  = lean_closure_arg_cptr(curr);
+                object ** end = it + lean_closure_num_fixed(curr);
+                for (; it != end; it++) *it = fix_ptr(*it);
+                move(lean_closure_byte_size(curr));
+                break;
+            }
+            case LeanArray: {
+                object ** it  = lean_array_cptr(curr);
+                object ** end = it + lean_array_size(curr);
+                for (; it != end; it++) *it = fix_ptr(*it);
+                move(lean_array_byte_size(curr));
+                break;
+            }
+            case LeanScalarArray:     move(lean_sarray_byte_size(curr)); break;
+            case LeanString:          move(lean_string_byte_size(curr)); break;
+            case LeanMPZ:             fix_mpz(curr); break;
+            case LeanThunk:
+                lean_to_thunk(curr)->m_value = fix_ptr(lean_to_thunk(curr)->m_value);
+                move(sizeof(lean_thunk_object));
+                break;
+            case LeanRef:
+                lean_to_ref(curr)->m_value = fix_ptr(lean_to_ref(curr)->m_value);
+                move(sizeof(lean_ref_object));
+                break;
+            case LeanTask:
+                lean_to_task(curr)->m_value = fix_ptr(lean_to_task(curr)->m_value);
+                move(sizeof(lean_task_object));
+                break;
+            case LeanPromise:
+                lean_to_promise(curr)->m_result = (lean_task_object *)fix_ptr((lean_object *)lean_to_promise(curr)->m_result);
+                move(sizeof(lean_promise_object));
+                break;
+            case LeanExternal:        lean_unreachable();
+            default:                  lean_unreachable();
+            }
+        }
+    }
+    return root;
+}
+
 object * region_reader::read() {
     if (m_next == m_end)
         return nullptr; /* all objects have been read */
@@ -687,33 +896,149 @@ object * region_reader::read() {
         }
     }
 
-    // Slow path: dep-region fixup needed. Sort and validate dep regions now.
-    sort_and_validate_dep_regions();
-    object * root = fix_object_ptr(*static_cast<object_offset *>(m_next));
-    move(sizeof(object_offset));
+    uintptr_t const self_base = reinterpret_cast<uintptr_t>(m_base_addr);
+    size_t const self_size = m_size;
+    ptrdiff_t const self_delta = static_cast<char *>(m_begin) - static_cast<char *>(m_base_addr);
 
-    while (m_next < m_end) {
-        object * curr = reinterpret_cast<object*>(m_next);
-        uint8 tag = lean_ptr_tag(curr);
-        if (tag <= LeanMaxCtorTag) {
-            fix_constructor(curr);
-        } else {
-            switch (tag) {
-            case LeanClosure:         fix_closure(curr); break;
-            case LeanArray:           fix_array(curr); break;
-            case LeanScalarArray:     move(lean_sarray_byte_size(curr)); break;
-            case LeanString:          move(lean_string_byte_size(curr)); break;
-            case LeanMPZ:             fix_mpz(curr); break;
-            case LeanThunk:           fix_thunk(curr); break;
-            case LeanRef:             fix_ref(curr); break;
-            case LeanTask:            fix_task(curr); break;
-            case LeanPromise:         fix_promise(curr); break;
-            case LeanExternal:        lean_unreachable();
-            default:                  lean_unreachable();
+    if (m_dep_regions.empty()) {
+        // Standalone region: every non-scalar pointer belongs to this region.
+        return walk_with([self_base, self_size, self_delta](object * o) -> object * {
+            if (lean_is_scalar(o)) return o;
+            lean_assert(reinterpret_cast<uintptr_t>(o) - self_base < self_size);
+            (void)self_base; (void)self_size;
+            return reinterpret_cast<object *>(reinterpret_cast<char *>(o) + self_delta);
+        });
+    }
+
+    // Slow path with dependency regions: sort and validate dep regions now.
+    sort_and_validate_dep_regions();
+
+    struct dep_fast {
+        uintptr_t base;
+        size_t    size;
+        ptrdiff_t delta;
+    };
+
+    if (m_dep_regions.size() <= 4) {
+        dep_fast deps[4];
+        size_t n = m_dep_regions.size();
+        for (size_t i = 0; i < n; i++) {
+            region_view const & r = m_dep_regions[i];
+            deps[i] = dep_fast{
+                reinterpret_cast<uintptr_t>(r.base_addr),
+                r.size,
+                static_cast<char *>(r.begin) - static_cast<char *>(r.base_addr)
+            };
+        }
+        return walk_with([self_base, self_size, self_delta, &deps, n](object * o) -> object * {
+            if (lean_is_scalar(o)) return o;
+            uintptr_t addr = reinterpret_cast<uintptr_t>(o);
+            if (addr - self_base < self_size) {
+                return reinterpret_cast<object *>(reinterpret_cast<char *>(o) + self_delta);
             }
+            for (size_t i = 0; i < n; i++) {
+                if (addr - deps[i].base < deps[i].size) {
+                    return reinterpret_cast<object *>(reinterpret_cast<char *>(o) + deps[i].delta);
+                }
+            }
+            lean_unreachable();
+        });
+    }
+
+    // Many dependency regions (e.g. snapshot image packing with ~9k deps):
+    // build a local 64KB-chunk open-addressing hash table + 1-entry MRU for O(1) resolution.
+    std::vector<dep_fast> fast_deps;
+    fast_deps.reserve(m_dep_regions.size());
+    size_t total_chunks = 0;
+    constexpr unsigned CHUNK_BITS = 16;
+    constexpr size_t MAX_CHUNKS = 1ULL << 20;
+    for (region_view const & r : m_dep_regions) {
+        uintptr_t b = reinterpret_cast<uintptr_t>(r.base_addr);
+        fast_deps.push_back(dep_fast{
+            b, r.size, static_cast<char *>(r.begin) - static_cast<char *>(r.base_addr)
+        });
+        if (r.size > 0 && total_chunks <= MAX_CHUNKS) {
+            total_chunks += ((b + r.size - 1) >> CHUNK_BITS) - (b >> CHUNK_BITS) + 1;
         }
     }
-    return root;
+
+    uintptr_t last_base = 0;
+    size_t    last_size = 0;
+    ptrdiff_t last_delta = 0;
+
+    if (total_chunks <= MAX_CHUNKS && fast_deps.size() <= UINT32_MAX) {
+        struct chunk_entry {
+            uintptr_t chunk;   // (addr >> 16) + 1; 0 = empty
+            uint32_t  dep_idx;
+        };
+        size_t cap = 64;
+        while (cap < total_chunks * 2) cap *= 2;
+        std::vector<chunk_entry> table(cap, chunk_entry{0, 0});
+        size_t const mask = cap - 1;
+        auto slot_of = [mask](uintptr_t c) -> size_t {
+            return static_cast<size_t>((c * 0x9E3779B97F4A7C15ULL) >> 20) & mask;
+        };
+        for (uint32_t idx = 0; idx < static_cast<uint32_t>(fast_deps.size()); idx++) {
+            dep_fast const & d = fast_deps[idx];
+            if (d.size == 0) continue;
+            uintptr_t first = (d.base >> CHUNK_BITS) + 1;
+            uintptr_t last  = ((d.base + d.size - 1) >> CHUNK_BITS) + 1;
+            for (uintptr_t c = first; c <= last; c++) {
+                size_t pos = slot_of(c);
+                while (table[pos].chunk != 0) pos = (pos + 1) & mask;
+                table[pos] = chunk_entry{c, idx};
+            }
+        }
+        return walk_with([&](object * o) -> object * {
+            if (lean_is_scalar(o)) return o;
+            uintptr_t addr = reinterpret_cast<uintptr_t>(o);
+            if (addr - self_base < self_size) {
+                return reinterpret_cast<object *>(reinterpret_cast<char *>(o) + self_delta);
+            }
+            if (addr - last_base < last_size) {
+                return reinterpret_cast<object *>(reinterpret_cast<char *>(o) + last_delta);
+            }
+            uintptr_t c = (addr >> CHUNK_BITS) + 1;
+            size_t pos = slot_of(c);
+            while (table[pos].chunk != 0) {
+                if (table[pos].chunk == c) {
+                    dep_fast const & d = fast_deps[table[pos].dep_idx];
+                    if (addr - d.base < d.size) {
+                        last_base  = d.base;
+                        last_size  = d.size;
+                        last_delta = d.delta;
+                        return reinterpret_cast<object *>(reinterpret_cast<char *>(o) + d.delta);
+                    }
+                }
+                pos = (pos + 1) & mask;
+            }
+            lean_unreachable();
+        });
+    }
+
+    // Fallback for extreme >64GB dep spans: MRU + binary search.
+    return walk_with([&](object * o) -> object * {
+        if (lean_is_scalar(o)) return o;
+        uintptr_t addr = reinterpret_cast<uintptr_t>(o);
+        if (addr - self_base < self_size) {
+            return reinterpret_cast<object *>(reinterpret_cast<char *>(o) + self_delta);
+        }
+        if (addr - last_base < last_size) {
+            return reinterpret_cast<object *>(reinterpret_cast<char *>(o) + last_delta);
+        }
+        auto upper = std::upper_bound(fast_deps.begin(), fast_deps.end(), addr,
+            [](uintptr_t a, dep_fast const & d) { return a < d.base; });
+        if (upper != fast_deps.begin()) {
+            dep_fast const & d = *(upper - 1);
+            if (addr - d.base < d.size) {
+                last_base  = d.base;
+                last_size  = d.size;
+                last_delta = d.delta;
+                return reinterpret_cast<object *>(reinterpret_cast<char *>(o) + d.delta);
+            }
+        }
+        lean_unreachable();
+    });
 }
 
 
@@ -780,22 +1105,99 @@ public:
             }
         }
     }
-    bool contains(uintptr_t p) const {
+    bool find_range(uintptr_t p, uintptr_t & out_begin, uintptr_t & out_end) const {
         if (m_live == 0) return false;
         size_t mask = m_table.size() - 1;
         uintptr_t c = chunk_key(p);
         size_t i = slot(c, mask);
         while (m_table[i].m_chunk != 0) {
-            if (m_table[i].m_chunk == c && m_table[i].m_begin <= p && p < m_table[i].m_end) return true;
+            if (m_table[i].m_chunk == c && m_table[i].m_begin <= p && p < m_table[i].m_end) {
+                out_begin = m_table[i].m_begin;
+                out_end   = m_table[i].m_end;
+                return true;
+            }
             i = (i + 1) & mask;
         }
         return false;
     }
+    void expand_bounds(uintptr_t & min_b, uintptr_t & max_e) const {
+        if (m_live == 0) return;
+        for (entry const & e : m_table) {
+            if (e.m_chunk != 0 && e.m_begin < e.m_end) {
+                if (e.m_begin < min_b) min_b = e.m_begin;
+                if (e.m_end > max_e) max_e = e.m_end;
+            }
+        }
+    }
 };
+
+struct large_region {
+    uintptr_t m_begin;
+    uintptr_t m_end;
+};
+
+static constexpr size_t MAX_LARGE_REGIONS = 8;
+static constexpr size_t LARGE_REGION_THRESHOLD = 16ULL << 20; // 16 MiB
 
 struct region_registry {
     std::shared_mutex m_mutex;
     region_table      m_table;
+    large_region      m_large[MAX_LARGE_REGIONS];
+    size_t            m_num_large = 0;
+    uintptr_t         m_min_begin = UINTPTR_MAX;
+    uintptr_t         m_max_end   = 0;
+
+    void insert(uintptr_t begin, uintptr_t end) {
+        if (begin >= end) return;
+        if (end - begin >= LARGE_REGION_THRESHOLD && m_num_large < MAX_LARGE_REGIONS) {
+            m_large[m_num_large++] = large_region{begin, end};
+        } else {
+            m_table.insert(begin, end);
+        }
+        if (begin < m_min_begin) m_min_begin = begin;
+        if (end > m_max_end) m_max_end = end;
+    }
+
+    void erase(uintptr_t begin, uintptr_t end) {
+        if (begin >= end) return;
+        bool removed_large = false;
+        for (size_t i = 0; i < m_num_large; i++) {
+            if (m_large[i].m_begin == begin && m_large[i].m_end == end) {
+                m_large[i] = m_large[--m_num_large];
+                removed_large = true;
+                break;
+            }
+        }
+        if (!removed_large) {
+            m_table.erase(begin, end);
+        }
+        if (begin == m_min_begin || end == m_max_end) {
+            recompute_bounds();
+        }
+    }
+
+    void recompute_bounds() {
+        uintptr_t min_b = UINTPTR_MAX;
+        uintptr_t max_e = 0;
+        for (size_t i = 0; i < m_num_large; i++) {
+            if (m_large[i].m_begin < min_b) min_b = m_large[i].m_begin;
+            if (m_large[i].m_end > max_e) max_e = m_large[i].m_end;
+        }
+        m_table.expand_bounds(min_b, max_e);
+        m_min_begin = min_b;
+        m_max_end   = max_e;
+    }
+
+    bool find_range(uintptr_t p, uintptr_t & out_begin, uintptr_t & out_end) const {
+        for (size_t i = 0; i < m_num_large; i++) {
+            if (m_large[i].m_begin <= p && p < m_large[i].m_end) {
+                out_begin = m_large[i].m_begin;
+                out_end   = m_large[i].m_end;
+                return true;
+            }
+        }
+        return m_table.find_range(p, out_begin, out_end);
+    }
 };
 
 region_registry & registry() {
@@ -909,11 +1311,35 @@ void register_compacted_region(void * begin, size_t size, bool prefetch) {
     {
         region_registry & r = registry();
         std::unique_lock<std::shared_mutex> lock(r.m_mutex);
-        r.m_table.insert(b, e);
+        r.insert(b, e);
     }
 #ifndef LEAN_WINDOWS
     if (prefetch && size > 0 && prefetch_enabled())
         region_prefetcher::enqueue(b, e);
+#else
+    (void)prefetch;
+#endif
+}
+
+void register_compacted_regions(region_view const * regions, size_t count, bool prefetch) {
+    if (count == 0) return;
+    {
+        region_registry & r = registry();
+        std::unique_lock<std::shared_mutex> lock(r.m_mutex);
+        for (size_t i = 0; i < count; i++) {
+            uintptr_t b = reinterpret_cast<uintptr_t>(regions[i].begin);
+            r.insert(b, b + regions[i].size);
+        }
+    }
+#ifndef LEAN_WINDOWS
+    if (prefetch && prefetch_enabled()) {
+        for (size_t i = 0; i < count; i++) {
+            if (regions[i].size > 0) {
+                uintptr_t b = reinterpret_cast<uintptr_t>(regions[i].begin);
+                region_prefetcher::enqueue(b, b + regions[i].size);
+            }
+        }
+    }
 #else
     (void)prefetch;
 #endif
@@ -938,12 +1364,25 @@ void unregister_compacted_region(void * begin, size_t size) {
 #endif
     region_registry & r = registry();
     std::unique_lock<std::shared_mutex> lock(r.m_mutex);
-    r.m_table.erase(b, e);
+    r.erase(b, e);
     invalidate_name_eq_cache();
 }
 
-compacted_region_lookup::compacted_region_lookup():m_locked(g_lookup_depth++ == 0) {
-    if (m_locked) registry().m_mutex.lock_shared();
+compacted_region_lookup::compacted_region_lookup():
+    m_locked(g_lookup_depth++ == 0), m_last_begin(0), m_last_span(0) {
+    region_registry & r = registry();
+    if (m_locked) r.m_mutex.lock_shared();
+    if (r.m_min_begin < r.m_max_end) {
+        m_min_begin = r.m_min_begin;
+        m_max_span  = r.m_max_end - r.m_min_begin;
+        if (r.m_num_large > 0) {
+            m_last_begin = r.m_large[0].m_begin;
+            m_last_span  = r.m_large[0].m_end - r.m_large[0].m_begin;
+        }
+    } else {
+        m_min_begin = 0;
+        m_max_span  = 0;
+    }
 }
 
 compacted_region_lookup::~compacted_region_lookup() {
@@ -951,7 +1390,13 @@ compacted_region_lookup::~compacted_region_lookup() {
     if (m_locked) registry().m_mutex.unlock_shared();
 }
 
-bool compacted_region_lookup::contains(void const * p) const {
-    return registry().m_table.contains(reinterpret_cast<uintptr_t>(p));
+bool compacted_region_lookup::contains_cold(uintptr_t addr) const {
+    uintptr_t b = 0, e = 0;
+    if (registry().find_range(addr, b, e)) {
+        m_last_begin = b;
+        m_last_span  = e - b;
+        return true;
+    }
+    return false;
 }
 }

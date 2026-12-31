@@ -29,7 +29,7 @@ def new_owner() -> int:
 
 
 def _as_str_list(value: Any) -> list[str]:
-    if not isinstance(value, list):
+    if not value or not isinstance(value, list):
         return []
     return [v for v in value if isinstance(v, str)]
 
@@ -102,6 +102,10 @@ class CheckResult:
 
     @classmethod
     def from_json(cls, d: Mapping[str, Any]) -> CheckResult:
+        delta = d.get("delta")
+        statement = d.get("statement")
+        policy = d.get("policy")
+        alt = d.get("alternative")
         return cls(
             id=str(d.get("id", "")),
             ok=bool(d.get("ok", False)),
@@ -121,13 +125,13 @@ class CheckResult:
             kernel_decls=_as_int(d.get("n_kernel")),
             term_nodes=_as_int(d.get("term_nodes")),
             src_chars=_as_int(d.get("src_chars")),
-            delta=None if d.get("delta") is None else str(d.get("delta")),
-            statement=None if d.get("statement") is None else str(d.get("statement")),
-            raw=dict(d),
-            policy=d.get("policy") if isinstance(d.get("policy"), str) else None,
+            delta=None if delta is None else str(delta),
+            statement=None if statement is None else str(statement),
+            raw=d,
+            policy=policy if isinstance(policy, str) else None,
             canceled=bool(d.get("canceled", False)),
             timeout=bool(d.get("timeout", False)),
-            alternative=d.get("alternative") if isinstance(d.get("alternative"), int) else None,
+            alternative=alt if type(alt) is int else None,
             cached=bool(d.get("cached", False)),
             checked=d.get("checked") is not False,
         )
@@ -181,7 +185,7 @@ class TermResult:
             micros=_as_int(d.get("us")),
             decode_us=_as_int(d.get("decode_us")),
             kernel_us=_as_int(d.get("kernel_us")),
-            raw=dict(d),
+            raw=d,
         )
 
 
@@ -205,7 +209,7 @@ class GraphVerdict:
             error=err if isinstance(err, str) else None,
             axioms=_as_str_list(d.get("axioms")),
             micros=_as_int(d.get("us")),
-            raw=dict(d),
+            raw=d,
         )
 
 

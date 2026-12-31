@@ -5,15 +5,18 @@ Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Joachim Breitner
 Modified by Uncharted Intelligence for Leaner (see NOTICE).
 */
+#include <cstdlib>
+#include <cstring>
 #include <vector>
-#include <unordered_map>
-#include "util/name_set.h"
+#include <utility>
+#include "util/alloc.h"
 #include "util/name_hash_map.h"
 #include "runtime/option_ref.h"
 #include "runtime/array_ref.h"
 #include "kernel/instantiate.h"
 #include "kernel/expr.h"
 #include "library/scope_cache.h"
+#include "library/phashmap_lookup.h"
 
 /*
 This module provides an implementation of `instantiateMVars` with linear
@@ -75,23 +78,13 @@ Pass 2 (`instantiate_delayed_fn`):
 */
 
 namespace lean {
-extern "C" object * lean_get_lmvar_assignment(obj_arg mctx, obj_arg mid);
 extern "C" object * lean_assign_lmvar(obj_arg mctx, obj_arg mid, obj_arg val);
-extern "C" object * lean_get_mvar_assignment(obj_arg mctx, obj_arg mid);
-extern "C" object * lean_get_delayed_mvar_assignment(obj_arg mctx, obj_arg mid);
-extern "C" object * lean_delayed_mvar_assignment_fvars(obj_arg d);
-extern "C" object * lean_delayed_mvar_assignment_mvar_id_pending(obj_arg d);
 extern "C" object * lean_assign_mvar(obj_arg mctx, obj_arg mid, obj_arg val);
 typedef object_ref metavar_ctx;
-typedef object_ref delayed_assignment;
 
 static void assign_lmvar(metavar_ctx & mctx, name const & mid, level const & l) {
     object * r = lean_assign_lmvar(mctx.steal(), mid.to_obj_arg(), l.to_obj_arg());
     mctx.set_box(r);
-}
-
-static option_ref<level> get_lmvar_assignment(metavar_ctx & mctx, name const & mid) {
-    return option_ref<level>(lean_get_lmvar_assignment(mctx.to_obj_arg(), mid.to_obj_arg()));
 }
 
 static void assign_mvar(metavar_ctx & mctx, name const & mid, expr const & e) {
@@ -99,44 +92,327 @@ static void assign_mvar(metavar_ctx & mctx, name const & mid, expr const & e) {
     mctx.set_box(r);
 }
 
-static option_ref<expr> get_mvar_assignment(metavar_ctx & mctx, name const & mid) {
-    return option_ref<expr>(lean_get_mvar_assignment(mctx.to_obj_arg(), mid.to_obj_arg()));
+namespace {
+
+static inline size_t ptr_hash(lean_object * p) {
+    return (reinterpret_cast<uintptr_t>(p) >> 3) * 0x9E3779B97F4A7C15ULL >> 16;
 }
 
-static option_ref<delayed_assignment> get_delayed_mvar_assignment(metavar_ctx & mctx, name const & mid) {
-    return option_ref<delayed_assignment>(lean_get_delayed_mvar_assignment(mctx.to_obj_arg(), mid.to_obj_arg()));
-}
+/* Stack-inline-first flat open-addressing map from borrowed `lean_object *` to
+   an owned `lean_object *` (expr or level). Zero heap allocations until the
+   inline buffer exceeds half load; zero initialization until first insert. */
+class flat_ptr_obj_map {
+    struct entry { lean_object * m_key; lean_object * m_val; };
+    static constexpr size_t INLINE_CAP = 64;
+    entry    m_inline[INLINE_CAP];
+    entry *  m_table    = nullptr;
+    size_t   m_capacity = 0;
+    size_t   m_size     = 0;
 
-static array_ref<expr> delayed_assignment_fvars(delayed_assignment const & d) {
-    return array_ref<expr>(lean_delayed_mvar_assignment_fvars(d.to_obj_arg()));
-}
+    void init() {
+        memset(m_inline, 0, sizeof(m_inline));
+        m_table = m_inline;
+        m_capacity = INLINE_CAP;
+    }
+    void grow() {
+        entry * old_table = m_table;
+        size_t old_cap = m_capacity;
+        m_capacity *= 2;
+        m_table = static_cast<entry *>(calloc(m_capacity, sizeof(entry)));
+        if (!m_table) lean_internal_panic_out_of_memory();
+        size_t mask = m_capacity - 1;
+        for (size_t i = 0; i < old_cap; i++) {
+            if (old_table[i].m_key == nullptr) continue;
+            size_t j = ptr_hash(old_table[i].m_key) & mask;
+            while (m_table[j].m_key != nullptr) j = (j + 1) & mask;
+            m_table[j] = old_table[i];
+        }
+        if (old_table != m_inline) free(old_table);
+    }
+public:
+    flat_ptr_obj_map() = default;
+    flat_ptr_obj_map(flat_ptr_obj_map const &) = delete;
+    flat_ptr_obj_map & operator=(flat_ptr_obj_map const &) = delete;
+    ~flat_ptr_obj_map() {
+        if (m_table != nullptr) {
+            for (size_t i = 0; i < m_capacity; i++) {
+                if (m_table[i].m_key != nullptr) lean_dec(m_table[i].m_val);
+            }
+            if (m_table != m_inline) free(m_table);
+        }
+    }
+    lean_object * find(lean_object * k) const {
+        if (m_size == 0) return nullptr;
+        size_t mask = m_capacity - 1;
+        size_t i = ptr_hash(k) & mask;
+        while (true) {
+            entry const & e = m_table[i];
+            if (e.m_key == nullptr) return nullptr;
+            if (e.m_key == k) return e.m_val;
+            i = (i + 1) & mask;
+        }
+    }
+    void insert(lean_object * k, lean_object * v) {
+        if (m_table == nullptr) init();
+        size_t mask = m_capacity - 1;
+        size_t i = ptr_hash(k) & mask;
+        while (true) {
+            entry & e = m_table[i];
+            if (e.m_key == nullptr) {
+                lean_inc(v);
+                e.m_key = k;
+                e.m_val = v;
+                m_size++;
+                if (m_size * 2 > m_capacity) grow();
+                return;
+            }
+            if (e.m_key == k) return;
+            i = (i + 1) & mask;
+        }
+    }
+};
 
-static name delayed_assignment_mvar_id_pending(delayed_assignment const & d) {
-    return name(lean_delayed_mvar_assignment_mvar_id_pending(d.to_obj_arg()));
-}
+/* Stack-inline-first flat open-addressing map from borrowed `lean_object *` to
+   a small POD value (`uint8_t`, etc., where 0 means absent). */
+class flat_ptr_u8_map {
+    struct entry { lean_object * m_key; uint8_t m_val; };
+    static constexpr size_t INLINE_CAP = 64;
+    entry    m_inline[INLINE_CAP];
+    entry *  m_table    = nullptr;
+    size_t   m_capacity = 0;
+    size_t   m_size     = 0;
+
+    void init() {
+        memset(m_inline, 0, sizeof(m_inline));
+        m_table = m_inline;
+        m_capacity = INLINE_CAP;
+    }
+    void grow() {
+        entry * old_table = m_table;
+        size_t old_cap = m_capacity;
+        m_capacity *= 2;
+        m_table = static_cast<entry *>(calloc(m_capacity, sizeof(entry)));
+        if (!m_table) lean_internal_panic_out_of_memory();
+        size_t mask = m_capacity - 1;
+        for (size_t i = 0; i < old_cap; i++) {
+            if (old_table[i].m_key == nullptr) continue;
+            size_t j = ptr_hash(old_table[i].m_key) & mask;
+            while (m_table[j].m_key != nullptr) j = (j + 1) & mask;
+            m_table[j] = old_table[i];
+        }
+        if (old_table != m_inline) free(old_table);
+    }
+public:
+    flat_ptr_u8_map() = default;
+    flat_ptr_u8_map(flat_ptr_u8_map const &) = delete;
+    flat_ptr_u8_map & operator=(flat_ptr_u8_map const &) = delete;
+    ~flat_ptr_u8_map() {
+        if (m_table != nullptr && m_table != m_inline) free(m_table);
+    }
+    uint8_t find(lean_object * k) const {
+        if (m_size == 0) return 0;
+        size_t mask = m_capacity - 1;
+        size_t i = ptr_hash(k) & mask;
+        while (true) {
+            entry const & e = m_table[i];
+            if (e.m_key == nullptr) return 0;
+            if (e.m_key == k) return e.m_val;
+            i = (i + 1) & mask;
+        }
+    }
+    void insert(lean_object * k, uint8_t v) {
+        if (m_table == nullptr) init();
+        size_t mask = m_capacity - 1;
+        size_t i = ptr_hash(k) & mask;
+        while (true) {
+            entry & e = m_table[i];
+            if (e.m_key == nullptr) {
+                e.m_key = k;
+                e.m_val = v;
+                m_size++;
+                if (m_size * 2 > m_capacity) grow();
+                return;
+            }
+            if (e.m_key == k) { e.m_val = v; return; }
+            i = (i + 1) & mask;
+        }
+    }
+};
+
+/* Stack-inline-first flat open-addressing set of owned `Name`s (replaces RB-tree `name_set`). */
+class flat_name_set {
+    static constexpr size_t INLINE_CAP = 32;
+    lean_object *   m_inline[INLINE_CAP];
+    lean_object **  m_table    = nullptr;
+    size_t          m_capacity = 0;
+    size_t          m_size     = 0;
+
+    void init() {
+        memset(m_inline, 0, sizeof(m_inline));
+        m_table = m_inline;
+        m_capacity = INLINE_CAP;
+    }
+    void grow() {
+        lean_object ** old_table = m_table;
+        size_t old_cap = m_capacity;
+        m_capacity *= 2;
+        m_table = static_cast<lean_object **>(calloc(m_capacity, sizeof(lean_object *)));
+        if (!m_table) lean_internal_panic_out_of_memory();
+        size_t mask = m_capacity - 1;
+        for (size_t i = 0; i < old_cap; i++) {
+            lean_object * n = old_table[i];
+            if (n == nullptr) continue;
+            size_t j = lean_name_hash(n) & mask;
+            while (m_table[j] != nullptr) j = (j + 1) & mask;
+            m_table[j] = n;
+        }
+        if (old_table != m_inline) free(old_table);
+    }
+public:
+    flat_name_set() = default;
+    flat_name_set(flat_name_set const &) = delete;
+    flat_name_set & operator=(flat_name_set const &) = delete;
+    ~flat_name_set() {
+        if (m_table != nullptr) {
+            for (size_t i = 0; i < m_capacity; i++) {
+                if (m_table[i] != nullptr) lean_dec(m_table[i]);
+            }
+            if (m_table != m_inline) free(m_table);
+        }
+    }
+    bool contains(lean_object * n) const {
+        if (m_size == 0) return false;
+        size_t mask = m_capacity - 1;
+        size_t i = lean_name_hash(n) & mask;
+        while (true) {
+            lean_object * cur = m_table[i];
+            if (cur == nullptr) return false;
+            if (lean_name_eq(cur, n)) return true;
+            i = (i + 1) & mask;
+        }
+    }
+    /* Returns true if inserted (was not present). */
+    bool insert(lean_object * n) {
+        if (m_table == nullptr) init();
+        size_t mask = m_capacity - 1;
+        size_t i = lean_name_hash(n) & mask;
+        while (true) {
+            lean_object * cur = m_table[i];
+            if (cur == nullptr) {
+                lean_inc(n);
+                m_table[i] = n;
+                m_size++;
+                if (m_size * 2 > m_capacity) grow();
+                return true;
+            }
+            if (lean_name_eq(cur, n)) return false;
+            i = (i + 1) & mask;
+        }
+    }
+};
+
+/* Stack-inline-first flat open-addressing map from owned `Name` to `uint8_t` (0 = absent). */
+class flat_name_u8_map {
+    struct entry { lean_object * m_key; uint8_t m_val; };
+    static constexpr size_t INLINE_CAP = 32;
+    entry    m_inline[INLINE_CAP];
+    entry *  m_table    = nullptr;
+    size_t   m_capacity = 0;
+    size_t   m_size     = 0;
+
+    void init() {
+        memset(m_inline, 0, sizeof(m_inline));
+        m_table = m_inline;
+        m_capacity = INLINE_CAP;
+    }
+    void grow() {
+        entry * old_table = m_table;
+        size_t old_cap = m_capacity;
+        m_capacity *= 2;
+        m_table = static_cast<entry *>(calloc(m_capacity, sizeof(entry)));
+        if (!m_table) lean_internal_panic_out_of_memory();
+        size_t mask = m_capacity - 1;
+        for (size_t i = 0; i < old_cap; i++) {
+            if (old_table[i].m_key == nullptr) continue;
+            size_t j = lean_name_hash(old_table[i].m_key) & mask;
+            while (m_table[j].m_key != nullptr) j = (j + 1) & mask;
+            m_table[j] = old_table[i];
+        }
+        if (old_table != m_inline) free(old_table);
+    }
+public:
+    flat_name_u8_map() = default;
+    flat_name_u8_map(flat_name_u8_map const &) = delete;
+    flat_name_u8_map & operator=(flat_name_u8_map const &) = delete;
+    ~flat_name_u8_map() {
+        if (m_table != nullptr) {
+            for (size_t i = 0; i < m_capacity; i++) {
+                if (m_table[i].m_key != nullptr) lean_dec(m_table[i].m_key);
+            }
+            if (m_table != m_inline) free(m_table);
+        }
+    }
+    uint8_t find(lean_object * n) const {
+        if (m_size == 0) return 0;
+        size_t mask = m_capacity - 1;
+        size_t i = lean_name_hash(n) & mask;
+        while (true) {
+            entry const & e = m_table[i];
+            if (e.m_key == nullptr) return 0;
+            if (lean_name_eq(e.m_key, n)) return e.m_val;
+            i = (i + 1) & mask;
+        }
+    }
+    void set(lean_object * n, uint8_t v) {
+        if (m_table == nullptr) init();
+        size_t mask = m_capacity - 1;
+        size_t i = lean_name_hash(n) & mask;
+        while (true) {
+            entry & e = m_table[i];
+            if (e.m_key == nullptr) {
+                lean_inc(n);
+                e.m_key = n;
+                e.m_val = v;
+                m_size++;
+                if (m_size * 2 > m_capacity) grow();
+                return;
+            }
+            if (lean_name_eq(e.m_key, n)) { e.m_val = v; return; }
+            i = (i + 1) & mask;
+        }
+    }
+};
+
+} // anonymous namespace
 
 /* Level metavariable instantiation. */
 class instantiate_lmvars_all_fn {
     metavar_ctx & m_mctx;
-    lean::unordered_map<lean_object *, level> m_cache;
+    bool m_has_l;
+    flat_ptr_obj_map m_cache;
     std::vector<level> m_saved;
 
     inline level cache(level const & l, level r, bool shared) {
         if (shared) {
-            m_cache.insert(mk_pair(l.raw(), r));
+            m_cache.insert(l.raw(), r.raw());
         }
         return r;
     }
 public:
-    instantiate_lmvars_all_fn(metavar_ctx & mctx):m_mctx(mctx) {}
+    instantiate_lmvars_all_fn(metavar_ctx & mctx, bool has_l)
+        : m_mctx(mctx), m_has_l(has_l) {}
+    instantiate_lmvars_all_fn(metavar_ctx & mctx)
+        : m_mctx(mctx), m_has_l(!phashmap_is_empty_fast(mctx_l_assignment(mctx.raw()))) {}
+
+    bool has_assignments() const { return m_has_l; }
+
     level visit(level const & l) {
-        if (!has_mvar(l))
+        if (!m_has_l || !has_mvar(l))
             return l;
         bool shared = false;
         if (is_shared(l)) {
-            auto it = m_cache.find(l.raw());
-            if (it != m_cache.end()) {
-                return it->second;
+            if (lean_object * cached = m_cache.find(l.raw())) {
+                return level(cached, true);
             }
             shared = true;
         }
@@ -148,11 +424,11 @@ public:
         case level_kind::Zero: case level_kind::Param:
             lean_unreachable();
         case level_kind::MVar: {
-            option_ref<level> r = get_lmvar_assignment(m_mctx, mvar_id(l));
-            if (!r) {
+            lean_object * raw_a = phashmap_id_find(mctx_l_assignment(m_mctx.raw()), mvar_id(l).raw());
+            if (!raw_a) {
                 return l;
             } else {
-                level a(r.get_val());
+                level a(raw_a, true);
                 if (!has_mvar(a)) {
                     return a;
                 } else {
@@ -179,13 +455,16 @@ public:
 
 class instantiate_direct_fn {
     metavar_ctx & m_mctx;
+    bool m_has_l;
+    bool m_has_e;
+    bool m_has_d;
     instantiate_lmvars_all_fn m_level_fn;
-    name_set m_already_normalized;
+    flat_name_set m_already_normalized;
     /* Set to true when a delayed-assigned MVar with an assigned pending MVar
        is encountered. Pass 2 is needed to resolve or write back such MVars. */
     bool m_has_updateable_delayed;
 
-    lean::unordered_map<lean_object *, expr> m_cache;
+    flat_ptr_obj_map m_cache;
     std::vector<expr> m_saved;
 
     level visit_level(level const & l) {
@@ -193,34 +472,39 @@ class instantiate_direct_fn {
     }
 
     levels visit_levels(levels const & ls) {
+        if (!m_has_l) return ls;
         return map_reuse(ls, [&](level const & l) { return visit_level(l); });
     }
 
     inline expr cache(expr const & e, expr r, bool shared) {
         if (shared) {
-            m_cache.insert(mk_pair(e.raw(), r));
+            m_cache.insert(e.raw(), r.raw());
         }
         return r;
+    }
+
+    inline bool needs_visit(expr const & e) const {
+        return ((m_has_e || m_has_d) && has_expr_mvar(e)) || (m_has_l && has_univ_mvar(e));
     }
 
     /* Get and normalize an updateable direct MVar's assignment. Write back the
        normalized value. */
     optional<expr> get_assignment(name const & mid) {
-        option_ref<expr> r = get_mvar_assignment(m_mctx, mid);
-        if (!r) {
+        if (!m_has_e) return optional<expr>();
+        lean_object * raw_a = phashmap_id_find(mctx_e_assignment(m_mctx.raw()), mid.raw());
+        if (!raw_a) {
             return optional<expr>();
         }
-        expr a(r.get_val());
-        if (!has_mvar(a) || m_already_normalized.contains(mid)) {
-            return optional<expr>(a);
+        expr a(raw_a, true);
+        if (!needs_visit(a) || !m_already_normalized.insert(mid.raw())) {
+            return optional<expr>(std::move(a));
         }
-        m_already_normalized.insert(mid);
         expr a_new = visit(a);
         if (!is_eqp(a, a_new)) {
-            m_saved.push_back(a);
+            m_saved.push_back(std::move(a));
             assign_mvar(m_mctx, mid, a_new);
         }
-        return optional<expr>(a_new);
+        return optional<expr>(std::move(a_new));
     }
 
     /* Visit an application whose head is not an MVar, preserving sharing of
@@ -229,7 +513,7 @@ class instantiate_direct_fn {
     expr visit_nonmvar_app(expr const & e) {
         expr new_a = visit(app_arg(e));
         expr const & fn = app_fn(e);
-        expr new_f = is_app(fn) ? visit_nonmvar_app(fn) : visit(fn);
+        expr new_f = !needs_visit(fn) ? fn : (is_app(fn) ? visit_nonmvar_app(fn) : visit(fn));
         return update_app(e, new_f, new_a);
     }
 
@@ -247,8 +531,15 @@ class instantiate_direct_fn {
     }
 
     expr visit_app(expr const & e) {
-        if (!has_mvar(app_fn(e)))
-            return update_app(e, app_fn(e), visit(app_arg(e)));
+        expr const & fn = app_fn(e);
+        /* Fast path: if `fn` has no expr mvar (or neither direct nor delayed expr
+           assignments exist), the head cannot be an updateable MVar — skip walking
+           the entire spine with `get_app_fn(e)`. */
+        if (!((m_has_e || m_has_d) && has_expr_mvar(fn))) {
+            if (!(m_has_l && has_univ_mvar(fn)))
+                return update_app(e, fn, visit(app_arg(e)));
+            return visit_nonmvar_app(e);
+        }
         expr const & f = get_app_fn(e);
         if (!is_mvar(f)) {
             return visit_nonmvar_app(e);
@@ -259,14 +550,15 @@ class instantiate_direct_fn {
             return visit_app_beta(*f_new, e);
         }
         /* Check for delayed-assigned MVar. */
-        option_ref<delayed_assignment> d = get_delayed_mvar_assignment(m_mctx, mid);
-        if (d) {
-            /* Pre-normalize the pending MVar's value so pass 2 finds it ready.
-               Only trigger pass 2 if the pending MVar is actually assigned;
-               unassigned pending MVars will clearly fail the resolvability check. */
-            name mid_pending = delayed_assignment_mvar_id_pending(d.get_val());
-            if (get_assignment(mid_pending))
-                m_has_updateable_delayed = true;
+        if (m_has_d) {
+            if (lean_object * raw_d = phashmap_id_find(mctx_d_assignment(m_mctx.raw()), mid.raw())) {
+                /* Pre-normalize the pending MVar's value so pass 2 finds it ready.
+                   Only trigger pass 2 if the pending MVar is actually assigned;
+                   unassigned pending MVars will clearly fail the resolvability check. */
+                name mid_pending(delayed_assignment_pending_raw(raw_d), true);
+                if (get_assignment(mid_pending))
+                    m_has_updateable_delayed = true;
+            }
         }
         /* Unresolved MVar head: visit structurally, preserving app prefix sharing. */
         return visit_nonmvar_app(e);
@@ -278,28 +570,29 @@ class instantiate_direct_fn {
             return *r;
         }
         /* Not a direct MVar with assignment. Check if delayed-assigned. */
-        option_ref<delayed_assignment> d = get_delayed_mvar_assignment(m_mctx, mid);
-        if (d) {
-            name mid_pending = delayed_assignment_mvar_id_pending(d.get_val());
-            if (get_assignment(mid_pending))
-                m_has_updateable_delayed = true;
+        if (m_has_d) {
+            if (lean_object * raw_d = phashmap_id_find(mctx_d_assignment(m_mctx.raw()), mid.raw())) {
+                name mid_pending(delayed_assignment_pending_raw(raw_d), true);
+                if (get_assignment(mid_pending))
+                    m_has_updateable_delayed = true;
+            }
         }
         return e;
     }
 
 public:
-    instantiate_direct_fn(metavar_ctx & mctx)
-        : m_mctx(mctx), m_level_fn(mctx), m_has_updateable_delayed(false) {}
+    instantiate_direct_fn(metavar_ctx & mctx, bool has_l, bool has_e, bool has_d)
+        : m_mctx(mctx), m_has_l(has_l), m_has_e(has_e), m_has_d(has_d),
+          m_level_fn(mctx, has_l), m_has_updateable_delayed(false) {}
     bool has_updateable_delayed() const { return m_has_updateable_delayed; }
 
     expr visit(expr const & e) {
-        if (!has_mvar(e))
+        if (!needs_visit(e))
             return e;
         bool shared = false;
         if (is_shared(e)) {
-            auto it = m_cache.find(e.raw());
-            if (it != m_cache.end()) {
-                return it->second;
+            if (lean_object * cached = m_cache.find(e.raw())) {
+                return expr(cached, true);
             }
             shared = true;
         }
@@ -359,35 +652,6 @@ public:
 /* ============================================================================
    Lifting of fvar-substitution values, with pass-lifetime caching and origin
    tracking (issue #14329).
-
-   Pass 2 substitutes fvars by values that may contain loose bvars of
-   enclosing binders; every occurrence of such an fvar at a deeper binder
-   depth needs the value lifted by the depth difference. This class
-   encapsulates `lift_loose_bvars` for these values such that each lift is
-   materialized only once:
-
-   * Results are cached for the lifetime of the pass, keyed by
-     (node, cutoff, amount), so all occurrences at the same depth — also of
-     values shared between substitution entries — share one copy.
-
-   * Whole-value results are indexed back to their origin (`m_origin`):
-     `r ↦ (v, s)` records `r = lift_loose_bvars(v, s)`. Lifting `r` again by
-     `d` then redirects to the canonical lift of `v` by `s + d` instead of
-     copying the copy. Without this, substitution values that embed lifted
-     copies of earlier values (as chains of `MVarId.assert`-introduced
-     hypotheses produce) would re-copy those embedded copies at every level,
-     and the copies compound multiplicatively.
-
-   Correctness of the origin redirect is local: `r = lift_loose_bvars(v, s)`
-   has all its loose bvars ≥ s, so if the cutoff at the redirect is ≤ s — the
-   guard checks this — the shift applies to all of them and the composition
-   is exact. The redirect must also fire at cutoff > 0: an occurrence under a
-   binder within a substituted value places its lifted copy at the
-   corresponding depth inside the value, and skipping the redirect there
-   would re-copy the copy at every level again. When the guard fails
-   (substitution values always stem from enclosing scopes, so it should not),
-   the code falls back to the structural copy, which is correct but
-   unshared.
    ============================================================================ */
 
 class lift_fn {
@@ -406,11 +670,7 @@ class lift_fn {
     };
     lean::unordered_map<key, expr, key_hasher> m_cache;
 
-    /* result node ↦ (origin, amount): records `result = lift(origin, amount)`.
-       We could also record interior (cutoff > 0) results, including their
-       cutoff and using them only on a matching cutoff, but we only need this
-       for cutoff 0, and it is simpler this way. Keys are retained by the
-       corresponding `m_cache` entries, origins by the map values. */
+    /* result node ↦ (origin, amount): records `result = lift(origin, amount)`. */
     lean::unordered_map<lean_object *, std::pair<expr, unsigned>> m_origin;
 
     /* Retain inputs of raw-pointer keys: a substitution value can be dropped
@@ -424,9 +684,7 @@ class lift_fn {
         if (is_bvar(e)) /* range check guarantees bvar_idx(e) ≥ cutoff */
             return mk_bvar(bvar_idx(e) + nat(amount));
 
-        /* Origin redirect; see the class comment. Registered nodes are also
-           cached, so their reference count is at least 2 once they are
-           embedded anywhere; this makes the lookup free for unshared nodes. */
+        /* Origin redirect; see the class comment. */
         if (!is_likely_unshared(e)) {
             auto it = m_origin.find(e.raw());
             if (it != m_origin.end() && cutoff <= it->second.second)
@@ -434,9 +692,6 @@ class lift_fn {
         }
 
         key k{e.raw(), cutoff, amount};
-        /* Whole-value results are looked up once per occurrence of the
-           corresponding fvar regardless of the node's reference count, so
-           always cache them; gate interior nodes on sharing as usual. */
         bool cache_it = cutoff == 0 || !is_likely_unshared(e);
         if (cache_it) {
             auto it = m_cache.find(k);
@@ -511,51 +766,46 @@ class instantiate_delayed_fn {
     lift_fn m_lift;
 
     /* After visit() returns, this holds the maximum fvar-substitution
-       scope that contributed to the result — i.e., the outermost scope at which the
-       result is valid and can be cached. Updated monotonically (via max) through
-       the save/reset/restore pattern in visit(). */
+       scope that contributed to the result. */
     unsigned m_result_scope;
 
     /* Write-back support: in outer mode, normalize and write back direct MVar
-       assignments. Downstream code (e.g. MutualDef.mkInitialUsedFVarsMap) reads
-       stored assignments and expects inner delayed-assigned MVars to be resolved. */
-    name_set m_already_normalized;
+       assignments. */
+    flat_name_set m_already_normalized;
     std::vector<expr> m_saved;
 
     /* Resolvability caches — persistent across all delayed-assigned MVar
-       resolutions. A pending MVar is resolvable if its assigned value
-       (normalized by pass 1) would become MVar-free after resolution: all
-       remaining MVars must be delayed-assigned MVars in app position with
-       enough arguments, whose own pending MVars are also resolvable. */
-    lean::unordered_map<lean_object *, bool> m_resolvable_expr_cache;
-    name_hash_map<unsigned> m_resolvable_pending_cache; /* 0 = in-progress, 1 = yes, 2 = no */
+       resolutions. Encoding: 0 = absent, 1 = yes, 2 = no, 3 = in-progress. */
+    flat_ptr_u8_map m_resolvable_expr_cache;
+    flat_name_u8_map m_resolvable_pending_cache;
 
     bool is_resolvable_pending(name const & pending) {
-        auto it = m_resolvable_pending_cache.find(pending);
-        if (it != m_resolvable_pending_cache.end())
-            return it->second == 1;
+        uint8_t state = m_resolvable_pending_cache.find(pending.raw());
+        if (state != 0)
+            return state == 1;
         /* Mark in-progress (cycle guard — shouldn't happen). */
-        m_resolvable_pending_cache[pending] = 0;
-        option_ref<expr> r = get_mvar_assignment(m_mctx, pending);
-        if (!r) {
-            m_resolvable_pending_cache[pending] = 2;
+        m_resolvable_pending_cache.set(pending.raw(), 3);
+        lean_object * raw_a = phashmap_id_find(mctx_e_assignment(m_mctx.raw()), pending.raw());
+        if (!raw_a) {
+            m_resolvable_pending_cache.set(pending.raw(), 2);
             return false;
         }
-        bool ok = is_resolvable_expr(expr(r.get_val()));
-        m_resolvable_pending_cache[pending] = ok ? 1 : 2;
+        expr a(raw_a, true);
+        bool ok = is_resolvable_expr(a);
+        m_resolvable_pending_cache.set(pending.raw(), ok ? 1 : 2);
         return ok;
     }
 
     bool is_resolvable_expr(expr const & e) {
         if (!has_expr_mvar(e)) return true;
         if (is_shared(e)) {
-            auto it = m_resolvable_expr_cache.find(e.raw());
-            if (it != m_resolvable_expr_cache.end())
-                return it->second;
+            uint8_t state = m_resolvable_expr_cache.find(e.raw());
+            if (state != 0)
+                return state == 1;
         }
         bool r = is_resolvable_expr_core(e);
         if (is_shared(e))
-            m_resolvable_expr_cache[e.raw()] = r;
+            m_resolvable_expr_cache.insert(e.raw(), r ? 1 : 2);
         return r;
     }
 
@@ -565,16 +815,16 @@ class instantiate_delayed_fn {
             /* Bare MVar — direct MVar assignments were resolved by pass 1. Stuck. */
             return false;
         case expr_kind::App: {
+            if (!has_expr_mvar(app_fn(e)))
+                return is_resolvable_expr(app_arg(e));
             expr const & f = get_app_fn(e);
             if (is_mvar(f)) {
                 name const & mid = mvar_name(f);
-                option_ref<delayed_assignment> d =
-                    get_delayed_mvar_assignment(m_mctx, mid);
-                if (!d) return false;
-                array_ref<expr> fvars = delayed_assignment_fvars(d.get_val());
-                if (fvars.size() > get_app_num_args(e))
+                lean_object * raw_d = phashmap_id_find(mctx_d_assignment(m_mctx.raw()), mid.raw());
+                if (!raw_d) return false;
+                if (lean_array_size(delayed_assignment_fvars_raw(raw_d)) > get_app_num_args(e))
                     return false; /* not enough args */
-                name mid_pending = delayed_assignment_mvar_id_pending(d.get_val());
+                name mid_pending(delayed_assignment_pending_raw(raw_d), true);
                 if (!is_resolvable_pending(mid_pending))
                     return false;
                 /* Check args too. */
@@ -622,27 +872,21 @@ class instantiate_delayed_fn {
     }
 
     /* Get a direct MVar assignment. Visit it to resolve delayed-assigned
-       MVars and apply the fvar substitution.
-       In outer mode, normalize and write back the result to the mctx.
-       Downstream code (e.g. MutualDef.mkInitialUsedFVarsMap) reads stored
-       assignments and expects inner delayed-assigned MVars to be resolved.
-       In inner mode, no write-back: the result contains fvar-substituted
-       terms not suitable for the mctx. */
+       MVars and apply the fvar substitution. */
     optional<expr> get_assignment(name const & mid) {
-        option_ref<expr> r = get_mvar_assignment(m_mctx, mid);
-        if (!r)
+        lean_object * raw_a = phashmap_id_find(mctx_e_assignment(m_mctx.raw()), mid.raw());
+        if (!raw_a)
             return optional<expr>();
-        expr a(r.get_val());
+        expr a(raw_a, true);
         if (in_outer_mode()) {
-            if (m_already_normalized.contains(mid))
-                return optional<expr>(a);
-            m_already_normalized.insert(mid);
+            if (!m_already_normalized.insert(mid.raw()))
+                return optional<expr>(std::move(a));
             expr a_new = visit(a);
             if (!is_eqp(a, a_new)) {
-                m_saved.push_back(a);
+                m_saved.push_back(std::move(a));
                 assign_mvar(m_mctx, mid, a_new);
             }
-            return optional<expr>(a_new);
+            return optional<expr>(std::move(a_new));
         } else {
             return optional<expr>(visit(a));
         }
@@ -678,18 +922,14 @@ class instantiate_delayed_fn {
 
         /* Get the pending MVar's value directly — it must be assigned (pass 1
            pre-normalized it). No write-back: we are in inner mode. */
-        option_ref<expr> pending_val = get_mvar_assignment(m_mctx, mid_pending);
-        lean_assert(!!pending_val);
-        expr val_new = visit(expr(pending_val.get_val()));
+        lean_object * raw_pending = phashmap_id_find(mctx_e_assignment(m_mctx.raw()), mid_pending.raw());
+        lean_assert(raw_pending != nullptr);
+        expr val_new = visit(expr(raw_pending, true));
 
         /* Pop scope; stale entries are detected by generation mismatch on lookup. */
         m_cache.pop();
 
-        /* The result no longer depends on the popped scope — all fvars from
-           that scope have been substituted. Clamp result_scope to the current
-           scope so that cache entries for this result (and ancestors) are not
-           spuriously invalidated. Dependencies on outer scopes (from fvars of
-           enclosing delayed MVars) are preserved since they are ≤ m_scope. */
+        /* The result no longer depends on the popped scope. */
         m_result_scope = std::min(m_result_scope, m_cache.scope());
 
         /* Restore the fvar substitution. */
@@ -701,10 +941,6 @@ class instantiate_delayed_fn {
             }
         }
 
-        /* Use apply_beta instead of mk_rev_app: pass 1's beta-reduction may have
-           changed delayed-assigned MVar arguments (e.g., substituting a bvar with a
-           concrete value), so the resolved pending MVar value may be a lambda that
-           needs beta-reduction with the extra args. */
         bool preserve_data = false;
         bool zeta = true;
         return apply_beta(val_new, extra_count, args.data(), preserve_data, zeta);
@@ -715,25 +951,30 @@ class instantiate_delayed_fn {
     expr visit_nonmvar_app(expr const & e) {
         expr new_a = visit(app_arg(e));
         expr const & fn = app_fn(e);
-        expr new_f = is_app(fn) ? visit_nonmvar_app(fn) : visit(fn);
+        expr new_f = ((!has_fvar(fn) || in_outer_mode()) && !has_expr_mvar(fn))
+            ? fn
+            : (is_app(fn) ? visit_nonmvar_app(fn) : visit(fn));
         return update_app(e, new_f, new_a);
     }
 
     expr visit_app(expr const & e) {
+        if (!has_expr_mvar(app_fn(e))) {
+            return visit_nonmvar_app(e);
+        }
         expr const & f = get_app_fn(e);
         if (!is_mvar(f)) {
             return visit_nonmvar_app(e);
         }
         name const & mid = mvar_name(f);
         /* Direct MVar assignments were resolved by pass 1. */
-        lean_assert(!get_mvar_assignment(m_mctx, mid));
+        lean_assert(phashmap_id_find(mctx_e_assignment(m_mctx.raw()), mid.raw()) == nullptr);
         /* Check for delayed-assigned MVar. */
-        option_ref<delayed_assignment> d = get_delayed_mvar_assignment(m_mctx, mid);
-        if (!d) {
+        lean_object * raw_d = phashmap_id_find(mctx_d_assignment(m_mctx.raw()), mid.raw());
+        if (!raw_d) {
             return visit_nonmvar_app(e);
         }
-        array_ref<expr> fvars = delayed_assignment_fvars(d.get_val());
-        name mid_pending = delayed_assignment_mvar_id_pending(d.get_val());
+        array_ref<expr> fvars(delayed_assignment_fvars_raw(raw_d), true);
+        name mid_pending(delayed_assignment_pending_raw(raw_d), true);
         if (fvars.size() > get_app_num_args(e)) {
             return visit_nonmvar_app(e);
         }
@@ -741,12 +982,8 @@ class instantiate_delayed_fn {
             /* Updateable delayed-assigned MVar: cross the cut into inner mode. */
             return visit_delayed(fvars, mid_pending, e);
         } else {
-            /* Non-resolvable delayed-assigned MVars only appear in outer mode:
-               inside a resolvable subtree all nested delayed-assigned MVars are
-               resolvable too. */
+            /* Non-resolvable delayed-assigned MVars only appear in outer mode. */
             lean_assert(in_outer_mode());
-            /* Normalize the pending MVar's value for mctx write-back
-               (see write-back comment above). */
             (void)get_assignment(mid_pending);
             return visit_nonmvar_app(e);
         }
@@ -775,10 +1012,6 @@ public:
             shared = true;
         }
 
-        /* Save and reset the result scope for this subtree.
-           After computing, cache_insert uses m_result_scope to place the entry
-           at the outermost valid scope level. Then we restore the parent's
-           watermark, taking the max with our contribution. */
         unsigned saved_result_scope = m_result_scope;
         m_result_scope = 0;
 
@@ -792,16 +1025,10 @@ public:
             goto done; /* skip caching for fvars */
         case expr_kind::Sort:
         case expr_kind::Const:
-            /* Sorts and Consts have no fvars and no expr MVars (level MVars
-               were resolved by pass 1), so the early exit above catches them. */
             lean_unreachable();
         case expr_kind::MVar:
-            /* Bare MVars in pass 2 are unassigned direct MVars: direct MVar
-               assignments were resolved by pass 1, and resolvable pending MVar
-               values contain no bare unassigned MVars. They only appear in
-               outer mode (at the top level or during write-back normalization). */
             lean_assert(in_outer_mode());
-            lean_assert(!get_mvar_assignment(m_mctx, mvar_name(e)));
+            lean_assert(phashmap_id_find(mctx_e_assignment(m_mctx.raw()), mvar_name(e).raw()) == nullptr);
             r = e;
             goto done;
         case expr_kind::MData:
@@ -848,18 +1075,37 @@ public:
    ============================================================================ */
 
 static object * run_instantiate_all(object * m, object * e) {
+    /* Fast exit when expression has no mvars or relevant assignment maps are empty. */
+    expr const & e_ref = TO_REF(expr, e);
+    bool e_has_emvar = has_expr_mvar(e_ref);
+    bool e_has_lmvar = has_univ_mvar(e_ref);
+    if (!e_has_emvar && !e_has_lmvar) {
+        object * r = alloc_cnstr(0, 2, 0);
+        cnstr_set(r, 0, m);
+        cnstr_set(r, 1, e);
+        return r;
+    }
+
+    bool has_l = !phashmap_is_empty_fast(mctx_l_assignment(m));
+    bool has_e = !phashmap_is_empty_fast(mctx_e_assignment(m));
+    bool has_d = has_e && !phashmap_is_empty_fast(mctx_d_assignment(m));
+    if (!(e_has_emvar && has_e) && !(e_has_lmvar && has_l)) {
+        object * r = alloc_cnstr(0, 2, 0);
+        cnstr_set(r, 0, m);
+        cnstr_set(r, 1, e);
+        return r;
+    }
+
     metavar_ctx mctx(m);
 
     /* Pass 1: instantiate updateable direct MVars, pre-normalize pending MVar values. */
-    instantiate_direct_fn pass1(mctx);
+    instantiate_direct_fn pass1(mctx, has_l, has_e, has_d);
     expr e1 = pass1(expr(e));
 
-    /* Pass 2: resolve delayed-assigned MVars with fused fvar substitution.
-       Skip if pass 1 found no delayed-assigned MVars with assigned pending
-       MVars — none need resolution or write-back. */
+    /* Pass 2: resolve delayed-assigned MVars with fused fvar substitution. */
     expr e2;
     if (!pass1.has_updateable_delayed()) {
-        e2 = e1;
+        e2 = std::move(e1);
     } else {
         instantiate_delayed_fn pass2(mctx);
         e2 = pass2(e1);
@@ -873,8 +1119,14 @@ static object * run_instantiate_all(object * m, object * e) {
 }
 
 extern "C" LEAN_EXPORT object * lean_instantiate_level_mvars(object * m, object * l) {
+    if (!has_mvar(TO_REF(level, l)) || phashmap_is_empty_fast(mctx_l_assignment(m))) {
+        object * r = alloc_cnstr(0, 2, 0);
+        cnstr_set(r, 0, m);
+        cnstr_set(r, 1, l);
+        return r;
+    }
     metavar_ctx mctx(m);
-    level l_new = instantiate_lmvars_all_fn(mctx)(level(l));
+    level l_new = instantiate_lmvars_all_fn(mctx, true)(level(l));
     object * r = alloc_cnstr(0, 2, 0);
     cnstr_set(r, 0, mctx.steal());
     cnstr_set(r, 1, l_new.steal());

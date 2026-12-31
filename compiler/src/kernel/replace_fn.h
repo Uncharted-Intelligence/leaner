@@ -42,6 +42,22 @@ class replace_cache {
     static size_t hash_key(lean_object * k, unsigned offset) {
         return hash((size_t)k >> 3, offset);
     }
+    static void * table_calloc(size_t n, size_t sz) {
+#ifdef LEAN_MIMALLOC
+        void * p = mi_calloc(n, sz);
+#else
+        void * p = calloc(n, sz);
+#endif
+        if (LEAN_UNLIKELY(!p)) lean_internal_panic_out_of_memory();
+        return p;
+    }
+    static void table_free(void * p) {
+#ifdef LEAN_MIMALLOC
+        mi_free(p);
+#else
+        free(p);
+#endif
+    }
     bool is_inline() const { return m_table == m_inline; }
     bool in_use(unsigned i) const {
         return is_inline() ? (m_used >> i) & 1u : m_table[i].m_key != nullptr;
@@ -50,8 +66,7 @@ class replace_cache {
         entry * old_table = m_table;
         unsigned old_capacity = m_capacity;
         bool was_inline = is_inline();
-        entry * table = static_cast<entry *>(calloc(old_capacity * 2, sizeof(entry)));
-        if (table == nullptr) lean_internal_panic_out_of_memory();
+        entry * table = static_cast<entry *>(table_calloc(old_capacity * 2, sizeof(entry)));
         unsigned mask = old_capacity * 2 - 1;
         for (unsigned i = 0; i < old_capacity; i++) {
             if (was_inline ? !((m_used >> i) & 1u) : old_table[i].m_key == nullptr) continue;
@@ -62,7 +77,7 @@ class replace_cache {
         m_table = table;
         m_capacity = old_capacity * 2;
         // The inline slots' values moved to `table`: no bit may say an inline slot still holds one.
-        if (was_inline) m_used = 0; else free(old_table);
+        if (was_inline) m_used = 0; else table_free(old_table);
     }
 public:
     replace_cache() {}
@@ -77,7 +92,7 @@ public:
         }
         for (unsigned i = 0; i < m_capacity; i++)
             if (m_table[i].m_key != nullptr) lean_dec(m_table[i].m_val);
-        free(m_table);
+        table_free(m_table);
     }
     /** Return the cached result (borrowed) or `nullptr`. */
     lean_object * find(lean_object * k, unsigned offset) const {

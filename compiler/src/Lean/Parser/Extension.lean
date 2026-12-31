@@ -10,6 +10,7 @@ prelude
 public import Lean.Parser.Basic
 public import Lean.ScopedEnvExtension
 import Lean.BuiltinDocAttr
+import Init.System.Platform
 
 public section
 
@@ -354,6 +355,13 @@ builtin_initialize
       runParserAttributeHooks Name.anonymous decl (builtin := false)
   }
 
+/-- While held, this thread does not see a `--turbo` worker's cancellation or deadline; plain `lean` has
+neither. -/
+@[extern "lean_turbo_hold"] private opaque turboHold (on : Bool) : BaseIO Unit
+
+@[inline] private def turboHoldSafe (on : Bool) : BaseIO Unit :=
+  if !hasTurboRuntime then pure () else turboHold on
+
 /--
 What importing a parser declaration without evaluating it needs (see `mkLazyParser`): whether the
 parser is leading, its first tokens, and the tokens and syntax node kinds its `ParserInfo` reports.
@@ -397,10 +405,12 @@ private unsafe def mkLazyParserUnsafe (ctx : ImportM.Context) (categories : Pars
     (declName : Name) (firstTokens : FirstTokens) (tokens : List Token)
     (kinds : List SyntaxNodeKind) : Parser :=
   let parser : Thunk (Except String Parser) := Thunk.mk fun _ => unsafeBaseIO do
-    let start ← IO.getNumHeartbeats
-    let made ← (mkParserOfConstant categories declName ctx).toBaseIO
-    IO.setNumHeartbeats start
-    match made with
+    let heartbeats ← IO.getNumHeartbeats
+    turboHoldSafe true
+    let res ← (mkParserOfConstant categories declName ctx).toBaseIO
+    turboHoldSafe false
+    IO.setNumHeartbeats heartbeats
+    match res with
     | .ok (_, p) => return .ok p
     | .error e => return .error s!"failed to initialize parser `{declName}`: {e}"
   { info := {
@@ -417,18 +427,501 @@ private opaque mkLazyParser (ctx : ImportM.Context) (categories : ParserCategori
     (declName : Name) (firstTokens : FirstTokens) (tokens : List Token)
     (kinds : List SyntaxNodeKind) : Parser
 
+private def dummyParserFn : ParserFn := fun _ s => s
+
+private partial def getAppFnArgsMData (e : Expr) : Expr × Array Expr :=
+  go e []
+where
+  go (e : Expr) (acc : List Expr) : Expr × Array Expr :=
+    match e.consumeMData with
+    | .app f a => go f (a :: acc)
+    | fn => (fn, acc.toArray)
+
+private def exprToString? (e : Expr) : Option String :=
+  match e.consumeMData with
+  | .lit (.strVal s) => some s
+  | _ => none
+
+private def exprToBool? (e : Expr) : Option Bool :=
+  match e.consumeMData with
+  | .const ``Bool.true _ => some true
+  | .const ``Bool.false _ => some false
+  | _ => none
+
+private partial def exprToNat? (e : Expr) : Option Nat :=
+  let e := e.consumeMData
+  match e with
+  | .lit (.natVal n) => some n
+  | .const ``Nat.zero _ => some 0
+  | _ =>
+    let (fn, args) := getAppFnArgsMData e
+    match fn, args with
+    | .const ``Nat.succ _, #[a] => (exprToNat? a).map (· + 1)
+    | .const ``OfNat.ofNat _, #[_, n, _] =>
+      match n.consumeMData with
+      | .lit (.natVal v) => some v
+      | _ => none
+    | _, _ => none
+
+private partial def exprToName? (e : Expr) : Option Name :=
+  let e := e.consumeMData
+  match e with
+  | .const ``Lean.Name.anonymous _ => some .anonymous
+  | _ =>
+    let (fn, args) := getAppFnArgsMData e
+    match fn, args with
+    | .const ``Lean.Name.str _, #[p, s]
+    | .const ``Lean.Name.mkStr _, #[p, s] =>
+      match exprToName? p, exprToString? s with
+      | some p, some s => some (.str p s)
+      | _, _ => none
+    | .const ``Lean.Name.num _, #[p, n]
+    | .const ``Lean.Name.mkNum _, #[p, n] =>
+      match exprToName? p, exprToNat? n with
+      | some p, some n => some (.num p n)
+      | _, _ => none
+    | .const ``Lean.Name.mkSimple _, #[s]
+    | .const ``Lean.Name.mkStr1 _, #[s] =>
+      (exprToString? s).map Name.mkStr1
+    | .const ``Lean.Name.mkStr2 _, #[s1, s2] => do
+      return Name.mkStr2 (← exprToString? s1) (← exprToString? s2)
+    | .const ``Lean.Name.mkStr3 _, #[s1, s2, s3] => do
+      return Name.mkStr3 (← exprToString? s1) (← exprToString? s2) (← exprToString? s3)
+    | .const ``Lean.Name.mkStr4 _, #[s1, s2, s3, s4] => do
+      return Name.mkStr4 (← exprToString? s1) (← exprToString? s2) (← exprToString? s3) (← exprToString? s4)
+    | .const ``Lean.Name.mkStr5 _, #[s1, s2, s3, s4, s5] => do
+      return Name.mkStr5 (← exprToString? s1) (← exprToString? s2) (← exprToString? s3) (← exprToString? s4) (← exprToString? s5)
+    | .const ``Lean.Name.mkStr6 _, #[s1, s2, s3, s4, s5, s6] => do
+      return Name.mkStr6 (← exprToString? s1) (← exprToString? s2) (← exprToString? s3) (← exprToString? s4) (← exprToString? s5) (← exprToString? s6)
+    | .const ``Lean.Name.mkStr7 _, #[s1, s2, s3, s4, s5, s6, s7] => do
+      return Name.mkStr7 (← exprToString? s1) (← exprToString? s2) (← exprToString? s3) (← exprToString? s4) (← exprToString? s5) (← exprToString? s6) (← exprToString? s7)
+    | .const ``Lean.Name.mkStr8 _, #[s1, s2, s3, s4, s5, s6, s7, s8] => do
+      return Name.mkStr8 (← exprToString? s1) (← exprToString? s2) (← exprToString? s3) (← exprToString? s4) (← exprToString? s5) (← exprToString? s6) (← exprToString? s7) (← exprToString? s8)
+    | .const ``Lean.Name.append _, #[p, q] => do
+      return (← exprToName? p) ++ (← exprToName? q)
+    | _, _ => none
+
+mutual
+/--
+Extracts `ParserInfo` directly from the kernel `Expr` of a `ParserDescr` / `TrailingParserDescr`
+definition, avoiding IR-interpreter evaluation and `ParserFn` closure construction for stock
+`.olean` `OLeanEntry.parser` entries. Returns `none` on any unrecognized constructor or non-literal
+argument so the caller falls back seamlessly to `mkParserOfConstant`.
+-/
+private partial def evalParserDescrExprInfo?
+    (ctx : ImportM.Context) (aliases : NameMap ParserAliasValue) (catSkeleton : ParserCategories)
+    (fuel : Nat) (e : Expr) (cache : Std.HashMap Name ParserInfo) :
+    IO (Option ParserInfo × Std.HashMap Name ParserInfo) := do
+  match fuel with
+  | 0 => return (none, cache)
+  | fuel + 1 =>
+    let (fn, args) := getAppFnArgsMData e
+    match fn, args with
+    | .const ``ParserDescr.const _, #[nExpr] =>
+      let some n := exprToName? nExpr | return (none, cache)
+      match aliases.find? n with
+      | some (.const p) => return (some p.info, cache)
+      | _ => return (none, cache)
+    | .const ``ParserDescr.unary _, #[nExpr, dExpr] =>
+      let some n := exprToName? nExpr | return (none, cache)
+      match aliases.find? n with
+      | some (.unary f) =>
+        match ← evalParserDescrExprInfo? ctx aliases catSkeleton fuel dExpr cache with
+        | (some dInfo, cache) =>
+          return (some (f { info := dInfo, fn := dummyParserFn }).info, cache)
+        | (none, cache) => return (none, cache)
+      | _ => return (none, cache)
+    | .const ``ParserDescr.binary _, #[nExpr, d1Expr, d2Expr] =>
+      let some n := exprToName? nExpr | return (none, cache)
+      match n with
+      | `andthen =>
+        if !aliases.contains `andthen then
+          return (none, cache)
+        match ← evalParserDescrExprInfo? ctx aliases catSkeleton fuel d1Expr cache with
+        | (some i1, cache) =>
+          match ← evalParserDescrExprInfo? ctx aliases catSkeleton fuel d2Expr cache with
+          | (some i2, cache) => return (some (andthenInfo i1 i2), cache)
+          | (none, cache) => return (none, cache)
+        | (none, cache) => return (none, cache)
+      | `orelse =>
+        if !aliases.contains `orelse then
+          return (none, cache)
+        match ← evalParserDescrExprInfo? ctx aliases catSkeleton fuel d1Expr cache with
+        | (some i1, cache) =>
+          match ← evalParserDescrExprInfo? ctx aliases catSkeleton fuel d2Expr cache with
+          | (some i2, cache) => return (some (orelseInfo i1 i2), cache)
+          | (none, cache) => return (none, cache)
+        | (none, cache) => return (none, cache)
+      | _ =>
+        match aliases.find? n with
+        | some (.binary f) =>
+          match ← evalParserDescrExprInfo? ctx aliases catSkeleton fuel d1Expr cache with
+          | (some i1, cache) =>
+            match ← evalParserDescrExprInfo? ctx aliases catSkeleton fuel d2Expr cache with
+            | (some i2, cache) =>
+              return (some (f { info := i1, fn := dummyParserFn } { info := i2, fn := dummyParserFn }).info, cache)
+            | (none, cache) => return (none, cache)
+          | (none, cache) => return (none, cache)
+        | _ => return (none, cache)
+    | .const ``ParserDescr.node _, #[kExpr, _precExpr, dExpr] =>
+      let some k := exprToName? kExpr | return (none, cache)
+      match ← evalParserDescrExprInfo? ctx aliases catSkeleton fuel dExpr cache with
+      | (some dInfo, cache) => return (some (nodeInfo k dInfo), cache)
+      | (none, cache) => return (none, cache)
+    | .const ``ParserDescr.trailingNode _, #[kExpr, _precExpr, _lhsPrecExpr, dExpr] =>
+      let some k := exprToName? kExpr | return (none, cache)
+      match ← evalParserDescrExprInfo? ctx aliases catSkeleton fuel dExpr cache with
+      | (some dInfo, cache) => return (some (nodeInfo k dInfo), cache)
+      | (none, cache) => return (none, cache)
+    | .const ``ParserDescr.nodeWithAntiquot _, #[nExpr, kExpr, dExpr] =>
+      let some n := exprToString? nExpr | return (none, cache)
+      let some k := exprToName? kExpr | return (none, cache)
+      match ← evalParserDescrExprInfo? ctx aliases catSkeleton fuel dExpr cache with
+      | (some dInfo, cache) =>
+        return (some (nodeWithAntiquot n k { info := dInfo, fn := dummyParserFn } (anonymous := true)).info, cache)
+      | (none, cache) => return (none, cache)
+    | .const ``ParserDescr.sepBy _, #[pExpr, sepExpr, psepExpr, _trailExpr] =>
+      let some sep := exprToString? sepExpr | return (none, cache)
+      match ← evalParserDescrExprInfo? ctx aliases catSkeleton fuel pExpr cache with
+      | (some pInfo, cache) =>
+        match ← evalParserDescrExprInfo? ctx aliases catSkeleton fuel psepExpr cache with
+        | (some psepInfo, cache) =>
+          return (some (sepBy { info := pInfo, fn := dummyParserFn } sep { info := psepInfo, fn := dummyParserFn } false).info, cache)
+        | (none, cache) => return (none, cache)
+      | (none, cache) => return (none, cache)
+    | .const ``ParserDescr.sepBy1 _, #[pExpr, sepExpr, psepExpr, _trailExpr] =>
+      let some sep := exprToString? sepExpr | return (none, cache)
+      match ← evalParserDescrExprInfo? ctx aliases catSkeleton fuel pExpr cache with
+      | (some pInfo, cache) =>
+        match ← evalParserDescrExprInfo? ctx aliases catSkeleton fuel psepExpr cache with
+        | (some psepInfo, cache) =>
+          return (some (sepBy1 { info := pInfo, fn := dummyParserFn } sep { info := psepInfo, fn := dummyParserFn } false).info, cache)
+        | (none, cache) => return (none, cache)
+      | (none, cache) => return (none, cache)
+    | .const ``ParserDescr.symbol _, #[tkExpr] =>
+      let some tk := exprToString? tkExpr | return (none, cache)
+      return (some (symbolInfo tk.trimAscii.toString), cache)
+    | .const ``ParserDescr.nonReservedSymbol _, #[tkExpr, incExpr] =>
+      let some tk := exprToString? tkExpr | return (none, cache)
+      let some inc := exprToBool? incExpr | return (none, cache)
+      return (some (nonReservedSymbolInfo tk.trimAscii.toString inc), cache)
+    | .const ``ParserDescr.unicodeSymbol _, #[tkExpr, asciiExpr, _preserveExpr] =>
+      let some tk := exprToString? tkExpr | return (none, cache)
+      let some ascii := exprToString? asciiExpr | return (none, cache)
+      return (some (unicodeSymbolInfo tk.trimAscii.toString ascii.trimAscii.toString), cache)
+    | .const ``ParserDescr.cat _, #[catExpr, _precExpr] =>
+      let some catName := exprToName? catExpr | return (none, cache)
+      match getCategory catSkeleton catName with
+      | some _ => return (some ({} : ParserInfo), cache)
+      | none => return (none, cache)
+    | .const ``ParserDescr.parser _, #[constExpr] =>
+      let some constName := exprToName? constExpr | return (none, cache)
+      evalConstParserInfo? ctx aliases catSkeleton fuel constName (allowParser := true) cache
+    | .const constName [], #[] =>
+      evalConstParserInfo? ctx aliases catSkeleton fuel constName (allowParser := false) cache
+    | _, _ => return (none, cache)
+
+private partial def evalConstParserInfo?
+    (ctx : ImportM.Context) (aliases : NameMap ParserAliasValue) (catSkeleton : ParserCategories)
+    (fuel : Nat) (constName : Name) (allowParser : Bool) (cache : Std.HashMap Name ParserInfo) :
+    IO (Option ParserInfo × Std.HashMap Name ParserInfo) := do
+  if let some info := cache[constName]? then
+    return (some info, cache)
+  if ctx.env.header.isModule && getIRPhases ctx.env constName == .runtime then
+    return (none, cache)
+  match ctx.env.find? constName with
+  | some (.defnInfo defn) =>
+    match defn.type with
+    | .const `Lean.ParserDescr _
+    | .const `Lean.TrailingParserDescr _ =>
+      match ← evalParserDescrExprInfo? ctx aliases catSkeleton fuel defn.value cache with
+      | (some info, cache) => return (some info, cache.insert constName info)
+      | (none, cache) =>
+        match ← (mkParserOfConstant catSkeleton constName ctx).toBaseIO with
+        | .ok (_, p) => return (some p.info, cache.insert constName p.info)
+        | .error _ => return (none, cache)
+    | .const `Lean.Parser.Parser _
+    | .const `Lean.Parser.TrailingParser _ =>
+      if !allowParser then
+        return (none, cache)
+      match ← (mkParserOfConstant catSkeleton constName ctx).toBaseIO with
+      | .ok (_, p) => return (some p.info, cache.insert constName p.info)
+      | .error _ => return (none, cache)
+    | _ => return (none, cache)
+  | some info =>
+    match info.type with
+    | .const `Lean.ParserDescr _
+    | .const `Lean.TrailingParserDescr _ =>
+      match ← (mkParserOfConstant catSkeleton constName ctx).toBaseIO with
+      | .ok (_, p) => return (some p.info, cache.insert constName p.info)
+      | .error _ => return (none, cache)
+    | .const `Lean.Parser.Parser _
+    | .const `Lean.Parser.TrailingParser _ =>
+      if !allowParser then
+        return (none, cache)
+      match ← (mkParserOfConstant catSkeleton constName ctx).toBaseIO with
+      | .ok (_, p) => return (some p.info, cache.insert constName p.info)
+      | .error _ => return (none, cache)
+    | _ => return (none, cache)
+  | none => return (none, cache)
+end
+
+private def extractStockParserInfo?
+    (ctx : ImportM.Context) (aliases : NameMap ParserAliasValue) (catSkeleton : ParserCategories)
+    (declName : Name) (cache : Std.HashMap Name ParserInfo) :
+    IO (Option (Bool × ParserInfo) × Std.HashMap Name ParserInfo) := do
+  match ctx.env.find? declName with
+  | some (.defnInfo defn) =>
+    let leading? := match defn.type with
+      | .const `Lean.ParserDescr _ => some true
+      | .const `Lean.TrailingParserDescr _ => some false
+      | _ => none
+    let some leading := leading? | return (none, cache)
+    if ctx.env.header.isModule && getIRPhases ctx.env declName == .runtime then
+      return (none, cache)
+    if let some info := cache[declName]? then
+      return (some (leading, info), cache)
+    match ← evalParserDescrExprInfo? ctx aliases catSkeleton 128 defn.value cache with
+    | (some info, cache) => return (some (leading, info), cache.insert declName info)
+    | (none, cache) => return (none, cache)
+  | _ => return (none, cache)
+
+private def resolveStockParser
+    (ctx : ImportM.Context) (aliases : NameMap ParserAliasValue) (catSkeleton : ParserCategories)
+    (catName declName : Name) (prio : Nat) (cache : Std.HashMap Name ParserInfo) :
+    IO (ParserExtension.Entry × Std.HashMap Name ParserInfo) := do
+  match ← extractStockParserInfo? ctx aliases catSkeleton declName cache with
+  | (some (leading, info), cache) =>
+    let firstTokens := info.firstTokens
+    let tokens := info.collectTokens []
+    let kinds := (info.collectKinds {}).toList.map (·.1)
+    let p := mkLazyParser ctx catSkeleton declName firstTokens tokens kinds
+    return (ParserExtension.Entry.parser catName declName leading p prio, cache)
+  | (none, cache) =>
+    let (leading, p) ← mkParserOfConstant catSkeleton declName ctx
+    return (ParserExtension.Entry.parser catName declName leading p prio, cache)
+
+private def resolveStockParserRange
+    (ctx : ImportM.Context) (aliases : NameMap ParserAliasValue) (catSkeleton : ParserCategories)
+    (jobs : Array (Name × Name × Nat)) (start stop : Nat) : IO (Array ParserExtension.Entry) := do
+  let mut out := Array.emptyWithCapacity (stop - start)
+  let mut cache : Std.HashMap Name ParserInfo := {}
+  let mut i := start
+  while i < stop do
+    let (catName, declName, prio) := jobs[i]!
+    let (entry, cache') ← resolveStockParser ctx aliases catSkeleton catName declName prio cache
+    cache := cache'
+    out := out.push entry
+    i := i + 1
+  return out
+
+private def addParserTokensToTable (table : TokenMap (Parser × Nat)) (tks : List Token)
+    (p : Parser) (prio : Nat) : TokenMap (Parser × Nat) :=
+  match tks with
+  | [] => table
+  | [tk] => table.insert (Name.mkSimple tk) (p, prio)
+  | [tk1, tk2] =>
+    if tk1 == tk2 then
+      table.insert (Name.mkSimple tk1) (p, prio)
+    else
+      let table := table.insert (Name.mkSimple tk1) (p, prio)
+      table.insert (Name.mkSimple tk2) (p, prio)
+  | _ =>
+    let tks := tks.map Name.mkSimple
+    tks.eraseDups.foldl (init := table) fun table tk =>
+      table.insert tk (p, prio)
+
+private def addParserToCategory (cat : ParserCategory) (declName : Name) (leading : Bool)
+    (p : Parser) (prio : Nat) : ParserCategory :=
+  let kinds := cat.kinds.insert declName
+  let tables :=
+    if leading then
+      match p.info.firstTokens with
+      | .tokens tks | .optTokens tks =>
+        { cat.tables with leadingTable := addParserTokensToTable cat.tables.leadingTable tks p prio }
+      | _ =>
+        { cat.tables with leadingParsers := (p, prio) :: cat.tables.leadingParsers }
+    else
+      match p.info.firstTokens with
+      | .tokens tks | .optTokens tks =>
+        { cat.tables with trailingTable := addParserTokensToTable cat.tables.trailingTable tks p prio }
+      | _ =>
+        { cat.tables with trailingParsers := (p, prio) :: cat.tables.trailingParsers }
+  { cat with kinds, tables }
+
+private inductive GlobalParserPlanItem where
+  | resolved (jobIdx : Nat)
+  | lazy (catName declName : Name) (leading : Bool) (firstTokens : FirstTokens)
+         (tokens : List Token) (kinds : List SyntaxNodeKind) (prio : Nat)
+
+private inductive ScopedParserPlanItem where
+  | direct (entry : ParserExtension.Entry)
+  | resolved (jobIdx : Nat)
+  | lazy (catName declName : Name) (leading : Bool) (firstTokens : FirstTokens)
+         (tokens : List Token) (kinds : List SyntaxNodeKind) (prio : Nat)
+
+/--
+3-pass parallel & batched `addImportedFn` for `parserExtension`:
+1. Pass 1 (serial): applies `token`, `kind`, and `category` entries, building a lightweight
+   `catSkeleton` (category names only, avoiding pinning historical `PrattParsingTables` in lazy
+   parsers) and collecting stock `OLeanEntry.parser` resolution jobs.
+2. Pass 2 (parallel when large): resolves stock `OLeanEntry.parser` entries using the pure `Expr`
+   `ParserDescr` extractor (falling back to `mkParserOfConstant`).
+3. Pass 3 (serial, batched): updates each `ParserCategory` in a mutable `Std.HashMap` and flushes
+   to `ParserCategories` once per category, while bulk-building `scopedEntries` into a switched
+   `SMap`.
+-/
+private def ParserExtension.addImportedFn
+    (as : Array (Array (ScopedEnvExtension.Entry ParserExtension.OLeanEntry))) :
+    ImportM (ScopedEnvExtension.StateStack ParserExtension.OLeanEntry ParserExtension.Entry ParserExtension.State) := do
+  let ctx ← read
+  let initState ← ParserExtension.mkInitial
+  let aliases ← parserAliasesRef.get
+  let mut tokens := initState.tokens
+  let mut kinds := initState.kinds
+  let (initCatMap, initCatSkeleton) :=
+    initState.categories.foldl
+      (init := (({} : Std.HashMap Name ParserCategory), ({} : ParserCategories)))
+      fun (cm, sk) catName cat =>
+        (cm.insert catName cat, sk.insert catName { declName := cat.declName, behavior := cat.behavior })
+  let mut catMap := initCatMap
+  let mut catSkeleton := initCatSkeleton
+  let mut toResolve : Array (Name × Name × Nat) := #[]
+  let mut globalPlan : Array GlobalParserPlanItem := #[]
+  let mut scopedPlans : Std.HashMap Name (Array ScopedParserPlanItem) := {}
+
+  -- Pass 1: apply non-parser entries and collect parser jobs
+  for a in as do
+    for e in a do
+      match e with
+      | .global oe =>
+        match oe with
+        | .token tk =>
+          match addTokenConfig tokens tk with
+          | .ok tks => tokens := tks
+          | .error err =>
+            let _ : Unit := panic! s!"ParserExtension.addEntryImpl: {err}"
+            pure ()
+        | .kind k =>
+          kinds := kinds.insert k
+        | .category catName declName behavior =>
+          if !catMap.contains catName then
+            let cat : ParserCategory := { declName, behavior }
+            catMap := catMap.insert catName cat
+            catSkeleton := catSkeleton.insert catName cat
+        | .parser catName declName prio =>
+          if let some info := findLazyParserInfo? ctx.env declName then
+            globalPlan := globalPlan.push (.lazy catName declName info.leading info.firstTokens info.tokens info.kinds prio)
+          else
+            let jobIdx := toResolve.size
+            toResolve := toResolve.push (catName, declName, prio)
+            globalPlan := globalPlan.push (.resolved jobIdx)
+        | .lazyParser catName declName leading firstTokens prio =>
+          globalPlan := globalPlan.push (.lazy catName declName leading firstTokens [] [] prio)
+        | .lazyParserInfo catName declName leading firstTokens tks ks prio =>
+          globalPlan := globalPlan.push (.lazy catName declName leading firstTokens tks ks prio)
+      | .«scoped» ns oe =>
+        let item : ScopedParserPlanItem := match oe with
+          | .token tk => .direct (.token tk)
+          | .kind k => .direct (.kind k)
+          | .category c d b => .direct (.category c d b)
+          | .parser catName declName prio =>
+            if let some info := findLazyParserInfo? ctx.env declName then
+              .lazy catName declName info.leading info.firstTokens info.tokens info.kinds prio
+            else
+              .resolved toResolve.size
+          | .lazyParser catName declName leading firstTokens prio =>
+            .lazy catName declName leading firstTokens [] [] prio
+          | .lazyParserInfo catName declName leading firstTokens tks ks prio =>
+            .lazy catName declName leading firstTokens tks ks prio
+        if let .parser catName declName prio := oe then
+          if (findLazyParserInfo? ctx.env declName).isNone then
+            toResolve := toResolve.push (catName, declName, prio)
+        scopedPlans := scopedPlans.alter ns fun
+          | some arr => some (arr.push item)
+          | none => some #[item]
+
+  -- Pass 2: resolve stock `OLeanEntry.parser` entries (parallel for large imports)
+  let resolved : Array ParserExtension.Entry ←
+    if toResolve.size == 0 then
+      pure #[]
+    else if toResolve.size < 64 then
+      resolveStockParserRange ctx aliases catSkeleton toResolve 0 toResolve.size
+    else
+      let hw := max 1 (System.Platform.Internal.getHardwareConcurrency ()).toNat
+      let numWorkers := min (min hw 8) ((toResolve.size + 31) / 32)
+      if numWorkers ≤ 1 then
+        resolveStockParserRange ctx aliases catSkeleton toResolve 0 toResolve.size
+      else
+        let chunk := (toResolve.size + numWorkers - 1) / numWorkers
+        let mut tasks : Array (Task (Except IO.Error (Array ParserExtension.Entry))) :=
+          Array.emptyWithCapacity numWorkers
+        let mut start := 0
+        while start < toResolve.size do
+          let stop := min (start + chunk) toResolve.size
+          let s := start
+          let e := stop
+          tasks := tasks.push (← IO.asTask (resolveStockParserRange ctx aliases catSkeleton toResolve s e))
+          start := stop
+        let mut acc := Array.emptyWithCapacity toResolve.size
+        for t in tasks do
+          let part ← IO.ofExcept t.get
+          acc := acc ++ part
+        pure acc
+
+  -- Pass 3: batched per-category table update and bulk scopedEntries construction
+  for item in globalPlan do
+    let (catName, declName, leading, p, prio) := match item with
+      | .resolved jobIdx =>
+        match resolved[jobIdx]! with
+        | .parser c d l p pr => (c, d, l, p, pr)
+        | _ => unreachable!
+      | .lazy c d l ft tks ks pr =>
+        (c, d, l, mkLazyParser ctx catSkeleton d ft tks ks, pr)
+    if catMap.contains catName then
+      catMap := catMap.alter catName fun
+        | some cat => some (addParserToCategory cat declName leading p prio)
+        | none => none
+    else
+      let _ : Unit := panic! s!"ParserExtension.addEntryImpl: unknown parser category `{catName}`"
+      pure ()
+
+  let mut categories : ParserCategories := {}
+  for (catName, cat) in catMap do
+    categories := categories.insert catName cat
+
+  let mut scopedMap : Std.HashMap Name (PArray ParserExtension.Entry) :=
+    Std.HashMap.emptyWithCapacity scopedPlans.size
+  for (ns, items) in scopedPlans do
+    let mut entries := Array.emptyWithCapacity items.size
+    for item in items do
+      let entry : ParserExtension.Entry := match item with
+        | .direct e => e
+        | .resolved jobIdx => resolved[jobIdx]!
+        | .lazy c d l ft tks ks pr =>
+          .parser c d l (mkLazyParser ctx catSkeleton d ft tks ks) pr
+      entries := entries.push entry
+    scopedMap := scopedMap.insert ns (Lean.Array.toPArray' entries)
+
+  let state : ParserExtension.State := { tokens, kinds, categories }
+  let scopedEntries : ScopedEnvExtension.ScopedEntries ParserExtension.Entry :=
+    { map := SMap.fromHashMap scopedMap false }
+  return { stateStack := [{ state }], scopedEntries }
+
 private def ParserExtension.OLeanEntry.toEntry (s : State) : OLeanEntry → ImportM Entry
   | token tk       => return Entry.token tk
   | kind k         => return Entry.kind k
   | category c d l => return Entry.category c d l
   | parser catName declName prio => do
+    let ctx ← read
     -- A module Leaner wrote recorded what the parser needs to be imported without evaluating it;
     -- one stock Lean wrote did not.
-    if let some info := findLazyParserInfo? (← read).env declName then
+    if let some info := findLazyParserInfo? ctx.env declName then
       return Entry.parser catName declName info.leading
-        (mkLazyParser (← read) s.categories declName info.firstTokens info.tokens info.kinds) prio
-    let (leading, p) ← mkParserOfConstant s.categories declName
-    return Entry.parser catName declName leading p prio
+        (mkLazyParser ctx s.categories declName info.firstTokens info.tokens info.kinds) prio
+    let aliases ← parserAliasesRef.get
+    let (entry, _) ← resolveStockParser ctx aliases s.categories catName declName prio {}
+    return entry
   | lazyParser catName declName leading firstTokens prio => do
     return Entry.parser catName declName leading
       (mkLazyParser (← read) s.categories declName firstTokens [] []) prio
@@ -436,8 +929,29 @@ private def ParserExtension.OLeanEntry.toEntry (s : State) : OLeanEntry → Impo
     return Entry.parser catName declName leading
       (mkLazyParser (← read) s.categories declName firstTokens tokens kinds) prio
 
+private unsafe def registerParserExtensionUnsafe
+    (descr : ScopedEnvExtension.Descr ParserExtension.OLeanEntry ParserExtension.Entry ParserExtension.State) :
+    IO ParserExtension := do
+  let ext ← registerPersistentEnvExtension {
+    name              := descr.name
+    mkInitial         := ScopedEnvExtension.mkInitial descr
+    addImportedFn     := ParserExtension.addImportedFn
+    addEntryFn        := ScopedEnvExtension.addEntryFn descr
+    exportEntriesFnEx := ScopedEnvExtension.exportEntriesFn descr
+    statsFn           := fun s => format "number of local entries: " ++ format s.newEntries.length
+    asyncMode         := .mainOnly
+  }
+  let ext : ParserExtension := { descr := descr, ext := ext }
+  scopedEnvExtensionsRef.modify fun exts => exts.push (unsafeCast ext)
+  return ext
+
+@[implemented_by registerParserExtensionUnsafe]
+private opaque registerParserExtension
+    (descr : ScopedEnvExtension.Descr ParserExtension.OLeanEntry ParserExtension.Entry ParserExtension.State) :
+    IO ParserExtension
+
 builtin_initialize parserExtension : ParserExtension ←
-  registerScopedEnvExtension {
+  registerParserExtension {
     mkInitial       := ParserExtension.mkInitial
     addEntry        := ParserExtension.addEntryImpl
     toOLeanEntry    := ParserExtension.Entry.toOLeanEntry

@@ -196,13 +196,14 @@ def liftMacroM [Monad m] [MonadMacroAdapter m] [MonadEnv m] [MonadRecDepth m] [M
     resolveNamespace := fun n => return ResolveName.resolveNamespace env currNamespace openDecls n
     resolveGlobalName := fun n => return ResolveName.resolveGlobalName env opts currNamespace openDecls n
   }
+  let initMacroScope ← MonadMacroAdapter.getNextMacroScope
   match x { methods        := methods
             ref            := ← getRef
             currMacroScope := ← MonadQuotation.getCurrMacroScope
             quotContext    := ← MonadQuotation.getContext
             currRecDepth   := ← MonadRecDepth.getRecDepth
             maxRecDepth    := ← MonadRecDepth.getMaxRecDepth
-          } { macroScope := (← MonadMacroAdapter.getNextMacroScope) } with
+          } { macroScope := initMacroScope } with
   | EStateM.Result.error Macro.Exception.unsupportedSyntax _ => throwUnsupportedSyntax
   | EStateM.Result.error (Macro.Exception.error ref msg) _   =>
     if msg == maxRecDepthErrorMessage then
@@ -213,8 +214,10 @@ def liftMacroM [Monad m] [MonadMacroAdapter m] [MonadEnv m] [MonadRecDepth m] [M
   | EStateM.Result.ok a s =>
     for n in s.expandedMacroDecls do
       recordExtraModUseFromDecl (isMeta := true) n
-    MonadMacroAdapter.setNextMacroScope s.macroScope
-    s.traceMsgs.reverse.forM fun (clsName, msg) => trace clsName fun _ => msg
+    if s.macroScope != initMacroScope then
+      MonadMacroAdapter.setNextMacroScope s.macroScope
+    unless s.traceMsgs.isEmpty do
+      s.traceMsgs.reverse.forM fun (clsName, msg) => trace clsName fun _ => msg
     return a
 
 @[inline] def adaptMacro {m : Type → Type} [Monad m] [MonadMacroAdapter m] [MonadEnv m] [MonadRecDepth m] [MonadError m]  [MonadResolveName m] [MonadTrace m] [MonadOptions m] [AddMessageContext m] [MonadLiftT IO m] (x : Macro) (stx : Syntax) : m Syntax :=

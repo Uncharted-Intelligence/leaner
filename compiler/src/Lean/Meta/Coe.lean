@@ -69,6 +69,21 @@ partial def expandCoe (e : Expr) : MetaM (Expr × List Name) := StateT.run (s :=
             return .visit e'.headBeta
       return .continue
 
+/--
+Expands coercions occurring in `e` without collecting applied `Coe` declaration names.
+-/
+private partial def expandCoeNoNames (e : Expr) : MetaM Expr :=
+  withReducibleAndInstances do
+    transform e fun e => do
+      let f := e.getAppFn
+      if f.isConst then
+        let declName := f.constName!
+        if isCoeDecl (← getEnv) declName then
+          recordExtraModUseFromDecl (isMeta := false) (← recProjTarget e)
+          if let some e' ← unfoldDefinition? e then
+            return .visit e'.headBeta
+      return .continue
+
 register_builtin_option autoLift : Bool := {
   defValue := true
   descr    := "Insert monadic lifts (i.e., `liftM` and coercions) when needed."
@@ -89,12 +104,23 @@ def coerceSimpleRecordingNames? (expr expectedType : Expr) : MetaM (LOption (Exp
   | .undef => return .undef
   | .none => return .none
 
-/-- Coerces `expr` to `expectedType` using `CoeT`. -/
-def coerceSimple? (expr expectedType : Expr) : MetaM (LOption Expr) := do
-  match ← coerceSimpleRecordingNames? expr expectedType with
-  | .some (result, _) => return .some result
-  | .none => return .none
+private def coerceSimpleNoNames? (expr expectedType : Expr) : MetaM (LOption Expr) := do
+  let eType ← inferType expr
+  let u ← getLevel eType
+  let v ← getLevel expectedType
+  let coeTInstType := mkAppN (mkConst ``CoeT [u, v]) #[eType, expr, expectedType]
+  match ← trySynthInstance coeTInstType with
+  | .some inst =>
+    let result ← expandCoeNoNames (mkAppN (mkConst ``CoeT.coe [u, v]) #[eType, expr, expectedType, inst])
+    unless ← isDefEq (← inferType result) expectedType do
+      throwError "Could not coerce{indentExpr expr}\nto{indentExpr expectedType}\ncoerced expression has wrong type:{indentExpr result}"
+    return .some result
   | .undef => return .undef
+  | .none => return .none
+
+/-- Coerces `expr` to `expectedType` using `CoeT`. -/
+def coerceSimple? (expr expectedType : Expr) : MetaM (LOption Expr) :=
+  coerceSimpleNoNames? expr expectedType
 
 /-- Coerces `expr` to a function type. -/
 def coerceToFunction? (expr : Expr) : MetaM (Option Expr) := do
@@ -104,7 +130,7 @@ def coerceToFunction? (expr : Expr) : MetaM (Option Expr) := do
   let v ← mkFreshLevelMVar
   let γ ← mkFreshExprMVar (← mkArrow α (mkSort v))
   let .some inst ← trySynthInstance (mkApp2 (.const ``CoeFun [u,v]) α γ) | return none
-  let (expanded, _) ← expandCoe (mkApp4 (.const ``CoeFun.coe [u,v]) α γ inst expr)
+  let expanded ← expandCoeNoNames (mkApp4 (.const ``CoeFun.coe [u,v]) α γ inst expr)
   unless (← whnf (← inferType expanded)).isForall do
     throwError m!"Failed to coerce{indentExpr expr}\nto a function: After applying `CoeFun.coe`, result is still not a function{indentExpr expanded}"
       ++ .hint' m!"This is often due to incorrect `CoeFun` instances; the synthesized instance was{indentExpr inst}"
@@ -118,7 +144,7 @@ def coerceToSort? (expr : Expr) : MetaM (Option Expr) := do
   let v ← mkFreshLevelMVar
   let β ← mkFreshExprMVar (mkSort v)
   let .some inst ← trySynthInstance (mkApp2 (.const ``CoeSort [u,v]) α β) | return none
-  let (expanded, _) ← expandCoe (mkApp4 (.const ``CoeSort.coe [u,v]) α β inst expr)
+  let expanded ← expandCoeNoNames (mkApp4 (.const ``CoeSort.coe [u,v]) α β inst expr)
   unless (← whnf (← inferType expanded)).isSort do
     throwError m!"Failed to coerce{indentExpr expr}\nto a type: After applying `CoeSort.coe`, result is still not a type{indentExpr expanded}"
       ++ .hint' m!"This is often due to incorrect `CoeSort` instances; the synthesized instance was{indentExpr inst}"
@@ -138,6 +164,63 @@ Note that we reduce `type` using transparency `[reducible]`.
 def isMonadApp (type : Expr) : MetaM Bool := do
   let some (m, _) ← isTypeApp? type | return false
   return (← isMonad? m).isSome
+
+/-- Classify `e`'s type as a potential unary type constructor `Type u → Type v`.
+Returns `none` if `e` definitely cannot have type `Type u → Type v` (e.g. `Fin : Nat → Type`,
+`Eq α a : α → Prop`, `Subtype : (α → Prop) → Type`, partially applied classes, or propositions).
+Returns `some (some (u, v))` when `e` directly has type `Sort u → Sort v` with non-zero levels,
+or `some none` when `e`'s type may still unify to `Type u → Type v`. -/
+private def classifyTypeFn? (e : Expr) : MetaM (Option (Option (Level × Level))) := do
+  let t ← whnf (← inferType e)
+  match t with
+  | .forallE _ d b _ =>
+    if b.hasLooseBVars then
+      return some none
+    let d ← whnf d
+    let u? : Option Level ← match d with
+      | .sort u =>
+        if u.isZero then return none
+        pure (some u)
+      | _ =>
+        if d.hasExprMVar then pure none else return none
+    let b ← whnf b
+    let v? : Option Level ← match b with
+      | .sort v =>
+        if v.isZero then return none
+        pure (some v)
+      | _ =>
+        if b.hasExprMVar then pure none else return none
+    match u?, v? with
+    | some u, some v => return some (some (u, v))
+    | _, _ => return some none
+  | _ =>
+    if t.hasExprMVar then return some none else return none
+
+private def isMonadWithLevels? (n : Expr) (nSort? : Option (Level × Level)) : MetaM (Option Expr) := do
+  match nSort? with
+  | some (.succ u, .succ v) =>
+    if (← getEnv).contains ``Monad then
+      match ← trySynthInstance (mkApp (.const ``Monad [u, v]) n) with
+      | .some inst => return some inst
+      | _ => return none
+    else
+      isMonad? n
+  | _ => isMonad? n
+
+private def isNonUnfoldableConst (env : Environment) (c : Name) : Bool :=
+  match env.find? c with
+  | some (.inductInfo ..) | some (.ctorInfo ..) | some (.axiomInfo ..) | some (.opaqueInfo ..) => true
+  | _ => false
+
+private def isDefinitelyNotDefEqConst (env : Environment) (m n : Expr) : Bool :=
+  match m, n with
+  | .const c₁ _, .const c₂ _ => c₁ != c₂ && isNonUnfoldableConst env c₁ && isNonUnfoldableConst env c₂
+  | _, _ => false
+
+private def decLevelFast (l : Level) : MetaM Level :=
+  match l with
+  | .succ l' => return l'
+  | _ => decLevel l
 
 /--
 Try coercions and monad lifts to make sure `e` has type `expectedType`.
@@ -203,27 +286,49 @@ def coerceMonadLift? (e expectedType : Expr) : MetaM (Option Expr) := do
   let eType ← instantiateMVars (← inferType e)
   let some (n, β) ← isTypeApp? expectedType | return none
   let some (m, α) ← isTypeApp? eType | return none
+  -- Fast negative filter: both `m` and `n` must be unary type constructors `Type u → Type v`.
+  let some nSort? ← classifyTypeFn? n | return none
+  let some mSort? ← classifyTypeFn? m | return none
+  if m == n then
+    let some monadInst ← isMonadWithLevels? n nSort? | return none
+    let saved ← saveState
+    try
+      let result ← expandCoeNoNames (← mkAppOptM ``Lean.Internal.coeM #[m, α, β, none, monadInst, e])
+      return some result
+    catch _ => restoreState saved; return none
   -- Need to save and restore the state in case `m` and `n` are defeq but not monads to prevent this procedure from having side effects.
   let saved ← saveState
-  if (← isDefEq m n) then
-    let some monadInst ← isMonad? n | restoreState saved; return none
+  let sameM ← if isDefinitelyNotDefEqConst (← getEnv) m n then pure false else isDefEq m n
+  if sameM then
+    let some monadInst ← isMonadWithLevels? n nSort? | restoreState saved; return none
     try
-      let (result, _) ← expandCoe (← mkAppOptM ``Lean.Internal.coeM #[m, α, β, none, monadInst, e])
-      pure result
+      let result ← expandCoeNoNames (← mkAppOptM ``Lean.Internal.coeM #[m, α, β, none, monadInst, e])
+      pure (some result)
     catch _ => restoreState saved; return none
   else if autoLift.get (← getOptions) then
+    if !(← getEnv).contains ``MonadLiftT then
+      return none
     try
       -- Construct lift from `m` to `n`
       -- Note: we cannot use mkAppM here because mkAppM does not assign universe metavariables,
       -- but we need to make sure that the domains of `m` and `n` have the same level.
-      let .forallE _ (.sort um₁) (.sort um₂) _ ← whnf (← inferType m) | return none
-      let .forallE _ (.sort un₁) (.sort un₂) _ ← whnf (← inferType n) | return none
-      let u ← decLevel um₁
-      let .true ← isLevelDefEq u (← decLevel un₁) | return none
-      let v ← decLevel um₂
-      let w ← decLevel un₂
+      let (um₁, um₂) ← match mSort? with
+        | some pair => pure pair
+        | none =>
+          let .forallE _ (.sort um₁) (.sort um₂) _ ← whnf (← inferType m) | restoreState saved; return none
+          pure (um₁, um₂)
+      let (un₁, un₂) ← match nSort? with
+        | some pair => pure pair
+        | none =>
+          let .forallE _ (.sort un₁) (.sort un₂) _ ← whnf (← inferType n) | restoreState saved; return none
+          pure (un₁, un₂)
+      let u ← decLevelFast um₁
+      let u' ← decLevelFast un₁
+      unless u == u' || (← isLevelDefEq u u') do restoreState saved; return none
+      let v ← decLevelFast um₂
+      let w ← decLevelFast un₂
       let monadLiftType := mkAppN (.const ``MonadLiftT [u, v, w]) #[m, n]
-      let .some monadLiftVal ← trySynthInstance monadLiftType | return none
+      let .some monadLiftVal ← trySynthInstance monadLiftType | restoreState saved; return none
       let u_1 ← getDecLevel α
       let u_2 ← getDecLevel eType
       let u_3 ← getDecLevel expectedType
@@ -232,17 +337,18 @@ def coerceMonadLift? (e expectedType : Expr) : MetaM (Option Expr) := do
       if (← isDefEq expectedType eNewType) then
         return some eNew -- approach 2 worked
       else
-        let some monadInst ← isMonad? n | return none
+        let some monadInst ← isMonadWithLevels? n nSort? | restoreState saved; return none
         let u ← getLevel α
         let v ← getLevel β
         let coeTInstType := Lean.mkForall `a BinderInfo.default α <| mkAppN (mkConst ``CoeT [u, v]) #[α, mkBVar 0, β]
-        let .some coeTInstVal ← trySynthInstance coeTInstType | return none
-        let (eNew, _) ← expandCoe (mkAppN (Lean.mkConst ``Lean.Internal.liftCoeM [u_1, u_2, u_3]) #[m, n, α, β, monadLiftVal, coeTInstVal, monadInst, e])
+        let .some coeTInstVal ← trySynthInstance coeTInstType | restoreState saved; return none
+        let eNew ← expandCoeNoNames (mkAppN (Lean.mkConst ``Lean.Internal.liftCoeM [u_1, u_2, u_3]) #[m, n, α, β, monadLiftVal, coeTInstVal, monadInst, e])
         let eNewType ← inferType eNew
-        unless (← isDefEq expectedType eNewType) do return none
+        unless (← isDefEq expectedType eNewType) do restoreState saved; return none
         return some eNew -- approach 3 worked
     catch _ =>
       /- If `m` is not a monad, then we try to use `tryCoe?`. -/
+      restoreState saved
       return none
   else
     return none
@@ -272,9 +378,12 @@ Returns `.some coerced` on successful coercion,
 or `.undef` if we need more metavariable assignments.
 -/
 def coerce? (expr expectedType : Expr) : MetaM (LOption Expr) := do
-  match ← coerceCollectingNames? expr expectedType with
-  | .some (result, _) => return .some result
-  | .none => return .none
-  | .undef => return .undef
+  if let some lifted ← coerceMonadLift? expr expectedType then
+    return .some lifted
+  if (← whnfR expectedType).isForall then
+    if let some fn ← coerceToFunction? expr then
+      if ← isDefEq (← inferType fn) expectedType then
+        return .some fn
+  coerceSimple? expr expectedType
 
 end Lean.Meta

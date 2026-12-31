@@ -623,14 +623,15 @@ def test_f2_build_sh_applies_the_pgo_profile_by_default_and_off_removes_it(
     [converted] = pgo.glob("*.profdata")
     flags = f"-fprofile-use={converted} -Wno-backend-plugin"
     assert f"-DSTAGE1_LEAN_EXTRA_CXX_FLAGS=-flto=thin {flags}" in configured(), configured()
-    assert f"-DSTAGE1_CMAKE_C_FLAGS={flags}" in configured(), configured()
+    assert f"-DSTAGE1_CMAKE_C_FLAGS=-flto=thin {flags}" in configured(), configured()
+    assert "-DSTAGE1_LEANER_HOT_LTO_FLAGS=-flto=thin" in configured(), configured()
     assert f"-DSTAGE1_LEANC_OPTS={flags}" in configured(), configured()
     source = (tool / "compiler" / "src").resolve()
     assert f"\n{source}/runtime/object.cpp;_ZL3delv\n" in converted.read_text(encoding="utf-8")
     proc = run_cmd(build, cwd=tool, env={**env, "LEANER_PGO": "off"})
     assert proc.returncode == 0, proc.stderr
     assert not [arg for arg in configured() if "-fprofile-use" in arg], configured()
-    assert "-DSTAGE1_CMAKE_C_FLAGS=" in configured() and "-DSTAGE1_LEANC_OPTS=" in configured(), configured()
+    assert "-DSTAGE1_CMAKE_C_FLAGS=-flto=thin" in configured() and "-DSTAGE1_LEANC_OPTS=" in configured(), configured()
     # A converter that fails, or a profile that is missing: the build goes on without one and says so.
     (stub_bin / "llvm-profdata").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
     proc = run_cmd(build, cwd=tool, env=env)
@@ -738,13 +739,18 @@ def test_f2_build_sh_gives_the_c_flags_again_when_lto_returns_to_the_default(
     env = hermetic_env.clean_env({"CC": str(stub_bin / "cc"), "CXX": str(stub_bin / "cc"), "CMAKE": None,
                                   "LEANER_PGO": "off"}, path_prefix=[stub_bin])
     build = ["bash", str(tool / "scripts" / "build.sh")]
-    for lto, cxx, c in (("thin", "-flto=thin", "-flto=thin"), ("thin-cxx", "-flto=thin", ""), ("off", "", "")):
+    for lto, cxx, c, leanc in (
+        ("thin", "-flto=thin", "-flto=thin", "-flto=thin"),
+        ("thin-hot", "-flto=thin", "-flto=thin", ""),
+        ("thin-cxx", "-flto=thin", "-flto=thin", ""),
+        ("off", "", "", ""),
+    ):
         proc = run_cmd(build, cwd=tool, env={**env, "LEANER_LTO": lto})
         assert proc.returncode == 0, proc.stderr
         configured = args_file.read_text(encoding="utf-8").splitlines()
         assert f"-DSTAGE1_LEAN_EXTRA_CXX_FLAGS={cxx}" in configured, (lto, configured)
         assert f"-DSTAGE1_CMAKE_C_FLAGS={c}" in configured, (lto, configured)
-        assert f"-DSTAGE1_LEANC_OPTS={c}" in configured, (lto, configured)
+        assert f"-DSTAGE1_LEANC_OPTS={leanc}" in configured, (lto, configured)
 
 
 def test_f2_resident_worker_links_like_leans_own_executables(repo_root: Path) -> None:

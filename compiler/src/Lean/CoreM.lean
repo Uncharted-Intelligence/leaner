@@ -216,11 +216,11 @@ tactics keep the goals they solved where `lean`'s drop them (B968, B976, B987). 
 and language server, nothing sets it, and Lean's info trees are as stock's (B951). The bootstrap compiler, which
 interprets this module, has none. -/
 @[inline] def infoTreesLeftOut : BaseIO Bool :=
-  if Internal.isStage0 () then pure false else infoTreesLeftOutNative
+  if !hasTurboRuntime then pure false else infoTreesLeftOutNative
 
 /-- Sets `infoTreesLeftOut` for this thread to `leftOut`, and returns what it was. -/
 @[inline] def swapInfoTreesLeftOut (leftOut : Bool) : BaseIO Bool :=
-  if Internal.isStage0 () then pure false else swapInfoTreesLeftOutNative leftOut
+  if !hasTurboRuntime then pure false else swapInfoTreesLeftOutNative leftOut
 
 /-- `act`, the code of a task, with this thread's `infoTreesLeftOut` set to `leftOut`, that of the thread that made the
 task, and put back after (`Core.wrapAsync`). In `lean`, the task's copy of the state has the info trees where the
@@ -253,8 +253,9 @@ checks that `lean` makes in such a task (`Lean.Turbo.checkedAtOnce`) then count 
 (B341). -/
 def withFreshKernelCount {m : Type → Type} [Monad m] [MonadLiftT BaseIO m] [MonadFinally m] {α : Type}
     (x : m α) : m α := do
-  let saved ← (swapKernelHeartbeats 0 : BaseIO USize)
-  try x finally discard (swapKernelHeartbeats saved : BaseIO USize)
+  if !hasTurboRuntime then x else
+    let saved ← (swapKernelHeartbeats 0 : BaseIO USize)
+    try x finally discard (swapKernelHeartbeats saved : BaseIO USize)
 
 /-- Runs `act`, the code of a task that `lean` starts, at once on this thread (`inOrderAsync`), counted in
 `emulatedDepthsRef`. -/
@@ -297,13 +298,13 @@ limit overflowed that the work alone does not reach. -/
 def charge (heartbeats : Nat) : BaseIO Unit := do
   let before ← IO.getNumHeartbeats
   IO.setNumHeartbeats (before + heartbeats)
-  noteCharge before.toUInt64 heartbeats.toUInt64
+  if hasTurboRuntime then noteCharge before.toUInt64 heartbeats.toUInt64
 
 /-- Notes, if the log is on, that the heartbeat limit `max` overflowed at the count `now`, in the scope that began at
 the count `init`, when the work alone (the heartbeats since `init` without the charges made since then) is within
 `max`. -/
 def noteOverflow (init now max : Nat) : BaseIO Unit :=
-  noteOverflowAt init.toUInt64 now.toUInt64 max.toUInt64
+  if hasTurboRuntime then noteOverflowAt init.toUInt64 now.toUInt64 max.toUInt64 else pure ()
 
 /-- Notes, as `noteOverflow` notes an overflow that the work alone does not reach, that the count passed half the
 elaborator's heartbeat limit (`maxHeartbeats`), in the scope that began at the count `init`, when a charge was made
@@ -311,13 +312,13 @@ since then: a charge can stand for less work than doing it here takes, so the ch
 doing the work, and that elaboration decides (B371). A typeclass search's own limit (`synthInstance.maxHeartbeats`) is
 watched so only when it is set, not at its default (B374, `docs/performance.md`; see `noteEstimates`). -/
 def noteNear (init : Nat) : BaseIO Unit :=
-  noteNearAt init.toUInt64
+  if hasTurboRuntime then noteNearAt init.toUInt64 else pure ()
 
 /-- Notes, as `noteNear` does, that the count `now` passed half a typeclass search's limit `max` at its default, if
 steps that native code took since the count `init` are charged so much that the count would be past the limit did Lean
 count half as much again for each: what they are charged is an estimate. -/
 def noteEstimates (init now max : Nat) : BaseIO Unit :=
-  noteEstimatesAt init.toUInt64 now.toUInt64 max.toUInt64
+  if hasTurboRuntime then noteEstimatesAt init.toUInt64 now.toUInt64 max.toUInt64 else pure ()
 
 /-- Notes that the run goes on from a state with the name generator `ngen`, of another run with the same beginning. What
 that run knew there of its variables holds for this one too, but not what it read of them later, nor what it knew of
@@ -327,12 +328,14 @@ later ones, whose names this run gives to others (`Lean.Meta.noteDeclRead`). Cou
 /-- Notes that the run is in a state with the name generator `ngen`, which another run may go on from (`noteResumed`).
 Counts no heartbeats. -/
 @[inline] def noteResumable (ngen : NameGenerator) : BaseIO Unit := do
-  unless Internal.isStage0 () do noteResumableNative ngen
+  if hasTurboRuntime then noteResumableNative ngen
 
+@[extern "lean_turbo_before_regions_freed"] private opaque beforeRegionsFreedNative (forget : BaseIO Unit) : BaseIO Unit
 /-- Registers `forget`, which empties memos that can hold an environment or what it imported. It runs before imported
 files are unmapped (`Environment.freeRegions`, `withImportModules`), at any time and on any thread: dropped later, what
 the memos hold would be read from freed memory (B844). For `builtin_initialize`. -/
-@[extern "lean_turbo_before_regions_freed"] opaque beforeRegionsFreed (forget : BaseIO Unit) : BaseIO Unit
+def beforeRegionsFreed (forget : BaseIO Unit) : BaseIO Unit :=
+  if hasTurboRuntime then beforeRegionsFreedNative forget else pure ()
 end Turbo
 register_builtin_option diagnostics : Bool := {
   defValue := false
@@ -681,7 +684,7 @@ def instantiateTypeLevelParams (c : ConstantVal) (us : List Level) : CoreM Expr 
     if us == us' then
       return r
   let r := c.instantiateTypeLevelParams us
-  fun _ s => noteInstance s c.name us (value := false)
+  if hasTurboRuntime then fun _ s => noteInstance s c.name us (value := false)
   modifyInstLevelTypeCache fun s => s.insert c.name (us, r)
   return r
 
@@ -692,7 +695,7 @@ def instantiateValueLevelParams (c : ConstantInfo) (us : List Level) (allowOpaqu
   unless c.hasValue (allowOpaque := allowOpaque) do
     throwError "Not a definition or theorem: {.ofConstName c.name}"
   let r := c.instantiateValueLevelParams! us (allowOpaque := allowOpaque)
-  fun _ s => noteInstance s c.name us (value := true)
+  if hasTurboRuntime then fun _ s => noteInstance s c.name us (value := true)
   modifyInstLevelValueCache fun s => s.insert c.name (us, r)
   return r
 
@@ -713,11 +716,19 @@ structure SavedState extends State where
   passedHeartbeats : Nat
 deriving Nonempty
 
+private def emptyCoreCache : Cache := {}
+
+private unsafe def sameCoreObjUnsafe {α : Type} (a b : @& α) : Bool := ptrEq a b
+
+@[implemented_by sameCoreObjUnsafe]
+private def sameCoreObj {α : Type} (_a _b : @& α) : Bool := false
+
 /-- `saveState` for a state whose restoring discards no message, which a command that stops at its first error
-does not count (`Turbo.savedStates`). -/
+does not count (`Turbo.savedStates`). Drops `cache` (never restored by `SavedState.restore`) so live
+`Core.State.cache` maps keep RC=1 for in-place updates. -/
 def saveStateUncounted : CoreM SavedState := do
   let s ← get
-  return { toState := s, passedHeartbeats := 0 }
+  return { toState := { s with cache := emptyCoreCache }, passedHeartbeats := 0 }
 
 def saveState : CoreM SavedState := do
   Turbo.noteSavedState
@@ -756,7 +767,11 @@ itself after calling `act` as well as by reuse-handling code such as the one sup
   return (a, { toState := s, passedHeartbeats := stopHeartbeats - startHeartbeats })
 
 /-- Restore backtrackable parts of the state. -/
-def SavedState.restore (b : SavedState) : CoreM Unit :=
+def SavedState.restore (b : SavedState) : CoreM Unit := do
+  let s ← get
+  if sameCoreObj s.env b.env && sameCoreObj s.messages b.messages &&
+     sameCoreObj s.infoState b.infoState && sameCoreObj s.snapshotTasks b.snapshotTasks then
+    return ()
   modify fun s => { s with
       env := b.env, messages := b.messages, infoState := b.infoState
       snapshotTasks := b.snapshotTasks }

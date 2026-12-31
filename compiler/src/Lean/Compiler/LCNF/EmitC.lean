@@ -2,6 +2,7 @@
 Copyright (c) 2026 Lean FRO, LLC. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Henrik Böving
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 
@@ -174,21 +175,28 @@ instance : EmitToString (Arg .impure) where
   modify fun out => { out with buf := out.buf ++ str }
 
 @[inline] def emitLn [EmitToString α] (a : α) : EmitM Unit := do
-  emit a; emit "\n"
+  let str ← EmitToString.toEmitString a
+  modify fun out => { out with buf := (out.buf ++ str).push '\n' }
 
 @[inline]
 def emitCApp1 {α : Type} [EmitToString α] (fn : String) (arg : α) : EmitM Unit := do
-  emit fn; emit "("; emit arg; emit ")"
+  let s ← EmitToString.toEmitString arg
+  modify fun out => { out with buf := (((out.buf ++ fn).push '(') ++ s).push ')' }
 
 @[inline]
 def emitCApp2 {α β : Type} [EmitToString α] [EmitToString β] (fn : String) (arg1 : α) (arg2 : β) :
     EmitM Unit := do
-  emit fn; emit "("; emit arg1; emit ", "; emit arg2; emit ")"
+  let s1 ← EmitToString.toEmitString arg1
+  let s2 ← EmitToString.toEmitString arg2
+  modify fun out => { out with buf := (((((out.buf ++ fn).push '(') ++ s1) ++ ", ") ++ s2).push ')' }
 
 @[inline]
 def emitCApp3 {α β γ : Type} [EmitToString α] [EmitToString β] [EmitToString γ] (fn : String)
     (arg1 : α) (arg2 : β) (arg3 : γ) : EmitM Unit := do
-  emit fn; emit "("; emit arg1; emit ", "; emit arg2; emit ", "; emit arg3; emit ")"
+  let s1 ← EmitToString.toEmitString arg1
+  let s2 ← EmitToString.toEmitString arg2
+  let s3 ← EmitToString.toEmitString arg3
+  modify fun out => { out with buf := (((((((out.buf ++ fn).push '(') ++ s1) ++ ", ") ++ s2) ++ ", ") ++ s3).push ')' }
 
 def toStringArgs (ys : Array (Arg .impure)) : EmitM (List String) :=
   ys.toList.mapM (·.toCString)
@@ -211,25 +219,25 @@ def toDigit (c : Nat) : String :=
   String.singleton c.digitChar
 
 def quoteString (s : String) : String :=
-  let q := "\"";
+  let q := "\""
   let q := s.foldl
-    (fun q c => q ++
-      if c == '\n' then "\\n"
-      else if c == '\r' then "\\r"
-      else if c == '\t' then "\\t"
-      else if c == '\\' then "\\\\"
-      else if c == '\"' then "\\\""
-      else if c == '?' then "\\?" -- avoid trigraphs
+    (fun q c =>
+      if c == '\n' then q ++ "\\n"
+      else if c == '\r' then q ++ "\\r"
+      else if c == '\t' then q ++ "\\t"
+      else if c == '\\' then q ++ "\\\\"
+      else if c == '\"' then q ++ "\\\""
+      else if c == '?' then q ++ "\\?" -- avoid trigraphs
       else if c.toNat <= 31 then
         -- Use octal escapes instead of hex escapes because C hex escapes are
         -- greedy: "\x01abc" would be parsed as the single escape \x01abc rather
         -- than \x01 followed by "abc".  Octal escapes consume at most 3 digits.
         let n := c.toNat
-        "\\" ++ toDigit (n / 64) ++ toDigit ((n / 8) % 8) ++ toDigit (n % 8)
+        q.push '\\' |>.push (n / 64).digitChar |>.push ((n / 8) % 8).digitChar |>.push (n % 8).digitChar
       -- TODO(Leo): we should use `\unnnn` for escaping unicode characters.
-      else String.singleton c)
-    q;
-  q ++ "\""
+      else q.push c)
+    q
+  q.push '\"'
 
 def throwInvalidExportName (n : Name) : EmitM α :=
   throwError s!"invalid export name '{n}'"
@@ -775,9 +783,121 @@ where
     | .erased => false
 
 
+private structure ProjIncStep where
+  fvarId : FVarId
+  fieldIdx : Nat
+  n : Nat
+  check : Bool
+
+private structure ProjDecFusion where
+  target : FVarId
+  objs : Nat
+  projs : Array (LetDecl .impure)
+  incs : Array ProjIncStep
+  transferredMask : Nat
+  rest : Code .impure
+
+/--
+Recognize straight-line `proj + inc + dec_ref_known` sequences on the same constructor `target`
+so C emission can transfer field ownership directly on `lean_is_exclusive(target)` without
+incrementing and immediately decrementing projected fields.
+A bitmask tracks which field indices have already transferred their single owned reference so
+duplicate projections of the same field (or `inc` counts `> 1`) remain 100% RC-sound.
+-/
+private def matchProjDecFusion (code : Code .impure) : Option ProjDecFusion :=
+  match code with
+  | .let decl _ =>
+    let target? :=
+      match decl.value with
+      | .oproj _ x | .uproj _ x | .sproj _ _ x => some x
+      | _ => none
+    match target? with
+    | none => none
+    | some target => go target code #[] #[] #[]
+  | _ => none
+where
+  findFieldIdx (projFields : Array (FVarId × Nat)) (v : FVarId) : Option Nat :=
+    projFields.findSome? fun (fv, idx) => if fv == v then some idx else none
+
+  go (target : FVarId) (c : Code .impure)
+      (projs : Array (LetDecl .impure))
+      (projFields : Array (FVarId × Nat))
+      (incs : Array ProjIncStep) : Option ProjDecFusion :=
+    match c with
+    | .let decl k =>
+      match decl.value with
+      | .oproj idx x =>
+        if x == target then
+          go target k (projs.push decl) (projFields.push (decl.fvarId, idx)) incs
+        else
+          none
+      | .uproj _ x | .sproj _ _ x =>
+        if x == target then
+          go target k (projs.push decl) projFields incs
+        else
+          none
+      | _ => none
+    | .inc v n check persistent k =>
+      if persistent then
+        go target k projs projFields incs
+      else if v == target then
+        none
+      else
+        match findFieldIdx projFields v with
+        | some idx =>
+          if n >= 1 then
+            go target k projs projFields (incs.push { fvarId := v, fieldIdx := idx, n, check })
+          else
+            none
+        | none => none
+    | .dec x n _check persistent objs? rest =>
+      if x == target && n == 1 && !persistent && !incs.isEmpty then
+        match objs? with
+        | some objs =>
+          if objs == 0 then
+            none
+          else
+            let (mask, count) := incs.foldl (init := (0, 0)) fun (mask, count) step =>
+              if step.fieldIdx < objs && ((mask >>> step.fieldIdx) &&& 1) == 0 then
+                (mask ||| (1 <<< step.fieldIdx), count + 1)
+              else
+                (mask, count)
+            if count > 0 && objs - count <= 2 then
+              some { target, objs, projs, incs, transferredMask := mask, rest }
+            else
+              none
+        | none => none
+      else
+        none
+    | _ => none
+
 mutual
 
 partial def emitBasicBlock (code : Code .impure) : EmitM Unit := do
+  if let some fusion := matchProjDecFusion code then
+    for decl in fusion.projs do
+      emitLetDecl decl
+    emit "if ("; emitCApp1 "lean_is_exclusive" fusion.target; emitLn ")"
+    withEmitBlock do
+      let mut transferred : Nat := 0
+      for step in fusion.incs do
+        if step.fieldIdx < fusion.objs && ((transferred >>> step.fieldIdx) &&& 1) == 0 then
+          transferred := transferred ||| (1 <<< step.fieldIdx)
+          if step.n > 1 then
+            emitInc step.fvarId (step.n - 1) step.check
+        else
+          emitInc step.fvarId step.n step.check
+      for j in 0...fusion.objs do
+        if ((fusion.transferredMask >>> j) &&& 1) == 0 then
+          emit "lean_dec("; emitCApp2 "lean_ctor_get" fusion.target j; emitLn ");"
+      emitCApp1 "lean_free_small_object" fusion.target; emitLn ";"
+    emitLn "else"
+    withEmitBlock do
+      for step in fusion.incs do
+        emitInc step.fvarId step.n step.check
+      emitCApp1 "lean_dec_ref" fusion.target; emitLn ";"
+    emitBasicBlock fusion.rest
+    return ()
   match code with
   | .jp (k := k) .. => emitBasicBlock k
   | .let decl k =>

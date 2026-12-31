@@ -120,10 +120,25 @@ def eraseNamedArg (namedArgs : List NamedArg) (binderName : Name) : List NamedAr
 
 /-- Return true if the given type contains `OptParam` or `AutoParams` -/
 private def hasOptAutoParams (type : Expr) : MetaM Bool := do
-  forallTelescopeReducing type fun xs _ =>
-    xs.anyM fun x => do
-      let xType ← inferType x
-      return xType.isOptParam || xType.isAutoParam
+  let rec scan (e : Expr) : Option Bool :=
+    match e with
+    | .forallE _ d b _ =>
+      if d.isOptParam || d.isAutoParam then some true else scan b
+    | .sort .. | .lit .. | .lam .. | .bvar .. => some false
+    | _ => none
+  match scan type with
+  | some r => return r
+  | none =>
+    let body := type.getForallBody
+    if let .const c _ := body.getAppFn then
+      match (← getEnv).find? c with
+      | some (.inductInfo ..) | some (.ctorInfo ..) | some (.axiomInfo ..) | some (.opaqueInfo ..) =>
+        return false
+      | _ => pure ()
+    forallTelescopeReducing type fun xs _ =>
+      xs.anyM fun x => do
+        let xType ← inferType x
+        return xType.isOptParam || xType.isAutoParam
 
 
 /-! # Default application elaborator -/
@@ -927,23 +942,30 @@ mutual
     if (← fTypeIsForall) then
       let binderName ← getParamName
       let s ← get
-      let namedArg? ← match findNamedArg? s.namedArgs binderName with
-        | some namedArg => pure (some namedArg)
-        | none => findDeprecatedBinderName? s.namedArgs s.f binderName
-      match namedArg? with
-      | some namedArg =>
-        propagateExpectedType namedArg.val
-        eraseNamedArg namedArg.name
-        elabAndAddNewArg binderName namedArg.val
-        main
-      | none =>
-        unless binderName.hasMacroScopes do
-          pushFoundNamedArg binderName
+      if s.namedArgs.isEmpty then
         match (← getParamInfo) with
         | .implicit       => processImplicitArg binderName
         | .instImplicit   => processInstImplicitArg binderName
         | .strictImplicit => processStrictImplicitArg binderName
         | .default        => processExplicitArg binderName
+      else
+        let namedArg? ← match findNamedArg? s.namedArgs binderName with
+          | some namedArg => pure (some namedArg)
+          | none => findDeprecatedBinderName? s.namedArgs s.f binderName
+        match namedArg? with
+        | some namedArg =>
+          propagateExpectedType namedArg.val
+          eraseNamedArg namedArg.name
+          elabAndAddNewArg binderName namedArg.val
+          main
+        | none =>
+          unless binderName.hasMacroScopes do
+            pushFoundNamedArg binderName
+          match (← getParamInfo) with
+          | .implicit       => processImplicitArg binderName
+          | .instImplicit   => processInstImplicitArg binderName
+          | .strictImplicit => processStrictImplicitArg binderName
+          | .default        => processExplicitArg binderName
     else if (← hasArgsToProcess) then
       synthesizePendingAndNormalizeFunType
       main
@@ -1920,6 +1942,19 @@ false, no elaboration function executed by `x` will reset it to
 `true`.
 -/
 
+private def fieldsToLVals (fRef : Syntax) (fields : List Syntax) (projLevels : List Level) : List LVal :=
+  let lastIdx := fields.length - 1
+  fields.mapIdx fun idx field =>
+    let suffix? := if idx == 0       then some <| toName fields else none
+    let levels  := if idx == lastIdx then projLevels            else []
+    LVal.fieldName field field.getId.getString! levels suffix? fRef
+where
+  toName (fields : List Syntax) : Name :=
+    let rec go
+      | []              => .anonymous
+      | field :: fields => .mkStr (go fields) field.getId.toString
+    go fields.reverse
+
 /--
 Elaborates the resolutions of a function. The `fns` array is the output of `resolveName'`.
 -/
@@ -1931,47 +1966,37 @@ private def elabAppFnResolutions (fRef : Syntax) (fns : List (Expr × Syntax × 
   -- Set `errToSorry` to `false` if `fns` > 1. See comment above about the interaction between `errToSorry` and `observing`.
   withReader (fun ctx => { ctx with errToSorry := fns.length == 1 && ctx.errToSorry }) do
     fns.foldlM (init := acc) fun acc (f, fIdent, fields, projLevels) => do
-      let lastIdx := fields.length - 1
-      let lvals' := fields.mapIdx fun idx field =>
-        let suffix? := if idx == 0       then some <| toName fields else none
-        let levels  := if idx == lastIdx then projLevels            else []
-        LVal.fieldName field field.getId.getString! levels suffix? fRef
+      let lvals' := fieldsToLVals fRef fields projLevels
       let s ← observing do
         checkDeprecated fIdent f
         let f ← addTermInfo fIdent f expectedType? (force := forceTermInfo)
         let e ← elabAppLVals f (lvals' ++ lvals) namedArgs args expectedType? explicit ellipsis
         if overloaded then ensureHasType expectedType? e else return e
       return acc.push s
-where
-  toName (fields : List Syntax) : Name :=
-    let rec go
-      | []              => .anonymous
-      | field :: fields => .mkStr (go fields) field.getId.toString
-    go fields.reverse
+
+private def throwUnknownIdWithSuggestions {α} (fIdent : Syntax) (n : Name) : TermElabM α := withRef fIdent do
+  let env ← getEnv
+  -- check for scope errors before trying auto implicits
+  if env.isExporting then
+    if let [(npriv, _)] ← withoutExporting <| resolveGlobalName (enableLog := false) n then
+      throwUnknownNameWithSuggestions (declHint := npriv) n
+  if !(← read).autoBoundImplicitForbidden n then
+    if (← read).autoBoundImplicitContext.isSome then
+      let allowed := autoImplicit.get (← getOptions)
+      let relaxed := relaxedAutoImplicit.get (← getOptions)
+      match checkValidAutoBoundImplicitName n (allowed := allowed) (relaxed := relaxed) with
+        | .ok true => throwAutoBoundImplicitLocal n
+        | .ok false => throwUnknownNameWithSuggestions n
+        | .error msg => throwUnknownNameWithSuggestions (extraMsg := msg) n
+  throwUnknownNameWithSuggestions n
 
 private def elabAppFnId (fIdent : Syntax) (fExplicitUnivs : List Level) (lvals : List LVal)
     (namedArgs : Array NamedArg) (args : Array Arg) (expectedType? : Option Expr) (explicit ellipsis overloaded : Bool)
     (acc : Array (TermElabResult Expr)) :
     TermElabM (Array (TermElabResult Expr)) := do
   let (n, fRes) ← withRef fIdent <| resolveName' fIdent fExplicitUnivs expectedType?
-  if fRes.isEmpty then throwUnknownIdWithSuggestions n
+  if fRes.isEmpty then throwUnknownIdWithSuggestions fIdent n
   elabAppFnResolutions fIdent fRes lvals namedArgs args expectedType? explicit ellipsis overloaded acc
-where
-  throwUnknownIdWithSuggestions (n : Name) := withRef fIdent do
-    let env ← getEnv
-    -- check for scope errors before trying auto implicits
-    if env.isExporting then
-      if let [(npriv, _)] ← withoutExporting <| resolveGlobalName (enableLog := false) n then
-        throwUnknownNameWithSuggestions (declHint := npriv) n
-    if !(← read).autoBoundImplicitForbidden n then
-      if (← read).autoBoundImplicitContext.isSome then
-        let allowed := autoImplicit.get (← getOptions)
-        let relaxed := relaxedAutoImplicit.get (← getOptions)
-        match checkValidAutoBoundImplicitName n (allowed := allowed) (relaxed := relaxed) with
-          | .ok true => throwAutoBoundImplicitLocal n
-          | .ok false => throwUnknownNameWithSuggestions n
-          | .error msg => throwUnknownNameWithSuggestions (extraMsg := msg) n
-    throwUnknownNameWithSuggestions n
 
 /--
 Resolves `(.$id:ident)` using the expected type to infer the namespace for `id`.
@@ -1988,7 +2013,8 @@ private partial def resolveDottedIdentFn (idRef : Syntax) (id : Name) (explicitU
   tryPostponeIfNoneOrMVar expectedType?
   let some expectedType := expectedType?
     | throwNoExpectedType
-  addCompletionInfo <| CompletionInfo.dotId idRef id (← getLCtx) expectedType?
+  if (← getInfoState).enabled then
+    addCompletionInfo <| CompletionInfo.dotId idRef id (← getLCtx) expectedType?
   -- We will check deprecations in `elabAppFnResolutions`.
   withoutCheckDeprecated do
   withForallBody expectedType fun resultType => do
@@ -2203,8 +2229,7 @@ private def mergeFailures (failures : Array (TermElabResult Expr)) : TermElabM �
   let exs := failures.map fun | .error ex _ => ex | _ => unreachable!
   throwErrorWithNestedErrors "overloaded" exs
 
-private def elabAppAux (f : Syntax) (namedArgs : Array NamedArg) (args : Array Arg) (ellipsis : Bool) (expectedType? : Option Expr) : TermElabM Expr := do
-  let candidates ← elabAppFn f [] namedArgs args expectedType? (explicit := false) (ellipsis := ellipsis) (overloaded := false) #[]
+private def resolveOverloaded (f : Syntax) (expectedType? : Option Expr) (candidates : Array (TermElabResult Expr)) : TermElabM Expr := do
   if h : candidates.size = 1 then
     applyResult candidates[0]
   else
@@ -2235,6 +2260,96 @@ private def elabAppAux (f : Syntax) (namedArgs : Array NamedArg) (args : Array A
         throwErrorAt f "Ambiguous term{indentD f}\nPossible interpretations:{toMessageList msgs}"
     else
       withRef f <| mergeFailures candidates
+
+/-- Direct non-overloaded path for `elabAppAux`: avoids `observing` (`2 × saveState` + `2 × restore`)
+and `Array` allocation when the function head is not a `choice` node and resolves uniquely. -/
+private partial def elabAppDirect (origF f : Syntax) (lvals : List LVal) (namedArgs : Array NamedArg) (args : Array Arg)
+    (expectedType? : Option Expr) (explicit ellipsis : Bool) : TermElabM Expr := do
+  if f.getKind == choiceKind then
+    let candidates ← elabAppFn f lvals namedArgs args expectedType? explicit ellipsis (overloaded := false) #[]
+    resolveOverloaded origF expectedType? candidates
+  else
+    let elabFieldName (e field : Syntax) (explicitUnivs : List Level) := do
+      let comps := field.identComponents
+      let lastIdx := comps.length - 1
+      let newLVals := comps.mapIdx fun idx comp =>
+        let levels := if idx = lastIdx then explicitUnivs else []
+        let suffix? := none
+        LVal.fieldName comp comp.getId.getString! levels suffix? f
+      elabAppDirect origF e (newLVals ++ lvals) namedArgs args expectedType? explicit ellipsis
+    let elabFieldIdx (e idxStx : Syntax) (explicitUnivs : List Level) := do
+      let some idx := idxStx.isFieldIdx?
+        | throwError "Internal error: Unexpected field index syntax `{idxStx}`"
+      elabAppDirect origF e (LVal.fieldIdx idxStx idx explicitUnivs :: lvals) namedArgs args expectedType? explicit ellipsis
+    let elabDirectId (id : Syntax) (explicitUnivs : List Level) := do
+      let (n, fRes) ← withRef id <| resolveName' id explicitUnivs expectedType?
+      if fRes.isEmpty then throwUnknownIdWithSuggestions id n
+      match fRes with
+      | [(fn, fIdent, fields, projLevels)] =>
+        let lvals' := fieldsToLVals id fields projLevels
+        checkDeprecated fIdent fn
+        let fn ← addTermInfo fIdent fn expectedType?
+        elabAppLVals fn (lvals' ++ lvals) namedArgs args expectedType? explicit ellipsis
+      | _ =>
+        let candidates ← elabAppFnResolutions id fRes lvals namedArgs args expectedType? explicit ellipsis (overloaded := false) #[]
+        resolveOverloaded origF expectedType? candidates
+    let elabDirectDotted (id : Syntax) (explicitUnivs : List Level) := do
+      let res ← withRef f <| resolveDottedIdentFn id id.getId.eraseMacroScopes explicitUnivs expectedType?
+      match res with
+      | [(fn, fIdent, fields, projLevels)] =>
+        let lvals' := fieldsToLVals f fields projLevels
+        checkDeprecated fIdent fn
+        let fn ← addTermInfo fIdent fn expectedType? (force := true)
+        elabAppLVals fn (lvals' ++ lvals) namedArgs args expectedType? explicit ellipsis
+      | _ =>
+        let candidates ← elabAppFnResolutions f res lvals namedArgs args expectedType? explicit ellipsis (overloaded := false) #[] (forceTermInfo := true)
+        resolveOverloaded origF expectedType? candidates
+    match f with
+    | `($(e).$idx:fieldIdx)
+    | `($e |>.$idx:fieldIdx) =>
+      elabFieldIdx e idx []
+    | `($(e).$idx:fieldIdx.{$us,*})
+    | `($e |>.$idx:fieldIdx.{$us,*}) =>
+      let us ← elabExplicitUnivs us
+      elabFieldIdx e idx us
+    | `($(e).$field:ident)
+    | `($e |>.$field:ident) =>
+      elabFieldName e field []
+    | `($(e).$field:ident.{$us,*})
+    | `($e |>.$field:ident.{$us,*}) =>
+      let us ← elabExplicitUnivs us
+      elabFieldName e field us
+    | `($_:ident@$_:term) =>
+      throwError m!"Expected a function, but found the named pattern{indentD f}"
+        ++ .note m!"Named patterns `<identifier>@<term>` can only be used when pattern-matching"
+    | `($id:ident) =>
+      elabDirectId id []
+    | `($id:ident.{$us,*}) =>
+      let us ← elabExplicitUnivs us
+      elabDirectId id us
+    | `(.$id:ident) => elabDirectDotted id []
+    | `(.$id:ident.{$us,*}) =>
+      let us ← elabExplicitUnivs us
+      elabDirectDotted id us
+    | `(@$_:ident)
+    | `(@$_:ident.{$_us,*})
+    | `(@$(_).$_:fieldIdx)
+    | `(@$(_).$_:ident)
+    | `(@$(_).$_:ident.{$_us,*})
+    | `(@.$_:ident)
+    | `(@.$_:ident.{$_us,*}) =>
+      elabAppDirect origF (f.getArg 1) lvals namedArgs args expectedType? (explicit := true) ellipsis
+    | `(@$_)     => throwUnsupportedSyntax -- invalid occurrence of `@`
+    | `(_)       => throwError "A placeholder `_` cannot be used where a function is expected"
+    | _ => do
+      if lvals.isEmpty && namedArgs.isEmpty && args.isEmpty then
+        elabTerm f expectedType?
+      else
+        let f ← elabTerm f none true
+        elabAppLVals f lvals namedArgs args expectedType? explicit ellipsis
+
+private def elabAppAux (f : Syntax) (namedArgs : Array NamedArg) (args : Array Arg) (ellipsis : Bool) (expectedType? : Option Expr) : TermElabM Expr :=
+  elabAppDirect f f [] namedArgs args expectedType? (explicit := false) (ellipsis := ellipsis)
 
 /--
   We annotate recursive applications with their `Syntax` node to make sure we can produce error messages with

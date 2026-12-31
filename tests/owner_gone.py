@@ -93,20 +93,22 @@ class OwnerGone(unittest.TestCase):
                 pool.wait()
 
     def test_a_pool_ends_though_a_worker_misses_the_end_of_its_input(self):
-        # A worker leaves when its request FIFO ends. macOS now and then loses that end (a reader blocked on a FIFO
-        # whose last writer closes stays blocked), and the pool waited for that worker for ever. Here a writer that
-        # is not the pool's holds the FIFO, so its end never comes: the pool waits a bounded time, then ends, and
-        # its worker with it.
+        # A worker leaves when its request channel ends. If a worker fails to observe EOF (previously when macOS lost
+        # FIFO EOF, or here when the worker is stopped / held open), the pool waits a bounded time, then ends, and its
+        # worker with it.
         with tempfile.TemporaryDirectory(prefix="leaner-owner-") as scratch:
             pool = self.engine("--mode", "pool", "--stream", "--jobs", "1", "--spares", "0", "--scratch", scratch)
             self.send(pool, id="a", cmd="theorem t : True := trivial", target="t", statement="True")
             self.assertTrue(json.loads(pool.stdout.readline())["ok"])
             worker = self.children(pool.pid)
             self.assertEqual(len(worker), 1)
-            # The pool makes a directory of its own inside the one it is given (B545).
-            fifo, = Path(scratch).glob("*/w0.req")
-            writer = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
-            self.addCleanup(os.close, writer)
+            # Legacy FIFO pools held */w0.req; socketpair pools create no FIFOs, so SIGSTOP the worker so it misses EOF.
+            fifos = list(Path(scratch).glob("*/w0.req"))
+            if fifos:
+                writer = os.open(fifos[0], os.O_WRONLY | os.O_NONBLOCK)
+                self.addCleanup(os.close, writer)
+            else:
+                os.kill(worker[0], signal.SIGSTOP)
             pool.stdin.close()
             start = time.monotonic()
             pool.wait(timeout=60)

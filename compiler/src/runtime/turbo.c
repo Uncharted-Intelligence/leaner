@@ -5,6 +5,7 @@ Released under Apache 2.0 license as described in the file LICENSE.
 #ifdef _WIN32
 #include <lean/lean.h>
 #include "runtime/turbo_compat.h"
+#include <stdio.h>
 #include <stdlib.h>
 LEAN_EXPORT lean_obj_res lean_turbo_reset_task_manager(uint32_t cap, lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
 LEAN_EXPORT lean_obj_res lean_turbo_isolated_fork(uint32_t drain_secs, lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
@@ -19,6 +20,12 @@ LEAN_EXPORT lean_obj_res lean_turbo_meet_fifo(b_lean_obj_arg path, lean_obj_arg 
 LEAN_EXPORT lean_obj_res lean_turbo_pid_ended(uint32_t pid, lean_obj_arg w) { (void)pid; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_forks_left(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_exit_now(uint32_t code, lean_obj_arg w) { exit((int)code); }
+LEAN_EXPORT lean_obj_res lean_turbo_fast_exit(uint32_t code, lean_obj_arg w) {
+  (void)w;
+  fflush(stdout);
+  fflush(stderr);
+  _Exit((int)code);
+}
 LEAN_EXPORT lean_obj_res lean_turbo_end_process_with_thread(uint8_t on, lean_obj_arg w) { (void)on; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_reap_orphans(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_set_limits(uint64_t mem_bytes, uint32_t cpu_secs, lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
@@ -83,6 +90,27 @@ LEAN_EXPORT lean_obj_res lean_turbo_load_init(uint32_t cores, lean_obj_arg w) { 
 LEAN_EXPORT lean_obj_res lean_turbo_load_add(uint32_t slot, uint32_t add, uint32_t sub, lean_obj_arg w) { (void)slot; (void)add; (void)sub; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_load_free(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box_uint32(0xFFFFFFFFu)); }
 LEAN_EXPORT lean_obj_res lean_turbo_load_clear(uint32_t slot, lean_obj_arg w) { (void)slot; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
+LEAN_EXPORT lean_obj_res lean_turbo_mark_persistent(b_lean_obj_arg x, lean_obj_arg w) {
+  (void)w;
+  if (!lean_is_scalar(x)) lean_mark_persistent((lean_object *)x);
+  return lean_io_result_mk_ok(lean_box(0));
+}
+LEAN_EXPORT lean_obj_res lean_turbo_socketpair(uint32_t buf_bytes, lean_obj_arg w) { (void)buf_bytes; (void)w; return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo socketpair requires POSIX"))); }
+LEAN_EXPORT lean_obj_res lean_turbo_fd_send_fd(uint32_t sock, uint32_t fd, lean_obj_arg w) { (void)sock; (void)fd; (void)w; return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fd passing requires POSIX"))); }
+LEAN_EXPORT lean_obj_res lean_turbo_fd_recv_fd(uint32_t sock, lean_obj_arg w) { (void)sock; (void)w; return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fd passing requires POSIX"))); }
+LEAN_EXPORT lean_obj_res lean_turbo_fd_close(uint32_t fd, lean_obj_arg w) { (void)fd; (void)w; return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fd ops require POSIX"))); }
+LEAN_EXPORT lean_obj_res lean_turbo_fd_shutdown_write(uint32_t fd, lean_obj_arg w) { (void)fd; (void)w; return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fd ops require POSIX"))); }
+LEAN_EXPORT lean_obj_res lean_turbo_fd_write_u32(uint32_t fd, uint32_t v, lean_obj_arg w) { (void)fd; (void)v; (void)w; return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fd ops require POSIX"))); }
+LEAN_EXPORT lean_obj_res lean_turbo_fd_read_u32(uint32_t fd, lean_obj_arg w) { (void)fd; (void)w; return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fd ops require POSIX"))); }
+LEAN_EXPORT lean_obj_res lean_turbo_fd_write_frame(uint32_t fd, uint8_t tag, b_lean_obj_arg data, lean_obj_arg w) { (void)fd; (void)tag; (void)data; (void)w; return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fd ops require POSIX"))); }
+LEAN_EXPORT lean_obj_res lean_turbo_fd_read_frame(uint32_t fd, lean_obj_arg w) { (void)fd; (void)w; return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fd ops require POSIX"))); }
+LEAN_EXPORT lean_obj_res lean_turbo_handle_fd(b_lean_obj_arg h, lean_obj_arg w) { (void)h; (void)w; return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fd ops require POSIX"))); }
+LEAN_EXPORT lean_obj_res lean_turbo_poll_fd(uint32_t fd, uint32_t timeout_ms, lean_obj_arg w) { (void)fd; (void)timeout_ms; (void)w; return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo poll requires POSIX"))); }
+LEAN_EXPORT lean_obj_res lean_turbo_poll_handle(b_lean_obj_arg h, uint32_t timeout_ms, lean_obj_arg w) { (void)h; (void)timeout_ms; (void)w; return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo poll requires POSIX"))); }
+LEAN_EXPORT lean_obj_res lean_turbo_poll_fds(b_lean_obj_arg fds, uint32_t timeout_ms, lean_obj_arg w) { (void)fds; (void)timeout_ms; (void)w; return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo poll requires POSIX"))); }
+LEAN_EXPORT lean_obj_res lean_turbo_tactic_watchdog_start(uint64_t grace_ms, uint64_t kernel_grace_ms, b_lean_obj_arg own_dir, lean_obj_arg w) { (void)grace_ms; (void)kernel_grace_ms; (void)own_dir; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
+LEAN_EXPORT lean_obj_res lean_turbo_tactic_watchdog_arm(uint64_t soft_ms, b_lean_obj_arg req_id, lean_obj_arg w) { (void)soft_ms; (void)req_id; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
+LEAN_EXPORT lean_obj_res lean_turbo_tactic_watchdog_disarm(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_spares_init(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_spares_set(uint32_t n, lean_obj_arg w) { (void)n; (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_spares_get(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box_uint32(0xFFFFFFFFu)); }
@@ -106,10 +134,13 @@ LEAN_EXPORT uint64_t lean_turbo_physical_bytes(void) { return 0; }
 #include <sys/wait.h>
 #include <sys/resource.h>
 #include <sys/time.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <signal.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <limits.h>
 #ifdef __linux__
 #include <sched.h>
 #include <sys/prctl.h>
@@ -137,6 +168,8 @@ LEAN_EXPORT uint64_t lean_turbo_physical_bytes(void) { return 0; }
 extern char **environ;
 #define TURBO_ENVIRON environ
 #endif
+
+extern void lean_turbo_fresh_heap(void);
 
 static void lean_turbo_task_drain_timeout(int sig) {
   (void)sig;
@@ -188,6 +221,9 @@ static _Atomic unsigned g_turbo_hold = 0;
    write end of a pipe and writes nothing, so the end of file at the read end is its death. */
 static int g_turbo_owned[2] = {-1, -1};
 
+/* Forward declaration for watchdog fork reset. */
+static void lean_turbo_watchdog_forked(void);
+
 /* A forked child has one thread of its own, the one that forked it: `lean_main` waits for that thread to end in the
    process `lean` started, and exits then, but not in a child, which has no other thread to. Should that thread end in a
    child -- an exception no Lean code catches reaches `lean_main`, which reports it and returns -- nothing ended the
@@ -238,11 +274,14 @@ LEAN_EXPORT lean_obj_res lean_turbo_end_process_with_thread(uint8_t on, lean_obj
   return lean_io_result_mk_ok(lean_box(0));
 }
 
-/* In a forked child: the threads that held are not in it, and the write end is its parent's alone. */
+/* In a forked child: the threads that held are not in it, the write end is its parent's alone,
+   and a fresh mimalloc heap keeps new worker allocations off shared parent pages. */
 static void lean_turbo_forked(void) {
   atomic_store(&g_turbo_hold, 0);
   if (g_turbo_owned[1] >= 0) close(g_turbo_owned[1]);
   g_turbo_owned[1] = -1;
+  lean_turbo_watchdog_forked();
+  lean_turbo_fresh_heap();
   if (g_turbo_thread_end_made) (void)pthread_setspecific(g_turbo_thread_end, (void *)1);
   /* The child of a server's thread answers no requests of its own; the key above ends it. */
   if (g_turbo_serving_made) (void)pthread_setspecific(g_turbo_serving, NULL);
@@ -274,16 +313,7 @@ static pid_t lean_turbo_fork_lean(void) {
   return p;
 }
 
-/* Only for the serial tactic server, with no watchdog/lane tasks running.
-   Elab.async=false does not prevent Lean's constant-realization code from
-   starting kernel replay tasks. A raw fork inherits the manager's idle worker
-   count, but not its threads: newly queued work then waits forever.
-
-   Drain and join in the PARENT before fork, while its workers still exist.
-   Reinitialize in both processes (also on fork failure), honoring the normal
-   LEAN_NUM_THREADS setting. Never finalize the inherited manager in a child:
-   joining the vanished workers would itself hang. Other fork modes retain the
-   ordinary primitive below; their caller/thread lifetimes differ. */
+/* Only for the serial tactic server, with no watchdog/lane tasks running. */
 LEAN_EXPORT lean_obj_res lean_turbo_isolated_fork(uint32_t drain_secs, lean_obj_arg w) {
   (void)w;
   struct sigaction previous_action;
@@ -295,9 +325,6 @@ LEAN_EXPORT lean_obj_res lean_turbo_isolated_fork(uint32_t drain_secs, lean_obj_
     if (sigaction(SIGALRM, &action, &previous_action) != 0)
       return lean_io_result_mk_error(
         lean_mk_io_user_error(lean_mk_string(strerror(errno))));
-    /* Checked metaprogramming can start a long-lived task of its own. There
-       is no safe way to resume a half-finalized manager, so bound this wait
-       by terminating the server, like the ordinary watchdog's hard stop. */
     alarm(drain_secs);
   }
   lean_finalize_task_manager();
@@ -310,8 +337,7 @@ LEAN_EXPORT lean_obj_res lean_turbo_isolated_fork(uint32_t drain_secs, lean_obj_
   return lean_io_result_mk_ok(lean_box_uint32((uint32_t)(int32_t)p));
 }
 
-/* Make this process the parent of every descendant whose own parent exits (Linux child subreaper), so
-   a worker leaves as soon as it is done and the pool reaps its subtree. True when that is in effect. */
+/* Make this process the parent of every descendant whose own parent exits (Linux child subreaper). */
 LEAN_EXPORT lean_obj_res lean_turbo_reap_orphans(lean_obj_arg w) {
   (void)w;
 #ifdef __linux__
@@ -328,8 +354,7 @@ LEAN_EXPORT lean_obj_res lean_turbo_fork(lean_obj_arg w) {
   return lean_io_result_mk_ok(lean_box_uint32((uint32_t)(int32_t)p));
 }
 
-/* The read end of the calling process's pipe, made on its first call: what ends a process it forks or
-   spawns (`lean_turbo_end_with`), which inherits it. `0xFFFFFFFF` when no pipe could be made. */
+/* The read end of the calling process's pipe, made on its first call. */
 LEAN_EXPORT lean_obj_res lean_turbo_owner_pipe(lean_obj_arg w) {
   (void)w;
   if (g_turbo_owned[1] < 0 && pipe(g_turbo_owned) == 0) fcntl(g_turbo_owned[1], F_SETFD, FD_CLOEXEC);
@@ -350,9 +375,7 @@ static void *lean_turbo_watch_owner(void *end) {
   return NULL;
 }
 
-/* Ends the calling process once the owner of the pipe read at `end` is gone. A thread of its own waits
-   for that, since the process may be in a check that never looks; it takes no signal, so each still
-   reaches the thread it did. Without one, the process is ended as before: by nothing. */
+/* Ends the calling process once the owner of the pipe read at `end` is gone. */
 LEAN_EXPORT lean_obj_res lean_turbo_end_with(uint32_t end, lean_obj_arg w) {
   (void)w;
   pthread_t watcher;
@@ -538,7 +561,6 @@ LEAN_EXPORT lean_obj_res lean_turbo_own_dir(b_lean_obj_arg dir, lean_obj_arg w) 
 static _Atomic uint32_t *g_turbo_claims[LEANER_CLAIM_LEVELS];
 static pid_t g_turbo_claims_pid[LEANER_CLAIM_LEVELS];
 
-/* The page of `level`, mapped by this process itself; NULL when it cannot be mapped. */
 static _Atomic uint32_t *lean_turbo_claims_own(uint32_t level) {
   if (!g_turbo_claims[level] || g_turbo_claims_pid[level] != getpid()) {
     void *p = mmap(NULL, LEANER_CLAIM_SLOTS * sizeof(uint32_t), PROT_READ | PROT_WRITE,
@@ -555,12 +577,11 @@ LEAN_EXPORT lean_obj_res lean_turbo_claims_reset(uint32_t level, lean_obj_arg w)
   if (level >= LEANER_CLAIM_LEVELS) return lean_io_result_mk_ok(lean_box(0));
   _Atomic uint32_t *page = lean_turbo_claims_own(level);
   if (!page) return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(strerror(errno))));
-  for (size_t i = 0; i < LEANER_CLAIM_SLOTS; i++) atomic_store(&page[i], 0);
+  memset((void *)page, 0, LEANER_CLAIM_SLOTS * sizeof(uint32_t));
+  atomic_thread_fence(memory_order_release);
   return lean_io_result_mk_ok(lean_box(0));
 }
 
-/* Maps every level's page in this process, before it forks helpers: they share the pages mapped by then, and
-   the page of a later session, mapped at its reset, would be the parent's alone. */
 LEAN_EXPORT lean_obj_res lean_turbo_claims_map(lean_obj_arg w) {
   (void)w;
   for (uint32_t level = 0; level < LEANER_CLAIM_LEVELS; level++)
@@ -569,8 +590,6 @@ LEAN_EXPORT lean_obj_res lean_turbo_claims_map(lean_obj_arg w) {
   return lean_io_result_mk_ok(lean_box(0));
 }
 
-/* Whether this process is the first to claim block `j` at `level`. Without the page, or past it, every
-   process claims: the caller keeps such blocks in the parent. */
 LEAN_EXPORT lean_obj_res lean_turbo_claim(uint32_t level, uint32_t j, lean_obj_arg w) {
   (void)w;
   if (level >= LEANER_CLAIM_LEVELS || !g_turbo_claims[level] || j >= LEANER_CLAIM_SLOTS)
@@ -580,8 +599,6 @@ LEAN_EXPORT lean_obj_res lean_turbo_claim(uint32_t level, uint32_t j, lean_obj_a
   return lean_io_result_mk_ok(lean_box(won ? 1 : 0));
 }
 
-/* waitpid(2) for one child: 0 while it runs (only without `block`), else 1 in the high 32 bits over
-   its wait status. */
 LEAN_EXPORT lean_obj_res lean_turbo_wait_pid(uint32_t pid, uint8_t block, lean_obj_arg w) {
   (void)w;
   int status = 0;
@@ -603,11 +620,10 @@ LEAN_EXPORT lean_obj_res lean_turbo_getppid(lean_obj_arg w) {
   return lean_io_result_mk_ok(lean_box_uint32((uint32_t)getppid()));
 }
 
-/* The pool's load, on a page the engine maps before forking its workers and so shares with them:
-   requests in flight (kept by the engine), block helpers alive (kept by the workers) and the cores
-   they share. A worker forks helpers only into the cores left. A worker counts its helpers in a slot
-   of its own, from LEANER_LOAD_WORKERS on: one that dies with helpers alive cannot take them off,
-   so the engine clears its slot. */
+/* The pool's load, on a shared page:
+   slot 0: requests in flight; slot 1: overflow helpers; slot 2: total cores;
+   slot 3: high-water worker slot index (exclusive) in [LEANER_LOAD_WORKERS, LEANER_LOAD_SLOTS];
+   slots [LEANER_LOAD_WORKERS, LEANER_LOAD_SLOTS): per-worker helper counts. */
 #define LEANER_LOAD_SLOTS 1024
 #define LEANER_LOAD_WORKERS 8
 static _Atomic int32_t *g_turbo_load = NULL;
@@ -618,32 +634,43 @@ LEAN_EXPORT lean_obj_res lean_turbo_load_init(uint32_t cores, lean_obj_arg w) {
   if (p == MAP_FAILED) return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(strerror(errno))));
   g_turbo_load = (_Atomic int32_t *)p;
   long n = cores ? (long)cores : sysconf(_SC_NPROCESSORS_ONLN);
-  atomic_store(&g_turbo_load[2], (int32_t)(n > 0 ? n : 1));
+  atomic_store_explicit(&g_turbo_load[2], (int32_t)(n > 0 ? n : 1), memory_order_relaxed);
+  atomic_store_explicit(&g_turbo_load[3], (int32_t)LEANER_LOAD_WORKERS, memory_order_release);
   return lean_io_result_mk_ok(lean_box(0));
 }
 
-/* Slot 0: requests in flight; slot 1 and the workers' slots: helpers alive. */
 LEAN_EXPORT lean_obj_res lean_turbo_load_add(uint32_t slot, uint32_t add, uint32_t sub, lean_obj_arg w) {
   (void)w;
-  if (g_turbo_load && slot < LEANER_LOAD_SLOTS && slot != 2)
-    atomic_fetch_add(&g_turbo_load[slot], (int32_t)add - (int32_t)sub);
+  if (g_turbo_load && slot < LEANER_LOAD_SLOTS && slot != 2 && slot != 3) {
+    atomic_fetch_add_explicit(&g_turbo_load[slot], (int32_t)add - (int32_t)sub, memory_order_relaxed);
+    if (slot >= LEANER_LOAD_WORKERS) {
+      int32_t want = (int32_t)(slot + 1);
+      int32_t cur = atomic_load_explicit(&g_turbo_load[3], memory_order_relaxed);
+      while (cur < want && !atomic_compare_exchange_weak_explicit(
+               &g_turbo_load[3], &cur, want, memory_order_relaxed, memory_order_relaxed)) {}
+    }
+  }
   return lean_io_result_mk_ok(lean_box(0));
 }
 
-/* Empties a worker's slot: its helpers no longer count. */
 LEAN_EXPORT lean_obj_res lean_turbo_load_clear(uint32_t slot, lean_obj_arg w) {
   (void)w;
   if (g_turbo_load && slot >= LEANER_LOAD_WORKERS && slot < LEANER_LOAD_SLOTS)
-    atomic_store(&g_turbo_load[slot], 0);
+    atomic_store_explicit(&g_turbo_load[slot], 0, memory_order_relaxed);
   return lean_io_result_mk_ok(lean_box(0));
 }
 
-/* Cores no request in flight or helper takes; 0xFFFFFFFF without a pool page. */
 LEAN_EXPORT lean_obj_res lean_turbo_load_free(lean_obj_arg w) {
   (void)w;
   if (!g_turbo_load) return lean_io_result_mk_ok(lean_box_uint32(0xFFFFFFFFu));
-  int32_t f = atomic_load(&g_turbo_load[2]) - atomic_load(&g_turbo_load[0]) - atomic_load(&g_turbo_load[1]);
-  for (size_t i = LEANER_LOAD_WORKERS; i < LEANER_LOAD_SLOTS; i++) f -= atomic_load(&g_turbo_load[i]);
+  int32_t f = atomic_load_explicit(&g_turbo_load[2], memory_order_relaxed)
+            - atomic_load_explicit(&g_turbo_load[0], memory_order_relaxed)
+            - atomic_load_explicit(&g_turbo_load[1], memory_order_relaxed);
+  int32_t hi = atomic_load_explicit(&g_turbo_load[3], memory_order_relaxed);
+  if (hi < LEANER_LOAD_WORKERS) hi = LEANER_LOAD_WORKERS;
+  if (hi > LEANER_LOAD_SLOTS) hi = LEANER_LOAD_SLOTS;
+  for (size_t i = LEANER_LOAD_WORKERS; i < (size_t)hi; i++)
+    f -= atomic_load_explicit(&g_turbo_load[i], memory_order_relaxed);
   return lean_io_result_mk_ok(lean_box_uint32((uint32_t)(f > 0 ? f : 0)));
 }
 
@@ -713,14 +740,8 @@ LEAN_EXPORT lean_obj_res lean_turbo_exit_quick(uint32_t code, lean_obj_arg w) {
   _exit((int)code);
 }
 
-/* The engine's descriptor on `/dev/null`, opened when it starts (`lean_turbo_keep_streams`). */
 static int g_turbo_null = -1;
 
-/* Point a handle inherited across `fork` at `/dev/null`, so the child holds no end of the parent's
-   pipes: a writer it kept open would hide the parent's death from the reader. `dup2` keeps the
-   descriptor number and the `FILE *` valid, so the handle's own close later is harmless. The engine's
-   own descriptor on `/dev/null` takes the handle's place: a process at its limit of open files has none
-   to spare for another, and the handle stayed on its pipe. */
 LEAN_EXPORT lean_obj_res lean_turbo_detach_handle(b_lean_obj_arg h, lean_obj_arg w) {
   (void)w;
   int fd = fileno((FILE *)lean_get_external_data(h));
@@ -732,15 +753,11 @@ LEAN_EXPORT lean_obj_res lean_turbo_detach_handle(b_lean_obj_arg h, lean_obj_arg
   return lean_io_result_mk_ok(lean_box(0));
 }
 
-/* The requests and the verdicts are the engine's alone. A process forked by one that called this, to go
-   on as one of its own or to run a program a candidate names, begins with no input and with its standard
-   output on the engine's standard error; a program given pipes of its own is given them after that. */
 static void lean_turbo_child_streams(void) {
   dup2(g_turbo_null, STDIN_FILENO);
   dup2(STDERR_FILENO, STDOUT_FILENO);
 }
 
-/* Programs are then started by forking (`IO.Process.spawn`), which runs `lean_turbo_child_streams`. */
 LEAN_EXPORT void lean_spawn_by_fork(void);
 
 LEAN_EXPORT lean_obj_res lean_turbo_keep_streams(lean_obj_arg w) {
@@ -913,7 +930,12 @@ LEAN_EXPORT lean_obj_res lean_turbo_single_threaded(uint8_t on, lean_obj_arg w) 
   return lean_io_result_mk_ok(lean_box(0));
 }
 
-/* Blocking wait for any child. Packs pid in the high 32 bits, wait status in the low 32. */
+LEAN_EXPORT lean_obj_res lean_turbo_mark_persistent(b_lean_obj_arg x, lean_obj_arg w) {
+  (void)w;
+  if (!lean_is_scalar(x)) lean_mark_persistent((lean_object *)x);
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
 LEAN_EXPORT lean_obj_res lean_turbo_wait_any(lean_obj_arg w) {
   (void)w;
   int status = 0;
@@ -922,7 +944,6 @@ LEAN_EXPORT lean_obj_res lean_turbo_wait_any(lean_obj_arg w) {
   return lean_io_result_mk_ok(lean_box_uint64(r));
 }
 
-/* Non-blocking reap; returns 0 in the high bits when no child has exited yet. */
 LEAN_EXPORT lean_obj_res lean_turbo_try_wait_any(lean_obj_arg w) {
   (void)w;
   int status = 0;
@@ -1025,6 +1046,28 @@ LEAN_EXPORT lean_obj_res lean_turbo_exit_now(uint32_t code, lean_obj_arg w) {
   return lean_io_result_mk_ok(lean_box(0)); /* unreachable */
 }
 
+/* Flush stdout and stderr (never `fflush(NULL)`, which deadlocks on `stdin`'s lock
+   when a streaming reader thread is blocked in `getLine`) and exit immediately via
+   `_exit(2)` to avoid ~180 ms of multi-GB Mathlib VMA unmapping and C++ static teardown.
+   Under ASan/LSan, delegate to normal `exit(3)` so sanitizer checks still run. */
+LEAN_EXPORT lean_obj_res lean_turbo_fast_exit(uint32_t code, lean_obj_arg w) {
+  (void)w;
+  fflush(stdout);
+  fflush(stderr);
+#if defined(__SANITIZE_ADDRESS__)
+  exit((int)code);
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(leak_sanitizer)
+  exit((int)code);
+#else
+  _exit((int)code);
+#endif
+#else
+  _exit((int)code);
+#endif
+  return lean_io_result_mk_ok(lean_box(0)); /* unreachable */
+}
+
 /* The instant of `lean_turbo_now_ns` at which the alarm that `lean_turbo_set_limits` armed fires; 0 when disarmed. */
 static uint64_t lean_turbo_now_ns(void);
 static _Atomic uint64_t g_turbo_alarm_ns = 0;
@@ -1092,13 +1135,6 @@ LEAN_EXPORT lean_obj_res lean_turbo_set_limits(uint64_t mem_bytes, uint32_t cpu_
     xcpu.sa_flags = SA_RESTART;
     sigaction(SIGXCPU, &xcpu, NULL);
 #endif
-    /* RLIMIT_CPU counts CPU consumed by the process since it started, not since
-       this call. Setting it to `cpu_secs` made it a budget for the worker's
-       whole lifetime: every worker died once it had done that much work in
-       total, a spare replaced it, and a long batch eventually exhausted the
-       spares and reported the rest as "not attempted". Offset from what has
-       already been used (rounded up so fractional seconds do not shorten the
-       budget ahead of `alarm`) so this check gets at least `cpu_secs`. */
     struct rusage ru;
     struct rlimit rc;
     getrlimit(RLIMIT_CPU, &rc);
@@ -1109,15 +1145,10 @@ LEAN_EXPORT lean_obj_res lean_turbo_set_limits(uint64_t mem_bytes, uint32_t cpu_
       if (ru.ru_stime.tv_usec > 0) used++;
     }
     rc.rlim_cur = used + (rlim_t)cpu_secs;
-    /* Leave rlim_max alone: a hard limit can only ever be lowered, so writing
-       one here would cap every later check at this value for good. */
     setrlimit(RLIMIT_CPU, &rc);
     atomic_store(&g_turbo_alarm_ns, lean_turbo_now_ns() + (uint64_t)cpu_secs * 1000000000ULL);
     alarm(cpu_secs);
   } else {
-    /* Disarm: `setLimits 0 0` is the call the worker loop makes before blocking
-       on the request pipe, and an alarm left running would kill a worker that
-       is merely waiting for work. */
     alarm(0);
     atomic_store(&g_turbo_alarm_ns, 0);
     struct rlimit rc;
@@ -1129,9 +1160,6 @@ LEAN_EXPORT lean_obj_res lean_turbo_set_limits(uint64_t mem_bytes, uint32_t cpu_
   return lean_io_result_mk_ok(lean_box(0));
 }
 
-/* Wall-clock-only timeout for a disposable child. Unlike lean_turbo_set_limits this
-   does not arm RLIMIT_CPU first, so Ubuntu does not launch a core reporter for
-   SIGXCPU while the parent is merely waiting for the child to disappear. */
 LEAN_EXPORT lean_obj_res lean_turbo_set_alarm(uint32_t secs, lean_obj_arg w) {
   (void)w;
   alarm(secs);
@@ -1143,24 +1171,14 @@ LEAN_EXPORT lean_obj_res lean_turbo_getpid(lean_obj_arg w) {
   return lean_io_result_mk_ok(lean_box_uint32((uint32_t)getpid()));
 }
 
-/* Cooperative cancellation and wall-clock deadlines for a worker.
-
-   A pool or resident worker is the only thread of its process while it checks, so a signal
-   reaches that thread: SIGUSR1 raises a flag, and a deadline is an instant of CLOCK_MONOTONIC.
-   `lean_turbo_interrupted_raw` reads both; Lean's `Core.checkInterrupted` and the kernel's
-   `check_interrupted` call it where they already test cancel tokens and heartbeats, so a check
-   stops within milliseconds and the worker lives on with its caches, instead of being killed and
-   forked again. The clock is read on one call in 64; a deadline, once seen, stays seen until the
-   deadline is changed. The handler restarts interrupted system calls: a worker idle in `read` on
-   its request pipe must keep reading. */
+/* Cooperative cancellation and wall-clock deadlines for a worker or tactic server.
+   Deadline state is `_Atomic` so the optional pure-C tactic watchdog pthread can observe
+   deadline extensions (`outsideTheRequest`) and holds without data races. */
 static volatile sig_atomic_t g_turbo_cancel = 0;
-static uint64_t g_turbo_deadline_ns = 0;
+static _Atomic uint64_t g_turbo_deadline_ns = 0;
 static unsigned g_turbo_ticks = 0;
-static int g_turbo_deadline_hit = 0;
-/* Set by `lean_turbo_install_cancel_handler`, which only a worker calls: the deadline is one per
-   process, so in a multi-threaded `lean` a `turbo_time_limit` on one thread must not stop another.
-   Unarmed, nothing here interrupts and the tactic simply runs its argument. */
-static int g_turbo_armed = 0;
+static _Atomic uint8_t g_turbo_deadline_hit = 0;
+static _Atomic uint8_t g_turbo_armed = 0;
 
 static uint64_t lean_turbo_now_ns(void) {
   struct timespec ts;
@@ -1203,64 +1221,70 @@ static void lean_turbo_on_cancel(int sig, siginfo_t *info, void *context) {
   g_turbo_cancel = 1;
 }
 
-/* 0: not interrupted; 1: cancelled by signal; 2: the deadline has passed. */
-/* Work whose outcome is kept for later requests must not be interrupted, or they are handed the
-   interruption: while a hold is in force, no thread of the process is told of a cancellation or a
-   deadline, the tasks the held work runs on other threads included. Both take effect once every hold
-   is let go. */
 LEAN_EXPORT lean_obj_res lean_turbo_hold(uint8_t on) {
-  unsigned held = atomic_load(&g_turbo_hold);
-  if (on) atomic_fetch_add(&g_turbo_hold, 1);
-  else while (held > 0 && !atomic_compare_exchange_weak(&g_turbo_hold, &held, held - 1)) {}
+  unsigned held = atomic_load_explicit(&g_turbo_hold, memory_order_relaxed);
+  if (on) atomic_fetch_add_explicit(&g_turbo_hold, 1, memory_order_acq_rel);
+  else while (held > 0 && !atomic_compare_exchange_weak_explicit(
+               &g_turbo_hold, &held, held - 1, memory_order_acq_rel, memory_order_relaxed)) {}
   return lean_box(0);
 }
 
 /* Whether a hold is in force: work whose outcome is kept, which no deadline or cancellation stops before the alarm. */
-LEAN_EXPORT uint8_t lean_turbo_held(void) { return atomic_load(&g_turbo_hold) > 0 ? 1 : 0; }
+LEAN_EXPORT uint8_t lean_turbo_held(void) {
+  return atomic_load_explicit(&g_turbo_hold, memory_order_relaxed) > 0 ? 1 : 0;
+}
 
 /* The interruption in force: 1 a cancellation, 2 a deadline that has passed, by the rationed reading. */
-static uint8_t lean_turbo_pending(void) {
-  if (!g_turbo_armed) return 0;
-  if (g_turbo_cancel) return 1;
-  if (g_turbo_deadline_ns == 0) return 0;
-  if (g_turbo_deadline_hit) return 2;
+static inline uint8_t lean_turbo_pending(void) {
+  if (LEAN_LIKELY(!atomic_load_explicit(&g_turbo_armed, memory_order_relaxed))) return 0;
+  if (LEAN_UNLIKELY(g_turbo_cancel)) return 1;
+  uint64_t deadline = atomic_load_explicit(&g_turbo_deadline_ns, memory_order_relaxed);
+  if (deadline == 0) return 0;
+  if (LEAN_UNLIKELY(atomic_load_explicit(&g_turbo_deadline_hit, memory_order_relaxed))) return 2;
   if ((++g_turbo_ticks & 63) != 0) return 0;
-  if (lean_turbo_now_ns() >= g_turbo_deadline_ns) { g_turbo_deadline_hit = 1; return 2; }
+  if (lean_turbo_now_ns() >= deadline) {
+    atomic_store_explicit(&g_turbo_deadline_hit, 1, memory_order_relaxed);
+    return 2;
+  }
   return 0;
 }
 
-/* Under a hold the answer is that nothing is pending; the look still counts towards the next reading of
-   the clock and notes a deadline that has passed. */
+/* Fast path: when nothing is pending (~99.9999% of calls), return 0 without touching
+   the atomic `g_turbo_hold` counter. Tick counting and deadline detection still run under
+   a hold, preserving exact hold semantics. */
 LEAN_EXPORT uint8_t lean_turbo_interrupted_raw(void) {
   uint8_t pending = lean_turbo_pending();
-  return atomic_load(&g_turbo_hold) > 0 ? 0 : pending;
+  if (LEAN_LIKELY(pending == 0)) return 0;
+  return atomic_load_explicit(&g_turbo_hold, memory_order_acquire) > 0 ? 0 : pending;
 }
 
-/* The `BaseIO` externs of `Lean.Turbo` in `CoreM.lean` return scalars, which the compiler calls
-   as plain C functions: no world argument and no result object (see the generated `CoreM.c`). */
 LEAN_EXPORT uint8_t lean_turbo_interrupted(void) { return lean_turbo_interrupted_raw(); }
 
 LEAN_EXPORT uint8_t lean_turbo_cancel_requested(void) { return g_turbo_cancel ? 1 : 0; }
 
 /* Whether this process can be interrupted at all: a worker that installed the cancellation handler. Unarmed, no
    deadline or cancellation is ever pending (`lean_turbo_pending`), and a wait need not poll for one. */
-LEAN_EXPORT uint8_t lean_turbo_armed(void) { return g_turbo_armed ? 1 : 0; }
+LEAN_EXPORT uint8_t lean_turbo_armed(void) {
+  return atomic_load_explicit(&g_turbo_armed, memory_order_relaxed) ? 1 : 0;
+}
 
 LEAN_EXPORT uint64_t lean_turbo_clock_ns(void) { return lean_turbo_now_ns(); }
 
-LEAN_EXPORT uint64_t lean_turbo_get_deadline(void) { return g_turbo_deadline_ns; }
+LEAN_EXPORT uint64_t lean_turbo_get_deadline(void) {
+  return atomic_load_explicit(&g_turbo_deadline_ns, memory_order_acquire);
+}
 
-/* An instant of `lean_turbo_clock_ns`, or 0 for no deadline. */
 LEAN_EXPORT lean_obj_res lean_turbo_set_deadline(uint64_t ns) {
-  g_turbo_deadline_ns = ns;
-  g_turbo_deadline_hit = 0;
+  atomic_store_explicit(&g_turbo_deadline_ns, ns, memory_order_release);
+  atomic_store_explicit(&g_turbo_deadline_hit, 0, memory_order_relaxed);
   g_turbo_ticks = 0;
   return lean_box(0);
 }
 
-/* The current deadline against the clock now, not the rationed reading. */
 LEAN_EXPORT uint8_t lean_turbo_deadline_passed(void) {
-  return (g_turbo_armed && g_turbo_deadline_ns != 0 && lean_turbo_now_ns() >= g_turbo_deadline_ns) ? 1 : 0;
+  if (!atomic_load_explicit(&g_turbo_armed, memory_order_relaxed)) return 0;
+  uint64_t deadline = atomic_load_explicit(&g_turbo_deadline_ns, memory_order_acquire);
+  return (deadline != 0 && lean_turbo_now_ns() >= deadline) ? 1 : 0;
 }
 
 /* The memory this process holds of its own, in bytes: its physical footprint on macOS (`phys_footprint`, which
@@ -1716,7 +1740,7 @@ LEAN_EXPORT lean_obj_res lean_turbo_install_cancel_handler(lean_obj_arg w) {
   sigemptyset(&action.sa_mask);
   if (sigaction(SIGUSR1, &action, NULL) != 0)
     return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(strerror(errno))));
-  g_turbo_armed = 1;
+  atomic_store_explicit(&g_turbo_armed, 1, memory_order_release);
   return lean_io_result_mk_ok(lean_box(0));
 }
 
@@ -1749,8 +1773,8 @@ LEAN_EXPORT lean_obj_res lean_turbo_cancel_reset(lean_obj_arg w) {
   g_turbo_cancel = 0;
   g_turbo_cancel_mine = 0;
   g_turbo_cancel_other = 0;
-  g_turbo_deadline_hit = 0;
-  if (g_turbo_armed) lean_turbo_own_signals();
+  atomic_store_explicit(&g_turbo_deadline_hit, 0, memory_order_relaxed);
+  if (atomic_load_explicit(&g_turbo_armed, memory_order_relaxed)) lean_turbo_own_signals();
   return lean_io_result_mk_ok(lean_box(0));
 }
 
@@ -1774,14 +1798,720 @@ LEAN_EXPORT lean_obj_res lean_turbo_signal_cancel(uint32_t pid, lean_obj_arg w) 
   return lean_io_result_mk_ok(lean_box(0));
 }
 
-/* mkfifo(3), replacing any existing entry at `path`.
+/* Pure-C pthread watchdog for the single-threaded tactic server (`tacticLanes == 1 && !isolateTactics`).
+   Touches zero Lean objects so the main thread stays in `single_threaded` mode.
+   Respects `g_turbo_hold` and dynamic `g_turbo_deadline_ns` extensions (`outsideTheRequest`), extends
+   hard timeout while `lean_turbo_kernel_busy()` up to `kernel_grace_ms` (B412), writes the JSON timeout
+   response to stdout before stderr ignoring EPIPE (B381, B562), and removes `own_dir` (B577) before `_exit(124)`. */
+extern uint8_t lean_turbo_kernel_busy(void);
 
-   A syscall rather than running `mkfifo`: each subprocess would be a fork and
-   exec of a process holding the ~7 GB warm Mathlib environment. */
+static pthread_mutex_t g_wd_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_wd_cv;
+static int g_wd_cv_inited = 0;
+static int g_wd_started = 0;
+static int g_wd_armed = 0;
+static uint64_t g_wd_grace_ns = 0;
+static uint64_t g_wd_kernel_grace_ns = 0;
+static uint64_t g_wd_soft_ms = 0;
+static uint64_t g_wd_hard_ns = 0;
+static uint64_t g_wd_seen_deadline = 0;
+static char g_wd_own_dir[4096];
+static char g_wd_req_id[1024];
+static int g_wd_out_fd = STDOUT_FILENO;
+static int g_wd_err_fd = STDERR_FILENO;
+
+static void lean_turbo_watchdog_forked(void) {
+  /* A forked child does not inherit the watchdog pthread. */
+  if (g_wd_out_fd != STDOUT_FILENO && g_wd_out_fd >= 0) close(g_wd_out_fd);
+  if (g_wd_err_fd != STDERR_FILENO && g_wd_err_fd >= 0) close(g_wd_err_fd);
+  g_wd_out_fd = STDOUT_FILENO;
+  g_wd_err_fd = STDERR_FILENO;
+  g_wd_started = 0;
+  g_wd_armed = 0;
+  g_wd_hard_ns = 0;
+  g_wd_seen_deadline = 0;
+  g_wd_cv_inited = 0;
+  pthread_mutex_init(&g_wd_mu, NULL);
+}
+
+static void lean_turbo_wd_write_all(int fd, const char *buf, size_t len) {
+  size_t off = 0;
+  while (off < len) {
+    ssize_t n = write(fd, buf + off, len - off);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return;
+    }
+    if (n == 0) return;
+    off += (size_t)n;
+  }
+}
+
+/* JSON-escapes `src` into `dst` (null-terminated) and returns bytes written. */
+static size_t lean_turbo_wd_json_escape(char *dst, size_t cap, const char *src) {
+  size_t out = 0;
+  for (const unsigned char *p = (const unsigned char *)src; *p != 0 && out + 7 < cap; p++) {
+    unsigned char c = *p;
+    if (c == '"' || c == '\\') {
+      dst[out++] = '\\';
+      dst[out++] = (char)c;
+    } else if (c == '\b') {
+      dst[out++] = '\\'; dst[out++] = 'b';
+    } else if (c == '\f') {
+      dst[out++] = '\\'; dst[out++] = 'f';
+    } else if (c == '\n') {
+      dst[out++] = '\\'; dst[out++] = 'n';
+    } else if (c == '\r') {
+      dst[out++] = '\\'; dst[out++] = 'r';
+    } else if (c == '\t') {
+      dst[out++] = '\\'; dst[out++] = 't';
+    } else if (c < 0x20) {
+      static const char hex[] = "0123456789abcdef";
+      dst[out++] = '\\'; dst[out++] = 'u'; dst[out++] = '0'; dst[out++] = '0';
+      dst[out++] = hex[(c >> 4) & 0xf];
+      dst[out++] = hex[c & 0xf];
+    } else {
+      dst[out++] = (char)c;
+    }
+  }
+  if (cap > 0) dst[out] = 0;
+  return out;
+}
+
+static void lean_turbo_wd_wait_ns(uint64_t wait_ns) {
+  /* Clamp to 10s chunks so timespec never overflows. */
+  if (wait_ns > 10000000000ULL) wait_ns = 10000000000ULL;
+#ifdef __APPLE__
+  struct timespec rel;
+  rel.tv_sec = (time_t)(wait_ns / 1000000000ULL);
+  rel.tv_nsec = (long)(wait_ns % 1000000000ULL);
+  pthread_cond_timedwait_relative_np(&g_wd_cv, &g_wd_mu, &rel);
+#else
+  struct timespec abs_ts;
+  clock_gettime(CLOCK_MONOTONIC, &abs_ts);
+  uint64_t total_ns = (uint64_t)abs_ts.tv_nsec + wait_ns;
+  abs_ts.tv_sec += (time_t)(total_ns / 1000000000ULL);
+  abs_ts.tv_nsec = (long)(total_ns % 1000000000ULL);
+  pthread_cond_timedwait(&g_wd_cv, &g_wd_mu, &abs_ts);
+#endif
+}
+
+static void lean_turbo_wd_update_hard(uint64_t deadline, uint64_t now) {
+  uint64_t grace = g_wd_grace_ns;
+  uint64_t base_hard = (deadline > UINT64_MAX - grace) ? UINT64_MAX : (deadline + grace);
+  if (deadline != g_wd_seen_deadline || g_wd_hard_ns < base_hard) {
+    g_wd_seen_deadline = deadline;
+    g_wd_hard_ns = base_hard;
+  }
+  uint64_t kgrace = g_wd_kernel_grace_ns;
+  if (kgrace > 0 && now >= deadline) {
+    uint64_t kcap = (deadline > UINT64_MAX - kgrace) ? UINT64_MAX : (deadline + kgrace);
+    if (now < kcap && lean_turbo_kernel_busy()) {
+      uint64_t ext = (now > UINT64_MAX - grace) ? UINT64_MAX : (now + grace);
+      if (ext > kcap) ext = kcap;
+      if (ext > g_wd_hard_ns) g_wd_hard_ns = ext;
+    }
+  }
+}
+
+static void *lean_turbo_watchdog_thread(void *arg) {
+  (void)arg;
+  pthread_mutex_lock(&g_wd_mu);
+  for (;;) {
+    while (!g_wd_armed) {
+      pthread_cond_wait(&g_wd_cv, &g_wd_mu);
+    }
+    uint64_t deadline = atomic_load_explicit(&g_turbo_deadline_ns, memory_order_acquire);
+    if (deadline == 0) {
+      /* Deadline temporarily paused while still armed: poll gently until restored or disarmed. */
+      lean_turbo_wd_wait_ns(25000000ULL);
+      continue;
+    }
+    uint64_t now = lean_turbo_now_ns();
+    lean_turbo_wd_update_hard(deadline, now);
+    if (now < deadline) {
+      lean_turbo_wd_wait_ns(deadline - now);
+      continue;
+    }
+    if (now < g_wd_hard_ns) {
+      uint64_t rem = g_wd_hard_ns - now;
+      /* Poll every 20 ms past soft deadline so unwinding kernel calls keep extending grace (B412). */
+      lean_turbo_wd_wait_ns(rem < 20000000ULL ? rem : 20000000ULL);
+      continue;
+    }
+    /* Never kill while shared work (`outsideTheRequest` / `buildSearchIndexes` / `realizeConst`)
+       holds interruptions; re-read `g_turbo_deadline_ns` after the hold drops. */
+    if (atomic_load_explicit(&g_turbo_hold, memory_order_acquire) > 0) {
+      lean_turbo_wd_wait_ns(25000000ULL);
+      continue;
+    }
+    /* Brief settle before `_exit(124)` closes the ~50ns window in `outsideTheRequest`
+       between `holdInterruptions false` and `setDeadline later`. */
+    lean_turbo_wd_wait_ns(5000000ULL);
+    if (!g_wd_armed || atomic_load_explicit(&g_turbo_hold, memory_order_acquire) > 0)
+      continue;
+    deadline = atomic_load_explicit(&g_turbo_deadline_ns, memory_order_acquire);
+    if (deadline == 0) continue;
+    now = lean_turbo_now_ns();
+    lean_turbo_wd_update_hard(deadline, now);
+    if (now < g_wd_hard_ns) continue;
+
+    /* Hold `g_wd_mu` through exit so a finishing step blocked in `disarm` cannot race on stdout. */
+    uint64_t late_ms = now > deadline ? (now - deadline) / 1000000ULL : 0;
+    char why[256];
+    int why_n = snprintf(
+      why, sizeof(why),
+      "tactic exceeded its %llu ms deadline and did not stop within %llu ms; "
+      "the server exits with status 124, and its proof states with it",
+      (unsigned long long)g_wd_soft_ms, (unsigned long long)late_ms);
+    if (why_n < 0 || (size_t)why_n >= sizeof(why)) why_n = (int)strlen(why);
+
+    char esc_id[2048];
+    lean_turbo_wd_json_escape(esc_id, sizeof(esc_id), g_wd_req_id);
+
+    /* Answer on protocol stdout FIRST, ignoring EPIPE, then log to stderr (B381, B562). */
+    char json_line[3072];
+    int json_n = snprintf(
+      json_line, sizeof(json_line),
+      "{\"id\":\"%s\",\"ok\":false,\"error\":\"%s\",\"exit\":124}\n",
+      esc_id, why);
+    if (json_n > 0) {
+      size_t jlen = (size_t)json_n < sizeof(json_line) ? (size_t)json_n : sizeof(json_line) - 1;
+      lean_turbo_wd_write_all(g_wd_out_fd, json_line, jlen);
+    }
+
+    char err_line[1536];
+    int err_n = snprintf(err_line, sizeof(err_line), "[leaner] request %s: %s\n", g_wd_req_id, why);
+    if (err_n > 0) {
+      size_t elen = (size_t)err_n < sizeof(err_line) ? (size_t)err_n : sizeof(err_line) - 1;
+      lean_turbo_wd_write_all(g_wd_err_fd, err_line, elen);
+    }
+
+    /* Remove the server's own scratch directory before `_exit(124)` (B577). */
+    if (g_wd_own_dir[0] != 0) lean_turbo_remove_tree(g_wd_own_dir, 0);
+    lean_turbo_remove_own_dir();
+    _exit(124);
+  }
+  return NULL;
+}
+
+static uint64_t lean_turbo_ms_to_ns(uint64_t ms) {
+  return (ms > UINT64_MAX / 1000000ULL) ? (UINT64_MAX / 2) : (ms * 1000000ULL);
+}
+
+LEAN_EXPORT lean_obj_res lean_turbo_tactic_watchdog_start(
+    uint64_t grace_ms, uint64_t kernel_grace_ms, b_lean_obj_arg own_dir, lean_obj_arg w) {
+  (void)w;
+  const char *dir = lean_string_cstr(own_dir);
+  size_t dir_len = strlen(dir);
+  pthread_mutex_lock(&g_wd_mu);
+  g_wd_grace_ns = lean_turbo_ms_to_ns(grace_ms);
+  g_wd_kernel_grace_ns = lean_turbo_ms_to_ns(kernel_grace_ms);
+  if (dir_len > 0 && dir_len < sizeof(g_wd_own_dir)) {
+    memcpy(g_wd_own_dir, dir, dir_len + 1);
+  } else {
+    g_wd_own_dir[0] = 0;
+  }
+  if (!g_wd_started) {
+    /* Capture protocol stdout/stderr once at start so candidate stream changes cannot affect lastWords (B562). */
+    int dup_out = dup(STDOUT_FILENO);
+    if (dup_out >= 0) {
+      fcntl(dup_out, F_SETFD, FD_CLOEXEC);
+      g_wd_out_fd = dup_out;
+    }
+    int dup_err = dup(STDERR_FILENO);
+    if (dup_err >= 0) {
+      fcntl(dup_err, F_SETFD, FD_CLOEXEC);
+      g_wd_err_fd = dup_err;
+    }
+  }
+  if (!g_wd_cv_inited) {
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+#if !defined(__APPLE__)
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+#endif
+    pthread_cond_init(&g_wd_cv, &attr);
+    pthread_condattr_destroy(&attr);
+    g_wd_cv_inited = 1;
+  }
+  if (!g_wd_started) {
+    pthread_t th;
+    sigset_t all, before;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &before);
+    int rc = pthread_create(&th, NULL, lean_turbo_watchdog_thread, NULL);
+    pthread_sigmask(SIG_SETMASK, &before, NULL);
+    if (rc != 0) {
+      pthread_mutex_unlock(&g_wd_mu);
+      return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(strerror(rc))));
+    }
+    pthread_detach(th);
+    g_wd_started = 1;
+  }
+  atomic_store_explicit(&g_turbo_armed, 1, memory_order_release);
+  pthread_mutex_unlock(&g_wd_mu);
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res lean_turbo_tactic_watchdog_arm(uint64_t soft_ms, b_lean_obj_arg req_id, lean_obj_arg w) {
+  (void)w;
+  if (soft_ms == 0) {
+    atomic_store_explicit(&g_turbo_deadline_ns, 0, memory_order_release);
+    atomic_store_explicit(&g_turbo_deadline_hit, 0, memory_order_relaxed);
+    g_turbo_ticks = 0;
+    pthread_mutex_lock(&g_wd_mu);
+    g_wd_armed = 0;
+    g_wd_soft_ms = 0;
+    g_wd_hard_ns = 0;
+    g_wd_seen_deadline = 0;
+    g_wd_req_id[0] = 0;
+    if (g_wd_cv_inited) pthread_cond_signal(&g_wd_cv);
+    pthread_mutex_unlock(&g_wd_mu);
+    return lean_io_result_mk_ok(lean_box(0));
+  }
+  const char *id = lean_string_cstr(req_id);
+  size_t id_len = strlen(id);
+  if (id_len >= sizeof(g_wd_req_id)) id_len = sizeof(g_wd_req_id) - 1;
+  uint64_t now = lean_turbo_now_ns();
+  uint64_t delta = (soft_ms > UINT64_MAX / 1000000ULL) ? (UINT64_MAX - now) : (soft_ms * 1000000ULL);
+  uint64_t deadline = (now > UINT64_MAX - delta) ? UINT64_MAX : (now + delta);
+  atomic_store_explicit(&g_turbo_armed, 1, memory_order_release);
+  atomic_store_explicit(&g_turbo_deadline_hit, 0, memory_order_relaxed);
+  g_turbo_ticks = 0;
+  atomic_store_explicit(&g_turbo_deadline_ns, deadline, memory_order_release);
+  pthread_mutex_lock(&g_wd_mu);
+  g_wd_soft_ms = soft_ms;
+  g_wd_hard_ns = 0;
+  g_wd_seen_deadline = 0;
+  memcpy(g_wd_req_id, id, id_len);
+  g_wd_req_id[id_len] = 0;
+  g_wd_armed = 1;
+  if (g_wd_cv_inited) pthread_cond_signal(&g_wd_cv);
+  pthread_mutex_unlock(&g_wd_mu);
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res lean_turbo_tactic_watchdog_disarm(lean_obj_arg w) {
+  (void)w;
+  atomic_store_explicit(&g_turbo_deadline_ns, 0, memory_order_release);
+  atomic_store_explicit(&g_turbo_deadline_hit, 0, memory_order_relaxed);
+  g_turbo_ticks = 0;
+  pthread_mutex_lock(&g_wd_mu);
+  g_wd_armed = 0;
+  g_wd_soft_ms = 0;
+  g_wd_hard_ns = 0;
+  g_wd_seen_deadline = 0;
+  g_wd_req_id[0] = 0;
+  if (g_wd_cv_inited) pthread_cond_signal(&g_wd_cv);
+  pthread_mutex_unlock(&g_wd_mu);
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* ============================================================================
+   Socketpair, SCM_RIGHTS fd passing, framed raw-fd I/O, and poll(2) helpers.
+   ============================================================================ */
+
+static void lean_turbo_configure_socket(int fd, uint32_t buf_bytes) {
+  fcntl(fd, F_SETFD, FD_CLOEXEC);
+#ifdef SO_NOSIGPIPE
+  int one = 1;
+  setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+  if (buf_bytes > 0) {
+    int sz = buf_bytes > (uint32_t)INT_MAX ? INT_MAX : (int)buf_bytes;
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz));
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz));
+  }
+}
+
+LEAN_EXPORT lean_obj_res lean_turbo_socketpair(uint32_t buf_bytes, lean_obj_arg w) {
+  (void)w;
+  int sv[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0)
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(strerror(errno))));
+  lean_turbo_configure_socket(sv[0], buf_bytes);
+  lean_turbo_configure_socket(sv[1], buf_bytes);
+  lean_object * pair = lean_alloc_ctor(0, 2, 0);
+  lean_ctor_set(pair, 0, lean_box_uint32((uint32_t)sv[0]));
+  lean_ctor_set(pair, 1, lean_box_uint32((uint32_t)sv[1]));
+  return lean_io_result_mk_ok(pair);
+}
+
+LEAN_EXPORT lean_obj_res lean_turbo_fd_send_fd(uint32_t sock, uint32_t fd, lean_obj_arg w) {
+  (void)w;
+  char dummy = 'F';
+  struct iovec iov;
+  iov.iov_base = &dummy;
+  iov.iov_len = 1;
+  union {
+    char buf[CMSG_SPACE(sizeof(int))];
+    struct cmsghdr align;
+  } ctrl;
+  memset(&ctrl, 0, sizeof(ctrl));
+  struct msghdr msg;
+  memset(&msg, 0, sizeof(msg));
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  msg.msg_control = ctrl.buf;
+  msg.msg_controllen = sizeof(ctrl.buf);
+  struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+  cmsg->cmsg_level = SOL_SOCKET;
+  cmsg->cmsg_type = SCM_RIGHTS;
+  cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+  int send_fd = (int)fd;
+  memcpy(CMSG_DATA(cmsg), &send_fd, sizeof(int));
+  int flags = 0;
+#ifdef MSG_NOSIGNAL
+  flags |= MSG_NOSIGNAL;
+#endif
+  ssize_t n;
+  do {
+    n = sendmsg((int)sock, &msg, flags);
+  } while (n < 0 && errno == EINTR);
+  if (n < 0)
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(strerror(errno))));
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res lean_turbo_fd_recv_fd(uint32_t sock, lean_obj_arg w) {
+  (void)w;
+  char dummy = 0;
+  struct iovec iov;
+  iov.iov_base = &dummy;
+  iov.iov_len = 1;
+  union {
+    char buf[CMSG_SPACE(sizeof(int))];
+    struct cmsghdr align;
+  } ctrl;
+  memset(&ctrl, 0, sizeof(ctrl));
+  struct msghdr msg;
+  memset(&msg, 0, sizeof(msg));
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  msg.msg_control = ctrl.buf;
+  msg.msg_controllen = sizeof(ctrl.buf);
+  int flags = 0;
+#ifdef MSG_CMSG_CLOEXEC
+  flags |= MSG_CMSG_CLOEXEC;
+#endif
+  ssize_t n;
+  do {
+    n = recvmsg((int)sock, &msg, flags);
+  } while (n < 0 && errno == EINTR);
+  if (n < 0)
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(strerror(errno))));
+  if (n == 0)
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("EOF receiving file descriptor")));
+  int recv_fd = -1;
+  for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+    if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS &&
+        cmsg->cmsg_len >= CMSG_LEN(sizeof(int))) {
+      memcpy(&recv_fd, CMSG_DATA(cmsg), sizeof(int));
+      break;
+    }
+  }
+  if (recv_fd < 0)
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("missing SCM_RIGHTS file descriptor")));
+  lean_turbo_configure_socket(recv_fd, 0);
+  return lean_io_result_mk_ok(lean_box_uint32((uint32_t)recv_fd));
+}
+
+LEAN_EXPORT lean_obj_res lean_turbo_fd_close(uint32_t fd, lean_obj_arg w) {
+  (void)w;
+  if (close((int)fd) != 0 && errno != EBADF)
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(strerror(errno))));
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res lean_turbo_fd_shutdown_write(uint32_t fd, lean_obj_arg w) {
+  (void)w;
+  if (shutdown((int)fd, SHUT_WR) != 0 && errno != ENOTCONN)
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(strerror(errno))));
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+static int lean_turbo_write_all(int fd, const uint8_t *buf, size_t len) {
+  size_t off = 0;
+  while (off < len) {
+    ssize_t n;
+#ifdef MSG_NOSIGNAL
+    n = send(fd, buf + off, len - off, MSG_NOSIGNAL);
+    if (n < 0 && errno == ENOTSOCK)
+      n = write(fd, buf + off, len - off);
+#else
+    n = write(fd, buf + off, len - off);
+#endif
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return -1;
+    }
+    if (n == 0) { errno = EPIPE; return -1; }
+    off += (size_t)n;
+  }
+  return 0;
+}
+
+/* Returns 1 on full read, 0 on clean EOF at byte 0, -1 on error (errno set; EPIPE on truncated read). */
+static int lean_turbo_read_exact(int fd, uint8_t *buf, size_t len) {
+  size_t off = 0;
+  while (off < len) {
+    ssize_t n = read(fd, buf + off, len - off);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return -1;
+    }
+    if (n == 0) {
+      if (off == 0) return 0;
+      errno = EPIPE;
+      return -1;
+    }
+    off += (size_t)n;
+  }
+  return 1;
+}
+
+LEAN_EXPORT lean_obj_res lean_turbo_fd_write_u32(uint32_t fd, uint32_t v, lean_obj_arg w) {
+  (void)w;
+  uint8_t buf[4];
+  buf[0] = (uint8_t)(v & 0xFFu);
+  buf[1] = (uint8_t)((v >> 8) & 0xFFu);
+  buf[2] = (uint8_t)((v >> 16) & 0xFFu);
+  buf[3] = (uint8_t)((v >> 24) & 0xFFu);
+  if (lean_turbo_write_all((int)fd, buf, 4) != 0)
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(strerror(errno))));
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res lean_turbo_fd_read_u32(uint32_t fd, lean_obj_arg w) {
+  (void)w;
+  uint8_t buf[4];
+  int rc = lean_turbo_read_exact((int)fd, buf, 4);
+  if (rc < 0)
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(strerror(errno))));
+  if (rc == 0)
+    return lean_io_result_mk_ok(lean_box(0)); /* Option.none */
+  uint32_t v = (uint32_t)buf[0]
+             | ((uint32_t)buf[1] << 8)
+             | ((uint32_t)buf[2] << 16)
+             | ((uint32_t)buf[3] << 24);
+  lean_object * some = lean_alloc_ctor(1, 1, 0);
+  lean_ctor_set(some, 0, lean_box_uint32(v));
+  return lean_io_result_mk_ok(some);
+}
+
+LEAN_EXPORT lean_obj_res lean_turbo_fd_write_frame(uint32_t fd, uint8_t tag, b_lean_obj_arg data, lean_obj_arg w) {
+  (void)w;
+  size_t len = lean_sarray_size(data);
+  if (len > 0xFFFFFFFFu)
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("frame payload exceeds 4 GiB")));
+  uint8_t hdr[5];
+  uint32_t ulen = (uint32_t)len;
+  hdr[0] = (uint8_t)(ulen & 0xFFu);
+  hdr[1] = (uint8_t)((ulen >> 8) & 0xFFu);
+  hdr[2] = (uint8_t)((ulen >> 16) & 0xFFu);
+  hdr[3] = (uint8_t)((ulen >> 24) & 0xFFu);
+  hdr[4] = tag;
+
+  struct iovec iov[2];
+  iov[0].iov_base = hdr;
+  iov[0].iov_len = 5;
+  iov[1].iov_base = (void *)lean_sarray_cptr(data);
+  iov[1].iov_len = len;
+  int iovcnt = len > 0 ? 2 : 1;
+  int idx = 0;
+
+  while (idx < iovcnt) {
+    ssize_t n;
+#ifdef MSG_NOSIGNAL
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov[idx];
+    msg.msg_iovlen = (size_t)(iovcnt - idx);
+    n = sendmsg((int)fd, &msg, MSG_NOSIGNAL);
+    if (n < 0 && errno == ENOTSOCK)
+      n = writev((int)fd, &iov[idx], iovcnt - idx);
+#else
+    n = writev((int)fd, &iov[idx], iovcnt - idx);
+#endif
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(strerror(errno))));
+    }
+    if (n == 0)
+      return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(strerror(EPIPE))));
+    size_t written = (size_t)n;
+    while (idx < iovcnt && written >= iov[idx].iov_len) {
+      written -= iov[idx].iov_len;
+      idx++;
+    }
+    if (idx < iovcnt && written > 0) {
+      iov[idx].iov_base = (uint8_t *)iov[idx].iov_base + written;
+      iov[idx].iov_len -= written;
+    }
+  }
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res lean_turbo_fd_read_frame(uint32_t fd, lean_obj_arg w) {
+  (void)w;
+  uint8_t hdr[5];
+  int rc = lean_turbo_read_exact((int)fd, hdr, 5);
+  if (rc < 0)
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(strerror(errno))));
+  if (rc == 0)
+    return lean_io_result_mk_ok(lean_box(0)); /* Option.none */
+  uint32_t len = (uint32_t)hdr[0]
+               | ((uint32_t)hdr[1] << 8)
+               | ((uint32_t)hdr[2] << 16)
+               | ((uint32_t)hdr[3] << 24);
+  uint8_t tag = hdr[4];
+  if (len > (1u << 30))
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("frame payload exceeds 1 GiB limit")));
+  lean_object * ba = lean_alloc_sarray(1, len, len);
+  if (len > 0) {
+    int brc = lean_turbo_read_exact((int)fd, lean_sarray_cptr(ba), len);
+    if (brc <= 0) {
+      int why = brc == 0 ? EPIPE : errno;
+      lean_dec_ref(ba);
+      return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(strerror(why))));
+    }
+  }
+  lean_object * pair = lean_alloc_ctor(0, 2, 0);
+  lean_ctor_set(pair, 0, lean_box((size_t)tag));
+  lean_ctor_set(pair, 1, ba);
+  lean_object * some = lean_alloc_ctor(1, 1, 0);
+  lean_ctor_set(some, 0, pair);
+  return lean_io_result_mk_ok(some);
+}
+
+static int lean_turbo_file_has_buffered_input(FILE * fp) {
+#if defined(__APPLE__) || defined(__FreeBSD__)
+  return fp->_r > 0;
+#elif defined(__GLIBC__)
+  return fp->_IO_read_ptr < fp->_IO_read_end;
+#else
+  (void)fp;
+  return 0;
+#endif
+}
+
+LEAN_EXPORT lean_obj_res lean_turbo_handle_fd(b_lean_obj_arg h, lean_obj_arg w) {
+  (void)w;
+  FILE * fp = (FILE *)lean_get_external_data(h);
+  int fd = fp ? fileno(fp) : -1;
+  if (fd < 0)
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("invalid file handle")));
+#if !defined(__APPLE__) && !defined(__FreeBSD__) && !defined(__GLIBC__)
+  setvbuf(fp, NULL, _IONBF, 0);
+#endif
+  return lean_io_result_mk_ok(lean_box_uint32((uint32_t)fd));
+}
+
+static int lean_turbo_poll_retry(struct pollfd *pfds, nfds_t nfds, uint32_t timeout_ms) {
+  int infinite = (timeout_ms == 0xFFFFFFFFu);
+  uint64_t end_ns = 0;
+  int rem_ms = infinite ? -1 : (timeout_ms > (uint32_t)INT_MAX ? INT_MAX : (int)timeout_ms);
+  if (!infinite && timeout_ms > 0) {
+    uint64_t now = lean_turbo_now_ns();
+    uint64_t delta = (uint64_t)timeout_ms * 1000000ULL;
+    end_ns = (now > UINT64_MAX - delta) ? UINT64_MAX : (now + delta);
+  }
+  for (;;) {
+    int rc = poll(pfds, nfds, rem_ms);
+    if (rc >= 0 || errno != EINTR) return rc;
+    if (!infinite) {
+      if (timeout_ms == 0) return 0;
+      uint64_t now = lean_turbo_now_ns();
+      if (now >= end_ns) return 0;
+      uint64_t rem = (end_ns - now + 999999ULL) / 1000000ULL;
+      rem_ms = rem > (uint64_t)INT_MAX ? INT_MAX : (int)rem;
+    }
+  }
+}
+
+/* Returns 0 = timeout, 1 = POLLIN readable, 2 = POLLHUP|POLLERR|POLLNVAL without POLLIN. */
+LEAN_EXPORT lean_obj_res lean_turbo_poll_fd(uint32_t fd, uint32_t timeout_ms, lean_obj_arg w) {
+  (void)w;
+  struct pollfd pfd;
+  pfd.fd = (int)fd;
+  pfd.events = POLLIN;
+  pfd.revents = 0;
+  int rc = lean_turbo_poll_retry(&pfd, 1, timeout_ms);
+  if (rc < 0)
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(strerror(errno))));
+  if (rc == 0) return lean_io_result_mk_ok(lean_box(0));
+  uint8_t status = (pfd.revents & POLLIN) ? 1 : 2;
+  return lean_io_result_mk_ok(lean_box(status));
+}
+
+/* Like `lean_turbo_poll_fd`, for an `IO.FS.Handle` (`FILE *`): returns 1 immediately if stdio's
+   read buffer already holds unread bytes from an earlier `getLine` read-ahead (B410). */
+LEAN_EXPORT lean_obj_res lean_turbo_poll_handle(b_lean_obj_arg h, uint32_t timeout_ms, lean_obj_arg w) {
+  (void)w;
+  FILE * fp = (FILE *)lean_get_external_data(h);
+  if (!fp)
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("invalid file handle")));
+  flockfile(fp);
+  int buffered = lean_turbo_file_has_buffered_input(fp);
+  int fd = fileno(fp);
+  funlockfile(fp);
+  if (buffered) return lean_io_result_mk_ok(lean_box(1));
+  if (fd < 0)
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("invalid file handle")));
+  struct pollfd pfd;
+  pfd.fd = fd;
+  pfd.events = POLLIN;
+  pfd.revents = 0;
+  int rc = lean_turbo_poll_retry(&pfd, 1, timeout_ms);
+  if (rc < 0)
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(strerror(errno))));
+  if (rc == 0) return lean_io_result_mk_ok(lean_box(0));
+  uint8_t status = (pfd.revents & POLLIN) ? 1 : 2;
+  return lean_io_result_mk_ok(lean_box(status));
+}
+
+/* Polls all fds in `fds` for readability/EOF/error; returns 0-based indices of ready entries. */
+LEAN_EXPORT lean_obj_res lean_turbo_poll_fds(b_lean_obj_arg fds, uint32_t timeout_ms, lean_obj_arg w) {
+  (void)w;
+  size_t n = lean_array_size(fds);
+  if (n == 0) return lean_io_result_mk_ok(lean_alloc_array(0, 0));
+  struct pollfd stack_pfds[64];
+  struct pollfd *pfds = n <= 64 ? stack_pfds : (struct pollfd *)malloc(n * sizeof(struct pollfd));
+  if (!pfds)
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("out of memory in poll_fds")));
+  for (size_t i = 0; i < n; i++) {
+    pfds[i].fd = (int)lean_unbox_uint32(lean_array_get_core(fds, i));
+    pfds[i].events = POLLIN;
+    pfds[i].revents = 0;
+  }
+  int rc = lean_turbo_poll_retry(pfds, (nfds_t)n, timeout_ms);
+  if (rc < 0) {
+    int why = errno;
+    if (pfds != stack_pfds) free(pfds);
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(strerror(why))));
+  }
+  size_t ready = 0;
+  if (rc > 0) {
+    for (size_t i = 0; i < n; i++)
+      if (pfds[i].revents != 0) ready++;
+  }
+  lean_object * out = lean_alloc_array(ready, ready);
+  if (ready > 0) {
+    size_t j = 0;
+    for (size_t i = 0; i < n; i++) {
+      if (pfds[i].revents != 0)
+        lean_array_set_core(out, j++, lean_box_uint32((uint32_t)i));
+    }
+  }
+  if (pfds != stack_pfds) free(pfds);
+  return lean_io_result_mk_ok(out);
+}
+
+/* mkfifo(3), replacing any existing entry at `path`. */
 LEAN_EXPORT lean_obj_res lean_turbo_mkfifo(b_lean_obj_arg path, lean_obj_arg w) {
   (void)w;
   const char * p = lean_string_cstr(path);
-  /* Not an error if it was not there; anything else is reported below. */
   if (unlink(p) != 0 && errno != ENOENT) {
     return lean_io_result_mk_error(
       lean_mk_io_user_error(lean_mk_string(strerror(errno))));
@@ -1809,13 +2539,9 @@ LEAN_EXPORT lean_obj_res lean_turbo_pin_cpu(uint32_t cpu, lean_obj_arg w) {
   if (!g_turbo_pinned && sched_getaffinity(0, sizeof(g_turbo_unpinned), &g_turbo_unpinned) == 0) g_turbo_pinned = true;
   CPU_ZERO(&set);
   CPU_SET((int)cpu, &set);
-  /* Fails (EINVAL) for a CPU outside this process's cgroup cpuset: say so
-     rather than leave the worker floating unnoticed. A `taskset` affinity mask
-     does not stop it; `cpusBySpeed` keeps the order inside that mask. */
   if (sched_setaffinity(0, sizeof(set), &set) != 0)
     return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(strerror(errno))));
 #else
-  /* CPU affinity is an optimization, not a correctness requirement. */
   (void)cpu;
 #endif
   return lean_io_result_mk_ok(lean_box(0));

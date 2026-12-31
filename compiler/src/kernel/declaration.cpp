@@ -3,6 +3,7 @@ Copyright (c) 2014 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 
 Author: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 */
 #include "kernel/declaration.h"
 #include "kernel/environment.h"
@@ -17,16 +18,19 @@ reducibility_hints reducibility_hints::mk_regular(unsigned h) {
     return reducibility_hints(lean_mk_reducibility_hints_regular(h));
 }
 
-unsigned reducibility_hints::get_height() const {
-    return lean_reducibility_hints_get_height(to_obj_arg());
+unsigned reducibility_hints_get_height_core(object * o) {
+    lean_inc(o);
+    return lean_reducibility_hints_get_height(o);
 }
 
 int compare(reducibility_hints const & h1, reducibility_hints const & h2) {
     if (h1.kind() == h2.kind()) {
         if (h1.kind() == reducibility_hints_kind::Regular) {
-            if (h1.get_height() == h2.get_height())
+            unsigned d1 = h1.get_height();
+            unsigned d2 = h2.get_height();
+            if (d1 == d2)
                 return 0; /* unfold both */
-            else if (h1.get_height() > h2.get_height())
+            else if (d1 > d2)
                 return -1; /* unfold f1 */
             else
                 return 1;  /* unfold f2 */

@@ -33,11 +33,19 @@ Modified by Uncharted Intelligence for Leaner (see NOTICE).
 #include <sys/syscall.h>
 #endif
 
-#if defined(__linux__) && defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 29))
+#if (defined(__linux__) && defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 29)))
 #include <spawn.h>
 #include <cstring>
 #include <vector>
 #define LEAN_SPAWN_IN_SHARED_MEMORY
+#elif defined(__APPLE__) && defined(__MACH__)
+#include <Availability.h>
+#if defined(__MAC_OS_X_VERSION_MIN_REQUIRED) && __MAC_OS_X_VERSION_MIN_REQUIRED >= 101500
+#include <spawn.h>
+#include <cstring>
+#include <vector>
+#define LEAN_SPAWN_IN_SHARED_MEMORY
+#endif
 #endif
 
 #include "runtime/object.h"
@@ -474,7 +482,11 @@ static bool spawn_in_shared_memory(char * const * argv, optional<pipe> const & s
   stdio stdout_mode, stdio stderr_mode, option_ref<string_ref> const & cwd,
   array_ref<pair_ref<string_ref, option_ref<string_ref>>> const & env, bool inherit_env,
   bool do_setsid, int & pid) {
-    if (!inherit_env || g_spawn_by_fork.load()) return false;
+    if (g_spawn_by_fork.load(std::memory_order_relaxed)) return false;
+    if (!inherit_env) return false;
+#if !defined(POSIX_SPAWN_SETSID) || defined(__APPLE__)
+    if (do_setsid) return false;
+#endif
     // `dup2` of a descriptor onto itself keeps its close-on-exec flag after `fork`.
     for (auto const * p : {&stdin_pipe, &stdout_pipe, &stderr_pipe})
         if (*p && ((*p)->m_read_fd <= STDERR_FILENO || (*p)->m_write_fd <= STDERR_FILENO)) return false;
@@ -517,8 +529,23 @@ static bool spawn_in_shared_memory(char * const * argv, optional<pipe> const & s
     redirect(stdin_pipe, stdin_mode, STDIN_FILENO, true);
     redirect(stdout_pipe, stdout_mode, STDOUT_FILENO, false);
     redirect(stderr_pipe, stderr_mode, STDERR_FILENO, false);
-    if (cwd) ready = ready && posix_spawn_file_actions_addchdir_np(&actions, cwd.get()->data()) == 0;
+    if (cwd) {
+#if defined(__APPLE__) && defined(__MAC_26_0) && __MAC_OS_X_VERSION_MIN_REQUIRED >= 260000
+        ready = ready && posix_spawn_file_actions_addchdir(&actions, cwd.get()->data()) == 0;
+#else
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
+        ready = ready && posix_spawn_file_actions_addchdir_np(&actions, cwd.get()->data()) == 0;
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+#endif
+    }
+#if defined(POSIX_SPAWN_SETSID) && !defined(__APPLE__)
     if (do_setsid) ready = ready && posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID) == 0;
+#endif
     pid_t child = 0;
     bool spawned = ready && posix_spawnp(&child, argv[0], &actions, &attr, argv, envp.data()) == 0;
     posix_spawnattr_destroy(&attr);

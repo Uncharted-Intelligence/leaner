@@ -41,15 +41,20 @@ private def isNonRecursive (preDef : PreDefinition) : Bool :=
     | _ => false
 
 private def partitionPreDefs (preDefs : Array PreDefinition) : Array (Array PreDefinition) :=
-  let getPreDef    := fun declName => (preDefs.find? fun preDef => preDef.declName == declName).get!
-  let vertices     := preDefs.toList.map (·.declName)
-  let successorsOf := fun declName => (getPreDef declName).value.foldConsts [] fun declName successors =>
-    if preDefs.any fun preDef => preDef.declName == declName then
-      declName :: successors
-    else
-      successors
-  let sccs := SCC.scc vertices successorsOf
-  sccs.toArray.map fun scc => scc.toArray.map getPreDef
+  if preDefs.isEmpty then
+    #[]
+  else if preDefs.size == 1 then
+    #[preDefs]
+  else
+    let getPreDef    := fun declName => (preDefs.find? fun preDef => preDef.declName == declName).get!
+    let vertices     := preDefs.toList.map (·.declName)
+    let successorsOf := fun declName => (getPreDef declName).value.foldConsts [] fun declName successors =>
+      if preDefs.any fun preDef => preDef.declName == declName then
+        declName :: successors
+      else
+        successors
+    let sccs := SCC.scc vertices successorsOf
+    sccs.toArray.map fun scc => scc.toArray.map getPreDef
 
 private def collectMVarsAtPreDef (preDef : PreDefinition) : StateRefT CollectMVars.State MetaM Unit := do
   collectMVars preDef.value
@@ -292,6 +297,16 @@ def addPreDefinitions (docCtx : LocalContext × LocalInstances) (preDefs : Array
       for preDef in preDefs do
         trace[Elab.definition.body] "{preDef.declName} : {preDef.type} :=\n{preDef.value}"
       let preDefs ← preDefs.mapM ensureNoUnassignedMVarsAtPreDef
+      if preDefs.size == 1 && isNonRecursive preDefs[0]! then
+        trace[Elab.definition.scc] "{preDefs.map (·.declName)}"
+        let preDef ← eraseRecAppSyntax preDefs[0]!
+        ensureEqnReservedNamesAvailable preDef.declName
+        if preDef.modifiers.isNoncomputable then
+          addNonRec docCtx preDef (cleanupValue := true)
+        else
+          addAndCompileNonRec docCtx preDef (cleanupValue := true)
+        preDef.termination.ensureNone "not recursive"
+        return
       let preDefs ← betaReduceLetRecApps preDefs
       let cliques := partitionPreDefs preDefs
       for preDefs in cliques do

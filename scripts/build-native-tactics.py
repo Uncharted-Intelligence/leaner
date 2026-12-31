@@ -19,14 +19,32 @@ import sys
 import time
 
 ROOTS = ['Mathlib.Tactic.Linarith.Frontend', 'Mathlib.Tactic.Ring.Basic', 'Aesop']
+CORE_PLUS_ROOTS = ROOTS + [
+    'Mathlib.Tactic.Positivity.Basic', 'Mathlib.Tactic.Positivity.Finset', 'Mathlib.Tactic.FieldSimp',
+    'Mathlib.Tactic.Ring.RingNF', 'Mathlib.Tactic.IntervalCases', 'Mathlib.Tactic.NormNum.Pow',
+    'Mathlib.Tactic.NormNum.DivMod', 'Mathlib.Tactic.NormNum.GCD', 'Mathlib.Tactic.NormNum.Prime',
+    'Mathlib.Tactic.Bound',
+]
 PRESETS = {
     'core': ROOTS,
     # The core roots and the tactics LLM-written proofs also lean on, which the core closure leaves to the
     # interpreter: positivity, field_simp, ring_nf, interval_cases, bound and more of norm_num's extensions.
-    'core-plus': ROOTS + ['Mathlib.Tactic.Positivity.Basic', 'Mathlib.Tactic.Positivity.Finset', 'Mathlib.Tactic.FieldSimp',
-                          'Mathlib.Tactic.Ring.RingNF', 'Mathlib.Tactic.IntervalCases', 'Mathlib.Tactic.NormNum.Pow',
-                          'Mathlib.Tactic.NormNum.DivMod', 'Mathlib.Tactic.NormNum.GCD', 'Mathlib.Tactic.NormNum.Prime',
-                          'Mathlib.Tactic.Bound'],
+    'core-plus': CORE_PLUS_ROOTS,
+    # Hot Mathlib decision procedures beyond core-plus: fun_prop, continuity, measurability, gcongr,
+    # abel, group, noncomm_ring, zify/qify/rify, push/push_neg, linear_combination, finiteness, and
+    # extended norm_num plugins.
+    'tactics': CORE_PLUS_ROOTS + [
+        'Mathlib.Tactic.FunProp', 'Mathlib.Tactic.Continuity', 'Mathlib.Tactic.Measurability',
+        'Mathlib.Tactic.GCongr', 'Mathlib.Tactic.Abel', 'Mathlib.Tactic.Group',
+        'Mathlib.Tactic.NoncommRing', 'Mathlib.Tactic.Zify', 'Mathlib.Tactic.Qify',
+        'Mathlib.Tactic.Rify', 'Mathlib.Tactic.Push', 'Mathlib.Tactic.LinearCombination',
+        'Mathlib.Tactic.Finiteness', 'Mathlib.Tactic.NormNum.BigOperators',
+        'Mathlib.Tactic.NormNum.Inv', 'Mathlib.Tactic.NormNum.OfScientific',
+        'Mathlib.Tactic.NormNum.ModEq', 'Mathlib.Tactic.NormNum.NatFactorial',
+        'Mathlib.Tactic.NormNum.Abs', 'Mathlib.Tactic.NormNum.Parity',
+        'Mathlib.Tactic.NormNum.IsCoprime', 'Mathlib.Tactic.NormNum.NatSqrt',
+        'Mathlib.Tactic.NormNum.RealSqrt',
+    ],
     # The aggregate imports every Mathlib tactic and its registered simprocs;
     # dependency traversal below includes their generated native code as well.
     'mathlib': ['Mathlib.Tactic', 'Aesop'],
@@ -37,7 +55,8 @@ PRESETS = {
 # replacements return the object built last from the same parts, if the thread still has it.
 SHARED_TERMS = ['-D' + old + '=lean_turbo_shared_' + new for old, new in dict(
     l_Lean_Expr_app___override='app', l_Lean_Expr_const___override='const', l_Lean_mkConst='const',
-    l_Lean_mkAppB='app2', l_Lean_mkApp3='app3', l_Lean_mkApp4='app4', l_Lean_mkAppN='app_n',
+    l_Lean_mkAppB='app2', l_Lean_mkApp3='app3', l_Lean_mkApp4='app4',
+    l_Lean_mkApp5='app5', l_Lean_mkApp6='app6', l_Lean_mkAppN='app_n',
     l_Lean_Expr_lit___override='lit', l_Lean_mkRawNatLit='raw_nat_lit',
     l_Lean_Expr_lam___override='lam', l_Lean_Expr_forallE___override='forall').items()]
 
@@ -146,6 +165,8 @@ def main():
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument('--preset', choices=PRESETS, default='core',
                            help='core: linarith, ring and Aesop (default); '
+                                'core-plus: core + positivity/field_simp/ring_nf/bound/norm_num; '
+                                'tactics: core-plus + fun_prop/continuity/measurability/gcongr/abel/group/push/zify/etc.; '
                                 'mathlib: all Mathlib tactics and simprocs')
     selection.add_argument('--root', action='append', dest='roots',
                            help='custom root module; repeat to include several roots')

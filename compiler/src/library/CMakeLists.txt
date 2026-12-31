@@ -20,4 +20,5 @@ add_library(
   ir_interpreter.cpp
   instantiate_mvars.cpp
   used_constants.cpp
+  import_constants.cpp
 )

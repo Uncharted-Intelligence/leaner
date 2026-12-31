@@ -17,6 +17,12 @@ import Lean.PrettyPrinter
 import Lean.ExtraModUses
 public section
 namespace Lean.Meta
+
+private unsafe def ptrEqFastUnsafe {α : Type} (a b : @& α) : Bool := ptrEq a b
+
+@[implemented_by ptrEqFastUnsafe]
+private def ptrEqFast {α : Type} (_a _b : @& α) : Bool := false
+
 namespace Simp
 
 register_builtin_option backward.dsimp.proofs : Bool := {
@@ -62,6 +68,26 @@ def isOfScientificLit (e : Expr) : Bool :=
 /-- Return true if `e` is of the form `Char.ofNat n` where `n` is a kernel Nat literals. -/
 def isCharLit (e : Expr) : Bool :=
   e.isAppOfArity ``Char.ofNat 1 && e.appArg!.isRawNatLit
+
+/-- Fused literal-application recognizer: single app-spine walk covering `OfNat.ofNat`,
+`OfScientific.ofScientific`, and `Char.ofNat`. -/
+private def simpLiteralDeclName? (e : Expr) : Option Name :=
+  match e with
+  | .app .. =>
+    match e.getAppFn with
+    | .const ``OfNat.ofNat _ =>
+      let n := e.getAppNumArgs
+      if n >= 3 && (e.getArg! 1 n).isRawNatLit then some ``OfNat.ofNat else none
+    | .const ``OfScientific.ofScientific _ =>
+      let n := e.getAppNumArgs
+      if n == 5 && (e.getArg! 4 n).isRawNatLit && (e.getArg! 2 n).isRawNatLit then
+        some ``OfScientific.ofScientific
+      else
+        none
+    | .const ``Char.ofNat _ =>
+      if e.getAppNumArgs == 1 && e.appArg!.isRawNatLit then some ``Char.ofNat else none
+    | _ => none
+  | _ => none
 
 /--
 Unfold definition even if it is not marked as `@[reducible]`.
@@ -168,17 +194,12 @@ where
       f.isConst && isMatcherCore env f.constName!
 
 /--
-Try to unfold `e`.
+Try to unfold `e` whose app-head is already known to be the non-projection constant `fName`.
 -/
-private def unfold? (e : Expr) : SimpM (Option Expr) := do
-  let f := e.getAppFn
-  if !f.isConst then
-    return none
-  let fName := f.constName!
-  let ctx ← getContext
+private def unfoldNonProj? (e : Expr) (fName : Name) (ctx : Context) : SimpM (Option Expr) := do
   let rec unfoldDeclToUnfold? : SimpM (Option Expr) := do
     let options ← getOptions
-    let cfg ← getConfig
+    let cfg := ctx.config
     -- Support for issue #2042
     if cfg.unfoldPartialApp -- If we are unfolding partial applications, ignore issue #2042
        -- When smart unfolding is enabled, and `f` supports it, we don't need to worry about issue #2042
@@ -193,9 +214,7 @@ private def unfold? (e : Expr) : SimpM (Option Expr) := do
       -- Partially applied function, return `none`. See issue #2042
       if arity > e.getAppNumArgs then return none
       unfoldDefinitionAny? e
-  if (← isProjectionFn fName) then
-    return none -- should be reduced by `reduceProjFn?`
-  else if ctx.config.autoUnfold then
+  if ctx.config.autoUnfold then
     if ctx.simpTheorems.isErased (.decl fName) then
       return none
     else if hasSmartUnfoldingDecl (← getEnv) fName then
@@ -212,37 +231,145 @@ private def unfold? (e : Expr) : SimpM (Option Expr) := do
     return none
 
 private def reduceStep (e : Expr) : SimpM Expr := do
-  let cfg ← getConfig
-  let f := e.getAppFn
-  if f.isMVar then
-    return (← instantiateMVars e)
-  withSimpMetaConfig do
-  if cfg.beta then
-    if f.isHeadBetaTargetFn false then
-      return f.betaRev e.getAppRevArgs
-  -- TODO: eta reduction
-  if cfg.proj then
-    match (← reduceProj? e) with
-    | some e => return e
-    | none =>
-    match (← reduceProjFn? e) with
-    | some e => return e
-    | none   => pure ()
-  if cfg.iota then
-    match (← reduceRecMatcher? e) with
-    | some e => return e
-    | none   => pure ()
-  if let .letE _ _ v b nondep := e then
+  match e with
+  | .bvar .. | .fvar .. | .sort .. | .forallE .. | .lam .. =>
+    return e
+  | .lit .. =>
+    foldRawNatLit e
+  | .mvar .. =>
+    instantiateMVars e
+  | .letE _ _ v b nondep =>
+    let cfg ← getConfig
     if cfg.zeta && (!nondep || cfg.zetaHave) then
       return expandLet b #[v] (zetaHave := cfg.zetaHave)
     else if cfg.zetaUnused && !b.hasLooseBVars then
       return consumeUnusedLet b
-  match (← unfold? e) with
-  | some e' =>
-    trace[Meta.Tactic.simp.rewrite] "unfold {.ofConst e.getAppFn}, {e} ==> {e'}"
-    recordSimpTheorem (.decl e.getAppFn.constName!)
-    return e'
-  | none => foldRawNatLit e
+    else
+      return e
+  | .proj .. =>
+    let cfg ← getConfig
+    if cfg.proj then
+      match (← withSimpMetaConfig <| reduceProj? e) with
+      | some e' => return e'
+      | none => return e
+    else
+      return e
+  | .mdata _ inner =>
+    let cfg ← getConfig
+    if cfg.iota then
+      let inner' := inner.consumeMData
+      if inner'.isApp then
+        if let .const fName _ := inner'.getAppFn then
+          let mayIota ←
+            if Lean.hasTurboRuntime then
+              pure ((← Lean.Meta.getConstKindFlags (← getEnv) fName) &&& (0x06 : UInt8) != 0)
+            else
+              pure true
+          if mayIota then
+            match (← withSimpMetaConfig <| reduceRecMatcher? e) with
+            | some e' => return e'
+            | none => return e
+    return e
+  | .const fName _ =>
+    let ctx ← getContext
+    let cfg := ctx.config
+    let mayUnfoldCfg := cfg.autoUnfold || ctx.isDeclToUnfold fName
+    if !cfg.proj && !mayUnfoldCfg then
+      return e
+    if Lean.hasTurboRuntime then
+      let flags ← Lean.Meta.getConstKindFlags (← getEnv) fName
+      let isProj := flags &&& (0x01 : UInt8) != 0
+      let mayProj := cfg.proj && isProj
+      let mayUnfold := !isProj && mayUnfoldCfg
+      if !mayProj && !mayUnfold then
+        return e
+      withSimpMetaConfig do
+        if mayProj then
+          match (← reduceProjFn? e) with
+          | some e' => return e'
+          | none => return e
+        match (← unfoldNonProj? e fName ctx) with
+        | some e' =>
+          trace[Meta.Tactic.simp.rewrite] "unfold {.ofConst e}, {e} ==> {e'}"
+          recordSimpTheorem (.decl fName)
+          return e'
+        | none => return e
+    else
+      withSimpMetaConfig do
+        let isProj ← isProjectionFn fName
+        if isProj then
+          if cfg.proj then
+            match (← reduceProjFn? e) with
+            | some e' => return e'
+            | none => return e
+          return e
+        if mayUnfoldCfg then
+          match (← unfoldNonProj? e fName ctx) with
+          | some e' =>
+            trace[Meta.Tactic.simp.rewrite] "unfold {.ofConst e}, {e} ==> {e'}"
+            recordSimpTheorem (.decl fName)
+            return e'
+          | none => return e
+        return e
+  | .app .. =>
+    let f := e.getAppFn
+    if f.isMVar then
+      return (← instantiateMVars e)
+    let ctx ← getContext
+    let cfg := ctx.config
+    if cfg.beta && f.isHeadBetaTargetFn false then
+      return f.betaRev e.getAppRevArgs
+    -- TODO: eta reduction
+    let .const fName _ := f
+      | return e
+    let mayUnfoldCfg := cfg.autoUnfold || ctx.isDeclToUnfold fName
+    if !cfg.proj && !cfg.iota && !mayUnfoldCfg then
+      return e
+    if Lean.hasTurboRuntime then
+      let flags ← Lean.Meta.getConstKindFlags (← getEnv) fName
+      let isProj := flags &&& (0x01 : UInt8) != 0
+      let isRecOrMatch := flags &&& (0x06 : UInt8) != 0
+      let mayProj := cfg.proj && isProj
+      let mayIota := cfg.iota && isRecOrMatch
+      let mayUnfold := !isProj && mayUnfoldCfg
+      if !mayProj && !mayIota && !mayUnfold then
+        return e
+      withSimpMetaConfig do
+        if mayProj then
+          match (← reduceProjFn? e) with
+          | some e' => return e'
+          | none => pure ()
+        if mayIota then
+          match (← reduceRecMatcher? e) with
+          | some e' => return e'
+          | none => pure ()
+        if mayUnfold then
+          match (← unfoldNonProj? e fName ctx) with
+          | some e' =>
+            trace[Meta.Tactic.simp.rewrite] "unfold {.ofConst f}, {e} ==> {e'}"
+            recordSimpTheorem (.decl fName)
+            return e'
+          | none => pure ()
+        return e
+    else
+      withSimpMetaConfig do
+        let isProj ← if cfg.proj || mayUnfoldCfg then isProjectionFn fName else pure false
+        if cfg.proj && isProj then
+          match (← reduceProjFn? e) with
+          | some e' => return e'
+          | none => pure ()
+        if cfg.iota then
+          match (← reduceRecMatcher? e) with
+          | some e' => return e'
+          | none => pure ()
+        if !isProj && mayUnfoldCfg then
+          match (← unfoldNonProj? e fName ctx) with
+          | some e' =>
+            trace[Meta.Tactic.simp.rewrite] "unfold {.ofConst f}, {e} ==> {e'}"
+            recordSimpTheorem (.decl fName)
+            return e'
+          | none => pure ()
+        return e
 
 private partial def reduce (e : Expr) : SimpM Expr := withIncRecDepth do
   let e' ← reduceStep e
@@ -485,9 +612,11 @@ private def doNotVisitProofs : DSimproc := fun e => do
   else
     return .continue e
 
-/-- Helper `dsimproc` for `doNotVisitOfNat` and `doNotVisitOfScientific` -/
-private def doNotVisit (pred : Expr → Bool) (declName : Name) : DSimproc := fun e => do
-  if pred e then
+/-- Fused `dsimproc` for not visiting `OfNat.ofNat`, `OfScientific.ofScientific`, and `Char.ofNat`
+literal application subterms. -/
+private def doNotVisitLit : DSimproc := fun e => do
+  match simpLiteralDeclName? e with
+  | some declName =>
     if (← readThe Simp.Context).isDeclToUnfold declName then
       return .continue e
     else
@@ -495,25 +624,7 @@ private def doNotVisit (pred : Expr → Bool) (declName : Name) : DSimproc := fu
       match (← (← getMethods).dpost e) with
       | .continue none => return .done e
       | r => return r
-  else
-    return .continue e
-
-/--
-Auxiliary `dsimproc` for not visiting `OfNat.ofNat` application subterms.
-This is the `dsimp` equivalent of the approach used at `visitApp`.
-Recall that we fold orphan raw Nat literals.
--/
-private def doNotVisitOfNat : DSimproc := doNotVisit isOfNatNatLit ``OfNat.ofNat
-
-/--
-Auxiliary `dsimproc` for not visiting `OfScientific.ofScientific` application subterms.
--/
-private def doNotVisitOfScientific : DSimproc := doNotVisit isOfScientificLit ``OfScientific.ofScientific
-
-/--
-Auxiliary `dsimproc` for not visiting `Char` literal subterms.
--/
-private def doNotVisitCharLit : DSimproc := doNotVisit isCharLit ``Char.ofNat
+  | none => return .continue e
 
 set_option compiler.ignoreBorrowAnnotation true in
 @[export lean_dsimp]
@@ -521,8 +632,10 @@ private partial def dsimpImpl (e : Expr) : SimpM Expr := do
   let cfg ← getConfig
   unless cfg.dsimp do
     return e
+  if let some e' := (← get).dsimpCache[{ val := e : ExprStructEq }]? then
+    return e'
   let m ← getMethods
-  let pre := m.dpre >> doNotVisitOfNat >> doNotVisitOfScientific >> doNotVisitCharLit >> doNotVisitProofs
+  let pre := m.dpre >> doNotVisitLit >> doNotVisitProofs
   let post := m.dpost >> dsimpReduce
   withInDSimpWithCache fun cache => do
     transformWithCache e cache
@@ -651,7 +764,7 @@ def congr (e : Expr) : SimpM Result := do
     congrDefault e
 
 def simpApp (e : Expr) : SimpM Result := do
-  if isOfNatNatLit e || isOfScientificLit e || isCharLit e then
+  if (simpLiteralDeclName? e).isSome then
     -- Recall that we fold "orphan" kernel Nat literals `n` into `OfNat.ofNat n`
     return { expr := e }
   else
@@ -677,12 +790,7 @@ def cacheResult (e : Expr) (cfg : Config) (r : Result) : SimpM Result := do
     modify fun s => { s with cache := s.cache.insert e r }
   return r
 
-partial def simpLoop (e : Expr) : SimpM Result := withIncRecDepth do
-  let cfg ← getConfig
-  if cfg.memoize then
-    let cache := (← get).cache
-    if let some result := cache.find? e then
-      return result
+private partial def simpLoopNoCache (cfg : Config) (e : Expr) : SimpM Result := withIncRecDepth do
   if (← get).numSteps > cfg.maxSteps then
     throwError "`simp` failed: maximum number of steps exceeded"
   else
@@ -690,37 +798,57 @@ partial def simpLoop (e : Expr) : SimpM Result := withIncRecDepth do
     modify fun s => { s with numSteps := s.numSteps + 1 }
     match (← pre e) with
     | .done r  => cacheResult e cfg r
-    | .visit r => cacheResult e cfg (← r.mkEqTrans (← simpLoop r.expr))
-    | .continue none => visitPreContinue cfg { expr := e }
-    | .continue (some r) => visitPreContinue cfg r
+    | .visit r => cacheResult e cfg (← r.mkEqTrans (← visitCached r.expr))
+    | .continue none => visitPreContinue { expr := e }
+    | .continue (some r) => visitPreContinue r
 where
-  visitPreContinue (cfg : Config) (r : Result) : SimpM Result := do
+  visitCached (e' : Expr) : SimpM Result := do
+    if cfg.memoize then
+      if let some result := (← get).cache.find? e' then
+        return result
+    simpLoopNoCache cfg e'
+  visitPreContinue (r : Result) : SimpM Result := do
     let eNew ← reduceStep r.expr
-    if eNew != r.expr then
+    if !ptrEqFast eNew r.expr && eNew != r.expr then
       trace[Debug.Meta.Tactic.simp] "reduceStep (pre) {e} => {eNew}"
       let r := { r with expr := eNew }
-      cacheResult e cfg (← r.mkEqTrans (← simpLoop r.expr))
+      cacheResult e cfg (← r.mkEqTrans (← visitCached r.expr))
     else
-      let r ← r.mkEqTrans (← simpStep r.expr)
-      visitPost cfg r
-  visitPost (cfg : Config) (r : Result) : SimpM Result := do
+      let r ← match r.expr with
+        | .const .. | .sort .. | .lit .. | .mvar .. => pure r
+        | _ => r.mkEqTrans (← simpStep r.expr)
+      visitPost r
+  visitPost (r : Result) : SimpM Result := do
     match (← post r.expr) with
     | .done r' => cacheResult e cfg (← r.mkEqTrans r')
-    | .continue none => visitPostContinue cfg r
-    | .visit r' | .continue (some r') => visitPostContinue cfg (← r.mkEqTrans r')
-  visitPostContinue (cfg : Config) (r : Result) : SimpM Result := do
+    | .continue none => visitPostContinue r
+    | .visit r' | .continue (some r') => visitPostContinue (← r.mkEqTrans r')
+  visitPostContinue (r : Result) : SimpM Result := do
     let mut r := r
-    unless cfg.singlePass || e == r.expr do
-      r ← r.mkEqTrans (← simpLoop r.expr)
+    unless cfg.singlePass || ptrEqFast e r.expr || e == r.expr do
+      r ← r.mkEqTrans (← visitCached r.expr)
     cacheResult e cfg r
+
+def simpLoop (e : Expr) : SimpM Result := do
+  let cfg ← getConfig
+  if cfg.memoize then
+    let cache := (← get).cache
+    if let some result := cache.find? e then
+      return result
+  simpLoopNoCache cfg e
 
 set_option compiler.ignoreBorrowAnnotation true in
 @[export lean_simp]
 def simpImpl (e : Expr) : SimpM Result := withIncRecDepth do
+  let cfg ← getConfig
+  if cfg.memoize then
+    if let some result := (← get).cache.find? e then
+      trace[Meta.Tactic.simp.heads] "{repr e.toHeadIndex}"
+      return result
   if (← isProof e) then
     return { expr := e }
   trace[Meta.Tactic.simp.heads] "{repr e.toHeadIndex}"
-  simpLoop e
+  simpLoopNoCache cfg e
 
 @[inline] def withCatchingRuntimeEx (x : SimpM α) : SimpM α := do
   if (← getConfig).catchRuntime then

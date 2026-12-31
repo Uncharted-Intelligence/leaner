@@ -572,11 +572,21 @@ mutual
         if (← occursCheck mvarId e) then
           mvarId.assign e
           return true
-      if let .some (coerced, expandedCoeDecls) ← coerceCollectingNames? e expectedType then
-        pushInfoLeaf (.ofCustomInfo {
-          stx := mvarSyntheticDecl.stx
-          value := Dynamic.mk <| CoeExpansionTrace.mk expandedCoeDecls
-        })
+      let coerced? ←
+        if (← getInfoState).enabled then
+          match ← coerceCollectingNames? e expectedType with
+          | .some (coerced, expandedCoeDecls) =>
+            pushInfoLeaf (.ofCustomInfo {
+              stx := mvarSyntheticDecl.stx
+              value := Dynamic.mk <| CoeExpansionTrace.mk expandedCoeDecls
+            })
+            pure (some coerced)
+          | _ => pure none
+        else
+          match ← coerce? e expectedType with
+          | .some coerced => pure (some coerced)
+          | _ => pure none
+      if let some coerced := coerced? then
         if (← occursCheck mvarId coerced) then
           mvarId.assign coerced
           return true

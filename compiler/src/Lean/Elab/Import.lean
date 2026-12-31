@@ -154,8 +154,10 @@ def LeankerImports.matches (warm : LeankerImports) (imports : Array Import)
     (opts : Options) (level : OLeanLevel) (trustLevel : UInt32)
     (arts : NameMap ImportArtifacts) : Bool :=
   warm.imports == imports && warm.opts == opts && warm.level == level &&
-    warm.trustLevel == trustLevel && warm.artifacts.size == arts.size &&
-    arts.all fun n a => (warm.artifacts.find? n).any (·.toArrays == a.toArrays)
+    warm.trustLevel == trustLevel &&
+    ((unsafe ptrEq warm.artifacts arts) ||
+      (warm.artifacts.size == arts.size &&
+        arts.all fun n a => (warm.artifacts.find? n).any (·.toArrays == a.toArrays)))
 
 builtin_initialize leankerImports : IO.Ref (Option LeankerImports) ← IO.mkRef none
 

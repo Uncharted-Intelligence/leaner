@@ -31,16 +31,88 @@ extern "C" object * lean_level_mk_param(obj_arg);
 extern "C" object * lean_level_mk_max(obj_arg, obj_arg);
 extern "C" object * lean_level_mk_imax(obj_arg, obj_arg);
 
-level mk_succ(level const & l) { return level(lean_level_mk_succ(l.to_obj_arg())); }
-level mk_max_core(level const & l1, level const & l2) { return level(lean_level_mk_max(l1.to_obj_arg(), l2.to_obj_arg())); }
-level mk_imax_core(level const & l1, level const & l2) { return level(lean_level_mk_imax(l1.to_obj_arg(), l2.to_obj_arg())); }
-level mk_univ_param(name const & n) { return level(lean_level_mk_param(n.to_obj_arg())); }
-level mk_univ_mvar(name const & n) { return level(lean_level_mk_mvar(n.to_obj_arg())); }
+unsigned level_hash_core(level const & l) { return lean_level_hash(l.to_obj_arg()); }
+unsigned level_depth_core(level const & l) { return lean_level_depth(l.to_obj_arg()); }
+bool level_has_param_core(level const & l) { return lean_level_has_param(l.to_obj_arg()); }
+bool level_has_mvar_core(level const & l) { return lean_level_has_mvar(l.to_obj_arg()); }
 
-unsigned level::hash() const { return lean_level_hash(to_obj_arg()); }
-unsigned get_depth(level const & l) { return lean_level_depth(l.to_obj_arg()); }
-bool has_param(level const & l) { return lean_level_has_param(l.to_obj_arg()); }
-bool has_mvar(level const & l) { return lean_level_has_mvar(l.to_obj_arg()); }
+static inline uint64_t pack_level_data(uint64_t h, uint32_t depth, uint8_t has_mv, uint8_t has_p) {
+    if (LEAN_UNLIKELY(depth > 16777215))
+        lean_internal_panic("universe level depth is too big");
+    return static_cast<uint64_t>(static_cast<uint32_t>(h)) |
+           (static_cast<uint64_t>(has_mv) << 32) |
+           (static_cast<uint64_t>(has_p) << 33) |
+           (static_cast<uint64_t>(depth) << 40);
+}
+
+level mk_succ(level const & l) {
+    uint64_t ld = get_level_data(l);
+    uint64_t h = lean_uint64_mix_hash(2243ULL, static_cast<uint64_t>(static_cast<uint32_t>(ld)));
+    uint32_t depth = static_cast<uint32_t>(ld >> 40) + 1;
+    uint64_t d = pack_level_data(h, depth, static_cast<uint8_t>((ld >> 32) & 1), static_cast<uint8_t>((ld >> 33) & 1));
+    object * o = lean_alloc_ctor(static_cast<unsigned>(level_kind::Succ), 1, 8);
+    lean_ctor_set(o, 0, l.to_obj_arg());
+    lean_ctor_set_uint64(o, sizeof(object *), d);
+    level r(o);
+    lean_assert(get_level_data(r) == get_level_data(level(lean_level_mk_succ(l.to_obj_arg()))));
+    return r;
+}
+
+level mk_max_core(level const & l1, level const & l2) {
+    uint64_t d1 = get_level_data(l1);
+    uint64_t d2 = get_level_data(l2);
+    uint64_t h = lean_uint64_mix_hash(2251ULL, lean_uint64_mix_hash(static_cast<uint64_t>(static_cast<uint32_t>(d1)),
+                                                                    static_cast<uint64_t>(static_cast<uint32_t>(d2))));
+    uint32_t depth = std::max(static_cast<uint32_t>(d1 >> 40), static_cast<uint32_t>(d2 >> 40)) + 1;
+    uint64_t flags = d1 | d2;
+    uint64_t d = pack_level_data(h, depth, static_cast<uint8_t>((flags >> 32) & 1), static_cast<uint8_t>((flags >> 33) & 1));
+    object * o = lean_alloc_ctor(static_cast<unsigned>(level_kind::Max), 2, 8);
+    lean_ctor_set(o, 0, l1.to_obj_arg());
+    lean_ctor_set(o, 1, l2.to_obj_arg());
+    lean_ctor_set_uint64(o, 2 * sizeof(object *), d);
+    level r(o);
+    lean_assert(get_level_data(r) == get_level_data(level(lean_level_mk_max(l1.to_obj_arg(), l2.to_obj_arg()))));
+    return r;
+}
+
+level mk_imax_core(level const & l1, level const & l2) {
+    uint64_t d1 = get_level_data(l1);
+    uint64_t d2 = get_level_data(l2);
+    uint64_t h = lean_uint64_mix_hash(2267ULL, lean_uint64_mix_hash(static_cast<uint64_t>(static_cast<uint32_t>(d1)),
+                                                                    static_cast<uint64_t>(static_cast<uint32_t>(d2))));
+    uint32_t depth = std::max(static_cast<uint32_t>(d1 >> 40), static_cast<uint32_t>(d2 >> 40)) + 1;
+    uint64_t flags = d1 | d2;
+    uint64_t d = pack_level_data(h, depth, static_cast<uint8_t>((flags >> 32) & 1), static_cast<uint8_t>((flags >> 33) & 1));
+    object * o = lean_alloc_ctor(static_cast<unsigned>(level_kind::IMax), 2, 8);
+    lean_ctor_set(o, 0, l1.to_obj_arg());
+    lean_ctor_set(o, 1, l2.to_obj_arg());
+    lean_ctor_set_uint64(o, 2 * sizeof(object *), d);
+    level r(o);
+    lean_assert(get_level_data(r) == get_level_data(level(lean_level_mk_imax(l1.to_obj_arg(), l2.to_obj_arg()))));
+    return r;
+}
+
+level mk_univ_param(name const & n) {
+    uint64_t h = lean_uint64_mix_hash(2239ULL, lean_name_hash(n.raw()));
+    uint64_t d = pack_level_data(h, 0, 0, 1);
+    object * o = lean_alloc_ctor(static_cast<unsigned>(level_kind::Param), 1, 8);
+    lean_ctor_set(o, 0, n.to_obj_arg());
+    lean_ctor_set_uint64(o, sizeof(object *), d);
+    level r(o);
+    lean_assert(get_level_data(r) == get_level_data(level(lean_level_mk_param(n.to_obj_arg()))));
+    return r;
+}
+
+level mk_univ_mvar(name const & n) {
+    uint64_t h = lean_uint64_mix_hash(2237ULL, lean_name_hash(n.raw()));
+    uint64_t d = pack_level_data(h, 0, 1, 0);
+    object * o = lean_alloc_ctor(static_cast<unsigned>(level_kind::MVar), 1, 8);
+    lean_ctor_set(o, 0, n.to_obj_arg());
+    lean_ctor_set_uint64(o, sizeof(object *), d);
+    level r(o);
+    lean_assert(get_level_data(r) == get_level_data(level(lean_level_mk_mvar(n.to_obj_arg()))));
+    return r;
+}
 
 extern "C" LEAN_EXPORT uint64_t lean_level_mk_data (uint64_t h, object * depth, uint8_t hasMVar, uint8_t hasParam) {
     if (!is_scalar(depth))
@@ -80,14 +152,14 @@ unsigned to_explicit(level const & l) {
 }
 
 level mk_max(level const & l1, level const & l2)  {
-    if (is_explicit(l1) && is_explicit(l2)) {
-        return get_depth(l1) >= get_depth(l2) ? l1 : l2;
-    } else if (l1 == l2) {
-        return l1;
-    } else if (is_zero(l1)) {
+    if (is_zero(l1)) {
         return l2;
     } else if (is_zero(l2)) {
         return l1;
+    } else if (l1 == l2) {
+        return l1;
+    } else if (is_explicit(l1) && is_explicit(l2)) {
+        return get_depth(l1) >= get_depth(l2) ? l1 : l2;
     } else if (is_max(l2) && (max_lhs(l2) == l1 || max_rhs(l2) == l1)) {
         return l2;  // if l2 == (max l1 l'), then max l1 l2 == l2
     } else if (is_max(l1) && (max_lhs(l1) == l2 || max_rhs(l1) == l2)) {
@@ -123,23 +195,12 @@ level mk_imax(level const & l1, level const & l2) {
         return mk_imax_core(l1, l2);
 }
 
-bool operator==(level const & l1, level const & l2) {
-    if (kind(l1) != kind(l2)) return false;
-    if (hash(l1) != hash(l2)) return false;
-    if (is_eqp(l1, l2))       return true;
+bool level_eq_core(level const & l1, level const & l2) {
     switch (kind(l1)) {
     case level_kind::Zero:
         return true;
     case level_kind::Param: case level_kind::MVar:
         return level_id(l1) == level_id(l2);
-    case level_kind::Max: case level_kind::IMax: case level_kind::Succ:
-        if (get_depth(l1) != get_depth(l2))
-            return false;
-        break;
-    }
-    switch (kind(l1)) {
-    case level_kind::Zero: case level_kind::Param: case level_kind::MVar:
-        lean_unreachable(); // LCOV_EXCL_LINE
     case level_kind::Max: case level_kind::IMax:
         return
             level_lhs(l1) == level_lhs(l2) &&
@@ -228,7 +289,8 @@ bool is_lt(levels const & as, levels const & bs, bool use_hash) {
 
 bool levels_has_param(b_obj_arg ls) {
     while (!is_scalar(ls)) {
-        if (lean_level_has_param(cnstr_get(ls, 0))) return true;
+        object * hd = cnstr_get(ls, 0);
+        if (has_param(TO_REF(level, hd))) return true;
         ls = cnstr_get(ls, 1);
     }
     return false;
@@ -236,7 +298,8 @@ bool levels_has_param(b_obj_arg ls) {
 
 bool levels_has_mvar(b_obj_arg ls) {
     while (!is_scalar(ls)) {
-        if (lean_level_has_mvar(cnstr_get(ls, 0))) return true;
+        object * hd = cnstr_get(ls, 0);
+        if (has_mvar(TO_REF(level, hd))) return true;
         ls = cnstr_get(ls, 1);
     }
     return false;
@@ -287,16 +350,31 @@ bool occurs(level const & u, level const & l) {
     return found;
 }
 
+static optional<name> get_undef_param_core(level const & l, names const & ps) {
+    if (!has_param(l))
+        return optional<name>();
+    switch (l.kind()) {
+    case level_kind::Param: {
+        name const & id = param_id(l);
+        for (name const & p : ps) {
+            if (p == id) return optional<name>();
+        }
+        return optional<name>(id);
+    }
+    case level_kind::Succ:
+        return get_undef_param_core(succ_of(l), ps);
+    case level_kind::Max: case level_kind::IMax:
+        if (auto r = get_undef_param_core(level_lhs(l), ps))
+            return r;
+        return get_undef_param_core(level_rhs(l), ps);
+    case level_kind::Zero: case level_kind::MVar:
+        return optional<name>();
+    }
+    lean_unreachable(); // LCOV_EXCL_LINE
+}
+
 optional<name> get_undef_param(level const & l, names const & ps) {
-    optional<name> r;
-    for_each(l, [&](level const & l) {
-            if (!has_param(l) || r)
-                return false;
-            if (is_param(l) && std::find(ps.begin(), ps.end(), param_id(l)) == ps.end())
-                r = param_id(l);
-            return true;
-        });
-    return r;
+    return get_undef_param_core(l, ps);
 }
 
 level update_succ(level const & l, level const & new_arg) {
@@ -524,28 +602,39 @@ level normalize(level const & l) {
     lean_unreachable(); // LCOV_EXCL_LINE
 }
 
+static inline bool is_simple_normal(level const & l) {
+    level const * p = &l;
+    while (is_succ(*p))
+        p = &succ_of(*p);
+    return !is_max(*p) && !is_imax(*p);
+}
+
 bool is_equivalent(level const & lhs, level const & rhs) {
+    if (is_eqp(lhs, rhs) || lhs == rhs)
+        return true;
+    if (is_simple_normal(lhs) && is_simple_normal(rhs))
+        return false;
     check_system("level constraints");
-    return lhs == rhs || normalize(lhs) == normalize(rhs);
+    return normalize(lhs) == normalize(rhs);
 }
 
 bool is_geq_core(level l1, level l2) {
     if (l1 == l2 || is_zero(l2))
         return true;
     if (is_max(l2))
-        return is_geq(l1, max_lhs(l2)) && is_geq(l1, max_rhs(l2));
-    if (is_max(l1) && (is_geq(max_lhs(l1), l2) || is_geq(max_rhs(l1), l2)))
+        return is_geq_core(l1, max_lhs(l2)) && is_geq_core(l1, max_rhs(l2));
+    if (is_max(l1) && (is_geq_core(max_lhs(l1), l2) || is_geq_core(max_rhs(l1), l2)))
         return true;
     if (is_imax(l2))
-        return is_geq(l1, imax_lhs(l2)) && is_geq(l1, imax_rhs(l2));
+        return is_geq_core(l1, imax_lhs(l2)) && is_geq_core(l1, imax_rhs(l2));
     if (is_imax(l1))
-        return is_geq(imax_rhs(l1), l2);
+        return is_geq_core(imax_rhs(l1), l2);
     auto p1 = to_offset(l1);
     auto p2 = to_offset(l2);
     if (p1.first == p2.first || is_zero(p2.first))
         return p1.second >= p2.second;
     if (p1.second == p2.second && p1.second > 0)
-        return is_geq(p1.first, p2.first);
+        return is_geq_core(p1.first, p2.first);
     return false;
 }
 bool is_geq(level const & l1, level const & l2) {

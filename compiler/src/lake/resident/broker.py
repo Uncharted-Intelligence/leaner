@@ -19,27 +19,32 @@ import time
 
 @contextmanager
 def exit_notification(pid):
-    """Observe our grandchild's exit. Only its native parent can collect its status."""
+    """Observe our grandchild's exit. Only its native parent can collect its status.
+    Yields `(wait, event_driven)` where `wait()` returns True once an exit event is observed
+    (or on polling fallback), and False when the timeout elapsed while the child still runs."""
     notifier = None
+    event_driven = False
     try:
         if hasattr(os, "pidfd_open"):
             notifier = os.fdopen(os.pidfd_open(pid), "rb", buffering=0)
             poller = select.poll()
             poller.register(notifier.fileno(), select.POLLIN)
-            wait = lambda: poller.poll(250)
+            wait = lambda: bool(poller.poll(250))
+            event_driven = True
         elif hasattr(select, "kqueue"):
             notifier = select.kqueue()
             event = select.kevent(pid, filter=select.KQ_FILTER_PROC, flags=select.KQ_EV_ADD,
                                   fflags=select.KQ_NOTE_EXIT)
             notifier.control([event], 0, 0)
-            wait = lambda: notifier.control([], 1, 0.25)
+            wait = lambda: bool(notifier.control([], 1, 0.25))
+            event_driven = True
         else:
-            wait = lambda: time.sleep(0.025)
+            wait = lambda: (time.sleep(0.025), True)[1]
     except OSError:
-        # Registration may race a fast exit, or be unavailable on this kernel.
-        wait = lambda: time.sleep(0.025)
+        # Registration may race a fast exit (ESRCH), or be unavailable on this kernel.
+        wait = lambda: (time.sleep(0.025), True)[1]
     try:
-        yield wait
+        yield wait, event_driven
     finally:
         if notifier is not None:
             notifier.close()
@@ -64,9 +69,23 @@ class Slot:
         self.process = None
         self.active = 0
         self.process_key = None
+        self.last_used = 0.0
         self.rpc_lock = threading.Lock()
+        self._poller = None
+        self._stdout_fd = None
+
+    def attach(self, process, key):
+        self.process = process
+        self.process_key = key
+        fd = process.stdout.fileno()
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+        self._poller = poller
+        self._stdout_fd = fd
 
     def close(self):
+        self._poller = None
+        self._stdout_fd = None
         if self.process is not None:
             process = self.process
             if process.stdin:
@@ -91,13 +110,18 @@ class Slot:
         self.process_key = None
 
     def exchange(self, request):
-        self.process.stdin.write(json.dumps(request).encode() + b"\n")
+        self.process.stdin.write(json.dumps(request, separators=(",", ":")).encode() + b"\n")
         self.process.stdin.flush()
         # A dying parent can leave a child holding an inherited pipe descriptor.
         # Check the parent's own exit rather than waiting indefinitely for EOF.
-        fd = self.process.stdout.fileno()
-        poller = select.poll()
-        poller.register(fd, select.POLLIN)
+        fd = self._stdout_fd
+        poller = self._poller
+        if poller is None:
+            fd = self.process.stdout.fileno()
+            poller = select.poll()
+            poller.register(fd, select.POLLIN)
+            self._poller = poller
+            self._stdout_fd = fd
         reply = bytearray()
         while not reply.endswith(b"\n"):
             if poller.poll(250):
@@ -111,23 +135,38 @@ class Slot:
 
 
 class Pool:
-    """Up to `workers` compilations at once. Shared parents take many each, and up to `parents` of
-    them serve the same imports: a parent starts its compilers one after another, and forking one of
-    a process that holds Mathlib takes tens of milliseconds."""
+    """Up to `workers` compilations at once. Shared parents take many each, up to `parents` of
+    them serve the same imports, and up to `max_groups` distinct `(group, isPrefix)` import sets
+    stay warm simultaneously with LRU eviction when idle."""
 
-    def __init__(self, worker, lean, warm_import, workers, trace, *, prefix=False, shared=True, parents=1):
+    def __init__(self, worker, lean, warm_import, workers, trace, *, prefix=False, shared=True,
+                 parents=1, max_groups=4):
         self.worker = worker
         self.sysroot = Path(lean).absolute().parent.parent
         self.lean = Path(lean).resolve()
+        self._lean_match_cache = {str(self.lean): True, str(lean): Path(lean).resolve() == self.lean}
+        self._lean_cache_lock = threading.Lock()
         self.warm_import = warm_import
         self.prefix = prefix
         self.shared = shared and workers > 1
         self.parents = max(1, parents)
+        self.max_groups = max(1, max_groups)
         self.slots = [Slot() for _ in range(workers)]
         self.available = threading.Condition()
         self.trace = trace
         self.trace_lock = threading.Lock()
+        self._trace_handle = None
         self.stopped = False
+
+    def _matches_lean(self, raw_lean):
+        with self._lean_cache_lock:
+            cached = self._lean_match_cache.get(raw_lean)
+            if cached is not None:
+                return cached
+        matched = Path(raw_lean).resolve() == self.lean
+        with self._lean_cache_lock:
+            self._lean_match_cache[raw_lean] = matched
+        return matched
 
     @contextmanager
     def acquire(self, key):
@@ -146,24 +185,54 @@ class Pool:
             else:
                 slot = next((s for s in free if s.key == key), None)
             if slot is None:
-                slot = next((s for s in free if s.process is None), free[0])
+                if self.shared:
+                    max_live = max(self.parents, self.max_groups * self.parents)
+                    live_slots = [s for s in self.slots if s.process is not None]
+                    live_free = [s for s in free if s.process is not None]
+                    if len(live_slots) >= max_live and live_free:
+                        slot = min(live_free, key=lambda s: s.last_used)
+                    else:
+                        slot = next((s for s in free if s.process is None), None)
+                        if slot is None:
+                            slot = min(free, key=lambda s: s.last_used)
+                else:
+                    slot = next((s for s in free if s.process is None), None)
+                    if slot is None:
+                        slot = min(free, key=lambda s: s.last_used)
                 slot.key = key
             slot.active += 1
+            slot.last_used = time.monotonic()
         try:
             yield slot
         finally:
             with self.available:
                 slot.active -= 1
+                slot.last_used = time.monotonic()
                 self.available.notify()
+
+    def _default_child_threads(self, env):
+        """Cap per-child Lean task threads when LEAN_NUM_THREADS is unset and multiple workers run,
+        preventing workers * cores thread oversubscription."""
+        if "LEAN_NUM_THREADS" in env or len(self.slots) <= 1:
+            return 0
+        cores = os.cpu_count() or 2
+        cap = max(2, cores // len(self.slots))
+        return cap if cap < cores else 0
 
     def compile(self, request):
         env = request["env"]
-        if Path(request["lean"]).resolve() != self.lean:
+        if not self._matches_lean(request["lean"]):
             return {"fallback": True}
         stack = request.get("stack")
-        key = (request["trace"], request["config"], request["cwd"], stack,
+        group = request.get("group") or self.warm_import
+        is_prefix = request["prefix"] if isinstance(request.get("prefix"), bool) else self.prefix
+        key = (group, is_prefix, request["trace"], request["config"], request["cwd"], stack,
                tuple(sorted(env.items())))
         job = request["job"]
+        if "threads" not in job:
+            cap = self._default_child_threads(env)
+            if cap > 0:
+                job = dict(job, threads=cap)
         with self.acquire(key) as slot:
             process = None
             try:
@@ -176,10 +245,10 @@ class Pool:
                             if self.stopped:
                                 raise RuntimeError("build stopped")
                             try:
-                                slot.process = self.start(request, env, stack)
+                                proc = self.start(request, env, stack, group, is_prefix)
                             except OSError as exc:
                                 return {"fallback": True, "reason": str(exc)}
-                            slot.process_key = key
+                            slot.attach(proc, key)
                     process = slot.process
                     result = slot.exchange(job)
                 if "started" in result:
@@ -195,17 +264,24 @@ class Pool:
                         slot.close()
                 result = {"code": 1, "error": f"resident compiler lost contact after dispatch ({exc})"}
             if self.trace:
-                with self.trace_lock, open(self.trace, "a", encoding="utf-8") as handle:
+                with self.trace_lock:
+                    if self._trace_handle is None:
+                        self._trace_handle = open(self.trace, "a", encoding="utf-8")
                     json.dump({"source": job["source"], "dependency_trace": request["trace"],
-                               **result}, handle)
-                    handle.write("\n")
+                               "group": group, "prefix": is_prefix, **result}, self._trace_handle)
+                    self._trace_handle.write("\n")
+                    self._trace_handle.flush()
             return result
 
-    def start(self, request, env, stack):
+    def start(self, request, env, stack, group=None, is_prefix=None):
+        if group is None:
+            group = self.warm_import
+        if is_prefix is None:
+            is_prefix = self.prefix
         command = [self.worker, "--sysroot", self.sysroot]
         if self.shared:
             command.append("--concurrent")
-        if self.prefix:
+        if is_prefix:
             command.append("--prefix")
         if sys.platform == "darwin" and "OBJC_DISABLE_INITIALIZE_FORK_SAFETY" not in env:
             # On macOS the Objective-C runtime aborts a child forked from a process with threads when the child
@@ -214,7 +290,7 @@ class Pool:
             # compiles anything, so a file's code sees the environment Lake gave it.
             command.append("--restore-fork-env")
             env = dict(env, OBJC_DISABLE_INITIALIZE_FORK_SAFETY="YES")
-        command.append(self.warm_import)
+        command.append(group)
         if stack is not None:
             command.append("--restore-stack-env")
             if "LEAN_STACK_SIZE_KB" in env:
@@ -226,7 +302,15 @@ class Pool:
     def collect(self, slot, process, child, stdout):
         if type(child) is not int or not 0 < child < 2**31:
             raise ValueError("invalid compiler child PID")
-        with exit_notification(child) as wait:
+        with exit_notification(child) as (wait, event_driven):
+            if event_driven:
+                # Avoid contending on slot.rpc_lock while the child compiles: wait for kernel
+                # exit notification first, checking only that the parent is still alive.
+                while True:
+                    if slot.process is not process or process.poll() is not None:
+                        raise RuntimeError("compiler parent exited during compilation")
+                    if wait():
+                        break
             while True:
                 with slot.rpc_lock:
                     if slot.process is not process:
@@ -248,6 +332,13 @@ class Pool:
     def close(self):
         for slot in self.slots:
             slot.close()
+        with self.trace_lock:
+            if self._trace_handle is not None:
+                try:
+                    self._trace_handle.close()
+                except OSError:
+                    pass
+                self._trace_handle = None
 
 
 class Handler(socketserver.StreamRequestHandler):
@@ -258,7 +349,7 @@ class Handler(socketserver.StreamRequestHandler):
             # Once a request is received its execution state can be ambiguous.
             response = {"code": 1, "error": str(exc)}
         try:
-            self.wfile.write(json.dumps(response).encode() + b"\n")
+            self.wfile.write(json.dumps(response, separators=(",", ":")).encode() + b"\n")
         except BrokenPipeError:
             pass
 
@@ -324,6 +415,7 @@ def serve_build():
     parser.add_argument("--prefix", action="store_true")
     parser.add_argument("--separate-parents", action="store_true")
     parser.add_argument("--parents", type=int, help="shared parents per import set, by default one per 32 workers")
+    parser.add_argument("--max-groups", type=int, help="maximum distinct resident import groups kept warm (default: 4)")
     args = parser.parse_args()
     if args.workers < 1:
         parser.error("--workers must be positive")
@@ -332,9 +424,12 @@ def serve_build():
     if not os.access(worker, os.X_OK):
         raise ValueError(f"missing native source worker: {worker}")
     verify_toolchain(helpers, args.lean)
+    env_max_groups = os.getenv("LEANKER_MAX_GROUPS")
+    max_groups = args.max_groups or (int(env_max_groups) if env_max_groups and env_max_groups.isdigit() and int(env_max_groups) > 0 else 4)
     pool = Pool(worker, helpers.parents[2] / "bin/lean", args.warm_import, args.workers, os.getenv("LEANKER_TRACE"),
                 prefix=args.prefix, shared=not args.separate_parents,
-                parents=args.parents or max(1, args.workers // 32))
+                parents=args.parents or max(1, args.workers // 32),
+                max_groups=max_groups)
 
     def stop(signum, frame):
         raise SystemExit(128 + signum)

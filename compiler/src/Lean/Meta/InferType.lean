@@ -205,8 +205,14 @@ private def inferFVarType (fvarId : FVarId) : MetaM Expr := do
     return d.type
   | none   => fvarId.throwUnknown
 
+private unsafe def sameInferObjUnsafe {α : Type} (a b : @& α) : Bool := ptrEq a b
+
+@[implemented_by sameInferObjUnsafe]
+private def sameInferObj {α : Type} (_a _b : @& α) : Bool := false
+
 @[inline] private def checkInferTypeCache (e : Expr) (inferType : MetaM Expr) : MetaM Expr := do
-  if !(← read).cacheInferType || e.hasMVar then
+  let ctx ← read
+  if !ctx.cacheInferType || e.hasMVar then
     Core.checkInterrupted
     inferType
   else
@@ -238,17 +244,16 @@ For example, `beta := true` is essential when type checking.
 Remark: we previously used the default configuration here, but this is problematic
 because it overrides unrelated configurations.
 -/
-@[inline] def withInferTypeConfig (x : MetaM α) : MetaM α :=
-  withAtLeastTransparency .default do
-    let cfg ← getConfig
-    if cfg.beta && cfg.iota && cfg.zeta && cfg.zetaHave && cfg.zetaDelta && cfg.proj == .yesWithDelta && cfg.etaStruct == .all then
-      x
-    else
-      withConfig (fun cfg => { cfg with beta := true, iota := true, zeta := true, zetaHave := true, zetaDelta := true, proj := .yesWithDelta, etaStruct := .all }) x
+@[inline] def withInferTypeConfig (x : MetaM α) : MetaM α := do
+  let ctx ← read
+  if ctx.keyedConfig.hasInferTypeConfig then
+    x
+  else
+    withReader (fun ctx => { ctx with keyedConfig := ctx.keyedConfig.withInferTypeConfig }) x
 
 /-- `inferTypeImp`, found here. -/
 private def inferTypeByLean (e : Expr) : MetaM Expr :=
-  let rec infer (e : Expr) :  MetaM Expr := do
+  let rec infer (e : Expr) : MetaM Expr := do
     match e with
     | .const c []    => inferConstType c []
     | .const c us    => checkInferTypeCache e (inferConstType c us)
@@ -314,7 +319,7 @@ def inferTypeImp (e : Expr) : MetaM Expr := fun ctx s cctx cs => do
     | .app .. | .proj .. | .lam .. | .forallE .. | .mdata .. => true
     | _ => false
   -- The bootstrap compiler interprets this function, without the native code.
-  if !asks || Internal.isStage0 () || ctx.hasCustomCanUnfoldPredicate then inferTypeByLean e ctx s cctx cs
+  if !asks || !hasTurboRuntime || ctx.hasCustomCanUnfoldPredicate then inferTypeByLean e ctx s cctx cs
   else
     let zetaDelta : UInt8 := if ctx.trackZetaDelta then (if ctx.zetaDeltaSet.isEmpty then 2 else 3)
       else if ctx.zetaDeltaSet.isEmpty then 0 else 1
@@ -481,6 +486,170 @@ Remark: `type` can be a dependent arrow.
 private def isArrowProposition (e : Expr) (n : Nat) : MetaM LBool :=
   return (← isArrowProposition' e n).toLBool
 
+/-- Quickly check whether field `idx` of single-constructor structure `structName` is definitely
+a `Prop` or definitely non-`Prop` independent of parameter/universe instantiation. -/
+def isFieldPropQuick (env : Environment) (structName : Name) (idx : Nat) : LBool :=
+  match env.find? structName with
+  | some (.inductInfo { ctors := [ctorName], numParams, .. }) =>
+    match env.find? ctorName with
+    | some (.ctorInfo ctorVal) =>
+      let rec getFieldType (e : Expr) (skip : Nat) : Option Expr :=
+        match e, skip with
+        | .forallE _ d _ _, 0 => some d
+        | .forallE _ _ b _, k + 1 => getFieldType b k
+        | _, _ => none
+      let rec checkArrow (e : Expr) (arity : Nat) : LBool :=
+        match e, arity with
+        | .sort u, 0 =>
+          if isAlwaysZero u then .true
+          else if u.isNeverZero then .false
+          else .undef
+        | .forallE .., 0 => .false
+        | .forallE _ _ b _, n + 1 => checkArrow b n
+        | .letE _ _ _ b _, n => checkArrow b n
+        | .mdata _ e, n => checkArrow e n
+        | _, _ => .undef
+      let rec checkType (e : Expr) : LBool :=
+        match e with
+        | .lit .. | .sort .. | .lam .. => .false
+        | .forallE _ _ b _ => checkType b
+        | .letE _ _ _ b _ => checkType b
+        | .mdata _ e => checkType e
+        | .const c _ =>
+          match env.find? c with
+          | some info => checkArrow info.type 0
+          | none => .undef
+        | .app .. =>
+          match e.getAppFn with
+          | .const c _ =>
+            match env.find? c with
+            | some info => checkArrow info.type e.getAppNumArgs
+            | none => .undef
+          | _ => .undef
+        | _ => .undef
+      match getFieldType ctorVal.type (numParams + idx) with
+      | some d => checkType d
+      | none => .undef
+    | _ => .undef
+  | _ => .undef
+
+/-- Persistent cache for universe-independent proof-ness of imported constants
+`(c, arity, numLvls)` keyed by `(env.header, env.isExporting)`:
+`1 = always false`, `2 = always true`, `3 = depends on levels / unknown`.
+Uses `PersistentHashMap` so MT `IO.Ref.modify` stays O(1) without array copying. -/
+private structure ProofConstCache where
+  header?     : Option EnvironmentHeader := none
+  isExporting : Bool := false
+  size        : Nat := 0
+  entries     : PersistentHashMap (Name × Nat × Nat) UInt8 := {}
+
+private instance : Inhabited ProofConstCache := ⟨{}⟩
+
+private builtin_initialize proofConstCacheRef : IO.Ref ProofConstCache ← IO.mkRef {}
+
+builtin_initialize Turbo.beforeRegionsFreed do proofConstCacheRef.set {}
+
+/-- Pure universe-polymorphic `isArrowProp`: only returns `.true` on `isAlwaysZero u` and `.false`
+on `u.isNeverZero`, returning `.undef` for symbolic `Level.param` so polymorphic `Sort u` falls back. -/
+private partial def isArrowPropPure (ps : List Name) (us : List Level) : Expr → Nat → LBool
+  | .sort u, 0 =>
+    let u := if ps.isEmpty then u else u.instantiateParams ps us
+    if isAlwaysZero u then .true
+    else if u.isNeverZero then .false
+    else .undef
+  | .forallE .., 0 => .false
+  | .forallE _ _ b _, n + 1 => isArrowPropPure ps us b n
+  | .letE _ _ _ b _, n => isArrowPropPure ps us b n
+  | .mdata _ e, n => isArrowPropPure ps us e n
+  | _, _ => .undef
+
+private partial def isPropQuickPure (env : Environment) (e : Expr) : LBool :=
+  match e with
+  | .lit .. | .sort .. | .lam .. => .false
+  | .letE _ _ _ b _ => isPropQuickPure env b
+  | .forallE _ _ b _ => isPropQuickPure env b
+  | .mdata _ e => isPropQuickPure env e
+  | .const c lvls =>
+    match env.findConstVal? c with
+    | some cval =>
+      if cval.levelParams.length == lvls.length then isArrowPropPure cval.levelParams lvls cval.type 0
+      else .undef
+    | none => .undef
+  | .app .. =>
+    match e.getAppFn with
+    | .const c lvls =>
+      match env.findConstVal? c with
+      | some cval =>
+        if cval.levelParams.length == lvls.length then
+          isArrowPropPure cval.levelParams lvls cval.type e.getAppNumArgs
+        else .undef
+      | none => .undef
+    | _ => .undef
+  | _ => .undef
+
+private def analyzeConstProofKind (env : Environment) (type : Expr) (arity : Nat) : UInt8 :=
+  match go type arity with
+  | .false => 1
+  | .true  => 2
+  | _      => 3
+where
+  checkProp : Expr → ArrowPropResult
+    | .sort u =>
+      if u.isNeverZero then .false
+      else if isAlwaysZero u then .true
+      else .undef
+    | .app (.const ``outParam _) a => checkProp a
+    | _ => .undef
+  processResult (r : ArrowPropResult) (binderType : Expr) : ArrowPropResult :=
+    match r with
+    | .bvar 0       => checkProp binderType
+    | .bvar (idx+1) => .bvar idx
+    | r             => r
+  go : Expr → Nat → ArrowPropResult
+    | .forallE _ t b _, n + 1 => processResult (go b n) t
+    | .letE _ t _ b _, n => processResult (go b n) t
+    | .mdata _ e, n => go e n
+    | .bvar idx, 0 => .bvar idx
+    | t, 0 => toArrowPropResult (isPropQuickPure env t)
+    | _, _ => .undef
+
+private def isProofConstQuick (c : Name) (lvls : List Level) (arity : Nat) : MetaM LBool := do
+  let env ← getEnv
+  let numLvls := lvls.length
+  let envHeader := env.header
+  let envExp := env.isExporting
+  let key := (c, arity, numLvls)
+  let cache ← proofConstCacheRef.get
+  let sameHeader := match cache.header? with
+    | some h => sameInferObj h envHeader && cache.isExporting == envExp
+    | none => false
+  if sameHeader then
+    if let some kind := cache.entries.find? key then
+      if kind == 1 then return .false
+      if kind == 2 then return .true
+      let constType ← inferConstType c lvls
+      return ← isArrowProposition constType arity
+  let cinfo ← getConstVal c
+  unless cinfo.levelParams.length == numLvls do
+    throwIncorrectNumberOfLevels c lvls
+  if env.isImportedConst c then
+    let start ← IO.getNumHeartbeats
+    let kind := analyzeConstProofKind env cinfo.type arity
+    proofConstCacheRef.modify fun cur =>
+      let same := match cur.header? with
+        | some h => sameInferObj h envHeader && cur.isExporting == envExp
+        | none => false
+      if same && cur.size < 8192 then
+        { cur with size := cur.size + 1, entries := cur.entries.insert key kind }
+      else
+        { header? := some envHeader, isExporting := envExp, size := 1,
+          entries := ({} : PersistentHashMap _ _).insert key kind }
+    IO.setNumHeartbeats start
+    if kind == 1 then return .false
+    if kind == 2 then return .true
+  let constType ← if lvls.isEmpty then pure cinfo.type else instantiateTypeLevelParams cinfo lvls
+  isArrowProposition constType arity
+
 mutual
 /--
 `isProofQuickApp f n` is an "approximate" predicate which returns `LBool.true` if `f` applied to
@@ -518,7 +687,14 @@ end
 
 /-- Check if `e` is a proof, i.e. the type of `e` is a proposition. -/
 def isProof (e : Expr) : MetaM Bool := do
-  match (← isProofQuick e) with
+  let quick ← match e with
+    | .const c lvls => isProofConstQuick c lvls 0
+    | .app f _ =>
+      match f.getAppFn with
+      | .const c lvls => isProofConstQuick c lvls e.getAppNumArgs
+      | _ => isProofQuick e
+    | _ => isProofQuick e
+  match quick with
   | .true  => return true
   | .false => return false
   | .undef => Meta.isProp (← inferType e)

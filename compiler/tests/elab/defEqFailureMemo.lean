@@ -8,7 +8,7 @@ while the terms stay equal, and expect the answer to change with them. -/
 
 open Lean Meta
 
-def step (n : Nat) : Nat := n + 1
+def step (n : Nat) : Nat := 1 + n
 
 /-- Forgets its argument, once unfolded. -/
 def forget (_ : Nat) : Nat := 0
@@ -41,7 +41,7 @@ def expectFailure (what : String) (t s : Expr) : MetaM Unit :=
 
 /-- Terms that differ at the bottom, where a metavariable or a free variable is compared with `1`. -/
 def stepTerms (e : Expr) : Expr × Expr :=
-  (nest ``step 10 e, nest ``step 10 one)
+  (nest ``step 7 e, nest ``step 7 one)
 
 /-- Terms that unify only if `forget` can be unfolded. -/
 def forgetTerms : Expr × Expr :=

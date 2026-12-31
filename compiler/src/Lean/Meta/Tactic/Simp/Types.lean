@@ -2,6 +2,7 @@
 Copyright (c) 2020 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 prelude
@@ -642,6 +643,60 @@ where
     else
       e
 
+private unsafe def ptrEqFastUnsafe {α : Type} (a b : @& α) : Bool := ptrEq a b
+
+@[implemented_by ptrEqFastUnsafe]
+private def ptrEqFast {α : Type} (_a _b : @& α) : Bool := false
+
+/-- Smallest argument index `k < numArgs` where argument `k` of `e = f a₀ ... a_{numArgs-1}`
+is a lambda (modulo `mdata`), or `numArgs` if none is. Used to prove `Expr.instantiateBetaRevRange`
+cannot beta-reduce a syntactic `.forallE` body and eliminate loose bvar `0`. -/
+private def firstLambdaArgIdx (e : Expr) (numArgs : Nat) : Nat :=
+  go e numArgs numArgs
+where
+  go (e : Expr) (i : Nat) (best : Nat) : Nat :=
+    if i == 0 then
+      best
+    else
+      match e with
+      | .app f a =>
+        let i' := i - 1
+        go f i' (if a.consumeMData.isLambda then i' else best)
+      | _ => best
+
+/-- Bitmask for `i < min limit 64`: bit `i` is set iff the `i`-th syntactic `.forallE` binder
+of `type` has loose bvar `0` in its body (hence is provably not an arrow when no preceding arg is
+a lambda). -/
+private def syntacticDepMask (type : Expr) (limit : Nat) : UInt64 :=
+  go type 0 limit 0
+where
+  go (t : Expr) (i limit : Nat) (mask : UInt64) : UInt64 :=
+    if i >= limit then
+      mask
+    else
+      match t with
+      | .forallE _ _ b _ =>
+        let mask := if b.hasLooseBVar 0 then mask ||| ((1 : UInt64) <<< i.toUInt64) else mask
+        go b (i + 1) limit mask
+      | _ => mask
+
+/-- If `e = f₀ b₀ ... b_{k-1}` has no lambda arguments (modulo `mdata`), advance `k` syntactic
+`.forallE` binders of `type`; otherwise return `none`. -/
+private def advanceSyntacticForalls? (e : Expr) (type : Expr) : Option Expr :=
+  match countNonLam e 0 with
+  | some n => dropForalls type n
+  | none => none
+where
+  countNonLam (e : Expr) (n : Nat) : Option Nat :=
+    match e with
+    | .app f a => if a.consumeMData.isLambda then none else countNonLam f (n + 1)
+    | _ => some n
+  dropForalls (t : Expr) (n : Nat) : Option Expr :=
+    match n, t with
+    | 0, t => some t
+    | n + 1, .forallE _ _ b _ => dropForalls b n
+    | _, _ => none
+
 /--
 Given a simplified function result `r` and arguments `args`, simplify arguments using `simp` and `dsimp`.
 The resulting proof is built using `congr` and `congrFun` theorems.
@@ -652,9 +707,25 @@ def congrArgs (r : Result) (args : Array Expr) : SimpM Result := do
   else
     let cfg ← getConfig
     let infos := (← getFunInfoNArgs r.expr args.size).paramInfo
+    let mut curType? : Option Expr ←
+      if infos.any (·.hasFwdDeps) || args.size > infos.size then
+        match r.expr.getAppFn with
+        | .const declName lvls =>
+          match (← getEnv).find? declName with
+          | some cinfo =>
+            if cinfo.levelParams.length == lvls.length then
+              pure (advanceSyntacticForalls? r.expr cinfo.type)
+            else pure none
+          | none => pure none
+        | _ => pure none
+      else
+        pure none
     let mut r := r
     let mut i := 0
     for arg in args do
+      let (isSyntacticDep, nextType?) := match curType? with
+        | some (.forallE _ _ b _) => (b.hasLooseBVar 0, some b)
+        | _ => (false, none)
       if h : i < infos.size then
         trace[Debug.Meta.Tactic.simp] "app [{i}] {infos.size} {arg} hasFwdDeps: {infos[i].hasFwdDeps}"
         let info := infos[i]
@@ -667,14 +738,21 @@ def congrArgs (r : Result) (args : Array Expr) : SimpM Result := do
           r ← mkCongrFun r arg
         else if !info.hasFwdDeps then
           r ← mkCongr r (← simp arg)
+        else if isSyntacticDep then
+          r ← mkCongrFun r (← dsimp arg)
         else if (← whnfD (← inferType r.expr)).isArrow then
           r ← mkCongr r (← simp arg)
         else
           r ← mkCongrFun r (← dsimp arg)
+      else if isSyntacticDep then
+        r ← mkCongrFun r (← dsimp arg)
       else if (← whnfD (← inferType r.expr)).isArrow then
         r ← mkCongr r (← simp arg)
       else
         r ← mkCongrFun r (← dsimp arg)
+      curType? := match nextType? with
+        | some b => if r.expr.appArg!.consumeMData.isLambda then none else some b
+        | none => none
       i := i + 1
     return r
 
@@ -734,6 +812,20 @@ def simpAppUsingCongr (e : Expr) : SimpM Result := do
   let numArgs := e.getAppNumArgs
   let cfg ← getConfig
   let infos := (← getFunInfoNArgs f numArgs).paramInfo
+  let depMask : UInt64 ←
+    if infos.any (·.hasFwdDeps) || numArgs > infos.size then
+      match f with
+      | .const declName lvls =>
+        match (← getEnv).find? declName with
+        | some cinfo =>
+          if cinfo.levelParams.length == lvls.length then
+            let limit := min (firstLambdaArgIdx e numArgs + 1) (min numArgs 64)
+            pure (syntacticDepMask cinfo.type limit)
+          else pure 0
+        | none => pure 0
+      | _ => pure 0
+    else
+      pure 0
   let rec visit (e : Expr) (i : Nat) : SimpM Result := do
     if i == 0 then
       simp f
@@ -742,6 +834,7 @@ def simpAppUsingCongr (e : Expr) : SimpM Result := do
       let i := i - 1
       let .app f a := e | unreachable!
       let fr ← visit f i
+      let isSyntacticDep := i < 64 && (depMask &&& ((1 : UInt64) <<< i.toUInt64)) != 0
       if h : i < infos.size then
         let info := infos[i]
         trace[Debug.Meta.Tactic.simp] "app [{i}] {infos.size} {a} hasFwdDeps: {infos[i].hasFwdDeps}"
@@ -754,15 +847,126 @@ def simpAppUsingCongr (e : Expr) : SimpM Result := do
           mkCongrFun' e fr a
         else if !info.hasFwdDeps then
           mkCongr' e fr (← simp a)
+        else if isSyntacticDep then
+          mkCongrFun' e fr (← dsimp a)
         else if (← whnfD (← inferType f)).isArrow then
           mkCongr' e fr (← simp a)
         else
           mkCongrFun' e fr (← dsimp a)
+      else if isSyntacticDep then
+        mkCongrFun' e fr (← dsimp a)
       else if (← whnfD (← inferType f)).isArrow then
         mkCongr' e fr (← simp a)
       else
         mkCongrFun' e fr (← dsimp a)
   visit e numArgs
+
+private structure CongrSimpCacheKey where
+  declName : Name
+  levels : List Level
+  configKey : UInt64
+  congrConsts : Bool
+  deriving BEq, Hashable
+
+private structure CongrSimpCacheEntry where
+  env : Environment
+  scope? : Option SharedSynthInstanceScope
+  inScopeEnv : Bool
+  opts : Options
+  localInstIndependent : Bool
+  result : Option CongrTheorem
+  work : Nat
+
+private builtin_initialize congrSimpCacheRef :
+    IO.Ref (Std.HashMap CongrSimpCacheKey CongrSimpCacheEntry) ← IO.mkRef {}
+
+builtin_initialize Turbo.beforeRegionsFreed do congrSimpCacheRef.set {}
+
+private def congrSimpCacheCapacity : Nat := 4096
+
+private def congrSimpCrossCacheLookup? (f : Expr) : SimpM (Option (Option CongrTheorem × Nat)) := do
+  let .const declName us := f | return none
+  if f.hasLevelMVar then return none
+  let opts ← getOptions
+  if opts.hasTrace then return none
+  if ← isDiagnosticsEnabled then return none
+  let mctx ← readThe Meta.Context
+  if mctx.trackZetaDelta || !mctx.zetaDeltaSet.isEmpty || mctx.hasCustomCanUnfoldPredicate then
+    return none
+  let congrConsts := (← getConfig).congrConsts
+  let cfgKey := mixHash mctx.configKey (if mctx.univApprox then 1 else 0)
+  let key : CongrSimpCacheKey := { declName, levels := us, configKey := cfgKey, congrConsts }
+  let some entry := (← congrSimpCacheRef.get)[key]? | return none
+  unless entry.localInstIndependent || mctx.localInstances.isEmpty do return none
+  let env ← getEnv
+  unless entry.env.isExporting == env.isExporting do return none
+  let sameEnv := ptrEqFast entry.env env
+  let sameScope ←
+    if sameEnv then
+      pure false
+    else
+      match entry.scope? with
+      | some cachedScope =>
+        if entry.inScopeEnv then
+          match (← sharedScope?) with
+          | some scope => pure (ptrEqFast cachedScope scope)
+          | none => pure false
+        else
+          pure false
+      | none => pure false
+  unless sameEnv || sameScope do return none
+  let optsMatch ←
+    if ptrEqFast entry.opts opts then
+      pure true
+    else if sameScope || entry.scope?.isSome then
+      let c := (← sharedCacheOptions opts).value
+      pure (ptrEqFast entry.opts c || entry.opts == c)
+    else
+      pure (entry.opts == opts)
+  unless optsMatch do return none
+  match entry.result with
+  | none => return some (none, entry.work)
+  | some thm =>
+    if sameEnv || !congrConsts then
+      return some (some thm, entry.work)
+    else
+      match thm.proof.getAppFn with
+      | .const thmName _ =>
+        if env.containsOnBranch thmName then return some (some thm, entry.work)
+        else return none
+      | _ => return some (some thm, entry.work)
+
+private def congrSimpCrossCacheStore (f : Expr) (thm? : Option CongrTheorem)
+    (localInstIndependent : Bool) (work : Nat) : SimpM Unit := do
+  let .const declName us := f | return
+  if f.hasLevelMVar then return
+  let opts ← getOptions
+  if opts.hasTrace then return
+  if ← isDiagnosticsEnabled then return
+  unless ← cachesClean do return
+  let mctx ← readThe Meta.Context
+  if mctx.trackZetaDelta || !mctx.zetaDeltaSet.isEmpty || mctx.hasCustomCanUnfoldPredicate then
+    return
+  unless localInstIndependent || mctx.localInstances.isEmpty do return
+  if let some thm := thm? then
+    if thm.proof.hasFVar || thm.type.hasFVar || thm.proof.hasMVar || thm.type.hasMVar then
+      return
+  let congrConsts := (← getConfig).congrConsts
+  let cfgKey := mixHash mctx.configKey (if mctx.univApprox then 1 else 0)
+  let key : CongrSimpCacheKey := { declName, levels := us, configKey := cfgKey, congrConsts }
+  let env ← getEnv
+  let scope? ← sharedScope?
+  let (inScopeEnv, storeOpts) ← match scope? with
+    | some scope =>
+      let c := (← sharedCacheOptions opts).value
+      pure (scope.env.contains declName, c)
+    | none =>
+      pure (false, opts)
+  let entry : CongrSimpCacheEntry := {
+    env, scope?, inScopeEnv, opts := storeOpts, localInstIndependent, result := thm?, work
+  }
+  congrSimpCacheRef.modify fun m =>
+    (if m.size >= congrSimpCacheCapacity then {} else m).insert key entry
 
 /--
 Retrieve auto-generated congruence lemma for `f`.
@@ -770,35 +974,54 @@ Retrieve auto-generated congruence lemma for `f`.
 Remark: If all argument kinds are `fixed` or `eq`, it returns `none` because
 using simple congruence theorems `congr`, `congrArg`, and `congrFun` produces a more compact proof.
 -/
-def mkCongrSimp? (f : Expr) : SimpM (Option CongrTheorem) := do profileitM Exception "congr simp thm" (← getOptions) do
-  if f.isConst then if (← isMatcher f.constName!) then
-    -- We always use simple congruence theorems for auxiliary match applications
-    return none
+def mkCongrSimp? (f : Expr) : SimpM (Option CongrTheorem) := do
   match (← get).congrCache[f]? with
   | some thm? => return thm?
-  | none =>
-    let thm? ← go?
+  | none => profileitM Exception "congr simp thm" (← getOptions) do
+    if let .const declName _ := f then
+      let isM ←
+        if Lean.hasTurboRuntime then
+          pure ((← Lean.Meta.getConstKindFlags (← getEnv) declName) &&& (0x02 : UInt8) != 0)
+        else
+          isMatcher declName
+      if isM then
+        -- We always use simple congruence theorems for auxiliary match applications
+        modify fun s => { s with congrCache := s.congrCache.insert f none }
+        return none
+    let clean ← cachesClean
+    if clean then
+      if let some (thm?, work) ← withoutHeartbeatsNoThrow (congrSimpCrossCacheLookup? f) then
+        if (← getOptions).natNeZero Options.sharedScopeName then
+          Lean.Turbo.charge work
+        modify fun s => { s with congrCache := s.congrCache.insert f thm? }
+        return thm?
+    let start ← IO.getNumHeartbeats
+    let (thm?, localInstIndependent) ← go?
+    let work := (← IO.getNumHeartbeats) - start
+    if clean then
+      withoutHeartbeatsNoThrow (congrSimpCrossCacheStore f thm? localInstIndependent work)
     modify fun s => { s with congrCache := s.congrCache.insert f thm? }
     return thm?
 where
-  go? : SimpM (Option CongrTheorem) := do
+  go? : SimpM (Option CongrTheorem × Bool) := do
     let info ← getFunInfo f
     let argKinds ← getCongrSimpKinds f info
     if argKinds.all fun k => match k with | .fixed | .eq => true | _ => false then
       /- See remark above. -/
-      return none
+      return (none, true)
     else if !(← getConfig).congrConsts then
-      mkCongrSimpCore? f info argKinds
+      return (← mkCongrSimpCore? f info argKinds, false)
     else if let .const declName us := f then
-      let some thm ← mkCongrSimpForConst? declName us | mkCongrSimpCore? f info argKinds
+      let some thm ← mkCongrSimpForConst? declName us
+        | return (← mkCongrSimpCore? f info argKinds, false)
       if thm.argKinds == argKinds then
         trace[congr.thm] "used global `{thm.proof.getAppFn}`"
-        return some thm
+        return (some thm, true)
       else
         trace[congr.thm] "argKind mismatch while generating congr_simp theorem for `{declName}`"
-        mkCongrSimpCore? f info argKinds
+        return (← mkCongrSimpCore? f info argKinds, false)
     else
-      mkCongrSimpCore? f info argKinds
+      return (← mkCongrSimpCore? f info argKinds, false)
 
 
 /--
@@ -810,8 +1033,8 @@ def tryAutoCongrTheorem? (e : Expr) : SimpM (Option Result) := do
   let some cgrThm ← mkCongrSimp? f | return none
   if cgrThm.argKinds.size != e.getAppNumArgs then return none
   let args := e.getAppArgs
-  let infos := (← getFunInfoNArgs f args.size).paramInfo
   let config ← getConfig
+  let infos ← if config.ground then pure (← getFunInfoNArgs f args.size).paramInfo else pure #[]
   let mut simplified := false
   let mut hasProof   := false
   let mut hasCast    := false

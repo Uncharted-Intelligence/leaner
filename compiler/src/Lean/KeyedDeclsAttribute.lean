@@ -2,6 +2,7 @@
 Copyright (c) 2020 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Leonardo de Moura, Sebastian Ullrich
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 
@@ -114,19 +115,121 @@ def ExtensionState.erase (s : ExtensionState γ) (attrName : Name) (declName : N
     throwError "Cannot erase attribute `{attrName}`: `{.ofConstName declName}` does not have this attribute"
   return { s with erased := s.erased.insert declName, declNames := s.declNames.erase declName }
 
+/-- While held, this thread does not see a `--turbo` worker's cancellation or deadline; plain `lean` has
+neither. -/
+@[extern "lean_turbo_hold"] private opaque turboHold (on : Bool) : BaseIO Unit
+
+@[inline] private def turboHoldSafe (on : Bool) : BaseIO Unit :=
+  if !hasTurboRuntime then pure () else turboHold on
+
+/-- Representation-safe opaque carrier compiled as `IRType.tobject` (safe for both scalars and
+heap objects under boxed `lean_apply_1` dispatch). -/
+private inductive LazyObj where
+  | scalar
+  | boxed (v : NonScalar)
+  deriving Inhabited
+
+private def isLazyFunctionAttrType (typeName : Name) : Bool :=
+  match typeName with
+  | `Lean.Macro
+  | `Lean.Elab.Term.TermElab
+  | `Lean.Elab.Command.CommandElab
+  | `Lean.Elab.Tactic.Tactic
+  | `Lean.PrettyPrinter.Formatter
+  | `Lean.PrettyPrinter.Parenthesizer
+  | `Lean.PrettyPrinter.CategoryParenthesizer
+  | `Lean.PrettyPrinter.Delaborator.Delab
+  | `Lean.PrettyPrinter.Unexpander
+  | `Lean.Elab.Term.Quotation.Precheck
+  | `Lean.Elab.Do.DoElab
+  | `Lean.Elab.Do.ControlInfoHandler
+  | `Lean.Elab.Tactic.Grind.GrindTactic
+  | `Lean.Elab.Tactic.Try.TryTactic
+  | `Lean.Elab.Tactic.Grind.SymSimprocElab
+  | `Lean.Elab.Tactic.Grind.SymDSimprocElab
+  | `Lean.Elab.Tactic.Grind.SymDischargerElab => true
+  | _ => false
+
+@[noinline] private unsafe def evalConstBaseIO {γ} (env : Environment) (opts : Options)
+    (declName : Name) : BaseIO (Except String γ) :=
+  pure (env.evalConst γ opts declName (checkMeta := false))
+
+/--
+Defers `evalConst` for imported function-typed attribute handlers until first invocation, while
+holding `--turbo` worker interruptions and restoring heartbeats so cancellation/deadlines on one
+request cannot poison shared process-wide thunks or perturb heartbeat counts.
+-/
+private unsafe def mkLazyAttrValueUnsafe {γ} (ctx : ImportM.Context) (typeName declName : Name) : γ :=
+  let valThunk : Thunk (Except String γ) := Thunk.mk fun _ => unsafeBaseIO do
+    let heartbeats ← IO.getNumHeartbeats
+    turboHoldSafe true
+    let res ← evalConstBaseIO ctx.env ctx.opts declName
+    turboHoldSafe false
+    IO.setNumHeartbeats heartbeats
+    return res
+  let wrapper : LazyObj → LazyObj := fun x =>
+    match valThunk.get with
+    | .ok f => (unsafeCast f : LazyObj → LazyObj) x
+    | .error err =>
+      panic! s!"failed to initialize attribute declaration `{declName}` (`{typeName}`): {err}"
+  unsafeCast wrapper
+
+private unsafe def evalOLeanEntry {γ} (df : Def γ) (entry : OLeanEntry) : ImportM (AttributeEntry γ) := do
+  let ctx ← read
+  if isLazyFunctionAttrType df.valueTypeName then
+    match ctx.env.find? entry.declName with
+    | none =>
+      throw (IO.userError ("Unknown constant `" ++ toString entry.declName ++ "`"))
+    | some info =>
+      match info.type with
+      | Expr.const c _ =>
+        if c != df.valueTypeName then
+          throw (IO.userError ("unexpected type at '" ++ toString entry.declName ++ "', `" ++ toString df.valueTypeName ++ "` expected"))
+        else if getIRPhases ctx.env entry.declName == .runtime then
+          throw (IO.userError s!"Cannot evaluate constant `{entry.declName}` as it is neither marked nor imported as `meta`")
+        else
+          match IR.findEnvDecl ctx.env entry.declName with
+          | some (.fdecl (info := { sorryDep? := none, .. }) ..)
+          | some (.extern ..) =>
+            let f : γ := mkLazyAttrValueUnsafe ctx df.valueTypeName entry.declName
+            return { toOLeanEntry := entry, value := f, isBuiltin := false }
+          | _ =>
+            match ctx.env.evalConstCheck γ ctx.opts df.valueTypeName entry.declName with
+            | Except.ok f     => return { toOLeanEntry := entry, value := f, isBuiltin := false }
+            | Except.error ex => throw (IO.userError ex)
+      | _ =>
+        throw (IO.userError ("unexpected type at '" ++ toString entry.declName ++ "', `" ++ toString df.valueTypeName ++ "` expected"))
+  else
+    match ctx.env.evalConstCheck γ ctx.opts df.valueTypeName entry.declName with
+    | Except.ok f     => return { toOLeanEntry := entry, value := f, isBuiltin := false }
+    | Except.error ex => throw (IO.userError ex)
+
+private def Table.insertFast (table : Table γ) (v : AttributeEntry γ) : Table γ :=
+  match table with
+  | ⟨true, m₁, m₂⟩ =>
+    ⟨true, m₁.alter v.key fun | some vs => some (v :: vs) | none => some [v], m₂⟩
+  | ⟨false, m₁, m₂⟩ =>
+    match table.find? v.key with
+    | some vs => ⟨false, m₁, m₂.insert v.key (v :: vs)⟩
+    | none    => ⟨false, m₁, m₂.insert v.key [v]⟩
+
+private def ExtensionState.insertFast (s : ExtensionState γ) (v : AttributeEntry γ) : ExtensionState γ := {
+  table      := Table.insertFast s.table v
+  newEntries := v.toOLeanEntry :: s.newEntries
+  declNames  := s.declNames.insert v.declName
+  erased     := if s.erased.isEmpty then s.erased else s.erased.erase v.declName
+}
+
 /-- safety: requires that `mkConst df.valueTypeName _` and `γ` are definitionally equal. -/
 protected unsafe def init {γ} (df : Def γ) (attrDeclName : Name := by exact decl_name%) : IO (KeyedDeclsAttribute γ) := do
   let tableRef ← IO.mkRef ({} : Table γ)
   let ext : Extension γ ← registerScopedEnvExtension {
-    name         := attrDeclName
-    mkInitial    := return mkStateOfTable (← tableRef.get)
-    ofOLeanEntry := fun _ entry => do
-      let ctx ← read
-      match ctx.env.evalConstCheck γ ctx.opts df.valueTypeName entry.declName with
-      | Except.ok f     => return { toOLeanEntry := entry, value := f, isBuiltin := false }
-      | Except.error ex => throw (IO.userError ex)
-    addEntry     := fun s e => s.insert e
-    toOLeanEntry := (·.toOLeanEntry)
+    name           := attrDeclName
+    mkInitial      := return mkStateOfTable (← tableRef.get)
+    ofOLeanEntry   := fun _ entry => evalOLeanEntry df entry
+    addEntry       := fun s e => ExtensionState.insertFast s e
+    finalizeImport := fun s => { s with table := s.table.switch }
+    toOLeanEntry   := (·.toOLeanEntry)
   }
   unless df.builtinName.isAnonymous do
     registerBuiltinAttribute {

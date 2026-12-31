@@ -205,17 +205,40 @@ lto_links() {
   fi
   local probe status
   probe=$(mktemp -d)
-  printf 'int main(void) { return 0; }\n' > "$probe/probe.c"
-  "$cc" -flto=thin -c "$probe/probe.c" -o "$probe/probe.o" >/dev/null 2>&1 &&
-    "$cc" ${ld[@]+"${ld[@]}"} "$probe/probe.o" -o "$probe/probe" >/dev/null 2>&1
+  printf 'int helper(void) { return 0; }\n' > "$probe/helper.c"
+  printf 'int helper(void); int main(void) { return helper(); }\n' > "$probe/main.c"
+  "$cc" -flto=thin -c "$probe/helper.c" -o "$probe/helper.o" >/dev/null 2>&1 &&
+    "${AR:-ar}" rcs "$probe/libhelper.a" "$probe/helper.o" >/dev/null 2>&1 &&
+    "$cc" -c "$probe/main.c" -o "$probe/main.o" >/dev/null 2>&1 &&
+    "$cc" ${ld[@]+"${ld[@]}"} "$probe/main.o" "$probe/libhelper.a" -o "$probe/probe" >/dev/null 2>&1
   status=$?
   rm -rf "$probe"
   return $status
 }
 
-case "${LEANER_LTO:-thin-cxx}" in
-  thin-cxx|thin|off) ;;
-  *) die_usage "LEANER_LTO must be unset, 'thin-cxx', 'thin' or 'off'" ;;
+native_cpu_flag() {
+  local cc probe cand
+  cc=$(build_cc "$1")
+  probe=$(mktemp -d)
+  printf 'int main(void) { return 0; }\n' > "$probe/probe.c"
+  local candidates=(-march=native -mcpu=native)
+  if [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]]; then
+    candidates=(-mcpu=native -march=native)
+  fi
+  for cand in "${candidates[@]}"; do
+    if "$cc" "$cand" -c "$probe/probe.c" -o "$probe/probe.o" >/dev/null 2>&1; then
+      rm -rf "$probe"
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  rm -rf "$probe"
+  return 1
+}
+
+case "${LEANER_LTO:-thin-hot}" in
+  thin-hot|thin-cxx|thin|off) ;;
+  *) die_usage "LEANER_LTO must be unset, 'thin-hot', 'thin-cxx', 'thin' or 'off'" ;;
 esac
 if [[ -n ${LEANER_PGO_PROFILE:-} ]]; then
   [[ -f $LEANER_PGO_PROFILE ]] || die_usage "LEANER_PGO_PROFILE is not a file: $LEANER_PGO_PROFILE"
@@ -228,36 +251,68 @@ case "${LEANER_PGO:-auto}" in
 esac
 
 # `lto_args`: the stage1 compiler flags for the build directory $1, configured from the source directory $2: ThinLTO
-# as `LEANER_LTO` asks when its compiler links ThinLTO objects, otherwise the preset's; and the profile-guided
-# optimization profile that scripts/pgo-flags.sh finds for it (`LEANER_PGO`; scripts/build.sh says more), unless
-# `LEANER_PGO_PROFILE` names one for the C++ runtime and kernel alone. The C flags are given even when empty: the CMake
-# cache would keep an earlier configuration's.
+# as `LEANER_LTO` asks (`thin-hot` default) when its compiler links ThinLTO objects, otherwise the preset's; opt-in
+# `LEANER_CPU_NATIVE=1`; and the profile-guided optimization profile that scripts/pgo-flags.sh finds for it
+# (`LEANER_PGO`; scripts/build.sh says more), unless `LEANER_PGO_PROFILE` replaces it. All flags are given even when
+# empty: the CMake cache would keep an earlier configuration's.
 set_lto_args() {
-  local cxx_flags=-flto=thin c_flags= pgo_flags link_args=()
-  case "${LEANER_LTO:-thin-cxx}" in
-    thin) c_flags=-flto=thin ;;
-    off) cxx_flags= ;;
+  local lto_mode=${LEANER_LTO:-thin-hot}
+  local cxx_flags="" c_flags="" hot_lto_flags="" leanc_opts="" pgo_flags pgo_use cpu_flag link_args=()
+  case "$lto_mode" in
+    thin-hot) cxx_flags="-flto=thin"; c_flags="-flto=thin"; hot_lto_flags="-flto=thin" ;;
+    thin-cxx) cxx_flags="-flto=thin"; c_flags="-flto=thin" ;;
+    thin) cxx_flags="-flto=thin"; c_flags="-flto=thin"; leanc_opts="-flto=thin" ;;
+    off) ;;
   esac
-  if [[ ${LEANER_LTO:-thin-cxx} != off ]]; then
+  if [[ $lto_mode != off ]]; then
     if ! lto_links "$1"; then
       printf '%s\n' "$(build_cc "$1") cannot link with ThinLTO (it needs lld outside macOS); building the preset as it is" >&2
-      cxx_flags=
-      c_flags=
+      lto_mode=off
+      cxx_flags=""
+      c_flags=""
+      hot_lto_flags=""
+      leanc_opts=""
     elif [[ $(uname -s) != Darwin ]]; then
       link_args=(-DSTAGE1_LEAN_EXTRA_LINKER_FLAGS=-fuse-ld=lld)
     fi
   fi
+  if [[ ${LEANER_CPU_NATIVE:-0} == 1 ]]; then
+    if cpu_flag=$(native_cpu_flag "$1"); then
+      cxx_flags="${cxx_flags:+$cxx_flags }$cpu_flag"
+      c_flags="${c_flags:+$c_flags }$cpu_flag"
+      if [[ $lto_mode == thin ]]; then
+        leanc_opts="${leanc_opts:+$leanc_opts }$cpu_flag"
+      else
+        hot_lto_flags="${hot_lto_flags:+$hot_lto_flags }$cpu_flag"
+      fi
+    else
+      printf '%s\n' "warning: LEANER_CPU_NATIVE=1 requested but compiler supports neither -mcpu=native nor -march=native" >&2
+    fi
+  fi
   if [[ -n ${LEANER_PGO_PROFILE:-} ]]; then
-    cxx_flags+="${cxx_flags:+ }-fprofile-use=$LEANER_PGO_PROFILE"
+    pgo_use="-fprofile-use=$LEANER_PGO_PROFILE"
+    cxx_flags="${cxx_flags:+$cxx_flags }$pgo_use"
+    c_flags="${c_flags:+$c_flags }$pgo_use"
+    if [[ $lto_mode == thin ]]; then
+      leanc_opts="${leanc_opts:+$leanc_opts }$pgo_use"
+    elif [[ $lto_mode == thin-hot || -n $hot_lto_flags ]]; then
+      hot_lto_flags="${hot_lto_flags:+$hot_lto_flags }$pgo_use"
+    fi
   else
     pgo_flags=$("$root/scripts/pgo-flags.sh" "$1" "$2") || return
     if [[ -n $pgo_flags ]]; then
-      cxx_flags+="${cxx_flags:+ }$pgo_flags"
-      c_flags+="${c_flags:+ }$pgo_flags"
+      cxx_flags="${cxx_flags:+$cxx_flags }$pgo_flags"
+      c_flags="${c_flags:+$c_flags }$pgo_flags"
+      leanc_opts="${leanc_opts:+$leanc_opts }$pgo_flags"
     fi
   fi
-  lto_args=("-DSTAGE1_LEAN_EXTRA_CXX_FLAGS=$cxx_flags" "-DSTAGE1_CMAKE_C_FLAGS=$c_flags" "-DSTAGE1_LEANC_OPTS=$c_flags"
-            ${link_args[@]+"${link_args[@]}"})
+  lto_args=(
+    "-DSTAGE1_LEAN_EXTRA_CXX_FLAGS=$cxx_flags"
+    "-DSTAGE1_CMAKE_C_FLAGS=$c_flags"
+    "-DSTAGE1_LEANER_HOT_LTO_FLAGS=$hot_lto_flags"
+    "-DSTAGE1_LEANC_OPTS=$leanc_opts"
+    ${link_args[@]+"${link_args[@]}"}
+  )
 }
 
 upstream_platform() {
@@ -946,7 +1001,7 @@ for ver in "${versions[@]}"; do
     cd "$ver_dir"
     "$cmake_bin" --preset release -DUSE_LAKE=OFF -DCHECK_OLEAN_VERSION=ON "${dep_args[@]}" ${lto_args[@]+"${lto_args[@]}"}
     cache_mimalloc_after_configure "$ver_dir"
-    make -j"$jobs" -C build/release stage1
+    LEANER_STAGE0=1 make -j"$jobs" -C build/release stage1
   )
 
   for tool in lean leaner lake; do

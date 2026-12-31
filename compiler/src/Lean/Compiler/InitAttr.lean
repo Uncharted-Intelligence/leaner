@@ -156,35 +156,51 @@ def declareBuiltin (forDecl : Name) (value : Expr) : CoreM Unit :=
     addAndCompile decl
     IO.ofExcept (setBuiltinInitAttr (← getEnv) name) >>= setEnv
 
+@[extern "lean_turbo_has_user_dynlibs"]
+private opaque hasUserDynlibs : IO Bool
+
+private def isBuiltinNativeRoot (mod : Name) : Bool :=
+  let root := mod.getRoot
+  root == `Init || root == `Std || root == `Lean || root == `Lake || root == `LeanChecker
+
 private unsafe def runInitAttrForMod
-    (env : Environment) (opts : Options) (mod : EffectiveImport) (modIdx : Nat) : IO Unit := do
+    (env : Environment) (opts : Options) (mod : EffectiveImport) (modIdx : Nat)
+    (checkNative : Bool := true) : IO Unit := do
   let initRuntime := Elab.inServer.get opts || mod.irPhases != .runtime
 
-  -- any native Lean code reachable by the interpreter (i.e. from shared
-  -- libraries with their corresponding module in the Environment) must
-  -- first be initialized
-  let pkg? := env.getModulePackageByIdx? modIdx
-  if env.header.isModule then
-    let initializedRuntime ← pure initRuntime <&&> runModInit (phases := .runtime) mod.module pkg?
-    let initializedComptime ← runModInit (phases := .comptime) mod.module pkg?
-    if initializedRuntime || initializedComptime then
-      return
-  else
-    if (← runModInit (phases := .all) mod.module pkg?) then
-      return
+  if checkNative then
+    -- any native Lean code reachable by the interpreter (i.e. from shared
+    -- libraries with their corresponding module in the Environment) must
+    -- first be initialized
+    let pkg? := env.getModulePackageByIdx? modIdx
+    if env.header.isModule then
+      let initializedRuntime ← pure initRuntime <&&> runModInit (phases := .runtime) mod.module pkg?
+      let initializedComptime ← runModInit (phases := .comptime) mod.module pkg?
+      if initializedRuntime || initializedComptime then
+        return
+    else
+      if (← runModInit (phases := .all) mod.module pkg?) then
+        return
+
+  let modEntries := regularInitAttr.ext.getModuleEntries env modIdx
+  let irEntries := regularInitAttr.ext.getModuleIREntries env modIdx
+  if modEntries.isEmpty && irEntries.isEmpty then
+    return
 
   -- As `[init]` decls can have global side effects, ensure we run them at most once,
   -- just like the compiled code does.
   if (← interpretedModInits.get).contains mod.module then
     return
   interpretedModInits.modify (·.insert mod.module)
-  let modEntries := regularInitAttr.ext.getModuleEntries env modIdx
   -- `getModuleIREntries` is identical to `getModuleEntries` if we loaded only one of
   -- .olean (from `meta initialize`)/.ir (`initialize` via transitive `meta import`)
   -- so deduplicate (these lists should be very short).
   -- If we have both, we should not need to worry about their relative ordering as `meta` and
   -- non-`meta` initialize should not have interdependencies.
-  let modEntries := modEntries ++ (regularInitAttr.ext.getModuleIREntries env modIdx).filter (!modEntries.contains ·)
+  let modEntries :=
+    if irEntries.isEmpty then modEntries
+    else if modEntries.isEmpty then irEntries
+    else modEntries ++ irEntries.filter (!modEntries.contains ·)
   for (decl, initDecl) in modEntries do
     if !initRuntime && getIRPhases env decl == .runtime then
       continue
@@ -199,8 +215,10 @@ private unsafe def runInitAttrForMod
 private unsafe def runInitAttrs (env : Environment) (opts : Options) : IO Unit := do
   if !(← isInitializerExecutionEnabled) then
     throw <| IO.userError "`enableInitializersExecution` must be run before calling `importModules (loadExts := true)`"
+  let userDynlibs ← if !hasTurboRuntime then pure true else hasUserDynlibs
   for mod in env.header.modules, modIdx in 0...* do
-    runInitAttrForMod env opts mod modIdx
+    let checkNative := userDynlibs || isBuiltinNativeRoot mod.module
+    runInitAttrForMod env opts mod modIdx checkNative
 
 /--
 Like `runInitAttrs`, but walks only the given module indices. Used by `--incr-load`: the indices

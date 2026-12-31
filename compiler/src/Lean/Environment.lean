@@ -28,6 +28,7 @@ import Init.Data.Slice
 import Init.Data.String.TakeDrop
 import Init.Data.Range.Polymorphic.Iterators
 import Init.While
+import Init.System.Platform
 
 public section
 
@@ -162,7 +163,7 @@ structure EnvironmentHeader where
   modules      : Array EffectiveImport := #[]
   /-- For `getModuleIdx?` -/
   private moduleName2Idx : Std.HashMap Name ModuleIdx := Id.run do
-    let mut m := {}
+    let mut m := Std.HashMap.emptyWithCapacity modules.size
     for _h : idx in [0:modules.size] do
       let mod := modules[idx]
       m := m.insert mod.module idx
@@ -172,7 +173,8 @@ structure EnvironmentHeader where
   we precompute it instead of iterating over all of `modules` multiple times. However, note that
   in a non-`module` file, this is identical to `modules`.
   -/
-  importAllModules : Array EffectiveImport := modules.filter (·.importAll)
+  importAllModules : Array EffectiveImport :=
+    if modules.all (·.importAll) then modules else modules.filter (·.importAll)
   /-- Module data for all imported modules. -/
   moduleData   : Array ModuleData := #[]
   deriving Nonempty
@@ -183,6 +185,19 @@ The index of a module name in the array equals the `ModuleIdx` for the same modu
 -/
 def EnvironmentHeader.moduleNames (header : EnvironmentHeader) : Array Name :=
   header.modules.map (·.module)
+
+/-- `true` iff the running process has Leaner's native `lean_turbo_*` and runtime fast-path
+symbols. Returns `false` in `stage0` (`LEAN_IS_STAGE0=1`) and when a stock upstream Lean binary
+compiles `stage1` under `scripts/build-version.sh` (`LEANER_STAGE0=1`). Compiled into a static
+`uint8_t` constant initialized once at startup (single L1 load, zero allocation, zero `IO.Ref`). -/
+private unsafe def hasTurboRuntimeUnsafe : Bool :=
+  if Internal.isStage0 () then
+    false
+  else
+    unsafeBaseIO (IO.getEnv "LEANER_STAGE0") != some "1"
+
+@[implemented_by hasTurboRuntimeUnsafe]
+def hasTurboRuntime : Bool := false
 
 namespace Kernel
 
@@ -298,7 +313,7 @@ opaque importedConstGetMemo? (m : @& Std.HashMap Name ConstantInfo) (n : @& Name
 
 /-- `m[n]?`, answered by the memo when `m` and `n` are persistent (S212). -/
 @[inline] def importedConstGet? (m : Std.HashMap Name ConstantInfo) (n : Name) : Option ConstantInfo :=
-  if Internal.isStage0 () then m[n]? else importedConstGetMemo? m n
+  if !hasTurboRuntime then m[n]? else importedConstGetMemo? m n
 
 @[export lean_turbo_imported_mod_idx_get_core]
 private def importedModIdxGetCore (m : Std.HashMap Name ModuleIdx) (n : Name) : Option ModuleIdx :=
@@ -309,7 +324,7 @@ opaque importedModIdxGetMemo? (m : @& Std.HashMap Name ModuleIdx) (n : @& Name) 
 
 /-- `m[n]?`, answered by the memo when `m` and `n` are persistent (S212). -/
 @[inline] def importedModIdxGet? (m : Std.HashMap Name ModuleIdx) (n : Name) : Option ModuleIdx :=
-  if Internal.isStage0 () then m[n]? else importedModIdxGetMemo? m n
+  if !hasTurboRuntime then m[n]? else importedModIdxGetMemo? m n
 
 @[extern "lean_turbo_imported_const_contains"]
 opaque importedConstContainsMemo (m : @& Std.HashMap Name ConstantInfo) (n : @& Name)
@@ -317,7 +332,7 @@ opaque importedConstContainsMemo (m : @& Std.HashMap Name ConstantInfo) (n : @& 
 
 /-- `m.contains n`, answered by the memo when `m` and `n` are persistent (S212). -/
 @[inline] def importedConstContains (m : Std.HashMap Name ConstantInfo) (n : Name) : Bool :=
-  if Internal.isStage0 () then m.contains n else importedConstContainsMemo m n fun m n => m.contains n
+  if !hasTurboRuntime then m.contains n else importedConstContainsMemo m n fun m n => m.contains n
 
 @[extern "lean_turbo_imported_names_contain"]
 opaque importedNamesContainMemo (as : @& Array Name) (n : @& Name) (core : @& (Array Name → Name → Bool)) : Bool
@@ -327,7 +342,7 @@ of an imported module, sorted by name. Most modules have no entries in a given e
 here, without the call. -/
 @[inline] def importedNamesContain (as : Array Name) (n : Name) : Bool :=
   if as.isEmpty then false
-  else if Internal.isStage0 () then as.binSearchContains n Name.quickLt
+  else if !hasTurboRuntime then as.binSearchContains n Name.quickLt
   else importedNamesContainMemo as n fun as n => as.binSearchContains n Name.quickLt
 
 @[extern "lean_turbo_imported_entries_find"]
@@ -341,7 +356,7 @@ with `binSearch`, so it allocates, and counts heartbeats, the same (most modules
 extension; built for every lookup, the key cost up to 0.25 % more heartbeats per row). -/
 @[inline] def importedEntriesFind {α : Type} (as : Array (Name × α)) (k : Name × α) : Option (Name × α) :=
   if as.isEmpty then none
-  else if Internal.isStage0 () then as.binSearch k (fun a b => Name.quickLt a.1 b.1)
+  else if !hasTurboRuntime then as.binSearch k (fun a b => Name.quickLt a.1 b.1)
   else importedEntriesFindMemo as k fun as k => as.binSearch k (fun a b => Name.quickLt a.1 b.1)
 
 namespace Environment
@@ -1456,6 +1471,90 @@ structure EnvExtension (σ : Type) where private mk ::
   replay?   : Option (ReplayFn σ)
   deriving Inhabited
 
+/-- While held, this thread does not see a `--turbo` worker's cancellation or deadline; plain `lean` has
+neither. -/
+@[extern "lean_turbo_hold"] private opaque turboHold (on : Bool) : BaseIO Unit
+
+/-- Private static sentinel placed in field 3 of `LazyExtSlot.lazy` so `isLazyExtSlot` can identify
+deferred slots in O(1) with zero false positives and zero out-of-bounds reads on any allocator. -/
+private def lazyExtSlotSentinel : NonScalar :=
+  unsafe unsafeCast ("__lean_lazy_ext_slot_sentinel__" : String)
+
+@[extern "lean_turbo_is_lazy_ext_slot"]
+private opaque isLazyExtSlot (slot : @& EnvExtensionState) (sentinel : @& NonScalar) : Bool
+
+@[extern "lean_turbo_is_lazy_ext_slot_forced"]
+private opaque isLazyExtSlotForced (slot : @& EnvExtensionState) (sentinel : @& NonScalar) : Bool
+
+/-- Stage0-safe O(1) lazy-slot check: returns `false` when interpreted by `stage0` or stock
+upstream `PREV_STAGE` (`!hasTurboRuntime`) so the interpreter never touches the new
+`lean_turbo_is_lazy_ext_slot` extern; in compiled `stage1`, checks a single L1 static byte. -/
+@[inline] private def isLazyExtSlotSafe (slot : @& EnvExtensionState) : Bool :=
+  if hasTurboRuntime then isLazyExtSlot slot lazyExtSlotSentinel else false
+
+/-- Stage0-safe O(1) check whether a `LazyExtSlot` has already been evaluated. -/
+@[inline] private def isLazyExtSlotForcedSafe (slot : @& EnvExtensionState) : Bool :=
+  if hasTurboRuntime then isLazyExtSlotForced slot lazyExtSlotSentinel else false
+
+/--
+Private wrapper stored in `Kernel.Environment.extensions[idx]` for Tier-2 pure persistent extensions
+whose imported state has not yet been forced.
+Layout invariant:
+- Constructor `lazy` has tag `1`, `4` object fields (`importedEntries`, `thunk`, `parent?`, `sentinel`),
+  and `0` scalar bytes.
+- Field `0` (`importedEntries`) sits at the exact same slot as `PersistentEnvExtensionState.importedEntries`,
+  allowing `getModuleEntries`/`getModuleIREntries` to read it directly without forcing `thunk`.
+-/
+private inductive LazyExtSlot where
+  | dummy
+  | lazy
+      (importedEntries : Array (Array EnvExtensionEntry))
+      (thunk           : Thunk EnvExtensionState)
+      (parent?         : Option EnvExtensionState)
+      (sentinel        : NonScalar)
+
+@[noinline] private def evalPureInIO {α β : Type} (f : α → β) (a : α) : BaseIO β :=
+  return f a
+
+/-- Runs a pure thunk body under `turboHold true` while preserving the caller's heartbeat count,
+so worker deadlines/cancellations cannot poison shared lazy extension thunks and on-demand forcing
+never charges the first requesting proof for import-time work. -/
+private unsafe def runLazyThunkWithHold {α : Type} (persist : Bool) (f : Unit → α) : α :=
+  unsafeBaseIO do
+    let hb ← IO.getNumHeartbeats
+    turboHold true
+    let res ← evalPureInIO f ()
+    turboHold false
+    IO.setNumHeartbeats hb
+    if persist then
+      Runtime.markPersistent res
+    else
+      return res
+
+private unsafe def forceLazySlotIfNeeded (slot : EnvExtensionState) : EnvExtensionState :=
+  if isLazyExtSlotSafe slot then
+    match (unsafeCast slot : LazyExtSlot) with
+    | .lazy _ thunk _ _ => thunk.get
+    | .dummy => slot
+  else
+    slot
+
+/-- Internal: builds a `LazyExtSlot` carrying `importedEntries`, a deferred `thunk` producing a
+forced `PersistentEnvExtensionState`, and an optional `parent?` slot restored in O(1) on `popScope`. -/
+unsafe def mkLazyExtSlot
+    (importedEntries : Array (Array EnvExtensionEntry))
+    (thunk : Thunk EnvExtensionState)
+    (parent? : Option EnvExtensionState) : EnvExtensionState :=
+  unsafeCast (LazyExtSlot.lazy importedEntries thunk parent? lazyExtSlotSentinel)
+
+/-- Internal: derives a new deferred `Thunk` from an existing lazy slot's `thunk` by mapping the
+underlying `PersistentEnvExtensionState.state` under `turboHold true` and heartbeat preservation. -/
+unsafe def mapLazySlotThunk (thunk : Thunk EnvExtensionState)
+    (f : EnvExtensionState → EnvExtensionState) : Thunk EnvExtensionState :=
+  Thunk.mk fun _ => runLazyThunkWithHold (persist := false) fun _ =>
+    let ps : Array (Array EnvExtensionEntry) × EnvExtensionState := unsafeCast thunk.get
+    unsafeCast (ps.1, f ps.2)
+
 namespace EnvExtension
 
 private builtin_initialize envExtensionsRef : IO.Ref (Array (EnvExtension EnvExtensionState)) ← IO.mkRef #[]
@@ -1492,7 +1591,7 @@ private unsafe def setStateImpl {σ} (ext : EnvExtension σ) (exts : Array EnvEx
 private unsafe def modifyStateImpl {σ : Type} (ext : EnvExtension σ) (exts : Array EnvExtensionState) (f : σ → σ) : Array EnvExtensionState :=
   if ext.idx < exts.size then
     exts.modify ext.idx fun s =>
-      let s : σ := unsafeCast s
+      let s : σ := unsafeCast (forceLazySlotIfNeeded s)
       let s : σ := f s
       unsafeCast s
   else
@@ -1502,9 +1601,72 @@ private unsafe def modifyStateImpl {σ : Type} (ext : EnvExtension σ) (exts : A
 
 private unsafe def getStateImpl {σ} [Inhabited σ] (ext : EnvExtension σ) (exts : Array EnvExtensionState) : σ :=
   if h : ext.idx < exts.size then
-    unsafeCast exts[ext.idx]
+    unsafeCast (forceLazySlotIfNeeded exts[ext.idx])
   else
     panic! invalidExtMsg
+
+private unsafe def getImportedEntriesImpl {σ} (ext : EnvExtension σ) (exts : Array EnvExtensionState) :
+    Array (Array EnvExtensionEntry) :=
+  if h : ext.idx < exts.size then
+    let slot := exts[ext.idx]
+    if isLazyExtSlotSafe slot then
+      match (unsafeCast slot : LazyExtSlot) with
+      | .lazy importedEntries _ _ _ => importedEntries
+      | .dummy => #[]
+    else
+      -- Field 0 of `PersistentEnvExtensionState` is `importedEntries`.
+      (unsafeCast slot : Array (Array EnvExtensionEntry) × EnvExtensionState).1
+  else
+    #[]
+
+private unsafe def isLazySlotAt {σ} (ext : EnvExtension σ) (exts : Array EnvExtensionState) : Bool :=
+  if h : ext.idx < exts.size then
+    isLazyExtSlotSafe exts[ext.idx]
+  else
+    false
+
+private unsafe def isSameLazySlot {σ} (ext : EnvExtension σ)
+    (oldExts newExts : Array EnvExtensionState) : Bool :=
+  if h1 : ext.idx < oldExts.size then
+    if h2 : ext.idx < newExts.size then
+      let oldSlot := oldExts[ext.idx]
+      ptrEq oldSlot newExts[ext.idx] && isLazyExtSlotSafe oldSlot
+    else false
+  else false
+
+private unsafe def modifyLazyOrForcedImpl {σ : Type} (ext : EnvExtension σ)
+    (exts : Array EnvExtensionState)
+    (onLazy : Array (Array EnvExtensionEntry) → Thunk EnvExtensionState →
+              Option EnvExtensionState → EnvExtensionState → EnvExtensionState)
+    (onForced : σ → σ) : Array EnvExtensionState :=
+  if ext.idx < exts.size then
+    exts.modify ext.idx fun slot =>
+      if isLazyExtSlotSafe slot then
+        match (unsafeCast slot : LazyExtSlot) with
+        | .lazy importedEntries thunk parent? _ =>
+          if isLazyExtSlotForcedSafe slot then
+            unsafeCast (onForced (unsafeCast thunk.get))
+          else
+            onLazy importedEntries thunk parent? slot
+        | .dummy => slot
+      else
+        unsafeCast (onForced (unsafeCast slot))
+  else
+    have : Inhabited (Array EnvExtensionState) := ⟨exts⟩
+    panic! invalidExtMsg
+
+/-- Internal helper for `ScopedEnvExtension`: transforms a deferred lazy extension slot without
+forcing it, or applies `onForced` to an ordinary forced state. -/
+def modifyLazyOrForced {σ : Type} (ext : EnvExtension σ) (env : Environment)
+    (onLazy : Array (Array EnvExtensionEntry) → Thunk EnvExtensionState →
+              Option EnvExtensionState → EnvExtensionState → EnvExtensionState)
+    (onForced : σ → σ) (asyncMode := ext.asyncMode) : Environment :=
+  match asyncMode with
+  | .local =>
+    { env with base.private.extensions := unsafe ext.modifyLazyOrForcedImpl env.base.private.extensions onLazy onForced }
+  | _ =>
+    env.modifyCheckedAsync fun kenv =>
+      { kenv with extensions := unsafe ext.modifyLazyOrForcedImpl kenv.extensions onLazy onForced }
 
 def mkInitialExtStates : IO (Array EnvExtensionState) := do
   let exts ← envExtensionsRef.get
@@ -1800,19 +1962,34 @@ details. When using the module system, `level` can be used to select the level o
 but is limited to the maximum level actually imported: `exported` on the cmdline and `server` in the
 language server. Higher levels will return the data of the maximum imported level.
 -/
+@[noinline] private unsafe def getModuleEntriesRawImpl {α σ : Type}
+    [Inhabited (PersistentEnvExtensionState α σ)]
+    (ext : EnvExtension (PersistentEnvExtensionState α σ)) (exts : Array EnvExtensionState) :
+    Array (Array α) :=
+  if h : ext.idx < exts.size then
+    let slot := exts[ext.idx]
+    if isLazyExtSlotSafe slot then
+      match (unsafeCast slot : LazyExtSlot) with
+      | .lazy importedEntries _ _ _ => unsafeCast importedEntries
+      | .dummy => (default : PersistentEnvExtensionState α σ).importedEntries
+    else
+      (unsafeCast slot : PersistentEnvExtensionState α σ).importedEntries
+  else
+    (panic! "invalid environment extension has been accessed" : PersistentEnvExtensionState α σ).importedEntries
+
 def getModuleEntries {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ)
     (env : Environment) (m : ModuleIdx) (level := OLeanLevel.exported) : Array α :=
   let exts := match level with
     | .exported => env.base.private.extensions
     | _         => env.serverBaseExts
-  -- safety: as in `getStateUnsafe`
-  unsafe (ext.toEnvExtension.getStateImpl exts).importedEntries[m]!
+  -- safety: reads `importedEntries` (field 0) directly without forcing lazy extension slots
+  unsafe (getModuleEntriesRawImpl ext.toEnvExtension exts)[m]!
 
 /-- Retrieves additional IR extension state for the interpreter. -/
 def getModuleIREntries {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ)
     (env : Environment) (m : ModuleIdx) : Array α :=
-  -- safety: as in `getStateUnsafe`
-  unsafe (ext.toEnvExtension.getStateImpl env.base.private.irBaseExts).importedEntries[m]!
+  -- safety: reads `importedEntries` (field 0) directly without forcing lazy extension slots
+  unsafe (getModuleEntriesRawImpl ext.toEnvExtension env.base.private.irBaseExts)[m]!
 
 def addEntry {α β σ : Type} (ext : PersistentEnvExtension α β σ) (env : Environment) (b : β)
     (asyncMode := ext.toEnvExtension.asyncMode) (asyncDecl : Name := .anonymous) : Environment :=
@@ -1837,6 +2014,23 @@ def modifyState {α β σ : Type} (ext : PersistentEnvExtension α β σ) (env :
 end PersistentEnvExtension
 
 builtin_initialize persistentEnvExtensionsRef : IO.Ref (Array (PersistentEnvExtension EnvExtensionEntry EnvExtensionEntry EnvExtensionState)) ← IO.mkRef #[]
+
+private structure PureExtInfo where
+  addImportedPure          : Array (Array EnvExtensionEntry) → EnvExtensionState
+  isScoped                 : Bool := false
+  emptyExportWhenUntouched : Bool := false
+  deriving Inhabited
+
+private builtin_initialize pureExtInfoRef : IO.Ref (Std.HashMap Name PureExtInfo) ← IO.mkRef {}
+
+/-- Internal: registers a pure (side-effect-free, `ImportM`-independent) `addImportedFn` for a
+persistent extension so `finalizePersistentExtensions` can execute Tier-1 extensions in parallel
+and defer Tier-2 extensions lazily via `LazyExtSlot`. -/
+def registerPurePersistentEnvExtension (name : Name)
+    (addImportedPure : Array (Array EnvExtensionEntry) → EnvExtensionState)
+    (isScoped := false) (emptyExportWhenUntouched := false) : IO Unit := do
+  if !hasTurboRuntime then return
+  pureExtInfoRef.modify (·.insert name { addImportedPure, isScoped, emptyExportWhenUntouched })
 
 -- Helper structure to enable cyclic default values of `exportEntriesFn` and `exportEntriesFnEx`.
 structure PersistentEnvExtensionDescrCore (α β σ : Type) where
@@ -1913,13 +2107,17 @@ Loads the module data from the given file names. The files must be (a prefix of)
 -/
 def readModuleDataParts (fnames : Array System.FilePath) :
     IO (Array (ModuleData × CompactedRegion)) := do
-  let mut depRegions : Array CompactedRegion := #[]
-  let mut result : Array (ModuleData × CompactedRegion) := #[]
-  for fname in fnames do
-    let part ← unsafe CompactedRegion.read (α := ModuleData) fname depRegions
-    result := result.push part
-    depRegions := depRegions.push part.2
-  return result
+  if !hasTurboRuntime then
+    let mut depRegions : Array CompactedRegion := #[]
+    let mut result : Array (ModuleData × CompactedRegion) := #[]
+    for fname in fnames do
+      let part ← unsafe CompactedRegion.read (α := ModuleData) fname depRegions
+      result := result.push part
+      depRegions := depRegions.push part.2
+    return result
+  match ← unsafe CompactedRegion.readModuleParts (α := ModuleData) fnames false with
+  | some parts => return parts
+  | none => unreachable!
 
 def saveModuleData (fname : System.FilePath) (mod : Name) (data : ModuleData) : IO Unit := do
   let _ ← unsafe CompactedRegion.save fname mod data #[] none
@@ -1969,13 +2167,21 @@ Returns an `OLeanEntries` of arrays mapping extension names to their exported da
 private def computeExtEntries (env : Environment) :
     IO (OLeanEntries (Array (Name × Array EnvExtensionEntry))) := do
   let pExts ← persistentEnvExtensionsRef.get
-  let allEntries := pExts.map fun pExt =>
+  let pureInfo ← if !hasTurboRuntime then pure {} else pureExtInfoRef.get
+  let allEntries := pExts.map fun (pExt : PersistentEnvExtension EnvExtensionEntry EnvExtensionEntry EnvExtensionState) =>
     let asyncMode := match pExt.toEnvExtension.asyncMode with
       | .async _ => .sync
       | m => m
-    let state := pExt.getState (asyncMode := asyncMode) env
-    let oe := pExt.exportEntriesFn env state
-    (pExt.name, oe)
+    let exts := match asyncMode with
+      | .sync => env.checked.get.extensions
+      | _ => env.base.private.extensions
+    if (unsafe pExt.toEnvExtension.isLazySlotAt exts) &&
+        (pureInfo[pExt.name]?.map (·.emptyExportWhenUntouched)).getD false then
+      (pExt.name, .uniform #[])
+    else
+      let state := pExt.getState (asyncMode := asyncMode) env
+      let oe := pExt.exportEntriesFn env state
+      (pExt.name, oe)
   let filterNonEmpty (level : OLeanLevel) :=
     allEntries.filterMap fun (name, oe) => do
       let ents := oe.get level
@@ -2066,21 +2272,116 @@ private def setImportedEntries (states : Array EnvExtensionState) (mods : Array 
     IO (Array EnvExtensionState) := do
   let extDescrs ← persistentEnvExtensionsRef.get
   if startingAt ≥ extDescrs.size then return states
+  let count := extDescrs.size - startingAt
   let emptyEntries := Array.replicate mods.size (#[] : Array EnvExtensionEntry)
-  let mut imported := Array.replicate extDescrs.size emptyEntries
+  let mut imported := Array.replicate count emptyEntries
   let extNameIdx ← match extNameIdx? with
     | some idx => pure idx
     | none => mkExtNameMap startingAt
   for h : modIdx in *...mods.size do
     for (extName, entries) in mods[modIdx].entries do
-      if let some entryIdx := extNameIdx[extName]? then
-        imported := imported.modify entryIdx (·.set! modIdx entries)
+      if !entries.isEmpty then
+        if let some entryIdx := extNameIdx[extName]? then
+          if entryIdx ≥ startingAt then
+            let relIdx := entryIdx - startingAt
+            imported := imported.modify relIdx (·.set! modIdx entries)
   let mut states := states
   for h : idx in startingAt...extDescrs.size do
     -- safety: as in `modifyState`
     states := unsafe extDescrs[idx].toEnvExtension.modifyStateImpl states fun s =>
-      { s with importedEntries := imported[idx]! }
+      { s with importedEntries := imported[idx - startingAt]! }
   return states
+
+/-- Single-pass `setImportedEntries` that also records `(modIdx, extName, entries)` triples whose
+extension name was not yet registered (user-defined extensions registered later by `runInitAttrs`),
+avoiding a second scan over all imported `.olean` `ModuleData.entries` arrays. -/
+private def setImportedEntriesWithUnmatched (states : Array EnvExtensionState) (mods : Array ModuleData)
+    (extNameIdx : Std.HashMap Name Nat) :
+    IO (Array EnvExtensionState × Array (Nat × Name × Array EnvExtensionEntry)) := do
+  let extDescrs ← persistentEnvExtensionsRef.get
+  if extDescrs.isEmpty then return (states, #[])
+  let emptyEntries := Array.replicate mods.size (#[] : Array EnvExtensionEntry)
+  let mut imported := Array.replicate extDescrs.size emptyEntries
+  let mut unmatched : Array (Nat × Name × Array EnvExtensionEntry) := #[]
+  for h : modIdx in *...mods.size do
+    for (extName, entries) in mods[modIdx].entries do
+      if !entries.isEmpty then
+        if let some entryIdx := extNameIdx[extName]? then
+          imported := imported.modify entryIdx (·.set! modIdx entries)
+        else
+          unmatched := unmatched.push (modIdx, extName, entries)
+  let mut states := states
+  for h : idx in *...extDescrs.size do
+    states := unsafe extDescrs[idx].toEnvExtension.modifyStateImpl states fun s =>
+      { s with importedEntries := imported[idx]! }
+  return (states, unmatched)
+
+/-- Populates `importedEntries` for newly registered user extensions (`startingAt..`) directly from
+the `unmatched` entries collected during the initial `setImportedEntriesWithUnmatched` pass. -/
+private def setImportedEntriesFromUnmatched (states : Array EnvExtensionState) (numMods : Nat)
+    (startingAt : Nat) (unmatched : Array (Nat × Name × Array EnvExtensionEntry)) :
+    IO (Array EnvExtensionState) := do
+  let extDescrs ← persistentEnvExtensionsRef.get
+  if startingAt ≥ extDescrs.size then return states
+  let count := extDescrs.size - startingAt
+  let emptyEntries := Array.replicate numMods (#[] : Array EnvExtensionEntry)
+  let mut imported := Array.replicate count emptyEntries
+  let extNameIdx ← mkExtNameMap startingAt
+  for (modIdx, extName, entries) in unmatched do
+    if let some entryIdx := extNameIdx[extName]? then
+      if entryIdx ≥ startingAt then
+        let relIdx := entryIdx - startingAt
+        imported := imported.modify relIdx (·.set! modIdx entries)
+  let mut states := states
+  for h : idx in startingAt...extDescrs.size do
+    states := unsafe extDescrs[idx].toEnvExtension.modifyStateImpl states fun s =>
+      { s with importedEntries := imported[idx - startingAt]! }
+  return states
+
+/-- Builds `irBaseExts` by cloning only the extensions touched by modules where `irData[i]` differs
+from `moduleData[i]` (`!ptrEq`). For legacy non-`module` libraries (e.g., ~90% of Mathlib),
+`irData[i]` is pointer-identical to `moduleData[i]`, avoiding redundant scans and array clones. -/
+private def setImportedEntriesDelta (extensions : Array EnvExtensionState)
+    (moduleData irData : Array ModuleData) (extNameIdx : Std.HashMap Name Nat) :
+    IO (Array EnvExtensionState) := do
+  let extDescrs ← persistentEnvExtensionsRef.get
+  if extDescrs.isEmpty then return extensions
+  let mut diffIdxs : Array Nat := #[]
+  for i in *...moduleData.size do
+    if h : i < irData.size then
+      unless unsafe ptrEq moduleData[i]! irData[i] do
+        diffIdxs := diffIdxs.push i
+    else
+      diffIdxs := diffIdxs.push i
+  if diffIdxs.isEmpty && moduleData.size == irData.size then
+    return extensions
+  let mut patched : Array (Option (Array (Array EnvExtensionEntry))) :=
+    Array.replicate extDescrs.size none
+  let getArr (patched : Array (Option (Array (Array EnvExtensionEntry)))) (entryIdx : Nat) :
+      Array (Array EnvExtensionEntry) :=
+    match patched[entryIdx]! with
+    | some arr => arr
+    | none => unsafe extDescrs[entryIdx]!.toEnvExtension.getImportedEntriesImpl extensions
+  for modIdx in diffIdxs do
+    for (extName, entries) in moduleData[modIdx]!.entries do
+      if !entries.isEmpty then
+        if let some entryIdx := extNameIdx[extName]? then
+          let arr := getArr patched entryIdx
+          patched := patched.set! entryIdx none
+          patched := patched.set! entryIdx (some (arr.set! modIdx #[]))
+    if h : modIdx < irData.size then
+      for (extName, entries) in irData[modIdx].entries do
+        if !entries.isEmpty then
+          if let some entryIdx := extNameIdx[extName]? then
+            let arr := getArr patched entryIdx
+            patched := patched.set! entryIdx none
+            patched := patched.set! entryIdx (some (arr.set! modIdx entries))
+  let mut irExts := extensions
+  for h : idx in *...extDescrs.size do
+    if let some arr := patched[idx]! then
+      irExts := unsafe extDescrs[idx].toEnvExtension.modifyStateImpl irExts fun s =>
+        { s with importedEntries := arr }
+  return irExts
 
 set_option compiler.ignoreBorrowAnnotation true in
 /--
@@ -2106,35 +2407,109 @@ private def ensureExtensionsArraySize (env : Environment) : IO Environment := do
   let exts ← EnvExtension.ensureExtensionsArraySize env.base.private.extensions
   return env.modifyCheckedAsync ({ · with extensions := exts })
 
-private partial def finalizePersistentExtensions (env : Environment) (mods : Array ModuleData) (opts : Options) : IO Environment := do
-  loop 0 env
+/-- Tier-1 always-needed pure extensions materialized eagerly (in parallel before `fork()`) so
+pool workers share them via CoW instead of rebuilding them per worker. All other pure extensions
+remain lazy (`LazyExtSlot`) until first accessed. -/
+private def isTier1PureExt (name : Name) : Bool :=
+  name == `Lean.Meta.instanceExtension ||
+  name == `Lean.Meta.defaultInstanceExtension ||
+  name == `Lean.Meta.simpExtension ||
+  name == `Lean.Meta.congrExtension ||
+  name == `Lean.Meta.coeExt ||
+  name == `Lean.aliasExtension ||
+  name == `Lean.classExtension ||
+  (match name with | .str _ "namespacesExt" => true | _ => false)
+
+private def launchTier1Tasks
+    (env : Environment)
+    (pExtDescrs : Array (PersistentEnvExtension EnvExtensionEntry EnvExtensionEntry EnvExtensionState))
+    (pureInfo : Std.HashMap Name PureExtInfo)
+    (lo hi : Nat) (parallel : Bool) : IO (Std.HashMap Nat (Task EnvExtensionState)) := do
+  if !parallel then return {}
+  let mut tasks : Std.HashMap Nat (Task EnvExtensionState) := {}
+  let hi := min hi pExtDescrs.size
+  for i in lo...hi do
+    let extDescr := pExtDescrs[i]!
+    if isTier1PureExt extDescr.name then
+      if let some info := pureInfo[extDescr.name]? then
+        let importedEntries := unsafe extDescr.toEnvExtension.getImportedEntriesImpl env.base.private.extensions
+        let t := Task.spawn (prio := .default) fun _ => info.addImportedPure importedEntries
+        tasks := tasks.insert i t
+  return tasks
+
+private partial def finalizePersistentExtensions (env : Environment) (mods : Array ModuleData) (opts : Options)
+    (leakEnv : Bool := false)
+    (unmatched? : Option (Array (Nat × Name × Array EnvExtensionEntry)) := none) : IO Environment := do
+  let pExtDescrs0 ← persistentEnvExtensionsRef.get
+  let pureInfo0 ← if !hasTurboRuntime then pure {} else pureExtInfoRef.get
+  let parallel := mods.size ≥ 16
+  -- Find `regularInitAttr` boundary so Phase A Tier-1 tasks run before `runInitAttrs` and
+  -- Phase C Tier-1 tasks (`instanceExtension`, `simpExtension`, `congrExtension`, ...) overlap
+  -- in parallel with `parserExtension` and `KeyedDeclsAttribute` right after `runInitAttrs`.
+  let initIdx := pExtDescrs0.findIdx? (·.name == `Lean.regularInitAttr) |>.getD pExtDescrs0.size
+  let phaseATasks ← launchTier1Tasks env pExtDescrs0 pureInfo0 0 initIdx parallel
+  loop 0 env pureInfo0 phaseATasks parallel
 where
-  loop (i : Nat) (env : Environment) : IO Environment := do
+  loop (i : Nat) (env : Environment) (pureInfo : Std.HashMap Name PureExtInfo)
+      (tier1Tasks : Std.HashMap Nat (Task EnvExtensionState)) (parallel : Bool) : IO Environment := do
     -- Recall that the size of the array stored `persistentEnvExtensionRef` may increase when we import user-defined environment extensions.
     let pExtDescrs ← persistentEnvExtensionsRef.get
     if h : i < pExtDescrs.size then
       let extDescr := pExtDescrs[i]
-      -- Use `sync` to avoid `async` checks; there is only one environment branch at this point
-      -- anyway.
-      let s := extDescr.toEnvExtension.getState (asyncMode := .sync) env
-      let prevSize := (← persistentEnvExtensionsRef.get).size
-      let prevAttrSize ← getNumBuiltinAttributes
-      let newState ← extDescr.addImportedFn s.importedEntries { env := env, opts := opts }
-      let mut env := extDescr.toEnvExtension.setState (asyncMode := .sync) env { s with state := newState }
-      if extDescr.name == `Lean.regularInitAttr then
-        -- Run `[init]` attributes now. We do this after `setState` so `runInitAttrs` can access
-        -- `getModule(IR)Entries` but we should also do it before attempting to run user-defined
-        -- extensions further down in `pExtDescrs` so they can access initialized declarations.
-        runInitAttrs env opts
-      env ← ensureExtensionsArraySize env
-      if (← persistentEnvExtensionsRef.get).size > prevSize || (← getNumBuiltinAttributes) > prevAttrSize then
-        -- This branch is executed when `pExtDescrs[i]` is the extension associated with the `init` attribute, and
-        -- a user-defined persistent extension is imported.
-        -- Thus, we invoke `setImportedEntries` to update the array `importedEntries` with the entries for the new extensions.
-        env := env.setCheckedSync { env.base.private with extensions := (← setImportedEntries env.base.private.extensions mods prevSize) }
-        -- See comment at `updateEnvAttributesRef`
-        env ← updateEnvAttributes env
-      loop (i + 1) env
+      let mut env := env
+      let mut pureInfo := pureInfo
+      let mut tier1Tasks := tier1Tasks
+      if let some info := pureInfo[extDescr.name]? then
+        let importedEntries := unsafe extDescr.toEnvExtension.getImportedEntriesImpl env.base.private.extensions
+        if let some t := tier1Tasks[i]? then
+          let newState := t.get
+          env := extDescr.toEnvExtension.setState (asyncMode := .sync) env { importedEntries, state := newState }
+        else if isTier1PureExt extDescr.name then
+          let newState := info.addImportedPure importedEntries
+          env := extDescr.toEnvExtension.setState (asyncMode := .sync) env { importedEntries, state := newState }
+        else
+          -- Tier-2 pure extension: install a zero-ABI `LazyExtSlot` (forced on first access under
+          -- `turboHold true` with heartbeat preservation).
+          let thunk : Thunk EnvExtensionState := Thunk.mk fun _ =>
+            unsafe runLazyThunkWithHold (persist := leakEnv) fun _ =>
+              let st := info.addImportedPure importedEntries
+              let ps : PersistentEnvExtensionState EnvExtensionEntry EnvExtensionState :=
+                { importedEntries, state := st }
+              unsafeCast ps
+          let lazySlot := unsafe mkLazyExtSlot importedEntries thunk none
+          let exts := unsafe extDescr.toEnvExtension.setStateImpl env.base.private.extensions (unsafeCast lazySlot)
+          env := env.setCheckedSync { env.base.private with extensions := exts }
+      else
+        -- Use `sync` to avoid `async` checks; there is only one environment branch at this point
+        -- anyway.
+        let s := extDescr.toEnvExtension.getState (asyncMode := .sync) env
+        let prevSize := (← persistentEnvExtensionsRef.get).size
+        let prevAttrSize ← getNumBuiltinAttributes
+        let newState ← extDescr.addImportedFn s.importedEntries { env := env, opts := opts }
+        env := extDescr.toEnvExtension.setState (asyncMode := .sync) env { s with state := newState }
+        if extDescr.name == `Lean.regularInitAttr then
+          -- Run `[init]` attributes now. We do this after `setState` so `runInitAttrs` can access
+          -- `getModule(IR)Entries` but we should also do it before attempting to run user-defined
+          -- extensions further down in `pExtDescrs` so they can access initialized declarations.
+          runInitAttrs env opts
+        env ← ensureExtensionsArraySize env
+        if (← persistentEnvExtensionsRef.get).size > prevSize || (← getNumBuiltinAttributes) > prevAttrSize then
+          -- This branch is executed when `pExtDescrs[i]` is the extension associated with the `init` attribute, and
+          -- a user-defined persistent extension is imported.
+          -- Thus, we invoke `setImportedEntries` to update the array `importedEntries` with the entries for the new extensions.
+          let exts ← match unmatched? with
+            | some unmatched =>
+              setImportedEntriesFromUnmatched env.base.private.extensions mods.size prevSize unmatched
+            | none =>
+              setImportedEntries env.base.private.extensions mods prevSize
+          env := env.setCheckedSync { env.base.private with extensions := exts }
+          -- See comment at `updateEnvAttributesRef`
+          env ← updateEnvAttributes env
+          pureInfo ← if !hasTurboRuntime then pure {} else pureExtInfoRef.get
+        if extDescr.name == `Lean.regularInitAttr then
+          let pExtDescrsNow ← persistentEnvExtensionsRef.get
+          tier1Tasks ← launchTier1Tasks env pExtDescrsNow pureInfo (i + 1) pExtDescrsNow.size parallel
+      loop (i + 1) env pureInfo tier1Tasks parallel
     else
       return env
 
@@ -2223,10 +2598,22 @@ private def readRegionIfExists (fname : System.FilePath) (deps : Array Compacted
 
 private def readModuleDataPartsOfMod (mod : Name) (mFile : System.FilePath) :
     IO (Array (ModuleData × CompactedRegion)) := do
-  let some main ← readRegionIfExists mFile #[]
+  if !hasTurboRuntime then
+    let some main ← readRegionIfExists mFile #[]
+      | throw <| IO.userError s!"object file '{mFile}' of module {mod} does not exist"
+    if !main.1.isModule then
+      return #[main]
+    let sFile := OLeanLevel.server.adjustFileName mFile
+    let server ← unsafe CompactedRegion.read (α := ModuleData) sFile #[main.2]
+    let pFile := OLeanLevel.private.adjustFileName mFile
+    let priv ← unsafe CompactedRegion.read (α := ModuleData) pFile #[main.2, server.2]
+    return #[main, server, priv]
+  let some mainParts ← unsafe CompactedRegion.readModuleParts (α := ModuleData) #[mFile] true
+    | throw <| IO.userError s!"object file '{mFile}' of module {mod} does not exist"
+  let some (main : ModuleData × CompactedRegion) := mainParts[0]?
     | throw <| IO.userError s!"object file '{mFile}' of module {mod} does not exist"
   if !main.1.isModule then
-    return #[main]
+    return mainParts
   -- Opportunistically load all available parts.
   -- Necessary because the import level may be upgraded a later import.
   let sFile := OLeanLevel.server.adjustFileName mFile
@@ -2237,14 +2624,14 @@ private def readModuleDataPartsOfMod (mod : Name) (mFile : System.FilePath) :
 
 private def readIRPartsOfMod (mFile : System.FilePath) : IO (Array (ModuleData × CompactedRegion)) := do
   let irSigFile := mFile.withExtension "ir.sig"
-  -- TODO: we don't (necessarily) know whether the module is a `module` or not, but file existence
-  -- checks are not great in the face of module-ness changes
-  let some irSig ← readRegionIfExists irSigFile #[] | return #[]
-  -- Opportunistically load all available parts.
-  -- Necessary because the import level may be upgraded a later import.
   let irFile := mFile.withExtension "ir"
-  let ir ← unsafe CompactedRegion.read (α := ModuleData) irFile #[irSig.2]
-  return #[irSig, ir]
+  if !hasTurboRuntime then
+    let some irSig ← readRegionIfExists irSigFile #[] | return #[]
+    let ir ← unsafe CompactedRegion.read (α := ModuleData) irFile #[irSig.2]
+    return #[irSig, ir]
+  match ← unsafe CompactedRegion.readModuleParts (α := ModuleData) #[irSigFile, irFile] true with
+  | some parts => return parts
+  | none => return #[]
 
 -- Package selection is stable during one import traversal; keep the cache local so later
 -- imports see changes to the search path or package directories.
@@ -2258,6 +2645,113 @@ private def findOLeanCached (roots : IO.Ref (Std.HashMap Name System.FilePath))
   roots.modify (·.insert pkg root)
   return modToFilePath root suffix "olean"
 
+private abbrev PreloadedModParts :=
+  Array (ModuleData × CompactedRegion) × Array (ModuleData × CompactedRegion)
+
+private def parseEnvNat? (s : String) : Option Nat := Id.run do
+  if s.isEmpty then return none
+  let mut acc := 0
+  for b in s.toUTF8 do
+    if b < 48 || b > 57 then return none
+    acc := acc * 10 + (b.toNat - 48)
+  return some acc
+
+private def importNumWorkers : IO Nat := do
+  let defaultNumWorkers := min (System.Platform.Internal.getHardwareConcurrency ()).toNat 6
+  return max 1 <|
+    ((← IO.getEnv "LEAN_IMPORT_WORKERS").bind parseEnvNat?).getD defaultNumWorkers
+
+private def resolveWithRoots (roots : Std.HashMap Name System.FilePath) (mod : Name) :
+    IO System.FilePath := do
+  let pkg := mod.getRoot
+  if let some root := roots[pkg]? then
+    return modToFilePath root (mod.replacePrefix pkg .anonymous) "olean"
+  findOLean mod
+
+private def loadOnePreloadedMod (arts : NameMap ImportArtifacts)
+    (roots : Std.HashMap Name System.FilePath) (globalLevel : OLeanLevel)
+    (mod : Name) (needsData needsIR : Bool) : IO PreloadedModParts := do
+  let parts ←
+    if !needsData then pure #[]
+    else if let some a := arts.find? mod then
+      readModuleDataParts (a.oleanParts (inServer := globalLevel ≥ .server))
+    else
+      readModuleDataPartsOfMod mod (← resolveWithRoots roots mod)
+  let hasNonModuleData := parts[0]?.any (!·.1.isModule)
+  let irParts ←
+    if !needsIR || hasNonModuleData then pure #[]
+    else if let some a := arts.find? mod then
+      readModuleDataParts a.irParts
+    else
+      readIRPartsOfMod (← resolveWithRoots roots mod)
+  return (parts, irParts)
+
+private def freePreloadedParts (p : PreloadedModParts) : IO Unit := do
+  for (_, r) in p.1 do unsafe r.free
+  for (_, r) in p.2 do unsafe r.free
+
+/-- BFS-wave parallel preloader for `.private` imports (where every transitively reachable module
+unconditionally needs data and conditional IR). Errors are captured per module so DFS re-throws in
+exact deterministic order, and unconsumed regions are freed on error. -/
+private def preloadPrivateImports (imports : @& Array Import) (arts : NameMap ImportArtifacts)
+    (existing : Std.HashMap Name ImportedModule)
+    (rootsRef : IO.Ref (Std.HashMap Name System.FilePath)) (numWorkers : Nat) :
+    IO (Std.HashMap Name (Except IO.Error PreloadedModParts)) := do
+  let mut seen : Std.HashSet Name := {}
+  let mut frontier : Array Name := #[]
+  for i in imports do
+    unless seen.contains i.module || existing.contains i.module do
+      seen := seen.insert i.module
+      frontier := frontier.push i.module
+  let mut preloaded : Std.HashMap Name (Except IO.Error PreloadedModParts) := {}
+  while !frontier.isEmpty do
+    -- Pre-resolve distinct root package paths serially so worker tasks read an immutable map.
+    let mut roots ← rootsRef.get
+    for mod in frontier do
+      if (arts.find? mod).isNone then
+        let pkg := mod.getRoot
+        unless roots.contains pkg do
+          try
+            let root := (← findOLean pkg).withExtension ""
+            roots := roots.insert pkg root
+          catch _ => pure ()
+    rootsRef.set roots
+    let mut waveResults : Array (Name × Except IO.Error PreloadedModParts) := #[]
+    if numWorkers ≤ 1 || frontier.size < 4 then
+      waveResults := Array.emptyWithCapacity frontier.size
+      for mod in frontier do
+        let res ← (loadOnePreloadedMod arts roots .private mod true true).toBaseIO
+        waveResults := waveResults.push (mod, res)
+    else
+      let wCount := min numWorkers (frontier.size / 2)
+      let mut tasks : Array (Task (Except IO.Error (Array (Name × Except IO.Error PreloadedModParts)))) :=
+        Array.emptyWithCapacity wCount
+      for w in 0...wCount do
+        let t ← IO.asTask do
+          let mut out : Array (Name × Except IO.Error PreloadedModParts) := #[]
+          let mut idx := w
+          while idx < frontier.size do
+            let mod := frontier[idx]!
+            let res ← (loadOnePreloadedMod arts roots .private mod true true).toBaseIO
+            out := out.push (mod, res)
+            idx := idx + wCount
+          return out
+        tasks := tasks.push t
+      for t in tasks do
+        waveResults := waveResults ++ (← IO.ofExcept t.get)
+    let mut nextFrontier : Array Name := #[]
+    for (mod, res) in waveResults do
+      preloaded := preloaded.insert mod res
+      if let .ok (parts, irParts) := res then
+        let main? := parts[0]?.map (·.1) <|> irParts.back?.map (·.1)
+        if let some main := main? then
+          for imp in main.imports do
+            unless seen.contains imp.module || existing.contains imp.module do
+              seen := seen.insert imp.module
+              nextFrontier := nextFrontier.push imp.module
+    frontier := nextFrontier
+  return preloaded
+
 partial def importModulesCore
     (imports : Array Import) (globalLevel : OLeanLevel := .private)
     (arts : NameMap ImportArtifacts := {}) (isExported : Bool := globalLevel < .private)
@@ -2266,8 +2760,26 @@ partial def importModulesCore
     (loadIRSig : Bool := false) :
     ImportStateM Unit := do
   let roots ← IO.mkRef ({} : Std.HashMap Name System.FilePath)
-  go (findOLeanCached roots) imports (importAll := true) (isExported := isExported)
-    (needsData := true) (needsIRTrans := false)
+  let numWorkers ← importNumWorkers
+  let preloadedMap ←
+    if globalLevel == .private && numWorkers > 1 then
+      preloadPrivateImports imports arts (← get).moduleNameMap roots numWorkers
+    else
+      pure {}
+  let preloadedRef ← IO.mkRef preloadedMap
+  try
+    go (findOLeanCached roots) roots preloadedRef numWorkers imports (importAll := true)
+      (isExported := isExported) (needsData := true) (needsIRTrans := false)
+  catch e =>
+    let rem ← preloadedRef.swap {}
+    for (_, res) in rem do
+      if let .ok p := res then
+        freePreloadedParts p
+    throw e
+  let rem ← preloadedRef.swap {}
+  for (_, res) in rem do
+    if let .ok p := res then
+      freePreloadedParts p
   if globalLevel < .private then
     for i in imports do
       if let some mod := (← get).moduleNameMap[i.module]?.bind (·.mainModule?) then
@@ -2330,8 +2842,56 @@ When neither `needsIR(A)` nor `A != none` is true, the module is not visited at 
 the module map.
 -/
 where
-  go (resolve : Name → IO System.FilePath) (imports : Array Import)
+  go (resolve : Name → IO System.FilePath)
+      (rootsRef : IO.Ref (Std.HashMap Name System.FilePath))
+      (preloadedRef : IO.Ref (Std.HashMap Name (Except IO.Error PreloadedModParts)))
+      (numWorkers : Nat)
+      (imports : Array Import)
       (importAll isExported needsData needsIRTrans : Bool) := do
+    -- In `module` mode (`globalLevel < .private`), preload batches of ≥ 4 unvisited imports in parallel.
+    if globalLevel < .private && numWorkers > 1 && imports.size ≥ 4 then
+      let curMap := (← get).moduleNameMap
+      let curPre ← preloadedRef.get
+      let mut batch : Array (Name × Bool × Bool) := #[]
+      let mut batchSeen : Std.HashSet Name := {}
+      for i in imports do
+        let nd := needsData && (i.isExported || importAll)
+        let ia := importAll && i.importAll
+        let nirT := needsIRTrans || (!loadIRSig && nd && i.isMeta)
+        let nir := nirT || ia || globalLevel > .exported || (loadIRSig && nd)
+        if nd && !curMap.contains i.module && !curPre.contains i.module && !batchSeen.contains i.module then
+          batchSeen := batchSeen.insert i.module
+          batch := batch.push (i.module, nd, nir)
+      if batch.size ≥ 4 then
+        let mut roots ← rootsRef.get
+        for (mod, _, _) in batch do
+          if (arts.find? mod).isNone then
+            let pkg := mod.getRoot
+            unless roots.contains pkg do
+              try
+                let root := (← findOLean pkg).withExtension ""
+                roots := roots.insert pkg root
+              catch _ => pure ()
+        rootsRef.set roots
+        let wCount := min numWorkers (batch.size / 2)
+        let mut tasks : Array (Task (Except IO.Error (Array (Name × Except IO.Error PreloadedModParts)))) :=
+          Array.emptyWithCapacity wCount
+        for w in 0...wCount do
+          let t ← IO.asTask do
+            let mut out : Array (Name × Except IO.Error PreloadedModParts) := #[]
+            let mut idx := w
+            while idx < batch.size do
+              let (mod, nd, nir) := batch[idx]!
+              let res ← (loadOnePreloadedMod arts roots globalLevel mod nd nir).toBaseIO
+              out := out.push (mod, res)
+              idx := idx + wCount
+            return out
+          tasks := tasks.push t
+        let mut merged ← preloadedRef.swap {}
+        for t in tasks do
+          for (mod, res) in (← IO.ofExcept t.get) do
+            merged := merged.insert mod res
+        preloadedRef.set merged
     for i in imports do
       -- `B > none`?
       let needsData := needsData && (i.isExported || importAll)
@@ -2355,7 +2915,7 @@ where
 
       let goRec mod := do
         if let some mod := mod.mainModule? then
-          go resolve (importAll := importAll) (isExported := isExported) (needsData := needsData) (needsIRTrans := needsIRTrans) mod.imports
+          go resolve rootsRef preloadedRef numWorkers (importAll := importAll) (isExported := isExported) (needsData := needsData) (needsIRTrans := needsIRTrans) mod.imports
 
       if let some mod := (← get).moduleNameMap[i.module]? then
         -- when module is already imported, bump flags
@@ -2366,7 +2926,8 @@ where
         let needsIR := needsIRTrans || importAll || (loadIRSig && needsData)
         let irPhases := if irPhases == mod.irPhases then irPhases else .all
         let parts ← if needsData && mod.parts.isEmpty then loadData resolve i else pure mod.parts
-        let irParts ← if needsIR && mod.irParts.isEmpty then loadIR resolve i else pure mod.irParts
+        let hasNonModuleData := parts[0]?.any (!·.1.isModule)
+        let irParts ← if needsIR && mod.irParts.isEmpty && !hasNonModuleData then loadIR resolve i else pure mod.irParts
         if importAll != mod.importAll || isExported != mod.isExported ||
             needsIRTrans != mod.needsIRTrans || needsData != mod.hasData || irPhases != mod.irPhases then
           modify fun s => { s with moduleNameMap := s.moduleNameMap.insert i.module { mod with
@@ -2376,8 +2937,22 @@ where
         continue
 
       -- newly discovered module
-      let parts ← if needsData then loadData resolve i else pure #[]
-      let irParts ← if needsIR then loadIR resolve i else pure #[]
+      let pre? ← preloadedRef.modifyGet fun m =>
+        match m[i.module]? with
+        | some v => (some v, m.erase i.module)
+        | none => (none, m)
+      let (parts, irParts) ← match pre? with
+        | some (.ok (p, ir)) =>
+          let parts ← if needsData && p.isEmpty then loadData resolve i else pure p
+          let hasNonModuleData := parts[0]?.any (!·.1.isModule)
+          let irParts ← if needsIR && ir.isEmpty && !hasNonModuleData then loadIR resolve i else pure ir
+          pure (parts, irParts)
+        | some (.error e) => throw e
+        | none =>
+          let parts ← if needsData then loadData resolve i else pure #[]
+          let hasNonModuleData := parts[0]?.any (!·.1.isModule)
+          let irParts ← if needsIR && !hasNonModuleData then loadIR resolve i else pure #[]
+          pure (parts, irParts)
       let mod := { i with importAll, isExported, irPhases, parts, irParts, needsIRTrans, hasData := needsData }
       goRec mod
       modify fun s => { s with
@@ -2511,6 +3086,35 @@ private def appendImportConstants (s : ImportState) (moduleData irData : Array M
 
   return { indices := const2ModIdx, constants := privateConstantMap }
 
+@[extern "lean_turbo_build_import_constants"]
+private opaque buildImportConstantsNative
+    (moduleData : @& Array ModuleData)
+    (irData : @& Array ModuleData)
+    (numConstBuckets : USize)
+    (numIdxBuckets : USize)
+    (premarkPersistent : Bool) :
+    Std.HashMap Name ConstantInfo × Std.HashMap Name ModuleIdx × Array (Nat × Name × ConstantInfo)
+
+/-- Sharded-parallel native builder for fresh (`start == 0`) import constant maps, preserving
+exact `Std.HashMap` bucket counts, `AssocList.cons` order, and duplicate resolution. -/
+private def buildFreshImportConstants (s : ImportState) (moduleData irData : Array ModuleData)
+    (numConsts numExtra : Nat) (premarkPersistent : Bool) : IO ImportConstantMaps := do
+  if !hasTurboRuntime then
+    return ← appendImportConstants s moduleData irData 0 (emptyImportConstantMaps numConsts numExtra)
+  let numConstBuckets := (Std.DHashMap.Internal.numBucketsForCapacity numConsts).nextPowerOfTwo
+  let numIdxBuckets := (Std.DHashMap.Internal.numBucketsForCapacity (numConsts + numExtra)).nextPowerOfTwo
+  let (privateConstantMap0, const2ModIdx, dups) :=
+    buildImportConstantsNative moduleData irData numConstBuckets.toUSize numIdxBuckets.toUSize premarkPersistent
+  let mut privateConstantMap := privateConstantMap0
+  for (modIdx, cname, cinfo) in dups do
+    let some cinfoPrev := privateConstantMap[cname]?
+      | throw <| IO.userError s!"import {s.moduleNames[modIdx]!} failed, lost constant '{cname}'"
+    if subsumesInfo privateConstantMap cinfo cinfoPrev then
+      privateConstantMap := privateConstantMap.insert cname cinfo
+    else if !subsumesInfo privateConstantMap cinfoPrev cinfo then
+      throwAlreadyImported s const2ModIdx modIdx cname
+  return { indices := const2ModIdx, constants := privateConstantMap }
+
 /-- Imported constants for an ordered prefix of a legacy source header. The captured
 module records also keep their mapped regions alive through the retained traversal. -/
 structure ImportPrefixAssembly where
@@ -2526,7 +3130,7 @@ def prepareImportPrefixAssembly (s : ImportState) : IO ImportPrefixAssembly := d
   let modules : Array ImportedModule := s.moduleNames.filterMap (s.moduleNameMap[·]?)
   let (moduleData, irData) ← importDataArrays modules false
   let (numConsts, numExtra) := importConstantCounts moduleData irData
-  let maps ← appendImportConstants s moduleData irData 0 (emptyImportConstantMaps numConsts numExtra)
+  let maps ← buildFreshImportConstants s moduleData irData numConsts numExtra false
   return ⟨s, moduleData, irData, maps⟩
 
 private def ImportPrefixAssembly.matches (self : ImportPrefixAssembly) (s : ImportState)
@@ -2555,10 +3159,12 @@ private def finalizeImportCore (s : ImportState) (imports : Array Import) (opts 
   let (numConsts, numExtra) := importConstantCounts moduleData irData
   let assembly? := assembly?.filter fun a => level == OLeanLevel.private && !isModule &&
     !loadIRSig && a.matches s moduleData irData numConsts numExtra
-  let (start, initialMaps) ← match assembly? with
-    | some a => do onReuse; pure (a.traversal.moduleNames.size, a.maps)
-    | none => pure (0, emptyImportConstantMaps numConsts numExtra)
-  let ⟨const2ModIdx, privateConstantMap⟩ ← appendImportConstants s moduleData irData start initialMaps
+  let ⟨const2ModIdx, privateConstantMap⟩ ← match assembly? with
+    | some a => do
+      onReuse
+      appendImportConstants s moduleData irData a.traversal.moduleNames.size a.maps
+    | none =>
+      buildFreshImportConstants s moduleData irData numConsts numExtra leakEnv
   let numPublicConsts := modules.foldl (init := 0) fun numPublicConsts mod => Id.run do
     if !mod.isExported then numPublicConsts else
       let some data := mod.publicModule? | numPublicConsts
@@ -2595,7 +3201,7 @@ private def finalizeImportCore (s : ImportState) (imports : Array Import) (opts 
   -- No extension initializers run between these three table constructions. Keep the map local
   -- to this import; finalization may register more extensions and must build a fresh suffix map.
   let extNameIdx ← mkExtNameMap 0
-  let extensions ← setImportedEntries privateBase.extensions moduleData (extNameIdx? := some extNameIdx)
+  let (extensions, unmatched) ← setImportedEntriesWithUnmatched privateBase.extensions moduleData extNameIdx
   let serverBaseExts ←
     -- These import modes select the same data in `mainModule?` and `serverData?`.
     if modules.all (fun mod =>
@@ -2606,7 +3212,7 @@ private def finalizeImportCore (s : ImportState) (imports : Array Import) (opts 
       setImportedEntries extensions serverData (extNameIdx? := some extNameIdx)
   let privateBase := { privateBase with
     extensions
-    irBaseExts := (← setImportedEntries privateBase.extensions irData (extNameIdx? := some extNameIdx))
+    irBaseExts := (← setImportedEntriesDelta extensions moduleData irData extNameIdx)
   }
   let mut env : Environment := {
     base.private := privateBase
@@ -2629,7 +3235,7 @@ private def finalizeImportCore (s : ImportState) (imports : Array Import) (opts 
        Safety: There are no concurrent accesses to `env` at this point. -/
     env ← unsafe Runtime.markPersistent env
   if loadExts then
-    env ← finalizePersistentExtensions env moduleData opts
+    env ← finalizePersistentExtensions env moduleData opts leakEnv (some unmatched)
     if leakEnv then
       /- Ensure the final environment including environment extension states is
         marked persistent as documented.
@@ -2643,6 +3249,82 @@ private def finalizeImportCore (s : ImportState) (imports : Array Import) (opts 
     opts
     realizeMapRef := (← IO.mkRef {})
   } }
+
+private def forceLazyArrParallel (exts : Array EnvExtensionState) : Array EnvExtensionState := Id.run do
+  let mut lazyIdxs : Array Nat := #[]
+  for h : i in 0...exts.size do
+    if isLazyExtSlotSafe exts[i] then
+      lazyIdxs := lazyIdxs.push i
+  if lazyIdxs.isEmpty then
+    return exts
+  let hw := (System.Platform.Internal.getHardwareConcurrency ()).toNat
+  let numWorkers := min (min hw 8) (lazyIdxs.size / 4)
+  if numWorkers ≤ 1 then
+    let mut out := exts
+    for idx in lazyIdxs do
+      out := out.set! idx (unsafe forceLazySlotIfNeeded out[idx]!)
+    return out
+  -- Striped partitioning spreads the few heavy Tier-2 extensions (`funProp`, `grind`, `aesop`,
+  -- `match`, `normCast`, `gcongr`) evenly across cores.
+  let forceStripe (w : Nat) : Array (Nat × EnvExtensionState) := Id.run do
+    let mut acc := Array.emptyWithCapacity ((lazyIdxs.size + numWorkers - 1) / numWorkers)
+    let mut k := w
+    while k < lazyIdxs.size do
+      let idx := lazyIdxs[k]!
+      acc := acc.push (idx, unsafe forceLazySlotIfNeeded exts[idx]!)
+      k := k + numWorkers
+    return acc
+  let mut tasks : Array (Task (Array (Nat × EnvExtensionState))) :=
+    Array.emptyWithCapacity (numWorkers - 1)
+  for w in 1...numWorkers do
+    let workerId := w
+    tasks := tasks.push (Task.spawn (prio := .default) fun _ => forceStripe workerId)
+  let localRes := forceStripe 0
+  let mut out := exts
+  for (idx, forced) in localRes do
+    out := out.set! idx forced
+  for t in tasks do
+    for (idx, forced) in t.get do
+      out := out.set! idx forced
+  return out
+
+private def forceLazyExtensionsCore (env : Environment) : Environment :=
+  let privExts := forceLazyArrParallel env.base.private.extensions
+  let irExts :=
+    if unsafe ptrEq env.base.private.irBaseExts env.base.private.extensions then privExts
+    else forceLazyArrParallel env.base.private.irBaseExts
+  let srvExts :=
+    if unsafe ptrEq env.serverBaseExts env.base.private.extensions then privExts
+    else forceLazyArrParallel env.serverBaseExts
+  let pubExts :=
+    if unsafe ptrEq env.base.public.extensions env.base.private.extensions then privExts
+    else forceLazyArrParallel env.base.public.extensions
+  let checked := env.checked.map (sync := true) fun (kenv : Kernel.Environment) =>
+    if unsafe ptrEq kenv.extensions env.base.private.extensions then
+      { kenv with extensions := privExts, irBaseExts := irExts }
+    else
+      { kenv with extensions := forceLazyArrParallel kenv.extensions, irBaseExts := forceLazyArrParallel kenv.irBaseExts }
+  { env with
+    base.private.extensions := privExts
+    base.private.irBaseExts := irExts
+    base.public.extensions := pubExts
+    serverBaseExts := srvExts
+    checked }
+
+/-- Forces all deferred lazy environment extension slots in `env` (and its `importRealizationCtx?`)
+into ordinary `PersistentEnvExtensionState`s (in parallel across cores when many slots are lazy).
+Called before serializing `env` to a snapshot region and before forking multi-worker pools. -/
+def Environment.forceLazyExtensions (env : Environment) : Environment :=
+  let env' := forceLazyExtensionsCore env
+  { env' with
+    importRealizationCtx? := env'.importRealizationCtx?.map fun ctx =>
+      { ctx with env := unsafe unsafeCast (forceLazyExtensionsCore (unsafe unsafeCast ctx.env)) } }
+
+/-- Parallel pre-forcing of deferred lazy environment extensions before `Runtime.markPersistent`
+and `fork()` in multi-worker pools, so workers share forced extension states copy-on-write
+without post-fork thunk duplication or per-request `mapLazySlotThunk` overhead. -/
+def Environment.forceHotPoolExtensions (env : Environment) : Environment :=
+  env.forceLazyExtensions
 
 /--
 Constructs environment from `importModulesCore` results.
@@ -2831,6 +3513,8 @@ where
     -- replay extensions first in case kernel checking needs them (`IR.declMapExt`)
     for ext in exts do
       if let some replay := ext.replay? then
+        if unsafe ext.isSameLazySlot oldEnv.extensions newEnv.extensions then
+          continue
         kenv := { kenv with
           -- safety: like in `modifyState`, but that one takes an elab env instead of a kernel env
           extensions := unsafe (ext.modifyStateImpl kenv.extensions <|
@@ -2886,10 +3570,6 @@ def hasUnsafe (env : Environment) (e : Expr) : Bool :=
       | none       => false
     | _ => false;
   c?.isSome
-
-/-- While held, this thread does not see a `--turbo` worker's cancellation or deadline; plain `lean` has
-neither. -/
-@[extern "lean_turbo_hold"] private opaque turboHold (on : Bool) : BaseIO Unit
 
 /-- Plumbing function for `Lean.Meta.realizeValue`; see documentation there. -/
 def realizeValue [BEq α] [Hashable α] [TypeName α] (env : Environment) (forConst : Name) (key : α)

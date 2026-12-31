@@ -25,7 +25,7 @@ import inspect
 import json
 import os
 import signal
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -151,10 +151,17 @@ class SubprocessJsonlTransport:
         if process.stdin is None or process.stdout is None:
             raise ConnectionError("tactic process has no JSONL pipes")
 
-        wire = json.dumps(dict(payload), ensure_ascii=False, separators=(",", ":")) + "\n"
+        wire = (
+            json.dumps(
+                payload if type(payload) is dict else dict(payload),
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            + b"\n"
+        )
 
         async def transact() -> Mapping[str, Any]:
-            process.stdin.write(wire.encode("utf-8"))
+            process.stdin.write(wire)
             await process.stdin.drain()
             try:
                 line = await process.stdout.readline()
@@ -184,7 +191,7 @@ class SubprocessJsonlTransport:
                 # stop after its deadline. Read as an ordinary failure, the process was not replaced (B575).
                 try:
                     await asyncio.wait_for(process.wait(), timeout=10.0)
-                except TimeoutError:
+                except (TimeoutError, asyncio.TimeoutError):
                     pass
                 error = response.get("error")
                 reason = error if isinstance(error, str) else "no reason given"
@@ -234,7 +241,7 @@ class SubprocessJsonlTransport:
 
         try:
             await asyncio.wait_for(communicate_and_close_stdin(), timeout=5.0)
-        except TimeoutError:
+        except (TimeoutError, asyncio.TimeoutError):
             # `kill` is already the strongest child-level action. A descendant
             # may still hold an inherited pipe, so force-close asyncio's
             # aggregate transport rather than retain it past loop shutdown.
@@ -243,7 +250,7 @@ class SubprocessJsonlTransport:
                 transport.close()
             try:
                 await asyncio.wait_for(process.wait(), timeout=0.1)
-            except TimeoutError:
+            except (TimeoutError, asyncio.TimeoutError):
                 pass
 
     def _close_stderr(self) -> None:
@@ -351,6 +358,7 @@ class AsyncTacticServer:
         #: Whether the process has answered since it started, so that its import is done.
         self._ready = False
         self._closed = False
+        self._supports_drop_many = True
         self._lock = asyncio.Lock()
         #: Finishes a request whose caller was cancelled, holding the lock that caller took (B658, B659).
         self._settling: asyncio.Task[None] | None = None
@@ -518,6 +526,57 @@ class AsyncTacticServer:
     async def drop(self, state: ProofState) -> None:
         await self._call({"op": "drop", "state": state.state_id}, state=state)
 
+    async def drop_all(self, states: Iterable[ProofState]) -> None:
+        """Release many states in one `drop_many` round trip, falling back to `drop`."""
+        state_list = list(states)
+        if not state_list or self._closed or not self._started:
+            return
+        epoch = self._epoch
+        sids = list(
+            dict.fromkeys(
+                s.state_id
+                for s in state_list
+                if s.server_id == self.server_id and s.owner == self._owner and s.epoch == epoch
+            )
+        )
+        if not sids:
+            return
+        if self._supports_drop_many:
+            try:
+                await self._call(
+                    {"op": "drop_many", "states": sids}, expected_epoch=epoch
+                )
+                return
+            except LeanerRequestError as exc:
+                if "unknown op" in exc.error:
+                    self._supports_drop_many = False
+                else:
+                    return
+            except (LeanerStateAffinityError, LeanerProtocolError, LeanerTimeout):
+                return
+            except LeanerError:
+                if not self._closed:
+                    raise
+                return
+        for state in state_list:
+            if state.server_id != self.server_id or state.owner != self._owner or state.epoch != epoch:
+                continue
+            try:
+                await self.drop(state)
+            except (
+                LeanerStateAffinityError,
+                LeanerRequestError,
+                LeanerProtocolError,
+                LeanerTimeout,
+            ):
+                pass
+            except LeanerError:
+                if not self._closed:
+                    raise
+                # The server closed (its pool did) while this search was finishing: its process,
+                # and every state in it, is gone.
+                return
+
     async def stats(self) -> ServerStats:
         response, _ = await self._call({"op": "stats"})
         allocated, live = response.get("allocated"), response.get("live")
@@ -546,7 +605,12 @@ class AsyncTacticServer:
                               isolate_tactics, tactic_lanes)
 
     async def _call(
-        self, payload: dict[str, Any], *, state: ProofState | None = None, timeout_s: float | None = None
+        self,
+        payload: dict[str, Any],
+        *,
+        state: ProofState | None = None,
+        timeout_s: float | None = None,
+        expected_epoch: int | None = None,
     ) -> tuple[Mapping[str, Any], int]:
         await self._lock.acquire()
         held = True
@@ -557,6 +621,10 @@ class AsyncTacticServer:
                 # Under the lock: a concurrent timeout must not restart the
                 # process between the affinity check and the write.
                 self._check_affinity(state)
+            if expected_epoch is not None and self._epoch != expected_epoch:
+                raise LeanerStateAffinityError(
+                    f"state is from epoch {expected_epoch}; this server is on epoch {self._epoch}"
+                )
             self._seq += 1
             request_id = f"lt-{self.server_id}-{self._seq}"
             request = {"id": request_id, **payload}
@@ -578,7 +646,7 @@ class AsyncTacticServer:
                 bounded = wait > 0 and (self._ready or self.start_timeout_s > 0)
                 self._settling = asyncio.ensure_future(self._settle(exchange, request_id, bounded))
                 raise
-            except TimeoutError as exc:
+            except (TimeoutError, asyncio.TimeoutError) as exc:
                 await self._restart_after_failure(exc)
                 if starting[0]:
                     raise LeanerTimeout(
@@ -668,6 +736,7 @@ class AsyncTacticServer:
         self._transport = self._transport_factory(self.server_id)
         self._started = False
         self._ready = False
+        self._supports_drop_many = True
         await transport.close()
 
     async def _decode_or_restart(
@@ -761,6 +830,7 @@ class AsyncTacticServer:
             self._epoch += 1
             self._transport = self._transport_factory(self.server_id)
             self._started = False
+            self._supports_drop_many = True
         await self._ensure_started_unlocked()
 
     @staticmethod
@@ -903,18 +973,8 @@ class AsyncSearch:
             return
         self._open = False
         states, self._states = self._states, []
-        for state in states:
-            try:
-                await self._server.drop(state)
-            except (LeanerStateAffinityError, LeanerRequestError,
-                    LeanerProtocolError, LeanerTimeout):
-                pass
-            except LeanerError:
-                if not self._server.closed:
-                    raise
-                # The server closed (its pool did) while this search was finishing: its process,
-                # and every state in it, is gone.
-                return
+        if states:
+            await self._server.drop_all(states)
 
     async def __aenter__(self) -> AsyncSearch:
         return self
@@ -963,6 +1023,8 @@ class AsyncTacticServerPool:
         isolate_tactics: bool = False,
         tactic_lanes: int = 1,
         native_tactics: str | Path | None = None,
+        snapshot: str | Path | None = None,
+        snapshot_in_memory: bool = False,
         prebuild_search: bool = False,
         strict: bool = False,
         request_timeout_s: float = 120.0,
@@ -989,23 +1051,20 @@ class AsyncTacticServerPool:
             env = LeanerEnv.locate(
                 binary, project=project, launcher=launcher, use_lake_env=use_lake_env
             )
-            args = [
-                "--mode", "tactic",
-                "--heartbeats", str(heartbeats),
-                "--timeout", str(timeout_s),
-            ]
-            if imports:
-                args += ["--imports", imports]
-            if isolate_tactics:
-                args.append("--isolate-tactics")
-            if tactic_lanes != 1:
-                args += ["--tactic-lanes", str(tactic_lanes)]
-            if native_tactics is not None:
-                args += ["--native-tactics", str(native_tactics)]
-            if prebuild_search:
-                args.append("--prebuild-search")
-            args += strict_args(strict)
-            command = env.command(*args)
+            args = tactic_server_command(
+                str(env.binary),
+                heartbeats=heartbeats,
+                imports=imports,
+                timeout_s=timeout_s,
+                isolate_tactics=isolate_tactics,
+                tactic_lanes=tactic_lanes,
+                native_tactics=native_tactics,
+                snapshot=snapshot,
+                snapshot_in_memory=snapshot_in_memory,
+                prebuild_search=prebuild_search,
+                strict=strict,
+            )
+            command = env.command(*args[1:])
             child_env = env.environ()
             cwd = env.cwd
             base = Path(stderr_base) if stderr_base is not None else None
@@ -1039,6 +1098,7 @@ class AsyncTacticServerPool:
         # mutation here is between them.
         self._counts = [0] * size
         self._leased = [False] * size
+        self._waiting_sessions = 0
         self._search_room = asyncio.Condition()
 
     @property
@@ -1091,7 +1151,11 @@ class AsyncTacticServerPool:
         session lasts. Waits for one."""
         await self.start()
         async with self._search_room:
-            await self._search_room.wait_for(lambda: self._closed or self._idle_server() is not None)
+            self._waiting_sessions += 1
+            try:
+                await self._search_room.wait_for(lambda: self._closed or self._idle_server() is not None)
+            finally:
+                self._waiting_sessions -= 1
             if self._closed:
                 raise LeanerError("pool is closed")
             i = self._idle_server()
@@ -1142,9 +1206,12 @@ class AsyncTacticServerPool:
                 else:
                     s._open = False
             finally:
-                self._counts[i] -= 1
                 async with self._search_room:
-                    self._search_room.notify_all()
+                    self._counts[i] -= 1
+                    if self._waiting_sessions:
+                        self._search_room.notify_all()
+                    else:
+                        self._search_room.notify(1)
 
     async def close(self) -> None:
         async with self._lifecycle_lock:

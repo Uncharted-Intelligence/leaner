@@ -12,10 +12,10 @@ Modified by Uncharted Intelligence for Leaner (see NOTICE).
 #include <limits>
 #include "runtime/sstream.h"
 #include "runtime/thread.h"
-#include "runtime/sharecommon.h"
 #include "util/map_foreach.h"
 #include "util/io.h"
 #include "kernel/environment.h"
+#include "kernel/expr_share.h"
 #include "kernel/kernel_exception.h"
 #include "kernel/type_checker.h"
 #include "kernel/quot.h"
@@ -127,12 +127,16 @@ void environment::check_duplicated_univ_params(names ls) const {
     ::lean::check_duplicated_univ_params(*this, ls);
 }
 
+static expr check_constant_val_type(environment const & env, name const & n, names const & lparams, expr const & type, type_checker & checker) {
+    check_name(env, n);
+    check_duplicated_univ_params(env, lparams);
+    check_no_metavar_no_fvar(env, n, type);
+    expr sort = checker.check(type, lparams);
+    return checker.ensure_sort(sort, type);
+}
+
 static void check_constant_val(environment const & env, constant_val const & v, type_checker & checker) {
-    check_name(env, v.get_name());
-    check_duplicated_univ_params(env, v.get_lparams());
-    check_no_metavar_no_fvar(env, v.get_name(), v.get_type());
-    expr sort = checker.check(v.get_type(), v.get_lparams());
-    checker.ensure_sort(sort, v.get_type());
+    check_constant_val_type(env, v.get_name(), v.get_lparams(), v.get_type(), checker);
 }
 
 static void check_constant_val(environment const & env, constant_val const & v, diagnostics * diag, definition_safety ds) {
@@ -221,11 +225,15 @@ environment environment::add_theorem(declaration const & d, bool check) const {
     theorem_val const & v = d.to_theorem_val();
     if (check) {
         type_checker checker(*this, diag.get());
-        sharecommon_persistent_fn share;
-        expr val(share(v.get_value().raw()));
-        expr type(share(v.get_type().raw()));
-        check_constant_val(*this, v.to_constant_val(), checker);
-        if (!checker.is_prop(type))
+        expr val = v.get_value();
+        expr type = v.get_type();
+        if (get_approx_depth(val) > 2 || get_approx_depth(type) > 2) {
+            expr_share_fn share;
+            val  = share(v.get_value());
+            type = share(v.get_type());
+        }
+        expr sort = check_constant_val_type(*this, v.get_name(), v.get_lparams(), type, checker);
+        if (!normalizes_to_zero(sort_level(sort)))
             throw theorem_type_is_not_prop(*this, v.get_name(), type);
         check_no_metavar_no_fvar(*this, v.get_name(), val);
         expr val_type = checker.check(val, v.get_lparams());

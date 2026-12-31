@@ -8,6 +8,7 @@ module
 prelude
 public import Lean.Turbo.Engine.Prelude
 public meta import Lean.Turbo.Engine.Prelude
+import Lean.Turbo.Engine.Axioms
 
 public section
 
@@ -63,52 +64,88 @@ structure Context where
 
 abbrev M := ReaderT Context (StateT State IO)
 
-private def obj (kvs : List (String × Json)) : Json := Json.mkObj kvs
+private def emitRaw (s : String) : M Unit :=
+  modify fun st => { st with lines := st.lines.push s }
 
-private def emit (key : String) (idx : Nat) (fields : List (String × Json)) : M Unit :=
-  modify fun s => { s with lines := s.lines.push (obj ((key, toJson idx) :: fields)).compress }
+private def natArrayJson (ns : List Nat) : String := Id.run do
+  match ns with
+  | [] => return "[]"
+  | first :: rest =>
+    let mut s := s!"[{first}"
+    for n in rest do
+      s := s ++ "," ++ toString n
+    return s ++ "]"
+
+private def strArrayJson (items : Array String) : String := Id.run do
+  if items.isEmpty then return "[]"
+  let mut s := "[" ++ items[0]!
+  for i in [1:items.size] do
+    s := s ++ "," ++ items[i]!
+  return s ++ "]"
 
 partial def dumpName (n : Name) : M Nat := do
   if n.isAnonymous then return 0
   if let some i := (← get).names.get? n then return i
-  let fields ← match n with
-    | .str p s => do pure [("str", obj [("pre", toJson (← dumpName p)), ("str", toJson s)])]
-    | .num p k => do pure [("num", obj [("pre", toJson (← dumpName p)), ("i", toJson k)])]
-    | .anonymous => pure []
-  let idx := (← get).nNames
-  modify fun s => { s with names := s.names.insert n idx, nNames := idx + 1 }
-  emit "in" idx fields
-  return idx
+  let line ← match n with
+    | .str p s =>
+      let pi ← dumpName p
+      let idx := (← get).nNames
+      modify fun st => { st with names := st.names.insert n idx, nNames := idx + 1 }
+      pure s!"\{\"in\":{idx},\"str\":\{\"pre\":{pi},\"str\":{Json.renderString s}}}"
+    | .num p k =>
+      let pi ← dumpName p
+      let idx := (← get).nNames
+      modify fun st => { st with names := st.names.insert n idx, nNames := idx + 1 }
+      pure s!"\{\"in\":{idx},\"num\":\{\"pre\":{pi},\"i\":{k}}}"
+    | .anonymous => return 0
+  emitRaw line
+  return (← get).nNames - 1
 
 partial def dumpLevel (l : Level) : M Nat := do
   if l matches .zero then return 0
   if let some i := (← get).levels.get? l then return i
-  let fields ← match l with
-    | .succ a => do pure [("succ", toJson (← dumpLevel a))]
-    | .max a b => do pure [("max", toJson #[← dumpLevel a, ← dumpLevel b])]
-    | .imax a b => do pure [("imax", toJson #[← dumpLevel a, ← dumpLevel b])]
-    | .param n => do pure [("param", toJson (← dumpName n))]
+  let line ← match l with
+    | .succ a =>
+      let ai ← dumpLevel a
+      let idx := (← get).nLevels
+      modify fun st => { st with levels := st.levels.insert l idx, nLevels := idx + 1 }
+      pure s!"\{\"il\":{idx},\"succ\":{ai}}"
+    | .max a b =>
+      let ai ← dumpLevel a
+      let bi ← dumpLevel b
+      let idx := (← get).nLevels
+      modify fun st => { st with levels := st.levels.insert l idx, nLevels := idx + 1 }
+      pure s!"\{\"il\":{idx},\"max\":[{ai},{bi}]}"
+    | .imax a b =>
+      let ai ← dumpLevel a
+      let bi ← dumpLevel b
+      let idx := (← get).nLevels
+      modify fun st => { st with levels := st.levels.insert l idx, nLevels := idx + 1 }
+      pure s!"\{\"il\":{idx},\"imax\":[{ai},{bi}]}"
+    | .param n =>
+      let ni ← dumpName n
+      let idx := (← get).nLevels
+      modify fun st => { st with levels := st.levels.insert l idx, nLevels := idx + 1 }
+      pure s!"\{\"il\":{idx},\"param\":{ni}}"
     | .mvar _ => throw (IO.userError "universe metavariable in a declaration")
-    | .zero => pure []
-  let idx := (← get).nLevels
-  modify fun s => { s with levels := s.levels.insert l idx, nLevels := idx + 1 }
-  emit "il" idx fields
-  return idx
+    | .zero => return 0
+  emitRaw line
+  return (← get).nLevels - 1
 
 /-- Names, then the matching `Level.param`s, as lean4export's `dumpUparams` does. -/
-def dumpUparams (ps : List Name) : M Json := do
+def dumpUparams (ps : List Name) : M String := do
   let idxs ← ps.mapM dumpName
   for p in ps do discard <| dumpLevel (.param p)
-  return toJson idxs
+  return natArrayJson idxs
 
-def dumpNames (ns : List Name) : M Json := do
-  return toJson (← ns.mapM dumpName)
+def dumpNames (ns : List Name) : M String := do
+  return natArrayJson (← ns.mapM dumpName)
 
-private def binderInfoJson : BinderInfo → Json
-  | .default => "default"
-  | .implicit => "implicit"
-  | .strictImplicit => "strictImplicit"
-  | .instImplicit => "instImplicit"
+private def binderInfoStr : BinderInfo → String
+  | .default => "\"default\""
+  | .implicit => "\"implicit\""
+  | .strictImplicit => "\"strictImplicit\""
+  | .instImplicit => "\"instImplicit\""
 
 partial def dumpExpr (e : Expr) : M Nat := do
   if let some i := (← get).exprs.get? e then return i
@@ -117,47 +154,58 @@ partial def dumpExpr (e : Expr) : M Nat := do
     let i ← dumpExpr inner
     modify fun s => { s with exprs := s.exprs.insert e i }
     return i
-  let fields ← match e with
-    | .bvar i => pure [("bvar", toJson i)]
-    | .sort l => do pure [("sort", toJson (← dumpLevel l))]
+  let body ← match e with
+    | .bvar i => pure s!"\"bvar\":{i}"
+    | .sort l => do pure s!"\"sort\":{← dumpLevel l}"
     | .const n us => do
       let ls ← us.mapM dumpLevel
-      pure [("const", obj [("name", toJson (← dumpName n)), ("us", toJson ls)])]
-    | .app f a => do pure [("app", obj [("fn", toJson (← dumpExpr f)), ("arg", toJson (← dumpExpr a))])]
+      let ni ← dumpName n
+      pure s!"\"const\":\{\"name\":{ni},\"us\":{natArrayJson ls}}"
+    | .app f a => do
+      let fi ← dumpExpr f
+      let ai ← dumpExpr a
+      pure s!"\"app\":\{\"fn\":{fi},\"arg\":{ai}}"
     | .lam n t b bi => do
-      pure [("lam", obj [("name", toJson (← dumpName n)), ("type", toJson (← dumpExpr t)),
-                         ("body", toJson (← dumpExpr b)), ("binderInfo", binderInfoJson bi)])]
+      let ni ← dumpName n
+      let ti ← dumpExpr t
+      let bo ← dumpExpr b
+      pure s!"\"lam\":\{\"name\":{ni},\"type\":{ti},\"body\":{bo},\"binderInfo\":{binderInfoStr bi}}"
     | .forallE n t b bi => do
-      pure [("forallE", obj [("name", toJson (← dumpName n)), ("type", toJson (← dumpExpr t)),
-                             ("body", toJson (← dumpExpr b)), ("binderInfo", binderInfoJson bi)])]
+      let ni ← dumpName n
+      let ti ← dumpExpr t
+      let bo ← dumpExpr b
+      pure s!"\"forallE\":\{\"name\":{ni},\"type\":{ti},\"body\":{bo},\"binderInfo\":{binderInfoStr bi}}"
     | .letE n t v b _ => do
-      pure [("letE", obj [("name", toJson (← dumpName n)), ("type", toJson (← dumpExpr t)),
-                          ("value", toJson (← dumpExpr v)), ("body", toJson (← dumpExpr b)),
-                          ("nondep", toJson false)])]
-    | .lit (.natVal n) => pure [("natVal", toJson (toString n))]
-    | .lit (.strVal s) => pure [("strVal", toJson s)]
+      let ni ← dumpName n
+      let ti ← dumpExpr t
+      let vi ← dumpExpr v
+      let bo ← dumpExpr b
+      pure s!"\"letE\":\{\"name\":{ni},\"type\":{ti},\"value\":{vi},\"body\":{bo},\"nondep\":false}"
+    | .lit (.natVal n) => pure s!"\"natVal\":\"{n}\""
+    | .lit (.strVal s) => pure s!"\"strVal\":{Json.renderString s}"
     | .proj s i x => do
-      pure [("proj", obj [("typeName", toJson (← dumpName s)), ("idx", toJson i),
-                          ("struct", toJson (← dumpExpr x))])]
+      let si ← dumpName s
+      let xi ← dumpExpr x
+      pure s!"\"proj\":\{\"typeName\":{si},\"idx\":{i},\"struct\":{xi}}"
     | .fvar _ | .mvar _ => throw (IO.userError "free variable or metavariable in a declaration")
-    | .mdata _ _ => pure []
+    | .mdata _ _ => pure ""
   let idx := (← get).nExprs
   modify fun s => { s with exprs := s.exprs.insert e idx, nExprs := idx + 1 }
-  emit "ie" idx fields
+  emitRaw s!"\{\"ie\":{idx},{body}}"
   return idx
 
-private def hintsJson : ReducibilityHints → Json
-  | .opaque => "opaque"
-  | .abbrev => "abbrev"
-  | .regular n => obj [("regular", toJson n.toNat)]
+private def hintsStr : ReducibilityHints → String
+  | .opaque => "\"opaque\""
+  | .abbrev => "\"abbrev\""
+  | .regular n => s!"\{\"regular\":{n.toNat}}"
 
-private def safetyJson : DefinitionSafety → Json
-  | .«unsafe» => "unsafe"
-  | .safe => "safe"
-  | .«partial» => "partial"
+private def safetyStr : DefinitionSafety → String
+  | .«unsafe» => "\"unsafe\""
+  | .safe => "\"safe\""
+  | .«partial» => "\"partial\""
 
-private def line (fields : List (String × Json)) : M Unit :=
-  modify fun s => { s with lines := s.lines.push (obj fields).compress }
+private def boolStr (b : Bool) : String :=
+  if b then "true" else "false"
 
 partial def dumpConstant (c : Name) : M Unit := do
   let ctx ← read
@@ -174,20 +222,28 @@ partial def dumpConstant (c : Name) : M Unit := do
   | .quotInfo _ => refuse "is a quotient constant"
   | .defnInfo v =>
     deps v.type; deps v.value
-    line [("def", obj [("name", toJson (← dumpName v.name)), ("levelParams", ← dumpUparams v.levelParams),
-                       ("type", toJson (← dumpExpr v.type)), ("value", toJson (← dumpExpr v.value)),
-                       ("hints", hintsJson v.hints), ("safety", safetyJson v.safety),
-                       ("all", ← dumpNames v.all)])]
+    let ni ← dumpName v.name
+    let lps ← dumpUparams v.levelParams
+    let ti ← dumpExpr v.type
+    let vi ← dumpExpr v.value
+    let all ← dumpNames v.all
+    emitRaw s!"\{\"def\":\{\"name\":{ni},\"levelParams\":{lps},\"type\":{ti},\"value\":{vi},\"hints\":{hintsStr v.hints},\"safety\":{safetyStr v.safety},\"all\":{all}}}"
   | .thmInfo v =>
     deps v.type; deps v.value
-    line [("thm", obj [("name", toJson (← dumpName v.name)), ("levelParams", ← dumpUparams v.levelParams),
-                       ("type", toJson (← dumpExpr v.type)), ("value", toJson (← dumpExpr v.value)),
-                       ("all", ← dumpNames v.all)])]
+    let ni ← dumpName v.name
+    let lps ← dumpUparams v.levelParams
+    let ti ← dumpExpr v.type
+    let vi ← dumpExpr v.value
+    let all ← dumpNames v.all
+    emitRaw s!"\{\"thm\":\{\"name\":{ni},\"levelParams\":{lps},\"type\":{ti},\"value\":{vi},\"all\":{all}}}"
   | .opaqueInfo v =>
     deps v.type; deps v.value
-    line [("opaque", obj [("name", toJson (← dumpName v.name)), ("levelParams", ← dumpUparams v.levelParams),
-                          ("type", toJson (← dumpExpr v.type)), ("value", toJson (← dumpExpr v.value)),
-                          ("all", ← dumpNames v.all), ("isUnsafe", toJson v.isUnsafe)])]
+    let ni ← dumpName v.name
+    let lps ← dumpUparams v.levelParams
+    let ti ← dumpExpr v.type
+    let vi ← dumpExpr v.value
+    let all ← dumpNames v.all
+    emitRaw s!"\{\"opaque\":\{\"name\":{ni},\"levelParams\":{lps},\"type\":{ti},\"value\":{vi},\"all\":{all},\"isUnsafe\":{boolStr v.isUnsafe}}}"
   | .ctorInfo v => dumpConstant v.induct
   | .recInfo v => for i in v.all do dumpConstant i
   | .inductInfo base => do
@@ -218,45 +274,47 @@ partial def dumpConstant (c : Name) : M Unit := do
     for rv in recs do
       for r in rv.rules do deps r.rhs
     let typesJson ← types.mapM fun v => do
-      pure <| obj [("name", toJson (← dumpName v.name)), ("levelParams", ← dumpUparams v.levelParams),
-                   ("type", toJson (← dumpExpr v.type)), ("numParams", toJson v.numParams),
-                   ("numIndices", toJson v.numIndices), ("all", ← dumpNames v.all),
-                   ("ctors", ← dumpNames v.ctors), ("numNested", toJson v.numNested),
-                   ("isRec", toJson v.isRec), ("isReflexive", toJson v.isReflexive),
-                   ("isUnsafe", toJson v.isUnsafe)]
+      let ni ← dumpName v.name
+      let lps ← dumpUparams v.levelParams
+      let ti ← dumpExpr v.type
+      let all ← dumpNames v.all
+      let ctorsS ← dumpNames v.ctors
+      pure s!"\{\"name\":{ni},\"levelParams\":{lps},\"type\":{ti},\"numParams\":{v.numParams},\"numIndices\":{v.numIndices},\"all\":{all},\"ctors\":{ctorsS},\"numNested\":{v.numNested},\"isRec\":{boolStr v.isRec},\"isReflexive\":{boolStr v.isReflexive},\"isUnsafe\":{boolStr v.isUnsafe}}"
     let ctorsJson ← ctors.mapM fun cv => do
-      pure <| obj [("name", toJson (← dumpName cv.name)), ("levelParams", ← dumpUparams cv.levelParams),
-                   ("type", toJson (← dumpExpr cv.type)), ("induct", toJson (← dumpName cv.induct)),
-                   ("cidx", toJson cv.cidx), ("numParams", toJson cv.numParams),
-                   ("numFields", toJson cv.numFields), ("isUnsafe", toJson cv.isUnsafe)]
+      let ni ← dumpName cv.name
+      let lps ← dumpUparams cv.levelParams
+      let ti ← dumpExpr cv.type
+      let ind ← dumpName cv.induct
+      pure s!"\{\"name\":{ni},\"levelParams\":{lps},\"type\":{ti},\"induct\":{ind},\"cidx\":{cv.cidx},\"numParams\":{cv.numParams},\"numFields\":{cv.numFields},\"isUnsafe\":{boolStr cv.isUnsafe}}"
     let recsJson ← recs.mapM fun rv => do
       let rules ← rv.rules.mapM fun r => do
-        pure <| obj [("ctor", toJson (← dumpName r.ctor)), ("nfields", toJson r.nfields),
-                     ("rhs", toJson (← dumpExpr r.rhs))]
-      pure <| obj [("name", toJson (← dumpName rv.name)), ("levelParams", ← dumpUparams rv.levelParams),
-                   ("type", toJson (← dumpExpr rv.type)), ("all", ← dumpNames rv.all),
-                   ("numParams", toJson rv.numParams), ("numIndices", toJson rv.numIndices),
-                   ("numMotives", toJson rv.numMotives), ("numMinors", toJson rv.numMinors),
-                   ("rules", toJson rules), ("k", toJson rv.k), ("isUnsafe", toJson rv.isUnsafe)]
-    line [("inductive", obj [("types", toJson typesJson), ("ctors", toJson ctorsJson),
-                             ("recs", toJson recsJson)])]
+        let ci ← dumpName r.ctor
+        let ri ← dumpExpr r.rhs
+        pure s!"\{\"ctor\":{ci},\"nfields\":{r.nfields},\"rhs\":{ri}}"
+      let ni ← dumpName rv.name
+      let lps ← dumpUparams rv.levelParams
+      let ti ← dumpExpr rv.type
+      let all ← dumpNames rv.all
+      pure s!"\{\"name\":{ni},\"levelParams\":{lps},\"type\":{ti},\"all\":{all},\"numParams\":{rv.numParams},\"numIndices\":{rv.numIndices},\"numMotives\":{rv.numMotives},\"numMinors\":{rv.numMinors},\"rules\":{strArrayJson rules.toArray},\"k\":{boolStr rv.k},\"isUnsafe\":{boolStr rv.isUnsafe}}"
+    emitRaw s!"\{\"inductive\":\{\"types\":{strArrayJson typesJson},\"ctors\":{strArrayJson ctorsJson},\"recs\":{strArrayJson recsJson}}}"
 where
   deps (e : Expr) : M Unit := do
-    for d in e.getUsedConstants do dumpConstant d
+    for d in Lean.Turbo.Engine.usedConstants e do dumpConstant d
 
 /-- Write the declarations `added` holds, and nothing of `base`, to `path`.
 The file is written beside the destination and renamed, so a reader never sees
 half of it. -/
-private def header (baseId : String) : Json :=
-  obj [("meta", obj [
-    ("exporter", obj [("name", "leaner-delta"), ("version", "1")]),
-    ("format", obj [("version", "3.1.0")]),
-    ("lean", obj [("githash", toJson Lean.githash), ("version", toJson Lean.versionString)]),
-    ("delta", obj [("base", toJson baseId)])])]
+private def headerLine (baseId : String) : String :=
+  s!"\{\"meta\":\{\"exporter\":\{\"name\":\"leaner-delta\",\"version\":\"1\"},\"format\":\{\"version\":\"3.1.0\"},\"lean\":\{\"githash\":{Json.renderString Lean.githash},\"version\":{Json.renderString Lean.versionString}},\"delta\":\{\"base\":{Json.renderString baseId}}}}"
 
 private def writeLines (baseId : String) (lines : Array String) (path : System.FilePath) : IO Unit := do
   let tmp := path.toString ++ ".tmp"
-  IO.FS.writeFile tmp (String.intercalate "\n" ((header baseId).compress :: lines.toList) ++ "\n")
+  IO.FS.withFile tmp .write fun h => do
+    h.putStr (headerLine baseId)
+    h.putStr "\n"
+    for l in lines do
+      h.putStr l
+      h.putStr "\n"
   IO.FS.rename tmp path
 
 def exportDelta (base env : Environment) (added : Array Name) (baseId : String)
@@ -274,15 +332,14 @@ def exportStatement (base env : Environment) (n : Name) (type : Expr) (baseId : 
     (path : System.FilePath) : IO Unit := do
   let some ci := env.find? n
     | throw (IO.userError s!"`{n}` is not in the environment")
-  for c in type.getUsedConstants do
+  for c in Lean.Turbo.Engine.usedConstants type do
     unless base.constants.map₁.contains c do
       throw (IO.userError s!"the statement of `{n}` mentions `{c}`, which is not in the base")
   let act : M Unit := do
     let nameIdx ← dumpName n
     let lps ← dumpUparams ci.levelParams
     let ty ← dumpExpr type
-    line [("axiom", obj [("name", toJson nameIdx), ("levelParams", lps), ("type", toJson ty),
-                         ("isUnsafe", toJson false)])]
+    emitRaw s!"\{\"axiom\":\{\"name\":{nameIdx},\"levelParams\":{lps},\"type\":{ty},\"isUnsafe\":false}}"
   let (_, st) ← (act.run { base, env, added := #[] }).run {}
   writeLines baseId st.lines path
 

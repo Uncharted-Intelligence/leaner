@@ -131,4 +131,15 @@ meant for a long-lived process whose working set is a large snapshot image.
 public unsafe opaque CompactedRegion.readInMemory {α : Type} (fname : @& System.FilePath)
     (depRegions : @& Array CompactedRegion) : IO (α × CompactedRegion)
 
+/--
+Reads a dependency-chained sequence of compacted region files `fnames` (where file `i` depends on
+files `0 .. i-1`), registering all parts under a single region-registry lock. When
+`allowMissingFirst` is `true` and `fnames[0]` does not exist, returns `none` without constructing
+or throwing an `IO.Error`.
+-/
+@[extern "lean_compacted_region_read_module_parts"]
+public unsafe opaque CompactedRegion.readModuleParts {α : Type}
+    (fnames : @& Array System.FilePath) (allowMissingFirst : Bool := false) :
+    IO (Option (Array (α × CompactedRegion)))
+
 end Lean

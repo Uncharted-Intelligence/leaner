@@ -187,13 +187,28 @@ private def stampArtifacts (arts : ModuleArtifacts) : IO (Array ArtifactStamp) :
     let md ← path.metadata
     return { size := md.byteSize.toNat, sec := md.modified.sec, nsec := md.modified.nsec.toNat }
 
-private def checkArtifactStamps (arts : ModuleArtifacts) (stamps : Array ArtifactStamp) :
-    IO Unit := do
-  for path in arts.oleanParts ++ arts.irParts, stamp in stamps do
+private def checkOneStamp (path : System.FilePath) (stamps : Array ArtifactStamp) (idx : Nat) :
+    IO Nat := do
+  if let some stamp := stamps[idx]? then
     let md ← path.metadata
     if md.byteSize.toNat != stamp.size || md.modified.sec != stamp.sec
         || md.modified.nsec.toNat != stamp.nsec then
       throw <| IO.userError s!"snapshot dependency '{path}' changed since the snapshot was saved"
+  return idx + 1
+
+private def checkArtifactStamps (arts : ModuleArtifacts) (stamps : Array ArtifactStamp) :
+    IO Unit := do
+  let mut idx := 0
+  if let some mFile := arts.olean? then
+    idx ← checkOneStamp mFile stamps idx
+    if let some sFile := arts.oleanServer? then
+      idx ← checkOneStamp sFile stamps idx
+      if let some pFile := arts.oleanPrivate? then
+        idx ← checkOneStamp pFile stamps idx
+  if let some irSigFile := arts.irSig? then
+    idx ← checkOneStamp irSigFile stamps idx
+    if let some irFile := arts.ir? then
+      let _ ← checkOneStamp irFile stamps idx
 
 /-- Checks every dependency stamp of `deps`, striped over up to eight threads. -/
 private def checkIncrDeps (deps : IncrDeps) : IO Unit := do
@@ -207,14 +222,244 @@ private def checkIncrDeps (deps : IncrDeps) : IO Unit := do
   for t in tasks do
     IO.ofExcept (← IO.wait t)
 
-private def parseIncrDeps (depsFile : System.FilePath) : IO IncrDeps := do
-  let json ← IO.ofExcept <| Json.parse (← IO.FS.readFile depsFile)
+private def depsBinMagic : ByteArray :=
+  ByteArray.mk #[0x4c, 0x44, 0x45, 0x50, 0x01, 0x00, 0x00, 0x00]
+
+private def pushU16LE (b : ByteArray) (v : Nat) : ByteArray :=
+  b.push (v &&& 0xff).toUInt8 |>.push ((v >>> 8) &&& 0xff).toUInt8
+
+private def pushU32LE (b : ByteArray) (v : Nat) : ByteArray :=
+  b.push (v &&& 0xff).toUInt8
+    |>.push ((v >>> 8) &&& 0xff).toUInt8
+    |>.push ((v >>> 16) &&& 0xff).toUInt8
+    |>.push ((v >>> 24) &&& 0xff).toUInt8
+
+private def pushU64LE (b : ByteArray) (v : UInt64) : ByteArray :=
+  b.push (v &&& 0xff).toUInt8
+    |>.push ((v >>> 8) &&& 0xff).toUInt8
+    |>.push ((v >>> 16) &&& 0xff).toUInt8
+    |>.push ((v >>> 24) &&& 0xff).toUInt8
+    |>.push ((v >>> 32) &&& 0xff).toUInt8
+    |>.push ((v >>> 40) &&& 0xff).toUInt8
+    |>.push ((v >>> 48) &&& 0xff).toUInt8
+    |>.push ((v >>> 56) &&& 0xff).toUInt8
+
+private def commonPrefixBytes (a b : ByteArray) : Nat := Id.run do
+  let lim := min 65535 (min a.size b.size)
+  let mut i := 0
+  while i < lim do
+    if a.get! i != b.get! i then break
+    i := i + 1
+  return i
+
+private def pushCompressedPath (out : ByteArray) (prev : ByteArray) (p : System.FilePath) :
+    ByteArray × ByteArray :=
+  let cur := p.toString.toUTF8
+  let pfx := commonPrefixBytes prev cur
+  let sfxLen := cur.size - pfx
+  let out := pushU16LE out pfx
+  let out := pushU32LE out sfxLen
+  let out := out ++ cur.extract pfx cur.size
+  (out, cur)
+
+private def encodeIncrDepsBin (jsonStamp : ArtifactStamp) (deps : IncrDeps) : ByteArray := Id.run do
+  let mut out := ByteArray.emptyWithCapacity (64 + deps.artifacts.size * 48 + deps.stamps.size * 32)
+  out := out ++ depsBinMagic
+  out := pushU64LE out jsonStamp.size.toUInt64
+  out := pushU64LE out (Int64.ofInt jsonStamp.sec).toUInt64
+  out := pushU64LE out jsonStamp.nsec.toUInt64
+  out := out.push (if deps.image then 1 else 0)
+  out := pushU32LE out deps.artifacts.size
+  let mut prev : ByteArray := ByteArray.empty
+  for a in deps.artifacts do
+    let mask : UInt8 :=
+      (if a.olean?.isSome then 1 else 0) |||
+      (if a.oleanServer?.isSome then 2 else 0) |||
+      (if a.oleanPrivate?.isSome then 4 else 0) |||
+      (if a.ir?.isSome then 8 else 0) |||
+      (if a.irSig?.isSome then 16 else 0)
+    out := out.push mask
+    if let some p := a.olean? then
+      let (o, pr) := pushCompressedPath out prev p; out := o; prev := pr
+    if let some p := a.oleanServer? then
+      let (o, pr) := pushCompressedPath out prev p; out := o; prev := pr
+    if let some p := a.oleanPrivate? then
+      let (o, pr) := pushCompressedPath out prev p; out := o; prev := pr
+    if let some p := a.ir? then
+      let (o, pr) := pushCompressedPath out prev p; out := o; prev := pr
+    if let some p := a.irSig? then
+      let (o, pr) := pushCompressedPath out prev p; out := o; prev := pr
+  out := pushU32LE out deps.stamps.size
+  for group in deps.stamps do
+    out := pushU32LE out group.size
+    for st in group do
+      out := pushU64LE out st.size.toUInt64
+      out := pushU64LE out (Int64.ofInt st.sec).toUInt64
+      out := pushU64LE out st.nsec.toUInt64
+  return out
+
+private def readU16LE (b : ByteArray) (pos : Nat) : Option (Nat × Nat) :=
+  if pos + 2 ≤ b.size then
+    let v := (b.get! pos).toNat ||| ((b.get! (pos + 1)).toNat <<< 8)
+    some (v, pos + 2)
+  else none
+
+private def readU32LE (b : ByteArray) (pos : Nat) : Option (Nat × Nat) :=
+  if pos + 4 ≤ b.size then
+    let v := (b.get! pos).toNat |||
+      ((b.get! (pos + 1)).toNat <<< 8) |||
+      ((b.get! (pos + 2)).toNat <<< 16) |||
+      ((b.get! (pos + 3)).toNat <<< 24)
+    some (v, pos + 4)
+  else none
+
+private def readU64LE (b : ByteArray) (pos : Nat) : Option (UInt64 × Nat) :=
+  if pos + 8 ≤ b.size then
+    let v : UInt64 := (b.get! pos).toUInt64 |||
+      ((b.get! (pos + 1)).toUInt64 <<< 8) |||
+      ((b.get! (pos + 2)).toUInt64 <<< 16) |||
+      ((b.get! (pos + 3)).toUInt64 <<< 24) |||
+      ((b.get! (pos + 4)).toUInt64 <<< 32) |||
+      ((b.get! (pos + 5)).toUInt64 <<< 40) |||
+      ((b.get! (pos + 6)).toUInt64 <<< 48) |||
+      ((b.get! (pos + 7)).toUInt64 <<< 56)
+    some (v, pos + 8)
+  else none
+
+private def readCompressedPath (b : ByteArray) (pos : Nat) (prev : ByteArray) :
+    Option (System.FilePath × ByteArray × Nat) := do
+  let (pfx, pos) ← readU16LE b pos
+  let (sfxLen, pos) ← readU32LE b pos
+  guard (pfx ≤ prev.size && pos + sfxLen ≤ b.size)
+  let buf := ByteArray.emptyWithCapacity (pfx + sfxLen)
+  let buf := if pfx == 0 then buf else prev.copySlice 0 buf 0 pfx false
+  let cur := if sfxLen == 0 then buf else b.copySlice pos buf pfx sfxLen false
+  let s ← String.fromUTF8? cur
+  return (⟨s⟩, cur, pos + sfxLen)
+
+private def hasDepsBinMagic (b : ByteArray) : Bool :=
+  b.size ≥ depsBinMagic.size && Id.run do
+    for i in 0...depsBinMagic.size do
+      if b.get! i != depsBinMagic.get! i then return false
+    return true
+
+private def decodeIncrDepsBin (b : ByteArray) (expectedJsonStamp? : Option ArtifactStamp) :
+    Option IncrDeps := do
+  guard (hasDepsBinMagic b)
+  let pos := depsBinMagic.size
+  let (jsSize, pos) ← readU64LE b pos
+  let (jsSec, pos) ← readU64LE b pos
+  let (jsNsec, pos) ← readU64LE b pos
+  if let some exp := expectedJsonStamp? then
+    guard (jsSize.toNat == exp.size && jsSec.toInt64.toInt == exp.sec && jsNsec.toNat == exp.nsec)
+  guard (pos < b.size)
+  let image := (b.get! pos &&& 1) != 0
+  let pos := pos + 1
+  let (numArts, pos) ← readU32LE b pos
+  let mut pos := pos
+  let mut prev := ByteArray.empty
+  let mut artifacts : Array ModuleArtifacts := Array.emptyWithCapacity numArts
+  for _ in 0...numArts do
+    guard (pos < b.size)
+    let mask := b.get! pos
+    pos := pos + 1
+    let mut olean? : Option System.FilePath := none
+    let mut oleanServer? : Option System.FilePath := none
+    let mut oleanPrivate? : Option System.FilePath := none
+    let mut ir? : Option System.FilePath := none
+    let mut irSig? : Option System.FilePath := none
+    if (mask &&& 1) != 0 then
+      let (p, pr, pos') ← readCompressedPath b pos prev
+      olean? := some p; prev := pr; pos := pos'
+    if (mask &&& 2) != 0 then
+      let (p, pr, pos') ← readCompressedPath b pos prev
+      oleanServer? := some p; prev := pr; pos := pos'
+    if (mask &&& 4) != 0 then
+      let (p, pr, pos') ← readCompressedPath b pos prev
+      oleanPrivate? := some p; prev := pr; pos := pos'
+    if (mask &&& 8) != 0 then
+      let (p, pr, pos') ← readCompressedPath b pos prev
+      ir? := some p; prev := pr; pos := pos'
+    if (mask &&& 16) != 0 then
+      let (p, pr, pos') ← readCompressedPath b pos prev
+      irSig? := some p; prev := pr; pos := pos'
+    artifacts := artifacts.push { olean?, oleanServer?, oleanPrivate?, ir?, irSig? }
+  let (numGroups, pos') ← readU32LE b pos
+  pos := pos'
+  let mut stamps : Array (Array ArtifactStamp) := Array.emptyWithCapacity numGroups
+  for _ in 0...numGroups do
+    let (cnt, pos') ← readU32LE b pos
+    pos := pos'
+    let mut group : Array ArtifactStamp := Array.emptyWithCapacity cnt
+    for _ in 0...cnt do
+      let (sz, pos1) ← readU64LE b pos
+      let (sc, pos2) ← readU64LE b pos1
+      let (ns, pos3) ← readU64LE b pos2
+      pos := pos3
+      group := group.push { size := sz.toNat, sec := sc.toInt64.toInt, nsec := ns.toNat }
+    stamps := stamps.push group
+  guard (pos == b.size)
+  return { artifacts, stamps, image }
+
+private def stampFile (path : System.FilePath) : IO ArtifactStamp := do
+  let md ← path.metadata
+  return { size := md.byteSize.toNat, sec := md.modified.sec, nsec := md.modified.nsec.toNat }
+
+/-- Writes a compact binary sidecar `<depsFile>.bin` stamped with the JSON `<depsFile>`'s metadata.
+If `<depsFile>` is later modified externally, `parseIncrDeps` detects the stamp mismatch and falls
+back cleanly to parsing the JSON file. -/
+private def writeIncrDepsBin (depsFile : System.FilePath) (deps : IncrDeps) : IO Unit := do
+  let jsonStamp ← stampFile depsFile
+  IO.FS.writeBinFile (depsFile.addExtension "bin") (encodeIncrDepsBin jsonStamp deps)
+
+private def parseIncrDepsRawBytes (depsFile : System.FilePath) (rawBytes : ByteArray) :
+    IO IncrDeps := do
+  if hasDepsBinMagic rawBytes then
+    if let some deps := decodeIncrDepsBin rawBytes none then
+      return deps
+  let text ← match String.fromUTF8? rawBytes with
+    | some s => pure s
+    | none => throw <| IO.userError s!"failed to parse snapshot deps file {depsFile}: invalid UTF-8"
+  let json ← IO.ofExcept <| Json.parse text
   match (fromJson? json : Except String IncrDeps) with
   | .ok deps => return deps
   | .error e =>
     match (fromJson? json : Except String (Array ModuleArtifacts)) with
     | .ok artifacts => return { artifacts }
     | .error _ => throw <| IO.userError s!"failed to parse snapshot deps file {depsFile}: {e}"
+
+private def tryReadDepsBin (depsFile : System.FilePath) (jsonStamp : ArtifactStamp) :
+    IO (Option IncrDeps) := do
+  let binFile := depsFile.addExtension "bin"
+  let binBytes? ← try
+    pure (some (← IO.FS.readBinFile binFile))
+  catch
+    | .noFileOrDirectory .. => pure none
+    | _ => pure none
+  return binBytes?.bind fun binBytes => decodeIncrDepsBin binBytes (some jsonStamp)
+
+/-- Parses `<snapshot>.deps` (preferring the compact `<snapshot>.deps.bin` sidecar when stamped
+against the JSON file). When `preferImageSidecar` is `false` (mmap load of a packed image), a tiny
+`{"image":true}` JSON skips decoding `.deps.bin` completely so `checkIncrDeps` reads the zero-copy
+mmapped `data.deps` directly. -/
+private def parseIncrDeps (depsFile : System.FilePath) (preferImageSidecar : Bool := true) :
+    IO IncrDeps := do
+  let jsonStamp? ← try pure (some (← stampFile depsFile)) catch _ => pure none
+  if let some jsonStamp := jsonStamp? then
+    -- Packed images write a tiny `{"image":true}` JSON (≤ 256 bytes). Reading it directly avoids
+    -- decoding ~11k paths from `.deps.bin` on mmap loads where `CompactedRegion.read` is a single
+    -- 0.1 ms `mmap` and `data.deps` is already pre-decoded inside the mapped image.
+    if jsonStamp.size ≤ 256 then
+      let rawBytes ← IO.FS.readBinFile depsFile
+      let deps ← parseIncrDepsRawBytes depsFile rawBytes
+      if deps.image && deps.artifacts.isEmpty && preferImageSidecar then
+        if let some sidecarDeps ← tryReadDepsBin depsFile jsonStamp then
+          return sidecarDeps
+      return deps
+    if let some sidecarDeps ← tryReadDepsBin depsFile jsonStamp then
+      return sidecarDeps
+  let rawBytes ← IO.FS.readBinFile depsFile
+  parseIncrDepsRawBytes depsFile rawBytes
 
 /--
 Assembles `ModuleArtifacts`, the `--incr-save` helper file's format, from flat regions so that
@@ -242,15 +487,30 @@ private def regionsToModuleArtifacts (regions : Array CompactedRegion) : Array M
 
 private unsafe def readModuleArtifactRegions (arts : ModuleArtifacts) :
     IO (Array CompactedRegion) := do
-  let mut oleanRegions : Array CompactedRegion := #[]
-  for partPath in arts.oleanParts do
-    let (_, region) ← CompactedRegion.read (α := ModuleData) partPath oleanRegions
-    oleanRegions := oleanRegions.push region
-  let mut irRegions : Array CompactedRegion := #[]
-  for partPath in arts.irParts do
-    let (_, region) ← CompactedRegion.read (α := ModuleData) partPath irRegions
-    -- accumulate so `.ir` is read with `.ir.sig` as a dep (its cross-part pointers); cf. olean chain
-    irRegions := irRegions.push region
+  if !hasTurboRuntime then
+    let mut oleanRegions : Array CompactedRegion := #[]
+    for partPath in arts.oleanParts do
+      let (_, region) ← CompactedRegion.read (α := ModuleData) partPath oleanRegions
+      oleanRegions := oleanRegions.push region
+    let mut irRegions : Array CompactedRegion := #[]
+    for partPath in arts.irParts do
+      let (_, region) ← CompactedRegion.read (α := ModuleData) partPath irRegions
+      irRegions := irRegions.push region
+    return oleanRegions ++ irRegions
+  let oleanParts := arts.oleanParts
+  let oleanRegions ←
+    if oleanParts.isEmpty then pure #[]
+    else
+      match ← CompactedRegion.readModuleParts (α := ModuleData) oleanParts false with
+      | some parts => pure (parts.map (·.2))
+      | none => unreachable!
+  let irParts := arts.irParts
+  let irRegions ←
+    if irParts.isEmpty then pure #[]
+    else
+      match ← CompactedRegion.readModuleParts (α := ModuleData) irParts false with
+      | some parts => pure (parts.map (·.2))
+      | none => unreachable!
   return oleanRegions ++ irRegions
 
 /--
@@ -259,11 +519,18 @@ Loads a snapshot saved by `--incr-(header-)save`, or an image packed by `packInc
 -/
 private unsafe def loadIncrSnapshot (fname : System.FilePath) (inMemory := false) :
     IO (IncrSnapshot × Option CompactedRegion) := do
-  let deps ← parseIncrDeps (fname.addExtension "deps")
+  let deps ← parseIncrDeps (fname.addExtension "deps") (preferImageSidecar := inMemory)
   if deps.image then
+    -- For `inMemory` loads, pre-validate dependency stamps from `<image>.deps.bin` before copying
+    -- a multi-GB image into RAM. For `mmap` loads, `CompactedRegion.read` is a single `mmap`
+    -- syscall and checking `data.deps` directly avoids decoding ~11k paths from `.deps.bin`.
+    let preChecked := !deps.artifacts.isEmpty
+    if preChecked then
+      checkIncrDeps deps
     let (data, region) ← if inMemory then CompactedRegion.readInMemory (α := IncrSnapshot) fname #[]
       else CompactedRegion.read (α := IncrSnapshot) fname #[]
-    checkIncrDeps data.deps
+    unless preChecked do
+      checkIncrDeps data.deps
     return (data, some region)
   let moduleArts := deps.artifacts
   -- Modules are mutually independent (cross-module references go through the constant map, not
@@ -303,20 +570,31 @@ one `mmap` instead of one per region file, and no region can land away from its 
 removed; the dependency stamps travel inside the image and are checked on load as before.
 -/
 def packIncrSnapshot (snapshot image : System.FilePath) : IO Unit := do
-  let deps ← parseIncrDeps (snapshot.addExtension "deps")
+  let snapshotDepsFile := snapshot.addExtension "deps"
+  let snapshotDepsBinFile := snapshotDepsFile.addExtension "bin"
+  let imageDepsFile := image.addExtension "deps"
+  let imageDepsBinFile := imageDepsFile.addExtension "bin"
+  let deps ← parseIncrDeps snapshotDepsFile
   -- Dependency chains as the loader maps them: a module's `.olean` parts, and its IR parts.
   let groups := deps.artifacts.flatMap fun a =>
     #[a.oleanParts.map (·.toString), a.irParts.map (·.toString)].filter (!·.isEmpty)
-  packSnapshotImage image.toString snapshot.toString groups
-  -- The image is in place now: one whose stamps cannot be written is no snapshot to load, and goes with them, the
-  -- error standing (Leaner: B678).
-  try IO.FS.writeFile (image.addExtension "deps") (toJson { image := true : IncrDeps }).compress
+  -- The image is in place once packed: if packing or writing its stamps fails, remove the image,
+  -- its stamps, and the temporary `.deps.bin` sidecar of `snapshot` (Leaner: B678).
+  try
+    packSnapshotImage image.toString snapshot.toString groups
+    IO.FS.writeFile imageDepsFile (toJson { image := true : IncrDeps }).compress
+    writeIncrDepsBin imageDepsFile { deps with image := true }
   catch e =>
-    for f in [image, image.addExtension "deps"] do
+    for f in [image, imageDepsFile, imageDepsBinFile, snapshotDepsBinFile] do
       try IO.FS.removeFile f catch _ => pure ()
     throw e
   IO.FS.removeFile snapshot
-  IO.FS.removeFile (snapshot.addExtension "deps")
+  IO.FS.removeFile snapshotDepsFile
+  try
+    IO.FS.removeFile snapshotDepsBinFile
+  catch
+    | .noFileOrDirectory .. => pure ()
+    | e => throw e
 
 /--
 Runs the `[init]` declarations of a loaded snapshot's imported modules.
@@ -355,6 +633,40 @@ Resolves every `SnapshotTask.cancelTk?` reachable from the given snapshot tree s
 unresolved `CancelToken.promise` tasks they would otherwise leave behind don't block the
 compactor's traversal during the subsequent save.
 -/
+private partial def forceCmdParsedLazy (snap : Language.Lean.CommandParsedSnapshot) :
+    Language.Lean.CommandParsedSnapshot :=
+  let res := snap.elabSnap.resultSnap.get
+  let newEnv := res.cmdState.env.forceLazyExtensions
+  let newElabSnap :=
+    if unsafe ptrEq newEnv res.cmdState.env then snap.elabSnap
+    else { snap.elabSnap with
+      resultSnap := .finished snap.elabSnap.resultSnap.stx?
+        { res with cmdState := { res.cmdState with env := newEnv } } }
+  let newNext? := snap.nextCmdSnap?.map fun t =>
+    .finished t.stx? (forceCmdParsedLazy t.get)
+  { snap with elabSnap := newElabSnap, nextCmdSnap? := newNext? }
+
+/-- Forces all deferred lazy environment extension slots reachable from `snap` before snapshot
+compaction so snapshots serialize plain `PersistentEnvExtensionState`s with zero thunks. -/
+private def forceSnapshotLazyExtensions (snap : Language.Lean.InitialSnapshot) :
+    Language.Lean.InitialSnapshot :=
+  match snap.result? with
+  | none => snap
+  | some parsed =>
+    let processed := parsed.processedSnap.get
+    match processed.result? with
+    | none => snap
+    | some hps =>
+      let newHeaderEnv := hps.cmdState.env.forceLazyExtensions
+      let newFirstCmd := .finished hps.firstCmdSnap.stx? (forceCmdParsedLazy hps.firstCmdSnap.get)
+      let newHps := { hps with
+        cmdState := { hps.cmdState with env := newHeaderEnv }
+        firstCmdSnap := newFirstCmd }
+      let newProcessed := { processed with result? := some newHps }
+      { snap with
+        result? := some { parsed with
+          processedSnap := .finished parsed.processedSnap.stx? newProcessed } }
+
 private partial def resolveCancelTokensForSave (s : Language.SnapshotTree) : BaseIO Unit := do
   for child in s.children do
     if let some tk := child.cancelTk? then
@@ -458,17 +770,21 @@ def runFrontend
     env := Lean.Linter.codeQualityLogExt.modifyState env fun entries => entries ++ task.get
 
   -- Saves `snapToSave` wrapped with the init-mod indices used by `runInitAttrsForModules` on load.
-  -- Writes a `<incrFile>.deps` JSON helper alongside: the dep regions grouped per module (see
-  -- `regionsToModuleArtifacts`), needed to map the snapshot back in before we can access `env`.
+  -- Writes `<incrFile>.deps` JSON alongside a compact binary `<incrFile>.deps.bin` sidecar: the dep
+  -- regions grouped per module (see `regionsToModuleArtifacts`), needed to map the snapshot back in
+  -- before we can access `env`.
   let saveSnap (incrFile : System.FilePath) (snapToSave : Language.Lean.InitialSnapshot) :
       IO Unit := do
+    let snapToSave := forceSnapshotLazyExtensions snapToSave
     let artifacts := regionsToModuleArtifacts env.header.regions
     let deps : IncrDeps := { artifacts, stamps := ← artifacts.mapM stampArtifacts }
     let toSave : IncrSnapshot :=
       { snap := snapToSave, initModIdxs := getRegularInitAttrModIdxs env, deps }
     let compactor ← (unsafe CompactedRegion.save incrFile `_snap toSave
       env.header.regions none (allowClosures := true))
-    IO.FS.writeFile (incrFile.addExtension "deps") (toJson deps).compress
+    let depsFile := incrFile.addExtension "deps"
+    IO.FS.writeFile depsFile (toJson deps).compress
+    writeIncrDepsBin depsFile deps
     Runtime.forget compactor
 
   -- save full incremental snapshot for next invocation

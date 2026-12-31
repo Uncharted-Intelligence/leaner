@@ -8,6 +8,8 @@ Modified by Uncharted Intelligence for Leaner (see NOTICE).
 #include <atomic>
 #include <limits>
 #include "runtime/thread.h"
+#include "runtime/alloc_tls.h"
+#include "runtime/stackinfo.h"
 #include "runtime/interrupt.h"
 #include "runtime/exception.h"
 #include "runtime/memory.h"
@@ -16,8 +18,6 @@ Modified by Uncharted Intelligence for Leaner (see NOTICE).
 #include "util/io.h"
 
 namespace lean {
-LEAN_THREAD_VALUE(size_t, g_max_heartbeat, 0);
-LEAN_THREAD_VALUE(size_t, g_heartbeat, 0);
 
 extern "C" LEAN_EXPORT obj_res lean_internal_get_default_max_heartbeat() {
 #ifdef LEAN_DEFAULT_MAX_HEARTBEAT
@@ -27,23 +27,23 @@ extern "C" LEAN_EXPORT obj_res lean_internal_get_default_max_heartbeat() {
 #endif
 }
 
-void inc_heartbeat() { g_heartbeat++; }
+void inc_heartbeat() { lean_get_tls()->interrupt_heartbeat++; }
 
-void reset_heartbeat() { g_heartbeat = 0; }
+void reset_heartbeat() { lean_get_tls()->interrupt_heartbeat = 0; }
 
-void set_max_heartbeat(size_t max) { g_max_heartbeat = max; }
+void set_max_heartbeat(size_t max) { lean_get_tls()->max_heartbeat = max; }
 
 extern "C" LEAN_EXPORT obj_res lean_internal_set_max_heartbeat(usize max) {
     set_max_heartbeat(max);
     return lean_box(0);
 }
 
-size_t get_max_heartbeat() { return g_max_heartbeat; }
+size_t get_max_heartbeat() { return lean_get_tls()->max_heartbeat; }
 
-void set_max_heartbeat_thousands(unsigned max) { g_max_heartbeat = static_cast<size_t>(max) * 1000; }
+void set_max_heartbeat_thousands(unsigned max) { lean_get_tls()->max_heartbeat = static_cast<size_t>(max) * 1000; }
 
-scope_heartbeat::scope_heartbeat(size_t max):flet<size_t>(g_heartbeat, max) {}
-LEAN_EXPORT scope_max_heartbeat::scope_max_heartbeat(size_t max):flet<size_t>(g_max_heartbeat, max) {}
+scope_heartbeat::scope_heartbeat(size_t max):flet<size_t>(lean_get_tls()->interrupt_heartbeat, max) {}
+LEAN_EXPORT scope_max_heartbeat::scope_max_heartbeat(size_t max):flet<size_t>(lean_get_tls()->max_heartbeat, max) {}
 
 // separate definition to allow breakpoint in debugger
 void throw_heartbeat_exception() {
@@ -51,8 +51,10 @@ void throw_heartbeat_exception() {
 }
 
 void check_heartbeat() {
-    inc_heartbeat();
-    if (g_max_heartbeat > 0 && g_heartbeat > g_max_heartbeat)
+    lean_runtime_tls * tls = lean_get_tls();
+    size_t hb = ++tls->interrupt_heartbeat;
+    size_t max = tls->max_heartbeat;
+    if (LEAN_UNLIKELY(max > 0 && hb > max))
         throw_heartbeat_exception();
 }
 
@@ -69,14 +71,11 @@ extern "C" LEAN_EXPORT lean_object * lean_turbo_with_fresh_kernel_heartbeats(lea
    (`Lean.Turbo.withFreshKernelCount`): the checker starts the count at 0 where `lean` starts a task, a command's or a
    theorem's proof's, in which `lean` checks some declarations at once (B341). */
 extern "C" LEAN_EXPORT size_t lean_turbo_swap_kernel_heartbeats(size_t n) {
-    size_t old = g_heartbeat;
-    g_heartbeat = n;
+    lean_runtime_tls * tls = lean_get_tls();
+    size_t old = tls->interrupt_heartbeat;
+    tls->interrupt_heartbeat = n;
     return old;
 }
-
-LEAN_THREAD_VALUE(size_t, g_max_rec_depth, 0);
-LEAN_THREAD_VALUE(size_t, g_rec_depth, 0);
-
 /* The kernel re-checks a fully elaborated term from scratch, without the caching, metavariable
    assignments, and reducibility shortcuts the elaborator uses while building it incrementally. As a
    result the kernel recurses substantially deeper than the elaborator did for the same term (stdlib
@@ -85,28 +84,28 @@ LEAN_THREAD_VALUE(size_t, g_rec_depth, 0);
    within `maxRecDepth` during elaboration is not rejected by the kernel. */
 static constexpr size_t g_kernel_rec_depth_factor = 16;
 
-void set_max_rec_depth(size_t max) { g_max_rec_depth = max; }
-size_t get_max_rec_depth() { return g_max_rec_depth; }
+void set_max_rec_depth(size_t max) { lean_get_tls()->max_rec_depth = max; }
+size_t get_max_rec_depth() { return lean_get_tls()->max_rec_depth; }
 
 LEAN_EXPORT scope_max_rec_depth::scope_max_rec_depth(size_t max) :
-    m_max(g_max_rec_depth, max), m_curr(g_rec_depth, 0) {}
+    m_max(lean_get_tls()->max_rec_depth, max), m_curr(lean_get_tls()->rec_depth, 0) {}
 
 LEAN_EXPORT scope_rec_depth::scope_rec_depth() {
     /* Leaner: the kernel also stops where a quarter of its stack is all that is left, as its frames are smaller than
        Lean's on some paths (`check_kernel_stack`). Paths that nest fewer levels than Lean's still go deeper. */
     check_kernel_stack("type checker");
-    g_rec_depth++;
-    if (g_max_rec_depth > 0 && g_rec_depth > g_max_rec_depth * g_kernel_rec_depth_factor) {
-        g_rec_depth--;
+    lean_runtime_tls * tls = lean_get_tls();
+    size_t d = ++tls->rec_depth;
+    size_t max = tls->max_rec_depth;
+    if (LEAN_UNLIKELY(max > 0 && d > max * g_kernel_rec_depth_factor)) {
+        tls->rec_depth = d - 1;
         throw stack_space_exception("type checker");
     }
 }
 
-LEAN_EXPORT scope_rec_depth::~scope_rec_depth() { g_rec_depth--; }
+LEAN_EXPORT scope_rec_depth::~scope_rec_depth() { lean_get_tls()->rec_depth--; }
 
-LEAN_THREAD_VALUE(lean_object *, g_cancel_tk, nullptr);
-
-LEAN_EXPORT scope_cancel_tk::scope_cancel_tk(lean_object * o):flet<lean_object *>(g_cancel_tk, o) {}
+LEAN_EXPORT scope_cancel_tk::scope_cancel_tk(lean_object * o):flet<lean_object *>(lean_get_tls()->cancel_tk, o) {}
 
 // `IO.CancelToken` is `structure { promise : IO.Promise Unit; setRef : IO.Ref Bool }`. We read
 // the `Bool` flag (field 1) directly: cheaper than walking the promise's task state, and this
@@ -149,7 +148,7 @@ extern "C" uint8_t lean_turbo_deadline_passed(void);
 // Leaner: whether something can stop the check running on this thread: its cancellation token, or, in a worker that
 // takes them (`lean_turbo_armed`), a cancellation signal or the worker's wall-clock deadline (B403, B403b).
 extern "C" LEAN_EXPORT uint8_t lean_turbo_stop_possible(void) {
-    return g_cancel_tk != nullptr || lean_turbo_armed() ? 1 : 0;
+    return lean_get_tls()->cancel_tk != nullptr || lean_turbo_armed() ? 1 : 0;
 }
 
 // Leaner: whether `check_interrupted` would throw now, reading the clock rather than on one call in 64. The kernel's
@@ -157,20 +156,20 @@ extern "C" LEAN_EXPORT uint8_t lean_turbo_stop_possible(void) {
 extern "C" LEAN_EXPORT uint8_t lean_turbo_stop_requested(void) {
     if (!lean_turbo_held() && (lean_turbo_cancel_requested() || lean_turbo_deadline_passed()))
         return 1;
-    return g_cancel_tk && cancel_tk_is_set(g_cancel_tk) ? 1 : 0;
+    lean_object * tk = lean_get_tls()->cancel_tk;
+    return tk && cancel_tk_is_set(tk) ? 1 : 0;
 }
 
 void check_interrupted() {
     // A worker's cancellation signal or wall-clock deadline (`runtime/turbo.c`).
-    if (lean_turbo_interrupted_raw() != 0 && !std::uncaught_exceptions()) {
+    if (LEAN_UNLIKELY(lean_turbo_interrupted_raw() != 0 && !std::uncaught_exceptions())) {
         g_interrupt_thrown = true;
         throw interrupted();
     }
-    if (g_cancel_tk) {
-        // `g_cancel_tk` is owned by the enclosing `scope_cancel_tk`, so it stays alive for the
+    if (lean_object * tk = lean_get_tls()->cancel_tk) {
+        // `cancel_tk` is owned by the enclosing `scope_cancel_tk`, so it stays alive for the
         // duration of this call without an explicit `inc_ref`.
-        if (cancel_tk_is_set(g_cancel_tk) &&
-            !std::uncaught_exceptions()) {
+        if (LEAN_UNLIKELY(cancel_tk_is_set(tk) && !std::uncaught_exceptions())) {
             g_interrupt_thrown = true;
             throw interrupted();
         }

@@ -1,0 +1,288 @@
+diff --git a/script/apply.lean b/script/apply.lean
+index e072b45..dcb27c5 100644
+--- a/script/apply.lean
++++ b/script/apply.lean
+@@ -39,59 +39,71 @@ def mkArgs (n : Nat) : String := mkArgsFrom 0 n
+ def mkAsArgs (n : Nat) : String :=
+   genSeq n (s!"as[{·}]")
+ 
+--- make string: "fx(0), ..., fx(n-1)"
+-def mkFsArgs (n : Nat) : String :=
+-  genSeq n (s!"fx({·})")
++-- make string: "obj* x0 = fx(0); ...; obj* x{n-1} = fx(n-1); "
++def mkLoadFs (n : Nat) : String :=
++  genSeq n (fun i => s!"obj* x{i} = fx({i}); ") (sep := "")
+ 
+--- make string: "lean_inc(fx(0)); ...; lean_inc(fx(n-1))"
+-def mkIncFs (n : Nat) : String :=
+-  genSeq n (s!"lean_inc(fx({·})); ") (sep := "")
++-- make string: "x0, ..., x{n-1}"
++def mkXsArgs (n : Nat) : String :=
++  genSeq n (s!"x{·}")
++
++-- make string: "lean_inc(x0); ...; lean_inc(x{n-1}); "
++def mkIncXs (n : Nat) : String :=
++  genSeq n (s!"lean_inc(x{·}); ") (sep := "")
++
++def mkColdHelpers (n : Nat) : M Unit := do
++  let argDecls := mkArgDecls n
++  let args := mkArgs n
++  emit s!"static LEAN_APPLY_NOINLINE obj* fix_args_{n}(obj* f, {argDecls}) \{
++  obj* as[{n}] = \{ {args} };
++  return fix_args(f, {n}, as);
++}
++static LEAN_APPLY_COLD obj* apply_big_{n}(obj* f, unsigned arity, unsigned fixed, {argDecls}) \{
++  obj* as[{n}] = \{ {args} };
++  return apply_big_core(f, arity, fixed, {n}, as);
++}\n"
++  if n ≥ 2 then
++    emit s!"static LEAN_APPLY_COLD obj* apply_over_{n}(obj* f, unsigned arity, unsigned fixed, {argDecls}) \{
++  obj* as[{n}] = \{ {args} };
++  return apply_over_core(f, arity, fixed, {n}, as);
++}\n"
+ 
+ def mkApplyI (n : Nat) (max : Nat) : M Unit := do
+   let argDecls := mkArgDecls n
+   let args := mkArgs n
+   emit s!"extern \"C\" LEAN_EXPORT obj* lean_apply_{n}(obj* f, {argDecls}) \{
+-if (lean_is_scalar(f)) \{ {genSeq n (s!"lean_dec(a{·+1}); ") (sep := "")}return f; } // f is an erased proof
++if (LEAN_UNLIKELY(lean_is_scalar(f))) \{ {genSeq n (s!"lean_dec(a{·+1}); ") (sep := "")}return f; } // f is an erased proof
+ unsigned arity = lean_closure_arity(f);
+ unsigned fixed = lean_closure_num_fixed(f);
+-if (arity == fixed + {n}) \{
++if (LEAN_LIKELY(arity == fixed + {n})) \{
+   if (lean_is_exclusive(f)) \{
+     switch (arity) \{\n"
+   for j in [n:max + 1] do
+-    let fs := mkFsArgs (j - n)
+-    let sep := if j = n then "" else ", "
+-    emit s!"    case {j}: \{ obj* r = FN{j}(f)({fs}{sep}{args}); lean_free_object(f); return r; }\n"
++    let m := j - n
++    let loadFs := mkLoadFs m
++    let xs := mkXsArgs m
++    let sep := if m = 0 then "" else ", "
++    emit s!"    case {j}: \{ fn{j} fn = FN{j}(f); {loadFs}lean_free_closure_small(f); return fn({xs}{sep}{args}); }\n"
+   emit "    }
+-  }
+-  switch (arity) {\n"
++  } else {
++    switch (arity) {\n"
+   for j in [n:max + 1] do
+-    let lean_incfs := mkIncFs (j - n)
+-    let fs := mkFsArgs (j - n)
+-    let sep := if j = n then "" else ", "
+-    emit  s!"  case {j}: \{ {lean_incfs}obj* r = FN{j}(f)({fs}{sep}{args}); lean_dec_ref(f); return r; }\n"
+-  emit s!"  default:
+-    lean_assert(arity > {max});
+-    obj * as[{n}] = \{ {args} };
+-    obj ** args = static_cast<obj**>(LEAN_ALLOCA(arity*sizeof(obj*))); // NOLINT
+-    for (unsigned i = 0; i < fixed; i++) \{ lean_inc(fx(i)); args[i] = fx(i); }
+-    for (unsigned i = 0; i < {n}; i++) args[fixed+i] = as[i];
+-    obj * r = FNN(f)(args);
+-    lean_dec_ref(f);
+-    return r;
++    let m := j - n
++    let loadFs := mkLoadFs m
++    let incXs := mkIncXs m
++    let xs := mkXsArgs m
++    let sep := if m = 0 then "" else ", "
++    emit s!"    case {j}: \{ fn{j} fn = FN{j}(f); {loadFs}{incXs}lean_dec_ref(f); return fn({xs}{sep}{args}); }\n"
++  emit s!"    }
+   }
++  return apply_big_{n}(f, arity, fixed, {args});
+ } else if (arity < fixed + {n}) \{\n"
+-  if n ≥ 2 then do
+-    emit  s!"  obj * as[{n}] = \{ {args} };
+-  obj ** args = static_cast<obj**>(LEAN_ALLOCA(arity*sizeof(obj*))); // NOLINT
+-  for (unsigned i = 0; i < fixed; i++) \{ lean_inc(fx(i)); args[i] = fx(i); }
+-  for (unsigned i = 0; i < arity-fixed; i++) args[fixed+i] = as[i];
+-  obj * new_f = curry(f, arity, args);
+-  lean_dec_ref(f);
+-  return lean_apply_n(new_f, {n}+fixed-arity, &as[arity-fixed]);\n"
++  if n ≥ 2 then
++    emit s!"  return apply_over_{n}(f, arity, fixed, {args});\n"
+   else emit s!"  lean_assert(fixed < arity);
+   lean_unreachable();\n"
+   emit s!"} else \{
+-  return fix_args(f, \{{args}});
++  return fix_args_{n}(f, {args});
+ }
+ }\n"
+ 
+@@ -104,8 +116,7 @@ case 0: lean_unreachable();\n"
+     emit  s!"case {i+1}: return reinterpret_cast<fn{i+1}>(f)({as});\n"
+   emit "default: return reinterpret_cast<fnn>(f)(as);
+ }
+-}
+-static obj* curry(obj* f, unsigned n, obj** as) { return curry(lean_closure_fun(f), n, as); }\n"
++}\n"
+ 
+ def mkApplyN (max : Nat) : M Unit := do
+   emit "extern \"C\" LEAN_EXPORT obj* lean_apply_n(obj* f, unsigned n, obj** as) {
+@@ -121,29 +132,79 @@ case 0: lean_unreachable();\n"
+ def mkApplyM (max : Nat) : M Unit :=
+   emit s!"extern \"C\" LEAN_EXPORT obj* lean_apply_m(obj* f, unsigned n, obj** as) \{
+ lean_assert(n > {max});
+-if (lean_is_scalar(f)) \{ for (unsigned i = 0; i < n; i++) \{ lean_dec(as[i]); } return f; } // f is an erased proof
++if (LEAN_UNLIKELY(lean_is_scalar(f))) \{ for (unsigned i = 0; i < n; i++) \{ lean_dec(as[i]); } return f; } // f is an erased proof
+ unsigned arity = lean_closure_arity(f);
+ unsigned fixed = lean_closure_num_fixed(f);
+ if (arity == fixed + n) \{
+-  obj ** args = static_cast<obj**>(LEAN_ALLOCA(arity*sizeof(obj*))); // NOLINT
+-  for (unsigned i = 0; i < fixed; i++) \{ lean_inc(fx(i)); args[i] = fx(i); }
+-  for (unsigned i = 0; i < n; i++) args[fixed+i] = as[i];
+-  obj * r = FNN(f)(args);
+-  lean_dec_ref(f);
+-  return r;
++  return apply_big_core(f, arity, fixed, n, as);
+ } else if (arity < fixed + n) \{
+-  obj ** args = static_cast<obj**>(LEAN_ALLOCA(arity*sizeof(obj*))); // NOLINT
+-  for (unsigned i = 0; i < fixed; i++) \{ lean_inc(fx(i)); args[i] = fx(i); }
+-  for (unsigned i = 0; i < arity-fixed; i++) args[fixed+i] = as[i];
+-  obj * new_f = FNN(f)(args);
+-  lean_dec_ref(f);
+-  return lean_apply_n(new_f, n+fixed-arity, &as[arity-fixed]);
++  unsigned m = arity - fixed;
++  obj * new_f;
++  if (arity > LEAN_CLOSURE_MAX_ARGS) \{
++    // `f`'s code takes its arguments as an array
++    fnn fn = FNN(f);
++    obj ** args = static_cast<obj**>(LEAN_ALLOCA(arity*sizeof(obj*))); // NOLINT
++    if (lean_is_exclusive(f)) \{
++      for (unsigned i = 0; i < fixed; i++) args[i] = fx(i);
++      lean_free_closure(f);
++    } else \{
++      for (unsigned i = 0; i < fixed; i++) \{ obj* x = fx(i); lean_inc(x); args[i] = x; }
++      lean_dec_ref(f);
++    }
++    for (unsigned i = 0; i < m; i++) args[fixed+i] = as[i];
++    new_f = fn(args);
++  } else \{
++    // `f`'s code takes `arity` separate arguments, so it must not be invoked through `FNN`;
++    // `lean_apply_n` dispatches on `m` and consumes `f`.
++    new_f = lean_apply_n(f, m, as);
++  }
++  return lean_apply_n(new_f, n - m, &as[m]);
+ } else \{
+   return fix_args(f, n, as);
+ }
+ }\n"
+ 
+ def mkFixArgs : M Unit := emit "
++#if defined(__GNUC__) || defined(__clang__)
++#define LEAN_APPLY_NOINLINE __attribute__((noinline))
++#define LEAN_APPLY_COLD     __attribute__((noinline, cold))
++#elif defined(_MSC_VER)
++#define LEAN_APPLY_NOINLINE __declspec(noinline)
++#define LEAN_APPLY_COLD     __declspec(noinline)
++#else
++#define LEAN_APPLY_NOINLINE
++#define LEAN_APPLY_COLD
++#endif
++
++static inline void lean_free_closure(obj* f) {
++#ifdef LEAN_MIMALLOC
++#if defined(MI_MALLOC_VERSION) && MI_MALLOC_VERSION >= 30000
++    if (LEAN_LIKELY(lean_closure_byte_size(f) <= MI_SMALL_SIZE_MAX)) {
++        mi_free_small((void *)f);
++    } else {
++        mi_free((void *)f);
++    }
++#else
++    mi_free((void *)f);
++#endif
++#else
++    free_sized(f, lean_closure_byte_size(f));
++#endif
++}
++
++static inline void lean_free_closure_small(obj* f) {
++#ifdef LEAN_MIMALLOC
++#if defined(MI_MALLOC_VERSION) && MI_MALLOC_VERSION >= 30000
++    lean_assert(lean_closure_byte_size(f) <= MI_SMALL_SIZE_MAX);
++    mi_free_small((void *)f);
++#else
++    mi_free((void *)f);
++#endif
++#else
++    free_sized(f, lean_closure_byte_size(f));
++#endif
++}
++
+ static obj* fix_args(obj* f, unsigned n, obj*const* as) {
+     unsigned arity = lean_closure_arity(f);
+     unsigned fixed = lean_closure_num_fixed(f);
+@@ -162,16 +223,45 @@ static obj* fix_args(obj* f, unsigned n, obj*const* as) {
+       for (unsigned i = 0; i < fixed; i++, source++, target++) {
+           *target = *source;
+       }
+-      lean_free_object(f);
++      lean_free_closure(f);
+     }
+     for (unsigned i = 0; i < n; i++, as++, target++) {
+         *target = *as;
+     }
+     return r;
+ }
++"
+ 
+-static inline obj* fix_args(obj* f, std::initializer_list<obj*> const & l) {
+-    return fix_args(f, l.size(), l.begin());
++def mkCoreColdHelpers : M Unit := emit "
++static LEAN_APPLY_COLD obj* apply_big_core(obj* f, unsigned arity, unsigned fixed, unsigned n, obj** as) {
++    lean_assert(arity > LEAN_CLOSURE_MAX_ARGS);
++    fnn fn = FNN(f);
++    obj ** args = static_cast<obj**>(LEAN_ALLOCA(arity*sizeof(obj*))); // NOLINT
++    if (lean_is_exclusive(f)) {
++      for (unsigned i = 0; i < fixed; i++) args[i] = fx(i);
++      lean_free_closure(f);
++    } else {
++      for (unsigned i = 0; i < fixed; i++) { obj* x = fx(i); lean_inc(x); args[i] = x; }
++      lean_dec_ref(f);
++    }
++    for (unsigned i = 0; i < n; i++) args[fixed+i] = as[i];
++    return fn(args);
++}
++
++static LEAN_APPLY_COLD obj* apply_over_core(obj* f, unsigned arity, unsigned fixed, unsigned n, obj** as) {
++    void * fn = lean_closure_fun(f);
++    obj ** args = static_cast<obj**>(LEAN_ALLOCA(arity*sizeof(obj*))); // NOLINT
++    if (lean_is_exclusive(f)) {
++      for (unsigned i = 0; i < fixed; i++) args[i] = fx(i);
++      lean_free_closure(f);
++    } else {
++      for (unsigned i = 0; i < fixed; i++) { obj* x = fx(i); lean_inc(x); args[i] = x; }
++      lean_dec_ref(f);
++    }
++    unsigned m = arity - fixed;
++    for (unsigned i = 0; i < m; i++) args[fixed+i] = as[i];
++    obj * new_f = curry(fn, arity, args);
++    return lean_apply_n(new_f, n - m, &as[m]);
+ }
+ "
+ 
+@@ -180,13 +270,14 @@ Copyright (c) 2018 Microsoft Corporation. All rights reserved.
+ Released under Apache 2.0 license as described in the file LICENSE.
+ 
+ Author: Leonardo de Moura
++Modified by Uncharted Intelligence for Leaner (see NOTICE).
+ */
+ "
+ 
+ def mkApplyCpp (max : Nat) : M Unit := do
+   mkCopyright
+   emit "// DO NOT EDIT, this is an automatically generated file
+-// Generated using script: ../../gen/apply.lean
++// Generated using script: script/apply.lean
+ #include \"runtime/apply.h\"
+ namespace lean {
+ #define obj lean_object
+@@ -197,6 +288,8 @@ namespace lean {
+ #define FNN(f) reinterpret_cast<fnn>(lean_closure_fun(f))\n"
+   mkCurry max
+   emit "extern \"C\" obj* lean_apply_n(obj*, unsigned, obj**);\n"
++  mkCoreColdHelpers
++  for i in [0:max] do mkColdHelpers (i+1)
+   for i in [0:max] do mkApplyI (i+1) max
+   mkApplyM max
+   mkApplyN max

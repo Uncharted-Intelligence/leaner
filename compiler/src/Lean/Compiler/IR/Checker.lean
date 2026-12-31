@@ -2,6 +2,7 @@
 Copyright (c) 2019 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 
@@ -227,13 +228,96 @@ def checkDecl : Decl → M Unit
   | .fdecl (xs := xs) (body := b) .. => withParams xs (checkFnBody b)
   | .extern (xs := xs) .. => withParams xs (pure ())
 
+private def getDeclFast (declMap : Std.HashMap Name Decl) (c : Name) : M Decl := do
+  match declMap[c]? with
+  | some d => pure d
+  | none =>
+    match findEnvDecl (← getEnv) c with
+    | none   => throwCheckerError s!"depends on declaration '{c}', which has no executable code; consider marking definition as 'noncomputable'"
+    | some d => pure d
+
+private def checkFullAppFast (declMap : Std.HashMap Name Decl) (c : FunId) (ys : Array Arg) : M Unit := do
+  let decl ← getDeclFast declMap c
+  unless ys.size == decl.params.size do
+    throwCheckerError s!"incorrect number of arguments to '{c}', {ys.size} provided, {decl.params.size} expected"
+  checkArgs ys
+
+private def checkPartialAppFast (declMap : Std.HashMap Name Decl) (c : FunId) (ys : Array Arg) : M Unit := do
+  let decl ← getDeclFast declMap c
+  unless ys.size < decl.params.size do
+    throwCheckerError s!"too many arguments to partial application '{c}', num. args: {ys.size}, arity: {decl.params.size}"
+  checkArgs ys
+
+private def checkExprFast (declMap : Std.HashMap Name Decl) (ty : IRType) (e : Expr) : M Unit := do
+  match e with
+  | .pap f ys =>
+    checkPartialAppFast declMap f ys
+    checkObjType ty
+  | .fap f ys =>
+    checkFullAppFast declMap f ys
+  | _ => checkExpr ty e
+
+private partial def checkFnBodyFast (declMap : Std.HashMap Name Decl) (fnBody : FnBody) : M Unit := do
+  match fnBody with
+  | .vdecl x t v b    => do
+    checkExprFast declMap t v
+    markVar x
+    withReader (fun ctx => { ctx with localCtx := ctx.localCtx.addLocal x t v }) (checkFnBodyFast declMap b)
+  | .jdecl j ys v b => do
+    markJP j
+    withParams ys (checkFnBodyFast declMap v)
+    withReader (fun ctx => { ctx with localCtx := ctx.localCtx.addJP j ys v }) (checkFnBodyFast declMap b)
+  | .set x _ y b =>
+    checkVar x
+    checkArg y
+    checkFnBodyFast declMap b
+  | .uset x _ y b =>
+    checkVar x
+    checkVar y
+    checkFnBodyFast declMap b
+  | .sset x _ _ y _ b =>
+    checkVar x
+    checkVar y
+    checkFnBodyFast declMap b
+  | .setTag x _ b =>
+    checkVar x
+    checkFnBodyFast declMap b
+  | .inc x _ _ _ b =>
+    checkVar x
+    checkFnBodyFast declMap b
+  | .dec x _ _ _ b =>
+    checkVar x
+    checkFnBodyFast declMap b
+  | .del x b =>
+    checkVar x
+    checkFnBodyFast declMap b
+  | .jmp j ys =>
+    checkJP j
+    checkArgs ys
+  | .ret x =>
+    checkArg x
+  | .case _ x _ alts =>
+    checkVar x
+    alts.forM (checkFnBodyFast declMap ·.body)
+  | .unreachable => pure ()
+
+private def checkDeclFast (declMap : Std.HashMap Name Decl) : Decl → M Unit
+  | .fdecl (xs := xs) (body := b) .. => withParams xs (checkFnBodyFast declMap b)
+  | .extern (xs := xs) .. => withParams xs (pure ())
+
 end Checker
 
 def checkDecl (decls : Array Decl) (decl : Decl) : CompilerM Unit := do
   Checker.checkDecl decl { decls, currentDecl := decl } |>.run' {}
 
-def checkDecls (decls : Array Decl) : CompilerM Unit :=
-  decls.forM (checkDecl decls)
+def checkDecls (decls : Array Decl) : CompilerM Unit := do
+  if decls.size > 8 then
+    let declMap := decls.foldl (init := Std.HashMap.emptyWithCapacity decls.size) fun m d =>
+      m.insert d.name d
+    decls.forM fun decl =>
+      Checker.checkDeclFast declMap decl { decls, currentDecl := decl } |>.run' {}
+  else
+    decls.forM (checkDecl decls)
 
 end IR
 end Lean

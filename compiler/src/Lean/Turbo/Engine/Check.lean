@@ -211,11 +211,14 @@ def replayFile (base : Environment) (path : String) (rl := false) : IO ReplayRes
     let inst := inst.getD (params.map mkLevelParam)
     if base.contains target || actual.levelParams.length != inst.length then badN := badN + 1
     else
-      let value := actual.value.instantiateLevelParams actual.levelParams inst
-      let boundName := target.appendAfter "_turbo_replay_bound"
-      let bound : Declaration := .thmDecl { name := boundName, levelParams := params, type := expected, value }
+      -- `replayExported` already kernel-checked `target`; bind via `mkConst target inst` so the kernel
+      -- verifies `isDefEq` against `expected` without re-checking the entire proof term `actual.value`.
       -- Under the limits the constants were replayed under (`replayLimits`): the value is the target's, which
       -- passed there.
+      let boundName := target.appendAfter "_turbo_replay_bound"
+      let bound : Declaration := .thmDecl {
+        name := boundName, levelParams := params, type := expected,
+        value := mkConst target inst }
       match env.addDeclCore 0 0 bound none with
       | .error _ => badN := badN + 1
       | .ok checked =>
@@ -232,7 +235,8 @@ def checkAgainst (cmdState : Command.State) (src : String) (_fileName : String :
     (target : Option String := none) (statement : Option String := none)
     (deltaPath : Option String := none) (deltaBaseId : String := "")
     (statementPath : Option String := none)
-    (header : Option String := none) (strict : Bool := false) : IO CheckResult := do
+    (header : Option String := none) (strict : Bool := false)
+    (useSnaps : Bool := true) (cacheTrusted : Bool := true) : IO CheckResult := do
   if strict && (!collectAx || autoImplicit) then
     return { ok := false, errors := #["--strict requires axiom checking and explicit binders"] }
   let some target := target | return { ok := false, errors := #["missing trusted target"] }
@@ -244,7 +248,7 @@ def checkAgainst (cmdState : Command.State) (src : String) (_fileName : String :
   let accepted ← IO.mkRef false
   let declared ← IO.mkRef false
   let result ← Lean.Turbo.withCandidateStreams <| Lean.Turbo.check cmdState { id := "", cmd := src, target, statement, header } strict
-    fun env names binding => do
+    (fun env names binding => do
       declared.set (names.any fun name => (env.find? name).any (· matches .axiomInfo _))
       if kernelBench then
         let start ← IO.monoNanosNow
@@ -271,7 +275,8 @@ def checkAgainst (cmdState : Command.State) (src : String) (_fileName : String :
         let some ci := env.find? bound | throw <| IO.userError "missing export target"
         let some type := binding.over ci.levelParams | throw (IO.userError
           "the target's universe parameters do not stand one to one for the statement's: no statement export states it")
-        ExportDelta.exportStatement cmdState.env env bound type deltaBaseId path
+        ExportDelta.exportStatement cmdState.env env bound type deltaBaseId path)
+    (useSnaps := useSnaps) (cacheTrusted := cacheTrusted)
   let exported := result.ok && (← accepted.get)
   if (← accepted.get) && !exported then
     retractExports [exportPath, exportPath.map (· ++ ".challenge.json"), deltaPath, statementPath]

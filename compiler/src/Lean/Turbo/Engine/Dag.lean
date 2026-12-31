@@ -66,9 +66,10 @@ structure DagState where
   /-- Universe levels in a structural form -- see `levelSexp`. Not the printed
       form: `toString` flattens nested `max` into n-ary form and prints `succ`
       towers as numerals, so two different `Level`s can share one rendering. -/
-  levels    : Array String := #[]
-  levelMemo : Std.HashMap String Nat := {}
-  levelArgs : Array Nat := #[]
+  levels       : Array String := #[]
+  levelMemo    : Std.HashMap String Nat := {}
+  levelObjMemo : Std.HashMap Level Nat := {}
+  levelArgs    : Array Nat := #[]
   /-- Total nodes seen before interning, i.e. the size of the tree encoding. -/
   seen      : Nat := 0
   deriving Inhabited
@@ -109,13 +110,20 @@ structural form, not the printed one: `max (max a b) c` and `max a (max b c)`
 both print as `max a b c`, and interning them as one level would silently
 conflate two different universes. -/
 private def internLevel (l : Level) : DagM Nat := do
+  let s ← get
+  if let some i := s.levelObjMemo.get? l then return i
   let key ← levelSexp l
   let s ← get
   match s.levelMemo.get? key with
-  | some i => return i
+  | some i =>
+    set { s with levelObjMemo := s.levelObjMemo.insert l i }
+    return i
   | none =>
     let i := s.levels.size
-    set { s with levels := s.levels.push key, levelMemo := s.levelMemo.insert key i }
+    set { s with
+      levels := s.levels.push key,
+      levelMemo := s.levelMemo.insert key i,
+      levelObjMemo := s.levelObjMemo.insert l i }
     return i
 
 private def push (nd : DagNode) : DagM Nat := do
@@ -264,7 +272,8 @@ macro scopes or numeric components. Anything rebuilding real terms needs an
 encoding that round-trips exactly, which is what `names.enc.tsv` is.
 -/
 private def escNameComp (s : String) : String :=
-  s.foldl (fun acc c =>
+  if !s.any (fun c => c == '\\' || c == '|' || c == '\n' || c == '\r' || c == '\t') then s
+  else s.foldl (fun acc c =>
     if c == '\\' then acc ++ "\\\\"
     else if c == '|' then acc ++ "\\p"
     else if c == '\n' then acc ++ "\\n"
@@ -295,9 +304,19 @@ straight into a tensor. Parsing the text form back cost an order of magnitude
 more than the checking passes it feeds, so the binary form is the difference
 between the loader dominating and the loader disappearing.
 -/
+private def writeChunked (path : String) (xs : Array α) (render : α → String) : IO Unit :=
+  IO.FS.withFile path .write fun h => do
+    let mut buf := ""
+    for x in xs do
+      buf := buf ++ render x
+      if buf.utf8ByteSize ≥ 65536 then
+        h.putStr buf
+        buf := ""
+    if !buf.isEmpty then h.putStr buf
+
 def writeDag (st : DagState) (decls : Array DagDecl) (dir : String) : IO Unit := do
   IO.FS.createDirAll dir
-  let mut bin := ByteArray.empty  -- ten little-endian Int32 per node
+  let mut bin := ByteArray.emptyWithCapacity (st.nodes.size * 40)  -- ten little-endian Int32 per node
   for nd in st.nodes do
     bin := pushI32 bin (Int32.ofNat nd.tag.toNat)
     bin := pushI32 bin nd.a
@@ -310,30 +329,24 @@ def writeDag (st : DagState) (decls : Array DagDecl) (dir : String) : IO Unit :=
     bin := pushI32 bin (Int32.ofNat nd.bi.toNat)
     bin := pushI32 bin nd.lvl
   IO.FS.writeBinFile s!"{dir}/nodes.bin" bin
-  IO.FS.withFile s!"{dir}/nodes.tsv" .write fun h => do
-    for nd in st.nodes do
-      h.putStr s!"{nd.tag}\t{nd.a}\t{nd.b}\t{nd.c}\t{nd.ival}\t{nd.name}\t{nd.lofs}\t{nd.lcnt}\t{nd.bi}\t{nd.lvl}\n"
-  IO.FS.withFile s!"{dir}/names.tsv" .write fun h => do
-    for n in st.names do h.putStr s!"{n}\n"
+  writeChunked s!"{dir}/nodes.tsv" st.nodes fun nd =>
+    s!"{nd.tag}\t{nd.a}\t{nd.b}\t{nd.c}\t{nd.ival}\t{nd.name}\t{nd.lofs}\t{nd.lcnt}\t{nd.bi}\t{nd.lvl}\n"
+  writeChunked s!"{dir}/names.tsv" st.names fun nm => s!"{nm}\n"
   -- The same names, exactly. See `nameEnc`.
-  IO.FS.withFile s!"{dir}/names.enc.tsv" .write fun h => do
-    for n in st.names do h.putStr (nameEnc n ++ "\n")
-  IO.FS.withFile s!"{dir}/levels.tsv" .write fun h => do
-    for l in st.levels do h.putStr s!"{l}\n"
-  IO.FS.withFile s!"{dir}/levelargs.tsv" .write fun h => do
-    for a in st.levelArgs do h.putStr s!"{a}\n"
-  IO.FS.withFile s!"{dir}/decls.tsv" .write fun h => do
-    for d in decls do
-      let lv := String.intercalate "," (d.levels.map toString)
-      -- Columns 5 and 6 are the exact forms of columns 0 and 2: indices into
-      -- the name table, which `names.enc.tsv` round-trips exactly. Columns 0
-      -- and 2 stay as they were, for readability and for readers that only
-      -- display them -- `gpu/dag_check.py` keeps the levels column as an opaque
-      -- string and never parses it. A reader that finds seven columns should
-      -- prefer 5 and 6; one that finds five is reading a graph written before
-      -- this and gets the old, lossy behaviour.
-      let lvIdx := String.intercalate "," (d.levelIdx.map toString)
-      h.putStr s!"{d.name}\t{d.kind}\t{lv}\t{d.type}\t{d.value}\t{d.nameIdx}\t{lvIdx}\n"
+  writeChunked s!"{dir}/names.enc.tsv" st.names fun nm => nameEnc nm ++ "\n"
+  writeChunked s!"{dir}/levels.tsv" st.levels fun lv => s!"{lv}\n"
+  writeChunked s!"{dir}/levelargs.tsv" st.levelArgs fun la => s!"{la}\n"
+  writeChunked s!"{dir}/decls.tsv" decls fun d =>
+    let lv := String.intercalate "," (d.levels.map toString)
+    -- Columns 5 and 6 are the exact forms of columns 0 and 2: indices into
+    -- the name table, which `names.enc.tsv` round-trips exactly. Columns 0
+    -- and 2 stay as they were, for readability and for readers that only
+    -- display them -- `gpu/dag_check.py` keeps the levels column as an opaque
+    -- string and never parses it. A reader that finds seven columns should
+    -- prefer 5 and 6; one that finds five is reading a graph written before
+    -- this and gets the old, lossy behaviour.
+    let lvIdx := String.intercalate "," (d.levelIdx.map toString)
+    s!"{d.name}\t{d.kind}\t{lv}\t{d.type}\t{d.value}\t{d.nameIdx}\t{lvIdx}\n"
 
 
 end Lean.Turbo.Engine

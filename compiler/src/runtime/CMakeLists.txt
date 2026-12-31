@@ -30,7 +30,13 @@ if(USE_MIMALLOC)
         ${LEAN_BINARY_DIR}/../mimalloc/src/mimalloc/include
         ${LEAN_BINARY_DIR}/../mimalloc/src/mimalloc/src
     )
-    target_compile_options(${name} PRIVATE ${MIMALLOC_OPTS} -DMI_SECURE=${secure} ${ARGN})
+    set(VARIANT_OPTS ${MIMALLOC_OPTS} -DMI_SECURE=${secure})
+    if("${secure}" STREQUAL "0")
+      # Store small-page metadata at the 64 KiB-aligned start of each small page so `mi_free_small`
+      # and fused `lean_dec_ref_cold` resolve small pages in 1 bitwise AND instead of 2 page-map loads.
+      list(APPEND VARIANT_OPTS -DMI_PAGE_META_ALIGNED_FREE_SMALL=1)
+    endif()
+    target_compile_options(${name} PRIVATE ${VARIANT_OPTS} ${ARGN})
   endfunction()
 
   # `local-exec` matches the `leanrt` rationale below: those copies are only ever linked into an
@@ -97,14 +103,37 @@ set(
   openssl.cpp
 )
 
+# `turbo.c` is the sole C source in `RUNTIME_OBJS`; mirror the C++ runtime flags that
+# `src/CMakeLists.txt` only appends to `CMAKE_CXX_FLAGS`.
+set(TURBO_C_FLAGS -DLEAN_EXPORTING)
+if(CMAKE_SYSTEM_NAME MATCHES "Linux|Emscripten")
+  list(APPEND TURBO_C_FLAGS -fPIC)
+endif()
+if(NOT CMAKE_SYSTEM_NAME MATCHES "Windows" AND NOT CMAKE_SYSTEM_NAME MATCHES "Emscripten")
+  list(APPEND TURBO_C_FLAGS -fvisibility=hidden)
+endif()
+if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+  list(APPEND TURBO_C_FLAGS -fno-semantic-interposition)
+endif()
+if(CMAKE_CXX_FLAGS MATCHES "(^| )-flto=thin( |$)" AND CMAKE_C_COMPILER_ID MATCHES "Clang")
+  list(APPEND TURBO_C_FLAGS -flto=thin)
+elseif(CMAKE_CXX_FLAGS MATCHES "(^| )-flto( |$)" AND NOT MSVC)
+  list(APPEND TURBO_C_FLAGS -flto)
+endif()
+
 add_library(leanrt_initial-exec STATIC ${RUNTIME_OBJS})
 set_target_properties(leanrt_initial-exec PROPERTIES ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+target_compile_options(leanrt_initial-exec PRIVATE $<$<COMPILE_LANGUAGE:C>:${TURBO_C_FLAGS}>)
+if(CMAKE_SYSTEM_NAME MATCHES "Linux|Darwin")
+  target_compile_options(leanrt_initial-exec PRIVATE $<$<COMPILE_LANGUAGE:C>:-ftls-model=initial-exec>)
+endif()
 
 # The above library, like all other C++ code, is built using `-ftls-model=initial-exec`, which is necessary for linking it into `leanshared`,
 # but introduces a measurable overhead while accessing the thread-local variable `g_heap` when allocating and deallocating. Therefore we compile
 # the runtime again with the more restrictive `local-exec` and use it when linking Lean code statically, i.e. not against `leanshared`.
 add_library(leanrt STATIC ${RUNTIME_OBJS})
 set_target_properties(leanrt PROPERTIES ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_ARCHIVE_OUTPUT_DIRECTORY})
+target_compile_options(leanrt PRIVATE $<$<COMPILE_LANGUAGE:C>:${TURBO_C_FLAGS}>)
 if(NOT MSVC)
   target_compile_options(leanrt PRIVATE -ftls-model=local-exec)
 endif()

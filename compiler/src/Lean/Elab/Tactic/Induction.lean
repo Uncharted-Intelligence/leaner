@@ -488,24 +488,28 @@ where
       let mut (_, altMVarId) ← altMVarId.introN numFields
       let some (altMVarId', subst) ← Cases.unifyEqs? numEqs altMVarId {}
         | continue  -- alternative is not reachable
-      altMVarId.withContext do
-        for x in subst.domain do
-          if let .fvar y := subst.get x then
-            if let some decl ← x.findDecl? then
-              Elab.pushInfoLeaf (.ofFVarAliasInfo { id := y, baseId := x, userName := decl.userName })
+      let infoEnabled := (← getInfoState).enabled
+      if infoEnabled then
+        altMVarId.withContext do
+          for x in subst.domain do
+            if let .fvar y := subst.get x then
+              if let some decl ← x.findDecl? then
+                Elab.pushInfoLeaf (.ofFVarAliasInfo { id := y, baseId := x, userName := decl.userName })
       altMVarId ← if info.provesMotive then
         let (generalized', altMVarId') ← altMVarId'.introNP generalized.size
-        altMVarId'.withContext do
-          for x in generalized, y in generalized' do
-            Elab.pushInfoLeaf (.ofFVarAliasInfo { id := y, baseId := x, userName := ← y.getUserName })
+        if infoEnabled then
+          altMVarId'.withContext do
+            for x in generalized, y in generalized' do
+              Elab.pushInfoLeaf (.ofFVarAliasInfo { id := y, baseId := x, userName := ← y.getUserName })
         pure altMVarId'
       else
         pure altMVarId'
       for fvarId in toClear do
         altMVarId ← altMVarId.tryClear fvarId
-      altMVarId.withContext do
-        for (stx, fvar) in toTag do
-          Term.addLocalVarInfo stx (subst.get fvar)
+      if infoEnabled && !toTag.isEmpty then
+        altMVarId.withContext do
+          for (stx, fvar) in toTag do
+            Term.addLocalVarInfo stx (subst.get fvar)
       let some altMVarIds ← applyPreTac altMVarId
         | continue
       appendGoals altMVarIds
@@ -520,10 +524,19 @@ where
     -- also checks for unknown alternatives
     let numFields ← getAltNumFields elimInfo altName
     let altVars := getAltVars altStx
-    let numFieldsToName ← if altHasExplicitModifier altStx then pure numFields else getNumExplicitFields altMVarId numFields
-    if altVars.size > numFieldsToName then
-      throwOrLogError m!"Too many variable names provided at alternative `{altName}`: {altVars.size} provided, but {numFieldsToName} expected"
-    let mut (fvarIds, altMVarId) ← altMVarId.introN numFields (altVars.toList.map getNameOfIdent') (useNamesForExplicitOnly := !altHasExplicitModifier altStx)
+    let hasExplicitMod := altHasExplicitModifier altStx
+    if hasExplicitMod && altVars.size > numFields then
+      throwOrLogError m!"Too many variable names provided at alternative `{altName}`: {altVars.size} provided, but {numFields} expected"
+    let mut (fvarIds, altMVarId) ← altMVarId.introN numFields (altVars.toList.map getNameOfIdent') (useNamesForExplicitOnly := !hasExplicitMod)
+    if !hasExplicitMod && !altVars.isEmpty then
+      let numFieldsToName ← altMVarId.withContext do
+        let mut numExplicit := 0
+        for fvarId in fvarIds do
+          if (← fvarId.getDecl).binderInfo.isExplicit then
+            numExplicit := numExplicit + 1
+        return numExplicit
+      if altVars.size > numFieldsToName then
+        throwOrLogError m!"Too many variable names provided at alternative `{altName}`: {altVars.size} provided, but {numFieldsToName} expected"
     -- Delay adding the infos for the pattern LHS because we want them to nest
     -- inside tacticInfo for the current alternative (in `evalAlt`)
     let addInfo : TermElabM Unit := do
@@ -537,24 +550,28 @@ where
         throwOrLogError m!"Alternative `{altName}` is not needed"
     let some (altMVarId', subst) ← Cases.unifyEqs? numEqs altMVarId {}
       | unusedAlt
-    altMVarId.withContext do
-      for x in subst.domain do
-        if let .fvar y := subst.get x then
-          if let some decl ← x.findDecl? then
-            Elab.pushInfoLeaf (.ofFVarAliasInfo { id := y, baseId := x, userName := decl.userName })
+    let infoEnabled := (← getInfoState).enabled
+    if infoEnabled then
+      altMVarId.withContext do
+        for x in subst.domain do
+          if let .fvar y := subst.get x then
+            if let some decl ← x.findDecl? then
+              Elab.pushInfoLeaf (.ofFVarAliasInfo { id := y, baseId := x, userName := decl.userName })
     altMVarId ← if info.provesMotive then
       let (generalized', altMVarId') ← altMVarId'.introNP generalized.size
-      altMVarId'.withContext do
-        for x in generalized, y in generalized' do
-          Elab.pushInfoLeaf (.ofFVarAliasInfo { id := y, baseId := x, userName := ← y.getUserName })
+      if infoEnabled then
+        altMVarId'.withContext do
+          for x in generalized, y in generalized' do
+            Elab.pushInfoLeaf (.ofFVarAliasInfo { id := y, baseId := x, userName := ← y.getUserName })
       pure altMVarId'
     else
       pure altMVarId'
     for fvarId in toClear do
       altMVarId ← altMVarId.tryClear fvarId
-    altMVarId.withContext do
-      for (stx, fvar) in toTag do
-        Term.addLocalVarInfo stx (subst.get fvar)
+    if infoEnabled && !toTag.isEmpty then
+      altMVarId.withContext do
+        for (stx, fvar) in toTag do
+          Term.addLocalVarInfo stx (subst.get fvar)
     let some altMVarIds ← applyPreTac altMVarId
       | return
     if altMVarIds.isEmpty then
@@ -987,6 +1004,9 @@ The action `m` returns a list of metavariables to admit. The purpose of this is 
 in the tactic info, while preserving the semantics that when there is a `with` clause, all unhandled alternatives are admitted.
 -/
 def mkInitialTacticInfoForInduction (stx : Syntax) : TacticM (TacticM Info) := do
+  unless (← getInfoState).enabled do
+    pruneSolvedGoals
+    return pure default
   let altsPos := inductionAltsPos stx
   let range := mkNullNode <| stx.getArgs.extract 0 altsPos |>.push stx[altsPos][0][0]
   mkInitialTacticInfo range

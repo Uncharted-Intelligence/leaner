@@ -676,8 +676,9 @@ def runLintersAsync (stx : Syntax) (cmds : Array Syntax) : CommandElabM Unit := 
                         |>.push (moduleLintersCodeQualityEntriesPromise.resultD #[])}
     return
 
-  -- We create a promise for the info trees produced by the linters
-  let lintersInfoPromise ← IO.Promise.new (α := InfoTree)
+  let keepLinterInfo := (← getInfoState).enabled || !(← Turbo.infoTreesLeftOut)
+  -- We create a promise for the info trees produced by the linters unless the checker leaves info trees out
+  let lintersInfoPromise? ← if keepLinterInfo then some <$> IO.Promise.new (α := InfoTree) else pure none
 
   -- linters should have access to the complete info tree and message log
   let mut snaps := (← get).snapshotTasks
@@ -695,7 +696,7 @@ def runLintersAsync (stx : Syntax) (cmds : Array Syntax) : CommandElabM Unit := 
     let messages := messages.markAllReported
     modify fun st => { st with messages := st.messages ++ messages }
     modifyInfoState fun _ => infoSt
-    runLinters stx lintersInfoPromise lintersCodeQualityEntriesPromise
+    runLinters stx lintersInfoPromise? lintersCodeQualityEntriesPromise
     if Parser.isTerminalCommand stx then
         -- TODO: support code actions in module linters
         -- Currently, code actions provided by terminal command are ignored
@@ -710,12 +711,13 @@ def runLintersAsync (stx : Syntax) (cmds : Array Syntax) : CommandElabM Unit := 
                     |>.push (lintersCodeQualityEntriesPromise.resultD #[])
                     |>.push (moduleLintersCodeQualityEntriesPromise.resultD #[])}
 
-  let infoHole ← liftCoreM mkFreshMVarId
-  modifyInfoState fun s => { s with
-    trees          := s.trees.modify 0 (pushInfoChild · (.hole infoHole))
-    lazyAssignment := s.lazyAssignment
-      |>.insert infoHole (lintersInfoPromise.resultD default)
-  }
+  if let some lintersInfoPromise := lintersInfoPromise? then
+    let infoHole ← liftCoreM mkFreshMVarId
+    modifyInfoState fun s => { s with
+      trees          := s.trees.modify 0 (pushInfoChild · (.hole infoHole))
+      lazyAssignment := s.lazyAssignment
+        |>.insert infoHole (lintersInfoPromise.resultD default)
+    }
 
 /-- Leaner: `Turbo.lintLater`, or the stateful linters of an earlier command still run in the task that `lean`
 starts for them: their states are the input of this command's, which then wait for them in that task too. -/
@@ -776,8 +778,9 @@ def runStatefulLintersAsync (stx : Syntax) : CommandElabM Unit := do
   let inits ← initialLinterStates
   modify fun s => { s with prevLinterStates := some (statePromise.resultD inits) }
 
-  -- We create a promise for the info trees produced by the linters
-  let lintersInfoPromise ← IO.Promise.new (α := InfoTree)
+  let keepLinterInfo := (← getInfoState).enabled || !(← Turbo.infoTreesLeftOut)
+  -- We create a promise for the info trees produced by the linters unless the checker leaves info trees out
+  let lintersInfoPromise? ← if keepLinterInfo then some <$> IO.Promise.new (α := InfoTree) else pure none
 
   let cancelTk ← IO.CancelToken.new
   let lintAct ← wrapAsyncAsSnapshot (cancelTk? := cancelTk) fun (prev, infoSt) => do
@@ -785,7 +788,7 @@ def runStatefulLintersAsync (stx : Syntax) : CommandElabM Unit := do
     let messages := messages.markAllReported
     modify fun st => { st with messages := st.messages ++ messages }
     modifyInfoState fun _ => infoSt
-    let postSt ← runStatefulLinters stx prev lintersInfoPromise statefulLintersCodeQualityEntriesPromise
+    let postSt ← runStatefulLinters stx prev lintersInfoPromise? statefulLintersCodeQualityEntriesPromise
     statePromise.resolve postSt
 
   let task ← BaseIO.bindTask (sync := true) (t := (← getInfoState).substituteLazy) fun infoSt =>
@@ -794,12 +797,13 @@ def runStatefulLintersAsync (stx : Syntax) : CommandElabM Unit := do
         lintAct (prev, infoSt)
   logSnapshotTask { stx? := none, task, cancelTk? := cancelTk }
 
-  let infoHole ← liftCoreM mkFreshMVarId
-  modifyInfoState fun s => { s with
-    trees          := s.trees.modify 0 (pushInfoChild · (.hole infoHole))
-    lazyAssignment := s.lazyAssignment
-      |>.insert infoHole (lintersInfoPromise.resultD default)
-  }
+  if let some lintersInfoPromise := lintersInfoPromise? then
+    let infoHole ← liftCoreM mkFreshMVarId
+    modifyInfoState fun s => { s with
+      trees          := s.trees.modify 0 (pushInfoChild · (.hole infoHole))
+      lazyAssignment := s.lazyAssignment
+        |>.insert infoHole (lintersInfoPromise.resultD default)
+    }
   modify fun s => { s with codeQualityEntryTasks :=
     s.codeQualityEntryTasks.push <| statefulLintersCodeQualityEntriesPromise.resultD #[] }
 
@@ -918,83 +922,93 @@ where go := do
         -- output of a macro, see below.
         withoutCommandIncrementality true do
           args.forM elabCommand
-      else withTraceNode `Elab.command (fun _ => return stx) (tag :=
-        -- special case: show actual declaration kind for `declaration` commands
-        (if stx.isOfKind ``Parser.Command.declaration then stx[1] else stx).getKind.toString) do
-        checkDeprecatedSyntax stx (← read).macroStack
-        let s ← get
-        match (← liftMacroM <| expandMacroImpl? s.env stx) with
-        | some (decl, stxNew?) =>
-          withInfoTreeContext (mkInfoTree := mkInfoTree decl stx) do
-            let stxNew ← liftMacroM <| liftExcept stxNew?
-            withMacroExpansion stx stxNew do
-              -- Support incrementality; see also Note [Incremental Macros]
-              if let some snap := (←read).snap? then
-                -- Unpack nested commands; see `MacroExpandedSnapshot.next`
-                let cmds := if stxNew.isOfKind nullKind then stxNew.getArgs else #[stxNew]
-                let nextMacroScope := (← get).nextMacroScope
-                let hasTraces := (← getTraceState).traces.size > 0
-                let oldSnap? := do
-                  let oldSnap ← snap.old?
-                  let oldSnap ← oldSnap.val.get.toTyped? MacroExpandedSnapshot
-                  guard <| oldSnap.macroDecl == decl && oldSnap.newNextMacroScope == nextMacroScope
-                  -- check absence of traces; see Note [Incremental Macros]
-                  guard <| !oldSnap.hasTraces && !hasTraces
-                  return oldSnap
-                if snap.old?.isSome && oldSnap?.isNone then
-                  snap.old?.forM (·.val.cancelRec)
-                let oldCmds? := oldSnap?.map fun old =>
-                  if old.newStx.isOfKind nullKind then old.newStx.getArgs else #[old.newStx]
-                let cmdPromises ← cmds.mapM fun _ => IO.Promise.new
-                let cancelTk? := (← read).cancelTk?
-                snap.new.resolve <| .ofTyped {
-                  diagnostics := .empty
-                  macroDecl := decl
-                  newStx := stxNew
-                  newNextMacroScope := nextMacroScope
-                  hasTraces
-                  next := Array.zipWith (fun cmdPromise cmd =>
-                    { stx? := some cmd, task := cmdPromise.resultD default, cancelTk? }) cmdPromises cmds
-                  : MacroExpandedSnapshot
-                }
-                -- Leaner: without a snapshot, a sequence is elaborated as a command first, one recursion level
-                -- above its commands and in a fresh macro scope (below); the checker does the same where `lean`
-                -- hands the command no snapshot (`Turbo.cmdlineRecDepthRef`, B328, B334).
-                let asOne := stxNew.isOfKind nullKind && (← Turbo.cmdlineRecDepthRef.get)
-                let elabCmds (x : CommandElabM Unit) : CommandElabM Unit :=
-                  if asOne then withLogging <| withRef stxNew <| withIncRecDepth <| withFreshMacroScope x else x
-                elabCmds do
-                -- After the first command whose syntax tree changed, we must disable
-                -- incremental reuse
-                let mut reusedCmds := true
-                let opts ← getOptions
-                -- For each command, associate it with new promise and old snapshot, if any, and
-                -- elaborate recursively
-                for cmd in cmds, cmdPromise in cmdPromises, i in *...cmds.size do
-                  let oldCmd? := oldCmds?.bind (·[i]?)
-                  withReader ({ · with snap? := some {
-                    new := cmdPromise
-                    old? := do
-                      guard reusedCmds
-                      let old ← oldSnap?
-                      return { stx := (← oldCmd?), val := (← old.next[i]?) }
-                  } }) do
-                    if oldSnap?.isSome && (← read).snap?.isNone then
-                      oldSnap?.bind (·.next[i]?) |>.forM (·.cancelRec)
-                    elabCommand cmd
-                    -- Resolve promise for commands not supporting incrementality; waiting for
-                    -- `withAlwaysResolvedPromises` to do this could block reporting by later
-                    -- commands
-                    cmdPromise.resolve default
-                  reusedCmds := reusedCmds && oldCmd?.any (·.eqWithInfoAndTraceReuse opts cmd)
-              else
-                elabCommand stxNew
-        | _ =>
-          match commandElabAttribute.getEntries s.env k with
-          | []      =>
-            withInfoTreeContext (mkInfoTree := mkInfoTree `no_elab stx) <|
-              throwError "elaboration function for `{k}` has not been implemented"
-          | elabFns => elabCommandUsing s stx elabFns
+      else
+        let runCmd : CommandElabM Unit := do
+          checkDeprecatedSyntax stx (← read).macroStack
+          let s ← get
+          let macroRes? ←
+            if (macroAttribute.getEntries s.env k).isEmpty then
+              pure none
+            else
+              liftMacroM <| expandMacroImpl? s.env stx
+          match macroRes? with
+          | some (decl, stxNew?) =>
+            withInfoTreeContext (mkInfoTree := mkInfoTree decl stx) do
+              let stxNew ← liftMacroM <| liftExcept stxNew?
+              withMacroExpansion stx stxNew do
+                -- Support incrementality; see also Note [Incremental Macros]
+                if let some snap := (←read).snap? then
+                  -- Unpack nested commands; see `MacroExpandedSnapshot.next`
+                  let cmds := if stxNew.isOfKind nullKind then stxNew.getArgs else #[stxNew]
+                  let nextMacroScope := (← get).nextMacroScope
+                  let hasTraces := (← getTraceState).traces.size > 0
+                  let oldSnap? := do
+                    let oldSnap ← snap.old?
+                    let oldSnap ← oldSnap.val.get.toTyped? MacroExpandedSnapshot
+                    guard <| oldSnap.macroDecl == decl && oldSnap.newNextMacroScope == nextMacroScope
+                    -- check absence of traces; see Note [Incremental Macros]
+                    guard <| !oldSnap.hasTraces && !hasTraces
+                    return oldSnap
+                  if snap.old?.isSome && oldSnap?.isNone then
+                    snap.old?.forM (·.val.cancelRec)
+                  let oldCmds? := oldSnap?.map fun old =>
+                    if old.newStx.isOfKind nullKind then old.newStx.getArgs else #[old.newStx]
+                  let cmdPromises ← cmds.mapM fun _ => IO.Promise.new
+                  let cancelTk? := (← read).cancelTk?
+                  snap.new.resolve <| .ofTyped {
+                    diagnostics := .empty
+                    macroDecl := decl
+                    newStx := stxNew
+                    newNextMacroScope := nextMacroScope
+                    hasTraces
+                    next := Array.zipWith (fun cmdPromise cmd =>
+                      { stx? := some cmd, task := cmdPromise.resultD default, cancelTk? }) cmdPromises cmds
+                    : MacroExpandedSnapshot
+                  }
+                  -- Leaner: without a snapshot, a sequence is elaborated as a command first, one recursion level
+                  -- above its commands and in a fresh macro scope (below); the checker does the same where `lean`
+                  -- hands the command no snapshot (`Turbo.cmdlineRecDepthRef`, B328, B334).
+                  let asOne := stxNew.isOfKind nullKind && (← Turbo.cmdlineRecDepthRef.get)
+                  let elabCmds (x : CommandElabM Unit) : CommandElabM Unit :=
+                    if asOne then withLogging <| withRef stxNew <| withIncRecDepth <| withFreshMacroScope x else x
+                  elabCmds do
+                  -- After the first command whose syntax tree changed, we must disable
+                  -- incremental reuse
+                  let mut reusedCmds := true
+                  let opts ← getOptions
+                  -- For each command, associate it with new promise and old snapshot, if any, and
+                  -- elaborate recursively
+                  for cmd in cmds, cmdPromise in cmdPromises, i in *...cmds.size do
+                    let oldCmd? := oldCmds?.bind (·[i]?)
+                    withReader ({ · with snap? := some {
+                      new := cmdPromise
+                      old? := do
+                        guard reusedCmds
+                        let old ← oldSnap?
+                        return { stx := (← oldCmd?), val := (← old.next[i]?) }
+                    } }) do
+                      if oldSnap?.isSome && (← read).snap?.isNone then
+                        oldSnap?.bind (·.next[i]?) |>.forM (·.cancelRec)
+                      elabCommand cmd
+                      -- Resolve promise for commands not supporting incrementality; waiting for
+                      -- `withAlwaysResolvedPromises` to do this could block reporting by later
+                      -- commands
+                      cmdPromise.resolve default
+                    reusedCmds := reusedCmds && oldCmd?.any (·.eqWithInfoAndTraceReuse opts cmd)
+                else
+                  elabCommand stxNew
+          | _ =>
+            match commandElabAttribute.getEntries s.env k with
+            | []      =>
+              withInfoTreeContext (mkInfoTree := mkInfoTree `no_elab stx) <|
+                throwError "elaboration function for `{k}` has not been implemented"
+            | elabFns => elabCommandUsing s stx elabFns
+        if (← getOptions).hasTrace then
+          withTraceNode `Elab.command (fun _ => return stx) (tag :=
+            -- special case: show actual declaration kind for `declaration` commands
+            (if stx.isOfKind ``Parser.Command.declaration then stx[1] else stx).getKind.toString) runCmd
+        else
+          runCmd
     | _ =>
       withInfoTreeContext (mkInfoTree := mkInfoTree `no_elab stx) <|
         throwError "unexpected command"
@@ -1228,6 +1242,171 @@ def liftTermElabM (x : TermElabM α) : CommandElabM α := do
 instance : MonadEval TermElabM CommandElabM where
   monadEval := liftTermElabM
 
+/-- Cached pure elaboration of `scope.varDecls`. Owns `env` and `scope` so pointer-address
+fast checks cannot suffer ABA recycling. Only populated when `infoState.enabled == false`,
+tracing/diagnostics are off, `varDecls` is syntactically+macro-verified side-effect-free,
+and elaboration produces zero messages, zero env changes, and zero pending synthetic mvars. -/
+private structure SectionVarCacheEntry where
+  env                 : Environment
+  envAddr             : USize
+  isExporting         : Bool
+  scope               : Scope
+  optsAddr            : USize
+  varDeclsAddr        : USize
+  varUIdsAddr         : USize
+  openDeclsAddr       : USize
+  levelNamesAddr      : USize
+  maxRecDepth         : Nat
+  suppressElabErrors  : Bool
+  ngenPrefix          : Name
+  ngenIdx             : Nat
+  quotContext         : Name
+  initCurrMacroScope  : MacroScope
+  initNextMacroScope  : MacroScope
+  finalNextMacroScope : MacroScope
+  mctx                : MetavarContext
+  zetaDeltaFVarIds    : FVarIdSet
+  termState           : Term.State
+  lctx                : LocalContext
+  localInstances      : LocalInstances
+  sectionFVars        : NameMap Expr
+  xs                  : Array Expr
+
+private builtin_initialize sectionVarCacheRef : IO.Ref (Array SectionVarCacheEntry) ← IO.mkRef #[]
+
+builtin_initialize Turbo.beforeRegionsFreed do sectionVarCacheRef.set #[]
+
+private def declNGenEq (a b : DeclNameGenerator) : Bool :=
+  a.namePrefix == b.namePrefix && a.idx == b.idx && a.parentIdxs == b.parentIdxs
+
+private def hasNameComponent (n : Name) (pred : String → Bool) : Bool :=
+  match n with
+  | .str p s => pred s || hasNameComponent p pred
+  | .num p _ => hasNameComponent p pred
+  | .anonymous => false
+
+private def isDisallowedVarElabKind (k : SyntaxNodeKind) : Bool :=
+  k == `Lean.Parser.Term.byTactic ||
+  k == `Lean.Parser.Term.byTactic' ||
+  k == `Lean.byElab ||
+  k == `Lean.Parser.Term.declName ||
+  k == `Lean.Parser.Term.includeStr ||
+  k == `Lean.Parser.Term.idbg ||
+  k == `Lean.Parser.Term.omission ||
+  k == `Lean.Parser.Term.sorry ||
+  k == `Lean.Parser.Term.panic ||
+  k == `Lean.Parser.Term.debugAssert ||
+  k == `Lean.Parser.Term.tacticSeq ||
+  k == `Lean.Parser.Term.binderTactic ||
+  k == `Lean.Parser.Term.do
+
+private def isKnownPureImportedVarElab (env : Environment) (k : SyntaxNodeKind) (declName : Name) : Bool :=
+  (env.getModuleIdxFor? declName).isSome &&
+    (hasNameComponent declName (fun s => s == "TypeStar" || s == "typeStar" || s == "sortStar" || s == "categoryStar") ||
+      match k with
+      | .str _ s => s == "termType*" || s == "termSort*" || s == "termCategory*" ||
+                    s == "typeStar" || s == "sortStar" || s == "categoryStar"
+      | _ => false)
+
+/-- Pure check that `varDecls` expands strictly to pure term syntax with no tactic blocks, `by_elab`,
+IO/context-sensitive builtins, or arbitrary custom `term_elab`s (such as `changing_section_type`).
+Runs macro expansion in an isolated `MacroM` state so it never mutates `Core.State`. -/
+private partial def isPureVarDecls (env : Environment) (scope : Scope) (quotCtx : Name)
+    (currMacroScope : MacroScope) (maxRecDepth : Nat) : Bool :=
+  let methods := Macro.mkMethods {
+    expandMacro? := fun stx => do
+      match (← expandMacroImpl? env stx) with
+      | some (_, stx?) => liftExcept stx?
+      | none           => return none
+    hasDecl := fun declName => do
+      let env := env.setExporting false
+      return env.contains (mkPrivateName env declName) || env.contains (privateToUserName declName)
+    getCurrNamespace := return scope.currNamespace
+    resolveNamespace := fun n => return ResolveName.resolveNamespace env scope.currNamespace scope.openDecls n
+    resolveGlobalName := fun n => return ResolveName.resolveGlobalName env scope.opts scope.currNamespace scope.openDecls n
+  }
+  let rec go (fuel : Nat) (stx : Syntax) : Bool :=
+    if fuel == 0 then false
+    else
+      match stx with
+      | .node _ k args =>
+        if isDisallowedVarElabKind k then
+          false
+        else
+          let macros := macroAttribute.getEntries env k
+          let expanded? : Option (Option Syntax) :=
+            if macros.isEmpty then
+              some none
+            else
+              let mctx : Macro.Context := {
+                methods
+                ref := stx
+                currMacroScope
+                quotContext := quotCtx
+                currRecDepth := 0
+                maxRecDepth
+              }
+              match expandMacroImpl? env stx mctx default with
+              | .ok (some (_, .ok stxNew)) _ => some (some stxNew)
+              | .ok (some (_, .error _)) _   => none
+              | .ok none _                   => some none
+              | .error _ _                   => none
+          match expanded? with
+          | none => false
+          | some (some stxNew) => go (fuel - 1) stxNew
+          | some none =>
+            let elabs := Term.termElabAttribute.getEntries env k
+            -- Reject non-builtin elaborators AND elaborators declared in the current module (which Lean
+            -- also marks `isBuiltin := true`, B270), except known pure imported ones.
+            if elabs.any fun e =>
+                (!e.isBuiltin || (env.contains e.declName && (env.getModuleIdxFor? e.declName).isNone)) &&
+                !isKnownPureImportedVarElab env k e.declName then
+              false
+            else
+              args.all (go fuel)
+      | _ => true
+  scope.varDecls.all fun b => go 64 b.raw
+
+private def lookupSectionVarCache (s : State) (ctx : Context) (scope : Scope) (quotCtx : Name) :
+    BaseIO (Option SectionVarCacheEntry) := do
+  let entries ← sectionVarCacheRef.get
+  if entries.isEmpty then return none
+  let envAddr := Meta.stateAddr s.env
+  let optsAddr := Meta.stateAddr scope.opts
+  let varDeclsAddr := Meta.stateAddr scope.varDecls
+  let varUIdsAddr := Meta.stateAddr scope.varUIds
+  let openDeclsAddr := Meta.stateAddr scope.openDecls
+  let levelNamesAddr := Meta.stateAddr scope.levelNames
+  let mut i := entries.size
+  while i > 0 do
+    i := i - 1
+    if h : i < entries.size then
+      let e := entries[i]
+      if e.envAddr == envAddr &&
+         e.isExporting == s.env.isExporting &&
+         e.maxRecDepth == s.maxRecDepth &&
+         e.suppressElabErrors == ctx.suppressElabErrors &&
+         e.ngenPrefix == s.ngen.namePrefix &&
+         e.scope.isNoncomputable == scope.isNoncomputable &&
+         e.scope.isMeta == scope.isMeta &&
+         e.scope.currNamespace == scope.currNamespace &&
+         (e.varDeclsAddr == varDeclsAddr || e.scope.varDecls == scope.varDecls) &&
+         (e.varUIdsAddr == varUIdsAddr || e.scope.varUIds == scope.varUIds) &&
+         (e.openDeclsAddr == openDeclsAddr || e.scope.openDecls == scope.openDecls) &&
+         (e.levelNamesAddr == levelNamesAddr || e.scope.levelNames == scope.levelNames) &&
+         (e.optsAddr == optsAddr || e.scope.opts == scope.opts) &&
+         (quotCtx != e.quotContext ||
+          ctx.currMacroScope == e.initCurrMacroScope ||
+          ctx.currMacroScope < e.initNextMacroScope ||
+          ctx.currMacroScope >= e.finalNextMacroScope) then
+        return some e
+  return none
+
+private def storeSectionVarCache (entry : SectionVarCacheEntry) : BaseIO Unit :=
+  sectionVarCacheRef.modify fun entries =>
+    let entries := if entries.size >= 64 then entries.eraseIdxIfInBounds 0 else entries
+    entries.push entry
+
 /--
 Execute the monadic action `elabFn xs` as a `CommandElabM` monadic action, where `xs` are free variables
 corresponding to all active scoped variables declared using the `variable` command.
@@ -1255,7 +1434,78 @@ variable (n : Nat)
 -/
 def runTermElabMCore (elabFn : Array Expr → TermElabM α) (reportVariableErrors : Bool) : CommandElabM α := do
   let scope ← getScope
-  liftTermElabM <|
+  if scope.varDecls.isEmpty then
+    return ← liftTermElabM (Term.withoutAutoBoundImplicit <| elabFn #[])
+  let s ← get
+  let ctx ← read
+  let cacheEligible :=
+    !s.infoState.enabled && !scope.opts.hasTrace && !diagnostics.get scope.opts &&
+    ctx.macroStack.isEmpty && ctx.currRecDepth == 0
+  let quotCtx ← MonadQuotation.getMainModule
+  if cacheEligible then
+    if let some entry ← lookupSectionVarCache s ctx scope quotCtx then
+      return ← liftTermElabM do
+        modifyThe Core.State fun cs => { cs with
+          ngen := { cs.ngen with idx := max cs.ngen.idx entry.ngenIdx }
+          nextMacroScope := max cs.nextMacroScope entry.finalNextMacroScope
+        }
+        modifyThe Meta.State fun ms => { ms with
+          mctx := entry.mctx
+          zetaDeltaFVarIds := entry.zetaDeltaFVarIds
+        }
+        set entry.termState
+        Meta.withLCtx entry.lctx entry.localInstances do
+          withReader ({ · with sectionFVars := entry.sectionFVars }) do
+            Term.withoutAutoBoundImplicit <| elabFn entry.xs
+  let initCmdEnv := s.env
+  let initNextMacroScope := s.nextMacroScope
+  let initSnapshotTasksSize := s.snapshotTasks.size
+  let initAuxDeclNGen := s.auxDeclNGen
+  liftTermElabM <| do
+    let envBeforeCoreAddr := Meta.stateAddr (← getEnv)
+    let maybeCacheAndRun (hadMessages : Bool) (sectionFVars : NameMap Expr) (xs : Array Expr) : TermElabM α := do
+      if cacheEligible && !hadMessages then
+        let coreS ← getThe Core.State
+        let metaS ← getThe Meta.State
+        let termS ← get
+        if Meta.stateAddr coreS.env == envBeforeCoreAddr &&
+           coreS.traceState.traces.isEmpty &&
+           coreS.snapshotTasks.size == initSnapshotTasksSize &&
+           declNGenEq coreS.auxDeclNGen initAuxDeclNGen &&
+           metaS.postponed.isEmpty &&
+           termS.pendingMVars.isEmpty &&
+           termS.syntheticMVars.isEmpty &&
+           termS.letRecsToLift.isEmpty then
+          if isPureVarDecls coreS.env scope quotCtx ctx.currMacroScope s.maxRecDepth then
+            let lctx ← getLCtx
+            let localInstances ← Meta.getLocalInstances
+            storeSectionVarCache {
+              env := initCmdEnv
+              envAddr := Meta.stateAddr initCmdEnv
+              isExporting := initCmdEnv.isExporting
+              scope
+              optsAddr := Meta.stateAddr scope.opts
+              varDeclsAddr := Meta.stateAddr scope.varDecls
+              varUIdsAddr := Meta.stateAddr scope.varUIds
+              openDeclsAddr := Meta.stateAddr scope.openDecls
+              levelNamesAddr := Meta.stateAddr scope.levelNames
+              maxRecDepth := s.maxRecDepth
+              suppressElabErrors := ctx.suppressElabErrors
+              ngenPrefix := s.ngen.namePrefix
+              ngenIdx := coreS.ngen.idx
+              quotContext := quotCtx
+              initCurrMacroScope := ctx.currMacroScope
+              initNextMacroScope
+              finalNextMacroScope := coreS.nextMacroScope
+              mctx := metaS.mctx
+              zetaDeltaFVarIds := metaS.zetaDeltaFVarIds
+              termState := termS
+              lctx
+              localInstances
+              sectionFVars
+              xs
+            }
+      Term.withoutAutoBoundImplicit <| elabFn xs
     Term.withAutoBoundImplicit <|
       -- Until the log is reset below, an error of the binders is one a later step discards (`Turbo.savedStates`).
       (do unless reportVariableErrors do Turbo.noteSavedState) *> Term.elabBinders scope.varDecls fun xs => do
@@ -1266,6 +1516,8 @@ def runTermElabMCore (elabFn : Array Expr → TermElabM α) (reportVariableError
         for uid in scope.varUIds, x in xs do
           sectionFVars := sectionFVars.insert uid x
         withReader ({ · with sectionFVars := sectionFVars }) do
+          let msgLog ← Core.getMessageLog
+          let hadMessages := !msgLog.reported.isEmpty || !msgLog.unreported.isEmpty
           -- We don't want to store messages produced when elaborating `(getVarDecls s)` because they have already been saved when we elaborated the `variable`(s) command.
           -- So, we use `Core.resetMessageLog`.
           unless reportVariableErrors do
@@ -1273,7 +1525,7 @@ def runTermElabMCore (elabFn : Array Expr → TermElabM α) (reportVariableError
             Turbo.dropSavedState
           let xs ← Term.addAutoBoundImplicits xs none
           if xs.all (·.isFVar) then
-            Term.withoutAutoBoundImplicit <| elabFn xs
+            maybeCacheAndRun hadMessages sectionFVars xs
           else
             -- Abstract any mvars that appear in `xs` using `mkForallFVars` (the type `mkSort Level.zero` is an arbitrary placeholder)
             -- and then rebuild the local context from scratch.

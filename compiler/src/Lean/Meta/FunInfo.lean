@@ -23,6 +23,12 @@ private structure FunInfoEnvCacheKey where
   maxArgs? : Option Nat
 deriving BEq, Hashable, TypeName
 
+private def funInfoLevel0 : Level := mkLevelParam (Name.mkNum `_funInfo 0)
+private def funInfoLevel1 : Level := mkLevelParam (Name.mkNum `_funInfo 1)
+private def funInfoLevelList0 : List Level := [funInfoLevel0]
+private def funInfoLevelList00 : List Level := [funInfoLevel0, funInfoLevel0]
+private def funInfoLevelList01 : List Level := [funInfoLevel0, funInfoLevel1]
+
 /-- `u` with its universe parameters and metavariables named by position in `atoms`. -/
 private def canonLevel (u : Level) (atoms : Array Level) : Level × Array Level :=
   match u with
@@ -40,7 +46,8 @@ private def canonLevel (u : Level) (atoms : Array Level) : Level × Array Level 
     (mkLevelIMax v w, atoms)
   | _ =>
     let i := atoms.idxOf u
-    (mkLevelParam (Name.mkNum `_funInfo i), if i < atoms.size then atoms else atoms.push u)
+    let lvl := if i == 0 then funInfoLevel0 else if i == 1 then funInfoLevel1 else mkLevelParam (Name.mkNum `_funInfo i)
+    (lvl, if i < atoms.size then atoms else atoms.push u)
 
 private builtin_initialize funInfoSharingEnabled : Bool ←
   return (← IO.getEnv "LEANER_DISABLE_FUN_INFO_SHARING") != some "1"
@@ -49,13 +56,34 @@ private builtin_initialize funInfoSharingEnabled : Bool ←
 position. A `FunInfo` holds no terms and does not read which parameter or unassigned metavariable a universe
 is, only whether it is zero. -/
 private def canonLevels (ls : List Level) : MetaM (List Level) := do
-  let mut atoms := #[]
-  let mut canon := #[]
-  for u in ls do
-    let (u, atoms') := canonLevel (← instantiateLevelMVars u) atoms
-    atoms := atoms'
-    canon := canon.push u
-  return canon.toList
+  match ls with
+  | [u] =>
+    let u ← if u.hasMVar then instantiateLevelMVars u else pure u
+    match u with
+    | .param _ | .mvar _ => return funInfoLevelList0
+    | .zero => return [Level.zero]
+    | _ =>
+      let (u, _) := canonLevel u #[]
+      return [u]
+  | [u₁, u₂] =>
+    let u₁ ← if u₁.hasMVar then instantiateLevelMVars u₁ else pure u₁
+    let u₂ ← if u₂.hasMVar then instantiateLevelMVars u₂ else pure u₂
+    match u₁, u₂ with
+    | .param _, .param _ | .param _, .mvar _ | .mvar _, .param _ | .mvar _, .mvar _ =>
+      return if u₁ == u₂ then funInfoLevelList00 else funInfoLevelList01
+    | _, _ =>
+      let (u₁, atoms) := canonLevel u₁ #[]
+      let (u₂, _) := canonLevel u₂ atoms
+      return [u₁, u₂]
+  | _ =>
+    let mut atoms := #[]
+    let mut canon := #[]
+    for u in ls do
+      let u ← if u.hasMVar then instantiateLevelMVars u else pure u
+      let (u, atoms') := canonLevel u atoms
+      atoms := atoms'
+      canon := canon.push u
+    return canon.toList
 
 /-- The `FunInfo` of the constant `c` kept by the run's shared scope, computed by `k` if it has none. `k`
 realizes it in the environment of `c`, the same for all runs of the scope. -/
@@ -214,7 +242,7 @@ private opaque keptFunInfo? (fn : @& Expr) (nargs? : @& Option Nat) (env : @& En
 that is not checked then counts what it did without this question. -/
 @[noinline] private def keptHere? (fn : Expr) (nargs? : Option Nat) (opts : Options) (env : Environment)
     (mctx : MetavarContext) : BaseIO (Option FunInfo) :=
-  if opts.natNeZero Options.sharedScopeName then keptFunInfo? fn nargs? env mctx false else return none
+  if hasTurboRuntime && opts.natNeZero Options.sharedScopeName then keptFunInfo? fn nargs? env mctx false else return none
 
 /-- Keeps `info`, which `realizeValue` gave, for `keptFunInfo?`. -/
 @[extern "lean_turbo_fun_info_keep"]
@@ -224,7 +252,7 @@ private opaque keepFunInfo (fn : @& Expr) (nargs? : @& Option Nat) (env : @& Env
 /-- `keepFunInfo` in a checked run. Not inlined, as `keptHere?`. -/
 @[noinline] private def keepHere (fn : Expr) (nargs? : Option Nat) (opts : Options) (env : Environment)
     (mctx : MetavarContext) (info : FunInfo) : BaseIO Unit :=
-  if opts.natNeZero Options.sharedScopeName then keepFunInfo fn nargs? env mctx info else return ()
+  if hasTurboRuntime && opts.natNeZero Options.sharedScopeName then keepFunInfo fn nargs? env mctx info else return ()
 
 /-- `keepHere` where the realization logged no message, which the run logs at every query: `before` is the number of the
 run's snapshot tasks before it. -/
@@ -385,6 +413,40 @@ private def updateHasFwdDeps (pinfo : Array ParamInfo) (backDeps : Array Nat) : 
     pinfo.modify i fun info =>
       if info.hasFwdDeps then info else { info with hasFwdDeps := true }
 
+/-- Fast syntactic filter for `isDecInst` before falling back to `forallTelescopeReducing`.
+Avoids allocating a `LocalContext` and running `whnf` on inductive/type-var parameters. -/
+private def isDecInstQuick (e : Expr) : MetaM Bool := do
+  let rec peel : Expr → Expr
+    | .forallE _ _ b _ => peel b
+    | .mdata _ b => peel b
+    | b => b
+  let b := peel e
+  match b with
+  | .sort .. | .lit .. | .lam .. | .bvar .. => return false
+  | .fvar fvarId =>
+    if (← fvarId.isLetVar (allowNondep := true)) then
+      forallTelescopeReducing e fun _ type => return type.isAppOf ``Decidable
+    else
+      return false
+  | .const c _ =>
+    if c == ``Decidable then return true
+    if (← getEnv).find? c matches some (.inductInfo _) then return false
+    forallTelescopeReducing e fun _ type => return type.isAppOf ``Decidable
+  | .app .. =>
+    match b.getAppFn with
+    | .const c _ =>
+      if c == ``Decidable then return true
+      if (← getEnv).find? c matches some (.inductInfo _) then return false
+      forallTelescopeReducing e fun _ type => return type.isAppOf ``Decidable
+    | .bvar .. => return false
+    | .fvar fvarId =>
+      if (← fvarId.isLetVar (allowNondep := true)) then
+        forallTelescopeReducing e fun _ type => return type.isAppOf ``Decidable
+      else
+        return false
+    | _ => forallTelescopeReducing e fun _ type => return type.isAppOf ``Decidable
+  | _ => forallTelescopeReducing e fun _ type => return type.isAppOf ``Decidable
+
 private def getFunInfoInRun (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
   checkFunInfoCache fn maxArgs? fun fn => do
     let fnType ← inferType fn
@@ -427,7 +489,7 @@ private def getFunInfoInRun (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo 
             backDeps, dependsOnHigherOrderOutParam, isInstance
             binderInfo := decl.binderInfo
             isProp     := (← isProp decl.type)
-            isDecInst  := (← forallTelescopeReducing decl.type fun _ type => return type.isAppOf ``Decidable)
+            isDecInst  := (← isDecInstQuick decl.type)
           }
           if isInstance then
             /- Collect higher order output parameters of this class IF `isInstance` is `true` -/
@@ -450,7 +512,7 @@ private def getFunInfoInRun (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo 
 /-- `getFunInfoInRun`, unless the thread keeps the answer (`keptFunInfo?`), which a checked run asks for first. It is
 asked for here, as the code of Lean's lookup, which every query runs, then counts Lean's heartbeats. -/
 private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo := do
-  if fn.isConst && (← getOptions).natNeZero Options.sharedScopeName then
+  if fn.isConst && hasTurboRuntime && (← getOptions).natNeZero Options.sharedScopeName then
     if let some finfo ← keptFunInfo? fn maxArgs? (← getEnv) (← getMCtx) true then
       if ← pure !fn.hasLevelMVar <||> computesAsRealized then return finfo
   getFunInfoInRun fn maxArgs?

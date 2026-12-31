@@ -105,7 +105,8 @@ def foldRWRulesSeq (token : Syntax) (rwRulesSeqStx : Syntax) (init : α)
             let rec go : List Name → TacticM α
               | [] => throwError m!"Failed to rewrite using equation theorems for `{.ofConstName declName}`" ++ hint
               | eqThm::eqThms => (x acc symm (mkCIdentFrom id eqThm)) <|> go eqThms
-            discard <| Term.addTermInfo id (← mkConstWithFreshMVarLevels declName) (lctx? := ← getLCtx)
+            if (← getInfoState).enabled then
+              discard <| Term.addTermInfo id (← mkConstWithFreshMVarLevels declName) (lctx? := ← getLCtx)
             go eqThms.toList
         match term with
         | `($id:ident)  => processId id

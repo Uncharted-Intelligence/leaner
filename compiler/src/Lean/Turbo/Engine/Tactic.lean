@@ -129,6 +129,9 @@ structure ProofState where
   so each execution path checks it or consumes the syntax already checked for
   this request and this immutable proof state. -/
   strict : Bool := false
+  /-- Cached `ppGoal` strings for goals in this state, reused by child states
+  for untouched ground sibling goals (`ptrEq` on `env`, `opts`, and `MetavarDecl`). -/
+  goalStrings : Std.HashMap MVarId String := {}
   /-- What the preamble and the declaration left in the imported libraries' references and Lean's linter registries
   (`Lean.Turbo.libraryState`), where `init` began with what the imports left there, as `lean FILE` begins, and what
   each step that led to this state left there after them: every step on this state begins with it (`runCmdM`),
@@ -350,6 +353,16 @@ private def loggedErrors (st : Command.State) : IO (Option String) := do
   if errors.isEmpty then return none
   return some (String.intercalate "\n" (← errors.mapM (·.data.toString))).trimAscii.toString
 
+private unsafe def ptrEqRefUnsafe {α : Type u} (a b : α) : Bool := ptrEq a b
+
+@[implemented_by ptrEqRefUnsafe]
+private def ptrEqRef {α : Type u} (_a _b : α) : Bool := false
+
+private unsafe def envAddrUnsafe (env : Environment) : USize := ptrAddrUnsafe env
+
+@[implemented_by envAddrUnsafe]
+private opaque envAddr (env : Environment) : USize
+
 /-- Run a command-level action against the warm state or one saved proof state,
 discarding the environment it produces. Errors logged as messages are promoted
 to failures -- elaboration reports most problems that way rather than by
@@ -362,7 +375,7 @@ def runCmdM (warm : Command.State) (fresh : Fresh) (proof? : Option ProofState)
     (setLibrary : Bool := true) (text : String := source) : IO (Except String α) := do
   -- Diagnostics and tactic suggestions use syntax offsets into this source.
   -- An empty map makes valid UTF-8 offsets panic while rendering suggestions.
-  let ictx := Parser.mkInputContext source "<leaner>"
+  let ictx := Lean.Turbo.mkFastInputContext source "<leaner>"
   let cmdCtx : Command.Context := { fileName := "<leaner>", fileMap := ictx.fileMap, cmdPos := 0, snap? := none, cancelTk? := tk? }
   let (ngen, macroScope) ← fresh.get
   let env := match proof? with
@@ -394,6 +407,11 @@ def runCmdM (warm : Command.State) (fresh : Fresh) (proof? : Option ProofState)
                    openDecls := ps.scope.openDecls, levelNames := ps.scope.levelNames } }
   -- On this thread, which may be one of a request's lanes: where code of the step turns them off, its tactics keep the
   -- goals they solved, as `lean`'s do (B944).
+  let runOpts := cs.scopes.head?.map (·.opts) |>.getD {}
+  if setLibrary then
+    Lean.Turbo.forgetStuckInstances runOpts
+  else
+    Lean.Turbo.forgetThreadVariables runOpts
   match ← Lean.Turbo.withInfoTreesLeftOut (!kept) (((logging x).run cmdCtx).run cs).toIO' with
   | .ok (a?, st) =>
     fresh.set (st.ngen, st.nextMacroScope)
@@ -403,15 +421,53 @@ def runCmdM (warm : Command.State) (fresh : Fresh) (proof? : Option ProofState)
     | none, none => return .error "interrupted"
   | .error ex => return .error (← ex.toMessageData.toString)
 
+/-- True when a goal's type and all local declarations contain zero expression or universe
+metavariables, so its pretty-printing cannot be affected by assignments to other goals. -/
+private def goalDeclIsGround (d : MetavarDecl) : Bool :=
+  !d.type.hasMVar &&
+    d.lctx.all fun ld =>
+      !ld.type.hasMVar &&
+        match ld.value? (allowNondep := true) with
+        | some v => !v.hasMVar
+        | none => true
+
+/-- Preserve cached `ppGoal` strings from `prev?` for goals that remain provably invariant. -/
+private def carryGoalStrings (prev? : Option ProofState) (env : Environment) (opts : Options)
+    (mctx : MetavarContext) (goals : List MVarId) : Std.HashMap MVarId String := Id.run do
+  let some prev := prev? | return {}
+  if goals.isEmpty || prev.goalStrings.isEmpty then return {}
+  unless ptrEqRef prev.env env && ptrEqRef prev.scope.opts opts do return {}
+  let mut kept : Std.HashMap MVarId String := Std.HashMap.emptyWithCapacity goals.length
+  for g in goals do
+    if let some cached := prev.goalStrings[g]? then
+      if let (some oldD, some newD) := (prev.mctx.decls.find? g, mctx.decls.find? g) then
+        if ptrEqRef oldD newD && goalDeclIsGround newD then
+          kept := kept.insert g cached
+  return kept
+
+/-- Render goals incrementally, reusing cached `ppGoal` strings for untouched ground sibling goals. -/
+private def ppGoalsCached (prev? : Option ProofState) (goals : List MVarId) :
+    MetaM (String × Std.HashMap MVarId String) := do
+  if goals.isEmpty then
+    return ("no goals", {})
+  let env ← getEnv
+  let opts ← getOptions
+  let mctx ← getMCtx
+  let reused := carryGoalStrings prev? env opts mctx goals
+  let mut parts : Array String := Array.mkEmpty goals.length
+  let mut nextCache : Std.HashMap MVarId String := Std.HashMap.emptyWithCapacity goals.length
+  for g in goals do
+    let s ← match reused[g]? with
+      | some cached => pure cached
+      | none => pure (← Meta.ppGoal g).pretty
+    parts := parts.push s
+    nextCache := nextCache.insert g s
+  return (String.intercalate "\n\n" parts.toList, nextCache)
+
 /-- Render goals the way the traced corpus renders them: one goal per block,
 blank line between, the literal `no goals` when the proof is closed. -/
-def ppGoalsStr (goals : List MVarId) : MetaM String := do
-  if goals.isEmpty then
-    return "no goals"
-  let mut parts : Array String := #[]
-  for g in goals do
-    parts := parts.push (← Meta.ppGoal g).pretty
-  return String.intercalate "\n\n" parts.toList
+def ppGoalsStr (goals : List MVarId) : MetaM String :=
+  Prod.fst <$> ppGoalsCached none goals
 
 /-- Install a saved context, then act. Every entry point needs this pairing:
 goals from one request are only interpretable under the context saved with them. -/
@@ -420,11 +476,21 @@ def withState (ps : ProofState) (k : TermElabM α) : Command.CommandElabM α :=
     modifyThe Meta.State fun s => { s with mctx := ps.mctx }
     k
 
-def renderState (warm : Command.State) (fresh : Fresh) (ps : ProofState) :
-    IO (Except String String) :=
+private def renderStateWithCache (warm : Command.State) (fresh : Fresh) (ps : ProofState) :
+    IO (Except String (String × Std.HashMap MVarId String)) := do
+  if ps.goals.isEmpty then
+    return .ok ("no goals", {})
+  if !ps.goalStrings.isEmpty && ps.goals.all fun g => ps.goalStrings.contains g then
+    let parts := ps.goals.map fun g => ps.goalStrings[g]!
+    return .ok (String.intercalate "\n\n" parts, ps.goalStrings)
   runCmdM warm fresh (some ps) none <| withState ps do
-    let s ← ppGoalsStr ps.goals
-    return s
+    ppGoalsCached (some ps) ps.goals
+
+def renderState (warm : Command.State) (fresh : Fresh) (ps : ProofState) :
+    IO (Except String String) := do
+  match ← renderStateWithCache warm fresh ps with
+  | .ok (s, _) => return .ok s
+  | .error e => return .error e
 
 /-- The parser context of the current scope. -/
 private def scopeParserContext : Command.CommandElabM Parser.ParserModuleContext := do
@@ -437,11 +503,17 @@ private def elabChecked (stx : Syntax) (autoImplicit rl : Bool) : Command.Comman
   if rl then
     if let some opt := forbiddenOption? stx autoImplicit then
       throwError "option `{opt}` is not allowed in checked text"
-  -- `elabCommandTopLevel` starts each command's messages afresh, as Lean reports them command by command: those of
-  -- the commands before are kept, so that `runCmdM` finds an error of any of them, not only of the last (B345).
+  -- `elabCommandTopLevel` and `elabCommandUnlinted` start each command's messages afresh, as Lean reports them
+  -- command by command: those of the commands before are kept, so that `runCmdM` finds an error of any of them,
+  -- not only of the last (B345).
   let before := (← get).messages
-  try Command.elabCommandTopLevel stx
-  finally modify fun s => { s with messages := before ++ s.messages }
+  try
+    if (← Lean.Turbo.reuseConfigRef.get).linters then
+      Command.elabCommandTopLevel stx
+    else
+      Lean.Turbo.elabCommandUnlinted stx (hasMissingKnownFalse := true)
+  finally
+    modify fun s => { s with messages := before ++ s.messages }
   return usesMetaprogramming stx || (forbiddenOption? stx autoImplicit).isSome
 
 /-- Elaborate every command in `src`, in sequence, at command level. Returns
@@ -479,7 +551,7 @@ private def sentinelIsProof (stx : Syntax) : Bool :=
 is. -/
 private def notSentinelDecl? (src : String) : Command.CommandElabM (Option String) := do
   let pmctx ← scopeParserContext
-  let ictx := Parser.mkInputContext src "<init>"
+  let ictx := Lean.Turbo.mkFastInputContext src "<init>"
   let (stx, pstate, msgs) := Parser.parseCommand ictx pmctx {} {}
   let (rest, _, msgs) := Parser.parseCommand ictx pmctx pstate msgs
   if let some m := msgs.toList.find? (·.severity == .error) then return some (← m.data.toString)
@@ -508,7 +580,7 @@ private def withSentinelProof (decl : String) : Command.CommandElabM String := d
 
 /-- Elaborate `src` at command level, under its own file map: positions in its diagnostics index it. -/
 private def elabText (src : String) (autoImplicit rl metaSeen : Bool) : Command.CommandElabM Bool :=
-  let ictx := Parser.mkInputContext src "<init>"
+  let ictx := Lean.Turbo.mkFastInputContext src "<init>"
   withReader (fun ctx => { ctx with fileMap := ictx.fileMap }) (elabSourceFrom ictx {} autoImplicit rl metaSeen)
 
 /-- The first command of the input, when it is whole. -/
@@ -516,11 +588,24 @@ private def firstCommand? (ictx : Parser.InputContext) : Command.CommandElabM (O
   let (stx, _, msgs) := Parser.parseCommand ictx (← scopeParserContext) {} {}
   return if stx.hasMissing || msgs.hasErrors then none else some stx
 
+private builtin_initialize sentinelSyntaxCacheRef :
+    IO.Ref (Option (USize × Environment × Syntax)) ← IO.mkRef none
+
+private def cachedSentinelValue? : Command.CommandElabM (Option Syntax) := do
+  let env ← getEnv
+  let addr := envAddr env
+  if let some (cachedAddr, _, stx) ← sentinelSyntaxCacheRef.get then
+    if cachedAddr == addr then
+      return some stx
+  let template := Lean.Turbo.mkFastInputContext "theorem t : True := by turbo_capture" "<init>"
+  let some sentinel := (← firstCommand? template).bind (·.find? isValue) | return none
+  sentinelSyntaxCacheRef.set (some (addr, env, sentinel))
+  return some sentinel
+
 /-- The declaration the input starts with, when it is whole, with the sentinel in place of its proof. The swap
 is made on the syntax, so the proof may have any form: a term or tactic block, equations, or structure fields. -/
 private def wholeWithSentinel? (ictx : Parser.InputContext) : Command.CommandElabM (Option Syntax) := do
-  let template := Parser.mkInputContext "theorem t : True := by turbo_capture" "<init>"
-  let some sentinel := (← firstCommand? template).bind (·.find? isValue) | return none
+  let some sentinel ← cachedSentinelValue? | return none
   let some stx ← firstCommand? ictx | return none
   if (stx.find? isValue).isNone then return none
   return some (Id.run <| stx.replaceM fun s => pure (if isValue s then some sentinel else none))
@@ -529,7 +614,7 @@ private def wholeWithSentinel? (ictx : Parser.InputContext) : Command.CommandEla
 proof swapped; one that stops short has the sentinel appended (`withSentinelProof`). Commands after the
 declaration are not run. -/
 private def elabOpening (decl : String) (autoImplicit rl metaSeen : Bool) : Command.CommandElabM Bool := do
-  let ictx := Parser.mkInputContext ("#turbo_nonrec " ++ decl) "<init>"
+  let ictx := Lean.Turbo.mkFastInputContext ("#turbo_nonrec " ++ decl) "<init>"
   match ← wholeWithSentinel? ictx with
   | none => elabText (← withSentinelProof decl) autoImplicit rl metaSeen
   | some stx => withReader (fun ctx => { ctx with fileMap := ictx.fileMap }) do
@@ -554,22 +639,44 @@ def initState (warm : Command.State) (fresh : Fresh) (preamble decl : String) (r
     IO (Except String (ProofState × String)) := do
   capturedState.set none
   let auto := autoImplicitOn warm
-  -- No scope to restore yet: this is the request that establishes one.
-  let opened ← runCmdM warm fresh none none (text := preamble ++ "\n" ++ decl) do
+  -- Single `runCmdM`: elaborate preamble + declaration, capture library state, then
+  -- immediately render the captured goals in the captured scope; `openCaptured` still
+  -- kernel-replays before any `ProofState` is returned.
+  let fullText := preamble ++ "\n" ++ decl
+  let opened : Except String (Bool × Array Nat × Option (String × Std.HashMap MVarId String)) ←
+    runCmdM warm fresh none none (text := fullText) do
     let metaSeen ← elabText preamble auto rl false
-    elabOpening decl auto rl metaSeen
+    let metaSeen ← elabOpening decl auto rl metaSeen
+    let library ← Lean.Turbo.libraryState
+    if (Lean.Turbo.completedMessages (← get)).hasErrors then
+      return (metaSeen, library, none)
+    match ← capturedState.get with
+    | none => return (metaSeen, library, none)
+    | some (cEnv, cGoals, cMctx, cScope) =>
+      modify fun cs => { cs with
+        env := cEnv
+        maxRecDepth := maxRecDepth.get cScope.opts
+        scopes := cs.scopes.map fun s =>
+          { s with opts := cScope.opts, currNamespace := cScope.currNamespace,
+                   openDecls := cScope.openDecls, levelNames := cScope.levelNames } }
+      let rendered ← Command.liftTermElabM do
+        modifyThe Meta.State fun s => { s with mctx := cMctx }
+        ppGoalsCached none cGoals
+      return (metaSeen, library, some rendered)
   match opened with
   | .error e => return .error e
-  | .ok metaSeen =>
-    let library ← Lean.Turbo.libraryState
+  | .ok (metaSeen, library, rendered?) =>
     match ← openCaptured warm metaSeen with
     | .error e => return .error e
     | .ok ps =>
-      let readsTrees := Lean.Turbo.readsInfoTrees (preamble ++ "\n" ++ decl)
+      let readsTrees := Lean.Turbo.readsInfoTrees fullText
       let ps := { ps with library, readsTrees, treesOff := readsTrees && !ps.scope.infoTrees }
-      match ← renderState warm fresh ps with
-      | .error e => return .error e
-      | .ok s    => return .ok (ps, s)
+      match rendered? with
+      | some (s, goalStrings) => return .ok ({ ps with goalStrings }, s)
+      | none =>
+        match ← renderStateWithCache warm fresh ps with
+        | .error e => return .error e
+        | .ok (s, goalStrings) => return .ok ({ ps with goalStrings }, s)
 
 /-- Bound one tactic sequence's elaboration, for this request only.
 
@@ -589,6 +696,14 @@ private def withBudget (heartbeats : Nat) (k : TermElabM α) : TermElabM α :=
   else withTheReader Core.Context
     (fun c => { c with maxHeartbeats := heartbeats * 1000 }) k
 
+-- Text after the tactics is said to be there as Lean's `runParserCategory` says it: `eoiFn`'s message is "expected
+-- end of file", to which every parse error's text adds its own "expected" ("expected expected end of file", B619).
+private def tacticSeqParserFn : Parser.ParserFn :=
+  let eoi : Parser.ParserFn := fun c s => if c.atEnd s.pos then s else s.mkError "end of input"
+  Parser.andthenFn Parser.whitespace <|
+    Parser.andthenFn Parser.Tactic.tacticSeq.fn <|
+      Parser.andthenFn Parser.whitespace eoi
+
 /-- Parse a complete tactic sequence without rewriting the submitted source.
 
 `tacticSeq` is a parser alias rather than a registered parser category, so
@@ -596,19 +711,55 @@ private def withBudget (heartbeats : Nat) (k : TermElabM α) : TermElabM α :=
 also avoids wrapping the source in a synthetic indented `by` term: textual
 indentation would change newline characters inside raw string literals. -/
 private def parseTacticSeq (env : Environment) (input : String) : Except String Syntax :=
-  -- Text after the tactics is said to be there as Lean's `runParserCategory` says it: `eoiFn`'s message is "expected
-  -- end of file", to which every parse error's text adds its own "expected" ("expected expected end of file", B619).
-  let eoi : Parser.ParserFn := fun c s => if c.atEnd s.pos then s else s.mkError "end of input"
-  let p := Parser.andthenFn Parser.whitespace <|
-    Parser.andthenFn Parser.Tactic.tacticSeq.fn <|
-      Parser.andthenFn Parser.whitespace eoi
-  let ictx := Parser.mkInputContext input "<tactic>"
-  let s := p.run ictx { env, options := {} }
+  let ictx := Lean.Turbo.mkFastInputContext input "<tactic>"
+  let s := tacticSeqParserFn.run ictx { env, options := {} }
     (Parser.getTokenTable env) (Parser.mkParserState input)
   if !s.allErrors.isEmpty then
     .error (s.toErrorMsg ictx)
   else
     .ok s.stxStack.back
+
+private structure CachedTactic where
+  /-- Pinning `env` prevents its address from being recycled while cached. -/
+  env : Environment
+  parsed : Except String Syntax
+  usesMeta : Bool
+  reservedOpt : Option Name
+  forbiddenOpt : Option Name
+  policy? : Option (Option Policy.Refusal) := none
+
+private def tacticParseCacheCapacity : Nat := 4096
+
+private builtin_initialize tacticParseCacheRef :
+    IO.Ref (Std.HashMap (USize × Bool × String) CachedTactic) ← IO.mkRef {}
+
+/-- Cached pure tactic parse + gate + optional strict-policy analysis keyed by `(envAddr, autoImplicit, src)`. -/
+private def lookupCachedTactic (env : Environment) (autoImplicit : Bool) (src : String)
+    (withPolicy : Bool) : IO CachedTactic := do
+  let key := (envAddr env, autoImplicit, src)
+  let cache ← tacticParseCacheRef.get
+  if let some entry := cache[key]? then
+    if !withPolicy || entry.policy?.isSome then
+      return entry
+    let pol := match entry.parsed with
+      | .ok stx => Policy.checkTactics stx
+      | .error _ => none
+    let updated := { entry with policy? := some pol }
+    tacticParseCacheRef.modify fun m =>
+      if m.contains key then m.insert key updated else m
+    return updated
+  let parsed := parseTacticSeq env src
+  let (usesMeta, reservedOpt, forbiddenOpt, policy?) := match parsed with
+    | .error _ => (false, none, none, if withPolicy then some none else none)
+    | .ok stx =>
+      (usesMetaprogramming stx, Lean.Turbo.hasReservedOption stx,
+       forbiddenOption? stx autoImplicit,
+       if withPolicy then some (Policy.checkTactics stx) else none)
+  let entry : CachedTactic := { env, parsed, usesMeta, reservedOpt, forbiddenOpt, policy? }
+  tacticParseCacheRef.modify fun m =>
+    let m := if m.size ≥ tacticParseCacheCapacity then Std.HashMap.emptyWithCapacity 256 else m
+    m.insert key entry
+  return entry
 
 /-- The hypotheses of the goal in context that are part of its statement; implementation details are not. -/
 private def statementHyps : MetaM (Array Expr) := do
@@ -623,7 +774,9 @@ into both, and one still open becomes a universe parameter. -/
 private def closeTheorem (m : MVarId) (proof : Expr) : TermElabM (Expr × Expr) := do
   let hyps ← statementHyps
   let type ← Term.levelMVarToParam (← instantiateMVars (← Meta.mkForallFVars hyps (← m.getType)))
-  return (type, ← instantiateMVars (← Meta.mkLambdaFVars hyps proof))
+  let lam ← Meta.mkLambdaFVars hyps proof
+  let value ← if lam.hasMVar then instantiateMVars lam else pure lam
+  return (type, value)
 
 /-- Hand one finished goal's proof to the kernel, as a declaration of `kenv`, the
 environment the kernel built when it replayed the declarations the proof added.
@@ -659,14 +812,13 @@ indistinguishable from a clean proof, and wrong in the accepting direction. -/
 private def finishedTerms (root : List MVarId) :
     TermElabM (Array (MVarId × Expr) × Array Name × Bool) := do
   let env ← getEnv
-  let mut terms : Array (MVarId × Expr) := #[]
-  let mut axs : Array Name := #[]
+  let mut terms : Array (MVarId × Expr) := Array.mkEmpty root.length
+  let mut exprs : Array Expr := Array.mkEmpty root.length
   for m in root do
     let e ← instantiateMVars (mkMVar m)
     terms := terms.push (m, e)
-    for a in ← Lean.Turbo.Engine.collectAxiomsOfExpr env e do
-      unless axs.contains a do
-        axs := axs.push a
+    exprs := exprs.push e
+  let axs ← Lean.Turbo.Engine.collectAxiomsOfExprs env exprs
   return (terms, axs, terms.any (·.2.hasExprMVar))
 
 /-- Why the kernel refuses the finished proof, if it does. Every declaration added since `since`
@@ -721,11 +873,13 @@ private def inOpeningContext (ps : ProofState) (k : TermElabM α) : TermElabM α
   | root :: _ => root.withContext k
   | [] => k
 
-/-- Syntax parsed and policy-checked by the protocol for one request. This
-private value never crosses requests or proof states; probes and lanes only
-reuse it against the same immutable state. Stock requests do not prepare it. -/
+/-- Syntax parsed and analyzed for one request and immutable proof state. -/
 private structure PreparedTactic where
   stx : Syntax
+  usesMeta : Bool
+  reservedOpt : Option Name
+  forbiddenOpt : Option Name
+  policyChecked : Bool
 
 /-- Apply one tactic sequence to a state, yielding the state that follows.
 
@@ -736,53 +890,70 @@ budget per request instead of restarting a pool of servers to change
 comparable with runs recorded earlier. -/
 private def stepTacticCore (warm : Command.State) (fresh : Fresh) (ps : ProofState)
     (tacticSrc : String) (heartbeats : Nat := 0)
-    (tk? : Option IO.CancelToken := none) (prepared? : Option PreparedTactic := none) (inLane : Bool := false) :
+    (tk? : Option IO.CancelToken := none) (prepared? : Option PreparedTactic := none)
+    (render : Bool := true) (inLane : Bool := false) :
     IO (Except String (ProofState × String × Verdict)) := do
   let stepped ← runCmdM warm fresh (some ps) tk? (source := tacticSrc) (setLibrary := !inLane) do
     let env ← getEnv
-    let parsed : Except String Syntax := match prepared? with
-      | some p => .ok p.stx
-      | none => parseTacticSeq env tacticSrc
-    match parsed with
-    | .error e => throwError "tactic does not parse: {e}"
-    | .ok tactics =>
-      if ps.strict && prepared?.isNone then
-        if let some r := Policy.checkTactics tactics then
-          throwError r.message
-      if ps.strict then
-        if let some opt := forbiddenOption? tactics (autoImplicitOn warm) then
-          throwError "option `{opt}` is not allowed in checked text"
-      let recheck := ps.recheck || usesMetaprogramming tactics ||
-        (forbiddenOption? tactics (autoImplicitOn warm)).isSome
-      withState ps <| inOpeningContext ps <| withBudget heartbeats <| Core.withCurrHeartbeats do
-        let tctx : Tactic.Context := { elaborator := .anonymous, recover := true }
-        let tst  : Tactic.State   := { goals := ps.goals }
-        let (_, tst') ← (Tactic.evalTactic tactics tctx).run tst
-        -- Tactic combinators such as `first`, `try` and `any_goals` catch
-        -- exceptions.  A heartbeat exception caught that way used to turn a
-        -- timed-out candidate into a successful but partially changed state.
-        -- Re-check the request budget after the whole sequence so exhaustion
-        -- remains a failure even when user tactic syntax caught the exception.
-        Core.checkSystem "leaner tactic"
-        Term.synthesizeSyntheticMVarsNoPostponing
-        let goals ← tst'.goals.filterM fun g => return !(← g.isAssigned)
-        let rendered ← ppGoalsStr goals
-        -- Before `getMCtx`: judging instantiates the assignments, and the state
-        -- should carry the instantiated context rather than redo that work on
-        -- the next step.
-        let verdict ← judge ps goals warm.env recheck
-        -- The full proof context travels with the state, so the next step can
-        -- resolve both preamble declarations and any auxiliaries this tactic
-        -- made. `root` rides along in `ps`, unchanged, which is the point of it.
-        let env ← getEnv
-        let mctx ← getMCtx
-        -- Code of the step that turned the info trees off where the server keeps them turns them off for the steps
-        -- after it, as for the tactics after it in `lean`'s proof (B953).
-        let treesOff := !(← getInfoState).enabled && !(← Lean.Turbo.infoTreesLeftOut)
-        return ({ ps with
-                  env := env, goals := goals, mctx := mctx, recheck := recheck,
-                  readsTrees := ps.readsTrees || Lean.Turbo.readsInfoTrees tacticSrc, treesOff := treesOff },
-                rendered, verdict)
+    let auto := autoImplicitOn warm
+    let (tactics, usesMeta, reservedOpt, forbiddenOpt) ← match prepared? with
+      | some p =>
+        if ps.strict && !p.policyChecked then
+          if let some r := Policy.checkTactics p.stx then
+            throwError r.message
+        pure (p.stx, p.usesMeta, p.reservedOpt, p.forbiddenOpt)
+      | none =>
+        let cached ← lookupCachedTactic env auto tacticSrc ps.strict
+        match cached.parsed with
+        | .error e => throwError "tactic does not parse: {e}"
+        | .ok stx =>
+          if ps.strict then
+            if let some (some r) := cached.policy? then
+              throwError r.message
+          pure (stx, cached.usesMeta, cached.reservedOpt, cached.forbiddenOpt)
+    if let some opt := reservedOpt then
+      throwError "option `{opt}` is reserved for the checker"
+    if ps.strict then
+      if let some opt := forbiddenOpt then
+        throwError "option `{opt}` is not allowed in checked text"
+    let recheck := ps.recheck || usesMeta || forbiddenOpt.isSome
+    withState ps <| inOpeningContext ps <| withBudget heartbeats <| Core.withCurrHeartbeats do
+      let tctx : Tactic.Context := { elaborator := .anonymous, recover := true }
+      let tst  : Tactic.State   := { goals := ps.goals }
+      let (_, tst') ← (Tactic.evalTactic tactics tctx).run tst
+      -- Tactic combinators such as `first`, `try` and `any_goals` catch
+      -- exceptions.  A heartbeat exception caught that way used to turn a
+      -- timed-out candidate into a successful but partially changed state.
+      -- Re-check the request budget after the whole sequence so exhaustion
+      -- remains a failure even when user tactic syntax caught the exception.
+      Core.checkSystem "leaner tactic"
+      Term.synthesizeSyntheticMVarsNoPostponing
+      let goals ← tst'.goals.filterM fun g => return !(← g.isAssigned)
+      let (rendered, nextGoalStrings) ←
+        if render then
+          ppGoalsCached (some ps) goals
+        else
+          let env' ← getEnv
+          let opts' ← getOptions
+          let mctx' ← getMCtx
+          pure ("", carryGoalStrings (some ps) env' opts' mctx' goals)
+      -- Before `getMCtx`: judging instantiates the assignments, and the state
+      -- should carry the instantiated context rather than redo that work on
+      -- the next step.
+      let verdict ← judge ps goals warm.env recheck
+      -- The full proof context travels with the state, so the next step can
+      -- resolve both preamble declarations and any auxiliaries this tactic
+      -- made. `root` rides along in `ps`, unchanged, which is the point of it.
+      let env ← getEnv
+      let mctx ← getMCtx
+      -- Code of the step that turned the info trees off where the server keeps them turns them off for the steps
+      -- after it, as for the tactics after it in `lean`'s proof (B953).
+      let treesOff := !(← getInfoState).enabled && !(← Lean.Turbo.infoTreesLeftOut)
+      return ({ ps with
+                env := env, goals := goals, mctx := mctx, recheck := recheck,
+                goalStrings := nextGoalStrings,
+                readsTrees := ps.readsTrees || Lean.Turbo.readsInfoTrees tacticSrc, treesOff := treesOff },
+              rendered, verdict)
   -- What the step left in the libraries' references and Lean's registries travels with the state too, as in `lean`,
   -- which checks the steps that led to a state as one proof: the steps on this state begin with it, the steps on any
   -- other state with what led there (B519). Read once the step is over, so that no heartbeat of the step counts it.
@@ -852,9 +1023,10 @@ private def probeTactics (warm : Command.State) (fresh : Fresh) (ps : ProofState
       probes := probes.push (out, none)
     else if pid == 0 then
       endWith server
+      setSingleThreaded true
       boundIsolated timeoutMs timeoutSecs
       let row ← try
-          match ← stepTacticCore warm fresh ps tacticSrcs[i]! heartbeats none (prepared.getD i none) with
+          match ← stepTacticCore warm fresh ps tacticSrcs[i]! heartbeats none (prepared.getD i none) (render := false) with
           | .ok _    => isolatedAnswer timeoutMs none
           | .error e => isolatedAnswer timeoutMs (some e)
         catch e => pure (Json.mkObj [("ok", .bool false), ("error", .str e.toString)])
@@ -960,33 +1132,43 @@ private def replayIsolated (timeoutMs : Nat) (replay : IO (Except String (ProofS
 
 private def isolatedStep (warm : Command.State) (fresh : Fresh) (ps : ProofState)
     (tacticSrc : String) (heartbeats timeoutMs : Nat) (scratch : String)
-    (prepared? : Option PreparedTactic := none) :
+    (prepared? : Option PreparedTactic := none) (render : Bool := true) :
     IO (Except String (ProofState × String × Verdict)) := do
   match (← probeTactics warm fresh ps #[tacticSrc] heartbeats timeoutMs scratch #[prepared?])[0]? with
   | none => return .error "isolated tactic probe returned no result"
   | some probe => match probe with
     | .error e => return .error e
-    | .ok _ => replayIsolated timeoutMs (stepTacticCore warm fresh ps tacticSrc heartbeats none prepared?)
+    | .ok _ => replayIsolated timeoutMs (stepTacticCore warm fresh ps tacticSrc heartbeats none prepared? render)
 
 private abbrev CandidateOutcome := Except String (ProofState × String × Verdict) × Nat
 
 /-- Checked metaprogramming can mutate process-global state. Preserve serial
-execution for an entire expansion if its source or history contains it. Imported
-custom tactics must themselves support concurrency; lanes are explicitly opt-in. -/
-private def canUseLanes (ps : ProofState) (tactics : Array String)
-    (prepared : Array (Option PreparedTactic)) : Bool :=
-  !ps.recheck && if prepared.isEmpty then
-    tactics.all fun src => match parseTacticSeq ps.env src with
-      | .error _ => true
-      | .ok stx => !usesMetaprogramming stx
-  else
-    (List.range tactics.size).all fun i =>
-      let parsed : Except String Syntax := match prepared.getD i none with
-        | some p => .ok p.stx
-        | none => parseTacticSeq ps.env tactics[i]!
-      match parsed with
-      | .error _ => true
-      | .ok stx => !usesMetaprogramming stx
+execution for an entire expansion if its source or history contains it. Returns
+whether lanes are safe together with reused parsed `PreparedTactic`s so
+`stepCandidates` never re-parses the same candidates. -/
+private def prepareLanes (warm : Command.State) (ps : ProofState) (tactics : Array String)
+    (prepared : Array (Option PreparedTactic)) : IO (Bool × Array (Option PreparedTactic)) := do
+  if ps.recheck then return (false, prepared)
+  let auto := autoImplicitOn warm
+  let mut out : Array (Option PreparedTactic) := Array.mkEmpty tactics.size
+  for i in [:tactics.size] do
+    match prepared.getD i none with
+    | some p =>
+      if p.usesMeta then return (false, prepared)
+      out := out.push (some p)
+    | none =>
+      let cached ← lookupCachedTactic ps.env auto tactics[i]! ps.strict
+      match cached.parsed with
+      | .error _ => out := out.push none
+      | .ok stx =>
+        if cached.usesMeta then return (false, prepared)
+        let polOk := !ps.strict || match cached.policy? with
+          | some none => true
+          | _ => false
+        out := out.push (some {
+          stx, usesMeta := cached.usesMeta, reservedOpt := cached.reservedOpt,
+          forbiddenOpt := cached.forbiddenOpt, policyChecked := polOk })
+  return (true, out)
 
 /-- Run independent candidates, joining every task before publishing any state.
 Only the request thread touches the public state array and global name generator.
@@ -996,7 +1178,7 @@ work is scheduled, so task completion order cannot change state handles/names.
 share while they run: the caller runs them again one after another (B519b). -/
 private def stepCandidates (warm : Command.State) (fresh : Fresh) (ps : ProofState)
     (tactics : Array String) (hb timeoutMs : Nat) (watchdogs : Array Watchdog)
-    (prepared : Array (Option PreparedTactic)) (id : String := "?") :
+    (prepared : Array (Option PreparedTactic)) (render : Bool := true) (id : String := "?") :
     IO (Option (Array CandidateOutcome)) := do
   let (ngen, scope) ← fresh.get
   let mut parent := ngen
@@ -1032,7 +1214,7 @@ private def stepCandidates (warm : Command.State) (fresh : Fresh) (ps : ProofSta
         let stepped ← try
             -- Auxiliary declarations, `native_decide`'s included, get the candidate's own prefix.
             stepTacticCore { warm with auxDeclNGen := Lean.DeclNameGenerator.ofPrefix pfx } child ps tactics[i]! hb token
-              (prepared.getD i none) (inLane := true)
+              (prepared.getD i none) render (inLane := true)
           catch e => pure (.error e.toString)
           finally
             wd.disarm
@@ -1103,16 +1285,19 @@ private def getStr (j : Json) (k : String) (dflt : String := "") : String :=
   (j.getObjValAs? String k).toOption.getD dflt
 
 /-- Refuse before dispatch, or retain the exact checked syntax for execution.
-Malformed input still takes the normal diagnostic path. Nothing is cached
-across requests, and stock mode keeps parsing inside the execution deadline. -/
-private def preparePolicyTactic (ps : ProofState) (src : String) :
-    Option Policy.Refusal × Option PreparedTactic :=
-  if !ps.strict then (none, none)
-  else match parseTacticSeq ps.env src with
-    | .ok stx => match Policy.checkTactics stx with
-      | some r => (some r, none)
-      | none => (none, some { stx := stx })
-    | .error _ => (none, none)
+Malformed input still takes the normal diagnostic path, and stock mode keeps
+parsing inside the execution deadline. -/
+private def preparePolicyTactic (warm : Command.State) (ps : ProofState) (src : String) :
+    IO (Option Policy.Refusal × Option PreparedTactic) := do
+  if !ps.strict then return (none, none)
+  let cached ← lookupCachedTactic ps.env (autoImplicitOn warm) src true
+  match cached.parsed with
+  | .ok stx => match cached.policy? with
+    | some (some r) => return (some r, none)
+    | _ => return (none, some {
+        stx, usesMeta := cached.usesMeta, reservedOpt := cached.reservedOpt,
+        forbiddenOpt := cached.forbiddenOpt, policyChecked := true })
+  | .error _ => return (none, none)
 
 private def badState : String := "`state` must be the state id an earlier response returned"
 
@@ -1139,15 +1324,27 @@ private def releaseSession : IO Unit := do
   Meta.releaseRunState
   capturedState.set none
 
-/-- The proof state a request names. `state` has no default: a request built wrong must fail, not be answered
-against the first proof opened. -/
-private def requestedState (states : IO.Ref StateTable) (j : Json) :
-    IO (Except String ProofState) := do
+/-- The proof state (and id) a request names. `state` has no default: a request built wrong must fail,
+not be answered against the first proof opened. -/
+private def requestedStateWithId (states : IO.Ref StateTable) (j : Json) :
+    IO (Except String (Nat × ProofState)) := do
   match j.getObjValAs? Nat "state" with
   | .error _ => return .error badState
   | .ok sid => match (← states.get).get? sid with
-    | some ps => return .ok ps
+    | some ps => return .ok (sid, ps)
     | none => return .error s!"no such state: {sid}"
+
+private def requestedState (states : IO.Ref StateTable) (j : Json) :
+    IO (Except String ProofState) := do
+  match ← requestedStateWithId states j with
+  | .ok (_, ps) => return .ok ps
+  | .error e => return .error e
+
+private def renderField? (j : Json) : Except String Bool :=
+  match j.getObjVal? "render" with
+  | .error _ | .ok .null => pure true
+  | .ok (.bool b) => pure b
+  | .ok _ => throw "`render` must be a boolean"
 
 /-- The reply to a refused `apply`: an error, and the rule as `policy`. -/
 private def refusalJson (id : String) (r : Policy.Refusal) : Json :=
@@ -1159,7 +1356,8 @@ a search driver holding a stale handle should get an error line, not a dead serv
 def handle (warm : Command.State) (fresh : Fresh) (wd : Watchdog)
     (defaultTimeoutMs : Nat) (isolateTactics : Bool) (scratch : String)
     (states : IO.Ref StateTable) (line : String)
-    (laneWatchdogs : Array Watchdog := #[]) (strict : Bool := false) : IO Json := do
+    (laneWatchdogs : Array Watchdog := #[]) (strict : Bool := false)
+    (useCWatchdog : Bool := false) : IO Json := do
   match parseJson line with
   | .error e => return errJson "parse-error" e
   | .ok j =>
@@ -1178,23 +1376,41 @@ def handle (warm : Command.State) (fresh : Fresh) (wd : Watchdog)
       | .error e, _ | _, .error e => return errJson id e
     -- Run one step under the deadline, reporting a timeout as such rather than
     -- as whatever the interrupt happened to unwind to.
-    let stepped (ps : ProofState) (tac : String) (hb : Nat) (prepared? : Option PreparedTactic) :
+    let stepped (ps : ProofState) (tac : String) (hb : Nat)
+        (prepared? : Option PreparedTactic) (render : Bool := true) :
         IO (Except String (ProofState × String × Verdict)) := do
       -- A search has its index built before the step's clock starts, as a checked request does. Built
       -- inside the step, the build is cut short by the step's budget and dropped, or outlasts the grace
       -- period and takes the server down with every state it holds; the next search starts over.
       Lean.Turbo.ensureSearchIndexes warm.env tac (step := true)
       if isolateTactics then
-        return ← isolatedStep warm fresh ps tac hb timeoutMs scratch prepared?
+        return ← isolatedStep warm fresh ps tac hb timeoutMs scratch prepared? render
       -- What the kernel built for a check that the deadline stops is freed once the step is answered (`serverLoop`):
       -- freed where the kernel stops, it held back the answer, and could take longer than the grace and end the
       -- server (B399). An earlier candidate's of `apply_many` is freed first, so that one at a time is kept (and
       -- `apply_many` frees it before the candidate's clock starts).
       freeDeferredKernelStates
+      if useCWatchdog then
+        cancelReset
+        deferKernelFrees true
+        if timeoutMs > 0 then
+          tacticWatchdogArm (UInt64.ofNat timeoutMs) id
+        let r ← try
+            stepTacticCore warm fresh ps tac hb none prepared? render
+          catch e => pure (.error e.toString)
+          finally
+            deferKernelFrees false
+        let timedOut := timeoutMs > 0 && ((← Lean.Turbo.interrupted) == 2 || (← Lean.Turbo.deadlinePassed))
+        if timeoutMs > 0 then
+          tacticWatchdogDisarm
+        cancelReset
+        if timedOut then
+          return .error s!"tactic exceeded its {timeoutMs} ms deadline"
+        else return r
       deferKernelFrees true
       let tk? ← wd.arm timeoutMs id
       let r ← try
-          stepTacticCore warm fresh ps tac hb tk? prepared?
+          stepTacticCore warm fresh ps tac hb tk? prepared? render
         finally
           wd.disarm
           deferKernelFrees false
@@ -1215,13 +1431,16 @@ def handle (warm : Command.State) (fresh : Fresh) (wd : Watchdog)
         let sid ← alloc ps
         return stateJson id sid rendered ps.goals.length ((← IO.monoMsNow) - t0) {}
     | "apply" =>
+      let render ← match renderField? j with
+        | .ok b => pure b
+        | .error e => return errJson id e
       match ← requestedState states j with
       | .error e => return errJson id e
       | .ok ps =>
-        let (refusal, prepared) := preparePolicyTactic ps (getStr j "tactic")
+        let (refusal, prepared) ← preparePolicyTactic warm ps (getStr j "tactic")
         if let some r := refusal then
           return refusalJson id r
-        match ← stepped ps (getStr j "tactic") hb prepared with
+        match ← stepped ps (getStr j "tactic") hb prepared render with
         | .error e => return errJson id e
         | .ok (ps', rendered, v) =>
           let sid' ← alloc ps'
@@ -1234,6 +1453,9 @@ def handle (warm : Command.State) (fresh : Fresh) (wd : Watchdog)
       -- independent facts. One request, k answers, same semantics: each tactic
       -- is applied to `state` independently, exactly as separate `apply`
       -- requests would have been, and each success allocates its own state id.
+      let render ← match renderField? j with
+        | .ok b => pure b
+        | .error e => return errJson id e
       match ← requestedState states j with
       | .error e => return errJson id e
       | .ok ps =>
@@ -1245,15 +1467,20 @@ def handle (warm : Command.State) (fresh : Fresh) (wd : Watchdog)
         -- answer. Each occurrence still gets its own result and, on success,
         -- its own state id -- as separate `apply` requests would have -- so a
         -- driver indexing by position or by id sees nothing different.
-        let mut unique : Array String := #[]
-        let mut firstIdx : Array Nat := #[]
+        let mut unique : Array String := Array.mkEmpty tactics.size
+        let mut firstIdx : Array Nat := Array.mkEmpty tactics.size
+        let mut seen : Std.HashMap String Nat := Std.HashMap.emptyWithCapacity tactics.size
         for tac in tactics do
-          match unique.findIdx? (· == tac) with
+          match seen[tac]? with
           | some k => firstIdx := firstIdx.push k
-          | none   => firstIdx := firstIdx.push unique.size; unique := unique.push tac
+          | none   =>
+            let k := unique.size
+            seen := seen.insert tac k
+            firstIdx := firstIdx.push k
+            unique := unique.push tac
         -- Under `--strict` a refused candidate is answered here and never
         -- reaches a probe, a lane or the serial loop; only the rest run.
-        let preparations := if ps.strict then unique.map (preparePolicyTactic ps ·) else #[]
+        let preparations ← if ps.strict then unique.mapM (preparePolicyTactic warm ps ·) else pure #[]
         let refusals := if ps.strict then preparations.map (·.1) else unique.map fun _ => none
         let runnable := (List.range unique.size).filter (fun i => refusals[i]!.isNone) |>.toArray
         let toRun := runnable.map (unique[·]!)
@@ -1264,14 +1491,18 @@ def handle (warm : Command.State) (fresh : Fresh) (wd : Watchdog)
           probeTacticsBounded warm fresh ps toRun hb timeoutMs scratch prepared
         else
           pure (#[] : Array (Except String Unit))
+        let (useLanes, lanePrepared) ←
+          if laneWatchdogs.size > 1 && toRun.size > 1 then
+            prepareLanes warm ps toRun prepared
+          else
+            pure (false, prepared)
         -- Lanes answer `none` for a batch whose candidates wrote in the libraries' references: it runs again here (B519b).
-        let laned ← if laneWatchdogs.size > 1 && toRun.size > 1 &&
-            canUseLanes ps toRun prepared then
-          stepCandidates warm fresh ps toRun hb timeoutMs laneWatchdogs prepared id
+        let laned ← if useLanes then
+          stepCandidates warm fresh ps toRun hb timeoutMs laneWatchdogs lanePrepared render id
         else
           pure none
         let ran ← if let some outcomes := laned then pure outcomes else do
-          let mut outcomes : Array CandidateOutcome := #[]
+          let mut outcomes : Array CandidateOutcome := Array.mkEmpty toRun.size
           for i in [0:toRun.size] do
             let tac := toRun[i]!
             -- What the kernel kept for the candidate before, stopped in the kernel, is freed before this one's clock
@@ -1289,9 +1520,9 @@ def handle (warm : Command.State) (fresh : Fresh) (wd : Watchdog)
                 | none => pure (.error "isolated tactic probe returned no result")
                 | some probe => match probe with
                   | .error e => pure (.error e)
-                  | .ok _ => replayIsolated timeoutMs (stepTacticCore warm fresh ps tac hb none (prepared.getD i none))
+                  | .ok _ => replayIsolated timeoutMs (stepTacticCore warm fresh ps tac hb none (prepared.getD i none) render)
               else
-                stepped ps tac hb (prepared.getD i none)
+                stepped ps tac hb (prepared.getD i none) render
             outcomes := outcomes.push (outcome, (← IO.monoMsNow) - ts)
           pure outcomes
         -- Back to one outcome per unique candidate, refused ones included.
@@ -1332,14 +1563,48 @@ def handle (warm : Command.State) (fresh : Fresh) (wd : Watchdog)
         return Json.mkObj [
           ("id", Json.str id), ("ok", Json.bool true),
           ("results", Json.arr results), ("ms", jnat ((← IO.monoMsNow) - t0))]
+    | "render" =>
+      match ← requestedStateWithId states j with
+      | .error e => return errJson id e
+      | .ok (sid, ps) =>
+        match ← renderStateWithCache warm fresh ps with
+        | .error e => return errJson id e
+        | .ok (rendered, goalStrings) =>
+          states.modify fun ⟨base, slots⟩ =>
+            if base ≤ sid && sid - base < slots.size then
+              let idx := sid - base
+              match slots[idx]! with
+              | some cur => ⟨base, slots.set! idx (some { cur with goalStrings })⟩
+              | none => ⟨base, slots⟩
+            else ⟨base, slots⟩
+          let n := ps.goals.length
+          return Json.mkObj [
+            ("id", Json.str id), ("ok", Json.bool true), ("state", jnat sid),
+            ("goals", Json.str rendered), ("n_goals", jnat n),
+            ("done", Json.bool (n == 0)), ("ms", jnat ((← IO.monoMsNow) - t0))]
     | "drop" =>
       let .ok sid := j.getObjValAs? Nat "state" | return errJson id badState
       -- Keep ids stable: a dropped slot is never reused for another state.
       states.modify fun ⟨base, slots⟩ =>
         if base ≤ sid && sid - base < slots.size then ⟨base, slots.set! (sid - base) none⟩ else ⟨base, slots⟩
       return Json.mkObj [("id", Json.str id), ("ok", Json.bool true)]
+    | "drop_many" =>
+      let .ok sids := j.getObjValAs? (Array Nat) "states"
+        | return errJson id "`states` must be an array of state ids"
+      let dropped ← states.modifyGet fun ⟨base, slots⟩ => Id.run do
+        let mut slots := slots
+        let mut count := 0
+        for sid in sids do
+          if base ≤ sid && sid - base < slots.size then
+            let idx := sid - base
+            if slots[idx]!.isSome then
+              slots := slots.set! idx none
+              count := count + 1
+        return (count, ⟨base, slots⟩)
+      return Json.mkObj [("id", Json.str id), ("ok", Json.bool true), ("dropped", jnat dropped)]
     | "reset" =>
       states.modify fun ⟨base, slots⟩ => ⟨base + slots.size, #[]⟩
+      tacticParseCacheRef.set {}
       releaseSession
       return Json.mkObj [("id", Json.str id), ("ok", Json.bool true)]
     | "stats" =>
@@ -1364,14 +1629,25 @@ partial def serverLoop (warm : Command.State) (timeoutMs : Nat := 0)
     (tacticLanes : Nat := 1) (strict : Bool := false) (ownScratch : Bool := false) : IO Unit := do
   let stdin ← IO.getStdin
   let stdout ← IO.getStdout
-  let states ← IO.mkRef ({} : StateTable)
-  let fresh : Fresh ← IO.mkRef (warm.ngen, warm.nextMacroScope)
   -- `scratch` is removed with the process only where it is the process's own (B577).
   let ownDir := if ownScratch then some scratch else none
+  let warm ← Lean.Turbo.withSharedInstances warm
+  let useCWatchdog ← if tacticLanes ≤ 1 && !isolateTactics then
+      try
+        tacticWatchdogStart (UInt64.ofNat hardTimeoutGraceMs) (UInt64.ofNat kernelGraceMs) (ownDir.getD "")
+        setSingleThreaded true
+        -- Shared kernel reductions stay off by default (B335); `Engine/Main.lean` enables them when
+        -- `--shared-reductions` is passed, and `type_checker.cpp` activates them once single-threaded.
+        pure true
+      catch _ => pure false
+    else pure false
+  let states ← IO.mkRef ({} : StateTable)
+  let fresh : Fresh ← IO.mkRef (warm.ngen, warm.nextMacroScope)
   let wd ← Watchdog.new ownDir
   -- `.dedicated`: it spends its life asleep, and a default-priority task would
-  -- hold a slot in the task thread pool to do it.
-  let poller? ← if isolateTactics then pure none else do
+  -- hold a slot in the task thread pool to do it. When `useCWatchdog` is active,
+  -- the pure-C pthread handles deadlines with zero Lean runtime threads.
+  let poller? ← if isolateTactics || useCWatchdog then pure none else do
     let poller ← IO.asTask (prio := Task.Priority.dedicated) wd.run
     pure (some poller)
   let mut laneWatchdogs := #[]
@@ -1390,7 +1666,7 @@ partial def serverLoop (warm : Command.State) (timeoutMs : Nat := 0)
       return
     let t := line.trimAscii.toString
     unless t.isEmpty do
-      let resp ← try Lean.Turbo.withCandidateStreams <| handle warm fresh wd timeoutMs isolateTactics scratch states t laneWatchdogs strict
+      let resp ← try Lean.Turbo.withCandidateStreams <| handle warm fresh wd timeoutMs isolateTactics scratch states t laneWatchdogs strict useCWatchdog
                  catch e => pure (errJson "?" e.toString)
       stdout.putStrLn resp.compress
       stdout.flush
@@ -1404,6 +1680,8 @@ partial def serverLoop (warm : Command.State) (timeoutMs : Nat := 0)
   try go
   finally
     endProcessWithThread false
+    if useCWatchdog then
+      try tacticWatchdogDisarm catch _ => pure ()
     for lane in laneWatchdogs do lane.shutdown
     for poller in lanePollers do
       let _ ← IO.wait poller

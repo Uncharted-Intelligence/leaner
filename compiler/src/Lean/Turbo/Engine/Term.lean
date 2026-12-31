@@ -10,6 +10,7 @@ public import Lean.Environment
 public import Lean.PrettyPrinter
 public import Lean.CoreM
 public import Lean.Turbo.Engine.Axioms
+import Lean.Turbo.SharedTerms
 public import Lean.Data.Json
 import Lean.Turbo.Json
 
@@ -136,32 +137,47 @@ private def maxBVarIdx : Nat := 2 ^ 20 - 2
 def bvarOfIndex (i : Nat) : Except String Expr :=
   if i > maxBVarIdx then .error s!"bound variable index {i} is too large" else .ok (.bvar i)
 
-private def decodeLit (kind value : Json) : Except String Expr := do
-  match ← asStr kind with
-  | "nat" => return .lit (.natVal (← asNat value))
-  | "str" => return .lit (.strVal (← asStr value))
-  | k     => .error s!"bad literal kind '{k}'"
-
 private def binderName (j : Json) : Except String Name :=
   Name.mkSimple <$> asStr j
 
-partial def decodeExpr (j : Json) : Except String Expr := do
+private abbrev DecodeM := StateT (Std.HashMap String Name) (Except String)
+
+private def decodeCachedName (s : String) : DecodeM Name := do
+  if let some n := (← get)[s]? then return n
+  let n := nameOfString s
+  modify (·.insert s n)
+  return n
+
+private def decodeLitM (kind value : Json) : DecodeM Expr := do
+  match ← asStr kind with
+  | "nat" => return Lean.Turbo.sharedRawNatLit (← asNat value)
+  | "str" => return .lit (.strVal (← asStr value))
+  | k     => throw s!"bad literal kind '{k}'"
+
+private partial def decodeExprM (j : Json) : DecodeM Expr := do
   let a ← asArr j
   let arg := field a
   match ← asStr (← arg 0) with
   | "bvar"  => bvarOfIndex (← asNat (← arg 1))
   | "sort"  => return .sort (← decodeLevel (← arg 1))
-  | "const" => return .const (nameOfString (← asStr (← arg 1))) (← (← asArr (← arg 2)).mapM decodeLevel).toList
-  | "app"   => return .app (← decodeExpr (← arg 1)) (← decodeExpr (← arg 2))
-  | "lam"   => return .lam (← binderName (← arg 1)) (← decodeExpr (← arg 2)) (← decodeExpr (← arg 3)) (binderOf (binderTag a))
+  | "const" =>
+    let n ← decodeCachedName (← asStr (← arg 1))
+    let ls ← liftM ((← asArr (← arg 2)).mapM decodeLevel)
+    return Lean.Turbo.sharedConst n ls.toList
+  | "app"   => return Lean.Turbo.sharedApp (← decodeExprM (← arg 1)) (← decodeExprM (← arg 2))
+  | "lam"   =>
+    return Lean.Turbo.sharedLam (← binderName (← arg 1)) (← decodeExprM (← arg 2)) (← decodeExprM (← arg 3)) (binderOf (binderTag a))
   | "forall" =>
-    return .forallE (← binderName (← arg 1)) (← decodeExpr (← arg 2)) (← decodeExpr (← arg 3)) (binderOf (binderTag a))
-  | "let"   => return .letE (← binderName (← arg 1)) (← decodeExpr (← arg 2)) (← decodeExpr (← arg 3)) (← decodeExpr (← arg 4)) false
-  | "lit"   => decodeLit (← arg 1) (← arg 2)
-  | "proj"  => return .proj (nameOfString (← asStr (← arg 1))) (← asNat (← arg 2)) (← decodeExpr (← arg 3))
-  | "mdata" => decodeExpr (← arg 1)
-  | "fvar" | "mvar" => .error "free and meta variables are not allowed: a declaration must be closed"
-  | t => .error s!"unknown expr tag '{t}'"
+    return Lean.Turbo.sharedForall (← binderName (← arg 1)) (← decodeExprM (← arg 2)) (← decodeExprM (← arg 3)) (binderOf (binderTag a))
+  | "let"   => return .letE (← binderName (← arg 1)) (← decodeExprM (← arg 2)) (← decodeExprM (← arg 3)) (← decodeExprM (← arg 4)) false
+  | "lit"   => decodeLitM (← arg 1) (← arg 2)
+  | "proj"  => return .proj (← decodeCachedName (← asStr (← arg 1))) (← asNat (← arg 2)) (← decodeExprM (← arg 3))
+  | "mdata" => decodeExprM (← arg 1)
+  | "fvar" | "mvar" => throw "free and meta variables are not allowed: a declaration must be closed"
+  | t => throw s!"unknown expr tag '{t}'"
+
+def decodeExpr (j : Json) : Except String Expr :=
+  (decodeExprM j).run' {}
 
 /--
 Decode and kernel-check one declaration. No elaboration is performed anywhere in
@@ -180,17 +196,20 @@ def checkTerm (env : Environment) (line : String) (checkAxioms : Bool := true) (
       | fail id "missing 'name'"
     let some expectedJson := (j.getObjVal? "expected_type").toOption
       | fail id "missing trusted 'expected_type'"
-    let expected ← match decodeExpr expectedJson with
-      | .ok ty => pure ty
+    let (expected, nameCache) ← match (decodeExprM expectedJson).run {} with
+      | .ok r => pure r
       | .error e => return ← fail id s!"bad expected type: {e}"
     let kind := (j.getObjValAs? String "kind").toOption.getD "theorem"
     let levels := ((j.getObjValAs? (Array String) "levels").toOption.getD #[]).toList.map Name.mkSimple
     let some tj := (j.getObjVal? "type").toOption   | fail id "missing 'type'"
     let some vj := (j.getObjVal? "value").toOption  | fail id "missing 'value'"
-    match decodeExpr tj, decodeExpr vj with
-    | .error e, _ => fail id s!"bad type: {e}"
-    | _, .error e => fail id s!"bad value: {e}"
-    | .ok ty, .ok val =>
+    let decoded : Except String (Expr × Expr) := do
+      let (ty, nameCache) ← (decodeExprM tj).run nameCache |>.mapError (s!"bad type: " ++ ·)
+      let (val, _) ← (decodeExprM vj).run nameCache |>.mapError (s!"bad value: " ++ ·)
+      return (ty, val)
+    match decoded with
+    | .error e => fail id e
+    | .ok (ty, val) =>
       let tDec ← IO.monoNanosNow
       let name := nameOfString nm
       let decl : Declaration :=
@@ -205,20 +224,28 @@ def checkTerm (env : Environment) (line : String) (checkAxioms : Bool := true) (
         -- In the kernel's words, without the pretty printer: the term is the client's, and may be ill-typed.
         fail id s!"kernel rejected: {kernelRejection ex}"
       | .ok env' =>
-        let boundName := name.appendAfter "_turbo_expected"
-        let bound : Declaration := if kind == "def" then
-          .defnDecl { name := boundName, levelParams := levels, type := expected, value := val,
-                      hints := .abbrev, safety := .safe }
-        else .thmDecl { name := boundName, levelParams := levels, type := expected, value := val }
-        let env' ← match kernelAdd env' bound with
-          | .ok checked => pure checked
-          | .error _ => return ← fail id "proof does not prove the trusted expected type"
+        -- Avoid re-typechecking the entire proof term `val` a second time: when `ty == expected`,
+        -- `decl` already kernel-checked `val : expected`; otherwise check `isDefEq ty expected`
+        -- via `mkConst name levels` (exact same binding pattern as `Check.lean:bindWith`).
+        let (env', checkName) ←
+          if ty == expected then
+            pure (env', name)
+          else
+            let boundName := name.appendAfter "_turbo_expected"
+            let boundVal := mkConst name (levels.map mkLevelParam)
+            let bound : Declaration := if kind == "def" then
+              .defnDecl { name := boundName, levelParams := levels, type := expected, value := boundVal,
+                          hints := .abbrev, safety := .safe }
+            else .thmDecl { name := boundName, levelParams := levels, type := expected, value := boundVal }
+            match kernelAdd env' bound with
+            | .ok checked => pure (checked, boundName)
+            | .error _ => return ← fail id "proof does not prove the trusted expected type"
         let tK1 ← IO.monoNanosNow
         -- The kernel accepted the term. It does not police which axioms were
         -- used, so that check stays ours.
         -- A walk that throws is a failed check, not an empty closure.
         let axs? ← if !checkAxioms && !rl then pure (some #[]) else
-          try (some <$> Lean.Turbo.Engine.collectAxiomsOf env' boundName) catch _ => pure none
+          try (some <$> Lean.Turbo.Engine.collectAxiomsOf env' checkName) catch _ => pure none
         let some axs := axs? | fail id "axiom walk failed"
         let bad := if rl then untrustedAxioms axs else #[]
         let t1 ← IO.monoNanosNow
@@ -251,20 +278,27 @@ private def binderStr : BinderInfo → String
   | .instImplicit   => "instImplicit"
   | .default        => "default"
 
-partial def encodeExpr : Expr → Json
-  | .bvar i           => .arr #[.str "bvar", .num i]
-  | .sort l           => .arr #[.str "sort", encodeLevel l]
-  | .const n ls       => .arr #[.str "const", .str n.toString, .arr (ls.toArray.map encodeLevel)]
-  | .app f a          => .arr #[.str "app", encodeExpr f, encodeExpr a]
-  | .lam n t b bi     => .arr #[.str "lam", .str n.toString, encodeExpr t, encodeExpr b, .str (binderStr bi)]
-  | .forallE n t b bi => .arr #[.str "forall", .str n.toString, encodeExpr t, encodeExpr b, .str (binderStr bi)]
-  | .letE n t v b _   => .arr #[.str "let", .str n.toString, encodeExpr t, encodeExpr v, encodeExpr b]
-  | .lit (.natVal k)  => .arr #[.str "lit", .str "nat", .num k]
-  | .lit (.strVal x)  => .arr #[.str "lit", .str "str", .str x]
-  | .proj s i e       => .arr #[.str "proj", .str s.toString, .num i, encodeExpr e]
-  | .mdata _ e        => encodeExpr e          -- metadata carries no semantics
-  | .fvar _           => .arr #[.str "bvar", .num 0]   -- not reachable for closed decls
-  | .mvar _           => .arr #[.str "bvar", .num 0]
+private partial def encodeExprM (e : Expr) : StateM (Std.HashMap Expr Json) Json := do
+  if let some j := (← get)[e]? then return j
+  let j ← match e with
+    | .bvar i           => pure (.arr #[.str "bvar", .num i])
+    | .sort l           => pure (.arr #[.str "sort", encodeLevel l])
+    | .const n ls       => pure (.arr #[.str "const", .str n.toString, .arr (ls.toArray.map encodeLevel)])
+    | .app f a          => do pure (.arr #[.str "app", ← encodeExprM f, ← encodeExprM a])
+    | .lam n t b bi     => do pure (.arr #[.str "lam", .str n.toString, ← encodeExprM t, ← encodeExprM b, .str (binderStr bi)])
+    | .forallE n t b bi => do pure (.arr #[.str "forall", .str n.toString, ← encodeExprM t, ← encodeExprM b, .str (binderStr bi)])
+    | .letE n t v b _   => do pure (.arr #[.str "let", .str n.toString, ← encodeExprM t, ← encodeExprM v, ← encodeExprM b])
+    | .lit (.natVal k)  => pure (.arr #[.str "lit", .str "nat", .num k])
+    | .lit (.strVal x)  => pure (.arr #[.str "lit", .str "str", .str x])
+    | .proj s i e       => do pure (.arr #[.str "proj", .str s.toString, .num i, ← encodeExprM e])
+    | .mdata _ e        => encodeExprM e          -- metadata carries no semantics
+    | .fvar _           => pure (.arr #[.str "bvar", .num 0])   -- not reachable for closed decls
+    | .mvar _           => pure (.arr #[.str "bvar", .num 0])
+  modify (·.insert e j)
+  return j
+
+def encodeExpr (e : Expr) : Json :=
+  (encodeExprM e).run' {}
 
 /-- Serialise one environment declaration into the kernel-mode wire format. -/
 def encodeDecl (env : Environment) (n : Name) : Option Json :=

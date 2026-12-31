@@ -264,7 +264,7 @@ def runRegular (args : List String) : IO UInt32 := do
     | .ok c => pure c
 
   let t0 ← IO.monoMsNow
-  let { env, messages, .. } ← warmEnv cfg.imports (leakEnv := false)
+  let { env, messages, .. } ← warmEnv cfg.imports (leakEnv := true)
   -- Bake the budget into the warm scope, so every fragment inherits it without
   -- rebuilding options per check.
   let baseOpts : Options := Lean.Turbo.heartbeatOptions cfg.heartbeats
@@ -371,7 +371,7 @@ def runElaborated (args : List String) : IO UInt32 := do
   let headerSrc := headerSource cfg.imports
   let inputCtx := Parser.mkInputContext headerSrc "<header>"
   let (hdr, messages) ← readImportHeader inputCtx
-  let (env, messages) ← Elab.processHeader hdr {} messages inputCtx
+  let (env, messages) ← Elab.processHeader hdr {} messages inputCtx (leakEnv := true)
   if messages.hasErrors then
     for m in messages.toList do IO.eprintln (← m.data.toString)
     throw (IO.userError "failed to import requested modules")
@@ -451,7 +451,7 @@ def runGraph (args : List String) : IO UInt32 := do
   let headerSrc := headerSource cfg.imports
   let inputCtx := Parser.mkInputContext headerSrc "<header>"
   let (hdr, messages) ← readImportHeader inputCtx
-  let (env, messages) ← Elab.processHeader hdr {} messages inputCtx
+  let (env, messages) ← Elab.processHeader hdr {} messages inputCtx (leakEnv := true)
   if messages.hasErrors then
     for m in messages.toList do IO.eprintln (← m.data.toString)
     throw (IO.userError "failed to import requested modules")

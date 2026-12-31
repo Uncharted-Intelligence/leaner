@@ -168,20 +168,26 @@ def mkTacticInfo (mctxBefore : MetavarContext) (goalsBefore : List MVarId) (stx 
   }
 
 def mkInitialTacticInfo (stx : Syntax) : TacticM (TacticM Info) := do
+  unless (← getInfoState).enabled do
+    pruneSolvedGoals
+    return pure default
   let mctxBefore  ← getMCtx
   let goalsBefore ← getUnsolvedGoals
   return mkTacticInfo mctxBefore goalsBefore stx
 
 @[inline] def withTacticInfoContext (stx : Syntax) (x : TacticM α) : TacticM α := do
-  let mkInfo ← mkInitialTacticInfo stx
-  -- Leaner: where the checker leaves out the info trees that `lean` has (`Turbo.infoTreesLeftOut`), the tactic drops the
-  -- goals that it solved when it ends, also by an exception, as `mkInfo` drops them where `lean` records its info: code
-  -- that reads the goals after it, as a tactic of the text's own may, finds those that `lean` leaves (B939). Elsewhere,
-  -- as in Leaner's `lean`, it keeps them where the trees are off, as stock's does (B951).
-  if !(← getInfoState).enabled && (← Turbo.infoTreesLeftOut) then
+  if (← getInfoState).enabled then
+    withInfoContext x (← mkInitialTacticInfo stx)
+  else if ← Turbo.infoTreesLeftOut then
+    -- Leaner: where the checker leaves out the info trees that `lean` has (`Turbo.infoTreesLeftOut`), the tactic drops the
+    -- goals that it solved when it ends, also by an exception, as `mkInfo` drops them where `lean` records its info: code
+    -- that reads the goals after it, as a tactic of the text's own may, finds those that `lean` leaves (B939). Elsewhere,
+    -- as in Leaner's `lean`, it keeps them where the trees are off, as stock's does (B951).
+    pruneSolvedGoals
     try x finally pruneSolvedGoals
   else
-    withInfoContext x mkInfo
+    pruneSolvedGoals
+    x
 
 /-!
 Important: we must define `evalTactic` before we define
@@ -226,17 +232,26 @@ partial def evalTactic (stx : Syntax) : TacticM Unit := do
         -- exactly one info tree, which is necessary for using `getInfoTreeWithContext`.
         Term.withoutTacticIncrementality true <| withTacticInfoContext stx do
           stx.getArgs.forM evalTactic
-      else withTraceNode `Elab.step (fun _ => return stx) (tag := stx.getKind.toString) do
-        if (← readThe Term.Context).checkDeprecated then
-          checkDeprecatedSyntax stx (← readThe Term.Context).macroStack
-        let evalFns := tacticElabAttribute.getEntries (← getEnv) stx.getKind
-        let macros  := macroAttribute.getEntries (← getEnv) stx.getKind
-        if evalFns.isEmpty && macros.isEmpty then
-          throwErrorAt stx "Tactic `{stx.getKind}` has not been implemented"
-        -- `s` is restored only for another macro or elaborator to take over, which `fallbackIf` accounts for.
-        let s ← Turbo.scopeSavedStates Tactic.saveState
-        Turbo.tacticScope (expandEval s macros evalFns #[])
-        Term.stopAfterLoggedError
+      else do
+        let runStep : TacticM Unit := do
+          if (← readThe Term.Context).checkDeprecated then
+            checkDeprecatedSyntax stx (← readThe Term.Context).macroStack
+          let evalFns := tacticElabAttribute.getEntries (← getEnv) stx.getKind
+          let macros  := macroAttribute.getEntries (← getEnv) stx.getKind
+          if evalFns.isEmpty && macros.isEmpty then
+            throwErrorAt stx "Tactic `{stx.getKind}` has not been implemented"
+          match macros, evalFns with
+          | [], [evalFn] =>
+            Turbo.tacticScope (evalSingle evalFn)
+          | _, _ =>
+            -- `s` is restored only for another macro or elaborator to take over, which `fallbackIf` accounts for.
+            let s ← Turbo.scopeSavedStates Tactic.saveState
+            Turbo.tacticScope (expandEval s macros evalFns #[])
+          Term.stopAfterLoggedError
+        if (← getOptions).hasTrace then
+          withTraceNode `Elab.step (fun _ => return stx) (tag := stx.getKind.toString) runStep
+        else
+          runStep
     | .missing => pure ()
     | _ => throwError m!"Unexpected tactic{indentD stx}"
 where
@@ -332,6 +347,32 @@ where
                   return
               evalTactic stx'
         catch ex => handleEx m.declName s failures ex (expandEval s ms evalFns)
+
+    evalSingle (evalFn : KeyedDeclsAttribute.AttributeEntry Tactic) : TacticM Unit := do
+      try
+        Term.withoutTacticIncrementality (!(← isIncrementalElab evalFn.declName)) do
+        withReader ({ · with elaborator := evalFn.declName }) do
+        withTacticInfoContext stx do
+          -- An error logged while it runs stops the command once the tactic has ended, if it is still logged (B915).
+          if ← mayDropMessages evalFn stx then Turbo.asAttempt (evalFn.value stx) else evalFn.value stx
+          if !evalFn.isBuiltin then
+            recordExtraModUseFromDecl (isMeta := true) evalFn.declName
+      catch ex =>
+        match ex with
+        | .error .. =>
+          if (← getOptions).hasTrace && !noFallbackAttr.hasTag (← getEnv) evalFn.declName then
+            trace[Elab.tactic.backtrack] ex.toMessageData
+          throw ex
+        | .internal id _ =>
+          if id == unsupportedSyntaxExceptionId then
+            throwErrorAt stx "Unexpected syntax{indentD stx}"
+          else if id == abortTacticExceptionId then
+            if (← getOptions).hasTrace && !noFallbackAttr.hasTag (← getEnv) evalFn.declName then
+              for msg in (← Core.getMessageLog).toList do
+                trace[Elab.tactic.backtrack] msg.data
+            throw ex
+          else
+            throw ex
 
     eval (s : SavedState) (evalFns : List _) (failures : Array EvalTacticFailure) : TacticM Unit := do
       match evalFns with
@@ -483,7 +524,10 @@ instance : Alternative TacticM where
 -/
 def saveTacticInfoForToken (stx : Syntax) : TacticM Unit := do
   unless stx.getPos?.isNone do
-    withTacticInfoContext stx (pure ())
+    if (← getInfoState).enabled then
+      withTacticInfoContext stx (pure ())
+    else
+      pruneSolvedGoals
 
 /-- Elaborate `x` with `stx` on the macro stack -/
 @[inline]

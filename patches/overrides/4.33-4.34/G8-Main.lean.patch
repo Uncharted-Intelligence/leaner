@@ -1,5 +1,4 @@
 diff --git a/src/lake/Lake/CLI/Main.lean b/src/lake/Lake/CLI/Main.lean
-index 7351b88..35fb389 100644
 --- a/src/lake/Lake/CLI/Main.lean
 +++ b/src/lake/Lake/CLI/Main.lean
 @@ -2,6 +2,7 @@
@@ -10,7 +9,7 @@ index 7351b88..35fb389 100644
  -/
  module
  
-@@ -12,6 +13,9 @@ public import Lake.CLI.Error
+@@ -12,6 +13,9 @@
  public import Lake.CLI.Shake
  import Lake.Version
  import Lake.Build.Run
@@ -20,10 +19,11 @@ index 7351b88..35fb389 100644
  import Lake.Build.Targets
  import Lake.Build.Target.Fetch
  import Lake.Load.Package
-@@ -39,7 +43,18 @@ namespace Lake
+@@ -38,8 +42,19 @@
+ namespace Lake
  
  /-! ## General options for top-level `lake` -/
- 
++
 +public structure ResidentBuildOptions where
 +  turbo : Bool := false
 +  fresh : Bool := false
@@ -32,14 +32,14 @@ index 7351b88..35fb389 100644
 +  workers? : Option Nat := none
 +  separateParents : Bool := false
 +  deriving Inhabited, BEq
-+
+ 
  public structure LakeOptions where
 +  resident : ResidentBuildOptions := {}
 +  command? : Option String := none
    args : List String := []
    rootDir : FilePath := "."
    configFile : FilePath := defaultConfigFile
-@@ -269,6 +284,21 @@ def parseLintersSpec (spec : String) : CliM PUnit := do
+@@ -269,6 +284,22 @@
      { opts with runBuiltinLint := true, builtinLint.linterOverrides :=
          opts.builtinLint.linterOverrides ++ entries }
  
@@ -54,14 +54,15 @@ index 7351b88..35fb389 100644
 +private def parseResidentGroup (group : String) (isPrefix : Bool) : Except String String := do
 +  let names := group.splitOn "," |>.map (·.trimAscii.toString)
 +  if names.any String.isEmpty then throw "expected a comma-separated list of module names"
-+  if isPrefix && (names.length != 1 || names == ["Init"]) then
-+    throw "--warm-prefix requires one non-Init module"
++  let names := if isPrefix then names.filter (· != "Init") else names
++  if isPrefix && names.isEmpty then
++    throw "--warm-prefix requires at least one non-Init module"
 +  return String.intercalate "," names
 +
  def lakeLongOption : (opt : String) → CliM PUnit
  | "--quiet"       => modifyThe LakeOptions ({· with verbosity := .quiet})
  | "--verbose"     => modifyThe LakeOptions ({· with verbosity := .verbose})
-@@ -279,6 +309,17 @@ def lakeLongOption : (opt : String) → CliM PUnit
+@@ -279,6 +310,17 @@
  | "--text"        => modifyThe LakeOptions ({· with outFormat := .text})
  | "--json"        => modifyThe LakeOptions ({· with outFormat := .json})
  | "--allow-empty" => modifyThe LakeOptions ({· with allowEmpty := true})
@@ -79,23 +80,24 @@ index 7351b88..35fb389 100644
  | "--no-build"    => modifyThe LakeOptions ({· with noBuild := true})
  | "--no-cache"    => modifyThe LakeOptions ({· with noCache := true})
  | "--try-cache"   => modifyThe LakeOptions ({· with noCache := false})
-@@ -896,6 +937,102 @@ protected def init : CliM PUnit := do
+@@ -895,7 +937,111 @@
+   let name := ← takeArgD "."
    let (tmp, lang) ← parseTemplateLangSpec <| ← takeArgD ""
    noArgsRem do init name tmp lang (← opts.computeEnv) opts.rootDir opts.offline
- 
++
 +/-- Wait for the private broker to bind its socket before scheduling any source jobs. -/
 +private def readResidentEndpoint (out : IO.FS.Handle) : IO String := do
 +  let ready ← IO.asTask out.getLine (prio := .dedicated)
-+  for _ in [:1000] do
++  for _ in [:5000] do
 +    if ← IO.hasFinished ready then
 +      let line ← IO.ofExcept ready.get
 +      let value := (line.dropEnd 1).toString
 +      unless line.endsWith "\n" && (FilePath.mk value).isAbsolute do
 +        throw <| IO.userError "resident build broker did not return an absolute socket path"
 +      return value
-+    IO.sleep 10
++    IO.sleep 2
 +  throw <| IO.userError "timed out waiting for the resident build broker"
-+
+ 
 +private inductive ResidentBrokerState where
 +  | idle
 +  | running (socket : String) (close : IO Unit)
@@ -154,19 +156,27 @@ index 7351b88..35fb389 100644
 +  for path in #[broker, client, worker] do
 +    unless ← path.pathExists do
 +      throw <| IO.userError s!"missing resident build helper: {path}; install the Leaner helpers or use --fresh"
-+  let (group, isPrefix) ← do
-+    if let some group := opts.group? then pure group
-+    else if let some value ← IO.getEnv "LEANKER_WARM_PREFIX" then pure (value, true)
-+    else if let some value ← IO.getEnv "LEANKER_WARM_IMPORT" then pure (value, false)
-+    else pure ("Mathlib", true)
-+  let group ← IO.ofExcept <| parseResidentGroup group isPrefix
++  let (group, isPrefix, brokerGroup) ← do
++    if let some (g, p) := opts.group? then
++      let g ← IO.ofExcept <| parseResidentGroup g p
++      pure (g, p, g)
++    else if let some value ← IO.getEnv "LEANKER_WARM_PREFIX" then
++      let g ← IO.ofExcept <| parseResidentGroup value true
++      pure (g, true, g)
++    else if let some value ← IO.getEnv "LEANKER_WARM_IMPORT" then
++      let g ← IO.ofExcept <| parseResidentGroup value false
++      pure (g, false, g)
++    else
++      -- Auto-prefix mode (`group == ""`): prefers `Mathlib` when present, otherwise automatically
++      -- shares any common leading import used by ≥2 compiled modules in the build.
++      pure ("", true, "Mathlib")
 +  let workers ← do
 +    if let some n := opts.workers? then pure n
 +    else
 +      let value := (← IO.getEnv "LEANKER_WORKERS").getD "2"
 +      let some n := value.toNat?.filter (· > 0) | throw <| IO.userError "LEANKER_WORKERS must be positive"
 +      pure n
-+  let mut args := #[broker.toString, "--lean", install.lean.toString, "--warm-import", group,
++  let mut args := #[broker.toString, "--lean", install.lean.toString, "--warm-import", brokerGroup,
 +    "--workers", toString workers]
 +  if isPrefix then args := args.push "--prefix"
 +  if opts.separateParents then args := args.push "--separate-parents"
@@ -182,7 +192,7 @@ index 7351b88..35fb389 100644
  protected def build : CliM PUnit := do
    processOptions lakeOption
    let opts ← getThe LakeOptions
-@@ -913,7 +1050,7 @@ protected def build : CliM PUnit := do
+@@ -913,7 +1059,7 @@
      unless spec.buildable do
        throw <| .invalidBuildTarget spec.info.key.toSimpleString
    let buildConfig := mkBuildConfig opts (out := .stdout) (showSuccess := true)
@@ -191,7 +201,7 @@ index 7351b88..35fb389 100644
  
  protected def checkBuild : CliM PUnit := do
    processOptions lakeOption
-@@ -1299,6 +1436,9 @@ def lake : CliM PUnit := do
+@@ -1299,6 +1445,9 @@
    | _ => -- normal CLI
      processLeadingOptions lakeOption -- between `lake` and command
      if let some cmd ← takeArg? then

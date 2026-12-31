@@ -313,8 +313,9 @@ private def onBuildOption (flag : String) (f : ResidentBuildOptions → Resident
 private def parseResidentGroup (group : String) (isPrefix : Bool) : Except String String := do
   let names := group.splitOn "," |>.map (·.trimAscii.toString)
   if names.any String.isEmpty then throw "expected a comma-separated list of module names"
-  if isPrefix && (names.length != 1 || names == ["Init"]) then
-    throw "--warm-prefix requires one non-Init module"
+  let names := if isPrefix then names.filter (· != "Init") else names
+  if isPrefix && names.isEmpty then
+    throw "--warm-prefix requires at least one non-Init module"
   return String.intercalate "," names
 
 def lakeLongOption : (opt : String) → CliM PUnit
@@ -1002,14 +1003,14 @@ protected def init : CliM PUnit := do
 /-- Wait for the private broker to bind its socket before scheduling any source jobs. -/
 private def readResidentEndpoint (out : IO.FS.Handle) : IO String := do
   let ready ← IO.asTask out.getLine (prio := .dedicated)
-  for _ in [:1000] do
+  for _ in [:5000] do
     if ← IO.hasFinished ready then
       let line ← IO.ofExcept ready.get
       let value := (line.dropEnd 1).toString
       unless line.endsWith "\n" && (FilePath.mk value).isAbsolute do
         throw <| IO.userError "resident build broker did not return an absolute socket path"
       return value
-    IO.sleep 10
+    IO.sleep 2
   throw <| IO.userError "timed out waiting for the resident build broker"
 
 private inductive ResidentBrokerState where
@@ -1070,19 +1071,27 @@ private def runResidentBuild (opts : ResidentBuildOptions) (install : LeanInstal
   for path in #[broker, client, worker] do
     unless ← path.pathExists do
       throw <| IO.userError s!"missing resident build helper: {path}; install the Leaner helpers or use --fresh"
-  let (group, isPrefix) ← do
-    if let some group := opts.group? then pure group
-    else if let some value ← IO.getEnv "LEANKER_WARM_PREFIX" then pure (value, true)
-    else if let some value ← IO.getEnv "LEANKER_WARM_IMPORT" then pure (value, false)
-    else pure ("Mathlib", true)
-  let group ← IO.ofExcept <| parseResidentGroup group isPrefix
+  let (group, isPrefix, brokerGroup) ← do
+    if let some (g, p) := opts.group? then
+      let g ← IO.ofExcept <| parseResidentGroup g p
+      pure (g, p, g)
+    else if let some value ← IO.getEnv "LEANKER_WARM_PREFIX" then
+      let g ← IO.ofExcept <| parseResidentGroup value true
+      pure (g, true, g)
+    else if let some value ← IO.getEnv "LEANKER_WARM_IMPORT" then
+      let g ← IO.ofExcept <| parseResidentGroup value false
+      pure (g, false, g)
+    else
+      -- Auto-prefix mode (`group == ""`): prefers `Mathlib` when present, otherwise automatically
+      -- shares any common leading import used by ≥2 compiled modules in the build.
+      pure ("", true, "Mathlib")
   let workers ← do
     if let some n := opts.workers? then pure n
     else
       let value := (← IO.getEnv "LEANKER_WORKERS").getD "2"
       let some n := value.toNat?.filter (· > 0) | throw <| IO.userError "LEANKER_WORKERS must be positive"
       pure n
-  let mut args := #[broker.toString, "--lean", install.lean.toString, "--warm-import", group,
+  let mut args := #[broker.toString, "--lean", install.lean.toString, "--warm-import", brokerGroup,
     "--workers", toString workers]
   if isPrefix then args := args.push "--prefix"
   if opts.separateParents then args := args.push "--separate-parents"

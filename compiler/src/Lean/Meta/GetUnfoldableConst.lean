@@ -105,7 +105,7 @@ and which of the two predicates decides. Zero if the answer is not to be remembe
 where the caller supplies the predicate. -/
 @[inline] private def unfoldableSetting : MetaM UInt64 := do
   -- The memo's natives are read only in checked runs: the bootstrap compiler interprets this function.
-  unless (← getOptions).natNeZero Options.sharedScopeName do return 0
+  unless hasTurboRuntime && (← getOptions).natNeZero Options.sharedScopeName do return 0
   let ctx ← read
   if ctx.hasCustomCanUnfoldPredicate then return 0
   return (1 : UInt64) + ctx.unfoldableSettingBits
@@ -140,21 +140,43 @@ A constant that is not there takes the longest search, through the asynchronous 
     MetaM (Option ConstantInfo) := do
   let env ← getEnv
   -- The memo's natives are read only in checked runs: the bootstrap compiler interprets this function.
-  unless (← getOptions).natNeZero Options.sharedScopeName do return find env
+  unless hasTurboRuntime && (← getOptions).natNeZero Options.sharedScopeName do return find env
   if let some answer ← unfoldableFind declName env lookup then return answer
   let start ← IO.getNumHeartbeats
   let answer := find env
   rememberUnfoldable declName env lookup answer start (resultReplaced := false)
   return answer
 
-/--
-As with `getUnfoldableConst?` but return `none` instead of failing if the constant is not found.
--/
-def getUnfoldableConstNoEx? (constName : Name) : MetaM (Option ConstantInfo) := do
+private def getUnfoldableConstNoExCore? (constName : Name) : MetaM (Option ConstantInfo) := do
   match (← getEnv).find? constName with
   | some (.thmInfo _)          => return none
   | some (info@(.defnInfo _)) => if (← canUnfold info) then return info else return none
   | some (.axiomInfo _)       => recordUnfoldAxiom constName; return none
   | _                         => return none
+
+/-- Setting for `getUnfoldableConstNoEx?`: offset by 16 (disjoint from `getUnfoldableConst?`
+settings 1..12 and `smartUnfoldingLookup` 32) so missing-constant `none` entries never mask
+`getUnfoldableConst?` unknown-constant errors. Returns 0 outside checked runs, when diagnostics
+are enabled (so `recordUnfoldAxiom` is not skipped), or when a custom predicate is installed. -/
+@[inline] private def unfoldableSettingNoEx : MetaM UInt64 := do
+  -- The memo's natives are read only in checked runs: the bootstrap compiler interprets this function.
+  unless hasTurboRuntime && (← getOptions).natNeZero Options.sharedScopeName do return 0
+  if (← readThe Core.Context).diag then return 0
+  let ctx ← read
+  if ctx.hasCustomCanUnfoldPredicate then return 0
+  return (17 : UInt64) + ctx.unfoldableSettingBits
+
+/--
+As with `getUnfoldableConst?` but return `none` instead of failing if the constant is not found.
+-/
+def getUnfoldableConstNoEx? (constName : Name) : MetaM (Option ConstantInfo) := do
+  let setting ← unfoldableSettingNoEx
+  if setting == 0 then return ← getUnfoldableConstNoExCore? constName
+  let env ← getEnv
+  if let some answer ← unfoldableFind constName env setting then return answer
+  let start ← IO.getNumHeartbeats
+  let answer ← getUnfoldableConstNoExCore? constName
+  rememberUnfoldable constName env setting answer start (resultReplaced := true)
+  return answer
 
 end Meta

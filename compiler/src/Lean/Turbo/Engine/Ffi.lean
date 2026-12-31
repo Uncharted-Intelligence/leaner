@@ -192,6 +192,21 @@ for the previous one may arrive late. -/
 /-- Send a worker the cancellation signal. -/
 @[extern "lean_turbo_signal_cancel"] opaque signalCancel : UInt32 → IO Unit
 
+/-- Start the single-threaded tactic server's pure-C watchdog thread (`graceMs` ms after soft
+deadline, extending up to `kernelGraceMs` while a kernel call is running/unwinding, answering
+on stdout before stderr, removing `ownDir` if non-empty, and exiting with status 124). Touches
+no Lean objects and sets `g_turbo_armed = 1`. -/
+@[extern "lean_turbo_tactic_watchdog_start"]
+opaque tacticWatchdogStart (graceMs : UInt64) (kernelGraceMs : UInt64) (ownDir : @& String) : IO Unit
+
+/-- Arm the single-threaded tactic C watchdog for `softMs` ms (`0` disarms) for request `reqId`. -/
+@[extern "lean_turbo_tactic_watchdog_arm"]
+opaque tacticWatchdogArm (softMs : UInt64) (reqId : @& String) : IO Unit
+
+/-- Disarm the single-threaded tactic C watchdog and clear the deadline. -/
+@[extern "lean_turbo_tactic_watchdog_disarm"]
+opaque tacticWatchdogDisarm : IO Unit
+
 /-- On this thread, keep what the kernel built for a check that an interruption stops, its type checker's caches,
 until `freeDeferredKernelStates` (`true`); or free it where the kernel stops, as Lean does (`false`, which keeps what
 was kept until then). Freeing them takes about two thirds as long as the check took to fill them: done where the

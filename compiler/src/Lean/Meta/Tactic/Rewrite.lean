@@ -46,37 +46,51 @@ def _root_.Lean.MVarId.rewrite (mvarId : MVarId) (e : Expr) (heq : Expr)
           let e ← instantiateMVars e
           let eAbst ← withConfig (fun oldConfig => { config, oldConfig with }) <| kabstract e lhs config.occs
           unless eAbst.hasLooseBVars do
-            let (tgt, pat) ← addPPExplicitToExposeDiff e lhs
-            throwTacticEx `rewrite mvarId m!"Did not find an occurrence of the pattern{indentExpr pat}\nin the target expression{indentExpr tgt}"
+            throwTacticEx `rewrite mvarId <| MessageData.ofLazyM (es := #[e, lhs]) do
+              let (tgt, pat) ← addPPExplicitToExposeDiff e lhs
+              return m!"Did not find an occurrence of the pattern{indentExpr pat}\nin the target expression{indentExpr tgt}"
           -- construct rewrite proof
           let eNew := eAbst.instantiate1 rhs
           let eNew ← instantiateMVars eNew
           let eNew ← if rhs.hasBinderNameHint then eNew.resolveBinderNameHint else pure eNew
           let eType ← inferType e
           let motive := Lean.mkLambda `_a BinderInfo.default α eAbst
-          try
-            check motive
-          catch ex =>
-            throwTacticEx `rewrite mvarId m!"\
-              motive is not type correct:{indentD motive}\nError: {ex.toMessageData}\
-              \n\n\
-              Explanation: The rewrite tactic rewrites an expression 'e' using an equality 'a = b' by the following process. \
-              First, it looks for all 'a' in 'e'. Second, it tries to abstract these occurrences of 'a' to create a function 'm := fun _a => ...', called the *motive*, \
-              with the property that 'm a' is definitionally equal to 'e'. \
-              Third, we observe that '{.ofConstName ``congrArg}' implies that 'm a = m b', which can be used with lemmas such as '{.ofConstName ``Eq.mpr}' to change the goal. \
-              However, if 'e' depends on specific properties of 'a', then the motive 'm' might not typecheck.\
-              \n\n\
-              Possible solutions: use rewrite's 'occs' configuration option to limit which occurrences are rewritten, \
-              or use 'simp' or 'conv' mode, which have strategies for certain kinds of dependencies \
-              (these tactics can handle proofs and '{.ofConstName ``Decidable}' instances whose types depend on the rewritten term, \
-              and 'simp' can apply user-defined '@[congr]' theorems as well)."
-          unless (← withLocalDeclD `_a α fun a => do isDefEq (← inferType (eAbst.instantiate1 a)) eType) do
-            -- NB: using motive.arrow? would disallow motives where the dependency
-            -- can be reduced away
+          let (checkRes, isDep) ← withLocalDeclD `_a α fun a => do
+            let body := eAbst.instantiate1 a
+            let checkRes : Except Exception Level ← try
+              let u1 ← withTransparency .all (getLevel α)
+              check α
+              check body
+              pure (.ok u1)
+            catch ex =>
+              pure (.error ex)
+            match checkRes with
+            | .error ex => return (Except.error ex, false)
+            | .ok u1 =>
+              -- NB: using motive.arrow? would disallow motives where the dependency
+              -- can be reduced away
+              let isDep := !(← isDefEq (← inferType body) eType)
+              return (Except.ok u1, isDep)
+          let u1 ← match checkRes with
+            | .ok u1 => pure u1
+            | .error ex =>
+              throwTacticEx `rewrite mvarId m!"\
+                motive is not type correct:{indentD motive}\nError: {ex.toMessageData}\
+                \n\n\
+                Explanation: The rewrite tactic rewrites an expression 'e' using an equality 'a = b' by the following process. \
+                First, it looks for all 'a' in 'e'. Second, it tries to abstract these occurrences of 'a' to create a function 'm := fun _a => ...', called the *motive*, \
+                with the property that 'm a' is definitionally equal to 'e'. \
+                Third, we observe that '{.ofConstName ``congrArg}' implies that 'm a = m b', which can be used with lemmas such as '{.ofConstName ``Eq.mpr}' to change the goal. \
+                However, if 'e' depends on specific properties of 'a', then the motive 'm' might not typecheck.\
+                \n\n\
+                Possible solutions: use rewrite's 'occs' configuration option to limit which occurrences are rewritten, \
+                or use 'simp' or 'conv' mode, which have strategies for certain kinds of dependencies \
+                (these tactics can handle proofs and '{.ofConstName ``Decidable}' instances whose types depend on the rewritten term, \
+                and 'simp' can apply user-defined '@[congr]' theorems as well)."
+          if isDep then
             throwTacticEx `rewrite mvarId <| m!"Motive is dependent:{indentD motive}"
               ++ MessageData.note m!"The rewrite tactic cannot substitute terms on which the type of the target expression depends. \
                   The type of the expression{indentExpr e}\ndepends on the value{indentExpr lhs}"
-          let u1 ← getLevel α
           let u2 ← getLevel eType
           let eqPrf := mkApp6 (.const ``congrArg [u1, u2]) α eType lhs rhs motive heq
           postprocessAppMVars `rewrite mvarId newMVars binderInfos

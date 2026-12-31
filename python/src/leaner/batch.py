@@ -31,12 +31,13 @@ In `pool` mode results arrive as workers finish, which is not request order.
 from __future__ import annotations
 
 import json
+import os
+import selectors
 import signal
 import subprocess
 import threading
 import time
 import weakref
-from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from decimal import Decimal
@@ -45,11 +46,46 @@ from typing import Any
 
 from .binary import LeanerEnv
 from .errors import LeanerError, LeanerProtocolError, LeanerTimeout, LeanerUsageError
-from .options import BatchOptions, json_line, make_scratch, remove_scratch
+from .options import BatchOptions, make_scratch, remove_scratch
 from .results import CheckResult, TermResult
 
+_WRITE_CHUNK_BYTES = 16_384
 # The engine exits with 128 + SIGXCPU itself at its CPU time limit (`runtime/turbo.c`), with no signal (B934).
 _SIGXCPU = getattr(signal, "SIGXCPU", 24)
+
+
+def _dump_line_bytes(row: Mapping[str, Any]) -> bytes:
+    return (
+        json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        + b"\n"
+    )
+
+
+def _json_line_bytes(row: Mapping[str, Any], what: str) -> bytes:
+    """`row` as a compact UTF-8 JSONL line, or `LeanerUsageError` (B584, B660)."""
+    try:
+        return (
+            json.dumps(
+                row if type(row) is dict else dict(row),
+                ensure_ascii=False,
+                allow_nan=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            + b"\n"
+        )
+    except (TypeError, ValueError) as exc:  # UnicodeEncodeError is a ValueError
+        raise LeanerUsageError(f"{what} cannot be sent as JSON: {exc}") from exc
+
+
+def _find_duplicate_ids(ids: list[str]) -> list[str]:
+    seen: set[str] = set()
+    dupes: set[str] = set()
+    for rid in ids:
+        if rid in seen:
+            dupes.add(rid)
+        else:
+            seen.add(rid)
+    return sorted(dupes)
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,13 +179,14 @@ def _coerce(req: RequestLike, index: int) -> CheckRequest:
 
 
 class _Batch:
-    """A batch being read: the ids still without a verdict, and the verdicts a later batch read off for it while it
-    was not being read (B664)."""
+    """A batch being read: the ids still without a verdict, the ids already written to the engine (`sent`),
+    and the verdicts a later batch read off for it while it was not being read (B664)."""
 
-    __slots__ = ("pending", "early", "taken", "lost")
+    __slots__ = ("pending", "sent", "early", "taken", "lost")
 
     def __init__(self, ids: Iterable[str]) -> None:
         self.pending = set(ids)
+        self.sent: set[str] = set()
         self.early: list[dict[str, Any]] = []
         #: Whether a later batch has read off this one's verdicts from the pipe, which is then that batch's.
         self.taken = False
@@ -158,7 +195,20 @@ class _Batch:
         self.lost: str | None = None
 
 
-def _abandon_resident(process: subprocess.Popen[str], scratch: str | None) -> None:
+class _ProcIO:
+    """Per-process stdout read buffer and lock, so closing or replacing the engine never races or
+    closes a pipe underneath a batch iterator still reading verdicts from the old process."""
+
+    __slots__ = ("proc", "rx_buf", "read_lock", "closed")
+
+    def __init__(self, proc: subprocess.Popen[bytes]) -> None:
+        self.proc = proc
+        self.rx_buf = bytearray()
+        self.read_lock = threading.Lock()
+        self.closed = False
+
+
+def _abandon_resident(process: subprocess.Popen[Any], scratch: str | None) -> None:
     """A resident engine and the directory made for it, when its checker is lost without `close`, or the
     interpreter exits with it open: ended and removed, as `close` does, waiting less (B661)."""
     try:
@@ -209,7 +259,7 @@ class BatchChecker:
         self.last_stderr: str = ""
 
     # ---------------------------------------------------------------- core --
-    def _run(self, payload: str, extra_args: Sequence[str] = (),
+    def _run(self, payload: bytes, extra_args: Sequence[str] = (),
              options: BatchOptions | None = None) -> list[dict[str, Any]]:
         options = self.options if options is None else options
         args = [*options.to_args(), *extra_args]
@@ -226,14 +276,12 @@ class BatchChecker:
         if scratch is not None:
             command = (*command, "--scratch", scratch)
         try:
+            # Binary pipes: the engine speaks UTF-8 whatever the locale (B663).
             proc = subprocess.run(
                 command,
                 input=payload,
                 stdout=subprocess.PIPE,
                 stderr=stderr_target,
-                # The engine speaks UTF-8, whatever the locale (B663).
-                text=True,
-                encoding="utf-8",
                 cwd=self.env.cwd,
                 env=self.env.environ(),
             )
@@ -241,7 +289,9 @@ class BatchChecker:
             if handle is not None:
                 handle.close()
             remove_scratch(scratch)
-        self.last_stderr = proc.stderr or ""
+        self.last_stderr = (
+            proc.stderr.decode("utf-8", errors="replace") if proc.stderr else ""
+        )
         if proc.returncode == 2:
             # Exit 2 is the binary's "I do not understand this argument".
             detail = self.last_stderr.strip().splitlines()
@@ -250,15 +300,16 @@ class BatchChecker:
         rows: list[dict[str, Any]] = []
         # Lines end at "\n" only: Lean writes U+2028, U+2029 and U+0085 raw inside its JSON strings, where
         # `str.splitlines` would break them too (B656).
-        for line in (proc.stdout or "").split("\n"):
-            line = line.strip()
-            if not line:
+        for raw_line in (proc.stdout or b"").split(b"\n"):
+            raw_line = raw_line.strip()
+            if not raw_line:
                 continue
             try:
-                obj = json.loads(line)
-            except json.JSONDecodeError as exc:
+                obj = json.loads(raw_line)
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                preview = raw_line[:200].decode("utf-8", errors="replace")
                 # The stream is broken, as for the resident checker (B911).
-                raise LeanerProtocolError(f"Leaner emitted a non-JSON line: {line[:200]}") from exc
+                raise LeanerProtocolError(f"Leaner emitted a non-JSON line: {preview}") from exc
             if isinstance(obj, dict):
                 rows.append(obj)
         code = proc.returncode
@@ -295,12 +346,12 @@ class BatchChecker:
         """
         ids = [r.id for r in reqs]
         if len(set(ids)) != len(ids):
-            dupes = sorted({i for i in ids if ids.count(i) > 1})
+            dupes = _find_duplicate_ids(ids)
             raise LeanerUsageError(
                 f"request ids must be unique to match verdicts to requests; repeated: "
                 f"{', '.join(dupes[:5])}"
             )
-        payload = "".join(json_line(r.to_json(), f"request {r.id!r}") for r in reqs)
+        payload = b"".join(_json_line_bytes(r.to_json(), f"request {r.id!r}") for r in reqs)
         rows = self._run(payload)
         by_id = {str(row.get("id")): row for row in rows}
         missing = [i for i in ids if i not in by_id]
@@ -375,12 +426,16 @@ class BatchChecker:
             return []
         asked = set(ids)
         if len(asked) != len(ids):
-            dupes = sorted(i for i, n in Counter(ids).items() if n > 1)
+            dupes = _find_duplicate_ids(ids)
             raise LeanerUsageError(
                 f"term ids must be unique to match verdicts to terms; repeated: {', '.join(dupes[:5])}"
             )
+        try:
+            payload = "".join(t + "\n" for t in texts).encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise LeanerUsageError(f"terms cannot be sent as UTF-8: {exc}") from exc
         # In kernel mode, without changing the checker's options, which a call made meanwhile reads (B657).
-        rows = self._run("".join(t + "\n" for t in texts), options=replace(self.options, mode="kernel"))
+        rows = self._run(payload, options=replace(self.options, mode="kernel"))
         by_id = {str(row.get("id")): row for row in rows}
         missing = [i for i in ids if i not in by_id]
         if missing:
@@ -446,17 +501,18 @@ class ResidentChecker:
                    "the other modes answer in request order from a batch read up front")
             )
         self.stderr_path = Path(stderr_path) if stderr_path is not None else None
-        self._proc: subprocess.Popen[str] | None = None
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._proc_io: _ProcIO | None = None
         #: The process's `--scratch` directory, unless the caller gave one; removed in `close` (B586).
         self._scratch: str | None = None
         self._stderr_handle: Any = None
         #: Ends the engine and removes its directory if this object is lost without `close` (B661).
         self._finalizer: weakref.finalize | None = None
         #: Serializes writes to the engine: `cancel` may be called from another thread while a
-        #: `check_unordered` is being consumed.
+        #: `check_unordered` is being consumed, and large batches stream from a writer thread.
         self._write_lock = threading.Lock()
-        #: Ids of the last batch sent whose verdicts have not been read. A batch that is not read to its
-        #: end leaves them here, and their verdicts in the pipe.
+        #: Guards `_batch.sent` / `_batch.pending` across the main reader thread and a pipelined writer thread.
+        self._batch_lock = threading.Lock()
         #: The batch last sent, until it has every verdict; the next batch, or `close`, takes over from it.
         self._batch: _Batch | None = None
         #: Ids of the batch asked for and not written yet (a batch is written once the one before it, if left
@@ -467,6 +523,8 @@ class ResidentChecker:
         #: Set once the engine answered a request that no worker checked (`checked: false`): it has no worker left
         #: and answers every request so until it ends, so the next batch starts another engine (B898).
         self._exhausted = False
+        self._writer_thread: threading.Thread | None = None
+        self._writer_stop: threading.Event | None = None
         #: Batches checked and verdicts returned by this object, for monitoring.
         self.batches = 0
         self.verdicts = 0
@@ -494,14 +552,12 @@ class ResidentChecker:
             self._scratch = make_scratch()
             command = (*command, "--scratch", self._scratch)
         try:
-            self._proc = subprocess.Popen(
+            # Binary pipes: UTF-8 whatever the locale (B663) and raw fd reads for pipelined draining.
+            proc = subprocess.Popen(
                 command,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=stderr_target,
-                text=True,
-                encoding="utf-8",  # whatever the locale (B663)
-                bufsize=1,
                 cwd=self.env.cwd,
                 env=self.env.environ(),
             )
@@ -509,14 +565,67 @@ class ResidentChecker:
             remove_scratch(self._scratch)
             self._scratch = None
             raise
-        self._finalizer = weakref.finalize(self, _abandon_resident, self._proc, self._scratch)
+        self._proc = proc
+        self._proc_io = _ProcIO(proc)
+        self._finalizer = weakref.finalize(self, _abandon_resident, proc, self._scratch)
+
+    def _drain_closed_stdout_locked(self, pio: _ProcIO, batch: _Batch) -> None:
+        """Read any already-emitted verdicts left in `pio` after its engine exited (B664, B666)."""
+        stdout = pio.proc.stdout
+        if pio.closed or stdout is None:
+            return
+        buf = pio.rx_buf
+        if os.name == "posix":
+            fd = stdout.fileno()
+            while True:
+                try:
+                    chunk = os.read(fd, 65_536)
+                except InterruptedError:
+                    continue
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                buf.extend(chunk)
+        else:
+            try:
+                rest = stdout.read()
+                if rest:
+                    buf.extend(rest)
+            except OSError:
+                pass
+        if not buf:
+            return
+        data = bytes(buf)
+        buf.clear()
+        for raw_line in data.split(b"\n"):
+            raw_line = raw_line.strip()
+            if not raw_line:
+                continue
+            try:
+                obj = json.loads(raw_line)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                continue
+            if not isinstance(obj, dict):
+                continue
+            rid = str(obj.get("id"))
+            with self._batch_lock:
+                if rid in batch.pending:
+                    batch.pending.discard(rid)
+                    batch.sent.discard(rid)
+                    batch.early.append(obj)
 
     def close(self) -> None:
         """Close the engine's stdin, which ends it, and wait for it. The checks of a batch still being read are
         cancelled first: the engine finished them before it ended, and a `close` from another thread during a
         long check waited 30 s, then killed the engine, and the check blamed it (B666). Their verdicts, cancelled,
         still reach the batch."""
+        stop, self._writer_stop = self._writer_stop, None
+        writer, self._writer_thread = self._writer_thread, None
+        if stop is not None:
+            stop.set()
         proc, self._proc = self._proc, None
+        pio, self._proc_io = self._proc_io, None
         self._exhausted = False
         if self._finalizer is not None:
             self._finalizer.detach()
@@ -524,23 +633,68 @@ class ResidentChecker:
         batch, self._batch = self._batch, None
         if batch is not None:
             batch.lost = "the checker was closed"
-            # A copy: another thread may be reading the batch (copying a set holds the interpreter lock).
-            stopping = sorted(batch.pending.copy())
-            if stopping and proc is not None and proc.poll() is None and proc.stdin is not None:
-                try:
-                    with self._write_lock:
-                        proc.stdin.write("".join(json.dumps({"op": "cancel", "id": rid}) + "\n" for rid in stopping))
-                        proc.stdin.flush()
-                except (OSError, ValueError):
-                    pass
         if proc is not None:
-            try:
-                if proc.stdin:
-                    proc.stdin.close()
-                proc.wait(timeout=30)
-            except Exception:
+            if writer is not None and writer.is_alive():
+                # An abandoned huge batch can leave the writer blocked on a full
+                # stdin pipe; terminating the engine unblocks both ends at once.
                 proc.kill()
-                proc.wait(timeout=30)
+                writer.join(timeout=5)
+                try:
+                    proc.wait(timeout=30)
+                except Exception:
+                    pass
+                if pio is not None:
+                    with pio.read_lock:
+                        if batch is not None:
+                            batch.taken = True
+                        pio.closed = True
+                        for stream in (proc.stdin, proc.stdout):
+                            try:
+                                if stream is not None:
+                                    stream.close()
+                            except (OSError, ValueError):
+                                pass
+            else:
+                if batch is not None and proc.poll() is None and proc.stdin is not None:
+                    with self._batch_lock:
+                        stopping = sorted(batch.sent.copy())
+                    if stopping:
+                        try:
+                            with self._write_lock:
+                                proc.stdin.write(
+                                    b"".join(_dump_line_bytes({"op": "cancel", "id": rid}) for rid in stopping)
+                                )
+                                proc.stdin.flush()
+                        except (OSError, ValueError):
+                            pass
+                try:
+                    if proc.stdin:
+                        proc.stdin.close()
+                    proc.wait(timeout=30)
+                except Exception:
+                    proc.kill()
+                    proc.wait(timeout=30)
+                if pio is not None:
+                    with pio.read_lock:
+                        if batch is not None and batch.pending:
+                            self._drain_closed_stdout_locked(pio, batch)
+                            batch.taken = True
+                        pio.closed = True
+                        for stream in (proc.stdin, proc.stdout):
+                            try:
+                                if stream is not None:
+                                    stream.close()
+                            except (OSError, ValueError):
+                                pass
+                else:
+                    for stream in (proc.stdin, proc.stdout):
+                        try:
+                            if stream is not None:
+                                stream.close()
+                        except (OSError, ValueError):
+                            pass
+        elif writer is not None and writer.is_alive():
+            writer.join(timeout=5)
         remove_scratch(self._scratch)
         self._scratch = None
         if self._stderr_handle is not None:
@@ -559,12 +713,74 @@ class ResidentChecker:
         """Send a batch and yield its raw verdicts as they arrive."""
         return self._exchange_rows([r.to_json() for r in reqs])
 
-    def _write(self, payload: str) -> None:
+    def _write_bytes(self, payload: bytes) -> None:
         proc = self._proc
         assert proc is not None and proc.stdin is not None
         with self._write_lock:
             proc.stdin.write(payload)
             proc.stdin.flush()
+
+    def _readline_bytes(self, pio: _ProcIO) -> bytes:
+        with pio.read_lock:
+            stdout = pio.proc.stdout
+            if pio.closed or stdout is None:
+                return b""
+            if os.name != "posix":
+                return stdout.readline()
+            buf = pio.rx_buf
+            fd = stdout.fileno()
+            while True:
+                nl = buf.find(b"\n")
+                if nl != -1:
+                    line = bytes(buf[: nl + 1])
+                    del buf[: nl + 1]
+                    return line
+                try:
+                    chunk = os.read(fd, 65_536)
+                except InterruptedError:
+                    continue
+                if not chunk:
+                    if buf:
+                        line = bytes(buf)
+                        buf.clear()
+                        return line
+                    return b""
+                buf.extend(chunk)
+
+    def _try_readline_nonblock(
+        self, pio: _ProcIO, sel: selectors.BaseSelector, timeout: float
+    ) -> tuple[bool, bytes]:
+        """Return `(got_event, line)` using raw fd reads so `selectors` never races user-space buffering."""
+        with pio.read_lock:
+            stdout = pio.proc.stdout
+            if pio.closed or stdout is None:
+                return True, b""
+            buf = pio.rx_buf
+            nl = buf.find(b"\n")
+            if nl != -1:
+                line = bytes(buf[: nl + 1])
+                del buf[: nl + 1]
+                return True, line
+            if not sel.select(timeout=timeout):
+                return False, b""
+            fd = stdout.fileno()
+            try:
+                chunk = os.read(fd, 65_536)
+            except InterruptedError:
+                return False, b""
+            if not chunk:
+                if buf:
+                    line = bytes(buf)
+                    buf.clear()
+                    return True, line
+                return True, b""
+            buf.extend(chunk)
+            nl = buf.find(b"\n")
+            if nl != -1:
+                line = bytes(buf[: nl + 1])
+                del buf[: nl + 1]
+                return True, line
+            return False, b""
 
     def _drain(self) -> None:
         """Cancel and read off what the previous batch left unread. Verdicts are matched to requests by
@@ -572,31 +788,103 @@ class ResidentChecker:
         the same id, and the ids a batch gets by default are the same in every batch. They are kept for
         that batch, whose iterator gives them if it is read again: it ended quietly instead, as if done
         (B664)."""
+        stop, self._writer_stop = self._writer_stop, None
+        writer, self._writer_thread = self._writer_thread, None
+        if stop is not None:
+            stop.set()
         batch, self._batch = self._batch, None
-        if batch is None or not batch.pending:
+        if batch is None:
+            if writer is not None and writer.is_alive():
+                writer.join(timeout=5)
+            return
+        if not batch.pending and (writer is None or not writer.is_alive()):
             return
         batch.taken = True
         batch.lost = "a later batch found Leaner exited"
+        pio = self._proc_io
         proc = self._proc
-        if proc is None or proc.stdout is None:
+        if pio is None or proc is None or proc.stdout is None:
+            if writer is not None and writer.is_alive():
+                writer.join(timeout=5)
             return
+
+        def record_line(raw_line: bytes) -> None:
+            try:
+                obj = json.loads(raw_line)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                return
+            if not isinstance(obj, dict):
+                return
+            if obj.get("checked") is False:
+                self._exhausted = True
+            rid = str(obj.get("id"))
+            with self._batch_lock:
+                if rid in batch.pending:
+                    batch.pending.discard(rid)
+                    batch.sent.discard(rid)
+                    batch.early.append(obj)
+
+        # If a previous pipelined writer is still pushing an in-flight chunk,
+        # drain stdout concurrently so the engine cannot block on a full stdout
+        # pipe while the writer blocks on stdin.
+        if writer is not None and writer.is_alive():
+            if os.name == "posix":
+                sel = selectors.DefaultSelector()
+                try:
+                    sel.register(proc.stdout.fileno(), selectors.EVENT_READ)
+                    while writer.is_alive():
+                        got, line = self._try_readline_nonblock(pio, sel, 0.01)
+                        if not got:
+                            continue
+                        if not line:
+                            writer.join(timeout=5)
+                            return self.close()
+                        record_line(line)
+                finally:
+                    sel.close()
+            writer.join(timeout=5)
+
+        with self._batch_lock:
+            if batch.pending - batch.sent:
+                batch.lost = "a later batch took over before the rest of this batch was sent"
+            stale_sorted = sorted(batch.sent)
+        if not stale_sorted:
+            return
+        # Send cancels in bounded chunks while draining available stdout in
+        # between so even thousands of abandoned ids cannot fill the pipes.
+        sel: selectors.BaseSelector | None = None
+        if os.name == "posix" and len(stale_sorted) > 256:
+            sel = selectors.DefaultSelector()
+            sel.register(proc.stdout.fileno(), selectors.EVENT_READ)
         try:
-            self._write("".join(json.dumps({"op": "cancel", "id": rid}) + "\n" for rid in sorted(batch.pending)))
-        except (BrokenPipeError, OSError):
-            return self.close()
-        while batch.pending:
-            line = proc.stdout.readline()
+            for start in range(0, len(stale_sorted), 256):
+                batch_ids = [rid for rid in stale_sorted[start : start + 256] if rid in batch.sent]
+                if batch_ids:
+                    try:
+                        self._write_bytes(
+                            b"".join(
+                                _dump_line_bytes({"op": "cancel", "id": rid})
+                                for rid in batch_ids
+                            )
+                        )
+                    except (BrokenPipeError, OSError):
+                        return self.close()
+                if sel is not None:
+                    while batch.sent:
+                        got, line = self._try_readline_nonblock(pio, sel, 0.0)
+                        if not got:
+                            break
+                        if not line:
+                            return self.close()
+                        record_line(line)
+        finally:
+            if sel is not None:
+                sel.close()
+        while batch.sent:
+            line = self._readline_bytes(pio)
             if not line:
                 return self.close()
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(obj, dict) and obj.get("checked") is False:
-                self._exhausted = True
-            if isinstance(obj, dict) and str(obj.get("id")) in batch.pending:
-                batch.pending.discard(str(obj.get("id")))
-                batch.early.append(obj)
+            record_line(line)
 
     def _exchange_rows(self, rows: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
         """Send request rows (checks, races) and yield the verdicts, one per row id. The ids are announced
@@ -605,97 +893,189 @@ class ResidentChecker:
             return iter(())
         ids = [str(r["id"]) for r in rows]
         if len(set(ids)) != len(ids):
-            dupes = sorted({i for i in ids if ids.count(i) > 1})
+            dupes = _find_duplicate_ids(ids)
             raise LeanerUsageError(
                 f"request ids must be unique to match verdicts to requests; repeated: "
                 f"{', '.join(dupes[:5])}"
             )
-        # Before anything is announced or sent: a row the engine cannot read is refused here (B584).
-        lines = [json_line(r, f"request {i!r}") for r, i in zip(rows, ids)]
+        # Before anything is announced or sent: a row the engine cannot read is refused here (B584, B660).
+        lines = [_json_line_bytes(r, f"request {i!r}") for r, i in zip(rows, ids)]
         with self._write_lock:
             self._announced, self._cancel_after_write = set(ids), set()
         return self._send_and_read(lines, ids)
 
-    def _send_and_read(self, lines: list[str], ids: list[str]) -> Iterator[dict[str, Any]]:
+    def _send_and_read(self, lines: list[bytes], ids: list[str]) -> Iterator[dict[str, Any]]:
         self._drain()
         if self._exhausted:
             # No worker is left in it: it would answer this batch `checked: false` too.
             self.close()
         self.start()
         proc = self._proc
-        assert proc is not None and proc.stdin is not None and proc.stdout is not None
-        payload = "".join(lines)
-        try:
-            with self._write_lock:
-                # Cancels asked for before the engine knew these ids go right after them.
-                payload += "".join(json.dumps({"op": "cancel", "id": rid}) + "\n"
-                                   for rid in ids if rid in self._cancel_after_write)
-                self._announced, self._cancel_after_write = set(), set()
-                proc.stdin.write(payload)
-                proc.stdin.flush()
-        except (BrokenPipeError, OSError) as exc:
-            self.close()
-            # A broken stream is a `LeanerProtocolError`, as the README and the class say: a client that catches it
-            # to send the batch again caught none of these, which were plain `LeanerError`s (B911).
-            raise LeanerProtocolError(
-                "Leaner exited before the batch could be sent; it is restarted on the next call"
-            ) from exc
+        pio = self._proc_io
+        assert proc is not None and pio is not None and proc.stdin is not None and proc.stdout is not None
+
+        # Fast path: if the whole batch fits below the OS pipe buffer, write
+        # synchronously with zero thread overhead; otherwise stream chunks from
+        # a writer thread so reading and writing overlap and large batches can
+        # never pipe-deadlock.
+        total_bytes = sum(len(line) for line in lines)
         batch = self._batch = _Batch(ids)
         pending = batch.pending
-        # Until a later batch takes the pipe over; after `close`, what the process wrote is still this batch's.
-        while pending and not batch.taken:
-            line = proc.stdout.readline()
-            if not line:
-                if batch.lost is not None:
-                    break
-                code = proc.poll()
-                self.close()
-                raise LeanerProtocolError(
-                    f"Leaner exited (status {code}) with {len(pending)} verdict(s) outstanding, "
-                    f"which breaks its one-result-per-request guarantee; it is restarted on the "
-                    f"next call. First missing: {sorted(pending)[0]!r}"
-                )
-            line = line.strip()
-            if not line:
-                continue
+        writer_errors: list[BaseException] = []
+        stop_writing: threading.Event | None = None
+        writer: threading.Thread | None = None
+
+        if total_bytes <= _WRITE_CHUNK_BYTES:
             try:
-                obj = json.loads(line)
-            except json.JSONDecodeError as exc:
-                if batch.lost is None:
+                with self._write_lock:
+                    # Cancels asked for before the engine knew these ids go right after them.
+                    cancels = [
+                        _dump_line_bytes({"op": "cancel", "id": rid})
+                        for rid in ids
+                        if rid in self._cancel_after_write
+                    ]
+                    self._announced, self._cancel_after_write = set(), set()
+                    payload = b"".join(lines) + (b"".join(cancels) if cancels else b"")
+                    proc.stdin.write(payload)
+                    proc.stdin.flush()
+                    with self._batch_lock:
+                        batch.sent.update(ids)
+            except (BrokenPipeError, OSError) as exc:
+                self._batch = None
+                self.close()
+                # A broken stream is a `LeanerProtocolError`, as the README and the class say: a client that catches it
+                # to send the batch again caught none of these, which were plain `LeanerError`s (B911).
+                raise LeanerProtocolError(
+                    "Leaner exited before the batch could be sent; it is restarted on the next call"
+                ) from exc
+        else:
+            stop_writing = threading.Event()
+            id_set = set(ids)
+
+            def flush_chunk(chunk_parts: list[bytes], chunk_ids: list[str]) -> None:
+                with self._write_lock:
+                    cancels = [
+                        _dump_line_bytes({"op": "cancel", "id": rid})
+                        for rid in chunk_ids
+                        if rid in self._cancel_after_write
+                    ]
+                    self._announced.difference_update(chunk_ids)
+                    self._cancel_after_write.difference_update(chunk_ids)
+                    with self._batch_lock:
+                        batch.sent.update(chunk_ids)
+                    payload = b"".join(chunk_parts) + (b"".join(cancels) if cancels else b"")
+                    proc.stdin.write(payload)
+                    proc.stdin.flush()
+
+            def stream_writer() -> None:
+                try:
+                    chunk_parts: list[bytes] = []
+                    chunk_ids: list[str] = []
+                    chunk_bytes = 0
+                    for rid, line in zip(ids, lines):
+                        if stop_writing.is_set():
+                            break
+                        if chunk_parts and chunk_bytes + len(line) > _WRITE_CHUNK_BYTES:
+                            flush_chunk(chunk_parts, chunk_ids)
+                            chunk_parts.clear()
+                            chunk_ids.clear()
+                            chunk_bytes = 0
+                            if stop_writing.is_set():
+                                break
+                        chunk_parts.append(line)
+                        chunk_ids.append(rid)
+                        chunk_bytes += len(line)
+                    if chunk_parts and not stop_writing.is_set():
+                        flush_chunk(chunk_parts, chunk_ids)
+                except (BrokenPipeError, OSError, ValueError) as exc:
+                    writer_errors.append(exc)
+                finally:
+                    with self._write_lock:
+                        self._announced.difference_update(id_set)
+                        self._cancel_after_write.difference_update(id_set)
+
+            writer = threading.Thread(target=stream_writer, daemon=True)
+            self._writer_stop = stop_writing
+            self._writer_thread = writer
+            writer.start()
+
+        yielded = 0
+        try:
+            # Until a later batch takes the pipe over; after `close`, what the process wrote is still this batch's.
+            while pending and not batch.taken:
+                raw_line = self._readline_bytes(pio)
+                if not raw_line:
+                    if batch.lost is not None:
+                        break
+                    code = proc.poll()
+                    if code is None:
+                        try:
+                            code = proc.wait(timeout=0.1)
+                        except subprocess.TimeoutExpired:
+                            pass
                     self.close()
-                raise LeanerProtocolError(f"Leaner emitted a non-JSON line: {line[:200]}") from exc
-            if not isinstance(obj, dict):
-                continue
-            if obj.get("checked") is False:
-                self._exhausted = True
-            rid = str(obj.get("id"))
-            if rid not in pending:
-                if rid.startswith("parse-error-") and obj.get("ok") is False:
-                    # A line of this batch that the engine could not read, answered under its position: its
-                    # request will have no verdict of its own, and waiting for one waited forever (B584).
+                    if writer_errors and yielded == 0 and code is None:
+                        raise LeanerProtocolError(
+                            "Leaner exited before the batch could be sent; it is restarted on the next call"
+                        ) from writer_errors[0]
+                    raise LeanerProtocolError(
+                        f"Leaner exited (status {code}) with {len(pending)} verdict(s) outstanding, "
+                        f"which breaks its one-result-per-request guarantee; it is restarted on the "
+                        f"next call. First missing: {sorted(pending)[0]!r}"
+                    )
+                raw_line = raw_line.strip()
+                if not raw_line:
+                    continue
+                try:
+                    obj = json.loads(raw_line)
+                except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                    preview = raw_line[:200].decode("utf-8", errors="replace")
                     if batch.lost is None:
                         self.close()
-                    raise LeanerProtocolError(
-                        f"Leaner could not read a request of this batch ({'; '.join(_errors_of(obj))}); "
-                        f"it is restarted on the next call"
-                    )
-                # A verdict for a request of an earlier, abandoned batch, or a
-                # duplicate; nothing here is waiting for it.
-                continue
-            pending.discard(rid)
-            self.verdicts += 1
-            yield obj
-        # Read again after a later batch took the process over, or after `close`: the verdicts read off for it,
-        # then an error for any request left without one (B664).
-        while batch.early:
-            self.verdicts += 1
-            yield batch.early.pop(0)
-        if pending:
-            raise LeanerProtocolError(
-                f"{len(pending)} verdict(s) of this batch were lost: {batch.lost}. "
-                f"First missing: {sorted(pending)[0]!r}"
-            )
-        self.batches += 1
+                    raise LeanerProtocolError(f"Leaner emitted a non-JSON line: {preview}") from exc
+                if not isinstance(obj, dict):
+                    continue
+                if obj.get("checked") is False:
+                    self._exhausted = True
+                rid = str(obj.get("id"))
+                if rid not in pending:
+                    if rid.startswith("parse-error-") and obj.get("ok") is False:
+                        # A line of this batch that the engine could not read, answered under its position: its
+                        # request will have no verdict of its own, and waiting for one waited forever (B584).
+                        if batch.lost is None:
+                            self.close()
+                        raise LeanerProtocolError(
+                            f"Leaner could not read a request of this batch ({'; '.join(_errors_of(obj))}); "
+                            f"it is restarted on the next call"
+                        )
+                    # A verdict for a request of an earlier, abandoned batch, or a
+                    # duplicate; nothing here is waiting for it.
+                    continue
+                with self._batch_lock:
+                    pending.discard(rid)
+                    batch.sent.discard(rid)
+                self.verdicts += 1
+                yielded += 1
+                yield obj
+            if writer is not None and not batch.taken:
+                writer.join(timeout=5)
+                if self._writer_thread is writer:
+                    self._writer_thread = None
+                    self._writer_stop = None
+            # Read again after a later batch took the process over, or after `close`: the verdicts read off for it,
+            # then an error for any request left without one (B664).
+            while batch.early:
+                self.verdicts += 1
+                yield batch.early.pop(0)
+            if pending:
+                raise LeanerProtocolError(
+                    f"{len(pending)} verdict(s) of this batch were lost: {batch.lost}. "
+                    f"First missing: {sorted(pending)[0]!r}"
+                )
+            self.batches += 1
+        finally:
+            if stop_writing is not None and pending:
+                stop_writing.set()
 
     def check(self, requests: Iterable[RequestLike]) -> list[CheckResult]:
         """Check every fragment and return the verdicts in request order."""
@@ -759,9 +1139,12 @@ class ResidentChecker:
             if rid in self._announced:
                 self._cancel_after_write.add(rid)
                 return
-        if not self.running:
-            return
-        self._write(json.dumps({"op": "cancel", "id": rid}) + "\n")
+            if not self.running:
+                return
+            proc = self._proc
+            assert proc is not None and proc.stdin is not None
+            proc.stdin.write(_dump_line_bytes({"op": "cancel", "id": rid}))
+            proc.stdin.flush()
 
     def warm_up(self, timeout_s: float = 600.0) -> float:
         """Start the engine and run one trivial check through it, so the first

@@ -3,6 +3,7 @@ Copyright (c) 2018 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 
 Author: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 */
 #pragma once
 #include "kernel/environment.h"
@@ -51,6 +52,21 @@ inline expr to_cnstr_when_K(environment const & env, recursor_val const & rval, 
 
 optional<recursor_rule> get_rec_rule_for(recursor_val const & rec_val, expr const & major);
 
+inline optional<recursor_rule> get_rec_rule_with_idx(recursor_val const & rec_val, expr const & major, unsigned & out_idx) {
+    expr const & fn = get_app_fn(major);
+    if (!is_constant(fn)) return optional<recursor_rule>();
+    name const & cname = const_name(fn);
+    unsigned idx = 0;
+    for (recursor_rule const & rule : rec_val.get_rules()) {
+        if (rule.get_cnstr() == cname) {
+            out_idx = idx;
+            return optional<recursor_rule>(rule);
+        }
+        idx++;
+    }
+    return optional<recursor_rule>();
+}
+
 expr nat_lit_to_constructor(expr const & e);
 expr string_lit_to_constructor(expr const & e);
 
@@ -73,51 +89,122 @@ inline expr to_cnstr_when_structure(environment const & env, name const & induct
     return expand_eta_struct(env, e_type, e);
 }
 
-template<typename WHNF, typename INFER, typename IS_DEF_EQ, typename IS_PROP>
-inline optional<expr> inductive_reduce_rec(environment const & env, expr const & e,
-                                           WHNF const & whnf, INFER const & infer_type, IS_DEF_EQ const & is_def_eq,
-                                           IS_PROP const & is_prop) {
-    expr const & rec_fn   = get_app_fn(e);
-    if (!is_constant(rec_fn)) return none_expr();
-    optional<constant_info> rec_info = env.find(const_name(rec_fn));
-    if (!rec_info || !rec_info->is_recursor()) return none_expr();
-    buffer<expr> rec_args;
-    get_app_args(e, rec_args);
-    recursor_val const & rec_val = rec_info->to_recursor_val();
+template<typename WHNF, typename INFER, typename IS_DEF_EQ, typename IS_PROP, typename GET_INST_RHS>
+inline optional<expr> inductive_reduce_rec_fast(environment const & env, expr const & e,
+                                                expr const & rec_fn, unsigned num_args, constant_info const & rec_info,
+                                                WHNF const & whnf, INFER const & infer_type, IS_DEF_EQ const & is_def_eq,
+                                                IS_PROP const & is_prop, GET_INST_RHS const & get_inst_rhs) {
+    recursor_val const & rec_val = rec_info.to_recursor_val();
     unsigned major_idx           = rec_val.get_major_idx();
-    if (major_idx >= rec_args.size()) return none_expr(); // major premise is missing
+    if (major_idx >= num_args) return none_expr(); // major premise is missing
+    buffer<expr> rec_args;
+    rec_args.ensure_capacity(num_args);
+    get_app_args(e, rec_args);
     expr major     = rec_args[major_idx];
     if (rec_val.is_k()) {
         major = to_cnstr_when_K(env, rec_val, major, whnf, infer_type, is_def_eq);
     }
     major = whnf(major);
-    if (is_nat_lit(major))
+    unsigned rule_idx = 0;
+    optional<recursor_rule> rule;
+    if (is_nat_lit(major)) {
         major = nat_lit_to_constructor(major);
-    else if (is_string_lit(major))
+        rule = get_rec_rule_with_idx(rec_val, major, rule_idx);
+    } else if (is_string_lit(major)) {
         major = whnf(string_lit_to_constructor(major));
-    else
-        major = to_cnstr_when_structure(env, rec_val.get_major_induct(), major, whnf, infer_type, is_prop);
-    optional<recursor_rule> rule = get_rec_rule_for(rec_val, major);
+        rule = get_rec_rule_with_idx(rec_val, major, rule_idx);
+    } else {
+        // Check constructor rule first: when `major` is already a constructor of `rec_val`,
+        // `to_cnstr_when_structure` is a guaranteed no-op, avoiding `get_major_induct` + `env.get`.
+        rule = get_rec_rule_with_idx(rec_val, major, rule_idx);
+        if (!rule) {
+            major = to_cnstr_when_structure(env, rec_val.get_major_induct(), major, whnf, infer_type, is_prop);
+            rule = get_rec_rule_with_idx(rec_val, major, rule_idx);
+        }
+    }
     if (!rule) return none_expr();
     buffer<expr> major_args;
     get_app_args(major, major_args);
-    if (rule->get_nfields() > major_args.size()) return none_expr();
-    if (length(const_levels(rec_fn)) != length(rec_info->get_lparams())) return none_expr();
-    expr rhs = instantiate_lparams(rule->get_rhs(), rec_info->get_lparams(), const_levels(rec_fn));
-    /* apply parameters, motives and minor premises from recursor application. */
-    rhs      = mk_app(rhs, rec_val.get_nparams() + rec_val.get_nmotives() + rec_val.get_nminors(), rec_args.data());
-    /* The number of parameters in the constructor is not necessarily
-       equal to the number of parameters in the recursor when we have
-       nested inductive types. */
-    unsigned nparams = major_args.size() - rule->get_nfields();
-    /* apply fields from major premise */
-    rhs      = mk_app(rhs, rule->get_nfields(), major_args.data() + nparams);
+    unsigned nfields = rule->get_nfields();
+    if (nfields > major_args.size()) return none_expr();
+    levels const & rec_lvls = const_levels(rec_fn);
+    if (length(rec_lvls) != length(rec_info.get_lparams())) return none_expr();
+
+    // Direct beta-iota fusion: strip leading lambdas of `rule->get_rhs()` before universe
+    // instantiation so lambda domains are never instantiated only to be discarded by beta.
+    unsigned n_prefix      = rec_val.get_nparams() + rec_val.get_nmotives() + rec_val.get_nminors();
+    unsigned total_args    = n_prefix + nfields;
+    unsigned major_nparams = major_args.size() - nfields;
+    expr const * body      = &rule->get_rhs();
+    unsigned nlams         = 0;
+    while (nlams < total_args && is_lambda(*body)) {
+        body = &binding_body(*body);
+        nlams++;
+    }
+    auto arg_at = [&](unsigned pos) -> expr const & {
+        return pos < n_prefix ? rec_args[pos] : major_args[major_nparams + (pos - n_prefix)];
+    };
+    if (nlams == total_args) {
+        // Fast path for non-recursive constructors whose body is a spine of bound variables
+        // `m_i f_0 ... f_{nfields-1}`: zero universe instantiation and zero intermediate apps.
+        buffer<unsigned, 16> rev_bvars;
+        expr const * cur = body;
+        bool all_bvars = true;
+        while (is_app(*cur)) {
+            expr const & a = app_arg(*cur);
+            if (!is_bvar(a) || !bvar_idx(a).is_small() || bvar_idx(a).get_small_value() >= total_args) {
+                all_bvars = false;
+                break;
+            }
+            rev_bvars.push_back(static_cast<unsigned>(bvar_idx(a).get_small_value()));
+            cur = &app_fn(*cur);
+        }
+        if (all_bvars && is_bvar(*cur) && bvar_idx(*cur).is_small() && bvar_idx(*cur).get_small_value() < total_args) {
+            expr rhs = arg_at(total_args - 1 - static_cast<unsigned>(bvar_idx(*cur).get_small_value()));
+            for (unsigned i = rev_bvars.size(); i > 0; --i)
+                rhs = mk_app(rhs, arg_at(total_args - 1 - rev_bvars[i - 1]));
+            if (rec_args.size() > major_idx + 1)
+                rhs = mk_app(rhs, rec_args.size() - major_idx - 1, rec_args.data() + major_idx + 1);
+            return some_expr(rhs);
+        }
+    }
+    expr inst_body = get_inst_rhs(rec_fn, rule_idx, *body, rec_info.get_lparams(), rec_lvls);
+    buffer<expr> flat_args;
+    flat_args.ensure_capacity(total_args);
+    for (unsigned i = 0; i < n_prefix; i++)
+        flat_args.push_back(rec_args[i]);
+    for (unsigned i = 0; i < nfields; i++)
+        flat_args.push_back(major_args[major_nparams + i]);
+    expr rhs = nlams > 0 ? instantiate_rev(inst_body, nlams, flat_args.data()) : inst_body;
+    if (nlams < total_args)
+        rhs = mk_app(rhs, total_args - nlams, flat_args.data() + nlams);
     if (rec_args.size() > major_idx + 1) {
         /* recursor application has more arguments after major premise */
         unsigned nextra = rec_args.size() - major_idx - 1;
         rhs = mk_app(rhs, nextra, rec_args.data() + major_idx + 1);
     }
     return some_expr(rhs);
+}
+
+template<typename WHNF, typename INFER, typename IS_DEF_EQ, typename IS_PROP>
+inline optional<expr> inductive_reduce_rec(environment const & env, expr const & e,
+                                           WHNF const & whnf, INFER const & infer_type, IS_DEF_EQ const & is_def_eq,
+                                           IS_PROP const & is_prop) {
+    unsigned num_args = 0;
+    expr const * head = &e;
+    while (is_app(*head)) {
+        num_args++;
+        head = &app_fn(*head);
+    }
+    expr const & rec_fn = *head;
+    if (!is_constant(rec_fn)) return none_expr();
+    optional<constant_info> rec_info = env.find(const_name(rec_fn));
+    if (!rec_info || !rec_info->is_recursor()) return none_expr();
+    return inductive_reduce_rec_fast(
+        env, e, rec_fn, num_args, *rec_info, whnf, infer_type, is_def_eq, is_prop,
+        [](expr const &, unsigned, expr const & body, names const & lps, levels const & ls) {
+            return instantiate_lparams(body, lps, ls);
+        });
 }
 
 template<typename WHNF, typename IS_STUCK>

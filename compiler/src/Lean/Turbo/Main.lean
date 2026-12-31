@@ -10,7 +10,6 @@ import Lean.Turbo.Engine.Main
 import Lean.Turbo.ParallelBlocks
 import Lean.Turbo.Leaner
 import Init.Data.String.Legacy
-import Std.Sync.Channel
 import Lean.Turbo.Json
 
 /-! JSONL batch mode compiled into Lean. A supervisor owns the protocol and a
@@ -19,6 +18,12 @@ writing, elaboration, kernel replay, axiom collection, and reading the response.
 
 public section
 namespace Lean.Turbo
+
+@[extern "lean_turbo_handle_fd"]
+private opaque handleFd (h : @& IO.FS.Handle) : IO UInt32
+
+@[extern "lean_turbo_poll_handle"]
+private opaque pollHandle (h : @& IO.FS.Handle) (timeoutMs : UInt32) : IO UInt8
 
 private structure Config where
   imports : String := "Std"
@@ -139,17 +144,48 @@ private def help : String :=
   --stop-at-first-error      end a candidate at its first error; reports only that one\n\
   --strict                   accept only Lean's standard axioms and refuse code that runs while checking"
 
-private def resultJson (id : Json) (r : Result) (status := "checked") : Json :=
+private def pushJsonStr (acc s : String) : String :=
+  Json.renderString s acc
+
+private def pushJsonStrArr (acc : String) (xs : Array String) : String := Id.run do
+  let mut out := acc.push '['
+  for i in [:xs.size] do
+    if i > 0 then out := out.push ','
+    out := Json.renderString xs[i]! out
+  return out.push ']'
+
+private def pushBool (acc : String) (b : Bool) : String :=
+  if b then acc ++ "true" else acc ++ "false"
+
+/-- Direct JSON object body (everything after `{"id":...,`) for `Result`, bypassing `Json.mkObj`
+RB-tree construction and re-serialization. -/
+private def resultBodyStr (r : Result) (status := "checked") (extra : String := "") : String :=
   let status := if r.canceled then "canceled" else if r.timedOut then "timeout" else status
-  Json.mkObj <| [
-    ("id", id), ("ok", toJson r.ok), ("status", toJson status),
-    ("ms", toJson r.elapsedMs), ("errors", toJson r.errors),
-    ("warnings", toJson r.warnings), ("decls", toJson r.decls),
-    ("axioms", toJson r.axioms), ("bad_axioms", toJson r.badAxioms),
-    ("used_sorry", toJson (r.axioms.contains "sorryAx")),
-    ("canceled", toJson r.canceled), ("timeout", toJson r.timedOut)] ++
-    (if r.undecidedBinding then [("undecided_binding", toJson true)] else []) ++
-    (r.policy.toList.map fun p => ("policy", toJson p))
+  let acc := pushBool "\"ok\":" r.ok
+  let acc := pushJsonStr (acc ++ ",\"status\":") status
+  let acc := acc ++ ",\"ms\":" ++ toString r.elapsedMs
+  let acc := pushJsonStrArr (acc ++ ",\"errors\":") r.errors
+  let acc := pushJsonStrArr (acc ++ ",\"warnings\":") r.warnings
+  let acc := pushJsonStrArr (acc ++ ",\"decls\":") r.decls
+  let acc := pushJsonStrArr (acc ++ ",\"axioms\":") r.axioms
+  let acc := pushJsonStrArr (acc ++ ",\"bad_axioms\":") r.badAxioms
+  let acc := pushBool (acc ++ ",\"used_sorry\":") (r.axioms.contains "sorryAx")
+  let acc := pushBool (acc ++ ",\"canceled\":") r.canceled
+  let acc := pushBool (acc ++ ",\"timeout\":") r.timedOut
+  let acc := if r.undecidedBinding then acc ++ ",\"undecided_binding\":true" else acc
+  let acc := match r.policy with
+    | some p => pushJsonStr (acc ++ ",\"policy\":") p
+    | none => acc
+  acc ++ extra
+
+private def resultLine (idJson body : String) : String :=
+  "{\"id\":" ++ idJson ++ "," ++ body ++ "}"
+
+private def resultStrLine (id : String) (r : Result) (status := "checked") (extra : String := "") : String :=
+  resultLine (Json.renderString id) (resultBodyStr r status extra)
+
+private def resultJsonLine (id : Json) (r : Result) (status := "checked") (extra : String := "") : String :=
+  resultLine id.compress (resultBodyStr r status extra)
 
 private def decodeRequest (json : Json) : Except String Request := do
   let fields ← json.getObj?
@@ -169,10 +205,10 @@ private inductive Operation where
   | drop (id handle : String)
   | reset (id : String)
 
-private def decodeOperation (json : Json) : Except String Operation := do
+private def decodeOperation (json : Json) : Except String (Operation × Option Nat) := do
   let fields ← json.getObj?
-  discard <| budgetField? json "deadline_ms"
-  if !(fields.contains "op") then return .check (← decodeRequest json)
+  let deadlineMs ← budgetField? json "deadline_ms"
+  if !(fields.contains "op") then return (.check (← decodeRequest json), deadlineMs)
   let op ← json.getObjValAs? String "op"
   let allowed ← match op with
     | "prepare" => pure ["id", "op", "target", "statement", "header", "deadline_ms"]
@@ -184,77 +220,111 @@ private def decodeOperation (json : Json) : Except String Operation := do
   for (key, _) in fields.toArray do
     unless allowed.contains key do throw s!"unknown request field `{key}`"
   let id ← json.getObjValAs? String "id"
-  match op with
+  let parsed ← match op with
   | "prepare" =>
     let target ← json.getObjValAs? String "target"
     let statement ← json.getObjValAs? String "statement"
     if target.isEmpty || statement.trimAscii.isEmpty then throw "target and statement must be nonempty"
     let header ← if fields.contains "header" then json.getObjValAs? String "header" else pure ""
-    return .prepare id target statement header
-  | "check-prepared" => return .candidate id (← json.getObjValAs? String "handle") (← json.getObjValAs? String "cmd")
-  | "check-proof" => return .proof id (← json.getObjValAs? String "handle") (← json.getObjValAs? String "proof")
-  | "drop" => return .drop id (← json.getObjValAs? String "handle")
-  | _ => return .reset id
+    pure <| .prepare id target statement header
+  | "check-prepared" => pure <| .candidate id (← json.getObjValAs? String "handle") (← json.getObjValAs? String "cmd")
+  | "check-proof" => pure <| .proof id (← json.getObjValAs? String "handle") (← json.getObjValAs? String "proof")
+  | "drop" => pure <| .drop id (← json.getObjValAs? String "handle")
+  | _ => pure <| .reset id
+  return (parsed, deadlineMs)
+
+private structure PreparedEntry where
+  prepared : PreparedTheorem
+  /-- Per-handle cached verdict bodies (everything after `{"id":...,`) keyed by `(isProof, text)`:
+  `false` for `check-prepared`, `true` for `check-proof`. Keeping verdicts inside the handle makes
+  `drop` O(1) and cache hits zero-parse/zero-serialize. -/
+  verdicts : Std.HashMap (Bool × String) String := {}
 
 private structure PreparedStore where
   nonce : String
   next : Nat := 0
-  entries : Std.HashMap String PreparedTheorem := {}
-  /-- Verdicts of `check-prepared` by handle and candidate: a client that asks about the same
-  candidate again gets the answer at once. Interrupted checks are not kept. -/
-  verdicts : Std.HashMap (String × String) Json := {}
+  entries : Std.HashMap String PreparedEntry := {}
+  totalVerdicts : Nat := 0
 
-/-- How many `check-prepared` verdicts a worker remembers before starting over. -/
+/-- How many prepared verdicts (`check-prepared` and `check-proof`) a worker remembers before clearing. -/
 private def verdictCacheCapacity : Nat := 20000
 
+private def cacheVerdict (store : IO.Ref PreparedStore) (handle : String) (isProof : Bool)
+    (text : String) (body : String) : IO Unit :=
+  store.modify fun s =>
+    let s := if s.totalVerdicts ≥ verdictCacheCapacity then
+        { s with
+          entries := s.entries.fold (fun m k e => m.insert k { e with verdicts := {} }) {}
+          totalVerdicts := 0 }
+      else s
+    match s.entries[handle]? with
+    | none => s
+    | some entry =>
+      let existed := entry.verdicts.contains (isProof, text)
+      let entry' := { entry with verdicts := entry.verdicts.insert (isProof, text) body }
+      { s with
+        entries := s.entries.insert handle entry'
+        totalVerdicts := if existed then s.totalVerdicts else s.totalVerdicts + 1 }
+
 private def execute (base : Elab.Command.State) (cfg : Config) (store : IO.Ref PreparedStore)
-    (op : Operation) : IO Json := do
+    (op : Operation) : IO String := do
   match op with
-  | .check req => return resultJson (toJson req.id) (← check base req cfg.strict)
+  | .check req => return resultStrLine req.id (← check base req cfg.strict)
   | .prepare id target statement header =>
     let s ← store.get
     if s.entries.size ≥ cfg.maxPrepared then
-      return resultJson (toJson id) { errors := #["prepared context limit reached; drop or reset contexts"] } "prepare-failed"
+      return resultStrLine id { errors := #["prepared context limit reached; drop or reset contexts"] } "prepare-failed"
     let (result, prepared) ← prepare base target statement header cfg.strict
     match prepared with
-    | none => return resultJson (toJson id) result "prepare-failed"
+    | none => return resultStrLine id result "prepare-failed"
     | some prepared =>
       let handle := s!"{s.nonce}:{s.next}"
-      store.set { s with next := s.next + 1, entries := s.entries.insert handle prepared }
-      return (resultJson (toJson id) result "prepared").setObjVal! "handle" (toJson handle)
+      store.set { s with next := s.next + 1, entries := s.entries.insert handle { prepared } }
+      return resultStrLine id result "prepared" (pushJsonStr ",\"handle\":" handle)
   | .candidate id handle cmd =>
     match (← store.get).entries[handle]? with
-    | none => return resultJson (toJson id) { errors := #["unknown or expired prepared handle"] } "invalid-handle"
-    | some prepared =>
-      if let some verdict := (← store.get).verdicts[(handle, cmd)]? then
-        return (verdict.setObjVal! "id" (toJson id)).setObjVal! "cached" (toJson true)
+    | none => return resultStrLine id { errors := #["unknown or expired prepared handle"] } "invalid-handle"
+    | some entry =>
+      if let some body := entry.verdicts[(false, cmd)]? then
+        return resultLine (Json.renderString id) (body ++ ",\"cached\":true")
       ensureSearchIndexes base.env cmd
-      let result ← checkPrepared prepared cmd
-      let verdict := resultJson (toJson id) result
+      let result ← checkPrepared entry.prepared cmd
+      let body := resultBodyStr result
       unless result.canceled || result.timedOut do
-        store.modify fun s => { s with verdicts :=
-          (if s.verdicts.size ≥ verdictCacheCapacity then {} else s.verdicts).insert (handle, cmd) verdict }
-      return verdict
+        cacheVerdict store handle false cmd body
+      return resultLine (Json.renderString id) body
   | .proof id handle proof =>
     match (← store.get).entries[handle]? with
-    | none => return resultJson (toJson id) { errors := #["unknown or expired prepared handle"] } "invalid-handle"
-    | some prepared =>
+    | none => return resultStrLine id { errors := #["unknown or expired prepared handle"] } "invalid-handle"
+    | some entry =>
+      if let some body := entry.verdicts[(true, proof)]? then
+        return resultLine (Json.renderString id) (body ++ ",\"cached\":true")
       ensureSearchIndexes base.env proof
-      return resultJson (toJson id) (← checkProof prepared proof)
+      let result ← checkProof entry.prepared proof
+      let body := resultBodyStr result
+      unless result.canceled || result.timedOut do
+        cacheVerdict store handle true proof body
+      return resultLine (Json.renderString id) body
   | .drop id handle =>
     let s ← store.get
-    if !s.entries.contains handle then
-      return resultJson (toJson id) { errors := #["unknown or expired prepared handle"] } "invalid-handle"
-    store.set { s with entries := s.entries.erase handle,
-                       verdicts := s.verdicts.filter fun (h, _) _ => h != handle }
-    return resultJson (toJson id) { ok := true } "dropped"
+    match s.entries[handle]? with
+    | none => return resultStrLine id { errors := #["unknown or expired prepared handle"] } "invalid-handle"
+    | some entry =>
+      store.set { s with
+        entries := s.entries.erase handle
+        totalVerdicts := s.totalVerdicts - entry.verdicts.size }
+      return resultStrLine id { ok := true } "dropped"
   | .reset id =>
     clearHeaderCache
-    store.modify fun s => { s with entries := {}, verdicts := {} }
-    return resultJson (toJson id) { ok := true } "reset"
+    store.modify fun s => { s with entries := {}, totalVerdicts := 0 }
+    return resultStrLine id { ok := true } "reset"
 
 private def writeJson (out : IO.FS.Stream) (json : Json) : IO Unit := do
   out.putStrLn json.compress
+  out.flush
+
+private def writeLine (out : IO.FS.Stream) (line : String) : IO Unit := do
+  out.putStrLn line
   out.flush
 
 /-- Where a worker's block helpers leave their files: the directory its supervisor made for its workers, or one
@@ -285,7 +355,9 @@ private def warmState (cfg : Config) (opts : Options) : IO Elab.Command.State :=
   -- elaborator's own kernel pass would check each proof and auxiliary lemma a second time. A flag tells
   -- `addDecl`, not an option, which a candidate's code would read (B337).
   kernelDeferredRef.set true
-  let warm ← Engine.Cli.warmEnv cfg.imports cfg.snapshot opts (leakEnv := false)
+  -- Mark the warm environment persistent: it lives for the worker's lifetime, skips RC writes on
+  -- every read, and keeps `--block-helpers` forks copy-on-write clean.
+  let warm ← Engine.Cli.warmEnv cfg.imports cfg.snapshot opts (leakEnv := true)
     (snapshotInMemory := cfg.snapshotInMemory)
   return { Elab.Command.mkState warm.env {} opts with infoState.enabled := false }
 
@@ -312,16 +384,15 @@ private def workerMain (cfg : Config) (opts : Options) : IO UInt32 := do
     if line.isEmpty then break
     let (response, freeing) ← withCandidateStreams do
       match parseJson line with
-      | .error e => pure (resultJson .null { errors := #[e] } "invalid-request", false)
+      | .error e => pure (resultJsonLine .null { errors := #[e] } "invalid-request", false)
       | .ok json =>
         match decodeOperation json with
-        | .error e => pure (resultJson .null { errors := #[e] } "invalid-request", false)
-        | .ok op =>
+        | .error e => pure (resultJsonLine .null { errors := #[e] } "invalid-request", false)
+        | .ok (op, deadlineMs?) =>
           Engine.cancelReset
           -- `--deadline-ms` is each check's budget. A `prepare` builds what later checks use, which is not
           -- charged to them, so it takes only a deadline it names itself.
-          let deadline? := (budgetField? json "deadline_ms").toOption.join
-          Engine.setDeadlineMs (if op matches .prepare .. then deadline?.getD 0 else deadline?.getD cfg.deadlineMs)
+          Engine.setDeadlineMs (if op matches .prepare .. then deadlineMs?.getD 0 else deadlineMs?.getD cfg.deadlineMs)
           let response ← execute base cfg store op
           -- The kernel keeps what it built only for a check that a stop reached: the deadline, the supervisor's
           -- signal, or a cancellation token, such as one that the candidate's code passes to the kernel itself (B410c).
@@ -331,9 +402,13 @@ private def workerMain (cfg : Config) (opts : Options) : IO UInt32 := do
     -- After such a check the worker says it frees what the kernel kept, and reports when it is done: the supervisor
     -- sends the next request only then, so that the free, which takes seconds after a long reduction, does not count
     -- against that request's `--timeout-ms` (B410).
-    writeJson output (if freeing then response.setObjVal! "freeing" (toJson true) else response)
+    let wireResponse :=
+      if freeing && response.endsWith "}" then
+        String.Pos.Raw.extract response 0 ⟨response.utf8ByteSize - 1⟩ ++ ",\"freeing\":true}"
+      else response
+    writeLine output wireResponse
     Engine.freeDeferredKernelStates
-    if freeing then writeJson output <| Json.mkObj [("event", toJson "freed")]
+    if freeing then writeLine output "{\"event\":\"freed\"}"
     Engine.restoreKeptState
   if cfg.blocksDir.isNone then ParallelBlocks.removeOwnFiles
   return 0
@@ -341,13 +416,6 @@ private def workerMain (cfg : Config) (opts : Options) : IO UInt32 := do
 private structure Worker where
   child : IO.Process.Child { stdin := .piped, stdout := .piped, stderr := .inherit }
   stopped : IO.Ref Bool
-  /-- The worker's reply lines, delivered by one reader task for the worker's lifetime; an empty
-  line marks the end of the stream. -/
-  replies : Std.CloseableChannel String
-  /-- Set by the reader task once the worker's output has ended, which is when the worker has exited. -/
-  exited : IO.Ref Bool
-  /-- The pending request's deadline and the promise the timer task resolves once it passes. -/
-  deadline : IO.Ref (Option (Nat × IO.Promise Unit))
 
 private def stop (worker : Worker) : IO Unit := do
   if ← worker.stopped.get then return
@@ -355,56 +423,38 @@ private def stop (worker : Worker) : IO Unit := do
   try worker.child.kill catch _ => pure ()
   discard <| worker.child.wait
 
-/-- Forwards the worker's output lines to its channel. One task per worker: spawning a reader task
-per request cost tens of microseconds, a sizeable share of a short check. -/
-private def readReplies (worker : Worker) : IO Unit := do
-  repeat
-    let line ← try worker.child.stdout.getLine catch _ => pure ""
-    if line.isEmpty then worker.exited.set true
-    discard <| worker.replies.send line
-    if line.isEmpty then break
-  try worker.replies.close catch _ => pure ()
+/-- Reads the worker's next reply line using `pollHandle` (checks `FILE*` read-ahead buffer first,
+then POSIX `poll(2)`), returning `none` if `timeoutMs` elapses before data or EOF arrives. Avoids
+background reader/timer threads and per-request `Promise`/`waitAny` allocations. -/
+private def readLineUntil (worker : Worker) (timeoutMs : Nat) : IO (Option String) := do
+  let ms : UInt32 := if timeoutMs ≥ 0xFFFFFFFE then 0xFFFFFFFE else timeoutMs.toUInt32
+  let ready ← pollHandle worker.child.stdout ms
+  if ready == 0 then return none
+  let line ← try worker.child.stdout.getLine catch _ => pure ""
+  return some line
 
-/-- Resolves the pending deadline promise once its deadline passes, checking every few
-milliseconds. One task per worker, for the same reason as `readReplies`. -/
-private def runTimer (worker : Worker) : IO Unit := do
-  repeat
-    if ← worker.stopped.get then break
-    IO.sleep 20
-    if let some (deadline, promise) ← worker.deadline.get then
-      if (← IO.monoMsNow) ≥ deadline then promise.resolve ()
+/-- Whether the worker has already stopped or closed its stdout pipe (e.g. killed between requests, B420). -/
+private def workerExited (worker : Worker) : IO Bool := do
+  if ← worker.stopped.get then return true
+  try return (← pollHandle worker.child.stdout 0) != 0
+  catch _ => return true
 
-/-- The worker's reply, or `none` once `timeoutMs` have passed without one. -/
-private def awaitUntil (worker : Worker) (reply : Task (Option String)) (timeoutMs : Nat) :
-    IO (Option (Option String)) := do
-  let promise ← IO.Promise.new
-  worker.deadline.set (some ((← IO.monoMsNow) + timeoutMs, promise))
-  let outcome ← IO.waitAny [
-    reply.map (sync := true) fun r => some r,
-    promise.result?.map (sync := true) fun _ => none]
-  worker.deadline.set none
-  match outcome with
-  | some line? => return some line?
-  | none => return if ← IO.hasFinished reply then some reply.get else none
-
-/-- Waits for the worker's next reply line. Past `timeoutMs` the worker is asked to stop its check
-(`Engine.signalCancel`): it answers with status `canceled` at its next interruption point and
+/-- Waits for the worker's next raw reply line. Past `timeoutMs` the worker is asked to stop its
+check (`Engine.signalCancel`): it answers with status `canceled` at its next interruption point and
 keeps its prepared contexts and caches. Only a worker that does not answer within `graceMs` more
 is killed. -/
-private def awaitReply (worker : Worker) (timeoutMs graceMs : Nat) : IO (Except String Json) := do
-  let reply ← worker.replies.recv
-  let decode (line? : Option String) : Except String Json :=
-    match line? with
-    | some line =>
-      if line.isEmpty then .error "worker-exited"
-      else (Json.parse line).mapError fun _ => "worker-protocol-error"
-    | none => .error "worker-exited"
-  match ← awaitUntil worker reply timeoutMs with
-  | some line? => return decode line?
+private def awaitReplyLine (worker : Worker) (timeoutMs graceMs : Nat) : IO (Except String String) := do
+  match ← readLineUntil worker timeoutMs with
+  | some line =>
+    if line.isEmpty then return .error "worker-exited" else return .ok line
   | none =>
+    if graceMs == 0 then
+      stop worker
+      return .error "timeout"
     try Engine.signalCancel worker.child.pid catch _ => pure ()
-    match ← awaitUntil worker reply graceMs with
-    | some line? => return decode line?
+    match ← readLineUntil worker graceMs with
+    | some line =>
+      if line.isEmpty then return .error "worker-exited" else return .ok line
     | none =>
       stop worker
       return .error "timeout"
@@ -414,17 +464,18 @@ private def start (cfg : Config) (args : List String) (forwarded : Array String)
     cmd := (← IO.appPath).toString
     args := #["-j1"] ++ forwarded ++ #["--turbo", "--worker", "--owner", toString (← Engine.ownerPipe)] ++ args.toArray
     stdin := .piped, stdout := .piped, stderr := .inherit, setsid := true }
-  let replies : Std.CloseableChannel String ← Std.CloseableChannel.new
-  let deadline : IO.Ref (Option (Nat × IO.Promise Unit)) ← IO.mkRef none
-  let worker : Worker := { child, stopped := ← IO.mkRef false, replies, exited := ← IO.mkRef false, deadline }
-  discard <| (readReplies worker).asTask .dedicated
-  discard <| (runTimer worker).asTask .dedicated
-  let ready ← awaitReply worker cfg.startupTimeoutMs 0
-  match ready with
-  | .ok json =>
-    if (json.getObjValAs? String "event").toOption == some "ready" then return worker
-    stop worker
-    throw <| IO.userError "invalid worker startup response"
+  discard <| handleFd child.stdout
+  let worker : Worker := { child, stopped := ← IO.mkRef false }
+  match ← awaitReplyLine worker cfg.startupTimeoutMs 0 with
+  | .ok line =>
+    match Json.parse line with
+    | .ok json =>
+      if (json.getObjValAs? String "event").toOption == some "ready" then return worker
+      stop worker
+      throw <| IO.userError "invalid worker startup response"
+    | .error _ =>
+      stop worker
+      throw <| IO.userError "worker startup failed: worker-protocol-error"
   | .error e =>
     stop worker
     throw <| IO.userError s!"worker startup failed: {e}"
@@ -438,49 +489,73 @@ private def send (worker : Worker) (line : String) : IO Unit := do
 private def withPid (json : Json) (pid : UInt32) : Json :=
   json.setObjVal! "worker_pid" (toJson pid.toNat)
 
-/-- Sends a request that `decodeOperation` accepted, whose id is `id`. The reply for the client and whether the worker
-must be replaced; then whether the worker is freeing what the kernel kept for a stopped check (`awaitFreed`), which its
-reply says in a field of the worker protocol, removed here. -/
+/-- Splices `"worker_pid"` into the worker's canonical `{"id":...,"ok":true|false,...}` line in O(|id|)
+without re-parsing or re-serializing, also stripping the worker-private `"freeing":true` marker if
+present; falls back to full `Json.parse` for any non-canonical reply. -/
+private def injectPidFast (line : String) (id : Json) (pid : UInt32) : Option (String × Bool) :=
+  let t := line.trimAscii.toString
+  if t.endsWith "}" then
+    let pfx := "{\"id\":" ++ id.compress ++ ",\"ok\":"
+    if t.startsWith (pfx ++ "true,") || t.startsWith (pfx ++ "false,") then
+      let freeingSuffix := ",\"freeing\":true}"
+      let (body, freeing) :=
+        if t.endsWith freeingSuffix then
+          (String.Pos.Raw.extract t 0 ⟨t.utf8ByteSize - freeingSuffix.utf8ByteSize⟩, true)
+        else
+          (String.Pos.Raw.extract t 0 ⟨t.utf8ByteSize - 1⟩, false)
+      some (body ++ ",\"worker_pid\":" ++ toString pid.toNat ++ "}", freeing)
+    else none
+  else none
+
+/-- Sends a request that `decodeOperation` accepted, whose id is `id`. Returns the reply line for the client,
+whether the worker must be replaced, and whether the worker is freeing what the kernel kept for a stopped check
+(`awaitFreed`), which its reply says in a field of the worker protocol, removed here. -/
 private def dispatch (worker : Worker) (line : String) (id : Json) (timeoutMs graceMs : Nat) :
-    IO (Json × Bool × Bool) := do
+    IO (String × Bool × Bool) := do
   let start ← IO.monoMsNow
   -- Writing to a worker that exited after `serve` looked fails, the runtime ignoring SIGPIPE, and the error ended the
   -- resident checker (B420): the request is answered as one whose worker exits during its check, with
   -- `checked: false` and no `worker_pid`, as one for which no worker starts (`serve`): the worker had ended, and
   -- never read it.
   try send worker line
-  catch _ => return ((resultJson id { errors := #["worker-exited"] } "worker-exited").setObjVal! "checked" (toJson false),
-    true, false)
-  let reply ← awaitReply worker timeoutMs graceMs
-  match reply with
-  | .ok json =>
-    if (json.getObjVal? "id").toOption == some id && (json.getObjValAs? Bool "ok").isOk then
-      match json with
-      | .obj fields =>
-        if (json.getObjValAs? Bool "freeing").toOption == some true then
-          return (withPid (.obj (fields.erase "freeing")) worker.child.pid, false, true)
-      | _ => pure ()
-      return (withPid json worker.child.pid, false, false)
-    return (withPid (resultJson id { errors := #["invalid worker response"] } "worker-protocol-error") worker.child.pid,
-      true, false)
+  catch _ =>
+    return (resultJsonLine id { errors := #["worker-exited"] } "worker-exited" ",\"checked\":false", true, false)
+  match ← awaitReplyLine worker timeoutMs graceMs with
+  | .ok rawLine =>
+    if let some (fast, frees) := injectPidFast rawLine id worker.child.pid then
+      return (fast, false, frees)
+    match Json.parse rawLine with
+    | .ok json =>
+      if (json.getObjVal? "id").toOption == some id && (json.getObjValAs? Bool "ok").isOk then
+        match json with
+        | .obj fields =>
+          if (json.getObjValAs? Bool "freeing").toOption == some true then
+            return ((withPid (.obj (fields.erase "freeing")) worker.child.pid).compress, false, true)
+        | _ => pure ()
+        return ((withPid json worker.child.pid).compress, false, false)
+      return (resultJsonLine id { errors := #["invalid worker response"] } "worker-protocol-error"
+        (",\"worker_pid\":" ++ toString worker.child.pid.toNat), true, false)
+    | .error _ =>
+      return (resultJsonLine id { errors := #["worker-protocol-error"] } "worker-protocol-error"
+        (",\"worker_pid\":" ++ toString worker.child.pid.toNat), true, false)
   | .error e =>
     -- A check whose worker was ended at its timeout is undecided, as one that its deadline stopped is: `timeout`
     -- says so, where it said `false`, as for a refusal. The answer says how long the request took, where it said 0
     -- (found by an audit of the docs).
     let elapsedMs := (← IO.monoMsNow) - start
-    return (withPid (resultJson id { errors := #[e], timedOut := e == "timeout", elapsedMs } e) worker.child.pid,
-      true, false)
+    return (resultJsonLine id { errors := #[e], timedOut := e == "timeout", elapsedMs } e
+      (",\"worker_pid\":" ++ toString worker.child.pid.toNat), true, false)
 
 /-- After a reply that said the worker frees what the kernel kept for a stopped check: whether the worker reported the
 free done within `boundMs`. The free takes about two thirds as long as the check took to fill what it frees, and the
 check ran for at most `--timeout-ms` and `--cancel-grace-ms`, which is the bound the caller gives. -/
 private def awaitFreed (worker : Worker) (boundMs : Nat) : IO Bool := do
-  match ← awaitUntil worker (← worker.replies.recv) boundMs with
-  | some (some line) =>
+  match ← readLineUntil worker boundMs with
+  | some line =>
     match Json.parse line with
     | .ok json => return (json.getObjValAs? String "event").toOption == some "freed"
     | .error _ => return false
-  | _ => return false
+  | none => return false
 
 private def serve (cfg : Config) (args : List String) (forwarded : Array String) : IO UInt32 := do
   let current ← IO.mkRef (← start cfg args forwarded)
@@ -505,11 +580,11 @@ private def serve (cfg : Config) (args : List String) (forwarded : Array String)
       if line.isEmpty then break
       if line.trimAscii.isEmpty then continue
       match parseJson line with
-      | .error e => writeJson output <| resultJson .null { errors := #[e] } "invalid-request"
+      | .error e => writeLine output <| resultJsonLine .null { errors := #[e] } "invalid-request"
       | .ok req =>
         let id := (req.getObjVal? "id").toOption.getD .null
         match decodeOperation req with
-        | .error e => writeJson output <| resultJson id { errors := #[e] } "invalid-request"
+        | .error e => writeLine output <| resultJsonLine id { errors := #[e] } "invalid-request"
         | .ok _ =>
           -- The next request is sent, and its `--timeout-ms` begins, once the worker has freed what the kernel kept
           -- for a stopped check (B410); a worker that does not report it in time is replaced. The report is awaited
@@ -523,17 +598,17 @@ private def serve (cfg : Config) (args : List String) (forwarded : Array String)
           -- is sent: writing to it ended the resident checker (B420). So is a stopped one, which a worker that did not
           -- start in its place left.
           let worker ← current.get
-          if failed.isNone && ((← worker.exited.get) || (← worker.stopped.get)) then
+          if failed.isNone && (← workerExited worker) then
             failed ← replace
           if let some e := failed then
             -- No worker took the request: it is answered as one whose worker exits during its check, with
             -- `checked: false`, as a pool answers a request that no worker took: the answer says nothing of the
             -- request, which can be sent again, where a worker that exits during a check may have been ended by it.
-            writeJson output <| (resultJson id { errors := #[e] } "worker-exited").setObjVal! "checked" (toJson false)
+            writeLine output <| resultJsonLine id { errors := #[e] } "worker-exited" ",\"checked\":false"
           else
             let worker ← current.get
             let (reply, restart, frees) ← dispatch worker line id cfg.timeoutMs cfg.cancelGraceMs
-            writeJson output reply
+            writeLine output reply
             if restart then
               -- A worker that does not start here is started again for the next request.
               discard replace

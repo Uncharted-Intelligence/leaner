@@ -70,23 +70,67 @@ The `OmegaM` monad maintains two pieces of state:
   (and a proof that the `LinearCombo` evaluates at the atoms to the original expression). -/
 abbrev OmegaM := StateRefT Cache OmegaM'
 
+private structure AtomsCache where
+  map    : Std.HashMap Expr Nat
+  atoms  : Array Expr
+  list   : Expr
+  coeffs : Expr
+
+private unsafe def ptrEqAtomsMapImpl (a b : @& Std.HashMap Expr Nat) : Bool :=
+  ptrEq a b
+
+@[implemented_by ptrEqAtomsMapImpl]
+private def ptrEqAtomsMap (_ _ : @& Std.HashMap Expr Nat) : Bool := false
+
+private builtin_initialize atomsCacheRef : IO.Ref (Option AtomsCache) ← IO.mkRef none
+
+builtin_initialize Turbo.beforeRegionsFreed do atomsCacheRef.set none
+
+private def mkIntListExpr (as : Array Expr) : Expr :=
+  let nilExpr := mkApp (.const ``List.nil [Level.zero]) Lean.Int.mkType
+  let consFn := mkApp (.const ``List.cons [Level.zero]) Lean.Int.mkType
+  as.foldr (init := nilExpr) fun a acc => mkApp2 consFn a acc
+
+private def getAtomsCache : OmegaM AtomsCache := do
+  let m := (← getThe State).atoms
+  if let some cached ← atomsCacheRef.get then
+    if ptrEqAtomsMap cached.map m then
+      return cached
+  let sorted := m.toArray.qsort (·.2 < ·.2) |>.map (·.1)
+  let list := mkIntListExpr sorted
+  let coeffs := .app (.const ``Coeffs.ofList []) list
+  let cached : AtomsCache := { map := m, atoms := sorted, list, coeffs }
+  atomsCacheRef.set (some cached)
+  return cached
+
 /-- Run a computation in the `OmegaM` monad, starting with no recorded atoms. -/
-def OmegaM.run (m : OmegaM α) (cfg : OmegaConfig) : MetaM α :=
-  m.run' (∅ : Std.HashMap ..) |>.run' {} { cfg } |>.run'
+def OmegaM.run (m : OmegaM α) (cfg : OmegaConfig) : MetaM α := do
+  atomsCacheRef.set none
+  try
+    m.run' (∅ : Std.HashMap ..) |>.run' {} { cfg } |>.run'
+  finally
+    atomsCacheRef.set none
 
 /-- Retrieve the user-specified configuration options. -/
 def cfg : OmegaM OmegaConfig := do pure (← read).cfg
 
 /-- Retrieve the list of atoms. -/
 def atoms : OmegaM (Array Expr) := do
-  return (← getThe State).atoms.toArray.qsort (·.2 < ·.2) |>.map (·.1)
+  return (← getAtomsCache).atoms
 
 /-- Return the `Expr` representing the list of atoms. -/
-def atomsList : OmegaM Expr := do mkListLit (.const ``Int []) (← atoms).toList
+def atomsList : OmegaM Expr := do
+  if (← getOptions).hasTrace then
+    mkListLit (.const ``Int []) (← atoms).toList
+  else
+    return (← getAtomsCache).list
 
 /-- Return the `Expr` representing the list of atoms as a `Coeffs`. -/
 def atomsCoeffs : OmegaM Expr := do
-  return .app (.const ``Coeffs.ofList []) (← atomsList)
+  if (← getOptions).hasTrace then
+    return .app (.const ``Coeffs.ofList []) (← atomsList)
+  else
+    return (← getAtomsCache).coeffs
 
 /-- Run an `OmegaM` computation, restoring the state afterwards depending on the result. -/
 def commitWhen (t : OmegaM (α × Bool)) : OmegaM α := do
@@ -106,14 +150,16 @@ def withoutModifyingState (t : OmegaM α) : OmegaM α :=
 
 /-- Wrapper around `Expr.nat?` that also allows `Nat.cast`. -/
 def natCast? (n : Expr) : Option Nat :=
-  match n.getAppFnArgs with
-  | (``Nat.cast, #[_, _, n]) => n.nat?
+  if !n.isApp then n.nat?
+  else match_expr n with
+  | Nat.cast _ _ n => n.nat?
   | _ => n.nat?
 
 /-- Wrapper around `Expr.int?` that also allows `Nat.cast`. -/
 def intCast? (n : Expr) : Option Int :=
-  match n.getAppFnArgs with
-  | (``Nat.cast, #[_, _, n]) => n.nat?
+  if !n.isApp then n.int?
+  else match_expr n with
+  | Nat.cast _ _ n => n.nat?
   | _ => n.int?
 
 /--
@@ -122,13 +168,14 @@ If `groundNat? e = some n`, then `e` is definitionally equal to `OfNat.ofNat n`.
 -- We may want to replace this with an implementation using
 -- the internals of `simp (config := {ground := true})`
 partial def groundNat? (e : Expr) : Option Nat :=
-  match e.getAppFnArgs with
-  | (``Nat.cast, #[_, _, n]) => groundNat? n
-  | (``HAdd.hAdd, #[_, _, _, _, x, y]) => op (· + ·) x y
-  | (``HMul.hMul, #[_, _, _, _, x, y]) => op (· * ·) x y
-  | (``HSub.hSub, #[_, _, _, _, x, y]) => op (· - ·) x y
-  | (``HDiv.hDiv, #[_, _, _, _, x, y]) => op (· / ·) x y
-  | (``HPow.hPow, #[_, _, _, _, x, y]) => op (· ^ ·) x y
+  if !e.isApp then e.nat?
+  else match_expr e with
+  | Nat.cast _ _ n => groundNat? n
+  | HAdd.hAdd _ _ _ _ x y => op (· + ·) x y
+  | HMul.hMul _ _ _ _ x y => op (· * ·) x y
+  | HSub.hSub _ _ _ _ x y => op (· - ·) x y
+  | HDiv.hDiv _ _ _ _ x y => op (· / ·) x y
+  | HPow.hPow _ _ _ _ x y => op (· ^ ·) x y
   | _ => e.nat?
 where op (f : Nat → Nat → Nat) (x y : Expr) : Option Nat :=
   match groundNat? x, groundNat? y with
@@ -140,13 +187,14 @@ If `groundInt? e = some i`,
 then `e` is definitionally equal to the standard expression for `i`.
 -/
 partial def groundInt? (e : Expr) : Option Int :=
-  match e.getAppFnArgs with
-  | (``Nat.cast, #[_, _, n]) => groundNat? n
-  | (``HAdd.hAdd, #[_, _, _, _, x, y]) => op (· + ·) x y
-  | (``HMul.hMul, #[_, _, _, _, x, y]) => op (· * ·) x y
-  | (``HSub.hSub, #[_, _, _, _, x, y]) => op (· - ·) x y
-  | (``HDiv.hDiv, #[_, _, _, _, x, y]) => op (· / ·) x y
-  | (``HPow.hPow, #[_, _, _, _, x, y]) => match groundInt? x, groundNat? y with
+  if !e.isApp then e.int?
+  else match_expr e with
+  | Nat.cast _ _ n => groundNat? n
+  | HAdd.hAdd _ _ _ _ x y => op (· + ·) x y
+  | HMul.hMul _ _ _ _ x y => op (· * ·) x y
+  | HSub.hSub _ _ _ _ x y => op (· - ·) x y
+  | HDiv.hDiv _ _ _ _ x y => op (· / ·) x y
+  | HPow.hPow _ _ _ _ x y => match groundInt? x, groundNat? y with
     | some x', some y' => some (x' ^ y')
     | _, _ => none
   | _ => e.int?
@@ -245,11 +293,9 @@ Return its index, and, if it is new, a collection of interesting facts about the
   `b ≤ a ∧ ((a - b : Nat) : Int) = a - b ∨ a < b ∧ ((a - b : Nat) : Int) = 0`
 -/
 def lookup (e : Expr) : OmegaM (Nat × Option (List Expr)) := do
-  let c ← getThe State
   let e ← canon e
-  match c.atoms[e]? with
-  | some i => return (i, none)
-  | none =>
+  if let some i := (← getThe State).atoms[e]? then
+    return (i, none)
   trace[omega] "New atom: {e}"
   let facts ← analyzeAtom e
   if ← isTracingEnabledFor `omega then

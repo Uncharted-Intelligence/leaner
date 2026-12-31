@@ -20,7 +20,13 @@
     "compiler/src/library/used_constants.cpp",
     "compiler/src/library/weak_head.h",
     "compiler/src/runtime/turbo.c",
-    "compiler/src/runtime/turbo_compat.h"
+    "compiler/src/runtime/turbo_compat.h",
+    "compiler/src/kernel/const_cache.h",
+    "compiler/src/kernel/expr_share.h",
+    "compiler/src/kernel/kernel_lctx.h",
+    "compiler/src/library/import_constants.cpp",
+    "compiler/src/library/ir_bytecode.h",
+    "compiler/src/library/phashmap_lookup.h"
   ],
   "test_paths": [
     "compiler/tests/compile/betaRevBorrowedABI.lean",
@@ -256,7 +262,23 @@
     "compiler/tests/elab/typeclassLimitEstimates.lean",
     "compiler/tests/elab/kernelReductionStack.lean",
     "compiler/tests/elab/kernelReductionStack.lean.init.sh",
-    "compiler/tests/elab/kernelShortPaths.lean"
+    "compiler/tests/elab/kernelShortPaths.lean",
+    "compiler/tests/elab/w2_ir_vm.lean",
+    "compiler/tests/elab/w2_kernel_expr.lean",
+    "compiler/tests/elab/w2_kernel_tc.lean",
+    "compiler/tests/elab/w2_runtime_core.lean",
+    "compiler/tests/elab/w2_turbo_native.lean",
+    "compiler/tests/elab/w2_turbo_native.lean.init.sh",
+    "compiler/tests/elab/w3_discr_tree.lean",
+    "compiler/tests/elab/w3_elab_core.lean",
+    "compiler/tests/elab/w3_meta_core.lean",
+    "compiler/tests/elab/w3_parser_attrs.lean",
+    "compiler/tests/elab/w3_simp_core.lean",
+    "compiler/tests/elab/w3_synth_inst.lean",
+    "compiler/tests/elab/w3_tactics_omega.lean",
+    "compiler/tests/elab/w4_codegen.lean",
+    "compiler/tests/elab/w4_hotleaf.lean",
+    "compiler/tests/elab/w4_meta_profile.lean"
   ],
   "groups": [
     {
@@ -288,6 +310,21 @@
           "match": ">=4.33.0,<4.35.0",
           "file": "src/runtime/CMakeLists.txt",
           "patch": "overrides/4.33-4.34/G1-runtime-CMakeLists.txt.patch"
+        },
+        {
+          "match": ">=4.33.0,<4.34.0",
+          "file": "src/CMakeLists.txt",
+          "patch": "overrides/4.33/G1-CMakeLists.txt.patch"
+        },
+        {
+          "match": ">=4.34.0,<4.35.0",
+          "file": "src/CMakeLists.txt",
+          "patch": "overrides/4.34/G1-CMakeLists.txt.patch"
+        },
+        {
+          "match": ">=4.33.0,<4.35.0",
+          "file": "src/Lean/Shell.lean",
+          "patch": "overrides/4.33-4.34/G1-Shell.lean.patch"
         }
       ]
     },
@@ -298,7 +335,6 @@
       "files": [
         "src/kernel/kernel_exception.h",
         "src/runtime/interrupt.cpp",
-        "src/runtime/io.cpp",
         "src/runtime/process.cpp",
         "src/runtime/uv/event_loop.cpp",
         "src/Init/Tactics.lean",
@@ -327,6 +363,21 @@
           "match": ">=4.34.0,<4.35.0",
           "file": "src/Lean/Elab/Command.lean",
           "patch": "overrides/4.34/G2-Command.lean.patch"
+        },
+        {
+          "match": ">=4.33.0,<4.34.0",
+          "file": "src/Lean/Elab/Tactic/Basic.lean",
+          "patch": "overrides/4.33/G2-Tactic-Basic.lean.patch"
+        },
+        {
+          "match": ">=4.33.0,<4.34.0",
+          "file": "src/Lean/Elab/Term/TermElabM.lean",
+          "patch": "overrides/4.33/G2-TermElabM.lean.patch"
+        },
+        {
+          "match": ">=4.33.0,<4.35.0",
+          "file": "src/Lean/Elab/Tactic/Simp.lean",
+          "patch": "overrides/4.33-4.34/G2-Simp.lean.patch"
         }
       ]
     },
@@ -349,7 +400,10 @@
         "src/Lean/Attributes.lean",
         "src/Lean/ReducibilityAttrs.lean",
         "src/Lean/AuxRecursor.lean",
-        "src/Lean/ProjFns.lean"
+        "src/Lean/ProjFns.lean",
+        "src/Lean/EnvExtension.lean",
+        "src/Lean/KeyedDeclsAttribute.lean",
+        "src/Lean/Compiler/InitAttr.lean"
       ],
       "overrides": [
         {
@@ -361,6 +415,11 @@
           "match": ">=4.33.0,<4.34.0",
           "file": "src/Lean/Attributes.lean",
           "patch": "overrides/4.33/G3-Attributes.lean.patch"
+        },
+        {
+          "match": ">=4.33.0,<4.35.0",
+          "file": "src/Lean/Elab/Frontend.lean",
+          "patch": "overrides/4.33-4.34/G3-Frontend.lean.patch"
         }
       ]
     },
@@ -395,24 +454,23 @@
         "src/runtime/sharecommon.cpp",
         "src/runtime/stackinfo.cpp",
         "src/runtime/stackinfo.h",
-        "src/runtime/thread.cpp"
+        "src/runtime/thread.cpp",
+        "script/apply.lean",
+        "src/include/lean/lean.h",
+        "src/kernel/declaration.cpp",
+        "src/kernel/declaration.h",
+        "src/kernel/expr_eq_fn.h",
+        "src/kernel/inductive.cpp",
+        "src/kernel/inductive.h",
+        "src/kernel/level.h",
+        "src/library/scope_cache.h",
+        "src/runtime/alloc_tls.h",
+        "src/runtime/apply.cpp",
+        "src/runtime/io.cpp",
+        "src/runtime/sharecommon.h",
+        "src/runtime/utf8.cpp"
       ],
       "overrides": [
-        {
-          "match": ">=4.33.0,<4.33.1",
-          "file": "src/kernel/type_checker.h",
-          "patch": "overrides/4.33/G4-type_checker.h.patch"
-        },
-        {
-          "match": ">=4.33.0,<4.33.1",
-          "file": "src/kernel/type_checker.cpp",
-          "patch": "overrides/4.33/G4-type_checker.cpp.patch"
-        },
-        {
-          "match": ">=4.33.1,<4.35.0",
-          "file": "src/kernel/type_checker.cpp",
-          "patch": "overrides/4.34/G4-type_checker.cpp.patch"
-        },
         {
           "match": ">=4.33.0,<4.35.0",
           "file": "src/runtime/alloc.cpp",
@@ -421,7 +479,7 @@
         {
           "match": ">=4.33.0,<4.35.0",
           "file": "src/runtime/mimalloc.cpp",
-          "absent": true
+          "patch": "overrides/4.33-4.34/G4-mimalloc.cpp.patch"
         },
         {
           "match": ">=4.33.0,<4.33.1",
@@ -429,14 +487,89 @@
           "patch": "overrides/4.33/G4-object.cpp.patch"
         },
         {
-          "match": ">=4.33.1,<4.34.1",
+          "match": ">=4.33.0,<4.33.1",
+          "file": "src/runtime/sharecommon.cpp",
+          "patch": "overrides/4.33/G4-sharecommon.cpp.patch"
+        },
+        {
+          "match": ">=4.33.0,<4.35.0",
+          "file": "script/apply.lean",
+          "patch": "overrides/4.33-4.34/G4-apply.lean.patch"
+        },
+        {
+          "match": ">=4.33.0,<4.33.1",
+          "file": "src/include/lean/lean.h",
+          "patch": "overrides/4.33/G4-lean.h.patch"
+        },
+        {
+          "match": ">=4.33.1,<4.35.0",
+          "file": "src/include/lean/lean.h",
+          "patch": "overrides/4.34/G4-lean.h.patch"
+        },
+        {
+          "match": ">=4.33.0,<4.35.0",
+          "file": "src/kernel/expr_eq_fn.cpp",
+          "patch": "overrides/4.33-4.34/G4-expr_eq_fn.cpp.patch"
+        },
+        {
+          "match": ">=4.33.0,<4.34.0",
+          "file": "src/kernel/inductive.cpp",
+          "patch": "overrides/4.33/G4-inductive.cpp.patch"
+        },
+        {
+          "match": ">=4.33.0,<4.34.0",
+          "file": "src/kernel/inductive.h",
+          "patch": "overrides/4.33/G4-inductive.h.patch"
+        },
+        {
+          "match": ">=4.33.0,<4.33.1",
+          "file": "src/kernel/instantiate.cpp",
+          "patch": "overrides/4.33/G4-instantiate.cpp.patch"
+        },
+        {
+          "match": ">=4.33.0,<4.34.0",
+          "file": "src/kernel/type_checker.h",
+          "patch": "overrides/4.33/G4-type_checker.h.patch"
+        },
+        {
+          "match": ">=4.33.0,<4.34.0",
+          "file": "src/kernel/type_checker.cpp",
+          "patch": "overrides/4.33/G4-type_checker.cpp.patch"
+        },
+        {
+          "match": ">=4.34.0,<4.35.0",
+          "file": "src/kernel/type_checker.cpp",
+          "patch": "overrides/4.34/G4-type_checker.cpp.patch"
+        },
+        {
+          "match": ">=4.33.0,<4.34.0",
+          "file": "src/library/instantiate_mvars.cpp",
+          "patch": "overrides/4.33/G4-instantiate_mvars.cpp.patch"
+        },
+        {
+          "match": ">=4.33.0,<4.35.0",
+          "file": "src/runtime/alloc_tls.h",
+          "patch": "overrides/4.33-4.34/G4-alloc_tls.h.patch"
+        },
+        {
+          "match": ">=4.33.0,<4.35.0",
+          "file": "src/runtime/apply.cpp",
+          "patch": "overrides/4.33-4.34/G4-apply.cpp.patch"
+        },
+        {
+          "match": ">=4.33.0,<4.35.0",
+          "file": "src/runtime/io.cpp",
+          "patch": "overrides/4.33-4.34/G4-io.cpp.patch"
+        },
+        {
+          "match": ">=4.33.1,<4.35.0",
           "file": "src/runtime/object.cpp",
           "patch": "overrides/4.34/G4-object.cpp.patch"
         },
         {
-          "match": ">=4.33.0,<4.33.1",
+          "match": ">=4.33.1,<4.35.0",
           "file": "src/runtime/sharecommon.cpp",
-          "patch": "overrides/4.33/G4-sharecommon.cpp.patch"
+          "patch": "overrides/4.34/G4-sharecommon.cpp.patch"
         }
       ]
     },
@@ -446,9 +579,20 @@
       "patch": "G5-ir-interp-used-consts.patch",
       "files": [
         "src/Lean/Compiler/IR/CompilerM.lean",
-        "src/library/ir_interpreter.cpp"
+        "src/library/ir_interpreter.cpp",
+        "src/Lean/Compiler/IR/Checker.lean",
+        "src/Lean/Compiler/IR/Sorry.lean",
+        "src/Lean/Compiler/LCNF/Check.lean",
+        "src/Lean/Compiler/LCNF/EmitC.lean",
+        "src/Lean/Compiler/LCNF/EmitUtil.lean"
       ],
-      "overrides": []
+      "overrides": [
+        {
+          "match": ">=4.33.0,<4.34.0",
+          "file": "src/library/ir_interpreter.cpp",
+          "patch": "overrides/4.33/G5-ir_interpreter.cpp.patch"
+        }
+      ]
     },
     {
       "id": "G6",
@@ -469,7 +613,19 @@
         "src/Lean/Meta/WHNF.lean",
         "src/Lean/Meta/Tactic/Replace.lean",
         "src/Lean/Meta/Tactic/Simp/Main.lean",
-        "src/Lean/Meta/Tactic/Simp/Rewrite.lean"
+        "src/Lean/Meta/Tactic/Simp/Rewrite.lean",
+        "src/Lean/LocalContext.lean",
+        "src/Lean/Meta/AbstractMVars.lean",
+        "src/Lean/Meta/Coe.lean",
+        "src/Lean/Meta/DiscrTree/Basic.lean",
+        "src/Lean/Meta/DiscrTree/Main.lean",
+        "src/Lean/Meta/HasAssignableMVar.lean",
+        "src/Lean/Meta/Instances.lean",
+        "src/Lean/Meta/KAbstract.lean",
+        "src/Lean/Meta/Transform.lean",
+        "src/Lean/Meta/Tactic/Simp/SimpTheorems.lean",
+        "src/Lean/Meta/Tactic/Simp/Simproc.lean",
+        "src/Lean/Meta/Tactic/Simp/Types.lean"
       ],
       "overrides": [
         {
@@ -491,6 +647,21 @@
           "match": ">=4.33.0,<4.35.0",
           "file": "src/Lean/Meta/WHNF.lean",
           "patch": "overrides/4.33-4.34/G6-WHNF.lean.patch"
+        },
+        {
+          "match": ">=4.33.0,<4.34.0",
+          "file": "src/Lean/Meta/DiscrTree/Main.lean",
+          "patch": "overrides/4.33/G6-DiscrTree-Main.lean.patch"
+        },
+        {
+          "match": ">=4.33.0,<4.35.0",
+          "file": "src/Lean/Meta/SynthInstance.lean",
+          "patch": "overrides/4.33-4.34/G6-SynthInstance.lean.patch"
+        },
+        {
+          "match": ">=4.33.0,<4.35.0",
+          "file": "src/Lean/Meta/Tactic/Simp/Simproc.lean",
+          "patch": "overrides/4.33-4.34/G6-Simproc.lean.patch"
         }
       ]
     },
@@ -506,9 +677,36 @@
         "src/Lean/Meta/LazyDiscrTree.lean",
         "src/Lean/Meta/Tactic/LibrarySearch.lean",
         "src/Lean/Meta/Tactic/Rewrites.lean",
-        "src/Lean/Meta/Tactic/SolveByElim.lean"
+        "src/Lean/Meta/Tactic/SolveByElim.lean",
+        "src/Lean/Elab/App.lean",
+        "src/Lean/Elab/Extra.lean",
+        "src/Lean/Elab/InfoTree/Main.lean",
+        "src/Lean/Elab/PreDefinition/Basic.lean",
+        "src/Lean/Elab/PreDefinition/Main.lean",
+        "src/Lean/Elab/Util.lean",
+        "src/Lean/Elab/Tactic/Omega/Core.lean",
+        "src/Lean/Elab/Tactic/Omega/OmegaM.lean",
+        "src/Lean/Elab/Tactic/Rewrite.lean",
+        "src/Lean/Meta/Tactic/Apply.lean",
+        "src/Lean/Meta/Tactic/Rewrite.lean"
       ],
-      "overrides": []
+      "overrides": [
+        {
+          "match": ">=4.33.0,<4.35.0",
+          "file": "src/Lean/Elab/App.lean",
+          "patch": "overrides/4.33-4.34/G7-App.lean.patch"
+        },
+        {
+          "match": ">=4.33.0,<4.35.0",
+          "file": "src/Lean/Elab/Tactic/Rewrite.lean",
+          "patch": "overrides/4.33-4.34/G7-Elab-Tactic-Rewrite.lean.patch"
+        },
+        {
+          "match": ">=4.33.0,<4.35.0",
+          "file": "src/Lean/Meta/Tactic/Apply.lean",
+          "patch": "overrides/4.33-4.34/G7-Apply.lean.patch"
+        }
+      ]
     },
     {
       "id": "G8",
@@ -522,7 +720,8 @@
         "src/lake/Lake/Build/Module.lean",
         "src/lake/Lake/Build/Trace.lean",
         "src/lake/Lake/CLI/Help.lean",
-        "src/lake/Lake/CLI/Main.lean"
+        "src/lake/Lake/CLI/Main.lean",
+        "src/lake/Lake/Build/Run.lean"
       ],
       "overrides": [
         {
@@ -544,6 +743,11 @@
           "match": ">=4.33.0,<4.35.0",
           "file": "src/lake/Lake/CLI/Main.lean",
           "patch": "overrides/4.33-4.34/G8-Main.lean.patch"
+        },
+        {
+          "match": ">=4.33.0,<4.35.0",
+          "file": "src/lake/Lake/Build/Run.lean",
+          "patch": "overrides/4.33-4.34/G8-Run.lean.patch"
         }
       ]
     }

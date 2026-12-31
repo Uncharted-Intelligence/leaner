@@ -3,6 +3,7 @@ Copyright (c) 2014 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 
 Author: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 */
 #pragma once
 #include <algorithm>
@@ -33,6 +34,8 @@ other Regular definitions used in a definition.
 
 Remark: the hint only affects performance. */
 enum class reducibility_hints_kind { Opaque, Abbreviation, Regular };
+unsigned reducibility_hints_get_height_core(object * o);
+
 class reducibility_hints : public object_ref {
     reducibility_hints(b_obj_arg o, bool b):object_ref(o, b) {}
     explicit reducibility_hints(object * r):object_ref(r) {}
@@ -43,7 +46,11 @@ public:
     reducibility_hints_kind kind() const { return static_cast<reducibility_hints_kind>(obj_tag(raw())); }
     bool is_regular() const { return kind() == reducibility_hints_kind::Regular; }
     bool is_abbrev() const { return kind() == reducibility_hints_kind::Abbreviation; }
-    unsigned get_height() const;
+    unsigned get_height() const {
+        unsigned r = is_regular() ? lean_ctor_get_uint32(raw(), 0) : 0;
+        lean_assert(r == reducibility_hints_get_height_core(raw()));
+        return r;
+    }
 };
 
 /** Given h1 and h2 the hints for definitions f1 and f2, then

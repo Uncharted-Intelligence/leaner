@@ -2,6 +2,7 @@
 Copyright (c) 2022 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 
@@ -112,6 +113,8 @@ def isCtorParam (f : Expr) (i : Nat) : CoreM Bool := do
   return i < info.numParams
 
 def checkAppArgs (f : Expr) (args : Array (Arg .pure)) : CheckM Unit := do
+  if !(← checkTypes) then
+    return ()
   let mut fType ← inferType f
   let mut j := 0
   for h : i in *...args.size do

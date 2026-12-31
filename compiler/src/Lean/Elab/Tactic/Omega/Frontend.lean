@@ -35,10 +35,11 @@ declare_config_elab elabOmegaConfig Lean.Meta.Omega.OmegaConfig
 
 /-- Match on the two defeq expressions for successor: `n+1`, `n.succ`. -/
 def succ? (e : Expr) : Option Expr :=
-  match e.getAppFnArgs with
-  | (``Nat.succ, #[n]) => some n
-  | (``HAdd.hAdd, #[_, _, _, _, a, b]) => do
-     if b == toExpr (1 : Nat) then some a else none
+  if !e.isApp then none
+  else match_expr e with
+  | Nat.succ n => some n
+  | HAdd.hAdd _ _ _ _ a b =>
+    if b == toExpr (1 : Nat) then some a else none
   | _ => none
 
 /--
@@ -69,51 +70,78 @@ structure MetaProblem where
   /-- Facts which have already been processed; we keep these to avoid duplicates. -/
   processedFacts : Std.HashSet Expr := ∅
 
+private def mkOmegaNatCast (a : Expr) : Expr :=
+  mkApp3 (.const ``Nat.cast [Level.zero]) Lean.Int.mkType Lean.Int.mkInstNatCast a
+
+private def mkEvalExpr (lc : LinearCombo) (v : Expr) : Expr :=
+  mkApp2 (.const ``LinearCombo.eval []) (toExpr lc) v
+
+private def mkIntEqReflWithExpectedType (a b : Expr) : Expr :=
+  mkExpectedPropHint (mkApp2 (.const ``Eq.refl [Level.one]) Lean.Int.mkType a) (Lean.mkIntEq a b)
+
+private def mkIntListFrom (as : Array Expr) (start : Nat) : Expr := Id.run do
+  let nilExpr := mkApp (.const ``List.nil [Level.zero]) Lean.Int.mkType
+  let consFn := mkApp (.const ``List.cons [Level.zero]) Lean.Int.mkType
+  let mut acc := nilExpr
+  let mut i := as.size
+  while i > start do
+    i := i - 1
+    acc := mkApp2 consFn as[i]! acc
+  return acc
+
 /-- Construct the `rfl` proof that `lc.eval atoms = e`. -/
 def mkEvalRflProof (e : Expr) (lc : LinearCombo) : OmegaM Expr := do
-  mkEqReflWithExpectedType e (mkApp2 (.const ``LinearCombo.eval []) (toExpr lc) (← atomsCoeffs))
+  if (← getOptions).hasTrace then
+    mkEqReflWithExpectedType e (mkApp2 (.const ``LinearCombo.eval []) (toExpr lc) (← atomsCoeffs))
+  else
+    return mkIntEqReflWithExpectedType e (mkEvalExpr lc (← atomsCoeffs))
 
 /-- If `e : Expr` is the `n`-th atom, construct the proof that
 `e = (coordinate n).eval atoms`. -/
 def mkCoordinateEvalAtomsEq (e : Expr) (n : Nat) : OmegaM Expr := do
+  if (← getOptions).hasTrace then
+    if n < 10 then
+      let atoms ← atoms
+      let tail ← mkListLit (.const ``Int []) atoms[n<...*].toArray.toList
+      let lem := .str ``LinearCombo s!"coordinate_eval_{n}"
+      return ← mkEqSymm (mkAppN (.const lem []) (atoms[*...=n].toArray.push tail))
+    else
+      let atoms ← atomsCoeffs
+      let n := toExpr n
+      let eq ← mkEqReflWithExpectedType e (mkApp2 (.const ``Coeffs.get []) atoms n)
+      return ← mkEqTrans eq (← mkEqSymm (mkApp2 (.const ``LinearCombo.coordinate_eval []) n atoms))
   if n < 10 then
-    let atoms ← atoms
-    let tail ← mkListLit (.const ``Int []) atoms[n<...*].toArray.toList
+    let as ← atoms
+    let tail := mkIntListFrom as (n + 1)
     let lem := .str ``LinearCombo s!"coordinate_eval_{n}"
-    mkEqSymm (mkAppN (.const lem []) (atoms[*...=n].toArray.push tail))
+    let prf := mkAppN (.const lem []) (as[*...=n].toArray.push tail)
+    let lhs := mkApp2 (.const ``LinearCombo.eval [])
+      (mkApp (.const ``LinearCombo.coordinate []) (toExpr n)) (← atomsCoeffs)
+    return mkApp4 (.const ``Eq.symm [Level.one]) Lean.Int.mkType lhs as[n]! prf
   else
     let atoms ← atomsCoeffs
-    let n := toExpr n
+    let nExpr := toExpr n
+    let getExpr := mkApp2 (.const ``Coeffs.get []) atoms nExpr
+    let evalExpr := mkApp2 (.const ``LinearCombo.eval [])
+      (mkApp (.const ``LinearCombo.coordinate []) nExpr) atoms
     -- Construct the `rfl` proof that `e = (atoms.get? n).getD 0`
-    let eq ← mkEqReflWithExpectedType e (mkApp2 (.const ``Coeffs.get []) atoms n)
-    mkEqTrans eq (← mkEqSymm (mkApp2 (.const ``LinearCombo.coordinate_eval []) n atoms))
+    let eq := mkIntEqReflWithExpectedType e getExpr
+    let symm := mkApp4 (.const ``Eq.symm [Level.one]) Lean.Int.mkType evalExpr getExpr
+      (mkApp2 (.const ``LinearCombo.coordinate_eval []) nExpr atoms)
+    return mkApp6 (.const ``Eq.trans [Level.one]) Lean.Int.mkType e getExpr evalExpr eq symm
 
 /-- Construct the linear combination (and its associated proof and new facts) for an atom. -/
 def mkAtomLinearCombo (e : Expr) : OmegaM (LinearCombo × OmegaM Expr × List Expr) := do
   let (n, facts) ← lookup e
   return ⟨LinearCombo.coordinate n, mkCoordinateEvalAtomsEq e n, facts.getD ∅⟩
 
-/-- The sides of the equation `h` proves, as `mkEqTrans` and `mkEqSymm` read them. -/
-private def eqSides (h : Expr) : MetaM (Expr × Expr) := do
-  let some (_, a, b) := (← whnfD (← inferType h)).eq? | throwError "omega: equation expected, got{indentExpr h}"
-  return (a, b)
-
-/-- `mkEqTrans (← mkAppM thm hyps) (← mkEqSymm eval)` for a congruence theorem over `Int` whose implicit arguments
-are the sides of its hypotheses, which are `Eq` proofs: the sides are read off the hypotheses' types rather than
-found by unification, and the terms are the ones `mkAppM`, `mkEqTrans` and `mkEqSymm` build. While a trace is on,
-it calls them, as Lean does, since their unifications show in it (B266). -/
-private def mkCongrTrans (thm : Name) (hyps : Array Expr) (eval : Expr) : MetaM Expr := do
-  if (← getOptions).hasTrace then
-    return ← mkEqTrans (← mkAppM thm hyps) (← mkEqSymm eval)
-  let mut sides := #[]
-  for h in hyps do
-    let (a, b) ← eqSides h
-    sides := sides.push a |>.push b
-  let congr := mkAppN (.const thm []) (sides ++ hyps)
-  let (a, b) ← eqSides congr
-  let (c, d) ← eqSides eval
-  let symm := mkApp4 (.const ``Eq.symm [Level.one]) (.const ``Int []) c d eval
-  return mkApp6 (.const ``Eq.trans [Level.one]) (.const ``Int []) a b c congr symm
+/-- Directly build `Eq.trans congr (Eq.symm eval)` over `Int` given the known sides `lhs = mid`
+(for `congr`) and `rhs = mid` (for `eval`), without calling `inferType` or `whnfD`.
+Callers check `(← getOptions).hasTrace` first to take Lean's `mkAppM`/`mkEqTrans`/`mkEqSymm` path
+while a trace is on (B266). -/
+@[inline] private def mkIntCongrTrans (lhs mid rhs congr eval : Expr) : Expr :=
+  let symm := mkApp4 (.const ``Eq.symm [Level.one]) Lean.Int.mkType rhs mid eval
+  mkApp6 (.const ``Eq.trans [Level.one]) Lean.Int.mkType lhs mid rhs congr symm
 
 mutual
 
@@ -126,15 +154,12 @@ I tried using a pointer based cache,
 but there was never enough subexpression sharing to make it effective.
 -/
 partial def asLinearCombo (e : Expr) : OmegaM (LinearCombo × OmegaM Expr × List Expr) := do
-  let cache ← get
-  match cache.get? e with
-  | some (lc, prf) =>
+  if let some (lc, prf) := (← getThe Cache).get? e then
     trace[omega] "Found in cache: {e}"
     return (lc, prf, ∅)
-  | none =>
-    let (lc, proof, r) ← asLinearComboImpl e
-    modifyThe Cache fun cache => (cache.insert e (lc, proof.run' cache))
-    pure (lc, proof, r)
+  let (lc, proof, r) ← asLinearComboImpl e
+  modifyThe Cache fun cache => cache.insert e (lc, proof.run' (∅ : Std.HashMap ..))
+  pure (lc, proof, r)
 
 /--
 Translates an expression into a `LinearCombo`.
@@ -153,42 +178,67 @@ We also transform the expression as we descend into it:
 -/
 partial def asLinearComboImpl (e : Expr) : OmegaM (LinearCombo × OmegaM Expr × List Expr) := do
   trace[omega] "processing {e}"
-  match groundInt? e with
-  | some i =>
-    let lc := {const := i}
+  if let some i := e.int? then
+    let lc := { const := i }
     return ⟨lc, mkEvalRflProof e lc, ∅⟩
-  | none =>
-    if e.isFVar then
-      if let some v ← e.fvarId!.getValue? then
-        rewrite e (← mkEqReflWithExpectedType e v)
-      else
-        mkAtomLinearCombo e
-    else match e.getAppFnArgs with
-  | (``HAdd.hAdd, #[_, _, _, _, e₁, e₂]) => do
+  if !e.hasFVar && !e.hasMVar then
+    if let some i := groundInt? e then
+      let lc := { const := i }
+      return ⟨lc, mkEvalRflProof e lc, ∅⟩
+  if e.isFVar then
+    if let some v ← e.fvarId!.getValue? then
+      rewriteTo e v (mkIntEqReflWithExpectedType e v)
+    else
+      mkAtomLinearCombo e
+  else if !e.isApp then
+    mkAtomLinearCombo e
+  else match_expr e with
+  | HAdd.hAdd _ _ _ _ e₁ e₂ => do
     let (l₁, prf₁, facts₁) ← asLinearCombo e₁
     let (l₂, prf₂, facts₂) ← asLinearCombo e₂
+    let l := l₁ + l₂
     let prf : OmegaM Expr := do
-      let add_eval :=
-        mkApp3 (.const ``LinearCombo.add_eval []) (toExpr l₁) (toExpr l₂) (← atomsCoeffs)
-      let (h₁, h₂) := (← prf₁, ← prf₂)
-      mkCongrTrans ``Int.add_congr #[h₁, h₂] add_eval
-    pure (l₁ + l₂, prf, facts₁ ++ facts₂)
-  | (``HSub.hSub, #[_, _, _, _, e₁, e₂]) => do
+      let v ← atomsCoeffs
+      let add_eval := mkApp3 (.const ``LinearCombo.add_eval []) (toExpr l₁) (toExpr l₂) v
+      let h₁ ← prf₁
+      let h₂ ← prf₂
+      if (← getOptions).hasTrace then
+        return ← mkEqTrans (← mkAppM ``Int.add_congr #[h₁, h₂]) (← mkEqSymm add_eval)
+      let b := mkEvalExpr l₁ v
+      let d := mkEvalExpr l₂ v
+      let congr := mkApp6 (.const ``Int.add_congr []) e₁ b e₂ d h₁ h₂
+      return mkIntCongrTrans (Lean.mkIntAdd e₁ e₂) (Lean.mkIntAdd b d) (mkEvalExpr l v) congr add_eval
+    pure (l, prf, facts₁ ++ facts₂)
+  | HSub.hSub _ _ _ _ e₁ e₂ => do
     let (l₁, prf₁, facts₁) ← asLinearCombo e₁
     let (l₂, prf₂, facts₂) ← asLinearCombo e₂
+    let l := l₁ - l₂
     let prf : OmegaM Expr := do
-      let sub_eval :=
-        mkApp3 (.const ``LinearCombo.sub_eval []) (toExpr l₁) (toExpr l₂) (← atomsCoeffs)
-      let (h₁, h₂) := (← prf₁, ← prf₂)
-      mkCongrTrans ``Int.sub_congr #[h₁, h₂] sub_eval
-    pure (l₁ - l₂, prf, facts₁ ++ facts₂)
-  | (``Neg.neg, #[_, _, e']) => do
+      let v ← atomsCoeffs
+      let sub_eval := mkApp3 (.const ``LinearCombo.sub_eval []) (toExpr l₁) (toExpr l₂) v
+      let h₁ ← prf₁
+      let h₂ ← prf₂
+      if (← getOptions).hasTrace then
+        return ← mkEqTrans (← mkAppM ``Int.sub_congr #[h₁, h₂]) (← mkEqSymm sub_eval)
+      let b := mkEvalExpr l₁ v
+      let d := mkEvalExpr l₂ v
+      let congr := mkApp6 (.const ``Int.sub_congr []) e₁ b e₂ d h₁ h₂
+      return mkIntCongrTrans (Lean.mkIntSub e₁ e₂) (Lean.mkIntSub b d) (mkEvalExpr l v) congr sub_eval
+    pure (l, prf, facts₁ ++ facts₂)
+  | Neg.neg _ _ e' => do
     let (l, prf, facts) ← asLinearCombo e'
+    let l' := -l
     let prf' : OmegaM Expr := do
-      let neg_eval := mkApp2 (.const ``LinearCombo.neg_eval []) (toExpr l) (← atomsCoeffs)
-      mkCongrTrans ``Int.neg_congr #[← prf] neg_eval
-    pure (-l, prf', facts)
-  | (``HMul.hMul, #[_, _, _, _, x, y]) =>
+      let v ← atomsCoeffs
+      let neg_eval := mkApp2 (.const ``LinearCombo.neg_eval []) (toExpr l) v
+      let h ← prf
+      if (← getOptions).hasTrace then
+        return ← mkEqTrans (← mkAppM ``Int.neg_congr #[h]) (← mkEqSymm neg_eval)
+      let b := mkEvalExpr l v
+      let congr := mkApp3 (.const ``Int.neg_congr []) e' b h
+      return mkIntCongrTrans (Lean.mkIntNeg e') (Lean.mkIntNeg b) (mkEvalExpr l' v) congr neg_eval
+    pure (l', prf', facts)
+  | HMul.hMul _ _ _ _ x y =>
     -- If we decide not to expand out the multiplication,
     -- we have to revert the `OmegaM` state so that any new facts about the factors
     -- can still be reported when they are visited elsewhere.
@@ -196,68 +246,94 @@ partial def asLinearComboImpl (e : Expr) : OmegaM (LinearCombo × OmegaM Expr ×
       let (xl, xprf, xfacts) ← asLinearCombo x
       let (yl, yprf, yfacts) ← asLinearCombo y
       if xl.coeffs.isZero ∨ yl.coeffs.isZero then
+        let l := LinearCombo.mul xl yl
         let prf : OmegaM Expr := do
+          let v ← atomsCoeffs
           let h ← mkDecideProof (mkApp2 (.const ``Or [])
             (.app (.const ``Coeffs.isZero []) (toExpr xl.coeffs))
             (.app (.const ``Coeffs.isZero []) (toExpr yl.coeffs)))
-          let mul_eval :=
-            mkApp4 (.const ``LinearCombo.mul_eval []) (toExpr xl) (toExpr yl) (← atomsCoeffs) h
-          let (h₁, h₂) := (← xprf, ← yprf)
-          mkCongrTrans ``Int.mul_congr #[h₁, h₂] mul_eval
-        pure (some (LinearCombo.mul xl yl, prf, xfacts ++ yfacts), true)
+          let mul_eval := mkApp4 (.const ``LinearCombo.mul_eval []) (toExpr xl) (toExpr yl) v h
+          let h₁ ← xprf
+          let h₂ ← yprf
+          if (← getOptions).hasTrace then
+            return ← mkEqTrans (← mkAppM ``Int.mul_congr #[h₁, h₂]) (← mkEqSymm mul_eval)
+          let b := mkEvalExpr xl v
+          let d := mkEvalExpr yl v
+          let congr := mkApp6 (.const ``Int.mul_congr []) x b y d h₁ h₂
+          return mkIntCongrTrans (Lean.mkIntMul x y) (Lean.mkIntMul b d) (mkEvalExpr l v) congr mul_eval
+        pure (some (l, prf, xfacts ++ yfacts), true)
       else
         pure (none, false)
     match r? with
     | some r => pure r
     | none => mkAtomLinearCombo e
-  | (``HMod.hMod, #[_, _, _, _, n, k]) =>
+  | HMod.hMod _ _ _ _ n k =>
     match groundNat? k with
     | some k' => do
       let k' := toExpr (k' : Int)
-      rewrite (← mkAppM ``HMod.hMod #[n, k']) (mkApp2 (.const ``Int.emod_def []) n k')
+      if (← getOptions).hasTrace then
+        rewrite (← mkAppM ``HMod.hMod #[n, k']) (mkApp2 (.const ``Int.emod_def []) n k')
+      else
+        let lhs := Lean.mkIntMod n k'
+        let rhs := Lean.mkIntSub n (Lean.mkIntMul k' (Lean.mkIntDiv n k'))
+        rewriteTo lhs rhs (mkApp2 (.const ``Int.emod_def []) n k')
     | none => mkAtomLinearCombo e
-  | (``HDiv.hDiv, #[_, _, _, _, x, z]) =>
+  | HDiv.hDiv _ _ _ _ x z =>
     match groundInt? z with
-    | some 0 => rewrite e (mkApp (.const ``Int.ediv_zero []) x)
+    | some 0 => rewriteTo e (Lean.mkIntLit 0) (mkApp (.const ``Int.ediv_zero []) x)
     | some i => do
-      let e' ← mkAppM ``HDiv.hDiv #[x, toExpr i]
+      let e' ← if (← getOptions).hasTrace then mkAppM ``HDiv.hDiv #[x, toExpr i] else pure (Lean.mkIntDiv x (toExpr i))
       if i < 0 then
-        rewrite e' (mkApp2 (.const ``Int.ediv_neg []) x (toExpr (-i)))
+        let negI := toExpr (-i)
+        rewriteTo e' (Lean.mkIntNeg (Lean.mkIntDiv x negI)) (mkApp2 (.const ``Int.ediv_neg []) x negI)
       else
         mkAtomLinearCombo e'
     | _ => mkAtomLinearCombo e
-  | (``Min.min, #[_, _, a, b]) =>
+  | Min.min _ _ a b =>
     if (← cfg).splitMinMax then
       rewrite e (mkApp2 (.const ``Int.min_def []) a b)
     else
       mkAtomLinearCombo e
-  | (``Max.max, #[_, _, a, b]) =>
+  | Max.max _ _ a b =>
     if (← cfg).splitMinMax then
       rewrite e (mkApp2 (.const ``Int.max_def []) a b)
     else
       mkAtomLinearCombo e
-  | (``HPow.hPow, #[_, _, _, _, b, k]) =>
+  | HPow.hPow _ _ _ _ b k =>
     match succ? k with /- match for `e+1` and `e.succ` -/
     | none => mkAtomLinearCombo e
     | some k' =>
         match groundInt? b with
         | some _ => rewrite e (mkApp2 (.const ``Int.pow_succ []) b k')
         | none => mkAtomLinearCombo e
-  | (``Nat.cast, #[α, i, n]) =>
+  | Nat.cast α i n =>
       match_expr α with
       | Int => handleNatCast e i n
       | _ => mkAtomLinearCombo e
-  | (``Prod.fst, #[α, β, p]) => match p with
+  | Prod.fst α β p => match p with
     | .app (.app (.app (.app (.const ``Prod.mk [u, v]) _) _) x) y =>
-      rewrite e (mkApp4 (.const ``Prod.fst_mk [u, v]) α x β y)
+      rewriteTo e x (mkApp4 (.const ``Prod.fst_mk [u, v]) α x β y)
     | _ => mkAtomLinearCombo e
-  | (``Prod.snd, #[α, β, p]) => match p with
+  | Prod.snd α β p => match p with
     | .app (.app (.app (.app (.const ``Prod.mk [u, v]) _) _) x) y =>
-      rewrite e (mkApp4 (.const ``Prod.snd_mk [u, v]) α x β y)
+      rewriteTo e y (mkApp4 (.const ``Prod.snd_mk [u, v]) α x β y)
     | _ => mkAtomLinearCombo e
-  | (``Int.negSucc, #[n]) => rewrite e (mkApp (.const ``Int.negSucc_eq []) n)
+  | Int.negSucc n =>
+    rewriteTo e (Lean.mkIntNeg (Lean.mkIntAdd (mkOmegaNatCast n) (Lean.mkIntLit 1)))
+      (mkApp (.const ``Int.negSucc_eq []) n)
   | _ => mkAtomLinearCombo e
 where
+  /--
+  Apply a rewrite rule `rw : lhs = rhs` with known `rhs`, avoiding `inferType` and `whnfD`.
+  -/
+  rewriteTo (lhs rhs rw : Expr) : OmegaM (LinearCombo × OmegaM Expr × List Expr) := do
+    trace[omega] "rewriting {lhs} to {rhs} via {rw}"
+    let (lc, prf, facts) ← asLinearCombo rhs
+    let prf' : OmegaM Expr := do
+      let v ← atomsCoeffs
+      let target := mkEvalExpr lc v
+      return mkApp6 (.const ``Eq.trans [Level.one]) Lean.Int.mkType lhs rhs target rw (← prf)
+    pure (lc, prf', facts)
   /--
   Apply a rewrite rule to an expression, and interpret the result as a `LinearCombo`.
   (We're not rewriting any subexpressions here, just the top level, for efficiency.)
@@ -274,78 +350,99 @@ where
     match n with
     | .fvar h =>
       if let some v ← h.getValue? then
-        rewrite e (← mkEqReflWithExpectedType e
-          (mkApp3 (.const ``Nat.cast [0]) (.const ``Int []) i v))
+        let rhs := mkApp3 (.const ``Nat.cast [0]) Lean.Int.mkType i v
+        rewriteTo e rhs (mkIntEqReflWithExpectedType e rhs)
       else
         mkAtomLinearCombo e
-    | _ => match n.getAppFnArgs with
-    | (``Nat.succ, #[n]) => rewrite e (.app (.const ``Int.natCast_succ []) n)
-    | (``HAdd.hAdd, #[_, _, _, _, a, b]) => rewrite e (mkApp2 (.const ``Int.natCast_add []) a b)
-    | (``HMul.hMul, #[_, _, _, _, a, b]) =>
-      let (lc, prf, r) ← rewrite e (mkApp2 (.const ``Int.natCast_mul []) a b)
+    | _ => if !n.isApp then mkAtomLinearCombo e else match_expr n with
+    | Nat.succ n =>
+      rewriteTo e (Lean.mkIntAdd (mkOmegaNatCast n) (Lean.mkIntLit 1))
+        (.app (.const ``Int.natCast_succ []) n)
+    | HAdd.hAdd _ _ _ _ a b =>
+      rewriteTo e (Lean.mkIntAdd (mkOmegaNatCast a) (mkOmegaNatCast b))
+        (mkApp2 (.const ``Int.natCast_add []) a b)
+    | HMul.hMul _ _ _ _ a b =>
+      let (lc, prf, r) ← rewriteTo e (Lean.mkIntMul (mkOmegaNatCast a) (mkOmegaNatCast b))
+        (mkApp2 (.const ``Int.natCast_mul []) a b)
       -- Add the fact that the multiplication is non-negative.
       pure (lc, prf, r.insert (mkApp2 (.const ``Int.ofNat_mul_nonneg []) a b))
-    | (``HDiv.hDiv, #[_, _, _, _, a, b]) => rewrite e (mkApp2 (.const ``Int.natCast_ediv []) a b)
-    | (``OfNat.ofNat, #[_, n, _]) => rewrite e (.app (.const ``Int.natCast_ofNat []) n)
-    | (``HMod.hMod, #[_, _, _, _, a, b]) => rewrite e (mkApp2 (.const ``Int.natCast_emod []) a b)
-    | (``HSub.hSub, #[_, _, _, _, mkApp6 (.const ``HSub.hSub _) _ _ _ _ a b, c]) =>
-      rewrite e (mkApp3 (.const ``Int.ofNat_sub_sub []) a b c)
-    | (``HPow.hPow, #[_, _, _, _, a, b]) =>
+    | HDiv.hDiv _ _ _ _ a b =>
+      rewriteTo e (Lean.mkIntDiv (mkOmegaNatCast a) (mkOmegaNatCast b))
+        (mkApp2 (.const ``Int.natCast_ediv []) a b)
+    | OfNat.ofNat _ n _ =>
+      let rhs := mkApp3 (.const ``OfNat.ofNat [Level.zero]) Lean.Int.mkType n (.app (.const ``instOfNat []) n)
+      rewriteTo e rhs (.app (.const ``Int.natCast_ofNat []) n)
+    | HMod.hMod _ _ _ _ a b =>
+      rewriteTo e (Lean.mkIntMod (mkOmegaNatCast a) (mkOmegaNatCast b))
+        (mkApp2 (.const ``Int.natCast_emod []) a b)
+    | HSub.hSub _ _ _ _ lhs c =>
+      match_expr lhs with
+      | HSub.hSub _ _ _ _ a b =>
+        rewriteTo e (mkOmegaNatCast (Lean.mkNatSub a (Lean.mkNatAdd b c)))
+          (mkApp3 (.const ``Int.ofNat_sub_sub []) a b c)
+      | _ => mkAtomLinearCombo e
+    | HPow.hPow _ _ _ _ a b =>
       match groundNat? a with
       | some _ => rewrite e (mkApp2 (.const ``Int.ofNat_pow []) a b)
       | none => mkAtomLinearCombo e
-    | (``Prod.fst, #[_, β, p]) => match p with
+    | Prod.fst _ β p => match p with
       | .app (.app (.app (.app (.const ``Prod.mk [0, v]) _) _) x) y =>
-        rewrite e (mkApp3 (.const ``Int.ofNat_fst_mk [v]) β x y)
+        rewriteTo e (mkOmegaNatCast x) (mkApp3 (.const ``Int.ofNat_fst_mk [v]) β x y)
       | _ => mkAtomLinearCombo e
-    | (``Prod.snd, #[α, _, p]) => match p with
+    | Prod.snd α _ p => match p with
       | .app (.app (.app (.app (.const ``Prod.mk [u, 0]) _) _) x) y =>
-        rewrite e (mkApp3 (.const ``Int.ofNat_snd_mk [u]) α x y)
+        rewriteTo e (mkOmegaNatCast y) (mkApp3 (.const ``Int.ofNat_snd_mk [u]) α x y)
       | _ => mkAtomLinearCombo e
-    | (``Min.min, #[_, _, a, b]) => rewrite e (mkApp2 (.const ``Int.ofNat_min []) a b)
-    | (``Max.max, #[_, _, a, b]) => rewrite e (mkApp2 (.const ``Int.ofNat_max []) a b)
-    | (``Int.toNat, #[n]) => rewrite e (mkApp (.const ``Int.toNat_eq_max []) n)
-    | (``HShiftLeft.hShiftLeft, #[_, _, _, _, a, b]) =>
+    | Min.min _ _ a b => rewrite e (mkApp2 (.const ``Int.ofNat_min []) a b)
+    | Max.max _ _ a b => rewrite e (mkApp2 (.const ``Int.ofNat_max []) a b)
+    | Int.toNat n => rewrite e (mkApp (.const ``Int.toNat_eq_max []) n)
+    | HShiftLeft.hShiftLeft _ _ _ _ a b =>
       rewrite e (mkApp2 (.const ``Int.ofNat_shiftLeft_eq []) a b)
-    | (``HShiftRight.hShiftRight, #[_, _, _, _, a, b]) =>
+    | HShiftRight.hShiftRight _ _ _ _ a b =>
       rewrite e (mkApp2 (.const ``Int.ofNat_shiftRight_eq_div_pow []) a b)
-    | (``Int.natAbs, #[n]) =>
+    | Int.natAbs n =>
       if (← cfg).splitNatAbs then
         rewrite e (mkApp (.const ``Int.ofNat_natAbs []) n)
       else
         mkAtomLinearCombo e
-    | (``Fin.val, #[n, x]) =>
+    | Fin.val n x =>
       handleFinVal e i n x
     | _ => mkAtomLinearCombo e
   handleFinVal (e i n x : Expr) : OmegaM (LinearCombo × OmegaM Expr × List Expr) := do
     match x with
     | .fvar h =>
       if let some v ← h.getValue? then
-        rewrite e (← mkEqReflWithExpectedType e
-          (mkApp3 (.const ``Nat.cast [0]) (.const ``Int []) i (mkApp2 (.const ``Fin.val []) n v)))
+        let rhs := mkApp3 (.const ``Nat.cast [0]) Lean.Int.mkType i (mkApp2 (.const ``Fin.val []) n v)
+        rewriteTo e rhs (mkIntEqReflWithExpectedType e rhs)
       else
         mkAtomLinearCombo e
-    | _ => match x.getAppFnArgs, n.nat? with
-      | (``HAdd.hAdd, #[_, _, _, _, a, b]), _ =>
+    | _ => if !x.isApp then mkAtomLinearCombo e else match_expr x with
+      | HAdd.hAdd _ _ _ _ a b =>
         rewrite e (mkApp3 (.const ``Fin.ofNat_val_add []) n a b)
-      | (``HMul.hMul, #[_, _, _, _, a, b]), _ =>
+      | HMul.hMul _ _ _ _ a b =>
         rewrite e (mkApp3 (.const ``Fin.ofNat_val_mul []) n a b)
-      | (``HSub.hSub, #[_, _, _, _, a, b]), some _ =>
-        -- Only do this rewrite if `n` is a numeral.
-        rewrite e (mkApp3 (.const ``Fin.ofNat_val_sub []) n a b)
-      | (``OfNat.ofNat, #[_, y, _]), some m =>
-        -- Only do this rewrite if `n` is a nonzero numeral.
-        if m = 0 then
-          mkAtomLinearCombo e
+      | HSub.hSub _ _ _ _ a b =>
+        if n.nat?.isSome then
+          -- Only do this rewrite if `n` is a numeral.
+          rewrite e (mkApp3 (.const ``Fin.ofNat_val_sub []) n a b)
         else
-          match y with
-          | .lit (.natVal y) =>
-            rewrite e (mkApp4 (.const ``Fin.ofNat_val_natCast [])
-              (toExpr (m - 1)) (toExpr y) (.lit (.natVal (y % m))) (← mkEqRefl (toExpr (y % m))))
-          | _ =>
-            -- This shouldn't happen, we obtained `y` from `OfNat.ofNat`
+          mkAtomLinearCombo e
+      | OfNat.ofNat _ y _ =>
+        match n.nat? with
+        | some m =>
+          -- Only do this rewrite if `n` is a nonzero numeral.
+          if m = 0 then
             mkAtomLinearCombo e
-      | _, _ => mkAtomLinearCombo e
+          else
+            match y with
+            | .lit (.natVal y) =>
+              rewrite e (mkApp4 (.const ``Fin.ofNat_val_natCast [])
+                (toExpr (m - 1)) (toExpr y) (.lit (.natVal (y % m))) (← mkEqRefl (toExpr (y % m))))
+            | _ =>
+              -- This shouldn't happen, we obtained `y` from `OfNat.ofNat`
+              mkAtomLinearCombo e
+        | none => mkAtomLinearCombo e
+      | _ => mkAtomLinearCombo e
 
 end
 namespace MetaProblem
@@ -369,7 +466,15 @@ def addIntEquality (p : MetaProblem) (h x : Expr) : OmegaM MetaProblem := do
   { p with
     facts := newFacts ++ p.facts
     problem := ← (p.problem.addEquality lc.const lc.coeffs
-      (some do mkEqTrans (← mkEqSymm (← prf)) h)) |>.solveEqualities }
+      (some do
+        let p ← prf
+        if (← getOptions).hasTrace then
+          mkEqTrans (← mkEqSymm p) h
+        else
+          let v ← atomsCoeffs
+          let lhs := mkEvalExpr lc v
+          let symm := mkApp4 (.const ``Eq.symm [Level.one]) Lean.Int.mkType x lhs p
+          return mkApp6 (.const ``Eq.trans [Level.one]) Lean.Int.mkType lhs x (Lean.mkIntLit 0) symm h)) |>.solveEqualities }
 
 /--
 Add an integer inequality to the `Problem`.
@@ -384,7 +489,14 @@ def addIntInequality (p : MetaProblem) (h y : Expr) : OmegaM MetaProblem := do
   { p with
     facts := newFacts ++ p.facts
     problem := ← (p.problem.addInequality lc.const lc.coeffs
-      (some do mkAppM ``le_of_le_of_eq #[h, (← prf)])) |>.solveEqualities }
+      (some do
+        let p ← prf
+        if (← getOptions).hasTrace then
+          mkAppM ``le_of_le_of_eq #[h, p]
+        else
+          let v ← atomsCoeffs
+          return mkAppN (.const ``le_of_le_of_eq [Level.zero])
+            #[Lean.Int.mkType, Lean.mkIntLit 0, y, mkEvalExpr lc v, Lean.Int.mkInstLE, h, p])) |>.solveEqualities }
 
 /-- Given a fact `h` with type `¬ P`, return a more useful fact obtained by pushing the negation. -/
 def pushNot (h P : Expr) : MetaM (Option Expr) := do
@@ -437,20 +549,64 @@ def pushNot (h P : Expr) : MetaM (Option Expr) := do
     | _ => return none
   | _ => return none
 
-/--
-Parse an `Expr` and extract facts, also returning the number of new facts found.
--/
-partial def addFact (p : MetaProblem) (h : Expr) : OmegaM (MetaProblem × Nat) := do
+private def addIntEqDirect (p : MetaProblem) (h x y : Expr) : OmegaM (MetaProblem × Nat) := do
+  match y.int? with
+  | some 0 => return (← p.addIntEquality h x, 1)
+  | _ => return (← p.addIntEquality (mkApp3 (.const ``Int.sub_eq_zero_of_eq []) x y h) (Lean.mkIntSub x y), 1)
+
+private def addIntLeDirect (p : MetaProblem) (h x y : Expr) : OmegaM (MetaProblem × Nat) := do
+  match x.int? with
+  | some 0 => return (← p.addIntInequality h y, 1)
+  | _ => return (← p.addIntInequality (mkApp3 (.const ``Int.sub_nonneg_of_le []) y x h) (Lean.mkIntSub y x), 1)
+
+private def addIntLtDirect (p : MetaProblem) (h x y : Expr) : OmegaM (MetaProblem × Nat) := do
+  let x1 := Lean.mkIntAdd x (Lean.mkIntLit 1)
+  return (← p.addIntInequality
+    (mkApp3 (.const ``Int.sub_nonneg_of_le []) y x1 (mkApp3 (.const ``Int.add_one_le_of_lt []) x y h))
+    (Lean.mkIntSub y x1), 1)
+
+private def addNatEqDirect (p : MetaProblem) (h x y : Expr) : OmegaM (MetaProblem × Nat) := do
+  let ix := mkOmegaNatCast x
+  let iy := mkOmegaNatCast y
+  addIntEqDirect p (mkApp3 (.const ``Int.ofNat_congr []) x y h) ix iy
+
+private def addNatLeDirect (p : MetaProblem) (h x y : Expr) : OmegaM (MetaProblem × Nat) := do
+  let ix := mkOmegaNatCast x
+  let iy := mkOmegaNatCast y
+  return (← p.addIntInequality
+    (mkApp3 (.const ``Int.sub_nonneg_of_le []) iy ix (mkApp3 (.const ``Int.ofNat_le_of_le []) x y h))
+    (Lean.mkIntSub iy ix), 1)
+
+private def addNatLtDirect (p : MetaProblem) (h x y : Expr) : OmegaM (MetaProblem × Nat) := do
+  let ix := mkOmegaNatCast x
+  let iy := mkOmegaNatCast y
+  addIntLtDirect p (mkApp3 (.const ``Int.ofNat_lt_of_lt []) x y h) ix iy
+
+private def addFinLeDirect (p : MetaProblem) (n h x y : Expr) : OmegaM (MetaProblem × Nat) := do
+  let vx := mkApp2 (.const ``Fin.val []) n x
+  let vy := mkApp2 (.const ``Fin.val []) n y
+  addNatLeDirect p (mkApp4 (.const ``Fin.val_le_of_le []) n x y h) vx vy
+
+private def addFinLtDirect (p : MetaProblem) (n h x y : Expr) : OmegaM (MetaProblem × Nat) := do
+  let vx1 := Lean.mkNatAdd (mkApp2 (.const ``Fin.val []) n x) (toExpr (1 : Nat))
+  let vy := mkApp2 (.const ``Fin.val []) n y
+  addNatLeDirect p (mkApp4 (.const ``Fin.val_add_one_le_of_lt []) n x y h) vx1 vy
+
+private partial def addFactWithType (p : MetaProblem) (h t : Expr) : OmegaM (MetaProblem × Nat) := do
   if ! p.problem.possible then
     return (p, 0)
   else
-    let t ← instantiateMVars (← whnfR (← inferType h))
+    let t ← instantiateMVars (← whnfR t)
     trace[omega] "adding fact: {t}"
     match t with
     | .forallE _ x y _ =>
       if ← pure t.isArrow <&&> isProp x <&&> isProp y then
-        p.addFact (mkApp4 (.const ``Decidable.not_or_of_imp []) x y
-          (.app (.const ``Classical.propDecidable []) x) h)
+        let h' := mkApp4 (.const ``Decidable.not_or_of_imp []) x y
+          (.app (.const ``Classical.propDecidable []) x) h
+        if (← cfg).splitDisjunctions then
+          return ({ p with disjunctions := p.disjunctions.insert h' }, 1)
+        else
+          return (p, 0)
       else
         trace[omega] "rejecting forall: it's not an arrow, or not propositional"
         return (p, 0)
@@ -458,65 +614,118 @@ partial def addFact (p : MetaProblem) (h : Expr) : OmegaM (MetaProblem × Nat) :
       match_expr t with
       | Eq α x y =>
         match_expr α with
-        | Int =>
-          match y.int? with
-          | some 0 => pure (← p.addIntEquality h x, 1)
-          | _ => p.addFact (mkApp3 (.const ``Int.sub_eq_zero_of_eq []) x y h)
-        | Nat => p.addFact (mkApp3 (.const ``Int.ofNat_congr []) x y h)
-        | Fin n => p.addFact (mkApp4 (.const ``Fin.val_congr []) n x y h)
+        | Int => addIntEqDirect p h x y
+        | Nat => addNatEqDirect p h x y
+        | Fin n =>
+          let vx := mkApp2 (.const ``Fin.val []) n x
+          let vy := mkApp2 (.const ``Fin.val []) n y
+          addNatEqDirect p (mkApp4 (.const ``Fin.val_congr []) n x y h) vx vy
         | _ => pure (p, 0)
       | LE.le α _ x y =>
         match_expr α with
-        | Int =>
-          match x.int? with
-          | some 0 => pure (← p.addIntInequality h y, 1)
-          | _ => p.addFact (mkApp3 (.const ``Int.sub_nonneg_of_le []) y x h)
-        | Nat => p.addFact (mkApp3 (.const ``Int.ofNat_le_of_le []) x y h)
-        | Fin n => p.addFact (mkApp4 (.const ``Fin.val_le_of_le []) n x y h)
+        | Int => addIntLeDirect p h x y
+        | Nat => addNatLeDirect p h x y
+        | Fin n => addFinLeDirect p n h x y
         | _ => pure (p, 0)
       | LT.lt α _ x y =>
         match_expr α with
-        | Int => p.addFact (mkApp3 (.const ``Int.add_one_le_of_lt []) x y h)
-        | Nat => p.addFact (mkApp3 (.const ``Int.ofNat_lt_of_lt []) x y h)
-        | Fin n => p.addFact (mkApp4 (.const ``Fin.val_add_one_le_of_lt []) n x y h)
+        | Int => addIntLtDirect p h x y
+        | Nat => addNatLtDirect p h x y
+        | Fin n => addFinLtDirect p n h x y
         | _ => pure (p, 0)
       | GT.gt α _ x y =>
         match_expr α with
-        | Int => p.addFact (mkApp3 (.const ``Int.lt_of_gt []) x y h)
-        | Nat => p.addFact (mkApp3 (.const ``Nat.lt_of_gt []) x y h)
-        | Fin n => p.addFact (mkApp4 (.const ``Fin.val_add_one_le_of_gt []) n x y h)
+        | Int => addIntLtDirect p (mkApp3 (.const ``Int.lt_of_gt []) x y h) y x
+        | Nat => addNatLtDirect p (mkApp3 (.const ``Nat.lt_of_gt []) x y h) y x
+        | Fin n =>
+          let vy1 := Lean.mkNatAdd (mkApp2 (.const ``Fin.val []) n y) (toExpr (1 : Nat))
+          let vx := mkApp2 (.const ``Fin.val []) n x
+          addNatLeDirect p (mkApp4 (.const ``Fin.val_add_one_le_of_gt []) n x y h) vy1 vx
         | _ => pure (p, 0)
       | GE.ge α _ x y =>
         match_expr α with
-        | Int => p.addFact (mkApp3 (.const ``Int.le_of_ge []) x y h)
-        | Nat => p.addFact (mkApp3 (.const ``Nat.le_of_ge []) x y h)
-        | Fin n => p.addFact (mkApp4 (.const ``Fin.val_le_of_ge []) n x y h)
+        | Int => addIntLeDirect p (mkApp3 (.const ``Int.le_of_ge []) x y h) y x
+        | Nat => addNatLeDirect p (mkApp3 (.const ``Nat.le_of_ge []) x y h) y x
+        | Fin n =>
+          let vy := mkApp2 (.const ``Fin.val []) n y
+          let vx := mkApp2 (.const ``Fin.val []) n x
+          addNatLeDirect p (mkApp4 (.const ``Fin.val_le_of_ge []) n x y h) vy vx
         | _ => pure (p, 0)
       | Ne α x y =>
         match_expr α with
-        | Int => p.addFact (mkApp3 (.const ``Int.lt_or_gt_of_ne []) x y h)
-        | Nat => p.addFact (mkApp3 (.const ``Nat.lt_or_gt_of_ne []) x y h)
+        | Int =>
+          if (← cfg).splitDisjunctions then
+            return ({ p with disjunctions := p.disjunctions.insert (mkApp3 (.const ``Int.lt_or_gt_of_ne []) x y h) }, 1)
+          else
+            return (p, 0)
+        | Nat =>
+          if (← cfg).splitDisjunctions then
+            return ({ p with disjunctions := p.disjunctions.insert (mkApp3 (.const ``Nat.lt_or_gt_of_ne []) x y h) }, 1)
+          else
+            return (p, 0)
         | _ => pure (p, 0)
       | Dvd.dvd α _ k x =>
         match_expr α with
-        | Int => p.addFact (mkApp3 (.const ``Int.emod_eq_zero_of_dvd []) k x h)
-        | Nat => p.addFact (mkApp3 (.const ``Nat.mod_eq_zero_of_dvd []) k x h)
+        | Int =>
+          addIntEqDirect p (mkApp3 (.const ``Int.emod_eq_zero_of_dvd []) k x h) (Lean.mkIntMod x k) (Lean.mkIntLit 0)
+        | Nat =>
+          let h' := mkApp3 (.const ``Nat.mod_eq_zero_of_dvd []) k x h
+          addFactWithType p h' (← inferType h')
         | _ => pure (p, 0)
-      | Not P => match ← pushNot h P with
-        | none => return (p, 0)
-        | some h' => p.addFact h'
-      | Prod.Lex _ _ _ _ _ _ => p.addFact (← mkAppM ``Prod.of_lex #[h])
+      | Not P => do
+        let P ← whnfR P
+        match P with
+        | .app _ _ =>
+          match_expr P with
+          | LT.lt α _ x y => match_expr α with
+            | Nat => addNatLeDirect p (mkApp3 (.const ``Nat.le_of_not_lt []) x y h) y x
+            | Int => addIntLeDirect p (mkApp3 (.const ``Int.le_of_not_lt []) x y h) y x
+            | Fin n => addFinLeDirect p n (mkApp4 (.const ``Fin.le_of_not_lt []) n x y h) y x
+            | _ => return (p, 0)
+          | LE.le α _ x y => match_expr α with
+            | Nat => addNatLtDirect p (mkApp3 (.const ``Nat.lt_of_not_le []) x y h) y x
+            | Int => addIntLtDirect p (mkApp3 (.const ``Int.lt_of_not_le []) x y h) y x
+            | Fin n => addFinLtDirect p n (mkApp4 (.const ``Fin.lt_of_not_le []) n x y h) y x
+            | _ => return (p, 0)
+          | Not P' =>
+            let h' := mkApp3 (.const ``Decidable.of_not_not []) P'
+              (.app (.const ``Classical.propDecidable []) P') h
+            addFactWithType p h' P'
+          | Or P₁ P₂ =>
+            let h' := mkApp3 (.const ``and_not_not_of_not_or []) P₁ P₂ h
+            let np₁ := mkApp (.const ``Not []) P₁
+            let np₂ := mkApp (.const ``Not []) P₂
+            let (p₁, n₁) ← addFactWithType p (mkApp3 (.const ``And.left []) np₁ np₂ h') np₁
+            let (p₂, n₂) ← addFactWithType p₁ (mkApp3 (.const ``And.right []) np₁ np₂ h') np₂
+            return (p₂, n₁ + n₂)
+          | _ =>
+            match ← pushNot h P with
+            | none => return (p, 0)
+            | some h' => addFactWithType p h' (← inferType h')
+        | _ =>
+          match ← pushNot h P with
+          | none => return (p, 0)
+          | some h' => addFactWithType p h' (← inferType h')
+      | Prod.Lex _ _ _ _ _ _ =>
+        let h' ← mkAppM ``Prod.of_lex #[h]
+        addFactWithType p h' (← inferType h')
       | And t₁ t₂ => do
-          let (p₁, n₁) ← p.addFact (mkApp3 (.const ``And.left []) t₁ t₂ h)
-          let (p₂, n₂) ← p₁.addFact (mkApp3 (.const ``And.right []) t₁ t₂ h)
+          let (p₁, n₁) ← addFactWithType p (mkApp3 (.const ``And.left []) t₁ t₂ h) t₁
+          let (p₂, n₂) ← addFactWithType p₁ (mkApp3 (.const ``And.right []) t₁ t₂ h) t₂
           return (p₂, n₁ + n₂)
       | Exists α P =>
-        p.addFact (mkApp3 (.const ``Exists.choose_spec [← getLevel α]) α P h)
+        let h' := mkApp3 (.const ``Exists.choose_spec [← getLevel α]) α P h
+        addFactWithType p h' (← inferType h')
       | Subtype α P =>
-        p.addFact (mkApp3 (.const ``Subtype.property [← getLevel α]) α P h)
+        let h' := mkApp3 (.const ``Subtype.property [← getLevel α]) α P h
+        addFactWithType p h' (← inferType h')
       | Iff P₁ P₂ =>
-        p.addFact (mkApp4 (.const ``Decidable.and_or_not_and_not_of_iff [])
-          P₁ P₂ (.app (.const ``Classical.propDecidable []) P₂) h)
+        let h' := mkApp4 (.const ``Decidable.and_or_not_and_not_of_iff [])
+          P₁ P₂ (.app (.const ``Classical.propDecidable []) P₂) h
+        if (← cfg).splitDisjunctions then
+          return ({ p with disjunctions := p.disjunctions.insert h' }, 1)
+        else
+          return (p, 0)
       | Or _ _ =>
         if (← cfg).splitDisjunctions then
           return ({ p with disjunctions := p.disjunctions.insert h }, 1)
@@ -524,6 +733,15 @@ partial def addFact (p : MetaProblem) (h : Expr) : OmegaM (MetaProblem × Nat) :
           return (p, 0)
       | _ => pure (p, 0)
     | _ => pure (p, 0)
+
+/--
+Parse an `Expr` and extract facts, also returning the number of new facts found.
+-/
+partial def addFact (p : MetaProblem) (h : Expr) : OmegaM (MetaProblem × Nat) := do
+  if ! p.problem.possible then
+    return (p, 0)
+  else
+    addFactWithType p h (← inferType h)
 
 /--
 Process all the facts in a `MetaProblem`, returning the new problem, and the number of new facts.

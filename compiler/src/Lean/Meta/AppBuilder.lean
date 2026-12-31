@@ -344,6 +344,19 @@ structure ObjectReads where
   levels : Array (LMVarId × Level) := #[]
   deriving Inhabited
 
+@[extern "lean_turbo_reads_hold"]
+private opaque readsHoldNative (reads : @& ObjectReads) (lctx : @& LocalContext) (mctx : @& MetavarContext) : Bool
+
+@[extern "lean_turbo_reads_of"]
+private opaque readsOfNative? (lctx : @& LocalContext) (mctx : @& MetavarContext) (seeds : @& Array Expr) :
+    Option ObjectReads
+
+private unsafe def nativeReadsEnabledUnsafe : Bool :=
+  hasTurboRuntime && unsafeBaseIO (IO.getEnv "LEANER_DISABLE_NATIVE_READS") != some "1"
+
+@[implemented_by nativeReadsEnabledUnsafe]
+private def nativeReadsEnabled : Bool := false
+
 private unsafe def sameObjectUnsafe {α : Type} (a b : @& α) : Bool := ptrEq a b
 
 @[implemented_by sameObjectUnsafe]
@@ -351,15 +364,18 @@ private def sameObject {α : Type} (_a _b : @& α) : Bool := false
 
 /-- Whether everything read is still the very same object. -/
 def ObjectReads.holds (reads : ObjectReads) (lctx : LocalContext) (mctx : MetavarContext) : Bool :=
-  reads.decls.all (fun d => match lctx.find? d.fvarId with
-    | some d' => sameObject d d'
-    | none => false) &&
-  reads.exprs.all (fun (m, v) => match mctx.eAssignment.find? m with
-    | some v' => sameObject v v'
-    | none => false) &&
-  reads.levels.all fun (m, v) => match mctx.lAssignment.find? m with
-    | some v' => sameObject v v'
-    | none => false
+  if nativeReadsEnabled then
+    readsHoldNative reads lctx mctx
+  else
+    reads.decls.all (fun d => match lctx.find? d.fvarId with
+      | some d' => sameObject d d'
+      | none => false) &&
+    reads.exprs.all (fun (m, v) => match mctx.eAssignment.find? m with
+      | some v' => sameObject v v'
+      | none => false) &&
+    reads.levels.all fun (m, v) => match mctx.lAssignment.find? m with
+      | some v' => sameObject v v'
+      | none => false
 
 /-- A traversal collecting `ObjectReads`. It fails on a metavariable without an assignment, and when it has spent its
 fuel, one unit for each subterm, universe level and local declaration it visits: `simp`'s rewrite memo runs it without
@@ -440,11 +456,14 @@ where
       return r
 
 /-- Everything `seeds` read, transitively, or `none` if a declaration is missing or a metavariable has no assignment:
-`readsWithin?` without a bound (no walk visits 2^62 objects). The linarith overlay (`overlays/linarith`) calls it from
-code compiled separately against this signature, so the signature stays (scripts/check-ir-abi.py); the heartbeats
-of its callers count the walk. -/
+`readsWithin?` without a bound (no walk visits 2^62 objects), accelerated natively when `nativeReadsEnabled`. The
+linarith overlay (`overlays/linarith`) calls it from code compiled separately against this signature, so the signature
+stays (scripts/check-ir-abi.py); the heartbeats of its callers count the walk. -/
 def readsOf? (lctx : LocalContext) (mctx : MetavarContext) (seeds : Array Expr) : Option ObjectReads :=
-  readsWithin? lctx mctx seeds (2 ^ 62)
+  if nativeReadsEnabled then
+    readsOfNative? lctx mctx seeds
+  else
+    readsWithin? lctx mctx seeds (2 ^ 62)
 
 /--
   Returns the application `constName xs`.

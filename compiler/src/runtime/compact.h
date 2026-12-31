@@ -6,7 +6,9 @@ Author: Leonardo de Moura
 Modified by Uncharted Intelligence for Leaner (see NOTICE).
 */
 #pragma once
+#include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 #include "runtime/object.h"
@@ -25,8 +27,12 @@ struct lib_info {
     std::string id;
 };
 
-/** Builds the sorted table of all currently loaded libraries. */
+/** Builds the sorted table of all currently loaded libraries (with stamped ids). */
 LEAN_EXPORT std::vector<lib_info> get_loaded_libs();
+/** Builds the sorted table of all currently loaded libraries with raw paths (no `stat` calls). */
+LEAN_EXPORT std::vector<lib_info> get_loaded_libs_raw();
+/** Appends file size/mtime metadata to a library path (no-op on Windows). */
+LEAN_EXPORT std::string stamp_lib_id(std::string const & path);
 
 /** A lightweight, non-owning view of a compacted region's address range, used as a cross-region
     pointer-relocation dependency. The owning buffer is managed on the Lean side (`CompactedRegion`),
@@ -40,16 +46,31 @@ struct region_view {
 
 class LEAN_EXPORT object_compactor {
     struct max_sharing_table;
-    friend struct max_sharing_hash;
-    friend struct max_sharing_eq;
-    lean::unordered_map<object*, object_offset, std::hash<object*>, std::equal_to<object*>> m_obj_table;
+    struct obj_table {
+        struct entry {
+            object * key;
+            object_offset val;
+        };
+        entry * m_entries = nullptr;
+        size_t  m_cap     = 0;
+        size_t  m_size    = 0;
+        obj_table() = default;
+        ~obj_table();
+        obj_table(obj_table const &) = delete;
+        obj_table & operator=(obj_table const &) = delete;
+        bool find(object * k, object_offset & out) const;
+        void insert(object * k, object_offset v);
+    private:
+        void grow();
+    };
+    obj_table m_obj_table;
     std::unique_ptr<max_sharing_table> m_max_sharing_table;
     // Scratch stack of child offsets, to avoid repeated stack allocs during recursion
     std::vector<object_offset> m_tmp;
     // Dependency regions sorted by `begin` address for binary search in `to_offset`
     std::vector<region_view> m_dep_regions;
-    // Sorted table of loaded libraries for closure function pointer mapping
-    std::vector<lib_info> m_libs;
+    // Most-recently-hit dependency region index in `to_offset`
+    size_t m_last_dep_idx = 0;
     // Buffer-relative byte offsets of every compacted closure's `m_fun` field
     std::vector<size_t> m_closure_offsets;
     bool m_allow_closures = false;
@@ -61,6 +82,7 @@ class LEAN_EXPORT object_compactor {
     void * m_end;
     void * m_capacity;
     size_t capacity() const { return static_cast<char*>(m_capacity) - static_cast<char*>(m_begin); }
+    void * alloc_uninit(size_t sz);
     object_offset save(object * o, object * new_o);
     object_offset save_max_sharing(object * o, object * new_o, size_t new_o_sz);
     object_offset to_offset(object * o);
@@ -135,6 +157,7 @@ class LEAN_EXPORT region_reader {
     void fix_promise(object * o);
     void fix_mpz(object * o);
     void fix_closure(object * o);
+    template<typename FixPtr> object * walk_with(FixPtr && fix_ptr);
 public:
     /* Creates a read context over the given just-mapped buffer. Does not take ownership of the
        buffer; see the class comment. */
@@ -157,6 +180,8 @@ them without reading their headers. When `prefetch` is set and `LEAN_OLEAN_PREFE
 environment, a background thread populates the region's pages.
 */
 LEAN_EXPORT void register_compacted_region(void * begin, size_t size, bool prefetch);
+/** Batch variant of `register_compacted_region` taking the registry lock once. */
+LEAN_EXPORT void register_compacted_regions(region_view const * regions, size_t count, bool prefetch);
 /** Removes a range registered with `register_compacted_region`; waits for any prefetch of it. */
 LEAN_EXPORT void unregister_compacted_region(void * begin, size_t size);
 /* Registers `hook` to run on the freeing thread before a compacted region is unregistered, while
@@ -167,10 +192,20 @@ LEAN_EXPORT void register_region_free_hook(void (*hook)());
 /** Scoped read access to the compacted region registry. */
 class LEAN_EXPORT compacted_region_lookup {
     bool m_locked;
+    uintptr_t m_min_begin;
+    uintptr_t m_max_span;
+    mutable uintptr_t m_last_begin;
+    mutable uintptr_t m_last_span;
+    bool contains_cold(uintptr_t addr) const;
 public:
     compacted_region_lookup();
     ~compacted_region_lookup();
     /** Returns true if `p` points into a registered compacted region. */
-    bool contains(void const * p) const;
+    bool contains(void const * p) const {
+        uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+        if (addr - m_last_begin < m_last_span) return true;
+        if (addr - m_min_begin >= m_max_span) return false;
+        return contains_cold(addr);
+    }
 };
 }

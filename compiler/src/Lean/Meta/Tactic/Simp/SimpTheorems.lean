@@ -2,6 +2,7 @@
 Copyright (c) 2020 Microsoft Corporation. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Leonardo de Moura
+Modified by Uncharted Intelligence for Leaner (see NOTICE).
 -/
 module
 prelude
@@ -446,12 +447,34 @@ private def mkSimpTheoremCore (origin : Origin) (e : Expr) (levelParams : Array 
         logWarning m!"'{origin.key}' is a 'rfl' simp theorem, unexpected resulting type{indentExpr type}"
   return { origin, keys, perm, post, levelParams, proof, priority := prio, rfl, backwardRfl }
 
+private unsafe def sameEnvUnsafe (a b : @& Environment) : Bool := ptrEq a b
+
+@[implemented_by sameEnvUnsafe]
+private def sameEnv (_a _b : @& Environment) : Bool := false
+
+/-- Cross-call cache for pure `mkSimpTheoremFromConst` (when `!inv`, `!checkLhs`,
+`!shouldPreprocess`, no env mutation, no diagnostics/tracing). Keyed by `(declName, useDefEqAttr)`
+under the exact immutable `Environment` object; `post` and `priority` are applied on hit. -/
+private builtin_initialize pureSimpThmCacheRef : IO.Ref (Option (Environment × Nat × PersistentHashMap (Name × Bool) SimpTheorem)) ← IO.mkRef none
+
+builtin_initialize Turbo.beforeRegionsFreed do pureSimpThmCacheRef.set none
+
 /--
 Creates a `SimpTheorem` from a global theorem.
 Because some theorems lead to multiple `SimpTheorems` (in particular conjunctions), returns an array.
 -/
 def mkSimpTheoremFromConst (declName : Name) (post := true) (inv := false)
     (prio : Nat := eval_prio default) (checkLhs : Bool := false) : MetaM (Array SimpTheorem) := do
+  let opts ← getOptions
+  let canCache := !inv && !checkLhs && !simp.rfl.checkTransparency.get opts &&
+    !(← isDiagnosticsEnabled) && !opts.hasTrace && !(← read).hasCustomCanUnfoldPredicate
+  let useDefEqAttr := backward.dsimp.useDefEqAttr.get opts
+  let envBefore ← getEnv
+  if canCache then
+    if let some (cachedEnv, _, map) ← pureSimpThmCacheRef.get then
+      if sameEnv cachedEnv envBefore then
+        if let some thm := map.find? (declName, useDefEqAttr) then
+          return #[{ thm with origin := .decl declName post false, post, priority := prio }]
   let cinfo ← getConstVal declName
   let us := cinfo.levelParams.map mkLevelParam
   let origin := .decl declName post inv
@@ -470,7 +493,17 @@ def mkSimpTheoremFromConst (declName : Name) (post := true) (inv := false)
         r := r.push <| (← do mkSimpTheoremCore origin (mkConst auxName us) #[] (mkConst auxName) post prio (noIndexAtArgs := false) (checkLhs := checkLhs))
       return r
     else
-      return #[← withoutExporting do mkSimpTheoremCore origin (mkConst declName us) #[] (mkConst declName) post prio (noIndexAtArgs := false) (checkLhs := checkLhs)]
+      let thm ← withoutExporting do mkSimpTheoremCore origin (mkConst declName us) #[] (mkConst declName) post prio (noIndexAtArgs := false) (checkLhs := checkLhs)
+      if canCache then
+        let envAfter ← getEnv
+        if sameEnv envBefore envAfter then
+          pureSimpThmCacheRef.modify fun cached =>
+            let (count, map) := match cached with
+              | some (cachedEnv, count, map) =>
+                if sameEnv cachedEnv envAfter && count < 4096 then (count + 1, map) else (1, {})
+              | none => (1, {})
+            some (envAfter, count, map.insert (declName, useDefEqAttr) thm)
+      return #[thm]
 
 def SimpTheorem.getValue (simpThm : SimpTheorem) : MetaM Expr := do
   if simpThm.proof.isConst && simpThm.levelParams.isEmpty then
@@ -729,8 +762,65 @@ def addSimpTheorem (ext : SimpExtension) (declName : Name) (post : Bool) (inv : 
     ext.add (SimpEntry.thm simpThm) attrKind
 
 
+private partial def eraseImportedCore (thmId : Origin)
+    (lemmaNames : PHashSet Origin) (toUnfold : PHashSet Name)
+    (erased : PHashSet Origin) (toUnfoldThms : PHashMap Name (Array Name)) :
+    PHashSet Origin × PHashSet Name × PHashSet Origin × PHashMap Name (Array Name) :=
+  let erased := erased.insert thmId
+  let lemmaNames := lemmaNames.erase thmId
+  match thmId with
+  | .decl declName .. =>
+    let toUnfold := toUnfold.erase declName
+    match toUnfoldThms.find? declName with
+    | some thms =>
+      thms.foldl (init := (lemmaNames, toUnfold, erased, toUnfoldThms)) fun (ln, tu, er, tut) n =>
+        eraseImportedCore (.decl n true false) ln tu er tut
+    | none => (lemmaNames, toUnfold, erased, toUnfoldThms)
+  | _ => (lemmaNames, toUnfold, erased, toUnfoldThms)
+
+private def addImportedSimpEntries (as : Array (Array (ScopedEnvExtension.Entry SimpEntry))) : SimpTheorems := Id.run do
+  let mut preCount := 0
+  let mut postCount := 0
+  for a in as do
+    for e in a do
+      if let .global (.thm t) := e then
+        if t.post then postCount := postCount + 1
+        else preCount := preCount + 1
+  let mut preEntries : Array (Array SimpTheoremKey × SimpTheorem) := Array.mkEmpty preCount
+  let mut postEntries : Array (Array SimpTheoremKey × SimpTheorem) := Array.mkEmpty postCount
+  let mut lemmaNames : PHashSet Origin := {}
+  let mut toUnfold : PHashSet Name := {}
+  let mut erased : PHashSet Origin := {}
+  let mut toUnfoldThms : PHashMap Name (Array Name) := {}
+  for a in as do
+    for e in a do
+      if let .global se := e then
+        match se with
+        | .thm t =>
+          if let some converseOrigin := t.origin.converse then
+            if lemmaNames.contains converseOrigin then
+              let (ln, tu, er, tut) := eraseImportedCore converseOrigin lemmaNames toUnfold erased toUnfoldThms
+              lemmaNames := ln
+              toUnfold := tu
+              erased := er
+              toUnfoldThms := tut
+          lemmaNames := lemmaNames.insert t.origin
+          if t.post then
+            postEntries := postEntries.push (t.keys, t)
+          else
+            preEntries := preEntries.push (t.keys, t)
+        | .toUnfold n =>
+          toUnfold := toUnfold.insert n
+        | .toUnfoldThms n thms =>
+          toUnfoldThms := toUnfoldThms.insert n thms
+  return {
+    pre := DiscrTree.insertImportedBulk preEntries
+    post := DiscrTree.insertImportedBulk postEntries
+    lemmaNames, toUnfold, erased, toUnfoldThms
+  }
+
 def mkSimpExt (name : Name := by exact decl_name%) : IO SimpExtension :=
-  registerSimpleScopedEnvExtension {
+  registerSimpleScopedEnvExtensionWithBulk {
     name     := name
     initial  := {}
     addEntry := fun d e => d.addSimpEntry e
@@ -744,7 +834,7 @@ def mkSimpExt (name : Name := by exact decl_name%) : IO SimpExtension :=
         | .toUnfoldThms n _ => n
       if isPrivateName declName then ⟨none, none, some e⟩
       else .uniform (some e)
-  }
+  } addImportedSimpEntries
 
 abbrev SimpExtensionMap := Std.HashMap Name SimpExtension
 

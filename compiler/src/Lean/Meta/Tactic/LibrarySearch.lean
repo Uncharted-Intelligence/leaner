@@ -201,15 +201,21 @@ private def addImport (name : Name) (c : AsyncConstantInfo) :
   -- Don't report lemmas from metaprogramming namespaces.
   if name.isMetaprogramming then return #[] else
   -- Only the signature is needed; this avoids blocking on async theorem bodies (lean4#13705).
-  forallTelescope c.toConstantVal.type fun _ type => do
+  let mkEntries (type : Expr) : MetaM (Array (InitEntry (Name × DeclMod))) := do
     let e ← InitEntry.fromExpr type (name, DeclMod.none)
-    let a := #[e]
     if e.key == .const ``Iff 2 then
-      let a := a.push (← e.mkSubEntry 0 (name, DeclMod.mp))
-      let a := a.push (← e.mkSubEntry 1 (name, DeclMod.mpr))
+      let mut a := Array.mkEmpty 3
+      a := a.push e
+      a := a.push (← e.mkSubEntry 0 (name, DeclMod.mp))
+      a := a.push (← e.mkSubEntry 1 (name, DeclMod.mpr))
       pure a
     else
-      pure a
+      pure #[e]
+  let ty := c.toConstantVal.type
+  if !ty.isForall && !ty.isMData then
+    mkEntries ty
+  else
+    forallTelescope ty fun _ type => mkEntries type
 
 /-- Process-global cache for the imported-declarations discrimination tree. This must *not* live in
 an environment extension: the snapshot used by `--incr-load` compacts the whole environment object
@@ -412,22 +418,33 @@ then tries to close subsequent goals using `solveByElim`.
 If `solveByElim` succeeds, `[]` is returned as the list of new subgoals,
 otherwise the full list of subgoals is returned.
 -/
-private def librarySearchLemma (cfg : ApplyConfig) (act : List MVarId → MetaM (List MVarId))
-    (allowFailure : MVarId → MetaM Bool) (cand : Candidate)  : MetaM (List MVarId) := do
+private def librarySearchLemma (profilerEnabled tracingEnabled : Bool) (cfg : ApplyConfig)
+    (act : List MVarId → MetaM (List MVarId))
+    (allowFailure : MVarId → MetaM Bool) (cand : Candidate) : MetaM (List MVarId) := do
   let ((goal, mctx), (name, mod)) := cand
-  let ppMod (mod : DeclMod) : MessageData :=
-        match mod with | .none => "" | .mp => " with mp" | .mpr => " with mpr"
-  withTraceNode `Tactic.librarySearch (fun _ => return m!"trying {name}{ppMod mod} ") do
+  let run : MetaM (List MVarId) := do
     setMCtx mctx
     let lem ← mkLibrarySearchLemma name mod
-    let newGoals ← profileitM Exception "librarySearch: apply" (← getOptions) do goal.apply lem cfg
+    let newGoals ← if profilerEnabled then
+      profileitM Exception "librarySearch: apply" (← getOptions) do goal.apply lem cfg
+    else
+      goal.apply lem cfg
     try
-      profileitM Exception "librarySearch: solve_by_elim" (← getOptions) do act newGoals
+      if profilerEnabled then
+        profileitM Exception "librarySearch: solve_by_elim" (← getOptions) do act newGoals
+      else
+        act newGoals
     catch _ =>
       if ← allowFailure goal then
         pure newGoals
       else
         failure
+  if tracingEnabled then
+    let ppMod (mod : DeclMod) : MessageData :=
+      match mod with | .none => "" | .mp => " with mp" | .mpr => " with mpr"
+    withTraceNode `Tactic.librarySearch (fun _ => return m!"trying {name}{ppMod mod} ") run
+  else
+    run
 
 /--
 Sequentially invokes a tactic `act` on each value in candidates on the current state.
@@ -511,11 +528,13 @@ private def librarySearch' (goal : MVarId)
   withTraceNode `Tactic.librarySearch (fun _ => return m!"{← goal.getType}") do
   profileitM Exception "librarySearch" (← getOptions) do
     let cfg : ApplyConfig := { allowSynthFailures := true }
+    let profilerEnabled := profiler.get (← getOptions)
+    let tracingEnabled ← isTracingEnabledFor `Tactic.librarySearch
     let shouldAbort ← mkHeartbeatCheck leavePercentHeartbeats
     let act := fun cand => do
         if ←shouldAbort then
           abortSpeculation
-        librarySearchLemma cfg tactic allowFailure cand
+        librarySearchLemma profilerEnabled tracingEnabled cfg tactic allowFailure cand
     -- First pass: search with droppedKeys (excludes star-indexed lemmas)
     let candidates ← shardCandidates (← librarySearchSymm libSearchFindDecls goal)
     match ← tryOnEach act candidates collectAll with

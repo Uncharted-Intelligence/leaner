@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import json
 import os
+import selectors
 import signal
 import subprocess
 import threading
@@ -53,8 +54,24 @@ from .errors import (
     LeanerTimeout,
     LeanerUsageError,
 )
-from .options import json_line, make_scratch, remove_scratch, strict_args
+from .options import make_scratch, remove_scratch, strict_args
 from .results import ProofState, ServerStats, StepResult, new_owner
+
+
+def _json_line_bytes(row: Mapping[str, Any], what: str) -> bytes:
+    """`row` as a compact UTF-8 JSONL line, or `LeanerUsageError` (B584, B660)."""
+    try:
+        return (
+            json.dumps(
+                row if type(row) is dict else dict(row),
+                ensure_ascii=False,
+                allow_nan=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            + b"\n"
+        )
+    except (TypeError, ValueError) as exc:  # UnicodeEncodeError is a ValueError
+        raise LeanerUsageError(f"{what} cannot be sent as JSON: {exc}") from exc
 
 
 def _as_names(value: object, field: str) -> tuple[str, ...]:
@@ -76,9 +93,11 @@ DEFAULT_IMPORTS = "Mathlib"
 # The status `lean --turbo --mode tactic` exits with when a tactic ignores cooperative
 # cancellation past its grace period: the conventional timeout status.
 _HARD_TIMEOUT_EXIT_CODE = 124
+_USE_POSIX_SELECTOR = os.name == "posix"
+_READ_CHUNK_BYTES = 65_536
 
 
-def _kill_process_group(process: subprocess.Popen[str]) -> None:
+def _kill_process_group(process: subprocess.Popen[Any]) -> None:
     """Kill a launcher and every checker descendant in its owned process group."""
 
     if os.name == "posix":
@@ -96,7 +115,7 @@ def _kill_process_group(process: subprocess.Popen[str]) -> None:
             pass
 
 
-def _abandon(process: subprocess.Popen[str], scratch: str | None) -> None:
+def _abandon(process: subprocess.Popen[Any], scratch: str | None) -> None:
     """A server's process and the directory made for it, when the server is lost without `close`, or the
     interpreter exits with it open: killed and removed, as `close` does (B661)."""
     _kill_process_group(process)
@@ -216,6 +235,7 @@ class TacticServer:
         stderr_path: str | Path | None = None,
         server_id: int = 0,
         use_lake_env: bool = True,
+        _env: LeanerEnv | None = None,
     ) -> None:
         self.strict = strict
         _validate_tactic_lanes(tactic_lanes, isolate_tactics)
@@ -223,8 +243,12 @@ class TacticServer:
             raise LeanerUsageError("heartbeats and timeout_s must not be negative")
         if request_timeout_s < 0 or start_timeout_s < 0:
             raise LeanerUsageError("request_timeout_s and start_timeout_s must not be negative")
-        self.env = LeanerEnv.locate(
-            binary, project=project, launcher=launcher, use_lake_env=use_lake_env
+        self.env = (
+            _env
+            if _env is not None
+            else LeanerEnv.locate(
+                binary, project=project, launcher=launcher, use_lake_env=use_lake_env
+            )
         )
         self.server_id = server_id
         #: This object's own number, which its states carry (`ProofState.owner`, B655).
@@ -256,15 +280,17 @@ class TacticServer:
         self.start_timeout_s = start_timeout_s
         self.imports = imports
         self.stderr_path = Path(stderr_path) if stderr_path is not None else None
-        self._proc: subprocess.Popen[str] | None = None
+        self._proc: subprocess.Popen[bytes] | None = None
         #: The process's `--scratch` directory, removed once the process is gone (B586).
         self._scratch: str | None = None
         #: Whether the process has answered since it started, so that its import is done.
         self._ready = False
         self._stderr_handle: Any = None
-        #: The thread currently blocked reading a response, if any. Kept so a
-        #: reset can wait for it instead of closing the pipe underneath it.
+        #: Non-POSIX fallback reader thread (POSIX uses `selectors` directly).
         self._reader: threading.Thread | None = None
+        self._selector: selectors.BaseSelector | None = None
+        self._rx_buf = bytearray()
+        self._supports_drop_many = True
         self._epoch = 0
         self._seq = 0
         self._lock = threading.RLock()
@@ -326,14 +352,11 @@ class TacticServer:
         # one of the client's own, which `_stop_locked` removes (B586).
         self._scratch = make_scratch()
         try:
-            self._proc = subprocess.Popen(
+            proc = subprocess.Popen(
                 [*self._argv(), "--scratch", self._scratch],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=stderr,
-                text=True,
-                encoding="utf-8",  # whatever the locale (B663)
-                bufsize=1,
                 cwd=self.env.cwd,
                 env=self.env.environ(),
                 start_new_session=os.name == "posix",
@@ -342,10 +365,33 @@ class TacticServer:
             remove_scratch(self._scratch)
             self._scratch = None
             raise
-        self._finalizer = weakref.finalize(self, _abandon, self._proc, self._scratch)
+        self._proc = proc
+        self._rx_buf.clear()
+        self._supports_drop_many = True
+        if _USE_POSIX_SELECTOR and proc.stdin is not None and proc.stdout is not None:
+            os.set_blocking(proc.stdin.fileno(), False)
+            os.set_blocking(proc.stdout.fileno(), False)
+            selector = selectors.DefaultSelector()
+            selector.register(proc.stdout.fileno(), selectors.EVENT_READ)
+            self._selector = selector
+        self._finalizer = weakref.finalize(self, _abandon, proc, self._scratch)
 
-    def _stop_locked(self) -> None:
+    def _detach_and_kill_locked(
+        self,
+    ) -> tuple[
+        subprocess.Popen[bytes] | None,
+        selectors.BaseSelector | None,
+        threading.Thread | None,
+        Any,
+        str | None,
+    ]:
         proc, self._proc = self._proc, None
+        selector, self._selector = self._selector, None
+        reader, self._reader = self._reader, None
+        stderr_handle, self._stderr_handle = self._stderr_handle, None
+        scratch, self._scratch = self._scratch, None
+        self._ready = False
+        self._rx_buf.clear()
         if self._finalizer is not None:
             self._finalizer.detach()
             self._finalizer = None
@@ -360,12 +406,29 @@ class TacticServer:
             # caller against its own reader. Killing the child makes the read
             # return EOF, the reader exits, and the lock is free.
             _kill_process_group(proc)
+        return proc, selector, reader, stderr_handle, scratch
+
+    @staticmethod
+    def _finish_stop(
+        detached: tuple[
+            subprocess.Popen[bytes] | None,
+            selectors.BaseSelector | None,
+            threading.Thread | None,
+            Any,
+            str | None,
+        ],
+    ) -> None:
+        proc, selector, reader, stderr_handle, scratch = detached
+        if selector is not None:
+            try:
+                selector.close()
+            except OSError:
+                pass
+        if proc is not None:
             try:
                 proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 pass
-            reader = self._reader
-            self._reader = None
             if reader is not None and reader.is_alive():
                 reader.join(timeout=5)
             for stream in (proc.stdin, proc.stdout):
@@ -375,11 +438,12 @@ class TacticServer:
                 except (OSError, ValueError):
                     pass
         # Killed, the process did not remove the directory it made for itself (B586).
-        remove_scratch(self._scratch)
-        self._scratch = None
-        if self._stderr_handle is not None:
-            self._stderr_handle.close()
-            self._stderr_handle = None
+        remove_scratch(scratch)
+        if stderr_handle is not None:
+            stderr_handle.close()
+
+    def _stop_locked(self) -> None:
+        self._finish_stop(self._detach_and_kill_locked())
 
     def close(self) -> None:
         with self._lock:
@@ -424,6 +488,148 @@ class TacticServer:
         return _step_patience(self.request_timeout_s, candidates, timeout_ms, self.timeout_s,
                               self.isolate_tactics, self.tactic_lanes)
 
+    def _raise_timeout(self, timeout_s: float, *, starting: bool) -> None:
+        self._hard_reset()
+        if starting:
+            raise LeanerTimeout(
+                f"tactic server {self.server_id} did not start within {timeout_s}s; process "
+                f"stopped. If its import is that slow, raise start_timeout_s."
+            )
+        raise LeanerTimeout(
+            f"tactic server {self.server_id} did not answer within "
+            f"{timeout_s}s; process restarted. If the tactic itself is "
+            f"slow, lower timeout_s so the server fails it cleanly instead, "
+            f"keeping request_timeout_s more than 30s above it."
+        )
+
+    def _handle_transport_error(
+        self, proc: subprocess.Popen[bytes], exc: BaseException
+    ) -> None:
+        exit_code = proc.poll()
+        if exit_code is None:
+            try:
+                exit_code = proc.wait(timeout=0.1)
+            except subprocess.TimeoutExpired:
+                pass
+        self._hard_reset()
+        if exit_code == _HARD_TIMEOUT_EXIT_CODE:
+            raise LeanerTimeout(
+                f"tactic server {self.server_id} hit a non-cooperative tactic; "
+                "hard deadline enforced and process restarted"
+            ) from exc
+        if isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError)):
+            raise LeanerProtocolError(
+                "tactic server returned a line that is not JSON; process restarted"
+            ) from exc
+        if isinstance(exc, LeanerProtocolError):
+            raise exc
+        raise LeanerProtocolError(
+            f"tactic server {self.server_id} failed: {exc}; process restarted"
+        ) from exc
+
+    def _transact_posix(
+        self, proc: subprocess.Popen[bytes], wire: bytes, timeout_s: float, *, starting: bool = False
+    ) -> Any:
+        assert proc.stdin is not None and proc.stdout is not None
+        stdin_fd = proc.stdin.fileno()
+        stdout_fd = proc.stdout.fileno()
+        selector = self._selector
+        if selector is None:
+            selector = selectors.DefaultSelector()
+            selector.register(stdout_fd, selectors.EVENT_READ)
+            self._selector = selector
+
+        deadline = time.monotonic() + timeout_s if timeout_s > 0 else None
+
+        # Write full request without blocking past `deadline`.
+        view = memoryview(wire)
+        written = 0
+        total = len(wire)
+        write_sel: selectors.BaseSelector | None = None
+        try:
+            while written < total:
+                try:
+                    n = os.write(stdin_fd, view[written:])
+                    if n <= 0:
+                        raise BrokenPipeError("tactic server closed stdin")
+                    written += n
+                except BlockingIOError:
+                    if write_sel is None:
+                        write_sel = selectors.DefaultSelector()
+                        write_sel.register(stdin_fd, selectors.EVENT_WRITE)
+                    remaining = None if deadline is None else deadline - time.monotonic()
+                    if remaining is not None and remaining <= 0:
+                        self._raise_timeout(timeout_s, starting=starting)
+                    if not write_sel.select(timeout=remaining):
+                        self._raise_timeout(timeout_s, starting=starting)
+                except InterruptedError:
+                    continue
+        except LeanerTimeout:
+            raise
+        except BaseException as exc:  # noqa: BLE001
+            self._handle_transport_error(proc, exc)
+        finally:
+            if write_sel is not None:
+                write_sel.close()
+
+        # Read until one newline-terminated JSON object arrives.
+        buf = self._rx_buf
+        try:
+            while True:
+                nl = buf.find(b"\n")
+                if nl != -1:
+                    line = bytes(buf[: nl + 1])
+                    del buf[: nl + 1]
+                    return json.loads(line)
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    self._raise_timeout(timeout_s, starting=starting)
+                ready = selector.select(timeout=remaining)
+                if not ready:
+                    self._raise_timeout(timeout_s, starting=starting)
+                try:
+                    chunk = os.read(stdout_fd, _READ_CHUNK_BYTES)
+                except BlockingIOError:
+                    continue
+                except InterruptedError:
+                    continue
+                if not chunk:
+                    raise LeanerProtocolError("tactic server closed stdout")
+                buf.extend(chunk)
+        except LeanerTimeout:
+            raise
+        except BaseException as exc:  # noqa: BLE001
+            self._handle_transport_error(proc, exc)
+
+    def _transact_threaded(
+        self, proc: subprocess.Popen[bytes], wire: bytes, timeout_s: float, *, starting: bool = False
+    ) -> Any:
+        assert proc.stdin is not None and proc.stdout is not None
+        result: dict[str, Any] = {}
+        failure: list[BaseException] = []
+
+        def transact() -> None:
+            try:
+                proc.stdin.write(wire)
+                proc.stdin.flush()
+                line = proc.stdout.readline()
+                if not line:
+                    raise LeanerProtocolError("tactic server closed stdout")
+                result["response"] = json.loads(line)
+            except BaseException as exc:  # noqa: BLE001 - re-raised below
+                failure.append(exc)
+
+        worker = threading.Thread(target=transact, daemon=True)
+        self._reader = worker
+        worker.start()
+        worker.join(timeout_s if timeout_s > 0 else None)
+        if worker.is_alive():
+            self._raise_timeout(timeout_s, starting=starting)
+        self._reader = None
+        if failure:
+            self._handle_transport_error(proc, failure[0])
+        return result.get("response")
+
     def _request(
         self, payload: Mapping[str, Any], state: ProofState | None = None, *, timeout_s: float | None = None
     ) -> tuple[dict[str, Any], int]:
@@ -458,68 +664,12 @@ class TacticServer:
             raise LeanerProtocolError("tactic server has no pipes")
         self._seq += 1
         request_id = f"lt-{self.server_id}-{self._seq}"
-        wire = json_line({"id": request_id, **dict(payload)}, f"request {request_id}")
+        wire = _json_line_bytes({"id": request_id, **payload}, f"request {request_id}")
+        if _USE_POSIX_SELECTOR:
+            response = self._transact_posix(proc, wire, timeout_s, starting=starting)
+        else:
+            response = self._transact_threaded(proc, wire, timeout_s, starting=starting)
 
-        result: dict[str, Any] = {}
-        failure: list[BaseException] = []
-
-        def transact() -> None:
-            try:
-                proc.stdin.write(wire)
-                proc.stdin.flush()
-                line = proc.stdout.readline()
-                if not line:
-                    raise LeanerProtocolError("tactic server closed stdout")
-                result["response"] = json.loads(line)
-            except BaseException as exc:  # noqa: BLE001 - re-raised below
-                failure.append(exc)
-
-        worker = threading.Thread(target=transact, daemon=True)
-        self._reader = worker
-        worker.start()
-        worker.join(timeout_s if timeout_s > 0 else None)
-        if worker.is_alive():
-            self._hard_reset()
-            if starting:
-                raise LeanerTimeout(
-                    f"tactic server {self.server_id} did not start within {timeout_s}s; process "
-                    f"stopped. If its import is that slow, raise start_timeout_s."
-                )
-            raise LeanerTimeout(
-                f"tactic server {self.server_id} did not answer within "
-                f"{timeout_s}s; process restarted. If the tactic itself is "
-                f"slow, lower timeout_s so the server fails it cleanly instead, "
-                f"keeping request_timeout_s more than 30s above it."
-            )
-        self._reader = None
-        if failure:
-            exc = failure[0]
-            exit_code = proc.poll()
-            if exit_code is None:
-                try:
-                    exit_code = proc.wait(timeout=0.1)
-                except subprocess.TimeoutExpired:
-                    pass
-            self._hard_reset()
-            if exit_code == _HARD_TIMEOUT_EXIT_CODE:
-                raise LeanerTimeout(
-                    f"tactic server {self.server_id} hit a non-cooperative tactic; "
-                    "hard deadline enforced and process restarted"
-                ) from exc
-            if isinstance(exc, json.JSONDecodeError):
-                raise LeanerProtocolError(
-                    "tactic server returned a line that is not JSON; process restarted"
-                ) from exc
-            if isinstance(exc, LeanerProtocolError):
-                # `raise` bare would look for an active exception, and there
-                # is none: this was caught on the reader thread and carried
-                # here in a list.
-                raise exc
-            raise LeanerProtocolError(
-                f"tactic server {self.server_id} failed: {exc}; process restarted"
-            ) from exc
-
-        response = result.get("response")
         if not isinstance(response, dict):
             self._hard_reset()
             raise LeanerProtocolError("tactic server response is not a JSON object")
@@ -763,18 +913,51 @@ class TacticServer:
                 pass
 
     def drop_all(self, states: Iterable[ProofState]) -> None:
-        for state in states:
-            try:
-                self.drop(state)
-            except (LeanerStateAffinityError, LeanerRequestError, LeanerProtocolError):
-                # Already gone, from a dead epoch, or the process failed (timed out, died, desynchronised)
-                # and was reset, taking its states with it. Either way, released.
-                pass
-            except LeanerError:
-                if not self._retired:
-                    raise
-                # The pool closed: its processes, and every state in them, are gone.
+        """Release many states in one `drop_many` round trip, falling back to `drop`."""
+        with self._lock:
+            if self._retired or self._proc is None or self._proc.poll() is not None:
                 return
+            epoch = self._epoch
+            sids = list(
+                dict.fromkeys(
+                    s.state_id
+                    for s in states
+                    if s.server_id == self.server_id
+                    and s.owner == self._owner
+                    and s.epoch == epoch
+                )
+            )
+            if not sids:
+                return
+            if self._supports_drop_many:
+                try:
+                    response, _ = self._request({"op": "drop_many", "states": sids})
+                except (LeanerStateAffinityError, LeanerRequestError, LeanerProtocolError):
+                    return
+                except LeanerError:
+                    if not self._retired:
+                        raise
+                    return
+                if response.get("ok") is True:
+                    return
+                error = response.get("error")
+                if isinstance(error, str) and "unknown op" in error:
+                    self._supports_drop_many = False
+                else:
+                    return
+            for sid in sids:
+                if self._epoch != epoch:
+                    break
+                try:
+                    response, _ = self._request({"op": "drop", "state": sid})
+                except (LeanerStateAffinityError, LeanerRequestError, LeanerProtocolError):
+                    return
+                except LeanerError:
+                    if not self._retired:
+                        raise
+                    return
+                if response.get("ok") is not True:
+                    continue
 
     def stats(self) -> ServerStats:
         """How many proof states this server has allocated and still holds."""
@@ -877,8 +1060,16 @@ class TacticServerPool:
         if size <= 0:
             raise LeanerUsageError("pool size must be positive")
         self.size = size
+        env_kwargs = dict(server_kwargs)
+        shared_env = LeanerEnv.locate(
+            env_kwargs.pop("binary", None),
+            project=env_kwargs.pop("project", None),
+            launcher=env_kwargs.pop("launcher", ()),
+            use_lake_env=env_kwargs.pop("use_lake_env", True),
+        )
+        self._env = shared_env
         self._servers = [
-            TacticServer(server_id=i, **server_kwargs) for i in range(size)
+            TacticServer(server_id=i, _env=shared_env, **env_kwargs) for i in range(size)
         ]
         # Live searches per server, for `search()`'s least-loaded assignment, and the servers leases
         # hold: a lease takes a server no search is on, and a search goes to a server no lease holds.
@@ -888,6 +1079,7 @@ class TacticServerPool:
         self._closed = False
 
     def start(self) -> None:
+        self._env.resolve()
         for server in self._servers:
             server.start()
 
@@ -970,8 +1162,13 @@ class TacticServerPool:
         with self._room:
             self._closed = True
             self._room.notify_all()
+        detached = []
         for server in self._servers:
-            server._retire()
+            with server._lock:
+                server._retired = True
+                detached.append((server, server._detach_and_kill_locked()))
+        for server, item in detached:
+            server._finish_stop(item)
 
     def __enter__(self) -> TacticServerPool:
         self.start()

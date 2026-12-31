@@ -13,6 +13,7 @@ public import Lean.Meta.Tactic.Refl
 public import Lean.Meta.Tactic.SolveByElim
 public import Lean.Meta.Tactic.TryThis
 public import Lean.Util.Heartbeats
+import Lean.Meta.Match.MatcherInfo
 
 public section
 
@@ -44,12 +45,35 @@ inductive RwDirection : Type where
   | forward : RwDirection
   | backward : RwDirection
 
+/-- Fast syntactic check for whether `type` can possibly reduce under `withReducible`
++ `forallTelescopeReducing` to an `Eq` or `Iff` application. -/
+private def canReduceToEqOrIff (env : Environment) (type : Expr) : Bool :=
+  let body := type.getForallBody.consumeMData
+  match body.getAppFn.consumeMData with
+  | .const fnName _ =>
+    if fnName == ``Eq || fnName == ``Iff then
+      true
+    else
+      match env.findAsync? fnName with
+      | some info =>
+        match info.kind with
+        | .induct | .ctor | .axiom | .opaque | .thm => false
+        | .defn =>
+          (getReducibilityStatusCore env fnName matches .reducible)
+            || env.isProjectionFn fnName
+            || isMatcherCore env fnName
+        | .recursor | .quot => true
+      | none => true
+  | .sort _ | .lit _ | .bvar _ | .fvar _ => false
+  | _ => true
+
 private def addImport (name : Name) (c : AsyncConstantInfo) :
     MetaM (Array (InitEntry (Name × RwDirection))) := do
   if c.isUnsafe then return #[]
-  if !allowCompletion (←getEnv) name then return #[]
+  let env ← getEnv
+  if !allowCompletion env name then return #[]
   -- Don't report deprecated lemmas.
-  if Linter.isDeprecated (← getEnv) name then return #[]
+  if Linter.isDeprecated env name then return #[]
   -- We now remove some injectivity lemmas which are not useful to rewrite by.
   match name with
   | .str _ n => if n = "injEq" ∨ n = "sizeOf_spec" ∨ n.endsWith "_inj" ∨ n.endsWith "_inj'" then return #[]
@@ -57,8 +81,10 @@ private def addImport (name : Name) (c : AsyncConstantInfo) :
   -- Don't report lemmas from metaprogramming namespaces.
   if name.isMetaprogramming then return #[]
   -- Only the signature is needed; this avoids blocking on async theorem bodies (lean4#13705).
+  let ty := c.toConstantVal.type
+  if !canReduceToEqOrIff env ty then return #[]
   withNewMCtxDepth do withReducible do
-    forallTelescopeReducing c.toConstantVal.type fun _ type => do
+    forallTelescopeReducing ty fun _ type => do
       match type.getAppFnArgs with
       | (``Eq, #[_, lhs, rhs])
       | (``Iff, #[lhs, rhs]) => do
@@ -180,16 +206,62 @@ inductive SideConditions
 | assumption
 | solveByElim
 
-/-- Shortcut for calling `solveByElim`. -/
-def solveByElim (goals : List MVarId) (depth : Nat := 6) : MetaM PUnit := do
+/-- The term elaborators and macros for identifiers of Lean's builtin tables when this process made its first
+environment, which it makes before any command can run: Lean's own. Read once, because any code can write the tables
+later (`KeyedDeclsAttribute.addBuiltin`), and a table written by one request of a pool would pass for Lean's in the
+requests after it (B276). -/
+private builtin_initialize identsOfLeanFirst :
+    IO.Ref (Option (List (KeyedDeclsAttribute.AttributeEntry Elab.Term.TermElab) ×
+      List (KeyedDeclsAttribute.AttributeEntry Macro))) ← IO.mkRef none
+
+/-- `identsOfLeanFirst`, in every environment: its state is made with the environment. -/
+private builtin_initialize identsOfLeanExt :
+    EnvExtension (List (KeyedDeclsAttribute.AttributeEntry Elab.Term.TermElab) ×
+      List (KeyedDeclsAttribute.AttributeEntry Macro)) ←
+  registerEnvExtension do
+    if let some first ← identsOfLeanFirst.get then return first
+    let first := ((← Elab.Term.termElabAttribute.tableRef.get).findD identKind [],
+      (← Elab.macroAttribute.tableRef.get).findD identKind [])
+    identsOfLeanFirst.set (some first)
+    return first
+
+private unsafe def sameEntryUnsafe {γ : Type} (a b : KeyedDeclsAttribute.AttributeEntry γ) : Bool :=
+  ptrAddrUnsafe a == ptrAddrUnsafe b
+
+/-- Whether `a` is the entry `b` itself, not one made like it. -/
+@[implemented_by sameEntryUnsafe]
+private def sameEntry {γ : Type} (_a _b : KeyedDeclsAttribute.AttributeEntry γ) : Bool := false
+
+/-- Whether every term elaborator and macro for `ident` of `env` is one of Lean's own (`identsOfLeanExt`). -/
+private def identsOfLean (env : Environment) : Bool :=
+  let (elabs, macros) := identsOfLeanExt.getState env
+  (Elab.Term.termElabAttribute.getEntries env identKind).all (fun e => elabs.any (sameEntry e)) &&
+    (Elab.macroAttribute.getEntries env identKind).all (fun e => macros.any (sameEntry e))
+
+/-- Whether identifiers elaborate as Lean elaborates them (`B270`/`B276`): guards `SolveByElim.solveByElimWith`
+in `findRewrites` just as `LibrarySearch.identsElaborateAsLean` guards it in `exact?`/`apply?`. -/
+private def identsElaborateAsLean : MetaM Bool := do
+  let env ← getEnv
+  withoutHeartbeatsIO (pure (identsOfLean env))
+
+private def solveByElimCached (cache? : Option SolveByElim.ContextCache)
+    (goals : List MVarId) (depth : Nat := 6) : MetaM PUnit := do
   -- There is only a marginal decrease in performance for using the `symm` option for `solveByElim`.
   -- (measured via `lake build && time lake env lean test/librarySearch.lean`).
   let cfg : SolveByElimConfig := { maxDepth := depth, exfalso := false, symm := true }
   let ⟨lemmas, ctx⟩ ← mkAssumptionSet false false [] [] #[]
-  let [] ← SolveByElim.solveByElim cfg lemmas ctx goals
-    | failure
+  let remaining ← match cache? with
+    | some cache => SolveByElim.solveByElimWith cache cfg lemmas ctx goals
+    | none => SolveByElim.solveByElim cfg lemmas ctx goals
+  unless remaining.isEmpty do
+    failure
 
-def rwLemma (ctx : MetavarContext) (goal : MVarId) (target : Expr) (side : SideConditions := .solveByElim)
+/-- Shortcut for calling `solveByElim`. -/
+def solveByElim (goals : List MVarId) (depth : Nat := 6) : MetaM PUnit :=
+  solveByElimCached none goals depth
+
+private def rwLemmaCached (cache? : Option SolveByElim.ContextCache) (ctx : MetavarContext)
+    (goal : MVarId) (target : Expr) (side : SideConditions := .solveByElim)
     (lem : Expr ⊕ Name) (symm : Bool) (weight : Nat) : MetaM (Option RewriteResult) :=
   withMCtx ctx do
     let some expr ← (match lem with
@@ -209,7 +281,7 @@ def rwLemma (ctx : MetavarContext) (goal : MVarId) (target : Expr) (side : SideC
         match side with
         | .none => pure false
         | .assumption => ((fun _ => true) <$> result.mvarIds.mapM fun m => m.assumption) <|> pure false
-        | .solveByElim => (solveByElim result.mvarIds >>= fun _ => pure true) <|> pure false
+        | .solveByElim => (solveByElimCached cache? result.mvarIds >>= fun _ => pure true) <|> pure false
       match discharge with
       | false =>
         return none
@@ -225,32 +297,57 @@ def rwLemma (ctx : MetavarContext) (goal : MVarId) (target : Expr) (side : SideC
         let rfl? ← dischargableWithRfl? mctx result.eNew
         return some { expr, symm, weight, result, mctx, rfl? }
 
+def rwLemma (ctx : MetavarContext) (goal : MVarId) (target : Expr) (side : SideConditions := .solveByElim)
+    (lem : Expr ⊕ Name) (symm : Bool) (weight : Nat) : MetaM (Option RewriteResult) :=
+  rwLemmaCached none ctx goal target side lem symm weight
+
+private def reverseSlice {α} (a : Array α) (start : Nat) : Array α := Id.run do
+  let mut a := a
+  let mut lo := start
+  let mut hi := a.size
+  while lo + 1 < hi do
+    hi := hi - 1
+    a := a.swapIfInBounds lo hi
+    lo := lo + 1
+  return a
+
+private partial def getSubexpressionMatchesAux (op : Expr → MetaM (Array α)) (e : Expr) :
+    StateRefT (Std.HashSet Expr × Array α) MetaM Unit := do
+  if e.isBVar then return
+  if (← get).1.contains e then return
+  modify fun (seen, acc) => (seen.insert e, acc)
+  match e with
+  | .forallE _ _ _ _ =>
+    forallTelescope e fun args body => do
+      let start := (← get).2.size
+      getSubexpressionMatchesAux op body
+      modify fun (seen, acc) => (seen, reverseSlice acc start)
+      for arg in args do
+        getSubexpressionMatchesAux op (← inferType arg)
+  | .lam _ _ _ _
+  | .letE _ _ _ _ _ =>
+    lambdaLetTelescope e fun args body => do
+      let start := (← get).2.size
+      getSubexpressionMatchesAux op body
+      modify fun (seen, acc) => (seen, reverseSlice acc start)
+      for arg in args do
+        getSubexpressionMatchesAux op (← inferType arg)
+  | _ =>
+    let ms ← op e
+    if !ms.isEmpty then
+      modify fun (seen, acc) => (seen, ms.foldr (init := acc) fun m a => a.push m)
+    e.foldlM (init := ()) fun () f => getSubexpressionMatchesAux op f
+
 /--
 Find keys which match the expression, or some subexpression.
-
-Note that repeated subexpressions will be visited each time they appear,
-making this operation potentially very expensive.
-It would be good to solve this problem!
 
 Implementation: we reverse the results from `getMatch`,
 so that we return lemmas matching larger subexpressions first,
 and amongst those we return more specific lemmas first.
 -/
 partial def getSubexpressionMatches (op : Expr → MetaM (Array α)) (e : Expr) : MetaM (Array α) := do
-  match e with
-  | .bvar _ => return #[]
-  | .forallE _ _ _ _ =>
-    forallTelescope e fun args body => do
-      args.foldlM (fun acc arg => return acc ++ (← getSubexpressionMatches op (← inferType arg)))
-        (← getSubexpressionMatches op body).reverse
-  | .lam _ _ _ _
-  | .letE _ _ _ _ _ =>
-    lambdaLetTelescope e (fun args body => do
-      args.foldlM (fun acc arg => return acc ++ (← getSubexpressionMatches op (← inferType arg)))
-        (← getSubexpressionMatches op body).reverse)
-  | _ =>
-    let init := ((← op e).reverse)
-    e.foldlM (init := init) (fun a f => return a ++ (← getSubexpressionMatches op f))
+  let (_, (_, acc)) ← (getSubexpressionMatchesAux op e).run ({}, #[])
+  return acc
 
 /--
 Find lemmas which can rewrite the goal.
@@ -264,9 +361,12 @@ def rewriteCandidates (hyps : Array (Expr × Bool × Nat))
     MetaM (Array ((Expr ⊕ Name) × Bool × Nat)) := do
   -- Get all lemmas which could match some subexpression
   let candidates ← getSubexpressionMatches (rwFindDecls moduleRef) target
-  -- Sort them by our preferring weighting
+  -- Sort them stably by our preferred weighting
   -- (length of discriminant key, doubled for the forward implication)
-  let candidates := candidates.insertionSort fun (_, _, rp) (_, _, sp) => rp > sp
+  let indexed := candidates.mapIdx fun i c => (i, c)
+  let sorted := indexed.qsort fun (i₁, _, _, rp) (i₂, _, _, sp) =>
+    rp > sp || (rp == sp && i₁ < i₂)
+  let candidates := sorted.map (·.2)
 
   -- Now deduplicate. We can't use `Array.deduplicateSorted` as we haven't completely sorted,
   -- and in fact want to keep some of the residual ordering from the discrimination tree.
@@ -313,7 +413,8 @@ structure RewriteResultConfig where
   side : SideConditions := .solveByElim
   mctx : MetavarContext
 
-def takeListAux (cfg : RewriteResultConfig) (seen : Std.HashMap String Unit) (acc : Array RewriteResult)
+private def takeListAuxCached (cache? : Option SolveByElim.ContextCache)
+    (cfg : RewriteResultConfig) (seen : Std.HashMap String Unit) (acc : Array RewriteResult)
     (xs : List ((Expr ⊕ Name) × Bool × Nat)) : MetaM (Array RewriteResult) := do
   let mut seen := seen
   let mut acc := acc
@@ -324,16 +425,15 @@ def takeListAux (cfg : RewriteResultConfig) (seen : Std.HashMap String Unit) (ac
       return acc
     let res ←
           withoutModifyingState <| withMCtx cfg.mctx do
-            rwLemma cfg.mctx cfg.goal cfg.target cfg.side lem symm weight
+            rwLemmaCached cache? cfg.mctx cfg.goal cfg.target cfg.side lem symm weight
     match res with
     | none => continue
     | some r =>
       let s ← withoutModifyingState <| withMCtx r.mctx r.ppResult
       if seen.contains s then
         continue
-      let rfl? ← dischargableWithRfl? r.mctx r.result.eNew
       if cfg.stopAtRfl then
-        if rfl? then
+        if r.rfl? then
           return #[r]
         else
           seen := seen.insert s ()
@@ -342,6 +442,10 @@ def takeListAux (cfg : RewriteResultConfig) (seen : Std.HashMap String Unit) (ac
         seen := seen.insert s ()
         acc := acc.push r
   return acc
+
+def takeListAux (cfg : RewriteResultConfig) (seen : Std.HashMap String Unit) (acc : Array RewriteResult)
+    (xs : List ((Expr ⊕ Name) × Bool × Nat)) : MetaM (Array RewriteResult) :=
+  takeListAuxCached none cfg seen acc xs
 
 /-- Find lemmas which can rewrite the goal. -/
 def findRewrites (hyps : Array (Expr × Bool × Nat))
@@ -359,6 +463,7 @@ def findRewrites (hyps : Array (Expr × Bool × Nat))
           pure <| leavePercentHeartbeats * (← getRemainingHeartbeats) / 100
   let cfg : RewriteResultConfig :=
         { stopAtRfl, minHeartbeats, max, mctx, goal, target, side }
-  return (← takeListAux cfg {} (Array.mkEmpty max) candidates.toList).toList
+  let cache? ← if ← identsElaborateAsLean then some <$> IO.mkRef #[] else pure none
+  return (← takeListAuxCached cache? cfg {} (Array.mkEmpty max) candidates.toList).toList
 
 end Lean.Meta.Rewrites

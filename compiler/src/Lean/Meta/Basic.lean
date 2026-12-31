@@ -257,6 +257,51 @@ def ConfigWithKey.setTransparency (transparency : TransparencyMode) (c : ConfigW
   { config := { c.config with transparency }
     key := ((c.key >>> (3 : UInt64)) <<< 3) ||| transparency.toUInt64 }
 
+@[inline] def ConfigWithKey.setProj (proj : ProjReductionKind) (c : ConfigWithKey) : ConfigWithKey :=
+  { config := { c.config with proj }
+    key := (c.key &&& (~~~((3 : UInt64) <<< 19))) ||| (proj.toUInt64 <<< 19) }
+
+private abbrev inferTypeKeyMask : UInt64 :=
+  ((0xF : UInt64) <<< 12) ||| ((0x3 : UInt64) <<< 17) ||| ((0x3 : UInt64) <<< 19) ||| ((1 : UInt64) <<< 21)
+
+private abbrev inferTypeKeyTarget : UInt64 :=
+  ((0xF : UInt64) <<< 12) ||| ((2 : UInt64) <<< 19) ||| ((1 : UInt64) <<< 21)
+
+private abbrev implicitKeyMask : UInt64 :=
+  ((0xF : UInt64) <<< 12) ||| ((0x3 : UInt64) <<< 19) ||| ((1 : UInt64) <<< 21)
+
+private abbrev implicitKeyTarget : UInt64 :=
+  ((0xF : UInt64) <<< 12) ||| ((2 : UInt64) <<< 19) ||| ((1 : UInt64) <<< 21)
+
+@[inline] def ConfigWithKey.hasInferTypeConfig (c : ConfigWithKey) : Bool :=
+  (c.key &&& 7) <= 1 && (c.key &&& inferTypeKeyMask) == inferTypeKeyTarget
+
+@[inline] def ConfigWithKey.withInferTypeConfig (c : ConfigWithKey) : ConfigWithKey :=
+  let transp := if (c.key &&& 7) <= 1 then c.config.transparency else .default
+  { config := { c.config with
+      transparency := transp, beta := true, iota := true, zeta := true,
+      zetaHave := true, zetaDelta := true, proj := .yesWithDelta, etaStruct := .all }
+    key := (c.key &&& (~~~(7 ||| inferTypeKeyMask))) ||| transp.toUInt64 ||| inferTypeKeyTarget }
+
+@[inline] def ConfigWithKey.hasImplicitConfig (c : ConfigWithKey) : Bool :=
+  !c.config.transparency.lt .implicit && (c.key &&& implicitKeyMask) == implicitKeyTarget
+
+@[inline] def ConfigWithKey.withImplicitConfig (c : ConfigWithKey) : ConfigWithKey :=
+  let transp := if c.config.transparency.lt .implicit then .implicit else c.config.transparency
+  { config := { c.config with
+      transparency := transp, beta := true, iota := true, zeta := true,
+      zetaHave := true, zetaDelta := true, proj := .yesWithDelta }
+    key := (c.key &&& (~~~(7 ||| implicitKeyMask))) ||| transp.toUInt64 ||| implicitKeyTarget }
+
+@[inline] def ConfigWithKey.hasExactInstancesConfig (c : ConfigWithKey) : Bool :=
+  (c.key &&& 7) == 3 && (c.key &&& implicitKeyMask) == implicitKeyTarget
+
+@[inline] def ConfigWithKey.withExactInstancesConfig (c : ConfigWithKey) : ConfigWithKey :=
+  { config := { c.config with
+      transparency := .instances, beta := true, iota := true, zeta := true,
+      zetaHave := true, zetaDelta := true, proj := .yesWithDelta }
+    key := (c.key &&& (~~~(7 ||| implicitKeyMask))) ||| 3 ||| implicitKeyTarget }
+
 /--
 Function parameter information cache.
 -/
@@ -351,6 +396,11 @@ structure InfoCacheKey where
 instance : Hashable InfoCacheKey where
   hash := private fun { configKey, expr, nargs? } => mixHash (hash configKey) <| mixHash (hash expr) (hash nargs?)
 
+private unsafe def sameFailureStateUnsafe {α : Type} (a b : @& α) : Bool := ptrEq a b
+
+@[implemented_by sameFailureStateUnsafe]
+private def sameFailureState {α : Type} (_a _b : @& α) : Bool := false
+
 -- Remark: we don't need to store `Config.toKey` because typeclass resolution uses a fixed configuration.
 structure SynthInstanceCacheKey where
   localInsts        : LocalInstances
@@ -360,7 +410,15 @@ structure SynthInstanceCacheKey where
   See issue #2522.
   -/
   synthPendingDepth : Nat
-  deriving Hashable, BEq
+  deriving Hashable
+
+def instBEqSynthInstanceCacheKey.beq (a b : SynthInstanceCacheKey) : Bool :=
+  a.synthPendingDepth == b.synthPendingDepth &&
+  a.type == b.type &&
+  (sameFailureState a.localInsts b.localInsts || a.localInsts == b.localInsts)
+
+instance instBEqSynthInstanceCacheKey : BEq SynthInstanceCacheKey where
+  beq := instBEqSynthInstanceCacheKey.beq
 
 /-- Resulting type for `abstractMVars` -/
 structure AbstractMVarsResult where
@@ -616,6 +674,10 @@ instance : MonadMCtx MetaM where
   getMCtx    := return (← get).mctx
   modifyMCtx f := modify fun s => { s with mctx := f s.mctx }
 
+private def emptyDefEqCache : DefEqCache := {}
+private def emptyMetaCache : Cache := {}
+private def emptyPostponed : PersistentArray PostponedEntry := {}
+
 instance : MonadEnv MetaM where
   getEnv      := return (← getThe Core.State).env
   modifyEnv f := do modifyThe Core.State fun s => { s with env := f s.env, cache := {} }; modify fun s => { s with cache := {} }
@@ -624,16 +686,22 @@ instance : AddMessageContext MetaM where
   addMessageContext := addMessageContextFull
 
 protected def saveState : MetaM SavedState :=
-  return { core := (← Core.saveState), «meta» := (← get) }
+  return { core := (← Core.saveState), «meta» := { (← get) with cache := emptyMetaCache } }
 
 /-- `saveState` outside the count a command that stops at its first error keeps (`Core.saveStateUncounted`):
-for unification, which logs no message a restore would discard. -/
+for unification, which logs no message a restore would discard. Drops `cache` (never restored by
+`SavedState.restore`) so live `Meta.State.cache` maps keep RC=1 for in-place updates. -/
 def saveStateUncounted : MetaM SavedState :=
-  return { core := (← Core.saveStateUncounted), «meta» := (← get) }
+  return { core := (← Core.saveStateUncounted), «meta» := { (← get) with cache := emptyMetaCache } }
 
 /-- Restore backtrackable parts of the state. -/
 def SavedState.restore (b : SavedState) : MetaM Unit := do
   b.core.restore
+  let s ← get
+  if sameFailureState s.mctx b.meta.mctx &&
+     sameFailureState s.zetaDeltaFVarIds b.meta.zetaDeltaFVarIds &&
+     sameFailureState s.postponed b.meta.postponed then
+    return ()
   modify fun s => { s with mctx := b.meta.mctx, zetaDeltaFVarIds := b.meta.zetaDeltaFVarIds, postponed := b.meta.postponed }
 
 @[specialize, inherit_doc Core.withRestoreOrSaveFull]
@@ -691,7 +759,7 @@ variable [MonadControlT MetaM n] [Monad n]
   modify fun { mctx, cache, zetaDeltaFVarIds, postponed, diag } => { mctx, cache := f cache, zetaDeltaFVarIds, postponed, diag }
 
 def resetCache : MetaM Unit :=
-  modifyCache fun _ => {}
+  modifyCache fun _ => emptyMetaCache
 
 @[inline] def modifyInferTypeCache (f : InferTypeCache → InferTypeCache) : MetaM Unit :=
   modifyCache fun ⟨ic, c1, c2, c3, c4, c5⟩ => ⟨f ic, c1, c2, c3, c4, c5⟩
@@ -719,8 +787,13 @@ def mkDefEqCacheKey (lhs rhs : Expr) : MetaM DefEqCacheKey := do
 def mkInfoCacheKey (expr : Expr) (nargs? : Option Nat) : MetaM InfoCacheKey :=
   return { expr, nargs?, configKey := (← read).configKey }
 
-@[inline] def resetDefEqPermCaches : MetaM Unit :=
-  modifyDefEqPermCache fun _ => {}
+@[inline] def mkInfoCacheKeyWith (configKey : UInt64) (expr : Expr) (nargs? : Option Nat) : InfoCacheKey :=
+  { expr, nargs?, configKey }
+
+@[inline] def resetDefEqPermCaches : MetaM Unit := do
+  let st ← get
+  unless sameFailureState st.cache.defEqPerm emptyDefEqCache do
+    modifyDefEqPermCache fun _ => emptyDefEqCache
 
 /-! Leaner: the caches of comparisons decide what a unification finds: the transient one can say that two sides differ
 which have become equal since, with an assignment. Lean empties both as it begins a unification that is part of no other
@@ -733,11 +806,13 @@ work empties can be kept with what it found. -/
 
 /-- Counts that the transient cache of comparisons is emptied, or `both` are. Costs no heartbeats. -/
 @[inline] def noteEmptied (both : Bool) : BaseIO Unit := do
-  unless Internal.isStage0 () do noteEmptiedNative both
+  if hasTurboRuntime then noteEmptiedNative both
 
 /-- Empties both caches of comparisons, as each unification does that is part of no other. -/
 @[inline] def resetDefEqCaches : MetaM Unit := do
-  modifyCache fun ⟨c1, c2, c3, c4, _, _⟩ => ⟨c1, c2, c3, c4, {}, {}⟩
+  let st ← get
+  unless sameFailureState st.cache.defEqTrans emptyDefEqCache && sameFailureState st.cache.defEqPerm emptyDefEqCache do
+    modifyCache fun ⟨c1, c2, c3, c4, _, _⟩ => ⟨c1, c2, c3, c4, emptyDefEqCache, emptyDefEqCache⟩
   noteEmptied true
 
 /-- Which caches of comparisons a piece of work empties. -/
@@ -745,10 +820,12 @@ inductive EmptiedCaches where
   | none | transient | both
   deriving Inhabited
 
+@[extern "lean_turbo_times_emptied"] private opaque timesEmptiedNative : BaseIO UInt64
+
 /-- How often this thread has emptied the caches of comparisons, to ask later which of them were emptied since
-(`EmptiedCaches.since`). Asked only by runs that share answers or keep memos, as the bootstrap compiler has no value
-for it. -/
-@[extern "lean_turbo_times_emptied"] opaque timesEmptied : BaseIO UInt64
+(`EmptiedCaches.since`). -/
+@[inline] def timesEmptied : BaseIO UInt64 :=
+  if !hasTurboRuntime then return 0 else timesEmptiedNative
 
 /-- The caches emptied since `timesEmptied` was `before`. -/
 def EmptiedCaches.since (before : UInt64) : BaseIO EmptiedCaches := do
@@ -759,7 +836,9 @@ def EmptiedCaches.since (before : UInt64) : BaseIO EmptiedCaches := do
 def EmptiedCaches.again : EmptiedCaches → MetaM Unit
   | .none => pure ()
   | .transient => do
-    modifyDefEqTransientCache fun _ => {}
+    let st ← get
+    unless sameFailureState st.cache.defEqTrans emptyDefEqCache do
+      modifyDefEqTransientCache fun _ => emptyDefEqCache
     noteEmptied false
   | .both => resetDefEqCaches
 
@@ -881,11 +960,11 @@ private opaque cacheCleanUnder (cache : @& Cache) (settings : USize) : BaseIO Bo
 
 /-- `noteCacheWriting` of Meta's caches `cache`, under the options `opts`. -/
 @[noinline] def noteCacheWritingIn (opts : Options) (cache : Cache) (map : UInt8) : BaseIO Unit := do
-  if (← cacheWatched) || opts.keepsCacheMemos then cacheWriting cache map
+  if hasTurboRuntime && ((← cacheWatched) || opts.keepsCacheMemos) then cacheWriting cache map
 
 /-- `noteCacheWritten` of Meta's caches `cache`, under `env` and `opts`. -/
 @[noinline] def noteCacheWrittenIn (env : Environment) (opts : Options) (cache : Cache) (map : UInt8) : BaseIO Unit := do
-  if (← cacheWatched) || opts.keepsCacheMemos then cacheWritten cache map (← cacheSettingsNow env opts)
+  if hasTurboRuntime && ((← cacheWatched) || opts.keepsCacheMemos) then cacheWritten cache map (← cacheSettingsNow env opts)
 
 /-- Right before a write to the map numbered `map` (`Cache`'s fields, from 0) of Meta's caches, which
 `noteCacheWritten` follows right after it. Changes nothing, and costs no heartbeats: a single call, in `BaseIO`. -/
@@ -909,13 +988,16 @@ nothing was written to them. -/
 private opaque cachePutBack : BaseIO Unit
 
 @[noinline, inherit_doc cachePutBack] def noteCachePutBack : BaseIO Unit := do
-  if (← cacheWatched) then cachePutBack
+  if hasTurboRuntime && (← cacheWatched) then cachePutBack
+
+@[extern "lean_turbo_meta_cache_resets"]
+private opaque cacheResetsNative : BaseIO UInt64
 
 /-- How many times this thread has seen Meta's caches emptied or put back, as of the last `cachesClean` or write to
 them. What was computed before can then be gone from them, and where Lean computes it again it leaves its entries there
 again, which a memo's answer does not. -/
-@[extern "lean_turbo_meta_cache_resets"]
-opaque cacheResets : BaseIO UInt64
+@[inline] def cacheResets : BaseIO UInt64 :=
+  if !hasTurboRuntime then return 0 else cacheResetsNative
 
 /-- How many instance problems the process has posed (`synthInstanceCoreAux?` counts each, the hits of Lean's run
 cache included). A comparison during which the count moved may have read an answer that a search of the run found
@@ -939,7 +1021,7 @@ def noteRefusedPower : BaseIO Unit :=
 
 /-- `noteCacheAsked` of Meta's caches `cache`, under the options `opts`. -/
 @[noinline] def noteCacheAskedIn (opts : Options) (cache : Cache) (map : UInt8) : BaseIO Unit := do
-  if (← cacheWatched) || opts.keepsCacheMemos then cacheWritten cache map 0
+  if hasTurboRuntime && ((← cacheWatched) || opts.keepsCacheMemos) then cacheWritten cache map 0
 
 /-- Right after a write to the map numbered `map` of Meta's caches (`noteCacheWritten`) of something computed since
 `instancesAsked` was `asked`. A reduction can ask for an instance: the type of a cast that `Eq.rec` reduces
@@ -958,6 +1040,7 @@ settings in place (`noteCacheWritten`). Changes nothing, and costs no heartbeats
 boxed, and not inline, so that asking adds no allocation to its caller's, nor a branch that could make its caller's
 compiled code allocate where it did not. Asked only in runs that keep memos. -/
 @[noinline] def cachesCleanIn (env : Environment) (opts : Options) (cache : Cache) : BaseIO Bool := do
+  if !hasTurboRuntime then return true
   cacheCleanUnder cache (← cacheSettingsNow env opts)
 
 /-- `cachesClean` in a run that keeps memos beside Meta's caches, under the options `opts` in place. -/
@@ -1029,7 +1112,7 @@ def getConfig : MetaM Config :=
 
 @[inline]
 def getConfigWithKey : MetaM ConfigWithKey :=
-  return (← getConfig).toConfigWithKey
+  return (← read).keyedConfig
 
 /-- Return the array of postponed universe level constraints. -/
 @[inline]
@@ -1137,6 +1220,14 @@ set_option compiler.ignoreBorrowAnnotation true in
 @[extern "lean_is_level_def_eq"] opaque isLevelDefEqAux : Level → Level → MetaM Bool
 set_option compiler.ignoreBorrowAnnotation true in
 @[extern "lean_synth_pending"] protected opaque synthPending : MVarId → MetaM Bool
+
+set_option compiler.ignoreBorrowAnnotation true in
+/-- Fast per-thread cached constant-kind bitmask (callers MUST gate on `synthInstance.sharedScope != 0`
+for stage0 bootstrap safety).
+Bitmask: `0x80` present | `0x01` isProjFn | `0x02` isMatcher | `0x04` isRecOrQuotOrAux |
+`0x08` isInduct | `0x10` isCtor | `0x20` isAxiom | `0x40` isDefn. Returns `0` if absent. -/
+@[extern "lean_meta_get_const_kind_flags"]
+opaque getConstKindFlags (env : Environment) (name : Name) : BaseIO UInt8
 
 def whnfForall (e : Expr) : MetaM Expr := do
   let e' ← whnf e
@@ -1467,8 +1558,7 @@ def elimMVarDeps (xs : Array Expr) (e : Expr) (preserveOrder : Bool := false) : 
 
 @[inline] def withConfigWithKey (c : ConfigWithKey) : n α → n α :=
   mapMetaM <| withReader fun ctx =>
-    let config := c.config
-    { ctx with keyedConfig := { config } }
+    { ctx with keyedConfig := c }
 
 @[inline] def withCanUnfoldPred (p : Config → ConstantInfo → CoreM Bool) : n α → n α :=
   mapMetaM <| withReader (fun ctx => { ctx with customCanUnfoldPredicate? := some p })
@@ -2275,12 +2365,14 @@ decides. Until the first one ends, it shares and remembers nothing more that dep
 
 @[extern "lean_turbo_note_redeclared"] private opaque noteRedeclaredNative : BaseIO Unit
 
+@[extern "lean_turbo_variables_closed"]
+private opaque variablesClosedNative : BaseIO Bool
+
 /-- Whether this thread shares, and remembers, nothing that depends on free variables: its run is to be elaborated
 again, as it met one of them declared otherwise than at first, or the thread works for a run of another one. Where
-nothing elaborates a run again, as in plain `lean`, it is so once a variable is declared anew. Asked only in runs with a
-shared scope, as the bootstrap compiler, which interprets this module, has no value for it. -/
-@[extern "lean_turbo_variables_closed"]
-opaque variablesClosed : BaseIO Bool
+nothing elaborates a run again, as in plain `lean`, it is so once a variable is declared anew. -/
+@[inline] def variablesClosed : BaseIO Bool :=
+  if !hasTurboRuntime then return false else variablesClosedNative
 
 @[extern "lean_turbo_enter_kept"] opaque enterKeptNative : BaseIO UInt64
 @[extern "lean_turbo_enter_checkpoint"] opaque enterCheckpointNative : BaseIO UInt64
@@ -2291,12 +2383,12 @@ type of a compound term, whether two terms are equal, what is known of a functio
 exception does not leave it, what is found deeper on the stack is taken for such until another one is left. Costs no
 heartbeats. -/
 @[inline] def enterKept : BaseIO UInt64 := do
-  if Internal.isStage0 () then return 0 else enterKeptNative
+  if !hasTurboRuntime then return 0 else enterKeptNative
 @[inline, inherit_doc enterKept] def leaveKept (outer : UInt64) : BaseIO Unit := do
-  unless Internal.isStage0 () do leaveKeptNative outer
+  if hasTurboRuntime then leaveKeptNative outer
 /-- `enterKept` for what begins with emptying the transient cache of comparisons, which it counts (`EmptiedCaches`). -/
 @[inline] def enterCheckpoint : BaseIO UInt64 := do
-  if Internal.isStage0 () then return 0 else enterCheckpointNative
+  if !hasTurboRuntime then return 0 else enterCheckpointNative
 
 @[extern "lean_turbo_begin_to_find"] private opaque beginToFindNative : BaseIO UInt64
 @[extern "lean_turbo_note_kept"]
@@ -2308,17 +2400,17 @@ private opaque noteFoundNative {α : Type} (map : UInt8) (key : @& α) (lctx : @
 /-- Notes that this thread begins to find something that Lean keeps in one of its caches, for `noteKept`. Costs no
 heartbeats, as the two below. None of them is inline, for what `cachesCleanIn` says. -/
 @[noinline] def beginToFind : BaseIO UInt64 := do
-  if Internal.isStage0 () then return 0 else beginToFindNative
+  if !hasTurboRuntime then return 0 else beginToFindNative
 
 /-- Notes that the run keeps what it has found since `begun` (`beginToFind`) under `key` in one of Meta's caches: that
 of types (`map` is 0), of `FunInfo`s (1), of instances (2), or one of those of comparisons (4). Finding this again
 counts as reading the declarations again that it read on the way (`noteFound`). -/
 @[noinline] def noteKept {α : Type} (map : UInt8) (key : @& α) (begun : UInt64) : BaseIO Unit := do
-  unless Internal.isStage0 () do noteKeptNative map key begun
+  if hasTurboRuntime then noteKeptNative map key begun
 
 @[noinline] private def noteFoundIn {α : Type} (map : UInt8) (key : @& α) (lctx : @& LocalContext)
     (s : @& IO.Ref State) : BaseIO Unit := do
-  unless Internal.isStage0 () do noteFoundNative map key lctx s
+  if hasTurboRuntime then noteFoundNative map key lctx s
 
 /-- Notes that the run finds what that cache holds under `key` (`noteKept`). -/
 @[inline] def noteFound {α : Type} (map : UInt8) (key : α) : MetaM Unit :=
@@ -2329,7 +2421,7 @@ opaque readCounts (decl : @& LocalDecl) : BaseIO Bool
 @[extern "lean_turbo_note_read"]
 private opaque noteReadNative (decl : @& LocalDecl) (mctx : @& MetavarContext) : BaseIO Unit
 @[noinline] def noteCountedRead (opts : @& Options) (decl : @& LocalDecl) (mctx : @& MetavarContext) : BaseIO Unit := do
-  if opts.keepsCacheMemos then noteReadNative decl mctx
+  if hasTurboRuntime && opts.keepsCacheMemos then noteReadNative decl mctx
 
 /-- Records that a run with the options `opts` reads `decl`, a declaration of its local context, for what its variable's
 type is, or unfolds to, under the metavariable context `mctx`. Where the variable was declared otherwise when the run
@@ -2338,7 +2430,7 @@ keeps what depends on the declaration (`enterKept`), and not where the elaborato
 does all the time while it is still finding that type.
 What is realized on the way for a constant has variables and caches of its own (`innerRun`). Costs no heartbeats. -/
 @[inline] def noteDeclRead (opts : Options) (decl : LocalDecl) (mctx : MetavarContext) : BaseIO Unit := do
-  unless Internal.isStage0 () do
+  if hasTurboRuntime then
     if ← readCounts decl then noteCountedRead opts decl mctx
 
 @[extern "lean_turbo_begin_inner_run"] private opaque beginInnerRun : BaseIO UInt64
@@ -2349,7 +2441,7 @@ caches, and a name generator that begins anew, so that its variables have the na
 is noted of its variables, and of the caches that it empties, is kept apart from what is noted of that run (B854). Costs
 no heartbeats. -/
 def innerRun (x : BaseIO α) : BaseIO α := do
-  if Internal.isStage0 () then x else
+  if !hasTurboRuntime then x else
     let run ← beginInnerRun
     let a ← x
     endInnerRun run
@@ -2358,7 +2450,7 @@ def innerRun (x : BaseIO α) : BaseIO α := do
 /-- Notes that a run with the options `opts` declares a free variable anew, with another type or value: where nothing
 elaborates it again, it shares and remembers nothing more that depends on variables. Costs no heartbeats. -/
 @[noinline] def noteRedeclared (opts : @& Options) : BaseIO Unit := do
-  if opts.keepsCacheMemos then noteRedeclaredNative
+  if hasTurboRuntime && opts.keepsCacheMemos then noteRedeclaredNative
 
 private def withExistingLocalDeclsImp (decls : List LocalDecl) (k : MetaM α) : MetaM α := do
   noteRedeclared (← getOptions)
@@ -2774,7 +2866,8 @@ def getNumPostponed : MetaM Nat := do
 
 def getResetPostponed : MetaM (PersistentArray PostponedEntry) := do
   let ps ← getPostponed
-  setPostponed {}
+  unless ps.isEmpty do
+    setPostponed emptyPostponed
   return ps
 
 /-- Annotate any constant and sort in `e` that satisfies `p` with `pp.universes true` -/
@@ -2866,7 +2959,9 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
     See issue #1102 for an example that triggers an exponential blowup if we don't use this more
     aggressive form of caching.
   -/
-  modifyDefEqTransientCache fun _ => {}
+  let st ← get
+  unless sameFailureState st.cache.defEqTrans emptyDefEqCache do
+    modifyDefEqTransientCache fun _ => emptyDefEqCache
   let postponed ← getResetPostponed
   let outer ← enterCheckpoint
   try
@@ -2874,8 +2969,12 @@ partial def processPostponed (mayPostpone : Bool := true) (exceptionOnFailure :=
     leaveKept outer
     if equal then
       if (← processPostponed mayPostpone) then
-        let newPostponed ← getPostponed
-        setPostponed (postponed ++ newPostponed)
+        unless postponed.isEmpty do
+          let newPostponed ← getPostponed
+          if newPostponed.isEmpty then
+            setPostponed postponed
+          else
+            setPostponed (postponed ++ newPostponed)
         return true
       else
         s.restore
@@ -2917,10 +3016,38 @@ run has these objects to find them with. -/
 @[extern "lean_turbo_defeq_failures_release"]
 opaque releaseDefEqFailures : BaseIO Bool
 
-private unsafe def sameFailureStateUnsafe {α : Type} (a b : @& α) : Bool := ptrEq a b
+@[extern "lean_turbo_hot_opts_find"]
+private opaque hotOptsFind (opts : @& Options) : BaseIO UInt64
 
-@[implemented_by sameFailureStateUnsafe]
-private def sameFailureState {α : Type} (_a _b : @& α) : Bool := false
+@[extern "lean_turbo_hot_opts_store"]
+private opaque hotOptsStore (opts : @& Options) (packed : UInt64) : BaseIO Bool
+
+@[inline] def isCheckedRun (opts : Options) : Bool :=
+  opts.natNeZero Options.sharedScopeName
+
+/-- Packed hot `MetaM` option flags for checked runs (`synthInstance.sharedScope != 0`).
+Bit 0 is always 1 (non-zero sentinel); bits 1..9 cache hot `Options` lookups per `Options` pointer.
+Costs no heartbeats so checked runs match plain runs' heartbeat counts. -/
+def getHotMetaOpts (opts : Options) : BaseIO UInt64 := do
+  let cached ← hotOptsFind opts
+  if cached != 0 then return cached
+  let start ← IO.getNumHeartbeats
+  let mut bits : UInt64 := 1
+  if opts.getBool `backward.isDefEq.lazyWhnfCore true then bits := bits ||| ((1 : UInt64) <<< 1)
+  if opts.getBool `backward.isDefEq.respectTransparency true then bits := bits ||| ((1 : UInt64) <<< 2)
+  if opts.getBool `backward.isDefEq.implicitBump true then bits := bits ||| ((1 : UInt64) <<< 3)
+  if opts.getBool `backward.isDefEq.respectTransparency.types true then bits := bits ||| ((1 : UInt64) <<< 4)
+  if opts.getBool `backward.isDefEq.throwOnStuckAfterApp false then bits := bits ||| ((1 : UInt64) <<< 5)
+  if opts.getBool `smartUnfolding true then bits := bits ||| ((1 : UInt64) <<< 6)
+  if opts.getBool `backward.whnf.reducibleClassField true then bits := bits ||| ((1 : UInt64) <<< 7)
+  if opts.getBool `synthInstance.sharedDefEqWorkAdmission false then bits := bits ||| ((1 : UInt64) <<< 8)
+  if opts.getBool `whnf.openTermCache false then bits := bits ||| ((1 : UInt64) <<< 9)
+  discard <| hotOptsStore opts bits
+  IO.setNumHeartbeats start
+  return bits
+
+@[inline] def getHotMetaOptsIfChecked (opts : Options) : BaseIO UInt64 :=
+  if hasTurboRuntime then getHotMetaOpts opts else return 0
 
 /-- Cross-version helper: whether a custom unfolding predicate is active in `ctx`. -/
 @[inline] def Context.hasCustomCanUnfoldPredicate (ctx : Context) : Bool :=
@@ -2958,7 +3085,7 @@ Lean's caches found under other settings, which Lean finds again until the cache
 them, was found again afterward, where Lean computes the entry again and the unification can hold (B729). -/
 def defEqFailureKey? : MetaM (Option DefEqFailureKey) := do
   let ctx ← read
-  unless ctx.keepsDefEqFailures do return none
+  unless hasTurboRuntime && ctx.keepsDefEqFailures do return none
   unless ← defEqFailureMemoOn do return none
   unless ← cachesClean do return none
   return some { config := ctx.configKey, extra := ctx.defEqFailureExtra, mctx := ← getMCtx, lctx := ctx.lctx,
@@ -3055,10 +3182,13 @@ private def isExprDefEqCore (t s : Expr) (checked : Bool) (clean : Bool) : MetaM
 
 /-- See `isDefEq`. -/
 def isExprDefEq (t s : Expr) : MetaM Bool := do
+  let opts ← getOptions
+  if !opts.hasTrace && (sameFailureState t s || t == s) then
+    resetDefEqCaches
+    return true
   -- The memo's natives are read only in checked runs: the bootstrap compiler interprets this function. With the memo
   -- off, a checked run unifies as an unchecked one does.
-  let opts ← getOptions
-  let checked ← if opts.natNeZero Options.sharedScopeName then defEqFailureMemoOn else pure false
+  let checked ← if hasTurboRuntime && opts.natNeZero Options.sharedScopeName then defEqFailureMemoOn else pure false
   -- A failure is found again, and remembered, only while Meta's caches are clean (`cachesClean`, B729).
   let clean ← if checked then cachesCleanUnder opts else pure false
   if clean then
